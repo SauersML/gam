@@ -58,84 +58,6 @@ impl FlexThirdRowGeometry {
 }
 
 impl SurvivalMarginalSlopeFamily {
-    /// Exact third-order directional contraction for the flexible survival
-    /// path.  Returns D_dir H[u,v] where H is the primary-space NLL Hessian.
-    pub(crate) fn row_flex_primary_third_contracted_exact(
-        &self,
-        row: usize,
-        block_states: &[ParameterBlockState],
-        dir: &Array1<f64>,
-    ) -> Result<Array2<f64>, String> {
-        self.ensure_scalar_flex_exact_score_geometry("row_flex_primary_third_contracted_exact")?;
-        let primary = flex_primary_slices(self);
-        let p = primary.total;
-        if dir.len() != p {
-            return Err(SurvivalMarginalSlopeError::IncompatibleDimensions {
-                reason: format!(
-                    "survival third contracted: dir length {} != primary dimension {p}",
-                    dir.len()
-                ),
-            }
-            .into());
-        }
-        if dir.iter().all(|v| v.abs() == 0.0) {
-            return Ok(Array2::<f64>::zeros((p, p)));
-        }
-
-        let geometry = self.prepare_row_flex_third_geometry(
-            row,
-            block_states,
-            &primary,
-            super::flex_jet::FLEX_ORDER_FOUR_MOMENT_DEGREE,
-        )?;
-        let (entry_base, entry_ext, exit_base, exit_ext) =
-            self.with_flex_jet_arena(|jet_arena| -> Result<_, String> {
-                let (entry_base, entry_ext) = self
-                    .compute_survival_timepoint_directional_jet_from_cached(
-                        geometry.row,
-                        &primary,
-                        geometry.q0,
-                        geometry.q0_index,
-                        geometry.a0,
-                        geometry.g,
-                        geometry.beta_h.as_ref(),
-                        geometry.beta_w.as_ref(),
-                        geometry.o_infl,
-                        &geometry.entry_cached,
-                        dir,
-                        jet_arena,
-                    )?;
-                jet_arena.reset();
-                let (exit_base, exit_ext) = self
-                    .compute_survival_timepoint_directional_jet_from_cached(
-                        geometry.row,
-                        &primary,
-                        geometry.q1,
-                        geometry.q1_index,
-                        geometry.a1,
-                        geometry.g,
-                        geometry.beta_h.as_ref(),
-                        geometry.beta_w.as_ref(),
-                        geometry.o_infl,
-                        &geometry.exit_cached,
-                        dir,
-                        jet_arena,
-                    )?;
-                Ok((entry_base, entry_ext, exit_base, exit_ext))
-            })?;
-        if !exit_base.chi.is_finite() || exit_base.chi <= 0.0 {
-            return Err(SurvivalMarginalSlopeError::NumericalFailure {
-                reason: format!(
-                    "survival third contracted row {row}: non-positive chi1={:.3e}",
-                    exit_base.chi,
-                ),
-            }
-            .into());
-        }
-        let base = geometry.into_base(entry_base, exit_base);
-        self.row_flex_third_contract_from_packs(&base, dir, &entry_ext, &exit_ext)
-    }
-
     fn prepare_row_flex_third_geometry(
         &self,
         row: usize,
@@ -143,7 +65,7 @@ impl SurvivalMarginalSlopeFamily {
         primary: &FlexPrimarySlices,
         moment_order: usize,
     ) -> Result<FlexThirdRowGeometry, String> {
-        let q_geom = self.row_dynamic_q_geometry(row, block_states)?;
+        let q_geom = self.row_dynamic_q_values(row, block_states)?;
         let q0 = q_geom.q0;
         let q1 = q_geom.q1;
         let qd1 = q_geom.qd1;
@@ -309,8 +231,7 @@ impl SurvivalMarginalSlopeFamily {
     /// Contract the third-order tensor of a row against a single direction,
     /// reusing the direction-independent [`FlexThirdRowBase`]. Only the
     /// directional timepoint extensions and the third-contraction lowering are
-    /// recomputed per axis. Bit-identical to the inline path that
-    /// [`Self::row_flex_primary_third_contracted_exact`] previously ran.
+    /// recomputed per axis.
     pub(crate) fn row_flex_third_contract_from_base(
         &self,
         base: &FlexThirdRowBase,
@@ -389,40 +310,6 @@ impl SurvivalMarginalSlopeFamily {
                 exit_ext,
             },
         )
-    }
-
-    /// Fourth-order directional contraction for the flexible survival path.
-    ///
-    /// The mixed second-directional timepoint transport is carried exactly
-    /// through the implicit intercept solve, the observed-point eta/chi jets,
-    /// and the cellwise density-normalization integrand. The direction-independent
-    /// row state comes from [`Self::build_row_flex_third_base_with_states`] and the
-    /// contraction from [`Self::row_flex_fourth_contract_from_base`].
-    pub(crate) fn row_flex_primary_fourth_contracted_exact(
-        &self,
-        row: usize,
-        block_states: &[ParameterBlockState],
-        dir_u: &Array1<f64>,
-        dir_v: &Array1<f64>,
-    ) -> Result<Array2<f64>, String> {
-        self.ensure_scalar_flex_exact_score_geometry("row_flex_primary_fourth_contracted_exact")?;
-        let primary = flex_primary_slices(self);
-        let p = primary.total;
-        if dir_u.len() != p || dir_v.len() != p {
-            return Err(SurvivalMarginalSlopeError::IncompatibleDimensions {
-                reason: format!(
-                    "survival fourth contracted: dir lengths ({},{}) != {p}",
-                    dir_u.len(),
-                    dir_v.len(),
-                ),
-            }
-            .into());
-        }
-        if dir_u.iter().all(|v| v.abs() == 0.0) || dir_v.iter().all(|v| v.abs() == 0.0) {
-            return Ok(Array2::<f64>::zeros((p, p)));
-        }
-        let base = self.build_row_flex_third_base_with_states(row, block_states, &primary)?;
-        self.row_flex_fourth_contract_from_base(&base, dir_u, dir_v)
     }
 
     /// Contract the fourth-order tensor of a row against two directions, reusing the
@@ -716,47 +603,4 @@ impl SurvivalMarginalSlopeFamily {
         }
         Ok(out)
     }
-
-    pub(crate) fn row_primary_third_contracted_general(
-        &self,
-        row: usize,
-        block_states: &[ParameterBlockState],
-        dir: &Array1<f64>,
-    ) -> Result<Array2<f64>, String> {
-        if self.effective_flex_active(block_states)? {
-            self.row_flex_primary_third_contracted_exact(row, block_states, dir)
-        } else {
-            self.row_primary_third_contracted(row, block_states, dir.view())
-        }
-    }
-
-    pub(crate) fn row_primary_fourth_contracted(
-        &self,
-        row: usize,
-        block_states: &[ParameterBlockState],
-        dir_u: ArrayView1<'_, f64>,
-        dir_v: ArrayView1<'_, f64>,
-    ) -> Result<Array2<f64>, String> {
-        in_slope_frame!(self, P, Frame, {
-            let fourth = self.row_derivative::<P, Frame>(row, block_states, 4)?;
-            let along_u = fourth.contract(&primary_direction(dir_u)?);
-            Ok(primary_matrix(along_u.contract(&primary_direction(dir_v)?).matrix()))
-        })
-    }
-
-    pub(crate) fn row_primary_fourth_contracted_general(
-        &self,
-        row: usize,
-        block_states: &[ParameterBlockState],
-        dir_u: &Array1<f64>,
-        dir_v: &Array1<f64>,
-    ) -> Result<Array2<f64>, String> {
-        if self.effective_flex_active(block_states)? {
-            self.row_flex_primary_fourth_contracted_exact(row, block_states, dir_u, dir_v)
-        } else {
-            self.row_primary_fourth_contracted(row, block_states, dir_u.view(), dir_v.view())
-        }
-    }
-
-    // ── Pullback through design matrices ──────────────────────────────
 }

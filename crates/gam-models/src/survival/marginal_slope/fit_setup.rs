@@ -22,6 +22,7 @@ pub(crate) fn build_time_blockspec(
             &time_block.design_entry,
             design_exit,
             &time_block.design_derivative_exit,
+            None,
         ));
 
     ParameterBlockSpec {

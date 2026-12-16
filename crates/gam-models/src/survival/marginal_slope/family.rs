@@ -25,7 +25,7 @@ pub(crate) struct SurvivalMarginalSlopeFamilyHyperState {
     /// Kept bitwise aligned with the family tail of `CustomFamilyHyperLayout`
     /// so a workspace cannot accidentally reuse row geometry from a
     /// neighbouring outer probe.
-    family_values: Array1<f64>,
+    pub(crate) family_values: Array1<f64>,
     pub(crate) baseline_geometry:
         Option<Arc<crate::survival::construction::SurvivalMarginalSlopeOffsetGeometry>>,
 }
@@ -466,12 +466,13 @@ impl SurvivalMarginalSlopeFamily {
         self.rigid_third_information_available() && self.family_hyper.log_sigma_axis.is_none()
     }
 
-    /// Whether the ζ composition of `timewiggle_third` serves every ψ-mixed third information
-    /// derivative an armed Jeffreys objective's exact outer Hessian reads under a time wiggle.
-    /// Design axes (gam#2893) and baseline-chart axes (gam#3061) have ζ closed forms; a learned
-    /// log σ has none.
+    /// Whether a time wiggle's row composition serves every ψ-mixed third information derivative an
+    /// armed Jeffreys objective's exact outer Hessian reads. Design axes (gam#2893) and
+    /// baseline-chart axes (gam#3061) have them; a learned log σ has none.
     pub(crate) fn timewiggle_psi_jeffreys_third_served(&self) -> bool {
-        self.timewiggle_zeta_fifth_available() && self.family_hyper.log_sigma_axis.is_none()
+        self.flex_timewiggle_active()
+            && !self.per_z_slope_active()
+            && self.family_hyper.log_sigma_axis.is_none()
     }
 
     /// Keep one dense copy of each operator-backed covariate design that the

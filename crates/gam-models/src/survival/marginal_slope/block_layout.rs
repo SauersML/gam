@@ -1,7 +1,6 @@
-//! Coefficient-block layout: the canonical block ordering (`HessBlock`),
-//! the per-block coefficient slices (`BlockSlices`), the flex primary-space
-//! index schema (`FlexPrimarySlices`), the GPU row-batch descriptor, and the
-//! per-z score-warp striping that direct-sums scalar warps into a blockspec.
+//! Coefficient-block layout: the per-block coefficient slices (`BlockSlices`), the flex
+//! primary-space index schema (`FlexPrimarySlices`), and the per-z score-warp striping that
+//! direct-sums scalar warps into a blockspec.
 
 use super::*;
 
@@ -241,62 +240,6 @@ pub(crate) struct BlockSlices {
     /// chain produced an influence Jacobian.
     pub(crate) influence: Option<std::ops::Range<usize>>,
     pub(crate) total: usize,
-}
-
-/// Identifies one coefficient block of the survival marginal-slope joint
-/// Hessian. The discriminant order *is* the coordinate layout order
-/// (`time | marginal | slope | score_warp? | link_dev?`), so it doubles as
-/// the upper-triangle ordering used to pick the stored half of each symmetric
-/// off-diagonal block. `ScoreWarp` and `LinkDev` are optional: they are absent
-/// from the layout unless the corresponding flex deviation block is active.
-///
-/// This enum and [`BlockHessianAccumulator::block_view`] are the single source
-/// of truth for the block layout. Every Hessian read-out (dense scatter,
-/// matvec, bilinear form, diagonal extraction) is driven by them rather than
-/// re-listing the fifteen blocks and their transpose relationships by hand, so
-/// a layout change lands in exactly one place.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum HessBlock {
-    Time,
-    Marginal,
-    Slope,
-    ScoreWarp,
-    LinkDev,
-    /// Absorbed Stage-1 influence block (#461). Placed LAST in the canonical
-    /// layout so the existing `score_warp` (index 3) / `link_dev` (index 4)
-    /// block-state positions are undisturbed; the absorber's coordinate range
-    /// trails them and its β is dropped at predict.
-    Influence,
-}
-
-impl HessBlock {
-    /// Blocks in canonical coordinate-layout order. Iterating this array is how
-    /// every assembler visits blocks; the order fixes floating-point
-    /// accumulation order in the matvec / bilinear paths.
-    pub(crate) const ALL: [HessBlock; 6] = [
-        HessBlock::Time,
-        HessBlock::Marginal,
-        HessBlock::Slope,
-        HessBlock::ScoreWarp,
-        HessBlock::LinkDev,
-        HessBlock::Influence,
-    ];
-}
-
-impl BlockSlices {
-    /// Coordinate range occupied by `block`, or `None` when the (optional)
-    /// flex block is inactive. `time`/`marginal`/`slope` are always present.
-    #[inline]
-    pub(crate) fn range_of(&self, block: HessBlock) -> Option<std::ops::Range<usize>> {
-        match block {
-            HessBlock::Time => Some(self.time.clone()),
-            HessBlock::Marginal => Some(self.marginal.clone()),
-            HessBlock::Slope => Some(self.slope.clone()),
-            HessBlock::ScoreWarp => self.score_warp.clone(),
-            HessBlock::LinkDev => self.link_dev.clone(),
-            HessBlock::Influence => self.influence.clone(),
-        }
-    }
 }
 
 pub(crate) fn block_slices(

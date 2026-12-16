@@ -10,7 +10,6 @@
 //! `T⁽ᵏ⁾` is the row's list of order `k`.
 
 use super::*;
-use super::timewiggle_third::flat_beta;
 use crate::custom_family::{CustomFamilyBlockPsiDerivative, PsiDesignMap};
 use crate::row_kernel::RowSet;
 
@@ -21,9 +20,6 @@ pub(crate) struct RowDirections<const P: usize> {
     pub(crate) pair: Option<([f64; P], [f64; P])>,
     pub(crate) single: Option<[f64; P]>,
 }
-
-/// `x ⊗ M`: one coefficient vector and one symmetric coefficient matrix.
-type MovedForm = (Array1<f64>, Array2<f64>);
 
 /// `Lᵀ K R` for a kernel `K` in primary space.
 fn congruence(left: &Array2<f64>, kernel: &Array2<f64>, right: &Array2<f64>) -> Array2<f64> {
@@ -39,17 +35,6 @@ fn symmetrized(matrix: Array2<f64>) -> Array2<f64> {
 fn traced<const P: usize>(list: &impl RowDerivative<P>, weight: &Array2<f64>) -> Array2<f64> {
     let weight = std::array::from_fn(|a| std::array::from_fn(|b| weight[[a, b]]));
     primary_matrix(list.trace(&weight).matrix())
-}
-
-/// The nonzero rows of a design motion `J_ψ`, each with the form of its primary.
-fn moved_forms<const P: usize>(
-    motion: &Array2<f64>,
-    form: impl Fn(&[f64; P]) -> Array2<f64>,
-) -> Vec<MovedForm> {
-    (0..P)
-        .filter(|&primary| motion.row(primary).iter().any(|&x| x != 0.0))
-        .map(|primary| (motion.row(primary).to_owned(), form(&unit_direction(primary))))
-        .collect()
 }
 
 impl<const P: usize, G: SlopeRowGeometry<P>> SurvivalMarginalSlopeRowKernel<P, G> {
@@ -136,15 +121,9 @@ impl<const P: usize, G: SlopeRowGeometry<P>> SurvivalMarginalSlopeRowKernel<P, G
         row: usize,
     ) -> Result<Array2<f64>, String> {
         let range = if *block == 1 { &self.slices.marginal } else { &self.slices.slope };
-        let design_row = map
-            .row_vector(row)
-            .map_err(|error| format!("survival design ψ row {row}: {error}"))?;
-        let channels = psi_row_channels(&self.family, None, row, *block, design_row)?;
         let mut motion = Array2::zeros((P, self.slices.total));
-        for (loading, design_row) in channels.channels() {
-            for (primary, &load) in loading.iter().enumerate() {
-                motion.slice_mut(s![primary, range.clone()]).scaled_add(load, design_row);
-            }
+        for (primary, design_row) in self.family.moved_design_rows(*block, map, row)? {
+            motion.slice_mut(s![primary, range.clone()]).assign(&design_row);
         }
         Ok(motion)
     }
@@ -155,185 +134,26 @@ impl<const P: usize, G: SlopeRowGeometry<P>> SurvivalMarginalSlopeRowKernel<P, G
         u: &[f64],
         v: &[f64],
     ) -> Result<Vec<Array2<f64>>, String> {
-        let unit_measure = vec![1.0; self.family.n];
-        self.check_request("third information derivative", None, &unit_measure, &[u, v])?;
-        self.primary_third_information_all_axes_from(&unit_measure, |row| {
-            let pair = (self.jacobian_action(row, u), self.jacobian_action(row, v));
-            Ok(RowDirections { pair: Some(pair), single: None })
-        })
-    }
-
-    /// `{D_β_a M}` along every coefficient axis `a`, where row `r` contributes
-    /// `w_r·Jᵀ(T⁴[x_r, y_r] + T³[z_r])J` to `M`. `row_weights` is the outer row
-    /// measure, zero on a row it leaves out.
-    ///
-    /// The directions are primary-space vectors rather than coefficient directions
-    /// because a baseline-chart coordinate moves the location index's offsets and
-    /// leaves the coefficient map `J` fixed (gam#2765).
-    pub(crate) fn primary_third_information_all_axes_from(
-        &self,
-        row_weights: &[f64],
-        directions: impl Fn(usize) -> Result<RowDirections<P>, String> + Sync,
-    ) -> Result<Vec<Array2<f64>>, String> {
-        self.check_request("third information derivative", None, row_weights, &[])?;
+        self.check_request("third information derivative", None, &vec![1.0; self.family.n], &[u, v])?;
         let tensors = (0..self.family.n)
             .into_par_iter()
-            .map(|row| self.primary_third_row_tensor(row, row_weights[row], &directions))
+            .map(|row| self.third_information_row_tensor(row, u, v))
             .collect::<Result<Vec<_>, String>>()?;
         self.all_axes_primary_tensor_pullback(&RowSet::All, &tensors)
     }
 
-    /// One row of [`Self::primary_third_information_all_axes_from`], out of line so that its
-    /// frame is not part of Rayon's split frame (gam#2967).
+    /// One row of [`Self::third_information_all_axes`], out of line so that its frame is not part of
+    /// Rayon's split frame (gam#2967).
     #[inline(never)]
-    fn primary_third_row_tensor(
+    fn third_information_row_tensor(
         &self,
         row: usize,
-        weight: f64,
-        directions: &impl Fn(usize) -> Result<RowDirections<P>, String>,
-    ) -> Result<[[[f64; P]; P]; P], String> {
-        if weight == 0.0 {
-            return Ok([[[0.0; P]; P]; P]);
-        }
-        Ok(self.contracted_row_derivative(row, 3, weight, directions(row)?)?.tensor())
-    }
-
-    /// `{D_β_a D_β ∂_ψ H[v]}` along every coefficient axis `a` for a design
-    /// hyperparameter `ψ` (gam#2765): `∂_ψ` of the symmetric trilinear form
-    /// `T⁴[Jv](J·, J·, J·)`. `None` where the family has no ψ block for the axis.
-    pub(crate) fn design_psi_third_information_all_axes(
-        &self,
-        derivative_blocks: &[Vec<CustomFamilyBlockPsiDerivative>],
-        psi_index: usize,
+        u: &[f64],
         v: &[f64],
-        row_weights: &[f64],
-    ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        let Some(axis) = self.family.design_psi_map(derivative_blocks, psi_index)? else {
-            return Ok(None);
-        };
-        self.check_request("design ψ third information derivative", None, row_weights, &[v])?;
-        let beta = flat_beta(&self.block_states)?;
-        let v = ArrayView1::from(v);
-        let mut axes = self.primary_third_information_all_axes_from(row_weights, |row| {
-            let motion = self.design_motion(&axis, row)?;
-            let along = self.row_jacobian(row).dot(&v);
-            Ok(RowDirections {
-                pair: Some((
-                    primary_direction(motion.dot(&beta).view())?,
-                    primary_direction(along.view())?,
-                )),
-                single: Some(primary_direction(motion.dot(&v).view())?),
-            })
-        })?;
-        self.add_moved_forms(&mut axes, row_weights, |row| {
-            let jacobian = self.row_jacobian(row);
-            let along = primary_direction(jacobian.dot(&v).view())?;
-            let fourth = self.family.row_derivative::<P, G>(row, &self.block_states, 4)?;
-            let list = fourth.contract(&along);
-            Ok(moved_forms(&self.design_motion(&axis, row)?, |unit| {
-                congruence(&jacobian, &primary_matrix(list.contract(unit).matrix()), &jacobian)
-            }))
-        })?;
-        Ok(Some(axes))
-    }
-
-    /// `{D_β_a ∂²_ψiψj H}` along every coefficient axis `a` for a pair of design
-    /// hyperparameters (gam#2765): `∂²_ψiψj` of the symmetric trilinear form
-    /// `T³(J·, J·, J·)`. `None` where the family has no ψ block for either axis.
-    pub(crate) fn design_psi_pair_third_information_all_axes(
-        &self,
-        derivative_blocks: &[Vec<CustomFamilyBlockPsiDerivative>],
-        psi_i: usize,
-        psi_j: usize,
-        row_weights: &[f64],
-    ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        let Some((axis_i, axis_j, axis_ij)) =
-            self.family.design_psi_pair_maps(derivative_blocks, psi_i, psi_j)?
-        else {
-            return Ok(None);
-        };
-        self.check_request("design ψ-pair third information derivative", None, row_weights, &[])?;
-        let beta = flat_beta(&self.block_states)?;
-        let mut axes = self.primary_third_information_all_axes_from(row_weights, |row| {
-            let shift = |axis| -> Result<[f64; P], String> {
-                primary_direction(self.design_motion(axis, row)?.dot(&beta).view())
-            };
-            Ok(RowDirections {
-                pair: Some((shift(&axis_i)?, shift(&axis_j)?)),
-                single: axis_ij.as_ref().map(shift).transpose()?,
-            })
-        })?;
-        self.add_moved_forms(&mut axes, row_weights, |row| {
-            let jacobian = self.row_jacobian(row);
-            let (primaries, inputs) = self.row_point(row)?;
-            let third = rigid_row_derivative::<P, G>(3, &primaries, &inputs)?;
-            let fourth = rigid_row_derivative::<P, G>(4, &primaries, &inputs)?;
-            let (motion_i, motion_j) =
-                (self.design_motion(&axis_i, row)?, self.design_motion(&axis_j, row)?);
-            let along_i = fourth.contract(&primary_direction(motion_i.dot(&beta).view())?);
-            let along_j = fourth.contract(&primary_direction(motion_j.dot(&beta).view())?);
-            let pulled = |list: &G::Derivative, unit: &[f64; P], left: &Array2<f64>| {
-                congruence(left, &primary_matrix(list.contract(unit).matrix()), &jacobian)
-            };
-            let mut forms = moved_forms(&motion_i, |unit| {
-                pulled(&along_j, unit, &jacobian) + symmetrized(pulled(&third, unit, &motion_j))
-            });
-            forms.extend(moved_forms(&motion_j, |unit| pulled(&along_i, unit, &jacobian)));
-            if let Some(axis_ij) = &axis_ij {
-                let motion_ij = self.design_motion(axis_ij, row)?;
-                forms.extend(moved_forms(&motion_ij, |unit| pulled(&third, unit, &jacobian)));
-            }
-            Ok(forms)
-        })?;
-        Ok(Some(axes))
-    }
-
-    /// Adds `Σ_r w_r Σ (x ⊗ M)`, symmetrized over its three coefficient axes, to
-    /// the all-axes matrices `axes`, for the pairs `forms` lists at each row.
-    fn add_moved_forms(
-        &self,
-        axes: &mut [Array2<f64>],
-        row_weights: &[f64],
-        forms: impl Fn(usize) -> Result<Vec<MovedForm>, String> + Sync,
-    ) -> Result<(), String> {
-        // Rows whose forms share one matrix product, and the most row groups and
-        // bytes of group totals alive at once.
-        const TILE_ROWS: usize = 64;
-        const MAX_GROUPS: usize = 64;
-        const TOTAL_BYTES: usize = 256 << 20;
-        let p = self.slices.total;
-        let rows: Vec<usize> = (0..self.family.n).filter(|&row| row_weights[row] != 0.0).collect();
-        let groups = (TOTAL_BYTES / (8 * p.pow(3)).max(1)).clamp(1, MAX_GROUPS);
-        let parts = rows
-            .par_chunks(rows.len().div_ceil(groups).max(1))
-            .map(|group| -> Result<Array2<f64>, String> {
-                let mut total = Array2::<f64>::zeros((p, p * p));
-                for tile in group.chunks(TILE_ROWS) {
-                    let (mut vectors, mut matrices) = (Vec::new(), Vec::new());
-                    for &row in tile {
-                        for (vector, matrix) in forms(row)? {
-                            vectors.extend(vector.iter().map(|x| row_weights[row] * x));
-                            matrices.extend(matrix.iter());
-                        }
-                    }
-                    let count = vectors.len() / p;
-                    let shaped = |width: usize, values: Vec<f64>| {
-                        Array2::from_shape_vec((count, width), values)
-                            .map_err(|error| format!("survival design ψ row forms: {error}"))
-                    };
-                    total += &shaped(p, vectors)?.t().dot(&shaped(p * p, matrices)?);
-                }
-                Ok(total)
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        for total in parts {
-            for (a, axis) in axes.iter_mut().enumerate() {
-                for ((j, k), value) in axis.indexed_iter_mut() {
-                    *value += total[[a, j * p + k]] + total[[j, a * p + k]] + total[[k, a * p + j]];
-                }
-            }
-        }
-        Ok(())
+    ) -> Result<[[[f64; P]; P]; P], String> {
+        let pair = (self.jacobian_action(row, u), self.jacobian_action(row, v));
+        let directions = RowDirections { pair: Some(pair), single: None };
+        Ok(self.contracted_row_derivative(row, 3, 1.0, directions)?.tensor())
     }
 
     /// `∇²_β tr(W·H(β))` from every row's fourth derivatives at this kernel's
@@ -513,6 +333,44 @@ impl SurvivalMarginalSlopeFamily {
         )
         .map_err(|error| error.to_string())?;
         Ok(Some((block, map)))
+    }
+
+    /// The design rows through which a design hyperparameter moves `block` at row `row`, each with
+    /// its primary. The marginal block moves both location indices through one row. A slope
+    /// tensored against a follow-up margin lifts its covariate row onto its three channel designs
+    /// (gam#2767).
+    pub(super) fn moved_design_rows(
+        &self,
+        block: usize,
+        map: &PsiDesignMap,
+        row: usize,
+    ) -> Result<Vec<(usize, Array1<f64>)>, String> {
+        let design_row = map
+            .row_vector(row)
+            .map_err(|error| format!("survival design ψ row {row}: {error}"))?;
+        if block == 1 {
+            return Ok(vec![(PRIMARY_Q0, design_row.clone()), (PRIMARY_Q1, design_row)]);
+        }
+        if let Some(margin) = self.slope_layout.time_margin() {
+            let [entry, exit, rate] = margin.lift_row(row, &design_row);
+            return Ok(vec![
+                (PRIMARY_SLOPE, entry),
+                (PRIMARY_SLOPE_EXIT, exit),
+                (PRIMARY_SLOPE_RATE, rate),
+            ]);
+        }
+        if self.slope_layout.is_follow_up_varying() {
+            return Err(SurvivalMarginalSlopeError::UnsupportedConfiguration {
+                reason: "a follow-up-varying slope carries three channel designs \
+                         (X_cov ⊗ B_entry, X_cov ⊗ B_exit, X_cov ⊗ B′_exit), and this \
+                         layout records no time margin to lift a covariate derivative \
+                         onto them, so a spatial length scale on the slope surface \
+                         cannot be lowered through this frame"
+                    .to_string(),
+            }
+            .into());
+        }
+        Ok(vec![(PRIMARY_SLOPE, design_row)])
     }
 
     /// [`Self::design_psi_map`] of two hyperparameters and, where both move one

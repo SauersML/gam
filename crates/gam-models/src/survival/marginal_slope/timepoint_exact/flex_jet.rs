@@ -21,14 +21,12 @@
 //! order-two lowering is compared with the generic plan, and rigid rows with `Tower4`.
 
 use super::*;
-use crate::survival::marginal_slope::timewiggle_geometry::{
-    TimewiggleBasisDerivativeRows, TimewiggleQBaseValues, timewiggle_q_from_basis_derivative_rows,
-};
 use gam_math::jet_scalar::{
     DynamicJetArena, DynamicOneSeed, DynamicOrder2, DynamicOrder2Accumulator, DynamicOrder2Term,
     OneSeed, Order2, RuntimeJetScalar,
 };
 use gam_math::jet_tower::Tower2;
+use gam_math::nested_dual::JetField;
 
 /// Canonical value/gradient/Hessian timepoint channels consumed by the
 /// contracted row expression.
@@ -72,42 +70,6 @@ pub(crate) struct FlexTimepointTridirectionalPack {
     pub(crate) eta_uvw: Vec<f64>,
     pub(crate) chi_uvw: Vec<f64>,
     pub(crate) d_uvw: Vec<f64>,
-}
-
-/// Motion of every family-owned scalar entering one FLEX row along one outer
-/// direction.
-///
-/// The offset entries are deliberately not derivatives of the final
-/// `(q0, q1, qd1)` coordinates: when time wiggle is active, the generic q-map
-/// owns that nonlinear composition. `probit_scale` is motion of the physical
-/// multiplicative probit scale (not log-sigma); a baseline direction sets it to
-/// zero, while a learned-scale direction supplies the exact analytic scale
-/// derivative stack. This carrier therefore serves baseline, scale, and their
-/// combined/polarized directions without another row formula.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct FlexFamilyRowDirection {
-    pub(crate) entry: f64,
-    pub(crate) exit: f64,
-    pub(crate) derivative_exit: f64,
-    pub(crate) probit_scale: f64,
-}
-
-/// One family derivative channel of a complete FLEX row in flattened
-/// coefficient coordinates.
-#[derive(Clone, Debug)]
-pub(crate) struct FlexFamilyCoefficientTerms {
-    pub(crate) objective: f64,
-    pub(crate) gradient: Array1<f64>,
-    pub(crate) hessian: Array2<f64>,
-}
-
-/// Exact first and same-direction second family derivatives of a complete FLEX
-/// row, plus an optional coefficient-map drift of the first channel.
-#[derive(Clone, Debug)]
-pub(crate) struct FlexFamilyDirectionRowTerms {
-    pub(crate) first: FlexFamilyCoefficientTerms,
-    pub(crate) second: FlexFamilyCoefficientTerms,
-    pub(crate) directional: Option<FlexFamilyCoefficientTerms>,
 }
 
 pub(crate) fn pack_flex_timepoint_base(base: &SurvivalFlexTimepointExact) -> FlexTimepointBasePack {
@@ -220,35 +182,6 @@ impl FlexJet for f64 {
     #[inline]
     fn scale_homogeneous_orders(&self, factors: [f64; 6]) -> Self {
         factors[0] * self
-    }
-}
-
-/// Lift any flex scalar through one independent second-order family direction.
-///
-/// A channel in `v`, `g`, or `h` carries respectively zero, one, or two outer
-/// derivatives in addition to its inner homogeneous order. Shifting the Euler
-/// factors by that outer order is essential: applying the unshifted factors to
-/// all three fields would silently mis-scale calibration's distinguished
-/// family derivative. Channels above the row program's certified total order
-/// four are truncated explicitly.
-impl<J: FlexJet> FlexJet for Dual2<J> {
-    const ORDER: usize = if J::ORDER >= 2 { 4 } else { J::ORDER + 2 };
-
-    #[inline]
-    fn scale_homogeneous_orders(&self, factors: [f64; 6]) -> Self {
-        let shifted = |outer_order: usize| {
-            std::array::from_fn(|inner_order| {
-                factors
-                    .get(inner_order + outer_order)
-                    .copied()
-                    .unwrap_or(0.0)
-            })
-        };
-        Self {
-            v: self.v.scale_homogeneous_orders(shifted(0)),
-            g: self.g.scale_homogeneous_orders(shifted(1)),
-            h: self.h.scale_homogeneous_orders(shifted(2)),
-        }
     }
 }
 
@@ -1187,84 +1120,6 @@ impl FlexJet for Jet3 {
     }
 }
 
-/// Inner coefficient algebra used by the baseline-family row evaluator.
-///
-/// `Jet2` owns the coefficient value/score/Hessian channels. `Jet3` adds one
-/// nilpotent coefficient direction whose epsilon part is the exact directional
-/// drift of those same channels. The outer family coordinate is supplied by
-/// `Dual2<J>` and is intentionally absent from this constructor.
-trait FlexCoefficientJet: FlexJet {
-    fn affine(
-        value: f64,
-        gradient: Vec<f64>,
-        directional_value: f64,
-        directional_gradient: Vec<f64>,
-    ) -> Self;
-
-    fn constant(value: f64, dimension: usize) -> Self {
-        Self::affine(value, vec![0.0; dimension], 0.0, vec![0.0; dimension])
-    }
-
-    fn owned_base_terms(&self) -> FlexFamilyCoefficientTerms;
-
-    fn owned_directional_terms(&self) -> Option<FlexFamilyCoefficientTerms>;
-}
-
-fn owned_jet2_terms(jet: &Jet2) -> FlexFamilyCoefficientTerms {
-    let dimension = jet.g.len();
-    FlexFamilyCoefficientTerms {
-        objective: jet.v,
-        gradient: Array1::from_vec(jet.g.clone()),
-        hessian: Array2::from_shape_vec((dimension, dimension), jet.h.clone())
-            .expect("Jet2 coefficient Hessian shape invariant"),
-    }
-}
-
-impl FlexCoefficientJet for Jet2 {
-    fn affine(
-        value: f64,
-        gradient: Vec<f64>,
-        directional_value: f64,
-        directional_gradient: Vec<f64>,
-    ) -> Self {
-        assert!(
-            directional_value == 0.0 && directional_gradient.iter().all(|value| *value == 0.0),
-            "Jet2 cannot erase a coefficient-direction seed; use Jet3"
-        );
-        Self::from_parts(value, &gradient, &[])
-    }
-
-    fn owned_base_terms(&self) -> FlexFamilyCoefficientTerms {
-        owned_jet2_terms(self)
-    }
-
-    fn owned_directional_terms(&self) -> Option<FlexFamilyCoefficientTerms> {
-        None
-    }
-}
-
-impl FlexCoefficientJet for Jet3 {
-    fn affine(
-        value: f64,
-        gradient: Vec<f64>,
-        directional_value: f64,
-        directional_gradient: Vec<f64>,
-    ) -> Self {
-        Self {
-            base: Jet2::from_parts(value, &gradient, &[]),
-            eps: Jet2::from_parts(directional_value, &directional_gradient, &[]),
-        }
-    }
-
-    fn owned_base_terms(&self) -> FlexFamilyCoefficientTerms {
-        owned_jet2_terms(&self.base)
-    }
-
-    fn owned_directional_terms(&self) -> Option<FlexFamilyCoefficientTerms> {
-        Some(owned_jet2_terms(&self.eps))
-    }
-}
-
 /// Arena-backed one-seed scalar for the production directional timepoint
 /// program. It implements the same [`FlexJet`] algebra as [`Jet3`], while every
 /// derivative channel is allocated from one resettable row arena instead of a
@@ -1672,8 +1527,6 @@ const _: () = {
     assert!(4 + 6 * <FixedJet3<8> as FlexJet>::ORDER <= FLEX_ORDER_FOUR_MOMENT_DEGREE);
     assert!(4 + 6 * <ArenaJet3<'static> as FlexJet>::ORDER <= FLEX_ORDER_FOUR_MOMENT_DEGREE);
     assert!(4 + 6 * <Jet4 as FlexJet>::ORDER <= FLEX_ORDER_FOUR_MOMENT_DEGREE);
-    assert!(4 + 6 * <Dual2<Jet2> as FlexJet>::ORDER <= FLEX_ORDER_FOUR_MOMENT_DEGREE);
-    assert!(4 + 6 * <Dual2<Jet3> as FlexJet>::ORDER <= FLEX_ORDER_FOUR_MOMENT_DEGREE);
 };
 
 // ── Jet5: three-seed, contracted fifth (gam#2893) ───────────────────────────
@@ -2699,11 +2552,7 @@ fn edge_sliver_jet<J: FlexJet>(n: usize, c: &[J; 4], z_e: &J, finite: bool) -> O
 /// The timepoint quantities `(eta, chi, d)` over any [`FlexJet`] order.
 ///
 /// The caller seeds `b_jet` (the slope primary), `du[u]` (the per-primary jets), `template` (a
-/// zero jet of the right shape), `q_jet` (the time-quantile jet with its coefficient and
-/// family-owned directions) and `scale_ratio_jet` (the probit scale over the scale already in
-/// the cached coefficient packs). `rho_jet` and `tau_jet` are the observed channels added to
-/// `eta` and `chi`; they are zero for a pure slope model, whose `(a, b)` pack already carries
-/// every order of the slope.
+/// zero jet of the right shape) and `q_jet` (the time-quantile jet).
 fn flex_timepoint_inputs_generic<J: FlexJet + MomentTerm>(
     template: &J,
     b_jet: &J,
@@ -2713,7 +2562,6 @@ fn flex_timepoint_inputs_generic<J: FlexJet + MomentTerm>(
     primary_g: usize,
     infl: Option<usize>,
     q_jet: &J,
-    scale_ratio_jet: &J,
     z_obs: f64,
     o_infl: f64,
     obs_coeff: [f64; 4],
@@ -2736,7 +2584,7 @@ fn flex_timepoint_inputs_generic<J: FlexJet + MomentTerm>(
     // hardcoded 2 left the Jet3/Jet4 mixed intercept derivatives one iteration
     // short — `eta_uv` converged but `eta_uv_dir` did not; gam#932.)
     let residual = |a: &J| {
-        calibration_residual_jet(a, b_jet, primary_g, du, q_jet, scale_ratio_jet, calibration)
+        calibration_residual_jet(a, b_jet, primary_g, du, q_jet, calibration)
     };
     let a_jet = lift_intercept_flex(template, a0, 1.0 / d_check, J::ORDER, residual);
 
@@ -2750,12 +2598,8 @@ fn flex_timepoint_inputs_generic<J: FlexJet + MomentTerm>(
     // the (a,b)-only `observed_coeff_component_jet` + frozen-scalar channels.
     // `eta = Σ_k c_k·z_obs^k + o_infl (+ the infl primary's unit partial)`.
     let da = tangent_jet(&a_jet);
-    let eta_coeff_base = cell_coeff_jets(&a_jet, obs_coeff, obs_fixed, primary_g, &da, du);
-    let chi_coeff_base = cell_chi_poly_jets(&a_jet, obs_fixed, primary_g, &da, du);
-    let eta_coeff =
-        std::array::from_fn(|coefficient| eta_coeff_base[coefficient].mul(scale_ratio_jet));
-    let chi_coeff =
-        std::array::from_fn(|coefficient| chi_coeff_base[coefficient].mul(scale_ratio_jet));
+    let eta_coeff = cell_coeff_jets(&a_jet, obs_coeff, obs_fixed, primary_g, &da, du);
+    let chi_coeff = cell_chi_poly_jets(&a_jet, obs_fixed, primary_g, &da, du);
     let mut eta = add_const(&eval_coeff_jet_at(&eta_coeff, z_obs), o_infl);
     if let Some(infl_axis) = infl {
         // ∂η₁/∂o_infl = 1: the absorbed-influence offset shifts η₁ additively
@@ -2773,15 +2617,9 @@ fn flex_timepoint_inputs_generic<J: FlexJet + MomentTerm>(
     match calibration {
         CalibrationJetInputs::Cells(cells) => {
             for cell in cells {
-                let c_pos_base =
+                let c_pos =
                     cell_coeff_jets(&a_jet, cell.base_pos_coeffs, cell.fixed, primary_g, &da, du);
-                let chi_jets_base = cell_chi_poly_jets(&a_jet, cell.fixed, primary_g, &da, du);
-                let c_pos = std::array::from_fn(|coefficient| {
-                    c_pos_base[coefficient].mul(scale_ratio_jet)
-                });
-                let chi_jets = std::array::from_fn(|coefficient| {
-                    chi_jets_base[coefficient].mul(scale_ratio_jet)
-                });
+                let chi_jets = cell_chi_poly_jets(&a_jet, cell.fixed, primary_g, &da, du);
                 let edge_l = cell_edge_jet(&a_jet, b_jet, cell.left_edge, cell.cell_left);
                 let edge_r = cell_edge_jet(&a_jet, b_jet, cell.right_edge, cell.cell_right);
                 d = d.add(&flex_timepoint_d_cell(
@@ -2800,8 +2638,8 @@ fn flex_timepoint_inputs_generic<J: FlexJet + MomentTerm>(
             for node in nodes.iter() {
                 let argument = law_node_argument_jet(&a_jet, b_jet, node);
                 let eta_node =
-                    law_node_eta_jet(&argument, b_jet, du, node, *scale, scale_ratio_jet);
-                let chi_node = law_node_chi_jet(&argument, du, node, *scale, scale_ratio_jet);
+                    law_node_eta_jet(&argument, b_jet, du, node, *scale);
+                let chi_node = law_node_chi_jet(&argument, du, node, *scale);
                 let density = eta_node.compose_unary_order5(normal_pdf_stack(eta_node.value()));
                 d = d.add(&chi_node.mul(&density).scale(node.weight));
             }
@@ -2853,8 +2691,7 @@ fn lift_intercept_flex<J: FlexJet>(
 }
 
 /// The calibration residual jet `R(A)` of one timepoint for [`lift_intercept_flex`]:
-/// `Σ_cells (1/2π)·Σ_k C_k(A)·M_k(A)` plus the marginal term of `q_jet` and
-/// `scale_ratio_jet`. Each cell is `(base_pos_coeffs, fixed, edges, finiteness,
+/// `Σ_cells (1/2π)·Σ_k C_k(A)·M_k(A)` plus the marginal term of `q_jet`. Each cell is `(base_pos_coeffs, fixed, edges, finiteness,
 /// numeric_moments)`. On a declared finite law the integral is the node sum
 /// `Σ_k w_k tangent(Φ(η_k(A)))` (gam#2948).
 fn calibration_residual_jet<J: FlexJet + MomentTerm>(
@@ -2863,7 +2700,6 @@ fn calibration_residual_jet<J: FlexJet + MomentTerm>(
     g_axis: usize,
     du: &[J],
     q_jet: &J,
-    scale_ratio_jet: &J,
     calibration: &CalibrationJetInputs<'_>,
 ) -> J {
     let mut r = const_jet_like(a_jet, 0.0);
@@ -2873,11 +2709,8 @@ fn calibration_residual_jet<J: FlexJet + MomentTerm>(
             let inv_two_pi = std::f64::consts::TAU.recip();
             for cell in cells {
                 // Positive cell coefficients as jets in (A, primaries).
-                let c_pos_base =
+                let c_pos =
                     cell_coeff_jets(a_jet, cell.base_pos_coeffs, cell.fixed, g_axis, &da, du);
-                let c_pos = std::array::from_fn(|coefficient| {
-                    c_pos_base[coefficient].mul(scale_ratio_jet)
-                });
                 // Moving edge jets: Crossing edges move with A/b, Fixed edges are static.
                 let edge_l = cell_edge_jet(a_jet, b_jet, cell.left_edge, cell.cell_left);
                 let edge_r = cell_edge_jet(a_jet, b_jet, cell.right_edge, cell.cell_right);
@@ -2910,7 +2743,7 @@ fn calibration_residual_jet<J: FlexJet + MomentTerm>(
             for node in nodes.iter() {
                 let argument = law_node_argument_jet(a_jet, b_jet, node);
                 let eta_node =
-                    law_node_eta_jet(&argument, b_jet, du, node, *scale, scale_ratio_jet);
+                    law_node_eta_jet(&argument, b_jet, du, node, *scale);
                 r = r.add(
                     &eta_node
                         .compose_unary_order5(normal_cdf_tangent_stack(eta_node.value()))
@@ -2985,7 +2818,6 @@ fn law_node_eta_jet<J: FlexJet>(
     du: &[J],
     node: &CachedLawNode,
     scale: f64,
-    scale_ratio_jet: &J,
 ) -> J {
     let mut eta = argument.clone();
     if node.score_value != 0.0 || !node.score_basis.is_empty() {
@@ -3002,7 +2834,7 @@ fn law_node_eta_jet<J: FlexJet>(
     for &(axis, [c0, c1, c2, c3]) in &node.link_basis {
         eta = eta.add(&du[axis].mul(&argument.compose_unary_order5([c0, c1, c2, c3, 0.0, 0.0])));
     }
-    eta.scale(scale).mul(scale_ratio_jet)
+    eta.scale(scale)
 }
 
 /// `χ_k = ∂η_k/∂a = s·(1 + w′(U))` at one node of a declared finite law, as a jet.
@@ -3011,7 +2843,6 @@ fn law_node_chi_jet<J: FlexJet>(
     du: &[J],
     node: &CachedLawNode,
     scale: f64,
-    scale_ratio_jet: &J,
 ) -> J {
     let [_, w1, w2, w3] = node.link_stack;
     let mut chi = add_const(
@@ -3021,7 +2852,7 @@ fn law_node_chi_jet<J: FlexJet>(
     for &(axis, [_, c1, c2, c3]) in &node.link_basis {
         chi = chi.add(&du[axis].mul(&argument.compose_unary_order5([c1, c2, c3, 0.0, 0.0, 0.0])));
     }
-    chi.scale(scale).mul(scale_ratio_jet)
+    chi.scale(scale)
 }
 
 /// `φ`'s derivative stack at `x`: `φ⁽ⁿ⁾(x) = (−1)ⁿ Heₙ(x) φ(x)` through `n = 5`.
@@ -3500,7 +3331,6 @@ impl SurvivalMarginalSlopeFamily {
             primary.g,
             primary.infl,
             &q_jet,
-            &const_jet_like(&template, 1.0),
             z_obs,
             o_infl,
             obs_coeff,
@@ -3597,7 +3427,6 @@ impl SurvivalMarginalSlopeFamily {
                     primary.g,
                     primary.infl,
                     &q_jet,
-                    &const_jet_like(&template, 1.0),
                     z_obs,
                     o_infl,
                     obs_coeff,
@@ -3663,7 +3492,6 @@ impl SurvivalMarginalSlopeFamily {
             primary.g,
             primary.infl,
             &q_jet,
-            &const_jet_like(&template, 1.0),
             z_obs,
             0.0,
             obs_coeff,
@@ -3725,7 +3553,6 @@ impl SurvivalMarginalSlopeFamily {
             primary.g,
             primary.infl,
             &q_jet,
-            &const_jet_like(&template, 1.0),
             z_obs,
             0.0,
             obs_coeff,
@@ -3741,820 +3568,41 @@ impl SurvivalMarginalSlopeFamily {
     }
 }
 
-struct FlexFamilyCoefficientJets<J: FlexCoefficientJet> {
-    template: Dual2<J>,
-    q0: Dual2<J>,
-    q1: Dual2<J>,
-    qd1: Dual2<J>,
-    g: Dual2<J>,
-    scale_ratio: Dual2<J>,
-    du: Vec<Dual2<J>>,
-    o_infl: f64,
-}
-
-enum FlexCoefficientRowDirection<'a> {
-    /// Move the canonical flattened coefficient vector while holding every
-    /// coefficient-to-row map fixed.
-    Beta(&'a Array1<f64>),
-    /// Move one coefficient-to-row design map.  The epsilon seed owns both
-    /// `X_psi beta` and `X_psi`, so the resulting Jet3 channel includes the
-    /// derivative of the score/Hessian pullback, not only row-value motion.
-    Design {
-        block: usize,
-        derivative_row: &'a Array1<f64>,
-        beta: &'a Array1<f64>,
-        coefficient_range: std::ops::Range<usize>,
-    },
-}
-
-fn add_coefficient_row(
-    gradient: &mut [f64],
-    range: &std::ops::Range<usize>,
-    row: ndarray::ArrayView1<'_, f64>,
-    channel: &str,
-) -> Result<(), String> {
-    if range.len() != row.len() {
-        return Err(format!(
-            "survival marginal-slope FLEX family {channel} coefficient row width {} != flattened range width {}",
-            row.len(),
-            range.len(),
-        ));
-    }
-    for (axis, value) in range.clone().zip(row.iter().copied()) {
-        gradient[axis] += value;
-    }
-    Ok(())
-}
-
-fn coefficient_affine<J: FlexCoefficientJet>(
-    value: f64,
-    gradient: Vec<f64>,
-    coefficient_direction: Option<&FlexCoefficientRowDirection<'_>>,
-    design_affected: bool,
-) -> J {
-    let dimension = gradient.len();
-    let mut directional_gradient = vec![0.0; dimension];
-    let directional_value = match coefficient_direction {
-        None => 0.0,
-        Some(FlexCoefficientRowDirection::Beta(direction)) => gradient
-            .iter()
-            .zip(direction.iter())
-            .map(|(&coefficient, &step)| coefficient * step)
-            .sum(),
-        Some(FlexCoefficientRowDirection::Design {
-            derivative_row,
-            beta,
-            coefficient_range,
-            ..
-        }) if design_affected => {
-            for (axis, value) in coefficient_range
-                .clone()
-                .zip(derivative_row.iter().copied())
-            {
-                directional_gradient[axis] = value;
-            }
-            derivative_row.dot(*beta)
-        }
-        Some(FlexCoefficientRowDirection::Design { .. }) => 0.0,
-    };
-    J::affine(value, gradient, directional_value, directional_gradient)
-}
-
-fn lifted_coefficient_affine<J: FlexCoefficientJet>(
-    value: f64,
-    gradient: Vec<f64>,
-    coefficient_direction: Option<&FlexCoefficientRowDirection<'_>>,
-    design_affected: bool,
-    family_first: f64,
-    family_second: f64,
-) -> Dual2<J> {
-    let dimension = gradient.len();
-    Dual2 {
-        v: coefficient_affine(value, gradient, coefficient_direction, design_affected),
-        g: J::constant(family_first, dimension),
-        h: J::constant(family_second, dimension),
-    }
-}
-
-fn one_hot_coefficient_gradient(dimension: usize, axis: usize) -> Vec<f64> {
-    let mut gradient = vec![0.0; dimension];
-    gradient[axis] = 1.0;
-    gradient
-}
-
-impl SurvivalMarginalSlopeFamily {
-    fn validate_flex_family_coefficient_state(
-        &self,
-        row: usize,
-        block_states: &[ParameterBlockState],
-        slices: &BlockSlices,
-        first: FlexFamilyRowDirection,
-        second: FlexFamilyRowDirection,
-        coefficient_direction: Option<&FlexCoefficientRowDirection<'_>>,
-    ) -> Result<(), String> {
-        if row >= self.n {
-            return Err(format!(
-                "survival marginal-slope FLEX family row {row} is out of range for n={}",
-                self.n
-            ));
-        }
-        let directions = [
-            first.entry,
-            first.exit,
-            first.derivative_exit,
-            first.probit_scale,
-            second.entry,
-            second.exit,
-            second.derivative_exit,
-            second.probit_scale,
-        ];
-        if directions.iter().any(|value| !value.is_finite()) {
-            return Err(
-                "survival marginal-slope FLEX family row directions must be finite".to_string(),
-            );
-        }
-        match coefficient_direction {
-            Some(FlexCoefficientRowDirection::Beta(direction)) => {
-                if direction.len() != slices.total {
-                    return Err(format!(
-                        "survival marginal-slope FLEX family beta direction length {} != flattened coefficient width {}",
-                        direction.len(),
-                        slices.total,
-                    ));
-                }
-                if direction.iter().any(|value| !value.is_finite()) {
-                    return Err(
-                        "survival marginal-slope FLEX family beta direction must be finite"
-                            .to_string(),
-                    );
-                }
-            }
-            Some(FlexCoefficientRowDirection::Design {
-                block,
-                derivative_row,
-                beta,
-                coefficient_range,
-            }) => {
-                if !matches!(*block, 1 | 2) {
-                    return Err(format!(
-                        "survival marginal-slope FLEX family design direction supports marginal/slope blocks 1 or 2, got block {block}"
-                    ));
-                }
-                let expected_range = if *block == 1 {
-                    &slices.marginal
-                } else {
-                    &slices.slope
-                };
-                if coefficient_range != expected_range {
-                    return Err(format!(
-                        "survival marginal-slope FLEX family design direction block {block} range {:?} != canonical {:?}",
-                        coefficient_range, expected_range,
-                    ));
-                }
-                if derivative_row.len() != coefficient_range.len()
-                    || beta.len() != coefficient_range.len()
-                {
-                    return Err(format!(
-                        "survival marginal-slope FLEX family design direction block {block} widths disagree: derivative={}, beta={}, range={}",
-                        derivative_row.len(),
-                        beta.len(),
-                        coefficient_range.len(),
-                    ));
-                }
-                if coefficient_range.end > slices.total {
-                    return Err(format!(
-                        "survival marginal-slope FLEX family design direction range {:?} exceeds flattened width {}",
-                        coefficient_range, slices.total,
-                    ));
-                }
-                if derivative_row.iter().any(|value| !value.is_finite()) {
-                    return Err(
-                        "survival marginal-slope FLEX family design derivative row must be finite"
-                            .to_string(),
-                    );
-                }
-            }
-            None => {}
-        }
-
-        let mut expected = vec![
-            ("time", slices.time.clone()),
-            ("marginal", slices.marginal.clone()),
-            ("slope", slices.slope.clone()),
-        ];
-        if let Some(range) = slices.score_warp.as_ref() {
-            expected.push(("score warp", range.clone()));
-        }
-        if let Some(range) = slices.link_dev.as_ref() {
-            expected.push(("link deviation", range.clone()));
-        }
-        if let Some(range) = slices.influence.as_ref() {
-            expected.push(("influence", range.clone()));
-        }
-        if block_states.len() != expected.len() {
-            return Err(format!(
-                "survival marginal-slope FLEX family coefficient map expects {} block states, got {}",
-                expected.len(),
-                block_states.len(),
-            ));
-        }
-        for (block_index, (block_state, (name, range))) in
-            block_states.iter().zip(expected.iter()).enumerate()
-        {
-            if block_state.beta.len() != range.len() {
-                return Err(format!(
-                    "survival marginal-slope FLEX family {name} block {block_index} beta width {} != layout width {}",
-                    block_state.beta.len(),
-                    range.len(),
-                ));
-            }
-        }
-        for (block, name) in [(0usize, "time"), (1, "marginal"), (2, "slope")] {
-            if block_states[block].eta.len() <= row {
-                return Err(format!(
-                    "survival marginal-slope FLEX family {name} block eta length {} does not contain row {row}",
-                    block_states[block].eta.len(),
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    fn build_flex_family_coefficient_jets<J: FlexCoefficientJet>(
-        &self,
-        row: usize,
-        block_states: &[ParameterBlockState],
-        primary: &FlexPrimarySlices,
-        slices: &BlockSlices,
-        first: FlexFamilyRowDirection,
-        second: FlexFamilyRowDirection,
-        coefficient_direction: Option<&FlexCoefficientRowDirection<'_>>,
-    ) -> Result<FlexFamilyCoefficientJets<J>, String> {
-        let dimension = slices.total;
-        let design_targets_marginal = matches!(
-            coefficient_direction,
-            Some(FlexCoefficientRowDirection::Design { block: 1, .. })
-        );
-        let design_targets_slope = matches!(
-            coefficient_direction,
-            Some(FlexCoefficientRowDirection::Design { block: 2, .. })
-        );
-        let q_values = self.row_dynamic_q_values(row, block_states)?;
-        let time_entry_chunk = self
-            .design_entry
-            .try_row_chunk(row..row + 1)
-            .map_err(|error| format!("FLEX family design_entry row: {error}"))?;
-        let time_exit_chunk = self
-            .design_exit
-            .try_row_chunk(row..row + 1)
-            .map_err(|error| format!("FLEX family design_exit row: {error}"))?;
-        let time_derivative_chunk = self
-            .design_derivative_exit
-            .try_row_chunk(row..row + 1)
-            .map_err(|error| format!("FLEX family design_derivative_exit row: {error}"))?;
-        let marginal_chunk = self
-            .marginal_design
-            .try_row_chunk(row..row + 1)
-            .map_err(|error| format!("FLEX family marginal_design row: {error}"))?;
-        let slope_chunk = self
-            .slope_layout
-            .coefficient_design()
-            .try_row_chunk(row..row + 1)
-            .map_err(|error| format!("FLEX family slope design row: {error}"))?;
-        let entry_row = time_entry_chunk.row(0);
-        let exit_row = time_exit_chunk.row(0);
-        let derivative_row = time_derivative_chunk.row(0);
-        let marginal_row = marginal_chunk.row(0);
-        let slope_row = slope_chunk.row(0);
-
-        let mut q0_gradient = vec![0.0; dimension];
-        let mut q1_gradient = vec![0.0; dimension];
-        let mut qd1_gradient = vec![0.0; dimension];
-        let (q0, q1, qd1) = if self.flex_timewiggle_active() {
-            let time_tail = self.time_wiggle_range();
-            let base_width = time_tail.start;
-            let base_range = slices.time.start..slices.time.start + base_width;
-            add_coefficient_row(
-                &mut q0_gradient,
-                &base_range,
-                entry_row.slice(s![..base_width]),
-                "timewiggle entry base",
-            )?;
-            add_coefficient_row(
-                &mut q1_gradient,
-                &base_range,
-                exit_row.slice(s![..base_width]),
-                "timewiggle exit base",
-            )?;
-            add_coefficient_row(
-                &mut qd1_gradient,
-                &base_range,
-                derivative_row.slice(s![..base_width]),
-                "timewiggle derivative base",
-            )?;
-            add_coefficient_row(
-                &mut q0_gradient,
-                &slices.marginal,
-                marginal_row,
-                "timewiggle entry marginal",
-            )?;
-            add_coefficient_row(
-                &mut q1_gradient,
-                &slices.marginal,
-                marginal_chunk.row(0),
-                "timewiggle exit marginal",
-            )?;
-
-            let beta_time = &block_states[0].beta;
-            let beta_time_base = beta_time.slice(s![..base_width]);
-            let beta_time_wiggle = beta_time.slice(s![time_tail.clone()]);
-            let h0 = entry_row.slice(s![..base_width]).dot(&beta_time_base)
-                + self.offset_entry[row]
-                + block_states[1].eta[row];
-            let h1 = exit_row.slice(s![..base_width]).dot(&beta_time_base)
-                + self.offset_exit[row]
-                + block_states[1].eta[row];
-            let d_raw = derivative_row.slice(s![..base_width]).dot(&beta_time_base)
-                + self.derivative_offset_exit[row];
-            let h0_jet = lifted_coefficient_affine::<J>(
-                h0,
-                q0_gradient,
-                coefficient_direction,
-                design_targets_marginal,
-                first.entry,
-                second.entry,
-            );
-            let h1_jet = lifted_coefficient_affine::<J>(
-                h1,
-                q1_gradient,
-                coefficient_direction,
-                design_targets_marginal,
-                first.exit,
-                second.exit,
-            );
-            let d_raw_jet = lifted_coefficient_affine::<J>(
-                d_raw,
-                qd1_gradient,
-                coefficient_direction,
-                false,
-                first.derivative_exit,
-                second.derivative_exit,
-            );
-            let beta_wiggle_jets: Vec<J> = time_tail
-                .clone()
-                .map(|local_axis| {
-                    coefficient_affine::<J>(
-                        beta_time[local_axis],
-                        one_hot_coefficient_gradient(dimension, slices.time.start + local_axis),
-                        coefficient_direction,
-                        false,
-                    )
-                })
-                .collect();
-            let (entry_geometry, entry_basis_d5) = self
-                .time_wiggle_geometry_with_basis_d5(
-                    Array1::from_vec(vec![h0]).view(),
-                    beta_time_wiggle,
-                )?
-                .ok_or_else(|| {
-                    "FLEX family timewiggle entry geometry is unavailable".to_string()
-                })?;
-            let (exit_geometry, exit_basis_d5) = self
-                .time_wiggle_geometry_with_basis_d5(
-                    Array1::from_vec(vec![h1]).view(),
-                    beta_time.slice(s![time_tail]),
-                )?
-                .ok_or_else(|| "FLEX family timewiggle exit geometry is unavailable".to_string())?;
-            let entry_basis =
-                TimewiggleBasisDerivativeRows::from_geometry(&entry_geometry, &entry_basis_d5, 0);
-            let exit_basis =
-                TimewiggleBasisDerivativeRows::from_geometry(&exit_geometry, &exit_basis_d5, 0);
-            let q = timewiggle_q_from_basis_derivative_rows(
-                &h0_jet,
-                &h1_jet,
-                &d_raw_jet,
-                &beta_wiggle_jets,
-                &entry_basis,
-                &exit_basis,
-                TimewiggleQBaseValues {
-                    q0: q_values.q0,
-                    q1: q_values.q1,
-                    dq1_dh1: exit_geometry.dq_dq0[0],
-                },
-            )?;
-            if q.q0.value().to_bits() != q_values.q0.to_bits()
-                || q.q1.value().to_bits() != q_values.q1.to_bits()
-                || q.qd1.value().to_bits() != q_values.qd1.to_bits()
-            {
-                return Err(
-                    "FLEX family generic timewiggle q values drifted from the current f64 row"
-                        .to_string(),
-                );
-            }
-            (q.q0, q.q1, q.qd1)
-        } else {
-            add_coefficient_row(&mut q0_gradient, &slices.time, entry_row, "entry time")?;
-            add_coefficient_row(&mut q1_gradient, &slices.time, exit_row, "exit time")?;
-            add_coefficient_row(
-                &mut qd1_gradient,
-                &slices.time,
-                derivative_row,
-                "derivative time",
-            )?;
-            add_coefficient_row(
-                &mut q0_gradient,
-                &slices.marginal,
-                marginal_row,
-                "entry marginal",
-            )?;
-            add_coefficient_row(
-                &mut q1_gradient,
-                &slices.marginal,
-                marginal_chunk.row(0),
-                "exit marginal",
-            )?;
-            (
-                lifted_coefficient_affine::<J>(
-                    q_values.q0,
-                    q0_gradient,
-                    coefficient_direction,
-                    design_targets_marginal,
-                    first.entry,
-                    second.entry,
-                ),
-                lifted_coefficient_affine::<J>(
-                    q_values.q1,
-                    q1_gradient,
-                    coefficient_direction,
-                    design_targets_marginal,
-                    first.exit,
-                    second.exit,
-                ),
-                lifted_coefficient_affine::<J>(
-                    q_values.qd1,
-                    qd1_gradient,
-                    coefficient_direction,
-                    false,
-                    first.derivative_exit,
-                    second.derivative_exit,
-                ),
-            )
-        };
-
-        let mut g_gradient = vec![0.0; dimension];
-        add_coefficient_row(&mut g_gradient, &slices.slope, slope_row, "slope")?;
-        let g = lifted_coefficient_affine::<J>(
-            block_states[2].eta[row],
-            g_gradient,
-            coefficient_direction,
-            design_targets_slope,
-            0.0,
-            0.0,
-        );
-        let zero =
-            || lifted_coefficient_affine::<J>(0.0, vec![0.0; dimension], None, false, 0.0, 0.0);
-        let template = zero();
-        let mut du = vec![template.clone(); primary.total];
-        du[primary.q0] = tangent_jet(&q0);
-        du[primary.q1] = tangent_jet(&q1);
-        du[primary.qd1] = tangent_jet(&qd1);
-        du[primary.g] = tangent_jet(&g);
-
-        if let (Some(primary_range), Some(coefficient_range), Some(beta_h)) = (
-            primary.h.as_ref(),
-            slices.score_warp.as_ref(),
-            self.flex_score_beta(block_states)?,
-        ) {
-            if primary_range.len() != coefficient_range.len() {
-                return Err("FLEX family score-warp primary/coefficient widths differ".to_string());
-            }
-            for local_axis in 0..primary_range.len() {
-                let coefficient_axis = coefficient_range.start + local_axis;
-                let coefficient = lifted_coefficient_affine::<J>(
-                    beta_h[local_axis],
-                    one_hot_coefficient_gradient(dimension, coefficient_axis),
-                    coefficient_direction,
-                    false,
-                    0.0,
-                    0.0,
-                );
-                du[primary_range.start + local_axis] = tangent_jet(&coefficient);
-            }
-        }
-        if let (Some(primary_range), Some(coefficient_range), Some(beta_w)) = (
-            primary.w.as_ref(),
-            slices.link_dev.as_ref(),
-            self.flex_link_beta(block_states)?,
-        ) {
-            if primary_range.len() != coefficient_range.len() {
-                return Err(
-                    "FLEX family link-deviation primary/coefficient widths differ".to_string(),
-                );
-            }
-            for local_axis in 0..primary_range.len() {
-                let coefficient_axis = coefficient_range.start + local_axis;
-                let coefficient = lifted_coefficient_affine::<J>(
-                    beta_w[local_axis],
-                    one_hot_coefficient_gradient(dimension, coefficient_axis),
-                    coefficient_direction,
-                    false,
-                    0.0,
-                    0.0,
-                );
-                du[primary_range.start + local_axis] = tangent_jet(&coefficient);
-            }
-        }
-
-        let o_infl = self.influence_index_offset(row, block_states)?;
-        if let (Some(primary_axis), Some(coefficient_range), Some(influence)) = (
-            primary.infl,
-            slices.influence.as_ref(),
-            self.influence_absorber.as_ref(),
-        ) {
-            let mut influence_gradient = vec![0.0; dimension];
-            add_coefficient_row(
-                &mut influence_gradient,
-                coefficient_range,
-                influence.row(row),
-                "influence",
-            )?;
-            let influence_jet = lifted_coefficient_affine::<J>(
-                o_infl,
-                influence_gradient,
-                coefficient_direction,
-                false,
-                0.0,
-                0.0,
-            );
-            du[primary_axis] = tangent_jet(&influence_jet);
-        }
-
-        let probit_scale = self.probit_frailty_scale();
-        if !probit_scale.is_finite() || probit_scale <= 0.0 {
-            return Err(format!(
-                "survival marginal-slope FLEX family probit scale must be finite and positive, got {probit_scale}"
-            ));
-        }
-        let scale_ratio = Dual2 {
-            v: J::constant(1.0, dimension),
-            g: J::constant(first.probit_scale / probit_scale, dimension),
-            h: J::constant(second.probit_scale / probit_scale, dimension),
-        };
-        Ok(FlexFamilyCoefficientJets {
-            template,
-            q0,
-            q1,
-            qd1,
-            g,
-            scale_ratio,
-            du,
-            o_infl,
-        })
-    }
-
-    fn flex_family_direction_row_terms_generic<J: FlexCoefficientJet>(
-        &self,
-        row: usize,
-        block_states: &[ParameterBlockState],
-        first: FlexFamilyRowDirection,
-        second: FlexFamilyRowDirection,
-        coefficient_direction: Option<&FlexCoefficientRowDirection<'_>>,
-    ) -> Result<FlexFamilyDirectionRowTerms, String> {
-        self.ensure_scalar_flex_exact_score_geometry("FLEX family-direction row program")?;
-        // This program carries the single time-constant slope primary `g`. A
-        // time-wiggle baseline routes its baseline-chart calculus here, so on a
-        // follow-up-varying slope running it would differentiate a different
-        // model (gam#2767).
-        if self.slope_is_follow_up_varying() {
-            return Err(
-                "survival marginal-slope FLEX family-direction row program evaluates the \
-                 time-constant slope frame; a follow-up-varying slope has no baseline-chart \
-                 calculus here"
-                    .to_string(),
-            );
-        }
-        let expected_blocks = 3
-            + usize::from(self.score_warp.is_some())
-            + usize::from(self.link_dev.is_some())
-            + usize::from(self.influence_absorber.is_some());
-        if block_states.len() != expected_blocks {
-            return Err(format!(
-                "survival marginal-slope FLEX family coefficient map expects {expected_blocks} block states, got {}",
-                block_states.len(),
-            ));
-        }
-        let primary = flex_primary_slices(self);
-        let slices = block_slices(self, block_states);
-        self.validate_flex_family_coefficient_state(
-            row,
-            block_states,
-            &slices,
-            first,
-            second,
-            coefficient_direction,
-        )?;
-        let jets = self.build_flex_family_coefficient_jets::<J>(
-            row,
-            block_states,
-            &primary,
-            &slices,
-            first,
-            second,
-            coefficient_direction,
-        )?;
-        if survival_derivative_guard_violated(jets.qd1.value(), self.derivative_guard) {
-            return Err(SurvivalMarginalSlopeError::MonotonicityViolation {
-                reason: format!(
-                    "survival marginal-slope monotonicity violated at row {row}: qd1={:.3e} < guard={:.3e}",
-                    jets.qd1.value(),
-                    self.derivative_guard,
-                ),
-            }
-            .into());
-        }
-
-        let g_value = jets.g.value();
-        let beta_h = self.flex_score_beta(block_states)?;
-        let beta_w = self.flex_link_beta(block_states)?;
-        let (a0, _) = self.solve_row_survival_intercept_with_slot(
-            jets.q0.value(),
-            g_value,
-            beta_h,
-            beta_w,
-            Some((row, SurvivalInterceptSlotKind::Entry)),
-        )?;
-        let (a1, _) = self.solve_row_survival_intercept_with_slot(
-            jets.q1.value(),
-            g_value,
-            beta_h,
-            beta_w,
-            Some((row, SurvivalInterceptSlotKind::Exit)),
-        )?;
-        let entry_cached =
-            self.build_cached_partition(row, &primary, a0, g_value, beta_h, beta_w)?;
-        let exit_cached = self.build_cached_partition(row, &primary, a1, g_value, beta_h, beta_w)?;
-        let evaluate_timepoint =
-            |q: &Dual2<J>, a: f64, cached: &CachedPartitionCells| -> Result<_, String> {
-                let d_check = self.evaluate_survival_denom_d(row, a, g_value, beta_h, beta_w)?;
-                let (obs_coeff, obs_fixed) =
-                    observed_fixed_for(self, &primary, row, a, g_value, beta_h, beta_w)?;
-                let calibration = calibration_from_cached(cached);
-                flex_timepoint_inputs_generic(
-                    &jets.template,
-                    &jets.g,
-                    &jets.du,
-                    a,
-                    d_check,
-                    primary.g,
-                    primary.infl,
-                    q,
-                    &jets.scale_ratio,
-                    self.observed_score_projection(row),
-                    jets.o_infl,
-                    obs_coeff,
-                    &obs_fixed,
-                    &calibration,
-                )
-            };
-        let (eta0, _, _) = evaluate_timepoint(&jets.q0, a0, &entry_cached)?;
-        let (eta1, chi1, d1) = evaluate_timepoint(&jets.q1, a1, &exit_cached)?;
-        if !chi1.value().is_finite() || chi1.value() <= 0.0 {
-            return Err(SurvivalMarginalSlopeError::NumericalFailure {
-                reason: format!(
-                    "survival marginal-slope row {row} produced non-positive observed chi1={:.3e}",
-                    chi1.value(),
-                ),
-            }
-            .into());
-        }
-        let output = flex_row_nll(
-            &eta0,
-            &eta1,
-            &chi1,
-            &d1,
-            &jets.q1,
-            &jets.qd1,
-            surv_stack(eta0.value())?,
-            surv_stack(eta1.value())?,
-            self.weights[row],
-            self.entry_weight(row),
-            self.event[row],
-        );
-        Ok(FlexFamilyDirectionRowTerms {
-            first: output.g.owned_base_terms(),
-            second: output.h.owned_base_terms(),
-            directional: output.g.owned_directional_terms(),
-        })
-    }
-
-    /// Evaluate one complete FLEX row under one arbitrary family direction.
-    ///
-    /// The inner width is the canonical flattened coefficient layout
-    /// `time | marginal | slope | score-warp? | link-dev? | influence?`.
-    /// Consequently `first.gradient` is the complete family-by-coefficient
-    /// mixed-partial row in one evaluation.  This is distinct from a
-    /// family-by-design-hyper partial: the latter must use
-    /// [`Self::flex_family_design_direction_row_terms`] so `X_psi beta` and
-    /// the `X_psi` pullback drift are both represented.
-    /// The outer [`Dual2`] owns the supplied family first/second motion. With no
-    /// beta direction the row runs as `Dual2<Jet2>`; with one it runs as
-    /// `Dual2<Jet3>` and returns the exact directional drift of the first family
-    /// value/score/Hessian channel. Baseline offsets, nonlinear time wiggle,
-    /// learned probit scale, calibration, moving moments, and the row likelihood
-    /// are all evaluated by this one program.
-    pub(crate) fn flex_family_direction_row_terms(
-        &self,
-        row: usize,
-        block_states: &[ParameterBlockState],
-        first: FlexFamilyRowDirection,
-        second: FlexFamilyRowDirection,
-        beta_direction: Option<&Array1<f64>>,
-    ) -> Result<FlexFamilyDirectionRowTerms, String> {
-        if let Some(beta_direction) = beta_direction {
-            let coefficient_direction = FlexCoefficientRowDirection::Beta(beta_direction);
-            self.flex_family_direction_row_terms_generic::<Jet3>(
-                row,
-                block_states,
-                first,
-                second,
-                Some(&coefficient_direction),
-            )
-        } else {
-            self.flex_family_direction_row_terms_generic::<Jet2>(
-                row,
-                block_states,
-                first,
-                second,
-                None,
-            )
-        }
-    }
-
-    /// Evaluate the derivative of the complete family row channel with respect
-    /// to one marginal/slope design coordinate at fixed coefficients.
-    ///
-    /// `derivative_row` is one row of `X_psi`.  Its Jet3 epsilon part is seeded
-    /// with both `X_psi beta` and the coefficient gradient `X_psi`; therefore
-    /// `directional` includes `X_psi^T score` and both Hessian pullback-map
-    /// drift terms automatically, including their nonlinear time-wiggle
-    /// composition.
-    pub(crate) fn flex_family_design_direction_row_terms(
-        &self,
-        row: usize,
-        block_states: &[ParameterBlockState],
-        first: FlexFamilyRowDirection,
-        second: FlexFamilyRowDirection,
-        block: usize,
-        derivative_row: &Array1<f64>,
-    ) -> Result<FlexFamilyDirectionRowTerms, String> {
-        let slices = block_slices(self, block_states);
-        let (beta, coefficient_range) = match block {
-            1 => (&block_states[1].beta, slices.marginal),
-            2 => (&block_states[2].beta, slices.slope),
-            _ => {
-                return Err(format!(
-                    "survival marginal-slope FLEX family design direction supports marginal/slope blocks 1 or 2, got block {block}"
-                ));
-            }
-        };
-        let coefficient_direction = FlexCoefficientRowDirection::Design {
-            block,
-            derivative_row,
-            beta,
-            coefficient_range,
-        };
-        self.flex_family_direction_row_terms_generic::<Jet3>(
-            row,
-            block_states,
-            first,
-            second,
-            Some(&coefficient_direction),
-        )
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// #932 nested-dual ORACLE instantiation of the single-source flex geometry.
-//
-// `gam_math::nested_dual::Dual22 = Dual2<Dual2<f64>>` carries a truncation-FREE
-// forward-over-forward derivative in TWO independent scalar directions `(s, t)`,
-// each to 2nd order (2 + 2 = 4th-order bidirectional). Instantiating the SAME
-// `flex_timepoint_inputs_generic` geometry over it — with every primary seeded
-// as `base_i + s·d1_i + t·d2_i` — makes the `∂²_s ∂²_t` channel (`channels()[8]`)
-// equal to the full arbitrary-weight bidirectional contraction
-//   Σ_abcd ℓ_abcd · d1_a d1_b d2_c d2_d
-// via a DIFFERENT composition ordering than the production p-primary `Jet4`.
-// This is the truncation-free replacement for the flex jet4 bidirectional's
-// scalar-FD sanity gate (the last FD-limited seam in the #932 tower). It is an
-// ORACLE only — never used on the production sweep — so it lives beside, not
-// inside, the p-primary jet types.
-use gam_math::nested_dual::{Dual2, JetField};
-
 #[cfg(test)]
 mod moment_engine_tests {
     use super::*;
     use crate::cubic_cell_kernel::DenestedCubicCell;
     use crate::marginal_slope_shared::eval_coeff4_at;
+    use gam_math::nested_dual::Dual2;
+
+    /// Lift any flex scalar through one independent second-order family direction.
+    ///
+    /// A channel in `v`, `g`, or `h` carries respectively zero, one, or two outer
+    /// derivatives in addition to its inner homogeneous order. Shifting the Euler
+    /// factors by that outer order is essential: applying the unshifted factors to
+    /// all three fields would silently mis-scale calibration's distinguished
+    /// family derivative. Channels above the row program's certified total order
+    /// four are truncated explicitly.
+    impl<J: FlexJet> FlexJet for Dual2<J> {
+        const ORDER: usize = if J::ORDER >= 2 { 4 } else { J::ORDER + 2 };
+
+        #[inline]
+        fn scale_homogeneous_orders(&self, factors: [f64; 6]) -> Self {
+            let shifted = |outer_order: usize| {
+                std::array::from_fn(|inner_order| {
+                    factors
+                        .get(inner_order + outer_order)
+                        .copied()
+                        .unwrap_or(0.0)
+                })
+            };
+            Self {
+                v: self.v.scale_homogeneous_orders(shifted(0)),
+                g: self.g.scale_homogeneous_orders(shifted(1)),
+                h: self.h.scale_homogeneous_orders(shifted(2)),
+            }
+        }
+    }
 
     #[test]
     fn moving_edge_monomial_flux_is_regular_at_zero_all_orders_932() {
@@ -4650,7 +3698,6 @@ mod moment_engine_tests {
             g: Jet2::from_parts(1.0, &[0.0], &[]),
             h: zero,
         };
-        let scale_ratio = const_jet_like(&template, 1.0);
         let residual =
             calibration_residual_jet(
                 &template,
@@ -4658,7 +3705,6 @@ mod moment_engine_tests {
                 0,
                 &[],
                 &q_jet,
-                &scale_ratio,
                 &CalibrationJetInputs::Cells(Vec::new()),
             );
         let phi = crate::probability::normal_pdf(q);
@@ -6153,288 +5199,6 @@ mod moment_engine_tests {
         );
     }
 
-    fn make_complete_family_map_fixture() -> (SurvivalMarginalSlopeFamily, Vec<ParameterBlockState>)
-    {
-        let mut family = make_ghw_flex_family(1);
-        let knots = Array1::from(vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]);
-        let degree = 3usize;
-        let wiggle_width = time_wiggle_basis_ncols(&knots, degree).expect("timewiggle basis width");
-        let time_width = 1 + wiggle_width;
-        let mut entry_design = Array2::zeros((1, time_width));
-        let mut exit_design = Array2::zeros((1, time_width));
-        let mut derivative_design = Array2::zeros((1, time_width));
-        entry_design[[0, 0]] = 0.25;
-        exit_design[[0, 0]] = 0.45;
-        derivative_design[[0, 0]] = 0.15;
-        family.design_entry = DesignMatrix::from(entry_design);
-        family.design_exit = DesignMatrix::from(exit_design);
-        family.design_derivative_exit = DesignMatrix::from(derivative_design);
-        family.offset_entry = Arc::new(Array1::from(vec![0.20]));
-        family.offset_exit = Arc::new(Array1::from(vec![0.35]));
-        family.derivative_offset_exit = Arc::new(Array1::from(vec![0.80]));
-        family.marginal_design = DesignMatrix::from(
-            Array2::from_shape_vec((1, 1), vec![0.30]).expect("marginal fixture shape"),
-        );
-        family.slope_layout = DesignMatrix::from(
-            Array2::from_shape_vec((1, 1), vec![0.40]).expect("slope fixture shape"),
-        )
-        .into();
-        family.influence_absorber = Some(
-            Array2::from_shape_vec((1, 2), vec![0.20, -0.15]).expect("influence fixture shape"),
-        );
-        family.time_wiggle_knots = Some(knots);
-        family.time_wiggle_degree = Some(degree);
-        family.time_wiggle_ncols = wiggle_width;
-        family.event = Arc::new(Array1::from(vec![1.0]));
-        family.weights = Arc::new(Array1::from(vec![0.9]));
-        family.z =
-            Arc::new(Array2::from_shape_vec((1, 1), vec![0.2]).expect("score fixture shape"));
-        family.gaussian_frailty_sd = Some(0.6);
-
-        let mut beta_time = Array1::zeros(time_width);
-        beta_time[0] = 0.10;
-        for local in 0..wiggle_width {
-            beta_time[1 + local] = 0.006 + 0.002 * local as f64;
-        }
-        let beta_marginal = Array1::from(vec![0.12]);
-        let beta_slope = Array1::from(vec![0.20]);
-        let score_width = family
-            .score_warp
-            .as_ref()
-            .expect("score runtime")
-            .basis_dim();
-        let link_width = family.link_dev.as_ref().expect("link runtime").basis_dim();
-        let beta_score =
-            Array1::from_iter((0..score_width).map(|axis| 0.004 * (1.0 + axis as f64)));
-        let beta_link = Array1::from_iter((0..link_width).map(|axis| -0.003 + 0.001 * axis as f64));
-        let beta_influence = Array1::from(vec![0.03, -0.02]);
-        let time_eta = family.design_exit.dot_row(0, &beta_time) + family.offset_exit[0];
-        let marginal_eta = family.marginal_design.dot_row(0, &beta_marginal);
-        let slope_eta = family
-            .slope_layout
-            .coefficient_design()
-            .dot_row(0, &beta_slope);
-        let states = vec![
-            ParameterBlockState {
-                beta: beta_time,
-                eta: Array1::from(vec![time_eta]),
-            },
-            ParameterBlockState {
-                beta: beta_marginal,
-                eta: Array1::from(vec![marginal_eta]),
-            },
-            ParameterBlockState {
-                beta: beta_slope,
-                eta: Array1::from(vec![slope_eta]),
-            },
-            ParameterBlockState {
-                beta: beta_score,
-                eta: Array1::zeros(1),
-            },
-            ParameterBlockState {
-                beta: beta_link,
-                eta: Array1::zeros(1),
-            },
-            ParameterBlockState {
-                beta: beta_influence,
-                eta: Array1::zeros(1),
-            },
-        ];
-        (family, states)
-    }
-
-    #[test]
-    fn complete_family_map_owns_every_coefficient_block_and_log_sigma_scale_stack() {
-        let (family, states) = make_complete_family_map_fixture();
-        let primary = flex_primary_slices(&family);
-        let slices = block_slices(&family, &states);
-        let sigma = family.gaussian_frailty_sd.expect("fixture sigma");
-        let sigma2 = sigma * sigma;
-        let alpha = sigma2 / (1.0 + sigma2);
-        let scale = family.probit_frailty_scale();
-        let first = FlexFamilyRowDirection {
-            entry: 0.07,
-            exit: -0.04,
-            derivative_exit: 0.03,
-            probit_scale: -scale * alpha,
-        };
-        let second = FlexFamilyRowDirection {
-            entry: -0.02,
-            exit: 0.05,
-            derivative_exit: -0.01,
-            probit_scale: scale * alpha * (3.0 * alpha - 2.0),
-        };
-        let jets = family
-            .build_flex_family_coefficient_jets::<Jet2>(
-                0, &states, &primary, &slices, first, second, None,
-            )
-            .expect("complete family coefficient map");
-        let q = family
-            .row_dynamic_q_geometry(0, &states)
-            .expect("analytic dynamic q geometry");
-        let check = |actual: f64, expected: f64, channel: &str| {
-            let tolerance = 1024.0 * f64::EPSILON * (1.0 + actual.abs().max(expected.abs()));
-            assert!(
-                (actual - expected).abs() <= tolerance,
-                "{channel}: actual={actual:.17e}, expected={expected:.17e}, tolerance={tolerance:.3e}"
-            );
-        };
-        for local in 0..slices.time.len() {
-            let axis = slices.time.start + local;
-            check(jets.q0.v.g[axis], q.dq0_time[local], "q0 time");
-            check(jets.q1.v.g[axis], q.dq1_time[local], "q1 time");
-            check(jets.qd1.v.g[axis], q.dqd1_time[local], "qd1 time");
-        }
-        for local in 0..slices.marginal.len() {
-            let axis = slices.marginal.start + local;
-            check(jets.q0.v.g[axis], q.dq0_marginal[local], "q0 marginal");
-            check(jets.q1.v.g[axis], q.dq1_marginal[local], "q1 marginal");
-            check(jets.qd1.v.g[axis], q.dqd1_marginal[local], "qd1 marginal");
-        }
-        assert_eq!(
-            jets.g.v.g[slices.slope.start],
-            family.slope_layout.coefficient_design().to_dense()[[0, 0]],
-        );
-        let h_primary = primary.h.as_ref().expect("score primary").start;
-        let h_coefficient = slices.score_warp.as_ref().expect("score slice").start;
-        assert_eq!(jets.du[h_primary].v.g[h_coefficient], 1.0);
-        let w_primary = primary.w.as_ref().expect("link primary").start;
-        let w_coefficient = slices.link_dev.as_ref().expect("link slice").start;
-        assert_eq!(jets.du[w_primary].v.g[w_coefficient], 1.0);
-        let influence_primary = primary.infl.expect("influence primary");
-        let influence_range = slices.influence.as_ref().expect("influence slice");
-        assert_eq!(jets.du[influence_primary].v.g[influence_range.start], 0.20);
-        assert_eq!(
-            jets.du[influence_primary].v.g[influence_range.start + 1],
-            -0.15
-        );
-        assert_eq!(jets.scale_ratio.v.value(), 1.0);
-        check(jets.scale_ratio.g.value(), -alpha, "ds/s");
-        check(
-            jets.scale_ratio.h.value(),
-            alpha * (3.0 * alpha - 2.0),
-            "d2s/s",
-        );
-        assert!(jets.scale_ratio.g.g.iter().all(|value| *value == 0.0));
-        assert!(jets.scale_ratio.h.h.iter().all(|value| *value == 0.0));
-    }
-
-    #[test]
-    fn complete_family_row_dual2_jet2_and_jet3_share_channels_without_fd() {
-        let (family, states) = make_complete_family_map_fixture();
-        let slices = block_slices(&family, &states);
-        let scale = family.probit_frailty_scale();
-        let first = FlexFamilyRowDirection {
-            entry: 0.04,
-            exit: -0.03,
-            derivative_exit: 0.02,
-            probit_scale: -0.08 * scale,
-        };
-        let second = FlexFamilyRowDirection {
-            entry: -0.01,
-            exit: 0.025,
-            derivative_exit: 0.015,
-            probit_scale: 0.03 * scale,
-        };
-        let order2 = family
-            .flex_family_direction_row_terms(0, &states, first, second, None)
-            .expect("Dual2<Jet2> family row");
-        let direction =
-            Array1::from_iter((0..slices.total).map(|axis| -0.035 + 0.007 * (axis % 9) as f64));
-        let order3 = family
-            .flex_family_direction_row_terms(0, &states, first, second, Some(&direction))
-            .expect("Dual2<Jet3> family row");
-        let assert_same = |left: &FlexFamilyCoefficientTerms,
-                           right: &FlexFamilyCoefficientTerms,
-                           channel: &str| {
-            assert_eq!(
-                left.objective.to_bits(),
-                right.objective.to_bits(),
-                "{channel} V"
-            );
-            for axis in 0..slices.total {
-                assert_eq!(
-                    left.gradient[axis].to_bits(),
-                    right.gradient[axis].to_bits(),
-                    "{channel} g[{axis}]"
-                );
-                for other in 0..slices.total {
-                    assert_eq!(
-                        left.hessian[[axis, other]].to_bits(),
-                        right.hessian[[axis, other]].to_bits(),
-                        "{channel} H[{axis},{other}]"
-                    );
-                }
-            }
-        };
-        assert_same(&order2.first, &order3.first, "first");
-        assert_same(&order2.second, &order3.second, "second");
-        let drift = order3.directional.expect("nonzero Jet3 beta drift");
-        let expected_value = order2.first.gradient.dot(&direction);
-        let tolerance =
-            |actual: f64, expected: f64| 1.0e-10 * (1.0 + actual.abs().max(expected.abs()));
-        assert!(
-            (drift.objective - expected_value).abs() <= tolerance(drift.objective, expected_value),
-            "family beta drift V {} != g·d {}",
-            drift.objective,
-            expected_value,
-        );
-        for axis in 0..slices.total {
-            let expected_gradient = order2.first.hessian.row(axis).dot(&direction);
-            assert!(
-                (drift.gradient[axis] - expected_gradient).abs()
-                    <= tolerance(drift.gradient[axis], expected_gradient),
-                "family beta drift g[{axis}] {} != H[row]·d {}",
-                drift.gradient[axis],
-                expected_gradient,
-            );
-        }
-        assert!(drift.hessian.iter().all(|value| value.is_finite()));
-        assert!(drift.hessian.iter().any(|value| *value != 0.0));
-
-        // A design direction is not a beta direction: its epsilon seed owns
-        // both X_psi beta and X_psi.  With the fixture's scalar marginal
-        // design this gives two independent analytic identities, including
-        // the pullback-map contribution to the marginal score.
-        let x = family.marginal_design.to_dense()[[0, 0]];
-        let x_psi = 0.17;
-        let beta = states[1].beta[0];
-        let design = family
-            .flex_family_design_direction_row_terms(
-                0,
-                &states,
-                first,
-                second,
-                1,
-                &Array1::from(vec![x_psi]),
-            )
-            .expect("Dual2<Jet3> family-by-design row");
-        assert_same(&order2.first, &design.first, "design first base");
-        assert_same(&order2.second, &design.second, "design second base");
-        let design_drift = design.directional.expect("nonzero design drift");
-        let marginal_axis = slices.marginal.start;
-        let h_psi = x_psi * beta;
-        let expected_design_objective = order2.first.gradient[marginal_axis] * h_psi / x;
-        assert!(
-            (design_drift.objective - expected_design_objective).abs()
-                <= tolerance(design_drift.objective, expected_design_objective),
-            "family-by-design objective {} != analytic {}",
-            design_drift.objective,
-            expected_design_objective,
-        );
-        let expected_design_score = x_psi * order2.first.gradient[marginal_axis] / x
-            + h_psi * order2.first.hessian[[marginal_axis, marginal_axis]] / x;
-        assert!(
-            (design_drift.gradient[marginal_axis] - expected_design_score).abs()
-                <= tolerance(design_drift.gradient[marginal_axis], expected_design_score,),
-            "family-by-design marginal score {} != analytic pullback {}",
-            design_drift.gradient[marginal_axis],
-            expected_design_score,
-        );
-        assert!(design_drift.hessian.iter().all(|value| value.is_finite()));
-        assert!(design_drift.hessian.iter().any(|value| *value != 0.0));
-    }
-
     /// `flex_timepoint_inputs_generic` at Jet4 must match a scalar finite difference
     /// of the real intercept solve with active score-warp and link-deviation primaries.
     #[test]
@@ -6610,7 +5374,6 @@ mod moment_engine_tests {
                 .map(|u| Jet4::primary(0.0, u, p, dir1[u], dir2[u]))
                 .collect();
             let q_jet4 = add_const(&du4[primary.q1], q1);
-            let scale_ratio4 = const_jet_like(&template4, 1.0);
             let residual_probe = |a: &Jet4| {
                 calibration_residual_jet(
                     a,
@@ -6618,7 +5381,6 @@ mod moment_engine_tests {
                     primary.g,
                     &du4,
                     &q_jet4,
-                    &scale_ratio4,
                     &calibration,
                 )
             };
@@ -6677,7 +5439,6 @@ mod moment_engine_tests {
             primary.g,
             primary.infl,
             &q_jet4,
-            &const_jet_like(&template4, 1.0),
             z_obs,
             o_infl,
             obs_coeff,

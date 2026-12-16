@@ -212,7 +212,7 @@ impl<'a> SurvivalFitSearch<'a> {
         }
         // Exact curvature over ψ reads every ψ pair's second-order terms and, armed,
         // the ψ-mixed third information derivatives. Those are served on the rigid frame
-        // and through the time wiggle's ζ composition; where ψ also moves the priced
+        // and by the row composition; where ψ also moves the priced
         // completion, only on the time-constant rigid frame (gam#2765, gam#2893, gam#2930,
         // gam#3061). Declaring curvature elsewhere would refuse every trial point that
         // asks for it.

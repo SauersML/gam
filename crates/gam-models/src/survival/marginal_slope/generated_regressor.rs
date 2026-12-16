@@ -20,10 +20,9 @@
 //! family owes it is the per-row channel
 //! `s_i = ∂(score_β,i)/∂ζ_i`, and that is what this module supplies for the
 //! survival rigid kernel: [`rigid_row_primary_mixed_in_z`] gives the mixed
-//! derivative in PRIMARY coordinates, and the same
-//! `accumulate_dynamic_q_core_gradient` the production gradient uses scatters it
-//! into the β frame — so the sensitivity cannot drift from the score it is a
-//! derivative of.
+//! derivative in PRIMARY coordinates, and the row composition of the production
+//! gradient scatters it into the β frame — so the sensitivity cannot drift from
+//! the score it is a derivative of.
 
 use super::*;
 
@@ -88,14 +87,14 @@ impl SurvivalMarginalSlopeFamily {
                 }
             ));
         }
-        let slices = block_slices(self, block_states);
-        if slices.total != p_beta {
+        let layout_width = block_slices(self, block_states).total;
+        if layout_width != p_beta {
             return Err(format!(
                 "survival marginal-slope generated-regressor frame mismatch: covariance width \
-                 {p_beta} != block layout total {}",
-                slices.total
+                 {p_beta} != block layout total {layout_width}"
             ));
         }
+        let composition = self.row_composition(block_states)?;
         let rows = (0..self.n)
             .into_par_iter()
             .map(|row| -> Result<(usize, Array1<f64>), String> {
@@ -117,20 +116,11 @@ impl SurvivalMarginalSlopeFamily {
                     rigid_row_primary_mixed_in_z::<P, Frame>(&primaries, &inputs)
                         .map(|mixed| Array1::from_vec(mixed.to_vec()))
                 })?;
-                let q_geom = self.row_dynamic_q_geometry(row, block_states)?;
-                // The production gradient accumulator, fed the mixed vector
-                // instead of the primary gradient. It applies the same `-=` the
-                // score does, so the result is `∂(score)/∂ζ` and not
-                // `∂(∇NLL)/∂ζ` — the sign the correction's congruence expects,
-                // and in any case one it is quadratic in.
-                let mixed_view = mixed.view();
-                self.accumulate_dynamic_q_core_gradient(
-                    row,
-                    &slices,
-                    &q_geom,
-                    mixed_view,
-                    &mut sensitivity,
-                )?;
+                // The likelihood gradient is minus the row score, so its derivative in ζ is minus
+                // the pullback of the mixed derivative.
+                composition
+                    .row(row, 1)?
+                    .add_score(-1.0, &mixed, &mut sensitivity);
                 Ok((row, sensitivity))
             })
             .collect::<Result<Vec<_>, String>>()?;

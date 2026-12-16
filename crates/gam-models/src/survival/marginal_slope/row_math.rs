@@ -2091,18 +2091,6 @@ mod test_support {
     }
 }
 
-// ── Eval cache ────────────────────────────────────────────────────────
-
-#[derive(Clone)]
-pub(crate) struct RowPrimaryBase {
-    pub(crate) gradient: Array1<f64>,
-    pub(crate) hessian: Array2<f64>,
-}
-
-pub(crate) struct EvalCache {
-    pub(crate) row_bases: Vec<RowPrimaryBase>,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

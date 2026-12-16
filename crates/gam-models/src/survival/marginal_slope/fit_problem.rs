@@ -958,36 +958,17 @@ impl SurvivalFitProblem {
         if let Some(wiggle) = self.spec.timewiggle_block.as_ref()
             && self.time_wiggle_ncols > 0
         {
-            // The wiggle deforms the time location, so both location blocks' Jacobians
-            // carry its chain rule.
-            let marginal_offset = Arc::new(self.spec.marginal_offset.clone());
-            blocks[0].jacobian_callback = Some(Arc::new(SmsTimewiggleTimeJacobian::new(
+            blocks[0].jacobian_callback = Some(Arc::new(TimeBlockJacobian::new(
                 &time_block.design_entry,
                 &time_block.design_exit,
                 &time_block.design_derivative_exit,
-                &marginal_design.design,
-                Arc::clone(&self.offset_entry),
-                Arc::clone(&self.offset_exit),
-                Arc::clone(&self.derivative_offset_exit),
-                Arc::clone(&marginal_offset),
-                wiggle.knots.clone(),
-                wiggle.degree,
-                self.time_wiggle_ncols,
-                marginal_design.design.ncols(),
-            )));
-            blocks[1].jacobian_callback = Some(Arc::new(SmsTimewiggleMarginalJacobian::new(
-                &time_block.design_entry,
-                &time_block.design_exit,
-                &time_block.design_derivative_exit,
-                &marginal_design.design,
-                Arc::clone(&self.offset_entry),
-                Arc::clone(&self.offset_exit),
-                Arc::clone(&self.derivative_offset_exit),
-                marginal_offset,
-                wiggle.knots.clone(),
-                wiggle.degree,
-                time_dim,
-                self.time_wiggle_ncols,
+                Some(TimeWiggleOrigin {
+                    knots: wiggle.knots.clone(),
+                    degree: wiggle.degree,
+                    entry: &*self.offset_entry + &self.spec.marginal_offset,
+                    exit: &*self.offset_exit + &self.spec.marginal_offset,
+                    exit_rate: self.derivative_offset_exit.to_vec().into(),
+                }),
             )));
         }
         Ok(blocks)

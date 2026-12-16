@@ -8,7 +8,7 @@ impl SurvivalMarginalSlopeFamily {
         &self,
         row: usize,
         block_states: &[ParameterBlockState],
-        q_geom: &SurvivalMarginalSlopeDynamicRow,
+        q_geom: &SurvivalMarginalSlopeDynamicRowValues,
         primary: &FlexPrimarySlices,
     ) -> Result<(f64, Array1<f64>, Array2<f64>), String> {
         self.ensure_scalar_flex_exact_score_geometry(
@@ -27,7 +27,7 @@ impl SurvivalMarginalSlopeFamily {
         &self,
         row: usize,
         block_states: &[ParameterBlockState],
-        q_geom: &SurvivalMarginalSlopeDynamicRowGradient,
+        q_geom: &SurvivalMarginalSlopeDynamicRowValues,
         primary: &FlexPrimarySlices,
     ) -> Result<(f64, Array1<f64>), String> {
         self.ensure_scalar_flex_exact_score_geometry("compute_row_flex_primary_gradient_exact")?;

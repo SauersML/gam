@@ -16,10 +16,10 @@
 //! report — and there are two structurally different kinds of ψ:
 //!
 //! * a **design** axis, which moves one block's design (`X(ψ) = X + ψ·X_ψ`);
-//!   this is the matern/duchon length scale, served by `psi_terms_inner`;
+//!   this is the matern/duchon length scale, moved by the row composition;
 //! * a **baseline** axis, which moves the parametric baseline chart's own
 //!   coordinates and therefore the three offset channels of the location
-//!   index; served by `baseline_exact_joint_psi_terms_with_options`.
+//!   index.
 //!
 //! Nothing compared any of them against a finite difference of the functions
 //! they claim to differentiate. The shipped ψ coverage checks FINITENESS,
@@ -479,7 +479,7 @@ fn hyper_layout(axis: PsiAxis) -> CustomFamilyHyperLayout {
 /// matches these matches the function the criterion is actually built on. The
 /// sign is not cosmetic and is worth stating once:
 ///
-/// * `psi_terms_inner` accumulates the row program's `(nll, ∂nll/∂π, ∂²nll/∂π²)`
+/// * the ψ terms accumulate the row program's `(nll, ∂nll/∂π, ∂²nll/∂π²)`
 ///   tower (`rigid_row_order2` returns the row NEGATIVE log-likelihood), and
 ///   `build_psi_hyper_coords` folds its `objective_psi` into `a` beside
 ///   `+½ βᵀS_ψβ` — so `a` is `∂_ψ(NLL + penalty)`, the criterion's own sign;
@@ -575,11 +575,8 @@ fn analytic_terms(axis: PsiAxis, frame: SlopeFrame) -> (f64, Array1<f64>, Array2
     let states = states_at(&family);
     let terms = match axis {
         PsiAxis::Baseline(index) => family
-            .baseline_exact_joint_psi_terms_with_options(
-                &states,
-                index,
-                &BlockwiseFitOptions::default(),
-            )
+            .psi_workspace_at(&states, &[], &BlockwiseFitOptions::default())
+            .first_order_terms(index)
             .expect("analytic baseline ψ terms")
             .expect("a nonlinear baseline chart publishes ψ terms"),
         design_axis => {
@@ -590,16 +587,13 @@ fn analytic_terms(axis: PsiAxis, frame: SlopeFrame) -> (f64, Array1<f64>, Array2
             let layout = CustomFamilyHyperLayout::new(blocks, Vec::new(), Array1::zeros(1))
                 .expect("one design ψ axis");
             family
-                .psi_terms(&states, layout.design_derivative_blocks(), 0)
+                .psi_workspace_at(&states, layout.design_derivative_blocks(), &BlockwiseFitOptions::default())
+                .first_order_terms(0)
                 .expect("analytic design ψ terms")
                 .expect("a design ψ axis on a supported block publishes terms")
         }
     };
-    let total: usize = states.iter().map(|state| state.beta.len()).sum();
-    let hessian = match terms.hessian_psi_operator.as_ref() {
-        Some(operator) => operator.mul_mat(&Array2::<f64>::eye(total)),
-        None => terms.hessian_psi.clone(),
-    };
+    let hessian = terms.hessian_psi;
     (terms.objective_psi, terms.score_psi.clone(), hessian)
 }
 
@@ -733,7 +727,8 @@ fn a_slope_design_psi_on_a_follow_up_varying_slope_is_refused_2765() {
     let states = states_at(&family);
     let layout = hyper_layout(PsiAxis::SlopeDesign);
     let error = family
-        .psi_terms(&states, layout.design_derivative_blocks(), 0)
+        .psi_workspace_at(&states, layout.design_derivative_blocks(), &BlockwiseFitOptions::default())
+        .first_order_terms(0)
         .expect_err("a slope design ψ has no lowering into the follow-up frame");
     assert!(
         error.contains("follow-up-varying slope"),
@@ -862,19 +857,13 @@ fn a_constant_follow_up_margin_reproduces_the_static_frame_2765() {
     for axis in 0..3 {
         let options = BlockwiseFitOptions::default();
         let want = static_family
-            .baseline_exact_joint_psi_terms_with_options(
-                &states_at(&static_family),
-                axis,
-                &options,
-            )
+            .psi_workspace_at(&states_at(&static_family), &[], &options)
+            .first_order_terms(axis)
             .expect("static baseline ψ terms")
             .expect("terms");
         let got = degenerate
-            .baseline_exact_joint_psi_terms_with_options(
-                &states_at(&degenerate),
-                axis,
-                &options,
-            )
+            .psi_workspace_at(&states_at(&degenerate), &[], &options)
+            .first_order_terms(axis)
             .expect("degenerate follow-up baseline ψ terms")
             .expect("terms");
 
@@ -882,11 +871,7 @@ fn a_constant_follow_up_margin_reproduces_the_static_frame_2765() {
             .iter()
             .map(|state| state.beta.len())
             .sum::<usize>();
-        let dense = |terms: &ExactNewtonJointPsiTerms| match terms.hessian_psi_operator.as_ref() {
-            Some(operator) => operator.mul_mat(&Array2::<f64>::eye(total)),
-            None => terms.hessian_psi.clone(),
-        };
-        let (want_h, got_h) = (dense(&want), dense(&got));
+        let (want_h, got_h) = (&want.hessian_psi, &got.hessian_psi);
 
         let scale = want.objective_psi.abs().max(1e-12);
         assert!(
@@ -945,16 +930,13 @@ fn a_zero_psi_design_derivative_publishes_zero_terms_2765() {
         Vec::new(),
     ];
     let terms = family
-        .psi_terms(&states, &blocks, 0)
+        .psi_workspace_at(&states, &blocks, &BlockwiseFitOptions::default())
+        .first_order_terms(0)
         .expect("zero ψ terms")
         .expect("a design ψ axis publishes terms even when its derivative vanishes");
     assert_eq!(terms.objective_psi, 0.0);
     assert!(terms.score_psi.iter().all(|value| *value == 0.0));
-    let total: usize = states.iter().map(|state| state.beta.len()).sum();
-    let hessian = match terms.hessian_psi_operator.as_ref() {
-        Some(operator) => operator.mul_mat(&Array2::<f64>::eye(total)),
-        None => terms.hessian_psi.clone(),
-    };
+    let hessian = terms.hessian_psi;
     assert!(hessian.iter().all(|value| *value == 0.0));
 }
 
@@ -1037,14 +1019,12 @@ fn slope_design_psi_on_a_follow_up_margin_matches_finite_difference_2767() {
         "the fixture must run the six-primary frame"
     );
     let terms = family
-        .psi_terms(&states, &blocks, 0)
+        .psi_workspace_at(&states, &blocks, &BlockwiseFitOptions::default())
+        .first_order_terms(0)
         .expect("follow-up slope design ψ terms")
         .expect("a slope design ψ on a follow-up margin publishes terms");
     let total: usize = states.iter().map(|state| state.beta.len()).sum();
-    let hessian_psi = match terms.hessian_psi_operator.as_ref() {
-        Some(operator) => operator.mul_mat(&Array2::<f64>::eye(total)),
-        None => terms.hessian_psi.clone(),
-    };
+    let hessian_psi = terms.hessian_psi;
 
     let evaluate = |t: f64| {
         let (family, states) = tensored_slope_family_at(t);
@@ -1191,17 +1171,6 @@ fn grade_log_sigma_terms(
     }
 }
 
-fn dense_psi_hessian(
-    operator: Option<&Arc<dyn HyperOperator>>,
-    dense: &Array2<f64>,
-    total: usize,
-) -> Array2<f64> {
-    match operator {
-        Some(operator) => operator.mul_mat(&Array2::<f64>::eye(total)),
-        None => dense.clone(),
-    }
-}
-
 /// `∂_{log σ}` of the family objective, score and joint Hessian, in both slope frames.
 #[test]
 fn log_sigma_psi_terms_match_finite_difference_2767() {
@@ -1210,19 +1179,13 @@ fn log_sigma_psi_terms_match_finite_difference_2767() {
     for frame in [SlopeFrame::Static, SlopeFrame::FollowUpVarying, SlopeFrame::Anchored] {
         let (family, beta) = frailty_family_at(frame, log_sigma);
         let states = states_at_beta(&family, &beta);
-        let terms = family
-            .sigma_exact_joint_psi_terms_with_options(&states, &drift_specs(&family), &options)
-            .expect("log-sigma ψ terms")
-            .expect("a rigid marginal-slope family publishes log-sigma ψ terms");
-        let hessian = dense_psi_hessian(
-            terms.hessian_psi_operator.as_ref(),
-            &terms.hessian_psi,
-            beta.len(),
-        );
+        let (objective, score, hessian) = family
+            .sigma_joint_terms(&states, false, &options)
+            .expect("log-sigma ψ terms");
         grade_log_sigma_terms(
             &format!("{} log-sigma first order", frame.label()),
-            terms.objective_psi,
-            &terms.score_psi,
+            objective,
+            &score,
             &hessian,
             |t| frailty_objective_score_hessian(frame, log_sigma + t),
         );
@@ -1238,38 +1201,19 @@ fn log_sigma_psi_second_order_terms_match_finite_difference_2767() {
     for frame in [SlopeFrame::Static, SlopeFrame::FollowUpVarying, SlopeFrame::Anchored] {
         let (family, beta) = frailty_family_at(frame, log_sigma);
         let states = states_at_beta(&family, &beta);
-        let terms = family
-            .sigma_exact_joint_psisecond_order_terms_with_options(&states, &options)
-            .expect("log-sigma second-order ψ terms")
-            .expect("a rigid marginal-slope family publishes log-sigma second-order terms");
-        let total = beta.len();
-        let hessian = dense_psi_hessian(
-            terms.hessian_psi_psi_operator.as_ref(),
-            &terms.hessian_psi_psi,
-            total,
-        );
+        let (objective, score, hessian) = family
+            .sigma_joint_terms(&states, true, &options)
+            .expect("log-sigma second-order ψ terms");
         grade_log_sigma_terms(
             &format!("{} log-sigma second order", frame.label()),
-            terms.objective_psi_psi,
-            &terms.score_psi_psi,
+            objective,
+            &score,
             &hessian,
             |t| {
                 let (family, beta) = frailty_family_at(frame, log_sigma + t);
-                let states = states_at_beta(&family, &beta);
-                let first = family
-                    .sigma_exact_joint_psi_terms_with_options(
-                        &states,
-                        &drift_specs(&family),
-                        &options,
-                    )
+                family
+                    .sigma_joint_terms(&states_at_beta(&family, &beta), false, &options)
                     .expect("log-sigma ψ terms")
-                    .expect("a rigid marginal-slope family publishes log-sigma ψ terms");
-                let hessian = dense_psi_hessian(
-                    first.hessian_psi_operator.as_ref(),
-                    &first.hessian_psi,
-                    total,
-                );
-                (first.objective_psi, first.score_psi, hessian)
             },
         );
     }
@@ -1745,25 +1689,18 @@ fn baseline_psi_by_beta_third_information_matches_finite_difference_2765() {
         let (family, beta) = drift_family_and_states(frame);
         for baseline_axis in 0..3 {
             let analytic = family
-                .baseline_exact_joint_psihessian_second_directional_derivative_all_beta_axes_with_options(
-                    &states_at_beta(&family, &beta),
-                    baseline_axis,
-                    &direction,
-                    &options,
-                )
-                .expect("baseline-by-coefficient third information derivative");
+                .psi_workspace_at(&states_at_beta(&family, &beta), &[], &options)
+                .hessian_second_directional_derivative_all_beta_axes(baseline_axis, &direction)
+                .expect("baseline-by-coefficient third information derivative")
+                .expect("a chart axis publishes its third information derivative");
             grade_all_beta_axes(
                 &format!("{}/baseline {baseline_axis} by beta", frame.label()),
                 &analytic,
                 &beta,
                 |displaced| {
                     family
-                        .baseline_exact_joint_psihessian_directional_derivative_with_options(
-                            &states_at_beta(&family, displaced),
-                            baseline_axis,
-                            &direction,
-                            &options,
-                        )
+                        .psi_workspace_at(&states_at_beta(&family, displaced), &[], &options)
+                        .hessian_drift(baseline_axis, &direction)
                         .expect("baseline ψ Hessian drift")
                         .expect("a rigid baseline chart publishes its ψ Hessian drift")
                 },
@@ -1786,13 +1723,8 @@ fn design_psi_by_beta_third_information_matches_finite_difference_2765() {
         let layout = hyper_layout(axis);
         let (family, beta) = drift_family_and_states(frame);
         let analytic = family
-            .design_psi_hessian_second_directional_derivative_all_beta_axes_with_options(
-                &states_at_beta(&family, &beta),
-                layout.design_derivative_blocks(),
-                0,
-                &direction,
-                &options,
-            )
+            .psi_workspace_at(&states_at_beta(&family, &beta), layout.design_derivative_blocks(), &options)
+            .hessian_second_directional_derivative_all_beta_axes(0, &direction)
             .expect("design-by-coefficient third information derivative")
             .expect("a design ψ axis on a supported block publishes its third information derivative");
         grade_all_beta_axes(
@@ -1801,13 +1733,8 @@ fn design_psi_by_beta_third_information_matches_finite_difference_2765() {
             &beta,
             |displaced| {
                 family
-                    .psi_hessian_directional_derivative_with_options(
-                        &states_at_beta(&family, displaced),
-                        layout.design_derivative_blocks(),
-                        0,
-                        &direction,
-                        &options,
-                    )
+                    .psi_workspace_at(&states_at_beta(&family, displaced), layout.design_derivative_blocks(), &options)
+                    .hessian_drift(0, &direction)
                     .expect("design ψ Hessian drift")
                     .expect("a design ψ axis on a supported block publishes its Hessian drift")
             },
@@ -1836,13 +1763,8 @@ fn anchored_design_psi_hessian_drift_matches_finite_difference_3123() {
             "{axis:?}: the fixture must run the anchored frame"
         );
         let analytic = family
-            .psi_hessian_directional_derivative_with_options(
-                &states_at_beta(&family, &beta),
-                layout.design_derivative_blocks(),
-                0,
-                &direction,
-                &options,
-            )
+            .psi_workspace_at(&states_at_beta(&family, &beta), layout.design_derivative_blocks(), &options)
+            .hessian_drift(0, &direction)
             .expect("design ψ Hessian drift")
             .expect("a design ψ axis on a supported block publishes its Hessian drift");
         let dim = beta.len();
@@ -1851,13 +1773,11 @@ fn anchored_design_psi_hessian_drift_matches_finite_difference_3123() {
             let displaced = &beta + &(&direction * t);
             let states = states_at_beta(&family, &displaced);
             let terms = family
-                .psi_terms(&states, layout.design_derivative_blocks(), 0)
+                .psi_workspace_at(&states, layout.design_derivative_blocks(), &BlockwiseFitOptions::default())
+                .first_order_terms(0)
                 .expect("analytic design ψ terms")
                 .expect("a design ψ axis on a supported block publishes terms");
-            match terms.hessian_psi_operator.as_ref() {
-                Some(operator) => operator.mul_mat(&Array2::<f64>::eye(dim)),
-                None => terms.hessian_psi.clone(),
-            }
+            terms.hessian_psi
         };
         let h = 1e-3;
         let (coarse_plus, coarse_minus) = (psi_hessian_at(h), psi_hessian_at(-h));
@@ -1913,15 +1833,9 @@ fn design_psi_pair_third_information_matches_finite_difference_2765() {
         (SlopeFrame::FollowUpVarying, 0, 0),
     ] {
         let (family, beta) = drift_family_and_states(frame);
-        let total = beta.len();
         let analytic = family
-            .design_psi_pair_hessian_directional_derivative_all_beta_axes_with_options(
-                &states_at_beta(&family, &beta),
-                &blocks,
-                psi_i,
-                psi_j,
-                &options,
-            )
+            .psi_workspace_at(&states_at_beta(&family, &beta), &blocks, &options)
+            .second_order_hessian_directional_derivative_all_beta_axes(psi_i, psi_j)
             .expect("design-pair third information derivative")
             .expect("a design pair on supported blocks publishes its third information derivative");
         grade_all_beta_axes(
@@ -1930,20 +1844,11 @@ fn design_psi_pair_third_information_matches_finite_difference_2765() {
             &beta,
             |displaced| {
                 let terms = family
-                    .psi_second_order_terms_inner_with_options(
-                        &states_at_beta(&family, displaced),
-                        &blocks,
-                        psi_i,
-                        psi_j,
-                        None,
-                        &options,
-                    )
+                    .psi_workspace_at(&states_at_beta(&family, displaced), &blocks, &options)
+                    .second_order_terms(psi_i, psi_j)
                     .expect("design pair terms")
                     .expect("a design pair on supported blocks publishes its terms");
-                match terms.hessian_psi_psi_operator.as_ref() {
-                    Some(operator) => operator.mul_mat(&Array2::<f64>::eye(total)),
-                    None => terms.hessian_psi_psi.clone(),
-                }
+                terms.hessian_psi_psi
             },
         );
     }
@@ -1994,13 +1899,8 @@ fn design_contracted_trace_hessian_psi_matches_column_contraction_2930() {
             let mut unit = Array1::<f64>::zeros(total);
             unit[b] = 1.0;
             let columns = family
-                .design_psi_hessian_second_directional_derivative_all_beta_axes_with_options(
-                    &states,
-                    layout.design_derivative_blocks(),
-                    0,
-                    &unit,
-                    &options,
-                )
+                .psi_workspace_at(&states, layout.design_derivative_blocks(), &options)
+                .hessian_second_directional_derivative_all_beta_axes(0, &unit)
                 .expect("column-by-column design third information derivative")
                 .expect("a design ψ axis publishes its third information derivative");
             for a in 0..total {
@@ -2095,13 +1995,8 @@ fn design_contracted_trace_hessian_psi_pair_matches_finite_difference_2930() {
             .expect("a design pair on the rigid frame serves the pair contraction");
         let contracted_at = |displaced: &Array1<f64>| -> Array1<f64> {
             let axes = family
-                .design_psi_pair_hessian_directional_derivative_all_beta_axes_with_options(
-                    &states_at_beta(&family, displaced),
-                    &blocks,
-                    psi_i,
-                    psi_j,
-                    &options,
-                )
+                .psi_workspace_at(&states_at_beta(&family, displaced), &blocks, &options)
+                .second_order_hessian_directional_derivative_all_beta_axes(psi_i, psi_j)
                 .expect("design-pair third information derivative")
                 .expect("a design pair on supported blocks publishes its third information derivative");
             Array1::from_iter(axes.iter().map(|matrix| (&weight * matrix).sum()))
@@ -2325,13 +2220,10 @@ fn baseline_contracted_trace_hessian_psi_pair_matches_finite_difference_2930() {
             &beta,
             |displaced| {
                 let axes = family
-                    .baseline_exact_joint_psisecond_order_hessian_directional_derivative_all_beta_axes_with_options(
-                        &states_at_beta(&family, displaced),
-                        axis,
-                        other_axis,
-                        &options,
-                    )
-                    .expect("chart-pair third information derivative");
+                    .psi_workspace_at(&states_at_beta(&family, displaced), &[], &options)
+                    .second_order_hessian_directional_derivative_all_beta_axes(axis, other_axis)
+                    .expect("chart-pair third information derivative")
+                    .expect("a chart pair publishes its third information derivative");
                 Array1::from_iter(axes.iter().map(|matrix| (&weight * matrix).sum()))
             },
         );
@@ -2371,13 +2263,10 @@ fn baseline_psi_pair_gate_rejects_a_dropped_second_chart_shift_2930() {
             .expect("pair contraction with the second chart shift dropped");
         let contracted_at = |displaced: &Array1<f64>| {
             let axes = family
-                .baseline_exact_joint_psisecond_order_hessian_directional_derivative_all_beta_axes_with_options(
-                    &states_at_beta(&family, displaced),
-                    axis,
-                    other_axis,
-                    &options,
-                )
-                .expect("chart-pair third information derivative");
+                .psi_workspace_at(&states_at_beta(&family, displaced), &[], &options)
+                .second_order_hessian_directional_derivative_all_beta_axes(axis, other_axis)
+                .expect("chart-pair third information derivative")
+                .expect("a chart pair publishes its third information derivative");
             Array1::from_iter(axes.iter().map(|matrix| (&weight * matrix).sum()))
         };
         let scale = max_abs(dropped.iter());
@@ -2414,34 +2303,23 @@ fn baseline_psi_pair_third_information_matches_finite_difference_2765() {
     let options = BlockwiseFitOptions::default();
     for frame in [SlopeFrame::Static, SlopeFrame::FollowUpVarying] {
         let (family, beta) = drift_family_and_states(frame);
-        let total = beta.len();
         for (axis, other_axis) in [(0, 0), (1, 1), (0, 2), (1, 2)] {
             let analytic = family
-                .baseline_exact_joint_psisecond_order_hessian_directional_derivative_all_beta_axes_with_options(
-                    &states_at_beta(&family, &beta),
-                    axis,
-                    other_axis,
-                    &options,
-                )
-                .expect("baseline-pair third information derivative");
+                .psi_workspace_at(&states_at_beta(&family, &beta), &[], &options)
+                .second_order_hessian_directional_derivative_all_beta_axes(axis, other_axis)
+                .expect("baseline-pair third information derivative")
+                .expect("a chart pair publishes its third information derivative");
             grade_all_beta_axes(
                 &format!("{}/baseline pair ({axis},{other_axis})", frame.label()),
                 &analytic,
                 &beta,
                 |displaced| {
                     let terms = family
-                        .baseline_exact_joint_psisecond_order_terms_with_options(
-                            &states_at_beta(&family, displaced),
-                            axis,
-                            other_axis,
-                            &options,
-                        )
+                        .psi_workspace_at(&states_at_beta(&family, displaced), &[], &options)
+                        .second_order_terms(axis, other_axis)
                         .expect("baseline pair terms")
                         .expect("a rigid baseline chart publishes its pair terms");
-                    match terms.hessian_psi_psi_operator.as_ref() {
-                        Some(operator) => operator.mul_mat(&Array2::<f64>::eye(total)),
-                        None => terms.hessian_psi_psi.clone(),
-                    }
+                    terms.hessian_psi_psi
                 },
             );
         }
@@ -2650,17 +2528,13 @@ fn anchored_third_information_gate_rejects_the_closed_form_and_a_dropped_sixth_o
 fn anchored_baseline_psi_third_information_matches_finite_difference_2945() {
     let options = BlockwiseFitOptions::default();
     let (family, beta) = drift_family_and_states(SlopeFrame::Anchored);
-    let total = beta.len();
     let (direction, _) = anchored_directions();
     for axis in 0..3 {
         let analytic = family
-            .baseline_exact_joint_psihessian_second_directional_derivative_all_beta_axes_with_options(
-                &states_at_beta(&family, &beta),
-                axis,
-                &direction,
-                &options,
-            )
-            .expect("anchored baseline-by-coefficient third information derivative");
+            .psi_workspace_at(&states_at_beta(&family, &beta), &[], &options)
+            .hessian_second_directional_derivative_all_beta_axes(axis, &direction)
+            .expect("anchored baseline-by-coefficient third information derivative")
+            .expect("a chart axis publishes its third information derivative");
         grade_all_beta_axes_on_derived_band(
             &format!("anchored-slope/baseline {axis} by beta"),
             &analytic,
@@ -2668,12 +2542,8 @@ fn anchored_baseline_psi_third_information_matches_finite_difference_2945() {
             ANCHORED_HOOK_SUMMANDS,
             |displaced| {
                 family
-                    .baseline_exact_joint_psihessian_directional_derivative_with_options(
-                        &states_at_beta(&family, displaced),
-                        axis,
-                        &direction,
-                        &options,
-                    )
+                    .psi_workspace_at(&states_at_beta(&family, displaced), &[], &options)
+                    .hessian_drift(axis, &direction)
                     .expect("anchored baseline ψ Hessian drift")
                     .expect("the anchored chart publishes its ψ Hessian drift")
             },
@@ -2681,13 +2551,10 @@ fn anchored_baseline_psi_third_information_matches_finite_difference_2945() {
     }
     for (axis, other_axis) in [(0, 0), (1, 1), (0, 2), (1, 2)] {
         let analytic = family
-            .baseline_exact_joint_psisecond_order_hessian_directional_derivative_all_beta_axes_with_options(
-                &states_at_beta(&family, &beta),
-                axis,
-                other_axis,
-                &options,
-            )
-            .expect("anchored baseline-pair third information derivative");
+            .psi_workspace_at(&states_at_beta(&family, &beta), &[], &options)
+            .second_order_hessian_directional_derivative_all_beta_axes(axis, other_axis)
+            .expect("anchored baseline-pair third information derivative")
+            .expect("a chart pair publishes its third information derivative");
         grade_all_beta_axes_on_derived_band(
             &format!("anchored-slope/baseline pair ({axis},{other_axis})"),
             &analytic,
@@ -2695,18 +2562,11 @@ fn anchored_baseline_psi_third_information_matches_finite_difference_2945() {
             ANCHORED_HOOK_SUMMANDS,
             |displaced| {
                 let terms = family
-                    .baseline_exact_joint_psisecond_order_terms_with_options(
-                        &states_at_beta(&family, displaced),
-                        axis,
-                        other_axis,
-                        &options,
-                    )
+                    .psi_workspace_at(&states_at_beta(&family, displaced), &[], &options)
+                    .second_order_terms(axis, other_axis)
                     .expect("anchored baseline pair terms")
                     .expect("the anchored chart publishes its pair terms");
-                match terms.hessian_psi_psi_operator.as_ref() {
-                    Some(operator) => operator.mul_mat(&Array2::<f64>::eye(total)),
-                    None => terms.hessian_psi_psi.clone(),
-                }
+                terms.hessian_psi_psi
             },
         );
     }
@@ -2719,34 +2579,22 @@ fn anchored_baseline_psi_third_information_matches_finite_difference_2945() {
 fn anchored_design_psi_hessian_drift_matches_finite_difference_2945() {
     let options = BlockwiseFitOptions::default();
     let (family, beta) = drift_family_and_states(SlopeFrame::Anchored);
-    let total = beta.len();
     let (direction, _) = anchored_directions();
     for axis in [PsiAxis::MarginalDesign, PsiAxis::SlopeDesign] {
         let layout = hyper_layout(axis);
         let analytic = family
-            .psi_hessian_directional_derivative_with_options(
-                &states_at_beta(&family, &beta),
-                layout.design_derivative_blocks(),
-                0,
-                &direction,
-                &options,
-            )
+            .psi_workspace_at(&states_at_beta(&family, &beta), layout.design_derivative_blocks(), &options)
+            .hessian_drift(0, &direction)
             .expect("anchored design ψ Hessian drift")
             .expect("a design ψ axis on the anchored frame publishes its Hessian drift");
         let stencil = derived_difference_stencil(|t| {
             let displaced = &beta + &(&direction * t);
             let terms = family
-                .psi_terms(
-                    &states_at_beta(&family, &displaced),
-                    layout.design_derivative_blocks(),
-                    0,
-                )
+                .psi_workspace_at(&states_at_beta(&family, &displaced), layout.design_derivative_blocks(), &BlockwiseFitOptions::default())
+                .first_order_terms(0)
                 .expect("anchored design ψ terms")
                 .expect("a design ψ axis on the anchored frame publishes terms");
-            match terms.hessian_psi_operator.as_ref() {
-                Some(operator) => operator.mul_mat(&Array2::<f64>::eye(total)),
-                None => terms.hessian_psi.clone(),
-            }
+            terms.hessian_psi
         });
         let scale = max_abs(analytic.iter());
         assert!(scale > 1e-8, "{axis:?}: the drift is identically zero, so it grades nothing");
@@ -2771,18 +2619,12 @@ fn anchored_design_psi_hessian_drift_matches_finite_difference_2945() {
 fn anchored_design_psi_third_information_matches_finite_difference_2945() {
     let options = BlockwiseFitOptions::default();
     let (family, beta) = drift_family_and_states(SlopeFrame::Anchored);
-    let total = beta.len();
     let (direction, _) = anchored_directions();
     for axis in [PsiAxis::MarginalDesign, PsiAxis::SlopeDesign] {
         let layout = hyper_layout(axis);
         let analytic = family
-            .design_psi_hessian_second_directional_derivative_all_beta_axes_with_options(
-                &states_at_beta(&family, &beta),
-                layout.design_derivative_blocks(),
-                0,
-                &direction,
-                &options,
-            )
+            .psi_workspace_at(&states_at_beta(&family, &beta), layout.design_derivative_blocks(), &options)
+            .hessian_second_directional_derivative_all_beta_axes(0, &direction)
             .expect("anchored design-by-coefficient third information derivative")
             .expect("a design ψ axis on the anchored frame publishes its third information derivative");
         grade_all_beta_axes_on_derived_band(
@@ -2792,13 +2634,8 @@ fn anchored_design_psi_third_information_matches_finite_difference_2945() {
             ANCHORED_HOOK_SUMMANDS,
             |displaced| {
                 family
-                    .psi_hessian_directional_derivative_with_options(
-                        &states_at_beta(&family, displaced),
-                        layout.design_derivative_blocks(),
-                        0,
-                        &direction,
-                        &options,
-                    )
+                    .psi_workspace_at(&states_at_beta(&family, displaced), layout.design_derivative_blocks(), &options)
+                    .hessian_drift(0, &direction)
                     .expect("anchored design ψ Hessian drift")
                     .expect("a design ψ axis on the anchored frame publishes its Hessian drift")
             },
@@ -2807,13 +2644,8 @@ fn anchored_design_psi_third_information_matches_finite_difference_2945() {
     let blocks = two_design_axis_blocks();
     for (psi_i, psi_j) in [(0, 0), (0, 1), (1, 1)] {
         let analytic = family
-            .design_psi_pair_hessian_directional_derivative_all_beta_axes_with_options(
-                &states_at_beta(&family, &beta),
-                &blocks,
-                psi_i,
-                psi_j,
-                &options,
-            )
+            .psi_workspace_at(&states_at_beta(&family, &beta), &blocks, &options)
+            .second_order_hessian_directional_derivative_all_beta_axes(psi_i, psi_j)
             .expect("anchored design-pair third information derivative")
             .expect("a design pair on the anchored frame publishes its third information derivative");
         grade_all_beta_axes_on_derived_band(
@@ -2823,20 +2655,11 @@ fn anchored_design_psi_third_information_matches_finite_difference_2945() {
             ANCHORED_HOOK_SUMMANDS,
             |displaced| {
                 let terms = family
-                    .psi_second_order_terms_inner_with_options(
-                        &states_at_beta(&family, displaced),
-                        &blocks,
-                        psi_i,
-                        psi_j,
-                        None,
-                        &options,
-                    )
+                    .psi_workspace_at(&states_at_beta(&family, displaced), &blocks, &options)
+                    .second_order_terms(psi_i, psi_j)
                     .expect("anchored design pair terms")
                     .expect("a design pair on the anchored frame publishes its terms");
-                match terms.hessian_psi_psi_operator.as_ref() {
-                    Some(operator) => operator.mul_mat(&Array2::<f64>::eye(total)),
-                    None => terms.hessian_psi_psi.clone(),
-                }
+                terms.hessian_psi_psi
             },
         );
     }
@@ -2899,40 +2722,33 @@ fn design_psi_pair_completion_inputs_match_their_psi_differences_2627() {
         });
         let contraction_scale = max_abs(pair_contraction.iter());
         let pair_terms = family
-            .psi_second_order_terms_inner_with_options(&states, &blocks, psi_i, psi_j, None, &options)
+            .psi_workspace_at(&states, &blocks, &options)
+            .second_order_terms(psi_i, psi_j)
             .expect("design pair terms")
             .expect("a design pair on supported blocks publishes its terms");
-        let pair_hessian = dense_psi_hessian(
-            pair_terms.hessian_psi_psi_operator.as_ref(),
-            &pair_terms.hessian_psi_psi,
-            total,
-        );
+        let pair_hessian = pair_terms.hessian_psi_psi;
         let hessian_stencil = derived_difference_stencil(|t| {
             let displaced = family_along(axis_j, t);
             let terms = displaced
-                .psi_terms(&states_at_beta(&displaced, &beta), &blocks, psi_i)
+                .psi_workspace_at(&states_at_beta(&displaced, &beta), &blocks, &BlockwiseFitOptions::default())
+                .first_order_terms(psi_i)
                 .expect("displaced design ψ terms")
                 .expect("a design ψ axis on a supported block publishes terms");
-            dense_psi_hessian(terms.hessian_psi_operator.as_ref(), &terms.hessian_psi, total)
+            terms.hessian_psi
         });
         let hessian_scale = max_abs(pair_hessian.iter());
         // The third input: the coefficient-axis derivatives `∂²_ψψ H²[e_a]` the pair reads
         // where the gate or floor moves, against the ψ_j-difference of `∂_ψ H²[e_a]`.
         let pair_axes = family
-            .design_psi_pair_hessian_directional_derivative_all_beta_axes_with_options(
-                &states, &blocks, psi_i, psi_j, &options,
-            )
+            .psi_workspace_at(&states, &blocks, &options)
+            .second_order_hessian_directional_derivative_all_beta_axes(psi_i, psi_j)
             .expect("design-pair third information derivative")
             .expect("a design pair on supported blocks publishes its third information derivative");
         let axes_stencil = derived_difference_stencil(|t| {
             let displaced = family_along(axis_j, t);
             displaced
-                .psi_hessian_directional_derivatives_all_beta_axes_with_options(
-                    &states_at_beta(&displaced, &beta),
-                    &blocks,
-                    psi_i,
-                    &options,
-                )
+                .psi_workspace_at(&states_at_beta(&displaced, &beta), &blocks, &options)
+                .hessian_drifts(psi_i)
                 .expect("displaced design ψ axis derivatives")
                 .expect("a design ψ axis on a supported block publishes its axis derivatives")
         });

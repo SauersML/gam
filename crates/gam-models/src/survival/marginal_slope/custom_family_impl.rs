@@ -41,31 +41,14 @@ impl crate::custom_family::JeffreysThirdInformationDerivative for SurvivalMargin
         if specs.len() != states.len() {
             return Err("survival third information derivative block count mismatch".into());
         }
-        // A time wiggle takes the ζ composition of `timewiggle_third` on every frame it serves,
-        // from the FLEX base or the rigid closed-form fifth derivatives (gam#2893).
-        if self.flex_timewiggle_active() {
-            return if self.timewiggle_zeta_fifth_available() {
-                self.exact_newton_joint_hessian_third_directional_derivative_timewiggle_all_axes(
-                    states, u, v,
-                )
-                .map(Some)
-            } else {
-                Ok(None)
-            };
-        }
-        if self.per_z_slope_active() || self.influence_absorber.is_some() {
+        if self.per_z_slope_active() {
             return Ok(None);
         }
-        // The flex program carries a declared latent law through its own
-        // anchored timepoints (gam#2948), so it serves either law. The rigid
-        // frames below serve either law too: the Gaussian lowering's closed
-        // form, or the anchor's Taylor tables on a declared law (gam#2945).
-        if self.effective_flex_active(states)? {
-            return self
-                .exact_newton_joint_hessian_third_directional_derivative_flex_no_wiggle_all_axes(
-                    states, u, v,
-                )
-                .map(Some);
+        if self.composed() {
+            return self.row_composition(states)?.sweep(
+                &[u, v].map(JointAxis::Coefficients),
+                &BlockwiseFitOptions::default(),
+            );
         }
         in_slope_frame!(self, P, Frame, {
             let kernel =
@@ -173,6 +156,22 @@ impl crate::custom_family::JeffreysArming for SurvivalMarginalSlopeFamily {
     }
 }
 
+impl SurvivalMarginalSlopeFamily {
+    fn psi_workspace(
+        &self,
+        block_states: &[ParameterBlockState],
+        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
+        options: &BlockwiseFitOptions,
+    ) -> Result<SurvivalMarginalSlopePsiWorkspace, String> {
+        SurvivalMarginalSlopePsiWorkspace::new(
+            self.clone(),
+            block_states.to_vec(),
+            hyper_layout.clone(),
+            options.clone(),
+        )
+    }
+}
+
 impl CustomFamily for SurvivalMarginalSlopeFamily {
     // Survival marginal-slope fits have a genuine under-identification regime
     // (near-collinear clustered-PC trends). The self-limiting Jeffreys/Firth
@@ -271,24 +270,26 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         let mut q1 = Vec::with_capacity(self.n);
         let mut qd1 = Vec::with_capacity(self.n);
         let timewiggle_primary_rows = if self.flex_timewiggle_active() {
-            let p_time = block_states[0].beta.len();
-            let p_marginal = block_states[1].beta.len();
-            let mut time_rows = Array2::<f64>::zeros((3 * self.n, p_time));
-            let mut marginal_rows = Array2::<f64>::zeros((3 * self.n, p_marginal));
+            let slices = block_slices(self, block_states);
+            let mut time_rows = Array2::<f64>::zeros((3 * self.n, slices.time.len()));
+            let mut marginal_rows = Array2::<f64>::zeros((3 * self.n, slices.marginal.len()));
+            let composition = self.row_composition(block_states)?;
             for row in 0..self.n {
-                let values = self.row_dynamic_q_gradient(row, block_states)?;
+                let zeta = composition.row(row, 1)?;
+                let values = zeta.q_values();
                 q0.push(values.q0);
                 q1.push(values.q1);
                 qd1.push(values.qd1);
-                for column in 0..p_time {
-                    time_rows[[row, column]] = values.dq0_time[column];
-                    time_rows[[self.n + row, column]] = values.dq1_time[column];
-                    time_rows[[2 * self.n + row, column]] = values.dqd1_time[column];
-                }
-                for column in 0..p_marginal {
-                    marginal_rows[[row, column]] = values.dq0_marginal[column];
-                    marginal_rows[[self.n + row, column]] = values.dq1_marginal[column];
-                    marginal_rows[[2 * self.n + row, column]] = values.dqd1_marginal[column];
+                let jacobian = zeta.primary_jacobian();
+                for primary in [PRIMARY_Q0, PRIMARY_Q1, PRIMARY_QD1] {
+                    let columns = jacobian.row(primary);
+                    let target = primary * self.n + row;
+                    time_rows
+                        .row_mut(target)
+                        .assign(&columns.slice(s![slices.time.clone()]));
+                    marginal_rows
+                        .row_mut(target)
+                        .assign(&columns.slice(s![slices.marginal.clone()]));
                 }
             }
             Some((time_rows, marginal_rows))
@@ -337,26 +338,17 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         true
     }
 
-    /// The dense joint Hessian at every coefficient width. The row-kernel
-    /// workspace already serves this same matrix at any width in one row pass
-    /// (`RowKernelHessianWorkspace::hessian_dense`), so a width cutoff here
-    /// removed the default Jeffreys information, the joint polish and the dense
+    /// The dense joint Hessian at every coefficient width. The workspace serves
+    /// this same matrix at any width in one row pass, so a width cutoff here
+    /// would remove the default Jeffreys information, the joint polish and the dense
     /// finiteness check above that width while the workspace kept supplying the
-    /// Jeffreys step: the trust region then scored `Φ = 0` against a step built
+    /// Jeffreys step: the trust region would then score `Φ = 0` against a step built
     /// with `∇Φ` and `H_Φ`.
     fn exact_newton_joint_hessian(
         &self,
         block_states: &[ParameterBlockState],
     ) -> Result<Option<Array2<f64>>, String> {
-        if self.per_z_slope_active() {
-            return Ok(Some(
-                self.evaluate_exact_newton_joint_dense_per_z(block_states)?
-                    .2,
-            ));
-        }
-        Ok(Some(
-            self.evaluate_exact_newton_joint_dense(block_states)?.2,
-        ))
+        Ok(Some(self.evaluate_exact_newton_joint_dense(block_states)?.2))
     }
 
     fn exact_newton_joint_gradient_evaluation(
@@ -371,34 +363,30 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
                 block_states.len()
             ));
         }
-        if self.per_z_slope_active() {
+        let (log_likelihood, gradient) = if self.per_z_slope_active() {
             let (log_likelihood, gradient, _) =
                 self.evaluate_exact_newton_joint_dense_per_z(block_states)?;
-            return Ok(Some(ExactNewtonJointGradientEvaluation {
-                log_likelihood,
-                gradient,
-            }));
-        }
-        if self.effective_flex_active(block_states)? || self.flex_timewiggle_active() {
-            let (log_likelihood, gradient) =
-                self.evaluate_exact_newton_joint_gradient_dynamic_q(block_states)?;
-            return Ok(Some(ExactNewtonJointGradientEvaluation {
-                log_likelihood,
-                gradient,
-            }));
-        }
-        in_slope_frame!(self, P, Frame, {
-            let kern = SurvivalMarginalSlopeRowKernel::<P, Frame>::new(
-                self.clone(),
-                block_states.to_vec(),
-            );
-            let rows = crate::row_kernel::RowSet::All;
-            let cache = build_row_kernel_cache(&kern, &rows)?;
-            Ok(Some(ExactNewtonJointGradientEvaluation {
-                log_likelihood: row_kernel_log_likelihood(&cache, &rows),
-                gradient: -row_kernel_gradient(&kern, &cache, &rows),
-            }))
-        })
+            (log_likelihood, gradient)
+        } else if self.composed() {
+            self.row_composition(block_states)?.joint_gradient()?
+        } else {
+            in_slope_frame!(self, P, Frame, {
+                let kern = SurvivalMarginalSlopeRowKernel::<P, Frame>::new(
+                    self.clone(),
+                    block_states.to_vec(),
+                );
+                let rows = crate::row_kernel::RowSet::All;
+                let cache = build_row_kernel_cache(&kern, &rows)?;
+                (
+                    row_kernel_log_likelihood(&cache, &rows),
+                    -row_kernel_gradient(&kern, &cache, &rows),
+                )
+            })
+        };
+        Ok(Some(ExactNewtonJointGradientEvaluation {
+            log_likelihood,
+            gradient,
+        }))
     }
 
     fn requires_joint_outer_hyper_path(&self) -> bool {
@@ -410,33 +398,11 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
     ) -> Result<Option<Arc<dyn ExactNewtonJointHessianWorkspace>>, String> {
-        if specs.len() != block_states.len() {
-            return Err(format!(
-                "survival marginal-slope exact-Newton joint Hessian workspace: specs/block_states length mismatch {} vs {}",
-                specs.len(),
-                block_states.len()
-            ));
-        }
-        if self.per_z_slope_active() {
-            return Ok(None);
-        }
-        if !self.effective_flex_active(block_states)? && !self.flex_timewiggle_active() {
-            return in_slope_frame!(self, P, Frame, {
-                let kern = SurvivalMarginalSlopeRowKernel::<P, Frame>::new(
-                    self.clone(),
-                    block_states.to_vec(),
-                );
-                Ok(Some(Arc::new(RowKernelHessianWorkspace::new(kern)?)
-                    as Arc<dyn ExactNewtonJointHessianWorkspace>))
-            });
-        }
-        Ok(Some(Arc::new(
-            SurvivalMarginalSlopeExactNewtonJointHessianWorkspace::new(
-                self.clone(),
-                block_states.to_vec(),
-                BlockwiseFitOptions::default(),
-            )?,
-        )))
+        self.exact_newton_joint_hessian_workspace_with_options(
+            block_states,
+            specs,
+            &BlockwiseFitOptions::default(),
+        )
     }
 
     fn exact_newton_joint_hessian_workspace_with_options(
@@ -455,7 +421,7 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         if self.per_z_slope_active() {
             return Ok(None);
         }
-        if !self.effective_flex_active(block_states)? && !self.flex_timewiggle_active() {
+        if !self.composed() {
             // Rigid path: RowKernel<4> operator wired through the supplied
             // `RowSet`. The cache and every assembly function honour the
             // mask uniformly through the Horvitz–Thompson weights on each
@@ -535,27 +501,12 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
                 .exact_newton_joint_hessian_directional_derivative_per_z(block_states, d_beta_flat)
                 .map(Some);
         }
-        if self.effective_flex_active(block_states)? {
-            return if self.flex_timewiggle_active() {
-                self.exact_newton_joint_hessian_directional_derivative_timewiggle_flex(
-                    block_states,
-                    d_beta_flat,
-                )
-            } else {
-                self.exact_newton_joint_hessian_directional_derivative_flex_no_wiggle(
-                    block_states,
-                    d_beta_flat,
-                )
-            }
-            .map(Some);
-        }
-        if self.flex_timewiggle_active() {
-            return self
-                .exact_newton_joint_hessian_directional_derivative_timewiggle(
-                    block_states,
-                    d_beta_flat,
-                )
-                .map(Some);
+        if self.composed() {
+            let terms = self.row_composition(block_states)?.axis_terms(
+                JointAxis::Coefficients(d_beta_flat),
+                &BlockwiseFitOptions::default(),
+            )?;
+            return Ok(terms.map(|(_, _, hessian)| hessian));
         }
         let sl = d_beta_flat.as_slice().ok_or("non-contiguous d_beta")?;
         in_slope_frame!(self, P, Frame, {
@@ -581,32 +532,12 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         if self.per_z_slope_active() {
             return Ok(None);
         }
-        if self.effective_flex_active(block_states)? {
-            if self.flex_timewiggle_active() {
-                return self
-                    .exact_newton_joint_hessiansecond_directional_derivative_timewiggle(
-                        block_states,
-                        d_beta_u_flat,
-                        d_beta_v_flat,
-                    )
-                    .map(Some);
-            }
-            return self
-                .exact_newton_joint_hessiansecond_directional_derivative_flex_no_wiggle(
-                    block_states,
-                    d_beta_u_flat,
-                    d_beta_v_flat,
-                )
-                .map(Some);
-        }
-        if self.flex_timewiggle_active() {
-            return self
-                .exact_newton_joint_hessiansecond_directional_derivative_timewiggle(
-                    block_states,
-                    d_beta_u_flat,
-                    d_beta_v_flat,
-                )
-                .map(Some);
+        if self.composed() {
+            let terms = self.row_composition(block_states)?.pair_terms(
+                [d_beta_u_flat, d_beta_v_flat].map(JointAxis::Coefficients),
+                &BlockwiseFitOptions::default(),
+            )?;
+            return Ok(terms.map(|(_, _, hessian)| hessian));
         }
         let su = d_beta_u_flat.as_slice().ok_or("non-contiguous d_beta_u")?;
         let sv = d_beta_v_flat.as_slice().ok_or("non-contiguous d_beta_v")?;
@@ -636,13 +567,12 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
             return Ok(None);
         }
 
-        // The rigid path reads the kernel's batched all-axes sweep. Flex
-        // derivatives build their row geometry once below; a time wiggle alone
-        // and a per-score slope keep the per-axis path.
-        if !self.per_z_slope_active()
-            && !self.effective_flex_active(block_states)?
-            && !self.flex_timewiggle_active()
-        {
+        if self.composed() {
+            return self
+                .row_composition(block_states)?
+                .sweep(&[], &BlockwiseFitOptions::default());
+        }
+        if !self.per_z_slope_active() {
             return in_slope_frame!(self, P, Frame, {
                 let kern = SurvivalMarginalSlopeRowKernel::<P, Frame>::new(
                     self.clone(),
@@ -654,36 +584,6 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
                 )?;
                 Ok(Some(axes))
             });
-        }
-
-        // Flex (no time-wiggle, no per-z): route the all-axes sweep through the
-        // build-once path, which constructs the direction-independent per-row
-        // geometry once and contracts it against each axis, rather than the
-        // per-axis loop below that rebuilds that geometry `p` times. This is the
-        // #979 flex marginal-slope hot path. Same per-row assembler as the
-        // per-axis sweep (equal up to the cross-row reduction order).
-        if !self.per_z_slope_active()
-            && self.effective_flex_active(block_states)?
-            && !self.flex_timewiggle_active()
-        {
-            let axes = self
-                .exact_newton_joint_hessian_directional_derivative_flex_no_wiggle_all_axes(
-                    block_states,
-                )?;
-            return Ok(Some(axes));
-        }
-
-        // Flex with a time wiggle: the same build-once sweep, adding the time-wiggle
-        // transport of the q Jacobian per axis (gam#2893).
-        if !self.per_z_slope_active()
-            && self.effective_flex_active(block_states)?
-            && self.flex_timewiggle_active()
-        {
-            let axes = self
-                .exact_newton_joint_hessian_directional_derivative_timewiggle_flex_all_axes(
-                    block_states,
-                )?;
-            return Ok(Some(axes));
         }
 
         let p = specs.iter().map(|spec| spec.design.ncols()).sum::<usize>();
@@ -720,78 +620,28 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         {
             return Ok(None);
         }
-
-        // The rigid path reads the kernel's batched all-axes sweep.
-        if !self.per_z_slope_active()
-            && !self.effective_flex_active(block_states)?
-            && !self.flex_timewiggle_active()
-        {
-            let su = d_beta_u_flat.as_slice().ok_or("non-contiguous d_beta_u")?;
-            return in_slope_frame!(self, P, Frame, {
-                let kern = SurvivalMarginalSlopeRowKernel::<P, Frame>::new(
-                    self.clone(),
-                    block_states.to_vec(),
-                );
-                let axes = crate::row_kernel::row_kernel_second_directional_derivative_all_axes(
-                    &kern,
-                    &crate::row_kernel::RowSet::All,
-                    su,
-                )?;
-                Ok(Some(axes))
-            });
+        if self.per_z_slope_active() {
+            return Ok(None);
         }
-
-        // A time wiggle: one row pass of the ζ composition in `timewiggle_third` serves every axis
-        // on every frame it serves, where the per-axis loop below rebuilds each row's program once
-        // per axis (gam#2893).
-        if self.flex_timewiggle_active() && self.timewiggle_zeta_available() {
-            let axes = self
-                .exact_newton_joint_hessian_second_directional_derivative_timewiggle_all_axes(
-                    block_states,
-                    d_beta_u_flat,
-                )?;
-            return Ok(Some(axes));
+        if self.composed() {
+            return self.row_composition(block_states)?.sweep(
+                &[JointAxis::Coefficients(d_beta_u_flat)],
+                &BlockwiseFitOptions::default(),
+            );
         }
-
-        // Flex without a time wiggle: the build-once sweep contracts each row's base once per
-        // primary axis instead of rebuilding it once per coefficient axis (gam#2893).
-        if !self.per_z_slope_active()
-            && self.effective_flex_active(block_states)?
-            && !self.flex_timewiggle_active()
-        {
-            let axes = self
-                .exact_newton_joint_hessian_second_directional_derivative_flex_no_wiggle_all_axes(
-                    block_states,
-                    d_beta_u_flat,
-                )?;
-            return Ok(Some(axes));
-        }
-
-        let p = specs.iter().map(|spec| spec.design.ncols()).sum::<usize>();
-        use rayon::iter::{IntoParallelIterator, ParallelIterator};
-        let results: Vec<Result<Option<Array2<f64>>, String>> = (0..p)
-            .into_par_iter()
-            .map(|axis_idx| {
-                let mut axis = Array1::<f64>::zeros(p);
-                axis[axis_idx] = 1.0;
-                gam_problem::with_nested_parallel(|| {
-                    self.exact_newton_joint_hessiansecond_directional_derivative(
-                        block_states,
-                        d_beta_u_flat,
-                        &axis,
-                    )
-                })
-            })
-            .collect();
-
-        let mut axes = Vec::with_capacity(p);
-        for result in results {
-            match result? {
-                Some(matrix) => axes.push(matrix),
-                None => return Ok(None),
-            }
-        }
-        Ok(Some(axes))
+        let su = d_beta_u_flat.as_slice().ok_or("non-contiguous d_beta_u")?;
+        in_slope_frame!(self, P, Frame, {
+            let kern = SurvivalMarginalSlopeRowKernel::<P, Frame>::new(
+                self.clone(),
+                block_states.to_vec(),
+            );
+            crate::row_kernel::row_kernel_second_directional_derivative_all_axes(
+                &kern,
+                &crate::row_kernel::RowSet::All,
+                su,
+            )
+            .map(Some)
+        })
     }
 
     fn joint_jeffreys_information_second_directional_all_axes_each_with_specs(
@@ -807,10 +657,7 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
             return Ok(false);
         }
         // Rigid path: the batch shares one list of fourth derivatives per row (#979).
-        if !self.per_z_slope_active()
-            && !self.effective_flex_active(block_states)?
-            && !self.flex_timewiggle_active()
-        {
+        if !self.per_z_slope_active() && !self.composed() {
             let slices = directions
                 .iter()
                 .map(|direction| direction.as_slice().ok_or("non-contiguous d_beta_u"))
@@ -837,23 +684,19 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         Ok(true)
     }
 
-    /// The rigid single-slope row kernel has an exact third information derivative on either
-    /// law: the closed-form fifth derivatives of the Gaussian lowering, or, on a declared latent
-    /// law, the fifth derivatives through the anchor's Taylor tables (gam#2945). A score warp or
-    /// link deviation without a time wiggle has the order-five flex contraction pulled back
-    /// linearly, anchored on the law itself (gam#2948). A time wiggle has the ζ composition of
-    /// `timewiggle_third` on every frame it serves, from the FLEX base or the rigid closed-form
-    /// fifth derivatives. A per-score slope, and an influence absorber without a time wiggle,
-    /// have none; exposing it there would plan an outer Hessian with no derivative to consume.
+    /// A single-slope family has an exact third information derivative on either law: the rigid row
+    /// kernel's closed fifth derivatives, through the anchor's Taylor tables on a declared latent law
+    /// (gam#2945), or the row composition of the flexible and time-wiggle frames (gam#2893,
+    /// gam#2948). A per-score slope has none; exposing it there would plan an outer Hessian with no
+    /// derivative to consume.
     fn jeffreys_third_information_derivative(
         &self,
     ) -> Option<&dyn crate::custom_family::JeffreysThirdInformationDerivative> {
-        let served = if self.flex_timewiggle_active() {
-            self.timewiggle_zeta_fifth_available()
+        if self.per_z_slope_active() {
+            None
         } else {
-            !self.per_z_slope_active() && self.influence_absorber.is_none()
-        };
-        if served { Some(self) } else { None }
+            Some(self)
+        }
     }
 
     /// Served on the rigid, time-constant slope frame of the standard-normal law only.
@@ -932,167 +775,47 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
     fn exact_newton_joint_psi_terms(
         &self,
         block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
+        _: &[ParameterBlockSpec],
         hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
         psi_index: usize,
     ) -> Result<Option<ExactNewtonJointPsiTerms>, String> {
-        match self.family_hyper_role(hyper_layout, psi_index)? {
-            None => self.psi_terms(
-                block_states,
-                hyper_layout.design_derivative_blocks(),
-                psi_index,
-            ),
-            Some(SurvivalMarginalSlopeFamilyHyperAxis::LogSigma) => {
-                self.sigma_exact_joint_psi_terms(block_states, specs)
-            }
-            Some(SurvivalMarginalSlopeFamilyHyperAxis::Baseline(axis)) => self
-                .baseline_exact_joint_psi_terms_with_options(
-                    block_states,
-                    axis,
-                    &BlockwiseFitOptions::default(),
-                ),
-        }
+        self.psi_workspace(block_states, hyper_layout, &BlockwiseFitOptions::default())?
+            .first_order_terms(psi_index)
     }
 
     fn exact_newton_joint_psisecond_order_terms(
         &self,
         block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
+        _: &[ParameterBlockSpec],
         hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
         psi_i: usize,
         psi_j: usize,
     ) -> Result<Option<ExactNewtonJointPsiSecondOrderTerms>, String> {
-        if specs.len() != block_states.len() {
-            return Err(format!(
-                "survival marginal-slope exact-Newton joint psi second-order terms: specs/block_states length mismatch {} vs {}",
-                specs.len(),
-                block_states.len()
-            ));
-        }
-        let axis_i = self.family_hyper_role(hyper_layout, psi_i)?;
-        let axis_j = self.family_hyper_role(hyper_layout, psi_j)?;
-        match (axis_i, axis_j) {
-            (None, None) => self.psi_second_order_terms(
-                block_states,
-                hyper_layout.design_derivative_blocks(),
-                psi_i,
-                psi_j,
-            ),
-            (
-                Some(SurvivalMarginalSlopeFamilyHyperAxis::LogSigma),
-                Some(SurvivalMarginalSlopeFamilyHyperAxis::LogSigma),
-            ) => self.sigma_exact_joint_psisecond_order_terms(block_states),
-            (
-                Some(SurvivalMarginalSlopeFamilyHyperAxis::Baseline(axis)),
-                Some(SurvivalMarginalSlopeFamilyHyperAxis::Baseline(other_axis)),
-            ) => self.baseline_exact_joint_psisecond_order_terms_with_options(
-                block_states,
-                axis,
-                other_axis,
-                &BlockwiseFitOptions::default(),
-            ),
-            (Some(SurvivalMarginalSlopeFamilyHyperAxis::Baseline(axis)), None) => self
-                .baseline_design_exact_joint_psisecond_order_terms_with_options(
-                    block_states,
-                    hyper_layout.design_derivative_blocks(),
-                    axis,
-                    psi_j,
-                    &BlockwiseFitOptions::default(),
-                ),
-            (None, Some(SurvivalMarginalSlopeFamilyHyperAxis::Baseline(axis))) => self
-                .baseline_design_exact_joint_psisecond_order_terms_with_options(
-                    block_states,
-                    hyper_layout.design_derivative_blocks(),
-                    axis,
-                    psi_i,
-                    &BlockwiseFitOptions::default(),
-                ),
-            _ => Err(format!(
-                "survival marginal-slope family-touching pair ({psi_i}, {psi_j}) has no installed exact second-order row calculus"
-            )),
-        }
+        self.psi_workspace(block_states, hyper_layout, &BlockwiseFitOptions::default())?
+            .second_order_terms(psi_i, psi_j)
     }
 
     fn exact_newton_joint_psihessian_directional_derivatives_all_beta_axes(
         &self,
         block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
+        _: &[ParameterBlockSpec],
         hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
         psi_index: usize,
     ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        if specs.len() != block_states.len() {
-            return Err(format!(
-                "survival marginal-slope exact-Newton joint psi-Hessian all-axes derivative: specs/block_states length mismatch {} vs {}",
-                specs.len(),
-                block_states.len()
-            ));
-        }
-        // Design-derivative ψ axes on the rigid frame come from one row sweep;
-        // every other axis (log-sigma, baseline) and the flex frames keep the
-        // per-axis sweep the batched path declines with `None`.
-        if self.family_hyper_role(hyper_layout, psi_index)?.is_none()
-            && let Some(axes) = self
-                .psi_hessian_directional_derivatives_all_beta_axes_with_options(
-                    block_states,
-                    hyper_layout.design_derivative_blocks(),
-                    psi_index,
-                    &BlockwiseFitOptions::default(),
-                )?
-        {
-            return Ok(Some(axes));
-        }
-        let total: usize = block_states.iter().map(|state| state.beta.len()).sum();
-        let mut axes = Vec::with_capacity(total);
-        for axis in 0..total {
-            let mut direction = Array1::<f64>::zeros(total);
-            direction[axis] = 1.0;
-            match self.exact_newton_joint_psihessian_directional_derivative(
-                block_states,
-                specs,
-                hyper_layout,
-                psi_index,
-                &direction,
-            )? {
-                Some(matrix) => axes.push(matrix),
-                None => return Ok(None),
-            }
-        }
-        Ok(Some(axes))
+        self.psi_workspace(block_states, hyper_layout, &BlockwiseFitOptions::default())?
+            .hessian_drifts(psi_index)
     }
 
     fn exact_newton_joint_psihessian_directional_derivative(
         &self,
         block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
+        _: &[ParameterBlockSpec],
         hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
         psi_index: usize,
         d_beta_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        if specs.len() != block_states.len() {
-            return Err(format!(
-                "survival marginal-slope exact-Newton joint psi-Hessian directional derivative: specs/block_states length mismatch {} vs {}",
-                specs.len(),
-                block_states.len()
-            ));
-        }
-        match self.family_hyper_role(hyper_layout, psi_index)? {
-            None => self.psi_hessian_directional_derivative(
-                block_states,
-                hyper_layout.design_derivative_blocks(),
-                psi_index,
-                d_beta_flat,
-            ),
-            Some(SurvivalMarginalSlopeFamilyHyperAxis::LogSigma) => {
-                self.sigma_exact_joint_psihessian_directional_derivative(block_states, d_beta_flat)
-            }
-            Some(SurvivalMarginalSlopeFamilyHyperAxis::Baseline(axis)) => self
-                .baseline_exact_joint_psihessian_directional_derivative_with_options(
-                    block_states,
-                    axis,
-                    d_beta_flat,
-                    &BlockwiseFitOptions::default(),
-                ),
-        }
+        self.psi_workspace(block_states, hyper_layout, &BlockwiseFitOptions::default())?
+            .hessian_drift(psi_index, d_beta_flat)
     }
 
     fn exact_newton_joint_psi_workspace(
@@ -1101,32 +824,26 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         specs: &[ParameterBlockSpec],
         hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
     ) -> Result<Option<Arc<dyn ExactNewtonJointPsiWorkspace>>, String> {
-        if self.per_z_slope_active() {
-            return Ok(None);
-        }
-        Ok(Some(Arc::new(SurvivalMarginalSlopePsiWorkspace::new(
-            self.clone(),
-            block_states.to_vec(),
-            specs.to_vec(),
-            hyper_layout.clone(),
-            BlockwiseFitOptions::default(),
-        )?)))
+        self.exact_newton_joint_psi_workspace_with_options(
+            block_states,
+            specs,
+            hyper_layout,
+            &BlockwiseFitOptions::default(),
+        )
     }
 
     fn exact_newton_joint_psi_workspace_with_options(
         &self,
         block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
+        _: &[ParameterBlockSpec],
         hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
         options: &BlockwiseFitOptions,
     ) -> Result<Option<Arc<dyn ExactNewtonJointPsiWorkspace>>, String> {
-        Ok(Some(Arc::new(SurvivalMarginalSlopePsiWorkspace::new(
-            self.clone(),
-            block_states.to_vec(),
-            specs.to_vec(),
-            hyper_layout.clone(),
-            options.clone(),
-        )?)))
+        if self.per_z_slope_active() {
+            return Ok(None);
+        }
+        let workspace = self.psi_workspace(block_states, hyper_layout, options)?;
+        Ok(Some(Arc::new(workspace)))
     }
 
     fn block_linear_constraints(
@@ -1294,13 +1011,3 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         Ok(beta)
     }
 }
-
-// ── β-dependent Jacobian callbacks for the three primary blocks ──────────
-//
-// Three n_outputs=3 stacked Jacobians (one per primary output: η0, η1, ad1).
-// Row ordering: all n rows for η0, then all n rows for η1, then all n rows ad1.
-//
-// Family scalars struct: passed through FamilyLinearizationState when the
-// family has evaluated β and needs the β-dependent per-row values.
-// At initialization (β=0, family_scalars=None) callbacks fall back to the
-// β=0 linearization: c=1, g=0, q0=0, q1=0, qd1=0.

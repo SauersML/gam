@@ -94,30 +94,6 @@ impl SurvivalMarginalSlopeFamily {
         Ok((nll, grad, hess))
     }
 
-    pub(crate) fn build_eval_cache(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<EvalCache, String> {
-        let row_bases = (0..self.n)
-            .into_par_iter()
-            .map(|row| {
-                let (_, gradient, hessian) =
-                    self.compute_row_primary_gradient_hessian_uncached(row, block_states)?;
-                Ok(RowPrimaryBase { gradient, hessian })
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        Ok(EvalCache { row_bases })
-    }
-
-    pub(crate) fn row_primary_gradient_hessian<'a>(
-        &self,
-        row: usize,
-        cache: &'a EvalCache,
-    ) -> (&'a Array1<f64>, &'a Array2<f64>) {
-        let base = &cache.row_bases[row];
-        (&base.gradient, &base.hessian)
-    }
-
     pub(crate) fn offset_channel_geometry(
         &self,
         block_states: &[ParameterBlockState],
@@ -134,7 +110,7 @@ impl SurvivalMarginalSlopeFamily {
                     if self.weights[row] <= 0.0 {
                         return Ok((row, 0.0, 0.0, 0.0, [[0.0; 3]; 3]));
                     }
-                    let q_geom = self.row_dynamic_q_geometry(row, block_states)?;
+                    let q_geom = self.row_dynamic_q_values(row, block_states)?;
                     let (gradient, hessian) = if let Some(primary) = primary.as_ref() {
                         let (_, gradient, hessian) = self
                             .compute_row_flex_primary_gradient_hessian_exact(
@@ -257,16 +233,3 @@ impl SurvivalMarginalSlopeFamily {
     }
 }
 
-impl SurvivalMarginalSlopeFamily {
-    pub(crate) fn row_primary_third_contracted(
-        &self,
-        row: usize,
-        block_states: &[ParameterBlockState],
-        dir: ArrayView1<'_, f64>,
-    ) -> Result<Array2<f64>, String> {
-        in_slope_frame!(self, P, Frame, {
-            let third = self.row_derivative::<P, Frame>(row, block_states, 3)?;
-            Ok(primary_matrix(third.contract(&primary_direction(dir)?).matrix()))
-        })
-    }
-}
