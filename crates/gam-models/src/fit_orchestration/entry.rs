@@ -2330,6 +2330,14 @@ fn finish_adaptive_spatial_fit(
         // comparison to make, so the basis stays where it is.
         let current_bounds = fit_criterion_bounds(current_standard)?;
         let Some(current_bounds) = current_bounds.filter(|bounds| bounds.floor.is_finite()) else {
+            let kept = |refinement: &AdaptiveRefinement| {
+                format!("'{}' at {}", refinement.term_name, refinement.current)
+            };
+            declined.push(format!(
+                "Adaptive resolution: kept {}, because this fit states no error for its criterion \
+                 and so cannot be compared with a larger basis. Choose a size with k= to check.",
+                refinements.iter().map(kept).collect::<Vec<_>>().join(", ")
+            ));
             return Ok(with_declined_refinements(current, &mut declined));
         };
         let term_count = current_standard.adaptive_bases.len();
