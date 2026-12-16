@@ -1664,8 +1664,7 @@ pub struct OuterResult {
     pub saddle_escape_reseed: Option<Array1<f64>>,
     /// Where to start again when the criterion falls along a tail from the point
     /// (`flat_tail::walk_tails`): the lowest state of that walk. Set by a refused
-    /// certificate whose railed coordinates went to the wrong bound (#2392), and for a
-    /// point that passed every local test on a level tail (`refuse_a_falling_tail`).
+    /// certificate whose railed coordinates went to the wrong bound (#2392).
     pub wrong_rail_reseed: Option<Array1<f64>>,
     /// Active-set reduction reseed minted by a refused certification whose
     /// INTERIOR is not stationary while a coordinate is railed at the ρ box with
@@ -3336,30 +3335,28 @@ pub(crate) fn certify_outer_optimality_with_fidelity(
     }
     let outcome = certify_outer_optimality_at_terminal_fidelity(
         obj, config, context, result, true, fidelity, None,
-    )
-    .and_then(|certificate| {
-        if matches!(fidelity, CertificationFidelity::Mint) {
-            refuse_a_falling_tail(obj, config, context, result)?;
-        }
-        Ok(certificate)
-    });
+    );
     if outcome.is_err() {
         result.termination.refuse_certificate();
     }
     outcome
 }
 
-/// Refuse a certified point the criterion falls from along coordinates that show no minimum
-/// ([`flat_tail`](super::flat_tail)), and publish the lower state as the reseed.
-fn refuse_a_falling_tail(
+/// Follow the criterion from a certified point along the coordinates that show no minimum
+/// ([`flat_tail`](super::flat_tail)). `Some` where it falls: the lower state as a reseed, and
+/// the refusal that names it. Otherwise the objective holds the certified point again.
+fn fall_from_certified_point(
     obj: &mut dyn OuterObjective,
     config: &OuterConfig,
     context: &str,
     result: &mut OuterResult,
-) -> Result<(), EstimationError> {
-    match super::flat_tail::walk_tails(obj, config, context, result, None)? {
-        FlatTail::Settled => Ok(()),
-        FlatTail::Minimum => own_certified_point_again(obj, config, context, result),
+) -> Result<Option<(EstimationError, CertifyReseed)>, EstimationError> {
+    match super::flat_tail::walk_tails(obj, config, context, result, None) {
+        FlatTail::Settled => Ok(None),
+        FlatTail::Minimum => {
+            own_certified_point_again(obj, config, context, result)?;
+            Ok(None)
+        }
         FlatTail::Falls { rho, value } => {
             let reason = format!(
                 "the point sits on a level tail, and the criterion is {:.6e} lower further \
@@ -3367,14 +3364,15 @@ fn refuse_a_falling_tail(
                 result.final_value - value,
                 rho.to_vec(),
             );
-            result.wrong_rail_reseed = Some(rho);
-            Err(outer_nonconvergence_error(
+            let refusal = outer_nonconvergence_error(
                 context,
                 &reason,
                 result,
                 result.final_grad_norm,
                 StationarityStandard::NoComparison,
-            ))
+            );
+            let (kind, search_bounds_override) = (CertifyReseedKind::WrongRail, None);
+            Ok(Some((refusal, CertifyReseed { rho, search_bounds_override, kind })))
         }
     }
 }
@@ -4879,7 +4877,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         if allow_certify_reseed && !certificate_railed.is_empty() {
             let (lower, upper) = &bounds;
             let walk =
-                super::flat_tail::walk_tails(obj, config, context, result, Some(&certificate_railed))?;
+                super::flat_tail::walk_tails(obj, config, context, result, Some(&certificate_railed));
             if let FlatTail::Falls { rho, .. } = walk {
                 result.wrong_rail_reseed = Some(rho);
             } else if let Some(hessian) = result.final_hessian.as_ref() {
@@ -6326,28 +6324,42 @@ pub(crate) fn run_outer(
     // the refused point is strictly below the value it evaluated at the previous
     // refusal. A re-run whose warm solver value improved but whose certified value
     // did not (#2155/#2363) returns the refusal instead of taking another reseed.
+    //
+    // A certified point is taken as a refused one where the criterion falls from it along a
+    // level stretch. It is a local minimum all the same, so it stands when the search from the
+    // lower state certifies nothing lower: the rule `probe_face_for_a_lower_basin` follows.
+    let mut stands: Option<OuterResult> = None;
     let mut last_refused_certified_value: Option<f64> = None;
     // #2939 — once a mint has certified a strict saddle, every later run in this
     // solve searches on the declared curvature (`OuterConfig::curvature_search_latched`).
     let mut curvature_search_latched = config.curvature_search_latched;
     let mut saddle_escapes = 0usize;
-    let certificate = loop {
-        match certify_and_install(obj, &mut result) {
-            Ok(certificate) => break certificate,
-            Err(refusal) => {
-                let Some(reseed) = take_certify_reseed(&mut result) else {
-                    return Err(dominated_plateau_refusal(
-                        context,
-                        &result,
-                        dominance_refusal_kind(&result, None),
-                        refusal,
-                    ));
-                };
+    let outcome = loop {
+        let refused = match certify_and_install(obj, &mut result) {
+            Ok(certificate) => match fall_from_certified_point(obj, config, context, &mut result)? {
+                None => break Ok(certificate),
+                Some((refusal, reseed)) => {
+                    stands = Some(result.clone());
+                    (refusal, Some(reseed))
+                }
+            },
+            Err(refusal) => (refusal, take_certify_reseed(&mut result)),
+        };
+        match refused {
+            (refusal, None) => {
+                break Err(dominated_plateau_refusal(
+                    context,
+                    &result,
+                    dominance_refusal_kind(&result, None),
+                    refusal,
+                ));
+            }
+            (refusal, Some(reseed)) => {
                 // `result.final_value` is the certifying evaluation's value at the
                 // refused point.
                 let certified_value = result.final_value;
                 if !certify_reseed_admitted(last_refused_certified_value, certified_value) {
-                    return Err(dominated_plateau_refusal(
+                    break Err(dominated_plateau_refusal(
                         context,
                         &result,
                         dominance_refusal_kind(&result, Some(reseed.kind)),
@@ -6442,10 +6454,10 @@ pub(crate) fn run_outer(
                     // iteration started at, which carries the checkpoint evidence, with
                     // the reseed's failure attached.
                     Err(reseed_error) if reseed_error.is_fatal_outer_evaluation() => {
-                        return Err(reseed_error);
+                        break Err(reseed_error);
                     }
                     Err(reseed_error) => {
-                        return Err(dominated_plateau_refusal(
+                        break Err(dominated_plateau_refusal(
                             context,
                             &result,
                             dominance_refusal_kind(&result, Some(reseed.kind)),
@@ -6454,6 +6466,22 @@ pub(crate) fn run_outer(
                     }
                 }
             }
+        }
+    };
+    let lower = |stands: &OuterResult| outcome.is_ok() && result.final_value < stands.final_value;
+    let certificate = match stands.filter(|stands| !lower(stands)) {
+        None => outcome?,
+        Some(stands) => {
+            log::warn!(
+                "[OUTER] {context}: the criterion is lower at other smoothing parameters than at \
+                 the published ones, but no lower optimum could be certified ({})",
+                outcome.map_or_else(
+                    |refusal| refusal.to_string(),
+                    |_| "the next one was not lower".into()
+                ),
+            );
+            result = stands;
+            certify_and_install(obj, &mut result)?
         }
     };
     result.criterion_certificate = Some(certificate);
