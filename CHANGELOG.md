@@ -1,5 +1,14 @@
 ## Unreleased
 
+- **A measure-jet smooth starts from the right range** (gam#4586). The range screen's derivative was
+  wrong wherever its basis drops or damps a direction: -335 where the slope is 1.75. The screen also
+  threw away the lowest range it had visited when no search could certify it. On five test curves
+  the fitted range moved by at most 2% on four, and from 1.59 to 2.73 on the fifth; the error
+  changed by at most 0.2%, and fell from 0.0120 to 0.0109. The fits of four more tests stopped with
+  an error and now finish. The damping floor of a short range is set by the number of centers and
+  can be about 20 times higher than before, so such a fit can change more; none of the five curves
+  has a short range.
+
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`
@@ -653,17 +662,6 @@
   structurally cannot reach: that one builds from a `FrozenTransform` spec, which is the arm
   that holds `Z` fixed.
 
-- **The measure-jet range screen's jet is judged against a band the differences measure, not
-  a relative tolerance** (#2902). `range_screen_jet_matches_central_differences_2902` accepted
-  `V′` and `V″` within `1e-3·(1 + |value|)` of a single central difference. That bar is
-  denominated in the criterion's own scale, not in anything the comparison costs, so it
-  measured how large `V′` happens to be: it passed the frozen-`Z` jet whose error was `1.5e-3`
-  relative and would have passed a larger error at a larger range. Each derivative is now
-  differenced at two steps, `h` and `2h`. The observed gap between them IS the `3C·h²`
-  truncation of the `h` difference, so the truncation is measured on this fixture at this
-  range rather than named, and the bar is that whole gap plus Wilkinson's `γ_{n+p}` on the
-  differenced values amplified by `1/(2h)`. The window-containment check trades its `1e-9`
-  for the `exp`/`ln` round trip it is actually owed. No production code moves.
 - **A criterion that DECLARES it has no outer ρ-Hessian was read as an assembly failure, and the
   fit refused** (gam#1561, gam#3234, gam#3203). A term priced on a PROFILED posterior -- every
   shape-constrained smooth at estimated scale -- declares no outer Hessian on purpose: its second
