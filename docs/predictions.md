@@ -128,7 +128,7 @@ quantiles map through the inverse transform, they are **not**
 `E[Y|x] +- z * sigma` in latent units. `observation_interval=True` returns those
 quantiles, widened for the uncertainty of the coefficients: the limit at latent
 level `z` is `h^-1(z * sqrt(1 + s^2) | x)`, with `s^2` the posterior variance of
-`h` at `h^-1(z | x)`.
+`h` near that limit.
 
 Two consequences of `h` being the whole model are worth knowing before reading a
 limit:
