@@ -448,8 +448,8 @@ pub enum FactorSmoothFlavour {
     Fs {},
     Sz,
     Re,
-    /// Per-level slope deviations of a factor-by smooth `s(x, by=g) + x`
-    /// (docs/convergence_theory, Thm 4.1). Each level's smooth is centered
+    /// Per-level slope deviations of a factor-by smooth `s(x, by=g) + x`.
+    /// Each level's smooth is centered
     /// against its own `[1_g, x·1_g]`, so the per-level linear directions live
     /// here instead: the design is `(x − c)·1_g` contrasted by an orthonormal
     /// Helmert `Q` (`G×(G−1)`, `1ᵀQ = 0`), under ONE identity penalty. In level
@@ -1476,6 +1476,42 @@ impl TermCollectionSpec {
                 LinearCoefficientGeometry::Bounded { .. }
             )
         })
+    }
+
+    /// The terms whose coefficients are restricted to less than the whole space:
+    /// a linear term with a box or a [`LinearCoefficientGeometry::Bounded`]
+    /// interval, and a smooth with a shape.
+    fn constrained_terms(&self) -> impl Iterator<Item = &str> {
+        let linear = self.linear_terms.iter().filter(|term| {
+            term.coefficient_min.is_some()
+                || term.coefficient_max.is_some()
+                || matches!(
+                    term.coefficient_geometry,
+                    LinearCoefficientGeometry::Bounded { .. }
+                )
+        });
+        let smooth = self.smooth_terms.iter().filter(|term| !term.shape.is_none());
+        linear
+            .map(|term| term.name.as_str())
+            .chain(smooth.map(|term| term.name.as_str()))
+    }
+
+    /// Refuses constrained terms in a model whose solver does not read their
+    /// constraints and would fit the coefficients as if they were free.
+    pub fn refuse_constrained_terms<'a>(
+        model: &str,
+        specs: impl IntoIterator<Item = &'a Self>,
+    ) -> Result<(), String> {
+        let terms: std::collections::BTreeSet<&str> =
+            specs.into_iter().flat_map(Self::constrained_terms).collect();
+        if terms.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
+            "{model} does not support constrained terms, and these are constrained: {}. Remove \
+             shape=, min=/max=, bounded(), nonnegative() or nonpositive() from them",
+            terms.into_iter().collect::<Vec<_>>().join(", ")
+        ))
     }
 
     /// Global penalty-block index (and so smoothing-parameter index) of the
@@ -8290,7 +8326,7 @@ pub(crate) fn orthonormal_helmert_contrasts(n_levels: usize) -> Array2<f64> {
 /// The penalty is the gauge-invariant exchangeable prior on the level slopes
 /// `b = Qγ`: `‖γ‖² = bᵀ(I − 11ᵀ/G)b = Σ_g (b_g − b̄)²`. The common slope `b̄`
 /// is not in this block at all — it is the linear `x` term — so no second
-/// strength can trade against this one (docs/convergence_theory, Thm 4.1).
+/// strength can trade against this one.
 /// An unseen level at replay has no slope deviation to evaluate and is an
 /// error, as for `fs`/`sz`.
 fn build_factor_level_slopes(

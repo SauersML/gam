@@ -105,9 +105,7 @@
 //! moment exact for the cell locations and carries the usual
 //! `O(diam²/ε²)` relative scale for smooth Gaussian-weighted functionals,
 //! not an estimand-preserving identity.
-//! The long-form home for the ladder and the substrate contracts is the
-//! frame notes (`docs/measure_jet_frame.md`); its §5 extrapolation pricing is
-//! `measure_jet_predict.rs`.
+//! `measure_jet_predict.rs` prices extrapolation.
 
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis};
 use rayon::prelude::*;
