@@ -348,6 +348,49 @@ impl ExpectileSignCycle {
     }
 }
 
+/// The asymmetries one free row was last tried at on either side of the root of
+/// its residual: below it the residual asks for more, above it for less.
+#[derive(Debug, Default)]
+struct AsymmetryBracket {
+    below: Option<f64>,
+    above: Option<f64>,
+}
+
+impl AsymmetryBracket {
+    /// The next asymmetry of a row at `at` whose residual sign asks for the
+    /// endpoint `target`.
+    ///
+    /// The residual is continuous in the asymmetry. So either `target` solves the
+    /// row, or the residual changes sign on the way there, and a step the other
+    /// way finds nothing. A Newton step can point that way: at fixed smoothing a
+    /// row's own weight shrinks its residual and never turns it. Taking such a
+    /// step after a bisection returned to the point before it, for ever. `newton`
+    /// is therefore taken only between `at` and the nearest asymmetry known to lie
+    /// past the root, and the step is a bisection otherwise. Until such a point is
+    /// known the row goes to `target` itself.
+    fn next(&mut self, at: f64, target: f64, newton: f64) -> f64 {
+        let up = target > at;
+        let (behind, ahead) = if up {
+            (&mut self.below, &mut self.above)
+        } else {
+            (&mut self.above, &mut self.below)
+        };
+        *behind = Some(at);
+        let between = |x: f64, end: f64| if up { at < x && x < end } else { end < x && x < at };
+        // The other free rows move too, so an old point past the root can be
+        // overtaken. It says nothing then.
+        *ahead = ahead.filter(|&end| between(0.5 * (at + end), end));
+        let end = ahead.unwrap_or(target);
+        if between(newton, end) {
+            newton
+        } else if ahead.is_some() {
+            0.5 * (at + end)
+        } else {
+            target
+        }
+    }
+}
+
 /// Dimensionless KKT residual for the asymmetric objective at a frozen-weight
 /// WLS solution.
 ///
@@ -585,7 +628,9 @@ fn solve_square_partial_pivot(a: Array2<f64>, b: Array1<f64>) -> Result<Array1<f
 
 #[cfg(test)]
 mod expectile_convergence_tests {
-    use super::{ExpectileSignCycle, expectile_kkt_residual, weighted_empirical_expectile};
+    use super::{
+        AsymmetryBracket, ExpectileSignCycle, expectile_kkt_residual, weighted_empirical_expectile,
+    };
     use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
     use ndarray::array;
 
@@ -614,6 +659,63 @@ mod expectile_convergence_tests {
         }
         assert_eq!(detected, Some(3));
         assert_eq!(detector.anchor.as_ref().map(Vec::len), Some(3));
+    }
+
+    /// Follow one row from `at` until its residual vanishes or agrees with the
+    /// endpoint it is at. The box is `[0.05, 0.95]` and a positive residual asks
+    /// for the upper end.
+    fn asymmetry_steps(
+        mut at: f64,
+        residual: impl Fn(f64) -> f64,
+        newton: impl Fn(f64) -> f64,
+    ) -> (f64, usize) {
+        let mut bracket = AsymmetryBracket::default();
+        for steps in 0..200 {
+            let r = residual(at);
+            let target = if r > 0.0 { 0.95 } else { 0.05 };
+            if r.abs() <= 1.0e-12 || at == target {
+                return (at, steps);
+            }
+            at = bracket.next(at, target, newton(at));
+        }
+        panic!("no solution after 200 steps; the last asymmetry was {at}");
+    }
+
+    #[test]
+    fn a_row_whose_residual_never_turns_goes_to_its_own_endpoint() {
+        // The row's weight shrinks a negative residual, so Newton points up and
+        // the solution is the lower end.
+        let residual = |a: f64| -1.0 / (1.0 + a);
+        let newton = |a: f64| a + (1.0 + a);
+        assert_eq!(asymmetry_steps(0.95, residual, newton), (0.05, 1));
+        assert_eq!(asymmetry_steps(0.5, residual, newton), (0.05, 1));
+    }
+
+    #[test]
+    fn a_row_whose_newton_steps_leave_the_box_both_ways_still_finds_its_root() {
+        // Flat at both ends and steep at the root: from either end the tangent
+        // reaches past the other one.
+        let residual = |a: f64| -(20.0 * (a - 0.3)).tanh();
+        let newton = |a: f64| {
+            let u = 20.0 * (a - 0.3);
+            a - u.sinh() * u.cosh() / 20.0
+        };
+        for start in [0.05, 0.95, 0.6] {
+            let (root, steps) = asymmetry_steps(start, residual, newton);
+            assert!((root - 0.3).abs() < 1.0e-12 && steps < 50, "{root} after {steps} steps");
+        }
+    }
+
+    #[test]
+    fn an_asymmetry_overtaken_by_the_other_rows_is_forgotten() {
+        let mut bracket = AsymmetryBracket::default();
+        assert_eq!(bracket.next(0.95, 0.05, 0.4), 0.4);
+        assert_eq!(bracket.next(0.4, 0.95, 2.0), 0.5 * (0.4 + 0.95));
+        let mut overtaken = AsymmetryBracket {
+            below: None,
+            above: Some(0.6),
+        };
+        assert_eq!(overtaken.next(0.7, 0.95, -1.0), 0.95);
     }
 
     #[test]
@@ -3575,6 +3677,7 @@ fn fit_expectile_laws(
     // generalized fixed point instead of by the (cycling) sign map. Holds the
     // iteration and cycle length that triggered it, for diagnostics.
     let mut generalized_since: Option<(usize, usize)> = None;
+    let mut brackets = BTreeMap::<usize, AsymmetryBracket>::new();
     let (asym_lo, asym_hi) = (tau.min(1.0 - tau), tau.max(1.0 - tau));
     // Evidence for the typed exhaustion error: (dimensionless KKT residual,
     // configured KKT bound) of the final uncertified iterate.
@@ -3714,10 +3817,11 @@ fn fit_expectile_laws(
         // the complementarity problem
         //   a_i = τ-side endpoint if r_i > 0, other endpoint if r_i < 0,
         //   a_i ∈ [lo, hi] if r_i = 0,
-        // which exists by the intermediate value theorem. It is solved by a
-        // projected Newton step on the free rows (interior asymmetry, or an
-        // endpoint that disagrees with the residual sign), driving `r_F → 0`
-        // with the analytic Jacobian of `expectile_free_row_jacobian`. Rows at
+        // which exists by the intermediate value theorem. It is solved by
+        // Newton steps on the free rows (interior asymmetry, or an endpoint
+        // that disagrees with the residual sign), driving `r_F → 0` with the
+        // analytic Jacobian of `expectile_free_row_jacobian`, each row kept
+        // inside its [`AsymmetryBracket`]. Rows at
         // a sign-consistent endpoint are complementary already and stay
         // fixed. Acceptance is still the KKT certificate above, whose defect on
         // a fractional row is `(a_i − target_i)·base_i·r_i → 0` as `r_i → 0`.
@@ -3773,58 +3877,10 @@ fn fit_expectile_laws(
             result.fit.log_lambdas.to_vec(),
         );
         let before = Array1::from_iter(free.iter().map(|&i| current[i]));
-        let mut moved = false;
+        brackets.retain(|row, _| free.binary_search(row).is_ok());
         for (slot, &i) in free.iter().enumerate() {
-            let projected = (current[i] + step[slot]).clamp(asym_lo, asym_hi);
-            moved |= projected != current[i];
-            current[i] = projected;
-        }
-        if !moved {
-            // The linearization is unusable here, and the complementarity
-            // problem still has a solution, so the step comes from the argument
-            // that proves it does.
-            //
-            // A free row sits at a box endpoint whose sign DISAGREES with its
-            // residual — that is what put it in the free set — and the Newton
-            // step `−rᵢ / (∂rᵢ/∂aᵢ)` points OUT of the box, so its projection is
-            // the point it started from. That says the tangent at the endpoint
-            // does not reach the root, not that no root exists: `rᵢ(aᵢ)` is
-            // continuous on `[lo, hi]` and takes opposite signs at `current[i]`
-            // and at `target_asymmetry[i]` (the endpoint the residual's sign now
-            // names), so by the intermediate value theorem the root the
-            // set-valued fixed point is defined by lies BETWEEN them.
-            //
-            // Bisecting that bracket needs no state of its own. Moving `aᵢ` to
-            // its midpoint and re-fitting recomputes `target_asymmetry[i]` from
-            // the new sign, and the next bracket `[current[i],
-            // target_asymmetry[i]]` is exactly the half the root is in: if the
-            // sign at the midpoint still names the far endpoint the root is
-            // beyond the midpoint, and if it flipped the root is behind it. The
-            // bracket therefore halves every iteration and `aᵢ` converges to the
-            // root, with acceptance unchanged — the KKT certificate at the top of
-            // the loop, whose defect on a fractional row is
-            // `(aᵢ − targetᵢ)·baseᵢ·rᵢ → 0` as `rᵢ → 0`.
-            //
-            // A free row whose endpoint AGREES with its residual sign is
-            // complementary already and is not bisected; its bracket is empty. If
-            // no free row disagrees, every one of them is interior with a matching
-            // target, which is the state the KKT gate above accepts, so a null
-            // step there is a genuine stall and still refuses.
-            let mut bisected = false;
-            for &i in &free {
-                if current[i] != target_asymmetry[i] {
-                    current[i] = 0.5 * (current[i] + target_asymmetry[i]);
-                    bisected = true;
-                }
-            }
-            if !bisected {
-                return Err(generalized_failure(format!(
-                    "the projected Newton step on {} free rows is null at the box boundary \
-                     and none of them brackets a sign change, so there is no \
-                     interval the complementarity root can lie in",
-                    free.len()
-                )));
-            }
+            let bracket = brackets.entry(i).or_default();
+            current[i] = bracket.next(current[i], target_asymmetry[i], current[i] + step[slot]);
         }
         options.start_log_strengths = result.log_strengths();
         if let Some(start) = options.start_log_strengths.as_mut() {
