@@ -4771,7 +4771,6 @@ pub(crate) fn fit_binomial_mean_wiggle_terms_with_selected_basis(
     //
     // Spatial log-kappa coordinates are ψ (design-moving) dimensions because
     // they rebuild the spatial basis and penalties at each outer proposal.
-    let analytic_outer_hessian_available = true;
     let problem = gam_solve::rho_optimizer::OuterProblem::new(theta_dim)
         .with_problem_size(
             y.len(),
@@ -4782,11 +4781,7 @@ pub(crate) fn fit_binomial_mean_wiggle_terms_with_selected_basis(
         // encodings, so the statistical resolution counts Σw, not rows (#3192).
         .with_information_count(weights.sum())
         .with_gradient(Derivative::Analytic)
-        .with_hessian(if analytic_outer_hessian_available {
-            DeclaredHessianForm::Either
-        } else {
-            DeclaredHessianForm::Unavailable
-        })
+        .with_hessian(DeclaredHessianForm::Either)
         // #2359: the family gradient consumes derivatives through order three;
         // reserve its order-four Hessian for the terminal mint certificate.
         .with_prefer_gradient_only(true)
@@ -4820,8 +4815,7 @@ pub(crate) fn fit_binomial_mean_wiggle_terms_with_selected_basis(
                 inner_beta_hint: None,
             });
         }
-        let need_hessian = matches!(order, OuterEvalOrder::ValueGradientHessian)
-            && analytic_outer_hessian_available;
+        let need_hessian = matches!(order, OuterEvalOrder::ValueGradientHessian);
         // The evaluator's contract is "produce the criterion at THIS theta",
         // so its refusals are per-theta refusals. `InvalidInput` says the
         // opposite to `is_trial_point_infeasible`, and the outer boundary then
@@ -4877,15 +4871,7 @@ pub(crate) fn fit_binomial_mean_wiggle_terms_with_selected_basis(
             Ok(eval.objective)
         },
         |state: &mut MeanWiggleOuterState, theta: &Array1<f64>| {
-            eval_outer(
-                state,
-                theta,
-                if analytic_outer_hessian_available {
-                    OuterEvalOrder::ValueGradientHessian
-                } else {
-                    OuterEvalOrder::ValueAndGradient
-                },
-            )
+            eval_outer(state, theta, OuterEvalOrder::ValueGradientHessian)
         },
         |state: &mut MeanWiggleOuterState, theta: &Array1<f64>, order: OuterEvalOrder| {
             eval_outer(state, theta, order)
