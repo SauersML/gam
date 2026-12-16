@@ -2802,10 +2802,6 @@ fn exact_bounded_edf(
 /// error, Wald statistic and interval width computed from it is then too narrow,
 /// which is the direction nothing downstream can detect: a too-wide interval is
 /// visibly useless, a too-narrow one just looks confident.
-///
-/// The caller states `residual_dof` rather than passing `n` and `edf`, because
-/// the routes legitimately differ on what they subtract — a fit that computed no
-/// inference has spent no measured effective parameters and uses `n`.
 fn certified_profiled_gaussian_scale(
     deviance: f64,
     residual_dof: f64,
@@ -3395,30 +3391,21 @@ fn fit_bounded_term_collection_with_design(
     // (untransformed) coordinate system the penalties `fit_penalties` live in,
     // so it needs the latent posterior covariance `(H_latent + S_λ)⁻¹`, not the
     // user-scale one. Invert the same latent precision that produced the
-    // reported user precision so the two are an exact transform pair.
-    let latent_cov = if options.compute_inference {
-        Some(certified_bounded_posterior_covariance(
-            &latent_precision,
-            "bounded latent posterior precision",
-        )?)
-    } else {
-        None
-    };
+    // reported user precision so the two are an exact transform pair. The EDF
+    // sets the dispersion the fit was solved at, so it is formed whether or not
+    // the covariance is asked for.
+    let latent_cov = certified_bounded_posterior_covariance(
+        &latent_precision,
+        "bounded latent posterior precision",
+    )?;
     // The penalty the fit minimised, in the coordinates it acts on: user-scale
     // penalties are conditioned into `s_lambda_internal`, which leaves their
     // quadratic form unchanged, and a latent shrinkage ridge reads the latent
     // coordinate it is centred on.
     let penalty_term = latent_beta.dot(&s_lambda_internal.dot(&latent_beta));
     let deviance = -2.0 * eta_state.log_likelihood;
-    let (edf_by_block, penalty_block_trace, edf_total) = if let Some(cov) = latent_cov.as_ref() {
-        exact_bounded_edf(&fit_penalties, &lambdas, cov)?
-    } else {
-        (
-            vec![0.0; fit_penalties.len()],
-            vec![0.0; fit_penalties.len()],
-            0.0,
-        )
-    };
+    let (edf_by_block, penalty_block_trace, edf_total) =
+        exact_bounded_edf(&fit_penalties, &lambdas, &latent_cov)?;
 
     // Dispersion. The bounded fit's working weight is scale-free for a profiled
     // Gaussian (`W = priorweights`), so the unscaled penalized Hessian carries
@@ -3435,14 +3422,9 @@ fn fit_bounded_term_collection_with_design(
         resolved_likelihood_scale,
         gam_problem::ResolvedLikelihoodScale::ProfiledGaussian
     ) {
-        let residual_dof = if options.compute_inference {
-            y.len() as f64 - edf_total
-        } else {
-            y.len() as f64
-        };
         Some(certified_profiled_gaussian_scale(
             deviance,
-            residual_dof,
+            y.len() as f64 - edf_total,
             "bounded Gaussian",
         )?)
     } else {

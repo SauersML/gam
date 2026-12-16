@@ -679,10 +679,8 @@ mod adaptive_bounded_duchon_tests {
         );
     }
 
-    #[test]
-    fn bounded_fit_geometry_precision_is_on_user_scale() {
-        use gam_linalg::faer_ndarray::FaerCholesky;
-
+    /// A Gaussian fit of a bounded slope beside a free one.
+    fn bounded_and_free_slope_fit(compute_inference: bool) -> UnifiedFitResult {
         let n = 72usize;
         let mut data = Array2::<f64>::zeros((n, 2));
         let mut y = Array1::<f64>::zeros(n);
@@ -728,7 +726,7 @@ mod adaptive_bounded_duchon_tests {
             level: Default::default(),
         };
 
-        let fitted = fit_term_collection_forspec(
+        fit_term_collection_forspec(
             data.view(),
             y.view(),
             Array1::ones(n).view(),
@@ -737,20 +735,39 @@ mod adaptive_bounded_duchon_tests {
             LikelihoodSpec::gaussian_identity(),
             &FitOptions {
                 max_iter: 40,
+                compute_inference,
                 ..FitOptions::default()
             },
         )
-        .expect("bounded gaussian fit");
-        let precision = &fitted
-            .fit
+        .expect("bounded gaussian fit")
+        .fit
+    }
+
+    /// The effective degrees of freedom and the scale they set belong to the fit;
+    /// asking for inference adds only the covariance.
+    #[test]
+    fn a_bounded_fit_has_one_scale_and_edf_with_or_without_inference() {
+        let [with, without] = [true, false].map(bounded_and_free_slope_fit);
+        let edf = |fit: &UnifiedFitResult| {
+            fit.inference.as_ref().expect("a bounded fit publishes its EDF").edf_total
+        };
+        assert!((edf(&with) - 3.0).abs() < 1e-9, "three unpenalized columns: {}", edf(&with));
+        assert_eq!(edf(&without), edf(&with));
+        assert_eq!(without.standard_deviation, with.standard_deviation);
+        assert!(with.beta_covariance().is_some() && without.beta_covariance().is_none());
+    }
+
+    #[test]
+    fn bounded_fit_geometry_precision_is_on_user_scale() {
+        use gam_linalg::faer_ndarray::FaerCholesky;
+
+        let fit = bounded_and_free_slope_fit(true);
+        let precision = &fit
             .geometry
             .as_ref()
             .expect("bounded fit geometry")
             .penalized_hessian;
-        let covariance = fitted
-            .fit
-            .beta_covariance()
-            .expect("bounded user covariance");
+        let covariance = fit.beta_covariance().expect("bounded user covariance");
         // User-scale covariance must be present, square, span every user
         // coefficient (intercept + the two linear terms), and be finite — a
         // bounded() fit with inference on must not silently drop it (gam#854).
@@ -780,7 +797,7 @@ mod adaptive_bounded_duchon_tests {
         // — verifying it confirms the bounded fit both exports a covariance
         // (gam#854) AND scales it by the estimated dispersion (gam#1514), rather
         // than the pre-#1514 invariant `Vb == H⁻¹` that silently dropped σ̂².
-        let cov_scale = fitted.fit.coefficient_covariance_scale().unwrap();
+        let cov_scale = fit.coefficient_covariance_scale().unwrap();
         assert!(
             cov_scale.is_finite() && cov_scale > 0.0,
             "profiled-Gaussian bounded fit must report a finite positive σ̂² scale, got {cov_scale}"
