@@ -14,10 +14,6 @@
 //! state's `frozen_negbin_theta`), so `F(rho) = REML(rho, theta_frozen)` is a
 //! stationary function of rho and the loop converges quickly. `theta` is still
 //! ML-refreshed at the single final, reported accept-fit.
-//!
-//! This is intentionally a standalone integration test, not a module in
-//! `tests/regressions.rs`: the guard is small and pure Rust, so it should be
-//! runnable directly with `cargo test --test perf_1082_outer_loop_repro`.
 
 use csv::StringRecord;
 use gam::{

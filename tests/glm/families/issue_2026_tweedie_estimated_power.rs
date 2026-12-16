@@ -20,15 +20,74 @@
 //! DGP: Tweedie compound-Poisson-gamma (Jørgensen) with a correctly-specified
 //! log-linear mean `log μ = 0.5 + 0.8·x`, x ~ U(0,1), `φ = 1`.
 
-use super::issue_1477_tweedie_ps_basis_biased_mean::encode;
-use super::issue_1477_tweedie_ps_basis_biased_mean::poisson_sample;
-use super::issue_1477_tweedie_ps_basis_biased_mean::gamma_sample;
+use csv::StringRecord;
+use rand_distr::Normal;
 use gam::data::EncodedDataset;
 use gam::types::ResponseFamily;
-use gam::{FitConfig, FitResult, fit_from_formula, init_parallelism};
+use gam::{
+    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
+};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Uniform};
+
+pub(crate) fn encode(cols: &[(&str, &[f64])]) -> EncodedDataset {
+    let n = cols[0].1.len();
+    let headers: Vec<String> = cols.iter().map(|(h, _)| (*h).to_string()).collect();
+    let rows: Vec<StringRecord> = (0..n)
+        .map(|i| {
+            StringRecord::from(
+                cols.iter()
+                    .map(|(_, c)| c[i].to_string())
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    encode_recordswith_inferred_schema(headers, rows).expect("encode tweedie dataset")
+}
+
+/// Knuth Poisson sampler — adequate for the small-λ Tweedie DGP.
+pub(crate) fn poisson_sample(lambda: f64, rng: &mut StdRng, unif: &Uniform<f64>) -> u32 {
+    if lambda <= 0.0 {
+        return 0;
+    }
+    let l = (-lambda).exp();
+    let mut k = 0u32;
+    let mut p = 1.0;
+    loop {
+        p *= unif.sample(rng);
+        if p <= l {
+            return k;
+        }
+        k += 1;
+        if k > 10_000 {
+            return k;
+        }
+    }
+}
+
+/// Marsaglia–Tsang gamma sampler (shape > 0) with the given scale.
+pub(crate) fn gamma_sample(shape: f64, scale: f64, rng: &mut StdRng) -> f64 {
+    let normal = Normal::new(0.0, 1.0).expect("normal");
+    let unif = Uniform::new(0.0_f64, 1.0).expect("uniform");
+    if shape < 1.0 {
+        let u: f64 = unif.sample(rng);
+        return gamma_sample(shape + 1.0, scale, rng) * u.powf(1.0 / shape);
+    }
+    let d = shape - 1.0 / 3.0;
+    let c = 1.0 / (9.0 * d).sqrt();
+    loop {
+        let z: f64 = normal.sample(rng);
+        let v = (1.0 + c * z).powi(3);
+        if v <= 0.0 {
+            continue;
+        }
+        let u: f64 = unif.sample(rng);
+        if u.ln() < 0.5 * z * z + d - d * v + d * v.ln() {
+            return d * v * scale;
+        }
+    }
+}
 
 const N: usize = 800;
 const P_TRUE: f64 = 1.8;

@@ -42,6 +42,7 @@ use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Poisson, Uniform};
 use std::f64::consts::PI;
+use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
 const N_OBS: usize = 200;
 const N_LEVELS: usize = 20;

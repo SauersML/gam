@@ -5,6 +5,7 @@
 //! gets its own binary only when it must own its process from the first
 //! instruction, as `fork_safety` must.
 
+mod arrow_gpu;
 mod autodiff;
 mod basis_smooth;
 mod glm;

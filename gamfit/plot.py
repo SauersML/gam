@@ -55,29 +55,4 @@ def trace(
     return samples.plot_trace(coefficients=coefficients, max_panels=max_panels)
 
 
-def sae_atom(
-    target: Any,
-    atom: int | None = None,
-    *,
-    ax: Any = None,
-    color_by: str = "assignment",
-) -> Any:
-    """Plot one SAE manifold atom and return the matplotlib axes.
-
-    ``sae_atom(fit, atom=k)`` renders atom ``k`` of a fitted SAE in its
-    leading decoder SVD subspace. ``sae_atom(atom)`` renders a coordinate
-    scatter for a standalone atom object or atom dictionary.
-    """
-    from ._sae_viz import plot as _plot
-
-    return _plot(target, atom, ax=ax, color_by=color_by)
-
-
-def sae_fit(fit: Any) -> Any:
-    """Plot every atom of a fitted SAE in a grid and return the figure."""
-    from ._sae_viz import plot_fit as _plot_fit
-
-    return _plot_fit(fit)
-
-
-__all__ = ["model", "sae_atom", "sae_fit", "trace"]
+__all__ = ["model", "trace"]

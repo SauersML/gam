@@ -10,5 +10,4 @@ mod resource_policy_auto_strict;
 mod rho_outer_loop_n_scaling;
 mod rho_posterior_tier0_real_fit;
 mod row_metric_contract;
-mod row_metric_loud_vs_loadbearing;
 mod trust_region_step_is_radius_bounded;

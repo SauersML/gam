@@ -3,6 +3,5 @@
 
 mod families;
 mod misc;
-mod regressions;
 mod smooths;
 mod survival;

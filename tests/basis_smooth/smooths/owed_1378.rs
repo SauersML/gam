@@ -74,6 +74,7 @@ use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Uniform};
+use rand::seq::SliceRandom;
 
 
 /// Signed ulp distance between two `f64`s, using the monotone ordering of their

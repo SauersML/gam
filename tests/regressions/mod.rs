@@ -5,6 +5,5 @@ mod manifolds;
 pub(crate) mod misc;
 mod optimization;
 mod predict;
-mod sae;
 mod smooths;
 pub(crate) mod survival;

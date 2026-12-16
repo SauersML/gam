@@ -49,9 +49,7 @@
 //! test-local η map in isolation: such a check exercises no library code and
 //! cannot fail on any change to it.
 
-use gam::custom_family::{
-    BlockEffectiveJacobian, FamilyLinearizationState, ParameterBlockSpec,
-};
+use gam::custom_family::{BlockEffectiveJacobian, FamilyLinearizationState, ParameterBlockSpec};
 use gam::identifiability::audit::audit_identifiability_channel_aware;
 use gam::identifiability::families::compiler::{IdentityRowHessian, RowJacobianOperator};
 use gam::linalg::matrix::{DenseDesignMatrix, DesignMatrix};

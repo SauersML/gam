@@ -18,17 +18,46 @@
 //! Because it needs no external reference tool, this gate runs in the autonomous
 //! container that has no R.
 
-use super::issue_1476_concurvity_double_penalty_collapse::rank_to_unit;
-use super::issue_1476_concurvity_double_penalty_collapse::encode;
+use csv::StringRecord;
+use gam::data::EncodedDataset;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
 use gam::test_support::reference::rmse;
-use gam::{FitConfig, FitResult, fit_from_formula, init_parallelism};
+use gam::{
+    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
+};
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal};
 use std::f64::consts::TAU;
+
+pub(crate) fn encode(cols: &[(&str, &[f64])]) -> EncodedDataset {
+    let n = cols[0].1.len();
+    let headers: Vec<String> = cols.iter().map(|(h, _)| (*h).to_string()).collect();
+    let rows: Vec<StringRecord> = (0..n)
+        .map(|i| {
+            StringRecord::from(
+                cols.iter()
+                    .map(|(_, c)| c[i].to_string())
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    encode_recordswith_inferred_schema(headers, rows).expect("encode concurvity dataset")
+}
+
+/// Rank-transform to exact Uniform[0,1] marginals: o = argsort(argsort(a)).
+pub(crate) fn rank_to_unit(a: &[f64]) -> Vec<f64> {
+    let n = a.len();
+    let mut idx: Vec<usize> = (0..n).collect();
+    idx.sort_by(|&i, &j| a[i].partial_cmp(&a[j]).expect("finite covariate"));
+    let mut rank = vec![0usize; n];
+    for (r, &i) in idx.iter().enumerate() {
+        rank[i] = r;
+    }
+    rank.iter().map(|&r| (r as f64 + 0.5) / n as f64).collect()
+}
 
 const N: usize = 400;
 const RHO: f64 = 0.90;

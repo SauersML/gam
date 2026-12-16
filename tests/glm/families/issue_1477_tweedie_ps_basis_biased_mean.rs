@@ -22,19 +22,18 @@
 //! worse than gam's own `cr` by more than 40% (isolating the ps path). This test
 //! FAILS on current `main` and is the gate the non-Gaussian PS fix must turn green.
 
-use csv::StringRecord;
+use super::issue_2026_tweedie_estimated_power::gamma_sample;
+use super::issue_2026_tweedie_estimated_power::poisson_sample;
+use super::issue_2026_tweedie_estimated_power::encode;
 use gam::data::EncodedDataset;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
 use gam::test_support::reference::{Column, rmse, run_r};
-use gam::{
-    FitConfig, FitResult, StandardFitResult, encode_recordswith_inferred_schema, fit_from_formula,
-    init_parallelism,
-};
+use gam::{FitConfig, FitResult, StandardFitResult, fit_from_formula, init_parallelism};
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
-use rand_distr::{Distribution, Normal, Uniform};
+use rand_distr::{Distribution, Uniform};
 use std::f64::consts::TAU;
 
 const N: usize = 400;
@@ -47,21 +46,6 @@ fn true_mu(x: f64) -> f64 {
     (0.5 + (TAU * x).sin()).exp()
 }
 
-pub(crate) fn encode(cols: &[(&str, &[f64])]) -> EncodedDataset {
-    let n = cols[0].1.len();
-    let headers: Vec<String> = cols.iter().map(|(h, _)| (*h).to_string()).collect();
-    let rows: Vec<StringRecord> = (0..n)
-        .map(|i| {
-            StringRecord::from(
-                cols.iter()
-                    .map(|(_, c)| c[i].to_string())
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .collect();
-    encode_recordswith_inferred_schema(headers, rows).expect("encode tweedie dataset")
-}
-
 /// gam linear predictor η = Xβ at arbitrary covariate rows (here a 1-D x grid).
 fn gam_eta(fit: &StandardFitResult, width: usize, x_idx: usize, xs: &[f64]) -> Vec<f64> {
     let m = xs.len();
@@ -72,49 +56,6 @@ fn gam_eta(fit: &StandardFitResult, width: usize, x_idx: usize, xs: &[f64]) -> V
     let d = build_term_collection_design(pts.view(), &fit.resolvedspec)
         .expect("rebuild tweedie design at eval rows");
     d.design.apply(&fit.fit.beta).to_vec()
-}
-
-/// Knuth Poisson sampler — adequate for the small-λ Tweedie DGP.
-pub(crate) fn poisson_sample(lambda: f64, rng: &mut StdRng, unif: &Uniform<f64>) -> u32 {
-    if lambda <= 0.0 {
-        return 0;
-    }
-    let l = (-lambda).exp();
-    let mut k = 0u32;
-    let mut p = 1.0;
-    loop {
-        p *= unif.sample(rng);
-        if p <= l {
-            return k;
-        }
-        k += 1;
-        if k > 10_000 {
-            return k;
-        }
-    }
-}
-
-/// Marsaglia–Tsang gamma sampler (shape > 0) with the given scale.
-pub(crate) fn gamma_sample(shape: f64, scale: f64, rng: &mut StdRng) -> f64 {
-    let normal = Normal::new(0.0, 1.0).expect("normal");
-    let unif = Uniform::new(0.0_f64, 1.0).expect("uniform");
-    if shape < 1.0 {
-        let u: f64 = unif.sample(rng);
-        return gamma_sample(shape + 1.0, scale, rng) * u.powf(1.0 / shape);
-    }
-    let d = shape - 1.0 / 3.0;
-    let c = 1.0 / (9.0 * d).sqrt();
-    loop {
-        let z: f64 = normal.sample(rng);
-        let v = (1.0 + c * z).powi(3);
-        if v <= 0.0 {
-            continue;
-        }
-        let u: f64 = unif.sample(rng);
-        if u.ln() < 0.5 * z * z + d - d * v + d * v.ln() {
-            return d * v * scale;
-        }
-    }
 }
 
 fn fit_mu(formula: &str, ds: &EncodedDataset, x_idx: usize, grid: &[f64]) -> (Vec<f64>, f64) {
