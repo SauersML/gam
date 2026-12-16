@@ -45,7 +45,7 @@
 //!    fit to expand around. Refused.
 //!
 //! The ρ-prior enters only when its cost is exactly `rate·λ_j`
-//! ([`gam_spec::RhoPrior::lower_tail_linear_rate`]); any other prior's
+//! ([`gam_problem::RhoPrior::lower_tail_linear_rate`]); any other prior's
 //! ρ-gradient survives into the tail and there is no face to certify.
 
 use gam_linalg::utils::frobenius_norm;
@@ -208,7 +208,7 @@ fn solve_on_spectrum(values: &Array1<f64>, vectors: &Array2<f64>, b: &Array1<f64
 /// `response` must already be net of any offset; `penalties` are in ρ-block
 /// order and `face` indexes that order. `prior_rates[i]` is the exact
 /// `λ`-slope of the ρ-prior on `face[i]`
-/// ([`gam_spec::RhoPrior::lower_tail_linear_rate`]). A decline is typed,
+/// ([`gam_problem::RhoPrior::lower_tail_linear_rate`]). A decline is typed,
 /// never an error.
 pub(crate) fn gaussian_zero_smoothing_face(
     design: ArrayView2<'_, f64>,
