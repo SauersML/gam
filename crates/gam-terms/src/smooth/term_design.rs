@@ -1666,13 +1666,16 @@ pub(super) fn parametric_products(
 /// The same holds for the per-level line `x·1_g` on every axis that
 /// [`factor_by_level_slope_axes`] reports: the slopes belong to `x` and to the
 /// interaction `x:g`, which the term builder adds.
+///
+/// `None` for random curves within the level too: the average of the curves is part of the draw
+/// ([`SmoothBasisSpec::is_random_curve`]), and the level's effect must not take it over.
 pub(super) fn factor_by_level_gate(termspec: &SmoothTermSpec) -> Option<(usize, u64)> {
     match &termspec.basis {
         SmoothBasisSpec::ByVariable {
             by_col,
             by: ByVariableSpec::Level { value_bits, .. },
             ..
-        } => Some((*by_col, *value_bits)),
+        } if !termspec.basis.is_random_curve() => Some((*by_col, *value_bits)),
         _ => None,
     }
 }
