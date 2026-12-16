@@ -91,7 +91,6 @@ criterion = "0.8"
 tempfile = "3.27.0"
 approx = "0.5.1"
 libc = "0.2"
-opt.workspace = true
 rayon = "1.12.0"
 rand = "0.10.1"
 ndarray = { version = "0.17.2", features = ["serde", "rayon"] }
@@ -151,16 +150,6 @@ harness = false
 [[bench]]
 name = "bms_hv_row_skip"
 path = "bench/cargo_benches/bms_hv_row_skip.rs"
-harness = false
-
-[[bench]]
-name = "pirls_gpu_bench"
-path = "bench/cargo_benches/pirls_gpu_bench.rs"
-harness = false
-
-[[bench]]
-name = "joint_absolute_risk"
-path = "bench/cargo_benches/joint_absolute_risk.rs"
 harness = false
 
 [profile.release]
