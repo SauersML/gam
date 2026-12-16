@@ -644,6 +644,19 @@ impl<'a> RemlState<'a> {
         })
     }
 
+    /// For each penalty the log strength at which its energy `λβ̂ᵀSβ̂` is one residual variance, both
+    /// taken at the least-squares fit. Infinite for a penalty without energy there. `None` for a
+    /// fit without products, so for every family but the Gaussian.
+    pub(crate) fn log_strengths_of_one_variance(&self) -> Option<Array1<f64>> {
+        let products = self.gaussian_fixed_cache_if_eligible()?;
+        let fit = products.reference.as_ref()?;
+        let (deviance, ..) =
+            crate::estimate::smooth_floor_dp(fit.weighted_rss, self.gaussian_dp_floor_scale());
+        let variance = deviance / self.positive_weight_observation_count() as f64;
+        let strength = |energy: f64| (variance / energy).ln();
+        Some(self.canonical_penalties.iter().map(|penalty| strength(penalty.quadratic(&fit.beta, 1.0))).collect())
+    }
+
     /// The weighted sum of squares of `y − offset` that a least-squares fit on the columns outside
     /// the smooths leaves: those without a penalty, and the linear terms with a ridge of their own.
     /// In a model of linear terms alone the ridges are all there is to choose, and they count.
