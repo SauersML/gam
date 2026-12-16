@@ -5,18 +5,14 @@ import numpy as np
 import pandas as pd
 import gamfit
 
-rng = np.random.default_rng(0)
-n = 400
-data = pd.DataFrame({"age": rng.uniform(40, 80, n), "bmi": rng.normal(27, 4, n)})
-time = rng.exponential(10 * np.exp(-0.04 * (data.age - 60) - 0.05 * (data.bmi - 27)))
-censored = rng.uniform(2, 25, n)
-data["entry"] = 0.0
-data["exit"] = np.minimum(time, censored)
-data["event"] = (time <= censored).astype(float)
+# 228 people with advanced lung cancer, in days. status is 2 for a death.
+data = pd.read_csv("https://vincentarelbundock.github.io/Rdatasets/csv/survival/cancer.csv")
+data = data[["time", "status", "age", "sex"]]
+data["dead"] = data.status - 1
 
-model = gamfit.fit(data, "Surv(entry, exit, event) ~ s(age) + bmi")
+model = gamfit.fit(data, "Surv(time, dead) ~ s(age) + sex")
 prediction = model.predict(data.head(5))
-print(prediction.survival_at([1, 5, 10]))   # one row per person, one column per time
+print(prediction.survival_at([180, 365, 730]))   # one row per person, one column per time
 ```
 
 More about the returned object is under
@@ -59,7 +55,7 @@ from it:
 ```python
 model = gamfit.fit(
     data,
-    "Surv(entry, exit, event) ~ s(age) + bmi + timewiggle(internal_knots=6)",
+    "Surv(time, dead) ~ s(age) + sex + timewiggle(internal_knots=6)",
     baseline_target="gompertz",
 )
 ```
@@ -74,13 +70,19 @@ and returns the cumulative incidence: the probability of each cause by each time
 given that the others can happen first.
 
 ```python
-relapse, death = rng.exponential(15 * np.exp(-0.04 * (data.age - 60))), rng.exponential(25, n)
-first = np.minimum(relapse, death)
-data["exit"] = np.minimum(first, censored)
-data["cause"] = np.where(first > censored, 0.0, np.where(relapse < death, 1.0, 2.0))
+rng = np.random.default_rng(0)
+n = 500
+age = rng.uniform(40, 80, n)
+relapse, death = rng.exponential(15 * np.exp(-0.04 * (age - 60))), rng.exponential(25, n)
+first, censored = np.minimum(relapse, death), rng.uniform(2, 25, n)
+cohort = pd.DataFrame({
+    "age": age,
+    "time": np.minimum(first, censored),
+    "cause": np.where(first > censored, 0.0, np.where(relapse < death, 1.0, 2.0)),
+})
 
-model = gamfit.fit(data, "Surv(entry, exit, cause) ~ s(age)")
-people = data.head(5)
+model = gamfit.fit(cohort, "Surv(time, cause) ~ s(age)")
+people = cohort.head(3)
 prediction = model.predict(people)
 print(prediction.times)
 print(prediction.cif.shape)                 # (causes x people, times)
@@ -90,10 +92,12 @@ print(prediction.overall_survival.shape)    # (people, times)
 If the causes need different formulas, fit one model per cause and combine them:
 
 ```python
-data["relapse"], data["death"] = (data.cause == 1).astype(float), (data.cause == 2).astype(float)
+cohort["relapse"] = (cohort.cause == 1).astype(float)
+cohort["death"] = (cohort.cause == 2).astype(float)
+people = cohort.head(3)
 parts = {
-    "relapse": gamfit.fit(data, "Surv(entry, exit, relapse) ~ s(age)").predict(people),
-    "death": gamfit.fit(data, "Surv(entry, exit, death) ~ age").predict(people),
+    "relapse": gamfit.fit(cohort, "Surv(time, relapse) ~ s(age)", survival_likelihood="weibull").predict(people),
+    "death": gamfit.fit(cohort, "Surv(time, death) ~ age", survival_likelihood="weibull").predict(people),
 }
 incidence = gamfit.competing_risks_cif(parts, times=[1, 5, 10])
 print(incidence.cif[0])                     # relapse: one row per person
@@ -112,12 +116,13 @@ they have no correction for smoothing uncertainty yet.
 ## Frailty
 
 People differ in ways you did not measure. `frailty_kind="hazard-multiplier"`
-gives each person a log-normal multiplier on the hazard and estimates its spread:
+gives each person a log-normal multiplier on the hazard and estimates its spread.
+Expect a long fit, and try it on a small part of your data first.
 
-```python
+```python no-exec
 model = gamfit.fit(
     data,
-    "Surv(entry, exit, event) ~ s(age) + bmi",
+    "Surv(time, dead) ~ s(age) + sex",
     survival_likelihood="latent",
     baseline_target="gompertz",
     frailty_kind="hazard-multiplier",

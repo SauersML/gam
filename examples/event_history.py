@@ -6,7 +6,7 @@ import pandas as pd
 import gamfit
 
 rng = np.random.default_rng(0)
-n = 200
+n = 100
 ids = np.array([f"s{i}" for i in range(n)])
 risk = rng.standard_normal(n)
 death = rng.exponential(1 / 0.15, n)

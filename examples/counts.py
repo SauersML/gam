@@ -13,7 +13,7 @@ data["visits"] = rng.negative_binomial(2, 2 / (2 + mean))
 data["log_years"] = np.log(data.years)
 
 for family in ["poisson", "negative-binomial"]:
-    model = gamfit.fit(data, "visits ~ s(x)", family=family, offset="log_years")
+    model = gamfit.fit(data, "visits ~ s(x, k=10)", family=family, offset="log_years")
     check = model.basis_check(data)[0]
     print(f"{family}: edf={check['edf']:.1f}, basis check p={check['p_value']}")
 

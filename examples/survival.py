@@ -1,20 +1,16 @@
-"""Time to event with delayed entry and censoring."""
+"""Time to event with censoring: survival with advanced lung cancer."""
 
-import numpy as np
 import pandas as pd
 
 import gamfit
 
-rng = np.random.default_rng(0)
-n = 500
-data = pd.DataFrame({"entry": rng.uniform(0, 3, n), "age": rng.uniform(40, 80, n)})
-time = data.entry + rng.exponential(10 * np.exp(-0.04 * (data.age - 60)))
-censored = data.entry + rng.uniform(2, 25, n)
-data["exit"] = np.minimum(time, censored)
-data["event"] = (time <= censored).astype(float)
+# Time in days; status is 2 for a death and 1 for the end of follow-up.
+data = pd.read_csv("https://vincentarelbundock.github.io/Rdatasets/csv/survival/cancer.csv")
+data = data[["time", "status", "age", "sex"]]
+data["dead"] = data.status - 1
 
-model = gamfit.fit(data, "Surv(entry, exit, event) ~ s(age)")
+# People observed only from some later time on? Write Surv(entry, exit, event).
+model = gamfit.fit(data, "Surv(time, dead) ~ s(age) + sex")
 
 print(model.summary())
-new = pd.DataFrame({"entry": [0.0, 0.0], "exit": [10.0, 10.0], "age": [50.0, 70.0]})
-print(model.predict(new).survival_at([1, 5, 10]))
+print(model.predict(data.head(3)).survival_at([180, 365, 730]))  # a row per person

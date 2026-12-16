@@ -122,10 +122,12 @@ fit(rng.beta(20 * risk, 20 * (1 - risk)), family="beta")
 
 This models the whole distribution of the response, whatever its shape, so
 quantiles come from one model and never cross. `predict` returns the mean;
-`observation_interval=True` adds quantiles.
+`observation_interval=True` adds quantiles. It is slower to fit than the others, so
+this example uses 200 rows and a straight line.
 
 ```python
-model = fit(curve + rng.gamma(2, 0.3, n), transformation_normal=True)
+skewed = pd.DataFrame({"x": x, "y": 2 * x + rng.gamma(2, 0.3, n)}).head(200)
+model = gamfit.fit(skewed, "y ~ x", transformation_normal=True)
 print(model.predict(new, interval=0.9, observation_interval=True))
 ```
 
