@@ -74,7 +74,7 @@ data["score"] = np.sin(data.age / 12) * (1 + (data.arm == "treated")) + rng.norm
 model = gamfit.fit(data, "score ~ s(age, by=arm)")
 
 difference = model.difference_smooth(data=data, view="age", group="arm", simultaneous=True)
-print(difference[0])
+print(difference.head())
 ```
 
 The difference includes the groups' offsets. Pass `group_means=False` to compare
