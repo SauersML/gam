@@ -224,10 +224,16 @@ pub fn set_measure_jet_psi_dials(
     term_idx: usize,
     psi: &[f64],
 ) -> Result<bool, EstimationError> {
+    let length_scale = measure_jet_term_spec(spec, term_idx).map(|jet| jet.length_scale);
     let Some(term) = spec.smooth_terms.get_mut(term_idx) else {
         crate::bail_invalid_estim!("measure-jet ψ write-back: term index {term_idx} out of range");
     };
-    set_single_term_measure_jet_psi_dials(term, psi)
+    let changed = set_single_term_measure_jet_psi_dials(term, psi)?;
+    // The other dial, α, moves only the penalty.
+    if measure_jet_term_spec(spec, term_idx).map(|jet| jet.length_scale) != length_scale {
+        spec.basis_moved(term_idx);
+    }
+    Ok(changed)
 }
 
 /// Single-term dial write-back: the shared match+apply core, also used
@@ -241,11 +247,5 @@ pub fn set_single_term_measure_jet_psi_dials(
     let SmoothBasisSpec::MeasureJet { spec: mj, .. } = &mut term.basis else {
         crate::bail_invalid_estim!("measure-jet ψ write-back targeted a non-measure-jet term");
     };
-    let length_scale = mj.length_scale;
-    let changed = apply_measure_jet_psi(mj, psi)?;
-    // The other dial, α, moves only the penalty.
-    if mj.length_scale != length_scale {
-        term.mark_design_moved();
-    }
-    Ok(changed)
+    apply_measure_jet_psi(mj, psi)
 }
