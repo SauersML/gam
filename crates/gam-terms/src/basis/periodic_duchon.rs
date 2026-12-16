@@ -40,12 +40,8 @@ pub fn periodic_bspline_first_derivative_nd(
 /// One-dimensional periodic B-spline basis (one latent axis). `t` is the
 /// `(n_rows, 1)` latent matrix; each row evaluates a length-`num_basis`
 /// derivative stencil w.r.t. the scalar latent coordinate. The result is
-/// `(n_rows, num_basis, 1)`: the `order`-th derivative of the row-normalized
-/// design returned by [`build_periodic_bspline_basis_1d`], for
-/// `1 <= order <= degree`. The raw derivatives `Φ⁽ⁿ⁾` of the unnormalized row
-/// and `S⁽ⁿ⁾` of its sum `S = Σ_j Φ_j` come from the cardinal difference
-/// formula, and `Φ̃ = Φ / S` is differentiated by Leibniz on `Φ = Φ̃ S`:
-/// `Φ̃⁽ⁿ⁾ = (Φ⁽ⁿ⁾ − Σ_{k<n} C(n, k) Φ̃⁽ᵏ⁾ S⁽ⁿ⁻ᵏ⁾) / S`.
+/// `(n_rows, num_basis, 1)`: the `order`-th derivative of the design returned by
+/// [`build_periodic_bspline_basis_1d`], for `1 <= order <= degree`.
 pub fn periodic_bspline_derivative_nd(
     t: ArrayView2<'_, f64>,
     data_range: (f64, f64),
@@ -59,81 +55,19 @@ pub fn periodic_bspline_derivative_nd(
             t.ncols()
         );
     }
-    if degree == 0 {
-        crate::bail_invalid_basis!("periodic_bspline_derivative_nd requires degree >= 1");
-    }
     if order == 0 || order > degree {
         crate::bail_invalid_basis!(
             "periodic_bspline_derivative_nd requires 1 <= order <= degree (got order={order}, degree={degree})"
         );
     }
-    if num_basis < degree + 1 {
-        crate::bail_invalid_basis!(
-            "periodic_bspline_derivative_nd requires num_basis >= degree + 1 (got num_basis={num_basis}, degree={degree})"
-        );
-    }
     let (start, end) = data_range;
-    if !(start.is_finite() && end.is_finite()) || end <= start {
+    if let Some((row, xi)) = t.column(0).iter().enumerate().find(|(_, xi)| !xi.is_finite()) {
         crate::bail_invalid_basis!(
-            "periodic_bspline_derivative_nd: data_range must be finite and ordered, got {data_range:?}"
+            "periodic_bspline_derivative_nd: non-finite latent {xi} at row {row}"
         );
     }
-    let period = end - start;
-    let n_rows = t.nrows();
-    let t_col = t.column(0);
-
-    // raw[n] = Φ⁽ⁿ⁾, raw_sums[n] = S⁽ⁿ⁾ and normalized[n] = Φ̃⁽ⁿ⁾ for n = 0..=order.
-    let mut raw = vec![vec![0.0_f64; num_basis]; order + 1];
-    let mut raw_sums = vec![0.0_f64; order + 1];
-    let mut normalized = vec![vec![0.0_f64; num_basis]; order + 1];
-    let mut out = Array3::<f64>::zeros((n_rows, num_basis, 1));
-    for row in 0..n_rows {
-        let xi = t_col[row];
-        if !xi.is_finite() {
-            crate::bail_invalid_basis!(
-                "periodic_bspline_derivative_nd: non-finite latent at row {row}"
-            );
-        }
-        let rowsum =
-            fill_periodic_bspline_unnormalized_value_row(xi, start, period, degree, &mut raw[0]);
-        if !rowsum.is_finite() || rowsum <= 0.0 {
-            crate::bail_invalid_basis!(
-                "periodic_bspline_derivative_nd: non-positive rowsum at row {row}: {rowsum}"
-            );
-        }
-        raw_sums[0] = rowsum;
-        for n in 1..=order {
-            let rowsum_derivative = fill_periodic_bspline_unnormalized_derivative_row(
-                xi,
-                start,
-                period,
-                degree,
-                n,
-                &mut raw[n],
-            );
-            if !rowsum_derivative.is_finite() {
-                crate::bail_invalid_basis!(
-                    "periodic_bspline_derivative_nd: non-finite order-{n} rowsum derivative at row {row}: {rowsum_derivative}"
-                );
-            }
-            raw_sums[n] = rowsum_derivative;
-        }
-        for n in 0..=order {
-            for i in 0..num_basis {
-                let mut numerator = raw[n][i];
-                let mut binomial = 1.0_f64;
-                for k in 0..n {
-                    numerator -= binomial * normalized[k][i] * raw_sums[n - k];
-                    binomial = binomial * (n - k) as f64 / (k + 1) as f64;
-                }
-                normalized[n][i] = numerator / rowsum;
-            }
-        }
-        for i in 0..num_basis {
-            out[[row, i, 0]] = normalized[order][i];
-        }
-    }
-    Ok(out)
+    let rows = PeriodicBsplineRows::new(start, end - start, degree, num_basis, order)?;
+    Ok(rows.dense(t.column(0)).insert_axis(Axis(2)))
 }
 
 /// Tensor-product 1-D-B-spline first-derivative jet `∂Φ/∂t` per row.
@@ -176,98 +110,44 @@ pub fn bspline_tensor_first_derivative(
             "bspline_tensor_first_derivative: t must have at least one axis".into(),
         );
     }
-    let n_rows = t.nrows();
-    // Per-axis basis sizes and total tensor size.
-    let mut k_per_axis = Vec::<usize>::with_capacity(n_axes);
-    let mut total = 1usize;
-    for a in 0..n_axes {
-        let k = knots_per_axis[a]
-            .len()
-            .checked_sub(degrees[a] + 1)
-            .ok_or_else(|| {
-                BasisError::InvalidInput(format!(
-                    "bspline_tensor_first_derivative: axis {a} knot vector too short \
-                     for degree {}",
-                    degrees[a]
-                ))
-            })?;
-        k_per_axis.push(k);
-        total = total.checked_mul(k).ok_or_else(|| {
+    let axis_rows = |order: usize| -> Result<Vec<BsplineRows<'_>>, BasisError> {
+        knots_per_axis
+            .iter()
+            .zip(degrees)
+            .map(|(knots, &degree)| BsplineRows::new(*knots, degree, order))
+            .collect()
+    };
+    let (value_rows, slope_rows) = (axis_rows(0)?, axis_rows(1)?);
+    let ncols: Vec<usize> = value_rows.iter().map(BandedRows::ncols).collect();
+    let supports: Vec<usize> = value_rows.iter().map(BandedRows::support).collect();
+    let total = ncols
+        .iter()
+        .try_fold(1usize, |total, &width| total.checked_mul(width))
+        .ok_or_else(|| {
             BasisError::InvalidInput(
                 "bspline_tensor_first_derivative: tensor-product basis size overflow".into(),
             )
         })?;
-    }
-    let mut out = Array3::<f64>::zeros((n_rows, total, n_axes));
-    // Scratch per row: per-axis value vector and derivative vector.
-    let mut values_per_axis: Vec<Vec<f64>> = k_per_axis.iter().map(|&k| vec![0.0; k]).collect();
-    let mut derivs_per_axis: Vec<Vec<f64>> = k_per_axis.iter().map(|&k| vec![0.0; k]).collect();
-    // Hoist per-axis scratch allocations outside the row loop. Previously each
-    // row reallocated a fresh `BsplineScratch` for the value path and (via
-    // `evaluate_bspline_derivative_scalar`) a fresh lower-basis `Vec<f64>` and
-    // lower-degree `BsplineScratch` for the derivative path on every axis,
-    // turning the tensor evaluator into O(n_rows · n_axes) heap traffic.
-    let mut value_scratch_per_axis: Vec<internal::BsplineScratch> = degrees
-        .iter()
-        .map(|&d| internal::BsplineScratch::new(d))
-        .collect();
-    let mut lower_basis_per_axis: Vec<Vec<f64>> = knots_per_axis
-        .iter()
-        .zip(degrees.iter())
-        .map(|(knots, &d)| vec![0.0; knots.len().saturating_sub(d)])
-        .collect();
-    let mut lower_scratch_per_axis: Vec<internal::BsplineScratch> = degrees
-        .iter()
-        .map(|&d| internal::BsplineScratch::new(d.saturating_sub(1)))
-        .collect();
-    let mut idx = vec![0usize; n_axes];
-    let mut prefix = vec![1.0; n_axes + 1];
-    let mut suffix = vec![1.0; n_axes + 1];
-    for n in 0..n_rows {
-        // Evaluate B^{(a)} and (B^{(a)})' at t_{n, a} for each axis.
+    let mut out = Array3::<f64>::zeros((t.nrows(), total, n_axes));
+    let mut values: Vec<Vec<f64>> = supports.iter().map(|&width| vec![0.0; width]).collect();
+    let mut slopes = values.clone();
+    let mut firsts = vec![0usize; n_axes];
+    for (n, point) in t.rows().into_iter().enumerate() {
         for a in 0..n_axes {
-            internal::evaluate_splines_at_point_into(
-                t[[n, a]],
-                degrees[a],
-                knots_per_axis[a],
-                &mut values_per_axis[a],
-                &mut value_scratch_per_axis[a],
-            );
-            evaluate_bspline_derivative_scalar_into(
-                t[[n, a]],
-                knots_per_axis[a],
-                degrees[a],
-                &mut derivs_per_axis[a],
-                &mut lower_basis_per_axis[a],
-                &mut lower_scratch_per_axis[a],
-            )?;
+            // Every order of a basis starts its row at the same column.
+            firsts[a] = value_rows[a].row(point[a], &mut values[a]);
+            slope_rows[a].row(point[a], &mut slopes[a]);
         }
-        // Enumerate tensor product in row-major order matching
-        // `j = j_0 * (K_1 K_2 … K_{n_axes-1}) + j_1 * (K_2 … K_{n_axes-1}) + … + j_{n_axes-1}`.
-        for k in 0..total {
-            // Reconstruct multi-index `idx` from flat `k`.
-            let mut rem = k;
-            for a in (0..n_axes).rev() {
-                idx[a] = rem % k_per_axis[a];
-                rem /= k_per_axis[a];
-            }
-
-            prefix[0] = 1.0;
-            for a in 0..n_axes {
-                prefix[a + 1] = prefix[a] * values_per_axis[a][idx[a]];
-            }
-            suffix[n_axes] = 1.0;
-            for a in (0..n_axes).rev() {
-                suffix[a] = suffix[a + 1] * values_per_axis[a][idx[a]];
-            }
-
-            // For each output axis, derivative of axis-`axis` factor times
-            // values of the others.
+        for_each_tensor_entry(&ncols, &firsts, &supports, |column, offsets| {
             for axis in 0..n_axes {
-                let leave_one_out = prefix[axis] * suffix[axis + 1];
-                out[[n, k, axis]] = derivs_per_axis[axis][idx[axis]] * leave_one_out;
+                out[[n, column, axis]] = (0..n_axes)
+                    .map(|a| {
+                        let factors = if a == axis { &slopes[a] } else { &values[a] };
+                        factors[offsets[a]]
+                    })
+                    .product();
             }
-        }
+        });
     }
     Ok(out)
 }

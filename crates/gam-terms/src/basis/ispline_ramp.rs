@@ -23,79 +23,6 @@
 
 use super::*;
 
-/// Dense matrix of the `order`-th derivative of every degree-`degree` B-spline
-/// in `knot_vector`, evaluated at `data`.
-///
-/// `order = 0` is the plain basis. Orders above `degree` are identically zero
-/// and are returned as such rather than refused, because the derivative tower a
-/// warp consumer asks for is fixed by the objective, not by the degree it
-/// happens to be built at.
-pub(crate) fn bspline_derivative_dense_any_order(
-    data: ArrayView1<'_, f64>,
-    knot_vector: ArrayView1<'_, f64>,
-    degree: usize,
-    order: usize,
-) -> Result<Array2<f64>, BasisError> {
-    let knots_owned = knot_vector.to_owned();
-    let num_cols = knot_vector.len().saturating_sub(degree + 1);
-    if order > degree {
-        return Ok(Array2::zeros((data.len(), num_cols)));
-    }
-    match order {
-        0 => {
-            let (basis, _) = create_basis::<Dense>(
-                data,
-                KnotSource::Provided(knots_owned.view()),
-                degree,
-                BasisOptions::value(),
-            )?;
-            Ok(basis.as_ref().clone())
-        }
-        1 => {
-            let (basis, _) = create_basis::<Dense>(
-                data,
-                KnotSource::Provided(knots_owned.view()),
-                degree,
-                BasisOptions::first_derivative(),
-            )?;
-            Ok(basis.as_ref().clone())
-        }
-        2 => {
-            let (basis, _) = create_basis::<Dense>(
-                data,
-                KnotSource::Provided(knots_owned.view()),
-                degree,
-                BasisOptions::second_derivative(),
-            )?;
-            Ok(basis.as_ref().clone())
-        }
-        order => {
-            // Orders 3 and up run the shared de-Boor derivative recurrence
-            // directly, so the tower has no ceiling below the degree: a warp
-            // consumer asks for the order ITS objective differentiates, and
-            // capping the evaluator at 4 would silently report zero for a
-            // derivative the basis genuinely has.
-            let mut out = Array2::<f64>::zeros((data.len(), num_cols));
-            let mut workspace = BsplineDerivativeWorkspace::new();
-            for (row_index, &x) in data.iter().enumerate() {
-                let row = out.slice_mut(s![row_index, ..]).into_slice().ok_or_else(|| {
-                    BasisError::InvalidInput("B-spline derivative row is not contiguous".into())
-                })?;
-                evaluate_bspline_derivative_recurrence_into(
-                    order,
-                    x,
-                    knots_owned.view(),
-                    degree,
-                    row,
-                    &mut workspace,
-                    0,
-                )?;
-            }
-            Ok(out)
-        }
-    }
-}
-
 /// The number of knots added at each end so that every ramp's support lies
 /// strictly inside the padded partition-of-unity interval.
 ///
@@ -180,15 +107,7 @@ pub fn ispline_ramp_basis_dense(
 
     let pad = ramp_padding(bs_degree);
     let padded = pad_knots(knot_vector, pad)?;
-    let derivatives =
-        bspline_derivative_dense_any_order(data, padded.view(), bs_degree, derivative_order)?;
-    let padded_cols = padded.len() - bs_degree - 1;
-    if derivatives.ncols() != padded_cols {
-        return Err(BasisError::InvalidInput(format!(
-            "padded B-spline evaluation produced {} columns, expected {padded_cols}",
-            derivatives.ncols()
-        )));
-    }
+    let rows = BsplineRows::new(padded.view(), bs_degree, derivative_order)?;
 
     // The documented endpoint convention, kept (gam#2695).
     //
@@ -202,79 +121,49 @@ pub fn ispline_ramp_basis_dense(
     // where the ramp's derivative is genuinely two-valued.
     //
     // So rows sitting exactly on a REPEATED top knot are read from the original
-    // vector, where `create_basis` evaluates that same one-sided limit. A
+    // vector, where the B-spline rows take that same one-sided limit. A
     // simple-ended (warp) vector has no repeated top knot and never takes this
     // path: its ramp has settled there, and `0` is the correct value, not a
     // truncation.
     let top = knot_vector[knot_vector.len() - 1];
     let top_is_repeated = knot_vector.len() >= 2 && knot_vector[knot_vector.len() - 2] == top;
-    let left_limit_rows: Vec<usize> = if top_is_repeated && derivative_order >= 1 {
-        (0..data.len()).filter(|&row| data[row] == top).collect()
-    } else {
-        Vec::new()
-    };
-    let left_limit_table = if left_limit_rows.is_empty() {
-        None
-    } else {
-        let points = Array1::from_elem(1, top);
-        Some(bspline_derivative_dense_any_order(
-            points.view(),
-            knot_vector,
-            bs_degree,
-            derivative_order,
-        )?)
-    };
-
     let mut out = Array2::<f64>::zeros((data.len(), num_ramps));
-    // Right-cumulative sums, one pass per row: `sum_at[j] = Σ_{l ≥ j+pad} dB_l`
-    // is the derivative tower of `Σ_{l ≥ j} B_l` on the ORIGINAL indexing, and
-    // that sum is `∫ M_j` wherever the padded partition of unity holds — which,
-    // by construction of `pad`, is everywhere inside every ramp's support.
-    let mut sum_at = vec![0.0_f64; num_bspline];
-    for row in 0..data.len() {
-        let x = data[row];
-        if !x.is_finite() {
-            continue;
-        }
+    let mut local = vec![0.0_f64; rows.support()];
+    if top_is_repeated && derivative_order >= 1 {
+        let at_top = BsplineRows::new(knot_vector, bs_degree, derivative_order)?;
+        let first = at_top.row(top, &mut local);
+        let mut left_limit = vec![0.0_f64; num_ramps];
         let mut running = 0.0_f64;
-        for value in sum_at.iter_mut() {
-            *value = 0.0;
+        // The B-spline derivatives at a point sum to zero, so a ramp whose
+        // terms cover the whole row has derivative zero.
+        for offset in (1..local.len()).rev() {
+            running += local[offset];
+            left_limit[first + offset - 1] = running;
         }
-        for column in (0..padded_cols).rev() {
-            let term = derivatives[[row, column]];
-            if term.is_finite() {
-                running += term;
+        for (mut row, &x) in out.rows_mut().into_iter().zip(data) {
+            if x == top {
+                row.assign(&ArrayView1::from(&left_limit));
             }
-            if column >= pad {
-                let original = column - pad;
-                if original < num_bspline {
-                    sum_at[original] = running;
-                }
-            }
-        }
-        for ramp in 0..num_ramps {
-            let index = ramp + 1;
-            let support_start = knot_vector[index];
-            let support_end = knot_vector[index + bs_degree];
-            out[[row, ramp]] = if x < support_start {
-                0.0
-            } else if x > support_end {
-                if derivative_order == 0 { 1.0 } else { 0.0 }
-            } else {
-                sum_at[index]
-            };
         }
     }
-    if let Some(table) = left_limit_table.as_ref() {
-        for &row in &left_limit_rows {
-            let mut running = 0.0_f64;
-            for column in (1..num_bspline).rev() {
-                let term = table[[0, column]];
-                if term.is_finite() {
-                    running += term;
-                }
-                out[[row, column - 1]] = running;
-            }
+    // Ramp `c` is `Σ_{l ≥ c+1+pad} B_l` on the padded vector: that sum is
+    // `∫ M_{c+1}` wherever the padded partition of unity holds, which by
+    // construction of `pad` is everywhere inside every ramp's support. A sum
+    // over the whole row, or over more, is the partition of unity itself.
+    let settled = if derivative_order == 0 { 1.0 } else { 0.0 };
+    for (mut row, &x) in out.rows_mut().into_iter().zip(data) {
+        if !x.is_finite() || (x == top && top_is_repeated && derivative_order >= 1) {
+            continue;
+        }
+        let first = rows.row(x, &mut local);
+        for offset in (1..local.len()).rev() {
+            local[offset - 1] += local[offset];
+        }
+        for (ramp, entry) in row.iter_mut().enumerate() {
+            *entry = match (ramp + 1 + pad).checked_sub(first) {
+                None | Some(0) => settled,
+                Some(offset) => local.get(offset).copied().unwrap_or(0.0),
+            };
         }
     }
     Ok(out)
