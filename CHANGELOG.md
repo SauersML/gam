@@ -96,8 +96,7 @@
   - Fixed: only `predict` reported new rows without a needed column as a `SchemaMismatchError`;
     conformal prediction, `sample`, `sample_replicates`, `residuals` and `design_matrix` called it an
     error in the formula.
-  - Fixed: `smooth_significance`, `curvature`, `basis_check` and `debiased_functional` read the
-    columns of the training data by position, so a table with the columns in another order than in
+  - Fixed: `curvature` and `debiased_functional` read the columns of the training data by position, so a table with the columns in another order than in
     the fit gave wrong results without a word. They go by name now. A point or an average of
     `debiased_functional` left out the model's offset. An input that its target does not use, such
     as `weights=` for a point, is refused.
@@ -116,11 +115,7 @@
     probabilities get an interval with `interval=0.95`, as other predictions do, in place of
     `interval="confidence", level=0.95`. `Diagnostics` has no `from_predictions`, `to_dict`,
     `interval_lower` and `interval_upper`: the bounds are columns of `predicted`.
-  - `smooth_significance` gives every smooth the same keys. A smooth with `shape=` has
-    `unavailable_reason="shape_constrained"` in place of the keys `p_value_unavailable` and
-    `explanation`. Both this test and `curvature` are in the Rust library now
-    (`gam::inference::term_reports`).
-  - `curvature` has the verdict `"undetermined"` when the interval contains zero. It said `"flat"`,
+  - `curvature` is in the Rust library now (`gam::inference::term_reports`). It has the verdict `"undetermined"` when the interval contains zero. It said `"flat"`,
     also for an interval too wide to tell anything.
   - Posterior draws have `exact` only, no `is_exact`, and no `family_kind`.
   - Coefficients have names: `Intercept`, `x`, `g[a]`, `s(x)[0]`. The coefficients of `summary()`
@@ -150,10 +145,9 @@
     `gamfit.loads` opens bytes. `build_info()` has no `supported_model_classes`, a list that
     lacked classes, and no `crate`, `engine_crate`, `python_module` and `abi3`.
   - `gamfit.inference` keeps `cross_fit_shared_precision_groups`, which takes its groups as
-    `SharedPrecisionGroup` objects only. `glm_full_conformal`,
-    `lawley_bartlett_factor` and `lawley_bartlett_factor_estimated_lambda` took a design matrix, a
-    penalty and a linear predictor by hand. A model has all of them:
-    `predict(..., interval="conformal", training_data=...)` and `smooth_significance(...)`.
+    `SharedPrecisionGroup` objects only. `glm_full_conformal`
+    took a design matrix, a penalty and a linear predictor by hand. A model has all of them:
+    `predict(..., interval="conformal", training_data=...)`.
   - `gamfit.diagnostics` is gone. It examined fits of latent-factor decoders, which are not in this
     package any more.
   - `FormulaValidation` has plain fields. `SurvivalPrediction` has `columns` and
@@ -304,22 +298,9 @@
 
 - **A population effect beside random curves has the right standard error.** In
   `y ~ x + s(x, g, bs="re")` and `y ~ s(x) + fs(x, g)` the average of the groups' lines or curves
-  was moved into `x` or `s(x)`, and with `by=arm` into the effect of the arm. Their standard errors
-  and bands then left out how much the groups differ, and were less than half as wide as they should
-  be on data like the sleep study.
-  The test of `x` projects the random curves out and so has no p-value here any more, where it had one
-  that was far too small; the estimate and its standard error stay.
-
-- **A population effect beside random curves has the right standard error.** In
-  `y ~ x + s(x, g, bs="re")` and `y ~ s(x) + fs(x, g)` the average of the groups' lines or curves
   was moved into `x` or `s(x)`, and with `by=arm` into the effect of the arm. Their standard errors,
   bands and p-values then left out how much the groups differ, and the errors were less than half as
   wide as they should be on data like the sleep study.
-
-- **`s(x, g, bs="sz")` beside a linear `x` no longer depends on the names of the levels.** The
-  penalty on the straight part of such a smooth also shrank the curves of all levels but the one
-  whose name sorts first. In one Poisson data set renaming the levels moved a prediction by 0.8
-  standard deviations of the response.
 
 - **`y ~ 0 + year` fits for counts and for yes/no data.** Without an intercept, the first covariate
   of a model started with the coefficient that is meant for one. With values as far from zero as a
@@ -327,24 +308,6 @@
 
 - **`s(x, by=g)` fits when a level of `g` has a single row**, or all its rows at one `x`. Such a level
   has its mean and no curve. The whole model was refused.
-
-- **`bounded()` works in a model without an intercept.** Such a fit centred its columns although
-  nothing took up their means, and then took the means out of the first coefficient:
-  `y ~ 0 + z + bounded(x, min=0, max=2)` had a wrong slope of `z`.
-
-- **A default smooth grows also when a smoothing parameter runs to its limit.** The basis of a
-  default smooth grows while the criterion certifies that a larger one is better. A fit whose
-  penalty was best at infinity recorded no error bound for its criterion, so it was never compared
-  and stayed at its first, coarse basis: `te(x, z)` on data of `x * sin(z)` could miss most of the
-  surface, without a warning.
-
-- **`precision_hyperpriors` no longer changes which model is fitted.** A prior on any term made the
-  fit skip the search for the length scales of its spatial smooths and for the curvature of `curv()`,
-  and fit a `bounded()` coefficient without its bounds. With a flexible link the prior itself was
-  ignored. Length scales are now searched as in every other fit. `bounded()`, a flexible link and a
-  `curv()` that estimates its geometry are refused together with a prior.
-  **Breaking (Rust):** `FitConfig::coefficient_groups`, its types and the fits that took it are
-  removed. No formula, command or Python call could set it.
 
 - **`pca()` takes its projections, `pca(x1, x2, basis=[[0.6, 0], [0.8, 1]])`.** It took a file with
   one row of scores for each row of the fit, and never read its variables. A prediction for as many
@@ -411,8 +374,7 @@
   averaged over the size of its effect, which also finds effects wigglier than a trend. In a row
   of `smooth_terms`, `chi_sq` is now the squared length of the whitened score and `ref_df` the
   number of coefficients the test can see.
-  **Breaking:** `Model.smooth_significance(data)`, `gamfit.inference.lawley_bartlett_factor` and
-  `lawley_bartlett_factor_estimated_lambda` are removed. Use `summary().smooth_terms`. The
+  **Breaking:** `Model.smooth_significance(data)`, `gamfit.inference.lawley_bartlett_factor` and `lawley_bartlett_factor_estimated_lambda` are removed. Use `summary().smooth_terms`. The
   likelihood-ratio refit answered the same question a second time, with four p-values per term, and
   took minutes on a model with a tensor smooth (gam#4563).
 
