@@ -65,6 +65,7 @@ pub use term_design::{
     bspline_null_ridge_request, build_term_collection_design_with_policy,
     duchon_operator_penalty_request, frozen_term_collection_layout,
     orthogonality_relative_residual_for_design, place_term_in_collection_gauge,
+    smooth_intrinsic_parametric_feature_cols,
     term_collection_has_anchored_bspline, term_collection_has_global_intercept,
     term_collection_has_nonzero_anchor,
 };
