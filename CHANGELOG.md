@@ -20,6 +20,12 @@
   - `gam predict --conformal` writes `conformal_lower_closed` and `conformal_upper_closed`, and no
     longer fails on a set that is unbounded or empty.
 
+- **`Model.report(data=...)` writes the page `gam report MODEL DATA` writes.** Python left out the
+  residuals, influence, calibration and smooth plots. Both call
+  `gam_predict::model_report::saved_model_report`. Residuals are taken about the published posterior
+  mean, and models of the exact smoothers get them too. `Model.sample` on a survival model reads the
+  event column of its table, which was dropped before the sampler saw it.
+
 - **A split-conformal band is centred on the point it is published with.** Under a curved link it was
   built around the plug-in mean while the table reported the posterior mean. Its scale now reads each
   row's prior weight, and it also applies to the exact smoothers. A full-conformal set outside the

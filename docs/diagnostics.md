@@ -379,15 +379,14 @@ x = rng.uniform(0, 10, 300)
 train_df = {"x": x, "y": np.sin(x) + rng.normal(0, 0.3, 300)}
 model = gamfit.fit(train_df, "y ~ s(x)")
 
-model.report("report.html")       # writes the file and returns its path
-html = model.report()             # returns the HTML string
+model.report("report.html", data=train_df)  # writes the file and returns its path
+html = model.report()                       # returns the HTML string
 ```
 
-The report is a self-contained HTML document containing the summary
-table, coefficient table, and EDF-by-block table rendered by the
-`gam-report` crate (`crates/gam-report/src/lib.rs`). Python `Model.report()` currently omits data-dependent
-diagnostics and smooth plots. The HTML is also used as `Model._repr_html_`
-for notebook display.
+The report is a self-contained HTML document with the summary, coefficient and
+EDF-by-block tables. With labelled rows it adds residual diagnostics, leave-one-out
+influence, calibration, and the fitted smooths, the same page that
+`gam report MODEL DATA` writes. A model shows its report without rows in a notebook.
 
 ## Inspecting the model object
 

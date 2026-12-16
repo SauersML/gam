@@ -68,6 +68,26 @@ pub fn project_to_model_schema(
     model: &FittedModel,
     source: &EncodedDataset,
 ) -> Result<EncodedDataset, ModelFrameError> {
+    let consumable = prediction_consumable_columns(model).map_err(ModelFrameError::Other)?;
+    project_columns(model, source, &consumable)
+}
+
+/// [`project_to_model_schema`] for a reader of the observed likelihood (a posterior sample, the
+/// diagnostics of a report), which also reads the event of a survival model.
+pub fn project_observed_to_model_schema(
+    model: &FittedModel,
+    source: &EncodedDataset,
+) -> Result<EncodedDataset, ModelFrameError> {
+    let mut consumable = prediction_consumable_columns(model).map_err(ModelFrameError::Other)?;
+    consumable.extend(model.diagnostic_extra_columns().map_err(ModelFrameError::Other)?);
+    project_columns(model, source, &consumable)
+}
+
+fn project_columns(
+    model: &FittedModel,
+    source: &EncodedDataset,
+    consumable: &BTreeSet<String>,
+) -> Result<EncodedDataset, ModelFrameError> {
     let required = model
         .prediction_required_columns()
         .map_err(ModelFrameError::Other)?;
@@ -79,7 +99,6 @@ pub fn project_to_model_schema(
     if !missing.is_empty() {
         return Err(ModelFrameError::SchemaMismatch(missing.join(" ")));
     }
-    let consumable = prediction_consumable_columns(model).map_err(ModelFrameError::Other)?;
     let keep = source
         .headers
         .iter()

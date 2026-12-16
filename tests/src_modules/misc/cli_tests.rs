@@ -1,11 +1,10 @@
 use gam::smooth::BoundedCoefficientPriorSpec;
 use super::{
     CliError, CliFirthValidation,
-    LikelihoodSpec, LinkChoice, LinkMode,
-    ResponseFamily, SavedModel,
+    LikelihoodSpec, LinkChoice, LinkMode, SavedModel,
     compact_fit_result_for_batch,
     fit_required_columns, formula_columns, IdColumn, load_datasetwith_model_schema_extra, parse_formula,
-    parse_surv_response, parse_survival_time_basis_config, predict_gam,
+    parse_surv_response, parse_survival_time_basis_config,
     validate_cli_firth_configuration, validate_fit_args_preflight,
     write_prediction_csv,
 };
@@ -89,11 +88,11 @@ use gam::smooth::{
 use gam::solver::gauge::Gauge;
 use gam::types::{
     InverseLink, LikelihoodScaleMetadata, LinkComponent, LinkFunction, LogLikelihoodNormalization,
-    ResponseColumnKind, StandardLink, WigglePenaltyConfig,
+    ResponseColumnKind, ResponseFamily, StandardLink, WigglePenaltyConfig,
 };
 use gam_predict::{
     FittedModelPredictExt, PredictOptions, PredictableModel, SavedGenerativeInput,
-    generative_spec_for_saved_model, predict_table,
+    generative_spec_for_saved_model, predict_gam, predict_table,
 };
 use ndarray::{Array1, Array2, ArrayView1, ArrayViewMut2, array, s};
 use rand::SeedableRng;
@@ -113,6 +112,7 @@ mod saved_fit_fixtures {
 use crate::*;
 use gam::estimate::FittedLinkState;
 use gam::types::{LikelihoodScaleMetadata, LogLikelihoodNormalization};
+use ndarray::s;
 
 pub(crate) fn core_saved_fit_result(
     beta: Array1<f64>,

@@ -22,6 +22,7 @@ use std::path::Path;
 use std::process::Command;
 
 use csv::StringRecord;
+use gam::data::EncodedDataset;
 use gam::encode_recordswith_inferred_schema;
 use gam::families::survival::resolve_termspec_for_prediction;
 use gam::gam_binary;
@@ -31,7 +32,7 @@ use gam::predict::{
 };
 use gam::smooth::build_term_collection_design;
 use gam::test_support::cli_harness::run_or_panic;
-use ndarray::{Array1, Array2};
+use ndarray::Array2;
 
 fn write_csv(path: &Path, header: &[&str], rows: &[Vec<f64>]) {
     let mut writer = csv::Writer::from_path(path).expect("create csv");
@@ -179,7 +180,7 @@ fn diagnose_alo_supports_location_scale_and_survival_2301() {
 fn encode_numeric_dataset(
     headers: &[&str],
     rows: &[Vec<f64>],
-) -> (Array2<f64>, HashMap<String, usize>) {
+) -> EncodedDataset {
     let header_owned: Vec<String> = headers.iter().map(|name| (*name).to_string()).collect();
     let records: Vec<StringRecord> = rows
         .iter()
@@ -191,10 +192,7 @@ fn encode_numeric_dataset(
             )
         })
         .collect();
-    let dataset =
-        encode_recordswith_inferred_schema(header_owned, records).expect("encode ALO dataset");
-    let column_map = dataset.column_map();
-    (dataset.values, column_map)
+    encode_recordswith_inferred_schema(header_owned, records).expect("encode ALO dataset")
 }
 
 /// Dense coordinate-0 design of `model` on `data` — the same covariate design
@@ -221,26 +219,11 @@ fn leading_coordinate_design(
 }
 
 /// Production saved-model ALO over the full fit.
-fn production_saved_alo(
-    model: &FittedModel,
-    data: &Array2<f64>,
-    col_map: &HashMap<String, usize>,
-    response: &Array1<f64>,
-) -> SavedModelAloDiagnostics {
-    let n = data.nrows();
-    let weights = Array1::<f64>::ones(n);
-    let offset = Array1::<f64>::zeros(n);
-    let input = saved_alo_input(model, data.view(), col_map, &offset, &offset)
-        .expect("rebuild the fitted rows");
-    compute_saved_model_alo(
-        model,
-        &input,
-        SavedAloObservations {
-            response,
-            prior_weights: &weights,
-        },
-    )
-    .expect("production saved-model ALO must succeed")
+fn production_saved_alo(model: &FittedModel, table: &EncodedDataset) -> SavedModelAloDiagnostics {
+    let observed = SavedAloObservations::read(model, table).expect("read the observed rows");
+    let input = saved_alo_input(model, table).expect("rebuild the fitted rows");
+    compute_saved_model_alo(model, &input, &observed)
+        .expect("production saved-model ALO must succeed")
 }
 
 /// Exact fitted leading local coordinate of `model` evaluated at `row`.
@@ -417,9 +400,8 @@ fn diagnose_alo_marginal_slope_matches_brute_force_loo_2301() {
     assert!(full_model.is_file(), "gam fit did not write {full_model:?}");
 
     let model = FittedModel::load_from_path(&full_model).expect("load full marginal-slope model");
-    let (data, col_map) = encode_numeric_dataset(&headers, &rows);
-    let response = Array1::from_iter(disease.iter().copied());
-    let diag = production_saved_alo(&model, &data, &col_map, &response);
+    let table = encode_numeric_dataset(&headers, &rows);
+    let diag = production_saved_alo(&model, &table);
 
     let fold_rows = highest_leverage_rows(&diag, 10);
     let mut brute_force = Vec::with_capacity(fold_rows.len());
@@ -446,7 +428,7 @@ fn diagnose_alo_marginal_slope_matches_brute_force_loo_2301() {
         let refit = FittedModel::load_from_path(&refit_model).expect("load marginal-slope refit");
         // Evaluate the refit's marginal-eta at the held-out row on the full
         // data (row i aligns with the full-data ALO row i).
-        let brute = fitted_leading_coordinate_at(&refit, &data, &col_map, i);
+        let brute = fitted_leading_coordinate_at(&refit, &table.values, &table.column_map(), i);
         brute_force.push((i, brute));
     }
 
@@ -499,9 +481,8 @@ fn diagnose_alo_transformation_normal_matches_brute_force_loo_2301() {
     assert!(full_model.is_file(), "gam fit did not write {full_model:?}");
 
     let model = FittedModel::load_from_path(&full_model).expect("load full transformation-normal");
-    let (data, col_map) = encode_numeric_dataset(&headers, &rows);
-    let response = Array1::from_iter(ys.iter().copied());
-    let diag = production_saved_alo(&model, &data, &col_map, &response);
+    let table = encode_numeric_dataset(&headers, &rows);
+    let diag = production_saved_alo(&model, &table);
 
     let fold_rows = highest_leverage_rows(&diag, 10);
     let mut brute_force = Vec::with_capacity(fold_rows.len());
@@ -529,7 +510,7 @@ fn diagnose_alo_transformation_normal_matches_brute_force_loo_2301() {
         );
         let refit =
             FittedModel::load_from_path(&refit_model).expect("load transformation-normal refit");
-        let brute = fitted_leading_coordinate_at(&refit, &data, &col_map, i);
+        let brute = fitted_leading_coordinate_at(&refit, &table.values, &table.column_map(), i);
         brute_force.push((i, brute));
     }
 

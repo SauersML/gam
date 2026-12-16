@@ -1,12 +1,5 @@
 use super::*;
 
-pub(crate) fn saved_offset_columns(model: &SavedModel) -> (Option<&str>, Option<&str>) {
-    (
-        model.offset_column.as_deref(),
-        model.noise_offset_column.as_deref(),
-    )
-}
-
 pub(crate) fn effective_predict_offset_columns<'a>(
     model: &'a SavedModel,
     args: &'a PredictArgs,
@@ -18,49 +11,6 @@ pub(crate) fn effective_predict_offset_columns<'a>(
         args.noise_offset_column
             .as_deref()
             .or(model.noise_offset_column.as_deref()),
-    )
-}
-
-/// Resolve the observed likelihood channel consumed by saved ALO.
-///
-/// Ordinary formulas expose a scalar response name. A survival formula's
-/// syntactic response is `Surv(...)`, while its fitted likelihood consumes the
-/// persisted event column; diagnose and report must therefore resolve that
-/// typed role instead of looking for a literal `Surv(...)` table column.
-pub(crate) fn resolve_saved_alo_response_col(
-    model: &SavedModel,
-    parsed: &ParsedFormula,
-    col_map: &HashMap<String, usize>,
-) -> Result<usize, String> {
-    if model.predict_model_class() == PredictModelClass::Survival {
-        let event = model.survival_event.as_ref().ok_or_else(|| {
-            "saved survival ALO model is missing its fitted event-column authority".to_string()
-        })?;
-        Ok(resolve_role_col(col_map, event, "survival event")?)
-    } else {
-        Ok(resolve_role_col(col_map, &parsed.response, "response")?)
-    }
-}
-
-/// Resolve `(mean_offset, noise_offset)` for the report path.
-///
-/// Centralises the lookup of the saved offset/noise-offset column names and
-/// delegates to [`resolve_prediction_offsets`] so the report's Gaussian R²,
-/// residuals, binary calibration, QQ plot, and ALO can never silently drop
-/// the offset. Use at every site in the report path that previously hardcoded
-/// `Array1::<f64>::zeros(...)` as the offset.
-pub(crate) fn report_offset_for(
-    model: &SavedModel,
-    data: &Dataset,
-    col_map: &HashMap<String, usize>,
-) -> Result<(Array1<f64>, Array1<f64>), String> {
-    let (saved_offset_column, saved_noise_offset_column) = saved_offset_columns(model);
-    resolve_prediction_offsets(
-        model,
-        data,
-        col_map,
-        saved_offset_column,
-        saved_noise_offset_column,
     )
 }
 

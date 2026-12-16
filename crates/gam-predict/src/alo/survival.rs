@@ -28,7 +28,7 @@ use super::*;
 pub(super) fn compute_saved_survival_alo(
     model: &FittedModel,
     rows: &FittedSurvivalRows,
-    observations: &SavedAloObservations<'_>,
+    observations: &SavedAloObservations,
 ) -> Result<SavedModelAloDiagnostics, EstimationError> {
     let n = rows.entry_at_origin.len();
     if observations.response.len() != n || observations.prior_weights.len() != n {
@@ -54,7 +54,7 @@ pub(super) fn compute_saved_survival_alo(
 
 /// Each row's event code, `0` when censored and at most `causes`.
 fn event_codes(
-    observations: &SavedAloObservations<'_>,
+    observations: &SavedAloObservations,
     causes: usize,
 ) -> Result<Vec<u8>, EstimationError> {
     let response = observations.response.iter().enumerate();
@@ -168,7 +168,7 @@ fn log_hazard_alo(
     model: &FittedModel,
     rows: &LogHazardRows,
     entry_at_origin: &Array1<bool>,
-    observations: &SavedAloObservations<'_>,
+    observations: &SavedAloObservations,
 ) -> Result<SavedModelAloDiagnostics, EstimationError> {
     let LogHazardRows { causes, log_hazard } = rows;
     let fit = fitted(model)?;
@@ -225,7 +225,7 @@ fn log_hazard_alo(
 fn latent_alo(
     model: &FittedModel,
     rows: &LatentWindowRows,
-    observations: &SavedAloObservations<'_>,
+    observations: &SavedAloObservations,
 ) -> Result<SavedModelAloDiagnostics, EstimationError> {
     let LatentWindowRows {
         time,
@@ -318,7 +318,7 @@ fn location_scale_alo(
     model: &FittedModel,
     rows: &LocationScaleRows,
     entry_at_origin: &Array1<bool>,
-    observations: &SavedAloObservations<'_>,
+    observations: &SavedAloObservations,
 ) -> Result<SavedModelAloDiagnostics, EstimationError> {
     let LocationScaleRows {
         time,
@@ -469,7 +469,7 @@ fn marginal_slope_alo(
     model: &FittedModel,
     rows: &MarginalSlopeRows,
     entry_at_origin: &Array1<bool>,
-    observations: &SavedAloObservations<'_>,
+    observations: &SavedAloObservations,
 ) -> Result<SavedModelAloDiagnostics, EstimationError> {
     let MarginalSlopeRows {
         time,
@@ -642,7 +642,7 @@ fn marginal_slope_alo(
             slope_offset,
             latent_z: &normalized_z,
             event: &event,
-            prior_weights: observations.prior_weights,
+            prior_weights: &observations.prior_weights,
             score_variance,
             derivative_guard: survival_derivative_guard_for_likelihood(
                 SurvivalLikelihoodMode::MarginalSlope,

@@ -1,6 +1,8 @@
 use std::{collections::HashMap, ops::Range, sync::Arc};
 
+use gam_data::EncodedDataset;
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix, ReparamOperator};
+use gam_models::fit_orchestration::resolve_weight_column;
 use gam_models::gamlss::{
     BinomialLocationScaleAloRowInput, DispersionFamilyKind, GaussianLocationScaleAloRowInput,
     binomial_location_scale_alo_row_geometry, dispersion_alo_row_geometry,
@@ -25,17 +27,38 @@ use gam_solve::inference::alo::{
 };
 use gam_spec::GlmLikelihoodSpec;
 use gam_terms::basis::BasisOptions;
+use gam_terms::inference::formula_dsl::parse_formula;
 use gam_terms::smooth::{TermCollectionSpec, build_term_collection_design};
+use gam_terms::term_builder::resolve_role_col;
 use ndarray::{Array1, Array2, ArrayView2, s};
 
-use crate::{FittedModelPredictExt, PredictInput};
+use crate::{FittedModelPredictExt, PredictInput, PredictOptions};
 
 mod survival;
 
-/// Observed row data needed to replay a saved likelihood for ALO.
-pub struct SavedAloObservations<'a> {
-    pub response: &'a Array1<f64>,
-    pub prior_weights: &'a Array1<f64>,
+/// The observed side of the rows a saved likelihood is replayed on.
+pub struct SavedAloObservations {
+    /// The model's response; the event codes of a survival model.
+    pub response: Array1<f64>,
+    pub prior_weights: Array1<f64>,
+}
+
+impl SavedAloObservations {
+    pub fn read(model: &FittedModel, table: &EncodedDataset) -> Result<Self, String> {
+        let col_map = table.column_map();
+        let response = if model.predict_model_class() == PredictModelClass::Survival {
+            let event = model.survival_event.as_deref();
+            let event = event.ok_or("the saved survival model names no event column")?;
+            resolve_role_col(&col_map, event, "survival event")?
+        } else {
+            let parsed = parse_formula(&model.formula).map_err(|error| error.to_string())?;
+            resolve_role_col(&col_map, &parsed.response, "response")?
+        };
+        Ok(Self {
+            response: table.values.column(response).to_owned(),
+            prior_weights: resolve_weight_column(table, &col_map, model.weight_column.as_deref())?,
+        })
+    }
 }
 
 /// The rows of a saved likelihood on a table: what each row's local coordinates read.
@@ -58,15 +81,21 @@ impl SavedModelAloInput {
     }
 }
 
-/// Rebuild the rows `model`'s likelihood has on `data`, with the offsets of
-/// [`crate::resolve_prediction_offsets`].
+/// Rebuild the rows `model`'s likelihood has on `table`.
 pub fn saved_alo_input(
     model: &FittedModel,
-    data: ArrayView2<'_, f64>,
-    col_map: &HashMap<String, usize>,
-    offset: &Array1<f64>,
-    noise_offset: &Array1<f64>,
+    table: &EncodedDataset,
 ) -> Result<SavedModelAloInput, String> {
+    if model.spline_scan.is_some() || model.residual_cascade.is_some() {
+        return Err(
+            "the saved state of an exact smoother has no coefficient-space penalized Hessian to \
+             replay"
+                .to_string(),
+        );
+    }
+    let col_map = &table.column_map();
+    let (offset, noise_offset) = &PredictOptions::default().offsets(model, table, col_map)?;
+    let data = table.values.view();
     let training_headers = model.training_headers.as_ref();
     match model.predict_model_class() {
         PredictModelClass::Survival => fitted_survival_rows(&SurvivalPredictRequest {
@@ -134,7 +163,7 @@ fn invalid(reason: impl Into<String>) -> EstimationError {
 fn require_location_scale_inputs<'a>(
     class: PredictModelClass,
     input: &'a PredictInput,
-    observations: &SavedAloObservations<'_>,
+    observations: &SavedAloObservations,
 ) -> Result<&'a DesignMatrix, EstimationError> {
     let n = observations.response.len();
     if n == 0 {
@@ -419,7 +448,7 @@ fn standard_alo_covariance_scale(
 fn compute_saved_standard_alo(
     model: &FittedModel,
     input: &PredictInput,
-    observations: &SavedAloObservations<'_>,
+    observations: &SavedAloObservations,
 ) -> Result<SavedModelAloDiagnostics, EstimationError> {
     let class = PredictModelClass::Standard;
     let n = observations.response.len();
@@ -626,7 +655,7 @@ fn compute_saved_multicoordinate_core(
 fn compute_gaussian_location_scale_alo(
     model: &FittedModel,
     input: &PredictInput,
-    observations: &SavedAloObservations<'_>,
+    observations: &SavedAloObservations,
 ) -> Result<SavedModelAloDiagnostics, EstimationError> {
     let class = PredictModelClass::GaussianLocationScale;
     let secondary_design = require_location_scale_inputs(class, input, observations)?;
@@ -741,7 +770,7 @@ fn compute_gaussian_location_scale_alo(
 fn compute_binomial_location_scale_alo(
     model: &FittedModel,
     input: &PredictInput,
-    observations: &SavedAloObservations<'_>,
+    observations: &SavedAloObservations,
 ) -> Result<SavedModelAloDiagnostics, EstimationError> {
     let class = PredictModelClass::BinomialLocationScale;
     let secondary_design = require_location_scale_inputs(class, input, observations)?;
@@ -871,7 +900,7 @@ fn dispersion_kind(response: &ResponseFamily) -> Result<DispersionFamilyKind, Es
 fn compute_dispersion_location_scale_alo(
     model: &FittedModel,
     input: &PredictInput,
-    observations: &SavedAloObservations<'_>,
+    observations: &SavedAloObservations,
 ) -> Result<SavedModelAloDiagnostics, EstimationError> {
     let class = PredictModelClass::DispersionLocationScale;
     let secondary_design = require_location_scale_inputs(class, input, observations)?;
@@ -941,17 +970,17 @@ fn compute_dispersion_location_scale_alo(
 fn compute_saved_location_scale_alo(
     model: &FittedModel,
     input: &PredictInput,
-    observations: SavedAloObservations<'_>,
+    observations: &SavedAloObservations,
 ) -> Result<SavedModelAloDiagnostics, EstimationError> {
     match model.predict_model_class() {
         PredictModelClass::GaussianLocationScale => {
-            compute_gaussian_location_scale_alo(model, input, &observations)
+            compute_gaussian_location_scale_alo(model, input, observations)
         }
         PredictModelClass::BinomialLocationScale => {
-            compute_binomial_location_scale_alo(model, input, &observations)
+            compute_binomial_location_scale_alo(model, input, observations)
         }
         PredictModelClass::DispersionLocationScale => {
-            compute_dispersion_location_scale_alo(model, input, &observations)
+            compute_dispersion_location_scale_alo(model, input, observations)
         }
         class => Err(invalid(format!(
             "saved location-scale ALO dispatcher received model class {}",
@@ -964,7 +993,7 @@ fn compute_saved_location_scale_alo(
 fn compute_saved_bernoulli_marginal_slope_alo(
     model: &FittedModel,
     input: &PredictInput,
-    observations: SavedAloObservations<'_>,
+    observations: &SavedAloObservations,
 ) -> Result<SavedModelAloDiagnostics, EstimationError> {
     let class = PredictModelClass::BernoulliMarginalSlope;
     if model.predict_model_class() != class {
@@ -1004,7 +1033,7 @@ fn compute_saved_bernoulli_marginal_slope_alo(
         .bernoulli_marginal_slope_predictor()
         .map_err(|reason| invalid(format!("saved marginal-slope ALO predictor: {reason}")))?;
     let replay =
-        predictor.saved_alo_replay(input, observations.response, observations.prior_weights)?;
+        predictor.saved_alo_replay(input, &observations.response, &observations.prior_weights)?;
     let marginal_dimension = predictor.beta_marginal.len();
     let slope_dimension = predictor.beta_slope.len();
     let parameter_dimension = marginal_dimension
@@ -1087,7 +1116,7 @@ fn compute_saved_transformation_normal_alo(
     model: &FittedModel,
     covariate_design: &DesignMatrix,
     additive_offset: &Array1<f64>,
-    observations: SavedAloObservations<'_>,
+    observations: &SavedAloObservations,
 ) -> Result<SavedModelAloDiagnostics, EstimationError> {
     let class = PredictModelClass::TransformationNormal;
     if model.predict_model_class() != class {
@@ -1293,7 +1322,7 @@ fn compute_saved_transformation_normal_alo(
 pub fn compute_saved_model_alo(
     model: &FittedModel,
     input: &SavedModelAloInput,
-    observations: SavedAloObservations<'_>,
+    observations: &SavedAloObservations,
 ) -> Result<SavedModelAloDiagnostics, EstimationError> {
     match model.predict_model_class() {
         PredictModelClass::Standard => compute_saved_standard_alo(
@@ -1301,7 +1330,7 @@ pub fn compute_saved_model_alo(
             input
                 .require_affine(PredictModelClass::Standard)
                 .map_err(invalid)?,
-            &observations,
+            observations,
         ),
         PredictModelClass::GaussianLocationScale
         | PredictModelClass::BinomialLocationScale
@@ -1334,7 +1363,7 @@ pub fn compute_saved_model_alo(
         ),
         PredictModelClass::Survival => match input {
             SavedModelAloInput::Survival(rows) => {
-                survival::compute_saved_survival_alo(model, rows, &observations)
+                survival::compute_saved_survival_alo(model, rows, observations)
             }
             SavedModelAloInput::Affine(_) => Err(invalid(
                 "saved survival ALO requires typed entry/exit/derivative row geometry",

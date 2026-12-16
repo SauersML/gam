@@ -1,14 +1,9 @@
 //! What a saved model reports about itself: the summary payload and the report
 //! card, with one owner for every front door (#2899 F3).
 //!
-//! `gamfit`'s `Model.summary()` serializes [`saved_model_summary`] and its
-//! `Model.report()` renders [`saved_model_report_input`]. `gam report` starts
-//! from the same report input and adds only what the data it is given can show.
-//! Before this module the summary payload was assembled inside the Python
-//! binding, and each front door built its own report card. The two named the
-//! model class and the family differently, and the Python report left out the
-//! criterion certificate, the smoothing forensics, the anisotropic scales, the
-//! measure-jet spectrum and the residual-cascade route.
+//! `gamfit`'s `Model.summary()` serializes [`saved_model_summary`]. Both report
+//! front doors render [`saved_model_report_input`] with the diagnostics that
+//! `gam_predict::model_report` adds for the rows they are given.
 
 use crate::inference::model::{
     FittedFamily, FittedModel, FittedModelError, GroupMetadata, SavedDeploymentExtension,
@@ -1710,7 +1705,7 @@ pub struct SummaryOuterCertificate {
 
 /// The report card of a saved model: every quantity the model itself records,
 /// and no data-dependent diagnostic. `model_path` is the label the card prints
-/// for the model. `gam report` adds the diagnostics of the data it is given.
+/// for the model.
 pub fn saved_model_report_input(
     model: &FittedModel,
     model_path: String,

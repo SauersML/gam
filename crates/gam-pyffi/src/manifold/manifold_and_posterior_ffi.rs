@@ -184,7 +184,7 @@ fn sample_encoded_table_impl(
     source: EncodedDataset,
     options_json: Option<&str>,
 ) -> Result<SamplePayload, String> {
-    let dataset = dataset_with_model_schema_from_encoded(&model, &source)?;
+    let dataset = project_observed_to_model_schema(model, &source).map_err(|error| error.to_string())?;
     let options = parse_sample_options(options_json)?;
     let cfg = resolve_nuts_config(&model, options);
     let col_map = dataset.column_map();
@@ -1005,12 +1005,16 @@ fn check_dataset_json_impl(model: &FittedModel, dataset: EncodedDataset) -> Resu
     serde_json::to_string(&check).map_err(|err| format!("failed to serialize schema check: {err}"))
 }
 
-fn report_html_impl(model: &FittedModel) -> Result<String, String> {
-    let mut report_input = saved_model_report_input(&model, "<in-memory>".to_string())?;
-    report_input.notes.push(
-        "Python report currently omits data-dependent diagnostics and smooth plots.".to_string(),
-    );
-    render_html(&report_input)
+fn report_html_impl(
+    model: &FittedModel,
+    source: Option<&EncodedDataset>,
+) -> Result<String, String> {
+    let table = source
+        .map(|source| project_observed_to_model_schema(model, source))
+        .transpose()
+        .map_err(|error| error.to_string())?;
+    let label = "<in-memory>".to_string();
+    render_html(&saved_model_report(model, label, table.as_ref())?)
 }
 
 /// Python-facing wrapper that builds the analytic-penalty registry from a pair

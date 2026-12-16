@@ -3819,9 +3819,14 @@ fn check_payload_from_model(
 }
 
 #[pyfunction]
-fn report_html(py: Python<'_>, model: PyRef<'_, PyFittedModel>) -> PyResult<String> {
+fn report_html(
+    py: Python<'_>,
+    model: PyRef<'_, PyFittedModel>,
+    table: Option<PyRef<'_, PyEncodedTable>>,
+) -> PyResult<String> {
     let model = Arc::clone(&model.model);
-    detach_py_result(py, "report_html", move || report_html_impl(&model))
+    let source = table.map(|table| table.dataset.clone());
+    detach_py_result(py, "report_html", move || report_html_impl(&model, source.as_ref()))
 }
 
 #[pyfunction]

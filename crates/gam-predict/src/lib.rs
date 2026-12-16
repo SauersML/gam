@@ -8,6 +8,7 @@ pub mod input;
 pub mod interval_policy;
 pub mod linalg;
 pub mod model_frame;
+pub mod model_report;
 pub mod partial_effect;
 pub mod posterior_bands;
 pub mod posterior_predict;

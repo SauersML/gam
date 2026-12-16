@@ -67,6 +67,8 @@ pub(crate) use gam::geometry::sinkhorn_barycenter::{
 };
 
 pub(crate) use gam::report::render_html;
+pub(crate) use gam_predict::model_frame::project_observed_to_model_schema;
+pub(crate) use gam_predict::model_report::saved_model_report;
 
 pub(crate) use gam::terms::smooth::TermCollectionSpec;
 // #1521: relocated DOWN into gam_terms::smooth (was families::...::drivers).

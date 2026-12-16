@@ -7,8 +7,8 @@ model, and the two disagreed:
   Python and every prediction payload print ``standard``;
 * the Python card had no optimality certificate and no smoothing-forensics section.
 
-gam-models ``inference::saved_summary::saved_model_report_input`` is now the card
-both render; ``gam report`` adds only what the data it is given can show.
+Both now render ``gam_predict::model_report::saved_model_report``, so on the same rows
+they write the same page.
 """
 
 from __future__ import annotations
@@ -85,6 +85,13 @@ def test_both_front_doors_print_the_same_card(tmp_path: Any) -> None:
             f"{label!r}: python card {python_card[label]!r}, CLI card {cli_card[label]!r}"
         )
     assert python_card["Observations"] == str(N_ROWS)
+
+
+def test_both_front_doors_write_the_same_page_for_the_same_rows(tmp_path: Any) -> None:
+    model, _python_html, cli_html = _both_reports(tmp_path)
+    python_html = model.report(data=_data())
+    assert cli_html.count(str(tmp_path / "model.json")) == python_html.count("&lt;in-memory&gt;")
+    assert python_html.replace("&lt;in-memory&gt;", str(tmp_path / "model.json")) == cli_html
 
 
 def test_the_python_card_carries_what_the_fit_recorded(tmp_path: Any) -> None:

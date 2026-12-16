@@ -8,7 +8,7 @@ pub(crate) use clap::{Args, Parser, Subcommand, ValueEnum};
 pub(crate) use comfy_table::{Cell, ContentArrangement, Row, Table, presets::UTF8_FULL};
 
 pub(crate) use gam::estimate::{
-    ContinuousSmoothnessOrderStatus, SummaryBlockOffset, UnifiedFitResult,
+    SummaryBlockOffset, UnifiedFitResult,
     smooth_term_summary_rows,
 };
 
@@ -36,51 +36,37 @@ pub(crate) use gam::inference::model_payload_builders::{
     assemble_residual_cascade_payload, assemble_spline_scan_payload, assemble_standard_payload,
     };
 
-pub(crate) use gam_predict::input::{
-    build_predict_input_for_model, build_transformation_normal_observed_scores,
-};
+pub(crate) use gam_predict::input::build_transformation_normal_observed_scores;
 
 pub(crate) use gam_predict::{
-    FittedModelPredictExt, InferenceCovarianceMode, PredictOptions, PredictableModel, Prediction,
-    conformal_routes::{full_conformal_prediction, split_conformal_prediction}, predict_gam,
-    predict_table, resolve_prediction_offsets,
+    InferenceCovarianceMode, PredictOptions, Prediction,
+    conformal_routes::{full_conformal_prediction, split_conformal_prediction}, predict_table,
+    resolve_prediction_offsets,
 };
 
 pub(crate) use gam::report;
 
-pub(crate) use gam::probability::{inverse_gaussian_cdf, standard_normal_quantile};
-
-pub(crate) use gam::smooth::{SmoothBasisSpec, SmoothTermSpec, TermCollectionSpec};
-pub(crate) use gam::terms::smooth::build_term_collection_design;
+pub(crate) use gam::smooth::TermCollectionSpec;
 
 pub(crate) use gam::families::survival::{
     parse_survival_likelihood_mode, parse_survival_time_basis_config,
 };
 
-pub(crate) use gam::families::survival::predict::{
-    fit_result_from_saved_model_for_prediction, resolve_termspec_for_prediction,
-};
+pub(crate) use gam::families::survival::predict::fit_result_from_saved_model_for_prediction;
 
 pub(crate) use gam::term_builder::{
     resolve_role_col,
 };
 
-pub(crate) use gam::types::{
-    LikelihoodSpec,
-    ResponseFamily,
-};
+pub(crate) use gam::types::LikelihoodSpec;
 
 pub(crate) use gam::families::fit_orchestration::{
     FitConfig, FitResult, WorkflowError, drop_zero_weight_rows, fit_from_formula_with_notes,
-    fit_required_columns, formula_columns, is_binary_response, resolve_offset_column,
+    fit_required_columns, formula_columns, resolve_offset_column,
     resolve_weight_column,
 };
 
-pub(crate) use ndarray::{Array1, Array2, ArrayView1, s};
-
-pub(crate) use rand::{SeedableRng, rngs::StdRng};
-
-pub(crate) use statrs::distribution::ContinuousCDF;
+pub(crate) use ndarray::{Array1, Array2};
 
 pub(crate) use std::collections::{BTreeSet, HashMap};
 

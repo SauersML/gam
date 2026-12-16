@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 // Data structs: plain data only, no gam library types.
-// main.rs is responsible for all model/fit computation and populating these.
+// `gam_predict::model_report` computes every value.
 
 pub struct ReportInput {
     pub model_path: String,
@@ -35,7 +35,7 @@ pub struct ReportInput {
     /// outer loop measured it (`None` for cache-hit / gradient-free exits).
     pub outer_gradient_norm: Option<f64>,
     /// First-order optimality certificate (#934), when the fit recorded one.
-    /// Plain data so report.rs stays free of gam library types; main.rs maps
+    /// Plain data so this crate stays free of gam library types; the caller maps
     /// the fit's `OuterCriterionCertificate` into this row.
     pub criterion_certificate: Option<CriterionCertificateRow>,
     /// Optional smoothing-forensics rows (#1892). These are diagnostic-only
@@ -257,9 +257,7 @@ pub struct AnisotropicScalesRow {
 /// physical λ̂_ℓ per scale and the implied continuous order
 /// ŝ = −½ · (least-squares slope of ln λ̂_ℓ on ln ε_ℓ). `per_scale` empty
 /// means the term carries a single fused jet-energy penalty, so only the
-/// band and the spec's order are shown. main.rs computes everything
-/// (`measure_jet_implied_order` derives ŝ); this row stays plain data like
-/// the rest of the file.
+/// band and the spec's order are shown.
 pub struct MeasureJetSpectrumRow {
     pub term_name: String,
     pub eps_min: f64,
@@ -283,8 +281,7 @@ pub struct DiagnosticsInput {
 }
 
 /// Residuals whose null distribution is standard normal under a correct
-/// model (randomized-quantile / deviance, per family). main.rs computes the
-/// definition; this struct is plain plotting data. `values` is aligned with
+/// model (randomized-quantile / deviance, per family). `values` is aligned with
 /// `DiagnosticsInput::y_observed`; `sorted` and `theoretical_quantiles` are
 /// the Q-Q pairing at the same plotting positions.
 pub struct ResidualDiagnostics {

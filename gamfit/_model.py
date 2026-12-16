@@ -1047,10 +1047,16 @@ class Model:
             raise map_exception(exc) from exc
         return dict(json.loads(raw))
 
-    def report(self, path: str | Path | None = None) -> str:
-        """Generate a standalone HTML report of the fitted model."""
+    def report(self, path: str | Path | None = None, *, data: Any = None) -> str:
+        """Standalone HTML report of the fitted model, as ``gam report`` writes it.
+
+        With labelled rows ``data`` (usually the training table) the report adds
+        residual diagnostics, leave-one-out influence, calibration, and the fitted
+        smooths. Returns the HTML, or the path it was written to.
+        """
+        table = None if data is None else normalize_table(data)[1]
         try:
-            html = rust_module().report_html(self._prediction_model)
+            html = rust_module().report_html(self._prediction_model, table)
         except Exception as exc:
             raise map_exception(exc) from exc
         # allow-list (a): FFI response marshaling for optional file output.
