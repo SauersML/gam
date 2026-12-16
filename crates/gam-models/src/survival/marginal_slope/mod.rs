@@ -96,8 +96,8 @@ pub(crate) use crate::fit_orchestration::drivers::{
     spatial_length_scale_term_indices,
 };
 pub(crate) use gam_terms::smooth::{
-    BlockwisePenalty, SpatialLengthScaleOptimizationOptions, SpatialLogKappaCoords,
-    TermCollectionDesign, TermCollectionSpec,
+    BlockwisePenalty, SpatialLengthScaleOptimizationOptions, TermCollectionDesign,
+    TermCollectionSpec,
 };
 
 pub(crate) use gam_problem::HyperOperator;

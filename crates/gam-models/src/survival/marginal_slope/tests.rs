@@ -93,7 +93,7 @@ fn unit_score_covariance() -> ScoreCovarianceField {
 }
 
 fn no_spatial_joint_setup(rho_dim: usize) -> ExactJointHyperSetup {
-    let no_kappa = SpatialLogKappaCoords::new_with_dims(Array1::zeros(0), Vec::new());
+    let no_kappa = gam_terms::smooth::SpatialLogKappaCoords::new_with_dims(Array1::zeros(0), Vec::new());
     // No block owns these coordinates, so the representable log-strength range
     // is their only domain.
     ExactJointHyperSetup::new(
