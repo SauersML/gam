@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::faer_ndarray::FaerCholesky;
+use std::collections::BTreeMap;
 
 /// A unified representation of a symmetric matrix, typically an assembled Hessian.
 #[derive(Clone, Debug)]
