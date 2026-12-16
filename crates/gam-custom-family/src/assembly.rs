@@ -176,7 +176,6 @@ pub(crate) fn build_custom_family_inner_assembly<'dp>(
         // describe different criteria at every Firth-active mode.
         firth: firth_value.map(ExactJeffreysTerm::value_only),
         nullspace_dim: None,
-        barrier_config: None,
         ext_coords,
         // Display boundary (gam#2689): `InnerAssembly` is a gam-solve struct
         // whose hyper-pair callbacks are declared over `Result<_, String>`, so

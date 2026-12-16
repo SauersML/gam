@@ -41,11 +41,11 @@ impl<'a> RemlState<'a> {
             // Route ALL Firth-active fits (Logit or otherwise) through the
             // dense-spectral backend.  The sparse bundle assembly at
             // `prepare_sparse_eval_bundlewithkey` factors
-            // `X'WX + S_λ + barrier`, WITHOUT subtracting the Jeffreys
+            // `X'WX + S_λ`, WITHOUT subtracting the Jeffreys
             // Hessian `H_φ`.  The dense path at
             // `prepare_dense_eval_bundlewithkey` (runtime.rs:2175-2194)
             // explicitly subtracts `H_φ` from `h_total` before caching,
-            // so `bundle.h_total = X'WX + S_λ − H_φ (+ barrier)`.
+            // so `bundle.h_total = X'WX + S_λ − H_φ`.
             //
             // The `FirthAwareGlmDerivatives` provider returns
             // `dH/dρ = A_k + D_β(X'WX − H_φ)[v_k]`, including the

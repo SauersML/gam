@@ -351,6 +351,21 @@ impl DenseSpectralOperator {
             let sqrt_a = sqrt_disc[a];
             for b in 0..n {
                 if !active[b] {
+                    // A kept eigenvalue moves at second order through every other
+                    // eigenvector, the discarded ones included:
+                    // `σ̈_a ∋ 2 Σ_b (u_aᵀḢu_b)²/(σ_a − σ_b)`. Between two kept pairs
+                    // the two shares combine into the divided difference below; a
+                    // discarded `b` prices no share of its own, so the kept one
+                    // stands alone. A discarded eigenvalue inside the rounding band
+                    // is an exact zero of `H`.
+                    let sigma_b = if eigenvalues[b].abs() <= rounding_band {
+                        0.0
+                    } else {
+                        eigenvalues[b]
+                    };
+                    let coupling = 1.0 / (sqrt_a * (sigma_a - sigma_b));
+                    logdet_hessian_kernel[[a, b]] = coupling;
+                    logdet_hessian_kernel[[b, a]] = coupling;
                     continue;
                 }
                 logdet_hessian_kernel[[a, b]] = if a == b {
@@ -974,12 +989,13 @@ impl DenseSpectralOperator {
         out
     }
 
-    /// `Γ = −k kᵀ` with `k_a = 1/σ_a` on the active eigenpairs (0 elsewhere)
-    /// when the spectrum is exact and positive: at `ε = 0` the divided
-    /// difference `−(σ_a + σ_b) / (σ_a σ_b (σ_a + σ_b))` is `−1/(σ_a σ_b)`, and
-    /// `W = U·diag(√k)` is [`Self::w_factor`], so `H⁺ = W Wᵀ` and every logdet
-    /// cross trace is `−tr(Wᵀ Ḣ_i W · Wᵀ Ḣ_j W)`. `None` under a smoothed or
-    /// indefinite spectrum, whose `Γ` has no such factor.
+    /// `Γ = −k kᵀ` with `k_a = 1/σ_a` on the pairs of active eigenvectors when
+    /// the spectrum is exact and positive: at `ε = 0` the divided difference
+    /// `−(σ_a + σ_b) / (σ_a σ_b (σ_a + σ_b))` is `−1/(σ_a σ_b)`, and
+    /// `W = U·diag(√k)` is [`Self::w_factor`], so `H⁺ = W Wᵀ` and the active
+    /// share of every logdet cross trace is `−tr(Wᵀ Ḣ_i W · Wᵀ Ḣ_j W)`. The
+    /// active–discarded share is [`Self::discarded_coupling`]'s. `None` under a
+    /// smoothed or indefinite spectrum, whose `Γ` has no such factor.
     pub(crate) fn logdet_hessian_kernel_factor(&self) -> Option<&Array2<f64>> {
         let exact_positive = self.epsilon == 0.0
             && self
@@ -988,6 +1004,33 @@ impl DenseSpectralOperator {
                 .zip(self.active_mask.iter())
                 .all(|(&sigma, &active)| !active || sigma > 0.0);
         exact_positive.then_some(&self.w_factor)
+    }
+
+    /// `√Γ_ab · u_aᵀ Ḣ u_b` over active `a` (rows) and discarded `b` (columns), so
+    /// the active–discarded share of a logdet cross trace is `2⟨C_i, C_j⟩_F`.
+    fn discarded_coupling(&self, discarded: &[usize], drift: &EigenbasisDrift<'_>) -> Array2<f64> {
+        let mut coupling = match drift {
+            EigenbasisDrift::Rotated(rotated) => rotated.select(ndarray::Axis(1), discarded),
+            EigenbasisDrift::Root(root) => {
+                let b = Self::block_root_through(&self.eigenvectors, root);
+                let mut coupled = gam_linalg::faer_ndarray::fast_atb(
+                    &b,
+                    &b.select(ndarray::Axis(1), discarded),
+                );
+                coupled *= root.scale;
+                coupled
+            }
+        };
+        for (a, mut row) in coupling.rows_mut().into_iter().enumerate() {
+            for (value, &b) in row.iter_mut().zip(discarded) {
+                *value *= if self.active_mask[a] {
+                    self.logdet_hessian_kernel[[a, b]].sqrt()
+                } else {
+                    0.0
+                };
+            }
+        }
+        coupling
     }
 
     /// `B = root · F[start..end, :]` for a block-local drift `scale · rootᵀroot`
@@ -1015,7 +1058,8 @@ impl DenseSpectralOperator {
     /// ```
     ///
     /// sums of squares of an `r_i × r_j` block instead of `p²`-term kernel
-    /// sweeps. Otherwise it is rotated through its root, `R_i = s_i (root_i
+    /// sweeps. A rank-deficient `H` adds `2⟨C_i, C_j⟩_F` to both
+    /// ([`Self::discarded_coupling`]). Otherwise it is rotated through its root, `R_i = s_i (root_i
     /// U_block)ᵀ(root_i U_block)`, and every pair takes the general kernel.
     pub(crate) fn trace_logdet_hessian_crosses(
         &self,
@@ -1037,6 +1081,16 @@ impl DenseSpectralOperator {
                 })
                 .collect();
             return self.trace_logdet_hessian_crosses_rotated(&rotated);
+        };
+
+        let discarded: Vec<usize> = (0..p).filter(|&b| !self.active_mask[b]).collect();
+        let couplings: Vec<Array2<f64>> = if discarded.is_empty() {
+            Vec::new()
+        } else {
+            drifts
+                .iter()
+                .map(|drift| self.discarded_coupling(&discarded, drift))
+                .collect()
         };
 
         let mut out = Array2::<f64>::zeros((m, m));
@@ -1113,6 +1167,22 @@ impl DenseSpectralOperator {
                 let value = -scale_i * inner;
                 out[[i, j]] = value;
                 out[[j, i]] = value;
+            }
+        }
+        // The rotated–rotated block read the whole kernel already.
+        if !couplings.is_empty() {
+            for &(i, _) in &root_at {
+                for j in 0..m {
+                    let root_j = root_at.iter().any(|&(at, _)| at == j);
+                    if root_j && j < i {
+                        continue;
+                    }
+                    let share = 2.0 * (&couplings[i] * &couplings[j]).sum();
+                    out[[i, j]] += share;
+                    if i != j {
+                        out[[j, i]] += share;
+                    }
+                }
             }
         }
         out

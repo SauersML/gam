@@ -115,7 +115,7 @@ fn efs_penalty_like_steps(
 /// covers both the base REML/LAML stationarity (`g_extra = 0`,
 /// recovering the canonical `log((d − t)/q_eff)`) and any out-of-band
 /// augmentations — Tierney–Kadane corrections, smoothing-parameter
-/// priors, Firth bias-reduction, monotonicity barriers — the step
+/// priors, Firth bias-reduction — the step
 /// automatically targets the right *augmented* stationarity without any
 /// per-augmentation post-correction.
 ///
@@ -175,7 +175,7 @@ pub fn compute_efs_update(
 ) -> Result<Vec<f64>, String> {
     // Pure penalty-like (ρ + τ) EFS: the universal-form multiplicative update
     // `Δ = log(1 − 2·g_full/q_eff)`, identical to the canonical `log((d−t)/q_eff)`
-    // when no out-of-band cost terms exist (TK, prior, Firth, barrier, SAS
+    // when no out-of-band cost terms exist (TK, prior, Firth, SAS
     // ridge) and shifted by exactly the residual gradient when they do. Any ψ
     // (design-moving) ext coords are left at 0.0; only [`compute_hybrid_efs_update`]
     // fills those. This is the same helper the hybrid path uses for its ρ/τ

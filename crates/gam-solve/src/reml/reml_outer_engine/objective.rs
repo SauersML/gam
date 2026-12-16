@@ -384,15 +384,6 @@ pub(crate) fn reml_laml_evaluate(
         None => cost,
     };
 
-    // Add log-barrier cost for monotonicity-constrained coefficients.
-    // `barrier_cost` returns `+∞` on infeasible β by contract (continuous
-    // extension of `−τ Σ log Δ` past the boundary). Propagating that `+∞`
-    // through `cost` lets outer line-search reject the infeasible step by
-    // ordinary scalar comparison — no `Err` channel required.
-    if let Some(ref barrier_cfg) = solution.barrier_config {
-        cost += barrier_cfg.barrier_cost(&solution.beta);
-    }
-
     // ─── Implicit-function-theorem cost correction ───
     //
     // Define β*(ρ) as the exact inner optimum (g_β(β*, ρ) = 0).  The outer
@@ -473,11 +464,7 @@ pub(crate) fn reml_laml_evaluate(
     // all one-step Newton displacements of the INNER stationarity system, so
     // every one of them reads this object, built on that system's own operator
     // `mode_response_operator()`.
-    let mode_kernel = ThetaModeResponseKernel::select(
-        solution.penalty_subspace_trace.as_deref(),
-        solution.active_constraints.as_deref(),
-        solution.mode_response_operator(),
-    );
+    let mode_kernel = solution.mode_response_operator();
     // gam#2765 / gam#979: the normalizer is the Gaussian integral of a quadratic model about the
     // mode, so a mode whose softest direction leaves the Laplace series without a leading term is
     // at a fold, however well it is solved. One verdict at one point refuses the value and every
@@ -556,7 +543,7 @@ pub(crate) fn reml_laml_evaluate(
         // displacement it corrects, and the ρ0/ρ1 central differences read
         // 0.7806/−0.2109 against the analytic 0.7520/−0.1551 (pool jobs 1112782,
         // 1114313).
-        let w = mode_kernel.respond_one(r);
+        let w = mode_kernel.solve(r);
         let cost_correction = -0.5_f64 * r.view().dot(&w);
         let (polish_step_for_warm_start, branch) = if solution.penalty_subspace_trace.is_some() {
             (None, "projected")
@@ -648,7 +635,7 @@ pub(crate) fn reml_laml_evaluate(
                     .clone(),
                 None => residual.as_array().clone(),
             };
-            let half_energy = 0.5 * reduced.dot(&mode_kernel.respond_one(&reduced));
+            let half_energy = 0.5 * reduced.dot(&mode_kernel.solve(&reduced));
             Some(match &solution.dispersion {
                 DispersionHandling::ProfiledGaussian => half_energy * dp_cgrad / profiled_scale,
                 DispersionHandling::Fixed { .. } => half_energy,
@@ -741,26 +728,7 @@ pub(crate) fn reml_laml_evaluate(
 
     // ─── Gradient (uses SAME hop, SAME intermediates) ───
 
-    // When a barrier is active, wrap the inner derivative provider so that
-    // dH/dρ and d²H/dρ² include barrier-Hessian correction terms.
-    let barrier_deriv_holder: Option<BarrierDerivativeProvider<'_>> = if let Some(ref barrier_cfg) =
-        solution.barrier_config
-    {
-        match BarrierDerivativeProvider::new(&*solution.deriv_provider, barrier_cfg, &solution.beta)
-        {
-            Ok(bdp) => Some(bdp),
-            Err(e) => {
-                log::debug!("BarrierDerivativeProvider skipped (infeasible): {e}");
-                None
-            }
-        }
-    } else {
-        None
-    };
-    let effective_deriv: &dyn HessianDerivativeProvider = match barrier_deriv_holder {
-        Some(ref bdp) => bdp,
-        None => &*solution.deriv_provider,
-    };
+    let effective_deriv: &dyn HessianDerivativeProvider = &*solution.deriv_provider;
 
     // `incl_logdet_h` / `incl_logdet_s` were extracted once above (before the
     // value-only early return) and are reused here for the gradient/Hessian.
@@ -862,11 +830,6 @@ pub(crate) fn reml_laml_evaluate(
         //     kernel `duchon_probit_per_row_dnu_dpsi_fd_vs_analytic`
         //     pins via the FD reference `c · dη/dψ_total = c · (η_+ − η_−)/2h`.
         //
-        // The choice itself is no longer made here: it is the ONE
-        // `ThetaModeResponseKernel::select` decision (#931 pass 2), shared
-        // verbatim by `compute_outer_hessian` and
-        // `build_outer_hessian_operator`. Box-masked ρ coordinates keep
-        // their RHS column zero, which both kernel arms map to exact zeros.
         // #2612: the mode response is differentiated through the INNER
         // stationarity system, which is not always the object the logdet is
         // priced on. `mode_response_operator()` is that system's operator and
@@ -890,7 +853,7 @@ pub(crate) fn reml_laml_evaluate(
             col_idx += 1;
         }
         assert_eq!(col_idx, total_cols);
-        let solved_stack = mode_kernel.respond_stack(&rhs_stack);
+        let solved_stack = mode_kernel.solve_multi(&rhs_stack);
         let rho_v_ks = if need_rho_mode_responses {
             Some((0..k).map(|i| solved_stack.column(i).to_owned()).collect())
         } else {
@@ -1634,7 +1597,7 @@ pub(crate) fn reml_laml_evaluate(
         let mut exponential_self_coupling = vec![true; k];
         exponential_self_coupling.extend(std::iter::repeat_n(false, ext_dim));
         Some(compute_kkt_residual_theta_corrections(
-            &mode_kernel,
+            mode_kernel,
             &score_derivs,
             drift_apply,
             r,
@@ -2002,7 +1965,7 @@ pub(crate) fn reml_laml_evaluate(
                 &curvature_lambdas,
                 &rho_curvature_a_k_betas,
                 effective_deriv,
-                &mode_kernel,
+                mode_kernel,
                 cone_scale,
                 profiled_cone_hessian_scale.as_ref(),
             )?;
@@ -2370,7 +2333,7 @@ fn cone_laplace_outer_hessian(
     curvature_lambdas: &[f64],
     curvature_a_k_betas: &[Array1<f64>],
     effective_deriv: &dyn HessianDerivativeProvider,
-    mode_kernel: &ThetaModeResponseKernel<'_>,
+    mode_kernel: &dyn HessianFactorization,
     scale: f64,
     profiled_scale: Option<&ProfiledConeHessianScale<'_>>,
 ) -> Result<Array2<f64>, RemlLamlError> {
@@ -2516,7 +2479,7 @@ fn cone_laplace_outer_hessian(
             if let Some(correction) = &mode_rhs_correction {
                 rhs += &correction(ext_i, ext_j, v_i, v_j)?;
             }
-            let second_response = mode_kernel.respond_one(&rhs);
+            let second_response = mode_kernel.solve(&rhs);
             states.push(PairState { i, j, pair, rhs, second_response });
         }
     }

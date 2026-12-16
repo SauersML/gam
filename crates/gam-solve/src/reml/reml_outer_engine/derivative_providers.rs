@@ -396,9 +396,6 @@ pub(crate) struct SinglePredictorGlmDerivatives {
     /// d_array: d²W_obs/dη², the second eta-derivative of the observed
     /// working curvature.  For canonical links this equals d_F.
     pub d_array: Option<Array1<f64>>,
-    /// Hessian-side working weights whose active rows define the curvature
-    /// surface being differentiated.
-    pub hessian_weights: Array1<f64>,
     /// Design matrix X in the transformed basis.
     pub x_transformed: DesignMatrix,
 }
@@ -484,21 +481,14 @@ impl HessianDerivativeProvider for SinglePredictorGlmDerivatives {
             crate::pirls::directionalworking_curvature_from_c_array(&self.c_array, &x_ukl);
         weights.assign(&first_weights);
 
-        // + d ⊙ (X vₖ) ⊙ (X vₗ)
+        // + d ⊙ (X vₖ) ⊙ (X vₗ), on every row: an observed weight is legitimately
+        // non-positive under a non-canonical link, and its row still curves.
         if let Some(ref d_array) = self.d_array {
             Zip::from(&mut weights)
                 .and(d_array)
                 .and(&x_vk)
                 .and(&x_vl)
-                .and(&self.hessian_weights)
-                .par_for_each(|w, &d, &xvk, &xvl, &h| {
-                    if h > 0.0 {
-                        let delta = d * xvk * xvl;
-                        if delta.is_finite() {
-                            *w += delta;
-                        }
-                    }
-                });
+                .par_for_each(|w, &d, &xvk, &xvl| *w += d * xvk * xvl);
         }
 
         // Xᵀ diag(weights) X via the design's matrix-free weighted gram.
@@ -797,14 +787,14 @@ impl ExactJeffreysTerm {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  Log-barrier support for constrained coefficients
+//  Simple coordinate bounds, as the outer plan's fixed-point gate reads them
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// Configuration for a log-barrier penalty on constrained coefficients.
+/// The coordinate bounds `s_j β_j ≥ b_j` of a fit (`s_j = 1` lower, `s_j = -1` upper) with the
+/// strength `τ` at which the outer plan's fixed-point gate weighs their slacks.
 ///
-/// The barrier-augmented objective adds `-τ Σ_{j ∈ C} log(s_j β_j − b_j)`,
-/// where `s_j = 1` for lower bounds and `s_j = -1` for upper bounds.
-/// τ is an algorithmic continuation parameter — NOT a hyperparameter.
+/// The criterion carries no barrier term: declared rows are priced by the constrained Laplace
+/// term (`ConeNormalizerTerm`, gam#2765).
 #[derive(Clone, Debug)]
 pub struct BarrierConfig {
     /// Barrier strength parameter (continuation schedule drives this → 0).
@@ -912,51 +902,6 @@ impl BarrierConfig {
         Some(slacks)
     }
 
-    /// Add the barrier Hessian diagonal τ·D^(2) to H in-place.
-    pub(crate) fn add_barrier_hessian_diagonal(
-        &self,
-        h: &mut Array2<f64>,
-        beta: &Array1<f64>,
-    ) -> Result<(), String> {
-        let slacks = self
-            .slacks(beta)
-            .ok_or_else(|| "Barrier: infeasible point (slack ≤ 0)".to_string())?;
-        for (ci, &idx) in self.constrained_indices.iter().enumerate() {
-            h[[idx, idx]] += self.tau / (slacks[ci] * slacks[ci]);
-        }
-        Ok(())
-    }
-
-    /// Compute the barrier cost `−τ Σ log(Δ_j)`.
-    ///
-    /// **Contract.** The log-barrier objective is, by construction, a
-    /// real-valued function of β on the feasible interior that diverges to
-    /// `+∞` as any slack `Δ_j = s_j β_j − b_j` approaches `0⁺`. We extend it
-    /// continuously to the closed exterior `Δ_j ≤ 0` by the same limit:
-    /// `barrier_cost(β) = +∞` whenever any constrained coordinate has reached
-    /// or crossed its bound. This makes the barrier objective composable with
-    /// generic line-search / trust-region code that compares scalar
-    /// objectives — an infeasible trial step is automatically rejected by
-    /// monotonicity, with no special-cased `Err` branch in every call site.
-    ///
-    /// We never return NaN: at `Δ_j = 0` exactly we shortcut to `+∞` rather
-    /// than evaluating `ln(0) = −∞` (which would multiply with `−τ` to give
-    /// `+∞` but only after a non-finite intermediate); at `Δ_j < 0` we
-    /// shortcut to `+∞` rather than computing `ln(negative) = NaN`.
-    pub fn barrier_cost(&self, beta: &Array1<f64>) -> f64 {
-        let mut total = 0.0_f64;
-        for (ci, &idx) in self.constrained_indices.iter().enumerate() {
-            let sign = self.bound_signs[ci];
-            let delta = sign * beta[idx] - self.lower_bounds[ci];
-            if delta <= 0.0 {
-                return f64::INFINITY;
-            }
-            // Δ > 0 here, so ln(Δ) is finite; contribution is finite real.
-            total += delta.ln();
-        }
-        -self.tau * total
-    }
-
     /// Detection of barrier-dominated geometry, where EFS — which assumes
     /// inner Hessian ≈ X'WX + S and ignores the log-barrier drift
     /// `τ / (β_j − l_j)²` on its diagonal — becomes unreliable. Returns
@@ -1045,165 +990,6 @@ impl BarrierConfig {
             .map(|&d| self.tau / (d * d))
             .fold(0.0_f64, f64::max);
         max_barrier_curv > threshold * ref_diag
-    }
-}
-
-/// Barrier-aware Hessian derivative provider wrapping an inner provider.
-///
-/// Adds C_bar\[u\] = −2τ·diag(u ⊙ d^(3)) and Q_bar\[u,v\] = 6τ·diag(u ⊙ v ⊙ d^(4)).
-pub(crate) struct BarrierDerivativeProvider<'a> {
-    pub(crate) inner: &'a dyn HessianDerivativeProvider,
-    pub(crate) tau: f64,
-    pub(crate) constrained_indices: &'a [usize],
-    pub(crate) bound_signs: &'a [f64],
-    pub(crate) slacks: Vec<f64>,
-    pub(crate) p: usize,
-}
-
-impl<'a> BarrierDerivativeProvider<'a> {
-    pub fn new(
-        inner: &'a dyn HessianDerivativeProvider,
-        config: &'a BarrierConfig,
-        beta: &Array1<f64>,
-    ) -> Result<Self, String> {
-        let slacks = config
-            .slacks(beta)
-            .ok_or_else(|| "BarrierDerivativeProvider: infeasible point".to_string())?;
-        Ok(Self {
-            inner,
-            tau: config.tau,
-            constrained_indices: &config.constrained_indices,
-            bound_signs: &config.bound_signs,
-            slacks,
-            p: beta.len(),
-        })
-    }
-
-    pub(crate) fn barrier_correction(&self, u: &Array1<f64>) -> Array2<f64> {
-        let mut result = Array2::zeros((self.p, self.p));
-        for (ci, &idx) in self.constrained_indices.iter().enumerate() {
-            let inv_cube = 1.0 / (self.slacks[ci].powi(3));
-            result[[idx, idx]] = -2.0 * self.tau * self.bound_signs[ci] * u[idx] * inv_cube;
-        }
-        result
-    }
-
-    pub(crate) fn barrier_second_correction(
-        &self,
-        u: &Array1<f64>,
-        v: &Array1<f64>,
-    ) -> Array2<f64> {
-        let mut result = Array2::zeros((self.p, self.p));
-        for (ci, &idx) in self.constrained_indices.iter().enumerate() {
-            let inv_4 = 1.0 / (self.slacks[ci].powi(4));
-            result[[idx, idx]] = 6.0 * self.tau * u[idx] * v[idx] * inv_4;
-        }
-        result
-    }
-}
-
-impl HessianDerivativeProvider for BarrierDerivativeProvider<'_> {
-    fn mode_response_rhs_correction(&self) -> Option<ModeResponseRhsCorrectionFn> {
-        self.inner.mode_response_rhs_correction()
-    }
-    fn mode_response_rhs_correction_supplied(&self) -> bool {
-        self.inner.mode_response_rhs_correction_supplied()
-    }
-    fn hessian_derivative_correction(
-        &self,
-        v_k: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        // The trait convention passes vₖ = H⁻¹(Aₖβ̂), but the barrier
-        // third-derivative should be evaluated at the mode sensitivity
-        // direction β̂_ρk = −vₖ.  barrier_correction(u) computes
-        // D_β(B_ββ)[u] = −2τ u_j/gap³, so we negate vₖ to get:
-        //   D_β(B_ββ)[−vₖ] = +2τ vₖ_j/gap³.
-        let neg_v_k = v_k.mapv(|x| -x);
-        let barrier_corr = self.barrier_correction(&neg_v_k);
-        match self.inner.hessian_derivative_correction(v_k)? {
-            Some(mut ic) => {
-                ic += &barrier_corr;
-                Ok(Some(ic))
-            }
-            None => Ok(Some(barrier_corr)),
-        }
-    }
-
-    fn hessian_derivative_correction_result(
-        &self,
-        v_k: &Array1<f64>,
-    ) -> Result<Option<DriftDerivResult>, String> {
-        let neg_v_k = v_k.mapv(|x| -x);
-        let barrier_corr = self.barrier_correction(&neg_v_k);
-        match self.inner.hessian_derivative_correction_result(v_k)? {
-            Some(DriftDerivResult::Dense(mut dense)) => {
-                dense += &barrier_corr;
-                Ok(Some(DriftDerivResult::Dense(dense)))
-            }
-            Some(DriftDerivResult::Operator(operator)) => Ok(Some(DriftDerivResult::Operator(
-                Arc::new(CompositeHyperOperator {
-                    dense: Some(barrier_corr),
-                    operators: vec![operator],
-                    dim_hint: self.p,
-                }),
-            ))),
-            None => Ok(Some(DriftDerivResult::Dense(barrier_corr))),
-        }
-    }
-
-    fn hessian_second_derivative_correction(
-        &self,
-        v_k: &Array1<f64>,
-        v_l: &Array1<f64>,
-        u_kl: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        let barrier_total =
-            &self.barrier_correction(u_kl) + &self.barrier_second_correction(v_k, v_l);
-        match self
-            .inner
-            .hessian_second_derivative_correction(v_k, v_l, u_kl)?
-        {
-            Some(mut ic) => {
-                ic += &barrier_total;
-                Ok(Some(ic))
-            }
-            None => Ok(Some(barrier_total)),
-        }
-    }
-
-    fn hessian_second_derivative_correction_result(
-        &self,
-        v_k: &Array1<f64>,
-        v_l: &Array1<f64>,
-        u_kl: &Array1<f64>,
-    ) -> Result<Option<DriftDerivResult>, String> {
-        let barrier_total =
-            &self.barrier_correction(u_kl) + &self.barrier_second_correction(v_k, v_l);
-        match self
-            .inner
-            .hessian_second_derivative_correction_result(v_k, v_l, u_kl)?
-        {
-            Some(DriftDerivResult::Dense(mut dense)) => {
-                dense += &barrier_total;
-                Ok(Some(DriftDerivResult::Dense(dense)))
-            }
-            Some(DriftDerivResult::Operator(operator)) => Ok(Some(DriftDerivResult::Operator(
-                Arc::new(CompositeHyperOperator {
-                    dense: Some(barrier_total),
-                    operators: vec![operator],
-                    dim_hint: self.p,
-                }),
-            ))),
-            None => Ok(Some(DriftDerivResult::Dense(barrier_total))),
-        }
-    }
-
-    fn has_corrections(&self) -> bool {
-        true
-    }
-
-    fn scalar_glm_ingredients(&self) -> Option<ScalarGlmIngredients<'_>> {
-        None
     }
 }
 

@@ -223,6 +223,48 @@ pub(crate) fn pseudo_logdet_cross_differentiates_the_kept_spectrum_logdet_2952()
     );
 }
 
+/// `H(s, t) = L Lᵀ` with `L = L₀ + sE + tG` has a null space that rotates with `(s, t)` at a
+/// fixed rank, and `log|H|₊ = log|LᵀL|` is an ordinary determinant, so its mixed second
+/// derivative `tr(M⁻¹M̈) − tr(M⁻¹Ṁ_s M⁻¹Ṁ_t)`, `M = LᵀL`, is exact without a difference. The
+/// operator's own `tr(G Ḧ) + Γ-cross(Ḣ_s, Ḣ_t)` must reproduce it, which it cannot while the
+/// kernel prices nothing between a kept and a discarded eigenvector.
+#[test]
+pub(crate) fn rank_deficient_logdet_cross_prices_the_rotating_null_space() {
+    let l = array![[1.3, 0.2], [-0.4, 0.9], [0.5, 0.7], [0.1, -0.6]];
+    let e = array![[0.3, -0.5], [0.8, 0.1], [-0.2, 0.6], [0.7, 0.4]];
+    let g = array![[-0.6, 0.2], [0.1, 0.5], [0.9, -0.3], [0.2, 0.8]];
+    let sym = |a: &Array2<f64>, b: &Array2<f64>| {
+        let ab = a.dot(&b.t());
+        &ab + &ab.t()
+    };
+    let op = DenseSpectralOperator::from_symmetric_on_identified_subspace(&l.dot(&l.t()), 0)
+        .expect("positive semidefinite fixture");
+    assert_eq!(op.active_rank(), 2);
+    let (h_s, h_t, h_st) = (sym(&e, &l), sym(&g, &l), sym(&e, &g));
+
+    let gram = |a: &Array2<f64>, b: &Array2<f64>| {
+        let ab = a.t().dot(b);
+        &ab + &ab.t()
+    };
+    let m = l.t().dot(&l);
+    let det = m[[0, 0]] * m[[1, 1]] - m[[0, 1]] * m[[1, 0]];
+    let m_inv = array![[m[[1, 1]], -m[[0, 1]]], [-m[[1, 0]], m[[0, 0]]]] / det;
+    let trace = |a: &Array2<f64>| a.diag().sum();
+    let exact = trace(&m_inv.dot(&gram(&e, &g)))
+        - trace(&m_inv.dot(&gram(&l, &e)).dot(&m_inv).dot(&gram(&l, &g)));
+
+    let mean = op.trace_logdet_gradient(&h_st);
+    let analytic = mean + op.trace_logdet_hessian_cross(&h_s, &h_t);
+    assert_relative_eq!(analytic, exact, epsilon = 1e-12, max_relative = 1e-12);
+
+    // Positive control: `−tr(H⁺Ḣ_s H⁺Ḣ_t)` alone is a different number.
+    let kept_only = mean - op.trace_hinv_product_cross(&h_s, &h_t);
+    assert!(
+        (kept_only - exact).abs() > 1e-2,
+        "the fixture must separate the two: kept-only {kept_only}, exact {exact}"
+    );
+}
+
 #[test]
 pub(crate) fn projected_logdet_cross_reduced_uses_trace_product_reference() {
     let kernel = PenaltySubspaceTrace {
@@ -2220,7 +2262,6 @@ pub(crate) fn build_sentinel_tripwire_solution(
         rho_ext_pair_fn: None,
         fixed_drift_deriv: None,
         contracted_psi_second_order: None,
-        barrier_config: None,
         kkt_residual,
         active_constraints: None,
     }
@@ -2309,7 +2350,6 @@ pub(crate) fn value_gradient_hessian_prefers_family_supplied_outer_operator() {
         rho_ext_pair_fn: None,
         fixed_drift_deriv: None,
         contracted_psi_second_order: None,
-        barrier_config: None,
         kkt_residual: None,
         active_constraints: None,
     };
@@ -2374,7 +2414,7 @@ pub(crate) fn ift_gradient_correction_with_zero_projected_residual_is_zero() {
         solution.penalty_coords[idx].scaled_matvec(v, lambdas[idx])
     };
     let corrections = compute_kkt_residual_theta_corrections(
-        &ThetaModeResponseKernel::select(solution.penalty_subspace_trace.as_deref(), None, &hop),
+        &hop,
         &penalty_a_k_betas,
         drift_apply,
         &zero_residual,
@@ -2419,7 +2459,7 @@ pub(crate) fn ift_rho_upper_bound_masks_residual_correction_direction() {
         solution.penalty_coords[idx].scaled_matvec(v, lambdas[idx])
     };
     let corrections = compute_kkt_residual_theta_corrections(
-        &ThetaModeResponseKernel::select(solution.penalty_subspace_trace.as_deref(), None, &hop),
+        &hop,
         &penalty_a_k_betas,
         drift_apply,
         &residual,
@@ -2501,7 +2541,7 @@ pub(crate) fn kkt_theta_correction_cross_and_psi_hessian_matches_finite_differen
     let hop = DenseSpectralOperator::from_symmetric(&h0).unwrap();
     let drift_apply = |idx: usize, v: &Array1<f64>| -> Array1<f64> { drift_mats[idx].dot(v) };
     let corrections = compute_kkt_residual_theta_corrections(
-        &ThetaModeResponseKernel::select(None, None, &hop),
+        &hop,
         &score_derivs,
         drift_apply,
         &r0,
@@ -2627,113 +2667,6 @@ pub(crate) fn cert_zero_residual_must_not_emit_unbounded_gradient_through_gate()
 ///   cost   = … + ½ log|Zᵀ H Z|  − ½ log|Zᵀ S(λ) Z|_+
 ///   grad_k = … + ½ tr((Zᵀ H Z)⁻¹ Zᵀ (λ_k S_k) Z) − ½ ∂_k log|Zᵀ S Z|_+
 ///
-/// #931 pass-2 bit-identity pin: `ThetaModeResponseKernel`'s emissions
-/// equal the pre-port per-site assemblies EXACTLY (same factorization,
-/// same solve shapes, bitwise-equal outputs) in both selection regimes.
-///
-/// The pre-port code at the four consumer sites is reproduced inline
-/// here as the reference:
-///   * unconstrained, per-vector  → `hop.solve(rhs)`         (dense
-///     `compute_outer_hessian` ρ/ext fallbacks);
-///   * unconstrained, stacked     → `hop.solve_multi(stack)` (gradient
-///     site, `build_outer_hessian_operator` fallback);
-///   * constrained (active A_act) → per-vector
-///     `with_active_constraints(..).apply_pseudo_inverse(rhs)`;
-///   * box-masked ρ coordinate    → exact zeros (old code skipped the
-///     solve; the kernel maps the zero RHS column to exact zeros by
-///     linearity).
-/// Any future edit that lets one shape drift from its reference breaks
-/// this test bit-for-bit, which is the point.
-#[test]
-pub(crate) fn theta_mode_response_kernel_matches_preport_assembly_bitwise() {
-    use crate::model_types::ActiveLinearConstraintBlock;
-
-    let h = array![[2.0, 0.3, 0.1], [0.3, 1.5, 0.2], [0.1, 0.2, 1.0]];
-    let hop = DenseSpectralOperator::from_symmetric(&h).unwrap();
-    let rhs_a = array![0.7, -1.3, 0.4];
-    let rhs_b = array![-0.2, 0.9, 2.1];
-
-    // ── Unconstrained regime: full-Hessian solve, both shapes. ──
-    let kernel_free = ThetaModeResponseKernel::select(None, None, &hop);
-    let one_new = kernel_free.respond_one(&rhs_a);
-    let one_ref = hop.solve(&rhs_a);
-    for (n, r) in one_new.iter().zip(one_ref.iter()) {
-        assert_eq!(n.to_bits(), r.to_bits(), "respond_one vs hop.solve");
-    }
-    let mut stack = Array2::<f64>::zeros((3, 3));
-    stack.column_mut(0).assign(&rhs_a);
-    // column 1 stays zero: a box-masked ρ coordinate's RHS.
-    stack.column_mut(2).assign(&rhs_b);
-    let stack_new = kernel_free.respond_stack(&stack);
-    let stack_ref = hop.solve_multi(&stack);
-    for (n, r) in stack_new.iter().zip(stack_ref.iter()) {
-        assert_eq!(n.to_bits(), r.to_bits(), "respond_stack vs solve_multi");
-    }
-    assert!(
-        stack_new.column(1).iter().all(|v| *v == 0.0),
-        "masked zero RHS column must emit exact zeros"
-    );
-
-    // ── Constrained regime: lifted kernel K_T, selection + emission. ──
-    let trace = PenaltySubspaceTrace {
-        dropped_basis: Array2::zeros((3, 0)),
-        dropped_eigenvalues: Array1::zeros(0),
-        u_s: array![[1.0, 0.0], [0.0, 1.0], [0.0, 0.0]],
-        h_proj_inverse: array![[0.5, 0.1], [0.1, 0.8]],
-        logdet_correction: 0.0,
-    };
-    let block = ActiveLinearConstraintBlock {
-        a: array![[1.0, 1.0, 0.0]],
-    };
-    let kernel_con = ThetaModeResponseKernel::select(Some(&trace), Some(&block), &hop);
-    // Pre-port reference: build the constrained kernel the way every
-    // site did, apply per vector.
-    let ck_ref = trace.with_active_constraints(block.a.view());
-    assert!(ck_ref.has_active_constraints());
-    for rhs in [&rhs_a, &rhs_b] {
-        let v_new = kernel_con.respond_one(rhs);
-        let v_ref = ck_ref.apply_pseudo_inverse(rhs);
-        for (n, r) in v_new.iter().zip(v_ref.iter()) {
-            assert_eq!(n.to_bits(), r.to_bits(), "constrained respond_one vs K_T");
-        }
-        // The pass-2 certify invariant: the emission lies in ker(A_act).
-        let tangency = block.a.dot(&v_new);
-        assert!(
-            tangency[0].abs() <= 1e-12 * (1.0 + v_new.iter().map(|x| x.abs()).sum::<f64>()),
-            "constrained mode response must satisfy A_act·v = 0, got {}",
-            tangency[0]
-        );
-    }
-    // Stacked constrained emission = per-column K_T applies in order,
-    // masked column included (zero in, exact zero out).
-    let con_stack_new = kernel_con.respond_stack(&stack);
-    for (j, rhs) in [Some(&rhs_a), None, Some(&rhs_b)].iter().enumerate() {
-        let v_ref = match rhs {
-            Some(rhs) => ck_ref.apply_pseudo_inverse(rhs),
-            None => Array1::<f64>::zeros(3),
-        };
-        for (n, r) in con_stack_new.column(j).iter().zip(v_ref.iter()) {
-            assert_eq!(
-                n.to_bits(),
-                r.to_bits(),
-                "constrained respond_stack column {j} vs per-vector K_T"
-            );
-        }
-    }
-
-    // ── Selection rule edge: subspace without active constraints must
-    // still take the FULL solve (the near-separable null(S₊) rule). ──
-    let kernel_subspace_only = ThetaModeResponseKernel::select(Some(&trace), None, &hop);
-    let v_sub = kernel_subspace_only.respond_one(&rhs_a);
-    for (n, r) in v_sub.iter().zip(one_ref.iter()) {
-        assert_eq!(
-            n.to_bits(),
-            r.to_bits(),
-            "subspace-without-constraints must route through the full H⁻¹"
-        );
-    }
-}
-
 /// The unified evaluator dispatches to `try_tangent_projected_evaluate`
 /// at the top of `reml_laml_evaluate`, so this test verifies that under
 /// an active constraint set the returned gradient stays bounded
@@ -2929,7 +2862,6 @@ impl crate::rho_optimizer::OuterObjective for TripwireOuterObjective {
             n_params: 1,
             psi_dim: 0,
             fixed_point_available: false,
-            barrier_config: None,
             prefer_gradient_only: false,
             disable_fixed_point: true,
         }
@@ -3337,7 +3269,7 @@ pub(crate) fn test_compute_adjoint_z_c_streaming_matches_dense_reference() {
     }
     let streamed = compute_adjoint_z_c(
         &ing,
-        &ThetaModeResponseKernel::select(None, None, &hop),
+        &hop,
         &h_dense,
     ).expect("adjoint path");
 
@@ -3426,7 +3358,6 @@ pub(crate) fn operator_hessian_matches_dense_with_operator_drifts_and_extended_g
     let deriv_provider = SinglePredictorGlmDerivatives {
         c_array,
         d_array: Some(d_array),
-        hessian_weights: Array1::ones(3),
         x_transformed: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x)),
     };
 
@@ -3491,7 +3422,6 @@ pub(crate) fn operator_hessian_matches_dense_with_operator_drifts_and_extended_g
         })),
         fixed_drift_deriv: None,
         contracted_psi_second_order: None,
-        barrier_config: None,
         kkt_residual: None,
         active_constraints: None,
     };
@@ -3608,7 +3538,6 @@ pub(crate) fn operator_hessian_with_contracted_psi_hook_matches_per_pair_dense()
         let deriv_provider = SinglePredictorGlmDerivatives {
             c_array: c_array.clone(),
             d_array: Some(d_array.clone()),
-            hessian_weights: Array1::ones(3),
             x_transformed: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
                 x.clone(),
             )),
@@ -3694,7 +3623,6 @@ pub(crate) fn operator_hessian_with_contracted_psi_hook_matches_per_pair_dense()
             })),
             fixed_drift_deriv: None,
             contracted_psi_second_order,
-            barrier_config: None,
             kkt_residual: None,
             active_constraints: None,
         }
@@ -3846,7 +3774,6 @@ pub(crate) fn operator_hessian_with_contracted_psi_hook_matches_per_pair_dense()
         sol.deriv_provider = Box::new(SinglePredictorGlmDerivatives {
             c_array: Array1::zeros(3),
             d_array: Some(Array1::zeros(3)),
-            hessian_weights: Array1::ones(3),
             x_transformed: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
                 x.clone(),
             )),
@@ -4132,7 +4059,6 @@ pub(crate) fn outer_hessian_operator_matvec_matches_dense_subspace_with_null_alp
     let deriv_provider = SinglePredictorGlmDerivatives {
         c_array,
         d_array: Some(d_array),
-        hessian_weights: Array1::ones(4),
         x_transformed: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x)),
     };
 
@@ -4182,7 +4108,6 @@ pub(crate) fn outer_hessian_operator_matvec_matches_dense_subspace_with_null_alp
         rho_ext_pair_fn: None,
         fixed_drift_deriv: None,
         contracted_psi_second_order: None,
-        barrier_config: None,
         kkt_residual: None,
         active_constraints: None,
     };
@@ -4236,7 +4161,6 @@ pub(crate) fn projected_operator_hessian_matches_dense_subspace_trace() {
     let deriv_provider = SinglePredictorGlmDerivatives {
         c_array,
         d_array: Some(d_array),
-        hessian_weights: Array1::ones(4),
         x_transformed: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x)),
     };
     let h_proj = h[[1, 1]];
@@ -4308,7 +4232,6 @@ pub(crate) fn projected_operator_hessian_matches_dense_subspace_trace() {
         })),
         fixed_drift_deriv: None,
         contracted_psi_second_order: None,
-        barrier_config: None,
         kkt_residual: None,
         active_constraints: None,
     };
@@ -4592,7 +4515,6 @@ pub(crate) fn gaussian_outer_hessian_operator_matches_dense_assembly() {
         rho_ext_pair_fn: None,
         fixed_drift_deriv: None,
         contracted_psi_second_order: None,
-        barrier_config: None,
         kkt_residual: None,
         active_constraints: None,
     };
@@ -4671,7 +4593,6 @@ pub(crate) fn efs_step_is_zero_at_scalar_optimum() {
         rho_ext_pair_fn: None,
         fixed_drift_deriv: None,
         contracted_psi_second_order: None,
-        barrier_config: None,
         kkt_residual: None,
         active_constraints: None,
     };
@@ -4852,7 +4773,6 @@ pub(crate) fn test_reml_laml_evaluate_gaussian_basic() {
         rho_ext_pair_fn: None,
         fixed_drift_deriv: None,
         contracted_psi_second_order: None,
-        barrier_config: None,
         kkt_residual: None,
         active_constraints: None,
     };
@@ -4921,7 +4841,6 @@ pub(crate) fn fixed_dispersion_firth_cost_subtracts_jeffreys_term() {
         rho_ext_pair_fn: None,
         fixed_drift_deriv: None,
         contracted_psi_second_order: None,
-        barrier_config: None,
         kkt_residual: None,
         active_constraints: None,
     };
@@ -5037,7 +4956,6 @@ pub(crate) fn family_outer_hessian_operator_short_circuits_dense_pairwise_assemb
         rho_ext_pair_fn: None,
         fixed_drift_deriv: None,
         contracted_psi_second_order: None,
-        barrier_config: None,
         kkt_residual: None,
         active_constraints: None,
     };
@@ -5122,7 +5040,6 @@ pub(crate) fn build_projected_rho_gradient_solution(rho: f64) -> InnerSolution<'
         rho_ext_pair_fn: None,
         fixed_drift_deriv: None,
         contracted_psi_second_order: None,
-        barrier_config: None,
         kkt_residual: None,
         active_constraints: None,
     }
@@ -5341,7 +5258,6 @@ pub(crate) fn build_gaussian_test_solution(rho: &[f64]) -> InnerSolution<'_> {
         rho_ext_pair_fn: None,
         fixed_drift_deriv: None,
         contracted_psi_second_order: None,
-        barrier_config: None,
         kkt_residual: None,
         active_constraints: None,
     }
@@ -5397,7 +5313,6 @@ pub(crate) fn build_large_dense_spectral_gaussian_solution(rho: f64) -> InnerSol
         rho_ext_pair_fn: None,
         fixed_drift_deriv: None,
         contracted_psi_second_order: None,
-        barrier_config: None,
         kkt_residual: None,
         active_constraints: None,
     }
@@ -7196,7 +7111,6 @@ pub(crate) fn build_leak_proof_solution(
     let deriv_provider = SinglePredictorGlmDerivatives {
         c_array,
         d_array: None,
-        hessian_weights: Array1::ones(n),
         x_transformed: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x.clone())),
     };
 
@@ -7251,7 +7165,6 @@ pub(crate) fn build_leak_proof_solution(
         rho_ext_pair_fn: None,
         fixed_drift_deriv: None,
         contracted_psi_second_order: None,
-        barrier_config: None,
         kkt_residual: None,
         active_constraints: None,
     }
@@ -7506,7 +7419,6 @@ pub(crate) fn build_gaussian_solution_at_beta(
         rho_ext_pair_fn: None,
         fixed_drift_deriv: None,
         contracted_psi_second_order: None,
-        barrier_config: None,
         kkt_residual,
         active_constraints: None,
     }
@@ -8106,7 +8018,6 @@ pub(crate) fn build_scaled_curvature_solution(rho: &[f64], s: f64) -> InnerSolut
         rho_ext_pair_fn: None,
         fixed_drift_deriv: None,
         contracted_psi_second_order: None,
-        barrier_config: None,
         kkt_residual: None,
         active_constraints: None,
     }
@@ -8318,70 +8229,6 @@ pub(crate) fn dense_cholesky_rejects_asymmetric_and_non_positive_definite_inputs
     assert!(saddle_error.contains("LLT failed"));
 }
 
-/// FD gate for the BARRIER first-order curvature drift (previously untested —
-/// `BarrierDerivativeProvider` is live whenever a `barrier_config` is present but
-/// no test instantiated it, so a sign/coefficient slip in `barrier_correction`
-/// would have gone uncaught). The log-barrier `B(β) = −τ Σ_j log(slack_j)` with
-/// `slack_j = s_j·β_{idx_j} − b_j` has the diagonal Hessian
-/// `H_B[idx,idx] = τ / slack_j²`, so the ρ-mode drift `D_β H_B[−v_k]` returned by
-/// `hessian_derivative_correction(v_k)` must equal a central difference of that
-/// closed-form `H_B` along the mode direction `−v_k`. The FD reference is built
-/// directly from `slack_j` (independent of the provider's third-derivative path).
-#[test]
-pub(crate) fn barrier_hessian_derivative_correction_matches_fd() {
-    let tau = 0.5;
-    let config = BarrierConfig {
-        tau,
-        constrained_indices: vec![0, 2],
-        lower_bounds: vec![-1.0, -1.0],
-        bound_signs: vec![1.0, -1.0],
-    };
-    // Feasible interior point: slack_0 = 0.3 − (−1) = 1.3 > 0, slack_2 = −0.2 − (−1) = 0.8 > 0.
-    let beta = array![0.3, 0.5, 0.2];
-    let inner = GaussianDerivatives;
-    let provider = BarrierDerivativeProvider::new(&inner, &config, &beta)
-        .expect("feasible interior point yields a barrier provider");
-
-    let v_k = array![0.4, -0.1, 0.25];
-    let analytic = provider
-        .hessian_derivative_correction(&v_k)
-        .expect("barrier correction evaluates")
-        .expect("barrier provider always returns a correction");
-
-    // Independent FD of the closed-form barrier Hessian along β̂_{ρk} = −v_k.
-    let barrier_hess_diag = |b: &Array1<f64>| -> Array2<f64> {
-        let mut h = Array2::<f64>::zeros((3, 3));
-        for (ci, &idx) in config.constrained_indices.iter().enumerate() {
-            let slack = config.bound_signs[ci] * b[idx] - config.lower_bounds[ci];
-            h[[idx, idx]] = tau / (slack * slack);
-        }
-        h
-    };
-    let dir = v_k.mapv(|x| -x);
-    let eps = 1e-6;
-    let step = dir.mapv(|x| x * eps);
-    let plus = barrier_hess_diag(&(&beta + &step));
-    let minus = barrier_hess_diag(&(&beta - &step));
-    let fd = (&plus - &minus).mapv(|v| v / (2.0 * eps));
-
-    // Non-vacuity: a correct correction is materially nonzero on the constrained diagonal.
-    let max_abs = analytic.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
-    assert!(
-        max_abs > 1e-3,
-        "barrier correction must be materially nonzero; got {max_abs:.3e}"
-    );
-    for i in 0..3 {
-        for j in 0..3 {
-            assert!(
-                (analytic[[i, j]] - fd[[i, j]]).abs() <= 1e-5 * (1.0 + fd[[i, j]].abs()),
-                "barrier D_βH[−v_k] mismatch at ({i},{j}): analytic={:.8e} fd={:.8e}",
-                analytic[[i, j]],
-                fd[[i, j]]
-            );
-        }
-    }
-}
-
 /// FD gate for the base single-predictor GLM first-order curvature drift. The
 /// existing coverage only checks dense-vs-operator self-consistency (a shared
 /// mis-sign would pass); this pins the actual value against a finite difference
@@ -8410,7 +8257,6 @@ pub(crate) fn single_predictor_glm_hessian_derivative_correction_matches_fd() {
     let provider = SinglePredictorGlmDerivatives {
         c_array: c,
         d_array: None,
-        hessian_weights: w,
         x_transformed: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x.clone())),
     };
 
@@ -8458,64 +8304,6 @@ pub(crate) fn single_predictor_glm_hessian_derivative_correction_matches_fd() {
             );
         }
     }
-}
-
-#[test]
-pub(crate) fn tangent_projected_trace_logdet_operator_matches_densify_then_project() {
-    // The matrix-free `TangentProjectedHessianOperator::trace_logdet_operator`
-    // override must return exactly what the previous trait-default path
-    // produced: densify the operator-backed drift `B`, then evaluate the
-    // wrapper's `trace_logdet_gradient` (which forms `Zᵀ B Z` and applies the
-    // wrapped spectral logdet kernel). The override instead projects `B` into
-    // tangent space matrix-free via `op.projected_matrix(Z) = Zᵀ (B·Z)`; since
-    // `Zᵀ B Z` has entry `z_iᵀ B z_j` in both computations, the two must agree
-    // to machine precision.
-    let p = 6usize;
-    let m = 4usize;
-
-    // Full-rank tall tangent basis Z (p × m). The projection identity holds for
-    // any Z, so an orthonormal basis is not required — a deterministic
-    // well-conditioned block suffices.
-    let z = Array2::<f64>::from_shape_fn((p, m), |(i, j)| {
-        ((i as f64 + 1.0) * 0.31 - (j as f64 + 1.0) * 0.17).sin() + if i == j { 1.5 } else { 0.0 }
-    });
-
-    // A symmetric positive-definite full-space Hessian H, projected to the
-    // tangent operator H_T = ZᵀHZ and re-eigendecomposed exactly as the
-    // production tangent-projection path does.
-    let h_full = Array2::<f64>::from_shape_fn((p, p), |(i, j)| {
-        let s = ((i as f64 + 0.7) * 0.29 + (j as f64 + 0.4) * 0.13).cos();
-        if i == j { 4.0 + i as f64 } else { 0.2 * s }
-    });
-    let h_full = 0.5 * (&h_full + &h_full.t());
-    let h_t = z.t().dot(&h_full).dot(&z);
-    let h_t_op = DenseSpectralOperator::from_symmetric(&h_t).unwrap();
-    let h_t_op_ref = DenseSpectralOperator::from_symmetric(&h_t).unwrap();
-
-    let wrapper = TangentProjectedHessianOperator {
-        z: z.clone(),
-        h_t_op,
-    };
-
-    // Operator-backed symmetric drift B.
-    let b = Array2::<f64>::from_shape_fn((p, p), |(i, j)| {
-        ((i as f64 + 1.3) * 0.23 - (j as f64 + 0.9) * 0.19).sin() + if i == j { 0.8 } else { 0.0 }
-    });
-    let b = 0.5 * (&b + &b.t());
-    let b_op = DenseMatrixHyperOperator { matrix: b.clone() };
-
-    // Reference: the exact pre-override path — densify B, then project.
-    let zbz_ref = z.t().dot(&b).dot(&z);
-    let reference = h_t_op_ref.trace_logdet_gradient(&zbz_ref);
-
-    let got = wrapper.trace_logdet_operator(&b_op);
-
-    // The trace must be materially nonzero so the equality is not vacuous.
-    assert!(
-        reference.abs() > 1e-6,
-        "reference tangent logdet trace must be nonzero; got {reference:.3e}"
-    );
-    assert_relative_eq!(got, reference, max_relative = 1e-10, epsilon = 1e-12);
 }
 
 /// #2644, gradient channel (B). `tr(G_ε(H)·λ_kS_k)` must be priced from the
@@ -8857,7 +8645,6 @@ fn mode_response_solution(
         rho_ext_pair_fn: None,
         fixed_drift_deriv: None,
         contracted_psi_second_order: None,
-        barrier_config: None,
         kkt_residual: None,
         active_constraints: None,
     }
@@ -8945,8 +8732,8 @@ fn second_mode_response_uses_stationarity_inverse_and_logdet_trace_979() {
     // tr(diag(3,5)^-1 diag(diag(6,10)^-1 rhs)). Neither inverse
     // can replace the other, even though the two matrices commute.
     let expected = 2.0 / (6.0 * 3.0) + 3.0 / (10.0 * 5.0);
-    let response = ThetaModeResponseKernel::select(None, None, solution.mode_response_operator());
-    let dense = compute_ift_correction_trace(solution.hessian_op.as_ref(), &response,
+    let response = solution.mode_response_operator();
+    let dense = compute_ift_correction_trace(solution.hessian_op.as_ref(), response,
         &rhs, &v, &v, solution.deriv_provider.as_ref(), None, None, None, None, None).unwrap();
     let kernel = OuterHessianDerivativeKernel::Callback {
         first: Arc::new(|u| Ok(Some(DriftDerivResult::Dense(Array2::from_diag(u))))),
@@ -9045,31 +8832,68 @@ pub(crate) fn criterion_value_is_invariant_to_listing_a_zero_multiplier_active_r
     }
 }
 
-/// gam#2765: a tangent-projected mode-response operator names the span its `solve` inverts, so a
-/// face mode is graded for a fold on the spectrum it was solved with.
+/// gam#2765: a face mode's response is the exact inverse of its tangent curvature, and it names the
+/// span it inverts, so the mode is graded for a fold on the spectrum it was solved with. The
+/// second tangent eigenvalue is `1e-9`, below the `√ε·p` floor a smoothed spectrum divides by, so
+/// a floored inverse misses the closed form by orders of magnitude.
 #[test]
-pub(crate) fn tangent_projected_operator_names_the_span_its_solve_inverts_2765() {
+pub(crate) fn a_face_mode_response_inverts_the_exact_tangent_curvature_2765() {
     let z = array![[1.0, 0.0], [0.0, 0.6], [0.0, 0.8]];
-    let h_t = array![[2.0, 0.3], [0.3, 0.5]];
-    let op = TangentProjectedHessianOperator {
-        z,
-        h_t_op: DenseSpectralOperator::from_symmetric(&h_t).expect("spd tangent fixture"),
-    };
-    let span = op.inverted_span().expect("a tangent operator names its span");
-    assert_eq!(span.basis.dim(), (3, 2));
-    let rhs = array![0.7, -1.1, 0.4];
-    let solved = op.solve(&rhs);
-    let projected = span.basis.t().dot(&rhs);
-    let scaled = Array1::from_shape_fn(projected.len(), |i| projected[i] / span.eigenvalues[i]);
-    let through_span = span.basis.dot(&scaled);
+    let (stiff, soft) = (2.0, 1.0e-9);
+    let normal = array![0.0, 0.8, -0.6];
+    let mut m_true = Array2::<f64>::zeros((3, 3));
     for i in 0..3 {
-        assert!(
-            (solved[i] - through_span[i]).abs() <= 1.0e-12 * solved[i].abs().max(1.0),
-            "component {i}: solve {} against the span's inverse {}",
-            solved[i],
-            through_span[i]
-        );
+        for j in 0..3 {
+            m_true[[i, j]] = stiff * z[[i, 0]] * z[[j, 0]]
+                + soft * z[[i, 1]] * z[[j, 1]]
+                + 5.0 * normal[i] * normal[j];
+        }
     }
+    let op = FaceModeResponse::on_tangent(&z, &m_true, 1.0).expect("a resolved tangent minimum");
+    assert_eq!(op.active_rank(), 2);
+    let rhs = array![0.7, -1.1, 0.4];
+    let along = z.t().dot(&rhs);
+    let exact = &z.column(0) * (along[0] / stiff) + &z.column(1) * (along[1] / soft);
+    let solved = op.solve(&rhs);
+    let stacked = op.solve_multi(&rhs.clone().insert_axis(ndarray::Axis(1)));
+    let span = op.inverted_span().expect("a face with a tangent names its span");
+    let coordinates = span.basis.t().dot(&rhs) / &Array1::from(span.eigenvalues.clone());
+    let through_span = span.basis.dot(&coordinates);
+    // `m_true` is assembled at scale 5, so its `1e-9` eigenvalue carries `5ε/1e-9` relative error.
+    for i in 0..3 {
+        assert_relative_eq!(solved[i], exact[i], max_relative = 1e-5);
+        assert_relative_eq!(stacked[[i, 0]], solved[i], max_relative = 1e-12);
+        assert_relative_eq!(through_span[i], solved[i], max_relative = 1e-12);
+    }
+}
+
+/// A constrained point whose tangent curvature is resolved below zero is a saddle of its face, not
+/// a mode, and is refused with the typed fold verdict. A smoothed spectrum reads the same direction
+/// as a small positive curvature and lets it through.
+#[test]
+pub(crate) fn a_saddle_on_the_active_face_is_refused_as_a_fold_2765() {
+    let z = array![[1.0, 0.0], [0.0, 1.0], [0.0, 0.0]];
+    let saddle = Array2::from_diag(&array![1.0, -0.25, 3.0]);
+    let refusal = FaceModeResponse::on_tangent(&z, &saddle, 1.0)
+        .err()
+        .expect("a negative tangent curvature has no Laplace mode");
+    let RemlLamlError::InnerModeFold(fold) = refusal else {
+        panic!("the refusal must be the typed fold, got: {refusal}");
+    };
+    assert_relative_eq!(fold.sigma, -0.25, max_relative = 1e-12);
+    assert!(!fold.is_valid());
+
+    // Curvature that is negative only off the face does not concern the constrained mode.
+    let off_face = Array2::from_diag(&array![1.0, 0.25, -3.0]);
+    assert!(FaceModeResponse::on_tangent(&z, &off_face, 1.0).is_ok());
+
+    let smoothed = DenseSpectralOperator::from_symmetric(&array![[1.0, 0.0], [0.0, -0.25]])
+        .expect("the smoothed spectrum accepts an indefinite matrix");
+    let span = InvertedSpan::from_dense_spectral(&smoothed).expect("a full smoothed span");
+    assert!(
+        span.eigenvalues.iter().all(|&sigma| sigma > 0.0),
+        "positive control: the floor turns the saddle direction positive"
+    );
 }
 
 /// Two coefficients at an exact mode (zero projected residual) with a chosen curvature and drift
@@ -9114,7 +8938,6 @@ fn fold_fixture_solution(
         rho_ext_pair_fn: None,
         fixed_drift_deriv: None,
         contracted_psi_second_order: None,
-        barrier_config: None,
         kkt_residual: Some(ProjectedKktResidual::from_active_projected(array![0.0, 0.0])),
         active_constraints: None,
     }

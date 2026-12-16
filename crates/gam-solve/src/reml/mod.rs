@@ -5200,8 +5200,7 @@ pub(crate) enum CriterionRankPredicate {
 pub(crate) enum CriterionFrame {
     /// PIRLS's transformed frame: the matrix is the bundle's `h_total`.
     Transformed,
-    /// The original frame: the matrix is `Qs·h_total·Qsᵀ` with the transformed
-    /// barrier swapped for the original-basis one.
+    /// The original frame: the matrix is `Qs·h_total·Qsᵀ`.
     Original,
 }
 
@@ -5281,8 +5280,8 @@ pub(crate) struct EvalShared {
     /// bundle unrepresentable without the basis for its own label.
     pub(crate) geometry: SparseRemlDecision,
     /// The exact H_total matrix used for LAML cost computation.
-    /// For Firth: effective Hessian minus hphi (plus any barrier curvature).
-    /// For non-Firth: the effective Hessian itself (plus any barrier curvature).
+    /// For Firth: effective Hessian minus hphi.
+    /// For non-Firth: the effective Hessian itself.
     pub(crate) h_total: Arc<Array2<f64>>,
     pub(crate) sparse_exact: Option<Arc<SparseExactEvalData>>,
     pub(crate) firth_dense_operator: Option<Arc<FirthDenseOperator>>,

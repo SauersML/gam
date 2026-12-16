@@ -461,11 +461,6 @@ pub struct InnerSolution<'dp> {
     /// [`ContractedPsiSecondOrderFn`].
     pub contracted_psi_second_order: Option<ContractedPsiSecondOrderFn>,
 
-    /// Optional log-barrier configuration for monotonicity-constrained coefficients.
-    /// When present, the barrier cost and Hessian corrections are added to the
-    /// outer REML/LAML objective.
-    pub barrier_config: Option<BarrierConfig>,
-
     /// Optional inner KKT residual `r = ∇_β L_pen(β̂)` at the converged β̂,
     /// already projected onto the free subspace (see [`ProjectedKktResidual`]
     /// for the invariant and why the type wraps this). `Some` activates the
@@ -477,16 +472,9 @@ pub struct InnerSolution<'dp> {
     pub kkt_residual: Option<ProjectedKktResidual>,
 
     /// Optional active linear-inequality constraints at the converged inner
-    /// iterate. `Some(rows)` means the joint constraint matrix's row indices
-    /// in `rows.active_indices` are pinned (treated as equality constraints
-    /// at the cert point). The unified evaluator combines this with the
-    /// `penalty_subspace_trace` to form the **constraint-aware** kernel
-    /// `K_T = K_S − K_S Aᵀ (A K_S Aᵀ)⁻¹ A K_S` for per-coordinate IFT mode
-    /// responses `v_k = ∂β/∂ρ_k`. See [`ConstrainedSubspaceKernel`] for
-    /// the full derivation and consistency with `log|U_Tᵀ H U_T|`.
-    ///
-    /// `None` is the legacy/unconstrained path (no active inequality
-    /// constraints to project against).
+    /// iterate. The evaluator restricts every mode response `v_k = ∂β/∂ρ_k` to
+    /// their tangent ([`FaceModeResponse`]); the value and trace geometry is
+    /// the solution's own. `None` prices an unconstrained mode.
     pub active_constraints: Option<Arc<ActiveLinearConstraintBlock>>,
 
     /// The constrained Laplace term `L = ½ln|M| + C` priced at this mode (gam#2765). `Some`
@@ -523,7 +511,6 @@ pub struct InnerSolutionBuilder<'dp> {
     pub(crate) rho_ext_pair_fn: Option<HyperCoordPairFn>,
     pub(crate) fixed_drift_deriv: Option<SharedFixedDriftDerivFn>,
     pub(crate) contracted_psi_second_order: Option<ContractedPsiSecondOrderFn>,
-    pub(crate) barrier_config: Option<BarrierConfig>,
     pub(crate) kkt_residual: Option<ProjectedKktResidual>,
     pub(crate) active_constraints: Option<Arc<ActiveLinearConstraintBlock>>,
     pub(crate) cone_normalizer: Option<Arc<ConeNormalizerTerm>>,
@@ -579,7 +566,6 @@ impl<'dp> InnerSolutionBuilder<'dp> {
             rho_ext_pair_fn: None,
             fixed_drift_deriv: None,
             contracted_psi_second_order: None,
-            barrier_config: None,
             kkt_residual: None,
             active_constraints: None,
             cone_normalizer: None,
@@ -682,11 +668,6 @@ impl<'dp> InnerSolutionBuilder<'dp> {
         self
     }
 
-    pub fn barrier_config(mut self, config: Option<BarrierConfig>) -> Self {
-        self.barrier_config = config;
-        self
-    }
-
     pub fn kkt_residual(mut self, residual: Option<ProjectedKktResidual>) -> Self {
         self.kkt_residual = residual;
         self
@@ -743,46 +724,6 @@ impl<'dp> InnerSolutionBuilder<'dp> {
                 penalty_dim
             );
         }
-        if let Some(barrier_config) = self.barrier_config.as_ref() {
-            assert_eq!(
-                barrier_config.constrained_indices.len(),
-                barrier_config.lower_bounds.len(),
-                "InnerSolutionBuilder: barrier constrained index count {} does not match lower-bound count {}",
-                barrier_config.constrained_indices.len(),
-                barrier_config.lower_bounds.len()
-            );
-            assert_eq!(
-                barrier_config.constrained_indices.len(),
-                barrier_config.bound_signs.len(),
-                "InnerSolutionBuilder: barrier constrained index count {} does not match bound-direction count {}",
-                barrier_config.constrained_indices.len(),
-                barrier_config.bound_signs.len()
-            );
-            assert!(
-                barrier_config.tau.is_finite() && barrier_config.tau >= 0.0,
-                "InnerSolutionBuilder: barrier tau must be finite and non-negative, got {}",
-                barrier_config.tau
-            );
-            for ((&idx, &lower_bound), &sign) in barrier_config
-                .constrained_indices
-                .iter()
-                .zip(barrier_config.lower_bounds.iter())
-                .zip(barrier_config.bound_signs.iter())
-            {
-                assert!(
-                    idx < beta_dim,
-                    "InnerSolutionBuilder: barrier constrained index {idx} out of bounds for beta length {beta_dim}"
-                );
-                assert!(
-                    lower_bound.is_finite(),
-                    "InnerSolutionBuilder: barrier lower bound for beta[{idx}] must be finite, got {lower_bound}"
-                );
-                assert!(
-                    sign == 1.0 || sign == -1.0,
-                    "InnerSolutionBuilder: barrier bound direction for beta[{idx}] must be ±1, got {sign}"
-                );
-            }
-        }
         if let Some(active_constraints) = self.active_constraints.as_ref() {
             assert_eq!(
                 active_constraints.a.ncols(),
@@ -835,7 +776,6 @@ impl<'dp> InnerSolutionBuilder<'dp> {
             rho_ext_pair_fn,
             fixed_drift_deriv: self.fixed_drift_deriv,
             contracted_psi_second_order: self.contracted_psi_second_order,
-            barrier_config: self.barrier_config,
             kkt_residual: self.kkt_residual,
             active_constraints: self.active_constraints,
             cone_normalizer: self.cone_normalizer,

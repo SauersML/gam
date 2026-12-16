@@ -4932,16 +4932,6 @@ impl<'a> RemlState<'a> {
         Some(null_basis)
     }
 
-    /// Construct a `BarrierConfig` from linear inequality constraints `A β ≥ b`
-    /// by extracting rows that represent simple coordinate bounds (β_j ≥ b_i).
-    ///
-    /// Delegates to `BarrierConfig::from_constraints`.
-    pub(crate) fn barrier_config_from_constraints(
-        constraints: &crate::pirls::LinearInequalityConstraints,
-    ) -> Option<super::reml_outer_engine::BarrierConfig> {
-        super::reml_outer_engine::BarrierConfig::from_constraints(Some(constraints))
-    }
-
     pub(super) fn enforce_constraint_kkt(&self, pr: &PirlsResult) -> Result<(), EstimationError> {
         let Some(kkt) = pr.constraint_kkt.as_ref() else {
             return Ok(());
@@ -6939,32 +6929,6 @@ impl<'a> RemlState<'a> {
             // solve converged on the Firth surface.
             h_total -= &firth_op.hphi_at_mode()?;
             firth_dense_operator = Some(firth_op);
-        }
-
-        // Add log-barrier Hessian diagonal for monotonicity-constrained coefficients.
-        // This augments the penalized Hessian before the spectral decomposition so
-        // that logdet, trace, and solve operations all reflect the barrier curvature.
-        //
-        // gam#2765: not where the constrained Laplace term prices those same rows. The term
-        // reads the pair `(∇E(β̂), ∇²E(β̂))` and forms the KKT multipliers from it; P-IRLS
-        // carries no barrier in its gradient, so a barrier added to this matrix alone would make
-        // the two halves of that pair describe different objectives, and the multipliers,
-        // the sites and the truncation would all be read off a curvature the mode was never
-        // found on. The term IS the rows' treatment there, and it is the only one.
-        //
-        // That leaves the barrier with no consumer: it exists only for declared inequality rows,
-        // and a fit with those is routed here by `select_reml_geometry` and prices the term. It
-        // is gated rather than deleted because the deletion is a removal of pub items
-        // (`BarrierConfig`, `BarrierDerivativeProvider`, `OuterCapability::barrier_config`) with
-        // its own ledger entries, and this change is the evidence that removal needs.
-        if !self.fit_prices_constrained_laplace()
-            && let Some(ref lin) = pirls_result.linear_constraints_transformed
-            && let Some(barrier_cfg) = Self::barrier_config_from_constraints(lin)
-        {
-            let beta_t = pirls_result.beta_transformed.as_ref();
-            if let Err(e) = barrier_cfg.add_barrier_hessian_diagonal(&mut h_total, beta_t) {
-                log::debug!("Barrier Hessian diagonal skipped: {e}");
-            }
         }
 
         Ok(EvalShared {

@@ -25,7 +25,7 @@
 //!   linear algebra (logdet, trace, solve) and its exact trace defaults.
 //! - `derivative_providers`: the [`HessianDerivativeProvider`] trait and every
 //!   concrete provider (Gaussian, single-predictor GLM, Firth-aware, Jeffreys,
-//!   guarded-correction, barrier).
+//!   guarded-correction).
 //! - `hyper_operator`: the [`HyperOperator`] trait, all of its concrete
 //!   implementations, the projected-factor cache, and the drift-coordinate
 //!   machinery that assembles ∂H/∂ρ contributions.
