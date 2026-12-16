@@ -90,10 +90,7 @@ pub use topology_selector::{
     select_topology_candidate_lifecycle, select_topology_with_fit, tk_normalized_score,
 };
 
-/// Public re-export of the log-barrier configuration used by the REML/LAML
-/// evaluators for monotonicity-constrained coefficients. Exposed so callers
-/// (and integration tests) can construct and probe barrier objectives without
-/// reaching through the private `estimate::reml::reml_outer_engine` path.
+/// The simple coordinate bounds `rho_optimizer::OuterCapability` declares.
 pub use estimate::reml::reml_outer_engine::BarrierConfig;
 /// Re-exported for the Python bindings (`gam-pyffi`), which build their
 /// analytic-penalty registry through the single shared descriptor parser that

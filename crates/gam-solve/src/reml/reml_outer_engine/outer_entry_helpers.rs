@@ -311,7 +311,7 @@ impl From<RemlError> for RemlLamlError {
 /// Four additive scalar atoms of the unified criterion.
 ///
 /// `fixed_beta` owns every scalar other than the two determinant terms and the
-/// accepted-inner-mode correction. This includes configured priors, barriers,
+/// accepted-inner-mode correction. This includes configured priors,
 /// Firth, Tierney–Kadane, and sampled-block corrections. The four values always
 /// sum to [`RemlLamlResult::cost`].
 #[derive(Clone, Copy, Debug)]
@@ -757,8 +757,7 @@ pub(crate) fn efs_q_eff_with_gamma_rate(
 /// REML/LAML, the canonical `g_base = (q_eff + t − d)/2` gives
 /// `1 − 2·g_base/q_eff = (d − t)/q_eff` (the classical pseudoinverse-and-
 /// trace form); when out-of-band terms — Tierney–Kadane corrections,
-/// smoothing-parameter priors, Firth bias-reduction, monotonicity
-/// barriers — enter `g_full = g_base + g_extra`,
+/// smoothing-parameter priors, Firth bias-reduction — enter `g_full = g_base + g_extra`,
 /// the multiplicative target shifts by exactly the right amount,
 /// `1 − 2·g_full/q_eff = (d − t − 2·g_extra)/q_eff`. No per-augmentation
 /// post-correction is needed in `compute_efs_update` /
@@ -1484,179 +1483,132 @@ mod active_constraint_tangent_geometry_tests {
     }
 }
 
-/// Reconstruct the *raw* Hessian `H = V · diag(σ) · Vᵀ` (pre-regularization)
-/// from a `DenseSpectralOperator`. The operator stores
-/// `r_ε(σ) = ½(σ + √(σ² + 4ε²))`; invert via `σ = r − ε²/r` so the tangent
-/// projection `ZᵀHZ` sees the un-regularized data. The `from_symmetric`
-/// call applied to that projection then performs a *single* tangent-space
-/// regularization, matching `log|ZᵀHZ|` with one consistent `r_ε` instead
-/// of double-regularizing (`r_ε(ZᵀV·r_ε(σ)·VᵀZ)`).
-///
-/// Per the math review (codex), projecting an already-regularized H_reg
-/// and re-regularizing in tangent space is not exactly `log|ZᵀHZ|`; it is
-/// a modified smoothed objective. Inverting `r_ε` first restores the
-/// principled single-regularization identity.
+/// The Hessian `H = V · diag(σ) · Vᵀ` a [`DenseSpectralOperator`] decomposed, from the raw
+/// eigenvalues it keeps beside the regularized ones.
 pub(crate) fn assemble_h_raw_dense(op: &DenseSpectralOperator) -> Array2<f64> {
-    let p = op.n_dim;
-    // `ε = √ε_mach · p`. Same `spectral_epsilon` formula as the operator's
-    // own construction; depends only on dim.
-    let epsilon = f64::EPSILON.sqrt() * (p as f64).max(1.0);
-    let eps_sq = epsilon * epsilon;
-    if p == 0 {
-        return Array2::<f64>::zeros((0, 0));
+    let mut scaled = op.eigenvectors.clone();
+    for (mut column, &sigma) in scaled.columns_mut().into_iter().zip(&op.raw_eigenvalues) {
+        column *= sigma;
     }
-    // Express `H = V · diag(σ_raw) · Vᵀ` as two BLAS3 matmuls (faer's
-    // `fast_ab` / `fast_atb` are already parallelized internally),
-    // replacing the previous triple-nested O(p³) loop.
-    //
-    //   sigma_j = r_j − ε²/r_j  for active, nonzero `r`; else 0.
-    //   VS = V · diag(sigma)    (scale columns of V by sigma)
-    //   H  = VS · Vᵀ            (= fast_abt(VS, V))
-    let mut vs = op.eigenvectors.clone();
-    for j in 0..p {
-        let sigma = if op.active_mask[j] {
-            let r = op.reg_eigenvalues[j];
-            if r == 0.0 { 0.0 } else { r - eps_sq / r }
-        } else {
-            0.0
-        };
-        if sigma != 1.0 {
-            let mut col = vs.column_mut(j);
-            if sigma == 0.0 {
-                col.fill(0.0);
-            } else {
-                col.mapv_inplace(|v| v * sigma);
-            }
+    gam_linalg::faer_ndarray::fast_abt(&scaled, &op.eigenvectors)
+}
+
+/// The response of a mode held on an active face, `K = B · diag(1/σ) · Bᵀ`, with `(σ, B)` the
+/// resolved eigenpairs of the stationarity curvature `Zᵀ M_true Z` lifted through the face's
+/// orthonormal tangent basis `Z`. A fully pinned mode has an empty span and never moves.
+///
+/// Installed only as [`InnerSolution::mode_response_op`]: the full-space Hessian remains the sole
+/// owner of the LAML value and traces.
+pub(crate) struct FaceModeResponse {
+    dimension: usize,
+    span: InvertedSpan,
+}
+
+impl FaceModeResponse {
+    fn pinned(dimension: usize) -> Self {
+        Self {
+            dimension,
+            span: InvertedSpan {
+                basis: Array2::zeros((dimension, 0)),
+                eigenvalues: Vec::new(),
+            },
         }
     }
-    // H = VS · Vᵀ without materializing Vᵀ.
-    gam_linalg::faer_ndarray::fast_abt(&vs, &op.eigenvectors)
+
+    /// The exact inverse of `m_true` on the tangent `z`.
+    ///
+    /// A tangent eigenvalue inside the spectrum's rounding band is an exact zero and prices no
+    /// response, as on the unconstrained route (#2901 V22). One resolved below zero says the mode
+    /// is a saddle of the face, so the trial point is refused as a fold. Reading either through a
+    /// smoothing floor `r_ε(σ) > 0` would report it as a resolved soft curvature instead.
+    pub(crate) fn on_tangent(
+        z: &Array2<f64>,
+        m_true: &Array2<f64>,
+        curvature_scale: f64,
+    ) -> Result<Self, RemlLamlError> {
+        let tangent = z.t().dot(m_true).dot(z);
+        let (values, vectors) = tangent
+            .eigh(faer::Side::Lower)
+            .map_err(|error| format!("constrained mode-response eigendecomposition failed: {error}"))?;
+        let eigenvalues = values.to_vec();
+        if eigenvalues.iter().any(|value| !value.is_finite()) {
+            return Err(RemlLamlError::Failed(
+                "the constrained mode response has a non-finite tangent spectrum".to_string(),
+            ));
+        }
+        let band = gam_linalg::roundoff::symmetric_spectrum_rounding_band(&eigenvalues);
+        let basis = z.dot(&vectors);
+        if eigenvalues.iter().any(|&sigma| sigma < -band) {
+            let span = InvertedSpan { basis, eigenvalues };
+            return Err(RemlLamlError::InnerModeFold(grade_inner_mode_fold(
+                &span,
+                curvature_scale,
+                None,
+            )?));
+        }
+        let kept: Vec<usize> = (0..eigenvalues.len())
+            .filter(|&j| eigenvalues[j] > band)
+            .collect();
+        Ok(Self {
+            dimension: z.nrows(),
+            span: InvertedSpan {
+                basis: basis.select(ndarray::Axis(1), &kept),
+                eigenvalues: kept.iter().map(|&j| eigenvalues[j]).collect(),
+            },
+        })
+    }
 }
 
-/// Tangent-projected `HessianFactorization` adapter. Wraps an `m × m`
-/// `H_T = ZᵀHZ` operator and exposes the `p × p` interface needed by the
-/// existing evaluator pipeline. All p-space inputs are projected via `Z`
-/// before being passed to the tangent operator; outputs are lifted back
-/// via `Z`. By construction this is the constraint-aware pseudo-inverse
-/// `H⁺_T = Z (ZᵀHZ)⁻¹ Zᵀ`, which is bounded independent of σ_min(H)
-/// when σ_min(ZᵀHZ) is bounded.
-pub(crate) struct TangentProjectedHessianOperator {
-    /// Orthonormal basis for null(A_act), `p × m`.
-    pub(crate) z: Array2<f64>,
-    /// `H_T = ZᵀHZ`, re-eigendecomposed with its own `r_ε` regularization.
-    pub(crate) h_t_op: DenseSpectralOperator,
-}
-
-impl HessianFactorization for TangentProjectedHessianOperator {
-    fn active_rank(&self) -> usize {
-        self.h_t_op.active_rank()
+impl HessianFactorization for FaceModeResponse {
+    fn inverted_span(&self) -> Option<InvertedSpan> {
+        (!self.span.eigenvalues.is_empty()).then(|| self.span.clone())
     }
 
-    /// `Z · U_T` over the tangent operator's active eigenpairs: the span `solve` lifts through `Z`
-    /// (gam#2765).
-    fn inverted_span(&self) -> Option<InvertedSpan> {
-        let tangent = InvertedSpan::from_dense_spectral(&self.h_t_op)?;
-        Some(InvertedSpan {
-            basis: self.z.dot(&tangent.basis),
-            eigenvalues: tangent.eigenvalues,
-        })
+    fn logdet(&self) -> f64 {
+        self.span.eigenvalues.iter().map(|sigma| sigma.ln()).sum()
+    }
+
+    fn trace_hinv_product(&self, a: &Array2<f64>) -> f64 {
+        let image = a.dot(&self.span.basis);
+        self.span
+            .basis
+            .columns()
+            .into_iter()
+            .zip(image.columns())
+            .zip(&self.span.eigenvalues)
+            .map(|((b, ab), sigma)| b.dot(&ab) / sigma)
+            .sum()
+    }
+
+    fn solve(&self, rhs: &Array1<f64>) -> Array1<f64> {
+        if self.span.eigenvalues.is_empty() {
+            return Array1::zeros(self.dimension);
+        }
+        let mut coordinates = self.span.basis.t().dot(rhs);
+        for (value, sigma) in coordinates.iter_mut().zip(&self.span.eigenvalues) {
+            *value /= sigma;
+        }
+        self.span.basis.dot(&coordinates)
+    }
+
+    fn solve_multi(&self, rhs: &Array2<f64>) -> Array2<f64> {
+        if self.span.eigenvalues.is_empty() {
+            return Array2::zeros((self.dimension, rhs.ncols()));
+        }
+        let mut coordinates = gam_linalg::faer_ndarray::fast_atb(&self.span.basis, rhs);
+        for (mut row, sigma) in coordinates.rows_mut().into_iter().zip(&self.span.eigenvalues) {
+            row /= *sigma;
+        }
+        gam_linalg::faer_ndarray::fast_ab(&self.span.basis, &coordinates)
     }
 
     fn dim(&self) -> usize {
-        self.z.nrows()
+        self.dimension
     }
-    fn logdet(&self) -> f64 {
-        self.h_t_op.logdet()
+
+    fn active_rank(&self) -> usize {
+        self.span.eigenvalues.len()
     }
-    /// `logdet` is `log|ZᵀHZ|` read off the tangent factor, so its forward error
-    /// is that factor's (#3321).
-    fn logdet_forward_error(&self) -> Option<f64> {
-        self.h_t_op.logdet_forward_error()
-    }
-    fn solve(&self, rhs: &Array1<f64>) -> Array1<f64> {
-        let r_t = self.z.t().dot(rhs);
-        let q_t = self.h_t_op.solve(&r_t);
-        self.z.dot(&q_t)
-    }
-    fn solve_multi(&self, rhs: &Array2<f64>) -> Array2<f64> {
-        let r_t = self.z.t().dot(rhs);
-        let q_t = self.h_t_op.solve_multi(&r_t);
-        self.z.dot(&q_t)
-    }
-    fn trace_hinv_product(&self, a: &Array2<f64>) -> f64 {
-        // tr(Z H_T⁻¹ Zᵀ · A) = tr(H_T⁻¹ · ZᵀAZ) (cyclic permutation).
-        let zaz = self.z.t().dot(a).dot(&self.z);
-        self.h_t_op.trace_hinv_product(&zaz)
-    }
-    fn trace_logdet_gradient(&self, a: &Array2<f64>) -> f64 {
-        // tr(G_ε(H) · A) where H is the wrapped tangent operator.
-        // d log|ZᵀHZ|/dt = tr((ZᵀHZ)⁻¹ · Zᵀ Ḣ Z) → use H_T's logdet kernel
-        // applied to ZᵀḢZ.
-        let zaz = self.z.t().dot(a).dot(&self.z);
-        self.h_t_op.trace_logdet_gradient(&zaz)
-    }
-    fn trace_logdet_operator(&self, op: &dyn HyperOperator) -> f64 {
-        // Matrix-free tangent projection of an operator-backed Hessian drift.
-        //
-        // The `HessianFactorization` trait default densifies `op` (`op.to_dense()`,
-        // p forward HVPs + a p×p transient) and then evaluates
-        // `trace_logdet_gradient`, which internally forms `Zᵀ Bdense Z`, so it
-        // unconditionally hits the warn-and-materialize branch — the dominant
-        // source of `trace_logdet_operator: materializing implicit
-        // HyperOperator` spam (and O(p²) work per outer eval per penalty) on
-        // every shape-constrained REML fit.
-        //
-        // `Zᵀ B Z` is exactly `op.projected_matrix(Z) = Zᵀ (B·Z)`, where `B·Z`
-        // is `op.mul_mat(Z)` — the operator's own matrix-free action, only
-        // m ≤ p HVPs and no dense p×p B. The two are algebraically identical
-        // (both have entry `z_iᵀ B z_j`), so this override changes only the
-        // arithmetic path, never the value: `tr(G_ε(H_T) · ZᵀBZ)` via the
-        // wrapped spectral logdet kernel.
-        let zbz = op.projected_matrix(&self.z);
-        self.h_t_op.trace_logdet_gradient(&zbz)
-    }
-    fn trace_hinv_operator(&self, op: &dyn HyperOperator) -> f64 {
-        // tr(Z H_T⁻¹ Zᵀ · B) = tr(H_T⁻¹ · ZᵀBZ) (cyclic permutation), with `ZᵀBZ`
-        // taken through the operator's own action exactly as in
-        // `trace_logdet_operator`: m ≤ p HVPs and no dense p×p B. The trait default
-        // would densify B; the value and logdet traces of one drift share H_T's
-        // exact factor.
-        let zbz = op.projected_matrix(&self.z);
-        self.h_t_op.trace_hinv_product(&zbz)
-    }
-    fn trace_hinv_matrix_operator_cross(
-        &self,
-        matrix: &Array2<f64>,
-        op: &dyn HyperOperator,
-    ) -> f64 {
-        // tr(H⁺_T A H⁺_T B) = tr(H_T⁻¹ · ZᵀAZ · H_T⁻¹ · ZᵀBZ) (cyclic permutation).
-        let zaz = self.z.t().dot(matrix).dot(&self.z);
-        let zbz = op.projected_matrix(&self.z);
-        self.h_t_op.trace_hinv_product_cross(&zaz, &zbz)
-    }
-    fn trace_hinv_operator_cross(
-        &self,
-        left: &dyn HyperOperator,
-        right: &dyn HyperOperator,
-    ) -> f64 {
-        let zaz = left.projected_matrix(&self.z);
-        if std::ptr::addr_eq(left, right) {
-            return self.h_t_op.trace_hinv_product_cross(&zaz, &zaz);
-        }
-        let zbz = right.projected_matrix(&self.z);
-        self.h_t_op.trace_hinv_product_cross(&zaz, &zbz)
-    }
-    fn is_dense(&self) -> bool {
-        self.h_t_op.is_dense()
-    }
-    fn logdet_traces_match_hinv_kernel(&self) -> bool {
-        self.h_t_op.logdet_traces_match_hinv_kernel()
-    }
-    // Deliberately keep `as_dense_spectral` and `as_exact_dense_spectral`
-    // at default `None`: their consumers expect a p-space spectral basis,
-    // whereas the wrapped operator lives in m-dimensional tangent space.
-    // Surfacing the tangent operator there would silently let downstream
-    // code mix p- and m-dim eigenvectors.
 }
 
 /// Borrowing adapter that lets the constrained-response `InnerSolution` reuse
@@ -1727,6 +1679,19 @@ impl<'a> HessianDerivativeProvider for BorrowedDerivProvider<'a> {
     ) -> Result<Vec<Option<Array1<f64>>>, String> {
         self.0.hessian_second_derivative_corrections_applied(triples, x)
     }
+    fn prepare_pair_directions(&self, mode_responses: &[&Array1<f64>]) -> Result<(), String> {
+        self.0.prepare_pair_directions(mode_responses)
+    }
+    fn hessian_second_derivative_correction_traces(
+        &self,
+        factor: &Array2<f64>,
+        triples: &[(Array1<f64>, Array1<f64>, Array1<f64>)],
+    ) -> Result<Option<Vec<f64>>, String> {
+        self.0.hessian_second_derivative_correction_traces(factor, triples)
+    }
+    fn has_hessian_second_derivative_correction_traces(&self) -> bool {
+        self.0.has_hessian_second_derivative_correction_traces()
+    }
     fn has_corrections(&self) -> bool {
         self.0.has_corrections()
     }
@@ -1738,43 +1703,6 @@ impl<'a> HessianDerivativeProvider for BorrowedDerivProvider<'a> {
     }
     fn scalar_glm_ingredients(&self) -> Option<ScalarGlmIngredients<'_>> {
         self.0.scalar_glm_ingredients()
-    }
-}
-
-/// A zero-dimensional inverse on the tangent of a fully pinned mode.
-///
-/// This operator is installed only as InnerSolution::mode_response_op; the
-/// full-space Hessian remains the sole owner of the LAML value and traces.
-/// Every response of a mode with null(A_act) = {0} is exactly zero.
-struct FullyPinnedModeResponse {
-    dimension: usize,
-}
-
-impl HessianFactorization for FullyPinnedModeResponse {
-    fn logdet(&self) -> f64 {
-        0.0
-    }
-
-    fn trace_hinv_product(&self, a: &Array2<f64>) -> f64 {
-        assert_eq!(a.dim(), (self.dimension, self.dimension));
-        0.0
-    }
-
-    fn solve(&self, rhs: &Array1<f64>) -> Array1<f64> {
-        assert_eq!(rhs.len(), self.dimension);
-        Array1::zeros(self.dimension)
-    }
-
-    fn solve_multi(&self, rhs: &Array2<f64>) -> Array2<f64> {
-        assert_eq!(rhs.nrows(), self.dimension);
-        Array2::zeros(rhs.raw_dim())
-    }
-
-    fn dim(&self) -> usize {
-        self.dimension
-    }
-    fn active_rank(&self) -> usize {
-        0
     }
 }
 
@@ -1833,7 +1761,7 @@ pub(crate) fn try_tangent_projected_evaluate(
         ConeGradientMotion,
     ) = match active_constraint_tangent_geometry(&block.a)? {
             ActiveConstraintTangentGeometry::FullyPinned => (
-                Arc::new(FullyPinnedModeResponse { dimension: p }),
+                Arc::new(FaceModeResponse::pinned(p)),
                 ConeGradientMotion::Pinned,
             ),
             ActiveConstraintTangentGeometry::Tangent(z) => {
@@ -1850,79 +1778,13 @@ pub(crate) fn try_tangent_projected_evaluate(
                              curvature: {error}"
                         )
                     })?;
-                // #979: locate the smallest eigenvalue the criterion's
-                // pseudo-log-determinant keeps relative to this face. A kept
-                // direction normal to the face prices curvature the constrained
-                // mode never explores; one inside the tangent disagrees with the
-                // certified tangent curvature there.
-                if let Some(kernel) = solution.penalty_subspace_trace.as_ref() {
-                    let inverse = &kernel.h_proj_inverse;
-                    let rank = inverse.nrows();
-                    let diagonal = (0..rank)
-                        .all(|i| (0..rank).all(|j| i == j || inverse[[i, j]] == 0.0));
-                    let shaped = inverse.ncols() == rank
-                        && kernel.u_s.ncols() == rank
-                        && kernel.u_s.nrows() == z.nrows();
-                    let smallest = (0..rank).max_by(|&left, &right| {
-                        inverse[[left, left]].total_cmp(&inverse[[right, right]])
-                    });
-                    if let (true, true, Some(column)) = (diagonal, shaped, smallest) {
-                        let direction = kernel.u_s.column(column);
-                        let tangent_part = z.t().dot(&direction);
-                        // The value prices the log-determinant operator; the inner
-                        // certificate prices the stationarity curvature. Report both
-                        // spectra on the full space and on the face.
-                        let smallest_eigenvalue = |matrix: &Array2<f64>| {
-                            match DenseSpectralOperator::from_symmetric(matrix) {
-                                Ok(operator) => Some(
-                                    operator.raw_spectrum().iter().copied().fold(f64::INFINITY, f64::min),
-                                ),
-                                Err(error) => {
-                                    log::debug!("[979-FACE-LOGDET] spectrum unavailable: {error}");
-                                    None
-                                }
-                            }
-                        };
-                        let (value_min, value_tangent_min) =
-                            match solution.hessian_op.assemble_h_dense_for_tangent_projection() {
-                                Ok(matrix) => (
-                                    smallest_eigenvalue(&matrix),
-                                    smallest_eigenvalue(&z.t().dot(&matrix).dot(&z)),
-                                ),
-                                Err(error) => {
-                                    log::debug!(
-                                        "[979-FACE-LOGDET] log-determinant operator has no dense \
-                                         assembly: {error}"
-                                    );
-                                    (None, None)
-                                }
-                            };
-                        let true_min = smallest_eigenvalue(&response_full);
-                        let true_tangent_min = smallest_eigenvalue(&z.t().dot(&response_full).dot(&z));
-                        log::debug!(
-                            "[979-FACE-LOGDET] kept_rank={rank}/{} tangent_dim={} \
-                             sigma_min_kept={:.6e} normal_fraction={:.3e} \
-                             value_min={value_min:?} value_tangent_min={value_tangent_min:?} \
-                             true_min={true_min:?} true_tangent_min={true_tangent_min:?}",
-                            z.nrows(),
-                            z.ncols(),
-                            1.0 / inverse[[column, column]],
-                            direction.dot(&direction) - tangent_part.dot(&tangent_part),
-                        );
-                    }
-                }
-                let response_tangent = z.t().dot(&response_full).dot(&z);
-                let response_tangent_op =
-                    DenseSpectralOperator::from_symmetric(&response_tangent).map_err(|error| {
-                        format!(
-                            "constrained mode-response eigendecomposition failed: {error}"
-                        )
-                    })?;
+                let response = FaceModeResponse::on_tangent(
+                    &z,
+                    &response_full,
+                    solution.rho_curvature_scale,
+                )?;
                 (
-                    Arc::new(TangentProjectedHessianOperator {
-                        z,
-                        h_t_op: response_tangent_op,
-                    }),
+                    Arc::new(response),
                     ConeGradientMotion::OnFace(Arc::new(response_full)),
                 )
             }
@@ -1955,7 +1817,6 @@ pub(crate) fn try_tangent_projected_evaluate(
         rho_ext_pair_fn: solution.rho_ext_pair_fn.clone(),
         contracted_psi_second_order: solution.contracted_psi_second_order.clone(),
         fixed_drift_deriv: solution.fixed_drift_deriv.clone(),
-        barrier_config: solution.barrier_config.clone(),
         kkt_residual: solution.kkt_residual.clone(),
         // Prevent recursive constrained-response installation. The operator
         // above already carries the active geometry.

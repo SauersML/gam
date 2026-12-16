@@ -207,7 +207,7 @@ impl<'a> RemlState<'a> {
         // *cheapest* additive term in the objective — `O(K)`, a function of ρ
         // alone, with no dependence on the inner P-IRLS solve. The unified
         // evaluator forms the final cost as
-        //   V(ρ) = data_term(ρ) + prior_cost(ρ) + barrier_cost(β̂),
+        //   V(ρ) = data_term(ρ) + prior_cost(ρ),
         // where `data_term` (the inner solve + the `O(K³)` penalty/Hessian
         // log-determinants) is the dominant cost and is always finite for a
         // feasible inner solve, while `prior_cost` saturates to `+∞` whenever ρ
@@ -649,7 +649,7 @@ impl<'a> RemlState<'a> {
     }
 
     /// Build the derivative provider, dispersion handling, zeroed TK placeholders,
-    /// exact Firth operator, log-likelihood, and barrier config
+    /// exact Firth operator, and log-likelihood
     /// that are common to all dense evaluation paths.
     ///
     /// # Arguments
@@ -683,7 +683,7 @@ impl<'a> RemlState<'a> {
             if is_gaussian_identity || pirls_result.derivatives_unsupported {
                 Box::new(GaussianDerivatives)
             } else {
-                let (hessian_weights, c_array, d_array) =
+                let (_, c_array, d_array) =
                     self.hessian_surface_arrays(pirls_result)?;
                 let x_transformed = if let Some(z) = free_basis_opt.as_ref() {
                     // Project the design: X_proj = X Z
@@ -697,7 +697,6 @@ impl<'a> RemlState<'a> {
                 let base = SinglePredictorGlmDerivatives {
                     c_array,
                     d_array: Some(d_array),
-                    hessian_weights,
                     x_transformed,
                 };
                 if firth_active_for_derivs {
@@ -747,36 +746,16 @@ impl<'a> RemlState<'a> {
             )?
         };
 
-        // Construct barrier config for monotonicity constraints when no
-        // active-set projection is in effect (barrier indices are in the
-        // full transformed-coefficient space).
-        //
-        // gam#2765: a barrier prices the same inequality rows the constrained Laplace term
-        // prices — as curvature added to the criterion's `H`, rather than as the truncation of
-        // the integral `H` appears in. Where the term is priced it is the one rule for those
-        // rows, so no barrier is installed beside it.
-        let barrier_config =
-            if free_basis_opt.is_none() && !self.prices_constrained_laplace(pirls_result) {
-                pirls_result
-                    .linear_constraints_transformed
-                    .as_ref()
-                    .and_then(Self::barrier_config_from_constraints)
-            } else {
-                None
-            };
-
         Ok(DerivativeContext {
             deriv_provider,
             dispersion,
             log_likelihood,
             firth_op,
-            barrier_config,
         })
     }
 
     /// Build the dispersion handling, derivative provider, log-likelihood,
-    /// exact Firth operator, and barrier config that are common
-    /// to both sparse evaluation paths (`evaluate_unified_sparse` and
+    /// and exact Firth operator that are common to both sparse evaluation paths (`evaluate_unified_sparse` and
     /// `evaluate_efs` when sparse-dispatched).
     ///
     /// TK correction is NOT included here because the sparse paths compute
@@ -837,7 +816,7 @@ impl<'a> RemlState<'a> {
                 Box::new(GaussianDerivatives),
             )
         } else {
-            let (hessian_weights, c_array, d_array) = self.hessian_surface_arrays(pirls_result)?;
+            let (_, c_array, d_array) = self.hessian_surface_arrays(pirls_result)?;
             (
                 DispersionHandling::Fixed {
                     phi: reml_fixed_glm_dispersion(&pirls_result.likelihood)?,
@@ -848,7 +827,6 @@ impl<'a> RemlState<'a> {
                     let base = SinglePredictorGlmDerivatives {
                         c_array,
                         d_array: Some(d_array),
-                        hessian_weights,
                         x_transformed: self.x().clone(),
                     };
                     // Match the dense exact path: when Firth-logit is
@@ -883,20 +861,11 @@ impl<'a> RemlState<'a> {
             )?
         };
 
-        // Construct barrier config for monotonicity constraints.
-        // The sparse path operates in the original (non-reparameterized)
-        // coordinate system, so use the original linear constraints.
-        let barrier_config = self
-            .linear_constraints
-            .as_ref()
-            .and_then(Self::barrier_config_from_constraints);
-
         Ok(DerivativeContext {
             deriv_provider,
             dispersion,
             log_likelihood,
             firth_op,
-            barrier_config,
         })
     }
 
@@ -1342,7 +1311,6 @@ impl<'a> RemlState<'a> {
                 .firth_op
                 .map(crate::estimate::reml::reml_outer_engine::ExactJeffreysTerm::new),
             nullspace_dim: Some(nullspace_dim),
-            barrier_config: ctx.barrier_config,
             ext_coords: Vec::new(),
             ext_coord_pair_fn: None,
             rho_ext_pair_fn: None,
@@ -1753,93 +1721,10 @@ impl<'a> RemlState<'a> {
 
         let pirls_result = bundle.pirls_result.as_ref();
 
-        let mut h_total_original =
+        let h_total_original =
             self.bundle_matrix_in_original_basis(pirls_result, bundle.h_total.as_ref());
 
         let beta = self.sparse_exact_beta_original(pirls_result);
-
-        // Barrier Hessian diagonal: restore ORIGINAL-basis barrier curvature
-        // on `h_total_original`.
-        //
-        // `prepare_dense_eval_bundle` (runtime.rs:2192-2202) adds
-        // `τ · diag(1/Δ_j²)` to `bundle.h_total` IN THE TRANSFORMED BASIS,
-        // gated on
-        // `barrier_config_from_constraints(pirls_result
-        //  .linear_constraints_transformed)`.  That gate only accepts
-        // simple-bound rows (exactly one nonzero = 1.0 in the transformed
-        // constraint matrix).  `build_transformed_lower_bound_constraints`
-        // / `build_transformed_linear_constraints` rotate each original
-        // simple bound `e_jᵀ β_o ≥ b` into `qs.row(j)ᵀ β_t ≥ b`; for
-        // non-trivial `Qs` that row is dense, so the transformed-basis
-        // gate typically returns `None` and no barrier is added to
-        // `bundle.h_total`.  The edge case where it DOES fire is when
-        // `qs.row(j)` happens to equal some standard basis vector `e_kᵀ`
-        // (Qs permutation-or-identity on that row), and the bundle then
-        // carries `τ / (β_t[k] − b)²` at position `[k, k]` in the
-        // transformed Hessian.
-        //
-        // After `bundle_matrix_in_original_basis` rotates by `Qs · ... ·
-        //  Qsᵀ`, any such transformed diagonal increment becomes `Qs ·
-        //  diag(τ/Δ_t²) · Qsᵀ` in the original basis — which is a
-        // DIFFERENT matrix than the correct original-basis barrier
-        // `τ · diag(1/Δ_o²)` at the original simple-bound indices.  Even
-        // in the identity-preserving edge case, double-adding is wrong.
-        //
-        // Clean invariant: strip the rotated transformed-basis barrier
-        // first, then apply the ORIGINAL-basis barrier directly.  The
-        // transformed-basis barrier is reproducible: we can rebuild its
-        // `BarrierConfig` from `pirls_result.linear_constraints_
-        //  transformed` and its β from `pirls_result.beta_transformed`,
-        // rotate the resulting diagonal up into the original basis via
-        // `Qs · D · Qsᵀ`, and subtract it.  Then add the correct
-        // `τ · diag_o(1/Δ_o²)` using `self.linear_constraints` and
-        // `β_original`.
-        //
-        // This makes `log|H|`, its ρ-gradient (`trace_logdet_gradient(
-        //  dH/dρ)` in unified.rs), and the `barrier_cost` added at
-        // unified.rs:3106-3112 all derive from the same penalized
-        // Hessian surface `X'WX + S − H_φ + τ·diag_o(1/Δ_o²)`, which
-        // the `BarrierDerivativeProvider` at unified.rs:3133-3150
-        // differentiates in the original basis via
-        // `self.linear_constraints`-derived config.
-        let transformed_barrier_to_strip = pirls_result
-            .linear_constraints_transformed
-            .as_ref()
-            .and_then(Self::barrier_config_from_constraints);
-        if let Some(ref barrier_cfg_t) = transformed_barrier_to_strip {
-            let mut diag_trans = Array2::<f64>::zeros((beta.len(), beta.len()));
-            let beta_t = pirls_result.beta_transformed.as_ref();
-            match barrier_cfg_t.add_barrier_hessian_diagonal(&mut diag_trans, beta_t) {
-                Ok(()) => {
-                    let qs = &pirls_result.reparam_result.qs;
-                    // diag_orig_form = Qs · diag_trans · Qsᵀ — the rotated
-                    // form of whatever transformed barrier already sits in
-                    // bundle.h_total.
-                    let tmp = qs.dot(&diag_trans);
-                    let rotated = tmp.dot(&qs.t());
-                    h_total_original -= &rotated;
-                }
-                Err(e) => {
-                    log::debug!(
-                        "Transformed-basis barrier-diagonal reconstruction failed ({e}); \
-                         leaving bundle Hessian unchanged before adding original-basis barrier"
-                    );
-                }
-            }
-        }
-        if let Some(barrier_cfg) = self
-            .linear_constraints
-            .as_ref()
-            .and_then(Self::barrier_config_from_constraints)
-            && let Err(e) = barrier_cfg.add_barrier_hessian_diagonal(&mut h_total_original, &beta)
-        {
-            log::debug!(
-                "Original-basis barrier Hessian diagonal skipped: {e}; \
-                     cost/gradient/logdet consistency may regress on infeasible \
-                     candidates (slack ≤ 0).  BFGS line search must maintain \
-                     feasibility for the barrier-aware outer objective."
-            );
-        }
 
         // Match the transformed assembly's structural-rank Firth operator.
         // A strong penalty changes curvature, never coefficient identifiability.
@@ -2433,7 +2318,7 @@ impl<'a> RemlState<'a> {
         // Always evaluate cost + gradient: the EFS update uses the
         // universal-form `Δρ = log(1 − 2·g_full / q_eff)` for ρ and τ
         // coordinates, which folds Tierney–Kadane corrections, smoothing-
-        // parameter priors, Firth bias-reduction and monotonicity barriers
+        // parameter priors and Firth bias-reduction
         // into the multiplicative target through their gradient channel. Without the gradient
         // the EFS step targets the wrong stationarity equation whenever
         // any of those terms are active.

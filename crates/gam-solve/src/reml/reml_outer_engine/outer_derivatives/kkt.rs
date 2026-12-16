@@ -76,7 +76,7 @@ pub(crate) struct KktThetaCorrections {
 /// coordinate freezes (its θ does not move), so its row/column correction is
 /// zero.
 pub(crate) fn compute_kkt_residual_theta_corrections<F>(
-    mode_kernel: &ThetaModeResponseKernel<'_>,
+    mode_kernel: &dyn HessianFactorization,
     score_derivs: &[Array1<f64>],
     drift_apply: F,
     residual: &Array1<f64>,
@@ -114,18 +114,18 @@ where
         }
         .into());
     }
-    if residual.len() != mode_kernel.hop.dim() {
+    if residual.len() != mode_kernel.dim() {
         return Err(RemlError::DimensionMismatch {
             reason: format!(
                 "KKT residual dimension mismatch: residual={} Hessian dim={}",
                 residual.len(),
-                mode_kernel.hop.dim()
+                mode_kernel.dim()
             ),
         }
         .into());
     }
 
-    let q = mode_kernel.respond_one(residual);
+    let q = mode_kernel.solve(residual);
     let mut a_i_qs = Vec::with_capacity(m);
     let mut r_i_dot_q = Vec::with_capacity(m);
     let mut q_a_i_q = Vec::with_capacity(m);
@@ -134,7 +134,7 @@ where
         if active[idx] {
             r_i_dot_q.push(0.0);
             q_a_i_q.push(0.0);
-            a_i_qs.push(Array1::<f64>::zeros(mode_kernel.hop.dim()));
+            a_i_qs.push(Array1::<f64>::zeros(mode_kernel.dim()));
             continue;
         }
         let a_i_q = drift_apply(idx, &q);
@@ -166,14 +166,14 @@ where
         let mut q_derivs = Vec::with_capacity(m);
         for idx in 0..m {
             if active[idx] {
-                a_solutions.push(Array1::<f64>::zeros(mode_kernel.hop.dim()));
-                q_derivs.push(Array1::<f64>::zeros(mode_kernel.hop.dim()));
+                a_solutions.push(Array1::<f64>::zeros(mode_kernel.dim()));
+                q_derivs.push(Array1::<f64>::zeros(mode_kernel.dim()));
                 continue;
             }
-            a_solutions.push(mode_kernel.respond_one(&score_derivs[idx]));
+            a_solutions.push(mode_kernel.solve(&score_derivs[idx]));
             let mut rhs = score_derivs[idx].clone();
             rhs -= &a_i_qs[idx];
-            q_derivs.push(mode_kernel.respond_one(&rhs));
+            q_derivs.push(mode_kernel.solve(&rhs));
         }
 
         // C_ij + (exact-KKT profile term r_iᵀ K r_j that the dense/operator

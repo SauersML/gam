@@ -925,7 +925,6 @@ pub(crate) struct DerivativeContext {
     pub(crate) dispersion: super::reml_outer_engine::DispersionHandling,
     pub(crate) log_likelihood: f64,
     pub(crate) firth_op: Option<std::sync::Arc<super::FirthDenseOperator>>,
-    pub(crate) barrier_config: Option<super::reml_outer_engine::BarrierConfig>,
 }
 
 /// Project a `GlmLikelihoodSpec` onto a `LikelihoodSpec` for pattern matching

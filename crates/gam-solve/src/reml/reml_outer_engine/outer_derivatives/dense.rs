@@ -103,36 +103,16 @@ pub(crate) fn compute_outer_hessian(
         None => curvature_a_k_betas_storage.as_deref().expect("storage set"),
     };
 
-    // The ONE mode-response kernel selection for this Hessian evaluation
-    // (#931 pass 2): built at most once — lazily, so the production caller
-    // (which supplies every mode response through the workspace) pays
-    // nothing — and shared by the ρ- and ext-coordinate fallbacks below,
-    // which pre-port each rebuilt the constrained Schur factorization and
-    // re-stated the selection rule independently. See
-    // `ThetaModeResponseKernel` for the selection math (lifted `K_T` under
-    // active inequality constraints, full `H⁻¹` otherwise — the gradient
-    // site in `reml_laml_evaluate` makes the same call, so the Hessian-path
-    // mode responses cannot desync from the gradient's).
-    let mode_kernel_cell: std::cell::OnceCell<ThetaModeResponseKernel<'_>> =
-        std::cell::OnceCell::new();
-    let mode_kernel = || {
-        mode_kernel_cell.get_or_init(|| {
-            ThetaModeResponseKernel::select(
-                solution.penalty_subspace_trace.as_deref(),
-                solution.active_constraints.as_deref(),
-                solution.mode_response_operator(),
-            )
-        })
-    };
+    // The operator every mode response of this evaluation is solved on, the
+    // gradient's included.
+    let mode_kernel = solution.mode_response_operator();
 
     let v_ks_storage: Option<Vec<Array1<f64>>> = match workspace.and_then(|ws| ws.rho_v_ks) {
         Some(_) => None,
         None => {
             // IFT mode responses `v = K · a_k` via the shared kernel; the
-            // per-vector solve shape of the pre-port assembly is preserved
-            // (`respond_one`), and box-masked coordinates short-circuit to
+            // box-masked coordinates short-circuit to
             // exact zeros without a solve, exactly as before.
-            let kernel = mode_kernel();
             Some(
                 curvature_a_k_betas
                     .iter()
@@ -141,7 +121,7 @@ pub(crate) fn compute_outer_hessian(
                         if upper_active_rho[idx] {
                             Array1::<f64>::zeros(hop.dim())
                         } else {
-                            kernel.respond_one(a_k_beta)
+                            mode_kernel.solve(a_k_beta)
                         }
                     })
                     .collect(),
@@ -277,7 +257,7 @@ pub(crate) fn compute_outer_hessian(
     };
     let adjoint_z_c = if incl_logdet_h {
         match (glm_ingredients.as_ref(), leverage.as_ref()) {
-            (Some(ing), Some(h_g)) => Some(compute_adjoint_z_c(ing, mode_kernel(), h_g)?),
+            (Some(ing), Some(h_g)) => Some(compute_adjoint_z_c(ing, mode_kernel, h_g)?),
             _ => None,
         }
     } else {
@@ -312,12 +292,11 @@ pub(crate) fn compute_outer_hessian(
             // fallback above and the gradient site — one selection per
             // evaluation, so the Hessian path structurally cannot take a
             // different solve than the gradient path in any regime.
-            let kernel = mode_kernel();
             Some(
                 solution
                     .ext_coords
                     .iter()
-                    .map(|coord| kernel.respond_one(&coord.g))
+                    .map(|coord| mode_kernel.solve(&coord.g))
                     .collect(),
             )
         }
@@ -335,7 +314,7 @@ pub(crate) fn compute_outer_hessian(
         // `Xᵀ diag(c ⊙ X v_i) X` crossproduct — an O(n·p²) n-row pass — and at a
         // fixed β̂ the ext mode response `v_i` here is bit-identical to the one
         // the gradient stage used (both come from the same shared
-        // `ThetaModeResponseKernel`), so re-deriving it would re-stream all n
+        // mode-response operator), so re-deriving it would re-stream all n
         // rows for a value already in hand. The standalone fallback (no
         // workspace) still pays the n-row build to form the sufficient
         // statistic the first time.
@@ -512,7 +491,6 @@ pub(crate) fn compute_outer_hessian(
         }
         Ok(rhs)
     };
-    let second_mode_kernel = mode_kernel();
 
     let batched_rho_pair_corrections: Option<Vec<f64>> = if let Some(kernel) = subspace
         && incl_logdet_h
@@ -530,8 +508,8 @@ pub(crate) fn compute_outer_hessian(
         // inverse even on the rank-deficient LAML path (subspace present). The
         // penalty-subspace projection acts only on the trace contraction of the
         // resulting drift correction below — never on the β̈ solve — matching the
-        // `ThetaModeResponseKernel` principle the first mode response follows.
-        let solved = second_mode_kernel.respond_stack(&rhs_matrix);
+        // inverse the first mode response uses.
+        let solved = mode_kernel.solve_multi(&rhs_matrix);
         let triples: Vec<(Array1<f64>, Array1<f64>, Array1<f64>)> = (0..rho_pair_count)
             .map(|pair_idx| {
                 let (kk, ll) = upper_triangle_pair_from_index(pair_idx, k);
@@ -608,7 +586,7 @@ pub(crate) fn compute_outer_hessian(
                         .column_mut(pair_idx)
                         .assign(&build_rho_pair_rhs(kk, ll)?);
                 }
-                let solved = second_mode_kernel.respond_stack(&rhs_matrix);
+                let solved = mode_kernel.solve_multi(&rhs_matrix);
                 let triples: Vec<(Array1<f64>, Array1<f64>, Array1<f64>)> = (0..rho_pair_count)
                     .map(|pair_idx| {
                         let (kk, ll) = upper_triangle_pair_from_index(pair_idx, k);
@@ -737,7 +715,7 @@ pub(crate) fn compute_outer_hessian(
                     let rhs = build_rho_pair_rhs(kk, ll)?;
                     compute_ift_correction_trace(
                         hop,
-                        second_mode_kernel,
+                        mode_kernel,
                         &rhs,
                         &v_ks[kk],
                         &v_ks[ll],
@@ -842,7 +820,7 @@ pub(crate) fn compute_outer_hessian(
 
                     let correction = compute_ift_correction_trace(
                         hop,
-                        second_mode_kernel,
+                        mode_kernel,
                         &rhs,
                         &v_ks[rho_idx],
                         &ext_v[ext_idx],
@@ -963,7 +941,7 @@ pub(crate) fn compute_outer_hessian(
 
                     let correction = compute_ift_correction_trace(
                         hop,
-                        second_mode_kernel,
+                        mode_kernel,
                         &rhs,
                         &ext_v[ii],
                         &ext_v[jj],

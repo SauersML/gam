@@ -12,7 +12,7 @@ use super::*;
 //   tr(G_ε C[u])    = uᵀ Xᵀ (c ⊙ h^G) = uᵀ v
 pub(crate) fn compute_adjoint_z_c(
     ing: &ScalarGlmIngredients<'_>,
-    mode_kernel: &ThetaModeResponseKernel<'_>,
+    mode_kernel: &dyn HessianFactorization,
     leverage: &Array1<f64>,
 ) -> Result<Array1<f64>, String> {
     let mut weighted = Array1::<f64>::zeros(ing.c_array.len());
@@ -26,7 +26,7 @@ pub(crate) fn compute_adjoint_z_c(
     // tr(K_logdet C[u]) = u^T v with u = K_mode rhs. Thus the adjoint
     // is K_mode v. The trace kernel enters through the leverage; the solve
     // follows the stationarity Jacobian and its active-constraint geometry.
-    Ok(mode_kernel.respond_one(&v))
+    Ok(mode_kernel.solve(&v))
 }
 
 /// Compute the fourth-derivative trace: tr(G_ε(H) Xᵀ diag(d ⊙ (Xvₖ)(Xvₗ)) X).
@@ -142,7 +142,7 @@ pub(crate) fn compute_fourth_derivative_trace_matrix(
 ///   u = H⁻¹(rhs),  correction = hessian_second_derivative_correction(v_i, v_j, u)
 pub(crate) fn compute_ift_correction_trace(
     hop: &dyn HessianFactorization,
-    mode_kernel: &ThetaModeResponseKernel<'_>,
+    mode_kernel: &dyn HessianFactorization,
     rhs: &Array1<f64>,
     v_i: &Array1<f64>,
     v_j: &Array1<f64>,
@@ -176,14 +176,12 @@ pub(crate) fn compute_ift_correction_trace(
         // The second mode response `u = β̈ = H⁻¹ · rhs` is an IFT stationarity
         // derivative living in the FULL β-space, so it is solved with the full
         // inner inverse `hop.solve` even on the rank-deficient LAML path — the
-        // same `ThetaModeResponseKernel` principle the FIRST mode response and
-        // `dense.rs` follow (`penalty_coordinate.rs` doc: the IFT solve is full
-        // H⁻¹ even when the logdet uses the projected trace). The
+        // same inverse the FIRST mode response and `dense.rs` use. The
         // penalty-subspace projection acts ONLY on the trace contraction below
         // (`trace_projected_logdet`/`trace_operator`), never on the β̈ solve;
         // routing β̈ through the projected pseudo-inverse drops the `null(S₊)`
         // curvature component the projector discards.
-        let u = mode_kernel.respond_one(rhs);
+        let u = mode_kernel.solve(rhs);
         if let Some(correction) =
             effective_deriv.hessian_second_derivative_correction_result(v_i, v_j, &u)?
         {

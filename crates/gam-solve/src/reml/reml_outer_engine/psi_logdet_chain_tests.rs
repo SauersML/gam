@@ -300,7 +300,6 @@ impl PsiModel {
             rho_ext_pair_fn: None,
             fixed_drift_deriv: None,
             contracted_psi_second_order: None,
-            barrier_config: None,
             kkt_residual: None,
             active_constraints: self.active_constraints(),
         }

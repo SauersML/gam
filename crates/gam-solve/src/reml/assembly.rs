@@ -8,7 +8,7 @@
 //! [`InnerAssembly::evaluate`] or [`InnerAssembly::build`].
 
 use super::reml_outer_engine::{
-    BarrierConfig, ConeNormalizerTerm, ContractedPsiSecondOrderFn, DenseSpectralOperator,
+    ConeNormalizerTerm, ContractedPsiSecondOrderFn, DenseSpectralOperator,
     DispersionHandling, EvalMode, FixedDriftDerivFn, HessianDerivativeProvider,
     HessianFactorization, HyperCoord, HyperCoordPairResult, InnerSolution, InnerSolutionBuilder,
     PenaltyCoordinate, PenaltyLogdetDerivs, PenaltySubspaceTrace, PseudoLogdetMode, RemlLamlError,
@@ -201,7 +201,6 @@ pub struct InnerAssembly<'dp> {
     /// `Φ(β̂)` its inner Newton optimized (gam#979).
     pub firth: Option<crate::estimate::reml::reml_outer_engine::ExactJeffreysTerm>,
     pub nullspace_dim: Option<f64>,
-    pub barrier_config: Option<BarrierConfig>,
     pub kkt_residual: Option<ProjectedKktResidual>,
     /// Active linear-inequality constraint rows at the converged inner
     /// iterate. When `Some`, the unified evaluator builds the
@@ -378,7 +377,6 @@ impl<'dp> InnerAssembly<'dp> {
         if let Some(nd) = self.nullspace_dim {
             builder = builder.nullspace_dim_override(nd);
         }
-        builder = builder.barrier_config(self.barrier_config);
         builder = builder.kkt_residual(self.kkt_residual);
         builder = builder.active_constraints(self.active_constraints);
         builder = builder.cone_normalizer(cone_term);

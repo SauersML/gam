@@ -255,7 +255,6 @@ pub(crate) struct UnifiedHessianOperator {
     pub(crate) hop: Arc<dyn HessianFactorization>,
     /// The stationarity Jacobian, distinct from the logdet matrix in `hop`.
     pub(crate) mode_response_op: Arc<dyn HessianFactorization>,
-    pub(crate) active_constraints: Option<Arc<ActiveLinearConstraintBlock>>,
     pub(crate) mode_rhs_correction: Option<ModeResponseRhsCorrectionFn>,
     pub(crate) coords: Vec<OuterHessianCoord>,
     pub(crate) pair_a: Array2<f64>,
@@ -313,7 +312,7 @@ impl UnifiedHessianOperator {
     /// θ-HVP needs as `β̇ = −H⁻¹ ∂g/∂θ·v`.
     ///
     /// SIGN CONVENTION: every coordinate stores `coord.v = +K · rhs` (the
-    /// positive-convention mode-response solve; see `respond_stack`), and the
+    /// positive-convention mode-response solve), and the
     /// true first mode derivative is `β_j = −v_j` for BOTH ρ and ψ/ext
     /// coordinates — the dense materialization (`dense.rs`) uses
     /// `β = v.mapv(|x| −x)` uniformly with no `is_ext` branch. So the directional
@@ -480,10 +479,7 @@ impl UnifiedHessianOperator {
     /// response (an IFT stationarity derivative living in the full β-space), so
     /// the IFT identity demands the stationarity inverse, restricted by active
     /// constraints when present. The penalty-subspace
-    /// projection acts only on the TRACE contraction (`trace_operator` below) —
-    /// the same `ThetaModeResponseKernel` principle that the FIRST mode response
-    /// and `dense.rs` follow (see `penalty_coordinate.rs` `respond_one`,
-    /// `objective.rs` IFT-solve note).
+    /// projection acts only on the TRACE contraction (`trace_operator` below).
     pub(crate) fn callback_correction_trace(
         &self,
         rhs: &Array1<f64>,
@@ -496,20 +492,20 @@ impl UnifiedHessianOperator {
             }
             .into());
         };
-        let u = ThetaModeResponseKernel::select(
-            self.subspace.as_deref(),
-            self.active_constraints.as_deref(),
-            self.mode_response_op.as_ref(),
-        ).respond_one(rhs);
-        let Some(term1) = first(&u)? else {
+        let u = self.mode_response_op.solve(rhs);
+        // `None` is a zero drift of its own term only.
+        let operators: Vec<Arc<dyn HyperOperator>> =
+            [first(&u)?, second(mode_response_alpha, second_v)?]
+                .into_iter()
+                .flatten()
+                .map(DriftDerivResult::into_operator)
+                .collect();
+        if operators.is_empty() {
             return Ok(0.0);
-        };
-        let Some(term2) = second(mode_response_alpha, second_v)? else {
-            return Ok(0.0);
-        };
+        }
         let combined = CompositeHyperOperator {
             dense: None,
-            operators: vec![term1.into_operator(), term2.into_operator()],
+            operators,
             dim_hint: self.hop.dim(),
         };
         if let Some(subspace) = self.subspace.as_deref() {
@@ -810,18 +806,9 @@ pub(crate) fn build_outer_hessian_operator(
     let rho_penalty_a_k_betas: Vec<Array1<f64>> = penalty_quad_atom.block_penalty_scores().to_vec();
     let rho_curvature_a_k_betas: Vec<Array1<f64>> =
         curvature_penalty_quad_atom.block_penalty_scores().to_vec();
-    // Mode responses are fixed-β stationarity derivatives. The main
-    // evaluator passes precomputed responses so gradient and Hessian share
-    // the same solve kernel; when none are provided this standalone path
-    // routes through the SAME `ThetaModeResponseKernel::select` decision as
-    // the gradient site and the dense Hessian (#931 pass 2) — pre-port it
-    // hand-copied the selection rule and a comment warned it to "mirror the
-    // dense evaluator's selection exactly, otherwise the operator-form
-    // Hessian and dense materialization disagree on every entry whose row
-    // or column lives outside `range(U_S)`" (the
-    // `projected_operator_hessian_matches_dense_subspace_trace` regression).
-    // That mirroring obligation is now structural: one constructor, no copy
-    // to drift.
+    // Mode responses are fixed-β stationarity derivatives. The main evaluator
+    // passes the gradient's own; without them they are solved here on the same
+    // operator.
     let subspace = solution.penalty_subspace_trace.as_deref();
     let coord_vs_storage;
     let coord_vs: &[Array1<f64>] = if let Some(precomputed) = precomputed_coord_vs {
@@ -840,11 +827,6 @@ pub(crate) fn build_outer_hessian_operator(
         let owned = if total == 0 {
             Vec::new()
         } else {
-            let mode_kernel = ThetaModeResponseKernel::select(
-                subspace,
-                solution.active_constraints.as_deref(),
-                solution.mode_response_operator(),
-            );
             let mut rhs_stack = Array2::<f64>::zeros((hop.dim(), total));
             for idx in 0..k {
                 rhs_stack
@@ -854,7 +836,7 @@ pub(crate) fn build_outer_hessian_operator(
             for (ext_idx, coord) in solution.ext_coords.iter().enumerate() {
                 rhs_stack.column_mut(k + ext_idx).assign(&coord.g);
             }
-            let solved_stack = mode_kernel.respond_stack(&rhs_stack);
+            let solved_stack = solution.mode_response_operator().solve_multi(&rhs_stack);
             (0..total)
                 .map(|idx| solved_stack.column(idx).to_owned())
                 .collect::<Vec<_>>()
@@ -1427,11 +1409,7 @@ pub(crate) fn build_outer_hessian_operator(
                     d_array: d_array.as_ref(),
                     x,
                 },
-                &ThetaModeResponseKernel::select(
-                    solution.penalty_subspace_trace.as_deref(),
-                    solution.active_constraints.as_deref(),
-                    solution.mode_response_operator(),
-                ),
+                solution.mode_response_operator(),
                 h_g,
             )?),
             _ => None,
@@ -1481,7 +1459,6 @@ pub(crate) fn build_outer_hessian_operator(
     Ok(UnifiedHessianOperator {
         mode_rhs_correction: effective_deriv.mode_response_rhs_correction(),
         mode_response_op: solution.mode_response_op.clone().unwrap_or_else(|| Arc::clone(&hop)),
-        active_constraints: solution.active_constraints.clone(),
         hop,
         coords,
         pair_a,
