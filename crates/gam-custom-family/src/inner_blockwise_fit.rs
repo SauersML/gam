@@ -2490,6 +2490,10 @@ fn linearized_residual_contraction(
 /// Hessian `H + S + H_Φ + completion`, and tests its inertia in the penalized
 /// joint-diagonal trust metric. Solver stabilization, reflected curvature, trace-only ridge,
 /// and component-wise PSD projections are deliberately excluded.
+///
+/// `retained_workspace` is the workspace the caller already built at `states`,
+/// if any. A workspace is a function of the coefficient state, so reusing it
+/// reads the same Hessian without a second pass over the rows.
 pub(crate) fn exact_joint_mode_curvature_certificate<
     F: CustomFamily + Clone + Send + Sync + 'static,
 >(
@@ -2503,9 +2507,12 @@ pub(crate) fn exact_joint_mode_curvature_certificate<
     total_p: usize,
     active_constraints: Option<&ActiveLinearConstraintBlock>,
     forced_face_positions: &[usize],
+    retained_workspace: Option<&Arc<dyn ExactNewtonJointHessianWorkspace>>,
 ) -> Result<ExactJointModeCurvatureCertificate, CustomFamilyError> {
-    let workspace =
-        family.exact_newton_joint_hessian_workspace_with_options(states, specs, options)?;
+    let workspace = match retained_workspace {
+        Some(workspace) => Some(Arc::clone(workspace)),
+        None => family.exact_newton_joint_hessian_workspace_with_options(states, specs, options)?,
+    };
     let source = match workspace.as_ref() {
         Some(workspace) => exact_newton_joint_hessian_source_from_workspace(
             workspace,
@@ -2949,6 +2956,7 @@ fn resolve_constrained_converged_mode<F: CustomFamily + Clone + Send + Sync + 's
     objective_resolution: f64,
     tentative_residual: f64,
     tentative_residual_target: f64,
+    retained_workspace: Option<&Arc<dyn ExactNewtonJointHessianWorkspace>>,
     jeffreys_completion_calls: &mut usize,
 ) -> Result<ConstrainedModeResolution, CustomFamilyError> {
     // Certify on the tangent of every NUMERICALLY-TIGHT constraint, not only the
@@ -2988,6 +2996,7 @@ fn resolve_constrained_converged_mode<F: CustomFamily + Clone + Send + Sync + 's
         objective_resolution,
         tentative_residual,
         tentative_residual_target,
+        retained_workspace,
         jeffreys_completion_calls,
         0,
     )
@@ -3016,6 +3025,7 @@ fn resolve_constrained_converged_mode_on_face<F: CustomFamily + Clone + Send + S
     objective_resolution: f64,
     tentative_residual: f64,
     tentative_residual_target: f64,
+    retained_workspace: Option<&Arc<dyn ExactNewtonJointHessianWorkspace>>,
     jeffreys_completion_calls: &mut usize,
     face_exchanges: usize,
 ) -> Result<ConstrainedModeResolution, CustomFamilyError> {
@@ -3050,6 +3060,7 @@ fn resolve_constrained_converged_mode_on_face<F: CustomFamily + Clone + Send + S
         total_p,
         mode_active_block.as_ref(),
         &forced_positions,
+        retained_workspace,
     )?;
     // The face the certificate NULLED, in joint row ids. Every consumer below reads this rather
     // than the tight set: a tight row with a zero multiplier is not on the certified face, so the
@@ -3343,6 +3354,7 @@ fn resolve_constrained_converged_mode_on_face<F: CustomFamily + Clone + Send + S
             objective_resolution,
             tentative_residual,
             tentative_residual_target,
+            certificate.workspace.as_ref(),
             jeffreys_completion_calls,
             face_exchanges + 1,
         );
@@ -4116,6 +4128,7 @@ fn inner_blockwise_fit_for_product<F: CustomFamily + Clone + Send + Sync + 'stat
                     // This site certifies a cached mode rather than resolving a saddle, so no
                     // escape has forced a row onto the face (gam#2695).
                     &[],
+                    None,
                 ) {
                     Ok(certificate) => {
                         cached_mode_acceptable = !certificate.has_resolvable_negative_curvature();
@@ -5195,6 +5208,7 @@ fn assemble_inner_blockwise_result<F: CustomFamily + Clone + Send + Sync + 'stat
             // The blockwise exit certifies once and refuses; it runs no escape, so it forces no
             // row onto the face (gam#2695).
             &[],
+            None,
         )?;
         let has_negative_curvature = certificate.has_resolvable_negative_curvature();
         let minimum_whitened_eigenvalue = certificate.minimum_whitened_eigenvalue;

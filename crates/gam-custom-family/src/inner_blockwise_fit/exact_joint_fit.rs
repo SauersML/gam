@@ -1508,6 +1508,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                 ),
                 tentative_residual,
                 tentative_residual_target,
+                cached_joint_workspace.as_ref(),
                 &mut jeffreys_completion_calls,
             )? {
                 ConstrainedModeResolution::Certified { workspace } => {
@@ -5105,6 +5106,8 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                 // mark below is declined only at a non-finite target, and the
                 // attempt then reads `joint_math` again (#2977).
                 last_joint_math = Some(joint_math.clone());
+                // β is back at the head state, so its workspace is current again.
+                cached_joint_workspace = hessian_workspace_for_cycle.clone();
                 // A trust-floor accept is a common saddle signature
                 // (negative curvature keeps every step rejected), so it
                 // routes through the same M_true certificate as every other
@@ -6773,7 +6776,9 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                     )
                     .ok()
                     .map(|mut h_pen| {
-                        add_joint_penalty_to_matrix(&mut h_pen, &ranges, &s_lambdas, 0.0, None);
+                        add_joint_penalty_to_matrix(
+                            &mut h_pen, &ranges, &s_lambdas, 0.0, joint_bundle,
+                        );
                         symmetrize_dense_in_place(&mut h_pen);
                         symmetric_penalized_hessian_nullity(&h_pen)
                     })

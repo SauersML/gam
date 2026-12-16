@@ -7101,6 +7101,7 @@ pub(crate) fn fresh_exact_mode_curvature_certificate_detects_returned_strict_sad
         2,
         None,
         &[],
+        None,
     )
     .expect("positive-curvature start should be certifiable");
     assert!(start_certificate.workspace.is_some());
@@ -7127,6 +7128,7 @@ pub(crate) fn fresh_exact_mode_curvature_certificate_detects_returned_strict_sad
         2,
         None,
         &[],
+        None,
     )
     .expect("returned strict saddle should produce an honest certificate");
     assert!(returned_certificate.workspace.is_some());
@@ -7183,6 +7185,7 @@ pub(crate) fn a_zero_multiplier_tight_row_does_not_hide_a_returned_saddle_2695()
         2,
         Some(&tight_face),
         &[0],
+        None,
     )
     .expect("the tight-face certificate is formed");
     assert!(
@@ -7202,6 +7205,7 @@ pub(crate) fn a_zero_multiplier_tight_row_does_not_hide_a_returned_saddle_2695()
         2,
         Some(&tight_face),
         &[],
+        None,
     )
     .expect("the positive-multiplier certificate is formed");
     assert_eq!(
@@ -7265,6 +7269,7 @@ pub(crate) fn a_positive_multiplier_tight_row_stays_on_the_certified_face_2695()
         2,
         Some(&tight_face),
         &[],
+        None,
     )
     .expect("the positive-multiplier certificate is formed");
     assert_eq!(
@@ -7303,6 +7308,104 @@ pub(crate) fn joint_newton_rejects_one_step_stationary_strict_saddle_at_returned
             .to_string()
             .contains("fresh exact returned-mode curvature"),
         "unexpected returned-mode rejection: {error}",
+    );
+}
+
+/// A constrained solve that takes one Newton step visits two coefficient
+/// vectors, so it builds two workspaces. The mode certificate reads the
+/// returned mode's Hessian from the workspace the accepted step already built.
+#[test]
+pub(crate) fn constrained_mode_certificate_reuses_the_returned_modes_workspace() {
+    #[derive(Clone)]
+    struct BoundedQuadratic {
+        workspace_builds: Arc<AtomicUsize>,
+    }
+
+    const TARGET: [f64; 2] = [0.5, -0.25];
+
+    impl CustomFamily for BoundedQuadratic {
+        fn evaluate(
+            &self,
+            block_states: &[ParameterBlockState],
+        ) -> Result<FamilyEvaluation, String> {
+            let score = Array1::from(TARGET.to_vec()) - &block_states[0].beta;
+            Ok(FamilyEvaluation {
+                log_likelihood: -0.5 * score.dot(&score),
+                blockworking_sets: vec![BlockWorkingSet::ExactNewton {
+                    gradient: score,
+                    hessian: SymmetricMatrix::Dense(Array2::eye(2)),
+                }],
+            })
+        }
+
+        fn exact_newton_joint_hessian_workspace(
+            &self,
+            states: &[ParameterBlockState],
+            specs: &[ParameterBlockSpec],
+        ) -> Result<Option<Arc<dyn ExactNewtonJointHessianWorkspace>>, String> {
+            assert_joint_dim(states, 2, "bounded-quadratic workspace construction");
+            assert_specs_consistent(specs, "bounded-quadratic workspace construction");
+            self.workspace_builds.fetch_add(1, Ordering::Relaxed);
+            Ok(Some(Arc::new(ReturnedModeSaddleWorkspace {
+                hessian: Array2::eye(2),
+            })))
+        }
+
+        fn inner_coefficient_hessian_hvp_available(&self, specs: &[ParameterBlockSpec]) -> bool {
+            assert_specs_consistent(specs, "bounded-quadratic coefficient HVP availability");
+            true
+        }
+
+        fn block_linear_constraints(
+            &self,
+            block_states: &[ParameterBlockState],
+            block_idx: usize,
+            block_spec: &ParameterBlockSpec,
+        ) -> Result<Option<ConstraintSet>, String> {
+            let a = array![[1.0, 0.0]];
+            let b = array![-10.0];
+            assert_block_face(block_states, block_idx, block_spec, &a, &b);
+            Ok(Some(ConstraintSet::Dense(LinearInequalityConstraints {
+                a,
+                b,
+            })))
+        }
+    }
+
+    let family = BoundedQuadratic {
+        workspace_builds: Arc::new(AtomicUsize::new(0)),
+    };
+    let spec = ParameterBlockSpec {
+        name: "bounded".to_string(),
+        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Array2::eye(2))),
+        offset: Array1::zeros(2),
+        penalties: Vec::new(),
+        nullspace_dims: Vec::new(),
+        initial_log_lambdas: Array1::zeros(0),
+        initial_beta: Some(Array1::zeros(2)),
+        gauge_priority: 100,
+        jacobian_callback: None,
+        stacked_design: None,
+        stacked_offset: None,
+    };
+    let mode = inner_blockwise_coefficient_mode(
+        &family,
+        &[spec],
+        &[Array1::zeros(0)],
+        &BlockwiseFitOptions::default(),
+        None,
+    )
+    .expect("a bounded quadratic has a coefficient mode");
+    assert!(mode.converged);
+    assert_eq!(mode.cycles, 1, "a quadratic is solved by its first Newton step");
+    for (beta, target) in mode.block_states[0].beta.iter().zip(TARGET) {
+        // The constrained QP carries a 1e-10 diagonal ridge.
+        assert!((beta - target).abs() <= 1.0e-9, "beta={beta} target={target}");
+    }
+    assert_eq!(
+        family.workspace_builds.load(Ordering::Relaxed),
+        2,
+        "one workspace per visited coefficient vector: the start and the returned mode",
     );
 }
 
@@ -7346,6 +7449,7 @@ pub(crate) fn joint_newton_recovers_from_returned_strict_saddle_with_remaining_c
         2,
         None,
         &[],
+        None,
     )
     .expect("recovered local minimum should have certifiable exact curvature");
     assert!(!certificate.has_resolvable_negative_curvature());
