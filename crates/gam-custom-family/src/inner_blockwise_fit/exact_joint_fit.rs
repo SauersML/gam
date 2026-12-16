@@ -567,6 +567,41 @@ mod descending_ray_reading_4592_tests {
     fn an_ascending_step_reads_no_ray_4592() {
         assert!(matches!(read(0.0, -0.1, 1.0e-2), DescendingRayReading::NoRay));
     }
+
+    /// Newton on `n·h + ½S·exp(−2h)`, the log scale of `n` residuals, from far
+    /// below the scale: the gradient falls by `e²` per cycle for longer than a
+    /// window before the root is near. That is progress, a flat gradient is not.
+    #[test]
+    fn a_falling_gradient_is_progress_while_its_target_falls_with_it() {
+        let (n, inner_tol, budget) = (200.0_f64, 1.0e-6, 64);
+        let square_sum = n * 1.0e10;
+        let mut h = 0.0_f64;
+        let mut readings = Vec::new();
+        for cycle in 0..budget {
+            let tail = square_sum * (-2.0 * h).exp();
+            let (gradient, curvature) = (n - tail, 2.0 * tail);
+            let reading = [gradient.abs(), gradient * gradient / curvature, 0.0];
+            let targets = [
+                inner_tol * (1.0 + gradient.abs()),
+                f64::EPSILON * (n * h + 0.5 * tail),
+                0.0,
+            ];
+            if certificate_distance(&reading, &targets) <= 1.0 {
+                assert!(cycle > RATE_WINDOW, "the solve must outlast one window");
+                return;
+            }
+            readings.push(reading);
+            if let Some(start) = cycle.checked_sub(RATE_WINDOW) {
+                assert!(
+                    !contracts_too_slowly(&readings[start], &reading, &targets, budget - cycle),
+                    "stopped at cycle {cycle}"
+                );
+                assert!(contracts_too_slowly(&reading, &reading, &targets, budget - cycle));
+            }
+            h -= gradient / curvature;
+        }
+        panic!("Newton did not converge");
+    }
 }
 
 /// Accepted steps over which the contraction toward a certified mode is measured.
@@ -619,6 +654,32 @@ fn excess(value: f64, bound: f64) -> f64 {
     } else {
         value / bound
     }
+}
+
+/// How far `[residual, decrement, weakly identified decrement]` is above the targets
+/// that certify a mode, at least one. A decrement is quadratic in the residual.
+fn certificate_distance(reading: &[f64; 3], targets: &[f64; 3]) -> f64 {
+    let decrements = excess(reading[1], targets[1]).max(excess(reading[2], targets[2]));
+    excess(reading[0], targets[0]).max(decrements.sqrt())
+}
+
+/// Whether a solve that read `oldest` one window ago cannot meet `targets` in the
+/// cycles left. The targets scale with the gradient and the objective, so both ends
+/// are measured against the current ones: against its own, an iterate whose gradient
+/// falls by a constant factor per cycle would show no progress.
+fn contracts_too_slowly(
+    oldest: &[f64; 3],
+    reading: &[f64; 3],
+    targets: &[f64; 3],
+    remaining_cycles: usize,
+) -> bool {
+    gam_solve::loop_guard::slow_geometric_rate_exceeds_projection_cap(
+        certificate_distance(reading, targets),
+        certificate_distance(oldest, targets),
+        RATE_WINDOW,
+        1.0,
+        remaining_cycles,
+    )
 }
 
 fn jeffreys_at<F: CustomFamily + Clone + Send + Sync + 'static>(
@@ -874,7 +935,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
     let mut best_residual_cycle = 0usize;
     let mut step_inf = f64::INFINITY;
     let mut last_step: Option<AcceptedStep> = None;
-    let mut window = std::collections::VecDeque::<(f64, f64)>::with_capacity(RATE_WINDOW + 1);
+    let mut window = std::collections::VecDeque::<([f64; 3], f64)>::with_capacity(RATE_WINDOW + 1);
     let mut terminal: Option<gam_problem::InnerConvergenceTerminalState> = None;
     let mut reason = Reason::CycleBudget;
     let mut saddle = false;
@@ -1100,7 +1161,8 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         };
 
         // ---- the certificate
-        let mut distance = excess(residual, residual_tol);
+        let mut reading = [residual, 0.0, 0.0];
+        let mut targets = [residual_tol, 0.0, 0.0];
         let mut nullity = 0;
         saddle = false;
         if let StepModel::Dense(model) = &model {
@@ -1126,11 +1188,12 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                 .iter()
                 .filter(|curvature| curvature.abs() <= spectrum.null_cutoff)
                 .count();
-            // Decrements are quadratic in the residual.
-            let decrement_distance = excess(decrement, bands.identified)
-                .max(excess(weak_decrement, bands.weakly_identified))
-                .sqrt();
-            if decrement_distance <= 1.0 && distance > 1.0 {
+            reading = [residual, decrement, weak_decrement];
+            targets = [residual_tol, bands.identified, bands.weakly_identified];
+            if residual > residual_tol
+                && decrement <= bands.identified
+                && weak_decrement <= bands.weakly_identified
+            {
                 let shrunk = returned_mode_band_shrunk_residual(
                     workspace.as_ref(),
                     &kkt_gradient,
@@ -1145,9 +1208,9 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                         .as_ref()
                         .map(|jeffreys| &jeffreys.term.score_rounding_band),
                 )?;
-                distance = distance.min(shrunk.map_or(distance, |r| excess(r, residual_tol)));
+                reading[0] = shrunk.map_or(residual, |shrunk| residual.min(shrunk));
             }
-            distance = distance.max(decrement_distance);
+            let distance = certificate_distance(&reading, &targets);
             saddle = spectrum.has_resolvable_negative_curvature()
                 && spectrum.negative_curvature_escape_is_resolvable(
                     trust_radius,
@@ -1179,21 +1242,15 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         if window.len() > RATE_WINDOW {
             window.pop_front();
         }
-        window.push_back((distance, objective));
+        window.push_back((reading, objective));
         if window.len() > RATE_WINDOW
-            && let Some(&(oldest_distance, oldest_objective)) = window.front()
+            && let Some((oldest, oldest_objective)) = window.front()
             && let Some(step) = last_step.as_ref()
         {
             let remaining_cycles = inner_max_cycles - cycle;
             let falling = oldest_objective - objective > resolution.measured();
             if !(falling && !convex)
-                && gam_solve::loop_guard::slow_geometric_rate_exceeds_projection_cap(
-                    distance,
-                    oldest_distance,
-                    RATE_WINDOW,
-                    1.0,
-                    remaining_cycles,
-                )
+                && contracts_too_slowly(oldest, &reading, &targets, remaining_cycles)
             {
                 let ray = descending_ray_reading(
                     &step.from,
@@ -1207,7 +1264,9 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                     step.decrease,
                     inner_tol * (1.0 + objective.abs()),
                 );
-                let rate = (distance / oldest_distance).powf(1.0 / RATE_WINDOW as f64);
+                let distance = certificate_distance(&reading, &targets);
+                let rate = (distance / certificate_distance(oldest, &targets))
+                    .powf(1.0 / RATE_WINDOW as f64);
                 reason = stalled_reason(ray, rate, distance, nullity, cycle, residual, residual_tol);
                 break;
             }

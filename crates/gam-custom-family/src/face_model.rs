@@ -424,6 +424,22 @@ mod tests {
         assert!(model.reduction(&short) > 0.0);
     }
 
+    /// #2714: a weak but resolved mode keeps its own curvature when the step also
+    /// has to stop on a wall.
+    #[test]
+    fn meeting_a_wall_does_not_stiffen_a_weak_mode_2714() {
+        let set = walls(array![[-1.0, 0.0]], array![-0.5]);
+        let (_, step) = solve(
+            &array![[2.0, 0.0], [0.0, 1e-6]],
+            &array![4.0, 1e-6],
+            &Array1::ones(2),
+            &Array1::zeros(2),
+            &set,
+            100.0,
+        );
+        assert_close(&step, &[0.5, 1.0], 1e-6);
+    }
+
     /// Three independent walls are met in one step while a fourth stays pinned.
     #[test]
     fn independent_new_walls_are_met_in_one_step() {

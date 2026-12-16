@@ -62,38 +62,6 @@ pub(crate) struct ExactJointModeCurvatureCertificate {
     pub(crate) workspace: Option<Arc<dyn ExactNewtonJointHessianWorkspace>>,
     pub(crate) minimum_whitened_eigenvalue: f64,
     pub(crate) numerical_floor: f64,
-    /// Whether this certificate actually assembled the active Jeffreys
-    /// second-order completion. This is causal accounting, not a proxy based
-    /// only on the family's capability flag.
-    pub(crate) jeffreys_completion_assembled: bool,
-    /// Coefficient-space direction of the minimum-curvature mode, expressed in
-    /// the FULL joint layout (mapped through the active-face tangent when the
-    /// mode was certified on a reduced face). Populated only when the mode has
-    /// resolvable negative curvature — the direction a saddle-escape steps
-    /// along. `None` otherwise (PSD mode, fully pinned face, or no free
-    /// direction). Its exact curvature is `minimum_whitened_eigenvalue`: for the
-    /// whitened unit eigenvector `v` with eigenvalue `γ_min`, the raw
-    /// coefficient direction `δ = D^{-1/2} v` satisfies `δᵀ H_pen δ = γ_min`, so
-    /// a step `s·δ` lowers the quadratic model by `½ s² |γ_min|`.
-    pub(crate) negative_curvature_direction: Option<Array1<f64>>,
-    /// Newton decrement `½ Σ c_k²/|γ_k|` of the returned mode's stationarity
-    /// system `∇ℓ − Sβ + ∇Φ` over the certified face's identified modes, and its
-    /// weakly-identified counterpart (#2695). `NaN` when the family serves no
-    /// joint gradient at this point. The curvature verdict says whether the point
-    /// can be a mode; the decrements say how much the local model still promises.
-    pub(crate) newton_decrement: f64,
-    pub(crate) weakly_identified_decrement: f64,
-    /// The rounding band of each decrement, from the rounding of the
-    /// stationarity system it was formed from (#2977). The settlement raises it
-    /// to the objective's measured resolution.
-    pub(crate) decrement_bands: DecrementResolution,
-    /// Which of the supplied tight rows this certificate actually nulled, as POSITIONS into the
-    /// rows it was given (gam#2695). The face is the tight rows carrying a positive KKT
-    /// multiplier, plus any the caller forced on; a tight row with a zero multiplier bounds the
-    /// mode to a half-space and is left in the tangent, so the saddle-escape must truncate its
-    /// chord against that row rather than treat it as already satisfied. `None` on an
-    /// unconstrained certificate.
-    pub(crate) certified_face_positions: Option<Vec<usize>>,
 }
 
 impl ExactJointModeCurvatureCertificate {
@@ -280,10 +248,6 @@ fn assemble_true_joint_objective_hessian(
 /// Hessian `H + S + H_Φ + completion`, and tests its inertia in the penalized
 /// joint-diagonal trust metric. Solver stabilization, reflected curvature, trace-only ridge,
 /// and component-wise PSD projections are deliberately excluded.
-///
-/// `retained_workspace` is the workspace the caller already built at `states`,
-/// if any. A workspace is a function of the coefficient state, so reusing it
-/// reads the same Hessian without a second pass over the rows.
 pub(crate) fn exact_joint_mode_curvature_certificate<
     F: CustomFamily + Clone + Send + Sync + 'static,
 >(
@@ -296,13 +260,9 @@ pub(crate) fn exact_joint_mode_curvature_certificate<
     joint_bundle: Option<&gam_problem::JointPenaltyBundle>,
     total_p: usize,
     active_constraints: Option<&ActiveLinearConstraintBlock>,
-    forced_face_positions: &[usize],
-    retained_workspace: Option<&Arc<dyn ExactNewtonJointHessianWorkspace>>,
 ) -> Result<ExactJointModeCurvatureCertificate, CustomFamilyError> {
-    let workspace = match retained_workspace {
-        Some(workspace) => Some(Arc::clone(workspace)),
-        None => family.exact_newton_joint_hessian_workspace_with_options(states, specs, options)?,
-    };
+    let workspace =
+        family.exact_newton_joint_hessian_workspace_with_options(states, specs, options)?;
     let source = match workspace.as_ref() {
         Some(workspace) => exact_newton_joint_hessian_source_from_workspace(
             workspace,
@@ -336,8 +296,7 @@ pub(crate) fn exact_joint_mode_curvature_certificate<
         0.0,
         joint_bundle,
     );
-    // The score `∇Φ` and its rounding band from the same spectrum (#3345).
-    let mut jeffreys_score: Option<(Array1<f64>, Array1<f64>)> = None;
+    let mut jeffreys_score: Option<Array1<f64>> = None;
     let jeffreys_curvature = if family.joint_jeffreys_term_required() {
         let z_joint = build_joint_jeffreys_subspace(family, specs, ranges)?.ok_or_else(|| {
             "fresh exact joint-mode curvature certificate: Jeffreys family has no coefficient subspace"
@@ -355,7 +314,7 @@ pub(crate) fn exact_joint_mode_curvature_certificate<
                     total_p,
                     "fresh exact joint-mode curvature certificate",
                 )?;
-                jeffreys_score = Some((term.gradient, term.score_rounding_band));
+                jeffreys_score = Some(term.gradient);
                 Some((term.curvature, completion))
             }
             None => None,
@@ -363,24 +322,22 @@ pub(crate) fn exact_joint_mode_curvature_certificate<
     } else {
         None
     };
-    let jeffreys_completion_assembled = jeffreys_curvature.is_some();
-    // The stationarity system this returned β was solved for, `∇ℓ − Sβ + ∇Φ`,
-    // read at the returned β itself. Its whitened coefficients on the certified
-    // face give the Newton decrement the local model still promises there.
-    // The score the stationarity system folds, and whose band its decrements carry.
-    let folded_jeffreys_score = jeffreys_score
-        .as_ref()
-        .filter(|(score, _)| score.len() == total_p);
-    let stationarity_rhs = match crate::joint_newton::load_joint_gradient_evaluation(
-        family,
-        specs,
-        options,
-        states,
-        false,
-        workspace.clone(),
-    )?
-    .1
-    {
+    // Only the multipliers of the tight rows read the gradient.
+    let likelihood_gradient = match active_constraints {
+        Some(_) => {
+            crate::joint_newton::load_joint_gradient_evaluation(
+                family,
+                specs,
+                options,
+                states,
+                false,
+                workspace.clone(),
+            )?
+            .1
+        }
+        None => None,
+    };
+    let stationarity_rhs = match likelihood_gradient {
         Some(likelihood_gradient) if likelihood_gradient.len() == total_p => {
             let beta = flatten_state_betas(states, specs);
             let mut rhs = &likelihood_gradient
@@ -391,13 +348,10 @@ pub(crate) fn exact_joint_mode_curvature_certificate<
                     0.0,
                     joint_bundle,
                 );
-            if let Some(score) = folded_jeffreys_score.map(|(score, _)| score) {
-                rhs += score;
+            if let Some(score) = jeffreys_score.filter(|score| score.len() == total_p) {
+                rhs += &score;
             }
-            let gradient_inf = likelihood_gradient
-                .iter()
-                .fold(0.0_f64, |largest, value| largest.max(value.abs()));
-            Some((rhs, gradient_inf))
+            Some(rhs)
         }
         _ => None,
     };
@@ -422,9 +376,6 @@ pub(crate) fn exact_joint_mode_curvature_certificate<
     // CTN cycle-97 witness: KKT-certified with tangent min_eig = -7.9, which
     // then killed the downstream SPD determinant). A fully pinned mode has no
     // free directions and is trivially certified.
-    // Retain the active-face tangent `Z` so a resolved negative-curvature mode
-    // (certified in the reduced tangent space) can be mapped back into the full
-    // joint coefficient layout as a saddle-escape direction.
     //
     // gam#2695 item 4: the face is the tight rows that carry a POSITIVE KKT multiplier, not every
     // tight row. At a KKT point the critical cone is
@@ -441,28 +392,19 @@ pub(crate) fn exact_joint_mode_curvature_certificate<
     //
     // It is also NECESSARY wherever at most one tight row carries a zero multiplier: a quadratic
     // form is even, so its sign on a half-space through the origin is its sign on the whole
-    // subspace, and `C ∪ (−C)` is then `null(A_pos)` exactly. With two or more such rows the
-    // escape supplies the missing faces of `C` — a negative direction pinned on BOTH signs moves
-    // its blocking row onto the face through `forced_face_positions` and the curvature question is
-    // asked again there.
+    // subspace, and `C ∪ (−C)` is then `null(A_pos)` exactly.
     //
     // The widening this narrows is kept whole. A row the QP left out of its recorded active set
     // but which genuinely blocks carries part of `∇E`, so the projection gives it a positive
     // multiplier and it stays nulled; the phantom indefiniteness the widening exists to remove
     // does not return. What is dropped is exactly the rows the projection certifies as carrying
     // none of the gradient.
-    let certified_face_positions = match (active_constraints, stationarity_rhs.as_ref()) {
+    let certified_rows = match (active_constraints, stationarity_rhs.as_ref()) {
         (None, _) => None,
-        // Without a joint gradient there are no multipliers to read, so the face is the tight one
-        // and the certificate publishes no decrements either: it is the same weaker evidence on
-        // both channels rather than a face chosen by a different rule.
-        (Some(active), None) => Some((0..active.a.nrows()).collect::<Vec<usize>>()),
-        (Some(active), Some((rhs, _))) => {
-            // `rhs` is the stationarity system `∇ℓ − Sβ + ∇Φ`, which is `−∇E` for the objective
-            // `E = −ℓ + ½βᵀSλβ − Φ` the mode minimizes.
-            let objective_gradient = rhs.mapv(|value| -value);
-            let mut face =
-                crate::blockwise_solve::positive_multiplier_face(&active.a, &objective_gradient)
+        (Some(active), None) => Some(active.a.clone()),
+        (Some(active), Some(rhs)) => {
+            let face =
+                crate::blockwise_solve::positive_multiplier_face(&active.a, &rhs.mapv(|v| -v))
                     .ok_or_else(|| {
                         CustomFamilyError::trial_point(
                             "fresh exact joint-mode curvature certificate: the tight face's KKT \
@@ -471,43 +413,16 @@ pub(crate) fn exact_joint_mode_curvature_certificate<
                                 .to_string(),
                         )
                     })?;
-            face.extend(
-                forced_face_positions
-                    .iter()
-                    .copied()
-                    .filter(|&position| position < active.a.nrows()),
-            );
-            face.sort_unstable();
-            face.dedup();
-            Some(face)
+            (!face.is_empty()).then(|| active.a.select(ndarray::Axis(0), &face))
         }
     };
-    let certified_rows = match (active_constraints, certified_face_positions.as_ref()) {
-        (Some(active), Some(face)) if !face.is_empty() => {
-            let mut rows = Array2::<f64>::zeros((face.len(), active.a.ncols()));
-            for (out, &row) in face.iter().enumerate() {
-                rows.row_mut(out).assign(&active.a.row(row));
-            }
-            Some(rows)
-        }
-        _ => None,
-    };
-    let (certificate_matrix, certificate_metric, tangent) = match certified_rows.as_ref() {
+    let (certificate_matrix, certificate_metric) = match certified_rows.as_ref() {
         Some(rows) => match active_constraint_tangent_geometry(rows)? {
             ActiveConstraintTangentGeometry::FullyPinned => {
                 return Ok(ExactJointModeCurvatureCertificate {
                     workspace,
                     minimum_whitened_eigenvalue: f64::INFINITY,
                     numerical_floor: 0.0,
-                    jeffreys_completion_assembled,
-                    negative_curvature_direction: None,
-                    newton_decrement: 0.0,
-                    weakly_identified_decrement: 0.0,
-                    decrement_bands: DecrementResolution {
-                        identified: 0.0,
-                        weakly_identified: 0.0,
-                    },
-                    certified_face_positions,
                 });
             }
             ActiveConstraintTangentGeometry::Tangent(z) => {
@@ -522,19 +437,14 @@ pub(crate) fn exact_joint_mode_curvature_certificate<
                     }
                     reduced_metric[j] = projected;
                 }
-                (reduced, reduced_metric, Some(z))
+                (reduced, reduced_metric)
             }
         },
-        None => (hessian, metric, None),
-    };
-    let certificate_rhs = match (stationarity_rhs.as_ref(), tangent.as_ref()) {
-        (Some((rhs, _)), Some(z)) => z.t().dot(rhs),
-        (Some((rhs, _)), None) => rhs.clone(),
-        (None, _) => Array1::<f64>::zeros(certificate_matrix.nrows()),
+        None => (hessian, metric),
     };
     let spectrum = whitened_spectrum::WhitenedHessianSpectrum::decompose(
         &certificate_matrix,
-        &certificate_rhs,
+        &Array1::zeros(certificate_matrix.nrows()),
         &certificate_metric,
         KKT_REFUSAL_RANK_TOL,
     )?;
@@ -549,81 +459,10 @@ pub(crate) fn exact_joint_mode_curvature_certificate<
         spectrum.numerical_floor,
         certificate_matrix.nrows(),
     );
-    // A strict saddle exposes a resolvable negative-curvature eigenvector. Map
-    // that whitened mode back to the raw coefficient direction `δ = D^{-1/2} v`
-    // (curvature `δᵀ H_pen δ = γ_min` for the unit eigenvector `v`), then lift it
-    // through the tangent `Z` when the mode was certified on a reduced face. The
-    // resulting full-space direction is the one an inner saddle-escape steps
-    // along; a PSD mode carries no such direction.
-    let negative_curvature_direction = if minimum_whitened_eigenvalue < -spectrum.numerical_floor {
-        let mut argmin = 0usize;
-        let mut best = f64::INFINITY;
-        for (index, &value) in spectrum.gamma.iter().enumerate() {
-            if value < best {
-                best = value;
-                argmin = index;
-            }
-        }
-        let eigenvector = spectrum.evecs.column(argmin);
-        let reduced_direction = Array1::from_iter(
-            spectrum
-                .d_inv_sqrt
-                .iter()
-                .zip(eigenvector.iter())
-                .map(|(scale, component)| scale * component),
-        );
-        let full_direction = match tangent.as_ref() {
-            Some(z) => z.dot(&reduced_direction),
-            None => reduced_direction,
-        };
-        if full_direction.iter().all(|value| value.is_finite()) {
-            Some(full_direction)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    // The decrements' own rounding band on this face (#2977): the stationarity
-    // system's band per coefficient, through `|Z|ᵀ` onto the face and into this
-    // spectrum's whitened eigenbasis. Without a joint gradient there are no
-    // decrements to band.
-    let decrement_bands = match stationarity_rhs.as_ref() {
-        Some((_, gradient_inf)) => exact_joint_fit::spectrum_decrement_resolution(
-            &spectrum,
-            tangent.as_ref(),
-            workspace.as_ref(),
-            *gradient_inf,
-            joint_observation_count(states),
-            s_lambdas,
-            states,
-            joint_bundle,
-            folded_jeffreys_score.map(|(_, score_band)| score_band),
-            0.0,
-        )?,
-        None => DecrementResolution {
-            identified: f64::NAN,
-            weakly_identified: f64::NAN,
-        },
-    };
     Ok(ExactJointModeCurvatureCertificate {
         workspace,
         minimum_whitened_eigenvalue,
         numerical_floor: spectrum.numerical_floor,
-        jeffreys_completion_assembled,
-        negative_curvature_direction,
-        newton_decrement: if stationarity_rhs.is_some() {
-            spectrum.newton_decrement()
-        } else {
-            f64::NAN
-        },
-        weakly_identified_decrement: if stationarity_rhs.is_some() {
-            spectrum.weakly_identified_decrement()
-        } else {
-            f64::NAN
-        },
-        decrement_bands,
-        certified_face_positions,
     })
 }
 
@@ -1317,10 +1156,6 @@ fn inner_blockwise_fit_for_product<F: CustomFamily + Clone + Send + Sync + 'stat
                     joint_bundle,
                     total_joint_p,
                     mode_active_block.as_ref(),
-                    // This site certifies a cached mode rather than resolving a saddle, so no
-                    // escape has forced a row onto the face (gam#2695).
-                    &[],
-                    None,
                 ) {
                     Ok(certificate) => {
                         cached_mode_acceptable = !certificate.has_resolvable_negative_curvature();
@@ -2412,10 +2247,6 @@ fn assemble_inner_blockwise_result<F: CustomFamily + Clone + Send + Sync + 'stat
             joint_bundle,
             local_total_p,
             active_constraints.as_deref(),
-            // The blockwise exit certifies once and refuses; it runs no escape, so it forces no
-            // row onto the face (gam#2695).
-            &[],
-            None,
         )?;
         let has_negative_curvature = certificate.has_resolvable_negative_curvature();
         let minimum_whitened_eigenvalue = certificate.minimum_whitened_eigenvalue;

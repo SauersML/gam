@@ -1572,7 +1572,13 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
         &unpenalized_hessian,
     )?;
     let mode = flatten_state_betas(states, specs);
-    let penalty = &precision - &unpenalized_hessian;
+    // Not `precision − H`: that carries `ε·‖H‖`, which can hide the null space of `S_λ`.
+    let penalty = penalized_hessian_from_owned_mode(
+        specs,
+        per_block_log_lambdas,
+        options,
+        &Array2::zeros(precision.dim()),
+    )?;
     let penalty_score = penalty.dot(&mode);
     let mut jeffreys_gradient = Array1::<f64>::zeros(total);
     if family.joint_jeffreys_term_required() {
@@ -3772,6 +3778,60 @@ mod required_covariance_tests {
                 .expect("diagnosis")
                 .is_none(),
             "a direction the penalty reaches is closed by the penalty"
+        );
+    }
+
+    /// The null space of `S_λ` is read off `S_λ`. Read off `(H + S_λ) − H`, the
+    /// rounding of an `H` this large passes for curvature along it.
+    #[test]
+    fn a_large_likelihood_curvature_does_not_hide_the_penalty_null_space() {
+        let p = 8;
+        let mut differences = Array2::<f64>::zeros((p - 2, p));
+        for row in 0..p - 2 {
+            for (offset, weight) in [1.0, -2.0, 1.0].into_iter().enumerate() {
+                differences[[row, row + offset]] = weight;
+            }
+        }
+        // No information along the constant, which the penalty does not reach.
+        let unpenalized =
+            1.0e6 * (Array2::<f64>::eye(p) - Array2::<f64>::from_elem((p, p), 1.0 / p as f64));
+        let spec = ParameterBlockSpec {
+            name: "second-difference".to_string(),
+            design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
+                Array2::zeros((1, p)),
+            )),
+            offset: Array1::zeros(1),
+            penalties: vec![PenaltyMatrix::Dense(differences.t().dot(&differences))],
+            nullspace_dims: vec![2],
+            initial_log_lambdas: array![0.01_f64.ln()],
+            initial_beta: Some(Array1::zeros(p)),
+            gauge_priority: 100,
+            jacobian_callback: None,
+            stacked_design: None,
+            stacked_offset: None,
+        };
+        let posterior = compute_joint_posterior(
+            &TrivialFamily,
+            &[spec],
+            &[ParameterBlockState { beta: Array1::zeros(p), eta: Array1::zeros(1) }],
+            &[array![0.01_f64.ln()]],
+            &BlockwiseFitOptions { compute_covariance: false, ..BlockwiseFitOptions::default() },
+            Some(&unpenalized),
+            None,
+            None,
+            None,
+        )
+        .expect("posterior assembly");
+        assert!(
+            matches!(
+                posterior.improper_penalty_null_posterior,
+                Some(gam_problem::jeffreys_arming::JeffreysArmingEvidence::ImproperPenaltyNullPosterior {
+                    unreached_dim: 2,
+                    ..
+                })
+            ),
+            "got {:?}",
+            posterior.improper_penalty_null_posterior
         );
     }
 

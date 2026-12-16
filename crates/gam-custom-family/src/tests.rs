@@ -7089,8 +7089,6 @@ pub(crate) fn fresh_exact_mode_curvature_certificate_detects_returned_strict_sad
         None,
         2,
         None,
-        &[],
-        None,
     )
     .expect("positive-curvature start should be certifiable");
     assert!(start_certificate.workspace.is_some());
@@ -7116,8 +7114,6 @@ pub(crate) fn fresh_exact_mode_curvature_certificate_detects_returned_strict_sad
         None,
         2,
         None,
-        &[],
-        None,
     )
     .expect("returned strict saddle should produce an honest certificate");
     assert!(returned_certificate.workspace.is_some());
@@ -7134,14 +7130,8 @@ pub(crate) fn fresh_exact_mode_curvature_certificate_detects_returned_strict_sad
 /// gradient is zero it carries no multiplier: it touches the mode without blocking it, and the
 /// critical cone is the half-space `{d : d_y ≥ 0}`, which contains the descent direction.
 ///
-/// Both calls below hand the certificate the SAME tight row, so the only thing that differs is
-/// which rule chooses the face:
-/// * forcing the row onto the face reproduces the rule this replaces — null every tight row — and
-///   certifies, because the reduced tangent is the `x` axis alone. That is the positive control:
-///   the old rule really does certify this saddle, so the new one is not asserting a property
-///   every rule has;
-/// * leaving the choice to the multipliers keeps the row out of the face, and the certificate
-///   reports the exact planted curvature `−1`.
+/// The multipliers keep the row off the face, and the certificate reports the exact planted
+/// curvature `−1`.
 #[test]
 pub(crate) fn a_zero_multiplier_tight_row_does_not_hide_a_returned_saddle_2695() {
     let family = OneStepReturnedSaddleFamily::new(0.125);
@@ -7163,26 +7153,6 @@ pub(crate) fn a_zero_multiplier_tight_row_does_not_hide_a_returned_saddle_2695()
     let tight_face = ActiveLinearConstraintBlock {
         a: array![[0.0, 1.0]],
     };
-    let on_every_tight_row = exact_joint_mode_curvature_certificate(
-        &family,
-        &at_returned_beta,
-        &specs,
-        &options,
-        &ranges,
-        &s_lambdas,
-        None,
-        2,
-        Some(&tight_face),
-        &[0],
-        None,
-    )
-    .expect("the tight-face certificate is formed");
-    assert!(
-        !on_every_tight_row.has_resolvable_negative_curvature(),
-        "the rule this replaces certifies the planted saddle: lambda_min={:.6e}, floor={:.6e}",
-        on_every_tight_row.minimum_whitened_eigenvalue,
-        on_every_tight_row.numerical_floor,
-    );
     let on_the_positive_multiplier_face = exact_joint_mode_curvature_certificate(
         &family,
         &at_returned_beta,
@@ -7193,15 +7163,8 @@ pub(crate) fn a_zero_multiplier_tight_row_does_not_hide_a_returned_saddle_2695()
         None,
         2,
         Some(&tight_face),
-        &[],
-        None,
     )
     .expect("the positive-multiplier certificate is formed");
-    assert_eq!(
-        on_the_positive_multiplier_face.certified_face_positions,
-        Some(Vec::new()),
-        "a zero-multiplier row is not on the certified face",
-    );
     assert!(
         on_the_positive_multiplier_face.has_resolvable_negative_curvature(),
         "the saddle the half-space admits is reported: lambda_min={:.6e}, floor={:.6e}",
@@ -7257,12 +7220,10 @@ pub(crate) fn a_positive_multiplier_tight_row_stays_on_the_certified_face_2695()
         None,
         2,
         Some(&tight_face),
-        &[],
-        None,
     )
     .expect("the positive-multiplier certificate is formed");
     assert_eq!(
-        certificate.certified_face_positions,
+        crate::blockwise_solve::positive_multiplier_face(&tight_face.a, &array![0.05, 0.0]),
         Some(vec![0]),
         "a row carrying the gradient is on the certified face",
     );
@@ -7436,8 +7397,6 @@ pub(crate) fn joint_newton_recovers_from_returned_strict_saddle_with_remaining_c
         &result.s_lambdas,
         None,
         2,
-        None,
-        &[],
         None,
     )
     .expect("recovered local minimum should have certifiable exact curvature");

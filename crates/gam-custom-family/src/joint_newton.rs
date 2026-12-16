@@ -63,8 +63,7 @@ pub enum JointHessianSource {
         diagonal: Array1<f64>,
         /// Forced dense materialization that bypasses the workspace's
         /// `hessian_dense` amortization gate. Returns `Some` when the
-        /// workspace can build dense via a structural direct path (e.g.
-        /// CTN's `scop_gradient_and_negative_hessian`), `None` when the
+        /// workspace can build dense via a structural direct path, `None` when the
         /// caller should fall back to column-basis HVP through `apply`.
         dense_forced: Arc<dyn Fn() -> Result<Option<Array2<f64>>, CustomFamilyError> + Send + Sync>,
     },
@@ -241,8 +240,7 @@ pub(crate) fn materialize_joint_hessian_source(
         } => {
             ensure_exact_joint_hessian_dense_budget(total, context)?;
             // Preferred path: the workspace exposes a structural direct-dense
-            // build (e.g. SCOP's `scop_gradient_and_negative_hessian`). That
-            // is `Θ(n·p²)` like column-basis HVP would be, but the constant
+            // build. That is `Θ(n·p²)` like column-basis HVP would be, but the constant
             // factor is much better because the structural build sweeps rows
             // once and uses BLAS-3 for the chain-rule pullback. Falling back
             // to column-basis HVP would re-walk all `n` rows once per column.
@@ -2867,29 +2865,6 @@ pub(crate) struct JointSpectralNewtonStep {
     /// reflected fallback. Constrained reduced-face callers consume this to
     /// build the same shifted convex model before resolving inactive blockers.
     pub(crate) trust_region_shift: Option<f64>,
-    /// Whether the trust-region solution required the singular hard-case
-    /// component in the minimum eigenspace.
-    pub(crate) trust_region_hard_case: bool,
-    /// The curvature below which the solver treats negative curvature as
-    /// unresolvable ([`WhitenedHessianSpectrum::negative_curvature_fill_bar`]).
-    /// When the hard case declines to fill along such a pole, the step is the
-    /// minimum-norm base at `λ = −γ_min`: inside the ball, with a shift no larger
-    /// than this. A shift at or below it is a within-resolution convexification,
-    /// not a boundary multiplier.
-    pub(crate) trust_region_curvature_resolution: f64,
-    pub(crate) range_rhs_inf: f64,
-    pub(crate) null_rhs_inf: f64,
-    pub(crate) lambda_max_abs: f64,
-    pub(crate) lambda_min_positive: f64,
-    pub(crate) nullity: usize,
-    pub(crate) rank_tol: f64,
-    /// Number of eigen-directions whose curvature was negative (beyond the
-    /// rank cutoff) and was reflected to `|λ|` to form a modified-Newton
-    /// descent step. Zero for a genuinely positive-semidefinite model.
-    pub(crate) reflected_negative_modes: usize,
-    /// Most negative eigenvalue encountered (≤ 0); `0.0` when the model was
-    /// positive-semidefinite within the rank cutoff.
-    pub(crate) most_negative_eigenvalue: f64,
 }
 
 /// Production home for the exact trust-region engine ([`WhitenedHessianSpectrum`]),
@@ -2947,8 +2922,7 @@ pub(crate) mod whitened_spectrum {
     ///
     /// The genuine penalty null space (`|γ_k| ≤ null_cutoff`) is still projected out
     /// (the gam#553 Moore–Penrose range restriction): an unidentified gauge direction
-    /// carries no finite Newton step and is left unchanged, its stationarity-residual
-    /// component reported via [`JointSpectralNewtonStep::null_rhs_inf`].
+    /// carries no finite Newton step and is left unchanged.
     pub(crate) struct WhitenedHessianSpectrum {
         /// Generalized eigenvalues `γ_k` of `(H_pen, D)` = eigenvalues of the
         /// whitened matrix `A = D^{-1/2} H_pen D^{-1/2}`.
@@ -3361,9 +3335,7 @@ pub(crate) mod whitened_spectrum {
         }
 
         /// Assemble the whitened step `η(λ) = Σ c_k/(γ_k+λ) v_k` over identified
-        /// modes and map it back to `δ = D^{-1/2} η`. Returns `(δ, range_rhs_inf,
-        /// null_rhs_inf, nullity, lambda_min_positive, reflected_negative_modes,
-        /// most_negative)` diagnostics consistent with the legacy spectral step.
+        /// modes and map it back to `δ = D^{-1/2} η`.
         pub(crate) fn assemble(
             &self,
             lambda: f64,
@@ -3371,12 +3343,6 @@ pub(crate) mod whitened_spectrum {
         ) -> JointSpectralNewtonStep {
             let p = self.gamma.len();
             let mut eta = Array1::<f64>::zeros(p);
-            let mut range_rhs_inf = 0.0_f64;
-            let mut null_rhs_inf = 0.0_f64;
-            let mut lambda_min_positive = f64::INFINITY;
-            let mut nullity = 0usize;
-            let mut reflected_negative_modes = 0usize;
-            let mut most_negative = 0.0_f64;
             for k in 0..p {
                 let g = self.gamma[k];
                 // Step floor: drop only genuine numerical-null directions
@@ -3384,20 +3350,9 @@ pub(crate) mod whitened_spectrum {
                 // band `numerical_floor < |γ| ≤ null_cutoff` via the regularized
                 // modified-Newton coefficient below (gam#979/#1449 — the band
                 // the penalty-inflated `null_cutoff` previously swallowed, which
-                // deadlocked the coupled solve against the certificate). The
-                // reported `nullity`/`null_rhs_inf` therefore track the step's
-                // true (machine-rank) null space, consistent with what it drops.
+                // deadlocked the coupled solve against the certificate).
                 if g.abs() <= self.numerical_floor {
-                    nullity += 1;
-                    null_rhs_inf = null_rhs_inf.max(self.c[k].abs());
                     continue;
-                }
-                range_rhs_inf = range_rhs_inf.max(self.c[k].abs());
-                if g < 0.0 {
-                    reflected_negative_modes += 1;
-                    most_negative = most_negative.min(g);
-                } else {
-                    lambda_min_positive = lambda_min_positive.min(g);
                 }
                 let denom = g + lambda;
                 if denom.abs() > f64::MIN_POSITIVE {
@@ -3419,16 +3374,6 @@ pub(crate) mod whitened_spectrum {
             JointSpectralNewtonStep {
                 delta,
                 trust_region_shift: Some(lambda),
-                trust_region_hard_case: extra_min_mode.is_some(),
-                trust_region_curvature_resolution: self.negative_curvature_fill_bar(),
-                range_rhs_inf,
-                null_rhs_inf,
-                lambda_max_abs: self.lambda_max_abs,
-                lambda_min_positive,
-                nullity,
-                rank_tol: KKT_REFUSAL_RANK_TOL,
-                reflected_negative_modes,
-                most_negative_eigenvalue: most_negative,
             }
         }
 
@@ -3697,32 +3642,15 @@ pub(crate) mod whitened_spectrum {
         pub(crate) fn assemble_reflected(&self) -> JointSpectralNewtonStep {
             let p = self.gamma.len();
             let mut eta = Array1::<f64>::zeros(p);
-            let mut range_rhs_inf = 0.0_f64;
-            let mut null_rhs_inf = 0.0_f64;
-            let mut lambda_min_positive = f64::INFINITY;
-            let mut nullity = 0usize;
-            let mut reflected_negative_modes = 0usize;
-            let mut most_negative = 0.0_f64;
             for k in 0..p {
                 let g = self.gamma[k];
                 // Step floor (gam#979/#1449): mirror `assemble` — resolve every
                 // mode above the machine-rank floor, drop only genuine
                 // numerical-null directions.
                 if g.abs() <= self.numerical_floor {
-                    nullity += 1;
-                    null_rhs_inf = null_rhs_inf.max(self.c[k].abs());
                     continue;
                 }
-                range_rhs_inf = range_rhs_inf.max(self.c[k].abs());
-                let curvature = if g < 0.0 {
-                    reflected_negative_modes += 1;
-                    most_negative = most_negative.min(g);
-                    g.abs()
-                } else {
-                    lambda_min_positive = lambda_min_positive.min(g);
-                    g
-                };
-                let coeff = self.c[k] / curvature;
+                let coeff = self.c[k] / g.abs();
                 for i in 0..p {
                     eta[i] += coeff * self.evecs[[i, k]];
                 }
@@ -3731,16 +3659,6 @@ pub(crate) mod whitened_spectrum {
             JointSpectralNewtonStep {
                 delta,
                 trust_region_shift: None,
-                trust_region_hard_case: false,
-                trust_region_curvature_resolution: self.negative_curvature_fill_bar(),
-                range_rhs_inf,
-                null_rhs_inf,
-                lambda_max_abs: self.lambda_max_abs,
-                lambda_min_positive,
-                nullity,
-                rank_tol: KKT_REFUSAL_RANK_TOL,
-                reflected_negative_modes,
-                most_negative_eigenvalue: most_negative,
             }
         }
     }
@@ -3820,7 +3738,7 @@ mod trust_region_subproblem_tests {
         let spec = WhitenedHessianSpectrum::decompose(&h, &rhs, &d, KKT_REFUSAL_RANK_TOL).unwrap();
         let r = 0.7;
         let step = spec.trust_region_step(r);
-        assert!(step.reflected_negative_modes >= 1 || step.most_negative_eigenvalue < 0.0);
+        assert!(spec.gamma.iter().any(|&gamma| gamma < 0.0));
         let norm = metric_norm(&step.delta, &d);
         assert!(
             (norm - r).abs() < 1e-7,
@@ -3936,21 +3854,19 @@ mod trust_region_subproblem_tests {
     }
 
     /// Null space: a zero-curvature direction is dropped from the step
-    /// (Moore–Penrose range restriction) and reported via `null_rhs_inf`, but a
-    /// non-zero score there must still block a convergence certificate.
+    /// (Moore–Penrose range restriction).
     #[test]
-    pub(crate) fn null_direction_is_dropped_and_reported() {
+    pub(crate) fn null_direction_is_dropped() {
         // Second coordinate has zero curvature; rhs has mass there.
         let h = array![[2.0, 0.0], [0.0, 0.0]];
         let rhs = array![1.0, 0.5];
         let d = array![1.0, 1.0];
         let spec = WhitenedHessianSpectrum::decompose(&h, &rhs, &d, KKT_REFUSAL_RANK_TOL).unwrap();
         let step = spec.trust_region_step(1e6);
-        assert_eq!(step.nullity, 1, "one null direction expected");
-        assert!(
-            step.null_rhs_inf >= 0.5 - 1e-9,
-            "null-space rhs component must be reported, got {}",
-            step.null_rhs_inf
+        assert_eq!(
+            spec.gamma.iter().filter(|gamma| gamma.abs() <= spec.numerical_floor).count(),
+            1,
+            "one null direction expected"
         );
         // The identified direction takes its exact Newton component (1/2).
         assert!((step.delta[0] - 0.5).abs() < 1e-10);
@@ -4058,11 +3974,9 @@ mod trust_region_subproblem_tests {
         // λ holds the step on the trust boundary (finite — not the ~5e11 raw
         // Newton step for a 1e-12 curvature).
         let step = spec.trust_region_step(1e6);
-        assert_eq!(step.nullity, 0, "no machine-rank-null direction here");
         assert!(
-            step.null_rhs_inf < 1e-9,
-            "the step excludes no residual now; got {}",
-            step.null_rhs_inf
+            spec.gamma.iter().all(|gamma| gamma.abs() > spec.numerical_floor),
+            "no machine-rank-null direction here"
         );
         assert!(
             step.delta[1].abs() > 1e-9,
@@ -4198,10 +4112,10 @@ mod trust_region_subproblem_tests {
              norm={norm}"
         );
         assert!(
-            shift <= step.trust_region_curvature_resolution,
+            shift <= spec.negative_curvature_fill_bar(),
             "the declined fill's shift {shift:e} exceeds the curvature resolution it declined at \
              {:e}",
-            step.trust_region_curvature_resolution
+            spec.negative_curvature_fill_bar()
         );
 
         let h_real = array![[1.0, 0.0], [0.0, -1.0e-2]];
@@ -4210,9 +4124,9 @@ mod trust_region_subproblem_tests {
         let step_real = spec_real.trust_region_step(radius);
         let shift_real = step_real.trust_region_shift.expect("trust-region solution");
         assert!(
-            shift_real > step_real.trust_region_curvature_resolution,
+            shift_real > spec_real.negative_curvature_fill_bar(),
             "a resolvably negative pole's shift {shift_real:e} must stay above the resolution {:e}",
-            step_real.trust_region_curvature_resolution
+            spec_real.negative_curvature_fill_bar()
         );
     }
 
@@ -4305,8 +4219,8 @@ mod trust_region_subproblem_tests {
         //    machine-rank null space — γ=1 ≫ numerical_floor.
         let untruncated_delta1 = rhs[1] / h[[1, 1]]; // diagonal ⇒ exact = 0.5
         let step = spec.trust_region_step(f64::INFINITY);
-        assert_eq!(
-            step.nullity, 0,
+        assert!(
+            spec.gamma.iter().all(|gamma| gamma.abs() > spec.numerical_floor),
             "γ=1 ≫ numerical_floor is resolved, not classified null"
         );
         assert!(
@@ -4919,8 +4833,8 @@ mod penalized_hessian_rank_tests {
         );
 
         let step = spectrum.trust_region_step(0.5);
-        assert_eq!(
-            step.nullity, 0,
+        assert!(
+            spectrum.gamma.iter().all(|gamma| gamma.abs() > spectrum.numerical_floor),
             "a machine-resolvable penalty mode is not Newton null space"
         );
         assert!(
