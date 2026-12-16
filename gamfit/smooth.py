@@ -294,62 +294,37 @@ class Smooth:
 
 @dataclass(slots=True)
 class Duchon(Smooth):
-    """Structural amplitude/slope/curvature smoother on a cubic (r³)
-    polyharmonic radial basis. Works at any d ≥ 1.
+    """A Duchon spline: radial functions about ``centers`` plus free polynomials, in any dimension.
 
-    This is **not** the classical Duchon native seminorm. The design is the
-    cubic (r³) polyharmonic radial basis on the supplied centers, and the
-    penalty is *structural*: three separately REML-tuned penalties act on the
-    fitted function — its amplitude (deviation from the mean), its slope, and
-    its curvature — each with its own smoothing parameter ``λ``. Only the
-    **global mean** is left free (unpenalized); the polynomial nullspace order
-    selected by ``m`` (below) is what stays exempt from the slope/curvature
-    operators. Penalizing amplitude, slope, and curvature independently lets
-    REML decide, from the data, how much of each structure to keep, rather
-    than collapsing them into a single native-seminorm ``λ``.
-
-    Special cases (intuition only — the penalty here is structural, not the
-    native seminorm):
-
-    * m=2, d=1 — behaves like a natural cubic smoothing spline.
-    * m=2, d=2 — thin-plate-like cubic surface.
-    * m=2, d ≥ 3 — generalized thin-plate-like cubic smoother.
+    A fit penalizes the norm of the radial part, which generalizes ``∫ (f⁽ᵐ⁾)²``, and shrinks
+    the trend of the polynomials by a ridge with a smoothing parameter of its own, so only the
+    mean is free. In one dimension ``m=2`` is the cubic smoothing spline; in two,
+    ``m=2, power=0`` is the thin-plate spline.
 
     Parameters
     ----------
-    centers : array-like of shape ``(K, d)`` — control points in ℝ^d.
-        ``d`` is inferred from ``centers.shape[1]``. For 1D smooths,
-        a shape ``(K,)`` 1D array is auto-promoted to ``(K, 1)``.
-    m : int, default 2. Spline ORDER — selects the polynomial nullspace the
-        slope/curvature operators leave unpenalized (1 → mean only, 2 → mean +
-        linear, k → degree k-1). It is the nullspace order, **not** the spectral
-        power ``s``.
-    length_scale : optional positive float. ``None`` selects the
-        scale-free pure Duchon spectrum ``‖w‖^(2(p+s))``. A positive
-        value enables the hybrid spectrum
-        ``‖w‖^(2p) · (κ² + ‖w‖²)^s`` with ``κ = 1/length_scale``,
-        which is closer to a Matérn for finite kernels at high d. The value
-        is used exactly as given (pinned, never re-learned); in a formula,
-        ``duchon(..., length_scale=auto)`` asks REML to learn it instead.
-        Honored on both the formula API and the primitive numpy API
-        (``gamfit.basis.duchon_basis`` / ``gamfit.basis.duchon_function_norm_penalty``);
-        the hybrid kernel keeps the polynomial nullspace order **linear in
-        d**, letting the same smooth scale cleanly to d=8, 16, 32, 64
-        without ratcheting the nullspace to absorb the Wendland CPD
-        constraint ``2s < d``.
-    periodic_per_axis : optional sequence of bool of length d. Each
-        axis can be periodic independently (cylinder = d=2 with
-        ``(True, False)``, torus = d=2 with ``(True, True)``). The d=1
-        case uses the Bernoulli-Green builder; d ≥ 2 routes through the
-        mixed-periodicity radial polyharmonic kernel on cylinder/torus
-        chord distance. Per-axis periods are auto-derived from the
-        ``centers``' span along each periodic axis.
+    centers : array-like of shape ``(K, d)``, or ``(K,)`` in one dimension
+        An int places that many on the data; ``None`` leaves the number to the data too.
+    m : int, default 2
+        The spline order: the norm leaves polynomials of degree below ``m`` free.
+    length_scale : positive float, optional
+        Blends the kernel towards a Matérn one, with the spectrum
+        ``‖w‖^(2m) · (1/length_scale² + ‖w‖²)^power``, which needs a whole ``power``. The
+        value is used as given; ``duchon(..., length_scale=auto)`` in a formula learns it.
+    periods : sequence of length d, optional
+        The length of each closed axis, or ``None`` for an open one: ``(2 * pi, None)`` is a
+        cylinder. A basis with a closed axis takes neither ``length_scale`` nor ``power``.
+    power : non-negative float, optional
+        The spectral power ``s`` of the kernel ``r^(2(m + s) − d)``, which gets a factor
+        ``log r`` where that exponent is even. It is ``(d − 1)/2`` by default, so that the
+        kernel is ``r^(2m − 1)`` in every dimension; a ``length_scale`` rounds it down.
     """
 
     centers: Any = None
     m: int = 2
     length_scale: float | None = None
-    periodic_per_axis: Sequence[bool] | None = None
+    periods: Sequence[float | None] | None = None
+    power: float | None = None
 
     @property
     def intrinsic_dim(self) -> int:
@@ -357,7 +332,19 @@ class Duchon(Smooth):
 
     @property
     def basis_size(self) -> int:
-        return len(self._centers())
+        return self._derivative(np.empty((0, self.intrinsic_dim)), 0).shape[1]
+
+    def penalty(self) -> np.ndarray:
+        """``S``, with ``β' S β`` the norm of the function of the coefficients ``β`` of
+        :meth:`evaluate`: ``∫ (f⁽ᵐ⁾)²`` in one dimension.
+        """
+        return rust_module().duchon_penalty(self._centers(), **self._kernel())
+
+    def _kernel(self) -> dict[str, Any]:
+        return {
+            "m": self.m, "periods": self.periods,
+            "length_scale": self.length_scale, "power": self.power,
+        }
 
     def _auto_centers(self) -> bool:
         return self.centers is None or isinstance(self.centers, int)
@@ -375,12 +362,7 @@ class Duchon(Smooth):
         )
 
     def _derivative(self, points: np.ndarray, order: int) -> np.ndarray:
-        # The plain ``duchon_basis`` mixes its columns by the rows it is given, so it is not
-        # one basis for all points. The design that comes with the derivatives is.
-        return rust_module().duchon_basis_with_jets(
-            points, self._centers(), m=self.m, periodic_per_axis=self.periodic_per_axis,
-            length_scale=self.length_scale,
-        )[order]
+        return rust_module().duchon_basis(points, self._centers(), order, **self._kernel())
 
     def to_rust_descriptor(self) -> dict[str, Any]:
         out = super(Duchon, self).to_rust_descriptor()
@@ -392,8 +374,10 @@ class Duchon(Smooth):
         out["m"] = int(self.m)
         if self.length_scale is not None:
             out["length_scale"] = float(self.length_scale)
-        if self.periodic_per_axis is not None:
-            out["periodic_per_axis"] = [bool(b) for b in self.periodic_per_axis]
+        if self.periods is not None:
+            out["periods"] = [None if p is None else float(p) for p in self.periods]
+        if self.power is not None:
+            out["power"] = float(self.power)
         return out
 
 

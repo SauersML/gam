@@ -505,13 +505,11 @@ fn apply_duchon(
         })?;
         spec.nullspace_order = crate::basis::duchon_nullspace_order_from_m(m as usize);
     }
-    if let Some(s_val) = descriptor.get("s").or_else(|| descriptor.get("power")) {
-        let s = s_val
-            .as_f64()
-            .ok_or_else(|| format!("smooths[{symbol:?}].s (spectral power) must be a number"))?;
+    let power = descriptor_f64(descriptor, "power", symbol)?;
+    if let Some(s) = power {
         if !s.is_finite() || s < 0.0 {
             return Err(format!(
-                "smooths[{symbol:?}].s (spectral power) must be a non-negative finite value, got {s}"
+                "smooths[{symbol:?}].power must be a non-negative finite value, got {s}"
             ));
         }
         spec.power = s;
@@ -534,12 +532,20 @@ fn apply_duchon(
             }
             spec.length_scale = Some(MaternLengthScale::fixed(v));
         }
+        // The formula resolved its default power for the scale-free kernel; a blended kernel
+        // takes that power rounded down, as `duchon(..., length_scale=)` does.
+        if spec.length_scale.is_some()
+            && power.is_none()
+            && spec.power == crate::basis::duchon_cubic_default(d).1
+        {
+            spec.power = spec.power.floor();
+        }
     }
     if let Some(anis) = descriptor.get("aniso_log_scales") {
         spec.aniso_log_scales = Some(parse_f64_vec(anis, "aniso_log_scales", symbol)?);
     }
-    if let Some(per) = descriptor.get("periodic_per_axis") {
-        let parsed = parse_periodic_per_axis(per, symbol)?;
+    if let Some(per) = descriptor.get("periods") {
+        let parsed = parse_periods(per, symbol)?;
         if parsed.iter().any(Option::is_some) {
             spec.periodic = Some(parsed);
         }
@@ -579,8 +585,8 @@ fn apply_thinplate(
         }
         spec.length_scale = ls;
     }
-    if let Some(per) = descriptor.get("periodic_per_axis") {
-        let parsed = parse_periodic_per_axis(per, symbol)?;
+    if let Some(per) = descriptor.get("periods") {
+        let parsed = parse_periods(per, symbol)?;
         if parsed.iter().any(Option::is_some) {
             spec.periodic = Some(parsed);
         }
@@ -1376,47 +1382,21 @@ fn parse_2d_array(value: &JsonValue, field: &str, symbol: &str) -> Result<Array2
         .map_err(|e| format!("smooths[{symbol:?}].{field} shape conversion failed: {e}"))
 }
 
-fn parse_periodic_per_axis(value: &JsonValue, symbol: &str) -> Result<Vec<Option<f64>>, String> {
-    let arr = value
+/// One entry per axis: the length of a closed axis, or null for an open one.
+fn parse_periods(value: &JsonValue, symbol: &str) -> Result<Vec<Option<f64>>, String> {
+    let axes = value
         .as_array()
-        .ok_or_else(|| format!("smooths[{symbol:?}].periodic_per_axis must be an array"))?;
-    // We accept either form: per-axis booleans (the Python descriptor's
-    // default emission) or per-axis explicit numeric periods. Booleans map
-    // to `None` (open axis) or `Some(0.0)` (sentinel meaning "infer from
-    // data range" — downstream basis builders treat a non-positive period
-    // as a request for data-range inference). Explicit numbers must be
-    // strictly positive and finite.
-    let mut out = Vec::with_capacity(arr.len());
-    for (i, v) in arr.iter().enumerate() {
-        if let Some(b) = v.as_bool() {
-            if b {
-                return Err(format!(
-                    "smooths[{symbol:?}].periodic_per_axis[{i}] is `true` without a numeric \
-                     period; the override path needs an explicit period (e.g. \
-                     `[2.0 * math.pi, None]`). Mixing bool=False with an explicit period for \
-                     periodic axes is supported."
-                ));
-            }
-            out.push(None);
-            continue;
-        }
-        if v.is_null() {
-            out.push(None);
-        } else {
-            let f = v.as_f64().ok_or_else(|| {
-                format!(
-                    "smooths[{symbol:?}].periodic_per_axis[{i}] must be a positive number, bool, or null"
-                )
-            })?;
-            if !f.is_finite() || f <= 0.0 {
-                return Err(format!(
-                    "smooths[{symbol:?}].periodic_per_axis[{i}] must be positive and finite"
-                ));
-            }
-            out.push(Some(f));
-        }
-    }
-    Ok(out)
+        .ok_or_else(|| format!("smooths[{symbol:?}].periods must be an array"))?;
+    axes.iter()
+        .enumerate()
+        .map(|(axis, period)| match period.as_f64() {
+            Some(period) if period.is_finite() && period > 0.0 => Ok(Some(period)),
+            None if period.is_null() => Ok(None),
+            _ => Err(format!(
+                "smooths[{symbol:?}].periods[{axis}] must be a positive number or null, got {period}"
+            )),
+        })
+        .collect()
 }
 
 fn parse_matern_nu(nu: f64, symbol: &str) -> Result<MaternNu, String> {

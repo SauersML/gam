@@ -51,10 +51,6 @@ pub enum CandidateTopology {
         /// as a `centers=` option. When the Python side passes an array it
         /// sets this to `None` and the size option is omitted.
         centers_int: Option<usize>,
-        /// Marker that this Duchon spec is per-axis periodic. The formula
-        /// AUTO path cannot represent per-axis periodic Duchon candidates;
-        /// emit the same error the Python printer raised.
-        per_axis_periodic: bool,
         length_scale: Option<f64>,
         required_dim: Option<usize>,
         #[serde(default)]
@@ -481,19 +477,10 @@ fn topology_term(
         CandidateTopology::Duchon {
             m,
             centers_int,
-            per_axis_periodic,
             length_scale,
             required_dim,
             double_penalty,
         } => {
-            if *per_axis_periodic {
-                return Err(
-                    "select_topology cannot fit per-axis periodic Duchon candidates \
-                     through the formula AUTO path; use topology.Cylinder or \
-                     topology.Torus tensor candidates"
-                        .to_string(),
-                );
-            }
             let order = duchon_formula_order(*m);
             let mut options: Vec<String> =
                 vec!["bs=duchon".to_string(), format!("order={order}")];
@@ -667,21 +654,6 @@ mod tests {
         };
         let out = assemble_candidate_formula("y ~ s(x, type=AUTO)", &candidate, false).unwrap();
         assert!(out.is_none());
-    }
-
-    #[test]
-    fn duchon_per_axis_periodic_errors() {
-        let candidate = CandidateTopology::Duchon {
-            m: 2,
-            centers_int: Some(64),
-            per_axis_periodic: true,
-            length_scale: None,
-            required_dim: Some(2),
-            double_penalty: None,
-        };
-        let err =
-            assemble_candidate_formula("y ~ s(x1, x2, type=AUTO)", &candidate, true).unwrap_err();
-        assert!(err.contains("per-axis periodic"));
     }
 
     #[test]

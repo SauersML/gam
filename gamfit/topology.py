@@ -400,20 +400,23 @@ def _candidate(item: str | Smooth | tuple[str, Smooth]) -> dict[str, Any]:
             "k": [marginal.knots + 4 for marginal in topology.marginals],
             "periodic": periodic,
         }
-    elif isinstance(topology, Duchon) and isinstance(topology.centers, int | None):
+    elif (
+        isinstance(topology, Duchon)
+        and isinstance(topology.centers, int | None)
+        and topology.periods is topology.power is None
+    ):
         kind = "euclidean"
         options |= {
             "kind": "duchon",
             "m": int(topology.m),
             "centers_int": topology.centers,
-            "per_axis_periodic": any(topology.periodic_per_axis or ()),
             "length_scale": topology.length_scale,
             "required_dim": topology._gamfit_topology_dim,
         }
     else:
         raise TypeError(
             f"this {type(topology).__name__} cannot be a topology candidate: use the "
-            "constructors of gamfit.topology, without explicit centers"
+            "constructors of gamfit.topology, without explicit centers, periods or power"
         )
     return {"name": name or kind, "topology": options}
 

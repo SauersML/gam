@@ -41,8 +41,8 @@ impl FixedDuchonBasis {
     /// `m` is the spline order: the polynomials of degree below `m` are free. `periods[a]` closes
     /// axis `a` into a circle of that length; a closed axis adds only the constant to the free
     /// polynomials, and the kernel is then a sum of one kernel per axis. `length_scale` blends the
-    /// kernel towards a Matérn one. `power` is the spectral power `s`; without it the kernel is
-    /// `r^(2m − 1)` in every dimension, or has the smallest whole `s` that a blended kernel allows.
+    /// kernel towards a Matérn one. `power` is the spectral power `s`; without it `s = (d − 1)/2`,
+    /// which makes the kernel `r^(2m − 1)`, rounded down for a blended kernel.
     pub fn new(
         centers: ArrayView2<'_, f64>,
         m: usize,
@@ -89,14 +89,10 @@ impl FixedDuchonBasis {
         }
 
         let requested = duchon_nullspace_order_from_m(m);
-        let (requested, power) = match (power, length_scale) {
-            (Some(power), _) => (requested, power),
-            (None, None) => (requested, duchon_cubic_default(dim).1),
-            (None, Some(_)) => {
-                let (order, power) = resolve_duchon_orders(dim, requested, 0, length_scale);
-                (order, power as f64)
-            }
-        };
+        let power = power.unwrap_or_else(|| {
+            let cubic = duchon_cubic_default(dim).1;
+            if length_scale.is_some() { cubic.floor() } else { cubic }
+        });
         let effective = duchon_effective_nullspace_order(centers, requested);
         let order = duchon_p_from_nullspace_order(effective);
         validate_duchon_kernel_orders(length_scale, order, power, dim)?;

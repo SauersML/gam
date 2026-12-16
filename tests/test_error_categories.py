@@ -140,17 +140,10 @@ def test_an_unfinished_solve_is_a_convergence_error():
     n = 30
     t = np.sort(rng.uniform(-1.0, 1.0, n))
     y = np.c_[np.sin(2.0 * t), t**2, np.cos(1.5 * t)]
-    # Zero trust-region iterations leave a non-stationary caller start untouched.
+    # Without iterations the solve ends at its start.
     with pytest.raises(gamfit.errors.ConvergenceError) as caught:
         gamfit.reml.gaussian_reml_optimize_latent(
-            y=y,
-            n_obs=n,
-            latent_dim=1,
-            centers=np.linspace(-1.0, 1.0, 16).reshape(-1, 1),
-            penalty=np.eye(16),
-            t=t,
-            init="caller",
-            max_iter=0,
+            y, np.linspace(-1.0, 1.0, 16)[:, None], t=t[:, None], max_iter=0
         )
     assert isinstance(caught.value, gamfit.errors.RemlConvergenceError)
     assert isinstance(caught.value, RuntimeError)

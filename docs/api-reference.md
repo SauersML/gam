@@ -228,16 +228,6 @@ Everything else lives in a public submodule, imported on first access
       show_root_heading: true
       heading_level: 3
 
-::: gamfit.basis.duchon_basis
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.basis.duchon_function_norm_penalty
-    options:
-      show_root_heading: true
-      heading_level: 3
-
 ::: gamfit.basis.matern_basis
     options:
       show_root_heading: true
@@ -315,27 +305,7 @@ Everything else lives in a public submodule, imported on first access
       show_root_heading: true
       heading_level: 3
 
-::: gamfit.reml.gaussian_reml_fit_latent
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.reml.gaussian_reml_fit_latent_backward
-    options:
-      show_root_heading: true
-      heading_level: 3
-
 ::: gamfit.reml.gaussian_reml_optimize_latent
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.reml.glm_reml_fit_latent
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.reml.glm_reml_fit_latent_backward
     options:
       show_root_heading: true
       heading_level: 3

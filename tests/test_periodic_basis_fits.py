@@ -9,8 +9,7 @@ import pytest
 
 import gamfit
 from gamfit import basis, reml
-
-CENTERS = np.linspace(0.0, 1.0, 16, endpoint=False)
+from gamfit.smooth import Duchon
 
 
 def _r2(y: Any, fitted: Any) -> float:
@@ -18,35 +17,16 @@ def _r2(y: Any, fitted: Any) -> float:
     return 1.0 - float(np.sum((y - fitted) ** 2)) / float(np.sum((y - y.mean(axis=0)) ** 2))
 
 
-@pytest.mark.parametrize("period", [0.9983333333333334, 1.0, None])
-def test_periodic_duchon_penalty_is_psd(period: float | None) -> None:
-    """The chord kernel is indefinite on a circle: its Gram had an eigenvalue near -625 (#580)."""
-    penalty = basis.duchon_function_norm_penalty(
-        CENTERS[:, None], m=2, periodic_per_axis=(True,), period=period
-    )
-    eigenvalues = np.linalg.eigvalsh(0.5 * (penalty + penalty.T))
-    assert eigenvalues[-1] > 0.0
-    assert eigenvalues[0] >= -1e-9 * eigenvalues[-1]
-
-
 def test_periodic_duchon_fit_recovers_a_closed_curve_and_wraps() -> None:
-    """``duchon_basis`` wraps at the center span, so the penalty takes that period too."""
-    period = float(np.ptp(CENTERS))
-    t = period * np.arange(600) / 600
+    smooth = Duchon(centers=np.linspace(0.0, 1.0, 16, endpoint=False), periods=(1.0,))
+    t = np.arange(600) / 600
     frame, _ = np.linalg.qr(np.random.default_rng(3).standard_normal((16, 2)))
-    angle = 2.0 * np.pi * t / period
+    angle = 2.0 * np.pi * t
     y = np.stack([np.cos(angle), np.sin(angle)], axis=1) @ frame.T
-    design = basis.duchon_basis(t, CENTERS, m=2, periodic_per_axis=(True,))
-    penalty = basis.duchon_function_norm_penalty(
-        CENTERS[:, None], m=2, periodic_per_axis=(True,), period=period
-    )
-    fit = reml.gaussian_reml_fit(design, y, penalty)
+    fit = reml.gaussian_reml_fit(smooth.evaluate(t), y, smooth.penalty())
     assert _r2(y, fit["fitted"]) > 0.99
-    ends = basis.duchon_basis(
-        np.array([1e-6, period - 1e-6]), CENTERS, m=2, periodic_per_axis=(True,)
-    )
-    start, stop = ends @ np.asarray(fit["coefficients"])
-    np.testing.assert_allclose(start, stop, atol=1e-2)
+    start, stop = smooth.evaluate(np.array([0.0, 1.0])) @ np.asarray(fit["coefficients"])
+    np.testing.assert_allclose(start, stop, atol=1e-9)
 
 
 @pytest.mark.parametrize("functions", [12, 16, 20])

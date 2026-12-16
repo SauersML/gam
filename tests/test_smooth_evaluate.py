@@ -16,6 +16,7 @@ CLAMPED = np.array([0.0] * 4 + [0.25, 0.5, 0.75] + [1.0] * 4)
 LINE = np.sort(RNG.uniform(0.05, 0.95, 11))
 PLANE = RNG.uniform(0.1, 0.9, (7, 2))
 CENTERS = RNG.uniform(size=(6, 2))
+DUCHON_CENTERS = RNG.uniform(size=(9, 2))
 # Off the evaluation points: the Hessian of the order-2 Sobolev kernel diverges at a center.
 SPHERE_CENTERS = np.array(
     [[0.5, 0.1], [-0.4, 1.2], [1.2, 2.9], [0.05, -1.3], [-1.0, 2.2], [0.8, -2.6]]
@@ -36,7 +37,18 @@ CASES: dict[str, tuple[Callable[[], Any], np.ndarray, int]] = {
     "duchon": (lambda: Duchon(centers=np.linspace(0.0, 1.0, 6)), LINE[:, None], 6),
     "duchon_placed": (lambda: Duchon(centers=5), LINE[:, None], 5),
     "duchon_periodic": (
-        lambda: Duchon(centers=np.arange(6.0), periodic_per_axis=(True,)), 3 * LINE[:, None], 6,
+        lambda: Duchon(centers=np.linspace(0.0, 5.0, 6)[:-1], periods=(5.0,)), 7 * LINE[:, None], 5,
+    ),
+    # The two ends of a closed grid are one center.
+    "duchon_closed_grid": (
+        lambda: Duchon(centers=np.arange(6.0), periods=(5.0,)), 3 * LINE[:, None], 5,
+    ),
+    "duchon_cylinder": (lambda: Duchon(centers=DUCHON_CENTERS, periods=(1.0, None)), PLANE, 9),
+    "duchon_torus": (lambda: Duchon(centers=DUCHON_CENTERS, periods=(1.0, 2.0)), PLANE, 9),
+    "duchon_thin_plate": (lambda: Duchon(centers=DUCHON_CENTERS, power=0.0), PLANE, 9),
+    "duchon_blended": (lambda: Duchon(centers=DUCHON_CENTERS, length_scale=0.7), PLANE, 9),
+    "duchon_five_axes": (
+        lambda: Duchon(centers=RNG.uniform(size=(12, 5))), RNG.uniform(size=(5, 5)), 12,
     ),
     "duchon_order_3": (lambda: Duchon(centers=RNG.uniform(size=(8, 2)), m=3), PLANE, 8),
     # The design of a fit drops a nearly dependent column here; its derivatives do not (#2097).
@@ -191,3 +203,48 @@ def test_wrong_coordinates_are_named() -> None:
         Matern().evaluate(LINE)
     with pytest.raises(NotImplementedError, match="Categorical has no basis outside a fit"):
         gamfit.smooth.Categorical().evaluate(LINE)
+
+
+@pytest.mark.parametrize("periods", [None, (1.0,)])
+def test_a_duchon_penalty_is_the_integral_of_the_squared_second_derivative(periods: Any) -> None:
+    spec = Duchon(centers=np.array([0.0, 0.1, 0.35, 0.5, 0.8, 0.95]), periods=periods)
+    points = (np.arange(20000) + 0.5) / 20000
+    bend = spec.hessian(points)[:, :, 0, 0]
+    penalty = spec.penalty()
+    np.testing.assert_allclose(bend.T @ bend / len(points), penalty, atol=1e-6 * penalty.max())
+
+
+@pytest.mark.parametrize("options", [{}, {"length_scale": 1.0}, {"m": 3}, {"m": 1}])
+@pytest.mark.parametrize("d", [1, 2, 3, 8, 16])
+def test_a_duchon_penalty_frees_only_the_polynomials_below_the_order(
+    d: int, options: dict[str, Any]
+) -> None:
+    """The penalty once freed other polynomials than the basis (#880), and was indefinite with a
+    length scale in many dimensions (#1424).
+    """
+    order = options.get("m", 2)
+    if order == 3 and d > 3:
+        pytest.skip("more polynomials than centers")
+    spec = Duchon(centers=np.random.default_rng(d).uniform(-1.0, 1.0, (4 * d + 12, d)), **options)
+    penalty = spec.penalty()
+    assert penalty.shape == (spec.basis_size, spec.basis_size) == (4 * d + 12, 4 * d + 12)
+    np.testing.assert_array_equal(penalty, penalty.T)
+    eigenvalues = np.linalg.eigvalsh(penalty)
+    assert eigenvalues[0] >= -1e-9 * eigenvalues[-1]
+    free = {1: 1, 2: d + 1, 3: (d + 1) * (d + 2) // 2}[order]
+    # The norm of a polynomial is an exact zero: its row and column are empty.
+    assert int((~penalty.any(axis=0)).sum()) == free
+
+
+def test_a_fit_uses_the_basis_that_the_smooth_evaluates() -> None:
+    """With a length scale the fit kept the fractional power that a blended kernel refuses."""
+    rng = np.random.default_rng(3)
+    x, z = rng.uniform(size=(2, 200))
+    frame = {"x": x, "z": z, "y": np.sin(5 * x) * z + 0.05 * rng.standard_normal(200)}
+    for options in ({}, {"length_scale": 0.5}, {"power": 0.0}, {"m": 3}):
+        spec = Duchon(centers=DUCHON_CENTERS, **options)
+        model = gamfit.fit(frame, "y ~ duchon(x, z)", smooths={("x", "z"): spec})
+        design = np.column_stack([np.ones(200), spec.evaluate(x, z)])
+        fitted = np.asarray(model.predict(frame), dtype=float)
+        inside = design @ np.linalg.lstsq(design, fitted, rcond=None)[0]
+        np.testing.assert_allclose(inside, fitted, atol=1e-7)

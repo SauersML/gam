@@ -126,3 +126,18 @@ def test_firth_preserves_fittability_of_the_plain_binomial_model(seed):
         predicted = np.asarray(fit.predict(data, return_type="pandas")["posterior_mean"])
         assert np.isfinite(predicted).all()
         assert np.corrcoef(predicted, probability)[0, 1] > 0.80
+
+
+def test_cached_adjoint_cannot_drop_an_identity_penalty_mode():
+    t = np.linspace(0.1, 0.9, 12)
+    powers = np.arange(5)
+    x = t[:, None] ** powers * 10.0 ** -powers
+    y = np.sin(9 * t)[:, None]
+    penalty = np.eye(5)
+    fit = gamfit.reml.gaussian_reml_fit(x, y, penalty)
+    assert fit["cache_penalty_rank"] == 5
+    corrupted = dict(fit, cache_penalty_rank=4, cache_nullity=1)
+    with pytest.raises(gamfit.errors.GamfitError, match="null modes must be exactly zero"):
+        gamfit.reml.gaussian_reml_fit_backward(
+            x, y, penalty, grad_reml_score=1.0, forward_state=corrupted
+        )

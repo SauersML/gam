@@ -4,7 +4,7 @@ Each test pins a behaviour that used to be decided in ``gamfit/*.py`` and is
 now decided by one Rust function shared with the CLI and the formula front
 door:
 
-* ``bspline_basis`` / ``duchon_basis`` with no size used a Python ``K = 10``,
+* ``bspline_basis`` and the Duchon basis with no size used a Python ``K = 10``,
   so ``bspline_basis(x)`` had 14 columns where ``s(x)`` builds 12 (or fewer
   on sparse data). They now take the formula default from Rust.
 * The multinomial alias set lived in a Python ``set`` literal next to a second
@@ -60,10 +60,8 @@ def test_periodic_bspline_basis_default_has_the_cyclic_formula_dimension() -> No
 
 def test_duchon_default_centers_are_not_coarser_than_the_default_spline() -> None:
     t = np.linspace(-1.0, 1.0, 400)
-    centers = _api._resolve_centers(None, t)
-    assert centers.ndim == 1
-    assert len(centers) >= _formula_default_open_dim(t)
-    assert len(_api._resolve_centers(7, t)) == 7
+    for centers, least in ((None, _formula_default_open_dim(t)), (7, 7)):
+        assert gamfit.smooth.Duchon(centers=centers).evaluate(t).shape[1] >= least
 
 
 def test_duchon_basis_size_without_centers_is_data_dependent() -> None:
