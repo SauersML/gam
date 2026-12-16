@@ -942,44 +942,6 @@ pub struct ExactFullConformalInterval {
 }
 
 impl ExactFullConformalSubstrate {
-    /// Build the substrate from the training design, response, prior weights,
-    /// the converged penalized normal matrix `M₀ = XᵀX + Sλ` and the fit's
-    /// smoothing-parameter count. Recovers the frozen penalty `Sλ = M₀ − XᵀX`
-    /// once. Rejects non-unit prior weights and shape mismatches, identically to
-    /// the rest of this module.
-    pub fn from_design_unit_weight_normal_matrix(
-        x: &Array2<f64>,
-        y: &Array1<f64>,
-        prior_weights: &Array1<f64>,
-        m: &Array2<f64>,
-        penalty_count: usize,
-    ) -> Result<Self, String> {
-        let n = x.nrows();
-        let p = x.ncols();
-        if y.len() != n || prior_weights.len() != n {
-            return Err("exact full conformal substrate: row-count mismatch".to_string());
-        }
-        if m.nrows() != p || m.ncols() != p {
-            return Err("exact full conformal substrate: normal-matrix shape mismatch".to_string());
-        }
-        if prior_weights.iter().any(|&w| w != 1.0) {
-            return Err(
-                "exact full conformal requires unit prior weights: a reweighted training row \
-                 is not exchangeable with the test row, so the finite-sample coverage proof \
-                 does not apply"
-                    .to_string(),
-            );
-        }
-        // Sλ = M₀ − XᵀX (frozen at the fitted smoothing parameters).
-        let s_lambda = m - &x.t().dot(x);
-        Ok(Self {
-            x: x.clone(),
-            y: y.clone(),
-            s_lambda,
-            penalty_count,
-        })
-    }
-
     /// Coefficient dimension `p`.
     pub fn p(&self) -> usize {
         self.x.ncols()

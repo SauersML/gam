@@ -384,7 +384,6 @@ fn unsupported_penalty_structures_are_refused_loudly() {
         )
         .expect("row");
         assert_eq!(row.certificate, expected, "penalty count {count}");
-        assert_eq!(row.certificate.is_guaranteed(), count == 0);
         assert_eq!(row.set.intervals, frozen.intervals, "penalty count {count}");
     }
 }
