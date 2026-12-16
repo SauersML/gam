@@ -164,49 +164,6 @@ impl RiemannianManifold for ProductManifold {
     ) -> GeometryResult<Array1<f64>> {
         self.blockwise("Product projection", &[point, vec], |c, p| c.project_tangent(p[0], p[1]))
     }
-
-    /// The product metric is block-diagonal across the factors, so the
-    /// Riemannian gradient raises **independently within each block**: a factor
-    /// with a genuine (non-identity) metric — an affine-invariant SPD component —
-    /// must use *its own* metric-raising, not a global tangent projection.
-    /// Delegating per block keeps every factor's gradient first-order correct
-    /// (issue #955) rather than silently applying the embedded projection across
-    /// the whole product.
-    fn riemannian_gradient(
-        &self,
-        point: ArrayView1<'_, f64>,
-        euclidean_grad: ArrayView1<'_, f64>,
-    ) -> GeometryResult<Array1<f64>> {
-        self.blockwise("Product gradient", &[point, euclidean_grad], |c, p| c.riemannian_gradient(p[0], p[1]))
-    }
-
-    /// Each factor retracts its own block with its own retraction.
-    fn retract(
-        &self,
-        point: ArrayView1<'_, f64>,
-        tangent_vec: ArrayView1<'_, f64>,
-    ) -> GeometryResult<Array1<f64>> {
-        self.blockwise("Product retraction", &[point, tangent_vec], |c, p| c.retract(p[0], p[1]))
-    }
-
-    /// Second order exactly when every factor's retraction is.
-    fn retraction_is_second_order(&self) -> bool {
-        self.components.iter().all(|c| c.retraction_is_second_order())
-    }
-
-    /// Block-diagonal: each factor turns its own block of the Euclidean derivatives
-    /// Riemannian.
-    fn riemannian_hessian(
-        &self,
-        point: ArrayView1<'_, f64>,
-        euclidean_grad: ArrayView1<'_, f64>,
-        euclidean_hessian_product: ArrayView1<'_, f64>,
-        tangent: ArrayView1<'_, f64>,
-    ) -> GeometryResult<Array1<f64>> {
-        self.blockwise("Product Hessian", &[point, euclidean_grad, euclidean_hessian_product, tangent], |c, p| {
-            c.riemannian_hessian(p[0], p[1], p[2], p[3])
-        })
-    }
 }
 
 #[cfg(test)]

@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **`gam-geometry` no longer has a trust region.** Nothing in gam minimized over a manifold with it
+  any more. `RiemannianTrustRegion`, `RiemannianObjective`, `TrustRegionTermination` and the
+  methods of `RiemannianManifold` that served only them (`retract`, `retraction_is_second_order`,
+  `riemannian_gradient`, `riemannian_hessian`) are gone. `opt::RiemannianTrustRegion` is the
+  method itself and stays; steps along a geodesic are `exp_map`.
+
 - **Default smooths are refitted with a larger basis only when the fit in hand gives a reason.** A
   model whose first basis was already large enough used to be fitted up to four more times, each time
   with more columns, and then kept its first fit. An `s(x)` now reads from the finished fit whether

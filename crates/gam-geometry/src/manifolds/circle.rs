@@ -56,14 +56,4 @@ impl RiemannianManifold for CircleManifold {
         check_len("Circle metric tangent", tangent.len(), 1)?;
         Ok(tangent.to_owned())
     }
-
-    /// Flat unit metric: the Riemannian gradient is the ambient gradient (the
-    /// angular tangent line is the whole 1-D ambient space).
-    fn riemannian_gradient(
-        &self,
-        point: ArrayView1<'_, f64>,
-        euclidean_grad: ArrayView1<'_, f64>,
-    ) -> GeometryResult<Array1<f64>> {
-        self.project_tangent(point, euclidean_grad)
-    }
 }

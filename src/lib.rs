@@ -172,8 +172,7 @@ pub use gam_problem::{
 pub use gam_runtime::resource::{MatrixMaterializationError, ResourcePolicy};
 pub use geometry::{
     CircleManifold, EuclideanManifold, GeometryError, GeometryResult, ProductManifold,
-    RiemannianManifold, RiemannianObjective, RiemannianTrustRegion, SpdManifold, SphereManifold,
-    StiefelManifold, TorusManifold,
+    RiemannianManifold, SpdManifold, SphereManifold, StiefelManifold, TorusManifold,
 };
 pub use inference::hmc_io as hmc;
 pub use inference::{generative, model_comparison, probability, quadrature, sample};

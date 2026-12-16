@@ -1,4 +1,4 @@
-use gam::geometry::{CircleManifold, EuclideanManifold, GrassmannManifold, ProductManifold, RiemannianManifold, RiemannianObjective, RiemannianTrustRegion, SpdManifold, SphereManifold, StiefelManifold, TorusManifold};
+use gam::geometry::{CircleManifold, EuclideanManifold, GrassmannManifold, ProductManifold, RiemannianManifold, SpdManifold, SphereManifold, StiefelManifold, TorusManifold};
 use ndarray::{Array1, Array2, array};
 
 fn norm(v: &Array1<f64>) -> f64 {
@@ -56,41 +56,6 @@ fn spd_affine_metric_tensor_should_be_symmetric() {
 }
 
 #[test]
-fn grassmann_retract_should_be_right_orthogonally_invariant() {
-    let m = GrassmannManifold::new(2, 4).unwrap();
-    let y = array![1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
-    let xi = array![0.0, 0.0, 0.0, 0.0, 0.2, -0.1, -0.1, 0.2];
-    let r = array![0.0, -1.0, 1.0, 0.0];
-    let y_r = {
-        let y_mat = Array2::from_shape_vec((4, 2), y.to_vec()).unwrap();
-        let r_mat = Array2::from_shape_vec((2, 2), r.to_vec()).unwrap();
-        (y_mat.dot(&r_mat)).into_raw_vec_and_offset().0
-    };
-    let xi_r = {
-        let xi_mat = Array2::from_shape_vec((4, 2), xi.to_vec()).unwrap();
-        let r_mat = Array2::from_shape_vec((2, 2), r.to_vec()).unwrap();
-        (xi_mat.dot(&r_mat)).into_raw_vec_and_offset().0
-    };
-    let a = m
-        .retract(
-            Array1::from_vec(y.to_vec()).view(),
-            Array1::from_vec(xi.to_vec()).view(),
-        )
-        .unwrap();
-    let b = m
-        .retract(Array1::from_vec(y_r).view(), Array1::from_vec(xi_r).view())
-        .unwrap();
-    let a_mat = Array2::from_shape_vec((4, 2), a.to_vec()).unwrap();
-    let b_mat = Array2::from_shape_vec((4, 2), b.to_vec()).unwrap();
-    let proj_a = a_mat.dot(&a_mat.t());
-    let proj_b = b_mat.dot(&b_mat.t());
-    assert!(
-        frob(&(proj_a - proj_b)) < 1.0e-8,
-        "Grassmann retraction should be invariant under right multiplication by orthogonal matrices"
-    );
-}
-
-#[test]
 fn stiefel_tangent_projection_should_satisfy_skew_constraint() {
     let m = StiefelManifold::new(2, 4).unwrap();
     let y = array![1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
@@ -107,14 +72,14 @@ fn stiefel_tangent_projection_should_satisfy_skew_constraint() {
 }
 
 #[test]
-fn torus_retract_should_wrap_to_half_open_interval() {
+fn torus_exp_should_wrap_to_half_open_interval() {
     let m = TorusManifold::new(1);
     let p = array![std::f64::consts::PI - 1.0e-12];
     let xi = array![2.0e-12];
-    let out = m.retract(p.view(), xi.view()).unwrap();
+    let out = m.exp_map(p.view(), xi.view()).unwrap();
     assert!(
         out[0] < std::f64::consts::PI,
-        "Torus retract must wrap angles into [-pi, pi) so +pi is excluded"
+        "Torus exp must wrap angles into [-pi, pi) so +pi is excluded"
     );
 }
 
@@ -124,23 +89,23 @@ fn circle_should_match_torus_semantics_for_one_dimension() {
     let t = TorusManifold::new(1);
     let p = array![2.8];
     let xi = array![0.9];
-    let c_out = c.retract(p.view(), xi.view()).unwrap();
-    let t_out = t.retract(p.view(), xi.view()).unwrap();
+    let c_out = c.exp_map(p.view(), xi.view()).unwrap();
+    let t_out = t.exp_map(p.view(), xi.view()).unwrap();
     assert!(
         (c_out[0] - t_out[0]).abs() < 1.0e-12,
-        "Circle manifold should be semantically identical to one-dimensional torus retraction"
+        "Circle manifold should be semantically identical to the one-dimensional torus"
     );
 }
 
 #[test]
-fn product_retract_should_equal_componentwise_retracts() {
+fn product_exp_should_equal_componentwise_exps() {
     let p = ProductManifold::new(vec![
         Box::new(EuclideanManifold::new(2)),
         Box::new(CircleManifold::new()),
     ]);
     let base = array![1.0, -2.0, 2.9];
     let xi = array![0.5, 0.5, 0.5];
-    let out = p.retract(base.view(), xi.view()).unwrap();
+    let out = p.exp_map(base.view(), xi.view()).unwrap();
     let expected = array![
         1.5,
         -1.5,
@@ -149,53 +114,7 @@ fn product_retract_should_equal_componentwise_retracts() {
     ];
     assert!(
         norm(&(out - expected)) < 1.0e-12,
-        "Product manifold retract should be the Cartesian product of factor retractions"
-    );
-}
-
-#[test]
-fn trust_region_step_should_never_exceed_radius() {
-    let m = EuclideanManifold::new(2);
-    struct RecordingQuadObjective {
-        h: Array2<f64>,
-        evaluated_points: Vec<Array1<f64>>,
-    }
-    impl RiemannianObjective for RecordingQuadObjective {
-        fn value_gradient(
-            &mut self,
-            point: ndarray::ArrayView1<'_, f64>,
-        ) -> gam::geometry::GeometryResult<(f64, Array1<f64>)> {
-            self.evaluated_points.push(point.to_owned());
-            let hp = self.h.dot(&point.to_owned());
-            Ok((0.5 * point.dot(&hp), hp))
-        }
-    }
-    let mut obj = RecordingQuadObjective {
-        h: array![[1.0, 0.0], [0.0, 1.0]],
-        evaluated_points: Vec::new(),
-    };
-    let opt = RiemannianTrustRegion {
-        radius: 0.05,
-        value_band: f64::EPSILON,
-        max_iter: 1,
-        grad_tol: 0.0,
-    };
-    let x0 = array![1.0, 0.0];
-    let error = opt
-        .minimize(&m, &mut obj, x0.view())
-        .expect_err("one radius-limited step cannot certify this nonstationary point");
-    assert!(matches!(
-        error,
-        gam::geometry::GeometryError::NonConvergence { .. }
-    ));
-    let step_norm = obj
-        .evaluated_points
-        .iter()
-        .map(|point| norm(&(point - &x0)))
-        .fold(0.0_f64, f64::max);
-    assert!(
-        step_norm <= 0.05 + 1.0e-12,
-        "Trust-region proposed step must stay within the trust radius"
+        "Product manifold exp should be the Cartesian product of the factors' exps"
     );
 }
 
