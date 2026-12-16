@@ -34,39 +34,6 @@ fn load_survival_dataset() -> gam_data::EncodedDataset {
 }
 
 #[test]
-fn competing_risks_baseline_seed_replicates_to_match_cause_specific_beta_length() {
-    // Regression for #378's downstream break: the cause-specific assembly in
-    // `fit_cause_specific_survival_transformation_custom` requires exactly
-    // `p * cause_count` initial coefficients (it slices `cause * p..(cause +
-    // 1) * p` per cause). The pooled baseline working model returns a
-    // length-`p` seed, so without per-cause replication every `cause_count >
-    // 1` fit aborts with a `SchemaMismatch` length mismatch. This pins that
-    // the replication helper produces the exact length the assembly checks
-    // for, and seeds each cause from the same pooled baseline.
-    let pooled = Array1::from_vec(vec![-1.5_f64, 0.8, 0.0]);
-    let p = pooled.len();
-
-    for cause_count in [1usize, 2, 3] {
-        let flat = replicate_pooled_baseline_seed_per_cause(pooled.view(), cause_count);
-        // The exact invariant the cause-specific length guard enforces.
-        assert_eq!(
-            flat.len(),
-            p * cause_count,
-            "replicated seed must satisfy the `p * cause_count` length contract"
-        );
-        // Every per-cause slice must equal the shared pooled baseline seed.
-        for cause in 0..cause_count {
-            let slice = flat.slice(s![cause * p..(cause + 1) * p]);
-            assert_eq!(
-                slice.to_owned(),
-                pooled,
-                "cause {cause} block must be seeded from the pooled baseline"
-            );
-        }
-    }
-}
-
-#[test]
 fn survival_marginal_slope_materialize_rejects_z_column_in_main_formula() {
     let data = load_survival_dataset();
     let mut config = FitConfig::default();

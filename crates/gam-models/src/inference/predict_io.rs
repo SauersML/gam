@@ -387,7 +387,7 @@ struct BernoulliMarginalSlopeSavedAloAffineState {
 /// link_dev gets `[marginal | slope | score_warp_design(z)]` when the
 /// fit-time identifiability stage threaded the score-warp basis in as a
 /// flex-evaluation anchor). These layouts must match the column order
-/// `install_compiled_flex_block_into_runtime` used at fit time.
+/// the fit-time install used at fit time.
 #[derive(Default)]
 struct BmsAnchorCorrections {
     /// `[marginal | slope]` at predict rows. `Some` whenever any
@@ -505,7 +505,7 @@ impl BernoulliMarginalSlopePredictor {
         };
 
         // Link-deviation anchor layout matches the fit-time stacking in
-        // `install_compiled_flex_block_into_runtime`: parametric
+        // the fit-time install: parametric
         // columns first, then (if a FlexEvaluation component is present)
         // the score-warp runtime's reparameterised basis at predict rows.
         let (link_dev_anchor_rows, link_dev) = if needs_link {
