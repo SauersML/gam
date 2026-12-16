@@ -17,7 +17,7 @@ use gam_models::survival::lognormal_kernel::{FrailtyScale, FrailtySpec, HazardLo
 use gam_models::survival::{
     CauseSpecificSurvivalAloRowInput, LatentBinaryAloRowInput, LatentSurvivalAloRowInput,
     LatentSurvivalAloSigma, SurvivalLikelihoodMode, SurvivalLocationScaleAloRowInput,
-    SurvivalLocationScaleAloTimeWiggleInput, SurvivalLocationScaleAloWiggleInput,
+    SurvivalLocationScaleAloWiggleInput,
     SurvivalMarginalSlopeSavedAloReplayInput, cause_specific_survival_alo_row_geometry,
     latent_binary_alo_row_geometry, latent_survival_alo_row_geometry,
     replay_saved_survival_marginal_slope_alo, require_saved_survival_likelihood_mode,
@@ -2626,7 +2626,7 @@ fn compute_saved_location_scale_survival_alo(
         });
         let time_wiggle_row = time_wiggle_rows.as_ref().map(
             |(entry, entry_d1, entry_d2, entry_d3, exit, exit_d1, exit_d2, exit_d3)| {
-                SurvivalLocationScaleAloTimeWiggleInput {
+                SurvivalLocationScaleAloWiggleInput {
                     beta: time_wiggle_beta,
                     entry_basis: entry.as_slice().expect("basis row contiguous"),
                     entry_basis_d1: entry_d1.as_slice().expect("basis row contiguous"),

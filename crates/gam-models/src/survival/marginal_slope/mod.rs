@@ -85,7 +85,7 @@ pub(crate) use gam_solve::pirls::LinearInequalityConstraints;
 pub(crate) use crate::probability::signed_probit_logcdf_and_mills_ratio;
 
 pub(crate) use crate::fit_orchestration::drivers::{
-    ExactJointEfsEvaluation, ExactJointEvaluation, ExactJointHyperSetup, ExactJointRefusal,
+    ExactJointEvaluation, ExactJointHyperSetup, ExactJointRefusal,
     SpatialFitProvenance, SpatialLengthScaleOptimizationResult,
     build_term_collection_designs_and_freeze_joint, optimize_spatial_length_scale_exact_joint_typed,
     spatial_length_scale_term_indices,
@@ -109,6 +109,7 @@ pub(crate) use std::sync::Arc;
 
 mod alo_replay;
 mod anchor;
+mod baseline_start;
 mod block_jacobians;
 mod block_layout;
 mod calibration;
@@ -157,6 +158,7 @@ mod timewiggle_geometry;
 
 pub use alo_replay::*;
 pub(crate) use anchor::*;
+pub(crate) use baseline_start::*;
 pub(crate) use block_jacobians::*;
 pub(crate) use block_layout::*;
 pub use error::*;

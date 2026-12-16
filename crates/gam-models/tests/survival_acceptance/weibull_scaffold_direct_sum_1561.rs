@@ -1,7 +1,7 @@
 //! A Weibull baseline adds `k (ln t − ln λ)` to the transformation model. The I-spline basis holds
 //! `ln t` in a direction without a penalty, so `k` and `λ` changed nothing, and the fit depended on
-//! where their search ended (#1561, docs/convergence_theory/transformation-survival.md, theorem
-//! 5.1). There is no search now, and the fit is the one with the linear baseline.
+//! where their search ended (#1561). There is no search now, and the fit is the one with the linear
+//! baseline.
 
 use csv::StringRecord;
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
