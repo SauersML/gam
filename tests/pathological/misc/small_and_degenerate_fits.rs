@@ -108,19 +108,19 @@ fn small_fits_are_finite_and_repeatable() {
                 let what = format!("{family} y ~ {terms}, {n} rows, {defect:?}, seed {seed}");
                 eprintln!("{what}");
                 let columns = sample(family, defect, two, n, seed);
-                match fit(terms, family, &columns) {
-                    Ok(FitResult::Standard(one)) => {
-                        fitted += 1;
-                        faults.extend(fault(&one, &columns).map(|why| format!("{what}: {why}")));
-                        let again = fit(terms, family, &columns);
-                        if !again.is_ok_and(|again| same(&one, &again)) {
-                            faults.push(format!("{what}: the second fit is another one"));
-                        }
-                    }
+                let one = match fit(terms, family, &columns) {
+                    Ok(FitResult::Standard(one)) => one,
                     Err(error) if n == 40 && defect == Defect::None => {
                         faults.push(format!("{what}: refused, {error}"));
+                        continue;
                     }
-                    Ok(_) | Err(_) => {}
+                    // Fewer rows or a defect may be refused.
+                    Ok(_) | Err(_) => continue,
+                };
+                fitted += 1;
+                faults.extend(fault(&one, &columns).map(|why| format!("{what}: {why}")));
+                if !fit(terms, family, &columns).is_ok_and(|again| same(&one, &again)) {
+                    faults.push(format!("{what}: the second fit is another one"));
                 }
             }
         }

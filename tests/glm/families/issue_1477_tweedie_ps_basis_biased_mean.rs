@@ -22,8 +22,6 @@
 //! worse than gam's own `cr` by more than 40% (isolating the ps path). This test
 //! FAILS on current `main` and is the gate the non-Gaussian PS fix must turn green.
 
-use super::issue_2026_tweedie_estimated_power::gamma_sample;
-use super::issue_2026_tweedie_estimated_power::poisson_sample;
 use crate::common::dataset as encode;
 use gam::data::EncodedDataset;
 use gam::matrix::LinearOperator;
@@ -33,8 +31,51 @@ use gam::{FitConfig, FitResult, StandardFitResult, fit_from_formula, init_parall
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
-use rand_distr::{Distribution, Uniform};
+use rand_distr::{Distribution, Normal, Uniform};
 use std::f64::consts::TAU;
+
+/// Knuth Poisson sampler — adequate for the small-λ Tweedie DGP.
+fn poisson_sample(lambda: f64, rng: &mut StdRng, unif: &Uniform<f64>) -> u32 {
+    if lambda <= 0.0 {
+        return 0;
+    }
+    let l = (-lambda).exp();
+    let mut k = 0u32;
+    let mut p = 1.0;
+    loop {
+        p *= unif.sample(rng);
+        if p <= l {
+            return k;
+        }
+        k += 1;
+        if k > 10_000 {
+            return k;
+        }
+    }
+}
+
+/// Marsaglia–Tsang gamma sampler (shape > 0) with the given scale.
+fn gamma_sample(shape: f64, scale: f64, rng: &mut StdRng) -> f64 {
+    let normal = Normal::new(0.0, 1.0).expect("normal");
+    let unif = Uniform::new(0.0_f64, 1.0).expect("uniform");
+    if shape < 1.0 {
+        let u: f64 = unif.sample(rng);
+        return gamma_sample(shape + 1.0, scale, rng) * u.powf(1.0 / shape);
+    }
+    let d = shape - 1.0 / 3.0;
+    let c = 1.0 / (9.0 * d).sqrt();
+    loop {
+        let z: f64 = normal.sample(rng);
+        let v = (1.0 + c * z).powi(3);
+        if v <= 0.0 {
+            continue;
+        }
+        let u: f64 = unif.sample(rng);
+        if u.ln() < 0.5 * z * z + d - d * v + d * v.ln() {
+            return d * v * scale;
+        }
+    }
+}
 
 const N: usize = 400;
 const P_TRUE: f64 = 1.5;
