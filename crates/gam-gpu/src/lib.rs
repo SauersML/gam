@@ -199,22 +199,6 @@ pub fn configure_global_policy(policy: GpuPolicy) {
     }
 }
 
-/// True when direct solver GPU entry points should be attempted.
-///
-/// `Auto` attempts CUDA only after the runtime probe finds a usable device.
-/// `Off` pins the process to CPU. `Required` attempts the GPU path so missing
-/// runtime/backend support becomes an explicit error at the callee instead of
-/// an implicit CPU route.
-#[inline]
-pub fn cuda_selected() -> Result<bool, GpuError> {
-    match global_policy() {
-        GpuPolicy::Off => Ok(false),
-        policy @ (GpuPolicy::Auto | GpuPolicy::Required) => {
-            Ok(device_runtime::GpuRuntime::resolve(policy)?.is_some())
-        }
-    }
-}
-
 /// Joint eligibility state for a GPU kernel at the call site.
 ///
 /// Callers construct exactly one variant, which encodes both the compile-time
@@ -632,37 +616,13 @@ mod policy_tests {
     }
 
     #[test]
-    fn pirls_loop_admission_requires_runtime_size_and_known_family() {
-        use crate::policy::{PirlsLoopAdmission, PirlsLoopCurvatureKind, PirlsLoopFamilyKind};
-        let pol = GpuDispatchPolicy::default();
-        let base = PirlsLoopAdmission {
-            n: 80_000,
-            p: 44,
-            family: Some(PirlsLoopFamilyKind::BernoulliLogit),
-            curvature: PirlsLoopCurvatureKind::Fisher,
-            gpu_available: true,
-        };
-        assert!(pol.should_use_gpu_pirls_loop(base));
-        // No runtime → never dispatch.
-        assert!(!pol.should_use_gpu_pirls_loop(PirlsLoopAdmission {
-            gpu_available: false,
-            ..base
-        }));
-        // Below dense-work floor.
-        assert!(!pol.should_use_gpu_pirls_loop(PirlsLoopAdmission { n: 1_000, ..base }));
-        // Small n with large p is admitted because 2*n*p^2 clears the work floor.
-        assert!(pol.should_use_gpu_pirls_loop(PirlsLoopAdmission {
-            n: 2_000,
-            p: 2_048,
-            ..base
-        }));
-        // Below column floor.
-        assert!(!pol.should_use_gpu_pirls_loop(PirlsLoopAdmission { p: 8, ..base }));
-        // Custom family (not in 6 JIT-cached set) declines.
-        assert!(!pol.should_use_gpu_pirls_loop(PirlsLoopAdmission {
-            family: None,
-            ..base
-        }));
+    fn a_device_hessian_needs_enough_dense_work_and_enough_columns() {
+        let policy = GpuDispatchPolicy::default();
+        assert!(policy.dense_hessian_work_target_is_gpu(80_000, 44));
+        assert!(!policy.dense_hessian_work_target_is_gpu(1_000, 44));
+        // The work is `2np²`, so few rows with many columns qualify.
+        assert!(policy.dense_hessian_work_target_is_gpu(2_000, 2_048));
+        assert!(!policy.dense_hessian_work_target_is_gpu(80_000, 8));
     }
 
     #[test]

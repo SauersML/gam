@@ -10,7 +10,7 @@ use gam::gpu::{configure_global_policy, GpuPolicy};
 configure_global_policy(GpuPolicy::Auto);  // Auto (default) | Off | Required
 ```
 
-`cuda_selected()` returns a `Result<bool, GpuError>` at each dispatch point: `Auto` returns `Ok(false)` only for typed absence, `Off` returns `Ok(false)` without probing, and `Required` requires a device. Both Auto and Required preserve probe faults; Required additionally turns typed absence into `RequiredDeviceUnavailable`.
+Each dispatch point calls `GpuRuntime::resolve`: `Auto` returns `Ok(None)` only for typed absence, `Off` returns `Ok(None)` without probing, and `Required` needs a device: a fit on a host without one is refused before anything is fitted. Both Auto and Required preserve probe faults; Required additionally turns typed absence into `RequiredDeviceUnavailable`.
 
 Python callers control this through a single `"gpu"` key in the `config` dict, whose value is one of `"auto"` (default), `"off"`, or `"required"`:
 
@@ -31,7 +31,9 @@ import gamfit; CUDA probing happens lazily at runtime.
 
 ## Accelerated Paths
 
-`crates/gam-solve/src/gpu/pirls_gpu.rs` owns the dense PIRLS Newton step. It uploads the dense design and working weights through pinned host buffers, scales rows with cuBLAS `Ddgmm`, forms `X'WX` with cuBLAS `Dgemm`, adds the penalty Hessian with cuBLAS `Dgeam`, and factors the penalized Hessian with cuSOLVER `Dpotrf`. Newton directions use cuSOLVER `Dpotrs`; the log determinant is read from the Cholesky diagonal.
+P-IRLS runs on the CPU. The designs of formula fits are operators, which are never written out as
+one dense matrix, so there is nothing to keep on the device between its steps. Dense products of
+enough work, `X'WX` among them, go to cuBLAS through `gam-gpu/src/linalg_dispatch.rs`.
 
 `crates/gam-solve/src/gpu_kernels/arrow_schur.rs` owns the arrow-Schur latent-coordinate CUDA helpers. Dense Direct/SqrtBA solves use CUDA row-block Cholesky, Schur accumulation into the shared beta block, cuSOLVER for the reduced beta step, and row-local GPU back-substitution. Large matrix-free systems use the GPU Schur matvec hook instead of forming a dense shared beta factor.
 
@@ -65,10 +67,7 @@ The runtime policy switch is:
 crate::gpu::configure_global_policy(crate::gpu::GpuPolicy::Auto);
 ```
 
-The dense PIRLS path checks `cuda_selected()` before CPU `X'WX`
-assembly and before the stable dense Newton solve. The dense HVP
-evidence logdet also checks the same runtime switch before CPU
-eigendecomposition. Arrow-Schur selects dense CUDA helpers for dense
+Arrow-Schur selects dense CUDA helpers for dense
 Direct/SqrtBA solves and the GPU Schur matvec hook for large matrix-free
 PCG systems. The BMS marginal-slope FLEX row-Hessian path consults
 `row_primary_hessian_decision(model, n)`, which selects the device kernel
@@ -106,17 +105,3 @@ weights, and REML traces in `f64` to preserve CPU parity. The GPU
 dispatch policy defaults mixed precision to refinement: lower-precision
 work is accepted only behind residual/refinement checks, and the solver
 boundary uses `f64` before Cholesky or evidence derivatives are exposed.
-
-## Benchmarks
-
-The CUDA comparison harnesses live under `bench/cargo_benches/`:
-
-```text
-pirls_gpu_bench.rs
-```
-
-Each benchmark builds deterministic large-scale-shaped synthetic inputs and reports CPU reference timings next to the CUDA path.
-
-## Numerical Stability
-
-`tests/arrow_gpu/gpu/gpu_numerical_stability.rs` compares CPU and CUDA outputs across more than 20 deterministic SPD/PIRLS/REML cases when CUDA is available. The asserted tolerance is `1e-8` relative-or-absolute for Hessians, directions, log determinants, and REML score components.

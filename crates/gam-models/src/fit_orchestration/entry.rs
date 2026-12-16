@@ -4435,6 +4435,11 @@ fn materialize_impl<'a>(
         .resolve()
         .map_err(|reason| WorkflowError::InvalidConfig { reason })?;
     let config = &config;
+    if config.gpu_policy == gam_gpu::GpuPolicy::Required {
+        gam_gpu::device_runtime::GpuRuntime::require().map_err(|error| {
+            WorkflowError::InvalidConfig { reason: error.to_string() }
+        })?;
+    }
     gam_gpu::configure_global_policy(config.gpu_policy);
     let parsed = parse_formula(formula)?;
     data.validate_fit_boundary(&fit_required_columns(&parsed, config)?)?;
@@ -5366,6 +5371,21 @@ mod spline_scan_identifiability_routing_tests {
     fn centred_smooths_keep_the_scan() {
         assert!(routes_to_scan(""));
         assert!(routes_to_scan(", identifiability=\"sum_tozero\""));
+    }
+
+    /// `gpu="required"` on a host without a device is refused before anything is
+    /// fitted, on every route.
+    #[test]
+    fn a_required_device_that_is_absent_refuses_the_fit() {
+        use gam_gpu::{GpuPolicy, device_runtime::GpuRuntime};
+        if GpuRuntime::resolve(GpuPolicy::Auto).expect("device probe").is_none() {
+            let config = FitConfig { gpu_policy: GpuPolicy::Required, ..FitConfig::default() };
+            let refusal = materialize("y ~ s(x)", &trend_data(), &config)
+                .err()
+                .expect("no device");
+            assert!(matches!(refusal, WorkflowError::InvalidConfig { .. }), "{refusal}");
+            assert_eq!(gam_gpu::global_policy(), GpuPolicy::Auto);
+        }
     }
 
     /// `identifiability="linear"` removes the `x` direction, which the scan's
