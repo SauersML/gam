@@ -75,9 +75,7 @@ use gam_terms::smooth::build_term_collection_design;
 
 use crate::survival::PenaltyBlock;
 
-use gam_terms::latent::{
-    AuxPriorFamily, AuxPriorStrength, LatentCoordValues, LatentIdMode, LatentManifold,
-};
+use gam_terms::latent::{AuxPriorFamily, AuxPriorStrength, LatentCoordValues, LatentIdMode};
 
 use gam_problem::{
     InverseLink, LatentCLogLogState, LikelihoodSpec, LinkFunction, MixtureLinkSpec,

@@ -27,14 +27,16 @@
     use it, since it needs the derivatives of a decoder that a fit does not have.
   - **Manifolds.** `gamfit.geometry` is gone; `gamfit.manifolds` has every manifold once, with
     `Product(...)` for products and cylinders. All of them have `distance`, and torch and JAX can
-    differentiate `exp` on `Poincare` too. `Poincare.project` is gone.
-  - **Latent coordinates.** `LatentCoord` has no `manifold=` and no `retraction=`: the smooth that
-    takes the latent says where its coordinates repeat. A latent of a sphere smooth was kept on the
-    unit circle instead of on latitudes and longitudes, and one of a smooth with several periodic
-    axes was not wrapped. The derivative that moves the points was wrong for a closed axis of a
-    Duchon or tensor smooth, a cubic regression margin, a fractional Duchon power and scales per
-    axis; it now comes from the same basis as the design, and spherical harmonics and `bs=cr`
-    have one too.
+    differentiate `exp` on `Poincare` too. `Poincare.project` is gone. `Poincare.distance` and
+    `log` lost digits for near points, half of them at a distance of 1e-8; they keep all now.
+  - **Latent coordinates.** `LatentCoord` has no `manifold=` and no `retraction=`. A coordinate is
+    a number on the line, which a periodic smooth repeats and which may walk over a pole of a
+    sphere. Before, the search ended half a period from its start and at the poles, the prior
+    jumped where a coordinate wrapped, and a latent of a sphere smooth was kept on the unit circle
+    instead of on latitudes and longitudes. The derivative that moves the points was wrong for a
+    closed axis of a Duchon or tensor smooth, a cubic regression margin, a fractional Duchon power
+    and scales per axis; it now comes from the same basis as the design, and spherical harmonics
+    and `bs=cr` have one too.
   - **Errors.** A check in the Python layer raises the same classes as the engine: `DataError` for
     the contents of a table, `FormulaError` for an argument, `SchemaMismatchError` for a table
     that does not fit the model. All are still `ValueError`.
@@ -51,7 +53,8 @@
   - Fixed in fits with a response on a manifold: the residual variance and the degrees of freedom
     counted the columns of the response instead of the directions it can move in, so `sigma2` was
     too small by a third for directions in space; covariance matrices were compared entry by entry,
-    so a change of units changed the model; and the estimate of a curvature ignored `weights`.
+    so a change of units changed the model; the estimate of a curvature ignored `weights`; and predictions of a `poincare` response stopped
+    at a distance of 12.2 from the base point without a word.
   - Fixed on the way: `Matern(centers=...)` in a fit pinned `nu` and `length_scale` at defaults of
     the Python class; the settings of a smooth with a factor `by=` reached only its first level;
     `te(z, x)` got the settings of its margins in the order of the table; `smooths=` was

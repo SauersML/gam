@@ -3504,7 +3504,6 @@ pub(crate) enum DerivativeMatrixStorage {
 /// total_dim square), which is why the two role-specific methods both live in
 /// one trait rather than two parallel traits.
 trait DerivativeStorageBackend {
-    fn resident_byte_count(&self) -> usize;
     fn design_nrows(&self) -> usize;
     fn design_ncols(&self) -> usize;
     fn penalty_dim(&self) -> usize;
@@ -3768,9 +3767,6 @@ impl EmbeddedDerivativeMatrix {
 }
 
 impl DerivativeStorageBackend for Array2<f64> {
-    fn resident_byte_count(&self) -> usize {
-        self.len().saturating_mul(std::mem::size_of::<f64>())
-    }
     fn design_nrows(&self) -> usize {
         Array2::nrows(self)
     }
@@ -3871,9 +3867,6 @@ impl DerivativeStorageBackend for Array2<f64> {
 }
 
 impl DerivativeStorageBackend for ZeroDerivativeMatrix {
-    fn resident_byte_count(&self) -> usize {
-        0
-    }
     fn design_nrows(&self) -> usize {
         self.rows
     }
@@ -4038,9 +4031,6 @@ impl DerivativeStorageBackend for ZeroDerivativeMatrix {
 }
 
 impl DerivativeStorageBackend for EmbeddedDerivativeMatrix {
-    fn resident_byte_count(&self) -> usize {
-        self.local.len().saturating_mul(std::mem::size_of::<f64>())
-    }
     fn design_nrows(&self) -> usize {
         self.local.nrows()
     }
@@ -4166,9 +4156,6 @@ impl DerivativeStorageBackend for EmbeddedDerivativeMatrix {
 }
 
 impl DerivativeStorageBackend for ImplicitDerivativeOp {
-    fn resident_byte_count(&self) -> usize {
-        0
-    }
     fn design_nrows(&self) -> usize {
         self.nrows()
     }
@@ -4301,9 +4288,6 @@ impl DerivativeStorageBackend for ImplicitDerivativeOp {
 }
 
 impl DerivativeStorageBackend for LatentCoordDerivativeOp {
-    fn resident_byte_count(&self) -> usize {
-        0
-    }
     fn design_nrows(&self) -> usize {
         self.derivative.rows()
     }
@@ -4461,10 +4445,6 @@ impl HyperDesignDerivative {
                 total_dim: total_cols,
             }),
         }
-    }
-
-    pub(crate) fn resident_byte_count(&self) -> usize {
-        storage_dispatch!(&self.storage, b => b.resident_byte_count())
     }
 
     pub(crate) fn nrows(&self) -> usize {
@@ -4633,10 +4613,6 @@ impl HyperPenaltyDerivative {
         }
     }
 
-    pub(crate) fn resident_byte_count(&self) -> usize {
-        storage_dispatch!(&self.storage, b => b.resident_byte_count())
-    }
-
     pub(crate) fn nrows(&self) -> usize {
         storage_dispatch!(&self.storage, b => b.penalty_dim())
     }
@@ -4711,26 +4687,6 @@ pub struct DirectionalHyperParam {
 }
 
 impl DirectionalHyperParam {
-    pub(crate) fn resident_byte_count(&self) -> usize {
-        let mut bytes = self.x_tau_original.resident_byte_count();
-        for component in &self.penalty_first_components {
-            bytes = bytes.saturating_add(component.matrix.resident_byte_count());
-        }
-        if let Some(entries) = self.x_tau_tau_original.as_ref() {
-            for entry in entries.iter().flatten() {
-                bytes = bytes.saturating_add(entry.resident_byte_count());
-            }
-        }
-        if let Some(rows) = self.penaltysecond_components.as_ref() {
-            for components in rows.iter().flatten() {
-                for component in components {
-                    bytes = bytes.saturating_add(component.matrix.resident_byte_count());
-                }
-            }
-        }
-        bytes
-    }
-
     pub(crate) fn canonicalize_penalty_components(
         components: Vec<(usize, HyperPenaltyDerivative)>,
     ) -> Result<Vec<PenaltyDerivativeComponent>, EstimationError> {

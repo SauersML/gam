@@ -639,11 +639,7 @@ pub(super) fn prepare_standard_latent_coord(
 
     let matrix = initial_latent_matrix(&spec, y)?;
     let id_mode = latent_id_mode(&spec)?;
-    let latent_values = Arc::new(LatentCoordValues::from_matrix_with_manifold(
-        matrix.view(),
-        id_mode,
-        LatentManifold::Euclidean,
-    ));
+    let latent_values = Arc::new(LatentCoordValues::new(matrix.view(), id_mode)?);
 
     let base_cols = data.values.ncols();
     let mut values = Array2::<f64>::zeros((data.values.nrows(), base_cols + spec.d));
@@ -730,80 +726,5 @@ pub(super) fn smooth_basis_feature_cols_for_latent(
             smooth_basis_feature_cols_for_latent(inner)
         }
         gam_terms::smooth::SmoothBasisSpec::FactorSmooth { .. } => None,
-    }
-}
-
-/// A circle for each axis with a period, and a line for each other axis.
-fn latent_axes(periods: impl Iterator<Item = Option<f64>>) -> LatentManifold {
-    let mut parts: Vec<LatentManifold> = periods
-        .map(|period| match period {
-            Some(period) => LatentManifold::Circle { period },
-            None => LatentManifold::Euclidean,
-        })
-        .collect();
-    if parts.iter().all(LatentManifold::is_euclidean) {
-        LatentManifold::Euclidean
-    } else if parts.len() == 1 {
-        parts.swap_remove(0)
-    } else {
-        LatentManifold::Product(parts)
-    }
-}
-
-fn spline_period(spec: &gam_terms::basis::BSplineBasisSpec) -> Option<f64> {
-    match &spec.knotspec {
-        gam_terms::basis::BSplineKnotSpec::PeriodicUniform { data_range, .. } => {
-            Some(data_range.1 - data_range.0)
-        }
-        _ => None,
-    }
-}
-
-/// Where the coordinates of a latent live: two latent points that the smooth cannot tell apart are
-/// one point.
-pub(super) fn latent_manifold_of_basis(
-    basis: &gam_terms::smooth::SmoothBasisSpec,
-) -> LatentManifold {
-    match basis {
-        gam_terms::smooth::SmoothBasisSpec::BSpline1D { spec, .. } => {
-            latent_axes(std::iter::once(spline_period(spec)))
-        }
-        gam_terms::smooth::SmoothBasisSpec::TensorBSpline { spec, .. } => {
-            latent_axes(spec.marginalspecs.iter().map(spline_period))
-        }
-        gam_terms::smooth::SmoothBasisSpec::Duchon { spec, .. } => {
-            latent_axes(spec.periodic.iter().flatten().copied())
-        }
-        gam_terms::smooth::SmoothBasisSpec::Matern { spec, .. } => {
-            latent_axes(spec.periodic.iter().flatten().copied())
-        }
-        gam_terms::smooth::SmoothBasisSpec::ThinPlate { spec, .. } => {
-            latent_axes(spec.periodic.iter().flatten().copied())
-        }
-        gam_terms::smooth::SmoothBasisSpec::Sphere { spec, .. } => {
-            let half_turn = if spec.radians { std::f64::consts::PI } else { 180.0 };
-            LatentManifold::Product(vec![
-                LatentManifold::Interval {
-                    lo: -0.5 * half_turn,
-                    hi: 0.5 * half_turn,
-                },
-                LatentManifold::Circle {
-                    period: 2.0 * half_turn,
-                },
-            ])
-        }
-        gam_terms::smooth::SmoothBasisSpec::BySmooth { smooth, .. } => {
-            latent_manifold_of_basis(smooth)
-        }
-        gam_terms::smooth::SmoothBasisSpec::ByVariable { inner, .. }
-        | gam_terms::smooth::SmoothBasisSpec::FactorSumToZero { inner, .. } => {
-            latent_manifold_of_basis(inner)
-        }
-        // Any chart point is a point of its own; the chart of a hyperbolic space ends at a ball,
-        // which the basis checks itself.
-        gam_terms::smooth::SmoothBasisSpec::ConstantCurvature { .. }
-        | gam_terms::smooth::SmoothBasisSpec::MeasureJet { .. }
-        | gam_terms::smooth::SmoothBasisSpec::Pca { .. }
-        | gam_terms::smooth::SmoothBasisSpec::FactorSmooth { .. } => LatentManifold::Euclidean,
     }
 }

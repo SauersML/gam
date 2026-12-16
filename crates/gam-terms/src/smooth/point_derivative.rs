@@ -23,6 +23,49 @@ struct Realization<'a> {
     constants: usize,
 }
 
+/// `points` as the data that a smooth reads, and the rows of which the first coordinate runs
+/// backwards there. A point may walk over a pole of a sphere, where a column of latitudes ends: 91
+/// degrees on one meridian are 89 degrees on the opposite one.
+fn as_data(spec: &SmoothBasisSpec, points: ArrayView2<'_, f64>) -> (Array2<f64>, Vec<usize>) {
+    let mut data = points.to_owned();
+    let mut backwards = Vec::new();
+    if let SmoothBasisSpec::Sphere { spec, .. } = spec {
+        let half_turn = if spec.radians { std::f64::consts::PI } else { 180.0 };
+        let pole = 0.5 * half_turn;
+        for (row, mut point) in data.rows_mut().into_iter().enumerate() {
+            if point[0].abs() <= pole {
+                continue;
+            }
+            let from_south = (point[0] + pole).rem_euclid(2.0 * half_turn);
+            if from_south <= half_turn {
+                point[0] = from_south - pole;
+            } else {
+                point[0] = (half_turn - from_south) + pole;
+                point[1] += half_turn;
+                backwards.push(row);
+            }
+        }
+    }
+    (data, backwards)
+}
+
+impl StandardLatentCoordConfig {
+    /// Writes `points` into the columns of `data` from which the smooth of this latent in `spec`
+    /// reads them.
+    pub fn write_points(
+        &self,
+        points: &crate::latent::LatentCoordValues,
+        spec: &TermCollectionSpec,
+        data: &mut Array2<f64>,
+    ) {
+        let smooth = &spec.smooth_terms[self.term_index.get()].basis;
+        let points = as_data(smooth, points.as_matrix().view()).0;
+        for (point, &column) in points.columns().into_iter().zip(&self.feature_cols) {
+            data.column_mut(column).assign(&point);
+        }
+    }
+}
+
 impl DesignPointDerivative {
     /// `metadata` is that of the built smooth: it has the knots or centers and the chart from the
     /// functions of the basis to the coefficients of the fit.
@@ -63,7 +106,7 @@ impl DesignPointDerivative {
                 chart.nrows()
             );
         }
-        let mut scaled = points.to_owned();
+        let (mut scaled, backwards) = as_data(spec, points);
         for (mut coordinate, &scale) in scaled.columns_mut().into_iter().zip(&scales) {
             coordinate *= scale;
         }
@@ -77,6 +120,9 @@ impl DesignPointDerivative {
                 Some(chart) => general_mat_mul(scale, &raw, chart, 0.0, &mut out),
                 None => out.scaled_add(scale, &raw),
             }
+        }
+        for row in backwards {
+            partials.slice_mut(s![row, 0, ..]).mapv_inplace(|partial| -partial);
         }
         Ok(Self { partials })
     }
@@ -341,6 +387,13 @@ mod tests {
 
     /// The columns of the one smooth of `spec`, and what was built for them.
     fn build(data: &Array2<f64>, spec: &TermCollectionSpec) -> (Array2<f64>, TermCollectionDesign) {
+        let term = &spec.smooth_terms[0];
+        let features = smooth_term_feature_cols(term);
+        let points = as_data(&term.basis, data.select(Axis(1), &features).view()).0;
+        let mut data = data.clone();
+        for (point, feature) in points.columns().into_iter().zip(features) {
+            data.column_mut(feature).assign(&point);
+        }
         let built = build_term_collection_design(data.view(), spec).expect("a design");
         let first = built.design.ncols() - built.smooth.total_smooth_cols();
         (built.design.to_dense().slice(s![.., first..]).to_owned(), built)
@@ -359,7 +412,7 @@ mod tests {
 
     /// A fit builds its frozen terms again whenever it moves the points. The points here are the
     /// data, which has centers and knots among its rows, and then points of which some lie outside
-    /// the range of the data.
+    /// the range of the data and some over a pole.
     #[test]
     fn it_is_the_derivative_of_the_design_that_a_fit_builds_again() {
         for term in [
@@ -393,7 +446,7 @@ mod tests {
             let frozen = freeze_term_collection_from_design(&spec, &build(&data, &spec).1)
                 .expect("a frozen term");
             let features = smooth_term_feature_cols(&frozen.smooth_terms[0]);
-            for stretch in [1.0, 1.2] {
+            for stretch in [1.0, 2.0] {
                 let data = &data * stretch;
                 let (design, built) = build(&data, &frozen);
                 let exact = derivative(&data, &frozen, &built).expect(term);
@@ -423,6 +476,33 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_point_may_walk_over_a_pole() {
+        let degrees = spec("sphere(lat, lon, degree=4)").smooth_terms.remove(0).basis;
+        let mut radians = degrees.clone();
+        let SmoothBasisSpec::Sphere { spec: sphere, .. } = &mut radians else {
+            panic!("not a sphere");
+        };
+        sphere.radians = true;
+        for (point, same, turned) in [
+            ([-90.0, 7.0], [-90.0, 7.0], false),
+            ([91.0, 10.0], [89.0, 190.0], true),
+            ([-100.0, 0.0], [-80.0, 180.0], true),
+            ([181.0, 0.0], [-1.0, 180.0], true),
+            ([270.0, 5.0], [-90.0, 5.0], false),
+            ([400.0, 5.0], [40.0, 5.0], false),
+        ] {
+            let moved = as_data(&degrees, ndarray::aview2(&[point]));
+            assert_eq!(moved, (ndarray::arr2(&[same]), vec![0; usize::from(turned)]));
+        }
+        let pole = std::f64::consts::FRAC_PI_2;
+        for latitude in [pole.next_up(), (-pole).next_down(), 3.0 * pole, -3.0 * pole, 1e9] {
+            let (data, _) = as_data(&radians, ndarray::aview2(&[[latitude, 0.0]]));
+            assert!(data[[0, 0]].abs() <= pole, "{latitude}: {data}");
+            assert!((data[[0, 0]].sin() - latitude.sin()).abs() < 1e-6, "{latitude}: {data}");
         }
     }
 

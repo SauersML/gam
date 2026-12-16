@@ -943,52 +943,6 @@ impl ArrowSchurSystem {
         }
     }
 
-    /// Convert row-local Euclidean latent blocks to Riemannian tangent blocks.
-    ///
-    /// This is the only arrow-Schur algebra change needed for manifold
-    /// latents: `g_t`, `H_tt`, and each `H_tβ` column are projected to
-    /// `T_{t_i}M`, while the shared β block and Schur structure remain
-    /// untouched. Embedded constrained manifolds carry a pinned normal block
-    /// so the existing ambient Cholesky factorization still works; all RHS
-    /// terms live in the tangent space, so the solved update retracts cleanly.
-    pub fn apply_riemannian_latent_geometry(&mut self, latent: &LatentCoordValues) {
-        let manifold = latent.manifold();
-        self.manifold_mode_fingerprint = manifold_mode_fingerprint(latent);
-        if manifold.is_euclidean() {
-            return;
-        }
-        assert_eq!(latent.n_obs(), self.rows.len());
-        assert_eq!(latent.latent_dim(), self.d);
-        // On a flat chart (Euclidean and Circle factors only) the tangent projection is
-        // the identity, there is no connection term and no normal pinning, so the loop
-        // below leaves `g_t` and every `H_tβ` column unchanged and returns `H_tt`
-        // symmetrized (see `LatentManifold::preserves_isometry_cross_block_coherence`).
-        // Apply exactly that: the loop materializes one projected vector per `H_tβ`
-        // column of every row on every assembly only to copy it back.
-        if manifold.preserves_isometry_cross_block_coherence() {
-            for row in self.rows.iter_mut() {
-                gam_linalg::matrix::symmetrize_in_place(&mut row.htt);
-            }
-            return;
-        }
-        for (i, row) in self.rows.iter_mut().enumerate() {
-            let t_i = ArrayView1::from(latent.row(i));
-            let gt = manifold.project_gradient_to_tangent(t_i, row.gt.view());
-            let htt = manifold.riemannian_hessian_matrix(t_i, row.gt.view(), row.htt.view());
-            let htbeta = manifold.project_matrix_columns_to_gradient_tangent(
-                t_i,
-                row.gt.view(),
-                row.htbeta.view(),
-            );
-            // Assembly recycles these row buffers across accepted iterates.
-            // Project from the original Euclidean blocks before overwriting
-            // their contents, preserving both the geometry and the allocations.
-            row.gt.assign(&gt);
-            row.htt.assign(&htt);
-            row.htbeta.assign(&htbeta);
-        }
-    }
-
     /// Schur-eliminate the per-row latent block and solve for `(Δt, Δβ, diag)`.
     ///
     /// This uses [`ArrowSolveOptions::priced`]: BA dense RCS or Agarwal-style

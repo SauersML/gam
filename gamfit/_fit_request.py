@@ -161,8 +161,6 @@ def _latent_documents(latents: Mapping[str, Any]) -> dict[str, Any]:
             "n": int(latent.n),
             "d": int(latent.d),
             "init": jsonable(getattr(latent, "init", "pca")),
-            "manifold": jsonable(getattr(latent, "manifold", "auto")),
-            "retraction": jsonable(getattr(latent, "retraction", "euclidean")),
             "aux_prior": jsonable(getattr(latent, "aux_prior", None)),
             "dim_selection": bool(getattr(latent, "dim_selection", False)),
         }

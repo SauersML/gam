@@ -263,77 +263,45 @@ class Sphere(Smooth):
 
 @dataclass(slots=True)
 class LatentCoord:
-    """Per-row latent coordinates ``t ∈ ℝ^{N × d}`` as a first-class parameter.
+    """A covariate that the fit estimates: a point of ``d`` coordinates for each row.
 
-    See ``src/terms/latent_coord.rs`` for the Rust side.
+    ``fit(data, "y ~ s(t)", latents={"t": LatentCoord(...)})`` estimates the points together with
+    the curve or surface over them, as in a principal curve, a latent variable model or nonlinear
+    ICA with an auxiliary variable.
 
-    The familiar GAM picture is
+    The data alone cannot fix the points, because the smooth can absorb any change of coordinates.
+    ``aux_prior`` holds them near a linear function of observed columns.
 
-    .. code-block::
-
-        y = Φ(x) · β + ε,   penalty(β; ρ),   x observed.
-
-    ``LatentCoord`` promotes one of the covariates ``x`` from *observed* to
-    *latent*: ``t`` is estimated per row alongside the spline coefficients
-    ``β`` and the smoothing parameters ``ρ``. Mechanically this is the same
-    problem the kernel-shape ``ψ`` (log-anisotropy) machinery already solves:
-    both move the design matrix Φ and reuse the IFT-warm-started outer optimizer,
-    except differentiating with respect to the *first* argument of the
-    radial kernel rather than its scale.
-
-    Use cases: GP-LVM, principal manifolds, identifiable nonlinear ICA via
-    iVAE-style auxiliary priors, intrinsic-dimension discovery via ARD.
-
-    Gauge fixing — required to keep the inner Hessian full-rank
-    ----------------------------------------------------------------
-
-    The bare data-fit ``½ ‖y − Φ(t) β‖²`` is invariant under any
-    diffeomorphism ``t ↦ φ(t)`` (any reparameterization can be absorbed
-    into a re-fit of β). This makes the inner Hessian *rank-deficient*
-    along the gauge orbit and IFT breaks. Supply ``aux_prior``. ARD via
-    ``dim_selection=True`` is useful for pruning axes after the gauge is
-    pinned, but it is rotation-symmetric and is not itself a gauge fix.
+    A coordinate is any number. A periodic smooth repeats by itself, and past 90 degrees of
+    latitude a ``sphere`` smooth goes on down the opposite meridian.
 
     Parameters
     ----------
     n : int
-        Number of rows ``N``. Must match the response array's row count.
+        Number of rows.
     d : int
-        Latent dimensionality. For ``dim_selection=True`` this is the
-        ``d_max`` budget — REML will drive unused axes' precision to ∞.
-    init : ``"pca"`` | ``"random"`` | array-like ``(N, d)``
-        Initial values for ``t``. ``"pca"`` (default) PCA-projects the
-        response down to ``d`` and centers; ``"random"`` draws uniform
-        values in ``[0, 1)``; an explicit array overrides both.
+        Number of coordinates. With ``dim_selection=True`` it is the most that may be used.
+    init : ``"pca"`` | ``"random"`` | array-like ``(n, d)``
+        Where the points start: the first principal components of the response, uniform draws from
+        ``[0, 1)``, or given values.
     aux_prior : dict, optional
-        iVAE-style identifiability fix. Keys:
+        A normal prior on the points, with keys
 
-        * ``u``: array-like ``(N, p)``, auxiliary covariate
-          (e.g. environment label, observed RGB, …).
-        * ``family``: ``"ridge"`` (default) or ``"linear"`` — choice of
-          internal conditional-mean estimator ``ĥ(u)``.
-        * ``strength``: ``"auto"`` (default) or a positive float, the
-          penalty weight ``μ`` in ``R_id = ½ μ ‖t − ĥ(u)‖²``. ``"auto"``
-          lets REML choose it as one extra outer ``ρ``-axis.
-
-        This is the principled identifiability fix (Khemakhem et al. 2020)
-        when the marginal likelihood includes the log-``μ`` normalizer,
-        ``ĥ`` is at least C¹, and the conditional precision is positive
-        definite on the subspace anchored by ``u``.
+        * ``u``: array-like ``(n, p)``, the observed columns.
+        * ``family``: how the prior mean comes from ``u``, both by least squares: ``"ridge"``
+          (default) drops the directions that ``u`` does not resolve, ``"linear"`` refuses such
+          a ``u``.
+        * ``strength``: the precision of the prior, a positive number or ``"auto"`` (default),
+          which estimates it by REML.
     dim_selection : bool, default False
-        Enable ARD on each latent axis. One ridge penalty per axis with
-        its own log-precision; REML drives unused axes' precision to ∞.
-        Combines cleanly with ``aux_prior``: the
-        gauge fix pins which axes are interpretable, ARD prunes which axes
-        are needed. ARD alone does not identify a coordinate system.
+        Give each coordinate a precision of its own, estimated by REML, which shrinks those that
+        are not needed. This does not fix the points, so it needs ``aux_prior`` too.
 
     Examples
     --------
     >>> import gamfit
-    >>> t = gamfit.smooth.LatentCoord(
-    ...     n=N, d=4, init="pca",
-    ...     aux_prior={"u": rgb, "family": "ridge", "strength": "auto"},
-    ... )
+    >>> t = gamfit.smooth.LatentCoord(n=n, d=1, aux_prior={"u": observed})
+    >>> gamfit.fit(data, "y ~ s(t)", latents={"t": t})
     """
 
     n: int
