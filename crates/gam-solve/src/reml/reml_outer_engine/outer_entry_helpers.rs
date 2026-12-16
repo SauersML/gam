@@ -1537,6 +1537,7 @@ impl FaceModeResponse {
             span: InvertedSpan {
                 basis: Array2::zeros((dimension, 0)),
                 eigenvalues: Vec::new(),
+                rounding_band: 0.0,
             },
             unresolved: None,
         }
@@ -1572,6 +1573,7 @@ impl FaceModeResponse {
         let select = |indices: &[usize]| InvertedSpan {
             basis: basis.select(ndarray::Axis(1), indices),
             eigenvalues: indices.iter().map(|&j| eigenvalues[j]).collect(),
+            rounding_band: band,
         };
         let (kept, dropped): (Vec<usize>, Vec<usize>) =
             (0..eigenvalues.len()).partition(|&j| eigenvalues[j] > band);
@@ -1580,8 +1582,7 @@ impl FaceModeResponse {
             None
         } else {
             let dropped = select(&dropped);
-            let mut fold = grade_inner_mode_fold(&dropped, curvature_scale, None)?;
-            fold.rounding_band = band / curvature_scale;
+            let fold = grade_inner_mode_fold(&dropped, curvature_scale, None)?;
             if dropped.eigenvalues.iter().any(|&sigma| sigma < -band) {
                 return Err(RemlLamlError::InnerModeFold(fold));
             }

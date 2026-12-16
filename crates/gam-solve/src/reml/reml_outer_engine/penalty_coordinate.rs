@@ -547,38 +547,48 @@ impl PenaltySubspaceTrace {
 pub struct InvertedSpan {
     pub(crate) basis: Array2<f64>,
     pub(crate) eigenvalues: Vec<f64>,
+    /// An eigenvalue at or below this is not resolved from zero by the
+    /// decomposition it came from.
+    pub(crate) rounding_band: f64,
 }
 
 impl InvertedSpan {
+    /// A span whose eigenvalues an eigensolver read off a formed matrix.
+    pub(crate) fn from_eigenpairs(basis: Array2<f64>, eigenvalues: Vec<f64>) -> Self {
+        let rounding_band = gam_linalg::roundoff::symmetric_spectrum_rounding_band(&eigenvalues);
+        Self {
+            basis,
+            eigenvalues,
+            rounding_band,
+        }
+    }
+
     /// The active eigenpairs of an exact dense spectral operator, with the regularized eigenvalues
-    /// its `solve` divides by.
+    /// its `solve` divides by. An operator priced from a root resolves `σ` wherever the root
+    /// resolves `√σ`, so its band is the square of the root's. Where an LLT proved a floor under
+    /// `H`'s smallest eigenvalue, the computed one is at most its distance to that floor too high.
+    /// A computed one below the floor is off by its own size, and the kernels were built from it:
+    /// it keeps the eigensolver's band.
     pub(crate) fn from_dense_spectral(op: &DenseSpectralOperator) -> Option<Self> {
         let active: Vec<usize> = (0..op.n_dim).filter(|&j| op.active_mask[j]).collect();
         if active.is_empty() {
             return None;
         }
-        Some(Self {
-            basis: op.eigenvectors.select(ndarray::Axis(1), &active),
-            eigenvalues: active.iter().map(|&j| op.reg_eigenvalues[j]).collect(),
-        })
-    }
-
-    /// From the dense matrix a factorization inverts: its full eigendecomposition.
-    pub(crate) fn from_symmetric(matrix: &Array2<f64>) -> Option<Self> {
-        match matrix.eigh(faer::Side::Lower) {
-            Ok((values, vectors)) if !values.is_empty() => Some(Self {
-                basis: vectors,
-                eigenvalues: values.to_vec(),
-            }),
-            Ok(_) => None,
-            Err(err) => {
-                log::debug!(
-                    "[inner-mode fold] the mode-response operator's dense form does not decompose \
-                     ({err}); this mode is not graded for a fold"
-                );
-                None
-            }
+        let mut span = Self::from_eigenpairs(
+            op.eigenvectors.select(ndarray::Axis(1), &active),
+            active.iter().map(|&j| op.reg_eigenvalues[j]).collect(),
+        );
+        if let Some(root) = &op.root {
+            span.rounding_band = root.band * root.band;
         }
+        let softest = active
+            .iter()
+            .map(|&j| op.raw_eigenvalues[j])
+            .fold(f64::INFINITY, f64::min);
+        if let Some(floor) = op.softest_floor.filter(|floor| softest > *floor) {
+            span.rounding_band = span.rounding_band.min(softest - floor);
+        }
+        Some(span)
     }
 }
 
@@ -639,8 +649,7 @@ pub(crate) fn grade_inner_mode_fold(
         .map(|(index, _)| index)
         .ok_or_else(|| "the span the mode response inverts is empty".to_string())?;
     let sigma = span.eigenvalues[softest] / curvature_scale;
-    let rounding_band =
-        gam_linalg::roundoff::symmetric_spectrum_rounding_band(&span.eigenvalues) / curvature_scale;
+    let rounding_band = span.rounding_band / curvature_scale;
     let softest_direction = span.basis.column(softest).to_owned();
     let third_along = match third_along {
         Some(third_along) if sigma > rounding_band => third_along,

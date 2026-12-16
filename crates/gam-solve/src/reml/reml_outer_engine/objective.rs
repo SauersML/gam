@@ -47,6 +47,63 @@ fn penalty_supports_overlap(supports: &[Vec<bool>], idx: usize) -> bool {
     })
 }
 
+/// `W` with `W·Wᵀ = S_λ⁺` over the coefficients the penalties in `members` cover, with
+/// the first of those coefficients and the relative error of a squared norm taken
+/// through `W`. `members` must hold every penalty that overlaps one of its own.
+///
+/// It comes from the SVD of the stacked roots `√λ_l·R_l`, as the cost's `log|S_λ|₊`
+/// does, so a direction of weight `s` is resolved while `√s` clears the root's rounding
+/// band. An eigendecomposition of the assembled `S_λ` loses it once `s` is inside
+/// `p·ε·‖S_λ‖`, and the gradient formed from that lost a whole unit of rank with it: on
+/// a Poisson fit of 10⁴ rows, with two penalties on one smooth, it read `0.4922` where
+/// the criterion's slope was `-0.0078`.
+pub(crate) fn overlapping_penalty_whitening(
+    coords: &[gam_problem::PenaltyCoordinate],
+    lambdas: &[f64],
+    members: &[usize],
+) -> Option<(Array2<f64>, usize, f64)> {
+    let roots: Vec<(Array2<f64>, usize, usize)> = members
+        .iter()
+        .map(|&l| coords[l].scaled_block_root(lambdas[l]))
+        .collect::<Option<_>>()?;
+    let first = roots.iter().map(|root| root.1).min()?;
+    let last = roots.iter().map(|root| root.2).max()?;
+    let row_count: usize = roots.iter().map(|root| root.0.nrows()).sum();
+    let mut stacked = Array2::<f64>::zeros((row_count, last - first));
+    let mut row = 0;
+    for (root, start, end) in &roots {
+        stacked
+            .slice_mut(ndarray::s![row..row + root.nrows(), start - first..end - first])
+            .assign(root);
+        row += root.nrows();
+    }
+    let (_, sigma, right) = stacked.svd(false, true).ok()?;
+    let right = right?;
+    let largest = sigma.iter().copied().fold(0.0_f64, f64::max);
+    let band = row_count.max(last - first) as f64 * f64::EPSILON * largest;
+    let kept: Vec<usize> = (0..sigma.len()).filter(|&i| sigma[i] > band).collect();
+    let weakest = kept.iter().map(|&i| sigma[i]).fold(f64::INFINITY, f64::min);
+    let whitening = Array2::from_shape_fn((last - first, kept.len()), |(col, mode)| {
+        right[[kept[mode], col]] / sigma[kept[mode]]
+    });
+    Some((whitening, first, 2.0 * band / weakest))
+}
+
+/// The coordinates joined to `idx` by overlapping supports, itself included.
+fn overlapping_group(supports: &[Vec<bool>], idx: usize) -> Vec<usize> {
+    let mut reached = supports[idx].clone();
+    let mut members = vec![idx];
+    while let Some(next) = (0..supports.len()).find(|l| {
+        !members.contains(l) && supports[*l].iter().zip(&reached).any(|(here, there)| *here && *there)
+    }) {
+        members.push(next);
+        for (there, here) in reached.iter_mut().zip(&supports[next]) {
+            *there |= *here;
+        }
+    }
+    members
+}
+
 /// `tr(G_ε(H) · λ_k S_k)` from the coordinate's penalty ROOT.
 ///
 /// `S_k = R_kᵀR_k`, so this is `‖√λ_k R_k · G_block‖_F²`. The equivalent
@@ -60,7 +117,7 @@ fn penalty_supports_overlap(supports: &[Vec<bool>], idx: usize) -> bool {
 ///
 /// A scale that admits no real root (`lambda` negative or not finite) is priced
 /// from the squared block.
-fn penalty_logdet_trace(
+pub(crate) fn penalty_logdet_trace(
     hop: &dyn HessianFactorization,
     penalty: usize,
     coord: &gam_problem::PenaltyCoordinate,
@@ -1025,45 +1082,31 @@ pub(crate) fn reml_laml_evaluate(
     {
         match hop.as_exact_dense_spectral() {
             Some(ds) => {
-                // Joint penalty whitening `W_S` (`W_S W_Sᵀ = S_λ⁺`,
-                // `S_λ = Σ_l λ_l S_l`) reconstructed from the penalty coordinates
-                // — needed ONLY when some coordinate carries a FRACTIONAL det
-                // derivative `det1[k] = λ_k·tr(S_λ⁺ S_k)` (the joint-normalizer
-                // case: overlapping / coalesced / full-span-ridge penalties). The
-                // integer-rank singletons keep the cheaper block-indicator /
-                // range-projector fusions and never pay this extra
-                // eigendecomposition. `from_assembled` matches the tolerance of the
-                // penalty-logdet cost path (both eigendecompose the same `S_λ`), so
-                // the reconstructed weight sum reproduces `det1[k]` — the runtime
-                // gate below trusts the fused value only when it does.
+                // The whitening `W_S` (`W_S W_Sᵀ = S_λ⁺`) of each group of overlapping
+                // penalties, needed only where the det derivative
+                // `det1[k] = λ_k·tr(S_λ⁺ S_k)` is FRACTIONAL (coalesced same-span pairs,
+                // a full-span ridge). The integer-rank singletons keep the cheaper
+                // block-indicator / range-projector fusions.
                 let p = ds.dim();
                 let penalty_supports: Vec<Vec<bool>> = (0..k)
                     .map(|idx| penalty_column_support(&solution.penalty_coords[idx], p))
                     .collect();
-                let any_fractional =
-                    (0..k).any(|idx| penalty_supports_overlap(&penalty_supports, idx));
-                let joint_whitening: Option<(Array2<f64>, f64)> = if any_fractional {
-                    let mut s_lambda = Array2::<f64>::zeros((p, p));
-                    for l in 0..k {
-                        let (block, start, end) =
-                            solution.penalty_coords[l].scaled_block_local(curvature_lambdas[l]);
-                        let mut sub = s_lambda.slice_mut(ndarray::s![start..end, start..end]);
-                        sub += &block;
+                let mut whitenings: Vec<Option<Arc<(Array2<f64>, usize, f64)>>> = vec![None; k];
+                for idx in 0..k {
+                    if whitenings[idx].is_none() && penalty_supports_overlap(&penalty_supports, idx)
+                    {
+                        let members = overlapping_group(&penalty_supports, idx);
+                        let whitening = overlapping_penalty_whitening(
+                            &solution.penalty_coords,
+                            &curvature_lambdas,
+                            &members,
+                        )
+                        .map(Arc::new);
+                        for l in members {
+                            whitenings[l] = whitening.clone();
+                        }
                     }
-                    super::super::penalty_logdet::PenaltyPseudologdet::from_assembled(
-                        s_lambda, None,
-                    )
-                    .ok()
-                    // The condition number of the spectrum this whitening kept is
-                    // what the two routes' agreement below is denominated in, so it
-                    // travels with the factor.
-                    .map(|pld| {
-                        let condition = pld.retained_spectral_condition();
-                        (pld.w_factor, condition)
-                    })
-                } else {
-                    None
-                };
+                }
                 (0..k)
                     .map(|idx| {
                         let coord = &solution.penalty_coords[idx];
@@ -1156,31 +1199,30 @@ pub(crate) fn reml_laml_evaluate(
                         // cost's `det1[k]` — the runtime self-consistency gate that
                         // keeps this off any lane whose `det1` is not this exact
                         // joint quantity (e.g. a not-yet-cutover per-block seam).
-                        let (ws, whitening_condition) = joint_whitening.as_ref()?;
+                        let (whitening, whitening_start, whitening_error) =
+                            whitenings[idx].as_deref()?;
                         let (fused, weight_sum) = ds.fused_logdet_gradient_weighted_block(
                             idx,
                             &s_block,
+                            coord.block_local_root()?.0,
                             start,
                             end,
                             curvature_lambdas[idx],
-                            ws,
+                            whitening,
+                            *whitening_start,
                         );
-                        // Both numbers are `λ_k·tr(S_λ⁺ S_k)`: one from the cost's
-                        // eigendecomposition of `S_λ`, one from this whitening's.
-                        // Two backward-stable decompositions of the same matrix
-                        // place its spectrum within `p·ε·‖S_λ‖₂` of each other, and
-                        // the pseudo-inverse turns that into a relative `p·ε·κ` on
-                        // the trace, `κ` the retained spectrum's condition number;
-                        // on top of that each sum is a `p`-term accumulation of
-                        // non-negative weights. Outside that the two routes are not
-                        // computing the same quantity, which is what this gate is
-                        // for, and the fused value is refused.
-                        let agreement_band =
-                            gam_linalg::roundoff::accumulation_band(
-                                p,
-                                weight_sum.abs() + det1_k.abs(),
-                            ) + p as f64 * f64::EPSILON * whitening_condition * det1_k.abs();
-                        if !((weight_sum - det1_k).abs() <= agreement_band) {
+                        // Both numbers are `λ_k·tr(S_λ⁺ S_k)`, one from the cost's root of
+                        // `S_λ` and one from this whitening's, so they differ by the
+                        // whitening's error and the accumulation of `p` non-negative
+                        // terms. A band of a whole unit of rank could not tell a direction
+                        // one route lost from rounding, so it accepts nothing.
+                        let agreement_band = gam_linalg::roundoff::accumulation_band(
+                            p,
+                            weight_sum.abs() + det1_k.abs(),
+                        ) + whitening_error * det1_k.abs();
+                        if !(agreement_band < 1.0
+                            && (weight_sum - det1_k).abs() <= agreement_band)
+                        {
                             return None;
                         }
                         Some(fused + correction_trace)
