@@ -40,7 +40,7 @@ enum FactorColumns {
     Dense(Arc<Array2<f64>>),
     Sparse(Arc<SparseRowMat<usize, f64>>),
     Levels(Arc<RandomEffectOperator>),
-    Runs(Arc<RunRows>),
+    Runs(Arc<Governed<RunRows>>),
 }
 
 impl FactorColumns {
@@ -147,15 +147,31 @@ impl SparseFactor {
         }
     }
 
-    /// `X` with column `j` replaced by `(x_j − mean)/scale` for each listed
-    /// `(j, mean, scale)`.
-    pub(super) fn conditioned(self, conditioned: &[(usize, f64, f64)]) -> Self {
+    /// `X` with column `j`, `raw(j)`, replaced by `(x_j − mean)/scale` for each
+    /// listed `(j, mean, scale)`.
+    ///
+    /// The replacement is a combination of `x_j` and the ones, whose Gram entry
+    /// is the difference of terms `(mean/scale)²` times its size. Where that
+    /// factor passes one, the replaced column itself is stored instead.
+    pub(super) fn conditioned(
+        self,
+        conditioned: &[(usize, f64, f64)],
+        raw: impl Fn(usize) -> Array1<f64>,
+    ) -> Self {
         let (mut columns, mut transform) = self.into_transform();
         let n = columns[0].nrows();
-        let mut shift = Array1::<f64>::zeros(transform.ncols());
+        let p = transform.ncols();
+        let mut shift = Array1::<f64>::zeros(p);
+        let mut stored = Vec::new();
         for &(j, mean, scale) in conditioned {
-            transform.column_mut(j).mapv_inplace(|value| value / scale);
-            shift[j] = -mean / scale;
+            if mean.abs() > scale {
+                transform.column_mut(j).fill(0.0);
+                let centred = raw(j).mapv_into(|value| (value - mean) / scale);
+                stored.push((j, centred));
+            } else {
+                transform.column_mut(j).mapv_inplace(|value| value / scale);
+                shift[j] = -mean / scale;
+            }
         }
         let mut offset = 0;
         let ones = columns.iter().find_map(|block| {
@@ -175,6 +191,13 @@ impl SparseFactor {
                     .push_row(shift.view())
                     .expect("the shift row has one entry per column of T");
             }
+        }
+        for (j, centred) in stored {
+            columns.push(FactorColumns::Dense(Arc::new(centred.insert_axis(Axis(1)))));
+            let unit = Array1::from_shape_fn(p, |column| f64::from(u8::from(column == j)));
+            transform
+                .push_row(unit.view())
+                .expect("the unit row has one entry per column of T");
         }
         Self {
             columns,
@@ -216,20 +239,20 @@ impl ScalarColumn<'_> {
 }
 
 /// The columns of a factor laid out for run storage: scalar columns first, each
-/// distinct one once, then the row-sparse blocks. A smooth orthogonalized
+/// distinct one that `T` reads once, then the row-sparse blocks. A smooth orthogonalized
 /// against the parametric columns carries its own copies of them, so equal
 /// scalar columns are the rule rather than a coincidence.
 struct RowSource<'a> {
     blocks: &'a [FactorColumns],
     scalars: Vec<ScalarColumn<'a>>,
-    /// The laid-out column of each listed one.
+    /// The laid-out column of each listed one; any, where `T` does not read it.
     target: Vec<usize>,
     n: usize,
     q: usize,
 }
 
 impl<'a> RowSource<'a> {
-    fn new(blocks: &'a [FactorColumns]) -> Option<Self> {
+    fn new(blocks: &'a [FactorColumns], transform: Option<&Array2<f64>>) -> Option<Self> {
         let n = blocks.first()?.nrows();
         let mut scalars: Vec<ScalarColumn<'a>> = Vec::new();
         let mut target = Vec::new();
@@ -250,6 +273,12 @@ impl<'a> RowSource<'a> {
                 }
             };
             for scalar in block_scalars {
+                let read = transform
+                    .is_none_or(|t| t.row(target.len()).iter().any(|&value| value != 0.0));
+                if !read {
+                    target.push(0);
+                    continue;
+                }
                 let slot = scalars.iter().position(|kept| kept.matches(&scalar));
                 target.push(slot.unwrap_or(scalars.len()));
                 if slot.is_none() {
@@ -333,7 +362,13 @@ impl<'a> RowSource<'a> {
             )
     }
 
-    fn store(&self, runs_per_row: usize) -> RunRows {
+    /// The stored rows, or `None` when the memory governor refuses them.
+    fn store(&self, runs_per_row: usize) -> Option<Governed<RunRows>> {
+        let runs = self.n.checked_mul(runs_per_row)?;
+        let bytes = runs.checked_mul(size_of::<u32>() + size_of::<Run>())?;
+        let reservation = MemoryGovernor::global()
+            .try_reserve(bytes, "SparseFactorDesign rows")
+            .ok()?;
         let mut starts = vec![0_u32; self.n * runs_per_row];
         let mut values = vec![[0.0; RUN]; self.n * runs_per_row];
         starts
@@ -344,14 +379,14 @@ impl<'a> RowSource<'a> {
                 self.entries(row, entries);
                 cover_row(entries, self.q, Some((starts, values)));
             });
-        RunRows {
+        Some(reservation.bind(RunRows {
             n: self.n,
             q: self.q,
             runs_per_row,
             starts,
             values,
             ones: self.scalars.iter().position(ScalarColumn::is_ones),
-        }
+        }))
     }
 }
 
@@ -486,14 +521,14 @@ impl RunRows {
 
 /// The operator `X = S·T` evaluated through its factors.
 pub struct SparseFactorDesign {
-    rows: Arc<RunRows>,
+    rows: Arc<Governed<RunRows>>,
     /// `T`, `q × p`, row-major.
     transform: Array2<f64>,
 }
 
 impl SparseFactorDesign {
     /// The factored evaluation of `factor`, or `None` when the weighted Gram of
-    /// the product as it stands costs no more.
+    /// the product as it stands costs no more or its rows do not fit in memory.
     ///
     /// Factored, a Gram is the run kernel over the rows plus the conjugation
     /// `Tᵀ(·)T`; the kernel retires about half the multiply-adds per cycle a
@@ -502,7 +537,7 @@ impl SparseFactorDesign {
     /// rescales is as sparse as the stored column behind it.
     fn from_factor(factor: SparseFactor) -> Option<Self> {
         let SparseFactor { columns, transform } = factor;
-        let source = RowSource::new(&columns)?;
+        let source = RowSource::new(&columns, transform.as_ref())?;
         let (n, q) = (source.n, source.q);
         let p = transform.as_ref().map_or(source.target.len(), |t| t.ncols());
         let mut merged = Array2::<f64>::zeros((q, p));
@@ -534,7 +569,7 @@ impl SparseFactorDesign {
         }
         let rows = match columns.as_slice() {
             [FactorColumns::Runs(rows)] => Arc::clone(rows),
-            _ => Arc::new(source.store(runs_per_row)),
+            _ => Arc::new(source.store(runs_per_row)?),
         };
         Some(Self {
             rows,
@@ -825,6 +860,12 @@ mod tests {
         Array2::from_shape_fn((rows, cols), |(i, j)| noise(i * 131 + j * 17 + seed))
     }
 
+    fn smooth(n: usize, seed: usize) -> DesignBlock {
+        let inner = DenseDesignMatrix::from(Arc::new(DesignMatrix::Sparse(banded(n, 20, seed))));
+        let centered = CoefficientTransformOperator::new(inner, matrix(20, 19, seed)).unwrap();
+        DesignBlock::Dense(DenseDesignMatrix::from(Arc::new(centered)))
+    }
+
     /// `[1 | parametric | B₁Z₁ | B₂Z₂ − C·R]`, conditioned: the shape a term
     /// collection with two centered B-splines hands the solver.
     fn collection(n: usize) -> DesignMatrix {
@@ -832,14 +873,10 @@ mod tests {
             0 => f64::from(u8::from(i % 3 == 0)),
             _ => noise(i + 5),
         });
-        let smooth = |seed: usize| {
-            let inner = DenseDesignMatrix::from(Arc::new(DesignMatrix::Sparse(banded(n, 20, seed))));
-            CoefficientTransformOperator::new(inner, matrix(20, 19, seed)).unwrap()
-        };
         let mut constraint = Array2::<f64>::ones((n, 3));
         constraint.slice_mut(s![.., 1..]).assign(&parametric);
         let stacked = BlockDesignOperator::new(vec![
-            DesignBlock::Dense(DenseDesignMatrix::from(Arc::new(smooth(2)))),
+            smooth(n, 2),
             DesignBlock::Dense(DenseDesignMatrix::from(constraint)),
         ])
         .unwrap();
@@ -851,7 +888,7 @@ mod tests {
         let block = BlockDesignOperator::new(vec![
             DesignBlock::Intercept(n),
             DesignBlock::Dense(DenseDesignMatrix::from(parametric)),
-            DesignBlock::Dense(DenseDesignMatrix::from(Arc::new(smooth(1)))),
+            smooth(n, 1),
             DesignBlock::Dense(DenseDesignMatrix::from(Arc::new(corrected))),
         ])
         .unwrap();
@@ -937,6 +974,29 @@ mod tests {
         let factored = DesignMatrix::Dense(design).with_sparse_factor();
         assert!(factored.as_dense_ref().is_none());
         close(&factored.to_dense(), &product);
+    }
+
+    /// At `mean/scale = 1e8` the raw column's `Σwx²` holds none of the digits
+    /// of the centred one.
+    #[test]
+    fn a_column_far_from_zero_keeps_the_digits_of_its_centred_gram() {
+        let n = 1_500;
+        let raw = Array2::from_shape_fn((n, 1), |(i, _)| 1.0e8 + noise(i + 5));
+        let block = BlockDesignOperator::new(vec![
+            DesignBlock::Intercept(n),
+            DesignBlock::Dense(DenseDesignMatrix::from(raw)),
+            smooth(n, 1),
+        ])
+        .unwrap();
+        let inner = DesignMatrix::Dense(DenseDesignMatrix::from(Arc::new(block)));
+        let conditioned = ConditionedDesign::new(inner, vec![(1, 1.0e8, 1.0)]);
+        let design = DesignMatrix::Dense(DenseDesignMatrix::from(Arc::new(conditioned)));
+        let x = design.to_dense();
+        let factored = design.clone().with_sparse_factor();
+        assert_ne!(factored.cache_token(), design.cache_token());
+        let w = Array1::from_shape_fn(n, |i| noise(i + 3));
+        let weighted = &x * &w.view().insert_axis(Axis(1));
+        close(&factored.diag_xtw_x(&w).unwrap(), &x.t().dot(&weighted));
     }
 
     #[test]

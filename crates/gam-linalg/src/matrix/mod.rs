@@ -3943,7 +3943,8 @@ impl LinearOperator for ConditionedDesign {
 
 impl DenseDesignOperator for ConditionedDesign {
     fn sparse_factor(&self) -> Option<SparseFactor> {
-        Some(self.inner.sparse_factor()?.conditioned(&self.columns))
+        let raw = |j| self.inner.extract_columns(&[j]).index_axis_move(Axis(1), 0);
+        Some(self.inner.sparse_factor()?.conditioned(&self.columns, raw))
     }
 
     fn materialization_policy(&self) -> Option<MaterializationPolicy> {
