@@ -2208,9 +2208,10 @@ fn optimize_survival_transformation_smoothing(
     // the inner convergence at drifted ρ. With delayed entry it need not be
     // convex: it can hold more than one certified mode at one ρ, and the seed
     // decides which one a solve reaches (#4589). The chain then follows the
-    // branch of its first mode, which `survival_first_inner_start` selects. A
-    // non-converged probe never advances the seed (see below). A converged probe
-    // advances it even when the LAML then refuses its mode.
+    // branch of its first mode, which `survival_first_inner_start` selects. Only
+    // a mode the LAML values advances the seed (see below), so a refused probe
+    // cannot move the chain, or the published refit that starts from it, onto a
+    // branch where the criterion does not exist.
     let warm_beta: std::cell::RefCell<Array1<f64>> =
         std::cell::RefCell::new(survival_first_inner_start(
             model,
@@ -2355,11 +2356,6 @@ fn optimize_survival_transformation_smoothing(
                 summary.beta.as_ref().to_owned()
             }
         };
-        // Advance the warm start: a CERTIFIED inner mode at this ρ (the
-        // convergence gate above already rejected non-certified states) is the
-        // best available seed for the next, adjacent probe. Reached only after
-        // certification, so a refused probe leaves the previous good β̂ in place.
-        *warm_beta.borrow_mut() = beta.clone();
         let state = candidate.update_state(&beta).map_err(|error| {
             // Same rule as the LAML wrapper below: keep the source's
             // classification, add only context (#2531).
@@ -2432,6 +2428,9 @@ fn optimize_survival_transformation_smoothing(
                 reason: "survival smoothing LAML gradient was non-finite".to_string(),
             });
         }
+        // Advance the warm start: a certified inner mode the criterion has a value
+        // at is the best available seed for the next, adjacent probe.
+        *warm_beta.borrow_mut() = beta.clone();
         *eval_cache.borrow_mut() = Some((rho_smooth.to_owned(), cost, grad.clone(), beta));
         Ok((cost, grad, hessian))
     };
