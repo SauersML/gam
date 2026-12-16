@@ -540,7 +540,6 @@ pub(crate) fn fit_standard_model_on_design(
         wiggle_knots: None,
         wiggle_degree: None,
         wiggle_penalty_metadata: None,
-        wiggle_saved_index_shift: None,
     };
 
     let Some(wiggle) = request.wiggle else {
@@ -579,29 +578,9 @@ pub(crate) fn fit_standard_model_on_design(
     )?;
     let wiggle_penalty_metadata = selected_wiggle_basis.penalty_metadata.clone();
 
-    // A penalized, monotone-constrained link-offset spline shrinks to zero at
-    // large smoothing, so the no-wiggle pilot fit (`result`) is the *exact*
-    // large-`λ` limit of the wiggle model — the wiggle model contains the
-    // baseline as a limiting case. The wiggle refit is a coupled joint
-    // Newton solve (`BinomialMeanWiggleFamily`) on top of that pilot; on the
-    // hardest binomial regimes it can still fail to certify KKT convergence:
-    // the I-spline warp `q = η + B(η)·β_w` can drive the linear predictor
-    // toward link saturation, where the per-cycle data curvature collapses
-    // and the joint trust region shrinks faster than the active-set QP can
-    // pin the binding monotonicity rows (gam#872).
-    //
-    // #1596: when that solve does not converge we now surface the failure
-    // LOUDLY (see the `Err` arm below) instead of silently returning the
-    // no-wiggle baseline. The baseline IS the large-`λ` limit, so falling back
-    // to it produces a finite, valid fit — but a `link(type=flexible(...))`
-    // request answered with a model bit-identical to the fixed base link, with
-    // no signal that the warp never engaged, is a silent contract violation:
-    // the caller cannot tell a genuinely-flat learned link from a non-converged
-    // one. The divergence failure mode (the unconditional Jeffreys/Firth
-    // augmentation blowing the augmented objective up to ~1e9 on this path) is
-    // fixed at the root by `BinomialMeanWiggleFamily::joint_jeffreys_term_required
-    // = false`; the loud `Err` below catches the residual trust-region/active-set
-    // non-convergence that the root fix cannot.
+    // The pilot is this model at infinitely strong smoothing. Where the refit does not converge
+    // the answer is still an error: the pilot would be a fit with the base link, handed over
+    // without a word to somebody who asked for a learned one (#1596).
     let mut solved = match fit_binomial_mean_wiggle_terms_with_selected_basis(
         request.data.view(),
         &result.resolvedspec,
@@ -615,18 +594,6 @@ pub(crate) fn fit_standard_model_on_design(
     ) {
         Ok(solved) => solved,
         Err(e) => {
-            // The flexible/learnable link the formula asked for could not be
-            // fitted: the coupled link-wiggle joint Newton solve failed to
-            // certify convergence. Previously this arm silently `return
-            // Ok(result)` with the *no-wiggle baseline* (the large-smoothing
-            // limit), so a `link(type=flexible(...))` request returned a model
-            // bit-identical to the fixed base link, with no signal to the
-            // caller — the warp never engaged but the fit looked successful
-            // (#1596). Returning the baseline as if the request were honored is
-            // a silent contract violation. Surface the non-convergence LOUDLY
-            // (a real `Err` the caller sees), matching how the SAS / mixture
-            // adaptive-link paths now report startup-validation failures
-            // (#1571/#1572). The fit is NOT silently downgraded.
             log::debug!("[linkwiggle] binomial mean link-wiggle joint solve did not converge ({e})");
             return Err(FitFailure::raised(gam_problem::FailureCategory::Convergence, format!(
                 "flexible/learnable link requested via link(type=flexible(...)) / \
@@ -669,7 +636,6 @@ pub(crate) fn fit_standard_model_on_design(
         wiggle_knots: Some(solved.wiggle_knots),
         wiggle_degree: Some(solved.wiggle_degree),
         wiggle_penalty_metadata: Some(wiggle_penalty_metadata),
-        wiggle_saved_index_shift: solved.saved_index_shift,
     })
 }
 
@@ -1509,7 +1475,7 @@ fn publish_raw_gaussian_location_scale_predictors(
                 degree,
                 penalty_metadata: None,
                 beta: beta.clone(),
-                frozen_index_beta: None,
+                centred: false,
             };
             let share = runtime
                 .contribution(&eta_location)

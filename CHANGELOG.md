@@ -1,5 +1,15 @@
 ## Unreleased
 
+- **A learned link never falls, and it is fitted together with the coefficients** (gam#4630).
+  `flexible(base)` used to hold the linear predictor fixed while it fitted the correction to the
+  link, and then to start over with the new one until both settled. Often they did not, and the fit
+  was refused. The straight part of the correction went into the coefficients, and what was left
+  could slope down, so that a larger linear predictor gave a smaller probability. Now the correction
+  has no straight part, its slope is bounded so that the link cannot fall, and one solve finds it
+  with the coefficients. Coefficients, standard errors and probabilities of these fits change. In
+  Python, `design_matrix(...).eta_gradient` differs from `.matrix` for them: its mean columns carry
+  the slope of the link. Saved models have to be fitted again.
+
 - **Errors, warnings and the command-line help say what is wrong and what to do.** They name the
   column, the row or the option at fault. A missing column gives the same message from the data
   file and from the formula, and a fit that finds no optimum comes with advice. `gam fit` says at
@@ -312,10 +322,6 @@
   fitted risk to the digits printed.
 
 
-- **A fit with a flexible link says where its link falls.** The learned link can turn downwards, so
-  that a larger linear predictor gives a smaller probability. The fit now looks for this, exactly
-  and over the whole link, and its notes name the ranges, those inside the data apart from those
-  beyond it. The cure, a link that cannot fall, is not in yet (#4630).
 - **A constrained fit's published mean no longer leaves its constraints** (gam#3228). Truncating
   the posterior moves its mean, and could carry it across a constraint that was slack at the mode
   and had therefore been left out of the truncation. Such rows are now judged again at the
