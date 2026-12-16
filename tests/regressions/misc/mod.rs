@@ -22,7 +22,6 @@ mod regression_poisson_te_block_axis_split;
 mod zero_weight_rows_not_equivalent_to_absent_rows;
 mod coefficient_boxes;
 mod decoder_incoherence_majorizer_810;
-mod auxiliary_prior;
 mod cubic_cell_kernel;
 mod linear_algebra;
 mod wiggle_options;
