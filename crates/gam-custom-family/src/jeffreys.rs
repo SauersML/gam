@@ -49,30 +49,6 @@ pub(crate) fn build_joint_jeffreys_subspace<F: CustomFamily + ?Sized>(
     Ok((basis.ncols() > 0).then_some(basis))
 }
 
-/// Whether the Hessian at an iterate proves that the conditioning gate holds the Jeffreys term
-/// at zero there, for a family whose Jeffreys information is that Hessian. Another information
-/// (gam#1020) has another spectrum.
-///
-/// `false` proves nothing, and the term is then formed.
-pub(crate) fn jeffreys_term_skippable_for_source(
-    source: &JointHessianSource,
-    total_p: usize,
-) -> Result<bool, CustomFamilyError> {
-    // `gam-solve` states the pre-check over rendered errors (gam#2689). A formation that the dense
-    // budget or a non-finite entry refuses decides nothing.
-    let dense = || -> Result<Option<Array2<f64>>, String> {
-        crate::joint_newton::materialize_joint_hessian_source(
-            source,
-            total_p,
-            "Jeffreys conditioning pre-check",
-        )
-        .map(Some)
-        .map_err(|error| error.to_string())
-    };
-    gam_solve::estimate::reml::jeffreys_subspace::jeffreys_term_skippable(total_p, dense)
-        .map_err(CustomFamilyError::trial_point)
-}
-
 /// `strength · Φ` at one coefficient vector, and the rounding one evaluation of it carries
 /// (gam#2718), which the solve's objective-resolution ceiling admits.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
