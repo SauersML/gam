@@ -119,6 +119,24 @@ def additive(x: np.ndarray, z: np.ndarray) -> np.ndarray:
     return 0.7 * np.sin(2 * PI * x) + 0.4 * np.cos(PI * z)
 
 
+@pytest.mark.parametrize("name", ["gamma", "tweedie"])
+def test_default_smooth_recovers_curve(quality: Quality, name: str) -> None:
+    """The default smooth neither spends the whole basis nor bends at the boundary."""
+    family = next(one for one in FAMILIES if one.name == name)
+    grid = pd.DataFrame({"x": np.linspace(0, 1, 200)})
+    target = 0.5 + np.sin(2 * PI * grid["x"].to_numpy())
+
+    def simulate(rng: np.random.Generator) -> Split:
+        x = rng.uniform(size=1500)
+        return Split(pd.DataFrame({"x": x, "y": family.draw(rng, 0.5 + np.sin(2 * PI * x))}), grid)
+
+    splits = replicates(simulate, 8, seed=38)
+    gam = [rmse(predict(fit(s, "y ~ s(x)", **family.options), grid)["eta"], target) for s in splits]
+    reference = [rmse(r["eta"], target) for r in run_r(mgcv("y ~ s(x)", family.reference), splits)]
+    quality.bar("eta_rmse_to_truth", float(np.mean(gam)), most=0.12)
+    quality.versus("mgcv", "eta_rmse_to_truth", gam, reference)
+
+
 @pytest.mark.parametrize("shape", ["tensor", "additive"])
 @pytest.mark.parametrize("family", FAMILIES, ids=lambda family: family.name)
 def test_recovers_linear_predictor(quality: Quality, family: Family, shape: str) -> None:

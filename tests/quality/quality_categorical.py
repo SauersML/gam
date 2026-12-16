@@ -94,13 +94,13 @@ def test_recovers_class_probabilities(quality: Quality, case: Case) -> None:
 
 
 def test_classifies_penguins(quality: Quality) -> None:
-    columns = ["species", "bill_length_mm", "flipper_length_mm", "body_mass_g"]
+    columns = ["species", "bill_length_mm", "bill_depth_mm", "flipper_length_mm", "body_mass_g"]
     data = dataset("penguins.csv")[columns].dropna().reset_index(drop=True)
     data["body_mass_g"] /= 1000
     names = sorted(data["species"].unique())
     splits = folds(data, 5, seed=17)
     labels = [s.test["species"].map(names.index).to_numpy() for s in splits]
-    terms = "s(bill_length_mm, k=5) + s(flipper_length_mm, k=5) + body_mass_g"
+    terms = " + ".join(f"s({name}, k=5)" for name in columns[1:])
     gam = [probabilities(s, f"species ~ {terms}", names) for s in splits]
     reference = [r["p"].reshape(-1, 3) for r in run_r(multinom("species", terms), splits)]
     quality.bar("held_out_accuracy", float(np.mean(np.concatenate([p.argmax(1) == y for p, y in zip(gam, labels)]))), least=0.90)

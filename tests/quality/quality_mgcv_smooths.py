@@ -108,6 +108,10 @@ def fast_cylinder(theta: np.ndarray, z: np.ndarray) -> np.ndarray:
     return np.sin(4 * theta) * np.cos(PI * z)
 
 
+def eight_waves(x: np.ndarray) -> np.ndarray:
+    return np.sin(16 * PI * x)
+
+
 def cylinder(theta: np.ndarray, z: np.ndarray) -> np.ndarray:
     return np.sin(2 * theta) * (1 + z)
 
@@ -133,6 +137,11 @@ CASES = [
     # The default rank is part of the smoother, so it is compared as shipped.
     Case("duchon_1d_default_n400", two_waves, 0.07, 400, "y ~ duchon(x)", mgcv("y ~ s(x, bs = 'ds', k = 30, m = c(2, 0))"), 0.12),
     Case("duchon_1d_default_n1500", two_waves, 0.07, 1500, "y ~ duchon(x)", mgcv("y ~ s(x, bs = 'ds', k = 30, m = c(2, 0))"), 0.12),
+    Case("duchon_1d_eight_waves_k50", eight_waves, 0.1, 500, "y ~ duchon(x, centers=50)", mgcv("y ~ s(x, bs = 'ds', k = 50, m = c(2, 0))"), 0.08),
+    Case("duchon_1d_eight_waves_k20", eight_waves, 0.1, 500, "y ~ duchon(x, centers=20)", mgcv("y ~ s(x, bs = 'ds', k = 20, m = c(2, 0))"), 0.75),
+    # power=0 is the thin-plate kernel, which is also mgcv's.
+    Case("duchon_1d_power0", two_waves, 0.07, 300, "y ~ duchon(x, k=30, power=0)", mgcv("y ~ s(x, bs = 'ds', k = 30, m = c(2, 0))"), 0.12),
+    Case("duchon_2d_power0", bumps, 0.1, 400, "y ~ duchon(x, z, k=49, power=0)", mgcv("y ~ s(x, z, bs = 'ds', k = 49, m = c(2, 0))"), 0.15, (UNIT, UNIT)),
     Case("matern_nu1.5", damped_wave, 0.08, 160, "y ~ matern(x, nu=1.5, k=18)", mgcv("y ~ s(x, bs = 'gp', k = 18, m = 3)"), 0.045),
     Case("matern_nu2.5", damped_wave, 0.08, 160, "y ~ matern(x, nu=2.5, k=18)", mgcv("y ~ s(x, bs = 'gp', k = 18, m = 4)"), 0.045),
     Case("matern_nu3.5", damped_wave, 0.08, 160, "y ~ matern(x, nu=3.5, k=18)", mgcv("y ~ s(x, bs = 'gp', k = 18, m = 5)"), 0.045),
@@ -146,6 +155,7 @@ CASES = [
     Case("thin_plate_linear_truth", line, 0.3, 200, "y ~ s(x, bs='tps', k=20, double_penalty=false)", mgcv("y ~ s(x, bs = 'tp', k = 20)"), 0.06),
     Case("smooth_plus_linear", two_waves, 0.1, 300, "y ~ s(x, bs='cr', k=15) + linear(x)", mgcv("y ~ s(x, bs = 'cr', k = 15) + x"), 0.06),
     Case("concurvity", two_smooths, 0.2, 400, "y ~ s(x, bs='cr', k=10) + s(z, bs='cr', k=10)", mgcv("y ~ s(x, bs = 'cr', k = 10) + s(z, bs = 'cr', k = 10)"), 0.15, (UNIT, UNIT), concurvity=0.8),
+    Case("concurvity_default_basis", two_smooths, 0.2, 400, "y ~ s(x) + s(z)", mgcv("y ~ s(x) + s(z)"), 0.15, (UNIT, UNIT), concurvity=0.8),
     Case("smooth_plus_tensor", smooth_and_surface, 0.1, 500, "y ~ s(x) + te(z, w, k=6)", mgcv("y ~ s(x) + te(z, w, k = 6)"), 0.08, (UNIT, UNIT, UNIT), 4),
     Case("cylinder_high_frequency", fast_cylinder, 0.1, 576, "y ~ te(x, z, boundary=['periodic','clamped'], period=[2*pi, None], k=12)", mgcv("y ~ te(x, z, bs = c('cc', 'ps'), k = c(12, 12))", more=KNOTS), 0.08, (CIRCLE, UNIT), 4),
     Case("cylinder", cylinder, 0.1, 300, f"y ~ {CYLINDER}", mgcv("y ~ te(x, z, bs = c('cc', 'ps'), k = c(8, 8))", more=KNOTS), 0.1, (CIRCLE, UNIT)),
