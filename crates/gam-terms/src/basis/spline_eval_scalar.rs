@@ -1,30 +1,5 @@
 use super::*;
 
-/// Evaluate the B-splines of `degree` at one point.
-///
-/// The row equals the one `create_basis` gives for the same point, inside and
-/// outside the knots' domain.
-pub fn evaluate_bspline_basis_scalar(
-    x: f64,
-    knot_vector: ArrayView1<f64>,
-    degree: usize,
-    out: &mut [f64],
-) -> Result<(), BasisError> {
-    BsplineRows::new(knot_vector, degree, 0)?.full_row(x, out)
-}
-
-/// Evaluate the first derivatives of the B-splines of `degree` at one point:
-/// the derivative of [`evaluate_bspline_basis_scalar`] everywhere, taken from
-/// the inside at the ends of the domain.
-pub fn evaluate_bspline_derivative_scalar(
-    x: f64,
-    knot_vector: ArrayView1<f64>,
-    degree: usize,
-    out: &mut [f64],
-) -> Result<(), BasisError> {
-    BsplineRows::new(knot_vector, degree, 1)?.full_row(x, out)
-}
-
 /// Configuration for a dense one-dimensional periodic B-spline basis.
 ///
 /// The basis lives on a circle parameterized by `origin + [0, period)`.  It is
