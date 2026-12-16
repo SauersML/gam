@@ -12,7 +12,7 @@ use ndarray::ArrayView1;
 /// `"beta + log"` is the family `beta` with the option `link = "log"`.
 fn resolve(name: &str, y: &[f64]) -> Result<LikelihoodSpec, String> {
     let (family, link) = name.split_once(" + ").unwrap_or((name, ""));
-    let link = parse_link_choice(Some(link).filter(|link| !link.is_empty()), false)?;
+    let link = parse_link_choice(Some(link).filter(|link| !link.is_empty()))?;
     let family = Some(family).filter(|family| !family.is_empty());
     let kind = ResponseColumnKind::Numeric;
     resolve_family(family, None, link.as_ref(), ArrayView1::from(y), kind, "y")
