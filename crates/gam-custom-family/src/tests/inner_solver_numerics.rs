@@ -1489,35 +1489,14 @@ pub(crate) fn bms_flex_marginal_slope_coupled_exact_inner_stall_is_deterministic
     );
 }
 
-/// gam#979 regression: the merit-descent veto on the flat-residual / slow-
-/// geometric stall exit is BOUNDED, so a persistently-drifting Φ-merit can no
-/// longer suppress the honest non-converged exit for the whole cycle budget.
+/// A solve on a ray leaves once its rate window shows that the cycle budget cannot
+/// close the residual, however steadily the objective falls (gam#979).
 ///
-/// `TwoBlockPersistentGradientFamily` has a constant unit gradient on both
-/// blocks and a linear (unbounded) log-likelihood: the KKT residual is flat at
-/// `‖[1,1]‖ = √2 > tol` every cycle (never a ≥10% drop), while the penalized
-/// objective Φ = −loglik drifts DOWN by O(1) each cycle as the trust-region step
-/// walks β along the gradient. That is exactly the survival marginal-slope
-/// free-warp/gauge signature the #979 bound targets: `merit_still_descending_
-/// over_window()` is TRUE forever, so before the bound it vetoed the flat-
-/// residual and slow-geometric stall exits for the ENTIRE budget and the loop
-/// ground to `inner_loop_hard_ceiling` (1200) on every outer ρ-eval — the ~900s
-/// hang. With the bound the veto expires once the residual has been flat for
-/// `RESIDUAL_STALL_MERIT_VETO_MAX_CYCLES = 4·RESIDUAL_STALL_NO_IMPROVE_CYCLES =
-/// 120` cycles and the solve exits non-converged there.
-///
-/// This pins the PERF backstop the neighbouring `bms_flex_..._gam1794` test does
-/// NOT: that test only bounds `cycles ≤ 1200` (the hard ceiling), so a revert of
-/// the #979 veto bound — which would let this stall grind all the way to 1200 —
-/// still passes it. Here the budget is the full production ceiling, but the exit
-/// must land near the 120-cycle veto cap, an order of magnitude below it. A
-/// revert grinds to 1200 and fails `cycles < 300`; a fixture that stopped
-/// exercising the descending-merit veto (exiting at the ~40-cycle min-cycle
-/// window instead) fails `cycles > RESIDUAL_STALL_MIN_CYCLES`.
+/// `TwoBlockPersistentGradientFamily` has a constant unit gradient on both blocks
+/// and a log-likelihood that is linear and unbounded: the residual never moves and
+/// the objective falls by the same amount every cycle.
 #[test]
-pub(crate) fn persistent_merit_descent_stall_exits_at_veto_bound_not_hard_ceiling_gam979() {
-    // Mirror the #1794 fixture: two scalar blocks, no penalty, so the residual
-    // is the bare constant gradient and Φ = −loglik drifts down each cycle.
+pub(crate) fn a_falling_objective_does_not_keep_a_flat_residual_running_gam979() {
     let make_spec = |name: &str| ParameterBlockSpec {
         name: name.to_string(),
         design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
@@ -1531,9 +1510,6 @@ pub(crate) fn persistent_merit_descent_stall_exits_at_veto_bound_not_hard_ceilin
         stacked_design: None,
         stacked_offset: None,
     };
-    // The full PRODUCTION ceiling — the scale of the reported #979 hang. The
-    // merit-veto bound must cut the stall off an order of magnitude sooner
-    // REGARDLESS of how large this budget is.
     let options = BlockwiseFitOptions {
         inner_max_cycles: DEFAULT_CUSTOM_FAMILY_INNER_MAX_CYCLES,
         inner_tol: 1e-12,
@@ -1549,7 +1525,7 @@ pub(crate) fn persistent_merit_descent_stall_exits_at_veto_bound_not_hard_ceilin
         &options,
         None,
     )
-    .expect("a merit-vetoed flat-residual stall must return a non-converged mode, not error");
+    .expect("a stalled solve returns a non-converged mode, not an error");
 
     // The residual never reaches KKT, so the solve is honestly non-converged.
     assert!(
@@ -1557,29 +1533,11 @@ pub(crate) fn persistent_merit_descent_stall_exits_at_veto_bound_not_hard_ceilin
         "a never-KKT flat-residual stall must be reported non-converged so the outer \
          optimizer rejects this ρ"
     );
-    // `RESIDUAL_STALL_MERIT_VETO_MAX_CYCLES = 4 * RESIDUAL_STALL_NO_IMPROVE_CYCLES = 120`
-    // (kept in sync with `inner_blockwise_fit`). The exit must land near that cap.
-    const MERIT_VETO_MAX_CYCLES: usize = 120;
-    // (a) The core #979 guard: the drifting merit does NOT hold the veto for the
-    // whole budget. A revert grinds to the 1200 hard ceiling and fails this.
     assert!(
-        result.cycles < MERIT_VETO_MAX_CYCLES + 60,
-        "the merit-descent veto must expire near the {MERIT_VETO_MAX_CYCLES}-cycle bound; \
-         observed cycles={} (a revert of the #979 bound grinds to the {}-cycle ceiling)",
+        result.cycles < DEFAULT_CUSTOM_FAMILY_INNER_MAX_CYCLES / 10,
+        "a residual that never moves must end the solve early: {} cycles of {}",
         result.cycles,
         DEFAULT_CUSTOM_FAMILY_INNER_MAX_CYCLES,
-    );
-    // (b) The exit is the merit-VETOED one, not an earlier unvetoed stall exit:
-    // a still-descending merit vetoes every flat-residual / slow-geometric exit
-    // until the bound, so the solve must run well past the 40-cycle min window.
-    // If the fixture stopped producing a descending merit this trips, flagging
-    // that the veto path is no longer exercised.
-    assert!(
-        result.cycles > 40,
-        "expected the descending-merit veto to hold the exit past the min-cycle window \
-         until the {MERIT_VETO_MAX_CYCLES}-cycle bound; observed cycles={} — the fixture may \
-         no longer exercise the merit-veto path",
-        result.cycles,
     );
     assert!(
         result.kkt_residual.is_none(),
@@ -1660,38 +1618,6 @@ pub(crate) fn non_finite_curvature_exits_joint_newton_far_below_budget() {
         !err.to_string().contains("exhausted the joint Newton budget"),
         "non-finite curvature must NOT consume the joint Newton budget: {err}"
     );
-}
-
-/// gam#787 binary matern centers=12 regression. Near a flat-objective
-/// optimum the joint-Newton proposal shrinks to the step-tol floor while
-/// `predicted_reduction = rhs·δ − ½δᵀHδ` becomes round-off-signed. The
-/// `predicted_reduction ≤ 0` branch must NOT fire the preconditioned-descent
-/// substitution there (it would replace the tiny KKT-polishing step with an
-/// objective-descent step that catapults the residual off the near-converged
-/// iterate). `joint_proposal_at_step_floor` is the suppression gate.
-#[test]
-pub(crate) fn joint_proposal_at_step_floor_suppresses_descent_substitution_near_optimum() {
-    // The exact c12 cycle-10 operating point: proposal_inf=1.413e-5,
-    // step_tol=1.355e-5 (proposal a hair = 1.04× above tol). The iterate is
-    // polishing KKT, so a pred≤0 here is round-off — the gate must fire.
-    assert!(
-        joint_proposal_at_step_floor(1.413e-5, 1.355e-5),
-        "a proposal within 4× step_tol is at the convergence floor; \
-             the descent substitution must be suppressed"
-    );
-    // Exactly at the 4× band edge: still at the floor.
-    assert!(joint_proposal_at_step_floor(4.0 * 1.355e-5, 1.355e-5));
-    // A genuinely large proposal (model-invalid direction far from the
-    // optimum) is NOT at the floor — the descent substitution must still run.
-    assert!(
-        !joint_proposal_at_step_floor(1.182e-2, 1.355e-5),
-        "an O(1e-2) proposal is far above the step floor; the \
-             preconditioned-descent fallback must remain active there"
-    );
-    // Non-finite inputs never certify the floor (so the substitution path
-    // keeps its existing non-finite handling).
-    assert!(!joint_proposal_at_step_floor(f64::NAN, 1.0e-5));
-    assert!(!joint_proposal_at_step_floor(1.0e-6, f64::INFINITY));
 }
 
 /// Independent derivation and direct numerical proof of the
@@ -2050,96 +1976,6 @@ pub(crate) fn a_blocked_active_face_is_an_answer_not_a_solver_error() {
 /// rungs the trust ladder spends per cycle, and therefore the number of times
 /// the witness fit re-derived the same zero.
 const JOINT_TRUST_MAX_ATTEMPTS_FOR_TEST: usize = 24;
-
-/// gam#2695. `rho -> 1` as `|d| -> 0` is a property of the MODEL being the
-/// objective's model — both sides of the ratio become the same first-order
-/// term. A ladder that shrinks and leaves `rho` parked away from 1 is
-/// therefore reporting a first-order disagreement, which no radius repairs.
-///
-/// The numbers here are the measured medians per decade from the #2695
-/// witness's own trust-region trace (survival location-scale linkwiggle,
-/// 4,964 log lines): flat at roughly `-0.07` from `|d| = 1e-3` down to
-/// `1e-8`.
-#[test]
-pub(crate) fn a_trust_ratio_that_ignores_refinement_is_named_a_model_fault() {
-    let measured = [
-        (1.0e-3_f64, -0.1003_f64),
-        (1.0e-4, -0.0906),
-        (1.0e-5, -0.0698),
-        (1.0e-6, -0.0697),
-        (1.0e-7, -0.1080),
-        (1.0e-8, -0.0918),
-    ];
-    let mut witness = TrustRatioRefinementWitness::default();
-    for (step, rho) in measured {
-        witness.observe(step, rho, 1.0);
-    }
-    let reason = witness
-        .model_inconsistency()
-        .expect("a ratio flat at -0.07 over five decades must be called out");
-    assert!(
-        reason.contains("first-order disagreement"),
-        "the verdict must name the fault, got: {reason}"
-    );
-    assert!(
-        reason.contains("-9.180000e-2") || reason.contains("9.180000e-2"),
-        "the verdict must carry the finest-step rho, got: {reason}"
-    );
-}
-
-/// The converse, and the reason this cannot fire on a healthy solve: a model
-/// that IS the objective's model has `rho` climb to 1 as the step shrinks, and
-/// the witness stays silent no matter how ugly the coarse end was.
-#[test]
-pub(crate) fn a_trust_ratio_that_converges_to_one_is_not_a_model_fault() {
-    let mut witness = TrustRatioRefinementWitness::default();
-    for (step, rho) in [
-        (1.0e-1_f64, -3.4_f64),
-        (1.0e-2, 0.21),
-        (1.0e-3, 0.83),
-        (1.0e-4, 0.98),
-        (1.0e-5, 0.999),
-    ] {
-        witness.observe(step, rho, 1.0);
-    }
-    assert_eq!(witness.model_inconsistency(), None);
-}
-
-/// Two guards against a false accusation. A ladder that never refined cannot
-/// speak about a limit, and neither can one whose ratios were noise over noise
-/// — `predicted_reduction <= 0` attempts are not observations of a ratio at
-/// all, so they must not establish the span either.
-#[test]
-pub(crate) fn a_model_fault_needs_a_refinement_span_of_real_observations() {
-    let mut narrow = TrustRatioRefinementWitness::default();
-    narrow.observe(1.0e-3, -0.07, 1.0);
-    narrow.observe(5.0e-4, -0.07, 1.0);
-    assert_eq!(
-        narrow.model_inconsistency(),
-        None,
-        "half a decade of shrinking says nothing about a limit"
-    );
-
-    let mut single = TrustRatioRefinementWitness::default();
-    single.observe(1.0e-8, -0.07, 1.0);
-    assert_eq!(single.model_inconsistency(), None);
-
-    // The wide end is a real observation; the fine end is a non-positive
-    // prediction, which is not a ratio. Without it the span is zero.
-    let mut noise_only = TrustRatioRefinementWitness::default();
-    noise_only.observe(1.0e-3, -0.07, 1.0);
-    noise_only.observe(1.0e-9, -0.07, -1.0e-14);
-    noise_only.observe(1.0e-9, -0.07, f64::NAN);
-    assert_eq!(
-        noise_only.model_inconsistency(),
-        None,
-        "a non-positive or non-finite predicted reduction is not an observation of rho"
-    );
-
-    // Add one genuine fine observation and the same ladder now speaks.
-    noise_only.observe(1.0e-9, -0.07, 1.0);
-    assert!(noise_only.model_inconsistency().is_some());
-}
 
 /// gam#979 (per-block exact-Newton arm; the bernoulli marginal-slope binary
 /// path). The per-block left-hand side is `lhs = H_data + S` with `S ⪰ 0` an
@@ -4314,246 +4150,6 @@ pub(crate) fn projected_stationarity_inf_norm_respects_kkt_multipliers() {
     assert_relative_eq!(on_face, 0.0_f64, epsilon = 1e-10);
 }
 
-/// Pins the constrained-stationary certificate semantics.
-///
-/// The certificate combines three local signals from the most recent
-/// accepted Newton step:
-///
-///   1. `linearized_rel = ‖g + Hδ‖∞ / (1 + ‖g‖∞)` ≥ 0.5
-///      — the linear solve refused to neutralise most of `g`; the
-///        unreduced component lives in the constraint-active subspace
-///        and IS a Lagrange multiplier, not a defect of the solve.
-///
-///   2. `|actual − predicted|` inside the rounding the two objective
-///      evaluations carry between them
-///      — the local quadratic Newton model agrees with the observed
-///        objective change to roundoff, proving the Hessian+gradient
-///        are correct at this β.  Rules out genuine model mismatch
-///        masquerading as a multiplier.
-///
-///   3. `|Δobjective|` ≤ `objective_tol`
-///      — the objective has ceased moving.
-///
-/// Reproduces the large-scale survival-marginal-slope failure numerics:
-/// `old_kkt ≈ 8.6e5`, `linearized_next ≈ 8.6e5`, `actual ≈ pred ≈ 1.6e-2`.
-#[test]
-pub(crate) fn joint_newton_math_constrained_stationary_signature_matches_aou_failure() {
-    let math = JointNewtonMathDiagnostic {
-        old_kkt_inf: 8.613e5,
-        linearized_next_kkt_inf: 8.580e5,
-        predicted_reduction: 1.589e-2,
-        actual_reduction: 1.589e-2,
-        trust_ratio: 1.000,
-        step_inf: 1.270e-2,
-        proposal_inf: 1.270e-2,
-    };
-    // (1) The linearized solve neutralised <1% of g — Lagrange multiplier
-    // pattern, not a defect of the solve.
-    let linearized_rel = math.linearized_next_kkt_inf / (1.0 + math.old_kkt_inf);
-    assert!(
-        linearized_rel >= 0.5,
-        "large-scale exit has linearized_rel = {:.3e}, must be >= 0.5 for the \
-             constrained-stationary certificate to fire",
-        linearized_rel,
-    );
-    // (2) Scalar Newton model is correct to roundoff — Hessian+gradient OK.
-    // The realized and predicted reductions are the same number here, so the
-    // model agrees with the evaluations exactly: the band it is read against is
-    // zero and the arm still passes.
-    let relerr = math.scalar_model_relative_error();
-    assert!(
-        relerr <= math.model_agreement_relative_bound(0.0),
-        "large-scale exit has scalar_model_relerr = {:.3e}, must agree with the realized \
-             reduction to the rounding of the evaluations \
-             (model agrees with actual ⇒ residual is a real multiplier)",
-        relerr,
-    );
-    // (3) Objective change at obj_tol scale. At |obj| ~ 3.5e5 and
-    // inner_tol ~ 1e-6, obj_tol ≈ 0.348, and observed Δobj ≈ 1.6e-2.
-    let objective_change = 1.589e-2_f64;
-    let objective_tol = 1e-6 * (1.0 + 3.484783e5_f64);
-    assert!(
-        objective_change <= objective_tol,
-        "large-scale exit has |Δobj| = {:.3e}, must be <= obj_tol {:.3e}",
-        objective_change,
-        objective_tol,
-    );
-}
-
-/// Reproduces the post-diagnostic large-scale trace: the scalar Newton model
-/// and objective plateau tests alone look like a constrained-stationary
-/// point, but the projected KKT residual is hundreds of times above
-/// tolerance and the accepted Newton step is still macroscopic. That is
-/// not a terminal certificate; it is a normal in-progress Newton cycle.
-#[test]
-pub(crate) fn constrained_stationary_certificate_keeps_iterating_when_step_is_large() {
-    let math = JointNewtonMathDiagnostic {
-        old_kkt_inf: 2.708e4,
-        linearized_next_kkt_inf: 2.707e4,
-        predicted_reduction: 3.421e-1,
-        actual_reduction: 3.421e-1,
-        trust_ratio: 1.0,
-        step_inf: 2.891e-2,
-        proposal_inf: 2.891e-2,
-    };
-    let objective_change = 3.421e-1;
-    let objective_tol = 3.479e-1;
-    let residual = 8.102;
-    let residual_tol = 2.707e-2;
-    let step_tol = 1.2e-5;
-
-    // These are the three non-step conditions that made 0.1.126 reject a
-    // seed as soon as objective change touched tolerance.
-    let linearized_rel = math.linearized_next_kkt_inf / (1.0 + math.old_kkt_inf);
-    assert!(linearized_rel >= 0.5);
-    assert!(math.scalar_model_relative_error() <= math.model_agreement_relative_bound(0.0));
-    assert!(objective_change <= objective_tol);
-    assert!(math.step_inf > step_tol);
-
-    // The projected residual still rules out accepting convergence, but
-    // the large step rules out terminal refusal. The loop must continue.
-    assert!(residual > residual_tol);
-    assert_eq!(
-        constrained_stationary_certificate_decision(
-            &math,
-            objective_change,
-            objective_tol,
-            step_tol,
-            0.0,
-            None,
-            residual,
-            residual_tol,
-        ),
-        ConstrainedStationaryCertificate::NotCandidate,
-    );
-}
-
-#[test]
-pub(crate) fn residual_steady_geometric_descent_distinguishes_converging_from_plateau() {
-    use std::collections::VecDeque;
-    // gam#787 duchon centers≥20: the slope block converged geometrically
-    // (~0.33×/cycle) but `linearized_rel ≥ 0.5` + flat objective routed it
-    // into the plateau-refusal break a few cycles short of tol. The
-    // steady-descent guard must keep it iterating.
-    let converging: VecDeque<f64> = [6.985e-4, 2.388e-4, 7.987e-5, 2.597e-5]
-        .into_iter()
-        .collect();
-    assert!(
-        residual_in_steady_geometric_descent(&converging),
-        "a steadily ~0.33x/cycle descending residual must be recognized as converging"
-    );
-    // A genuine multiplier/null plateau: residual flat/oscillating above tol.
-    let plateau: VecDeque<f64> = [2.066e0, 2.063e0, 2.066e0, 2.063e0].into_iter().collect();
-    assert!(
-        !residual_in_steady_geometric_descent(&plateau),
-        "a flat/oscillating residual plateau must NOT be treated as converging"
-    );
-    // A single lucky drop inside an otherwise flat window must not qualify.
-    let noisy: VecDeque<f64> = [2.0e0, 2.0e0, 1.0e-3].into_iter().collect();
-    assert!(
-        !residual_in_steady_geometric_descent(&noisy),
-        "a single-cycle drop must not be mistaken for steady descent"
-    );
-    // Too few cycles to judge steadiness.
-    let short: VecDeque<f64> = [1.0e-3, 3.0e-4].into_iter().collect();
-    assert!(
-        !residual_in_steady_geometric_descent(&short),
-        "fewer than the window of cycles must not assert steady descent"
-    );
-}
-
-#[test]
-pub(crate) fn constrained_stationary_certificate_refuses_only_when_step_is_exhausted() {
-    let math = JointNewtonMathDiagnostic {
-        old_kkt_inf: 2.708e4,
-        linearized_next_kkt_inf: 2.707e4,
-        predicted_reduction: 3.421e-1,
-        actual_reduction: 3.421e-1,
-        trust_ratio: 1.0,
-        step_inf: 2.891e-7,
-        proposal_inf: 2.891e-7,
-    };
-    let objective_change = 3.421e-1;
-    let objective_tol = 3.479e-1;
-    let step_tol = 1.0e-6;
-    let residual_tol = 2.707e-2;
-
-    // Inside the certification band (`residual <= 4x residual_tol`, the
-    // documented gam#797 conditioning/round-off allowance) a fully
-    // stationary iterate is accepted.
-    assert_eq!(
-        constrained_stationary_certificate_decision(
-            &math,
-            objective_change,
-            objective_tol,
-            step_tol,
-            0.0,
-            None,
-            residual_tol,
-            residual_tol,
-        ),
-        ConstrainedStationaryCertificate::Accept,
-    );
-    assert_eq!(
-        constrained_stationary_certificate_decision(
-            &math,
-            objective_change,
-            objective_tol,
-            step_tol,
-            0.0,
-            None,
-            // Still within 4x: a residual a hair above 1x must remain
-            // accepted, because the active-projected residual genuinely
-            // floors just above the scale-relative tolerance.
-            residual_tol + 1.0e-12,
-            residual_tol,
-        ),
-        ConstrainedStationaryCertificate::Accept,
-    );
-    // Beyond the 4x band the residual is too large to be a mere
-    // conditioning floor: the certificate must refuse the phantom
-    // multiplier rather than fake convergence.
-    assert_eq!(
-        constrained_stationary_certificate_decision(
-            &math,
-            objective_change,
-            objective_tol,
-            step_tol,
-            0.0,
-            None,
-            4.0 * residual_tol + 1.0e-6,
-            residual_tol,
-        ),
-        ConstrainedStationaryCertificate::RefusePhantomMultiplier,
-    );
-}
-
-/// Negative case: a genuine non-stationary state must NOT trigger
-/// the certificate. We construct numbers where the linear solve
-/// successfully neutralises g (linearized_rel small) — meaning Newton
-/// is making real progress on an unconstrained problem — and verify
-/// the certificate does NOT fire.
-#[test]
-pub(crate) fn joint_newton_math_unconstrained_progress_does_not_match_certificate() {
-    let math = JointNewtonMathDiagnostic {
-        // Unconstrained Newton: linear solve reduces ‖g‖ by O(1e-12).
-        old_kkt_inf: 1.0e3,
-        linearized_next_kkt_inf: 1.0e-9,
-        predicted_reduction: 5.0e-1,
-        actual_reduction: 5.0e-1,
-        trust_ratio: 1.0,
-        step_inf: 1.0e-12,
-        proposal_inf: 1.0e-12,
-    };
-    assert_eq!(
-        constrained_stationary_certificate_decision(
-            &math, 1.0e-12, 1.0e-8, 1.0e-8, 0.0, None, 1.0e-12, 1.0e-8,
-        ),
-        ConstrainedStationaryCertificate::NotCandidate,
-        "objective and step exhaustion must not certify a Newton step whose linearized residual is genuinely falling"
-    );
-}
-
 #[test]
 pub(crate) fn projected_stationarity_inf_norm_projects_coupled_linear_kkt_multipliers() {
     let constraints = ConstraintSet::Dense(LinearInequalityConstraints {
@@ -5323,128 +4919,6 @@ pub(crate) fn a_truncated_convex_chord_grows_the_region_its_own_prediction_would
     assert_eq!(interior.radius, RADIUS);
 }
 
-/// gam#979: the coupled marginal↔slope inner joint-Newton must NOT grind its
-/// full cycle budget on a near-singular system whose trust region has collapsed
-/// to the absolute `1e-12` floor with every line-search attempt rejected
-/// (`phantom_multiplier_with_well_conditioned_H`). The deterministic guard fires
-/// after `JOINT_COLLAPSED_FLOOR_ALL_REJECT_MAX_CYCLES` consecutive
-/// all-reject-at-floor cycles — well before any realistic `inner_max_cycles`.
-///
-/// This replays the exact counter bookkeeping the loop runs (the same
-/// `joint_trust_radius_at_absolute_floor` / `joint_collapsed_floor_all_reject_exit`
-/// predicates the production loop calls) over a deterministic per-cycle reject
-/// stream, and asserts (a) the guard fires before the budget, (b) it fires at the
-/// threshold cycle (not earlier — so a transient reject does not abort a fit), and
-/// (c) it never fires while the radius is above the floor (a progressing fit).
-#[test]
-pub(crate) fn joint_newton_collapsed_trust_region_all_reject_exits_before_grinding_budget() {
-    // A representative inner budget. The guard must exit FAR below it.
-    let inner_max_cycles = 200usize;
-    assert!(
-        JOINT_COLLAPSED_FLOOR_ALL_REJECT_MAX_CYCLES < inner_max_cycles / 4,
-        "the collapsed-floor guard must exit well before the inner cycle budget"
-    );
-
-    // The absolute floor `update_joint_trust_region_radius` clamps to — driven
-    // by repeated rejection (it ratchets the radius down by 0.25 each reject).
-    let mut radius = 1.0_f64;
-    for _ in 0..200 {
-        let rejected =
-            update_joint_trust_region_radius(radius, 0.5 * radius, -1.0, 2.0, 2.0, 1.0e-6, 0.0, 0.0, false);
-        assert!(
-            !rejected.accepted,
-            "a genuine objective increase must reject"
-        );
-        radius = rejected.radius;
-    }
-    assert!(
-        joint_trust_radius_at_absolute_floor(radius),
-        "sustained rejection must collapse the radius to its absolute 1e-12 floor"
-    );
-    assert_eq!(
-        update_joint_trust_region_radius(radius, 0.5 * radius, -1.0, 2.0, 2.0, 1.0e-6, 0.0, 0.0, false)
-            .decision
-            .label(),
-        "reject_floor",
-        "at the floor a rejected step must be classified reject_floor"
-    );
-
-    // Replay the loop's per-cycle bookkeeping: every cycle is fully rejected at
-    // the collapsed floor. The guard must fire (and the loop break) at exactly
-    // the threshold cycle, never grinding to `inner_max_cycles`.
-    let mut consecutive = 0usize;
-    let mut exit_cycle: Option<usize> = None;
-    for cycle in 0..inner_max_cycles {
-        let all_attempts_rejected = true;
-        let at_floor = joint_trust_radius_at_absolute_floor(radius);
-        let all_attempts_rejected_at_floor = all_attempts_rejected && at_floor;
-        if all_attempts_rejected_at_floor {
-            consecutive += 1;
-        } else {
-            consecutive = 0;
-        }
-        if joint_collapsed_floor_all_reject_exit(consecutive, all_attempts_rejected_at_floor) {
-            exit_cycle = Some(cycle);
-            break;
-        }
-    }
-    let exit_cycle = exit_cycle.expect("collapsed-floor guard must exit, not grind to budget");
-    assert_eq!(
-        exit_cycle,
-        JOINT_COLLAPSED_FLOOR_ALL_REJECT_MAX_CYCLES - 1,
-        "guard must fire exactly at the threshold cycle (0-indexed)"
-    );
-    assert!(
-        exit_cycle + 1 < inner_max_cycles,
-        "guard must exit ({} cycles) well before the {} budget",
-        exit_cycle + 1,
-        inner_max_cycles
-    );
-
-    // Normal-path preservation: a progressing fit keeps the radius above the
-    // floor, so neither the per-cycle predicate nor the streak ever trips —
-    // even after far more than the threshold number of rejected (but not
-    // floored) cycles.
-    let progressing_radius = 1e-3_f64;
-    assert!(
-        !joint_trust_radius_at_absolute_floor(progressing_radius),
-        "an above-floor radius must not count as the absolute floor"
-    );
-    let mut progressing_consecutive = 0usize;
-    for _ in 0..(4 * JOINT_COLLAPSED_FLOOR_ALL_REJECT_MAX_CYCLES) {
-        let all_attempts_rejected = true;
-        let at_floor = joint_trust_radius_at_absolute_floor(progressing_radius);
-        let all_attempts_rejected_at_floor = all_attempts_rejected && at_floor;
-        if all_attempts_rejected_at_floor {
-            progressing_consecutive += 1;
-        } else {
-            progressing_consecutive = 0;
-        }
-        assert!(
-            !joint_collapsed_floor_all_reject_exit(
-                progressing_consecutive,
-                all_attempts_rejected_at_floor
-            ),
-            "the collapsed-floor guard must never fire while the radius is above the floor"
-        );
-    }
-
-    // And: even AT the floor, a single accepted (non-reject) cycle resets the
-    // streak, so the guard cannot fire on a fit that is still making progress.
-    let mut streak = JOINT_COLLAPSED_FLOOR_ALL_REJECT_MAX_CYCLES - 1;
-    // An accepted cycle => `all_attempts_rejected_at_floor` is false => reset.
-    let accepted_cycle_all_reject_at_floor = false;
-    streak = if accepted_cycle_all_reject_at_floor {
-        streak + 1
-    } else {
-        0
-    };
-    assert!(
-        !joint_collapsed_floor_all_reject_exit(streak, accepted_cycle_all_reject_at_floor),
-        "an accepted cycle must reset the streak and suppress the guard"
-    );
-}
-
 /// gam#3240: near convergence at a large objective scale both the prediction
 /// and the realized change are inside one evaluation's band, and rounding can
 /// flip the sign of the realized change. The Sun–Nocedal ratio
@@ -5911,105 +5385,6 @@ pub(crate) fn joint_objective_roundoff_slack_accepts_large_scale_wobble() {
     );
 }
 
-#[test]
-pub(crate) fn joint_objective_floor_only_accepts_sub_tolerance_model_steps() {
-    let old_objective = 1.218942e5_f64;
-    let objective_tol = 1e-6 * (1.0 + old_objective.abs());
-    let actual_reduction = -3.783e-10;
-    let predicted_reduction = 9.481e-15;
-    let trial_objective = old_objective - actual_reduction;
-    assert!(
-        joint_objective_floor_reached(
-            old_objective,
-            trial_objective,
-            actual_reduction,
-            predicted_reduction,
-            objective_tol,
-            0.0,
-        ),
-        "the repeated large-scale roundoff wobble should terminate immediately"
-    );
-
-    assert!(
-        !joint_objective_floor_reached(
-            old_objective,
-            old_objective + 2.0,
-            -2.0,
-            predicted_reduction,
-            objective_tol,
-            0.0,
-        ),
-        "real objective increases must still be rejected"
-    );
-    assert!(
-        !joint_objective_floor_reached(
-            old_objective,
-            trial_objective,
-            actual_reduction,
-            10.0 * objective_tol,
-            objective_tol,
-            0.0,
-        ),
-        "non-negligible predicted progress must not be hidden by the floor exit"
-    );
-    // A positive-but-noise-level `actual_reduction` must NOT trigger the
-    // floor (asymmetric guard). At rank-deficient optima the outer-gradient
-    // FD identity (`outer_lamlgradient_matches_finite_differencewhen_joint_exact_path_is_active`,
-    // inner_tol=1e-12) relies on the trust-region loop running the same
-    // number of attempts at neighbouring λ probes; accepting positive-noise
-    // reductions exits a cycle earlier on the probe where round-off
-    // happened to land positive and decorrelates the null-space drift.
-    let positive_noise_actual = 3.783e-10_f64;
-    let positive_noise_trial = old_objective - positive_noise_actual;
-    assert!(
-        !joint_objective_floor_reached(
-            old_objective,
-            positive_noise_trial,
-            positive_noise_actual,
-            predicted_reduction,
-            objective_tol,
-            0.0,
-        ),
-        "positive-noise reductions must NOT trigger the floor; symmetric exit breaks rank-deficient FD identity"
-    );
-}
-
-#[test]
-pub(crate) fn joint_inner_convergence_rejects_objective_flat_non_kkt_stall() {
-    // Direct reproduction of the bad 0.1.79 log shape:
-    //
-    //   obj=4.472714e5 Δobj=5.381e-2 |δ|∞=2.794e-2
-    //   residual=5.980e1 tol=4.473e-1
-    //
-    // The objective and step are both flat at this scale, but the KKT
-    // residual is 134x tolerance. Accepting this as an inner optimum makes
-    // the envelope-theorem outer gradient invalid, which is what surfaced
-    // as outer BFGS objective stalls with |g|≈1e14-1e16.
-    let objective = 4.472714e5_f64;
-    let inner_tol = 1.0e-6_f64;
-    let objective_change = 5.381e-2_f64;
-    let accepted_step_inf = 2.794e-2_f64;
-    let residual = 5.980e1_f64;
-    let residual_tol = inner_tol * (1.0 + objective);
-    let step_tol = 1.242e-3_f64;
-    let objective_tol = residual_tol;
-    let old_flat_step_predicate = objective_change <= objective_tol
-        && accepted_step_inf <= objective_tol.sqrt().max(step_tol);
-
-    assert!(
-        old_flat_step_predicate,
-        "the historical objective-flat/step-flat predicate would have accepted this stalled inner solve"
-    );
-    assert!(
-        !joint_inner_kkt_converged(residual, residual_tol),
-        "inner convergence must require KKT residual <= tolerance"
-    );
-    assert!(
-        !joint_inner_kkt_converged(1.5 * residual_tol, residual_tol),
-        "near-miss residual slack would still invalidate the outer envelope gradient"
-    );
-}
-
 /// gam#2612: a boundary step whose prediction the objective cannot read must not
 /// HOLD a radius that is itself the binding constraint.
 ///
@@ -6337,150 +5712,6 @@ pub(crate) fn joint_trust_region_rosenbrock_like_quadratic_is_armijo_safe() {
 // support module (this `mod tests { }` currently does not compile due
 // to `gam_test_support::*` / `test_outerobjective_andgradient` WIP).
 
-/// Synthetic 3-block fixture where the joint penalized Hessian is
-/// rank-deficient inside block 2 (block-diagonal H with two
-/// well-conditioned 3x3 identity blocks and a rank-1 third block; all
-/// s_lambdas are zero so the penalty does not lift the deficiency).
-/// The gradient is concentrated on block 2's null directions so the
-/// stationarity residual is dominated by block 2. The report must
-/// (a) classify the refusal as `RankDeficientHPen`, (b) record
-/// nullity > 0, and (c) name block 2 as the carrying block.
-#[test]
-pub(crate) fn kkt_refusal_report_classifies_rank_deficient_hpen_third_block() {
-    let block_widths = [3usize, 3, 3];
-    let total_p: usize = block_widths.iter().sum();
-    let block_count = block_widths.len();
-
-    let mut specs: Vec<ParameterBlockSpec> = Vec::with_capacity(block_count);
-    let mut states: Vec<ParameterBlockState> = Vec::with_capacity(block_count);
-    let mut s_lambdas: Vec<Array2<f64>> = Vec::with_capacity(block_count);
-    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(block_count);
-    let names = ["block_a", "block_b", "block_c_rank_deficient"];
-    let mut offset = 0usize;
-    for (b, &width) in block_widths.iter().enumerate() {
-        let start = offset;
-        let end = start + width;
-        offset = end;
-        ranges.push((start, end));
-        specs.push(ParameterBlockSpec {
-            name: names[b].to_string(),
-            design: DesignMatrix::from(Array2::<f64>::zeros((1, width))),
-            offset: Array1::zeros(1),
-            penalties: vec![],
-            nullspace_dims: vec![],
-            initial_log_lambdas: Array1::zeros(0),
-            initial_beta: None,
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
-        });
-        states.push(ParameterBlockState {
-            beta: Array1::zeros(width),
-            eta: Array1::zeros(1),
-        });
-        s_lambdas.push(Array2::<f64>::zeros((width, width)));
-    }
-
-    // Block-diagonal H: I(3) ⊕ I(3) ⊕ e0 e0ᵀ (third block rank 1, nullity 2).
-    let mut h = Array2::<f64>::zeros((total_p, total_p));
-    for i in 0..3 {
-        h[[i, i]] = 1.0;
-        h[[3 + i, 3 + i]] = 1.0;
-    }
-    h[[6, 6]] = 1.0;
-
-    let source = JointHessianSource::Dense(h);
-
-    // Concentrate the gradient on block 2's null directions (rows 7,8).
-    // With s_lambdas all zero and β=0, the stationarity residual equals
-    // -gradient, so block 2 carries the dominant residual mass.
-    let mut joint_grad = Array1::<f64>::zeros(total_p);
-    joint_grad[7] = 5.0;
-    joint_grad[8] = 3.0;
-    joint_grad[0] = 1.0e-6;
-
-    let cached_active_sets: Vec<Option<Vec<usize>>> = vec![None; block_count];
-    let block_constraints: Vec<Option<ConstraintSet>> = vec![None; block_count];
-
-    let math = JointNewtonMathDiagnostic {
-        old_kkt_inf: 5.0,
-        linearized_next_kkt_inf: 4.9,
-        predicted_reduction: 1.0e-4,
-        actual_reduction: 1.0e-4,
-        trust_ratio: 1.0,
-        step_inf: 1.0e-9,
-        proposal_inf: 1.0e-3,
-    };
-
-    let residual_tol = 1.0e-6;
-    let projected_residual_inf = 5.0;
-
-    let report = compute_kkt_refusal_report(
-        42,
-        &states,
-        &specs,
-        &s_lambdas,
-        &ranges,
-        Some(&joint_grad),
-        &cached_active_sets,
-        &block_constraints,
-        Some(&source),
-        total_p,
-        1.0e-9,
-        1.0e-3,
-        1.0,
-        residual_tol,
-        1.0e-6,
-        1.0e-6,
-        1.0e-8,
-        projected_residual_inf,
-        Some(&math),
-    );
-
-    assert_eq!(
-        report.diagnosis,
-        KktRefusalDiagnosis::RankDeficientHPen,
-        "block-2 rank-1 H_pen with zero s_lambdas must classify as RankDeficientHPen, got {:?}",
-        report.diagnosis,
-    );
-    assert!(
-        report.hpen_nullity_at_rank_tol > 0,
-        "rank-1 block embedded in 9x9 block-diagonal H must register nullity > 0, got {}",
-        report.hpen_nullity_at_rank_tol,
-    );
-    assert_eq!(
-        report.block_carrying_residual,
-        Some(2),
-        "block 2 must carry the largest |∇L − Sβ|∞ component; got {:?}, residuals={:?}",
-        report.block_carrying_residual,
-        report.block_residual_inf,
-    );
-    assert_eq!(report.block_names.len(), block_count);
-    assert_eq!(
-        report.block_names[2], "block_c_rank_deficient",
-        "carrying-block name should be the third block",
-    );
-    assert!(
-        report
-            .format_structured_log(residual_tol)
-            .contains("rank_deficient_H_pen"),
-        "structured log must surface the diagnosis label",
-    );
-    assert!(
-        report
-            .format_bubbled_error()
-            .contains("block_c_rank_deficient"),
-        "bubbled error must name the carrying block by spec.name",
-    );
-    assert!(
-        report
-            .format_bubbled_error()
-            .contains("structural or numerical null direction"),
-        "rank-deficient refusals should no longer emit the old polynomial-only guidance",
-    );
-}
-
 /// Round-trip: every variant's `as_str()` output, when embedded in the
 /// `diagnosis: <label>` slot of the bubbled-error format, must parse
 /// back via `parse_from_error`. seed-accounting's `InnerStatus`
@@ -6491,10 +5722,10 @@ pub(crate) fn kkt_refusal_report_classifies_rank_deficient_hpen_third_block() {
 #[test]
 pub(crate) fn kkt_refusal_diagnosis_string_round_trip_through_bubbled_error_parser() {
     for diagnosis in [
-        KktRefusalDiagnosis::RankDeficientHPen,
-        KktRefusalDiagnosis::PhantomMultiplierWithWellConditionedH,
-        KktRefusalDiagnosis::ActiveSetIncomplete,
-        KktRefusalDiagnosis::AliasingDetectedAtFit,
+        gam_problem::diagnostics::KktRefusalDiagnosis::RankDeficientHPen,
+        gam_problem::diagnostics::KktRefusalDiagnosis::PhantomMultiplierWithWellConditionedH,
+        gam_problem::diagnostics::KktRefusalDiagnosis::ActiveSetIncomplete,
+        gam_problem::diagnostics::KktRefusalDiagnosis::AliasingDetectedAtFit,
     ] {
         let label = diagnosis.as_str();
         // Mimic the trailing slot exactly as `format_bubbled_error`
@@ -6504,7 +5735,7 @@ pub(crate) fn kkt_refusal_diagnosis_string_round_trip_through_bubbled_error_pars
                  — cycle=7 cert REFUSED: residual=1.0e-2 > tol=1.0e-6; \
                  diagnosis: {label}"
         );
-        let parsed = KktRefusalDiagnosis::parse_from_error(&synthetic_error);
+        let parsed = gam_problem::diagnostics::KktRefusalDiagnosis::parse_from_error(&synthetic_error);
         assert_eq!(
             parsed,
             Some(diagnosis),
@@ -6517,241 +5748,17 @@ pub(crate) fn kkt_refusal_diagnosis_string_round_trip_through_bubbled_error_pars
 #[test]
 pub(crate) fn kkt_refusal_guidance_distinguishes_marginal_slope_coupling_from_polynomial_nullspace()
 {
-    let phantom = KktRefusalDiagnosis::PhantomMultiplierWithWellConditionedH.guidance();
+    let phantom = gam_problem::diagnostics::KktRefusalDiagnosis::PhantomMultiplierWithWellConditionedH.guidance();
     assert!(phantom.contains("marginal/slope coupling"));
     assert!(phantom.contains("rather than a"));
     assert!(phantom.contains("Matérn/Duchon polynomial-nullspace failure"));
 
-    let active = KktRefusalDiagnosis::ActiveSetIncomplete.guidance();
+    let active = gam_problem::diagnostics::KktRefusalDiagnosis::ActiveSetIncomplete.guidance();
     assert!(active.contains("active-set certification failure"));
     assert!(active.contains("not a polynomial-nullspace diagnosis"));
 
-    let alias = KktRefusalDiagnosis::AliasingDetectedAtFit.guidance();
+    let alias = gam_problem::diagnostics::KktRefusalDiagnosis::AliasingDetectedAtFit.guidance();
     assert!(alias.contains("drop or reparameterize"));
-}
-
-/// Regression canary: a synthetic 3-block fixture chosen to mimic the
-/// large-scale rank-deficient-H_pen failure mode — block-diagonal H with
-/// a fully degenerate third block and zero s_lambdas — must classify
-/// as `RankDeficientHPen` with nullity matching the structural rank
-/// deficiency. The post-absorption half,
-/// `rank_deficient_hpen_canary_disappears_after_nullspace_absorption`,
-/// rewrites the SAME fixture with a full-rank reparameterized basis and
-/// requires that the rank-deficiency diagnosis no longer fires.
-#[test]
-pub(crate) fn rank_deficient_hpen_canary_fires_on_large_scale_shaped_failure() {
-    let block_widths = [4usize, 4, 4];
-    let total_p: usize = block_widths.iter().sum();
-    let block_count = block_widths.len();
-
-    let mut specs: Vec<ParameterBlockSpec> = Vec::with_capacity(block_count);
-    let mut states: Vec<ParameterBlockState> = Vec::with_capacity(block_count);
-    let mut s_lambdas: Vec<Array2<f64>> = Vec::with_capacity(block_count);
-    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(block_count);
-    let names = ["location_block", "scale_block", "marginal_slope_block"];
-    let mut offset = 0usize;
-    for (b, &width) in block_widths.iter().enumerate() {
-        let start = offset;
-        let end = start + width;
-        offset = end;
-        ranges.push((start, end));
-        specs.push(ParameterBlockSpec {
-            name: names[b].to_string(),
-            design: DesignMatrix::from(Array2::<f64>::zeros((1, width))),
-            offset: Array1::zeros(1),
-            penalties: vec![],
-            nullspace_dims: vec![],
-            initial_log_lambdas: Array1::zeros(0),
-            initial_beta: None,
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
-        });
-        states.push(ParameterBlockState {
-            beta: Array1::zeros(width),
-            eta: Array1::zeros(1),
-        });
-        s_lambdas.push(Array2::<f64>::zeros((width, width)));
-    }
-
-    // H = I(4) ⊕ I(4) ⊕ 0 — the third block is the marginal-slope
-    // pathology: zero Hessian curvature on a 4-D null space the
-    // penalty does not constrain (s_lambdas are zero everywhere).
-    let mut h = Array2::<f64>::zeros((total_p, total_p));
-    for i in 0..4 {
-        h[[i, i]] = 1.0;
-        h[[4 + i, 4 + i]] = 1.0;
-    }
-    // Marginal-slope block left as the zero matrix → nullity = 4.
-
-    let source = JointHessianSource::Dense(h);
-
-    // Gradient mass concentrated on the marginal-slope block. With
-    // β=0 and S=0, the stationarity residual on that block equals
-    // −gradient there, so the carrying block is unambiguous.
-    let mut joint_grad = Array1::<f64>::zeros(total_p);
-    joint_grad[8] = 4.2;
-    joint_grad[9] = 1.7;
-    joint_grad[10] = -2.5;
-    joint_grad[11] = 0.9;
-
-    let cached_active_sets: Vec<Option<Vec<usize>>> = vec![None; block_count];
-    let block_constraints: Vec<Option<ConstraintSet>> = vec![None; block_count];
-    let math = JointNewtonMathDiagnostic {
-        old_kkt_inf: 4.2,
-        linearized_next_kkt_inf: 4.2,
-        predicted_reduction: 0.0,
-        actual_reduction: 0.0,
-        trust_ratio: 0.0,
-        step_inf: 0.0,
-        proposal_inf: 1.0e-3,
-    };
-
-    let report = compute_kkt_refusal_report(
-        123,
-        &states,
-        &specs,
-        &s_lambdas,
-        &ranges,
-        Some(&joint_grad),
-        &cached_active_sets,
-        &block_constraints,
-        Some(&source),
-        total_p,
-        0.0,
-        1.0e-3,
-        1.0,
-        1.0e-6,
-        1.0e-6,
-        1.0e-6,
-        0.0,
-        4.2,
-        Some(&math),
-    );
-
-    assert_eq!(
-        report.diagnosis,
-        KktRefusalDiagnosis::RankDeficientHPen,
-        "large-scale-shaped marginal-slope failure must classify as RankDeficientHPen \
-             (this is the canary nullspace-lead's smooth-construction rework targets)",
-    );
-    assert!(
-        report.hpen_nullity_at_rank_tol >= 4,
-        "fully degenerate marginal-slope block (4 zero eigenvalues) must contribute \
-             nullity >= 4; got {}",
-        report.hpen_nullity_at_rank_tol,
-    );
-    assert_eq!(
-        report.block_carrying_residual,
-        Some(2),
-        "marginal_slope_block (idx 2) must carry the residual; got {:?}, residuals={:?}",
-        report.block_carrying_residual,
-        report.block_residual_inf,
-    );
-    let bubbled = report.format_bubbled_error();
-    assert_eq!(
-        KktRefusalDiagnosis::parse_from_error(&bubbled),
-        Some(KktRefusalDiagnosis::RankDeficientHPen),
-        "canary's bubbled-error string must parse back via the classifier's parser",
-    );
-    assert!(
-        bubbled.contains("marginal-slope fits can also expose callback-owned weak directions"),
-        "BMS-shaped refusal should mention the callback-owned weak-direction mechanism"
-    );
-}
-
-/// Post-absorption half of the canary: the marginal-slope synthetic
-/// above, rewritten to use a full-rank reparameterized basis with the
-/// absorbed polynomial null columns moved into a separate identifiable
-/// block, must no longer be diagnosed `RankDeficientHPen`.
-#[test]
-pub(crate) fn rank_deficient_hpen_canary_disappears_after_nullspace_absorption() {
-    let block_widths = [4usize, 4, 4];
-    let total_p: usize = block_widths.iter().sum();
-    let block_count = block_widths.len();
-
-    let mut specs: Vec<ParameterBlockSpec> = Vec::with_capacity(block_count);
-    let mut states: Vec<ParameterBlockState> = Vec::with_capacity(block_count);
-    let mut s_lambdas: Vec<Array2<f64>> = Vec::with_capacity(block_count);
-    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(block_count);
-    let names = ["location_block", "scale_block", "marginal_slope_block"];
-    let mut offset = 0usize;
-    for (b, &width) in block_widths.iter().enumerate() {
-        let start = offset;
-        let end = start + width;
-        offset = end;
-        ranges.push((start, end));
-        specs.push(ParameterBlockSpec {
-            name: names[b].to_string(),
-            design: DesignMatrix::from(Array2::<f64>::zeros((1, width))),
-            offset: Array1::zeros(1),
-            penalties: vec![],
-            nullspace_dims: vec![],
-            initial_log_lambdas: Array1::zeros(0),
-            initial_beta: None,
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
-        });
-        states.push(ParameterBlockState {
-            beta: Array1::zeros(width),
-            eta: Array1::zeros(1),
-        });
-        s_lambdas.push(Array2::<f64>::zeros((width, width)));
-    }
-
-    // Full-rank H across all three blocks — the post-absorption
-    // shape: the polynomial null space has been moved out of the
-    // smooth and the remaining basis is fully identified by the
-    // likelihood Hessian.
-    let h = Array2::<f64>::eye(total_p);
-    let source = JointHessianSource::Dense(h);
-    let joint_grad = Array1::<f64>::zeros(total_p);
-    let cached_active_sets: Vec<Option<Vec<usize>>> = vec![None; block_count];
-    let block_constraints: Vec<Option<ConstraintSet>> = vec![None; block_count];
-    let math = JointNewtonMathDiagnostic {
-        old_kkt_inf: 0.0,
-        linearized_next_kkt_inf: 0.0,
-        predicted_reduction: 0.0,
-        actual_reduction: 0.0,
-        trust_ratio: 1.0,
-        step_inf: 0.0,
-        proposal_inf: 0.0,
-    };
-
-    let report = compute_kkt_refusal_report(
-        0,
-        &states,
-        &specs,
-        &s_lambdas,
-        &ranges,
-        Some(&joint_grad),
-        &cached_active_sets,
-        &block_constraints,
-        Some(&source),
-        total_p,
-        0.0,
-        0.0,
-        1.0,
-        1.0e-6,
-        1.0e-6,
-        1.0e-6,
-        0.0,
-        0.0,
-        Some(&math),
-    );
-
-    assert_eq!(
-        report.hpen_nullity_at_rank_tol, 0,
-        "post-absorption: full-rank H_pen must register nullity 0",
-    );
-    assert_ne!(
-        report.diagnosis,
-        KktRefusalDiagnosis::RankDeficientHPen,
-        "post-absorption: the rank-deficiency diagnosis must no longer fire",
-    );
 }
 
 /// Pins the structural effective-df machinery to the exact trace identity
@@ -7154,102 +6161,6 @@ fn multinomial_firth_joint_hessian_logdet_needs_symmetrization_1854() {
         "raw asymmetric assembly must shift the logdet by ln 4 (symmetrization is \
          load-bearing): raw={unsymmetrized_logdet:.9e} reference={reference_logdet:.9e} \
          shift={shift:.3e}"
-    );
-}
-
-/// gam#3019: a refusal is `active_set_incomplete` only when the active set it
-/// reads pins a row. The joint path scatters an empty row list into every
-/// constrained block, so "the block has constraints" is not "rows were pinned".
-/// The survival link-deviation fixture exited early 23 times under that label, each
-/// with `active_set_rows_total=0` (s4b job 1332832 arm A). In each of those solves the
-/// rejected trials repeated one objective increase at every trust radius: the
-/// objective jumps along the step, and no constraint row owns the residual.
-///
-/// Both arms share a well-conditioned `H = I` and the #3019 seed-0 residual,
-/// 3.772 on the unconstrained block, far above tolerance. Only the active set
-/// differs. With the row `β₀ ≥ 0` slack and nothing pinned, the refusal is a
-/// phantom multiplier whose guidance names the jump. With the row binding and
-/// pinned, it is an incomplete active set (the positive control).
-#[test]
-fn kkt_refusal_names_an_incomplete_active_set_only_when_it_holds_a_row_3019() {
-    use gam_problem::test_support::spec_from_dense;
-    let specs = vec![
-        spec_from_dense("constrained", Array2::<f64>::zeros((1, 1))),
-        spec_from_dense("free", Array2::<f64>::zeros((1, 1))),
-    ];
-    let s_lambdas = vec![Array2::<f64>::zeros((1, 1)), Array2::<f64>::zeros((1, 1))];
-    let ranges = vec![(0usize, 1usize), (1, 2)];
-    let block_constraints = vec![
-        Some(ConstraintSet::Dense(LinearInequalityConstraints {
-            a: array![[1.0]],
-            b: array![0.0],
-        })),
-        None,
-    ];
-    let source = JointHessianSource::Dense(Array2::<f64>::eye(2));
-    let joint_grad = array![0.0, 3.772];
-    let residual_tol = 5.932e-11;
-    let refuse = |constrained_beta: f64, active: Vec<Option<Vec<usize>>>| {
-        let states = vec![
-            ParameterBlockState {
-                beta: array![constrained_beta],
-                eta: Array1::zeros(1),
-            },
-            ParameterBlockState {
-                beta: array![0.0],
-                eta: Array1::zeros(1),
-            },
-        ];
-        compute_kkt_refusal_report(
-            25,
-            &states,
-            &specs,
-            &s_lambdas,
-            &ranges,
-            Some(&joint_grad),
-            &active,
-            &block_constraints,
-            Some(&source),
-            2,
-            1.034e-11,
-            7.596e-2,
-            2.245e-10,
-            residual_tol,
-            1.486e-8,
-            2.082e-11,
-            2.069e-11,
-            3.772,
-            None,
-        )
-    };
-
-    let unpinned = refuse(0.5, vec![Some(Vec::new()), None]);
-    assert_eq!(unpinned.hpen_nullity_at_rank_tol, 0, "H = I has no null space");
-    assert_eq!(unpinned.active_set_rows_total, 0);
-    assert_eq!(
-        unpinned.diagnosis,
-        KktRefusalDiagnosis::PhantomMultiplierWithWellConditionedH,
-        "an active set that pins no row cannot be missing one from a projection that captured \
-         nothing; got {:?}",
-        unpinned.diagnosis,
-    );
-    assert_eq!(unpinned.carrying_block_name().as_deref(), Some("free"));
-    let bubbled = unpinned.format_bubbled_error();
-    assert!(
-        bubbled.contains("active_set_rows_total=0")
-            && bubbled.contains("jump or kink")
-            && bubbled.contains("a discontinuity, not a multiplier"),
-        "a zero-row refusal must point at the objective along the step: {bubbled}",
-    );
-
-    let pinned = refuse(0.0, vec![Some(vec![0]), None]);
-    assert_eq!(pinned.active_set_rows_total, 1);
-    assert_eq!(
-        pinned.diagnosis,
-        KktRefusalDiagnosis::ActiveSetIncomplete,
-        "a pinned row with the projected residual above tolerance is an incomplete active set; \
-         got {:?}",
-        pinned.diagnosis,
     );
 }
 

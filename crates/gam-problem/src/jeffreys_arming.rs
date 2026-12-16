@@ -3,10 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::custom_family_error::{
-    ConstrainedFixedPointCondition, CustomFamilyError, InnerConvergenceTerminalState,
-    JointNewtonTerminalReason,
+    CustomFamilyError, InnerConvergenceTerminalState, JointNewtonTerminalReason,
 };
-use crate::diagnostics::KktRefusalDiagnosis;
 
 /// Why a custom-family fit armed its Jeffreys/Firth prior (#979, Jeffreys ruling (b)).
 ///
@@ -51,7 +49,7 @@ pub enum JeffreysArmingEvidence {
     /// The penalized Hessian has a numerical null space at the terminal iterate.
     /// `nullity` is the constrained fixed-point certificate's count, or `None`
     /// when the KKT refusal report diagnosed the rank deficiency without a count.
-    NullPenalizedHessian { nullity: Option<usize> },
+    NullPenalizedHessian { nullity: usize },
     /// The inner state went non-finite. Each flag says whether that decision
     /// value was still finite when the divergence guard fired.
     DivergentInnerState {
@@ -151,12 +149,9 @@ impl JeffreysArmingEvidence {
             Self::UnpenalizedDescendingRay { .. } | Self::UnpenalizedStalledRay { .. } => {
                 "the likelihood kept improving along a direction no penalty opposes".to_string()
             }
-            Self::NullPenalizedHessian { nullity: Some(nullity) } => format!(
+            Self::NullPenalizedHessian { nullity } => format!(
                 "the penalized information is singular at the fitted mode (nullity {nullity})"
             ),
-            Self::NullPenalizedHessian { nullity: None } => {
-                "the penalized information is singular at the fitted mode".to_string()
-            }
             Self::DivergentInnerState { .. } => {
                 "the coefficients diverged without the Jeffreys prior".to_string()
             }
@@ -311,14 +306,9 @@ impl CustomFamilyError {
                 likelihood_slope: *likelihood_slope,
                 penalty_slope: *penalty_slope,
             }),
-            JointNewtonTerminalReason::ConstrainedFixedPointDeclined {
-                condition: ConstrainedFixedPointCondition::HpenNullity { nullity },
-            } => Some(JeffreysArmingEvidence::NullPenalizedHessian {
-                nullity: Some(*nullity),
-            }),
-            JointNewtonTerminalReason::KktCertificateRefused {
-                diagnosis: KktRefusalDiagnosis::RankDeficientHPen,
-            } => Some(JeffreysArmingEvidence::NullPenalizedHessian { nullity: None }),
+            JointNewtonTerminalReason::NullPenalizedHessian { nullity, .. } => {
+                Some(JeffreysArmingEvidence::NullPenalizedHessian { nullity: *nullity })
+            }
             JointNewtonTerminalReason::NonFiniteInnerState {
                 residual,
                 objective,
@@ -332,25 +322,9 @@ impl CustomFamilyError {
             // non-finite curvature entry, say the solve did not finish. They do
             // not say the objective has no finite stationary point.
             JointNewtonTerminalReason::CycleBudget
-            | JointNewtonTerminalReason::FullyRejectedExactFixedPoint { .. }
             | JointNewtonTerminalReason::FullyRejectedAtTrustRegionFloor { .. }
             | JointNewtonTerminalReason::ResidualNotContracting { .. }
-            | JointNewtonTerminalReason::ConstrainedFixedPointDeclined {
-                condition:
-                    ConstrainedFixedPointCondition::ObjectiveAboveFloor { .. }
-                    | ConstrainedFixedPointCondition::ModelInexact { .. }
-                    | ConstrainedFixedPointCondition::StepAboveTolerance { .. }
-                    | ConstrainedFixedPointCondition::HpenNullityUnavailable,
-            }
-            | JointNewtonTerminalReason::NonFiniteCurvature { .. }
-            | JointNewtonTerminalReason::KktCertificateRefused {
-                diagnosis:
-                    KktRefusalDiagnosis::PhantomMultiplierWithWellConditionedH
-                    | KktRefusalDiagnosis::ActiveSetIncomplete
-                    | KktRefusalDiagnosis::AliasingDetectedAtFit,
-            }
-            | JointNewtonTerminalReason::ResidualStall { .. }
-            | JointNewtonTerminalReason::FlatResidualStall { .. } => None,
+            | JointNewtonTerminalReason::NonFiniteCurvature { .. } => None,
         };
         evidence.or_else(|| {
             resolvable_negative_curvature.then_some(JeffreysArmingEvidence::StrictSaddle {
@@ -462,8 +436,10 @@ mod tests {
         let evidence = stalled.jeffreys_arming_evidence();
         assert!(evidence.is_some(), "the fixture must carry arming evidence");
         let nullity = joint_newton_refusal(
-            JointNewtonTerminalReason::ConstrainedFixedPointDeclined {
-                condition: ConstrainedFixedPointCondition::HpenNullity { nullity: 2 },
+            JointNewtonTerminalReason::NullPenalizedHessian {
+                residual: 1.0e-1,
+                residual_tol: 1.0e-6,
+                nullity: 2,
             },
             false,
         );
@@ -601,26 +577,17 @@ mod tests {
         );
 
         let nullity = joint_newton_refusal(
-            JointNewtonTerminalReason::ConstrainedFixedPointDeclined {
-                condition: ConstrainedFixedPointCondition::HpenNullity { nullity: 2 },
+            JointNewtonTerminalReason::NullPenalizedHessian {
+                residual: 1.0e-1,
+                residual_tol: 1.0e-6,
+                nullity: 2,
             },
             false,
         );
         assert_eq!(
             nullity.jeffreys_arming_evidence(),
-            Some(JeffreysArmingEvidence::NullPenalizedHessian { nullity: Some(2) })
+            Some(JeffreysArmingEvidence::NullPenalizedHessian { nullity: 2 })
         );
-        let rank_deficient = joint_newton_refusal(
-            JointNewtonTerminalReason::KktCertificateRefused {
-                diagnosis: KktRefusalDiagnosis::RankDeficientHPen,
-            },
-            false,
-        );
-        assert_eq!(
-            rank_deficient.jeffreys_arming_evidence(),
-            Some(JeffreysArmingEvidence::NullPenalizedHessian { nullity: None })
-        );
-
         let divergent = joint_newton_refusal(
             JointNewtonTerminalReason::NonFiniteInnerState {
                 residual: f64::NAN,
@@ -711,13 +678,6 @@ mod tests {
             false,
         );
         assert_eq!(not_contracting.jeffreys_arming_evidence(), None);
-        let active_set = joint_newton_refusal(
-            JointNewtonTerminalReason::KktCertificateRefused {
-                diagnosis: KktRefusalDiagnosis::ActiveSetIncomplete,
-            },
-            false,
-        );
-        assert_eq!(active_set.jeffreys_arming_evidence(), None);
         let budget = joint_newton_refusal(JointNewtonTerminalReason::CycleBudget, false);
         assert_eq!(budget.jeffreys_arming_evidence(), None);
         assert_eq!(

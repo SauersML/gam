@@ -8,13 +8,8 @@ use crate::{IdentifiabilityAudit, MapUniquenessError};
 #[derive(Debug, Clone, PartialEq)]
 pub enum JointNewtonTerminalReason {
     CycleBudget,
-    FullyRejectedExactFixedPoint {
-        consecutive_cycles: usize,
-        joint_trust_radius: f64,
-        rejection_counts: [usize; 4],
-    },
+    /// No trial step was accepted down to the smallest trust radius.
     FullyRejectedAtTrustRegionFloor {
-        consecutive_cycles: usize,
         joint_trust_radius: f64,
         rejection_counts: [usize; 4],
     },
@@ -71,8 +66,7 @@ pub enum JointNewtonTerminalReason {
     /// has no finite minimizer in reach at this ρ (gam#4592).
     ///
     /// Distinct from [`Self::StalledOnDescendingRay`], whose ray a named block's
-    /// penalty closes, and from [`Self::ResidualStall`], whose accepted step
-    /// carries no such reading.
+    /// penalty closes.
     StalledOnUnpenalizedRay {
         residual: f64,
         residual_tol: f64,
@@ -84,12 +78,13 @@ pub enum JointNewtonTerminalReason {
         /// `‖δ‖∞`.
         step_inf: f64,
     },
-    /// The constrained fixed-point certificate declined the iterate the loop
-    /// left on, and `condition` is the acceptance condition that failed, with its
-    /// value and bound. Before this, the exit read `cycle budget` at any cycle
-    /// count, so which condition declined had to be inferred (gam#979).
-    ConstrainedFixedPointDeclined {
-        condition: ConstrainedFixedPointCondition,
+    /// The residual does not contract, and the penalized Hessian has `nullity`
+    /// null directions on the face the iterate is pressed against, so the score
+    /// along them has no curvature to stop at.
+    NullPenalizedHessian {
+        residual: f64,
+        residual_tol: f64,
+        nullity: usize,
     },
     /// The joint Hessian source carried a non-finite entry at `cycle`, after
     /// the solve had moved β (gam#1088), so the penalized Hessian and its
@@ -105,62 +100,6 @@ pub enum JointNewtonTerminalReason {
         objective: f64,
         log_likelihood: f64,
     },
-    /// The certificate-candidate conditions routed the iterate to the KKT
-    /// refusal and no constrained fixed-point condition declined it, so the
-    /// refusal report's own classification is the reason (the #2695 1569 seed
-    /// that read `cycle budget` at cycle 48 of 200 left here as
-    /// `rank_deficient_H_pen`).
-    KktCertificateRefused {
-        diagnosis: crate::diagnostics::KktRefusalDiagnosis,
-    },
-    /// The residual stopped improving while at least one accepted step was
-    /// clipped by the trust region, and the accepted step descended no ray a
-    /// penalty strength could close.
-    ResidualStall {
-        residual: f64,
-        residual_tol: f64,
-        best_residual: f64,
-        cycles_without_improvement: usize,
-        /// How many of those cycles' accepted steps the trust region clipped; the
-        /// others were taken strictly inside it (gam#2977).
-        clipped_steps: usize,
-        accepted_step_inf: f64,
-        trust_radius: f64,
-    },
-    /// The residual stayed flat with every accepted step strictly inside the
-    /// trust region and no acceptance certificate satisfied, and the accepted
-    /// step descended no ray a penalty strength could close.
-    FlatResidualStall {
-        residual: f64,
-        residual_tol: f64,
-        best_residual: f64,
-        cycles_without_improvement: usize,
-    },
-}
-
-/// One acceptance condition of the custom-family joint Newton's constrained
-/// fixed-point certificate, as it failed.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum ConstrainedFixedPointCondition {
-    /// The objective is still changing above its machine-eps floor.
-    ObjectiveAboveFloor {
-        objective_change: f64,
-        objective_floor: f64,
-    },
-    /// The scalar Newton model's relative error exceeds its bound.
-    ModelInexact {
-        scalar_model_relerr: f64,
-        bound: f64,
-    },
-    /// The accepted step is not finite or exceeds the stationarity tolerance.
-    StepAboveTolerance {
-        accepted_step_inf: f64,
-        step_tol: f64,
-    },
-    /// `H_pen` has a numerical null space at the eigensolver resolution.
-    HpenNullity { nullity: usize },
-    /// `H_pen` could not be materialized or decomposed.
-    HpenNullityUnavailable,
 }
 
 /// The block-level reading of a ray the joint Newton was descending when it
@@ -241,24 +180,12 @@ impl std::fmt::Display for JointNewtonTerminalReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::CycleBudget => write!(f, "cycle budget"),
-            Self::FullyRejectedExactFixedPoint {
-                consecutive_cycles,
-                joint_trust_radius,
-                rejection_counts,
-            } => write!(
-                f,
-                "complete rejected-cycle state repeated {consecutive_cycles} times at \
-                 trust radius {joint_trust_radius:.6e}; rejects \
-                 [model,likelihood,objective,feasibility]={rejection_counts:?}"
-            ),
             Self::FullyRejectedAtTrustRegionFloor {
-                consecutive_cycles,
                 joint_trust_radius,
                 rejection_counts,
             } => write!(
                 f,
-                "all attempts rejected for {consecutive_cycles} cycles at the absolute \
-                 trust-region floor {joint_trust_radius:.6e}; rejects \
+                "every trial step was rejected down to the absolute trust-region floor {joint_trust_radius:.6e}; rejects \
                  [model,likelihood,objective,feasibility]={rejection_counts:?}"
             ),
             Self::SlowGeometricRate {
@@ -325,9 +252,15 @@ impl std::fmt::Display for JointNewtonTerminalReason {
                  slope {penalty_slope:.3e}, step {step_inf:.3e}): no penalty strength closes \
                  this ray"
             ),
-            Self::ConstrainedFixedPointDeclined { condition } => write!(
+            Self::NullPenalizedHessian {
+                residual,
+                residual_tol,
+                nullity,
+            } => write!(
                 f,
-                "the constrained fixed-point certificate declined: {condition}"
+                "residual {residual:.6e} does not contract to {residual_tol:.6e} and the \
+                 penalized Hessian has {nullity} null directions: the score along them has no \
+                 curvature to stop at"
             ),
             Self::NonFiniteCurvature { cycle } => write!(
                 f,
@@ -350,70 +283,6 @@ impl std::fmt::Display for JointNewtonTerminalReason {
                 .collect();
                 write!(f, "non-finite inner state: {}", diverged.join(", "))
             }
-            Self::KktCertificateRefused { diagnosis } => write!(
-                f,
-                "the KKT certificate refused the iterate: {}",
-                diagnosis.as_str()
-            ),
-            Self::ResidualStall {
-                residual,
-                residual_tol,
-                best_residual,
-                cycles_without_improvement,
-                clipped_steps,
-                accepted_step_inf,
-                trust_radius,
-            } => write!(
-                f,
-                "residual {residual:.6e} (tol {residual_tol:.6e}) stopped improving for \
-                 {cycles_without_improvement} cycles, {clipped_steps} of whose accepted steps \
-                 the trust region clipped (last accepted_step_inf={accepted_step_inf:.3e}, \
-                 trust_radius={trust_radius:.3e}); best residual {best_residual:.6e}"
-            ),
-            Self::FlatResidualStall {
-                residual,
-                residual_tol,
-                best_residual,
-                cycles_without_improvement,
-            } => write!(
-                f,
-                "residual {residual:.6e} (tol {residual_tol:.6e}) stayed flat for \
-                 {cycles_without_improvement} cycles with every step inside the trust region \
-                 and no acceptance certificate satisfied; best residual {best_residual:.6e}"
-            ),
-        }
-    }
-}
-
-impl std::fmt::Display for ConstrainedFixedPointCondition {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::ObjectiveAboveFloor {
-                objective_change,
-                objective_floor,
-            } => write!(
-                f,
-                "|Δobjective|={objective_change:.3e} is not ≤ objective_floor={objective_floor:.3e}"
-            ),
-            Self::ModelInexact {
-                scalar_model_relerr,
-                bound,
-            } => write!(f, "scalar_relerr={scalar_model_relerr:.3e} is not ≤ {bound:.0e}"),
-            Self::StepAboveTolerance {
-                accepted_step_inf,
-                step_tol,
-            } => write!(
-                f,
-                "accepted_step_inf={accepted_step_inf:.3e} is not ≤ step_tol={step_tol:.3e}"
-            ),
-            Self::HpenNullity { nullity } => write!(
-                f,
-                "H_pen nullity={nullity} at the eigensolver resolution λ_max·√p·ε is not 0"
-            ),
-            Self::HpenNullityUnavailable => write!(
-                f,
-                "H_pen nullity unavailable (materialization or eigendecomposition failed)"
-            ),
         }
     }
 }
@@ -629,18 +498,14 @@ impl JointNewtonTerminalReason {
     pub fn label(&self) -> &'static str {
         match self {
             Self::CycleBudget => "cycle_budget",
-            Self::FullyRejectedExactFixedPoint { .. } => "fully_rejected_exact_fixed_point",
             Self::FullyRejectedAtTrustRegionFloor { .. } => "fully_rejected_at_trust_region_floor",
             Self::SlowGeometricRate { .. } => "slow_geometric_rate",
             Self::ResidualNotContracting { .. } => "residual_not_contracting",
             Self::StalledOnDescendingRay { .. } => "stalled_on_descending_ray",
             Self::StalledOnUnpenalizedRay { .. } => "stalled_on_unpenalized_ray",
-            Self::ConstrainedFixedPointDeclined { .. } => "constrained_fixed_point_declined",
+            Self::NullPenalizedHessian { .. } => "null_penalized_hessian",
             Self::NonFiniteCurvature { .. } => "non_finite_curvature",
             Self::NonFiniteInnerState { .. } => "non_finite_inner_state",
-            Self::KktCertificateRefused { .. } => "kkt_certificate_refused",
-            Self::ResidualStall { .. } => "residual_stall",
-            Self::FlatResidualStall { .. } => "flat_residual_stall",
         }
     }
 }
@@ -964,15 +829,11 @@ impl CustomFamilyError {
                 Some(DescendingRayExit::Unpenalized)
             }
             JointNewtonTerminalReason::CycleBudget
-            | JointNewtonTerminalReason::FullyRejectedExactFixedPoint { .. }
             | JointNewtonTerminalReason::FullyRejectedAtTrustRegionFloor { .. }
             | JointNewtonTerminalReason::ResidualNotContracting { .. }
-            | JointNewtonTerminalReason::ConstrainedFixedPointDeclined { .. }
+            | JointNewtonTerminalReason::NullPenalizedHessian { .. }
             | JointNewtonTerminalReason::NonFiniteCurvature { .. }
-            | JointNewtonTerminalReason::NonFiniteInnerState { .. }
-            | JointNewtonTerminalReason::KktCertificateRefused { .. }
-            | JointNewtonTerminalReason::ResidualStall { .. }
-            | JointNewtonTerminalReason::FlatResidualStall { .. } => None,
+            | JointNewtonTerminalReason::NonFiniteInnerState { .. } => None,
         }
     }
 }
@@ -1429,9 +1290,6 @@ mod tests {
 
     #[test]
     fn every_non_converged_joint_newton_exit_names_its_reason_2695() {
-        // The #2695 1569 seed-4 shape: the KKT refusal at cycle 47 of 200
-        // (`diagnosis: rank_deficient_H_pen`) reached the outer as
-        // `termination=cycle budget`, a budget it never exhausted.
         let refused = CustomFamilyError::InnerSolveNotConverged {
             cycles: 48,
             terminal: Some(InnerConvergenceTerminalState::JointNewton {
@@ -1444,8 +1302,10 @@ mod tests {
                 resolvable_negative_curvature: false,
                 best_stationarity_residual: 2.079474e0,
                 cycles_since_best_residual: 29,
-                termination_reason: JointNewtonTerminalReason::KktCertificateRefused {
-                    diagnosis: crate::diagnostics::KktRefusalDiagnosis::RankDeficientHPen,
+                termination_reason: JointNewtonTerminalReason::NullPenalizedHessian {
+                    residual: 3.807134e2,
+                    residual_tol: 2.790772e-3,
+                    nullity: 2,
                 },
             }),
             kkt_residual: None,
@@ -1458,8 +1318,8 @@ mod tests {
         };
         let msg = refused.to_string();
         assert!(
-            msg.contains("the KKT certificate refused the iterate: rank_deficient_H_pen"),
-            "the refusal must name its diagnosis: {msg}"
+            msg.contains("the penalized Hessian has 2 null directions"),
+            "the refusal must name its null directions: {msg}"
         );
         assert!(
             !msg.contains("cycle budget"),
@@ -1478,27 +1338,6 @@ mod tests {
                     log_likelihood: f64::NEG_INFINITY,
                 },
                 "non-finite inner state: stationarity residual=NaN, log-likelihood=-inf",
-            ),
-            (
-                JointNewtonTerminalReason::ResidualStall {
-                    residual: 1.034e1,
-                    residual_tol: 5.427e-4,
-                    best_residual: 1.499e1,
-                    cycles_without_improvement: 78,
-                    clipped_steps: 5,
-                    accepted_step_inf: 2.601e-3,
-                    trust_radius: 1.314e-2,
-                },
-                "stopped improving for 78 cycles, 5 of whose accepted steps the trust region clipped",
-            ),
-            (
-                JointNewtonTerminalReason::FlatResidualStall {
-                    residual: 2.623726e1,
-                    residual_tol: 2.790772e-3,
-                    best_residual: 1.845416e-1,
-                    cycles_without_improvement: 22,
-                },
-                "stayed flat for 22 cycles with every step inside the trust region",
             ),
             (
                 JointNewtonTerminalReason::ResidualNotContracting {

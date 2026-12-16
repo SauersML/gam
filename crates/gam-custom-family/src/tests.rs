@@ -4950,17 +4950,6 @@ fn outer_jeffreys_geometry_is_derivative_order_invariant() {
 }
 
 #[test]
-fn beta_cache_identity_is_bitwise_exact() {
-    let key = array![0.0, 1.25, -3.0];
-    assert!(beta_cache_keys_match_bitwise(&key, &key.clone()));
-    assert!(
-        !beta_cache_keys_match_bitwise(&key, &array![-0.0, 1.25, -3.0]),
-        "numeric equality is insufficient for an authoritative derivative cache key",
-    );
-    assert!(!beta_cache_keys_match_bitwise(&key, &array![0.0, 1.25]));
-}
-
-#[test]
 fn blockwise_logdet_reuses_cached_jeffreys_hphi_without_rebuilding_axes() {
     let information_calls = Arc::new(AtomicUsize::new(0));
     let axis_batch_calls = Arc::new(AtomicUsize::new(0));

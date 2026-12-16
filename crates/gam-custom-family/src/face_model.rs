@@ -26,6 +26,8 @@ pub(crate) struct FaceModel {
     rhs: Array1<f64>,
     metric: Array1<f64>,
     pinned: Vec<usize>,
+    /// The curvature before the projection, when rows are pinned.
+    unprojected: Option<Array2<f64>>,
     pub(crate) spectrum: WhitenedHessianSpectrum,
 }
 
@@ -63,9 +65,13 @@ impl FaceModel {
         };
         let mut hessian = hessian;
         let mut tangent_rhs = rhs.clone();
-        if !pinned.is_empty() {
+        let unprojected = if pinned.is_empty() {
+            None
+        } else {
+            let full = hessian.clone();
             project_onto_tangent(&mut hessian, &mut tangent_rhs, &root, &normals)?;
-        }
+            Some(full)
+        };
         let spectrum = WhitenedHessianSpectrum::decompose(
             &hessian,
             &tangent_rhs,
@@ -77,6 +83,7 @@ impl FaceModel {
             rhs,
             metric,
             pinned,
+            unprojected,
             spectrum,
         })
     }
@@ -174,7 +181,12 @@ impl FaceModel {
     }
 
     fn reduction(&self, delta: &Array1<f64>) -> f64 {
-        self.rhs.dot(delta) - 0.5 * delta.dot(&self.hessian.dot(delta))
+        joint_quadratic_predicted_reduction(&self.rhs, &self.curvature_along(delta), delta)
+    }
+
+    /// The Hessian times `delta`, across the pinned walls as well as along them.
+    pub(crate) fn curvature_along(&self, delta: &Array1<f64>) -> Array1<f64> {
+        self.unprojected.as_ref().unwrap_or(&self.hessian).dot(delta)
     }
 
     /// Unit length in the trust metric.

@@ -111,7 +111,7 @@ pub use custom_family_error::{
     CustomFamilyError,
     DescendingRayExit,
     InnerConvergenceTerminalState,
-    ConstrainedFixedPointCondition, JointNewtonTerminalReason, RayRestoration,
+    JointNewtonTerminalReason, RayRestoration,
     TerminalInnerModeEvidence,
     relative_stationarity,
 };

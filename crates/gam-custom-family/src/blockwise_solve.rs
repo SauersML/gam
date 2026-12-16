@@ -930,36 +930,6 @@ pub(crate) fn assemble_joint_linear_constraints(
     }
     Ok(Some(ConstraintSet::block_diagonal(placed, total_p)?))
 }
-
-pub(crate) fn flatten_joint_active_set(
-    block_active_sets: &[Option<Vec<usize>>],
-    block_constraints: &[Option<ConstraintSet>],
-) -> Option<Vec<usize>> {
-    if block_active_sets.len() != block_constraints.len() {
-        return None;
-    }
-    let mut offset = 0usize;
-    let mut joint_active = Vec::new();
-    for (active_opt, constraints_opt) in block_active_sets.iter().zip(block_constraints.iter()) {
-        let rows = constraints_opt.as_ref().map_or(0, ConstraintSet::nrows);
-        if let Some(active) = active_opt {
-            joint_active.extend(
-                active
-                    .iter()
-                    .copied()
-                    .filter(|&idx| idx < rows)
-                    .map(|idx| offset + idx),
-            );
-        }
-        offset += rows;
-    }
-    if joint_active.is_empty() {
-        None
-    } else {
-        Some(joint_active)
-    }
-}
-
 pub(crate) fn scatter_joint_active_set(
     joint_active: &[usize],
     block_constraints: &[Option<ConstraintSet>],
@@ -2946,32 +2916,6 @@ pub(crate) fn strict_exact_pseudo_logdet(
         .sum())
 }
 
-/// Numerical nullity of a symmetric penalized Hessian: the number of eigenvalues
-/// below the eigensolver's own resolution,
-/// [`crate::joint_newton::joint_hessian_numerical_eigenvalue_floor`]
-/// (`λ_max·√p·ε`, #2690). A mode above that floor carries resolvable curvature.
-///
-/// This used the wider `KKT_REFUSAL_RANK_TOL` conditioning cutoff, which calls
-/// such modes null. The constrained fixed-point certificate, this function's
-/// consumer, then refused a 3-D CTN probe at a constrained KKT point as
-/// rank-deficient. There λ_min = 7.783e-4 against a 1e-10 cutoff of 3.6e-2 and a
-/// resolution near 7e-7, and the flagged direction's likelihood curvature was
-/// 9.3e-3 (MSI job 410061). Returns `None` when no finite curvature scale or
-/// eigendecomposition is available.
-pub(crate) fn symmetric_penalized_hessian_nullity(lhs: &Array2<f64>) -> Option<usize> {
-    let p = lhs.nrows();
-    if p == 0 || lhs.ncols() != p {
-        return Some(0);
-    }
-    let (evals, _) = FaerEigh::eigh(lhs, Side::Lower).ok()?;
-    let max_abs = evals.iter().map(|x: &f64| x.abs()).fold(0.0_f64, f64::max);
-    if !(max_abs.is_finite() && max_abs > 0.0) {
-        return None;
-    }
-    let cutoff = crate::joint_newton::joint_hessian_numerical_eigenvalue_floor(max_abs, p);
-    Some(evals.iter().filter(|x| x.abs() < cutoff).count())
-}
-
 #[cfg(test)]
 mod block_penalty_roots_tests {
     use super::*;
@@ -3204,18 +3148,6 @@ mod block_penalty_roots_tests {
 mod constrained_hessian_geometry_tests {
     use super::*;
     use ndarray::array;
-
-    /// The spectrum of the refused 3-D CTN probe (MSI job 410061): a weak but
-    /// resolvable mode beside a large one is not null, and an exact zero is.
-    /// The weak mode sits below the old `1e-10·λ_max` cutoff (3.6e-2) and far
-    /// above the resolution `λ_max·√3·ε` (1.4e-7).
-    #[test]
-    fn resolvable_weak_curvature_is_not_counted_as_null_979() {
-        let weak = array![[3.609e8, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 7.783e-4]];
-        assert_eq!(symmetric_penalized_hessian_nullity(&weak), Some(0));
-        let singular = array![[3.609e8, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]];
-        assert_eq!(symmetric_penalized_hessian_nullity(&singular), Some(1));
-    }
 
 }
 

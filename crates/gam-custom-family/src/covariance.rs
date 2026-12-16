@@ -273,48 +273,6 @@ pub(crate) fn joint_penalty_preconditioner_diag(
     let floor = joint_metric_resolution_floor(diag.view());
     diag.mapv(|value| positive_joint_diagonal_entry(value, floor))
 }
-
-pub(crate) fn log_joint_pcg_diagnostics(
-    cycle: usize,
-    total_p: usize,
-    total_n: usize,
-    preconditioner_diag: &Array1<f64>,
-    info: &gam_linalg::utils::PcgSolveInfo,
-) {
-    let (diag_min, diag_max) = preconditioner_diag.iter().fold(
-        (f64::INFINITY, 0.0_f64),
-        |(min_value, max_value), &value| {
-            if value.is_finite() {
-                (min_value.min(value), max_value.max(value))
-            } else {
-                (min_value, max_value)
-            }
-        },
-    );
-    let diag_ratio = if diag_min.is_finite() && diag_min > 0.0 && diag_max.is_finite() {
-        Some(diag_max / diag_min)
-    } else {
-        None
-    };
-    log::debug!(
-        "[PIRLS/blockwise joint-Newton/PCG] cycle={} p={} n={} iters={} rel_res={:.3e} res0={:.3e} res_final={:.3e} res_ratio={:.3e} ritz_cond~{} jacobi_diag_ratio~{}",
-        cycle,
-        total_p,
-        total_n,
-        info.iterations,
-        info.relative_residual_norm,
-        info.initial_residual_norm,
-        info.final_residual_norm,
-        info.residual_reduction,
-        info.condition_estimate
-            .map(|value| format!("{value:.3e}"))
-            .unwrap_or_else(|| "NA".to_string()),
-        diag_ratio
-            .map(|value| format!("{value:.3e}"))
-            .unwrap_or_else(|| "NA".to_string()),
-    );
-}
-
 pub(crate) fn add_joint_penalty_to_matrix(
     matrix: &mut Array2<f64>,
     ranges: &[(usize, usize)],
