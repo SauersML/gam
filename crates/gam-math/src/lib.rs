@@ -30,6 +30,7 @@ pub mod nested_dual;
 /// the harness, every gate that called it and every hand opponent those
 /// gates raced).
 pub mod paired_timing;
+mod polygamma;
 pub mod probability;
 pub mod quadrature;
 pub mod roundoff;

@@ -962,16 +962,17 @@ pub(crate) fn dispersion_row_loglik(
 // series' cumulant stack, and `e^t` at `t = 0`.
 // Each argument's polygamma (or Stirling-gap) entries come from one walk of the
 // recurrence (`gam_math::special::polygamma_stack`, `polygamma_shift_gap_stack`
-// for the gaps, and `gam_math::special::stirling_gap_derivative_stack`), which
+// for the gaps, and `gam_math::special::stirling_gap_stack`), which
 // divides once per step for every order where the per-order scalars divide once
 // each.
 //
 // A supplied value that enters the result only through `add` or `scale` reaches
-// the value channel and nothing else. The production stacks supply zero for those
-// values (every `ln Γ` value and gap, every Stirling-gap value, the log
-// responses, the negative binomial `−ln q`, the Tweedie series value `ln W` and
-// its `−ln y` normalizer), and the row log-likelihood comes from the plain-f64
-// functions above. Values that multiply a jet (the negative binomial `−ln r`,
+// the value channel and nothing else. The Gamma and Beta row kernels supply all of
+// them and read the row log-likelihood from the program's value. Elsewhere the
+// stacks supply zero for the ones that cost a transcendental of their own (every
+// `ln Γ` value and gap, the log responses, the negative binomial `−ln q`, the
+// Tweedie series value `ln W` and its `−ln y` normalizer), and a row
+// log-likelihood comes from the plain-f64 functions above. Values that multiply a jet (the negative binomial `−ln r`,
 // the Gamma response fit, the Beta mean and divergence, the Tweedie mean-kernel
 // terms) are always supplied. The programs emit through
 // fourth order: the contracted fourth surface is the observed Hessian's second
@@ -1415,7 +1416,7 @@ enum DispersionRowStacks {
 impl DispersionRowStacks {
     #[inline(always)]
     fn at(kind: DispersionFamilyKind, yi: f64, em: f64, ed: f64, order: usize) -> Self {
-        use gam_math::special::stirling_gap_derivative_stack;
+        use gam_math::special::stirling_gap_stack;
         match kind {
             DispersionFamilyKind::NegativeBinomial => {
                 let mu = em.exp();
@@ -1429,7 +1430,7 @@ impl DispersionRowStacks {
             }
             DispersionFamilyKind::Gamma => {
                 let nu = ed.exp();
-                Self::gamma(yi, em.exp(), nu, stirling_gap_derivative_stack(nu, order))
+                Self::gamma(yi, em.exp(), nu, stirling_gap_stack(nu, order), 0.0)
             }
             DispersionFamilyKind::Beta => {
                 let logit = gam_solve::mixture_link::logit_inverse_link_jet5(em);
@@ -1438,9 +1439,10 @@ impl DispersionRowStacks {
                     yi,
                     &logit,
                     phi,
-                    stirling_gap_derivative_stack(phi, order),
-                    stirling_gap_derivative_stack(logit.mu * phi, order),
-                    stirling_gap_derivative_stack((1.0 - logit.mu) * phi, order),
+                    stirling_gap_stack(phi, order),
+                    stirling_gap_stack(logit.mu * phi, order),
+                    stirling_gap_stack((1.0 - logit.mu) * phi, order),
+                    [0.0, 0.0],
                 )
             }
             DispersionFamilyKind::Tweedie { p } => Self::tweedie(
@@ -1473,18 +1475,22 @@ impl DispersionRowStacks {
         }
     }
 
-    /// `shape` is the Stirling-gap derivative stack at `ν = e^{η_d}`.
+    /// `shape` is the Stirling-gap stack at `ν = e^{η_d}`. `log_response` is `ln y`,
+    /// or zero when the caller does not read the value channel.
     #[inline(always)]
-    fn gamma(yi: f64, mu: f64, nu: f64, shape: [f64; 5]) -> Self {
-        let [shape_gap_first, shape_gap_second, shape_gap_third, shape_gap_fourth, _] = shape;
+    fn gamma(yi: f64, mu: f64, nu: f64, shape: (f64, [f64; 5]), log_response: f64) -> Self {
+        let (
+            shape_gap,
+            [shape_gap_first, shape_gap_second, shape_gap_third, shape_gap_fourth, _],
+        ) = shape;
         let (ratio, excess) = gamma_response_ratio(yi, mu);
         Self::Gamma {
             shape: nu,
             response_fit: log1p_minus_x(excess),
             response_excess: excess,
             response_ratio: ratio,
-            log_response: 0.0,
-            shape_gap: 0.0,
+            log_response,
+            shape_gap,
             shape_gap_first,
             shape_gap_second,
             shape_gap_third,
@@ -1492,33 +1498,44 @@ impl DispersionRowStacks {
         }
     }
 
-    /// `precision`, `first_shape` and `second_shape` are the Stirling-gap
-    /// derivative stacks at `φ`, `μφ` and `(1 − μ)φ`.
+    /// `precision`, `first_shape` and `second_shape` are the Stirling-gap stacks at
+    /// `φ`, `μφ` and `(1 − μ)φ`. `log_responses` is `[ln y, ln(1 − y)]`, or zeros when
+    /// the caller does not read the value channel.
     #[inline(always)]
     fn beta(
         yi: f64,
         logit: &gam_solve::mixture_link::LogitJet5,
         phi: f64,
-        precision: [f64; 5],
-        first_shape: [f64; 5],
-        second_shape: [f64; 5],
+        precision: (f64, [f64; 5]),
+        first_shape: (f64, [f64; 5]),
+        second_shape: (f64, [f64; 5]),
+        log_responses: [f64; 2],
     ) -> Self {
-        let [precision_gap_first, precision_gap_second, precision_gap_third, precision_gap_fourth, _] =
-            precision;
-        let [
-            first_shape_gap_first,
-            first_shape_gap_second,
-            first_shape_gap_third,
-            first_shape_gap_fourth,
-            _,
-        ] = first_shape;
-        let [
-            second_shape_gap_first,
-            second_shape_gap_second,
-            second_shape_gap_third,
-            second_shape_gap_fourth,
-            _,
-        ] = second_shape;
+        let (
+            precision_gap,
+            [precision_gap_first, precision_gap_second, precision_gap_third, precision_gap_fourth, _],
+        ) = precision;
+        let (
+            first_shape_gap,
+            [
+                first_shape_gap_first,
+                first_shape_gap_second,
+                first_shape_gap_third,
+                first_shape_gap_fourth,
+                _,
+            ],
+        ) = first_shape;
+        let (
+            second_shape_gap,
+            [
+                second_shape_gap_first,
+                second_shape_gap_second,
+                second_shape_gap_third,
+                second_shape_gap_fourth,
+                _,
+            ],
+        ) = second_shape;
+        let [log_response, log_complement] = log_responses;
         let [
             divergence,
             divergence_first,
@@ -1533,24 +1550,24 @@ impl DispersionRowStacks {
             mean_second: logit.d2,
             mean_third: logit.d3,
             mean_fourth: logit.d4,
-            log_response: 0.0,
-            log_complement: 0.0,
+            log_response,
+            log_complement,
             divergence,
             divergence_first,
             divergence_second,
             divergence_third,
             divergence_fourth,
-            precision_gap: 0.0,
+            precision_gap,
             precision_gap_first,
             precision_gap_second,
             precision_gap_third,
             precision_gap_fourth,
-            first_shape_gap: 0.0,
+            first_shape_gap,
             first_shape_gap_first,
             first_shape_gap_second,
             first_shape_gap_third,
             first_shape_gap_fourth,
-            second_shape_gap: 0.0,
+            second_shape_gap,
             second_shape_gap_first,
             second_shape_gap_second,
             second_shape_gap_third,
@@ -2406,17 +2423,18 @@ pub(super) fn dispersion_row_kernel(
         DispersionFamilyKind::Gamma => {
             let mu = em.exp();
             let nu = ed.exp(); // precision = shape ν
-            let loglik = dispersion_gamma_loglik(yi, mu, nu, wi);
             // The shape information −ℓ_νν = ψ′(ν) − 1/ν = −g″(ν) is positive for
             // ν > 0 and free of y, so it is the Fisher information too; the mean
             // channel's is ν. The scores are the row program's gradient in
-            // (η_μ, η_d). One Stirling-gap stack at ν carries the score's g′ and
-            // the information's g″, each correct to a few ulps relative where
-            // ψ′(ν) − 1/ν would cancel to nothing at large ν (#4252).
-            let nu_stack = gam_math::special::stirling_gap_derivative_stack(nu, 2);
-            let [score_mu, score_eta] =
-                DispersionRowStacks::gamma(yi, mu, nu, nu_stack).order2().1;
-            let info_nu = -nu_stack[1];
+            // (η_μ, η_d) and the log-likelihood its value. One Stirling-gap stack at
+            // ν carries the value's g, the score's g′ and the information's g″, each
+            // correct to a few ulps relative where ψ′(ν) − 1/ν would cancel to
+            // nothing at large ν (#4252).
+            let nu_stack = gam_math::special::stirling_gap_stack(nu, 2);
+            let (value, [score_mu, score_eta], _) =
+                DispersionRowStacks::gamma(yi, mu, nu, nu_stack, yi.ln()).order2();
+            let loglik = wi * value;
+            let info_nu = -nu_stack.1[1];
             let mean_weight = wi * nu;
             let mean_response = em + score_mu / nu;
             let disp_weight = wi * nu * nu * info_nu;
@@ -2435,7 +2453,6 @@ pub(super) fn dispersion_row_kernel(
             let mu = logit.mu;
             let phi = ed.exp(); // precision
             let q = logit.d1;
-            let loglik = dispersion_beta_loglik(yi, mu, phi, wi);
             let one_minus_mu = 1.0 - mu;
             let a = mu * phi;
             let b = one_minus_mu * phi;
@@ -2448,19 +2465,26 @@ pub(super) fn dispersion_row_kernel(
             //   I_φφ = −(μ² g″(a) + (1 − μ)² g″(b) − g″(φ)),
             // so the O(1/φ) parts of I_φφ cancel analytically rather than in
             // floating point, leaving its O(1/φ²) value to a few ulps (#4252).
-            // The scores are the row program's gradient in (η_μ, η_d). One stack
-            // at each of φ, a and b carries the score's g′ and the information's
-            // g″.
-            let phi_stack = gam_math::special::stirling_gap_derivative_stack(phi, 2);
-            let a_stack = gam_math::special::stirling_gap_derivative_stack(a, 2);
-            let b_stack = gam_math::special::stirling_gap_derivative_stack(b, 2);
-            let [score_mu, score_eta] =
-                DispersionRowStacks::beta(yi, &logit, phi, phi_stack, a_stack, b_stack)
-                    .order2()
-                    .1;
-            let curvature_a = a_stack[1];
-            let curvature_b = b_stack[1];
-            let curvature_phi = phi_stack[1];
+            // The scores are the row program's gradient in (η_μ, η_d) and the
+            // log-likelihood its value. One stack at each of φ, a and b carries the
+            // value's g, the score's g′ and the information's g″.
+            let phi_stack = gam_math::special::stirling_gap_stack(phi, 2);
+            let a_stack = gam_math::special::stirling_gap_stack(a, 2);
+            let b_stack = gam_math::special::stirling_gap_stack(b, 2);
+            let (value, [score_mu, score_eta], _) = DispersionRowStacks::beta(
+                yi,
+                &logit,
+                phi,
+                phi_stack,
+                a_stack,
+                b_stack,
+                [yi.ln(), (-yi).ln_1p()],
+            )
+            .order2();
+            let loglik = wi * value;
+            let curvature_a = a_stack.1[1];
+            let curvature_b = b_stack.1[1];
+            let curvature_phi = phi_stack.1[1];
             let info_mu = phi * phi * (a.recip() + b.recip() - curvature_a - curvature_b);
             let info_phi = -(mu * mu * curvature_a + one_minus_mu * one_minus_mu * curvature_b
                 - curvature_phi);
