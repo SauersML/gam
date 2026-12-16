@@ -48,7 +48,7 @@ def _fit():
 
 def test_confidence_interval_returns_sane_bounds() -> None:
     model, df = _fit()
-    pred = model.predict(df, interval="confidence", level=0.95)
+    pred = model.predict(df, interval=0.95)
     k = len(model.classes_)
     n = len(df)
     assert pred.mean.shape == (n, k)

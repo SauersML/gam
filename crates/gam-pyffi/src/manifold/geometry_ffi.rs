@@ -54,15 +54,12 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(encoded_table_from_arrow, module)?)?;
     module.add_function(wrap_pyfunction!(extract_row_ids, module)?)?;
     module.add_function(wrap_pyfunction!(fit_table, module)?)?;
-    module.add_function(wrap_pyfunction!(fit_array, module)?)?;
     module.add_class::<PyFittedModel>()?;
     module.add_function(wrap_pyfunction!(compile_model, module)?)?;
-    module.add_function(wrap_pyfunction!(evidence_ratio, module)?)?;
     module.add_function(wrap_pyfunction!(student_t_parameters_from_model, module)?)?;
     module.add_function(wrap_pyfunction!(saved_model_kind, module)?)?;
     module.add_function(wrap_pyfunction!(write_saved_model_file, module)?)?;
     module.add_function(wrap_pyfunction!(is_multinomial_family_name, module)?)?;
-    module.add_function(wrap_pyfunction!(saved_model_class_traits, module)?)?;
     module.add_function(wrap_pyfunction!(extend_model_with_group, module)?)?;
     module.add_function(wrap_pyfunction!(validate_formula_json, module)?)?;
     module.add_function(wrap_pyfunction!(predict_table, module)?)?;
@@ -76,12 +73,10 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(predict_table_full_conformal, module)?)?;
     // #1057: posterior-predictive replicate sampling from the fitted model.
     module.add_function(wrap_pyfunction!(generative_replicates, module)?)?;
-    module.add_function(wrap_pyfunction!(predict_array, module)?)?;
     module.add_function(wrap_pyfunction!(competing_risks_cif, module)?)?;
     module.add_function(wrap_pyfunction!(sheaf_harmonic_modes, module)?)?;
     module.add_function(wrap_pyfunction!(sample_table, module)?)?;
     module.add_function(wrap_pyfunction!(affine_design_table, module)?)?;
-    module.add_function(wrap_pyfunction!(affine_design_array, module)?)?;
     module.add_class::<basis::PyFixedBasis>()?;
     module.add_function(wrap_pyfunction!(select_topology_table, module)?)?;
     module.add_function(wrap_pyfunction!(stack_topologies_gaussian, module)?)?;
@@ -151,146 +146,7 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
         survival_lifted_metrics_from_predictions,
         module
     )?)?;
-    module.add_function(wrap_pyfunction!(diagnostics_aux_richness, module)?)?;
-    module.add_function(wrap_pyfunction!(diagnostics_jacobian_sparsity, module)?)?;
-    module.add_function(wrap_pyfunction!(
-        diagnostics_anchor_consistency_report,
-        module
-    )?)?;
-    module.add_function(wrap_pyfunction!(diagnostics_concat_decoder_blocks, module)?)?;
     Ok(())
-}
-
-/// iVAE auxiliary-richness metrics (Khemakhem et al. 2020 Theorem 1).
-///
-/// Returns a dict with keys:
-/// `aux_observed` (bool), `n_nonfinite_aux` (int), `aux_dim` (int),
-/// `latent_dim` (int), `n_rows` (int), `constant_columns` (list[int]),
-/// `aux_is_discrete` (bool), `n_distinct_levels` (int),
-/// `jacobian_rank` (int), `jacobian_rank_estimated` (bool).
-#[pyfunction(signature = (aux, latents))]
-fn diagnostics_aux_richness<'py>(
-    py: Python<'py>,
-    aux: PyReadonlyArray2<'py, f64>,
-    latents: PyReadonlyArray2<'py, f64>,
-) -> PyResult<Py<PyDict>> {
-    let m = gam::identifiability::kernel::aux_richness_metrics(aux.as_array(), latents.as_array());
-    let dict = PyDict::new(py);
-    dict.set_item("aux_observed", m.aux_observed)?;
-    dict.set_item("n_nonfinite_aux", m.n_nonfinite_aux)?;
-    dict.set_item("aux_dim", m.aux_dim)?;
-    dict.set_item("latent_dim", m.latent_dim)?;
-    dict.set_item("n_rows", m.n_rows)?;
-    dict.set_item("constant_columns", m.constant_columns)?;
-    dict.set_item("aux_is_discrete", m.aux_is_discrete)?;
-    dict.set_item("n_distinct_levels", m.n_distinct_levels)?;
-    // Map usize::MAX sentinel to Python None when rank not estimated.
-    if m.jacobian_rank_estimated {
-        dict.set_item("jacobian_rank", m.jacobian_rank)?;
-    } else {
-        dict.set_item("jacobian_rank", py.None())?;
-    }
-    dict.set_item("jacobian_rank_estimated", m.jacobian_rank_estimated)?;
-    Ok(dict.unbind())
-}
-
-/// Decoder-Jacobian sparsity metrics (Hyvarinen-Morioka 2017; Lachapelle 2024).
-///
-/// `jacobians_flat` has shape `(n_samples * P, latent_dim)`. Returns a dict
-/// with keys: `n_samples`, `p_features`, `latent_dim`, `mean_sparsity`,
-/// `max_abs`, `ranks` (list[int] of length n_samples).
-#[pyfunction(signature = (jacobians_flat, n_samples, zero_threshold))]
-fn diagnostics_jacobian_sparsity<'py>(
-    py: Python<'py>,
-    jacobians_flat: PyReadonlyArray2<'py, f64>,
-    n_samples: usize,
-    zero_threshold: f64,
-) -> PyResult<Py<PyDict>> {
-    if n_samples == 0 {
-        return Err(py_value_error(
-            "diagnostics_jacobian_sparsity: n_samples must be >= 1".into(),
-        ));
-    }
-    let (rows, _) = jacobians_flat.as_array().dim();
-    if rows % n_samples != 0 {
-        return Err(py_value_error(format!(
-            "diagnostics_jacobian_sparsity: rows {} not divisible by n_samples {}",
-            rows, n_samples
-        )));
-    }
-    let m = gam::identifiability::kernel::jacobian_sparsity_metrics(
-        jacobians_flat.as_array(),
-        n_samples,
-        zero_threshold,
-    )
-    .map_err(py_value_error)?;
-    let dict = PyDict::new(py);
-    dict.set_item("n_samples", m.n_samples)?;
-    dict.set_item("p_features", m.p_features)?;
-    dict.set_item("latent_dim", m.latent_dim)?;
-    dict.set_item("mean_sparsity", m.mean_sparsity)?;
-    dict.set_item("max_abs", m.max_abs)?;
-    dict.set_item("ranks", m.ranks)?;
-    Ok(dict.unbind())
-}
-
-/// Full anchor-consistency identifiability verdict for an assignment matrix.
-///
-/// Marshals `gam::identifiability::kernel::anchor_consistency_report` — the
-/// single core implementation of the pass/fail logic — into a dict with keys
-/// `preconditions` (dict[str, bool]), `violations` (list[str]),
-/// `recommendations` (list[str]), `anchor_dominance`, and `details`
-/// (`n_samples`, `K`, `n_anchors`, `anchor_fraction`, `anchors_per_atom`,
-/// `uncovered_atoms`).
-#[pyfunction(signature = (assignments, anchor_dominance=None))]
-fn diagnostics_anchor_consistency_report<'py>(
-    py: Python<'py>,
-    assignments: PyReadonlyArray2<'py, f64>,
-    anchor_dominance: Option<f64>,
-) -> PyResult<Py<PyDict>> {
-    let report = gam::identifiability::kernel::anchor_consistency_report(
-        assignments.as_array(),
-        anchor_dominance,
-    )
-    .map_err(py_value_error)?;
-    let preconditions = PyDict::new(py);
-    preconditions.set_item(
-        "enough_anchors_total",
-        report.preconditions.enough_anchors_total,
-    )?;
-    preconditions.set_item(
-        "anchors_cover_all_atoms",
-        report.preconditions.anchors_cover_all_atoms,
-    )?;
-    let details = PyDict::new(py);
-    details.set_item("n_samples", report.metrics.n_rows)?;
-    details.set_item("K", report.metrics.n_atoms)?;
-    details.set_item("n_anchors", report.metrics.n_anchors)?;
-    details.set_item("anchor_fraction", report.anchor_fraction)?;
-    details.set_item("anchors_per_atom", report.metrics.anchors_per_atom.clone())?;
-    details.set_item("uncovered_atoms", report.uncovered_atoms.clone())?;
-    details.set_item("anchor_dominance", report.anchor_dominance)?;
-    let dict = PyDict::new(py);
-    dict.set_item("preconditions", preconditions)?;
-    dict.set_item("violations", report.violations.clone())?;
-    dict.set_item("recommendations", report.recommendations.clone())?;
-    dict.set_item("anchor_dominance", report.anchor_dominance)?;
-    dict.set_item("details", details)?;
-    Ok(dict.unbind())
-}
-
-/// Concatenate a list of `(basis_size_k, P)` per-atom decoder blocks into a
-/// single `(P, sum_k basis_size_k)` Jacobian matrix. Saves a numpy
-/// concatenation in the Python diagnostics dispatcher.
-#[pyfunction(signature = (blocks))]
-fn diagnostics_concat_decoder_blocks<'py>(
-    py: Python<'py>,
-    blocks: Vec<PyReadonlyArray2<'py, f64>>,
-) -> PyResult<Py<PyArray2<f64>>> {
-    let views: Vec<_> = blocks.iter().map(|b| b.as_array()).collect();
-    let out =
-        gam::identifiability::kernel::concat_decoder_blocks(&views).map_err(py_value_error)?;
-    Ok(out.into_pyarray(py).unbind())
 }
 
 fn fit_dataset_impl(
@@ -425,50 +281,6 @@ fn predict_encoded_table_impl(
     let dataset = project_to_model_schema(model, source)?;
     predict_dataset_with_options_impl(model, model_class, dataset, &options)
         .map_err(ModelFrameError::Other)
-}
-
-fn predict_array_impl(
-    model: &FittedModel,
-    x: ArrayView2<'_, f64>,
-    options: &PyPredictOptions,
-) -> Result<Array2<f64>, String> {
-    let model_class = model.predict_model_class();
-    let dataset = dataset_from_x_array_with_model_schema(&model, x)?;
-    if matches!(model_class, PredictModelClass::Survival) {
-        return Err("predict_array does not support survival prediction payloads".to_string());
-    }
-    let (columns, _provenance) = predict_columns(&model, dataset, options)?;
-    // Parity with `predict()` (#1537): with no interval requested, return the
-    // single response-scale point column as an `(n, 1)` array — the Python
-    // wrapper ravels it to the documented 1-D response-scale prediction vector.
-    // Classes on the estimand-explicit schema name that estimand
-    // `posterior_mean` (#2785); the remaining classes retain their
-    // class-specific point column. `PredictModelClass::point_column` owns
-    // that choice, together with `predict_columns` below.
-    if let Some(curve_columns) = model.expectile_curve_columns() {
-        // A joint expectile fit's point is one curve per level: `(n, K)` in
-        // increasing level order, with or without an interval request.
-        let n = columns
-            .get(model_class.point_column())
-            .map_or(0, Vec::len);
-        let mut out = Array2::<f64>::zeros((n, curve_columns.len()));
-        for (k, name) in curve_columns.iter().enumerate() {
-            let curve = columns
-                .get(name)
-                .ok_or_else(|| format!("predict_array: expectile curve `{name}` missing"))?;
-            out.column_mut(k).assign(&ndarray::ArrayView1::from(curve.as_slice()));
-        }
-        return Ok(out);
-    }
-    if options.interval.is_none() {
-        let point_column = model_class.point_column();
-        let mean = columns
-            .get(point_column)
-            .ok_or_else(|| format!("predict_array: response `{point_column}` column missing"))?;
-        return Array2::from_shape_vec((mean.len(), 1), mean.clone())
-            .map_err(|err| format!("predict_array: failed to shape mean column: {err}"));
-    }
-    columns_to_array(columns)
 }
 
 fn predict_dataset_with_options_impl(
@@ -1086,29 +898,9 @@ fn generative_replicates_impl(
         .map_err(|error| format!("generative_replicates: sampling failed: {error}"))
 }
 
-fn columns_to_array(columns: BTreeMap<String, Vec<f64>>) -> Result<Array2<f64>, String> {
-    let ordered = ordered_prediction_column_entries(columns);
-    let n_cols = ordered.len();
-    let n_rows = ordered.first().map(|(_, values)| values.len()).unwrap_or(0);
-    let mut out = Array2::<f64>::zeros((n_rows, n_cols));
-    for (j, (_, values)) in ordered.into_iter().enumerate() {
-        if values.len() != n_rows {
-            return Err("prediction columns have inconsistent lengths".to_string());
-        }
-        for (i, value) in values.into_iter().enumerate() {
-            out[[i, j]] = value;
-        }
-    }
-    Ok(out)
-}
-
 fn ordered_prediction_column_entries(
     mut columns: BTreeMap<String, Vec<f64>>,
 ) -> Vec<(String, Vec<f64>)> {
-    // Single source of truth for the user-facing column order; the numpy
-    // (Array2) path and the Python dict path (`prediction_payload_into_py`)
-    // must agree, so both read `PREFERRED_PREDICTION_COLUMNS`. The columns are
-    // moved, never copied.
     let mut out = Vec::with_capacity(columns.len());
     for key in PREFERRED_PREDICTION_COLUMNS.iter().copied() {
         if let Some(entry) = columns.remove_entry(key) {
@@ -1202,59 +994,6 @@ fn resolve_nuts_config(
         seed: seed.unwrap_or(adaptive.seed),
         ..adaptive
     }
-}
-
-struct DenseAffineDesign {
-    offset: Array1<f64>,
-    matrix: Array2<f64>,
-    coefficients: Array1<f64>,
-    coefficient_frame: &'static str,
-    coefficient_start: usize,
-    coefficient_stop: usize,
-    covariance_conditional: Option<Array2<f64>>,
-    covariance_smoothing_corrected: Option<Array2<f64>>,
-    covariance_frequentist: Option<Array2<f64>>,
-    /// `∂η/∂β` when it differs from `matrix`. `None` means the fitted predictor
-    /// is linear in its coefficients, so the value operator IS the derivative
-    /// and the Python surface binds the one array under both names rather than
-    /// shipping a duplicate `n x p` buffer.
-    eta_gradient: Option<Array2<f64>>,
-}
-
-fn affine_design_for_dataset(
-    model: &FittedModel,
-    dataset: EncodedDataset,
-) -> Result<DenseAffineDesign, String> {
-    let affine = gam_predict::model_frame::affine_design_for_model_frame(model, &dataset)?;
-    let matrix = affine
-        .matrix
-        .try_to_dense_by_chunks("public affine prediction design")?;
-    let eta_gradient = match &affine.eta_gradient {
-        gam_predict::AffineEtaGradient::Design => None,
-        gam_predict::AffineEtaGradient::Distinct(gradient) => {
-            Some(gradient.try_to_dense_by_chunks("public affine prediction eta gradient")?)
-        }
-    };
-    Ok(DenseAffineDesign {
-        offset: affine.offset,
-        matrix,
-        coefficients: affine.coefficients,
-        coefficient_frame: affine.coefficient_frame.name(),
-        coefficient_start: affine.coefficient_range.start,
-        coefficient_stop: affine.coefficient_range.end,
-        covariance_conditional: affine.covariances.conditional,
-        covariance_smoothing_corrected: affine.covariances.smoothing_corrected,
-        covariance_frequentist: affine.covariances.frequentist,
-        eta_gradient,
-    })
-}
-
-fn affine_design_array_impl(
-    model: &FittedModel,
-    x: ArrayView2<'_, f64>,
-) -> Result<DenseAffineDesign, String> {
-    let dataset = dataset_from_x_array_with_model_schema(&model, x)?;
-    affine_design_for_dataset(&model, dataset)
 }
 
 /// Per-term variance share for each non-intercept term block (or the single

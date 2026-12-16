@@ -216,31 +216,28 @@ It may be any size and is independent of the training set. `covariance_mode`,
 `observation_interval`, `return_type`, and `id_column` behave as in
 `predict`.
 
-## Predicting from a numeric array
+## Predicting from a NumPy array
 
-For models fitted via `gamfit.fit_array(...)` (positional columns
-`x0, x1, ..., x{p-1}`), predict directly from a numeric feature matrix:
+A 2-D NumPy array has no column names. A model fitted on an array reads its
+columns as `x0, x1, ...`:
 
 ```python
 import numpy as np
 import gamfit
 
 rng = np.random.default_rng(0)
-X_train = rng.uniform(0, 1, (300, 2))
-y = np.sin(6 * X_train[:, 0]) + X_train[:, 1] ** 2 + rng.normal(0, 0.2, 300)
+X = rng.uniform(0, 1, (300, 2))
+y = np.sin(6 * X[:, 0]) + X[:, 1] ** 2 + rng.normal(0, 0.2, 300)
 X_test = rng.uniform(0, 1, (20, 2))
 
-model = gamfit.fit_array(X_train, y, "y ~ s(x0) + s(x1)")
-y_hat = model.predict_array(X_test)                    # 1-D ndarray of point predictions
-table = model.predict_array(X_test, interval=0.95)     # adds posterior-mean uncertainty columns
+model = gamfit.fit(np.column_stack([X, y]), "x2 ~ s(x0) + s(x1)")
+y_hat = model.predict(X_test)                    # 1-D array of point predictions
+table = model.predict(X_test, interval=0.95)     # structured array, one field per column
 ```
 
-`predict_array` accepts `interval`, `covariance_mode`, and
-`observation_interval` (same semantics as `predict`); it does not take
-`return_type` or `id_column`. It is rejected for models fitted from a named
-table — call `predict` with a `dict` / DataFrame there so columns match by
-name. The companion `model.design_matrix_array(X)` returns the same typed
-[`AffineDesign`](#fitted-affine-design) contract as `design_matrix`.
+A model fitted on a named table takes the columns of an array as its predictors,
+in the order of the training table, and refuses an array of another width.
+`design_matrix` and the other methods that take rows read arrays the same way.
 
 ## Carrying an identifier column
 

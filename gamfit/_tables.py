@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib
 import math
 import sys
+from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
@@ -57,7 +58,6 @@ def normalize_table(
         if kind in _ARROW_TABLE_KINDS:
             data = data.select(names)
     headers = list(views)
-    reject_duplicate_column_names(headers, kind)
     if len(views[headers[0]]) == 0:
         raise DataError("column '<table>' has no observations")
 
@@ -135,15 +135,15 @@ def _table_column_views(
     kind = detect_table_kind(data)
     if kind == "pandas":
         names = [str(column) for column in data.columns]
-        reject_duplicate_column_names(names, kind)
+        reject_duplicate_column_names(names)
         return {name: data.iloc[:, index] for index, name in enumerate(names)}, kind
     if kind == "polars":
         names = [str(column) for column in data.columns]
-        reject_duplicate_column_names(names, kind)
+        reject_duplicate_column_names(names)
         return {name: data[name] for name in names}, kind
     if kind == "pyarrow":
         names = [str(name) for name in data.column_names]
-        reject_duplicate_column_names(names, kind)
+        reject_duplicate_column_names(names)
         return {name: data.column(index) for index, name in enumerate(names)}, kind
     if kind == "numpy":
         import numpy as np
@@ -344,15 +344,10 @@ def numpy_table_width(array: Any) -> int:
     return int(shape[1])
 
 
-def reject_duplicate_column_names(names: Sequence[str], kind: str) -> None:
-    seen: dict[str, int] = {}
-    duplicates: list[str] = []
-    for name in names:
-        seen[name] = seen.get(name, 0) + 1
-        if seen[name] == 2:
-            duplicates.append(name)
-    if duplicates:
-        raise DataError(f"column {duplicates[0]!r} has a duplicate name")
+def reject_duplicate_column_names(names: Sequence[str]) -> None:
+    for name, count in Counter(names).items():
+        if count > 1:
+            raise DataError(f"column {name!r} has a duplicate name")
 
 
 def validate_column_lengths(columns: Mapping[str, Sequence[Any]]) -> None:

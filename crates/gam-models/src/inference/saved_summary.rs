@@ -1267,23 +1267,6 @@ pub fn compare_saved_models(
     gam_solve::evidence::compare_models(candidates)
 }
 
-/// Akaike evidence ratio of model `a` over model `b` on the corrected AIC,
-/// `exp(½·(AIC_c(b) − AIC_c(a)))`: the pairwise form of
-/// [`compare_saved_models`].
-///
-/// The exponential is rounded by IEEE arithmetic: a ratio above `f64::MAX`
-/// (log gap past ~709.78) is `+inf` and one below the smallest subnormal is
-/// `0`, which are the correctly rounded values of the true ratio. The
-/// `compare_models` table instead reports such a ratio as absent because its
-/// JSON transport cannot carry `inf`.
-pub fn saved_models_evidence_ratio(a: &FittedModel, b: &FittedModel) -> Result<f64, String> {
-    let a = saved_model_summary(a).map_err(|err| err.to_string())?;
-    let b = saved_model_summary(b).map_err(|err| err.to_string())?;
-    let a = comparison_candidate("a".to_string(), a)?;
-    let b = comparison_candidate("b".to_string(), b)?;
-    Ok(gam_solve::evidence::log_evidence_ratio(&a, &b)?.exp())
-}
-
 #[derive(Serialize)]
 pub struct SummaryCoefficientRow {
     pub index: usize,

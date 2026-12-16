@@ -1,15 +1,10 @@
-"""``Model.diagnose`` and ``Model.plot`` implementations.
-
-Extracted from ``_model.py`` so the public :class:`Model` shell keeps its
-surface area small. These helpers take a :class:`Model` instance and
-delegate the numeric work back through ``model.predict`` /
-``model.formula`` / ``model.response_name``.
-"""
+"""``Model.diagnose`` and ``Model.plot``."""
 
 from __future__ import annotations
 
 from typing import Any, TYPE_CHECKING
 
+from ._binding import rust_module
 from ._diagnostics import Diagnostics
 from .errors import FormulaError
 from ._matplotlib import pyplot
@@ -26,12 +21,6 @@ def diagnose(
     y: str | None = None,
     interval: float | None = 0.95,
 ) -> Diagnostics:
-    """Score the fitted ``model`` on held-out ``data``.
-
-    A binary (Bernoulli or binomial) model reports ``auc``, ``pr_auc``, ``brier``,
-    ``logloss``, ``nagelkerke_r2`` and ``ece``; every other family ``mae``,
-    ``rmse``, ``bias`` and ``r_squared``.
-    """
     columns, _kind = table_columns(data)
     response_name = y or model.response_name
     if response_name is None:
@@ -49,15 +38,23 @@ def diagnose(
         return_type="dict",
     )
     observed = coerce_numeric_vector(columns[response_name], label=response_name)
-    # The Rust fitted family decides the metric panel and the point column.
-    traits = model._class_traits()
-    return Diagnostics.from_predictions(
+    fitted = model._prediction_model
+    point = predicted[fitted.point_column]
+    scored = rust_module().diagnostics_from_predictions(observed, point)
+    metrics = scored["metrics"]
+    if fitted.binary_response:
+        metrics = {
+            "n_obs": metrics["n_obs"],
+            **rust_module().classification_metrics(observed, point),
+        }
+    return Diagnostics(
         formula=model.formula,
         response_name=response_name,
         observed=observed,
+        residuals=scored["residuals"],
         predicted=predicted,
-        point_column=traits["point_column"],
-        binary_response=traits["binary_response"],
+        metrics=metrics,
+        point_column=fitted.point_column,
     )
 
 
@@ -102,9 +99,11 @@ def plot(
         point = diagnostics.predicted[diagnostics.point_column]
         mean_sorted = [point[index] for index in ordering]
         ax.plot(x_sorted, mean_sorted, color="#1d4ed8", linewidth=2, label=diagnostics.point_column)
-        if diagnostics.interval_lower is not None and diagnostics.interval_upper is not None:
-            lower = [diagnostics.interval_lower[index] for index in ordering]
-            upper = [diagnostics.interval_upper[index] for index in ordering]
+        if f"{diagnostics.point_column}_lower" in diagnostics.predicted:
+            lower, upper = (
+                [diagnostics.predicted[f"{diagnostics.point_column}_{end}"][index] for index in ordering]
+                for end in ("lower", "upper")
+            )
             ax.fill_between(
                 x_sorted, lower, upper, color="#93c5fd", alpha=0.35, label="interval"
             )

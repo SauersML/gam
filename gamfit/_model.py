@@ -11,7 +11,7 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator, Literal, Sequence, cast, overload
+from typing import Any, Iterator, Literal, Sequence, cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -111,16 +111,14 @@ def _affine_design_from_payload(payload: Any) -> AffineDesign:
 class Model:
     """Fitted scalar GAM/GLM model shell.
 
-    Instances are returned by :func:`gamfit.fit`, :func:`gamfit.fit_array`,
-    and :func:`gamfit.loads` for scalar-response fits. The serialized Rust
-    model payload is the source of truth; Python methods marshal table/array
-    inputs into the Rust extension and shape the returned predictions,
-    summaries, diagnostics, samples, and deployment extensions.
+    :func:`gamfit.fit` and :func:`gamfit.loads` return it for a scalar response.
+    A method that takes rows takes any table that :func:`gamfit.fit` takes. A 2-D
+    NumPy array has no column names: a model fitted from an array reads its columns
+    as ``x0, x1, ...``, and a model fitted from a named table takes them as its
+    predictor columns in the order of the training table, exactly that many.
 
-    Use :meth:`predict` for named table inputs, :meth:`predict_array` only for
-    models fitted from positional arrays, :meth:`summary` for typed fit
-    metadata, and :meth:`save` / :meth:`dumps` for persistence. ``pickle``,
-    ``copy`` and ``joblib`` go through the same :meth:`dumps` bytes.
+    :meth:`save` and :meth:`dumps` keep a model; ``pickle``, ``copy`` and ``joblib``
+    go through the same bytes.
     """
 
     __slots__ = ("_model_bytes", "_prediction_model")
@@ -138,14 +136,14 @@ class Model:
 
         return (loads, (self._model_bytes,))
 
-    def _table(
-        self,
-        data: Any,
-        id_column: str | None = None,
-        positional_headers: Sequence[str] | None = None,
-    ) -> tuple[Any, str]:
+    def _table(self, data: Any, id_column: str | None = None) -> tuple[Any, str]:
         """``data`` with only ``id_column`` and the columns the model was fitted from."""
         fitted = self._prediction_model.training_headers
+        positional_headers = None
+        if detect_table_kind(data) == "numpy":
+            positional_headers = rust_module().positional_prediction_headers(
+                self._prediction_model, numpy_table_width(data)
+            )
         return normalize_table(
             data,
             columns=None if fitted is None else {*fitted, *([id_column] if id_column else [])},
@@ -173,12 +171,8 @@ class Model:
         data : table-like
             Input rows in any format accepted by :func:`gamfit.fit`
             (``pandas.DataFrame``, ``pyarrow.Table``, ``polars.DataFrame``,
-            ``dict`` of columns, ``list`` of record dicts, ...). Columns must
-            cover every predictor referenced by the fitted formula. A 2-D
-            NumPy array is positional: a model fitted from an array reads its
-            columns as ``x0, x1, ...``; a model fitted from a named table binds
-            them to its predictor columns in training-table order, and needs
-            exactly that many columns.
+            ``dict`` of columns, ``list`` of record dicts, a NumPy array, ...).
+            Columns must cover every predictor referenced by the fitted formula.
         interval : float, "conformal", or None, default None
             Single uncertainty knob. ``None`` returns the point prediction(s)
             only. A float in ``(0, 1)`` (e.g. ``0.95``) requests the full
@@ -355,12 +349,7 @@ class Model:
         distinction instead of presenting two different estimands as a generic
         ``linear_predictor`` / ``mean`` pair (#2785).
         """
-        positional_headers = None
-        if detect_table_kind(data) == "numpy":
-            positional_headers = rust_module().positional_prediction_headers(
-                self._prediction_model, numpy_table_width(data)
-            )
-        rows, table_kind = self._table(data, id_column, positional_headers)
+        rows, table_kind = self._table(data, id_column)
         row_ids = rust_module().extract_row_ids(rows, id_column)
         # interval='conformal' runs the gam_predict::conformal_routes column
         # builders `gam predict --conformal` uses: the exact full-conformal set
@@ -517,44 +506,6 @@ class Model:
         if residual is None or (return_type is None and id_column is None):
             return residual
         return self._output_table({"residual": residual}, table_kind, return_type, id_column, row_ids)
-
-    def predict_array(
-        self,
-        X: Any,
-        *,
-        interval: float | None = None,
-        covariance_mode: str | None = None,
-        observation_interval: bool = False,
-    ) -> Any:
-        """Predict directly from a numeric NumPy-compatible feature matrix.
-
-        Only valid for models fitted via :func:`gamfit.fit_array` — positional
-        column order is only well-defined when the model itself was fitted
-        from a positional array, so the engine knows the predictor columns
-        are the synthetic sequence ``x0, x1, ..., x{p-1}`` (issue #341). For
-        models fitted from a named table (``gamfit.fit(df, formula)``), call
-        :meth:`predict` with a ``dict`` / DataFrame instead so columns can
-        be matched by name; silently mapping positional X to named features
-        would misorder swapped columns and produce wrong predictions.
-
-        ``interval`` is the single uncertainty knob (issue #342); see
-        :meth:`predict` for its semantics. ``covariance_mode`` and
-        ``observation_interval`` mirror :meth:`predict` (CLI<->Python parity
-        with ``gam predict --covariance-mode``).
-        """
-        result = rust_module().predict_array(
-            self._prediction_model, X, interval, covariance_mode, observation_interval
-        )
-        if interval is None:
-            # Parity with :meth:`predict` (#1537): with no interval the result is
-            # the 1-D response-scale prediction vector, not the engine's
-            # full estimand-explicit column matrix. The FFI returns the lone
-            # response-scale `posterior_mean` column as `(n, 1)`; drop the
-            # trailing axis. A joint expectile fit's point is its `(n, K)`
-            # level curves, returned as is.
-            result = np.asarray(result)
-            return result.reshape(-1) if result.shape[1] == 1 else result
-        return result
 
     def summary(self) -> Summary:
         """Return the model summary (coefficients, family, deviance, REML score)."""
@@ -1162,12 +1113,6 @@ class Model:
         payload = rust_module().affine_design_table(self._prediction_model, rows)
         return _affine_design_from_payload(payload)
 
-    def design_matrix_array(self, X: Any) -> AffineDesign:
-        """Exact fitted affine predictor design for a numeric feature matrix."""
-        return _affine_design_from_payload(
-            rust_module().affine_design_array(self._prediction_model, X)
-        )
-
     def difference_smooth(
         self,
         *,
@@ -1300,20 +1245,17 @@ class Model:
     def model_class(self) -> str:
         return self._prediction_model.predict_class_name
 
-    def _class_traits(self) -> dict[str, Any]:
-        return rust_module().saved_model_class_traits(self._prediction_model)
-
     @property
     def is_survival(self) -> bool:
-        return bool(self._class_traits()["is_survival"])
+        return self._prediction_model.is_survival
 
     @property
     def is_marginal_slope(self) -> bool:
-        return bool(self._class_traits()["is_marginal_slope"])
+        return self._prediction_model.is_marginal_slope
 
     @property
     def is_transformation_normal(self) -> bool:
-        return bool(self._class_traits()["is_transformation_normal"])
+        return self._prediction_model.is_transformation_normal
 
     @property
     def response_name(self) -> str | None:
@@ -1464,28 +1406,6 @@ class Model:
             return shares[term]
         return shares
 
-    def evidence_ratio_vs(self, other: "Model") -> float:
-        """Akaike evidence ratio of this fit over ``other``.
-
-        ``exp((other_aic - self_aic) / 2)`` on the smoothing-corrected AIC
-        (``Summary.aic_corrected``) that ``gamfit.compare_models`` ranks on
-        (Burnham & Anderson's relative likelihood). Returns ``> 1`` when this
-        fit is better supported than ``other`` and ``< 1`` otherwise, agreeing
-        with the winner ``gamfit.compare_models`` reports; ``inf`` / ``0.0``
-        once the ratio leaves the float range (AIC_c gap past ~1419.6). Both
-        fits must share the response family and the number of observations.
-
-        This is **not** a Bayes factor: it integrates over no prior and must
-        not be read against Jeffreys / Kass-Raftery thresholds.
-        """
-        if not isinstance(other, Model):
-            raise TypeError(
-                f"evidence_ratio_vs expects a gamfit.Model, got {type(other).__name__}"
-            )
-        return rust_module().evidence_ratio(
-            self._prediction_model, other._prediction_model
-        )
-
     def diagnose(
         self,
         data: Any,
@@ -1545,9 +1465,9 @@ class Model:
 class MultinomialPrediction:
     """Multinomial class-probability prediction with delta-method uncertainty.
 
-    Returned by :meth:`MultinomialModel.predict` with ``interval='confidence'``
-    (#1101). Every array is ``(N, K)`` with columns aligned to :attr:`classes`
-    (column ``j`` is class ``classes[j]``):
+    Returned by :meth:`MultinomialModel.predict` with an ``interval``. Every array is
+    ``(N, K)`` with columns aligned to :attr:`classes` (column ``j`` is class
+    ``classes[j]``):
 
     * :attr:`mean` — fitted class probabilities (rows sum to 1);
     * :attr:`std_error` — delta-method per-class probability standard error
@@ -1661,50 +1581,22 @@ class MultinomialModel:
         return self._model_bytes
 
     # ------------------------------------------------------------------ predict
-    @overload
     def predict(
-        self, data: Any, *, interval: None = None, level: float = 0.95
-    ) -> NDArray[np.float64]: ...
-
-    @overload
-    def predict(
-        self, data: Any, *, interval: Literal["confidence"], level: float = 0.95
-    ) -> MultinomialPrediction: ...
-
-    def predict(
-        self, data: Any, *, interval: Literal["confidence"] | None = None, level: float = 0.95
+        self, data: Any, *, interval: float | None = None
     ) -> NDArray[np.float64] | MultinomialPrediction:
-        """Predict class probabilities for new rows.
+        """Class probabilities at new rows.
 
-        With ``interval=None`` (default) returns an ``(N, K)`` numpy array whose
-        columns are aligned with :attr:`classes_` (column ``j`` is
-        ``P(Y = self.classes_[j] | x)``); rows sum to 1.
-
-        With ``interval='confidence'`` returns a
-        :class:`MultinomialPrediction` carrying the same ``(N, K)`` ``mean``
-        probabilities plus delta-method per-class probability standard errors
-        (``std_error``) and simplex-clamped confidence bounds (``mean_lower`` /
-        ``mean_upper``) at the requested ``level``. The bounds come from the
-        softmax-Jacobian delta method ``p_c ± z·SE(p_c)`` against the joint
-        Laplace posterior covariance ``H⁻¹`` (#1101). Available only for
-        REML-fitted models (which carry the covariance); a model without stored
-        covariance raises.
+        The result is an ``(N, K)`` array whose columns follow :attr:`classes_`; each
+        row sums to 1. With an ``interval`` in ``(0, 1)`` it is a
+        :class:`MultinomialPrediction`, which adds standard errors and bounds at that
+        coverage, ``p ± z·SE(p)`` cut off at 0 and 1. ``SE(p)`` is the delta method
+        through the softmax on the joint posterior covariance of the coefficients.
         """
         rows, _ = normalize_table(data, columns=self._metadata["training_headers"])
         if interval is None:
-            probs = rust_module().predict_multinomial_formula_pyfunc(
-                self._model_bytes, rows
-            )
-            return probs
-        if interval != "confidence":
-            raise FormulaError(
-                f"MultinomialModel.predict: interval={interval!r} is not supported; "
-                "use None or 'confidence'"
-            )
-        if not (0.0 < level < 1.0):
-            raise FormulaError(f"level must be in (0, 1), got {level}")
+            return rust_module().predict_multinomial_formula_pyfunc(self._model_bytes, rows)
         out = rust_module().predict_multinomial_intervals_pyfunc(
-            self._model_bytes, rows, level
+            self._model_bytes, rows, interval
         )
         return MultinomialPrediction(
             classes=self.classes_,
@@ -1712,7 +1604,7 @@ class MultinomialModel:
             std_error=out["prob_se"],
             mean_lower=out["mean_lower"],
             mean_upper=out["mean_upper"],
-            level=level,
+            level=interval,
         )
 
     def posterior_predict(

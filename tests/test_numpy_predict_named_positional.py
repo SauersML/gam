@@ -68,6 +68,9 @@ def test_numpy_predict_after_dataframe_fit_binds_training_order() -> None:
     np.testing.assert_allclose(
         model.predict(positional), model.predict(test), rtol=0.0, atol=1e-12
     )
+    np.testing.assert_array_equal(
+        model.design_matrix(positional).matrix, model.design_matrix(test).matrix
+    )
 
 
 def test_numpy_predict_with_wrong_width_names_the_expected_columns() -> None:

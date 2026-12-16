@@ -8,7 +8,7 @@ topical guides for narrative explanations.
 `import gamfit` exposes only the fit / load entry points and the fitted-model
 classes (`gamfit.__all__`):
 
-`fit`, `fit_array`, `load`, `loads`, `validate_formula`,
+`fit`, `load`, `loads`, `validate_formula`,
 `compare_models`, `build_info`, `competing_risks_cif`, `fit_event_history`,
 `fit_joint_event_model`, `load_joint_event_model`, `Model`,
 `MultinomialModel`, `ResponseGeometryModel`, `EventHistoryModel`,
@@ -21,7 +21,6 @@ Everything else lives in a public submodule, imported on first access
 | --- | --- |
 | `gamfit.errors` | exception hierarchy rooted at `GamfitError`, plus `GamInferenceWarning` |
 | `gamfit.results` | prediction, summary, diagnostics, and posterior-sample result types |
-| `gamfit.plot` | matplotlib plotting (optional `gamfit[plot]` extra) |
 | `gamfit.smooth` | smooth terms and their bases (`BSpline`, `Duchon`, ...), and `LatentCoord` |
 | `gamfit.penalties` | analytic latent-coordinate penalties |
 | `gamfit.reml` | array-level Gaussian / GLM REML and ridge primitives |
@@ -30,17 +29,11 @@ Everything else lives in a public submodule, imported on first access
 | `gamfit.inference` | conformal, Bartlett, and shared-precision inference helpers |
 | `gamfit.response_geometry` | log-ratios, means and the curvature of responses on a manifold |
 | `gamfit.cuda` | CUDA runtime diagnostics |
-| `gamfit.diagnostics` | diagnostic tools |
 | `gamfit.sklearn` | scikit-learn integration (optional extra) |
 
 ## Entry points
 
 ::: gamfit.fit
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.fit_array
     options:
       show_root_heading: true
       heading_level: 3
@@ -418,22 +411,6 @@ See [Exceptions](exceptions.md) for the hierarchy and when each is raised.
       heading_level: 3
 
 ::: gamfit.topology.stack_topologies
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-## Plotting
-
-`gamfit.plot` needs the optional matplotlib extra (`pip install 'gamfit[plot]'`);
-the module imports without it and each function raises `ImportError` naming
-the extra when matplotlib is missing.
-
-::: gamfit.plot.model
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.plot.trace
     options:
       show_root_heading: true
       heading_level: 3

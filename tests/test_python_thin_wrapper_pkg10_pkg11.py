@@ -120,7 +120,6 @@ def test_predict_proba_returns_the_posterior_mean_as_fitted() -> None:
     ("entry", "arguments"),
     [
         (gamfit.fit, ({"x": [0.0], "y": [0.0]}, "y ~ x")),
-        (gamfit.fit_array, ([[0.0]], [0.0], "y ~ x0")),
         (gamfit.validate_formula, ({"x": [0.0], "y": [0.0]}, "y ~ x")),
     ],
 )

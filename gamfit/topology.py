@@ -224,7 +224,7 @@ def stack_topologies(models: Mapping[str, Model], holdout: Any) -> TopologyStack
         )
         if "observation_lower" not in band:
             raise FormulaError(f"model {name!r} has no observation interval, so it cannot be stacked")
-        bands.append((band, model._class_traits()["point_column"]))
+        bands.append((band, model._prediction_model.point_column))
     weights, mean_log_score = rust_module().stack_topologies_gaussian(
         coerce_numeric_vector(columns[response], label=response),
         [_floats(band[point]) for band, point in bands],

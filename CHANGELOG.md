@@ -60,7 +60,16 @@
     `weights=`. The summary has `penalties` and `sigma2` in place of `shared_fit`, and
     `gamfit.response_geometry` keeps `clr` and the two means, and has `estimate_curvature`.
   - `gamfit.kernels`, the Sinkhorn barycenter, is gone: nothing in gam uses one.
-  - `fit_array` can fit a multinomial response.
+  - **One way for each thing.** `fit`, `predict` and every other method that takes rows take a
+    NumPy array, so `fit_array`, `predict_array` and `design_matrix_array` are gone. A method other
+    than `predict` used to name the columns of an array `x0, x1, ...` also for a model of a named
+    table. `gamfit.compare_models` has the evidence ratio of each model, so `evidence_ratio_vs` is
+    gone; `Model.plot` and `PosteriorSamples.plot_trace` are what `gamfit.plot` called. Class
+    probabilities get an interval with `interval=0.95`, as other predictions do, in place of
+    `interval="confidence", level=0.95`. `Diagnostics` has no `from_predictions`, `to_dict`,
+    `interval_lower` and `interval_upper`: the bounds are columns of `predicted`.
+  - `gamfit.diagnostics` is gone. It examined fits of latent-factor decoders, which are not in this
+    package any more.
   - `FormulaValidation` has plain fields. `SurvivalPrediction` has `columns` and
     `survival_interval_at`, and no `failure_at`: that is `1 - survival_at(...)`.
   - Fixed in fits with a response on a manifold: the residual variance and the degrees of freedom

@@ -13,14 +13,13 @@ attribute access:
 
 - ``gamfit.errors`` -- the exception hierarchy (``gamfit.errors.GamfitError``, ...)
 - ``gamfit.results`` -- result, prediction, and posterior-sample types
-- ``gamfit.plot`` -- matplotlib plotting (optional ``gamfit[plot]`` extra)
 - ``gamfit.smooth`` / ``gamfit.penalties`` -- smooth terms and their bases, and
   analytic penalties
 - ``gamfit.reml`` -- array-level REML / ridge primitives
 - ``gamfit.topology`` -- topology selection and stacking
 - ``gamfit.manifolds`` -- Riemannian manifolds: exponential and logarithm maps
-- ``gamfit.inference``, ``gamfit.response_geometry``, ``gamfit.diagnostics``,
-  ``gamfit.cuda``, ``gamfit.sklearn``
+- ``gamfit.inference``, ``gamfit.response_geometry``, ``gamfit.cuda``,
+  ``gamfit.sklearn``
 
 Quick start::
 
@@ -47,7 +46,6 @@ from ._api import (
     CtnStage1,
     build_info,
     fit,
-    fit_array,
     load,
     loads,
     validate_formula,
@@ -70,7 +68,6 @@ __all__ = [
     "compare_models",
     "competing_risks_cif",
     "fit",
-    "fit_array",
     "fit_event_history",
     "fit_joint_event_model",
     "load",
@@ -81,16 +78,14 @@ __all__ = [
 
 # Public submodules, imported on first attribute access so that ``import gamfit``
 # stays cheap. They are not in ``__all__``: ``from gamfit import *`` must not
-# import scikit-learn or matplotlib.
+# import scikit-learn.
 _SUBMODULES = frozenset(
     {
         "cuda",
-        "diagnostics",
         "errors",
         "inference",
         "manifolds",
         "penalties",
-        "plot",
         "reml",
         "response_geometry",
         "results",
@@ -105,12 +100,10 @@ if _TYPE_CHECKING:
     __version__: str
     from . import (
         cuda,
-        diagnostics,
         errors,
         inference,
         manifolds,
         penalties,
-        plot,
         reml,
         response_geometry,
         results,

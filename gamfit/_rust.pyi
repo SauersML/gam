@@ -32,7 +32,6 @@ __all__ = [
     "_ResponseGeometryModel",
     "__doc__",
     "__version__",
-    "affine_design_array",
     "affine_design_table",
     "analytic_penalty_hvp",
     "analytic_penalty_value_grad",
@@ -50,19 +49,13 @@ __all__ = [
     "cross_fit_shared_precision_groups_json",
     "curvature_inference_json",
     "debiased_functional",
-    "diagnostics_anchor_consistency_report",
-    "diagnostics_aux_richness",
-    "diagnostics_concat_decoder_blocks",
     "diagnostics_from_predictions",
-    "diagnostics_jacobian_sparsity",
     "difference_smooth_rows",
     "encoded_table_from_arrow",
     "encoded_table_from_columns",
     "estimate_curvature",
-    "evidence_ratio",
     "extend_model_with_group",
     "extract_row_ids",
-    "fit_array",
     "fit_event_history",
     "fit_joint_event_model",
     "fit_response_geometry_table",
@@ -102,7 +95,6 @@ __all__ = [
     "posterior_predict_bands_table",
     "posterior_predict_multinomial_pyfunc",
     "posterior_predict_table",
-    "predict_array",
     "predict_multinomial_formula_pyfunc",
     "predict_multinomial_intervals_pyfunc",
     "predict_table",
@@ -112,7 +104,6 @@ __all__ = [
     "residuals_table",
     "response_column_name",
     "sample_table",
-    "saved_model_class_traits",
     "saved_model_kind",
     "select_topology_table",
     "sheaf_harmonic_modes",
@@ -241,6 +232,8 @@ class _FittedModel:
     def __hash__(self) -> int: ...
     def __reduce__(self) -> tuple[type, tuple[bytes]]: ...
     @property
+    def binary_response(self) -> bool: ...
+    @property
     def family(self) -> str: ...
     @property
     def formula(self) -> str: ...
@@ -248,6 +241,14 @@ class _FittedModel:
     def inference_notes(self) -> list[str]: ...
     @property
     def informational_notes(self) -> list[str]: ...
+    @property
+    def is_marginal_slope(self) -> bool: ...
+    @property
+    def is_survival(self) -> bool: ...
+    @property
+    def is_transformation_normal(self) -> bool: ...
+    @property
+    def point_column(self) -> str: ...
     @property
     def predict_class_name(self) -> str: ...
     @property
@@ -301,8 +302,6 @@ class _ResponseGeometryModel:
     @property
     def training_table_kind(self) -> str: ...
 
-def affine_design_array(model: _FittedModel, x: ArrayLike) -> dict[Any, Any]: ...
-
 def affine_design_table(model: _FittedModel, rows: _EncodedTable) -> dict[Any, Any]: ...
 
 def analytic_penalty_hvp(latents_json: str, penalties_json: str, target: NDArray[np.float64], v: NDArray[np.float64]) -> NDArray[np.float64]: ...
@@ -337,15 +336,7 @@ def curvature_inference_json(model: _FittedModel, rows: _EncodedTable, level: fl
 
 def debiased_functional(beta: NDArray[np.float64], penalized_hessian: NDArray[np.float64], row_scores: NDArray[np.float64], penalty_beta: NDArray[np.float64], target: str, design_row: NDArray[np.float64] | None = ..., design_row_b: NDArray[np.float64] | None = ..., design_matrix: NDArray[np.float64] | None = ..., weights: NDArray[np.float64] | None = ..., leverage: NDArray[np.float64] | None = ...) -> dict[Any, Any]: ...
 
-def diagnostics_anchor_consistency_report(assignments: NDArray[np.float64], anchor_dominance: float | None = ...) -> dict[Any, Any]: ...
-
-def diagnostics_aux_richness(aux: NDArray[np.float64], latents: NDArray[np.float64]) -> dict[Any, Any]: ...
-
-def diagnostics_concat_decoder_blocks(blocks: Sequence[NDArray[np.float64]]) -> NDArray[np.float64]: ...
-
 def diagnostics_from_predictions(observed: Sequence[float], predicted_mean: Sequence[float]) -> dict[Any, Any]: ...
-
-def diagnostics_jacobian_sparsity(jacobians_flat: NDArray[np.float64], n_samples: int, zero_threshold: float) -> dict[Any, Any]: ...
 
 def difference_smooth_rows(model: _FittedModel, view: str, group: str | None, pairs: Sequence[tuple[str, str]] | None, n: int, level: float | None, simultaneous: bool, n_sim: int | None, seed: int | None, marginalise_random: bool, group_means: bool, template: _EncodedTable | None) -> Any: ...
 
@@ -355,13 +346,9 @@ def encoded_table_from_columns(headers: Sequence[str], columns: Sequence[NDArray
 
 def estimate_curvature(values: ArrayLike, weights: ArrayLike | None = ..., level: float = ...) -> tuple[float, tuple[float, float], float, float, NDArray[np.float64], float]: ...
 
-def evidence_ratio(model_a: _FittedModel, model_b: _FittedModel) -> float: ...
-
 def extend_model_with_group(model: _FittedModel, request_json: str) -> bytes: ...
 
 def extract_row_ids(rows: _EncodedTable, id_column: str | None) -> list[str] | None: ...
-
-def fit_array(x: ArrayLike, y: ArrayLike, formula: str, config_json: str, warm_start_model: Sequence[int] | None = ...) -> bytes: ...
 
 def fit_event_history(declared_marks: Sequence[tuple[str, str]] | None, covariate_names: Sequence[str], covariate_columns: Sequence[object], subject_ids: Sequence[str], entry: Sequence[float], exit: Sequence[float], event_subject: Sequence[int], event_time: Sequence[float], event_marks: Sequence[str], segment_subject: Sequence[int], segment_start: Sequence[float], segment_row: Sequence[int], formulas: Sequence[str], reference_rows: Sequence[int], reference_stratum: Sequence[int]) -> _EventHistoryModel: ...
 
@@ -441,8 +428,6 @@ def posterior_predict_multinomial_pyfunc(model_bytes: Sequence[int], rows: _Enco
 
 def posterior_predict_table(model: _FittedModel, rows: _EncodedTable, samples: NDArray[np.float64]) -> dict[Any, Any]: ...
 
-def predict_array(model: _FittedModel, x: ArrayLike, interval: float | None, covariance_mode: str | None, observation_interval: bool) -> NDArray[np.float64]: ...
-
 def predict_multinomial_formula_pyfunc(model_bytes: Sequence[int], rows: _EncodedTable) -> NDArray[np.float64]: ...
 
 def predict_multinomial_intervals_pyfunc(model_bytes: Sequence[int], rows: _EncodedTable, level: float = ...) -> dict[Any, Any]: ...
@@ -460,8 +445,6 @@ def residuals_table(model: _FittedModel, rows: _EncodedTable, kind: str) -> NDAr
 def response_column_name(formula: str) -> str | None: ...
 
 def sample_table(model: _FittedModel, rows: _EncodedTable, samples: int | None, seed: int | None) -> dict[Any, Any]: ...
-
-def saved_model_class_traits(model: _FittedModel) -> dict[Any, Any]: ...
 
 def saved_model_kind(model_bytes: Sequence[int]) -> str: ...
 

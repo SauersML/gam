@@ -6,7 +6,7 @@ use survival_prediction::{
 
 use gam::families::inference::saved_summary::{
     compare_saved_models, prediction_model_class_label, saved_model_report_input,
-    saved_model_summary, saved_models_evidence_ratio, scan_introspection, scan_smooth_label,
+    saved_model_summary, scan_introspection, scan_smooth_label,
 };
 use gam::families::inference::summary_text::render_summary_text;
 
@@ -14,7 +14,7 @@ use summary_render::{summary_html_escape, summary_render_coefficients_html, summ
 
 use survival_surface_io::{survival_chunk_ranges, survival_curve_at, write_survival_csv};
 
-/// How to predict, checked once for the table and the array entry.
+/// How to predict.
 struct PyPredictOptions {
     /// `Some(level)` asks for standard errors and pointwise bounds at that
     /// coverage; `None` asks for point predictions only.
@@ -175,13 +175,54 @@ impl PyFittedModel {
     /// `"transformation-normal"`, or `"standard"`.
     ///
     /// The persisted `model_kind` field is the *coarse* [`ModelKind`] enum,
-    /// which collapses distinct model classes onto a single tag, so gamfit's
-    /// introspection sets (`is_marginal_slope`, `is_survival`, …) read this
-    /// label, derived from the fitted family state — the same authority the
-    /// predict payloads and CLI use.
+    /// which collapses distinct model classes onto a single tag; this label is
+    /// derived from the fitted family state.
     #[getter]
     fn predict_class_name(&self) -> String {
         prediction_model_class_label(&self.model)
+    }
+
+    #[getter]
+    fn is_survival(&self) -> bool {
+        matches!(
+            self.model.payload().family_state,
+            FittedFamily::Survival { .. } | FittedFamily::LatentSurvival { .. }
+        )
+    }
+
+    #[getter]
+    fn is_marginal_slope(&self) -> bool {
+        matches!(
+            prediction_model_class_label(&self.model).as_str(),
+            "bernoulli marginal-slope" | "survival marginal-slope"
+        )
+    }
+
+    #[getter]
+    fn is_transformation_normal(&self) -> bool {
+        matches!(self.model.payload().family_state, FittedFamily::TransformationNormal { .. })
+    }
+
+    /// Whether the response is 0 or 1, so that a prediction is scored as a probability.
+    #[getter]
+    fn binary_response(&self) -> bool {
+        match &self.model.payload().family_state {
+            FittedFamily::LatentBinary { .. } => true,
+            FittedFamily::Standard { likelihood, .. }
+            | FittedFamily::LocationScale { likelihood, .. }
+            | FittedFamily::MarginalSlope { likelihood, .. } => {
+                matches!(likelihood.response, ResponseFamily::Binomial)
+            }
+            FittedFamily::Survival { .. }
+            | FittedFamily::TransformationNormal { .. }
+            | FittedFamily::LatentSurvival { .. } => false,
+        }
+    }
+
+    /// The column of a prediction that holds its point on the response scale.
+    #[getter]
+    fn point_column(&self) -> &'static str {
+        self.model.predict_model_class().point_column()
     }
 }
 
@@ -775,44 +816,9 @@ fn fit_table(
     fit_dataset(py, &rows.dataset, formula, config_json, warm_start_model)
 }
 
-#[pyfunction(signature = (x, y, formula, config_json, warm_start_model = None))]
-fn fit_array(
-    py: Python<'_>,
-    x: Numbers,
-    y: Numbers,
-    formula: String,
-    config_json: &str,
-    warm_start_model: Option<Vec<u8>>,
-) -> PyResult<Py<PyBytes>> {
-    let (x, y) = (x.matrix("X")?, y.matrix("Y")?);
-    let dataset = dataset_from_xy_arrays(x.view(), y.view(), &formula)
-        .map_err(DataError::new_err)?;
-    fit_dataset(py, &dataset, formula, config_json, warm_start_model)
-}
-
 #[pyfunction]
 fn compile_model(py: Python<'_>, model_bytes: Vec<u8>) -> PyResult<PyFittedModel> {
     PyFittedModel::compile(py, model_bytes)
-}
-
-/// Akaike evidence ratio of model A over model B on the smoothing-corrected
-/// AIC, `exp(−(AIC_c(A) − AIC_c(B))/2)`, formed by the same Rust comparison as
-/// `compare_models`; `+inf` / `0` once the ratio leaves the `f64` range.
-///
-/// This is the relative likelihood of Burnham & Anderson, NOT a Bayes factor
-/// (no prior is integrated over), and the Python surface names it
-/// `Model.evidence_ratio_vs` accordingly.
-#[pyfunction]
-fn evidence_ratio(
-    py: Python<'_>,
-    model_a: PyRef<'_, PyFittedModel>,
-    model_b: PyRef<'_, PyFittedModel>,
-) -> PyResult<f64> {
-    let model_a = Arc::clone(&model_a.model);
-    let model_b = Arc::clone(&model_b.model);
-    detach_py_result(py, "evidence_ratio", move || {
-        saved_models_evidence_ratio(&model_a, &model_b)
-    })
 }
 
 /// The LAML-estimated `(σ, ν)` of a scaled Student-t fit, read off the compiled
@@ -1133,25 +1139,6 @@ fn predict_table_conformal(
     prediction_payload_into_py(py, payload)
 }
 
-#[pyfunction]
-fn predict_array<'py>(
-    py: Python<'py>,
-    model: PyRef<'_, PyFittedModel>,
-    x: Numbers,
-    interval: Option<f64>,
-    covariance_mode: Option<&str>,
-    observation_interval: bool,
-) -> PyResult<Py<PyArray2<f64>>> {
-    let options = PyPredictOptions::new(interval, covariance_mode, observation_interval, None)
-        .map_err(py_value_error)?;
-    let model = Arc::clone(&model.model);
-    let x = x.matrix("X")?;
-    let out = detach_py_result(py, "predict_array", move || {
-        predict_array_impl(&model, x.view(), &options)
-    })?;
-    Ok(out.into_pyarray(py).unbind())
-}
-
 /// Aalen-Johansen cumulative incidence, `(endpoint, row, time)`, and overall survival.
 #[pyfunction]
 fn competing_risks_cif<'py>(
@@ -1244,43 +1231,8 @@ fn sample_table(
     Ok(out.unbind())
 }
 
-fn dense_affine_design_to_python(
-    py: Python<'_>,
-    affine: DenseAffineDesign,
-) -> PyResult<Py<PyDict>> {
-    let out = PyDict::new(py);
-    out.set_item("offset", affine.offset.into_pyarray(py))?;
-    let matrix = affine.matrix.into_pyarray(py);
-    match affine.eta_gradient {
-        Some(gradient) => out.set_item("eta_gradient", gradient.into_pyarray(py))?,
-        // The fitted predictor is linear in its coefficients here, so the value
-        // operator IS ∂η/∂β. Bind the same array under both names instead of
-        // duplicating an n x p buffer.
-        None => out.set_item("eta_gradient", &matrix)?,
-    }
-    out.set_item("matrix", &matrix)?;
-    out.set_item("coefficients", affine.coefficients.into_pyarray(py))?;
-    out.set_item("coefficient_frame", affine.coefficient_frame)?;
-    out.set_item("coefficient_start", affine.coefficient_start)?;
-    out.set_item("coefficient_stop", affine.coefficient_stop)?;
-    match affine.covariance_conditional {
-        Some(covariance) => out.set_item("covariance_conditional", covariance.into_pyarray(py))?,
-        None => out.set_item("covariance_conditional", py.None())?,
-    }
-    match affine.covariance_smoothing_corrected {
-        Some(covariance) => out.set_item(
-            "covariance_smoothing_corrected",
-            covariance.into_pyarray(py),
-        )?,
-        None => out.set_item("covariance_smoothing_corrected", py.None())?,
-    }
-    match affine.covariance_frequentist {
-        Some(covariance) => out.set_item("covariance_frequentist", covariance.into_pyarray(py))?,
-        None => out.set_item("covariance_frequentist", py.None())?,
-    }
-    Ok(out.unbind())
-}
-
+/// The fitted predictor at the rows as `offset + matrix * coefficients`, with its gradient in the
+/// coefficients and their covariances.
 #[pyfunction]
 fn affine_design_table(
     py: Python<'_>,
@@ -1289,24 +1241,39 @@ fn affine_design_table(
 ) -> PyResult<Py<PyDict>> {
     let model = Arc::clone(&model.model);
     let dataset = rows.for_model(py, &model)?;
-    let affine = detach_py_result(py, "affine_design_table", move || {
-        affine_design_for_dataset(&model, dataset)
+    let (affine, matrix, gradient) = detach_py_result(py, "affine_design_table", move || {
+        let affine = gam_predict::model_frame::affine_design_for_model_frame(&model, &dataset)?;
+        let matrix = affine.matrix.try_to_dense_by_chunks("affine design")?;
+        let gradient = match &affine.eta_gradient {
+            gam_predict::AffineEtaGradient::Design => None,
+            gam_predict::AffineEtaGradient::Distinct(gradient) => {
+                Some(gradient.try_to_dense_by_chunks("affine design gradient")?)
+            }
+        };
+        Ok((affine, matrix, gradient))
     })?;
-    dense_affine_design_to_python(py, affine)
-}
-
-#[pyfunction]
-fn affine_design_array<'py>(
-    py: Python<'py>,
-    model: PyRef<'_, PyFittedModel>,
-    x: Numbers,
-) -> PyResult<Py<PyDict>> {
-    let model = Arc::clone(&model.model);
-    let x = x.matrix("X")?;
-    let affine = detach_py_result(py, "affine_design_array", move || {
-        affine_design_array_impl(&model, x.view())
-    })?;
-    dense_affine_design_to_python(py, affine)
+    let out = PyDict::new(py);
+    let matrix = matrix.into_pyarray(py);
+    match gradient {
+        Some(gradient) => out.set_item("eta_gradient", gradient.into_pyarray(py))?,
+        // A predictor linear in its coefficients has the design as its gradient: one array
+        // under both names.
+        None => out.set_item("eta_gradient", &matrix)?,
+    }
+    out.set_item("matrix", matrix)?;
+    out.set_item("offset", affine.offset.into_pyarray(py))?;
+    out.set_item("coefficients", affine.coefficients.into_pyarray(py))?;
+    out.set_item("coefficient_frame", affine.coefficient_frame.name())?;
+    out.set_item("coefficient_start", affine.coefficient_range.start)?;
+    out.set_item("coefficient_stop", affine.coefficient_range.end)?;
+    for (name, covariance) in [
+        ("covariance_conditional", affine.covariances.conditional),
+        ("covariance_smoothing_corrected", affine.covariances.smoothing_corrected),
+        ("covariance_frequentist", affine.covariances.frequentist),
+    ] {
+        out.set_item(name, covariance.map(|matrix| matrix.into_pyarray(py)))?;
+    }
+    Ok(out.unbind())
 }
 
 const PREFERRED_PREDICTION_COLUMNS: &[&str] = &[

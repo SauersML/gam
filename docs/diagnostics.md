@@ -16,7 +16,7 @@ criterion, which is a different statement from "not recorded". A Gaussian
 fit whose fitted mean reproduces the response to floating-point resolution
 has `sigma_hat = 0`, so its restricted likelihood is unbounded and every
 score derived from it — the comparable REML/LAML headline, `Summary.aic_corrected`,
-`Model.evidence_ratio_vs`, `gamfit.compare_models` — is undefined rather than
+`gamfit.compare_models` — is undefined rather than
 large. `Summary.reml_score_unavailable` then carries the explanation, and
 those ranking surfaces raise it instead of ranking a stand-in value. Compare
 such a model on predictive accuracy, or refit on data whose response is not
@@ -250,10 +250,9 @@ Returns a frozen `Diagnostics` dataclass:
 | `response_name` | `str` | Resolved response column. |
 | `observed` | `list[float]` | Observed values. |
 | `residuals` | `list[float]` | `observed - predicted[point_column]`. |
-| `predicted` | `dict[str, list[float]]` | The predict-table columns (at least the point column; with `interval` also its `_lower` / `_upper` bands). |
+| `predicted` | `dict[str, ndarray]` | The predict-table columns (at least the point column; with `interval` also its `_lower` / `_upper` bands). |
 | `point_column` | `str` | Name of the response-scale point series in `predicted`: `"posterior_mean"` for standard and location-scale fits, `"mean"` for the transformation-normal and Bernoulli marginal-slope classes. |
-| `metrics` | `dict[str, int \| float]` | `n_obs`, `mae`, `rmse`, `bias`; adds `r_squared` when the response variance is positive. |
-| `interval_lower`, `interval_upper` | `list[float] \| None` | Aliases for the `f"{point_column}_lower"` / `f"{point_column}_upper"` columns. |
+| `metrics` | `dict[str, int \| float]` | `n_obs`, `mae`, `rmse`, `bias`; adds `r_squared` when the response variance is positive. For a response of 0 and 1: `n_obs`, `auc`, `pr_auc`, `brier`, `logloss`, `nagelkerke_r2`, `ece`. |
 
 `diagnose` raises `ValueError` when the response column cannot be
 inferred or is missing from `data`. The point column it reads is the one

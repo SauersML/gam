@@ -1283,10 +1283,7 @@ pub enum PredictModelClass {
 impl PredictModelClass {
     /// Whether this class publishes the estimand-explicit prediction schema
     /// (`linear_predictor_plugin`, `mean_plugin`, `posterior_mean`, and the
-    /// `posterior_mean_*` uncertainty columns; #2785). It is the single owner
-    /// of that decision: the Python predict FFI builds its columns from it,
-    /// `predict_array` reads its point column from [`Self::point_column`], and
-    /// the Python shaper's "standard GAM / GLM" branch is exactly this set.
+    /// `posterior_mean_*` uncertainty columns; #2785).
     ///
     /// The three location-scale classes are GLM-mean models with a second
     /// (scale) predictor, so their mean-side estimands are the same objects as

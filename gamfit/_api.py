@@ -656,42 +656,6 @@ def fit(
     )
 
 
-def fit_array(
-    X: Any,
-    Y: Any,
-    formula: str,
-    *,
-    warm_start_from: Model | None = None,
-    **options: Unpack[FitOptions],
-) -> Model:
-    """Fit directly from numeric NumPy-compatible arrays.
-
-    ``X`` is named ``x0``, ``x1``, ... at the formula boundary. A one-column
-    ``Y`` is named from the formula response; multi-column ``Y`` is named
-    ``y0``, ``y1``, ...
-
-    The other keyword arguments are those of :func:`fit`, with the same
-    meaning, except the response-geometry ones, which need named columns.
-
-    Returns
-    -------
-    Model
-        Fitted scalar model whose training table kind is recorded as
-        ``"numpy"`` for positional-array prediction.
-
-    Raises
-    ------
-    ValueError
-        If ``X`` and ``Y`` row counts differ or required arrays are malformed.
-    """
-    payload = fit_request(options, caller="fit_array")
-    # The model keeps the training container's type, so a prediction from a
-    # reloaded model comes back in it (#394).
-    payload["training_table_kind"] = "numpy"
-    warm_start_bytes = _warm_start_model_bytes(warm_start_from)
-    return _opened(rust_module().fit_array(X, Y, formula, json.dumps(payload), warm_start_bytes))
-
-
 def load(path: str | Path) -> LoadedModel:
     """Load a fitted model previously written with its ``save(path)`` method.
 
@@ -726,8 +690,7 @@ def loads(model_bytes: bytes) -> LoadedModel:
     Parameters
     ----------
     model_bytes : bytes
-        Raw serialized model produced by :meth:`Model.save` or
-        :meth:`Model.saves`.
+        What :meth:`Model.save` writes and :meth:`Model.dumps` returns.
 
     Returns
     -------

@@ -5,7 +5,7 @@ unreachable from the ``gamfit`` Python API:
 
 1. Conformal prediction intervals (``Model.predict(interval="conformal", calibration=...)``).
 2. Predict covariance mode + observation intervals (``covariance_mode=`` /
-   ``observation_interval=`` on ``Model.predict`` / ``Model.predict_array``).
+   ``observation_interval=`` on ``Model.predict``).
 3. Wood per-smooth p-values in the model summary
    (``Summary.smooth_terms`` / ``Summary.smooth_terms_frame``).
 
