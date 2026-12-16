@@ -42,6 +42,36 @@ fn a_score_that_follows_the_covariate_leaves_bounded_coefficients() {
     assert!(fit.outer_gradient_norm.is_none_or(|g| g < 1e-2), "{:?}", fit.outer_gradient_norm);
 }
 
+/// A constant offset of the slope is taken back by the intercept of the slope. A slope that is not
+/// 0 where the coefficients are once stopped every fit (#370).
+#[test]
+fn a_constant_offset_of_the_slope_changes_nothing_370() {
+    let mut rng = TestRng::new(370);
+    let [mut x, mut z, mut y] = [(); 3].map(|()| Vec::new());
+    for _ in 0..400 {
+        let (at, score) = (2.0 * rng.unit() - 1.0, rng.normal());
+        let eta = 0.8 * (std::f64::consts::PI * at).sin() - 0.4 + 0.3 * score;
+        x.push(at);
+        z.push(score);
+        y.push(f64::from(rng.unit() < normal_cdf(eta)));
+    }
+    let data = dataset(&[("x", &x), ("z", &z), ("y", &y), ("lift", &[1.7; 400])]);
+    let surfaces = |lift: Option<&str>| {
+        let lifted = FitConfig { noise_offset_column: lift.map(str::to_string), ..settings("1") };
+        let fit = fit("y ~ s(x, bs=ps, k=10, double_penalty=false)", &data, &lifted);
+        let blocks = &fit.fit.blocks;
+        let risk = fit.marginal_design.design.dot(&blocks[0].beta) + fit.baseline_marginal;
+        let slope = fit.slope_design.design.dot(&blocks[1].beta) + fit.baseline_slope;
+        [risk.to_vec(), (slope + lift.map_or(0.0, |_| 1.7)).to_vec()]
+    };
+    let ([risk, slope], lifted) = (surfaces(None), surfaces(Some("lift")));
+    assert!(slope.iter().all(|slope| (0.05..0.6).contains(slope)), "a slope of {}", slope[0]);
+    for (what, one, other) in [("risk", &risk, &lifted[0]), ("slope", &slope, &lifted[1])] {
+        let gap = rmse(one, other);
+        assert!(gap < 1e-3, "the offset moves the {what} by {gap:e}");
+    }
+}
+
 /// A constant is among the curves of a radial basis, which was refused as a copy of the
 /// intercept (#531). With a Duchon basis the search for the smoothing parameters did not end
 /// (#979).

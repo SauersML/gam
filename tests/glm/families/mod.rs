@@ -1,4 +1,4 @@
-mod family_scalars_contract_uniform;
+mod marginal_slope_jacobians;
 mod gaussian_closed_form_reml;
 mod gaussian_sparse_xtwx_cache_correctness;
 mod gaussian_xtwx_cache_correctness;
