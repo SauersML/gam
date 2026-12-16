@@ -3490,6 +3490,39 @@ fn publish_expectile_sandwich_covariance(
     fit.add_coefficient_covariance_correction(&correction)
         .map_err(|error| invariant(error.to_string()))
 }
+
+/// The one smooth of a request an exact fast path may take: a Gaussian identity
+/// fit of a single unconstrained smooth, with no other term, no offset, positive
+/// finite weights, a finite response and none of the link, constraint, prior or
+/// latent-coordinate machinery that only the dense path carries.
+fn lone_gaussian_smooth<'r>(
+    request: &'r StandardFitRequest<'_>,
+) -> Option<&'r gam_terms::smooth::SmoothTermSpec> {
+    let StandardFitRequest { options, spec, .. } = request;
+    let [term] = spec.smooth_terms.as_slice() else {
+        return None;
+    };
+    let eligible = request.family.is_gaussian_identity()
+        && request.wiggle.is_none()
+        && request.latent_coord.is_none()
+        && request.coefficient_groups.is_empty()
+        && request.penalty_block_gamma_priors.is_empty()
+        && options.latent_cloglog.is_none()
+        && options.mixture_link.is_none()
+        && options.sas_link.is_none()
+        && options.linear_constraints.is_none()
+        && !options.firth_bias_reduction
+        && options.nullspace_dims.is_empty()
+        && spec.linear_terms.is_empty()
+        && spec.random_effect_terms.is_empty()
+        && term.shape.is_none()
+        && term.joint_null_rotation.is_none()
+        && request.y.len() == request.data.nrows()
+        && request.y.iter().all(|value| value.is_finite())
+        && request.offset.iter().all(|&value| value == 0.0)
+        && request.weights.iter().all(|&weight| weight.is_finite() && weight > 0.0);
+    eligible.then_some(term)
+}
 /// Detection seam for the exact O(n) cubic-smoothing-spline fast path.
 ///
 /// This is the EARLIEST point in the standard workflow where a materialized
@@ -3544,37 +3577,7 @@ fn publish_expectile_sandwich_covariance(
 /// impose any constraint. The scan honours none of these, so they fall through
 /// to the dense path (#3870).
 pub fn spline_scan_fast_path(request: &StandardFitRequest<'_>) -> Option<SplineScanInputs> {
-    if !request.family.is_gaussian_identity() {
-        return None;
-    }
-    if request.wiggle.is_some()
-        || request.latent_coord.is_some()
-        || !request.coefficient_groups.is_empty()
-        || !request.penalty_block_gamma_priors.is_empty()
-    {
-        return None;
-    }
-    let options = &request.options;
-    if options.latent_cloglog.is_some()
-        || options.mixture_link.is_some()
-        || options.sas_link.is_some()
-        || options.linear_constraints.is_some()
-        || options.firth_bias_reduction
-        || !options.nullspace_dims.is_empty()
-    {
-        return None;
-    }
-    let spec = &request.spec;
-    if !spec.linear_terms.is_empty()
-        || !spec.random_effect_terms.is_empty()
-        || spec.smooth_terms.len() != 1
-    {
-        return None;
-    }
-    let term = &spec.smooth_terms[0];
-    if !term.shape.is_none() || term.joint_null_rotation.is_some() {
-        return None;
-    }
+    let term = lone_gaussian_smooth(request)?;
     let gam_terms::smooth::SmoothBasisSpec::BSpline1D {
         feature_col,
         spec: bspec,
@@ -3637,19 +3640,13 @@ pub fn spline_scan_fast_path(request: &StandardFitRequest<'_>) -> Option<SplineS
     {
         return None;
     }
-    if request.offset.iter().any(|&v| v != 0.0) {
-        return None;
-    }
-    if request.weights.iter().any(|&v| !(v.is_finite() && v > 0.0)) {
-        return None;
-    }
-    if *feature_col >= request.data.ncols() || request.y.len() != request.data.nrows() {
+    if *feature_col >= request.data.ncols() {
         return None;
     }
     let x: Vec<f64> = request.data.column(*feature_col).iter().copied().collect();
     let y: Vec<f64> = request.y.iter().copied().collect();
     let w: Vec<f64> = request.weights.iter().copied().collect();
-    if x.iter().any(|v| !v.is_finite()) || y.iter().any(|v| !v.is_finite()) {
+    if x.iter().any(|v| !v.is_finite()) {
         return None;
     }
     // The diffuse polynomial null space consumes `order` innovations; the scan
@@ -3750,37 +3747,7 @@ pub struct ResidualCascadeSignature {
 pub fn residual_cascade_structural_signature(
     request: &StandardFitRequest<'_>,
 ) -> Option<ResidualCascadeSignature> {
-    if !request.family.is_gaussian_identity() {
-        return None;
-    }
-    if request.wiggle.is_some()
-        || request.latent_coord.is_some()
-        || !request.coefficient_groups.is_empty()
-        || !request.penalty_block_gamma_priors.is_empty()
-    {
-        return None;
-    }
-    let options = &request.options;
-    if options.latent_cloglog.is_some()
-        || options.mixture_link.is_some()
-        || options.sas_link.is_some()
-        || options.linear_constraints.is_some()
-        || options.firth_bias_reduction
-        || !options.nullspace_dims.is_empty()
-    {
-        return None;
-    }
-    let spec = &request.spec;
-    if !spec.linear_terms.is_empty()
-        || !spec.random_effect_terms.is_empty()
-        || spec.smooth_terms.len() != 1
-    {
-        return None;
-    }
-    let term = &spec.smooth_terms[0];
-    if !term.shape.is_none() || term.joint_null_rotation.is_some() {
-        return None;
-    }
+    let term = lone_gaussian_smooth(request)?;
     // Only scattered radial spatial smooths (Duchon / Matérn) over 2–3 axes.
     // The Duchon spectral power `p + s` and the Matérn order set the requested
     // Sobolev smoothness; both clamp into the Wendland native window.
@@ -3825,22 +3792,9 @@ pub fn residual_cascade_structural_signature(
     if !(2..=3).contains(&d) {
         return None;
     }
-    if request.offset.iter().any(|&v| v != 0.0) {
-        return None;
-    }
-    if request.weights.iter().any(|&v| !(v.is_finite() && v > 0.0)) {
-        return None;
-    }
-    if request.y.len() != request.data.nrows()
-        || feature_cols.iter().any(|&c| c >= request.data.ncols())
-    {
-        return None;
-    }
-    if feature_cols
-        .iter()
-        .any(|&c| request.data.column(c).iter().any(|v| !v.is_finite()))
-        || request.y.iter().any(|v| !v.is_finite())
-    {
+    if feature_cols.iter().any(|&c| {
+        c >= request.data.ncols() || request.data.column(c).iter().any(|v| !v.is_finite())
+    }) {
         return None;
     }
     Some(ResidualCascadeSignature {
@@ -4304,79 +4258,6 @@ mod sz_factor_smooth_recovery_tests {
             sz_resid / fs_resid,
         );
     }
-}
-
-/// Formula-level library entry for the O(n log n) residual-cascade fast path
-/// (issue #1032).
-///
-/// Materializes the formula exactly like [`fit_from_formula`], runs the
-/// [`residual_cascade_fast_path`] detection, and — when it fires and the
-/// cascade supplies every required proof — returns the
-/// certified [`ResidualCascadeFit`](gam_solve::residual_cascade::ResidualCascadeFit).
-/// `Ok(None)` means only that the model is not the cascade-eligible shape.
-/// Once the route is selected, a proof/convergence failure is returned rather
-/// than silently changing estimators.
-pub fn fit_residual_cascade_from_formula(
-    formula: &str,
-    data: &Dataset,
-    config: &FitConfig,
-) -> Result<Option<gam_solve::residual_cascade::ResidualCascadeFit>, WorkflowError> {
-    let mat = materialize(formula, data, config)?;
-    let FitRequest::Standard(request) = mat.request else {
-        return Ok(None);
-    };
-    let Some(inputs) = residual_cascade_fast_path(&request) else {
-        return Ok(None);
-    };
-    let coord_refs: Vec<&[f64]> = inputs.coords.iter().map(Vec::as_slice).collect();
-    gam_runtime::parallel::install(|| {
-        gam_solve::residual_cascade::fit_residual_cascade(
-            &coord_refs,
-            &inputs.y,
-            &inputs.w,
-            &inputs.metric,
-            inputs.sobolev_s,
-        )
-    })
-    .map(Some)
-    .map_err(residual_cascade_failure)
-}
-
-/// Formula-level direct entry for the exact O(n) smoothing-spline scan.
-///
-/// Materializes the formula exactly like [`fit_from_formula`], then runs the
-/// [`spline_scan_fast_path`] detection on the resulting standard request.
-/// This public entry point is for library callers that specifically need the
-/// specialized [`gam_solve::spline_scan::SplineScanFit`] rather than the
-/// [`FitResult::SplineScan`] sum-type returned by the canonical workflow. When
-/// detection fires the fit is routed through
-/// [`gam_solve::spline_scan::fit_spline_scan`] — the exact diffuse
-/// REML Kalman/RTS scan — and the full in-memory posterior
-/// ([`gam_solve::spline_scan::SplineScanFit`]: knots, smoothed
-/// states, pointwise variances, lag-one gains, σ², log λ, exact EDF, and an
-/// exact `predict`) is returned. `Ok(None)` means the model is not the
-/// scan-eligible shape; the direct caller then chooses another estimator.
-/// Persistence-bearing workflows do not call this probe: [`fit_from_formula`]
-/// returns [`FitResult::SplineScan`], and the shared
-/// [`crate::inference::model_payload_builders::assemble_spline_scan_payload`]
-/// authority writes the exact scan state for both CLI and FFI consumers.
-pub fn fit_spline_scan_from_formula(
-    formula: &str,
-    data: &Dataset,
-    config: &FitConfig,
-) -> Result<Option<gam_solve::spline_scan::SplineScanFit>, WorkflowError> {
-    let mat = materialize(formula, data, config)?;
-    let FitRequest::Standard(request) = mat.request else {
-        return Ok(None);
-    };
-    let Some(inputs) = spline_scan_fast_path(&request) else {
-        return Ok(None);
-    };
-    gam_runtime::parallel::install(|| {
-        gam_solve::spline_scan::fit_spline_scan(&inputs.x, &inputs.y, &inputs.w, inputs.order)
-    })
-    .map(Some)
-    .map_err(spline_scan_failure)
 }
 
 #[cfg(test)]

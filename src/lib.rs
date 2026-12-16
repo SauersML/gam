@@ -289,7 +289,7 @@ pub use gam_models::fit_orchestration::{
     SurvivalMarginalSlopeFitRequest, SurvivalTransformationFitRequest,
     SurvivalTransformationFitResult, SurvivalTransformationTermSpec,
     TransformationNormalFitRequest, WorkflowError, fit_from_formula, fit_from_formula_with_notes,
-    fit_model, fit_residual_cascade_from_formula, fit_spline_scan_from_formula, is_binary_response,
+    fit_model, is_binary_response,
     materialize, prepare_survival_time_stack, residual_cascade_fast_path,
     residual_cascade_structural_signature, resolve_family,
     resolve_offset_column, resolve_weight_column, response_column_kind, spline_scan_fast_path,

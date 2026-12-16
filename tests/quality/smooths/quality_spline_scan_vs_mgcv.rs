@@ -16,7 +16,7 @@
 use csv::StringRecord;
 use gam::test_support::reference::{Column, QualityPair, pad_to, r_package_available, rmse, run_r};
 use gam::{
-    FitConfig, encode_recordswith_inferred_schema, fit_spline_scan_from_formula, init_parallelism,
+    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
 };
 
 /// Known smooth truth (same family as the scan workflow gates): curvature-rich
@@ -63,9 +63,11 @@ fn spline_scan_matches_or_beats_mgcv_on_truth_recovery() {
     };
 
     // ---- gam: the exact O(n) scan path (#1030 wiring, #1034 item 4) -------
-    let scan = fit_spline_scan_from_formula("y ~ s(x, double_penalty=false)", &data, &cfg)
-        .expect("scan-routed fit")
-        .expect("detection must fire for a single 1-D single-penalty Gaussian smooth");
+    let FitResult::SplineScan(scan) =
+        fit_from_formula("y ~ s(x, double_penalty=false)", &data, &cfg).expect("scan-routed fit")
+    else {
+        panic!("a single 1-D single-penalty Gaussian smooth must be fitted by the scan");
+    };
 
     // Interior evaluation grid (truth-recovery objective metric).
     let grid: Vec<f64> = (0..200).map(|i| 0.02 + 0.96 * i as f64 / 199.0).collect();
