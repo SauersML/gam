@@ -83,6 +83,11 @@ fn a_flat_prior_gives_the_linear_term_3339() {
     let inside = slope("linear(x, min=-1, max=1, double_penalty=false)", &data);
     assert!((inside - free).abs() <= 1e-12, "{inside} is not {free}");
     assert_eq!(slope("bounded(x, min=-1, max=1, prior=uniform)", &data), inside);
+    // The error of a bounded slope once missed the size of the noise, a factor of 2 here (#1514).
+    let [free, inside] =
+        ["linear(x, double_penalty=false)", "bounded(x, min=-1, max=1, prior=uniform)"]
+            .map(|term| fit(term, &data).fit.beta_standard_errors().expect("standard errors")[1]);
+    assert!((inside / free - 1.0).abs() <= 1e-6, "the error is {inside}, not {free}");
 
     // The mode was not on the limit (#3289, #3923), and was reported (#3479).
     let bounded = fit("bounded(x, min=1, max=3, prior=uniform)", &data).fit;

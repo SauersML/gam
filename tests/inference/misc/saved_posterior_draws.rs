@@ -8,6 +8,7 @@ use gam::inference::model::FittedModel;
 use gam::sample::sample_saved_model;
 use gam::smooth::build_term_collection_design;
 use gam::test_support::rng::{Distributions, TestRng};
+use gam_math::special::logistic;
 use ndarray::{Array2, ArrayView2, Axis, s};
 use std::f64::consts::TAU;
 
@@ -75,6 +76,31 @@ fn draws_respect_coefficient_bounds() {
         let mean = slopes.sum() / slopes.len() as f64;
         let ratio = (mean - low) / (reported - low);
         assert!((ratio - 1.0).abs() < 0.25, "{formula}: the draws have the mean {mean}");
+    }
+}
+
+/// The slope is near its upper limit. The draws were once those of a normal law, with a sixth
+/// of them above the limit (#1508), and they spread without regard to the noise (#1514).
+#[test]
+fn draws_of_a_bounded_coefficient_follow_its_posterior() {
+    for family in ["gaussian", "binomial"] {
+        let mut rng = TestRng::new(1508);
+        let x: Vec<f64> = (0..300).map(|_| 2.0 * rng.unit() - 1.0).collect();
+        let y: Vec<f64> = match family {
+            "gaussian" => x.iter().map(|x| 2.0 + 0.9 * x + rng.normal()).collect(),
+            _ => x.iter().map(|x| f64::from(rng.unit() < logistic(0.9 * x))).collect(),
+        };
+        let data = dataset(&[("x", &x), ("y", &y)]);
+        let formula = "y ~ bounded(x, min=0, max=1, prior=uniform)";
+        let model = saved(formula, &data, &config(family));
+        let fit = model.unified().expect("a saved fit");
+        let slope = fit.beta[1];
+        let error = fit.beta_standard_errors().expect("standard errors")[1];
+        let draws = draws(&model, &data, data.values.view()).column(1).to_owned();
+        assert!(draws.iter().all(|&d| 0.0 < d && d < 1.0), "{family}: a draw is outside");
+        let (mean, spread) = (draws.mean().expect("draws"), draws.std(1.0));
+        assert!((mean - slope).abs() < 0.2 * error, "{family}: the mean is {mean}, not {slope}");
+        assert!((spread / error - 1.0).abs() < 0.2, "{family}: a spread of {spread}, not {error}");
     }
 }
 
