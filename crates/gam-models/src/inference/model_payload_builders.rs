@@ -3377,7 +3377,7 @@ mod latent_saved_baseline_tests {
     use super::*;
     use crate::inference::model::FittedModel;
     use crate::survival::lognormal_kernel::{
-        FrailtyScale, FrailtySpec, HazardLoading, LatentSurvivalRow, LatentSurvivalRowJet,
+        FrailtyScale, FrailtySpec, HazardLoading,
     };
     use crate::survival::predict::{
         SurvivalPredictEstimand, SurvivalPredictRequest, predict_latent_window_survival,
@@ -3531,15 +3531,14 @@ mod latent_saved_baseline_tests {
         let q_exit = time_design_exit.dot(&time_beta) + &fitted_offsets.offset_exit;
         let quadrature = gam_solve::quadrature::QuadratureContext::new();
         let in_memory_log_survival = Array1::from_shape_fn(n, |row| {
-            let latent_row = LatentSurvivalRow::right_censored(
-                q_entry[row].exp(),
-                q_exit[row].exp(),
-                unloaded_entry[row],
-                unloaded_exit[row],
-            );
-            LatentSurvivalRowJet::evaluate(&quadrature, &latent_row, eta[row], sigma)
-                .expect("in-memory latent survival row evaluation")
-                .log_lik
+            crate::survival::latent::latent_window_log_survival(
+                &quadrature,
+                (q_entry[row], q_exit[row]),
+                (unloaded_entry[row], unloaded_exit[row]),
+                eta[row],
+                sigma,
+            )
+            .expect("in-memory latent survival row evaluation")
         });
 
         let payload = payload_for_latent_survival(
