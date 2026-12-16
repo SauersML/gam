@@ -57,7 +57,8 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 /// refitted. Bump it whenever the on-wire shape or the meaning of any saved
 /// field changes, so that a reader never decodes a file it would misread.
 /// Since 43 a file states each fact once, and an unknown field is refused.
-pub const MODEL_PAYLOAD_VERSION: u32 = 43;
+/// Since 44 a residual cascade is its basis, its coefficients and the sparse posterior precision.
+pub const MODEL_PAYLOAD_VERSION: u32 = 44;
 
 /// Exact topology required to replay a saved survival location-scale fit.
 /// `None` for every other family; location-scale persistence requires `Some`.
