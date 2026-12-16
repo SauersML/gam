@@ -459,7 +459,7 @@ At the top edge, τγ_max = √ε. The naive g_ρ noise there is about ε κ₀ 
   - `outer_bounds` (8695), `outer_model_domain_bounds_template` (8706) and `outer_search_bounds_template` (8718).
 
   `install_objective_domain` (8732) becomes "install u-chart plus ψ domain". The `project_to_bounds` call sites (2766, 3032) now project onto [0, 1] in u.
-- Tests to delete or rewrite as face and chart tests, all under `crates/gam-solve/src/rho_optimizer/`: `asymptote_rail_certify_tests.rs`, `rail_projection_tests.rs`, `lower_bound_outward_tests.rs`, `inverted_rho_box_tests.rs` (and the module at `run.rs:8686`–`8687`), and `run_plan_certificate_face_tests.rs`. Also remove the box text in `gam-report/src/lib.rs`, `model_types/result_types.rs` and `spatial_curvature_inference.rs`.
+- Tests to delete or rewrite as face and chart tests, all under `crates/gam-solve/src/rho_optimizer/`: `asymptote_rail_certify_tests.rs`, `rail_projection_tests.rs`, `inverted_rho_box_tests.rs` (and the module at `run.rs:8686`–`8687`), and `run_plan_certificate_face_tests.rs`. Also remove the box text in `gam-report/src/lib.rs`, `model_types/result_types.rs` and `spatial_curvature_inference.rs`.
 - The family floor `rho_lower_bound` (`options.rs:447`) is a hand bound on the lower end. Theorem 3 says what that end is.
 
 `LOG_STRENGTH_MIN/MAX` (`crates/gam-problem/src/log_strength.rs:32`) is the representability of exp and can stay as a type invariant. The optimiser no longer sees it.
