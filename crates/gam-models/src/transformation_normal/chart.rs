@@ -442,8 +442,8 @@ mod tests {
 
     #[test]
     fn a_transformation_never_falls_where_only_its_floor_rises() {
-        // Three knots within a millionth of the range. Between them every shape
-        // coordinate is zero, and the floor rises by less than a rounding per step.
+        // Three knots within a millionth of the range, beside two wide intervals. The
+        // floor rises by less than a rounding per step between them.
         let mut knots = vec![-1.0e6; 5];
         knots.extend([-0.3, 0.1, 0.4]);
         knots.resize(13, 1.0e6);
@@ -455,16 +455,28 @@ mod tests {
                 assert!(y < knots[k + 4] || value[[row, k]] == 1.0, "shape {k} at {y}");
             }
         }
-        let mut alpha = Array1::<f64>::zeros(chart.p_resp());
-        (alpha[0], alpha[1], alpha[7]) = (-0.35, 0.7, 1.3);
-        let rows: Vec<CtnRowGeometry> = (0..grid.len())
-            .map(|k| ctn_row_geometry(alpha.view(), value.row(k), slope.row(k), 0.0, chart.floor(grid[k])))
-            .collect();
-        let row = |of: fn(&CtnRowGeometry) -> f64| {
-            Array2::from_shape_fn((1, rows.len()), |(_, k)| of(&rows[k]))
-        };
-        super::super::CtnTransformTable::new(grid, row(|at| at.h), row(|at| at.h_prime))
-            .expect("a feasible transformation has a table");
+        // Every shape alone, and every pair with a gap of zeros between them.
+        for first in 1..chart.p_resp() {
+            for last in first..chart.p_resp() {
+                let mut alpha = Array1::<f64>::zeros(chart.p_resp());
+                (alpha[0], alpha[first], alpha[last]) = (-0.35, 0.7, 1.3);
+                let rows: Vec<CtnRowGeometry> = (0..grid.len())
+                    .map(|k| {
+                        let floor = chart.floor(grid[k]);
+                        ctn_row_geometry(alpha.view(), value.row(k), slope.row(k), 0.0, floor)
+                    })
+                    .collect();
+                let row = |of: fn(&CtnRowGeometry) -> f64| {
+                    Array2::from_shape_fn((1, rows.len()), |(_, k)| of(&rows[k]))
+                };
+                let table = super::super::CtnTransformTable::new(
+                    grid.clone(),
+                    row(|at| at.h),
+                    row(|at| at.h_prime),
+                );
+                assert!(table.is_ok(), "shapes {first} and {last}: {:?}", table.err());
+            }
+        }
     }
 
     #[test]

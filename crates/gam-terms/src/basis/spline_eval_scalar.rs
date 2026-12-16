@@ -830,18 +830,24 @@ pub(crate) fn create_ispline_dense(
             let band = offset_growth * (1.0 + left_offsets[j]);
             out[[row_i, j - 1]] = if value.abs() <= band { 0.0 } else { value };
         }
-        let mut running = 0.0f64;
-        for offset in (1..support).rev() {
+        // The others split the block. The mass below a column is its complement, and
+        // the smaller of the two is the one summed: a column near 1 would otherwise
+        // carry the rounding of a sum of large terms.
+        let mut below = 0.0_f64;
+        for offset in 1..support {
             let j = start + offset;
             if j >= num_bspline_basis {
-                continue;
+                break;
             }
-            running += local[offset];
-            if j > 0 {
-                let value = running - left_offsets[j];
-                let band = offset_growth * (running + left_offsets[j]);
-                out[[row_i, j - 1]] = if value.abs() <= band { 0.0 } else { value };
-            }
+            below += local[offset - 1];
+            let mass = if below < 0.5 {
+                1.0 - below
+            } else {
+                local[offset..].iter().rev().sum()
+            };
+            let value = mass - left_offsets[j];
+            let band = offset_growth * (mass + left_offsets[j]);
+            out[[row_i, j - 1]] = if value.abs() <= band { 0.0 } else { value };
         }
     }
     Ok(out)
