@@ -3316,8 +3316,7 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
         // and once again when the gauge performs its fixed-chart placement.
         //
         // MEASURED, when the freeze still wrote the composition, on the
-        // `kappa_loop_n_scaling` fixture's own spec
-        // (`examples/probe_2760_replay_gauge_double_apply`, 12 centers, n = 600,
+        // `kappa_loop_n_scaling` fixture's own spec (12 centers, n = 600,
         // one Duchon term, `arm=Delete`, `C = [1]`, replay chart
         // `FrozenTransform(12, 11)`) — the orthogonality residual of the
         // singly-charted rebuild against the gauge's own block:

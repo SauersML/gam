@@ -100,7 +100,6 @@ bench/direct_fold3_model_noadapt.json
 bench/baselines/*.json
 bench/single_split_geo_disease_eas_duchon_k4_downsample300x.json
 bench/biobank_scale/
-bench/margslope_plain/runs/
 bench/margslope_smoke/runs/
 bench/gam_bench_*/
 bench/results-shards/
