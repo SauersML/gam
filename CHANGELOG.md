@@ -17,10 +17,16 @@
 
 - **Settings a fit would ignore are refused.** Each of these fitted a different model than asked:
   `shape=`, `linear(min=, max=)`, `nonnegative()`, `nonpositive()` and `bounded()` outside the
-  standard fit (multinomial included) or beside a link wiggle; coefficient groups or precision priors beside `bounded()`
-  or a link wiggle; a family beside a `Surv(...)` response other than `royston-parmar` and
-  `survival`; another family, or `firth`, beside `slope_formula` or `z_column`; survival settings
-  or `timewiggle(...)` beside `family="multinomial"`; and a warm start on a route that reads none.
+  standard fit (multinomial included) or beside a link wiggle; coefficient groups or precision
+  priors beside `bounded()` or a link wiggle; a family beside a `Surv(...)` response other than
+  `royston-parmar` and `survival`; another family, or `firth`, beside `slope_formula` or `z_column`;
+  survival settings or `timewiggle(...)` beside `family="multinomial"`; and a warm start on a route
+  that reads none.
+
+- **A multinomial model predicts new rows by their factor labels.** It read the new table's own
+  level numbers as the training ones, so one row with group "c" was scored as group "a", and so
+  was a label the fit had never seen. Such a label is now refused, except in a `group()` term.
+  Saved multinomial models have to be fitted again.
 
 - **A multinomial formula fit declares its exact outer Hessian at every smoothing dimension**
   (gam#3201). The formula path withheld that Hessian above 24 outer coordinates, so those fits
