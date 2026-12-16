@@ -16,8 +16,8 @@ use rayon::prelude::*;
 /// dumps. Matched case-insensitively because the same tools disagree on case.
 ///
 /// Deliberately NOT here:
-/// * the empty field — it is a hard `EmptyInput` error on every path, and
-///   relaxing that is a separate decision with its own blast radius;
+/// * the empty field — it is refused with its own error, except that an empty
+///   label at prediction is a level the fit never saw;
 /// * `NaN` / `inf` — those *do* parse via `f64::from_str`, so they hit the
 ///   finiteness check and are refused. That is loud and correct.
 ///

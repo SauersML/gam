@@ -3,7 +3,9 @@
 use crate::blocks::{BLOCK_ROWS, ColumnScan, Reads, RowBlock, TableBuilder};
 use crate::error::DataError;
 use crate::load::{projected_headers, resolve_requested_columns};
-use crate::table::{DataSchema, EncodedDataset, UnseenCategoryPolicy, project_encoded_to_schema};
+use crate::table::{
+    ColumnKindTag, DataSchema, EncodedDataset, UnseenCategoryPolicy, project_encoded_to_schema,
+};
 use arrow::array::{Array, ArrayRef, AsArray};
 use arrow::compute::{TakeOptions, cast, take};
 use arrow::datatypes::{DataType, Float64Type};
@@ -276,27 +278,36 @@ impl<'p> ParquetFile<'p> {
             groups.push((index, first_row));
             first_row += usize::try_from(group.num_rows()).map_err(|error| read_error(&error))?;
         }
+        let read = |&(index, mut first_row): &(usize, usize), out: &mut dyn FnMut(T)| {
+            // Each group opens the file again: a cloned handle would share one
+            // read position with the others.
+            let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(
+                open_parquet(self.path)?,
+                self.metadata.clone(),
+            )
+            .with_row_groups(vec![index])
+            .with_projection(projection.clone())
+            .with_batch_size(BLOCK_ROWS)
+            .build()
+            .map_err(|error| read_error(&error))?;
+            for batch in reader {
+                let batch = batch.map_err(|error| read_error(&error))?;
+                out(encode(&batch, first_row)?);
+                first_row += batch.num_rows();
+            }
+            Ok::<_, DataError>(())
+        };
         for wave in groups.chunks(rayon::current_num_threads()) {
+            if let [group] = wave {
+                // It may be the whole file, so no second copy of it is held.
+                read(group, &mut |batch| take(vec![batch]))?;
+                continue;
+            }
             let encoded: Vec<Result<Vec<T>, DataError>> = wave
                 .par_iter()
-                .map(|&(index, mut first_row)| {
-                    // Each task opens the file again: a cloned handle would
-                    // share one read position with the others.
-                    let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(
-                        open_parquet(self.path)?,
-                        self.metadata.clone(),
-                    )
-                    .with_row_groups(vec![index])
-                    .with_projection(projection.clone())
-                    .with_batch_size(BLOCK_ROWS)
-                    .build()
-                    .map_err(|error| read_error(&error))?;
+                .map(|group| {
                     let mut encoded = Vec::new();
-                    for batch in reader {
-                        let batch = batch.map_err(|error| read_error(&error))?;
-                        encoded.push(encode(&batch, first_row)?);
-                        first_row += batch.num_rows();
-                    }
+                    read(group, &mut |batch| encoded.push(batch))?;
                     Ok(encoded)
                 })
                 .collect();
@@ -354,14 +365,21 @@ pub(crate) fn load_parquet(
 }
 
 /// Load the requested columns of a Parquet file against a fitted model's
-/// schema, which already records each column's kind.
+/// schema. A column the schema calls categorical is read as a factor, whatever
+/// its type in the file, as the fit read it.
 pub(crate) fn load_parquet_with_schema(
     path: &Path,
     schema: &DataSchema,
     unseen_policy: &UnseenCategoryPolicy,
     requested_columns: &[String],
 ) -> Result<EncodedDataset, DataError> {
-    let inferred = load_parquet(path, requested_columns, &HashSet::new())?;
+    let factors = schema
+        .columns
+        .iter()
+        .filter(|column| column.kind == ColumnKindTag::Categorical)
+        .map(|column| column.name.as_str())
+        .collect();
+    let inferred = load_parquet(path, requested_columns, &factors)?;
     project_encoded_to_schema(inferred, schema, unseen_policy)
 }
 
