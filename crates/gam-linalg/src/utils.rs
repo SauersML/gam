@@ -1133,6 +1133,20 @@ where
     )
 }
 
+pub fn solve_spd_pcg<F>(
+    apply: F,
+    rhs: &Array1<f64>,
+    preconditioner_diag: &Array1<f64>,
+    rel_tol: f64,
+    max_iter: usize,
+) -> Option<Array1<f64>>
+where
+    F: Fn(&Array1<f64>) -> Array1<f64>,
+{
+    solve_spd_pcg_with_info(apply, rhs, preconditioner_diag, rel_tol, max_iter)
+        .map(|(solution, _)| solution)
+}
+
 /// Write-into variant of `solve_spd_pcg_with_info` that takes an apply closure
 /// of the form `Fn(&Array1<f64>, &mut Array1<f64>)` so the matvec can write into
 /// a caller-owned buffer. This eliminates the per-iteration `Array1::<f64>`
@@ -1960,7 +1974,7 @@ mod ridge_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        boundary_hit_step_fraction, solve_spd_pcg_with_info,
+        boundary_hit_step_fraction, solve_spd_pcg, solve_spd_pcg_with_info,
         solve_spd_pcg_with_info_into, splitmix64, splitmix64_hash,
     };
     use ndarray::{Array1, array};
@@ -2026,7 +2040,7 @@ mod tests {
         let h = array![[4.0, 1.0], [1.0, 3.0]];
         let b = array![1.0, 2.0];
         let m = Array1::from_vec(vec![4.0, 3.0]);
-        let (x, _) = solve_spd_pcg_with_info(|v| h.dot(v), &b, &m, 1e-10, 20).expect("pcg solve");
+        let x = solve_spd_pcg(|v| h.dot(v), &b, &m, 1e-10, 20).expect("pcg solve");
         assert!((x[0] - 0.0909090909).abs() < 1e-8);
         assert!((x[1] - 0.6363636363).abs() < 1e-8);
     }
@@ -2037,6 +2051,7 @@ mod tests {
         let b = array![1.0, 2.0];
         let m = Array1::from_vec(vec![4.0, 3.0]);
         assert!(solve_spd_pcg_with_info(|v| h.dot(v), &b, &m, 1e-10, 0).is_none());
+        assert!(solve_spd_pcg(|v| h.dot(v), &b, &m, 1e-10, 0).is_none());
     }
 
     #[test]

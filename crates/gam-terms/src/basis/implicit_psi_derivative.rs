@@ -652,7 +652,9 @@ impl LatentCoordDesignDerivative {
             .amplification;
             (
                 RadialScalarKind::PureDuchon {
-                    block: pure_poly_coeff,
+                    block_order: pure_duchon_block_order(p_order, power).max(1.0) as usize,
+                    p_order,
+                    s_order,
                     dim: centers.ncols(),
                 },
                 chart_scale,

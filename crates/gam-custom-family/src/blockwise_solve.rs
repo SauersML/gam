@@ -37,6 +37,9 @@ pub(crate) fn aggregate_labeled_hessian(
     hessian: &Array2<f64>,
     layout: &PenaltyLabelLayout,
 ) -> Result<Array2<f64>, CustomFamilyError> {
+    // gam#1587: the evaluator Hessian indexes the per-block physical coords
+    // followed by the appended joint coords. Build the unified physical→outer map
+    // over both ranges (joint always maps to a concrete outer coord).
     let n_joint = layout.joint_specs.len();
     let expected = layout.physical_count() + n_joint;
     if hessian.nrows() != expected || hessian.ncols() != expected {
@@ -52,7 +55,12 @@ pub(crate) fn aggregate_labeled_hessian(
             ),
         });
     }
-    let to_outer = layout.evaluator_to_outer();
+    let to_outer: Vec<Option<usize>> = layout
+        .physical_to_outer
+        .iter()
+        .copied()
+        .chain(layout.joint_to_outer.iter().map(|&o| Some(o)))
+        .collect();
     let mut out = Array2::<f64>::zeros((layout.initial_rho.len(), layout.initial_rho.len()));
     for (i, oi) in to_outer.iter().enumerate() {
         let Some(oi) = *oi else { continue };
@@ -162,10 +170,6 @@ pub(crate) fn pullback_labeled_outer_eval(
         let raw_len = result.gradient.len();
         let raw_head: Vec<f64> = result.gradient.iter().take(6).copied().collect();
         result.gradient = aggregate_labeled_gradient(&result.gradient, layout)?;
-        gam_solve::estimate::outer_eval_capture::fold_certificate_parts(
-            &layout.evaluator_to_outer(),
-            layout.initial_rho.len(),
-        );
         log::trace!(
             "[LABELED-EVAL] mode={eval_mode:?} rho0={:.4} |g_physical|={raw:.6e} len={raw_len} \
              head={raw_head:?} |g_outer|={:.6e}",

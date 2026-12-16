@@ -1708,6 +1708,31 @@ fn evaluate_resolved_standard_family_observations(
     })
 }
 
+/// Canonical scale-resolution boundary for callers whose family has not yet
+/// entered a fit and therefore has no independently fitted scale metadata.
+/// Bounded fits carry a full `GlmLikelihoodSpec` and call the resolved variant
+/// directly; this path derives the family-defined estimated/fixed seed once.
+fn evaluate_standard_familyobservations(
+    family: LikelihoodSpec,
+    latent_cloglog_state: Option<&LatentCLogLogState>,
+    mixture_link_state: Option<&MixtureLinkState>,
+    sas_link_state: Option<&SasLinkState>,
+    y: &Array1<f64>,
+    weights: &Array1<f64>,
+    eta: &Array1<f64>,
+) -> Result<StandardFamilyObservationState, EstimationError> {
+    let likelihood = gam_problem::GlmLikelihoodSpec::canonical(family);
+    evaluate_resolved_standard_family_observations(
+        &likelihood,
+        latent_cloglog_state,
+        mixture_link_state,
+        sas_link_state,
+        y,
+        weights,
+        eta,
+    )
+}
+
 fn exact_standard_working_response(
     state: &StandardFamilyObservationState,
 ) -> Result<Array1<f64>, EstimationError> {
@@ -4682,8 +4707,7 @@ fn try_build_spatial_term_log_kappa_aniso_derivativeinfos(
 
 #[cfg(test)]
 mod glm_eta_observation_fd_tests {
-    //! #1615/#1616: the non-Gaussian GLM arms of
-    //! `evaluate_resolved_standard_family_observations`
+    //! #1615/#1616: the non-Gaussian GLM arms of `evaluate_standard_familyobservations`
     //! (Poisson / Gamma / NegativeBinomial / Tweedie) must have a self-consistent
     //! derivative tower: `score = ∂ℓ/∂η`, `neghessian_eta = −∂(score)/∂η`, and
     //! `neghessian_eta_derivative = ∂(neghessian_eta)/∂η`. Pin each against central
@@ -4700,16 +4724,8 @@ mod glm_eta_observation_fd_tests {
         let yv = Array1::from_vec(vec![y]);
         let wv = Array1::from_vec(vec![weight]);
         let ev = Array1::from_vec(vec![eta]);
-        evaluate_resolved_standard_family_observations(
-            &gam_problem::GlmLikelihoodSpec::canonical(spec.clone()),
-            None,
-            None,
-            None,
-            &yv,
-            &wv,
-            &ev,
-        )
-        .expect("standard family observation state assembles")
+        evaluate_standard_familyobservations(spec.clone(), None, None, None, &yv, &wv, &ev)
+            .expect("standard family observation state assembles")
     }
 
     fn one_obs(spec: &LikelihoodSpec, y: f64, eta: f64) -> StandardFamilyObservationState {
@@ -4833,13 +4849,12 @@ mod glm_eta_observation_fd_tests {
 
     #[test]
     fn invalid_weights_are_refused_in_row_order_and_zero_weight_rows_are_excluded() {
-        let family =
-            gam_problem::GlmLikelihoodSpec::canonical(LikelihoodSpec::gaussian_identity());
+        let family = LikelihoodSpec::gaussian_identity();
         let y = array![1.0, 2.0];
         let eta = array![0.0, 0.0];
         for weights in [array![-1.0, 1.0], array![f64::NAN, 1.0]] {
-            let err = evaluate_resolved_standard_family_observations(
-                &family,
+            let err = evaluate_standard_familyobservations(
+                family.clone(),
                 None,
                 None,
                 None,
@@ -4861,8 +4876,8 @@ mod glm_eta_observation_fd_tests {
         // family state substitutes `z = eta` instead of reading `y` there). This
         // assertion used to demand the opposite of the dormant-row test above
         // for the same call, which no implementation could satisfy.
-        let err = evaluate_resolved_standard_family_observations(
-            &family,
+        let err = evaluate_standard_familyobservations(
+            family.clone(),
             None,
             None,
             None,
@@ -4873,8 +4888,8 @@ mod glm_eta_observation_fd_tests {
         .expect_err("a non-finite response on a weight-bearing row must be refused");
         assert!(err.to_string().contains("row 0"), "{err}");
 
-        let excluded = evaluate_resolved_standard_family_observations(
-            &family,
+        let excluded = evaluate_standard_familyobservations(
+            family,
             None,
             None,
             None,

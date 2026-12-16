@@ -48,6 +48,8 @@ mod nonperiodic_bspline_derivative_no_wrap;
 mod penalty_joint_nullspace_check;
 mod periodic_bspline_wrap_derivative_continuity_bug;
 mod periodic_duchon_seam_continuity;
+mod psi_gram_tensor_adversarial;
+mod psi_gram_tensor_independent_audit;
 mod ridge_2d_smooth_quality;
 mod smooth_rejects_constant_input;
 mod smooth_term_lr_bartlett_calibration;
