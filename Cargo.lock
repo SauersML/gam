@@ -3812,10 +3812,8 @@ name = "gam-pyffi"
 version = "0.1.276"
 dependencies = [
  "arrow",
- "faer",
  "gam",
  "gam-build-identity",
- "gam-math",
  "gam-predict",
  "gam-problem",
  "gam-runtime",
