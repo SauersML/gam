@@ -66,12 +66,12 @@
   },
   {
     "original": "optimization::beta_regression_reml_nonfinite::beta_regression_fits_clean_monotone_separation_prone",
-    "test": "beta_regression_fits_clean_monotone_separation_prone",
+    "test": "a_rising_proportion_is_not_two_separated_classes_499",
     "harness": "suite"
   },
   {
     "original": "optimization::beta_regression_reml_nonfinite::beta_regression_fits_with_positive_slope",
-    "test": "beta_regression_fits_with_positive_slope",
+    "test": "a_rising_proportion_is_not_two_separated_classes_499",
     "harness": "suite"
   },
   {

@@ -1,8 +1,5 @@
 mod affine_anchor_moment_deep_tail_precision;
 mod arrow_schur_bug_hunt;
-pub(crate) mod beta_generative_noise_ignores_estimated_phi;
-mod beta_observation_interval_ignores_estimated_phi;
-pub(crate) mod beta_phi_reported_at_fitted_eta;
 mod bounded_term_identifiability_audit_zero_column;
 mod build_rs_ban_gates_present;
 mod cli_ffi_fit_parity_1196;

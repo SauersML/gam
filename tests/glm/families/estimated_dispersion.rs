@@ -2,7 +2,7 @@
 //! observations and simulated responses follow from it. For each family the dispersion once
 //! stayed at a fixed value.
 
-use crate::common::{config, dataset, fit_standard};
+use crate::common::{config, dataset, eta_at, fit_standard, grid};
 use faer::Side;
 use gam::faer_ndarray::FaerCholesky;
 use gam::generative::{NoiseModel, family_noise_parameter};
@@ -11,12 +11,13 @@ use gam::test_support::rng::{Distributions, TestRng};
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use gam::{FitConfig, StandardFitResult, fit_from_formula};
 use gam_math::probability::regularized_incomplete_gamma_pair;
-use gam_math::special::logistic;
+use gam_math::special::{digamma, logistic, trigamma};
 use gam_predict::{
     InferenceCovarianceMode, IntervalReference, PredictUncertaintyOptions,
     predict_gamwith_uncertainty,
 };
 use ndarray::{Array1, Array2, Axis};
+use statrs::function::beta::beta_reg;
 
 const POWER: f64 = 1.5;
 const ROWS: usize = 4000;
@@ -87,6 +88,19 @@ fn distribution(y: f64, mean: f64, phi: f64) -> f64 {
 /// The probability of at most the first number for a mean and the variance of that mean.
 type Distribution<'a> = &'a dyn Fn(f64, f64, f64) -> f64;
 
+/// The mean of a response with a normal linear predictor, and the variance of that mean. The
+/// trapezoid rule has no error here but rounding.
+fn moments(eta: f64, error: f64, inverse_link: fn(f64) -> f64) -> (f64, f64) {
+    let nodes = (-40..=40).map(|k| 0.2 * f64::from(k));
+    let total: f64 = nodes.clone().map(|z| (-0.5 * z * z).exp()).sum();
+    let average = |f: &dyn Fn(f64) -> f64| {
+        let terms = nodes.clone().map(|z| (-0.5 * z * z).exp() * f(inverse_link(eta + error * z)));
+        terms.sum::<f64>() / total
+    };
+    let mean = average(&|m| m);
+    (mean, average(&|m| (m - mean).powi(2)))
+}
+
 /// The errors of the linear predictor are those of the expected or the observed information,
 /// or between them. The interval for a new observation holds the quantiles of a law in the
 /// family with its mean and its variance, which include the error of the fit.
@@ -98,6 +112,10 @@ fn assert_errors_and_intervals(
     distribution: Option<Distribution<'_>>,
 ) {
     let family = fit.fit.likelihood_family.clone().expect("a family");
+    let inverse_link: fn(f64) -> f64 = match family.response {
+        ResponseFamily::Beta { .. } => logistic,
+        _ => f64::exp,
+    };
     let options = PredictUncertaintyOptions {
         confidence_level: 0.95,
         covariance_mode: InferenceCovarianceMode::Conditional,
@@ -125,9 +143,7 @@ fn assert_errors_and_intervals(
     let lower = prediction.observation_lower.expect("the lower ends");
     let upper = prediction.observation_upper.expect("the upper ends");
     for (i, (eta, error)) in prediction.eta.iter().zip(&prediction.eta_standard_error).enumerate() {
-        let square = error * error;
-        let mean = (eta + 0.5 * square).exp();
-        let variance = mean * mean * square.exp_m1();
+        let (mean, variance) = moments(*eta, *error, inverse_link);
         let [zero, below, up_to] =
             [0.0, lower[i], upper[i]].map(|y| distribution(y, mean, variance));
         let what = format!("{what}, row {i}: [{}, {}]", lower[i], upper[i]);
@@ -199,7 +215,6 @@ fn a_gamma_fit_estimates_its_dispersion_and_uses_it() {
 /// θ was 1 (#802), also in simulated responses (#1124).
 #[test]
 fn a_negative_binomial_fit_estimates_its_dispersion_and_uses_it() {
-    let log = InverseLink::Standard(StandardLink::Log);
     for (theta, range) in [(0.5, 0.4..0.6), (50.0, 8.0..f64::INFINITY)] {
         let mut rng = TestRng::new(802);
         let (x, means) = rows(&mut rng);
@@ -217,17 +232,20 @@ fn a_negative_binomial_fit_estimates_its_dispersion_and_uses_it() {
         assert_errors_and_intervals(&format!("θ = {theta}"), &fit, &at, informations, None);
 
         let start = ResponseFamily::NegativeBinomial { theta: 1.0, theta_fixed: false };
-        let start = LikelihoodSpec::new(start, log.clone());
-        let picked =
-            family_noise_parameter(fit.fit.likelihood_scale, fit.fit.standard_deviation, &start);
-        let picked = picked.expect("a parameter");
-        assert_eq!(picked, Some(estimate));
-        let noise = NoiseModel::from_likelihood(&start, 3, picked).expect("the noise");
-        let NoiseModel::NegativeBinomial { theta: simulated } = noise else {
+        let noise = noise(&fit, start, StandardLink::Log);
+        let NoiseModel::NegativeBinomial { theta } = noise else {
             panic!("other noise");
         };
-        assert_eq!(simulated.to_vec(), [estimate; 3]);
+        assert_eq!(theta.to_vec(), [estimate; 3]);
     }
+}
+
+/// The noise of three simulated responses, for a family with the first value of its parameter.
+fn noise(fit: &StandardFitResult, start: ResponseFamily, link: StandardLink) -> NoiseModel {
+    let start = LikelihoodSpec::new(start, InverseLink::Standard(link));
+    let (scale, deviation) = (fit.fit.likelihood_scale, fit.fit.standard_deviation);
+    let parameter = family_noise_parameter(scale, deviation, &start).expect("a parameter");
+    NoiseModel::from_likelihood(&start, 3, parameter).expect("the noise")
 }
 
 /// A count with the variance `mean + mean² / theta`.
@@ -282,19 +300,125 @@ fn the_power_of_a_tweedie_fit_is_the_given_one() {
     }
 }
 
-/// The search for the precision and the coefficients did not end (#2369).
+/// The precision was that of the mean ½ in each row, about 3, which made the slopes too small
+/// (#769). The interval for a new observation (#770) and simulated responses had the first
+/// value, 1.
 #[test]
-fn a_beta_fit_estimates_its_precision_2369() {
-    let mut rng = TestRng::new(0);
-    let (x, y): (Vec<f64>, Vec<f64>) = (0..800)
-        .map(|_| {
-            let x = 2.0 * rng.unit() - 1.0;
-            let mean = logistic(0.5 + 1.5 * x);
-            (x, rng.beta(8.0 * mean, 8.0 * (1.0 - mean)).clamp(1e-6, 1.0 - 1e-6))
-        })
-        .unzip();
-    let fit = fit_standard("y ~ x", &dataset(&[("x", &x), ("y", &y)]), &config("beta"));
-    let precision = fit.fit.likelihood_scale.fixed_phi().expect("a precision");
-    // The deviation of the estimate is 5 % of it.
-    assert!((precision / 8.0 - 1.0).abs() < 0.2, "{precision} is not 8");
+fn a_beta_fit_estimates_its_precision_and_uses_it() {
+    for precision in [5.0, 30.0] {
+        let mut rng = TestRng::new(769);
+        let x: Vec<f64> = (0..ROWS).map(|_| 2.0 * rng.unit() - 1.0).collect();
+        let y: Vec<f64> = x
+            .iter()
+            .map(|x| {
+                let mean = logistic(0.5 + 1.5 * x);
+                rng.beta(precision * mean, precision * (1.0 - mean))
+            })
+            .collect();
+        let (fit, [train, at]) = line(&x, &y, &config("beta"));
+
+        let estimate = fit.fit.likelihood_scale.fixed_phi().expect("a precision");
+        // The deviation of the estimate is 2 or 3 % of it.
+        assert!((estimate / precision - 1.0).abs() < 0.12, "{estimate} is not {precision}");
+        let y = Array1::from(y);
+        let fitted = train.dot(&fit.fit.beta).mapv(logistic);
+        let slopes = &fitted * &(1.0 - &fitted);
+        let squares = (&y - &fitted).mapv(|r| r * r) / &slopes;
+        let moment = ROWS as f64 / squares.sum() - 1.0;
+        assert!((estimate / moment - 1.0).abs() < 1e-3, "{estimate}, not {moment} at the fit");
+
+        let expected = fitted.mapv(|m| {
+            let curvature = trigamma(m * estimate) + trigamma((1.0 - m) * estimate);
+            (estimate * m * (1.0 - m)).powi(2) * curvature
+        });
+        let scores = fitted.mapv(|m| digamma((1.0 - m) * estimate) - digamma(m * estimate))
+            + y.mapv(|y| (y / (1.0 - y)).ln());
+        let bends = &slopes * &(1.0 - 2.0 * &fitted);
+        let observed = &expected - &(scores * bends * estimate);
+        let informations = [expected, observed].map(|w| information(&train, w));
+        let errors = inverse_form(&informations[0], &at).mapv(f64::sqrt);
+        let points = [-0.9, -0.5, -0.1, 0.0, 0.3, 0.7, 1.0];
+        for ((x, eta), error) in points.iter().zip(at.dot(&fit.fit.beta)).zip(errors) {
+            let gap = (eta - 0.5 - 1.5 * x).abs();
+            assert!(gap < 4.0 * error, "φ = {precision}, x = {x}: {gap} is over 4 × {error}");
+        }
+        assert_errors_and_intervals(
+            &format!("φ = {precision}"),
+            &fit,
+            &at,
+            informations,
+            Some(&|y: f64, mean: f64, variance: f64| {
+                let most = mean * (1.0 - mean);
+                let total = (most + estimate * variance) / (1.0 + estimate);
+                let sum = most / total - 1.0;
+                beta_reg(mean * sum, (1.0 - mean) * sum, y)
+            }),
+        );
+
+        let start = ResponseFamily::Beta { phi: 1.0 };
+        let NoiseModel::Beta { phi } = noise(&fit, start, StandardLink::Logit) else {
+            panic!("other noise");
+        };
+        assert_eq!(phi.to_vec(), [estimate; 3]);
+    }
+}
+
+/// The precision changed with the strength of a smooth, so the search for the strength did not
+/// end (#2369), and the slope beside a smooth was 0.63 instead of 0.8.
+#[test]
+fn a_beta_fit_with_a_smooth_finds_the_mean_and_the_precision_2369() {
+    let cases: [(&str, f64, fn(f64, f64) -> f64); 2] = [
+        ("y ~ s(x)", 8.0, |_, _| 0.0),
+        ("y ~ z + s(x)", 20.0, |x, z| 0.4 + 0.8 * z + 0.6 * x.sin()),
+    ];
+    let mut rng = TestRng::new(2369);
+    let x: Vec<f64> = (0..2000).map(|_| 1.2 * rng.normal()).collect();
+    let z: Vec<f64> = (0..2000).map(|_| 0.7 * rng.normal()).collect();
+    for (formula, precision, truth) in cases {
+        let y: Vec<f64> = x
+            .iter()
+            .zip(&z)
+            .map(|(&x, &z)| {
+                let mean = logistic(truth(x, z));
+                rng.beta(precision * mean, precision * (1.0 - mean))
+            })
+            .collect();
+        let data = dataset(&[("x", &x), ("z", &z), ("y", &y)]);
+        let fit = fit_standard(formula, &data, &config("beta"));
+        let estimate = fit.fit.likelihood_scale.fixed_phi().expect("a precision");
+        // The deviation of the estimate is 3 % of it.
+        assert!((estimate / precision - 1.0).abs() < 0.15, "{formula}: {estimate}");
+        let places = [-1.5, 0.0, 1.5].map(|x| [(x, -1.0), (x, 1.0)]).concat();
+        let (at_x, at_z): (Vec<f64>, Vec<f64>) = places.into_iter().unzip();
+        let eta = eta_at(&fit, 3, &[(0, &at_x), (1, &at_z)]);
+        for ((&x, &z), eta) in at_x.iter().zip(&at_z).zip(eta) {
+            let gap = eta - truth(x, z);
+            assert!(gap.abs() < 0.12, "{formula} at ({x}, {z}): {eta} is off by {gap}");
+        }
+    }
+}
+
+/// All rows over ½ are to the right of all others. Only two classes are separated by that, but
+/// each beta fit was refused for it (#499).
+#[test]
+fn a_rising_proportion_is_not_two_separated_classes_499() {
+    // Rows, last place, line, proportion, and how far the fit may be from the line.
+    let cases: [(usize, f64, [f64; 2], fn(f64) -> f64, f64); 2] = [
+        (240, 2.0, [0.3, 1.6], |x| {
+            let mean = logistic(0.3 + 1.6 * x);
+            mean + 0.18 * (3.0 * x).sin() * mean.min(1.0 - mean)
+        }, 0.5),
+        // Without the wave the precision would be infinite.
+        (200, 1.5, [0.0, 2.4], |x| logistic(2.4 * x + 0.01 * (7.0 * x).sin()), 0.05),
+    ];
+    for (rows, end, line, proportion, limit) in cases {
+        let x: Vec<f64> = grid(rows).iter().map(|u| end * (2.0 * u - 1.0)).collect();
+        let y: Vec<f64> = x.iter().map(|&x| proportion(x)).collect();
+        let fit = fit_standard("y ~ s(x)", &dataset(&[("x", &x), ("y", &y)]), &config("beta"));
+        assert!(fit.fit.reml_score().expect("a criterion").is_finite());
+        for (x, eta) in x.iter().zip(eta_at(&fit, 2, &[(0, &x)])) {
+            let gap = (eta - line[0] - line[1] * x).abs();
+            assert!(gap < limit, "{rows} rows, x = {x}: {eta} is {gap} from the line");
+        }
+    }
 }

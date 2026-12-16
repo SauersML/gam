@@ -149,7 +149,7 @@ def main():
         record = dict(entry, matches=matches)
         if len(matches) != 1:
             return dict(record, status="missing" if not matches else "ambiguous")
-        log = args.output / (entry["test"] + ".log")
+        log = args.output / (entry["original"].replace("::", ".") + ".log")
         bound = bound_for(matches[0], default_bound, bound_overrides)
         start = time.monotonic()
         with log.open("w") as stream:

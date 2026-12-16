@@ -1,4 +1,3 @@
-mod beta_phi_smooth_plus_parametric;
 mod convex_shape_smooth_parks_in_linear_corner_1654;
 mod cyclic_bs_cc_outer_loop_terminates;
 pub(crate) mod double_penalty;
