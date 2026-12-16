@@ -52,11 +52,11 @@ const REFERENCE: [(StandardLink, f64, [f64; 6], [f64; 6]); 32] = [
 ];
 
 /// Whether a side's jet is accurate to rounding whatever that side's probability. Logit's two
-/// sides are both `−log(1+e^{∓η})`, cloglog's complement is `−e^η`, loglog's mean is
-/// `−e^{−η}`, and probit's tail is a continued fraction.
+/// sides are both `−log(1+e^{∓η})`, cloglog's complement is `−e^η` and loglog's mean is
+/// `−e^{−η}`.
 fn side_keeps_relative_accuracy(link: StandardLink, mean_side: bool) -> bool {
     match link {
-        StandardLink::Logit | StandardLink::Probit => true,
+        StandardLink::Logit => true,
         StandardLink::CLogLog => !mean_side,
         StandardLink::LogLog => mean_side,
         _ => false,

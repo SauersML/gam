@@ -1879,15 +1879,22 @@ mod tests {
                 &center,
                 &constraints,
             )
-            .expect("correction")
-            .expect("finite lower truncation");
-            let posterior_variance =
-                1.0 - correction.removed_variance_diagonal()[0];
+            .expect("correction");
+            let mass_below_bound = normal_cdf(-center_value);
+            // A wall five deviations away holds 3e-7 of the law and is left out.
+            let tolerance = match &correction {
+                Some(_) => 2e-8,
+                None => mass_below_bound,
+            };
+            assert_eq!(correction.is_none(), center_value == 5.0, "centre {center_value}");
+            assert!(tolerance <= negligible_probability(), "centre {center_value}");
+            let posterior_variance = 1.0
+                - correction.as_ref().map_or(0.0, |cut| cut.removed_variance_diagonal()[0]);
             let geometry = ConstrainedPosteriorGeometry {
                 constraints: constraints.clone(),
                 mode: array![center_value.max(0.0)],
                 unconstrained_center: Some(center),
-                correction: Some(correction),
+                correction,
                 moment_status: ConstrainedPosteriorMomentStatus::Available,
                 mode_log_likelihood: None,
                 coefficient_unit: 1.0,
@@ -1900,14 +1907,13 @@ mod tests {
             )
             .expect("equal-tailed interval");
 
-            let mass_below_bound = normal_cdf(-center_value);
             let retained_mass = 1.0 - mass_below_bound;
             let truncated_cdf = |value: f64| {
                 (normal_cdf(value - center_value) - mass_below_bound) / retained_mass
             };
             assert!(
-                (truncated_cdf(lower) - alpha).abs() < 2e-8
-                    && (truncated_cdf(upper) - (1.0 - alpha)).abs() < 2e-8,
+                (truncated_cdf(lower) - alpha).abs() < tolerance
+                    && (truncated_cdf(upper) - (1.0 - alpha)).abs() < tolerance,
                 "centre {center_value}: endpoints [{lower}, {upper}] do not enclose exact \
                  posterior mass 0.95"
             );
