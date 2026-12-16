@@ -4999,7 +4999,6 @@ fn a_certified_rank_is_the_admitted_candidate_2627() {
         )
         .expect("baseline formula"),
     ];
-    let marks = cohort.marks();
     let setting = (spec.gauss_hermite_order, 0);
     // The loading prior's variance is the simulated loadings' mean square.
     let mean_square = loadings.iter().map(|a| a * a).sum::<f64>() / loadings.len() as f64;
