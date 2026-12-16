@@ -864,51 +864,33 @@ fn flex_hessian_matvec_matches_dense_hessian() {
 }
 
 #[test]
-fn row_primary_third_trace_many_matches_single_direction_contracts() {
+fn row_primary_third_many_matches_single_direction_contracts() {
     let (family, states, cache, direction_a) = flex_hessian_matvec_fixture(24)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "flex trace fixture", e));
+        .unwrap_or_else(|e| panic!("{} failed: {:?}", "flex third fixture", e));
     let direction_b = Array1::from_iter((0..cache.slices.total).map(|j| {
         let x = j as f64 + 0.5;
         0.02 * (0.7 * x).sin() - 0.015 * (0.31 * x).cos()
     }));
-    let r = cache.primary.total;
-    let gram = (0..r * r)
-        .map(|idx| {
-            let x = idx as f64 + 1.0;
-            0.03 * x.sin() + 0.01 * (0.17 * x).cos()
-        })
-        .collect::<Vec<_>>();
     for row in 0..6 {
         let row_ctx = BernoulliMarginalSlopeFamily::row_ctx(&cache, row);
-        let row_dirs = vec![
+        let row_dirs = [&direction_a, &direction_b].map(|direction| {
             family
-                .row_primary_direction_from_flat(row, &cache.slices, &cache.primary, &direction_a)
-                .unwrap_or_else(|e| panic!("{} failed: {:?}", "row direction a", e)),
-            family
-                .row_primary_direction_from_flat(row, &cache.slices, &cache.primary, &direction_b)
-                .expect("row direction b"),
-        ];
+                .row_primary_direction_from_flat(row, &cache.slices, &cache.primary, direction)
+                .expect("row direction")
+        });
         let many = family
-            .row_primary_third_trace_many_with_moments(
-                row, &states, &cache, row_ctx, &row_dirs, &gram,
+            .row_primary_third_contracted_many_with_moments(
+                row, &states, &cache, row_ctx, &row_dirs,
             )
-            .expect("many-direction row trace");
-        for (dir_idx, row_dir) in row_dirs.iter().enumerate() {
-            let third = family
+            .expect("many-direction third contraction");
+        for (contracted, row_dir) in many.iter().zip(&row_dirs) {
+            let single = family
                 .row_primary_third_contracted(row, &states, &cache, row_ctx, row_dir)
-                .unwrap_or_else(|e| {
-                    panic!("{} failed: {:?}", "single-direction third contraction", e)
-                });
-            let single = BernoulliMarginalSlopeFamily::row_primary_trace_contract(&third, &gram);
-            let denom = single.abs().max(many[dir_idx].abs()).max(1.0);
-            let rel = (single - many[dir_idx]).abs() / denom;
-            assert!(
-                rel <= 1.0e-12,
-                "row {row} dir {dir_idx}: many={:.17e} single={:.17e} rel={:.3e}",
-                many[dir_idx],
-                single,
-                rel
-            );
+                .expect("single-direction third contraction");
+            for (&many, &single) in contracted.iter().zip(&single) {
+                let rel = (single - many).abs() / single.abs().max(many.abs()).max(1.0);
+                assert!(rel <= 1.0e-12, "row {row}: many={many:.17e} single={single:.17e}");
+            }
         }
     }
 }

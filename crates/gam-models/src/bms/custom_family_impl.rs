@@ -490,8 +490,9 @@ impl BernoulliMarginalSlopeFamily {
                                 ));
                             }
                             for (primary_idx, contracted) in fourth.iter().enumerate() {
-                                primary_pullback[primary_idx] += d_scalar
-                                    * Self::row_primary_trace_contract(contracted, &gram_b);
+                                let traced: f64 =
+                                    contracted.iter().zip(&gram_b).map(|(t, g)| t * g).sum();
+                                primary_pullback[primary_idx] += d_scalar * traced;
                             }
                         }
                         self.pullback_primary_vector_add_into(
