@@ -194,6 +194,36 @@ impl InferenceHessianFactor {
     }
 }
 
+/// Every block's penalty trace `λ_k·tr(H⁻¹S̃_k)`, for `roots` with `S̃_k = R_k·R_kᵀ`, and
+/// the rounding band of the solve that formed it (#2901). `solve(R)` is `H⁻¹R`, the
+/// right-hand side it was certified against and its residual.
+fn penalty_block_traces(
+    roots: impl Iterator<Item = Array2<f64>>,
+    lambdas: &Array1<f64>,
+    hessian_max_abs: f64,
+    inverse_one_norm: f64,
+    solve: impl Fn(&Array2<f64>) -> Result<(Array2<f64>, Array2<f64>, Array2<f64>), EstimationError>,
+) -> Result<(Vec<f64>, Vec<f64>), EstimationError> {
+    let mut traces = Vec::with_capacity(lambdas.len());
+    let mut bands = Vec::with_capacity(lambdas.len());
+    for (root, &lambda) in roots.zip(lambdas) {
+        let (solution, solved_rhs, residual) = solve(&root)?;
+        traces.push(lambda * (&solution * &root).sum());
+        bands.push(
+            gam_linalg::roundoff::solved_penalty_trace_band(
+                lambda,
+                solved_rhs.view(),
+                solution.view(),
+                residual.view(),
+                hessian_max_abs,
+                inverse_one_norm,
+            )
+            .map_err(EstimationError::InvalidInput)?,
+        );
+    }
+    Ok((traces, bands))
+}
+
 /// The original-basis penalized Hessian's factor for the dense inference
 /// bundle: a certified strict Cholesky, or, when the transformed factor was
 /// identified, the same identified inverse rotated through `Qs`.
@@ -2983,7 +3013,6 @@ where
     let mut smoothing_correction_method_first_order = None;
     let mut smoothing_correction_absence = None;
     let mut rho_covariance = None;
-    let mut penalized_hessian = Array2::<f64>::zeros((0, 0));
     let mut beta_covariance = None;
     let mut factorized_standard_errors = None;
     // #3283: the factorized branch's smoothing correction, as its square-root
@@ -3032,6 +3061,14 @@ where
         };
 
     let needs_constrained_posterior = fit_linear_constraints.is_some();
+    let penalized_hessian = if opts.compute_inference || needs_constrained_posterior {
+        map_hessian_to_original_basis(&pirls_res)?
+    } else {
+        Array2::<f64>::zeros((0, 0))
+    };
+    // One factor of the original-basis Hessian serves the block traces, `H⁻¹`, the
+    // influence matrix and the frequentist covariance, where the dense bundle fits.
+    let mut original_factor: Option<OriginalBasisHessianFactor<'_>> = None;
     if opts.compute_inference || needs_constrained_posterior {
         // EDF by block using stabilized H and penalty roots in transformed basis.
         let h = &pirls_res.stabilizedhessian_transformed;
@@ -3082,9 +3119,6 @@ where
                  subspace failed: {error}"
                 ))
             })?;
-        let mut traces = vec![0.0f64; k];
-        let mut trace_bands = vec![0.0f64; k];
-        let inverse_one_norm = factor.inverse_one_norm_estimate(p_dim)?;
         // #2901: `tr_k ≤ rank_k` needs `H ⪰ λ_k S̃_k`. Nonnegative working weights and
         // no Firth term give `XᵀWX ⪰ 0`, which certifies every block without a
         // factorization. An observed-information weight can be negative (non-canonical
@@ -3098,39 +3132,7 @@ where
                 .all(|weight| weight.is_finite() && *weight >= 0.0);
         let mut rank_bounds: Vec<crate::estimate::EdfRankBound> = Vec::with_capacity(k);
         for (kk, cp) in applied_penalties.iter().enumerate() {
-            // Build the p × rank RHS with nonzeros only in [start..end] rows.
             let r = &cp.col_range;
-            let rank = cp.rank();
-            let mut rhs = Array2::<f64>::zeros((p_dim, rank));
-            for col in 0..rank {
-                for row in 0..cp.block_dim() {
-                    rhs[[r.start + row, col]] = cp.root[[col, row]];
-                }
-            }
-            let sol = factor.certified_solve(h, &rhs, "penalty-block EDF trace")?;
-            // Frobenius inner product: only the block rows of rhs are nonzero.
-            let mut frob = 0.0f64;
-            for col in 0..rank {
-                for row in 0..cp.block_dim() {
-                    frob += sol[[r.start + row, col]] * rhs[[r.start + row, col]];
-                }
-            }
-            // The per-block penalty trace `tr_kk = λ_kk·tr(H⁻¹ S_kk)` is admitted within
-            // the rounding band of this solve (#2901). A non-finite one (a `+∞`
-            // overflow of a ceiling-λ block, gam#1379) refuses by name; outside
-            // `[−band, rank + band]` it refuses only on a block whose rank bound is
-            // certified, and an uncertified block publishes it unclamped.
-            let solved_rhs = factor.solved_rhs(&rhs);
-            let residual = h.dot_matrix(&sol) - &solved_rhs;
-            trace_bands[kk] = gam_linalg::roundoff::solved_penalty_trace_band(
-                lambdas[kk],
-                solved_rhs.view(),
-                sol.view(),
-                residual.view(),
-                h.max_abs_entry(),
-                inverse_one_norm,
-            )
-            .map_err(EstimationError::InvalidInput)?;
             rank_bounds.push(if structural_rank_bound {
                 crate::estimate::EdfRankBound::Certified(
                     crate::estimate::EdfRankCertificate::Structural,
@@ -3157,10 +3159,68 @@ where
                     }
                 }
             });
-            traces[kk] = lambdas[kk] * frob;
         }
+        // Each block's penalty root as columns, `S̃_k = R_k·R_kᵀ`, in the transformed
+        // basis.
+        let roots = applied_penalties.iter().map(|cp| {
+            let mut root = Array2::<f64>::zeros((p_dim, cp.rank()));
+            root.slice_mut(s![cp.col_range.clone(), ..])
+                .assign(&cp.root.t());
+            root
+        });
+        // `edf_total = p − Σ tr_k` must equal the trace of the influence matrix
+        // `F = H⁻¹XᵀWX` that the per-term EDF reads, so where `F` is formed the traces
+        // come from its own factor.
+        let (traces, trace_bands) = if dense_covariance_reservation.is_some() {
+            let qs = &pirls_res.reparam_result.qs;
+            let uncertified = |error: gam_linalg::utils::CertifiedSymmetricSolveError| {
+                EstimationError::RemlOptimizationFailed(format!(
+                    "posterior covariance requires an exact SPD Hessian factorization: {error}"
+                ))
+            };
+            let original = original_factor.insert(
+                OriginalBasisHessianFactor::new(
+                    &penalized_hessian,
+                    Some(&factor),
+                    qs,
+                    "posterior covariance",
+                )
+                .map_err(uncertified)?,
+            );
+            penalty_block_traces(
+                roots.map(|root| qs.dot(&root)),
+                &lambdas,
+                penalized_hessian
+                    .iter()
+                    .fold(0.0_f64, |acc, value| acc.max(value.abs())),
+                original
+                    .inverse_one_norm_estimate(penalized_hessian.nrows())
+                    .map_err(uncertified)?,
+                |root| {
+                    let solution = original.solve_matrix(root).map_err(uncertified)?;
+                    let solved_rhs = original.solved_rhs(root);
+                    let residual = penalized_hessian.dot(&solution) - &solved_rhs;
+                    Ok((solution, solved_rhs, residual))
+                },
+            )?
+        } else {
+            penalty_block_traces(
+                roots,
+                &lambdas,
+                h.max_abs_entry(),
+                factor.inverse_one_norm_estimate(p_dim)?,
+                |root| {
+                    let solution = factor.certified_solve(h, root, "penalty-block EDF trace")?;
+                    let solved_rhs = factor.solved_rhs(root);
+                    let residual = h.dot_matrix(&solution) - &solved_rhs;
+                    Ok((solution, solved_rhs, residual))
+                },
+            )?
+        };
         let block_ranks: Vec<usize> = applied_penalties.iter().map(|cp| cp.rank()).collect();
         let (edf_coefficients, edf_penalty_nullity) = factor.edf_dimensions(p_dim, mp);
+        // A rotation by `Qs` leaves the spectrum of `H − λ_k S̃_k`, so the rank bounds
+        // hold in either basis.
         let bundle = penalized_edf_bundle_within_bands(
             &traces,
             &trace_bands,
@@ -3170,139 +3230,9 @@ where
             edf_penalty_nullity,
         )?;
         edf_total = bundle.edf_total;
-        penalty_block_trace.clone_from(&bundle.penalty_block_trace);
-        edf_by_block.clone_from(&bundle.edf_by_block);
-        edf_rank_bound.clone_from(&bundle.rank_bound);
-        traces.clone_from(&bundle.penalty_block_trace);
-
-        // Reconcile the EDF accounting with the influence matrix F = H⁻¹X'WX.
-        //
-        // The authoritative model definition of EDF is the influence-matrix
-        // trace; the per-term EDF (`FitResult::per_term_edf`) reads `tr(F)` over
-        // each block. Recompute the per-block penalty traces from the SAME exact
-        // inverse `F` uses, so
-        // `edf_total = p − Σ tr_kk = tr(F)`, `Σ edf_by_block = edf_total`, and the
-        // total can never fall below a single term's own EDF. Done before the
-        // dispersion `σ̂² = RSS/(n − edf_total)` is formed so it, too, uses the
-        // honest effective d.f. (the trace-channel collapse otherwise biased
-        // σ̂² high → inflated SEs on the same seeds).
-        //
-        // Per-block traces `tr_kk = λ_kk·tr(H⁻¹ S_kk)` are basis-invariant; map
-        // each canonical block's penalty root into the original coefficient basis
-        // (`root_orig = Qs · root_t`) and contract against the original-basis
-        // inverse. Gated by the SAME resource-policy check as the dense
-        // covariance bundle below, so this reconciliation and the influence
-        // matrix `F` are formed in exactly the same regime, from the same
-        // `map_hessian_to_original_basis(&pirls_res)` matrix, through the same
-        // strict-Cholesky solve route; beyond the policy budget both switch off
-        // together and the trace-channel value stands.
-        {
-            let p_orig = pirls_res.reparam_result.qs.nrows();
-            if dense_covariance_reservation.is_some() {
-                let h_orig = map_hessian_to_original_basis(&pirls_res)?;
-                // Solve against the strict Cholesky rather than contracting
-                // against a materialized `H⁻¹`. Both carry the same *backward*
-                // error certificate, but a product `H⁻¹·R` inherits a FORWARD
-                // error of order `cond(H)` times it, while `H·sol = R` does not
-                // (#2668 measured `cond(H) = 2.099e8` on an ordinary
-                // `y ~ s(x)` fit, which amplified the sibling influence matrix
-                // by 3.9%). Both consumers of `H⁻¹` — these block traces and
-                // the influence matrix below — now take the solve route, so
-                // neither is amplified and the two stay consistent. That
-                // consistency is what `influence_trace_matches_conditional_edf`
-                // pins: `edf_total` comes from THESE traces while `tr(F)` comes
-                // from the influence matrix, so moving only one would make them
-                // disagree. Failure is not a request to silently change rank or
-                // add a diagonal perturbation.
-                let h_factor = OriginalBasisHessianFactor::new(
-                    &h_orig,
-                    Some(&factor),
-                    &pirls_res.reparam_result.qs,
-                    "edf reconciliation",
-                )
-                .map_err(|error| {
-                    EstimationError::RemlOptimizationFailed(format!(
-                        "EDF reconciliation requires an exact SPD Hessian factorization: {error}"
-                    ))
-                })?;
-                {
-                    let qs = &pirls_res.reparam_result.qs;
-                    let p_t = qs.ncols();
-                    let mut traces_f = vec![0.0f64; k];
-                    let mut trace_bands_f = vec![0.0f64; k];
-                    let inverse_one_norm_f =
-                        h_factor
-                            .inverse_one_norm_estimate(p_orig)
-                            .map_err(|error| {
-                                EstimationError::RemlOptimizationFailed(format!(
-                                    "EDF reconciliation trace band solve did not certify: {error}"
-                                ))
-                            })?;
-                    for (kk, cp) in applied_penalties.iter().enumerate() {
-                        if kk >= lambdas.len() {
-                            continue;
-                        }
-                        let r = &cp.col_range;
-                        let rank = cp.rank();
-                        let mut root_t = Array2::<f64>::zeros((p_t, rank));
-                        for col in 0..rank {
-                            for row in 0..cp.block_dim() {
-                                root_t[[r.start + row, col]] = cp.root[[col, row]];
-                            }
-                        }
-                        // S_kk = Rᵀ R; λ_kk·tr(H⁻¹ S_kk) = λ_kk·Σ_col (R_col)ᵀ H⁻¹ R_col.
-                        let root_orig = qs.dot(&root_t); // p_orig × rank
-                        let sol = h_factor.solve_matrix(&root_orig).map_err(|error| {
-                            EstimationError::RemlOptimizationFailed(format!(
-                                "EDF reconciliation block solve did not certify: {error}"
-                            ))
-                        })?; // H⁻¹ R
-                        let mut frob = 0.0f64;
-                        for col in 0..rank {
-                            for row in 0..p_orig {
-                                frob += sol[[row, col]] * root_orig[[row, col]];
-                            }
-                        }
-                        // Admitted by the shared accounting within this solve's own
-                        // rounding band, exactly as the trace-channel path above
-                        // (#2470, #2901).
-                        let solved_rhs = h_factor.solved_rhs(&root_orig);
-                        let residual = h_orig.dot(&sol) - &solved_rhs;
-                        let h_orig_max_abs = h_orig
-                            .iter()
-                            .fold(0.0_f64, |acc, value| acc.max(value.abs()));
-                        trace_bands_f[kk] = gam_linalg::roundoff::solved_penalty_trace_band(
-                            lambdas[kk],
-                            solved_rhs.view(),
-                            sol.view(),
-                            residual.view(),
-                            h_orig_max_abs,
-                            inverse_one_norm_f,
-                        )
-                        .map_err(EstimationError::InvalidInput)?;
-                        traces_f[kk] = lambdas[kk] * frob;
-                    }
-                    let block_ranks_f: Vec<usize> =
-                        applied_penalties.iter().map(|cp| cp.rank()).collect();
-                    let (edf_coefficients_f, edf_penalty_nullity_f) =
-                        factor.edf_dimensions(p_orig, mp);
-                    // The rank bounds of the trace channel carry over: rotating by
-                    // `Qs` leaves the spectrum of `H − λ_k S̃_k` unchanged.
-                    let bundle_f = penalized_edf_bundle_within_bands(
-                        &traces_f,
-                        &trace_bands_f,
-                        &rank_bounds,
-                        &block_ranks_f,
-                        edf_coefficients_f,
-                        edf_penalty_nullity_f,
-                    )?;
-                    edf_total = bundle_f.edf_total;
-                    penalty_block_trace.clone_from(&bundle_f.penalty_block_trace);
-                    edf_by_block.clone_from(&bundle_f.edf_by_block);
-                    edf_rank_bound.clone_from(&bundle_f.rank_bound);
-                }
-            }
-        }
+        penalty_block_trace = bundle.penalty_block_trace;
+        edf_by_block = bundle.edf_by_block;
+        edf_rank_bound = bundle.rank_bound;
 
         // Preserve the factorization for solve-on-demand SE and covariance
         // computation below, after dispersion has been determined.
@@ -3759,9 +3689,6 @@ where
         _ => None,
     };
 
-    if opts.compute_inference || needs_constrained_posterior {
-        penalized_hessian = map_hessian_to_original_basis(&pirls_res)?;
-    }
     if opts.compute_inference {
         let qs = &pirls_res.reparam_result.qs;
 
@@ -3794,24 +3721,7 @@ where
         // `cond(H) = 2.099e8` on an ordinary Gaussian `y ~ s(x)` fit, where
         // that amplification put `H·F` a measured 3.9% away from the `X'WX`
         // it is definitionally equal to.
-        let posterior_factor = if dense_covariance_reservation.is_some() {
-            Some(
-                OriginalBasisHessianFactor::new(
-                    &penalized_hessian,
-                    edf_factor.as_ref(),
-                    qs,
-                    "posterior covariance",
-                )
-                .map_err(|error| {
-                    EstimationError::RemlOptimizationFailed(format!(
-                        "posterior covariance requires an exact SPD Hessian factorization: {error}"
-                    ))
-                })?,
-            )
-        } else {
-            None
-        };
-        let beta_covariance_unscaled: Option<Array2<f64>> = match posterior_factor.as_ref() {
+        let beta_covariance_unscaled: Option<Array2<f64>> = match original_factor.as_ref() {
             Some(factor) => Some(factor.inverse().map_err(|error| {
                 EstimationError::RemlOptimizationFailed(format!(
                     "posterior covariance requires an exact SPD Hessian inverse: {error}"
@@ -3821,7 +3731,7 @@ where
         };
 
         if let (Some(h_inv), Some(posterior_factor)) =
-            (beta_covariance_unscaled.as_ref(), posterior_factor.as_ref())
+            (beta_covariance_unscaled.as_ref(), original_factor.as_ref())
         {
             // Full inverse available: wrap as phi-scaled covariance, compute
             // frequentist quantities, and form the smoothing correction.
@@ -3918,36 +3828,6 @@ where
             // WPS corrected-EDF correction never has to recover it from an
             // inconsistent `H·F` product.
             let mut xwx = &penalized_hessian - &s_mat;
-            // `H·F = H(I − H⁻¹S) = H − S` is the RAW difference, but the gram
-            // stored below is `sym(H − S)`. When `H` and `S` are both symmetric
-            // those coincide and `H·F = X'WX` exactly; when they are not, this
-            // `symmetrize_in_place` silently absorbs the difference and the
-            // identity fails downstream with no way to see which operand caused
-            // it (#2668 measures a 3.9% gap on `y ~ s(x)` and could only rule
-            // out `H`: `max|H − Hᵀ| = 0.000e0` there). Report both asymmetries
-            // at the one place that holds `s_mat`. `debug!` so it costs nothing
-            // without a backend installed, and O(p²) beside the O(p³) work above.
-            if log::log_enabled!(log::Level::Trace) {
-                let asym = |m: &ndarray::Array2<f64>| {
-                    let mut worst = 0.0_f64;
-                    for i in 0..m.nrows() {
-                        for j in 0..m.ncols() {
-                            worst = worst.max((m[[i, j]] - m[[j, i]]).abs());
-                        }
-                    }
-                    worst
-                };
-                let scale = xwx.iter().copied().map(f64::abs).fold(0.0_f64, f64::max);
-                log::trace!(
-                    "[WPS-GRAM #2668] max|H-H^T|={:.3e} max|S-S^T|={:.3e} \
-                     max|H-S|={:.3e} (the stored gram is symmetrize(H-S); a \
-                     non-zero S asymmetry is absorbed here and surfaces as \
-                     H*F != X'WX)",
-                    asym(&penalized_hessian),
-                    asym(&s_mat),
-                    scale
-                );
-            }
             gam_linalg::matrix::symmetrize_in_place(&mut xwx);
 
             // Influence matrix F = H⁻¹·X'WX, obtained by SOLVING `H·F = X'WX`
@@ -4591,6 +4471,7 @@ where
                 ))
             })?;
     }
+    drop(original_factor);
     // The working residual in its Pearson form: at the accepted step the score
     // is `u = W_F(z − η)` with `W_F` the score-side Fisher weight, and the norm
     // is `Σ u²/W_F`, each row of null mean `φ` (not `Σ u²/W_H` in the observed
