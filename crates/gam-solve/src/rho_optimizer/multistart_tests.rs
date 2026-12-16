@@ -862,7 +862,7 @@ fn a_serial_multistart_holds_one_finished_payload_and_charges_it_3238() {
 
 /// Every assignment of `values` to `seeds` runs, one value per run (`None`: the
 /// run did not certify).
-fn every_state<T: Copy>(seeds: usize, values: &[T]) -> Vec<Vec<T>> {
+fn every_state(seeds: usize, values: &[Option<f64>]) -> Vec<Vec<Option<f64>>> {
     let mut states = vec![Vec::new()];
     for _ in 0..seeds {
         states = states
@@ -912,18 +912,13 @@ fn the_published_run_depends_on_no_finishing_order_and_keeps_its_payload() {
         "fixture precondition: 1 and {tie} tie, 0 displaces 1"
     );
     // Not certified, a better optimum, one optimum certified at three values a search
-    // may stop at, a worse one. Then two that are ranked by another value than the one all
-    // searches share: the better optimum in disguise, and a worse one that looked good.
-    let ranked_by_its_own = |value: f64| (value, value);
-    let values = [0.0, 1.0 - tau / 2.0, 1.0, tie, 2.0].map(ranked_by_its_own);
-    let values: Vec<Option<(f64, f64)>> = std::iter::once(None)
-        .chain(values.into_iter().chain([(1.0, 0.0), (0.0, 2.0)]).map(Some))
-        .collect();
+    // may stop at, a worse one.
+    let values = [None, Some(0.0), Some(1.0 - tau / 2.0), Some(1.0), Some(tie), Some(2.0)];
     let (rho, hessian) = (array![0.0], array![[1.0]]);
-    let run = |end: Option<(f64, f64)>| {
-        end.map(|(shared, value)| CertifiedRun {
+    let run = |value: Option<f64>| {
+        value.map(|value| CertifiedRun {
             value,
-            shared,
+            error: 0.0,
             rho: &rho,
             hessian: Some(&hessian),
         })
@@ -938,7 +933,7 @@ fn the_published_run_depends_on_no_finishing_order_and_keeps_its_payload() {
                 let mut ended = outcome.clone();
                 for &seed in order {
                     let floor = KeepBest::of_finished(tau, &state).floor;
-                    if floor.is_some_and(|floor| ended[seed].is_some_and(|(shared, _)| shared >= floor)) {
+                    if floor.is_some_and(|floor| ended[seed].is_some_and(|value| value >= floor)) {
                         ended[seed] = None;
                         released_somewhere += 1;
                     }
@@ -1189,6 +1184,18 @@ fn a_seed_is_released_only_when_its_own_evidence_stays_above_the_quorum_3325() {
     assert!(admitted_after(Some(1.0), Vec::new()));
 }
 
+/// Averages of one optimum differ by their integration errors, and that must not decide which
+/// seed is published.
+#[test]
+fn a_run_displaces_another_only_beyond_the_errors_of_both() {
+    let rho = array![0.0];
+    let run = |value: f64, error: f64| Some(CertifiedRun { value, error, rho: &rho, hessian: None });
+    let winner = |first, second| KeepBest::over(None, [first, second]).winner();
+    assert_eq!(winner(run(1.0, 0.02), run(0.97, 0.02)), Some(0));
+    assert_eq!(winner(run(1.0, 0.02), run(0.95, 0.02)), Some(1));
+    assert_eq!(winner(run(1.0, 0.0), run(0.97, 0.0)), Some(1));
+}
+
 /// #3325: two certified runs are one optimum when their values and both
 /// Hessians' `½|δᵀHδ|` lie within the certificate's tolerance; equal values in
 /// two separate basins are not, nor is a certificate without a Hessian.
@@ -1198,13 +1205,13 @@ fn a_quorum_needs_one_optimum_not_one_value_3325() {
     let (at, curvature) = (array![2.0], array![[1.0]]);
     let optimum = CertifiedRun {
         value: 3.0,
-        shared: 3.0,
+        error: 0.0,
         rho: &at,
         hessian: Some(&curvature),
     };
     let beside = |value: f64, rho: f64, hessian: Option<&Array2<f64>>| {
         let rho = array![rho];
-        same_optimum(&optimum, &CertifiedRun { value, shared: value, rho: &rho, hessian }, tau)
+        same_optimum(&optimum, &CertifiedRun { value, error: 0.0, rho: &rho, hessian }, tau)
     };
     let tolerance = beside(3.0 + 1.0e-4, 2.05, Some(&curvature))
         .expect("a nearby certificate of the same well confirms it");

@@ -482,8 +482,8 @@ struct LineState {
     renewing: bool,
     /// The decrease that was left at the end of the search before.
     left: Option<f64>,
-    /// The value the first search ended at, before there was a line.
-    first_end: Option<f64>,
+    /// The error of the average along `next`.
+    error: f64,
 }
 
 impl SearchedLine {
@@ -501,16 +501,17 @@ impl SearchedLine {
         self.state().renewing = true;
     }
 
-    /// Keeps the line that a renewing evaluation took.
-    pub fn keep(&self, line: SoftLine) {
+    /// Keeps the line that a renewing evaluation took, and the error of its average.
+    pub fn keep(&self, line: SoftLine, error: f64) {
         let mut state = self.state();
         state.next = Some(line);
+        state.error = error;
         state.renewing = false;
     }
 
-    /// The value the first search ended at: `value`, if that is this one.
-    pub fn first_end(&self, value: f64) -> f64 {
-        *self.state().first_end.get_or_insert(value)
+    /// The error of the average along the line that was taken last.
+    pub fn error(&self) -> f64 {
+        self.state().error
     }
 
     /// Whether the end of a search stands where the criterion along the new line has a decrease of
@@ -1080,7 +1081,7 @@ mod tests {
         let ends = |strength: f64, left: f64| {
             line.renew();
             assert!(line.current().1);
-            line.keep(taken(strength));
+            line.keep(taken(strength), 0.1 * strength);
             line.settles(left, 1e-3)
         };
         assert!(!ends(1.0, f64::INFINITY), "a refused search");
@@ -1090,7 +1091,7 @@ mod tests {
         assert!(ends(4.0, 0.06), "more than half of what was left before");
         assert_eq!(line.current(), (Some(taken(3.0)), false), "an end that stands keeps its line");
         assert!(SearchedLine::default().settles(1e-3, 1e-3), "within the tolerance");
-        assert_eq!([line.first_end(2.0), line.first_end(1.0)], [2.0; 2]);
+        assert_eq!(line.error(), 0.4, "of the line taken last");
     }
 
     #[test]

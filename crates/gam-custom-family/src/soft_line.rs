@@ -328,7 +328,7 @@ pub(crate) fn average_evaluation<F: CustomFamily + Clone + Send + Sync + 'static
             let mean = line.map(|line| average(&line)).transpose()?.map(|before| before.coefficients);
             let line = around.softest_line(mean.as_ref().unwrap_or(&around.mode))?;
             let averaged = average(&line)?;
-            search.keep(line);
+            search.keep(line, averaged.error);
             averaged
         }
     };
@@ -538,22 +538,23 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Surroundings<'_, F> {
 /// `evaluate` gives value and gradient of the criterion, which is over `rows` rows, at a point.
 ///
 /// An end that stands is ranked by its average, so that all ends of a multistart are, whether a
-/// search went on or not.
+/// search went on or not. Two ends at one point can still differ by up to ln 2, where one line
+/// meets two solutions and the other only one; that decides the coefficients published, not the
+/// smoothing.
 pub fn next_search(
     line: &gam_problem::SearchedLine,
     found: &mut Result<gam_solve::rho_optimizer::CertifiedOuterResult, EstimationError>,
     rows: usize,
     evaluate: impl FnOnce(&Array1<f64>) -> Result<(f64, Array1<f64>), EstimationError>,
 ) -> Result<Option<Array1<f64>>, EstimationError> {
-    let (end, reached) = match &*found {
-        Ok(certified) => (certified.rho().clone(), certified.final_value()),
+    let end = match &*found {
+        Ok(certified) => certified.rho().clone(),
         Err(
-            EstimationError::RemlDidNotConverge { rho_checkpoint: best, final_value: value, .. }
-            | EstimationError::DominatedCertifiedPlateau { incumbent_rho: best, incumbent_value: value, .. },
-        ) if line.current().0.is_none() => (Array1::from(best.clone()), *value),
+            EstimationError::RemlDidNotConverge { rho_checkpoint: best, .. }
+            | EstimationError::DominatedCertifiedPlateau { incumbent_rho: best, .. },
+        ) if line.current().0.is_none() => Array1::from(best.clone()),
         Err(_) => return Ok(None),
     };
-    let shared = line.first_end(reached);
     line.renew();
     let evaluated = evaluate(&end).and_then(|evaluated| {
         if line.current().1 {
@@ -566,7 +567,7 @@ pub fn next_search(
     let left = match (found, evaluated) {
         (Ok(certified), evaluated) => {
             let (value, gradient) = evaluated?;
-            certified.compare_by(value, shared);
+            certified.compare_by(value, line.error());
             certified.decrease_left(&gradient)
         }
         (Err(_), Ok(_)) => f64::INFINITY,

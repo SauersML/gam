@@ -496,6 +496,8 @@ pub struct OuterProblem {
     /// certified quorum of other seeds confirms the optimum keep-best would
     /// publish and this seed's own evidence cannot beat it (#3325).
     seed_release: Option<multistart::SeedReleaseHandle>,
+    /// See [`Self::with_ends_ranked_apart`].
+    ends_ranked_apart: bool,
 }
 
 impl OuterProblem {
@@ -533,6 +535,7 @@ impl OuterProblem {
             warm_start_source: None,
             resume_only: false,
             seed_release: None,
+            ends_ranked_apart: false,
         }
     }
 
@@ -633,11 +636,12 @@ impl OuterProblem {
         self.initial_rho = Some(rho);
         self
     }
-    /// This search again, from `rho` and on a criterion of its own. The searches beside it cannot
-    /// release it any more: their values are not of that criterion.
-    pub fn again_on_its_own(mut self, rho: Array1<f64>) -> Self {
-        self.seed_release = None;
-        self.with_initial_rho(rho)
+    /// Declares that the end of every search is ranked by another criterion than it searched
+    /// ([`CertifiedOuterResult::compare_by`]). In a multistart no value of a running search then
+    /// shows that it cannot win, so none is released.
+    pub fn with_ends_ranked_apart(mut self, apart: bool) -> Self {
+        self.ends_ranked_apart = apart;
+        self
     }
     /// Bind the exact outer Hessian measured at `theta` to this search; see
     /// [`OuterConfig::initial_curvature`].
@@ -1818,7 +1822,7 @@ impl OuterResult {
 pub struct CertifiedOuterResult {
     result: OuterResult,
     compared_value: f64,
-    shared_value: f64,
+    compared_error: f64,
 }
 
 impl CertifiedOuterResult {
@@ -1864,7 +1868,7 @@ impl CertifiedOuterResult {
         }
         Ok(Self {
             compared_value: result.final_value,
-            shared_value: result.final_value,
+            compared_error: 0.0,
             result,
         })
     }
@@ -1888,16 +1892,15 @@ impl CertifiedOuterResult {
         self.compared_value
     }
 
-    /// The value reached on the criterion that every search of the model starts on.
-    pub fn shared_value(&self) -> f64 {
-        self.shared_value
+    /// The error of [`Self::compared_value`] beyond its rounding.
+    pub fn compared_error(&self) -> f64 {
+        self.compared_error
     }
 
-    /// Ranks this end by `compared`, a better value than the search itself had, where the search
-    /// reached `shared` on the criterion that all of them start on.
-    pub fn compare_by(&mut self, compared: f64, shared: f64) {
-        self.compared_value = compared;
-        self.shared_value = shared;
+    /// Ranks this end by `value`, known to within `error`: a better criterion than the search had.
+    pub fn compare_by(&mut self, value: f64, error: f64) {
+        self.compared_value = value;
+        self.compared_error = error;
     }
 
     pub fn final_grad_norm(&self) -> Option<f64> {

@@ -3194,6 +3194,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
         .with_disable_fixed_point(
             multi_block_beta_dependent || prices_cone_normalizer || options.soft_line.is_some(),
         )
+        .with_ends_ranked_apart(options.soft_line.is_some())
         .with_tolerance(options.outer_tol)
         .with_max_iter(options.outer_max_iter)
         .with_initial_rho(rho0.clone())
@@ -3756,7 +3757,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
                     Ok(None) => return (found, state),
                     Err(refusal) => return (Err(refusal), state),
                 };
-                problem = problem.again_on_its_own(rho);
+                problem = problem.with_initial_rho(rho);
                 warm_cache = state.warm_cache;
             }
         };
