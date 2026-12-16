@@ -3399,7 +3399,8 @@ fn gaussian_location_scale_raw_remap_representations_agree_1561() {
         sigma_floor,
     };
     let mut rescaled = wrap(fit.clone());
-    let mut composed = wrap(fit);
+    let mut composed = wrap(fit.clone());
+    let mut constrained = wrap(fit);
     rescale_gaussian_location_scale_to_raw_with_units(
         &mut rescaled,
         s,
@@ -3548,6 +3549,31 @@ fn gaussian_location_scale_raw_remap_representations_agree_1561() {
             );
         }
     }
+
+    // A constrained posterior is stated on the active coordinates, so the choice between the
+    // two representations must keep its mode the preimage of the saved coefficients.
+    let geometry = constrained.fit.fit.geometry.as_mut().expect("saved geometry");
+    let mode = constrained.fit.fit.beta.clone();
+    let floor = gam_problem::LinearInequalityConstraints::new(Array2::eye(p), &mode - 1.0)
+        .expect("one floor per coefficient");
+    geometry.constrained_posterior = Some(
+        gam_solve::constrained_posterior::ConstrainedPosteriorGeometry::with_moments(
+            floor,
+            mode.clone(),
+            mode,
+            None,
+        ),
+    );
+    rescale_gaussian_location_scale_to_raw(&mut constrained, s, &raw_offsets)
+        .expect("the remap of a constrained fit");
+    let geometry = constrained.fit.fit.geometry.as_ref().expect("remapped geometry");
+    let posterior = geometry.constrained_posterior.as_ref().expect("remapped posterior");
+    assert_eq!(
+        geometry.coefficient_gauge.t_full.dot(&posterior.mode)
+            + &geometry.coefficient_gauge.affine_shift,
+        constrained.fit.fit.beta,
+        "the constrained mode must lift to the saved coefficients"
+    );
 }
 
 #[test]
