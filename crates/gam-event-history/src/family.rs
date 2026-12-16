@@ -19,14 +19,13 @@ use super::marginal::{
     subject_marginal,
 };
 use super::preserve::{ReferenceGrid, ReferenceStrata, stratum_normalisers};
-use super::scalar::{Jet, Tangent, add_real, recip};
+use super::scalar::{Jet, OneSeed, Rows, TwoSeed, add_real, recip};
 use gam_custom_family::fit_custom_family;
 use gam_problem::custom_family::{
     BlockwiseFitOptions, CustomFamily, ExactNewtonJointGradientEvaluation, FamilyEvaluation,
 };
 use gam_problem::{BlockWorkingSet, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix};
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix, SymmetricMatrix};
-use gam_math::jet_scalar::{JetScalar, OneSeed, Order2, TwoSeed};
 use gam_math::nested_dual::JetField;
 use gam_problem::CoefficientCoordinate;
 use gam_solve::model_types::UnifiedFitResult;
@@ -62,40 +61,28 @@ impl Directional for f64 {
     }
 }
 
-fn scalar0(value: f64) -> Order2<0> {
-    <Order2<0> as JetScalar<0>>::constant(value)
-}
-
-impl Directional for OneSeed<0> {
+impl Directional for OneSeed {
     fn seeded(value: f64, u: f64, v: f64) -> Self {
         assert!(v == 0.0, "a one-seed dual carries one direction");
-        OneSeed {
-            base: scalar0(value),
-            eps: scalar0(u),
-        }
+        Rows::seed(value, [u])
     }
     fn eps(&self) -> f64 {
-        self.eps.value()
+        self.rows[0]
     }
     fn eps_del(&self) -> f64 {
         0.0
     }
 }
 
-impl Directional for TwoSeed<0> {
+impl Directional for TwoSeed {
     fn seeded(value: f64, u: f64, v: f64) -> Self {
-        TwoSeed {
-            base: scalar0(value),
-            eps: scalar0(u),
-            del: scalar0(v),
-            eps_del: scalar0(0.0),
-        }
+        Rows::seed(Rows::seed(value, [u]), [v])
     }
     fn eps(&self) -> f64 {
-        self.eps.value()
+        self.base.rows[0]
     }
     fn eps_del(&self) -> f64 {
-        self.eps_del.value()
+        self.rows[0].rows[0]
     }
 }
 
@@ -824,17 +811,15 @@ impl EventHistoryFamily {
         // Independent sweeps, run together so one sweep's serial reference
         // evolution overlaps the others' work.
         let starts: Vec<usize> = (0..values.len()).step_by(W).collect();
-        let results: Vec<Result<Tangent<W>, EventHistoryError>> = starts.par_iter().map(|&start| {
-            let beta: Vec<Tangent<W>> = values.iter().enumerate().map(|(q, value)| {
-                let mut grad = [0.0; W];
-                if q >= start && q < start + W { grad[q - start] = 1.0; }
-                Tangent::seeded(*value, grad)
-            }).collect();
+        let results: Vec<Result<Rows<f64, W>, EventHistoryError>> = starts.par_iter().map(|&start| {
+            let beta: Vec<Rows<f64, W>> = values.iter().enumerate()
+                .map(|(q, value)| Rows::seed(*value, std::array::from_fn(|k| f64::from(q == start + k))))
+                .collect();
             self.path_value(states, &beta)
         }).collect();
         for (&start, result) in starts.iter().zip(results) {
             let result = result?;
-            for (slot, value) in result.grad.iter().enumerate().take((values.len() - start).min(W)) {
+            for (slot, value) in result.rows.iter().enumerate().take((values.len() - start).min(W)) {
                 gradient[start + slot] = *value;
             }
         }
@@ -857,10 +842,10 @@ impl EventHistoryFamily {
                 reason: "invalid event-history derivative direction".to_string(),
             });
         }
-        let beta: Vec<Tangent<1>> = values.iter().enumerate().map(|(q, value)|
-            Tangent::seeded(*value, [direction[q]])).collect();
+        let beta: Vec<OneSeed> = values.iter().zip(direction)
+            .map(|(value, along)| Rows::seed(*value, [*along])).collect();
         let result = self.path_value(states, &beta)?;
-        Ok((result.value, result.grad[0]))
+        Ok((result.base, result.rows[0]))
     }
 
     /// The martingale residuals of every subject at `states`: per node and
@@ -1007,7 +992,7 @@ impl EventHistoryFamily {
     ) -> Result<Array2<f64>, String> {
         self.clear_reference_refusal();
         let total = self.total_width();
-        let (_, _, hessian) = self.evaluate_generic::<OneSeed<0>>(states, Some(u), None)?;
+        let (_, _, hessian) = self.evaluate_generic::<OneSeed>(states, Some(u), None)?;
         let mut out = Array2::<f64>::zeros((total, total));
         for i in 0..total {
             for j in 0..total {
@@ -1027,7 +1012,7 @@ impl EventHistoryFamily {
         self.clear_reference_refusal();
         let total = self.total_width();
         let (_, _, hessian) =
-            self.evaluate_generic::<TwoSeed<0>>(states, Some(u), Some(v))?;
+            self.evaluate_generic::<TwoSeed>(states, Some(u), Some(v))?;
         let mut out = Array2::<f64>::zeros((total, total));
         for i in 0..total {
             for j in 0..total {

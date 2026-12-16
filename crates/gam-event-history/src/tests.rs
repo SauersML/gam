@@ -18,12 +18,12 @@ use super::forecast::{ForecastRequest, FutureSegment, PopulationForecastRequest,
 use super::posterior::PosteriorDraws;
 use super::predictor::EventHistoryPredictor;
 use super::marginal::{Evaluation, SubjectInputs, subject_marginal};
+use super::scalar::{OneSeed, Rows, TwoSeed};
 use super::window::WindowSpec;
 use super::preserve::{ReferenceGrid, ReferenceStrata, killing_masks, stratum_normalisers};
 use gam_runtime::test_support::install_diagnostic_logger;
 use gam_problem::custom_family::BlockwiseFitOptions;
 use gam_problem::ParameterBlockState;
-use gam_math::jet_scalar::{OneSeed, TwoSeed};
 use gam_math::nested_dual::JetField;
 use gam_terms::FitNotes;
 use gam_terms::smooth::{
@@ -519,11 +519,11 @@ fn directional_duals_match_finite_differences_of_the_hessian() {
     let v: Vec<f64> = (0..p)
         .map(|i| 0.2 * ((i as f64) * 1.3).cos() - 0.05)
         .collect();
-    let seed = |theta: &[f64], u: &[f64], v: &[f64]| -> Vec<TwoSeed<0>> {
+    let seed = |theta: &[f64], u: &[f64], v: &[f64]| -> Vec<TwoSeed> {
         theta
             .iter()
             .zip(u.iter().zip(v.iter()))
-            .map(|(&x, (&du, &dv))| TwoSeed::<0>::seeded(x, du, dv))
+            .map(|(&x, (&du, &dv))| TwoSeed::seeded(x, du, dv))
             .collect()
     };
     let n = nodes.len();
@@ -566,11 +566,11 @@ fn directional_duals_match_finite_differences_of_the_hessian() {
         );
     }
     // Mixed second derivative: difference of the u-directional derivative along v.
-    let one_at = |theta: &[f64]| -> Vec<OneSeed<0>> {
-        let jets: Vec<OneSeed<0>> = theta
+    let one_at = |theta: &[f64]| -> Vec<OneSeed> {
+        let jets: Vec<OneSeed> = theta
             .iter()
             .zip(u.iter())
-            .map(|(&x, &du)| OneSeed::<0>::seeded(x, du, 0.0))
+            .map(|(&x, &du)| OneSeed::seeded(x, du, 0.0))
             .collect();
         let out = subject_marginal(
             &SubjectInputs {
@@ -1490,7 +1490,6 @@ fn a_multi_mark_rank_two_cohort_does_not_run_away() {
     // resolves them. On the coarsest mesh this cohort's likelihood has no
     // interior rate maximum, and a rate fitted there runs to the band's fast
     // wall, where the likelihood is flat, and follows the mesh.
-    use super::scalar::Tangent;
     let marks = 4;
     let (order, refinement) = (fit.quadrature.gauss_hermite_order, fit.quadrature.mesh_refinement);
     assert!(refinement >= 1, "the rank was decided on the coarsest mesh");
@@ -1514,9 +1513,9 @@ fn a_multi_mark_rank_two_cohort_does_not_run_away() {
         let mut rates: Vec<(f64, f64)> = (first..first + free)
             .map(|slot| {
                 let u = model.fit.block_states[marks].beta[slot];
-                let rate = super::family::rate_from_chart(band, &Tangent::<1>::seeded(u, [1.0]));
+                let rate = super::family::rate_from_chart(band, &OneSeed::seed(u, [1.0]));
                 let q = mark_width + slot;
-                (rate.value, rate.grad[0].abs() * covariance[[q, q]].sqrt())
+                (rate.base, rate.rows[0].abs() * covariance[[q, q]].sqrt())
             })
             .collect();
         rates.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -1836,7 +1835,7 @@ fn lagrange_basis_keeps_its_derivative_within_roundoff_of_a_node() {
 #[test]
 fn transition_preserves_small_correlation_and_log_rate_derivatives() {
     for k in [40.0_f64, 100.0, 700.0] {
-        let transition = AtomTransition::new(&OneSeed::<0>::seeded(k, 1.0, 0.0));
+        let transition = AtomTransition::new(&OneSeed::seeded(k, 1.0, 0.0));
         let expected_phi = (-k).exp();
         assert_eq!(transition.phi.value(), expected_phi);
         assert_eq!(transition.phi.eps(), -expected_phi);
@@ -1866,7 +1865,7 @@ fn effective_rank_is_invariant_to_extreme_covariance_units() {
 fn transition_at_an_overflowed_rate_is_finite_with_zero_sensitivity() {
     // log-rate 800: exp overflows to infinity, φ is exactly zero, and every
     // derivative channel must be finite (zero), not ∞ · 0.
-    let kappa = super::scalar::exp(&OneSeed::<0>::seeded(800.0, 1.0, 0.0)).scale(0.7);
+    let kappa = super::scalar::exp(&OneSeed::seeded(800.0, 1.0, 0.0)).scale(0.7);
     let transition = AtomTransition::new(&kappa);
     assert_eq!(transition.phi.value(), 0.0);
     assert_eq!(transition.innovation.value(), 1.0);
@@ -2373,7 +2372,6 @@ fn atoms_start(loadings: Vec<f64>, log_rates: Vec<f64>, log_lambdas: Vec<f64>, r
 /// (gam#4594).
 #[test]
 fn the_curvature_at_zero_loading_is_exact_at_every_order_4594() {
-    use super::scalar::Rows;
     type Second = Rows<Rows<f64, 1>, 1>;
     let constant = |value: f64| -> Second { Rows::seed(Rows::seed(value, [0.0]), [0.0]) };
     let count = 40;
@@ -2416,7 +2414,6 @@ fn dual_loading_derivative_matches_finite_difference_at_zero_loading() {
     // At loading zero the computed marginal is exactly symmetric in the
     // loading, so its derivative is zero; the dual must reproduce that as
     // the node count grows and the grid starts moving with the loading.
-    use super::scalar::Tangent;
     let gh = GaussHermite::new(9).expect("rule");
     for nodes in 1..=4 {
         let times: Vec<f64> = (0..nodes).map(|n| n as f64 * 0.7).collect();
@@ -2440,12 +2437,12 @@ fn dual_loading_derivative_matches_finite_difference_at_zero_loading() {
             };
             subject_marginal(&inputs, Evaluation::Value).expect("value").loglik
         };
-        let eta0: Vec<Tangent<1>> = (0..nodes).map(|_| Tangent::seeded(0.3, [0.0])).collect();
+        let eta0: Vec<OneSeed> = (0..nodes).map(|_| Rows::seed(0.3, [0.0])).collect();
         let inputs = SubjectInputs {
             nodes: &subj,
             eta0: &eta0,
-            loadings: &[Tangent::seeded(0.0, [1.0])],
-            rates: &[Tangent::seeded(1.2, [0.0])],
+            loadings: &[Rows::seed(0.0, [1.0])],
+            rates: &[Rows::seed(1.2, [0.0])],
             time_scale: 1.0,
             gh: &gh,
             continuation_gap: 0.0,
@@ -2458,18 +2455,18 @@ fn dual_loading_derivative_matches_finite_difference_at_zero_loading() {
         emit(&format!(
             "nodes={nodes}: value {} dual {} d/da {} vs finite difference {fd}",
             value(0.0),
-            dual.value,
-            dual.grad[0]
+            dual.base,
+            dual.rows[0]
         ));
         assert_eq!(
-            dual.value,
+            dual.base,
             value(0.0),
             "dual value channel must match the plain value"
         );
         assert!(
-            (dual.grad[0] - fd).abs() < 1e-6 * (1.0 + fd.abs()),
+            (dual.rows[0] - fd).abs() < 1e-6 * (1.0 + fd.abs()),
             "nodes={nodes}: d/da {} vs finite difference {fd}",
-            dual.grad[0]
+            dual.rows[0]
         );
     }
 }
@@ -4565,16 +4562,15 @@ fn a_risk_set_centred_fit_reads_its_baseline_as_the_marginal_incidence() {
 #[test]
 fn finite_combined_log_rate_preserves_value_and_derivatives() {
     use super::marginal::node_likelihood;
-    use super::scalar::Tangent;
-    let like = Tangent::<1>::seeded(0.0, [0.0]);
+    let like = OneSeed::seed(0.0, [0.0]);
     let grid = Grid::new(&GaussHermite::new(3).unwrap(),
         vec![like.constant_like(800.0)], vec![like.constant_like(1.0)], vec![0], &like);
     let value = node_likelihood(&grid, &[like.constant_like(-800.0)],
-        &[Tangent::seeded(1.0, [1.0])], &[0.0], &[1.0], None,
+        &[Rows::seed(1.0, [1.0])], &[0.0], &[1.0], None,
         Some(&[like]), 1, 1, false);
-    assert!((value.ell[1].value + 1.0).abs() < 1e-12);
-    assert!((value.ell[1].grad[0] + 800.0).abs() < 1e-9);
-    assert!(value.ell.iter().all(|value| value.value.is_finite() && value.grad[0].is_finite()));
+    assert!((value.ell[1].base + 1.0).abs() < 1e-12);
+    assert!((value.ell[1].rows[0] + 800.0).abs() < 1e-9);
+    assert!(value.ell.iter().all(|value| value.base.is_finite() && value.rows[0].is_finite()));
 }
 
 #[test]
@@ -4714,18 +4710,17 @@ fn reference_midpoint_refuses_only_a_step_that_does_not_contract_2627() {
 /// of `D(h/2)`: two values, each resolved to the midpoint map's rounding band on every interval, divided by `h`.
 #[test]
 fn reference_midpoint_derivative_channels_converge_with_the_value_2627() {
-    use super::scalar::Tangent;
     use gam_linalg::roundoff::{UNIT_ROUNDOFF, accumulation_growth};
     let gh = GaussHermite::new(9).expect("rule");
     let intervals = 6usize;
     let times: Vec<f64> = (0..=intervals).map(|n| 6.0 * n as f64 / intervals as f64).collect();
     let grid = ReferenceGrid { gaps: times.windows(2).map(|w| w[1] - w[0]).collect(), times };
-    let evolve = |baseline: Tangent<1>, loading: Tangent<1>| -> Vec<Tangent<1>> {
+    let evolve = |baseline: OneSeed, loading: OneSeed| -> Vec<OneSeed> {
         stratum_normalisers(
             &grid,
             &vec![baseline; intervals + 1],
             &[loading],
-            &[Tangent::seeded(1e-6, [0.0])],
+            &[Rows::seed(1e-6, [0.0])],
             1.0,
             &gh,
             &[MarkKind::Once],
@@ -4735,14 +4730,14 @@ fn reference_midpoint_derivative_channels_converge_with_the_value_2627() {
         .log_normaliser
     };
     let at = |baseline: f64, loading: f64| -> Vec<f64> {
-        evolve(Tangent::seeded(baseline, [0.0]), Tangent::seeded(loading, [0.0]))
+        evolve(Rows::seed(baseline, [0.0]), Rows::seed(loading, [0.0]))
             .iter()
-            .map(|x| x.value)
+            .map(|x| x.base)
             .collect()
     };
     let h = 1e-3;
     for (name, direction) in [("baseline", [1.0, 0.0]), ("loading", [0.0, 1.0])] {
-        let jets = evolve(Tangent::seeded(0.0, [direction[0]]), Tangent::seeded(2.0, [direction[1]]));
+        let jets = evolve(Rows::seed(0.0, [direction[0]]), Rows::seed(2.0, [direction[1]]));
         let central = |step: f64| -> Vec<f64> {
             let plus = at(step * direction[0], 2.0 + step * direction[1]);
             let minus = at(-step * direction[0], 2.0 - step * direction[1]);
@@ -4751,15 +4746,15 @@ fn reference_midpoint_derivative_channels_converge_with_the_value_2627() {
         let (coarse, fine) = (central(h), central(0.5 * h));
         let mut moves = false;
         for (n, jet) in jets.iter().enumerate() {
-            let band = 4.0 * accumulation_growth(gh.order + 1) + UNIT_ROUNDOFF * (1.0 + jet.value.abs());
+            let band = 4.0 * accumulation_growth(gh.order + 1) + UNIT_ROUNDOFF * (1.0 + jet.base.abs());
             let bar = (coarse[n] - fine[n]).abs() + 2.0 * (2.0 * intervals as f64 * band) / h;
             assert!(
-                (jet.grad[0] - fine[n]).abs() <= bar,
+                (jet.rows[0] - fine[n]).abs() <= bar,
                 "log normaliser {n} along the {name}: tangent {} vs central difference {} (bar {bar:.3e})",
-                jet.grad[0],
+                jet.rows[0],
                 fine[n]
             );
-            moves |= jet.grad[0].abs() > bar;
+            moves |= jet.rows[0].abs() > bar;
         }
         assert!(moves, "no log normaliser moves along the {name} by more than its bar, so the agreement is vacuous");
     }

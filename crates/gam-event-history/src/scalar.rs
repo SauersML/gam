@@ -1,13 +1,12 @@
 //! Elementary functions over any [`JetField`] scalar, so the exact-marginal
 //! event-history likelihood is written once and evaluated as a plain `f64`,
-//! as a one-direction dual (`OneSeed<0>`) for `D_θ H[u]`, or as a two-direction
-//! dual (`TwoSeed<0>`) for `D²_θ H[u, v]`.
+//! as a one-direction dual ([`OneSeed`]) for `D_θ H[u]`, or as a two-direction
+//! dual ([`TwoSeed`]) for `D²_θ H[u, v]`.
 //!
 //! Every function composes through [`JetField::compose_unary`] with the exact
 //! derivative stack of the outer real function, so no derivative channel is
 //! ever approximated.
 
-use gam_math::jet_scalar::{OneSeed, TwoSeed};
 use gam_math::nested_dual::JetField;
 
 /// A jet that states the highest total order of the derivatives it carries. A jet
@@ -15,32 +14,40 @@ use gam_math::nested_dual::JetField;
 /// nodes needs no more Taylor terms than that at a jet point.
 pub(crate) trait Jet: JetField {
     const ORDER: usize;
+
+    /// `self += factor · other` in the channels of total order at most `order`: all
+    /// that is left of a term which a nilpotent factor of degree `ORDER − order` goes
+    /// on to multiply. This one serves a jet of order zero.
+    #[inline]
+    fn accumulate(&mut self, other: &Self, factor: f64, order: usize) {
+        debug_assert!(order <= Self::ORDER);
+        *self = self.add(&other.scale(factor));
+    }
 }
 
 impl Jet for f64 {
     const ORDER: usize = 0;
 }
 
-impl Jet for OneSeed<0> {
-    const ORDER: usize = 1;
-}
-
-impl Jet for TwoSeed<0> {
-    const ORDER: usize = 2;
-}
-
 /// `W` independent tangent directions over another jet, every channel itself
-/// an `S`. One level carries a block of first derivatives. Two levels,
+/// an `S`. One level carries a block of first derivatives: over `f64`, the exact
+/// gradient of the computed value, which a trust-region Newton with a value-based
+/// acceptance test needs near an optimum. Two levels,
 /// `Rows<Rows<S, W>, W>`, carry the `W × W` block of second derivatives between
 /// two blocks of coefficients, each entry still carrying the directions `S` was
 /// seeded with, which supplies the third and fourth derivatives LAML reads.
 /// Every channel differentiates the *computed* filter, including reference-law
 /// evolution and adaptive grid placement.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Rows<S, const W: usize> {
     pub base: S,
     pub rows: [S; W],
 }
+
+/// A dual along one direction.
+pub(crate) type OneSeed = Rows<f64, 1>;
+/// A dual along two directions, with their mixed derivative.
+pub(crate) type TwoSeed = Rows<OneSeed, 1>;
 
 impl<S: JetField, const W: usize> Rows<S, W> {
     /// `base` with derivative `tangents[k]` along direction `k`.
@@ -52,39 +59,58 @@ impl<S: JetField, const W: usize> Rows<S, W> {
 
 impl<S: Jet, const W: usize> Jet for Rows<S, W> {
     const ORDER: usize = S::ORDER + 1;
+
+    #[inline]
+    fn accumulate(&mut self, other: &Self, factor: f64, order: usize) {
+        self.base.accumulate(&other.base, factor, order.min(S::ORDER));
+        if order > 0 {
+            for (row, term) in self.rows.iter_mut().zip(&other.rows) {
+                row.accumulate(term, factor, order - 1);
+            }
+        }
+    }
 }
 
 impl<S: JetField, const W: usize> JetField for Rows<S, W> {
+    #[inline]
     fn value(&self) -> f64 { self.base.value() }
+    #[inline]
     fn add(&self, other: &Self) -> Self {
         Self { base: self.base.add(&other.base),
             rows: std::array::from_fn(|k| self.rows[k].add(&other.rows[k])) }
     }
+    #[inline]
     fn sub(&self, other: &Self) -> Self {
         Self { base: self.base.sub(&other.base),
             rows: std::array::from_fn(|k| self.rows[k].sub(&other.rows[k])) }
     }
+    #[inline]
     fn neg(&self) -> Self {
         Self { base: self.base.neg(), rows: std::array::from_fn(|k| self.rows[k].neg()) }
     }
+    #[inline]
     fn scale(&self, factor: f64) -> Self {
         Self { base: self.base.scale(factor),
             rows: std::array::from_fn(|k| self.rows[k].scale(factor)) }
     }
+    #[inline]
     fn mul(&self, other: &Self) -> Self {
         Self { base: self.base.mul(&other.base),
             rows: std::array::from_fn(|k|
                 self.rows[k].mul(&other.base).add(&self.base.mul(&other.rows[k]))) }
     }
+    #[inline]
     fn compose_unary(&self, d: [f64; 5]) -> Self {
         let first = self.base.compose_unary([d[1], d[2], d[3], d[4], 0.0]);
         Self { base: self.base.compose_unary(d),
             rows: std::array::from_fn(|k| first.mul(&self.rows[k])) }
     }
+    #[inline]
     fn constant_like(&self, value: f64) -> Self {
         Self { base: self.base.constant_like(value),
             rows: std::array::from_fn(|_| self.base.constant_like(0.0)) }
     }
+    #[inline]
     fn with_value(&self, value: f64) -> Self {
         Self { base: self.base.with_value(value), rows: self.rows.clone() }
     }
@@ -116,6 +142,19 @@ impl<S: JetField, const W: usize> Trace<S, W> {
 
 impl<S: Jet, const W: usize> Jet for Trace<S, W> {
     const ORDER: usize = S::ORDER + 2;
+
+    #[inline]
+    fn accumulate(&mut self, other: &Self, factor: f64, order: usize) {
+        self.base.accumulate(&other.base, factor, order.min(S::ORDER));
+        if order > 0 {
+            for (row, term) in self.rows.iter_mut().zip(&other.rows) {
+                row.accumulate(term, factor, (order - 1).min(S::ORDER));
+            }
+        }
+        if order > 1 {
+            self.second.accumulate(&other.second, factor, order - 2);
+        }
+    }
 }
 
 impl<S: JetField, const W: usize> JetField for Trace<S, W> {
@@ -165,7 +204,7 @@ impl<S: JetField, const W: usize> JetField for Trace<S, W> {
 pub(crate) const TRACE_WIDTH: usize = 4;
 
 /// The coefficient directions one forward jet sweep carries: the channel count
-/// of `Tangent<W>` in the gradient sweeps and of each level of
+/// of `Rows<f64, W>` in the gradient sweeps and of each level of
 /// `Rows<Rows<S, W>, W>` in the Hessian block sweeps. It sets how many path
 /// evaluations a derivative takes and how many channels each jet scalar holds,
 /// never a derivative's value: every channel is formed from the same operands
@@ -229,114 +268,4 @@ pub(crate) fn add_real<S: JetField>(x: &S, c: f64) -> S {
 #[inline]
 pub(crate) fn square<S: JetField>(x: &S) -> S {
     x.mul(x)
-}
-
-
-/// A first-order forward-mode dual with `W` inline tangent slots: the value
-/// plus its derivative along each seeded coefficient direction.
-///
-/// Every arithmetic step of the forward filter is replayed on this scalar, so
-/// the gradient it yields is the exact derivative of the computed
-/// log-likelihood, bit-consistent with the value the same code produces on
-/// `f64`. That consistency is what a trust-region Newton with a value-based
-/// acceptance test requires near an optimum. The slots live inline so the
-/// filter allocates nothing; wider coefficient vectors are swept in chunks.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Tangent<const W: usize> {
-    pub value: f64,
-    pub grad: [f64; W],
-}
-
-impl<const W: usize> Tangent<W> {
-    pub(crate) fn seeded(value: f64, grad: [f64; W]) -> Self {
-        Self { value, grad }
-    }
-}
-
-impl<const W: usize> Jet for Tangent<W> {
-    const ORDER: usize = 1;
-}
-
-impl<const W: usize> JetField for Tangent<W> {
-    #[inline]
-    fn value(&self) -> f64 {
-        self.value
-    }
-    #[inline]
-    fn add(&self, o: &Self) -> Self {
-        let mut grad = self.grad;
-        for (g, b) in grad.iter_mut().zip(o.grad.iter()) {
-            *g += b;
-        }
-        Self {
-            value: self.value + o.value,
-            grad,
-        }
-    }
-    #[inline]
-    fn sub(&self, o: &Self) -> Self {
-        let mut grad = self.grad;
-        for (g, b) in grad.iter_mut().zip(o.grad.iter()) {
-            *g -= b;
-        }
-        Self {
-            value: self.value - o.value,
-            grad,
-        }
-    }
-    #[inline]
-    fn mul(&self, o: &Self) -> Self {
-        let mut grad = [0.0; W];
-        for ((g, a), b) in grad.iter_mut().zip(self.grad.iter()).zip(o.grad.iter()) {
-            *g = a * o.value + self.value * b;
-        }
-        Self {
-            value: self.value * o.value,
-            grad,
-        }
-    }
-    #[inline]
-    fn neg(&self) -> Self {
-        let mut grad = self.grad;
-        for g in grad.iter_mut() {
-            *g = -*g;
-        }
-        Self {
-            value: -self.value,
-            grad,
-        }
-    }
-    #[inline]
-    fn scale(&self, s: f64) -> Self {
-        let mut grad = self.grad;
-        for g in grad.iter_mut() {
-            *g *= s;
-        }
-        Self {
-            value: self.value * s,
-            grad,
-        }
-    }
-    #[inline]
-    fn compose_unary(&self, d: [f64; 5]) -> Self {
-        let mut grad = self.grad;
-        for g in grad.iter_mut() {
-            *g *= d[1];
-        }
-        Self { value: d[0], grad }
-    }
-    #[inline]
-    fn constant_like(&self, v: f64) -> Self {
-        Self {
-            value: v,
-            grad: [0.0; W],
-        }
-    }
-    #[inline]
-    fn with_value(&self, v: f64) -> Self {
-        Self {
-            value: v,
-            grad: self.grad,
-        }
-    }
 }

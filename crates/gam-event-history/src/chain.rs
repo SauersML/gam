@@ -833,7 +833,8 @@ impl<S: Jet> InnerPoints<S> {
     ///
     /// A point is its value plus a nilpotent offset `δ`, so a reading is the finite
     /// sum `Σ_k δ^k Σ_i b_{ki} f_i` with real `b_{ki}`: one product of jets per
-    /// order, where a basis held in jets takes four per node.
+    /// order, where a basis held in jets takes four per node. `δ^k` leaves of its
+    /// factor the channels of order up to `ORDER − k`, and only those are summed.
     fn read(&self, nodes: &[f64], values: &[S], curvature: Option<&[S]>) -> Vec<S> {
         let zero = values[0].constant_like(0.0);
         let mut current = values.to_vec();
@@ -848,8 +849,11 @@ impl<S: Jet> InnerPoints<S> {
                 for (at, ((table, offset), bounds)) in tables.zip(&offsets).zip(&bounds).enumerate() {
                     let node = |i: usize| &block[at % stride + stride * i];
                     let coefficient = |k: usize| {
-                        let row = &table[k * self.order..(k + 1) * self.order];
-                        row.iter().enumerate().fold(zero.clone(), |sum, (i, b)| sum.add(&node(i).scale(*b)))
+                        let mut sum = zero.clone();
+                        for (i, b) in table[k * self.order..(k + 1) * self.order].iter().enumerate() {
+                            sum.accumulate(node(i), *b, S::ORDER - k);
+                        }
+                        sum
                     };
                     let value = (0..S::ORDER)
                         .rev()
@@ -883,8 +887,7 @@ impl<S: Jet> InnerPoints<S> {
                             share = share.mul(&offset);
                         }
                         for (i, b) in row.iter().enumerate() {
-                            let node = &mut nodes[at % stride + stride * i];
-                            *node = node.add(&share.scale(*b));
+                            nodes[at % stride + stride * i].accumulate(&share, *b, S::ORDER);
                         }
                     }
                 }

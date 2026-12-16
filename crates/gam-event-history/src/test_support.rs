@@ -19,8 +19,8 @@ use gam_math::nested_dual::JetField;
 /// MIN_POSITIVE) >= ulp(f)`, plus the propagated `|f'| mu`.
 /// - `crate::scalar::{sqrt, recip}`: derived. IEEE 754 squareRoot and
 ///   division are correctly rounded, within half an ulp.
-/// - `crate::scalar::{exp, ln}`: CITED FROM THE RUNTIME LIBM (glibc 2.28
-///   dbl-64 on MSI's Rocky 8.10), not derived from Rust's contract, which
+/// - `crate::scalar::{exp, ln}`: CITED FROM THE RUNTIME LIBM (glibc 2.28,
+///   dbl-64), not derived from Rust's contract, which
 ///   leaves the precision of `f64::exp` and `f64::ln` unspecified. glibc
 ///   2.28's `sysdeps/ieee754/dbl-64/e_exp.c` (IBM uexp.c) states "Maximum ULP
 ///   error is 0.500008" (:281-282, :332), and `e_log.c` (IBM ulog.c) states

@@ -1,6 +1,6 @@
 //! Total derivatives of the reference-normalised likelihood.
 use super::*;
-use crate::scalar::{Rows, TANGENT_WIDTH, TRACE_WIDTH, Trace};
+use crate::scalar::{TANGENT_WIDTH, TRACE_WIDTH, Trace};
 use gam_problem::custom_family::ExactNewtonJointHessianWorkspace;
 use gam_problem::EvalMode;
 use std::ops::Range;
@@ -267,7 +267,7 @@ impl EventHistoryFamily {
     /// second channel is `Σ_c f_cᵀ ∇²ℓ f_c`, and the hyper-dual seed
     /// `β + ε d_a + δ d_b + εδ u_i` makes the `εδ` coefficient of that
     /// `Σ_c f_cᵀ (D²∇²ℓ[d_a, d_b] + D∇²ℓ[u_i]) f_c`. The drift it replaces costs a
-    /// full block sweep of `TwoSeed<0>` and one of `OneSeed<0>` (#3322). The value
+    /// full block sweep of `TwoSeed` and one of `OneSeed` (#3322). The value
     /// is the exact derivative of the same computed path.
     pub(super) fn second_correction_traces(
         &self, states: &[ParameterBlockState], factor: &Array2<f64>, second_modes: &Array2<f64>,
@@ -291,12 +291,10 @@ impl EventHistoryFamily {
             .collect();
         let terms: Vec<Result<f64, EventHistoryError>> = jobs.par_iter().map(|&(i, start)| {
             let (a, b) = pairs[i];
-            let seeded: Vec<Trace<TwoSeed<0>, TRACE_WIDTH>> = (0..total).map(|q| {
-                let coefficient = TwoSeed {
-                    base: scalar0(values[q]),
-                    eps: scalar0(directions[[q, a]]),
-                    del: scalar0(directions[[q, b]]),
-                    eps_del: scalar0(second_modes[[q, i]]),
+            let seeded: Vec<Trace<TwoSeed, TRACE_WIDTH>> = (0..total).map(|q| {
+                let coefficient = Rows {
+                    base: Rows { base: values[q], rows: [directions[[q, a]]] },
+                    rows: [Rows { base: directions[[q, b]], rows: [second_modes[[q, i]]] }],
                 };
                 Trace::seed(coefficient, std::array::from_fn(|k| factor.get([q, start + k]).copied().unwrap_or(0.0)))
             }).collect();
@@ -1000,15 +998,15 @@ mod tests {
         assert_eq!(hessian, oracle_hessian);
         assert!(oracle_hessian.iter().all(|entry| *entry != 0.0), "every Hessian entry must be material");
 
-        let (_, _, first) = family.computed_joint::<OneSeed<0>>(&states, Some(&u), None).unwrap();
-        let (_, _, oracle_first) = pair_replay::<OneSeed<0>>(&family, &states, Some(&u), None);
+        let (_, _, first) = family.computed_joint::<OneSeed>(&states, Some(&u), None).unwrap();
+        let (_, _, oracle_first) = pair_replay::<OneSeed>(&family, &states, Some(&u), None);
         let first: Vec<f64> = first.iter().map(Directional::eps).collect();
         let oracle_first: Vec<f64> = oracle_first.iter().map(Directional::eps).collect();
         assert_eq!(first, oracle_first);
         assert!(oracle_first.iter().all(|entry| *entry != 0.0), "every first directional derivative entry must be material");
 
-        let (_, _, second) = family.computed_joint::<TwoSeed<0>>(&states, Some(&u), Some(&v)).unwrap();
-        let (_, _, oracle_second) = pair_replay::<TwoSeed<0>>(&family, &states, Some(&u), Some(&v));
+        let (_, _, second) = family.computed_joint::<TwoSeed>(&states, Some(&u), Some(&v)).unwrap();
+        let (_, _, oracle_second) = pair_replay::<TwoSeed>(&family, &states, Some(&u), Some(&v));
         let second: Vec<f64> = second.iter().map(Directional::eps_del).collect();
         let oracle_second: Vec<f64> = oracle_second.iter().map(Directional::eps_del).collect();
         assert_eq!(second, oracle_second);
