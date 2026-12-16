@@ -131,9 +131,8 @@ the requested `interval`. Without `interval=`, standard point-payload models
 return a 1-D NumPy array of response-scale point predictions.
 
 For survival location-scale, predictions return a
-[`SurvivalPrediction`](predictions.md#survivalprediction). Pass any
-`interval=...` to get delta-method standard errors on the survival
-surface and linear predictor:
+[`SurvivalPrediction`](predictions.md#survivalprediction). Pass
+`interval=` for a posterior interval of the survival curve:
 
 ```python
 import gamfit
@@ -155,8 +154,8 @@ model = gamfit.fit(
     noise_formula="s(age)",
 )
 pred = model.predict(test_df, interval=0.95)
-S    = pred.survival_at([1, 5, 10])
-se_S = pred.survival_se_at([1, 5, 10])
+S = pred.survival_at([1, 5, 10])
+lower, upper = pred.survival_interval_at([1, 5, 10])
 ```
 
 ## Posterior sampling

@@ -29,10 +29,6 @@ from ._survival import (
     SurvivalPrediction,
     TermBlock,
     competing_risks_cif,
-    competing_risks_prediction_from_ffi_payload,
-    extract_row_ids,
-    survival_prediction_from_ffi_payload,
-    term_blocks_for_model,
 )
 from ._tables import (
     detect_table_kind,
@@ -379,7 +375,7 @@ class Model:
             except Exception as exc:
                 raise map_exception(exc) from exc
         headers, rows, table_kind = self._table(data, id_column, positional_headers)
-        row_ids = extract_row_ids(headers, rows, id_column)
+        row_ids = rust_module().extract_row_ids(headers, rows, id_column)
         # interval='conformal' runs the gam_predict::conformal_routes column
         # builders `gam predict --conformal` uses: the exact full-conformal set
         # without a calibration fold, the split-conformal band with one. The
@@ -449,13 +445,11 @@ class Model:
 
         The caller's request alone decides between the bare point and a table.
         """
-        kind = payload.get("class")
+        kind = payload.pop("class", None)
         if kind == "survival_prediction":
-            return survival_prediction_from_ffi_payload(
-                payload, id_column=id_column, row_ids=row_ids
-            )
+            return SurvivalPrediction(**payload, id_column=id_column, row_ids=row_ids)
         if kind == "competing_risks_prediction":
-            return competing_risks_prediction_from_ffi_payload(payload)
+            return CompetingRisksPrediction(**payload, id_column=id_column, row_ids=row_ids)
         columns = payload["columns"]
         if not interval and return_type is None and id_column is None:
             curves = payload.get("point_columns")
@@ -508,7 +502,7 @@ class Model:
         named ``score`` (plus the requested identifier).
         """
         headers, rows, table_kind = self._table(data, id_column)
-        row_ids = extract_row_ids(headers, rows, id_column)
+        row_ids = rust_module().extract_row_ids(headers, rows, id_column)
         try:
             scores = rust_module().transformation_score_table(
                 self._prediction_model, headers, rows
@@ -542,7 +536,7 @@ class Model:
         ``residual`` (plus the requested identifier).
         """
         headers, rows, table_kind = self._table(data, id_column)
-        row_ids = extract_row_ids(headers, rows, id_column)
+        row_ids = rust_module().extract_row_ids(headers, rows, id_column)
         try:
             residual = rust_module().latent_conditional_residual_table(
                 self._prediction_model, headers, rows
@@ -1443,7 +1437,10 @@ class Model:
     def term_blocks(self) -> tuple[TermBlock, ...]:
         """Per-term coefficient column ranges in fitted coefficient order."""
         try:
-            return term_blocks_for_model(self._prediction_model)
+            return tuple(
+                TermBlock(*block)
+                for block in rust_module().term_blocks_for_model(self._prediction_model)
+            )
         except Exception as exc:
             raise map_exception(exc) from exc
 

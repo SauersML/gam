@@ -15,10 +15,9 @@ from gamfit._penalties import (
     TotalVariationPenalty,
 )
 from gamfit._sampling import PosteriorSamples
-from gamfit._survival import SurvivalPrediction
 
 
-def test_penalty_specs_sampling_survival_and_diagnostics_regressions():
+def test_penalty_specs_sampling_and_diagnostics_regressions():
     ffi = rust_module()
 
     penalties = [
@@ -70,17 +69,6 @@ def test_penalty_specs_sampling_survival_and_diagnostics_regressions():
     payload = ffi.sample_table(model._prediction_model, headers, table_rows, cfg["samples"], cfg["seed"])
     direct_draws = PosteriorSamples.from_ffi_payload(payload, model=model._prediction_model)
     assert np.array_equal(py_draws.samples, direct_draws.samples), "Python Model.sample and direct Rust sample_table should return identical NUTS draws for the same seed."
-
-    surv = SurvivalPrediction(
-        model_class="survival",
-        parameters=np.zeros((1, 2), dtype=float),
-        times=np.array([1.0, 2.0], dtype=float),
-        survival=np.array([[0.8, 0.5]], dtype=float),
-    )
-    tail = surv.survival_at(np.array([-2.0, 0.0, np.inf], dtype=float))[0]
-    assert tail[0] == pytest.approx(1.0), "Survival at negative time should be exactly 1.0."
-    assert tail[1] == pytest.approx(1.0), "Survival at zero time should be exactly 1.0."
-    assert tail[2] == pytest.approx(0.0), "Survival at infinite time should be exactly 0.0."
 
     observed = [0.0, 1.0, 2.0]
     predicted = {

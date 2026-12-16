@@ -3886,12 +3886,13 @@ fn classification_metrics(
     Ok(out.unbind())
 }
 
+/// Harrell's C-index, NaN when no pair of rows can be compared.
 #[pyfunction]
 fn survival_concordance(
     event_times: Vec<f64>,
     risk_score: Vec<f64>,
     events: Vec<f64>,
-) -> PyResult<Option<f64>> {
+) -> PyResult<f64> {
     if event_times.len() != risk_score.len() || event_times.len() != events.len() {
         return Err(PyValueError::new_err(format!(
             "survival_concordance length mismatch: times={} risk={} events={}",
@@ -3900,18 +3901,8 @@ fn survival_concordance(
             events.len()
         )));
     }
-    // Delegate to the single source of truth for Harrell's C-index in
-    // gam-models (`survival::predict::harrell_concordance`), which applies the
-    // standard pair rules (tied events are not comparable; an event tied with a
-    // censoring is, the censored subject being the survivor) and returns None
-    // when the score is undefined (no comparable pair, or a non-finite input).
-    // None is surfaced as Python None, matching how the neighboring metric
-    // pyfunctions report an undefined score.
-    Ok(gam::families::survival::predict::harrell_concordance(
-        &event_times,
-        &events,
-        &risk_score,
-    ))
+    Ok(gam::families::survival::predict::harrell_concordance(&event_times, &events, &risk_score)
+        .unwrap_or(f64::NAN))
 }
 
 #[pyfunction]

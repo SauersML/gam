@@ -17,13 +17,7 @@ use gam::families::inference::summary_text::render_summary_text;
 
 use summary_render::{summary_html_escape, summary_render_coefficients_html, summary_render_value};
 
-use survival_surface_io::{
-    hazard_from_cumulative_knots, interpolate_rows, survival_block,
-    survival_block_cumulative_hazard, survival_block_failure, survival_block_hazard,
-    survival_chunk_defaults, survival_chunk_iter_collect, survival_chunk_ranges,
-    survival_coerce_times, survival_cumulative_from_survival, survival_failure_from_survival,
-    survival_ffi_surface, survival_parameters_matrix, survival_should_chunk, write_survival_csv,
-};
+use survival_surface_io::{survival_chunk_ranges, survival_curve_at, write_survival_csv};
 
 /// How to predict, checked once for the table and the array entry.
 struct PyPredictOptions {
@@ -1324,127 +1318,53 @@ fn predict_array<'py>(
     Ok(out.into_pyarray(py).unbind())
 }
 
+/// Aalen-Johansen cumulative incidence, `(endpoint, row, time)`, and overall survival.
 #[pyfunction]
 fn competing_risks_cif<'py>(
     py: Python<'py>,
     times: PyReadonlyArray1<'py, f64>,
     cumulative_hazards: Vec<PyReadonlyArray2<'py, f64>>,
-) -> PyResult<(Py<PyArray3<f64>>, Py<PyArray2<f64>>)> {
-    let time_values = times.as_array().to_owned();
-    let cumulative_hazard_values = cumulative_hazards
-        .iter()
-        .map(|hazard| hazard.as_array().to_owned())
-        .collect::<Vec<_>>();
-    let (cif, overall_survival) = detach_pyresult(py, "competing_risks_cif", move || {
-        competing_risks_cif_impl(time_values.view(), &cumulative_hazard_values)
-    })?;
-    Ok((
-        cif.into_pyarray(py).unbind(),
-        overall_survival.into_pyarray(py).unbind(),
-    ))
-}
-
-fn competing_risks_cif_impl(
-    times: ArrayView1<'_, f64>,
-    cumulative_hazards: &[Array2<f64>],
-) -> PyResult<(Array3<f64>, Array2<f64>)> {
-    let endpoint_views = cumulative_hazards
-        .iter()
-        .map(|hazard| hazard.view())
-        .collect::<Vec<_>>();
-    // Endpoints whose hazard grids differ in shape cannot be stacked.
-    let cumulative_hazard =
-        ndarray::stack(Axis(0), &endpoint_views).map_err(shape_error_to_pyerr)?;
-    // Typed engine path: `assemble_competing_risks_cif` returns
-    // `Result<_, SurvivalError>`, raised as the class of its fit category.
-    let result =
-        gam::families::survival::assemble_competing_risks_cif(times, cumulative_hazard.view())
-            .map_err(survival_error_to_pyerr)?;
-    let cif_views = result.cif.iter().map(|m| m.view()).collect::<Vec<_>>();
-    let cif_stacked = ndarray::stack(Axis(0), &cif_views).map_err(shape_error_to_pyerr)?;
-    Ok((cif_stacked, result.overall_survival))
-}
-
-#[pyfunction]
-fn competing_risks_cif_from_predictions<'py>(
-    py: Python<'py>,
-    times: PyReadonlyArray1<'py, f64>,
-    cumulative_hazards: Vec<PyReadonlyArray2<'py, f64>>,
     endpoint_names: Vec<String>,
-) -> PyResult<(PyObject, PyObject)> {
-    if cumulative_hazards.is_empty() {
+) -> PyResult<(Py<PyArray3<f64>>, Py<PyArray2<f64>>)> {
+    let Some(first) = cumulative_hazards.first() else {
         return Err(py_value_error(
             "competing_risks_cif requires at least one endpoint prediction".to_string(),
         ));
-    }
+    };
     if endpoint_names.len() != cumulative_hazards.len() {
         return Err(py_value_error(
             "endpoint_names must match the number of endpoint predictions".to_string(),
         ));
     }
-    let unique_endpoint_names = endpoint_names.iter().collect::<BTreeSet<_>>();
-    if unique_endpoint_names.len() != endpoint_names.len() {
+    if endpoint_names.iter().collect::<BTreeSet<_>>().len() != endpoint_names.len() {
         return Err(py_value_error("endpoint_names must be unique".to_string()));
     }
-
-    let time_values = times.as_array().to_owned();
-    if time_values.iter().any(|time| !time.is_finite()) {
+    let shape = first.as_array().dim();
+    if cumulative_hazards.iter().any(|hazard| hazard.as_array().dim() != shape) {
         return Err(py_value_error(
-            "time grid must contain only finite values".to_string(),
+            "all endpoint predictions must return the same (n_rows, n_times) shape".to_string(),
         ));
     }
-
-    let expected_shape = cumulative_hazards[0].as_array().dim();
-    let (n_rows, n_times) = expected_shape;
-    if n_rows == 0 || n_times == 0 {
-        return Err(py_value_error(
-            "endpoint predictions must have non-empty (n_rows, n_times) shape".to_string(),
-        ));
-    }
-    if time_values.len() != n_times {
-        return Err(py_value_error(
-            "time grid length must match endpoint prediction column count".to_string(),
-        ));
-    }
-    for cumulative_hazard in cumulative_hazards.iter().skip(1) {
-        if cumulative_hazard.as_array().dim() != expected_shape {
-            return Err(py_value_error(
-                "all endpoint predictions must return the same (n_rows, n_times) shape".to_string(),
-            ));
-        }
-    }
-
-    let cumulative_hazard_values = cumulative_hazards
+    let times = times.as_array().to_owned();
+    let cumulative_hazards = cumulative_hazards
         .iter()
         .map(|hazard| hazard.as_array().to_owned())
         .collect::<Vec<_>>();
-    let (cif, overall_survival) =
-        detach_pyresult(py, "competing_risks_cif_from_predictions", move || {
-            competing_risks_cif_from_predictions_impl(time_values.view(), &cumulative_hazard_values)
-        })?;
-    let cif_arrays = PyList::empty(py);
-    for endpoint_cif in cif {
-        cif_arrays.append(endpoint_cif.into_pyarray(py))?;
-    }
+    let (cif, overall_survival) = detach_pyresult(py, "competing_risks_cif", move || {
+        // `SurvivalError` is raised as the class of its fit category (issue #343).
+        let result = gam::families::survival::assemble_competing_risks_cif_from_endpoints(
+            times.view(),
+            &cumulative_hazards,
+        )
+        .map_err(survival_error_to_pyerr)?;
+        let endpoints = result.cif.iter().map(|cif| cif.view()).collect::<Vec<_>>();
+        let cif = ndarray::stack(Axis(0), &endpoints).map_err(shape_error_to_pyerr)?;
+        Ok((cif, result.overall_survival))
+    })?;
     Ok((
-        cif_arrays.unbind().into_any(),
-        overall_survival.into_pyarray(py).unbind().into_any(),
+        cif.into_pyarray(py).unbind(),
+        overall_survival.into_pyarray(py).unbind(),
     ))
-}
-
-fn competing_risks_cif_from_predictions_impl(
-    times: ArrayView1<'_, f64>,
-    cumulative_hazards: &[Array2<f64>],
-) -> PyResult<(Vec<Array2<f64>>, Array2<f64>)> {
-    // Typed engine path: `SurvivalError` → the class of its fit category
-    // (issue #343), no string flattening.
-    let result = gam::families::survival::assemble_competing_risks_cif_from_endpoints(
-        times,
-        cumulative_hazards,
-    )
-    .map_err(survival_error_to_pyerr)?;
-    let cif = result.cif;
-    Ok((cif, result.overall_survival))
 }
 
 #[pyfunction]

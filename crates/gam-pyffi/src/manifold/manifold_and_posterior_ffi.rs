@@ -2838,6 +2838,7 @@ fn predict_survival_result(
 ) -> Result<gam::families::survival::predict::SurvivalPredictResult, String> {
     use gam::families::survival::predict::{
         SurvivalPredictEstimand, SurvivalPredictRequest, predict_survival,
+        predict_survival_with_band,
     };
 
     let col_map = dataset.column_map();
@@ -2871,7 +2872,12 @@ fn predict_survival_result(
         estimand: SurvivalPredictEstimand::PosteriorMean,
     };
     let covariance_mode = survival_band_covariance_mode(model, options)?;
-    Ok(predict_survival(request, covariance_mode)?)
+    // An interval request also asks for the central interval of the posterior
+    // law of `S`, which is not `mean ± z·se` (gam#3560).
+    Ok(match options.interval {
+        Some(level) => predict_survival_with_band(request, covariance_mode, level)?,
+        None => predict_survival(request, covariance_mode)?,
+    })
 }
 
 /// The covariance definition behind a survival prediction's uncertainty: the

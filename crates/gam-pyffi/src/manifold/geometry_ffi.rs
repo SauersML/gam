@@ -4384,22 +4384,9 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
         crate::ffi::python_log::sync_log_level_from_python,
         module
     )?)?;
-    module.add_function(wrap_pyfunction!(interpolate_rows, module)?)?;
-    module.add_function(wrap_pyfunction!(survival_chunk_defaults, module)?)?;
+    module.add_function(wrap_pyfunction!(survival_curve_at, module)?)?;
     module.add_function(wrap_pyfunction!(survival_chunk_ranges, module)?)?;
-    module.add_function(wrap_pyfunction!(survival_should_chunk, module)?)?;
-    module.add_function(wrap_pyfunction!(survival_chunk_iter_collect, module)?)?;
     module.add_function(wrap_pyfunction!(write_survival_csv, module)?)?;
-    module.add_function(wrap_pyfunction!(survival_coerce_times, module)?)?;
-    module.add_function(wrap_pyfunction!(survival_parameters_matrix, module)?)?;
-    module.add_function(wrap_pyfunction!(hazard_from_cumulative_knots, module)?)?;
-    module.add_function(wrap_pyfunction!(survival_cumulative_from_survival, module)?)?;
-    module.add_function(wrap_pyfunction!(survival_failure_from_survival, module)?)?;
-    module.add_function(wrap_pyfunction!(survival_block, module)?)?;
-    module.add_function(wrap_pyfunction!(survival_block_hazard, module)?)?;
-    module.add_function(wrap_pyfunction!(survival_block_cumulative_hazard, module)?)?;
-    module.add_function(wrap_pyfunction!(survival_block_failure, module)?)?;
-    module.add_function(wrap_pyfunction!(survival_ffi_surface, module)?)?;
     module.add_function(wrap_pyfunction!(numeric_matrix_validate, module)?)?;
     module.add_function(wrap_pyfunction!(numeric_matrix_f64, module)?)?;
     module.add_function(wrap_pyfunction!(encoded_table_from_columns, module)?)?;
@@ -4433,10 +4420,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(generative_replicate_chunk, module)?)?;
     module.add_function(wrap_pyfunction!(predict_array, module)?)?;
     module.add_function(wrap_pyfunction!(competing_risks_cif, module)?)?;
-    module.add_function(wrap_pyfunction!(
-        competing_risks_cif_from_predictions,
-        module
-    )?)?;
     module.add_function(wrap_pyfunction!(
         build_analytic_penalty_registry_json,
         module

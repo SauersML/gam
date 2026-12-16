@@ -37,10 +37,6 @@ fn at_last_time(surface: &Array2<f64>) -> Array1<f64> {
     }
 }
 
-fn non_empty(values: Array1<f64>) -> Option<Array1<f64>> {
-    (!values.is_empty()).then_some(values)
-}
-
 pub(crate) fn survival_prediction_into_py(
     py: Python<'_>,
     model_class: &str,
@@ -51,7 +47,6 @@ pub(crate) fn survival_prediction_into_py(
     // estimands are named too, as `gam predict` publishes them (#2670).
     let survival_prob = at_last_time(&result.survival);
     let mut columns = BTreeMap::from([
-        ("linear_predictor", result.linear_predictor.clone()),
         ("failure_prob", survival_prob.mapv(|s| (1.0 - s).clamp(0.0, 1.0))),
         ("survival_prob", survival_prob),
     ]);
@@ -64,42 +59,42 @@ pub(crate) fn survival_prediction_into_py(
         columns.insert("rmst", rmst.values);
     }
 
-    let n_rows = result.linear_predictor.len();
-    let mut parameters = Array2::<f64>::zeros((n_rows, columns.len()));
-    for (mut target, (name, values)) in parameters.columns_mut().into_iter().zip(&columns) {
-        if values.len() != n_rows {
-            return Err(py_value_error(format!(
-                "survival prediction column '{name}' has length {} but expected {n_rows}",
-                values.len()
-            )));
-        }
-        target.assign(values);
-    }
-
     let out = PyDict::new(py);
     out.set_item("class", "survival_prediction")?;
     out.set_item("model_class", model_class)?;
-    out.set_item("parameter_names", PyTuple::new(py, columns.keys().copied())?)?;
-    out.set_item("parameters", parameters.into_pyarray(py))?;
-    let vectors = [
-        ("times", non_empty(Array1::from_vec(result.times))),
-        ("linear_predictor", non_empty(result.linear_predictor)),
-        ("eta_se", result.eta_se.and_then(non_empty)),
-    ];
-    for (key, values) in vectors {
-        out.set_item(key, values.map(|values| values.into_pyarray(py)))?;
+    out.set_item("times", result.times.into_pyarray(py))?;
+    out.set_item("linear_predictor", result.linear_predictor.into_pyarray(py))?;
+    out.set_item("eta_se", result.eta_se.map(|se| se.into_pyarray(py)))?;
+    for (key, surface) in [
+        ("hazard", Some(result.hazard)),
+        ("survival", Some(result.survival)),
+        ("survival_se", result.survival_se),
+        ("survival_lower", result.survival_lower),
+        ("survival_upper", result.survival_upper),
+        ("cumulative_hazard", Some(result.cumulative_hazard)),
+    ] {
+        out.set_item(key, surface.map(|surface| surface.into_pyarray(py)))?;
     }
-    out.set_item("hazard", result.hazard.into_pyarray(py))?;
-    out.set_item("survival", result.survival.into_pyarray(py))?;
-    out.set_item("cumulative_hazard", result.cumulative_hazard.into_pyarray(py))?;
-    out.set_item("survival_se", result.survival_se.map(|se| se.into_pyarray(py)))?;
     // What the engine used, never an echo of the request (#2296).
     out.set_item(
         "covariance_source",
         result.covariance_source.map(|source| source.as_str()),
     )?;
+    out.set_item("columns", columns_into_py(py, columns)?)?;
     out.set_item("rmst_tau", rmst_tau)?;
     Ok(out.into_any().unbind())
+}
+
+/// Per-row quantities by name.
+fn columns_into_py<'py, K: AsRef<str>>(
+    py: Python<'py>,
+    columns: BTreeMap<K, Array1<f64>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let by_name = PyDict::new(py);
+    for (name, values) in columns {
+        by_name.set_item(name.as_ref(), values.into_pyarray(py))?;
+    }
+    Ok(by_name)
 }
 
 /// A joint cause-specific prediction with the linear-predictor band and the
@@ -295,11 +290,7 @@ impl CompetingRisksTable {
             out.set_item(key, surface.map(|surface| surface.clone().into_pyarray(py)))?;
         }
 
-        let by_name = PyDict::new(py);
-        for (name, values) in columns {
-            by_name.set_item(name, values.into_pyarray(py))?;
-        }
-        out.set_item("columns", by_name)?;
+        out.set_item("columns", columns_into_py(py, columns)?)?;
         Ok(out.into_any().unbind())
     }
 }

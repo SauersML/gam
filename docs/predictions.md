@@ -28,7 +28,7 @@ model.predict(
 | Argument | Default | Meaning |
 | --- | --- | --- |
 | `data` | required | Table-like input matching the training schema. |
-| `interval` | `None` | Single uncertainty knob. `None` returns point predictions only; a float in `(0, 1)` (e.g. `0.95`) requests the full uncertainty decomposition at that pointwise coverage. `"conformal"` requests a distribution-free conformal band: with `training_data` the exact full-conformal set for an eligible Gaussian-identity fit, or with `calibration` the split-conformal band. On standard GLMs and the location-scale families this populates `linear_predictor_standard_error` (the posterior SD of η), `posterior_mean_standard_error` (the posterior SD of the response, `√Var[g⁻¹(η)]` from the same η integral as `posterior_mean`, never the delta method), and `posterior_mean_lower` / `posterior_mean_upper` (the inverse link of the η credible quantiles); the transformation-normal and Bernoulli marginal-slope classes retain their class-specific `std_error` / `mean_lower` / `mean_upper` names. On supported single-event survival modes it populates `survival_se` and `eta_se`. On competing-risks survival it populates SE/lower/upper arrays for every cause-specific hazard, survival, cumulative hazard, CIF, overall survival, and eta surface. |
+| `interval` | `None` | Single uncertainty knob. `None` returns point predictions only; a float in `(0, 1)` (e.g. `0.95`) requests the full uncertainty decomposition at that pointwise coverage. `"conformal"` requests a distribution-free conformal band: with `training_data` the exact full-conformal set for an eligible Gaussian-identity fit, or with `calibration` the split-conformal band. On standard GLMs and the location-scale families this populates `linear_predictor_standard_error` (the posterior SD of η), `posterior_mean_standard_error` (the posterior SD of the response, `√Var[g⁻¹(η)]` from the same η integral as `posterior_mean`, never the delta method), and `posterior_mean_lower` / `posterior_mean_upper` (the inverse link of the η credible quantiles); the transformation-normal and Bernoulli marginal-slope classes retain their class-specific `std_error` / `mean_lower` / `mean_upper` names. On single-event survival models it populates `survival_lower`, `survival_upper`, `survival_se` and `eta_se`. On competing-risks survival it populates SE/lower/upper arrays for every cause-specific hazard, survival, cumulative hazard, CIF, overall survival, and eta surface. |
 | `conformal_level` | `0.9` | Marginal coverage for `interval="conformal"`. Ignored for numeric Wald intervals. |
 | `calibration` | `None` | Held-out labeled calibration table for the split-conformal band; `interval="conformal"` only. It must include the response column. |
 | `training_data` | `None` | Labeled rows (normally the training table) for the exact full-conformal set; `interval="conformal"` only, exclusive with `calibration`. It must include the response column. |
@@ -302,14 +302,14 @@ H = pred.cumulative_hazard_at([10, 20])     # cumulative hazard
 | Attribute | Type | Meaning |
 | --- | --- | --- |
 | `model_class` | `str` | Fitted model class string. |
-| `parameters` | `numpy.ndarray` | `(n_rows, n_params)` per-row parameters. Treat as opaque; use the `*_at` helpers. |
-| `parameter_names` | `tuple[str, ...]` | Column labels for `parameters`. |
-| `times` | `numpy.ndarray \| None` | Shared time grid for the dense surfaces. |
-| `hazard`, `survival`, `cumulative_hazard` | `numpy.ndarray \| None` | `(n_rows, len(times))` dense surfaces when produced by the FFI. |
-| `linear_predictor` | `numpy.ndarray \| None` | Linear predictor at each row's exit time. |
-| `survival_se` | `numpy.ndarray \| None` | Delta-method standard error on `S(t)`. Populated only when `interval=...` is set and the model uses the location-scale survival likelihood. |
-| `eta_se` | `numpy.ndarray \| None` | Delta-method standard error on the linear predictor under the same conditions as `survival_se`. |
-| `rmst_tau` | `float \| None` | The time up to which the `rmst` parameter (restricted mean survival time) is accumulated. `None` when the time grid supports no horizon; `parameters` then has no `rmst` column. |
+| `times` | `numpy.ndarray` | Shared time grid of the curves. |
+| `hazard`, `survival`, `cumulative_hazard` | `numpy.ndarray` | `(n_rows, len(times))` curves. |
+| `linear_predictor` | `numpy.ndarray` | Linear predictor at each row's exit time. |
+| `columns` | `dict[str, numpy.ndarray]` | One number per row under each name: `failure_prob`, `survival_prob` and `survival_prob_plugin` at the last grid time, and `rmst`, the restricted mean survival time. |
+| `rmst_tau` | `float \| None` | The time up to which `columns["rmst"]` is accumulated. `None` when the time grid supports no horizon; `rmst` is then absent. |
+| `survival_lower`, `survival_upper` | `numpy.ndarray \| None` | Central posterior interval of `S(t)` at the coverage given by `interval=`. |
+| `survival_se`, `eta_se` | `numpy.ndarray \| None` | Posterior standard deviation of `S(t)` and of the linear predictor. Set with `interval=`. |
+| `covariance_source` | `str \| None` | The covariance behind the interval: `"conditional"` or `"smoothing-corrected"`. |
 | `id_column`, `row_ids` | `str \| None`, `Sequence[str] \| None` | Set when `id_column=` was passed to `predict`. |
 
 ### Methods
@@ -318,17 +318,17 @@ H = pred.cumulative_hazard_at([10, 20])     # cumulative hazard
 pred.hazard_at(times)              # (n_rows, len(times))
 pred.survival_at(times)            # (n_rows, len(times))
 pred.cumulative_hazard_at(times)   # (n_rows, len(times))
-pred.survival_se_at(times)         # SE on S(t), or None if not computed
+pred.survival_interval_at(times)   # (lower, upper) of S(t), or None without interval=
+pred.survival_se_at(times)         # SE of S(t), or None without interval=
 ```
 
-Each `times` argument is coerced to a 1-D array of finite floats; an empty
-input is rejected.
+`times` is a number or any array of numbers. `S(t)` is 1 for `t <= 0` and 0 at
+infinity; NaN and an empty input are refused.
 
 ### Chunked iteration
 
-When `n_rows * len(times)` exceeds roughly one million cells the dense
-helpers chunk internally before assembling the result. To stream
-without materializing the full matrix, iterate the chunk generators:
+To work through a large result without holding the full matrix, iterate over
+its tiles:
 
 ```python
 import numpy as np
@@ -385,8 +385,7 @@ Writes one row per `(prediction_row, time)` pair. Columns are
 
 ### Survival uncertainty
 
-For the location-scale survival likelihood, passing any `interval=...`
-populates delta-method standard errors:
+Pass `interval=` for a posterior interval of the survival curve:
 
 ```python
 import numpy as np
@@ -410,11 +409,12 @@ model = gamfit.fit(
 )
 pred = model.predict(test_df, interval=0.95)
 S = pred.survival_at([1, 5, 10])
-se = pred.survival_se_at([1, 5, 10])
-
-upper = (S + 1.96 * se).clip(0.0, 1.0)
-lower = (S - 1.96 * se).clip(0.0, 1.0)
+lower, upper = pred.survival_interval_at([1, 5, 10])
 ```
+
+The interval holds the central `interval` share of the posterior of `S(t)`, so it
+stays in `[0, 1]` and is not symmetric about `S`. `S ± 1.96 * SE` is a different,
+worse interval near 0 and 1.
 
 For a fitted competing-risks model, interval prediction propagates the complete
 joint coefficient covariance through every cause-specific surface and the
