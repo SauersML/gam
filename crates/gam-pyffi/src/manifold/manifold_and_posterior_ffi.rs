@@ -182,11 +182,11 @@ fn posterior_predict_encoded_table_impl(
 fn sample_encoded_table_impl(
     model: &FittedModel,
     source: EncodedDataset,
-    options_json: Option<&str>,
+    samples: Option<usize>,
+    seed: Option<u64>,
 ) -> Result<SamplePayload, String> {
     let dataset = dataset_with_model_schema_from_encoded(&model, &source)?;
-    let options = parse_sample_options(options_json)?;
-    let cfg = resolve_nuts_config(&model, options);
+    let cfg = resolve_nuts_config(&model, samples, seed);
     let col_map = dataset.column_map();
     let training_headers = model.training_headers.as_ref();
     let nuts = gam::inference::sample::sample_saved_model(
@@ -385,44 +385,10 @@ fn term_blocks_for_model_impl(
         .collect())
 }
 
-#[pyfunction]
-fn build_difference_smooth_request_json(
-    view: &str,
-    group: Option<String>,
-    pairs: Option<Vec<(String, String)>>,
-    n: usize,
-    level: Option<f64>,
-    simultaneous: bool,
-    n_sim: Option<usize>,
-    seed: Option<u64>,
-    marginalise_random: bool,
-    group_means: bool,
-    template: Option<HashMap<String, String>>,
-) -> PyResult<String> {
-    let payload = gam::inference::difference_smooth::DifferenceSmoothRequest {
-        view: view.to_string(),
-        group,
-        pairs,
-        n,
-        level,
-        simultaneous,
-        n_sim,
-        seed,
-        marginalise_random,
-        group_means,
-        template: template.map(|values| values.into_iter().collect()),
-    };
-    serde_json::to_string(&payload).map_err(|err| {
-        py_value_error(format!(
-            "failed to serialize difference_smooth request json: {err}"
-        ))
-    })
-}
-
-fn difference_smooth_json_impl(model: &FittedModel, request_json: &str) -> Result<String, String> {
-    let request: gam::inference::difference_smooth::DifferenceSmoothRequest =
-        serde_json::from_str(request_json)
-            .map_err(|err| format!("failed to parse difference_smooth request json: {err}"))?;
+fn difference_smooth_impl(
+    model: &FittedModel,
+    request: gam::inference::difference_smooth::DifferenceSmoothRequest,
+) -> Result<serde_json::Value, String> {
     let fit = fit_result_from_saved_model_for_prediction(&model)?;
     // The band prices its SEs off the covariance the fit publishes, as
     // `summary()` and `partial_dependence` do (#2779); a fit whose correction
@@ -460,7 +426,7 @@ fn difference_smooth_json_impl(model: &FittedModel, request_json: &str) -> Resul
             gam_predict::partial_effect::standard_mean_design(&model, dataset)
         },
     )?;
-    serde_json::to_string(&rows)
+    serde_json::to_value(rows)
         .map_err(|err| format!("failed to serialize difference_smooth rows: {err}"))
 }
 
@@ -1914,22 +1880,6 @@ fn request_metadata(request: &FitRequest<'_>) -> (&'static str, &'static str) {
     }
 }
 
-fn parse_predict_options(options_json: Option<&str>) -> Result<PyPredictOptions, String> {
-    let options = match options_json {
-        Some(raw) if !raw.trim().is_empty() => serde_json::from_str::<PyPredictOptions>(raw)
-            .map_err(|err| format!("invalid predict options json: {err}"))?,
-        _ => PyPredictOptions::default(),
-    };
-    if let Some(interval) = options.interval {
-        if !(0.0 < interval && interval < 1.0) {
-            return Err(format!(
-                "prediction interval must be in (0, 1); got {interval}"
-            ));
-        }
-    }
-    Ok(options)
-}
-
 fn dataset_with_model_schema(
     model: &FittedModel,
     headers: &[String],
@@ -3104,7 +3054,7 @@ fn survival_band_covariance_mode(
     options: &PyPredictOptions,
 ) -> Result<gam::families::survival::predict::SurvivalPredictionCovarianceMode, String> {
     use gam::families::survival::predict::{SurvivalPredictionCovarianceMode, saved_fit_result};
-    let mode = match parse_covariance_mode(options.covariance_mode.as_deref())? {
+    let mode = match options.covariance_mode {
         Some(mode) => mode,
         None => saved_fit_result(model)?.published_covariance_mode(),
     };

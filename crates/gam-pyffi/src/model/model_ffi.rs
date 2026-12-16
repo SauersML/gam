@@ -25,47 +25,37 @@ use survival_surface_io::{
     survival_ffi_surface, survival_parameters_matrix, survival_should_chunk, write_survival_csv,
 };
 
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PySampleOptions {
-    /// Posterior draws per chain (after warmup). When omitted, falls back to
-    /// `NutsConfig::for_dimension`.
-    samples: Option<usize>,
-    /// RNG seed for deterministic chain initialisation.
-    seed: Option<u64>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// How to predict, checked once for the table and the array entry.
 struct PyPredictOptions {
-    /// Single uncertainty knob (issue #342): `Some(level)` requests the
-    /// full-uncertainty predictor with that pointwise coverage level
-    /// (yields `std_error` and CI bounds on the standard path; per-cell
-    /// `survival_se` / `eta_se` on the survival path). `None` requests
-    /// point predictions only. There is no separate `with_uncertainty`
-    /// flag — coverage and the request to quantify uncertainty are the
-    /// same decision. (Issue #310 renamed the SE column from
-    /// `effective_se` and dropped the redundant `effective_variance` ==
-    /// `std_error ** 2` column.)
+    /// `Some(level)` asks for standard errors and pointwise bounds at that
+    /// coverage; `None` asks for point predictions only.
     interval: Option<f64>,
     time_grid: Option<Vec<f64>>,
-    /// Posterior covariance source for eta/mean intervals. One of
-    /// `"conditional"` (H⁻¹ only) or `"smoothing"` (first-order smoothing
-    /// correction `H⁻¹ + J Var(ρ̂) Jᵀ`, erroring if it is unavailable).
-    /// `None` keeps the engine default (`"smoothing"`). This
-    /// is the Python/CLI parity surface for `--covariance-mode`; it is read on
-    /// the delta-method (effectively-linear + interval) predict branch where
-    /// `PredictUncertaintyOptions` governs the covariance, mirroring the CLI's
-    /// `gam predict --covariance-mode`.
-    #[serde(default)]
-    covariance_mode: Option<String>,
-    /// When `true`, the effectively-linear interval branch also returns
-    /// response-scale observation intervals `Var(y_new|x) = Var(μ̂) + Var(Y|μ)`
-    /// via the engine's `includeobservation_interval`, surfaced as
-    /// `observation_lower` / `observation_upper` columns. `None`/`false`
-    /// preserves the prior behaviour (no observation interval).
-    #[serde(default)]
-    observation_interval: Option<bool>,
+    /// The covariance the caller requires. `None` takes the one the fit publishes.
+    covariance_mode: Option<gam_predict::InferenceCovarianceMode>,
+    /// Also return bounds for a new observation, `Var(mean) + Var(Y | mean)`.
+    observation_interval: bool,
+}
+
+impl PyPredictOptions {
+    fn new(
+        interval: Option<f64>,
+        covariance_mode: Option<&str>,
+        observation_interval: bool,
+        time_grid: Option<Vec<f64>>,
+    ) -> Result<Self, String> {
+        if let Some(level) = interval
+            && !(0.0 < level && level < 1.0)
+        {
+            return Err(format!("prediction interval must be in (0, 1); got {level}"));
+        }
+        Ok(Self {
+            interval,
+            time_grid,
+            covariance_mode: parse_covariance_mode(covariance_mode)?,
+            observation_interval,
+        })
+    }
 }
 
 /// Validated, typed fitted model retained by the Python `Model` shell.
@@ -202,18 +192,6 @@ fn parse_covariance_mode(
     raw: Option<&str>,
 ) -> Result<Option<gam_predict::InferenceCovarianceMode>, String> {
     raw.map(str::parse).transpose()
-}
-
-#[derive(Serialize)]
-struct PyPredictOptionsPayload {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    interval: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    time_grid: Option<Vec<f64>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    covariance_mode: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    observation_interval: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -1112,33 +1090,6 @@ fn write_saved_model_file(
 }
 
 #[pyfunction]
-fn build_extend_group_payload_json(
-    spec_json: &str,
-    metadata_json: Option<String>,
-    prior_json: Option<String>,
-) -> PyResult<String> {
-    let spec_value: serde_json::Value = serde_json::from_str(spec_json)
-        .map_err(|err| py_value_error(format!("invalid new_group_spec json: {err}")))?;
-    let serde_json::Value::Object(mut payload) = spec_value else {
-        return Err(py_value_error(
-            "new_group_spec json must be an object".to_string(),
-        ));
-    };
-    if let Some(raw) = metadata_json {
-        let metadata: serde_json::Value = serde_json::from_str(&raw)
-            .map_err(|err| py_value_error(format!("invalid metadata json: {err}")))?;
-        payload.insert("metadata".to_string(), metadata);
-    }
-    if let Some(raw) = prior_json {
-        let prior: serde_json::Value = serde_json::from_str(&raw)
-            .map_err(|err| py_value_error(format!("invalid prior json: {err}")))?;
-        payload.insert("prior".to_string(), prior);
-    }
-    serde_json::to_string(&payload)
-        .map_err(|err| py_value_error(format!("failed to serialize extend group payload: {err}")))
-}
-
-#[pyfunction]
 fn extend_model_with_group(
     py: Python<'_>,
     model: PyRef<'_, PyFittedModel>,
@@ -1166,66 +1117,25 @@ fn validate_formula_json(
     })
 }
 
-#[pyfunction(signature = (model, headers, rows, interval, covariance_mode=None, observation_interval=None))]
-fn build_model_predict_payload_json(
-    model: PyRef<'_, PyFittedModel>,
-    headers: Vec<String>,
-    rows: PyRef<'_, PyEncodedTable>,
-    interval: Option<f64>,
-    covariance_mode: Option<String>,
-    observation_interval: Option<bool>,
-) -> PyResult<String> {
-    rows.require_headers(&headers).map_err(py_value_error)?;
-    let time_grid = if matches!(
-        model.model.model_kind,
-        gam::inference::model::ModelKind::Survival
-    ) {
-        gam::families::survival::predict::default_survival_time_grid(
-            model.model.payload().formula.as_str(),
-            &rows.dataset,
-            gam::families::survival::predict::survival_training_time_upper_bound(
-                model.model.payload(),
-            ),
-        )
-        .map_err(py_value_error)?
-    } else {
-        None
-    };
-    // A misspelled covariance mode is refused here, at the predict call, and not
-    // later as a deserialization failure.
-    parse_covariance_mode(covariance_mode.as_deref()).map_err(py_value_error)?;
-    serde_json::to_string(&PyPredictOptionsPayload {
-        interval,
-        time_grid,
-        covariance_mode,
-        observation_interval,
-    })
-    .map_err(|err| py_value_error(format!("failed to serialize predict payload: {err}")))
-}
-
-#[pyfunction(signature = (model, headers, rows, interval, covariance_mode=None, observation_interval=None, time_grid=None))]
+#[pyfunction(signature = (model, headers, rows, interval, covariance_mode=None, observation_interval=false, time_grid=None))]
 fn predict_table(
     py: Python<'_>,
     model: PyRef<'_, PyFittedModel>,
     headers: Vec<String>,
     rows: PyRef<'_, PyEncodedTable>,
     interval: Option<f64>,
-    covariance_mode: Option<String>,
-    observation_interval: Option<bool>,
+    covariance_mode: Option<&str>,
+    observation_interval: bool,
     time_grid: Option<Vec<f64>>,
 ) -> PyResult<PyObject> {
     rows.require_headers(&headers).map_err(py_value_error)?;
+    let options =
+        PyPredictOptions::new(interval, covariance_mode, observation_interval, time_grid)
+            .map_err(py_value_error)?;
     let dataset = rows.dataset.clone();
     let model = Arc::clone(&model.model);
     detach_predict_result(py, "predict_table", move || {
-        predict_encoded_table_configured_impl(
-            &model,
-            dataset,
-            interval,
-            covariance_mode,
-            observation_interval,
-            time_grid,
-        )
+        predict_encoded_table_impl(&model, dataset, options)
     })?
     .into_py(py)
 }
@@ -1434,7 +1344,7 @@ fn residuals_table<'py>(
 /// `(calibration_headers, calibration_rows)` fold — which must contain the
 /// response column. The returned interval carries finite-sample marginal
 /// coverage `≥ conformal_level` regardless of model misspecification.
-#[pyfunction(signature = (model, headers, rows, calibration_headers, calibration_rows, conformal_level, options_json=None))]
+#[pyfunction(signature = (model, headers, rows, calibration_headers, calibration_rows, conformal_level, covariance_mode=None, observation_interval=false))]
 fn predict_table_conformal(
     py: Python<'_>,
     model: PyRef<'_, PyFittedModel>,
@@ -1443,8 +1353,10 @@ fn predict_table_conformal(
     calibration_headers: Vec<String>,
     calibration_rows: PyRef<'_, PyEncodedTable>,
     conformal_level: f64,
-    options_json: Option<String>,
+    covariance_mode: Option<&str>,
+    observation_interval: bool,
 ) -> PyResult<PyObject> {
+    let covariance_mode = parse_covariance_mode(covariance_mode).map_err(py_value_error)?;
     let model = Arc::clone(&model.model);
     rows.require_headers(&headers).map_err(py_value_error)?;
     calibration_rows
@@ -1458,7 +1370,8 @@ fn predict_table_conformal(
             dataset,
             calibration_dataset,
             conformal_level,
-            options_json.as_deref(),
+            covariance_mode,
+            observation_interval,
         )
     })?;
     prediction_payload_into_py(py, payload)
@@ -1469,12 +1382,16 @@ fn predict_array<'py>(
     py: Python<'py>,
     model: PyRef<'_, PyFittedModel>,
     x: PyReadonlyArray2<'py, f64>,
-    options_json: Option<String>,
+    interval: Option<f64>,
+    covariance_mode: Option<&str>,
+    observation_interval: bool,
 ) -> PyResult<Py<PyArray2<f64>>> {
+    let options = PyPredictOptions::new(interval, covariance_mode, observation_interval, None)
+        .map_err(py_value_error)?;
     let model = Arc::clone(&model.model);
     let x_values = x.as_array().to_owned();
     let out = detach_py_result(py, "predict_array", move || {
-        predict_array_impl(&model, x_values.view(), options_json.as_deref())
+        predict_array_impl(&model, x_values.view(), &options)
     })?;
     Ok(out.into_pyarray(py).unbind())
 }
@@ -1603,31 +1520,19 @@ fn competing_risks_cif_from_predictions_impl(
 }
 
 #[pyfunction]
-fn build_sample_payload_json(samples: Option<i64>, seed: Option<i64>) -> PyResult<String> {
-    let mut payload = serde_json::Map::new();
-    if let Some(value) = samples {
-        payload.insert("samples".to_string(), serde_json::Value::from(value));
-    }
-    if let Some(value) = seed {
-        payload.insert("seed".to_string(), serde_json::Value::from(value));
-    }
-    serde_json::to_string(&serde_json::Value::Object(payload))
-        .map_err(|err| py_value_error(format!("failed to serialize sample options json: {err}")))
-}
-
-#[pyfunction]
 fn sample_table(
     py: Python<'_>,
     model: PyRef<'_, PyFittedModel>,
     headers: Vec<String>,
     rows: PyRef<'_, PyEncodedTable>,
-    options_json: Option<String>,
+    samples: Option<usize>,
+    seed: Option<u64>,
 ) -> PyResult<Py<PyDict>> {
     let model = Arc::clone(&model.model);
     rows.require_headers(&headers).map_err(py_value_error)?;
     let dataset = rows.dataset.clone();
     let payload = detach_py_result(py, "sample_table", move || {
-        sample_encoded_table_impl(&model, dataset, options_json.as_deref())
+        sample_encoded_table_impl(&model, dataset, samples, seed)
     })?;
     let config = PyDict::new(py);
     config.set_item("n_samples", payload.config.n_samples)?;

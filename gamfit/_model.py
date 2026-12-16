@@ -129,8 +129,6 @@ class Model:
             self._prediction_model = rust_module().compile_model(_model_bytes)
         except Exception as exc:
             raise map_exception(exc) from exc
-        # allow-list (a): a reloaded model reads its training table kind from
-        # the compiled payload instead of re-parsing the saved bytes.
         self._training_table_kind = (
             self._prediction_model.training_table_kind
             if _training_table_kind is None
@@ -370,7 +368,6 @@ class Model:
         # returned payload has the model-based predict column schema, so
         # shape_predict_response is unchanged.
         if interval == "conformal":
-            # allow-list (a): FFI input validation.
             if (training_data is None) == (calibration is None):
                 raise ValueError(
                     'interval="conformal" requires exactly one of training_data= '
@@ -389,14 +386,6 @@ class Model:
                     )
                 else:
                     cal_headers, cal_rows, _ = normalize_table(calibration)
-                    opts_json = rust_module().build_model_predict_payload_json(
-                        self._prediction_model,
-                        headers,
-                        rows,
-                        conformal_level,
-                        covariance_mode,
-                        observation_interval,
-                    )
                     payload = rust_module().predict_table_conformal(
                         self._prediction_model,
                         headers,
@@ -404,7 +393,8 @@ class Model:
                         cal_headers,
                         cal_rows,
                         conformal_level,
-                        opts_json,
+                        covariance_mode,
+                        observation_interval,
                     )
             except Exception as exc:
                 raise map_exception(exc) from exc
@@ -555,17 +545,14 @@ class Model:
         ``observation_interval`` mirror :meth:`predict` (CLI<->Python parity
         with ``gam predict --covariance-mode``).
         """
-        options: dict[str, Any] = {"interval": interval}
-        if covariance_mode is not None:
-            options["covariance_mode"] = covariance_mode
-        if observation_interval:
-            options["observation_interval"] = observation_interval
         try:
             rust = rust_module()
             result = rust.predict_array(
                 self._prediction_model,
                 rust.numeric_matrix_f64(X, "X"),
-                json.dumps(options),
+                interval,
+                covariance_mode,
+                observation_interval,
             )
         except Exception as exc:
             raise map_exception(exc) from exc
@@ -576,8 +563,6 @@ class Model:
             # response-scale `posterior_mean` column as `(n, 1)`; drop the
             # trailing axis. A joint expectile fit's point is its `(n, K)`
             # level curves, returned as is.
-            import numpy as np
-
             result = np.asarray(result)
             return result.reshape(-1) if result.shape[1] == 1 else result
         return result
@@ -1058,7 +1043,6 @@ class Model:
             html = rust_module().report_html(self._prediction_model)
         except Exception as exc:
             raise map_exception(exc) from exc
-        # allow-list (a): FFI response marshaling for optional file output.
         if path is None:
             return str(html)
         Path(path).write_text(html, encoding="utf-8")
@@ -1074,13 +1058,8 @@ class Model:
         """Draw from the model's posterior with NUTS."""
         headers, rows, _ = normalize_table(data)
         try:
-            ffi = rust_module()
-            options_json = ffi.build_sample_payload_json(samples, seed)
-            payload = ffi.sample_table(
-                self._prediction_model,
-                headers,
-                rows,
-                options_json,
+            payload = rust_module().sample_table(
+                self._prediction_model, headers, rows, samples, seed
             )
         except Exception as exc:
             raise map_exception(exc) from exc
@@ -1269,46 +1248,28 @@ class Model:
     ) -> Any:
         """Covariance-aware pairwise difference smooths (Rust-backed)."""
         template: dict[str, str] = {}
-        # allow-list (a): FFI input marshaling for an optional template row.
         if data is not None:
             headers, rows, _ = normalize_table(data)
-            # allow-list (a): FFI input marshaling for empty prediction tables.
             if rows:
                 first = rows[0]
-                # allow-list (a): FFI payload marshaling.
                 template = dict(zip(headers, map(str, first), strict=True))
         try:
-            # allow-list (a): FFI optional argument marshaling.
-            group_arg = str(group) if group is not None else None
-            # allow-list (a): FFI payload sequence marshaling.
-            pairs_arg = (
-                list(map(lambda pair: (str(pair[0]), str(pair[1])), pairs))
-                if pairs is not None
-                else None
-            )
-            # allow-list (a): FFI optional argument marshaling.
-            seed_arg = int(seed) if seed is not None else None
-            # allow-list (a): FFI optional argument marshaling.
-            template_arg = None if not template else template
-            request_json = rust_module().build_difference_smooth_request_json(
-                str(view),
-                group_arg,
-                pairs_arg,
-                int(n),
-                float(level) if level is not None else None,
-                bool(simultaneous),
-                int(n_sim) if n_sim is not None else None,
-                seed_arg,
-                bool(marginalise_random),
-                bool(group_means),
-                template_arg,
-            )
             rows_out = rust_module().difference_smooth_rows(
-                self._prediction_model, request_json
+                self._prediction_model,
+                view,
+                group,
+                None if pairs is None else [(str(a), str(b)) for a, b in pairs],
+                n,
+                level,
+                simultaneous,
+                n_sim,
+                seed,
+                marginalise_random,
+                group_means,
+                template or None,
             )
         except Exception as exc:
             raise map_exception(exc) from exc
-        # allow-list (a): FFI response marshaling for requested output type.
         if return_type == "list":
             return rows_out
         try:
@@ -1332,22 +1293,18 @@ class Model:
         prior: Any | None = None,
     ) -> "Model":
         """Return a no-refit model extended with deployment-time group levels."""
-        # allow-list (a): FFI input validation.
         if not isinstance(new_group_spec, dict):
             raise TypeError("new_group_spec must be a dict")
         try:
-            rust = rust_module()
-            # allow-list (a): FFI optional argument marshaling.
-            metadata_json = json.dumps(metadata) if metadata is not None else None
-            # allow-list (a): FFI optional argument marshaling.
-            prior_json = json.dumps(prior) if prior is not None else None
-            payload_json = rust.build_extend_group_payload_json(
-                json.dumps(new_group_spec),
-                metadata_json,
-                prior_json,
-            )
+            request = dict(new_group_spec)
+            if metadata is not None:
+                request["metadata"] = metadata
+            if prior is not None:
+                request["prior"] = prior
             model_bytes = bytes(
-                rust.extend_model_with_group(self._prediction_model, payload_json)
+                rust_module().extend_model_with_group(
+                    self._prediction_model, json.dumps(request)
+                )
             )
         except Exception as exc:
             raise map_exception(exc) from exc
@@ -1414,7 +1371,7 @@ class Model:
 
     @property
     def model_class(self) -> str:
-        return self._model_class_from_payload()
+        return self._prediction_model.predict_class_name
 
     def _class_traits(self) -> dict[str, Any]:
         return rust_module().saved_model_class_traits(self._prediction_model)
@@ -1515,8 +1472,6 @@ class Model:
             See :class:`gamfit.results.PartialEffect`. ``surface()`` reshapes any series
             of a multi-axis term onto its product grid.
         """
-        import numpy as np
-
         grid_matrix = None
         if grid is not None:
             grid_matrix = np.asarray(grid, dtype=float)
@@ -1602,7 +1557,6 @@ class Model:
         This is **not** a Bayes factor: it integrates over no prior and must
         not be read against Jeffreys / Kass-Raftery thresholds.
         """
-        # allow-list (a): FFI input validation.
         if not isinstance(other, Model):
             raise TypeError(
                 f"evidence_ratio_vs expects a gamfit.Model, got {type(other).__name__}"
@@ -1610,12 +1564,6 @@ class Model:
         return rust_module().evidence_ratio(
             self._prediction_model, other._prediction_model
         )
-
-    def _model_class_from_payload(self) -> str:
-        return self._prediction_model.predict_class_name
-
-    def _family_from_payload(self) -> str:
-        return self._prediction_model.family
 
     def diagnose(
         self,
@@ -1901,8 +1849,6 @@ class MultinomialModel:
             An ``(n_draws, n_rows)`` object array of class labels (strings from
             :attr:`classes_`).
         """
-        import numpy as np
-
         n_draws = int(n_draws)
         if n_draws < 1:
             raise ValueError(f"n_draws must be >= 1, got {n_draws}")

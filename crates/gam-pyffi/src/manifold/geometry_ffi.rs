@@ -4419,10 +4419,8 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(is_multinomial_family_name, module)?)?;
     module.add("RESPONSE_GEOMETRY_SCHEMA", RESPONSE_GEOMETRY_SCHEMA)?;
     module.add_function(wrap_pyfunction!(saved_model_class_traits, module)?)?;
-    module.add_function(wrap_pyfunction!(build_extend_group_payload_json, module)?)?;
     module.add_function(wrap_pyfunction!(extend_model_with_group, module)?)?;
     module.add_function(wrap_pyfunction!(validate_formula_json, module)?)?;
-    module.add_function(wrap_pyfunction!(build_model_predict_payload_json, module)?)?;
     module.add_function(wrap_pyfunction!(predict_table, module)?)?;
     module.add_function(wrap_pyfunction!(transformation_score_table, module)?)?;
     module.add_function(wrap_pyfunction!(latent_conditional_residual_table, module)?)?;
@@ -4442,7 +4440,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
         competing_risks_cif_from_predictions,
         module
     )?)?;
-    module.add_function(wrap_pyfunction!(build_sample_payload_json, module)?)?;
     module.add_function(wrap_pyfunction!(
         build_analytic_penalty_registry_json,
         module
@@ -4450,10 +4447,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(sample_table, module)?)?;
     module.add_function(wrap_pyfunction!(affine_design_table, module)?)?;
     module.add_function(wrap_pyfunction!(affine_design_array, module)?)?;
-    module.add_function(wrap_pyfunction!(
-        build_difference_smooth_request_json,
-        module
-    )?)?;
     module.add_function(wrap_pyfunction!(
         crate::manifold::manifold_sae_coercion::sae_flat_block_assignment,
         module
@@ -6605,20 +6598,16 @@ fn validate_formula_dataset_json_impl(
         .map_err(|err| format!("failed to serialize validation payload: {err}"))
 }
 
-fn predict_encoded_table_configured_impl(
+fn predict_encoded_table_impl(
     model: &FittedModel,
     source: EncodedDataset,
-    interval: Option<f64>,
-    covariance_mode: Option<String>,
-    observation_interval: Option<bool>,
-    time_grid: Option<Vec<f64>>,
+    mut options: PyPredictOptions,
 ) -> Result<TablePrediction, PredictError> {
     let model_class = model.predict_model_class();
-    parse_covariance_mode(covariance_mode.as_deref()).map_err(PredictError::Other)?;
     // A survival prediction evaluates every row at the caller's own times when it
     // supplies them (a study reads each row's own follow-up window, not the
     // whole training range) and at the model's default grid otherwise.
-    let time_grid = match time_grid {
+    options.time_grid = match options.time_grid {
         None => default_survival_time_grid_from_model(model, &source).map_err(PredictError::Other)?,
         Some(times) => {
             if !matches!(model_class, PredictModelClass::Survival) {
@@ -6633,12 +6622,6 @@ fn predict_encoded_table_configured_impl(
             }
             Some(times)
         }
-    };
-    let options = PyPredictOptions {
-        interval,
-        time_grid,
-        covariance_mode,
-        observation_interval,
     };
     let expected_names = required_prediction_columns(model).map_err(PredictError::Other)?;
     let present_names = source.headers.iter().cloned().collect::<BTreeSet<_>>();
@@ -6658,15 +6641,14 @@ fn predict_encoded_table_configured_impl(
 fn predict_array_impl(
     model: &FittedModel,
     x: ArrayView2<'_, f64>,
-    options_json: Option<&str>,
+    options: &PyPredictOptions,
 ) -> Result<Array2<f64>, String> {
     let model_class = model.predict_model_class();
     let dataset = dataset_from_x_array_with_model_schema(&model, x)?;
     if matches!(model_class, PredictModelClass::Survival) {
         return Err("predict_array does not support survival prediction payloads".to_string());
     }
-    let options = parse_predict_options(options_json)?;
-    let (columns, _provenance) = predict_columns(&model, dataset, &options)?;
+    let (columns, _provenance) = predict_columns(&model, dataset, options)?;
     // Parity with `predict()` (#1537): with no interval requested, return the
     // single response-scale point column as an `(n, 1)` array — the Python
     // wrapper ravels it to the documented 1-D response-scale prediction vector.
@@ -6772,7 +6754,7 @@ fn predict_columns(
         // `conditional` in the result-owned provenance below — never an ad
         // hoc scan label, never an unlabeled substitution.
         if options.interval.is_some()
-            && parse_covariance_mode(options.covariance_mode.as_deref())?
+            && options.covariance_mode
                 == Some(gam_predict::InferenceCovarianceMode::SmoothingCorrected)
         {
             return Err(
@@ -6818,7 +6800,7 @@ fn predict_columns(
             // confidence band uses `se` alone; the observation band inflates by
             // σ². Both scale with σ², so both read the same Student-t `z`.
             // Identity link means no response-scale transform is needed.
-            if options.observation_interval.unwrap_or(false) {
+            if options.observation_interval {
                 let obs_se: Vec<f64> = se
                     .iter()
                     .map(|s| (s * s + fit.sigma2).max(0.0).sqrt())
@@ -6924,7 +6906,7 @@ fn predict_columns(
     // `summary()` prices its SEs from), never a silent substitution: the
     // result carries the resolved source (#2296, #2779). An explicit mode is
     // a requirement and refuses when the fit cannot supply it.
-    let covariance_mode = parse_covariance_mode(options.covariance_mode.as_deref())?
+    let covariance_mode = options.covariance_mode
         .unwrap_or_else(|| fit.published_covariance_mode());
     // V∞ §5: price the measure-jet terms' off-support ignorance over the RAW rows;
     // the predict input above clips the design input to the training ranges.
@@ -6939,7 +6921,7 @@ fn predict_columns(
     let request = gam_predict::interval_policy::PredictionRequest {
         interval: options.interval,
         covariance_mode,
-        observation_interval: options.observation_interval.unwrap_or(false),
+        observation_interval: options.observation_interval,
         // Weighted-Gaussian observation band is heteroscedastic in the per-row
         // prior weight `Var(y_i) = σ̂²/w_i` (#2077); unweighted fits pass `None`
         // and stay byte-identical.
@@ -7075,9 +7057,9 @@ fn predict_encoded_table_conformal_impl(
     source: EncodedDataset,
     calibration_source: EncodedDataset,
     conformal_level: f64,
-    options_json: Option<&str>,
+    covariance_mode: Option<gam_predict::InferenceCovarianceMode>,
+    observation_interval: bool,
 ) -> Result<PredictionPayload, String> {
-    let options = parse_predict_options(options_json)?;
     let dataset = dataset_with_model_schema_from_encoded(&model, &source)?;
     let calibration = dataset_with_model_schema_from_encoded(&model, &calibration_source)?;
     let test_col_map = dataset.column_map();
@@ -7114,8 +7096,8 @@ fn predict_encoded_table_conformal_impl(
             noise_offset: &calibration_noise_offset,
         },
         conformal_level,
-        parse_covariance_mode(options.covariance_mode.as_deref())?,
-        options.observation_interval.unwrap_or(false),
+        covariance_mode,
+        observation_interval,
     )?;
     Ok(PredictionPayload {
         columns,
@@ -7494,15 +7476,11 @@ fn prediction_payload_into_py(py: Python<'_>, payload: PredictionPayload) -> PyR
     Ok(out.into_any().unbind())
 }
 
-fn parse_sample_options(options_json: Option<&str>) -> Result<PySampleOptions, String> {
-    match options_json {
-        Some(raw) if !raw.trim().is_empty() => serde_json::from_str(raw)
-            .map_err(|err| format!("failed to parse sample options json: {err}")),
-        _ => Ok(PySampleOptions::default()),
-    }
-}
-
-fn resolve_nuts_config(model: &FittedModel, options: PySampleOptions) -> NutsConfig {
+fn resolve_nuts_config(
+    model: &FittedModel,
+    samples: Option<usize>,
+    seed: Option<u64>,
+) -> NutsConfig {
     // Mirror the CLI's adaptive sizing: NUTS draws needed grow with the
     // coefficient count, so we anchor on the saved beta length.
     let n_base_params = model
@@ -7512,8 +7490,8 @@ fn resolve_nuts_config(model: &FittedModel, options: PySampleOptions) -> NutsCon
         .unwrap_or(0);
     let adaptive = NutsConfig::for_dimension(n_base_params);
     NutsConfig {
-        n_samples: options.samples.unwrap_or(adaptive.n_samples),
-        seed: options.seed.unwrap_or(adaptive.seed),
+        n_samples: samples.unwrap_or(adaptive.n_samples),
+        seed: seed.unwrap_or(adaptive.seed),
         ..adaptive
     }
 }

@@ -3685,117 +3685,36 @@ fn term_blocks_for_model(
 fn difference_smooth_rows(
     py: Python<'_>,
     model: PyRef<'_, PyFittedModel>,
-    request_json: String,
+    view: String,
+    group: Option<String>,
+    pairs: Option<Vec<(String, String)>>,
+    n: usize,
+    level: Option<f64>,
+    simultaneous: bool,
+    n_sim: Option<usize>,
+    seed: Option<u64>,
+    marginalise_random: bool,
+    group_means: bool,
+    template: Option<BTreeMap<String, String>>,
 ) -> PyResult<PyObject> {
+    let request = gam::inference::difference_smooth::DifferenceSmoothRequest {
+        view,
+        group,
+        pairs,
+        n,
+        level,
+        simultaneous,
+        n_sim,
+        seed,
+        marginalise_random,
+        group_means,
+        template,
+    };
     let model = Arc::clone(&model.model);
     let rows = detach_py_result(py, "difference_smooth_rows", move || {
-        let raw = difference_smooth_json_impl(&model, &request_json)?;
-        serde_json::from_str::<Vec<serde_json::Map<String, serde_json::Value>>>(&raw)
-            .map_err(|err| format!("failed to parse difference_smooth rows json: {err}"))
+        difference_smooth_impl(&model, request)
     })?;
-    difference_smooth_rows_to_py(py, rows)
-}
-
-fn difference_smooth_rows_to_py(
-    py: Python<'_>,
-    rows: Vec<serde_json::Map<String, serde_json::Value>>,
-) -> PyResult<PyObject> {
-    let out = PyList::empty(py);
-    for row in rows {
-        let py_row = PyDict::new(py);
-        for (key, value) in row {
-            py_dict_set_json_value(py, &py_row, &key, value)?;
-        }
-        out.append(py_row)?;
-    }
-    Ok(out.unbind().into_any())
-}
-
-fn py_dict_set_json_value(
-    py: Python<'_>,
-    dict: &Bound<'_, PyDict>,
-    key: &str,
-    value: serde_json::Value,
-) -> PyResult<()> {
-    match value {
-        serde_json::Value::Null => dict.set_item(key, py.None()),
-        serde_json::Value::Bool(value) => dict.set_item(key, value),
-        serde_json::Value::Number(value) => py_dict_set_json_number(dict, key, value),
-        serde_json::Value::String(value) => dict.set_item(key, value),
-        serde_json::Value::Array(values) => {
-            let list = PyList::empty(py);
-            for value in values {
-                py_list_append_json_value(py, &list, value)?;
-            }
-            dict.set_item(key, list)
-        }
-        serde_json::Value::Object(values) => {
-            let nested = PyDict::new(py);
-            for (nested_key, nested_value) in values {
-                py_dict_set_json_value(py, &nested, &nested_key, nested_value)?;
-            }
-            dict.set_item(key, nested)
-        }
-    }
-}
-
-fn py_dict_set_json_number(
-    dict: &Bound<'_, PyDict>,
-    key: &str,
-    value: serde_json::Number,
-) -> PyResult<()> {
-    if let Some(value) = value.as_i64() {
-        dict.set_item(key, value)
-    } else if let Some(value) = value.as_u64() {
-        dict.set_item(key, value)
-    } else if let Some(value) = value.as_f64() {
-        dict.set_item(key, value)
-    } else {
-        Err(PyValueError::new_err(
-            "difference_smooth row contains an unsupported JSON number",
-        ))
-    }
-}
-
-fn py_list_append_json_value(
-    py: Python<'_>,
-    list: &Bound<'_, PyList>,
-    value: serde_json::Value,
-) -> PyResult<()> {
-    match value {
-        serde_json::Value::Null => list.append(py.None()),
-        serde_json::Value::Bool(value) => list.append(value),
-        serde_json::Value::Number(value) => py_list_append_json_number(list, value),
-        serde_json::Value::String(value) => list.append(value),
-        serde_json::Value::Array(values) => {
-            let nested = PyList::empty(py);
-            for value in values {
-                py_list_append_json_value(py, &nested, value)?;
-            }
-            list.append(nested)
-        }
-        serde_json::Value::Object(values) => {
-            let nested = PyDict::new(py);
-            for (nested_key, nested_value) in values {
-                py_dict_set_json_value(py, &nested, &nested_key, nested_value)?;
-            }
-            list.append(nested)
-        }
-    }
-}
-
-fn py_list_append_json_number(list: &Bound<'_, PyList>, value: serde_json::Number) -> PyResult<()> {
-    if let Some(value) = value.as_i64() {
-        list.append(value)
-    } else if let Some(value) = value.as_u64() {
-        list.append(value)
-    } else if let Some(value) = value.as_f64() {
-        list.append(value)
-    } else {
-        Err(PyValueError::new_err(
-            "difference_smooth row contains an unsupported JSON number",
-        ))
-    }
+    json_value_to_py(py, &rows)
 }
 
 /// Marshalling for [`gam::inference::shared_precision::shared_precision_updates`]
