@@ -4725,7 +4725,7 @@ pub fn upgrade_custom_family_joint_hyper_mode_shared<
         return Err(CustomFamilyError::InvalidInput {
             context: "upgrade_custom_family_joint_hyper_mode_shared",
             reason: format!(
-                "owned coefficient mode belongs to a different hyperpoint:                  rho_match={same_rho}, family_hyper_match={same_hyper_values}"
+                "owned coefficient mode belongs to a different hyperpoint: rho_match={same_rho}, family_hyper_match={same_hyper_values}"
             ),
         });
     }
