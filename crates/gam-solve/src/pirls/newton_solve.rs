@@ -449,8 +449,6 @@ pub(super) fn jeffreys_pirls_diagnostics_and_hessian_from_factor(
         op.hphi_at_mode()?,
     ))
 }
-    Ok((hat_diag, op.jeffreys_logdet(), eta_score, hphi))
-}
 
 pub(crate) fn certify_positive_semidefinite_hessian(
     hess: &Array2<f64>,
