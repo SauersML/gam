@@ -17,16 +17,10 @@ under the matched alternative, and fits every library to both. A rep records,
 per hypothesis, the p-value each library reports for the tested term on each
 surface it has:
 
-  gamfit.wald  ``summary().smooth_terms[...]["p_value"]``, the headline
-               ``summary()`` p-value: for a penalized smooth the
-               variance-component score test of ``f = 0`` (Lin 1997; Zhang &
-               Lin 2003), for a random effect the variance-component score
-               test of ``sigma^2 = 0`` (Lin 1997), each referred to its exact
-               weighted chi-square law. The surface key predates the score
-               tests; it names the ``summary()`` table, not the statistic.
-  gamfit.lr    ``smooth_significance(data)[...]["p_value_corrected"]``: the
-               per-term likelihood-ratio test from a constrained null refit,
-               the value that method documents as its headline.
+  gamfit.wald  ``summary().smooth_terms[...]["p_value"]``: the
+               variance-component test of a penalized smooth or a random
+               effect. The surface key predates these tests; it names the
+               ``summary()`` table, not the statistic.
   gamfit.coef  ``summary().parametric_terms[...]["p_value"]``: the linear
                term's reported test. A ridged slope (the default) reports the
                variance-component score test of its ridge, not the shrunk
@@ -35,7 +29,7 @@ surface it has:
   pygam_gs.*   the default fixed lambda and with ``gridsearch`` respectively.
 
 A surface a library has no counterpart for is not in ``expected_surfaces``
-(pyGAM has no ``ti``, random effect or negative binomial, and no LR test). A
+(pyGAM has no ``ti``, random effect or negative binomial). A
 surface that is expected but produced no p-value is recorded under ``missing``
 with the reason, and a fit that raised under ``errors``. The report counts both
 as unusable reps; it never drops them.
@@ -135,10 +129,10 @@ def expected_surfaces(lib: str, family: str, null: str) -> tuple[str, ...]:
     if lib == "gamfit":
         if null == "linear":
             return ("coef",)
-        # A factor or random effect is a penalized term, so both of gamfit's
-        # smooth-term surfaces are expected to cover it. A surface that has no
-        # row for it is recorded as missing, not left out of the table.
-        return ("wald", "lr")
+        # A factor or random effect is a penalized term, so the smooth-term
+        # table is expected to cover it. A missing row is recorded as missing,
+        # not left out of the table.
+        return ("wald",)
     if family not in PYGAM_FAMILY or null not in PYGAM_TERMS:
         return ()
     return ("wald",)
@@ -226,8 +220,8 @@ def make_data(
 
 # --- gamfit ------------------------------------------------------------------
 
-# Name of the tested term's row in gamfit's tables (``summary().smooth_terms``,
-# ``smooth_significance`` and ``summary().parametric_terms``), per null structure.
+# Name of the tested term's row in gamfit's tables (``summary().smooth_terms``
+# and ``summary().parametric_terms``), per null structure.
 GAMFIT_TARGET = {
     "smooth": "s(x2)",
     "concurvity": "s(x2)",
@@ -267,12 +261,6 @@ def gamfit_pvalues(
                 row = _row(list(summary.smooth_terms), target)
                 extra["wald_edf"] = row.get("edf")
                 p = row.get("p_value")
-            elif surface == "lr":
-                rows = model.smooth_significance(table)
-                row = _row(list(rows), target)
-                p = row["p_value_corrected"]
-                extra["lr_source"] = row.get("reference_source")
-                extra["lr_provenance"] = row.get("correction_provenance")
             else:
                 row = _row(list(summary.parametric_terms), target)
                 extra["coef_statistic"] = row.get("statistic")

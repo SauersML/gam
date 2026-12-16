@@ -97,7 +97,7 @@ use gam_solve::estimate::SmoothPValueUnavailable;
 /// reaching across crates for it.
 pub use gam_solve::model_types::InferenceCovarianceMode;
 use gam_terms::inference::formula_dsl::parse_formula;
-use gam_terms::inference::smooth_test::SmoothTestResult;
+use gam_terms::inference::smooth_score_test::SmoothTestResult;
 use gam_terms::smooth::{
     PenaltyBlockInfo, TermCollectionDesign, TermCollectionSpec, build_term_collection_design,
 };

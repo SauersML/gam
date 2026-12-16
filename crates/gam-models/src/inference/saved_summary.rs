@@ -1298,16 +1298,9 @@ pub struct SummaryCoefficientRow {
 /// boundary null is not a Wald χ²; see
 /// `gam_terms::inference::random_effect_test`), with `ref_df` its effective
 /// d.f.; penalized smooth terms carry the
-/// variance-component score test's `chi_sq` / `p_value`. The shape mirrors the
-/// CLI's `SmoothTermSummary`.
-///
-/// This `p_value` is the score test at the fitted smoothing parameters. The summary table is
-/// built from a saved model without the training rows, so it cannot run the
-/// per-term constrained refits the second-order test needs. The
-/// **second-order-accurate, Bartlett-corrected likelihood-ratio** p-value is
-/// computed on demand by `smooth_term_lr_inference_json` (Python
-/// `Model.smooth_significance(data)`), which auto-applies the exact Lawley
-/// factor whenever the family carries closed-form cumulant jets (#939/#1063).
+/// variance-component test's `chi_sq` / `p_value`
+/// (`gam_terms::inference::smooth_score_test`). The shape mirrors the CLI's
+/// `SmoothTermSummary`.
 #[derive(Serialize)]
 pub struct SummarySmoothTermRow {
     pub name: String,

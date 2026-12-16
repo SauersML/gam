@@ -3069,33 +3069,6 @@ fn curvature_inference_json(
     })
 }
 
-/// #1063 per-term LR significance report for every penalized smooth term:
-/// `statistic_lr`, `ref_df`, `bartlett_factor`, `statistic_corrected`,
-/// `p_value_uncorrected`, `p_value_corrected`, `correction_provenance`
-/// (`"lawley_lr_fixed_lambda"` | `"none"`), and exactly one of `p_value`,
-/// `p_value_upper_bound` or `unavailable_reason` (with `unavailable_message`).
-/// Every row carries every key.
-///
-/// Unlike `summary_json` (Wood rank-truncated **Wald** χ²), this computes a
-/// genuine **likelihood-ratio** statistic by a constrained refit dropping each
-/// smooth term, then magic-Bartlett-corrects it with the exact Lawley factor.
-/// Needs the model's training data (`headers`/`rows`) for the per-term null
-/// refits, exactly as `curvature_inference_json` does.
-#[pyfunction]
-fn smooth_term_lr_inference_json(
-    py: Python<'_>,
-    model: PyRef<'_, PyFittedModel>,
-    headers: Vec<String>,
-    rows: PyRef<'_, PyEncodedTable>,
-) -> PyResult<String> {
-    let model = Arc::clone(&model.model);
-    rows.require_headers(&headers).map_err(py_value_error)?;
-    let dataset = rows.dataset.clone();
-    detach_py_result(py, "smooth_term_lr_inference_json", move || {
-        smooth_term_lr_inference_dataset_json_impl(&model, dataset)
-    })
-}
-
 /// #2774 on-demand per-smooth basis-adequacy report: `basis_dim`,
 /// `nullspace_dim`, `enrichment_dim`, `enrichment_rank`, `statistic`,
 /// `p_value`, `provenance`.
@@ -3104,7 +3077,7 @@ fn smooth_term_lr_inference_json(
 /// this recomputes the report, which means refitting at the model's frozen spec
 /// — the residual lack-of-fit score is a function of converged IRLS row state a
 /// saved model does not carry. Same data requirement, and for the same reason,
-/// as `smooth_term_lr_inference_json`.
+/// as `curvature_inference_json`.
 #[pyfunction]
 fn basis_adequacy_json(
     py: Python<'_>,

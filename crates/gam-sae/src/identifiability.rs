@@ -935,8 +935,8 @@ pub struct FittedAtom {
 /// Gauss–Newton observation weight `w_i = a_ik²` (the assignment mass enters the
 /// channel linearly, so the normal-equation weight is its square), and
 /// dispersion the fitted reconstruction dispersion. That is an ordinary
-/// penalized WLS smooth — exactly what [`gam_solve::inference::riesz`],
-/// [`gam_terms::inference::lawley`], and the κ-profile machinery consume. The
+/// penalized WLS smooth — exactly what [`gam_solve::inference::riesz`] and the
+/// κ-profile machinery consume. The
 /// channel `j` is the atom's dominant decoder output direction (largest column
 /// norm of `B_k`), i.e. the channel that carries the atom's signal.
 #[derive(Debug, Clone)]

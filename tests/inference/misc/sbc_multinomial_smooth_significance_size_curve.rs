@@ -29,7 +29,7 @@ use gam::families::multinomial::{
     MultinomialFitRequest, MultinomialSavedModel, MultinomialSmoothContrast,
     fit_penalized_multinomial_formula,
 };
-use gam::terms::inference::smooth_test::SmoothTestResult;
+use gam::terms::inference::smooth_score_test::SmoothTestResult;
 use gam::{FitConfig, encode_recordswith_inferred_schema, init_parallelism};
 use gam_test_support::calibration::CalibrationRng;
 use rayon::prelude::*;

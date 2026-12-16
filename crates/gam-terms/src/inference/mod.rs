@@ -9,10 +9,7 @@
 pub mod automatic_formula;
 pub mod basis_adequacy;
 pub mod formula_dsl;
-pub mod higher_order;
-pub mod lawley;
 pub mod random_effect_test;
 pub mod smooth_score_test;
-pub mod smooth_test;
-mod variance_component_lr;
 pub mod structure_evidence;
+mod variance_component_lr;

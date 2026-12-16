@@ -3918,7 +3918,7 @@ where
             // matrix) AND corrupts the frequentist covariance `Ve = F·H⁻¹·φ`
             // (since (F_sym)·H⁻¹ ≠ H⁻¹·X'WX·H⁻¹) AND distorts the
             // Wood-corrected reference d.f. `tr(F_jj)² / tr(F_jj²)` consumed
-            // by `smooth_test::reference_df` (tr(F²) ≠ tr(F_sym²) in general).
+            // by `edf1` (tr(F²) ≠ tr(F_sym²) in general).
             // See issue #1027.
             let f_mat = posterior_factor.solve_matrix(&xwx).map_err(|error| {
                 EstimationError::RemlOptimizationFailed(format!(

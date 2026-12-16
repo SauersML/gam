@@ -1,9 +1,6 @@
-//! Python boundary for the landed inference instruments that previously had no
-//! user-facing caller: the anytime-valid structure-discovery e-process / e-BH
-//! certificate (issue #984) and the Lawley likelihood-ratio Bartlett correction
-//! (issue #939).
+//! Python boundary for inference instruments, among them the anytime-valid
+//! structure-discovery e-process / e-BH certificate (issue #984).
 //!
-//! Design discipline:
 //! * **#984 is safe-by-construction.** The predictability contract that makes
 //!   the e-process a supermartingale under H0 (the alternative dictionary must
 //!   be fit on data strictly *before* the shard whose null sup is being
@@ -14,25 +11,12 @@
 //!   caller hands in the previous dictionary's likelihood and the gate folds it
 //!   in. This is the explicit research instrument the SAE structure search and
 //!   any user-level atom-existence test route through.
-//! * **#939 is an explicit LR instrument, not an auto-magic Wald rewrite.** The
-//!   Lawley factor `c = E[W]/d` corrects the *likelihood-ratio* statistic; the
-//!   summary-table smooth term test reports a *Wald* χ², a different statistic.
-//!   Silently dividing a Wald statistic by an LR Bartlett factor would be
-//!   unprincipled, so the correction is exposed as a clean explicit call that
-//!   takes the tested block's design, family/η, optional penalty, reference
-//!   d.f., and the observed LR statistic, and returns the factor plus the
-//!   corrected statistic and p-value. (See #939 follow-up issue for why the
-//!   summary path cannot auto-apply it without a per-term LR refit.)
 
 use ndarray::{Array1, Array2, ArrayView2};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use gam::inference::full_conformal_glm::{ConformalGlmFamily, GlmFullConformalSubstrate};
-use gam::inference::lawley::{
-    RhoPenaltyComponent, RowExpectedJets, RowKappas, lawley_lr_bartlett_factor,
-    lawley_lr_correction_estimated_lambda,
-};
 use gam::inference::riesz::{RieszInput, SmoothFunctional, debias_with_dense_hessian};
 use gam::inference::structure_evidence::{
     AtomBirthGate, CandidateProbe, ClaimKind, GateVerdict, ProbePlan, StructureCertificate,
@@ -42,7 +26,6 @@ use gam::inference::structure_evidence::{
     select_probe_by_expected_evidence as core_select_probe_by_expected_evidence,
     split_likelihood_log_e_value,
 };
-use gam::probability::chi_square_sf;
 use gam::terms::sae::inference::atom_shape_race::{
     AtomShapeRaceVerdict, matched_control_verdicts, run_atom_shape_race,
     shape_reconstruction_rank_edge, validate_control_mean_l0,
@@ -420,269 +403,6 @@ pub(crate) fn plan_probe_for_contested_claim<'py>(
         return Ok(None);
     };
     probe_plan_to_pydict(py, plan, &probes).map(Some)
-}
-
-// ───────────────────────────────────────────────────────────────────────────
-// #939 — Lawley likelihood-ratio Bartlett correction
-// ───────────────────────────────────────────────────────────────────────────
-
-/// Build the per-row expected cumulants for a one-predictor-channel GLM family
-/// at linear predictor `eta` (canonical closed-form jets; issue #939).
-fn row_kappas_for_family(family: &str, eta: f64, dispersion: f64) -> PyResult<RowKappas> {
-    let jets: RowExpectedJets = match family {
-        "gaussian" => RowExpectedJets::gaussian_identity(dispersion),
-        "poisson" => RowExpectedJets::poisson_log(eta),
-        "binomial" => RowExpectedJets::binomial_logit(eta),
-        "gamma" => RowExpectedJets::gamma_log(eta, dispersion),
-        other => {
-            return Err(py_value_error(format!(
-                "lawley_bartlett: unknown family {other:?}; expected one of \
-                 \"gaussian\" (identity), \"poisson\" (log), \"binomial\" (logit), \
-                 \"gamma\" (log)"
-            )));
-        }
-    };
-    jets.kappas().map_err(py_value_error)
-}
-
-/// Lawley likelihood-ratio Bartlett correction for a smooth/parametric block
-/// (issue #939). The Lawley factor `c = E[W]/d = 1 + (ε_k − ε_{k−q})/d` makes
-/// the `χ²_d` reference of the LR statistic `W` second-order accurate
-/// (`O(n⁻²)` size error instead of `O(n⁻¹)`).
-///
-/// Inputs:
-/// * `design` — the `n × k` model design, the tested block being
-///   `design[:, tested_start:tested_end]`.
-/// * `family`, `eta` — the GLM family (`"gaussian"`/`"poisson"`/`"binomial"`/
-///   `"gamma"`) and the per-row linear predictor `η` at the NULL fit (length
-///   `n`); Lawley's ε is an expectation evaluated at the null.
-/// * `tested_start`, `tested_end` — the column range under test (`H0`: those
-///   coefficients are zero).
-/// * `ref_df` — the LR reference degrees of freedom `d`.
-/// * `penalty` — optional `k × k` quadratic penalty `S_λ` folded into the
-///   information (valid for nulls with `S_λ β₀ = 0`).
-/// * `dispersion` — the family dispersion φ (Gaussian σ², Gamma φ; 1 for
-///   Poisson/Binomial).
-/// * `prior_weights` — optional per-row weights (e.g. binomial trial counts).
-/// * `lr_statistic` — optional observed LR statistic to correct; when given,
-///   the result also carries `corrected_statistic = lr_statistic / c` and the
-///   corrected `χ²_d` `p_value`.
-///
-/// Returns `{"bartlett_factor", "mean_shift", "ref_df", ["corrected_statistic",
-/// "p_value_corrected", "p_value_uncorrected"]}`.
-#[pyfunction]
-#[pyo3(signature = (
-    design, family, eta, tested_start, tested_end, ref_df,
-    penalty = None, dispersion = 1.0, prior_weights = None, lr_statistic = None
-))]
-pub(crate) fn lawley_bartlett_factor<'py>(
-    py: Python<'py>,
-    design: numpy::PyReadonlyArray2<'py, f64>,
-    family: &str,
-    eta: numpy::PyReadonlyArray1<'py, f64>,
-    tested_start: usize,
-    tested_end: usize,
-    ref_df: f64,
-    penalty: Option<numpy::PyReadonlyArray2<'py, f64>>,
-    dispersion: f64,
-    prior_weights: Option<numpy::PyReadonlyArray1<'py, f64>>,
-    lr_statistic: Option<f64>,
-) -> PyResult<Bound<'py, PyDict>> {
-    let x = design.as_array();
-    let eta_view = eta.as_array();
-    let n = x.nrows();
-    if eta_view.len() != n {
-        return Err(py_value_error(format!(
-            "lawley_bartlett: eta has {} entries for {n} design rows",
-            eta_view.len()
-        )));
-    }
-    let weights: Option<Array1<f64>> = match prior_weights {
-        Some(w) => {
-            let wv = w.as_array();
-            if wv.len() != n {
-                return Err(py_value_error(format!(
-                    "lawley_bartlett: prior_weights has {} entries for {n} design rows",
-                    wv.len()
-                )));
-            }
-            Some(wv.to_owned())
-        }
-        None => None,
-    };
-    let mut kappas: Vec<RowKappas> = Vec::with_capacity(n);
-    for i in 0..n {
-        let mut k = row_kappas_for_family(family, eta_view[i], dispersion)?;
-        if let Some(w) = weights.as_ref() {
-            k = k.weighted(w[i]);
-        }
-        kappas.push(k);
-    }
-    let penalty_owned = penalty.map(|p| p.as_array().to_owned());
-    let factor = lawley_lr_bartlett_factor(
-        x,
-        &kappas,
-        penalty_owned.as_ref().map(|p| p.view()),
-        tested_start..tested_end,
-        ref_df,
-    )
-    .map_err(py_value_error)?;
-
-    let out = PyDict::new(py);
-    out.set_item("bartlett_factor", factor)?;
-    // c = 1 + Δε/d  ⟹  Δε = (c − 1)·d.
-    out.set_item("mean_shift", (factor - 1.0) * ref_df)?;
-    out.set_item("ref_df", ref_df)?;
-    if let Some(stat) = lr_statistic {
-        if !(stat.is_finite() && stat >= 0.0) {
-            return Err(py_value_error(format!(
-                "lawley_bartlett: lr_statistic must be finite and non-negative; got {stat}"
-            )));
-        }
-        let corrected = stat / factor;
-        out.set_item("corrected_statistic", corrected)?;
-        out.set_item("p_value_corrected", chi_square_sf(corrected, ref_df))?;
-        out.set_item("p_value_uncorrected", chi_square_sf(stat, ref_df))?;
-    }
-    Ok(out)
-}
-
-/// Estimated-λ Lawley LR Bartlett correction (issue #939 deliverable 2, the
-/// genuinely-new penalized theory piece): the ρ̂-**sampling-variation**
-/// contribution to the penalized-null Bartlett factor.
-///
-/// The plain [`lawley_bartlett_factor`] folds the penalty `S_λ` into the
-/// information at the **fitted** smoothing parameter — it is the *conditional*
-/// mean shift `Δε(ρ̂) = E[W | λ]`. When λ is **estimated**, ρ̂ = log λ̂ carries
-/// its own sampling variation and the null mean of the LR statistic picks up the
-/// second-order delta-method term
-///
-/// ```text
-/// E[W(ρ̂)] = Δε(ρ₀) + ½ Σ_{b,b'} (∂²Δε/∂ρ_b ∂ρ_{b'}) · Cov(ρ̂_b, ρ̂_{b'}) + O(·),
-/// ```
-///
-/// assembled exactly by
-/// [`gam::inference::lawley::lawley_lr_mean_shift_with_rho_variation`] from the
-/// curvature of the deterministic conditional shift in the log-smoothing
-/// parameters and the inverse REML/LAML **outer Hessian** `Cov(ρ̂)` (the #740
-/// quantity). The two pieces enter the reference differently
-/// ([`gam::inference::lawley::LawleyLrCorrection`]): the conditional shift is
-/// taken at the same λ as `d` and vanishes with it, so it is the scale
-/// `c = 1 + Δε(ρ̂)/d`; the ρ̂-variation increment `δ_ρ` does not vanish as the
-/// tested block is absorbed (`d → 0` is where `Cov(ρ̂)` is largest), so it is an
-/// additive location. The corrected reference is `c·χ²_d + δ_ρ` and the
-/// corrected statistic `max(W − δ_ρ, 0)/c`. `bartlett_factor` is therefore `c`
-/// (equal to `bartlett_factor_conditional`) and `rho_variation_shift` is `δ_ρ`.
-///
-/// Inputs mirror [`lawley_bartlett_factor`] plus:
-/// * `penalty` — the **total** fitted `S_λ = Σ_b λ_b S_b^unit` (`k × k`), the
-///   conditional anchor (required here, unlike the conditional entry point).
-/// * `components` — a list of `k × k` component penalties `S_b` at their fitted
-///   scale (`λ_b · S_b^unit`); `∂S_λ/∂ρ_b = S_b`. One per smoothing parameter.
-/// * `rho_cov` — the `m × m` sampling covariance `Cov(ρ̂)` of the `m`
-///   log-smoothing parameters (the regularized inverse REML outer Hessian).
-///
-/// Returns `{"bartlett_factor", "bartlett_factor_conditional",
-/// "rho_variation_shift", "mean_shift", "mean_shift_conditional", "ref_df",
-/// ["corrected_statistic", "p_value_corrected", "p_value_uncorrected"]}`.
-#[pyfunction]
-#[pyo3(signature = (
-    design, family, eta, tested_start, tested_end, ref_df,
-    penalty, components, rho_cov,
-    dispersion = 1.0, prior_weights = None, lr_statistic = None
-))]
-pub(crate) fn lawley_bartlett_factor_estimated_lambda<'py>(
-    py: Python<'py>,
-    design: numpy::PyReadonlyArray2<'py, f64>,
-    family: &str,
-    eta: numpy::PyReadonlyArray1<'py, f64>,
-    tested_start: usize,
-    tested_end: usize,
-    ref_df: f64,
-    penalty: numpy::PyReadonlyArray2<'py, f64>,
-    components: Vec<numpy::PyReadonlyArray2<'py, f64>>,
-    rho_cov: numpy::PyReadonlyArray2<'py, f64>,
-    dispersion: f64,
-    prior_weights: Option<numpy::PyReadonlyArray1<'py, f64>>,
-    lr_statistic: Option<f64>,
-) -> PyResult<Bound<'py, PyDict>> {
-    if !(ref_df.is_finite() && ref_df > 0.0) {
-        return Err(py_value_error(format!(
-            "lawley_bartlett_estimated: ref_df must be finite and positive; got {ref_df}"
-        )));
-    }
-    let x = design.as_array();
-    let eta_view = eta.as_array();
-    let n = x.nrows();
-    if eta_view.len() != n {
-        return Err(py_value_error(format!(
-            "lawley_bartlett_estimated: eta has {} entries for {n} design rows",
-            eta_view.len()
-        )));
-    }
-    let weights: Option<Array1<f64>> = match prior_weights {
-        Some(w) => {
-            let wv = w.as_array();
-            if wv.len() != n {
-                return Err(py_value_error(format!(
-                    "lawley_bartlett_estimated: prior_weights has {} entries for {n} design rows",
-                    wv.len()
-                )));
-            }
-            Some(wv.to_owned())
-        }
-        None => None,
-    };
-    let mut kappas: Vec<RowKappas> = Vec::with_capacity(n);
-    for i in 0..n {
-        let mut k = row_kappas_for_family(family, eta_view[i], dispersion)?;
-        if let Some(w) = weights.as_ref() {
-            k = k.weighted(w[i]);
-        }
-        kappas.push(k);
-    }
-    let penalty_owned = penalty.as_array().to_owned();
-    let comps: Vec<RhoPenaltyComponent> = components
-        .iter()
-        .map(|c| RhoPenaltyComponent {
-            s_component: c.as_array().to_owned(),
-        })
-        .collect();
-    let rho_cov_owned = rho_cov.as_array().to_owned();
-
-    // The fixed-λ factor is the reference's scale; the ρ̂-variation increment
-    // `½·tr(Hᵨᵨ Cov(ρ̂))` is its location (it does not scale with `d`).
-    let correction = lawley_lr_correction_estimated_lambda(
-        x,
-        &kappas,
-        penalty_owned.view(),
-        tested_start..tested_end,
-        &comps,
-        rho_cov_owned.view(),
-        ref_df,
-    )
-    .map_err(py_value_error)?;
-    let mean_shift_conditional = (correction.scale - 1.0) * ref_df;
-
-    let out = PyDict::new(py);
-    out.set_item("bartlett_factor", correction.scale)?;
-    out.set_item("bartlett_factor_conditional", correction.scale)?;
-    out.set_item("mean_shift", correction.mean_shift(ref_df))?;
-    out.set_item("mean_shift_conditional", mean_shift_conditional)?;
-    out.set_item("rho_variation_shift", correction.location)?;
-    out.set_item("ref_df", ref_df)?;
-    if let Some(stat) = lr_statistic {
-        if !(stat.is_finite() && stat >= 0.0) {
-            return Err(py_value_error(format!(
-                "lawley_bartlett_estimated: lr_statistic must be finite and non-negative; got {stat}"
-            )));
-        }
-        let corrected = correction.corrected_statistic(stat);
-        out.set_item("corrected_statistic", corrected)?;
-        out.set_item("p_value_corrected", chi_square_sf(corrected, ref_df))?;
-        out.set_item("p_value_uncorrected", chi_square_sf(stat, ref_df))?;
-    }
-    Ok(out)
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -1293,31 +1013,6 @@ mod tests {
         // Unknown target is a clean error, not a panic.
         assert!(riesz_functional_gradient("bogus", None, None, None, None).is_err());
     }
-
-    #[test]
-    fn lawley_factor_recovers_exponential_one_over_six_n() {
-        // Exponential (Gamma-log, φ=1), intercept-only, tested = the intercept:
-        // the null model has no parameters so ε_0 = 0 and the factor is
-        // c = 1 + ε_n/1 = 1 + 1/(6n) (the module's certified fixture).
-        for &n in &[8usize, 32] {
-            let eta = 0.4;
-            let kappas = vec![
-                RowExpectedJets::gamma_log(eta, 1.0)
-                    .kappas()
-                    .expect("kappas");
-                n
-            ];
-            let x = Array2::<f64>::ones((n, 1));
-            let factor =
-                lawley_lr_bartlett_factor(x.view(), &kappas, None, 0..1, 1.0).expect("factor");
-            let expected = 1.0 + 1.0 / (6.0 * n as f64);
-            assert!(
-                (factor - expected).abs() < 1e-10,
-                "n={n}: factor={factor} vs 1+1/(6n)={expected}"
-            );
-        }
-    }
-
     /// ORACLE FIXTURE (#939 deliverable 3, #3535): the ingredient layout the FFI
     /// passes reproduces the Exponential-rate closed form. `yᵢ ~ Exp(θ)` is a
     /// single-coefficient canonical model, `ℓ(θ) = n ln θ − θΣy`, `θ̂ = n/Σy`.
@@ -1636,11 +1331,6 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(select_probe_by_expected_evidence, module)?)?;
     module.add_function(wrap_pyfunction!(expected_resolution_budget, module)?)?;
     module.add_function(wrap_pyfunction!(plan_probe_for_contested_claim, module)?)?;
-    module.add_function(wrap_pyfunction!(lawley_bartlett_factor, module)?)?;
-    module.add_function(wrap_pyfunction!(
-        lawley_bartlett_factor_estimated_lambda,
-        module
-    )?)?;
     module.add_function(wrap_pyfunction!(skovgaard_r_star, module)?)?;
     module.add_function(wrap_pyfunction!(debiased_functional, module)?)?;
     module.add_function(wrap_pyfunction!(glm_full_conformal, module)?)?;

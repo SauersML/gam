@@ -575,7 +575,6 @@ class GamfitAdapter(Adapter):
             "save": lambda: self.model.save(path),
             "load": lambda: self.gamfit.load(path),
             "sample": lambda: self.model.sample(train, samples=SAMPLE_DRAWS, seed=0),
-            "sig": lambda: self.model.smooth_significance(train),
         }
 
 

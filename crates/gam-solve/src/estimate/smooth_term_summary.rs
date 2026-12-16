@@ -52,7 +52,7 @@ use gam_terms::inference::random_effect_test::RandomEffectTestOutcome;
 use gam_terms::inference::smooth_score_test::{
     ScoreTestScale, SmoothScoreTestInput, smooth_score_test,
 };
-use gam_terms::inference::smooth_test::SmoothTestResult;
+use gam_terms::inference::smooth_score_test::SmoothTestResult;
 use gam_terms::smooth::{
     BOUNDED_SHRINKAGE_PENALTY_SOURCE, ShapeSpec, SmoothTerm, TermCollectionDesign,
 };
@@ -356,9 +356,7 @@ impl<'a> ScoreTestFit<'a> {
 }
 
 /// The reason a smooth of this shape has no valid significance reference, if
-/// any. One predicate for every p-value surface (the Wald summary table and the
-/// likelihood-ratio `smooth_significance`), so they cannot disagree about which
-/// terms are testable.
+/// any.
 pub fn smooth_pvalue_unavailable(shape: &ShapeSpec) -> Option<SmoothPValueUnavailable> {
     // Any held shape (an atom, a conjunction, or a per-margin tensor request)
     // restricts the coefficients to a cone, so the unconstrained reference

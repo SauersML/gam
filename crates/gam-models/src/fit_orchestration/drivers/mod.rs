@@ -151,15 +151,10 @@ include!("constant_curvature_profile.rs");
 // shape as the κ profile above, and kept out of the driver file for the same
 // reason.
 include!("measure_jet_range_seed.rs");
-// #1063/#2672: the per-term smooth likelihood-ratio test — the constrained
-// refit, the Lawley Bartlett factor and the null law the statistic is scored
-// against. A self-contained inference subsystem that only ever consumed the
-// driver's fit; same reason as the three above.
-include!("smooth_term_lr.rs");
 // #2774: the per-smooth basis-adequacy report — the enrichment each smooth is
-// tested against, and the fit-time advisory a failing term produces. Same shape
-// as the LR test above: a self-contained inference subsystem over the driver's
-// fit, kept out of the driver file for the same reason.
+// tested against, and the fit-time advisory a failing term produces. A
+// self-contained inference subsystem over the driver's fit, kept out of the
+// driver file for the same reason.
 include!("basis_adequacy.rs");
 // The per-term random-effect variance-component test. Reads the same retained
 // IRLS row state as the basis-adequacy report above.

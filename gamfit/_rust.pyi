@@ -237,8 +237,6 @@ __all__ = [
     "kl_measurement_floor",
     "label_shuffle_permutation",
     "latent_conditional_residual_table",
-    "lawley_bartlett_factor",
-    "lawley_bartlett_factor_estimated_lambda",
     "layer_transport_fit",
     "layer_transport_ladder",
     "linear_dictionary_fit",
@@ -391,7 +389,6 @@ __all__ = [
     "sinkhorn_geodesic_sphere_cost",
     "sklearn_fit_metadata",
     "skovgaard_r_star",
-    "smooth_term_lr_inference_json",
     "smooth_term_realized_penalties",
     "smooth_threshold_gate_value_grad",
     "smoothing_parameters_from_model",
@@ -1833,10 +1830,6 @@ def label_shuffle_permutation(n_rows: int, seed: int, draw: int) -> NDArray[np.u
 
 def latent_conditional_residual_table(model: _FittedModel, headers: Sequence[str], rows: _EncodedTable) -> NDArray[np.float64] | None: ...
 
-def lawley_bartlett_factor(design: NDArray[np.float64], family: str, eta: NDArray[np.float64], tested_start: int, tested_end: int, ref_df: float, penalty: NDArray[np.float64] | None = ..., dispersion: float = ..., prior_weights: NDArray[np.float64] | None = ..., lr_statistic: float | None = ...) -> dict[Any, Any]: ...
-
-def lawley_bartlett_factor_estimated_lambda(design: NDArray[np.float64], family: str, eta: NDArray[np.float64], tested_start: int, tested_end: int, ref_df: float, penalty: NDArray[np.float64], components: Sequence[NDArray[np.float64]], rho_cov: NDArray[np.float64], dispersion: float = ..., prior_weights: NDArray[np.float64] | None = ..., lr_statistic: float | None = ...) -> dict[Any, Any]: ...
-
 def layer_transport_fit(coords_from: NDArray[np.float64], coords_to: NDArray[np.float64], topology_from: str = ..., topology_to: str = ..., layer_from: int = ..., layer_to: int = ..., pairs: str = ...) -> dict[Any, Any]: ...
 
 def layer_transport_ladder(coords: list[Any], topology: str = ..., layers: Sequence[int] | None = ..., pairs: str = ...) -> dict[Any, Any]: ...
@@ -2140,8 +2133,6 @@ def sinkhorn_geodesic_sphere_cost(directions: NDArray[np.float64]) -> NDArray[np
 def sklearn_fit_metadata(columns: Sequence[str], formula: str | None, target_column: str | None = ..., has_external_target: bool = ..., has_sample_weight: bool = ...) -> tuple[str, list[str], str, str | None]: ...
 
 def skovgaard_r_star(contrast: NDArray[np.float64], beta_hat: NDArray[np.float64], beta_null: NDArray[np.float64], observed_info_hat: NDArray[np.float64], observed_info_null: NDArray[np.float64], expected_info: NDArray[np.float64], score_covariance: NDArray[np.float64], loglik_covariance: NDArray[np.float64], row_scores_hat: NDArray[np.float64], row_scores_null: NDArray[np.float64], row_loglik_diff: NDArray[np.float64], lr_statistic: float) -> dict[Any, Any]: ...
-
-def smooth_term_lr_inference_json(model: _FittedModel, headers: Sequence[str], rows: _EncodedTable) -> str: ...
 
 def smooth_term_realized_penalties(points: NDArray[np.float64], term: str, descriptor_json: str) -> tuple[NDArray[np.float64], list[NDArray[np.float64]]]: ...
 

@@ -389,13 +389,6 @@ default-filter = 'package(gam-sae) and not test(/(^|::)zz/) and test(/^manifold:
 #   matern_all_nu_values_fit_reasonably               41.632s
 #   duchon_lazy_chunked_path_is_exercised             58.864s
 #
-# The same run also corrects a SECOND mis-measurement. Both
-# `smooth_term_lr_size_calibration` tests were recorded as "still TERMINATE even
-# at a 3000s ceiling" and treated as unbounded null simulations. Under bounded
-# threads they COMPLETE AND FAIL, in 105.652s and 150.231s. They are ordinary
-# failures, not runaway simulations; the oversubscription was hiding a verdict,
-# not producing one.
-#
 # Only two tests in the target genuinely reach the 600s cap:
 # `spline_scan_million_row_fit_scales_linearly_and_recovers_truth` (a million-row
 # scaling test) and

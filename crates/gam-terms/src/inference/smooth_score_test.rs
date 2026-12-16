@@ -120,8 +120,15 @@ use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
 use crate::inference::random_effect_test::equilibrated_pseudo_inverse;
-use crate::inference::smooth_test::SmoothTestResult;
 use crate::inference::variance_component_lr::{Dispersion, variance_component_p_value};
+
+/// The test of one smooth term. `ref_df` is the null mean of `statistic`.
+#[derive(Debug, Clone)]
+pub struct SmoothTestResult {
+    pub statistic: f64,
+    pub ref_df: f64,
+    pub p_value: f64,
+}
 
 /// Inputs to [`smooth_score_test`]. `beta`, `penalized_hessian` (`H = G + S(λ)`)
 /// and `weighted_gram` (`G = XᵀWX`) are the full fit in one coefficient layout;
@@ -509,10 +516,15 @@ fn select_vector(vector: &Array1<f64>, rows: &[usize]) -> Array1<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::inference::smooth_test::SmoothTestScale;
     use gam_linalg::faer_ndarray::FaerCholesky;
     use rand::rngs::StdRng;
     use rand::{RngExt, SeedableRng};
+
+    #[derive(Debug, Clone, Copy)]
+    enum Scale {
+        Known,
+        Estimated,
+    }
 
     fn standard_normal(rng: &mut StdRng) -> f64 {
         let u1 = 1.0 - rng.random::<f64>();
@@ -617,7 +629,7 @@ mod tests {
         Fit { beta, hessian, gram, residual }
     }
 
-    fn test(design: &Design, fit: &Fit, scale: SmoothTestScale) -> SmoothTestResult {
+    fn test(design: &Design, fit: &Fit, scale: Scale) -> SmoothTestResult {
         test_with(design, fit, scale, &[design.wiggle.clone(), design.null_space.clone()])
             .expect("the score test is defined")
     }
@@ -625,12 +637,12 @@ mod tests {
     fn test_with(
         design: &Design,
         fit: &Fit,
-        scale: SmoothTestScale,
+        scale: Scale,
         structural_penalties: &[Array2<f64>],
     ) -> Result<SmoothTestResult, SmoothScoreTestRefusal> {
         let scale = match scale {
-            SmoothTestScale::Known => ScoreTestScale::Known { covariance_scale: 1.0 },
-            SmoothTestScale::Estimated => ScoreTestScale::Estimated { residual: Some(fit.residual) },
+            Scale::Known => ScoreTestScale::Known { covariance_scale: 1.0 },
+            Scale::Estimated => ScoreTestScale::Estimated { residual: Some(fit.residual) },
         };
         smooth_score_test(SmoothScoreTestInput {
             beta: fit.beta.view(),
@@ -659,7 +671,7 @@ mod tests {
     fn the_score_test_is_uniform_under_the_null() {
         let design = design(120);
         let reps = 2000;
-        for scale in [SmoothTestScale::Known, SmoothTestScale::Estimated] {
+        for scale in [Scale::Known, Scale::Estimated] {
             let mut rng = StdRng::seed_from_u64(0x5c07e);
             let p_values: Vec<f64> = (0..reps)
                 .map(|_| test(&design, &fit(&design, &null_response(&design, &mut rng)), scale).p_value)
@@ -682,7 +694,7 @@ mod tests {
         }));
         design.penalty[[2, 2]] = 1e6;
         design.penalty[[3, 3]] = 1e6;
-        for scale in [SmoothTestScale::Known, SmoothTestScale::Estimated] {
+        for scale in [Scale::Known, Scale::Estimated] {
             let mut rng = StdRng::seed_from_u64(0xc0c);
             let p_values: Vec<f64> = (0..2000)
                 .map(|_| {
@@ -733,7 +745,7 @@ mod tests {
         let p_values: Vec<f64> = (0..2000)
             .map(|_| {
                 let y = draw(&design);
-                test(&design, &fit(&design, &y), SmoothTestScale::Known).p_value
+                test(&design, &fit(&design, &y), Scale::Known).p_value
             })
             .collect();
         assert_uniform("between-group covariate", p_values);
@@ -741,7 +753,7 @@ mod tests {
         let fitted = fit(&design, &draw(&design));
         design.random_effects.clear();
         let penalties = [design.wiggle.clone(), design.null_space.clone()];
-        let refused = test_with(&design, &fitted, SmoothTestScale::Known, &penalties);
+        let refused = test_with(&design, &fitted, Scale::Known, &penalties);
         assert_eq!(refused.unwrap_err(), SmoothScoreTestRefusal::NotIdentified);
     }
 
@@ -758,7 +770,7 @@ mod tests {
                 y[i] += 0.8 * design.x[[i, 4]];
             }
             let fitted = fit(&design, &y);
-            rejections += usize::from(test(&design, &fitted, SmoothTestScale::Estimated).p_value <= 0.05);
+            rejections += usize::from(test(&design, &fitted, Scale::Estimated).p_value <= 0.05);
         }
         assert!(rejections as f64 / reps as f64 >= 0.9, "power {rejections}/{reps}");
     }
@@ -780,7 +792,7 @@ mod tests {
         for _ in 0..reps {
             let y = null_response(&design, &mut rng) + &(&effect * 0.6);
             let fitted = fit(&design, &y);
-            rejections += usize::from(test(&design, &fitted, SmoothTestScale::Estimated).p_value <= 0.05);
+            rejections += usize::from(test(&design, &fitted, Scale::Estimated).p_value <= 0.05);
         }
         assert!(rejections as f64 / reps as f64 >= 0.9, "power {rejections}/{reps}");
     }
@@ -797,11 +809,11 @@ mod tests {
             y[i] += 0.2 * design.x[[i, 6]];
         }
         let fitted = fit(&design, &y);
-        let base = test(&design, &fitted, SmoothTestScale::Estimated);
+        let base = test(&design, &fitted, Scale::Estimated);
         let scaled = test_with(
             &design,
             &fitted,
-            SmoothTestScale::Estimated,
+            Scale::Estimated,
             &[&design.wiggle * 37.0, &design.null_space * 0.02],
         )
         .expect("the score test is defined");
@@ -829,8 +841,8 @@ mod tests {
         for i in 0..y.len() {
             y[i] += 0.3 * first.x[[i, 5]];
         }
-        let a = test(&first, &fit(&first, &y), SmoothTestScale::Estimated);
-        let b = test(&second, &fit(&second, &y), SmoothTestScale::Estimated);
+        let a = test(&first, &fit(&first, &y), Scale::Estimated);
+        let b = test(&second, &fit(&second, &y), Scale::Estimated);
         assert!((a.p_value - b.p_value).abs() <= 1e-9, "{a:?} vs {b:?}");
         assert!((a.statistic - b.statistic).abs() <= 1e-8 * a.statistic, "{a:?} vs {b:?}");
     }
@@ -874,8 +886,8 @@ mod tests {
         for i in 0..y.len() {
             y[i] += 0.25 * linear[i] + 0.2 * first.x[[i, 6]];
         }
-        let a = test(&first, &fit(&first, &y), SmoothTestScale::Estimated);
-        let b = test(&second, &fit(&second, &y), SmoothTestScale::Estimated);
+        let a = test(&first, &fit(&first, &y), Scale::Estimated);
+        let b = test(&second, &fit(&second, &y), Scale::Estimated);
         assert!((a.p_value - b.p_value).abs() <= 1e-9, "{a:?} vs {b:?}");
         assert!((a.statistic - b.statistic).abs() <= 1e-8 * a.statistic, "{a:?} vs {b:?}");
     }
@@ -915,14 +927,14 @@ mod tests {
         let a = test_with(
             &first,
             &fit(&first, &y),
-            SmoothTestScale::Estimated,
+            Scale::Estimated,
             &[first.wiggle.clone(), slope_penalty, first.null_space.clone()],
         )
         .expect("the score test is defined");
         let b = test_with(
             &second,
             &fit(&second, &y),
-            SmoothTestScale::Estimated,
+            Scale::Estimated,
             &[second.wiggle.clone(), moved_slope_penalty, second.null_space.clone()],
         )
         .expect("the score test is defined");
@@ -957,7 +969,7 @@ mod tests {
         for _ in 0..reps {
             let y = null_response(&design, &mut rng) + &(&effect * 0.6);
             let fitted = fit(&design, &y);
-            rejections += usize::from(test(&design, &fitted, SmoothTestScale::Estimated).p_value <= 0.05);
+            rejections += usize::from(test(&design, &fitted, Scale::Estimated).p_value <= 0.05);
         }
         assert!(rejections as f64 / reps as f64 >= 0.9, "power {rejections}/{reps}");
     }
@@ -970,9 +982,9 @@ mod tests {
         let design = design(60);
         let mut rng = StdRng::seed_from_u64(3);
         let fitted = fit(&design, &null_response(&design, &mut rng));
-        let refused = test_with(&design, &fitted, SmoothTestScale::Estimated, &[design.wiggle.clone()]);
+        let refused = test_with(&design, &fitted, Scale::Estimated, &[design.wiggle.clone()]);
         assert_eq!(refused.unwrap_err(), SmoothScoreTestRefusal::UnpenalizedDirection);
-        let refused = test_with(&design, &fitted, SmoothTestScale::Estimated, &[]);
+        let refused = test_with(&design, &fitted, Scale::Estimated, &[]);
         assert_eq!(refused.unwrap_err(), SmoothScoreTestRefusal::UnpenalizedDirection);
     }
 
@@ -994,7 +1006,7 @@ mod tests {
         let refused = test_with(
             &design,
             &fitted,
-            SmoothTestScale::Estimated,
+            Scale::Estimated,
             &[design.wiggle.clone(), design.null_space.clone()],
         );
         assert_eq!(refused.unwrap_err(), SmoothScoreTestRefusal::IndefiniteCurvature);
@@ -1092,7 +1104,7 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(0x3832);
         let p_values: Vec<f64> = (0..reps)
             .map(|_| {
-                test(&design, &fit(&design, &null_response(&design, &mut rng)), SmoothTestScale::Estimated)
+                test(&design, &fit(&design, &null_response(&design, &mut rng)), Scale::Estimated)
                     .p_value
             })
             .collect();
@@ -1129,7 +1141,7 @@ mod tests {
             let rejections = (0..reps)
                 .filter(|_| {
                     let y = null_response(&design, &mut rng) + &(&effect * amplitude);
-                    test(&design, &fit(&design, &y), SmoothTestScale::Estimated).p_value <= level
+                    test(&design, &fit(&design, &y), Scale::Estimated).p_value <= level
                 })
                 .count();
             let power = rejections as f64 / reps as f64;
@@ -1168,8 +1180,8 @@ mod tests {
         let without_row = fit(&trimmed, &y.slice(ndarray::s![..32]).to_owned());
         assert_eq!(with_row.residual.rows, 32);
         assert_eq!(with_row.residual, without_row.residual);
-        let p_with = test(&padded, &with_row, SmoothTestScale::Estimated).p_value;
-        let p_without = test(&trimmed, &without_row, SmoothTestScale::Estimated).p_value;
+        let p_with = test(&padded, &with_row, Scale::Estimated).p_value;
+        let p_without = test(&trimmed, &without_row, Scale::Estimated).p_value;
         assert_eq!(p_with, p_without, "p {p_with} with the row, {p_without} without");
     }
 

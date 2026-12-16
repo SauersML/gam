@@ -26,7 +26,7 @@ use gam::families::multinomial::{
     MultinomialPredictionIntervals, MultinomialSmoothContrast, MultinomialSmoothSignificance,
 };
 use gam::families::survival::predict::SurvivalPredictResult;
-use gam::terms::inference::smooth_test::SmoothTestResult;
+use gam::terms::inference::smooth_score_test::SmoothTestResult;
 use gam_predict::{
     InferenceCovarianceMode, PredictPosteriorMeanResult,
     PredictUncertaintyResult,
@@ -238,20 +238,17 @@ pub fn uq_surface_registry() -> Vec<CalibrationTarget> {
             mode: AuditMode::TestSizeCurve,
             guards: &[1872, 939],
             audited_by: "sbc_skovgaard_rstar_size_curve \
-                         (skovgaard_rstar_corrected_pvalue_is_not_oversized_under_the_null) \
-                         + bug_hunt_smooth_significance_ref_df_floor_and_null_fpr_test",
+                         (skovgaard_rstar_corrected_pvalue_is_not_oversized_under_the_null)",
         },
-        // Summary smooth-term p-value (the variance-component score test) +
-        // Bartlett/Lawley LR correction (#1873). The family sweep gates the
-        // null p-value's uniformity per response family (IRLS weights, scale
-        // predicate and reference law all change with the family).
+        // Summary smooth-term p-value (the variance-component test, #1873). The
+        // family sweep gates the null p-value's uniformity per response family
+        // (IRLS weights, scale predicate and reference law all change with it).
         CalibrationTarget {
-            name: "wood_smooth_test_pvalue",
+            name: "smooth_test_pvalue",
             kind: SurfaceKind::TestPValue,
             mode: AuditMode::TestSizeCurve,
             guards: &[1873],
-            audited_by: "bug_hunt_smooth_significance_ref_df_floor_and_null_fpr_test \
-                         + sbc_wood_smooth_test_family_size_curve",
+            audited_by: "sbc_smooth_test_family_size_curve",
         },
         // Multinomial smooth-term score test (#1891 follow-up, #3569): the
         // shared variance-component score primitive evaluated at the softmax

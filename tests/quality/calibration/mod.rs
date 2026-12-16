@@ -17,8 +17,8 @@
 //!   * the ALO/LOO predictive SE (#1869): `tests/quality/families/quality_vs_loo_psis_gaussian_smooth.rs`,
 //!     `quality_vs_brute_force_loo_binomial_logit.rs`, `quality_vs_brute_force_loo_poisson_log.rs`,
 //!     and `quality_vs_scipy_sandwich_glm_gaussian.rs`;
-//!   * smooth-test size under the null (#1872/#1873): the standing
-//!     `bug_hunt_smooth_significance_*` gates.
+//!   * smooth-test size under the null (#1872/#1873):
+//!     `tests/inference/misc/sbc_smooth_test_family_size_curve.rs`.
 //!
 //! The reusable engine (`run_sbc`/`audit_sbc_uniformity`, `run_coverage`/
 //! `audit_coverage`, the Wilson verdict, the registry types) lives in

@@ -165,7 +165,7 @@ fn penalized_hessian_times_influence_equals_weighted_gram() {
     // the WPS correction via `weighted_gram` (which is now stored directly)
     // catches it — but it corrupts the frequentist Ve = F·H⁻¹·φ and distorts
     // the Wood-corrected reference d.f. `tr(F_jj)² / tr(F_jj²)` that
-    // `inference::smooth_test::reference_df` consumes for every smooth's
+    // `edf1` consumes for every smooth's
     // p-value. This identity catches the symmetrization the moment F is
     // assembled.
     init_parallelism();

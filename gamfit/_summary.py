@@ -334,12 +334,6 @@ class Summary:
         that failed). Present exactly when the table was omitted for such a
         reason, so an absence is never reported without its reason — the same
         contract as :attr:`reml_score_unavailable`.
-
-        This ``p_value`` needs only the saved model. For the **second-order-accurate**, Bartlett-corrected
-        likelihood-ratio p-value (the exact Lawley factor auto-applied whenever the
-        family carries closed-form cumulant jets, #939/#1063) call
-        :meth:`Model.smooth_significance(data) <gamfit.Model.smooth_significance>`,
-        which runs the per-term constrained refits the saved-model summary cannot.
     covariance_kind : str or None
         ``"smoothing-corrected"`` or ``"conditional"`` depending on which
         posterior covariance variant was returned. The kind, the ``std_error``

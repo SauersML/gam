@@ -748,122 +748,6 @@ class Model:
         payload = json.loads(raw)
         return list(payload.get("curvature_terms", []))
 
-    def smooth_significance(self, data: Any) -> list[dict[str, Any]]:
-        """Per-term likelihood-ratio significance for every penalized smooth (#1063).
-
-        :meth:`summary` reports a variance-component *score* statistic. The
-        exact Lawley / Bartlett factor corrects the *likelihood-ratio*
-        statistic, and a score statistic's second-order mean is not
-        :math:`d + \\Delta\\varepsilon`, so dividing it by the LR factor would
-        correct the wrong statistic. This method
-        instead computes a genuine per-term LR statistic
-        :math:`W = 2(\\ell_{\\text{full}} - \\ell_{\\text{null}})` by a
-        constrained fit that fixes the smooth's coefficients at zero while
-        holding every other smoothing parameter at the full fit's
-        :math:`\\hat\\lambda`, then Bartlett-corrects *that*:
-        :math:`W^* = W / c`, :math:`c = 1 + \\Delta\\varepsilon / d`.
-
-        The reference :math:`W` is scored against is the statistic's own null
-        law, not a distribution fitted to some of its moments. At fixed
-        :math:`\\lambda` the penalized LR is exactly
-        :math:`W = \\sum_j w_j \\chi^2_1` with
-        :math:`w = \\mathrm{eig}(2F_{jj} - F_{jj}^2)` on the tested block of the
-        influence matrix, so :math:`\\sum_j w_j` is Wood's ``edf1`` *and* the
-        statistic's null mean — and the p-value is
-        :math:`P(\\sum_j w_j \\chi^2_1 > W)` itself, obtained by Imhof inversion
-        of the characteristic function. For an unpenalized block every
-        :math:`w_j = 1` and this is exactly the textbook :math:`\\chi^2_q`.
-
-        **When the scale is estimated the reference is not that law** (#2672).
-        gam's profiled Gaussian log-likelihood is
-        :math:`\\ell = -\\tfrac12[n\\ln 2\\pi + n\\ln(D/\\nu) - \\sum\\ln w_i +
-        \\nu]`, so with no expansion anywhere
-        :math:`W = n\\ln(1 + Q/V) + B`, where :math:`Q = (D_0 - D_f)/\\sigma^2`
-        is the quantity ``reference_weights`` is the spectrum *of*,
-        :math:`V = D_f/\\sigma^2` is a random variable of the same data, and
-        :math:`B = n\\ln(\\nu_f/\\nu_0) + (\\nu_0 - \\nu_f)`. Scoring :math:`W`
-        against :math:`Q`'s law is anti-conservative at :math:`O(1/\\nu)` —
-        measured ``size@.05 = 0.0792`` against a nominal ``0.05`` at
-        :math:`n \\in \\{30, 50\\}`. Because the map is monotone it inverts
-        exactly: :math:`P(W > w) = P(Q - c(w)V > 0)` with
-        :math:`c(w) = \\mathrm{expm1}((w - B)/n)`, a linear combination of
-        independent chi-squares with a negative weight, evaluated at zero. It is
-        the same reason mgcv's smooth-term p-values take an :math:`F` reference
-        when the scale is estimated and a :math:`\\chi^2` when it is known.
-        ``reference_residual_df`` (:math:`\\nu`) and
-        ``reference_deterministic_offset`` (:math:`B`) are ``None`` on every
-        family that carries its dispersion in the IRLS weight instead.
-
-        ``reference_source`` says which lane produced it: ``"null_spectrum"``
-        (the exact law above, with ``reference_weights`` carrying :math:`w`),
-        ``"spectral_moment_match"`` (the fit could supply only the spectrum's
-        first two moments, so the reference is the two-moment
-        :math:`P(\\chi^2_\\nu > W/g)`, :math:`\\nu = (\\sum w)^2/\\sum w^2`,
-        :math:`g = \\sum w^2/\\sum w` — accurate to a percent at
-        :math:`\\alpha = 0.05` and up to 1.6x anti-conservative at
-        :math:`10^{-4}`), or ``"unit_weight_fallback"``.
-
-        It returns one row per tested smooth term, always with the same keys.
-        The published p-value is exactly one of:
-
-        * ``p_value`` — the tail of the Bartlett-corrected statistic, resolved
-          to within ``p_value_bound``;
-        * ``p_value_upper_bound`` — the published accuracy does not separate
-          the tail from zero, so it is reported as ``p < p_value_upper_bound``
-          (the top of the certified interval) rather than as a residue such
-          as ``0.0``;
-        * ``unavailable_reason`` — a stable label
-          (``"empty_coefficient_block"``, ``"degenerate_reference"``,
-          ``"full_refit_failed"``, ``"null_fit_not_converged"``,
-          ``"null_fit_unsupported"``,
-          ``"null_log_likelihood_not_finite"``, ``"tail_not_computable"``,
-          ``"selection_refused"``)
-          with ``unavailable_message`` saying what happened; every inference
-          field of such a row is ``None``.
-
-        For a term with an inference row it also carries
-        ``statistic_lr`` (the raw :math:`W`), ``ref_df`` (the null mean
-        :math:`d = \\sum_j w_j`, which is what the Bartlett factor is
-        denominated in — *not* a chi-square degrees of freedom),
-        ``reference_weights``/``reference_source``, ``reference_chi_square_df``
-        :math:`\\nu` and ``reference_scale`` :math:`g` (the two-moment summary),
-        ``reference_residual_df``/``reference_deterministic_offset`` (the
-        estimated-scale channel above, ``None`` off the profiled Gaussian),
-        ``bartlett_factor`` :math:`c` (the fixed-λ Lawley scale),
-        ``statistic_corrected`` :math:`W^* = W/c`, ``p_value_uncorrected``,
-        ``p_value_corrected`` (the raw evaluated tail behind ``p_value`` /
-        ``p_value_upper_bound``), ``material`` (the
-        n-too-small-here diagnostic — ``True`` when the correction moves the
-        Bartlett factor or the p-value by more than 10%), and
-        ``correction_provenance`` — ``"lawley_lr_fixed_lambda"`` when the
-        family carries
-        closed-form cumulant jets (gaussian / poisson / binomial / gamma) and the
-        factor is computable at this ``n``, else
-        ``"none"`` (the uncorrected reference stands, never weakened).
-
-        A shape-constrained smooth (``shape=...``) gets no LR p-value. Its null
-        :math:`f = 0` is the apex of the constraint cone and the fitted
-        coefficients are a truncated posterior mean, so no :math:`\\chi^2`,
-        spectral or chi-bar-square reference is calibrated. Such a term appears
-        as a row with only ``name``, ``term_idx``, ``p_value_unavailable``
-        (``"shape_constrained"``) and ``explanation``; every tested row carries
-        no ``p_value_unavailable`` key.
-
-        Needs the training ``data`` for the per-term null refits, exactly as
-        :meth:`curvature` does. Rows are in term order. Returns an empty list
-        when the model has no penalized smooth term.
-        """
-        headers, rows, _ = normalize_table(data)
-        try:
-            raw = rust_module().smooth_term_lr_inference_json(
-                self._prediction_model, headers, rows
-            )
-        except Exception as exc:
-            raise map_exception(exc) from exc
-        payload = json.loads(raw)
-        terms = list(payload["smooth_terms"]) + list(payload["unavailable"])
-        return sorted(terms, key=lambda row: row["term_idx"])
-
     def basis_check(self, data: Any) -> list[dict[str, Any]]:
         r"""Per-smooth basis-adequacy report: is each smooth's basis big enough (#2774)?
 
@@ -956,7 +840,7 @@ class Model:
         IRLS row state (weights, working response, linear predictor) that a saved
         model does not carry. Use it for models saved before this check existed,
         or to run the check against rows other than the training ones. It is as
-        expensive as a refit, exactly like :meth:`smooth_significance`.
+        expensive as a refit.
 
         Returns an empty list when the model has no smooth terms.
 

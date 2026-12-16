@@ -148,7 +148,7 @@ model.report("out.html")            # standalone HTML report
 report rendered by the engine — the same text `gam summary model.gam`
 prints: family, link, formula and `n`; the parametric coefficient table
 (estimate, standard error, `t` or `z`, p-value); the smooth-term table
-(`edf`, reference df, `F` or `Chi.sq`, one Wald p-value, and the term's
+(`edf`, reference df, `F` or `Chi.sq`, one p-value, and the term's
 smoothing parameters); deviance explained `1 − D/D₀`, adjusted R² for a
 Gaussian response, the scale `φ̂`, the REML/LAML score, the
 log-likelihood, conditional and corrected AIC, and the optimizer's
@@ -158,9 +158,7 @@ convergence certificate. Every number is also a typed field
 quantity that does not exist for a fit is `None` with its reason beside
 it: `reml_score` is `None` on an exactly-interpolating fit, whose
 restricted likelihood is unbounded — see [diagnostics.md](diagnostics.md).
-The summary's p-value is the Wald reference computed from the saved model;
-the likelihood-ratio p-value, which refits, comes from
-`model.smooth_significance(train)`.
+[pvalues.md](pvalues.md) says what each p-value tests.
 
 See [diagnostics.md](diagnostics.md) for the full list.
 

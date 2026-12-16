@@ -128,11 +128,6 @@ Everything else lives in a public submodule, imported on first access
       show_root_heading: true
       heading_level: 3
 
-::: gamfit.inference.lawley_bartlett_factor
-    options:
-      show_root_heading: true
-      heading_level: 3
-
 ::: gamfit.sae.layer_transport_fit
     options:
       show_root_heading: true

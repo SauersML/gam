@@ -1,13 +1,12 @@
 //! Standing type-I calibration gate for the single-response smooth-term
-//! p-value, one test per response family (pyGAM audit, lane
-//! `pv-wald-families`).
+//! p-value, one test per response family.
 //!
-//! The summary p-value is the variance-component score test of
+//! The summary p-value is the variance-component test of
 //! `gam_terms::inference::smooth_score_test`, read off the fit's penalized
 //! Hessian and weighted Gram. The family changes three of its inputs: the IRLS
 //! weights inside `X'WX`, the dispersion the score is standardized by (profiled,
-//! Pearson-refreshed, or fixed), and the reference law (a weighted `χ²₁` sum,
-//! over an independent `χ²_ρ/ρ` when the scale is estimated). A wrong weight, a
+//! Pearson-refreshed, or fixed), and the reference law (`χ²`, or `F` when the
+//! scale is estimated). A wrong weight, a
 //! wrong scale predicate, or a residual df read off the wrong fit is invisible
 //! to a Gaussian-only gate.
 //!
@@ -23,7 +22,7 @@
 //! `m` fits that converged, the empirical size at `α ∈ {0.10, 0.05, 0.01}` must
 //! lie within `3·MCSE(α)`, `MCSE(α) = √(α(1 − α)/m)`, of `α` on both sides, and
 //! the Kolmogorov-Smirnov distance to `U(0, 1)` must be below its asymptotic
-//! 0.1% critical value `√(−½·ln(0.0005))/√m`. The score statistic does not
+//! 0.1% critical value `√(−½·ln(0.0005))/√m`. The statistic does not
 //! depend on the null term's own smoothing parameter, so a term REML shrinks
 //! flat puts no point mass near `p = 1`.
 

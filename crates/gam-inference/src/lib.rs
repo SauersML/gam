@@ -20,13 +20,11 @@ pub use gam_problem::dispersion_cov;
 pub mod difference_smooth;
 pub mod effects;
 pub mod fisher_rao;
-pub use gam_terms::inference::higher_order;
 pub mod hmc_io;
 pub mod interval_reference;
 // `hmc_io` is the post-rename home of the NUTS/HMC engine that integration
 // tests and downstream callers still reach as `inference::hmc`. Keep that path
 // resolvable alongside the crate-root `gam::hmc` alias.
-pub use gam_terms::inference::lawley;
 pub use hmc_io as hmc;
 pub mod model_comparison;
 pub mod partial_dependence;
@@ -56,6 +54,5 @@ pub mod row_metric;
 pub mod sample;
 pub mod shared_precision;
 pub mod skovgaard;
-pub use gam_terms::inference::smooth_test;
 pub use gam_terms::inference::structure_evidence;
 pub mod truncated_gaussian;

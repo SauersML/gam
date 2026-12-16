@@ -2,16 +2,13 @@
 
 A ``shape=`` smooth lives in the cone ``δ ≥ 0``, and the null ``f = 0`` is the
 cone's apex. Under a flat truth the estimate sits on the boundary, so the Wald
-χ² and the LR spectral reference do not describe the statistic's null law. The
+χ² does not describe the statistic's null law. The
 boundary-aware references (chi-bar-square, active-set conditioning) are laws of
 the cone projection. The engine's estimate is the truncated posterior mean,
 which lies strictly inside the cone. So no calibrated p-value exists.
 
-Before this change both surfaces dropped the number without saying why:
-``summary().smooth_terms`` left ``p_value`` blank, and ``smooth_significance``
-omitted the term entirely. A blank reads as "not significant" and a missing row
-reads as "not a smooth". Every surface now names the typed reason, and the
-unconstrained term beside it keeps its p-value.
+A blank ``p_value`` reads as "not significant", so ``summary().smooth_terms``
+names the typed reason, and the unconstrained term beside it keeps its p-value.
 """
 
 from __future__ import annotations
@@ -65,14 +62,3 @@ def test_shape_constrained_pvalue_is_withheld_with_a_typed_reason(shape: str) ->
     assert shaped.get("chi_sq") is None, shaped
     assert shaped["p_value_unavailable"] == "shape_constrained", shaped
     assert shaped["edf"] >= 0.0, shaped
-
-    lr = model.smooth_significance(df)
-    assert [row["term_idx"] for row in lr] == sorted(row["term_idx"] for row in lr)
-    by_name = {row["name"]: row for row in lr}
-    assert set(by_name) == {"s(x1)", shaped_name}, lr
-    assert by_name["s(x1)"].get("p_value_corrected") is not None, by_name["s(x1)"]
-    assert "p_value_unavailable" not in by_name["s(x1)"], by_name["s(x1)"]
-    withheld = by_name[shaped_name]
-    assert withheld["p_value_unavailable"] == "shape_constrained", withheld
-    assert "shape-constrained" in withheld["explanation"], withheld
-    assert set(withheld) == {"name", "term_idx", "p_value_unavailable", "explanation"}, withheld

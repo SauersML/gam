@@ -30,7 +30,7 @@ workflows live in submodules: `gamfit.sae` has `split_likelihood_log_e`,
 `e_bh_dictionary_certificate`, `log_e_from_p_value`,
 `select_probe_by_expected_evidence`, `expected_resolution_budget`, and
 `plan_probe_for_contested_claim`; `gamfit.inference` has
-`lawley_bartlett_factor` and `glm_full_conformal`. These are low-level
+`glm_full_conformal`. These are low-level
 building blocks rather than `Model` methods; see the
 [API reference](api-reference.md) for signatures. (`debiased_functional`, by
 contrast, is a `Model` method.)
@@ -96,8 +96,7 @@ The CLI equivalent is `gam -v …` (`-vv` for the finer records).
 A smooth with `shape=monotone_increasing` (or `monotone_decreasing`, `convex`,
 `concave`) reports `edf` and `ref_df` in `summary().smooth_terms` but no
 `chi_sq` or `p_value`. The row carries `p_value_unavailable =
-"shape_constrained"` instead, and `model.smooth_significance(data)` returns the
-same reason in place of an LR row. The printed summary (Python and CLI) names
+"shape_constrained"` instead. The printed summary (Python and CLI) names
 the reason under the smooth table.
 
 Why the number is withheld:

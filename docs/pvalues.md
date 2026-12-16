@@ -1,6 +1,6 @@
 # p-values and their calibration
 
-gamfit reports p-values in four places. Each one tests a different null
+gamfit reports p-values in three tables of `summary()`. Each one tests a different null
 hypothesis against a different reference distribution. This page says what
 each one is, and shows how well each holds its nominal size in a seeded
 simulation grid (`bench/pvalue_calibration`).
@@ -20,14 +20,12 @@ miscalibrated.
 | `model.summary().smooth_terms[i]["p_value"]`, random effect `group(g)` | the variance component is zero | variance-component score statistic `‖X̃_Rᵀv‖²` (Lin 1997) | its exact spectral law `Σ μ_j χ²₁` (Wood 2013), against the residual `χ²_ν` when the scale is estimated |
 | `model.summary().parametric_terms[i]["p_value"]`, unpenalized coefficient | the coefficient is zero | Wald ratio `estimate / std_error` | `t` on the residual degrees of freedom when the fit estimates the scale, `N(0, 1)` when it is known |
 | `model.summary().parametric_terms[i]["p_value"]`, ridged linear term (the default) | the slope is zero | variance-component score statistic of the slope's ridge, reported as its signed square root | `χ²₁` (known scale) or `F_{1, ν}` on the unpenalized residual (estimated scale); for a Gaussian fit it is exactly the partial `t` of the unpenalized slope |
-| `model.smooth_significance(data)[i]["p_value_corrected"]` | the smooth is identically zero | likelihood ratio `statistic_lr` from a constrained refit without the smooth | the statistic's exact null law `Σ w_j χ²₁`, Bartlett-corrected |
 | `model.summary().basis_checks[i]["p_value"]` | the basis of the smooth is rich enough | penalized score (Rao) lack-of-fit statistic | `χ²_{enrichment_rank}` |
 
 A bare categorical factor (`g`) is lowered to a penalized random-effect
 block. Like `group(g)`, its `smooth_terms` row carries the recorded
 variance-component score test, or a typed reason why that test is unavailable.
-It has no single-coefficient `parametric_terms` row and no
-`smooth_significance` row.
+It has no single-coefficient `parametric_terms` row.
 
 ### The variance-component tests in `summary()`
 
@@ -92,49 +90,6 @@ statistic and no p-value, rather than the invalid Wald ratio.
 A ridged row reports the signed square root of its score statistic, with
 the sign of the fitted slope, and the score test's p-value.
 
-### The likelihood-ratio test in `smooth_significance(data)`
-
-`smooth_significance` refits the model once per penalized smooth with that
-smooth removed. It needs the training data for this. The statistic is
-`W = 2(ℓ_full − ℓ_null)`.
-
-At fixed smoothing parameters, the penalized LR statistic has exactly the law
-`Σ_j w_j χ²₁`, with `w = eig(2F_jj − F_jj²)` on the tested block of the
-influence matrix. Its p-value is `P(Σ w_j χ²₁ > W)`, computed by Imhof
-inversion of the characteristic function. `reference_source` says which
-reference was used:
-
-- `"null_spectrum"`: the exact law. `reference_weights` holds `w`.
-- `"spectral_moment_match"`: only the first two moments of the spectrum were
-  available, so the reference is `P(χ²_ν > W / g)`, a two-moment match.
-- `"unit_weight_fallback"`.
-
-When the scale is estimated (Gaussian), `W` is a monotone function of the
-spectrum's quadratic form and of the residual sum of squares. The p-value
-inverts that map exactly, as `P(Q − c(W)·V > 0)`, rather than scoring `W`
-against the known-scale law. `reference_residual_df` and
-`reference_deterministic_offset` carry the two constants of the map. The
-estimated-scale score tests in `summary()` use the same signed form.
-
-The raw statistic is then Bartlett-corrected, `W* = W / c`, with the exact
-Lawley factor `c`. The headline value is `p_value_corrected`.
-`correction_provenance` says which factor was used:
-
-- `"lawley_lr_estimated_lambda"`: the factor includes the sampling variation
-  of the estimated smoothing parameters, so the p-value accounts for `λ̂`
-  having been chosen from the same data. `p_value_conditional` is the tail at
-  fixed `λ`, before that adjustment, and `rho_variation_shift` is the part of
-  the factor due to it.
-- `"lawley_lr_fixed_lambda"`: the fixed-`λ` factor alone, used when the
-  estimated-`λ` terms are unavailable.
-- `"none"`: the family has no closed-form cumulants or the null refit did not
-  converge, so the uncorrected reference stands.
-
-`p_value_uncorrected` is the tail of the raw `W`. `p_value_bound` is the
-certified absolute accuracy of the p-values. `material` is `True` when the
-correction moves the p-value or the factor by more than 10%, which means n is
-small for this model.
-
 ### The basis check
 
 `basis_checks` asks a different question: whether the residuals still carry
@@ -159,16 +114,14 @@ The grid spans:
   (concurvity).
 
 The table below is the `quick` plan: every family and null structure at
-n = 200, 100 reps per cell. The `ti` null runs for Gaussian only, because the
-LR test on a `ti` model takes minutes per fit. The `nightly` plan runs the full
+n = 200, 100 reps per cell. The `nightly` plan runs the full
 grid at 500 reps. `bench/pvalue_calibration/README.md` gives the plans and the
 data-generating process.
 
 The alternative has the same noncentrality (9, a 3-sigma effect) in every
 cell, so the power column compares like with like across families and
 sample sizes. The pyGAM columns fit pyGAM 0.12 to the same data wherever pyGAM
-has a counterpart. pyGAM has no `ti`, random effect or negative binomial, and
-no LR test.
+has a counterpart. pyGAM has no `ti`, random effect or negative binomial.
 
 The committed baseline was measured at the git revision in the table's
 header, before `summary()` carried the score tests and `parametric_terms`.
