@@ -252,7 +252,6 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
                 log_lambdas: physical_rho0,
                 penalized_objective,
                 outer: None,
-                joint_log_lambdas: None,
                 coefficient_mode_selection: if inner_objective_may_have_several_modes(family) {
                     gam_solve::model_types::CoefficientModeSelection::SeedSelected {
                         reason: "the fit has no smoothing parameter to anchor at".to_string(),
@@ -558,8 +557,6 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
                 },
                 hessian_absence: outer_hessian_absence,
             }),
-            joint_log_lambdas: (!label_layout.joint_specs.is_empty())
-                .then(|| Array1::from(label_layout.joint_log_lambdas(&rho_star))),
             coefficient_mode_selection,
         },
     )?;
@@ -668,13 +665,12 @@ pub fn fit_custom_family_fixed_log_lambdas<F: CustomFamily + Clone + Send + Sync
     // A joint penalty's given strength is its `initial_log_lambda`.
     let reduced_total: usize = specs.iter().map(|s| s.design.ncols()).sum();
     let joint_specs = pulled_back_joint_penalty_specs(family, &canonical, reduced_total)?;
-    let joint_log_lambdas = (!joint_specs.is_empty())
-        .then(|| joint_specs.iter().map(|spec| spec.initial_log_lambda).collect::<Array1<f64>>());
     let mut fixed_options = options.clone();
-    if let Some(log_lambdas) = &joint_log_lambdas {
+    if !joint_specs.is_empty() {
+        let log_lambdas = joint_specs.iter().map(|spec| spec.initial_log_lambda).collect();
         fixed_options.joint_penalties = Some(Arc::new(gam_problem::JointPenaltyBundle::new(
             Arc::new(joint_specs),
-            log_lambdas.to_vec(),
+            log_lambdas,
             reduced_total,
         )?));
     }
@@ -704,7 +700,6 @@ pub fn fit_custom_family_fixed_log_lambdas<F: CustomFamily + Clone + Send + Sync
             log_lambdas: rho,
             penalized_objective,
             outer: None,
-            joint_log_lambdas,
             // The mode comes from one start, and no rule chose it (#2661).
             coefficient_mode_selection:
                 gam_solve::model_types::CoefficientModeSelection::NotRecorded,
@@ -814,7 +809,6 @@ fn fit_from_owned_mode<F: CustomFamily + Clone + Send + Sync + 'static>(
                 },
                 hessian_absence: Some(gam_solve::model_types::OuterHessianAbsence::NotPublished),
             }),
-            joint_log_lambdas: None,
             // The selection does not carry the rule it applied yet (#2661).
             coefficient_mode_selection:
                 gam_solve::model_types::CoefficientModeSelection::NotRecorded,

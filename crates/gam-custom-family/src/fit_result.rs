@@ -74,9 +74,6 @@ pub(crate) struct FitAtMode<'a> {
     pub(crate) penalized_objective: f64,
     /// `None` where the smoothing parameters were given, not selected.
     pub(crate) outer: Option<CertifiedOuter<'a>>,
-    /// The log strengths of the full-width joint penalties, which have no per-block
-    /// slot (gam#1587, #561).
-    pub(crate) joint_log_lambdas: Option<Array1<f64>>,
     pub(crate) coefficient_mode_selection: gam_solve::model_types::CoefficientModeSelection,
 }
 
@@ -151,7 +148,6 @@ pub(crate) fn assemble_fit_at_mode<F: CustomFamily + Clone + Send + Sync + 'stat
         log_lambdas,
         penalized_objective,
         outer,
-        joint_log_lambdas,
         coefficient_mode_selection,
     } = fit;
     let lambdas =
@@ -160,6 +156,7 @@ pub(crate) fn assemble_fit_at_mode<F: CustomFamily + Clone + Send + Sync + 'stat
         context: route,
         reason: format!("{stage}: {reason}; rho_checkpoint={log_lambdas:?}; no fit was assembled"),
     };
+    let joint_penalties = options.joint_penalties.as_deref().filter(|joint| !joint.is_empty());
     audit_converged_identifiability(family, raw_specs, canonical, &inner.block_states)?;
     let likelihood_curvature = inner.certified_curvature()?.likelihood.clone();
     let JointPosteriorAssembly {
@@ -175,6 +172,7 @@ pub(crate) fn assemble_fit_at_mode<F: CustomFamily + Clone + Send + Sync + 'stat
         geometry.penalized_hessian.as_array(),
         &canonical.reduced_specs,
         &lambdas.view(),
+        joint_penalties,
     )
     .map_err(|error| refused("effective degrees of freedom", error.to_string()))?;
     let (outer_iterations, outer_gradient_norm, criterion_certificate) = match outer.as_ref() {
@@ -242,7 +240,8 @@ pub(crate) fn assemble_fit_at_mode<F: CustomFamily + Clone + Send + Sync + 'stat
             geometry,
             likelihood_curvature,
             edf,
-            joint_log_lambdas,
+            joint_log_lambdas: joint_penalties
+                .map(|joint| Array1::from(joint.log_lambdas().to_vec())),
             smoothing_corrected,
             smoothing_correction_absence,
         },
@@ -339,6 +338,9 @@ pub(crate) fn joint_penalty_columns(
 /// `by_penalty` has one entry per penalty in block order. The entries do not add up where
 /// penalties overlap.
 ///
+/// The joint penalties belong to no block and have no entry per penalty. They spend together, as
+/// the one penalty `Σ_j λ_j S_j`, and a block gives up the part of that trace on its own diagonal.
+///
 /// A trace is bound to `[0, rank(S_k)]` only where `H ⪰ λ_k S_k`. The observed information of an
 /// arbitrary likelihood need not satisfy that, and then the trace is published as it is (#2901):
 /// the double well of #2366 spends 2.945 against a rank of 1.
@@ -346,6 +348,7 @@ pub fn custom_family_blockwise_edf(
     penalized_hessian: &Array2<f64>,
     specs: &[ParameterBlockSpec],
     lambdas: &ndarray::ArrayView1<'_, f64>,
+    joint: Option<&gam_problem::JointPenaltyBundle>,
 ) -> Result<BlockwiseEdf, CustomFamilyError> {
     use gam_linalg::faer_ndarray::{FaerArrayView, factorize_symmetricwith_fallback};
     use gam_solve::estimate::reml::reml_outer_engine::penalty_matrix_root;
@@ -353,11 +356,18 @@ pub fn custom_family_blockwise_edf(
     let p = penalized_hessian.nrows();
     let width = specs.iter().map(|spec| spec.design.ncols()).sum::<usize>();
     let penalties = specs.iter().map(|spec| spec.penalties.len()).sum::<usize>();
-    if penalized_hessian.ncols() != p || width != p || lambdas.len() != penalties {
+    let joint = joint.filter(|joint| !joint.is_empty());
+    let joint_width = joint.map_or(p, |joint| joint.specs()[0].dim());
+    if penalized_hessian.ncols() != p
+        || width != p
+        || joint_width != p
+        || lambdas.len() != penalties
+    {
         return Err(CustomFamilyError::DimensionMismatch {
             reason: format!(
                 "custom-family edf: a {:?} penalized Hessian and {} strengths for blocks of \
-                 {width} coefficients and {penalties} penalties",
+                 {width} coefficients and {penalties} penalties, with joint penalties of width \
+                 {joint_width}",
                 penalized_hessian.dim(),
                 lambdas.len()
             ),
@@ -396,82 +406,114 @@ pub fn custom_family_blockwise_edf(
 
     let (mut traces, mut bands) = (Vec::new(), Vec::new());
     let (mut ranks, mut rank_bounds) = (Vec::new(), Vec::new());
-    // `Σ_k S_k`, without the strengths: its nullity is a property of the penalties alone.
-    let mut joint_penalty = Array2::<f64>::zeros((p, p));
-    let mut start = 0;
-    for spec in specs {
-        let block_width = spec.design.ncols();
-        for penalty in &spec.penalties {
-            let k = traces.len();
-            let refused = |error: String| failed(&format!("penalty {k}"), error);
-            let matrix = penalty.to_dense();
-            let columns =
-                joint_penalty_columns(&matrix, p, start, block_width).map_err(refused)?;
-            joint_penalty
-                .slice_mut(s![columns.clone(), columns.clone()])
-                .scaled_add(1.0, &matrix);
-            rank_bounds.push(
-                gam_solve::estimate::numerical_rank_bound(
-                    penalized_hessian.view(),
-                    (&matrix * lambdas[k]).view(),
-                    columns.start,
-                    gam_runtime::resource::MemoryGovernor::global(),
-                )
-                .map_err(|error| refused(error.to_string()))?,
-            );
-            // `S_k = RᵀR`. The number of rows of `R` is the rank the criterion counts for it;
-            // the block's width and `nullspace_dims` are not.
-            let root = penalty_matrix_root(&matrix).map_err(refused)?;
-            let mut root_columns = Array2::<f64>::zeros((p, root.nrows()));
-            root_columns.slice_mut(s![columns, ..]).assign(&root.t());
-            let solution = solve_columns(&root_columns).map_err(refused)?;
-            let (trace, band) = gam_linalg::roundoff::solved_penalty_trace(
-                lambdas[k],
-                root_columns.view(),
-                solution.view(),
+    // Charges the penalty `λS` on `columns`, where `S = RᵀR`, and returns the diagonal of
+    // `λ·S·H⁻¹`. The number of rows of `R` is the rank the criterion counts for it; the block's
+    // width and `nullspace_dims` are not.
+    let mut charge = |columns: std::ops::Range<usize>,
+                      strength: f64,
+                      scaled: &Array2<f64>,
+                      root: &Array2<f64>|
+     -> Result<Array1<f64>, String> {
+        rank_bounds.push(
+            gam_solve::estimate::numerical_rank_bound(
                 penalized_hessian.view(),
-                inverse_one_norm,
+                scaled.view(),
+                columns.start,
+                gam_runtime::resource::MemoryGovernor::global(),
             )
-            .map_err(refused)?;
-            traces.push(trace);
-            bands.push(band);
-            ranks.push(root.nrows());
-        }
-        start += block_width;
+            .map_err(|error| error.to_string())?,
+        );
+        let mut root_columns = Array2::<f64>::zeros((p, root.nrows()));
+        root_columns.slice_mut(s![columns, ..]).assign(&root.t());
+        let solution = solve_columns(&root_columns)?;
+        let (trace, band) = gam_linalg::roundoff::solved_penalty_trace(
+            strength,
+            root_columns.view(),
+            solution.view(),
+            penalized_hessian.view(),
+            inverse_one_norm,
+        )?;
+        traces.push(trace);
+        bands.push(band);
+        ranks.push(root.nrows().min(p));
+        Ok((root_columns * solution).sum_axis(ndarray::Axis(1)) * strength)
+    };
+    // `Σ_k S_k`, without the strengths: its nullity is a property of the penalties alone.
+    let mut penalty_sum = Array2::<f64>::zeros((p, p));
+    let ranges = block_param_ranges(specs);
+    let owned = specs.iter().zip(&ranges).flat_map(|(spec, range)| {
+        spec.penalties.iter().map(move |penalty| (penalty, range))
+    });
+    for (k, (penalty, &(start, end))) in owned.enumerate() {
+        let refused = |error: String| failed(&format!("penalty {k}"), error);
+        let matrix = penalty.to_dense();
+        let columns = joint_penalty_columns(&matrix, p, start, end - start).map_err(refused)?;
+        penalty_sum.slice_mut(s![columns.clone(), columns.clone()]).scaled_add(1.0, &matrix);
+        let root = penalty_matrix_root(&matrix).map_err(refused)?;
+        charge(columns, lambdas[k], &(&matrix * lambdas[k]), &root).map_err(refused)?;
     }
-    let joint_rank = penalty_matrix_root(&joint_penalty)
-        .map_err(|error| failed("joint penalty", error))?
+    let mut joint_spending = Array1::<f64>::zeros(p);
+    if let Some(joint) = joint {
+        let refused = |error: String| failed("joint penalties", error);
+        let mut scaled = Array2::<f64>::zeros((p, p));
+        joint.add_to_matrix(&mut scaled);
+        for spec in joint.specs() {
+            penalty_sum += &spec.matrix;
+        }
+        // The stacked roots keep the rank of a weak penalty beside a strong one.
+        let roots: Vec<_> = joint
+            .roots()
+            .iter()
+            .zip(joint.lambdas())
+            .map(|(root, strength)| root * strength.sqrt())
+            .collect();
+        let views: Vec<_> = roots.iter().map(|root| root.view()).collect();
+        let root = ndarray::concatenate(ndarray::Axis(0), &views)
+            .map_err(|error| refused(error.to_string()))?;
+        joint_spending = charge(0..p, 1.0, &scaled, &root).map_err(refused)?;
+    }
+    let rank = penalty_matrix_root(&penalty_sum)
+        .map_err(|error| failed("penalty sum", error))?
         .nrows();
-    let bundle = gam_solve::estimate::penalized_edf_bundle_within_bands(
+    let mut accounts = gam_solve::estimate::penalized_edf_bundle_within_bands(
         &traces,
         &bands,
         &rank_bounds,
         &ranks,
         p,
-        p.saturating_sub(joint_rank) as f64,
+        p.saturating_sub(rank) as f64,
     )
     .map_err(|error| failed("accounting", error.to_string()))?;
     let mut first = 0;
     let by_block = specs
         .iter()
-        .map(|spec| {
+        .zip(&ranges)
+        .map(|(spec, &(start, end))| {
             let own = first..first + spec.penalties.len();
             first = own.end;
-            let block_width = spec.design.ncols() as f64;
-            let edf = block_width - bundle.penalty_block_trace[own.clone()].iter().sum::<f64>();
-            if bundle.rank_bound[own].iter().all(gam_solve::estimate::EdfRankBound::is_certified) {
+            let block_width = (end - start) as f64;
+            let edf = block_width
+                - accounts.penalty_block_trace[own.clone()].iter().sum::<f64>()
+                - joint_spending.slice(s![start..end]).sum();
+            let bounds = &accounts.rank_bound[own];
+            // A block's part of a joint trace has no bound of its own.
+            if joint.is_none() && bounds.iter().all(gam_solve::estimate::EdfRankBound::is_certified)
+            {
                 edf.clamp(0.0, block_width)
             } else {
                 edf
             }
         })
         .collect();
+    accounts.edf_by_block.truncate(penalties);
+    accounts.penalty_block_trace.truncate(penalties);
+    accounts.rank_bound.truncate(penalties);
     Ok(BlockwiseEdf {
-        total: bundle.edf_total,
-        by_penalty: bundle.edf_by_block,
+        total: accounts.edf_total,
+        by_penalty: accounts.edf_by_block,
         by_block,
-        penalty_trace: bundle.penalty_block_trace,
-        rank_bound: bundle.rank_bound,
+        penalty_trace: accounts.penalty_block_trace,
+        rank_bound: accounts.rank_bound,
     })
 }
 
@@ -493,6 +535,7 @@ mod assembly_convergence_tests {
             &array![[2.0]],
             std::slice::from_ref(&spec),
             &array![1.0].view(),
+            None,
         )
         .expect("the trace of a scalar");
         let parts = BlockwiseFitResultParts {
@@ -745,6 +788,7 @@ mod edf_trace_admission_2901_tests {
             &Array2::from_diag(&array![5.0, 5.0]),
             &specs,
             &lambdas.view(),
+            None,
         )
         .expect("a dominated trace publishes");
         approx::assert_relative_eq!(penalty_trace[0], 1.6, epsilon = 1e-12);
@@ -766,7 +810,7 @@ mod edf_trace_admission_2901_tests {
             penalty_trace: unbounded_trace,
             rank_bound: unbounded_bound,
         } =
-            custom_family_blockwise_edf(&Array2::eye(2), &specs, &lambdas.view())
+            custom_family_blockwise_edf(&Array2::eye(2), &specs, &lambdas.view(), None)
                 .expect("an indefinite data curvature publishes its raw trace");
         assert!(
             matches!(
@@ -788,7 +832,7 @@ mod edf_trace_admission_2901_tests {
             penalty_trace: negative_trace,
             rank_bound: negative_bound,
         } =
-            custom_family_blockwise_edf(&(-Array2::<f64>::eye(2)), &specs, &lambdas.view())
+            custom_family_blockwise_edf(&(-Array2::<f64>::eye(2)), &specs, &lambdas.view(), None)
                 .expect("an uncertified negative trace publishes raw");
         assert!(
             matches!(
@@ -802,5 +846,41 @@ mod edf_trace_admission_2901_tests {
         approx::assert_relative_eq!(negative_by_penalty[0], 10.0, epsilon = 1e-12);
         approx::assert_relative_eq!(negative_block[0], 10.0, epsilon = 1e-12);
         approx::assert_relative_eq!(negative_total, 10.0, epsilon = 1e-12);
+    }
+
+    /// A family may put its whole smoothing on joint penalties, and its fit then has no strength
+    /// per block. With `H = [[3, 1], [1, 3]]` the first block's own penalty spends `3/8`, and the
+    /// joint one, `½·[[1, −1], [−1, 1]]`, spends `½` in equal parts. It is given as two halves,
+    /// which spend what their sum does.
+    #[test]
+    fn joint_penalties_spend_degrees_of_freedom() {
+        let block = |penalties: Vec<PenaltyMatrix>| ParameterBlockSpec {
+            initial_log_lambdas: Array1::zeros(penalties.len()),
+            penalties,
+            ..gam_problem::test_support::spec_from_dense("block", Array2::<f64>::zeros((2, 1)))
+        };
+        let specs = [block(vec![PenaltyMatrix::Dense(array![[1.0]])]), block(Vec::new())];
+        let half = gam_problem::JointPenaltySpec {
+            label: None,
+            matrix: array![[1.0, -1.0], [-1.0, 1.0]],
+            initial_log_lambda: 0.25_f64.ln(),
+            nullspace_dim: 1,
+            group: None,
+        };
+        let strengths = vec![half.initial_log_lambda; 2];
+        let joint = gam_problem::JointPenaltyBundle::new(vec![half.clone(), half].into(), strengths, 2)
+            .expect("two joint penalties");
+        let edf = custom_family_blockwise_edf(
+            &array![[3.0, 1.0], [1.0, 3.0]],
+            &specs,
+            &array![1.0].view(),
+            Some(&joint),
+        )
+        .expect("a dominated trace publishes");
+        approx::assert_relative_eq!(edf.total, 1.125, epsilon = 1e-12);
+        approx::assert_relative_eq!(edf.by_block[0], 0.375, epsilon = 1e-12);
+        approx::assert_relative_eq!(edf.by_block[1], 0.75, epsilon = 1e-12);
+        assert_eq!((edf.by_penalty.len(), edf.penalty_trace.len(), edf.rank_bound.len()), (1, 1, 1));
+        approx::assert_relative_eq!(edf.by_penalty[0], 0.625, epsilon = 1e-12);
     }
 }

@@ -534,7 +534,15 @@ fn a_missing_second_curvature_derivative_is_named() {
             compute_covariance: true,
             ..double_well_options()
         };
-        fit_custom_family(&family, &[double_well_spec(2.0)], &options)
+        // One row resolves the criterion to 1/2, and the search then stops where its curvature is
+        // negative. A thousand rows resolve its minimum.
+        let rows = gam_problem::test_support::spec_from_dense("rows", Array2::ones((1000, 1)));
+        let spec = ParameterBlockSpec {
+            design: rows.design,
+            offset: rows.offset,
+            ..double_well_spec(2.0)
+        };
+        fit_custom_family(&family, &[spec], &options)
             .expect("the gradient alone decides stationarity where the curvature is incomplete")
     };
     let certificate = |fit: &gam_solve::model_types::UnifiedFitResult| {
