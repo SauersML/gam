@@ -17,6 +17,11 @@
   Competing-risks fits, which `sample()` refused, and marginal-slope fits draw their Laplace
   posterior.
 
+- **`sample()` draws 1000 per chain unless told otherwise.** The default grew with the number of
+  coefficients, to 10,000 draws per chain from ten coefficients up, on the reasoning that
+  autocorrelation grows with dimension. The draws are nearly independent at any dimension, and `ess`
+  reports what they are worth. `samples=` and `--samples` still set the count.
+
 - **NUTS draws have the right spread again.** Under an adapted metric the sampler ended its
   trajectories by two turn tests that disagreed, and coordinates wider than the rest were drawn with
   too much variance. Draws for a given seed change.

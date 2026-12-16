@@ -186,7 +186,7 @@ fn sample_encoded_table_impl(
 ) -> Result<SamplePayload, String> {
     let dataset = dataset_with_model_schema_from_encoded(&model, &source)?;
     let options = parse_sample_options(options_json)?;
-    let cfg = resolve_nuts_config(&model, options);
+    let cfg = resolve_nuts_config(options);
     let col_map = dataset.column_map();
     let training_headers = model.training_headers.as_ref();
     let nuts = gam::inference::sample::sample_saved_model(

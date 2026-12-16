@@ -129,15 +129,6 @@ impl DetNormal {
     }
 }
 
-/// Solve `H_ρ⁻¹`'s Cholesky `L_inv` (with `L_inv L_invᵀ = H_ρ⁻¹`) from the outer
-/// Hessian `H_ρ`. We factor `H_ρ = R Rᵀ` (lower `R`) and use `L_inv = R⁻ᵀ`: then
-/// `L_inv L_invᵀ = R⁻ᵀ R⁻¹ = (R Rᵀ)⁻¹ = H_ρ⁻¹`. Mapping `ρ_m = ρ̂ + L_inv z_m`
-/// gives draws with covariance `H_ρ⁻¹`, and `‖z_m‖² = (ρ_m−ρ̂)ᵀ H_ρ (ρ_m−ρ̂)`.
-///
-/// `R` is the strict Cholesky factor of `H_ρ` itself. An outer Hessian that is
-/// not positive definite has no Gaussian proposal, so it is refused with the
-/// factorization's reason rather than ridged into one whose covariance is not
-/// `H_ρ⁻¹`.
 /// The Laplace geometry of an outer Hessian: the factor the proposal draws
 /// through and the log-determinant the quadrature's normalizer carries, from ONE
 /// Cholesky (#4556 P2). Read separately they could describe different matrices;
@@ -152,6 +143,13 @@ struct OuterHessianGeometry {
     log_determinant: f64,
 }
 
+/// Factor the outer Hessian `H_ρ = R Rᵀ` (lower `R`) and take `L = R⁻ᵀ`, so that
+/// `L Lᵀ = H_ρ⁻¹`. Mapping `ρ_m = ρ̂ + L z_m` gives draws with covariance `H_ρ⁻¹`,
+/// and `‖z_m‖² = (ρ_m−ρ̂)ᵀ H_ρ (ρ_m−ρ̂)`.
+///
+/// An outer Hessian that is not positive definite has no Gaussian proposal, so it
+/// is refused with the factorization's reason rather than ridged into one whose
+/// covariance is not `H_ρ⁻¹`.
 fn outer_hessian_geometry(
     outer_hessian: &Array2<f64>,
 ) -> Result<OuterHessianGeometry, RhoPosteriorRefusal> {

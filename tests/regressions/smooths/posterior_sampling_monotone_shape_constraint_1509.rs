@@ -147,7 +147,6 @@ fn posterior_draws_of_monotone_smooth_stay_in_the_cone() {
     let cfg = NutsConfig {
         n_samples: 600,
         seed: 1509,
-        ..NutsConfig::for_dimension(p)
     };
     let result = sample_saved_model(
         &model,

@@ -31,8 +31,7 @@ use survival_surface_io::{
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PySampleOptions {
-    /// Posterior draws per chain (after warmup). When omitted, falls back to
-    /// `NutsConfig::for_dimension`.
+    /// Posterior draws per chain (after warmup).
     samples: Option<usize>,
     /// RNG seed for deterministic chain initialisation.
     seed: Option<u64>,

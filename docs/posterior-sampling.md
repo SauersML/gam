@@ -55,7 +55,7 @@ model.sample(
 | Argument | Default | Meaning |
 | --- | --- | --- |
 | `data` | required | Table-like input matching the training schema. Survival models also consume the entry/exit/event columns. |
-| `samples` | derived from coefficient count | Post-warmup draws per chain. |
+| `samples` | `1000` | Post-warmup draws per chain. |
 | `seed` | `42` | RNG seed consumed by the sampler. |
 
 Every run uses two chains, the fewest from which split R-hat can see chains
@@ -388,13 +388,10 @@ looks unhealthy:
 
 ## Default sampling parameters
 
-`NutsConfig::for_dimension` in `crates/gam-inference/src/hmc_io.rs` derives defaults
-from the coefficient count `p`:
-
-| Parameter | Rule |
+| Parameter | Default |
 | --- | --- |
-| `n_samples` | `clamp(floor(100 * p * (1 + 2 * max(1, sqrt(p))) * 1.5), 500, 10_000)`. |
-| `seed` | `42` unless `seed=` is passed. |
+| `samples` | `1000` draws per chain. |
+| `seed` | `42`. |
 
 Every keyword on `Model.sample`, and the matching `gam sample` flag, overrides the corresponding default.
 

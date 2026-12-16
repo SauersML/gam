@@ -629,7 +629,7 @@ pub(crate) struct SampleArgs {
     #[arg(
         long = "samples",
         value_parser = parse_positive_usize_cli,
-        help = "Post-warmup draws per chain (default: family-dependent)"
+        help = "Post-warmup draws per chain (default: 1000)"
     )]
     pub(crate) samples: Option<usize>,
     #[arg(
