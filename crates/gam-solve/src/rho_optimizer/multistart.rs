@@ -288,8 +288,8 @@ impl SeedEnd {
     }
 
     /// The certified value over every direction, by which the runs are compared, or `None`
-    /// when the run did not certify. It is the value as it is where the run cannot say what
-    /// that lacks.
+    /// when the run did not certify. Where the run cannot say what its value lacks this is
+    /// the value as it is, a known gap: such a run can win by the amount nobody knows.
     fn certified_value(&self) -> Option<f64> {
         let certified = self.outcome.as_ref().ok()?;
         Some(certified.final_value() + self.shortfall.map_or(0.0, |lacks| lacks.amount))
