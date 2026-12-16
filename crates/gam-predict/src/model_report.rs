@@ -702,10 +702,7 @@ fn measure_jet_implied_order(per_scale: &[(f64, f64)]) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gam_data::encode_recordswith_inferred_schema;
     use gam_math::probability::normal_cdf;
-    use gam_models::fit_orchestration::FitConfig;
-    use gam_models::inference::model_payload_builders::fit_formula_to_payload;
 
     fn rows(y: &[f64], mu: &[f64], weights: &[f64]) -> ObservedRows {
         observed_rows(y, mu, weights, None).expect("valid observed rows")
