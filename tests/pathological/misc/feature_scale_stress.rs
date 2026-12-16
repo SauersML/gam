@@ -7,7 +7,7 @@
 //! symmetry, rotation invariance of intrinsic S² smooths) all still hold
 //! at large scale.
 
-use gam::basis::{BSplineBasisSpec, BSplineBoundaryConditions, BSplineEndpointBoundaryCondition, BSplineIdentifiability, BSplineKnotSpec, CenterStrategy, OneDimensionalBoundary, PenaltySource, PeriodicBSplineBasisSpec, SphereMethod, SphericalSplineBasisSpec, build_bspline_basis_1d, build_periodic_bspline_basis_1d, build_spherical_spline_basis, cyclic_bspline_derivative_penalty_matrix, periodic_bspline_first_derivative_nd};
+use gam::basis::{BSplineBasisSpec, BSplineBoundaryConditions, BSplineEndpointBoundaryCondition, BSplineIdentifiability, BSplineKnotSpec, CenterStrategy, OneDimensionalBoundary, PenaltySource, PeriodicBSplineBasisSpec, SphereMethod, SphericalSplineBasisSpec, build_bspline_basis_1d, build_periodic_bspline_basis_1d, build_spherical_spline_basis, cyclic_bspline_derivative_penalty_matrix, periodic_bspline_derivative_nd};
 use ndarray::{Array1, Array2, Axis};
 use std::time::Instant;
 
@@ -87,7 +87,7 @@ fn periodic_bspline_derivative_integrates_to_zero_over_loop() {
     let xs = make_uniform_loop(n, period);
     let d = time_label(&format!("periodic_bspline_deriv N={n} k=20"), || {
         let t = xs.clone().insert_axis(Axis(1));
-        periodic_bspline_first_derivative_nd(t.view(), (0.0, period), 3, 20)
+        periodic_bspline_derivative_nd(t.view(), (0.0, period), 3, 20, 1)
             .expect("derivative basis")
             .index_axis(Axis(2), 0)
             .to_owned()

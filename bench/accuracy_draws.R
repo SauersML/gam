@@ -57,6 +57,11 @@ bump1 <- function() {
   f <- function(x) 0.5 * g(x) + 3 * exp(-0.5 * ((x - m) / s)^2)
   unit(f, f(seq(0, 1, length.out = 2000)))
 }
+# Two straight lines that meet in a corner.
+corner1 <- function() {
+  m <- runif(1, 0.2, 0.8); f <- function(x) abs(x - m)
+  unit(f, f(seq(0, 1, length.out = 2000)))
+}
 smooth2 <- function() {
   jk <- expand.grid(j = 0:6, k = 0:6)[-1, ]
   a <- rnorm(nrow(jk)) * (1 + jk$j^2 + jk$k^2)^(-runif(1, 1, 1.75))
@@ -164,7 +169,17 @@ scenarios <- list(
   random_add_sloped_gaussian = add("gaussian", 400L, loguniform(0.3, 3), 0, 1, sloped1),
   random_add_sloped_poisson = add("poisson", 400L, fixed(NA), 0.5, 0.4, sloped1),
   random_tone_gaussian_n1000 = s1("gaussian", 1000L, loguniform(0.2, 2), 0, 1, one(0, 1, tone1)),
-  random_bump_gaussian_n1000 = s1("gaussian", 1000L, loguniform(0.2, 2), 0, 1, one(0, 1, bump1)))
+  random_bump_gaussian_n1000 = s1("gaussian", 1000L, loguniform(0.2, 2), 0, 1, one(0, 1, bump1)),
+  # A covariate with a long tail, and a curve that is even in its ranks, not in its values.
+  random_skew_gaussian_n3000 = scenario(
+    "gaussian", 3000L, fixed(0.5), "y ~ s(x)", "y ~ s(x)",
+    function(n) data.frame(x = qlnorm(runif(n, 0.002, 0.998))),
+    function() {
+      w <- runif(1, 1, 3); p <- runif(1, 0, 2 * pi)
+      function(d) sqrt(2) * sin(2 * pi * w * plnorm(d$x) + p)
+    }),
+  random_bump_gaussian_n100 = s1("gaussian", 100L, loguniform(0.2, 2), 0, 1, one(0, 1, bump1)),
+  random_corner_gaussian_n400 = s1("gaussian", 400L, loguniform(0.2, 2), 0, 1, one(0, 1, corner1)))
 
 # ---- one draw ----------------------------------------------------------------------
 rmse <- function(a, b) sqrt(mean((a - b)^2))

@@ -207,89 +207,6 @@ pub fn build_duchon_basiswithworkspace(
     build_duchon_basis_uncached(data, spec, workspace)
 }
 
-/// Build a Duchon design whose COLUMN SPACE is a property of the spec alone
-/// (gam#237).
-///
-/// [`build_duchon_basis`] adopts a *data-metric* radial chart when none is
-/// frozen: it forms `G_c = (K·Z)ᵀ(K·Z)` from the realized design and keeps only
-/// the `G_c` eigen-directions above a numerical floor — "design columns with no
-/// realized data support", as the whitening step's own comment puts it. `G_c`
-/// has rank at most `n`, so the surviving width is `min(K−p, n) + p`. For a FIT
-/// that is a deliberate rank reduction and it is safe, because the fit freezes
-/// the chart into basis metadata and replays it at predict time. For a
-/// basis-evaluation primitive, with no fit and nothing to freeze, it means the
-/// design's width is a function of the frame it is handed. Measured, one spec
-/// (12 centers, `d=2`, `m=2`), varying only the evaluation row count:
-///
-/// ```text
-///   before:  1 row -> 4 cols,  5 rows -> 8,  9 rows -> 12,  30 rows -> 12
-///   after :  1 row -> 12 cols, 5 rows -> 12, 9 rows -> 12,  30 rows -> 12
-/// ```
-///
-/// A basis that changes dimension with the number of points you evaluate it at
-/// cannot be applied twice consistently, and its `basis_size` is unknowable
-/// without the data. This entry point instead derives the chart from the
-/// CENTERS — the same `Ω_c` bending eigenbasis
-/// `thin_plate_radial_reparam_data_metric` already falls back to when the
-/// realized Gram is degenerate — and freezes it into the spec before building.
-/// The width is then `K` exactly: measured across 63 configurations
-/// (`d ∈ {2,3,4}` × `m ∈ {1,2,3}` × `K ∈ {6..12}`), 63 of 63 emit `cols == K`.
-/// It is `K` rather than something smaller because `Ω_c` is the bending energy
-/// on the ALREADY constrained kernel block, whose polynomial null space has been
-/// projected out, so all `K−p` modes carry genuine curvature and none falls
-/// below the `K·ε·λ_max` roundoff floor.
-///
-/// Callers that ARE fitting should keep using [`build_duchon_basis`]: the
-/// data-metric chart is what removes the REML over-smoothing collapse (#1355),
-/// and it is legitimate there precisely because a fit persists it.
-pub fn build_duchon_basis_spec_chart(
-    data: ArrayView2<'_, f64>,
-    spec: &DuchonBasisSpec,
-) -> Result<BasisBuildResult, BasisError> {
-    let hybrid_length_scale = spec.hybrid_length_scale()?;
-    // An explicitly frozen chart already makes the basis spec-determined, and
-    // the periodic/cyclic builders never reach the data-metric branch at all,
-    // so in both cases the ordinary path is already frame-independent.
-    if center_strategy_spectral_basis(&spec.center_strategy).is_some()
-        || spec.radial_reparam.is_some()
-        || spec.periodic.is_some()
-        || spec.boundary.period().is_some()
-    {
-        return build_duchon_basis(data, spec);
-    }
-    let mut workspace = BasisWorkspace::default();
-    let centers = select_centers_by_strategy(data, &spec.center_strategy)?;
-    let effective_nullspace_order =
-        duchon_effective_nullspace_order(centers.view(), spec.nullspace_order);
-    let aniso = centered_aniso_contrasts(spec.aniso_log_scales.as_deref());
-    let kernel_transform = kernel_constraint_nullspace(
-        centers.view(),
-        effective_nullspace_order,
-        &mut workspace.cache,
-    )?;
-    if kernel_transform.ncols() == 0 {
-        return build_duchon_basis(data, spec);
-    }
-    let omega_constrained = duchon_constrained_bending_penalty(
-        centers.view(),
-        hybrid_length_scale,
-        spec.power,
-        effective_nullspace_order,
-        aniso.as_deref(),
-        &kernel_transform,
-    )?;
-    let (v, _mu) = thin_plate_radial_reparam_from_constrained_penalty(&omega_constrained)?;
-    if v.ncols() == 0 {
-        // A degenerate chart would gut the basis; the unrotated design is a
-        // better answer than an empty one, and it is still frame-independent
-        // because nothing data-derived went into it.
-        return build_duchon_basis(data, spec);
-    }
-    let mut spec_chart = spec.clone();
-    spec_chart.radial_reparam = Some(v);
-    build_duchon_basis(data, &spec_chart)
-}
-
 /// Dominant center-kernel eigenspace followed by the exact polynomial
 /// side-condition projection used by Duchon regression splines.
 ///
@@ -450,8 +367,8 @@ fn build_duchon_basis_uncached(
         // The former wrapped-min-distance kernel + coefficient-difference
         // penalty path was both a SPEC 5 violation (penalty on coefficients,
         // not the function) and a live forward/derivative desync: every
-        // derivative/jet consumer (`create_duchon_basis_1d_derivative_dense`,
-        // the log-κ derivative builders, the pyffi periodic jet) reconstructs
+        // derivative/jet consumer (the log-κ derivative builders,
+        // `FixedDuchonBasis`) reconstructs
         // the Bernoulli design, never the wrapped-distance one. Only the
         // period LENGTH matters — the periodic kernel depends on cyclic
         // distance mod period, so the boundary's absolute phase anchor is
@@ -485,7 +402,7 @@ fn build_duchon_basis_uncached(
                 .iter()
                 .map(|axis| axis.unwrap_or(1.0))
                 .collect::<Vec<_>>();
-            return build_duchon_basis_mixed_periodicity_auto(data, spec, &flags, Some(&periods));
+            return build_duchon_basis_mixed_periodicity(data, spec, centers, &flags, &periods);
         }
         return build_periodic_duchon_basis_1d(data, spec, centers, workspace);
     }
@@ -2970,11 +2887,7 @@ pub fn build_thin_plate_penalty_psi_derivativeswithworkspace(
 
     // 7) Apply the Frobenius normalization chain rule. The build path divides
     //    by c(ψ)=||S_raw(ψ)||_F before applying the identifiability transform.
-    //    Therefore:
-    //      S_norm'  = S_raw'/c - c' S_raw/c²
-    //      S_norm'' = S_raw''/c - 2c' S_raw'/c²
-    //                  + (2(c')²/c³ - c''/c²) S_raw,
-    //    exactly as implemented by `normalize_penaltywith_psi_derivatives`.
+    //    The rule is `normalize_penaltywith_psi_derivatives`'s.
     let (_, s_norm_psi, s_norm_pp, _c) =
         normalize_penaltywith_psi_derivatives(&s_raw, &s_raw_psi, &s_raw_pp);
 
@@ -3725,21 +3638,6 @@ pub(crate) fn clamped_knot_vector_from_internal_positions(
         knots.push(maxval);
     }
     Ok(Array::from_vec(knots))
-}
-
-/// Place `num_centers` Duchon centers on 1-D data via the equal-mass strategy.
-///
-/// Thin public wrapper around `select_equal_mass_centers` specialised to a
-/// single covariate dimension. The returned vector is sorted.
-pub fn auto_centers_1d_equal_mass(
-    data: ArrayView1<'_, f64>,
-    num_centers: usize,
-) -> Result<Array1<f64>, BasisError> {
-    let column = data.to_owned().insert_axis(Axis(1));
-    let centers = select_equal_mass_centers(column.view(), num_centers)?;
-    let mut flat: Vec<f64> = centers.column(0).iter().copied().collect();
-    flat.sort_by(f64::total_cmp);
-    Ok(Array1::from_vec(flat))
 }
 
 #[cfg(test)]

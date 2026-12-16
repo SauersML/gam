@@ -1,7 +1,7 @@
 //! The text form of a saved model's summary: the one renderer behind
 //! `gam summary MODEL`, Python's `print(model.summary())` and `str(model)`.
 //!
-//! It reads only the [`SummaryPayload`] that `Model.summary().to_dict()`
+//! It reads only the [`SummaryPayload`] that `Model.summary()`
 //! serializes, so the printed report and the dictionary cannot disagree, and
 //! every surface prints the same bytes for the same model. Numbers use
 //! [`crate::report::format_significant`], the `%g` form the other report
@@ -37,9 +37,7 @@ pub fn render_summary_text(summary: &SummaryPayload) -> String {
     line("Formula", summary.formula.clone());
     line("Model class", summary.model_class.clone());
     line("Estimator", summary.convergence.estimator.text.clone());
-    if let Some(n) = summary.n_obs {
-        line("n", n.to_string());
-    }
+    line("n", summary.n_obs.to_string());
 
     let mut tables = String::new();
     parametric_table(summary, &mut tables);
@@ -395,7 +393,7 @@ mod tests {
             scale: Some(0.2525),
             log_likelihood: Some(-70.125),
             response_fingerprint: None,
-            n_obs: Some(100),
+            n_obs: 100,
             reml_score: Some(81.75),
             raw_reml_score: Some(80.5),
             reml_score_unavailable: None,
@@ -441,8 +439,7 @@ mod tests {
             curvature_estimands: Vec::new(),
             basis_checks: Vec::new(),
             covariance_kind: None,
-            covariance_n: None,
-            covariance_flat: None,
+            covariance: None,
             coefficient_se_source: Some("smoothing-corrected".to_string()),
             convergence: SummaryConvergence {
                 certified: true,

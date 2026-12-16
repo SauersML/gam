@@ -64,8 +64,7 @@ Reference
 
 - [Full API reference](api-reference.md) — public Python symbols and
   smooth descriptors.
-- [Exceptions](exceptions.md) — exception hierarchy and
-  `explain_error()`.
+- [Exceptions](exceptions.md) — the exception classes and what they mean.
 - [Cookbook](cookbook.md) — runnable examples verified against the test
   suite.
 - [Speed against mgcv and pyGAM](benchmarks.md) — fit time, prediction time,

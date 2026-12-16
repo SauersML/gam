@@ -241,24 +241,13 @@ struct SingleBlockLatentCoordDesignCache {
     data: Array2<f64>,
     spec: TermCollectionSpec,
     design: TermCollectionDesign,
+    config: StandardLatentCoordConfig,
     current_theta: Option<Array1<f64>>,
     current_latent: Option<std::sync::Arc<gam_terms::latent::LatentCoordValues>>,
     current_hyper_dirs: Option<Vec<gam_solve::estimate::reml::DirectionalHyperParam>>,
-    current_design_cache_id: Option<u64>,
-    latent_design_cache: gam_solve::latent_cache::LatentDesignCache,
     last_cost: Option<f64>,
     last_eval: Option<(f64, Array1<f64>, gam_problem::HessianValue)>,
-    term_index: gam_problem::types::SmoothTermIdx,
-    feature_cols: Vec<usize>,
     rho_dim: usize,
-    n_obs: usize,
-    latent_dim: usize,
-    id_mode: gam_terms::latent::LatentIdMode,
-    manifold: gam_terms::latent::LatentManifold,
-    retraction_registry: gam_solve::latent_cache::LatentRetractionRegistry,
-    latent_id: u64,
-    analytic_penalties: Option<std::sync::Arc<gam_terms::AnalyticPenaltyRegistry>>,
-    analytic_rho_count: usize,
     design_revision: u64,
 }
 
@@ -294,32 +283,17 @@ impl SingleBlockLatentCoordDesignCache {
             ))
             .into());
         }
-        let analytic_rho_count = latent
-            .analytic_penalties
-            .as_ref()
-            .map_or(0, |registry| registry.total_rho_count());
         Ok(Self {
             data,
             spec,
             design,
+            config: latent.clone(),
             current_theta: None,
             current_latent: None,
             current_hyper_dirs: None,
-            current_design_cache_id: None,
-            latent_design_cache: gam_solve::latent_cache::LatentDesignCache::default(),
             last_cost: None,
             last_eval: None,
-            term_index: latent.term_index,
-            feature_cols: latent.feature_cols.clone(),
             rho_dim,
-            n_obs: latent.values.n_obs(),
-            latent_dim: latent.values.latent_dim(),
-            id_mode: latent.values.id_mode().clone(),
-            manifold: latent.values.manifold().clone(),
-            retraction_registry: latent.values.retraction_registry().clone(),
-            latent_id: latent.values.latent_id(),
-            analytic_penalties: latent.analytic_penalties.clone(),
-            analytic_rho_count,
             design_revision: 0,
         })
     }
@@ -340,11 +314,14 @@ impl SingleBlockLatentCoordDesignCache {
     }
 
     fn analytic_penalties(&self) -> Option<std::sync::Arc<gam_terms::AnalyticPenaltyRegistry>> {
-        self.analytic_penalties.clone()
+        self.config.analytic_penalties.clone()
     }
 
     fn analytic_penalty_rho_count(&self) -> usize {
-        self.analytic_rho_count
+        self.config
+            .analytic_penalties
+            .as_ref()
+            .map_or(0, |registry| registry.total_rho_count())
     }
 
     fn hyper_dirs(&self) -> Result<Vec<gam_solve::estimate::reml::DirectionalHyperParam>, String> {
@@ -352,174 +329,6 @@ impl SingleBlockLatentCoordDesignCache {
             .as_ref()
             .cloned()
             .ok_or_else(|| "latent-coordinate hyper_dirs cache has not been realized".to_string())
-    }
-
-    fn latent_basis_kind(&self) -> Result<gam_solve::latent_cache::LatentBasisKind, String> {
-        let smooth_term = self
-            .design
-            .smooth
-            .terms
-            .get(self.term_index.get())
-            .ok_or_else(|| {
-                SmoothError::dimension_mismatch(format!(
-                    "LatentCoord term index {} out of bounds for realized smooth design",
-                    self.term_index
-                ))
-            })?;
-        let termspec = self
-            .spec
-            .smooth_terms
-            .get(self.term_index.get())
-            .ok_or_else(|| {
-                SmoothError::dimension_mismatch(format!(
-                    "LatentCoord term index {} out of bounds for resolved smooth spec",
-                    self.term_index
-                ))
-            })?;
-        match (&termspec.basis, &smooth_term.metadata) {
-            (
-                SmoothBasisSpec::Matern { .. },
-                BasisMetadata::Matern {
-                    centers,
-                    length_scale,
-                    nu,
-                    aniso_log_scales,
-                    input_scale,
-                    ..
-                },
-            ) => Ok(gam_solve::latent_cache::LatentBasisKind::Matern {
-                centers: centers.clone(),
-                // The metadata's frame pair travels together into the cache
-                // key and into the radii it builds (#2643).
-                input_scale: *input_scale,
-                length_scale: *length_scale,
-                nu: *nu,
-                aniso_log_scales: aniso_log_scales
-                    .clone()
-                    .unwrap_or_else(|| vec![0.0; centers.ncols()]),
-                chunk_size: gam_terms::basis::auto_streaming_chunk_size_for_dense(
-                    self.n_obs,
-                    centers.nrows(),
-                ),
-            }),
-            (
-                SmoothBasisSpec::Duchon { .. },
-                BasisMetadata::Duchon {
-                    centers,
-                    length_scale,
-                    power,
-                    nullspace_order,
-                    aniso_log_scales,
-                    input_scale,
-                    ..
-                },
-            ) => Ok(gam_solve::latent_cache::LatentBasisKind::Duchon {
-                centers: centers.clone(),
-                // See the Matérn arm (#2643).
-                input_scale: *input_scale,
-                length_scale: *length_scale,
-                power: *power,
-                nullspace_order: *nullspace_order,
-                aniso_log_scales: aniso_log_scales
-                    .clone()
-                    .unwrap_or_else(|| vec![0.0; centers.ncols()]),
-            }),
-            (
-                SmoothBasisSpec::Sphere { .. },
-                BasisMetadata::Sphere {
-                    centers,
-                    penalty_order,
-                    method,
-                    ..
-                },
-            ) if matches!(*method, gam_terms::basis::SphereMethod::Wahba) => {
-                Ok(gam_solve::latent_cache::LatentBasisKind::Sphere {
-                    centers: centers.clone(),
-                    penalty_order: *penalty_order,
-                    chunk_size: gam_terms::basis::auto_streaming_chunk_size_for_dense(
-                        self.n_obs,
-                        centers.nrows(),
-                    ),
-                })
-            }
-            (
-                SmoothBasisSpec::BSpline1D { spec, .. },
-                BasisMetadata::BSpline1D {
-                    knots,
-                    periodic,
-                    degree: meta_degree,
-                    ..
-                },
-            ) => {
-                // Issue #340: prefer the metadata-recorded effective degree
-                // (which reflects fit-time auto-shrink) over the upstream
-                // user-requested `spec.degree`.
-                let effective_degree = meta_degree.unwrap_or(spec.degree);
-                if let Some((domain_start, period, num_basis)) = periodic {
-                    Ok(gam_solve::latent_cache::LatentBasisKind::PeriodicBspline {
-                        domain_start: *domain_start,
-                        period: *period,
-                        degree: effective_degree,
-                        num_basis: *num_basis,
-                        chunk_size: gam_terms::basis::auto_streaming_chunk_size_for_dense(
-                            self.n_obs, *num_basis,
-                        ),
-                    })
-                } else {
-                    let num_basis_est = knots.len().saturating_sub(effective_degree + 1);
-                    Ok(gam_solve::latent_cache::LatentBasisKind::TensorBspline {
-                        knots: vec![knots.clone()],
-                        degrees: vec![effective_degree],
-                        chunk_size: gam_terms::basis::auto_streaming_chunk_size_for_dense(
-                            self.n_obs,
-                            num_basis_est,
-                        ),
-                    })
-                }
-            }
-            (
-                SmoothBasisSpec::TensorBSpline { .. },
-                BasisMetadata::TensorBSpline { knots, degrees, .. },
-            ) => Ok(gam_solve::latent_cache::LatentBasisKind::TensorBspline {
-                knots: knots.clone(),
-                degrees: degrees.clone(),
-                chunk_size: None,
-            }),
-            (
-                SmoothBasisSpec::Pca { .. },
-                BasisMetadata::Pca {
-                    basis_matrix,
-                    centered,
-                    center_mean,
-                    pca_basis_path,
-                    chunk_size,
-                    ..
-                },
-            ) => {
-                let center_mean_fingerprint = if *centered && pca_basis_path.is_none() {
-                    let mean = center_mean.as_ref().ok_or_else(|| {
-                        SmoothError::invalid_config(
-                            "latent-coordinate Pca cache key requires center_mean when centered",
-                        )
-                    })?;
-                    Some(gam_solve::latent_cache::pca_center_mean_fingerprint(mean))
-                } else {
-                    None
-                };
-                Ok(gam_solve::latent_cache::LatentBasisKind::Pca {
-                    basis_matrix: basis_matrix.clone(),
-                    centered: *centered,
-                    center_mean_fingerprint,
-                    pca_basis_path: pca_basis_path.clone(),
-                    chunk_size: *chunk_size,
-                })
-            }
-            _ => Err(SmoothError::invalid_config(
-                "latent-coordinate design cache could not key the realized latent smooth basis"
-                    .to_string(),
-            )
-            .into()),
-        }
     }
 
     fn ensure_theta(&mut self, theta: &Array1<f64>) -> Result<(), String> {
@@ -530,119 +339,54 @@ impl SingleBlockLatentCoordDesignCache {
         {
             return Ok(());
         }
-        let latent_flat_len = self.n_obs * self.latent_dim;
-        let direct_hyper_count = latent_coord_direct_hyper_count(&self.id_mode, self.latent_dim);
-        let expected =
-            self.rho_dim + latent_flat_len + self.analytic_rho_count + direct_hyper_count;
+        let seed = &self.config.values;
+        let analytic_rho_count = self.analytic_penalty_rho_count();
+        let direct_hyper_count = latent_coord_direct_hyper_count(seed.id_mode(), seed.latent_dim());
+        let expected = self.rho_dim + seed.len() + analytic_rho_count + direct_hyper_count;
         if theta.len() != expected {
             return Err(SmoothError::dimension_mismatch(format!(
-                "latent-coordinate theta length mismatch: got {}, expected {} (rho_dim={}, n={}, d={}, analytic_rhos={}, direct_hypers={})",
+                "latent-coordinate theta length mismatch: got {}, expected {expected} (rho_dim={}, n={}, d={}, analytic_rhos={analytic_rho_count}, direct_hypers={direct_hyper_count})",
                 theta.len(),
-                expected,
                 self.rho_dim,
-                self.n_obs,
-                self.latent_dim,
-                self.analytic_rho_count,
-                direct_hyper_count
+                seed.n_obs(),
+                seed.latent_dim(),
             ))
             .into());
         }
-        let flat = theta
-            .slice(s![self.rho_dim..self.rho_dim + latent_flat_len])
-            .to_owned();
-        let latent = std::sync::Arc::new(
-            gam_terms::latent::LatentCoordValues::from_flat_with_manifold_and_retraction_and_id(
-                flat,
-                self.n_obs,
-                self.latent_dim,
-                self.id_mode.clone(),
-                self.manifold.clone(),
-                self.retraction_registry.clone(),
-                self.latent_id,
-            ),
-        );
-        let latent_values_changed = self
+        let flat = theta.slice(s![self.rho_dim..self.rho_dim + seed.len()]).to_owned();
+        let at_these_points = self
             .current_latent
             .as_ref()
-            .map(|cached| !latent_values_match(cached.as_flat(), latent.as_flat()))
-            .unwrap_or(true);
-        if latent_values_changed {
-            self.latent_design_cache.invalidate_all();
-            self.current_design_cache_id = None;
+            .is_some_and(|current| theta_values_match(current.as_flat(), &flat));
+        if !at_these_points {
+            let latent = std::sync::Arc::new(seed.moved_to(flat));
+            self.config.write_points(&latent, &self.spec, &mut self.data);
+            let rebuilt = build_term_collection_design(self.data.view(), &self.spec)
+                .map_err(|e| format!("failed to rebuild latent-coordinate design: {e}"))?;
+            if rebuilt.design.ncols() != self.design.design.ncols() {
+                return Err(SmoothError::dimension_mismatch(format!(
+                    "latent-coordinate design topology changed: rebuilt p={}, cached p={}",
+                    rebuilt.design.ncols(),
+                    self.design.design.ncols()
+                ))
+                .into());
+            }
+            let hyper_dirs = latent_coord_hyper_dirs(
+                &latent,
+                &self.spec,
+                &rebuilt,
+                self.config.term_index,
+                analytic_rho_count,
+            )
+            .map_err(|e| e.to_string())?;
+            self.design = rebuilt;
+            self.current_hyper_dirs = Some(hyper_dirs);
+            self.current_latent = Some(latent);
             self.design_revision = self.design_revision.wrapping_add(1);
         }
-        for n in 0..self.n_obs {
-            for axis in 0..self.latent_dim {
-                let col = self.feature_cols[axis];
-                self.data[[n, col]] = latent.as_flat()[n * self.latent_dim + axis];
-            }
-        }
-
-        let basis_kind = self.latent_basis_kind()?;
-        let rebuilt_width = self.design.design.ncols();
-        let spec = self.spec.clone();
-        let term_index = self.term_index;
-        let analytic_rho_count = self.analytic_rho_count;
-        let data = self.data.view();
-        let design_context_digest = gam_solve::latent_cache::latent_design_context_cache_digest(
-            data,
-            &spec,
-            term_index,
-            analytic_rho_count,
-            &self.feature_cols,
-        )
-        .map_err(|e| e.to_string())?;
-        let lookup = self
-            .latent_design_cache
-            .lookup_or_compute(latent.clone(), basis_kind, design_context_digest, || {
-                let rebuilt = build_term_collection_design(data, &spec).map_err(|e| {
-                    EstimationError::InvalidInput(format!(
-                        "failed to rebuild latent-coordinate design: {e}"
-                    ))
-                })?;
-                if rebuilt.design.ncols() != rebuilt_width {
-                    crate::bail_invalid_estim!(
-                        "latent-coordinate design topology changed: rebuilt p={}, cached p={}",
-                        rebuilt.design.ncols(),
-                        rebuilt_width
-                    );
-                }
-                let hyper_dirs = try_build_latent_coord_hyper_dirs(
-                    latent.clone(),
-                    &spec,
-                    &rebuilt,
-                    &[term_index],
-                    analytic_rho_count,
-                )?
-                .ok_or_else(|| {
-                    EstimationError::InvalidInput(
-                        "failed to build latent-coordinate hyper_dirs".to_string(),
-                    )
-                })?;
-                Ok(gam_solve::latent_cache::ComputedLatentDesign {
-                    design: rebuilt,
-                    hyper_dirs,
-                })
-            })
-            .map_err(|e| e.to_string())?;
-        if lookup.cached.design.design.ncols() != self.design.design.ncols() {
-            return Err(SmoothError::dimension_mismatch(format!(
-                "latent-coordinate design topology changed: rebuilt p={}, cached p={}",
-                lookup.cached.design.design.ncols(),
-                self.design.design.ncols()
-            ))
-            .into());
-        }
-        self.design = lookup.cached.design.clone();
-        self.current_hyper_dirs = Some(lookup.cached.hyper_dirs.clone());
-        self.current_latent = Some(latent);
         self.current_theta = Some(theta.clone());
         self.last_cost = None;
         self.last_eval = None;
-        if !latent_values_changed && self.current_design_cache_id != Some(lookup.entry_id) {
-            self.design_revision = self.design_revision.wrapping_add(1);
-        }
-        self.current_design_cache_id = Some(lookup.entry_id);
         Ok(())
     }
 
@@ -689,8 +433,6 @@ impl SingleBlockLatentCoordDesignCache {
         self.current_theta = None;
         self.current_latent = None;
         self.current_hyper_dirs = None;
-        self.current_design_cache_id = None;
-        self.latent_design_cache.invalidate();
         self.last_cost = None;
         self.last_eval = None;
     }

@@ -89,10 +89,6 @@ def test_ranking_rows_are_the_summary_information_criteria() -> None:
         assert row["edf_conditional"] == summary.edf_total
         assert row["delta_aic"] == pytest.approx(summary.aic_corrected - best)
         assert row["evidence_ratio"] == pytest.approx(math.exp(0.5 * row["delta_aic"]))
-    # The pairwise ratio is the same criterion as the table.
-    assert math.log(truth.evidence_ratio_vs(noise)) == pytest.approx(
-        0.5 * (rows["noise"]["aic_corrected"] - rows["truth"]["aic_corrected"])
-    )
 
 
 def _binary_data(seed: int) -> dict[str, np.ndarray]:
@@ -159,8 +155,6 @@ def test_compare_models_refuses_a_fit_without_corrected_aic() -> None:
     # Never a fallback: the refusal carries the reason.
     with pytest.raises(ValueError, match=re.escape(reason)):
         gamfit.compare_models([dense, two_predictors], names=["dense", "two"])
-    with pytest.raises(ValueError, match=re.escape(reason)):
-        dense.evidence_ratio_vs(two_predictors)
 
 
 def test_compare_models_takes_models_not_summary_mappings() -> None:
