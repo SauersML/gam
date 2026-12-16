@@ -36,7 +36,7 @@ fn greatest(matrix: &Array2<f64>) -> f64 {
 
 /// Beyond a domain with repeated end knots the splines go on as straight lines, and beyond
 /// one with simple end knots as constants. A point near the end of simple knots was once
-/// moved by a period, and the sparse designs kept a slope there (#1348).
+/// moved by a period, and the sparse design kept a slope there (#1348).
 #[test]
 fn bspline_designs_match_their_derivatives_and_extend_beyond_the_domain() {
     let layouts = [(6, true, true), (6, false, true), (6, true, false), (37, true, true)];
@@ -88,6 +88,7 @@ fn bspline_designs_match_their_derivatives_and_extend_beyond_the_domain() {
                 assert!(gap.iter().all(|v| v.abs() < 1e-9), "{what}: order {order} at {x} is off");
             }
         }
+
     }
 }
 
@@ -96,14 +97,14 @@ fn bspline_designs_match_their_derivatives_and_extend_beyond_the_domain() {
 #[test]
 fn bspline_derivative_at_a_double_knot_is_the_difference_of_lower_splines() {
     let knots = array![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.5, 2.0, 2.0, 2.0];
-    let points = [0.25, 0.5, 0.75, 1.0, 1.25];
-    let slopes = design(&points, &knots, 2, 1);
-    // The first and the last lower spline have no width, so the inner knots give all others.
-    let lower = design(&points, &knots.slice(s![1..-1]).to_owned(), 1, 0);
-    for (row, x) in points.iter().enumerate() {
+    for x in [0.25, 0.5, 0.75, 1.0, 1.25] {
+        // The first and the last of the lower splines have no width, and no knots for them here.
+        let inner = knots.slice(s![1..9]).to_owned();
+        let lower = design(&[x], &inner, 1, 0).row(0).to_owned();
+        let slope = design(&[x], &knots, 2, 1).row(0).to_owned();
         let part = |i: usize| {
             let width = knots[i + 2] - knots[i];
-            if width > 0.0 { 2.0 * lower[[row, i - 1]] / width } else { 0.0 }
+            if width > 0.0 { 2.0 * lower[i - 1] / width } else { 0.0 }
         };
         for (i, slope) in slopes.row(row).iter().enumerate() {
             let expected = part(i) - part(i + 1);

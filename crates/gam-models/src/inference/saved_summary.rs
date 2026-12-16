@@ -22,7 +22,7 @@ use crate::report::{
     SmoothingForensicsRow,
 };
 use gam_solve::estimate::{
-    EstimationError, ParametricPValueUnavailable, SmoothPValueUnavailable, UnifiedFitResult,
+    EstimationError, PValueUnavailable, UnifiedFitResult,
 };
 use gam_terms::smooth::TermCollectionSpec;
 use ndarray::Array2;
@@ -95,11 +95,9 @@ fn representative_data_from_ranges(
 /// This is marshalling, not a second summary: the table comes from
 /// `gam_solve::estimate::smooth_term_summary_rows`, the one walk of the
 /// fit's penalty layout that the in-process CLI summary also uses (#2470).
-/// Random-effect blocks get the variance-component score test the fit recorded
-/// (`FitArtifacts::random_effect_tests`, scored against its exact boundary null
-/// law, not a Wald χ²), and penalized smooth terms get the variance-component
-/// score test read off the fit's exact curvature, or the typed reason it cannot
-/// be computed.
+/// Every row carries the variance-component score test of its term
+/// (`gam_terms::inference::smooth_score_test`), or the typed reason it cannot be
+/// computed.
 ///
 /// The "Mirrors `main.rs::build_model_summary`'s smooth-term loop" this
 /// sentence used to open with was accurate and was the problem: a comment
@@ -677,28 +675,6 @@ fn summary_convergence(fit: &gam_solve::estimate::UnifiedFitResult) -> SummaryCo
     }
 }
 
-/// The #2774 basis-adequacy rows a fitted model carries, mapped onto the FFI
-/// summary shape. A pure read of persisted fit-time evidence — no refit, no
-/// recomputation, and no fabrication when the fit recorded none.
-fn summary_basis_checks(model: &FittedModel) -> Vec<SummaryBasisCheckRow> {
-    model
-        .payload()
-        .basis_adequacy
-        .iter()
-        .map(|row| SummaryBasisCheckRow {
-            name: row.name.clone(),
-            term_idx: row.term_idx,
-            basis_dim: row.basis_dim,
-            nullspace_dim: row.nullspace_dim,
-            edf: row.edf,
-            enrichment_dim: row.enrichment_dim,
-            enrichment_rank: row.enrichment_rank,
-            statistic: row.statistic,
-            p_value: row.p_value,
-            provenance: row.provenance.label(),
-        })
-        .collect()
-}
 
 /// Why a fit at the exact zero-dispersion boundary has no log-likelihood.
 const NO_LIKELIHOOD_AT_EXACT_FIT: &str =
@@ -905,7 +881,7 @@ pub fn saved_model_summary(model: &FittedModel) -> Result<SummaryPayload, Estima
         smooth_terms,
         smooth_terms_unavailable,
         curvature_estimands: summary_curvature_estimands(model),
-        basis_checks: summary_basis_checks(model),
+        basis_checks: model.payload().basis_adequacy.clone(),
         covariance_kind: covariance.as_ref().map(|(kind, _)| kind.clone()),
         covariance: covariance.map(|(_, matrix)| matrix.to_owned()),
         coefficient_se_source: display_uncertainty.map(|view| view.definition.as_str().to_string()),
@@ -963,7 +939,7 @@ fn residual_cascade_summary(
             "a residual cascade has no test of its smooth".to_string(),
         ),
         curvature_estimands: Vec::new(),
-        basis_checks: summary_basis_checks(model),
+        basis_checks: model.payload().basis_adequacy.clone(),
         covariance_kind: None,
         covariance: None,
         coefficient_se_source: None,
@@ -1047,16 +1023,16 @@ pub struct SummaryParametricTermRow {
     /// [`gam_solve::estimate::ParametricTest`].
     pub test: &'static str,
     /// Why `p_value` is absent for a ridged linear term, serialized as its
-    /// label; see [`gam_solve::estimate::ParametricPValueUnavailable`].
+    /// label; see [`gam_solve::estimate::PValueUnavailable`].
     #[serde(
         skip_serializing_if = "Option::is_none",
         serialize_with = "serialize_parametric_pvalue_unavailable"
     )]
-    pub p_value_unavailable: Option<ParametricPValueUnavailable>,
+    pub p_value_unavailable: Option<PValueUnavailable>,
 }
 
 fn serialize_parametric_pvalue_unavailable<S: serde::Serializer>(
-    reason: &Option<ParametricPValueUnavailable>,
+    reason: &Option<PValueUnavailable>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     match reason {
@@ -1143,21 +1119,9 @@ pub struct SummaryCoefficientRow {
 
 /// Per-smooth significance row for the FFI summary — the canonical mgcv
 /// `summary.gam` smooth-term table (`edf`, reference d.f., test statistic, and
-/// p-value). Random-effect blocks carry the score test of their variance
-/// component `σ²_b = 0` scored against its exact finite-sample null law (the
-/// boundary null is not a Wald χ²; see
-/// `gam_terms::inference::random_effect_test`), with `ref_df` its effective
-/// d.f.; penalized smooth terms carry the
-/// variance-component score test's `chi_sq` / `p_value`. The shape mirrors the
-/// CLI's `SmoothTermSummary`.
-///
-/// This `p_value` is the score test at the fitted smoothing parameters. The summary table is
-/// built from a saved model without the training rows, so it cannot run the
-/// per-term constrained refits the second-order test needs. The
-/// **second-order-accurate, Bartlett-corrected likelihood-ratio** p-value is
-/// computed on demand by `gam_inference::term_reports::smooth_significance` (Python
-/// `Model.smooth_significance(data)`), which auto-applies the exact Lawley
-/// factor whenever the family carries closed-form cumulant jets (#939/#1063).
+/// p-value). The test is the variance-component score test
+/// (`gam_terms::inference::smooth_score_test`). The shape mirrors the CLI's
+/// `SmoothTermSummary`.
 #[derive(Serialize)]
 pub struct SummarySmoothTermRow {
     pub name: String,
@@ -1177,19 +1141,19 @@ pub struct SummarySmoothTermRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edf_rank_bound: Option<String>,
     /// Why `p_value` is absent when the term has no valid reference law
-    /// (`"shape_constrained"`, `"unpenalized_direction"`, ...), or why a
+    /// (`"shape_constrained"`, `"not_identified"`, ...), or why a
     /// random-effect block's variance-component test could not be scored
     /// (`"random_effect_*"`), serialized as its label; see
-    /// [`gam_solve::estimate::SmoothPValueUnavailable`].
+    /// [`gam_solve::estimate::PValueUnavailable`].
     #[serde(
         skip_serializing_if = "Option::is_none",
         serialize_with = "serialize_smooth_pvalue_unavailable"
     )]
-    pub p_value_unavailable: Option<SmoothPValueUnavailable>,
+    pub p_value_unavailable: Option<PValueUnavailable>,
 }
 
 fn serialize_smooth_pvalue_unavailable<S: serde::Serializer>(
-    reason: &Option<SmoothPValueUnavailable>,
+    reason: &Option<PValueUnavailable>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     match reason {
@@ -1219,52 +1183,6 @@ pub struct SummaryCurvatureRow {
     pub geometry: &'static str,
 }
 
-
-/// One smooth term's #2774 basis-adequacy row for the FFI summary.
-///
-/// Measured AT FIT TIME and persisted with the model, because the residual
-/// lack-of-fit score needs the converged IRLS row state (weights, working
-/// response, linear predictor) and a saved model carries none of it. A caller
-/// holding the training rows can recompute the whole table via
-/// `basis_adequacy_json` (Python
-/// `Model.basis_check(data)`), which refits at the frozen spec first.
-///
-/// `p_value` is present exactly when `provenance == "radial_enrichment"`; every
-/// other provenance value NAMES the evidence that was missing, so "adequate"
-/// and "not measured" are never confusable.
-#[derive(Serialize)]
-pub struct SummaryBasisCheckRow {
-    pub name: String,
-    pub term_idx: usize,
-    /// Realized coefficient width `k'` of the term.
-    pub basis_dim: usize,
-    /// Dimension of the term's JOINT penalty null space — the directions no
-    /// penalty on it touches — so `basis_dim − nullspace_dim` is the penalizable
-    /// capacity. `0` for every double-penalized smooth, the radial family
-    /// included: a Duchon term carries an RKHS curvature Gram AND a
-    /// complementary trend ridge on its polynomial block, so nothing in it is
-    /// completely unshrunk. That block is only WEAKLY penalized, though, so it
-    /// carries most of the term's EDF and makes an EDF-vs-`basis_dim` reading
-    /// look saturated on a fit whose problem is its basis's SPAN (#2774).
-    pub nullspace_dim: usize,
-    /// The term's effective degrees of freedom, carried BESIDE `basis_dim` and
-    /// `nullspace_dim` because the three only mean anything together. The
-    /// penalized occupancy is `edf − nullspace_dim` out of a capacity of
-    /// `basis_dim − nullspace_dim`; the natural summary-table reading of `edf`
-    /// against `basis_dim` counts the always-full null space as evidence of
-    /// saturation.
-    pub edf: Option<f64>,
-    /// Width of the higher-resolution alternative the residuals were tested
-    /// against.
-    pub enrichment_dim: Option<usize>,
-    /// Estimable alternative directions after the fitted design was projected
-    /// out — the test's reference d.f., and a direct measure of how much NEW
-    /// resolution the alternative carried.
-    pub enrichment_rank: Option<usize>,
-    pub statistic: Option<f64>,
-    pub p_value: Option<f64>,
-    pub provenance: &'static str,
-}
 
 #[derive(Serialize)]
 pub struct SummaryPayload {
@@ -1381,7 +1299,7 @@ pub struct SummaryPayload {
     /// certificate below covers the OPTIMIZER only — it makes no statement about
     /// the adequacy of the basis it converged on, and this table is where that
     /// separate question is answered.
-    pub basis_checks: Vec<SummaryBasisCheckRow>,
+    pub basis_checks: Vec<crate::fit_orchestration::drivers::BasisAdequacyRow>,
     pub covariance_kind: Option<String>,
     /// The coefficient covariance of that kind, in JSON a list of its rows.
     #[serde(serialize_with = "serialize_rows")]
@@ -1709,7 +1627,7 @@ pub fn saved_model_report_input(
         coefficients,
         edf_blocks,
         continuous_order: Vec::new(),
-        anisotropic_scales: anisotropic_scales_rows(termspec),
+        anisotropic_scales: termspec.map(anisotropic_scales_rows).unwrap_or_default(),
         measure_jet_spectra: measure_jet_spectrum_rows_from_spec(termspec),
         diagnostics: None,
         smooth_plots: Vec::new(),
@@ -1837,12 +1755,9 @@ fn residual_cascade_report_input(
     }
 }
 
-/// Anisotropic spatial-geometry report rows from an optional resolved spec.
-fn anisotropic_scales_rows(spec: Option<&TermCollectionSpec>) -> Vec<AnisotropicScalesRow> {
+/// The per-axis length scales of every spatial term that has them.
+pub fn anisotropic_scales_rows(spec: &TermCollectionSpec) -> Vec<AnisotropicScalesRow> {
     use gam_terms::smooth::{get_spatial_aniso_log_scales, get_spatial_length_scale};
-    let Some(spec) = spec else {
-        return Vec::new();
-    };
     let mut rows = Vec::new();
     for (term_idx, term) in spec.smooth_terms.iter().enumerate() {
         let Some(eta) = get_spatial_aniso_log_scales(spec, term_idx) else {

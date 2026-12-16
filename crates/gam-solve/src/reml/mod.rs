@@ -5714,16 +5714,13 @@ pub(crate) fn pirls_cache_byte_budget(x: &DesignMatrix) -> usize {
 ///   solveworking_response, solvemu, solve_c_array, solve_d_array);
 /// * the p-length coefficient vector;
 /// * the two p×p Hessians (dense or CSC sparse);
-/// * the `ReparamResult` payload, the dominant term beyond n: besides
-///   `s_transformed`, `qs` and `e_transformed` it carries one rotated penalty
-///   per smoothing coordinate, each with a dense p×p Gram, so it grows as K·p²;
+/// * the `ReparamResult` payload `s_transformed`, `qs`, `e_transformed` and
+///   `u_truncated`, but not its penalties, which all evaluations share;
 /// * the p-length penalized gradient, the Jeffreys row score and any
 ///   transformed inequality constraints.
 /// A small constant overhead absorbs scalar fields, enum discriminants, and
-/// the HashMap entry. Every array the entry owns is counted: an entry that
-/// under-reports lets the cache hold many times its byte budget (pyGAM audit
-/// speed F1: forty coordinates at p = 221 put 16 MB of rotated penalties in
-/// each entry against a 2.5 MB estimate, so the 128 MiB cache pinned 1.3 GB).
+/// the HashMap entry. Every array the entry alone owns is counted: an
+/// entry that under-reports lets the cache hold many times its byte budget.
 pub(crate) fn pirls_result_cache_bytes(result: &PirlsResult) -> usize {
     use std::mem::size_of;
     let n_array_elems = result.final_eta.len()

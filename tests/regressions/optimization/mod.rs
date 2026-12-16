@@ -3,6 +3,5 @@ mod block_correction;
 mod ebm_prostate_binomial_outer_certifies;
 mod fits_certify;
 mod nonnegative_constraint_kkt;
-mod sheaf_hessian_diag_wrong_on_self_loop_edge;
 mod objective_finite_at_the_start_only;
 mod slope_kept_where_the_criterion_is_level_4572;

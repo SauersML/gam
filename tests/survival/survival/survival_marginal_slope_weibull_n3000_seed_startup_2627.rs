@@ -120,7 +120,7 @@ fn survival_marginal_slope_weibull_n3000_starts_its_outer_search() {
     init();
 
     let data = build_dataset();
-    let slope_formula = "smooth(bmi) + smooth(hba1c)".to_string();
+    let slope_formula = "s(bmi) + s(hba1c)".to_string();
     let formula = format!("Surv(entry, exit, event) ~ {slope_formula}");
 
     let config = FitConfig {

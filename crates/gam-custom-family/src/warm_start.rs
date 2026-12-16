@@ -1110,7 +1110,6 @@ pub fn blockwise_fit_from_parts(
         smoothing_correction_first_order,
         smoothing_correction_absence,
         penalized_hessian: geom.penalized_hessian.clone(),
-        reparam_qs: None,
         dispersion: gam_solve::model_types::Dispersion::UNIT,
         factorized_standard_errors: None,
         smoothing_correction_factorized: None,
@@ -1118,7 +1117,6 @@ pub fn blockwise_fit_from_parts(
         coefficient_influence: None,
         weighted_gram,
         identified_subspace: None,
-        working_residual: None,
     });
 
     gam_solve::model_types::UnifiedFitResult::try_from_parts(UnifiedFitResultParts {

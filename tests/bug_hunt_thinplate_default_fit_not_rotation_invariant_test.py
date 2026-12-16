@@ -1,4 +1,4 @@
-"""Bug hunt: the default ``thinplate(x, z)`` smooth is not rotation-invariant.
+"""Bug hunt: the default ``tps(x, z)`` smooth is not rotation-invariant.
 
 A thin-plate spline is, mathematically, *exactly* rotation-invariant. Its kernel
 ``r^2 log r`` depends only on the pairwise Euclidean distance ``r`` between
@@ -8,7 +8,7 @@ about the data centroid by an angle ``theta`` and the same rotation is applied t
 the prediction points, the fitted surface (the function on the plane) must be
 unchanged: ``f_rot(R p) == f_orig(p)`` to machine precision.
 
-It is not. The default low-rank ``thinplate(x, z)`` fit drifts ~1.5-4 % of the
+It is not. The default low-rank ``tps(x, z)`` fit drifts ~1.5-4 % of the
 signal range under rotation (a full 90-degree rotation included, which is exactly
 representable in floating point and so introduces no rounding of its own).
 
@@ -28,7 +28,7 @@ This is the *rotation* sibling of the thin-plate / Duchon *translation* defects
 (#1269, #1375); the mechanism here is the axis-aligned center selector, distinct
 from the uncentered-polynomial-null-space mechanism of those issues.
 
-The test fits ``y ~ thinplate(x, z)`` on a (near-)isotropic radial signal, fits
+The test fits ``y ~ tps(x, z)`` on a (near-)isotropic radial signal, fits
 again on the data rotated 90 degrees about its centroid, predicts each model at
 its own (correspondingly rotated) training points, and asserts the two fitted
 surfaces agree. A row-permutation control asserts the pipeline is otherwise
@@ -64,7 +64,7 @@ def _write(path, header, rows):
 
 
 def _fit_predict(workdir, tag, train_xy, y, grid_xy):
-    """Fit ``y ~ thinplate(x, z)`` and return the predicted mean at ``grid_xy``."""
+    """Fit ``y ~ tps(x, z)`` and return the predicted mean at ``grid_xy``."""
     train = workdir / f"train_{tag}.csv"
     grid = workdir / f"grid_{tag}.csv"
     model = workdir / f"model_{tag}.gam"
@@ -72,7 +72,7 @@ def _fit_predict(workdir, tag, train_xy, y, grid_xy):
     _write(train, ["x", "z", "y"], [(a, b, c) for (a, b), c in zip(train_xy, y)])
     _write(grid, ["x", "z"], [(a, b) for (a, b) in grid_xy])
     fit = subprocess.run(
-        [GAM, "fit", str(train), "y ~ thinplate(x, z)", "--out", str(model)],
+        [GAM, "fit", str(train), "y ~ tps(x, z)", "--out", str(model)],
         capture_output=True,
         text=True,
     )
@@ -130,7 +130,7 @@ def test_thinplate_default_fit_is_rotation_invariant():
     # permutation control just established. A rotation-equivariant knot selection
     # drives this to ~1e-10; the current axis-aligned selector leaves ~1.5-4%.
     assert rot_drift < 1e-3, (
-        f"thinplate(x, z) is NOT rotation-invariant: a 90-degree rotation about "
+        f"tps(x, z) is NOT rotation-invariant: a 90-degree rotation about "
         f"the centroid moves the fitted surface by {rot_drift:.3%} of the signal "
         f"range (permutation control drifts only {perm_drift:.2e}). A thin-plate "
         f"spline depends only on pairwise distances and a rotation-invariant "

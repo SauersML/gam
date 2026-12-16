@@ -27,7 +27,8 @@ pub fn fit_input_fingerprint(
     dataset: &EncodedDataset,
     config: &FitConfig,
 ) -> Option<String> {
-    let mut request = config.clone();
+    // Two spellings of one request are one request.
+    let mut request = config.clone().resolve().ok()?;
     request.warm_start = None;
     request.training_table_kind = String::new();
     request.resource_policy = None;

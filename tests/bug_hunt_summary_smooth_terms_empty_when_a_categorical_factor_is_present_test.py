@@ -6,8 +6,7 @@ their EDF in ``edf_total``.
 identical ``edf_total`` (11.471127141633094), identical lambdas
 (``[58.3026050, 31.4486350, 0.0512120]``), identical deviance
 (48.89499867068343), 17 coefficients, identical ``term_blocks``
-(``intercept`` / ``g`` random_effect / ``s(x)`` smooth_bspline1d), and identical
-``smooth_significance`` output (``statistic_lr = 908.7175395435211`` in both).
+(``intercept`` / ``g`` random_effect / ``s(x)`` smooth_bspline1d).
 Only the summary table differs:
 
     y ~ s(x) + group(g)     smooth_terms = [
@@ -34,9 +33,6 @@ per-term EDF / ref_df / chi-square / p-value table is simply unavailable there.
 ``s(x)`` is an ordinary penalized smooth; it is not excluded by that carve-out,
 and the ``group(g)`` spelling of the same model proves the engine computes its
 Wald test.
-
-``Model.smooth_significance(data)`` -- the likelihood-ratio sibling -- finds
-``s(x)`` in both spellings, so the loss is specific to the summary's Wald table.
 
 Root cause, and the discriminator that isolates it. ``summary_smooth_terms``
 (``crates/gam-pyffi/src/manifold/manifold_and_posterior_ffi.rs:1288``) rebuilds a

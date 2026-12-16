@@ -506,10 +506,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
     let link_function = config.link_function();
 
-    use gam_terms::construction::{
-        EngineDims, stable_reparameterization_engine_canonical,
-        stable_reparameterization_original_frame,
-    };
+    use gam_terms::construction::{PenaltyFrame, stable_reparameterization};
 
     let x_original: DesignMatrix = x.into();
     // Auto-detect sparse structure in dense designs so the sparse-native path
@@ -568,16 +565,17 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
     // result, so `H = XᵀWX + S` and the penalty's log-determinant belong to one penalty. The
     // sparse solve stays in the design's coordinates (`qs = I`), and its penalty is decomposed
     // block by block: a random effect with thousands of levels never meets a p×p factorization.
-    let reparameterize = if use_sparse_native {
-        stable_reparameterization_original_frame
+    let frame = if use_sparse_native {
+        PenaltyFrame::Original
     } else {
-        stable_reparameterization_engine_canonical
+        PenaltyFrame::Transformed
     };
-    let reparam = reparameterize(
+    let reparam = stable_reparameterization(
         penalty.canonical_penalties,
         lambdas_slice,
-        EngineDims::new(penalty.p, penalty.canonical_penalties.len()),
+        penalty.p,
         penalty.reparam_invariant,
+        frame,
     )?;
     let transform_active =
         (!use_sparse_native).then(|| WorkingReparamTransform(Arc::new(reparam.qs.clone())));
@@ -1030,7 +1028,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         .map(|beta| beta.to_owned())
         .unwrap_or_else(|| {
             Coefficients::new(start_coefficients(
-                penalty.p,
+                &x_original,
                 &config.likelihood.spec.response,
                 &config.link_kind,
                 y,

@@ -8,7 +8,7 @@ The defect this test was written for: the fit aborted deterministically with
     spatial kappa optimization failed: Invalid input:
     bounded linear terms are not supported for GammaLog fits
 
-even though the *same data* fit fine with ``te(x, z)`` and ``thinplate(x, z)``,
+even though the *same data* fit fine with ``te(x, z)`` and ``tps(x, z)``,
 and ``matern(x, z)`` itself fit fine under the Gaussian and Binomial families.
 The Matérn isotropic length-scale (κ / range) search evaluated its candidate κ
 through a *bounded-linear-term* inner observation-state builder

@@ -48,7 +48,6 @@ pub mod psi_terms;
 pub mod roundoff;
 pub mod row_measure;
 pub mod saved_model;
-pub mod schedule;
 // JSON has no non-finite float: `serde_finite` refuses each one structurally,
 // naming its path (#2601).
 pub mod serde_finite;
@@ -180,7 +179,6 @@ pub use psi_terms::{
     ExactNewtonJointPsiTerms,
     ExactNewtonJointPsiWorkspace,
 };
-pub use schedule::{GumbelTemperatureSchedule, ScheduleKind};
 pub use seeding::OrderedRhoBounds;
 pub use solver_contract::{
     DeclaredHessianForm,

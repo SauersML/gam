@@ -765,7 +765,6 @@ pub fn survival_fit_from_parts(
             smoothing_correction_first_order,
             smoothing_correction_absence: smoothing_correction_absence.clone(),
             penalized_hessian: geom.penalized_hessian.clone(),
-            reparam_qs: None,
             dispersion: gam_solve::estimate::Dispersion::UNIT,
             factorized_standard_errors: None,
             smoothing_correction_factorized: None,
@@ -773,7 +772,6 @@ pub fn survival_fit_from_parts(
             coefficient_influence: None,
             weighted_gram: weighted_gram.clone(),
             identified_subspace: None,
-            working_residual: None,
         });
 
     let deviance = -2.0 * log_likelihood;
@@ -831,10 +829,7 @@ pub fn survival_fit_from_parts(
             // point `warm_start_from` could resume.
             outer_warm_start: None,
             coefficient_mode_selection,
-            // Parts carry no designs; the term fit records the threshold
-            // predictor's random-effect rows once its designs are assembled.
-            random_effect_tests: Vec::new(),
-            linear_term_tests: Vec::new(),
+            working_model: None,
         },
         inner_cycles: 0,
     })

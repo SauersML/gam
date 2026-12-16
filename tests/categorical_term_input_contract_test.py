@@ -62,7 +62,7 @@ def test_every_categorical_spelling_is_a_reml_penalized_level_block(formula: str
         "y ~ linear(g)",
         "y ~ te(x, g)",
         'y ~ s(g, bs="cyclic")',
-        "y ~ thinplate(x, g)",
+        "y ~ tps(x, g)",
         "y ~ matern(g)",
     ],
 )

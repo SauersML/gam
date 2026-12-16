@@ -345,8 +345,6 @@ pub(crate) fn build_thin_plate_basiswithworkspace(
             )?,
             source: PenaltySource::Primary,
             normalization_scale: c_bending,
-            kronecker_factors: None,
-            op: None,
         }];
         if let Some(penalty_ridge) = penalty_ridge {
             let (penalty_ridge_norm, c_ridge) = normalize_penalty(&penalty_ridge);
@@ -357,8 +355,6 @@ pub(crate) fn build_thin_plate_basiswithworkspace(
                 )?,
                 source: PenaltySource::DoublePenaltyNullspace,
                 normalization_scale: c_ridge,
-                kronecker_factors: None,
-                op: None,
             });
         }
         (
@@ -404,8 +400,6 @@ pub(crate) fn build_thin_plate_basiswithworkspace(
             )?,
             source: PenaltySource::Primary,
             normalization_scale: c_bending,
-            kronecker_factors: None,
-            op: None,
         }];
         if spec.double_penalty {
             let (penalty_ridge_norm, c_ridge) = normalize_penalty(&tps.penalty_ridge);
@@ -416,8 +410,6 @@ pub(crate) fn build_thin_plate_basiswithworkspace(
                 )?,
                 source: PenaltySource::DoublePenaltyNullspace,
                 normalization_scale: c_ridge,
-                kronecker_factors: None,
-                op: None,
             });
         }
         let radial_reparam_meta = Some(tps.radial_reparam.clone());
@@ -442,8 +434,6 @@ pub(crate) fn build_thin_plate_basiswithworkspace(
                     matrix,
                     source: candidate.source,
                     normalization_scale: candidate.normalization_scale,
-                    kronecker_factors: None,
-                    op: None,
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -455,7 +445,6 @@ pub(crate) fn build_thin_plate_basiswithworkspace(
         affine_offset: None,
         active_penalties: filtered.active,
         dropped_penalties: filtered.dropped,
-        joint_null_rotation: None,
         metadata: BasisMetadata::ThinPlate {
             centers: original_centers,
             // `input_scale: ONE` below: the builder standardizes nothing, so
@@ -533,88 +522,6 @@ pub(crate) fn matern_kernel_from_distance(
         }
     };
     Ok(k)
-}
-
-#[inline(always)]
-pub(crate) fn matern_kernel_log_kappa_derivative_from_distance(
-    r: f64,
-    length_scale: f64,
-    nu: MaternNu,
-) -> Result<f64, BasisError> {
-    validate_matern_inputs(r, length_scale)?;
-
-    let x = r / length_scale;
-    let deriv = match nu {
-        MaternNu::Half => stable_nonnegative_poly_times_exp_neg(x, &[0.0, -1.0]),
-        MaternNu::ThreeHalves => {
-            let a = 3.0_f64.sqrt() * x;
-            stable_nonnegative_poly_times_exp_neg(a, &[0.0, 0.0, -1.0])
-        }
-        MaternNu::FiveHalves => {
-            let a = 5.0_f64.sqrt() * x;
-            stable_nonnegative_poly_times_exp_neg(a, &[0.0, 0.0, -1.0 / 3.0, -1.0 / 3.0])
-        }
-        MaternNu::SevenHalves => {
-            let a = 7.0_f64.sqrt() * x;
-            stable_nonnegative_poly_times_exp_neg(
-                a,
-                &[0.0, 0.0, -1.0 / 5.0, -1.0 / 5.0, -1.0 / 15.0],
-            )
-        }
-        MaternNu::NineHalves => {
-            let a = 9.0_f64.sqrt() * x;
-            stable_nonnegative_poly_times_exp_neg(
-                a,
-                &[0.0, 0.0, -1.0 / 7.0, -1.0 / 7.0, -2.0 / 35.0, -1.0 / 105.0],
-            )
-        }
-    };
-    Ok(deriv)
-}
-
-#[inline(always)]
-pub(crate) fn matern_kernel_log_kappasecond_derivative_from_distance(
-    r: f64,
-    length_scale: f64,
-    nu: MaternNu,
-) -> Result<f64, BasisError> {
-    validate_matern_inputs(r, length_scale)?;
-
-    let x = r / length_scale;
-    let second = match nu {
-        MaternNu::Half => stable_nonnegative_poly_times_exp_neg(x, &[0.0, -1.0, 1.0]),
-        MaternNu::ThreeHalves => {
-            let a = 3.0_f64.sqrt() * x;
-            stable_nonnegative_poly_times_exp_neg(a, &[0.0, 0.0, -2.0, 1.0])
-        }
-        MaternNu::FiveHalves => {
-            let a = 5.0_f64.sqrt() * x;
-            stable_nonnegative_poly_times_exp_neg(a, &[0.0, 0.0, -2.0 / 3.0, -2.0 / 3.0, 1.0 / 3.0])
-        }
-        MaternNu::SevenHalves => {
-            let a = 7.0_f64.sqrt() * x;
-            stable_nonnegative_poly_times_exp_neg(
-                a,
-                &[0.0, 0.0, -2.0 / 5.0, -2.0 / 5.0, -1.0 / 15.0, 1.0 / 15.0],
-            )
-        }
-        MaternNu::NineHalves => {
-            let a = 9.0_f64.sqrt() * x;
-            stable_nonnegative_poly_times_exp_neg(
-                a,
-                &[
-                    0.0,
-                    0.0,
-                    -2.0 / 7.0,
-                    -2.0 / 7.0,
-                    -3.0 / 35.0,
-                    1.0 / 105.0,
-                    1.0 / 105.0,
-                ],
-            )
-        }
-    };
-    Ok(second)
 }
 
 #[inline(always)]
@@ -948,7 +855,7 @@ pub(crate) fn center_distance(
         let row = centers.row(index).to_slice();
         row.expect("centers is standard-layout, so every row is contiguous")
     };
-    aniso_distance(row(k), row(j), eta)
+    aniso_distance_with_scales(row(k), row(j), &aniso_axis_scales(eta))
 }
 
 /// `√(2ν)·r/ℓ` at the smallest positive distance `r` between two centers: the exponent that the
@@ -2109,57 +2016,7 @@ pub(crate) fn collocation_operator_penalty_candidate(
         matrix: ConstructiveQuadratic::from_energy_factor(charted.mapv(|v| v / root), context)?,
         source,
         normalization_scale: norm / chart / chart * (-2.0 * decay).exp(),
-        kronecker_factors: None,
-        op: None,
     })
-}
-
-/// Mass, tension and stiffness candidates gated by `spec`, followed by the
-/// third-order candidate whenever `d3` is present (its presence is
-/// the gate: the collocation builder emits it exactly when the kernel admits the
-/// operator).
-pub(crate) fn operator_penalty_candidates_from_collocation(
-    d0: &Array2<f64>,
-    d1: &Array2<f64>,
-    d2: &Array2<f64>,
-    d3: Option<&Array2<f64>>,
-    decay: f64,
-    spec: &DuchonOperatorPenaltySpec,
-) -> Result<Vec<PenaltyCandidate>, BasisError> {
-    let mut out = Vec::new();
-    if matches!(spec.mass, OperatorPenaltySpec::Active { .. }) {
-        out.push(collocation_operator_penalty_candidate(
-            d0,
-            PenaltySource::OperatorMass,
-            0.0,
-            "collocation operator mass penalty",
-        )?);
-    }
-    if matches!(spec.tension, OperatorPenaltySpec::Active { .. }) {
-        out.push(collocation_operator_penalty_candidate(
-            d1,
-            PenaltySource::OperatorTension,
-            decay,
-            "collocation operator tension penalty",
-        )?);
-    }
-    if matches!(spec.stiffness, OperatorPenaltySpec::Active { .. }) {
-        out.push(collocation_operator_penalty_candidate(
-            d2,
-            PenaltySource::OperatorStiffness,
-            0.0,
-            "collocation operator stiffness penalty",
-        )?);
-    }
-    if let Some(d3) = d3 {
-        out.push(collocation_operator_penalty_candidate(
-            d3,
-            PenaltySource::OperatorThirdOrder,
-            decay,
-            "collocation operator third-order penalty",
-        )?);
-    }
-    Ok(out)
 }
 
 /// Select, for each surviving operator penalty, its derivative block out of the
@@ -2502,32 +2359,6 @@ pub(crate) fn matern_realized_centers(
     )
 }
 
-pub(crate) fn build_matern_kernel_penalty(
-    centers: ArrayView2<'_, f64>,
-    length_scale: f64,
-    nu: MaternNu,
-    include_intercept: bool,
-    aniso_log_scales: Option<&[f64]>,
-) -> Result<Array2<f64>, BasisError> {
-    let k = centers.nrows();
-    let total_cols = k + usize::from(include_intercept);
-    let mut center_kernel = Array2::<f64>::zeros((k, k));
-    let axis_scales = aniso_log_scales.map(aniso_axis_scales);
-    fill_symmetric_from_row_kernel(&mut center_kernel, |i, j| {
-        let r = if let Some(scales) = axis_scales.as_deref() {
-            aniso_distance_rows_with_scales(centers, i, centers, j, scales)
-        } else {
-            euclidean_distance_rows(centers, i, centers, j)
-        };
-        matern_kernel_from_distance(r, length_scale, nu)
-    })?;
-    let mut penalty_kernel = Array2::<f64>::zeros((total_cols, total_cols));
-    penalty_kernel
-        .slice_mut(s![0..k, 0..k])
-        .assign(&center_kernel);
-    Ok(penalty_kernel)
-}
-
 /// Compute the spatial identifiability transform for a dense design matrix.
 ///
 /// For the `OrthogonalToParametric` policy the transform orthogonalises `design`
@@ -2569,7 +2400,7 @@ pub(crate) fn spatial_identifiability_transform_from_design_matrix(
         SpatialIdentifiability::None => Ok(None),
         SpatialIdentifiability::OrthogonalToParametric => {
             let c = spatial_parametric_constraint_block(data);
-            let z = orthogonality_transform_for_design(design, c.view(), None)?;
+            let z = orthogonality_transform_for_design(design, c.view())?;
             Ok(Some(z))
         }
         SpatialIdentifiability::FrozenTransform { .. } => {
@@ -2704,23 +2535,11 @@ pub(crate) fn normalize_constructive_penalty_candidate(
     matrix: ConstructiveQuadratic,
     source: PenaltySource,
 ) -> Result<PenaltyCandidate, BasisError> {
-    // Same convention as `normalize_penalty`: only an exactly zero quadratic is
-    // left unnormalized with scale 1.
-    let norm = stable_euclidean_norm(matrix.dense().iter().copied());
-    let (matrix, normalization_scale) = if norm == 0.0 {
-        (matrix, 1.0)
-    } else {
-        (
-            matrix.scaled(1.0 / norm, "normalized constructive function penalty")?,
-            norm,
-        )
-    };
+    let (matrix, normalization_scale) = matrix.normalized();
     Ok(PenaltyCandidate {
         matrix,
         source,
         normalization_scale,
-        kronecker_factors: None,
-        op: None,
     })
 }
 
@@ -3212,11 +3031,14 @@ mod third_order_operator_tests {
         let centers = centers_2d();
         let eta = [0.2, -0.2];
         let sources = |nu: MaternNu, aniso: Option<&[f64]>| -> Vec<PenaltySource> {
-            build_matern_operator_penalty_candidates(centers.view(), 0.8, nu, false, None, aniso)
-                .expect("Matérn operator candidates")
-                .into_iter()
-                .map(|candidate| candidate.source)
-                .collect()
+            matern_operator_penalty_triplet_at_length_scale(
+                centers.view(), None, None, nu, false, aniso, 0.8,
+            )
+            .expect("Matérn operator penalties")
+            .active
+            .into_iter()
+            .map(|penalty| penalty.info.source)
+            .collect()
         };
         assert!(!sources(MaternNu::ThreeHalves, None).contains(&PenaltySource::OperatorThirdOrder));
         assert_eq!(

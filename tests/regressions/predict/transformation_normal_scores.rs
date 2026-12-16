@@ -9,7 +9,7 @@ use gam::predict::input::build_transformation_normal_observed_scores;
 use gam::sample::sample_saved_model;
 use gam::test_support::rng::TestRng;
 use gam::test_support::synthetic::SplitMixNormalRng;
-use gam::{FitConfig, FitResult, fit_from_formula};
+use gam::FitConfig;
 use gam_math::probability::{normal_cdf, standard_normal_quantile};
 use ndarray::Array1;
 

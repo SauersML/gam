@@ -23,4 +23,4 @@ for response, options in {
     "claim": {"family": "tweedie(p=1.5)"},
 }.items():
     model = gamfit.fit(data, f"{response} ~ s(x)", **options)
-    print(response, model.basis_check(data)[0]["p_value"], model.predict(new))
+    print(response, model.summary().basis_checks[0]["p_value"], model.predict(new))

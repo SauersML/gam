@@ -2128,14 +2128,12 @@ pub(crate) fn simple_matern_term_collection(
                     length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(length_scale),
                     nu: MaternNu::ThreeHalves,
                     include_intercept: false,
-                    double_penalty: false,
                     identifiability: MaternIdentifiability::CenterSumToZero,
                     aniso_log_scales: None,
                 },
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     }
@@ -2154,9 +2152,7 @@ pub(crate) fn single_linear_term_collection(name: &str, col: usize) -> TermColle
     TermCollectionSpec {
         linear_terms: vec![gam_terms::smooth::LinearTermSpec {
             name: name.to_string(),
-            feature_col: col,
             feature_cols: vec![col],
-            categorical_levels: Vec::new(),
             double_penalty: true,
             coefficient_geometry: gam_terms::smooth::LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,

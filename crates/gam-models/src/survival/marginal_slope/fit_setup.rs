@@ -420,9 +420,9 @@ pub(crate) fn time_block_log_lambda_seeds(
 /// is the baseline's level and log-time slope, on which the likelihood has
 /// curvature of the order of the event count (gam#1076), and shrinking the
 /// log-time slope to zero leads to a constant baseline, which the monotone
-/// likelihood reaches only as the level runs to infinity. Duchon penalties
-/// already span the null space; factor, measure, tensor and PCA bases have no
-/// simple trend to shrink.
+/// likelihood reaches only as the level runs to infinity. Duchon and Matérn
+/// penalties already reach every function of their bases; factor, measure,
+/// tensor and PCA bases have no simple trend to shrink.
 pub(crate) fn enable_surface_identifiability_double_penalty(spec: &mut TermCollectionSpec) {
     for term in spec.smooth_terms.iter_mut() {
         enable_double_penalty_on_basis(&mut term.basis);
@@ -432,16 +432,15 @@ pub(crate) fn enable_surface_identifiability_double_penalty(spec: &mut TermColle
 fn enable_double_penalty_on_basis(basis: &mut gam_terms::smooth::SmoothBasisSpec) {
     use gam_terms::smooth::SmoothBasisSpec as B;
     match basis {
-        B::ByVariable { inner, .. } | B::FactorSumToZero { inner, .. } => {
+        B::ByVariable { inner, .. } => {
             enable_double_penalty_on_basis(inner)
         }
-        B::BySmooth { smooth, .. } => enable_double_penalty_on_basis(smooth),
         B::BSpline1D { spec, .. } => spec.double_penalty = true,
         B::ThinPlate { spec, .. } => spec.double_penalty = true,
-        B::Matern { spec, .. } => spec.double_penalty = true,
         B::Sphere { spec, .. } => spec.double_penalty = true,
-        B::ConstantCurvature { spec, .. } => spec.double_penalty = true,
         B::Duchon { .. }
+        | B::Matern { .. }
+        | B::ConstantCurvature { .. }
         | B::MeasureJet { .. }
         | B::Pca { .. }
         | B::TensorBSpline { .. }
@@ -487,9 +486,7 @@ pub(crate) fn combine_slope_surface_designs(
             .ok_or_else(|| "missing slope surface spec".to_string())?;
         return Ok((design, spec, SlopeTopology::shared()));
     }
-    if designs.iter().any(|design| {
-        design.linear_constraints.is_some() || design.coefficient_lower_bounds.is_some()
-    }) {
+    if designs.iter().any(|design| design.linear_constraints.is_some()) {
         return Err(
             "per-z slope surface concatenation does not support coefficient bounds or linear constraints"
                 .to_string(),
@@ -513,20 +510,13 @@ pub(crate) fn combine_slope_surface_designs(
     let mut penalties = Vec::new();
     let mut nullspace_dims = Vec::new();
     let mut penaltyinfo = Vec::new();
-    let mut dropped_penaltyinfo = Vec::new();
     let mut linear_ranges = Vec::new();
     let mut random_effect_ranges = Vec::new();
     let mut exchangeable_ranges = Vec::new();
-    let mut random_effect_levels = Vec::new();
+    let mut random_effect_cells = Vec::new();
     let mut combined = designs[0].clone();
     combined.smooth.term_designs.clear();
-    combined.smooth.penalties.clear();
-    combined.smooth.nullspace_dims.clear();
-    combined.smooth.penaltyinfo.clear();
-    combined.smooth.dropped_penaltyinfo.clear();
     combined.smooth.terms.clear();
-    combined.smooth.coefficient_lower_bounds = None;
-    combined.smooth.linear_constraints = None;
 
     for (surface_idx, design) in designs.into_iter().enumerate() {
         let width = design.design.ncols();
@@ -545,7 +535,6 @@ pub(crate) fn combine_slope_surface_designs(
             }
         }
         nullspace_dims.extend(design.nullspace_dims.iter().copied());
-        dropped_penaltyinfo.extend(design.dropped_penaltyinfo.iter().cloned());
         linear_ranges.extend(design.linear_ranges.iter().cloned().map(|(name, range)| {
             (
                 format!("slope[z{surface_idx}]::{name}"),
@@ -563,7 +552,7 @@ pub(crate) fn combine_slope_surface_designs(
         exchangeable_ranges.extend(
             design.exchangeable_ranges.iter().map(|range| (range.start + offset)..(range.end + offset)),
         );
-        random_effect_levels.extend(design.random_effect_levels.iter().cloned());
+        random_effect_cells.extend(design.random_effect_cells.iter().cloned());
         offset += width;
     }
     combined.design = DesignMatrix::hstack(blocks)
@@ -571,14 +560,12 @@ pub(crate) fn combine_slope_surface_designs(
     combined.penalties = penalties;
     combined.nullspace_dims = nullspace_dims;
     combined.penaltyinfo = penaltyinfo;
-    combined.dropped_penaltyinfo = dropped_penaltyinfo;
-    combined.coefficient_lower_bounds = None;
     combined.linear_constraints = None;
     combined.intercept_range = 0..0;
     combined.linear_ranges = linear_ranges;
     combined.random_effect_ranges = random_effect_ranges;
     combined.exchangeable_ranges = exchangeable_ranges;
-    combined.random_effect_levels = random_effect_levels;
+    combined.random_effect_cells = random_effect_cells;
     let topology = SlopeTopology::per_score(ranges, combined.design.ncols())?;
     Ok((combined, concatenate_term_specs(specs), topology))
 }
@@ -881,7 +868,7 @@ pub(crate) fn tensorize_slope_design_over_time(
                 .to_string(),
         );
     }
-    if design.coefficient_lower_bounds.is_some() || design.linear_constraints.is_some() {
+    if design.linear_constraints.is_some() {
         return Err(
             "a follow-up-varying slope does not support coefficient bounds or linear \
              constraints: they are stated in the covariate coordinate chart, and the time tensor \
@@ -915,7 +902,6 @@ pub(crate) fn tensorize_slope_design_over_time(
             col_range: start..end,
             local,
             structure_hint: None,
-            op: None,
         });
         // `Ḡ_t` is positive definite, so `null(S ⊗ Ḡ_t) = null(S) ⊗ R^{p_t}` and
         // the declared null dimension scales exactly by the time width.
@@ -946,7 +932,6 @@ pub(crate) fn tensorize_slope_design_over_time(
             col_range: 0..p_cov * p_time,
             local,
             structure_hint: None,
-            op: None,
         });
     }
 
@@ -970,7 +955,6 @@ pub(crate) fn tensorize_slope_design_over_time(
     // Column-indexed reporting metadata addresses single coefficients of the
     // covariate chart, which the tensor product does not have.
     tensored.penaltyinfo = Vec::new();
-    tensored.dropped_penaltyinfo = Vec::new();
     tensored.linear_ranges = Vec::new();
     tensored.random_effect_ranges = Vec::new();
     tensored.exchangeable_ranges = Vec::new();

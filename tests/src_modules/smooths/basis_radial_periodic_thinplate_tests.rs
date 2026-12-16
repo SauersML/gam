@@ -289,8 +289,11 @@ fn duchon_sae_atom_basis_matches_build_duchon_design() {
     }
 }
 
-/// Each jet of the Duchon atom is the derivative of the one below it, in every
-/// column, and its penalty is a norm of the kernel columns alone.
+fn evaluate_splines_at_point(x: f64, degree: usize, knots: ArrayView1<f64>) -> Array1<f64> {
+    let rows = BsplineRows::new(knots, degree, 0).expect("valid knots");
+    rows.dense(ndarray::aview1(&[x])).row(0).to_owned()
+}
+
 #[test]
 fn duchon_sae_atom_higher_jets_and_penalty_match_the_design() {
     let scattered = |rows: usize, dim: usize, shift: f64| {
@@ -358,11 +361,6 @@ fn duchon_sae_atom_higher_jets_and_penalty_match_the_design() {
             "dim={dim}, {order:?}: {values}"
         );
     }
-}
-
-fn evaluate_splines_at_point(x: f64, degree: usize, knots: ArrayView1<f64>) -> Array1<f64> {
-    let rows = BsplineRows::new(knots, degree, 0).expect("valid knots");
-    rows.dense(ndarray::aview1(&[x])).row(0).to_owned()
 }
 
 fn dense_orthogonality_relative_residual(
@@ -1068,7 +1066,7 @@ fn test_build_bspline_basis_1d_double_penalty() {
     // (never inflate) the null space (#1266), and with rank(S_c)+rank(P) = 8+1 = 9
     // every direction is penalized once.
     let summed = s_c + p_null;
-    let joint_rank = analyze_penalty_block_with_op(&summed, None)
+    let joint_rank = analyze_penalty_block(&summed)
         .unwrap_or_else(|e| panic!("assembled double penalty analyzes failed: {e:?}"))
         .rank;
     assert_eq!(joint_rank, p_constrained);
@@ -1216,9 +1214,9 @@ fn assert_double_penalty_projector_contract(
     let p_null = &result.active_penalties[1].matrix;
     let p_constrained = result.design.ncols();
 
-    let s_c_block = analyze_penalty_block_with_op(s_c, None)
+    let s_c_block = analyze_penalty_block(s_c)
         .unwrap_or_else(|e| panic!("{label}: S_c analyzes failed: {e:?}"));
-    let p_block = analyze_penalty_block_with_op(p_null, None)
+    let p_block = analyze_penalty_block(p_null)
         .unwrap_or_else(|e| panic!("{label}: P analyzes failed: {e:?}"));
 
     assert_eq!(
@@ -1247,7 +1245,7 @@ fn assert_double_penalty_projector_contract(
     // The two blocks together leave NO unpenalized direction: rank(S_c)+rank(P)
     // = p_constrained, the clean partition that lets REML shrink (#1266).
     let summed = s_c + p_null;
-    let joint_rank = analyze_penalty_block_with_op(&summed, None)
+    let joint_rank = analyze_penalty_block(&summed)
         .unwrap_or_else(|e| panic!("{label}: summed penalty analyzes failed: {e:?}"))
         .rank;
     assert_eq!(
@@ -3788,61 +3786,12 @@ fn hybrid_duchon_fractional_power_is_refused_in_every_dimension_3541() {
     }
 }
 
-#[test]
-fn filter_penalty_candidates_preserves_matching_kronecker_factors() {
-    let s = array![[1.0, -1.0], [-1.0, 1.0]];
-    let identity = Array2::<f64>::eye(2);
-    let kron = gam_problem::penalty_matrix::kronecker_product(&s, &identity);
-    let filtered = filter_penalty_candidates(vec![PenaltyCandidate {
-        matrix: ConstructiveQuadratic::try_from_dense_psd(kron, "matching Kronecker test penalty")
-            .expect("PSD Kronecker penalty"),
-        source: PenaltySource::TensorMarginal {
-            dim: 0,
-            range_margins: vec![],
-        },
-        normalization_scale: 1.0,
-        kronecker_factors: Some(vec![s.clone(), identity.clone()]),
-        op: None,
-    }])
-    .expect("matching Kronecker factors should be retained");
-
-    assert_eq!(filtered.active.len(), 1);
-    assert!(filtered.dropped.is_empty());
-    assert!(filtered.active[0].info.kronecker_factors.is_some());
-}
-
-#[test]
-fn filter_penalty_candidates_drops_stale_kronecker_factors_after_projection() {
-    let s = array![[1.0, -1.0], [-1.0, 1.0]];
-    let identity = Array2::<f64>::eye(2);
-    let kron = gam_problem::penalty_matrix::kronecker_product(&s, &identity);
-    let z = array![
-        [1.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0],
-        [0.0, 0.0, 1.0],
-        [1.0, 1.0, 1.0]
-    ];
-    let raw = ConstructiveQuadratic::try_from_dense_psd(kron, "raw Kronecker test penalty")
-        .expect("PSD Kronecker penalty");
-    let gauge = gam_problem::Gauge::from_block_transforms(&[z]);
-    let projected = raw
-        .restricted(&gauge, "projected Kronecker test penalty")
-        .expect("constructive projection");
-    let filtered = filter_penalty_candidates(vec![PenaltyCandidate {
-        matrix: projected,
-        source: PenaltySource::TensorMarginal {
-            dim: 0,
-            range_margins: vec![],
-        },
-        normalization_scale: 1.0,
-        kronecker_factors: Some(vec![s, identity]),
-        op: None,
-    }])
-    .expect("projected penalty should still analyze");
-
-    assert_eq!(filtered.active.len(), 1);
-    assert!(filtered.dropped.is_empty());
-    assert!(filtered.active[0].info.kronecker_factors.is_none());
+fn duchon_nullspace_from_test_m(m: usize) -> DuchonNullspaceOrder {
+    match m {
+        1 => DuchonNullspaceOrder::Zero,
+        2 => DuchonNullspaceOrder::Linear,
+        other => DuchonNullspaceOrder::Degree(other - 1),
+    }
 }
 
 #[test]
@@ -4223,7 +4172,6 @@ fn test_matern_center_sum_tozero_produces_kernel_transform() {
         length_scale: MaternLengthScale::fixed(0.7),
         nu: MaternNu::FiveHalves,
         include_intercept: false,
-        double_penalty: false,
         identifiability: MaternIdentifiability::CenterSumToZero,
         aniso_log_scales: None,
     };
@@ -4260,7 +4208,6 @@ fn test_matern_operator_penalties_follow_rkhs_smoothness() {
             length_scale: MaternLengthScale::fixed(0.4),
             nu,
             include_intercept: false,
-            double_penalty: false,
             identifiability: MaternIdentifiability::None,
             aniso_log_scales: None,
         };
@@ -4325,7 +4272,6 @@ fn test_matern_overspecified_centers_yield_full_rank_basis() {
         length_scale: MaternLengthScale::fixed(3.0),
         nu: MaternNu::FiveHalves,
         include_intercept: false,
-        double_penalty: false,
         identifiability: MaternIdentifiability::None,
         aniso_log_scales: None,
     };
@@ -4360,7 +4306,6 @@ fn test_matern_include_intercept_keeps_single_unpenalized_dimension() {
         length_scale: MaternLengthScale::fixed(1.1),
         nu: MaternNu::ThreeHalves,
         include_intercept: true,
-        double_penalty: false,
         identifiability: MaternIdentifiability::CenterSumToZero,
         aniso_log_scales: None,
     };
@@ -4369,58 +4314,6 @@ fn test_matern_include_intercept_keeps_single_unpenalized_dimension() {
     // (k-1) constrained kernel cols + explicit intercept.
     assert_eq!(out.design.ncols(), centers.nrows());
     assert_eq!(out.active_penalties.len(), 3);
-}
-
-#[test]
-fn test_matern_double_penalty_omits_structurally_absent_nullspace_block_without_intercept() {
-    let data = array![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [0.4, 0.7]];
-    let centers = array![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
-    let spec = MaternBasisSpec {
-        periodic: None,
-        center_strategy: CenterStrategy::UserProvided(centers),
-        length_scale: MaternLengthScale::fixed(1.1),
-        nu: MaternNu::ThreeHalves,
-        include_intercept: false,
-        double_penalty: true,
-        identifiability: MaternIdentifiability::CenterSumToZero,
-        aniso_log_scales: None,
-    };
-    let out = build_matern_basis(data.view(), &spec)
-        .expect("Matérn basis should build");
-    assert_eq!(out.active_penalties.len(), 1);
-    assert!(out.dropped_penalties.is_empty());
-    assert!(matches!(
-        out.active_penalties[0].info.source,
-        PenaltySource::Primary
-    ));
-}
-
-#[test]
-fn test_matern_double_penalty_keeps_intercept_shrinkage_block() {
-    let data = array![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [0.4, 0.7]];
-    let centers = array![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
-    let spec = MaternBasisSpec {
-        periodic: None,
-        center_strategy: CenterStrategy::UserProvided(centers),
-        length_scale: MaternLengthScale::fixed(1.1),
-        nu: MaternNu::ThreeHalves,
-        include_intercept: true,
-        double_penalty: true,
-        identifiability: MaternIdentifiability::CenterSumToZero,
-        aniso_log_scales: None,
-    };
-    let out = build_matern_basis(data.view(), &spec)
-        .expect("Matérn basis should build");
-    assert_eq!(out.active_penalties.len(), 2);
-    assert!(out.dropped_penalties.is_empty());
-    assert!(matches!(
-        out.active_penalties[0].info.source,
-        PenaltySource::Primary
-    ));
-    assert!(matches!(
-        out.active_penalties[1].info.source,
-        PenaltySource::DoublePenaltyNullspace
-    ));
 }
 
 /// #1090: a FrozenTransform Matérn build replays a fit whose centers and
@@ -4451,7 +4344,6 @@ fn matern_frozen_transform_skips_rank_reduction_on_degenerate_cloud() {
         length_scale: MaternLengthScale::fixed(1.1),
         nu: MaternNu::ThreeHalves,
         include_intercept: false,
-        double_penalty: false,
         identifiability: MaternIdentifiability::FrozenTransform {
             transform: z.clone(),
         },
@@ -4512,7 +4404,6 @@ fn matern_cold_zero_rank_cloud_fails_loudly() {
         length_scale: MaternLengthScale::fixed(1.0e-3),
         nu: MaternNu::FiveHalves,
         include_intercept: false,
-        double_penalty: false,
         identifiability: MaternIdentifiability::None,
         aniso_log_scales: None,
     };

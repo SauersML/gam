@@ -4,7 +4,6 @@ use super::{
     FittedFamily, LikelihoodSpec, LinkChoice,
     ResponseFamily, SavedModel, SurvivalBaselineTarget,
     build_survival_time_basis,
-    compact_fit_result_for_batch,
     covariance_from_model,
     fit_required_columns, formula_columns, load_prediction_id_values, parse_formula,
     parse_surv_response, parse_survival_time_basis_config,
@@ -31,7 +30,7 @@ use csv::StringRecord;
 use gam::MatrixMaterializationError;
 use gam::basis::{BSplineBasisSpec, BSplineBoundaryConditions, BSplineIdentifiability, BSplineKnotSpec, BasisOptions, CenterStrategy, DuchonBasisSpec, DuchonNullspaceOrder, DuchonOperatorPenaltySpec, MaternBasisSpec, MaternNu, OneDimensionalBoundary, SpatialIdentifiability, ThinPlateBasisSpec};
 use gam::estimate::{
-    FitGeometry, FitInference, FittedBlock, FittedLinkState, UnifiedFitResultParts,
+    FitGeometry, FittedBlock, FittedLinkState, UnifiedFitResultParts,
 };
 use gam::families::bms::LatentMeasureKind;
 use gam::families::cubic_cell_kernel as exact_kernel;
@@ -1348,7 +1347,7 @@ fn required_columns_for_fit_includes_auxiliary_formula_columns() {
     let parsed = parse_formula("y ~ x + te(pc1, pc2)")
         .expect("parse main formula");
     let Ok(Command::Fit(args)) = parse_cli(&[
-        "fit", "train.csv", "y ~ x + te(pc1, pc2)", "--predict-noise", "z + smooth(w)",
+        "fit", "train.csv", "y ~ x + te(pc1, pc2)", "--predict-noise", "z + s(w)",
         "--slope-formula", "slope_x + slope_z", "--z-column", "z_anchor", "--out", "model.json",
     ]) else {
         panic!("the fit arguments should parse");
@@ -2462,133 +2461,6 @@ fn cli_error_carries_the_typed_advice_of_a_conditioning_refusal_and_none_for_bar
 }
 
 #[test]
-fn compact_fit_result_for_batch_preserves_unified_geometry_invariant() {
-    let hessian = array![[4.0, 0.2], [0.2, 3.0]];
-    let working_weights = array![1.0, 0.75, 0.5];
-    let working_response = array![0.2, -0.1, 0.4];
-    let lambdas = array![0.5];
-    let mut fit = gam::estimate::UnifiedFitResult::try_from_parts(UnifiedFitResultParts {
-        blocks: vec![FittedBlock {
-            beta: array![0.1, -0.2],
-            role: BlockRole::Mean,
-            edf: 1.5,
-            lambdas: lambdas.clone(),
-        }],
-        training_sample_size: 3,
-        training_response_fingerprint: None,
-        log_lambdas: lambdas.mapv(f64::ln),
-        lambdas,
-        likelihood_family: Some(LikelihoodSpec::new(
-            ResponseFamily::Binomial,
-            InverseLink::Standard(StandardLink::Logit),
-        )),
-        likelihood_scale: LikelihoodScaleMetadata::FixedDispersion { phi: 1.0 },
-        log_likelihood_normalization: LogLikelihoodNormalization::UserProvided,
-        log_likelihood: -2.0,
-        deviance: 4.0,
-        reml_score: Some(0.0),
-        stable_penalty_term: 0.25,
-        penalized_objective: Some(2.25),
-        outer_iterations: 2,
-        outer_converged: true,
-        outer_gradient_norm: Some(1e-8),
-        standard_deviation: 1.0,
-        covariance_conditional: None,
-        covariance_corrected: None,
-        inference: Some(FitInference {
-            edf_by_block: vec![1.5],
-            penalty_block_trace: vec![0.5],
-            edf_rank_bound: Vec::new(),
-            edf_total: 1.5,
-            smoothing_correction: None,
-            smoothing_correction_method: None,
-            smoothing_correction_first_order: None,
-            smoothing_correction_absence: None,
-            penalized_hessian: hessian.clone().into(),
-            reparam_qs: Some(Array2::eye(2)),
-            dispersion: gam::estimate::Dispersion::known(1.0)
-                .expect("unit known dispersion is valid"),
-            factorized_standard_errors: None,
-            smoothing_correction_factorized: None,
-            beta_covariance_frequentist: None,
-            coefficient_influence: None,
-            weighted_gram: None,
-            identified_subspace: None,
-            working_residual: None,
-        }),
-        fitted_link: FittedLinkState::Standard(Some(StandardLink::Logit)),
-        geometry: Some(FitGeometry {
-            coefficient_gauge: Gauge::identity(&[2]),
-            penalized_hessian: hessian.into(),
-            constrained_posterior: None,
-            working: Some(gam::estimate::WorkingGeometry {
-                weights: working_weights,
-                response: working_response,
-            }),
-        }),
-        block_states: Vec::new(),
-        pirls_status: gam::pirls::PirlsStatus::Converged,
-        max_abs_eta: 0.4,
-        constraint_kkt: None,
-        // This fixture declares two outer iterations over a non-empty smoothing
-        // vector, so it describes a fit whose outer loop RAN. Assembly then
-        // requires the analytic stationarity certificate that proves the run
-        // reached a stationary point -- a default `FitArtifacts` carries none,
-        // and the constructor correctly refuses:
-        //
-        //   outer iterations ran without an analytic stationarity certificate
-        //
-        // The values mirror the repository's canonical clean certificate in
-        // tests/identifiability/misc/certificate_ledger_unified.rs: a projected
-        // gradient far inside its bound, a solver-band rung, and measured PSD
-        // curvature.
-        artifacts: gam::estimate::FitArtifacts {
-            criterion_certificate: Some(gam::solver::rho_optimizer::OuterCriterionCertificate {
-                stationarity:
-                    gam::solver::rho_optimizer::OuterStationarityCertificate::AnalyticGradient {
-                        grad_norm: 1e-9,
-                        projected_grad_norm: 1e-9,
-                        bound: 1e-6,
-                        rung: gam::solver::rho_optimizer::CertifiedRung {
-                            label: "solver-band".to_string(),
-                            derived_standard: false,
-                        },
-                    },
-                curvature: gam::solver::rho_optimizer::CurvatureEvidence::Measured { psd: true },
-                lambdas_railed: Vec::new(),
-                railed_facts: Vec::new(),
-                newton_polish: None,
-                curvature_floor: None,
-                criterion_error: None,
-                value_band: None,
-            }),
-            ..Default::default()
-        },
-        inner_cycles: 3,
-    })
-    .expect("construct compactable unified fit result");
-
-    compact_fit_result_for_batch(&mut fit);
-
-    let inf = fit
-        .inference
-        .as_ref()
-        .expect("inference kept");
-    let geom = fit
-        .geometry
-        .as_ref()
-        .expect("geometry kept");
-    assert!(inf.reparam_qs.is_none());
-    let working = geom
-        .working
-        .as_ref()
-        .expect("working geometry kept");
-    assert_eq!(working.weights.len(), 3);
-    assert_eq!(working.response.len(), 3);
-    fit.validate_numeric_finiteness().expect("compacted fit result remains persistable");
-}
-
-#[test]
 fn core_saved_fit_result_json_roundtripswith_finite_summary() {
     let fit = core_saved_fit_result(
         Array1::from_vec(vec![0.1, -0.2]),
@@ -2776,7 +2648,6 @@ fn warns_for_repeated_univariate_duchon_spatial_terms() {
                     input_scale: None,
                 },
                 shape: gam::smooth::ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
             SmoothTermSpec {
                 frozen_parametric_residualization: None,
@@ -2798,7 +2669,6 @@ fn warns_for_repeated_univariate_duchon_spatial_terms() {
                     input_scale: None,
                 },
                 shape: gam::smooth::ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
             SmoothTermSpec {
                 frozen_parametric_residualization: None,
@@ -2820,7 +2690,6 @@ fn warns_for_repeated_univariate_duchon_spatial_terms() {
                     input_scale: None,
                 },
                 shape: gam::smooth::ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
         ],
         level: Default::default(),
@@ -2853,7 +2722,6 @@ fn does_notwarn_for_singlemultivariate_matern_spatial_term() {
                     center_strategy: CenterStrategy::FarthestPoint { num_centers: 12 },
                     length_scale: gam::terms::basis::MaternLengthScale::fixed(1.0),
                     nu: MaternNu::ThreeHalves,
-                    double_penalty: true,
                     include_intercept: false,
                     identifiability: gam::basis::MaternIdentifiability::default(),
                     aniso_log_scales: None,
@@ -2862,7 +2730,6 @@ fn does_notwarn_for_singlemultivariate_matern_spatial_term() {
                 input_scale: None,
             },
             shape: gam::smooth::ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -2895,7 +2762,6 @@ fn warns_for_repeated_univariate_thinplate_spatial_terms() {
                     input_scale: None,
                 },
                 shape: gam::smooth::ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
             SmoothTermSpec {
                 frozen_parametric_residualization: None,
@@ -2913,7 +2779,6 @@ fn warns_for_repeated_univariate_thinplate_spatial_terms() {
                     input_scale: None,
                 },
                 shape: gam::smooth::ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
         ],
         level: Default::default(),
@@ -2923,9 +2788,9 @@ fn warns_for_repeated_univariate_thinplate_spatial_terms() {
     let warnings = collect_smooth_structure_warnings(&spec, &headers, "model");
 
     assert_eq!(warnings.len(), 1);
-    assert!(warnings[0].contains("2 separate 1D thinplate/tps spatial smooths"));
+    assert!(warnings[0].contains("2 separate 1D tps spatial smooths"));
     assert!(warnings[0].contains("s(pc1, bs=tps) + s(pc2, bs=tps)"));
-    assert!(warnings[0].contains("thinplate(pc1, pc2)"));
+    assert!(warnings[0].contains("tps(pc1, pc2)"));
 }
 
 #[test]
@@ -2933,9 +2798,7 @@ fn warns_for_linear_terms_overlappingwith_smoothvariables() {
     let spec = TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "pc1".to_string(),
-            feature_col: 0,
             feature_cols: vec![0],
-            categorical_levels: vec![],
             double_penalty: true,
             coefficient_geometry: LinearCoefficientGeometry::default(),
             coefficient_min: None,
@@ -2963,7 +2826,6 @@ fn warns_for_linear_terms_overlappingwith_smoothvariables() {
                 input_scale: None,
             },
             shape: gam::smooth::ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -2972,11 +2834,12 @@ fn warns_for_linear_terms_overlappingwith_smoothvariables() {
     let warnings = collect_smooth_structure_warnings(&spec, &headers, "model");
 
     assert_eq!(warnings.len(), 1);
-    assert!(warnings[0].contains("feature(s) [pc1]"));
-    assert!(warnings[0].contains("duchon(pc1, pc2, pc3)"));
-    assert!(warnings[0].contains("linear(pc1)"));
-    assert!(warnings[0].contains("residualizes the smooth against the intercept"));
-    assert!(warnings[0].contains("nonlinear remainder"));
+    assert!(warnings[0].contains("`duchon(pc1, pc2, pc3)` leaves `pc1` to the linear terms"));
+
+    // `pc1:x` is no function of the smooth's variables, so nothing is shared.
+    let mut interaction = spec;
+    interaction.linear_terms[0].feature_cols = vec![0, 3];
+    assert!(collect_smooth_structure_warnings(&interaction, &headers, "model").is_empty());
 }
 
 #[test]
@@ -3005,7 +2868,6 @@ fn warns_for_nested_smooth_terms_with_hierarchical_ownership() {
                     input_scale: None,
                 },
                 shape: gam::smooth::ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
             SmoothTermSpec {
                 frozen_parametric_residualization: None,
@@ -3026,7 +2888,6 @@ fn warns_for_nested_smooth_terms_with_hierarchical_ownership() {
                     },
                 },
                 shape: gam::smooth::ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
         ],
         level: Default::default(),
@@ -3243,7 +3104,7 @@ fn parse_linkwiggle_rejects_unknown_options() {
         .expect_err("unknown linkwiggle options should be rejected");
     assert!(
         err.to_string()
-            .contains("linkwiggle() does not support option(s) knots")
+            .contains("linkwiggle() does not accept option `knots`")
     );
 }
 
@@ -3373,7 +3234,7 @@ fn parse_timewiggle_rejects_unknown_options() {
         .expect_err("unknown timewiggle options should be rejected");
     assert!(
         err.to_string()
-            .contains("timewiggle() does not support option(s) knots")
+            .contains("timewiggle() does not accept option `knots`")
     );
 }
 
@@ -3895,7 +3756,7 @@ fn build_termspec_rejects_duchon_double_penalty_option() {
         &mut inference_notes,
     )
     .expect_err("Duchon double_penalty should be rejected");
-    assert!(err.to_string().contains("does not support double_penalty"));
+    assert!(err.to_string().contains("does not accept option `double_penalty`"));
     assert!(inference_notes.is_empty());
 }
 
@@ -6062,19 +5923,6 @@ fn saved_linkwiggle_derivative_matches_exact_constrained_basis_chain_rule() {
             expected[i]
         );
     }
-}
-
-#[test]
-fn parse_formula_allows_nested_expression_arguments_in_smooth_calls() {
-    let parsed = parse_formula("y ~ s(log(x + 1), bs=duchon, centers=12, power=0, order=1)")
-        .expect("formula");
-    let ParsedTerm::Smooth { vars, options, .. } = &parsed.terms[0] else {
-        panic!("expected smooth term");
-    };
-    assert_eq!(vars, &vec!["log(x + 1)".to_string()]);
-    assert_eq!(options.get("bs").map(String::as_str), Some("duchon"));
-    assert_eq!(options.get("power").map(String::as_str), Some("0"));
-    assert_eq!(options.get("order").map(String::as_str), Some("1"));
 }
 
 #[test]

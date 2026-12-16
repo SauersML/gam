@@ -27,8 +27,8 @@ use faer::sparse::SparseColMat;
 use ndarray::parallel::prelude::*;
 
 use ndarray::{
-    Array, Array1, Array2, Array3, Array4, ArrayView1, ArrayView2, ArrayViewMut1,
-    ArrayViewMut2, Axis, ShapeBuilder, s,
+    Array, Array1, Array2, Array3, Array4, ArrayView1, ArrayView2, ArrayViewMut1, ArrayViewMut2,
+    Axis, ShapeBuilder, s,
 };
 
 use rayon::prelude::*;

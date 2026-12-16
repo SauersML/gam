@@ -1,5 +1,4 @@
 mod basis_duchon_anisotropic_dominant_axis_factorization;
-mod basis_matern_double_penalty_log_kappa_derivative_fd;
 mod default_bspline_resolution_grows_with_n;
 mod duchon_kernel_s0_vs_cubic;
 mod duchon_scale_and_memory;
@@ -10,10 +9,6 @@ mod matern_integration;
 mod matern_length_scale_sensitivity;
 mod smooth_rejects_constant_input;
 mod single_penalty_smooth_at_scale;
-mod smooth_term_lr_bartlett_calibration;
-mod smooth_term_lr_profiled_scale_2672;
-mod smooth_term_lr_reference_df_provenance_2672;
-mod smooth_term_lr_size_calibration;
 mod thinplate_double_penalty_constrained_chart;
 mod weighted_blockwise_penalty_sum_rejects_negative_weights;
 mod audit_penalty_normalization_scale_equivariance;

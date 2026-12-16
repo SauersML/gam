@@ -1,24 +1,5 @@
 use super::*;
 
-pub(crate) fn compact_fit_result_for_batch(fit: &mut UnifiedFitResult) {
-    // GUARD (#2030): the geometry carrier's optional owned row evidence MUST
-    // survive compaction of the in-memory fit: `None` correctly means
-    // unavailable, while truncating a present vector would corrupt a valid
-    // single-diagonal fit. It is never serialized (a saved model carries no
-    // per-row training data), so compaction has nothing to gain from it.
-    if let Some(inf) = fit.inference.as_mut() {
-        inf.reparam_qs = None;
-    }
-    // Only the PIRLS diagnostic payload is heavy; every other artifact field
-    // is a handful of scalars. Resetting the whole struct to `Default`
-    // previously also wiped `criterion_certificate`, which the very next
-    // save-time `validate_numeric_finiteness` call requires whenever
-    // `outer_iterations > 0` (#934) — every standard `gam fit --out ...`
-    // then failed with "outer iterations ran without an analytic
-    // stationarity certificate" despite having genuinely converged.
-    fit.artifacts.pirls = None;
-}
-
 fn read_fit_request_json_file(path: &Path, label: &str) -> Result<String, String> {
     std::fs::read_to_string(path)
         .map_err(|error| format!("failed to read {label} '{}': {error}", path.display()))
@@ -280,7 +261,7 @@ fn run_canonical_standard_fit(
     );
 
     match outcome.result {
-        FitResult::Standard(mut result) => {
+        FitResult::Standard(result) => {
             let family = result
                 .fit
                 .likelihood_family
@@ -298,7 +279,6 @@ fn run_canonical_standard_fit(
             // is printed from the assembled payload, as the library route prints it.
             // Printed before assembly, the fit carried no metadata and the line
             // published the raw criterion under reml_score.
-            compact_fit_result_for_batch(&mut result.fit);
             let mut payload = assemble_standard_payload(StandardPayloadInputs {
                 formula: formula.to_string(),
                 dataset,
@@ -574,45 +554,8 @@ pub(crate) fn validate_positive_optional_usize(
 }
 
 pub(crate) fn smooth_term_primary_column(term: &SmoothTermSpec) -> Option<usize> {
-    match &term.basis {
-        SmoothBasisSpec::ByVariable { inner, .. }
-        | SmoothBasisSpec::FactorSumToZero { inner, .. } => {
-            smooth_term_primary_column(&SmoothTermSpec {
-                frozen_parametric_residualization: None,
-                name: term.name.clone(),
-                basis: (**inner).clone(),
-                shape: term.shape.clone(),
-                joint_null_rotation: None,
-            })
-        }
-        SmoothBasisSpec::BySmooth { smooth, .. } => smooth_term_primary_column(&SmoothTermSpec {
-            frozen_parametric_residualization: None,
-            name: term.name.clone(),
-            basis: (**smooth).clone(),
-            shape: term.shape.clone(),
-            joint_null_rotation: None,
-        }),
-        SmoothBasisSpec::FactorSmooth { spec } => {
-            if spec.continuous_cols.len() == 1 {
-                Some(spec.continuous_cols[0])
-            } else {
-                None
-            }
-        }
-        SmoothBasisSpec::BSpline1D { feature_col, .. } => Some(*feature_col),
-        SmoothBasisSpec::ThinPlate { feature_cols, .. }
-        | SmoothBasisSpec::Sphere { feature_cols, .. }
-        | SmoothBasisSpec::ConstantCurvature { feature_cols, .. }
-        | SmoothBasisSpec::Matern { feature_cols, .. }
-        | SmoothBasisSpec::MeasureJet { feature_cols, .. }
-        | SmoothBasisSpec::Duchon { feature_cols, .. }
-        | SmoothBasisSpec::Pca { feature_cols, .. }
-        | SmoothBasisSpec::TensorBSpline { feature_cols, .. } => {
-            if feature_cols.len() == 1 {
-                Some(feature_cols[0])
-            } else {
-                None
-            }
-        }
+    match term.basis.structural_feature_cols()[..] {
+        [column] => Some(column),
+        _ => None,
     }
 }

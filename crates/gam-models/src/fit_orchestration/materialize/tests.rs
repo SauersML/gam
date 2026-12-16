@@ -650,7 +650,7 @@ fn competing_risks_weibull_fit_is_reachable_1590() {
         ..FitConfig::default()
     };
 
-    let result = crate::fit_orchestration::entry::fit_from_formula(
+    let result = crate::fit_orchestration::fit_from_formula(
         "Surv(entry, exit, event) ~ age",
         &data,
         &config,
@@ -792,7 +792,7 @@ fn issue_1561_locscale_large_scale_basis_does_not_crash_joint_newton() {
         };
 
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::fit_orchestration::entry::fit_from_formula("y ~ s(x, bs='tps')", &data, &config)
+            crate::fit_orchestration::fit_from_formula("y ~ s(x, bs='tps')", &data, &config)
         }));
         let result = caught.unwrap_or_else(|payload| {
             // The payload IS the evidence: without it this reports only that
@@ -1812,13 +1812,13 @@ fn workflow_survival_marginal_slope_routes_slope_linkwiggle_into_score_warp_only
     let config = FitConfig {
         survival_likelihood: Some("marginal-slope".to_string()),
         slope_formula: Some(
-            "1 + linkwiggle(degree=3, internal_knots=7, penalty_order=\"2,3\")".to_string(),
+            "1 + linkwiggle(degree=3, internal_knots=7, penalty_order=[2, 3])".to_string(),
         ),
         z_column: Some("z".to_string()),
         ..FitConfig::default()
     };
     let materialized = materialize(
-            "Surv(age_entry, age_exit, event) ~ s(bmi) + linkwiggle(degree=3, internal_knots=9, penalty_order=\"1\")",
+            "Surv(age_entry, age_exit, event) ~ s(bmi) + linkwiggle(degree=3, internal_knots=9, penalty_order=1)",
             &data,
             &config,
         )
@@ -2234,9 +2234,7 @@ fn bernoulli_marginal_slope_prune_drops_penalized_redundant_scalar_term() {
     let mut spec = TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "constant_spline_col".to_string(),
-            feature_col: 1,
             feature_cols: vec![1],
-            categorical_levels: vec![],
             double_penalty: true,
             coefficient_geometry: gam_terms::smooth::LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,
@@ -2474,7 +2472,7 @@ fn survival_marginal_slope_accepts_explicit_probit_link() {
 fn survival_location_scale_wiggle_rejects_unsupported_inverse_link() {
     let data = workflow_test_dataset();
     let materialized = materialize(
-            "Surv(age_entry, age_exit, event) ~ bmi + linkwiggle(degree=4, internal_knots=3, penalty_order=\"1\")",
+            "Surv(age_entry, age_exit, event) ~ bmi + linkwiggle(degree=4, internal_knots=3, penalty_order=1)",
             &data,
             &FitConfig::default(),
         )
@@ -2711,8 +2709,8 @@ fn binomial_location_scale_dataset() -> Dataset {
         .expect("encode binomial location-scale dataset")
 }
 
-fn small_wiggle_cfg() -> LinkWiggleConfig {
-    LinkWiggleConfig {
+fn small_wiggle_cfg() -> LinkWiggleFormulaSpec {
+    LinkWiggleFormulaSpec {
         degree: 3,
         num_internal_knots: 3,
         // Keep this orchestration-parity fixture on the full-rank anchored
@@ -2842,7 +2840,7 @@ fn reference_gaussian_no_wiggle(
 fn reference_gaussian_wiggle(
     data: ArrayView2<'_, f64>,
     mut spec: GaussianLocationScaleTermSpec,
-    wiggle_cfg: &LinkWiggleConfig,
+    wiggle_cfg: &LinkWiggleFormulaSpec,
     options: &BlockwiseFitOptions,
     kappa_options: &SpatialLengthScaleOptimizationOptions,
 ) -> GaussianLocationScaleFitResult {
@@ -2855,12 +2853,7 @@ fn reference_gaussian_wiggle(
         .expect("reference gaussian pilot");
     let ref_basis = select_gaussian_location_scale_link_wiggle_basis_from_pilot(
         &ref_pilot,
-        &WiggleBlockConfig {
-            degree: wiggle_cfg.degree,
-            num_internal_knots: wiggle_cfg.num_internal_knots,
-            penalty_order: 2,
-            double_penalty: wiggle_cfg.double_penalty,
-        },
+        &WiggleBlockConfig::from(wiggle_cfg),
         &wiggle_cfg.penalty_orders,
     )
     .expect("reference gaussian wiggle basis selection");
@@ -3548,12 +3541,7 @@ fn binomial_location_scale_engine_matches_reference_flow() {
             .expect("reference binomial pilot");
     let ref_basis = select_binomial_location_scale_link_wiggle_basis_from_pilot(
         &ref_pilot,
-        &WiggleBlockConfig {
-            degree: wiggle_cfg.degree,
-            num_internal_knots: wiggle_cfg.num_internal_knots,
-            penalty_order: 2,
-            double_penalty: wiggle_cfg.double_penalty,
-        },
+        &WiggleBlockConfig::from(&wiggle_cfg),
         &wiggle_cfg.penalty_orders,
     )
     .expect("reference binomial wiggle basis selection");
@@ -3918,12 +3906,7 @@ fn gaussian_location_scale_wiggle_face_criterion_gradient_matches_central_differ
     let refit = |spec: GaussianLocationScaleTermSpec| {
         let basis = select_gaussian_location_scale_link_wiggle_basis_from_pilot(
             &pilot,
-            &WiggleBlockConfig {
-                degree: wiggle_cfg.degree,
-                num_internal_knots: wiggle_cfg.num_internal_knots,
-                penalty_order: 2,
-                double_penalty: wiggle_cfg.double_penalty,
-            },
+            &WiggleBlockConfig::from(&wiggle_cfg),
             &wiggle_cfg.penalty_orders,
         )
         .expect("face fixture wiggle basis selection");
@@ -4136,12 +4119,7 @@ fn gaussian_location_scale_wiggle_face_hessian_matches_its_gradient_3228() {
         .expect("face fixture pilot");
     let basis = select_gaussian_location_scale_link_wiggle_basis_from_pilot(
         &pilot,
-        &WiggleBlockConfig {
-            degree: wiggle_cfg.degree,
-            num_internal_knots: wiggle_cfg.num_internal_knots,
-            penalty_order: 2,
-            double_penalty: wiggle_cfg.double_penalty,
-        },
+        &WiggleBlockConfig::from(&wiggle_cfg),
         &wiggle_cfg.penalty_orders,
     )
     .expect("face fixture wiggle basis selection");
@@ -4399,7 +4377,7 @@ fn bernoulli_marginal_slope_reads_the_link_arguments_2999() {
     assert_eq!(link_dev("event ~ bmi", None), None);
     assert_eq!(link_dev("event ~ bmi", Some("probit")), None);
     assert_eq!(link_dev("event ~ bmi", Some("flexible(probit)")), Some(formula_default));
-    let explicit = "event ~ bmi + linkwiggle(degree=3, internal_knots=9, penalty_order=\"1\")";
+    let explicit = "event ~ bmi + linkwiggle(degree=3, internal_knots=9, penalty_order=1)";
     assert_eq!(
         link_dev(explicit, Some("flexible(probit)")),
         link_dev(explicit, None),
@@ -4835,31 +4813,6 @@ fn precision_hyperpriors_still_reach_the_survival_transformation_fit() {
     }
 }
 
-#[test]
-fn coefficient_groups_are_refused_on_survival_fits() {
-    let survival = competing_risks_weighted_dataset([1.0, 0.0, 1.0, 0.0], [1.0; 4]);
-    let config = FitConfig {
-        coefficient_groups: vec![gam_terms::smooth::CoefficientGroupSpec {
-            name: "g".to_string(),
-            selectors: vec![gam_terms::smooth::CoefficientSelector::LinearTerm(
-                "bmi".to_string(),
-            )],
-            parent: None,
-            prior: None,
-        }],
-        ..FitConfig::default()
-    };
-    let err = materialize("Surv(age_entry, age_exit, event) ~ bmi", &survival, &config)
-        .err()
-        .expect("coefficient groups the survival fit cannot use must be refused");
-    let message = err.to_string();
-    assert!(
-        matches!(err, WorkflowError::InvalidConfig { .. })
-            && message.contains("coefficient_groups is not supported for"),
-        "{message}"
-    );
-}
-
 /// A log-σ formula without an intercept has no column to carry the raw
 /// remap's `+ln(s)` shift. Dividing a raw response by its scale `s` is the
 /// same model with the log-σ offset lowered by `ln s`:
@@ -5113,12 +5066,7 @@ fn wiggle_face_criterion_value_scale_3228() {
         &pilot,
         select_gaussian_location_scale_link_wiggle_basis_from_pilot(
             &pilot,
-            &WiggleBlockConfig {
-                degree: wiggle_cfg.degree,
-                num_internal_knots: wiggle_cfg.num_internal_knots,
-                penalty_order: 2,
-                double_penalty: wiggle_cfg.double_penalty,
-            },
+            &WiggleBlockConfig::from(&wiggle_cfg),
             &wiggle_cfg.penalty_orders,
         )
         .expect("face fixture wiggle basis selection"),

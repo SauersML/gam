@@ -752,7 +752,7 @@ fn build_duchon_basis_uncached(
         // so carry it forward instead of rebuilding it below (#1718). This
         // halves the cold-build kernel work for explicit native-only Duchon
         // configurations (`all_disabled()`, no frozen reparam), closing their
-        // wall-time gap to `thinplate(x, z)` without changing default terms.
+        // wall-time gap to `tps(x, z)` without changing default terms.
         // The chart resolution itself lives in `duchon_resolve_radial_chart`, so
         // the ψ-derivative context resolves the IDENTICAL frame from the same
         // `(data, spec)` instead of assuming the raw `Z` (#2638).
@@ -867,7 +867,6 @@ fn build_duchon_basis_uncached(
         affine_offset: None,
         active_penalties: filtered.active,
         dropped_penalties: filtered.dropped,
-        joint_null_rotation: None,
         metadata: BasisMetadata::Duchon {
             centers,
             // The builder standardizes nothing of its own — it emits
@@ -1946,7 +1945,7 @@ fn select_thin_plate_knot_rows(
     // rotation changes which row is "lexicographically smallest", reseeding the
     // recursion at a different physical point and selecting a genuinely
     // different knot set — a 90° rotation about the centroid drifted the
-    // default `thinplate(x, z)` surface by ~2% of its range while a pure row
+    // default `tps(x, z)` surface by ~2% of its range while a pure row
     // permutation was bit-stable.
     //
     // Seed at the row nearest the data centroid instead. The centroid is
@@ -2976,18 +2975,10 @@ pub fn build_thin_plate_penalty_psi_derivativeswithworkspace(
             + fast_atb(&center_design_psi, &center_design_psi).mapv(|value| 2.0 * value)
             + fast_atb(&center_design, &center_design_pp)),
     );
-    let ridge_jet = function_space_subspace_shrinkage_derivatives(
-        &null_frame,
-        &gram,
-        &gram_psi,
-        &gram_psi,
-        &gram_pp,
-    )?;
-    let (_, ridge_psi, ridge_pp, _) = normalize_penaltywith_psi_derivatives(
-        &ridge_jet.value,
-        &ridge_jet.first_a,
-        &ridge_jet.mixed,
-    );
+    let ridge =
+        function_space_subspace_shrinkage_derivatives(&null_frame, &gram, &gram_psi, &gram_pp)?;
+    let (_, ridge_psi, ridge_pp, _) =
+        normalize_penaltywith_psi_derivatives(&ridge.value, &ridge.first, &ridge.second);
 
     Ok((s_psi_out, s_psi_psi_out, ridge_psi, ridge_pp))
 }

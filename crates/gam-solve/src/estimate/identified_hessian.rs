@@ -1538,8 +1538,7 @@ mod tests {
     #[test]
     fn the_engines_split_is_where_its_penalty_vanishes_2901() {
         use gam_terms::construction::{
-            CanonicalPenalty, precompute_reparam_invariant_from_canonical,
-            stable_reparameterizationwith_invariant,
+            CanonicalPenalty, PenaltyFrame, stable_reparameterization,
         };
         let p = 20;
         let difference_root = |start: usize, end: usize, stencil: &[f64]| {
@@ -1557,9 +1556,9 @@ mod tests {
             difference_root(8, 20, &[1.0, -2.0, 1.0]),
         ];
         let lambdas = [1.0e6, 3.0];
-        let invariant = precompute_reparam_invariant_from_canonical(&canonical, p).unwrap();
         let reparam =
-            stable_reparameterizationwith_invariant(&canonical, &lambdas, p, &invariant).unwrap();
+            stable_reparameterization(&canonical, &lambdas, p, None, PenaltyFrame::Transformed)
+                .unwrap();
         assert_eq!(reparam.null_split().declared_null_dim(), 1);
         let engine = &reparam.s_transformed;
         let engine_band = gam_linalg::roundoff::symmetric_spectrum_rounding_band(

@@ -16,7 +16,7 @@
 //! Python repro's prediction-equality check, so it catches the regression even
 //! if two fits' predictions happened to coincide.
 
-use super::entry::fit_from_formula;
+use super::fit_from_formula;
 use super::request::{FitConfig, FitResult, StandardFitResult};
 use csv::StringRecord;
 use gam_data::encode_recordswith_inferred_schema;

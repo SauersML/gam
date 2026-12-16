@@ -99,6 +99,7 @@ fn fit_penalized_design(
         offset,
         specs,
         heuristic_log_lambdas,
+        opts.evidence_only,
         opts.preliminary,
         &ExternalOptimOptions {
             sas_link: effective_sas_link_for_family(&family, opts.sas_link),

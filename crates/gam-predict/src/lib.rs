@@ -3379,7 +3379,6 @@ mod tests {
             smoothing_correction_first_order: None,
             smoothing_correction_absence: None,
             penalized_hessian: array![[1.0]].into(),
-            reparam_qs: None,
             dispersion: gam_problem::Dispersion::UNIT,
             factorized_standard_errors: None,
             smoothing_correction_factorized: None,
@@ -3387,7 +3386,6 @@ mod tests {
             coefficient_influence: None,
             weighted_gram: None,
             identified_subspace: None,
-            working_residual: None,
         });
         fit
     }
@@ -4397,7 +4395,6 @@ mod tests {
             smoothing_correction_first_order: None,
             smoothing_correction_absence: None,
             penalized_hessian: Array2::<f64>::eye(p).into(),
-            reparam_qs: None,
             dispersion: gam_problem::Dispersion::UNIT,
             factorized_standard_errors: None,
             smoothing_correction_factorized: None,
@@ -4405,7 +4402,6 @@ mod tests {
             coefficient_influence: None,
             weighted_gram: None,
             identified_subspace: None,
-            working_residual: None,
         };
         UnifiedFitResult::try_from_parts(UnifiedFitResultParts {
             blocks: vec![FittedBlock {

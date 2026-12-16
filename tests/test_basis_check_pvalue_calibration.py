@@ -5,8 +5,8 @@ The full Monte Carlo study lives in ``bench/pvalue_calibration/pv-model-comparis
 This file is its small, seeded regression.
 
 ``basis_check``
-    The penalized score (Rao) lack-of-fit p-value in ``Summary.basis_checks``
-    and ``Model.basis_check``. With an adequate basis (a smooth truth and the
+    The penalized score (Rao) lack-of-fit p-value in ``Summary.basis_checks``.
+    With an adequate basis (a smooth truth and the
     default ``s(x)``) it must be U(0, 1). A conservative p-value is as
     miscalibrated as an anti-conservative one, so every null cell checks both
     tails:
@@ -52,6 +52,9 @@ LEVELS = (0.10, 0.05, 0.01)
 TAIL = 1e-3
 TESTED = "radial_enrichment"
 NOT_MEASURED = "conditional_reference_unavailable"
+# At n=200 the alternative has at most 25 columns. A default smooth whose knots
+# grew past that is already finer than the alternative, so there is no test.
+GROWN = "enrichment_budget_below_realized_width"
 
 
 def _draw(family: str, eta: np.ndarray, rng: np.random.Generator) -> np.ndarray:
@@ -138,12 +141,14 @@ def _low_rate(x):
 )
 def test_basis_check_is_uniform_under_an_adequate_basis(family, truth, reps, not_measured_rate):
     p_values, provenance = _basis_check_p_values(family, 200, "y ~ s(x)", truth, reps, SEED)
-    assert set(provenance) <= {TESTED, NOT_MEASURED, "fit_refused"}, provenance
+    assert set(provenance) <= {TESTED, NOT_MEASURED, GROWN, "fit_refused"}, provenance
     measured = reps - provenance["fit_refused"]
     # The rate at which the conditional reference declines is a property of the
     # regime; it is bounded by the rate the bench measured, not assumed zero.
     ceiling = int(stats.binom.isf(TAIL, measured, not_measured_rate)) if not_measured_rate else 0
     assert provenance[NOT_MEASURED] <= ceiling, provenance
+    # The Gaussian cell measured 5 grown smooths in 300 at this seed.
+    assert provenance[GROWN] <= int(stats.binom.isf(TAIL, measured, 5 / 300)), provenance
     _assert_calibrated(p_values)
 
 
@@ -161,7 +166,7 @@ def test_basis_check_rejects_a_basis_too_small_for_the_truth():
     assert rejections > bound, f"only {rejections} of {p_values.size} rejected at 0.05"
 
 
-def test_basis_check_is_deterministic_and_matches_the_summary():
+def test_basis_check_is_deterministic():
     rng = np.random.default_rng(SEED + 2)
     x = rng.uniform(0.0, 1.0, 2000)
     data = {"x": x, "y": _draw("binomial", _sin2pi(x), rng)}
@@ -169,19 +174,9 @@ def test_basis_check_is_deterministic_and_matches_the_summary():
         warnings.simplefilter("ignore")
         first = gamfit.fit(data, "y ~ s(x)", family="binomial")
         second = gamfit.fit(data, "y ~ s(x)", family="binomial")
-    persisted = first.summary().basis_checks
     # A refit of the same rows publishes bit-identical rows: nothing in the
     # enrichment, the row selection or the reference draws on a random state.
-    assert persisted == second.summary().basis_checks
-    recomputed = first.basis_check(data)
-    assert recomputed == first.basis_check(data)
-    # Recomputing from the training rows re-solves the inner problem at the
-    # stored smoothing parameters, so it agrees to solver tolerance, not bits.
-    (row,), (saved,) = recomputed, persisted
-    for key in ("name", "basis_dim", "nullspace_dim", "enrichment_dim", "enrichment_rank", "provenance"):
-        assert row[key] == saved[key], key
-    for key in ("edf", "statistic", "p_value"):
-        assert row[key] == pytest.approx(saved[key], rel=1e-6), key
+    assert first.summary().basis_checks == second.summary().basis_checks
 
 
 def _keys(document):

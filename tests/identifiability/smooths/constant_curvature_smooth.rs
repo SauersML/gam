@@ -62,7 +62,7 @@ fn kernel_uses_the_distance_of_the_curved_plane() {
 }
 
 /// The design and the first penalty at the chart points.
-fn basis(kappa: f64, ridge: bool) -> (Array2<f64>, Array2<f64>, Array2<f64>) {
+fn basis(kappa: f64) -> (Array2<f64>, Array2<f64>, Array2<f64>) {
     let points = chart_points();
     let spec = ConstantCurvatureBasisSpec {
         center_strategy: CenterStrategy::UserProvided(points.clone()),
@@ -70,11 +70,10 @@ fn basis(kappa: f64, ridge: bool) -> (Array2<f64>, Array2<f64>, Array2<f64>) {
         kappa_fixed: false,
         length_scale: LENGTH,
         length_scale_fixed: true,
-        double_penalty: ridge,
         identifiability: ConstantCurvatureIdentifiability::CenterSumToZero,
     };
     let basis = build_constant_curvature_basis(points.view(), &spec).expect("basis");
-    assert_eq!(basis.active_penalties.len(), 1 + usize::from(ridge));
+    assert_eq!(basis.active_penalties.len(), 1);
     let primary = basis
         .active_penalties
         .iter()
@@ -100,19 +99,17 @@ fn design_and_penalty_come_from_one_kernel_matrix() {
     for kappa in [-0.4, 0.4] {
         let kernel = constant_curvature_kernel_matrix(points.view(), points.view(), kappa, LENGTH)
             .expect("kernel");
-        for ridge in [false, true] {
-            let (design, penalty, z) = basis(kappa, ridge);
-            assert_eq!(z.ncols(), points.nrows() - 1);
-            assert!(z.sum_axis(ndarray::Axis(0)).iter().all(|sum| sum.abs() < 1e-10));
-            assert_near("design", &design, &kernel.dot(&z), 1e-10);
-            assert_near("penalty", &penalty, &z.t().dot(&kernel).dot(&z), 1e-10);
-        }
+        let (design, penalty, z) = basis(kappa);
+        assert_eq!(z.ncols(), points.nrows() - 1);
+        assert!(z.sum_axis(ndarray::Axis(0)).iter().all(|sum| sum.abs() < 1e-10));
+        assert_near("design", &design, &kernel.dot(&z), 1e-10);
+        assert_near("penalty", &penalty, &z.t().dot(&kernel).dot(&z), 1e-10);
     }
 }
 
 #[test]
 fn basis_is_continuous_through_kappa_zero() {
-    let [below, flat, above] = [-1e-6, 0.0, 1e-6].map(|kappa| basis(kappa, false));
+    let [below, flat, above] = [-1e-6, 0.0, 1e-6].map(|kappa| basis(kappa));
     for side in [&below, &above] {
         assert_near("design", &side.0, &flat.0, 1e-5);
         assert_near("penalty", &side.1, &flat.1, 1e-5);
@@ -212,8 +209,6 @@ fn the_formula_builds_the_term() {
     let term = curvature(&spec);
     assert_eq!((term.kappa, term.length_scale), (0.5, 0.0), "a length of 0 means automatic");
     assert!(matches!(term.center_strategy, CenterStrategy::FarthestPoint { num_centers: 4 }));
-    // A ridge would fit the data at any curvature (#1464).
-    assert!(!term.double_penalty && !ConstantCurvatureBasisSpec::default().double_penalty);
     for formula in ["y ~ curv(x1, x2)", "y ~ s(x1, x2, bs=\"curv\")"] {
         assert_eq!(curvature(&term_spec(formula, &data).expect(formula)).kappa, 0.0);
     }
