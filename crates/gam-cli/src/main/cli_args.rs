@@ -14,7 +14,7 @@ static LONG_VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
 
 #[derive(Parser, Debug)]
 #[command(name = "gam")]
-#[command(about = "Formula-first GAM CLI", long_about = None)]
+#[command(about = "Fit, check and use generalized additive models", long_about = None)]
 #[command(version, long_version = LONG_VERSION.as_str())]
 #[command(arg_required_else_help = true)]
 pub(crate) struct Cli {
@@ -92,39 +92,34 @@ pub(crate) struct JointEventsForecastArgs {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum Command {
-    /// Fit a model from a dataset + formula and persist it to disk.
+    /// Fit a model to a table and save it.
     Fit(FitArgs),
-    /// Build an HTML report (coefficients, smooths, optional diagnostics).
+    /// Write an HTML report with coefficients, smooths and, given data, diagnostics.
     Report(ReportArgs),
-    /// Print the text summary of a fitted model (the text gamfit's
-    /// `Model.summary()` prints).
+    /// Print the summary of a model.
     Summary(SummaryArgs),
-    /// Predict on a new dataset using a fitted model.
+    /// Predict for new rows.
     Predict(PredictArgs),
-    /// Evaluate a fitted conditional transformation model at observed responses.
+    /// Turn observed responses into standard-normal scores with a transformation model.
     TransformationScore(TransformationScoreArgs),
-    /// Evaluate a marginal-slope model's conditional latent residual
-    /// `(z − m(a))/√v(a)` on a dataset.
+    /// Standardize the score of a marginal-slope model given its covariates:
+    /// `(z − m(a))/√v(a)`.
     LatentResidual(LatentResidualArgs),
-    /// Compute approximate leave-one-out (ALO) diagnostics and the model-comparison
-    /// criteria (corrected AIC, PSIS-LOO) on a dataset.
+    /// Check a model with approximate leave-one-out predictions, corrected AIC and PSIS-LOO.
     Diagnose(DiagnoseArgs),
-    /// Evaluate one term's partial effect with pointwise and simultaneous bands.
+    /// Compute the effect of one term with pointwise and simultaneous bands.
     PartialEffect(PartialEffectArgs),
-    /// Print a fitted model's per-row residuals on a labeled dataset as JSON.
+    /// Print the residual of each row as JSON.
     Residuals(ResidualsArgs),
-    /// Rank fitted models on their smoothing-corrected AIC and print the
-    /// comparison as JSON.
+    /// Rank models by corrected AIC, as JSON.
     Compare(CompareArgs),
-    /// Posterior-sample (NUTS where available, Laplace fallback otherwise).
+    /// Draw from the posterior, with NUTS where available and a Laplace approximation otherwise.
     Sample(SampleArgs),
-    /// Draw synthetic responses from the fitted model for given covariates.
+    /// Simulate responses for given covariates.
     Generate(GenerateArgs),
-    /// Fit the joint latent-signature event model and save it, or forecast
-    /// histories from a saved model.
+    /// Fit a joint latent-signature model of events, or forecast with a saved one.
     JointEvents(JointEventsArgs),
-    /// Fit an event-history model (marked counting process with a latent
-    /// per-subject state) from subjects, events and covariate-segment tables.
+    /// Fit a model of repeated events per subject, with covariates that change over time.
     FitEvents(FitEventsArgs),
 }
 
