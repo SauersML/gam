@@ -1,29 +1,17 @@
 //! Models of a response with three classes.
 
-use crate::common::grid;
-use csv::StringRecord;
-use gam::data::EncodedDataset;
+use crate::common::{Column, grid, numbers, table};
+use gam::FitConfig;
 use gam::families::multinomial::{
     MultinomialFitRequest, MultinomialSavedModel, fit_penalized_multinomial_formula,
     predict_multinomial_formula,
 };
 use gam::test_support::rng::TestRng;
-use gam::{FitConfig, encode_recordswith_inferred_schema};
 use ndarray::{Array2, Axis, arr2};
-
-type Column<'a> = (&'a str, Vec<String>);
-
-fn table(columns: &[Column]) -> EncodedDataset {
-    let headers = columns.iter().map(|(name, _)| name.to_string()).collect();
-    let rows = (0..columns[0].1.len())
-        .map(|i| columns.iter().map(|(_, cells)| cells[i].as_str()).collect::<StringRecord>())
-        .collect();
-    encode_recordswith_inferred_schema(headers, rows).expect("a table")
-}
-
-fn numbers(values: &[f64]) -> Vec<String> {
-    values.iter().map(|value| value.to_string()).collect()
-}
+use rand::SeedableRng;
+use rand::rngs::StdRng;
+use rand_distr::{Distribution, Uniform};
+use std::f64::consts::PI;
 
 fn labels(classes: &[usize], names: [&str; 3]) -> Vec<String> {
     classes.iter().map(|&class| names[class].to_string()).collect()
@@ -171,4 +159,39 @@ fn classes_have_degrees_of_freedom_and_strengths_have_names() {
         let expected: f64 = (class * p..(class + 1) * p).map(|i| influence[[i, i]]).sum();
         assert!((edf - expected).abs() < 1e-6, "class {class}: {edf}, not {expected}");
     }
+}
+
+/// One term is wavy and the other one straight. Each has smoothing of its own, and the wave
+/// needs a larger basis than the line (#1373).
+#[test]
+fn a_wavy_and_a_straight_term_are_both_found_1373() {
+    let mut rng = StdRng::seed_from_u64(0x5EED_C0DE);
+    let between = |low: f64, high: f64| Uniform::new(low, high).expect("a range");
+    let ranges = [between(-1.0, 1.0), between(0.0, 1.0), between(-1.5, 1.5)];
+    let [mut x1, mut x2, mut x3] = [const { Vec::new() }; 3];
+    let (mut classes, mut truth) = (Vec::new(), Vec::new());
+    for _ in 0..200 {
+        let [a, b, c] = ranges.map(|range| range.sample(&mut rng));
+        let wave = 1.6 * (3.3 * PI * a).sin() + 0.8 * (2.0 * a).cos();
+        let line = 1.4 * b;
+        let p = softmax([0.4 + wave + 0.3 * line + 1.2 * c, -0.3 - 0.6 * wave + line - 0.7 * c]);
+        let u = ranges[1].sample(&mut rng);
+        classes.push(usize::from(u > p[0]) + usize::from(u > p[0] + p[1]));
+        truth.extend(p);
+        x1.push(a);
+        x2.push(b);
+        x3.push(c);
+    }
+    let columns = [
+        ("x1", numbers(&x1)),
+        ("x2", numbers(&x2)),
+        ("x3", numbers(&x3)),
+        ("y", labels(&classes, ["a", "b", "c"])),
+    ];
+    let model = fit("y ~ s(x1, k=12) + s(x2, k=6) + x3", &columns);
+    let fitted = predict_multinomial_formula(&model, &table(&columns)).expect("probabilities");
+    let truth = Array2::from_shape_vec((200, 3), truth).expect("three classes");
+    let error = (fitted - truth).mapv(|gap| gap * gap).mean().expect("rows").sqrt();
+    // With 6 functions for the wave the best possible fit misses by 0.19.
+    assert!(error <= 0.10, "root mean squared error {error}");
 }

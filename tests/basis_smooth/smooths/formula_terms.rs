@@ -1,10 +1,8 @@
 //! What a formula builds: the knots of a B-spline, `by=` and the factor smooths.
 
-use crate::common::term_spec;
-use csv::StringRecord;
+use crate::common::{numbers, table, term_spec};
 use gam::basis::{BSplineKnotPlacement, BSplineKnotSpec};
 use gam::data::EncodedDataset;
-use gam::encode_recordswith_inferred_schema;
 use gam::smooth::{
     BySmoothKind, FactorSmoothFlavour, SmoothBasisSpec, TermCollectionSpec,
     build_term_collection_design,
@@ -15,16 +13,15 @@ const FACTOR: usize = 5;
 
 /// `x` is even on [0, 1], `x2` is its square, `z` has two values and `fac` three levels.
 fn data() -> EncodedDataset {
-    let headers = ["y", "x", "x2", "z", "treated", "fac"].map(String::from).to_vec();
-    let rows = (0..40)
-        .map(|i| {
-            let x = i as f64 / 39.0;
-            let z = 0.5 + (i % 2) as f64;
-            let numbers = [(TAU * x).sin(), x, x * x, z, (i % 2) as f64].map(|v| v.to_string());
-            StringRecord::from_iter(numbers.iter().map(String::as_str).chain([["a", "b", "c"][i % 3]]))
-        })
-        .collect();
-    encode_recordswith_inferred_schema(headers, rows).expect("encode")
+    let of = |value: fn(usize) -> f64| numbers(&(0..40).map(value).collect::<Vec<_>>());
+    table(&[
+        ("y", of(|i| (TAU * i as f64 / 39.0).sin())),
+        ("x", of(|i| i as f64 / 39.0)),
+        ("x2", of(|i| (i as f64 / 39.0).powi(2))),
+        ("z", of(|i| 0.5 + (i % 2) as f64)),
+        ("treated", of(|i| (i % 2) as f64)),
+        ("fac", (0..40).map(|i| ["a", "b", "c"][i % 3].to_string()).collect()),
+    ])
 }
 
 fn build(formula: &str) -> TermCollectionSpec {
@@ -156,15 +153,12 @@ fn factor_smooths_have_one_type_under_every_spelling() {
 /// A level with eight distinct values cannot identify more than eight functions (#3264).
 #[test]
 fn fs_default_basis_is_capped_by_least_resolved_group() {
-    let headers = ["y", "x", "fac"].map(String::from).to_vec();
-    let rows = (0..18 * 8)
-        .map(|i| {
-            let (subject, day) = (i / 8, i % 8);
-            let y = 250 + 10 * day + 2 * subject;
-            StringRecord::from(vec![y.to_string(), day.to_string(), format!("s{subject}")])
-        })
-        .collect();
-    let data = encode_recordswith_inferred_schema(headers, rows).expect("encode");
+    let rows = 0..18 * 8;
+    let data = table(&[
+        ("y", rows.clone().map(|i| (250 + 10 * (i % 8) + 2 * (i / 8)).to_string()).collect()),
+        ("x", rows.clone().map(|i| (i % 8).to_string()).collect()),
+        ("fac", rows.map(|i| format!("s{}", i / 8)).collect()),
+    ]);
     let mut spec = term_spec("y ~ s(x, fac, bs=\"fs\")", &data).expect("term");
     let SmoothBasisSpec::FactorSmooth { spec } = spec.smooth_terms.remove(0).basis else {
         panic!("not a factor smooth");
@@ -191,9 +185,16 @@ fn factor_terms_build_designs() {
         "s(fac, x, bs=\"sz\") + s(x)",
         "s(fac, x, bs=\"re\") + group(fac)",
     ] {
-        let design = build_term_collection_design(data.values.view(), &build(&format!("y ~ {terms}")))
+        let spec = build(&format!("y ~ {terms}"));
+        let design = build_term_collection_design(data.values.view(), &spec)
             .unwrap_or_else(|error| panic!("`{terms}`: {error}"));
         assert_eq!(design.design.nrows(), data.values.nrows(), "`{terms}`");
         assert!(design.design.ncols() > 0, "`{terms}`");
+        // The effect of the levels has one penalty of its own, before those of the smooths.
+        // A summary finds the penalties of a term by counting them (#1883).
+        let before = design.leading_penalty_blocks_before_smooth();
+        assert_eq!(before, design.random_effect_ranges.len(), "`{terms}`");
+        let own: usize = design.smooth.terms.iter().map(|term| term.active_penalties.len()).sum();
+        assert_eq!(before + own, design.penaltyinfo.len(), "`{terms}`");
     }
 }

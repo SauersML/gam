@@ -17,15 +17,33 @@ use gam::test_support::rng::Distributions;
 use gam::{FitConfig, StandardFitResult, encode_recordswith_inferred_schema};
 use gam_math::special::logistic;
 use gam_predict::{
-    InferenceCovarianceMode, PredictUncertaintyOptions, predict_gamwith_uncertainty,
+    InferenceCovarianceMode, PredictUncertaintyOptions, PredictUncertaintyResult,
+    predict_gamwith_uncertainty,
 };
 use ndarray::Array1;
+use std::f64::consts::TAU;
 use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Target {
     Mean,
     NewObservation,
+}
+
+/// The prediction at the training rows.
+fn predict(
+    fit: &StandardFitResult,
+    options: &PredictUncertaintyOptions,
+) -> PredictUncertaintyResult {
+    predict_gamwith_uncertainty(
+        fit.design.design.clone(),
+        fit.fit.beta.view(),
+        Array1::zeros(fit.design.design.nrows()).view(),
+        fit.fit.likelihood_family.clone().expect("likelihood family"),
+        &fit.fit,
+        options,
+    )
+    .expect("prediction")
 }
 
 /// The intervals at training row `row`, one for each level.
@@ -36,8 +54,6 @@ fn intervals(
     mode: InferenceCovarianceMode,
     target: Target,
 ) -> Vec<Interval> {
-    let family = fit.fit.likelihood_family.clone().expect("likelihood family");
-    let offset = Array1::zeros(fit.design.design.nrows());
     let at_level = |&level: &f64| {
         let options = PredictUncertaintyOptions {
             confidence_level: level,
@@ -45,15 +61,7 @@ fn intervals(
             includeobservation_interval: target == Target::NewObservation,
             ..PredictUncertaintyOptions::default()
         };
-        let result = predict_gamwith_uncertainty(
-            fit.design.design.clone(),
-            fit.fit.beta.view(),
-            offset.view(),
-            family.clone(),
-            &fit.fit,
-            &options,
-        )
-        .expect("prediction");
+        let result = predict(fit, &options);
         if target == Target::Mean {
             let (lower, upper) = (result.mean_lower[row], result.mean_upper[row]);
             return Interval { lower, upper, claim: level };
@@ -282,6 +290,50 @@ fn binomial_predictive_interval_covers_new_observation_at_nominal() {
         ..POISSON
     }
     .assert_coverage();
+}
+
+/// A tensor that is smoothed too much loses the curve along `z`, and its band misses the
+/// surface (#1373). The curve is slight, so it takes this many counts to see it.
+#[test]
+fn poisson_tensor_band_covers_the_surface_1373() {
+    let mut state = 345_u64.wrapping_mul(2_654_435_761).wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut unit = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((state >> 32) as f64 + 1.0) / 2_f64.powi(32)
+    };
+    let [mut x, mut z, mut y, mut mean] = [const { Vec::new() }; 4];
+    for a in grid(75).iter().map(|u| TAU * u) {
+        for b in grid(60).iter().map(|u| 2.0 * u - 1.0) {
+            let mu = (0.8 + 0.3 * a.sin() + 0.2 * b * b).exp();
+            let (mut count, mut product) = (0.0, unit());
+            while product > (-mu).exp() {
+                product *= unit();
+                count += 1.0;
+            }
+            x.push(a);
+            z.push(b);
+            y.push(count);
+            mean.push(mu);
+        }
+    }
+    let data = dataset(&[("x", &x), ("z", &z), ("y", &y)]);
+    let fit = fit_standard("y ~ te(x, z, k=[6, 6])", &data, &config("poisson"));
+    let result = predict(&fit, &PredictUncertaintyOptions::default());
+    let error = &result.mean - &Array1::from(mean);
+    let scaled = &error / &result.mean_standard_error;
+    let n = error.len() as f64;
+    let covered = scaled.iter().filter(|z| z.abs() <= 1.96).count() as f64 / n;
+    let (miss, spread) = ((error.dot(&error) / n).sqrt(), (scaled.dot(&scaled) / n).sqrt());
+    let edf = fit.fit.edf_total().expect("degrees of freedom");
+    eprintln!("miss {miss:.4}, covered {covered:.4}, spread {spread:.3}, edf {edf:.2}");
+    assert!(result.mean_standard_error.iter().all(|sd| *sd > 0.0 && sd.is_finite()));
+    assert!(covered >= 0.94, "the 95% band holds {covered} of the surface");
+    assert!(spread <= 2.0, "the errors are {spread} times their standard errors");
+    // The means go from 1.6 to 3.7.
+    assert!(miss <= 0.18 * 2.02, "the surface is missed by {miss}");
+    assert!((8.5..30.0).contains(&edf), "{edf} degrees of freedom");
 }
 
 /// A log-σ smooth that is flattened (#1561) gives intervals that are too short

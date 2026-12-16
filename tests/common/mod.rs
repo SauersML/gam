@@ -2,6 +2,7 @@
 //! through the library and the `gam` binary, and predictions at new points.
 
 pub(crate) mod coverage;
+pub(crate) mod outer_criterion;
 pub(crate) mod recovery;
 #[path = "misc/smooth_truth_scoring.rs"]
 pub(crate) mod smooth_truth_scoring;
@@ -67,15 +68,31 @@ pub(crate) fn config(family: &str) -> FitConfig {
     FitConfig { family: Some(family.to_string()), ..FitConfig::default() }
 }
 
-/// A dataset from named numeric columns of equal length.
-pub(crate) fn dataset(columns: &[(&str, &[f64])]) -> EncodedDataset {
+/// The name and the cells of a column.
+pub(crate) type Column<'a> = (&'a str, Vec<String>);
+
+/// A dataset from columns of equal length.
+#[track_caller]
+pub(crate) fn table(columns: &[Column]) -> EncodedDataset {
     let n = columns[0].1.len();
-    assert!(columns.iter().all(|(_, values)| values.len() == n), "columns differ in length");
+    assert!(columns.iter().all(|(_, cells)| cells.len() == n), "columns differ in length");
     let headers = columns.iter().map(|(name, _)| name.to_string()).collect();
     let rows = (0..n)
-        .map(|i| columns.iter().map(|(_, values)| values[i].to_string()).collect::<StringRecord>())
+        .map(|i| columns.iter().map(|(_, cells)| cells[i].as_str()).collect::<StringRecord>())
         .collect();
     encode_recordswith_inferred_schema(headers, rows).expect("encode dataset")
+}
+
+pub(crate) fn numbers(values: &[f64]) -> Vec<String> {
+    values.iter().map(f64::to_string).collect()
+}
+
+/// A dataset from numeric columns.
+#[track_caller]
+pub(crate) fn dataset(columns: &[(&str, &[f64])]) -> EncodedDataset {
+    let columns: Vec<Column> =
+        columns.iter().map(|&(name, values)| (name, numbers(values))).collect();
+    table(&columns)
 }
 
 /// The terms that `formula` builds on `data`.

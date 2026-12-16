@@ -8,7 +8,7 @@
 //! for penalties that share a range, for near-equal eigenvalues, for a weak
 //! penalty tail, for a huge `λ` and for the Firth term.
 
-use gam::estimate::{ExternalOptimOptions, evaluate_externalcost, evaluate_externalgradient};
+use crate::common::outer_criterion::Problem;
 use gam::mixture_link::state_from_sasspec;
 use gam::smooth::BlockwisePenalty;
 use gam::test_support::coefficient_difference_penalty;
@@ -20,101 +20,6 @@ use std::f64::consts::PI;
 use std::ops::Range;
 
 const STEP: f64 = 1e-5;
-
-struct Problem {
-    x: Array2<f64>,
-    y: Array1<f64>,
-    penalties: Vec<BlockwisePenalty>,
-    options: ExternalOptimOptions,
-}
-
-impl Problem {
-    /// The inner tolerance is tight because the difference is only meaningful
-    /// between converged modes.
-    fn new(
-        (x, y): (Array2<f64>, Array1<f64>),
-        penalties: Vec<BlockwisePenalty>,
-        nullspace_dims: &[usize],
-        response: ResponseFamily,
-        link: StandardLink,
-    ) -> Self {
-        let options = ExternalOptimOptions {
-            latent_cloglog: None,
-            mixture_link: None,
-            optimize_mixture: false,
-            sas_link: None,
-            optimize_sas: false,
-            family: LikelihoodSpec::new(response, InverseLink::Standard(link)),
-            compute_inference: true,
-            skip_rho_posterior_inference: false,
-            max_iter: 600,
-            tol: 1e-12,
-            nullspace_dims: nullspace_dims.to_vec(),
-            linear_constraints: None,
-            firth_bias_reduction: None,
-            rho_prior: Default::default(),
-            persistent_warm_start_store: None,
-        };
-        Self { x, y, penalties, options }
-    }
-
-    fn firth(mut self, on: bool) -> Self {
-        self.options.firth_bias_reduction = Some(on);
-        self
-    }
-
-    fn cost(&self, rho: &Array1<f64>) -> f64 {
-        let (ones, zeros) = (Array1::ones(self.y.len()), Array1::zeros(self.y.len()));
-        let x = self.x.clone();
-        let options = &self.options;
-        evaluate_externalcost(
-            self.y.view(), ones.view(), x, zeros.view(), &self.penalties, options, rho,
-        )
-        .expect("outer criterion")
-    }
-
-    fn gradient(&self, rho: &Array1<f64>) -> Array1<f64> {
-        let (ones, zeros) = (Array1::ones(self.y.len()), Array1::zeros(self.y.len()));
-        let x = self.x.clone();
-        let options = &self.options;
-        evaluate_externalgradient(
-            self.y.view(), ones.view(), x, zeros.view(), &self.penalties, options, rho,
-        )
-        .expect("outer gradient")
-    }
-
-    /// Every entry must agree within `tolerance`, relative to its size or to 1e-3
-    /// if it is smaller. A lost term or a wrong sign is an error of order one.
-    fn check(&self, case: &str, points: &[&[f64]], step: f64, tolerance: f64) {
-        let mut failures = Vec::new();
-        for &point in points {
-            let rho = Array1::from(point.to_vec());
-            let analytic = self.gradient(&rho);
-            assert_eq!(analytic.len(), rho.len());
-            for (k, &exact) in analytic.iter().enumerate() {
-                let at = |offset: f64| {
-                    let mut moved = rho.clone();
-                    moved[k] += offset;
-                    self.cost(&moved)
-                };
-                let numeric = (at(step) - at(-step)) / (2.0 * step);
-                let error = (exact - numeric).abs() / exact.abs().max(numeric.abs()).max(1e-3);
-                eprintln!("{case} rho={point:?} [{k}]: {exact:.8e} error {error:.1e}");
-                if !(error < tolerance) {
-                    failures.push(format!(
-                        "rho={point:?} entry {k}: analytic {exact:.8e}, difference {numeric:.8e}, \
-                         error {error:.1e}"
-                    ));
-                }
-            }
-        }
-        assert!(
-            failures.is_empty(),
-            "{case}: not the derivative of the criterion within {tolerance:.0e}\n{}",
-            failures.join("\n")
-        );
-    }
-}
 
 /// An identity penalty on `columns` of a `p`-column design.
 fn ridge(p: usize, columns: Range<usize>) -> BlockwisePenalty {
@@ -387,7 +292,7 @@ fn sas_link_state_reaches_the_criterion() {
         let state = InverseLink::Sas(state_from_sasspec(sas).expect("SAS state"));
         problem.options.family = LikelihoodSpec::new(ResponseFamily::Binomial, state);
         problem.options.sas_link = Some(sas);
-        problem.cost(&array![0.7])
+        problem.cost(&[0.7]).expect("outer criterion")
     };
     assert!((cost(0.0, 0.0) - cost(0.45, -0.6)).abs() > 1e-6);
 }
