@@ -42,6 +42,10 @@ fn a_transformation_normal_model_predicts_its_posterior_mean_and_its_quantiles()
     assert!(band["mean"] < band["observation_upper"], "{band:?}");
     assert!(!band.contains_key("std_error") && !band.contains_key("mean_lower"), "{band:?}");
 
+    let named = ["--uncertainty", "--observation-interval", "--covariance-mode", "smoothing"];
+    let refusal = predict(&named).expect_err("the band has no smoothing-corrected covariance");
+    assert!(refusal.contains("ask for the conditional covariance"), "{refusal}");
+
     let refusal = predict(&["--uncertainty"]).expect_err("the spread of the mean is not known");
     assert!(refusal.contains("ask for the observation band"), "{refusal}");
 }

@@ -247,6 +247,16 @@ fn transformation_normal_rows(
                 .to_string(),
         );
     }
+    if options.level.is_some()
+        && options.covariance_mode == Some(InferenceCovarianceMode::SmoothingCorrected)
+    {
+        return Err(
+            "the band of a transformation-normal model holds the uncertainty of its coefficients at \
+             the fitted smoothing parameters, not that of the smoothing parameters: ask for the \
+             conditional covariance"
+                .to_string(),
+        );
+    }
     let prediction = predict_transformation_normal(input, options.level)
         .map_err(|error| format!("prediction failed: {error}"))?;
     let class = model.predict_model_class();
