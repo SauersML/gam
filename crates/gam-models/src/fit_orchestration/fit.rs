@@ -452,7 +452,7 @@ fn record_working_model(
         if [pirls.final_eta.len(), pirls.solveweights.len(), pirls.solveworking_response.len()] != [n; 3] {
             return None;
         }
-        let scores = &pirls.solveweights * &(&pirls.solveworking_response - &pirls.final_eta);
+        let scores = pirls.likelihood_score();
         let eta = &pirls.final_eta - &offset - &design.affine_offset;
         gam_terms::inference::smooth_score_test::WorkingModel::new(
             &design.design,

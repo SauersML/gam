@@ -74,6 +74,9 @@
   `H·β̂`, which is not `XᵀWz` when a constraint moves `β̂`, and could refuse with
   `residual_df_unavailable`. The fit now records `XᵀWz` itself.
 
+- **The p-values and basis checks of a Firth fit are about the data.** Their score also held the
+  derivative of the Jeffreys prior, which moves the estimate but is no evidence for a term.
+
 - **A smooth in a survival model is tested from the data too.** The baseline of a transformation or
   location-scale survival model is constrained to be monotone, so the same `H·β̂` was wrong there.
 

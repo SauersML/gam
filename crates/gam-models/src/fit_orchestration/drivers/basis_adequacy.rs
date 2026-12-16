@@ -521,8 +521,8 @@ fn null_model(
     };
     let curvature = on_rows(state.finalweights.view())?;
     let variance = on_rows(state.solveweights.view())?;
-    // The working score, which the fit itself solved for.
-    let score = &variance * &(on_rows(state.solveworking_response.view())? - eta);
+    // The likelihood's score. The working response of a Firth fit also carries the prior's.
+    let score = on_rows(state.likelihood_score().view())?;
     NullModel::at_fit(gathered, curvature, variance, score, dispersion)
         .ok_or(BasisAdequacyProvenance::StatisticUnavailable)
 }
