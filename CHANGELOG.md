@@ -1,5 +1,19 @@
 ## Unreleased
 
+- **Predictions of a marginal-slope model with a score warp or a link deviation are much faster.**
+  The saved deviation block was checked again for every evaluated value, which took 94 % of the
+  time. It is now checked once, when the model is loaded. A table of up to 4,096 rows was also
+  predicted on one core and now uses all of them. No predicted value changes.
+- **A fit searched from several starts publishes the same result on every run.** Which searches
+  were released early depended on which finished first, and so could the published fit. The runs
+  are now read in the order of their starts, and a confirmed optimum is replaced only by a value
+  below it by more than the certificate's tolerance. A warm start from other data is searched last.
+- **A binary marginal-slope fit says when it drops a requested deviation block.** A score warp or
+  link deviation that the other terms already reproduce is left out of the fit. Since the fit moved
+  into the library nothing reported that, so the fitted model was smaller than the requested one
+  without a word. The fit's advisories now name the block and the reason, in the program's output,
+  in the saved model and in its summary.
+
 - **Left-truncated competing-risks fits choose their start per cause** (gam#4589). They had kept one
   start for all causes, where the marginal likelihood can have no value, and were then refused.
 
@@ -254,6 +268,31 @@
   In the tails their 95% intervals still cover the truth less often than stated, in simulations
   71% to 88% of the time. The summary says so, and `docs/families-and-links.md` has the numbers.
 
+- **Binary marginal-slope fits with `linkwiggle()` are many times faster when the score's
+  distribution is taken from the data** (gam#3290, gam#4564). Every row built derivatives of the
+  deviations' full width at every node of that distribution. A node now adds to a few sums whose
+  size does not depend on the width, and the columns are filled once per span of a deviation. Two
+  small fits with deviations in both formulas went from 96 s to 3 s (64 rows) and from 24 s to
+  0.9 s (50 rows), three runs each on the same 16 cores, with the same objective and the same mean
+  fitted risk to the digits printed.
+
+
+- **A fit with a flexible link says where its link falls.** The learned link can turn downwards, so
+  that a larger linear predictor gives a smaller probability. The fit now looks for this, exactly
+  and over the whole link, and its notes name the ranges, those inside the data apart from those
+  beyond it. The cure, a link that cannot fall, is not in yet (#4630).
+- **A constrained fit's published mean no longer leaves its constraints** (gam#3228). Truncating
+  the posterior moves its mean, and could carry it across a constraint that was slack at the mode
+  and had therefore been left out of the truncation. Such rows are now judged again at the
+  truncated mean and join the truncation when it brings them to their wall. Means and intervals of
+  those fits change.
+- **A constrained survival location-scale fit predicts where rounding used to refuse it.** The
+  covariance left after removing the constrained directions was formed by subtraction, and came
+  out indefinite where those directions carried nearly all the variance. It is now formed as a
+  Gram matrix.
+- **A binomial location-scale fit refuses an intercept-only log-sigma again** (gam#3879), such as
+  `noise_formula="1"`. A constant sigma is only the scale of the threshold, so there is nothing to
+  fit. It is still accepted with a known log-sigma offset that varies by row.
 - **A binary marginal-slope fit is no longer certified with its surfaces nearly flat.** The family
   replaced the gradient of the smoothing search with one of its own, which did not belong to the
   value the search minimizes: at some points of a search the two were 1e8 and more apart, and the
@@ -320,6 +359,51 @@
   are gone from gam, and `gamfit.load` no longer reads saved manifold SAEs. The first commit
   of gam-sae holds the code as it left.
 
+- **Every saved model keeps the weight column of its fit.** Only standard models and spline scans
+  did. A weighted survival, location-scale, marginal-slope, transformation-normal or residual-cascade
+  model was read back as unweighted, so its observation bands, leave-one-out diagnostics and
+  generated data treated every row as having weight one. `gam generate` now reads that column;
+  before, it failed for every weighted model.
+
+- **A transformation-normal fit no longer depends on the unit of the response.** The slope of the
+  transformation had a floor of 1e-8 per unit of the response, the knots reached at least 1e-3 units
+  past the data, and a response with a span below 1e-8 got knots on [-3, 3]. All three are now
+  relative to the span of the response. With a standard deviation of 1e9 the floor had dominated
+  the fit.
+- **Transformation-normal observation intervals no longer end at a level.** They were read from a
+  closed form of the predictive distribution that treats the slope of the transformation as
+  Gaussian. Where that slope is uncertain it reaches no level past a limit, or does not increase,
+  and the prediction was refused. The limits now use the expansion the posterior mean uses, which
+  agrees with the closed form to the order of the Laplace approximation. Where the slope is
+  uncertain, intervals that existed before are slightly narrower. A row is still refused when its
+  quantiles do not increase, which takes a covariate far outside the data.
+
+- **Saved models have to be fitted again** (format 42). The format states each fact once, and a
+  document with a field the reader does not know is refused.
+
+- **Expectile fits at outer levels finish where they were refused.** `y ~ s(x)` at level 0.95 on
+  800 rows could end after 200 iterations without its certificate. When the signs of the residuals
+  cycle, a row's weight now always moves toward the side its residual asks for; it could step back
+  and forth between two weights for ever. Each search for the smoothing parameters then also starts
+  from the last one's result. Fits that do not cycle are unchanged.
+
+- **`warm_start_from` resumes on a table with zero-weight rows.** The model recorded the rows it was
+  fitted on and the refit compared the whole table with them, so the same data counted as other
+  data and the search ran again.
+
+- **A constrained term is refused where the fit does not enforce it.** `shape=`,
+  `linear(x, min=, max=)`, `nonnegative()`, `nonpositive()` and `bounded()` hold in the standard
+  fit only. Location-scale, transformation-normal, marginal-slope, survival, latent, link-wiggle,
+  multinomial, event-history and response-geometry fits accepted the term and fitted it as if it
+  were free. They now name it.
+
+- **`timewiggle(...)` is refused in transformation and Weibull survival fits.** It never moved
+  these fits: the likelihood read zero columns for it, while prediction read the real ones. Leave
+  it out. A transformation fit already has a penalized monotone spline in log time beside its
+  `baseline_target`; a Weibull fit that needs more than a Weibull baseline is
+  `survival_likelihood="transformation"`. Location-scale and marginal-slope fits keep the term.
+  A saved model of these kinds that carries one is refused when it is loaded.
+
 - **A spatial smooth predicts correctly when its length-scale search keeps the starting fit.**
   With `scale_dimensions=True` that fit came back with a term specification whose anisotropy had
   moved after it was frozen, so a saved model re-centred the term on the rows being predicted.
@@ -340,6 +424,9 @@
 - **A single-hazard survival fit reports its marginal likelihood as `reml_score`.** The field held
   the penalized negative log-likelihood, which does not compare models with different smoothing.
   `penalized_objective` still holds that number. Scores saved by older versions are not comparable.
+  The marginal likelihood needs a positive definite Hessian, so a fit without smoothing is now
+  refused when it ends at a point without one. A column that repeats another is no such case: the
+  marginal likelihood is then the one of the fit without that column.
 
 - **A saved survival surface whose grid starts after time zero is interpolated from the origin**,
   where survival is one. It used to read survival one all the way up to its first knot.
