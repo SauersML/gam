@@ -249,6 +249,42 @@ pub(super) fn solve_newton_direction_dense(
     Ok(())
 }
 
+/// The reduced data rows `[R | R⁻ᵀb]` of a Newton system from their normal equations: `RᵀR` is
+/// `gram = XᵀWX` and `b = XᵀW(η − z)` is the data half of the score. These `p` rows stand in the
+/// augmented root for all `n` of `W^{1/2}[X | η − z]`.
+///
+/// A Cholesky factor is as exact relative to `XᵀWX` as a QR of the rows. What has to stay out of
+/// the Gram is the stiff penalty, whose rounding would bury the data's curvature. The last column
+/// divides the rounding of `b` by the smallest singular value of `R`, so there is no such root
+/// where the condition of `XᵀWX`, scaled to unit diagonal, may exceed `1/√ε`.
+pub(super) fn data_root_from_normal_equations(
+    gram: &Array2<f64>,
+    score: &Array1<f64>,
+) -> Option<Array2<f64>> {
+    let p = score.len();
+    let scale = gram.diag().mapv(f64::sqrt);
+    if !scale.iter().all(|value| value.is_normal()) {
+        return None;
+    }
+    let correlation =
+        Array2::from_shape_fn((p, p), |(i, j)| gram[[i, j]] / scale[i] / scale[j]);
+    let lower = correlation.cholesky(Side::Lower).ok()?.lower_triangular();
+    let inverse = gam_linalg::triangular::forward_substitution_lower_matrix(
+        &lower,
+        &Array2::<f64>::eye(p),
+    );
+    // `‖C‖₂ ≤ ‖C‖_F` and `‖C⁻¹‖₂ ≤ ‖L⁻¹‖_F²`.
+    let square_sum = |matrix: &Array2<f64>| matrix.iter().map(|value| value * value).sum::<f64>();
+    let condition = square_sum(&correlation).sqrt() * square_sum(&inverse);
+    if !(condition <= f64::EPSILON.sqrt().recip()) {
+        return None;
+    }
+    let mut root = Array2::<f64>::zeros((p, p + 1));
+    root.slice_mut(ndarray::s![.., ..p]).assign(&(&lower.t() * &scale));
+    root.column_mut(p).assign(&inverse.dot(&(score / &scale)));
+    Some(root)
+}
+
 /// The augmented least-squares root `[A | q]` of a Newton system
 /// `min_d ‖A d + q‖`, reduced by Householder QR to the triangle `[R | Qᵀq]`.
 ///
@@ -588,6 +624,48 @@ mod square_root_solve_tests {
         .expect("stationary least-squares root certificate");
         assert!(stationary_direction.dot(&stationary_direction) <= 1.0e-28);
         assert!(stationary_decrement <= 1.0e-28);
+    }
+
+    /// The data's normal equations give the step and the decrement of its rows beside a stiff
+    /// penalty, to the rounding of a QR whose heaviest rows are a million times its lightest.
+    /// Nearly collinear columns have no such root.
+    #[test]
+    fn the_data_root_of_the_normal_equations_solves_the_system_of_the_rows() {
+        let (n, p) = (300, 5);
+        let mut data = Array2::from_shape_fn((n, p), |(i, j)| {
+            (0.37 * (i * (j + 1)) as f64 + j as f64).sin() + if j == 0 { 1.0 } else { 0.0 }
+        });
+        let data_residual = Array1::from_shape_fn(n, |i| (0.91 * i as f64).cos());
+        let penalty = array![
+            [1.0e6, 1.0e6, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0e6, -2.0e6, 1.0e6]
+        ];
+        let penalty_residual = array![3.0, -5.0];
+        let solve = |rows: &Array2<f64>, residual: &Array1<f64>| {
+            let root = ndarray::concatenate![ndarray::Axis(0), *rows, penalty];
+            let residual = ndarray::concatenate![ndarray::Axis(0), *residual, penalty_residual];
+            let mut direction = Array1::<f64>::zeros(p);
+            let decrement = solve_newton_direction_from_root(&root, &residual, &mut direction)
+                .expect("square-root solve");
+            (direction, decrement)
+        };
+        let (expected, expected_decrement) = solve(&data, &data_residual);
+
+        let reduced = data_root_from_normal_equations(&data.t().dot(&data), &data.t().dot(&data_residual))
+            .expect("a well-conditioned design has a data root");
+        let (direction, decrement) =
+            solve(&reduced.slice(ndarray::s![.., ..p]).to_owned(), &reduced.column(p).to_owned());
+        let largest = inf_norm(expected.iter().copied());
+        for (&actual, &target) in direction.iter().zip(expected.iter()) {
+            assert!((actual - target).abs() < 1.0e-8 * largest, "{actual} against {target}");
+        }
+        assert!((decrement - expected_decrement).abs() < 1.0e-8 * expected_decrement);
+
+        let near_copy = data.column(1).mapv(|value| value * (1.0 + 1.0e-9)) + &(&data.column(2) * 1.0e-6);
+        data.column_mut(3).assign(&near_copy);
+        assert!(
+            data_root_from_normal_equations(&data.t().dot(&data), &data.t().dot(&data_residual)).is_none()
+        );
     }
 
     #[test]

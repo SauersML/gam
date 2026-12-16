@@ -132,6 +132,13 @@ pub(crate) struct GamWorkingModel<'a> {
     /// the row-space score operands prevents the inner and outer Jeffreys
     /// geometries from diverging.
     pub(crate) last_firth_hessian: Option<Array2<f64>>,
+    /// Whether the penalty has to stay in root form in a solve
+    /// ([`PirlsPenalty::requires_root_solve`]).
+    stiff_penalty: bool,
+    /// The reduced data rows of the last assembled state and the bits of its coefficients, where a
+    /// stiff penalty makes the solve need them ([`data_root_from_normal_equations`]). A trial step
+    /// that is rejected leaves them in place, unlike the row arrays.
+    data_root: Option<(Vec<u64>, Array2<f64>)>,
     /// Exact coefficient bits for the state represented by the mutable working
     /// arrays (`lastz`, `lasthessian_weights`, and their derivative siblings).
     ///
@@ -163,6 +170,38 @@ pub(crate) struct GamModelFinalState {
 }
 
 impl<'a> GamWorkingModel<'a> {
+    /// The reduced data rows of `state`, which was assembled at `beta`.
+    fn data_root_at(&self, beta: &Coefficients, state: &WorkingState) -> Option<&Array2<f64>> {
+        let (bits, root) = self.data_root.as_ref()?;
+        (state.hessian_curvature == HessianCurvatureKind::Fisher
+            && bits.iter().copied().eq(beta.as_ref().iter().map(|value| value.to_bits())))
+        .then_some(root)
+    }
+
+    /// Whether the Newton system of `state` is solved from its square root, with the operands of
+    /// that solve in place: the state's reduced data rows, or else the row arrays, which a rejected
+    /// trial step leaves at its own point.
+    fn prepare_root_solve(
+        &mut self,
+        beta: &Coefficients,
+        state: &WorkingState,
+        operation: &'static str,
+    ) -> Result<bool, EstimationError> {
+        if self.data_root_at(beta, state).is_some() {
+            return Ok(true);
+        }
+        if !(self.firth_bias_reduction || self.stiff_penalty) {
+            return Ok(false);
+        }
+        self.refresh_working_arrays_for_state(beta, state, operation)?;
+        Ok(augmented_root_represents_working_system(
+            state.hessian_curvature,
+            self.firth_bias_reduction,
+            self.stiff_penalty,
+            &self.lasthessian_weights,
+        ))
+    }
+
     fn working_arrays_match_state(
         &self,
         beta: &Coefficients,
@@ -250,6 +289,7 @@ impl<'a> GamWorkingModel<'a> {
         )
         .then(|| dense_to_sparse_symmetric_upper(s_transformed));
         let n = x_original.nrows();
+        let stiff_penalty = penalty.requires_root_solve();
         GamWorkingModel {
             x_original,
             coordinate_design,
@@ -283,6 +323,8 @@ impl<'a> GamWorkingModel<'a> {
             glm_first_step_gram,
             firth_design_factor: None,
             last_firth_hessian: None,
+            stiff_penalty,
+            data_root: None,
             working_array_beta_bits: Vec::new(),
         }
     }
@@ -362,7 +404,8 @@ impl<'a> GamWorkingModel<'a> {
     }
 
     /// Solve the damped Fisher/penalty Newton system through its augmented square
-    /// root `[W^{1/2} X; E; sqrt(λ D²)]`, one [`ReducedRoot`] block at a time.
+    /// root `[W^{1/2} X; E; sqrt(λ D²)]`, one [`ReducedRoot`] block at a time, with
+    /// the reduced data rows of the state in place of `W^{1/2} X` where it has them.
     /// Every coordinate design takes the same route, so the live storage follows
     /// the block height and `p`, never `n`.
     fn solve_fisher_direction_from_root(
@@ -374,12 +417,14 @@ impl<'a> GamWorkingModel<'a> {
         firth_hessian: Option<&Array2<f64>>,
         direction_out: &mut Array1<f64>,
     ) -> Result<f64, EstimationError> {
-        let n = self.lasthessian_weights.len();
+        let data_root = self.data_root_at(beta, state);
+        let n = data_root.map_or(self.lasthessian_weights.len(), Array2::nrows);
         let p = state.gradient.len();
-        if let Some(i) = self
-            .lasthessian_weights
-            .iter()
-            .position(|weight| !(weight.is_finite() && *weight >= 0.0))
+        if data_root.is_none()
+            && let Some(i) = self
+                .lasthessian_weights
+                .iter()
+                .position(|weight| !(weight.is_finite() && *weight >= 0.0))
         {
             crate::bail_invalid_estim!(
                 "Fisher square-root solve requires finite nonnegative weight, got {} at row {i}",
@@ -421,7 +466,11 @@ impl<'a> GamWorkingModel<'a> {
             let end = (range.end * block_rows).min(total_rows);
             let mut block = Array2::<f64>::zeros((end - start, p + 1).f());
             let data = start.min(n)..end.min(n);
-            if !data.is_empty() {
+            if let Some(root) = data_root {
+                block
+                    .slice_mut(ndarray::s![..data.len(), ..])
+                    .assign(&root.slice(ndarray::s![data, ..]));
+            } else if !data.is_empty() {
                 let mut rows = block.slice_mut(ndarray::s![..data.len(), ..]);
                 self.write_working_design_rows(
                     data.clone(),
@@ -635,10 +684,12 @@ impl<'a> GamWorkingModel<'a> {
         }
     }
 
-    pub(crate) fn penalized_hessian(
+    /// `XᵀWX + S_λ` in the working coordinates, and `XᵀWX` by itself where the solve may
+    /// need it apart from a stiff penalty.
+    fn penalized_hessian(
         &mut self,
         weights: &Array1<f64>,
-    ) -> Result<Array2<f64>, EstimationError> {
+    ) -> Result<(Array2<f64>, Option<Array2<f64>>), EstimationError> {
         // #1111 / #1033 mechanism (c): the frozen-weight Gram `XᵀWX`, in the frame of
         // `x_original`, serves the first build without a pass over the rows. It was
         // made from the Fisher weights at the warm β, so it holds for that build and
@@ -658,8 +709,12 @@ impl<'a> GamWorkingModel<'a> {
             }
             WorkingCoordinateDesign::OriginalSparseNative => xtwx,
         };
+        let data_gram = (self.stiff_penalty
+            && !self.firth_bias_reduction
+            && self.lasthessian_curvature == HessianCurvatureKind::Fisher)
+            .then(|| h.clone());
         self.penalty.add_to_hessian(&mut h);
-        Ok(h)
+        Ok((h, data_gram))
     }
 
     pub(crate) fn supports_observed_hessian_curvature(&self) -> bool {
@@ -1042,6 +1097,7 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
         let xt_w_z = &xt_w_eta - &gradient;
         let s_beta = self.penalty.apply(beta.as_ref());
         let gradient_natural_scale = penalized_gradient_natural_scale(&xt_w_eta, &xt_w_z, &s_beta);
+        let data_score = self.stiff_penalty.then(|| gradient.clone());
         gradient += &s_beta;
         let hessian_curvature = self.update_hessian_curvature_arrays(requested_curvature)?;
         self.lasthessian_curvature = hessian_curvature;
@@ -1062,6 +1118,7 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
         // dense `p²`, and Firth has already paid it — its design factor is a
         // dense `n×p` and its Hessian a dense `p×p`, rebuilt every iteration —
         // so this costs nothing sparsity was still buying.
+        let mut data_root = None;
         let (penalized_hessian, sparsehessian) = if let (Some(s_lambda), Some(x), false) = (
             &self.sparse_penalty,
             self.x_original.as_sparse(),
@@ -1093,7 +1150,10 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
             };
             (Array2::zeros((0, 0)), Some(h_sparse))
         } else {
-            let penalized_hessian = self.penalized_hessian(&solver_weights)?;
+            let (penalized_hessian, data_gram) = self.penalized_hessian(&solver_weights)?;
+            data_root = data_gram
+                .zip(data_score)
+                .and_then(|(gram, score)| data_root_from_normal_equations(&gram, &score));
             // Asymmetry within the assembly's rounding is arithmetic: `n` row
             // products and `p²` penalty and conjugation products at the matrix's
             // own scale, the objective band's accounting. An absolute `1e-8`
@@ -1139,6 +1199,7 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
 
         self.working_array_beta_bits
             .extend(beta.as_ref().iter().map(|value| value.to_bits()));
+        self.data_root = data_root.map(|root| (self.working_array_beta_bits.clone(), root));
 
         Ok(WorkingState {
             eta: LinearPredictor::new(std::mem::replace(
@@ -1188,15 +1249,6 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
         regularized_hessian: &Array2<f64>,
         direction_out: &mut Array1<f64>,
     ) -> Result<(), EstimationError> {
-        // `screen_candidate` evaluates Firth candidates through the full
-        // mutable working model.  If such a candidate is rejected, the loop
-        // intentionally retains `beta`/`state`, but the model's row scratch
-        // belongs to the rejected point.  Rehydrate the exact authoritative
-        // state before constructing A and q for min ||A d + q||.  Without this
-        // state-locality repair, an LM retry combined A(candidate), q(candidate),
-        // and beta/state(current), so it was not a Newton or Fisher-scoring step
-        // for any objective.
-        self.refresh_working_arrays_for_state(beta, state, "square-root operand")?;
         // Firth scoring is itself defined by the adjusted working residual.
         // Forming X'W(eta-z*) before solving discards digits whenever the
         // Jeffreys score cancels the ordinary score, even when the penalty is
@@ -1206,12 +1258,7 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
         // noncanonical curvature is not the curvature of the Firth working
         // residual (even when every realized row weight happens to be
         // positive), so it retains the assembled dense solve.
-        if augmented_root_represents_working_system(
-            state.hessian_curvature,
-            self.firth_bias_reduction,
-            self.penalty.requires_root_solve(),
-            &self.lasthessian_weights,
-        ) {
+        if self.prepare_root_solve(beta, state, "square-root operand")? {
             let firth_hessian = if self.firth_bias_reduction {
                 Some(self.last_firth_hessian.as_ref().ok_or_else(|| {
                     EstimationError::InvalidInput(
@@ -1288,13 +1335,7 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
         beta: &Coefficients,
         state: &WorkingState,
     ) -> Result<Option<f64>, EstimationError> {
-        self.refresh_working_arrays_for_state(beta, state, "decrement")?;
-        if !augmented_root_represents_working_system(
-            state.hessian_curvature,
-            self.firth_bias_reduction,
-            self.penalty.requires_root_solve(),
-            &self.lasthessian_weights,
-        ) {
+        if !self.prepare_root_solve(beta, state, "decrement")? {
             return Ok(None);
         }
         let mut direction = Array1::<f64>::zeros(state.gradient.len());
