@@ -107,7 +107,7 @@ class _BaseGAMEstimator(BaseEstimator):
         self.offset = offset
         self.config = config
 
-    def _prepare_target(self, y: Any) -> tuple[np.ndarray, str]:
+    def _prepare_target(self, y: Any, weights: np.ndarray | None) -> tuple[np.ndarray, str]:
         """Validate the target and return it with the family to fit it under."""
         raise NotImplementedError
 
@@ -142,8 +142,7 @@ class _BaseGAMEstimator(BaseEstimator):
         else:
             target = column_or_1d(_table_column_views(table)[0][target_name])
             self._response_column = target_name
-        encoded, family = self._prepare_target(target)
-        extra: dict[str, Any] = {target_name: encoded}
+        weights = None
         if weight_column is not None:
             weights = np.asarray(sample_weight, dtype=np.float64)
             if weights.shape != (table_row_count(table),):
@@ -151,6 +150,10 @@ class _BaseGAMEstimator(BaseEstimator):
                     f"sample_weight has shape {weights.shape}, but X has "
                     f"{table_row_count(table)} rows; pass one weight per row"
                 )
+            check_consistent_length(target, weights)
+        encoded, family = self._prepare_target(target, weights)
+        extra: dict[str, Any] = {target_name: encoded}
+        if weight_column is not None:
             extra[weight_column] = weights
         self.model_ = fit_model(
             with_columns(table, extra),
@@ -223,10 +226,8 @@ class _BaseGAMEstimator(BaseEstimator):
             )
         return dict(zip(fitted, columns.values()))
 
-    def _posterior_mean(self, X: Any) -> np.ndarray:
-        table = self._serving_table(X)
-        predicted = self.model_.predict(table, return_type="dict")
-        return np.asarray(predicted["posterior_mean"], dtype=float)
+    def _predicted(self, X: Any) -> np.ndarray:
+        return np.asarray(self.model_.predict(self._serving_table(X)), dtype=float)
 
     def summary(self) -> Any:
         _require_fitted(self)
@@ -350,7 +351,7 @@ class GAMRegressor(RegressorMixin, _BaseGAMEstimator):
         """
         return self._fit_model(X, y, sample_weight)
 
-    def _prepare_target(self, y: Any) -> tuple[np.ndarray, str]:
+    def _prepare_target(self, y: Any, weights: np.ndarray | None) -> tuple[np.ndarray, str]:
         target = check_array(y, ensure_2d=False, dtype="numeric", input_name="y")
         return target, self.family
 
@@ -374,7 +375,7 @@ class GAMRegressor(RegressorMixin, _BaseGAMEstimator):
         >>> reg.predict(X_test)[:3]
         array([1.02, 0.98, 1.41])
         """
-        return self._posterior_mean(X)
+        return self._predicted(X)
 
 
 class GAMClassifier(ClassifierMixin, _BaseGAMEstimator):
@@ -444,27 +445,26 @@ class GAMClassifier(ClassifierMixin, _BaseGAMEstimator):
         >>> GAMClassifier(formula="y ~ s(x)", family="binomial").fit(df, y="y")
         """
         self._fit_model(X, y, sample_weight)
-        self._multinomial_columns_: np.ndarray | None = None
+        self._engine_classes_: list[int] | None = None
         if isinstance(self.model_, MultinomialModel):
-            # The multinomial response is categorical and the engine orders its
-            # levels by label text. Each row carries its class INDEX as the
-            # label, and the engine's level order is mapped back to index
-            # order, so column j of `predict_proba` is `classes_[j]` whatever
-            # the label dtype.
-            engine_levels = np.asarray([int(level) for level in self.model_.classes_])
-            self._multinomial_columns_ = np.argsort(engine_levels)
+            # Each row was labelled with its class index. The engine orders its
+            # levels by label text and has none for a class of zero weight.
+            self._engine_classes_ = [int(level) for level in self.model_.classes_]
         return self
 
     def _is_multinomial(self, n_classes: int) -> bool:
         return n_classes > 2 or is_multinomial_family(self.family)
 
-    def _prepare_target(self, y: Any) -> tuple[np.ndarray, str]:
+    def _prepare_target(self, y: Any, weights: np.ndarray | None) -> tuple[np.ndarray, str]:
         check_classification_targets(y)
         classes, class_index = np.unique(y, return_inverse=True)
-        if classes.size < 2:
+        # A row of zero weight is no observation, so it cannot supply a class.
+        observed = classes if weights is None else np.unique(np.asarray(y)[weights > 0.0])
+        if observed.size < 2:
             raise ValueError(
-                "GAMClassifier requires at least two observed classes; "
-                f"got {classes.size} class{'' if classes.size == 1 else 'es'}: {classes!r}"
+                "GAMClassifier requires at least two observed classes with positive "
+                f"sample_weight; got {observed.size} "
+                f"class{'' if observed.size == 1 else 'es'}: {observed!r}"
             )
         self.classes_ = classes
         if not self._is_multinomial(classes.size):
@@ -500,13 +500,12 @@ class GAMClassifier(ClassifierMixin, _BaseGAMEstimator):
         >>> clf.predict_proba(X_test).shape
         (100, 2)
         """
-        if getattr(self, "_multinomial_columns_", None) is not None:
-            table = self._serving_table(X)
-            probabilities = np.asarray(self.model_.predict(table), dtype=float)
-            ordered: np.ndarray = probabilities[:, self._multinomial_columns_]
-            return ordered
-        positive = self._posterior_mean(X)
-        return np.column_stack([1.0 - positive, positive])
+        predicted = self._predicted(X)
+        if self._engine_classes_ is None:
+            return np.column_stack([1.0 - predicted, predicted])
+        probabilities = np.zeros((predicted.shape[0], self.classes_.size))
+        probabilities[:, self._engine_classes_] = predicted
+        return probabilities
 
     def predict(self, X: Any) -> np.ndarray:
         """Predict the highest-probability class label drawn from ``classes_``.
@@ -560,7 +559,7 @@ class GAMClassifier(ClassifierMixin, _BaseGAMEstimator):
         0.91
         """
         _require_fitted(self)
-        if self._multinomial_columns_ is not None:
+        if self._engine_classes_ is not None:
             raise ValueError(
                 "GAMClassifier.metrics() is the binary classification panel; "
                 f"this model has {self.classes_.size} classes"
