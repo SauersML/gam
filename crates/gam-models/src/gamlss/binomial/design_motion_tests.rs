@@ -1,5 +1,5 @@
-//! The design-motion terms of both binomial location-scale families against
-//! Richardson differences of the quantity one order below, starting from the
+//! The design-motion terms of the binomial families against Richardson
+//! differences of the quantity one order below, starting from the
 //! log-likelihood, and the implicit-design route against the dense one.
 use super::*;
 use crate::custom_family::EmbeddedImplicitPsiDerivativeOperator;
@@ -398,6 +398,96 @@ fn wiggle_design_motion_matches_differences_932() {
         beta,
         blocks: 3,
     });
+}
+
+#[test]
+fn mean_wiggle_design_motion_matches_differences_932() {
+    let (y, weights) = responses();
+    let moving = MovingBlock::new(PT, 1, 0.4);
+    let eta = moving.base.dot(&ndarray::array![0.5, -0.4, 0.3]);
+    let dynamic = BinomialMeanWiggleFamily {
+        y,
+        weights,
+        link_kind: InverseLink::Standard(StandardLink::Probit),
+        wiggle_knots: initializewiggle_knots_from_seed(eta.view(), 3, 3).expect("knots"),
+        wiggle_degree: 3,
+        policy: gam_runtime::resource::ResourcePolicy::default_library(),
+        frozen_warp_design: None,
+    };
+    let basis = dynamic.wiggle_design(eta.view()).expect("basis");
+    let frozen = BinomialMeanWiggleFamily {
+        frozen_warp_design: Some(Arc::new(basis.clone())),
+        ..dynamic.clone()
+    };
+    let beta = Array1::from_iter(
+        [0.5, -0.4, 0.3]
+            .into_iter()
+            .chain((0..basis.ncols()).map(|j| 0.12 + 0.05 * (1.1 * j as f64).sin())),
+    );
+    let spec = |design: &Array2<f64>| ParameterBlockSpec {
+        name: "block".to_string(),
+        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(design.clone())),
+        offset: Array1::zeros(N),
+        penalties: vec![],
+        nullspace_dims: vec![],
+        initial_log_lambdas: Array1::zeros(0),
+        initial_beta: None,
+        gauge_priority: 100,
+        jacobian_callback: None,
+        stacked_design: None,
+        stacked_offset: None,
+    };
+    let specs = [spec(&moving.base), spec(&basis)];
+    let layout = crate::custom_family::CustomFamilyHyperLayout::new(
+        vec![moving.derivatives(&[0.0]), Vec::new()],
+        Vec::new(),
+        Array1::zeros(1),
+    )
+    .expect("one ψ moves the mean design");
+    for family in [&dynamic, &frozen] {
+        let states = |x: &Array2<f64>, beta: &Array1<f64>| {
+            let mean = block(x, beta.slice(s![..PT]));
+            let live = family.wiggle_design(mean.eta.view()).expect("basis");
+            let warp = family.frozen_warp_design.as_deref().unwrap_or(&live);
+            let wiggle = block(warp, beta.slice(s![PT..]));
+            vec![mean, wiggle]
+        };
+        let first = |beta: &Array1<f64>| {
+            family
+                .exact_newton_joint_psi_terms(&states(&moving.base, beta), &specs, &layout, 0)
+                .expect("first order")
+                .expect("the ψ moves the mean design")
+        };
+        let terms = first(&beta);
+        assert_close(
+            &scalar(terms.objective_psi),
+            &richardson(|h| {
+                let states = states(&moving.at(&[h]), &beta);
+                scalar(-family.log_likelihood_only(&states).expect("log-likelihood"))
+            }),
+            1e-7,
+            "value",
+        );
+        for j in 0..beta.len() {
+            let moved = |h: f64| {
+                let mut moved = beta.clone();
+                moved[j] += h;
+                first(&moved)
+            };
+            assert_close(
+                &scalar(1.0 + terms.score_psi[j]),
+                &richardson(|h| scalar(h + moved(h).objective_psi)),
+                1e-7,
+                &format!("score {j}"),
+            );
+            assert_close(
+                &terms.hessian_psi.column(j).to_owned().insert_axis(Axis(1)),
+                &richardson(|h| column(&moved(h).score_psi)),
+                1e-7,
+                &format!("Hessian column {j}"),
+            );
+        }
+    }
 }
 
 #[test]
