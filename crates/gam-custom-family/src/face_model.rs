@@ -35,29 +35,32 @@ impl FaceModel {
         rhs: Array1<f64>,
         metric_diag: &Array1<f64>,
         beta: &Array1<f64>,
-        constraints: &ConstraintSet,
+        constraints: Option<&ConstraintSet>,
     ) -> Result<Self, CustomFamilyError> {
         let p = beta.len();
         if hessian.dim() != (p, p)
             || rhs.len() != p
             || metric_diag.len() != p
-            || constraints.ncols() != p
+            || constraints.is_some_and(|set| set.ncols() != p)
         {
             return Err(CustomFamilyError::DimensionMismatch {
                 reason: format!(
                     "face model: {p} coefficients, Hessian {:?}, right-hand side {}, metric {}, \
-                     constraint columns {}",
+                     constraint columns {:?}",
                     hessian.dim(),
                     rhs.len(),
                     metric_diag.len(),
-                    constraints.ncols(),
+                    constraints.map(ConstraintSet::ncols),
                 ),
             });
         }
         let floor = crate::covariance::joint_metric_resolution_floor(metric_diag.view());
         let metric = metric_diag.mapv(|w| positive_joint_diagonal_entry(w, floor));
         let root = metric.mapv(f64::sqrt);
-        let (pinned, normals) = pinned_rows(constraints, beta, &rhs, &root)?;
+        let (pinned, normals) = match constraints {
+            Some(constraints) => pinned_rows(constraints, beta, &rhs, &root)?,
+            None => (Vec::new(), Array2::zeros((0, p))),
+        };
         let mut hessian = hessian;
         let mut tangent_rhs = rhs.clone();
         if !pinned.is_empty() {
@@ -83,10 +86,17 @@ impl FaceModel {
     pub(crate) fn step(
         &self,
         beta: &Array1<f64>,
-        constraints: &ConstraintSet,
+        constraints: Option<&ConstraintSet>,
         radius: f64,
     ) -> Result<Array1<f64>, CustomFamilyError> {
+        // A step inside the ball up to the rounding of its own norm is interior:
+        // a multiplier solved for at that boundary would perturb Newton's step.
+        let radius =
+            radius * (1.0 + gam_linalg::roundoff::accumulation_growth(beta.len() + 2));
         let free = self.spectrum.trust_region_step(radius);
+        let Some(constraints) = constraints else {
+            return Ok(free.delta);
+        };
         if feasible_fraction(constraints, beta, &free.delta)? == 1.0 {
             return Ok(free.delta);
         }
@@ -131,8 +141,6 @@ impl FaceModel {
         let mut shift = free_shift.max(self.spectrum.negative_curvature_fill_bar() - lowest);
         let walls = crate::blockwise_solve::shift_linear_constraints_to_delta(constraints, beta)?;
         let origin = Array1::<f64>::zeros(beta.len());
-        let admitted =
-            radius * (1.0 + gam_linalg::roundoff::accumulation_growth(beta.len() + 2));
         let mut active = self.pinned.clone();
         loop {
             let mut convex = self.hessian.clone();
@@ -148,7 +156,7 @@ impl FaceModel {
             )
             .map_err(|error| CustomFamilyError::trial_point(error.to_string()))?;
             let length = joint_trust_region_metric_step_norm(&delta, &self.metric);
-            if length <= admitted {
+            if length <= radius {
                 return Ok(delta);
             }
             let next = (shift + scale) * (length / radius).max(2.0) - scale;
@@ -308,8 +316,8 @@ mod tests {
         set: &ConstraintSet,
         radius: f64,
     ) -> (FaceModel, Array1<f64>) {
-        let model = FaceModel::new(hessian.clone(), rhs.clone(), metric, beta, set).expect("model");
-        let step = model.step(beta, set, radius).expect("step");
+        let model = FaceModel::new(hessian.clone(), rhs.clone(), metric, beta, Some(set)).expect("model");
+        let step = model.step(beta, Some(set), radius).expect("step");
         assert_eq!(
             feasible_fraction(set, beta, &step).expect("feasibility"),
             1.0,
@@ -517,7 +525,7 @@ mod tests {
             array![1.0],
             &Array1::ones(2),
             &Array1::zeros(2),
-            &set,
+            Some(&set),
         );
         assert!(refused.is_err());
     }

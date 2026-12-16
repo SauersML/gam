@@ -1184,6 +1184,8 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
     // problem that shrinking would have fixed (gam#2695).
     let mut trust_ratio_model_inconsistency: Option<String> = None;
     let mut last_joint_math: Option<JointNewtonMathDiagnostic> = None;
+    // Φ and its rounding at the coefficients it was last evaluated at.
+    let mut jeffreys_value_at: Option<(Array1<f64>, JointJeffreysValue)> = None;
     // Cross-cycle cache of the joint Jeffreys/Firth triple `(β_key, ∇Φ, H_Φ)` and the
     // score's rounding band from the same spectrum (gam#729/#826/#808, #3345). Computing `(∇Φ, H_Φ)` costs `p` family
     // directional-derivative calls plus the `½ S Sᵀ` GEMM; for a K-block
@@ -1221,7 +1223,6 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
     // residual-band latch (or for a returned-mode certificate), then need
     // only a handful of true-Hessian cycles.
     let mut jeffreys_completion_calls = 0usize;
-    let mut jeffreys_true_hessian_probe_logged = false;
     // ONE INVARIANT FOR EVERY CONCEDING EXIT (gam#2612): this solve may not
     // give up while its step model is still the DIVIDED-DIFFERENCE Jeffreys
     // surrogate.
@@ -2055,614 +2056,274 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             );
         }
 
-        // Exact trust-region subproblem factorization (gam#979). Populated on
-        // the unconstrained dense-spectral path with the metric-whitened
-        // eigendecomposition of the penalized Hessian, so the trust loop below
-        // re-solves the *exact* Moré–Sorensen subproblem at each trust radius
-        // from one factorization — replacing the dogleg/Cauchy/box-truncation
-        // globalization with the single object they all approximate. `None` on
-        // the constrained-QP and matrix-free PCG paths, which keep their
-        // existing globalization untouched.
-        let mut joint_spectrum: Option<whitened_spectrum::WhitenedHessianSpectrum> = None;
-        // DENSE-ROUTE OPERATOR MATERIALIZATION REUSE (gam#1040). On the
-        // DENSE_SPECTRAL path the inner Hessian `source` can be a matrix-free
-        // `Operator` (BMS flex, large n, p below the matrix-free joint-dim
-        // threshold so PCG is not requested): the dense route below then
-        // calls `materialize_joint_hessian_source` to form the unpenalized
-        // dense `H` ONCE for the spectral `decompose`. Without capturing it,
-        // the per-cycle Cauchy leg and the up-to-`JOINT_TRUST_MAX_ATTEMPTS`
-        // predicted-reduction matvecs each re-apply the operator's `apply_into`
-        // — an `O(n·p)` row sweep over n≈196k rows, ~25× per cycle — when the
-        // identical action is already available as an `O(p²)` dense matvec.
-        // Capturing the unpenalized dense here and routing those matvecs
-        // through a `Dense` source is byte-identical (the dense build IS the
-        // operator's action by construction of `materialize_joint_hessian_source`)
-        // and removes the dominant residual per-cycle row work on this path.
-        let mut materialized_dense_unpenalized: Option<Array2<f64>> = None;
-        let mut face_model: Option<FaceModel> = None;
-        let (candidate_beta, joint_step_spectral_nullity) = if let Some(constraints) =
-            joint_constraints.as_ref()
-        {
-            check_linear_feasibility(&beta_joint, constraints).map_err(|e| {
-                CustomFamilyError::trial_point(format!(
-                    "joint Newton constrained solve [cycle={cycle}]: {e}"
-                ))
-            })?;
-            let mut hessian = materialize_joint_hessian_source(
-                &joint_hessian_source,
-                total_p,
-                "joint Newton inner constrained Hessian materialization",
-            )?;
-            add_joint_penalty_to_matrix(&mut hessian, &ranges, &s_lambdas, 0.0, joint_bundle);
-            if let Some(curvature) = head_jeffreys_curvature.as_ref() {
-                hessian += curvature;
-            }
-            let penalty_beta_joint =
-                apply_joint_block_penalty(&ranges, &s_lambdas, &beta_joint, 0.0, joint_bundle);
-            let mut rhs_step = &grad_joint - &penalty_beta_joint;
-            if let Some((grad_phi, _)) = head_jeffreys_term.as_ref()
-                && grad_phi.len() == rhs_step.len()
-            {
-                rhs_step += grad_phi;
-            }
-            let model = FaceModel::new(
-                hessian,
-                rhs_step,
-                &joint_trust_metric_diag,
-                &beta_joint,
-                constraints,
-            )?;
-            let delta = model.step(&beta_joint, constraints, f64::INFINITY)?;
-            let indefinite_face = model.spectrum.has_resolvable_negative_curvature();
-            face_model = Some(model);
-            (&beta_joint + &delta, usize::from(indefinite_face))
-        } else {
-            // Stationarity residual: r = S*beta - gradient (for penalized NLL)
-            let penalty_beta = apply_joint_block_penalty(
-                &ranges,
-                &s_lambdas,
-                &beta_joint,
-                0.0,
-                joint_bundle,
-            );
-            let mut rhs = &grad_joint - &penalty_beta;
-            // Universal robustness: fold the family-general
-            // Jeffreys/Firth curvature `H_Φ` and score `∇Φ` into the dense
-            // spectral step below, scoped to the full-span basis `Z_J`.
-            // Computed ONCE here so the RHS and curvature share the SAME
-            // term. The inner objective is
-            // `−ℓ + ½βᵀSβ − Φ`, so the Newton system the step must solve is
-            //   (H + S_λ + H_Φ) δ = (∇ℓ − S_λβ) + ∇Φ.
-            // An active H_Φ can be indefinite, so it cannot be projected by
-            // itself and handed to SPD-only CG. Active Jeffreys cycles route
-            // to the exact dense Moré–Sorensen spectrum; well-conditioned
-            // cycles are certified as exact-zero by the pre-check and keep
-            // the matrix-free PCG path.
-            // Cheap pre-check certified well-conditioned ⇒ the exact term
-            // is the zero contribution (∇Φ = 0, H_Φ = 0). Short-circuit to
-            // `None` WITHOUT materializing the dense joint Hessian or running
-            // the O(p³) reduced eigendecomposition — this is the matrix-free
-            // PCG hot path, where forming a dense p×p H_Φ every cycle was the
-            // regression. Byte-identical to the gated-off dense path: `rhs`
-            // is left as `∇ℓ − S_λβ` and no H_Φ is folded into the matvec.
-            // Reuse the head-β Jeffreys triple (computed once this cycle);
-            // this Newton step is built at the same cycle-start β.
-            let inner_jeffreys_term: Option<(Array1<f64>, Array2<f64>)> =
-                match head_jeffreys_term.as_ref() {
-                    Some((grad_phi, hphi)) if grad_phi.len() == rhs.len() => {
-                        rhs += grad_phi;
-                        Some((grad_phi.clone(), hphi.clone()))
-                    }
-                    _ => None,
-                };
-            let pcg_started = std::time::Instant::now();
-            // One route per step, decided before any solve (gam#3285). CG is
-            // eligible only for the plain penalized system `H + S`: a dense
-            // source, a pending returned-mode curvature or a Jeffreys-augmented
-            // system goes dense. `Only` (no dense route fits the memory cap) runs
-            // CG under the historical cap and refuses a miss. `Budgeted` takes CG
-            // only when the Chebyshev bound at the last dense step's spectrum says
-            // it costs fewer products than the dense route; a cold start has no
-            // spectrum and goes dense. A CG step that misses its bound is an
-            // inexact Newton step for the trust region below, never a reason to
-            // solve the same system again densely.
-            let pcg_eligible = !joint_hessian_is_dense
-                && !returned_mode_curvature_pending
-                && !true_jeffreys_hessian_required
-                && inner_jeffreys_term.is_none();
-            // The CG step's preconditioner and forcing. The forcing is
-            // Eisenstat–Walker floored at the resolution of `rhs = ∇L − Sβ`:
-            // its rounding band relative to `‖rhs‖₂` (gam#3285).
-            let pcg_setup = pcg_eligible.then(|| {
-                let preconditioner = match &joint_hessian_source {
-                    JointHessianSource::Dense(h_joint) => joint_penalty_preconditioner_diag(
-                        &h_joint.diag().to_owned(),
+        let penalty_beta =
+            apply_joint_block_penalty(&ranges, &s_lambdas, &beta_joint, 0.0, joint_bundle);
+        let mut rhs = &grad_joint - &penalty_beta;
+        if let Some((grad_phi, _)) = head_jeffreys_term.as_ref() {
+            rhs += grad_phi;
+        }
+        let pcg_started = std::time::Instant::now();
+        // One route per step, decided before any solve (gam#3285). CG is
+        // eligible only for the plain penalized system `H + S`: a dense
+        // source, a pending returned-mode curvature or a Jeffreys-augmented
+        // system goes dense. `Only` (no dense route fits the memory cap) runs
+        // CG under the historical cap and refuses a miss. `Budgeted` takes CG
+        // only when the Chebyshev bound at the last dense step's spectrum says
+        // it costs fewer products than the dense route; a cold start has no
+        // spectrum and goes dense. A CG step that misses its bound is an
+        // inexact Newton step for the trust region below, never a reason to
+        // solve the same system again densely.
+        let pcg_eligible = joint_constraints.is_none()
+            && !joint_hessian_is_dense
+            && !returned_mode_curvature_pending
+            && !true_jeffreys_hessian_required
+            && head_jeffreys_term.is_none();
+        // The CG step's preconditioner and forcing. The forcing is
+        // Eisenstat–Walker floored at the resolution of `rhs = ∇L − Sβ`:
+        // its rounding band relative to `‖rhs‖₂` (gam#3285).
+        let pcg_setup = pcg_eligible.then(|| {
+            let preconditioner = match &joint_hessian_source {
+                JointHessianSource::Dense(h_joint) => joint_penalty_preconditioner_diag(
+                    &h_joint.diag().to_owned(),
+                    &ranges,
+                    &s_lambdas,
+                    joint_solver_diagonal_ridge,
+                    joint_bundle,
+                ),
+                JointHessianSource::Operator { diagonal, .. } => {
+                    joint_penalty_preconditioner_diag(
+                        diagonal,
                         &ranges,
                         &s_lambdas,
                         joint_solver_diagonal_ridge,
                         joint_bundle,
-                    ),
-                    JointHessianSource::Operator { diagonal, .. } => {
-                        joint_penalty_preconditioner_diag(
-                            diagonal,
-                            &ranges,
-                            &s_lambdas,
-                            joint_solver_diagonal_ridge,
-                            joint_bundle,
-                        )
-                    }
-                };
-                let rhs_band = {
-                    let block_betas: Vec<&Array1<f64>> = states.iter().map(|s| &s.beta).collect();
-                    let grad_inf = grad_joint.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
-                    joint_stationarity_rounding_band(
-                        &s_lambdas,
-                        &block_betas,
-                        joint_bundle,
-                        grad_inf,
-                        total_joint_n,
                     )
-                };
-                let rel_tol = joint_pcg_eisenstat_walker_forcing(
-                    forcing_kkt_norms.0,
-                    forcing_kkt_norms.1,
-                    joint_pcg_forcing_floor(rhs_band, rhs.dot(&rhs).sqrt(), total_p),
-                );
-                (preconditioner, rel_tol)
-            });
-            let pcg_route =
-                pcg_setup
-                    .as_ref()
-                    .and_then(|(preconditioner, rel_tol)| match joint_pcg_attempt {
-                        gam_linalg::pcg::PcgAttempt::Only => Some(None),
-                        gam_linalg::pcg::PcgAttempt::Budgeted { products } => joint_pcg_condition
-                            .as_ref()
-                            .and_then(|record| {
-                                record.cg_route(
-                                    preconditioner,
-                                    joint_solver_diagonal_ridge,
-                                    *rel_tol,
-                                    products,
-                                )
-                            })
-                            .map(Some),
-                    });
-            let mut spectral_nullity_for_step = 0usize;
-            let mut delta = None;
-            if let (Some((preconditioner_diag, pcg_rel_tol)), Some(route)) =
-                (pcg_setup.as_ref(), pcg_route)
-            {
-                let pcg_rel_tol = *pcg_rel_tol;
-                let max_iter = route
-                    .map_or(JOINT_PCG_MAX_ITER_MULTIPLIER * total_p.max(1), |route| {
-                        route.iterations
-                    });
-                // Pre-allocate the penalty workspace ONCE outside the
-                // PCG closure so each CG iter (called hundreds-to-
-                // thousands of times per outer iter at large scale)
-                // reuses the buffer instead of allocating per call.
-                // RefCell because solve_spd_pcg* expects `Fn` (immutable
-                // borrow of captures) and we need interior mutability
-                // to write into the workspace.
-                let penalty_workspace = RefCell::new(Array1::<f64>::zeros(total_p));
-                let solved = match &joint_hessian_source {
-                    JointHessianSource::Dense(h_joint) => {
-                        gam_linalg::utils::solve_spd_pcg_bounded_into(
-                            |v, out| {
-                                // h_joint * v -> out (faer-backed, no alloc)
-                                gam_linalg::faer_ndarray::fast_av_view_into(
-                                    h_joint,
-                                    v,
-                                    out.view_mut(),
-                                );
-                                let mut pen = penalty_workspace.borrow_mut();
-                                apply_joint_block_penalty_into(
-                                    &ranges,
-                                    &s_lambdas,
-                                    v,
-                                    joint_solver_diagonal_ridge,
-                                    &mut pen,
-                                    joint_bundle,
-                                );
-                                *out += &*pen;
-                            },
-                            &rhs,
-                            preconditioner_diag,
-                            pcg_rel_tol,
-                            max_iter,
-                        )
-                    }
-                    JointHessianSource::Operator { apply_into, .. } => {
-                        let apply_h_into = Arc::clone(apply_into);
-                        // A failed matvec used to be logged and replaced by a zero
-                        // vector, so CG solved a different system and handed back
-                        // a step for it. The first failure is kept and refuses the
-                        // trial point once the solve returns.
-                        let matvec_failure = std::cell::RefCell::new(None::<String>);
-                        let solved = gam_linalg::utils::solve_spd_pcg_bounded_into(
-                            |v, out| {
-                                if let Err(error) = apply_h_into(v, out) {
-                                    matvec_failure
-                                        .borrow_mut()
-                                        .get_or_insert_with(|| error.to_string());
-                                    out.fill(0.0);
-                                }
-                                let mut pen = penalty_workspace.borrow_mut();
-                                apply_joint_block_penalty_into(
-                                    &ranges,
-                                    &s_lambdas,
-                                    v,
-                                    joint_solver_diagonal_ridge,
-                                    &mut pen,
-                                    joint_bundle,
-                                );
-                                *out += &*pen;
-                            },
-                            &rhs,
-                            preconditioner_diag,
-                            pcg_rel_tol,
-                            max_iter,
-                        );
-                        if let Some(error) = matvec_failure.into_inner() {
-                            return Err(CustomFamilyError::trial_point(format!(
-                                "exact joint Newton at cycle {cycle}: the joint Hessian operator \
-                                 failed a matvec during the CG solve ({error}), so no Newton step \
-                                 exists for this iterate"
-                            )));
-                        }
-                        solved
-                    }
-                };
-                let Some((mut solution, info, stop)) = solved else {
-                    return Err(CustomFamilyError::trial_point(format!(
-                        "exact joint Newton at cycle {cycle}: the preconditioned CG solve of the \
-                         penalized Newton system returned no finite iterate at this iterate"
-                    )));
-                };
-                log_joint_pcg_diagnostics(
-                    cycle,
-                    total_p,
+                }
+            };
+            let rhs_band = {
+                let block_betas: Vec<&Array1<f64>> = states.iter().map(|s| &s.beta).collect();
+                let grad_inf = grad_joint.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+                joint_stationarity_rounding_band(
+                    &s_lambdas,
+                    &block_betas,
+                    joint_bundle,
+                    grad_inf,
                     total_joint_n,
-                    preconditioner_diag,
-                    &info,
-                );
-                if stop != gam_linalg::pcg::PcgStop::Converged {
-                    if route.is_none() {
+                )
+            };
+            let rel_tol = joint_pcg_eisenstat_walker_forcing(
+                forcing_kkt_norms.0,
+                forcing_kkt_norms.1,
+                joint_pcg_forcing_floor(rhs_band, rhs.dot(&rhs).sqrt(), total_p),
+            );
+            (preconditioner, rel_tol)
+        });
+        let pcg_route =
+            pcg_setup
+                .as_ref()
+                .and_then(|(preconditioner, rel_tol)| match joint_pcg_attempt {
+                    gam_linalg::pcg::PcgAttempt::Only => Some(None),
+                    gam_linalg::pcg::PcgAttempt::Budgeted { products } => joint_pcg_condition
+                        .as_ref()
+                        .and_then(|record| {
+                            record.cg_route(
+                                preconditioner,
+                                joint_solver_diagonal_ridge,
+                                *rel_tol,
+                                products,
+                            )
+                        })
+                        .map(Some),
+                });
+        let mut delta: Option<Array1<f64>> = None;
+        if let (Some((preconditioner_diag, pcg_rel_tol)), Some(route)) =
+            (pcg_setup.as_ref(), pcg_route)
+        {
+            let pcg_rel_tol = *pcg_rel_tol;
+            let max_iter = route
+                .map_or(JOINT_PCG_MAX_ITER_MULTIPLIER * total_p.max(1), |route| {
+                    route.iterations
+                });
+            // Pre-allocate the penalty workspace ONCE outside the
+            // PCG closure so each CG iter (called hundreds-to-
+            // thousands of times per outer iter at large scale)
+            // reuses the buffer instead of allocating per call.
+            // RefCell because solve_spd_pcg* expects `Fn` (immutable
+            // borrow of captures) and we need interior mutability
+            // to write into the workspace.
+            let penalty_workspace = RefCell::new(Array1::<f64>::zeros(total_p));
+            let solved = match &joint_hessian_source {
+                JointHessianSource::Dense(h_joint) => {
+                    gam_linalg::utils::solve_spd_pcg_bounded_into(
+                        |v, out| {
+                            // h_joint * v -> out (faer-backed, no alloc)
+                            gam_linalg::faer_ndarray::fast_av_view_into(
+                                h_joint,
+                                v,
+                                out.view_mut(),
+                            );
+                            let mut pen = penalty_workspace.borrow_mut();
+                            apply_joint_block_penalty_into(
+                                &ranges,
+                                &s_lambdas,
+                                v,
+                                joint_solver_diagonal_ridge,
+                                &mut pen,
+                                joint_bundle,
+                            );
+                            *out += &*pen;
+                        },
+                        &rhs,
+                        preconditioner_diag,
+                        pcg_rel_tol,
+                        max_iter,
+                    )
+                }
+                JointHessianSource::Operator { apply_into, .. } => {
+                    let apply_h_into = Arc::clone(apply_into);
+                    // A failed matvec used to be logged and replaced by a zero
+                    // vector, so CG solved a different system and handed back
+                    // a step for it. The first failure is kept and refuses the
+                    // trial point once the solve returns.
+                    let matvec_failure = std::cell::RefCell::new(None::<String>);
+                    let solved = gam_linalg::utils::solve_spd_pcg_bounded_into(
+                        |v, out| {
+                            if let Err(error) = apply_h_into(v, out) {
+                                matvec_failure
+                                    .borrow_mut()
+                                    .get_or_insert_with(|| error.to_string());
+                                out.fill(0.0);
+                            }
+                            let mut pen = penalty_workspace.borrow_mut();
+                            apply_joint_block_penalty_into(
+                                &ranges,
+                                &s_lambdas,
+                                v,
+                                joint_solver_diagonal_ridge,
+                                &mut pen,
+                                joint_bundle,
+                            );
+                            *out += &*pen;
+                        },
+                        &rhs,
+                        preconditioner_diag,
+                        pcg_rel_tol,
+                        max_iter,
+                    );
+                    if let Some(error) = matvec_failure.into_inner() {
                         return Err(CustomFamilyError::trial_point(format!(
-                            "exact joint Newton at cycle {cycle}: the preconditioned CG solve of \
-                             the penalized Newton system stopped with {stop:?} after {} \
-                             iterations (relative residual {:.3e}, target {pcg_rel_tol:.3e}), and \
-                             the dense Hessian exceeds the materialization cap",
-                            info.iterations, info.relative_residual_norm,
+                            "exact joint Newton at cycle {cycle}: the joint Hessian operator \
+                             failed a matvec during the CG solve ({error}), so no Newton step \
+                             exists for this iterate"
                         )));
                     }
-                    // The recorded spectrum no longer bounds this Hessian, so the
-                    // next step goes dense and measures it again.
-                    joint_pcg_condition = None;
-                    if solution.iter().all(|v| *v == 0.0) {
-                        // Breakdown on the first direction leaves the zero start.
-                        // That direction, `M⁻¹ rhs`, is the step CG would have taken
-                        // first; the trust region judges it against the true model.
-                        solution = &rhs / preconditioner_diag;
-                    }
+                    solved
                 }
-                log::debug!(
-                    "[PIRLS/joint-PCG] cycle {:>3} | n={} p={} route=pcg attempt={:?} \
-                     bound_iterations={} bound_condition={} stop={:?} cg_iterations={} \
-                     relative_residual={:.3e} target={:.3e} elapsed={:.3}s",
-                    cycle,
-                    total_joint_n,
-                    total_p,
-                    joint_pcg_attempt,
-                    max_iter,
-                    route.map_or_else(
-                        || "none".to_string(),
-                        |route| format!("{:.3e}", route.condition)
-                    ),
-                    stop,
-                    info.iterations,
-                    info.relative_residual_norm,
-                    pcg_rel_tol,
-                    pcg_started.elapsed().as_secs_f64()
-                );
-                delta = Some(solution);
+            };
+            let Some((mut solution, info, stop)) = solved else {
+                return Err(CustomFamilyError::trial_point(format!(
+                    "exact joint Newton at cycle {cycle}: the preconditioned CG solve of the \
+                     penalized Newton system returned no finite iterate at this iterate"
+                )));
+            };
+            log_joint_pcg_diagnostics(
+                cycle,
+                total_p,
+                total_joint_n,
+                preconditioner_diag,
+                &info,
+            );
+            if stop != gam_linalg::pcg::PcgStop::Converged {
+                if route.is_none() {
+                    return Err(CustomFamilyError::trial_point(format!(
+                        "exact joint Newton at cycle {cycle}: the preconditioned CG solve of \
+                         the penalized Newton system stopped with {stop:?} after {} \
+                         iterations (relative residual {:.3e}, target {pcg_rel_tol:.3e}), and \
+                         the dense Hessian exceeds the materialization cap",
+                        info.iterations, info.relative_residual_norm,
+                    )));
+                }
+                // The recorded spectrum no longer bounds this Hessian, so the
+                // next step goes dense and measures it again.
+                joint_pcg_condition = None;
+                if solution.iter().all(|v| *v == 0.0) {
+                    // Breakdown on the first direction leaves the zero start.
+                    // That direction, `M⁻¹ rhs`, is the step CG would have taken
+                    // first; the trust region judges it against the true model.
+                    solution = &rhs / preconditioner_diag;
+                }
             }
-            if delta.is_none() {
-                let likelihood_hessian = materialize_joint_hessian_source(
+            log::debug!(
+                "[PIRLS/joint-PCG] cycle {:>3} | n={} p={} route=pcg attempt={:?} \
+                 bound_iterations={} bound_condition={} stop={:?} cg_iterations={} \
+                 relative_residual={:.3e} target={:.3e} elapsed={:.3}s",
+                cycle,
+                total_joint_n,
+                total_p,
+                joint_pcg_attempt,
+                max_iter,
+                route.map_or_else(
+                    || "none".to_string(),
+                    |route| format!("{:.3e}", route.condition)
+                ),
+                stop,
+                info.iterations,
+                info.relative_residual_norm,
+                pcg_rel_tol,
+                pcg_started.elapsed().as_secs_f64()
+            );
+            delta = Some(solution);
+        }
+        // An operator is formed once here, and the predicted reductions below
+        // reuse the dense matrix instead of sweeping the rows again (gam#1040).
+        let mut materialized_dense_unpenalized: Option<Array2<f64>> = None;
+        let mut face_model: Option<FaceModel> = None;
+        let delta = match delta {
+            Some(delta) => delta,
+            None => {
+                if let Some(constraints) = joint_constraints.as_ref() {
+                    check_linear_feasibility(&beta_joint, constraints).map_err(|e| {
+                        CustomFamilyError::trial_point(format!(
+                            "joint Newton constrained solve [cycle={cycle}]: {e}"
+                        ))
+                    })?;
+                }
+                let mut hessian = materialize_joint_hessian_source(
                     &joint_hessian_source,
                     total_p,
                     "joint Newton inner dense Hessian materialization",
                 )?;
-                if pcg_eligible {
-                    log::debug!(
-                        "[PIRLS/joint-PCG] cycle {:>3} | n={} p={} route=dense attempt={:?} \
-                         recorded_spectrum={}",
-                        cycle,
-                        total_joint_n,
-                        total_p,
-                        joint_pcg_attempt,
-                        joint_pcg_condition.is_some(),
-                    );
+                if !joint_hessian_is_dense {
+                    materialized_dense_unpenalized = Some(hessian.clone());
                 }
-                // Capture the unpenalized dense `H` for the rest of this
-                // cycle (gam#1040): the Cauchy leg and trust-region
-                // predicted-reduction matvecs below can then reuse it as a
-                // cheap `O(p²)` dense matvec instead of re-applying a
-                // matrix-free operator `O(n·p)` per attempt. Only when the
-                // source is an `Operator` — a `Dense` source already gives
-                // those matvecs the fast path, so cloning would be waste.
-                if matches!(&joint_hessian_source, JointHessianSource::Operator { .. }) {
-                    materialized_dense_unpenalized = Some(likelihood_hessian.clone());
+                add_joint_penalty_to_matrix(&mut hessian, &ranges, &s_lambdas, 0.0, joint_bundle);
+                if let Some(curvature) = head_jeffreys_curvature.as_ref() {
+                    hessian += curvature;
                 }
-                let m_dd_for_probe = if true_jeffreys_hessian_required
-                    && !jeffreys_true_hessian_probe_logged
-                    && log::log_enabled!(log::Level::Debug)
-                {
-                    let mut matrix = likelihood_hessian.clone();
-                    add_joint_penalty_to_matrix(
-                        &mut matrix,
-                        &ranges,
-                        &s_lambdas,
-                        0.0,
-                        joint_bundle,
-                    );
-                    if let Some((_gradient, hphi)) = inner_jeffreys_term.as_ref() {
-                        matrix += hphi;
-                    }
-                    symmetrize_dense_in_place(&mut matrix);
-                    Some(matrix)
-                } else {
-                    None
-                };
-                let lhs_true = if true_jeffreys_hessian_required {
-                    assemble_true_joint_objective_hessian(
-                        likelihood_hessian,
-                        &ranges,
-                        &s_lambdas,
-                        joint_bundle,
-                        inner_jeffreys_term.as_ref().map(|(_, hphi)| hphi),
-                        head_jeffreys_completion.as_ref(),
-                        "joint Newton unconstrained true-Hessian endgame",
-                    )?
-                } else {
-                    let mut matrix = likelihood_hessian;
-                    add_joint_penalty_to_matrix(
-                        &mut matrix,
-                        &ranges,
-                        &s_lambdas,
-                        0.0,
-                        joint_bundle,
-                    );
-                    if let Some((_gradient, hphi)) = inner_jeffreys_term.as_ref() {
-                        matrix += hphi;
-                    }
-                    matrix
-                };
-                // Universal robustness: add the
-                // family-general Jeffreys curvature `H_Phi` to the
-                // penalized Hessian. This is the Tier-B coupled-Newton form
-                // of Firth: the reduced Fisher information `Z_J^T H Z_J`
-                // supplies the missing O(n) curvature that bounds a
-                // near-separating coefficient to O(1). When the Jeffreys
-                // term is unavailable, the step stays unaugmented.
-                //
-                // `∇Φ` is NOT re-added here: `rhs` (and thus `spectral_rhs`)
-                // already carries `+∇Φ` from the single shared computation
-                // above, and we REUSE that same `H_Φ` here rather than
-                // recomputing the (O(p) directional-derivative) term — the
-                // dense route and the matrix-free PCG step now solve the
-                // SAME Jeffreys-augmented Newton system.
-                let spectral_rhs = rhs.clone();
-                // ENDGAME EXACTNESS (gam#979). Outside the endgame the
-                // matrix above is M_DD = H+S+H_Φ. Once armed it is M_true,
-                // assembled by `assemble_true_joint_objective_hessian` from
-                // H+S+H_Φ+completion with no component-only PSD authority.
-                // Single metric-whitened eigendecomposition drives BOTH the
-                // seed step and every trust-region re-solve this cycle
-                // (gam#979). The prior code ran a SECOND O(p³)
-                // eigendecomposition of the raw Hessian here purely to form
-                // the seed step — doubling the dominant per-cycle cost on the
-                // ~5 s/cycle ill-conditioned survival marginal-slope inner.
-                // The exact trust-region multiplier λ (chosen so ‖δ‖_D = r)
-                // subsumes the old self-vanishing Levenberg-μ seed: `decompose`
-                // whitens by the trust metric so the penalty (λ~e²⁴) and the
-                // likelihood scales are throttled uniformly — the scale
-                // invariance the multiplicative μ approximated. `lhs_true`
-                // already carries the penalty and the Firth/Jeffreys curvature
-                // H_Φ and `spectral_rhs` the augmented stationarity RHS, so the
-                // subproblem model matches the predicted-reduction model and the
-                // accept/reject gain ratio exactly.
-                let spectrum = whitened_spectrum::WhitenedHessianSpectrum::decompose(
-                    &lhs_true,
-                    &spectral_rhs,
+                let model = FaceModel::new(
+                    hessian,
+                    rhs.clone(),
                     &joint_trust_metric_diag,
-                    KKT_REFUSAL_RANK_TOL,
+                    &beta_joint,
+                    joint_constraints.as_ref(),
                 )?;
-                // The spectrum of the plain `H + S` prices the next step's CG
-                // route; a Jeffreys-augmented matrix is not the system CG solves.
-                joint_pcg_condition =
-                    if inner_jeffreys_term.is_none() && !true_jeffreys_hessian_required {
-                        JointPcgConditionRecord::from_spectrum(&spectrum)
-                    } else {
-                        None
-                    };
-                // A positive-definite M_true owns the exact Newton step and
-                // therefore the quadratic endgame. An indefinite M_true is
-                // not reflected into a fake local minimum: start directly
-                // with the finite-radius Moré–Sorensen solution (including
-                // its hard-case negative-eigenspace component), then let the
-                // ordinary trust loop accept, shrink, or escape it.
-                let spectral_step = if true_jeffreys_hessian_required
-                    && spectrum.has_resolvable_negative_curvature()
-                {
-                    spectrum.trust_region_step(joint_trust_radius)
-                } else {
-                    spectrum.trust_region_step(f64::INFINITY)
-                };
-                spectral_nullity_for_step = spectral_step.nullity;
-                if let Some(m_dd) = m_dd_for_probe.as_ref() {
-                    let component = head_jeffreys_curvature.as_ref().ok_or_else(|| {
-                        "true-Hessian diagnostic is missing Jeffreys curvature".to_string()
-                    })?;
-                    let (component_min, component_max) = symmetric_eigen_extremes(
-                        component,
-                        "true-Hessian Jeffreys component spectrum",
-                    )?;
-                    let (m_dd_min, m_dd_max) =
-                        symmetric_eigen_extremes(m_dd, "divided-difference Hessian spectrum")?;
-                    let (m_true_min, m_true_max) =
-                        symmetric_eigen_extremes(&lhs_true, "true objective Hessian spectrum")?;
-                    let dd_spectrum = whitened_spectrum::WhitenedHessianSpectrum::decompose(
-                        m_dd,
-                        &spectral_rhs,
-                        &joint_trust_metric_diag,
-                        KKT_REFUSAL_RANK_TOL,
-                    )?;
-                    let dd_step = dd_spectrum.trust_region_step(f64::INFINITY);
-                    let dd_contraction =
-                        linearized_residual_contraction(&lhs_true, &spectral_rhs, &dd_step.delta);
-                    let true_contraction = linearized_residual_contraction(
-                        &lhs_true,
-                        &spectral_rhs,
-                        &spectral_step.delta,
-                    );
-                    log::debug!(
-                        "[979-TRUE-HESSIAN] cycle={cycle} completion_call={} \
-                         eig(H_phi+completion)=[{component_min:.6e},{component_max:.6e}] \
-                         eig(M_DD)=[{m_dd_min:.6e},{m_dd_max:.6e}] \
-                         eig(M_true)=[{m_true_min:.6e},{m_true_max:.6e}] \
-                         current_dd_contraction={dd_contraction:.6e} \
-                         true_contraction={true_contraction:.6e} \
-                         true_indefinite={} trust_radius={joint_trust_radius:.6e}",
-                        jeffreys_completion_calls,
-                        spectrum.has_resolvable_negative_curvature(),
-                    );
-                    jeffreys_true_hessian_probe_logged = true;
-                }
-                // gam#979: Levenberg shift-to-PD of the SEED search direction on
-                // the rigid ill-conditioned path. When the whitened inner Hessian
-                // is indefinite the Moré–Sorensen step reflects the negative
-                // modes to |λ|; on the near-separable coupled marginal-slope
-                // surface those reflected modes then ride a poor gain ratio that
-                // shrinks the single scalar trust radius, which clamps the
-                // *well-conditioned* modes that DO carry real descent — the
-                // measured "reflected-descent crawl" where the residual plateaus
-                // (‖g‖~1e-1) while the objective creeps down ~1e-3/cycle and the
-                // solve exhausts its budget without ever reaching residual_tol
-                // (the binary twin of the survival-MS oversmoothed-ρ endgame).
-                // Once the residual has stalled for a few cycles, seed the trust
-                // loop from a genuinely convex modified-Newton step: add
-                // μ·D_trust (μ just above |λ_min| so the reflected modes become
-                // gently positive while the well-conditioned modes, |λ|≫μ, keep
-                // their full Newton step) and re-solve once. This is a modified-
-                // Newton SEARCH DIRECTION only — the trust-region accept/reject
-                // still judges it against the true `lhs_true` model, `joint_spectrum`
-                // stays the exact (unshifted) spectrum for the trust re-solves and
-                // the Newton-decrement certificate, and μ is applied ONLY while the
-                // Hessian is indefinite (it vanishes once the endgame becomes PD),
-                // so a healthy convex fit is byte-unchanged and no non-minimum can
-                // be certified. Family-gated on `levenberg_on_ill_conditioning()`.
-                const JOINT_REFLECTED_CONVEXIFY_STALL_WINDOW: usize = 3;
-                const JOINT_REFLECTED_CONVEXIFY_MARGIN: f64 = 1.5;
-                let mut seed_delta = spectral_step.delta;
-                if !true_jeffreys_hessian_required
-                    && family.levenberg_on_ill_conditioning()
-                    && spectral_step.reflected_negative_modes > 0
-                    && cycles_since_residual_improved >= JOINT_REFLECTED_CONVEXIFY_STALL_WINDOW
-                    && spectral_step.most_negative_eigenvalue.is_finite()
-                    && spectral_step.most_negative_eigenvalue < 0.0
-                {
-                    let mu = spectral_step.most_negative_eigenvalue.abs()
-                        * JOINT_REFLECTED_CONVEXIFY_MARGIN;
-                    if mu.is_finite() && mu > 0.0 {
-                        let mut lhs_convex = lhs_true.clone();
-                        for d in 0..lhs_convex.nrows() {
-                            lhs_convex[[d, d]] += mu * joint_trust_metric_diag[d];
-                        }
-                        if let Ok(convex_spectrum) =
-                            whitened_spectrum::WhitenedHessianSpectrum::decompose(
-                                &lhs_convex,
-                                &spectral_rhs,
-                                &joint_trust_metric_diag,
-                                KKT_REFUSAL_RANK_TOL,
-                            )
-                        {
-                            let convex_step = convex_spectrum.trust_region_step(f64::INFINITY);
-                            if convex_step.reflected_negative_modes == 0
-                                && convex_step.delta.iter().all(|v| v.is_finite())
-                            {
-                                log::debug!(
-                                    "[PIRLS/joint-Newton] cycle {cycle:>3} | gam#979 \
-                                         Levenberg shift-to-PD seed: μ={mu:.3e}·D convexified \
-                                         {} reflected mode(s) (λ_min={:.3e}) after {} stalled \
-                                         cycle(s); seeding the trust loop from the convex \
-                                         modified-Newton step to break the reflected-descent \
-                                         crawl",
-                                    spectral_step.reflected_negative_modes,
-                                    spectral_step.most_negative_eigenvalue,
-                                    cycles_since_residual_improved,
-                                );
-                                seed_delta = convex_step.delta;
-                            }
-                        }
-                    }
-                }
-                if spectral_step.reflected_negative_modes > 0 {
-                    log::debug!(
-                        "[PIRLS/joint-Newton] cycle {cycle:>3} | indefinite inner \
-                             Hessian: reflected {}/{} negative-curvature modes to |λ| \
-                             (λ_min={:.3e}); proceeding with modified-Newton descent step \
-                             under trust-region globalization",
-                        spectral_step.reflected_negative_modes,
-                        total_p,
-                        spectral_step.most_negative_eigenvalue,
-                    );
-                }
-                {
-                    log::debug!(
-                        "[979-DIAG] cycle {cycle:>3} spectral solve: nullity@{:.0e}={}/{} \
-                         |P0 rhs|∞={:.3e} |P+ rhs|∞={:.3e} λ_min+={:.3e} λ_max={:.3e} reflected={}",
-                        spectral_step.rank_tol,
-                        spectral_step.nullity,
-                        total_p,
-                        spectral_step.null_rhs_inf,
-                        spectral_step.range_rhs_inf,
-                        spectral_step.lambda_min_positive,
-                        spectral_step.lambda_max_abs,
-                        spectral_step.reflected_negative_modes,
-                    );
-                }
-                delta = Some(seed_delta);
-                // The same factorization powers every trust-radius re-solve
-                // in the loop below (gam#979) — no second eigendecomposition.
-                // `spectrum` is the EXACT (unshifted) Hessian: the gam#979
-                // Levenberg shift-to-PD above only reshapes the SEED direction,
-                // so the trust re-solves and the Newton-decrement certificate
-                // keep judging against the true model.
-                joint_spectrum = Some(spectrum);
+                // The conditioning this spectrum measures prices CG for the next cycle.
+                joint_pcg_condition = head_jeffreys_term
+                    .is_none()
+                    .then(|| JointPcgConditionRecord::from_spectrum(&model.spectrum))
+                    .flatten();
+                let delta = model.step(&beta_joint, joint_constraints.as_ref(), f64::INFINITY)?;
+                face_model = Some(model);
+                delta
             }
-
-            // There is no blockwise loop behind this path (the caller returns
-            // the joint result directly), so a Newton system that yields no
-            // step, or a non-finite one, refuses this trial point by name.
-            let Some(delta) = delta else {
-                return Err(CustomFamilyError::trial_point(format!(
-                    "exact joint Newton at cycle {cycle}: the penalized Newton system produced no \
-                     step at this iterate"
-                )));
-            };
-            if !delta.iter().all(|v| v.is_finite()) {
-                return Err(CustomFamilyError::trial_point(format!(
-                    "exact joint Newton at cycle {cycle}: the penalized Newton step is non-finite \
-                     at this iterate"
-                )));
-            }
-            (beta_joint.clone() + &delta, spectral_nullity_for_step)
         };
-        let joint_spectrum = face_model
-            .as_ref()
-            .map(|model| &model.spectrum)
-            .or(joint_spectrum.as_ref());
+        if !delta.iter().all(|v| v.is_finite()) {
+            return Err(CustomFamilyError::trial_point(format!(
+                "exact joint Newton at cycle {cycle}: the penalized Newton step is non-finite \
+                 at this iterate"
+            )));
+        }
+        let joint_spectrum = face_model.as_ref().map(|model| &model.spectrum);
         // Hessian-source build (and any QP solve immediately above) are
         // done by the time we reach `delta`. Capture the wall-clock
         // before the line-search phase so the end-of-cycle summary can
@@ -2677,7 +2338,6 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             joint_trust_radius,
             hessian_and_qp_elapsed.as_secs_f64(),
         );
-        let delta = &candidate_beta - &beta_joint;
         // Effective Hessian source for the remaining per-cycle matvecs
         // (Cauchy leg + trust-region predicted reduction). When the dense
         // route above materialized a matrix-free `Operator` to dense, route
@@ -2709,17 +2369,21 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         // old_objective − trialobjective` compares two points on one objective
         // `−ℓ + ½βᵀSβ − Φ` (gam#826/#872). `lastobjective` is the pure
         // quadratic-penalized objective; subtract the gated old-β Φ here.
-        let old_jeffreys = if !jeffreys_skippable_this_cycle {
-            joint_jeffreys_subspace
-                .as_ref()
-                .map(|z_joint| {
-                    custom_family_joint_jeffreys_value(family, &states, specs, &ranges, z_joint)
-                })
-                .transpose()?
-                .unwrap_or_default()
-        } else {
-            JointJeffreysValue::default()
+        let old_jeffreys = match (joint_jeffreys_subspace.as_ref(), jeffreys_value_at.take()) {
+            _ if jeffreys_skippable_this_cycle => JointJeffreysValue::default(),
+            (None, _) => JointJeffreysValue::default(),
+            (Some(_), Some((beta, value)))
+                if beta_cache_keys_match_bitwise(&beta, &head_beta_key) =>
+            {
+                value
+            }
+            (Some(z_joint), _) => {
+                custom_family_joint_jeffreys_value(family, &states, specs, &ranges, z_joint)?
+            }
         };
+        if !jeffreys_skippable_this_cycle {
+            jeffreys_value_at = Some((head_beta_key.clone(), old_jeffreys));
+        }
         let old_phi = old_jeffreys.phi;
         let old_objective = lastobjective - old_phi;
         // Row measure observed by the objective at β. `lastobjective` was
@@ -2731,32 +2395,12 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         let mut accepted_joint_workspace: Option<Arc<dyn ExactNewtonJointHessianWorkspace>> = None;
         let mut line_search_attempts = 0usize;
 
-        // Pure Newton must take a full step on the first cycle of an
-        // exact quadratic problem (i.e. converge in one cycle when the
-        // model is exact). The trust-region globalization above must not
-        // truncate the very first proposal merely because the hard-coded
-        // initial radius (1.0) is smaller than the natural Newton-step norm.
-        //
-        // There are two norms in play:
-        //   * the constrained-QP / dogleg paths truncate per block against
-        //     `joint_block_trust_radii`;
-        //   * the exact spectral trust-region path solves one global
-        //     Moré–Sorensen problem against `joint_trust_radius`.
-        //
-        // The old cycle-0 bump only raised the per-block radii and then set the
-        // global radius to `max(block_norms)`. For a multiblock exact quadratic
-        // with a diagonal metric that leaves a full Newton step like
-        // `[0.8, 0.8]` inside every per-block ball (`max = 0.8`) but outside
-        // the global spectral ball (`sqrt(0.8² + 0.8²) = 1.13`). Once the
-        // constrained branch started populating `joint_spectrum` for the
-        // Newton-decrement certificate, the line search correctly used the
-        // spectral path and incorrectly clipped that exact feasible Newton
-        // step to radius 1.0, preventing one-cycle KKT convergence. Bump the
-        // global radius to the full metric norm while still bumping each block
-        // radius to its own block norm; this keeps the first exact Newton step
-        // untruncated in both globalization modes and leaves the standard
-        // adaptive shrink/expand for subsequent cycles.
-        if cycle == 0 && joint_step_spectral_nullity == 0 {
+        // The first radius admits the whole Newton step when the model has one.
+        if cycle == 0
+            && joint_spectrum.is_none_or(|spectrum| {
+                spectrum.gamma.iter().all(|&curvature| curvature > spectrum.null_cutoff)
+            })
+        {
             let initial_global_norm =
                 joint_trust_region_metric_step_norm(&delta, &joint_trust_metric_diag);
             let initial_block_norms =
@@ -2780,27 +2424,6 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             }
         }
 
-        let penalty_beta = apply_joint_block_penalty(
-            &ranges,
-            &s_lambdas,
-            &beta_joint,
-            0.0,
-            joint_bundle,
-        );
-        // Stationarity RHS for the trust-region quadratic model. When the
-        // Jeffreys/Firth term is armed the inner objective is `−ℓ+½βᵀSβ+Φ`, so
-        // the model RHS is `∇L − Sβ + ∇Φ` — the SAME augmented RHS the Newton
-        // step solves and the H_Φ-augmented `hpen_delta` below pairs with. Using
-        // the bare `∇L − Sβ` here desyncs `predicted_reduction` from the
-        // augmented step + the Φ-augmented `actual_reduction`, which is what
-        // froze the coupled K-block line search (gam#729/#715). No-op when the
-        // term is condition-gated/unavailable (∇Φ=0).
-        let mut rhs = &grad_joint - &penalty_beta;
-        if let Some((grad_phi, _hphi)) = head_jeffreys_term.as_ref()
-            && grad_phi.len() == rhs.len()
-        {
-            rhs += grad_phi;
-        }
         let beta_inf = states
             .iter()
             .flat_map(|s| s.beta.iter().copied())
@@ -3269,52 +2892,9 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             line_search_attempts = trust_attempt + 1;
             accepted_joint_workspace = None;
             let mut trial_delta;
-            let mut block_step_norms = if let (Some(model), Some(constraints)) =
-                (face_model.as_ref(), joint_constraints.as_ref())
-            {
-                trial_delta = model.step(&beta_joint, constraints, joint_trust_radius)?;
-                joint_trust_region_block_metric_norms(
-                    &trial_delta,
-                    &ranges,
-                    &joint_trust_metric_diag,
-                )
-            } else if let Some(spectrum) = joint_spectrum.as_ref() {
-                // Exact Moré–Sorensen trust-region step at the current radius
-                // (gam#979). The step already lies in the `D`-metric ball, so
-                // no dogleg blend or box-truncation is applied: on a shrink the
-                // direction is RE-SOLVED (bending toward the gradient), the
-                // property the dogleg/truncation lacked. Re-solving reuses the
-                // cached factorization at O(p) cost.
-                //
-                // If the already-computed Newton/QP step lies inside the
-                // current global trust ball, take it directly instead of asking
-                // the trust-region solver to recover the boundary solution at
-                // `r == ‖δ_N‖`. The boundary multiplier is mathematically zero
-                // in that case, but finite precision can produce a tiny positive
-                // multiplier and perturb an exact quadratic one-step solve by
-                // O(1e-6), which is large relative to the inner KKT floor. The
-                // direct step is the exact unconstrained minimizer of the local
-                // model and is still trust-region feasible.
-                let search_norm = joint_trust_region_metric_step_norm(
-                    &search_delta,
-                    &joint_trust_metric_diag,
-                );
-                if !spectrum.has_resolvable_negative_curvature()
-                    && search_norm.is_finite()
-                    && joint_trust_radius.is_finite()
-                    // Inside the ball up to the norm's own rounding: a sum of
-                    // `p` squares of two roundings each.
-                    && search_norm
-                        <= joint_trust_radius
-                            * (1.0
-                                + gam_linalg::roundoff::accumulation_growth(
-                                    search_delta.len() + 2,
-                                ))
-                {
-                    trial_delta = search_delta.clone();
-                } else {
-                    trial_delta = spectrum.trust_region_step(joint_trust_radius).delta;
-                }
+            let mut block_step_norms = if let Some(model) = face_model.as_ref() {
+                trial_delta =
+                    model.step(&beta_joint, joint_constraints.as_ref(), joint_trust_radius)?;
                 joint_trust_region_block_metric_norms(
                     &trial_delta,
                     &ranges,
@@ -3575,7 +3155,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                 // comment on the preconditioned branch already promised it
                 // "preserves linear constraints when present" — this makes the
                 // implementation honor that contract.
-                let constrained_path_active = face_model.is_some();
+                let constrained_path_active = joint_constraints.is_some();
                 if !tried_preconditioned_descent && !constrained_path_active {
                     match joint_preconditioned_descent_delta(
                         effective_hessian_source,
@@ -4191,6 +3771,15 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                     accepted_active_face_changed = accepted_face != active_face_before_step;
                     cached_active_sets =
                         scatter_joint_active_set(&accepted_joint_active, &block_constraints);
+                }
+                if !jeffreys_skippable_this_cycle {
+                    jeffreys_value_at = Some((
+                        flatten_state_betas(&states, specs),
+                        JointJeffreysValue {
+                            phi: trial_jeffreys_phi,
+                            roundoff: trial_jeffreys_roundoff,
+                        },
+                    ));
                 }
                 last_joint_math = Some(joint_math);
                 last_accepted_hit_joint_trust_boundary = step_hit_trust_boundary;

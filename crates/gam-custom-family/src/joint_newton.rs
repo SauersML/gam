@@ -3395,15 +3395,6 @@ pub(crate) fn joint_hessian_numerical_eigenvalue_floor(
 /// divided-difference model's linear sawtooth into quadratic convergence.
 pub(crate) const JEFFREYS_COMPLETION_RESIDUAL_BAND: f64 = 300.0;
 
-/// Condition number above which a FULL-RANK (`nullity == 0`) penalized Hessian is
-/// treated as ill-conditioned enough that a family opting into
-/// [`CustomFamily::levenberg_on_ill_conditioning`] gets the self-vanishing
-/// constrained-QP Levenberg floor (gam#1040). Below it the active-set QP minimiser
-/// is well-determined and the EXACT undamped Newton/KKT solve keeps its quadratic
-/// convergence; the survival marginal-slope joint sits at cond ≈ 5.8e6, far above
-/// this gate, while a tiny well-conditioned constrained AFT sits well below it.
-pub(crate) const LEVENBERG_ILL_CONDITIONING_THRESHOLD: f64 = 1.0e4;
-
 #[derive(Clone, Debug)]
 pub(crate) struct JointSpectralNewtonStep {
     pub(crate) delta: Array1<f64>,

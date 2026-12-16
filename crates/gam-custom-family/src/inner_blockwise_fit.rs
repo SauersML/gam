@@ -287,44 +287,6 @@ fn assemble_true_joint_objective_hessian(
     Ok(likelihood_hessian)
 }
 
-fn symmetric_eigen_extremes(
-    matrix: &Array2<f64>,
-    context: &str,
-) -> Result<(f64, f64), CustomFamilyError> {
-    let (eigenvalues, _) = matrix.eigh(Side::Lower).map_err(|error| {
-        CustomFamilyError::trial_point(format!(
-            "{context}: symmetric eigendecomposition failed: {error}"
-        ))
-    })?;
-    Ok((
-        eigenvalues.iter().copied().fold(f64::INFINITY, f64::min),
-        eigenvalues
-            .iter()
-            .copied()
-            .fold(f64::NEG_INFINITY, f64::max),
-    ))
-}
-
-fn linearized_residual_contraction(
-    matrix: &Array2<f64>,
-    rhs: &Array1<f64>,
-    delta: &Array1<f64>,
-) -> f64 {
-    let denominator = rhs
-        .iter()
-        .copied()
-        .map(f64::abs)
-        .fold(0.0_f64, f64::max)
-        .max(f64::MIN_POSITIVE);
-    let residual = rhs - &matrix.dot(delta);
-    residual
-        .iter()
-        .copied()
-        .map(f64::abs)
-        .fold(0.0_f64, f64::max)
-        / denominator
-}
-
 /// Rebuild the exact penalized coefficient Hessian at the coefficient vector
 /// that an inner solve is about to return.
 ///
