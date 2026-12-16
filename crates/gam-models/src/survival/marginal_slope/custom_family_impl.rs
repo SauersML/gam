@@ -430,7 +430,7 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
                     self.clone(),
                     block_states.to_vec(),
                 );
-                Ok(Some(Arc::new(RowKernelHessianWorkspace::new(kern)?)
+                Ok(Some(Arc::new(RowKernelHessianWorkspace::new(kern, block_states)?)
                     as Arc<dyn ExactNewtonJointHessianWorkspace>))
             });
         }
@@ -471,7 +471,7 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
                 );
                 let rows = crate::row_kernel::row_set_from_options(options, self.n);
                 Ok(Some(
-                    Arc::new(RowKernelHessianWorkspace::with_rows(kern, rows)?)
+                    Arc::new(RowKernelHessianWorkspace::with_rows(kern, rows, block_states)?)
                         as Arc<dyn ExactNewtonJointHessianWorkspace>,
                 ))
             });
