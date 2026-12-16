@@ -11,5 +11,5 @@ pub mod basis_adequacy;
 pub mod formula_dsl;
 pub mod smooth_score_test;
 #[cfg(test)]
-mod uniformity;
+mod test_support;
 mod variance_component_lr;

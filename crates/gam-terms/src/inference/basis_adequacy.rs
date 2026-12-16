@@ -490,7 +490,7 @@ pub fn gather_design_rows(design: &DesignMatrix, rows: &[usize]) -> Option<Array
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::inference::uniformity::{assert_uniform, standard_normal};
+    use crate::inference::test_support::{assert_uniform, standard_normal};
     use ndarray::{array, concatenate};
     use rand::rngs::StdRng;
     use rand::{RngExt, SeedableRng};

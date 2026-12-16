@@ -636,7 +636,7 @@ fn select_vector(vector: &Array1<f64>, rows: &[usize]) -> Array1<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::inference::uniformity::{assert_uniform, standard_normal};
+    use crate::inference::test_support::{assert_uniform, standard_normal};
     use gam_linalg::faer_ndarray::FaerCholesky;
     use gam_linalg::matrix::DenseDesignMatrix;
     use rand::rngs::StdRng;
