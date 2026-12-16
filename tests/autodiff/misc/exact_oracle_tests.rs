@@ -27,12 +27,6 @@ use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 /// Build the standard Logit options the FD tests use. `firth` toggles the
 /// Firth bias-reduction path so we exercise the Jeffreys-prior addition to
 /// V_LAML.
-///
-/// Note that `firth_bias_reduction: Some(firth)` is set EXPLICITLY in both
-/// branches.  Passing `None` here would silently route through the
-/// `resolve_external_family` default — standard binomial logit supports
-/// Firth correction, so `logit_opts(false)` would otherwise still run the
-/// Firth path and the "non-Firth" test name would be a lie.
 fn logit_opts(firth: bool) -> ExternalOptimOptions {
     ExternalOptimOptions {
         family: LikelihoodSpec::new(
