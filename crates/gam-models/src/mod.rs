@@ -78,6 +78,7 @@ pub mod binomial_multi;
 pub mod block_layout;
 pub mod bms;
 pub mod gpu_kernels;
+pub mod coefficient_law;
 pub mod custom_family;
 pub(crate) mod exact_mode_branch;
 pub mod family_runtime;

@@ -1325,6 +1325,10 @@ pub struct ConstrainedPosteriorJointRule {
 }
 
 impl ConstrainedPosteriorJointRule {
+    /// The rule of a law with these constraint normals and `tangent_dimension`
+    /// independent standard-normal coordinates. With no constraint normal the law
+    /// is an ordinary Gaussian: every node has unit weight and only its tangent
+    /// coordinates.
     pub fn new(
         normal_center: &Array1<f64>,
         normal_covariance: &Array2<f64>,
@@ -1332,9 +1336,6 @@ impl ConstrainedPosteriorJointRule {
         tangent_dimension: usize,
     ) -> Result<Self, String> {
         let q = normal_center.len();
-        if q == 0 {
-            return Err("joint constrained cubature needs at least one constraint normal".to_string());
-        }
         if normal_covariance.dim() != (q, q) || upper_limits.len() != q {
             return Err(format!(
                 "joint constrained cubature geometry mismatch: centre={q}, covariance={:?}, \
@@ -1349,9 +1350,24 @@ impl ConstrainedPosteriorJointRule {
                  got {upper_limits:?}"
             ));
         }
-        Ok(Self {
-            rule: OrthantRule::new(normal_center, upper_limits, normal_covariance, tangent_dimension)?,
-        })
+        let rule = if q == 0 {
+            OrthantRule::from_face(
+                OrderedFace {
+                    order: Vec::new(),
+                    mean: Array1::zeros(0),
+                    upper: Vec::new(),
+                    factor: Array2::zeros((0, 0)),
+                },
+                None,
+                TiltStatus::Untilted {
+                    reason: "the law has no constraint normal".to_string(),
+                },
+                tangent_dimension,
+            )
+        } else {
+            OrthantRule::new(normal_center, upper_limits, normal_covariance, tangent_dimension)?
+        };
+        Ok(Self { rule })
     }
 
     /// Independently shifted replicate lattices the rule carries. A certificate

@@ -3347,7 +3347,8 @@ fn serialize_competing_risks_prediction_payload(
         survival_upper,
         cumulative_hazard_lower,
         cumulative_hazard_upper,
-        cif_band_refusal,
+        cif_lower,
+        cif_upper,
         overall_survival_lower,
         overall_survival_upper,
         eta_lower,
@@ -3367,9 +3368,8 @@ fn serialize_competing_risks_prediction_payload(
         let eta_se = result.eta_se.as_ref().ok_or_else(|| {
             "competing-risks interval requested but posterior eta SE is missing".to_string()
         })?;
-        // The hazard, survival, cumulative-hazard and overall-survival bands are
-        // the central intervals of their posterior laws, which the library forms
-        // (gam#3560); they are published as it returns them.
+        // The bands are the central intervals of the surfaces' posterior laws,
+        // which the library forms (gam#3560); they are published as it returns them.
         let bands = result.bands.as_ref().ok_or_else(|| {
             "competing-risks interval requested but the posterior bands are missing".to_string()
         })?;
@@ -3381,10 +3381,8 @@ fn serialize_competing_risks_prediction_payload(
         let cumulative_hazard_upper = bands.cumulative_hazard_upper.clone();
         let overall_survival_lower = bands.overall_survival_lower.clone();
         let overall_survival_upper = bands.overall_survival_upper.clone();
-        // The cumulative incidence has no derived central interval, so its band
-        // is refused with the library's typed reason rather than published as
-        // the clamped symmetric one (gam#3560). Its point estimate publishes.
-        let cif_band_refusal = bands.cif_refusal.reason();
+        let cif_lower = bands.cif_lower.clone();
+        let cif_upper = bands.cif_upper.clone();
         let (eta_lower, eta_upper) =
             competing_risks_vector_bounds(&result.linear_predictor, eta_se, z, "eta")?;
         (
@@ -3394,7 +3392,8 @@ fn serialize_competing_risks_prediction_payload(
             Some(survival_upper),
             Some(cumulative_hazard_lower),
             Some(cumulative_hazard_upper),
-            Some(cif_band_refusal),
+            Some(cif_lower),
+            Some(cif_upper),
             Some(overall_survival_lower),
             Some(overall_survival_upper),
             Some(eta_lower),
@@ -3413,7 +3412,7 @@ fn serialize_competing_risks_prediction_payload(
             );
         }
         (
-            None, None, None, None, None, None, None, None, None, None, None,
+            None, None, None, None, None, None, None, None, None, None, None, None,
         )
     };
     let mut columns = BTreeMap::<String, Vec<f64>>::new();
@@ -3430,11 +3429,20 @@ fn serialize_competing_risks_prediction_payload(
                 .map(|i| result.cif[endpoint_idx][[i, t_last]])
                 .collect(),
         );
-        if let (Some(eta_se), Some(eta_lower), Some(eta_upper), Some(cif_se)) = (
+        if let (
+            Some(eta_se),
+            Some(eta_lower),
+            Some(eta_upper),
+            Some(cif_se),
+            Some(cif_lower),
+            Some(cif_upper),
+        ) = (
             result.eta_se.as_ref(),
             eta_lower.as_ref(),
             eta_upper.as_ref(),
             result.cif_se.as_ref(),
+            cif_lower.as_ref(),
+            cif_upper.as_ref(),
         ) {
             columns.insert(
                 format!("eta_{suffix}_std_error"),
@@ -3448,12 +3456,16 @@ fn serialize_competing_risks_prediction_payload(
                 format!("eta_{suffix}_upper"),
                 eta_upper[endpoint_idx].to_vec(),
             );
-            columns.insert(
-                format!("failure_prob_{suffix}_std_error"),
-                (0..cif_se[endpoint_idx].nrows())
-                    .map(|i| cif_se[endpoint_idx][[i, t_last]])
-                    .collect(),
-            );
+            for (label, surface) in [
+                ("std_error", cif_se),
+                ("lower", cif_lower),
+                ("upper", cif_upper),
+            ] {
+                columns.insert(
+                    format!("failure_prob_{suffix}_{label}"),
+                    surface[endpoint_idx].column(t_last).to_vec(),
+                );
+            }
         }
     }
     let t_last = result.overall_survival.ncols().saturating_sub(1);
@@ -3536,7 +3548,8 @@ fn serialize_competing_risks_prediction_payload(
             .map(|value| matrices_to_nested(value)),
         "cif": matrices_to_nested(&result.cif),
         "cif_se": result.cif_se.as_ref().map(|value| matrices_to_nested(value)),
-        "cif_band_refusal": cif_band_refusal,
+        "cif_lower": cif_lower.as_ref().map(|value| matrices_to_nested(value)),
+        "cif_upper": cif_upper.as_ref().map(|value| matrices_to_nested(value)),
         "overall_survival": matrix_to_nested(&result.overall_survival),
         "overall_survival_se": result
             .overall_survival_se

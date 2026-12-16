@@ -445,13 +445,13 @@ pred = model.predict(
 
 pred.covariance_source       # "conditional"
 pred.cif_se                  # (K * n_rows, n_times)
-pred.cif_band_refusal        # why the CIF carries no band; see below
+pred.cif_lower, pred.cif_upper  # central 95% interval, same shape
 pred.overall_survival_se     # (n_rows, n_times)
 ```
 
-The cumulative incidence carries no band: `CIF_k(t) = ∫ h_k S du` depends on every cause's whole
-linear-predictor curve, so no central interval of its posterior law is derived, and
-`cif_band_refusal` gives that reason in place of `cif_lower`/`cif_upper`.
+Each band is the central interval of its surface's own posterior law, read off the coefficient
+posterior the point estimate integrates. `CIF_k(t) = ∫ h_k S du` depends on every cause's whole
+curve, so its band evaluates that integral at each posterior node.
 
 Covariance selection is exact. Omitting `covariance_mode` means required
 smoothing-corrected covariance; if the fit has only conditional covariance,

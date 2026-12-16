@@ -1,5 +1,16 @@
 ## Unreleased
 
+- **Competing-risks predictions integrate the posterior the fit reports** (gam#3575). A monotone
+  baseline with a coefficient on its bound has a truncated posterior. Single-event prediction
+  already integrated it; competing-risks prediction still shrank its nodes toward the bound, which
+  put every node on the mode and reported a standard error near zero. Transformation and Weibull
+  predictions of either kind now share one engine: `log H_k(t)` is linear in the coefficients, so
+  a normal posterior gives closed forms for the survival, the event density, the hazard and the
+  cumulative hazard, and a truncated one is integrated over feasible coefficient vectors to a
+  certified accuracy. The time basis is evaluated once per time grid instead of once per row, time
+  and node. The cumulative incidence is a Gauss-Legendre integral split at the baseline's knots,
+  and it completes to one with the overall survival exactly.
+
 - **A fit no longer depends on the units a covariate is recorded in through its log-determinant's
   error bound** (gam#3879). A smoothed positive-definite Hessian published only the eigensolver's
   normwise rounding bound, which grows when one coefficient is rescaled although the criterion does
@@ -215,22 +226,17 @@
   `response_interval_from_mean_sd` and the pyffi `competing_risks_matrix_bounds` and
   `competing_risks_surface_bounds` are deleted.
 
-  **The competing-risks cumulative-incidence band is refused, not published.**
-  `CIF_k(t) = ∫ h_k S du` depends on every cause's whole linear-predictor curve, so no central
-  interval of its law is derived, and the clamped symmetric band it used to publish is not one.
-  Under an interval request the payload carries `cif_band_refusal`, the typed reason
-  `BandRefusal::WholeCurveFunctional`, in place of `cif_lower`/`cif_upper`. The
-  `failure_prob_*_lower`/`_upper` columns are gone. The point CIF and its standard error still
-  publish. This is the one item of gam#3560 still open.
+  **The competing-risks cumulative incidence has a band.** `CIF_k(t) = ∫ h_k S du` depends on
+  every cause's whole curve, so its band is the certified pair of quantiles of that integral over
+  the coefficient posterior's own nodes: `CompetingRisksBands::cif_lower`/`cif_upper`, the Python
+  `cif_lower`/`cif_upper` and the `failure_prob_*_lower`/`_upper` columns. `BandRefusal` and
+  `cif_band_refusal` are gone, and the overall-survival band no longer stops at four causes.
 
-  `predict_survival`'s truncated-law rule gets the same mixture band. A Royston-Parmar cell's
-  `log H` is linear in the coefficients, so given a node's constraint-normal coordinates it is
-  exactly `N(w(c_u), ‖g‖²)`, with `g` read off the residual factor's columns. A location-scale
-  cell uses the row-law resolution above, over the flattened `(row, time)` input.
+  `predict_survival`'s truncated-law rule gets the same mixture band. A location-scale cell uses
+  the row-law resolution above, over the flattened `(row, time)` input.
 
   Also refused by name rather than approximated:
   - A location-scale band on a time-wiggle model under the truncated law.
-  - An overall-survival band over more than four causes.
   - A sigma-point cell whose nodes are split between a rail and the interior.
 
 - **Full-conformal predictions are reproducible: each test row's tie uniform is a fixed function

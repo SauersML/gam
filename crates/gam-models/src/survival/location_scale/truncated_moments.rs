@@ -150,23 +150,6 @@ impl TruncatedCoefficientDraws {
         &self.law.rule
     }
 
-    /// The raw coefficient vector at one node's constraint-normal coordinates
-    /// with the tangent at its centre: the mean of the node's exactly Gaussian
-    /// conditional law `N(·, Σ_res)` (gam#3560).
-    pub(crate) fn conditional_center(
-        &self,
-        normal_coordinates: &Array1<f64>,
-    ) -> Result<Array1<f64>, String> {
-        let tangent = vec![0.0; self.residual_factor.ncols()];
-        self.coefficients(normal_coordinates, &tangent)
-    }
-
-    /// `L_res`, raw × rank: column `j` is the coefficient displacement of one
-    /// unit of tangent coordinate `j`.
-    pub(crate) fn residual_factor(&self) -> &Array2<f64> {
-        &self.residual_factor
-    }
-
     /// Whether a raw coefficient vector lies in the fit's cone, on every
     /// constraint row (gam#3575).
     ///
@@ -233,22 +216,43 @@ pub(crate) fn build_truncated_coefficient_draws(
     fit: &UnifiedFitResult,
     covariance: &Array2<f64>,
 ) -> Result<Option<TruncatedCoefficientDraws>, String> {
-    let Some(pieces) = truncated_law_pieces(fit, covariance)? else {
+    truncated_law_pieces(fit, covariance)?
+        .map(|pieces| pieces.into_draws(fit))
+        .transpose()
+}
+
+/// [`TruncatedCoefficientDraws`] of one node of a fit's smoothing mixture
+/// ([`gam_solve::constrained_posterior::SmoothingMixture::node_laws`]): the node's
+/// ambient covariance and constrained posterior, both in the active frame, carried
+/// into the raw one. `None` when the node retains no constraint row, so that its
+/// ambient Gaussian is its law.
+pub(crate) fn build_node_coefficient_draws(
+    fit: &UnifiedFitResult,
+    ambient: &Array2<f64>,
+    node: &ConstrainedPosteriorGeometry,
+) -> Result<Option<TruncatedCoefficientDraws>, String> {
+    let Some(correction) = node.correction()? else {
         return Ok(None);
     };
-    let residual_factor = factorize_psd_covariance(
-        &pieces.residual_covariance,
-        "survival location-scale truncated residual covariance",
-    )?
-    .factor;
-    let law = pieces.into_law(residual_factor.ncols())?;
-    let (cone_rows, cone_bounds) = raw_cone(fit)?;
-    Ok(Some(TruncatedCoefficientDraws {
-        law,
-        residual_factor,
-        cone_rows,
-        cone_bounds,
-    }))
+    let geometry = fit
+        .geometry
+        .as_ref()
+        .ok_or_else(|| "truncated coefficient draws: the fit carries no geometry".to_string())?;
+    let transform = &geometry.coefficient_gauge.t_full;
+    let frame = ConeFrame::new(geometry, node, transform.nrows())?;
+    let lift = frame.lift(correction)?;
+    let raw_ambient = transform.dot(ambient).dot(&transform.t());
+    frame
+        .pieces(node, correction, lift, raw_ambient)?
+        .into_draws(fit)
+        .map(Some)
+}
+
+/// A covariance factor's columns, which [`factorize_psd_covariance`] returns in
+/// ascending variance, in descending variance. A lattice rule is most uniform in
+/// its first coordinates, so the directions that carry the most variance take them.
+pub(crate) fn leading_first(factor: Array2<f64>) -> Array2<f64> {
+    factor.slice(ndarray::s![.., ..;-1]).to_owned()
 }
 
 /// The fit's cone `Aβ_a ≥ b` on the active coefficients, carried into the raw
@@ -285,6 +289,22 @@ struct TruncatedLawPieces {
 }
 
 impl TruncatedLawPieces {
+    /// The law as a rule over whole coefficient vectors of `fit`'s cone.
+    fn into_draws(self, fit: &UnifiedFitResult) -> Result<TruncatedCoefficientDraws, String> {
+        let residual_factor = leading_first(
+            factorize_psd_covariance(&self.residual_covariance, "truncated residual covariance")?
+                .factor,
+        );
+        let law = self.into_law(residual_factor.ncols())?;
+        let (cone_rows, cone_bounds) = raw_cone(fit)?;
+        Ok(TruncatedCoefficientDraws {
+            law,
+            residual_factor,
+            cone_rows,
+            cone_bounds,
+        })
+    }
+
     fn into_law(self, tangent_dimension: usize) -> Result<TruncatedCoefficientLaw, String> {
         let rule = ConstrainedPosteriorJointRule::new(
             &self.normal_center,
@@ -1308,7 +1328,7 @@ pub(crate) fn truncated_survival_response_bands(
 /// within the law's certified relative accuracy of `sqrt(p(1 − p))`, the
 /// standard deviation of the level the end stands for. Past the rule's maximum
 /// node count the band is refused, naming the worst cell.
-pub(crate) fn certified_index_mixture_bands(
+fn certified_index_mixture_bands(
     rule: &ConstrainedPosteriorJointRule,
     cells: usize,
     level: f64,
