@@ -41,11 +41,11 @@
     the contents of a table, `FormulaError` for an argument, `SchemaMismatchError` for a table
     that does not fit the model. All are still `ValueError`.
   - **Responses on a manifold.** The names are `sphere`, `simplex`, `spd`, `grassmann(k=)`,
-    `stiefel(k=)`, `poincare` and `constant_curvature`; `spherical`, `clr` and `alr` are gone, and
+    `stiefel(k=)`, `poincare` and `constant_curvature(curvature=)`; `spherical`, `clr` and `alr` are gone, and
     so are `response_coordinates=` and `response_reference=`, which let the answer depend on an
     arbitrary choice of reference part. `fisher_rao_w=` takes matrices; a number per row is
     `weights=`. The summary has `penalties` and `sigma2` in place of `shared_fit`, and
-    `gamfit.response_geometry` keeps `clr` and the two means.
+    `gamfit.response_geometry` keeps `clr` and the two means, and has `estimate_curvature`.
   - `gamfit.kernels`, the Sinkhorn barycenter, is gone: nothing in gam uses one.
   - `fit_array` can fit a multinomial response.
   - `FormulaValidation` has plain fields. `SurvivalPrediction` has `columns` and
@@ -53,8 +53,8 @@
   - Fixed in fits with a response on a manifold: the residual variance and the degrees of freedom
     counted the columns of the response instead of the directions it can move in, so `sigma2` was
     too small by a third for directions in space; covariance matrices were compared entry by entry,
-    so a change of units changed the model; the estimate of a curvature ignored `weights`; and predictions of a `poincare` response stopped
-    at a distance of 12.2 from the base point without a word.
+    so a change of units changed the model; and predictions of a `poincare` response stopped at a
+    distance of 12.2 from the base point without a word.
   - Fixed on the way: `Matern(centers=...)` in a fit pinned `nu` and `length_scale` at defaults of
     the Python class; the settings of a smooth with a factor `by=` reached only its first level;
     `te(z, x)` got the settings of its margins in the order of the table; `smooths=` was
@@ -62,12 +62,16 @@
     its term and took 2π for a torus or a cylinder; and `Duchon.evaluate` had another coefficient
     order than its own penalty.
 
-- **The curvature of a response space is no longer estimated beside predictors.**
-  `response_geometry="constant_curvature"` read the curve that the responses follow as noise: in
-  60 simulated fits each, true curvatures of -2, 0 and 2.5 all gave a median estimate near -20,
-  no 95% interval held the truth, and flatness was always rejected. Such a fit now asks for the
-  curvature, as in `constant_curvature(curvature=-1)`; a given curvature was silently replaced by the
-  estimate before. With the formula `y ~ 1` it is still estimated.
+- **The curvature of a response space is estimated by a function, and rightly.**
+  `response_geometry="constant_curvature"` estimated it inside the fit and read the curve that
+  the responses follow as noise: in 60 simulated fits each, true curvatures of -2, 0 and 2.5 all
+  gave a median estimate near -20, no 95% interval held the truth, and flatness was always
+  rejected. With `y ~ 1` too, a positive curvature came out far too low for responses that spread
+  over much of the sphere: 1.06 for 2.5, held by 1 interval of 20. A fit now asks for the
+  curvature, as in `constant_curvature(curvature=-1)`; before, a given one was silently replaced
+  by the estimate. `gamfit.response_geometry.estimate_curvature` estimates it from responses that
+  scatter around one point. It has no upper bound on the curvature, finds the center together
+  with it, counts `weights`, and refuses responses that reach around the sphere.
 
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,

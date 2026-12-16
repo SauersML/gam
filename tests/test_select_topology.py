@@ -119,5 +119,8 @@ def test_a_stack_needs_labelled_rows_and_a_model() -> None:
     model = gamfit.fit(_ring(), "y ~ 1")
     with pytest.raises(ValueError, match="'y' not found in the held-out rows"):
         stack_topologies({"flat": model}, _ring()[["theta"]])
+    other = gamfit.fit(_ring().rename(columns={"y": "z"}), "z ~ 1")
+    with pytest.raises(ValueError, match="one response, and these have 'y', 'z'"):
+        stack_topologies({"flat": model, "other": other}, _ring())
     with pytest.raises(ValueError, match="at least one model"):
         stack_topologies({}, _ring())

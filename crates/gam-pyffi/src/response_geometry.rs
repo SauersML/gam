@@ -1,7 +1,7 @@
 //! Models of a response on a manifold, and the transforms of `gamfit.response_geometry`.
 
 use crate::*;
-use gam::geometry::{simplex, sphere};
+use gam::geometry::{response_curvature, simplex, sphere};
 use gam_predict::response_geometry::{
     ResponseGeometryError, ResponseGeometryModel, ResponseGeometryRequest, fit_response_geometry,
 };
@@ -11,6 +11,7 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyResponseGeometryModel>()?;
     module.add_function(wrap_pyfunction!(fit_response_geometry_table, module)?)?;
     module.add_function(wrap_pyfunction!(clr, module)?)?;
+    module.add_function(wrap_pyfunction!(estimate_curvature, module)?)?;
     module.add_function(wrap_pyfunction!(simplex_frechet_mean, module)?)?;
     module.add_function(wrap_pyfunction!(sphere_frechet_mean, module)?)
 }
@@ -164,4 +165,28 @@ fn sphere_frechet_mean(
     weights: Option<Numbers>,
 ) -> PyResult<Py<PyArray1<f64>>> {
     weighted_mean(py, values, weights, sphere::sphere_frechet_mean)
+}
+
+/// The fields of `gamfit.response_geometry.CurvatureEstimate`, in its order.
+#[pyfunction(signature = (values, weights = None, level = 0.95))]
+fn estimate_curvature(
+    py: Python<'_>,
+    values: Numbers,
+    weights: Option<Numbers>,
+    level: f64,
+) -> PyResult<(f64, (f64, f64), f64, f64, Py<PyArray1<f64>>, f64)> {
+    let values = values.matrix("values")?;
+    let weights = weights.map(|weights| weights.vector("weights")).transpose()?;
+    let estimate = detach_py_result(py, "estimate_curvature", move || {
+        let weights = weights.as_ref().map(|weights| weights.view());
+        response_curvature::estimate_curvature(values.view(), weights, level)
+    })?;
+    Ok((
+        estimate.curvature,
+        estimate.interval,
+        estimate.flatness_statistic,
+        estimate.flatness_p_value,
+        estimate.center.into_pyarray(py).unbind(),
+        estimate.spread,
+    ))
 }

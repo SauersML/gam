@@ -88,6 +88,7 @@ __all__ = [
     "difference_smooth_rows",
     "encoded_table_from_arrow",
     "encoded_table_from_columns",
+    "estimate_curvature",
     "evidence_ratio",
     "extend_model_with_group",
     "extract_row_ids",
@@ -442,6 +443,8 @@ def difference_smooth_rows(model: _FittedModel, view: str, group: str | None, pa
 def encoded_table_from_arrow(headers: Sequence[str], source: object) -> _EncodedTable: ...
 
 def encoded_table_from_columns(headers: Sequence[str], columns: Sequence[NDArray[np.float64] | tuple[NDArray[np.int64], Sequence[object]] | object]) -> _EncodedTable: ...
+
+def estimate_curvature(values: ArrayLike, weights: ArrayLike | None = ..., level: float = ...) -> tuple[float, tuple[float, float], float, float, NDArray[np.float64], float]: ...
 
 def evidence_ratio(model_a: _FittedModel, model_b: _FittedModel) -> float: ...
 

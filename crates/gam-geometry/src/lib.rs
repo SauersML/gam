@@ -3,6 +3,7 @@ mod latent_seed;
 pub mod manifold;
 pub mod manifolds;
 mod optimizer;
+pub mod response_curvature;
 pub mod response_geometry;
 
 // Re-export each manifold submodule at the crate root so the historical paths
@@ -25,10 +26,8 @@ pub use manifolds::{
     distance_kappa_jet,
 };
 pub use optimizer::{RiemannianObjective, RiemannianTrustRegion, TrustRegionTermination};
-pub use response_geometry::{
-    ResponseCurvatureFit, ResponseGeometry, ResponseGeometryError, ResponseManifold, TangentFrame,
-    fit_response_curvature, response_curvature_criterion,
-};
+pub use response_curvature::{CurvatureEstimate, estimate_curvature};
+pub use response_geometry::{ResponseGeometry, ResponseManifold, TangentFrame};
 
 use ndarray::{Array1, ArrayView1};
 

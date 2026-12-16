@@ -41,13 +41,6 @@ class ResponseGeometryModel:
         """The point whose tangent space the model is fitted in."""
         return np.asarray(self.summary()["base_point"])
 
-    @property
-    def curvature(self) -> dict[str, Any] | None:
-        """The estimated curvature with its interval, verdict and test of flatness, for
-        ``response_geometry="constant_curvature"``; otherwise ``None``."""
-        curvature: dict[str, Any] | None = self.summary()["curvature"]
-        return curvature
-
     def predict(
         self,
         data: Any,

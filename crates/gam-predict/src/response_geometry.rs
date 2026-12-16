@@ -5,14 +5,11 @@
 //! parameter per penalty for all of them
 //! ([`gam_models::response_geometry::fit_shared_tangent_reml`]). Predictions go back through
 //! the exponential map. The fit does not depend on the basis, so it does not depend on the
-//! axes of the response either. In a `constant_curvature` geometry the curvature is estimated
-//! first, from the responses, and the chart is built at the estimate.
+//! axes of the response either.
 
 use faer::Side;
 use gam_data::{ColumnKindTag, EncodedDataset, SchemaColumn};
-use gam_geometry::response_geometry::{
-    ResponseCurvatureFit, ResponseGeometry, ResponseManifold, fit_response_curvature,
-};
+use gam_geometry::response_geometry::ResponseGeometry;
 use gam_linalg::faer_ndarray::FaerEigh;
 use gam_model_api::saved_model::{SavedModelError, read_saved_model_bytes, saved_model_text};
 use gam_models::fit_orchestration::{FitConfig, WorkflowError, drop_zero_weight_rows};
@@ -32,9 +29,6 @@ const SAVED_RESPONSE_GEOMETRY_VERSION: u64 = 1;
 
 /// The column the scalar template model is fitted on.
 const TEMPLATE_RESPONSE_COLUMN: &str = "__gamfit_response_geometry_shared";
-
-/// Coverage of the profile-likelihood interval of an estimated curvature.
-const CURVATURE_INTERVAL_LEVEL: f64 = 0.95;
 
 /// Why a response-geometry fit, load or prediction returned no result.
 #[derive(Debug)]
@@ -70,57 +64,13 @@ impl From<String> for ResponseGeometryError {
 /// configuration.
 #[derive(Clone, Debug)]
 pub struct ResponseGeometryRequest {
-    /// A label [`ResponseGeometry::parse`] reads, or `constant_curvature` for one whose
-    /// curvature is estimated.
+    /// A label [`ResponseGeometry::parse`] reads.
     pub geometry: String,
     /// The columns of the response, in the order of its coordinates.
     pub response_columns: Vec<String>,
     /// The precision of the residuals, a quadratic form on tangents in the columns of the
     /// response: one `(D, D)` matrix, or one per row in `(N, D, D)`.
     pub fisher_rao_w: Option<ArrayD<f64>>,
-}
-
-/// The estimated curvature of a constant-curvature fit (#944, #1104).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct CurvatureEstimate {
-    pub kappa_hat: f64,
-    pub ci_level: f64,
-    pub ci_lo: f64,
-    pub ci_hi: f64,
-    pub ci_lo_at_bound: bool,
-    pub ci_hi_at_bound: bool,
-    pub verdict: String,
-    pub flatness_lr: f64,
-    pub flatness_pvalue: f64,
-    pub railed_at_resolution_limit: bool,
-    pub railed_at_hyperbolic_resolution_limit: bool,
-    pub kappa_r2: f64,
-    pub characteristic_radius: f64,
-}
-
-impl From<&ResponseCurvatureFit> for CurvatureEstimate {
-    fn from(fit: &ResponseCurvatureFit) -> Self {
-        Self {
-            kappa_hat: fit.kappa_hat,
-            ci_level: CURVATURE_INTERVAL_LEVEL,
-            ci_lo: fit.profile_ci.ci_lo,
-            ci_hi: fit.profile_ci.ci_hi,
-            ci_lo_at_bound: fit.profile_ci.lo_at_bound,
-            ci_hi_at_bound: fit.profile_ci.hi_at_bound,
-            verdict: match fit.profile_ci.verdict {
-                gam_geometry::CurvatureVerdict::Spherical => "spherical",
-                gam_geometry::CurvatureVerdict::Hyperbolic => "hyperbolic",
-                gam_geometry::CurvatureVerdict::Flat => "flat",
-            }
-            .to_string(),
-            flatness_lr: fit.flatness.lr_stat,
-            flatness_pvalue: fit.flatness.p_value,
-            railed_at_resolution_limit: fit.railed_at_resolution_limit,
-            railed_at_hyperbolic_resolution_limit: fit.railed_at_hyperbolic_resolution_limit,
-            kappa_r2: fit.kappa_r2,
-            characteristic_radius: fit.characteristic_radius,
-        }
-    }
 }
 
 /// One penalty of the joint fit, which every tangent coordinate shares.
@@ -137,12 +87,11 @@ pub struct SharedPenalty {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ResponseGeometryModel {
     pub formula: String,
-    /// The label of the geometry; the one of an estimated curvature carries the estimate.
+    /// The label of the geometry.
     pub response_geometry: String,
     pub response_columns: Vec<String>,
     /// Where the tangent chart sits.
     pub base_point: Array1<f64>,
-    pub curvature: Option<CurvatureEstimate>,
     pub reml_score: f64,
     /// The variance of the residuals in each direction of the tangent space, in squared
     /// geodesic distance.
@@ -304,32 +253,7 @@ pub fn fit_response_geometry(
     for (name, mut values) in request.response_columns.iter().zip(values.columns_mut()) {
         values.assign(&column(&dataset, name)?);
     }
-    let (geometry, curvature) = if request.geometry.trim().eq_ignore_ascii_case("constant_curvature") {
-        // The criterion scores the responses as noise around one point. A curve they follow
-        // counts as noise too, and moves the estimate far from the truth.
-        let parsed = parse_formula(formula).map_err(|error| error.to_string())?;
-        if !parsed.terms.is_empty() {
-            return Err(ResponseGeometryError::Invalid(
-                "the curvature of the response space cannot be estimated beside predictors; name \
-                 it, as in constant_curvature(curvature=-1), or estimate it with a formula \
-                 without terms (y ~ 1)"
-                    .to_string(),
-            ));
-        }
-        let fit = fit_response_curvature(
-            values.view(),
-            weights.as_ref().map(|w| w.view()),
-            CURVATURE_INTERVAL_LEVEL,
-        )
-        .map_err(|error| error.to_string())?;
-        let manifold = ResponseManifold::ConstantCurvature {
-            dim: columns,
-            kappa: fit.kappa_hat,
-        };
-        (ResponseGeometry::Curved(manifold), Some(CurvatureEstimate::from(&fit)))
-    } else {
-        (ResponseGeometry::parse(&request.geometry, columns)?, None)
-    };
+    let geometry = ResponseGeometry::parse(&request.geometry, columns)?;
     let base_point = geometry.base_point(values.view(), weights.as_ref().map(|w| w.view()))?;
     let frame = geometry.tangent_frame(base_point.view())?;
     if frame.dimension() == 0 {
@@ -396,7 +320,6 @@ pub fn fit_response_geometry(
         response_geometry: geometry.to_string(),
         response_columns: request.response_columns.clone(),
         base_point,
-        curvature,
         reml_score: fit.reml_score,
         sigma2: fit.sigma2,
         penalties: design
@@ -459,7 +382,6 @@ impl ResponseGeometryModel {
             "response_geometry": self.response_geometry,
             "response_columns": self.response_columns,
             "base_point": self.base_point.to_vec(),
-            "curvature": self.curvature,
             "reml_score": self.reml_score,
             "sigma2": self.sigma2,
             "penalties": self.penalties,
@@ -714,24 +636,18 @@ mod tests {
         );
     }
 
-    /// A curvature that is named is held, and the bare name has it estimated.
+    /// The curvature of a `constant_curvature` response has to be named, and it is held.
     #[test]
     fn a_named_curvature_is_held() {
         let columns = directions(60, 0.05).values;
         let dataset = table(&["x", "u", "v"], &columns.select(Axis(1), &[0, 2, 3]));
-        let fit = |formula: &str, geometry: &str| {
-            fit_response_geometry(&dataset, formula, &request(geometry, &["u", "v"]), "{}")
-                .expect("fit")
+        let fit = |geometry: &str| {
+            fit_response_geometry(&dataset, "u ~ s(x)", &request(geometry, &["u", "v"]), "{}")
         };
-        let held = fit("u ~ s(x)", "constant_curvature(curvature=0.25)");
-        assert!(held.curvature.is_none());
-        assert_eq!(held.response_geometry, "constant_curvature(curvature=0.25)");
-        let estimated = fit("u ~ 1", "constant_curvature");
-        let curvature = estimated.curvature.expect("an estimate").kappa_hat;
-        assert_eq!(
-            estimated.response_geometry,
-            format!("constant_curvature(curvature={curvature})")
-        );
+        let model = fit("constant_curvature(curvature=0.25)").expect("fit");
+        assert_eq!(model.response_geometry, "constant_curvature(curvature=0.25)");
+        let error = fit("constant_curvature").expect_err("a curvature is missing").to_string();
+        assert!(error.contains("estimate_curvature"), "{error}");
     }
 
     /// A request field the joint tangent fit cannot see is refused by its front-door name.

@@ -28,7 +28,7 @@ Everything else lives in a public submodule, imported on first access
 | `gamfit.topology` | topology selection and stacking |
 | `gamfit.manifolds` | Riemannian manifolds: exponential and logarithm maps, metrics, distances |
 | `gamfit.inference` | conformal, Bartlett, and shared-precision inference helpers |
-| `gamfit.response_geometry` | compositional / spherical response transforms |
+| `gamfit.response_geometry` | log-ratios, means and the curvature of responses on a manifold |
 | `gamfit.cuda` | CUDA runtime diagnostics |
 | `gamfit.diagnostics` | diagnostic tools |
 | `gamfit.sklearn` | scikit-learn integration (optional extra) |
@@ -604,6 +604,16 @@ the extra when matplotlib is missing.
       inherited_members: false
 
 ::: gamfit.response_geometry.clr
+    options:
+      show_root_heading: true
+      heading_level: 3
+
+::: gamfit.response_geometry.estimate_curvature
+    options:
+      show_root_heading: true
+      heading_level: 3
+
+::: gamfit.response_geometry.CurvatureEstimate
     options:
       show_root_heading: true
       heading_level: 3

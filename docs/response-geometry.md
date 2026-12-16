@@ -12,8 +12,7 @@ of the response. The left side of the formula is then only a label.
 | `"grassmann(k=2)"` | a subspace, as an orthonormal frame with `k` columns, row by row |
 | `"stiefel(k=2)"` | an orthonormal frame with `k` columns, row by row |
 | `"poincare"`, `"poincare(curvature=-0.5)"` | a point of the hyperbolic ball; the curvature is -1 unless given |
-| `"constant_curvature"` | a point of a space of constant curvature, which is estimated; for a formula without terms |
-| `"constant_curvature(curvature=0.5)"` | the same with a curvature that you know |
+| `"constant_curvature(curvature=0.5)"` | a point of a space of this curvature, in the stereographic chart around the mean of the responses |
 
 The fit takes each response to the tangent space at the base point, which is the intrinsic mean
 of the responses, writes it in an orthonormal basis there, and fits all coordinates together as
@@ -53,26 +52,39 @@ summary = model.summary()
 | `sigma2` | The variance of the residuals in each direction of the tangent space, in squared distance on the manifold. For compositions that is the Aitchison distance. |
 | `penalties` | For each penalty its `term`, its `lambda`, and `edf`, the effective degrees of freedom it leaves over all directions. |
 | `reml_score` | The minimized negative restricted log-likelihood of the tangent coordinates. |
-| `curvature` | The estimate below, for `"constant_curvature"`; otherwise `None`. |
 
 A row with a weight in `weights=` has its residual variance divided by it.
 
-## Estimated curvature
+## Estimating a curvature
 
-`response_geometry="constant_curvature"` treats the columns as coordinates in a stereographic
-chart around their mean, and estimates the curvature from how the responses spread there. The
-formula has to be `y ~ 1`: beside predictors part of the spread is theirs, so such a fit asks
-for the curvature by name. `model.summary()["curvature"]` carries
+`gamfit.response_geometry.estimate_curvature` estimates the curvature of the space from
+responses that scatter around one point:
 
-| Field | Meaning |
-| --- | --- |
-| `kappa_hat` | The estimate: positive for a sphere, zero for flat space, negative for hyperbolic space. Its unit is one over the squared unit of the columns. |
-| `ci_lo`, `ci_hi`, `ci_level` | The profile-likelihood interval and its coverage. |
-| `ci_lo_at_bound`, `ci_hi_at_bound` | The interval ran into the end of the chart on that side, so the data do not bound the curvature there. |
-| `verdict` | `"spherical"`, `"hyperbolic"`, or `"flat"` when the interval contains zero. |
-| `flatness_lr`, `flatness_pvalue` | The likelihood-ratio test of zero curvature, against χ² with one degree of freedom. |
-| `railed_at_resolution_limit`, `railed_at_hyperbolic_resolution_limit` | The estimate itself sits at the end of the chart: the responses fill the sphere, or the hyperbolic ball. It is then a bound and not an estimate. |
-| `characteristic_radius`, `kappa_r2` | The radius of the responses in flat space, and the curvature times its square: how curved the space is at the scale of the data, free of units. |
+```python
+from gamfit.response_geometry import estimate_curvature
+
+rng = np.random.default_rng(1)
+tangents = 0.3 * rng.standard_normal((400, 2))
+lengths = np.linalg.norm(tangents, axis=1, keepdims=True)
+points = np.tan(lengths) / lengths * tangents   # a sphere of curvature 1
+
+estimate = estimate_curvature(points)
+estimate.curvature                              # near 1
+estimate.interval                               # 95% profile-likelihood interval
+estimate.flatness_p_value                       # small: the space is not flat
+```
+
+The columns are coordinates in the stereographic chart around the center of the responses, and
+the distances from the center are taken as normal noise, the same in every direction. A
+predictor that moves the responses would count as noise too, so estimate the curvature from
+replicates, or from a group in which the predictors do not change, and give it to the fit:
+`response_geometry=f"constant_curvature(curvature={estimate.curvature})"`.
+
+The curvature is positive for a sphere, zero for flat space and negative for hyperbolic space.
+Its unit is one over the squared unit of the columns; `estimate.curvature * estimate.spread**2`
+says without a unit how curved the space is at the scale of the data. A few responses may not
+bound the curvature from below, and then the interval starts at `-inf`. Responses that reach
+around the sphere, past the point opposite their center, are refused.
 
 ## Fisher-Rao weights
 

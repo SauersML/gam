@@ -208,7 +208,13 @@ def stack_topologies(models: Mapping[str, Model], holdout: Any) -> TopologyStack
     """
     if not models:
         raise FormulaError("stack_topologies needs at least one model")
-    response = next(iter(models.values())).response_name
+    responses = {model.response_name for model in models.values()}
+    if len(responses) > 1:
+        raise FormulaError(
+            "stacked models must have one response, and these have "
+            + ", ".join(sorted(map(repr, responses)))
+        )
+    (response,) = responses
     columns, _ = table_columns(holdout)
     if response not in columns:
         raise DataError(f"response column {response!r} not found in the held-out rows")

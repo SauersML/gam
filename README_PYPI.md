@@ -63,8 +63,8 @@ The engine also provides, past fitting and point prediction (see
   partial-effect `plot`, schema `check`, and a self-contained HTML `report`.
 - **Manifold-valued responses** — responses on the sphere, simplex,
   SPD-matrix cone, Grassmann, Stiefel, or hyperbolic ball, fit in the
-  tangent space at the Fréchet mean; a constant-curvature family takes
-  the curvature you name or estimates it.
+  tangent space at the Fréchet mean, or in a space whose curvature you
+  name; `estimate_curvature` estimates one from replicates.
 - **Sparse manifold dictionaries** — decompose a matrix into K sparse
   atoms, each a low-dimensional curve or surface (line, circle, sphere,
   torus) with a per-row coordinate, with a differentiable `gamfit.torch`
@@ -417,8 +417,8 @@ Manifold-valued responses. `ResponseGeometryModel` fits GAMs for
 responses that live on a manifold, mapped to a tangent space at the
 Fréchet mean: the sphere, the simplex, the cone of SPD
 matrices, the Grassmann and Stiefel manifolds, and the hyperbolic
-(Poincaré) ball. A constant-curvature family takes the curvature you name, or
-estimates it from the responses when the formula has no terms:
+(Poincaré) ball. `constant_curvature(curvature=...)` takes the curvature you name, and
+`gamfit.response_geometry.estimate_curvature` estimates one from replicates:
 
 ```python
 import numpy as np
@@ -435,7 +435,7 @@ df = pd.DataFrame({"x": x, "sand": sand, "silt": silt, "clay": 1 - sand - silt})
 df[["nx", "ny", "nz"]] = normal
 
 gamfit.fit(df, "y ~ s(x)", response_geometry="poincare", response_columns=["sand", "silt", "clay"])
-gamfit.fit(df, "y ~ 1", response_geometry="constant_curvature", response_columns=["nx", "ny", "nz"])
+gamfit.fit(df, "y ~ s(x)", response_geometry="sphere", response_columns=["nx", "ny", "nz"])
 ```
 
 Model comparison. `compare_models` ranks fits on the Wood-Pya-Saefken AIC,
