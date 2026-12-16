@@ -1215,26 +1215,23 @@ fn representer_section_log_length_jets(
     // whether or not any direction was dropped: the graph chart reads their
     // OFF-diagonal kept/dropped block, and the column scales below read their
     // DIAGONAL, which moves at every range.
-    let evaluation = k_cc.dot(&section);
-    let evaluation_first = dk_cc.dot(&section) + k_cc.dot(&null_first);
-    let evaluation_second =
-        d2k_cc.dot(&section) + dk_cc.dot(&null_first) * 2.0 + k_cc.dot(&null_second);
+    //
+    // They are products of the images `E·v`, `E′·v`, `E″·v`, so an entry's
+    // rounding is relative to the two directions it pairs. Rotating a formed
+    // `E′ᵀE` instead leaves `ε‖E′‖‖E‖` on every entry, and next to the retention
+    // bar the spectral gap that divides it is far smaller than that (#4586).
+    let basis = &chart.right;
+    let image = k_cc.dot(&section).dot(basis);
+    let image_first = (dk_cc.dot(&section) + k_cc.dot(&null_first)).dot(basis);
+    let image_second =
+        (d2k_cc.dot(&section) + dk_cc.dot(&null_first) * 2.0 + k_cc.dot(&null_second)).dot(basis);
     let symmetric_product = |left: &Array2<f64>, right: &Array2<f64>| -> Array2<f64> {
         let half = left.t().dot(right);
         &half + &half.t()
     };
-    let basis = &chart.right;
-    let gram_first = basis
-        .t()
-        .dot(&symmetric_product(&evaluation_first, &evaluation))
-        .dot(basis);
-    let gram_second = basis
-        .t()
-        .dot(
-            &(symmetric_product(&evaluation_second, &evaluation)
-                + evaluation_first.t().dot(&evaluation_first) * 2.0),
-        )
-        .dot(basis);
+    let gram_first = symmetric_product(&image_first, &image);
+    let gram_second =
+        symmetric_product(&image_second, &image) + image_first.t().dot(&image_first) * 2.0;
     let (rotation_first, rotation_second) = if dropped.is_empty() {
         (
             Array2::<f64>::zeros((width, kept.len())),
