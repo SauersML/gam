@@ -353,7 +353,8 @@ impl ExactNewtonJointHessianWorkspace for BinomialLocationScaleHessianWorkspace 
         d_beta_flat: &Array1<f64>,
     ) -> Result<Option<Arc<dyn gam_problem::HyperOperator>>, String> {
         let (key, eta) = self.checked_direction_eta(d_beta_flat)?;
-        self.coefficient_operator(&self.first_coefficients(&key, &eta)?)
+        let coefficients = self.first_coefficients(&key, &eta)?;
+        self.coefficient_operator(&coefficients)
     }
 
     fn second_directional_derivative(
@@ -373,6 +374,7 @@ impl ExactNewtonJointHessianWorkspace for BinomialLocationScaleHessianWorkspace 
     ) -> Result<Option<Arc<dyn gam_problem::HyperOperator>>, String> {
         let (_, eta_u) = self.checked_direction_eta(d_beta_u)?;
         let (_, eta_v) = self.checked_direction_eta(d_beta_v)?;
-        self.coefficient_operator(&self.second_coefficients(&eta_u, &eta_v)?)
+        let coefficients = self.second_coefficients(&eta_u, &eta_v)?;
+        self.coefficient_operator(&coefficients)
     }
 }

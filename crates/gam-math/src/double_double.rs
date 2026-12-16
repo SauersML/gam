@@ -268,14 +268,6 @@ mod bounded {
             }
         }
 
-        /// The double nearest `high + low`, which renormalization made `high`, and its bound. `m = 1`.
-        pub(crate) fn to_f64(self) -> (f64, f64) {
-            (
-                self.value.high,
-                inflated(self.rounding + self.value.low.abs(), 1),
-            )
-        }
-
         /// `ab` through [`two_product`], within `η/2`.
         pub(crate) fn product(a: f64, b: f64) -> Self {
             Self {
