@@ -13,7 +13,6 @@ pub struct PirlsWorkspace {
     pub scaled_matrix: Array2<f64>,    // (<= p + ebrows) x p
     pub final_aug_matrix: Array2<f64>, // (<= p + erows) x p
     // Stage 5 RHS buffers
-    pub rhs_full: Array1<f64>, // length <= p + erows
     // Gradient helper
     pub weighted_residual: Array1<f64>,
     // Step-halving direction (XΔβ)
@@ -80,7 +79,6 @@ impl PirlsWorkspace {
             eta_buf: Array1::zeros(n),
             scaled_matrix: Array2::zeros((0, 0).f()),
             final_aug_matrix: Array2::zeros((0, 0).f()),
-            rhs_full: Array1::zeros(0),
             weighted_residual: Array1::zeros(n),
             delta_eta: Array1::zeros(n),
             vec_buf_p: Array1::zeros(p),

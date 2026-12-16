@@ -132,6 +132,24 @@ impl SparseXtWxCache {
         self.x_col_ptr.as_slice() == sym.col_ptr() && self.xrow_idx.as_slice() == sym.row_idx()
     }
 
+    /// `XᵀWX·v`, from the upper triangle: the dense backend fills no other entries.
+    pub(crate) fn apply(&self, v: &Array1<f64>) -> Array1<f64> {
+        let row_idx = self.xtwx_symbolic.row_idx();
+        let mut product = Array1::zeros(self.ncols);
+        for col in 0..self.ncols {
+            for idx in self.xtwx_symbolic.col_range(col) {
+                let (row, value) = (row_idx[idx], self.xtwxvalues[idx]);
+                if row <= col {
+                    product[row] += value * v[col];
+                }
+                if row < col {
+                    product[col] += value * v[row];
+                }
+            }
+        }
+        product
+    }
+
     pub(crate) fn compute_numeric(
         &mut self,
         x: &SparseColMat<usize, f64>,
@@ -150,8 +168,8 @@ impl SparseXtWxCache {
                 state.compute(self.x_t_csc.as_ref(), weights, self.nrows, self.ncols);
                 // Scatter the upper triangle of `xtwx_dense` into the
                 // symbolic XᵀX pattern. The pattern stores both halves of
-                // the symmetric product, but `assemble_upper` (the sole
-                // consumer) reads only entries with row ≤ col, so writing
+                // the symmetric product, but `assemble_upper` and `apply`
+                // read only entries with row ≤ col, so writing
                 // the lower half would be wasted work. The unwritten
                 // lower-triangle entries of `xtwxvalues` start at zero
                 // (from `vec![0.0; …]` at construction) and remain zero
