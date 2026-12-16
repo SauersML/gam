@@ -51,8 +51,10 @@ use gam_terms::smooth::build_term_collection_design;
 use gam_terms::term_builder::resolve_role_col;
 
 mod bands;
+mod royston_parmar;
 mod truncated_law;
 use bands::*;
+use royston_parmar::*;
 use truncated_law::*;
 pub use bands::{BandRefusal, CompetingRisksBands};
 
@@ -1315,7 +1317,7 @@ fn survival_posterior_moments(
 /// - The truncated-law rule's posterior is a mixture over its nodes of laws
 ///   each node leaves exactly Gaussian in the coefficients, so the band is the
 ///   certified central interval of that mixture: a Royston-Parmar cell's
-///   `log H` is linear in the coefficients (`replayed_truncated_surface_band`),
+///   `log H` is linear in the coefficients (`RoystonParmarSurface::truncated_moments`),
 ///   and a location-scale cell's index is resolved in one coordinate per node
 ///   (`location_scale_truncated_surface_band`).
 ///
@@ -1796,15 +1798,19 @@ fn survival_sigma_point_posterior_moments(
 ) -> Result<(SurvivalPredictResult, SurvivalPosteriorMoments), SurvivalPredictError> {
     let (posterior_mean, active_covariance, cone_coords) =
         survival_prediction_posterior_factor(req.model, covariance_mode)?;
-    // A location-scale model's surfaces are affine replays of its designs, so
-    // the rule's nodes are evaluated on the designs assembled once for the
-    // pass instead of re-running the whole prediction per node (2·rank + 1
-    // passes, each rebuilding every time basis, before). The band index is
-    // read off the per-node surfaces below, so a banded request keeps that
-    // path.
-    if band_level.is_none()
-        && require_saved_survival_likelihood_mode(req.model)? == SurvivalLikelihoodMode::LocationScale
-    {
+    // Location-scale and Royston-Parmar surfaces replay their designs, so the
+    // rule's nodes are evaluated on the designs assembled once for the pass
+    // instead of re-running the whole prediction per node. A banded
+    // location-scale request goes on to the refusal below: this rule has no
+    // index law for it.
+    let replays_designs = match require_saved_survival_likelihood_mode(req.model)? {
+        SurvivalLikelihoodMode::Transformation | SurvivalLikelihoodMode::Weibull => true,
+        SurvivalLikelihoodMode::LocationScale => band_level.is_none(),
+        SurvivalLikelihoodMode::MarginalSlope
+        | SurvivalLikelihoodMode::Latent
+        | SurvivalLikelihoodMode::LatentBinary => false,
+    };
+    if replays_designs {
         let mut nodes: Vec<(Array1<f64>, f64)> = Vec::new();
         for_each_survival_posterior_node(&posterior_mean, &active_covariance, &cone_coords, |node, weight| {
             nodes.push((node.clone(), weight));
@@ -1817,7 +1823,7 @@ fn survival_sigma_point_posterior_moments(
                 ..req
             },
             covariance_mode,
-            Some(SurvivalSurfacePosterior::SigmaNodes(&nodes)),
+            Some(SurvivalSurfacePosterior::SigmaNodes(&nodes, band_level)),
         )?;
         let moments = moments.ok_or_else(|| {
             "internal error: the sigma-node survival pass returned no posterior moments".to_string()
@@ -3044,21 +3050,52 @@ pub fn predict_survival_coefficient_law(
 enum SurvivalSurfacePosterior<'a> {
     /// [`SurvivalPosteriorIntegration::ExactAnchor`], marginal-slope only.
     ExactAnchor(&'a ExactAnchorPosterior),
-    /// [`SurvivalPosteriorIntegration::TruncatedLaw`], location-scale only.
-    /// The level of the central survival band the pass also reports, if any
-    /// (gam#3560).
+    /// [`SurvivalPosteriorIntegration::TruncatedLaw`], for a location-scale or
+    /// Royston-Parmar model. The level of the central survival band the pass
+    /// also reports, if any (gam#3560).
     TruncatedLaw(&'a TruncatedCoefficientDraws, Option<f64>),
-    /// [`SurvivalPosteriorIntegration::SigmaPoint`] on a location-scale model:
-    /// the rule's coefficient nodes with their weights, each replayed through
-    /// the plug-in surfaces on the designs assembled once for the pass.
-    SigmaNodes(&'a [(Array1<f64>, f64)]),
+    /// [`SurvivalPosteriorIntegration::SigmaPoint`] on a location-scale or
+    /// Royston-Parmar model: the rule's coefficient nodes with their weights,
+    /// each replayed through the plug-in surfaces on the designs assembled once
+    /// for the pass, and the level of the central survival band, which a
+    /// location-scale model does not have on this rule.
+    SigmaNodes(&'a [(Array1<f64>, f64)], Option<f64>),
+}
+
+/// Refuse a prediction time grid that is empty or holds a time that is not a
+/// finite non-negative number.
+fn require_survival_time_grid(grid: Option<&[f64]>) -> Result<(), SurvivalPredictError> {
+    let Some(grid) = grid else {
+        return Ok(());
+    };
+    if grid.is_empty() {
+        return Err(SurvivalPredictError::InvalidInput {
+            reason: "survival time_grid must contain at least one time".to_string(),
+        });
+    }
+    match grid.iter().position(|&t| !t.is_finite() || t < 0.0) {
+        Some(idx) => Err(SurvivalPredictError::InvalidInput {
+            reason: format!("survival time_grid requires finite non-negative times (index {idx})"),
+        }),
+        None => Ok(()),
+    }
+}
+
+fn exact_anchor_refusal(got: &str) -> SurvivalPredictError {
+    SurvivalPredictError::UnsupportedConfiguration {
+        reason: format!(
+            "the exact anchored survival posterior integration is defined for the single-score \
+             marginal-slope likelihood only; got {got}"
+        ),
+    }
 }
 
 /// The plug-in pass of [`predict_survival`]. With `posterior` it also
 /// integrates every cell over the coefficient posterior — a marginal-slope cell
-/// with the anchor re-solved at each node, a location-scale cell at every node
-/// of the truncated law — from the same assembled designs the plug-in kernel
-/// evaluates, and returns those moments beside the plug-in surfaces.
+/// with the anchor re-solved at each node, a location-scale or Royston-Parmar
+/// cell at every node of the truncated law — from the same assembled designs
+/// the plug-in kernel evaluates, and returns those moments beside the plug-in
+/// surfaces.
 fn predict_survival_surfaces(
     req: SurvivalPredictRequest<'_>,
     covariance_mode: SurvivalPredictionCovarianceMode,
@@ -3070,7 +3107,9 @@ fn predict_survival_surfaces(
         Some(SurvivalSurfacePosterior::TruncatedLaw(draws, band_level)) => {
             (None, Some((draws, band_level)), None)
         }
-        Some(SurvivalSurfacePosterior::SigmaNodes(nodes)) => (None, None, Some(nodes)),
+        Some(SurvivalSurfacePosterior::SigmaNodes(nodes, band_level)) => {
+            (None, None, Some((nodes, band_level)))
+        }
     };
     let SurvivalPredictRequest {
         model,
@@ -3181,22 +3220,9 @@ fn predict_survival_surfaces(
             with_uncertainty,
             covariance_mode,
             truncated_posterior,
-            sigma_nodes,
+            sigma_nodes.map(|(nodes, _)| nodes),
         )
         .map_err(SurvivalPredictError::from);
-    }
-    if sigma_nodes.is_some() {
-        return Err(SurvivalPredictError::UnsupportedConfiguration {
-            reason: "sigma-point coefficient nodes replay on a location-scale model's assembled \
-                     designs only; every other likelihood integrates them through its own pass"
-                .to_string(),
-        });
-    }
-    if truncated_posterior.is_some() {
-        return Err(SurvivalPredictError::UnsupportedConfiguration {
-            reason: "the truncated-law survival posterior covers location-scale models only"
-                .to_string(),
-        });
     }
     if with_uncertainty {
         return Err(SurvivalPredictError::from(format!(
@@ -3204,6 +3230,52 @@ fn predict_survival_surfaces(
              location-scale likelihood mode; got {}",
             survival_likelihood_modename(saved_likelihood_mode)
         )));
+    }
+    require_survival_time_grid(time_grid)?;
+    if matches!(
+        saved_likelihood_mode,
+        SurvivalLikelihoodMode::Transformation | SurvivalLikelihoodMode::Weibull
+    ) {
+        if exact_posterior.is_some() {
+            return Err(exact_anchor_refusal(survival_likelihood_modename(
+                saved_likelihood_mode,
+            )));
+        }
+        let fit = fit_result_from_saved_model_for_prediction(model)?;
+        let timewiggle = model.saved_baseline_time_wiggle()?;
+        let surface = RoystonParmarSurface::new(
+            time_grid,
+            &age_exit,
+            cov_design.design.clone(),
+            effective_primary_offset,
+            |times| {
+                RoystonParmarTimeRows::build(
+                    model,
+                    saved_likelihood_mode,
+                    times,
+                    timewiggle.as_ref(),
+                )
+            },
+        )?;
+        let times = time_grid.map_or_else(|| age_exit.to_vec(), <[f64]>::to_vec);
+        let result = surface.plugin(&fit.beta, times, saved_likelihood_mode)?;
+        let moments = match (truncated_posterior, sigma_nodes) {
+            (Some((draws, band_level)), _) => {
+                Some(surface.truncated_moments(draws, &fit, band_level)?)
+            }
+            (None, Some((nodes, band_level))) => {
+                Some(surface.sigma_moments(nodes, &fit, band_level)?)
+            }
+            (None, None) => None,
+        };
+        return Ok((result, moments));
+    }
+    if sigma_nodes.is_some() || truncated_posterior.is_some() {
+        return Err(SurvivalPredictError::UnsupportedConfiguration {
+            reason: "a survival marginal-slope posterior is integrated on its exact anchored rule \
+                     or by whole re-prediction, not on replayed coefficient nodes"
+                .to_string(),
+        });
     }
 
     // Ambient time basis: built once with (age_entry, age_exit) so that
@@ -3216,50 +3288,9 @@ fn predict_survival_surfaces(
         time_build.knots.as_ref(),
         time_build.keep_cols.as_ref(),
     )?;
-    // Single-cause Weibull without a learned baseline timewiggle carries its
-    // ENTIRE log-cumulative-hazard baseline in the fitted `[1, log t]` linear
-    // time-basis coefficients, not in a parametric offset. The fit centers that
-    // basis at the survival time anchor (`center_survival_time_designs_at_anchor`
-    // in the workflow), which zeroes the constant column so `beta[0]` is
-    // unidentified and the fitted baseline is exactly
-    // `beta[1] * (log t - log anchor)`. The model still SAVES a `Weibull`
-    // baseline target (recovered scale/shape) for CIF/reporting, but that
-    // metadata must NOT re-enter prediction as a parametric offset: doing so
-    // double-counts the baseline (offset + beta) and, combined with predicting
-    // against the UN-centered basis, collapses the survival surface to the
-    // degenerate `S(t) == 1` (issue #897). Mirror the fit here: center the basis
-    // at the anchor and carry a zero baseline offset, so predict reproduces the
-    // fitted `beta[1] * (log t - log anchor)`. Weibull-WITH-timewiggle is a
-    // different regime (the parametric offset is the baseline and beta carries
-    // only the wiggle deviation), so it is excluded.
-    let weibull_baseline_in_beta = saved_likelihood_mode == SurvivalLikelihoodMode::Weibull
-        && !model.has_baseline_time_wiggle();
-    // The FIT centers the time design at the anchor UNCONDITIONALLY — every
-    // front end routes through `center_survival_time_designs_at_anchor`
-    // immediately after building the basis, for every likelihood mode
-    // (`fit_orchestration::materialize::survival`, `gam-cli`'s survival path) —
-    // so the saved `beta_time` are the coefficients of the CENTERED design.
-    // Predict has to ask the same question, and it asks it of the same object:
-    // the anchor the fit used is saved on the model.
-    //
-    // This used to be gated on an enumerated mode list (`LocationScale |
-    // MarginalSlope`, plus bare Weibull), and the list silently omitted
-    // `Transformation` — the Royston-Parmar default. Evaluating centered
-    // coefficients against an uncentered basis shifts every reported
-    // `log Λ(t)` by the CONSTANT `X(anchor)ᵀγ`, which is why the defect is
-    // invisible on ordinary right-censored data: the anchor there is the
-    // earliest entry, i.e. the time origin, where `I_k(left) = 0` exactly and
-    // the shift is zero. It appears the moment the anchor moves — on any
-    // genuinely left-truncated dataset, which takes the robust interior anchor
-    // by rule (#751/#1790/#2631), and on any explicit `survival_time_anchor`.
-    //
-    // Measured on a 1200-row `Surv(entry, exit, event) ~ s(x)` fit with hazard
-    // `0.4·exp(0.9x)` (gam#2705): the same data fitted at anchor `1e-7` and at
-    // anchor `1.19` reaches the SAME maximised log-likelihood to seven digits
-    // (`-1.364394e3`, so the fit is invariant exactly as the anchor rule
-    // documents), while the predicted `η` differs by `+2.859821842` at every
-    // one of six (time, covariate) pairs — a constant, to eight digits, and a
-    // factor `e^2.86 = 17.5` on the reported cumulative hazard.
+    // The fit centres every time design at the saved anchor, so the saved
+    // coefficients are read against the design centred at the same anchor
+    // (gam#2705).
     let mut time_anchor: Option<f64> = None;
     let mut time_anchor_row_cached: Option<Array1<f64>> = None;
     if time_build.x_exit_time.ncols() > 0 {
@@ -3275,44 +3306,15 @@ fn predict_survival_surfaces(
         time_anchor = Some(anchor);
         time_anchor_row_cached = Some(time_anchor_row);
     }
-    if saved_likelihood_mode != SurvivalLikelihoodMode::Weibull && !model.has_baseline_time_wiggle()
-    {
+    if !model.has_baseline_time_wiggle() {
         require_structural_survival_time_basis(&time_build.basisname, "saved survival sampling")?;
     }
-    let mut baseline_cfg = saved_survival_runtime_baseline_config(model)?;
-    if weibull_baseline_in_beta {
-        baseline_cfg = SurvivalBaselineConfig {
-            target: SurvivalBaselineTarget::Linear,
-            scale: None,
-            shape: None,
-            rate: None,
-            makeham: None,
-        };
-    }
+    let baseline_cfg = saved_survival_runtime_baseline_config(model)?;
 
     // Resolve the time-grid: either the explicit grid (same for every
     // row) or per-row exit times (one column per row).
     let per_row_eval = time_grid.is_none();
-    let eval_times: Vec<f64> = match time_grid {
-        Some(grid) => {
-            if grid.is_empty() {
-                return Err(SurvivalPredictError::InvalidInput {
-                    reason: "survival time_grid must contain at least one time".to_string(),
-                });
-            }
-            for (idx, &t) in grid.iter().enumerate() {
-                if !t.is_finite() || t < 0.0 {
-                    return Err(SurvivalPredictError::InvalidInput {
-                        reason: format!(
-                            "survival time_grid requires finite non-negative times (index {idx})",
-                        ),
-                    });
-                }
-            }
-            grid.to_vec()
-        }
-        None => Vec::new(),
-    };
+    let eval_times: Vec<f64> = time_grid.unwrap_or_default().to_vec();
 
     let t_cols = if per_row_eval { 1 } else { eval_times.len() };
     let mut hazard = Array2::<f64>::zeros((n, t_cols));
@@ -3327,10 +3329,7 @@ fn predict_survival_surfaces(
     // disagreed with the CLI's `gam predict` on every flex model.
     // gam#2929: a model anchored on the joint latent law of K ≥ 2 scores replays
     // that law's anchor per row; the single-score predictor below refuses it.
-    let joint_marginal_slope_ctx = if saved_likelihood_mode
-        == SurvivalLikelihoodMode::MarginalSlope
-        && model.survival_marginal_slope_joint_latent_law.is_some()
-    {
+    let joint_marginal_slope_ctx = if model.survival_marginal_slope_joint_latent_law.is_some() {
         Some(build_joint_marginal_slope_predict_context(
             model,
             data,
@@ -3342,9 +3341,7 @@ fn predict_survival_surfaces(
     } else {
         None
     };
-    let marginal_slope_ctx = if saved_likelihood_mode == SurvivalLikelihoodMode::MarginalSlope
-        && joint_marginal_slope_ctx.is_none()
-    {
+    let marginal_slope_ctx = if joint_marginal_slope_ctx.is_none() {
         // Baseline offsets at the predict-data's age_entry / age_exit. Used to
         // build the predictor's `pred_input` (which we discard) — the actual
         // per-(row, t) offset is rebuilt inside `marginal_slope_cell`.
@@ -3405,34 +3402,14 @@ fn predict_survival_surfaces(
     if let (Some(posterior), Some(ctx)) = (exact_posterior, marginal_slope_ctx.as_ref()) {
         posterior.require_rigid_coordinates(ctx)?;
     } else if exact_posterior.is_some() {
-        let got = if joint_marginal_slope_ctx.is_some() {
-            "a marginal-slope model anchored on the joint law of several scores".to_string()
-        } else {
-            survival_likelihood_modename(saved_likelihood_mode).to_string()
-        };
-        return Err(SurvivalPredictError::UnsupportedConfiguration {
-            reason: format!(
-                "the exact anchored survival posterior integration is defined for the \
-                 single-score marginal-slope likelihood only; got {got}"
-            ),
-        });
+        return Err(exact_anchor_refusal(
+            "a marginal-slope model anchored on the joint law of several scores",
+        ));
     }
 
     let row_results: Result<Vec<SurvivalPredictionRow>, SurvivalPredictError> = (0..n)
         .into_par_iter()
         .map(|i| {
-            let cov_row = if matches!(
-                saved_likelihood_mode,
-                SurvivalLikelihoodMode::Transformation | SurvivalLikelihoodMode::Weibull
-            ) {
-                Some(design_row_owned(
-                    &cov_design.design,
-                    i,
-                    "survival predict covariate row",
-                )?)
-            } else {
-                None
-            };
             let quadctx = gam_solve::quadrature::QuadratureContext::new();
             type CellOutput = (
                 (f64, f64, f64),
@@ -3459,77 +3436,48 @@ fn predict_survival_surfaces(
                         saved_likelihood_mode,
                         None,
                     )?;
-                if saved_likelihood_mode == SurvivalLikelihoodMode::MarginalSlope {
-                    add_survival_time_derivative_guard_offset(
-                        &single_entry,
-                        &single_exit,
-                        time_anchor.ok_or_else(|| {
-                            "saved survival marginal-slope model missing survival_time_anchor"
-                                .to_string()
-                        })?,
-                        survival_derivative_guard_for_likelihood(saved_likelihood_mode),
-                        &mut r_eta_entry,
-                        &mut r_eta_exit,
-                        &mut r_deriv_exit,
-                    )?;
-                }
+                add_survival_time_derivative_guard_offset(
+                    &single_entry,
+                    &single_exit,
+                    time_anchor.ok_or_else(|| {
+                        "saved survival marginal-slope model missing survival_time_anchor"
+                            .to_string()
+                    })?,
+                    survival_derivative_guard_for_likelihood(saved_likelihood_mode),
+                    &mut r_eta_entry,
+                    &mut r_eta_exit,
+                    &mut r_deriv_exit,
+                )?;
 
-                match saved_likelihood_mode {
-                    SurvivalLikelihoodMode::MarginalSlope => {
-                        if let Some(joint) = joint_marginal_slope_ctx.as_ref() {
-                            return evaluate_joint_marginal_slope_row(
-                                i,
-                                joint,
-                                &row_time,
-                                &r_eta_exit,
-                                &r_deriv_exit,
-                                effective_primary_offset[i],
-                            )
-                            .map(|plugin| (plugin, None));
-                        }
-                        let ctx = marginal_slope_ctx.as_ref().ok_or_else(|| {
-                            "internal error: marginal-slope context missing for marginal-slope mode"
-                                .to_string()
-                        })?;
-                        let cell = marginal_slope_cell(
-                            i,
-                            ctx,
-                            &row_time,
-                            &r_eta_exit,
-                            &r_deriv_exit,
-                            effective_primary_offset[i],
-                            t_query,
-                        )?;
-                        let plugin = evaluate_marginal_slope_cell(ctx, &cell)?;
-                        let posterior = exact_posterior
-                            .map(|posterior| posterior.cell_moments(&quadctx, ctx, &cell))
-                            .transpose()?;
-                        Ok((plugin, posterior))
-                    }
-                    SurvivalLikelihoodMode::Transformation | SurvivalLikelihoodMode::Weibull => {
-                        let cov_row = cov_row.as_ref().ok_or_else(|| {
-                            "internal error: covariate row missing for Royston-Parmar prediction"
-                                .to_string()
-                        })?;
-                        evaluate_rp_row(
-                            model,
-                            &row_time,
-                            cov_row,
-                            r_eta_exit[0],
-                            r_deriv_exit[0],
-                            effective_primary_offset[i],
-                        )
-                        .map(|plugin| (plugin, None))
-                    }
-                    SurvivalLikelihoodMode::Latent
-                    | SurvivalLikelihoodMode::LatentBinary
-                    | SurvivalLikelihoodMode::LocationScale => {
-                        Err(SurvivalPredictError::NumericalFailure {
-                            reason: "unreachable: unsupported likelihood_mode filtered earlier"
-                                .to_string(),
-                        })
-                    }
+                if let Some(joint) = joint_marginal_slope_ctx.as_ref() {
+                    return evaluate_joint_marginal_slope_row(
+                        i,
+                        joint,
+                        &row_time,
+                        &r_eta_exit,
+                        &r_deriv_exit,
+                        effective_primary_offset[i],
+                    )
+                    .map(|plugin| (plugin, None));
                 }
+                let ctx = marginal_slope_ctx.as_ref().ok_or_else(|| {
+                    "internal error: marginal-slope context missing for marginal-slope mode"
+                        .to_string()
+                })?;
+                let cell = marginal_slope_cell(
+                    i,
+                    ctx,
+                    &row_time,
+                    &r_eta_exit,
+                    &r_deriv_exit,
+                    effective_primary_offset[i],
+                    t_query,
+                )?;
+                let plugin = evaluate_marginal_slope_cell(ctx, &cell)?;
+                let posterior = exact_posterior
+                    .map(|posterior| posterior.cell_moments(&quadctx, ctx, &cell))
+                    .transpose()?;
+                Ok((plugin, posterior))
             };
 
             let mut row = SurvivalPredictionRow {
@@ -3846,26 +3794,8 @@ fn predict_competing_risks_coefficient_law(
     let baseline_cfg = saved_survival_runtime_baseline_config(model)?;
 
     let per_row_eval = time_grid.is_none();
-    let eval_times: Vec<f64> = match time_grid {
-        Some(grid) => {
-            if grid.is_empty() {
-                return Err(SurvivalPredictError::InvalidInput {
-                    reason: "survival time_grid must contain at least one time".to_string(),
-                });
-            }
-            for (idx, &t) in grid.iter().enumerate() {
-                if !t.is_finite() || t < 0.0 {
-                    return Err(SurvivalPredictError::InvalidInput {
-                        reason: format!(
-                            "survival time_grid requires finite non-negative times (index {idx})",
-                        ),
-                    });
-                }
-            }
-            grid.to_vec()
-        }
-        None => Vec::new(),
-    };
+    require_survival_time_grid(time_grid)?;
+    let eval_times: Vec<f64> = time_grid.unwrap_or_default().to_vec();
     let t_cols = if per_row_eval { 1 } else { eval_times.len() };
 
     // Refined internal grid for the Aalen-Johansen CIF assembly (gam#1385).
@@ -5061,28 +4991,6 @@ pub(crate) fn probit_survival_hazard_components(
         });
     }
     Ok((cumulative_hazard, hazard))
-}
-
-fn evaluate_rp_row(
-    model: &SavedModel,
-    row_time: &SurvivalTimeBuildOutput,
-    cov_row: &Array1<f64>,
-    eta_time_offset_row: f64,
-    derivative_time_offset_row: f64,
-    primary_offset_row: f64,
-) -> Result<(f64, f64, f64), SurvivalPredictError> {
-    let fit_saved = fit_result_from_saved_model_for_prediction(model)?;
-    let saved_runtime = model.saved_prediction_runtime()?;
-    evaluate_rp_row_with_beta(
-        &fit_saved.beta,
-        saved_runtime.baseline_time_wiggle.as_ref(),
-        row_time,
-        cov_row,
-        eta_time_offset_row,
-        derivative_time_offset_row,
-        primary_offset_row,
-    )
-    .map(|(eta, cumulative_hazard, hazard, _)| (eta, cumulative_hazard, hazard))
 }
 
 /// `(eta, H, h, band_H)` of one Royston-Parmar row; see [`evaluate_rp_row_with_beta`].

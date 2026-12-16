@@ -41,14 +41,6 @@ pub(super) fn survival_truncated_law_posterior_moments(
             ),
         }
     })?;
-    if require_saved_survival_likelihood_mode(req.model)? != SurvivalLikelihoodMode::LocationScale {
-        return survival_replayed_truncated_law_posterior_moments(
-            req,
-            covariance_mode,
-            &draws,
-            band_level,
-        );
-    }
     let (result, moments) = predict_survival_surfaces(
         SurvivalPredictRequest {
             with_uncertainty: false,
@@ -61,108 +53,6 @@ pub(super) fn survival_truncated_law_posterior_moments(
     let moments = moments.ok_or_else(|| {
         "internal error: the truncated-law survival pass returned no posterior moments".to_string()
     })?;
-    refuse_decreasing_survival(&result)?;
-    Ok((result, moments))
-}
-
-/// [`SurvivalPosteriorIntegration::TruncatedLaw`] for a fit whose plug-in
-/// survival law is replayed whole at each coefficient vector rather than from
-/// a location-scale batch — the Royston-Parmar fit, whose monotone I-spline
-/// baseline is the cone `β_j ≥ 0` (gam#3575).
-///
-/// Every node of the law's joint rule is a feasible coefficient vector, so its
-/// baseline is monotone and [`predict_survival_coefficient_law`] evaluates it
-/// as it evaluates the fit's own coefficients. The cells are the plug-in
-/// surfaces flattened row-major, `k = row·n_times + time`, followed by one
-/// linear-predictor cell per row, and are certified exactly as the
-/// location-scale surfaces are ([`truncated_survival_surface_moments`]).
-fn survival_replayed_truncated_law_posterior_moments(
-    req: SurvivalPredictRequest<'_>,
-    covariance_mode: SurvivalPredictionCovarianceMode,
-    draws: &TruncatedCoefficientDraws,
-    band_level: Option<f64>,
-) -> Result<(SurvivalPredictResult, SurvivalPosteriorMoments), SurvivalPredictError> {
-    fn plugin_request<'a: 'b, 'b>(
-        req: &SurvivalPredictRequest<'a>,
-        model: &'b SavedModel,
-    ) -> SurvivalPredictRequest<'b> {
-        SurvivalPredictRequest {
-            model,
-            data: req.data,
-            col_map: req.col_map,
-            training_headers: req.training_headers,
-            primary_offset: req.primary_offset,
-            noise_offset: req.noise_offset,
-            time_grid: req.time_grid,
-            with_uncertainty: false,
-            estimand: SurvivalPredictEstimand::Plugin,
-        }
-    }
-    let fit = fit_result_from_saved_model_for_prediction(req.model)?;
-    let result = predict_survival(plugin_request(&req, req.model), covariance_mode)?;
-    let (n_rows, n_times) = result.survival.dim();
-    let surface_width = n_rows * n_times;
-    let times = result.times.clone();
-    let likelihood_mode = result.likelihood_mode;
-    let node_cells = |node_fit: &UnifiedFitResult| -> Result<SurvivalNodeCells, String> {
-        let draw_model = saved_model_with_survival_coefficients(req.model, &node_fit.beta)?;
-        let draw =
-            predict_survival_coefficient_law(plugin_request(&req, &draw_model), covariance_mode)?;
-        if draw.survival.dim() != (n_rows, n_times)
-            || draw.hazard.dim() != (n_rows, n_times)
-            || draw.cumulative_hazard.dim() != (n_rows, n_times)
-            || draw.linear_predictor.len() != n_rows
-            || draw.times != times
-            || draw.likelihood_mode != likelihood_mode
-        {
-            return Err(
-                "truncated posterior survival node changed the prediction schema".to_string(),
-            );
-        }
-        let mut eta = Array1::<f64>::zeros(surface_width + n_rows);
-        let mut log_survival = Array1::<f64>::zeros(surface_width + n_rows);
-        let mut hazard = Array1::<f64>::zeros(surface_width + n_rows);
-        for row in 0..n_rows {
-            let linear_predictor = draw.linear_predictor[row];
-            eta[surface_width + row] = linear_predictor;
-            for time in 0..n_times {
-                let k = row * n_times + time;
-                eta[k] = linear_predictor;
-                log_survival[k] = -draw.cumulative_hazard[[row, time]];
-                hazard[k] = draw.hazard[[row, time]];
-            }
-        }
-        Ok(SurvivalNodeCells {
-            eta,
-            log_survival,
-            hazard,
-        })
-    };
-    let surface_cells: Vec<(usize, usize, usize)> = (0..n_rows)
-        .flat_map(|row| (0..n_times).map(move |time| (row, time, row * n_times + time)))
-        .collect();
-    let eta_cells: Vec<usize> = (0..n_rows).map(|row| surface_width + row).collect();
-    let mut moments = truncated_survival_surface_moments(
-        draws,
-        &fit,
-        &node_cells,
-        &surface_cells,
-        &eta_cells,
-        n_times,
-    )?;
-    if let Some(level) = band_level {
-        moments.survival_band = Some(replayed_truncated_surface_band(
-            &req,
-            covariance_mode,
-            draws,
-            &fit,
-            &result,
-            level,
-        )?);
-    }
-    // The plug-in survival is published beside the posterior mean
-    // (`survival_plugin`), so its curve is held to the same domain as when it
-    // is published alone.
     refuse_decreasing_survival(&result)?;
     Ok((result, moments))
 }

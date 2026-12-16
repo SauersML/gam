@@ -12,7 +12,7 @@
 //!   ([`BandRefusal`]).
 //! - A cone-truncated posterior is a mixture over its joint rule's nodes, and its band is that
 //!   mixture's certified central interval ([`location_scale_truncated_surface_band`],
-//!   [`replayed_truncated_surface_band`]).
+//!   [`RoystonParmarSurface::truncated_moments`]).
 
 use super::*;
 
@@ -490,125 +490,6 @@ pub(super) fn location_scale_truncated_surface_band(
     let mut band = Array2::from_elem((n_rows, t_cols), (1.0, 1.0));
     for &(row, time, k) in surface_cells {
         band[[row, time]] = (lower[k], upper[k]);
-    }
-    Ok(band)
-}
-
-/// The central survival band of every published cell of a Royston-Parmar fit
-/// under its cone-truncated law (gam#3560).
-///
-/// Every cell's index `w = log H` is linear in the coefficients, and given a
-/// node's constraint-normal coordinates the coefficients are exactly
-/// `N(c_u, Σ_res)` with `c_u` the node's conditional centre and `Σ_res = L Lᵀ`
-/// the same residual covariance at every node. So `w | u ~ N(w(c_u), ‖gᵀ‖²)`
-/// with `g_j = w(β + L e_j) − w(β)`, which linearity makes the same at every
-/// `β`, and the cell's law is the normal mixture
-/// [`crate::survival::location_scale::certified_index_mixture_bands`] inverts.
-/// The survival `exp(−exp(w))` is decreasing in `w`, so the band is the image of
-/// the index interval in reverse order. Rows are taken a chunk at a time so a
-/// node's replay covers only the rows whose nodes are held; a cell at the time
-/// origin is `S = 1` exactly, and its band is that point.
-pub(super) fn replayed_truncated_surface_band(
-    req: &SurvivalPredictRequest<'_>,
-    covariance_mode: SurvivalPredictionCovarianceMode,
-    draws: &TruncatedCoefficientDraws,
-    fit: &UnifiedFitResult,
-    plugin: &SurvivalPredictResult,
-    level: f64,
-) -> Result<Array2<(f64, f64)>, SurvivalPredictError> {
-    if plugin.likelihood_mode != SurvivalLikelihoodMode::Transformation {
-        return Err(SurvivalPredictError::UnsupportedConfiguration {
-            reason: format!(
-                "the truncated-law survival band reads log H as linear in the coefficients, \
-                 which holds for the transformation likelihood; got {}",
-                survival_likelihood_modename(plugin.likelihood_mode)
-            ),
-        });
-    }
-    let (n_rows, n_times) = plugin.survival.dim();
-    let chunk_rows = crate::survival::location_scale::SURVIVAL_ROW_PARALLEL_CHUNK;
-    let mut band = Array2::from_elem((n_rows, n_times), (1.0, 1.0));
-    for start in (0..n_rows).step_by(chunk_rows) {
-        let end = (start + chunk_rows).min(n_rows);
-        let primary_offset = req.primary_offset.slice(s![start..end]).to_owned();
-        let noise_offset = req.noise_offset.slice(s![start..end]).to_owned();
-        let chunk_request = |model: &SavedModel| -> Result<SurvivalPredictResult, String> {
-            predict_survival_coefficient_law(
-                SurvivalPredictRequest {
-                    model,
-                    data: req.data.slice(s![start..end, ..]),
-                    col_map: req.col_map,
-                    training_headers: req.training_headers,
-                    primary_offset: &primary_offset,
-                    noise_offset: &noise_offset,
-                    time_grid: req.time_grid,
-                    with_uncertainty: false,
-                    estimand: SurvivalPredictEstimand::Plugin,
-                },
-                covariance_mode,
-            )
-            .map_err(String::from)
-        };
-        // The cells after the origin, and their log cumulative hazards at `β`.
-        let cells: Vec<(usize, usize)> = (start..end)
-            .flat_map(|row| (0..n_times).map(move |time| (row, time)))
-            .filter(|&(row, time)| plugin.cumulative_hazard[[row, time]] > 0.0)
-            .collect();
-        let log_cumulative_hazards = |beta: &Array1<f64>| -> Result<Vec<f64>, String> {
-            let model = saved_model_with_survival_coefficients(req.model, beta)?;
-            let draw = chunk_request(&model)?;
-            cells
-                .iter()
-                .map(|&(row, time)| {
-                    let cumulative_hazard = draw.cumulative_hazard[[row - start, time]];
-                    if cumulative_hazard.is_finite() && cumulative_hazard > 0.0 {
-                        Ok(cumulative_hazard.ln())
-                    } else {
-                        Err(format!(
-                            "truncated-law survival band: row {row}, time column {time} has \
-                             cumulative hazard {cumulative_hazard} at a node of the joint rule"
-                        ))
-                    }
-                })
-                .collect()
-        };
-        let reference = log_cumulative_hazards(&fit.beta)?;
-        let factor = draws.residual_factor();
-        let mut spread = vec![0.0_f64; cells.len()];
-        for column in 0..factor.ncols() {
-            let shifted = log_cumulative_hazards(&(&fit.beta + &factor.column(column)))?;
-            for (slot, (moved, base)) in spread.iter_mut().zip(shifted.iter().zip(&reference)) {
-                let step = moved - base;
-                *slot += step * step;
-            }
-        }
-        let spread: Vec<f64> = spread.into_iter().map(f64::sqrt).collect();
-        let node_index = |normal_coordinates: &Array1<f64>,
-                          tangent: &[f64]|
-         -> Result<Vec<(f64, f64)>, String> {
-            // The tangent is integrated exactly in `spread`; the node's own
-            // tangent coordinates only repeat its conditional centre.
-            let tangent_width = tangent.len();
-            if tangent_width != factor.ncols() {
-                return Err(format!(
-                    "truncated-law survival band: node has {tangent_width} tangent coordinates, \
-                     the law has {}",
-                    factor.ncols()
-                ));
-            }
-            let centre = draws.conditional_center(normal_coordinates)?;
-            let means = log_cumulative_hazards(&centre)?;
-            Ok(means.into_iter().zip(spread.iter().copied()).collect())
-        };
-        let intervals = crate::survival::location_scale::certified_index_mixture_bands(
-            draws.rule(),
-            cells.len(),
-            level,
-            &node_index,
-        )?;
-        for (&(row, time), &(index_low, index_high)) in cells.iter().zip(&intervals) {
-            band[[row, time]] = ((-index_high.exp()).exp(), (-index_low.exp()).exp());
-        }
     }
     Ok(band)
 }
