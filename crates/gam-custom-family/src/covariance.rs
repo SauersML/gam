@@ -3772,12 +3772,15 @@ mod smoothing_corrected_tests {
         assert!((slack.correction[[0, 0]] - 0.125).abs() <= 1e-15);
         assert!((slack.covariance[[0, 0]] - 0.625).abs() <= 1e-15);
 
-        // At the wall the law is a half-normal, of variance `(1 − 2/π)·(Σ + C)`.
+        // At the wall the law is a half-normal, of variance `(1 − 2/π)·(Σ + C)`, here a
+        // difference of two sums of some hundred terms.
         let (reported, active) = corrected(0.0);
         let half_normal = 1.0 - 2.0 / std::f64::consts::PI;
-        assert!((reported[[0, 0]] - half_normal * 0.5).abs() <= 1e-15);
+        let gap = reported[[0, 0]] - half_normal * 0.5;
+        assert!(gap.abs() <= 1e-13, "{gap:e}");
         assert!((active.correction[[0, 0]] - 0.125).abs() <= 1e-15);
-        assert!((active.covariance[[0, 0]] - half_normal * 0.625).abs() <= 1e-15);
+        let gap = active.covariance[[0, 0]] - half_normal * 0.625;
+        assert!(gap.abs() <= 1e-13, "{gap:e}");
 
         // One unit past the wall the slope is `2·(−1 − 0)`, so `C` moves the centre by `−1/4`.
         let (_, past) = corrected(-1.0);
