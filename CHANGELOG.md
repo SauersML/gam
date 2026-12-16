@@ -50,6 +50,12 @@
   computed at the fit's order and checked against the next one at the loading where the decision
   turns. Each entry of `rank_path` carries one outcome, and `growth_unresolved` says which integral
   the step could not resolve.
+- **The gradient of the smoothing criterion no longer counts a penalized direction once too often.**
+  With several penalties on the same coefficients, one form of the gradient used the assembled sum
+  of the penalties. Beside a large smoothing parameter that sum loses weak directions, and each one
+  lost put 1/2 on the gradient. The check meant to catch this allowed for more the worse the sum
+  was. In `te(x, z)` on 3,000 rows the gradient read 0.500 where the criterion was flat, and the
+  search kept stepping there. (That fit is still slow for another reason.)
 - **`GAMRegressor` and `GAMClassifier` take every argument of `gamfit.fit`, in `options`.** It replaces
   `config`, which refused `link`, `noise_formula`, `firth` and every other setting that has a keyword
   in `gamfit.fit`, and the estimators had no such keyword. Write `options={"link": "probit"}`.
