@@ -2453,22 +2453,14 @@ fn criterion_bounds(
 ) -> Option<CriterionBounds> {
     let error = certificate.criterion_error;
     let band = error.map(|error| error.value_band).or(certificate.value_band)?;
-    let slopes = |norm: &f64| (strengths as f64).sqrt() * norm;
     let decrease_left = match (error, &certificate.stationarity) {
         (Some(error), _) => error.decrease_left,
-        (None, OuterStationarityCertificate::AnalyticGradient { grad_norm, .. }) => {
-            slopes(grad_norm)
-        }
-        (
-            None,
-            OuterStationarityCertificate::AsymptoteRail {
-                interior_projected_grad_norm, rails, ..
-            },
-        ) => {
-            slopes(interior_projected_grad_norm)
-                + rails.iter().map(|rail| rail.value_gap).sum::<f64>()
-        }
+        // Its residual is not the criterion's slope.
         (None, OuterStationarityCertificate::FixedPoint { .. }) => f64::INFINITY,
+        (None, slopes) => {
+            (strengths as f64).sqrt() * slopes.raw_norm()
+                + slopes.rails().iter().map(|rail| rail.value_gap).sum::<f64>()
+        }
     };
     let bounds = CriterionBounds { floor: value - band - decrease_left, ceiling: value + band };
     bounds.ceiling.is_finite().then_some(bounds)
