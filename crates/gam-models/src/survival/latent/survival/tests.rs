@@ -1265,7 +1265,7 @@
              max_abs_diff={max_abs_diff:.3e} against scale={scale:.3e}"
         );
 
-        let workspace = LatentBinaryHessianWorkspace::new(family.clone(), states.clone());
+        let workspace = LatentHessianWorkspace::new(family.clone(), states.clone());
         let served = workspace
             .directional_derivative_all_axes()
             .expect("binary workspace all-axes dH evaluation")
@@ -1719,7 +1719,7 @@
              max_abs_diff={max_abs_diff:.3e} against scale={scale:.3e}"
         );
 
-        let workspace = LatentSurvivalHessianWorkspace::new(family.clone(), states.clone());
+        let workspace = LatentHessianWorkspace::new(family.clone(), states.clone());
         let served = workspace
             .directional_derivative_all_axes()
             .expect("workspace all-axes joint dH evaluation")

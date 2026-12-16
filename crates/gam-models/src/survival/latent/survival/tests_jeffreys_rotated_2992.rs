@@ -253,8 +253,8 @@ fn latent_survival_rotated_second_information_rows_are_each_directions_dense_axe
                     latent_survival_row_primary_fourth_contracted(&family.quadctx, row, point, &primary, seed, estimate_sigma)
                 };
                 let dense = family
-                    .joint_hessian_axes_from_primary_lifts(&states, "contracted fourth", |lift| {
-                        fourth_lift(lift.row_idx, lift.row, lift.point, lift.primary).map_err(String::from)
+                    .joint_hessian_axes_from_primary_lifts(&states, "contracted fourth", |row_idx, kernel, seed| {
+                        fourth_lift(row_idx, &kernel.row, kernel.point, seed).map_err(String::from)
                     })
                     .expect("dense second information axes");
                 let reference = gam_problem::custom_family::jeffreys_rotated_axis_rows(&dense, basis.view())
