@@ -106,22 +106,6 @@ impl GaussianLocationScaleFamily {
         Ok(rows)
     }
 
-    pub(crate) fn parameternames() -> &'static [&'static str] {
-        &["mu", "log_sigma"]
-    }
-
-    pub(crate) fn parameter_links() -> &'static [ParameterLink] {
-        &[ParameterLink::Identity, ParameterLink::Log]
-    }
-
-    pub fn metadata() -> FamilyMetadata {
-        FamilyMetadata {
-            name: "gaussian_location_scale",
-            parameternames: Self::parameternames(),
-            parameter_links: Self::parameter_links(),
-        }
-    }
-
     pub(crate) fn exact_joint_supported(&self) -> bool {
         self.mu_design.is_some() && self.log_sigma_design.is_some()
     }

@@ -239,7 +239,7 @@ pub(crate) fn reml_laml_evaluate(
             // rescale) cancels the inflation, so the ProfiledGaussian cost
             // VALUE — not just its argmin — is exactly invariant, matching mgcv
             // (the profiled σ̂² absorbs the c factor).
-            // `dp_raw = deviance + penalty = −2ℓ + βᵀSβ`. The atom carries the
+            // The penalized deviance is `deviance + penalty = −2ℓ + βᵀSβ`. The atom carries the
             // ½-scaled penalty energy, so the deviance-scale (un-halved) penalty
             // is `2 · penalty_quad_value`.
             //
@@ -253,7 +253,6 @@ pub(crate) fn reml_laml_evaluate(
                 solution.nullspace_dim,
                 solution.dp_floor_scale,
             )?;
-            let dp_raw = profiled.raw_deviance;
             let (dp_c, dp_cgrad, dp_cgrad2) = (
                 profiled.deviance,
                 profiled.deviance_gradient,
@@ -281,8 +280,6 @@ pub(crate) fn reml_laml_evaluate(
                     crate::estimate::outer_eval_capture::PenaltyEnergyAudit {
                         stable: solution.penalty_quadratic,
                         block_sum,
-                        dp_raw,
-                        dp_floored: dp_c,
                         dp_cgrad,
                         phi,
                     },
@@ -354,21 +351,16 @@ pub(crate) fn reml_laml_evaluate(
             // `DispersionHandling::Fixed` scales the LIKELIHOOD, not this term).
             // Recording 1.0/1.0 keeps one reconstruction formula true on both
             // arms rather than making the audit's meaning branch-dependent.
-            // `dp_raw`/`dp_floored` carry the deviance-scale penalized deviance
-            // for context; no criterion term on this arm reads them.
             if crate::estimate::outer_eval_capture::rho_outer_audit_enabled() {
                 let block_sum: f64 = lambdas
                     .iter()
                     .zip(solution.penalty_coords.iter())
                     .map(|(&lambda, coord)| lambda * coord.shifted_quadratic(&solution.beta, 1.0))
                     .sum();
-                let dp_raw = -2.0 * solution.log_likelihood + 2.0 * penalty_quad_value;
                 crate::estimate::outer_eval_capture::record_rho_penalty_energy(
                     crate::estimate::outer_eval_capture::PenaltyEnergyAudit {
                         stable: solution.penalty_quadratic,
                         block_sum,
-                        dp_raw,
-                        dp_floored: dp_raw,
                         dp_cgrad: 1.0,
                         phi: 1.0,
                     },

@@ -303,8 +303,6 @@ where
             limit = ContractFeasibleStep {
                 fraction,
                 blocking_row: Some(row),
-                blocking_scaled_slack: slack,
-                blocking_scaled_drift: drift,
             };
         }
     }
@@ -327,11 +325,6 @@ pub struct ContractFeasibleStep {
     pub fraction: f64,
     /// Row that limited `fraction`, if any.
     pub blocking_row: Option<usize>,
-    /// Scaled slack `(a·β − b)/‖a‖` of `blocking_row` at `β`.
-    pub blocking_scaled_slack: f64,
-    /// Scaled drift `(a·δ)/‖a‖` of `blocking_row` (strictly negative when a
-    /// row blocks).
-    pub blocking_scaled_drift: f64,
 }
 
 impl ContractFeasibleStep {
@@ -339,8 +332,6 @@ impl ContractFeasibleStep {
     pub(crate) const UNLIMITED: Self = Self {
         fraction: 1.0,
         blocking_row: None,
-        blocking_scaled_slack: f64::INFINITY,
-        blocking_scaled_drift: 0.0,
     };
 
 }

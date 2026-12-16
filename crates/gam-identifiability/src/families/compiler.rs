@@ -1093,16 +1093,12 @@ fn audit_and_drop_trailing_pivots(
 ///
 /// `compiled_block_ranges[b]` gives the column range inside `T` (and inside
 /// the compiled-width coefficient vector) attributable to raw block `b`.
-/// `raw_block_ranges[b]` gives the corresponding raw-width column range.
 #[derive(Debug)]
 pub struct CompiledMap {
     /// `(p_raw × p_compiled)` raw-from-compiled reparam matrix.
     pub raw_from_compiled: Array2<f64>,
-    /// Per-block compiled-width column ranges, parallel to
-    /// `raw_block_ranges`. Same length as the input `ordering`.
+    /// Per-block compiled-width column ranges. Same length as the input `ordering`.
     pub compiled_block_ranges: Vec<std::ops::Range<usize>>,
-    /// Per-block raw-width column ranges (copied through from input).
-    pub raw_block_ranges: Vec<std::ops::Range<usize>>,
 }
 
 /// Closed-form Gram-based identifiability compile.
@@ -1195,7 +1191,6 @@ pub(crate) fn compile_from_raw_grams_protected(
         return Ok(CompiledMap {
             raw_from_compiled: Array2::<f64>::zeros((0, 0)),
             compiled_block_ranges: Vec::new(),
-            raw_block_ranges: Vec::new(),
         });
     }
     // Validate contiguous ranges from 0.
@@ -1356,7 +1351,6 @@ pub(crate) fn compile_from_raw_grams_protected(
     Ok(CompiledMap {
         raw_from_compiled: t_cum,
         compiled_block_ranges,
-        raw_block_ranges: raw_block_ranges.to_vec(),
     })
 }
 

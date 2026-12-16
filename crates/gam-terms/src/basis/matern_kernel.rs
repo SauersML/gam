@@ -4308,7 +4308,6 @@ pub(crate) fn build_matern_collocation_operator_matrices(
         d1,
         d2,
         third_order_gram,
-        collocation_points: centers.to_owned(),
         kernel_nullspace_transform: None,
         polynomial_block_cols: usize::from(include_intercept),
         kernel_amplification: 1.0,

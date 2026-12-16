@@ -120,13 +120,6 @@ impl GamlssBetaLayout {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct FamilyMetadata {
-    pub name: &'static str,
-    pub parameternames: &'static [&'static str],
-    pub parameter_links: &'static [ParameterLink],
-}
-
 pub(crate) const DEFAULT_GAUGE_PRIORITY: u8 = 100;
 
 pub(crate) const LINK_WIGGLE_GAUGE_PRIORITY: u8 = 80;

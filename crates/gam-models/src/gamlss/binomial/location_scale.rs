@@ -8,22 +8,6 @@ impl BinomialLocationScaleFamily {
     pub(crate) const BLOCK_T: usize = 0;
     pub const BLOCK_LOG_SIGMA: usize = 1;
 
-    pub(crate) fn parameternames() -> &'static [&'static str] {
-        &["threshold", "log_sigma"]
-    }
-
-    pub(crate) fn parameter_links() -> &'static [ParameterLink] {
-        &[ParameterLink::InverseLink, ParameterLink::Log]
-    }
-
-    pub fn metadata() -> FamilyMetadata {
-        FamilyMetadata {
-            name: "binomial_location_scale",
-            parameternames: Self::parameternames(),
-            parameter_links: Self::parameter_links(),
-        }
-    }
-
     pub(crate) fn exact_joint_supported(&self) -> bool {
         self.threshold_design.is_some() && self.log_sigma_design.is_some()
     }

@@ -15,7 +15,6 @@ pub struct RieszRepresenter {
     pub functional_gradient: Array1<f64>,
     pub coefficients: Array1<f64>,
     pub influence: Array1<f64>,
-    pub centered_influence: Array1<f64>,
     pub leverage: Option<Array1<f64>>,
 }
 
@@ -141,8 +140,7 @@ pub(crate) fn debias_with_sensitivity(
     let theta_onestep = theta_plugin - penalty_bias;
 
     let influence = influence_values(input, &coefficients)?;
-    let centered_influence = centered(&influence);
-    let se = plugin_standard_error(&centered_influence)?;
+    let se = plugin_standard_error(&centered(&influence))?;
 
     if !theta_plugin.is_finite()
         || !theta_onestep.is_finite()
@@ -161,7 +159,6 @@ pub(crate) fn debias_with_sensitivity(
             functional_gradient: g,
             coefficients,
             influence,
-            centered_influence,
             leverage: input.leverage.map(|view| view.to_owned()),
         },
     })

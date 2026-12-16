@@ -9,7 +9,6 @@ pub struct PirlsWorkspace {
     pub wz: Array1<f64>,
     pub eta_buf: Array1<f64>,
     // Stage 2/4 assembly (use max needed sizes)
-    pub scaled_matrix: Array2<f64>,    // (<= p + ebrows) x p
     pub final_aug_matrix: Array2<f64>, // (<= p + erows) x p
     // Stage 5 RHS buffers
     pub rhs_full: Array1<f64>, // length <= p + erows
@@ -21,15 +20,6 @@ pub struct PirlsWorkspace {
     pub vec_buf_p: Array1<f64>,
     // Cached sparse penalized-system workspace for sparse-native solve eligibility/assembly.
     pub(crate) sparse_penalized_system_cache: Option<SparsePenalizedSystemCache>,
-    // Factorization scratch (avoid per-iteration allocation)
-    pub factorization_scratch: MemBuffer,
-    // Permutation buffers for LDLT
-    pub perm: Vec<usize>,
-    pub perm_inv: Vec<usize>,
-    // Buffer for in-place factorization (preserves original Hessian in WorkingState)
-    pub factorization_matrix: Array2<f64>,
-    // Buffer for sparse matrix scaling (avoid per-iteration allocation)
-    pub weighted_xvalues: Vec<f64>,
     // Reusable p×p buffer for Hessian assembly (avoids per-iteration allocation).
     pub hessian_buf: Array2<f64>,
     // Reusable n-length buffer for X*β matvec (avoids per-iteration allocation in update).
@@ -77,28 +67,12 @@ impl PirlsWorkspace {
         PirlsWorkspace {
             wz: Array1::zeros(n),
             eta_buf: Array1::zeros(n),
-            scaled_matrix: Array2::zeros((0, 0).f()),
             final_aug_matrix: Array2::zeros((0, 0).f()),
             rhs_full: Array1::zeros(0),
             weighted_residual: Array1::zeros(n),
             delta_eta: Array1::zeros(n),
             vec_buf_p: Array1::zeros(p),
             sparse_penalized_system_cache: None,
-            // Keep scratch minimal at init; grow only if/when a factorization path
-            // needs it.
-            factorization_scratch: {
-                let par = faer::Par::Seq;
-                let req = faer::linalg::cholesky::llt::factor::cholesky_in_place_scratch::<f64>(
-                    1,
-                    par,
-                    Spec::new(<LltParams as Auto<f64>>::auto()),
-                );
-                MemBuffer::new(req)
-            },
-            perm: vec![0; p],
-            perm_inv: vec![0; p],
-            factorization_matrix: Array2::zeros((0, 0)),
-            weighted_xvalues: Vec::new(),
             hessian_buf: Array2::zeros((0, 0).f()),
             matvec_buf: Array1::zeros(n),
             resident_design_gram: None,
