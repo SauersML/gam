@@ -28,7 +28,6 @@ pub mod parallel_strategy;
 pub mod penalty_invariance;
 pub mod persistent_warm_start;
 pub mod pirls;
-pub(crate) mod priority_selection;
 pub mod progress_log;
 pub mod psi_gram_tensor;
 pub mod psis;
