@@ -797,7 +797,7 @@ pub fn gaussian_reml_fit_blocks_exact(
         .to_owned();
     // #2812: the ρ domain is derived per block from the weighted design Gram
     // and the block's penalty; the outer start is clamped into the same domain.
-    let (rho_lower, rho_upper) = crate::estimate::rho_domain::resolvability_domain_from_gram_blocks(
+    let (mut rho_lower, rho_upper) = crate::estimate::rho_domain::resolvability_domain_from_gram_blocks(
         &xtwx,
         blockwise_penalties
             .iter()
@@ -820,6 +820,25 @@ pub fn gaussian_reml_fit_blocks_exact(
         penalty_basis,
         penalty_spectrum,
     };
+
+    // A corner that can't be factored moves no edge. The search meets the same refusal if it goes
+    // there.
+    if let Ok(free) = profile.evaluate(rho_lower.view()) {
+        let square = |values: &Array1<f64>| {
+            values.iter().zip(&profile.weights).map(|(v, w)| w * v * v).sum::<f64>()
+        };
+        let (left, total) = (square(&(&profile.y - &free.fitted)), square(&profile.y));
+        let rounding = gam_linalg::roundoff::accumulation_band(p_total, total.sqrt());
+        if left.sqrt() > rounding {
+            for (edge, penalty) in rho_lower.iter_mut().zip(&profile.domain.canonical_penalties) {
+                *edge = crate::estimate::rho_domain::lower_past_energy(
+                    *edge,
+                    left / profile.nu,
+                    penalty.quadratic(&free.coefficients, 1.0),
+                );
+            }
+        }
+    }
 
     // One start: the caller's ρ, else the commensurate-curvature start of each
     // block (its data-curvature trace against its penalty trace), clamped into
@@ -6394,6 +6413,59 @@ mod tests {
 
         assert!(result.edf >= result.cache.nullity as f64);
         assert!(result.edf <= x.ncols() as f64 + 1.0e-10);
+    }
+
+    /// A ridge on a column far from zero has its optimum below the edge that its degrees of freedom
+    /// give. A search held above it counts the ridge's energy as residual variance, and flattens
+    /// the smooth beside it.
+    #[test]
+    fn a_steep_ridged_column_leaves_the_smooth_beside_it_alone() {
+        let (n, waves) = (200, 12);
+        let at = |row: usize| (row as f64 + 0.5) / n as f64;
+        let line = Array2::from_shape_fn((n, 1), |(row, _)| at(row * 73 % n) - 0.5);
+        let smooth = Array2::from_shape_fn((n, waves), |(row, wave)| {
+            (std::f64::consts::PI * (wave + 1) as f64 * at(row)).cos()
+        });
+        let truth = &smooth.column(2) + &(&smooth.column(4) * 0.5);
+        let roughness = Array2::from_diag(&Array1::from_shape_fn(waves, |wave| {
+            ((wave + 1) as f64).powi(4)
+        }));
+        let designs = [line, smooth];
+        let penalties = [Array2::<f64>::eye(1), roughness];
+
+        let joint = ndarray::concatenate(Axis(1), &[designs[0].view(), designs[1].view()])
+            .expect("one row count");
+        let mut embedded = [(); 2].map(|()| Array2::<f64>::zeros((waves + 1, waves + 1)));
+        embedded[0][[0, 0]] = 1.0;
+        embedded[1].slice_mut(s![1.., 1..]).assign(&penalties[1]);
+
+        let mut errors = Vec::new();
+        for slope in [0.0, 1e3, 1e5, 1e6] {
+            let y = Array1::from_shape_fn(n, |row| {
+                let noise = 0.14 * ((row * row) as f64 * 3.88).sin();
+                slope * designs[0][[row, 0]] + truth[row] + noise
+            });
+            let blocks = gaussian_reml_fit_blocks_exact(&designs, &penalties, y.view(), None, None)
+                .expect("the block solver");
+            let shared = crate::gaussian_reml_multi_penalty::GaussianRemlMultiPenaltyProblem::new(
+                joint.view(),
+                y.view().insert_axis(Axis(1)),
+                &embedded,
+                0,
+            )
+            .and_then(|problem| problem.fit(None))
+            .expect("the multi-penalty solver");
+            for (name, coefficients) in
+                [("blocks", &blocks.coefficients), ("multi-penalty", &shared.coefficients)]
+            {
+                let fitted = designs[1].dot(&coefficients.slice(s![1.., 0]));
+                let error = (&fitted - &truth).mapv(|v| v * v).mean().expect("rows").sqrt();
+                println!("{name}, slope {slope:e}: error of the smooth {error:.4}");
+                errors.push((name, slope, error));
+            }
+        }
+        let wrong: Vec<_> = errors.iter().filter(|(.., error)| !(*error < 0.05)).collect();
+        assert!(wrong.is_empty(), "the smooth is flattened: {wrong:?}");
     }
 
     /// #2830: assembling `X'X + exp(rho) S` in the user's coordinates loses
