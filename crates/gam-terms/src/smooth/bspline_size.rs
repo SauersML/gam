@@ -12,8 +12,8 @@
 
 use super::SmoothBasisSpec;
 use crate::basis::{
-    BSplineKnotSpec, BasisError, BasisEvalKind, BasisEvalScratch, OneDimensionalBoundary,
-    automatic_knot_vector, evaluate_splines_sparsewith_kind, refined_internal_knots,
+    BSplineKnotSpec, BandedRows, BasisError, BsplineRows, OneDimensionalBoundary,
+    automatic_knot_vector, refined_internal_knots,
 };
 use gam_math::special::gauss_legendre;
 use gam_problem::log_gradient_resolution;
@@ -68,7 +68,7 @@ pub fn needed_internal_knots(
     loop {
         let knots = automatic_knot_vector(x.view(), size, *placement, spec.degree)?;
         // A function no row sees ends the sizes these rows identify.
-        let Some((model, point)) = SizeModel::new(&x, &data, &knots, spec.degree)
+        let Some((model, point)) = SizeModel::new(&x, &data, &knots, spec.degree)?
             .and_then(|model| model.best_evidence().map(|point| (model, point)))
         else {
             break;
@@ -236,19 +236,17 @@ impl SizeModel {
         data: &WorkingData<'_>,
         knots: &Array1<f64>,
         degree: usize,
-    ) -> Option<Self> {
-        let (size, width) = (knots.len() - degree - 1, degree + 1);
-        let mut scratch = BasisEvalScratch::new(degree);
-        let mut evaluate = |at: f64, kind: BasisEvalKind, values: &mut [f64]| {
-            evaluate_splines_sparsewith_kind(at, degree, knots.view(), kind, values, &mut scratch)
-        };
+    ) -> Result<Option<Self>, BasisError> {
+        let basis = BsplineRows::new(knots.view(), degree, 0)?;
+        let curvature = BsplineRows::new(knots.view(), degree, 2)?;
+        let (size, width) = (basis.ncols(), basis.support());
         let mut values = vec![0.0; width];
 
         let mut first = Vec::with_capacity(x.len());
         let mut stretches = Array2::zeros((x.len(), width));
         let mut seen = Triangle::zeros(size, width);
         for (row, mut stretch) in stretches.outer_iter_mut().enumerate() {
-            let column = evaluate(x[row], BasisEvalKind::Basis, &mut values);
+            let column = basis.row(x[row], &mut values);
             let root = data.weights[row].sqrt();
             seen.push(column, values.iter().map(|value| root * value), root * data.response[row]);
             stretch.assign(&ArrayView1::from(&values));
@@ -264,7 +262,7 @@ impl SizeModel {
             let (left, right) = (knots[span + degree], knots[span + degree + 1]);
             let (center, half) = (0.5 * (left + right), 0.5 * (right - left));
             for (at, mut row) in rows.outer_iter_mut().enumerate() {
-                evaluate(center + half * nodes[at], BasisEvalKind::SecondDerivative, &mut values);
+                curvature.row(center + half * nodes[at], &mut values);
                 row.assign(&ArrayView1::from(&values));
                 row *= (half * node_weights[at]).sqrt();
                 penalty.push(span, row.iter().copied(), 0.0);
@@ -274,14 +272,14 @@ impl SizeModel {
         let gram = seen.gram();
         let least_seen = gram.column(0).fold(f64::INFINITY, |least, &seen| least.min(seen));
         if !(least_seen > 0.0) {
-            return None;
+            return Ok(None);
         }
         let stiffest = penalty.gram().column(0).fold(0.0_f64, |most, &stiff| most.max(stiff));
         // A curve without its chord obeys `f(x)² ≤ (L³/48)∫(f″)²` on a range of
         // length `L`, so no direction outweighs its penalty beyond the upper edge.
         let range = knots[size] - knots[degree];
         let last_step = (knots[size + degree - 1] - knots[size - 1]) / degree as f64;
-        Some(Self {
+        Ok(Some(Self {
             first,
             stretches,
             seen,
@@ -294,7 +292,7 @@ impl SizeModel {
                 (data.weights.sum() * range.powi(3) / 48.0).ln() - log_gradient_resolution(),
             ),
             normalizer: 2.0 * last_step.ln() - penalty.log_det(size - 2),
-        })
+        }))
     }
 
     fn curve(&self, beta: &Array1<f64>) -> Array1<f64> {
@@ -406,7 +404,8 @@ mod tests {
     }
 
     fn model(x: &Array1<f64>, data: &WorkingData<'_>, size: usize) -> SizeModel {
-        SizeModel::new(x, data, &knots(x, size), DEGREE).expect("every function is seen")
+        let model = SizeModel::new(x, data, &knots(x, size), DEGREE).expect("valid knots");
+        model.expect("every function is seen")
     }
 
     /// With all weight on the penalty every size fits the same straight line
