@@ -185,9 +185,10 @@ def _point_payload_spec(
     form when the caller opts into a table:
 
     * **transformation-normal** — the per-row response-scale conditional mean
-      ``E[Y|x]`` (issue #1612), read from the ``mean`` column; table form is the
-      single ``mean`` column.  The labelled-data latent score is exposed only
-      by ``Model.transformation_score``.
+      ``E[Y|x]`` (issue #1612), read from the ``mean`` column; table form is that
+      column, with ``observation_lower`` / ``observation_upper`` when asked for.
+      The labelled-data latent score is exposed only by
+      ``Model.transformation_score``.
     * **Bernoulli marginal-slope** — ``mean`` clipped back to ``(0, 1)`` as a
       probability; table form is the ``mean`` (probability) column, plus
       ``linear_predictor`` (the η-scale point) and the probability-scale
@@ -219,8 +220,8 @@ def _point_payload_spec(
     :func:`_shape_point_payload`; this function owns only the differences.
     """
     if point_shape == "transformation_normal_mean":
-        mean = columns[point_column]
-        return mean, {point_column: mean}
+        published = (point_column, "observation_lower", "observation_upper")
+        return columns[point_column], {name: columns[name] for name in published if name in columns}
 
     if point_shape == "marginal_slope_probability":
         # The Rust core may emit linear-predictor-scale values that need

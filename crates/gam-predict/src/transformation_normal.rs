@@ -326,6 +326,8 @@ impl PredictableModel for TransformationNormalPredictor {
             }
             result.observation_lower = Some(lower);
             result.observation_upper = Some(upper);
+            // The ladder's quantiles are those under the conditional coefficient posterior.
+            result.uncertainty_covariance_source = Some(InferenceCovarianceMode::Conditional);
         }
         Ok(result)
     }

@@ -4210,8 +4210,11 @@ impl FittedModel {
     ///   * Beta (logit link): `E[σ(η)] ≠ σ(E[η])`;
     ///   * Royston–Parmar (curved survival-probability inverse link).
     /// The integral collapses to the plug-in (so the cheaper plug-in path is
-    /// exact and taken instead) only for the linear identity-link Gaussian. Any model carrying a link wiggle or baseline-time wiggle is
-    /// curved regardless of family. This curvature partition mirrors
+    /// exact and taken instead) only for the linear identity-link Gaussian. Any
+    /// model carrying a link wiggle or baseline-time wiggle is curved regardless
+    /// of family, and so is a transformation-normal one: its mean `E[h⁻¹(Z)]` is
+    /// curved in the coefficients of `h`, though its saved likelihood is the
+    /// Gaussian of the latent `Z`. This curvature partition mirrors
     /// `families::family_runtime::posterior_mean`, the compute path that produces the
     /// corrected mean for each of these families.
     ///
@@ -4252,7 +4255,10 @@ impl FittedModel {
                     | InverseLink::LatentCLogLog(_)
             ),
         };
-        curved_family || self.has_link_wiggle() || self.has_baseline_time_wiggle()
+        curved_family
+            || self.has_link_wiggle()
+            || self.has_baseline_time_wiggle()
+            || self.predict_model_class() == PredictModelClass::TransformationNormal
     }
 
     pub fn saved_prediction_runtime(&self) -> Result<SavedPredictionRuntime, FittedModelError> {
@@ -5822,7 +5828,11 @@ impl FittedModel {
     /// reconstruct it. Anything else is rejected at save/load time rather than
     /// failing on the first prediction or silently changing the estimand.
     fn validate_required_posterior_mean_state(&self) -> Result<(), FittedModelError> {
-        if !self.prediction_uses_posterior_mean() {
+        // A transformation-normal model without a covariance still serves scores and draws; its
+        // prediction refuses by name.
+        if !self.prediction_uses_posterior_mean()
+            || self.predict_model_class() == PredictModelClass::TransformationNormal
+        {
             return Ok(());
         }
         let fit = self
