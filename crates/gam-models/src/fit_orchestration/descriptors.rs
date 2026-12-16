@@ -722,7 +722,9 @@ mod tests {
             panic!("expected geometric decay, got {:?}", from_steps.decay);
         };
         assert_eq!(rate, ScheduleKind::geometric_rate_from_steps(1.0, 0.01, 10));
-        for extra in [json!({}), json!({ "rate": 0.5, "steps": 10 })] {
+        let neither = json!({});
+        let both = json!({ "rate": 0.5, "steps": 10 });
+        for extra in [neither, both] {
             assert_eq!(
                 schedule(extra).err().as_deref(),
                 Some("schedule needs either rate or steps for geometric decay")
