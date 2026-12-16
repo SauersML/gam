@@ -17,7 +17,9 @@ use super::*;
 use gam_math::roundoff::accumulation_growth;
 use ndarray::{Array1, Array2, array, s};
 
-fn stress_survival_family(n: usize, estimate_sigma: bool) -> LatentSurvivalFamily {
+/// The stress family of the #2714 completion gate: exact-event and right-censored rows, a
+/// loaded/unloaded split, four time columns and three mean columns.
+pub(super) fn stress_survival_family(n: usize, estimate_sigma: bool) -> LatentSurvivalFamily {
     LatentSurvivalFamily {
         event_target: Array1::from_iter((0..n).map(|i| if i % 3 == 0 { 1u8 } else { 0u8 })),
         weights: Array1::from_iter((0..n).map(|i| 0.55 + 0.03 * ((i % 7) as f64))),
@@ -77,7 +79,7 @@ fn stress_binary_family(n: usize) -> LatentBinaryFamily {
     }
 }
 
-fn states_at<F: LatentWindowFamily>(family: &F, joint_beta: &Array1<f64>) -> Vec<ParameterBlockState> {
+pub(super) fn states_at<F: LatentWindowFamily>(family: &F, joint_beta: &Array1<f64>) -> Vec<ParameterBlockState> {
     let slices = family.joint_slices();
     let n = family.likelihood_weights().len();
     let beta_time = joint_beta.slice(s![slices.time.clone()]).to_owned();

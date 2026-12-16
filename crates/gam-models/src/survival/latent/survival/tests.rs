@@ -3,6 +3,7 @@
         latent_survival_row_primary_gradient_hessian_multidir_reference,
         latent_survival_row_primary_third_contracted_multidir_reference,
     };
+    use super::tests_jeffreys_rotated_2992::stress_survival_family;
     use super::*;
     use crate::custom_family::BlockWorkingSet;
     use gam_linalg::matrix::DenseDesignMatrix;
@@ -186,48 +187,6 @@
             "learnable-σ latent survival must expose ≥3 output channels (time, mean, scale), \
              got {n_outputs}"
         );
-    }
-
-    fn survival_stress_test_family(n: usize) -> LatentSurvivalFamily {
-        LatentSurvivalFamily {
-            event_target: Array1::from_iter((0..n).map(|i| if i % 3 == 0 { 1u8 } else { 0u8 })),
-            weights: Array1::from_iter((0..n).map(|i| 0.55 + 0.03 * ((i % 7) as f64))),
-            latent_sd_fixed: None,
-            hazard_loading: HazardLoading::LoadedVsUnloaded,
-            unloaded_mass_entry: Array1::from_iter(
-                (0..n).map(|i| 0.015 + 0.0015 * ((i % 11) as f64)),
-            ),
-            unloaded_mass_exit: Array1::from_iter((0..n).map(|i| 0.06 + 0.002 * ((i % 13) as f64))),
-            unloaded_hazard_exit: Array1::from_iter((0..n).map(|i| {
-                if i % 4 == 0 {
-                    0.018 + 0.001 * ((i % 5) as f64)
-                } else {
-                    0.0
-                }
-            })),
-            x_time_entry: Array2::from_shape_fn((n, 4), |(i, j)| {
-                0.2 + 0.03 * ((i + 2 * j) % 9) as f64 - if j == 1 { 0.12 } else { 0.0 }
-            }),
-            x_time_exit: Array2::from_shape_fn((n, 4), |(i, j)| {
-                0.35 + 0.025 * ((2 * i + j) % 10) as f64 - if j == 2 { 0.08 } else { 0.0 }
-            }),
-            x_time_derivative_exit: Array2::from_shape_fn((n, 4), |(i, j)| {
-                0.45 + 0.015 * ((i + 3 * j) % 8) as f64
-            }),
-            x_time_right: Array2::from_shape_fn((n, 4), |(i, j)| {
-                0.35 + 0.025 * ((2 * i + j) % 10) as f64 - if j == 2 { 0.08 } else { 0.0 }
-            }),
-            time_offset_right: Array1::zeros(n),
-            unloaded_mass_right: Array1::zeros(n),
-            x_mean: DesignMatrix::Dense(DenseDesignMatrix::from(Array2::from_shape_fn(
-                (n, 3),
-                |(i, j)| 0.1 + 0.04 * ((3 * i + j) % 7) as f64 - if j == 0 { 0.18 } else { 0.0 },
-            ))),
-            time_linear_constraints: None,
-            quadctx: Arc::new(QuadratureContext::new()),
-            baseline_theta_rows: None,
-            jeffreys_armed: true,
-        }
     }
 
     fn survival_stress_test_joint_beta() -> Array1<f64> {
@@ -1538,7 +1497,7 @@
 
     #[test]
     fn latent_survival_exact_joint_parallel_stress_is_repeatable() {
-        let family = survival_stress_test_family(96);
+        let family = stress_survival_family(96, true);
         let beta = survival_stress_test_joint_beta();
         let states = latent_survival_states_from_joint_beta(&family, &beta);
         let direction_u = array![0.03, -0.02, 0.01, 0.04, -0.015, 0.025, -0.005, 0.02];
@@ -1642,7 +1601,7 @@
     /// On exact-event and right-censored rows with a learned scale.
     #[test]
     fn latent_survival_contracted_trace_hessian_matches_pairwise_contraction_2714() {
-        let family = survival_stress_test_family(24);
+        let family = stress_survival_family(24, true);
         let states = latent_survival_states_from_joint_beta(&family, &survival_stress_test_joint_beta());
         assert_contracted_trace_hessian_is_the_pairwise_contraction(&family, &states);
     }
@@ -1662,7 +1621,7 @@
     /// row passes after discarding the dense Hessian it had just built.
     #[test]
     fn latent_survival_all_axes_hessian_derivative_matches_per_axis_sweep_2714() {
-        let family = survival_stress_test_family(24);
+        let family = stress_survival_family(24, true);
         let beta = survival_stress_test_joint_beta();
         let states = latent_survival_states_from_joint_beta(&family, &beta);
         let slices = family.joint_slices();
