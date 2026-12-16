@@ -1126,29 +1126,12 @@ pub(crate) fn duchon_polyharmonic_block_taylor_r2j(m: usize, k_dim: usize, j: us
 /// zero there and the null-space-reduced kernel (gam#4558) must ask for the
 /// odd powers by name.
 pub(crate) fn duchon_polyharmonic_block_taylor_rk(m: usize, k_dim: usize, k: usize) -> (f64, f64) {
-    let k_half = 0.5 * k_dim as f64;
-    let alpha = 2 * m as i64 - k_dim as i64;
-
-    if alpha != k as i64 {
+    if 2 * m != k_dim + k {
         return (0.0, 0.0);
     }
-
-    // α = 2j: compute the normalization constant.
-    if k_dim.is_multiple_of(2) && m >= k_dim / 2 {
-        // Log case: Φ_m = c · r^α · ln(r).
-        let c = polyharmonic_log_sign(m, k_dim)
-            / (2.0_f64.powi((2 * m - 1) as i32)
-                * std::f64::consts::PI.powf(k_half)
-                * factorial_f64(m - 1)
-                * factorial_f64(m - k_dim / 2));
-        (0.0, c)
-    } else {
-        // Non-log case: Φ_m = c · r^α.
-        let c = gamma_lanczos(k_half - m as f64)
-            / (4.0_f64.powi(m as i32)
-                * std::f64::consts::PI.powf(k_half)
-                * gamma_lanczos(m as f64));
-        (c, 0.0)
+    match polyharmonic_constant(m as f64, k_dim) {
+        (c, true) => (0.0, c),
+        (c, false) => (c, 0.0),
     }
 }
 
