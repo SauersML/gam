@@ -140,6 +140,46 @@ impl Point {
     }
 }
 
+/// Where the search for a curvature between two others goes.
+struct Bracket {
+    low: f64,
+    high: f64,
+    /// The lengths of the last two steps, the older one first.
+    steps: [f64; 2],
+}
+
+impl Bracket {
+    fn new() -> Self {
+        Self {
+            low: f64::NEG_INFINITY,
+            high: f64::INFINITY,
+            steps: [f64::INFINITY; 2],
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.low > f64::NEG_INFINITY && self.high < f64::INFINITY
+    }
+
+    fn holds(&self, kappa: f64) -> bool {
+        kappa > self.low && kappa < self.high
+    }
+
+    /// The step from `at` to `newton`, or to the middle if `newton` is not inside. Between two
+    /// known ends a step may be at most half as long as the one before the last. `W` jumps where
+    /// its best center does, and there Newton steps can go from side to side without end.
+    fn next(&mut self, at: &Point, newton: f64) -> f64 {
+        let longest = if self.is_closed() { 0.5 * self.steps[0] } else { f64::INFINITY };
+        let next = at.toward(if self.holds(newton) && (newton - at.kappa).abs() <= longest {
+            newton
+        } else {
+            0.5 * (self.low + self.high)
+        });
+        self.steps = [self.steps[1], (next - at.kappa).abs()];
+        next
+    }
+}
+
 struct Cloud {
     /// The responses, measured from their mean.
     points: Array2<f64>,
@@ -352,31 +392,28 @@ impl Cloud {
     /// The minimum of `W` next to `flat`, by Newton steps that stay between a curvature where `W`
     /// falls and one where it rises.
     fn minimum(&self, flat: &Point, least_room: f64) -> Result<Point, String> {
-        let (mut low, mut high) = (f64::NEG_INFINITY, f64::INFINITY);
+        let mut bracket = Bracket::new();
         let mut at = flat.clone();
         while !(at.bend > 0.0 && 0.5 * at.slope * at.slope / at.bend <= at.noise) {
             if at.slope < 0.0 {
-                low = at.kappa;
+                bracket.low = at.kappa;
             } else {
-                high = at.kappa;
+                bracket.high = at.kappa;
             }
-            if low == f64::NEG_INFINITY && at.room < least_room {
+            if bracket.low == f64::NEG_INFINITY && at.room < least_room {
                 return Err(
                     "these responses do not determine a curvature: the more negative it is, the \
                      better it fits them. There may be too few of them"
                         .to_string(),
                 );
             }
-            let newton = at.kappa - at.slope / at.bend;
-            let next = if at.bend > 0.0 && newton > low && newton < high {
-                newton
-            } else if high == f64::INFINITY {
-                (2.0 * at.kappa).max(self.weights.len() as f64 / flat.squares)
-            } else {
-                0.5 * (low + high)
-            };
-            let next = at.toward(next);
-            if !(next > low && next < high) {
+            // Where `V` bends down this is on the wrong side of `at`, outside the bracket.
+            let mut newton = at.kappa - at.slope / at.bend;
+            if bracket.high == f64::INFINITY && !bracket.holds(newton) {
+                newton = (2.0 * at.kappa).max(self.weights.len() as f64 / flat.squares);
+            }
+            let next = bracket.next(&at, newton);
+            if !bracket.holds(next) {
                 break;
             }
             at = self.settle(next, &at.center)?;
@@ -384,33 +421,31 @@ impl Cloud {
         Ok(at)
     }
 
-    /// Where `W` has risen by `rise` above its minimum `best`, on the side that `step` points to.
-    fn end(&self, best: &Point, mut step: f64, rise: f64, least_room: f64) -> Result<f64, String> {
+    /// Where `W` has risen by `rise` above its minimum `best`, above it for `side` 1 and below it
+    /// for −1.
+    fn end(&self, best: &Point, side: f64, rise: f64, least_room: f64) -> Result<f64, String> {
         let target = best.value + rise;
         let mut at = best.clone();
-        let (mut within, mut beyond) = (best.kappa, None);
+        let mut bracket = Bracket::new();
+        let mut step = side / best.farthest;
         loop {
-            if at.value + at.noise >= target {
-                beyond = Some(at.kappa);
-            } else if at.room < least_room {
+            let beyond = at.value + at.noise >= target;
+            if !beyond && at.room < least_room {
                 return Ok(f64::NEG_INFINITY);
-            } else {
-                within = at.kappa;
             }
-            let next = if let Some(beyond) = beyond {
-                let newton = at.kappa + (target - at.value) / at.slope;
-                if newton > within.min(beyond) && newton < within.max(beyond) {
-                    newton
-                } else {
-                    0.5 * (within + beyond)
-                }
+            if beyond == (side > 0.0) {
+                bracket.high = at.kappa;
+            } else {
+                bracket.low = at.kappa;
+            }
+            let next = if bracket.is_closed() {
+                bracket.next(&at, at.kappa + (target - at.value) / at.slope)
             } else {
                 step *= 2.0;
-                at.kappa + 0.5 * step
+                bracket.next(&at, at.kappa + 0.5 * step)
             };
-            let next = at.toward(next);
-            if (at.value - target).abs() <= at.noise || next == within || Some(next) == beyond {
-                return Ok(if beyond.is_some() { at.kappa } else { step.signum() * f64::INFINITY });
+            if (at.value - target).abs() <= at.noise || !bracket.holds(next) {
+                return Ok(if bracket.is_closed() { at.kappa } else { side * f64::INFINITY });
             }
             at = self.settle(next, &at.center)?;
         }
@@ -463,13 +498,12 @@ pub fn estimate_curvature(
     }
 
     let rise = 0.5 * least_room;
-    let step = (2.0 * rise / best.bend).sqrt();
     let flatness_statistic = (2.0 * (flat.value - best.value)).max(0.0);
     Ok(CurvatureEstimate {
         curvature: best.kappa,
         interval: (
-            cloud.end(&best, -step, rise, least_room)?,
-            cloud.end(&best, step, rise, least_room)?,
+            cloud.end(&best, -1.0, rise, least_room)?,
+            cloud.end(&best, 1.0, rise, least_room)?,
         ),
         flatness_statistic,
         flatness_p_value: chi2_1_sf(flatness_statistic),
@@ -660,6 +694,54 @@ mod tests {
                 assert!(curved >= 18, "flat space is rejected only {curved} times of 20");
             }
         }
+    }
+
+    /// At both minima the bend of `V` is negative, though `W` bends up. The numbers are those of
+    /// a second implementation.
+    #[test]
+    fn a_small_cloud_has_an_interval_around_its_estimate() {
+        let plane = array![
+            [0.10, -0.14],
+            [0.15, 0.01],
+            [-0.48, 0.31],
+            [-0.02, 0.16],
+            [0.56, 0.08],
+            [-0.29, -0.19],
+            [0.31, -0.44]
+        ];
+        let line = array![[-0.3], [-0.07], [-0.07], [-0.06], [0.3], [0.03]];
+        for (values, curvature, upper) in [(plane, -1.384829, 10.49991), (line, -1.506889, 352.5008)] {
+            let fit = estimate_curvature(values.view(), None, 0.95).expect("an estimate");
+            let near = |a: f64, b: f64| (a - b).abs() <= 1.0e-4 * b.abs();
+            assert!(near(fit.curvature, curvature), "{fit:?}");
+            assert_eq!(fit.interval.0, f64::NEG_INFINITY);
+            assert!(near(fit.interval.1, upper), "{fit:?}");
+        }
+    }
+
+    /// The slope changes twice as fast as the bend says, so a Newton step from either side of the
+    /// jump lands just inside the other end.
+    #[test]
+    fn a_search_ends_where_the_slope_jumps() {
+        let cloud = Cloud::new(array![[0.0], [0.01], [0.03]].view(), None).expect("a cloud");
+        let mut at = cloud.settle(0.0, &Array1::zeros(1)).expect("a center");
+        let (jump, inside) = (0.3, 1.0e-6);
+        let mut bracket = Bracket {
+            low: 0.0,
+            high: 1.0,
+            ..Bracket::new()
+        };
+        for steps in 0.. {
+            assert!(steps < 120, "still between {} and {}", bracket.low, bracket.high);
+            let newton = 1.0 - at.kappa + if at.kappa < jump { -inside } else { inside };
+            let next = bracket.next(&at, newton);
+            if !bracket.holds(next) {
+                break;
+            }
+            at.kappa = next;
+            *(if next < jump { &mut bracket.low } else { &mut bracket.high }) = next;
+        }
+        assert!((at.kappa - jump).abs() < 1.0e-15);
     }
 
     #[test]
