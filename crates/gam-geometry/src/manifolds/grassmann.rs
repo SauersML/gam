@@ -1,8 +1,8 @@
-use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
+use ndarray::{Array1, Array2, ArrayView1};
 
 use crate::manifold::{
-    GeometryError, GeometryResult, RiemannianManifold, check_len, dot, flatten, from_flat, identity,
-    inverse, symmetric_eigen, projected_standard_basis_tangent, qr_thin, sym, thin_svd_gram,
+    GeometryError, GeometryResult, RiemannianManifold, check_len, dot, flatten, from_flat,
+    identity, inverse, symmetric_eigen, projected_standard_basis_tangent, qr_thin, sym,
 };
 use crate::manifolds::sphere::SphereManifold;
 
@@ -189,86 +189,6 @@ impl RiemannianManifold for GrassmannManifold {
         )))
     }
 
-    fn parallel_transport(
-        &self,
-        point_along: ArrayView2<'_, f64>,
-        vec: ArrayView1<'_, f64>,
-    ) -> GeometryResult<Array1<f64>> {
-        if let Some(sphere) = self.as_sphere() {
-            // Gr(1,n) = ℝP^{n-1}: align the final representative's sign to the
-            // first point's hemisphere so the transport runs along the minimal
-            // RP geodesic (the sphere geodesic to the aligned ±endpoint), rather
-            // than the antipodal great circle. The tangent space at a line is
-            // the same for ±q, so negating the endpoint representative is the
-            // correct lift.
-            let last = point_along.nrows().saturating_sub(1);
-            if point_along.nrows() >= 2 && dot(point_along.row(0), point_along.row(last)) < 0.0 {
-                let mut aligned = point_along.to_owned();
-                aligned.row_mut(last).mapv_inplace(|x| -x);
-                return sphere.parallel_transport(aligned.view(), vec);
-            }
-            return sphere.parallel_transport(point_along, vec);
-        }
-        check_len(
-            "Grassmann path width",
-            point_along.ncols(),
-            self.ambient_dim(),
-        )?;
-        check_len(
-            "Grassmann transported vector",
-            vec.len(),
-            self.ambient_dim(),
-        )?;
-        if point_along.nrows() == 0 {
-            return Ok(vec.to_owned());
-        }
-        if point_along.nrows() == 1 {
-            // A degenerate one-point path is the identity geodesic; the vector
-            // stays in the tangent space at that single point.
-            return self.project_tangent(point_along.row(0), vec);
-        }
-        // Levi-Civita parallel transport along the canonical Grassmann geodesic
-        // from `from` to `to`. Endpoint projection (the previous implementation)
-        // is *not* parallel transport: it can collapse the norm to zero (e.g.
-        // transporting e₂ from e₁ to e₂ in Gr(1,n) projects e₂ - e₂(e₂ᵀe₂) = 0;
-        // that k=1 case is handled by the `as_sphere` delegation above, whose
-        // `1 + Y·Z` denominator stays well defined at the π/2 cut locus).
-        //
-        // The geodesic is determined by its initial direction Δ = Log_Y(Z),
-        // whose thin SVD Δ = U Σ Vᵀ (U: n×k orthonormal, Σ: k×k diagonal of
-        // principal angles, V: k×k orthogonal) gives the closed-form transport
-        // operator of Edelman–Arias–Smith (1998, eq. 2.66) at unit time:
-        //
-        //   τ(H) = ( -Y V sin(Σ) Uᵀ + U cos(Σ) Uᵀ + (I - U Uᵀ) ) H,
-        //
-        // which preserves the canonical (Frobenius) inner product and maps the
-        // horizontal tangent space at Y to the horizontal tangent space at Z.
-        let from = point_along.row(0);
-        let to = point_along.row(point_along.nrows() - 1);
-        let y = from_flat(from, self.n, self.k)?;
-        let direction = from_flat(self.log_map(from, to)?.view(), self.n, self.k)?;
-        let (u, sigma, v) = thin_svd_gram(&direction)?;
-        let h = from_flat(self.project_tangent(from, vec)?.view(), self.n, self.k)?;
-
-        let mut cos_d = Array2::<f64>::zeros((self.k, self.k));
-        let mut sin_d = Array2::<f64>::zeros((self.k, self.k));
-        for i in 0..self.k {
-            cos_d[[i, i]] = sigma[i].cos();
-            sin_d[[i, i]] = sigma[i].sin();
-        }
-        // Coordinates of H in the U-frame: ut_h = Uᵀ H (k×n · n×k). The transport
-        // operator's three dense terms all carry the large ambient dimension n;
-        // GPU-dispatch via fast_ab/fast_atb.
-        use gam_linalg::faer_ndarray::{fast_ab, fast_atb};
-        let ut_h = fast_atb(&u, &h);
-        // Geodesic-aligned components: U cos(Σ) Uᵀ H − Y V sin(Σ) Uᵀ H.
-        let aligned = &fast_ab(&fast_ab(&u, &cos_d), &ut_h)
-            - &fast_ab(&fast_ab(&fast_ab(&y, &v), &sin_d), &ut_h);
-        // Component of H orthogonal to the geodesic 2-plane: (I - U Uᵀ) H.
-        let orthogonal = &h - &fast_ab(&u, &ut_h);
-        Ok(flatten(&(aligned + orthogonal)))
-    }
-
     fn metric_tensor(&self, point: ArrayView1<'_, f64>) -> GeometryResult<Array2<f64>> {
         check_len("Grassmann metric point", point.len(), self.ambient_dim())?;
         Ok(identity(self.ambient_dim()))
@@ -284,103 +204,6 @@ impl RiemannianManifold for GrassmannManifold {
         check_len("Grassmann metric point", point.len(), self.ambient_dim())?;
         check_len("Grassmann metric tangent", tangent.len(), self.ambient_dim())?;
         Ok(tangent.to_owned())
-    }
-
-    fn sectional_curvature(
-        &self,
-        point: ArrayView1<'_, f64>,
-        tangent_pair: (ArrayView1<'_, f64>, ArrayView1<'_, f64>),
-    ) -> GeometryResult<f64> {
-        if let Some(sphere) = self.as_sphere() {
-            return sphere.sectional_curvature(point, tangent_pair);
-        }
-        check_len("Grassmann curvature point", point.len(), self.ambient_dim())?;
-        check_len(
-            "Grassmann curvature tangent u",
-            tangent_pair.0.len(),
-            self.ambient_dim(),
-        )?;
-        check_len(
-            "Grassmann curvature tangent v",
-            tangent_pair.1.len(),
-            self.ambient_dim(),
-        )?;
-        // Grassmann sectional curvature for the canonical (Frobenius) metric.
-        // Gr(k,n) = O(n)/(O(k)×O(n-k)) is a symmetric space, so the curvature
-        // of horizontal tangents X, Y (PᵀX = PᵀY = 0, viewed as n×k matrices)
-        // is R(X,Y)Z = -[[Ω(X),Ω(Y)],Ω(Z)] in the embedding into 𝔬(n). Working
-        // out the brackets gives, with the Gram matrices Gxx=XᵀX, Gyy=YᵀY,
-        // Gxy=XᵀY, Gyx=YᵀX,
-        //
-        //   ⟨R(X,Y)Y, X⟩ = tr(Gxx·Gyy) + ‖Gxy‖²_F - 2·tr(Gyx·Gyx),
-        //
-        // and the sectional curvature divides by the area of the 2-plane,
-        // ⟨X,X⟩⟨Y,Y⟩ - ⟨X,Y⟩² with ⟨·,·⟩ = tr(·ᵀ·). This expression matches the
-        // projector-model curvature tensor R(a,b)c = [[a,b],c] (verified against
-        // geomstats across Gr(2,4), Gr(2,5), Gr(3,7)); for Gr(2,4) it ranges over
-        // [0, 2] as expected, so the manifold is not constant-curvature for k ≥ 2.
-        // The previous constant 0.0 is only correct for a flat manifold, which
-        // Grassmannians are not. The k = 1 case (Gr(1,n) = ℝP^{n-1}, constant
-        // sectional curvature +1) is delegated to `as_sphere` above.
-        let x = from_flat(
-            self.project_tangent(point, tangent_pair.0)?.view(),
-            self.n,
-            self.k,
-        )?;
-        let y = from_flat(
-            self.project_tangent(point, tangent_pair.1)?.view(),
-            self.n,
-            self.k,
-        )?;
-        // Tangent Gram matrices (each k×n · n×k, carrying the large ambient
-        // dimension n), GPU-dispatched via fast_atb.
-        use gam_linalg::faer_ndarray::fast_atb;
-        let gxx = fast_atb(&x, &x);
-        let gyy = fast_atb(&y, &y);
-        let gxy = fast_atb(&x, &y);
-        let gyx = fast_atb(&y, &x);
-        let trace_product = |a: &Array2<f64>, b: &Array2<f64>| -> f64 {
-            let mut acc = 0.0;
-            for i in 0..self.k {
-                for j in 0..self.k {
-                    acc += a[[i, j]] * b[[j, i]];
-                }
-            }
-            acc
-        };
-        let frob_sq = |a: &Array2<f64>| -> f64 {
-            let mut acc = 0.0;
-            for value in a.iter() {
-                acc += value * value;
-            }
-            acc
-        };
-        let numerator = trace_product(&gxx, &gyy) + frob_sq(&gxy) - 2.0 * trace_product(&gyx, &gyx);
-        // Frobenius inner products: tr(Gxx) = ⟨X,X⟩, tr(Gyy) = ⟨Y,Y⟩,
-        // tr(Gxy) = ⟨X,Y⟩.
-        let trace = |a: &Array2<f64>| -> f64 {
-            let mut acc = 0.0;
-            for i in 0..self.k {
-                acc += a[[i, i]];
-            }
-            acc
-        };
-        let xx = trace(&gxx);
-        let yy = trace(&gyy);
-        let xy = trace(&gxy);
-        let denom = xx * yy - xy * xy;
-        // A degenerate plane has ⟨X,X⟩⟨Y,Y⟩ = ⟨X,Y⟩² exactly. Each inner product
-        // sums n·k rounded products, and |⟨X,Y⟩| ≤ √(⟨X,X⟩⟨Y,Y⟩), so the computed
-        // area carries at most γ(4nk + 4)·⟨X,X⟩⟨Y,Y⟩ of rounding. Within that band
-        // it cannot be told from zero, whatever the tangents' scale.
-        let area_band =
-            gam_linalg::roundoff::accumulation_band(4 * self.n * self.k + 4, xx * yy);
-        if denom.abs() <= area_band {
-            return Err(GeometryError::Singular(
-                "Grassmann sectional curvature plane is degenerate",
-            ));
-        }
-        Ok(numerator / denom)
     }
 
     fn project_tangent(
@@ -495,8 +318,8 @@ impl RiemannianManifold for GrassmannManifold {
 
 /// Spectral factors for the gauge-free Grassmann exponential
 /// `Y cos(√A) + Δ sinc(√A)`, `A=ΔᵀΔ`. Eigenvalues of a Gram
-/// matrix are non-negative analytically; tiny negative round-off is clamped in
-/// exactly the same way as [`thin_svd_gram`].
+/// matrix are non-negative analytically; tiny negative round-off is clamped to
+/// zero.
 fn grassmann_exp_factors(
     delta: &Array2<f64>,
 ) -> GeometryResult<(Array1<f64>, Array2<f64>, Array2<f64>, Array2<f64>)> {
@@ -822,36 +645,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn sectional_curvature_degenerate_plane_is_singular() {
-        let gr = GrassmannManifold::new(2, 4).unwrap();
-        let y =
-            flat(&Array2::from_shape_vec((4, 2), vec![1., 0., 0., 1., 0., 0., 0., 0.]).unwrap());
-        let u =
-            flat(&Array2::from_shape_vec((4, 2), vec![0., 0., 0., 0., 1., 0., 0., 0.]).unwrap());
-        let v = u.clone();
-        match gr.sectional_curvature(y.view(), (u.view(), v.view())) {
-            Err(GeometryError::Singular(_)) => {}
-            other => panic!("expected Singular for degenerate pair, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn sectional_curvature_gr1n_is_plus_one() {
-        // Gr(1,3) = RP² delegates to SphereManifold; sectional curvature must be +1.
-        let gr = GrassmannManifold::new(1, 3).unwrap();
-        let p = Array1::from(vec![1.0_f64, 0.0, 0.0]);
-        let u = Array1::from(vec![0.0_f64, 1.0, 0.0]);
-        let v = Array1::from(vec![0.0_f64, 0.0, 1.0]);
-        let k = gr
-            .sectional_curvature(p.view(), (u.view(), v.view()))
-            .unwrap();
-        assert!(
-            (k - 1.0).abs() < 1e-12,
-            "Gr(1,3) sectional curvature must be +1, got {k}"
-        );
-    }
-
     /// Test-only central-difference oracle for the exact ambient VJP. Point
     /// perturbations deliberately range over raw ambient coordinates: the
     /// public backward contract differentiates the concrete Rust map, including
@@ -992,193 +785,6 @@ mod tests {
         for idx in 0..grad_y.len() {
             assert!((grad_y[idx] - flat(&g)[idx]).abs() <= 2.0 * f64::EPSILON);
             assert!((grad_z[idx] - projected_g[idx]).abs() <= 2.0 * f64::EPSILON);
-        }
-    }
-}
-
-#[cfg(test)]
-mod parallel_transport_tests {
-    use super::*;
-    use ndarray::{Array1, Array2, array};
-
-    fn flat(m: &Array2<f64>) -> Array1<f64> {
-        let (rows, cols) = m.dim();
-        let mut v = Array1::<f64>::zeros(rows * cols);
-        for r in 0..rows {
-            for c in 0..cols {
-                v[r * cols + c] = m[[r, c]];
-            }
-        }
-        v
-    }
-
-    fn path2(a: ArrayView1<'_, f64>, b: ArrayView1<'_, f64>) -> Array2<f64> {
-        let mut out = Array2::<f64>::zeros((2, a.len()));
-        out.row_mut(0).assign(&a);
-        out.row_mut(1).assign(&b);
-        out
-    }
-
-    /// Same disjoint-rotation-plane construction as `tests::frames_with_angles`
-    /// (duplicated locally — the two `mod`s are siblings, not parent/child, so
-    /// the private helper isn't reachable via `super::*`): `Y = [e_0 … e_{k-1}]`
-    /// and `Z = [cosθ_j e_j + sinθ_j e_{k+j}]_j` have EXACT principal angles
-    /// `angles`, and both leave rows `k..n` of `Y` all zero.
-    fn frames_with_angles(n: usize, k: usize, angles: &[f64]) -> (Array2<f64>, Array2<f64>) {
-        assert!(n >= 2 * k, "disjoint rotation planes need n >= 2k");
-        assert_eq!(angles.len(), k);
-        let mut y = Array2::<f64>::zeros((n, k));
-        let mut z = Array2::<f64>::zeros((n, k));
-        for (j, &theta) in angles.iter().enumerate() {
-            y[[j, j]] = 1.0;
-            z[[j, j]] = theta.cos();
-            z[[k + j, j]] = theta.sin();
-        }
-        (y, z)
-    }
-
-    /// A horizontal tangent at `Y = [e_0 … e_{k-1}]` (`YᵀH = 0`) is exactly any
-    /// `n×k` matrix whose first `k` rows are zero; fill the rest with a fixed,
-    /// arbitrary pattern so callers get two independent, non-parallel tangents.
-    fn horizontal_tangent_at_identity_block(n: usize, k: usize, seed: f64) -> Array2<f64> {
-        let mut h = Array2::<f64>::zeros((n, k));
-        for r in k..n {
-            for c in 0..k {
-                h[[r, c]] = ((r * k + c) as f64 + seed).sin();
-            }
-        }
-        h
-    }
-
-    /// `GrassmannManifold::parallel_transport`'s `k > 1` branch (the
-    /// Edelman-Arias-Smith closed form) had no direct test anywhere in this
-    /// crate: every existing test here exercises `exp_map`/`log_map`/VJPs, not
-    /// transport. Check the two properties the doc comment on that formula
-    /// claims — canonical-metric isometry and landing back in the horizontal
-    /// tangent space at the far endpoint — on a genuine `k=2` geodesic (not the
-    /// `k=1` sphere-delegation special case).
-    #[test]
-    fn parallel_transport_k_gt_1_preserves_inner_product_and_horizontality() {
-        let gr = GrassmannManifold::new(2, 6).expect("Gr(2,6)");
-        let (y, z) = frames_with_angles(6, 2, &[0.4, 0.9]);
-        let path = path2(flat(&y).view(), flat(&z).view());
-
-        let h1 = horizontal_tangent_at_identity_block(6, 2, 0.0);
-        let h2 = horizontal_tangent_at_identity_block(6, 2, 1.7);
-
-        let t1 = gr
-            .parallel_transport(path.view(), flat(&h1).view())
-            .expect("Γ(H1)");
-        let t2 = gr
-            .parallel_transport(path.view(), flat(&h2).view())
-            .expect("Γ(H2)");
-
-        // Canonical (Frobenius) metric is the ambient identity here, so the
-        // isometry check is a plain dot product on the flattened frames.
-        let before = dot(flat(&h1).view(), flat(&h2).view());
-        let after = dot(t1.view(), t2.view());
-        assert!(
-            (before - after).abs() <= 1e-9 * before.abs().max(1.0),
-            "not an isometry: ⟨H1,H2⟩={before:.12e}, ⟨ΓH1,ΓH2⟩={after:.12e}"
-        );
-
-        // Horizontality at Z: ZᵀΓ(H) must vanish (transport lands in the
-        // horizontal tangent space at the far endpoint, not merely tangent).
-        let t1_mat = from_flat(t1.view(), 6, 2).expect("ΓH1 as n×k");
-        let zt_t1 = z.t().dot(&t1_mat);
-        for v in zt_t1.iter() {
-            assert!(
-                v.abs() < 1e-9,
-                "ΓH1 is not horizontal at Z: ZᵀΓH1 has entry {v:.3e}"
-            );
-        }
-    }
-
-    /// The manifold-agnostic geodesic-velocity sign identity
-    /// `Γ_{Y→Z}(log_Y Z) = −log_Z Y`, checked elsewhere for `sphere.rs` and
-    /// `spd.rs`, on the genuine `k=2` transport formula.
-    #[test]
-    fn parallel_transport_k_gt_1_matches_geodesic_velocity_identity() {
-        let gr = GrassmannManifold::new(2, 6).expect("Gr(2,6)");
-        let (y, z) = frames_with_angles(6, 2, &[0.5, 1.1]);
-        let y_flat = flat(&y);
-        let z_flat = flat(&z);
-        let forward = path2(y_flat.view(), z_flat.view());
-
-        let v_y_to_z = gr.log_map(y_flat.view(), z_flat.view()).expect("log_Y(Z)");
-        let v_z_to_y = gr.log_map(z_flat.view(), y_flat.view()).expect("log_Z(Y)");
-        let transported = gr
-            .parallel_transport(forward.view(), v_y_to_z.view())
-            .expect("Γ(log_Y Z)");
-
-        for (i, (&t, &v)) in transported.iter().zip(v_z_to_y.iter()).enumerate() {
-            assert!(
-                (t + v).abs() <= 1e-8 * v.abs().max(1.0),
-                "component {i}: Γ(log_Y Z)={t:.12e}, −log_Z Y={:.12e}",
-                -v
-            );
-        }
-    }
-
-    /// Round trip `Y→Z→Y` must recover the original horizontal tangent.
-    #[test]
-    fn parallel_transport_k_gt_1_round_trip_is_identity() {
-        let gr = GrassmannManifold::new(2, 6).expect("Gr(2,6)");
-        let (y, z) = frames_with_angles(6, 2, &[0.3, 0.8]);
-        let y_flat = flat(&y);
-        let z_flat = flat(&z);
-        let forward = path2(y_flat.view(), z_flat.view());
-        let backward = path2(z_flat.view(), y_flat.view());
-
-        let h = horizontal_tangent_at_identity_block(6, 2, 0.6);
-        let out = gr
-            .parallel_transport(forward.view(), flat(&h).view())
-            .expect("Γ_{Y→Z}(H)");
-        let back = gr
-            .parallel_transport(backward.view(), out.view())
-            .expect("Γ_{Z→Y}(Γ_{Y→Z}(H))");
-
-        let h_flat = flat(&h);
-        for (i, (&b, &orig)) in back.iter().zip(h_flat.iter()).enumerate() {
-            assert!(
-                (b - orig).abs() <= 1e-8 * orig.abs().max(1.0),
-                "component {i}: round-trip {b:.12e} vs original {orig:.12e}"
-            );
-        }
-    }
-
-    /// `Gr(1,n)`'s sphere-delegation branch flips the sign of the path's last
-    /// row when the raw representatives land in opposite hemispheres (see the
-    /// doc comment on `GrassmannManifold::parallel_transport`), because a line
-    /// is represented by ±q and the horizontal tangent space is the same for
-    /// either sign. This had no direct test: transporting the SAME tangent
-    /// along paths to the near (`dot > 0`) and far (`dot < 0`) representative
-    /// of the identical target line must give the identical result, or the
-    /// alignment branch is not doing its job.
-    #[test]
-    fn parallel_transport_gr1n_is_invariant_to_target_representative_sign() {
-        let gr = GrassmannManifold::new(1, 3).expect("Gr(1,3)");
-        let y = array![1.0_f64, 0.0, 0.0];
-        let theta = 0.3_f64;
-        let z_near = array![theta.cos(), theta.sin(), 0.0];
-        let z_far = z_near.mapv(|x| -x);
-        assert!(dot(y.view(), z_near.view()) > 0.0);
-        assert!(dot(y.view(), z_far.view()) < 0.0);
-
-        let h = array![0.0_f64, 0.5, -0.3]; // orthogonal to y: horizontal at y
-
-        let t_near = gr
-            .parallel_transport(path2(y.view(), z_near.view()).view(), h.view())
-            .expect("Γ via near representative");
-        let t_far = gr
-            .parallel_transport(path2(y.view(), z_far.view()).view(), h.view())
-            .expect("Γ via far representative");
-
-        for (i, (&a, &b)) in t_near.iter().zip(t_far.iter()).enumerate() {
-            assert!(
-                (a - b).abs() < 1e-10,
-                "component {i}: near-rep transport {a:.12e} != far-rep transport {b:.12e}"
-            );
         }
     }
 }

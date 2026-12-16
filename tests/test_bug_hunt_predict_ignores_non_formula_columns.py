@@ -20,7 +20,7 @@ Root cause (``crates/gam-pyffi/src/lib.rs``): ``dataset_with_model_schema``
 (the single ingestion point for every predict variant) and ``schema_check``
 passed the *full* prediction frame to ``encode_recordswith_schema``, which
 strict-validates any column that exists in the saved schema. The fix projects
-the frame onto ``prediction_consumable_columns(model)`` first, so columns the
+the frame onto the columns that a prediction reads first, so columns the
 model does not reference are dropped before encoding — mirroring
 mgcv / glm / scikit-learn ``Pipeline`` semantics, where extra columns are
 ignored.

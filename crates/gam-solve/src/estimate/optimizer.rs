@@ -1677,13 +1677,19 @@ where
     } else {
         reml_state.start_curvature_weights()?
     };
-    let rho_resolvability =
+    let mut rho_resolvability =
         crate::estimate::rho_domain::resolvability_domain_and_limit_faces_from_design(
             domain_weights.view(),
             &reml_state.x,
             canonical_shared.as_slice(),
         )
         .map_err(EstimationError::LayoutError)?;
+    // Where every term has lost its penalty. The criterion only rises below it, except along a
+    // penalty whose energy still counts, so a second minimum is looked for here, not at the edge.
+    let least_penalized = rho_resolvability.lower.clone();
+    if let Some((variance, energies)) = reml_state.least_squares_energies() {
+        rho_resolvability.lower_past_energies(variance, &energies);
+    }
     let crate::estimate::rho_domain::ResolvabilityDomain {
         lower: rho_domain_lower,
         upper: rho_domain_upper,
@@ -2044,10 +2050,13 @@ where
             // (`rho_optimizer::probe_face_for_a_lower_basin`, the rule every
             // face probe shares).
             let strategy_result = if first_round && k > 0 {
+                // The energy of a ridge that ended below that would hide every gain of the others.
+                let mut face = least_penalized.clone();
+                face.zip_mut_with(&first.rho, |edge, &rho| *edge = edge.min(rho));
                 let (published, probe) = crate::rho_optimizer::probe_face_for_a_lower_basin(
                     &mut reml_state,
                     first,
-                    rho_model_domain.0.clone(),
+                    face,
                     |state, rho| state.compute_cost(rho),
                     |state, start| run_search(state, &problem.clone().with_initial_rho(start)),
                 )?;

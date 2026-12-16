@@ -934,19 +934,6 @@ impl OuterStationarityCertificate {
         }
     }
 
-    /// A stable label for which stationarity equation certified this point.
-    ///
-    /// Each variant has its own label, so an `AsymptoteRail` certificate is
-    /// never reported as an analytic gradient in the evidence map a reader
-    /// consults to find out which route ran.
-    pub(crate) fn kind_label(&self) -> &'static str {
-        match self {
-            Self::AnalyticGradient { .. } => "analytic_gradient",
-            Self::FixedPoint { .. } => "fixed_point",
-            Self::AsymptoteRail { .. } => "asymptote_rail",
-        }
-    }
-
     /// The certified asymptote rails, when this is an `AsymptoteRail`.
     pub fn rails(&self) -> &[RailCoordinate] {
         match self {
@@ -5884,7 +5871,7 @@ impl UnifiedFitResult {
 
     /// [`Self::reml_score`] made comparable across models by the Tierney-Kadane
     /// normalizer over this fit's penalty null space
-    /// ([`crate::topology_selector::comparable_reml_score`]).
+    /// ([`crate::estimate::comparable_reml_score`]).
     ///
     /// `Ok(None)` when [`Self::reml_score`] is `None`, since the normalizer is a
     /// correction to a criterion and a fit without one has no comparable score,
@@ -5894,9 +5881,9 @@ impl UnifiedFitResult {
         let Some(raw) = self.reml_score() else {
             return Ok(None);
         };
-        crate::topology_selector::comparable_reml_score(
+        crate::estimate::comparable_reml_score(
             raw,
-            self.artifacts.null_space_dim.map(|dim| dim as f64),
+            self.artifacts.null_space_dim,
             self.artifacts.null_space_logdet,
         )
     }
