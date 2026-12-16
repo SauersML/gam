@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **`y ~ 0 + year` fits for counts and for yes/no data.** Without an intercept, the first covariate
+  of a model started with the coefficient that is meant for one. With values as far from zero as a
+  year, the first linear predictor was in the thousands and the fit was refused.
+
 - **`s(x, by=g)` fits when a level of `g` has a single row**, or all its rows at one `x`. Such a level
   has its mean and no curve. The whole model was refused.
 
