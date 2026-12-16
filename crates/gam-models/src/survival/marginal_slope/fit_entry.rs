@@ -2251,10 +2251,6 @@ pub(crate) fn fit_survival_marginal_slope_terms_impl(
             setup.auxiliary_dim(),
         );
 
-        // Survival marginal-slope is a multi-block family with β-dependent
-        // joint Hessian (hazard multipliers depend on current β); the
-        // Wood-Fasiolo PSD invariant that justifies EFS fails here, so
-        // disable fixed-point at plan time.
         let outer_policy = initial_family.outer_derivative_policy(&initial_blocks, options);
         let exact_spatial_outer_tol = kappa_options_ref.rel_tol;
         // `warm_start_from` resumes the outer search that `fit_custom_family` owns on
@@ -2286,7 +2282,6 @@ pub(crate) fn fit_survival_marginal_slope_terms_impl(
             &setup,
             analytic_joint_gradient_available,
             analytic_joint_hessian_available,
-            true,
             Some(walk_signals.clone()),
             outer_policy,
             |theta, specs: &[TermCollectionSpec], designs: &[TermCollectionDesign], provenance| {
@@ -2534,13 +2529,6 @@ pub(crate) fn fit_survival_marginal_slope_terms_impl(
                     hessian: selection.result.outer_hessian.clone(),
                     mode: selection,
                 })
-            },
-            |_, _, _| {
-                Err::<ExactJointEfsEvaluation<CustomFamilyJointHyperModeSelection>, _>(
-                    ExactJointRefusal::Reason(
-                        "survival marginal-slope EFS callback invoked even though fixed-point optimization is disabled for beta-dependent exact curvature".to_string(),
-                    ),
-                )
             },
             crate::marginal_slope_shared::make_beta_seed_validator(&pending_beta_seed),
         )

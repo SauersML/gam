@@ -966,7 +966,7 @@ fn fit_latent_baseline_axes<F: LatentBaselineChartFamily + crate::custom_family:
     options: &BlockwiseFitOptions,
 ) -> Result<(UnifiedFitResult, F, SurvivalBaselineConfig), FitFailure> {
     use crate::fit_orchestration::drivers::{
-        ExactJointEfsEvaluation, ExactJointEvaluation, ExactJointHyperSetup, SpatialFitProvenance,
+        ExactJointEvaluation, ExactJointHyperSetup, SpatialFitProvenance,
         optimize_spatial_length_scale_exact_joint_typed,
     };
     let penalty_counts: Vec<usize> = seed_blocks
@@ -1106,7 +1106,6 @@ fn fit_latent_baseline_axes<F: LatentBaselineChartFamily + crate::custom_family:
         &setup,
         true,
         analytic_outer_hessian_available,
-        true,
         Some(walk_signals),
         outer_policy,
         // The final fit: the solver's error is carried whole (#2937). The family
@@ -1195,20 +1194,6 @@ fn fit_latent_baseline_axes<F: LatentBaselineChartFamily + crate::custom_family:
                 hessian,
                 mode: selection,
             })
-        },
-        // The latent route disables the fixed-point optimizer (the call above
-        // passes `disable_fixed_point = true`), so an EFS evaluation is a contract
-        // violation. It is refused here rather than served from a second seed
-        // policy.
-        |_, _: &[TermCollectionSpec], _: &[TermCollectionDesign]| {
-            Err::<
-                ExactJointEfsEvaluation<crate::custom_family::CustomFamilyJointHyperModeSelection>,
-                _,
-            >(
-                "latent survival EFS callback invoked even though fixed-point optimization is disabled for this exact joint route"
-                    .to_string()
-                    .into(),
-            )
         },
         crate::marginal_slope_shared::make_beta_seed_validator(&pending_beta_seed),
     )?;
