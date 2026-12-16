@@ -16,8 +16,8 @@
 //!                                 directional-coefficient free functions every
 //!                                 family builds on.
 //! - [`location_scale`]          — the `BinomialLocationScaleFamily`: its inherent
-//!                                 math impl and the `CustomFamily` /
-//!                                 `CustomFamilyGenerative` implementations.
+//!                                 math impl and the `CustomFamily`
+//!                                 implementation.
 //! - [`location_scale_workspace`]— the `BinomialLocationScaleHessianWorkspace`
 //!                                 (direction keys/eta/coeff carriers and the
 //!                                 exact-Newton joint-Hessian workspace impl).
@@ -28,7 +28,7 @@
 //! - [`wiggle_custom_family`]    — the wiggle family's `CustomFamily`
 //!                                 implementation.
 //! - [`wiggle_workspace`]        — the wiggle family's exact-Newton Hessian
-//!                                 workspace and its `CustomFamilyGenerative` impl.
+//!                                 workspace.
 
 // Forward the parent gamlss flat namespace down to every sub-concern so their
 // `use super::*;` resolves the cross-stack symbols, exactly as this module's

@@ -19,17 +19,15 @@
 //!                                `exp_sigma` derivative helper.
 //! - [`location_scale`]         — the `GaussianLocationScaleFamily` itself: its
 //!                                inherent math impl, the channel-Hessian view,
-//!                                and the `CustomFamily` / `CustomFamilyGenerative`
-//!                                implementations.
+//!                                and the `CustomFamily` implementation.
 //! - [`row_coeff_operator`]     — the matrix-free `RowCoeffOperator` /
 //!                                `DesignTwoBlockRowCoeffOperator` HyperOperators,
 //!                                the Gaussian exact-Newton Hessian workspace, and
 //!                                the two-block operator constructors.
 //! - [`wiggle`]                 — the `GaussianLocationScaleWiggleFamily` variant
 //!                                (geometry, row pieces, inherent math, directional
-//!                                coefficients, `CustomFamily` /
-//!                                `CustomFamilyGenerative` impls, and its Hessian
-//!                                workspace).
+//!                                coefficients, the `CustomFamily` impl, and its
+//!                                Hessian workspace).
 //! - [`binomial_mean_wiggle`]   — the `BinomialMeanWiggleFamily` mean-only wiggle
 //!                                family and its workspace.
 //! - [`binomial_locscale_decl`] — the `BinomialLocationScaleFamily` struct
