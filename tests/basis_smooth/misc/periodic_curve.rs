@@ -197,14 +197,13 @@ fn every_cyclic_spelling_builds_one_periodic_basis() {
         "s(t, bs=cyclic, k=9, period=2*pi)",
         "s(t, periodic=true, k=9, period=2*pi)",
         "cyclic(t, k=9, period=2*pi)",
-        "cyclic(t, k=9, period=6.283185307179586)",
-        "cyclic(t, k=9, period_start=0, period_end=2*pi)",
-        "cyclic(t, k=9, period_start=0, period_end=6.283185307179586)",
+        "cyclic(t, k=9, origin=0, period=2*pi)",
+        "cyclic(t, k=9, origin=0, period=6.283185307179586)",
     ] {
         assert_eq!(shape(term), (turn, 9), "`{term}`");
     }
-    let default = shape("cyclic(t, period_start=0, period_end=2*pi)");
-    assert_eq!(shape("s(t, periodic=true, period_start=0, period_end=2*pi)"), default);
+    let default = shape("cyclic(t, origin=0, period=2*pi)");
+    assert_eq!(shape("s(t, periodic=true, origin=0, period=2*pi)"), default);
     assert_eq!(shape("cyclic(t, k=9)"), ((0.0, 5.0), 9));
     let refused = term_spec("y ~ s(t, type=periodic, k=9, period=1)", &data).expect_err("type=");
     assert!(refused.contains("use `bs`"), "{refused}");

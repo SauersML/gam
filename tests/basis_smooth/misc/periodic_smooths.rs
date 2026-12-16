@@ -47,7 +47,7 @@ fn circle_smooths_recover_the_truth() {
         ("y ~ s(t, periodic=true, period=2*pi, k=30)", |t| (4.0 * t[0]).sin()),
         ("y ~ s(t, periodic=true, period=2*pi, k=40)", pulse),
         ("y ~ s(t, periodic=true, period=2*pi, k=20)", |_| 3.5),
-        ("y ~ cyclic(t, period_start=0, period_end=2*pi)", WAVE),
+        ("y ~ cyclic(t, origin=0, period=2*pi)", WAVE),
         ("y ~ cyclic(t, k=8, period=2*pi)", COSINE),
         ("y ~ s(t, bs=cyclic, period=2*pi)", WAVE),
     ];
@@ -63,12 +63,8 @@ fn circle_smooths_recover_the_truth() {
 #[test]
 fn cylinder_and_torus_smooths_recover_the_truth() {
     let cases: [(&str, Truth); 6] = [
-        ("y ~ te(t, h, bc=['periodic', 'natural'], period=[2*pi, None], k=5)", TUBE),
-        (
-            "y ~ te(t, h, bc=['periodic', 'natural'], periods=[2*pi, None], \
-             origins=[0, None], k=5)",
-            TUBE,
-        ),
+        ("y ~ te(t, h, period=[2*pi, None], k=5)", TUBE),
+        ("y ~ te(t, h, period=[2*pi, None], origin=[0, None], k=5)", TUBE),
         ("y ~ s(t, h, periodic=[0], period=[2*pi, None], k=6)", TUBE),
         ("y ~ te(t, h, periodic=[0], period=[2*pi, None], k=6)", |p| p[0].cos() * p[1]),
         ("y ~ te(t, h, periodic=[0], period=[2*pi, None], k=6)", |p| p[0].cos()),
@@ -81,7 +77,7 @@ fn cylinder_and_torus_smooths_recover_the_truth() {
         assert_recovery(&["t", "h"], &cylinder(angles, heights), &cylinder(7, 3), 0.05, &cases);
     }
     let cases: [(&str, Truth); 2] = [
-        ("y ~ te(u, v, bc=['periodic', 'periodic'], period=[2*pi, 2*pi], k=5)", DOUGHNUT),
+        ("y ~ te(u, v, period=[2*pi, 2*pi], k=5)", DOUGHNUT),
         ("y ~ s(u, v, periodic=[0,1], period=[2*pi, 2*pi], k=6)", DOUGHNUT),
     ];
     assert_recovery(&["u", "v"], &torus(20), &torus(7), 0.05, &cases);
@@ -97,11 +93,11 @@ fn circle_smooths_wrap_at_their_period() {
         ("s(t, periodic=true, period=2*pi, origin=-3.141592653589793)", -PI, TAU, 1.0),
         ("s(t, periodic=true, period=2*pi)", 0.0, TAU, 0.5),
         ("cyclic(t, k=10, period=2*pi)", 0.0, TAU, 0.8),
-        ("cyclic(t, k=10, period_start=0, period_end=2*pi)", 0.0, TAU, 0.8),
+        ("cyclic(t, k=10, origin=0, period=2*pi)", 0.0, TAU, 0.8),
         // The observed range is the period of a smooth that names none.
         ("cyclic(t)", 2.0, 3.0, 1.0),
         ("duchon(t, periodic=true, k=8)", 2.0, 3.0, 1.0),
-        ("duchon(t, cyclic=true, k=18)", 0.0, TAU, 1.0),
+        ("duchon(t, periodic=true, k=18)", 0.0, TAU, 1.0),
     ];
     for (term, origin, period, share) in cases {
         let mut rng = TestRng::new(11);
@@ -136,13 +132,13 @@ fn circle_smooths_wrap_at_their_period() {
 fn cylinder_and_torus_smooths_wrap() {
     let cases: [(&str, Vec<Vec<f64>>, Truth, &[[f64; 2]]); 2] = [
         (
-            "y ~ te(a, b, bc=['periodic', 'natural'], period=[2*pi, None], k=5)",
+            "y ~ te(a, b, period=[2*pi, None], k=5)",
             cylinder(20, 6),
             TUBE,
             &[[-2.0, 0.0], [-1.0, 0.0], [1.0, 0.0], [2.0, 0.0]],
         ),
         (
-            "y ~ te(a, b, bc=['periodic', 'periodic'], period=[2*pi, 2*pi], k=5)",
+            "y ~ te(a, b, period=[2*pi, 2*pi], k=5)",
             torus(16),
             DOUGHNUT,
             &[[1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [-1.0, -1.0], [2.0, -2.0]],
@@ -177,9 +173,8 @@ fn a_cyclic_fit_does_not_depend_on_where_the_period_starts() {
     let data = dataset(&[("t", &t), ("y", &y)]);
     let angles: Vec<f64> = grid(120).iter().map(|u| TAU * u).collect();
     let curve = |knots: f64| {
-        let start = knots * TAU / 8.0;
-        let end = start + TAU;
-        let formula = format!("y ~ cyclic(t, k=8, period_start={start}, period_end={end})");
+        let origin = knots * TAU / 8.0;
+        let formula = format!("y ~ cyclic(t, k=8, origin={origin}, period=2*pi)");
         eta_at(&fit_standard(&formula, &data, &config("gaussian")), 2, &[(0, &angles)])
     };
     let first = curve(0.0);
@@ -224,11 +219,10 @@ fn cylinder_smooths_recover_a_probability_and_a_rate() {
 fn incomplete_periods_are_refused() {
     let data = dataset(&[("t", &grid(60)), ("h", &grid(60)), ("y", &grid(60))]);
     for (term, reason) in [
-        ("s(t, periodic=true)", "requires an explicit period"),
+        ("s(t, periodic=true)", "period"),
         ("te(t, h, periodic=[0])", "period"),
-        ("te(t, h, bc=['periodic', 'natural'])", "period"),
         ("s(t, periodic=true, period=1, k=12, degree=0)", "degree=0"),
-        ("cyclic(t, period_start=0, period_end=banana)", "period_end"),
+        ("cyclic(t, period=banana)", "period"),
         ("cyclic(t, perdiod=1)", "`perdiod`"),
     ] {
         let error = refusal(&format!("y ~ {term}"), &data);

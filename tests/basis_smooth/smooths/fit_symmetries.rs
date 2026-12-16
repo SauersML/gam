@@ -130,7 +130,7 @@ fn a_radial_smooth_does_not_depend_on_the_origin_and_the_axes() {
         [turn(cos, -sin), turn(sin, cos)]
     };
     let moved = |points: &[Vec<f64>; 2], by: f64| [0, 1].map(|j| each(&points[j], |x| x + by));
-    for terms in ["duchon(x, z, k=49)", "duchon(x, z)", "thinplate(x, z)", "matern(x, z)"] {
+    for terms in ["duchon(x, z, k=49)", "duchon(x, z)", "tps(x, z)", "matern(x, z)"] {
         let base = curve(terms, &cloud, &y, &probes);
         for angle in [0.4, FRAC_PI_3, 2.2] {
             let other = curve(terms, &turned(&cloud, angle), &y, &turned(&probes, angle));

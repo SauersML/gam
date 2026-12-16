@@ -19,7 +19,7 @@ struct Case {
 fn gaussian_smooths_need_few_inner_fits() {
     for case in [
         Case {
-            term: "smooth(x)",
+            term: "s(x)",
             truth: |x, _| (5.0 * x).sin() + 0.5 * x,
             n: 400,
             sd: 0.2,
@@ -28,7 +28,7 @@ fn gaussian_smooths_need_few_inner_fits() {
             inner_fits: 200,
         },
         Case {
-            term: "thinplate(x, z)",
+            term: "tps(x, z)",
             truth: |x, z| (-((x - 0.5).powi(2) + (z - 0.5).powi(2)) / 0.1).exp(),
             n: 1200,
             sd: 0.1,

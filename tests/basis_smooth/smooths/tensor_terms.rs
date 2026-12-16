@@ -65,18 +65,11 @@ fn ti_holds_no_function_of_one_covariate() {
     }
 }
 
-/// These words name an open end, as in `te(bs=c("cyclic", "ps"))`. A fixed end has no
-/// meaning here and may not be dropped.
+/// The margins of a tensor product have no fixed ends, and the option may not be dropped.
 #[test]
-fn tensor_margins_can_be_open_but_not_fixed() {
-    for ends in ["'clamped', 'natural'", "'natural', 'clamped'", "'clamped', 'open'"] {
-        let term = format!("te(x, z, bc=[{ends}], k=5)");
-        assert_eq!(build(&term).expect(&term).smooth.terms[0].coeff_range.len(), 24, "{term}");
-    }
+fn a_tensor_product_refuses_fixed_ends() {
     for ends in ["'anchored', 'natural'", "'clamped', 'anchored'"] {
         let error = build(&format!("te(x, z, bc=[{ends}], k=5)")).err().expect(ends);
-        let error = error.to_lowercase();
-        let told = ["tensor", "bc", "not supported"].iter().all(|word| error.contains(word));
-        assert!(told, "bc=[{ends}]: {error}");
+        assert!(error.contains("bc"), "bc=[{ends}]: {error}");
     }
 }

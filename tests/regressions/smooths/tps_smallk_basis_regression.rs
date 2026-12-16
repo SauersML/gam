@@ -88,7 +88,7 @@ fn a_thin_plate_spline_of_six_covariates_keeps_its_kernel() {
         names.into_iter().zip(columns.iter().map(Vec::as_slice)).collect();
     named.push(("y", &y));
     let data = dataset(&named);
-    let spec = term_spec("y ~ thinplate(a, b, c, d, e, f, centers=6)", &data).expect("a smooth");
+    let spec = term_spec("y ~ tps(a, b, c, d, e, f, centers=6)", &data).expect("a smooth");
     let design = build_term_collection_design(data.values.view(), &spec).expect("a design");
     let columns = design.smooth.term_designs[0].to_dense();
     let centered = &columns - &(columns.sum_axis(Axis(0)) / 767.0);

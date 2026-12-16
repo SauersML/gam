@@ -32,7 +32,7 @@ fn gaussian_smooth_fit_exposes_conditional_covariance() {
 
     let data = dataset(&[("x", &x), ("y", &y)]);
 
-    let fit = fit_standard("y ~ smooth(x)", &data, &config("gaussian"));
+    let fit = fit_standard("y ~ s(x)", &data, &config("gaussian"));
 
     let p = fit.fit.beta.len();
     let cov = fit

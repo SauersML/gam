@@ -165,7 +165,7 @@ fn a_smooth_of_a_few_points_on_a_line_is_that_line() {
 fn a_smooth_of_a_constant_response_is_that_constant() {
     let x: Vec<f64> = grid(61)[..60].iter().map(|u| TAU * u).collect();
     let data = dataset(&[("x", &x), ("y", &[1.7; 60])]);
-    for term in ["cyclic(x, period_start=0, period_end=2*pi)", "s(x)"] {
+    for term in ["cyclic(x, origin=0, period=2*pi)", "s(x)"] {
         let fit = fit_standard(&format!("y ~ {term}"), &data, &config("gaussian"));
         for value in eta_at(&fit, 2, &[(0, &x)]) {
             assert!((value - 1.7).abs() < 1e-8, "{term}: {value}");
@@ -203,7 +203,7 @@ fn prediction_rows_that_are_not_finite_are_refused() {
         ("s(t, periodic=true, period=2*pi)", 1),
         ("te(t, h, periodic=[0], period=[2*pi, None], k=5)", 2),
         ("sphere(h, t, k=20, radians=true)", 2),
-        ("sphere(h, t, degree=4, radians=true)", 2),
+        ("sphere(h, t, max_degree=4, radians=true)", 2),
     ] {
         let fit = fit_standard(&format!("y ~ {term}"), &data, &config("gaussian"));
         for column in 0..width {

@@ -1,4 +1,4 @@
-//! Regression: a plain `thinplate(x1, x2)` smooth cannot be
+//! Regression: a plain `tps(x1, x2)` smooth cannot be
 //! fit through the formula entry point on ordinary 2-D data.
 //!
 //! `thinplate(...)` is advertised in the README ("radial smooths in arbitrary
@@ -87,7 +87,7 @@ fn thinplate_formula_fit_succeeds_on_ordinary_2d_data() {
 
     // This currently returns Err with the radial-collision message described
     // in the module docs. A working thin-plate fit returns Ok.
-    let fit = fit_standard("y ~ thinplate(x1, x2)", &data, &config("gaussian"));
+    let fit = fit_standard("y ~ tps(x1, x2)", &data, &config("gaussian"));
 
     // Predict on an interior grid and sanity-check the fit is finite and not
     // collapsed to a constant. A capable thin-plate smooth recovers a plane

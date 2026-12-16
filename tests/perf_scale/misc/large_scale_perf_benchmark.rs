@@ -77,7 +77,7 @@ fn large_scale_perf_periodic_1d_n1m() {
     let theta = angles(1_000_000);
     let y: Vec<f64> =
         theta.iter().map(|t| 0.5 + 0.4 * t.cos() - 0.2 * (2.0 * t).sin()).collect();
-    let formula = "y ~ cyclic(theta, period_start=0, period_end=6.283185307179586)";
+    let formula = "y ~ cyclic(theta, origin=0, period=6.283185307179586)";
     time_fit(formula, &dataset(&[("theta", &theta), ("y", &y)]), "gaussian");
 }
 
@@ -124,7 +124,7 @@ fn large_scale_perf_mixed_three_smooths_n100k() {
         .collect();
     let columns: [(&str, &[f64]); 5] =
         [("theta", &theta), ("x", &x), ("lat", &lat), ("lon", &lon), ("y", &y)];
-    let formula = "y ~ cyclic(theta, period_start=0, period_end=6.283185307179586) \
+    let formula = "y ~ cyclic(theta, origin=0, period=6.283185307179586) \
                    + s(x, bc=anchored) + sphere(lat, lon, method=harmonic, max_degree=3)";
     time_fit(formula, &dataset(&columns), "gaussian");
 }

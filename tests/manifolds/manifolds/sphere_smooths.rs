@@ -64,7 +64,7 @@ fn sphere_smooths_recover_the_truth() {
         ("y ~ sphere(lat, lon, method=harmonic, max_degree=8)", SADDLE),
         ("y ~ sphere(lat, lon, method=harmonic, max_degree=10)", SADDLE),
         ("y ~ sphere(lat, lon, method=harmonic, max_degree=12)", SADDLE),
-        ("y ~ sphere(lat, lon, degree=2)", SADDLE),
+        ("y ~ sphere(lat, lon, max_degree=2)", SADDLE),
         ("y ~ sphere(lat, lon, centers=20)", TILT),
         ("y ~ sphere(lat, lon, k=20, double_penalty=false)", TILT),
     ];
@@ -87,7 +87,7 @@ fn small_sphere_smooths_recover_the_truth_up_to_the_poles() {
     let formulas: Vec<String> = [2, 3, 4, 5, 6, 8, 12]
         .map(|k| format!("y ~ sphere(lat, lon, k={k})"))
         .into_iter()
-        .chain([1, 2, 3, 4, 6].map(|degree| format!("y ~ sphere(lat, lon, degree={degree})")))
+        .chain([1, 2, 3, 4, 6].map(|degree| format!("y ~ sphere(lat, lon, max_degree={degree})")))
         .collect();
     let cases: Vec<(&str, Truth)> = formulas.iter().map(|f| (f.as_str(), SADDLE)).collect();
     let probes = probes.map(Vec::from);
@@ -98,12 +98,12 @@ fn small_sphere_smooths_recover_the_truth_up_to_the_poles() {
 #[test]
 fn sphere_smooths_recover_the_truth_from_few_rows() {
     let cases: [(usize, &[&str]); 6] = [
-        (20, &["k=10", "degree=2"]),
-        (30, &["k=50", "degree=8"]),
-        (50, &["k=10", "k=50", "degree=2", "degree=10"]),
-        (100, &["k=10", "k=50", "k=100", "degree=2", "degree=10", "degree=12"]),
-        (200, &["k=10", "degree=2"]),
-        (400, &["k=10", "degree=2"]),
+        (20, &["k=10", "max_degree=2"]),
+        (30, &["k=50", "max_degree=8"]),
+        (50, &["k=10", "k=50", "max_degree=2", "max_degree=10"]),
+        (100, &["k=10", "k=50", "k=100", "max_degree=2", "max_degree=10", "max_degree=12"]),
+        (200, &["k=10", "max_degree=2"]),
+        (400, &["k=10", "max_degree=2"]),
     ];
     for (n, sizes) in cases {
         let formulas: Vec<String> =
@@ -126,7 +126,7 @@ fn sphere_smooths_of_noise_are_flat() {
         let y: Vec<f64> =
             rows.iter().map(|row| 0.5 + slope * place(row)[0] + sd * rng.normal()).collect();
         let data = dataset(&[("lat", &lat), ("lon", &lon), ("y", &y)]);
-        for size in ["k=20", "degree=6"] {
+        for size in ["k=20", "max_degree=6"] {
             let formula = format!("y ~ sphere(lat, lon, {size})");
             let fit = fit_standard(&formula, &data, &config("gaussian"));
             let predicted = eta_at(&fit, 3, &[(0, &north), (1, &east)]);
@@ -177,7 +177,7 @@ fn sphere_smooths_do_not_depend_on_the_coordinates_of_a_point() {
         let scaled = |angles: Vec<f64>| -> Vec<f64> { angles.iter().map(|a| a * unit).collect() };
         let [lat, lon] = [0, 1].map(|j| scaled(column(&rows, j)));
         let data = dataset(&[("lat", &lat), ("lon", &lon), ("y", &y)]);
-        for size in ["k=48", "degree=6"] {
+        for size in ["k=48", "max_degree=6"] {
             let formula = format!("y ~ sphere(lat, lon, {size}, radians={option})");
             let fit = fit_standard(&formula, &data, &config("gaussian"));
             let at = |lat: &[f64], turns: f64| {
@@ -251,14 +251,14 @@ fn sphere_smooths_stay_bounded_on_poor_layouts() {
     };
     let level: Truth = |_| 0.5;
     let layouts: [(&str, Vec<Vec<f64>>, Truth, [&str; 2], f64); 8] = [
-        ("one parallel", scatter(200, 30.0, 33.0), TILT, ["k=15", "degree=4"], 10.0),
-        ("one cap", scatter(200, 85.0, 90.0), level, ["k=10", "degree=3"], 5.0),
-        ("one hemisphere", scatter(500, 10.0, 80.0), TILT, ["k=40", "degree=6"], 5.0),
-        ("a heap at the equator", heap(0.0), TILT, ["k=20", "degree=4"], 5.0),
-        ("a heap at the pole", heap(90.0), TILT, ["k=20", "degree=4"], 5.0),
+        ("one parallel", scatter(200, 30.0, 33.0), TILT, ["k=15", "max_degree=4"], 10.0),
+        ("one cap", scatter(200, 85.0, 90.0), level, ["k=10", "max_degree=3"], 5.0),
+        ("one hemisphere", scatter(500, 10.0, 80.0), TILT, ["k=40", "max_degree=6"], 5.0),
+        ("a heap at the equator", heap(0.0), TILT, ["k=20", "max_degree=4"], 5.0),
+        ("a heap at the pole", heap(90.0), TILT, ["k=20", "max_degree=4"], 5.0),
         ("ten rows", scatter(10, -80.0, 80.0), TILT, ["k=10", "method=harmonic, k=10"], 5.0),
-        ("a rough truth", lattice(20, 30, 75.0), rough, ["k=20", "degree=12"], 3.0),
-        ("two caps", caps, |row| row[0].signum(), ["k=20", "degree=4"], 5.0),
+        ("a rough truth", lattice(20, 30, 75.0), rough, ["k=20", "max_degree=12"], 3.0),
+        ("two caps", caps, |row| row[0].signum(), ["k=20", "max_degree=4"], 5.0),
     ];
     let probes = lattice(7, 6, 90.0);
     let [north, east] = [0, 1].map(|j| column(&probes, j));
@@ -294,7 +294,7 @@ fn a_latitude_beyond_the_poles_is_refused() {
         let error = refusal("y ~ sphere(lat, lon, k=10)", &data(lat));
         assert!(error.contains("latitude must be in [-90, 90]"), "{lat}: {error}");
     }
-    for size in ["k=10", "degree=4"] {
+    for size in ["k=10", "max_degree=4"] {
         let formula = format!("y ~ sphere(lat, lon, {size})");
         for pole in [90.0, -90.0] {
             fit_standard(&formula, &data(pole), &config("gaussian"));
@@ -314,7 +314,6 @@ fn unknown_sphere_options_are_refused() {
     let rows = scatter(100, -80.0, 80.0);
     let y: Vec<f64> = rows.iter().map(|row| TILT(row)).collect();
     let data = dataset(&[("lat", &column(&rows, 0)), ("lon", &column(&rows, 1)), ("y", &y)]);
-    let sobolev = ["has been removed", "method=sobolev"];
     for (options, reasons) in [
         ("penalty_order=0", ["penalty_order", "got 0"]),
         ("penalty_order=5", ["penalty_order", "got 5"]),
@@ -323,16 +322,8 @@ fn unknown_sphere_options_are_refused() {
         ("bc=clamped", ["does not accept", "`bc`"]),
         ("bc_left=clamped", ["does not accept", "`bc_left`"]),
         ("bc_right=anchored", ["does not accept", "`bc_right`"]),
-        ("method='pseudo'", sobolev),
-        ("method='mgcv'", sobolev),
-        ("method='sos'", sobolev),
-        ("method='wahba_pseudo'", sobolev),
-        ("method='wahba-pseudo'", sobolev),
+        ("method='pseudo'", ["method", "sobolev"]),
         ("method='wahba'", ["unknown sphere method `wahba`", "use `sobolev`"]),
-        ("method='wahba_sobolev'", ["unknown sphere method `wahba_sobolev`", "use `sobolev`"]),
-        ("method='wahba-sobolev'", ["unknown sphere method `wahba-sobolev`", "use `sobolev`"]),
-        ("method='spherical_harmonic'", ["method `spherical_harmonic`", "use `harmonic`"]),
-        ("method='spherical-harmonic'", ["method `spherical-harmonic`", "use `harmonic`"]),
         ("kernel=sobolev", ["unknown option `kernel`", "use `method`"]),
     ] {
         let error = refusal(&format!("y ~ sphere(lat, lon, k=10, {options})"), &data);

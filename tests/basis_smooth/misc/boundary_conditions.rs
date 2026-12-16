@@ -72,13 +72,12 @@ fn every_name_of_an_end_condition_builds_the_same_smooth() {
         serde_json::to_string(&spec.smooth_terms[0].basis).expect("the basis as JSON")
     };
     let names = [
-        vec!["bc_left=clamped", "left_bc=clamped", "start_bc=clamped"],
-        vec!["bc_right=clamped", "right_bc=clamped", "end_bc=clamped"],
+        vec!["bc_left=clamped", "bc_left=clamped, bc_right=free"],
+        vec!["bc_right=clamped", "bc_left=free, bc_right=clamped"],
         vec!["bc=clamped", "bc_left=clamped, bc_right=clamped"],
         vec![
             "bc=anchored",
             "bc_left=anchored, bc_right=anchored",
-            "start_bc=anchored, end_bc=anchored",
             "bc=anchored, anchor_left=0, anchor_right=0",
         ],
     ];

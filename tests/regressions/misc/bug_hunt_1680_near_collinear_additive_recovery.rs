@@ -98,7 +98,7 @@ fn gen_data(n: usize, seed: u64) -> (gam::data::EncodedDataset, Vec<RowPoint>) {
 /// Fit the 4-smooth additive Gaussian model and return predicted means at `pts`.
 fn fit_and_predict(data: &gam::data::EncodedDataset, pts: &[RowPoint]) -> Vec<f64> {
     let cfg = FitConfig::default();
-    let fit = fit_standard("y ~ smooth(x1)+smooth(x2)+smooth(x3)+smooth(x4)", data, &cfg);
+    let fit = fit_standard("y ~ s(x1)+s(x2)+s(x3)+s(x4)", data, &cfg);
 
     let idx = |name: &str| {
         data.headers
@@ -144,7 +144,7 @@ fn near_collinear_is_basis_richness_not_collinearity() {
     const SEEDS: [u64; 4] = [0, 1, 2, 3];
     // Same generous threshold as the small-n test: 2× mgcv, far below broken.
     const MAX_MEAN_RMSE: f64 = 0.18;
-    let formula = "y ~ smooth(x1)+smooth(x2)+smooth(x3)+smooth(x4)";
+    let formula = "y ~ s(x1)+s(x2)+s(x3)+s(x4)";
 
     let collinear_test = gen_data(600, 99).1;
     let mut collinear_sum = 0.0;

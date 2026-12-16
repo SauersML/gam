@@ -82,13 +82,13 @@ fn smooths_of_two_covariates_recover_the_truth() {
         ("y ~ te(x, z, k=10)", ridge),
         ("y ~ matern(x, z)", ridge),
         ("y ~ duchon(x, z)", ridge),
-        ("y ~ thinplate(x, z)", ridge),
+        ("y ~ tps(x, z)", ridge),
         ("y ~ s(x, z, bs=\"tps\", k=10)", dome),
         ("y ~ duchon(x, z, power=0.5)", dome),
         ("y ~ s(x) + s(z) + ti(x, z)", parts),
     ];
     assert_recovery(&["x", "z"], &cube(500, 2), &lattice(12), 0.1, &cases);
-    let cases: [(&str, Truth); 2] = [("y ~ matern(x, z)", slope), ("y ~ thinplate(x, z)", slope)];
+    let cases: [(&str, Truth); 2] = [("y ~ matern(x, z)", slope), ("y ~ tps(x, z)", slope)];
     assert_recovery(&["x", "z"], &cube(400, 2), &lattice(12), 0.4, &cases);
 }
 
@@ -101,7 +101,7 @@ fn radial_smooths_on_a_circle_recover_the_truth() {
         0.5 * (1.0 + 0.55 * (-0.5 * away * away).exp()) * x[1]
     };
     let cases: [(&str, Truth); 4] = [
-        ("y ~ thinplate(x, z)", truth),
+        ("y ~ tps(x, z)", truth),
         ("y ~ matern(x, z)", truth),
         ("y ~ duchon(x, z)", truth),
         ("y ~ duchon(x, z, centers=80)", truth),
@@ -120,13 +120,11 @@ fn tensor_products_of_three_covariates_recover_the_truth() {
     let cases: [(&str, Truth); 3] = [
         ("y ~ te(u, v, w, k=4)", truth),
         (
-            "y ~ te(u, v, w, bc=['periodic', 'natural', 'natural'], \
-             period=[2*pi, None, None], k=4)",
+            "y ~ te(u, v, w, period=[2*pi, None, None], k=4)",
             truth,
         ),
         (
-            "y ~ te(u, v, w, bc=['periodic', 'periodic', 'natural'], \
-             period=[2*pi, 2*pi, None], k=4)",
+            "y ~ te(u, v, w, period=[2*pi, 2*pi, None], k=4)",
             truth,
         ),
     ];

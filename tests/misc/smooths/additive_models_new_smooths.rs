@@ -23,13 +23,13 @@ fn sums_of_smooths_recover_the_truth() {
     };
     let cases: [(&str, Truth); 6] = [
         ("y ~ s(x, k=8) + sphere(lat, lon, k=20)", line),
-        ("y ~ s(x, k=10, bc=clamped) + sphere(lat, lon, degree=4)", line),
-        ("y ~ s(t, periodic=true, period=2*pi) + sphere(lat, lon, degree=4)", turn),
+        ("y ~ s(x, k=10, bc=clamped) + sphere(lat, lon, max_degree=4)", line),
+        ("y ~ s(t, periodic=true, period=2*pi) + sphere(lat, lon, max_degree=4)", turn),
         ("y ~ s(x, k=10, bc=anchored) + s(t, periodic=true, period=2*pi)", anchored),
         ("y ~ s(x, k=8) + s(t, periodic=true, period=2*pi) + sphere(lat, lon, k=15)", all),
         (
-            "y ~ cyclic(t, period_start=0, period_end=2*pi) \
-             + s(x, bc_left=anchored, anchor_left=0) + sphere(lat, lon, degree=3)",
+            "y ~ cyclic(t, origin=0, period=2*pi) \
+             + s(x, bc_left=anchored, anchor_left=0) + sphere(lat, lon, max_degree=3)",
             all,
         ),
     ];

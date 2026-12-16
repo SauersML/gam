@@ -57,7 +57,7 @@ fn a_thin_plate_spline_gets_a_slope_penalty_for_each_covariate() {
                 })
                 .collect();
             let data = dataset(&[("x", &x), ("z", &z), ("y", &y)]);
-            let scaled = fit_scaled("thinplate(x, z)", &data, family);
+            let scaled = fit_scaled("tps(x, z)", &data, family);
             let spec = duchon(&scaled);
             assert_eq!((spec.power, &spec.length_scale), (0.0, &None), "{family}");
             assert_eq!(spec.nullspace_order, DuchonNullspaceOrder::Linear, "{family}");
@@ -67,7 +67,7 @@ fn a_thin_plate_spline_gets_a_slope_penalty_for_each_covariate() {
             assert!((0..2).all(|axis| has(PenaltySource::OperatorRelevance { axis })), "{family}");
             assert!(!has(PenaltySource::OperatorTension), "{family}: a slope is counted twice");
 
-            let plain = fit_standard("y ~ thinplate(x, z)", &data, &config(family));
+            let plain = fit_standard("y ~ tps(x, z)", &data, &config(family));
             for (error, fit) in errors.iter_mut().zip([&scaled, &plain]) {
                 let values = eta_at(fit, 3, &[(0, &at[0]), (1, &at[1])]);
                 let squares = values

@@ -72,7 +72,7 @@ fn negative_binomial_generative_noise_uses_estimated_theta_not_seed() {
         .collect();
     let ds = encode_recordswith_inferred_schema(headers, rows).expect("encode negbin dataset");
 
-    let fit = fit_standard("y ~ smooth(x)", &ds, &config("negative-binomial"));
+    let fit = fit_standard("y ~ s(x)", &ds, &config("negative-binomial"));
 
     // Angle 1: the fit recorded the overdispersion theta_hat ~ 3, far above the
     // seed theta = 1. (If this fails the test is mis-set-up, not the bug.)
