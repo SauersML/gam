@@ -222,7 +222,7 @@ class Summary:
         Comparable REML / LAML cost at convergence: :attr:`raw_reml_score`
         with a unit-information prior on the penalty null space in place of a
         flat one, so that a difference between two models does not depend on
-        the units of the data. ``None`` in two cases, each named by
+        the units of the data. ``None`` in three cases, each named by
         :attr:`reml_score_unavailable`, and never replaced by a stand-in value:
 
         - the fit has **no** criterion at all (:attr:`raw_reml_score` is
@@ -230,6 +230,9 @@ class Summary:
           exactly-interpolating Gaussian fit has :math:`\\hat\\varphi = 0`, so
           its restricted likelihood is unbounded and every score derived from
           it is undefined;
+        - the fit obeys inequality constraints (a shape, a bound on a
+          coefficient or an increasing link), and its criterion leaves out what
+          they rule out;
         - the fit has a raw criterion but no penalty null-space metadata, so
           the normalizer cannot be formed and no score comparable across fits
           exists (#2627).
