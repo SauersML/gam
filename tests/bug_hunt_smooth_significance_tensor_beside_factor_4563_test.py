@@ -30,9 +30,7 @@ the number of scales -- which is what selects this route -- does not depend on
 ``n``. To read the sweep count the stop must eventually be denominated against,
 lower the ``gamfit`` logger to DEBUG, since no environment variable does it
 (``pytest -o log_cli=true --log-cli-level=DEBUG`` on this file, then grep for
-``[#4563 multiscale selection]``), or run
-``experiments/smooth_significance_te_beside_factor_4563.py``, which prints the
-record per ``n``.
+``[#4563 multiscale selection]``).
 """
 
 from __future__ import annotations
