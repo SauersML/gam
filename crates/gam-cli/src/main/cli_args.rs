@@ -247,34 +247,38 @@ pub(crate) struct FitArgs {
         value_name = "FORMULA",
         required_unless_present = "request",
         conflicts_with = "request",
-        help = "Model formula, e.g. 'y ~ x + smooth(age) + bounded(mu_hat, min=0, max=1)'",
-        long_help = "Model formula using linear columns and term wrappers.\n\nSupported wrappers:\n- x or linear(x): parametric effect with a zero-centered REML shrinkage ridge that can remove it\n- linear(x, double_penalty=false): opt out of the ridge (unpenalized/MLE parametric effect)\n- linear(x, min=..., max=...): shrunk parametric effect with coefficient box constraints via the active-set solver\n- nonnegative(x) / nonpositive(x): sign-constrained coefficients, shrunk like linear(x)\n- bounded(x, min=..., max=...): bounded linear coefficient with exact interval transform and a REML shrinkage prior toward the null (0 when inside the box, else the box midpoint)\n- bounded(x, ..., prior=\"uniform\"): flat prior on the box of the coefficient, exactly linear(x, min=..., max=..., double_penalty=false): the mode is the constrained MLE and the published coefficient is the truncated posterior mean\n- bounded(x, ..., prior=\"center\"): symmetric interior Beta prior\n- smooth(x), cyclic(x), thinplate(x1, x2), matern(pc1, pc2, ...), te(x, z), group(id), duchon(...)\n\nNumerics:\n- linear columns are centered/scaled internally during fitting for conditioning and then mapped back to the original coefficient scale in summaries, prediction, and saved models\n- linear shrinkage uses each realized effect's function mass and is invariant to coefficient-basis rescaling\n- `bs=cyclic` / `cyclic(x)` uses periodic cubic P-spline boundaries; `duchon(x, cyclic=true)` uses periodic 1D Duchon distances; `bs=duchon` is pure scale-free Duchon by default; add `length_scale=...` only to opt into the hybrid Duchon-Matern variant\n\nExamples:\n- 'y ~ age + smooth(bmi) + group(site)'\n- 'y ~ linear(age, double_penalty=false) + smooth(bmi)'\n- 'y ~ nonnegative(mu_hat) + matern(pc1, pc2, pc3)'\n- 'y ~ s(pc1, pc2, bs=duchon, centers=12)'\n- 'y ~ s(pc1, pc2, bs=duchon, centers=12, length_scale=0.7)'\n- 'y ~ linear(effect, min=0, max=1) + z'\n- 'y ~ bounded(logv_hat, min=0, max=2, target=1, strength=5) + x'"
+        help = "Model formula, e.g. 'y ~ s(age) + group(site)'",
+        long_help = concat!(
+            "Model formula: 'response ~ term + term'.\n\nCommon terms:\n",
+            "  x                        a straight line\n",
+            "  s(x)                     a smooth curve\n",
+            "  s(x, by=site)            one curve per site\n",
+            "  cyclic(hour, period=24)  a curve that wraps around\n",
+            "  te(space, time)          a surface over covariates in different units\n",
+            "  matern(x, y)             a surface over coordinates in the same units\n",
+            "  group(site)              one intercept per site, shrunk toward the mean\n",
+            "  linear(x, min=0)         a slope kept in a range\n",
+            "  link(type=probit)        the link function\n\n",
+            "For survival data the response is Surv(entry, exit, event).\n",
+            "All terms and options: https://github.com/SauersML/gam/blob/main/docs/formulas.md"
+        )
     )]
     pub(crate) formula_positional: Option<String>,
-    /// Fit a second RHS-only formula for the scale/noise block in
-    /// location-scale mode. Pass terms like `smooth(x)` or `1`, not `y ~ ...`.
-    /// This does not change the base mean link; use `link(type=...)` when you
-    /// want a non-default binomial link.
+    /// Terms for the noise level in a location-scale model, such as 's(x)' or '1'. This
+    /// does not change the link of the mean; `link(type=...)` in the main formula does.
     #[arg(long = "predict-noise")]
     pub(crate) predict_noise: Option<String>,
-    /// Secondary RHS-only formula for grouping-varying slope surface(s)
-    /// in the Bernoulli marginal-slope family. Pass terms only, not `y ~ ...`.
-    /// Use additive `slope(z_col, terms...)` declarations for vector-z
-    /// marginal-slope models.
-    /// `linkwiggle(...)` here routes into the anchored score-warp block for
-    /// marginal-slope families.
+    /// Terms for how the effect of the score varies in a marginal-slope model, such as
+    /// 's(age)'. With several scores, add one `slope(SCORE_COLUMN, terms...)` for each.
+    /// `linkwiggle(...)` here bends the score.
     #[arg(long = "slope-formula")]
     pub(crate) slope_formula: Option<String>,
-    /// Column containing the latent score z for the Bernoulli marginal-slope
-    /// family. By default the fit anchors the marginal index on the estimated
-    /// law of the score; the Gaussian closed form is used only when declared
-    /// (`latent_measure = "gaussian"`), and is refused when the score contradicts it.
+    /// Column with the score in a marginal-slope model. By default its distribution is
+    /// estimated from the data.
     #[arg(long = "z-column")]
     pub(crate) z_column: Option<String>,
-    /// Residual genetic repair column (gam#2924, Bernoulli marginal-slope):
-    /// a conditionally centred genetic residual feature entering the genetic
-    /// drive beside the score with a ridge-shrunk constant coefficient. Repeat
-    /// the flag for every column of the block.
+    /// Centred genetic feature that enters a Bernoulli marginal-slope model beside the
+    /// score, with one shrunken coefficient. Repeat the flag for each column.
     #[arg(long = "residual-column", value_name = "COLUMN")]
     pub(crate) residual_columns: Vec<String>,
     /// Optional non-negative per-row training weights column.
@@ -300,17 +304,15 @@ pub(crate) struct FitArgs {
     /// automatically builds the response-direction monotone basis.
     #[arg(long = "transformation-normal", default_value_t = false)]
     pub(crate) transformation_normal: bool,
-    /// Enable Firth bias-reduced score for binomial-family fits. Adds the
-    /// Jeffreys-prior penalty so MLE remains finite under complete or quasi
-    /// separation, at the cost of slower IRLS convergence. Has no effect on
-    /// non-binomial families.
+    /// Firth's bias-reduced fit for binomial models. Coefficients stay finite when the
+    /// covariates separate the two classes; the fit takes longer. It has no effect on
+    /// other families.
     #[arg(long = "firth", default_value_t = false)]
     pub(crate) firth: bool,
-    /// Response family, in any spelling the library resolver accepts — the
-    /// same names as `gamfit.fit(..., family=...)`: `gaussian`, `binomial`,
-    /// `binomial(probit)`, `poisson`, `gamma(log)`, `negative-binomial`,
-    /// `tweedie(1.6)`, `student-t`, `royston-parmar`, `expectile`,
-    /// `multinomial`, .... `auto` (the default) infers it from the response.
+    /// Response family, with the same names as `gamfit.fit(..., family=...)`:
+    /// `gaussian`, `binomial`, `binomial(probit)`, `poisson`, `gamma(log)`,
+    /// `negative-binomial`, `tweedie(1.6)`, `student-t`, `royston-parmar`, `expectile`,
+    /// `multinomial` and others. `auto` infers it from the response.
     #[arg(long = "family", default_value = "auto")]
     pub(crate) family: String,
     /// Fixed size/overdispersion parameter for `--family negative-binomial`.
@@ -368,17 +370,11 @@ pub(crate) struct FitArgs {
     /// Omitted = a slope that is constant within a person.
     #[arg(long = "slope-time-k", value_parser = parse_positive_usize_cli)]
     pub(crate) slope_time_k: Option<usize>,
-    /// Enable per-axis anisotropic spatial optimization for all eligible
-    /// spatial terms (Matérn and Duchon). Hybrid Duchon jointly optimizes a
-    /// scalar kappa plus per-axis contrasts; pure Duchon optimizes shape-only
-    /// per-axis contrasts without introducing a global length scale. This only
-    /// takes effect when spatial hyperparameter optimization is enabled (which
-    /// it is by default).
-    ///
-    /// Individual terms can opt in/out via the formula option
-    /// `scale_dims=true` / `scale_dims=false`, which overrides this global flag.
+    /// Learn how much each axis matters in every `matern(...)` and `duchon(...)` term.
+    /// `scale_dims=true` or `scale_dims=false` on a term overrides this.
     #[arg(long = "scale-dimensions", default_value_t = false)]
     pub(crate) scale_dimensions: bool,
+    /// Where to save the fitted model.
     #[arg(long = "out", required = true)]
     pub(crate) out: Option<PathBuf>,
 }
@@ -394,30 +390,28 @@ pub(crate) struct PredictArgs {
     pub(crate) new_data: PathBuf,
     #[arg(long = "out", help = "Output CSV path for the per-row predictions")]
     pub(crate) out: PathBuf,
+    /// Offset column, if its name differs from the training data.
     #[arg(long = "offset-column")]
     pub(crate) offset_column: Option<String>,
+    /// Offset column of the noise or slope predictor, if its name differs from the training data.
     #[arg(long = "noise-offset-column")]
     pub(crate) noise_offset_column: Option<String>,
+    /// Column of the input to copy into the output, to identify the rows.
     #[arg(long = "id-column")]
     pub(crate) id_column: Option<String>,
+    /// Add standard errors and an interval for the mean.
     #[arg(long = "uncertainty", default_value_t = false)]
     pub(crate) uncertainty: bool,
+    /// Coverage of the intervals.
     #[arg(long = "level", default_value_t = 0.95, value_parser = parse_probability_open_cli)]
     pub(crate) level: f64,
-    /// With `--uncertainty`, also publish the response-scale observation
-    /// (prediction) band for a NEW response at `--level` as
-    /// `observation_lower` / `observation_upper`: the same band
-    /// `predict(observation_interval=True)` returns from Python, built by the
-    /// shared `resolve_prediction_request`. A prior-weighted fit prices each
-    /// row's band from its own weight (`Var(y_i) = σ̂²/w_i`, #2077), so the
-    /// prediction table must then carry the model's weight column. A family
-    /// that publishes no observation band refuses the request.
+    /// With `--uncertainty`, also write an interval for a new observation at `--level`,
+    /// as `observation_lower` and `observation_upper`. A weighted model needs its
+    /// weight column in NEW_DATA. A family without such an interval is refused.
     #[arg(long = "observation-interval", default_value_t = false)]
     pub(crate) observation_interval: bool,
-    /// Covariance definition for the SE / band columns. Absent, the
-    /// invocation uses the definition the saved fit publishes (the one `gam
-    /// summary` prices its standard errors from) and labels it; naming a mode
-    /// is a requirement that refuses when the fit cannot supply it (#2779).
+    /// Covariance behind the standard errors and intervals. The default is the one `gam
+    /// summary` uses for this model. A mode that the model cannot supply is refused.
     #[arg(long = "covariance-mode", value_parser = parse_covariance_mode_arg)]
     pub(crate) covariance_mode: Option<InferenceCovarianceMode>,
     /// Replace the posterior band with a distribution-free conformal band at
@@ -454,8 +448,10 @@ pub(crate) struct TransformationScoreArgs {
     pub(crate) labelled_data: PathBuf,
     #[arg(long = "out", help = "Output CSV path for the per-row latent scores")]
     pub(crate) out: PathBuf,
+    /// Offset column, if its name differs from the training data.
     #[arg(long = "offset-column")]
     pub(crate) offset_column: Option<String>,
+    /// Column of the input to copy into the output, to identify the rows.
     #[arg(long = "id-column")]
     pub(crate) id_column: Option<String>,
 }
@@ -474,6 +470,7 @@ pub(crate) struct LatentResidualArgs {
     pub(crate) data: PathBuf,
     #[arg(long = "out", help = "Output CSV path for the per-row conditional latent residuals")]
     pub(crate) out: PathBuf,
+    /// Column of the input to copy into the output, to identify the rows.
     #[arg(long = "id-column")]
     pub(crate) id_column: Option<String>,
 }

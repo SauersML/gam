@@ -73,7 +73,7 @@ Options that take terms, such as `--predict-noise`, do not include `y ~`.
 | `--conformal --calibration FILE` | Conformal band from held-out labelled rows. |
 | `--conformal --training-data FILE` | Conformal band from the training rows. |
 | `--id-column COLUMN` | Copy an identifier into the output. |
-| `--offset-column COLUMN` | Offset for new rows, if the model used one. |
+| `--offset-column COLUMN` | Offset for new rows, if its column has another name than in training. |
 
 [Predictions](predictions.md) explains the columns.
 
