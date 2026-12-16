@@ -99,13 +99,14 @@ def test_error_matches_reported_uncertainty(quality: Quality, terms: str, ranges
     judge(quality, terms, replicates(simulate, 6, seed=29), target)
 
 
-def test_one_distant_point_leaves_the_rest_resolved(quality: Quality) -> None:
+@pytest.mark.parametrize("distant", [100.0, 1e6], ids=["at_100", "at_1e6"])
+def test_one_distant_point_leaves_the_rest_resolved(quality: Quality, distant: float) -> None:
     """Evenly spaced knots would all lie between the data and the outlier, and the fit would be flat."""
     grid = pd.DataFrame({"x": np.linspace(0.05, 0.95, 200)})
 
     def simulate(rng: np.random.Generator) -> Split:
         x = rng.uniform(size=300)
-        x[0] = 1e6
+        x[0] = distant
         return Split(pd.DataFrame({"x": x, "y": np.sin(6 * x) + rng.normal(0, 0.2, 300)}), grid)
 
     judge(quality, "s(x)", replicates(simulate, 6, seed=41), np.sin(6 * grid.x.to_numpy()))

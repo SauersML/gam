@@ -262,7 +262,7 @@ def test_transformation_is_calibrated(quality: Quality) -> None:
 
     distances = []
     for split in replicates(simulate, 4, seed=25):
-        model = fit(split, "y ~ s(x)", transformation_normal=True)
+        model = fit(split, "y ~ s(x)", family="transformation-normal")
         scores = np.asarray(model.transformation_score(split.test), float)
         distances.append(float(stats.kstest(scores, "norm").statistic))
     # 1.63 / sqrt(n) is the 1% point of the statistic for one test set.
@@ -286,7 +286,7 @@ def test_transformation_normalizes_a_skewed_sample(quality: Quality, sample: str
         splits = replicates(simulate, 6, seed=37)
     gam, reference = [], []
     for split in splits:
-        scores = np.asarray(fit(split, "y ~ 1", transformation_normal=True).transformation_score(split.test), float)
+        scores = np.asarray(fit(split, "y ~ 1", family="transformation-normal").transformation_score(split.test), float)
         fitted, power = stats.yeojohnson(split.train["y"].to_numpy())
         other = (stats.yeojohnson(split.test["y"].to_numpy(), power) - fitted.mean()) / fitted.std()
         gam.append(float(stats.kstest(scores, "norm").statistic))
