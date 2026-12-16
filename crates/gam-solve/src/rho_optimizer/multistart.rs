@@ -11,13 +11,11 @@
 //! of the pool the caller runs on (the process worker pool, or a caller's own
 //! pool), with no more lanes than that pool has workers. A search starts only once
 //! the memory governor grants its predicted working set (SPEC 10); a lane refused
-//! while a search is live retires, and the next search to finish respawns it. Only certified runs are published:
+//! while a search is live retires, and the next search to finish respawns it. Only certified runs compete:
 //! the lowest certified value wins, values within the criterion's rounding
 //! envelope of each other tie, and a tie goes to the lower seed index, so among a
 //! FIXED set of certified runs the winner depends neither on which run finished
-//! first nor on how many ran at once. When a run that did not certify ended below that
-//! value by more than the dominance band, the certified optimum is not the lowest
-//! point the starts found, and the fit is refused instead ([`DominatedWinner`]).
+//! first nor on how many ran at once.
 //!
 //! Once a second certified run confirms the optimum keep-best would publish, a
 //! seed still searching whose own local model no longer forecasts a value below
@@ -46,9 +44,7 @@ pub struct MultistartOutcome<R> {
     /// Every seed's outcome, in seed order.
     pub outcomes: Vec<Result<CertifiedOuterResult, EstimationError>>,
     pub winner: Option<usize>,
-    /// Why the lowest certified run is not the winner, when it is not.
-    dominated: Option<DominatedWinner>,
-    /// The caller's payload from the lowest certified run or, when no seed certified,
+    /// The caller's payload from the winner's run or, when no seed certified,
     /// from the first seed's run. No other payload outlives the multistart: each
     /// was dropped as soon as the finished outcomes showed it could not be this
     /// one (#3238).
@@ -59,104 +55,16 @@ pub struct MultistartOutcome<R> {
     pub most_live: usize,
 }
 
-/// A lowest certified run that another start's uncertified run beats.
-///
-/// A certificate says a point is a local minimum. An uncertified search that ended
-/// lower by more than [`outer_dominance_band`] measured a better point of the same
-/// criterion, so the certified run sits in a worse basin: on a flat corner where every
-/// smoothing parameter is large, for one. The single search declines its optimum by the
-/// same band (#2596).
-struct DominatedWinner {
-    /// Where the lowest certified run sits, and its value.
-    rho: Vec<f64>,
-    value: f64,
-    /// The uncertified run that ended lowest.
-    lower: usize,
-    gap: f64,
-    band: f64,
-}
-
-impl DominatedWinner {
-    fn of(
-        outcomes: &[Result<CertifiedOuterResult, EstimationError>],
-        lowest: usize,
-        config: &OuterConfig,
-    ) -> Option<Self> {
-        let certified = outcomes[lowest].as_ref().ok()?;
-        let value = certified.final_value();
-        let (lower, checkpoint) = outcomes
-            .iter()
-            .enumerate()
-            .filter_map(|(index, outcome)| {
-                let (_, checkpoint, _) = refused_checkpoint(outcome.as_ref().err()?)?;
-                Some((index, checkpoint))
-            })
-            .min_by(|a, b| a.1.total_cmp(&b.1))?;
-        let gap = value - checkpoint;
-        let band = outer_dominance_band(config, value, checkpoint);
-        (gap > band).then(|| Self {
-            rho: certified.rho().to_vec(),
-            value,
-            lower,
-            gap,
-            band,
-        })
-    }
-}
-
-/// The best point an uncertified search ended on, with its value and projected gradient
-/// norm, or `None` when it ended on no finite value.
-fn refused_checkpoint(error: &EstimationError) -> Option<(Vec<f64>, f64, Option<f64>)> {
-    match error {
-        EstimationError::RemlDidNotConverge {
-            rho_checkpoint: rho,
-            final_value: value,
-            projected_grad_norm: gradient,
-            ..
-        }
-        | EstimationError::DominatedCertifiedPlateau {
-            incumbent_rho: rho,
-            incumbent_value: value,
-            incumbent_projected_grad_norm: gradient,
-            ..
-        } => value.is_finite().then(|| (rho.clone(), *value, *gradient)),
-        _ => None,
-    }
-}
-
 impl<R> MultistartOutcome<R> {
-    /// The refusal when there is no winner; it takes the outcomes. Either another start
-    /// ended below the lowest certified run ([`DominatedWinner`]), or no seed certified:
-    /// then it lists every seed's start, in seed order, with its certificate verdict (the
-    /// typed refusal it ended on, by variant name, and its message).
-    pub fn refusal(&mut self, context: &str) -> EstimationError {
-        let mut runs = std::mem::take(&mut self.outcomes);
-        if let Some(dominated) = self.dominated.take()
-            && let Err(error) = runs.swap_remove(dominated.lower)
-            && let Some((incumbent_rho, incumbent_value, gradient)) = refused_checkpoint(&error)
-        {
-            return EstimationError::DominatedCertifiedPlateau {
-                context: context.to_string(),
-                kind: DominanceRefusalKind::DominanceUnresolved,
-                plateau_rho: dominated.rho,
-                plateau_value: dominated.value,
-                incumbent_rho,
-                incumbent_value,
-                incumbent_projected_grad_norm: gradient,
-                gap: dominated.gap,
-                band: dominated.band,
-                continuation: format!(
-                    "was seed {}'s of {}, which did not certify",
-                    dominated.lower,
-                    self.seeds.len()
-                ),
-                terminal_refusal: Box::new(error),
-            };
-        }
+    /// The refusal when no seed certified: every seed's start, in seed order, with
+    /// its certificate verdict (the typed refusal it ended on, by variant name, and
+    /// its message), so no uncertified run is ever published in place of a
+    /// certified one.
+    pub fn refusal(&self, context: &str) -> EstimationError {
         let outcomes: Vec<String> = self
             .seeds
             .iter()
-            .zip(&runs)
+            .zip(&self.outcomes)
             .enumerate()
             .map(|(index, (seed, outcome))| match outcome {
                 Ok(certified) => format!(
@@ -1150,7 +1058,6 @@ impl OuterProblem {
             + Sync,
     {
         let top_level = gam_runtime::parallel::at_top_level();
-        let config = problems.first().map(OuterProblem::config);
         // A quorum needs two certified runs, and a route that declares no
         // observation count has no resolution to judge one optimum at.
         let quorum = problems
@@ -1235,13 +1142,9 @@ impl OuterProblem {
             outcomes.push(outcome);
             held.push(seed.held);
         }
-        let lowest = multistart_winner(&outcomes);
-        let dominated = lowest
-            .zip(config)
-            .and_then(|(lowest, config)| DominatedWinner::of(&outcomes, lowest, &config));
-        let winner = lowest.filter(|_| dominated.is_none());
+        let winner = multistart_winner(&outcomes);
         // Every other payload was dropped when the outcomes ruled it out.
-        let published = lowest.unwrap_or(0);
+        let published = winner.unwrap_or(0);
         let (payload, published_lane) = held.swap_remove(published).ok_or_else(|| {
             EstimationError::RemlOptimizationFailed(format!(
                 "{context}: multistart seed {published}'s payload was dropped before publication"
@@ -1249,12 +1152,6 @@ impl OuterProblem {
         })?;
         // From here the payload is the caller's, as a lone search's state is.
         published_lane.release_grant();
-        if let Some(DominatedWinner { value, lower, gap, band, .. }) = &dominated {
-            log::info!(
-                "[OUTER] {context}: the lowest certified value {value:.9e} is not published: \
-                 seed {lower} ended {gap:.6e} below it without a certificate (band {band:.3e})"
-            );
-        }
         match winner {
             Some(index) => log::debug!(
                 "[OUTER] {context}: multistart winner is seed {index} of {} (value={:.9e}) \
@@ -1267,7 +1164,7 @@ impl OuterProblem {
                 started.elapsed().as_secs_f64(),
             ),
             None => log::debug!(
-                "[OUTER] {context}: no multistart winner ({} runs, {:.3}s)",
+                "[OUTER] {context}: no multistart seed certified ({} runs, {:.3}s)",
                 outcomes.len(),
                 started.elapsed().as_secs_f64(),
             ),
@@ -1276,7 +1173,6 @@ impl OuterProblem {
             seeds,
             outcomes,
             winner,
-            dominated,
             payload,
             lanes: concurrency,
             most_live,
@@ -1284,8 +1180,8 @@ impl OuterProblem {
     }
 }
 
-/// Keep-best over the certified runs in seed order. A run that did not certify never
-/// wins, but one that ended lower takes the win away ([`DominatedWinner`]).
+/// Keep-best over the certified runs in seed order. A run that did not certify
+/// never competes.
 pub(crate) fn multistart_winner(
     outcomes: &[Result<CertifiedOuterResult, EstimationError>],
 ) -> Option<usize> {
