@@ -407,7 +407,7 @@ impl PyEventHistoryPredictor {
             py,
             "event-history load",
             move || EventHistoryPredictor::from_saved_bytes(&model_bytes),
-            |_, error| saved_document_error_to_pyerr(error),
+            saved_document_error_to_pyerr,
         )?;
         Ok(Self {
             predictor: Arc::new(predictor),
@@ -421,7 +421,7 @@ impl PyEventHistoryPredictor {
             py,
             "event-history save",
             move || predictor.save(std::path::Path::new(&path)),
-            |_, error| saved_document_error_to_pyerr(error),
+            saved_document_error_to_pyerr,
         )
     }
 
