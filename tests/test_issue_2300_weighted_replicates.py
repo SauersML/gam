@@ -1,4 +1,4 @@
-"""Exact observation replicates for saved O(n) spline-scan models (#2300)."""
+"""Observation replicates of a weighted smooth, before and after saving (#2300)."""
 
 from __future__ import annotations
 
@@ -13,12 +13,12 @@ import numpy as np
 import gamfit
 
 
-SCAN_FORMULA = (
+FORMULA = (
     'y ~ s(x, bs="ps", degree=3, penalty_order=2, double_penalty=false)'
 )
 
 
-def _weighted_scan_rows() -> list[dict[str, float]]:
+def _weighted_rows() -> list[dict[str, float]]:
     rng = np.random.default_rng(2300)
     x = np.linspace(-2.0, 2.0, 180)
     w = np.where(x < 0.0, 1.0, 9.0)
@@ -30,14 +30,14 @@ def _weighted_scan_rows() -> list[dict[str, float]]:
     ]
 
 
-def test_weighted_scan_replicates_use_exact_saved_noise_law_and_seed() -> None:
+def test_weighted_replicates_use_the_saved_noise_law_and_seed() -> None:
     model = gamfit.fit(
-        _weighted_scan_rows(),
-        SCAN_FORMULA,
+        _weighted_rows(),
+        FORMULA,
         family="gaussian",
         weights="w",
     )
-    # Equal x makes the saved bridge mean and fitted sigma identical; only the
+    # Equal x makes the mean and fitted sigma identical; only the
     # analytic observation weight differs. Therefore sd(w=1)/sd(w=9) is
     # exactly sqrt(9/1)=3 in the generating law.
     probe = [
@@ -61,10 +61,10 @@ def test_weighted_scan_replicates_use_exact_saved_noise_law_and_seed() -> None:
     assert 2.85 < ratio < 3.15, ratio
 
 
-def test_weighted_scan_replicates_round_trip_and_refuse_missing_weights(tmp_path: typing.Any) -> None:
+def test_weighted_replicates_round_trip_and_refuse_missing_weights(tmp_path: typing.Any) -> None:
     model = gamfit.fit(
-        _weighted_scan_rows(),
-        SCAN_FORMULA,
+        _weighted_rows(),
+        FORMULA,
         family="gaussian",
         weights="w",
     )
@@ -73,7 +73,7 @@ def test_weighted_scan_replicates_round_trip_and_refuse_missing_weights(tmp_path
         {"y": 0.0, "x": 0.65, "w": 4.0},
     ]
     before = np.asarray(model.sample_replicates(probe, 64, seed=71))
-    path = tmp_path / "weighted-scan.gam"
+    path = tmp_path / "weighted.gam"
     model.save(path)
     restored = gamfit.load(path)
     after = np.asarray(restored.sample_replicates(probe, 64, seed=71))

@@ -22,7 +22,6 @@ pub mod linalg_dispatch;
 #[cfg(target_os = "macos")]
 pub(crate) mod metal;
 pub mod numerics_device;
-pub mod numerics_host;
 pub mod policy;
 pub mod pool;
 pub mod precision_bounds;
@@ -46,6 +45,7 @@ pub use row_kernel_race::{
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 /// User-facing GPU backend policy.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -164,53 +164,37 @@ pub struct GpuDecision {
     pub race: Option<RowKernelShape>,
 }
 
-static POLICY: OnceLock<GpuPolicy> = OnceLock::new();
+/// A policy that fits set and kernels read.
+struct SharedPolicy(AtomicU8);
 
-#[inline]
-pub fn global_policy() -> GpuPolicy {
-    // Reading the policy must NOT claim the OnceLock slot: returning the
-    // default `Auto` via `get_or_init` would race against an explicit
-    // `configure_global_policy(...)` made later in the same process and
-    // silently lock the policy to `Auto`.  Keep the slot uninitialized
-    // until explicitly configured so first-writer-wins applies only to
-    // genuine writes, not to incidental reads from probe/dispatch code.
-    match POLICY.get() {
-        Some(p) => *p,
-        None => GpuPolicy::Auto,
-    }
-}
-
-/// Configure the process-wide policy before solver kernels are selected.
-/// If a previous explicit configuration already set the policy, the first
-/// value wins so concurrent fits cannot race policy changes.  Reads of
-/// `global_policy()` never claim the slot, so the very first explicit
-/// configuration always sticks even if dispatch code observed the
-/// default `Auto` beforehand.
-pub fn configure_global_policy(policy: GpuPolicy) {
-    // First-writer-wins semantics; a late call is ignored, but which policy was
-    // dropped is exactly what explains a process that ran on the wrong backend.
-    if let Err(rejected) = POLICY.set(policy) {
-        log::trace!(
-            "gam-gpu: global policy already configured as {:?}; ignoring the later {rejected:?}",
-            POLICY.get()
-        );
-    }
-}
-
-/// True when direct solver GPU entry points should be attempted.
-///
-/// `Auto` attempts CUDA only after the runtime probe finds a usable device.
-/// `Off` pins the process to CPU. `Required` attempts the GPU path so missing
-/// runtime/backend support becomes an explicit error at the callee instead of
-/// an implicit CPU route.
-#[inline]
-pub fn cuda_selected() -> Result<bool, GpuError> {
-    match global_policy() {
-        GpuPolicy::Off => Ok(false),
-        policy @ (GpuPolicy::Auto | GpuPolicy::Required) => {
-            Ok(device_runtime::GpuRuntime::resolve(policy)?.is_some())
+impl SharedPolicy {
+    fn get(&self) -> GpuPolicy {
+        const OFF: u8 = GpuPolicy::Off as u8;
+        const REQUIRED: u8 = GpuPolicy::Required as u8;
+        match self.0.load(Ordering::Relaxed) {
+            OFF => GpuPolicy::Off,
+            REQUIRED => GpuPolicy::Required,
+            _ => GpuPolicy::Auto,
         }
     }
+
+    fn set(&self, policy: GpuPolicy) {
+        self.0.store(policy as u8, Ordering::Relaxed);
+    }
+}
+
+static POLICY: SharedPolicy = SharedPolicy(AtomicU8::new(GpuPolicy::Auto as u8));
+
+/// The policy of the fit that was set up last, `Auto` before the first.
+#[inline]
+pub fn global_policy() -> GpuPolicy {
+    POLICY.get()
+}
+
+/// Set the process-wide policy. Every fit does so before it selects a kernel, so a fit gets the
+/// policy it was asked for whatever ran before it. Fits that overlap in time share one policy.
+pub fn configure_global_policy(policy: GpuPolicy) {
+    POLICY.set(policy);
 }
 
 /// Joint eligibility state for a GPU kernel at the call site.
@@ -589,6 +573,16 @@ mod policy_tests {
     }
 
     #[test]
+    fn a_later_fit_gets_the_policy_it_asks_for() {
+        let shared = SharedPolicy(AtomicU8::new(GpuPolicy::Auto as u8));
+        assert_eq!(shared.get(), GpuPolicy::Auto);
+        for policy in [GpuPolicy::Off, GpuPolicy::Required, GpuPolicy::Auto] {
+            shared.set(policy);
+            assert_eq!(shared.get(), policy);
+        }
+    }
+
+    #[test]
     fn execution_path_defaults_to_cpu() {
         use gam_problem::ExecutionPath;
         // The truthful execution-path classifier must default to the CPU path,
@@ -630,37 +624,13 @@ mod policy_tests {
     }
 
     #[test]
-    fn pirls_loop_admission_requires_runtime_size_and_known_family() {
-        use crate::policy::{PirlsLoopAdmission, PirlsLoopCurvatureKind, PirlsLoopFamilyKind};
-        let pol = GpuDispatchPolicy::default();
-        let base = PirlsLoopAdmission {
-            n: 80_000,
-            p: 44,
-            family: Some(PirlsLoopFamilyKind::BernoulliLogit),
-            curvature: PirlsLoopCurvatureKind::Fisher,
-            gpu_available: true,
-        };
-        assert!(pol.should_use_gpu_pirls_loop(base));
-        // No runtime → never dispatch.
-        assert!(!pol.should_use_gpu_pirls_loop(PirlsLoopAdmission {
-            gpu_available: false,
-            ..base
-        }));
-        // Below dense-work floor.
-        assert!(!pol.should_use_gpu_pirls_loop(PirlsLoopAdmission { n: 1_000, ..base }));
-        // Small n with large p is admitted because 2*n*p^2 clears the work floor.
-        assert!(pol.should_use_gpu_pirls_loop(PirlsLoopAdmission {
-            n: 2_000,
-            p: 2_048,
-            ..base
-        }));
-        // Below column floor.
-        assert!(!pol.should_use_gpu_pirls_loop(PirlsLoopAdmission { p: 8, ..base }));
-        // Custom family (not in 6 JIT-cached set) declines.
-        assert!(!pol.should_use_gpu_pirls_loop(PirlsLoopAdmission {
-            family: None,
-            ..base
-        }));
+    fn a_device_hessian_needs_enough_dense_work_and_enough_columns() {
+        let policy = GpuDispatchPolicy::default();
+        assert!(policy.dense_hessian_work_target_is_gpu(80_000, 44));
+        assert!(!policy.dense_hessian_work_target_is_gpu(1_000, 44));
+        // The work is `2np²`, so few rows with many columns qualify.
+        assert!(policy.dense_hessian_work_target_is_gpu(2_000, 2_048));
+        assert!(!policy.dense_hessian_work_target_is_gpu(80_000, 8));
     }
 
     #[test]
