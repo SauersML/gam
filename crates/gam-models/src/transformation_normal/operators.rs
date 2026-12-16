@@ -155,41 +155,14 @@ impl ExactNewtonJointHessianWorkspace for TransformationNormalJointHessianWorksp
         Ok(Some(self.dense_hessian()?.clone()))
     }
 
+    /// The operator's diagonal and its first product both fill the bounded dense cache where that
+    /// is enabled, so products would save no row work there and would hide a matrix whose
+    /// spectrum the inner solve can read. Wider systems have no such cache and stay streamed.
     fn hessian_source_preference(&self) -> JointHessianSourcePreference {
-        JointHessianSourcePreference::Operator
-    }
-
-    /// Intent-aware refinement (#738). CTN exposes both a streamed Khatri-Rao
-    /// HVP (`scop_hessian_matvec_into`, no `p_resp·p_cov` cross-product) and a
-    /// structural direct-dense build (`scop_gradient_and_negative_hessian`).
-    /// The right representation depends entirely on what the consumer does:
-    ///
-    /// - `InnerSolve` uses the dense spectral trust-region solver whenever the
-    ///   workspace's bounded dense cache is enabled. The operator diagonal and
-    ///   first HVP both populate that exact same cache, so returning `Operator`
-    ///   would hide an already-materialized Hessian behind an SPD-PCG contract.
-    ///   That hides the exact spectral/KKT geometry the dense solver can read
-    ///   directly while saving no row work. Wider systems, for which the cache
-    ///   is disabled, remain streamed.
-    /// - `LogdetFactorization` factorizes `H + S_λ` and therefore needs a dense
-    ///   matrix regardless. Returning `Operator` here only makes the dispatch
-    ///   wrap the HVP and forces the logdet consumer to immediately re-densify
-    ///   it via `dense_forced` (the structural build) — a pointless round trip.
-    ///   Answer `Dense` so the consumer gets the structural build directly.
-    /// - `OuterEvaluation` / `OuterGradient` fall back to the blanket
-    ///   `Operator` preference (matrix-free, matching the prior behaviour).
-    fn hessian_source_preference_for_intent(
-        &self,
-        intent: MaterializationIntent,
-    ) -> JointHessianSourcePreference {
-        match intent {
-            MaterializationIntent::InnerSolve if self.dense_hessian_cache_enabled() => {
-                JointHessianSourcePreference::Dense
-            }
-            MaterializationIntent::LogdetFactorization => JointHessianSourcePreference::Dense,
-            MaterializationIntent::InnerSolve
-            | MaterializationIntent::OuterEvaluation
-            | MaterializationIntent::OuterGradient => self.hessian_source_preference(),
+        if self.dense_hessian_cache_enabled() {
+            JointHessianSourcePreference::Dense
+        } else {
+            JointHessianSourcePreference::Operator
         }
     }
 

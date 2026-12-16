@@ -164,16 +164,15 @@ pub(crate) fn materialize_joint_hessian_source(
     }
 }
 
-/// The workspace's joint Hessian in the form it prefers for `intent`, or `None` where it offers
-/// none. A workspace that prefers products and lacks them is refused.
+/// The workspace's joint Hessian in the form it prefers for the inner solve, or `None` where it
+/// offers none. A workspace that prefers products and lacks them is refused.
 pub fn exact_newton_joint_hessian_source_from_workspace(
     workspace: &Arc<dyn ExactNewtonJointHessianWorkspace>,
     total: usize,
-    intent: MaterializationIntent,
     context: &str,
 ) -> Result<Option<JointHessianSource>, CustomFamilyError> {
-    let prefers_products = workspace.hessian_source_preference_for_intent(intent)
-        == JointHessianSourcePreference::Operator;
+    let prefers_products =
+        workspace.hessian_source_preference() == JointHessianSourcePreference::Operator;
     if !prefers_products && let Some(hessian) = workspace.hessian_dense()? {
         return symmetrized_square_matrix(hessian, total, context)
             .map(|hessian| Some(JointHessianSource::Dense(hessian)));

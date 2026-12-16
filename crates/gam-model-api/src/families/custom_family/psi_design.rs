@@ -17,7 +17,7 @@ use std::sync::Arc;
 pub use gam_problem::{
     CustomFamilyBlockPsiDerivative, CustomFamilyHyperAxis, CustomFamilyHyperLayout,
     CustomFamilyPsiDerivativeOperator, JointHessianSourcePreference,
-    MaterializablePsiDerivativeOperator, MaterializationIntent, SharedCustomFamilyHyperLayout,
+    MaterializablePsiDerivativeOperator, SharedCustomFamilyHyperLayout,
 };
 
 /// Family-owned exact coefficient-Hessian workspace for joint Newton fitting.
@@ -68,35 +68,10 @@ pub trait ExactNewtonJointHessianWorkspace: Send + Sync {
         Ok(None)
     }
 
-    /// Preferred representation for callers that can consume either the dense
-    /// coefficient Hessian or the matrix-free HVP source.
+    /// The form in which the inner solve gets the Hessian. Consumers that factorize it
+    /// materialize it whatever this says.
     fn hessian_source_preference(&self) -> JointHessianSourcePreference {
         JointHessianSourcePreference::Dense
-    }
-
-    /// Intent-aware representation choice (#738). Given what the consumer is
-    /// about to do with the Hessian ([`MaterializationIntent`]), return the
-    /// representation the workspace prefers to hand back. The default keeps the
-    /// legacy intent-blind behaviour by delegating to
-    /// [`Self::hessian_source_preference`], so existing workspaces are
-    /// unchanged. Workspaces with a structural direct-dense build that also
-    /// expose a matrix-free HVP override this to answer `Operator` for
-    /// [`MaterializationIntent::InnerSolve`] (stream the HVP) and `Dense` for
-    /// [`MaterializationIntent::LogdetFactorization`] (the consumer factorizes,
-    /// so building the operator wrapper only to re-densify it is pure waste).
-    fn hessian_source_preference_for_intent(
-        &self,
-        intent: MaterializationIntent,
-    ) -> JointHessianSourcePreference {
-        // Intent-agnostic default: every intent maps to the single legacy
-        // preference. Implementors that benefit from per-intent representation
-        // (e.g. CTN: dense for logdet, operator for inner solve) override this.
-        match intent {
-            MaterializationIntent::InnerSolve
-            | MaterializationIntent::LogdetFactorization
-            | MaterializationIntent::OuterEvaluation
-            | MaterializationIntent::OuterGradient => self.hessian_source_preference(),
-        }
     }
 
     /// Forced dense materialization that bypasses any amortization gate the

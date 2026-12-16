@@ -19,7 +19,7 @@
 
 use crate::custom_family::{
     ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, GradientAccumulation,
-    JointHessianSourcePreference, MaterializationIntent,
+    JointHessianSourcePreference,
 };
 use crate::util::loop_progress::LoopProgress;
 use gam_linalg::faer_ndarray::fast_ab;
@@ -2527,25 +2527,11 @@ impl<const K: usize, T: RowKernel<K> + 'static> ExactNewtonJointHessianWorkspace
             .map(Some)
     }
 
-    fn hessian_source_preference_for_intent(
-        &self,
-        intent: MaterializationIntent,
-    ) -> JointHessianSourcePreference {
-        match intent {
-            // The inner Newton step only needs H·v and the diagonal
-            // preconditioner. Serving the operator at every shape lets it try
-            // PCG within the dense build's cost and fall back to the one-pass
-            // dense build below only when CG has not converged by then
-            // (`JointHessianWork::pcg_attempt`, gam#2900).
-            MaterializationIntent::InnerSolve => JointHessianSourcePreference::Operator,
-            // Logdet and outer consumers either factorize/materialize H or
-            // have row-kernel-specific projected trace paths. The one-pass
-            // dense build is bounded and cheaper than reconstructing H from
-            // p canonical HVPs.
-            MaterializationIntent::LogdetFactorization
-            | MaterializationIntent::OuterEvaluation
-            | MaterializationIntent::OuterGradient => JointHessianSourcePreference::Dense,
-        }
+    /// Serving products at every shape lets the inner step try conjugate gradients within the
+    /// cost of the dense build and fall back to the one-pass build above only when they have not
+    /// converged by then (`JointHessianWork::pcg_attempt`, gam#2900).
+    fn hessian_source_preference(&self) -> JointHessianSourcePreference {
+        JointHessianSourcePreference::Operator
     }
 
     fn hessian_matvec_available(&self) -> bool {
@@ -2904,7 +2890,6 @@ mod gram_inner_contraction_tests {
         let source = exact_newton_joint_hessian_source_from_workspace(
             &workspace,
             p,
-            MaterializationIntent::InnerSolve,
             "row-kernel inner source",
         )
         .expect("source construction succeeds")

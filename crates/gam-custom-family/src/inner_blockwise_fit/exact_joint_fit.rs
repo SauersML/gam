@@ -537,7 +537,6 @@ fn joint_hessian_source_at<F: CustomFamily + Clone + Send + Sync + 'static>(
         return exact_newton_joint_hessian_source_from_workspace(
             workspace,
             total_p,
-            MaterializationIntent::InnerSolve,
             "joint Newton Hessian source",
         )?
         .ok_or_else(|| {

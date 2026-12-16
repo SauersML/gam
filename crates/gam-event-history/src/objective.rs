@@ -1243,7 +1243,7 @@ mod tests {
     /// break an equality.
     #[test]
     fn the_computed_workspace_streams_the_block_sweep_curvature_2965() {
-        use gam_model_api::families::custom_family::{JointHessianSourcePreference, MaterializationIntent};
+        use gam_model_api::families::custom_family::JointHessianSourcePreference;
         let (family, states) = wide_reference_family(16);
         let total = family.total_width();
         assert!(family.differentiates_the_computed_path());
@@ -1274,10 +1274,7 @@ mod tests {
         // The Newton direction takes the dense block sweep, the preference
         // measured faster at p = 17 in job 1219149 (static atom, fixed λ). An
         // operator preference is measured again before it replaces this one.
-        assert_eq!(
-            workspace.hessian_source_preference_for_intent(MaterializationIntent::InnerSolve),
-            JointHessianSourcePreference::Dense
-        );
+        assert_eq!(workspace.hessian_source_preference(), JointHessianSourcePreference::Dense);
     }
 
     /// The row-kernel traces are `trace(Fᵀ (D_β H[u_i] + D²_β H[d_a, d_b]) F)`

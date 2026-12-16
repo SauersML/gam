@@ -194,7 +194,6 @@ pub use psi_design_contract::{
     CustomFamilyPsiDerivativeOperator,
     JointHessianSourcePreference,
     MaterializablePsiDerivativeOperator,
-    MaterializationIntent,
     SharedCustomFamilyHyperLayout,
 };
 pub use psi_terms::{
