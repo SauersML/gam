@@ -1,5 +1,12 @@
-//! Engine tests that need Rust types. Comparisons with other software are the
-//! Python suite in `quality_*.py`.
+//! Grouped integration-test crate root for quality tests (issue #1146).
+//!
+//! Former top-level crates included as modules so they link as ONE binary.
 
 mod calibration;
 mod engine;
+mod factors;
+mod families;
+mod manifolds;
+mod misc;
+mod smooths;
+mod survival;
