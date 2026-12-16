@@ -36,6 +36,10 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Numbers {
 }
 
 impl Numbers {
+    pub(crate) fn array(self) -> ArrayD<f64> {
+        self.0
+    }
+
     pub(crate) fn vector(self, name: &str) -> PyResult<Array1<f64>> {
         self.shaped(name, "a vector")
     }
@@ -47,6 +51,17 @@ impl Numbers {
             _ => self,
         };
         columns.shaped(name, "a matrix or a vector")
+    }
+
+    /// A vector is one row; the second result says whether it was one.
+    pub(crate) fn rows(self, name: &str) -> PyResult<(Array2<f64>, bool)> {
+        let single = self.0.ndim() == 1;
+        let rows = if single {
+            Self(self.0.insert_axis(Axis(0)))
+        } else {
+            self
+        };
+        Ok((rows.shaped(name, "a matrix or a vector")?, single))
     }
 
     pub(crate) fn tensor(self, name: &str) -> PyResult<Array3<f64>> {

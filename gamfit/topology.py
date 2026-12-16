@@ -131,10 +131,9 @@ def select_topology(
         If no candidate could be ranked.
     """
     request = fit_request(fit_options, caller="select_topology")
-    headers, rows, table_kind = (
+    headers, rows, request["training_table_kind"] = (
         fit_table(data, formula, request) if "~" in formula else normalize_table(data)
     )
-    request["training_table_kind"] = table_kind
     if candidates is not None:
         if isinstance(candidates, Mapping):
             named = [(name, jsonable(topology)) for name, topology in candidates.items()]
@@ -157,8 +156,7 @@ def select_topology(
         raise TopologySelectionError(failures)
     ranked = []
     for row in outcome["ranked"]:
-        model = Model(_model_bytes=row.pop("model"), _training_table_kind=table_kind)
-        ranked.append(RankedTopology(**row, model=model))
+        ranked.append(RankedTopology(**row | {"model": Model(_model_bytes=row["model"])}))
     return TopologySelection(tuple(ranked), failures, tuple(outcome["warnings"]))
 
 

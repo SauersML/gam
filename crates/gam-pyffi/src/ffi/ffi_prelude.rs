@@ -18,8 +18,6 @@ pub(crate) use gam::families::survival::predict::fit_result_from_saved_model_for
 
 pub(crate) use gam::geometry::manifold::GeometryError as EngineGeometryError;
 
-pub(crate) use gam::geometry::simplex::{closure as simplex_closure, simplex_frechet_mean};
-
 pub(crate) use gam::sample::{NutsConfig, NutsResult};
 
 pub(crate) use gam::data::{
@@ -41,13 +39,6 @@ pub(crate) use gam_predict::input::{
     build_predict_input_for_model, build_transformation_normal_observed_scores,
 };
 
-pub(crate) use gam::geometry::sinkhorn_barycenter::{
-    circular_cost as sinkhorn_circular_cost_impl, euclidean_cost as sinkhorn_euclidean_cost_impl,
-    geodesic_sphere_cost as sinkhorn_geodesic_sphere_cost_impl,
-    sinkhorn_barycenter as sinkhorn_barycenter_impl,
-    sinkhorn_barycenter_vjp as sinkhorn_barycenter_vjp_impl,
-};
-
 pub(crate) use gam::report::render_html;
 
 pub(crate) use gam::terms::smooth::TermCollectionSpec;
@@ -67,11 +58,11 @@ pub(crate) use gam::families::fit_orchestration::{
     resolve_offset_column, resolve_weight_column,
 };
 
-pub(crate) use ndarray::{Array1, Array2, Array3, ArrayView1, ArrayView2, ArrayView3, Axis, s};
+pub(crate) use ndarray::{Array1, Array2, Array3, ArrayView1, ArrayView2, Axis, s};
 
 pub(crate) use numpy::{
     IntoPyArray, PyArray1, PyArray2, PyArray3, PyArrayMethods,
-    PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, PyReadonlyArrayDyn,
+    PyReadonlyArray1, PyReadonlyArray2,
 };
 
 pub(crate) use pyo3::IntoPyObjectExt;

@@ -4,7 +4,6 @@ pub mod manifold;
 pub mod manifolds;
 mod optimizer;
 pub mod response_geometry;
-pub mod sinkhorn_barycenter;
 
 // Re-export each manifold submodule at the crate root so the historical paths
 // (`gam_geometry::sphere::SphereManifold`, …) keep resolving after the

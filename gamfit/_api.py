@@ -12,7 +12,8 @@ from ._calibrated_slope import CtnStage1 as CtnStage1
 from ._exceptions import FormulaError
 from ._fit_request import fit_request, fit_table
 from ._model import Model
-from ._response_geometry import ResponseGeometryModel, fit_response_geometry
+from ._response_geometry import ResponseGeometryModel
+from ._tables import normalize_table
 from ._validation import FormulaValidation
 from ._warnings import emit_inference_warnings
 
@@ -257,21 +258,16 @@ def _warm_start_model_bytes(warm_start_from: Any) -> bytes | None:
     return bytes(warm_start_from._model_bytes)
 
 
-def _normalize_fisher_rao_w(value: Any, *, n_rows: int, dim: int) -> Any:
-    """Broadcast/validate Fisher-Rao precision blocks to ``(n_rows, dim, dim)``.
+def _opened(model_bytes: bytes) -> LoadedModel:
+    """The model of a fit that just ended.
 
-    Pure marshaling: the broadcasting and the finiteness / symmetry / PSD
-    validation are the Rust single source of truth
-    (``response_geometry_normalize_fisher_rao`` →
-    ``gam::inference::fisher_rao::normalize_fisher_rao_blocks``), shared with the
-    response-geometry path. Python only coerces the input to a float64 array.
+    What the fit had to change in the request, such as a ``k`` reduced to the
+    support of the data, comes out as a warning (#1543).
     """
-    import numpy as np
-
-    arr = np.asarray(value, dtype=float)
-    return rust_module().response_geometry_normalize_fisher_rao(
-        arr, int(n_rows), int(dim)
-    )
+    model = loads(model_bytes)
+    if isinstance(model, Model):
+        emit_inference_warnings(model._fit_notes()[0])
+    return model
 
 
 def is_multinomial_family(family: str | None) -> bool:
@@ -293,7 +289,6 @@ def fit(
     family: MultinomialFamily,
     warm_start_from: None = ...,
     response_geometry: None = ...,
-    fisher_rao_w: Any | None = ...,
     **options: Unpack[ScalarFitOptions],
 ) -> MultinomialModel: ...
 
@@ -306,7 +301,6 @@ def fit(
     family: str = ...,
     warm_start_from: Model | None = ...,
     response_geometry: None = ...,
-    fisher_rao_w: Any | None = ...,
     **options: Unpack[ScalarFitOptions],
 ) -> Model: ...
 
@@ -503,9 +497,9 @@ def fit(
     response_reference:
         Reference component for ``"alr"`` coordinates (default: last column).
     fisher_rao_w:
-        Optional Fisher-Rao behavioral precision blocks. Accepts length-N
-        scalar weights, one broadcast ``(p, p)`` matrix, or dense ``(N, p, p)``
-        blocks.
+        The precision of the tangent coordinates of a ``response_geometry`` fit:
+        one weight per row, one ``(p, p)`` matrix for all rows, or ``(n, p, p)``
+        with one matrix per row. For a scalar response, use ``weights``.
     frailty_sd:
         Fixed frailty standard deviation. Omit to let latent hazard-multiplier
         models learn it. Corresponds to ``--frailty-sd``.
@@ -606,14 +600,20 @@ def fit(
         Rust engine errors are mapped into the typed gamfit exception
         hierarchy.
     """
-    if response_geometry is not None:
-        # The response-geometry fit is one Rust owner; it refuses every request
-        # field its joint tangent fit cannot honour. Only the two inputs that
-        # never reach the request document are refused here.
-        if response_columns is None:
-            raise FormulaError("response_columns is required when response_geometry is set")
-        if warm_start_from is not None:
-            raise FormulaError("warm_start_from is not supported with response_geometry")
+    geometry_options = {
+        "response_columns": response_columns,
+        "response_coordinates": response_coordinates,
+        "response_reference": response_reference,
+        "fisher_rao_w": fisher_rao_w,
+    }
+    if response_geometry is None:
+        for name, value in geometry_options.items():
+            if value is not None:
+                raise FormulaError(f"{name} needs response_geometry")
+    elif response_columns is None:
+        raise FormulaError("response_columns is required when response_geometry is set")
+    elif warm_start_from is not None:
+        raise FormulaError("warm_start_from is not supported with response_geometry")
 
     warm_start_bytes = _warm_start_model_bytes(warm_start_from)
     payload = fit_request(
@@ -653,42 +653,25 @@ def fit(
         caller="fit",
     )
 
-    if response_geometry is not None and response_columns is not None:
-        return fit_response_geometry(
-            data,
-            formula,
-            payload,
-            response_geometry=response_geometry,
-            response_columns=tuple(response_columns),
-            coordinates=response_coordinates,
-            reference=-1 if response_reference is None else int(response_reference),
-            fisher_rao_w=fisher_rao_w,
+    if response_columns is not None:
+        headers, rows, payload["training_table_kind"] = normalize_table(data)
+        return ResponseGeometryModel(
+            rust_module().fit_response_geometry_table(
+                headers,
+                rows,
+                formula,
+                json.dumps(payload),
+                response_geometry,
+                list(response_columns),
+                response_coordinates,
+                response_reference,
+                fisher_rao_w,
+            )
         )
-
-    headers, rows, table_kind = fit_table(data, formula, payload)
-    payload["training_table_kind"] = table_kind
-
-    fisher_w = None
-    if fisher_rao_w is not None:
-        fisher_w = _normalize_fisher_rao_w(fisher_rao_w, n_rows=len(rows), dim=1)
-    model_bytes = bytes(
-        rust_module().fit_table(
-            headers, rows, formula, json.dumps(payload), fisher_w, warm_start_bytes
-        )
+    headers, rows, payload["training_table_kind"] = fit_table(data, formula, payload)
+    return _opened(
+        rust_module().fit_table(headers, rows, formula, json.dumps(payload), warm_start_bytes)
     )
-    # `fit_table` routes the multinomial-logit family (every spelling the
-    # engine accepts) to its vector-response driver; the payload header names
-    # which model it built.
-    if rust_module().saved_model_kind(model_bytes) == "multinomial":
-        from ._model import MultinomialModel
-
-        return MultinomialModel(_model_bytes=model_bytes, _training_table_kind=table_kind)
-    model = Model(_model_bytes=model_bytes, _training_table_kind=table_kind)
-    # Surface any materialization advisories (e.g. an mgcv-style "k reduced to
-    # the data support" note when a cr/cs/sz basis is capped) as warnings, so a
-    # basis the fit silently adjusted is never silent to the caller (#1543).
-    emit_inference_warnings(model._fit_notes()[0])
-    return model
 
 
 def fit_array(
@@ -724,12 +707,7 @@ def fit_array(
     # reloaded model comes back in it (#394).
     payload["training_table_kind"] = "numpy"
     warm_start_bytes = _warm_start_model_bytes(warm_start_from)
-    model_bytes = rust_module().fit_array(
-        X, Y, formula, json.dumps(payload), warm_start_bytes
-    )
-    model = Model(_model_bytes=model_bytes, _training_table_kind="numpy")
-    emit_inference_warnings(model._fit_notes()[0])  # see fit(): never silently adjust a basis (#1543)
-    return model
+    return _opened(rust_module().fit_array(X, Y, formula, json.dumps(payload), warm_start_bytes))
 
 
 def load(path: str | Path) -> LoadedModel:
@@ -786,20 +764,15 @@ def loads(model_bytes: bytes) -> LoadedModel:
     """
     kind = rust_module().saved_model_kind(model_bytes)
     if kind == "response_geometry":
-        return ResponseGeometryModel(bytes(model_bytes))
+        return ResponseGeometryModel(model_bytes)
     if kind == "multinomial":
         from ._model import MultinomialModel  # local import avoids cycle
 
-        metadata = rust_module().multinomial_model_metadata_pyfunc(model_bytes)
-        return MultinomialModel(
-            _model_bytes=model_bytes,
-            _training_table_kind=str(metadata["training_table_kind"]),
-        )
+        return MultinomialModel(_model_bytes=model_bytes)
     if kind == "joint":
         from ._joint_events import JointEventModel  # local import avoids cycle
 
-        native = rust_module().loads_joint_event_model(model_bytes)
-        return JointEventModel(native)
+        return JointEventModel(rust_module().loads_joint_event_model(model_bytes))
     if kind != "gam":
         from ._exceptions import SchemaMismatchError
 

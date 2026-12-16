@@ -20,7 +20,7 @@ attribute access:
 - ``gamfit.topology`` -- topology selection and stacking
 - ``gamfit.manifolds`` -- Riemannian manifolds: exponential and logarithm maps
 - ``gamfit.inference``, ``gamfit.response_geometry``, ``gamfit.diagnostics``,
-  ``gamfit.kernels``, ``gamfit.cuda``, ``gamfit.sklearn``
+  ``gamfit.cuda``, ``gamfit.sklearn``
 
 Quick start::
 
@@ -90,7 +90,6 @@ _SUBMODULES = frozenset(
         "diagnostics",
         "errors",
         "inference",
-        "kernels",
         "manifolds",
         "penalties",
         "plot",
@@ -111,7 +110,6 @@ if _TYPE_CHECKING:
         diagnostics,
         errors,
         inference,
-        kernels,
         manifolds,
         penalties,
         plot,

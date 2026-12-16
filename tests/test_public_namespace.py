@@ -41,12 +41,10 @@ TOP_LEVEL = {
 }
 
 SUBMODULES = {
-    "basis",
     "cuda",
     "diagnostics",
     "errors",
     "inference",
-    "kernels",
     "manifolds",
     "penalties",
     "plot",

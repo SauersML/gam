@@ -9,7 +9,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from gamfit import kernels, manifolds
+from gamfit import manifolds
 from gamfit._frame import call, columns, library
 from gamfit.penalties import ARDPenalty, MechanismSparsityPenalty, OrderedBetaBernoulliPenalty
 
@@ -108,34 +108,21 @@ def test_penalties_in_jax(penalty: Any, at: np.ndarray) -> None:
     np.testing.assert_allclose(jax.grad(penalty.value)(jax.numpy.asarray(at)), grad, rtol=1e-12)
 
 
-@pytest.mark.parametrize("name", ["torch", "jax"])
-def test_barycenter_gradient_matches_central_differences(name: str) -> None:
-    atoms = RNG.uniform(0.01, 1.0, (2, 16))
-    atoms /= atoms.sum(axis=1, keepdims=True)
-    weights, target = np.array([0.4, 0.6]), RNG.normal(size=16)
+def _pull(a: Any, b: Any) -> Any:
+    """``sum(a * b**2)``, a function of two arrays."""
+    return call(
+        lambda a, b: np.sum(a * b**2), a, b, shape=(), vjp=lambda g, a, b: (g * b**2, 2 * g * a * b)
+    )
 
-    def loss(atoms: Any, weights: Any) -> Any:
-        return (kernels.sinkhorn_barycenter(atoms, weights, eps=0.1) * target).sum()
 
-    if name == "torch":
-        torch = pytest.importorskip("torch")
-        target = torch.tensor(target)
-        inputs = [torch.tensor(array, requires_grad=True) for array in (atoms, weights)]
-        grads = torch.autograd.grad(loss(*inputs), inputs)
-        target = target.numpy()
-    else:
-        grads = _jax().grad(loss, argnums=(0, 1))(*map(_jax().numpy.asarray, (atoms, weights)))
-    step = 1e-5
-    for grad, array in zip(grads, (atoms, weights)):
-        grad = np.asarray(grad)
-        for at in list(np.ndindex(array.shape))[::7]:
-            original = array[at]
-            array[at] = original + step
-            above = loss(atoms, weights)
-            array[at] = original - step
-            below = loss(atoms, weights)
-            array[at] = original
-            assert abs(grad[at] - (above - below) / (2 * step)) < 1e-6 * np.abs(grad).max()
+def test_both_arrays_of_a_call_get_their_gradient() -> None:
+    torch = pytest.importorskip("torch")
+    inputs = [torch.tensor(array, requires_grad=True) for array in (WEIGHTS, POINT)]
+    assert torch.autograd.gradcheck(_pull, inputs)
+    jax = _jax()
+    grads = jax.grad(_pull, argnums=(0, 1))(*map(jax.numpy.asarray, (WEIGHTS, POINT)))
+    np.testing.assert_allclose(grads[0], POINT**2, rtol=1e-14)
+    np.testing.assert_allclose(grads[1], 2 * WEIGHTS * POINT, rtol=1e-14)
 
 
 def test_manifold_maps_take_one_point_or_rows() -> None:

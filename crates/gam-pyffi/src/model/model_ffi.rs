@@ -732,42 +732,18 @@ fn default_survival_time_grid_from_model(
     )
 }
 
-#[pyfunction(signature = (
-    headers,
-    rows,
-    formula,
-    config_json = None,
-    fisher_rao_w = None,
-    warm_start_model = None
-))]
-fn fit_table(
+/// Fits `dataset` and returns the saved model. The multinomial family has a
+/// vector response, and with it a driver and a saved form of its own.
+fn fit_dataset(
     py: Python<'_>,
-    headers: Vec<String>,
-    rows: PyRef<'_, PyEncodedTable>,
+    dataset: EncodedDataset,
     formula: String,
-    config_json: Option<String>,
-    fisher_rao_w: Option<PyReadonlyArray3<'_, f64>>,
+    config_json: &str,
     warm_start_model: Option<Vec<u8>>,
 ) -> PyResult<Py<PyBytes>> {
-    // PyO3 0.28 names the old `allow_threads` API `detach`: the closure
-    // runs without the GIL, so Python signal handling (KeyboardInterrupt,
-    // SIGALRM handlers, etc.) can run while the Rust solver is in progress.
-    rows.require_headers(&headers).map_err(py_value_error)?;
-    let dataset = rows.dataset.clone();
-    // The multinomial-logit family is a vector-response fit with its own
-    // driver and persistence envelope; route it here on the same predicate the
-    // CLI uses, so callers read the model kind off the returned bytes
-    // (`saved_model_kind`) instead of re-deriving it from the family name.
-    // A refused configuration is an `InvalidConfigurationError` here exactly as
-    // it is once the fit runs (`fit_dataset_impl`), not a bare `GamfitError`.
-    let fit_config = parse_fit_config(config_json.as_deref())
-        .map_err(|reason| {
-            workflow_error_to_pyerr(
-                py,
-                gam::families::fit_orchestration::WorkflowError::InvalidConfig { reason },
-            )
-        })?;
-    if fit_config
+    let fit_config = parse_fit_config(Some(config_json))
+        .map_err(|reason| workflow_error_to_pyerr(py, WorkflowError::InvalidConfig { reason }))?;
+    let model_bytes = if fit_config
         .family
         .as_deref()
         .is_some_and(gam::families::fit_orchestration::is_multinomial_family_name)
@@ -777,56 +753,43 @@ fn fit_table(
                 "warm_start_from is not supported for multinomial fits".to_string(),
             ));
         }
-        if fisher_rao_w.is_some() {
-            return Err(py_value_error(
-                "fisher_rao_w is not supported for multinomial fits".to_string(),
-            ));
-        }
-        let model_bytes = detach_pyresult(py, "fit_multinomial", move || {
+        detach_pyresult(py, "fit_multinomial", move || {
             fit_multinomial_dataset(&dataset, &formula, &fit_config)
-        })?;
-        return Ok(PyBytes::new(py, &model_bytes).unbind());
-    }
-    let fisher_values = fisher_rao_w.as_ref().map(|w| w.as_array().to_owned());
-    let model_bytes = detach_workflow_result(py, "fit_table", move || {
-        fit_dataset_impl(
-            dataset,
-            formula,
-            config_json.as_deref(),
-            fisher_values.as_ref().map(|w| w.view()),
-            warm_start_model.as_deref(),
-        )
-    })?;
+        })?
+    } else {
+        detach_workflow_result(py, "fit", move || {
+            fit_dataset_impl(&dataset, formula, fit_config, warm_start_model.as_deref())
+        })?
+    };
     Ok(PyBytes::new(py, &model_bytes).unbind())
 }
 
-#[pyfunction(signature = (
-    x,
-    y,
-    formula,
-    config_json = None,
-    warm_start_model = None
-))]
+#[pyfunction(signature = (headers, rows, formula, config_json, warm_start_model = None))]
+fn fit_table(
+    py: Python<'_>,
+    headers: Vec<String>,
+    rows: PyRef<'_, PyEncodedTable>,
+    formula: String,
+    config_json: &str,
+    warm_start_model: Option<Vec<u8>>,
+) -> PyResult<Py<PyBytes>> {
+    rows.require_headers(&headers).map_err(py_value_error)?;
+    fit_dataset(py, rows.dataset.clone(), formula, config_json, warm_start_model)
+}
+
+#[pyfunction(signature = (x, y, formula, config_json, warm_start_model = None))]
 fn fit_array(
     py: Python<'_>,
     x: Numbers,
     y: Numbers,
     formula: String,
-    config_json: Option<String>,
+    config_json: &str,
     warm_start_model: Option<Vec<u8>>,
 ) -> PyResult<Py<PyBytes>> {
     let (x, y) = (x.matrix("X")?, y.matrix("Y")?);
-    let model_bytes = detach_workflow_result(py, "fit_array", move || {
-        let dataset = dataset_from_xy_arrays(x.view(), y.view(), &formula)?;
-        fit_dataset_impl(
-            dataset,
-            formula,
-            config_json.as_deref(),
-            None,
-            warm_start_model.as_deref(),
-        )
-    })?;
-    Ok(PyBytes::new(py, &model_bytes).unbind())
+    let dataset = dataset_from_xy_arrays(x.view(), y.view(), &formula)
+        .map_err(|error| workflow_error_to_pyerr(py, error.into()))?;
+    fit_dataset(py, dataset, formula, config_json, warm_start_model)
 }
 
 #[pyfunction]
@@ -1615,7 +1578,7 @@ fn response_geometry_error_to_pyerr(
     geometry,
     response_columns,
     coordinates = None,
-    reference = -1,
+    reference = None,
     fisher_rao_w = None
 ))]
 fn fit_response_geometry_table<'py>(
@@ -1623,12 +1586,12 @@ fn fit_response_geometry_table<'py>(
     headers: Vec<String>,
     rows: PyRef<'py, PyEncodedTable>,
     formula: String,
-    config_json: Option<String>,
+    config_json: String,
     geometry: String,
     response_columns: Vec<String>,
     coordinates: Option<String>,
-    reference: isize,
-    fisher_rao_w: Option<PyReadonlyArrayDyn<'py, f64>>,
+    reference: Option<isize>,
+    fisher_rao_w: Option<Numbers>,
 ) -> PyResult<Py<PyBytes>> {
     rows.require_headers(&headers).map_err(py_value_error)?;
     let dataset = rows.dataset.clone();
@@ -1636,8 +1599,8 @@ fn fit_response_geometry_table<'py>(
         geometry,
         response_columns,
         coordinates,
-        reference,
-        fisher_rao_w: fisher_rao_w.as_ref().map(|w| w.as_array().to_owned()),
+        reference: reference.unwrap_or(-1),
+        fisher_rao_w: fisher_rao_w.map(Numbers::array),
     };
     let bytes = detach_typed_py_result(
         py,
@@ -1647,7 +1610,7 @@ fn fit_response_geometry_table<'py>(
                 &dataset,
                 &formula,
                 &request,
-                config_json.as_deref(),
+                Some(&config_json),
             )?;
             model
                 .to_saved_bytes()

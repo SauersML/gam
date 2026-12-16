@@ -123,18 +123,11 @@ class Model:
     ``copy`` and ``joblib`` go through the same :meth:`dumps` bytes.
     """
 
-    __slots__ = ("_model_bytes", "_prediction_model", "_training_table_kind")
+    __slots__ = ("_model_bytes", "_prediction_model")
 
-    def __init__(
-        self, *, _model_bytes: bytes, _training_table_kind: str | None = None
-    ) -> None:
+    def __init__(self, *, _model_bytes: bytes) -> None:
         self._model_bytes = _model_bytes
         self._prediction_model = rust_module().compile_model(_model_bytes)
-        self._training_table_kind = (
-            self._prediction_model.training_table_kind
-            if _training_table_kind is None
-            else _training_table_kind
-        )
 
     def __reduce__(self) -> tuple[Any, tuple[bytes]]:
         """Pickle (and ``copy.copy`` / ``copy.deepcopy``) through the saved-model
@@ -466,7 +459,7 @@ class Model:
             {**({} if id_column is None or row_ids is None else {id_column: row_ids}), **columns},
             requested=return_type,
             input_kind=table_kind,
-            training_kind=self._training_table_kind,
+            training_kind=self.training_table_kind,
         )
 
     def transformation_score(
@@ -1255,14 +1248,10 @@ class Model:
             request["metadata"] = metadata
         if prior is not None:
             request["prior"] = prior
-        model_bytes = bytes(
-            rust_module().extend_model_with_group(
+        return Model(
+            _model_bytes=rust_module().extend_model_with_group(
                 self._prediction_model, json.dumps(request)
             )
-        )
-        return Model(
-            _model_bytes=model_bytes,
-            _training_table_kind=self._training_table_kind,
         )
 
     def dumps(self) -> bytes:
@@ -1346,7 +1335,7 @@ class Model:
 
     @property
     def training_table_kind(self) -> str:
-        return self._training_table_kind
+        return self._prediction_model.training_table_kind
 
     @property
     def group_metadata(self) -> dict[str, Any] | None:
@@ -1548,7 +1537,7 @@ class Model:
         parts = [
             f"formula={self.formula!r}",
             f"family_name={summary.family_name!r}",
-            f"training_table_kind={self._training_table_kind!r}",
+            f"training_table_kind={self.training_table_kind!r}",
         ]
         # The objective's name is rendered in Rust (`SummaryEstimator`), so the
         # repr, `print(model)` and `gam summary` print the same words.
@@ -1625,16 +1614,10 @@ class MultinomialModel:
     silent permutation.
     """
 
-    __slots__ = ("_model_bytes", "_training_table_kind", "_metadata")
+    __slots__ = ("_model_bytes", "_metadata")
 
-    def __init__(
-        self,
-        *,
-        _model_bytes: bytes,
-        _training_table_kind: str,
-    ) -> None:
+    def __init__(self, *, _model_bytes: bytes) -> None:
         self._model_bytes = _model_bytes
-        self._training_table_kind = _training_table_kind
         # Cache the metadata dict on construction; it never changes for a
         # fitted model and downstream property accessors deserve a cheap
         # attribute read rather than an FFI round-trip per call.
@@ -1667,7 +1650,7 @@ class MultinomialModel:
 
     @property
     def training_table_kind(self) -> str:
-        return self._training_table_kind
+        return str(self._metadata["training_table_kind"])
 
     @property
     def deviance(self) -> float:

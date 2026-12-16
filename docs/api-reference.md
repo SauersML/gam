@@ -30,7 +30,7 @@ Everything else lives in a public submodule, imported on first access
 | `gamfit.inference` | conformal, Bartlett, and shared-precision inference helpers |
 | `gamfit.response_geometry` | compositional / spherical response transforms |
 | `gamfit.cuda` | CUDA runtime diagnostics |
-| `gamfit.diagnostics`, `gamfit.kernels` | diagnostic tools, kernels |
+| `gamfit.diagnostics` | diagnostic tools |
 | `gamfit.sklearn` | scikit-learn integration (optional extra) |
 
 ## Entry points

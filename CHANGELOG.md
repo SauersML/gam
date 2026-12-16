@@ -32,6 +32,11 @@
     takes the latent says where its coordinates repeat. A latent of a sphere smooth was kept on the
     unit circle instead of on latitudes and longitudes, and one of a smooth with several periodic
     axes was not wrapped.
+  - **Errors.** A check in the Python layer raises the same classes as the engine: `DataError` for
+    the contents of a table, `FormulaError` for an argument, `SchemaMismatchError` for a table
+    that does not fit the model. All are still `ValueError`.
+  - `gamfit.kernels`, the Sinkhorn barycenter, is gone: nothing in gam uses one.
+  - `fit_array` can fit a multinomial response.
   - `FormulaValidation` has plain fields. `SurvivalPrediction` has `columns` and
     `survival_interval_at`, and no `failure_at`: that is `1 - survival_at(...)`.
   - Fixed on the way: `Matern(centers=...)` in a fit pinned `nu` and `length_scale` at defaults of

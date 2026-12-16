@@ -46,6 +46,7 @@ mod manifold;
 
 mod joint_event_ffi;
 mod reml;
+mod response_geometry;
 
 // Re-export the foundation modules at the crate root. The concern modules
 // (and the `#[pyfunction]`s in the included fragments) reach the exception
