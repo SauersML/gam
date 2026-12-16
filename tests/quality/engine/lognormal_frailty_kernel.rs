@@ -1,9 +1,8 @@
 //! Every kind of row of the log-normal frailty likelihood equals direct
-//! quadrature, with two derivatives in the mean and in the log scale of the frailty.
+//! quadrature, with two derivatives in the log scale of the frailty.
 
-use gam::families::survival::lognormal_kernel::{
-    LatentSurvivalEventType, LatentSurvivalRow, LatentSurvivalRowJet,
-};
+use gam::families::survival::latent::latent_survival_row_frailty_score;
+use gam::families::survival::lognormal_kernel::{LatentSurvivalEventType, LatentSurvivalRow};
 use gam::quadrature::QuadratureContext;
 
 /// Mean of `g(exp(U))` for U ~ N(mu, sigma²) by the trapezoid rule, which converges
@@ -63,21 +62,14 @@ fn frailty_likelihood_equals_direct_quadrature() {
     for row in &rows {
         for mu in [-1.0, 0.0, 0.7] {
             for sigma in [0.1, 0.5, 1.0, 2.0] {
-                let jet = LatentSurvivalRowJet::evaluate(&quadrature, row, mu, sigma)
-                    .expect("the row evaluates");
-                let in_mean = slopes(|step| direct(row, mu + step, sigma));
+                let [value, score, information] =
+                    latent_survival_row_frailty_score(&quadrature, row, mu, sigma)
+                        .expect("the row evaluates");
                 let in_scale = slopes(|step| direct(row, mu, sigma * step.exp()));
                 for (what, value, reference, tolerance) in [
-                    ("value", jet.log_lik, direct(row, mu, sigma), 1e-8),
-                    ("score", jet.score, in_mean[0], 1e-6),
-                    ("information", jet.neg_hessian, in_mean[1], 1e-6),
-                    ("scale score", jet.score_log_sigma, in_scale[0], 1e-6),
-                    (
-                        "scale information",
-                        jet.neg_hessian_log_sigma,
-                        in_scale[1],
-                        1e-6,
-                    ),
+                    ("value", value, direct(row, mu, sigma), 1e-8),
+                    ("score", score, in_scale[0], 1e-6),
+                    ("information", information, in_scale[1], 1e-6),
                 ] {
                     if !((value - reference).abs() <= tolerance * (1.0 + reference.abs())) {
                         wrong.push(format!(

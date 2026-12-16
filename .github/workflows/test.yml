@@ -223,19 +223,6 @@ jobs:
         with:
           tool: nextest
 
-      - name: Free disk space for the reference stack
-        shell: bash
-        run: |
-          set -uo pipefail
-          df -h /
-          sudo rm -rf /usr/share/dotnet || true
-          sudo rm -rf /usr/local/lib/android || true
-          sudo rm -rf /opt/ghc || true
-          sudo rm -rf /opt/hostedtoolcache/CodeQL || true
-          sudo rm -rf /usr/local/share/boost || true
-          sudo rm -rf "${AGENT_TOOLSDIRECTORY:-}" || true
-          df -h /
-
       # The penguins test of gam-models compares with nnet, which comes with R.
       - name: Install R
         uses: ./.github/actions/setup-bench-r
