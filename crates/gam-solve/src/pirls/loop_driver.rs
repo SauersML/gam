@@ -666,6 +666,18 @@ pub(crate) fn fisher_working_weights(
     likelihood: &GlmLikelihoodSpec,
     inverse_link: &InverseLink,
 ) -> Result<Array1<f64>, EstimationError> {
+    Ok(working_rows(y, eta, priorweights, likelihood, inverse_link)?.0)
+}
+
+/// The Fisher working weights and the working response at the linear predictor `eta`. The score
+/// of a row is its weight times what its response differs from `eta`.
+pub(crate) fn working_rows(
+    y: ArrayView1<'_, f64>,
+    eta: &Array1<f64>,
+    priorweights: ArrayView1<'_, f64>,
+    likelihood: &GlmLikelihoodSpec,
+    inverse_link: &InverseLink,
+) -> Result<(Array1<f64>, Array1<f64>), EstimationError> {
     let mut mu = Array1::<f64>::zeros(eta.len());
     let mut weights = mu.clone();
     let mut z = mu.clone();
@@ -677,7 +689,7 @@ pub(crate) fn fisher_working_weights(
             update_glmvectors(y, eta, link, priorweights, &mut mu, &mut weights, &mut z, None)?
         }
     }
-    Ok(weights)
+    Ok((weights, z))
 }
 
 pub(super) fn solve_intercept_for_prevalence(

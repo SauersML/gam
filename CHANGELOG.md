@@ -1,5 +1,17 @@
 ## Unreleased
 
+- **Predictions of rare events add up.** A posterior-mean prediction averaged over a normal centred on
+  the fitted coefficients. Those are the mode of the posterior, and with few events its mean lies
+  elsewhere. In simulated binomial fits with five expected events the predictions added up to 1.57
+  times the true number of events; they now add up to 1.02 times. The average, its band and the draws
+  of `Model.sample` that come from a normal are centred where the gradient of the log posterior has
+  mean zero. The coefficients, `linear_predictor` and `mean_plugin` do not change.
+  - Single predictions do not come closer to the true risk. In the same fits the 95% bands cover it in
+    90% of the rows, where they covered it in 93%, and the log loss rises by 0.003.
+  - With one or two events there may be no such centre. The prediction then refuses and names the
+    events, as in "no posterior mean can be computed from 1 event in 50 rows". One such model had
+    predicted 7e37 events. The fit itself and its summary are still available.
+
 - **Predictions near the boundary of a link's domain are means again.** A binomial fit with the log
   link predicted probabilities above 1 (`eta = -0.1` with standard error 1 gave 1.49, now 0.34). With
   the `inverse` link a mean fell to 0 as `eta` approached 0, below its own interval, and its standard

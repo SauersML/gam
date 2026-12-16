@@ -15,6 +15,7 @@ use crate::estimate::prefit::{
     arm_jeffreys_on_prefit_binomial_separation, reject_prefit_unidentifiable_unpenalized_space,
     reject_prefit_unpenalized_rank_deficiency,
 };
+use crate::model_types::PosteriorCenter;
 use crate::rho_optimizer::{OuterFirstOrderMeasurement, certified_optimum};
 use gam_problem::rho_posterior::{RhoPosteriorNotComputed, RhoPosteriorOutcome};
 use gam_terms::inference::smooth_score_test::WorkingResidual;
@@ -23,6 +24,7 @@ use std::sync::atomic::Ordering;
 mod identified_rank;
 pub(super) mod inference;
 mod inference_factor;
+mod posterior_center;
 mod response_units;
 mod search;
 
@@ -336,6 +338,7 @@ pub(crate) fn optimize_external_design_with_specs(
     let identified_subspace = identified_rank::identified_subspace(&fit, &search.domain)?;
 
     let mut covariance = CoefficientCovariance::default();
+    let mut posterior_center = PosteriorCenter::default();
     let mut rho_posterior =
         RhoPosteriorOutcome::NotComputed(RhoPosteriorNotComputed::InferenceNotRequested);
     let mut rho_posterior_escalation = None;
@@ -343,6 +346,18 @@ pub(crate) fn optimize_external_design_with_specs(
     if let Some(factors) = factors.filter(|_| opts.compute_inference) {
         covariance =
             CoefficientCovariance::of(&fit, &factors, &dispersion, constrained_posterior.as_ref())?;
+        if constrained_posterior.is_none()
+            && cfg.likelihood.spec.has_curved_mean()
+            && !cfg.firth_bias_reduction
+            && !dispersion.is_zero
+        {
+            posterior_center = posterior_center::posterior_center(
+                &fit,
+                &factors,
+                covariance.conditional.as_ref(),
+                dispersion.covariance_scale,
+            );
+        }
         // The PSIS grade of the plug-in ρ and the tier it escalates to (#938)
         // cost thousands of inner solves, so they run only on request, uncharged
         // to the search (#3010). A draw past a saturated face takes the
@@ -482,6 +497,7 @@ pub(crate) fn optimize_external_design_with_specs(
             // A saved model samples the posterior it was fitted to (#2245).
             firth_bias_reduction: cfg.firth_bias_reduction,
             jeffreys_arming_evidence,
+            posterior_center,
             ..Default::default()
         },
         outer_cost_evals: usize::try_from(

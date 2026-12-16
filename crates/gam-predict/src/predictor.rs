@@ -24,8 +24,8 @@ use std::sync::LazyLock;
 
 pub(crate) static QUADRATURE: LazyLock<QuadratureContext> = LazyLock::new(QuadratureContext::new);
 
-/// The Gaussian posterior `η ~ N(η̂, SE²)` of every row's linear predictor under one covariance of
-/// the coefficients.
+/// The Gaussian posterior `N(eta, SE²)` of every row's linear predictor under one covariance of the
+/// coefficients. Its centre is not the fitted `η̂` where the fit reports a shift from its mode.
 pub struct EtaPosterior<'a> {
     /// The rows.
     pub input: &'a PredictInput,
@@ -230,6 +230,8 @@ pub struct Posterior<'a> {
     predictor: &'a dyn Predictor,
     fit: &'a UnifiedFitResult,
     law: ResolvedFamilyStrategy,
+    /// The centre of the coefficient posterior less the published coefficients.
+    shift: Option<&'a Array1<f64>>,
     /// The point's covariance first and the bands' last, one entry when they are the same.
     covariances: Vec<PredictionCovarianceBackend<'a>>,
     integrates: bool,
@@ -256,6 +258,7 @@ pub fn with_posterior<T>(
     let (spec, width) = (law.family(), predictor.coefficients());
     let label = format!("{} prediction", law.name());
     let integrates = spec.has_curved_mean();
+    let shift = fit.posterior_shift()?;
     let conditional = InferenceCovarianceMode::Conditional;
     let mut covariances = Vec::new();
     if integrates && bands.is_none_or(|bands| bands.covariance != conditional) {
@@ -291,6 +294,7 @@ pub fn with_posterior<T>(
         predictor,
         fit,
         law,
+        shift,
         covariances,
         integrates,
         bands,
@@ -305,6 +309,8 @@ impl Posterior<'_> {
     ) -> Result<PosteriorPrediction, EstimationError> {
         let eta = self.predictor.linear_predictor(input)?;
         let mean_plugin = self.law.inverse_link_array(eta.view())?;
+        let shifted = self.shift.map(|shift| &eta + &input.design.dot(shift));
+        let center = shifted.as_ref().unwrap_or(&eta);
         let covariances: Vec<_> = self.covariances.iter().collect();
         let mut posteriors: Vec<_> = rowwise_covariances(&covariances, eta.len(), |rows| {
             Ok([self.predictor.gradient(input, rows)?])
@@ -313,7 +319,7 @@ impl Posterior<'_> {
         .zip(&self.covariances)
         .map(|([[variance]], covariance)| EtaPosterior {
             input,
-            eta: &eta,
+            eta: center,
             standard_error: variance.mapv(f64::sqrt),
             covariance,
         })
