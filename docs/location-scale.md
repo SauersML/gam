@@ -51,8 +51,8 @@ censored = rng.uniform(5, 40, n)
 cohort = pd.DataFrame({"entry": 0.0, "exit": np.minimum(time, censored),
                        "event": (time <= censored).astype(float), "age": age})
 
-model = gamfit.fit(cohort, "Surv(entry, exit, event) ~ age",
-                   survival_likelihood="location-scale", noise_formula="age")
+model = gamfit.fit(cohort, "Surv(entry, exit, event) ~ s(age)",
+                   survival_likelihood="location-scale", noise_formula="s(age)")
 prediction = model.predict(cohort.head(3), interval=0.95)
 print(prediction.survival_at([1, 5, 10]))
 print(prediction.survival_se_at([1, 5, 10]))
