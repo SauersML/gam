@@ -3332,14 +3332,7 @@ fn refuse_a_falling_tail(
 ) -> Result<(), EstimationError> {
     match super::flat_tail::walk_tails(obj, config, context, result, None)? {
         FlatTail::Settled => Ok(()),
-        FlatTail::Minimum => {
-            // The probes left the objective elsewhere, and a certificate is measured from
-            // the terminal state's own baseline.
-            if terminal_state_is_reset(obj, config) {
-                obj.reset();
-            }
-            own_certified_point_again(obj, config, context, result)
-        }
+        FlatTail::Minimum => own_certified_point_again(obj, config, context, result),
         FlatTail::Falls { rho, value } => {
             let reason = format!(
                 "the point sits on a level tail, and the criterion is {:.6e} lower further \
@@ -3361,13 +3354,17 @@ fn refuse_a_falling_tail(
 
 /// Evaluate the certified point again after probes elsewhere, and record that evaluation as
 /// the terminal facts: the evaluator's terminal mode belongs to the last point it evaluated,
-/// and fit assembly compares it with the certified point bit by bit (#2155).
+/// and fit assembly compares it with the certified point bit by bit (#2155). Like the
+/// certificate, it starts from the terminal state's own baseline and not from the last probe.
 fn own_certified_point_again(
     obj: &mut dyn OuterObjective,
     config: &OuterConfig,
     context: &str,
     result: &mut OuterResult,
 ) -> Result<(), EstimationError> {
+    if terminal_state_is_reset(obj, config) {
+        obj.reset();
+    }
     let restored = obj
         .eval_with_order(&result.rho, OuterEvalOrder::ValueAndGradient)
         .map_err(|err| {
