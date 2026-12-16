@@ -568,61 +568,35 @@ impl MarginalSlopeModel {
         plugin: &SurvivalPredictResult,
         band_level: Option<f64>,
     ) -> Result<SurvivalPosteriorMoments, SurvivalPredictError> {
-        let (rows, columns) = plugin.survival.dim();
         let node = law.mean().view().insert_axis(Axis(0));
-        let parts = map_row_chunks(rows, ROW_CHUNK.div_ceil(columns), |range| {
-            let chunk = self.chunk(range)?;
-            let IndexRule::Kernels(kernels) = &chunk.rule else {
-                return Err("a normal cell needs an index of two primaries".to_string().into());
-            };
-            let quadrature = QuadratureContext::new();
-            let (grid, exit) = self.tables(&chunk, node)?;
-            let integrate = |table: &Primaries,
-                             times: &Times,
-                             [row, time, cell]: [usize; 3],
-                             band_level: Option<f64>| {
+        integrate_cells(
+            plugin,
+            &self.reported,
+            band_level,
+            |rows| {
+                let chunk = self.chunk(rows)?;
+                let (grid, exit) = self.tables(&chunk, node)?;
+                Ok((chunk, grid, exit, QuadratureContext::new()))
+            },
+            |(chunk, grid, exit, quadrature), row, time, band_level| {
+                let IndexRule::Kernels(kernels) = &chunk.rule else {
+                    return Err("a normal cell needs an index of two primaries".to_string().into());
+                };
+                let (table, times, time, cell) = match (time, grid, self.grid(chunk.rows.len())) {
+                    (Some(time), Some(table), Some((times, layout))) => {
+                        (table, times, time, layout.cell(row, time))
+                    }
+                    _ => (exit, &chunk.exit, row, row),
+                };
                 NormalCell {
                     kernel: &kernels[row],
                     q: [table.q[[0, cell]], table.q_rate[[0, cell]]],
                     b: table.slopes[0].at(0, row, cell),
-                    rows: self.primary_rows(&chunk, times, row, time),
+                    rows: self.primary_rows(chunk, times, row, time),
                 }
-                .posterior(&quadrature, law.covariance(), band_level)
-            };
-            (0..chunk.rows.len())
-                .map(|row| {
-                    let own_band = band_level.filter(|_| grid.is_none());
-                    let own = integrate(&exit, &chunk.exit, [row; 3], own_band)?;
-                    let reported = self
-                        .reported
-                        .cells()
-                        .iter()
-                        .map(|time| match (time, &grid, self.grid(chunk.rows.len())) {
-                            (None, _, _) => Ok(CellPosterior::ORIGIN),
-                            (Some(time), Some(table), Some((times, layout))) => {
-                                let time = time.column();
-                                let cell = layout.cell(row, time);
-                                integrate(table, times, [row, time, cell], band_level)
-                            }
-                            _ => Ok(own),
-                        })
-                        .collect::<Result<Vec<_>, SurvivalPredictError>>()?;
-                    Ok((own.moments.eta, reported))
-                })
-                .collect::<Result<Vec<_>, SurvivalPredictError>>()
-        })?;
-        let mut moments = SurvivalPosteriorMoments::zeros(rows, columns);
-        let mut band = Array2::from_elem((rows, columns), (1.0, 1.0));
-        for (row, (eta, cells)) in parts.into_iter().flat_map(|(_, part)| part).enumerate() {
-            moments.eta[row] = eta;
-            for (column, cell) in cells.into_iter().enumerate() {
-                moments.survival[[row, column]] = cell.moments.survival;
-                moments.density_mean[[row, column]] = cell.moments.density;
-                band[[row, column]] = cell.band;
-            }
-        }
-        moments.survival_band = band_level.map(|_| band);
-        Ok(moments)
+                .posterior(quadrature, law.covariance(), band_level)
+            },
+        )
     }
 
     /// The gradients of `(q, b, q', b')` in the coefficients, without a time wiggle.
@@ -634,18 +608,11 @@ impl MarginalSlopeModel {
         put(0, &self.time_block, times.transform.level.row(time));
         put(0, &self.marginal.block, chunk.marginal.design.row(row));
         put(2, &self.time_block, times.transform.rate.row(time));
-        let (block, slope) = (&self.slopes[0].block, chunk.slopes[0].design.row(row));
-        match &times.slope_margin {
-            None => put(1, block, slope),
-            Some(margin) => {
-                for (primary, margin) in [(1, &margin.value), (3, &margin.derivative)] {
-                    let margin = margin.row(time);
-                    let product: Array1<f64> =
-                        slope.iter().flat_map(|x| margin.iter().map(move |t| x * t)).collect();
-                    put(primary, block, product.view());
-                }
-            }
-        }
+        let slope = &self.slopes[0];
+        let [value, rate] =
+            slope.gradients(&chunk.slopes[0], row, times.slope_margin.as_ref(), time);
+        put(1, &slope.block, value.view());
+        put(3, &slope.block, rate.view());
         rows
     }
 }
@@ -821,25 +788,6 @@ pub(super) fn cell_node_moments(
     }
 }
 
-#[derive(Clone, Copy)]
-struct CellPosterior {
-    moments: CellMoments,
-    /// The central interval of `S`, or its mean twice when no band was asked for.
-    band: (f64, f64),
-}
-
-impl CellPosterior {
-    /// At the time origin `S = 1` and `η` has no value whatever the coefficients.
-    const ORIGIN: Self = Self {
-        moments: CellMoments {
-            survival: PosteriorMoment::point(1.0),
-            density: 0.0,
-            eta: PosteriorMoment::EMPTY,
-        },
-        band: (1.0, 1.0),
-    };
-}
-
 /// A cell whose `(q, b, q', b')` is jointly normal: its values at the posterior mean and the
 /// gradients that carry the coefficient covariance onto it.
 struct NormalCell<'a> {
@@ -916,6 +864,11 @@ impl NormalCell<'_> {
                 self.kernel.eta(q, b).map_err(|error| error.to_string())
             })
         })?;
-        Ok(CellPosterior { moments, band })
+        Ok(CellPosterior {
+            survival: moments.survival,
+            density: moments.density,
+            eta: moments.eta,
+            band,
+        })
     }
 }
