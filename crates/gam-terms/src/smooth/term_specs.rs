@@ -5538,12 +5538,7 @@ pub(crate) fn normalize_penalty_in_constrained_space(
         &matrix,
         "constrained-space penalty normalization",
     )?;
-    let c = matrix.iter().map(|v| v * v).sum::<f64>().sqrt();
-    if c.is_finite() && c > 0.0 {
-        Ok((matrix.mapv(|v| v / c), c))
-    } else {
-        Ok((matrix, 1.0))
-    }
+    Ok(crate::basis::normalize_penalty(&matrix))
 }
 
 /// The place of each row's level in `levels`, `None` for a level not in it.
