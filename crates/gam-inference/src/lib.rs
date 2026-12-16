@@ -24,6 +24,7 @@ pub mod glm_posterior;
 pub use gam_terms::inference::higher_order;
 pub mod hmc_io;
 pub mod interval_reference;
+mod mixing;
 pub use gam_terms::inference::lawley;
 pub use hmc_io as hmc;
 pub mod model_comparison;

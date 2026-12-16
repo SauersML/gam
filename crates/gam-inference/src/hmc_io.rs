@@ -11,13 +11,13 @@ use gam_solve::model_types::InferenceCovarianceMode;
 use general_mcmc::generic_hmc::HamiltonianTarget;
 pub use general_mcmc::generic_nuts::NUTSMassMatrixConfig;
 use general_mcmc::generic_nuts::{GenericNUTS, MixingTargets};
-use general_mcmc::stats::split_rhat_mean_ess;
-use ndarray::{Array1, Array2, Array3, ArrayView1, ArrayView2, Axis, s};
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, s};
 use rand::{SeedableRng, rngs::StdRng};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
+use crate::mixing::worst_rhat_and_ess;
 use crate::truncated_gaussian::standard_normal;
 
 /// Typed error variants for the HMC / NUTS sampling module.
@@ -56,184 +56,6 @@ impl From<HmcError> for String {
     fn from(err: HmcError) -> String {
         err.to_string()
     }
-}
-
-/// Compute split-chain R-hat and ESS using the Gelman-Rubin diagnostic.
-///
-/// This is the standard split-chain formulation (no rank normalization).
-/// Returns (max_rhat, min_ess) across dimensions.
-pub(crate) fn compute_split_rhat_and_ess(samples: &Array3<f64>) -> (f64, f64) {
-    let n_chains = samples.shape()[0];
-    let n_samples = samples.shape()[1];
-    let dim = samples.shape()[2];
-
-    if n_chains < 2 || n_samples < 4 {
-        return (1.0, n_chains as f64 * n_samples as f64 * 0.5);
-    }
-
-    // Split each chain in half to detect non-stationarity
-    let half = n_samples / 2;
-    let n_split_chains = n_chains * 2;
-    let n_split_samples = half;
-
-    let mut max_rhat = 0.0f64;
-    let mut min_ess = f64::INFINITY;
-
-    #[inline]
-    fn splitvalue(
-        samples: &Array3<f64>,
-        n_chains: usize,
-        half: usize,
-        dim: usize,
-        sc: usize,
-        t: usize,
-    ) -> f64 {
-        let chain = sc % n_chains;
-        if sc < n_chains {
-            samples[[chain, t, dim]]
-        } else {
-            samples[[chain, half + t, dim]]
-        }
-    }
-
-    fn ess_from_split_dimension(
-        samples: &Array3<f64>,
-        n_chains: usize,
-        half: usize,
-        dim: usize,
-        library_ess: f64,
-    ) -> f64 {
-        let m = n_chains * 2;
-        let n = half;
-        if m == 0 || n < 4 {
-            return (m * n).max(1) as f64;
-        }
-
-        let mut gamma0 = vec![0.0_f64; m];
-        let mut informative = vec![false; m];
-        for sc in 0..m {
-            let mut sum = 0.0;
-            let mut magnitude = 0.0_f64;
-            for t in 0..n {
-                let value = splitvalue(samples, n_chains, half, dim, sc, t);
-                sum += value;
-                magnitude = magnitude.max(value.abs());
-            }
-            let mean = sum / n as f64;
-            let mut g0 = 0.0;
-            for t in 0..n {
-                let d = splitvalue(samples, n_chains, half, dim, sc, t) - mean;
-                g0 += d * d;
-            }
-            gamma0[sc] = g0 / n as f64;
-            // A split chain whose deviations sit inside its mean's rounding band
-            // `γ_{n+1}·max|x|` is constant to working precision: it carries no
-            // autocorrelation, and dividing by its variance would read arithmetic.
-            informative[sc] = gamma0[sc].sqrt()
-                > gam_linalg::roundoff::accumulation_growth(n + 1) * magnitude;
-        }
-        if !informative.iter().any(|&flag| flag) {
-            return (m * n) as f64;
-        }
-
-        // Stan's multi-chain estimator (general-mcmc `split_rhat_mean_ess`): the FFT
-        // autocovariance over every lag and Geyer's initial positive sequence with its
-        // monotone repair. There is no lag cap to truncate tau and overstate the ESS
-        // (#2469); a non-finite estimate reads as the conservative 1.
-        let total = (m * n) as f64;
-        if library_ess.is_finite() {
-            library_ess.clamp(1.0, total)
-        } else {
-            1.0
-        }
-    }
-
-    // One library pass gives every dimension's Stan ESS.
-    let (_, library_ess) = split_rhat_mean_ess(samples.view());
-    let mut chain_means = vec![0.0_f64; n_split_chains];
-    let mut chainvars = vec![0.0_f64; n_split_chains];
-    for d in 0..dim {
-        let mut magnitude = 0.0_f64;
-        for chain in 0..n_chains {
-            // First half
-            let mut sum1 = 0.0;
-            for i in 0..half {
-                let value = samples[[chain, i, d]];
-                sum1 += value;
-                magnitude = magnitude.max(value.abs());
-            }
-            let mean1 = sum1 / half as f64;
-            let mut var1 = 0.0;
-            for i in 0..half {
-                let diff = samples[[chain, i, d]] - mean1;
-                var1 += diff * diff;
-            }
-            var1 /= (half - 1).max(1) as f64;
-            let first_idx = chain;
-            chain_means[first_idx] = mean1;
-            chainvars[first_idx] = var1;
-
-            // Second half
-            let mut sum2 = 0.0;
-            for i in half..(2 * half) {
-                let value = samples[[chain, i, d]];
-                sum2 += value;
-                magnitude = magnitude.max(value.abs());
-            }
-            let mean2 = sum2 / half as f64;
-            let mut var2 = 0.0;
-            for i in half..(2 * half) {
-                let diff = samples[[chain, i, d]] - mean2;
-                var2 += diff * diff;
-            }
-            var2 /= (half - 1).max(1) as f64;
-            let second_idx = n_chains + chain;
-            chain_means[second_idx] = mean2;
-            chainvars[second_idx] = var2;
-        }
-
-        // Within-chain variance W
-        let w: f64 = chainvars.iter().copied().sum::<f64>() / n_split_chains as f64;
-
-        // Between-chain variance B
-        let overall_mean: f64 = chain_means.iter().copied().sum::<f64>() / n_split_chains as f64;
-        let b: f64 = chain_means
-            .iter()
-            .map(|m| (m - overall_mean).powi(2))
-            .sum::<f64>()
-            * n_split_samples as f64
-            / (n_split_chains - 1) as f64;
-
-        // Estimated variance
-        let var_hat = (n_split_samples as f64 - 1.0) / n_split_samples as f64 * w
-            + b / n_split_samples as f64;
-
-        // R-hat. A within-chain spread inside the rounding band `γ_{n+1}·max|x|`
-        // of the split mean it deviates from is arithmetic, not spread (the
-        // test the ESS path applies per split chain), and a ratio over it reads
-        // rounding. Split chains that are constant to working precision describe
-        // one point when their means agree within their band `γ_{n+m+1}·max|x|`,
-        // and have not mixed when they do not.
-        let within_band =
-            gam_linalg::roundoff::accumulation_growth(n_split_samples + 1) * magnitude;
-        let between_band =
-            gam_linalg::roundoff::accumulation_growth(n_split_samples + n_split_chains + 1)
-                * magnitude;
-        let rhat_d = if w.sqrt() > within_band {
-            (var_hat / w).sqrt()
-        } else if (b / n_split_samples as f64).sqrt() > between_band {
-            f64::INFINITY
-        } else {
-            1.0
-        };
-        max_rhat = max_rhat.max(rhat_d);
-
-        // Real ESS via split-chain autocorrelation with Geyer IPS truncation.
-        let ess_d = ess_from_split_dimension(samples, n_chains, half, d, library_ess[d]);
-        min_ess = min_ess.min(ess_d);
-    }
-
-    (max_rhat, min_ess.max(1.0))
 }
 
 /// Solve L^T * X = I where L is lower triangular.
@@ -391,39 +213,6 @@ mod tests {
 
         assert!((lower - 0.75).abs() < 1e-12, "lower = {lower}");
         assert!((upper - 2.25).abs() < 1e-12, "upper = {upper}");
-    }
-
-    /// Split R-hat is a ratio of spreads, so rescaling a coordinate must not move
-    /// it. A power-of-two scale keeps every sum, quotient, square and root exact,
-    /// so the verdict at `2⁻²⁰` must equal the unit-scale one bit for bit. An
-    /// absolute variance floor reported these two disagreeing chains as `R-hat 1`
-    /// once their variance fell under it.
-    #[test]
-    fn split_rhat_is_invariant_to_the_coordinate_scale() {
-        let draws = [
-            [0.10, -0.20, 0.05, 0.15, -0.10, 0.20, -0.05, 0.00],
-            [3.10, 2.80, 3.05, 3.15, 2.90, 3.20, 2.95, 3.00],
-        ];
-        let unit = ndarray::Array3::from_shape_fn((2, 8, 1), |(c, t, _)| draws[c][t]);
-        let scaled = unit.mapv(|v| v * 2.0_f64.powi(-20));
-        let (rhat_unit, _) = super::compute_split_rhat_and_ess(&unit);
-        let (rhat_scaled, _) = super::compute_split_rhat_and_ess(&scaled);
-        assert!(
-            rhat_unit > 1.0,
-            "the fixture's chains must disagree, got R-hat {rhat_unit}"
-        );
-        assert_eq!(rhat_scaled.to_bits(), rhat_unit.to_bits());
-    }
-
-    /// Split chains that are constant to working precision carry no spread to
-    /// divide by: constants that agree are one point (R-hat 1), and constants
-    /// that disagree are chains that have not mixed (R-hat ∞).
-    #[test]
-    fn split_rhat_of_constant_chains_reads_their_means() {
-        let agree = ndarray::Array3::from_elem((2, 8, 1), 0.1);
-        assert_eq!(super::compute_split_rhat_and_ess(&agree).0, 1.0);
-        let stuck = ndarray::Array3::from_shape_fn((2, 8, 1), |(c, _, _)| 0.1 + c as f64);
-        assert_eq!(super::compute_split_rhat_and_ess(&stuck).0, f64::INFINITY);
     }
 
     #[test]
@@ -2582,7 +2371,7 @@ where
     let samples_array =
         ndarray::concatenate(Axis(1), &[head.view(), continuation.slice(s![.., 1.., ..])])
             .map_err(|e| format!("rho-posterior NUTS: joining the collected draws failed: {e}"))?;
-    let (rhat, ess) = compute_split_rhat_and_ess(&samples_array);
+    let (rhat, ess) = worst_rhat_and_ess(samples_array.view());
     let draws = samples_array.len() / dim;
     let mut samples = Array2::<f64>::zeros((draws, dim));
     for (mut row, z) in samples

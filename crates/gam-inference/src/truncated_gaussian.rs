@@ -46,12 +46,12 @@ use gam_runtime::resource::MemoryGovernor;
 use gam_solve::active_set::solve_quadratic_with_linear_constraints;
 use gam_solve::model_types::InferenceCovarianceMode;
 use gam_solve::pirls::LinearInequalityConstraints;
-use general_mcmc::stats::split_rhat_mean_ess;
 
 use crate::hmc_io::{
     MIN_NUTS_SAMPLES, NUTS_CHAINS, NUTS_CONVERGENCE, NutsResult, PosteriorSampler,
-    compute_split_rhat_and_ess, mixing_converged,
+    mixing_converged,
 };
+use crate::mixing::{split_rhat_and_ess, worst_rhat_and_ess};
 
 /// Quarter-period travel time between velocity refreshes.
 const TRAVEL_TIME: f64 = std::f64::consts::FRAC_PI_2;
@@ -99,7 +99,7 @@ impl HmcDraws {
     /// The draws at the fitted smoothing parameters, with diagnostics measured on
     /// their chains.
     pub(crate) fn into_result(self, sampler: PosteriorSampler) -> NutsResult {
-        let (rhat, ess) = compute_split_rhat_and_ess(&self.chains);
+        let (rhat, ess) = worst_rhat_and_ess(self.chains.view());
         let mut result = NutsResult {
             samples: Array2::zeros((0, 0)),
             posterior_mean: Array1::zeros(0),
@@ -290,7 +290,7 @@ fn burn_in(kernel: &mut Kernel, chains: &mut [Chain<'_>]) -> Result<(usize, usiz
         let (repeats, _) = kernel.run(chains, steps, window.view_mut())?;
         transitions += window_len;
         steps = cheapest_steps(steps, repeats);
-        let (rhat, ess) = compute_split_rhat_and_ess(&window);
+        let (rhat, ess) = worst_rhat_and_ess(window.view());
         mixing = (rhat, ess);
         let mixed = mixing_converged(rhat, ess);
         if mixed && mixed_before {
@@ -312,9 +312,12 @@ fn burn_in(kernel: &mut Kernel, chains: &mut [Chain<'_>]) -> Result<(usize, usiz
         }
         mixed_before |= mixed;
 
-        let own_ess = window
-            .axis_chunks_iter(Axis(0), 1)
-            .fold(Array1::<f64>::zeros(p), |sum, chain| sum + split_rhat_mean_ess(chain).1);
+        let mut own_ess = vec![0.0; p];
+        for chain in window.axis_chunks_iter(Axis(0), 1) {
+            for (sum, (_, ess)) in own_ess.iter_mut().zip(split_rhat_and_ess(chain)) {
+                *sum += ess;
+            }
+        }
         if rhat >= NUTS_CONVERGENCE.max_rhat
             && own_ess.iter().all(|&ess| ess > NUTS_CONVERGENCE.min_ess)
         {

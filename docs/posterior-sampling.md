@@ -210,7 +210,7 @@ Frozen dataclass holding the draws and convergence diagnostics.
 | `samples` | `numpy.ndarray` | `(n_draws, n_coeffs)` row-major float64 matrix. |
 | `coefficient_names` | `tuple[str, ...]` | Currently emitted as `("beta_0", "beta_1", ...)`. |
 | `mean`, `std` | `numpy.ndarray` | Per-coefficient posterior mean and standard deviation. |
-| `rhat` | `float` | Maximum split-Rhat. `1.0` exactly for Laplace draws. |
+| `rhat` | `float` | Maximum split-Rhat. `1.0` exactly for Laplace draws, NaN below four draws per chain. |
 | `ess` | `float` | Minimum effective sample size across coefficients. For Laplace draws this is `2 * samples`. |
 | `converged` | `bool` | Sampler convergence flag. Laplace draws set this to `True`; HMC requires `rhat < 1.1` and `ess > 100`. |
 | `method` | `str` | `"hmc"`, `"laplace"`, or `"truncated-laplace"` — the sampler that ran (table above). |

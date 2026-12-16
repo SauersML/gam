@@ -7,7 +7,8 @@ use super::{
     GlmFlatInputs, explicit_fit_hessian_for_whitening, jeffreys_log_density_and_gradient,
     resolve_hmc_likelihood, sample_glm_posterior,
 };
-use crate::hmc_io::{NUTS_CHAINS, NutsConfig, NutsResult, compute_split_rhat_and_ess};
+use crate::hmc_io::{NUTS_CHAINS, NutsConfig, NutsResult};
+use crate::mixing::worst_rhat_and_ess;
 use gam_math::probability::normal_logcdf;
 use gam_problem::types::{
     GlmLikelihoodSpec, InverseLink, LikelihoodScaleMetadata, LikelihoodSpec, LinkComponent,
@@ -217,7 +218,7 @@ impl Case {
             let acceptance = draws.sampler.acceptance_rate().expect("a Metropolis test");
             assert!(acceptance > 0.6, "{}: acceptance {acceptance}", self.name);
             let mut compare = |what: &str, expected: f64, spread: f64, values: Array3<f64>| {
-                let (_, ess) = compute_split_rhat_and_ess(&values);
+                let (_, ess) = worst_rhat_and_ess(values.view());
                 let z = (values.mean().expect("draws") - expected) / (spread / ess.sqrt());
                 worst = worst.max(z.abs());
                 assert!(
