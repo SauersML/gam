@@ -67,7 +67,7 @@ FAMILIES: dict[str, dict[str, object]] = {
     "musllinux-x86_64": {"runner": "ubuntu-24.04", "musl": True},
     "musllinux-aarch64": {"runner": "ubuntu-24.04-arm", "musl": True},
     "macos-x86_64": {"runner": "macos-15-intel", "musl": False},
-    "macos-aarch64": {"runner": "macos-14", "musl": False},
+    "macos-aarch64": {"runner": "macos-15", "musl": False},
     "windows-x64": {"runner": "windows-latest", "musl": False},
 }
 
