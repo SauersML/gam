@@ -459,6 +459,27 @@ y ~ s(x) + link(type=flexible(probit)) + linkwiggle(internal_knots=8, penalty_or
 See [formulas.md](formulas.md#linkwiggle-flexible-link-offset) for
 `linkwiggle` options.
 
+**Intervals in the tails are less certain than stated.** The table gives how
+often 95% intervals covered the truth in simulated data: two uniform
+covariates, `y ~ x1 + x2 + link(type=flexible(probit))`, the conditional
+covariance, and the true linear predictor on the probit scale. "Steeper" is
+`u + 0.8 tanh(1.5 u)` for a probit index `u`.
+
+| True link | Rows | Fits | Below -1.5 | Between | Above 1.5 |
+|---|---|---|---|---|---|
+| probit | 500 | 197 of 200 | 0.89 | 0.92 to 0.93 | 0.92 |
+| steeper than probit | 500 | 197 of 200 | 0.86 | 0.91 to 0.93 | 0.79 |
+| steeper than probit | 2000 | 100 of 100 | 0.79 | 0.89 to 0.91 | 0.81 |
+| cloglog | 500 | 192 of 200 | no data | 0.88 to 0.95 | 0.71 |
+| cloglog | 2000 | 84 of 100 | no data | 0.85 to 0.95 | 0.84 |
+
+"Between" gives the range over four bands from -1.5 to 1.5. The other fits
+were refused or ran over two minutes. The default covariance changes these
+numbers by at most 0.02. A plain `probit` fit to the data of the first row
+covered 0.92 to 0.94. The cause is not known yet; the summary of such a fit
+repeats the warning. Other base links and `linkwiggle(...)` in location-scale
+or survival models have not been measured.
+
 For Gaussian, Poisson, Gamma, and other non-binomial responses, use the
 plain base link. Non-binomial `flexible(...)` links are rejected because
 there is no fitted offset-spline solver for those likelihoods.

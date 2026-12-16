@@ -1431,9 +1431,6 @@ pub(crate) struct MaternCrossPenaltyContext {
     pub(crate) op0_s_raw: Array2<f64>,
     pub(crate) op1_s_raw: Array2<f64>,
     pub(crate) op2_s_raw: Array2<f64>,
-    pub(crate) op0_c: f64,
-    pub(crate) op1_c: f64,
-    pub(crate) op2_c: f64,
     pub(crate) op0_s_first_raw: Vec<Array2<f64>>,
     pub(crate) op1_s_first_raw: Vec<Array2<f64>>,
     pub(crate) op2_s_first_raw: Vec<Array2<f64>>,
@@ -1444,13 +1441,12 @@ pub(crate) struct MaternCrossPenaltyContext {
 /// The third-order block's operator and Gram data for
 /// [`MaternCrossPenaltyContext::compute_pair`]: its symmetric rows
 /// ([`third_order_symmetric_rows`]), the projected operator and per-axis
-/// η-rows, and the raw Gram with its norm and raw first derivatives.
+/// η-rows, and the raw Gram with its raw first derivatives.
 pub(crate) struct MaternThirdOrderCrossData {
     pub(crate) rows: Vec<([usize; 3], f64)>,
     pub(crate) d3: Array2<f64>,
     pub(crate) d3_eta_proj: Vec<Array2<f64>>,
     pub(crate) s_raw: Array2<f64>,
-    pub(crate) c: f64,
     pub(crate) s_first_raw: Vec<Array2<f64>>,
 }
 
@@ -1558,7 +1554,6 @@ impl MaternCrossPenaltyContext {
                 &self.d0_eta_proj[axis_b],
                 &d0_cross_proj,
             ),
-            self.op0_c,
         );
         let s1_cross = normalize_penalty_cross_psi_derivative(
             &self.op1_s_raw,
@@ -1570,7 +1565,6 @@ impl MaternCrossPenaltyContext {
                 &self.d1_eta_proj[axis_b],
                 &d1_cross_proj,
             ),
-            self.op1_c,
         );
         let s2_cross = normalize_penalty_cross_psi_derivative(
             &self.op2_s_raw,
@@ -1582,7 +1576,6 @@ impl MaternCrossPenaltyContext {
                 &self.d2_eta_proj[axis_b],
                 &d2_cross_proj,
             ),
-            self.op2_c,
         );
         let mut crosses = vec![s0_cross, s1_cross, s2_cross];
         if let Some(third) = self.third_order.as_ref() {
@@ -1597,7 +1590,6 @@ impl MaternCrossPenaltyContext {
                     &third.d3_eta_proj[axis_b],
                     &d3_cross_proj,
                 ),
-                third.c,
             ));
         }
 
@@ -1925,12 +1917,9 @@ pub(crate) fn build_matern_operator_penalty_aniso_derivatives(
         .collect();
 
     // Build raw Gram penalties (axis-independent) and their per-axis
-    // first/second derivatives + Frobenius norms.
-    // We compute these once for axis 0 (the raw Gram S and norm c are the same
-    // for all axes) and store them, then reuse c for cross-term normalization.
+    // first/second derivatives. The raw Gram S is the same for all axes.
     struct PerOperatorInfo {
         pub(crate) s_raw: Array2<f64>,
-        pub(crate) c: f64,
         pub(crate) s_first: Vec<Array2<f64>>, // per-axis first derivatives (normalized)
         pub(crate) s_second: Vec<Array2<f64>>, // per-axis second derivatives (normalized)
         pub(crate) s_first_raw: Vec<Array2<f64>>, // per-axis first derivatives (raw, for cross normalization)
@@ -1940,10 +1929,8 @@ pub(crate) fn build_matern_operator_penalty_aniso_derivatives(
                                  d_eta_all: &[Array2<f64>],
                                  d_eta2_all: &[Array2<f64>]|
      -> PerOperatorInfo {
-        // Compute the raw Gram and its norm (same for all axes).
+        // The raw Gram is the same for all axes.
         let s_raw = symmetrize(&fast_ata(d_op));
-        let fro2: f64 = s_raw.iter().map(|v| v * v).sum();
-        let c = fro2.sqrt();
 
         let mut s_first = Vec::with_capacity(dim);
         let mut s_second = Vec::with_capacity(dim);
@@ -1960,7 +1947,6 @@ pub(crate) fn build_matern_operator_penalty_aniso_derivatives(
 
         PerOperatorInfo {
             s_raw,
-            c,
             s_first,
             s_second,
             s_first_raw,
@@ -1977,21 +1963,9 @@ pub(crate) fn build_matern_operator_penalty_aniso_derivatives(
 
     // Build penalty candidates and determine which are active (using axis-0
     // normalized Gram, which is axis-independent).
-    let (s0_norm, c0) = if op0_info.c.is_finite() && op0_info.c > 0.0 {
-        (op0_info.s_raw.mapv(|v| v / op0_info.c), op0_info.c)
-    } else {
-        (op0_info.s_raw.clone(), 1.0)
-    };
-    let (s1_norm, c1) = if op1_info.c.is_finite() && op1_info.c > 0.0 {
-        (op1_info.s_raw.mapv(|v| v / op1_info.c), op1_info.c)
-    } else {
-        (op1_info.s_raw.clone(), 1.0)
-    };
-    let (s2_norm, c2) = if op2_info.c.is_finite() && op2_info.c > 0.0 {
-        (op2_info.s_raw.mapv(|v| v / op2_info.c), op2_info.c)
-    } else {
-        (op2_info.s_raw.clone(), 1.0)
-    };
+    let (s0_norm, c0) = normalize_penalty(&op0_info.s_raw);
+    let (s1_norm, c1) = normalize_penalty(&op1_info.s_raw);
+    let (s2_norm, c2) = normalize_penalty(&op2_info.s_raw);
 
     let mut candidates = vec![
         PenaltyCandidate {
@@ -2020,11 +1994,7 @@ pub(crate) fn build_matern_operator_penalty_aniso_derivatives(
         },
     ];
     if let Some((_, _, info)) = op3.as_ref() {
-        let (s3_norm, c3) = if info.c.is_finite() && info.c > 0.0 {
-            (info.s_raw.mapv(|v| v / info.c), info.c)
-        } else {
-            (info.s_raw.clone(), 1.0)
-        };
+        let (s3_norm, c3) = normalize_penalty(&info.s_raw);
         candidates.push(PenaltyCandidate {
             matrix: ConstructiveQuadratic::try_from_dense_psd(
                 s3_norm,
@@ -2076,9 +2046,6 @@ pub(crate) fn build_matern_operator_penalty_aniso_derivatives(
         op0_s_raw: op0_info.s_raw,
         op1_s_raw: op1_info.s_raw,
         op2_s_raw: op2_info.s_raw,
-        op0_c: op0_info.c,
-        op1_c: op1_info.c,
-        op2_c: op2_info.c,
         op0_s_first_raw: op0_info.s_first_raw,
         op1_s_first_raw: op1_info.s_first_raw,
         op2_s_first_raw: op2_info.s_first_raw,
@@ -2087,7 +2054,6 @@ pub(crate) fn build_matern_operator_penalty_aniso_derivatives(
             d3,
             d3_eta_proj,
             s_raw: info.s_raw,
-            c: info.c,
             s_first_raw: info.s_first_raw,
         }),
     });

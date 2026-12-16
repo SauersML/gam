@@ -4585,6 +4585,16 @@ where
     // carries only the power), so their kernels read the fitted scale from
     // `likelihood_scale` directly and there is nothing on the family to sync.
     let mut reported_family = opts.family.clone();
+    // The shape of a learned link is fitted too, and the likelihood below is read at it.
+    if let Some(state) = &final_mixture_state {
+        reported_family.link = InverseLink::Mixture(state.clone());
+    } else if let Some(state) = final_sas_state {
+        reported_family.link = if opts.family.is_binomial_beta_logistic() {
+            InverseLink::BetaLogistic(state)
+        } else {
+            InverseLink::Sas(state)
+        };
+    }
     match likelihood_scale_field {
         LikelihoodScaleMetadata::EstimatedNegBinTheta {
             theta: fitted_theta,

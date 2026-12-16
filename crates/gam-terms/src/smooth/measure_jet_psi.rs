@@ -107,14 +107,16 @@ pub fn set_measure_jet_psi_dials(
     term_idx: usize,
     psi: &[f64],
 ) -> Result<bool, EstimationError> {
+    let length_scale = measure_jet_term_spec(spec, term_idx).map(|jet| jet.length_scale);
     let Some(term) = spec.smooth_terms.get_mut(term_idx) else {
         crate::bail_invalid_estim!("measure-jet ψ write-back: term index {term_idx} out of range");
     };
-    let moved = set_single_term_measure_jet_psi_dials(term, psi)?;
-    if moved {
+    let changed = set_single_term_measure_jet_psi_dials(term, psi)?;
+    // The other dial, α, moves only the penalty.
+    if measure_jet_term_spec(spec, term_idx).map(|jet| jet.length_scale) != length_scale {
         spec.basis_moved(term_idx);
     }
-    Ok(moved)
+    Ok(changed)
 }
 
 /// Write trial values into a measure-jet term. Returns whether anything moved. Everything

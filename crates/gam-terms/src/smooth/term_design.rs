@@ -1367,11 +1367,11 @@ fn bspline_null_ridge_request(
 /// `Residualize` chart with max|T0| = 5.4e6 and ‖T0ᵀT0 − I‖_F = 8.4e13 turned a
 /// rel 9.0e-10 difference in the tension block into rel 0.56.
 /// The triplet applies the chart to the collocation operators before forming
-/// each Gram, and it is the builder the n-free κ re-key and the ψ-derivative
-/// already read, so the criterion and its gradient see the same blocks.
+/// each Gram, and it is the builder the ψ-derivative reads, so the criterion and
+/// its gradient see the same blocks.
 ///
 /// A non-periodic, non-spectral Duchon term's penalty set is re-derived the same
-/// way, through the builder the n-free re-key reads, with the operator orders its spec
+/// way, through the builder its ψ-derivative reads, with the operator orders its spec
 /// requests. Congruencing its local
 /// blocks left the primary penalty's structural null space carrying 4.2e-10
 /// beside a top eigenvalue of 0.86 on gam#2959's single-block cache fixture,
