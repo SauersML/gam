@@ -2305,8 +2305,7 @@ mod tests {
 
 #[cfg(test)]
 mod warm_start_key_stability_tests {
-    use super::analytic_penalty_registry_fingerprint;
-    use crate::latent_cache::latent_id_mode_fingerprint;
+    use super::{analytic_penalty_registry_fingerprint, latent_id_mode_fingerprint};
     use gam_terms::analytic_penalties::{
         AnalyticPenaltyKind, AnalyticPenaltyRegistry, EdgeRestriction, IsometryPenalty, PsiSlice,
         SheafConsistencyPenalty,

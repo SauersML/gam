@@ -550,6 +550,62 @@ pub(crate) fn analytic_penalty_registry_fingerprint(
     hasher.finish_u64()
 }
 
+/// The part of a persistent latent warm-start key that names the identifiability mode.
+pub(in crate::estimate) fn latent_id_mode_fingerprint(
+    id_mode: &gam_terms::latent::LatentIdMode,
+) -> u64 {
+    use gam_terms::decoders::behavioral_head::AuxOutcomeFamily;
+    use gam_terms::latent::{AuxPriorFamily, AuxPriorStrength, LatentIdMode};
+    let mut hasher = Fingerprinter::new();
+    hasher.write_str("latent-id-mode-v3");
+    let (name, prior, strength, init) = match id_mode {
+        LatentIdMode::AuxPrior { u, family, strength } => {
+            ("aux prior", Some((u, Some(*family))), Some(*strength), None)
+        }
+        LatentIdMode::AuxPriorDimSelection { u, family, strength, init_log_precision } => (
+            "aux prior and dim selection",
+            Some((u, Some(*family))),
+            Some(*strength),
+            init_log_precision.as_ref(),
+        ),
+        LatentIdMode::DimSelection { init_log_precision } => {
+            ("dim selection", None, None, init_log_precision.as_ref())
+        }
+        LatentIdMode::IsometryToReference { reference, strength } => {
+            ("isometry to reference", Some((reference, None)), Some(*strength), None)
+        }
+        LatentIdMode::AuxOutcome { head, init_log_precision } => {
+            match head.family() {
+                AuxOutcomeFamily::Binomial => hasher.write_str("binomial"),
+                AuxOutcomeFamily::Multinomial { n_classes } => hasher.write_usize(n_classes),
+            }
+            hash_array_view(&mut hasher, head.labels().view());
+            hash_array_view(&mut hasher, head.row_weights().view());
+            ("aux outcome", None, None, init_log_precision.as_ref())
+        }
+        LatentIdMode::None => ("none", None, None, None),
+    };
+    hasher.write_str(name);
+    if let Some((points, family)) = prior {
+        hash_array2(&mut hasher, points);
+        hasher.write_str(match family {
+            Some(AuxPriorFamily::Ridge) => "ridge",
+            Some(AuxPriorFamily::Linear) => "linear",
+            None => "reference",
+        });
+    }
+    match strength {
+        Some(AuxPriorStrength::Auto) => hasher.write_str("auto"),
+        Some(AuxPriorStrength::Fixed(value)) => hasher.write_f64(value),
+        None => hasher.write_str("no strength"),
+    }
+    match init {
+        Some(values) => hash_array_view(&mut hasher, values.view()),
+        None => hasher.write_str("no start"),
+    }
+    hasher.finish_u64()
+}
+
 pub(crate) fn hash_design_matrix(
     hasher: &mut Fingerprinter,
     design: &DesignMatrix,

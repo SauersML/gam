@@ -18,6 +18,8 @@
 //! those rows in `n`, and add the density change `−(m/2)·Σ_{w_i>0} log w_i` to `V`
 //! ([`GaussianRemlMultiPenaltyProblem::new_weighted`]).
 //!
+//! **No penalty.** Without a penalty `log|S_λ|₊ = 0`, the null space is all of `B`, and the fit is least squares.
+//!
 //! **One reduction serves every column.** One Householder QR `X = QR` rotates the responses once: the tail of `QᵀY`
 //! is the unpenalized residual `r0` and its head `Z` (`p × m`) carries everything else. `q` depends on `Z` only through
 //! `ZZᵀ`, so when `m > p` a QR of `Zᵀ` compresses the `m` columns to `C` (`p × p`) with `CCᵀ = ZZᵀ`. Each evaluation
@@ -80,6 +82,9 @@ use gam_problem::{DeclaredHessianForm, Derivative, HessianValue, OuterEval};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 
 use crate::estimate::EstimationError;
+use crate::estimate::outer_eval_capture::{
+    InnerResidualCharge, InnerResidualSource, record_certificate_inner_residual,
+};
 use crate::estimate::reml::penalty_logdet::PenaltyPseudologdet;
 use crate::rho_optimizer::{FallbackPolicy, OuterProblem};
 
@@ -168,6 +173,9 @@ pub struct GaussianRemlMultiPenaltyEvaluation {
     pub reml_score_roundoff: f64,
     pub reml_gradient: Array1<f64>,
     pub reml_hessian: Array2<f64>,
+    /// How far `reml_score` lies above its minimum over the coefficients, because `B̂` solves the normal equations to
+    /// a residual `r` and not exactly: `q` is `‖R_A⁻ᵀr‖²` above its minimum. Infinite when that is all of `q`.
+    pub coefficient_excess: f64,
     /// `q`, the pooled penalized residual quadratic over every column.
     pub residual_quadratic: f64,
     pub residual_quadratic_roundoff: f64,
@@ -299,7 +307,18 @@ impl GaussianRemlMultiPenaltyProblem {
         penalties: &[Array2<f64>],
         declared_nullity: usize,
     ) -> Result<Self, EstimationError> {
-        Self::reduce(x, y, None, penalties, declared_nullity)
+        Self::reduce(x, y, None, None, penalties, Some(declared_nullity))
+    }
+
+    /// The problem of `observations` rows `[X Y] = Q·[x y]`, where `Q` has orthonormal columns: `[x y]` is the triangle
+    /// of a QR taken a block of rows at a time. The null space is the one that the penalties have.
+    pub fn from_root(
+        x: ArrayView2<'_, f64>,
+        y: ArrayView2<'_, f64>,
+        observations: usize,
+        penalties: &[Array2<f64>],
+    ) -> Result<Self, EstimationError> {
+        Self::reduce(x, y, None, Some(observations), penalties, None)
     }
 
     /// [`Self::new`] with observation weights: `ε_ic ~ N(0, σ²/w_i)`, the same `w_i` for every column.
@@ -315,7 +334,7 @@ impl GaussianRemlMultiPenaltyProblem {
         penalties: &[Array2<f64>],
         declared_nullity: usize,
     ) -> Result<Self, EstimationError> {
-        Self::reduce(x, y, Some(weights), penalties, declared_nullity)
+        Self::reduce(x, y, Some(weights), None, penalties, Some(declared_nullity))
     }
 
     /// `dim ∩_k ker S_k` as construction's own rank predicate reads it, for a caller that holds no structural
@@ -422,16 +441,15 @@ impl GaussianRemlMultiPenaltyProblem {
         x: ArrayView2<'_, f64>,
         y: ArrayView2<'_, f64>,
         weights: Option<ArrayView1<'_, f64>>,
+        reduced_from: Option<usize>,
         penalties: &[Array2<f64>],
-        declared_nullity: usize,
+        declared_nullity: Option<usize>,
     ) -> Result<Self, EstimationError> {
         let (rows, p) = x.dim();
         let m = y.ncols();
-        if rows == 0 || p == 0 || m == 0 || penalties.is_empty() {
+        if rows == 0 || p == 0 || m == 0 {
             crate::bail_invalid_estim!(
-                "multi-penalty Gaussian REML needs at least one row, column, response and penalty; got \
-                 n={rows}, p={p}, m={m}, penalties={}",
-                penalties.len()
+                "multi-penalty Gaussian REML needs at least one row, column and response; got n={rows}, p={p}, m={m}"
             );
         }
         if y.nrows() != rows {
@@ -494,12 +512,13 @@ impl GaussianRemlMultiPenaltyProblem {
             Some((x, y)) => (x.view(), y.view(), accumulation_growth(2)),
             None => (x, y, 0.0),
         };
-        let n = x.nrows();
-        if n == 0 {
+        let head_and_tail = x.nrows();
+        if head_and_tail == 0 {
             crate::bail_invalid_estim!(
                 "weighted multi-penalty Gaussian REML needs at least one positive-weight row"
             );
         }
+        let n = reduced_from.unwrap_or(head_and_tail);
 
         let PenaltyStructure {
             roots,
@@ -509,7 +528,9 @@ impl GaussianRemlMultiPenaltyProblem {
             partition,
         } = Self::penalty_structure(penalties, p)?;
         let nullity = p - partition.rank;
-        if nullity != declared_nullity {
+        if let Some(declared_nullity) = declared_nullity
+            && nullity != declared_nullity
+        {
             crate::bail_invalid_estim!(
                 "multi-penalty Gaussian REML declared null space of dimension {declared_nullity}, but the \
                  penalties' stacked roots leave {nullity}"
@@ -543,12 +564,12 @@ impl GaussianRemlMultiPenaltyProblem {
                  bound {head_rows} plus the penalty ranks {stacked_rows} is below p={p}"
             );
         }
-        let mut rotated = faer::Mat::<f64>::from_fn(n, m, |row, col| y[[row, col]]);
+        let mut rotated = faer::Mat::<f64>::from_fn(head_and_tail, m, |row, col| y[[row, col]]);
         design_qr.apply_transpose_on_the_left(rotated.as_mut());
         let rotated_head = Array2::from_shape_fn((head_rows, m), |(row, col)| rotated[(row, col)]);
         let mut tail = CompensatedSum::default();
         for col in 0..m {
-            for row in head_rows..n {
+            for row in head_rows..head_and_tail {
                 tail.add(rotated[(row, col)] * rotated[(row, col)]);
             }
         }
@@ -914,6 +935,20 @@ impl GaussianRemlMultiPenaltyProblem {
             }
         }
 
+        let mut normal_residual = fast_ab(
+            &self.design_upper.t(),
+            &(fast_ab(&self.design_upper, &fitted) - &self.compressed_head),
+        );
+        for (root, moved) in factor.scaled_roots.iter().zip(&moved) {
+            normal_residual += &fast_ab(&root.t(), moved);
+        }
+        let excess = frobenius_norm(fast_ab(&inverse.t(), &normal_residual).view()).powi(2) / residual;
+        let coefficient_excess = if excess < 1.0 {
+            -0.5 * nu * (-excess).ln_1p()
+        } else {
+            f64::INFINITY
+        };
+
         let trace_total: f64 = penalty_trace.sum();
         let edf = p as f64 - trace_total;
         let squared_entries: usize = shrink.iter().map(Array2::len).sum();
@@ -938,6 +973,7 @@ impl GaussianRemlMultiPenaltyProblem {
             reml_score_roundoff,
             reml_gradient,
             reml_hessian,
+            coefficient_excess,
             residual_quadratic: residual,
             residual_quadratic_roundoff: residual_roundoff,
             dispersion_dof: nu,
@@ -950,6 +986,11 @@ impl GaussianRemlMultiPenaltyProblem {
             edf,
             edf_roundoff,
         })
+    }
+
+    /// `rank(S_k)`.
+    pub fn penalty_rank(&self, penalty: usize) -> usize {
+        self.roots[penalty].nrows()
     }
 
     /// Per-column coefficients `B̂` (`p × m`) at `ρ`, with a first-order bound on `‖δB̂‖_F` from the least-squares
@@ -1189,6 +1230,19 @@ impl GaussianRemlMultiPenaltyProblem {
                 .zip(lower.iter().zip(upper.iter()))
                 .map(|(value, (lo, hi))| value.max(*lo).min(*hi)),
         );
+        if penalty_count == 0 {
+            let (coefficients, coefficients_roundoff) = self.coefficients(start_rho.view())?;
+            return Ok(GaussianRemlMultiPenaltyFit {
+                evaluation: self.evaluate(start_rho.view())?,
+                coefficients,
+                coefficients_roundoff,
+                rho_lower: lower,
+                rho_upper: upper,
+                iterations: 0,
+                certificate: None,
+                rho_placement: Vec::new(),
+            });
+        }
         let problem = OuterProblem::new(penalty_count)
             .with_gradient(Derivative::Analytic)
             .with_hessian(DeclaredHessianForm::Dense)
@@ -1247,18 +1301,31 @@ impl GaussianRemlMultiPenaltyProblem {
     }
 }
 
+/// An evaluation for the outer search, which compares two values at the error that they carry.
+fn published_evaluation(
+    state: &GaussianRemlMultiPenaltyProblem,
+    rho: &Array1<f64>,
+) -> Result<GaussianRemlMultiPenaltyEvaluation, EstimationError> {
+    let evaluation = state.evaluate(rho.view())?;
+    record_certificate_inner_residual(InnerResidualCharge {
+        energy: evaluation.coefficient_excess,
+        source: InnerResidualSource::NormalEquations,
+    });
+    Ok(evaluation)
+}
+
 fn multi_penalty_cost(
     state: &mut GaussianRemlMultiPenaltyProblem,
     rho: &Array1<f64>,
 ) -> Result<f64, EstimationError> {
-    Ok(state.evaluate(rho.view())?.reml_score)
+    Ok(published_evaluation(state, rho)?.reml_score)
 }
 
 fn multi_penalty_outer_eval(
     state: &mut GaussianRemlMultiPenaltyProblem,
     rho: &Array1<f64>,
 ) -> Result<OuterEval, EstimationError> {
-    let evaluation = state.evaluate(rho.view())?;
+    let evaluation = published_evaluation(state, rho)?;
     Ok(OuterEval {
         cost: evaluation.reml_score,
         gradient: evaluation.reml_gradient,
@@ -2633,6 +2700,80 @@ mod tests {
                 "row {row} carries zero weight, so it has no cotangent"
             );
         }
+    }
+
+    /// The value, its slope and its curvature in `ρ` belong together, and the value is known more finely than the
+    /// `1/(2n)` that the outer search falls back to without an error of its own (#3455).
+    #[test]
+    fn gaussian_reml_multi_penalty_rho_derivatives_match_central_differences() {
+        let (n, p) = (60, 7);
+        let x = cosine_design(n, p);
+        let y = responses(n, &[0.3, 0.2, 0.4], &mut StdRng::seed_from_u64(29_460_021));
+        let penalties = [curvature_penalty(p, 3), Array2::<f64>::eye(p)];
+        let problem = GaussianRemlMultiPenaltyProblem::new(x.view(), y.view(), &penalties, 0)
+            .expect("a problem with two penalties");
+        let step = 1.0e-5;
+        for rho in [array![-0.2, 0.35], array![2.0, -3.0], array![-4.0, 4.0]] {
+            let exact = problem.evaluate(rho.view()).expect("an evaluation");
+            assert!(exact.coefficient_excess >= 0.0);
+            assert!(exact.coefficient_excess < 0.5 / (3 * n) as f64);
+            for j in 0..2 {
+                let ends = [-step, step].map(|by| {
+                    let mut moved = rho.clone();
+                    moved[j] += by;
+                    problem.evaluate(moved.view()).expect("an evaluation beside it")
+                });
+                let slope = (ends[1].reml_score - ends[0].reml_score) / (2.0 * step);
+                assert!((exact.reml_gradient[j] - slope).abs() < 1.0e-6, "slope {j} at {rho}");
+                for k in 0..2 {
+                    let bend = (ends[1].reml_gradient[k] - ends[0].reml_gradient[k]) / (2.0 * step);
+                    let error = (exact.reml_hessian[[k, j]] - bend).abs();
+                    assert!(error < 1.0e-6, "curvature {k}, {j} at {rho}: {error:.1e}");
+                }
+            }
+        }
+    }
+
+    /// Without a penalty the criterion is `½[ν(1 + log 2πq/ν) + m·log|XᵀX|]` at the residual sum of squares `q`.
+    #[test]
+    fn gaussian_reml_multi_penalty_without_a_penalty_is_least_squares() {
+        let (n, p) = (40, 4);
+        let x = cosine_design(n, p);
+        let y = responses(n, &[0.3, 0.2], &mut StdRng::seed_from_u64(29_460_022));
+        let fit = GaussianRemlMultiPenaltyProblem::new(x.view(), y.view(), &[], p)
+            .and_then(|problem| problem.fit(None))
+            .expect("least squares");
+        let residual = &y - &x.dot(&fit.coefficients);
+        let slope = x.t().dot(&residual);
+        assert!(frobenius_norm(slope.view()) < 1.0e-10);
+        let (nu, q) = ((2 * (n - p)) as f64, frobenius_norm(residual.view()).powi(2));
+        assert!((fit.evaluation.sigma2 - q / nu).abs() < 1.0e-12);
+        assert!((fit.evaluation.edf - p as f64).abs() < 1.0e-12);
+        // The cosines are orthogonal, with squares that add up to `n`, `n/2`, `n/2`, `n/2`.
+        let log_det = 4.0 * (n as f64).ln() - 3.0 * 2.0_f64.ln();
+        let score = 0.5 * (nu * (1.0 + (2.0 * PI * q / nu).ln()) + 2.0 * log_det);
+        assert!((fit.evaluation.reml_score - score).abs() < 1.0e-9);
+    }
+
+    #[test]
+    fn gaussian_reml_multi_penalty_from_a_root_is_the_problem_of_its_rows() {
+        let (n, p) = (90, 6);
+        let x = cosine_design(n, p);
+        let y = responses(n, &[0.3, 0.2], &mut StdRng::seed_from_u64(29_460_023));
+        let penalties = [curvature_penalty(p, 2)];
+        let rows = ndarray::concatenate![Axis(1), x, y];
+        let root = faer_to_array(HouseholderQr::new(FaerArrayView::new(&rows).as_ref()).r());
+        let (root_x, root_y) = root.view().split_at(Axis(1), p);
+        let whole = GaussianRemlMultiPenaltyProblem::new(x.view(), y.view(), &penalties, 2)
+            .expect("a problem");
+        let reduced = GaussianRemlMultiPenaltyProblem::from_root(root_x, root_y, n, &penalties)
+            .expect("the same problem");
+        let rho = array![0.4];
+        let (a, b) = (whole.evaluate(rho.view()), reduced.evaluate(rho.view()));
+        let (a, b) = (a.expect("an evaluation"), b.expect("the same evaluation"));
+        assert_eq!(a.dispersion_dof, b.dispersion_dof);
+        assert!((a.reml_score - b.reml_score).abs() <= a.reml_score_roundoff + b.reml_score_roundoff);
+        assert!((a.edf - b.edf).abs() <= a.edf_roundoff + b.edf_roundoff);
     }
 
     #[test]

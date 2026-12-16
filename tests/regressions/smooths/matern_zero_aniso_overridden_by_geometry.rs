@@ -16,21 +16,10 @@
 //! was honored verbatim (≈ isotropic) while `[0, 0]` jumped to the data-driven
 //! kernel. The fix makes the Matérn forward design a pure, continuous function
 //! of the supplied η; geometry seeding remains a separate, Duchon-only concern.
-//!
-//! These tests build via the production `build_matern_basis` with
-//! `identifiability = None` (bare kernel columns) so the design is exactly the
-//! kernel matrix `Φ_{n,k} = φ(r)`.
 
-use gam::terms::basis::{
-    CenterStrategy, MaternBasisSpec, MaternIdentifiability, MaternNu,
-    build_matern_basis_literal_aniso,
-};
+use gam::terms::basis::{MaternNu, matern_design_nd};
 use ndarray::{Array2, ArrayView2, array};
 
-/// Raw (un-projected) Matérn kernel design for the supplied anisotropy, built
-/// through the **public** forward entry (`build_matern_basis_literal_aniso`, the
-/// one the `matern_basis` FFI uses) which honors an explicit all-zero η as the
-/// isotropic metric rather than the κ-optimizer's geometry-seeding sentinel.
 fn forward_kernel(
     points: ArrayView2<'_, f64>,
     centers: &Array2<f64>,
@@ -38,20 +27,8 @@ fn forward_kernel(
     nu: MaternNu,
     aniso: Option<&[f64]>,
 ) -> Array2<f64> {
-    let spec = MaternBasisSpec {
-        periodic: None,
-        center_strategy: CenterStrategy::UserProvided(centers.clone()),
-        length_scale: gam::terms::basis::MaternLengthScale::fixed(length_scale),
-        nu,
-        include_intercept: false,
-        double_penalty: false,
-        identifiability: MaternIdentifiability::None,
-        aniso_log_scales: aniso.map(<[f64]>::to_vec),
-    };
-    build_matern_basis_literal_aniso(points, &spec)
-        .expect("forward Matérn kernel should build")
-        .design
-        .to_dense()
+    matern_design_nd(points, centers.view(), length_scale, nu, aniso)
+        .expect("the Matérn kernel should evaluate")
 }
 
 /// Closed-form isotropic Matérn-3/2 reference, `r = Euclidean distance`:
@@ -187,15 +164,14 @@ fn matern_design_is_continuous_through_zero_anisotropy() {
     );
 }
 
-/// The same guarantee across smoothness ν: explicit [0,0] is isotropic for
-/// ν ∈ {3/2, 5/2, 7/2, 9/2}. (ν=1/2 has a singular Laplacian at collocation for
-/// d>1 and is not buildable with these centers, independent of anisotropy.)
+/// The same guarantee across smoothness ν.
 #[test]
 fn explicit_zero_aniso_is_isotropic_across_nu() {
     let centers = array![[0.0, 0.0], [30.0, 0.3], [15.0, 0.1], [45.0, 0.5]];
     let points = array![[5.0, 0.2], [22.0, 0.05], [40.0, 0.4]];
     let ls = 2.0;
     for nu in [
+        MaternNu::Half,
         MaternNu::ThreeHalves,
         MaternNu::FiveHalves,
         MaternNu::SevenHalves,

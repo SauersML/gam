@@ -545,12 +545,6 @@ impl HyperOperator for DesignDriftOperator {
 }
 
 impl DesignDriftOperator {
-    /// Whether every `D_k` can form its rows. A latent-coordinate derivative has them only through
-    /// its matvecs, so its products go by columns.
-    fn has_rows(&self) -> bool {
-        self.moved.iter().all(|(derivative, _)| derivative.has_rows())
-    }
-
     /// Visit `(rows, [D_kF], XF)` one row chunk at a time.
     fn for_each_projected_chunk(
         &self,
@@ -563,11 +557,7 @@ impl DesignDriftOperator {
             let moved: Vec<Array2<f64>> = self
                 .moved
                 .iter()
-                .map(|(derivative, _)| {
-                    derivative
-                        .dense_rows_times(rows.clone(), factor)
-                        .expect("a derivative with rows has every row")
-                })
+                .map(|(derivative, _)| derivative.dense_rows_times(rows.clone(), factor))
                 .collect();
             visit(rows, &moved, xf);
         });
@@ -605,9 +595,6 @@ impl DesignDriftOperator {
     /// drift of a `D_k` along its own mode response, and all those traces, with the first-order
     /// one, share a single pass over the rows. The products of a pair are read once and not kept.
     fn trace_over_rows(&self, factor: &Array2<f64>, cache: Option<&ProjectedFactorCache>) -> f64 {
-        if !self.has_rows() {
-            return (factor * &self.mul_mat(factor)).sum();
-        }
         // `XF` is worth keeping only where a `D_k` reads it again.
         let shared = cache.filter(|_| !self.moved.is_empty());
         let products = match cache.filter(|_| self.cross.is_none()) {
@@ -660,9 +647,6 @@ impl DesignDriftOperator {
         factor: &Array2<f64>,
         cache: Option<&ProjectedFactorCache>,
     ) -> Array2<f64> {
-        if !self.has_rows() {
-            return gam_linalg::faer_ndarray::fast_atb(factor, &self.mul_mat(factor));
-        }
         let mut out = if self.moved.is_empty() {
             self.projected_curvature(factor, cache)
         } else {

@@ -8,7 +8,7 @@ use std::path::PathBuf;
 ///
 /// Registration has two forms. Functions in the `include!`d fragments are listed
 /// one by one in `fn rust_extension`. A concern module (`event_history_ffi`,
-/// `inference_instruments`) owns `fn register(module)`, and the pymodule body
+/// `joint_event_ffi`) owns `fn register(module)`, and the pymodule body
 /// calls it with one `<module>::register(module)?;` line. So the registered set
 /// is the `wrap_pyfunction!` sites inside the pymodule body plus those inside the
 /// body of every `register` function that body calls, and the definitions are

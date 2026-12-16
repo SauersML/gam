@@ -37,9 +37,7 @@
 //!
 //! The functions in this module are written in the style of the existing
 //! basis evaluators (caller-supplied output buffers, `BasisError` results)
-//! so they slot directly into the `LatentCoordValues::design_gradient_wrt_t`
-//! call site in `crate::latent` without an additional
-//! materialization layer.
+//! so a caller needs no additional materialization layer.
 
 use ndarray::{Array1, Array3, ArrayView2};
 
