@@ -1,4 +1,4 @@
-"""gradcheck coverage for the analytic backward of gamfit.torch._basis primitives.
+"""gradcheck coverage for the analytic backward of gamfit._torch_basis primitives.
 
 Each of the four forward primitives that now carry an exact analytic backward
 is checked against torch's numerical Jacobian via ``torch.autograd.gradcheck``
@@ -13,7 +13,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from gamfit.torch._basis import (  # noqa: E402
+from gamfit._torch_basis import (  # noqa: E402
     bspline_basis_derivative,
     duchon_basis,
     gaussian_weighted_ridge,

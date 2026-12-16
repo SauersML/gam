@@ -147,7 +147,7 @@ def test_reml_positions_auto_knot_path_runs() -> None:
 
 def test_torch_bspline_basis_auto_knot_paths() -> None:
     torch = pytest.importorskip("torch")
-    from gamfit.torch._basis import bspline_basis, bspline_basis_derivative
+    from gamfit._torch_basis import bspline_basis, bspline_basis_derivative
 
     t = torch.linspace(0.0, 1.0, 50, dtype=torch.float64)
     for knots in (None, 6):
@@ -170,15 +170,3 @@ def test_torch_bspline_descriptor_evaluate_and_basis_size() -> None:
     # basis_size must match the resolved design width (the #235 contract).
     assert phi.shape == (17, spec.basis_size)
     assert torch.allclose(phi.sum(dim=1), torch.ones(17, dtype=torch.float64))
-
-
-@pytest.mark.parametrize("knots", [None, 8])
-def test_torch_fit_design_penalty_consistent_for_auto_knots(knots: object) -> None:
-    torch = pytest.importorskip("torch")
-    from gamfit.torch.fit import _build_design_penalty
-
-    pts = torch.linspace(0.0, 1.0, 60, dtype=torch.float64).reshape(-1, 1)
-    design, penalty = _build_design_penalty(gamfit.smooth.BSpline(knots=knots, degree=3), pts)
-    # The penalty must live in the design's coefficient space (same width).
-    assert design.shape[1] == penalty.shape[0] == penalty.shape[1]
-    assert torch.allclose(design.sum(dim=1), torch.ones(60, dtype=torch.float64))
