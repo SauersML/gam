@@ -798,7 +798,7 @@ mod range_screen_tests {
     }
 
     /// The slope at the middle of equally spaced samples, by the least-squares cubic, and the
-    /// half-width of its two-sided Student-t interval at level `1e-9`.
+    /// half-width of its two-sided Student-t interval at level `1e-4`.
     ///
     /// The samples carry the criterion's rounding, which is set by the conditioning of
     /// everything between `ln ℓ` and the value and not by the size of the value (#4586). The
@@ -827,7 +827,7 @@ mod range_screen_tests {
             .sum::<f64>();
         let freedom = (points.len() - 4) as f64;
         let slope_variance = power(6) / (power(2) * power(6) - power(4).powi(2));
-        let quantile = gam_math::probability::student_t_quantile(1.0 - 0.5e-9, freedom)
+        let quantile = gam_math::probability::student_t_quantile(1.0 - 0.5e-4, freedom)
             .expect("a Student-t quantile at positive degrees of freedom");
         (
             odd1 / step,
