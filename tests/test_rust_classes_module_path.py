@@ -2,8 +2,8 @@
 (pyGAM audit PKG-02 / api F1, lane pyclass-module-path).
 
 The research pyclasses declared ``module = "gam_pyffi._rust"`` (a crate name,
-not an importable Python module), and ``_EncodedTable`` / ``_JointEventModel``
-/ ``_EventHistoryModel`` declared no module at all, so they reported
+not an importable Python module), and ``_EncodedTable`` and
+``_EventHistoryModel`` declared no module at all, so they reported
 ``builtins``. Either way ``pickle`` could not resolve the class by reference,
 ``repr`` pointed at a path that does not exist, and ``importlib`` could not
 find the class from its own ``__module__`` / ``__qualname__``.

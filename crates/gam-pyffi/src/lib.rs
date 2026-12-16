@@ -50,8 +50,6 @@ mod sklearn;
 
 mod manifold;
 
-mod joint_event_ffi;
-
 // Re-export the foundation modules at the crate root. The concern modules
 // (and the `#[pyfunction]`s in the included fragments) reach the exception
 // classes / converters and the `PyObject` alias through their bare crate-root

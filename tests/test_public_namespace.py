@@ -22,7 +22,6 @@ TOP_LEVEL = {
     "CtnStage1",
     "EventHistoryModel",
     "EventHistoryPredictor",
-    "JointEventModel",
     "Model",
     "MultinomialModel",
     "ResponseGeometryModel",
@@ -34,9 +33,7 @@ TOP_LEVEL = {
     "fit",
     "fit_array",
     "fit_event_history",
-    "fit_joint_event_model",
     "load",
-    "load_joint_event_model",
     "loads",
     "validate_formula",
 }

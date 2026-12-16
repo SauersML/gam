@@ -79,7 +79,6 @@ __all__ = [
     "_EventHistoryModel",
     "_EventHistoryPredictor",
     "_FittedModel",
-    "_JointEventModel",
     "__doc__",
     "__version__",
     "_block_diag",
@@ -136,7 +135,6 @@ __all__ = [
     "extract_row_ids",
     "fit_array",
     "fit_event_history",
-    "fit_joint_event_model",
     "fit_penalized_multinomial_pyfunc",
     "fit_response_geometry_table",
     "fit_table",
@@ -178,8 +176,6 @@ __all__ = [
     "latent_conditional_residual_table",
     "lawley_bartlett_factor",
     "lawley_bartlett_factor_estimated_lambda",
-    "load_joint_event_model",
-    "loads_joint_event_model",
     "log_loss_from_predictions",
     "manifold_ambient_dimension",
     "manifold_dimension",
@@ -1058,13 +1054,6 @@ class _FittedModel:
     @property
     def used_device(self) -> bool: ...
 
-@final
-class _JointEventModel:
-    def forecast(self, entry: float, exit: float, event_time: Sequence[float], event_marks: Sequence[str], horizons: Sequence[float]) -> dict[Any, Any]: ...
-    def mark_kinds(self) -> list[str]: ...
-    def mark_names(self) -> list[str]: ...
-    def save(self, path: str) -> None: ...
-
 def _block_diag(blocks: Sequence[NDArray[np.float64]]) -> NDArray[np.float64]: ...
 
 def affine_design_array(model: _FittedModel, x: NDArray[np.float64]) -> dict[Any, Any]: ...
@@ -1173,8 +1162,6 @@ def fit_array(x: NDArray[np.float64], y: NDArray[np.float64], formula: str, conf
 
 def fit_event_history(declared_marks: Sequence[tuple[str, str]] | None, covariate_names: Sequence[str], covariate_columns: Sequence[object], subject_ids: Sequence[str], entry: Sequence[float], exit: Sequence[float], event_subject: Sequence[int], event_time: Sequence[float], event_marks: Sequence[str], segment_subject: Sequence[int], segment_start: Sequence[float], segment_row: Sequence[int], formulas: Sequence[str], reference_rows: Sequence[int], reference_stratum: Sequence[int]) -> _EventHistoryModel: ...
 
-def fit_joint_event_model(declared_marks: Sequence[tuple[str, str]] | None, subject_ids: Sequence[str], entry: Sequence[float], exit: Sequence[float], event_subject: Sequence[str], event_time: Sequence[float], event_marks: Sequence[str]) -> _JointEventModel: ...
-
 def fit_penalized_multinomial_pyfunc(design: NDArray[np.float64], y_one_hot: NDArray[np.float64], penalty: NDArray[np.float64], lambdas: NDArray[np.float64], row_weights: NDArray[np.float64] | None = ..., max_iter: int = ..., tol: float = ...) -> dict[Any, Any]: ...
 
 def fit_response_geometry_table(headers: Sequence[str], rows: _EncodedTable, formula: str, config_json: str | None, geometry: str, response_columns: Sequence[str], coordinates: str | None = ..., reference: int = ..., fisher_rao_w: NDArray[np.float64] | None = ...) -> bytes: ...
@@ -1256,10 +1243,6 @@ def latent_conditional_residual_table(model: _FittedModel, headers: Sequence[str
 def lawley_bartlett_factor(design: NDArray[np.float64], family: str, eta: NDArray[np.float64], tested_start: int, tested_end: int, ref_df: float, penalty: NDArray[np.float64] | None = ..., dispersion: float = ..., prior_weights: NDArray[np.float64] | None = ..., lr_statistic: float | None = ...) -> dict[Any, Any]: ...
 
 def lawley_bartlett_factor_estimated_lambda(design: NDArray[np.float64], family: str, eta: NDArray[np.float64], tested_start: int, tested_end: int, ref_df: float, penalty: NDArray[np.float64], components: Sequence[NDArray[np.float64]], rho_cov: NDArray[np.float64], dispersion: float = ..., prior_weights: NDArray[np.float64] | None = ..., lr_statistic: float | None = ...) -> dict[Any, Any]: ...
-
-def load_joint_event_model(path: str) -> _JointEventModel: ...
-
-def loads_joint_event_model(model_bytes: Sequence[int]) -> _JointEventModel: ...
 
 def log_loss_from_predictions(observed: Sequence[float], predicted_mean: Sequence[float]) -> float: ...
 

@@ -161,8 +161,6 @@ mod run_partial_effect;
 mod run_summary;
 #[path = "main/run_fit.rs"]
 mod run_fit;
-#[path = "main/run_joint_events.rs"]
-mod run_joint_events;
 #[path = "main/run_predict.rs"]
 mod run_predict;
 #[path = "main/run_sample_generate_report.rs"]
@@ -184,7 +182,6 @@ pub(crate) use run_diagnose::*;
 pub(crate) use run_partial_effect::*;
 pub(crate) use run_summary::*;
 pub(crate) use run_fit::*;
-pub(crate) use run_joint_events::*;
 pub(crate) use run_predict::*;
 pub(crate) use run_sample_generate_report::*;
 pub(crate) use run_fit_events::*;
@@ -278,7 +275,6 @@ fn run() -> CliResult<()> {
         Command::Compare(args) => run_compare(args),
         Command::Sample(args) => run_sample(args),
         Command::Generate(args) => run_generate(args),
-        Command::JointEvents(args) => run_joint_events(args),
         Command::FitEvents(args) => run_fit_events(args).map_err(CliError::from),
     }
 }
