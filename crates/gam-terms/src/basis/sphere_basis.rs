@@ -1493,13 +1493,18 @@ pub(crate) fn normalize_penalty_cross_psi_derivative(
 
 /// The Frobenius-normalized penalty `S/c`, its first and second ψ-derivative, and `c`.
 ///
-/// The value follows [`normalize_penalty`], so an exactly zero penalty keeps scale 1.
+/// The value follows [`normalize_penalty`], so an exactly zero penalty keeps scale 1. Its
+/// derivatives are zero.
 pub(crate) fn normalize_penaltywith_psi_derivatives(
     s: &Array2<f64>,
     s_psi: &Array2<f64>,
     s_psi_psi: &Array2<f64>,
 ) -> (Array2<f64>, Array2<f64>, Array2<f64>, f64) {
     let (u, c) = normalize_penalty(s);
+    if u.iter().all(|&v| v == 0.0) {
+        let zero = Array2::<f64>::zeros(s.raw_dim());
+        return (u, zero.clone(), zero, c);
+    }
     let u_psi = s_psi.mapv(|v| v / c);
     let along = (&u * &u_psi).sum();
     let first = u_psi - &u * along;
@@ -4503,6 +4508,9 @@ mod penalty_normalization_tests {
                 }
             }
         }
+        let zero = Array2::<f64>::zeros((3, 3));
+        let (_, first, second, scale) = normalize_penaltywith_psi_derivatives(&zero, &s_a, &s_ab);
+        assert_eq!((first, second, scale), (zero.clone(), zero, 1.0));
     }
 
     /// At a kernel range far below the centre spacing the tension Gram is tiny, and its
@@ -4530,7 +4538,9 @@ mod penalty_normalization_tests {
             assert!(second.len() >= 3, "mass, tension and stiffness are active");
             for (block, second) in second.iter().enumerate() {
                 let difference = (&plus[block] - &minus[block]) / (2.0 * h);
-                let scale = difference.iter().fold(1.0_f64, |m, v| m.max(v.abs()));
+                // The difference itself is good to about 1e-8 here. Beyond κr = 120 the tension
+                // block is smaller than the bound; the scale test above covers it there.
+                let scale = difference.iter().fold(1e-3_f64, |m, v| m.max(v.abs()));
                 for (got, want) in second.iter().zip(&difference) {
                     assert!(
                         (got - want).abs() <= 1e-4 * scale,
