@@ -133,9 +133,16 @@ whole history is integrated on one quadrature grid placed using the mode and
 precision of its latent posterior. Node updates use that same grid, so moving
 a recurrent event within an otherwise constant-exposure interval leaves the
 likelihood and its loading curvature unchanged. Grid placement is differentiated.
-This path uses no transition interpolation; its integration order can therefore
-increase without the transition interpolant's roundoff restriction. Near-zero
-positive rates still require the dynamic solver's convergence checks.
+This path uses no transition interpolation. Near-zero positive rates still
+require the dynamic solver's convergence checks.
+
+A moving atom's density is carried between nodes by interpolating the log of
+its ratio to a Gaussian. The log density relative to the stationary law is
+concave, and the interpolant is held to the bounds that gives, so a higher
+order cannot make the filter diverge. The order is raised until the check
+passes. Where the next order does not fit in memory, the growth of the rank is
+reported as unresolved.
+
 The rank path reports `proposed_rate` in the data's time unit, so static
 proposals are represented by zero in both Python and JSON output.
 
