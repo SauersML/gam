@@ -39,18 +39,13 @@ use gam_terms::smooth::{
 /// everything `fit_transformation_normal`'s `make_family` closure captures.
 struct CtnKappaFixture {
     data: Array2<f64>,
-    response: Array1<f64>,
     weights: Array1<f64>,
     offset: Array1<f64>,
     boot_spec: TermCollectionSpec,
     spatial_terms: Vec<usize>,
     rho_dim: usize,
     config: TransformationNormalConfig,
-    resp_val: Array2<f64>,
-    resp_deriv: Array2<f64>,
-    resp_penalties: Vec<Array2<f64>>,
-    resp_knots: Array1<f64>,
-    resp_transform: Array2<f64>,
+    basis: Arc<ResponseBasis>,
 }
 
 /// Deterministic, non-symmetric covariate cloud in `d` dimensions and a
@@ -147,24 +142,18 @@ fn build_fixture_with_penalties(
         ),
         ..base_config
     };
-    let (resp_val, resp_deriv, resp_penalties, resp_knots, resp_transform) =
-        build_response_basis(&response, &config).expect("response basis");
+    let basis = Arc::new(build_response_basis(&response, &config).expect("response basis"));
     let spatial_terms = spatial_length_scale_term_indices(&boot_spec);
     assert_eq!(spatial_terms, vec![0], "the Duchon term must enroll one κ axis");
     let mut fixture = CtnKappaFixture {
         data,
-        response,
         weights,
         offset,
         boot_spec,
         spatial_terms,
         rho_dim: 0,
         config,
-        resp_val,
-        resp_deriv,
-        resp_penalties,
-        resp_knots,
-        resp_transform,
+        basis,
     };
     // The ρ dimension is whatever the family's own penalty layout says it is
     // (covariate, response, double), read off a probe family over the
@@ -185,17 +174,11 @@ impl CtnKappaFixture {
         let effective_offset = cov_design
             .compose_offset(self.offset.view(), "transformation-normal FD gate")
             .map_err(|error| error.to_string())?;
-        TransformationNormalFamily::from_prebuilt_response_basis(
-            &self.response,
-            self.resp_val.clone(),
-            self.resp_deriv.clone(),
-            self.resp_penalties.clone(),
-            self.resp_knots.clone(),
-            self.config.response_degree,
-            self.resp_transform.clone(),
+        TransformationNormalFamily::new(
+            Arc::clone(&self.basis),
             &self.weights,
             &effective_offset,
-            cov_design.design.clone(),
+            &cov_design.design,
             cov_design
                 .penalties
                 .iter()
@@ -672,7 +655,7 @@ fn ctn_monotonicity_cone_psi_rate_matches_central_differences_3171() {
 /// `coupled_rows` and the same `p_left`, so row for row and column for column the cone gate
 /// grades exactly one identity:
 ///
-///     `cov_first_axis_row_chunk`  ==  `d/dψ` of the rows `covariate_dense_arc` materializes,
+///     `covariate_first`  ==  `d/dψ` of the rows `covariate_rows` holds,
 ///
 /// contracted against two fixed vector pairs. Nothing on the cone side can move it. This gate
 /// grades the same two objects ENTRY BY ENTRY, so a red cone gate has an attribution.
@@ -701,8 +684,7 @@ fn ctn_covariate_psi_jet_matches_the_realized_design_3171() {
         fixture
             .geometry_at(theta)
             .family
-            .covariate_dense_arc()
-            .expect("CTN covariate rows")
+            .covariate_rows
             .as_ref()
             .clone()
     };
@@ -720,14 +702,9 @@ fn ctn_covariate_psi_jet_matches_the_realized_design_3171() {
         .design_derivative(0)
         .expect("the CTN ψ axis moves a block's covariate design");
     assert_eq!(axis_block, 0, "the CTN covariate design is block 0's");
-    let op = deriv
-        .implicit_operator
-        .as_ref()
-        .and_then(|op| op.as_any().downcast_ref::<TensorKroneckerPsiOperator>())
-        .expect("CTN tensor psi derivatives stay operator-backed");
-    let n_rows = geometry.family.response_val_basis.nrows();
-    let analytic = op
-        .cov_first_axis_row_chunk(deriv.implicit_axis, 0..n_rows)
+    let analytic = TensorKroneckerPsiOperator::of(deriv)
+        .expect("CTN tensor psi derivatives stay operator-backed")
+        .covariate_first(deriv.implicit_axis)
         .expect("CTN covariate first-axis rows");
     let value = rows_at(&theta);
     assert_eq!(

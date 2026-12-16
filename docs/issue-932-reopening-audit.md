@@ -475,8 +475,8 @@ third/fourth surface) to the expression it differentiates, reading main at
     `bf64d52d8` and `de14c2367` replaced the production jets with hand closed
     forms under SPEC rule 1. The generic row NLLs stay as test oracles
     (`dispersion_*_nll_generic`).
-  - `TransformationNormalFamily`. Six producers in
-    `transformation_normal/scop_curvature.rs` are written by hand for
+  - `TransformationNormalFamily`. The β derivatives in
+    `transformation_normal/likelihood.rs` are written by hand for
     `f(β) = Σ_i w_i (½ h_i² − log h'_i)`: gradient, information, diagonal, matvec,
     and the first and second directional derivatives. Until `497956d82` they were
     checked only against one another.

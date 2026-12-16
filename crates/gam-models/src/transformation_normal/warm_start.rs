@@ -14,16 +14,14 @@ use super::*;
 /// target. That vector has to put `α_k` inside the monotonicity cone at every
 /// covariate row, not on average (gam#4567).
 pub(crate) fn compute_warm_start(
-    response: &Array1<f64>,
+    basis: &ResponseBasis,
     weights: &Array1<f64>,
     offset: &Array1<f64>,
-    x_val_kron: &KroneckerDesign,
-    x_deriv_kron: &KroneckerDesign,
     covariate_design: &DesignMatrix,
     covariate_penalties: &[PenaltyMatrix],
-    p_resp: usize,
-    p_cov: usize,
 ) -> Result<Array1<f64>, String> {
+    let response = &basis.response;
+    let (p_resp, p_cov) = (basis.p_resp(), covariate_design.ncols());
     let n = response.len();
     let p_total = p_resp * p_cov;
     if p_resp < 2 {
@@ -157,13 +155,13 @@ pub(crate) fn compute_warm_start(
         }
         .into());
     }
-    let mut beta = Array1::<f64>::zeros(p_total);
-    for k in 1..p_resp {
-        for c in 0..p_cov {
-            beta[k * p_cov + c] = shape_direction[c];
-        }
-    }
-    let unit_shape_hp = x_deriv_kron.forward_mul(&beta);
+    // Every shape row carries the same field, so a row's shape part of `h` and of
+    // `h'` is that field times the row's shape column sum.
+    let along_shapes = |rows: &Array2<f64>| -> Array1<f64> {
+        let shapes = rows.slice(s![.., CTN_LOCATION_COLUMNS..]);
+        shapes.sum_axis(ndarray::Axis(1)) * &shape_field
+    };
+    let unit_shape_hp = along_shapes(&basis.slope);
     let mean_unit_shape_hp = weights
         .iter()
         .zip(unit_shape_hp.iter())
@@ -189,14 +187,14 @@ pub(crate) fn compute_warm_start(
     }
     // Scaling a non-negative field by a positive constant keeps every row non-negative, so the
     // start stays inside the cone at the matched derivative scale.
-    beta.fill(0.0);
-    for k in 1..p_resp {
+    let mut beta = Array1::<f64>::zeros(p_total);
+    for k in CTN_LOCATION_COLUMNS..p_resp {
         for c in 0..p_cov {
             beta[k * p_cov + c] = alpha_const * shape_direction[c];
         }
     }
 
-    let shape_h = x_val_kron.forward_mul(&beta);
+    let shape_h = along_shapes(&basis.value) * alpha_const;
     let location_target = &target_h - &shape_h;
     let location_beta = solve_penalizedweighted_projection(
         covariate_design,
@@ -331,8 +329,7 @@ pub(crate) fn calibrate_transformation_scores(
         }
         .into());
     };
-    let p_resp = family.response_val_basis.ncols();
-    let p_cov = family.covariate_design.ncols();
+    let (p_resp, p_cov) = (family.p_resp(), family.p_cov());
     let p_total = p_resp * p_cov;
     if block_state.beta.len() != p_total {
         return Err(TransformationNormalError::InvalidInput {

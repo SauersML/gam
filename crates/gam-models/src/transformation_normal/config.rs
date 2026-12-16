@@ -81,23 +81,6 @@ pub const TRANSFORMATION_MONOTONICITY_EPS: f64 = 1.0e-8;
 /// moves them back into the likelihood's high-density region.
 pub(crate) const TRANSFORMATION_NORMAL_H_ABS_MAX: f64 = 1.0e6;
 
-/// Number of dense-spectral factor columns processed per exact ψψ HVP row pass.
-/// At large-scale CTN dimensions p≈800, this keeps the per-worker accumulator well
-/// under 1 MiB while reducing repeated SCOP row-invariant work by 32× relative
-/// to one-column HVP dispatch.
-pub(crate) const SCOP_PSI_PSI_HVP_TILE_COLS: usize = 32;
-
-/// Exact dense SCOP coefficient Hessian cache limit for the inner `H·v` path.
-///
-/// The large-scale CTN calibration fit has many rows but a moderate coefficient
-/// dimension (for example n=20k, p=264). In that regime repeated PCG products
-/// against the same Hessian should pay the row-streaming chain rule once, then
-/// serve subsequent products as dense BLAS matvecs. Keep the cache restricted to
-/// genuinely moderate p so wide CTN fits remain row-streamed.
-pub(crate) const SCOP_HESSIAN_HVP_DENSE_CACHE_MAX_DIM: usize = 384;
-
-pub(crate) const SCOP_HESSIAN_HVP_DENSE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
-
 /// Ridge stabilization floor for the penalized least-squares projections that
 /// produce the default warm-start location and log-scale coefficients. These
 /// seeds only need to land in the right basin (the outer solver refines them),

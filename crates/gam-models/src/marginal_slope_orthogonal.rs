@@ -41,27 +41,17 @@
 //! coordinates, so both the value and the Jacobian below go through the one
 //! chart evaluator in `transformation_normal::chart` (gam#2680).
 
-use crate::inference::model::{
-    TRANSFORMATION_SCORE_PIT_CLIP_EPS, TransformationNormalParameterization,
-};
+use crate::inference::model::TRANSFORMATION_SCORE_PIT_CLIP_EPS;
 use crate::probability::standard_normal_quantile;
 use crate::transformation_normal::{
-    CtnRowBases, CtnRowFloors, TRANSFORMATION_MONOTONICITY_EPS, TransformationNormalFitResult,
-    ctn_component_sensitivity, ctn_row_geometry, transformation_normal_pit_score,
+    TRANSFORMATION_MONOTONICITY_EPS, TransformationNormalFitResult, ctn_chart_component,
+    transformation_normal_pit_score,
 };
 use gam_linalg::faer_ndarray::{fast_ab, fast_abt, fast_xt_diag_x, fast_xt_diag_y};
 use gam_linalg::roundoff::accumulation_growth;
 use gam_linalg::utils::rank_certified_psd_pseudoinverse;
 use gam_terms::smooth::build_term_collection_design;
 use ndarray::{Array1, Array2, ArrayView2};
-
-/// The coefficient chart a *fitted* (in-memory) CTN carries. A fit is the
-/// definition of its own chart — the persisted marker exists so a saved model
-/// can be *read back* under the chart it was written in, and it is checked on
-/// the predict path. Naming it here keeps the generated-regressor Jacobian and
-/// the likelihood on one evaluator (gam#2680).
-const CTN_CHART: TransformationNormalParameterization =
-    TransformationNormalParameterization::DirectAlpha;
 
 /// REML seed for the absorber ridge with `n_rows` observations.
 ///
@@ -182,7 +172,7 @@ pub fn score_influence_jacobian(
 
     // Response value basis [1, I_1(y), …, I_K(y)] at the fitted knots, built by
     // the same helper the fit's own basis build uses.
-    let (resp_val, resp_deriv) = family.evaluate_response_bases(response.view())?;
+    let (resp_val, _) = family.evaluate_response_bases(response.view())?;
     if resp_val.nrows() != n || resp_val.ncols() != p_resp {
         return Err(format!(
             "score_influence_jacobian: response basis shape {}x{} != {n}x{p_resp}",
@@ -218,11 +208,6 @@ pub fn score_influence_jacobian(
         ));
     }
 
-    // Row-independent endpoint response bases and floor offsets (fitted).
-    let lower_basis = family.response_lower_basis();
-    let upper_basis = family.response_upper_basis();
-    let lower_floor = family.response_lower_floor_offset();
-    let upper_floor = family.response_upper_floor_offset();
     let median = family.response_median();
 
     // Saturation boundaries of the PIT score. gam#2600: the fitted model's CDF
@@ -245,47 +230,15 @@ pub fn score_influence_jacobian(
     for i in 0..n {
         let alpha_row = alpha.row(i);
         let val_row = resp_val.row(i);
-        let deriv_row = resp_deriv.row(i);
         let x_row = x_cov.row(i);
 
-        // h exactly as the CTN row-quantity build assembles it
-        // (`row_quantities`): the additive linear-predictor offset enters h, and
-        // the per-row monotonicity floor ε·(y − median) is recomputed from the
-        // fitted median. The endpoints L and U are still evaluated — they are
-        // the certified support the fitted model carries, and the order check
-        // below is a real structural assertion about it — but since gam#2600
-        // they are not part of the score, so they do not enter the chain.
-        let geometry = ctn_row_geometry(
-            CTN_CHART,
+        // h exactly as `row_quantities` assembles it, with the monotonicity floor
+        // `ε·(y − median)` taken at this row's response.
+        let h = ctn_chart_component(
             alpha_row,
-            CtnRowBases {
-                value: val_row,
-                // `h'` is not read by the PIT score or its Jacobian; the row's
-                // derivative basis is supplied because the one-chart evaluator
-                // computes all four components together.
-                derivative: deriv_row,
-                lower: lower_basis.view(),
-                upper: upper_basis.view(),
-            },
-            CtnRowFloors {
-                additive_offset: effective_offset[i],
-                value_floor: TRANSFORMATION_MONOTONICITY_EPS * (response[i] - median),
-                lower_floor,
-                upper_floor,
-            },
+            val_row,
+            effective_offset[i] + TRANSFORMATION_MONOTONICITY_EPS * (response[i] - median),
         );
-        let (h, l, u) = (geometry.h, geometry.lower, geometry.upper);
-
-        if !(h.is_finite() && l.is_finite() && u.is_finite()) {
-            return Err(format!(
-                "score_influence_jacobian: non-finite transform geometry at row {i}: h={h}, L={l}, U={u}"
-            ));
-        }
-        if u <= l {
-            return Err(format!(
-                "score_influence_jacobian: support order violated at row {i}: L={l:.6e} >= U={u:.6e}"
-            ));
-        }
 
         // z is the PIT score, computed by the SAME canonical kernel the normal
         // Stage-2 path consumes (`calibrate_transformation_scores` →
@@ -308,13 +261,8 @@ pub fn score_influence_jacobian(
         // that gam#2600 removed.
         let mut row = columns.row_mut(i);
         for k in 0..p_resp {
-            // ∂h/∂A[k,j] shares the factor Xᶜᵒᵛ_{i,j}. The direct-α chart is
-            // AFFINE in the coefficient matrix, so the response-side scalar is
-            // the basis entry itself for every k — location block and shape
-            // blocks alike, with no chart factor. The pre-gam#2680 code carried
-            // `2·γ_k` on the shape rows here, the derivative of a squared chart
-            // the value path had already left.
-            let dh_scalar = ctn_component_sensitivity(CTN_CHART, val_row, k);
+            // The chart is affine in A: ∂h/∂A[k,j] is the basis entry times Xᶜᵒᵛ_{i,j}.
+            let dh_scalar = val_row[k];
             let base = k * p_cov;
             for j in 0..p_cov {
                 row[base + j] = dh_scalar * x_row[j];

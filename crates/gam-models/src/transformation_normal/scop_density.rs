@@ -48,47 +48,9 @@ pub fn transformation_normal_pit_score(h: f64, clip_eps: f64) -> Result<f64, Str
     Ok(h.clamp(lower, upper))
 }
 
-/// Accumulates the second-order monotone-transform quantities
-/// `(h_i, h_j, h_ij, hp_i, hp_j, hp_ij)` for one row from the response value /
-/// derivative bases and the per-response-knot ψ-directional derivatives of the
-/// factored coordinates `α_k(x; ψ)`. With the direct-α chart (gam#2306) the
-/// transform is LINEAR in the coordinates, so each accumulation is a plain
-/// basis-weighted sum; the ψψ second derivative flows entirely through
-/// `alpha_ij` (the covariate design is still nonlinear in ψ).
-/// Shared verbatim across the SCOP Hessian/HVP/bilinear row loops.
-pub(crate) fn scop_second_order_h(
-    rv: ArrayView1<'_, f64>,
-    rd: ArrayView1<'_, f64>,
-    p_resp: usize,
-    alpha_i: &[f64],
-    alpha_j: &[f64],
-    alpha_ij: &[f64],
-) -> [f64; 6] {
-    let mut h_i = 0.0;
-    let mut h_j = 0.0;
-    let mut h_ij = 0.0;
-    let mut hp_i = 0.0;
-    let mut hp_j = 0.0;
-    let mut hp_ij = 0.0;
-    for k in 0..p_resp {
-        h_i += rv[k] * alpha_i[k];
-        h_j += rv[k] * alpha_j[k];
-        h_ij += rv[k] * alpha_ij[k];
-        hp_i += rd[k] * alpha_i[k];
-        hp_j += rd[k] * alpha_j[k];
-        hp_ij += rd[k] * alpha_ij[k];
-    }
-    [h_i, h_j, h_ij, hp_i, hp_j, hp_ij]
-}
-
-// ---------------------------------------------------------------------------
-// Construction
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ndarray::array;
 
     const EPS: f64 = 1.0e-12;
 
@@ -172,52 +134,4 @@ mod tests {
         let c = transformation_normal_pit_score(0.5, clip).unwrap();
         assert!(a < b && b < c, "not monotone: {a} {b} {c}");
     }
-
-    // ---- scop_second_order_h: pure accumulator closed forms ----
-
-    #[test]
-    fn scop_second_order_h_is_linear_in_the_directional_coordinates() {
-        // Direct-α chart: every output is a plain basis-weighted sum of the
-        // matching α directional-derivative slots — no coordinate factor.
-        let rv = array![3.0];
-        let rd = array![5.0];
-        let ai = [2.0];
-        let aj = [7.0];
-        let aij = [11.0];
-        let out = scop_second_order_h(rv.view(), rd.view(), 1, &ai, &aj, &aij);
-        assert_eq!(
-            out,
-            [
-                3.0 * 2.0,
-                3.0 * 7.0,
-                3.0 * 11.0,
-                5.0 * 2.0,
-                5.0 * 7.0,
-                5.0 * 11.0
-            ]
-        );
-    }
-
-    #[test]
-    fn scop_second_order_h_p_resp_two_matches_hand_formula() {
-        let rv = array![1.0, 4.0];
-        let rd = array![1.0, 6.0];
-        let ai = [1.0, 3.0];
-        let aj = [1.0, 5.0];
-        let aij = [1.0, 7.0];
-        let out = scop_second_order_h(rv.view(), rd.view(), 2, &ai, &aj, &aij);
-        // h_i = rv0*ai0 + rv1*ai1 = 1 + 12 = 13; hp_i = 1 + 18 = 19; etc.
-        assert_eq!(
-            out,
-            [
-                1.0 + 4.0 * 3.0,
-                1.0 + 4.0 * 5.0,
-                1.0 + 4.0 * 7.0,
-                1.0 + 6.0 * 3.0,
-                1.0 + 6.0 * 5.0,
-                1.0 + 6.0 * 7.0
-            ]
-        );
-    }
 }
-
