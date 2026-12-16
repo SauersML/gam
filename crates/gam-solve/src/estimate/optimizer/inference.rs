@@ -3,10 +3,6 @@
 //! correction.
 
 use super::inference_factor::{OriginalBasisHessianFactor, penalty_block_traces};
-use super::smoothing_mixture::{
-    dense_mixture_with_covariance, factorized_mixture_standard_errors,
-    standard_route_smoothing_mixture,
-};
 use super::*;
 use crate::constrained_posterior::ConstrainedPosteriorGeometry;
 use crate::estimate::active_face::ActiveFace;
@@ -343,7 +339,7 @@ pub(super) fn constrained_posterior(
 pub(super) struct CoefficientCovariance {
     /// `Vb = s·H⁻¹`, truncated to the feasible set under constraints.
     pub(super) conditional: Option<Array2<f64>>,
-    /// `Vp = Vb + J·V_ρ·Jᵀ`, or the mixture of truncated laws over ρ.
+    /// `Vp = Vb + J·V_ρ·Jᵀ`, truncated to the feasible set under constraints.
     pub(super) corrected: Option<Array2<f64>>,
     pub(super) frequentist: Option<Array2<f64>>,
     pub(super) influence: Option<Array2<f64>>,
@@ -362,14 +358,19 @@ impl CoefficientCovariance {
         fit: &AcceptedFit<'_, '_>,
         factors: &ModeFactors<'_>,
         dispersion: &FittedDispersion,
-        posterior: Option<&mut ConstrainedPosteriorGeometry>,
+        posterior: Option<&ConstrainedPosteriorGeometry>,
     ) -> Result<Self, EstimationError> {
         let mut covariance = Self::default();
         if let Some(factor) = &factors.original {
-            covariance.form_conditional(fit, factors, factor, dispersion, posterior.as_deref())?;
+            let untruncated =
+                covariance.form_conditional(fit, factors, factor, dispersion, posterior)?;
             let correction = covariance.smoothing_correction(fit)?;
             covariance.correction = correction.as_ref().map(smoothing_correction_gram);
-            covariance.form_corrected(fit, dispersion, posterior)?;
+            let slope = posterior
+                .map(|law| law.slope_at_mode(fit.hessian, dispersion.covariance_scale))
+                .transpose()
+                .map_err(failed)?;
+            covariance.form_corrected(posterior.zip(untruncated.as_ref()).zip(slope))?;
             return Ok(covariance);
         }
         let workspace = MemoryGovernor::global().try_reserve_dense_f64_copies(
@@ -393,7 +394,8 @@ impl CoefficientCovariance {
         Ok(covariance)
     }
 
-    /// `Vb`, and `F`, `Ve` and `XᵀWX` beside it.
+    /// `Vb`, and `F`, `Ve` and `XᵀWX` beside it. Returns `s·H⁻¹` where constraints
+    /// truncate `Vb`.
     ///
     /// `H⁻¹` is formed because it is the estimand. `F` and `Ve` are solved for:
     /// a product with `H⁻¹` carries `cond(H)` times its backward error, which put
@@ -405,7 +407,7 @@ impl CoefficientCovariance {
         factor: &OriginalBasisHessianFactor<'_>,
         dispersion: &FittedDispersion,
         posterior: Option<&ConstrainedPosteriorGeometry>,
-    ) -> Result<(), EstimationError> {
+    ) -> Result<Option<Array2<f64>>, EstimationError> {
         let scale = dispersion.covariance_scale;
         let mut conditional = scaled_covariance(factor.inverse().map_err(uncertified)?, scale);
         let truncation = posterior
@@ -413,17 +415,10 @@ impl CoefficientCovariance {
             .transpose()
             .map_err(failed)?
             .flatten();
-        if let (Some(truncation), Some(posterior)) = (truncation, posterior) {
-            // As a sum of Grams, so a pinned coordinate's variance is a sum of
-            // squares and not a cancellation (#2705).
-            conditional = truncation
-                .truncated_covariance_psd(&conditional, &posterior.constraints)
-                .map_err(|reason| {
-                    failed(format!(
-                        "constrained posterior covariance could not be assembled in its \
-                         positive-semidefinite form: {reason}"
-                    ))
-                })?;
+        let mut untruncated = None;
+        if let Some(posterior) = posterior {
+            let truncated = posterior.covariance(&conditional).map_err(failed)?;
+            untruncated = Some(std::mem::replace(&mut conditional, truncated));
         }
         // `H` is positive definite, so a zero variance is a defect, unless the
         // dispersion is zero or a constraint removed the coordinate's variance.
@@ -468,7 +463,7 @@ impl CoefficientCovariance {
         self.weighted_gram = Some(gram);
         self.influence = Some(influence);
         self.frequentist = Some(frequentist);
-        Ok(())
+        Ok(untruncated)
     }
 
     /// The square root `B` (`p × r`) of `J·V_ρ·Jᵀ` (Wood, Pya and Säfken 2016).
@@ -535,34 +530,23 @@ impl CoefficientCovariance {
     /// `J` and `V_ρ` already carry the response's units, so `J·V_ρ·Jᵀ` is on the
     /// variance scale as `Vb` is and takes no `φ` (#582).
     ///
-    /// Under constraints β given ρ is a truncated law, so its marginal is the
-    /// mixture of those laws over ρ (gam#3229), neither the truncated `Vb` plus
-    /// the correction, whose variances can be negative (#2705), nor a truncation
-    /// of the sum. Where that mixture cannot be formed the fit says so.
+    /// `constrained` is the conditional posterior with its `s·H⁻¹` and the slope at the
+    /// mode. Its corrected law is the Gaussian of covariance `s·H⁻¹ + J·V_ρ·Jᵀ` and
+    /// that slope, truncated once: adding the correction to the truncated `Vb` can
+    /// leave a variance negative (#2705).
     fn form_corrected(
         &mut self,
-        fit: &AcceptedFit<'_, '_>,
-        dispersion: &FittedDispersion,
-        posterior: Option<&mut ConstrainedPosteriorGeometry>,
+        constrained: Option<((&ConstrainedPosteriorGeometry, &Array2<f64>), Array1<f64>)>,
     ) -> Result<(), EstimationError> {
         let (Some(conditional), Some(correction)) = (&self.conditional, &self.correction) else {
             return Ok(());
         };
-        let corrected = if let Some(geometry) = posterior {
-            let mixture = standard_route_smoothing_mixture(
-                geometry,
-                fit.hessian,
-                dispersion.covariance_scale,
-                fit.pirls,
-                fit.lambdas,
-                self.rho_covariance.as_ref(),
-                true,
-            )?;
-            match mixture.and_then(dense_mixture_with_covariance) {
-                Ok((mixture, covariance)) => {
-                    geometry.set_smoothing_mixture(mixture).map_err(failed)?;
-                    covariance
-                }
+        let corrected = if let Some(((posterior, untruncated), slope)) = constrained {
+            let law = posterior
+                .smoothing_corrected(untruncated, correction, &slope)
+                .and_then(|(ambient, law)| law.covariance(&ambient));
+            match law {
+                Ok(covariance) => covariance,
                 Err(detail) => {
                     self.correction_absence = Some(
                         SmoothingCorrectionAbsence::ConstrainedTruncationRefused { detail },
@@ -592,7 +576,7 @@ impl CoefficientCovariance {
         fit: &AcceptedFit<'_, '_>,
         factors: &ModeFactors<'_>,
         dispersion: &FittedDispersion,
-        posterior: Option<&mut ConstrainedPosteriorGeometry>,
+        posterior: Option<&ConstrainedPosteriorGeometry>,
         correction: Option<Array2<f64>>,
     ) -> Result<(), EstimationError> {
         let qs = &fit.pirls.reparam_result.qs;
@@ -616,7 +600,6 @@ impl CoefficientCovariance {
                 )
             })?;
         let truncation = posterior
-            .as_deref()
             .map(ConstrainedPosteriorGeometry::correction)
             .transpose()
             .map_err(failed)?
@@ -632,51 +615,42 @@ impl CoefficientCovariance {
         let Some(factor) = correction else {
             return Ok(());
         };
-        let standard_errors = if let Some(geometry) = posterior {
-            let mixture = standard_route_smoothing_mixture(
-                geometry,
-                fit.hessian,
-                scale,
-                fit.pirls,
-                fit.lambdas,
-                self.rho_covariance.as_ref(),
-                false,
-            )?;
-            let published = match mixture {
-                Ok(mixture) => factorized_mixture_standard_errors(
-                    &mixture,
-                    geometry,
-                    fit.hessian,
-                    fit.conditioning,
-                    qs,
-                    chunk,
-                )?
-                .map(|standard_errors| (mixture, standard_errors)),
-                Err(detail) => Err(detail),
-            };
-            match published {
-                Ok((mixture, standard_errors)) => {
-                    geometry.set_smoothing_mixture(mixture).map_err(failed)?;
-                    standard_errors
-                }
-                Err(detail) => {
-                    self.correction_method = None;
-                    self.correction_absence = Some(
-                        SmoothingCorrectionAbsence::ConstrainedTruncationRefused { detail },
-                    );
-                    return Ok(());
-                }
+        // `Vp·Aᵀ = Vb·Aᵀ + B·(Bᵀ·Aᵀ)` takes one solve a row and no dense inverse.
+        let law = posterior
+            .map(|posterior| -> Result<_, EstimationError> {
+                let normals = posterior.constraints.a.t().to_owned();
+                let solved = factors.transformed.certified_solve(
+                    &fit.pirls.stabilizedhessian_transformed,
+                    &qs.t().dot(&normals),
+                    "smoothing-corrected constrained posterior normal geometry",
+                )?;
+                let widened = qs.dot(&solved) * scale + factor.dot(&factor.t().dot(&normals));
+                let slope = posterior.slope_at_mode(fit.hessian, scale).map_err(failed)?;
+                Ok(posterior.under(widened.view(), &factor.dot(&factor.t().dot(&slope))))
+            })
+            .transpose()?
+            .transpose();
+        let truncation = law
+            .as_ref()
+            .map_err(String::clone)
+            .and_then(|law| law.as_ref().map_or(Ok(None), |law| law.correction()));
+        let truncation = match truncation {
+            Ok(truncation) => truncation,
+            Err(detail) => {
+                self.correction_method = None;
+                self.correction_absence =
+                    Some(SmoothingCorrectionAbsence::ConstrainedTruncationRefused { detail });
+                return Ok(());
             }
-        } else {
-            factorized_standard_errors(
-                fit.conditioning,
-                &inverse_diagonal,
-                scale,
-                Some(&factor),
-                None,
-                false,
-            )?
         };
+        let standard_errors = factorized_standard_errors(
+            fit.conditioning,
+            &inverse_diagonal,
+            scale,
+            Some(&factor),
+            truncation,
+            false,
+        )?;
         self.factorized_correction = Some(FactorizedSmoothingCorrection {
             factor,
             standard_errors,

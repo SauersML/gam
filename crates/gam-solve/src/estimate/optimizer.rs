@@ -7,7 +7,7 @@
 //! 2. the outer search over ρ and any parameter of the link or the likelihood
 //!    ([`search`]);
 //! 3. the accept fit at the certified point;
-//! 4. its inference ([`inference`], [`identified_rank`], [`smoothing_mixture`]),
+//! 4. its inference ([`inference`], [`identified_rank`]),
 //!    from the certified factors in [`inference_factor`].
 
 use super::*;
@@ -25,7 +25,6 @@ pub(super) mod inference;
 mod inference_factor;
 mod response_units;
 mod search;
-mod smoothing_mixture;
 
 pub(super) use inference_factor::InferenceHessianFactor;
 pub(crate) use response_units::ResponseUnits;
@@ -314,7 +313,7 @@ pub(crate) fn optimize_external_design_with_specs(
     // A fit under inequality constraints reports the mean of its truncated
     // Laplace posterior, not the boundary mode, whether or not inference is
     // asked for.
-    let mut constrained_posterior = match (&constraints, &factors) {
+    let constrained_posterior = match (&constraints, &factors) {
         (Some(constraints), Some(factors)) => Some(inference::constrained_posterior(
             &accepted,
             &factors.transformed,
@@ -343,7 +342,7 @@ pub(crate) fn optimize_external_design_with_specs(
     let mut inference = None;
     if let Some(factors) = factors.filter(|_| opts.compute_inference) {
         covariance =
-            CoefficientCovariance::of(&fit, &factors, &dispersion, constrained_posterior.as_mut())?;
+            CoefficientCovariance::of(&fit, &factors, &dispersion, constrained_posterior.as_ref())?;
         // The PSIS grade of the plug-in ρ and the tier it escalates to (#938)
         // cost thousands of inner solves, so they run only on request, uncharged
         // to the search (#3010). A draw past a saturated face takes the
