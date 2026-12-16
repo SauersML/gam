@@ -2308,7 +2308,7 @@ pub(crate) fn maybe_auto_shrink_bspline_spec(
 
 /// The clamped knot vector a [`BSplineKnotSpec::Automatic`] spec realizes on
 /// `data`: the one place each [`BSplineKnotPlacement`] becomes knots.
-fn automatic_knot_vector(
+pub(crate) fn automatic_knot_vector(
     data: ArrayView1<'_, f64>,
     num_internal_knots: usize,
     placement: BSplineKnotPlacement,
