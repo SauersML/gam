@@ -145,15 +145,18 @@ fn reported() -> Vec<(&'static str, Tests)> {
     fields
 }
 
-/// Both covariances have their own arm in the first test of `MEAN`; a third one
-/// does not compile here before it has one too.
-const EVERY_COVARIANCE: fn(InferenceCovarianceMode) = |mode| match mode {
-    InferenceCovarianceMode::Conditional | InferenceCovarianceMode::SmoothingCorrected => (),
-};
+/// The test that measures the bands built from this covariance. A new kind does
+/// not compile here until it has one.
+fn band_test(covariance: InferenceCovarianceMode) -> &'static str {
+    match covariance {
+        InferenceCovarianceMode::Conditional | InferenceCovarianceMode::SmoothingCorrected => {
+            "gaussian_mean_band_covers_truth_under_both_covariance_modes"
+        }
+    }
+}
 
 #[test]
 fn every_reported_uncertainty_is_measured_by_a_test_that_exists() {
-    std::hint::black_box(EVERY_COVARIANCE);
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut folders = vec![root.join("tests"), root.join("crates")];
     let mut functions = BTreeSet::new();
@@ -165,13 +168,23 @@ fn every_reported_uncertainty_is_measured_by_a_test_that_exists() {
             } else if path.extension().is_some_and(|kind| kind == "rs") {
                 let source = std::fs::read_to_string(&path).expect("a source file");
                 let named = source.split("fn ").skip(1);
-                functions.extend(named.filter_map(|rest| Some(rest.split_once("()")?.0.to_string())));
+                functions
+                    .extend(named.filter_map(|rest| Some(rest.split_once("()")?.0.to_string())));
             }
         }
     }
+    for covariance in [
+        InferenceCovarianceMode::Conditional,
+        InferenceCovarianceMode::SmoothingCorrected,
+    ] {
+        assert!(functions.contains(band_test(covariance)), "{covariance:?}");
+    }
     for (field, tests) in reported() {
         for test in tests {
-            assert!(functions.contains(*test), "{field}: there is no test {test}");
+            assert!(
+                functions.contains(*test),
+                "{field}: there is no test {test}"
+            );
         }
     }
 }

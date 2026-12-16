@@ -27,9 +27,10 @@ trait RowLikelihood<const K: usize>: Clone + Send + Sync {
     /// Negative log-density of response `row` at its linear predictors.
     fn nll<S: JetScalar<K>>(&self, row: usize, eta: &[S; K]) -> S;
 
-    /// Expected information of each predictor. A family that has it solves its
-    /// blocks by Fisher scoring, any other by Newton steps.
-    fn fisher(&self, eta: [f64; K]) -> Option<[f64; K]>;
+    /// Expected information of each predictor, as a function of all of them. A
+    /// family that has it solves its blocks by Fisher scoring, any other by Newton
+    /// steps.
+    fn fisher(&self) -> Option<fn([f64; K]) -> [f64; K]>;
 }
 
 /// `X_a' diag(w_ab) X_b` for one pair of predictors.
@@ -39,16 +40,11 @@ fn cross<const K: usize>(
     (a, b): (usize, usize),
 ) -> Array2<f64> {
     let w = Array1::from_iter(weights.iter().map(|w| w[a][b]));
-    designs[a]
-        .t()
-        .dot(&(&designs[b] * &w.insert_axis(Axis(1))))
+    designs[a].t().dot(&(&designs[b] * &w.insert_axis(Axis(1))))
 }
 
 /// The same for every pair, as one matrix over all coefficients.
-fn joint<const K: usize>(
-    designs: &[Array2<f64>; K],
-    weights: &[[[f64; K]; K]],
-) -> Array2<f64> {
+fn joint<const K: usize>(designs: &[Array2<f64>; K], weights: &[[[f64; K]; K]]) -> Array2<f64> {
     let mut start = [0; K];
     for a in 1..K {
         start[a] = start[a - 1] + designs[a - 1].ncols();
@@ -127,9 +123,11 @@ impl<L: RowLikelihood<K>, const K: usize> CustomFamily for RowFamily<L, K> {
     fn evaluate(&self, states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
         let rows = self.rows(states);
         let hessians: Vec<_> = rows.iter().map(|row| row.h).collect();
-        let fisher: Option<Vec<[f64; K]>> = (0..rows.len())
-            .map(|i| self.likelihood.fisher(from_fn(|a| states[a].eta[i])))
-            .collect();
+        let fisher: Option<Vec<[f64; K]>> = self.likelihood.fisher().map(|information| {
+            (0..rows.len())
+                .map(|i| information(from_fn(|a| states[a].eta[i])))
+                .collect()
+        });
         let blockworking_sets = (0..K)
             .map(|a| {
                 let score = Array1::from_iter(rows.iter().map(|row| -row.g[a]));
@@ -170,11 +168,12 @@ impl<L: RowLikelihood<K>, const K: usize> CustomFamily for RowFamily<L, K> {
         direction: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
         let designs = solver_designs::<K>(specs);
-        let weights: Vec<[[f64; K]; K]> = std::iter::zip(self.rows(states), along(&designs, direction))
-            .map(|(row, u)| {
-                from_fn(|a| from_fn(|b| (0..K).map(|c| row.t3[a][b][c] * u[c]).sum()))
-            })
-            .collect();
+        let weights: Vec<[[f64; K]; K]> =
+            std::iter::zip(self.rows(states), along(&designs, direction))
+                .map(|(row, u)| {
+                    from_fn(|a| from_fn(|b| (0..K).map(|c| row.t3[a][b][c] * u[c]).sum()))
+                })
+                .collect();
         Ok(Some(joint(&designs, &weights)))
     }
 
@@ -286,7 +285,7 @@ impl RowLikelihood<2> for SoftplusBeta {
             .sub(&b.add_constant(-1.0).scale((1.0 - y).ln()))
     }
 
-    fn fisher(&self, _: [f64; 2]) -> Option<[f64; 2]> {
+    fn fisher(&self) -> Option<fn([f64; 2]) -> [f64; 2]> {
         None
     }
 }
@@ -354,10 +353,12 @@ impl<const K: usize> RowLikelihood<K> for LogDirichlet<K> {
         })
     }
 
-    fn fisher(&self, eta: [f64; K]) -> Option<[f64; K]> {
-        let shapes = eta.map(f64::exp);
-        let total = trigamma(shapes.iter().sum());
-        Some(shapes.map(|a| (a * a * (trigamma(a) - total)).max(1e-10)))
+    fn fisher(&self) -> Option<fn([f64; K]) -> [f64; K]> {
+        Some(|eta| {
+            let shapes = eta.map(f64::exp);
+            let total = trigamma(shapes.iter().sum());
+            shapes.map(|a| (a * a * (trigamma(a) - total)).max(1e-10))
+        })
     }
 }
 
@@ -427,7 +428,12 @@ fn dirichlet_recovers_composition_and_concentration() {
     x.extend(grid.clone());
     let (design, penalties) = p_spline(x, 8);
     let train = design.slice(s![..N, ..]).to_owned();
-    let beta = fit(LogDirichlet(log_y), from_fn(|_| train.clone()), &penalties, None);
+    let beta = fit(
+        LogDirichlet(log_y),
+        from_fn(|_| train.clone()),
+        &penalties,
+        None,
+    );
     let on_grid = design.slice(s![N.., ..]).to_owned();
     let fitted = predictors([&on_grid; 3], &beta);
     let truth: Vec<[f64; 3]> = grid.map(true_eta).collect();
@@ -443,7 +449,10 @@ fn dirichlet_recovers_composition_and_concentration() {
     let mean_error = rmse(&means(&fitted), &means(&truth));
     let concentration_error = rmse(&concentration(&fitted), &concentration(&truth));
     println!("dirichlet: mean {mean_error:.4}, log concentration {concentration_error:.4}");
-    assert!(mean_error < 0.05, "error of the composition {mean_error:.4}");
+    assert!(
+        mean_error < 0.05,
+        "error of the composition {mean_error:.4}"
+    );
     assert!(
         concentration_error < 0.30,
         "error of the log concentration {concentration_error:.4}"
@@ -476,7 +485,12 @@ fn dirichlet_on_lavas_beats_a_constant_composition() {
 
     let on_train = design.slice(s![..split, ..]).to_owned();
     let on_test = design.slice(s![split.., ..]).to_owned();
-    let beta = fit(observed.clone(), from_fn(|_| on_train.clone()), &penalties, None);
+    let beta = fit(
+        observed.clone(),
+        from_fn(|_| on_train.clone()),
+        &penalties,
+        None,
+    );
     let smooth = mean_nll(&held_out, &predictors([&on_test; 3], &beta));
     let ones = |rows: usize| Array2::<f64>::ones((rows, 1));
     let beta = fit(observed, from_fn(|_| ones(split)), &[], None);
@@ -501,8 +515,8 @@ impl RowLikelihood<1> for IdentityPoisson {
         mean.sub(&mean.ln().scale(self.0[row]))
     }
 
-    fn fisher(&self, eta: [f64; 1]) -> Option<[f64; 1]> {
-        Some([1.0 / eta[0].max(SMALLEST_MEAN)])
+    fn fisher(&self) -> Option<fn([f64; 1]) -> [f64; 1]> {
+        Some(|[mean]| [1.0 / mean.max(SMALLEST_MEAN)])
     }
 }
 
@@ -524,7 +538,12 @@ fn identity_poisson_solves_its_likelihood_equations() {
         .collect();
     let level = array![y.iter().sum::<f64>() / N as f64, 0.0, 0.0, 0.0];
     let start = Some([level]);
-    let [beta] = fit(IdentityPoisson(y.clone()), [design.clone()], &[], start.clone());
+    let [beta] = fit(
+        IdentityPoisson(y.clone()),
+        [design.clone()],
+        &[],
+        start.clone(),
+    );
     let bare = EvaluateOnly(RowFamily {
         likelihood: IdentityPoisson(y.clone()),
         designs: [design.clone()],
@@ -540,14 +559,25 @@ fn identity_poisson_solves_its_likelihood_equations() {
         let mean = design.dot(beta);
         let residual = Array1::from_iter(y.iter().zip(&mean).map(|(y, mean)| y / mean - 1.0));
         let score = design.t().dot(&residual);
-        assert!(score.iter().all(|s| s.abs() < 1e-4), "{family} family: score {score}");
+        assert!(
+            score.iter().all(|s| s.abs() < 1e-4),
+            "{family} family: score {score}"
+        );
     }
     let mean = design.dot(&beta);
-    let information = design.t().dot(&(&design / &mean.view().insert_axis(Axis(1))));
-    let covariance = bare.covariance_conditional.as_ref().expect("the covariance asked for");
+    let information = design
+        .t()
+        .dot(&(&design / &mean.view().insert_axis(Axis(1))));
+    let covariance = bare
+        .covariance_conditional
+        .as_ref()
+        .expect("the covariance asked for");
     // The trace of their product: one for each of the four coefficients.
     let ratio = (covariance * &information).sum() / 4.0;
-    assert!((ratio - 1.0).abs() < 0.1, "variances {ratio:.3} times the inverse information");
+    assert!(
+        (ratio - 1.0).abs() < 0.1,
+        "variances {ratio:.3} times the inverse information"
+    );
     let distance: f64 = std::iter::zip(design.dot(&(&beta - &truth)), &mean)
         .map(|(error, mean)| error * error / mean)
         .sum();

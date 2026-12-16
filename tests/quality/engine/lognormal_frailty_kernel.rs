@@ -72,7 +72,12 @@ fn frailty_likelihood_equals_direct_quadrature() {
                     ("score", jet.score, in_mean[0], 1e-6),
                     ("information", jet.neg_hessian, in_mean[1], 1e-6),
                     ("scale score", jet.score_log_sigma, in_scale[0], 1e-6),
-                    ("scale information", jet.neg_hessian_log_sigma, in_scale[1], 1e-6),
+                    (
+                        "scale information",
+                        jet.neg_hessian_log_sigma,
+                        in_scale[1],
+                        1e-6,
+                    ),
                 ] {
                     if !((value - reference).abs() <= tolerance * (1.0 + reference.abs())) {
                         wrong.push(format!(

@@ -119,7 +119,12 @@ fn mixture_link_equals_its_definition() {
     }
     for eta in predictors() {
         let x = Jet::variable(eta, 0);
-        let cloglog = x.exp().scale(-1.0).exp().scale(-1.0).add(&Jet::constant(1.0));
+        let cloglog = x
+            .exp()
+            .scale(-1.0)
+            .exp()
+            .scale(-1.0)
+            .add(&Jet::constant(1.0));
         let truth = logistic(&x)
             .scale(weights[0])
             .add(&normal(&x).scale(weights[1]))

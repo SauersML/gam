@@ -94,7 +94,10 @@ fn multinomial_covariance_inverts_the_observed_information() {
     let covariance = model.coefficient_covariance().expect("the covariance");
     let error = covariance.dot(&information) - Array2::<f64>::eye(6);
     let worst = error.iter().fold(0.0_f64, |worst, e| worst.max(e.abs()));
-    assert!(worst < 1e-8, "covariance times information is off by {worst:.2e}");
+    assert!(
+        worst < 1e-8,
+        "covariance times information is off by {worst:.2e}"
+    );
 }
 
 /// Refits to new samples: the 95% intervals of the class probabilities cover the
@@ -111,8 +114,8 @@ fn multinomial_probability_errors_are_as_large_as_stated() {
     let covered: Vec<f64> = (0..REFITS)
         .map(|_| {
             let model = fit(&draw(&mut rng, 1200), "y ~ x1 + x2");
-            let (fitted, errors) = predict_multinomial_formula_with_se(&model, &at_points)
-                .expect("the predictions");
+            let (fitted, errors) =
+                predict_multinomial_formula_with_se(&model, &at_points).expect("the predictions");
             let mut hits = 0;
             for (point, errors) in errors.into_iter().enumerate() {
                 let errors = errors
@@ -133,6 +136,9 @@ fn multinomial_probability_errors_are_as_large_as_stated() {
     let noise = (variance / n).sqrt();
     let ratio = f64::sqrt(stated / made);
     println!("coverage {mean:.3} (noise {noise:.3}), stated / made error {ratio:.3}");
-    assert!(mean > 0.95 - 3.1 * noise, "coverage {mean:.3}, noise {noise:.3}");
+    assert!(
+        mean > 0.95 - 3.1 * noise,
+        "coverage {mean:.3}, noise {noise:.3}"
+    );
     assert!((ratio - 1.0).abs() < 0.15, "stated / made error {ratio:.3}");
 }

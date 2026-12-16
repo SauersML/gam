@@ -19,7 +19,12 @@ fn assert_close(a: &Array2<f64>, b: &Array2<f64>, tolerance: f64, what: &str) {
     }
 }
 
-fn periodic(x: &Array1<f64>, degree: usize, k: usize, range: (f64, f64)) -> Result<Array2<f64>, BasisError> {
+fn periodic(
+    x: &Array1<f64>,
+    degree: usize,
+    k: usize,
+    range: (f64, f64),
+) -> Result<Array2<f64>, BasisError> {
     let spec = PeriodicBSplineBasisSpec::new(degree, k, range.1 - range.0, range.0, 2);
     build_periodic_bspline_basis_1d(x.view(), &spec)
 }
@@ -66,7 +71,10 @@ fn periodic_basis_refuses_what_it_cannot_build() {
     assert!(periodic(&x, 3, 8, (0.0, 0.0)).is_err(), "empty range");
     assert!(periodic(&x, 3, 8, (1.0, 0.0)).is_err(), "inverted range");
     for value in [f64::NAN, f64::INFINITY] {
-        assert!(periodic(&array![0.0, value], 3, 8, range).is_err(), "{value}");
+        assert!(
+            periodic(&array![0.0, value], 3, 8, range).is_err(),
+            "{value}"
+        );
     }
 }
 
@@ -76,7 +84,9 @@ fn cyclic_penalty_ignores_constants_at_every_size() {
         for order in 1..=3 {
             let s = cyclic_bspline_derivative_penalty_matrix(3, k, 1.0, order)
                 .expect("the penalty builds");
-            let scale = s.iter().fold(1.0_f64, |scale, value| scale.max(value.abs()));
+            let scale = s
+                .iter()
+                .fold(1.0_f64, |scale, value| scale.max(value.abs()));
             let what = format!("order {order}, {k} functions");
             let of_constant = s.dot(&Array2::ones((k, 1)));
             assert_close(&of_constant, &Array2::zeros((k, 1)), 1e-10 * scale, &what);
@@ -204,7 +214,11 @@ fn harmonics_have_the_right_columns_and_only_the_zonal_ones_reach_the_pole() {
         let zonal: Vec<usize> = (1..=degree).map(|l| l * l - 1 + l).collect();
         for (column, value) in pole.row(0).iter().enumerate() {
             let vanishes = value.abs() < 1e-10;
-            assert_eq!(vanishes, !zonal.contains(&column), "column {column}: {value}");
+            assert_eq!(
+                vanishes,
+                !zonal.contains(&column),
+                "column {column}: {value}"
+            );
         }
     }
     for degree in [0, 33] {
@@ -220,7 +234,12 @@ fn sphere_bases_do_not_depend_on_the_unit_or_the_zero_meridian() {
     };
     for degree in 1..=5 {
         let radians = build(&points.mapv(f64::to_radians), degree, true, None);
-        assert_close(&build(&points, degree, false, None), &radians, 1e-10, "radians");
+        assert_close(
+            &build(&points, degree, false, None),
+            &radians,
+            1e-10,
+            "radians",
+        );
     }
     let gram = |design: Array2<f64>| design.dot(&design.t());
     for shift in [10.0, 47.0, 180.0] {
