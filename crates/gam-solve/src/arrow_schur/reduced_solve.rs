@@ -1027,11 +1027,12 @@ fn factor_evidence_unit_deflated_schur(
 /// Lower Cholesky factor of `A = WᵀW` computed from `W` itself: QR gives
 /// `W = QR ⇒ A = RᵀR`, so the factor is `L = Rᵀ` (rows sign-fixed to a positive
 /// diagonal). `W` here is `diag(√λ̃)·Vᵀ` with every `λ̃ > 0`, so `W` has full
-/// rank and the factor exists exactly; returns `None` only on a non-finite or
-/// zero pivot, in which case the caller factors the reconstructed matrix.
+/// rank and the factor exists exactly; returns `None` only if the QR itself
+/// declines or produces a non-finite / zero pivot, in which case the caller
+/// falls back to factoring the reconstructed matrix (the historical path).
 fn spectral_qr_cholesky_factor(weighted_vt: &Array2<f64>) -> Option<Array2<f64>> {
     let n = weighted_vt.nrows();
-    let r = householder_r(weighted_vt.clone());
+    let (_q, r) = weighted_vt.qr().ok()?;
     if r.nrows() != n || r.ncols() != n {
         return None;
     }

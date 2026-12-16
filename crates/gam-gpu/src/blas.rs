@@ -16,7 +16,7 @@
 
 #[cfg(target_os = "linux")]
 mod cuda_impl {
-    use ndarray::{Array2, Array3, ArrayView1, ArrayView2, ArrayView3, Axis};
+    use ndarray::{Array1, Array2, Array3, ArrayView1, ArrayView2, ArrayView3, Axis};
 
     use crate::driver::{array_from_row_major, from_col_major, to_col_major, to_i32, to_row_major};
 
@@ -24,7 +24,7 @@ mod cuda_impl {
     use cudarc::cublas::sys::{
         cublasDiagType_t, cublasFillMode_t, cublasOperation_t, cublasSideMode_t, cublasStatus_t,
     };
-    use cudarc::cublas::{CudaBlas, Gemm, GemmConfig, StridedBatchedConfig};
+    use cudarc::cublas::{CudaBlas, Gemm, GemmConfig, Gemv, GemvConfig, StridedBatchedConfig};
     use cudarc::driver::{CudaSlice, CudaStream, DevicePtr, DevicePtrMut};
     use std::sync::Arc;
 
@@ -529,6 +529,44 @@ mod cuda_impl {
     }
 
     #[inline]
+    pub(crate) fn gemv_cuda(
+        runtime: &GpuRuntime,
+        a: ArrayView2<'_, f64>,
+        v: ArrayView1<'_, f64>,
+        trans_a: bool,
+    ) -> Option<Array1<f64>> {
+        let (rows, cols) = a.dim();
+        let out_len = if trans_a { cols } else { rows };
+        let needed = if trans_a { rows } else { cols };
+        if out_len == 0 || needed == 0 || v.len() != needed {
+            return None;
+        }
+        let (stream, blas) = stream_and_blas(runtime)?;
+        let a_col = to_col_major(&a);
+        let a_dev = stream.clone_htod(&*a_col).ok()?;
+        let v_host = vector_values(v);
+        let v_dev = stream.clone_htod(&v_host).ok()?;
+        let mut out_dev = stream.alloc_zeros::<f64>(out_len).ok()?;
+        let cfg = GemvConfig::<f64> {
+            trans: if trans_a {
+                cublasOperation_t::CUBLAS_OP_T
+            } else {
+                cublasOperation_t::CUBLAS_OP_N
+            },
+            m: to_i32(rows)?,
+            n: to_i32(cols)?,
+            alpha: 1.0,
+            lda: to_i32(rows)?,
+            incx: 1,
+            beta: 0.0,
+            incy: 1,
+        };
+        // SAFETY: dimensions and vector length match the cuBLAS GEMV contract.
+        unsafe { blas.gemv(cfg, &a_dev, &v_dev, &mut out_dev) }.ok()?;
+        Some(Array1::from_vec(stream.clone_dtoh(&out_dev).ok()?))
+    }
+
+    #[inline]
     pub fn xt_diag_x_cuda(
         runtime: &GpuRuntime,
         x: ArrayView2<'_, f64>,
@@ -659,7 +697,7 @@ mod cuda_impl {
 #[cfg(target_os = "linux")]
 pub(crate) use cuda_impl::{
     ResidentWeightedGram, gemm_abt_strided_batched_cuda, gemm_broadcast_b_batched_cuda, gemm_cuda,
-    gemm_on_ordinal_cuda, joint_hessian_2x2_cuda, trsm_cuda, xt_diag_x_on_ordinal_cuda,
+    gemm_on_ordinal_cuda, gemv_cuda, joint_hessian_2x2_cuda, trsm_cuda, xt_diag_x_on_ordinal_cuda,
 };
 // Cross-crate cuBLAS entry points (gam-models BMS Hessian paths call these
 // directly): the #1521 carve promoted the sibling solver/GEMM entry points to
