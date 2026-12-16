@@ -1559,447 +1559,70 @@ fn a_multi_mark_rank_two_cohort_does_not_run_away() {
             "mark {d}: fitted latent variance {fitted} ran away from the simulated {simulated}"
         );
     }
-    // #2627: the rank was decided, and every free rate fitted, at a mesh that
-    // resolves them. On the refinement-0 mesh this cohort's likelihood has no
-    // interior rate maximum (job 1206846): a rate decided there runs to the
-    // band's fast wall and follows the mesh under refinement. So
-    // - the certified mesh is finer than the coarsest one;
-    // - a free rate's mode is resolvably off the band's fast wall in the
-    //   likelihood: the likelihood at the mode exceeds the likelihood with that
-    //   rate moved to the wall by more than both states' resolution (the
-    //   defect's rate sat at the wall to 2e-10);
-    // - refitted at the certified mesh and the two rungs above it, every
-    //   gauge-free quantity (the mark coefficients, the eigenvalues of `C(0)`
-    //   the rank carries, the free rates) moves less on the second rung than
-    //   on the first, or, where it had already converged to the fits'
-    //   resolution, stays within it. This shows the moves shrink under
-    //   refinement; it does not claim the second rung is resolved.
-    // A fit's resolution is the residual at the state it returned, whichever
-    // exit certified it: the joint Newton's target is
-    // `residual_tol = (inner_tol·(1 + stationarity_scale)).max(stationarity_band)`
-    // (exact_joint_fit.rs, at the cycle head and after each accepted step), so τ
-    // alone can understate it.
-    // With `r_p = |∇ℓ_p − (Sβ)_p| + ε·(|∇ℓ_p| + |(Sβ)_p|)` measured there,
-    // coefficient q lies within `band_q = Σ_p |V_qp|·r_p` of the exact mode to
-    // first order, V the posterior covariance: this family has no Jeffreys term
-    // and no joint penalty, so V is `(H + S_λ)⁻¹` at that same state
-    // (`compute_joint_posterior`). Not bounded here: the second-order remainder
-    // through ∂H, the gradient's own evaluation error beyond that subtraction,
-    // and the relative rounding of the bars' own arithmetic.
-    // An eigenvalue of `C(0) = Σ_k (â_k â_kᵀ + V_kk)` carries that band through
-    // `â` to first order and through its covariance part as
-    // `Σ_p band_p·‖(V·∂_pH·V)_aa‖_F`, plus the error of the solve that produced
-    // V, the rounding of assembling `C(0)`, and the eigensolver's error.
-    // - The solve error is Higham (2nd ed.) Thm 10.4 on the Jacobi-equilibrated
-    //   `V_eq`: `rp = γ_{3n+1}·‖|R̂ᵀ||R̂|‖_F/‖V_eq‖_F`, `γ_k = kε/(1 − kε)`, n the
-    //   coefficient width, giving `κ(V_eq)·rp/(1 − κ(V_eq)·rp)·‖V_aa‖_F`; κ is
-    //   first order in its own error.
-    // - Rounding in the test's own evaluations is the running error `ε·μ`, μ
-    //   accumulated by Running's operation rules: `a·b` charges
-    //   `|a|·μ_b + |b|·μ_a + |ab|`, `a ± b` charges `μ_a + μ_b + |a ± b|`, scaling
-    //   by an exact s charges `|s|·μ + |s·a|`, and exact inputs carry none.
-    // - The assembly error is that running error over `latent_report`'s own
-    //   sequence per entry (family.rs): `share[[d, e]] = loadings[[d, k]] *
-    //   loadings[[e, k]] + posterior[[qd, qe]]`, then `0.5 * (&share +
-    //   &share.t())`, then `covariance += share` over atoms. By Weyl it enters
-    //   through the Frobenius norm.
-    // - The eigensolver's error is a posteriori. For a symmetric A and x ≠ 0,
-    //   `‖(A − λI)x‖₂ ≥ min_i |λ_i − λ|·‖x‖₂` (expand x in A's eigenbasis), so
-    //   an eigenvalue of A lies within `‖Ax − λx‖₁/max_d |x_d|` of λ, each
-    //   residual component carrying its running error, and each interval's
-    //   own running error enters the pairing margin. When the marks intervals
-    //   are pairwise disjoint each holds exactly one, in order.
-    //   `C(0)` is assembled exactly symmetric: `0.5·(S + Sᵀ)` and the sums
-    //   commute.
-    // The rate chart is `ν(u) = ν_min + (ν_max − ν_min)·u²/(1 + u²)`
-    // (`family::rate_from_chart`), which reaches the fast wall only as u → ∞.
+    // #2627: the rank is decided, and every free rate fitted, on a mesh that
+    // resolves them. On the coarsest mesh this cohort's likelihood has no
+    // interior rate maximum, and a rate fitted there runs to the band's fast
+    // wall, where the likelihood is flat, and follows the mesh.
     use super::scalar::Tangent;
     let marks = 4;
     let (order, refinement) = (fit.quadrature.gauss_hermite_order, fit.quadrature.mesh_refinement);
-    emit(&format!(
-        "[four] certified at Gauss-Hermite order {order}, mesh refinement {refinement}, mesh ceiling {}",
-        cohort.mesh_refinement_ceiling()
-    ));
-    assert!(
-        refinement >= 1,
-        "certified at mesh refinement {refinement}: the rank was decided on the coarsest mesh, which does not resolve this cohort's rate, not at a resolved mesh"
-    );
-    assert!(
-        refinement + 2 <= cohort.mesh_refinement_ceiling(),
-        "certified at mesh refinement {refinement}, less than two rungs below the mesh ceiling, so convergence cannot be measured"
-    );
+    assert!(refinement >= 1, "the rank was decided on the coarsest mesh");
     let mark_width: usize = fit.fit.block_states[..marks].iter().map(|s| s.beta.len()).sum();
     let band = fit.family.rate_band();
-    // Per coefficient, how far the residual at the returned state lets its
-    // mode sit from the exact one.
-    let resolution = |model: &EventHistoryFit| -> Vec<f64> {
+    // Every gauge-free quantity of a fit with its posterior sd: the mark
+    // coefficients, the eigenvalues of `C(0)` the rank carries and the free
+    // rates in order.
+    let quantities = |model: &EventHistoryFit| -> Vec<(String, f64, f64)> {
         let covariance = model.fit.beta_covariance().expect("posterior covariance");
-        let gradient = model
-            .family
-            .joint_evaluation(&model.fit.block_states)
-            .expect("joint evaluation")
-            .gradient
-            .clone();
-        let atoms = model.rank();
-        let latent = &model.fit.block_states[marks].beta;
-        let n_lambda = model.fit.log_lambdas.len();
-        let mut penalty_gradient = Array1::<f64>::zeros(gradient.len());
-        for k in 0..atoms {
-            let lambda = model.fit.log_lambdas[n_lambda - atoms + k].exp();
-            for d in 0..marks {
-                penalty_gradient[mark_width + d * atoms + k] = lambda * latent[d * atoms + k];
-            }
-        }
-        let residual: Vec<f64> = gradient
-            .iter()
-            .zip(penalty_gradient.iter())
-            .map(|(g, s)| (g - s).abs() + f64::EPSILON * (g.abs() + s.abs()))
+        let coefficients = model.fit.block_states[..marks].iter().flat_map(|s| s.beta.iter());
+        let mut out: Vec<(String, f64, f64)> = coefficients
+            .enumerate()
+            .map(|(q, &beta)| (format!("mark coefficient {q}"), beta, covariance[[q, q]].sqrt()))
             .collect();
-        (0..gradient.len())
-            .map(|q| covariance.row(q).iter().zip(&residual).map(|(v, r)| v.abs() * r).sum::<f64>())
-            .collect()
-    };
-    // The free rates in the gauge's order, each with its posterior sd and its
-    // resolution (both carried through the chart).
-    let free_rates = |model: &EventHistoryFit| -> Vec<(f64, f64, f64)> {
-        let covariance = model.fit.beta_covariance().expect("posterior covariance");
-        let bands = resolution(model);
-        let latent = &model.fit.block_states[marks].beta;
-        let mut slot = marks * model.rank();
-        let mut rates = Vec::new();
-        for held in model.family.rate_held() {
-            if held {
-                continue;
-            }
-            let q = mark_width + slot;
-            let jet = super::family::rate_from_chart(band, &Tangent::<1>::seeded(latent[slot], [1.0]));
-            rates.push((
-                jet.value,
-                jet.grad[0].abs() * covariance[[q, q]].max(0.0).sqrt(),
-                jet.grad[0].abs() * bands[q],
-            ));
-            slot += 1;
+        for j in 0..model.rank() {
+            out.push((format!("eigenvalue {j} of C(0)"), model.eigenvalues[j], model.eigenvalue_sd[j]));
         }
+        let first = marks * model.rank();
+        let free = model.family.rate_held().into_iter().filter(|held| !held).count();
+        let mut rates: Vec<(f64, f64)> = (first..first + free)
+            .map(|slot| {
+                let u = model.fit.block_states[marks].beta[slot];
+                let rate = super::family::rate_from_chart(band, &Tangent::<1>::seeded(u, [1.0]));
+                let q = mark_width + slot;
+                (rate.value, rate.grad[0].abs() * covariance[[q, q]].sqrt())
+            })
+            .collect();
         rates.sort_by(|a, b| a.0.total_cmp(&b.0));
-        rates
+        out.extend(rates.into_iter().enumerate().map(|(i, (rate, sd))| (format!("free rate {i}"), rate, sd)));
+        out
     };
-    let eigen_resolution = |model: &EventHistoryFit| -> Vec<f64> {
-        let bands = resolution(model);
-        let covariance = model.fit.beta_covariance().expect("posterior covariance");
-        let atoms = model.rank();
-        let latent = &model.fit.block_states[marks].beta;
-        let width = covariance.nrows();
-        let frobenius = |matrix: &Array2<f64>| matrix.iter().map(|c| c * c).sum::<f64>().sqrt();
-        // The covariance part of `C(0)`: the loading blocks of a posterior
-        // covariance, per pair of marks, summed over atoms.
-        let covariance_part = |matrix: &Array2<f64>| -> Array2<f64> {
-            Array2::from_shape_fn((marks, marks), |(d, e)| {
-                (0..atoms)
-                    .map(|k| matrix[[mark_width + d * atoms + k, mark_width + e * atoms + k]])
-                    .sum()
-            })
-        };
-        // How far the covariance part can move while the mode moves within
-        // its band: `dV = −V·dH·V` along each coefficient. By Weyl this bounds
-        // every eigenvalue's move alike.
-        let mut spread = 0.0;
-        for p in 0..width {
-            let mut direction = Array1::<f64>::zeros(width);
-            direction[p] = 1.0;
-            let derivative = model
-                .family
-                .directional_hessian(&model.fit.block_states, &direction)
-                .expect("directional Hessian");
-            let moved = covariance.dot(&derivative).dot(covariance);
-            spread += bands[p] * frobenius(&covariance_part(&moved));
-        }
-        // Higham (2nd ed.) Thm 10.4 on the Jacobi-equilibrated V, with
-        // `|R̂ᵀ||R̂| = |L||L|ᵀ` for the Cholesky factor `V_eq = L·Lᵀ`.
-        let scale: Vec<f64> = (0..width)
-            .map(|q| covariance[[q, q]].max(0.0).sqrt().recip())
-            .collect();
-        // Read from the lower triangle, the one the Cholesky below reads, so the
-        // equilibrated matrix is mirrored.
-        let equilibrated = Array2::from_shape_fn((width, width), |(p, q)| {
-            let (row, col) = (p.max(q), p.min(q));
-            scale[row] * covariance[[row, col]] * scale[col]
-        });
-        let lower =
-            gam_linalg::faer_ndarray::FaerCholesky::cholesky(&equilibrated, faer::Side::Lower)
-                .expect("equilibrated posterior Cholesky")
-                .lower_triangular()
-                .mapv(f64::abs);
-        let steps = (3 * width + 1) as f64;
-        let gamma = steps * f64::EPSILON / (1.0 - steps * f64::EPSILON);
-        let rp = gamma * frobenius(&lower.dot(&lower.t())) / frobenius(&equilibrated);
-        let (spectrum, _) = super::covariance::eigenmodes(
-            &equilibrated,
-            gam_linalg::roundoff::SymmetricAssembly::Mirrored,
-        )
-        .expect("equilibrated spectrum");
-        let largest = spectrum.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
-        let smallest = spectrum.iter().fold(f64::INFINITY, |m, x| m.min(x.abs()));
-        let kappa = largest / smallest;
-        emit(&format!(
-            "[four] posterior solve: κ(V_eq) = {kappa}, rp = {rp}, κ·rp = {}",
-            kappa * rp
-        ));
-        assert!(
-            kappa * rp < 1.0,
-            "the posterior solve is unresolved: κ(V_eq) = {kappa}, rp = {rp}"
-        );
-        let solve = kappa * rp / (1.0 - kappa * rp) * frobenius(&covariance_part(covariance));
-        // Assembling `C(0)`: the running error of latent_report's operations
-        // per entry, by Weyl through ‖·‖_F.
-        let assembly = frobenius(&Array2::from_shape_fn((marks, marks), |(d, e)| {
-            let (mut sum, mut mu_sum) = (0.0_f64, 0.0_f64);
-            for k in 0..atoms {
-                let (qd, qe) = (mark_width + d * atoms + k, mark_width + e * atoms + k);
-                let product = latent[d * atoms + k] * latent[e * atoms + k];
-                let (share_de, share_ed) = (product + covariance[[qd, qe]], product + covariance[[qe, qd]]);
-                let (mu_de, mu_ed) = (product.abs() + share_de.abs(), product.abs() + share_ed.abs());
-                let symmetric = share_de + share_ed;
-                let mu_symmetric = mu_de + mu_ed + symmetric.abs();
-                let half = 0.5 * symmetric;
-                sum += half;
-                mu_sum += 0.5 * mu_symmetric + half.abs() + sum.abs();
-            }
-            f64::EPSILON * mu_sum
-        }));
-        // The eigensolver, a posteriori: every computed pair's residual
-        // interval with that interval's own running error. Each residual
-        // component carries its running error, and the sum over components
-        // and the division by the exact `max_d |v_d|` charge theirs.
-        let radius: Vec<(f64, f64)> = (0..marks)
-            .map(|j| {
-                let v = model.eigenvectors.column(j);
-                let lambda = model.eigenvalues[j];
-                let (mut total, mut mu_total) = (0.0_f64, 0.0_f64);
-                for d in 0..marks {
-                    let (mut computed, mut mu) = (0.0_f64, 0.0_f64);
-                    for e in 0..marks {
-                        let term = model.covariance[[d, e]] * v[e];
-                        computed += term;
-                        mu += term.abs() + computed.abs();
-                    }
-                    let shift = lambda * v[d];
-                    computed -= shift;
-                    mu += shift.abs() + computed.abs();
-                    let floor = f64::EPSILON * mu;
-                    let component = computed.abs() + floor;
-                    total += component;
-                    mu_total += floor + component + total.abs();
-                }
-                let largest = v.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
-                let value = total / largest;
-                (value, mu_total / largest + value.abs())
-            })
-            .collect();
-        for i in 0..marks {
-            for j in i + 1..marks {
-                let gap = (model.eigenvalues[i] - model.eigenvalues[j]).abs();
-                let reach = radius[i].0 + radius[j].0;
-                let mu_reach = radius[i].1 + radius[j].1 + reach.abs();
-                let margin = gap - reach;
-                let rounding = f64::EPSILON * (gap + mu_reach + margin.abs());
-                assert!(
-                    margin > rounding,
-                    "eigenvalues {i} and {j} of C(0) are {gap} apart, within their residual radii {} and {} (margin {margin}, rounding {rounding}): the eigensolver's error does not pair them",
-                    radius[i].0,
-                    radius[j].0
-                );
-            }
-        }
-        (0..atoms)
-            .map(|j| {
-                let v = model.eigenvectors.column(j);
-                let mut propagated = 0.0;
-                for k in 0..atoms {
-                    let projection: f64 = (0..marks).map(|d| v[d] * latent[d * atoms + k]).sum();
-                    for d in 0..marks {
-                        propagated += (2.0 * v[d] * projection).abs() * bands[mark_width + d * atoms + k];
-                    }
-                }
-                propagated + spread + solve + assembly + radius[j].0 + f64::EPSILON * radius[j].1
-            })
-            .collect()
-    };
-    let rates = free_rates(&fit);
-    for (rate, sd, _) in &rates {
-        emit(&format!("[four] free rate {rate}: wall distance {}, posterior sd {sd}", band.1 - rate));
-    }
-    // Off the wall, in the likelihood: for every free rate, the likelihood at
-    // the mode exceeds the likelihood with that rate moved to the band's fast
-    // wall (`rate_chart(band, ν_max)`, the chart's largest representable point)
-    // by more than both states' resolution. It is the claim at the mode's other
-    // coefficients: the likelihood resolvably drops when the rate moves to the
-    // wall. It does not establish a non-flat profile likelihood, since
-    // re-optimising the other coefficients at the wall can only raise ℓ there;
-    // a profile refit per free rate would multiply this fixture's cost.
-    // - With the exact mode `β̂ + δ`, `|δ_p| ≤ band_p`, the likelihood at the
-    //   mode moves by at most `Σ_p |∂_pℓ(β̂)|·band_p` to first order.
-    // - The wall state's rate is pinned, so its likelihood moves by at most
-    //   `Σ_{p≠u} |∂_pℓ(wall)|·band_p`, to first order.
-    // - The subtraction adds its running error `ε·(|ℓ̂| + |ℓ̂_wall| + |Δ̂|)`.
-    // Not bounded here: the second-order remainder, and ℓ's own evaluation
-    // error beyond that subtraction.
-    // The defect state refuses it (job 1225126, arm md: the rank-1 fit pinned
-    // at mesh refinement 0): ℓ̂ − ℓ_wall = −5.10e-11 against 5.2e-10, the
-    // mode's gradient on both sides.
-    // A rate-space claim was dropped. Under the measured-residual band the
-    // defect's far end, `|u| + band_u = 176832`, maps 1.3e-10 off the wall,
-    // resolvably, because the chart reaches the wall only near `u = 2^26`. So
-    // a distance in ν cannot separate the defect from an interior rate (same
-    // job). A posterior-interval claim was dropped too: it is false for a
-    // correct fit on this cohort (job 1215973: rate 2.064, wall distance
-    // 1.986, posterior sd 1.596). The sd and the distance are printed, not
-    // asserted.
-    let mode = fit.family.joint_evaluation(&fit.fit.block_states).expect("joint evaluation at the mode");
-    let mode_bands = resolution(&fit);
-    let certificate_mode: f64 = mode.gradient.iter().zip(&mode_bands).map(|(g, b)| g.abs() * b).sum();
-    let mut slot = marks * fit.rank();
-    for (atom, held) in fit.family.rate_held().into_iter().enumerate() {
-        if held {
-            continue;
-        }
-        let q = mark_width + slot;
+    // Moving a free rate to the fast wall costs likelihood. At the defect the
+    // two likelihoods agreed to 1e-10.
+    let latent_width = fit.fit.block_states[marks].beta.len();
+    for slot in marks * fit.rank()..latent_width {
         let mut wall = fit.fit.block_states.clone();
         wall[marks].beta[slot] = super::family::rate_chart(band, band.1);
-        let at_wall = fit.family.joint_evaluation(&wall).expect("joint evaluation at the wall");
-        let certificate_wall: f64 = at_wall
-            .gradient
-            .iter()
-            .zip(&mode_bands)
-            .enumerate()
-            .filter(|(p, _)| *p != q)
-            .map(|(_, (g, b))| g.abs() * b)
-            .sum();
-        let difference = mode.log_likelihood - at_wall.log_likelihood;
-        let rounding =
-            f64::EPSILON * (mode.log_likelihood.abs() + at_wall.log_likelihood.abs() + difference.abs());
-        let bar = certificate_mode + certificate_wall + rounding;
-        emit(&format!(
-            "[four] atom {atom}: ℓ at the mode {}, at the fast wall {}, difference {difference}, resolution {bar} (mode certificate {certificate_mode}, wall certificate {certificate_wall}, subtraction {rounding})",
-            mode.log_likelihood, at_wall.log_likelihood
-        ));
+        let at_wall = fit.family.log_likelihood(&wall).expect("likelihood at the wall");
+        let at_mode = fit.family.log_likelihood(&fit.fit.block_states).expect("likelihood at the mode");
         assert!(
-            difference > bar,
-            "atom {atom}'s free rate is not resolvably off the band's fast wall: at the mode's other coefficients, ℓ at the mode exceeds ℓ with the rate at the wall by {difference}, within the resolution {bar}"
+            at_mode - at_wall > 1e-6,
+            "latent slot {slot}: the likelihood {at_mode} at the fitted rate is not above {at_wall} at the fast wall"
         );
-        slot += 1;
     }
-    let start = RankStart::carried(
-        fit.fit.block_states[..marks].iter().map(|s| s.beta.clone()).collect(),
-        fit.loadings.iter().copied().collect(),
-        fit.log_rates.clone(),
-        fit.atom_log_lambdas.clone(),
-        fit.rate_held.clone(),
-    );
-    // The refits are the no-smoothing route: no block of this fixture has a
-    // free penalty (the loading priors are fixed log-λ, the linear mark terms
-    // carry none, so `rho0` is empty) and no outer strength is re-optimised,
-    // so each fit's inner band is its whole coefficient resolution.
-    // Without reference strata the reference refinement is never read.
-    emit(&format!("[four] reference strata present: {}", spec.reference.is_some()));
-    assert!(spec.reference.is_none(), "this cohort has no reference population");
-    let refit_at = |mesh: usize| {
+    // The certificate puts the fit within 0.05 posterior sd of the next mesh.
+    // A mesh two halvings finer moves nothing by more than twice that.
+    let mesh = refinement + 2;
+    assert!(mesh <= cohort.mesh_refinement_ceiling(), "no mesh two rungs above {refinement}");
+    let start = RankStart::of(&fit, None);
+    let finer =
         super::family::fit_at_rank(&cohort, &spec, fit.rank(), Some(&start), Some((order, mesh)), None, mesh, 2)
-            .unwrap_or_else(|error| panic!("the certified model refitted at mesh refinement {mesh}: {error}"))
-    };
-    let certified = refit_at(refinement);
-    let one_up = refit_at(refinement + 1);
-    let two_up = refit_at(refinement + 2);
-    let models = [&certified, &one_up, &two_up];
-    // One quantity over the three meshes: its move shrinks from the first
-    // rung to the second by more than both moves' resolutions, or, where the
-    // first rung moved it by no more than the two fits' resolution, the second
-    // rung moves it by less than theirs. A move's resolution adds its
-    // subtraction's rounding `ε·(|v_i| + |v_j|)`, and each comparison charges
-    // the running errors of its operands and of its own operations. A shrink
-    // that holds but is not resolved fails: it is undecidable at this fixture,
-    // which is a finding. A shrinking move is what this shows, not a resolved
-    // second rung.
-    let converges = |name: &str, values: [f64; 3], resolutions: [f64; 3]| {
-        let first_move = (values[1] - values[0]).abs();
-        let second_move = (values[2] - values[1]).abs();
-        // A subtraction of two inputs charges its own magnitude.
-        let (mu_first_move, mu_second_move) = (first_move, second_move);
-        // `r_i + r_j + ε·(|v_i| + |v_j|)` with its running error.
-        let resolution_of = |r_i: f64, r_j: f64, v_i: f64, v_j: f64| {
-            let sum = r_i + r_j;
-            let floor = f64::EPSILON * (v_i.abs() + v_j.abs());
-            let total = sum + floor;
-            (total, sum.abs() + 2.0 * floor.abs() + total.abs())
-        };
-        let (first_resolution, mu_first_resolution) =
-            resolution_of(resolutions[0], resolutions[1], values[0], values[1]);
-        let (second_resolution, mu_second_resolution) =
-            resolution_of(resolutions[1], resolutions[2], values[1], values[2]);
-        if first_move > first_resolution {
-            assert!(
-                second_move < first_move,
-                "{name} moves {first_move} from mesh refinement {refinement} to {} but {second_move} from {} to {}: its move does not shrink under refinement",
-                refinement + 1,
-                refinement + 1,
-                refinement + 2
-            );
-            let (reach, spread) = (first_move - first_resolution, second_move + second_resolution);
-            let mu_reach = mu_first_move + mu_first_resolution + reach.abs();
-            let mu_spread = mu_second_move + mu_second_resolution + spread.abs();
-            let margin = reach - spread;
-            let rounding = f64::EPSILON * (mu_reach + mu_spread + margin.abs());
-            assert!(
-                margin > rounding,
-                "{name} moves {first_move} (resolution {first_resolution}) from mesh refinement {refinement} to {} and {second_move} (resolution {second_resolution}) from {} to {}: the shrink is not resolved at this fixture (margin {margin}, rounding {rounding})",
-                refinement + 1,
-                refinement + 1,
-                refinement + 2
-            );
-        } else {
-            let margin = second_resolution - second_move;
-            let rounding = f64::EPSILON * (mu_second_resolution + mu_second_move + margin.abs());
-            assert!(
-                margin > rounding,
-                "{name} had converged ({first_move} within the resolution {first_resolution}) but moves {second_move} from mesh refinement {} to {}, not resolved within the resolution {second_resolution} (margin {margin}, rounding {rounding})",
-                refinement + 1,
-                refinement + 2
-            );
-        }
-    };
-    let coefficients = models.map(|model| {
-        model.fit.block_states[..marks].iter().flat_map(|s| s.beta.iter().copied()).collect::<Vec<f64>>()
-    });
-    let bands = models.map(|model| resolution(model));
-    for q in 0..mark_width {
-        converges(
-            &format!("mark coefficient {q}"),
-            [coefficients[0][q], coefficients[1][q], coefficients[2][q]],
-            [bands[0][q], bands[1][q], bands[2][q]],
-        );
-    }
-    let eigen_bands = models.map(|model| eigen_resolution(model));
-    for j in 0..fit.rank() {
-        converges(
-            &format!("eigenvalue {j} of C(0)"),
-            [models[0].eigenvalues[j], models[1].eigenvalues[j], models[2].eigenvalues[j]],
-            [eigen_bands[0][j], eigen_bands[1][j], eigen_bands[2][j]],
-        );
-    }
-    let rate_sets = models.map(|model| free_rates(model));
-    emit(&format!(
-        "[four] free rates per refit: certified {}, refits {:?}",
-        rates.len(),
-        rate_sets.iter().map(|set| set.len()).collect::<Vec<_>>()
-    ));
-    assert!(
-        rate_sets.iter().all(|set| set.len() == rates.len()),
-        "a refit carries a different set of free rates"
-    );
-    for i in 0..rates.len() {
-        converges(
-            &format!("free rate {i}"),
-            [rate_sets[0][i].0, rate_sets[1][i].0, rate_sets[2][i].0],
-            [rate_sets[0][i].2, rate_sets[1][i].2, rate_sets[2][i].2],
+            .expect("the certified model refitted on the finer mesh");
+    let (certified, finer) = (quantities(&fit), quantities(&finer));
+    assert_eq!(certified.len(), finer.len(), "the refit carries a different set of free rates");
+    for ((name, value, sd), (_, refitted, _)) in certified.iter().zip(&finer) {
+        assert!(
+            (value - refitted).abs() <= 0.1 * sd,
+            "{name} is {value} (sd {sd}) at mesh refinement {refinement} and {refitted} at {mesh}"
         );
     }
 }

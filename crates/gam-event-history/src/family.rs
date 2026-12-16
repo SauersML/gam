@@ -1975,7 +1975,7 @@ pub(crate) struct RankStart {
 
 impl RankStart {
     /// The start a converged fit gives: its own atoms, and `atom` beside them.
-    fn of(fit: &EventHistoryFit, atom: Option<NewAtom>) -> Self {
+    pub(crate) fn of(fit: &EventHistoryFit, atom: Option<NewAtom>) -> Self {
         Self {
             mark_betas: fit.fit.block_states[..fit.marks()].iter().map(|s| s.beta.clone()).collect(),
             loadings: fit.loadings.iter().copied().collect(),
