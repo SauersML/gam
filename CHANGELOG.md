@@ -109,6 +109,15 @@
   ends of the smoothing range counted every row, while the criterion counts only those with a
   positive weight. A fit could be certified at no smoothing although the criterion falls away from
   there, and a good fit at full smoothing could be refused.
+- **Models with several predictors are checked for redundant columns once, by one rule.** A fit
+  ran up to four checks, each with its own idea of rank, and one of them refused models whose
+  columns were only correlated. Now the rows and the penalties decide together. A column that
+  others reproduce yields to them, and the log names it. A fit is refused only where two blocks
+  with an equal claim share a direction, or where one block repeats itself. A column that the rows
+  tell apart in their last digits only, such as the cube of a calendar year beside the year and its
+  square, yields with a warning to centre or rescale the covariate. In the Rust crates,
+  `gam_identifiability::families`, `gam_identifiability::precondition`, `FamilyChannelHessian`,
+  `AliasedPair`, `JointRankCertificate` and `MapUniquenessError` are gone.
 - **Default smooths are refitted with a larger basis only when the fit in hand gives a reason.** A
   model whose first basis was already large enough used to be fitted up to four more times, each time
   with more columns, and then kept its first fit. An `s(x)` now reads from the finished fit whether
@@ -683,6 +692,12 @@
   error said only that the step size had reached its floor. It now also gives the number of refused
   trials since the last accepted step, and the reason for the last one. This holds for searches that
   use the exact Hessian; the gradient-only search reports as before.
+
+- **A smoothing search that starts over keeps the solution it had.** When such a search stalls
+  because its evaluations depend on the ones before them, it starts every later evaluation from
+  one fixed point. It then forgot the coefficients of the point it stood on, and where the fixed
+  point leads to a worse solution, no step from there was accepted and the fit was refused. Both
+  are tried now, and the better one counts.
 
 - **A transformation-normal model predicts the posterior mean, and its observation interval works.**
   `predict` and `gam predict` returned the mean at the fitted coefficients, without the correction
