@@ -9,7 +9,8 @@ use super::*;
 /// The search's arithmetic does: a large mean puts a `mean²` term into its
 /// sufficient statistics (#1000), and a response far from `O(1)` puts its
 /// criterion under absolute floors (#1127). The accept fit solves for the
-/// response as given, so every reported quantity is in the caller's units.
+/// response as given and [`Self::criterion`] carries the criterion back, so every
+/// reported quantity is in the caller's units.
 ///
 /// Every route whose criterion is compared with another's must read the
 /// response in these units (#2671).
@@ -70,6 +71,13 @@ impl ResponseUnits {
 
     pub(crate) fn condition(&self, y: ArrayView1<'_, f64>) -> Array1<f64> {
         y.mapv(|value| (value - self.center) / self.scale)
+    }
+
+    /// The profiled criterion of the response as given, from its value `V` on
+    /// [`Self::condition`]'s. `V` reads the response only through `½ν·ln D_p` with
+    /// `ν = n − M_p`, and `D_p` carries `scale²`.
+    pub(super) fn criterion(&self, conditioned: f64, residual_dof: f64) -> f64 {
+        conditioned + residual_dof * self.scale.ln()
     }
 
     /// The sufficient statistics of the response as given, from those of
@@ -156,6 +164,65 @@ mod tests {
             for (&a, &b) in mapped.xtwy_orig.iter().zip(&direct.xtwy_orig) {
                 close(a, b, magnitude);
             }
+        }
+    }
+
+    /// The published criterion is a density of the response as given, so `y ↦ a·y`
+    /// moves it by `(n − M_p)·ln a`, on either side of the spread at which the
+    /// search starts to rescale.
+    #[test]
+    fn the_published_criterion_is_in_the_units_of_the_response() {
+        let n = 60;
+        let x = Array2::from_shape_fn((n, 5), |(i, j)| {
+            let t = (i as f64 + 0.5) / n as f64;
+            (j as f64 * std::f64::consts::PI * t).cos()
+        });
+        let y = Array1::from_shape_fn(n, |i| {
+            let t = (i as f64 + 0.5) / n as f64;
+            (5.0 * t).sin() + 0.4 * ((i * i) as f64 * 0.7).cos()
+        });
+        let options = ExternalOptimOptions {
+            family: LikelihoodSpec::gaussian_identity(),
+            latent_cloglog: None,
+            mixture_link: None,
+            optimize_mixture: false,
+            sas_link: None,
+            optimize_sas: false,
+            compute_inference: false,
+            skip_rho_posterior_inference: true,
+            max_iter: 100,
+            tol: 1e-10,
+            nullspace_dims: vec![0],
+            linear_constraints: None,
+            firth_bias_reduction: None,
+            rho_prior: Default::default(),
+            persistent_warm_start_store: None,
+        };
+        let criterion = |scale: f64| {
+            optimize_external_designwith_heuristic_log_lambdas(
+                (&y * scale).view(),
+                Array1::ones(n).view(),
+                x.clone(),
+                Array1::zeros(n).view(),
+                vec![BlockwisePenalty::new(
+                    1..5,
+                    Array2::from_diag(&Array1::from_shape_fn(4, |j| ((j + 1) as f64).powi(4))),
+                )],
+                None,
+                &options,
+            )
+            .expect("a certified fit")
+            .reml_score
+            .expect("a fit with residual variance has a criterion")
+        };
+        let at_one = criterion(1.0);
+        for scale in [1e-4, 3.0, 1e3] {
+            let expected = at_one + (n - 1) as f64 * f64::ln(scale);
+            let got = criterion(scale);
+            assert!(
+                (got - expected).abs() <= 1e-7 * expected.abs().max(1.0),
+                "scale {scale}: {got} vs {expected}"
+            );
         }
     }
 }

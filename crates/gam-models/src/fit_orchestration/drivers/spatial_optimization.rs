@@ -389,11 +389,7 @@ fn try_exact_joint_spatial_length_scale_optimization(
         });
     }
 
-    // Stamp reml_score with joint_final_value so downstream consumers see a
-    // score consistent with the gate decision; the refit serves as a
-    // β/inference harvester at the certified (ρ*, ψ*).
-    let mut fit = optimized.fit;
-    fit.set_criterion(Some(joint_final_value));
+    let fit = optimized.fit;
     // The spec the fit ships is frozen from the design it was fitted on. Moving a
     // length scale marks each moved term's parametric residualization chart stale
     // (`set_spatial_length_scale`), and a stale chart re-derives its row-space

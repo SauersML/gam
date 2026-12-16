@@ -57,36 +57,22 @@ where
     X: Into<DesignMatrix>,
 {
     let specs = s_list.into_iter().map(PenaltySpec::from_blockwise).collect();
-    optimize_external_designwith_heuristic_log_lambdas_andwarm_start(
-        y,
-        w,
-        x,
-        offset,
-        specs,
-        heuristic_log_lambdas,
-        None,
-        opts,
-    )
+    optimize_external_design_with_specs(y, w, x.into(), offset, specs, heuristic_log_lambdas, opts)
 }
 
-pub(crate) fn optimize_external_designwith_heuristic_log_lambdas_andwarm_start<X>(
+pub(crate) fn optimize_external_design_with_specs(
     y: ArrayView1<'_, f64>,
     w: ArrayView1<'_, f64>,
-    x: X,
+    x: DesignMatrix,
     offset: ArrayView1<'_, f64>,
     s_list: Vec<PenaltySpec>,
     heuristic_log_lambdas: Option<&[f64]>,
-    warm_start_beta: Option<ArrayView1<'_, f64>>,
     opts: &ExternalOptimOptions,
-) -> Result<ExternalOptimResult, EstimationError>
-where
-    X: Into<DesignMatrix>,
-{
+) -> Result<ExternalOptimResult, EstimationError> {
     const ROUTE: &str = "external-design fit";
     if opts.family.is_binomial_mixture() && opts.mixture_link.is_none() {
         crate::bail_invalid_estim!("BinomialMixture requires mixture_link specification");
     }
-    let x = x.into();
     if let Some(message) = row_mismatch_message(y.len(), w.len(), x.nrows(), offset.len()) {
         crate::bail_invalid_estim!("{}", message);
     }
@@ -185,7 +171,8 @@ where
     if let Some(store) = opts.persistent_warm_start_store.clone() {
         state.attach_persistent_warm_start_store(store);
     }
-    state.setwarm_start_original_beta(warm_start_beta);
+    // The anchor's mode is not where the search starts.
+    state.setwarm_start_original_beta(None);
     let search = SearchProblem {
         cfg: Arc::clone(&cfg),
         weights: w,
@@ -502,7 +489,12 @@ where
         inference,
         covariance_conditional: covariance.conditional,
         covariance_corrected: covariance.corrected,
-        reml_score: (!dispersion.is_zero).then_some(outer.final_value),
+        reml_score: (!dispersion.is_zero).then(|| {
+            let unpenalized = p - accepted.reparam_result.e_transformed.nrows();
+            units.map_or(outer.final_value, |units| {
+                units.criterion(outer.final_value, (rows - unpenalized) as f64)
+            })
+        }),
         artifacts: FitArtifacts {
             pirls: Some(accepted),
             criterion_certificate: outer.criterion_certificate,

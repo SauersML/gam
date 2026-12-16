@@ -131,13 +131,12 @@ fn non_gaussian_search_converges_in_newton_iterations() {
             rho_prior: Default::default(),
             persistent_warm_start_store: None,
         };
-        let fit = optimize_external_designwith_heuristic_log_lambdas_andwarm_start(
+        let fit = super::optimizer::optimize_external_design_with_specs(
             y.view(),
             w.view(),
-            x.clone(),
+            x.clone().into(),
             offset.view(),
             penalties.iter().cloned().map(PenaltySpec::Dense).collect(),
-            None,
             None,
             &opts,
         )
@@ -2473,13 +2472,12 @@ fn cache_invariance_arm(
         rho_prior: Default::default(),
         persistent_warm_start_store: persistent_warm_start_store.clone(),
     };
-    optimize_external_designwith_heuristic_log_lambdas_andwarm_start(
+    super::optimizer::optimize_external_design_with_specs(
         y.view(),
         w.view(),
-        x.clone(),
+        x.clone().into(),
         offset.view(),
         s_list,
-        None,
         None,
         &opts,
     )

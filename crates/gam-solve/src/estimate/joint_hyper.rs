@@ -96,32 +96,13 @@ pub(crate) fn validate_joint_hyper_direction_shapes(
     Ok(())
 }
 
-/// The outer-λ-search conditioned response `(y − c)/s` for a caller that drives
-/// [`ExternalJointHyperEvaluator`] directly, or `None` when this fit is off the
-/// identity-link Gaussian conditioning path (borrow `y` verbatim).
+/// The response a Gaussian identity λ search reads ([`super::optimizer::ResponseUnits`]),
+/// for a caller that drives [`ExternalJointHyperEvaluator`] directly, or `None`
+/// where it reads `y` as given.
 ///
-/// # Why this is public (#2671)
-///
-/// `optimize_external_designwith_heuristic_log_lambdas_andwarm_start` — the
-/// scalar-ρ route — conditions its response before building its `RemlState`
-/// (#1000 centering, #1127 scaling) and reports `reml_score` as the outer value
-/// OF THE CONDITIONED PROBLEM. The joint `[ρ, ψ]` spatial route builds its
-/// `RemlState` here, from `y` verbatim, and its criterion is graded against the
-/// scalar route's, so the two criteria agree only when both are formed on the
-/// SAME conditioned response. While PIRLS charged a fixed stabilization ridge
-/// `delta*||beta||^2` against a target of zero (removed in #2901 V22), the two
-/// problems differed by `delta*(2*c*beta0 + c^2)` on the intercept axis and the
-/// criteria disagreed by `(n/2)/D_p * delta*((beta0+c)^2 − beta0^2)` — MEASURED
-/// `3.674e-8` at `c = mean(y) = 0.213` and `5.047e-5` after adding 10 to the
-/// same response, against an agreement tolerance of `2.787e-8`. The joint route
-/// must therefore condition through the SAME gate and the SAME arithmetic, which
-/// is what this function exposes; re-deriving either at the call site is how
-/// the two routes drifted apart in the first place.
-///
-/// The conditioning is exactly invertible and is applied for the hyperparameter
-/// SEARCH only: the accept-fit re-fits the original response at the selected
-/// `(λ̂, ψ̂)`, so every reported coefficient, fitted value and dispersion stays
-/// on the user's scale.
+/// The joint `[ρ, ψ]` route's criterion starts from the scalar route's optimum, so
+/// both have to form it on one response (#2671). It is for the search only: the
+/// accept fit solves for `y` itself at the selected point.
 pub fn gaussian_identity_outer_response_conditioning(
     x: &DesignMatrix,
     s_list: &[BlockwisePenalty],
