@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **A negative curvature is no longer called too small to matter while the slope along it is
+  left out** (gam#3036). The smoothing-parameter search accepts a point with a slightly negative
+  curvature when the decrease it predicts is below what the criterion resolves. Only the
+  curvature's share was counted. The slope left in the gradient now counts too, so such a point is
+  tried first, and the error a fit states for its criterion includes both shares.
+
 - **Predictions of a flexible-link fit use the right standard errors** (gam#2141). A fit with
   `link(type=flexible(...))` holds the index of its link basis fixed, but its standard errors
   let that index move with the mean coefficients, and so did posterior draws. The standard

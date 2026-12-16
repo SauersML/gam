@@ -1216,9 +1216,9 @@ pub enum CurvatureEvidence {
     CriterionContradicted,
     /// A Hessian was measured and reported a negative direction whose claim
     /// the criterion **cannot resolve at any step the adjudication may take**
-    /// (#3036): even the largest step predicts a decrease `½|λ_min|·α_max²`
-    /// under the criterion's resolution, so no trial could confirm or falsify
-    /// it and none was evaluated.
+    /// (#3036): even the largest step predicts a decrease under the criterion's
+    /// resolution, the slope left in the gradient included, so no trial could
+    /// confirm or falsify it and none was evaluated.
     ///
     /// Like [`Self::CriterionContradicted`] this withdraws the matrix's verdict
     /// without inverting it, and it is admissible: a negative direction below

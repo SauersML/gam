@@ -9,11 +9,13 @@
 //! — it "contradicted" the claim when they evaluated and declined when they failed, and the
 //! declined exit refused the point on the matrix's word.
 //!
+//! No point is stationary to the last bit: a slope `s` left along `v` adds `s·α` to the
+//! prediction, and both shares together are what the resolution is compared with.
+//!
 //! The criterion here is `V(θ) = ½|θ|²` and refuses to evaluate every trial off the
 //! checkpoint `θ = 0`, the failure the issue measured at the probes' inner solve.
 
 use super::*;
-use opt::{NegativeCurvatureClaim, negative_curvature_claim};
 use ndarray::{Array1, Array2, array};
 
 /// The issue's instance (gnomon calibrate's Gaussian location-scale unit test at 40b5044e4f):
@@ -23,14 +25,19 @@ const UNRESOLVABLE_CURVATURE: f64 = -1.294787e-6;
 const RESOLUTION: f64 = 1.228631e-5;
 /// A claim the same resolution does resolve: `½·1e-4 = 5e-5 > 1.228631e-5`.
 const RESOLVABLE_CURVATURE: f64 = -1.0e-4;
-/// The adjudication's largest step, one e-fold in log-λ.
-const ALPHA_MAX: f64 = 1.0;
+/// A slope that predicts less than the resolution over the largest step, one e-fold in
+/// log-λ, and still does with the unresolvable curvature's `6.47e-7` added.
+const UNRESOLVABLE_SLOPE: f64 = 1.0e-5;
+/// A slope that is under the resolution alone, and over it with that `6.47e-7`.
+const RESOLVABLE_SLOPE: f64 = 1.2e-5;
 
 /// `V(θ) = ½|θ|²`, refusing every evaluation off the checkpoint and counting every
-/// evaluation it was asked for. Its Hessian claims `claimed` along the first axis.
+/// evaluation it was asked for. Along the first axis its Hessian claims `claimed` and
+/// its gradient has `slope` left at the checkpoint.
 #[derive(Default)]
 struct RefusingCriterion {
     claimed: Option<f64>,
+    slope: f64,
     evaluations: usize,
     refused_trials: usize,
 }
@@ -67,7 +74,7 @@ impl OuterObjective for RefusingCriterion {
     fn eval(&mut self, theta: &Array1<f64>) -> Result<OuterEval, EstimationError> {
         Ok(OuterEval {
             cost: self.value(theta)?,
-            gradient: theta.clone(),
+            gradient: array![theta[0] + self.slope, theta[1]],
             hessian: self.claimed.map_or(HessianValue::Unavailable, |claimed| {
                 HessianValue::Dense(array![[claimed, 0.0], [0.0, 1.0]])
             }),
@@ -103,11 +110,11 @@ impl OuterObjective for RefusingCriterion {
     }
 }
 
-/// Adjudicate a claimed curvature `lambda_min` along the first axis at the stationary
-/// checkpoint `θ = 0`.
+/// Adjudicate a claimed curvature `lambda_min` along the first axis at the checkpoint
+/// `θ = 0`, with the objective's slope along it.
 fn adjudicate(objective: &mut RefusingCriterion, lambda_min: f64) -> SaddleAdjudication {
     let theta = Array1::<f64>::zeros(2);
-    let gradient = Array1::<f64>::zeros(2);
+    let gradient = array![objective.slope, 0.0];
     let claimed: Array2<f64> = array![[lambda_min, 0.0], [0.0, 1.0]];
     let bounds = (array![-30.0, -30.0], array![30.0, 30.0]);
     adjudicate_negative_curvature(
@@ -122,53 +129,6 @@ fn adjudicate(objective: &mut RefusingCriterion, lambda_min: f64) -> SaddleAdjud
         &bounds,
         "#3036 refusing criterion",
     )
-}
-
-/// The claim's resolvability is decided from `λ_min`, `α_max` and the resolution alone.
-#[test]
-fn a_negative_curvature_claim_is_resolvable_iff_its_largest_step_clears_the_resolution_3036() {
-    let Some(NegativeCurvatureClaim::Unresolvable {
-        predicted_at_largest,
-    }) = negative_curvature_claim(UNRESOLVABLE_CURVATURE, ALPHA_MAX, RESOLUTION)
-    else {
-        panic!("the issue's claim predicts 6.47e-7 against a resolution of 1.23e-5");
-    };
-    assert_eq!(
-        predicted_at_largest,
-        0.5 * UNRESOLVABLE_CURVATURE.abs() * ALPHA_MAX * ALPHA_MAX
-    );
-    assert!(predicted_at_largest * 18.0 < RESOLUTION);
-
-    assert_eq!(
-        negative_curvature_claim(RESOLVABLE_CURVATURE, ALPHA_MAX, RESOLUTION),
-        Some(NegativeCurvatureClaim::Resolvable {
-            alpha_min: (2.0 * RESOLUTION / RESOLVABLE_CURVATURE.abs()).sqrt(),
-        }),
-        "a claim predicting 5e-5 at the largest step is falsifiable down to α_min"
-    );
-
-    // A prediction exactly at the resolution is not a decrease the criterion represents.
-    let at_resolution = -2.0 * RESOLUTION / (ALPHA_MAX * ALPHA_MAX);
-    assert!(matches!(
-        negative_curvature_claim(at_resolution, ALPHA_MAX, RESOLUTION),
-        Some(NegativeCurvatureClaim::Unresolvable { .. })
-    ));
-
-    // Inputs that carry no claim to judge.
-    for (lambda_min, alpha_max, resolution) in [
-        (0.0, ALPHA_MAX, RESOLUTION),
-        (1.0e-3, ALPHA_MAX, RESOLUTION),
-        (f64::NAN, ALPHA_MAX, RESOLUTION),
-        (RESOLVABLE_CURVATURE, 0.0, RESOLUTION),
-        (RESOLVABLE_CURVATURE, ALPHA_MAX, 0.0),
-        (RESOLVABLE_CURVATURE, ALPHA_MAX, f64::INFINITY),
-    ] {
-        assert_eq!(
-            negative_curvature_claim(lambda_min, alpha_max, resolution),
-            None,
-            "({lambda_min}, {alpha_max}, {resolution}) carries no claim"
-        );
-    }
 }
 
 /// The issue's instance: the claim is unresolvable, so the adjudication says so before any
@@ -223,6 +183,57 @@ fn an_unresolvable_claim_costs_the_certificate_no_evaluation_3036() {
     let (measured, without_claim) = evaluations(-UNRESOLVABLE_CURVATURE);
     assert_eq!(measured, CurvatureEvidence::Measured { psd: true });
     assert_eq!(with_claim, without_claim);
+}
+
+/// What is left of the gradient counts towards the claim's prediction. Neither the slope nor
+/// the curvature alone predicts a decrease the criterion resolves; together they can, and
+/// then the claim has to be tried.
+#[test]
+fn the_slope_along_a_claim_counts_towards_its_prediction_3036() {
+    let verdict_at = |slope: f64| {
+        let mut objective = RefusingCriterion { slope, ..RefusingCriterion::default() };
+        let verdict = adjudicate(&mut objective, UNRESOLVABLE_CURVATURE);
+        (verdict, objective.refused_trials)
+    };
+    let by_curvature = 0.5 * UNRESOLVABLE_CURVATURE.abs();
+    // Either sign of the slope falls to one side.
+    for slope in [UNRESOLVABLE_SLOPE, -UNRESOLVABLE_SLOPE] {
+        let (verdict, trials) = verdict_at(slope);
+        let SaddleAdjudication::Unresolvable { predicted_at_largest, .. } = verdict else {
+            panic!("1.06e-5 is under the resolution of 1.23e-5: {verdict:?}");
+        };
+        assert_eq!(trials, 0);
+        assert!(
+            (predicted_at_largest - (slope.abs() + by_curvature)).abs() <= 2.0 * f64::EPSILON,
+            "the prediction {predicted_at_largest:e} must hold both shares"
+        );
+    }
+    assert!(RESOLVABLE_SLOPE < RESOLUTION && by_curvature < RESOLUTION);
+    let (verdict, trials) = verdict_at(RESOLVABLE_SLOPE);
+    assert!(trials > 0, "a prediction of 1.26e-5 must be tried: {verdict:?}");
+    assert!(matches!(verdict, SaddleAdjudication::Declined(_)), "{verdict:?}");
+}
+
+/// The error a certificate states after it withdrew a claim covers the whole decrease the
+/// model predicts along it, not only the curvature's share.
+#[test]
+fn the_stated_error_of_a_withdrawn_claim_covers_its_slope_3036() {
+    let slope = 0.1 * UNRESOLVABLE_SLOPE;
+    let mut objective = RefusingCriterion {
+        claimed: Some(UNRESOLVABLE_CURVATURE),
+        slope,
+        ..RefusingCriterion::default()
+    };
+    let audited = audit_stationary_point(&mut objective, Array1::zeros(2), 1000, 10, "#3036")
+        .expect("the slope is under the gradient's tolerance and the claim cannot refuse");
+    let certificate = audited.criterion_certificate.expect("a certified point has one");
+    assert_eq!(certificate.curvature, CurvatureEvidence::CriterionUnresolvable);
+    let stated = certificate.criterion_error.expect("the withdrawal bounds it").decrease_left;
+    let predicted = slope + 0.5 * UNRESOLVABLE_CURVATURE.abs();
+    assert!(
+        stated + 2.0 * f64::EPSILON >= predicted,
+        "the certificate states {stated:e} where the model predicts {predicted:e}"
+    );
 }
 
 /// The rule decides only resolvability. A resolvable claim whose trials cannot be evaluated
