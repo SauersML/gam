@@ -11,8 +11,9 @@
 //! live primary dimensions. The assembled family derivatives are checked against
 //! a five-point β-difference of the production `D²H[u, v]`.
 
+use super::tests_jeffreys_rotated_2992::{states_at, stress_survival_family};
 use super::*;
-use ndarray::{Array1, Array2, array, s};
+use ndarray::{Array1, Array2, array};
 
 const DIFFERENCE_STEP: f64 = 1.0e-3;
 const RELATIVE_TOLERANCE: f64 = 1.0e-6;
@@ -259,97 +260,25 @@ fn latent_binary_row_fifth_is_the_directional_derivative_of_the_fourth_2677() {
     }
 }
 
-/// The 24-row learned-scale stress family of the #2714 completion gate: exact-event
-/// and right-censored rows, a loaded/unloaded split, four time columns and three
-/// mean columns.
-fn stress_survival_family(n: usize) -> LatentSurvivalFamily {
-    LatentSurvivalFamily {
-        event_target: Array1::from_iter((0..n).map(|i| if i % 3 == 0 { 1u8 } else { 0u8 })),
-        weights: Array1::from_iter((0..n).map(|i| 0.55 + 0.03 * ((i % 7) as f64))),
-        latent_sd_fixed: None,
-        hazard_loading: HazardLoading::LoadedVsUnloaded,
-        unloaded_mass_entry: Array1::from_iter((0..n).map(|i| 0.015 + 0.0015 * ((i % 11) as f64))),
-        unloaded_mass_exit: Array1::from_iter((0..n).map(|i| 0.06 + 0.002 * ((i % 13) as f64))),
-        unloaded_hazard_exit: Array1::from_iter((0..n).map(|i| {
-            if i % 4 == 0 {
-                0.018 + 0.001 * ((i % 5) as f64)
-            } else {
-                0.0
-            }
-        })),
-        x_time_entry: Array2::from_shape_fn((n, 4), |(i, j)| {
-            0.2 + 0.03 * ((i + 2 * j) % 9) as f64 - if j == 1 { 0.12 } else { 0.0 }
-        }),
-        x_time_exit: Array2::from_shape_fn((n, 4), |(i, j)| {
-            0.35 + 0.025 * ((2 * i + j) % 10) as f64 - if j == 2 { 0.08 } else { 0.0 }
-        }),
-        x_time_derivative_exit: Array2::from_shape_fn((n, 4), |(i, j)| {
-            0.45 + 0.015 * ((i + 3 * j) % 8) as f64
-        }),
-        x_time_right: Array2::from_shape_fn((n, 4), |(i, j)| {
-            0.35 + 0.025 * ((2 * i + j) % 10) as f64 - if j == 2 { 0.08 } else { 0.0 }
-        }),
-        time_offset_right: Array1::zeros(n),
-        unloaded_mass_right: Array1::zeros(n),
-        x_mean: DesignMatrix::Dense(DenseDesignMatrix::from(Array2::from_shape_fn((n, 3), |(i, j)| {
-            0.1 + 0.04 * ((3 * i + j) % 7) as f64 - if j == 0 { 0.18 } else { 0.0 }
-        }))),
-        time_linear_constraints: None,
-        quadctx: Arc::new(QuadratureContext::new()),
-        baseline_theta_rows: None,
-        jeffreys_armed: true,
-    }
-}
-
-fn survival_states(family: &LatentSurvivalFamily, joint_beta: &Array1<f64>) -> Vec<ParameterBlockState> {
-    let slices = family.joint_slices();
-    let n = family.event_target.len();
-    let beta_time = joint_beta.slice(s![slices.time.clone()]).to_owned();
-    let beta_mean = joint_beta.slice(s![slices.mean.clone()]).to_owned();
-    let mut eta_time = Array1::<f64>::zeros(3 * n);
-    eta_time.slice_mut(s![0..n]).assign(&family.x_time_entry.dot(&beta_time));
-    eta_time.slice_mut(s![n..2 * n]).assign(&family.x_time_exit.dot(&beta_time));
-    eta_time
-        .slice_mut(s![2 * n..3 * n])
-        .assign(&family.x_time_derivative_exit.dot(&beta_time));
-    let mut states = vec![
-        ParameterBlockState {
-            beta: beta_time,
-            eta: eta_time,
-        },
-        ParameterBlockState {
-            beta: beta_mean.clone(),
-            eta: family.x_mean.dot(&beta_mean),
-        },
-    ];
-    if let Some(log_sigma) = slices.log_sigma {
-        let beta_log_sigma = array![joint_beta[log_sigma.start]];
-        states.push(ParameterBlockState {
-            beta: beta_log_sigma.clone(),
-            eta: beta_log_sigma,
-        });
-    }
-    states
-}
-
-#[test]
-fn latent_survival_third_information_derivative_matches_difference_of_second_2677() {
-    let family = stress_survival_family(24);
+/// The assembled derivative along every axis is the difference of the production `D²H[u, v]`.
+fn assert_third_information_derivative<F: LatentWindowFamily + CustomFamily>(
+    label: &str,
+    family: &F,
+    beta: &Array1<f64>,
+    direction_u: &Array1<f64>,
+    direction_v: &Array1<f64>,
+) {
     assert!(
         family.jeffreys_third_information_derivative().is_some(),
-        "#2677: the armed latent survival family must declare its third information derivative"
+        "{label}: an armed family must declare its third information derivative"
     );
-    let beta = array![0.18, 0.11, 0.07, 0.13, -0.09, 0.05, 0.12, 0.42_f64.ln()];
-    let direction_u = array![0.21, -0.13, 0.08, 0.05, -0.17, 0.09, 0.04, -0.06];
-    let direction_v = array![-0.07, 0.12, 0.15, -0.09, 0.06, -0.11, 0.08, 0.05];
-    let states = survival_states(&family, &beta);
     let exact = family
         .exact_newton_joint_hessian_third_directional_derivative_all_axes_dense(
-            &states,
-            &direction_u,
-            &direction_v,
+            &states_at(family, beta),
+            direction_u,
+            direction_v,
         )
-        .expect("latent survival third directional derivative");
+        .expect("third directional derivative");
     assert_eq!(exact.len(), beta.len());
     for (axis, exact_axis) in exact.iter().enumerate() {
         let difference = five_point_difference(
@@ -358,20 +287,27 @@ fn latent_survival_third_information_derivative_matches_difference_of_second_267
                 moved[axis] += t;
                 family
                     .exact_newton_joint_hessian_second_directional_derivative_dense(
-                        &survival_states(&family, &moved),
-                        &direction_u,
-                        &direction_v,
+                        &states_at(family, &moved),
+                        direction_u,
+                        direction_v,
                     )
-                    .expect("latent survival second directional derivative at a moved beta")
+                    .expect("second directional derivative at a moved beta")
             },
             DIFFERENCE_STEP,
         );
-        assert_matches_difference(
-            &format!("#2677 latent survival D3H[u, v, e_{axis}]"),
-            exact_axis,
-            &difference,
-        );
+        assert_matches_difference(&format!("{label} D3H[u, v, e_{axis}]"), exact_axis, &difference);
     }
+}
+
+#[test]
+fn latent_survival_third_information_derivative_matches_difference_of_second_2677() {
+    assert_third_information_derivative(
+        "#2677 latent survival",
+        &stress_survival_family(24, true),
+        &array![0.18, 0.11, 0.07, 0.13, -0.09, 0.05, 0.12, 0.42_f64.ln()],
+        &array![0.21, -0.13, 0.08, 0.05, -0.17, 0.09, 0.04, -0.06],
+        &array![-0.07, 0.12, 0.15, -0.09, 0.06, -0.11, 0.08, 0.05],
+    );
 }
 
 fn binary_family() -> LatentBinaryFamily {
@@ -392,66 +328,15 @@ fn binary_family() -> LatentBinaryFamily {
     }
 }
 
-fn binary_states(family: &LatentBinaryFamily, joint_beta: &Array1<f64>) -> Vec<ParameterBlockState> {
-    let slices = family.joint_slices();
-    let n = family.event_target.len();
-    let beta_time = joint_beta.slice(s![slices.time.clone()]).to_owned();
-    let beta_mean = joint_beta.slice(s![slices.mean.clone()]).to_owned();
-    let mut eta_time = Array1::<f64>::zeros(3 * n);
-    eta_time.slice_mut(s![0..n]).assign(&family.x_time_entry.dot(&beta_time));
-    eta_time.slice_mut(s![n..2 * n]).assign(&family.x_time_exit.dot(&beta_time));
-    vec![
-        ParameterBlockState {
-            beta: beta_time,
-            eta: eta_time,
-        },
-        ParameterBlockState {
-            beta: beta_mean.clone(),
-            eta: family.x_mean.dot(&beta_mean),
-        },
-    ]
-}
-
 #[test]
 fn latent_binary_third_information_derivative_matches_difference_of_second_2677() {
-    let family = binary_family();
-    assert!(
-        family.jeffreys_third_information_derivative().is_some(),
-        "#2677: the armed latent binary family must declare its third information derivative"
-    );
     // Every row's exit mass must exceed its entry mass: q_exit − q_entry is
     // (0.255, 0.375, 0.35) at this time block.
-    let beta = array![0.6, 0.25, -0.2, 0.15];
-    let direction_u = array![0.21, -0.13, 0.08, 0.05];
-    let direction_v = array![-0.07, 0.12, 0.15, -0.09];
-    let states = binary_states(&family, &beta);
-    let exact = family
-        .exact_newton_joint_hessian_third_directional_derivative_all_axes_dense(
-            &states,
-            &direction_u,
-            &direction_v,
-        )
-        .expect("latent binary third directional derivative");
-    assert_eq!(exact.len(), beta.len());
-    for (axis, exact_axis) in exact.iter().enumerate() {
-        let difference = five_point_difference(
-            |t| {
-                let mut moved = beta.clone();
-                moved[axis] += t;
-                family
-                    .exact_newton_joint_hessian_second_directional_derivative_dense(
-                        &binary_states(&family, &moved),
-                        &direction_u,
-                        &direction_v,
-                    )
-                    .expect("latent binary second directional derivative at a moved beta")
-            },
-            DIFFERENCE_STEP,
-        );
-        assert_matches_difference(
-            &format!("#2677 latent binary D3H[u, v, e_{axis}]"),
-            exact_axis,
-            &difference,
-        );
-    }
+    assert_third_information_derivative(
+        "#2677 latent binary",
+        &binary_family(),
+        &array![0.6, 0.25, -0.2, 0.15],
+        &array![0.21, -0.13, 0.08, 0.05],
+        &array![-0.07, 0.12, 0.15, -0.09],
+    );
 }
