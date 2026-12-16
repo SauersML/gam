@@ -25,6 +25,14 @@
 //! Every number of degrees of freedom that the term can have is equally likely. The density of `d`
 //! is then the slope of those degrees of freedom, `Σ 2d·(WᵀGW)_ii/(a_i d² + θ_i)²`, and it has no
 //! scale to choose.
+//!
+//! # Several strengths
+//! Each is averaged with the others at their optimum. What an average adds to the variance of a
+//! direction is added for every strength. Where an average leaves less variance than the optimum,
+//! the direction has the variance that a larger strength gives it, and it is these strengths that
+//! add up. Their sum keeps the covariance positive definite, where a sum of the lost variances
+//! would pass zero once four penalties restrain the same two directions. One strength alone has
+//! exactly its average.
 
 use crate::estimate::reml::reml_outer_engine::positive_eigenvalue_threshold;
 use crate::estimate::smooth_floor_dp;
@@ -69,14 +77,27 @@ pub struct QuadraticFit<'a> {
 }
 
 /// What the average over one strength makes of the law `N(β̂, φ̂H⁻¹)`: its mean is `β̂ + shift` and its
-/// covariance `noise·H⁻¹ + directions·spread·directionsᵀ`.
+/// covariance `noise·H⁻¹ + W·(diag(within − noise·fitted) + between)·Wᵀ`.
 struct StrengthAverage {
     shift: Array1<f64>,
     noise: f64,
+    /// `W`, with `WᵀHW = diag(1/fitted)`.
     directions: Array2<f64>,
-    spread: Array2<f64>,
-    /// `∂β̂/∂ln λ` at the optimum.
-    slope: Array1<f64>,
+    /// `HW` on the columns of the penalty. It is zero on all others.
+    images: Array2<f64>,
+    /// `e` at the optimum.
+    fitted: Array1<f64>,
+    /// The average of `φe`.
+    within: Array1<f64>,
+    /// The covariance of the averaged fits' own coefficients.
+    between: Array2<f64>,
+}
+
+impl StrengthAverage {
+    /// `within − noise·fitted`, of either sign.
+    fn change(&self) -> Array1<f64> {
+        &self.within - &(&self.fitted * self.noise)
+    }
 }
 
 /// `θ` and `a` of the directions of one penalty. A direction that nothing else sees has `a = 0`.
@@ -97,12 +118,11 @@ fn column_squares(matrix: &Array2<f64>) -> Array1<f64> {
 }
 
 impl QuadraticFit<'_> {
-    /// What the uncertainty of the strengths adds to the covariance `φ̂H⁻¹`. `inverse` is `H⁻¹`, and
-    /// `V_ρ = rho_covariance` is the covariance of `ln λ`, zero for a strength at its limit.
+    /// What the uncertainty of the strengths adds to the covariance `φ̂H⁻¹`, with `φ̂ > 0`. `inverse` is
+    /// `H⁻¹`, and `V_ρ = rho_covariance` is the covariance of `ln λ`, zero for a strength at its
+    /// limit.
     ///
-    /// The first-order correction `J·V_ρ·Jᵀ` holds how the strengths move together. Each strength's
-    /// own part of it ([`own_variances`]) is exchanged for the average over that strength, where it
-    /// has one. A strength at its limit has no first-order part, and only its average is left. The
+    /// A strength without an average keeps its part of the first-order correction `J·V_ρ·Jᵀ`. The
     /// coefficients are reported at their mode, so the average's distance from it belongs to their
     /// variance.
     pub fn smoothing_correction(
@@ -110,27 +130,57 @@ impl QuadraticFit<'_> {
         inverse: &Array2<f64>,
         rho_covariance: &Array2<f64>,
     ) -> Result<Array2<f64>, String> {
-        let mut correction = Array2::<f64>::zeros(inverse.dim());
-        let mut shift = Array1::<f64>::zeros(inverse.nrows());
-        let mut slopes = Array2::<f64>::zeros((inverse.nrows(), self.strengths.len()));
+        let p = inverse.nrows();
+        let at_fit = self.noise.at_the_fit();
         let mode = inverse.dot(self.response);
-        let own = own_variances(rho_covariance)?;
-        let mut together = rho_covariance.clone();
+        let mut noise = at_fit;
+        let mut correction = Array2::<f64>::zeros((p, p));
+        let mut shift = Array1::<f64>::zeros(p);
+        let mut slopes = Array2::<f64>::zeros((p, self.strengths.len()));
+        // The narrowed directions `V`, scaled so that the Hessian grows by `HV·VᵀH`, and `HV`.
+        let mut narrowed = Array2::<f64>::zeros((p, 0));
+        let mut images = Array2::<f64>::zeros((p, 0));
         for (index, penalty) in self.penalties.iter().enumerate() {
-            let Some(average) = self.averaged_over(index)? else {
-                let columns = penalty.col_range.clone();
+            let columns = penalty.col_range.clone();
+            let Some(mut average) = self.averaged_over(index)? else {
                 let force = penalty.local.dot(&mode.slice(s![columns.clone()]));
                 let slope = inverse.slice(s![.., columns]).dot(&force) * -self.strengths[index];
                 slopes.column_mut(index).assign(&slope);
                 continue;
             };
-            slopes.column_mut(index).assign(&average.slope);
-            together[[index, index]] -= own[index];
-            correction.scaled_add(average.noise - self.noise.at_the_fit(), inverse);
-            correction += &average.directions.dot(&average.spread).dot(&average.directions.t());
+            for (direction, change) in average.change().into_iter().enumerate() {
+                if change >= 0.0 {
+                    average.between[[direction, direction]] += change;
+                    continue;
+                }
+                // The part of the variance that is lost, over the part that is left.
+                let loss = -change / average.within[direction];
+                let scale = (loss * average.fitted[direction]).sqrt();
+                let column = &average.directions.column(direction) * scale;
+                let mut image = Array1::<f64>::zeros(p);
+                image
+                    .slice_mut(s![columns.clone()])
+                    .scaled_add(scale, &average.images.column(direction));
+                narrowed.push_column(column.view()).map_err(|error| error.to_string())?;
+                images.push_column(image.view()).map_err(|error| error.to_string())?;
+            }
+            noise *= average.noise / at_fit;
+            correction += &average.directions.dot(&average.between).dot(&average.directions.t());
             shift += &average.shift;
         }
-        correction += &slopes.dot(&together).dot(&slopes.t());
+        correction += &slopes.dot(rho_covariance).dot(&slopes.t());
+        correction.scaled_add(noise - at_fit, inverse);
+        if narrowed.ncols() > 0 {
+            let mut grown = narrowed.t().dot(&images);
+            gam_linalg::matrix::symmetrize_in_place(&mut grown);
+            grown.diag_mut().mapv_inplace(|entry| entry + 1.0);
+            let mut lost = narrowed.t().to_owned();
+            grown
+                .cholesky(Side::Lower)
+                .map_err(|error| format!("the narrowed directions have no factor: {error}"))?
+                .solve_mat_in_place(&mut lost);
+            correction.scaled_add(-noise, &narrowed.dot(&lost));
+        }
         for (mut row, &entry) in correction.rows_mut().into_iter().zip(&shift) {
             row.scaled_add(entry, &shift);
         }
@@ -173,6 +223,7 @@ impl QuadraticFit<'_> {
             return Ok(None);
         }
         let directions = solved.dot(&rotation);
+        let forces = penalty.root.t().dot(&rotation);
         let pull = directions.t().dot(self.response);
 
         // `WᵀGW`, zero where it is only its own rounding.
@@ -242,20 +293,18 @@ impl QuadraticFit<'_> {
             .map_err(|error| error.to_string())?;
 
         let noise: f64 = average.nodes.iter().map(|node| node.weight * node.point.carried).sum();
-        let mut within = &fitted * -noise;
+        let mut within = Array1::<f64>::zeros(fitted.len());
         for node in &average.nodes {
             within.scaled_add(node.weight, &node.point.variance);
-        }
-        let mut spread = average.covariance_of_means();
-        for (entry, within) in spread.diag_mut().into_iter().zip(&within) {
-            *entry += within;
         }
         Ok(Some(StrengthAverage {
             shift: directions.dot(&(&average.mean - &(&fitted * &pull))),
             noise,
-            slope: -directions.dot(&(&pull * fit_squared / (&fit_denominators * &fit_denominators))),
             directions,
-            spread,
+            images: forces / (&own.held * &fitted),
+            fitted,
+            within,
+            between: average.covariance_of_means(),
         }))
     }
 
@@ -313,35 +362,6 @@ impl QuadraticFit<'_> {
         });
         Ok(Directions { held, free })
     }
-}
-
-/// The variance of each parameter under `V_ρ` with the others held, `1/(e_kᵀV_ρ⁺e_k)`.
-///
-/// Zero for a parameter that `V_ρ` doesn't hold wholly, one at its limit above all: `V_ρ` has no
-/// variance in the direction that is missing, and taking out any of `e_k e_kᵀ` would make it
-/// negative there.
-fn own_variances(rho_covariance: &Array2<f64>) -> Result<Array1<f64>, String> {
-    let (variances, directions) = rho_covariance
-        .eigh(Side::Lower)
-        .map_err(|error| format!("the parameters' covariance has no spectrum: {error}"))?;
-    let resolution = positive_eigenvalue_threshold(
-        variances.as_slice().ok_or("strided variances")?,
-    );
-    Ok(directions
-        .rows()
-        .into_iter()
-        .map(|shares| {
-            let (held, precision) = shares
-                .iter()
-                .zip(&variances)
-                .filter(|&(_, &variance)| variance > resolution)
-                .fold((0.0, 0.0), |(held, precision), (share, variance)| {
-                    (held + share * share, precision + share * share / variance)
-                });
-            let own = f64::recip(precision);
-            if (1.0 - held) * own <= resolution { own } else { 0.0 }
-        })
-        .collect())
 }
 
 #[cfg(test)]

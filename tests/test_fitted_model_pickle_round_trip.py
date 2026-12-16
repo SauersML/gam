@@ -27,7 +27,7 @@ import pytest
 from sklearn.base import clone
 
 import gamfit
-from gamfit._model import Model, MultinomialModel
+from gamfit import Model, MultinomialModel
 from gamfit.sklearn import GAMClassifier, GAMRegressor
 
 _N = 300
@@ -188,8 +188,8 @@ def test_multinomial_model_pickles_and_deepcopies() -> None:
             _assert_identical(getattr(restored, name), getattr(model, name), name)
         _assert_identical(restored.predict(df), model.predict(df), "predict")
         _assert_identical(
-            restored.predict(df, interval="confidence"),
-            model.predict(df, interval="confidence"),
+            restored.predict(df, interval=0.95),
+            model.predict(df, interval=0.95),
             "predict(interval)",
         )
 

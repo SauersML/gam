@@ -56,7 +56,7 @@ use gam_linalg::matrix::{DesignMatrix, SymmetricMatrix};
 use gam_linalg::utils::predict_gam_dimension_mismatch_message;
 use gam_math::probability::{is_binomial_trial_count, normal_cdf};
 use gam_models::family_runtime::{
-    FamilyStrategy, ResolvedFamilyStrategy, strategy_for_family, strategy_for_spec,
+    ResolvedFamilyStrategy, strategy_for_family, strategy_for_spec,
     strategy_from_fit,
 };
 use gam_models::inference::model::{
@@ -1300,7 +1300,7 @@ fn eta_standard_errors_from_backend(
 /// the cached `d1` array instead of re-evaluating the (often nonlinear)
 /// inverse-link jet a second time.
 fn inverse_link_mean_and_d1(
-    strategy: &(dyn FamilyStrategy + Sync),
+    strategy: &ResolvedFamilyStrategy,
     eta: ndarray::ArrayView1<'_, f64>,
 ) -> Result<(Array1<f64>, Array1<f64>), EstimationError> {
     use rayon::iter::{IntoParallelIterator, ParallelIterator};
@@ -1623,7 +1623,7 @@ fn predict_gam_posterior_mean_from_backend(
     beta: ArrayView1<'_, f64>,
     offset: ArrayView1<'_, f64>,
     backend: &PredictionCovarianceBackend<'_>,
-    strategy: &(dyn FamilyStrategy + Sync),
+    strategy: &ResolvedFamilyStrategy,
     label: &str,
 ) -> Result<PredictPosteriorMeanResult, EstimationError> {
     if x.ncols() != beta.len() {

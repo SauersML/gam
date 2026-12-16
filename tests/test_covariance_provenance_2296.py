@@ -68,12 +68,10 @@ def test_default_uncertainty_uses_and_reports_smoothing_corrected_covariance(tmp
         "covariance despite reporting smoothing-corrected provenance"
     )
 
-    # The published corrected covariance is the first-order estimand
-    # V_beta + J V_rho J^T (`UnifiedFitResult::beta_covariance_corrected`); the
-    # added term is positive semidefinite, so every corrected SE is at least the
-    # conditional one. Pin the method the fit publishes, so a change of method
-    # reopens that question instead of passing silently (#2627).
-    assert np.all(default_se >= conditional_se - 1e-10 * np.maximum(1.0, conditional_se))
+    # Pin the method the fit publishes, so a change of method does not pass
+    # silently (#2627). An average over the smoothing parameters promises no
+    # order: where the best one smooths less than most of the others, the
+    # corrected standard error lies below the conditional one.
     path = tmp_path / "model.gam"
     model.save(path)
     saved = json.loads(path.read_text())
@@ -100,9 +98,9 @@ def test_default_uncertainty_publishes_conditional_when_no_correction_exists() -
 
     default = model.predict(grid, interval=0.9, return_type="dict")
     assert default.covariance_source == "conditional"
-    assert summary["coefficient_se_source"] == default.covariance_source, (
+    assert summary.coefficient_se_source == default.covariance_source, (
         "the default band and summary() must price uncertainty off the same "
-        f"definition: {summary['coefficient_se_source']!r} vs {default.covariance_source!r}"
+        f"definition: {summary.coefficient_se_source!r} vs {default.covariance_source!r}"
     )
     np.testing.assert_array_equal(np.asarray(default.posterior_mean_standard_error, dtype=float), np.zeros(3))
 
@@ -111,10 +109,10 @@ def test_default_uncertainty_publishes_conditional_when_no_correction_exists() -
     # label. The producing seam is
     # `crates/gam-pyffi/src/manifold/geometry_ffi.rs`,
     # `.map_err(|err| format!("prediction failed: {err}"))`, which the predict
-    # boundary raises as `PredictionError`, a `DataError`.
+    # boundary raises as `DataError`.
     with pytest.raises(gamfit.errors.DataError) as raised:
         model.predict(grid, interval=0.9, covariance_mode="smoothing", return_type="dict")
-    assert type(raised.value) is gamfit.errors.PredictionError
+    assert type(raised.value) is gamfit.errors.DataError
     assert str(raised.value) == (
         "prediction failed: Invalid input: fit result does not "
         "contain smoothing-corrected covariance"
@@ -278,7 +276,7 @@ def test_summary_reports_definition_consistent_se_source() -> None:
     y = 0.3 + 0.9 * x + 1.2 * np.sin(2.4 * x) + 0.1 * np.cos(9.0 * x)
     model = gamfit.fit({"x": x, "y": y}, "y ~ s(x, k=10)", family="gaussian")
     summary = model.summary()
-    se_source = summary["coefficient_se_source"]
+    se_source = summary.coefficient_se_source
     assert se_source in ("conditional", "smoothing-corrected")
     # This fixture has p = 10 coefficients, far below any size at which the
     # fit keeps its inference factorized (#3283), so it publishes the dense

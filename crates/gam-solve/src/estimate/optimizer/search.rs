@@ -441,7 +441,7 @@ impl ShapeSearch {
                     .with_student_t(reference * at[0].exp(), at[1].exp());
             }
             Self::NegativeBinomial(start) => {
-                cfg.likelihood = cfg.likelihood.with_negbin_theta(start * at[0].exp());
+                cfg.likelihood = cfg.likelihood.with_estimated_scale(start * at[0].exp());
             }
         }
         Ok(cfg)

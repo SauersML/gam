@@ -26,6 +26,7 @@ point returns a finite, principled value reconstructed from the scan state.
 
 from __future__ import annotations
 
+import dataclasses
 import importlib
 import json
 from typing import Any
@@ -293,7 +294,7 @@ def test_scan_predictions_intervals_and_summary_replay_exactly_after_save_load(t
 
     s0 = model.summary()
     s1 = reloaded.summary()
-    assert s1.to_dict() == s0.to_dict()
+    assert dataclasses.asdict(s1) == dataclasses.asdict(s0)
     l0 = model.smoothing_parameters()
     l1 = reloaded.smoothing_parameters()
     assert l1 == l0

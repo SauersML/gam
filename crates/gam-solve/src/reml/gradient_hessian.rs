@@ -3343,213 +3343,34 @@ impl<'a> RemlState<'a> {
         )
     }
 
-    /// Returns the (c, d, e) per-row mode-curvature carriers required for
-    /// the analytic Tierney–Kadane c/d derivative propagation.
-    ///
-    /// `c` and `d` are the same observed-information arrays returned by
-    /// [`hessian_cd_arrays`] (cᵢ = ∂Wᵢ/∂ηᵢ, dᵢ = ∂²Wᵢ/∂ηᵢ²); `e` is the
-    /// next term in the η-Taylor expansion, eᵢ = ∂³Wᵢ/∂ηᵢ³, so that
-    /// ∂c/∂θ |_β = d ⊙ ∂η/∂θ and ∂d/∂θ |_β = e ⊙ ∂η/∂θ along any chain
-    /// rule that flows through η.  This is precisely what
-    /// `tk_direct_gradient_from_cd_and_design` consumes.
-    ///
-    /// For canonical Logit on a binomial likelihood, W = h'(η)²/V(μ)
-    /// reduces to W = h'(η) (because V(μ) = h'(η) for the canonical
-    /// pairing μ(1−μ)), so ∂³W/∂η³ = h''''(η) and the closed-form 5-jet
-    /// (`mixture_link::logit_inverse_link_jet5`) gives that exactly. We
-    /// clamp to zero in saturated tails where the jet is dominated by
-    /// floating-point noise (matching the existing `c_array`/`d_array`
-    /// saturation handling).
-    ///
-    /// For non-canonical Bernoulli links (Probit, CLogLog, SAS,
-    /// BetaLogistic, Mixture) eᵢ is the third η-derivative of the row's
-    /// observed information from `pirls::bernoulli_observed_information_jet`,
-    /// linear in the derivatives of log μ and log(1−μ), so no division by
-    /// V = μ(1−μ) occurs where μ' and 1−μ underflow together (#3317).
-    ///
-    /// Every other exact-curvature family uses the analytic
-    /// `pirls::e_obs_from_jets` formula. It expresses
-    ///   ∂³W_obs/∂η³ = W_F''' + h₃ T₁ + 3 h₂ T₂ + 3 h₁ T₃ − (y−μ) T₄
-    /// where T = h₁/(φV), T_k = ∂^k T/∂η^k, and W_F = h₁ T. Everything
-    /// is closed-form in h₁..h₅ (inverse-link jet plus
-    /// `inverse_link_pdf{third,fourth}_derivative_for_inverse_link`)
-    /// and the variance jet V, V₁..V₄. The production path is fully
-    /// analytic.
+    /// `(cᵢ, dᵢ, eᵢ)`: the first three η-derivatives of each row's curvature
+    /// weight. `c` and `d` are the arrays the inner solve exported; `e` is the
+    /// last entry of the same row rule, [`pirls::WorkingRowRule::observed_row`].
     pub(crate) fn hessian_cde_arrays(
         &self,
         pirls_result: &PirlsResult,
     ) -> Result<(Array1<f64>, Array1<f64>, Array1<f64>), EstimationError> {
-        let c_array = pirls_result.solve_c_array.to_owned();
-        let d_array = pirls_result.solve_d_array.to_owned();
-        let n = d_array.len();
-        let mut e_array = Array1::<f64>::zeros(n);
-
         let inverse_link = self.runtime_inverse_link();
-
-        // Canonical-Logit fast path: W = h'(η), so ∂³W/∂η³ = h''''(η)
-        // taken from the dedicated 5-jet (no variance-jet machinery).
-        // Mixture links advertise `link_function() == Logit` but are
-        // non-canonical; route them through the general path below.
-        let canonical_logit =
-            matches!(
-                reml_spec(&pirls_result.likelihood).response,
-                ResponseFamily::Binomial
-            ) && matches!(&inverse_link, InverseLink::Standard(StandardLink::Logit));
-
-        if canonical_logit {
-            // Canonical Logit fast path: per-row 5-jet evaluation, no
-            // cross-row dependency. At large-scale n the 5-jet exp/log work
-            // is the dominant cost.
-            use rayon::prelude::*;
-            let final_eta = &pirls_result.final_eta;
-            let weights = &self.weights;
-            let e_s = e_array.as_slice_mut().expect("e_array must be contiguous");
-            e_s.par_iter_mut().enumerate().for_each(|(i, e_o)| {
-                let jet = crate::mixture_link::logit_inverse_link_jet5(final_eta[i]);
-                *e_o = weights[i] * jet.d4;
-            });
-            if let Some((i, &value)) = e_array.iter().enumerate().find(|(_, v)| !v.is_finite()) {
-                return Err(EstimationError::PirlsRowGeometryUnrepresentable {
-                    row: i,
-                    quantity: "observed Hessian d3W/deta3",
-                    eta: final_eta[i],
-                    value,
-                });
-            }
-            return Ok((c_array, d_array, e_array));
-        }
-
-        // General observed-information path for the non-canonical Bernoulli
-        // links (Probit, CLogLog, SAS, BetaLogistic, Mixture), armed by the
-        // Tierney-Kadane correction for Firth-penalized binomial fits
-        // (`reml_jeffreys_supported_link`). The EDM formula is the family's own,
-        // so it also serves the #784 mixed-axis term on every exact-curvature
-        // family, Poisson-log included.
-        let likelihood = &pirls_result.likelihood;
-        let weight_family = pirls::weight_family_for_glm_likelihood(likelihood)?;
-        let phi = reml_fixed_glm_dispersion(likelihood)?;
-        let dmu_deta = &pirls_result.solve_dmu_deta;
-        let d2mu_deta2 = &pirls_result.solve_d2mu_deta2;
-        let d3mu_deta3 = &pirls_result.solve_d3mu_deta3;
-        if dmu_deta.len() != n || d2mu_deta2.len() != n || d3mu_deta3.len() != n {
-            crate::bail_invalid_estim!(
-                "Tierney-Kadane e_obs requires populated solve_*mu_deta arrays (n={}, dmu={}, d2mu={}, d3mu={}); ensure PIRLS rehydration ran",
-                n,
-                dmu_deta.len(),
-                d2mu_deta2.len(),
-                d3mu_deta3.len(),
-            );
-        }
-        let mu = &pirls_result.solvemu;
-        if mu.len() != n {
-            crate::bail_invalid_estim!(
-                "Tierney-Kadane e_obs requires solvemu populated (n={}, len={})",
-                n,
-                mu.len(),
-            );
-        }
-        // Noncanonical observed-information path: each row's
-        // e_i depends only on (eta[i], mu[i], priorweights[i], y[i], dmu/d2/d3
-        // jets at row i, and the inverse-link's higher-order pdf derivatives
-        // evaluated at the exact eta). No carrier crosses rows. Compute into an
-        // indexed certificate vector, then scan in row order for deterministic
-        // failure selection before publishing the array.
-        use rayon::prelude::*;
+        let rule = pirls::WorkingRowRule::new(&pirls_result.likelihood, &inverse_link)?;
+        let (y, weights) = (&self.y, &self.weights);
         let final_eta = &pirls_result.final_eta;
-        let weights = &self.weights;
-        let y_view = &self.y;
-        let inverse_link_ref = &inverse_link;
-        let certified: Vec<Result<f64, EstimationError>> = (0..n)
-            .into_par_iter()
-            .map(|i| -> Result<f64, EstimationError> {
-                let eta_raw = final_eta[i];
-                let e_i = if matches!(weight_family, pirls::WeightFamily::Binomial) {
-                    // #3317 — a Bernoulli row's jet is linear in the two sides'
-                    // log-probability jets, which never divide by μ(1−μ).
-                    pirls::bernoulli_observed_information_jet(
-                        inverse_link_ref,
-                        eta_raw,
-                        y_view[i],
-                        phi,
-                        weights[i],
-                    )?[3]
-                } else {
-                    let h1 = dmu_deta[i];
-                    let h2 = d2mu_deta2[i];
-                    let h3 = d3mu_deta3[i];
-                    let h4 = crate::mixture_link::inverse_link_pdfthird_derivative_for_inverse_link(
-                        inverse_link_ref,
-                        eta_raw,
-                    )?;
-                    let h5 = crate::mixture_link::inverse_link_pdffourth_derivative_for_inverse_link(
-                        inverse_link_ref,
-                        eta_raw,
-                    )?;
-                    if !h1.is_finite()
-                        || !h2.is_finite()
-                        || !h3.is_finite()
-                        || !h4.is_finite()
-                        || !h5.is_finite()
-                    {
-                        return Err(EstimationError::PirlsRowGeometryUnrepresentable {
-                            row: i,
-                            quantity: "observed Hessian inverse-link five-jet",
-                            eta: eta_raw,
-                            value: h5,
-                        });
-                    }
-                    let mu_i = mu[i];
-                    // #2273 — the complement comes from the LINK, not from `1.0 -
-                    // mu`: a saturated cloglog/probit row has `mu == 1.0` exactly,
-                    // and `V = mu*(1-mu)` would be a hard zero the whole
-                    // observed-information jet then divides by.
-                    let one_minus_mu = crate::mixture_link::inverse_link_complement_for_inverse_link(
-                        inverse_link_ref,
-                        eta_raw,
-                        mu_i,
-                    );
-                    let vj = pirls::variance_jet_for_weight_family(weight_family, mu_i, one_minus_mu);
-                    if !(vj.v.is_finite() && vj.v > 0.0) {
-                        return Err(EstimationError::PirlsRowGeometryUnrepresentable {
-                            row: i,
-                            quantity: "observed Hessian variance",
-                            eta: eta_raw,
-                            value: vj.v,
-                        });
-                    }
-                    let pw = weights[i];
-                    let y_i = y_view[i];
-                    let resid_i = pirls::bernoulli_pair_residual(weight_family, y_i, mu_i, one_minus_mu);
-                    pirls::e_obs_from_jets(resid_i, h1, h2, h3, h4, h5, vj, phi, pw)
-                };
-                if e_i.is_finite() {
-                    Ok(e_i)
-                } else {
-                    Err(EstimationError::PirlsRowGeometryUnrepresentable {
-                        row: i,
-                        quantity: "observed Hessian d3W/deta3",
-                        eta: eta_raw,
-                        value: e_i,
-                    })
-                }
-            })
-            .collect();
-        e_array = Array1::from_vec(certified.into_iter().collect::<Result<_, _>>()?);
-
-        Ok((c_array, d_array, e_array))
+        let e_rows = pirls::par_certified_rows(final_eta.len(), |i| {
+            let [_, _, _, e] = rule.observed_row(i, y[i], final_eta[i], weights[i])?;
+            pirls::finite_row_value(i, "observed Hessian d3W/deta3", final_eta[i], e)
+        })?;
+        Ok((
+            pirls_result.solve_c_array.to_owned(),
+            pirls_result.solve_d_array.to_owned(),
+            Array1::from_vec(e_rows),
+        ))
     }
 
     /// `fᵢ = ∂⁴W_obs/∂η⁴` per row, the carrier the analytic Tierney-Kadane
-    /// outer ρ-Hessian adds to c/d/e. Canonical Logit reads it from the
-    /// closed-form 5-jet (`W = h'(η)`, so `f = h⁽⁵⁾`). Every other Bernoulli
-    /// link takes it from `pirls::bernoulli_observed_information_jet`, linear
-    /// in the sixth η-derivatives of log μ and log(1−μ), so no division by
-    /// V = μ(1−μ) occurs where μ' and 1−μ underflow together (#3317, #3203).
+    /// outer ρ-Hessian adds to c/d/e.
     pub(crate) fn hessian_f_array(
         &self,
         pirls_result: &PirlsResult,
     ) -> Result<Array1<f64>, EstimationError> {
-        use rayon::prelude::*;
         if !matches!(
             reml_spec(&pirls_result.likelihood).response,
             ResponseFamily::Binomial
@@ -3559,57 +3380,19 @@ impl<'a> RemlState<'a> {
             );
         }
         let inverse_link = self.runtime_inverse_link();
+        let (y, weights) = (&self.y, &self.weights);
         let final_eta = &pirls_result.final_eta;
-        let weights = &self.weights;
-        let n = final_eta.len();
-        if matches!(&inverse_link, InverseLink::Standard(StandardLink::Logit)) {
-            let mut f_array = Array1::<f64>::zeros(n);
-            let f_s = f_array.as_slice_mut().expect("f_array must be contiguous");
-            f_s.par_iter_mut().enumerate().for_each(|(i, f_o)| {
-                let jet = crate::mixture_link::logit_inverse_link_jet5(final_eta[i]);
-                *f_o = weights[i] * jet.d5;
-            });
-            if let Some((i, &value)) = f_array.iter().enumerate().find(|(_, v)| !v.is_finite()) {
-                return Err(EstimationError::PirlsRowGeometryUnrepresentable {
-                    row: i,
-                    quantity: "observed Hessian d4W/deta4",
-                    eta: final_eta[i],
-                    value,
-                });
-            }
-            return Ok(f_array);
-        }
-        let phi = reml_fixed_glm_dispersion(&pirls_result.likelihood)?;
-        let y_view = &self.y;
-        let inverse_link_ref = &inverse_link;
-        // Per-row certificates, scanned in row order so the reported failing
-        // row is deterministic.
-        let certified: Vec<Result<f64, EstimationError>> = (0..n)
-            .into_par_iter()
-            .map(|i| -> Result<f64, EstimationError> {
-                let eta_raw = final_eta[i];
-                let f_i = pirls::bernoulli_observed_information_jet(
-                    inverse_link_ref,
-                    eta_raw,
-                    y_view[i],
-                    phi,
-                    weights[i],
-                )?[4];
-                if f_i.is_finite() {
-                    Ok(f_i)
-                } else {
-                    Err(EstimationError::PirlsRowGeometryUnrepresentable {
-                        row: i,
-                        quantity: "observed Hessian d4W/deta4",
-                        eta: eta_raw,
-                        value: f_i,
-                    })
-                }
-            })
-            .collect();
-        Ok(Array1::from_vec(
-            certified.into_iter().collect::<Result<_, _>>()?,
-        ))
+        let f_rows = pirls::par_certified_rows(final_eta.len(), |i| {
+            let [_, _, _, _, f] = pirls::bernoulli_observed_information_jet(
+                &inverse_link,
+                final_eta[i],
+                y[i],
+                1.0,
+                weights[i],
+            )?;
+            pirls::finite_row_value(i, "observed Hessian d4W/deta4", final_eta[i], f)
+        })?;
+        Ok(Array1::from_vec(f_rows))
     }
 
     /// The directions of `rho` along which this criterion is EXACTLY constant
@@ -3823,13 +3606,19 @@ impl<'a> RemlState<'a> {
             .get_or_init(|| self.weights.iter().filter(|&&weight| weight > 0.0).count())
     }
 
-    /// The magnitude the profiled Gaussian deviance is accumulated from
-    /// ([`crate::estimate::smooth_floor_dp`]): `(γ_n/u)·Σ wᵢ(zᵢ − z̄_w)²` with `z = y − offset`, so
-    /// that its unit roundoff is the forward error of a sum over the `n` rows.
+    /// The scale of the profiled Gaussian deviance's floor ([`crate::estimate::smooth_floor_dp`]).
     ///
-    /// It reads `z` because the variation an offset explains is not in the deviance. It is fixed
-    /// by the data, so one pass serves the whole fit (#1033). A constant `z` has no magnitude of
-    /// its own and takes 1.
+    /// The floor is 1e-8 of what the penalized terms have to explain: the weighted sum of squares
+    /// of `z = y − offset` that the unpenalized columns leave. A fit whose residual is below that
+    /// is exact for every purpose. Without a floor there, `log D_p` rewards each further digit of
+    /// an exact fit, down to digits that are rounding, where the search finds no optimum. Neither
+    /// an offset nor an unpenalized trend counts, however large it is: the residual beside it is
+    /// signal.
+    ///
+    /// The floor is never below the forward error `γ_n·Σ wᵢ(zᵢ − z̄_w)²` of a sum over the `n`
+    /// rows. It is formed once, from the first design, and kept for the whole fit (#1033), so the
+    /// criterion stays one function while a length scale moves the design. A constant `z` has no
+    /// magnitude of its own and takes 1.
     pub(crate) fn gaussian_dp_floor_scale(&self) -> f64 {
         use gam_linalg::roundoff::{UNIT_ROUNDOFF, accumulation_growth};
         *self.gaussian_dp_floor_scale_cache.get_or_init(|| {
@@ -3846,11 +3635,55 @@ impl<'a> RemlState<'a> {
             });
             let center: f64 = total / weight;
             let spread: f64 = rows().map(|(w, z)| w * (z - center) * (z - center)).sum();
-            let scale = accumulation_growth(self.positive_weight_observation_count())
-                / UNIT_ROUNDOFF
-                * spread;
+            let to_explain = self.sum_of_squares_beside_unpenalized_columns().unwrap_or(spread);
+            let rounding = accumulation_growth(self.positive_weight_observation_count()) * spread;
+            let scale = rounding.max(1.0e-8 * to_explain) / UNIT_ROUNDOFF;
             if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
         })
+    }
+
+    /// The weighted sum of squares of `y − offset` that a least-squares fit on the unpenalized
+    /// columns leaves. `None` when the fit has no products to solve it from.
+    ///
+    /// The coefficients come from the products, the residual from the rows. Whatever the
+    /// coefficients lack, by rounding or in a direction the columns don't resolve, only makes the
+    /// result larger.
+    fn sum_of_squares_beside_unpenalized_columns(&self) -> Option<f64> {
+        let products = self.gaussian_fixed_cache_if_eligible()?;
+        let columns = crate::estimate::unpenalized_columns(self.canonical_penalties.iter(), self.p);
+        let unit = Array1::from_iter(columns.iter().map(|&column| {
+            let square = products.xtwx_orig[[column, column]];
+            if square > 0.0 { square.sqrt().recip() } else { 0.0 }
+        }));
+        let q = columns.len();
+        let gram = Array2::from_shape_fn((q, q), |(row, col)| {
+            unit[row] * products.xtwx_orig[[columns[row], columns[col]]] * unit[col]
+        });
+        let moment = Array1::from_shape_fn(q, |row| unit[row] * products.xtwy_orig[columns[row]]);
+        let mut beta = Array1::<f64>::zeros(self.p);
+        if q > 0 {
+            let (values, vectors) = gram.eigh(Side::Lower).ok()?;
+            let rows = self.positive_weight_observation_count();
+            let resolved = q as f64 * gam_linalg::roundoff::accumulation_growth(rows);
+            for (&value, vector) in values.iter().zip(vectors.columns()) {
+                if value > resolved {
+                    let along = vector.dot(&moment) / value;
+                    for (row, &column) in columns.iter().enumerate() {
+                        beta[column] += along * unit[row] * vector[row];
+                    }
+                }
+            }
+        }
+        let fitted = self.x.apply_view(beta.view());
+        let left = ndarray::Zip::from(self.y)
+            .and(&self.offset)
+            .and(self.weights)
+            .and(&fitted)
+            .fold(0.0, |sum, &y, &offset, &weight, &fitted| {
+                let left = y - offset - fitted;
+                if weight > 0.0 { sum + weight * left * left } else { sum }
+            });
+        left.is_finite().then_some(left)
     }
 
     /// Geometric-mean log-weight anchor `log g(w) = (1/n₊)·Σ log wᵢ` over the
@@ -4193,6 +4026,7 @@ impl<'a> RemlState<'a> {
             prev_warm_start_rho: RwLock::new(None),
             block_correction_admission: AtomicUsize::new(0),
             block_correction_value_band: std::sync::Mutex::new(None),
+            block_corrections: Default::default(),
             block_correction_decision: std::sync::Mutex::new(
                 BlockCorrectionDecision::AtFirstEngagedEvaluation,
             ),
@@ -4299,6 +4133,7 @@ impl<'a> RemlState<'a> {
         self.sparse_penalty_block_count = sparse_penalty_block_count;
         self.p = p;
         self.nullspace_dims = nullspace_dims;
+        self.block_corrections = Default::default();
         self.coefficient_lower_bounds = coefficient_lower_bounds;
         self.linear_constraints = linear_constraints;
         // The Gaussian-fixed cache is keyed to (X, y, w, offset); replacing the
@@ -4421,6 +4256,7 @@ impl<'a> RemlState<'a> {
         self.reparam_invariant = reparam_invariant;
         self.sparse_penalty_block_count = sparse_penalty_block_count;
         self.nullspace_dims = nullspace_dims;
+        self.block_corrections = Default::default();
         // The penalized Hessian / logdet depend on S(ψ); a new penalty
         // invalidates every memoized factorization and eval. The design-keyed
         // Gaussian Gram cache and its ψ-derivative are NOT cleared here: those
@@ -6589,43 +6425,24 @@ impl<'a> RemlState<'a> {
                 Ok(weights) => weights,
                 Err(_) => return None,
             };
-        let xtwx = match gam_linalg::matrix::LinearOperator::xt_diag_x_signed_op(
-            &self.x,
-            finite_weights,
-        ) {
-            Ok(m) => m,
+        // The sparse path keeps the product in sparse storage too, and one pass over
+        // the rows gives both.
+        let products = match self.x.as_sparse() {
+            Some(x) => x.xt_diag_x_upper(&weights_owned).map(|upper| {
+                let kept = Arc::new(upper.clone());
+                (gam_linalg::matrix::SymmetricMatrix::Sparse(upper).to_dense(), Some(kept))
+            }),
+            None => gam_linalg::matrix::LinearOperator::xt_diag_x_signed_op(&self.x, finite_weights)
+                .map(|dense| (dense, None)),
+        };
+        let (xtwx, xtwx_sparse_orig) = match products {
+            Ok(products) => products,
             Err(e) => {
                 log::debug!("[gaussian-fixed-cache] disabling cache: failed to build XᵀWX: {e}");
                 return None;
             }
         };
         let xtwy = self.x.transpose_vector_multiply(&wz);
-        // Build the matching sparse-path XᵀWX as well, when the design
-        // exposes a sparse form. The sparse REML path rebuilds
-        // H = XᵀWX + Sλ + δI per outer eval, so caching the constant
-        // XᵀWX contribution lets the inner assemble skip the SpGEMM.
-        let xtwx_sparse_orig = if let Some(sparse_design) = self.x.as_sparse() {
-            let sparse_start = std::time::Instant::now();
-            match crate::pirls::SparseXtwxPrecomputed::build(sparse_design.as_ref(), &weights_owned)
-            {
-                Ok(precomp) => {
-                    log::debug!(
-                        "[gaussian-fixed-cache] sparse XᵀWX nnz={} built in {:.3} ms",
-                        precomp.xtwxvalues.len(),
-                        sparse_start.elapsed().as_secs_f64() * 1e3
-                    );
-                    Some(Arc::new(precomp))
-                }
-                Err(e) => {
-                    log::debug!(
-                        "[gaussian-fixed-cache] sparse XᵀWX build failed; falling back: {e}"
-                    );
-                    None
-                }
-            }
-        } else {
-            None
-        };
         let cache = Arc::new(crate::pirls::GaussianFixedCache {
             xtwx_orig: xtwx,
             xtwy_orig: xtwy,
@@ -6791,7 +6608,6 @@ impl<'a> RemlState<'a> {
             criterion_rank_decision: Arc::new(std::sync::OnceLock::new()),
             applied_canonical_penalties: std::sync::OnceLock::new(),
             penalty_scores_at_mode: std::sync::OnceLock::new(),
-            block_local_correction: Default::default(),
         })
     }
 
@@ -6843,22 +6659,14 @@ impl<'a> RemlState<'a> {
                 cp.accumulate_weighted(&mut s_lambda, lambdas[k]);
             }
         }
-        let mut workspace = PirlsWorkspace::new(self.y.len(), self.p);
-        // Gaussian-Identity fast path: reuse the per-RemlState `XᵀWX` cache
-        // built once from constant weights. The outer REML loop never
-        // mutates W for Gaussian, so the inner sparse assemble can scatter
-        // these values directly instead of re-running the SpGEMM.
+        // The weights of a Gaussian-identity fit never move, so its product is kept.
         let gaussian_cache = self.gaussian_fixed_cache_if_eligible();
-        let precomputed_xtwx = gaussian_cache
-            .as_ref()
-            .and_then(|c| c.xtwx_sparse_orig.as_ref().map(|arc| arc.as_ref()));
         let (hessian_weights, _, _) = self.hessian_surface_arrays(pirls_result.as_ref())?;
         let sparse_system = assemble_and_factor_sparse_penalized_system(
-            &mut workspace,
             x_sparse,
             &hessian_weights,
             &s_lambda,
-            precomputed_xtwx,
+            gaussian_cache.as_ref().and_then(|cache| cache.xtwx_sparse_orig.as_deref()),
         )?;
         let lambdas_slice = lambdas.as_slice().ok_or_else(|| {
             EstimationError::InvalidInput(
@@ -6910,6 +6718,8 @@ impl<'a> RemlState<'a> {
             geometry: decision,
             h_total: Arc::new(Array2::zeros((0, 0))),
             sparse_exact: Some(Arc::new({
+                let logdet_h =
+                    gam_linalg::sparse_exact::logdet_from_factor(&sparse_system.factor)?;
                 let factor = Arc::new(sparse_system.factor);
                 // Takahashi selected inverse on the filled pattern of the factor
                 // already computed for log|H| (#3634): H^{-1} entries there make
@@ -6921,7 +6731,7 @@ impl<'a> RemlState<'a> {
                     factor,
                     takahashi,
                     hessian: Arc::new(sparse_system.h_sparse),
-                    logdet_h: sparse_system.logdet_h,
+                    logdet_h,
                     logdet_s_pos,
                     penalty_rank,
                     det1_values: Arc::new(det1_values),
@@ -6946,7 +6756,6 @@ impl<'a> RemlState<'a> {
                 cell
             },
             penalty_scores_at_mode: std::sync::OnceLock::new(),
-            block_local_correction: Default::default(),
         }))
     }
 
@@ -7209,24 +7018,23 @@ impl<'a> RemlState<'a> {
             //
             // This relaxes nothing. The retry solves the SAME inner problem
             // with the SAME configuration and the SAME convergence tolerance;
-            // only the initializer changes, and a point that fails both ways
-            // keeps its original verdict. It costs one extra inner solve on
-            // exactly the path that today returns a wrong +inf. The
-            // first-Fisher-step Gram is deliberately not carried into the retry: the flat variant
-            // is admissible only when a warm start supplied its frozen working
-            // weight.
-            let warm_started_non_minimum = warm_start_ref.is_some()
-                && match &result {
-                    Ok((res, _)) => {
-                        !matches!(
-                            res.status,
-                            pirls::PirlsStatus::Converged
-                                | pirls::PirlsStatus::StalledAtValidMinimum
-                        )
-                    }
-                    Err(_) => false,
-                };
-            if warm_started_non_minimum {
+            // only the initializer changes, and a point that stops short both
+            // ways keeps its original verdict. An error gives way to the cold
+            // solve's answer: a predicted start outside the link's domain fails
+            // before the first step, which says nothing about this rho. The
+            // first-Fisher-step Gram is deliberately not carried into the
+            // retry: the flat variant is admissible only when a warm start
+            // supplied its frozen working weight.
+            let reached_minimum = |solve: &Result<(pirls::PirlsResult, _), EstimationError>| {
+                matches!(
+                    solve,
+                    Ok((res, _)) if matches!(
+                        res.status,
+                        pirls::PirlsStatus::Converged | pirls::PirlsStatus::StalledAtValidMinimum
+                    )
+                )
+            };
+            if warm_start_ref.is_some() && !reached_minimum(&result) {
                 let problem_cold = pirls::PirlsProblem {
                     x: &self.x,
                     offset: self.offset.view(),
@@ -7251,18 +7059,10 @@ impl<'a> RemlState<'a> {
                     false,
                     cost_only_gaussian_rows.as_ref(),
                 );
-                let cold_reached_minimum = matches!(
-                    &cold,
-                    Ok((res, _)) if matches!(
-                        res.status,
-                        pirls::PirlsStatus::Converged
-                            | pirls::PirlsStatus::StalledAtValidMinimum
-                    )
-                );
-                if cold_reached_minimum {
+                if result.is_err() || reached_minimum(&cold) {
                     log::debug!(
-                        "[PIRLS] the warm-started inner solve did not reach a valid minimum \
-                         and the cold retry did; taking the cold solve (#2519)"
+                        "[PIRLS] the warm-started inner solve did not reach a valid minimum; \
+                         taking the cold solve (#2519)"
                     );
                     cold
                 } else {

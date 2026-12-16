@@ -1,32 +1,5 @@
-"""Regression test (#1621, companion angle): ``debiased_functional`` ``point`` /
-``contrast`` query designs must be built against the model's FULL training
-schema, so the estimate is INVARIANT to the training frame's column order and
-works for multi-predictor and mixed parametric+smooth schemas — not only the
-single-smooth, predictor-first layout the sibling test covers.
-
-The root cause of #1621 was that the ``point``/``contrast`` arms encoded the
-``x0`` query using only the *keys of* ``x0``, producing a frame whose predictor
-sat at position 0, while ``build_term_collection_design`` indexed the smooth's
-feature column at its FULL training-schema offset. That made the result depend
-on where the response (and every other column) sat in the training frame: an
-``[x, y]`` frame happened to work, an ``[y, x]`` frame ran off the end of the
-1-column projection. This test attacks the defect from the invariance side:
-
-* **Column-order invariance.** The same data fit from several column
-  permutations must yield the same ``point`` plug-in (it is ``m(x0)``, a
-  property of the fitted function, not of the dataframe layout).
-* **Multi-predictor full schema.** ``y ~ s(x) + s(z)`` from a ``[y, x, z]``
-  frame — where ``s(z)``'s feature offset is 2 — was the exact case the issue
-  reported as ``feature column 2 out of bounds for 2 columns``.
-* **Mixed parametric + smooth.** ``y ~ s(x) + w`` exercises a parametric column
-  living inside the full schema.
-* **Clear contract on a partial ``x0``.** A query that omits a model predictor
-  must fail with an explicit "must specify a value for every model predictor"
-  message — not a cryptic out-of-bounds abort, and never a silent placeholder
-  evaluation.
-
-Every assertion is keyed to ``predict`` (the independent oracle: the plug-in
-``point`` functional of a Gaussian/identity model is exactly ``predict(x0)``).
+"""``debiased_functional`` at a point or a contrast is ``predict`` there, whatever the order of
+the training columns and for several predictors (#1621).
 """
 
 from __future__ import annotations
@@ -124,10 +97,5 @@ def test_partial_x0_reports_clear_missing_predictor_error() -> None:
     df = pd.DataFrame({"y": y, "x": x, "z": z})
     model = gamfit.fit(df, "y ~ s(x) + s(z)")
 
-    # x0 omits 'z' — m(x0) is undefined. Must be an explicit contract error,
-    # not the old "feature column out of bounds" abort and not a silent answer.
-    with pytest.raises(Exception) as excinfo:
+    with pytest.raises(gamfit.errors.SchemaMismatchError, match="'z'"):
         model.debiased_functional(df, target="point", x0={"x": 0.5})
-    msg = str(excinfo.value)
-    assert "every model predictor" in msg and "z" in msg, msg
-    assert "out of bounds" not in msg, msg

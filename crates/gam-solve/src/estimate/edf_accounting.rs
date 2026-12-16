@@ -191,7 +191,7 @@ fn rank_bound_from_inertia(inertia: &SymmetricInertia, band: f64) -> EdfRankBoun
 }
 
 /// [`numerical_rank_bound`] for a sparse `H` stored as its upper triangle, factored by
-/// [`gam_linalg::sparse_exact::sparse_symmetric_inertia`] on the sparse Cholesky's own
+/// [`gam_linalg::sparse_exact::SparseFactorPlan::inertia`] on the sparse Cholesky's own
 /// ordering and symbolic analysis (#2901).
 ///
 /// The shifted difference keeps `H`'s sparsity plus the penalty block. Its shift and
@@ -276,13 +276,14 @@ pub fn sparse_numerical_rank_bound(
                 "EDF rank certificate: assembling the sparse shifted difference failed: {error:?}"
             ))
         })?;
-    let factor_nnz = gam_linalg::sparse_exact::sparse_spd_factor_nnz(&shifted).map_err(|error| {
+    let plan = gam_linalg::sparse_exact::SparseFactorPlan::new(&shifted).map_err(|error| {
         super::EstimationError::InvalidInput(format!(
             "EDF rank certificate: sparse symbolic analysis failed: {error}"
         ))
     })?;
     let entry_bytes = std::mem::size_of::<f64>() + std::mem::size_of::<usize>();
-    let workspace_bytes = factor_nnz
+    let workspace_bytes = plan
+        .factor_nnz()
         .checked_add(entries.len().saturating_mul(2))
         .and_then(|count| count.checked_mul(entry_bytes))
         .unwrap_or(usize::MAX);
@@ -294,7 +295,7 @@ pub fn sparse_numerical_rank_bound(
             });
         }
     };
-    let inertia = gam_linalg::sparse_exact::sparse_symmetric_inertia(&shifted).map_err(|error| {
+    let inertia = plan.inertia().map_err(|error| {
         super::EstimationError::InvalidInput(format!(
             "EDF rank certificate: sparse LDLᵀ of H − λS failed: {error}"
         ))

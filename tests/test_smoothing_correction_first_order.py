@@ -1,10 +1,11 @@
 """The smoothing-parameter-uncertainty correction is analytic and budget-free.
 
-``Vp = Vb + J V_rho J^T`` (Wood, Pya & Saefken 2016), with ``J = d beta_hat /
-d rho`` from the implicit function theorem and ``V_rho`` the certified inverse
-outer Hessian on its identified subspace, is the published corrected
-covariance for any number of smoothing parameters. No sampling budget, no
-dimension gate and no cubature decides whether a fit gets it.
+The first-order term ``J V_rho J^T`` (Wood, Pya & Saefken 2016), with ``J = d
+beta_hat / d rho`` from the implicit function theorem and ``V_rho`` the certified
+inverse outer Hessian on its identified subspace, is retained for any number of
+smoothing parameters. The published covariance exchanges each parameter's own
+part of it for the average over that parameter. No sampling budget and no
+dimension gate decides whether a fit gets either.
 
 A small repeated-data study pins the coverage the correction exists for:
 95% intervals for the mean and for partial dependence must cover at their
@@ -73,8 +74,8 @@ def test_six_smooth_glm_publishes_the_first_order_correction(family, tmp_path) -
     se_corr = np.asarray(corrected.posterior_mean_standard_error, dtype=float)
     se_cond = np.asarray(conditional.posterior_mean_standard_error, dtype=float)
     assert np.all(np.isfinite(se_corr))
-    # J V_rho J^T is a Gram: the correction only adds variance.
-    assert np.all(se_corr >= se_cond * (1.0 - 1e-9))
+    # The average of twelve well-determined parameters adds variance on the whole.
+    assert np.mean(se_corr**2) > np.mean(se_cond**2)
 
 
 # ---------------------------------------------------------------------------
