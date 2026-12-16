@@ -1582,8 +1582,6 @@ fn sample_survival(
             x_entry: x_entry.view(),
             x_exit: x_exit.view(),
             x_derivative: x_derivative.view(),
-            monotonicity_constraint_rows: None,
-            monotonicity_constraint_offsets: None,
             eta_offset_entry: Some(eta_offset_entry.view()),
             eta_offset_exit: Some(eta_offset_exit.view()),
             derivative_offset_exit: Some(derivative_offset_exit.view()),
@@ -1592,7 +1590,7 @@ fn sample_survival(
     .map_err(|e| format!("failed to construct survival model: {e}"))?;
     if saved_likelihood_mode != SurvivalLikelihoodMode::Weibull {
         model_surv
-            .set_structural_monotonicity(true, p_time + p_timewiggle)
+            .set_structural_monotonicity(p_time + p_timewiggle)
             .map_err(|e| format!("failed to enable structural monotonicity: {e}"))?;
     }
     let beta0 = fit_saved.beta.clone();

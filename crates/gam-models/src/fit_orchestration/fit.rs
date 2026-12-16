@@ -3715,8 +3715,6 @@ pub(crate) fn fit_survival_transformation_model(
                         time_exit: dense_time_exit,
                         time_derivative: dense_time_derivative,
                         covariates: std::sync::Arc::clone(&dense_cov_design),
-                        monotonicity_constraint_rows: None,
-                        monotonicity_constraint_offsets: None,
                         eta_offset_entry: Some(eta_offset_entry.view()),
                         eta_offset_exit: Some(eta_offset_exit.view()),
                         derivative_offset_exit: Some(prepared.derivative_offset_exit.view()),
@@ -3730,7 +3728,7 @@ pub(crate) fn fit_survival_transformation_model(
                 })?;
             if spec.likelihood_mode != SurvivalLikelihoodMode::Weibull {
                 model
-                    .set_structural_monotonicity(true, p_time_total)
+                    .set_structural_monotonicity(p_time_total)
                     .map_err(|err| {
                         FitFailure::from(err).context("failed to enable structural monotonicity")
                     })?;

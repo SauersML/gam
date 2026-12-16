@@ -4532,8 +4532,6 @@ mod tests {
                 x_entry: x_entry.view(),
                 x_exit: x_exit.view(),
                 x_derivative: x_derivative.view(),
-                monotonicity_constraint_rows: None,
-                monotonicity_constraint_offsets: None,
             },
             None,
             PenaltyBlocks::new(vec![block()]),
@@ -8336,8 +8334,6 @@ mod survival_hmc {
                     x_entry,
                     x_exit,
                     x_derivative,
-                    monotonicity_constraint_rows: None,
-                    monotonicity_constraint_offsets: None,
                 },
                 Some(gam_models::survival::SurvivalBaselineOffsets {
                     eta_entry: off_eta_entry.view(),
@@ -8351,7 +8347,7 @@ mod survival_hmc {
             .map_err(|e| format!("Survival state construction failed: {:?}", e))?;
             if structurally_monotonic {
                 base_model
-                    .set_structural_monotonicity(true, structural_time_columns)
+                    .set_structural_monotonicity(structural_time_columns)
                     .map_err(|e| {
                         format!("Failed to enable structural monotonicity in survival HMC: {e}")
                     })?;

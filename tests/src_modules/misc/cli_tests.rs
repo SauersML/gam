@@ -7605,8 +7605,6 @@ fn structural_survival_fit_is_time_unit_invariant() {
                 x_entry: tb_entry_d.view(),
                 x_exit: tb_exit_d.view(),
                 x_derivative: tb_deriv_d.view(),
-                monotonicity_constraint_rows: None,
-                monotonicity_constraint_offsets: None,
                 eta_offset_entry: Some(eta_offset_entry.view()),
                 eta_offset_exit: Some(eta_offset_exit.view()),
                 derivative_offset_exit: Some(derivative_offset_exit.view()),
@@ -7614,7 +7612,7 @@ fn structural_survival_fit_is_time_unit_invariant() {
         )
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "construct structural survival model", e));
         model
-            .set_structural_monotonicity(true, p_time)
+            .set_structural_monotonicity(p_time)
             .unwrap_or_else(|e| panic!("{} failed: {:?}", "enable structural monotonicity", e));
         let mut beta0 = Array1::<f64>::zeros(p_time);
         beta0.fill(0.1);
