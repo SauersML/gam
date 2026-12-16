@@ -70,11 +70,11 @@ use csv::StringRecord;
 use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
 };
-use gam::test_support::reference::{RESOLUTION_TAIL, student_t_upper_quantile};
 use gam_solve::estimate::{SummaryBlockOffset, smooth_term_summary_rows};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Uniform};
+use statrs::distribution::{ContinuousCDF, StudentsT};
 
 /// `y = sin(6x) + N(0, 0.3)` with `x, z ~ U(0,1)` independent. `z` carries no
 /// signal whatsoever.
@@ -313,7 +313,9 @@ fn default_double_penalty_shrinks_irrelevant_covariate_edf_below_one() {
         let var = values.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / (n - 1.0);
         (mean, (var / n).sqrt())
     };
-    let t = student_t_upper_quantile(seeds.len() - 1, RESOLUTION_TAIL);
+    let t = StudentsT::new(0.0, 1.0, n - 1.0)
+        .expect("at least two seeds")
+        .inverse_cdf(0.995);
     let (mean_z, sem_z) = mean_and_sem(&z_edf);
     let (mean_single, sem_single) = mean_and_sem(&z_edf_single);
     let (mean_x, _) = mean_and_sem(&x_edf);
