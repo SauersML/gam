@@ -158,6 +158,9 @@ fn solve_once(
         solved.fit.outer_iterations,
         solved.fit.inner_cycles,
     );
+    if let Some(law) = problem.latent.law.as_ref() {
+        log::debug!("[survival-marginal-slope anchor] root slots over the fit: {}", law.counts());
+    }
 
     // Everything below re-reads the converged fit the driver certified, on the family
     // of the member that was solved.

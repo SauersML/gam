@@ -672,7 +672,9 @@ impl AnchoredStaticSlopeGeometry {
 
     /// `[α(q₀, b), α(q₁, b), α_q(q₁, b)·q̇₁]` over any jet (gam#2928).
     ///
-    /// The roots are solved on the real values. A carrier with derivative
+    /// The roots are solved on the real values; a row without an entry factor
+    /// (`wi_entry = 0`, gnomon#2336) reads no entry anchor and solves none, here and
+    /// in [`Self::solve_row`]. A carrier with derivative
     /// channels then receives each anchor's Taylor table through order five
     /// ([`AnchorTaylor`]), read through the row's slot and composed with its
     /// own primaries: a few carrier products per anchor, where Newton's
@@ -691,19 +693,28 @@ impl AnchoredStaticSlopeGeometry {
             // A carrier the size of one `f64` has no derivative channel: the
             // roots and `α_q(q₁, b)`, which the solve returns, are the whole
             // answer.
-            let entry = Self::anchor(q0.value(), b, inputs, SurvivalInterceptSlotKind::Entry)?;
+            let entry = if inputs.wi_entry == 0.0 {
+                0.0
+            } else {
+                Self::anchor(q0.value(), b, inputs, SurvivalInterceptSlotKind::Entry)?.alpha
+            };
             let exit = Self::anchor(q1.value(), b, inputs, SurvivalInterceptSlotKind::Exit)?;
             return Ok([
-                q0.constant_like(entry.alpha),
+                q0.constant_like(entry),
                 q1.constant_like(exit.alpha),
                 qd1.scale(exit.a_q),
             ]);
         }
         let delta_b = observed.compose_unary([0.0, 1.0, 0.0, 0.0, 0.0]);
-        let entry = Self::taylor(q0.value(), b, inputs, SurvivalInterceptSlotKind::Entry)?;
+        let entry = if inputs.wi_entry == 0.0 {
+            q0.constant_like(0.0)
+        } else {
+            Self::taylor(q0.value(), b, inputs, SurvivalInterceptSlotKind::Entry)?
+                .lift(q0, &delta_b)
+        };
         let exit = Self::taylor(q1.value(), b, inputs, SurvivalInterceptSlotKind::Exit)?;
         Ok([
-            entry.lift(q0, &delta_b),
+            entry,
             exit.lift(q1, &delta_b),
             exit.lift_q_derivative(q1, &delta_b).mul(qd1),
         ])
@@ -714,12 +725,16 @@ impl AnchoredStaticSlopeGeometry {
         inputs: &RigidRowInputs,
     ) -> Result<AnchoredRowState, String> {
         let observed_slope = inputs.probit_scale * primaries[PRIMARY_SLOPE];
-        let entry = Self::derivatives(
-            primaries[PRIMARY_Q0],
-            observed_slope,
-            inputs,
-            SurvivalInterceptSlotKind::Entry,
-        )?;
+        let entry = if inputs.wi_entry == 0.0 {
+            AnchorDerivatives::default()
+        } else {
+            Self::derivatives(
+                primaries[PRIMARY_Q0],
+                observed_slope,
+                inputs,
+                SurvivalInterceptSlotKind::Entry,
+            )?
+        };
         let exit = Self::derivatives(
             primaries[PRIMARY_Q1],
             observed_slope,
@@ -1040,6 +1055,32 @@ mod tests {
             qd1_lower: -1.0,
             anchor: None,
         }
+    }
+
+    /// A row entering at the time origin has no entry factor, so the anchored frame
+    /// solves its exit anchor alone, and the row does not depend on `q₀` (gam#2928).
+    #[test]
+    fn origin_entry_rows_solve_no_entry_anchor_2928() {
+        const P: usize = STATIC_SLOPE_PRIMARIES;
+        let grid = crate::test_support::skewed_grid();
+        let roots = crate::latent_anchor::AnchorRootCache::new(1, 2, false);
+        let row = RigidRowInputs {
+            wi_entry: 0.0,
+            anchor: Some(AnchorRowContext { grid: grid.view(), roots: Some(&roots) }),
+            ..inputs(1.0, 0.4, 1.0, 1.0)
+        };
+        let at = |q0: f64| {
+            let primaries = [q0, 0.3, 1.2, 0.5];
+            let order2 = rigid_row_order2::<P, AnchoredStaticSlopeGeometry>(&primaries, &row)
+                .expect("order two");
+            let vars: [gam_math::jet_tower::Tower4<P>; P] =
+                std::array::from_fn(|axis| gam_math::jet_tower::Tower4::variable(primaries[axis], axis));
+            let tower = rigid_row_nll::<P, AnchoredStaticSlopeGeometry, _>(&vars, &row).expect("tower");
+            assert!((tower.v - order2.0).abs() <= 1e-13 * (1.0 + order2.0.abs()));
+            (order2, tower.g, tower.h)
+        };
+        assert_eq!(at(-0.7), at(2.5));
+        assert_eq!(roots.counts().cold_solves, 1, "only the exit anchor is solved");
     }
 
     /// Deterministic xorshift grid, no RNG dependency (matching the style of the

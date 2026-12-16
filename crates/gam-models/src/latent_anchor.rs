@@ -42,6 +42,7 @@
 //! tolerance, which is what
 //! `anchor_tests::gaussian_grid_reproduces_the_closed_form` pins.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use gam_linalg::utils::splitmix64_hash;
 use gam_math::nested_dual::JetField;
@@ -136,6 +137,15 @@ pub(crate) fn gaussian_anchor(q: f64, observed_slope: f64) -> f64 {
 /// Entries in a global law's cross-row root table: a power of two.
 const SHARED_ROOT_SLOTS: usize = 256;
 
+/// Entries in a global law's table of charts: a power of two.
+const CHART_SLOTS: usize = 4096;
+
+/// Charts per unit of `q` and of `b`. With `h` the spacing, a point is within
+/// `|δq| + |δb| ≤ h` of a chart, whose order-five series misses the root there by
+/// at most `h⁶/6! = 5e-9` where the anchor's sixth derivatives are of order one:
+/// the first residual is below `√ε`, and Halley's step from it ends the solve.
+const CHARTS_PER_UNIT: f64 = 8.0;
+
 /// A solved anchor: `α(q, b)` and its rate `α_q`.
 ///
 /// With `T` the smaller marginal tail the equation is `T(α) = Φ(∓q)`, so the
@@ -215,15 +225,18 @@ impl RootSlot {
             .then_some(StoredRoot { sequence, inputs, root })
     }
 
-    /// The table the write `stored` read published, or `None` while that write
+    /// Fill `table` from the write `stored` read. `false` where that write
     /// published a lower order or another write has begun since.
-    fn read_table<const SLOTS: usize>(&self, stored: &StoredRoot) -> Option<AnchorTable<SLOTS>> {
-        let mut table = AnchorTable::constant(stored.root.alpha);
+    fn read_table<const SLOTS: usize>(
+        &self,
+        stored: &StoredRoot,
+        table: &mut AnchorTable<SLOTS>,
+    ) -> bool {
+        *table = AnchorTable::constant(stored.root.alpha);
         for (cell, (i, j)) in self.table.iter().zip(stored_entries(SLOTS)) {
             table.coefficients[i][j] = f64::from_bits(cell.load(Ordering::Acquire));
         }
-        (self.sequence.load(Ordering::Acquire) == stored.sequence && table.is_finite())
-            .then_some(table)
+        self.sequence.load(Ordering::Acquire) == stored.sequence && table.is_finite()
     }
 
     /// Publish a solved anchor with its table. A writer that finds the slot held
@@ -259,7 +272,7 @@ impl RootSlot {
 
 /// What a law's root slots answered with (gam#2943 part 3(iii)). A hit answers
 /// from a stored root of bitwise the same equation; every other equation is
-/// solved from the closed form (gam#2983). Evaluations are residual
+/// solved from its own seed ([`AnchorRootCache::seed`]). Evaluations are residual
 /// evaluations, one per Halley or bisection step.
 #[derive(Debug, Default)]
 struct AnchorSolveCounters {
@@ -296,7 +309,7 @@ impl std::fmt::Display for AnchorSolveCounts {
         };
         write!(
             f,
-            "{} hits, {} solves from the closed form ({per_solve:.2} residual evaluations each)",
+            "{} hits, {} solves ({per_solve:.2} residual evaluations each)",
             self.hits, self.cold_solves,
         )
     }
@@ -312,10 +325,10 @@ impl std::fmt::Display for AnchorSolveCounts {
 /// law that owns this cache — a re-estimated law is a new law with a new
 /// cache. A hash selects a cross-row entry; equality of the stored inputs
 /// decides a hit, and a root stored under any other inputs answers nothing,
-/// not even as a seed (gam#2983). Every stored root was solved from the
-/// closed form, so it is the one root its equation defines, and a hit from
-/// any slot, whichever row or thread published it, is bitwise what a solve
-/// would return. The cross-row
+/// not even as a seed (gam#2983). Every stored root was solved from a seed that
+/// reads the law and the equation alone ([`Self::seed`]), so a hit from any
+/// slot, whichever row or thread published it, is bitwise what a solve would
+/// return. The cross-row
 /// table keeps its own entries per slot kind: every row entering at the time
 /// origin asks one entry equation, and the row-specific exit equation every
 /// row publishes at each iterate would otherwise evict it (gam#2928).
@@ -328,6 +341,9 @@ pub(crate) struct AnchorRootCache {
     /// for the same inputs; a per-row law gives each row its own equation.
     /// Slot kind `s`'s entries at `s·SHARED_ROOT_SLOTS + hash`.
     shared: Option<Vec<RootSlot>>,
+    /// A global law's anchors at fixed lattice points ([`Self::seed`]), a
+    /// function of the law alone and so kept across searches.
+    charts: Option<Arc<[RootSlot]>>,
     shared_index: fn(u64, u64) -> u64,
     counters: AnchorSolveCounters,
 }
@@ -351,20 +367,53 @@ impl AnchorRootCache {
             slots: slots(rows * slots_per_row),
             slots_per_row,
             shared: shared_across_rows.then(|| slots(slots_per_row * SHARED_ROOT_SLOTS)),
+            charts: shared_across_rows.then(|| slots(CHART_SLOTS).into()),
             shared_index,
             counters: AnchorSolveCounters::default(),
         }
     }
 
-    /// A cache of the same shape holding nothing: what a search that must not
-    /// read another search's roots starts from (gnomon#2359).
+    /// A cache of the same shape holding no row's root: what a search that must
+    /// not read another search's roots starts from (gnomon#2359).
     pub(crate) fn empty_like(&self) -> Self {
-        Self::with_shared_index(
+        let empty = Self::with_shared_index(
             self.slots.len() / self.slots_per_row.max(1),
             self.slots_per_row,
             self.shared.is_some(),
             self.shared_index,
-        )
+        );
+        Self { charts: self.charts.clone(), ..empty }
+    }
+
+    /// Where the solve of `(q, slope)` starts (gam#2928): the series of the
+    /// nearest chart on a global law, and the Gaussian closed form elsewhere.
+    ///
+    /// A chart is the anchor at a fixed lattice point, solved from the closed form
+    /// and differentiated through order five. The seed therefore reads the law and
+    /// `(q, b)` alone, and the root is a function of its equation however many rows
+    /// and threads ask, in whatever order (gam#2983).
+    fn seed(&self, q: f64, slope: f64, grid: AnchorGrid<'_>) -> f64 {
+        self.chart_seed(q, slope, grid).unwrap_or_else(|| gaussian_anchor(q, slope))
+    }
+
+    /// The nearest chart's series at `(q, slope)`; `None` on a per-row law, where
+    /// the lattice point has no finite anchor, and where the series outruns itself.
+    fn chart_seed(&self, q: f64, slope: f64, grid: AnchorGrid<'_>) -> Option<f64> {
+        let charts = self.charts.as_ref()?;
+        // `+ 0.0` gives both zeros one chart.
+        let centre = |x: f64| (x * CHARTS_PER_UNIT).round() / CHARTS_PER_UNIT + 0.0;
+        let (q0, slope0) = (centre(q), centre(slope));
+        let inputs = (q0.to_bits(), slope0.to_bits());
+        let entry = &charts[(self.shared_index)(inputs.0, inputs.1) as usize & (CHART_SLOTS - 1)];
+        let mut table = AnchorTaylor::constant(f64::NAN);
+        let held = entry
+            .read_root()
+            .is_some_and(|stored| stored.inputs == inputs && entry.read_table(&stored, &mut table));
+        if !held {
+            table = AnchorTaylor::solve(q0, slope0, grid).ok()?;
+            entry.write(inputs, table.root(), &table);
+        }
+        table.series(q - q0, slope - slope0)
     }
 
     /// What the slots have answered with so far.
@@ -399,11 +448,10 @@ impl AnchorRootCache {
 /// of bitwise the same equation, so the row's slot answers without evaluating
 /// the residual. On a global law, rows asking the same equation — every row
 /// entering at the time origin shares its entry index — find one row's root in
-/// the cross-row table. An equation no slot holds is solved from the closed
-/// form, which depends only on `(q, b)` (gam#2983): seeded from a slot that
-/// other rows and threads publish into, the root would depend on the order they
-/// ran in. Seeded from the closed form, it is a function of its equation alone,
-/// whatever the slots hold and however many threads fill them.
+/// the cross-row table. An equation no slot holds is solved from
+/// [`AnchorRootCache::seed`], which depends only on the law and `(q, b)`
+/// (gam#2983): seeded from a slot that other rows and threads publish into, the
+/// root would depend on the order they ran in.
 pub(crate) fn solve_anchor_in_slot(
     q: f64,
     observed_slope: f64,
@@ -411,7 +459,7 @@ pub(crate) fn solve_anchor_in_slot(
     row: usize,
     slot: usize,
 ) -> Result<AnchorRoot, String> {
-    anchor_in_slot::<1>(q, observed_slope, context, row, slot).map(|(root, _)| root)
+    anchor_in_slot::<1>(q, observed_slope, context, row, slot, &mut AnchorTable::constant(q))
 }
 
 /// [`AnchorTaylor`] through the law's root slots (gam#2928).
@@ -428,7 +476,9 @@ pub(crate) fn anchor_taylor_in_slot(
     row: usize,
     slot: usize,
 ) -> Result<AnchorTaylor, String> {
-    anchor_in_slot(q, observed_slope, context, row, slot).map(|(_, table)| table)
+    let mut table = AnchorTable::constant(q);
+    anchor_in_slot(q, observed_slope, context, row, slot, &mut table)?;
+    Ok(table)
 }
 
 /// [`AnchorDerivatives`] through the law's root slots, from the table of their
@@ -440,12 +490,14 @@ pub(crate) fn anchor_derivatives_in_slot(
     row: usize,
     slot: usize,
 ) -> Result<AnchorDerivatives, String> {
-    anchor_in_slot::<DERIVATIVE_SLOTS>(q, observed_slope, context, row, slot)
-        .map(|(_, table)| table.derivatives())
+    let mut table = AnchorTable::<DERIVATIVE_SLOTS>::constant(q);
+    anchor_in_slot(q, observed_slope, context, row, slot, &mut table)?;
+    Ok(table.derivatives())
 }
 
-/// The slot path the entries share: the anchor for `(q, b)` with its table
-/// through order `SLOTS − 1`; one slot is the root alone.
+/// The slot path the entries share: the root for `(q, b)`, and in `table` its
+/// Taylor table through order `SLOTS − 1`; one slot is the root alone. The table
+/// is filled in place, so a hit copies the slot once.
 ///
 /// The row's own slot is asked first, by its inputs and root alone, and the
 /// cross-row table is hashed only where the row's slot does not answer
@@ -456,57 +508,52 @@ fn anchor_in_slot<const SLOTS: usize>(
     context: AnchorRowContext<'_>,
     row: usize,
     slot: usize,
-) -> Result<(AnchorRoot, AnchorTable<SLOTS>), String> {
+    table: &mut AnchorTable<SLOTS>,
+) -> Result<AnchorRoot, String> {
     let Some(cache) = context.roots else {
         let root = solve_anchor_root(q, observed_slope, context.grid)?;
-        return Ok((root, AnchorTable::at(root, q, observed_slope, context.grid)?));
+        *table = AnchorTable::at(root, q, observed_slope, context.grid)?;
+        return Ok(root);
     };
     let inputs = (q.to_bits(), observed_slope.to_bits());
     let own = cache.slot(row, slot);
     let shared = || cache.shared_slot(slot, inputs.0, inputs.1);
-    let held = |entry: &RootSlot| {
+    // A stored root of this equation, and whether its table fills `table`.
+    let mut held = |entry: &RootSlot| {
         entry
             .read_root()
             .filter(|stored| stored.inputs == inputs && stored.root.alpha.is_finite())
-            .map(|stored| (stored.root, entry.read_table(&stored)))
+            .map(|stored| (stored.root, entry.read_table(&stored, table)))
     };
     let counters = &cache.counters;
-    let root = match own.and_then(held) {
-        Some((root, table)) => {
-            counters.hits.fetch_add(1, Ordering::Relaxed);
-            if let Some(table) = table {
-                return Ok((root, table));
-            }
-            root
+    let root = if let Some((root, filled)) = own.and_then(&mut held) {
+        counters.hits.fetch_add(1, Ordering::Relaxed);
+        if filled {
+            return Ok(root);
         }
-        None => match shared().and_then(held) {
-            Some((root, table)) => {
-                counters.hits.fetch_add(1, Ordering::Relaxed);
-                if let Some(table) = table {
-                    if let Some(own) = own {
-                        own.write(inputs, root, &table);
-                    }
-                    return Ok((root, table));
-                }
-                root
+        root
+    } else if let Some((root, filled)) = shared().and_then(&mut held) {
+        counters.hits.fetch_add(1, Ordering::Relaxed);
+        if filled {
+            if let Some(own) = own {
+                own.write(inputs, root, table);
             }
-            None => {
-                let seed = gaussian_anchor(q, observed_slope);
-                let (root, evaluations) =
-                    solve_anchor_with(q, observed_slope, context.grid, seed, anchor_log_residual)?;
-                counters.cold_solves.fetch_add(1, Ordering::Relaxed);
-                counters
-                    .cold_evaluations
-                    .fetch_add(evaluations as u64, Ordering::Relaxed);
-                root
-            }
-        },
+            return Ok(root);
+        }
+        root
+    } else {
+        let seed = cache.seed(q, observed_slope, context.grid);
+        let (root, evaluations) =
+            solve_anchor_with(q, observed_slope, context.grid, seed, anchor_log_residual)?;
+        counters.cold_solves.fetch_add(1, Ordering::Relaxed);
+        counters.cold_evaluations.fetch_add(evaluations as u64, Ordering::Relaxed);
+        root
     };
-    let table = AnchorTable::at(root, q, observed_slope, context.grid)?;
+    *table = AnchorTable::at(root, q, observed_slope, context.grid)?;
     for target in own.into_iter().chain(shared()) {
-        target.write(inputs, root, &table);
+        target.write(inputs, root, table);
     }
-    Ok((root, table))
+    Ok(root)
 }
 
 /// Solve the anchoring equation for `α` at the marginal index `q` and the
@@ -1354,7 +1401,7 @@ fn anchor_log_residual_in_log_space(
 /// the exit-time rate feature is `α̇₁ = α_q(q₁, b)·q̇₁`, whose curvature in the
 /// primaries is a third derivative of `α`. Everything above that comes through
 /// the table's lift.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct AnchorDerivatives {
     pub(crate) alpha: f64,
     pub(crate) a_q: f64,
@@ -2098,6 +2145,25 @@ impl<const SLOTS: usize> AnchorTable<SLOTS> {
 }
 
 impl AnchorTaylor {
+    /// `α(q + δq, b + δb)` by the table's series, or `None` where its last part
+    /// exceeds its first: the series has outrun itself and bounds nothing.
+    fn series(&self, delta_q: f64, delta_b: f64) -> Option<f64> {
+        let powers = |x: f64| {
+            let mut powers = [1.0; TAYLOR_SLOTS];
+            for n in 1..TAYLOR_SLOTS {
+                powers[n] = powers[n - 1] * x;
+            }
+            powers
+        };
+        let (in_q, in_b) = (powers(delta_q), powers(delta_b));
+        let mut parts = [0.0_f64; TAYLOR_SLOTS];
+        parts[0] = self.coefficients[0][0];
+        for (i, j) in stored_entries(TAYLOR_SLOTS) {
+            parts[i + j] += self.coefficients[i][j] * in_q[i] * in_b[j];
+        }
+        (parts[ANCHOR_TAYLOR_ORDER].abs() <= parts[1].abs()).then(|| parts.iter().rev().sum())
+    }
+
     /// `∂_q^i ∂_b^j α = i!·j!·c[i][j]` for any `i + j ≤ 5`. The table is
     /// solved in density-normalized units, so every partial it holds stays
     /// finite where each node's density underflows; a consumer that reads the
@@ -3306,10 +3372,11 @@ mod anchor_tests {
         let slot = 1;
         let (q, b) = (0.9_f64, 1.3_f64);
         let own = cache.slot(0, slot).expect("row 0 slot");
-        let stored = |slot: &RootSlot| {
-            let root = slot.read_root().expect("stored root");
-            (slot.read_table::<DERIVATIVE_SLOTS>(&root), slot.read_table::<TAYLOR_SLOTS>(&root))
-        };
+        fn table<const SLOTS: usize>(slot: &RootSlot) -> Option<AnchorTable<SLOTS>> {
+            let mut table = AnchorTable::constant(f64::NAN);
+            slot.read_table(&slot.read_root().expect("stored root"), &mut table).then_some(table)
+        }
+        let stored = |slot: &RootSlot| (table::<DERIVATIVE_SLOTS>(slot), table::<TAYLOR_SLOTS>(slot));
 
         let root = solve_anchor_in_slot(q, b, context, 0, slot).expect("root");
         assert_eq!(stored(own), (None, None), "a root-only consumer stores no table");
@@ -3400,7 +3467,9 @@ mod anchor_tests {
         // A different equation hashed onto the same entry is solved on its own.
         let (other_q, other_b) = (0.4_f64, -0.5_f64);
         let colliding = solve_anchor_in_slot(other_q, other_b, context, 2, slot).expect("row 2");
-        let reference = solve_anchor_root(other_q, other_b, grid.view()).expect("reference");
+        let alone = AnchorRootCache::new(1, 2, true);
+        let alone = AnchorRowContext { grid: grid.view(), roots: Some(&alone) };
+        let reference = solve_anchor_in_slot(other_q, other_b, alone, 0, slot).expect("reference");
         assert_eq!(colliding, reference, "a colliding entry is never a hit");
         assert!((first.alpha - reference.alpha).abs() > 1e-3, "the two equations have different roots");
 
@@ -3422,6 +3491,45 @@ mod anchor_tests {
             AnchorRootCache::new(4, 2, false).shared_slot(slot, q.to_bits(), b.to_bits()).is_none(),
             "a per-row law keeps no cross-row table"
         );
+    }
+
+    /// On a global law the charts end nearly every solve at its first residual, and
+    /// the root is the closed-form-seeded one to its own resolution, the same bits
+    /// whatever order the equations came in, and in a search that starts over
+    /// (gam#2928, gam#2983).
+    #[test]
+    fn charts_seed_a_global_law_and_the_root_is_a_function_of_its_equation_2928() {
+        let grid = skewed_grid();
+        let cache = AnchorRootCache::new(1, 1, true);
+        let solve = |cache: &AnchorRootCache, (q, b): (f64, f64)| {
+            let context = AnchorRowContext { grid: grid.view(), roots: Some(cache) };
+            solve_anchor_in_slot(q, b, context, 0, 0).expect("slot solve")
+        };
+        let mut equations = Vec::new();
+        for i in 0..60 {
+            for j in 0..40 {
+                equations.push((-3.0 + 0.1003 * f64::from(i), -1.5 + 0.0751 * f64::from(j)));
+            }
+        }
+        let forward: Vec<_> = equations.iter().map(|&at| solve(&cache, at)).collect();
+        let counts = cache.counts();
+        assert_eq!(counts.cold_solves, equations.len() as u64);
+        assert!(
+            (counts.cold_evaluations as f64) < 1.5 * counts.cold_solves as f64,
+            "charts must end most solves at the first residual: {counts}"
+        );
+        for (&(q, b), root) in equations.iter().zip(&forward) {
+            let closed_form = solve_anchor_root(q, b, grid.view()).expect("closed form");
+            assert!(
+                (root.alpha - closed_form.alpha).abs() <= 1e-12 * (1.0 + closed_form.alpha.abs()),
+                "({q}, {b}): {root:?} against {closed_form:?}"
+            );
+        }
+        let (again, reversed) = (cache.empty_like(), AnchorRootCache::new(1, 1, true));
+        for (&at, root) in equations.iter().zip(&forward).rev() {
+            assert_eq!(solve(&again, at), *root, "a search that starts over, at {at:?}");
+            assert_eq!(solve(&reversed, at), *root, "the reverse order, at {at:?}");
+        }
     }
 
     /// The linear-space residual is the log-space residual to rounding wherever
