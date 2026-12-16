@@ -1,20 +1,16 @@
-//! The certified cubature over the constraint-normal coordinates `u` of a
-//! constrained posterior: the nodes, the replicate lattices, and the certificate
-//! that stops it. `u` is a Gaussian `N(m, W)` either truncated to the box
-//! `0 ≤ u ≤ upper` or moved to its nearest feasible point ([`ProjectedFace`]).
+//! The certified cubature over a truncated Gaussian `u ~ N(m, W)` on the box
+//! `0 ≤ u ≤ upper`: the integration order, the saddle-point tilt, the replicate
+//! lattices, and the certificate that stops it.
 //!
 //! # How a node is made
 //!
-//! A projected node is a draw of `N(m, W)` moved to its nearest feasible point,
-//! and all of them weigh the same.
-//!
-//! For the truncated Gaussian, with `W = LLᵀ` and `u = m + Lz`, Genz's
-//! separation of variables draws `z_i` from the standard normal restricted to the
-//! interval the walls leave it given `z_1..z_{i−1}`, and weights the node by the
-//! product of those intervals' masses. Every moment is then an integral of one
-//! integrand over the unit cube, so a single cubature delivers the normalizing
-//! probability, the mean and the second moment together, and a finite upper limit
-//! changes only where each interval ends.
+//! With `W = LLᵀ` and `u = m + Lz`, Genz's separation of variables draws `z_i`
+//! from the standard normal restricted to the interval the walls leave it given
+//! `z_1..z_{i−1}`, and weights the node by the product of those intervals'
+//! masses. Every moment is then an integral of one integrand over the unit cube,
+//! so a single cubature delivers the normalizing probability, the mean and the
+//! second moment together, and a finite upper limit changes only where each
+//! interval ends.
 //!
 //! # What it costs
 //!
@@ -24,7 +20,6 @@
 //! quantile. A tail is read as a probability while it is representable and
 //! through its logarithm only past [`LINEAR_TAIL_REACH`].
 
-use super::projected_face::{HeldRows, ProjectedFace};
 use super::{
     ORTHANT_MOMENT_INITIAL_POINTS, ORTHANT_MOMENT_MAXIMUM_POINTS,
     ORTHANT_MOMENT_RELATIVE_TOLERANCE, ORTHANT_MOMENT_REPLICATES, log1mexp_of_log_removed_mass,
@@ -995,18 +990,12 @@ fn saddle_point_tilt(
 /// error. The whole rule is a function of the face geometry alone and regenerates
 /// identically wherever it is evaluated.
 pub(super) struct OrthantRule {
-    nodes: NodeLaw,
+    nodes: TiltedFace,
     /// `q + tangent_dimension` lattice generators.
     generator: Vec<f64>,
     /// shifts of the same length, one per replicate.
     shifts: Vec<Vec<f64>>,
     tangent_dimension: usize,
-}
-
-/// The law whose nodes a rule makes.
-enum NodeLaw {
-    Truncated(TiltedFace),
-    Projected(ProjectedFace),
 }
 
 /// The box-truncated Gaussian, ordered and tilted for the separation of variables.
@@ -1167,51 +1156,23 @@ impl OrthantRule {
             log::trace!("[orthant-cubature] q={q} runs untilted: {reason}");
         }
         let tilt = tilt.unwrap_or_else(|| Array1::zeros(q));
-        let nodes = NodeLaw::Truncated(TiltedFace { face, tilt, tilt_status });
-        Ok(Self::over(nodes, q, tangent_dimension, replicates))
-    }
-
-    /// The rule of a Gaussian moved to its nearest feasible point.
-    pub(super) fn projected(face: ProjectedFace) -> Self {
-        let q = face.dimension();
-        Self::over(NodeLaw::Projected(face), q, 0, ORTHANT_MOMENT_REPLICATES)
-    }
-
-    fn over(
-        nodes: NodeLaw,
-        coordinates: usize,
-        tangent_dimension: usize,
-        replicates: usize,
-    ) -> Self {
-        let dimension = coordinates + tangent_dimension;
-        Self {
-            nodes,
+        let dimension = q + tangent_dimension;
+        Ok(Self {
+            nodes: TiltedFace { face, tilt, tilt_status },
             generator: kronecker_generator(dimension),
             shifts: (0..replicates)
                 .map(|replicate| lattice_shift(replicate, dimension))
                 .collect(),
             tangent_dimension,
-        }
-    }
-
-    /// The face a projected rule moves its nodes on.
-    pub(super) fn projected_face(&self) -> Option<&ProjectedFace> {
-        match &self.nodes {
-            NodeLaw::Truncated(_) => None,
-            NodeLaw::Projected(face) => Some(face),
-        }
+        })
     }
 
     pub(super) fn replicates(&self) -> usize {
         self.shifts.len()
     }
 
-    /// How many values a node's `point` holds.
     pub(super) fn dimension(&self) -> usize {
-        match &self.nodes {
-            NodeLaw::Truncated(face) => face.face.mean.len(),
-            NodeLaw::Projected(face) => face.readings(),
-        }
+        self.nodes.face.mean.len()
     }
 
     /// Make nodes `first..last` of replicate lattice `replicate` and hand them
@@ -1237,7 +1198,7 @@ impl OrthantRule {
     }
 
     fn block(&self, shift: &[f64], first: usize, nodes: usize) -> Result<NodeBlock, String> {
-        let q = self.generator.len() - self.tangent_dimension;
+        let q = self.dimension();
         let coordinate = |dimension: usize, node: usize| {
             folded_lattice_coordinate(
                 (first + node) as f64 + 0.5,
@@ -1245,28 +1206,15 @@ impl OrthantRule {
                 shift[dimension],
             )
         };
-        let normal = |dimension: usize, node: usize| {
-            let (lattice, remaining) = coordinate(dimension, node);
+        let (log_weight, point) = self.nodes.nodes(nodes, coordinate)?;
+        // The tent fold preserves the uniform measure, so `Φ⁻¹` of a folded
+        // coordinate is standard normal.
+        let tangent = Array2::from_shape_fn((self.tangent_dimension, nodes), |(slot, node)| {
+            let (lattice, remaining) = coordinate(q + slot, node);
             standard_normal_quantile_from_tails(
                 lattice.max(f64::EPSILON),
                 remaining.max(f64::EPSILON),
             )
-        };
-        let (log_weight, point) = match &self.nodes {
-            NodeLaw::Truncated(face) => face.nodes(nodes, &coordinate)?,
-            NodeLaw::Projected(face) => {
-                let mut point = Array2::<f64>::zeros((face.readings(), nodes));
-                let mut held = HeldRows::default();
-                for (node, values) in point.columns_mut().into_iter().enumerate() {
-                    face.node((0..q).map(|i| normal(i, node)).collect(), &mut held, values)?;
-                }
-                (vec![0.0; nodes], point)
-            }
-        };
-        // The tent fold preserves the uniform measure, so `Φ⁻¹` of a folded
-        // coordinate is standard normal.
-        let tangent = Array2::from_shape_fn((self.tangent_dimension, nodes), |(slot, node)| {
-            normal(q + slot, node)
         });
         Ok(NodeBlock { log_weight, point, tangent })
     }
@@ -1280,10 +1228,7 @@ impl OrthantRule {
         nodes: usize,
         efficiency: f64,
     ) -> String {
-        let difficulty = match &self.nodes {
-            NodeLaw::Truncated(face) => face.difficulty(covariance, efficiency),
-            NodeLaw::Projected(_) => String::new(),
-        };
+        let difficulty = self.nodes.difficulty(covariance, efficiency);
         format!(
             "the moments of a {}-dimensional constraint face did not reach the certified \
              accuracy: the replicate standard error {error:.3e} still exceeds \

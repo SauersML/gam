@@ -998,7 +998,7 @@ mod tests {
 
     /// `bounded(prior=uniform)` is flat on the coefficient over the box: the
     /// same posterior as the unpenalised boxed `linear()` term, so it must be
-    /// that term and publish its posterior mean (#3479), not a
+    /// that term and publish its truncated posterior mean (#3479), not a
     /// separate latent-logit route whose mode differs from it.
     #[test]
     fn bounded_uniform_prior_is_the_unpenalised_boxed_linear_term() {
@@ -2681,7 +2681,7 @@ enum BoundedPriorChoice {
     /// `prior=uniform`: flat on the coefficient over `[min, max]`. That is the
     /// box-constrained, unpenalised linear coefficient, so the term lowers to
     /// `linear(x, min, max, double_penalty=false)` and publishes that route's
-    /// posterior mean (#2705) instead of a logit-chart mode (#3479).
+    /// truncated posterior mean (#2705) instead of a logit-chart mode (#3479).
     FlatOnBox,
 }
 
