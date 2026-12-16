@@ -2005,6 +2005,89 @@ fn louis_hessian_converges_to_the_computed_curvature_as_the_quadrature_resolves(
     );
 }
 
+/// The forward basis keeps value, slope and curvature where it leaves the hull and
+/// where the end quadratic has taken over, one node gap further out, and it carries
+/// every quadratic exactly on the whole way.
+#[test]
+fn the_forward_basis_joins_its_end_quadratic_smoothly_4594() {
+    for order in [3, 5, 9, 21] {
+        let gh = GaussHermite::new(order).expect("rule");
+        let (edge, inner) = (gh.nodes[order - 1], gh.nodes[order - 2]);
+        for side in [-1.0, 1.0] {
+            for join in [edge, 2.0 * edge - inner] {
+                let near = 1e-9;
+                let (below, above) = (
+                    gh.forward_basis(&[side * (join - near)], 2),
+                    gh.forward_basis(&[side * (join + near)], 2),
+                );
+                for (at, (a, b)) in below.iter().zip(&above).enumerate() {
+                    assert!(
+                        (a - b).abs() < 1e-5 * (1.0 + a.abs()),
+                        "order {order}, side {side}, join {join}, entry {at}: {a} before and {b} after"
+                    );
+                }
+            }
+            for share in [0.0, 0.3, 0.7, 1.0, 1.4] {
+                let x = side * (edge + share * (edge - inner));
+                let basis = gh.forward_basis(&[x], 0);
+                let read: f64 = basis.iter().zip(&gh.nodes).map(|(b, node)| b * (1.0 - 2.0 * node + 0.5 * node * node)).sum();
+                let exact = 1.0 - 2.0 * x + 0.5 * x * x;
+                assert!((read - exact).abs() < 1e-8 * (1.0 + exact.abs()), "order {order} at {x}: {read} vs {exact}");
+            }
+        }
+    }
+}
+
+/// A subject's log marginal has a continuous slope in the loading where an inner
+/// point crosses the hull's edge (the first history) and where the interpolant meets
+/// a bound (the second). Switched at once, those left steps of 5.5e-4 and 5.9e-4 in
+/// these slopes, a hundred times what a fit's inner solve must reach. The values are
+/// an independent implementation's of the same filter.
+#[test]
+fn a_subjects_marginal_has_no_step_in_its_slope_4594() {
+    let times: Vec<f64> = (0..9).map(f64::from).collect();
+    for (order, counts, exposures, expected) in [
+        (5, [1, 1, 0, 0, 0, 0, 1, 1, 1], [0.3, 1.5, 4.0, 1.5, 0.3, 0.3, 4.0, 4.0, 0.3], -12.54031485260915),
+        (7, [1, 1, 1, 0, 0, 0, 0, 0, 1], [0.3, 4.0, 4.0, 0.3, 1.5, 4.0, 1.5, 1.5, 1.5], -12.002922846081987),
+    ] {
+        let nodes = subject(&times, &exposures, &counts.map(|count| vec![f64::from(count)]));
+        let gh = GaussHermite::new(order).expect("rule");
+        let step = 1e-3;
+        let values: Vec<f64> = (0..16)
+            .map(|k| {
+                let loading = 1.3 + step * f64::from(k);
+                subject_marginal(
+                    &SubjectInputs {
+                        nodes: &nodes,
+                        // The prior-mean centring taken back out.
+                        eta0: &[0.2 + 0.5 * loading * loading; 9],
+                        loadings: &[loading],
+                        rates: &[-0.98_f64.ln()],
+                        time_scale: 1.0,
+                        gh: &gh,
+                        continuation_gap: 0.0,
+                        log_normaliser: None,
+                    },
+                    Evaluation::Value,
+                )
+                .expect("marginal")
+                .loglik
+            })
+            .collect();
+        assert!((values[0] - expected).abs() < 1e-8, "order {order}: {} vs {expected}", values[0]);
+        for (k, w) in values.windows(5).enumerate() {
+            // A step `s` of the slope moves this by up to `2 s step`.
+            let fourth = w[0] - 4.0 * w[1] + 6.0 * w[2] - 4.0 * w[3] + w[4];
+            assert!(
+                fourth.abs() / (2.0 * step) < 1e-6,
+                "order {order}: a step of {:.1e} in the slope near loading {}",
+                fourth.abs() / (2.0 * step),
+                1.3 + step * (k + 2) as f64
+            );
+        }
+    }
+}
+
 #[test]
 fn spline_basis_reproduces_cubics_with_a_bounded_operator_norm() {
     let gh = GaussHermite::new(21).expect("rule");

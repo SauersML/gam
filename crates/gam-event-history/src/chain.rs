@@ -326,27 +326,47 @@ impl GaussHermite {
     /// grows like the leading coefficient times the distance to the power
     /// `G−1`. The end quadratic reads three nodal values with bounded
     /// coefficients, so it is exact for every quadratic (every Gaussian
-    /// `ln r`). The two pieces agree in value at the
-    /// hull edge (both interpolate the end node), so the basis is continuous.
+    /// `ln r`). Over one node gap past the edge the basis passes from the first piece
+    /// to the second with two continuous derivatives. An inner point crosses the edge
+    /// as the coefficients move, and a basis with a kink there leaves a step in the
+    /// slope of the marginal likelihood that no Newton solve gets below.
     pub(crate) fn forward_basis(&self, xs: &[f64], order: usize) -> Vec<f64> {
         let (g, points) = (self.order, xs.len());
         let mut basis = self.lagrange_basis(xs, order);
         for (at, x) in xs.iter().enumerate().filter(|_| g >= 3) {
-            let first = if *x < self.nodes[0] {
-                0
-            } else if *x > self.nodes[g - 1] {
-                g - 3
-            } else {
-                continue;
-            };
+            // How many node gaps `x` lies past the edge, on either side.
+            let beyond = [(0, 0, 1), (g - 3, g - 1, g - 2)].into_iter().find_map(|(first, edge, inner)| {
+                let rate = 1.0 / (self.nodes[edge] - self.nodes[inner]);
+                let u = (x - self.nodes[edge]) * rate;
+                (u > 0.0).then_some((first, u, rate))
+            });
+            let Some((first, u, rate)) = beyond else { continue };
             let ends = &self.nodes[first..first + 3];
             let weights = [0, 1, 2].map(|i| {
                 1.0 / (0..3).filter(|&m| m != i).map(|m| ends[i] - ends[m]).product::<f64>()
             });
             let end = product_basis(ends, &weights, &[*x], order);
-            for (slot, value) in basis.iter_mut().skip(at).step_by(points).enumerate() {
-                let (k, i) = (slot / g, slot % g);
-                *value = if (first..first + 3).contains(&i) { end[k * 3 + i - first] } else { 0.0 };
+            // The quadratic's share `u³(10 − 15u + 6u²)`, as Taylor coefficients in `x`.
+            let share = if u < 1.0 {
+                [
+                    u.powi(3) * (10.0 - 15.0 * u + 6.0 * u * u),
+                    30.0 * (u * (1.0 - u)).powi(2) * rate,
+                    30.0 * u * (1.0 - u) * (1.0 - 2.0 * u) * rate.powi(2),
+                    10.0 * (1.0 - 6.0 * u * (1.0 - u)) * rate.powi(3),
+                    15.0 * (2.0 * u - 1.0) * rate.powi(4),
+                ]
+            } else {
+                [1.0, 0.0, 0.0, 0.0, 0.0]
+            };
+            for (k, i) in (0..=order).rev().flat_map(|k| (0..g).map(move |i| (k, i))) {
+                let slot = |k: usize| (k * g + i) * points + at;
+                basis[slot(k)] = (0..=k)
+                    .map(|m| {
+                        let whole = basis[slot(k - m)];
+                        let quadratic = if (first..first + 3).contains(&i) { end[(k - m) * 3 + i - first] } else { 0.0 };
+                        (f64::from(m == 0) - share[m]) * whole + share[m] * quadratic
+                    })
+                    .sum();
             }
         }
         basis
@@ -864,8 +884,10 @@ impl<S: Jet> InnerPoints<S> {
                 }
                 next.extend(readings.into_iter().zip(&bounds).enumerate().map(|(at, (reading, bounds))| {
                     let node = |i: usize| &block[at % stride + stride * i];
-                    let held = bounds.as_ref().and_then(|bounds| bounds.replacement(node, reading.value()));
-                    held.unwrap_or(reading)
+                    match bounds {
+                        Some(bounds) => bounds.hold(node, reading),
+                        None => reading,
+                    }
                 }));
             }
             current = next;
@@ -1031,6 +1053,7 @@ struct ConcaveBounds<'a, S> {
     curvature: &'a S,
     /// Through the pair around the point, or the end pair beyond the hull.
     chord: PairLine,
+    /// Through the pairs on either side of it.
     beside: [Option<PairLine>; 2],
     inside: bool,
 }
@@ -1051,10 +1074,10 @@ impl PairLine {
 }
 
 impl<'a, S: JetField> ConcaveBounds<'a, S> {
-    /// The bounds at `x`; `None` where there is no pair of nodes to bound with.
+    /// The bounds at `x`; `None` on two nodes, where the interpolant is their line.
     fn at(nodes: &'a [f64], x: &'a S, curvature: &'a S) -> Option<Self> {
         let g = nodes.len();
-        if g < 2 {
+        if g < 3 {
             return None;
         }
         let at = x.value();
@@ -1068,16 +1091,27 @@ impl<'a, S: JetField> ConcaveBounds<'a, S> {
         };
         let i = nodes[1..g - 1].partition_point(|&node| node <= at);
         let inside = at >= nodes[0] && at <= nodes[g - 1];
-        let beside = if inside {
-            [i.checked_sub(1).map(line), (i + 2 < g).then(|| line(i + 1))]
-        } else {
-            [None, None]
-        };
+        let beside = [i.checked_sub(1).map(line), (i + 2 < g).then(|| line(i + 1))];
         Some(Self { nodes, x, curvature, chord: line(i), beside, inside })
     }
 
-    /// What replaces the interpolant `value` of the nodal values `f`: `None`
-    /// while it is within `√ε` of its bounds.
+    /// The line through the pair at `pair`, as a bound on `ln r` at the point.
+    fn line<'f>(&self, f: &impl Fn(usize) -> &'f S, pair: usize) -> S
+    where
+        S: 'f,
+    {
+        let left = add_real(self.x, -self.nodes[pair]);
+        let right = add_real(self.x, -self.nodes[pair + 1]);
+        let rise = f(pair + 1).sub(f(pair)).scale(1.0 / (self.nodes[pair + 1] - self.nodes[pair]));
+        f(pair).add(&rise.mul(&left)).add(&self.curvature.mul(&left).mul(&right))
+    }
+
+    /// The interpolant's `reading` of the nodal values `f`, held to its bounds: itself
+    /// up to `√ε` past a bound, and from there on bent towards the bound
+    /// ([`hold_below`]) by a tenth of the room between the bounds at most. The reading
+    /// keeps two continuous derivatives as a point meets a bound; cut off at the bound,
+    /// it would leave a step in the slope of the marginal likelihood, as at the hull's
+    /// edge ([`GaussHermite::forward_basis`]).
     ///
     /// The margin keeps the derivative channels of a resolved value. A function
     /// that is linear along the axis meets its bounds with equality, and there
@@ -1085,35 +1119,59 @@ impl<'a, S: JetField> ConcaveBounds<'a, S> {
     /// atom of zero loading is such a function, and its curvature in the loading
     /// is what the rank decision reads. The margin is fixed because the rounding
     /// grows like `e^{x²/2}` towards the hull edge, where the bounds are needed.
-    fn replacement<'f>(&self, f: impl Fn(usize) -> &'f S, value: f64) -> Option<S>
+    fn hold<'f>(&self, f: impl Fn(usize) -> &'f S, reading: S) -> S
     where
         S: 'f,
     {
-        let own = self.chord.value(&f);
-        let (lower, upper) = if self.inside {
-            let beside = self.beside.iter().flatten().map(|line| (line.value(&f), line.pair)).fold(
-                (f64::INFINITY, self.chord.pair),
-                |least, bound| if bound.0 < least.0 { bound } else { least },
-            );
-            // Nodal values that rounding left short of concave leave no room.
-            (own, if beside.0 < own { (own, self.chord.pair) } else { beside })
-        } else {
-            (f64::NEG_INFINITY, (own, self.chord.pair))
-        };
         let margin = f64::EPSILON.sqrt();
-        let (pair, margin) = if value > upper.0 + margin {
-            (upper.1, margin)
-        } else if value < lower - margin {
-            (self.chord.pair, -margin)
+        let (value, own) = (reading.value(), self.chord.value(&f));
+        let above = |line: &PairLine| value > line.value(&f) + margin;
+        let kept = if self.inside {
+            value >= own - margin && !self.beside.iter().flatten().any(above)
         } else {
-            return None;
+            !above(&self.chord)
         };
-        let left = add_real(self.x, -self.nodes[pair]);
-        let right = add_real(self.x, -self.nodes[pair + 1]);
-        let rise = f(pair + 1).sub(f(pair)).scale(1.0 / (self.nodes[pair + 1] - self.nodes[pair]));
-        let bound = f(pair).add(&rise.mul(&left)).add(&self.curvature.mul(&left).mul(&right));
-        Some(add_real(&bound, margin))
+        if kept {
+            return reading;
+        }
+        let own = self.line(&f, self.chord.pair);
+        let beside: Vec<S> = self.beside.iter().flatten().map(|line| self.line(&f, line.pair)).collect();
+        // The room `1 / Σ 1/(line − chord)`, smooth where the nearer line changes, and
+        // none where the nodal values are collinear or short of concave to rounding.
+        let gaps: Vec<S> = beside.iter().map(|line| line.sub(&own)).collect();
+        let room = if gaps.iter().all(|gap| gap.value() > margin) {
+            recip(&gaps.iter().map(recip).reduce(|sum, term| sum.add(&term)).expect("three nodes have a pair beside any"))
+        } else {
+            own.constant_like(0.0)
+        };
+        let slack = add_real(&room.scale(0.1), margin);
+        if self.inside {
+            let held = beside.iter().fold(reading, |held, line| hold_below(held, &add_real(line, margin), &slack));
+            hold_below(held.neg(), &add_real(&own.neg(), margin), &slack).neg()
+        } else {
+            hold_below(reading, &add_real(&own, margin), &slack)
+        }
     }
+}
+
+/// `value` up to `limit`, and past it `limit + slack·tanh((value − limit)/slack)`,
+/// which agrees with it there in value, slope and curvature.
+fn hold_below<S: JetField>(value: S, limit: &S, slack: &S) -> S {
+    let over = value.sub(limit);
+    if over.value() <= 0.0 {
+        return value;
+    }
+    let over = div(&over, slack);
+    let h = over.value().tanh();
+    let slope = 1.0 - h * h;
+    let bent = over.compose_unary([
+        h,
+        slope,
+        -2.0 * h * slope,
+        slope * (6.0 * h * h - 2.0),
+        h * slope * (16.0 - 24.0 * h * h),
+    ]);
+    limit.add(&slack.mul(&bent))
 }
 
 /// One mark's Poisson node term `y η − Δ e^{η}` with `η = b + Σ_k a_k z_k`,
