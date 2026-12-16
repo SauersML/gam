@@ -39,8 +39,7 @@ jobs:
 
       - uses: ./.github/actions/setup-rust-ci
         with:
-          free-disk-space: "true"
-          cache-targets: "true"
+          cache-targets: "false"
 
       - uses: actions/setup-python@v5
         with:
