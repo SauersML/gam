@@ -1,9 +1,9 @@
 name: gha-run
 
-# fastcheck's overflow (~/.local/bin/fastcheck) on a free runner of this public repository: a check,
-# clippy or test build that would wait for a warm slot on the Mac (ubuntu-22.04, 4 CPUs, 16 GB RAM),
-# and release builds of examples for the Mac (macos-15, Apple silicon, with sccache). COMMAND runs at
-# commit SHA with OUT a directory uploaded as artifact NAME (7 days), which fastcheck downloads.
+# Run COMMAND at commit SHA on a free runner of this public repository, starting
+# from the target directory main last built, so `cargo check -p`, `cargo clippy
+# -p` and `cargo test -p` compile only what the commit changed. OUT is a
+# directory uploaded as artifact NAME (7 days).
 #
 # The repository is public, and so are this workflow's logs and artifacts: commands and inputs come
 # only from public sources (the commit and its diff), never keys, credentials or private data.
@@ -22,10 +22,10 @@ on:
         description: "Shell command run at the commit"
         required: true
       cache:
-        description: "Build cache kind: check, clippy or test for fastcheck's overflow; empty for release builds"
+        description: "Warm target: check, clippy, test, or none for release builds. Empty: read off the command"
         default: ""
       os:
-        description: "Runner: ubuntu-22.04 (default) or macos-15 (Apple silicon: fastcheck's release builds for the Mac)"
+        description: "Runner: ubuntu-24.04 (default) or macos-15 (Apple silicon, with sccache instead of the warm target)"
         default: ""
 
 run-name: gha-run ${{ inputs.name }}
@@ -35,39 +35,32 @@ permissions:
 
 jobs:
   run:
-    runs-on: ${{ inputs.os != '' && inputs.os || 'ubuntu-22.04' }}
+    runs-on: ${{ inputs.os || 'ubuntu-24.04' }}
     timeout-minutes: 355
     env:
       COMMAND: ${{ inputs.command }}
+      KINDS: >-
+        ${{ (contains(inputs.cache || inputs.command, 'check') || contains(inputs.cache || inputs.command, 'clippy')) && 'check' || '' }}
+        ${{ contains(inputs.cache || inputs.command, 'test') && 'test' || '' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ inputs.sha }}
           persist-credentials: false
 
-      # On macOS (fastcheck's release builds) sccache keeps every unchanged crate's objects across
-      # commits, so a build recompiles only what the commit changed; the command sets RUSTC_WRAPPER.
-      - uses: mozilla-actions/sccache-action@v0.0.9
+      # On macOS the command sets RUSTC_WRAPPER, and sccache keeps every
+      # unchanged crate's objects across commits.
+      - uses: mozilla-actions/sccache-action@v0.0.10
         if: runner.os == 'macOS'
-
       - name: Toolchain (rust-toolchain.toml's)
+        if: runner.os == 'macOS' || inputs.cache == 'none'
         run: rustup toolchain install "$(sed -nE 's/^channel = "([^"]+)"/\1/p' rust-toolchain.toml)" --profile minimal
 
-      # One entry per lock file, toolchain and kind of build (release; fastcheck's check, clippy and
-      # test builds): the dependencies, which cost the build most, come from it; the workspace's own
-      # crates rebuild from the commit. An entry per commit would evict the other workflows' caches
-      # from the repository's 10 GB.
-      # Saved (below) only when missing, and for check, clippy and test only by a run named
-      # cache-KIND that builds the whole workspace's dependencies, so a narrow check never stores a
-      # partial cache that every later check would then rebuild around.
-      - uses: actions/cache/restore@v4
-        id: cache
+      # By name, not by path: a commit older than the action still gets it.
+      - uses: SauersML/gam/.github/actions/warm-target@main
+        if: runner.os == 'Linux' && inputs.cache != 'none'
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: gha-run-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}${{ inputs.cache != '' && format('-{0}', inputs.cache) || '' }}${{ runner.os == 'macOS' && '-macos' || '' }}
+          kinds: ${{ env.KINDS }}
 
       - name: Command
         run: |
@@ -75,15 +68,6 @@ jobs:
           export OUT=$PWD/out
           bash -c "$COMMAND" 2>&1 | tee -a out/command.log
           exit "${PIPESTATUS[0]}"
-
-      - uses: actions/cache/save@v4
-        if: always() && steps.cache.outputs.cache-hit != 'true' && (inputs.cache == '' || startsWith(inputs.name, 'cache-'))
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: gha-run-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}${{ inputs.cache != '' && format('-{0}', inputs.cache) || '' }}${{ runner.os == 'macOS' && '-macos' || '' }}
 
       - uses: actions/upload-artifact@v4
         if: always()
