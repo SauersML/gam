@@ -3,8 +3,8 @@
 //! A forecast probability is nonlinear in the coefficients `θ`, so its
 //! posterior mean `E_θ[P(· | data, θ)]` is not the probability at the fitted
 //! `θ̂`, nor at any averaged coefficient. The final probabilities are averaged
-//! over draws from the Gaussian posterior `N(θ̂, V)` the fit publishes, and
-//! every draw carries its own reference evolution and refilters the history.
+//! over draws from the posterior ([`CoefficientPosterior`]), and every draw
+//! carries its own reference evolution and refilters the history.
 //!
 //! A forecast is accurate enough when its numerical error is small beside its
 //! own posterior standard deviation: within the fit's `quadrature_tolerance`
@@ -16,13 +16,14 @@
 //! error changes with the mesh, and halves at best when the cells do. The third
 //! is the standard error of the average.
 //!
-//! Draws come in pairs `θ̂ ± s`, so whatever is odd in `θ − θ̂` cancels from the
-//! mean, and pairs are added until the standard error passes, and with it the
-//! standard error of the reported standard deviation. The mean of a pair varies
-//! no more than a single draw does, so `1 + tolerance⁻²` pairs always resolve
-//! the mean, whatever the number of coefficients, and no more are drawn. Draw
-//! `j` is seeded by `j`: a forecast is reproducible, and forecasts of different
-//! subjects are averaged over the same coefficients.
+//! Draws come in pairs `θ̂ ± s`, so what is odd in `θ − θ̂` cancels from the mean
+//! as far as the posterior is symmetric, and pairs are added until the standard
+//! error passes, and with it the standard error of the reported standard
+//! deviation. The mean of a pair varies no more than a single draw does, so
+//! `1 + tolerance⁻²` pairs always resolve the mean, whatever the number of
+//! coefficients, and no more are drawn. The model carries its draws: a forecast
+//! is reproducible, and forecasts of different subjects are averaged over the
+//! same coefficients.
 //!
 //! A standard deviation read from pairs alone needs `tolerance⁻²/2` of them.
 //! Most of a forecast's variance is that of its linear part, which one pair
@@ -40,6 +41,7 @@ use ndarray::{Array1, Array2, Zip, s};
 use rand::{SeedableRng, rngs::StdRng};
 use rand_distr::{Distribution, StandardNormal};
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -56,31 +58,65 @@ enum Points {
     Drawn,
 }
 
-/// A point `u` and the parameter states at `±u`.
+/// A point `u`, by how much more probable `+u` is than `−u`, and the parameter
+/// states at `±u`.
 struct StatePair {
     point: Array1<f64>,
+    tilt: f64,
     states: [ParameterState; 2],
 }
 
 /// A window's values at `±u`: half their sum and half their difference.
 struct TablePair {
     point: Array1<f64>,
+    tilt: f64,
     even: Array2<f64>,
     odd: Array2<f64>,
 }
 
-/// The coefficient posterior, and the parameter states read from it so far.
-pub(crate) struct PosteriorDraws {
-    /// `√λ_k D v_k` per eigenvalue `λ_k` of the posterior correlation matrix
-    /// the decomposition resolves, as columns, with `D` the coefficients'
-    /// posterior standard deviations.
-    pub(crate) steps: Array2<f64>,
+/// The parameter states read from the posterior so far.
+#[derive(Default)]
+pub(crate) struct PosteriorStates {
     axes: Mutex<Vec<Arc<StatePair>>>,
     drawn: Mutex<Vec<Arc<StatePair>>>,
 }
 
-impl PosteriorDraws {
-    pub(crate) fn of(covariance: &Array2<f64>) -> Result<Self, EventHistoryError> {
+/// The posterior of the coefficients, as a forecast reads it and a saved model
+/// carries it.
+///
+/// Its spread is that of the Gaussian `N(θ̂, V)` the fit publishes. The posterior
+/// of a rare mark's log-rate is not symmetric, though: with `y` events behind it
+/// the Gaussian puts the mean rate too high by a factor of about `e^{1/(2y)}`, by
+/// two fifths at one event and by a tenth at five. Any density is a symmetric one
+/// whose pairs `θ̂ ± s` are weighted by the density at their two ends. So the pairs
+/// are drawn from the Gaussian, and `θ̂ + s` counts more than `θ̂ − s` by
+///
+/// ```text
+/// (p(θ̂+s) − p(θ̂−s)) / (p(θ̂+s) + p(θ̂−s)) = tanh(D³ log p[s, s, s] / 6)
+/// ```
+///
+/// to third order in `s`. At one event that leaves the mean rate a twentieth too
+/// high, at five a hundredth. The smoothing priors have no third derivative, and
+/// Jeffreys' prior has none along a single log-rate and is left out.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct CoefficientPosterior {
+    /// `√λ_k D v_k` per eigenvalue `λ_k` of the posterior correlation matrix
+    /// the decomposition resolves, as columns, with `D` the coefficients'
+    /// posterior standard deviations.
+    pub(crate) steps: Array2<f64>,
+    /// One pair of draws per row: `s = steps · u` at the row `u`.
+    points: Array2<f64>,
+    tilts: Array1<f64>,
+}
+
+impl CoefficientPosterior {
+    /// The posterior with `covariance`, drawn as often as `tolerance` can ask
+    /// for, with `third(v)` the derivative `D³ log p[v, ·, ·]` at the mode.
+    pub(crate) fn of(
+        covariance: &Array2<f64>,
+        tolerance: f64,
+        third: impl Fn(&Array1<f64>) -> Result<Array2<f64>, EventHistoryError>,
+    ) -> Result<Self, EventHistoryError> {
         // The correlations are decomposed, not the covariances: which directions
         // are resolved must not depend on the units of the covariates.
         let scales = covariance.diag().mapv(|variance| if variance > 0.0 { variance.sqrt() } else { 1.0 });
@@ -94,7 +130,41 @@ impl PosteriorDraws {
             step *= value.sqrt();
             step *= &scales;
         }
-        Ok(Self { steps, axes: Mutex::new(Vec::new()), drawn: Mutex::new(Vec::new()) })
+        let pairs = if resolved == 0 { 0 } else { 1 + (1.0 / (tolerance * tolerance)).ceil() as usize };
+        let mut points = Array2::<f64>::zeros((pairs, resolved));
+        for (pair, mut point) in points.rows_mut().into_iter().enumerate() {
+            let mut rng = StdRng::seed_from_u64(pair as u64);
+            point.mapv_inplace(|_: f64| StandardNormal.sample(&mut rng));
+        }
+        let mut cubes = Array1::<f64>::zeros(pairs);
+        for (k, step) in steps.columns().into_iter().enumerate() {
+            let along = steps.t().dot(&third(&step.to_owned())?).dot(&steps);
+            for (cube, point) in cubes.iter_mut().zip(points.rows()) {
+                *cube += point[k] * point.dot(&along.dot(&point));
+            }
+        }
+        Ok(Self { steps, points, tilts: cubes.mapv(|cube| (cube / 6.0).tanh()) })
+    }
+
+    /// Whether this can be the posterior of `width` coefficients.
+    pub(crate) fn fits(&self, width: usize) -> bool {
+        self.steps.nrows() == width
+            && self.points.ncols() == self.steps.ncols()
+            && self.points.nrows() == self.tilts.len()
+            && self.steps.iter().chain(&self.points).all(|x| x.is_finite())
+            && self.tilts.iter().all(|tilt| tilt.abs() <= 1.0)
+    }
+
+    /// The posterior mean of `e^{c · θ}` over its value at the mode, for the
+    /// moves `v = stepsᵀ c`. It is log-normal under the Gaussian; the weights of
+    /// the pairs change it by a ratio that cannot reach minus one.
+    pub(crate) fn mean_exponential(&self, moves: &Array1<f64>) -> f64 {
+        let (mut odd, mut even) = (0.0, 0.0);
+        for (at, tilt) in self.points.dot(moves).iter().zip(&self.tilts) {
+            odd += tilt * at.sinh();
+            even += at.cosh();
+        }
+        (0.5 * moves.dot(moves)).exp() * (1.0 + if even > 0.0 { odd / even } else { 0.0 })
     }
 }
 
@@ -102,33 +172,31 @@ impl EventHistoryPredictor {
     /// The first `count` pairs of posterior states at `points`.
     fn state_pairs(&self, points: Points, count: usize) -> Result<Vec<Arc<StatePair>>, EventHistoryError> {
         let held = match points {
-            Points::Axes => &self.draws.axes,
-            Points::Drawn => &self.draws.drawn,
+            Points::Axes => &self.states.axes,
+            Points::Drawn => &self.states.drawn,
         };
         let lock = || held.lock().unwrap_or_else(PoisonError::into_inner);
         // The states are built outside the lock: a thread that waits for them
         // may be handed another forecast of the same predictor to run.
         let known = lock().len();
         if known < count {
-            let directions = self.draws.steps.ncols();
+            let posterior = &self.document.posterior;
+            let directions = posterior.steps.ncols();
             let built = (known..count)
                 .into_par_iter()
                 .map(|pair| {
-                    let point: Array1<f64> = match points {
-                        Points::Axes => Array1::from_shape_fn(directions, |k| f64::from(k == pair)),
-                        Points::Drawn => {
-                            let mut rng = StdRng::seed_from_u64(pair as u64);
-                            (0..directions).map(|_| StandardNormal.sample(&mut rng)).collect()
-                        }
+                    let (point, tilt) = match points {
+                        Points::Axes => (Array1::from_shape_fn(directions, |k| f64::from(k == pair)), 0.0),
+                        Points::Drawn => (posterior.points.row(pair).to_owned(), posterior.tilts[pair]),
                     };
-                    let step = self.draws.steps.dot(&point);
+                    let step = posterior.steps.dot(&point);
                     let at = |sign: f64| -> Result<ParameterState, EventHistoryError> {
                         let coefficients: Vec<f64> =
                             self.coefficients().iter().zip(&step).map(|(c, s)| c + sign * s).collect();
                         self.state_at(&coefficients)
                     };
                     let states = [at(1.0)?, at(-1.0)?];
-                    Ok(Arc::new(StatePair { point, states }))
+                    Ok(Arc::new(StatePair { point, tilt, states }))
                 })
                 .collect::<Result<Vec<_>, EventHistoryError>>()?;
             let mut pairs = lock();
@@ -150,7 +218,8 @@ impl EventHistoryPredictor {
             .par_iter()
             .map(|pair| {
                 let (plus, minus) = (window.evaluate(&pair.states[0], gh)?, window.evaluate(&pair.states[1], gh)?);
-                Ok(TablePair { point: pair.point.clone(), even: 0.5 * (&plus + &minus), odd: 0.5 * (plus - minus) })
+                let (even, odd) = (0.5 * (&plus + &minus), 0.5 * (plus - minus));
+                Ok(TablePair { point: pair.point.clone(), tilt: pair.tilt, even, odd })
             })
             .collect()
     }
@@ -158,12 +227,12 @@ impl EventHistoryPredictor {
     /// The posterior mean of a forecast window, on a mesh and Gauss-Hermite rule
     /// that resolve it.
     pub(crate) fn posterior_mean(&self, spec: &WindowSpec<'_>) -> Result<Forecast, EventHistoryError> {
-        let directions = self.draws.steps.ncols();
-        let first = if directions == 0 { 0 } else { FIRST_PAIRS };
+        let directions = self.document.posterior.steps.ncols();
         let tolerance = self.quadrature_tolerance();
-        // The mean of a pair varies no more than one draw, so this many pairs
+        // The mean of a pair varies no more than one draw, so all of them
         // resolve every mean, and about half as many a standard deviation.
-        let most = 1 + (1.0 / (tolerance * tolerance)).ceil() as usize;
+        let most = self.document.posterior.points.nrows();
+        let first = FIRST_PAIRS.min(most);
         let mut refinement = 0;
         let mut raised: Option<GaussHermite> = None;
         let mut window = spec.on_mesh(self, refinement)?;
@@ -256,8 +325,9 @@ impl Average {
     /// Over pairs of draws, or at the fitted coefficients alone where the
     /// posterior spreads along no direction.
     ///
-    /// The mean of a pair of squared deviations is `(e − m)² + o²`, with `e` and
-    /// `o` its even and odd part. Given the `slopes` `c` of the odd part along the
+    /// With `e` and `o` a pair's even and odd part and `t` its tilt, its mean is
+    /// `e + t o` and its mean squared deviation from `m` is
+    /// `(e − m)² + 2t(e − m)o + o²`. Given the `slopes` `c` of the odd part along the
     /// directions of the posterior, the variance `|c|²` of `c · u` is known, so
     /// `(c · u)² − |c|²` is taken off: its mean is zero, whatever the slopes, and
     /// what is left to sample is small where the forecast is nearly linear.
@@ -278,7 +348,7 @@ impl Average {
             }
             [mean, square.mapv(f64::sqrt)]
         };
-        let [mean, standard_error] = average(&|pair| pair.even.clone());
+        let [mean, standard_error] = average(&|pair| &pair.even + &(pair.tilt * &pair.odd));
         let known = slopes.iter().fold(zero(), |sum, slope| sum + slope * slope);
         let [variance, variance_error] = average(&|pair| {
             let mut linear = zero();
@@ -286,7 +356,8 @@ impl Average {
                 linear.scaled_add(*u, slope);
             }
             let curved = &pair.even - &mean;
-            &curved * &curved + &pair.odd * &pair.odd - &linear * &linear + &known
+            let crossed = 2.0 * pair.tilt * &curved * &pair.odd;
+            &curved * &curved + &crossed + &pair.odd * &pair.odd - &linear * &linear + &known
         });
         let sd = variance.mapv(|variance| variance.max(0.0).sqrt());
         let sd_error = Zip::from(&variance_error)

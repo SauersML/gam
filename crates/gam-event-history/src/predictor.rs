@@ -27,13 +27,13 @@ use super::family::{
     EventHistoryFit, ReferenceLawShape, ReferenceTables, RiskSetCentring, atom_rates_of,
     reference_law, reference_normalisers,
 };
-use super::posterior::PosteriorDraws;
+use super::posterior::{CoefficientPosterior, PosteriorStates};
 use gam_problem::saved_model::{
     SavedModelError, read_saved_model_file, read_saved_model_text, saved_model_text,
     write_saved_model,
 };
 use gam_terms::smooth::TermCollectionSpec;
-use ndarray::{Array1, Array2};
+use ndarray::Array1;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -70,8 +70,7 @@ pub(crate) struct PredictorDocument {
     /// The reference evolution at the coefficients, carrying the reference
     /// population's grid and profiles.
     centring: Option<RiskSetCentring>,
-    /// The posterior covariance of the coefficients, `width × width`.
-    pub(crate) posterior_covariance: Array2<f64>,
+    pub(crate) posterior: CoefficientPosterior,
 }
 
 /// An event-history model as a prediction reads it: nothing of the training
@@ -84,7 +83,7 @@ pub struct EventHistoryPredictor {
     pub(crate) block_offsets: Vec<usize>,
     /// The state at the fitted coefficients.
     pub(crate) fitted: ParameterState,
-    pub(crate) draws: PosteriorDraws,
+    pub(crate) states: PosteriorStates,
 }
 
 /// One global parameter state a prediction conditions on, and the reference
@@ -156,14 +155,17 @@ impl EventHistoryPredictor {
         }
         // The covariance `predict()` reads everywhere else: with the
         // uncertainty of the smoothing parameters where the fit resolved it.
-        let posterior_covariance = fit
+        let covariance = fit
             .fit
             .beta_covariance_corrected()
             .or_else(|| fit.fit.beta_covariance())
-            .cloned()
             .ok_or_else(|| EventHistoryError::Fit {
                 reason: "the fit publishes no posterior covariance of its coefficients to average a forecast over".to_string(),
             })?;
+        let posterior = CoefficientPosterior::of(covariance, fit.family.quadrature_tolerance(), |direction| {
+            let change = fit.family.directional_hessian(&fit.fit.block_states, direction);
+            change.map(|change| -change).map_err(|reason| EventHistoryError::Fit { reason })
+        })?;
         Self::derive(PredictorDocument {
             mark_names: cohort.mark_names.clone(),
             mark_kinds: fit.mark_kinds.clone(),
@@ -182,7 +184,7 @@ impl EventHistoryPredictor {
             gauss_hermite_order: fit.family.gauss_hermite().order,
             quadrature_tolerance: fit.family.quadrature_tolerance(),
             centring: fit.centring.clone(),
-            posterior_covariance,
+            posterior,
         })
         .map_err(|error| EventHistoryError::Fit { reason: error.to_string() })
     }
@@ -228,11 +230,11 @@ impl EventHistoryPredictor {
             block_offsets.push(block_offsets[block_offsets.len() - 1] + width);
         }
         let width = block_offsets[blocks];
-        if document.coefficients.len() != width || document.posterior_covariance.dim() != (width, width) {
+        if document.coefficients.len() != width || !document.posterior.fits(width) {
             return Err(inconsistent(format!(
-                "a saved event-history model's blocks are {width} coefficients wide, and it holds {} with a {:?} posterior covariance",
+                "a saved event-history model's blocks are {width} coefficients wide, and it holds {} with a posterior of {}",
                 document.coefficients.len(),
-                document.posterior_covariance.dim()
+                document.posterior.steps.nrows()
             )));
         }
         let refused = |error: EventHistoryError| inconsistent(error.to_string());
@@ -261,10 +263,9 @@ impl EventHistoryPredictor {
             }
             None => None,
         };
-        let draws = PosteriorDraws::of(&document.posterior_covariance).map_err(refused)?;
         let mut fitted = uncentred_state(&document, &block_offsets, &document.coefficients);
         fitted.centring = document.centring.clone();
-        Ok(Self { document, gh, reference, block_offsets, fitted, draws })
+        Ok(Self { document, gh, reference, block_offsets, fitted, states: PosteriorStates::default() })
     }
 
     /// The parameter state at a coefficient vector, with the reference

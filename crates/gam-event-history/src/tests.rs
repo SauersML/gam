@@ -15,7 +15,7 @@ use super::family::{
     RankStart, fit_event_history, fit_event_history_formulas,
 };
 use super::forecast::{ForecastRequest, FutureSegment, PopulationForecastRequest, SpellPit, pit_uniform_distance};
-use super::posterior::PosteriorDraws;
+use super::posterior::CoefficientPosterior;
 use super::predictor::EventHistoryPredictor;
 use super::marginal::{Coefficients, Evaluation, SubjectInputs, SubjectOutput, subject_marginal};
 use super::scalar::{Jet, OneSeed, Rows, TwoSeed};
@@ -3143,13 +3143,20 @@ fn predictor_of(fit: &EventHistoryFit, cohort: &EventHistoryCohort) -> EventHist
     EventHistoryPredictor::of(fit, cohort).expect("a predictor of the fit")
 }
 
+/// A Gaussian posterior of the coefficients.
+fn gaussian(covariance: &Array2<f64>) -> CoefficientPosterior {
+    let tolerance = EventHistorySpec::new(Vec::new()).quadrature_tolerance;
+    let symmetric = |direction: &Array1<f64>| Ok(Array2::zeros((direction.len(), direction.len())));
+    CoefficientPosterior::of(covariance, tolerance, symmetric).expect("a posterior")
+}
+
 /// The predictor of a fit with a posterior that spreads nowhere: it forecasts
 /// at the fitted coefficients, where the fixtures have closed forms, and
 /// resolves them to `√ε`.
 fn at_the_fit(fit: &EventHistoryFit, cohort: &EventHistoryCohort) -> EventHistoryPredictor {
     let mut predictor = predictor_of(fit, cohort);
     let width = predictor.coefficients().len();
-    predictor.draws = PosteriorDraws::of(&Array2::zeros((width, width))).expect("no directions");
+    predictor.document.posterior = gaussian(&Array2::zeros((width, width)));
     predictor
 }
 
@@ -3341,7 +3348,7 @@ fn a_forecast_under_a_very_wide_posterior_accounts_for_everyone() {
     for d in 0..2 {
         covariance[[d, d]] = 25.0;
     }
-    predictor.draws = PosteriorDraws::of(&covariance).expect("two directions");
+    predictor.document.posterior = gaussian(&covariance);
     let f = constant_hazard_population(&predictor, &[1.0 / (rates[0] + rates[1])]);
     let mass = f.survival[0] + f.expected_counts[[0, 0]] + f.expected_counts[[0, 1]];
     assert!((mass - 1.0).abs() < 1e-12, "survival and terminal incidences average to {mass}");
@@ -3355,7 +3362,7 @@ fn a_forecast_under_a_very_wide_posterior_accounts_for_everyone() {
 fn a_coefficient_in_small_units_keeps_its_posterior_direction() {
     let draws = |unit: f64| {
         let covariance = array![[1.0, 0.5 * unit], [0.5 * unit, unit * unit]];
-        PosteriorDraws::of(&covariance).expect("two directions").steps
+        gaussian(&covariance).steps
     };
     let (small, one) = (draws(1e-9), draws(1.0));
     assert_eq!(small.ncols(), 2);
@@ -3386,8 +3393,7 @@ fn a_forecast_is_the_posterior_mean_of_its_probability_2964() {
     for (d, sd) in sds.iter().enumerate() {
         covariance[[d, d]] = sd * sd;
     }
-    predictor.draws = PosteriorDraws::of(&covariance).expect("two directions");
-    predictor.document.posterior_covariance = covariance;
+    predictor.document.posterior = gaussian(&covariance);
     // A log-rate with posterior sd s has mean rate `r exp(s²/2)`.
     let baseline = predictor.baseline_rates(array![[0.0, 1.0]].view(), 0).expect("baseline rates");
     for d in 0..2 {
@@ -3435,6 +3441,37 @@ fn a_forecast_is_the_posterior_mean_of_its_probability_2964() {
         assert!((mass - 1.0).abs() < 1e-12, "survival and terminal incidences average to {mass}");
     }
     assert!(survival_mean(65, elapsed[0]) < (-1.0_f64).exp() && survival_mean(65, elapsed[1]) > (-4.0_f64).exp());
+}
+
+/// A rare mark's forecast has the mean of the rate's own posterior, which is
+/// not Gaussian on the log scale.
+///
+/// With three events over an exposure `E` and a flat prior on the log-rate, the
+/// rate is Gamma(3, E): a recurrent mark is expected `3t/E` times by `t`, with
+/// standard deviation `√3 t/E`. The Gaussian at the mode expects `e^{1/6}`, 18 %,
+/// more. Weighting the two ends of every pair of draws has to take away two
+/// thirds of that.
+#[test]
+fn a_rare_marks_forecast_has_the_mean_of_its_rates_posterior() {
+    install_diagnostic_logger();
+    let mut cohort = competing_risks_cohort(66);
+    let mut seen = 0;
+    for subject in &mut cohort.subjects {
+        subject.events.retain(|event| {
+            seen += usize::from(event.mark == 2);
+            event.mark != 2 || seen <= 3
+        });
+    }
+    assert!(seen > 3, "the fixture must have had more than three events");
+    let exposure: f64 = cohort.subjects.iter().map(|subject| subject.exit - subject.entry).sum();
+    let fit = fit_event_history(&mut cohort, &EventHistorySpec::new(vec![intercept_only_spec()])).expect("fit");
+    assert_eq!(fit.rank(), 0, "the constant-hazard fixture must be rank zero: {:?}", fit.rank_path);
+    assert!((fit.mark_coefficients(2)[0].exp() * exposure / 3.0 - 1.0).abs() < 1e-4);
+    let predictor = predictor_of(&fit, &cohort);
+    let mean = predictor.baseline_rates(array![[0.0, 1.0]].view(), 0).expect("baseline rates")[[0, 2]] * exposure;
+    emit(&format!("[rare mark] {seen} events cut to 3: mean rate {mean:.4}/E, 3 exact, {:.4} log-normal", 3.0 * (1.0_f64 / 6.0).exp()));
+    let excess = 3.0 * ((1.0_f64 / 6.0).exp() - 1.0);
+    assert!((mean - 3.0).abs() < excess / 3.0, "mean rate {mean}/E for 3/E");
 }
 
 /// A saved predictor forecasts what the fit it came from forecasts, bit for
