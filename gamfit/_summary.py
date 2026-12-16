@@ -134,7 +134,8 @@ class Summary:
         and ``ref_df`` its number of coordinates, which is its null mean; the
         p-value also uses the direction of the score.
         For the levels of a balanced factor it is the analysis-of-variance ``F``
-        test. A row has ``edf_rank_bound``, the reason in words, when the fit could not
+        test. With few groups, a term that is constant within groups gets a p-value
+        that is too small when the ``edf`` of the group is near zero. A row has ``edf_rank_bound``, the reason in words, when the fit could not
         certify that ``edf`` lies between 0 and the rank of its penalty; ``edf`` and
         :attr:`edf_total` are then the computed values, whatever they are. A term with no valid
         p-value has no ``chi_sq`` or ``p_value`` and carries a

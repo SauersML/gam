@@ -30,9 +30,15 @@ for row in model.summary().basis_checks:
 - **The other terms** do not matter either, neither their curves nor how strongly they
   were smoothed. The price is some power: whatever the term shares with the others
   counts for neither, so a real effect needs more rows when the other terms have many
-  coefficients. Groups are the exception: a covariate that is constant within groups
-  is judged against the variation between groups. In a model with a second formula,
-  that p-value can be too small when there are few groups.
+  coefficients.
+- **A covariate that is constant within groups** is judged against the variation
+  between the groups. With few groups its p-value can be too small. In 3,000 simulated
+  datasets of 100 rows without an effect, 7.7% of the p-values of such a smooth were
+  below 0.05 with 10 groups, and 6.1% with 20. The excess comes from fits that put the
+  variance between groups at zero, which you see as an `edf` near zero for the group.
+  Don't rely on the p-value then. With groups of equal size, a fit to one average row
+  per group avoids the problem. In a model with a second formula, few groups can make
+  the p-value too small in other fits too.
 - **Linear terms** are shrunk by default, so they get the same test, reported as a
   signed value. Unpenalized coefficients get the usual t or z test.
 - **Expectile regression** has no likelihood, so its p-values are approximate. Far
