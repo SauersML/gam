@@ -73,20 +73,10 @@ on:
   # several commits an hour. Per-push would queue runs faster than they finish
   # and starve the push gate that everyone actually reads.
   #
-  # Twice daily, matching `python-contracts.yml`'s 12-hourly precedent for a
-  # full-suite lane rather than inventing a new policy: `build` is capped at 330
-  # minutes and `rust-test` at 360, so a 12-hour period cannot overlap itself
-  # even in the worst case, while 6-hourly could. 01:00/13:00 UTC are chosen to
-  # miss every other builder — `rust-archive` 02:00, `fuzz` 03:00, `benchmark`
-  # 04:00, `docs` 05:00, `wheel-nightly` every 4h from 00:00, `python-contracts`
-  # and `reference-quality` at 00:00/12:00 — so the two heaviest cargo lanes
-  # never contend for the same cache or the same runners.
-  #
-  # Nothing else needs to change for a scheduled run: `github.event.inputs.shards`
-  # evaluates to the empty string on a `schedule` event, and the `setup` job's
-  # planner already falls back to 10 when it is not a positive integer.
+  # Once a day, and only when the code changed (changed-code-gate.yml): one run
+  # costs over 30 runner hours.
   schedule:
-    - cron: "0 1,13 * * *"
+    - cron: "0 1 * * *"
   workflow_dispatch:
     inputs:
       shards:
@@ -1400,35 +1390,8 @@ jobs:
           python tests/integration_marginal_slope.py
           python tests/integration_pit_pipeline.py
 
-      - name: Run full Python test suite (all Python tests in tests/)
-        if: ${{ !cancelled() }}
-        # SPEC 16 (no XFAIL): red is red. Files documenting still-open engine
-        # bugs stand red here and the JOB reports red with them — a green job
-        # over failing tests is the workflow-level XFAIL pattern SPEC 16
-        # forbids. Collection errors abort loudly for the same reason: a file
-        # that cannot even import is the loudest failure, not one to skip
-        # past. Nothing gates pushes to main; this status is pure signal.
-        # Runs LAST (after the release-CLI build) so the CLI-driven
-        # `*_test.py` repros actually execute instead of capability-skipping
-        # on the missing binary, and so its failure hides no other step.
-        # `--timeout=300`: without a per-test bound this step can wedge the
-        # whole job indefinitely, and one test doing so costs every measurement
-        # after it plus the JUnit upload the aggregate reads. Observed directly
-        # on run 30339488124, which sat in THIS step for over 3.5 hours; the
-        # steps above it had already finished in ~40 minutes. It had never been
-        # noticed because the job used to die at the FFI parity step and never
-        # reached here at all (the sequencing bug fixed in 414888eb3) — removing
-        # that blindfold is what exposed this.
-        #
-        # 300 s and `-n auto` are copied deliberately from `python-contracts.yml`'s
-        # #1512 triage step, which runs the SAME `pytest tests/` on the same
-        # wheel and completes in 20-30 minutes. Two workflows running one command
-        # should not disagree about whether it is allowed to hang.
-        run: |
-          python -m pytest tests/ \
-            -m "not slow and not static_typing" \
-            -n auto --timeout=300 \
-            --tb=short -q --junitxml=python-reports/full_suite.xml
+      # `pytest tests/` as a whole runs in python-contracts.yml, once a day on the
+      # same wheel. A second copy here ran this job into its 6 h limit.
 
       # Turn this job's measurements into ONE log in the same row format the
       # aggregate already parses for nextest shards, so Python failures become

@@ -1,0 +1,45 @@
+name: Warm test target
+
+# Keeps the target directory that gha-run.yml and focused-rust-proof.yml start
+# `cargo test` from: every library crate and dependency in the test profile, at
+# the newest main. The root crate reaches all of them and has no tests of its
+# own, so this compiles no large test program. The `cargo check` counterpart is
+# saved by cross-check.yml. A running build is never cancelled, and only the
+# newest waiting push follows it.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/**'
+      - 'src/**'
+      - 'build.rs'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.github/actions/*warm-target/**'
+      - '.github/workflows/warm-target.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: warm-target
+  cancel-in-progress: false
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  test:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/warm-target
+        with:
+          kinds: test
+          same-lock: 'true'
+      - run: cargo test --locked -p gam --lib --no-run
+      - uses: ./.github/actions/save-warm-target
+        with:
+          kind: test
