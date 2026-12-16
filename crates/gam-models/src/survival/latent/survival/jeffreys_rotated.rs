@@ -1,4 +1,4 @@
-//! The latent-survival Jeffreys information derivatives in a Jeffreys drift basis (#2992).
+//! The Jeffreys information derivatives of both latent families in a Jeffreys drift basis (#2992).
 //!
 //! The outer Jeffreys drift reads the first, second and third information derivatives along
 //! every coefficient axis only as rows `vec(sym(Uᵀ D[e_a] U))` in its drift basis `U` (`p × r`).
@@ -20,7 +20,7 @@ use ndarray::ArrayView2;
 
 /// The kernel the dense pullback reads: its diagonal and upper triangle, mirrored.
 ///
-/// `LatentSurvivalFamily::add_pullback_primary_hessian` reads `F[a, b]` only for `a ≤ b`, so
+/// `LatentWindowFamily::add_primary_information` reads `F[a, b]` only for `a ≤ b`, so
 /// the congruence `Y_iᵀ F Y_i` is formed from the same entries.
 fn upper_mirrored(kernel: &Array2<f64>) -> Array2<f64> {
     Array2::from_shape_fn(kernel.dim(), |(a, b)| {
@@ -45,30 +45,27 @@ fn symmetrized_axis_rows(rows: &mut Array2<f64>, r: usize) {
     }
 }
 
-impl LatentSurvivalFamily {
+/// The information derivatives of a latent window family, read in a Jeffreys drift basis.
+pub(super) trait LatentRotatedJeffreys: LatentWindowFamily {
     /// The rows `X_i[γ, ·]` of a data row's primary Jacobian, each over the joint coefficients:
-    /// the four time design rows on the time slice, the mean design row on the mean slice, and
+    /// the moving time design rows on the time slice, the mean design row on the mean slice, and
     /// the log-σ unit where σ is estimated. `row_primary_direction_from_flat` is this matrix
     /// applied to a direction.
-    pub(super) fn row_primary_jacobian(
+    fn row_primary_jacobian(
         &self,
         row_idx: usize,
         slices: &LatentSurvivalJointSlices,
     ) -> Result<Array2<f64>, String> {
         let mut jacobian = Array2::<f64>::zeros((LATENT_SURVIVAL_PRIMARY_DIM, slices.total));
-        for (primary, design) in [
-            (LATENT_SURVIVAL_PRIMARY_Q_ENTRY, &self.x_time_entry),
-            (LATENT_SURVIVAL_PRIMARY_Q_EXIT, &self.x_time_exit),
-            (LATENT_SURVIVAL_PRIMARY_QDOT_EXIT, &self.x_time_derivative_exit),
-            (LATENT_SURVIVAL_PRIMARY_Q_RIGHT, &self.x_time_right),
-        ] {
+        for primary in 0..Self::MOVING_TIMES {
             jacobian
                 .slice_mut(s![primary, slices.time.clone()])
-                .assign(&design.row(row_idx));
+                .assign(&self.time_design(primary).row(row_idx));
         }
-        let mean_row = self.x_mean.try_row_chunk(row_idx..row_idx + 1).map_err(|error| {
+        let mean_row = self.mean_design().try_row_chunk(row_idx..row_idx + 1).map_err(|error| {
             format!(
-                "latent survival rotated Jeffreys rows: mean design row {row_idx} is unavailable: {error}"
+                "{} rotated Jeffreys rows: mean design row {row_idx} is unavailable: {error}",
+                Self::LABEL
             )
         })?;
         jacobian
@@ -81,8 +78,8 @@ impl LatentSurvivalFamily {
     }
 
     /// Rows `vec(sym(Uᵀ D_k[e_a] U))` of `count` joint-Hessian derivatives `D_k`, each with a row
-    /// kernel linear in one primary seed. `lift(k, ·)` returns `D_k`'s kernel `F_{i,γ}` along the
-    /// primary `e_γ`; `channel` names it in refusals.
+    /// kernel linear in one primary seed. `lift(k, i, ·, e_γ)` returns `D_k`'s kernel `F_{i,γ}`
+    /// along the primary `e_γ`; `channel` names it in refusals.
     ///
     /// Each row is built once for all `count` derivatives. A primary its design never touches
     /// contributes to no axis and is not lifted, as in the dense builders.
@@ -92,20 +89,17 @@ impl LatentSurvivalFamily {
         basis: ArrayView2<'_, f64>,
         count: usize,
         channel: &str,
-        lift: impl Fn(usize, LatentSurvivalPrimaryLift<'_>) -> Result<Array2<f64>, String> + Sync,
+        lift: impl Fn(usize, usize, &LatentRowKernel<'_>, &Array1<f64>) -> Result<Array2<f64>, String>
+        + Sync,
     ) -> Result<Vec<Array2<f64>>, String> {
-        let weights = ValidatedLikelihoodWeights::new(&self.weights, "latent-survival")
-            .map_err(String::from)?;
-        let (q_entry, q_exit, qdot_exit, mu) = self.split_time_eta(block_states)?;
-        let q_right = self.time_q_right(block_states)?;
-        let sigma = self.latent_sd(block_states)?;
         let slices = self.joint_slices();
         let total = slices.total;
         let (basis_rows, r) = basis.dim();
         if basis_rows != total {
             return Err(format!(
-                "latent survival rotated {channel} rows: a Jeffreys basis of {basis_rows} rows for \
-                 {total} joint coefficients"
+                "{} rotated {channel} rows: a Jeffreys basis of {basis_rows} rows for {total} \
+                 joint coefficients",
+                Self::LABEL
             ));
         }
         let live_primaries = if slices.log_sigma.is_some() {
@@ -113,54 +107,21 @@ impl LatentSurvivalFamily {
         } else {
             LATENT_SURVIVAL_PRIMARY_LOG_SIGMA
         };
-        let seeds: Vec<Array1<f64>> = (0..LATENT_SURVIVAL_PRIMARY_DIM)
-            .map(|gamma| {
-                let mut seed = Array1::<f64>::zeros(LATENT_SURVIVAL_PRIMARY_DIM);
-                seed[gamma] = 1.0;
-                seed
-            })
-            .collect();
-        let mut rows = deterministic_latent_survival_row_reduction(
-            self.event_target.len(),
+        let mut rows = self.reduce_rows(
+            block_states,
             || vec![Array2::<f64>::zeros((total, r * r)); count],
-            |row_idx, acc| {
-                let wi = weights.at(row_idx);
-                if wi == 0.0 {
-                    return Ok(());
-                }
+            |row_idx, weight, row_kernel, acc| {
                 let jacobian = self.row_primary_jacobian(row_idx, &slices)?;
                 let projected = jacobian.dot(&basis);
-                let row = self.build_row_at(
-                    row_idx,
-                    q_entry[row_idx],
-                    q_exit[row_idx],
-                    qdot_exit[row_idx],
-                    q_right[row_idx],
-                )?;
-                let point = LatentSurvivalPrimaryPoint {
-                    q_entry: q_entry[row_idx],
-                    q_exit: q_exit[row_idx],
-                    qdot_exit: qdot_exit[row_idx],
-                    q_right: q_right[row_idx],
-                    mu: mu[row_idx],
-                    sigma,
-                };
                 for gamma in 0..live_primaries {
                     let loading = jacobian.row(gamma);
                     if loading.iter().all(|&value| value == 0.0) {
                         continue;
                     }
                     for (index, target) in acc.iter_mut().enumerate() {
-                        let kernel = lift(
-                            index,
-                            LatentSurvivalPrimaryLift {
-                                row_idx,
-                                row: &row,
-                                point,
-                                primary: &seeds[gamma],
-                            },
-                        )?;
-                        let weighted = checked_weighted_row_matrix(wi, &kernel, row_idx, channel)?;
+                        let kernel = lift(index, row_idx, row_kernel, &primary_axis(gamma))?;
+                        let weighted =
+                            checked_weighted_row_matrix(weight, &kernel, row_idx, channel)?;
                         let reduced = projected.t().dot(&upper_mirrored(&weighted)).dot(&projected);
                         for (axis, &value) in loading.iter().enumerate() {
                             if value == 0.0 {
@@ -192,117 +153,69 @@ impl LatentSurvivalFamily {
     }
 
     /// `{vec(sym(Uᵀ Hdot[e_a] U))}` from one row pass.
-    pub(super) fn first_directional_rotated_axis_rows(
+    fn first_directional_rotated_axis_rows(
         &self,
         block_states: &[ParameterBlockState],
         basis: ArrayView2<'_, f64>,
     ) -> Result<Array2<f64>, String> {
-        let include_log_sigma = self.joint_slices().log_sigma.is_some();
-        self.rotated_axis_rows_from_primary_lifts(block_states, basis, 1, "contracted third", |_, lift| {
-            latent_survival_row_primary_third_contracted(
-                &self.quadctx,
-                lift.row,
-                lift.point,
-                lift.primary,
-                include_log_sigma,
-            )
-            .map_err(String::from)
-        })?
+        self.rotated_axis_rows_from_primary_lifts(
+            block_states,
+            basis,
+            1,
+            "contracted third",
+            |_, _, kernel, primary| Ok(kernel.third(primary)?),
+        )?
         .pop()
-        .ok_or_else(|| "latent survival rotated dH: the row pass returned no rows".to_string())
+        .ok_or_else(|| format!("{} rotated dH: the row pass returned no rows", Self::LABEL))
     }
 
     /// `{vec(sym(Uᵀ H²[δ_k, e_a] U))}` for every direction `δ_k` of a batch, from one row pass
     /// with each row built once.
-    pub(super) fn second_directional_rotated_axis_rows_each(
+    fn second_directional_rotated_axis_rows_each(
         &self,
         block_states: &[ParameterBlockState],
         directions: &[Array1<f64>],
         basis: ArrayView2<'_, f64>,
     ) -> Result<Vec<Array2<f64>>, String> {
-        let slices = self.joint_slices();
-        if let Some(direction) = directions.iter().find(|direction| direction.len() != slices.total) {
-            return Err(format!(
-                "latent survival rotated d2H direction length mismatch: got {}, expected {}",
-                direction.len(),
-                slices.total
-            ));
-        }
-        let include_log_sigma = slices.log_sigma.is_some();
+        let slices = self.slices_for(&directions.iter().collect::<Vec<_>>())?;
         self.rotated_axis_rows_from_primary_lifts(
             block_states,
             basis,
             directions.len(),
             "contracted fourth",
-            |index, lift| {
+            |index, row, kernel, primary| {
                 let direction =
-                    self.row_primary_direction_from_flat(lift.row_idx, &slices, &directions[index]);
-                latent_survival_row_primary_fourth_contracted(
-                    &self.quadctx,
-                    lift.row,
-                    lift.point,
-                    &direction,
-                    lift.primary,
-                    include_log_sigma,
-                )
-                .map_err(String::from)
+                    self.row_primary_direction_from_flat(row, &slices, &directions[index]);
+                Ok(kernel.fourth(&direction, primary)?)
             },
         )
     }
 
     /// `{vec(sym(Uᵀ D³H[u, v, e_a] U))}` from one row pass.
-    pub(super) fn third_directional_rotated_axis_rows(
+    fn third_directional_rotated_axis_rows(
         &self,
         block_states: &[ParameterBlockState],
         d_beta_u_flat: &Array1<f64>,
         d_beta_v_flat: &Array1<f64>,
         basis: ArrayView2<'_, f64>,
     ) -> Result<Array2<f64>, String> {
-        let slices = self.joint_slices();
-        if d_beta_u_flat.len() != slices.total || d_beta_v_flat.len() != slices.total {
-            return Err(format!(
-                "latent survival rotated d3H direction length mismatch: got {} and {}, expected {}",
-                d_beta_u_flat.len(),
-                d_beta_v_flat.len(),
-                slices.total
-            ));
-        }
-        let include_log_sigma = slices.log_sigma.is_some();
-        self.rotated_axis_rows_from_primary_lifts(block_states, basis, 1, "contracted fifth", |_, lift| {
-            let direction_u = self.row_primary_direction_from_flat(lift.row_idx, &slices, d_beta_u_flat);
-            let direction_v = self.row_primary_direction_from_flat(lift.row_idx, &slices, d_beta_v_flat);
-            latent_survival_row_primary_fifth_contracted(
-                &self.quadctx,
-                lift.row,
-                lift.point,
-                &direction_u,
-                &direction_v,
-                lift.primary,
-                include_log_sigma,
-            )
-            .map_err(String::from)
-        })?
+        let slices = self.slices_for(&[d_beta_u_flat, d_beta_v_flat])?;
+        self.rotated_axis_rows_from_primary_lifts(
+            block_states,
+            basis,
+            1,
+            "contracted fifth",
+            |_, row, kernel, primary| {
+                Ok(kernel.fifth(
+                    &self.row_primary_direction_from_flat(row, &slices, d_beta_u_flat),
+                    &self.row_primary_direction_from_flat(row, &slices, d_beta_v_flat),
+                    primary,
+                )?)
+            },
+        )?
         .pop()
-        .ok_or_else(|| "latent survival rotated d3H: the row pass returned no rows".to_string())
+        .ok_or_else(|| format!("{} rotated d3H: the row pass returned no rows", Self::LABEL))
     }
 }
 
-impl crate::custom_family::JeffreysRotatedFirstDerivative for LatentSurvivalFamily {
-    /// The rows `vec(sym(Uᵀ Hdot[e_a] U))` from each row's third-order primary lifts, so the `p`
-    /// dense axis matrices are never formed (#2992).
-    fn first_directional_rotated_all_axes(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        basis: ArrayView2<'_, f64>,
-    ) -> Result<Array2<f64>, String> {
-        if specs.len() != block_states.len() {
-            return Err(format!(
-                "first_directional_rotated_all_axes: {} parameter-block specs for {} block states",
-                specs.len(),
-                block_states.len()
-            ));
-        }
-        self.first_directional_rotated_axis_rows(block_states, basis)
-    }
-}
+impl<F: LatentWindowFamily> LatentRotatedJeffreys for F {}
