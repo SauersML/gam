@@ -35,6 +35,10 @@ pub(crate) use gam::inference::model_payload_builders::{
 
 pub(crate) use gam_predict::input::build_transformation_normal_observed_scores;
 
+pub(crate) use gam::families::multinomial::SAVED_MULTINOMIAL_KIND;
+
+pub(crate) use gam_predict::response_geometry::SAVED_RESPONSE_GEOMETRY_KIND;
+
 pub(crate) use gam_predict::{
     InferenceCovarianceMode, PredictOptions, Prediction,
     conformal_routes::{full_conformal_prediction, split_conformal_prediction}, predict_table,
@@ -100,6 +104,8 @@ mod model_summary;
 mod multinomial_cli;
 #[path = "main/prediction_csv.rs"]
 mod prediction_csv;
+#[path = "main/response_geometry_cli.rs"]
+mod response_geometry_cli;
 #[path = "main/run_compare.rs"]
 mod run_compare;
 #[path = "main/run_diagnose.rs"]
@@ -130,6 +136,7 @@ pub(crate) use model_build::*;
 pub(crate) use model_summary::*;
 pub(crate) use multinomial_cli::*;
 pub(crate) use prediction_csv::*;
+pub(crate) use response_geometry_cli::*;
 pub(crate) use run_compare::*;
 pub(crate) use run_diagnose::*;
 pub(crate) use run_partial_effect::*;

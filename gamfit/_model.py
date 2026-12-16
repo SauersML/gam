@@ -214,13 +214,13 @@ class Model:
             the conditional one (a fit certified at an infinite-smoothing rail,
             for instance) — and the result names the resolved definition in
             ``covariance_source``. Read
-            whenever ``interval`` is set, for every family — including the
+            with a numeric ``interval`` and with ``calibration``, for every family — including the
             curved-inverse-link families (binomial / Bernoulli) whose default
             point is the posterior mean: the mode shapes the reported SE and the
             credible bounds, while the posterior-mean point itself always
             integrates the conditional posterior and is unaffected.
         observation_interval : bool, default False
-            When ``True`` (and ``interval`` is set), the output also gains
+            When ``True``, with a numeric ``interval``, the output also gains
             ``observation_lower`` / ``observation_upper`` columns — the
             response-scale *prediction* interval
             ``Var(y_new|x) = Var(mu_hat) + Var(Y|mu)`` — for families that
@@ -228,7 +228,7 @@ class Model:
             Tweedie, and binomial/Bernoulli via the conditional ``p(1-p)``
             variance). The credible ``posterior_mean_lower`` /
             ``posterior_mean_upper`` are left
-            untouched.
+            untouched. A weighted model needs its weight column in ``data``.
         return_type : {"dict", "pandas", "numpy", "polars", "pyarrow"}, optional
             Force a specific output container. ``None`` (default) mirrors the
             shape of ``data`` (and the training table where unambiguous).
@@ -317,7 +317,19 @@ class Model:
                     'interval="conformal" requires exactly one of training_data= '
                     "(exact full conformal) or calibration= (split conformal)"
                 )
+            if observation_interval:
+                raise FormulaError(
+                    'interval="conformal" is the band for a new observation; '
+                    "leave out observation_interval="
+                )
+            if time_grid is not None:
+                raise FormulaError('interval="conformal" takes no time_grid=')
             if training_data is not None:
+                if covariance_mode is not None:
+                    raise FormulaError(
+                        "covariance_mode= applies to calibration=; the conformal set from "
+                        "training_data= uses no covariance"
+                    )
                 train_rows, _ = self._table(training_data)
                 payload = rust_module().predict_table_full_conformal(
                     self._prediction_model,
@@ -333,7 +345,6 @@ class Model:
                     cal_rows,
                     conformal_level,
                     covariance_mode,
-                    observation_interval,
                 )
             return self._predicted(payload, table_kind, return_type, id_column, row_ids, True)
         if calibration is not None:
@@ -1078,10 +1089,6 @@ class Model:
         """
         fitted = self._prediction_model
         return [*fitted.inference_notes, *fitted.informational_notes]
-
-    @property
-    def used_device(self) -> bool:
-        return self._prediction_model.used_device
 
     @property
     def model_class(self) -> str:

@@ -1025,7 +1025,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             reparam_result: reparam,
             x_transformed: make_reparam_operator(&x_original, transform_active.as_ref()),
             coordinate_frame,
-            used_device: false,
             cache_compacted: false,
             min_penalized_deviance: working_summary.min_penalized_deviance,
         };
@@ -1308,7 +1307,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         reparam_result: reparam,
         x_transformed: x_transformed_final,
         coordinate_frame,
-        used_device: false,
         cache_compacted: false,
         min_penalized_deviance: working_summary.min_penalized_deviance,
     };

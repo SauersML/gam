@@ -41,7 +41,7 @@ fn print_multicoordinate_alo(alo: &gam_predict::SavedModelAloDiagnostics) {
 }
 
 pub(crate) fn run_diagnose(args: DiagnoseArgs) -> CliResult<()> {
-    reject_multinomial_model(&args.model, "diagnose")?;
+    refuse_multi_output_model(&args.model, "diagnose")?;
     let model = SavedModel::load_from_path(&args.model)?;
     let ds = load_datasetwith_model_schema_for_diagnostics(&args.data, &model)?;
     require_dataset_rows("diagnose", &args.data, ds.values.nrows())?;

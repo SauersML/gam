@@ -510,7 +510,6 @@ pub(crate) fn optimize_external_design_with_specs(
         pirls_status: accepted.status,
         deviance,
         stable_penalty_term: penalty,
-        used_device: accepted.used_device,
         max_abs_eta: inf_norm(eta.iter().copied()),
         geometry: keeps_geometry.then(|| FitGeometry {
             coefficient_gauge: gam_problem::Gauge::identity(&[beta.len()]),

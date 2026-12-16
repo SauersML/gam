@@ -301,9 +301,9 @@ pub(crate) struct FitArgs {
     /// Response family, with the same names as `gamfit.fit(..., family=...)`:
     /// `gaussian`, `binomial`, `binomial(probit)`, `poisson`, `gamma(log)`,
     /// `negative-binomial`, `tweedie(1.6)`, `student-t`, `royston-parmar`, `expectile`,
-    /// `multinomial` and others. `auto` infers it from the response.
-    #[arg(long = "family", default_value = "auto")]
-    pub(crate) family: String,
+    /// `multinomial` and others. By default, or with `auto`, it follows from the response.
+    #[arg(long = "family")]
+    pub(crate) family: Option<String>,
     /// Fixed size/overdispersion parameter for `--family negative-binomial`.
     #[arg(long = "negative-binomial-theta", value_parser = parse_positive_f64_cli)]
     pub(crate) negative_binomial_theta: Option<f64>,
@@ -322,9 +322,9 @@ pub(crate) struct FitArgs {
     /// transformation for Surv() formulas.
     #[arg(long = "survival-likelihood", value_parser = crate::config_resolve::parse_survival_likelihood_cli)]
     pub(crate) survival_likelihood: Option<String>,
-    /// Baseline target for transformation survival mode.
-    #[arg(long = "baseline-target", default_value = "linear", value_parser = crate::config_resolve::parse_baseline_target_cli)]
-    pub(crate) baseline_target: String,
+    /// Baseline target for transformation survival mode, `linear` by default.
+    #[arg(long = "baseline-target", value_parser = crate::config_resolve::parse_baseline_target_cli)]
+    pub(crate) baseline_target: Option<String>,
     /// Weibull baseline scale (>0) when baseline-target=weibull.
     #[arg(long = "baseline-scale", value_parser = parse_positive_f64_cli)]
     pub(crate) baseline_scale: Option<f64>,
@@ -341,8 +341,8 @@ pub(crate) struct FitArgs {
     /// monotone non-decreasing I-spline baseline) or `none` (no baseline
     /// time basis — covariate effects only). `linear` / `bspline` are
     /// rejected at parse time; use the structural survival paths instead.
-    #[arg(long = "time-basis", default_value = "ispline", value_parser = parse_time_basis_cli)]
-    pub(crate) time_basis: String,
+    #[arg(long = "time-basis", value_parser = parse_time_basis_cli)]
+    pub(crate) time_basis: Option<String>,
     /// Number of B-spline basis functions for the time margin of the threshold
     /// tensor product (enables time-varying threshold). When omitted, threshold
     /// depends on covariates only.
@@ -363,6 +363,19 @@ pub(crate) struct FitArgs {
     /// `scale_dims=true` or `scale_dims=false` on a term overrides this.
     #[arg(long = "scale-dimensions", default_value_t = false)]
     pub(crate) scale_dimensions: bool,
+    /// The manifold that the response lies on: `sphere`, `simplex`, `spd`, `grassmann(k=2)`,
+    /// `stiefel(k=2)`, `poincare` or `constant_curvature(curvature=0.5)`. The left side of the
+    /// formula is then only a label. Of the other settings, only `--weights-column` applies.
+    #[arg(long = "response-geometry", value_name = "NAME", requires = "response_columns")]
+    pub(crate) response_geometry: Option<String>,
+    /// The columns of a response on a manifold, separated by commas.
+    #[arg(
+        long = "response-columns",
+        value_name = "COLUMNS",
+        value_delimiter = ',',
+        requires = "response_geometry"
+    )]
+    pub(crate) response_columns: Vec<String>,
     /// Where to save the fitted model.
     #[arg(long = "out", required = true)]
     pub(crate) out: Option<PathBuf>,
@@ -401,7 +414,11 @@ pub(crate) struct PredictArgs {
     pub(crate) observation_interval: bool,
     /// Covariance behind the standard errors and intervals. The default is the one `gam
     /// summary` uses for this model. A mode that the model cannot supply is refused.
-    #[arg(long = "covariance-mode", value_parser = parse_covariance_mode_arg)]
+    #[arg(
+        long = "covariance-mode",
+        value_parser = parse_covariance_mode_arg,
+        conflicts_with = "training_data"
+    )]
     pub(crate) covariance_mode: Option<InferenceCovarianceMode>,
     /// Write intervals that cover new observations at `--level` even if the model is wrong.
     /// Needs `--calibration`, or `--training-data` for a Gaussian, binomial, Poisson,

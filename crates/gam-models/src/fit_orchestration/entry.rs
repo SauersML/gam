@@ -1561,7 +1561,6 @@ fn deterministic_gaussian_standard_fit(
             // finite smoothing-coordinate proxies stored for serialization.
             stable_penalty_term: penalty_quadratic,
             penalized_objective: None,
-            used_device: false,
             outer_iterations: 0,
             outer_converged: true,
             outer_gradient_norm: Some(0.0),

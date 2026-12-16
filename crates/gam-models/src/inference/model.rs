@@ -61,11 +61,12 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 /// has no exact spline scan any more. 44 records where the posterior of a
 /// curved-link fit is centred (`FitArtifacts::posterior_center`) and no longer
 /// stores `rho_posterior`. 45 stores a residual cascade as its basis, its
-/// coefficients and the sparse posterior precision. 46 no longer stores the
-/// width and the design of a survival influence block, which no fit builds.
-/// 47 stores no mixture of truncated laws: a constrained fit's
-/// smoothing-corrected law is one Gaussian of covariance `Σ + C`, truncated
-/// once.
+/// coefficients and the sparse posterior precision. 46 stores its deviance in
+/// place of the penalized residual, and no longer `used_device`, which was false
+/// in every fit. 47 no longer stores the width and the design of a survival
+/// influence block, which no fit builds, nor a mixture of truncated laws: a
+/// constrained fit's smoothing-corrected law is one Gaussian of covariance
+/// `Σ + C`, truncated once.
 pub const MODEL_PAYLOAD_VERSION: u32 = 47;
 
 /// Exact topology required to replay a saved survival location-scale fit.
@@ -685,11 +686,6 @@ impl FittedModelPayload {
             FittedFamily::LatentBinary { .. } => Some("latent-binary"),
             _ => None,
         }
-    }
-
-    /// Whether the fit ran on a GPU.
-    pub fn used_device(&self) -> bool {
-        self.fit_result.as_ref().is_some_and(|fit| fit.used_device)
     }
 
     /// The score a single-score marginal-slope model reads.
@@ -5403,7 +5399,6 @@ mod tests {
             reml_score: Some(0.0),
             stable_penalty_term: 0.0,
             penalized_objective: Some(0.0),
-            used_device: false,
             outer_iterations: 0,
             outer_converged: true,
             outer_gradient_norm: None,

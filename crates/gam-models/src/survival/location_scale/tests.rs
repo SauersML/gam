@@ -238,7 +238,6 @@ fn survival_fit_parts_with_outer_evidence(
         reml_score: Some(1.0),
         stable_penalty_term: 0.0,
         penalized_objective: Some(1.0),
-        used_device: false,
         outer_iterations,
         outer_gradient_norm: Some(0.0),
         criterion_certificate,

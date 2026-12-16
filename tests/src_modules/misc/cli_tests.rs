@@ -199,7 +199,6 @@ pub(crate) fn core_saved_fit_result(
             // so the device-use flag is false. `SavedFitSummary` does not persist
             // this field; it is a property of the original fit run, not the saved
             // artifact.
-            used_device: false,
             outer_iterations: summary.iterations,
             // Saved reconstruction obeys the same strict inner convergence
             // authority as live assembly. A stalled/exhausted status remains a
@@ -412,7 +411,6 @@ mod tests {
             reml_score: Some(0.0),
             stable_penalty_term: 0.0,
             penalized_objective: Some(0.0),
-            used_device: false,
             outer_iterations: 1,
             outer_converged: true,
             outer_gradient_norm: Some(1e-8),
@@ -525,7 +523,6 @@ mod tests {
             reml_score: Some(0.0),
             stable_penalty_term: 0.0,
             penalized_objective: Some(0.0),
-            used_device: false,
             outer_iterations: 1,
             outer_converged: true,
             outer_gradient_norm: Some(1e-8),
@@ -2069,7 +2066,6 @@ fn covariance_of_hessian_only_model(
         reml_score: Some(0.0),
         stable_penalty_term: 0.0,
         penalized_objective: Some(1.0),
-        used_device: false,
         outer_iterations: 0,
         outer_converged: true,
         outer_gradient_norm: None,
@@ -2505,7 +2501,6 @@ fn compact_fit_result_for_batch_preserves_unified_geometry_invariant() {
         reml_score: Some(0.0),
         stable_penalty_term: 0.25,
         penalized_objective: Some(2.25),
-        used_device: false,
         outer_iterations: 2,
         outer_converged: true,
         outer_gradient_norm: Some(1e-8),
@@ -4079,9 +4074,7 @@ fn prediction_id_column_echoes_the_written_ids() {
 
 /// A fit weighted by `w` on `rows` rows of `x`, `z` and `y`, whose noise has standard deviation
 /// `0.3/√w`, and the table it was fit on.
-fn weighted_fit(dir: &std::path::Path, formula: &str, rows: usize) -> (SavedModel, Dataset) {
-    let table = dir.join("weighted.csv");
-    let saved = dir.join("weighted.json");
+fn weighted_fit(formula: &str, rows: usize) -> (SavedModel, Dataset) {
     let mut rng = StdRng::seed_from_u64(3560);
     let mut csv = String::from("x,z,y,w\n");
     for i in 0..rows {
@@ -4092,15 +4085,12 @@ fn weighted_fit(dir: &std::path::Path, formula: &str, rows: usize) -> (SavedMode
         let y = 1.0 + x + (6.0 * x).sin() + 0.3 * noise / f64::sqrt(w);
         csv.push_str(&format!("{x},{z},{y},{w}\n"));
     }
-    fs::write(&table, csv).expect("write the weighted table");
-    let mut args = location_scale_fit_args(table.clone(), saved.clone(), formula, "1");
-    args.predict_noise = None;
-    args.weights_column = Some("w".to_string());
-    run_fit(args).expect("weighted Gaussian fit");
-    let model = SavedModel::load_from_path(&saved).expect("load the weighted model");
+    let work = Workspace::new(&csv);
+    let model = work.fit(formula, &["--weights-column", "w"]).expect("weighted Gaussian fit");
     let extras = ["y", "w"].map(str::to_string);
     let data =
-        load_datasetwith_model_schema_extra(&table, &model, &extras).expect("load the table");
+        load_datasetwith_model_schema_extra(std::path::Path::new(&work.path("train.csv")), &model, &extras)
+            .expect("load the table");
     (model, data)
 }
 
@@ -4108,8 +4098,7 @@ fn weighted_fit(dir: &std::path::Path, formula: &str, rows: usize) -> (SavedMode
 /// own weight included.
 #[test]
 fn a_predicted_row_does_not_depend_on_its_chunk() {
-    let dir = tempdir().expect("tempdir");
-    let (model, small) = weighted_fit(dir.path(), "y ~ x + s(z)", 120);
+    let (model, small) = weighted_fit("y ~ x + s(z)", 120);
     let width = model.fit_result.as_ref().expect("fit").beta.len();
     let rows = gam_runtime::resource::rows_for_target_bytes(
         gam::ResourcePolicy::default_library().row_chunk_target_bytes,
@@ -4157,8 +4146,7 @@ fn a_predicted_row_does_not_depend_on_its_chunk() {
 /// A split-conformal band lies around the published point, scaled by each row's own weight.
 #[test]
 fn a_split_conformal_band_prices_each_rows_weight() {
-    let dir = tempdir().expect("tempdir");
-    let (model, table) = weighted_fit(dir.path(), "y ~ x + s(z)", 400);
+    let (model, table) = weighted_fit("y ~ x + s(z)", 400);
     let options = gam_predict::PredictOptions {
         level: Some(0.9),
         ..Default::default()

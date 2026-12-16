@@ -136,7 +136,6 @@ fn fit_penalized_design(
         reml_score: result.reml_score,
         stable_penalty_term: result.stable_penalty_term,
         penalized_objective: result.reml_score,
-        used_device: result.used_device,
         outer_iterations: result.iterations,
         outer_converged: result.outer_converged,
         outer_gradient_norm: Some(result.finalgrad_norm),

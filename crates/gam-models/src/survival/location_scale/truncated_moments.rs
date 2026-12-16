@@ -469,7 +469,6 @@ mod tests {
                 reml_score: Some(0.0),
                 stable_penalty_term: 0.0,
                 penalized_objective: Some(0.0),
-                used_device: false,
                 outer_iterations: 0,
                 outer_gradient_norm: None,
                 criterion_certificate: None,

@@ -56,6 +56,10 @@ impl PyPredictOptions {
         {
             return Err(format!("prediction interval must be in (0, 1); got {level}"));
         }
+        if observation_interval && interval.is_none() {
+            return Err("observation_interval=True needs interval=, the coverage of both bands"
+                .to_string());
+        }
         Ok(Self {
             interval,
             time_grid,
@@ -178,7 +182,7 @@ fn predicts_own_window(model: &FittedModel) -> bool {
 /// `calibration_rows` fold — which must contain the
 /// response column. The returned interval carries finite-sample marginal
 /// coverage `≥ conformal_level` regardless of model misspecification.
-#[pyfunction(signature = (model, rows, calibration_rows, conformal_level, covariance_mode=None, observation_interval=false))]
+#[pyfunction(signature = (model, rows, calibration_rows, conformal_level, covariance_mode=None))]
 fn predict_table_conformal(
     py: Python<'_>,
     model: PyRef<'_, PyFittedModel>,
@@ -186,7 +190,6 @@ fn predict_table_conformal(
     calibration_rows: PyRef<'_, PyEncodedTable>,
     conformal_level: f64,
     covariance_mode: Option<&str>,
-    observation_interval: bool,
 ) -> PyResult<PyObject> {
     let covariance_mode = parse_covariance_mode(covariance_mode).map_err(py_value_error)?;
     let model = Arc::clone(&model.model);
@@ -201,7 +204,6 @@ fn predict_table_conformal(
             &gam_predict::PredictOptions {
                 level: Some(conformal_level),
                 covariance_mode,
-                observation_interval,
                 ..Default::default()
             },
         )
