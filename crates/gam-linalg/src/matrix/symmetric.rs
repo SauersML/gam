@@ -1,9 +1,18 @@
-//! Symmetric-matrix container and `XᵀWX` Gram assembly, split out of
-//! `matrix/mod.rs` by concern (#1145). Re-exported from `matrix` so the
-//! public paths `crate::matrix::{SymmetricMatrix, xt_diag_x_*, ...}` stay stable.
+//! Symmetric-matrix container and `XᵀWX` Gram assembly.
 
-use super::*;
-use crate::faer_ndarray::FaerCholesky;
+use crate::faer_ndarray::{
+    CrossprodAccum, CrossprodStructure, FaerCholesky, fast_ab, fast_av, pool_parallelism,
+    stream_weighted_crossprod_into,
+};
+use super::design::DesignMatrix;
+use super::gram::{SPARSE_ROW_PARALLEL_MIN_FLOPS, streaming_sparse_csc_xt_diag_x};
+use super::operator::FactorizedSystem;
+use super::sparse_hessian::SparseHessianAccumulator;
+use super::weights::FiniteSignedWeightsView;
+use faer::sparse::{SparseColMat, Triplet};
+use ndarray::{Array1, Array2};
+use std::collections::BTreeMap;
+use std::ops::Range;
 
 /// A unified representation of a symmetric matrix, typically an assembled Hessian.
 #[derive(Clone, Debug)]
@@ -404,7 +413,7 @@ pub fn symmetrization_defect_2norm(matrix: &Array2<f64>) -> f64 {
     }
 }
 
-pub(crate) fn xt_diag_x_symmetric(
+fn xt_diag_x_symmetric(
     design: &DesignMatrix,
     diag: &Array1<f64>,
 ) -> Result<SymmetricMatrix, String> {
@@ -520,7 +529,7 @@ pub(crate) fn xt_diag_x_symmetric(
             // same at every pool width. (Chunks sized from the pool width made
             // them follow `RAYON_NUM_THREADS`.)
             let avg_row_nnz = vals.len().checked_div(n).unwrap_or(0);
-            let min_parallel_work = super::SPARSE_ROW_PARALLEL_MIN_FLOPS.min(usize::MAX as u64) as usize;
+            let min_parallel_work = SPARSE_ROW_PARALLEL_MIN_FLOPS.min(usize::MAX as u64) as usize;
             let acc = match crate::parallel::row_reduction_chunk_rows(
                 n,
                 avg_row_nnz.saturating_mul(avg_row_nnz),
@@ -592,6 +601,7 @@ fn add_sparse_symmetric_upper(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::matrix::{DenseDesignMatrix, SparseDesignMatrix};
     use ndarray::array;
 
     fn dense2x2() -> SymmetricMatrix {

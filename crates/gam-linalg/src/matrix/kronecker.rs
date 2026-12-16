@@ -1,9 +1,24 @@
-//! Row-wise (Khatri-Rao) Kronecker and tensor-product design operators,
-//! split out of `matrix/mod.rs` by concern (#1145). Re-exported from
-//! `matrix` so the public paths `crate::matrix::{RowwiseKroneckerOperator,
-//! TensorProductDesignOperator, dense_rowwise_kronecker}` stay stable.
+//! Row-wise (Khatri-Rao) Kronecker and tensor-product design operators.
 
-use super::*;
+use crate::faer_ndarray::{
+    CrossprodAccum, CrossprodStructure, fast_ab, fast_atb, fast_atv, fast_atv_into, fast_av,
+    fast_av_into, pool_parallelism, stream_weighted_crossprod_into,
+};
+use super::design::DesignMatrix;
+use super::gram::certify_signed_weights;
+use super::operator::{
+    DenseDesignOperator, LinearOperator, OPERATOR_ROW_CHUNK_SIZE, certified_quadratic_form_diag,
+};
+use super::weights::FiniteSignedWeightsView;
+use gam_runtime::resource::MatrixMaterializationError;
+use ndarray::{Array1, Array2, ArrayView2, ArrayViewMut2, Axis};
+use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
+use std::ops::Range;
+use std::sync::Arc;
+
+/// Maximum bytes for the (n, tail_total) intermediate in GEMM-batched tensor
+/// product matvecs.  Beyond this threshold, fall back to per-column GEMV.
+const TENSOR_GEMM_MAX_INTERMEDIATE_BYTES: usize = 128 * 1024 * 1024; // 128 MB
 
 /// Rowwise-Kronecker design operator: represents the (n, p_cov × p_time) matrix
 /// whose row i is the Kronecker product cov\[i,:\] ⊗ time\[i,:\].
@@ -781,6 +796,7 @@ impl DenseDesignOperator for RowwiseKroneckerOperator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::matrix::DenseDesignMatrix;
     use ndarray::array;
 
     // ── decode_multi_index ────────────────────────────────────────────────────
