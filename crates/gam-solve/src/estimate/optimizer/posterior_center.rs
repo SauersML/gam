@@ -176,7 +176,7 @@ fn shift_to_center(
     let mut shift = Array1::<f64>::zeros(coefficients);
     let (mut slope, mut step, mut distance) =
         step_at(&shift).map_err(|error: EstimationError| error.to_string())?;
-    let mut length = 1.0;
+    let mut length = 1.0_f64;
     while distance > SETTLED {
         length = length.min(1.0 / distance);
         let trial = &shift + &(&step * length);
