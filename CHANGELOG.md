@@ -11,9 +11,8 @@
   `duchon(x, y, z, power=0.5)`. Its kernel is `r² log r` there, and gam left out the logarithm:
   what remained was a multiple of `r²`, about 10¹⁴ times too large, which the smooth's side
   conditions remove, so its curved part was rounding error. Affected are smooths without a length
-  scale in `d` = 3, 5, 7, … dimensions with `power` = 0.5, 1.5, … below `d/2`, when the null space
-  and the power together give `r` an exponent above zero. The default power, whole powers and even
-  dimensions do not change.
+  scale in `d` = 3, 5, 7, … dimensions with `power` = 0.5, 1.5, … below `d/2`. The default power,
+  whole powers and even dimensions do not change.
 
 - **A measure-jet smooth starts from the right range** (gam#4586). The range screen's derivative was
   wrong wherever its basis drops or damps a direction: -335 where the slope is 1.75. The screen also
