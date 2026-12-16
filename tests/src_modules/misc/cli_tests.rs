@@ -14,8 +14,9 @@ use super::{
     write_survival_binary_prediction_csv, write_survival_prediction_csv, ResponseBand,
 };
 use super::{
-    Cli, Command, FitArgs, InferenceCovarianceMode, PredictArgs, SampleArgs, log_level_for_verbosity,
-    run_fit, run_partial_effect, run_predict, run_sample, write_model_json,
+    Cli, Command, FitArgs, GenerateArgs, InferenceCovarianceMode, PredictArgs, SampleArgs,
+    log_level_for_verbosity, run_fit, run_generate, run_partial_effect, run_predict, run_sample,
+    write_model_json,
 };
 use crate::config_resolve::{
     SurvivalInverseLinkInput, parse_survival_inverse_link as parse_config_survival_inverse_link,
