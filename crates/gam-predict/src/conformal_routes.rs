@@ -259,7 +259,7 @@ pub fn full_conformal_prediction_columns(
                 y_labeled,
                 offset_labeled,
                 penalty.s_lambda().clone(),
-                penalty.penalty_count(),
+                Some(penalty.penalty_count()),
                 fit.beta.clone(),
             )?
             .with_components(penalty.components().to_vec())?;

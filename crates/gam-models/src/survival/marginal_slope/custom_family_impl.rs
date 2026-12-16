@@ -189,10 +189,9 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         self.jeffreys_armed
     }
 
-    /// gam#3003: a converged mode whose objective is not below its own
-    /// frozen-time limit (`frozen_time_limit.rs`) is not a mode of its trial
-    /// point's posterior: the infimum lies on the boundary where the baseline
-    /// time trend vanishes.
+    /// gam#3003: a fitted mode whose objective is not below its own frozen-time
+    /// limit (`frozen_time_limit.rs`) is not a mode of its posterior: the infimum
+    /// lies on the boundary where the baseline time trend vanishes.
     fn coefficient_mode_refusal(
         &self,
         specs: &[ParameterBlockSpec],

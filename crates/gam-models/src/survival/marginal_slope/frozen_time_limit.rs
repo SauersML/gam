@@ -63,6 +63,10 @@
 //! module does not construct, so it is [`FrozenTimeUndetermined::NoLimitBelowFit`],
 //! never "identified".
 //!
+//! The certificate judges the fitted mode, not the modes the smoothing search passes.
+//! A limit pays no time penalty, so under heavy smoothing it lies below modes that
+//! lead to an optimum well below it.
+//!
 //! The derivative guard literal truncates every path at `q̇ ≥ guard`. The limit
 //! is the model's own; the literal only stops a solver short of it.
 
@@ -161,8 +165,7 @@ impl FrozenTimeIdentification {
                 "the fitted objective {fit_objective:.9e} is not below the frozen-time limit \
                  {:.9e} reached along {}: the likelihood prefers the boundary on which the \
                  baseline time trend vanishes (qdot -> 0, where the time penalty is zero), so \
-                 these data do not identify the time trend at these smoothing parameters \
-                 (gam#3003)",
+                 these data do not identify the time trend (gam#3003)",
                 limit.objective, limit.path,
             )),
             Self::Undetermined(_) => None,
@@ -1219,7 +1222,7 @@ mod tests {
         let refusal = family
             .coefficient_mode_refusal(&specs, &at, log_likelihood, penalty(&at), &s_lambdas())
             .expect("the hook evaluates")
-            .expect("the joint criterion must refuse this trial point");
+            .expect("a mode on the frozen path must be refused");
         let CoefficientModeRefusal::NotIdentified { reason } = refusal;
         assert!(reason.contains("frozen-time limit"), "{reason}");
     }

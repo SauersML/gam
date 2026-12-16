@@ -4,7 +4,7 @@
 //! Stage 1 (a conditional transformation-normal, "CTN", model) fits a monotone
 //! `h(y | x; θ₁)` and emits a latent score `z_i = Φ⁻¹(u_i)` from the model's
 //! own PIT `u_i = Φ(h_i)` clipped to `[c, 1 − c]`
-//! (`c = TRANSFORMATION_SCORE_PIT_CLIP_EPS`), i.e.
+//! (`c = CTN_SCORE_CLIP_PROBABILITY`), i.e.
 //!
 //! ```text
 //! z_i = clamp(h_i, Φ⁻¹(c), Φ⁻¹(1 − c))          (gam#2600)
@@ -41,27 +41,12 @@
 //! coordinates, so both the value and the Jacobian below go through the one
 //! chart evaluator in `transformation_normal::chart` (gam#2680).
 
-use crate::inference::model::{
-    TRANSFORMATION_SCORE_PIT_CLIP_EPS, TransformationNormalParameterization,
-};
-use crate::probability::standard_normal_quantile;
-use crate::transformation_normal::{
-    CtnRowBases, CtnRowFloors, TRANSFORMATION_MONOTONICITY_EPS, TransformationNormalFitResult,
-    ctn_component_sensitivity, ctn_row_geometry, transformation_normal_pit_score,
-};
+use crate::transformation_normal::{TransformationNormalFitResult, ctn_row_geometry, ctn_scores};
 use gam_linalg::faer_ndarray::{fast_ab, fast_abt, fast_xt_diag_x, fast_xt_diag_y};
 use gam_linalg::roundoff::accumulation_growth;
 use gam_linalg::utils::rank_certified_psd_pseudoinverse;
 use gam_terms::smooth::build_term_collection_design;
 use ndarray::{Array1, Array2, ArrayView2};
-
-/// The coefficient chart a *fitted* (in-memory) CTN carries. A fit is the
-/// definition of its own chart — the persisted marker exists so a saved model
-/// can be *read back* under the chart it was written in, and it is checked on
-/// the predict path. Naming it here keeps the generated-regressor Jacobian and
-/// the likelihood on one evaluator (gam#2680).
-const CTN_CHART: TransformationNormalParameterization =
-    TransformationNormalParameterization::DirectAlpha;
 
 /// REML seed for the absorber ridge with `n_rows` observations.
 ///
@@ -82,11 +67,7 @@ pub(crate) fn influence_absorber_log_lambda(n_rows: usize) -> f64 {
 /// latent score `z` itself on the same rows.
 ///
 /// `columns` is `n × p₁` with `p₁ = p_resp · p_cov`; see the module-level
-/// "Column ordering of `J`" note for the layout of the second axis. Computing
-/// `J` already evaluates `h/L/U` and the clipped model PIT, so `z = Φ⁻¹(PIT)`
-/// comes for free — exposing it here is the single source of truth for the
-/// cross-fit fold loop, which needs the out-of-fold `z` alongside `J` and must
-/// not re-run the PIT path to get it.
+/// "Column ordering of `J`" note for the layout of the second axis.
 pub struct ScoreInfluenceJacobian {
     /// `n × p₁` matrix of `∂z_i/∂θ₁`.
     pub columns: Array2<f64>,
@@ -102,35 +83,14 @@ pub struct ScoreInfluenceJacobian {
 /// coefficient vector θ̂₁, the response basis (re-evaluated at these `y` via the
 /// fitted knots), and the resolved covariate spec (re-built at these `x`).
 ///
-/// `offset` (length `n`) is the per-row additive transformation linear-predictor
-/// offset on these rows. The CTN row build adds this offset identically to
-/// `h`, `L`, and `U` (`row_quantities`: `h_acc = … + offset_i`, and likewise for
-/// the lower/upper endpoints), so the PIT — and hence the latent score `z`
-/// reported here — depends on it. The interior Jacobian (`∂z/∂θ₁ = ∂h/∂θ₁`)
-/// does NOT depend on the offset (it is θ₁-independent), but whether a row sits
-/// inside the clip window, and so carries a non-zero Jacobian row, does;
-/// omitting a non-zero offset would place `h/L/U` (and the emitted `z`) at the
-/// wrong point. For an offset-free
-/// Stage-1 (`offset ≡ 0`) this is a no-op. Pass the held-out fold's offset rows.
-///
-/// Implements design §2 for the clipped model PIT `z_i = clamp(h_i, z_lo, z_hi)`
-/// (`z_lo/hi = Φ⁻¹(c)`, `Φ⁻¹(1 − c)`; gam#2600):
+/// `offset` (length `n`) is these rows' additive offset. It does not enter
+/// `∂h/∂θ₁`, but it decides `z` and whether the score is clipped.
 ///
 /// ```text
-/// ∂z_i/∂θ₁ = ∂h_i/∂θ₁   (z_lo < z_i < z_hi),     0   otherwise
+/// ∂z_i/∂θ₁ = ∂h_i/∂θ₁   (z_lo < h_i < z_hi),     0   otherwise
 /// ∂h_i/∂A[0,j]   = Xᶜᵒᵛ_{i,j}
 /// ∂h_i/∂A[k,j]   = I_k(y_i)·Xᶜᵒᵛ_{i,j}              (k ≥ 1)
 /// ```
-///
-/// The support endpoints `L_i`, `U_i` do not enter the score, so they do not
-/// enter the chain; they are still evaluated so the support-order check stays
-/// a structural assertion about the fitted model. The shape rows carry NO chart
-/// factor: the direct-α transform is affine in `A`, so the sensitivity of every
-/// component is the basis entry itself, uniformly in `k`. (Before gam#2680 this
-/// line read `2·I_k(y_i)·γ_k(x_i)`, the derivative of the pre-`#2306` squared
-/// chart, against a value path the fit had already moved off.) Non-finite
-/// geometry, support-order violations, and a failed PIT score return `Err` with
-/// row context.
 pub fn score_influence_jacobian(
     fit: &TransformationNormalFitResult,
     response: &Array1<f64>,
@@ -180,16 +140,8 @@ pub fn score_influence_jacobian(
         .into_shape_with_order((p_resp, p_cov))
         .map_err(|e| format!("score_influence_jacobian: beta reshape failed: {e}"))?;
 
-    // Response value basis [1, I_1(y), …, I_K(y)] at the fitted knots, built by
-    // the same helper the fit's own basis build uses.
-    let (resp_val, resp_deriv) = family.evaluate_response_bases(response.view())?;
-    if resp_val.nrows() != n || resp_val.ncols() != p_resp {
-        return Err(format!(
-            "score_influence_jacobian: response basis shape {}x{} != {n}x{p_resp}",
-            resp_val.nrows(),
-            resp_val.ncols()
-        ));
-    }
+    let chart = family.response_chart();
+    let (resp_val, resp_slope) = chart.bases_at(response.view())?;
 
     // Covariate design at these rows, rebuilt from the fitted resolved spec so
     // the column geometry matches Stage-1. Materialize dense once.
@@ -218,106 +170,29 @@ pub fn score_influence_jacobian(
         ));
     }
 
-    // Row-independent endpoint response bases and floor offsets (fitted).
-    let lower_basis = family.response_lower_basis();
-    let upper_basis = family.response_upper_basis();
-    let lower_floor = family.response_lower_floor_offset();
-    let upper_floor = family.response_upper_floor_offset();
-    let median = family.response_median();
-
-    // Saturation boundaries of the PIT score. gam#2600: the fitted model's CDF
-    // is `F = Φ(h)`, so `transformation_normal_pit_score` returns
-    // `Φ⁻¹(Φ(h).clamp(clip_eps, 1−clip_eps)) = h` clamped to the same window.
-    // Beyond a boundary the emitted `z` is EXACTLY the boundary quantile and is
-    // locally constant in θ₁, so the Jacobian of the clamped function is
-    // identically zero there — reporting an interior chain (as this routine
-    // once did, with a floored `φ(z)`) would differentiate a different function
-    // from the one whose value is consumed downstream. Computing the boundaries
-    // with the same quantile kernel the score uses makes the test exact.
-    let z_saturated_lo = standard_normal_quantile(TRANSFORMATION_SCORE_PIT_CLIP_EPS)
-        .map_err(|e| format!("score_influence_jacobian: clip quantile failed: {e}"))?;
-    let z_saturated_hi = standard_normal_quantile(1.0 - TRANSFORMATION_SCORE_PIT_CLIP_EPS)
-        .map_err(|e| format!("score_influence_jacobian: clip quantile failed: {e}"))?;
+    let h = Array1::from_shape_fn(n, |i| {
+        ctn_row_geometry(
+            alpha.row(i),
+            resp_val.row(i),
+            resp_slope.row(i),
+            effective_offset[i],
+            chart.floor(response[i]),
+        )
+        .h
+    });
+    let z = ctn_scores(&h)?;
 
     let mut columns = Array2::<f64>::zeros((n, p1));
-    let mut z_scores = Array1::<f64>::zeros(n);
-
     for i in 0..n {
-        let alpha_row = alpha.row(i);
-        let val_row = resp_val.row(i);
-        let deriv_row = resp_deriv.row(i);
-        let x_row = x_cov.row(i);
-
-        // h exactly as the CTN row-quantity build assembles it
-        // (`row_quantities`): the additive linear-predictor offset enters h, and
-        // the per-row monotonicity floor ε·(y − median) is recomputed from the
-        // fitted median. The endpoints L and U are still evaluated — they are
-        // the certified support the fitted model carries, and the order check
-        // below is a real structural assertion about it — but since gam#2600
-        // they are not part of the score, so they do not enter the chain.
-        let geometry = ctn_row_geometry(
-            CTN_CHART,
-            alpha_row,
-            CtnRowBases {
-                value: val_row,
-                // `h'` is not read by the PIT score or its Jacobian; the row's
-                // derivative basis is supplied because the one-chart evaluator
-                // computes all four components together.
-                derivative: deriv_row,
-                lower: lower_basis.view(),
-                upper: upper_basis.view(),
-            },
-            CtnRowFloors {
-                additive_offset: effective_offset[i],
-                value_floor: TRANSFORMATION_MONOTONICITY_EPS * (response[i] - median),
-                lower_floor,
-                upper_floor,
-            },
-        );
-        let (h, l, u) = (geometry.h, geometry.lower, geometry.upper);
-
-        if !(h.is_finite() && l.is_finite() && u.is_finite()) {
-            return Err(format!(
-                "score_influence_jacobian: non-finite transform geometry at row {i}: h={h}, L={l}, U={u}"
-            ));
-        }
-        if u <= l {
-            return Err(format!(
-                "score_influence_jacobian: support order violated at row {i}: L={l:.6e} >= U={u:.6e}"
-            ));
-        }
-
-        // z is the PIT score, computed by the SAME canonical kernel the normal
-        // Stage-2 path consumes (`calibrate_transformation_scores` →
-        // `transformation_normal_pit_score`), so z is bit-identical to
-        // Stage-2's z — single source of truth.
-        let z = transformation_normal_pit_score(h, TRANSFORMATION_SCORE_PIT_CLIP_EPS)
-            .map_err(|e| format!("score_influence_jacobian: PIT score failed at row {i}: {e}"))?;
-        z_scores[i] = z;
-
-        // At (or beyond) a clip boundary the score is the constant boundary
-        // quantile: ∂z/∂θ₁ ≡ 0. The row was zero-initialized; skip the chain.
-        if z <= z_saturated_lo || z >= z_saturated_hi {
+        // A clipped score is constant in θ₁. Otherwise `z = h`, and h is affine
+        // in Γ: ∂h/∂Γ[k, j] is the basis entry times Xᶜᵒᵛ_{i,j}.
+        if z[i] != h[i] {
             continue;
         }
-
-        // Interior row: `z = h` identically, so the whole chain is the chart's
-        // own sensitivity. There is no endpoint mass to differentiate, no
-        // deep-tail `Φ(U)−Φ(L)` cancellation to defend against, and no `1/φ(z)`
-        // to floor — all three were consequences of the endpoint-normalized PIT
-        // that gam#2600 removed.
         let mut row = columns.row_mut(i);
         for k in 0..p_resp {
-            // ∂h/∂A[k,j] shares the factor Xᶜᵒᵛ_{i,j}. The direct-α chart is
-            // AFFINE in the coefficient matrix, so the response-side scalar is
-            // the basis entry itself for every k — location block and shape
-            // blocks alike, with no chart factor. The pre-gam#2680 code carried
-            // `2·γ_k` on the shape rows here, the derivative of a squared chart
-            // the value path had already left.
-            let dh_scalar = ctn_component_sensitivity(CTN_CHART, val_row, k);
-            let base = k * p_cov;
             for j in 0..p_cov {
-                row[base + j] = dh_scalar * x_row[j];
+                row[k * p_cov + j] = resp_val[[i, k]] * x_cov[[i, j]];
             }
         }
     }
@@ -325,14 +200,8 @@ pub fn score_influence_jacobian(
     if columns.iter().any(|v| !v.is_finite()) {
         return Err("score_influence_jacobian: produced non-finite Jacobian entries".to_string());
     }
-    if z_scores.iter().any(|v| !v.is_finite()) {
-        return Err("score_influence_jacobian: produced non-finite z scores".to_string());
-    }
 
-    Ok(ScoreInfluenceJacobian {
-        columns,
-        z: z_scores,
-    })
+    Ok(ScoreInfluenceJacobian { columns, z })
 }
 
 /// Build the absorbed influence block `Z_infl = diag(s_f·β̂₀)·J` for Stage 2
