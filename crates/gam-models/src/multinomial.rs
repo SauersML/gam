@@ -123,48 +123,6 @@ fn multinomial_formula_penalty_scale(n_classes: usize) -> f64 {
     2.0 * (k - 1.0) / (k * k)
 }
 
-/// Largest smoothing-parameter dimension where exact dense outer curvature is
-/// still worth paying for multinomial formula fits.
-///
-/// `D = (K - 1) * n_penalties`. Medium-size loaded models use exact curvature
-/// so the optimizer does not wander into over-smoothed lambda caps on
-/// near-boundary softmax surfaces. The threshold was originally calibrated at
-/// `D <= 6` when each `s()` term carried ONE penalty; the double-penalty
-/// migration (wiggliness + null-space shrinkage per term, mgcv `select=TRUE`
-/// semantics) doubled `D` for the SAME models, silently flipping the
-/// reference formula fits (2 smooths, K = 3: old `D = 4`, now `D = 8`) onto
-/// the gradient-only route — where the #715 quality arm showed every
-/// wiggliness ρ driven onto the ±10 box bound (smooths collapsed toward their
-/// polynomial null space, truth-RMSE behind VGAM). `12 = 2 × 6` preserves the
-/// original classification boundary under the doubled penalty count while
-/// keeping the four-smooth penguin species quality fixture on the exact ARC
-/// path: that model is `D = 16`, and first-order BFGS can cycle along the
-/// near-separable lambda-to-zero ridge until the wall-clock budget expires
-/// (#1082). ARC observes the same exact curvature and can halt through the
-/// bound-aware cost-stall guard once the REML surface stops making useful
-/// progress.
-///
-/// CORRECTED 2026-08-08 (#2612), 16 -> 24, WITHOUT MOVING THE CALIBRATION POINT.
-/// The value above was chosen so the four-smooth penguin fixture lands on the
-/// exact path, and the `D = 16` it quotes for that fixture was computed as
-/// `(K-1) * n_penalties`. That has not been the number of outer coordinates
-/// since #1587: `equivariant_class_penalty_specs` emits one spec per class per
-/// penalty component whenever `K > 2`, so the same fixture is `8 * 3 = 24`, not
-/// `2 * 8 = 16` — confirmed against the refusal's own `last_evaluated_rho`,
-/// which carries 24 entries. The gate now reads
-/// `MultinomialFamily::joint_smoothing_dimension()`, and the threshold is the
-/// SAME fixture re-read with a corrected ruler rather than a new number: at
-/// `K = 3` the classification is unchanged (`3n <= 24` and `2n <= 16` are both
-/// `n <= 8` components), and where it differs at other `K` it differs by
-/// admitting MORE exact curvature, which is the side this constant's own
-/// rationale says is safe ("medium-D formula fits need exact curvature to keep
-/// lambda selection away from over-smoothed caps").
-const MULTINOMIAL_EXACT_OUTER_HESSIAN_MAX_DIM: usize = 24;
-
-fn multinomial_formula_use_outer_hessian(total_rho_dim: usize) -> bool {
-    total_rho_dim <= MULTINOMIAL_EXACT_OUTER_HESSIAN_MAX_DIM
-}
-
 /// Separation gate for the REML/LAML **formula** path.
 ///
 /// The formula path can return a finite saturated mode after the coupled outer
@@ -3752,24 +3710,6 @@ pub(crate) fn penalized_multinomial_formula_parts(
         }
     }
 
-    // ── Outer-derivative policy: dimension-gated exact curvature ────────────
-    // Medium-D formula fits need exact curvature to keep lambda selection away
-    // from over-smoothed caps, while smooth-by-factor models still avoid the
-    // O(D²) dense Hessian path.
-    //
-    // `D` is the number of coordinates the OUTER search actually has, which is
-    // the joint penalty spec count and NOT `(K−1) · n_penalties`. Under the
-    // equivariant carrier (#1587) each penalty component emits one spec PER
-    // CLASS, so a `K = 3` model carries `3·n_penalties` coordinates; the
-    // per-block product this used to compute has not been the outer dimension
-    // for any `K > 2` model since that landing. On the four-smooth penguin
-    // fixture the two differ by 50% (`8·3 = 24` against `2·8 = 16`), which put
-    // it on the opposite side of the threshold from the one
-    // `MULTINOMIAL_EXACT_OUTER_HESSIAN_MAX_DIM`'s own doc block says it was
-    // chosen to keep it on.
-    let total_rho_dim = family.joint_smoothing_dimension();
-    let use_outer_hessian = multinomial_formula_use_outer_hessian(total_rho_dim);
-
     // ── Convergence controls (#715, #1082, #4053) ─────────────────────────────
     // The inner joint-Newton gets the framework's production cycle budget
     // (`DEFAULT_CUSTOM_FAMILY_INNER_MAX_CYCLES`): near the simplex boundary the
@@ -3805,7 +3745,6 @@ pub(crate) fn penalized_multinomial_formula_parts(
         // The design/penalty spectrum determines the smoothing domain. A
         // sample-count floor changes the statistical fit and is not a prior.
         rho_lower_bound: None,
-        use_outer_hessian,
         // #1101: compute the joint Laplace posterior covariance `H⁻¹` (and the
         // influence matrix `F = H⁻¹ X'WX`) at the converged mode so the saved
         // model can surface delta-method per-class probability standard errors
@@ -5322,35 +5261,6 @@ mod fisher_override_tests {
     }
 
     #[test]
-    fn formula_outer_route_uses_exact_curvature_for_medium_d() {
-        // The 2-smooth reference formula fit (K = 3, double-penalty terms)
-        // carries 2 terms x 2 penalties = 4 components, and the equivariant
-        // carrier gives each component one coordinate PER CLASS: D = 4 x 3 = 12.
-        // It needs exact curvature to avoid over-smoothed lambda caps
-        // (#715 arm (a)).
-        assert!(
-            multinomial_formula_use_outer_hessian(8),
-            "D=8 loaded multinomial fits need exact curvature to avoid over-smoothed lambda caps"
-        );
-        assert!(
-            multinomial_formula_use_outer_hessian(12),
-            "D=12 (2 double-penalty smooth terms, K=3) stays on exact curvature"
-        );
-    }
-
-    #[test]
-    fn formula_outer_route_uses_exact_curvature_for_the_penguin_fixture() {
-        // Four k=10 penguin smooths (K = 3) are 8 double-penalty components and
-        // therefore D = 8 x 3 = 24 outer coordinates. They must reach the exact
-        // ARC route so the #1082 cost-stall halt is available on the
-        // near-separable lambda-to-zero ridge.
-        assert!(
-            multinomial_formula_use_outer_hessian(24),
-            "the four-smooth penguin fixture needs exact ARC curvature for the #1082 stall halt"
-        );
-    }
-
-    #[test]
     fn formula_penalty_scale_tracks_softmax_fisher_curvature() {
         assert!(
             (multinomial_formula_penalty_scale(2) - 0.5).abs() < 1.0e-12,
@@ -6747,3 +6657,6 @@ mod reference_class_invariance_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod formula_outer_derivatives_3201_tests;
