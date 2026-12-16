@@ -1216,7 +1216,79 @@ mod tests_multidir_kernel {
 
     use super::tests_kernel_recurrence::latent_kernel_differentiate_terms;
     use super::*;
-    use gam_math::jet_partitions::MultiDirJet as LatentMultiDirJet;
+
+    /// A jet along at most four distinct directions: `coeffs[mask]` is the
+    /// derivative along every direction whose bit is set in `mask`.
+    pub(super) struct LatentMultiDirJet {
+        pub(super) coeffs: Vec<f64>,
+    }
+
+    impl LatentMultiDirJet {
+        pub(super) fn constant(directions: usize, value: f64) -> Self {
+            let mut coeffs = vec![0.0; 1 << directions];
+            coeffs[0] = value;
+            Self { coeffs }
+        }
+
+        pub(super) fn coeff(&self, mask: usize) -> f64 {
+            self.coeffs[mask]
+        }
+
+        pub(super) fn add(&self, other: &Self) -> Self {
+            Self {
+                coeffs: self.coeffs.iter().zip(&other.coeffs).map(|(a, b)| a + b).collect(),
+            }
+        }
+
+        pub(super) fn sub(&self, other: &Self) -> Self {
+            self.add(&other.scale(-1.0))
+        }
+
+        pub(super) fn scale(&self, factor: f64) -> Self {
+            Self {
+                coeffs: self.coeffs.iter().map(|value| factor * value).collect(),
+            }
+        }
+
+        /// `f ∘ self` as the plain sum over the set partitions of each mask,
+        /// with `derivs[r] = f^{(r)}` at `self.coeff(0)`.
+        pub(super) fn compose_unary(&self, derivs: [f64; 5]) -> Self {
+            fn add_partitions(
+                jet: &[f64],
+                derivs: &[f64; 5],
+                rest: usize,
+                blocks: usize,
+                product: f64,
+                total: &mut f64,
+            ) {
+                if rest == 0 {
+                    *total += derivs[blocks] * product;
+                    return;
+                }
+                // The block that holds the lowest remaining direction.
+                let lowest = rest & rest.wrapping_neg();
+                let others = rest ^ lowest;
+                let mut joined = others;
+                loop {
+                    let block = lowest | joined;
+                    let product = product * jet[block];
+                    add_partitions(jet, derivs, rest ^ block, blocks + 1, product, total);
+                    if joined == 0 {
+                        break;
+                    }
+                    joined = (joined - 1) & others;
+                }
+            }
+            let coeffs = (0..self.coeffs.len())
+                .map(|mask| {
+                    let mut total = 0.0;
+                    add_partitions(&self.coeffs, &derivs, mask, 0, 1.0, &mut total);
+                    total
+                })
+                .collect();
+            Self { coeffs }
+        }
+    }
 
     fn latent_kernel_term_lists_for_directions(
         base_terms: &[LatentKernelPrimaryTerm],
@@ -1294,23 +1366,10 @@ mod tests_multidir_kernel {
             return Ok(out);
         }
 
-        // Independently grade the pre-cutover floating oracle against the exact
-        // rounded-moment polynomial. `MultiDirJet::compose_unary` supports at
-        // most four live slots here. Its K=4 pointed schedule walks 34 Dot2
-        // terms (10 rounded operations each), writes 17 compensated power
-        // outputs (5 operations each), and combines four powers in at most 32
-        // operations: 457 total. Smaller orders are strict subsets, so this is
-        // a structural uniform bound rather than an empirical multiplier.
-        const MULTIDIR_DOT2_TERMS_K4: usize = 34;
-        const MULTIDIR_DOT2_OPERATIONS: usize = 10;
-        const MULTIDIR_POWER_OUTPUTS_K4: usize = 17;
-        const MULTIDIR_POWER_OUTPUT_OPERATIONS: usize = 5;
-        const MULTIDIR_COMBINE_OPERATIONS: usize = 32;
-        const MULTIDIR_MAX_OPERATIONS: usize =
-            MULTIDIR_DOT2_TERMS_K4 * MULTIDIR_DOT2_OPERATIONS
-                + MULTIDIR_POWER_OUTPUTS_K4 * MULTIDIR_POWER_OUTPUT_OPERATIONS
-                + MULTIDIR_COMBINE_OPERATIONS;
-        const _: () = assert!(MULTIDIR_MAX_OPERATIONS == 457);
+        // Grade the floating-point composition against the exact rounded-moment
+        // polynomial. Four directions have 15 set partitions, and each costs at
+        // most four rounded multiplications and one addition.
+        const MULTIDIR_MAX_OPERATIONS: usize = 15 * (4 + 1);
         let operation_roundoff = MULTIDIR_MAX_OPERATIONS as f64 * f64::EPSILON;
         let gamma = LatentExactExpansion::next_up(
             operation_roundoff / (1.0 - operation_roundoff),
@@ -1557,8 +1616,8 @@ fn latent_certified_cumulants<const M: usize>(
 /// `[]` for the ordinary order-two base, `[u]` for the `OneSeed` epsilon part,
 /// and `[u]`, `[v]`, `[u,v]` for the three non-base `TwoSeed` parts.  For each
 /// part we differentiate the SAME kernel-term program in the canonical
-/// highest-slot-to-lowest-slot order used by the pre-cutover `MultiDirJet`
-/// subset cache. Every requested raw derivative is therefore assembled by the
+/// highest-slot-to-lowest-slot order used by the test reference's subset
+/// cache. Every requested raw derivative is therefore assembled by the
 /// same recurrence, accumulation order, and signed-log reduction as its oracle.
 /// The expensive quadrature bundle is then evaluated ONCE at the maximum `k`
 /// required by the complete output instead of once per Hessian cell.
