@@ -313,7 +313,7 @@ impl BinomialLocationScaleWiggleFamily {
         let beta_w = &block_states[Self::BLOCK_WIGGLE].beta;
         let (basis, warp) = self.wiggle_taylor(core.q0.view(), beta_w.view(), directions + 1)?;
         let rows = (0..n).into_par_iter().map(|i| {
-            let (f, f1, f2) = binomial_expected_q_information_derivatives(
+            let [f, f1, f2, _] = binomial_expected_q_information(
                 self.weights[i],
                 core.q0[i] + etaw[i],
                 &self.link_kind,
@@ -321,6 +321,7 @@ impl BinomialLocationScaleWiggleFamily {
                 core.dmu_dq[i],
                 core.d2mu_dq2[i],
                 core.d3mu_dq3[i],
+                false,
             )?;
             let [d1, d2, d3, _] = warp[i];
             Ok(BinomialLsWiggleInformationRow {

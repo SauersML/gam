@@ -221,8 +221,7 @@ impl BinomialLocationScaleFamily {
     }
 
     /// `map(i, row)` over the rows of the expected joint information at the current predictors.
-    /// The last stack entry costs one more inverse-link derivative, so it is formed only for a
-    /// `third` directional derivative and is zero otherwise.
+    /// The last stack entry is there only for a `third` directional derivative.
     fn map_expected_information_rows<T: Send>(
         &self,
         block_states: &[ParameterBlockState],
@@ -242,40 +241,16 @@ impl BinomialLocationScaleFamily {
             .into_par_iter()
             .map(|i| -> Result<T, String> {
                 let q0 = core.q0[i];
-                let stack = if third {
-                    let d4 =
-                        gam_solve::mixture_link::inverse_link_pdfthird_derivative_for_inverse_link(
-                            &self.link_kind,
-                            q0,
-                        )
-                        .map_err(|error| {
-                            format!(
-                                "binomial location-scale inverse-link fourth derivative failed at row {i}: {error}"
-                            )
-                        })?;
-                    binomial_expected_q_information_third_derivatives(
-                        self.weights[i],
-                        q0,
-                        &self.link_kind,
-                        core.mu[i],
-                        core.dmu_dq[i],
-                        core.d2mu_dq2[i],
-                        core.d3mu_dq3[i],
-                        d4,
-                    )
-                    .map(|(f, f1, f2, f3)| [f, f1, f2, f3])
-                } else {
-                    binomial_expected_q_information_derivatives(
-                        self.weights[i],
-                        q0,
-                        &self.link_kind,
-                        core.mu[i],
-                        core.dmu_dq[i],
-                        core.d2mu_dq2[i],
-                        core.d3mu_dq3[i],
-                    )
-                    .map(|(f, f1, f2)| [f, f1, f2, 0.0])
-                }
+                let stack = binomial_expected_q_information(
+                    self.weights[i],
+                    q0,
+                    &self.link_kind,
+                    core.mu[i],
+                    core.dmu_dq[i],
+                    core.d2mu_dq2[i],
+                    core.d3mu_dq3[i],
+                    third,
+                )
                 .map_err(|error| format!("binomial location-scale row {i}: {error}"))?;
                 Ok(map(
                     i,

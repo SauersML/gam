@@ -393,7 +393,7 @@ impl CustomFamily for BinomialMeanWiggleFamily {
                 jet.d3,
                 &self.link_kind,
             );
-            let (fisher, _, _) = binomial_expected_q_information_derivatives(
+            let [fisher, ..] = binomial_expected_q_information(
                 wi,
                 q,
                 &self.link_kind,
@@ -401,6 +401,7 @@ impl CustomFamily for BinomialMeanWiggleFamily {
                 jet.d1,
                 jet.d2,
                 jet.d3,
+                false,
             )?;
             for (quantity, value, nonnegative) in [
                 ("binomial mean-wiggle row log likelihood", row_ll, false),
