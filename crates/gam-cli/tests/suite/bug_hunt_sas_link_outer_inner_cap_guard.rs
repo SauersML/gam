@@ -21,10 +21,8 @@
 //! link params). `run_outer_inner_cap_guard` (optimizer.rs:135) forwards it
 //! verbatim to `state.compute_cost(rho)`, which treats the *entire* vector as
 //! smoothing log-λ — `fit_model_for_fixed_rho` exponentiates all of it into
-//! `lambdas` and `stable_reparameterization_engine_canonical` →
-//! `stable_reparameterizationwith_invariant` (src/terms/construction.rs:1977)
-//! rejects it: there are only 2 penalty blocks (the `s(x)` double penalty) but 4
-//! "lambdas" arrive. The standard-REML arm (optimizer.rs:1512) passes a
+//! `lambdas` and `stable_reparameterization` rejects it: there are only 2
+//! penalty blocks (the `s(x)` double penalty) but 4 "lambdas" arrive. The standard-REML arm (optimizer.rs:1512) passes a
 //! smoothing-only `rho`, so it never trips this. The very next line of the SAS
 //! arm (optimizer.rs:1881) DOES slice the link params off
 //! (`final_rho = outer_result.rho.slice(s![..k])`) before the accept-fit — the

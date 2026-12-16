@@ -997,10 +997,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
     let link_function = config.link_function();
 
-    use gam_terms::construction::{
-        stable_reparameterization_engine_canonical,
-        stable_reparameterization_original_frame,
-    };
+    use gam_terms::construction::{PenaltyFrame, stable_reparameterization};
 
     // Build a cheap weighted penalty sum for the sparse-native decision
     // WITHOUT running the expensive eigendecomposition engine.
@@ -1079,11 +1076,12 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
     // sparse-native path discards `qs` (identity coords) and reuses only the
     // declared `s_transformed`/`e_transformed`.
     let dense_reparam_result = if !use_sparse_native {
-        Some(stable_reparameterization_engine_canonical(
+        Some(stable_reparameterization(
             penalty.canonical_penalties,
             lambdas_slice,
             penalty.p,
             penalty.reparam_invariant,
+            PenaltyFrame::Transformed,
         )?)
     } else {
         None
@@ -1093,11 +1091,12 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
     // computed block by block so a random effect with thousands of levels
     // never meets a p×p factorization or frame change.
     let sparse_native_reparam = if use_sparse_native {
-        Some(stable_reparameterization_original_frame(
+        Some(stable_reparameterization(
             penalty.canonical_penalties,
             lambdas_slice,
             penalty.p,
             penalty.reparam_invariant,
+            PenaltyFrame::Original,
         )?)
     } else {
         None

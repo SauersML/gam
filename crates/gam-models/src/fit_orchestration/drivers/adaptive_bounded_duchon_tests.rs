@@ -196,17 +196,13 @@ mod adaptive_bounded_duchon_tests {
                 label,
             )
             .expect("canonicalize penalties");
-            let invariant = gam_terms::construction::precompute_reparam_invariant_from_canonical(
-                &canonical_penalties,
-                p_total,
-            )
-            .expect("reparam invariant");
             let lambdas = vec![1.0; canonical_penalties.len()];
-            let reparam = gam_terms::construction::stable_reparameterizationwith_invariant(
+            let reparam = gam_terms::construction::stable_reparameterization(
                 &canonical_penalties,
                 &lambdas,
                 p_total,
-                &invariant,
+                None,
+                gam_terms::construction::PenaltyFrame::Transformed,
             )
             .expect("stable reparameterization");
             let max_asym = max_asymmetry(&reparam.s_transformed);

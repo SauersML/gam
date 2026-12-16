@@ -1435,7 +1435,7 @@ mod tests {
     #[test]
     pub(crate) fn sparse_native_reparam_preserves_declared_penalty() {
         use gam_terms::construction::{
-            CanonicalPenalty, stable_reparameterization_original_frame,
+            CanonicalPenalty, PenaltyFrame, stable_reparameterization,
         };
         use ndarray::array;
 
@@ -1443,13 +1443,9 @@ mod tests {
         let root = array![[1.0, 0.0]];
         let canonical = vec![CanonicalPenalty::from_dense_root(root, p)];
         let lambdas = [3.0f64];
-        let result = stable_reparameterization_original_frame(
-            &canonical,
-            &lambdas,
-            p,
-            None,
-        )
-        .expect("declared penalty must reparameterize");
+        let result =
+            stable_reparameterization(&canonical, &lambdas, p, None, PenaltyFrame::Original)
+                .expect("declared penalty must reparameterize");
 
         let gram = result.e_transformed.t().dot(&result.e_transformed);
         for (actual, expected) in gram.iter().zip(result.s_transformed.iter()) {
