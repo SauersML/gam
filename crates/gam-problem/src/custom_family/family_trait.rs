@@ -21,9 +21,10 @@ use crate::custom_family::psi_design::{
 };
 use gam_linalg::matrix::DesignMatrix;
 use crate::{
-    BlockGeometryDirectionalDerivative, BlockWorkingSet, ExactNewtonJointPsiSecondOrderTerms,
-    ExactNewtonJointPsiTerms, ExactNewtonJointPsiWorkspace, ExactNewtonOuterObjective,
-    ExactOuterDerivativeOrder, ParameterBlockSpec, ParameterBlockState, PseudoLogdetMode,
+    BlockGeometryDirectionalDerivative, BlockWorkingSet, DriftDerivResult,
+    ExactNewtonJointPsiSecondOrderTerms, ExactNewtonJointPsiTerms, ExactNewtonJointPsiWorkspace,
+    ExactNewtonOuterObjective, ExactOuterDerivativeOrder, ParameterBlockSpec, ParameterBlockState,
+    PseudoLogdetMode,
 };
 // The coordinate declaration `block_coefficient_coordinate` returns, re-exported
 // beside the constraint types it is derived from (#2748).
@@ -397,14 +398,13 @@ pub trait IndependentOuterSearch<F> {
 }
 
 
-/// Why a converged coefficient mode is refused as a mode of its trial point's
-/// posterior ([`CustomFamily::coefficient_mode_refusal`]).
+/// Why a fitted coefficient mode is refused as a mode of its posterior
+/// ([`CustomFamily::coefficient_mode_refusal`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CoefficientModeRefusal {
     /// The objective falls below the mode along a boundary the coefficient
     /// space approaches without reaching, so the posterior's infimum is not a
-    /// mode and these data do not identify the fitted point at this trial
-    /// point (gam#3003).
+    /// mode and these data do not identify the fitted point (gam#3003).
     NotIdentified {
         /// The family's certificate, rendered for the error message.
         reason: String,
@@ -580,22 +580,21 @@ pub trait CustomFamily {
         false
     }
 
-    /// Why a converged coefficient mode is not a mode of its trial point's
-    /// posterior, when the family can prove it is not (gam#3003), typed so a
-    /// caller acting on the verdict reads it and not its text (gam#4577).
+    /// Why the mode a fit is about to publish is not identified, when the family
+    /// can prove it is not (gam#3003), typed so a caller acting on the verdict
+    /// reads it and not its text (gam#4577).
     ///
     /// Convergence certifies stationarity. It cannot see a boundary the
     /// coefficient space approaches without reaching, along which the objective
     /// `−ℓ + ½βᵀS_λβ` falls below the mode's value: the posterior's infimum then
-    /// lies at infinity, and the mode's Laplace criterion describes nothing. A
-    /// family that has derived such a limit in closed form states it here, and
-    /// the joint criterion refuses the trial point exactly as it refuses an
-    /// unconverged one.
+    /// lies at infinity. A family that has derived such a limit in closed form
+    /// states it here, and the fit is refused. The smoothing search asks nothing
+    /// of the kind about the modes it passes.
     ///
     /// `states` are the mode's coefficient states, `log_likelihood` and
     /// `penalty_value` the two terms of the objective it minimised, and
-    /// `s_lambdas` each block's `S_λ` at the trial point. The default refuses
-    /// nothing.
+    /// `s_lambdas` each block's `S_λ` at the selected smoothing parameters. The
+    /// default refuses nothing.
     fn coefficient_mode_refusal(
         &self,
         specs: &[ParameterBlockSpec],
@@ -2779,6 +2778,9 @@ pub trait CustomFamily {
     /// The current block-local exact-Newton psi hooks are not sufficient for a
     /// full joint hyper Hessian on coupled families; joint exact-joint hyper
     /// evaluation must use this flattened-coefficient hook instead.
+    ///
+    /// This hook and the two below default to what the family's ψ workspace
+    /// answers, so a family with a workspace need not write them.
     fn exact_newton_joint_psi_terms(
         &self,
         block_states: &[ParameterBlockState],
@@ -2790,7 +2792,10 @@ pub trait CustomFamily {
         assert_states_match_specs(block_states, specs, "exact Newton joint psi terms");
         assert_hyper_layout_matches_specs(hyper_layout, specs, "exact Newton joint psi terms");
         assert_psi_index_in_layout(hyper_layout, psi_index, "exact Newton joint psi terms");
-        Ok(None)
+        match self.exact_newton_joint_psi_workspace(block_states, specs, hyper_layout)? {
+            Some(workspace) => workspace.first_order_terms(psi_index),
+            None => Ok(None),
+        }
     }
 
     /// Optional exact second-order joint psi terms over the flattened
@@ -2833,7 +2838,10 @@ pub trait CustomFamily {
             psi_index_j,
             "exact Newton joint psi second-order terms (j)",
         );
-        Ok(None)
+        match self.exact_newton_joint_psi_workspace(block_states, specs, hyper_layout)? {
+            Some(workspace) => workspace.second_order_terms(psi_index_i, psi_index_j),
+            None => Ok(None),
+        }
     }
 
     /// Optional per-evaluation workspace for exact joint ψ derivatives.
@@ -2929,7 +2937,16 @@ pub trait CustomFamily {
             d_beta_flat.iter().all(|v| !v.is_nan()),
             "{context}: NaN entry in the joint coefficient direction"
         );
-        Ok(None)
+        let Some(workspace) =
+            self.exact_newton_joint_psi_workspace(block_states, specs, hyper_layout)?
+        else {
+            return Ok(None);
+        };
+        let drift = workspace.hessian_directional_derivative(psi_index, d_beta_flat)?;
+        Ok(drift.map(|drift| match drift {
+            DriftDerivResult::Dense(matrix) => matrix,
+            DriftDerivResult::Operator(operator) => operator.to_dense(),
+        }))
     }
 
     /// [`Self::exact_newton_joint_psihessian_directional_derivative`] along

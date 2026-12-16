@@ -2484,9 +2484,14 @@ mod tests {
             }
         }
         let y = surface_values(&phi_a, &phi_b, &c_add);
-        let mut responses = Array2::<f64>::zeros((n, 1));
+        let c_second = Array2::from_shape_fn((3, 3), |(j, k)| 0.5 * a[j] - b[k]);
+        let y_second = surface_values(&phi_a, &phi_b, &c_second);
+        // The second output has nearly all of the noise, so its posterior energy
+        // must be in the sum for the split to be certified.
+        let mut responses = Array2::<f64>::zeros((n, 2));
         for t in 0..n {
             responses[[t, 0]] = y[t] + 1e-5 * (0.9 * t as f64).sin();
+            responses[[t, 1]] = y_second[t] + 1e-3 * (2.1 * t as f64).cos();
         }
         let fit = fit_tensor_surface(phi_a.view(), phi_b.view(), responses.view()).expect("fit");
         let with_covariance = CarveInput {

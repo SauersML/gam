@@ -390,18 +390,12 @@ pub(crate) fn build_thin_plate_basiswithworkspace(
             tps.num_polynomial_basis,
             &spec.identifiability,
         )?;
-        let design = if let Some(gauge) = identifiability_transform
-            .as_ref()
-            .map(|z| gam_problem::Gauge::from_block_transforms(&[z.clone()]))
-        {
-            DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-                gauge.restrict_design(&tps.basis),
-            ))
+        let design = if let Some(z) = identifiability_transform.as_ref() {
+            transform_leading_columns(tps.basis, z)?
         } else {
-            DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-                tps.basis.clone(),
-            ))
+            tps.basis
         };
+        let design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(design));
         let (penalty_bending_norm, c_bending) = normalize_penalty(&tps.penalty_bending);
         let mut candidates = vec![PenaltyCandidate {
             matrix: ConstructiveQuadratic::try_from_dense_psd(
@@ -2620,7 +2614,8 @@ pub(crate) fn spatial_identifiability_transform_from_design(
         SpatialIdentifiability::None => Ok(None),
         SpatialIdentifiability::OrthogonalToParametric => {
             let c = spatial_parametric_constraint_block(data);
-            let (_, z) = applyweighted_orthogonality_constraint(design, c.view(), None)?;
+            let cross = design.t().dot(&c);
+            let z = orthogonality_transform_from_cross_and_gram(&cross, &fast_ata(&design))?;
             Ok(Some(z))
         }
         SpatialIdentifiability::FrozenTransform { .. } => {

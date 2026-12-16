@@ -38,7 +38,7 @@ pub(crate) use gam::inference::model::{
 pub(crate) use gam::inference::model_payload_builders::{
     StandardPayloadInputs,
     apply_request_metadata,
-    assemble_residual_cascade_payload, assemble_spline_scan_payload, assemble_standard_payload,
+    assemble_residual_cascade_payload, assemble_standard_payload,
     };
 
 pub(crate) use gam_predict::input::{
@@ -68,13 +68,11 @@ pub(crate) use gam::families::survival::survival_event_code_from_value;
 pub(crate) use gam::families::survival::{
     SurvivalBaselineConfig, SurvivalBaselineTarget, SurvivalLikelihoodMode,
     add_survival_time_derivative_guard_offset, build_survival_time_basis, build_survival_time_offsets_for_likelihood,
-    build_survival_timewiggle_derivative_design, center_survival_time_designs_at_anchor, evaluate_survival_time_basis_row,
+    center_survival_time_designs_at_anchor, evaluate_survival_time_basis_row,
     normalize_survival_time_pair,
     parse_survival_likelihood_mode, parse_survival_time_basis_config,
     require_structural_survival_time_basis, resolved_survival_time_basis_config_from_build, survival_derivative_guard_for_likelihood,
 };
-
-pub(crate) use gam::families::wiggle::monotone_wiggle_basis_with_derivative_order;
 
 pub(crate) use gam::families::survival::location_scale::{
     SurvivalLocationScalePredictInput,
@@ -85,7 +83,7 @@ pub(crate) use gam::families::survival::location_scale::{
 pub(crate) use gam::families::survival::predict::{
     fit_result_from_saved_model_for_prediction, require_saved_survival_likelihood_mode,
     resolve_saved_survival_time_columns, resolve_survival_inverse_link_from_saved,
-    resolve_termspec_for_prediction, saved_baseline_timewiggle_components,
+    resolve_termspec_for_prediction,
     saved_survival_location_scale_fit_result, saved_survival_runtime_baseline_config,
 };
 

@@ -53,16 +53,19 @@ formula to change it.
 
 `baseline_target=` starts from a parametric hazard: `"weibull"`, `"gompertz"`
 (hazard rises exponentially, as adult mortality does), `"gompertz-makeham"` (the
-same plus a constant), or `"linear"`. A `timewiggle` term lets the data depart
-from it:
+same plus a constant), or `"linear"`. The default model adds a smooth curve in
+log time to it, so the data can depart from it:
 
 ```python
 model = gamfit.fit(
     data,
-    "Surv(time, dead) ~ s(age) + sex + timewiggle(internal_knots=6)",
+    "Surv(time, dead) ~ s(age) + sex",
     baseline_target="gompertz",
 )
 ```
+
+In a location-scale or marginal-slope model, `timewiggle(internal_knots=6)` in the
+formula does that for a baseline other than `"linear"`. The other models refuse it.
 
 `baseline_scale`, `baseline_shape`, `baseline_rate` and `baseline_makeham` set its
 parameters; without them gamfit picks values from the data.
@@ -113,9 +116,13 @@ compete; use the cumulative incidence.
 ## Uncertainty
 
 With `predict(..., interval=0.95)`, `prediction.survival_interval_at(times)` returns
-the lower and upper limits of the survival curve, and competing risks have the
-standard error `cif_se`. Competing risks need `covariance_mode="conditional"`, because
-they have no correction for smoothing uncertainty yet.
+the lower and upper limits of the survival curve. The limits are computed for each
+row and each time, which can be slow; `time_grid=[1, 5, 10]` in `predict` asks for
+those times only.
+
+Competing risks have the standard error `cif_se`. They need
+`covariance_mode="conditional"`, because they have no correction for smoothing
+uncertainty yet.
 
 ## Frailty
 

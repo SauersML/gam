@@ -167,8 +167,9 @@ fn a_walled_incumbent_is_resumed_when_the_derived_start_certifies_nothing_3400()
         .with_hessian(DeclaredHessianForm::Dense)
         .with_prefer_gradient_only(true)
         .with_bounds(Array1::from_elem(1, -20.0), Array1::from_elem(1, 20.0))
-        // A refused trial counts as a wall once its model promises less than 1/(2n).
-        .with_problem_size(200, 4)
+        // A refused trial counts as a wall once its model promises at most 1/(2n). The line
+        // search has to get there by halving its step before it gives up, so n is small.
+        .with_problem_size(1, 1)
         .with_initial_rho(seed.clone());
     let mut obj = problem.build_objective(
         Trace::default(),
