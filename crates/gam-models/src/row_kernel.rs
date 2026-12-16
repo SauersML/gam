@@ -749,9 +749,9 @@ pub(crate) fn evaluate_every_row_into<const K: usize>(
 /// a value the accelerator arm can be compared against. Every other caller
 /// owns its slots already and goes through [`evaluate_every_row_into`]. The
 /// device row jet is compiled on Linux alone, so the race — and this
-/// function — have the same platform boundary as their consumer; the same gate
-/// the Stage 3.3 PIRLS dispatch wire carries. Without it `-D warnings` fails
-/// the windows-msvc and apple-darwin release builds on `dead_code`.
+/// function — have the same platform boundary as their consumer. Without it
+/// `-D warnings` fails the windows-msvc and apple-darwin release builds on
+/// `dead_code`.
 #[cfg(target_os = "linux")]
 pub(crate) fn evaluate_every_row<const K: usize>(
     kern: &(impl RowKernel<K> + ?Sized),
