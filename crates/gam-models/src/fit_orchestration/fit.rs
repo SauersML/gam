@@ -1303,13 +1303,7 @@ pub(crate) fn rescale_gaussian_location_scale_to_raw_with_units(
         if let Some(cov) = inference.beta_covariance_frequentist.as_mut() {
             rescale_covariance_coordinates(cov, &row_factors);
         }
-        for correction in [
-            inference.smoothing_correction.as_mut(),
-            inference.smoothing_correction_first_order.as_mut(),
-        ]
-        .into_iter()
-        .flatten()
-        {
+        for correction in inference.smoothing_corrections_mut() {
             rescale_covariance_coordinates(correction, &row_factors);
         }
         if let Some(se) = inference.factorized_standard_errors.as_mut() {
@@ -1444,7 +1438,6 @@ fn publish_raw_gaussian_location_scale_predictors(
             let runtime = SavedLinkWiggleRuntime {
                 knots: knots.to_vec(),
                 degree,
-                penalty_metadata: None,
                 beta: beta.clone(),
                 centred: false,
             };
@@ -2689,7 +2682,7 @@ fn survival_unified_fit_result(
     // over, so the smoothing correction `J*V_rho*J'` is the zero matrix and
     // `Vp = Vb + 0 = Vb`. This is an identity of the definition, not a fallback
     // to a weaker uncertainty object -- it is the same one `gam-predict`'s
-    // `select_uncertainty_backend` applies when `lambdas.is_empty()`, stated on
+    // `reported_covariance` applies when `lambdas.is_empty()`, stated on
     // the ESTIMATOR instead of on the coordinate count, which is what this path
     // needs: it carries penalty blocks (so `lambdas` is non-empty) whose lambdas
     // were never selected.

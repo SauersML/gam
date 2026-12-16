@@ -12,7 +12,7 @@ use gam::families::multinomial::{
 };
 use gam::families::survival::lognormal_kernel::{FrailtyScale, FrailtySpec, HazardLoading};
 use gam::families::survival::predict::{
-    SurvivalPredictEstimand, SurvivalPredictRequest, SurvivalPredictionCovarianceMode,
+    SurvivalPredictEstimand, SurvivalPredictRequest, InferenceCovarianceMode,
     predict_competing_risks_survival, predict_latent_window_survival, predict_survival,
 };
 use gam::inference::model::{FittedFamily, FittedModel, PredictModelClass};
@@ -113,7 +113,7 @@ fn prediction(model: &FittedModel, data: &EncodedDataset) -> Vec<f64> {
         let result = predict_latent_window_survival(request).expect("prediction");
         return result.window_survival.iter().chain(&result.grid_survival.expect("grid")).copied().collect();
     }
-    let mode = SurvivalPredictionCovarianceMode::Conditional;
+    let mode = InferenceCovarianceMode::Conditional;
     if model.survival_cause_count.is_some_and(|causes| causes > 1) {
         let result = predict_competing_risks_survival(request, mode).expect("prediction");
         return result.cif.iter().flatten().copied().collect();

@@ -126,6 +126,14 @@ impl SearchProblem<'_> {
         )
     }
 
+    /// Where a lower basin than that of the optimum `rho` is looked for. The energy of a ridge
+    /// that ended below the least-penalized point would hide every gain of the others there.
+    fn least_penalized_face(&self, rho: ArrayView1<'_, f64>) -> Array1<f64> {
+        let mut face = self.least_penalized.clone();
+        face.zip_mut_with(&rho, |edge, &rho| *edge = edge.min(rho));
+        face
+    }
+
     /// The one start of a ρ search: a restart's ρ, else the caller's, else the
     /// point `ln(tr(XᵀWX_j)/tr(S_j))` that balances each penalty against the
     /// data curvature it regularizes (#2069, #1575). A coordinate that point
@@ -168,7 +176,8 @@ impl SearchProblem<'_> {
         if k == 0 {
             return Ok((certified, None));
         }
-        let face = joint(&self.domain.lower, certified.rho.slice(s![k..]).to_vec());
+        let (rho, coordinates) = certified.rho.view().split_at(Axis(0), k);
+        let face = joint(&self.least_penalized_face(rho), coordinates.to_vec());
         probe_face_for_a_lower_basin(
             state,
             certified,

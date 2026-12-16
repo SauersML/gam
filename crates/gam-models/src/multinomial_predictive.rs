@@ -879,7 +879,7 @@ impl<'a> MultinomialPredictiveModel<'a> {
         let total: f64 = raw.iter().sum();
         if !total.is_finite() || total <= 0.0 {
             crate::bail_invalid_estim!(
-                "multinomial predictive: row {row} produced a non-positive total predictive \
+                "multinomial predictive: row {row} of its block produced a non-positive total predictive \
                  mass {total}"
             );
         }
@@ -912,7 +912,7 @@ impl<'a> MultinomialPredictiveModel<'a> {
             let second_total: f64 = raw_second.iter().sum();
             if !second_total.is_finite() || second_total <= 0.0 {
                 crate::bail_invalid_estim!(
-                    "multinomial predictive: row {row} produced a non-positive second-moment \
+                    "multinomial predictive: row {row} of its block produced a non-positive second-moment \
                      mass {second_total}"
                 );
             }

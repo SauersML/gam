@@ -489,7 +489,7 @@ fn build_predict_input_for_model_inner(
     }
 }
 
-/// Build a `PredictInput` for model types backed directly by `PredictableModel`.
+/// Build a `PredictInput` for model types with one response per row.
 ///
 /// Survival prediction has its own design assembly because it needs entry/exit
 /// time geometry before it can call the same predictor/output machinery.

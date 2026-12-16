@@ -1141,9 +1141,6 @@ impl OrthantRule {
         replicates: usize,
     ) -> Result<Self, String> {
         let q = mean.len();
-        if q == 0 {
-            return Err("the orthant rule needs at least one constraint normal".to_string());
-        }
         if covariance.dim() != (q, q) || walls.a.dim() != (walls.b.len(), q) {
             return Err(format!(
                 "orthant rule geometry mismatch: centre={q}, covariance={:?}, walls={:?} with {} \

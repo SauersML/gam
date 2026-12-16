@@ -95,14 +95,14 @@ the family or the formula is right.
 ## A report to share
 
 ```python
-model.report("report.html")
+model.report("report.html", data=data)
 ```
 
 ```bash
 gam report model.gam train.csv report.html
 ```
 
-The page is one HTML file. With data, the command line adds diagnostics and plots.
+The page is one HTML file. With data, it has diagnostics and plots too.
 
 ## Influence of single rows
 

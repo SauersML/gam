@@ -252,7 +252,6 @@ fn radial_periodic_smooth_uses_ghost_centers_but_freezes_original_centers() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };

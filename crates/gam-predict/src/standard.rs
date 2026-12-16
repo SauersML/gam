@@ -1,598 +1,230 @@
-use super::*;
+//! A generalized additive model of one coefficient block, behind an optional fitted link warp.
 
-/// Standard (single-block) GAM predictor.
+use crate::PredictInput;
+use crate::linear_block::LinearBlock;
+use crate::observation::MeanMoments;
+use crate::predictor::{EtaPosterior, Predictor, law_moments};
+use gam_models::family_runtime::{
+    ResolvedFamilyStrategy, strategy_for_spec, strategy_from_fit,
+};
+use gam_models::inference::model::SavedLinkWiggleRuntime;
+use gam_problem::{BlockRole, EstimationError, InverseLink, LikelihoodSpec};
+use gam_solve::mixture_link::{
+    beta_logistic_inverse_link_jetwith_param_partials,
+    mixture_inverse_link_jetwith_rho_partials_into, sas_inverse_link_jetwith_param_partials,
+};
+use gam_solve::model_types::{FittedLinkState, UnifiedFitResult};
+use ndarray::{Array1, Array2, array};
+use std::ops::Range;
+
 pub(crate) struct StandardPredictor {
-    pub beta: Array1<f64>,
-    pub family: gam_problem::LikelihoodSpec,
-    pub link_kind: Option<InverseLink>,
-    pub covariance: Option<Array2<f64>>,
-    pub link_wiggle: Option<SavedLinkWiggleRuntime>,
+    beta: Array1<f64>,
+    warp: Option<SavedLinkWiggleRuntime>,
+    law: ResolvedFamilyStrategy,
+    /// The covariance of an adaptive link's own fitted parameters.
+    link_covariance: Option<Array2<f64>>,
 }
 
 impl StandardPredictor {
-    /// Build a `StandardPredictor` from a `UnifiedFitResult`, extracting beta
-    /// from the first block and covariance from the unified result.
-    pub(crate) fn from_unified(
-        unified: &UnifiedFitResult,
-        family: gam_problem::LikelihoodSpec,
-        link_kind: Option<InverseLink>,
-        link_wiggle: Option<SavedLinkWiggleRuntime>,
-    ) -> Result<Self, String> {
-        let expected_linkwiggle = link_wiggle.is_some();
-        if !expected_linkwiggle
-            && (unified.n_blocks() != 1 || unified.block_by_role(BlockRole::LinkWiggle).is_some())
-        {
-            return Err(
-                "StandardPredictor only supports single-block standard fits without link wiggles"
-                    .to_string(),
-            );
-        }
-        let beta = if expected_linkwiggle {
-            unified
-                .block_by_role(BlockRole::Mean)
-                .map(|b| b.beta.clone())
-                .ok_or_else(|| {
-                    "standard link-wiggle unified fit is missing Mean coefficient block".to_string()
-                })?
-        } else {
-            unified
-                .blocks
-                .first()
-                .map(|b| b.beta.clone())
-                .ok_or_else(|| {
-                    "standard unified fit is missing its sole coefficient block".to_string()
-                })?
-        };
-        let covariance = unified.covariance_conditional.clone();
-        Ok(Self {
-            beta,
-            family,
-            link_kind,
-            covariance,
-            link_wiggle,
-        })
-    }
-}
-
-impl StandardPredictor {
-    /// The linear predictor, with standard errors when a covariance `backend` is given.
-    fn eta_from_backend(
-        &self,
-        input: &PredictInput,
-        backend: Option<&PredictionCovarianceBackend<'_>>,
-    ) -> Result<(Array1<f64>, Option<Array1<f64>>), EstimationError> {
-        let Some(runtime) = self.link_wiggle.as_ref() else {
-            let eta = input.design.dot(&self.beta) + &input.offset;
-            let se = backend.map(|backend| eta_standard_errors_from_backend(&input.design, backend));
-            return Ok((eta, se.transpose()?));
-        };
-        let warped = WarpedIndex::new(runtime, input, &self.beta)?;
-        let se = backend.map(|backend| warped.standard_errors(&input.design, backend));
-        let se = se.transpose()?;
-        Ok((warped.eta, se))
-    }
-
-    /// The number of coefficients of the mean and of a learned link together.
-    fn coefficient_count(&self) -> usize {
-        self.beta.len() + self.link_wiggle.as_ref().map_or(0, |runtime| runtime.beta.len())
-    }
-
-    /// The point prediction, with standard errors when a covariance `backend`
-    /// is given (conditional or smoothing-corrected, at the caller's choice).
-    fn state_from_backend(
-        &self,
-        input: &PredictInput,
-        backend: Option<&PredictionCovarianceBackend<'_>>,
-    ) -> Result<PredictionWithSE, EstimationError> {
-        let (eta, eta_se) = self.eta_from_backend(input, backend)?;
-        let strategy = strategy_for_family(self.family.clone(), self.link_kind.as_ref());
-        // One jet evaluation gives the mean and the slope its delta-method SE needs.
-        let (mean, dmu_deta) = inverse_link_mean_and_d1(&strategy, eta.view())?;
-        let mean_se = eta_se
-            .as_ref()
-            .map(|se| delta_method_mean_se_from_d1(&dmu_deta, se));
-        Ok(PredictionWithSE {
-            eta,
-            mean,
-            eta_se,
-            mean_se,
-        })
-    }
-
-    /// The link-wiggle posterior-mean state: the per-row mean integrated over
-    /// the posterior of η. The wiggle-free path is the richer
-    /// [`predict_gam_posterior_mean_from_backend`] engine.
-    fn wiggle_posterior_mean_state(
-        &self,
-        input: &PredictInput,
+    pub(crate) fn new(
         fit: &UnifiedFitResult,
-    ) -> Result<LinearState, EstimationError> {
-        let backend = require_posterior_mean_backend(
-            fit,
-            self.covariance.as_ref(),
-            self.coefficient_count(),
-            "standard link-wiggle posterior mean",
-        )?;
-        let (eta, eta_se) = self.eta_from_backend(input, Some(&backend))?;
-        let eta_se = eta_se.ok_or_else(|| {
-            EstimationError::InvalidInput("a covariance gave no standard errors".to_string())
+        family: &LikelihoodSpec,
+        warp: Option<SavedLinkWiggleRuntime>,
+    ) -> Result<Self, EstimationError> {
+        let block = match (&warp, fit.blocks.as_slice()) {
+            (Some(_), _) => fit.block_by_role(BlockRole::Mean),
+            (None, [block]) if block.role != BlockRole::LinkWiggle => Some(block),
+            (None, _) => None,
+        };
+        let block = block.ok_or_else(|| {
+            EstimationError::InvalidInput(format!(
+                "a standard predictor {} a link warp reads one mean block; the fit has the blocks \
+                 {:?}",
+                if warp.is_some() { "with" } else { "without" },
+                fit.blocks.iter().map(|block| block.role).collect::<Vec<_>>()
+            ))
         })?;
-        let strategy = strategy_for_family(self.family.clone(), self.link_kind.as_ref());
-        let quadctx = gam_solve::quadrature::QuadratureContext::new();
-        // `E[g⁻¹(η)]` can genuinely overflow f64 on a degenerate fit (se in the
-        // thousands); +inf is then the correctly rounded value of the integral
-        // and is reported as such, like the wiggle-free engine does.
-        let mean = eta
-            .iter()
-            .zip(eta_se.iter())
-            .map(|(&e, &se)| strategy.posterior_mean(&quadctx, e, se))
-            .collect::<Result<Array1<f64>, _>>()?;
-        // The posterior SD `√Var[g⁻¹(η)]`: the delta-method `|dμ/dη̂|·SE(η)`
-        // collapses to zero where the inverse link saturates although the
-        // posterior of μ stays wide.
-        let mean_se = self.posterior_response_sd(&eta, &eta_se)?;
-        Ok(LinearState {
-            score_derivative: None,
-            eta,
-            mean,
-            eta_se: Some(eta_se),
-            mean_se,
-            response_index: None,
-            // Posterior-mean integration always uses the conditional posterior.
-            covariance_source: InferenceCovarianceMode::Conditional,
-        })
-    }
-}
-
-/// Link-wiggle full-uncertainty / posterior-mean policy for the standard
-/// predictor. Only the wiggle path routes through the generic drivers; the
-/// wiggle-free path keeps the richer [`predict_gamwith_uncertainty`] /
-/// `predict_gam_posterior_mean_from_backend` engines (extrapolation variance,
-/// smoothing-corrected backend selection), which are
-/// the canonical standard engines, not duplicated boilerplate.
-impl PredictionTransform for StandardPredictor {
-    fn point_state(&self, input: &PredictInput) -> Result<LinearState, EstimationError> {
-        let with_se = self.predict_with_uncertainty(input)?;
-        Ok(LinearState {
-            score_derivative: None,
-            eta: with_se.eta,
-            mean: with_se.mean,
-            eta_se: with_se.eta_se,
-            mean_se: with_se.mean_se,
-            response_index: None,
-            // Point state is built from the predictor's stored conditional
-            // covariance.
-            covariance_source: InferenceCovarianceMode::Conditional,
+        let link_covariance = match fit.fitted_link_state(family)? {
+            FittedLinkState::Sas { covariance, .. }
+            | FittedLinkState::BetaLogistic { covariance, .. }
+            | FittedLinkState::Mixture { covariance, .. } => covariance,
+            FittedLinkState::Standard(_) | FittedLinkState::LatentCLogLog { .. } => None,
+        };
+        Ok(Self {
+            beta: block.beta.clone(),
+            warp,
+            law: strategy_from_fit(family, fit)?,
+            link_covariance,
         })
     }
 
-    fn linear_state(
-        &self,
-        input: &PredictInput,
-        fit: &UnifiedFitResult,
-        pass: PredictPass,
-        covariance_mode: InferenceCovarianceMode,
-    ) -> Result<LinearState, EstimationError> {
-        match pass {
-            PredictPass::FullUncertainty => {
-                // Build the SE backend from the requested covariance mode
-                // (conditional vs. smoothing-corrected) rather than the
-                // predictor's stored conditional covariance, so a caller asking
-                // for corrected/full intervals gets the wider SEs and the
-                // provenance flag is honest. Only the link-wiggle path reaches
-                // here; the wiggle-free path is served by the dedicated
-                // `predict_gamwith_uncertainty` engine, which already threads the
-                // mode through `select_uncertainty_backend`.
-                let (backend, covariance_source) = fit.select_uncertainty_backend(
-                    self.coefficient_count(),
-                    covariance_mode,
-                    "standard link-wiggle",
-                )?;
-                let state = self.state_from_backend(input, Some(&backend))?;
-                Ok(LinearState {
-                    score_derivative: None,
-                    eta: state.eta,
-                    mean: state.mean,
-                    eta_se: state.eta_se,
-                    mean_se: state.mean_se,
-                    response_index: None,
-                    covariance_source,
-                })
-            }
-            PredictPass::PosteriorMean => self.wiggle_posterior_mean_state(input, fit),
+    pub(crate) fn from_coefficients(beta: Array1<f64>, family: LikelihoodSpec) -> Self {
+        Self {
+            beta,
+            warp: None,
+            law: strategy_for_spec(&family),
+            link_covariance: None,
         }
     }
 
-    fn response(&self, eta: &Array1<f64>) -> Result<Array1<f64>, EstimationError> {
-        let strategy = strategy_for_family(self.family.clone(), self.link_kind.as_ref());
-        strategy.inverse_link_array(eta.view())
-    }
-
-    fn response_jacobian_rows(&self) -> Result<ResponseInterval, EstimationError> {
-        // Both passes report the image of the wiggled-η interval
-        // `η ± z·SE(η)` under the monotone inverse link. The wiggle is already
-        // inside η, so the band lies inside the link's range by construction; a
-        // delta band `μ ± z·|dμ/dη|·SE(η)` leaves `[0, 1]` where the link saturates.
-        // Half-line links (sqrt/inverse/identity on a positive family) cut
-        // the η interval at the feasible boundary before mapping it.
-        let spec = spec_from_family_link(self.family.clone(), self.link_kind.as_ref());
-        Ok(ResponseInterval::TransformEta(EtaDomain::of_spec(&spec)?))
-    }
-
-    fn bounds(&self) -> ResponseBounds {
-        let spec = spec_from_family_link(self.family.clone(), self.link_kind.as_ref());
-        ResponseBounds::for_family(&spec.response)
-    }
-
-    fn response_family(&self) -> ResponseFamily {
-        self.family.response.clone()
-    }
-
-    fn posterior_response_sd(
-        &self,
-        eta: &Array1<f64>,
-        eta_se: &Array1<f64>,
-    ) -> Result<Option<Array1<f64>>, EstimationError> {
-        let strategy = strategy_for_family(self.family.clone(), self.link_kind.as_ref());
-        let quadctx = gam_solve::quadrature::QuadratureContext::new();
-        eta.iter()
-            .zip(eta_se.iter())
-            .map(|(&e, &se)| {
-                strategy
-                    .posterior_meanvariance(&quadctx, e, se)
-                    .map(|(_, var)| var.sqrt())
-            })
-            .collect::<Result<Array1<f64>, _>>()
-            .map(Some)
+    fn mean<'a>(&'a self, input: &'a PredictInput) -> LinearBlock<'a> {
+        LinearBlock {
+            design: &input.design,
+            offset: &input.offset,
+            beta: &self.beta,
+            warp: self.warp.as_ref(),
+        }
     }
 }
 
-impl PredictableModel for StandardPredictor {
-    fn predict_plugin_response(
-        &self,
-        input: &PredictInput,
-    ) -> Result<PredictResult, EstimationError> {
-        let (eta, _) = self.eta_from_backend(input, None)?;
-        let strategy = strategy_for_family(self.family.clone(), self.link_kind.as_ref());
-        let mean = strategy.inverse_link_array(eta.view())?;
-        Ok(PredictResult { eta, mean })
-    }
-
-    fn predict_with_uncertainty(
-        &self,
-        input: &PredictInput,
-    ) -> Result<PredictionWithSE, EstimationError> {
-        let backend = self
-            .covariance
-            .as_ref()
-            .map(|covariance| PredictionCovarianceBackend::from_dense(covariance.view()));
-        self.state_from_backend(input, backend.as_ref())
-    }
-
-    fn predict_full_uncertainty(
-        &self,
-        input: &PredictInput,
-        fit: &UnifiedFitResult,
-        options: &PredictUncertaintyOptions,
-    ) -> Result<PredictUncertaintyResult, EstimationError> {
-        // Wiggle-free standard fits use the richer dedicated engine (bias
-        // correction, extrapolation variance, smoothing-corrected backend);
-        // the link-wiggle path shares the generic interval driver.
-        if self.link_wiggle.is_none() {
-            return predict_gamwith_uncertainty(
-                input.design.clone(),
-                self.beta.view(),
-                input.offset.view(),
-                spec_from_family_link(self.family.clone(), self.link_kind.as_ref()),
-                fit,
-                options,
+/// `∂g⁻¹(η)/∂θ` in the fitted parameters `θ` of an adaptive link.
+fn link_parameter_gradient(link: &InverseLink, eta: f64) -> Result<Array1<f64>, EstimationError> {
+    Ok(match link {
+        InverseLink::Sas(state) => {
+            let jets = sas_inverse_link_jetwith_param_partials(eta, state.epsilon, state.log_delta)?;
+            array![jets.djet_depsilon.mu, jets.djet_dlog_delta.mu]
+        }
+        InverseLink::BetaLogistic(state) => {
+            let jets = beta_logistic_inverse_link_jetwith_param_partials(
+                eta,
+                state.log_delta,
+                state.epsilon,
             );
+            array![jets.djet_depsilon.mu, jets.djet_dlog_delta.mu]
         }
-        predict_full_uncertainty_generic(self, input, fit, options)
+        InverseLink::Mixture(state) => {
+            let zero = gam_solve::mixture_link::InverseLinkJet {
+                mu: 0.0,
+                d1: 0.0,
+                d2: 0.0,
+                d3: 0.0,
+            };
+            let mut partials = vec![zero; state.rho.len()];
+            mixture_inverse_link_jetwith_rho_partials_into(state, eta, &mut partials);
+            partials.iter().map(|jet| jet.mu).collect()
+        }
+        InverseLink::Standard(_) | InverseLink::LatentCLogLog(_) => Array1::zeros(0),
+    })
+}
+
+impl Predictor for StandardPredictor {
+    fn law(&self) -> ResolvedFamilyStrategy {
+        self.law.clone()
     }
 
-    fn predict_posterior_mean(
+    fn coefficients(&self) -> usize {
+        self.beta.len() + self.warp.as_ref().map_or(0, |warp| warp.beta.len())
+    }
+
+    fn linear_predictor(&self, input: &PredictInput) -> Result<Array1<f64>, EstimationError> {
+        self.mean(input).linear_predictor()
+    }
+
+    fn gradient(
         &self,
         input: &PredictInput,
-        fit: &UnifiedFitResult,
-        options: &PosteriorMeanOptions,
-    ) -> Result<PredictPosteriorMeanResult, EstimationError> {
-        // Wiggle-free standard fits use the dedicated posterior-mean engine
-        // (bias correction via the fit-derived strategy); the link-wiggle path
-        // shares the generic posterior-mean driver.
-        if self.link_wiggle.is_none() {
-            // POINT: the posterior mean `E[g⁻¹(η)]` integrates the *conditional*
-            // posterior. This is the single reported point estimate regardless of
-            // whether (or how) uncertainty is requested (issue #398), so it is
-            // always built from the conditional covariance — never the
-            // smoothing-widened one. `covariance_mode` only shapes the
-            // uncertainty attached below.
-            let backend = require_posterior_mean_backend(
-                fit,
-                self.covariance.as_ref(),
-                self.beta.len(),
-                "standard posterior mean",
-            )?;
-            let family = spec_from_family_link(self.family.clone(), self.link_kind.as_ref());
-            let strategy = strategy_from_fit(&family, fit)?;
-            // The coefficients that `summary()` and the plug-in columns report are the mode of
-            // the posterior. Under a curved link its centre lies elsewhere, and the average and
-            // its band stand on that.
-            let mut center = self.beta.clone();
-            if let Some(shift) = fit.posterior_shift()? {
-                center += shift;
-            }
-            let mut result = predict_gam_posterior_mean_from_backend(
-                input.design.clone(),
-                center.view(),
-                input.offset.view(),
-                &backend,
-                &strategy,
-                options.extrapolation_variance.as_ref(),
-                "standard posterior mean",
-            )?;
-            result.point_covariance_provenance = PointCovarianceProvenance::of_fit(fit);
-            if let Some(level) = options.confidence_level {
-                // UNCERTAINTY: the reported SE, credible bounds and observation
-                // band honour `covariance_mode`. We borrow the SE / TransformEta
-                // mean bounds / mean-scale SE from the shared full-uncertainty
-                // engine (which threads the mode through `select_uncertainty_
-                // backend` and resolves any fitted adaptive-link state), but keep
-                // the posterior-mean point above and re-centre the observation
-                // band on it — so the point is unchanged while the bands widen to
-                // include smoothing-parameter uncertainty exactly as for the
-                // non-posterior-mean families. (Issues #811/#812: this dispatch
-                // arm previously ignored both `observation_interval` and
-                // `covariance_mode`.)
-                let unc_options = PredictUncertaintyOptions {
-                    confidence_level: level,
-                    covariance_mode: options.covariance_mode,
-                    // The engine builds the observation band from the posterior
-                    // moments of μ under the requested covariance's η law (#3140),
-                    // so it is adopted as it comes.
-                    includeobservation_interval: options.include_observation_interval,
-                    extrapolation_variance: options.extrapolation_variance.clone(),
-                    // The adopted band is a weighted Gaussian's `σ̂²/w_i` band
-                    // under a curved link too (#2077, #3957).
-                    observation_prior_weights: options.observation_prior_weights.clone(),
-                    ..PredictUncertaintyOptions::default()
-                };
-                let unc = predict_gamwith_uncertainty(
-                    input.design.clone(),
-                    center.view(),
-                    input.offset.view(),
-                    self.family.clone(),
-                    fit,
-                    &unc_options,
-                )?;
-                // Adopt the covariance-mode η-scale SE, then re-derive the
-                // TransformEta credible bounds from the posterior-mean point's own
-                // η, so the bounds stay centred consistently with the reported
-                // point — only their width changes with `covariance_mode`.
-                result.eta_standard_error = unc.eta_standard_error;
-                // Result-owned provenance (#2296): the SE/band adopted here
-                // came from the full-uncertainty engine, so record the exact
-                // covariance definition IT resolved — the field the FFI/CLI
-                // serialize as `covariance_source`. Leaving this unset made
-                // curved-link interval payloads omit the key entirely.
-                result.uncertainty_covariance_source = Some(unc.covariance_source);
-                let reference = IntervalReference::of_fit(fit)?;
-                // The response-scale SE is the posterior SD `√Var[g⁻¹(η)]` the
-                // full-uncertainty engine integrated over the same η posterior
-                // (including any fitted link-parameter variance), not a
-                // delta-method slope at η̂.
-                enrich_posterior_mean_bounds(
-                    &mut result,
-                    level,
-                    reference,
-                    self.family.clone(),
-                    self.link_kind.as_ref(),
-                    unc.mean_standard_error.clone(),
-                )?;
-                result.observation_lower = unc.observation_lower;
-                result.observation_upper = unc.observation_upper;
-            }
-            return Ok(result);
-        }
-        predict_posterior_mean_generic(self, input, fit, options)
+        rows: Range<usize>,
+    ) -> Result<Array2<f64>, EstimationError> {
+        self.mean(input).gradient(rows, self.coefficients())
     }
 
+    /// The link's own parameters are fitted beside the coefficients, and their variance reaches `μ`
+    /// at first order.
+    fn posterior_moments(
+        &self,
+        posterior: &EtaPosterior<'_>,
+    ) -> Result<MeanMoments, EstimationError> {
+        let mut moments = law_moments(&self.law, posterior)?;
+        if let Some(covariance) = &self.link_covariance {
+            let link = &self.law.spec.link;
+            for (variance, &eta) in moments.variance.iter_mut().zip(posterior.eta) {
+                let gradient = link_parameter_gradient(link, eta)?;
+                if covariance.dim() != (gradient.len(), gradient.len()) {
+                    return Err(EstimationError::InvalidInput(format!(
+                        "the covariance of {} fitted link parameters is {:?}",
+                        gradient.len(),
+                        covariance.dim()
+                    )));
+                }
+                *variance += gradient.dot(&covariance.dot(&gradient));
+            }
+        }
+        Ok(moments)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gam_problem::StandardLink;
-    use ndarray::{Array2, array};
+    use crate::linalg::PredictionCovarianceBackend;
+    use crate::test_support::{input_of, mean_fit};
+    use gam_models::wiggle::monotone_wiggle_basis_with_derivative_order;
+    use gam_problem::{ResponseFamily, StandardLink};
+    use gam_solve::mixture_link::sas_link_state_from_raw;
+    use ndarray::s;
 
-    fn make_std(beta: Array1<f64>, family: LikelihoodSpec) -> StandardPredictor {
-        StandardPredictor {
-            beta,
-            family,
-            link_kind: None,
-            covariance: None,
-            link_wiggle: None,
-        }
-    }
-
-    fn simple_input(design: Array2<f64>, offset: Array1<f64>) -> PredictInput {
-        PredictInput {
-            design: DesignMatrix::from(design),
-            offset,
-            design_noise: None,
-            offset_noise: None,
-            auxiliary_scalar: None,
-            auxiliary_matrix: None,
-        }
-    }
-
-    /// The standard errors of a fit with a learned link are those of the predictor it reports,
-    /// whose index moves with the mean coefficients. The derivative here comes from predictions
-    /// at moved coefficients.
     #[test]
-    fn a_learned_links_standard_errors_follow_its_own_predictor_4630() {
-        let knots = array![-5.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
-        let warp = [0.3, -0.2, 0.25, 0.1, -0.15];
-        let x = Array2::from_shape_fn((7, 2), |(i, j)| [1.0, -1.5 + 0.5 * i as f64][j]);
-        let input = simple_input(x, Array1::from_elem(7, 0.1));
-        let predictor_at = |coefficients: &Array1<f64>| {
-            let mean = coefficients.slice(ndarray::s![..2]).to_owned();
-            let mut predictor = make_std(mean, LikelihoodSpec::gaussian_identity());
-            predictor.link_wiggle = Some(SavedLinkWiggleRuntime {
-                knots: knots.to_vec(),
-                degree: 4,
-                penalty_metadata: None,
-                beta: coefficients.iter().skip(2).copied().collect(),
-                centred: true,
-            });
-            predictor
+    fn the_plugin_mean_is_the_inverse_link_of_the_linear_predictor() {
+        let beta = array![1.0, -0.5];
+        let input = input_of(array![[1.0, 0.3], [1.0, -0.2]], array![0.1, -0.2]);
+        let eta = [0.95, 0.9];
+        let cases: [(ResponseFamily, StandardLink, fn(f64) -> f64); 3] = [
+            (ResponseFamily::Gaussian, StandardLink::Identity, |eta| eta),
+            (ResponseFamily::Poisson, StandardLink::Log, f64::exp),
+            (ResponseFamily::Binomial, StandardLink::Logit, |eta| 1.0 / (1.0 + (-eta).exp())),
+        ];
+        for (response, link, mean) in cases {
+            let family = LikelihoodSpec::new(response, InverseLink::Standard(link));
+            let found = StandardPredictor::from_coefficients(beta.clone(), family)
+                .predict_plugin_response(&input)
+                .expect("a prediction");
+            for row in 0..2 {
+                assert!((found.eta[row] - eta[row]).abs() < 1e-15);
+                assert!((found.mean[row] - mean(eta[row])).abs() < 1e-15);
+            }
+        }
+    }
+
+    /// With certain coefficients the variance of `μ` is that of the link's own fitted parameters,
+    /// `∇μ·C·∇μᵀ`, here against a difference quotient of the inverse link.
+    #[test]
+    fn the_fitted_parameters_of_an_adaptive_link_reach_the_mean() {
+        let (raw, covariance) = ([0.3, -0.2], array![[0.02, 0.005], [0.005, 0.03]]);
+        let family = |raw: [f64; 2]| {
+            let state = sas_link_state_from_raw(raw[0], raw[1]).expect("a state");
+            LikelihoodSpec::new(ResponseFamily::Binomial, InverseLink::Sas(state))
         };
-        let fitted: Array1<f64> = [0.2, 0.9].into_iter().chain(warp).collect();
-        let width = fitted.len();
-        let spread = Array2::from_shape_fn((width, width), |(i, j)| {
-            (0.7 * i as f64 + 1.9 * j as f64).sin()
-        });
-        let covariance = spread.dot(&spread.t()) + Array2::<f64>::eye(width) * 0.1;
-        let mut predictor = predictor_at(&fitted);
-        predictor.covariance = Some(covariance.clone());
-        let state = predictor.predict_with_uncertainty(&input).expect("prediction");
+        let fitted = family(raw);
+        let InverseLink::Sas(state) = fitted.link else {
+            panic!("a SAS link");
+        };
+        let mut fit = mean_fit(array![0.4], array![[0.0]]);
+        fit.fitted_link = FittedLinkState::Sas {
+            state,
+            covariance: Some(covariance.clone()),
+        };
+        let predictor = StandardPredictor::new(&fit, &fitted, None).expect("a predictor");
+        let input = input_of(array![[1.0]], array![0.0]);
+        let certain = Array2::zeros((1, 1));
+        let posterior = EtaPosterior {
+            input: &input,
+            eta: &array![0.4],
+            standard_error: array![0.0],
+            covariance: &PredictionCovarianceBackend::from_dense(&certain),
+            truncated: None,
+        };
+        let moments = predictor.posterior_moments(&posterior).expect("moments");
         let step = 1e-5;
-        let mut gradient = Array2::<f64>::zeros((7, width));
-        for k in 0..width {
-            let eta = |signed: f64| {
-                let mut moved = fitted.clone();
-                moved[k] += signed;
-                predictor_at(&moved).predict_plugin_response(&input).expect("moved").eta
+        let gradient = Array1::from_shape_fn(2, |parameter| {
+            let at = |shift: f64| {
+                let mut moved = raw;
+                moved[parameter] += shift;
+                strategy_for_spec(&family(moved)).inverse_link(0.4).expect("a mean")
             };
-            gradient.column_mut(k).assign(&((eta(step) - eta(-step)) / (2.0 * step)));
-        }
-        let straight = (&gradient.column(0) - 1.0).mapv(f64::abs).sum();
-        assert!(straight > 0.1, "the warp has to bend the link here: {straight}");
-        let variance = gradient.dot(&covariance);
-        for (row, &se) in state.eta_se.expect("standard errors").iter().enumerate() {
-            let expected = variance.row(row).dot(&gradient.row(row)).sqrt();
-            assert!((se - expected).abs() < 1e-7 * expected, "row {row}: {se} vs {expected}");
-        }
-    }
-
-    /// Gaussian identity link: eta = X @ beta + offset, mean = eta (identity).
-    #[test]
-    fn gaussian_identity_eta_equals_x_beta() {
-        let beta = array![1.0_f64, -0.5, 2.0];
-        let pred = make_std(beta.clone(), LikelihoodSpec::gaussian_identity());
-        let x = array![[1.0_f64, 0.3, -0.7], [1.0, -0.2, 1.1]];
-        let offset = array![0.1_f64, -0.2];
-        let input = simple_input(x.clone(), offset.clone());
-        let result = pred.predict_plugin_response(&input).expect("plugin");
-        let expected_eta = x.dot(&beta) + &offset;
-        for i in 0..2 {
-            assert!(
-                (result.eta[i] - expected_eta[i]).abs() < 1e-12,
-                "Gaussian identity eta[{i}]: got {:.6e}, expected {:.6e}",
-                result.eta[i],
-                expected_eta[i]
-            );
-            // Identity link: mean == eta
-            assert!(
-                (result.mean[i] - result.eta[i]).abs() < 1e-12,
-                "Gaussian identity mean[{i}] must equal eta"
-            );
-        }
-    }
-
-    /// Poisson log link: mean = exp(X @ beta + offset).
-    #[test]
-    fn poisson_log_mean_is_exp_eta() {
-        let beta = array![0.5_f64, -0.3];
-        let pred = make_std(
-            beta.clone(),
-            LikelihoodSpec::new(
-                ResponseFamily::Poisson,
-                InverseLink::Standard(StandardLink::Log),
-            ),
-        );
-        let x = array![[1.0_f64, 0.8], [1.0, -0.5]];
-        let offset = array![0.0_f64, 0.2];
-        let input = simple_input(x.clone(), offset.clone());
-        let result = pred.predict_plugin_response(&input).expect("plugin");
-        let eta_exp = x.dot(&beta) + &offset;
-        for i in 0..2 {
-            assert!(
-                (result.eta[i] - eta_exp[i]).abs() < 1e-12,
-                "Poisson log eta[{i}]"
-            );
-            assert!(
-                (result.mean[i] - eta_exp[i].exp()).abs() < 1e-12,
-                "Poisson log mean[{i}]: got {:.6e}, expected {:.6e}",
-                result.mean[i],
-                eta_exp[i].exp()
-            );
-        }
-    }
-
-    /// Binomial logit link: mean = 1/(1 + exp(-eta)).
-    #[test]
-    fn binomial_logit_mean_is_sigmoid_eta() {
-        let beta = array![0.0_f64]; // eta = 0 → mean = 0.5
-        let pred = make_std(
-            beta,
-            LikelihoodSpec::new(
-                ResponseFamily::Binomial,
-                InverseLink::Standard(StandardLink::Logit),
-            ),
-        );
-        let input = simple_input(array![[1.0_f64]], array![0.0_f64]);
-        let result = pred.predict_plugin_response(&input).expect("plugin");
-        assert!(
-            (result.mean[0] - 0.5).abs() < 1e-12,
-            "logit(0) → mean = 0.5, got {}",
-            result.mean[0]
-        );
-    }
-
-    /// Covariance-backed point_state emits eta_se and mean_se;
-    /// for identity link eta_se² = x @ Vb @ x.T (diagonal entries).
-    #[test]
-    fn point_state_with_covariance_emits_ses() {
-        let beta = array![1.0_f64, 0.5];
-        let cov = array![[0.04_f64, 0.0], [0.0, 0.01]];
-        let mut pred = make_std(beta.clone(), LikelihoodSpec::gaussian_identity());
-        pred.covariance = Some(cov.clone());
-        let x = array![[1.0_f64, 2.0]]; // 1 row
-        let offset = array![0.0_f64];
-        let input = simple_input(x.clone(), offset);
-        let state = pred.point_state(&input).expect("point_state");
-        let eta_se = state.eta_se.expect("eta_se must be Some with covariance");
-        // delta-method: eta_se² = x @ Vb @ x.T = 0.04 + 4 * 0.01 = 0.08
-        let expected_var = 0.04_f64 + 4.0 * 0.01;
-        let expected_se = expected_var.sqrt();
-        assert!(
-            (eta_se[0] - expected_se).abs() < 1e-12,
-            "eta_se[0]: got {:.6e}, expected {:.6e}",
-            eta_se[0],
-            expected_se
-        );
-        // For Gaussian identity, dmu/deta = 1, so mean_se == eta_se
-        let mean_se = state.mean_se.expect("mean_se must be Some with covariance");
-        assert!(
-            (mean_se[0] - eta_se[0]).abs() < 1e-12,
-            "Gaussian identity: mean_se must equal eta_se"
-        );
-    }
-
-    /// No covariance → point_state returns None for eta_se and mean_se.
-    #[test]
-    fn point_state_without_covariance_has_no_ses() {
-        let pred = make_std(array![0.0_f64], LikelihoodSpec::gaussian_identity());
-        let input = simple_input(array![[1.0_f64]], array![0.0_f64]);
-        let state = pred.point_state(&input).expect("point_state");
-        assert!(
-            state.eta_se.is_none(),
-            "no covariance → eta_se must be None"
-        );
-        assert!(
-            state.mean_se.is_none(),
-            "no covariance → mean_se must be None"
-        );
+            (at(step) - at(-step)) / (2.0 * step)
+        });
+        let expected = gradient.dot(&covariance.dot(&gradient));
+        assert!(expected > 1e-5);
+        assert!((moments.variance[0] / expected - 1.0).abs() < 1e-6);
     }
 }

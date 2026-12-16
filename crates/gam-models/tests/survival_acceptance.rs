@@ -6,7 +6,7 @@ use gam_data::EncodedDataset;
 use gam_models::inference::model::FittedModel;
 use gam_models::survival::{
     SurvivalPredictEstimand, SurvivalPredictRequest, SurvivalPredictResult,
-    SurvivalPredictionCovarianceMode, predict_survival,
+    InferenceCovarianceMode, predict_survival,
 };
 use ndarray::Array1;
 
@@ -82,7 +82,7 @@ fn predict_at(
         with_uncertainty: false,
         estimand: SurvivalPredictEstimand::Plugin,
     };
-    predict_survival(request, SurvivalPredictionCovarianceMode::Conditional)
+    predict_survival(request, InferenceCovarianceMode::Conditional)
         .unwrap_or_else(|error| panic!("the prediction failed: {error}"))
 }
 

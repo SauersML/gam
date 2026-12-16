@@ -526,10 +526,8 @@ impl ParametricColumnConditioning {
                 .weighted_gram
                 .take()
                 .map(|g| self.backtransform_penalized_hessian(&g));
-            for slot in
-                [&mut inf.smoothing_correction, &mut inf.smoothing_correction_first_order]
-            {
-                *slot = slot.take().map(|cov| self.backtransform_covariance(&cov));
+            for correction in inf.smoothing_corrections_mut() {
+                *correction = self.backtransform_covariance(correction);
             }
             // The unidentified directions are coefficient displacements, so they
             // map like β, `β_orig = M·β_int`: a direction `v` with `X_int·v = 0`

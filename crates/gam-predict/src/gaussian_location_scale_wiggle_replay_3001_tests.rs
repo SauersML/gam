@@ -251,9 +251,10 @@ fn a_saved_gaussian_location_scale_wiggle_model_predicts_its_own_fitted_mean_and
         .expect("predict μ")
         .mean;
     let sigma = predictor
-        .predict_noise_scale(&fit_input)
-        .expect("predict σ")
-        .expect("a location-scale model has a scale");
+        .fitted_scale()
+        .expect("a location-scale model has a scale")
+        .standard_deviation(&fit_input)
+        .expect("predict σ");
     let wiggle_share = model
         .saved_link_wiggle()
         .expect("read the saved link wiggle")
@@ -286,9 +287,10 @@ fn a_saved_gaussian_location_scale_wiggle_model_predicts_its_own_fitted_mean_and
         .expect("predict μ on the rebuilt design")
         .mean;
     let rebuilt_sigma = predictor
-        .predict_noise_scale(&rebuilt_input)
-        .expect("predict σ on the rebuilt design")
-        .expect("a location-scale model has a scale");
+        .fitted_scale()
+        .expect("a location-scale model has a scale")
+        .standard_deviation(&rebuilt_input)
+        .expect("predict σ on the rebuilt design");
     let rebuilt_mean_differing = agreement("μ (rebuilt design)", &rebuilt_mean, &fitted_mean);
     let rebuilt_sigma_differing =
         agreement("σ (rebuilt design)", &rebuilt_sigma, &fitted_sigma);

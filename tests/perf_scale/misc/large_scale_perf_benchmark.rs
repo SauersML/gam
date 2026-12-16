@@ -169,15 +169,14 @@ fn tensor(identifiability: TensorBSplineIdentifiability) -> TermCollectionSpec {
                 },
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     }
 }
 
-/// Without a constraint on the tensor product its design stays sparse. The rotation of the
-/// joint null space applies as an operator over it, so not even eight products with a
-/// vector may write out the dense matrix. A sum-to-zero constraint needs that matrix.
+/// Without a constraint on the tensor product its design stays sparse, so not even eight
+/// products with a vector may write out the dense matrix. A sum-to-zero constraint needs
+/// that matrix.
 #[test]
 fn large_scale_perf_sparse_vs_dense_te_n1m_p128() {
     let steps = [0.6180339887498949, 0.7548776662466927];

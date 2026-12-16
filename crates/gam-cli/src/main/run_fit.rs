@@ -190,10 +190,3 @@ pub(crate) fn validate_positive_optional_usize(
     }
     Ok::<(), _>(())
 }
-
-pub(crate) fn smooth_term_primary_column(term: &SmoothTermSpec) -> Option<usize> {
-    match term.basis.structural_feature_cols()[..] {
-        [column] => Some(column),
-        _ => None,
-    }
-}

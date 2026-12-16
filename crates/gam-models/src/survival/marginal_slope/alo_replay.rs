@@ -9,6 +9,7 @@
 use super::*;
 use crate::bms::exact_runtime_from_saved;
 use crate::inference::model::{SavedAnchorKind, SavedCompiledFlexBlock};
+use gam_solve::inference::alo::{AloRowGeometry, AloRowProgram};
 
 pub struct SurvivalMarginalSlopeSavedAloReplayInput<'a> {
     pub design_entry: &'a DesignMatrix,
@@ -68,16 +69,9 @@ pub struct SurvivalMarginalSlopeSavedAloReplayInput<'a> {
     pub local_law_conditioning: Option<&'a Array2<f64>>,
 }
 
-#[derive(Clone, Debug)]
-pub struct SurvivalMarginalSlopeSavedAloRowGeometry {
-    pub nll_score: Array1<f64>,
-    pub observed_hessian: Array2<f64>,
-    pub coordinate_values: Array1<f64>,
-}
-
-#[derive(Clone, Debug)]
 pub struct SurvivalMarginalSlopeSavedAloReplay {
-    pub rows: Vec<SurvivalMarginalSlopeSavedAloRowGeometry>,
+    /// A row's likelihood, every raw coefficient of which is its own coordinate.
+    pub row: AloRowProgram,
     pub block_dimensions: Vec<usize>,
 }
 
@@ -439,7 +433,6 @@ pub fn replay_saved_survival_marginal_slope_alo(
     }
 
     let slices = block_slices(&family, &block_states);
-    let composition = family.row_composition(&block_states)?;
     let coordinate_values = Array1::from_iter(
         block_states
             .iter()
@@ -452,26 +445,22 @@ pub fn replay_saved_survival_marginal_slope_alo(
             slices.total,
         ));
     }
-    let mut rows = Vec::with_capacity(n);
-    for row in 0..n {
-        if input.prior_weights[row] == 0.0 {
-            rows.push(SurvivalMarginalSlopeSavedAloRowGeometry {
-                nll_score: Array1::zeros(slices.total),
-                observed_hessian: Array2::zeros((slices.total, slices.total)),
-                coordinate_values: coordinate_values.clone(),
-            });
-            continue;
-        }
-        let (nll_score, observed_hessian) = composition.row_score_hessian(row)?;
-        rows.push(SurvivalMarginalSlopeSavedAloRowGeometry {
+    let block_dimensions = block_states.iter().map(|state| state.beta.len()).collect();
+    let row = move |row: usize| -> Result<AloRowGeometry, String> {
+        let (nll_score, observed_hessian) = if family.weights[row] == 0.0 {
+            (Array1::zeros(slices.total), Array2::zeros((slices.total, slices.total)))
+        } else {
+            family.row_composition(&block_states)?.row_score_hessian(row)?
+        };
+        Ok(AloRowGeometry {
             nll_score,
             observed_hessian,
             coordinate_values: coordinate_values.clone(),
-        });
-    }
+        })
+    };
     Ok(SurvivalMarginalSlopeSavedAloReplay {
-        rows,
-        block_dimensions: block_states.iter().map(|state| state.beta.len()).collect(),
+        row: Box::new(row),
+        block_dimensions,
     })
 }
 
@@ -546,7 +535,7 @@ mod tests {
                 local_law_conditioning: None,
             })
             .expect("rigid saved survival row replays");
-        let row = &replay.rows[1];
+        let row = (replay.row)(1).expect("row 1");
         let mills0 = normal_pdf(-q0) / normal_cdf(-q0);
         let mills1 = normal_pdf(-q1) / normal_cdf(-q1);
         let score0 = -weight * mills0;
