@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **Sparse autoencoders, dictionaries, crosscoders and the torch bridge moved to
+  [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch` and
+  `gamfit.identifiability` are now `gam_sae`, `gam_sae.torch` and `gam_sae.identifiability`; the
+  `gam crosscoder` command is `gam-sae crosscoder`; the Rust path `gam::terms::sae` is the
+  `gam_sae` crate. `gamfit.load` no longer reads saved manifold SAEs; `gam_sae.load` does.
+
 - **A fit no longer depends on the units a covariate is recorded in through its log-determinant's
   error bound** (gam#3879). A smoothed positive-definite Hessian published only the eigensolver's
   normwise rounding bound, which grows when one coefficient is rescaled although the criterion does
