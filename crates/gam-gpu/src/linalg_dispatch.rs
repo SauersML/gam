@@ -220,9 +220,6 @@ impl DispatchOp {
                 let (m, n, k) = (m as u128, n as u128, k as u128);
                 (batch as u128) * ((m + n) * k + m * n)
             }
-            Self::Potrf { p, batch } | Self::SmallDenseBatchedPotrf { p, batch } => {
-                (batch as u128) * (p as u128) * (p as u128)
-            }
             Self::Trsm { m, n } => (m as u128) * (m as u128 + n as u128),
             Self::XtDiagX { n, p } => {
                 let (n, p) = (n as u128, p as u128);
