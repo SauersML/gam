@@ -1,7 +1,6 @@
 use super::*;
 
 use super::invariant_tie_break::resolve_sorted_profile_tie;
-use gam_linalg::lanczos::{SymmetricExtremeLanczosOptions, symmetric_extreme_lanczos_eigenpairs};
 
 /// Cross-disease Duchon basis cache.
 ///
@@ -318,34 +317,14 @@ fn duchon_spectral_kernel_chart(
         nullspace_order,
         aniso_log_scales,
     )?;
-    let dim = center_kernel.nrows();
-
-    // Match mgcv::slanczos' deliberately tiny deterministic LCG exactly. The
-    // start vector selects a finite-precision Krylov chart, so using merely
-    // another deterministic random sequence needlessly rotates the truncated
-    // approximation away from the reference even when knots and rank match.
-    let mut state = 1_u64;
-    let mut start = vec![0.0_f64; dim];
-    for value in &mut start {
-        state = (state * 106 + 1283) % 6075;
-        *value = state as f64 / 6075.0 - 0.5;
-    }
-    let check_every = (rank / 2).max(10).min((dim / 10).max(1));
-
-    let pairs = symmetric_extreme_lanczos_eigenpairs(
-        dim,
-        &start,
-        SymmetricExtremeLanczosOptions {
-            target_rank: rank,
-            max_steps: 128,
-            check_every,
-            relative_residual_tol: f64::EPSILON.sqrt(),
-            breakdown_tol: 1e-14,
-        },
-        |q, image| gam_linalg::faer_ndarray::symmetric_matvec_into(&center_kernel, q, image),
-    )
-    .map_err(BasisError::InvalidInput)?;
-    let selected = pairs.eigenvectors;
+    // The whole spectrum: an isotropic kernel on a grid has repeated eigenvalues,
+    // and a Krylov space from one start vector holds one eigenvector of each.
+    let (eigenvalues, eigenvectors) =
+        FaerEigh::eigh(&center_kernel, Side::Lower).map_err(BasisError::LinalgError)?;
+    let mut leading: Vec<usize> = (0..eigenvalues.len()).collect();
+    leading.sort_by(|&i, &j| eigenvalues[j].abs().total_cmp(&eigenvalues[i].abs()));
+    leading.truncate(rank);
+    let selected = eigenvectors.select(Axis(1), &leading);
 
     let mut centers_centered = centers.to_owned();
     for axis in 0..centers.ncols() {
@@ -359,10 +338,7 @@ fn duchon_spectral_kernel_chart(
     let spectral_constraint =
         kernel_constraint_nullspace_from_matrix(polynomial_in_eigenspace.view())?;
     let kernel_transform = fast_ab(&selected, &spectral_constraint);
-    let mut diagonal = Array2::<f64>::zeros((rank, rank));
-    for (index, &eigenvalue) in pairs.eigenvalues.iter().enumerate() {
-        diagonal[[index, index]] = eigenvalue;
-    }
+    let diagonal = Array2::from_diag(&eigenvalues.select(Axis(0), &leading));
     let reduced = fast_ab(
         &fast_atb(&spectral_constraint, &diagonal),
         &spectral_constraint,
@@ -377,6 +353,37 @@ fn duchon_spectral_kernel_chart(
 #[cfg(test)]
 mod duchon_spectral_basis_tests {
     use super::*;
+
+    /// A square grid and its kernel do not change when the axes are swapped, so the
+    /// retained space must not either. It does when one vector of a repeated
+    /// eigenvalue is missing.
+    #[test]
+    fn a_grids_low_rank_space_treats_its_axes_alike() {
+        let side = 6;
+        let centers = Array2::from_shape_fn((side * side, 2), |(row, axis)| {
+            (if axis == 0 { row / side } else { row % side }) as f64 / (side - 1) as f64
+        });
+        for rank in [6, 10] {
+            let transform = duchon_spectral_kernel_chart(
+                centers.view(),
+                None,
+                0.0,
+                DuchonNullspaceOrder::Linear,
+                None,
+                rank,
+            )
+            .expect("low-rank chart")
+            .kernel_transform;
+            let projector = transform.dot(&transform.t());
+            let swapped = |row: usize| (row % side) * side + row / side;
+            for i in 0..side * side {
+                for j in 0..side * side {
+                    let gap = (projector[[i, j]] - projector[[swapped(i), swapped(j)]]).abs();
+                    assert!(gap < 1e-8, "rank {rank}: entry ({i}, {j}) moves by {gap:.3e}");
+                }
+            }
+        }
+    }
 
     fn asymmetric_centers() -> Array2<f64> {
         Array2::from_shape_fn((24, 4), |(row, axis)| {
