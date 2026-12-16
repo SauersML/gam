@@ -113,7 +113,8 @@ pub(crate) enum Command {
     Residuals(ResidualsArgs),
     /// Rank models by corrected AIC, as JSON.
     Compare(CompareArgs),
-    /// Draw from the posterior, with HMC where available and a Laplace approximation otherwise.
+    /// Draw from the posterior, with HMC on the exact posterior where available and a Laplace
+    /// approximation otherwise.
     Sample(SampleArgs),
     /// Simulate responses for given covariates.
     Generate(GenerateArgs),
