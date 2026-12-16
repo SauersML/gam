@@ -2362,8 +2362,8 @@ pub(crate) enum SaddleAdjudication {
 /// (un-railed) coordinates with the criterion's own invariant directions removed
 /// (`judged_subspace_basis`, #2676), so every rail is held fixed; the largest step
 /// is one e-fold in log-λ ([`NEGATIVE_CURVATURE_LADDER_LARGEST_STEP`]); and the
-/// profiled inner state is restored to `rho` afterwards, so the refusal path that
-/// follows measures the checkpoint rather than the last probe.
+/// profiled inner state is restored to `rho` after any trial, so the refusal path
+/// that follows measures the checkpoint rather than the last probe.
 pub(crate) fn adjudicate_negative_curvature(
     obj: &mut dyn OuterObjective,
     rho: &Array1<f64>,
@@ -2420,8 +2420,13 @@ pub(crate) fn adjudicate_negative_curvature(
         objective_resolution,
         largest_step: NEGATIVE_CURVATURE_LADDER_LARGEST_STEP,
     };
-    let verdict = opt::adjudicate_negative_curvature(&query, |trial| obj.eval_cost(trial));
-    if let Err(err) = obj.eval_cost(rho) {
+    let mut moved = false;
+    let verdict = opt::adjudicate_negative_curvature(&query, |trial| {
+        moved = true;
+        obj.eval_cost(trial)
+    });
+    // A verdict reached without a trial left the objective at the checkpoint (#3036).
+    if moved && let Err(err) = obj.eval_cost(rho) {
         log::debug!(
             "[CERTIFICATE] {context}: failed to restore the objective to the checkpoint after \
              adjudicating its negative curvature: {err}"
