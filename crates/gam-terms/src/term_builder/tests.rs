@@ -3941,6 +3941,29 @@ fn one_sided_anchor_owns_level_without_sum_to_zero_constraint_1867() {
     ));
 }
 
+/// An anchored end sets the level of every curve of a factor `by=`, so neither an intercept
+/// nor the factor's main effect may float them. The coefficient of a numeric `by=` is pinned
+/// itself: `f(x)·z` says nothing about the response at `z = 0`, and the intercept stays.
+#[test]
+fn a_by_variable_decides_whether_an_anchored_end_sets_the_level() {
+    let data = prediction_design_dataset(160);
+    for (formula, intercept, main_effects) in [
+        ("y ~ s(x, bc_left=anchored)", false, 0),
+        ("y ~ s(x, by=z, bc_left=anchored)", true, 0),
+        ("y ~ s(x, by=g, bc_left=anchored)", false, 0),
+        ("y ~ s(x, by=g, bc_left=anchored) + g", false, 1),
+        ("y ~ 0 + s(x, by=g, bc_left=anchored)", false, 0),
+        ("y ~ s(x, by=g)", true, 1),
+        ("y ~ 0 + s(x, by=g)", true, 1),
+        ("y ~ 0 + s(x, by=g) + group(g)", false, 1),
+    ] {
+        let spec = build_formula(formula, &data);
+        let level = crate::smooth::term_collection_has_global_intercept(&spec);
+        assert_eq!(level, intercept, "`{formula}`: the intercept");
+        assert_eq!(spec.random_effect_terms.len(), main_effects, "`{formula}`: main effects");
+    }
+}
+
 /// A three-way interaction drops a factor's reference level only when the
 /// two-way term without that factor is in the model. Beside main effects alone
 /// every cell keeps its own slope; judged by the main effects, all cells at a

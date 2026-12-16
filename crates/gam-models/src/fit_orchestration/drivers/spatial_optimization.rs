@@ -2684,7 +2684,7 @@ struct SingleSmoothTermRealization {
 
 /// Wrap a fresh `LocalSmoothTermBuild` (produced by `build_single_local_smooth_term`)
 /// into a `SingleSmoothTermRealization`. Mirrors the single-term portion of
-/// `build_smooth_design_withworkspace_unvalidated`, but skips the joint center
+/// `build_smooth_design_from_planned_terms`, but skips the joint center
 /// planner and per-term workspace fork — the realizer drives κ-only rebuilds
 /// directly with its persistent workspace so basis caches survive across BFGS
 /// κ proposals.

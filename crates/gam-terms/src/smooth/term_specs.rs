@@ -1593,7 +1593,7 @@ impl TermCollectionSpec {
         for lt in &mut out.linear_terms {
             lt.feature_col = remap(lt.feature_col)?;
             // Also remap the full interaction-factor list. The design builder
-            // (`build_term_collection_design_inner_with_policy`) materializes the column from
+            // (`build_planned_term_collection_design`) materializes the column from
             // `effective_feature_cols()` — which returns `feature_cols` whenever
             // it is non-empty (i.e. essentially always, including a plain linear
             // term where `feature_cols == [feature_col]`). Remapping only the
@@ -8025,32 +8025,7 @@ pub(crate) fn build_single_local_smooth_term_for(
     })
 }
 
-pub(crate) fn build_smooth_design_withworkspace_unvalidated(
-    data: ArrayView2<'_, f64>,
-    terms: &[SmoothTermSpec],
-    workspace: &mut crate::basis::BasisWorkspace,
-) -> Result<RawSmoothDesign, BasisError> {
-    let mut planned_blocks = plan_joint_spatial_centers_for_term_blocks(data, &[terms.to_vec()])?;
-    let planned_terms = planned_blocks.pop().ok_or_else(|| {
-        BasisError::InvalidInput(
-            "joint spatial center planner returned no smooth blocks".to_string(),
-        )
-    })?;
-    build_smooth_design_from_planned_terms(
-        data,
-        &planned_terms,
-        workspace,
-        SmoothPenaltyDemand::Realize,
-    )
-}
-
-/// Build smooth terms after the sweep-level spatial planner has already run.
-///
-/// Joint model construction plans all response blocks together so compatible
-/// spatial terms share one center selection. Re-entering the ordinary builder
-/// used to plan each block a second time, repeating feature standardization,
-/// center selection, and automatic length-scale initialization before every
-/// block build.
+/// Build smooth terms whose spatial centers have already been planned.
 pub(crate) fn build_smooth_design_from_planned_terms(
     data: ArrayView2<'_, f64>,
     planned_terms: &[SmoothTermSpec],

@@ -49,45 +49,19 @@ fn linear_function_mass(column: ArrayView1<'_, f64>, term_name: &str) -> Result<
     Ok(mass)
 }
 
-/// Build a planned term collection while preserving the caller's resource
-/// policy through the actual basis realization. The policy must reach the
-/// [`BasisWorkspace`]: using it only while lowering the formula spec leaves a
-/// later spatial build free to reverse the routing decision under the library
-/// default.
-pub(crate) fn build_term_collection_design_inner_with_policy(
+/// Build a collection whose spatial centers have already been planned.
+pub fn build_planned_term_collection_design(
     data: ArrayView2<'_, f64>,
     spec: &TermCollectionSpec,
     policy: &gam_runtime::resource::ResourcePolicy,
 ) -> Result<TermCollectionDesign, BasisError> {
-    build_term_collection_design_inner_with_policy_and_plan(
-        data,
-        spec,
-        policy,
-        false,
-        SmoothPenaltyDemand::Realize,
-    )
+    build_planned_term_collection(data, spec, policy, SmoothPenaltyDemand::Realize)
 }
 
-/// Build a collection whose sweep-level spatial geometry has already been planned.
-pub fn build_planned_term_collection_design_inner_with_policy(
+fn build_planned_term_collection(
     data: ArrayView2<'_, f64>,
     spec: &TermCollectionSpec,
     policy: &gam_runtime::resource::ResourcePolicy,
-) -> Result<TermCollectionDesign, BasisError> {
-    build_term_collection_design_inner_with_policy_and_plan(
-        data,
-        spec,
-        policy,
-        true,
-        SmoothPenaltyDemand::Realize,
-    )
-}
-
-fn build_term_collection_design_inner_with_policy_and_plan(
-    data: ArrayView2<'_, f64>,
-    spec: &TermCollectionSpec,
-    policy: &gam_runtime::resource::ResourcePolicy,
-    spatial_plan_is_resolved: bool,
     demand: SmoothPenaltyDemand,
 ) -> Result<TermCollectionDesign, BasisError> {
     use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
@@ -103,11 +77,7 @@ fn build_term_collection_design_inner_with_policy_and_plan(
     let (smooth_raw_result, (random_blocks_result, linear_block_result)) = rayon::join(
         || {
             let mut ws = crate::basis::BasisWorkspace::with_policy(policy.clone());
-            if spatial_plan_is_resolved {
-                build_smooth_design_from_planned_terms(data, &spec.smooth_terms, &mut ws, demand)
-            } else {
-                build_smooth_design_withworkspace_unvalidated(data, &spec.smooth_terms, &mut ws)
-            }
+            build_smooth_design_from_planned_terms(data, &spec.smooth_terms, &mut ws, demand)
         },
         || {
             rayon::join(
@@ -242,10 +212,7 @@ fn build_term_collection_design_inner_with_policy_and_plan(
 
     let mut blocks = Vec::<DesignBlock>::new();
 
-    // Block 0: intercept — zero storage. An anchored B-spline (one *or* two
-    // sided) consumes the absolute level at its pinned endpoint(s), so a free
-    // intercept would float the whole curve off the pin and violate the
-    // structural anchor.
+    // Block 0: intercept — zero storage.
     if p_intercept == 1 {
         blocks.push(DesignBlock::Intercept(n));
     }
@@ -430,19 +397,10 @@ fn build_term_collection_design_inner_with_policy_and_plan(
 }
 
 /// Whether the design leads with the global all-ones intercept column: the
-/// formula kept its intercept and no anchored B-spline pins the level.
+/// formula kept its intercept and no anchored end of a smooth sets the level.
 pub fn term_collection_has_global_intercept(spec: &TermCollectionSpec) -> bool {
-    matches!(spec.level, ModelLevel::Intercept) && !term_collection_has_anchored_bspline(spec)
-}
-
-/// Whether any smooth term carries an anchored B-spline endpoint (one *or* two
-/// sided). Such a term fixes the function's absolute level through its endpoint
-/// pin, so it becomes the model's level gauge: the global intercept is
-/// suppressed and the term is not additionally sum-to-zero centered.
-pub fn term_collection_has_anchored_bspline(spec: &TermCollectionSpec) -> bool {
-    spec.smooth_terms
-        .iter()
-        .any(|term| smooth_basis_has_anchored_bspline(&term.basis))
+    matches!(spec.level, ModelLevel::Intercept)
+        && !spec.smooth_terms.iter().any(|term| anchored_end_sets_the_level(&term.basis))
 }
 
 /// Whether any smooth term realizes an inhomogeneous endpoint anchor and thus
@@ -450,7 +408,7 @@ pub fn term_collection_has_anchored_bspline(spec: &TermCollectionSpec) -> bool {
 pub fn term_collection_has_nonzero_anchor(spec: &TermCollectionSpec) -> bool {
     spec.smooth_terms
         .iter()
-        .any(|term| smooth_basis_has_nonzero_anchor(&term.basis))
+        .any(|term| any_boundary_conditions(&term.basis, &|ends| ends.has_nonzero_anchor()))
 }
 
 /// Whether the coefficients of each level are a draw from the fitted prior: the
@@ -466,52 +424,33 @@ fn smooth_levels_are_exchangeable(basis: &SmoothBasisSpec) -> bool {
     }
 }
 
-fn smooth_basis_has_nonzero_anchor(basis: &SmoothBasisSpec) -> bool {
+/// Whether the conditions at the ends of some B-spline of `basis` satisfy `holds`.
+fn any_boundary_conditions(
+    basis: &SmoothBasisSpec,
+    holds: &dyn Fn(&crate::basis::BSplineBoundaryConditions) -> bool,
+) -> bool {
     match basis {
-        SmoothBasisSpec::ByVariable { inner, .. } => smooth_basis_has_nonzero_anchor(inner),
-        SmoothBasisSpec::BSpline1D { spec, .. } => spec.boundary_conditions.has_nonzero_anchor(),
-        SmoothBasisSpec::TensorBSpline { spec, .. } => spec
-            .marginalspecs
-            .iter()
-            .any(|marginal| marginal.boundary_conditions.has_nonzero_anchor()),
-        SmoothBasisSpec::FactorSmooth { spec } => {
-            spec.marginal.boundary_conditions.has_nonzero_anchor()
+        SmoothBasisSpec::ByVariable { inner, .. } => any_boundary_conditions(inner, holds),
+        SmoothBasisSpec::BSpline1D { spec, .. } => holds(&spec.boundary_conditions),
+        SmoothBasisSpec::TensorBSpline { spec, .. } => {
+            spec.marginalspecs.iter().any(|marginal| holds(&marginal.boundary_conditions))
         }
-        SmoothBasisSpec::ThinPlate { .. }
-        | SmoothBasisSpec::Sphere { .. }
-        | SmoothBasisSpec::ConstantCurvature { .. }
-        | SmoothBasisSpec::Matern { .. }
-        | SmoothBasisSpec::MeasureJet { .. }
-        | SmoothBasisSpec::Duchon { .. }
-        | SmoothBasisSpec::Pca { .. } => false,
+        SmoothBasisSpec::FactorSmooth { spec } => holds(&spec.marginal.boundary_conditions),
+        _ => false,
     }
 }
 
-fn smooth_basis_has_anchored_bspline(basis: &SmoothBasisSpec) -> bool {
+/// Whether an anchored end of this smooth fixes the level of the fitted function. An
+/// intercept beside it would float the curve off its pin.
+///
+/// The curves of a factor `by=` do so for every level. The coefficient of a numeric `by=`
+/// and the deviations of a factor smooth are pinned themselves and leave the level free.
+pub(crate) fn anchored_end_sets_the_level(basis: &SmoothBasisSpec) -> bool {
     match basis {
-        SmoothBasisSpec::ByVariable { inner, .. } => {
-            smooth_basis_has_anchored_bspline(inner)
-        }
-        SmoothBasisSpec::BSpline1D { spec, .. } => {
-            bspline_conditions_have_anchor(&spec.boundary_conditions)
-        }
-        SmoothBasisSpec::TensorBSpline { spec, .. } => spec
-            .marginalspecs
-            .iter()
-            .any(|marginal| bspline_conditions_have_anchor(&marginal.boundary_conditions)),
-        SmoothBasisSpec::FactorSmooth { .. }
-        | SmoothBasisSpec::ThinPlate { .. }
-        | SmoothBasisSpec::Sphere { .. }
-        | SmoothBasisSpec::ConstantCurvature { .. }
-        | SmoothBasisSpec::Matern { .. }
-        | SmoothBasisSpec::MeasureJet { .. }
-        | SmoothBasisSpec::Duchon { .. }
-        | SmoothBasisSpec::Pca { .. } => false,
+        SmoothBasisSpec::ByVariable { by: ByVariableSpec::Numeric, .. }
+        | SmoothBasisSpec::FactorSmooth { .. } => false,
+        basis => any_boundary_conditions(basis, &|ends| ends.has_anchor()),
     }
-}
-
-fn bspline_conditions_have_anchor(conditions: &crate::basis::BSplineBoundaryConditions) -> bool {
-    conditions.has_anchor()
 }
 
 pub fn build_term_collection_design(
@@ -530,18 +469,21 @@ pub fn build_term_collection_design_with_policy(
     spec: &TermCollectionSpec,
     policy: &gam_runtime::resource::ResourcePolicy,
 ) -> Result<TermCollectionDesign, BasisError> {
+    build_planned_term_collection_design(data, &with_planned_centers(data, spec)?, policy)
+}
+
+/// `spec`, checked against the rows it is built on, with its spatial centers chosen.
+fn with_planned_centers(
+    data: ArrayView2<'_, f64>,
+    spec: &TermCollectionSpec,
+) -> Result<TermCollectionSpec, BasisError> {
     validate_term_collection_finite_inputs(data, spec)?;
-    let mut planned_specs =
-        plan_joint_spatial_centers_for_term_blocks(data, &[spec.smooth_terms.clone()])?;
-    let planned_smooth_terms = planned_specs.pop().ok_or_else(|| {
-        BasisError::InvalidInput(
-            "joint spatial center planner returned no smooth terms for single-spec build"
-                .to_string(),
-        )
-    })?;
-    let mut planned_spec = spec.clone();
-    planned_spec.smooth_terms = planned_smooth_terms;
-    build_term_collection_design_inner_with_policy(data, &planned_spec, policy)
+    let planned =
+        plan_joint_spatial_centers_for_term_blocks(data, std::slice::from_ref(&spec.smooth_terms))?;
+    Ok(TermCollectionSpec {
+        smooth_terms: planned.into_iter().flatten().collect(),
+        ..spec.clone()
+    })
 }
 
 /// Evaluate a fitted (frozen) spec's design and affine offset on new rows.
@@ -555,23 +497,11 @@ pub fn build_term_collection_prediction_design(
     data: ArrayView2<'_, f64>,
     spec: &TermCollectionSpec,
 ) -> Result<TermCollectionPredictionDesign, BasisError> {
-    validate_term_collection_finite_inputs(data, spec)?;
-    let mut planned_specs =
-        plan_joint_spatial_centers_for_term_blocks(data, &[spec.smooth_terms.clone()])?;
-    let planned_smooth_terms = planned_specs.pop().ok_or_else(|| {
-        BasisError::InvalidInput(
-            "joint spatial center planner returned no smooth terms for single-spec build"
-                .to_string(),
-        )
-    })?;
-    let mut planned_spec = spec.clone();
-    planned_spec.smooth_terms = planned_smooth_terms;
     let policy = gam_runtime::resource::ResourcePolicy::default_library();
-    let full = build_term_collection_design_inner_with_policy_and_plan(
+    let full = build_planned_term_collection(
         data,
-        &planned_spec,
+        &with_planned_centers(data, spec)?,
         &policy,
-        true,
         SmoothPenaltyDemand::DesignOnly,
     )?;
     let layout = full.column_layout();

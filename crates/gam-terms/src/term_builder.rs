@@ -484,11 +484,6 @@ pub fn build_termspec(
             .and_then(|c| ds.column_kinds.get(*c).copied())
             .is_some_and(|kind| matches!(kind, ColumnKindTag::Categorical))
     };
-    let genuine_random_effect = |name: &str| {
-        terms.iter().any(|t| {
-            matches!(t, ParsedTerm::RandomEffect { name: n, lenient_unseen: true } if n == name)
-        })
-    };
     // Every term matched here lowers to a `RandomEffectTermSpec` with
     // `lenient_unseen: false` (a fixed factor) coded over its full level set.
     // The first term found to span the constant is named in the inference
@@ -503,10 +498,6 @@ pub fn build_termspec(
             explicit: false,
             ..
         } if is_categorical(name) => Some(format!("factor `{name}`")),
-        ParsedTerm::Smooth { options, .. } => options
-            .get("by")
-            .filter(|by| is_categorical(by) && !genuine_random_effect(by))
-            .map(|by| format!("factor `{by}` (the main effect of its `by=` smooth)")),
         _ => None,
     });
 
@@ -651,7 +642,8 @@ pub fn build_termspec(
                         ColumnKindTag::Categorical => {
                             // The factor's main effect, the penalized block of a bare
                             // `+ g` that REML can shrink to nothing, unless the formula
-                            // has the factor already (#1457).
+                            // has the factor already (#1457) or an anchored end sets the
+                            // level of every curve, which it would float off the pin.
                             let has_main_effect = random_terms.iter().any(|t| &t.name == by_name)
                                 || terms.iter().any(|other| {
                                     matches!(
@@ -661,7 +653,12 @@ pub fn build_termspec(
                                             if name == by_name
                                     )
                                 });
-                            if !has_main_effect {
+                            if !has_main_effect
+                                && !crate::smooth::anchored_end_sets_the_level(&inner_basis)
+                            {
+                                constant_spanning_term.get_or_insert_with(|| {
+                                    format!("factor `{by_name}` (the main effect of `{label}`)")
+                                });
                                 random_terms.push(RandomEffectTermSpec {
                                     name: by_name.clone(),
                                     feature_col: by_col,

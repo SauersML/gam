@@ -22,7 +22,7 @@ pub fn build_term_collection_designs_joint(
     for (spec, planned_terms) in specs.iter().zip(planned_blocks.into_iter()) {
         let mut planned_spec = spec.clone();
         planned_spec.smooth_terms = planned_terms;
-        out.push(build_planned_term_collection_design_inner_with_policy(
+        out.push(build_planned_term_collection_design(
             data,
             &planned_spec,
             &policy,
