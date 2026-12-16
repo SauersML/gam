@@ -83,11 +83,14 @@ jobs:
             "$GITHUB_WORKSPACE"/tests/quality/quality_*.py || true
 
       - name: Report, and fail unless every case finished and passed
+        id: report
         if: ${{ !cancelled() }}
         run: |
           python tests/quality/report.py "$QUALITY_RESULTS" bench/gha_results/reference-quality/quality.json \
             > quality-report/quality.md && code=0 || code=$?
           cat quality-report/quality.md | tee -a "$GITHUB_STEP_SUMMARY"
+          # The next run is compared with the last one that finished.
+          if grep -q '"complete": true' "$QUALITY_RESULTS"; then echo finished=true >> "$GITHUB_OUTPUT"; fi
           exit "$code"
 
       - uses: actions/upload-artifact@v4
@@ -97,7 +100,7 @@ jobs:
           path: quality-report
 
       - name: Publish results to bench/gha_results
-        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && inputs.select == '' }}
+        if: ${{ !cancelled() && steps.report.outputs.finished && github.ref == 'refs/heads/main' && inputs.select == '' }}
         uses: ./.github/actions/publish-gha-results
         with:
           name: reference-quality
