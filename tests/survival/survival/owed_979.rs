@@ -183,7 +183,6 @@ fn single_block_spec(x: &Array2<f64>) -> ParameterBlockSpec {
         name: "gram".to_string(),
         design: DesignMatrix::Dense(DenseDesignMatrix::from(x.clone())),
         offset: Array1::<f64>::zeros(n),
-        jacobian_callback: None,
         ..ParameterBlockSpec::defaults()
     }
 }

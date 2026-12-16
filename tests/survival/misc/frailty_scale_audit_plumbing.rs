@@ -70,14 +70,8 @@ fn make_slope_spec(design: &Array2<f64>, z: &[f64], s_f: f64) -> ParameterBlockS
         name: "slope_surface".to_string(),
         design: DesignMatrix::Dense(DenseDesignMatrix::from(scaled)),
         offset: Array1::<f64>::zeros(N),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::<f64>::zeros(0),
-        initial_beta: None,
         gauge_priority: 120,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     }
 }
 
@@ -87,14 +81,8 @@ fn make_marginal_spec(design: &Array2<f64>) -> ParameterBlockSpec {
         name: "marginal_surface".to_string(),
         design: DesignMatrix::Dense(DenseDesignMatrix::from(design.clone())),
         offset: Array1::<f64>::zeros(N),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::<f64>::zeros(0),
-        initial_beta: None,
         gauge_priority: 150,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     }
 }
 

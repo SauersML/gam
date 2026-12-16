@@ -39,14 +39,8 @@ fn spec_with_priority(name: &str, design: Array2<f64>, priority: u8) -> Paramete
         name: name.to_string(),
         design: DesignMatrix::Dense(DenseDesignMatrix::from(design)),
         offset: Array1::<f64>::zeros(n),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::<f64>::zeros(0),
-        initial_beta: None,
         gauge_priority: priority,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     }
 }
 

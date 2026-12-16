@@ -72,27 +72,13 @@ fn build_two_block_specs() -> (Vec<ParameterBlockSpec>, Vec<usize>) {
         name: "block_a".to_string(),
         design: DesignMatrix::Dense(DenseDesignMatrix::from(design_a)),
         offset: Array1::<f64>::zeros(N),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::<f64>::zeros(0),
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
     let spec_b = ParameterBlockSpec {
         name: "block_b".to_string(),
         design: DesignMatrix::Dense(DenseDesignMatrix::from(design_b)),
         offset: Array1::<f64>::zeros(N),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::<f64>::zeros(0),
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
     let col_offsets = vec![0usize, 2, 3];
     (vec![spec_a, spec_b], col_offsets)

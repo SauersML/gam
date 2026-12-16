@@ -464,10 +464,7 @@ fn penalized_quadratic_specs(
         nullspace_dims: vec![0],
         initial_log_lambdas: Array1::<f64>::zeros(1),
         initial_beta: Some(Array1::<f64>::zeros(m)),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     }]
 }
 
@@ -557,14 +554,7 @@ fn spec_without_penalty(name: &str, design: Array2<f64>) -> ParameterBlockSpec {
         name: name.to_string(),
         design: DesignMatrix::from(design),
         offset: Array1::zeros(n),
-        penalties: vec![],
-        nullspace_dims: vec![],
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     }
 }
 

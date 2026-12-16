@@ -2067,14 +2067,7 @@ fn survival_location_scale_advertises_outer_hvp_at_large_scale_dimensions() {
         name: name.to_string(),
         design: DesignMatrix::Dense(DenseDesignMatrix::from(Array2::<f64>::zeros((family.n, p)))),
         offset: Array1::zeros(family.n),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
     let specs = vec![
         mk_spec("time", 200),
@@ -2092,14 +2085,7 @@ fn survival_location_scale_planner_keeps_analytic_hessian_at_large_scale_dimensi
         name: name.to_string(),
         design: DesignMatrix::Dense(DenseDesignMatrix::from(Array2::<f64>::zeros((family.n, p)))),
         offset: Array1::zeros(family.n),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
     let specs = vec![
         mk_spec("time", 200),
@@ -2211,13 +2197,9 @@ fn survival_outergradient_testspecs() -> Vec<ParameterBlockSpec> {
             ])),
             offset: Array1::zeros(9),
             penalties: vec![PenaltyMatrix::Dense(Array2::eye(1))],
-            nullspace_dims: vec![],
             initial_log_lambdas: array![0.0],
             initial_beta: Some(array![0.2]),
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         },
         ParameterBlockSpec {
             name: "threshold".to_string(),
@@ -2227,14 +2209,8 @@ fn survival_outergradient_testspecs() -> Vec<ParameterBlockSpec> {
                 [-0.6]
             ])),
             offset: Array1::zeros(3),
-            penalties: vec![],
-            nullspace_dims: vec![],
-            initial_log_lambdas: Array1::zeros(0),
             initial_beta: Some(array![0.35]),
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         },
         ParameterBlockSpec {
             name: "log_sigma".to_string(),
@@ -2244,14 +2220,8 @@ fn survival_outergradient_testspecs() -> Vec<ParameterBlockSpec> {
                 [0.5]
             ])),
             offset: Array1::zeros(3),
-            penalties: vec![],
-            nullspace_dims: vec![],
-            initial_log_lambdas: Array1::zeros(0),
             initial_beta: Some(array![-0.15]),
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         },
     ]
 }

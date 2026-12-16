@@ -210,10 +210,7 @@ fn exact_newton_pseudo_laplace_rhogradient_matches_num_dual_band() {
         nullspace_dims: vec![0],
         initial_log_lambdas: array![0.0],
         initial_beta: Some(array![0.0]),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
     let derivative_blocks = vec![Vec::<CustomFamilyBlockPsiDerivative>::new()];
     let options = BlockwiseFitOptions {
@@ -271,14 +268,8 @@ fn exact_newton_pseudo_laplace_psigradient_matches_num_dual_band() {
             1.0
         ]])),
         offset: array![0.0],
-        penalties: vec![],
-        nullspace_dims: vec![],
-        initial_log_lambdas: Array1::zeros(0),
         initial_beta: Some(array![0.0]),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
     let deriv = CustomFamilyBlockPsiDerivative::new(
         Some(0),
@@ -362,14 +353,8 @@ fn pseudo_laplace_objective_keeps_full_logdet_term_1395() {
             1.0
         ]])),
         offset: array![0.0],
-        penalties: vec![],
-        nullspace_dims: vec![],
-        initial_log_lambdas: Array1::zeros(0),
         initial_beta: Some(array![0.0]),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
     let deriv = CustomFamilyBlockPsiDerivative::new(
         Some(0),
