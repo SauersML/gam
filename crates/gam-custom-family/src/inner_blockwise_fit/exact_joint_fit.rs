@@ -34,6 +34,11 @@ fn stationarity_bands(
         for (spec, lambda) in bundle.specs().iter().zip(bundle.lambdas()) {
             data.scaled_add(growth(depth) * lambda, &magnitude(&spec.matrix, &beta));
         }
+        if let Some(held) = bundle.held() {
+            let direction = held.direction.mapv(f64::abs);
+            let along = direction.dot(&beta.mapv(f64::abs)) + held.place.abs();
+            data.scaled_add(growth(depth + 2) * held.strength * along, &direction);
+        }
     }
     if let Some(score_band) = jeffreys_score_band {
         data += score_band;
@@ -222,6 +227,11 @@ fn descending_ray_reading(
             let slope = lambda * slope_of(&spec.matrix, 0, start.len());
             penalties.push((block.unwrap_or(0), rho_first, 1, slope));
             rho_first += 1;
+        }
+        // A held direction has no strength to raise.
+        if let Some(held) = bundle.held() {
+            let off_place = held.direction.dot(&start) - held.place;
+            penalties.push((0, rho_first, 0, held.strength * off_place * held.direction.dot(&delta)));
         }
     }
     let likelihood_slope = -gradient.dot(&delta);
@@ -951,7 +961,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         };
         let objective = -log_likelihood + penalty.value - phi.phi;
         let penalty_score =
-            apply_joint_block_penalty(&ranges, s_lambdas, &beta, joint_bundle);
+            joint_penalty_gradient(&ranges, s_lambdas, &beta, joint_bundle);
         let rhs = &kkt_gradient - &penalty_score;
         let residual = inf_norm(&projected_stationarity(-&rhs, &states, &block_constraints));
         let gradient_inf = inf_norm(&gradient);
@@ -1468,7 +1478,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             None => None,
         };
     let stationarity =
-        apply_joint_block_penalty(&ranges, s_lambdas, &beta, joint_bundle) - &kkt_gradient;
+        joint_penalty_gradient(&ranges, s_lambdas, &beta, joint_bundle) - &kkt_gradient;
     let converged = certified.is_some();
     if let Some(gam_problem::InnerConvergenceTerminalState::JointNewton {
         resolvable_negative_curvature,

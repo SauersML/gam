@@ -9,13 +9,15 @@ use crate::estimate::prefit::{
 use gam_linalg::matrix::FactorizedSystem;
 use gam_linalg::roundoff::SymmetricAssembly;
 use gam_math::sparse_grid::CompensatedSum;
-use crate::model_types::FaceProbe;
-use gam_problem::OrderedRhoBounds;
+use crate::model_types::{FaceProbe, PosteriorCenter};
+use gam_problem::{EtaFeasibility, OrderedRhoBounds};
 use gam_problem::dispersion_cov::se_from_covariance;
 use gam_problem::{NegbinRootDisplacementGap, NegbinThetaRootDisplacement};
 use gam_terms::inference::smooth_score_test::WorkingResidual;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
+
+mod posterior_center;
 
 /// The η band of a strict SPD solve of `hessian` (#4038): the unpivoted
 /// Cholesky band of [`gam_linalg::roundoff::cholesky_solve_backward_band`],
@@ -1433,16 +1435,11 @@ where
             canonical_shared.as_slice(),
         )
         .map_err(EstimationError::LayoutError)?;
-    // The domain is a numerical device, not the prior: the ρ-posterior
-    // integrates over all of ℝ^K and continues the criterion past each
-    // saturated face (#2812).
-    let rho_continuation = rho_resolvability.continuation();
     let crate::estimate::rho_domain::ResolvabilityDomain {
         lower: rho_domain_lower,
         upper: rho_domain_upper,
         lower_is_limit: rho_lower_is_limit,
         upper_is_limit: rho_upper_is_limit,
-        ..
     } = rho_resolvability;
     if let Some(store) = opts.persistent_warm_start_store.clone() {
         // Attach only after the canonical nuisance anchor so cache history
@@ -2651,11 +2648,6 @@ where
         0.0
     };
 
-    // Default solver policy stays on the REML/Laplace path. Joint HMC remains
-    // available through explicit sampling flows, but fitting does not
-    // automatically densify the Hessian or escalate into NUTS.
-    let (final_rho, pirls_res) = (final_rho, pirls_res);
-
     // Recompute beta in the finalized basis/parameterization.
     let beta_orig_internal = pirls_res
         .reparam_result
@@ -2710,13 +2702,6 @@ where
     // Factorization of stabilized Hessian in transformed basis, reused for
     // SE computation via solve-on-demand after dispersion is determined.
     let mut edf_factor: Option<InferenceHessianFactor> = None;
-    // The Tier-0 seam runs only inside the inference pass below, and only when the
-    // caller requested rho-posterior inference (#3010); any other fit keeps this
-    // typed reason instead of an unexplained absence (#2627).
-    let mut rho_posterior = gam_problem::rho_posterior::RhoPosteriorOutcome::NotComputed(
-        gam_problem::rho_posterior::RhoPosteriorNotComputed::InferenceNotRequested,
-    );
-    let mut rho_posterior_escalation = None;
     // Hold the governor charge across every dense inference allocation in this
     // fit. A refusal selects the factorized/diagonal path before any optional
     // covariance, influence, or smoothing-correction matrix is built.
@@ -3920,38 +3905,6 @@ where
             drop(smoothing_workspace_reservation);
         }
 
-        // Tier-0 marginal-smoothing adequacy diagnostic (#938): while the REML
-        // objective is still live, sample the outer criterion around the
-        // converged ρ̂ to read the PSIS k̂ that says whether the plug-in +
-        // first-order V_ρ correction is adequate. It runs against the SAME
-        // objective the fit converged on, so its criterion is the fit's own
-        // bit-for-bit.
-        //
-        // The returned fit does not need it: the covariance above is complete
-        // without it, and the diagnostic costs 2155 inner solves plus a
-        // fresh ρ-Hessian. So it runs only when the caller requests ρ-posterior
-        // inference (`skip_rho_posterior_inference = false`), together with the
-        // escalation tier it grades for (quadrature or NUTS over ρ, whichever
-        // needs fewer criterion evaluations). Every other fit keeps the typed
-        // `NotComputed(InferenceNotRequested)` set above. A requested run is not
-        // charged to the search (#3010), so the fitted model, its search-work
-        // counters included, is the same either way.
-        if !opts.skip_rho_posterior_inference {
-            (rho_posterior, rho_posterior_escalation) =
-                reml_state.arena.without_charging_the_search(|| {
-                    reml_state.rho_posterior_inference(
-                        &final_rho,
-                        // The box is where λ is numerically resolvable, not the
-                        // posterior's support: a draw past a saturated face is
-                        // valued by the criterion's exact affine limit from that
-                        // face, so no posterior mass is dropped when the box
-                        // edge moves.
-                        &rho_continuation,
-                        &certified_railed_rho,
-                    )
-                });
-        }
-
         // Standard errors: prefer the diagonal of the full inverse when
         // available; otherwise use the factorised Hessian from the EDF pass
         // (in transformed basis) to compute exact diagonal of H_orig⁻¹ =
@@ -4434,6 +4387,30 @@ where
         )
     };
 
+    // Beside the wall of a link's domain a prediction averages over a law that ends there, and a
+    // Firth fit's score has one more term. Both still average around the mode.
+    let curved = pirls_res.likelihood.spec.link_function() != LinkFunction::Identity
+        && pirls_res.likelihood.spec.eta_feasibility() == EtaFeasibility::Unrestricted;
+    let posterior_center = match edf_factor.as_ref() {
+        Some(factor)
+            if opts.compute_inference
+                && curved
+                && !needs_constrained_posterior
+                && !cfg.firth_bias_reduction
+                && !zero_covariance_boundary =>
+        {
+            posterior_center::FitAtMode {
+                state: &reml_state,
+                pirls: &pirls_res,
+                factor,
+                covariance: beta_covariance.as_ref().map(|covariance| covariance.as_array()),
+                covariance_scale: cov_scale,
+            }
+            .posterior_center()
+        }
+        _ => PosteriorCenter::default(),
+    };
+
     let result = ExternalOptimResult {
         beta: reported_beta_orig_internal,
         log_lambdas,
@@ -4473,13 +4450,12 @@ where
             pirls: Some(pirls_res),
             criterion_certificate: outer_result.criterion_certificate.clone(),
             lower_face_probe,
-            rho_posterior,
-            rho_posterior_escalation,
             rho_covariance,
             // Persist the optimized target's Firth state so saved-model
             // sampling reconstructs the same posterior (#2245 finding 16).
             firth_bias_reduction: cfg.firth_bias_reduction,
             jeffreys_arming_evidence,
+            posterior_center,
             ..Default::default()
         },
         inference,

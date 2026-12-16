@@ -45,7 +45,8 @@ fn inner_assembly<'dp>(
         ));
     }
     let mut log_lambdas = per_block.to_vec();
-    if let Some(bundle) = options.joint_penalties.as_deref().filter(|bundle| !bundle.is_empty()) {
+    let joint_penalties = options.joint_penalties.as_deref();
+    if let Some(bundle) = joint_penalties.filter(|bundle| !bundle.specs().is_empty()) {
         penalties.push(bundle.specs().iter().map(|spec| spec.matrix.clone()).collect());
         log_lambdas.push(Array1::from(bundle.log_lambdas().to_vec()));
     }

@@ -4343,29 +4343,6 @@ pub(crate) fn outer_result_with_gradient_norm(
     result
 }
 
-pub(crate) fn outer_result_with_gradient(
-    rho: Array1<f64>,
-    final_value: f64,
-    iterations: usize,
-    final_grad_norm: Option<f64>,
-    final_gradient: Option<Array1<f64>>,
-    converged: bool,
-    plan_used: OuterPlan,
-) -> OuterResult {
-    let final_measurement = final_gradient
-        .map(|gradient| OuterFirstOrderMeasurement::new(rho.clone(), final_value, gradient));
-    let mut result = outer_result_with_gradient_norm(
-        rho,
-        final_value,
-        iterations,
-        final_grad_norm,
-        converged,
-        plan_used,
-    );
-    result.final_measurement = final_measurement;
-    result
-}
-
 use gam_problem::diagnostics::format_top_abs as format_top_abs_components;
 
 pub(crate) fn bfgs_line_search_failure_message(

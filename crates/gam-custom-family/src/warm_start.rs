@@ -181,21 +181,6 @@ pub struct CustomFamilyJointHyperOwnedResult {
     pub mode: CustomFamilyOwnedMode,
 }
 
-pub struct CustomFamilyJointHyperEfsResult {
-    pub efs_eval: gam_problem::EfsEval,
-    pub warm_start: CustomFamilyWarmStart,
-    pub hyper_values: Array1<f64>,
-    /// See [`CustomFamilyJointHyperResult::inner_converged`]. EFS gradients
-    /// also assume a stationary inner solve.
-    pub inner_converged: bool,
-}
-
-/// EFS joint-hyper result together with its exact owned coefficient mode.
-pub struct CustomFamilyJointHyperEfsOwnedResult {
-    pub result: CustomFamilyJointHyperEfsResult,
-    pub mode: CustomFamilyOwnedMode,
-}
-
 #[derive(Clone)]
 pub(crate) struct OuterObjectiveEvalResult {
     pub(crate) objective: f64,

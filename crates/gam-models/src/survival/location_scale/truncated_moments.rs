@@ -767,11 +767,11 @@ impl TruncatedWiggleRow {
         channel_tangent: &[f64],
     ) -> Result<(f64, f64), String> {
         let q0_arr = Array1::from_vec(vec![q0]);
-        let basis = survival_wiggle_basis_with_options(
+        let basis = monotone_wiggle_basis_with_derivative_order(
             q0_arr.view(),
             &self.knots,
             self.degree,
-            BasisOptions::value(),
+            0,
         )?;
         if basis.ncols() != self.center.len() {
             return Err(SurvivalLocationScaleError::DimensionMismatch {
@@ -1877,11 +1877,11 @@ mod tests {
         let lo = base_knots.iter().copied().fold(f64::INFINITY, f64::min);
         let hi = base_knots.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let knots = base_knots.mapv(|knot| knot + (q0 - 0.5 * (lo + hi)));
-        let basis = survival_wiggle_basis_with_options(
+        let basis = monotone_wiggle_basis_with_derivative_order(
             Array1::from_vec(vec![q0]).view(),
             &knots,
             degree,
-            BasisOptions::value(),
+            0,
         )
         .expect("link wiggle basis");
         let b = basis.row(0).to_owned();

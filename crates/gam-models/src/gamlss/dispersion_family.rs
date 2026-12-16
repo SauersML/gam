@@ -3502,7 +3502,7 @@ impl LocationScaleFamilyBuilder for DispersionGlmLocationScaleTermBuilder {
     ) -> Result<Vec<ParameterBlockSpec>, String> {
         let layout = GamlssLambdaLayout::two_block(
             mean_design.penalties.len(),
-            self.noise_penalty_count(noise_design),
+            noise_design.penalties.len(),
         );
         layout.validate_theta_len(theta.len(), "dispersion location-scale")?;
 
@@ -3602,25 +3602,6 @@ impl LocationScaleFamilyBuilder for DispersionGlmLocationScaleTermBuilder {
             weights: self.weights.clone(),
             jeffreys_armed: true,
         }
-    }
-
-    fn extract_primary_betas(
-        &self,
-        fit: &UnifiedFitResult,
-    ) -> Result<(Array1<f64>, Array1<f64>), String> {
-        let mean_beta = fit
-            .block_states
-            .get(DispersionGlmLocationScaleFamily::BLOCK_MEAN)
-            .ok_or_else(|| "missing dispersion mean block state".to_string())?
-            .beta
-            .clone();
-        let disp_beta = fit
-            .block_states
-            .get(DispersionGlmLocationScaleFamily::BLOCK_DISP)
-            .ok_or_else(|| "missing dispersion log-precision block state".to_string())?
-            .beta
-            .clone();
-        Ok((mean_beta, disp_beta))
     }
 
     fn build_psiderivative_blocks(
