@@ -42,7 +42,6 @@ pub trait WorkingModel {
         &mut self,
         beta: &Coefficients,
         curvature: HessianCurvatureKind,
-        _: CandidateRows,
     ) -> Result<WorkingState, EstimationError> {
         self.update_with_curvature(beta, curvature)
     }
@@ -161,7 +160,7 @@ pub trait WorkingModel {
 }
 
 /// The objective of a trial point whose gradient and Hessian are not assembled.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct CandidateRows {
     pub deviance: f64,
     pub log_likelihood: f64,

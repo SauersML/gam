@@ -1329,13 +1329,10 @@ where
                 min_penalized_deviance = min_penalized_deviance.min(candidate_penalized);
                 let accepted_state = match candidate {
                     CandidateEvaluation::Full(state) => state,
-                    CandidateEvaluation::Rows(rows) => {
+                    CandidateEvaluation::Rows(..) => {
                         let assembly_start = std::time::Instant::now();
-                        let assembled = model.complete_candidate(
-                            &candidate_beta,
-                            state.hessian_curvature,
-                            rows,
-                        )?;
+                        let assembled =
+                            model.complete_candidate(&candidate_beta, state.hessian_curvature)?;
                         curvature_total += assembly_start.elapsed();
                         assembled
                     }

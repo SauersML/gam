@@ -60,7 +60,8 @@ pub(crate) struct GamWorkingModel<'a> {
     pub(crate) last_dmu_deta: Array1<f64>,
     pub(crate) last_d2mu_deta2: Array1<f64>,
     pub(crate) last_d3mu_deta3: Array1<f64>,
-    pub(crate) last_penalty_term: f64,
+    /// The objective at the point the row arrays were last evaluated at.
+    last_rows: CandidateRows,
     /// `S_λ` for a model that solves in sparse storage.
     sparse_penalty: Option<SparseColMat<usize, f64>>,
     /// Whether the Gamma dispersion shape has been estimated and frozen for the
@@ -313,7 +314,7 @@ impl<'a> GamWorkingModel<'a> {
             last_dmu_deta: Array1::zeros(n),
             last_d2mu_deta2: Array1::zeros(n),
             last_d3mu_deta3: Array1::zeros(n),
-            last_penalty_term: 0.0,
+            last_rows: CandidateRows::default(),
             sparse_penalty,
             gamma_shape_locked: false,
             beta_phi_locked: false,
@@ -535,7 +536,7 @@ impl<'a> GamWorkingModel<'a> {
             last_dmu_deta,
             last_d2mu_deta2,
             last_d3mu_deta3,
-            last_penalty_term,
+            last_rows,
             ..
         } = self;
         let coordinate_frame = match coordinate_design {
@@ -558,7 +559,7 @@ impl<'a> GamWorkingModel<'a> {
             final_dmu_deta: last_dmu_deta,
             final_d2mu_deta2: last_d2mu_deta2,
             final_d3mu_deta3: last_d3mu_deta3,
-            penalty_term: last_penalty_term,
+            penalty_term: last_rows.penalty_term,
         }
     }
 
@@ -951,7 +952,7 @@ impl<'a> GamWorkingModel<'a> {
         }
         let (deviance, log_likelihood) = self.current_data_objective()?;
         let penalty_term = self.penalty.quadratic(beta.as_ref());
-        Ok(CandidateRows {
+        self.last_rows = CandidateRows {
             deviance,
             log_likelihood,
             penalty_term,
@@ -959,7 +960,8 @@ impl<'a> GamWorkingModel<'a> {
                 && array_is_finite(&self.workspace.eta_buf)
                 && array_is_finite(&self.lastmu)
                 && array_is_finite(&self.lastweights),
-        })
+        };
+        Ok(self.last_rows)
     }
 }
 
@@ -983,15 +985,14 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
         beta: &Coefficients,
         requested_curvature: HessianCurvatureKind,
     ) -> Result<WorkingState, EstimationError> {
-        let rows = self.evaluate_rows(beta)?;
-        self.complete_candidate(beta, requested_curvature, rows)
+        self.evaluate_rows(beta)?;
+        self.complete_candidate(beta, requested_curvature)
     }
 
     fn complete_candidate(
         &mut self,
         beta: &Coefficients,
         requested_curvature: HessianCurvatureKind,
-        rows: CandidateRows,
     ) -> Result<WorkingState, EstimationError> {
         let n = self.offset.len();
         size_buffer(&mut self.workspace.weighted_residual, n);
@@ -1199,7 +1200,7 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
         // so the PIRLS fixed point, `penalty_term` and the gradient expand the
         // same `H = XᵀWX + S_λ` that drives log|H| and the implicit-gradient
         // correction.
-        self.last_penalty_term = rows.penalty_term;
+        let rows = self.last_rows;
 
         self.working_array_beta_bits
             .extend(beta.as_ref().iter().map(|value| value.to_bits()));
