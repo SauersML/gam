@@ -3943,6 +3943,9 @@ mod tests_rho_domain_2902;
 mod tests_jeffreys_rotated_2992;
 
 #[cfg(test)]
+mod tests_wide_frailty_curvature_2610;
+
+#[cfg(test)]
 mod tests_interval_warm_surrogate_3711;
 
 #[cfg(test)]
