@@ -260,7 +260,8 @@ fn residual_cascade() {
     let rows = (0..800)
         .map(|i| {
             // The additive recurrence that spreads points evenly over the unit square.
-            let [x, z] = [0.754_877_666_2, 0.569_840_291_0].map(|step| (0.5 + step * i as f64).fract());
+            let [x, z] = [0.754_877_666_2, 0.569_840_291_0]
+                .map(|step: f64| (0.5 + step * f64::from(i)).fract());
             let surface = (TAU * x).sin() * (TAU * z).sin();
             let y = surface + 0.1 * rng.standard_normal();
             let w = if i % 7 == 0 { 0.5 } else { 1.0 };
