@@ -76,6 +76,7 @@ use crate::fit_orchestration::drivers::freeze_term_collection_from_design;
 use crate::fit_orchestration::{
     FitConfig, build_termspec_with_geometry_and_overrides,
 };
+use crate::inference::model::{random_effect_group_columns, unseen_numeric_factor_levels};
 use crate::model_types::EstimationError;
 use crate::multinomial_posterior::softmax_with_reference;
 use crate::multinomial_reml::MultinomialFamily;
@@ -85,8 +86,9 @@ use crate::penalized_vector_glm::{
 use crate::vector_response::{
     MultinomialLogitLikelihood, VectorLikelihood, validate_multinomial_simplex,
 };
-use gam_data::ColumnKindTag;
-use gam_data::EncodedDataset;
+use gam_data::{
+    ColumnKindTag, DataError, DataSchema, EncodedDataset, UnseenCategoryPolicy, project_encoded_to_schema,
+};
 use gam_problem::{
     FixedLambdaCheckpoint, FixedLambdaResidualKind, FixedLambdaSolverStage, FixedLambdaStallReason,
     FixedLambdaStationarityEvidence, ResponseColumnKind,
@@ -1789,10 +1791,10 @@ pub struct MultinomialSavedModel {
     pub p_per_class: usize,
     /// Number of active classes (`K - 1`).
     pub n_active_classes: usize,
-    /// Original training column headers, in dataset-column order. Needed at
-    /// predict time so the FFI can align a fresh `Dataset` to the training
-    /// schema before evaluating the basis.
-    pub training_headers: Vec<String>,
+    /// The training table's columns, in dataset-column order. The term spec refers
+    /// to a column by its index here and to a factor level by its code here, and a
+    /// new table numbers both in its own way.
+    pub training_schema: DataSchema,
     /// Container type of the training table. `"unknown"` is the explicit value
     /// for Rust/CLI callers without a typed table container; the field is always
     /// present so persistence never invents presentation state while loading.
@@ -3045,10 +3047,11 @@ pub const MULTINOMIAL_MODEL_CLASS: &str = "multinomial";
 /// Exact multinomial persistence schema. Version 2 requires the canonical
 /// per-component lambda labels and training-table provenance; version 3 adds
 /// each smooth term's structural penalties, which the score test of
-/// [`MultinomialSavedModel::smooth_significance`] is referred to (#3569).
+/// [`MultinomialSavedModel::smooth_significance`] is referred to (#3569); version 4
+/// replaces the training column names by the training schema.
 /// Successful deserialization therefore yields a complete current model
 /// without repair.
-pub(crate) const MULTINOMIAL_MODEL_FORMAT_VERSION: u32 = 3;
+pub(crate) const MULTINOMIAL_MODEL_FORMAT_VERSION: u32 = 4;
 
 /// Round-trip persistence envelope for a fitted multinomial model. The
 /// `model_class` discriminator lets a loader tell a multinomial payload apart
@@ -4695,7 +4698,7 @@ pub fn fit_penalized_multinomial_formula(
         coefficients_flat,
         p_per_class,
         n_active_classes: m,
-        training_headers: data.headers.clone(),
+        training_schema: data.schema.clone(),
         training_table_kind: config.training_table_kind.clone(),
         lambdas: lambdas_flat,
         lambdas_per_block,
@@ -4720,33 +4723,69 @@ pub fn fit_penalized_multinomial_formula(
 }
 
 /// Replay the saved termspec to build the predict-time dense design `X` on a
-/// fresh dataset, realigning feature columns **by name** so the predict frame
-/// need not reproduce the training column order or carry the response column.
+/// fresh dataset. Columns are matched **by name** and factor levels **by label**,
+/// so the predict frame need not reproduce the training column order, carry the
+/// response column, or hold every training level. A level the fit has not seen is
+/// refused, except in a `group()` term, where it has no deviation.
 /// Shared by every multinomial predict path (probabilities, SE bands, and the
 /// posterior-predictive replicate draws).
 fn build_multinomial_predict_design(
     model: &MultinomialSavedModel,
     data: &EncodedDataset,
 ) -> Result<Array2<f64>, EstimationError> {
-    // The saved termspec stores feature columns as absolute indices into the
-    // *training* table `[response, features...]`. Realign them onto this
-    // dataset's columns by name, so prediction works on label-free new data
-    // (the response column is never referenced by any term; issue #803).
-    let predict_columns = data.column_map();
+    // Only the columns a term reads are taken and encoded: the response and any
+    // other column of the new table may be absent or hold anything (issue #803).
+    let schema = &model.training_schema;
+    let available = data.column_map();
+    let mut read = Vec::<usize>::new();
     let realigned = model.resolved_termspec.remap_feature_columns(
         |index| -> Result<usize, EstimationError> {
-            let name = model.training_headers.get(index).ok_or_else(|| {
+            let column = schema.columns.get(index).ok_or_else(|| {
                 EstimationError::InvalidInput(format!(
                     "multinomial predict: saved training column index {index} is out of bounds \
-                     for {} training headers",
-                    model.training_headers.len()
+                     for {} training columns",
+                    schema.columns.len()
                 ))
             })?;
-            resolve_role_col(&predict_columns, name, "feature")
-                .map_err(|err| EstimationError::InvalidInput(err.to_string()))
+            let source = resolve_role_col(&available, &column.name, "feature")
+                .map_err(|err| EstimationError::InvalidInput(err.to_string()))?;
+            Ok(read.iter().position(|&seen| seen == source).unwrap_or_else(|| {
+                read.push(source);
+                read.len() - 1
+            }))
         },
     )?;
-    let design = build_term_collection_design(data.values.view(), &realigned).map_err(|err| {
+    let selected = EncodedDataset {
+        headers: read.iter().map(|&column| data.headers[column].clone()).collect(),
+        values: data.values.select(ndarray::Axis(1), &read),
+        schema: DataSchema {
+            columns: read.iter().map(|&column| data.schema.columns[column].clone()).collect(),
+        },
+        column_kinds: read.iter().map(|&column| data.column_kinds[column]).collect(),
+    };
+    let specs = [&model.resolved_termspec];
+    let training_headers: Vec<String> =
+        schema.columns.iter().map(|column| column.name.clone()).collect();
+    let policy = UnseenCategoryPolicy::encode_unknown_for_columns(random_effect_group_columns(
+        &specs,
+        &training_headers,
+    ));
+    let refuse =
+        |err: DataError| EstimationError::InvalidInput(format!("multinomial predict: {err}"));
+    let frame = project_encoded_to_schema(selected, schema, &policy).map_err(refuse)?;
+    if let Some(unseen) = unseen_numeric_factor_levels(
+        &specs,
+        &training_headers,
+        schema,
+        &frame.headers,
+        frame.values.view(),
+    )
+    .into_iter()
+    .next()
+    {
+        return Err(refuse(unseen));
+    }
+    let design = build_term_collection_design(frame.values.view(), &realigned).map_err(|err| {
         EstimationError::InvalidInput(format!(
             "multinomial predict: rebuild design from saved termspec: {err}"
         ))
