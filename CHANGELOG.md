@@ -5,8 +5,8 @@
   estimate, which leaves out the noise the correction adds. For a 20-column cubic B-spline fit of a
   sine at one point (n=150, noise sd 0.5, λ fixed at 1) the reported standard error was 0.109 against
   a true 0.121, and the interval covered 92.0%. The uncertainty of an estimated λ is still not in it.
-  The low-level `gamfit._rust.debiased_functional` takes the penalty matrix `penalty` in place of
-  `penalty_beta`.
+  The low-level `gamfit._rust.debiased_functional` and `gamfit._rust.skovgaard_r_star`, which nothing
+  in the package called, are gone, with the Skovgaard module behind the second.
 
 - **Posterior draws of a survival fit describe the fitted model.** `sample()` on a Royston-Parmar or
   Weibull fit rebuilt a different likelihood from the one fitted: it dropped the prior weights and

@@ -22,5 +22,4 @@ mod sbc_multinomial_smooth_significance_size_curve;
 mod sbc_random_effect_variance_component_size_curve;
 mod sbc_ridged_linear_term_score_size_curve;
 mod sbc_wood_smooth_test_family_size_curve;
-mod sbc_skovgaard_rstar_size_curve;
 mod bounded_fit_smoothing_corrected_covariance_2903;

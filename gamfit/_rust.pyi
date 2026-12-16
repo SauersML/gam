@@ -116,7 +116,6 @@ __all__ = [
     "ctn_required_fit_columns",
     "curvature_inference_json",
     "cyclic_bspline_roughness_penalty",
-    "debiased_functional",
     "diagnostics_anchor_consistency_report",
     "diagnostics_aux_richness",
     "diagnostics_concat_decoder_blocks",
@@ -261,7 +260,6 @@ __all__ = [
     "sinkhorn_euclidean_cost",
     "sinkhorn_geodesic_sphere_cost",
     "sklearn_fit_metadata",
-    "skovgaard_r_star",
     "smooth_term_lr_inference_json",
     "smooth_term_realized_penalties",
     "smoothing_parameters_from_model",
@@ -1139,8 +1137,6 @@ def curvature_inference_json(model: _FittedModel, headers: Sequence[str], rows: 
 
 def cyclic_bspline_roughness_penalty(num_basis: int, degree: int = ..., period: float = ..., order: int = ...) -> NDArray[np.float64]: ...
 
-def debiased_functional(beta: NDArray[np.float64], penalized_hessian: NDArray[np.float64], row_scores: NDArray[np.float64], penalty: NDArray[np.float64], target: str, design_row: NDArray[np.float64] | None = ..., design_row_b: NDArray[np.float64] | None = ..., design_matrix: NDArray[np.float64] | None = ..., weights: NDArray[np.float64] | None = ..., leverage: NDArray[np.float64] | None = ...) -> dict[Any, Any]: ...
-
 def diagnostics_anchor_consistency_report(assignments: NDArray[np.float64], anchor_dominance: float | None = ...) -> dict[Any, Any]: ...
 
 def diagnostics_aux_richness(aux: NDArray[np.float64], latents: NDArray[np.float64]) -> dict[Any, Any]: ...
@@ -1428,8 +1424,6 @@ def sinkhorn_euclidean_cost(points: NDArray[np.float64]) -> NDArray[np.float64]:
 def sinkhorn_geodesic_sphere_cost(directions: NDArray[np.float64]) -> NDArray[np.float64]: ...
 
 def sklearn_fit_metadata(columns: Sequence[str], formula: str | None, target_column: str | None = ..., has_external_target: bool = ..., has_sample_weight: bool = ...) -> tuple[str, list[str], str, str | None]: ...
-
-def skovgaard_r_star(contrast: NDArray[np.float64], beta_hat: NDArray[np.float64], beta_null: NDArray[np.float64], observed_info_hat: NDArray[np.float64], observed_info_null: NDArray[np.float64], expected_info: NDArray[np.float64], score_covariance: NDArray[np.float64], loglik_covariance: NDArray[np.float64], row_scores_hat: NDArray[np.float64], row_scores_null: NDArray[np.float64], row_loglik_diff: NDArray[np.float64], lr_statistic: float) -> dict[Any, Any]: ...
 
 def smooth_term_lr_inference_json(model: _FittedModel, headers: Sequence[str], rows: _EncodedTable) -> str: ...
 

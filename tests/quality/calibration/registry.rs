@@ -229,18 +229,6 @@ pub fn uq_surface_registry() -> Vec<CalibrationTarget> {
             audited_by: "full_conformal_predict_route_quality",
         },
         // ---- Frequentist test p-values (type-I size curves) ---------------
-        // Skovgaard r*: first-order, corrected, corrected-empirical p-values
-        // (skovgaard.rs:132/134/143). #1872 (post-selection LR anti-conservative)
-        // is the corrected p-value's size under selection.
-        CalibrationTarget {
-            name: "skovgaard_lr_pvalue",
-            kind: SurfaceKind::TestPValue,
-            mode: AuditMode::TestSizeCurve,
-            guards: &[1872, 939],
-            audited_by: "sbc_skovgaard_rstar_size_curve \
-                         (skovgaard_rstar_corrected_pvalue_is_not_oversized_under_the_null) \
-                         + bug_hunt_smooth_significance_ref_df_floor_and_null_fpr_test",
-        },
         // Summary smooth-term p-value (the variance-component score test) +
         // Bartlett/Lawley LR correction (#1873). The family sweep gates the
         // null p-value's uniformity per response family (IRLS weights, scale
@@ -249,7 +237,7 @@ pub fn uq_surface_registry() -> Vec<CalibrationTarget> {
             name: "wood_smooth_test_pvalue",
             kind: SurfaceKind::TestPValue,
             mode: AuditMode::TestSizeCurve,
-            guards: &[1873],
+            guards: &[1872, 1873],
             audited_by: "bug_hunt_smooth_significance_ref_df_floor_and_null_fpr_test \
                          + sbc_wood_smooth_test_family_size_curve",
         },
