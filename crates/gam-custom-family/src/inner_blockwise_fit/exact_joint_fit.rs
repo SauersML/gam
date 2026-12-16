@@ -61,7 +61,7 @@ fn measured_gradient_bands(
     };
     let growth = gam_linalg::roundoff::accumulation_growth(accumulation.accumulation_depth);
     let mut bands = accumulation.absolute_sums.mapv(|sum| growth * sum);
-    let formation = workspace.joint_gradient_formation_bands()?;
+    let formation = accumulation.formation;
     if bands.len() != total_p || formation.as_ref().is_some_and(|band| band.len() != total_p) {
         return Err(CustomFamilyError::DimensionMismatch {
             reason: format!(

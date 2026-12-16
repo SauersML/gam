@@ -105,6 +105,7 @@ impl ExactNewtonJointHessianWorkspace for CancellingRowSumWorkspace {
         Ok(self.measures_summands.then(|| GradientAccumulation {
             accumulation_depth: ROWS,
             absolute_sums: array![self.sum.absolute_sum],
+            formation: None,
         }))
     }
 }
