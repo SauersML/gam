@@ -1318,11 +1318,9 @@ pub fn penalty_structural_ranks_at_rounding_band(
 /// [`canonicalize_penalty_spec`] roots a block from the eigenpairs above the
 /// spectral rank cutoff, so a moving ψ can push one of them across the cutoff
 /// and the priced penalty drops or regains a rank-one piece between two nearby
-/// trials. On the periodic Matérn bug-hunt fixture (MSI job 602008, and again
-/// at 575e25e4d in job 608882) the REML cost split at psi = 1.098662, -147.4001
-/// against -148.0976. Exactly one eigenvalue of `S_λ` moved (4.163e-3 →
-/// 3.203e-3), and its drop over λ₄ = 2.06e5 is the cutoff of a normalized
-/// 89-column block. Every line search that bracketed that psi failed.
+/// trials. On a periodic Matérn smooth the REML cost jumped from -147.4001 to
+/// -148.0976 at one psi, because one eigenvalue crossed the cutoff, and every
+/// line search that bracketed that psi failed.
 ///
 /// Here each generic block is rooted from its `frozen_ranks[idx]` largest
 /// eigenpairs at every ψ, so the priced penalty is a continuous function of the
@@ -1584,9 +1582,7 @@ fn canonicalize_penalty_spec_at_frozen_rank(
 ///
 /// Beyond this cap the overlapping-penalty path errors out instead of
 /// allocating an O(p²) workspace whose eigendecomposition would dominate the
-/// solve. ResourcePolicy threading is the long-term home for this cap (the
-/// resource_serialize agent is widening ResourcePolicy coverage); until that
-/// lands, the overlapping branch of the reparameterization reads it from here.
+/// solve.
 pub(crate) const OVERLAPPING_PENALTY_DENSE_FALLBACK_MAX_P: usize = 4096;
 
 /// The λ-invariant penalty operator the structural rank is read from:

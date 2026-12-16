@@ -7456,21 +7456,11 @@ pub(crate) fn build_single_local_smooth_term_for(
         }
     };
 
-    // The Matérn design ALWAYS uses the operator-collocation {mass, tension,
-    // stiffness} penalty triplet, overriding whatever penalty
-    // `build_matern_basis_seeded` produced for the `double_penalty` flag.
-    //
-    // #1074 investigated swapping this for the genuine RKHS kernel penalty
-    // `β' K_CC β` (mgcv `bs="gp"` / fields kriging) on the theory that the
-    // operator triplet under-smooths the rougher half-integer kernels. MSI
-    // truth-recovery measurement REFUTED that: the kernel penalty did NOT
-    // improve ν=3/2 recovery (`matern(x,nu=1.5)` RMSE-vs-truth stayed 0.0554)
-    // and it REGRESSED the high-frequency-init guard — `matern(x,nu≥5/2)` on
-    // sin(2π·8·x) collapsed (span 0.53, RMSE 0.70) because the single RKHS
-    // norm over-smooths a high-frequency truth where the Sobolev-order operator
-    // dials do not. The operator triplet is therefore retained as the Matérn
-    // penalty, and the κ-optimizer re-key / ψ-derivative paths route through the
-    // same triplet builder so the block count stays ψ-stable (#1270).
+    // A Matérn smooth is charged for its mass, tension and stiffness at the centers, each with
+    // a strength of its own, and not for its kernel norm `β'K_CCβ` as in mgcv's `bs="gp"`. With
+    // the kernel norm the error for nu=1.5 was the same (0.0554), and `matern(x, nu=5/2)` on
+    // sin(2π·8·x) was flattened (error 0.70), because one strength cannot let a high frequency
+    // through (#1074). The search over the length scale builds the same penalties (#1270).
     //
     // A design-only build of a frozen chart skips the override and the
     // renormalization below.
