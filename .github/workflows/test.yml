@@ -851,6 +851,19 @@ jobs:
             2>&1 | tee python-logs/parity.log || status="${PIPESTATUS[0]}"
           exit "$status"
 
+      # python-contracts.yml stops a test at 300 s and runs four at a time, which
+      # ends tests in these files that finish on their own.
+      - name: Run the files the daily Python suite cuts short
+        if: ${{ !cancelled() }}
+        run: |
+          python -m pytest \
+            tests/test_python_api.py \
+            tests/test_survival_api_regressions.py \
+            tests/test_survival_save_load_roundtrip.py \
+            tests/test_bug_hunt_2026_tweedie_estimated_power_conditional_coverage.py \
+            tests/bench_run_suite_mapping_test.py \
+            -v --tb=short --junitxml=python-reports/long.xml
+
       - name: Build gam release binary
         if: ${{ !cancelled() }}
         run: cargo build --release -p gam-cli
@@ -860,6 +873,10 @@ jobs:
         run: |
           python tests/integration_marginal_slope.py
           python tests/integration_pit_pipeline.py
+
+      - name: Collect Python failure identities
+        if: always()
+        run: python3 .github/scripts/pytest_failures.py python-logs/pytest.log
 
       - name: Upload Python test logs
         uses: actions/upload-artifact@v4
@@ -999,39 +1016,8 @@ jobs:
           PY
 
       - name: Collect Python population failure identities
-        if: ${{ always() }}
-        shell: bash
-        run: |
-          set -uo pipefail
-          mkdir -p python-logs
-          python3 - <<'PY'
-          import glob, xml.etree.ElementTree as ET
-
-          rows = []
-          for path in sorted(glob.glob('python-reports/*.xml')):
-              try:
-                  root = ET.parse(path).getroot()
-              except Exception:
-                  rows.append(f'        FAIL [   0.000s] python::{path} report-unreadable')
-                  continue
-              for case in root.iter('testcase'):
-                  bad = [c for c in case if c.tag in ('failure', 'error')]
-                  if not bad:
-                      continue
-                  binid = case.get('file') or (case.get('classname') or '?').replace('.', '/')
-                  name = case.get('name') or '?'
-                  status = 'FAIL' if bad[0].tag == 'failure' else 'ABORT'
-                  seconds = case.get('time') or '0'
-                  try:
-                      stamp = f'{float(seconds):8.3f}s'
-                  except ValueError:
-                      stamp = '   0.000s'
-                  rows.append(f'        {status} [{stamp}] python::{binid} {name}')
-
-          with open('python-logs/populations.log', 'w') as fh:
-              fh.write('\n'.join(rows) + ('\n' if rows else ''))
-          print(f'collected {len(rows)} Python population failure row(s)')
-          PY
+        if: always()
+        run: python3 .github/scripts/pytest_failures.py python-logs/populations.log
 
       - name: Upload Python population logs
         uses: actions/upload-artifact@v4
