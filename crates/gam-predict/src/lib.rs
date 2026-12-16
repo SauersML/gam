@@ -817,6 +817,24 @@ fn linear_predictorvariance_from_backend(
     Ok(local[0][0].mapv(|v| v.max(0.0)))
 }
 
+/// `Var(η)` of every row: that of the coefficients, and what the row itself adds to it.
+fn row_variance(
+    x: &DesignMatrix,
+    backend: &PredictionCovarianceBackend<'_>,
+    extrapolation: Option<&Array1<f64>>,
+) -> Result<Array1<f64>, EstimationError> {
+    let variance = linear_predictorvariance_from_backend(x, backend)?;
+    match extrapolation {
+        None => Ok(variance),
+        Some(extra) if extra.len() == variance.len() => Ok(variance + extra),
+        Some(extra) => Err(EstimationError::InvalidInput(format!(
+            "extrapolation_variance length {} does not match prediction batch {}",
+            extra.len(),
+            variance.len()
+        ))),
+    }
+}
+
 /// Saturation bound on the standardized survival argument `q0 = -η_t / σ`. When
 /// `σ` underflows toward its floor, the ratio can blow up to a non-finite value
 /// that poisons the downstream inverse-link jet; clamping to a large finite
@@ -1165,7 +1183,7 @@ impl FittedModelPredictExt for FittedModel {
             "bernoulli marginal-slope predictor requires a unified fit".to_string()
         })?;
         let payload = self.payload();
-        let z_column = payload.z_column.clone().ok_or_else(|| {
+        let z_column = payload.z_column().cloned().ok_or_else(|| {
             "bernoulli marginal-slope predictor requires a saved z column".to_string()
         })?;
         BernoulliMarginalSlopePredictor::from_unified(
@@ -1194,7 +1212,6 @@ impl FittedModelPredictExt for FittedModel {
                 .clone(),
             runtime.score_warp,
             runtime.link_deviation,
-            runtime.latent_z_rank_int_calibration,
             runtime.latent_z_conditional_calibration,
             // The Bernoulli predictor's primary design IS the marginal design.
             LatentConditioningSpan::PrimaryDesign,
@@ -1546,9 +1563,8 @@ impl PointCovarianceProvenance {
 ///   * `include_observation_interval` — emit the response-scale observation
 ///     (prediction) band `μ ± z·√(Var(μ̂) + Var(Y|μ))` for families that expose
 ///     a conditional response variance (Binomial `p(1−p)`, Poisson `μ`, …).
-///   * `extrapolation_variance` — per-row η-scale variance added to the band's
-///     `Var(η)`, exactly as [`PredictUncertaintyOptions::extrapolation_variance`].
-///     The posterior-mean point is unaffected.
+///   * `extrapolation_variance` — per-row η-scale variance added to `Var(η)`, under the
+///     posterior-mean point and the band alike.
 ///   * `observation_prior_weights` — per-row analytic prior weights of the
 ///     prediction rows, exactly as
 ///     [`PredictUncertaintyOptions::observation_prior_weights`]: a weighted
@@ -1647,12 +1663,8 @@ pub struct PredictUncertaintyOptions {
     /// Return observation intervals for supported response families using
     /// Var(y_new | x) = Var(mu_hat) + Var(Y | mu).
     pub includeobservation_interval: bool,
-    /// V∞ §5 distance-honest seam: per-row extrapolation variance on the
-    /// η scale (already φ̂-scaled), ADDED to Var(η_i): Var_total = Var_Vp +
-    /// Var_extrap.
-    /// Populated by the predict pipeline for fits carrying measure-jet
-    /// terms (frozen nodes/masses/band + fitted per-scale amplitudes) via
-    /// `FittedModel::measure_jet_extrapolation_variance`; None elsewhere.
+    /// `Var(η)` that a row adds to that of the coefficients:
+    /// `FittedModel::extrapolation_variance`.
     pub extrapolation_variance: Option<Array1<f64>>,
     /// Opt-in distribution-free conformal calibration of the response-scale
     /// interval. When `Some(level)` with `level ∈ (0, 1)`, the model-based
@@ -1727,6 +1739,7 @@ fn predict_gam_posterior_mean_from_backend(
     offset: ArrayView1<'_, f64>,
     backend: &PredictionCovarianceBackend<'_>,
     strategy: &ResolvedFamilyStrategy,
+    extrapolation_variance: Option<&Array1<f64>>,
     label: &str,
 ) -> Result<PredictPosteriorMeanResult, EstimationError> {
     if x.ncols() != beta.len() {
@@ -1750,8 +1763,7 @@ fn predict_gam_posterior_mean_from_backend(
     // The centre is η̂ = Xβ̂, the posterior mean of the linear predictor, and
     // the band is its conditional law; no frequentist shift is applied
     // anywhere in prediction (#1602/#398/#1536, #2670).
-    let etavar = linear_predictorvariance_from_backend(&x, backend)?;
-    let eta_standard_error = etavar.mapv(f64::sqrt);
+    let eta_standard_error = row_variance(&x, backend, extrapolation_variance)?.mapv(f64::sqrt);
     let quadctx = gam_solve::quadrature::QuadratureContext::new();
     let means: Result<Vec<f64>, EstimationError> = (0..eta.len())
         .into_par_iter()
@@ -1984,6 +1996,7 @@ where
         offset,
         backend,
         &strategy,
+        None,
         "predict_gam_posterior_meanwith_backend",
     )
 }
@@ -2542,9 +2555,9 @@ where
             let total_var = predictive_variance()?.expect("the complement is present");
             // Content: a one-trial row is the Bernoulli row below and states its
             // mass exactly. A row with more trials is the beta-binomial, whose
-            // CDF `binomial_proportion_interval` walks internally but does not
-            // return, so that row states no content and the band carries none
-            // rather than a `p_hi − p_lo` lower bound reported as the mass.
+            // CDF `binomial_proportion_interval` reads but does not return, so
+            // that row states no content and the band carries none rather than a
+            // `p_hi − p_lo` lower bound reported as the mass.
             skew_predictive_bounds(total_var, &|i, _, p_lo, p_hi| {
                 if trials[i] == 1.0 {
                     let lo = bernoulli_predictive_quantile(mean[i], p_lo);
@@ -2833,7 +2846,7 @@ where
         && options.confidence_level < 1.0)
     {
         return Err(EstimationError::InvalidInput(format!(
-            "confidence_level must be in (0,1), got {}",
+            "the interval level must be between 0 and 1, such as 0.95; got {}",
             options.confidence_level
         )));
     }
@@ -2887,25 +2900,8 @@ where
     let strategy = strategy_for_spec(&likelihood);
     let mean = apply_family_inverse_link(&eta, &likelihood)?;
 
-    let mut etavar = linear_predictorvariance_from_backend(&x, &backend)?;
+    let etavar = row_variance(&x, &backend, options.extrapolation_variance.as_ref())?;
     let n_rows = etavar.len();
-    // V∞ §5 distance-honest seam: the per-row extrapolation variance is
-    // ADDED — Var_total = Var_Vp + Var_extrap — so far-off-support rows
-    // widen by the spectrum's priced ignorance instead of reverting
-    // confidently to the parametric backbone. Flows from here into
-    // `eta_standard_error` AND the per-row `etavar[i]` consumed by the
-    // mean-scale SE / observation band below, so the fusion propagates to
-    // every reported interval.
-    if let Some(extra) = options.extrapolation_variance.as_ref() {
-        if extra.len() != n_rows {
-            return Err(EstimationError::InvalidInput(format!(
-                "extrapolation_variance length {} does not match prediction batch {}",
-                extra.len(),
-                n_rows
-            )));
-        }
-        etavar += extra;
-    }
     let eta_standard_error = etavar.mapv(|v| v.max(0.0).sqrt());
 
     // Per-row multipliers: the central quantile of the fit's interval reference
@@ -3123,6 +3119,8 @@ pub struct ConformalCalibrationFold<'a> {
     pub input: PredictInput,
     /// Held-out, labeled calibration response `y_cal` (length = calibration rows).
     pub y: ArrayView1<'a, f64>,
+    /// [`PredictUncertaintyOptions::extrapolation_variance`] of the calibration rows.
+    pub extrapolation_variance: Option<Array1<f64>>,
 }
 
 /// Full-uncertainty prediction with opt-in distribution-free conformal
@@ -3183,6 +3181,7 @@ pub fn predict_full_uncertainty_conformal<M: PredictableModel + ?Sized>(
     let cal_options = PredictUncertaintyOptions {
         conformal_level: None,
         includeobservation_interval: false,
+        extrapolation_variance: calibration.extrapolation_variance.clone(),
         ..options.clone()
     };
     let cal_result = model.predict_full_uncertainty(&calibration.input, fit, &cal_options)?;
@@ -3977,7 +3976,6 @@ mod tests {
             score_warp_runtime: None,
             link_deviation_runtime: None,
             gaussian_frailty_sd: None,
-            latent_z_calibration: None,
             latent_conditioning_span:
                 gam_inference::predict_io::LatentConditioningSpan::PrimaryDesign,
             residual_repair: None,
@@ -4529,10 +4527,9 @@ mod tests {
     }
 
     fn saved_survival_location_scale_model(link: Option<InverseLink>) -> FittedModel {
-        use gam_models::inference::model::{FittedModelPayload, ModelKind};
+        use gam_models::inference::model::{FittedModelPayload, SavedSurvivalLocationScaleStructure};
         let mut payload = FittedModelPayload::new(
             "Surv(t0, t1, event) ~ 1".to_string(),
-            ModelKind::Survival,
             FittedFamily::Survival {
                 likelihood: gam_problem::LikelihoodSpec::royston_parmar(),
                 survival_likelihood: Some("location-scale".to_string()),
@@ -4541,19 +4538,28 @@ mod tests {
             },
             "survival".to_string(),
         );
-        payload.fit_result = Some(survival_fit_with_covariance(
-            array![-1.0],
-            array![0.0],
-            Array2::zeros((2, 2)),
-        ));
+        let mut fit = survival_fit_with_covariance(array![-1.0], array![0.0], Array2::zeros((2, 2)));
+        fit.blocks.insert(
+            0,
+            FittedBlock { beta: array![0.0], role: BlockRole::Time, edf: 0.0, lambdas: Array1::zeros(0) },
+        );
+        fit.beta = array![0.0, -1.0, 0.0];
+        fit.covariance_conditional = None;
+        payload.fit_result = Some(fit);
+        payload.survival_location_scale_structure = Some(SavedSurvivalLocationScaleStructure {
+            time_parameterization:
+                gam_models::survival::location_scale::SurvivalLocationScaleTimeParameterization::ReducedParametricAft,
+            threshold_time_basis: None,
+            log_sigma_time_basis: None,
+        });
         payload.link = link;
         FittedModel::from_payload(payload)
     }
 
     fn saved_standard_predictor_fixture(fit: Option<UnifiedFitResult>) -> FittedModel {
-        use gam_models::inference::model::{FittedModelPayload, ModelKind};
+        use gam_models::inference::model::FittedModelPayload;
         let mut payload = FittedModelPayload::new(
-            "y ~ 1".to_string(), ModelKind::Standard,
+            "y ~ 1".to_string(),
             FittedFamily::Standard {
                 likelihood: gam_problem::LikelihoodSpec::gaussian_identity(),
                 link: Some(StandardLink::Identity),
@@ -4573,11 +4579,11 @@ mod tests {
     }
 
     pub(super) fn saved_gaussian_predictor_fixture(scale: Option<f64>) -> FittedModel {
-        use gam_models::inference::model::{FittedModelPayload, ModelKind};
+        use gam_models::inference::model::FittedModelPayload;
         let mut fit = survival_fit_with_covariance(array![2.0], array![0.0], Array2::zeros((2, 2)));
         fit.blocks[0].role = BlockRole::Location;
         let mut payload = FittedModelPayload::new(
-            "y ~ 1".to_string(), ModelKind::LocationScale,
+            "y ~ 1".to_string(),
             FittedFamily::LocationScale {
                 likelihood: gam_problem::LikelihoodSpec::gaussian_identity(), base_link: None,
             },
@@ -4785,6 +4791,7 @@ mod tests {
             offset.view(),
             &backend,
             &strategy,
+            None,
             "test posterior mean uncorrected",
         )
         .expect("posterior-mean predict (no bc)");
@@ -6009,12 +6016,6 @@ mod conformal_held_out_calibration_fold_size_mismatch_tests;
 
 #[cfg(test)]
 mod large_scale_reml_stress_tests;
-
-#[cfg(test)]
-mod quality_vs_inla_binomial_smooth_probability_tests;
-
-#[cfg(test)]
-mod quality_vs_interpretml_ebm_poisson_log_tests;
 
 #[cfg(test)]
 mod dispersion_location_scale_generate_predict_variance_agreement_tests;

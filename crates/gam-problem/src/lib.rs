@@ -48,7 +48,6 @@ pub mod penalty_null_basis;
 mod pseudo_logdet;
 pub mod psi_design_contract;
 pub mod psi_terms;
-pub mod rho_posterior;
 pub mod roundoff;
 pub mod row_measure;
 pub mod row_metric;
@@ -159,7 +158,7 @@ pub use identifiability_audit::{
 };
 pub use indexed_response::{IndexedResponseError, SeparableCellMeasure};
 pub use joint_penalty::{
-    JointPenaltyBundle, JointPenaltyError, JointPenaltySpec, PenaltyRootError,
+    HeldDirection, JointPenaltyBundle, JointPenaltyError, JointPenaltySpec, PenaltyRootError,
     structural_penalty_root,
 };
 pub use linear_constraints::LinearInequalityConstraints;

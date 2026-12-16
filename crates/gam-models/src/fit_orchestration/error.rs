@@ -114,7 +114,6 @@ pub enum WorkflowError {
     /// Formula parsing / term-resolution failed before materialization; the
     /// source retains the parser-layer category and argument context.
     FormulaDsl {
-        context: &'static str,
         source: gam_terms::inference::formula_dsl::FormulaDslError,
     },
     /// A formula referenced a column that does not exist in the input data.
@@ -174,10 +173,10 @@ impl std::fmt::Display for WorkflowError {
                 ..
             } => write!(
                 f,
-                "smooth term '{term}' remains under-resolved at {current_resolution}; its \
-                 refinement to {attempted_resolution} was not certified ({reason})"
+                "smooth term '{term}' needs a larger basis than {current_resolution}, and the fit with \
+                 {attempted_resolution} was not accepted: {reason}"
             ),
-            WorkflowError::FormulaDsl { context, source } => write!(f, "{context}: {source}"),
+            WorkflowError::FormulaDsl { source } => write!(f, "{source}"),
             WorkflowError::TermBuilder { source } => std::fmt::Display::fmt(source, f),
             // Reconstruct the display text from the structured payload so
             // CLI / `to_string()` consumers see the same prose the legacy
@@ -189,32 +188,13 @@ impl std::fmt::Display for WorkflowError {
                 available,
                 similar,
                 tsv_hint,
-            } => {
-                let label = match role {
-                    Some(r) => format!("{r} column '{name}'"),
-                    None => format!("column '{name}'"),
-                };
-                let tsv_suffix = if *tsv_hint {
-                    " — your file appears to be tab-separated; gam expects comma-separated CSV. \
-         Replace tabs with commas, or pre-convert with `tr '\\t' ',' < file.tsv > file.csv`."
-                } else {
-                    ""
-                };
-                if similar.is_empty() {
-                    write!(
-                        f,
-                        "{label} not found in data. Available columns: [{}]{tsv_suffix}",
-                        available.join(", ")
-                    )
-                } else {
-                    write!(
-                        f,
-                        "{label} not found in data. Did you mean one of [{}]? Full list: [{}]{tsv_suffix}",
-                        similar.join(", "),
-                        available.join(", ")
-                    )
-                }
-            }
+            } => f.write_str(&gam_data::column_not_found_message(
+                name,
+                role.as_deref(),
+                available,
+                similar,
+                *tsv_hint,
+            )),
             WorkflowError::MarginalSlopeLink { context, refusal } => match refusal {
                 MarginalSlopeLinkRefusal::NonProbit => write!(
                     f,
@@ -560,24 +540,9 @@ impl FitFailure {
     /// inner solve (`search_inner_refusal`), else its last evaluation's refusal,
     /// read through nested outer failures. `None` when the fit did not end on
     /// one, including a refusal already minted as the fit-ending variant.
-    ///
-    /// A search whose own verdict is the family's not-identified certificate
-    /// (every start's mode refused by it, gam#3003) did not end on an inner
-    /// solve: the data refused the model at every trial point it proposed. An
-    /// uncertified solve one of those probes also met is not what decided the
-    /// fit, so the verdict keeps its type rather than being renamed after that
-    /// probe (gam#4577).
     fn terminal_inner_refusal(err: &CustomFamilyError) -> Option<&CustomFamilyError> {
         match err {
             CustomFamilyError::InnerSolveNotConverged { .. } => Some(err),
-            CustomFamilyError::OuterSmoothingFailed { outer_error, .. }
-                if matches!(
-                    outer_error.as_ref(),
-                    EstimationError::CustomFamily(CustomFamilyError::ModeNotIdentified { .. })
-                ) =>
-            {
-                None
-            }
             CustomFamilyError::OuterSmoothingFailed {
                 search_inner_refusal,
                 last_refusal,
@@ -1122,8 +1087,8 @@ mod fit_failure_tests {
             refit_failure: Some(Box::new(boundary)),
         };
         assert_eq!(refused.advice().as_deref(), Some(expected.as_str()));
-        // A failure whose estimation error has no remediation stays silent.
-        assert!(WorkflowError::from(FitFailure::from(seeds_refused())).advice().is_none());
+        // A fit that found no optimum says what to try.
+        assert!(WorkflowError::from(FitFailure::from(seeds_refused())).advice().is_some());
     }
 
     #[test]
@@ -1260,21 +1225,10 @@ mod fit_failure_tests {
         let seeds = FitFailure::from(seeds_refused()).ending_the_fit();
         assert_eq!(seeds.variant_name(), "EstimationError::StartupSeedsRefused");
 
-        // A search every start of which the not-identified certificate refused
-        // ends on that verdict, even when one probe also met an uncertified
-        // inner solve: the caller reads the verdict's type, not its sentence
-        // (gam#4577).
-        let not_identified = CustomFamilyError::OuterSmoothingFailed {
-            reason: "every start's mode was refused".to_string(),
-            last_refusal: Some(Box::new(CustomFamilyError::ModeNotIdentified {
-                reason: "the fitted objective is not below the frozen-time limit".to_string(),
-            })),
-            search_inner_refusal: Some(Box::new(uncertified_inner_solve())),
-            outer_error: Arc::new(EstimationError::CustomFamily(
-                CustomFamilyError::ModeNotIdentified {
-                    reason: "no start passed: 2 not identified".to_string(),
-                },
-            )),
+        // A fitted mode the family refuses as not identified ends the fit on that
+        // verdict: the caller reads its type, not its sentence (gam#4577).
+        let not_identified = CustomFamilyError::ModeNotIdentified {
+            reason: "the fitted objective is not below the frozen-time limit".to_string(),
         };
         for failure in [
             FitFailure::from(not_identified.clone()),
@@ -1334,7 +1288,6 @@ impl From<crate::survival::lognormal_kernel::LognormalKernelError> for WorkflowE
 impl From<gam_terms::inference::formula_dsl::FormulaDslError> for WorkflowError {
     fn from(err: gam_terms::inference::formula_dsl::FormulaDslError) -> Self {
         Self::FormulaDsl {
-            context: "workflow formula materialization",
             source: err,
         }
     }

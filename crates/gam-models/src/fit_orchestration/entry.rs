@@ -13,13 +13,12 @@ use gam_terms::smooth::AdaptiveResolution;
 /// shape-constrained terms, the Firth toggle read
 /// off the `FitConfig`). Every *policy* field of `FitOptions` — the ones that
 /// decide HOW the outer REML optimization behaves (`compute_inference`,
-/// `skip_rho_posterior_inference`, `tol`, and the `max_iter` default) — is
+/// `tol`, and the `max_iter` default) — is
 /// filled in by [`canonical_standard_fit_options`] and is
 /// NOT settable here, so the CLI binary and the Python/PyO3 path cannot resolve
 /// a different optimization policy for the same model (#1196). Before this seam
-/// existed the CLI hand-built `FitOptions` with `tol: 1e-6` /
-/// `skip_rho_posterior_inference: false` while the formula path used
-/// `tol: 1e-10` / `skip_rho_posterior_inference: true`, so the identical model
+/// existed the CLI hand-built `FitOptions` with `tol: 1e-6` while the formula
+/// path used `tol: 1e-10`, so the identical model
 /// fit *differently* depending on which entry point you called it from — the
 /// exact class of divergence #1191 surfaced.
 #[derive(Default)]
@@ -38,7 +37,7 @@ pub struct StandardFitOptionsInputs {
 /// Both standard-fit entry points — `materialize_standard` (the formula /
 /// Python / PyO3 path) and the `gam` CLI's `run_fit` — construct their
 /// `StandardFitRequest` options through this function, so the outer REML
-/// optimization policy (`compute_inference`, `skip_rho_posterior_inference`,
+/// optimization policy (`compute_inference`,
 /// `tol` and `max_iter` default) is identical by
 /// construction. New policy fields must be set HERE, never re-derived at a call
 /// site, which is what makes Python/CLI behavioral divergence structurally
@@ -60,15 +59,6 @@ pub fn canonical_standard_fit_options(
         // Posterior covariance is always computed so `predict --uncertainty`
         // works for every family (the `COV_MAX_P` diagonal fallback caps cost).
         compute_inference: true,
-        // Formula/CLI fits are the interactive/default path: keep coefficient
-        // covariance and the analytic first-order smoothing correction, which
-        // the returned fit needs. The rho-posterior adequacy diagnostic (Tier-0
-        // PSIS over dozens of refits, and its Tier-1/Tier-2 escalations) has no
-        // reader on this path, so the fit publishes
-        // `NotComputed(InferenceNotRequested)` and spends no criterion
-        // evaluation on it (#3010); lower-level callers that read it request it
-        // (`skip_rho_posterior_inference: false`).
-        skip_rho_posterior_inference: true,
         // The count for the loops that still take one: the negative-binomial
         // alternation, the expectile LAWS iterations, the bounded-effect
         // custom-family search and the latent-coordinate joint search. Each
@@ -88,32 +78,13 @@ pub fn canonical_standard_fit_options(
         // Explicit opt-in only. Clones share the same lazy/opened store handle;
         // no formula fit consults ambient process state.
         persistent_warm_start_store: config.persistent_warm_start_store.clone(),
+        start_log_strengths: None,
     }
 }
 
 /// A fit failure raised in this module under the category it belongs to.
 fn raised_fit_failure(category: FailureCategory, reason: impl Into<String>) -> WorkflowError {
     WorkflowError::Fit(FitFailure::raised(category, reason))
-}
-
-/// An exact smoothing-spline scan refusal, under its category.
-fn spline_scan_failure(error: gam_solve::spline_scan::SplineScoreProofError) -> WorkflowError {
-    use gam_solve::spline_scan::SplineScoreProofError as E;
-    let category = match &error {
-        E::InnovationContainsZero { .. }
-        | E::NonPositiveInnovation { .. }
-        | E::NonPositiveProfileResidual { .. }
-        | E::InvalidArithmetic { .. }
-        | E::AccumulatorDiverged { .. } => FailureCategory::Numerical,
-        E::InvalidInput(_) => FailureCategory::Input,
-        E::MissingEndpointCertificate { .. }
-        | E::GlobalValueOrderingUnresolved { .. }
-        | E::OptimumKktUncertified { .. }
-        | E::Search(_) => FailureCategory::Convergence,
-        // Prose from several kinds of computation.
-        E::Computation(_) => FailureCategory::Unclassified,
-    };
-    raised_fit_failure(category, error.to_string())
 }
 
 /// A residual-cascade proof or convergence refusal, under its category.
@@ -161,6 +132,8 @@ pub fn fit_model(request: FitRequest<'_>) -> Result<FitResult, WorkflowError> {
 }
 
 fn fit_model_on_pool(request: FitRequest<'_>) -> Result<FitResult, WorkflowError> {
+    // A request built by hand has not been through `materialize`.
+    refuse_unread_term_constraints(&request)?;
     // Every arm hands back the helper's `FitFailure` whole. This boundary used
     // to wrap each helper's text as `IntegrationFailed`, so every solver
     // failure reached Python as `IntegrationError` whatever had failed (#2937).
@@ -348,6 +321,97 @@ impl ExpectileSignCycle {
     }
 }
 
+/// Moves the free rows of the generalized fixed point: by the joint Newton step
+/// while that works, otherwise each row by a step size of its own.
+struct AsymmetrySteps {
+    lo: f64,
+    hi: f64,
+    /// KKT residual at which the last joint Newton step was taken.
+    newton_kkt: f64,
+    rows: BTreeMap<usize, AsymmetryStep>,
+}
+
+/// How far one row may move, which way it moved last, how often it has started
+/// to move by itself, and whether it has been free since.
+#[derive(Default)]
+struct AsymmetryStep {
+    size: f64,
+    up: bool,
+    visits: i32,
+    free: bool,
+}
+
+impl AsymmetrySteps {
+    fn new(lo: f64, hi: f64) -> Self {
+        Self {
+            lo,
+            hi,
+            newton_kkt: f64::INFINITY,
+            rows: BTreeMap::new(),
+        }
+    }
+
+    /// Move the rows `free` (ascending) of `at`, where the KKT residual is `kkt`.
+    /// The sign of row `i`'s residual asks for the endpoint `target[i]`, and
+    /// `newton` holds the joint Newton step of the free rows.
+    ///
+    /// The Newton step is taken if it leaves every row in `[lo, hi]` and the KKT
+    /// residual has halved since the last one was taken. Only this step can move a
+    /// row away from the endpoint its residual asks for, which rows that move each
+    /// other's root need.
+    ///
+    /// Otherwise each row moves toward its endpoint, by its part of the Newton step
+    /// where that points the same way and is shorter than the row's step size. The
+    /// size starts at the way to the endpoint, halves when the residual turns and
+    /// grows by a fifth when it does not. A row that is free again after it agreed
+    /// with an endpoint starts with half the share of the way it started with the
+    /// last time; without that, two rows can chase each other around the corners of
+    /// the box for ever.
+    fn advance(
+        &mut self,
+        at: &mut Array1<f64>,
+        target: &Array1<f64>,
+        free: &[usize],
+        newton: &Array1<f64>,
+        kkt: f64,
+    ) {
+        for (row, step) in &mut self.rows {
+            step.free &= free.binary_search(row).is_ok();
+        }
+        let inside =
+            |(&i, &newton): (&usize, &f64)| (self.lo..=self.hi).contains(&(at[i] + newton));
+        if kkt <= 0.5 * self.newton_kkt && free.iter().zip(newton).all(inside) {
+            self.newton_kkt = kkt;
+            for (&i, &newton) in free.iter().zip(newton) {
+                at[i] += newton;
+            }
+            return;
+        }
+        for (&i, &newton) in free.iter().zip(newton) {
+            let way = target[i] - at[i];
+            let up = way > 0.0;
+            let step = self.rows.entry(i).or_default();
+            if step.free {
+                step.size *= if up == step.up { 1.2 } else { 0.5 };
+                step.size = step.size.min(way.abs());
+            } else {
+                step.size = way.abs() * 0.5_f64.powi(step.visits);
+                step.visits += 1;
+                step.free = true;
+            }
+            step.up = up;
+            let toward = newton * way.signum();
+            at[i] = if 0.0 < toward && toward < step.size {
+                at[i] + newton
+            } else if step.size == way.abs() {
+                target[i]
+            } else {
+                at[i] + step.size * way.signum()
+            };
+        }
+    }
+}
+
 /// Dimensionless KKT residual for the asymmetric objective at a frozen-weight
 /// WLS solution.
 ///
@@ -446,6 +510,8 @@ fn expectile_kkt_residual(
 ///
 ///   `∂r_j/∂a_l = base_l·(−x_jᵀH⁻¹x_l r_l + Σ_k (x_jᵀH⁻¹u_k)(dρ̂_k/dw_l))`.
 ///
+/// Returned with it is `∂ρ̂/∂a_F`, one column per row of `F`.
+///
 /// `H⁻¹` is `Vb/φ̂`, which already carries any identifiability or active
 /// constraint projection `Z(ZᵀHZ)⁻¹Zᵀ`. A railed or unidentified ρ direction
 /// has zero `V_ρ` rows, i.e. it does not move with the weights.
@@ -455,7 +521,7 @@ fn expectile_free_row_jacobian(
     residual: ArrayView1<'_, f64>,
     base_weights: ArrayView1<'_, f64>,
     rows: &[usize],
-) -> Result<Array2<f64>, String> {
+) -> Result<(Array2<f64>, Array2<f64>), String> {
     let n = design.design.nrows();
     let p = fit.beta.len();
     let k_count = fit.lambdas.len();
@@ -526,6 +592,7 @@ fn expectile_free_row_jacobian(
 
     let m = rows.len();
     let mut jacobian = Array2::<f64>::zeros((m, m));
+    let mut rho_jacobian = Array2::<f64>::zeros((k_count, m));
     for (l_slot, &l) in rows.iter().enumerate() {
         let z_l = &rows_z[l_slot];
         let r_l = residual[l];
@@ -538,6 +605,7 @@ fn expectile_free_row_jacobian(
             log_det_term + quadratic_term
         });
         let rho_response = -v_rho.dot(&mixed);
+        rho_jacobian.column_mut(l_slot).assign(&(&rho_response * base_weights[l]));
         for (j_slot, x_j) in rows_x.iter().enumerate() {
             let through_rho = (0..k_count)
                 .map(|k| x_j.dot(&penalty_scores[k].1) * rho_response[k])
@@ -545,10 +613,10 @@ fn expectile_free_row_jacobian(
             jacobian[[j_slot, l_slot]] = base_weights[l] * (-x_j.dot(z_l) * r_l + through_rho);
         }
     }
-    if jacobian.iter().any(|value| !value.is_finite()) {
+    if jacobian.iter().chain(&rho_jacobian).any(|value| !value.is_finite()) {
         return Err("the residual-weight Jacobian is not finite".to_string());
     }
-    Ok(jacobian)
+    Ok((jacobian, rho_jacobian))
 }
 
 /// Solve the square system `a·x = b` through the workspace's partial-pivoting
@@ -581,9 +649,11 @@ fn solve_square_partial_pivot(a: Array2<f64>, b: Array1<f64>) -> Result<Array1<f
 
 #[cfg(test)]
 mod expectile_convergence_tests {
-    use super::{ExpectileSignCycle, expectile_kkt_residual, weighted_empirical_expectile};
+    use super::{
+        AsymmetrySteps, ExpectileSignCycle, expectile_kkt_residual, weighted_empirical_expectile,
+    };
     use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
-    use ndarray::array;
+    use ndarray::{Array1, array};
 
     #[test]
     fn brent_detector_finds_fixed_sign_state() {
@@ -610,6 +680,111 @@ mod expectile_convergence_tests {
         }
         assert_eq!(detected, Some(3));
         assert_eq!(detector.anchor.as_ref().map(Vec::len), Some(3));
+    }
+
+    /// Move the rows from `start` until each residual vanishes or agrees with the
+    /// endpoint its row is at. The box is `[0.05, 0.95]`, a positive residual asks
+    /// for the upper end, and `newton` gets the free rows.
+    fn asymmetries_from<const ROWS: usize>(
+        start: [f64; ROWS],
+        residual: impl Fn(&Array1<f64>) -> [f64; ROWS],
+        newton: impl Fn(&Array1<f64>, &[usize]) -> Array1<f64>,
+    ) -> (Array1<f64>, usize) {
+        let mut at = Array1::from_iter(start);
+        let mut steps = AsymmetrySteps::new(0.05, 0.95);
+        for iteration in 0..200 {
+            let r = residual(&at);
+            let target = Array1::from_iter(r.map(|r| if r > 0.0 { 0.95 } else { 0.05 }));
+            let free: Vec<usize> = (0..ROWS).filter(|&i| at[i] != target[i]).collect();
+            if free.iter().all(|&i| r[i].abs() <= 1.0e-9) {
+                return (at, iteration);
+            }
+            let defect = |worst: f64, &i: &usize| worst.max((r[i] * (at[i] - target[i])).abs());
+            let kkt = free.iter().fold(0.0, defect);
+            let step = newton(&at, &free);
+            steps.advance(&mut at, &target, &free, &step, kkt);
+        }
+        panic!("no solution after 200 iterations; the last asymmetries were {at}");
+    }
+
+    /// Two rows with the residuals `-slope·(at - roots)`, moved with the exact
+    /// Newton step of the free ones.
+    fn linear_pair(start: [f64; 2], slope: [[f64; 2]; 2], roots: [f64; 2]) -> (f64, usize) {
+        let residual = |at: &Array1<f64>| {
+            slope.map(|[a, b]| -(a * (at[0] - roots[0]) + b * (at[1] - roots[1])))
+        };
+        let newton = |at: &Array1<f64>, free: &[usize]| {
+            let r = residual(at);
+            let [[a, b], [c, d]] = slope;
+            match free {
+                &[i] => array![r[i] / slope[i][i]],
+                _ => array![d * r[0] - b * r[1], a * r[1] - c * r[0]] / (a * d - b * c),
+            }
+        };
+        let (at, iterations) = asymmetries_from(start, residual, newton);
+        let error = (at[0] - roots[0]).abs().max((at[1] - roots[1]).abs());
+        (error, iterations)
+    }
+
+    #[test]
+    fn a_row_whose_residual_never_turns_goes_to_its_own_endpoint() {
+        // The row's weight shrinks a negative residual, so Newton points up and
+        // the solution is the lower end.
+        let residual = |a: &Array1<f64>| [-1.0 / (1.0 + a[0])];
+        let newton = |a: &Array1<f64>, _: &[usize]| a + 1.0;
+        for start in [0.95, 0.5] {
+            assert_eq!(asymmetries_from([start], residual, newton), (array![0.05], 1));
+        }
+    }
+
+    #[test]
+    fn a_row_whose_newton_steps_leave_the_box_both_ways_still_finds_its_root() {
+        // Flat at both ends and steep at the root: from either end the tangent
+        // reaches past the other one.
+        let residual = |a: &Array1<f64>| [-(20.0 * (a[0] - 0.3)).tanh()];
+        let newton = |a: &Array1<f64>, _: &[usize]| {
+            a.mapv(|a| {
+                let u = 20.0 * (a - 0.3);
+                -u.sinh() * u.cosh() / 20.0
+            })
+        };
+        for start in [0.05, 0.95, 0.6] {
+            let (at, iterations) = asymmetries_from([start], residual, newton);
+            assert!((at[0] - 0.3).abs() < 1.0e-9, "{at} after {iterations} iterations");
+        }
+    }
+
+    #[test]
+    fn rows_that_move_each_others_root_find_both_without_newton() {
+        // The step points out of the box all the time. An interval kept around one
+        // row's root loses it when the other row moves.
+        for (coupling, roots) in [(0.5, [0.3, 0.6]), (0.5, [0.7, 0.4]), (-0.5, [0.7, 0.4])] {
+            let residual = |a: &Array1<f64>| {
+                let off = [a[0] - roots[0], a[1] - roots[1]];
+                [-(off[0] + coupling * off[1]), -(off[1] + coupling * off[0])]
+            };
+            let outward = |_: &Array1<f64>, free: &[usize]| Array1::from_elem(free.len(), 2.0);
+            let (at, iterations) = asymmetries_from([0.95, 0.05], residual, outward);
+            let error = (at[0] - roots[0]).abs().max((at[1] - roots[1]).abs());
+            assert!(error < 1.0e-8, "{at} after {iterations} iterations");
+        }
+    }
+
+    #[test]
+    fn rows_that_nearly_share_a_root_take_the_joint_newton_step() {
+        // The solution is not between a row and the endpoint its residual asks
+        // for. Row by row the two are not there after 200 iterations.
+        let (error, iterations) = linear_pair([0.95, 0.05], [[1.0, 0.9], [0.9, 1.0]], [0.6, 0.5]);
+        assert!(error < 1.0e-8 && iterations <= 3, "{error:e} after {iterations} iterations");
+    }
+
+    #[test]
+    fn rows_that_chase_each_other_around_the_corners_of_the_box_stop() {
+        // One row's residual follows the other's asymmetry, the other's opposes
+        // it: each corner sends one row to the next corner, and a row agrees with
+        // its endpoint in between.
+        let (error, iterations) = linear_pair([0.95, 0.95], [[1.0, 2.0], [-2.0, 1.0]], [0.5, 0.5]);
+        assert!(error < 1.0e-8, "{error:e} after {iterations} iterations");
     }
 
     #[test]
@@ -2648,9 +2823,8 @@ fn refinement_declined_note(refinements: &[&AdaptiveRefinement], reason: &str) -
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "Adaptive resolution: kept the certified basis and closed the refinement {proposals} \
-         because that refit did not converge, so it is no evidence that the larger basis is \
-         better. The refit reported: {reason}"
+        "A larger basis was tried ({proposals}), but that fit did not converge, so the smaller one is \
+         kept. The basis check shows whether it is large enough. The larger fit reported: {reason}"
     )
 }
 
@@ -3043,7 +3217,7 @@ fn fit_from_formula_once_with_notes(
 fn fit_materialized_once_with_notes(
     mat: MaterializedModel<'_>,
 ) -> Result<FormulaFitResult, WorkflowError> {
-    let inference_notes = mat.inference_notes;
+    let mut inference_notes = mat.inference_notes;
     let unidentified_scalar_terms = mat.unidentified_scalar_terms;
     // The materialized numeric covariate frame, kept across the `fit_model`
     // move. `SmoothBasisSpec::structural_feature_cols` indexes THIS matrix, so
@@ -3070,15 +3244,6 @@ fn fit_materialized_once_with_notes(
         }),
         _ => None,
     };
-    // Exact O(n) spline-scan fast path (#1030): when the materialized request
-    // is the single 1-D Gaussian-identity penalized-smooth shape the
-    // state-space scan solves exactly, route through it and return the
-    // scan-bearing model directly — the same penalized posterior at O(n) per
-    // λ-trial instead of the dense design/Gram route. Detection is structural
-    // and conservative (see `spline_scan_fast_path`); every other shape falls
-    // through to the dense `fit_model` path unchanged. Mirrors the CLI
-    // (main.rs run_fit) and FFI consumers, which build the persistence payload
-    // from this same `SplineScanFit`.
     let mut realized_design = None;
     if let FitRequest::Standard(request) = &mat.request {
         // Route selection comes before the exact Gaussian boundary. The
@@ -3102,23 +3267,9 @@ fn fit_materialized_once_with_notes(
                 GaussianStandardRoute::Iterative(design) => realized_design = design,
             }
         }
-        if let Some(inputs) = spline_scan_fast_path(request) {
-            let scan = gam_solve::spline_scan::fit_spline_scan(
-                &inputs.x,
-                &inputs.y,
-                &inputs.w,
-                inputs.order,
-            )
-            .map_err(spline_scan_failure)?;
-            return Ok(FormulaFitResult {
-                result: FitResult::SplineScan(scan),
-                inference_notes,
-                unidentified_scalar_terms,
-            });
-        }
         // O(n log n) multiresolution residual-cascade fast path (#1032): a
         // scattered low-d Gaussian-identity Duchon/Matérn smooth past the
-        // dense-kernel cliff. UNLIKE the scan, the cascade is a DIFFERENT
+        // dense-kernel cliff. The cascade is a DIFFERENT
         // posterior from the dense radial term, so it only ever fires as an
         // explicit alternative estimator on the exact structural signature
         // (`residual_cascade_fast_path`). Once that explicit structural route
@@ -3155,6 +3306,12 @@ fn fit_materialized_once_with_notes(
         }
         request => fit_model(request)?,
     };
+    inference_notes.advisories.extend(result.advisories());
+    if let (FitResult::Standard(fit), Some(inputs)) = (&result, &standard_covariate_frame) {
+        inference_notes
+            .advisories
+            .extend(falling_link::falling_link_notes(fit, inputs.prior_weights.view()));
+    }
     Ok(attach_basis_adequacy(
         result,
         standard_covariate_frame,
@@ -3620,7 +3777,7 @@ fn fit_expectile_laws(
         offset,
         spec,
         family: materialized_family,
-        options,
+        mut options,
         kappa_options,
         wiggle,
         coefficient_groups,
@@ -3665,7 +3822,7 @@ fn fit_expectile_laws(
     // generalized fixed point instead of by the (cycling) sign map. Holds the
     // iteration and cycle length that triggered it, for diagnostics.
     let mut generalized_since: Option<(usize, usize)> = None;
-    let (asym_lo, asym_hi) = (tau.min(1.0 - tau), tau.max(1.0 - tau));
+    let mut steps = AsymmetrySteps::new(tau.min(1.0 - tau), tau.max(1.0 - tau));
     // Evidence for the typed exhaustion error: (dimensionless KKT residual,
     // configured KKT bound) of the final uncertified iterate.
     let mut last_kkt = (f64::NAN, f64::NAN);
@@ -3804,13 +3961,21 @@ fn fit_expectile_laws(
         // the complementarity problem
         //   a_i = τ-side endpoint if r_i > 0, other endpoint if r_i < 0,
         //   a_i ∈ [lo, hi] if r_i = 0,
-        // which exists by the intermediate value theorem. It is solved by a
-        // projected Newton step on the free rows (interior asymmetry, or an
-        // endpoint that disagrees with the residual sign), driving `r_F → 0`
-        // with the analytic Jacobian of `expectile_free_row_jacobian`. Rows at
-        // a sign-consistent endpoint are complementary already and stay
-        // fixed. Acceptance is still the KKT certificate above, whose defect on
+        // which exists by the intermediate value theorem. It is solved by
+        // Newton steps on the free rows (interior asymmetry, or an endpoint
+        // that disagrees with the residual sign), driving `r_F → 0` with the
+        // analytic Jacobian of `expectile_free_row_jacobian` and safeguarded by
+        // [`AsymmetrySteps`]. Rows at a sign-consistent endpoint are
+        // complementary already and stay fixed. Acceptance is still the KKT certificate above, whose defect on
         // a fractional row is `(a_i − target_i)·base_i·r_i → 0` as `r_i → 0`.
+        //
+        // A search returns λ̂ only to its own tolerance, which is coarser than
+        // that certificate. So the next one starts where the step sends λ̂,
+        // `ρ̂ + (∂ρ̂/∂a_F)·Δa_F`. As soon as that point is within the search's
+        // tolerance it is returned as it stands, `r_F` misses zero only by the
+        // second order of the step, and the certificate is reached. Before the
+        // cycle every search starts cold: its result is then a function of the
+        // signs alone, which is what makes a repeated sign pattern a cycle.
         let generalized_failure = |reason: String| {
             raised_fit_failure(
                 FailureCategory::Convergence,
@@ -3830,13 +3995,9 @@ fn fit_expectile_laws(
             ));
         };
         let free: Vec<usize> = (0..n)
-            .filter(|&i| {
-                base_weights[i] > 0.0
-                    && ((current[i] > asym_lo && current[i] < asym_hi)
-                        || current[i] != target_asymmetry[i])
-            })
+            .filter(|&i| base_weights[i] > 0.0 && current[i] != target_asymmetry[i])
             .collect();
-        let jacobian = expectile_free_row_jacobian(
+        let (jacobian, rho_jacobian) = expectile_free_row_jacobian(
             &result.fit,
             &result.design,
             residual.view(),
@@ -3847,64 +4008,22 @@ fn fit_expectile_laws(
         let newton_rhs = Array1::from_iter(free.iter().map(|&i| -residual[i]));
         let step = solve_square_partial_pivot(jacobian, newton_rhs)
             .map_err(|reason| generalized_failure(format!("Newton system: {reason}")))?;
+        let before = Array1::from_iter(free.iter().map(|&i| current[i]));
+        steps.advance(current, &target_asymmetry, &free, &step, kkt);
         log::debug!(
             "[expectile] generalized fixed point iteration {iteration}: {} free rows, \
-             max |r_F| = {:.3e}, KKT = {kkt:.3e}, rho = {:?}",
+             max |r_F| = {:.3e}, KKT = {kkt:.3e}, rho = {:?}, most starts of a row {}, \
+             rows {free:?}",
             free.len(),
             free.iter().fold(0.0_f64, |worst, &i| worst.max(residual[i].abs())),
             result.fit.log_lambdas.to_vec(),
+            steps.rows.values().map(|step| step.visits).max().unwrap_or(0),
         );
-        let mut moved = false;
-        for (slot, &i) in free.iter().enumerate() {
-            let projected = (current[i] + step[slot]).clamp(asym_lo, asym_hi);
-            moved |= projected != current[i];
-            current[i] = projected;
-        }
-        if !moved {
-            // The linearization is unusable here, and the complementarity
-            // problem still has a solution, so the step comes from the argument
-            // that proves it does.
-            //
-            // A free row sits at a box endpoint whose sign DISAGREES with its
-            // residual — that is what put it in the free set — and the Newton
-            // step `−rᵢ / (∂rᵢ/∂aᵢ)` points OUT of the box, so its projection is
-            // the point it started from. That says the tangent at the endpoint
-            // does not reach the root, not that no root exists: `rᵢ(aᵢ)` is
-            // continuous on `[lo, hi]` and takes opposite signs at `current[i]`
-            // and at `target_asymmetry[i]` (the endpoint the residual's sign now
-            // names), so by the intermediate value theorem the root the
-            // set-valued fixed point is defined by lies BETWEEN them.
-            //
-            // Bisecting that bracket needs no state of its own. Moving `aᵢ` to
-            // its midpoint and re-fitting recomputes `target_asymmetry[i]` from
-            // the new sign, and the next bracket `[current[i],
-            // target_asymmetry[i]]` is exactly the half the root is in: if the
-            // sign at the midpoint still names the far endpoint the root is
-            // beyond the midpoint, and if it flipped the root is behind it. The
-            // bracket therefore halves every iteration and `aᵢ` converges to the
-            // root, with acceptance unchanged — the KKT certificate at the top of
-            // the loop, whose defect on a fractional row is
-            // `(aᵢ − targetᵢ)·baseᵢ·rᵢ → 0` as `rᵢ → 0`.
-            //
-            // A free row whose endpoint AGREES with its residual sign is
-            // complementary already and is not bisected; its bracket is empty. If
-            // no free row disagrees, every one of them is interior with a matching
-            // target, which is the state the KKT gate above accepts, so a null
-            // step there is a genuine stall and still refuses.
-            let mut bisected = false;
-            for &i in &free {
-                if current[i] != target_asymmetry[i] {
-                    current[i] = 0.5 * (current[i] + target_asymmetry[i]);
-                    bisected = true;
-                }
-            }
-            if !bisected {
-                return Err(generalized_failure(format!(
-                    "the projected Newton step on {} free rows is null at the box boundary \
-                     and none of them brackets a sign change, so there is no \
-                     interval the complementarity root can lie in",
-                    free.len()
-                )));
+        options.start_log_strengths = result.log_strengths();
+        if let Some(start) = options.start_log_strengths.as_mut() {
+            let change = Array1::from_iter(free.iter().map(|&i| current[i])) - &before;
+            for (strength, response) in start.iter_mut().zip(rho_jacobian.dot(&change)) {
+                *strength += response;
             }
         }
         weights = Arc::new(Array1::from_shape_fn(n, |i| base_weights[i] * current[i]));
@@ -4059,178 +4178,6 @@ fn publish_expectile_sandwich_covariance(
     gam_linalg::matrix::symmetrize_in_place(&mut correction);
     fit.add_coefficient_covariance_correction(&correction)
         .map_err(|error| invariant(error.to_string()))
-}
-/// Detection seam for the exact O(n) cubic-smoothing-spline fast path.
-///
-/// This is the EARLIEST point in the standard workflow where a materialized
-/// fit request carries everything needed to prove the model is exactly the
-/// problem the scan solves: a Gaussian likelihood with identity link over
-/// `intercept + one 1-D cubic-class penalized smooth` — i.e. the penalized
-/// least-squares problem `min Σ w_i (y_i − f(x_i))² + λ∫f″²` with an
-/// unpenalized `{1, x}` null space. The Kalman/RTS scan computes that
-/// posterior (mean, pointwise variance, exact diffuse REML for λ) in O(n) per
-/// λ-trial instead of the dense design/Gram O(n·k²) + O(k³) route.
-///
-/// Returns `Some` only when ALL of the following hold; everything else falls
-/// through to the dense path:
-/// - family is Gaussian + identity link;
-/// - no link wiggle, no latent coordinates, no coefficient groups, no penalty
-///   hyperpriors, no linear/box constraints, no Firth, no externally
-///   injected null-space dims;
-/// - the term collection is exactly one smooth term — no linear terms, no
-///   random effects, no by-variables / factor interactions;
-/// - that smooth is a plain 1-D B-spline whose penalty order is compatible
-///   with the exact scan and whose null space is unshrunk
-///   (`double_penalty=false`). `double_penalty` (mgcv `select = TRUE`) on a free
-///   B-spline emits a second REML coordinate — the Marra & Wood (2011) null-space
-///   shrinkage block — that the scan cannot represent (its polynomial null space
-///   is an improper diffuse prior it can never shrink); routing such a fit
-///   through the scan would silently drop that penalty and select λ from the
-///   bending penalty alone, which is exactly the EDF inflation #1266 reports.
-///   Those fits fall through to the dense two-rho path, which owns both penalties
-///   jointly. Natural cubic regression (`bs="cr"`) terms also fall
-///   through: their knot-value parameterization is a finite-rank regression
-///   spline, not the scan's full smoothing-spline state-space posterior;
-/// - the offset is identically zero and every weight is finite and positive;
-/// - at least `order + 1` distinct finite abscissae (the scan's `order`
-///   diffuse innovations plus one proper innovation to profile σ²).
-///
-/// λ-mapping note: the scan's penalty is exactly `λ∫f″²` (state-space
-/// `q = 1/λ` at unit σ²). The dense 1-D B-spline path penalizes the same
-/// cubic class through a reduced-rank discrete-difference Gram whose
-/// normalization differs by a basis-dependent constant, so a λ selected by
-/// one parameterization does not transfer numerically to the other. The scan
-/// therefore always re-selects λ by its own exact diffuse REML criterion
-/// (the optimizer of the same restricted likelihood, expressed in the scan's
-/// parameterization); user-pinned smoothing parameters are not representable
-/// at this seam (the formula DSL exposes none for this term class), so no
-/// pinned-λ mapping arises.
-///
-/// Only two identifiability policies are eligible: `none` and sum-to-zero
-/// centring. Each removes at most the constant, and the intercept puts it
-/// back, so the model spans the same `{1, x, …} ⊕ wiggle` the scan solves.
-/// Linear-trend removal (`identifiability="linear"`) takes the `x` direction
-/// out of the model. Design-column orthogonality and a frozen transform can
-/// impose any constraint. The scan honours none of these, so they fall through
-/// to the dense path (#3870).
-pub fn spline_scan_fast_path(request: &StandardFitRequest<'_>) -> Option<SplineScanInputs> {
-    if !request.family.is_gaussian_identity() {
-        return None;
-    }
-    if request.wiggle.is_some()
-        || request.latent_coord.is_some()
-        || !request.coefficient_groups.is_empty()
-        || !request.penalty_block_gamma_priors.is_empty()
-    {
-        return None;
-    }
-    let options = &request.options;
-    if options.latent_cloglog.is_some()
-        || options.mixture_link.is_some()
-        || options.sas_link.is_some()
-        || options.linear_constraints.is_some()
-        || options.firth_bias_reduction
-        || !options.nullspace_dims.is_empty()
-    {
-        return None;
-    }
-    let spec = &request.spec;
-    if !spec.linear_terms.is_empty()
-        || !spec.random_effect_terms.is_empty()
-        || spec.smooth_terms.len() != 1
-    {
-        return None;
-    }
-    let term = &spec.smooth_terms[0];
-    if !term.shape.is_none() || term.joint_null_rotation.is_some() {
-        return None;
-    }
-    let gam_terms::smooth::SmoothBasisSpec::BSpline1D {
-        feature_col,
-        spec: bspec,
-    } = &term.basis
-    else {
-        return None;
-    };
-    // Smoothing-spline order m = penalty_order ∈ {1, 2, 3}. The exact scan
-    // integrates the order-m integrated-Wiener prior whose natural spline has
-    // degree 2m−1 (m=1 → linear, m=2 → cubic, m=3 → quintic), so require that
-    // degree to match user intent. The de Jong exact diffuse leading-block
-    // smoother (#1044) handles the m−1 partially-diffuse leading nodes for all
-    // m ≤ MAX_ORDER; m > MAX_ORDER falls through to the dense path.
-    let order = bspec.penalty_order;
-    // Double-penalty (mgcv `select = TRUE`) is NOT representable by the scan and
-    // must fall through to the dense two-rho path (#1266). On a free B-spline the
-    // double penalty emits a *second* REML coordinate — the Marra & Wood (2011)
-    // null-space shrinkage block, in its function-space form `G Z (ZᵀGZ)⁻¹ ZᵀG`
-    // with `G` the basis Gram (see `bspline_penalty_candidates`) —
-    // whose entire purpose is to let REML shrink the unpenalized `{1, x, …}`
-    // polynomial null space toward `EDF → 0` for an unsupported term. The scan,
-    // by construction, carries that null space as an *improper diffuse* prior it
-    // can never shrink (its EDF floor is the null-space dimension `order`), so
-    // routing a `double_penalty` fit through it silently DROPS the second penalty
-    // and selects λ from the single bending penalty alone. The scan's own exact
-    // diffuse REML then genuinely prefers a mildly wiggly fit at finite λ for
-    // some noise realizations (an interior REML optimum, EDF ≈ 3–4), which is the
-    // EDF inflation #1266 reports. The dense path owns both penalties jointly and
-    // its outer REML, seeded into the over-smoothing basin, drives the null space
-    // out (EDF → null-space dim) when the data are truly polynomial. Excluding
-    // `double_penalty` here keeps such a fit on the dense path; single-penalty
-    // and boundary-conditioned single-penalty B-splines keep the exact O(n) scan.
-    if !(1..=3).contains(&order)
-        || bspec.degree != 2 * order - 1
-        || bspec.double_penalty
-        || !matches!(
-            bspec.identifiability,
-            gam_terms::basis::BSplineIdentifiability::None
-                | gam_terms::basis::BSplineIdentifiability::WeightedSumToZero { .. }
-        )
-        || !bspec.boundary_conditions.is_free()
-        || !matches!(bspec.boundary, gam_terms::basis::OneDimensionalBoundary::Open)
-        || matches!(
-            bspec.knotspec,
-            gam_terms::basis::BSplineKnotSpec::PeriodicUniform { .. }
-        )
-        // `bs="cr"` materialises a `NaturalCubicRegression` value-knot
-        // spec: a Lancaster–Salkauskas cubic-regression basis whose columns
-        // index `f(x*_i)` at `k` quantile knots — a genuinely DIFFERENT finite
-        // basis (and hence a different penalized posterior) from the free
-        // integrated-Wiener natural spline the exact scan solves on the raw data
-        // points. The scan builds its own knots from `x` and ignores this spec,
-        // so routing a cr fit through it would silently solve the wrong model and
-        // (per #1844) return a non-`Standard` `SplineScan` result the predict-time
-        // design replay cannot reconstruct. Keep cr/cs on the dense path.
-        || matches!(
-            bspec.knotspec,
-            gam_terms::basis::BSplineKnotSpec::NaturalCubicRegression { .. }
-        )
-    {
-        return None;
-    }
-    if request.offset.iter().any(|&v| v != 0.0) {
-        return None;
-    }
-    if request.weights.iter().any(|&v| !(v.is_finite() && v > 0.0)) {
-        return None;
-    }
-    if *feature_col >= request.data.ncols() || request.y.len() != request.data.nrows() {
-        return None;
-    }
-    let x: Vec<f64> = request.data.column(*feature_col).iter().copied().collect();
-    let y: Vec<f64> = request.y.iter().copied().collect();
-    let w: Vec<f64> = request.weights.iter().copied().collect();
-    if x.iter().any(|v| !v.is_finite()) || y.iter().any(|v| !v.is_finite()) {
-        return None;
-    }
-    // The diffuse polynomial null space consumes `order` innovations; the scan
-    // needs at least one proper innovation beyond them to profile σ².
-    let mut sorted = x.clone();
-    sorted.sort_by(f64::total_cmp);
-    sorted.dedup();
-    if sorted.len() < order + 1 {
-        return None;
-    }
-    Some(SplineScanInputs { x, y, w, order })
 }
 
 /// Derived dense-kernel cliff: the cascade auto-route fires once the dense
@@ -4422,12 +4369,10 @@ pub fn residual_cascade_structural_signature(
 /// Detection seam for the O(n log n) multiresolution residual-cascade fast path
 /// (issue #1032).
 ///
-/// This mirrors [`spline_scan_fast_path`] in shape but carries one CRITICAL
-/// difference dictated by the issue: the cascade is **not** the same posterior
+/// The cascade is **not** the same posterior
 /// as the Duchon/Matérn term it stands in for (a different finite basis — the
-/// multilevel Wendland frame, not the reduced-rank radial kernel). So unlike
-/// the 1-D scan, which silently swaps an identical posterior, this path must
-/// only fire as an explicit alternative estimator on the structural signature
+/// multilevel Wendland frame, not the reduced-rank radial kernel). So this path
+/// must only fire as an explicit alternative estimator on the structural signature
 /// the issue names, never as a transparent replacement. It returns `Some` only
 /// when the request carries the structural signature
 /// ([`residual_cascade_structural_signature`]) AND `n` is past the derived
@@ -4530,6 +4475,11 @@ fn materialize_impl<'a>(
         .resolve()
         .map_err(|reason| WorkflowError::InvalidConfig { reason })?;
     let config = &config;
+    if config.gpu_policy == gam_gpu::GpuPolicy::Required {
+        gam_gpu::device_runtime::GpuRuntime::require().map_err(|error| {
+            WorkflowError::InvalidConfig { reason: error.to_string() }
+        })?;
+    }
     gam_gpu::configure_global_policy(config.gpu_policy);
     let parsed = parse_formula(formula)?;
     check_smooths(&parsed, config)?;
@@ -4552,7 +4502,8 @@ fn materialize_impl<'a>(
         config
     };
 
-    if let Some((left_col, right_col, event_col)) = parse_surv_interval_response(&parsed.response)?
+    let materialized = if let Some((left_col, right_col, event_col)) =
+        parse_surv_interval_response(&parsed.response)?
     {
         if effective_config.transformation_normal {
             return Err(WorkflowError::TransformationNormalConflict {
@@ -4660,7 +4611,56 @@ fn materialize_impl<'a>(
         } else {
             materialize_standard(&parsed, data, &col_map, effective_config)
         }
-    }
+    }?;
+    refuse_unread_term_constraints(&materialized.request)?;
+    Ok(materialized)
+}
+
+/// Refuse a constrained term in a model whose solver does not read term
+/// constraints. Only the standard fit does; every other family would fit the
+/// coefficient as if it were free.
+fn refuse_unread_term_constraints(request: &FitRequest<'_>) -> Result<(), WorkflowError> {
+    let (model, specs) = match request {
+        FitRequest::Standard(request) if request.wiggle.is_none() => return Ok(()),
+        FitRequest::Standard(request) => ("a link-wiggle fit", vec![&request.spec]),
+        FitRequest::GaussianLocationScale(request) => (
+            "a location-scale fit",
+            vec![&request.spec.meanspec, &request.spec.log_sigmaspec],
+        ),
+        FitRequest::BinomialLocationScale(request) => (
+            "a location-scale fit",
+            vec![&request.spec.thresholdspec, &request.spec.log_sigmaspec],
+        ),
+        FitRequest::DispersionLocationScale(request) => (
+            "a location-scale fit",
+            vec![&request.spec.meanspec, &request.spec.log_dispspec],
+        ),
+        FitRequest::BernoulliMarginalSlope(request) => (
+            "a marginal-slope fit",
+            vec![&request.spec.marginalspec, &request.spec.slopespec],
+        ),
+        FitRequest::TransformationNormal(request) => {
+            ("a transformation-normal fit", vec![&request.covariate_spec])
+        }
+        FitRequest::SurvivalTransformation(request) => {
+            ("a survival fit", vec![&request.spec.covariate_spec])
+        }
+        FitRequest::SurvivalLocationScale(request) => (
+            "a survival fit",
+            vec![&request.spec.thresholdspec, &request.spec.log_sigmaspec],
+        ),
+        FitRequest::SurvivalMarginalSlope(request) => {
+            let mut specs = vec![&request.spec.marginalspec, &request.spec.slopespec];
+            specs.extend(request.spec.slopespecs.iter().flatten());
+            ("a survival fit", specs)
+        }
+        FitRequest::LatentSurvival(request) => ("a survival fit", vec![&request.spec.meanspec]),
+        FitRequest::LatentBinary(request) => {
+            ("a latent-binary fit", vec![&request.spec.meanspec])
+        }
+    };
+    TermCollectionSpec::refuse_constrained_terms(model, specs)
+        .map_err(|reason| WorkflowError::InvalidConfig { reason })
 }
 
 #[cfg(test)]
@@ -4905,43 +4905,6 @@ pub fn fit_residual_cascade_from_formula(
     })
     .map(Some)
     .map_err(residual_cascade_failure)
-}
-
-/// Formula-level direct entry for the exact O(n) smoothing-spline scan.
-///
-/// Materializes the formula exactly like [`fit_from_formula`], then runs the
-/// [`spline_scan_fast_path`] detection on the resulting standard request.
-/// This public entry point is for library callers that specifically need the
-/// specialized [`gam_solve::spline_scan::SplineScanFit`] rather than the
-/// [`FitResult::SplineScan`] sum-type returned by the canonical workflow. When
-/// detection fires the fit is routed through
-/// [`gam_solve::spline_scan::fit_spline_scan`] — the exact diffuse
-/// REML Kalman/RTS scan — and the full in-memory posterior
-/// ([`gam_solve::spline_scan::SplineScanFit`]: knots, smoothed
-/// states, pointwise variances, lag-one gains, σ², log λ, exact EDF, and an
-/// exact `predict`) is returned. `Ok(None)` means the model is not the
-/// scan-eligible shape; the direct caller then chooses another estimator.
-/// Persistence-bearing workflows do not call this probe: [`fit_from_formula`]
-/// returns [`FitResult::SplineScan`], and the shared
-/// [`crate::inference::model_payload_builders::assemble_spline_scan_payload`]
-/// authority writes the exact scan state for both CLI and FFI consumers.
-pub fn fit_spline_scan_from_formula(
-    formula: &str,
-    data: &Dataset,
-    config: &FitConfig,
-) -> Result<Option<gam_solve::spline_scan::SplineScanFit>, WorkflowError> {
-    let mat = materialize(formula, data, config)?;
-    let FitRequest::Standard(request) = mat.request else {
-        return Ok(None);
-    };
-    let Some(inputs) = spline_scan_fast_path(&request) else {
-        return Ok(None);
-    };
-    gam_runtime::parallel::install(|| {
-        gam_solve::spline_scan::fit_spline_scan(&inputs.x, &inputs.y, &inputs.w, inputs.order)
-    })
-    .map(Some)
-    .map_err(spline_scan_failure)
 }
 
 #[cfg(test)]
@@ -5421,53 +5384,26 @@ mod residual_cascade_geometry_tests {
 }
 
 #[cfg(test)]
-mod spline_scan_identifiability_routing_tests {
+mod required_device_tests {
     use super::*;
     use csv::StringRecord;
     use gam_data::encode_recordswith_inferred_schema;
 
-    fn trend_data() -> Dataset {
-        let headers: Vec<String> = ["x", "y"].iter().map(|h| h.to_string()).collect();
+    /// `gpu="required"` on a host without a device is refused before anything is
+    /// fitted, on every route.
+    #[test]
+    fn a_required_device_that_is_absent_refuses_the_fit() {
+        use gam_gpu::{GpuPolicy, device_runtime::GpuRuntime};
+        let headers = ["x", "y"].map(String::from).to_vec();
         let rows = (0..60)
-            .map(|i| {
-                let x = i as f64 / 59.0;
-                let y = 2.0 * x + 0.3 * (7.0 * x).sin() + 0.05 * ((i * 37 % 11) as f64 - 5.0);
-                StringRecord::from(vec![x.to_string(), y.to_string()])
-            })
+            .map(|i| StringRecord::from(vec![i.to_string(), (i * 37 % 11).to_string()]))
             .collect();
-        encode_recordswith_inferred_schema(headers, rows).expect("encode")
-    }
-
-    fn routes_to_scan(identifiability: &str) -> bool {
-        let data = trend_data();
-        let config = FitConfig {
-            family: Some("gaussian".to_string()),
-            ..FitConfig::default()
-        };
-        let formula = format!(
-            "y ~ s(x, bs=\"ps\", degree=3, penalty_order=2, double_penalty=False{identifiability})"
-        );
-        match materialize(&formula, &data, &config)
-            .expect("materialize")
-            .request
-        {
-            FitRequest::Standard(request) => spline_scan_fast_path(&request).is_some(),
-            _ => panic!("a Gaussian s(x) formula materializes a standard request"),
+        let data = encode_recordswith_inferred_schema(headers, rows).expect("encode");
+        if GpuRuntime::resolve(GpuPolicy::Auto).expect("device probe").is_none() {
+            let config = FitConfig { gpu_policy: GpuPolicy::Required, ..FitConfig::default() };
+            let refusal = materialize("y ~ s(x)", &data, &config).err().expect("no device");
+            assert!(matches!(refusal, WorkflowError::InvalidConfig { .. }), "{refusal}");
+            assert_eq!(gam_gpu::global_policy(), GpuPolicy::Auto);
         }
-    }
-
-    /// Sum-to-zero centring spans `{1, x} ⊕ wiggle` with the intercept, which
-    /// is exactly the scan's model.
-    #[test]
-    fn centred_smooths_keep_the_scan() {
-        assert!(routes_to_scan(""));
-        assert!(routes_to_scan(", identifiability=\"sum_tozero\""));
-    }
-
-    /// `identifiability="linear"` removes the `x` direction, which the scan's
-    /// unpenalized null space would fit back in (#3870).
-    #[test]
-    fn linear_trend_removal_falls_through_to_the_dense_path() {
-        assert!(!routes_to_scan(", identifiability=\"linear\""));
     }
 }

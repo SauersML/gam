@@ -201,13 +201,9 @@ fn compiled_sigma_primary_terms(
 }
 
 impl SurvivalMarginalSlopeFamily {
-    /// Outer-aware variant of `log_likelihood_only`. When
-    /// `options.outer_score_subsample` is `None` this iterates over all rows
-    /// and matches the legacy full-data implementation. When it is `Some`,
-    /// only the sampled rows contribute, with their Horvitz-Thompson
-    /// inverse-inclusion weights taken from `OuterScoreSubsample::rows`. Lets outer-only
-    /// score/gradient passes scale to large-scale `n` without distorting the
-    /// full-data inner-PIRLS or covariance code paths.
+    /// The log-likelihood at the given coefficients.
+    /// `options.outer_score_subsample` restricts the row sums to the sampled
+    /// rows, each with its Horvitz–Thompson weight.
     pub(crate) fn log_likelihood_only_with_options(
         &self,
         block_states: &[ParameterBlockState],
@@ -414,277 +410,49 @@ impl SurvivalMarginalSlopeFamily {
         })
     }
 
-    pub(crate) fn sigma_exact_joint_psi_terms(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-    ) -> Result<Option<ExactNewtonJointPsiTerms>, String> {
-        self.sigma_exact_joint_psi_terms_with_options(
-            block_states,
-            specs,
-            &BlockwiseFitOptions::default(),
-        )
-    }
-
-    /// Outer-aware variant of `sigma_exact_joint_psi_terms`. When
-    /// `options.outer_score_subsample` is `None`, iterates all rows and is
-    /// bit-for-bit equivalent to the legacy implementation. When `Some`, only
-    /// the sampled rows contribute and every row-summed component (objective
-    /// scalar, per-block score vectors, Hessian operator blocks) is accumulated
-    /// with the row's Horvitz-Thompson inverse-inclusion weight.
-    pub(crate) fn sigma_exact_joint_psi_terms_with_options(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        options: &BlockwiseFitOptions,
-    ) -> Result<Option<ExactNewtonJointPsiTerms>, String> {
-        if specs.len() != block_states.len() {
-            return Err(format!(
-                "survival marginal-slope sigma psi terms: specs/block_states length mismatch {} vs {}",
-                specs.len(),
-                block_states.len()
-            ));
-        }
+    fn refuse_flex_sigma_derivatives(&self) -> Result<(), String> {
         if self.flex_active() {
             return Err(
-                "survival marginal-slope log-sigma hyperderivatives are implemented for the rigid probit marginal-slope kernel; flex score/link/timewiggle kernels still require the analytic cell-tensor sigma path"
+                "survival marginal-slope log-sigma hyperderivatives are implemented for the rigid probit marginal-slope kernel; flex score/link kernels still require the analytic cell-tensor sigma path"
                     .to_string(),
             );
         }
-        let slices = block_slices(self, block_states);
-        let p_t = slices.time.len();
-        let p_m = slices.marginal.len();
-        let p_g = slices.slope.len();
-        let p_h = slices.score_warp.as_ref().map_or(0, |range| range.len());
-        let p_w = slices.link_dev.as_ref().map_or(0, |range| range.len());
-        let p_i = slices.influence.as_ref().map_or(0, |range| range.len());
-        let row_iter = outer_row_indices(options, self.n).to_vec();
-        let row_weights = outer_row_weights_by_index(options, self.n);
-        // Bit-deterministic reduction: see `chunked_row_reduction`.
-        let (objective_psi, score_t, score_m, score_g, score_h, score_w, acc) =
-            chunked_row_reduction(
-                row_iter.as_slice(),
-                || {
-                    (
-                        0.0,
-                        Array1::zeros(p_t),
-                        Array1::zeros(p_m),
-                        Array1::zeros(p_g),
-                        Array1::zeros(p_h),
-                        Array1::zeros(p_w),
-                        BlockHessianAccumulator::new(p_t, p_m, p_g, p_h, p_w, p_i),
-                    )
-                },
-                |row, a| -> Result<(), String> {
-                    let mut terms = self.row_sigma_primary_terms(row, block_states, false)?;
-                    let w = row_weights[row];
-                    if w != 1.0 {
-                        terms.objective *= w;
-                        terms.grad.mapv_inplace(|value| value * w);
-                        terms.hess.mapv_inplace(|value| value * w);
-                    }
-                    a.0 += terms.objective;
-                    let q_geom = self.row_dynamic_q_geometry(row, block_states)?;
-                    let grad = terms.grad.view();
-                    let hess = terms.hess.view();
-                    self.accumulate_score_with_q_geometry(
-                        row, &q_geom, &grad, &mut a.1, &mut a.2, &mut a.3,
-                    )?;
-                    a.6.add_pullback_with_q_geometry(self, row, &q_geom, &grad, &hess)?;
-                    Ok(())
-                },
-                |total, chunk| {
-                    total.0 += chunk.0;
-                    total.1 += &chunk.1;
-                    total.2 += &chunk.2;
-                    total.3 += &chunk.3;
-                    total.4 += &chunk.4;
-                    total.5 += &chunk.5;
-                    total.6.add(&chunk.6);
-                },
-            )?;
-
-        let mut score_psi = Array1::zeros(slices.total);
-        score_psi
-            .slice_mut(s![slices.time.clone()])
-            .assign(&score_t);
-        score_psi
-            .slice_mut(s![slices.marginal.clone()])
-            .assign(&score_m);
-        score_psi
-            .slice_mut(s![slices.slope.clone()])
-            .assign(&score_g);
-        if let Some(range) = slices.score_warp.as_ref() {
-            score_psi.slice_mut(s![range.clone()]).assign(&score_h);
-        }
-        if let Some(range) = slices.link_dev.as_ref() {
-            score_psi.slice_mut(s![range.clone()]).assign(&score_w);
-        }
-
-        Ok(Some(ExactNewtonJointPsiTerms {
-            objective_psi,
-            score_psi,
-            hessian_psi: Array2::zeros((0, 0)),
-            hessian_psi_operator: Some(Arc::new(acc.into_operator(slices))),
-        }))
+        Ok(())
     }
 
-    pub(crate) fn sigma_exact_joint_psisecond_order_terms(
+    /// The first derivative of the joint terms in the log frailty scale, or with `second` the
+    /// second.
+    pub(crate) fn sigma_joint_terms(
         &self,
         block_states: &[ParameterBlockState],
-    ) -> Result<Option<ExactNewtonJointPsiSecondOrderTerms>, String> {
-        self.sigma_exact_joint_psisecond_order_terms_with_options(
-            block_states,
-            &BlockwiseFitOptions::default(),
-        )
-    }
-
-    /// Outer-aware variant of `sigma_exact_joint_psisecond_order_terms`. See
-    /// `sigma_exact_joint_psi_terms_with_options` for the row-iter / weighting
-    /// contract.
-    pub(crate) fn sigma_exact_joint_psisecond_order_terms_with_options(
-        &self,
-        block_states: &[ParameterBlockState],
+        second: bool,
         options: &BlockwiseFitOptions,
-    ) -> Result<Option<ExactNewtonJointPsiSecondOrderTerms>, String> {
-        if self.flex_active() {
-            return Ok(None);
-        }
-        let slices = block_slices(self, block_states);
-        let p_t = slices.time.len();
-        let p_m = slices.marginal.len();
-        let p_g = slices.slope.len();
-        let p_h = slices.score_warp.as_ref().map_or(0, |range| range.len());
-        let p_w = slices.link_dev.as_ref().map_or(0, |range| range.len());
-        let p_i = slices.influence.as_ref().map_or(0, |range| range.len());
-        let row_iter = outer_row_indices(options, self.n).to_vec();
-        let row_weights = outer_row_weights_by_index(options, self.n);
-        // Bit-deterministic reduction: see `chunked_row_reduction`.
-        let (objective_psi_psi, score_t, score_m, score_g, score_h, score_w, acc) =
-            chunked_row_reduction(
-                row_iter.as_slice(),
-                || {
-                    (
-                        0.0,
-                        Array1::zeros(p_t),
-                        Array1::zeros(p_m),
-                        Array1::zeros(p_g),
-                        Array1::zeros(p_h),
-                        Array1::zeros(p_w),
-                        BlockHessianAccumulator::new(p_t, p_m, p_g, p_h, p_w, p_i),
-                    )
-                },
-                |row, a| -> Result<(), String> {
-                    let mut terms = self.row_sigma_primary_terms(row, block_states, true)?;
-                    let w = row_weights[row];
-                    if w != 1.0 {
-                        terms.objective *= w;
-                        terms.grad.mapv_inplace(|value| value * w);
-                        terms.hess.mapv_inplace(|value| value * w);
-                    }
-                    a.0 += terms.objective;
-                    let q_geom = self.row_dynamic_q_geometry(row, block_states)?;
-                    let grad = terms.grad.view();
-                    let hess = terms.hess.view();
-                    self.accumulate_score_with_q_geometry(
-                        row, &q_geom, &grad, &mut a.1, &mut a.2, &mut a.3,
-                    )?;
-                    a.6.add_pullback_with_q_geometry(self, row, &q_geom, &grad, &hess)?;
-                    Ok(())
-                },
-                |total, chunk| {
-                    total.0 += chunk.0;
-                    total.1 += &chunk.1;
-                    total.2 += &chunk.2;
-                    total.3 += &chunk.3;
-                    total.4 += &chunk.4;
-                    total.5 += &chunk.5;
-                    total.6.add(&chunk.6);
-                },
-            )?;
-
-        let mut score_psi_psi = Array1::zeros(slices.total);
-        score_psi_psi
-            .slice_mut(s![slices.time.clone()])
-            .assign(&score_t);
-        score_psi_psi
-            .slice_mut(s![slices.marginal.clone()])
-            .assign(&score_m);
-        score_psi_psi
-            .slice_mut(s![slices.slope.clone()])
-            .assign(&score_g);
-        if let Some(range) = slices.score_warp.as_ref() {
-            score_psi_psi.slice_mut(s![range.clone()]).assign(&score_h);
-        }
-        if let Some(range) = slices.link_dev.as_ref() {
-            score_psi_psi.slice_mut(s![range.clone()]).assign(&score_w);
-        }
-
-        Ok(Some(ExactNewtonJointPsiSecondOrderTerms {
-            objective_psi_psi,
-            score_psi_psi,
-            hessian_psi_psi: Array2::zeros((0, 0)),
-            hessian_psi_psi_operator: Some(Arc::new(acc.into_operator(slices))),
-        }))
+    ) -> Result<JointTerms, String> {
+        self.refuse_flex_sigma_derivatives()?;
+        self.row_composition(block_states)?
+            .sum_primary_terms(options, |row, _| {
+                let terms = self.row_sigma_primary_terms(row, block_states, second)?;
+                Ok((terms.objective, terms.grad, terms.hess))
+            })
     }
 
-    pub(crate) fn sigma_exact_joint_psihessian_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        self.sigma_exact_joint_psihessian_directional_derivative_with_options(
-            block_states,
-            d_beta_flat,
-            &BlockwiseFitOptions::default(),
-        )
-    }
-
-    /// Outer-aware variant of `sigma_exact_joint_psihessian_directional_derivative`.
-    /// See `sigma_exact_joint_psi_terms_with_options` for the row-iter /
-    /// weighting contract — the returned dense Hessian-derivative matrix is
-    /// accumulated with per-row inverse-inclusion weights when a subsample is active.
-    pub(crate) fn sigma_exact_joint_psihessian_directional_derivative_with_options(
+    /// The first derivative of the joint Hessian in the log frailty scale, differentiated along a
+    /// coefficient direction.
+    pub(crate) fn sigma_joint_hessian_drift(
         &self,
         block_states: &[ParameterBlockState],
         d_beta_flat: &Array1<f64>,
         options: &BlockwiseFitOptions,
-    ) -> Result<Option<Array2<f64>>, String> {
-        if self.flex_active() {
-            return Ok(None);
-        }
-        let slices = block_slices(self, block_states);
-        let p_t = slices.time.len();
-        let p_m = slices.marginal.len();
-        let p_g = slices.slope.len();
-        let p_h = slices.score_warp.as_ref().map_or(0, |range| range.len());
-        let p_w = slices.link_dev.as_ref().map_or(0, |range| range.len());
-        let p_i = slices.influence.as_ref().map_or(0, |range| range.len());
-        let row_iter = outer_row_indices(options, self.n).to_vec();
-        let row_weights = outer_row_weights_by_index(options, self.n);
-        // The frailty-scale stack is common to every row. One TwoSeed row
-        // evaluation carries both its sigma direction and the requested
-        // coefficient-space direction; its mixed Order2 channel supplies the
-        // complete primary gradient and Hessian in one pass.
+    ) -> Result<Array2<f64>, String> {
+        self.refuse_flex_sigma_derivatives()?;
         let scale = self.sigma_scale_derivatives()?;
-        // Bit-deterministic reduction: see `chunked_row_reduction`.
-        let acc = chunked_row_reduction(
-            row_iter.as_slice(),
-            || BlockHessianAccumulator::new(p_t, p_m, p_g, p_h, p_w, p_i),
-            |row, acc| -> Result<(), String> {
-                let row_dir = self.row_primary_direction_from_flat_dynamic(
-                    row,
-                    block_states,
-                    &slices,
-                    d_beta_flat,
-                )?;
-                let terms = in_slope_frame!(self, P, Frame, {
-                    let primaries =
-                        rigid_row_kernel_primaries::<P, Frame>(self, block_states, row)?;
-                    let direction: [f64; P] = std::array::from_fn(|axis| row_dir[axis]);
+        self.row_composition(block_states)?
+            .sum_primary_drift(d_beta_flat, options, |row, motion| {
+                let terms = self.row_sigma_primary_terms(row, block_states, false)?;
+                let along = in_slope_frame!(self, P, Frame, {
                     first_parameter_directional_order2_terms(
-                        primaries,
-                        &direction,
+                        rigid_row_kernel_primaries::<P, Frame>(self, block_states, row)?,
+                        &primary_direction(motion.view())?,
                         scale.s,
                         scale.ds,
                         |variables, parameter| {
@@ -697,22 +465,8 @@ impl SurvivalMarginalSlopeFamily {
                         },
                     )
                 })?;
-                let mut grad = terms.grad;
-                let mut hess = terms.hess;
-                let q_geom = self.row_dynamic_q_geometry(row, block_states)?;
-                let w = row_weights[row];
-                if w != 1.0 {
-                    grad.mapv_inplace(|value| value * w);
-                    hess.mapv_inplace(|value| value * w);
-                }
-                acc.add_pullback_with_q_geometry(self, row, &q_geom, &grad, &hess)?;
-                Ok(())
-            },
-            |total, chunk| {
-                total.add(&chunk);
-            },
-        )?;
-        Ok(Some(acc.to_dense(&slices)))
+                Ok((terms.grad, terms.hess, along.hess))
+            })
     }
 }
 
