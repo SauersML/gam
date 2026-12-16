@@ -6,6 +6,14 @@
   errors of the linear predictor came out far too large, which pulled the default
   prediction, the posterior mean, towards one half and widened its intervals. `mean_plugin` was
   not affected. `AffineDesign.eta_gradient` is now the same array as `matrix` for these fits.
+
+- **The curvature of a response space is no longer estimated beside predictors.**
+  `response_geometry="constant_curvature"` read the curve that the responses follow as noise: in
+  60 simulated fits each, true curvatures of -2, 0 and 2.5 all gave a median estimate near -20,
+  no 95% interval held the truth, and flatness was always rejected. Such a fit now asks for the
+  curvature, as in `constant_curvature(kappa=-1)`; a given curvature was silently replaced by the
+  estimate before. With the formula `y ~ 1` it is still estimated.
+
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`
