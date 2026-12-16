@@ -208,6 +208,8 @@
     of them than coefficients, and those left over were ignored, so a fit against the trend of
     the data could report a mean outside them.
     A coefficient with a bound of its own never rounds past it, which refused predictions.
+    Equal bounds, as in `linear(x, min=1, max=1)`, are refused in the formula: a coefficient of
+    known value belongs in the offset.
     A penalized coefficient of a covariate in large units, such as a base-pair position, counted
     as lying on its bound at any distance below 1e-8, which could be several standard errors.
     Its degree of freedom was then missing.
