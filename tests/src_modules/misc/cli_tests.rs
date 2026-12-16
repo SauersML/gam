@@ -1,7 +1,7 @@
 use gam::smooth::BoundedCoefficientPriorSpec;
 use super::{
     BlockRole, CliError, CliFirthValidation,
-    FittedFamily, LikelihoodSpec, LinkChoice, LinkMode,
+    FittedFamily, LikelihoodSpec, LinkChoice,
     ResponseFamily, SavedModel, SurvivalBaselineTarget,
     build_survival_time_basis,
     compact_fit_result_for_batch,
@@ -1208,7 +1208,6 @@ fn cli_fit_request_replaces_formula_and_scientific_flags() {
     for conflicting_args in [
         vec!["y ~ x"],
         vec!["--family", "auto"],
-        vec!["--transformation-normal"],
     ] {
         let mut argv = vec![
             "gam",
@@ -1590,22 +1589,6 @@ fn cli_weibull_route_anchors_left_truncated_data_at_the_median_exit_2631() {
         .survival_time_anchor
         .expect("a saved survival model must carry its time anchor");
     assert!((anchor - 80.0).abs() <= 1e-12, "anchored at {anchor}");
-}
-
-/// #2631: the time anchor has no flag, so a survival route that took its settings
-/// from the flags and not from the resolved configuration would drop the anchor of
-/// a request document without a word.
-#[test]
-fn cli_request_document_survival_time_anchor_reaches_the_fit_2631() {
-    let anchor = Workspace::new(SURVIVAL_CSV)
-        .fit_request(
-            "Surv(entry, exit, event) ~ x",
-            r#"{"survival_likelihood":"location-scale","survival_time_anchor":25.0}"#,
-        )
-        .expect("fit with an explicit anchor")
-        .survival_time_anchor
-        .expect("a saved survival model must carry its time anchor");
-    assert!((anchor - 25.0).abs() <= 1e-12, "requested 25, saved {anchor}");
 }
 
 /// gam#2926: a `--request` document's `latent_measure` must reach the Bernoulli
@@ -5438,7 +5421,7 @@ fn evaluate_survival_baseline_handles_nearzero_gompertz_makeham_shape() {
 
 #[test]
 fn parse_link_choice_rejects_flexible_beta_logistic() {
-    let err = parse_link_choice(Some("flexible(beta-logistic)"), false)
+    let err = parse_link_choice(Some("flexible(beta-logistic)"))
         .expect_err("flexible(beta-logistic) should be rejected");
     assert!(
         err.to_string()
@@ -5448,7 +5431,7 @@ fn parse_link_choice_rejects_flexible_beta_logistic() {
 
 #[test]
 fn parse_link_choice_rejects_flexible_sas() {
-    let err = parse_link_choice(Some("flexible(sas)"), false)
+    let err = parse_link_choice(Some("flexible(sas)"))
         .expect_err("flexible(sas) should be rejected");
     assert!(
         err.to_string()
@@ -5458,7 +5441,7 @@ fn parse_link_choice_rejects_flexible_sas() {
 
 #[test]
 fn parse_link_choice_rejects_flexible_blended_link() {
-    let err = parse_link_choice(Some("flexible(blended(logit,probit))"), false)
+    let err = parse_link_choice(Some("flexible(blended(logit,probit))"))
         .expect_err("flexible(blended(...)) should be rejected");
     assert!(
         err.to_string()
@@ -5468,33 +5451,23 @@ fn parse_link_choice_rejects_flexible_blended_link() {
 
 #[test]
 fn parse_link_choice_accepts_binomial_aliases() {
-    let probit = parse_link_choice(Some("binomial-probit"), false)
+    let probit = parse_link_choice(Some("binomial-probit"))
         .expect("parse binomial-probit")
         .expect("link choice");
     assert!(matches!(probit.link, LinkFunction::Probit));
     assert!(probit.mixture_components.is_none());
 
-    let logit = parse_link_choice(Some("binomial-logit"), false)
+    let logit = parse_link_choice(Some("binomial-logit"))
         .expect("parse binomial-logit")
         .expect("link choice");
     assert!(matches!(logit.link, LinkFunction::Logit));
     assert!(logit.mixture_components.is_none());
 
-    let cloglog = parse_link_choice(Some("binomial-cloglog"), false)
+    let cloglog = parse_link_choice(Some("binomial-cloglog"))
         .expect("parse binomial-cloglog")
         .expect("link choice");
     assert!(matches!(cloglog.link, LinkFunction::CLogLog));
     assert!(cloglog.mixture_components.is_none());
-}
-
-#[test]
-fn parse_link_choice_flexible_shorthand_defaults_to_probit() {
-    let choice = parse_link_choice(None, true)
-        .expect("parse flexible shorthand")
-        .expect("link choice");
-    assert!(matches!(choice.mode, LinkMode::Flexible));
-    assert!(matches!(choice.link, LinkFunction::Probit));
-    assert!(choice.mixture_components.is_none());
 }
 
 fn parse_survival_inverse_link(
@@ -5625,7 +5598,7 @@ fn parse_survival_inverse_link_supports_loglog_and_cauchit() {
 
 #[test]
 fn flexible_link_injects_default_linkwiggle_config() {
-    let link_choice = parse_link_choice(Some("flexible(logit)"), false)
+    let link_choice = parse_link_choice(Some("flexible(logit)"))
         .expect("parse flexible link choice");
     let cfg = effectivelinkwiggle_formulaspec(None, link_choice.as_ref())
         .expect("flexible link should inject wiggle config");

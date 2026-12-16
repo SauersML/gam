@@ -144,7 +144,8 @@ fn diagnose_alo_marginal_slope_matches_brute_force_loo_2301() {
 #[test]
 fn diagnose_alo_transformation_normal_matches_brute_force_loo_2301() {
     let [x, y] = line(80, 2302);
-    let settings = FitConfig { transformation_normal: true, ..FitConfig::default() };
+    let settings =
+        FitConfig { family: Some("transformation-normal".to_string()), ..FitConfig::default() };
     let class = PredictModelClass::TransformationNormal;
     assert_shortcut(class, "y ~ x", &[("y", y), ("x", x)], &settings, 4, 0.5);
 }

@@ -222,7 +222,7 @@ fn aniso_matern_full_outer_loop_recovers_planted_signal_r2() {
     };
 
     let result = gam::fit_model(FitRequest::Standard(StandardFitRequest {
-        data: gam::solver::fit_orchestration::StandardFitData::shared(x),
+        data: x.view(),
         y: std::sync::Arc::new(y),
         weights: std::sync::Arc::new(Array1::ones(n)),
         offset: std::sync::Arc::new(Array1::zeros(n)),
@@ -244,7 +244,6 @@ fn aniso_matern_full_outer_loop_recovers_planted_signal_r2() {
         wiggle: None,
         coefficient_groups: Vec::new(),
         penalty_block_gamma_priors: Vec::new(),
-        latent_coord: None,
     }))
     .expect("anisotropic Matérn full-outer-loop fit should converge");
 
@@ -341,7 +340,7 @@ fn fit_aniso_recovery(double_penalty: bool, num_centers: usize) -> AnisoRecovery
     };
 
     let result = gam::fit_model(FitRequest::Standard(StandardFitRequest {
-        data: gam::solver::fit_orchestration::StandardFitData::shared(x),
+        data: x.view(),
         y: std::sync::Arc::new(y),
         weights: std::sync::Arc::new(Array1::ones(n)),
         offset: std::sync::Arc::new(Array1::zeros(n)),
@@ -363,7 +362,6 @@ fn fit_aniso_recovery(double_penalty: bool, num_centers: usize) -> AnisoRecovery
         wiggle: None,
         coefficient_groups: Vec::new(),
         penalty_block_gamma_priors: Vec::new(),
-        latent_coord: None,
     }))
     .expect("anisotropic Matérn ablation fit should converge");
 

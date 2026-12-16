@@ -16,7 +16,7 @@ use gam_models::marginal_slope_orthogonal::score_influence_jacobian;
 use ndarray::Array1;
 
 fn settings() -> FitConfig {
-    FitConfig { transformation_normal: true, ..FitConfig::default() }
+    FitConfig { family: Some("transformation-normal".to_string()), ..FitConfig::default() }
 }
 
 /// The scores of the training rows that the fit itself found.

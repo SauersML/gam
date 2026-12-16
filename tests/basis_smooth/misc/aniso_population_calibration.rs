@@ -50,8 +50,8 @@ fn aniso_demo_population_z_scores_are_equalized_for_iso_and_aniso() {
     columns.extend(names.iter().zip(&x).map(|(name, values)| (*name, &values[..])));
     write_csv(&path("data.csv"), &columns);
     let smooth = "duchon(x1, x2, x3, x4, x5, centers=12, order=0, power=8, length_scale=1)";
-    let options = ["--transformation-normal", "--scale-dimensions"];
-    let [one, five] = [&options[..1], &options[..]].map(|options| {
+    let options = ["--family", "transformation-normal", "--scale-dimensions"];
+    let [one, five] = [&options[..2], &options[..]].map(|options| {
         let (data, model, out) = (path("data.csv"), path("model.json"), path("out.csv"));
         cli_fit(&data, &format!("score ~ {smooth}"), options, &model);
         cli_predict(&model, &data, &[], &out);

@@ -1277,10 +1277,8 @@ name = "gam-pyffi"
 version = "0.1.276"
 dependencies = [
  "arrow",
- "faer",
  "gam",
  "gam-build-identity",
- "gam-math",
  "gam-predict",
  "gam-problem",
  "gam-runtime",
@@ -1289,9 +1287,6 @@ dependencies = [
  "ndarray",
  "numpy",
  "pyo3",
- "rand 0.10.2",
- "rand_distr 0.6.0",
- "rayon",
  "serde",
  "serde_json",
 ]

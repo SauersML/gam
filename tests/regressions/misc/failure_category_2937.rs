@@ -72,7 +72,8 @@ fn transformation_normal_response_basis_refusal_raises_its_category_2937() {
     init_parallelism();
     let x = line(60);
     let y: Vec<f64> = x.iter().map(|x| x + 0.25 * (7.0 * x).sin()).collect();
-    let config = FitConfig { transformation_normal: true, ..FitConfig::default() };
+    let config =
+        FitConfig { family: Some("transformation-normal".to_string()), ..FitConfig::default() };
     let data = dataset(&[("x", &x), ("y", &y)]);
     let mut materialized = materialize("y ~ s(x, k=6)", &data, &config).expect("materialize");
     let FitRequest::TransformationNormal(ref mut request) = materialized.request else {

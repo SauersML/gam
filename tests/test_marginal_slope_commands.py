@@ -112,7 +112,7 @@ def test_a_transformation_score_enters_a_marginal_slope_model(
     transform, scored = tmp_path / "transform.gam", tmp_path / "score.csv"
     gam(
         gam_program, "fit", write(tmp_path / "reference.csv", **reference), f"raw ~ {surface}",
-        "--transformation-normal", "--scale-dimensions", "--out", transform,
+        "--family", "transformation-normal", "--scale-dimensions", "--out", transform,
     )
     raw = write(tmp_path / "raw.csv", **study)
     gam(gam_program, "transformation-score", transform, raw, "--out", scored)

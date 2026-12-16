@@ -400,7 +400,6 @@ mod tests {
             null_space_logdet: None,
             null_dim: None,
             edf_total: Some(6.875),
-            edf_rank_bound: Vec::new(),
             information_criteria: SummaryInformationCriteria {
                 aic_conditional: Some(155.5),
                 edf_corrected: Some(7.75),

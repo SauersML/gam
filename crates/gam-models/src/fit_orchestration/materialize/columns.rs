@@ -41,7 +41,7 @@ pub fn fit_required_columns(
     parsed: &ParsedFormula,
     config: &FitConfig,
 ) -> Result<BTreeSet<String>, WorkflowError> {
-    use gam_terms::inference::formula_dsl::parse_formula;
+    use gam_terms::inference::formula_dsl::{formula_text, parse_formula};
     let mut required = formula_columns(parsed)?;
     for formula in secondary_formulas(parsed, config)? {
         required.extend(formula_columns(&formula)?);
@@ -52,10 +52,8 @@ pub fn fit_required_columns(
     required.extend(config.offset_column.iter().cloned());
     required.extend(config.noise_offset_column.iter().cloned());
     if let Some(stage1) = config.ctn_stage1.as_ref() {
-        let parsed_stage1 = parse_formula(&format!(
-            "{} ~ {}",
-            stage1.response_column, stage1.covariate_formula_rhs
-        ))?;
+        let stage1_formula = formula_text(&stage1.response_column, &stage1.covariate_formula_rhs)?;
+        let parsed_stage1 = parse_formula(&stage1_formula)?;
         required.extend(formula_columns(&parsed_stage1)?);
         required.extend(stage1.weight_column.iter().cloned());
         required.extend(stage1.offset_column.iter().cloned());
@@ -133,17 +131,12 @@ pub fn fit_table_columns(
         .resolve()
         .map_err(|reason| WorkflowError::InvalidConfig { reason })?;
     let required = fit_required_columns(&parsed, &config)?;
-    // A latent's coordinates come from the request, and a slope formula may write `z` for
-    // the score column, whatever its name.
-    let latents = config.latents.as_ref().and_then(serde_json::Value::as_object);
+    // A slope formula may write `z` for the score column, whatever its name.
     let score_alias = config.z_column.is_some() || !parsed.slope_surfaces.is_empty();
-    let not_a_column = |name: &str| {
-        latents.is_some_and(|latents| latents.contains_key(name)) || (score_alias && name == "z")
-    };
     let positions: HashMap<String, usize> = headers.iter().cloned().zip(0..).collect();
     if let Some(missing) = required
         .iter()
-        .find(|name| !positions.contains_key(*name) && !not_a_column(name))
+        .find(|name| !positions.contains_key(*name) && !(score_alias && *name == "z"))
     {
         let role = (*missing == parsed.response).then_some("response");
         return Err(gam_data::DataError::column_not_found(&positions, missing, role).into());
@@ -314,20 +307,6 @@ mod ctn_reserved_columns_tests {
     use crate::transformation_normal::TransformationNormalConfig;
     use gam_data::{ColumnKindTag, DataSchema, SchemaColumn};
     use ndarray::Array2;
-
-    /// A latent is named in the formula but its coordinates are not in the table.
-    #[test]
-    fn a_latent_is_not_a_missing_column() {
-        let columns = |config: &FitConfig| {
-            fit_table_columns("y ~ s(t)", config, vec!["y".to_string(), "note".to_string()])
-        };
-        let latent = FitConfig {
-            latents: Some(serde_json::json!({"t": {"n": 3, "d": 1}})),
-            ..FitConfig::default()
-        };
-        assert_eq!(columns(&latent).expect("the table has every column"), ["y"]);
-        assert!(columns(&FitConfig::default()).is_err());
-    }
 
     #[test]
     fn a_topology_race_reads_the_columns_of_its_open_term() {

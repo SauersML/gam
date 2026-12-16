@@ -243,31 +243,6 @@ fn log_normal_location_scale_with_a_smooth_and_delayed_entries() {
     check("Surv(t0, t1, event) ~ s(x)", &options, &sample, [1.0, 2.0, 4.0, 8.0]);
 }
 
-/// The time anchor is the origin of the baseline's coordinates (#2705). It changes
-/// the coefficients and must not change the model.
-#[test]
-fn the_time_anchor_does_not_change_the_surface() {
-    gam::init_parallelism();
-    let data = dataset(&named(&Sample { n: 600, ..RISING }.columns()));
-    let fits = [1e-7, 5.0].map(|anchor| {
-        let config = FitConfig {
-            survival_likelihood: Some("transformation".to_string()),
-            survival_time_anchor: Some(anchor),
-            ..FitConfig::default()
-        };
-        let payload = fit_formula_to_payload("Surv(t0, t1, event) ~ s(x)".into(), &data, &config)
-            .expect("a Royston-Parmar fit");
-        assert_eq!(payload.survival_time_anchor, Some(anchor));
-        let beta = payload.fit_result.as_ref().expect("a saved fit").beta.clone();
-        let model = FittedModel::from_payload(payload);
-        (beta, surfaces(&model, 1.0, &TIMES, SurvivalPredictEstimand::Plugin).survival)
-    });
-    let [(beta, survival), (moved_beta, moved_survival)] = fits;
-    let moved = (&beta - &moved_beta).fold(0.0, |worst: f64, d| worst.max(d.abs()));
-    assert!(moved > 1e-6, "both anchors give the same coefficients, so this checks nothing");
-    assert_close("survival for two anchors", &survival, &moved_survival, 1e-4);
-}
-
 /// A fit centred at the anchor cannot identify the constant of `[1, log t]`. The
 /// saved scale once came from that constant and was near 1 (#899).
 #[test]
