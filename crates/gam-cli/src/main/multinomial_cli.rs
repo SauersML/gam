@@ -242,20 +242,22 @@ fn write_multinomial_prediction_csv(
         header.push("prob_se_decline".to_string());
     }
     let header: Vec<&str> = header.iter().map(String::as_str).collect();
-    write_csv_table(path, ids, &header, probs.nrows(), |row| {
-        let mut cells: Vec<String> = probs.row(row).iter().map(|&p| csv_float(p)).collect();
+    write_csv_table(path, ids, &header, probs.nrows(), |row, record| {
+        let mut push = |values: &mut dyn Iterator<Item = f64>| {
+            values.for_each(|value| record.push_field(csv_float(value).as_bytes()));
+        };
+        push(&mut probs.row(row).iter().copied());
         match prob_se.map(|se| &se[row]) {
             None => {}
             Some(Ok(values)) => {
-                cells.extend(values.iter().map(|&value| csv_float(value)));
-                cells.push(String::new());
+                push(&mut values.iter().copied());
+                record.push_field(b"");
             }
             Some(Err(decline)) => {
-                cells.extend(std::iter::repeat_n(String::new(), probs.ncols()));
-                cells.push(decline.to_string());
+                (0..probs.ncols()).for_each(|_| record.push_field(b""));
+                record.push_field(decline.to_string().as_bytes());
             }
         }
-        cells
     })
 }
 

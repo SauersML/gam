@@ -7,8 +7,6 @@ pub(crate) use clap::{Args, Parser, Subcommand, ValueEnum};
 
 pub(crate) use comfy_table::{Cell, ContentArrangement, Row, Table, presets::UTF8_FULL};
 
-pub(crate) use csv::WriterBuilder;
-
 pub(crate) use gam::estimate::{
     BlockRole, ContinuousSmoothnessOrderStatus, SummaryBlockOffset, UnifiedFitResult,
     smooth_term_summary_rows,

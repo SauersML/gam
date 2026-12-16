@@ -1,4 +1,6 @@
 use super::*;
+use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
+use std::io::Write;
 
 /// The `--id-column` values a prediction table echoes as its first column.
 pub(crate) struct IdColumn {
@@ -39,45 +41,71 @@ pub(crate) fn csv_float(value: f64) -> String {
     ryu::Buffer::new().format(value).to_string()
 }
 
-/// Writes `header` and `rows` text rows, led by the id column when there is one.
+/// Rows one thread formats at a time.
+const ROW_BLOCK: usize = 1 << 14;
+
+/// Writes `header` and `rows` rows, led by the id column when there is one. `row(index, record)`
+/// appends the fields of one row.
 pub(crate) fn write_csv_table(
     path: &Path,
     ids: Option<&IdColumn>,
     header: &[&str],
     rows: usize,
-    row: impl Fn(usize) -> Vec<String>,
+    row: impl Fn(usize, &mut csv::ByteRecord) + Sync,
 ) -> CliResult<()> {
-    let failed = |what: String| {
-        move |error: csv::Error| CliError::FileWriteFailed {
-            reason: format!("failed to {what} of csv '{}': {error}", path.display()),
-        }
-    };
     if let Some(ids) = ids
         && header.contains(&ids.name.as_str())
     {
         return Err(format!("prediction output already contains id column '{}'", ids.name).into());
     }
-    let mut writer = WriterBuilder::new()
-        .has_headers(true)
-        .from_path(path)
-        .map_err(failed("start the output".to_string()))?;
-    let id = ids.map(|ids| ids.name.as_str());
-    writer
-        .write_record(id.iter().chain(header))
-        .map_err(failed("write the header".to_string()))?;
-    for index in 0..rows {
-        let id = ids.map(|ids| ids.values[index].clone());
-        writer
-            .write_record(id.into_iter().chain(row(index)))
-            .map_err(failed(format!("write row {index}")))?;
+    let failed = |error: csv::Error| CliError::FileWriteFailed {
+        reason: format!("failed to write csv '{}': {error}", path.display()),
+    };
+    let text = |records: &mut dyn Iterator<Item = csv::ByteRecord>| -> csv::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        let mut writer = csv::Writer::from_writer(&mut bytes);
+        for record in records {
+            writer.write_byte_record(&record)?;
+        }
+        writer.flush()?;
+        drop(writer);
+        Ok(bytes)
+    };
+    let names: csv::ByteRecord = ids
+        .map(|ids| ids.name.as_str())
+        .iter()
+        .chain(header)
+        .copied()
+        .collect();
+    let block = |&start: &usize| {
+        text(&mut (start..(start + ROW_BLOCK).min(rows)).map(|index| {
+            let mut record = csv::ByteRecord::new();
+            if let Some(ids) = ids {
+                record.push_field(ids.values[index].as_bytes());
+            }
+            row(index, &mut record);
+            record
+        }))
+    };
+    let mut file = std::fs::File::create(path).map_err(|error| failed(error.into()))?;
+    let head = text(&mut std::iter::once(names)).map_err(failed)?;
+    file.write_all(&head).map_err(|error| failed(error.into()))?;
+    let starts: Vec<usize> = (0..rows).step_by(ROW_BLOCK).collect();
+    for wave in starts.chunks(rayon::current_num_threads()) {
+        let blocks: Vec<Vec<u8>> = wave
+            .par_iter()
+            .map(block)
+            .collect::<csv::Result<_>>()
+            .map_err(failed)?;
+        for bytes in blocks {
+            file.write_all(&bytes).map_err(|error| failed(error.into()))?;
+        }
     }
-    writer
-        .flush()
-        .map_err(|error| failed("write the end".to_string())(error.into()))
+    Ok(())
 }
 
 /// Writes named columns of one length, each value as its shortest round-trip decimal.
-pub(crate) fn write_columns_csv<N: AsRef<str>>(
+pub(crate) fn write_columns_csv<N: AsRef<str> + Sync>(
     path: &Path,
     ids: Option<&IdColumn>,
     columns: &[(N, Vec<f64>)],
@@ -93,14 +121,17 @@ pub(crate) fn write_columns_csv<N: AsRef<str>>(
             ),
         });
     }
-    write_csv_table(path, ids, &header, rows, |row| {
-        columns.iter().map(|(_, values)| csv_float(values[row])).collect()
+    write_csv_table(path, ids, &header, rows, |row, record| {
+        let mut text = ryu::Buffer::new();
+        for (_, values) in columns {
+            record.push_field(text.format(values[row]).as_bytes());
+        }
     })
 }
 
 /// [`write_columns_csv`] for predictions that are finite by definition: anything else is refused
 /// before a file exists.
-pub(crate) fn write_prediction_csv<N: AsRef<str>>(
+pub(crate) fn write_prediction_csv<N: AsRef<str> + Sync>(
     path: &Path,
     ids: Option<&IdColumn>,
     columns: &[(N, Vec<f64>)],
