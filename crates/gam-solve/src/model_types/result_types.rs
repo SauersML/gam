@@ -2871,7 +2871,7 @@ pub struct FitArtifacts {
     ///
     /// **Outside tests, today that returns** `bms/block_specs.rs` (the BMS
     /// Murphy-Topel seam), `survival/marginal_slope/generated_regressor.rs`,
-    /// and `fit_orchestration/entry.rs` (the expectile sandwich on a fit whose
+    /// and `fit_orchestration/expectile.rs` (the expectile sandwich on a fit whose
     /// dense covariance was not admitted, persisted whole-fit through
     /// `assemble_standard_payload`). **If a second producer ever appears, check whether it
     /// persists through a compact constructor; if it does, the parameter must be

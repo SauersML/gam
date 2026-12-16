@@ -18,7 +18,7 @@
 //! the null-space ridge's λ railed at 0 and |η| near 50. So the pre-fit check
 //! also certifies quasi-complete separation along a null-space direction.
 
-use super::entry::fit_from_formula;
+use super::fit_from_formula;
 use super::request::{FitConfig, FitResult, StandardFitResult};
 use csv::StringRecord;
 use gam_data::encode_recordswith_inferred_schema;

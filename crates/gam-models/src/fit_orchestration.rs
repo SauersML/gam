@@ -147,8 +147,12 @@ pub mod descriptors;
 mod deviation;
 pub mod drivers;
 
+mod adaptive_resolution;
 mod entry;
 mod error;
+mod exact_gaussian;
+mod expectile;
+mod fast_paths;
 mod fit;
 mod fit_config;
 mod materialize;
@@ -192,8 +196,12 @@ mod curv_fixed_kappa_2152_tests;
 mod gaussian_location_scale_link_wiggle_startup_2921_tests;
 
 pub use deviation::*;
+use adaptive_resolution::*;
 pub use entry::*;
 pub use error::*;
+use exact_gaussian::*;
+pub use expectile::*;
+pub use fast_paths::*;
 pub(crate) use fit::*;
 pub use fit_config::*;
 pub use materialize::*;

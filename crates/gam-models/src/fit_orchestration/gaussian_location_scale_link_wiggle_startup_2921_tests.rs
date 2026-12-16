@@ -11,7 +11,7 @@
 //! smooth whose length scale is optimized, and the issue's caps. Both carry
 //! `WigglePenaltyConfig::cubic_triple_operator_default()` as the link wiggle.
 
-use super::entry::fit_model;
+use super::fit_model;
 use super::LinkWiggleFormulaSpec;
 use super::request::{FitRequest, FitResult, GaussianLocationScaleFitRequest};
 use crate::custom_family::BlockwiseFitOptions;

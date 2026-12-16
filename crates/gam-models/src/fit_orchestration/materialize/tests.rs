@@ -831,7 +831,7 @@ fn competing_risks_weibull_fit_is_reachable_1590() {
         ..FitConfig::default()
     };
 
-    let result = crate::fit_orchestration::entry::fit_from_formula(
+    let result = crate::fit_orchestration::fit_from_formula(
         "Surv(entry, exit, event) ~ age",
         &data,
         &config,
@@ -978,7 +978,7 @@ fn issue_1561_locscale_large_scale_basis_does_not_crash_joint_newton() {
         };
 
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::fit_orchestration::entry::fit_from_formula("y ~ s(x, bs='tps')", &data, &config)
+            crate::fit_orchestration::fit_from_formula("y ~ s(x, bs='tps')", &data, &config)
         }));
         let result = caught.unwrap_or_else(|payload| {
             // The payload IS the evidence: without it this reports only that
