@@ -60,11 +60,11 @@ use crate::penalized_vector_glm::{
     PenalizedVectorGlmInputs, VectorGlmSolve, fit_penalized_vector_glm,
 };
 use crate::vector_response::{VectorLikelihood, validate_vector_likelihood_inputs};
-use gam_model_kernels::bernoulli_link::{
+use crate::bernoulli_link::{
     bernoulli_natural_jet, bernoulli_natural_observation,
 };
 use gam_problem::{FixedLambdaSolverStage, SeparableCellMeasure};
-use gam_spec::InverseLink;
+use gam_problem::InverseLink;
 use ndarray::{Array2, Array3, ArrayView1, ArrayView2, ArrayView3};
 
 /// Inputs for [`fit_penalized_binomial_multi`].
@@ -383,7 +383,7 @@ pub fn fit_penalized_binomial_multi(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gam_spec::StandardLink;
+    use gam_problem::StandardLink;
     use ndarray::{Array1, Array3};
 
     fn logit_link() -> InverseLink {

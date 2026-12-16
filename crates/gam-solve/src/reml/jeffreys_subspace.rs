@@ -4120,7 +4120,7 @@ fn symmetric_basis_contraction(
     matrix: ArrayView2<'_, f64>,
     basis: ArrayView2<'_, f64>,
 ) -> Array2<f64> {
-    gam_model_api::jeffreys_symmetric_basis_contraction(matrix, basis)
+    gam_problem::custom_family::jeffreys_symmetric_basis_contraction(matrix, basis)
 }
 
 impl JeffreysHphiDriftBase {
@@ -5921,7 +5921,7 @@ mod tests {
                 "positive control: span width {width}: the gate-band spectrum must move the gate"
             );
             let dense = plan.hessian_motion(&hdots).expect("dense motion");
-            let rows = gam_model_api::jeffreys_rotated_axis_rows(&hdots, plan.ambient_eigenbasis().view())
+            let rows = gam_problem::custom_family::jeffreys_rotated_axis_rows(&hdots, plan.ambient_eigenbasis().view())
                 .expect("rotated dense axes");
             let rotated = plan
                 .hessian_motion_from_rotated_rows(&rows)
@@ -6012,7 +6012,7 @@ mod tests {
                 h0.view(),
                 z.view(),
                 None,
-                |basis| gam_model_api::jeffreys_rotated_axis_rows(&hdots, basis).map(Some),
+                |basis| gam_problem::custom_family::jeffreys_rotated_axis_rows(&hdots, basis).map(Some),
                 || Err("the dense provider must not run when rows are supplied".to_string()),
             )
             .map(JointJeffreysTerm::into_triple)
@@ -6038,7 +6038,7 @@ mod tests {
                 h0.view(),
                 z.view(),
                 None,
-                |basis| gam_model_api::jeffreys_rotated_axis_rows(&other, basis).map(Some),
+                |basis| gam_problem::custom_family::jeffreys_rotated_axis_rows(&other, basis).map(Some),
                 || Ok(None),
             )
             .map(JointJeffreysTerm::into_triple)
@@ -6051,7 +6051,7 @@ mod tests {
             );
 
             let plan = JointJeffreysPlan::prepare(h0.view(), z.view()).expect("Jeffreys plan");
-            let rows = gam_model_api::jeffreys_rotated_axis_rows(&hdots, plan.ambient_eigenbasis().view())
+            let rows = gam_problem::custom_family::jeffreys_rotated_axis_rows(&hdots, plan.ambient_eigenbasis().view())
                 .expect("rotated dense axes");
             let dense_base = JeffreysHphiDriftBase::prepare_with_plan_axes(plan.clone(), hdots.clone())
                 .expect("dense drift base")
