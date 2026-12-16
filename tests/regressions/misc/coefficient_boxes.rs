@@ -59,6 +59,24 @@ fn a_penalized_coefficient_can_be_at_its_limit_360() {
     }
 }
 
+/// The fit centred every column and took the means out of the intercept again. Without one it
+/// missed half the mean of `x` and took it out of the slope of `z`. The slopes have the errors
+/// 0.024 and 0.007.
+#[test]
+fn a_bounded_fit_without_an_intercept_finds_both_slopes() {
+    let mut rng = TestRng::new(0x5EED_2027);
+    let x: Vec<f64> = (0..200).map(|i| 5.0 + i as f64 / 200.0).collect();
+    let z: Vec<f64> = (0..200).map(|i| 1.0 + (37 * i % 200) as f64 / 200.0).collect();
+    let y: Vec<f64> = x.iter().zip(&z).map(|(x, z)| z + 0.5 * x + 0.1 * rng.normal()).collect();
+    let data = dataset(&[("x", &x), ("z", &z), ("y", &y)]);
+    for term in ["linear(x)", "bounded(x, min=0, max=2)"] {
+        let slopes = fit(&format!("0 + z + {term}"), &data).fit.beta.to_vec();
+        assert_eq!(slopes.len(), 2, "{term}: {slopes:?}");
+        let off = [slopes[0] - 1.0, slopes[1] - 0.5].map(f64::abs);
+        assert!(off[0] < 0.12 && off[1] < 0.035, "{term}: the slopes 1 and 0.5 are {slopes:?}");
+    }
+}
+
 /// Noise around 1 whose least-squares slope, which comes with it, is half its error. The slope
 /// is 0 for the penalty that maximizes the marginal likelihood.
 fn noise() -> (Vec<f64>, Vec<f64>, f64) {

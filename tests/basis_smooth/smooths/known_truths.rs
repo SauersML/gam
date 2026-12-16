@@ -340,6 +340,26 @@ fn a_duchon_spline_is_cubic_in_every_dimension() {
     assert_eq!(spec(2, ", power=0.25"), (DuchonNullspaceOrder::Linear, 0.25));
 }
 
+/// With this power the kernel is r² ln r in three dimensions. The null space takes up r², so the
+/// kernel changes little with the power, and so must the error.
+#[test]
+fn half_integer_power_in_three_dimensions_fits_as_well_as_its_neighbours() {
+    let rows = cube(300, 3);
+    let [a, b, c] = [0, 1, 2].map(|j| rows.iter().map(|x| 2.0 * x[j] - 1.0).collect::<Vec<f64>>());
+    let wave = |x: f64| (PI * x).sin();
+    let signal: Vec<f64> =
+        (0..300).map(|i| 0.6 * wave(a[i]) + 0.7 * wave(b[i]) + 0.8 * wave(c[i])).collect();
+    let mut rng = TestRng::new(78);
+    let y: Vec<f64> = signal.iter().map(|mean| mean + 0.05 * rng.normal()).collect();
+    let data = dataset(&[("a", &a), ("b", &b), ("c", &c), ("y", &y)]);
+    let [below, at, above] = ["0.45", "0.5", "0.55"].map(|power| {
+        let formula = format!("y ~ duchon(a, b, c, power={power})");
+        let fit = fit_standard(&formula, &data, &config("gaussian"));
+        rmse(&fit.design.design.dot(&fit.fit.beta).to_vec(), &signal)
+    });
+    assert!(at <= 1.1 * below.max(above), "the errors are {below}, {at} and {above}");
+}
+
 /// Many points of a regular grid are at the same distance from the centers chosen so far. The
 /// choice was once refused when not all of them fitted into the basis.
 #[test]

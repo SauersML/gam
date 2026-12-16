@@ -11,6 +11,9 @@ use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
 use gam::test_support::rng::TestRng;
 use gam::{FitConfig, FitResult, StandardFitResult, fit_from_formula};
+use rand::SeedableRng;
+use rand::rngs::StdRng;
+use rand_distr::{Distribution, Normal, Poisson, Uniform};
 use std::f64::consts::{FRAC_PI_3, TAU};
 use std::path::Path;
 
@@ -302,6 +305,39 @@ fn a_fit_does_not_depend_on_the_names_of_the_levels() {
         for names in [["b", "c", "a"], ["c", "a", "b"]] {
             assert_same(&format!("{terms}, {names:?}"), &base, &fit(names), [1e-3, 0.1]);
         }
+    }
+}
+
+/// This smooth has one curvature penalty for each level. Beside a line its null-space ridge was
+/// rebuilt from the penalty of the first level alone.
+#[test]
+fn a_sum_to_zero_smooth_beside_a_line_ignores_the_names_of_the_levels() {
+    let mut rng = StdRng::seed_from_u64(3);
+    let uniform = Uniform::new(0.0, 1.0).expect("an interval");
+    let noise = Normal::new(0.0, 0.4).expect("a normal law");
+    let mut levels = Vec::new();
+    let [mut x, mut y, mut count] = [(); 3].map(|()| Vec::<f64>::new());
+    for i in 0..360 {
+        let level = [170, 290, 355].iter().filter(|&&end| i >= end).count();
+        let at: f64 = uniform.sample(&mut rng);
+        let line = [0.0, 0.8, -0.6, 0.3][level] + [0.5, -0.7, 1.1, 0.2][level] * at;
+        let eta = (TAU * at).sin() + line;
+        levels.push(level);
+        x.push(at);
+        count.push(Poisson::new((0.5 + 0.5 * eta).exp()).expect("a mean").sample(&mut rng));
+        y.push(eta + noise.sample(&mut rng));
+    }
+    for (family, response) in [("gaussian", &y), ("poisson", &count)] {
+        let predictor = |names: [&str; 4]| {
+            let g = levels.iter().map(|&level| names[level].to_string()).collect();
+            let data = table(&[("x", numbers(&x)), ("g", g), ("y", numbers(response))]);
+            let fit = fit_standard("y ~ s(x, g, bs=sz) + x", &data, &config(family));
+            fit.design.design.apply(&fit.fit.beta)
+        };
+        let named = predictor(["a", "b", "c", "d"]);
+        let moved = &named - &predictor(["d", "c", "b", "a"]);
+        let most = moved.iter().fold(0.0_f64, |most, value| most.max(value.abs()));
+        assert!(most < 0.01 * named.std(0.0), "{family}: other names move the predictor by {most}");
     }
 }
 

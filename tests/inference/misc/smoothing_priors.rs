@@ -175,6 +175,66 @@ fn a_flat_gamma_prior_changes_nothing() {
     assert_eq!(fits[0], fits[1]);
 }
 
+/// Four groups with a level of their own, a wave in `x`, an idle `z` and a noisy answer `b`.
+fn grouped_wave() -> EncodedDataset {
+    let column = |value: fn(usize, f64, f64) -> f64| -> Vec<f64> {
+        (0..200)
+            .map(|i| value(i, (i * 37 % 200) as f64 / 199.0, (i as f64 * 12.9898).sin()))
+            .collect()
+    };
+    dataset(&[
+        ("g", &column(|i, _, _| (i % 4) as f64)),
+        ("x", &column(|_, x, _| x)),
+        ("z", &column(|i, _, _| (i as f64 * 0.618).fract())),
+        ("y", &column(|i, x, noise| (i % 4) as f64 + (12.0 * x).sin() + 0.2 * noise)),
+        ("b", &column(|_, x, noise| f64::from((12.0 * x).sin() + 2.0 * noise > 0.0))),
+    ])
+}
+
+/// A prior on the precision of `g` once left out the search for the length scale of the smooth.
+#[test]
+fn a_prior_on_one_term_leaves_the_search_for_a_length_scale_on() {
+    let data = grouped_wave();
+    let fit = |priors: &[(f64, f64)]| {
+        let priors = priors.iter().map(|&(shape, rate)| ("g".to_string(), shape, rate)).collect();
+        let config = FitConfig { penalty_block_gamma_priors: priors, ..config("gaussian") };
+        fit_standard("y ~ matern(x, k=12) + group(g)", &data, &config)
+    };
+    // The prior with shape 1 and rate 0 is flat.
+    let [without, flat, strong] =
+        [fit(&[]), fit(&[(1.0, 0.0)]), fit(&[(100_000.0, 100.0)])];
+    let [a, b] = [&without, &flat].map(|fit| fit.fit.reml_score().expect("a criterion"));
+    assert!((a - b).abs() < 1e-6 * a.abs(), "the criterion is {a}, and {b} with a flat prior");
+    let [a, b] = [&without, &flat].map(|fit| fit.design.design.dot(&fit.fit.beta));
+    for (a, b) in a.iter().zip(&b) {
+        assert!((a - b).abs() < 1e-3, "{a} without a prior, {b} with a flat one");
+    }
+    let penalties = &strong.design.penaltyinfo;
+    let of_g = penalties.iter().position(|info| info.termname.as_deref() == Some("g"));
+    let lambda = strong.fit.lambdas[of_g.expect("the penalty of g")];
+    assert!((lambda / 1000.0 - 1.0).abs() < 0.05, "λ is {lambda}");
+    assert!(strong.kappa_timing.is_some(), "the length scale was not searched");
+}
+
+/// The first of these was fitted without its limits, the second without the prior, and the third
+/// at the curvature where the search starts.
+#[test]
+fn priors_are_refused_where_the_fit_does_not_read_them() {
+    let data = grouped_wave();
+    for (family, formula, name, part) in [
+        ("gaussian", "y ~ bounded(x, min=0, max=3) + group(g)", "g", "bounded()"),
+        ("binomial", "b ~ x + group(g) + link(type=flexible(logit))", "g", "a flexible link"),
+        ("gaussian", "y ~ curv(x, z)", "penalty:0", "curv()"),
+    ] {
+        let priors = vec![(name.to_string(), 2.0, 1.0)];
+        let config = FitConfig { penalty_block_gamma_priors: priors, ..config(family) };
+        let error = fit_from_formula(formula, &data, &config).err().expect(formula).to_string();
+        for part in ["precision_hyperpriors is not supported", part] {
+            assert!(error.contains(part), "{formula}: {error}");
+        }
+    }
+}
+
 /// The posterior is a diagnosis after the fit. Nobody pays for it without a request, and the
 /// request does not change the model (#938, #3010), also when the answers 0 and 1 say so little
 /// that the posterior needs a sampler (#979). Without a proper prior that one did not end

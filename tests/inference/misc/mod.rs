@@ -11,3 +11,4 @@ mod term_p_values;
 mod corrected_covariance;
 mod leave_one_out;
 mod debiased_functional;
+mod standard_error_beside_random_curves;

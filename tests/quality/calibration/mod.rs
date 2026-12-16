@@ -18,8 +18,6 @@
 //!   * smooth-test size under the null (#1872/#1873): the standing
 //!     `bug_hunt_smooth_significance_*` gates.
 //!
-//! The reusable engine (`run_sbc`/`audit_sbc_uniformity`, `run_coverage`/
-//! `audit_coverage`, the Wilson verdict, the registry types) lives in
-//! `gam_test_support::calibration`; this file is its consumer.
+//! The coverage verdict and the registry types live in `gam_test_support::calibration`.
 
 mod registry;

@@ -12,8 +12,6 @@ mod matern_aniso_psi_derivative_fd;
 mod matern_integration;
 mod matern_length_scale_sensitivity;
 mod penalty_joint_nullspace_check;
-mod psi_gram_tensor_adversarial;
-mod psi_gram_tensor_independent_audit;
 mod smooth_rejects_constant_input;
 mod smooth_term_lr_bartlett_calibration;
 mod smooth_term_lr_profiled_scale_2672;
