@@ -2539,7 +2539,7 @@ pub enum SmoothingCorrectionAbsence {
     OuterHessianUndeclared { reason: OuterHessianAbsence },
     /// The interior ρ-Hessian was formed but refused inversion on its identified subspace.
     InteriorRhoHessianRefused { refusal: String },
-    /// The corrected covariance could not be truncated to the constrained feasible set.
+    /// The constraints' effect on the corrected covariance could not be found.
     ConstrainedTruncationRefused { detail: String },
     /// A fit whose inference stayed factorized (the dense covariance bundle was not reserved)
     /// could not reserve the workspace the first-order correction is assembled in (#3283).
@@ -2592,7 +2592,7 @@ impl std::fmt::Display for SmoothingCorrectionAbsence {
             }
             Self::ConstrainedTruncationRefused { detail } => write!(
                 f,
-                "the corrected covariance could not be truncated to the feasible set: {detail}"
+                "the constraints' effect on the corrected covariance could not be found: {detail}"
             ),
             Self::CorrectionWorkspaceRefused { detail } => write!(
                 f,
@@ -2613,13 +2613,14 @@ impl std::fmt::Display for SmoothingCorrectionAbsence {
 /// publishes standard errors without a covariance (#2960). The correction `C = J·V_ρ·Jᵀ` is then
 /// kept as the square-root factor it is assembled from, `C = B·Bᵀ` with `B` of shape `p × r`
 /// (`r` the identified rank of `V_ρ`), so no `p × p` matrix is formed. A consumer applies
-/// `Vp·x = Vb·x + B·(Bᵀ·x)` through the Hessian factor; a constrained fit's corrected law is the
-/// truncation at `Vp`'s own lift, `Vp·Aᵀ = Vb·Aᵀ + B·(Bᵀ·Aᵀ)`, as the dense branch builds it.
+/// `Vp·x = Vb·x + B·(Bᵀ·x)` through the Hessian factor; a constrained fit's corrected law
+/// moves the draws of the Gaussian with this covariance, and reads it as
+/// `Vp·Aᵀ = Vb·Aᵀ + B·(Bᵀ·Aᵀ)`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FactorizedSmoothingCorrection {
     /// `B` in the frame of the published coefficients, `C = B·Bᵀ`.
     pub factor: Array2<f64>,
-    /// `sqrt(diag(Vp))` of the published coefficients, truncated to the feasible set on a
+    /// `sqrt(diag(Vp))` of the published coefficients, under the constraints of a
     /// constrained fit, solved beside [`FitInference::factorized_standard_errors`].
     pub standard_errors: Array1<f64>,
 }
@@ -5605,7 +5606,7 @@ impl UnifiedFitResult {
     /// gauge's shift as [`Self::beta_from_gauge_shift`] is.
     ///
     /// Both are that vector on a free fit. Under inequality constraints `beta` is
-    /// the truncated posterior's mean, `H` times the mode misses `XᵀWz` by the
+    /// the constrained posterior's mean, `H` times the mode misses `XᵀWz` by the
     /// multipliers, and `c` is the posterior's ambient centre.
     pub fn mode_and_working_solution(
         &self,

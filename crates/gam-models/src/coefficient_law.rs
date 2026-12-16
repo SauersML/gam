@@ -6,32 +6,31 @@
 //! | Law | When |
 //! |---|---|
 //! | `N(β̂, V)` | no inequality constraint is active |
-//! | `N(β_unc, Σ)` truncated to the fit's cone | an active cone (gam#3575, gam#3038); the smoothing-corrected law widens `Σ` and keeps the slope at the mode (gam#3229) |
+//! | the nearest feasible point to a draw of `N(β_unc, Σ)` | a constraint near the law (gam#3575, gam#3038); the smoothing-corrected law widens `Σ` and keeps the metric (gam#3229) |
 //! | exponential constraint normals beside a Gaussian face | the certified boundary-mode law (gam#979) |
 //!
 //! [`CoefficientLaw::of_fit`] selects it, and [`CoefficientLaw::integrate`] sums functionals over
 //! it. Every node of its rule is a coefficient vector the fit admits, so a functional defined only
 //! on the cone, as a hazard is, is never evaluated off it. The moment-matched normal has no such
-//! property: a coefficient resting on its bound has mass on both sides of it there.
+//! property: a coefficient resting on its bound has mass on both sides of it there. Nor has it the
+//! shape of the law, which puts mass on the bound itself (gam#2679).
 
 use std::sync::OnceLock;
 
 use gam_linalg::roundoff::accumulation_growth;
 use gam_math::probability::normal_logsf;
+use gam_problem::gauge::Gauge;
 use gam_solve::constrained_posterior::{
-    ConstrainedPosteriorJointRule, ConstrainedPosteriorMomentStatus,
+    ConstrainedPosteriorGeometry, ConstrainedPosteriorMomentStatus, NormalLattice,
 };
 use gam_solve::model_types::{EstimationError, InferenceCovarianceMode, UnifiedFitResult};
-use ndarray::{Array1, Array2, ArrayView2};
+use ndarray::{Array1, Array2, ArrayView2, Axis, concatenate, s};
 use rayon::iter::{
     IndexedParallelIterator, IntoParallelIterator, IntoParallelRefIterator,
     IntoParallelRefMutIterator, ParallelIterator,
 };
 
-use crate::survival::location_scale::{
-    TruncatedCoefficientDraws, build_law_coefficient_draws, factorize_psd_covariance, leading_first,
-    replicate_standard_error,
-};
+use crate::survival::location_scale::factorize_psd_covariance;
 use crate::survival::predict::PosteriorMoment;
 
 /// The accuracy every integrated functional is certified to, as a fraction of its own posterior
@@ -41,6 +40,10 @@ use crate::survival::predict::PosteriorMoment;
 /// attains, as a fraction of `sqrt(p(1 − p))`; at 95% that is a tail of 2.5% ± 0.16%. A hundredth
 /// of the reported uncertainty is below what the uncertainty itself resolves.
 pub(crate) const RELATIVE_ACCURACY: f64 = 1e-2;
+
+/// Replicate lattices. A caller keeps one accumulator per replicate for every row it predicts, so
+/// they are few and long.
+const REPLICATES: usize = 8;
 
 /// Nodes per replicate lattice of the first pass: a starting point that the certificate doubles
 /// from.
@@ -63,93 +66,90 @@ const NODE_BLOCK: usize = 128;
 /// value per node until its band certifies, so this bounds the memory of a band.
 pub(crate) const NODE_CHUNK_FUNCTIONALS: usize = 256;
 
-/// The shape of a [`CoefficientLaw`].
+/// What turns the standard normals of a node into coefficients.
 enum Shape {
     /// `center + factor·z`.
-    Normal {
-        center: Array1<f64>,
-        factor: Array2<f64>,
-        rule: ConstrainedPosteriorJointRule,
+    Normal,
+    /// `center + factor·z` moved to its nearest feasible point, in the active coordinates that
+    /// `gauge` lifts. `precision` is the metric of the move up to a factor.
+    Moved {
+        law: ConstrainedPosteriorGeometry,
+        precision: Array2<f64>,
+        gauge: Gauge,
     },
-    Truncated(TruncatedCoefficientDraws),
-    /// `mean + lift·(e − 1/rates) + factor·z` with independent `e_j ~ Exp(rates_j)`.
-    Boundary {
-        mean: Array1<f64>,
-        lift: Array2<f64>,
-        rates: Array1<f64>,
-        factor: Array2<f64>,
-        rule: ConstrainedPosteriorJointRule,
-    },
+    /// `center + factor·(e − 1, z)` with this many independent unit exponentials `e`.
+    Boundary { exponentials: usize },
 }
 
-/// A rule of `dimension` independent standard normals.
-fn gaussian_rule(dimension: usize) -> Result<ConstrainedPosteriorJointRule, String> {
-    ConstrainedPosteriorJointRule::new(&Array1::zeros(0), &Array2::zeros((0, 0)), &[], dimension)
+/// The nodes of a [`CoefficientLaw`].
+struct Nodes {
+    center: Array1<f64>,
+    factor: Array2<f64>,
+    lattice: NormalLattice,
+    shape: Shape,
 }
 
-impl Shape {
+impl Nodes {
+    fn new(center: Array1<f64>, factor: Array2<f64>, shape: Shape) -> Self {
+        let lattice = NormalLattice::new(factor.ncols(), REPLICATES);
+        Self { center, factor, lattice, shape }
+    }
+
     fn normal(center: Array1<f64>, covariance: &Array2<f64>) -> Result<Self, String> {
-        let factor = leading_first(factorize_psd_covariance(covariance, "coefficient covariance")?);
-        let rule = gaussian_rule(factor.ncols())?;
-        Ok(Self::Normal {
-            center,
-            factor,
-            rule,
-        })
+        let factor = leading_first(covariance, "coefficient covariance")?;
+        Ok(Self::new(center, factor, Shape::Normal))
     }
 
-    fn rule(&self) -> &ConstrainedPosteriorJointRule {
-        match self {
-            Self::Normal { rule, .. } | Self::Boundary { rule, .. } => rule,
-            Self::Truncated(draws) => draws.rule(),
-        }
+    /// The nodes of `law`, whose Gaussian has the covariance `ambient`. The lattice's first
+    /// coordinates take the directions the constraints move.
+    fn moved(
+        law: ConstrainedPosteriorGeometry,
+        ambient: &Array2<f64>,
+        precision: Array2<f64>,
+        gauge: Gauge,
+    ) -> Result<Self, String> {
+        let (drawn, rest) = law.split(ambient)?;
+        let rest = leading_first(&rest, "covariance beside the constraints")?;
+        let center = law.unconstrained_center()?.clone();
+        let factor = concatenate![Axis(1), drawn, rest];
+        Ok(Self::new(center, factor, Shape::Moved { law, precision, gauge }))
     }
 
-    /// The coefficient vector at one node, or `None` where the law has no density.
+    /// The coefficients at the nodes `range` of one replicate, one node per row.
     fn coefficients(
         &self,
-        normal_coordinates: &Array1<f64>,
-        tangent: &[f64],
-    ) -> Result<Option<Array1<f64>>, String> {
-        let tangent_view = ndarray::ArrayView1::from(tangent);
-        match self {
-            Self::Normal { center, factor, .. } => Ok(Some(center + &factor.dot(&tangent_view))),
-            Self::Truncated(draws) => {
-                let coefficients = draws.coefficients(normal_coordinates, tangent)?;
-                Ok(draws.inside_cone(&coefficients).then_some(coefficients))
-            }
-            Self::Boundary {
-                mean,
-                lift,
-                rates,
-                factor,
-                ..
-            } => {
-                let (normals, face) = tangent_view.split_at(ndarray::Axis(0), rates.len());
-                // `−log Φ̄(z)` is a unit exponential for standard normal `z`.
-                let displacement = Array1::from_shape_fn(rates.len(), |j| {
-                    (-normal_logsf(normals[j]) - 1.0) / rates[j]
-                });
-                Ok(Some(mean + &lift.dot(&displacement) + &factor.dot(&face)))
-            }
+        replicate: usize,
+        range: std::ops::Range<usize>,
+    ) -> Result<Array2<f64>, String> {
+        let mut normals = self.lattice.nodes(replicate, range);
+        if let Shape::Boundary { exponentials } = self.shape {
+            // `−log Φ̄(z)` is a unit exponential for standard normal `z`.
+            normals
+                .slice_mut(s![.., ..exponentials])
+                .mapv_inplace(|normal| -normal_logsf(normal) - 1.0);
         }
+        let mut nodes = normals.dot(&self.factor.t()) + &self.center;
+        if let Shape::Moved { law, precision, gauge } = &self.shape {
+            law.project_draws(precision, &mut nodes)?;
+            nodes = nodes.dot(&gauge.t_full.t()) + &gauge.affine_shift;
+        }
+        Ok(nodes)
     }
 }
 
-/// The nodes one pass adds to one replicate lattice.
-struct NodeSet {
-    log_weight: Vec<f64>,
-    /// Nodes × coefficients.
-    coefficients: Array2<f64>,
+/// A factor of `covariance`, its columns in descending variance. A lattice is most uniform in its
+/// first coordinates, so the directions that carry the most variance take them.
+fn leading_first(covariance: &Array2<f64>, name: &str) -> Result<Array2<f64>, String> {
+    Ok(factorize_psd_covariance(covariance, name)?.slice(s![.., ..;-1]).to_owned())
 }
 
 /// The law of the coefficients a prediction integrates, in the fit's reported coefficient frame.
 pub struct CoefficientLaw {
     mean: Array1<f64>,
     covariance: Array2<f64>,
-    shape: Shape,
-    /// The first [`CACHED_PASSES`] passes, one node set per replicate.
-    passes: [OnceLock<Result<Vec<NodeSet>, String>>; CACHED_PASSES],
+    nodes: Nodes,
+    /// The first [`CACHED_PASSES`] passes, the coefficients of each replicate's nodes.
+    passes: [OnceLock<Result<Vec<Array2<f64>>, String>>; CACHED_PASSES],
 }
 
 impl CoefficientLaw {
@@ -188,8 +188,8 @@ impl CoefficientLaw {
             .geometry
             .as_ref()
             .and_then(|geometry| Some((geometry, geometry.constrained_posterior.as_ref()?)));
-        let shape = match constrained {
-            None => Shape::normal(mean.clone(), &covariance).map_err(invalid)?,
+        let nodes = match constrained {
+            None => Nodes::normal(mean.clone(), &covariance),
             Some((geometry, posterior)) => {
                 let gauge = &geometry.coefficient_gauge;
                 match (&posterior.moment_status, mode) {
@@ -199,40 +199,35 @@ impl CoefficientLaw {
                         },
                         InferenceCovarianceMode::Conditional,
                     ) => {
-                        let face = gauge
-                            .t_full
-                            .dot(&approximation.face_covariance)
-                            .dot(&gauge.t_full.t());
-                        let factor = leading_first(
-                            factorize_psd_covariance(&face, "boundary-mode face covariance")
-                                .map_err(invalid)?,
-                        );
-                        let rates = approximation.certificate.rates.clone();
-                        let rule = gaussian_rule(rates.len() + factor.ncols()).map_err(invalid)?;
-                        Shape::Boundary {
-                            mean: mean.clone(),
-                            lift: gauge.t_full.dot(&approximation.lift),
-                            rates,
-                            factor,
-                            rule,
-                        }
+                        let lift = gauge.t_full.dot(&approximation.face_covariance);
+                        let rates = &approximation.certificate.rates;
+                        leading_first(&lift.dot(&gauge.t_full.t()), "boundary-mode face covariance")
+                            .map(|face| {
+                                let along = gauge.t_full.dot(&approximation.lift) / rates;
+                                let factor = concatenate![Axis(1), along, face];
+                                let shape = Shape::Boundary { exponentials: rates.len() };
+                                Nodes::new(mean.clone(), factor, shape)
+                            })
                     }
                     _ => {
                         let (ambient, law) = fit.constrained_law(mode)?;
                         let active = law.posterior_mean().map_err(invalid)?;
                         mean = gauge.t_full.dot(&active) + &gauge.affine_shift;
-                        match build_law_coefficient_draws(fit, &ambient, &law).map_err(invalid)? {
-                            Some(draws) => Shape::Truncated(draws),
-                            None => Shape::normal(mean.clone(), &covariance).map_err(invalid)?,
+                        if law.correction().map_err(invalid)?.is_some() {
+                            let precision = geometry.penalized_hessian.as_array().clone();
+                            Nodes::moved(law, &ambient, precision, gauge.clone())
+                        } else {
+                            Nodes::normal(mean.clone(), &covariance)
                         }
                     }
                 }
             }
-        };
+        }
+        .map_err(invalid)?;
         Ok(Self {
             mean,
             covariance,
-            shape,
+            nodes,
             passes: std::array::from_fn(|_| OnceLock::new()),
         })
     }
@@ -250,11 +245,7 @@ impl CoefficientLaw {
     /// Whether the law is `N(mean, covariance)`, so that a functional of a few linear projections
     /// has its exact low-dimensional Gaussian law.
     pub fn is_normal(&self) -> bool {
-        matches!(self.shape, Shape::Normal { .. })
-    }
-
-    fn replicates(&self) -> usize {
-        self.shape.rule().replicates()
+        matches!(self.nodes.shape, Shape::Normal)
     }
 
     /// Nodes per replicate after pass `pass`.
@@ -262,30 +253,10 @@ impl CoefficientLaw {
         INITIAL_NODES << pass
     }
 
-    /// The nodes pass `pass` adds to one replicate lattice.
-    fn node_set(&self, pass: usize, replicate: usize) -> Result<NodeSet, String> {
+    /// The coefficients at the nodes pass `pass` adds to one replicate lattice.
+    fn node_set(&self, pass: usize, replicate: usize) -> Result<Array2<f64>, String> {
         let first = if pass == 0 { 0 } else { self.nodes_after(pass - 1) };
-        let last = self.nodes_after(pass);
-        let mut log_weight = Vec::with_capacity(last - first);
-        let mut flat = Vec::with_capacity((last - first) * self.mean.len());
-        self.shape.rule().visit_nodes(
-            replicate,
-            first,
-            last,
-            |node_log_weight, normal_coordinates, tangent| {
-                if let Some(beta) = self.shape.coefficients(normal_coordinates, tangent)? {
-                    log_weight.push(node_log_weight);
-                    flat.extend(beta.iter().copied());
-                }
-                Ok(())
-            },
-        )?;
-        let coefficients = Array2::from_shape_vec((log_weight.len(), self.mean.len()), flat)
-            .map_err(|error| format!("coefficient node layout: {error}"))?;
-        Ok(NodeSet {
-            log_weight,
-            coefficients,
-        })
+        self.nodes.coefficients(replicate, first..self.nodes_after(pass))
     }
 
     /// The posterior moments, and the central bands `functionals` asks for, of
@@ -336,12 +307,11 @@ impl CoefficientLaw {
         evaluate: &(dyn Fn(&T, usize, usize, &mut [f64]) + Sync),
     ) -> Result<Vec<IntegratedRow>, String> {
         let width = functionals.scales.len();
-        let replicates = self.replicates();
         let pending_moments: Vec<usize> = if with_moments { (0..width).collect() } else { Vec::new() };
         let mut states: Vec<RowState> = (0..rows)
             .map(|_| RowState {
-                sums: vec![PosteriorMoment::EMPTY; replicates * width],
-                values: vec![Vec::new(); banded.len()],
+                sums: vec![PosteriorMoment::EMPTY; REPLICATES * width],
+                values: vec![Vec::new(); REPLICATES * banded.len()],
                 pending_moments: pending_moments.clone(),
                 pending_bands: (0..banded.len()).collect(),
                 out: IntegratedRow {
@@ -350,11 +320,6 @@ impl CoefficientLaw {
                 },
             })
             .collect();
-        // Every row reads the same nodes, so the weights are kept once.
-        let mut weights = NodeWeights {
-            log_scale: vec![f64::NEG_INFINITY; replicates],
-            nodes: Vec::new(),
-        };
         let mut pass = 0usize;
         while states.iter().any(|state| !state.finished()) {
             let generated;
@@ -363,13 +328,13 @@ impl CoefficientLaw {
                 // worker that stole another of its iterations while it held this cell would wait
                 // on itself.
                 Some(cache) => cache
-                    .get_or_init(|| (0..replicates).map(|s| self.node_set(pass, s)).collect())
+                    .get_or_init(|| (0..REPLICATES).map(|one| self.node_set(pass, one)).collect())
                     .as_ref()
                     .map_err(Clone::clone)?,
                 None => {
-                    generated = (0..replicates)
+                    generated = (0..REPLICATES)
                         .into_par_iter()
-                        .map(|s| self.node_set(pass, s))
+                        .map(|one| self.node_set(pass, one))
                         .collect::<Result<Vec<_>, String>>()?;
                     &generated
                 }
@@ -378,7 +343,7 @@ impl CoefficientLaw {
                 .iter()
                 .enumerate()
                 .flat_map(|(replicate, set)| {
-                    let count = set.log_weight.len();
+                    let count = set.nrows();
                     (0..count)
                         .step_by(NODE_BLOCK)
                         .map(move |start| (replicate, start..(start + NODE_BLOCK).min(count)))
@@ -387,22 +352,8 @@ impl CoefficientLaw {
             for wave in blocks.chunks(rayon::current_num_threads()) {
                 let prepared = wave
                     .into_par_iter()
-                    .map(|(replicate, range)| {
-                        tables(
-                            sets[*replicate]
-                                .coefficients
-                                .slice(ndarray::s![range.clone(), ..]),
-                        )
-                    })
+                    .map(|(replicate, range)| tables(sets[*replicate].slice(s![range.clone(), ..])))
                     .collect::<Result<Vec<T>, String>>()?;
-                let weighted: Vec<(usize, f64, Vec<f64>)> = wave
-                    .iter()
-                    .map(|(replicate, range)| {
-                        let block = &sets[*replicate].log_weight[range.clone()];
-                        let (rescale, weight) = weights.admit(*replicate, block);
-                        (*replicate, rescale, weight)
-                    })
-                    .collect();
                 states
                     .par_iter_mut()
                     .enumerate()
@@ -411,51 +362,40 @@ impl CoefficientLaw {
                         let pending: &RowState = state;
                         let sums: Vec<BlockSums> = prepared
                             .par_iter()
-                            .zip(weighted.par_iter())
-                            .map(|(table, (_, _, weight))| {
-                                BlockSums::of(pending, width, banded, weight, |node, values| {
+                            .zip(wave.par_iter())
+                            .map(|(table, (_, range))| {
+                                BlockSums::of(pending, width, banded, range.len(), |node, values| {
                                     evaluate(table, node, row, values)
                                 })
                             })
                             .collect();
-                        for (sums, (replicate, rescale, _)) in sums.into_iter().zip(&weighted) {
+                        for (sums, (replicate, _)) in sums.into_iter().zip(wave) {
                             for (&functional, block) in state.pending_moments.iter().zip(sums.moments)
                             {
-                                let kept = &mut state.sums[replicate * width + functional];
-                                if *rescale != 1.0 {
-                                    *kept = kept.scaled(*rescale);
-                                }
-                                kept.merge(1.0, block);
+                                state.sums[replicate * width + functional].merge(1.0, block);
                             }
                             for (&band, block) in state.pending_bands.iter().zip(sums.values) {
-                                state.values[band].extend(block);
+                                state.values[band * REPLICATES + replicate].extend(block);
                             }
                         }
                     });
             }
-            if let Some(empty) = weights.log_scale.iter().position(|scale| !scale.is_finite()) {
-                return Err(format!(
-                    "coefficient law: replicate lattice {empty} accumulated no node inside the \
-                     fit's cone"
-                ));
-            }
-            let node_weights = (!banded.is_empty()).then(|| weights.normalized());
             let rounding = accumulation_growth(self.mean.len() + 2);
-            let last_pass = replicates * self.nodes_after(pass) >= MAXIMUM_NODES;
+            let last_pass = REPLICATES * self.nodes_after(pass) >= MAXIMUM_NODES;
             states
                 .par_iter_mut()
                 .enumerate()
                 .filter(|(_, state)| !state.finished())
                 .try_for_each(|(row, state)| {
                     let (functional, error) = state
-                        .certify(functionals, banded, replicates, node_weights.as_ref(), rounding)
+                        .certify(functionals, banded, rounding)
                         .map_err(|reason| format!("coefficient law: row {row}: {reason}"))?;
                     if last_pass && !state.finished() {
                         return Err(format!(
                             "coefficient law: functional {functional} of row {row} did not \
                              certify: after {} nodes its replicate standard error is {error:.3e} \
                              of its posterior standard deviation, above {RELATIVE_ACCURACY:.1e}",
-                            replicates * self.nodes_after(pass),
+                            REPLICATES * self.nodes_after(pass),
                         ));
                     }
                     Ok(())
@@ -519,18 +459,18 @@ impl BlockSums {
         row: &RowState,
         width: usize,
         banded: &[usize],
-        weights: &[f64],
+        nodes: usize,
         evaluate: impl Fn(usize, &mut [f64]),
     ) -> Self {
         let mut sums = Self {
             moments: vec![PosteriorMoment::EMPTY; row.pending_moments.len()],
-            values: vec![Vec::with_capacity(weights.len()); row.pending_bands.len()],
+            values: vec![Vec::with_capacity(nodes); row.pending_bands.len()],
         };
         let mut values = vec![0.0_f64; width];
-        for (node, &weight) in weights.iter().enumerate() {
+        for node in 0..nodes {
             evaluate(node, &mut values);
             for (moment, &functional) in sums.moments.iter_mut().zip(&row.pending_moments) {
-                moment.merge(weight, PosteriorMoment::point(values[functional]));
+                moment.merge(1.0, PosteriorMoment::point(values[functional]));
             }
             for (kept, &band) in sums.values.iter_mut().zip(&row.pending_bands) {
                 kept.push(values[banded[band]]);
@@ -545,60 +485,16 @@ impl BlockSums {
 /// Each result is taken at the first pass that certifies it, so it does not depend on which others
 /// are integrated beside it: asking for a band or a further surface never moves a reported mean.
 struct RowState {
-    /// `replicate · width + functional`, each replicate on its own weight scale.
+    /// `replicate · width + functional`.
     sums: Vec<PosteriorMoment>,
-    /// Each band's functional at every admitted node, until the band certifies.
+    /// Each band's functional at every node, until the band certifies: `band · REPLICATES +
+    /// replicate`.
     values: Vec<Vec<f64>>,
     /// The functionals whose moments are not certified yet.
     pending_moments: Vec<usize>,
     /// The bands that are not certified yet.
     pending_bands: Vec<usize>,
     out: IntegratedRow,
-}
-
-/// The weights of the nodes admitted so far.
-struct NodeWeights {
-    /// The largest log weight of each replicate, the scale its moments are kept on.
-    log_scale: Vec<f64>,
-    /// `(replicate, log weight)` in the order rows see the nodes.
-    nodes: Vec<(usize, f64)>,
-}
-
-/// Every admitted node's share of the pooled law, and of its own replicate.
-struct NormalizedWeights {
-    replicate: Vec<usize>,
-    weight: Vec<f64>,
-}
-
-impl NodeWeights {
-    /// Admit a block of one replicate: the factor its kept sums are rescaled by, and the block's
-    /// weights on the new scale.
-    fn admit(&mut self, replicate: usize, block: &[f64]) -> (f64, Vec<f64>) {
-        let before = self.log_scale[replicate];
-        let scale = block.iter().copied().fold(before, f64::max);
-        self.log_scale[replicate] = scale;
-        self.nodes.extend(block.iter().map(|&log_weight| (replicate, log_weight)));
-        let rescale = if before == scale { 1.0 } else { (before - scale).exp() };
-        (rescale, block.iter().map(|log_weight| (log_weight - scale).exp()).collect())
-    }
-
-    /// Each replicate sums to one.
-    fn normalized(&self) -> NormalizedWeights {
-        let mut mass = vec![0.0_f64; self.log_scale.len()];
-        for &(replicate, log_weight) in &self.nodes {
-            mass[replicate] += (log_weight - self.log_scale[replicate]).exp();
-        }
-        NormalizedWeights {
-            replicate: self.nodes.iter().map(|&(replicate, _)| replicate).collect(),
-            weight: self
-                .nodes
-                .iter()
-                .map(|&(replicate, log_weight)| {
-                    (log_weight - self.log_scale[replicate]).exp() / mass[replicate]
-                })
-                .collect(),
-        }
-    }
 }
 
 impl RowState {
@@ -612,8 +508,6 @@ impl RowState {
         &mut self,
         functionals: &Functionals,
         banded: &[usize],
-        replicates: usize,
-        weights: Option<&NormalizedWeights>,
         rounding: f64,
     ) -> Result<(usize, f64), String> {
         let mut worst = (0usize, 0.0_f64);
@@ -626,7 +520,7 @@ impl RowState {
         let (mut pending, mut settled) = (Vec::new(), Vec::new());
         for functional in std::mem::take(&mut self.pending_moments) {
             let (moment, error) =
-                self.pooled(functional, functionals.scales[functional], replicates, rounding);
+                self.pooled(functional, functionals.scales[functional], rounding);
             if !(moment.mean().is_finite() && moment.variance().is_finite()) {
                 return Err(format!(
                     "functional {functional} has no finite posterior moments (mean {}, variance {})",
@@ -651,24 +545,18 @@ impl RowState {
         }
         pending.extend(waiting.into_iter().map(|(functional, _)| functional));
         self.pending_moments = pending;
-        if let Some(weights) = weights {
-            let mut pending = Vec::new();
-            for band in std::mem::take(&mut self.pending_bands) {
-                let (ends, error) = weighted_central_band(
-                    &self.values[band],
-                    weights,
-                    replicates,
-                    functionals.level,
-                );
-                if certified(banded[band], error) {
-                    self.out.bands[band] = ends;
-                    self.values[band] = Vec::new();
-                } else {
-                    pending.push(band);
-                }
+        let mut pending = Vec::new();
+        for band in std::mem::take(&mut self.pending_bands) {
+            let values = &mut self.values[band * REPLICATES..(band + 1) * REPLICATES];
+            let (ends, error) = central_band(values, functionals.level, rounding);
+            if certified(banded[band], error) {
+                self.out.bands[band] = ends;
+                values.iter_mut().for_each(|kept| *kept = Vec::new());
+            } else {
+                pending.push(band);
             }
-            self.pending_bands = pending;
         }
+        self.pending_bands = pending;
         Ok(worst)
     }
 
@@ -678,14 +566,13 @@ impl RowState {
         &self,
         functional: usize,
         scale: FunctionalScale,
-        replicates: usize,
         rounding: f64,
     ) -> (PosteriorMoment, f64) {
         let width = self.out.moments.len();
         let mut pooled = PosteriorMoment::EMPTY;
-        let mut means = Vec::with_capacity(replicates);
-        let mut deviations = Vec::with_capacity(replicates);
-        for replicate in 0..replicates {
+        let mut means = Vec::with_capacity(REPLICATES);
+        let mut deviations = Vec::with_capacity(REPLICATES);
+        for replicate in 0..REPLICATES {
             let law = self.sums[replicate * width + functional].normalized();
             means.push(law.mean());
             deviations.push(law.variance().sqrt());
@@ -709,45 +596,40 @@ impl RowState {
     }
 }
 
-/// The central interval of the node law at `level`, and the larger replicate standard error of the
-/// two levels its ends attain, as a fraction of `sqrt(p(1 − p))`.
+/// Standard error of the mean of independent replicate estimates of one quantity.
+fn replicate_standard_error(estimates: &[f64]) -> f64 {
+    let replicates = estimates.len() as f64;
+    let mean = estimates.iter().sum::<f64>() / replicates;
+    let squares: f64 = estimates.iter().map(|value| (value - mean).powi(2)).sum();
+    (squares / (replicates * (replicates - 1.0))).sqrt()
+}
+
+/// The central interval at `level` of the node values of all replicates, and the larger replicate
+/// standard error of the two levels its ends attain, as a fraction of `sqrt(p(1 − p))`.
 ///
 /// Each end is the least node value whose cumulative share reaches its level, so it is a value the
-/// functional attains.
-fn weighted_central_band(
-    values: &[f64],
-    weights: &NormalizedWeights,
-    replicates: usize,
-    level: f64,
-) -> ((f64, f64), f64) {
+/// functional attains. Values within `rounding` of an end are that end: the nodes a constraint
+/// holds share one value up to it.
+fn central_band(values: &[Vec<f64>], level: f64, rounding: f64) -> ((f64, f64), f64) {
     let tail = 0.5 * (1.0 - level);
-    let mut order: Vec<usize> = (0..values.len()).collect();
-    order.sort_unstable_by(|&left, &right| values[left].total_cmp(&values[right]));
-    let quantile = |probability: f64| {
-        let mut cumulative = 0.0;
-        for &node in &order {
-            cumulative += weights.weight[node] / replicates as f64;
-            if cumulative >= probability {
-                return values[node];
-            }
-        }
-        values[order[order.len() - 1]]
+    let mut pooled = values.concat();
+    let mut quantile = |probability: f64| {
+        let rank = (probability * pooled.len() as f64).ceil() as usize;
+        *pooled.select_nth_unstable_by(rank.saturating_sub(1), f64::total_cmp).1
     };
     let ends = [quantile(tail), quantile(1.0 - tail)];
     let mut error = 0.0_f64;
     if ends[0] != ends[1] {
         for end in ends {
-            let mut attained = vec![0.0_f64; replicates];
-            for ((&value, &weight), &replicate) in
-                values.iter().zip(&weights.weight).zip(&weights.replicate)
-            {
-                if value <= end {
-                    attained[replicate] += weight;
-                }
-            }
-            error = error.max(
-                replicate_standard_error(&attained) / (tail * (1.0 - tail)).sqrt(),
-            );
+            let reach = end + rounding * (1.0 + end.abs());
+            let attained: Vec<f64> = values
+                .iter()
+                .map(|values| {
+                    values.iter().filter(|&&value| value <= reach).count() as f64
+                        / values.len() as f64
+                })
+                .collect();
+            error = error.max(replicate_standard_error(&attained) / (tail * (1.0 - tail)).sqrt());
         }
     }
     ((ends[0], ends[1]), error)
@@ -756,14 +638,17 @@ fn weighted_central_band(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gam_linalg::faer_ndarray::FaerCholesky;
+    use gam_math::probability::{normal_cdf, normal_pdf};
+    use gam_problem::LinearInequalityConstraints;
     use ndarray::array;
 
     fn normal_law(mean: Array1<f64>, covariance: Array2<f64>) -> CoefficientLaw {
-        let shape = Shape::normal(mean.clone(), &covariance).expect("a normal law");
+        let nodes = Nodes::normal(mean.clone(), &covariance).expect("a normal law");
         CoefficientLaw {
             mean,
             covariance,
-            shape,
+            nodes,
             passes: std::array::from_fn(|_| OnceLock::new()),
         }
     }
@@ -869,5 +754,147 @@ mod tests {
             &|beta, node, _, values| values[0] = if beta[node] > 0.2 { f64::INFINITY } else { 1.0 },
         );
         assert!(refused.is_err_and(|reason| reason.contains("no finite posterior moments")));
+    }
+
+    /// gam#2679: the posterior mean and spread of a response are integrated against the law of the
+    /// fit, not against the normal that carries its first two moments.
+    ///
+    /// The index is `η = s·(aᵀβ_h + o) + q₀ + bᵀβ_w` with two `β_w ≥ 0` whose Gaussian is centred
+    /// between their bounds. The reference moves each point of a tensor rule over `β_w` to the
+    /// nearest feasible one, by the four faces of a quadrant, and takes the normal law of
+    /// `h | β_w` in closed form for the mean and by Simpson's rule for the spread.
+    #[test]
+    fn response_moments_beat_the_moment_matched_normal_2679() {
+        let root = array![
+            [0.30, 0.00, 0.00, 0.00],
+            [0.10, 0.25, 0.00, 0.00],
+            [0.22, 0.12, 0.26, 0.00],
+            [0.18, 0.14, 0.10, 0.24],
+        ];
+        let ambient = root.dot(&root.t());
+        let center = array![0.40, -0.10, 0.04, -0.09];
+        let precision =
+            ambient.cholesky(faer::Side::Lower).expect("definite").solve_mat(&Array2::eye(4));
+        let constraints = LinearInequalityConstraints::new(
+            array![[0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+            array![0.0, 0.0],
+        )
+        .expect("two bounds");
+        let normals = ambient.dot(&constraints.a.t());
+        let gram = constraints.a.dot(&normals);
+        // The multipliers of the nearest point to one with these two values.
+        let multipliers = |values: [f64; 2]| -> [f64; 2] {
+            let det = gram[[0, 0]] * gram[[1, 1]] - gram[[0, 1]] * gram[[1, 0]];
+            let both = [
+                -(gram[[1, 1]] * values[0] - gram[[0, 1]] * values[1]) / det,
+                -(gram[[0, 0]] * values[1] - gram[[1, 0]] * values[0]) / det,
+            ];
+            let first = [-values[0] / gram[[0, 0]], 0.0];
+            let second = [0.0, -values[1] / gram[[1, 1]]];
+            [[0.0, 0.0], first, second, both]
+                .into_iter()
+                .find(|held| {
+                    (0..2).all(|row| {
+                        let value =
+                            values[row] + gram[[row, 0]] * held[0] + gram[[row, 1]] * held[1];
+                        held[row] >= 0.0 && value >= -1e-12
+                    })
+                })
+                .expect("one of the four faces holds the nearest point")
+        };
+        let mode = &center + &normals.dot(&Array1::from(multipliers([0.04, -0.09]).to_vec()));
+        let law = ConstrainedPosteriorGeometry::new(constraints, mode, center.clone(), normals.clone())
+            .expect("the law");
+        let mean = law.posterior_mean().expect("its mean");
+        let covariance = law.covariance(&ambient).expect("its covariance");
+        let nodes = Nodes::moved(law, &ambient, precision, Gauge::identity(&[4])).expect("nodes");
+        let moved = CoefficientLaw {
+            mean: mean.clone(),
+            covariance: covariance.clone(),
+            nodes,
+            passes: std::array::from_fn(|_| OnceLock::new()),
+        };
+
+        let (scale, q0, contrast) = (1.2, -0.7, array![1.2, 0.6, 0.35, 0.60]);
+        let offsets = [0.2, -2.5, -4.5, -6.5];
+        let survival = |eta: f64| normal_cdf(-eta);
+        let index = |beta: &Array1<f64>| contrast.dot(beta) + scale * offsets[0] + q0;
+        // `β_w = c_w + L z`, and the rest of the index given it.
+        let factor = {
+            let first = gram[[0, 0]].sqrt();
+            let cross = gram[[1, 0]] / first;
+            [[first, 0.0], [cross, (gram[[1, 1]] - cross * cross).sqrt()]]
+        };
+        // `(Σc)_w = L·v` makes `v` the regression of the index on `z`.
+        let regression = {
+            let along = contrast.dot(&normals);
+            let first = along[0] / factor[0][0];
+            [first, (along[1] - factor[1][0] * first) / factor[1][1]]
+        };
+        let rest = (contrast.dot(&ambient.dot(&contrast))
+            - regression[0].powi(2)
+            - regression[1].powi(2))
+        .sqrt();
+        let step = 0.04;
+        let axis = || (-200..=200).map(|node| step * f64::from(node));
+        let mut sums = [0.0; 3];
+        for first in axis() {
+            for second in axis() {
+                let values = [
+                    center[2] + factor[0][0] * first,
+                    center[3] + factor[1][0] * first + factor[1][1] * second,
+                ];
+                let push = contrast.dot(&normals.dot(&Array1::from(multipliers(values).to_vec())));
+                let eta = index(&center) + regression[0] * first + regression[1] * second + push;
+                let mass = normal_pdf(first) * normal_pdf(second);
+                sums[0] += mass;
+                sums[1] += mass * survival(eta / (1.0 + rest * rest).sqrt());
+                let square: f64 = (-40..=40)
+                    .map(|node| 0.2 * f64::from(node))
+                    .map(|z| 0.2 * normal_pdf(z) * survival(eta + rest * z).powi(2))
+                    .sum();
+                sums[2] += mass * square;
+            }
+        }
+        let reference_mean = sums[1] / sums[0];
+        let reference_sd = (sums[2] / sums[0] - reference_mean * reference_mean).sqrt();
+
+        // The survival at each offset, then the two bounded coefficients themselves.
+        let moments = |law: &CoefficientLaw| {
+            let functionals = Functionals {
+                scales: vec![FunctionalScale::Bounded; 6],
+                banded: Vec::new(),
+                level: 0.5,
+                sums: Vec::new(),
+            };
+            law.integrate(1, &functionals, &|nodes| Ok(nodes.to_owned()), &|nodes, node, _, values| {
+                let eta = contrast.dot(&nodes.row(node)) + q0;
+                for (value, offset) in values.iter_mut().zip(offsets) {
+                    *value = survival(eta + scale * offset);
+                }
+                values[4] = nodes[[node, 2]];
+                values[5] = nodes[[node, 3]];
+            })
+            .expect("certified moments")
+            .remove(0)
+            .moments
+        };
+        let normal = moments(&normal_law(mean.clone(), covariance.clone()));
+        let found = moments(&moved);
+        let mean_error = |law: &[PosteriorMoment]| (law[0].mean() - reference_mean).abs();
+        let sd_error = |law: &[PosteriorMoment]| (law[0].variance().sqrt() - reference_sd).abs();
+        let certified = RELATIVE_ACCURACY * reference_sd;
+        assert!(mean_error(&found) <= certified, "mean off by {:.3e}", mean_error(&found));
+        assert!(sd_error(&found) <= certified, "sd off by {:.3e}", sd_error(&found));
+        assert!(sd_error(&normal) > 2.0 * certified, "the normal is only {:.3e} off", sd_error(&normal));
+        for (k, moment) in found[4..].iter().enumerate() {
+            let sd = covariance[[2 + k, 2 + k]].sqrt();
+            assert!((moment.mean() - mean[2 + k]).abs() <= 0.04 * sd);
+            assert!((moment.variance().sqrt() - sd).abs() <= 0.04 * sd);
+        }
+        // The tail rows certify, and each is at least as sure to survive as the row before it.
+        for pair in found[..4].windows(2) {
+            assert!(pair[0].mean() < pair[1].mean() && pair[1].mean() <= 1.0);
+        }
     }
 }

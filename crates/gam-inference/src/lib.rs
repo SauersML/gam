@@ -36,4 +36,3 @@ pub mod shared_precision;
 pub mod skovgaard;
 pub use gam_terms::inference::smooth_test;
 pub use gam_terms::inference::structure_evidence;
-pub mod truncated_gaussian;

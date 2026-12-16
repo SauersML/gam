@@ -244,8 +244,7 @@ struct SamplePayload {
     family_kind: String,
     /// The sampler that produced the draws, stamped by that sampler itself
     /// (`PosteriorSampler::label`): `"nuts"`, `"polya-gamma"`,
-    /// `"polya-gamma-jeffreys"`, `"laplace"`, `"truncated-laplace"`, or
-    /// `"conjugate-gaussian"`. Callers use it to badge the posterior or to warn
+    /// `"polya-gamma-jeffreys"`, `"laplace"`, or `"conjugate-gaussian"`. Callers use it to badge the posterior or to warn
     /// when a class has fallen back to the approximate path.
     method: String,
     /// Metropolis acceptance rate of the draws (`PosteriorSampler::acceptance_rate`),

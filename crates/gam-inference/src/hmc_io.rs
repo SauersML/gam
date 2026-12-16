@@ -5043,13 +5043,10 @@ pub enum PosteriorSampler {
     /// accepted proposals out of its proposals; `rhat` / `ess` are measured.
     PolyaGammaJeffreysMetropolis { accepted: usize, proposals: usize },
     /// Independent draws from the Gaussian (Laplace) posterior
-    /// approximation, including its exact rejection-truncated and
-    /// latent-chart forms; `rhat = 1.0` and `ess = n_draws` hold by
+    /// approximation, including the draws moved into a constrained fit's cone
+    /// and the latent-chart form; `rhat = 1.0` and `ess = n_draws` hold by
     /// construction and diagnose nothing.
     Laplace,
-    /// Reflective HMC on the inequality-truncated Gaussian posterior
-    /// approximation; `rhat` / `ess` are measured.
-    TruncatedLaplaceHmc,
     /// Independent draws from the exact conjugate posterior of the
     /// Gaussian-identity target at the fitted smoothing parameters and
     /// dispersion. That posterior is Gaussian in closed form, so the reported
@@ -5066,7 +5063,6 @@ impl PosteriorSampler {
             Self::PolyaGammaGibbs => "polya-gamma",
             Self::PolyaGammaJeffreysMetropolis { .. } => "polya-gamma-jeffreys",
             Self::Laplace => "laplace",
-            Self::TruncatedLaplaceHmc => "truncated-laplace",
             Self::ConjugateGaussian => "conjugate-gaussian",
         }
     }
@@ -5082,7 +5078,6 @@ impl PosteriorSampler {
             Self::Nuts
             | Self::PolyaGammaGibbs
             | Self::Laplace
-            | Self::TruncatedLaplaceHmc
             | Self::ConjugateGaussian => None,
         }
     }
@@ -5097,7 +5092,7 @@ impl PosteriorSampler {
             | Self::PolyaGammaGibbs
             | Self::PolyaGammaJeffreysMetropolis { .. }
             | Self::ConjugateGaussian => true,
-            Self::Laplace | Self::TruncatedLaplaceHmc => false,
+            Self::Laplace => false,
         }
     }
 }

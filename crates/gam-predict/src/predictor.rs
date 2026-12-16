@@ -33,7 +33,7 @@ pub struct EtaPosterior<'a> {
     pub standard_error: Array1<f64>,
     pub covariance: &'a PredictionCovarianceBackend<'a>,
     /// The law of `η` in a constrained fit, of which `eta` and `standard_error` are the moments.
-    pub(crate) truncated: Option<TruncatedEta<'a>>,
+    pub(crate) constrained: Option<ConstrainedEta<'a>>,
 }
 
 impl EtaPosterior<'_> {
@@ -43,14 +43,14 @@ impl EtaPosterior<'_> {
         &self,
         read: impl Fn(&[(f64, f64)], f64) -> Result<T, EstimationError> + Sync,
     ) -> Result<Vec<T>, EstimationError> {
-        let curved = self.truncated.as_ref().filter(|truncated| truncated.curved);
-        let Some(truncated) = curved else {
+        let curved = self.constrained.as_ref().filter(|constrained| constrained.curved);
+        let Some(constrained) = curved else {
             return over_rows(self.eta.len(), |row| {
                 read(&[(self.eta[row], 1.0)], self.standard_error[row])
             });
         };
-        truncated.by_contrasts(self.input, self.eta, |contrasts, centre| {
-            let mut laws = truncated
+        constrained.by_contrasts(self.input, self.eta, |contrasts, centre| {
+            let mut laws = constrained
                 .law
                 .mixtures(contrasts)
                 .map_err(EstimationError::InvalidInput)?;
@@ -66,8 +66,8 @@ impl EtaPosterior<'_> {
     }
 }
 
-/// The law of `η̂ + g·(β − β̂)` with `β = T·θ + a` and `θ` inequality-truncated.
-pub(crate) struct TruncatedEta<'a> {
+/// The law of `η̂ + g·(β − β̂)` with `β = T·θ + a` and `θ` under inequality constraints.
+pub(crate) struct ConstrainedEta<'a> {
     predictor: &'a dyn Predictor,
     law: &'a ConstrainedProjectionLaw<'a>,
     gauge: &'a Gauge,
@@ -78,7 +78,7 @@ pub(crate) struct TruncatedEta<'a> {
     curved: bool,
 }
 
-impl TruncatedEta<'_> {
+impl ConstrainedEta<'_> {
     /// `read` at some rows at a time: the contrasts `c` with `η = cᵀθ + centre`, and the centres.
     fn by_contrasts<T>(
         &self,
@@ -324,7 +324,7 @@ pub struct Posterior<'a> {
     /// The centre of the coefficient posterior less the published coefficients.
     shift: Option<&'a Array1<f64>>,
     /// The point's covariance first and the bands' last, one entry when they are the same. In a
-    /// constrained fit each has the inequality-truncated law of the active coefficients beside it.
+    /// constrained fit each has the law of the active coefficients beside it.
     covariances: Vec<(PredictionCovarianceBackend<'a>, Option<ConstrainedProjectionLaw<'a>>)>,
     integrates: bool,
     bands: Option<Bands>,
@@ -428,8 +428,8 @@ impl Posterior<'_> {
             eta: center,
             standard_error: variance.mapv(f64::sqrt),
             covariance,
-            truncated: law.as_ref().zip(self.fit.geometry.as_ref()).map(|(law, geometry)| {
-                TruncatedEta {
+            constrained: law.as_ref().zip(self.fit.geometry.as_ref()).map(|(law, geometry)| {
+                ConstrainedEta {
                     predictor: self.predictor,
                     law,
                     gauge: &geometry.coefficient_gauge,
@@ -474,12 +474,12 @@ impl Posterior<'_> {
         let refuse = |reason: String| Err(EstimationError::InvalidInput(reason));
         let (input, eta) = (posterior.input, posterior.eta);
         if let Some(extra) = terms.extrapolation_variance {
-            if posterior.truncated.is_some()
+            if posterior.constrained.is_some()
                 || self.predictor.coefficients() != input.design.ncols()
             {
                 return refuse(
-                    "a band cannot add extrapolation variance to an inequality-truncated \
-                     posterior or to a model of several coefficient blocks"
+                    "a band cannot add extrapolation variance to a constrained posterior or to a \
+                     model of several coefficient blocks"
                         .to_string(),
                 );
             }
@@ -499,10 +499,10 @@ impl Posterior<'_> {
             covariance,
             observation,
         } = bands.request;
-        let (eta_lower, eta_upper) = match &posterior.truncated {
-            Some(truncated) => {
-                let ends = truncated.by_contrasts(input, eta, |contrasts, centre| {
-                    let intervals = truncated
+        let (eta_lower, eta_upper) = match &posterior.constrained {
+            Some(constrained) => {
+                let ends = constrained.by_contrasts(input, eta, |contrasts, centre| {
+                    let intervals = constrained
                         .law
                         .equal_tailed_intervals(contrasts, level)
                         .map_err(EstimationError::InvalidInput)?;
@@ -624,7 +624,8 @@ fn design_input(design: impl Into<DesignMatrix>, offset: ArrayView1<'_, f64>) ->
 mod tests {
     use super::*;
     use crate::test_support::{
-        corrected_half_normal_fit, half_normal_fit, half_normal_fit_beside, mean_fit, profiled_fit,
+        HALF_LINE_VARIANCE, corrected_half_line_fit, half_line_fit, half_line_fit_beside, mean_fit,
+        profiled_fit,
     };
     use InferenceCovarianceMode::{Conditional, SmoothingCorrected};
     use gam_math::probability::standard_normal_quantile;
@@ -701,8 +702,8 @@ mod tests {
             assert!((band.standard_error[row] - expected).abs() < 1e-15);
         }
         assert!(refusal(with(array![0.09], &fit)).contains("1 extrapolation variances for 2"));
-        let truncated = half_normal_fit();
-        assert!(refusal(with(array![0.0, 0.09], &truncated)).contains("inequality-truncated"));
+        let constrained = half_line_fit();
+        assert!(refusal(with(array![0.0, 0.09], &constrained)).contains("constrained posterior"));
     }
 
     #[test]
@@ -821,22 +822,27 @@ mod tests {
         assert!((plugin.mean[0] - survival(1.4)).abs() < 1e-15);
     }
 
+    /// Whether `[lower, upper]` is the 95 % interval of `max(spread·Z, 0)`: half of its mass is on
+    /// the bound.
+    fn holds_the_half_line(lower: f64, upper: f64, spread: f64) -> bool {
+        lower.abs() < 1e-12
+            && (gam_math::probability::normal_cdf(upper / spread) - 0.975).abs() < 2e-4
+    }
+
     #[test]
-    fn a_constrained_band_holds_the_quantiles_of_the_truncated_law() {
-        let band = credible(&half_normal_fit(), &BAND);
-        for (found, probability) in [(band.eta_lower[0], 0.5125), (band.eta_upper[0], 0.9875)] {
-            let expected = standard_normal_quantile(probability).expect("a quantile");
-            assert!((found - expected).abs() < 1e-12);
-        }
+    fn a_constrained_band_holds_the_quantiles_of_its_law() {
+        let band = credible(&half_line_fit(), &BAND);
+        let (lower, upper) = (band.eta_lower[0], band.eta_upper[0]);
+        assert!(holds_the_half_line(lower, upper, 1.0), "[{lower}, {upper}]");
         assert_eq!((band.lower, band.upper), (band.eta_lower, band.eta_upper));
     }
 
     /// A sandwich covariance and the uncertainty of an estimated score are added to the published
     /// covariance after the solve. The free coefficient is then `N(0, 1 + 3)`; the bounded one keeps
-    /// its half-normal.
+    /// its law.
     #[test]
     fn a_constrained_band_holds_what_was_added_to_the_covariance() {
-        let mut fit = half_normal_fit_beside(1);
+        let mut fit = half_line_fit_beside(1);
         fit.add_coefficient_covariance_correction(&array![[0.0, 0.0], [0.0, 3.0]])
             .expect("a wider covariance");
         let family = LikelihoodSpec::gaussian_identity();
@@ -850,20 +856,20 @@ mod tests {
         for (found, expected) in [
             (band.eta_lower[0], 2.0 * quantile(0.025)),
             (band.eta_upper[0], 2.0 * quantile(0.975)),
-            (band.eta_lower[1], quantile(0.5125)),
-            (band.eta_upper[1], quantile(0.9875)),
         ] {
             assert!((found - expected).abs() < 1e-6, "{found}, not {expected}");
         }
+        let (lower, upper) = (band.eta_lower[1], band.eta_upper[1]);
+        assert!(holds_the_half_line(lower, upper, 1.0), "[{lower}, {upper}]");
     }
 
-    /// `E[e^{tβ}] = 2·e^{t²/2}·Φ(t)` for the half-normal `β = |N(0, 1)|`. The normal law with its mean
-    /// and variance gives 2.664 for the mean of `e^β`, not 2.774.
+    /// `E[e^{tβ}] = 1/2 + e^{t²/2}·Φ(t)` for `β = max(Z, 0)`. The normal law with its mean and
+    /// variance gives 1.767 for the mean of `e^β`, not 1.887.
     #[test]
-    fn a_curved_link_averages_over_the_truncated_law_of_a_constrained_fit() {
-        let moment = |t: f64| 2.0 * (0.5 * t * t).exp() * gam_math::probability::normal_cdf(t);
+    fn a_curved_link_averages_over_the_law_of_a_constrained_fit() {
+        let moment = |t: f64| 0.5 + (0.5 * t * t).exp() * gam_math::probability::normal_cdf(t);
         let family = LikelihoodSpec::poisson_log();
-        let fit = half_normal_fit();
+        let fit = half_line_fit();
         let of = |bands| {
             predict(array![[0.5], [-1.0]], &family, &fit, bands, RowTerms::default())
                 .expect("a prediction")
@@ -874,29 +880,27 @@ mod tests {
         for (row, slope) in [0.5, -1.0].into_iter().enumerate() {
             let (mean, square) = (moment(slope), moment(2.0 * slope));
             let deviation = (square - mean * mean).sqrt();
-            assert!((point.mean[row] - mean).abs() < 1e-3 * deviation, "{}", point.mean);
+            assert!((point.mean[row] - mean).abs() < 3e-3 * deviation, "{}", point.mean);
             assert!((band.standard_error[row] / deviation - 1.0).abs() < 5e-3);
             assert!((point.mean_plugin[row] / (slope * fit.beta[0]).exp() - 1.0).abs() < 1e-14);
         }
     }
 
-    /// gam#3229: with the correction `C = 3` on the wall the law is the half-normal `|N(0, 4)|`, and
-    /// the standard error and the band are both its own.
+    /// gam#3229: with the correction `C = 3` the law is that of `max(2Z, 0)`, and the standard error
+    /// and the band are both its own.
     #[test]
-    fn a_constrained_smoothing_corrected_band_is_the_wider_half_normals_3229() {
-        let fit = corrected_half_normal_fit(3.0);
+    fn a_constrained_smoothing_corrected_band_is_the_wider_laws_3229() {
+        let fit = corrected_half_line_fit(3.0);
         assert_eq!(fit.published_covariance_mode(), SmoothingCorrected);
         let request = BandRequest {
             covariance: SmoothingCorrected,
             ..BAND
         };
         let band = credible(&fit, &request);
-        let spread = 2.0 * (1.0 - std::f64::consts::FRAC_2_PI).sqrt();
-        assert!((band.eta_standard_error[0] - spread).abs() < 1e-12);
-        for (found, probability) in [(band.eta_lower[0], 0.5125), (band.eta_upper[0], 0.9875)] {
-            let expected = 2.0 * standard_normal_quantile(probability).expect("a quantile");
-            assert!((found - expected).abs() < 1e-12);
-        }
+        let spread = 2.0 * HALF_LINE_VARIANCE.sqrt();
+        assert!((band.eta_standard_error[0] / spread - 1.0).abs() < 2e-3);
+        let (lower, upper) = (band.eta_lower[0], band.eta_upper[0]);
+        assert!(holds_the_half_line(lower, upper, 2.0), "[{lower}, {upper}]");
         let conditional = credible(&fit, &BAND);
         assert!((band.eta_upper[0] - conditional.eta_upper[0]).abs() > 1e-3);
     }

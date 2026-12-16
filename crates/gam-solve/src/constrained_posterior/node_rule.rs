@@ -1,23 +1,25 @@
-//! The quasi-Monte-Carlo rule of a constrained posterior: its nodes, its replicate
-//! lattices, and the certificate that stops it.
+//! The quasi-Monte-Carlo rule of a constrained posterior: a lattice of standard normals, and
+//! the certificate that stops it.
 //!
-//! A node is a draw of the Gaussian moved to its nearest feasible point
-//! ([`ProjectedFace`]), so all nodes weigh the same.
-//!
-//! The draws come from a tent-periodized Kronecker lattice. Replicate `r` is the same
-//! lattice under a shift of its own, so the replicates are equidistributed point sets with
+//! The lattice is a tent-periodized Kronecker sequence. Replicate `r` is the same sequence
+//! under a shift of its own, so the replicates are equidistributed point sets with
 //! independent errors, and the spread of their estimates measures the error of a rule, its
-//! bias included. The sequence is a prefix sequence: a consumer extends a replicate from
-//! `N` to `2N` nodes by visiting `N..2N` alone. The rule is a function of the geometry and
-//! regenerates identically wherever it is evaluated.
+//! bias included. It is a prefix sequence: a consumer extends a replicate from `N` to `2N`
+//! nodes by visiting `N..2N` alone.
+//!
+//! A node of the moments is a draw of the Gaussian moved to its nearest feasible point
+//! ([`ProjectedFace`]), so all nodes weigh the same. A functional of whole coefficient
+//! vectors takes its nodes through
+//! [`project_draws`](super::ConstrainedPosteriorGeometry::project_draws).
 
 use super::MOMENT_RELATIVE_TOLERANCE;
 use super::projected_face::{HeldRows, ProjectedFace};
 use gam_linalg::utils::splitmix64_hash;
 use gam_math::probability::standard_normal_quantile_from_tails;
 use ndarray::linalg::general_mat_mul;
-use ndarray::{Array1, Array2, ArrayView1, Axis};
+use ndarray::{Array1, Array2, Axis};
 use rayon::prelude::*;
+use std::ops::Range;
 
 /// Nodes per block. A pass over a replicate is a whole number of blocks, so the arithmetic
 /// of a node does not depend on how the pass was split between threads.
@@ -34,138 +36,82 @@ const _: () = assert!(MOMENT_INITIAL_NODES % BLOCK_NODES == 0);
 /// times.
 const MOMENT_REPLICATES: usize = 32;
 
-/// Replicates of a rule with tangent coordinates, and the nodes each starts from. Fewer and
-/// longer than those of the moments: a consumer keeps one accumulator per replicate for
-/// every row it predicts.
-const JOINT_REPLICATES: usize = 8;
-const JOINT_INITIAL_NODES: usize = 1 << 11;
-
 /// Nodes over all replicates past which a rule refuses to go on doubling.
 const MAXIMUM_NODES: usize = 1 << 25;
 
-/// Consecutive nodes of one replicate.
-pub(super) struct NodeBlock {
-    /// One row per coordinate of the correction and one column per node.
-    pub(super) point: Array2<f64>,
-    /// Independent standard normals beside them, one row per tangent coordinate.
-    tangent: Array2<f64>,
-}
-
-/// The nodes of a constrained posterior, and standard normals for the part of the
-/// coefficients that no constraint moves.
-pub struct NodeRule {
-    face: ProjectedFace,
+/// Standard normals on a Kronecker lattice, in replicates under independent shifts.
+pub struct NormalLattice {
     generator: Vec<f64>,
     shifts: Vec<Vec<f64>>,
-    tangent_dimension: usize,
 }
 
-impl NodeRule {
-    fn new(face: ProjectedFace, tangent_dimension: usize, replicates: usize) -> Self {
-        let dimension = face.dimension() + tangent_dimension;
+impl NormalLattice {
+    pub fn new(dimension: usize, replicates: usize) -> Self {
         Self {
-            face,
             generator: kronecker_generator(dimension),
-            shifts: (0..replicates)
-                .map(|replicate| lattice_shift(replicate, dimension))
-                .collect(),
-            tangent_dimension,
+            shifts: (0..replicates).map(|one| lattice_shift(one, dimension)).collect(),
         }
-    }
-
-    /// The rule the moments are taken with.
-    pub(super) fn of_moments(face: ProjectedFace) -> Self {
-        Self::new(face, 0, MOMENT_REPLICATES)
-    }
-
-    /// The rule for a functional of whole coefficient vectors.
-    pub(super) fn joint(face: ProjectedFace, tangent_dimension: usize) -> Self {
-        Self::new(face, tangent_dimension, JOINT_REPLICATES)
-    }
-
-    pub(super) fn face(&self) -> &ProjectedFace {
-        &self.face
     }
 
     pub fn replicates(&self) -> usize {
         self.shifts.len()
     }
 
-    /// Nodes per replicate for the first pass of a consumer that certifies its own
-    /// functional.
-    pub fn initial_points(&self) -> usize {
-        JOINT_INITIAL_NODES
-    }
-
-    /// Nodes over all replicates past which such a consumer refuses.
-    pub fn maximum_points(&self) -> usize {
-        MAXIMUM_NODES
-    }
-
-    /// The relative accuracy the moments of the law are certified to, below which no
-    /// functional of it is resolved.
-    pub fn relative_tolerance(&self) -> f64 {
-        MOMENT_RELATIVE_TOLERANCE
-    }
-
-    /// Visit the nodes `first..last` of one replicate: the coordinates `x` that the lift of
-    /// the correction multiplies, and the tangent's standard normals. The first error
-    /// `visit` returns ends the visit.
-    pub fn visit_nodes(
-        &self,
-        replicate: usize,
-        first: usize,
-        last: usize,
-        mut visit: impl FnMut(ArrayView1<'_, f64>, ArrayView1<'_, f64>) -> Result<(), String>,
-    ) -> Result<(), String> {
-        self.for_each_block(replicate, first, last, |block| {
-            block
-                .point
-                .columns()
-                .into_iter()
-                .zip(block.tangent.columns())
-                .try_for_each(|(point, tangent)| visit(point, tangent))
+    /// The nodes `range` of one replicate, one per row.
+    pub fn nodes(&self, replicate: usize, range: Range<usize>) -> Array2<f64> {
+        let shift = &self.shifts[replicate];
+        // The tent fold preserves the uniform measure, so `Φ⁻¹` of a folded coordinate is
+        // standard normal.
+        Array2::from_shape_fn((range.len(), self.generator.len()), |(node, dimension)| {
+            let (below, above) = folded_lattice_coordinate(
+                (range.start + node) as f64 + 0.5,
+                self.generator[dimension],
+                shift[dimension],
+            );
+            standard_normal_quantile_from_tails(below.max(f64::EPSILON), above.max(f64::EPSILON))
         })
     }
+}
 
-    /// Make the nodes `first..last` of one replicate and hand them over in blocks.
+/// The nodes the moments of a law are taken with.
+pub(super) struct NodeRule {
+    face: ProjectedFace,
+    lattice: NormalLattice,
+}
+
+impl NodeRule {
+    pub(super) fn new(face: ProjectedFace) -> Self {
+        let lattice = NormalLattice::new(face.dimension(), MOMENT_REPLICATES);
+        Self { face, lattice }
+    }
+
+    pub(super) fn face(&self) -> &ProjectedFace {
+        &self.face
+    }
+
+    pub(super) fn replicates(&self) -> usize {
+        self.lattice.replicates()
+    }
+
+    /// Make the nodes `first..last` of one replicate and hand them over in blocks, one row per
+    /// coordinate of the correction and one column per node.
     pub(super) fn for_each_block(
         &self,
         replicate: usize,
         first: usize,
         last: usize,
-        mut visit: impl FnMut(NodeBlock) -> Result<(), String>,
+        mut visit: impl FnMut(&Array2<f64>),
     ) -> Result<(), String> {
-        let shift = self.shifts.get(replicate).ok_or_else(|| {
-            format!("the rule has {} replicates and not number {replicate}", self.replicates())
-        })?;
+        let mut held = HeldRows::default();
         for start in (first..last).step_by(BLOCK_NODES) {
-            visit(self.block(shift, start, (last - start).min(BLOCK_NODES))?)?;
+            let normals = self.lattice.nodes(replicate, start..last.min(start + BLOCK_NODES));
+            let mut point = Array2::<f64>::zeros((self.face.readings(), normals.nrows()));
+            for (drawn, values) in normals.outer_iter().zip(point.columns_mut()) {
+                self.face.node(drawn.to_vec(), &mut held, values)?;
+            }
+            visit(&point);
         }
         Ok(())
-    }
-
-    fn block(&self, shift: &[f64], first: usize, nodes: usize) -> Result<NodeBlock, String> {
-        let q = self.face.dimension();
-        // The tent fold preserves the uniform measure, so `Φ⁻¹` of a folded coordinate is
-        // standard normal.
-        let normal = |dimension: usize, node: usize| {
-            let (below, above) = folded_lattice_coordinate(
-                (first + node) as f64 + 0.5,
-                self.generator[dimension],
-                shift[dimension],
-            );
-            standard_normal_quantile_from_tails(below.max(f64::EPSILON), above.max(f64::EPSILON))
-        };
-        let mut point = Array2::<f64>::zeros((self.face.readings(), nodes));
-        let mut held = HeldRows::default();
-        for (node, values) in point.columns_mut().into_iter().enumerate() {
-            self.face.node((0..q).map(|i| normal(i, node)).collect(), &mut held, values)?;
-        }
-        let tangent = Array2::from_shape_fn((self.tangent_dimension, nodes), |(slot, node)| {
-            normal(q + slot, node)
-        });
-        Ok(NodeBlock { point, tangent })
     }
 }
 
@@ -189,10 +135,7 @@ pub(super) fn certified_moments(rule: &NodeRule) -> Result<CertifiedMoments, Str
     let mut target = MOMENT_INITIAL_NODES;
     loop {
         replicates.par_iter_mut().enumerate().try_for_each(|(replicate, sums)| {
-            rule.for_each_block(replicate, evaluated, target, |block| {
-                sums.fold(&block.point);
-                Ok(())
-            })
+            rule.for_each_block(replicate, evaluated, target, |points| sums.fold(points))
         })?;
         evaluated = target;
         let nodes = evaluated * rule.replicates();

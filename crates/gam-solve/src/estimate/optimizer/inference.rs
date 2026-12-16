@@ -39,7 +39,7 @@ const SMOOTHING_WORKSPACES: usize = 8;
 ///
 /// The whole peak is charged at once: matrices that fit one at a time may not fit
 /// together. Ten can survive into the fit, six are factorization and product
-/// workspaces, and four belong to a truncated covariance assembled as a sum of
+/// workspaces, and four belong to a constrained covariance assembled as a sum of
 /// Grams (#2705, #2724).
 pub(super) fn reserve_inference_memory(p: usize) -> (bool, Option<MemoryReservation>) {
     const DENSE_BUNDLE: usize = 10 + 6 + 4 + SMOOTHING_WORKSPACES;

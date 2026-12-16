@@ -1567,7 +1567,7 @@ fn terminal_likelihood_score(
 /// prediction, sampling, EDF, and saved-model replay.
 ///
 /// The accepted Hessian, Jeffreys augmentation, likelihood score, penalty
-/// score, inequality system, ambient centre, truncated moments, and optional
+/// score, inequality system, ambient centre, constrained moments, and optional
 /// dense covariance are computed once in the same active coefficient frame.
 /// This prevents the former split path from certifying one operator for
 /// geometry while inverting a different active-face operator for covariance.
@@ -1707,7 +1707,7 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
         }
         Some(constraints) => {
             let constraints = constraints.to_dense()?;
-            // #2442: this route reaches the truncated posterior only through
+            // #2442: this route reaches the constrained posterior only through
             // `Σ = (H + S_λ + H_Φ + H_completion)⁻¹`, so it needs a PROPER
             // ambient Gaussian.
             // A constrained mode is not obliged to supply one. Constrained
@@ -1715,9 +1715,9 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
             // copositivity — and the Gaussian location-scale observed
             // information is structurally indefinite off it (its per-row
             // block `[[κ, 2rκ],[2rκ, 2r²κ]]` has determinant `−2r²κ² < 0`,
-            // the case #2387 documents). There the cone-truncated posterior
-            // still EXISTS and is proper; this decomposition simply cannot
-            // reach its moments.
+            // the case #2387 documents). There the quadratic approximation can
+            // still be proper on the cone, but no Gaussian has it, so there are
+            // no draws to move into the cone.
             //
             // So decline the COVARIANCE CHANNEL, not the fit. The
             // optimization converged and its coefficients are honest; a
@@ -1773,9 +1773,8 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
                     //
                     // Only a PROVED-improper quadratic is approximated. A proper
                     // cone posterior (#2635: indefinite ambient, copositive cone)
-                    // is a truncated Gaussian whose moments exist and are this
-                    // route's to reach, and an undecided certificate is no proof
-                    // that they do not exist.
+                    // has moments of its own, and an undecided certificate is no
+                    // proof that it has none.
                     let approximation = if decline.properness.is_proper() == Some(false) {
                         terminal_likelihood_score(
                             preferred_workspace,
@@ -1801,8 +1800,8 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
                         })
                     } else {
                         Err(gam_solve::constrained_posterior::BoundaryModeRefusal::from(
-                            "the cone-truncated posterior is not proved improper, so its \
-                             truncated Gaussian is the estimand"
+                            "the quadratic approximation is not proved improper on the cone, \
+                             so its own moments are the estimand"
                                 .to_string(),
                         ))
                     };
@@ -2378,7 +2377,7 @@ pub(crate) fn owned_mode_smoothing_correction(
 pub struct SmoothingCorrected {
     /// `C = J·V_θ·Jᵀ`.
     pub correction: Array2<f64>,
-    /// `Σ + C`, truncated to the constraints of a constrained fit.
+    /// The covariance of the law with `Σ + C`: a constrained fit moves its draws.
     pub covariance: Array2<f64>,
     pub method: gam_solve::model_types::SmoothingCorrectionMethod,
 }
@@ -3553,7 +3552,7 @@ mod required_covariance_tests {
             None,
             None,
         )
-        .expect("proper lower-truncated Gaussian posterior");
+        .expect("a proper bounded posterior");
         let constrained = posterior
             .geometry
             .constrained_posterior
@@ -3574,7 +3573,7 @@ mod required_covariance_tests {
         );
         let variance = posterior
             .covariance_conditional
-            .expect("requested truncated covariance")[[0, 0]];
+            .expect("requested covariance")[[0, 0]];
         assert!(
             variance > 0.0 && variance < 1.0,
             "finite inequality multiplier must leave variance strictly between the active-face \
@@ -3652,7 +3651,7 @@ mod required_covariance_tests {
             score: array![-1.0],
         };
         let from_score = lower_bounded_posterior(spec, &states, None, Some(&retained))
-            .expect("the retained joint score is sufficient evidence for the truncated posterior");
+            .expect("the retained joint score is sufficient evidence for the constrained posterior");
 
         let center_ws = from_working_sets
             .geometry

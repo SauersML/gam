@@ -37,13 +37,16 @@ pub fn reduced_factor(gauge: &Gauge, raw: &Array2<f64>) -> Result<Array2<f64>, E
 
 /// A covariance of saved coefficients in the active coordinates `gauge` lifts them from, whose lift
 /// it is.
-fn reduced_covariance(gauge: &Gauge, raw: &Array2<f64>) -> Result<Array2<f64>, EstimationError> {
+pub(crate) fn reduced_covariance(
+    gauge: &Gauge,
+    raw: &Array2<f64>,
+) -> Result<Array2<f64>, EstimationError> {
     let half = reduced_factor(gauge, raw)?.reversed_axes();
     reduced_factor(gauge, &half)
 }
 
 /// The published covariance and the one its Hessian gives are one where they differ by less than this
-/// part of the standard deviations, a tenth of the accuracy of the truncated moments in them.
+/// part of the standard deviations, a tenth of the accuracy of the moments in them.
 const SAME_COVARIANCE: f64 = 1e-4;
 
 impl UnifiedFitResult {
@@ -123,8 +126,7 @@ impl UnifiedFitResult {
             (None, None) => return Ok((conditional, posterior.clone())),
         };
         posterior
-            .slope_at_mode(geometry.penalized_hessian.as_array(), scale)
-            .and_then(|slope| posterior.smoothing_corrected(&conditional, &correction, &slope))
+            .smoothing_corrected(&conditional, &correction)
             .map_err(EstimationError::InvalidInput)
     }
 }

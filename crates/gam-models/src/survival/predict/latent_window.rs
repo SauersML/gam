@@ -451,8 +451,7 @@ pub fn predict_latent_window_survival(
 /// central interval under `covariance_mode`. `level` alone asks for the band: `req.estimand` and
 /// `req.with_uncertainty` are not consulted.
 ///
-/// Both read the posterior the fit reports, truncated to the cone its cumulative hazard is monotone
-/// on.
+/// Both read the posterior the fit reports, whose draws have a monotone cumulative hazard.
 pub fn predict_latent_window_posterior(
     req: SurvivalPredictRequest<'_>,
     covariance_mode: InferenceCovarianceMode,

@@ -476,12 +476,12 @@ fn survival_family<'a>(
 ///   rounding of a rail.
 /// - A location-scale band inverts the law of the two linear predictors behind
 ///   its index in the same way.
-/// - Under a cone-truncated posterior or with a wiggle, either band is the
+/// - Under a constrained posterior or with a wiggle, either band is the
 ///   certified pair of quantiles of `S` over the nodes of the coefficient law.
 /// - A transformation or Weibull cell's `log H` is linear in the coefficients
 ///   and `S = exp(−H)` is decreasing in it. Under a normal posterior the band is
-///   the image of its Gaussian interval; under a cone-truncated one it is the
-///   certified pair of quantiles of `S` over the truncated law's nodes.
+///   the image of its Gaussian interval; under a constrained one it is the
+///   certified pair of quantiles of `S` over the law's nodes.
 ///
 /// `req.with_uncertainty` must be set and `level` must lie strictly inside
 /// `(0, 1)`.

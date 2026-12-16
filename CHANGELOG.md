@@ -1,5 +1,18 @@
 ## Unreleased
 
+- **Every constrained fit has the same posterior: each draw of the unconstrained one, moved to the
+  nearest point that satisfies the constraints.** Standard fits report it (see "Coefficients under
+  constraints" below), and location-scale, survival, marginal-slope and transformation-normal fits
+  and those with a monotone link warp do so too. They reported the unconstrained posterior cut off
+  at the constraints. The cut pushes each coefficient that a constraint holds about 0.8 of its
+  standard deviation away from it, and a curve that is flat over many knots rose by the sum of these
+  pushes. The published coefficients, standard errors, bands and draws of those fits change.
+  - A coefficient can now lie exactly on its bound, and an interval can end there.
+  - Where more constraints meet than there are directions, as in a monotone surface, some of them
+    were left out of the posterior. All of them count now.
+  - `Model.sample` draws such a fit independently and reports `method == "laplace"`. The reflective
+    sampler behind `"truncated-laplace"` is gone.
+
 - **A constrained fit is no longer refused because its likelihood curves the wrong way across a
   binding constraint** (gam#3173). A monotone warp or a marginal-slope fit can sit on a constraint
   that only its multiplier holds: the curvature along the constraint's normal is negative. Below
@@ -30,9 +43,9 @@
 - **A constrained fit with a curved link averages over its own posterior.** The mean of a monotone or
   bounded fit under a log, logit or other curved link, its standard error and the band of a fresh
   response were taken over a normal with the posterior's mean and variance. They are now taken over
-  the truncated posterior itself, as the credible band was. For a log-link coefficient with a standard
-  normal posterior cut at zero the predicted mean is 2.774, where it was 2.664. Fits with an identity
-  link do not change.
+  the posterior itself, as the credible band was. For a log-link coefficient `max(Z, 0)` with a
+  standard normal `Z` the predicted mean is 1.887, where it was 1.767. Fits with an identity link do
+  not change.
 
 - **`gam diagnose` reads the right curvature under a link that is not canonical.** The leverage of a row
   of a probit, cloglog or gamma-log fit took the expected curvature of the row and the inverse of a
@@ -53,7 +66,7 @@
   negative binomial, beta and Tweedie) published the slope `|dμ/dη|·SE(η)`, which vanishes where the
   inverse link saturates, so their standard errors of the mean change. The band stays the image of
   the quantiles of `η`; it is not `mean ± z·SE`, and cannot leave the range of the mean.
-  - A fit under inequality constraints reads its band from the truncated posterior in every class,
+  - A fit under inequality constraints reads its band from its own posterior in every class,
     and a band that cannot add the variance of an extrapolating term refuses it.
   - Rust: `predict_gam_posterior` and `with_posterior` with a `BandRequest` return one
     `PosteriorPrediction`. They replace `predict_gamwith_uncertainty`, `resolve_prediction_request`,
@@ -126,12 +139,12 @@
   conformal rank falls on such a row.
 
 - **Competing-risks predictions integrate the posterior the fit reports** (gam#3575). A monotone
-  baseline with a coefficient on its bound has a truncated posterior. Single-event prediction
+  baseline with a coefficient on its bound has a posterior that is not normal. Single-event prediction
   already integrated it; competing-risks prediction still shrank its nodes toward the bound, which
   put every node on the mode and reported a standard error near zero. Transformation and Weibull
   predictions of either kind now share one engine: `log H_k(t)` is linear in the coefficients, so
   a normal posterior gives closed forms for the survival, the event density, the hazard and the
-  cumulative hazard, and a truncated one is integrated over feasible coefficient vectors to a
+  cumulative hazard, and a constrained one is integrated over feasible coefficient vectors to a
   certified accuracy. The time basis is evaluated once per time grid instead of once per row, time
   and node. The cumulative incidence is a Gauss-Legendre integral split at the baseline's knots,
   and it completes to one with the overall survival exactly.
@@ -214,11 +227,10 @@
   refused gradient-only search, and assembling the Hessian took 79% to 94% of its time. The cost
   for a fit above 24 coordinates that already certified is not measured. The default standard
   errors of such a fit can become smoothing-corrected.
-- **A constrained fit's published mean no longer leaves its constraints** (gam#3228). Truncating
-  the posterior moves its mean, and could carry it across a constraint that was slack at the mode
-  and had therefore been left out of the truncation. Such rows are now judged again at the
-  truncated mean and join the truncation when it brings them to their wall. Means and intervals of
-  those fits change.
+- **A constrained fit's published mean no longer leaves its constraints** (gam#3228). The
+  constraints move the mean of the posterior, and could carry it across one that was slack at the
+  mode and had therefore been left out. Such constraints are now judged again at the new mean and
+  taken up when it comes near them. Means and intervals of those fits change.
 - **A constrained survival location-scale fit predicts where rounding used to refuse it.** The
   covariance left after removing the constrained directions was formed by subtraction, and came
   out indefinite where those directions carried nearly all the variance. It is now formed as a
@@ -371,23 +383,19 @@
   re-derives it on the training rows, and a later freeze keeps the re-derived one. Prediction
   replays the fit's `R` bit for bit.
 
-- **One smoothing-corrected covariance for every fit: `V + J·V_ρ·Jᵀ`, truncated once to the
-  constraints** (gam#3229). A constrained fit published the average of its truncated laws at two
+- **One smoothing-corrected covariance for every fit: `V + J·V_ρ·Jᵀ`, constrained once**
+  (gam#3229). A constrained fit published the average of its truncated laws at two
   smoothing strengths per direction, one standard deviation of `log λ` to each side, and an
   unconstrained custom-family fit added the matching term `½ tr(V″ V_ρ)`. Both leave out the shift
   of the mean of `log λ` from its estimate, which is of the same order. The standard errors were
   too wide: by 22 % for thirty random intercepts beside a bound that was not active, and without
   limit where `log λ` is poorly determined. A fit with a bound that is not active now gives the
-  standard errors of the fit without it. Beside an active bound the wider law keeps the slope its
-  density has at the mode, so the centre moves with the width. The predictor, the summary and the
+  standard errors of the fit without it. Beside an active bound the wider law keeps its centre and
+  moves each draw as the fit at its smoothing parameters does. The predictor, the summary and the
   survival location-scale response moments read the same law. Constrained custom-family fits with a design
   hyperparameter get a corrected covariance too. Their correction also reads the covariance before
-  the truncation now; it read the truncated one. Saved models have to be fitted again (payload
-  v42).
-
-  A projection's residual variance is floored at the rounding band of its two quadratic forms, not
-  at `p·ε·max`. That floor had sent an exact half-normal law, whose lift rounded to `1 − ulp`,
-  through the orthant cubature.
+  the constraints act now; it read the one after. Saved models have to be fitted again (payload
+  v44).
 
 - **`curv()` recovers the sign of κ on data from its own kernel family, reports its range on the
   distance-kernel face when the profile reaches it, and certifies a κ̂ resting on a derived chart

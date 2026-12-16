@@ -264,7 +264,7 @@ mod tests {
             eta: &array![0.4],
             standard_error: array![0.0],
             covariance: &PredictionCovarianceBackend::from_dense(&certain),
-            truncated: None,
+            constrained: None,
         };
         let moments = predictor.posterior_moments(&posterior).expect("moments");
         let step = 1e-5;

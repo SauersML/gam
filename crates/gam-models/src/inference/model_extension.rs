@@ -495,7 +495,7 @@ fn insert_coefficient_into_saved_fit(
                 // posterior whose truncation refers to a coordinate system that
                 // no longer exists, so refuse instead.
                 return Err(
-                    "extend_with_group cannot extend a fit carrying an inequality-truncated \
+                    "extend_with_group cannot extend a fit carrying a constrained \
                      posterior geometry: the truncation identity is stated in the pre-extension \
                      active coordinates. Refit with the new level present."
                         .to_string(),

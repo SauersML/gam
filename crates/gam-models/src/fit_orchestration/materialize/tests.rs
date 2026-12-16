@@ -4066,8 +4066,8 @@ fn gaussian_location_scale_wiggle_face_criterion_gradient_matches_central_differ
         )
     };
     let solved = refit(spec.clone()).expect("face fixture wiggle refit");
-    // The published coefficients are the truncated posterior's mean (gam#2921),
-    // which is strictly inside the cone; the face the criterion prices is the
+    // The published coefficients are the posterior mean (gam#2921), which is
+    // inside the cone; the face the criterion prices is the
     // mode's, which the constrained-posterior geometry keeps (gam#3228).
     let published = &solved.fit.fit.block_states[2].beta;
     let wiggle_width = published.len();

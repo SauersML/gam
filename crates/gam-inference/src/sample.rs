@@ -46,7 +46,6 @@ use gam_models::survival::{
 use gam_models::wiggle::{buildwiggle_block_input_from_orders, split_wiggle_penalty_orders};
 use gam_problem::types::{LikelihoodSpec, ResponseFamily};
 use gam_runtime::resource::{MemoryGovernor, ResourcePolicy, rows_for_target_bytes};
-use gam_solve::constrained_posterior::ConstraintLaw;
 use gam_solve::estimate::validate_all_finite;
 use gam_terms::smooth::build_term_collection_design;
 use gam_terms::smooth::{LinearCoefficientGeometry, weighted_blockwise_penalty_sum};
@@ -239,11 +238,11 @@ fn likelihood_spec_for_saved_model(model: &SavedModel) -> Result<LikelihoodSpec,
 ///   wiggle + covariate blocks) on the supplied data, evaluates the mode,
 ///   and runs the survival-flat NUTS path. Latent and location-scale modes
 ///   are explicitly rejected here.
-/// * Location-scale GLM and bernoulli marginal-slope draw the Laplace
-///   posterior, truncated to the persisted coefficient cone whenever the fit
-///   certified one. Transformation-normal always draws its persisted
-///   monotonicity-cone-truncated posterior with the exact reflective HMC of
-///   [`crate::truncated_gaussian`].
+/// * Location-scale GLM, bernoulli marginal-slope and transformation-normal
+///   draw the Laplace posterior.
+///
+/// A fit under inequality constraints draws its Laplace posterior whatever its
+/// class, each draw moved to its nearest point that satisfies them.
 pub fn sample_saved_model(
     model: &SavedModel,
     data: ArrayView2<'_, f64>,
@@ -317,15 +316,7 @@ pub fn sample_saved_model(
             constrained_laplace_fallback(model, cfg, "bernoulli marginal-slope posterior")
         }
         PredictModelClass::TransformationNormal => {
-            // The CTN posterior is the Laplace Gaussian TRUNCATED to the
-            // monotonicity cone Γ = Ψ Aᵀ ≥ 0 (gam#2306 §5). The fit persists
-            // that law's identity — the KKT mode, the ambient centre
-            // `mode − Σ·∇` and the exact `A β ≥ b` — and publishes the
-            // truncated posterior MEAN as its coefficients, so the reported
-            // coefficient vector is neither the centre nor the start of the
-            // draw (gam#3724). Sample the persisted law exactly.
-            let fit = fit_result_from_saved_model_for_prediction(model)?;
-            sample_standard_truncated(&fit, cfg)
+            constrained_laplace_fallback(model, cfg, "transformation-normal posterior")
         }
     }
 }
@@ -594,7 +585,7 @@ fn sample_standard_normal<R: rand::Rng + ?Sized>(rng: &mut R) -> f64 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StandardPosteriorRoute {
     BoundedLatent,
-    InequalityTruncated,
+    Constrained,
     GaussianClosedForm,
     UnconstrainedNuts,
 }
@@ -614,13 +605,13 @@ fn standard_posterior_route(
         );
     }
     if has_persisted_inequality {
-        return Ok(StandardPosteriorRoute::InequalityTruncated);
+        return Ok(StandardPosteriorRoute::Constrained);
     }
     if has_link_wiggle || declares_linear_inequality {
         return Err(
             "standard constrained-coefficient posterior: the fitted model declares inequality \
-             constraints but has no persisted inequality-truncated posterior identity; refit with \
-             the current schema"
+             constraints but has no persisted constrained posterior; refit with the current \
+             schema"
                 .to_string(),
         );
     }
@@ -635,13 +626,13 @@ fn standard_posterior_route(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LaplaceFallbackRoute {
-    InequalityTruncated,
+    Constrained,
     UnconstrainedGaussian,
 }
 
 /// Whether a model class with no exact NUTS implementation may draw from the
 /// UNCONSTRAINED Laplace Gaussian, or must draw from the persisted
-/// inequality-truncated posterior instead (#2536).
+/// constrained posterior instead (#2536).
 ///
 /// This is [`standard_posterior_route`]'s shape (#2438) applied to the fallback
 /// arms of [`sample_saved_model`], and it deliberately does NOT decide on
@@ -662,13 +653,12 @@ fn laplace_fallback_route(
     has_persisted_inequality: bool,
 ) -> Result<LaplaceFallbackRoute, String> {
     if has_persisted_inequality {
-        return Ok(LaplaceFallbackRoute::InequalityTruncated);
+        return Ok(LaplaceFallbackRoute::Constrained);
     }
     if has_link_wiggle || declares_linear_inequality {
         return Err(
             "the fitted model declares inequality constraints but carries no persisted \
-             inequality-truncated posterior identity, so a Laplace-Gaussian draw would put mass \
-             outside the cone the fit certified (a negative monotone-wiggle coefficient is a \
+             constrained posterior, so a Laplace-Gaussian draw would put mass outside the cone the fit certified (a negative monotone-wiggle coefficient is a \
              non-monotone warp the model cannot produce); refit with the current schema, or read \
              the covariance decline this fit recorded"
                 .to_string(),
@@ -677,14 +667,8 @@ fn laplace_fallback_route(
     Ok(LaplaceFallbackRoute::UnconstrainedGaussian)
 }
 
-/// `laplace_gaussian_fallback` for the model classes that can carry a
-/// coefficient cone, routed through the persisted truncated posterior whenever
-/// the fit certified one.
-///
-/// The truncated draw itself is class-agnostic: [`sample_standard_truncated`]
-/// consumes the persisted mode, ambient centre and `Aβ ≥ b` and nothing that is
-/// specific to a `Standard` fit, so these arms reuse it rather than growing a
-/// second implementation of the same law.
+/// `laplace_gaussian_fallback` for the model classes that can carry a coefficient cone, whose
+/// persisted posterior the draws then have.
 fn constrained_laplace_fallback(
     model: &SavedModel,
     cfg: &NutsConfig,
@@ -723,29 +707,7 @@ fn constrained_laplace_fallback(
     )
     .map_err(|reason| format!("{rationale}: {reason}"))?;
     match route {
-        LaplaceFallbackRoute::InequalityTruncated => {
-            // `sample_standard_truncated` reads the persisted mode, ambient
-            // centre and `Aβ ≥ b` from the geometry and whitens with the fit's
-            // penalised Hessian. Those agree only while the geometry and the
-            // reported coefficient vector share one coordinate frame. The
-            // survival location-scale finalizer composes a finalization gauge
-            // onto the geometry it forwards, so this is a real precondition on
-            // this path and not a formality — and a gauge that rotates without
-            // changing the dimension would produce draws in the wrong
-            // coordinates while every length check still passed. Assert it.
-            let geometry = fit.geometry.as_ref().ok_or_else(|| {
-                format!("{rationale}: a persisted inequality identity requires a coefficient geometry")
-            })?;
-            if !geometry.coefficient_gauge.is_identity() {
-                return Err(format!(
-                    "{rationale}: the fit carries an inequality-truncated posterior in a gauged \
-                     coefficient frame, and the truncated draw is only defined where that frame \
-                     is the one the reported coefficients live in; sampling here would return \
-                     draws in the wrong coordinates, so it is declined rather than approximated"
-                ));
-            }
-            sample_standard_truncated(&fit, cfg)
-        }
+        LaplaceFallbackRoute::Constrained => sample_constrained(&fit, cfg),
         LaplaceFallbackRoute::UnconstrainedGaussian => {
             laplace_gaussian_fallback(model, cfg, rationale)
         }
@@ -803,14 +765,14 @@ fn sample_standard(
     {
         return Err(format!(
             "expectile(tau={tau}) posterior sampling draws from the published sandwich \
-             covariance, which has no inequality-truncated or bounded-coefficient sampler; \
+             covariance, which has no constrained or bounded-coefficient sampler; \
              this fit's constrained coefficients would be drawn from the Gaussian working \
              likelihood instead"
         ));
     }
     match route {
-        StandardPosteriorRoute::InequalityTruncated => {
-            return sample_standard_truncated(&fit, cfg);
+        StandardPosteriorRoute::Constrained => {
+            return sample_constrained(&fit, cfg);
         }
         StandardPosteriorRoute::GaussianClosedForm => {
             return laplace_gaussian_fallback(model, cfg, "standard gaussian posterior");
@@ -1092,7 +1054,7 @@ fn sample_standard_bounded(
     // coefficient-covariance scale the fit used for `Vb` (`σ̂²` for a profiled
     // Gaussian, `1` for fixed-scale Binomial). Re-applying `√cov_scale` here
     // keeps the draw spread identical to the reported `summary().std_error`
-    // (gam#1514); the truncated-constraint path does the analogous √φ lift.
+    // (gam#1514).
     let sqrt_cov_scale =
         sampling_sqrt_covariance_scale(&fit, "standard bounded-coefficient posterior")?;
     let n_total = cfg.n_samples.saturating_mul(NUTS_CHAINS);
@@ -1109,13 +1071,18 @@ fn sample_standard_bounded(
     Ok(independent_draws(samples, InferenceCovarianceMode::Conditional))
 }
 
-/// Independent draws of a standard fit's constrained posterior: draws of its Gaussian,
-/// each moved to its nearest feasible point, under the covariance the fit publishes.
-fn sample_projected(
+/// Independent draws of a fit whose coefficients carry inequality constraints `Aβ ≥ b`: bounds on
+/// a parametric term (#1507), a shape (#1509), a monotone link warp or transformation (#3724).
+/// They are draws of the fit's Gaussian, each moved to its nearest feasible point, under the
+/// covariance the fit publishes.
+fn sample_constrained(
     fit: &gam_solve::estimate::UnifiedFitResult,
-    geometry: &gam_solve::estimate::FitGeometry,
     cfg: &NutsConfig,
 ) -> Result<NutsResult, String> {
+    let geometry = fit
+        .geometry
+        .as_ref()
+        .ok_or("constrained posterior: the saved fit has no coefficient geometry")?;
     let mode = fit.published_covariance_mode();
     let (covariance, posterior) = fit.constrained_law(mode).map_err(|error| error.to_string())?;
     let p = covariance.nrows();
@@ -1124,126 +1091,6 @@ fn sample_projected(
     posterior.project_draws(geometry.penalized_hessian.as_array(), &mut draws)?;
     let draws = lift_active_samples_to_saved(draws, &geometry.coefficient_gauge)?;
     Ok(independent_draws(draws, mode))
-}
-
-/// Posterior draws for a fit whose coefficients carry linear
-/// *inequality* constraints `A β ≥ b` — `nonnegative()` / `linear(min,max)` /
-/// `linear(min=, max=)` box bounds on a parametric term (#1507) and the
-/// monotone/convex/concave shape cone `γ_j ≥ 0` on a spline (#1509).
-///
-/// A standard fit's draws are moved to their nearest feasible point
-/// ([`sample_projected`]). Any other posterior is the Laplace Gaussian `N(mode, φ·H⁻¹)`
-/// *truncated* to the feasible polytope. For a Gaussian-identity model this is the exact
-/// posterior; for a non-Gaussian GLM it is the constraint-respecting Laplace
-/// approximation — the same modelling choice the `bounded()` term makes. The
-/// draws are produced by exact reflective Hamiltonian Monte Carlo
-/// ([`crate::truncated_gaussian`]), so every draw is feasible and each draw's
-/// marginal law is exactly the truncated Gaussian. Successive draws are only
-/// independent when the quarter-period trajectory hits no wall; whenever a
-/// constraint is active at the mode the trajectory reflects on every draw and
-/// consecutive draws are autocorrelated, so `rhat`/`ess` are MEASURED with the
-/// split-chain Gelman–Rubin diagnostic rather than asserted.
-fn sample_standard_truncated(
-    fit: &gam_solve::estimate::UnifiedFitResult,
-    cfg: &NutsConfig,
-) -> Result<NutsResult, String> {
-    validate_nuts_config(cfg).map_err(String::from)?;
-    // Consume the persisted inequality-truncated posterior identity (#2417 /
-    // #2419) rather than re-deriving it from the rebuilt design: the reported
-    // coefficient vector is the feasible KKT mode, which is NOT the ambient
-    // Gaussian centre the truncated law is centred on whenever a constraint is
-    // active. Both, and the exact `A β ≥ b`, come from the fit.
-    let geometry = fit.geometry.as_ref().ok_or_else(|| {
-        "standard constrained-coefficient posterior: saved fit has no coefficient geometry"
-            .to_string()
-    })?;
-    let constrained = geometry.constrained_posterior.as_ref().ok_or_else(|| {
-        "standard constrained-coefficient posterior: saved fit has constraints but no persisted \
-         inequality-truncated posterior identity; refit with the current schema"
-            .to_string()
-    })?;
-    if matches!(constrained.law, ConstraintLaw::Projected { .. }) {
-        return sample_projected(fit, geometry, cfg);
-    }
-    // In the units of the solve, whose tolerance the feasible start answers to.
-    let unit = constrained.coefficient_unit();
-    let mode = &constrained.mode / unit;
-    let center = constrained.unconstrained_center()? / unit;
-    let constraints = gam_problem::LinearInequalityConstraints {
-        a: constrained.constraints.a.clone(),
-        b: &constrained.constraints.b / unit,
-    };
-    let p = mode.len();
-    if p == 0 {
-        return Err(
-            "standard constrained-coefficient posterior: cannot sample from an empty coefficient \
-             vector"
-                .to_string(),
-        );
-    }
-    // The saved standard fit exports the unscaled user-scale penalised Hessian
-    // `H`; the truncated sampler whitens with its Cholesky and re-applies the
-    // √(coefficient covariance scale) so the posterior covariance is
-    // `cov_scale·H⁻¹`, identical to the unconstrained Gaussian/bounded paths
-    // (#679): the scale is φ for Gaussian-like families and 1 for
-    // Gamma/Tweedie/NB, whose IRLS weights already carry the full Fisher
-    // information — re-applying the response φ there would shrink or inflate
-    // every constrained interval by √φ.
-    let penalized_hessian =
-        explicit_fit_hessian_for_whitening(&fit, p, "saved standard constrained model")?;
-    let sqrt_cov_scale =
-        sampling_sqrt_covariance_scale(&fit, "standard constrained-coefficient posterior")? / unit;
-
-    let mut draws = crate::truncated_gaussian::sample_truncated_gaussian_posterior(
-        &center,
-        &mode,
-        &penalized_hessian,
-        sqrt_cov_scale,
-        &constraints,
-        cfg.n_samples,
-        chain_stream_seed(cfg.seed, 0, 0x7290_C047_5D6E_B14Du64),
-    )?;
-    draws.chains *= unit;
-    // Reflective HMC draws are iid only while no wall is hit; an active
-    // constraint at the mode makes every trajectory reflect, correlating
-    // consecutive draws. Measure the diagnostics on the kept draws instead of
-    // asserting the iid triple. Diagnose the active Markov state before
-    // lifting: a rectangular gauge can add deterministic raw coordinates whose
-    // zero variance has no R-hat.
-    let (rhat, ess) = super::hmc_io::compute_split_rhat_and_ess(&draws.chains);
-    let converged = super::hmc_io::mixing_converged(rhat, ess);
-    let warmup_transitions = draws.warmup_transitions;
-    let active_samples = draws.into_stacked();
-
-    // Public draws use the saved/raw coefficient order. The persisted
-    // inequalities and precision live in the gauge's active frame, so sample
-    // there and then apply the exact affine section β_saved = Tθ_active + a.
-    // Identity gauges move the allocation unchanged and remain bit-for-bit.
-    let samples = lift_active_samples_to_saved(active_samples, &geometry.coefficient_gauge)?;
-    let raw_p = samples.ncols();
-    if raw_p != fit.beta.len() {
-        return Err(format!(
-            "standard constrained-coefficient posterior: gauge lifted {raw_p} coefficients but \
-             the saved fit reports {}",
-            fit.beta.len(),
-        ));
-    }
-    let posterior_mean = samples
-        .mean_axis(ndarray::Axis(0))
-        .unwrap_or_else(|| Array1::<f64>::zeros(raw_p));
-    let posterior_std = samples.std_axis(ndarray::Axis(0), 1.0);
-
-    Ok(NutsResult {
-        samples,
-        posterior_mean,
-        posterior_std,
-        rhat,
-        ess,
-        converged,
-        warmup_transitions,
-        sampler: PosteriorSampler::TruncatedLaplaceHmc,
-        covariance: InferenceCovarianceMode::Conditional,
-    })
 }
 
 fn lift_active_samples_to_saved(
@@ -1819,18 +1666,18 @@ mod tests {
         assert_eq!(
             standard_posterior_route(false, false, true, true, true)
                 .expect("saved link-wiggle cone"),
-            StandardPosteriorRoute::InequalityTruncated,
+            StandardPosteriorRoute::Constrained,
             "a Gaussian link wiggle must reach the cone before the closed-form shortcut",
         );
         assert_eq!(
             standard_posterior_route(false, false, true, true, false)
                 .expect("saved link-wiggle cone"),
-            StandardPosteriorRoute::InequalityTruncated,
+            StandardPosteriorRoute::Constrained,
             "a non-Gaussian link wiggle consumes the same fitted Laplace posterior",
         );
         let missing = standard_posterior_route(false, false, true, false, true)
             .expect_err("a link wiggle without persisted constraint geometry must refuse");
-        assert!(missing.contains("no persisted inequality-truncated posterior identity"));
+        assert!(missing.contains("no persisted constrained posterior"));
         assert_eq!(
             standard_posterior_route(false, false, false, false, true)
                 .expect("unconstrained Gaussian"),
@@ -1984,14 +1831,14 @@ mod tests {
 
     /// The defect: a fit that certified a cone must not be sampled from the
     /// unconstrained Laplace Gaussian. With the cone persisted, the fallback
-    /// arms take the truncated law.
+    /// arms take the constrained law.
     #[test]
-    fn a_persisted_cone_routes_the_fallback_arms_to_the_truncated_law() {
+    fn a_persisted_cone_routes_the_fallback_arms_to_the_constrained_law() {
         for &declares in &[false, true] {
             for &wiggle in &[false, true] {
                 assert_eq!(
                     laplace_fallback_route(declares, wiggle, true),
-                    Ok(LaplaceFallbackRoute::InequalityTruncated),
+                    Ok(LaplaceFallbackRoute::Constrained),
                     "a persisted inequality identity is the dispatch authority \
                      (declares={declares}, wiggle={wiggle})"
                 );
@@ -2017,7 +1864,7 @@ mod tests {
                 "a declared cone without its persisted identity has no admissible draw",
             );
             assert!(
-                error.contains("no persisted inequality-truncated posterior identity"),
+                error.contains("no persisted constrained posterior"),
                 "the refusal must name what is missing, got: {error}"
             );
             assert!(
@@ -2051,9 +1898,9 @@ mod tests {
                     let standard = standard_posterior_route(false, declares, wiggle, persisted, false);
                     let fallback = laplace_fallback_route(declares, wiggle, persisted);
                     match (standard, fallback) {
-                        (Ok(StandardPosteriorRoute::InequalityTruncated), Ok(other)) => assert_eq!(
+                        (Ok(StandardPosteriorRoute::Constrained), Ok(other)) => assert_eq!(
                             other,
-                            LaplaceFallbackRoute::InequalityTruncated,
+                            LaplaceFallbackRoute::Constrained,
                             "declares={declares} wiggle={wiggle} persisted={persisted}"
                         ),
                         (Ok(StandardPosteriorRoute::UnconstrainedNuts), Ok(other)) => assert_eq!(

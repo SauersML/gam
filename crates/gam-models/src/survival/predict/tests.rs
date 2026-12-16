@@ -1116,100 +1116,65 @@ fn with_coefficients(model: &SavedModel, coefficients: &Array1<f64>) -> SavedMod
     model
 }
 
-/// 4000 draws of a saved fit's cone-truncated coefficient posterior by exact Hamiltonian dynamics
-/// (Pakman and Paninski, 2014): in the coordinates `z` where the ambient `N(β_unc, Σ)` is standard
-/// normal, a particle moves as `z cos t + v sin t` and is reflected by each wall of the cone.
-/// `surfaces` is evaluated at each, so the reference shares nothing with the rule that publishes
-/// the posterior mean.
+/// 4000 draws of a saved fit's constrained coefficient posterior: draws of its Gaussian, each moved
+/// to its nearest feasible point by cyclic ascent on the multipliers (Hildreth, 1957). `surfaces` is
+/// evaluated at each, so the reference shares nothing with the rule that publishes the posterior
+/// mean.
 fn cone_draws(
     model: &SavedModel,
     seed: u64,
     surfaces: impl Fn(&SavedModel) -> Vec<f64> + Sync,
 ) -> Vec<Vec<f64>> {
     use rayon::iter::{IntoParallelIterator, ParallelIterator};
-    let factorize = |matrix: &Array2<f64>| {
-        crate::survival::location_scale::factorize_psd_covariance(matrix, "reference covariance")
-            .expect("a positive semidefinite reference matrix")
-    };
     let fit = fit_result_from_saved_model_for_prediction(model).expect("saved fit");
-    let geometry = fit.geometry.as_ref().expect("fit geometry");
-    let constrained = geometry
-        .constrained_posterior
-        .as_ref()
-        .expect("the fit publishes its constrained posterior");
-    let correction = constrained
-        .correction()
-        .expect("available moments")
-        .expect("the fixture's posterior must carry an active cone");
-    let gauge = &geometry.coefficient_gauge;
-    let unconstrained = constrained.unconstrained_center().expect("ambient centre");
-    let center = gauge.t_full.dot(unconstrained) + &gauge.affine_shift;
-    let lift = gauge.t_full.dot(&correction.lift);
-    let factor = factorize(
-        &(fit.beta_covariance().expect("conditional covariance")
-            + &lift.dot(&correction.removed_normal_variance).dot(&lift.t())),
-    );
-    // Every raw displacement lies in the range of the full-column-rank gauge `T`, so its active
-    // coordinates are `(TᵀT)⁻¹Tᵀd`.
-    let mut inverse_root = factorize(&gauge.t_full.t().dot(&gauge.t_full));
-    for mut column in inverse_root.columns_mut() {
-        let eigenvalue = column.dot(&column);
-        column /= eigenvalue;
-    }
-    let active = inverse_root.dot(&inverse_root.t()).dot(&gauge.t_full.t()).dot(&factor);
-    let cone = constrained.constraints.a.dot(&active);
-    let slack = constrained.constraints.a.dot(unconstrained) - &constrained.constraints.b;
-    // The columns of `factor` are orthogonal, and the posterior mean is inside the cone.
-    let displacement = &fit.beta - &center;
-    let start = Array1::from_shape_fn(factor.ncols(), |j| {
-        factor.column(j).dot(&displacement) / factor.column(j).dot(&factor.column(j))
-    });
-    const LEGS_PER_DRAW: usize = 8;
+    let (ambient, law) =
+        fit.constrained_law(InferenceCovarianceMode::Conditional).expect("the constrained law");
+    assert!(law.correction().expect("moments").is_some(), "no constraint is near the law");
+    let gauge = &fit.geometry.as_ref().expect("fit geometry").coefficient_gauge;
+    let center = law.unconstrained_center().expect("the centre");
+    let factor = crate::survival::location_scale::factorize_psd_covariance(&ambient, "reference")
+        .expect("a positive semidefinite covariance");
+    let rows = &law.constraints.a;
+    let normals = ambient.dot(&rows.t());
+    let gram = rows.dot(&normals);
     (0..16_u64)
         .into_par_iter()
-        .flat_map_iter(|chain| {
-            let mut rng = Lcg3038(seed ^ ((chain + 1) << 32));
-            let mut z = start.clone();
-            let mut kept = Vec::new();
-            for leg in 1..=255 * LEGS_PER_DRAW {
-                let mut velocity = Array1::from_shape_fn(z.len(), |_| rng.normal());
-                let mut left = std::f64::consts::FRAC_PI_2;
-                while left > 0.0 {
-                    let (position, speed) = (cone.dot(&z), cone.dot(&velocity));
-                    // `s + r cos(t − φ)` first falls to zero at `φ + arccos(−s/r)`.
-                    let reached = |wall: usize| {
-                        let radius = position[wall].hypot(speed[wall]);
-                        if slack[wall] + position[wall] <= 0.0 && speed[wall] < 0.0 {
-                            0.0
-                        } else if radius <= slack[wall] {
-                            f64::INFINITY
-                        } else {
-                            let turn = (-slack[wall] / radius).min(1.0).acos();
-                            (speed[wall].atan2(position[wall]) + turn)
-                                .rem_euclid(2.0 * std::f64::consts::PI)
-                        }
-                    };
-                    let (time, wall) = (0..cone.nrows())
-                        .map(|wall| (reached(wall), wall))
-                        .min_by(|a, b| a.0.total_cmp(&b.0))
-                        .expect("a cone has walls");
-                    let (sin, cos) = time.min(left).sin_cos();
-                    let moved = &z * cos + &velocity * sin;
-                    velocity = &velocity * cos - &z * sin;
-                    z = moved;
-                    if time < left {
-                        let row = cone.row(wall);
-                        let reflection = -2.0 * row.dot(&velocity) / row.dot(&row);
-                        velocity.scaled_add(reflection, &row);
+        .flat_map_iter(|stream| {
+            let mut rng = Lcg3038(seed ^ ((stream + 1) << 32));
+            let draw = || {
+                let z = Array1::from_shape_fn(factor.ncols(), |_| rng.normal());
+                let drawn = center + &factor.dot(&z);
+                let slack = rows.dot(&drawn) - &law.constraints.b;
+                let mut multipliers = Array1::<f64>::zeros(slack.len());
+                loop {
+                    let mut change = 0.0_f64;
+                    for row in 0..slack.len() {
+                        let value = slack[row] + gram.row(row).dot(&multipliers);
+                        let next = (multipliers[row] - value / gram[[row, row]]).max(0.0);
+                        let moved = (next - multipliers[row]).abs() * gram[[row, row]].sqrt();
+                        change = change.max(moved);
+                        multipliers[row] = next;
                     }
-                    left -= time;
+                    if change < 1e-10 {
+                        break;
+                    }
                 }
-                if leg > 5 * LEGS_PER_DRAW && leg % LEGS_PER_DRAW == 0 {
-                    let draw = with_coefficients(model, &(&center + &factor.dot(&z)));
-                    kept.push(surfaces(&draw));
+                let mut moved = drawn + normals.dot(&multipliers);
+                // A bound on one coefficient holds exactly, as no survival curve rises.
+                for (row, &bound) in rows.outer_iter().zip(&law.constraints.b) {
+                    let mut entries = row.iter().enumerate().filter(|(_, value)| **value != 0.0);
+                    if let (Some((index, &value)), None) = (entries.next(), entries.next())
+                        && value * moved[index] < bound
+                    {
+                        moved[index] = bound / value;
+                    }
                 }
-            }
-            kept
+                surfaces(&with_coefficients(
+                    model,
+                    &(gauge.t_full.dot(&moved) + &gauge.affine_shift),
+                ))
+            };
+            std::iter::repeat_with(draw).take(250).collect::<Vec<_>>()
         })
         .collect()
 }
@@ -1267,10 +1232,10 @@ fn moments_match_draws(draws: &[Vec<f64>], mean: &[f64], spread: &[f64]) -> Resu
 }
 
 /// gam#3038: a location-scale survival fit whose time channel sits against its cone publishes the
-/// posterior mean and spread of the cone-truncated posterior it reports, not of the moment-matched
+/// posterior mean and spread of the constrained posterior it reports, not of the moment-matched
 /// normal `N(E_π[β], Σ_π)`, whose nodes leave the cone where the model has no hazard.
 #[test]
-fn location_scale_posterior_mean_integrates_the_cone_truncated_law_3038() {
+fn location_scale_posterior_mean_integrates_the_constrained_law_3038() {
     // `log T = 0.4x + e^{−0.3 + 0.4x}·ε` with independent censoring: a linear log-scale, as in the
     // report.
     let mut rng = Lcg3038(0x3038);
@@ -1307,7 +1272,7 @@ fn location_scale_posterior_mean_integrates_the_cone_truncated_law_3038() {
         estimand: SurvivalPredictEstimand::PosteriorMean,
     };
     let published = predict_survival(request, InferenceCovarianceMode::Conditional)
-        .expect("the posterior-mean surfaces integrate the truncated law");
+        .expect("the posterior-mean surfaces integrate the constrained law");
     let draws = cone_draws(&model, 0x5eed_3038, |draw| {
         let law = predict_survival_coefficient_law(SurvivalPredictRequest {
             model: draw,
@@ -1327,7 +1292,7 @@ fn location_scale_posterior_mean_integrates_the_cone_truncated_law_3038() {
         &published.survival.iter().copied().collect::<Vec<_>>(),
         &spread.iter().copied().collect::<Vec<_>>(),
     )
-    .expect("the published moments are those of the truncated law");
+    .expect("the published moments are those of the constrained law");
     // The published hazard is `E[f]/E[S]`, the hazard of the published survival.
     let count = draws.len() as f64;
     for (cell, density) in (&published.survival * &published.hazard).iter().enumerate() {
@@ -1438,7 +1403,7 @@ fn location_scale_survival_far_in_its_tail_is_the_posterior_mean_3560() {
 }
 
 /// gam#3575: a Royston-Parmar fit whose monotone baseline has a flat segment pins coefficients on
-/// their bound. Its posterior-mean surfaces integrate the truncated law: a strictly positive survival
+/// their bound. Its posterior-mean surfaces integrate the constrained law: a strictly positive survival
 /// SE, and moments matching draws of the same law by an unrelated sampler. The rule this replaced
 /// collapsed every node onto the mode and published the plug-in with a standard error near zero.
 #[test]
@@ -1485,11 +1450,11 @@ fn royston_parmar_posterior_mean_integrates_the_cone_truncated_law_3575() {
         estimand: SurvivalPredictEstimand::PosteriorMean,
     };
     let published = predict_survival(request, InferenceCovarianceMode::Conditional)
-        .expect("the posterior-mean surfaces integrate the truncated law");
+        .expect("the posterior-mean surfaces integrate the constrained law");
     let spread = published.survival_se.as_ref().expect("survival SE");
     assert!(
         spread.iter().all(|&se| se > 0.0),
-        "the truncated posterior carries mass off the bound: {spread}"
+        "the constrained posterior carries mass off the bound: {spread}"
     );
     assert_ne!(
         Some(&published.survival),
@@ -1510,7 +1475,7 @@ fn royston_parmar_posterior_mean_integrates_the_cone_truncated_law_3575() {
     });
     let flat = |surface: &Array2<f64>| surface.iter().copied().collect::<Vec<_>>();
     moments_match_draws(&draws, &flat(&published.survival), &flat(spread))
-        .expect("the published moments are those of the truncated law");
+        .expect("the published moments are those of the constrained law");
     // What the replaced rule published is refused: the plug-in with a standard error near zero.
     // It is the standard error that gives it away, for the draws do not resolve how far the
     // plug-in of this fit is from the mean.
@@ -1649,7 +1614,7 @@ fn marginal_slope_rows_and_predictions_read_the_fitted_index() {
 }
 
 /// A marginal-slope fit whose monotone baseline has a flat segment pins time coefficients on their
-/// bound. Its surfaces integrate the truncated law, as every other survival family's do, and not the
+/// bound. Its surfaces integrate the constrained law, as every other survival family's do, and not the
 /// normal law of the same mean and covariance.
 #[test]
 fn marginal_slope_posterior_mean_integrates_the_cone_truncated_law() {
@@ -1690,7 +1655,7 @@ fn marginal_slope_posterior_mean_integrates_the_cone_truncated_law() {
         estimand: SurvivalPredictEstimand::PosteriorMean,
     };
     let published = predict_survival(request, InferenceCovarianceMode::Conditional)
-        .expect("the posterior-mean surfaces integrate the truncated law");
+        .expect("the posterior-mean surfaces integrate the constrained law");
     let cells = published.survival.len();
     let draws = cone_draws(&model, 0x5eed_2765, |draw| {
         let law = predict_survival_coefficient_law(SurvivalPredictRequest {
@@ -1707,7 +1672,7 @@ fn marginal_slope_posterior_mean_integrates_the_cone_truncated_law() {
     let survival: Vec<_> = draws.iter().map(|draw| draw[..cells].to_vec()).collect();
     let spread = published.survival_se.as_ref().expect("survival SE");
     moments_match_draws(&survival, &flat(&published.survival), &flat(spread))
-        .expect("the published moments are those of the truncated law");
+        .expect("the published moments are those of the constrained law");
     let count = draws.len() as f64;
     for (cell, density) in (&published.survival * &published.hazard).iter().enumerate() {
         let values = || draws.iter().map(|draw| draw[cells + cell]);
@@ -1722,17 +1687,17 @@ fn marginal_slope_posterior_mean_integrates_the_cone_truncated_law() {
 
 /// gam#3575 and gam#3560 for competing risks: a cause with a gap in its event
 /// times pins baseline coefficients on their bound, and every published
-/// competing-risks surface describes the cone-truncated law of the joint
+/// competing-risks surface describes the constrained law of the joint
 /// coefficient vector.
 ///
-/// The reference is independent of the rule: draws of the truncated law by exact
-/// Hamiltonian dynamics, each replayed through the plug-in competing-risks
-/// prediction. The published means and standard deviations match
-/// the draws' within four Monte Carlo standard errors plus the certified
-/// accuracy, and each published 90% band, the cumulative incidence's included,
-/// leaves 5% of the draws on either side of it to the same precision.
+/// The reference is independent of the rule: [`cone_draws`], each replayed
+/// through the plug-in competing-risks prediction. The published means and
+/// standard deviations match the draws' within four Monte Carlo standard errors
+/// plus the certified accuracy, and each end of a published 90% band, the
+/// cumulative incidence's included, is the 5% or 95% quantile of the draws to
+/// the same precision. An end can hold more of the draws than its tail does.
 #[test]
-fn competing_risks_surfaces_describe_the_cone_truncated_law_3575_3560() {
+fn competing_risks_surfaces_describe_the_constrained_law_3575_3560() {
     // Cause 1 strikes in two clusters with an event-free gap between them;
     // cause 2 has a constant hazard over the whole follow-up.
     let mut rng = Lcg3038(0x3560_3575);
@@ -1850,7 +1815,7 @@ fn competing_risks_surfaces_describe_the_cone_truncated_law_3575_3560() {
         &bands.eta_upper,
     );
     moments_match_draws(&draws, &mean, &spread)
-        .expect("the published moments are those of the truncated law");
+        .expect("the published moments are those of the constrained law");
     let count = draws.len() as f64;
     let tail = 0.5 * (1.0 - level);
     let tail_error = 4.0 * (tail * (1.0 - tail) / count).sqrt() + 4.0e-2 * tail.sqrt();
@@ -1863,13 +1828,24 @@ fn competing_risks_surfaces_describe_the_cone_truncated_law_3575_3560() {
         let share = |outside: &dyn Fn(f64) -> bool| {
             draws.iter().filter(|draw| outside(draw[cell])).count() as f64 / count
         };
-        for (side, share) in [
-            ("below", share(&|value| value < lower[cell])),
-            ("above", share(&|value| value > upper[cell])),
+        // Draws on a bound share one value up to rounding.
+        let slack = 1.0e-10 * spread[cell];
+        for (side, beyond, reached) in [
+            (
+                "below",
+                share(&|value| value < lower[cell] - slack),
+                share(&|value| value <= lower[cell] + slack),
+            ),
+            (
+                "above",
+                share(&|value| value > upper[cell] + slack),
+                share(&|value| value >= upper[cell] - slack),
+            ),
         ] {
             assert!(
-                (share - tail).abs() <= tail_error,
-                "cell {cell}: {share} of the draws lie {side} the band [{}, {}], wanted {tail}",
+                beyond <= tail + tail_error && reached >= tail - tail_error,
+                "cell {cell}: {beyond} of the draws lie {side} the band [{}, {}] and {reached} \
+                 on its end or beyond, wanted {tail}",
                 lower[cell],
                 upper[cell]
             );

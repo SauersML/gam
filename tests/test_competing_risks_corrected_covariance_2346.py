@@ -91,8 +91,8 @@ def test_competing_risks_default_mode_uses_smoothing_corrected_covariance() -> N
 
     # (3) The corrected law is not the conditional one: the rho-uncertainty
     # correction is live on the CIF surface. The two are compared for
-    # difference, not order: both are the Gaussian truncated to the baseline
-    # cone (gam#3575), and truncation does not preserve the pointwise order of
+    # difference, not order: both move a Gaussian's draws to the baseline
+    # cone (gam#3575), and the move does not preserve the pointwise order of
     # two Gaussians' variances; the correction's own PSD is pinned on the fit
     # (tests/survival/survival/competing_risks_corrected_covariance_2346.rs).
     conditional = model.predict(rows, interval=0.9, covariance_mode="conditional")

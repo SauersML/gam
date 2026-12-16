@@ -486,15 +486,16 @@ mod tests {
                 array![0.5, -1.0, 3.0],
             ),
             penalized_hessian: Array2::<f64>::eye(2).into(),
-            constrained_posterior: Some(ConstrainedPosteriorGeometry::with_moments(
+            constrained_posterior: Some(ConstrainedPosteriorGeometry::new(
                 LinearInequalityConstraints {
                     a: Array2::<f64>::eye(2),
                     b: Array1::<f64>::zeros(2),
                 },
                 array![0.0, 0.0],
                 array![-1.0, -1.0],
-                None,
-            )),
+                Array2::eye(2),
+            )
+            .expect("the moments")),
             working: None,
         };
         let refusal = |draw: Array2<f64>| {

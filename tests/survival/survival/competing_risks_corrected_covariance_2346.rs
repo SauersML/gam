@@ -152,9 +152,9 @@ fn competing_risks_fit_carries_smoothing_corrected_covariance_2346() {
     // (3) The ρ-uncertainty term `C = A·V_ρ·Aᵀ` is PSD, and REML smoothing
     // parameters on finite data carry genuine uncertainty, so `C` is not zero.
     // The theorem is about `C` on the ambient Gaussian `N(β̂, V_cond)`: both
-    // published covariances are that law and `N(β̂, V_cond + C)` truncated to the
-    // baseline cone (gam#3575), and truncation does not preserve the per-coordinate
-    // order of two Gaussians' variances, so their diagonals are not compared.
+    // published covariances are of draws of that law and of `N(β̂, V_cond + C)`, moved to
+    // the baseline cone (gam#3575), and the move does not preserve the per-coordinate order
+    // of two Gaussians' variances, so their diagonals are not compared.
     let correction = fit
         .fit
         .smoothing_correction()

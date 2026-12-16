@@ -23,11 +23,9 @@ pub enum PredictionCovarianceBackend<'a> {
         /// `H^{-1} rhs` would silently drop `φ` and disagree with the stored
         /// `beta_covariance()` (which is already φ-scaled).
         phi_scale: f64,
-        /// Factored variance removed by inequality truncation. The lift already
-        /// lives on the same φ-scaled covariance metric returned by this
-        /// backend, so it is subtracted after the ambient precision solve. It
-        /// is the truncation of the ambient covariance this backend applies:
-        /// the conditional one's, or `Vp`'s own when `smoothing_factor` is set.
+        /// What the fit's constraints do to the Gaussian law with the covariance this backend
+        /// applies: `Vb`, or `Vp` when `smoothing_factor` is set. It has the units of that
+        /// covariance, so it is applied after the solve.
         constrained_correction: Option<Cow<'a, ConstrainedPosteriorCorrection>>,
         /// The smoothing correction's square-root factor `B` on the active
         /// coordinates, when the backend applies the smoothing-corrected
@@ -109,16 +107,15 @@ impl<'a> PredictionCovarianceBackend<'a> {
         })
     }
 
-    /// Carry a conditional factorized backend (built with no truncation) to
-    /// the smoothing-corrected law `Vp = Vb + B·Bᵀ` of a fit whose inference
-    /// stayed factorized (#3283). `smoothing_factor` is `B` on the backend's
-    /// active coordinates. `truncation` builds a constrained fit's truncation from
-    /// this wider ambient law, which it reads through [`Self::apply_columns`]:
-    /// the corrected law is truncated once, at `Vp`, as the fit publishes it.
+    /// Carry a conditional factorized backend (built with no correction) to the
+    /// smoothing-corrected law `Vp = Vb + B·Bᵀ` of a fit whose inference stayed factorized
+    /// (#3283). `smoothing_factor` is `B` on the backend's active coordinates. `constrain` finds
+    /// what the fit's constraints do to the Gaussian with this wider covariance, which it reads
+    /// through [`Self::apply_columns`].
     pub fn with_smoothing_correction(
         self,
         smoothing_factor: Array2<f64>,
-        truncation: impl FnOnce(&Self) -> Result<Option<ConstrainedPosteriorCorrection>, String>,
+        constrain: impl FnOnce(&Self) -> Result<Option<ConstrainedPosteriorCorrection>, String>,
     ) -> Result<Self, String> {
         let Self::Factorized {
             factor,
@@ -138,7 +135,7 @@ impl<'a> PredictionCovarianceBackend<'a> {
         if constrained_correction.is_some() || previous.is_some() || gauge_lift.is_some() {
             return Err(
                 "the smoothing correction's factor joins a conditional factorized precision \
-                 before any truncation or gauge lift"
+                 before any constraint correction or gauge lift"
                     .to_string(),
             );
         }
@@ -157,7 +154,7 @@ impl<'a> PredictionCovarianceBackend<'a> {
             smoothing_factor: Some(smoothing_factor),
             gauge_lift: None,
         };
-        let marginal_correction = truncation(&corrected)?;
+        let marginal_correction = constrain(&corrected)?;
         if let Self::Factorized {
             constrained_correction,
             ..
@@ -245,11 +242,7 @@ impl<'a> PredictionCovarianceBackend<'a> {
                     solved += &smoothing.dot(&smoothing.t().dot(rhs_active));
                 }
                 if let Some(correction) = constrained_correction {
-                    let normal_rhs = correction.lift.t().dot(rhs_active);
-                    let removed = correction
-                        .lift
-                        .dot(&correction.removed_normal_variance.dot(&normal_rhs));
-                    solved -= &removed;
+                    correction.correct_product(rhs_active, &mut solved);
                 }
                 Ok(match gauge_lift {
                     Some(lift) => lift.dot(&solved),
@@ -539,12 +532,14 @@ mod tests {
         dense *= phi;
         let correction = ConstrainedPosteriorCorrection {
             lift: array![[0.3, -0.1], [0.2, 0.25], [-0.05, 0.4]],
-            removed_normal_variance: array![[0.8, 0.1], [0.1, 0.5]],
-            normal_mean_shift: array![0.2, 0.1],
+            shift: array![0.02, 0.07, 0.04],
+            moved: array![[0.2, 0.0], [0.1, 0.2], [0.05, 0.3]],
             rows: vec![0, 1],
-            normal_upper_limits: vec![f64::INFINITY, f64::INFINITY],
+            spread: None,
+            nodes_per_replicate: 1,
         };
-        correction.apply_to_covariance_in_place(&mut dense);
+        dense -= &correction.lift.dot(&correction.lift.t());
+        dense += &correction.moved.dot(&correction.moved.t());
         let backend = PredictionCovarianceBackend::from_factorized_hessian_scaled_with_correction(
             SymmetricMatrix::Dense(precision),
             phi,
@@ -575,10 +570,11 @@ mod tests {
         ];
         let correction = ConstrainedPosteriorCorrection {
             lift: array![[0.3, -0.1], [0.2, 0.25], [-0.05, 0.4]],
-            removed_normal_variance: array![[0.8, 0.1], [0.1, 0.5]],
-            normal_mean_shift: array![0.2, 0.1],
+            shift: array![0.02, 0.07, 0.04],
+            moved: array![[0.2, 0.0], [0.1, 0.2], [0.05, 0.3]],
             rows: vec![0, 1],
-            normal_upper_limits: vec![f64::INFINITY, f64::INFINITY],
+            spread: None,
+            nodes_per_replicate: 1,
         };
         let factor = SymmetricMatrix::Dense(precision.clone())
             .factorize(gam_linalg::roundoff::SymmetricAssembly::Mirrored)
@@ -587,7 +583,8 @@ mod tests {
             .solvemulti(&Array2::eye(3))
             .expect("active covariance");
         active_covariance *= phi;
-        correction.apply_to_covariance_in_place(&mut active_covariance);
+        active_covariance -= &correction.lift.dot(&correction.lift.t());
+        active_covariance += &correction.moved.dot(&correction.moved.t());
         let saved_covariance = lift.dot(&active_covariance).dot(&lift.t());
 
         let backend = PredictionCovarianceBackend::from_factorized_hessian_scaled_with_correction(

@@ -2854,26 +2854,22 @@ fn nonlinear_saved_model_with_hessian_only_remains_persistable_and_predictable()
 }
 
 /// #2385: the CLI's Hessian-only covariance fallback must report the covariance
-/// of the **truncated** posterior, not the ambient Gaussian's.
+/// of the constrained posterior, not the Gaussian's before its draws are moved.
 ///
-/// The fixture makes the inequality maximally ACTIVE rather than merely present:
-/// one coefficient, `H = [[2]]` so the ambient `Σ = φ·H⁻¹ = 1/2`, and the single
-/// row `β ≥ 0.25` placed exactly at the ambient centre `β_unc = 0.25`. The
-/// truncated posterior is then the half-normal on `[0.25, ∞)` built from
-/// `N(0.25, 1/2)`, whose variance is the closed form `Σ·(1 − 2/π)` — an
-/// analytic reference this test does not obtain from the code under test.
+/// The fixture puts the bound where it matters most: one coefficient, `H = [[2]]` so that
+/// `Σ = φ·H⁻¹ = 1/2`, and the single row `β ≥ 0.25` at the centre `0.25` of the Gaussian. Half of
+/// the draws move to the bound, and the variance of `max(Z, 0)` is `1/2 − 1/(2π)`: an analytic
+/// reference this test does not obtain from the code under test.
 ///
 /// This is the case an interval on an active face gets wrong in the direction
-/// that matters: the ambient `1/2` is 2.75× the truncated variance, so an
+/// that matters: the Gaussian's `1/2` is 2.93× the variance of the law, so an
 /// interval built from it is far too wide and its lower endpoint crosses the
 /// very wall the fit was constrained by. The bare
 /// factorized Hessian passes no correction and returns exactly the ambient `0.5`.
 #[test]
-fn hessian_only_saved_model_reports_the_truncated_covariance_on_an_active_face() {
+fn hessian_only_saved_model_reports_the_constrained_covariance_on_an_active_face() {
     use gam::pirls::LinearInequalityConstraints;
-    use gam::solver::constrained_posterior::{
-        ConstrainedPosteriorGeometry, constrained_posterior_correction_from_covariance,
-    };
+    use gam::solver::constrained_posterior::ConstrainedPosteriorGeometry;
 
     let td = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
     let model_path = td.path().join("model.json");
@@ -2884,26 +2880,11 @@ fn hessian_only_saved_model_reports_the_truncated_covariance_on_an_active_face()
     let center = array![0.25];
     let constraints = LinearInequalityConstraints::new(array![[1.0]], array![0.25])
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "build the active constraint row", e));
-    let correction =
-        constrained_posterior_correction_from_covariance(&ambient, &center, &constraints)
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "build the truncation correction", e))
-            .unwrap_or_else(|| {
-                panic!(
-                    "a row whose wall sits exactly at the ambient centre must be retained; \
-             a `None` correction here would make this test pass by absence"
-                )
-            });
-    // Guard the fixture itself: the face is retained AND it removes variance.
-    assert_eq!(
-        correction.rows,
-        vec![0],
-        "the single constraint row must be the retained face"
-    );
-    assert!(
-        correction.removed_normal_variance[[0, 0]] > 0.0,
-        "an active face must remove normal-coordinate variance, got {:?}",
-        correction.removed_normal_variance
-    );
+    let posterior =
+        ConstrainedPosteriorGeometry::new(constraints, array![0.25], center, ambient.clone())
+            .unwrap_or_else(|e| panic!("{} failed: {:?}", "find the constrained moments", e));
+    let near = posterior.correction().expect("available moments").map(|one| one.rows.clone());
+    assert_eq!(near, Some(vec![0]), "the bound at the centre must be near the law");
 
     let fit_result = gam::estimate::UnifiedFitResult::try_from_parts(UnifiedFitResultParts {
         blocks: vec![FittedBlock {
@@ -2939,12 +2920,7 @@ fn hessian_only_saved_model_reports_the_truncated_covariance_on_an_active_face()
         geometry: Some(FitGeometry {
             coefficient_gauge: Gauge::identity(&[1]),
             penalized_hessian: array![[2.0]].into(),
-            constrained_posterior: Some(ConstrainedPosteriorGeometry::with_moments(
-                constraints,
-                array![0.25],
-                center,
-                Some(correction),
-            )),
+            constrained_posterior: Some(posterior),
             working: None,
         }),
         block_states: Vec::new(),
@@ -3013,25 +2989,23 @@ fn hessian_only_saved_model_reports_the_truncated_covariance_on_an_active_face()
         .unwrap_or_else(|e| {
             panic!(
                 "{} failed: {:?}",
-                "recover truncated covariance from saved penalized Hessian", e
+                "recover the constrained covariance from saved penalized Hessian", e
             )
         });
     assert_eq!(covariance.dim(), (1, 1));
 
-    // Closed form for the half-normal on [0.25, ∞) obtained from N(0.25, 1/2).
-    let expected = 0.5 * (1.0 - 2.0 / std::f64::consts::PI);
+    let expected = 0.5 * (0.5 - 0.5 / std::f64::consts::PI);
     let relative = (covariance[[0, 0]] - expected).abs() / expected;
     assert!(
-        relative < 2e-3,
-        "truncated posterior variance on an active face should be {expected:.9e} \
-         (the ambient 0.5 is 2.75x too wide and puts the interval's lower endpoint \
-         through the constraint wall), got {:.9e} (relative {relative:.3e})",
+        relative < 5e-3,
+        "the posterior variance on an active face should be {expected:.9e} (the Gaussian's 0.5 is \
+         2.93x too wide and puts the interval's lower endpoint through the bound), got {:.9e} \
+         (relative {relative:.3e})",
         covariance[[0, 0]]
     );
     assert!(
         covariance[[0, 0]] < 0.4,
-        "the reported covariance must be strictly narrower than the ambient 0.5; \
-         got {:.9e}, which is the untruncated Gaussian",
+        "the reported covariance must be strictly narrower than the Gaussian's 0.5; got {:.9e}",
         covariance[[0, 0]]
     );
 }

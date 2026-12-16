@@ -2595,7 +2595,7 @@ fn survival_conditional_covariance_from_penalized_hessian(
     Some(symm)
 }
 
-/// The cone-truncated posterior of a bound-constrained survival transformation
+/// The constrained posterior of a bound-constrained survival transformation
 /// fit (gam#3575).
 ///
 /// The inner solve minimizes `F(β) = −ℓ(β) + ½βᵀSβ` over `{β : β_j ≥ lb_j}`.
@@ -2847,9 +2847,8 @@ fn survival_unified_fit_result(
     let (smoothing_corrected, mut smoothing_correction_absence) = if lambda_is_fixed {
         (None, None)
     } else {
-        // `A = Vb·U` is the sensitivity of the UNTRUNCATED law's centre, so the
-        // correction is built from the ambient `Vb`, and the corrected law is
-        // truncated afterwards at its own `Vp`.
+        // `A = Vb·U` is the sensitivity of the centre of the Gaussian whose draws the
+        // constraints move, so the correction is built from its covariance `Vb`.
         match (
             ambient_conditional.as_ref(),
             outer_hessian.as_ref(),

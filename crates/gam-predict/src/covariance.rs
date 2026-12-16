@@ -163,9 +163,8 @@ pub fn reported_covariance<'a>(
 
 /// The smoothing-corrected law `Vp = Vb + B·Bᵀ` of a fit whose inference stayed factorized
 /// (#3283), applied through the saved penalized Hessian's factor with the correction's factor `B`
-/// beside it. A constrained fit's law is truncated at `Vp` about the centre `ĉ + B·Bᵀ·g`, `g` its
-/// slope at the mode, as the fit published its corrected standard errors. `None` when the fit
-/// carries no factorized correction.
+/// beside it. A constrained fit moves the draws of `N(ĉ, Vp)`, as it published its corrected
+/// standard errors. `None` when the fit carries no factorized correction.
 fn smoothing_corrected_factorized_backend<'a>(
     fit: &'a UnifiedFitResult,
     expected_dim: usize,
@@ -197,14 +196,10 @@ fn smoothing_corrected_factorized_backend<'a>(
         scale,
     )
     .and_then(|backend| {
-        let slope = posterior
-            .map(|posterior| posterior.slope_at_mode(hessian, scale))
-            .transpose()?;
-        let shift = slope.map(|slope| active_factor.dot(&active_factor.t().dot(&slope)));
-        backend.with_smoothing_correction(active_factor, |ambient| match posterior.zip(shift) {
-            Some((posterior, shift)) => {
+        backend.with_smoothing_correction(active_factor, |ambient| match posterior {
+            Some(posterior) => {
                 let normals = ambient.apply_columns(&posterior.constraints.a.t().to_owned())?;
-                Ok(posterior.under(normals.view(), &shift)?.correction()?.cloned())
+                Ok(posterior.under(normals.view())?.correction()?.cloned())
             }
             None => Ok(None),
         })
@@ -224,7 +219,7 @@ fn smoothing_corrected_factorized_backend<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{corrected_half_normal_fit, mean_fit, profiled_fit};
+    use crate::test_support::{corrected_half_line_fit, mean_fit, profiled_fit};
     use InferenceCovarianceMode::{Conditional, SmoothingCorrected};
     use gam_linalg::roundoff::accumulation_band;
     use gam_solve::constrained_posterior::{
@@ -240,11 +235,11 @@ mod tests {
         }
     }
 
-    /// gam#3283, gam#3229: a fit whose inference stayed factorized applies `Vb + B·Bᵀ`, which a
-    /// constraint truncates once.
+    /// gam#3283, gam#3229: a fit whose inference stayed factorized applies `Vb + B·Bᵀ`, whose
+    /// draws a constraint moves.
     #[test]
     fn a_factorized_fit_applies_the_corrected_law_it_carries_3229() {
-        let mut fit = corrected_half_normal_fit(0.5625);
+        let mut fit = corrected_half_line_fit(0.5625);
         let published = fit.beta_covariance_corrected().expect("the dense law's")[[0, 0]];
         let conditional = fit.beta_standard_errors().expect("standard errors");
         fit.covariance_conditional = None;
@@ -318,11 +313,11 @@ mod tests {
         );
     }
 
-    /// gam#3749: a fit whose truncated moments were declined stores its mode, which no covariance is
+    /// gam#3749: a fit whose moments were declined stores its mode, which no covariance is
     /// centred on.
     #[test]
     fn a_declined_posterior_moment_refuses_every_covariance_3749() {
-        let mut fit = corrected_half_normal_fit(0.5);
+        let mut fit = corrected_half_line_fit(0.5);
         reported_covariance(&fit, 1, SmoothingCorrected, "band").expect("the certified fit");
         let geometry = fit.geometry.as_mut().expect("fit geometry");
         let constraints = geometry

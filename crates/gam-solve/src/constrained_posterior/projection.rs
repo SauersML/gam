@@ -32,7 +32,7 @@ use ndarray::{Array1, Array2, ArrayView2, Axis};
 use rayon::prelude::*;
 
 /// Contrasts that share one pass over the nodes.
-const ROWS_PER_GROUP: usize = 256;
+pub(super) const ROWS_PER_GROUP: usize = 256;
 
 /// Bins of a [`NodeHistogram`]. Over its `2·HISTOGRAM_REACH` standard deviations
 /// a bin is `0.016 sd` wide. The histogram's CDF is the nodes' own at every bin
@@ -69,13 +69,22 @@ struct Moves<'a> {
     width: f64,
 }
 
+/// What is kept of the nodes' values of one projection, each relative to its mean.
+pub(super) trait NodeSums: Clone + Send + Sync {
+    /// Nothing yet of a projection whose values have the standard deviation `spread`, inside
+    /// tails no wider than those of a normal with the standard deviation `bound`.
+    fn empty(spread: f64, bound: f64) -> Self;
+    fn push(&mut self, value: f64);
+    fn absorb(&mut self, part: &Self);
+}
+
 /// The law of one projection.
-enum ProjectedLaw {
+pub(super) enum ProjectedLaw<S> {
     /// `N(mean, sd²)`; `sd = 0` is a point mass.
     Normal { mean: f64, sd: f64 },
     /// The nodes' values convolved with an independent `N(0, residual_sd²)`. A value within
     /// a bin of an end of their range is that end, where the law puts mass on its bounds.
-    Nodes { histogram: NodeHistogram, residual_sd: f64, mean: f64, variance: f64 },
+    Nodes { sums: S, residual_sd: f64, mean: f64, variance: f64 },
 }
 
 impl<'a> ConstrainedProjectionLaw<'a> {
@@ -107,7 +116,7 @@ impl<'a> ConstrainedProjectionLaw<'a> {
                     correction,
                     drawn: correction.drawn(),
                     width: face.widening()?,
-                    rule: NodeRule::of_moments(face),
+                    rule: NodeRule::new(face),
                 })
             }
         };
@@ -133,7 +142,7 @@ impl<'a> ConstrainedProjectionLaw<'a> {
         let mut intervals = Vec::with_capacity(contrasts.nrows());
         for group in contrasts.axis_chunks_iter(Axis(0), ROWS_PER_GROUP) {
             let settled = self
-                .project(group)?
+                .project::<NodeHistogram>(group)?
                 .par_iter()
                 .map(|law| law.equal_tailed_interval(alpha, z))
                 .collect::<Result<Vec<_>, String>>()?;
@@ -143,7 +152,10 @@ impl<'a> ConstrainedProjectionLaw<'a> {
     }
 
     /// The law of each row of `contrasts`.
-    fn project(&self, contrasts: ArrayView2<'_, f64>) -> Result<Vec<ProjectedLaw>, String> {
+    pub(super) fn project<S: NodeSums>(
+        &self,
+        contrasts: ArrayView2<'_, f64>,
+    ) -> Result<Vec<ProjectedLaw<S>>, String> {
         let p = self.ambient_covariance.nrows();
         if contrasts.ncols() != p {
             return Err(format!(
@@ -171,11 +183,11 @@ impl<'a> ConstrainedProjectionLaw<'a> {
         let shifts = contrasts.dot(&moves.correction.shift);
         let variances = row_squares(&contrasts.dot(&moves.correction.moved));
         let laws = moves
-            .histograms(&loads, &shifts)?
+            .sums(&loads, &shifts, &variances)?
             .into_iter()
             .enumerate()
-            .map(|(row, histogram)| ProjectedLaw::Nodes {
-                histogram,
+            .map(|(row, sums)| ProjectedLaw::Nodes {
+                sums,
                 residual_sd: untouched[row].sqrt(),
                 mean: means[row] + shifts[row],
                 variance: variances[row] + untouched[row],
@@ -225,21 +237,25 @@ fn row_squares(rows: &Array2<f64>) -> Array1<f64> {
 }
 
 impl Moves<'_> {
-    /// The histogram of `lᵀx` over the nodes for every row `l` of `loads`, centred on its
-    /// mean, which is in `shifts`.
+    /// What `S` keeps of `lᵀx − E[lᵀx]` over the nodes for every row `l` of `loads`. The means
+    /// are in `shifts` and the variances in `variances`.
     ///
-    /// The replicates run in parallel, each into histograms of its own, and are
-    /// absorbed in replicate order, so the result does not depend on the thread
-    /// count. As many are alive at once as there are threads.
-    fn histograms(
+    /// The replicates run in parallel, each into sums of its own, and are absorbed in
+    /// replicate order, so the result does not depend on the thread count. As many are alive
+    /// at once as there are threads.
+    fn sums<S: NodeSums>(
         &self,
         loads: &Array2<f64>,
         shifts: &Array1<f64>,
-    ) -> Result<Vec<NodeHistogram>, String> {
+        variances: &Array1<f64>,
+    ) -> Result<Vec<S>, String> {
         let nodes = self.correction.nodes_per_replicate;
-        let empty: Vec<NodeHistogram> = loads
+        let empty: Vec<S> = loads
             .outer_iter()
-            .map(|load| NodeHistogram::empty(self.rule.face().deviation(load, self.width)))
+            .zip(variances)
+            .map(|(load, variance)| {
+                S::empty(variance.sqrt(), self.rule.face().deviation(load, self.width))
+            })
             .collect();
         let mut total = empty.clone();
         let replicates: Vec<usize> = (0..self.rule.replicates()).collect();
@@ -248,14 +264,13 @@ impl Moves<'_> {
                 .par_iter()
                 .map(|&replicate| {
                     let mut part = empty.clone();
-                    self.rule.for_each_block(replicate, 0, nodes, |block| {
-                        let values = loads.dot(&block.point);
-                        for ((histogram, row), shift) in
+                    self.rule.for_each_block(replicate, 0, nodes, |points| {
+                        let values = loads.dot(points);
+                        for ((sums, row), shift) in
                             part.iter_mut().zip(values.outer_iter()).zip(shifts)
                         {
-                            row.iter().for_each(|value| histogram.push(value - shift));
+                            row.iter().for_each(|value| sums.push(value - shift));
                         }
-                        Ok(())
                     })?;
                     Ok(part)
                 })
@@ -263,10 +278,6 @@ impl Moves<'_> {
             for part in parts {
                 total.iter_mut().zip(&part).for_each(|(total, part)| total.absorb(part));
             }
-        }
-        let count = (nodes * self.rule.replicates()) as f64;
-        for histogram in &mut total {
-            histogram.mass.iter_mut().for_each(|mass| *mass /= count);
         }
         Ok(total)
     }
@@ -278,40 +289,46 @@ impl Moves<'_> {
 struct NodeHistogram {
     /// Bin width; zero when the nodes share one value.
     width: f64,
-    mass: Vec<f64>,
+    /// Nodes in each bin, and in all of them.
+    counts: Vec<f64>,
+    nodes: f64,
     /// Smallest and largest node.
     support: (f64, f64),
 }
 
-impl NodeHistogram {
-    fn empty(sd: f64) -> Self {
+impl NodeSums for NodeHistogram {
+    fn empty(_: f64, bound: f64) -> Self {
         Self {
-            width: 2.0 * HISTOGRAM_REACH * sd / BINS as f64,
-            mass: vec![0.0; BINS],
+            width: 2.0 * HISTOGRAM_REACH * bound / BINS as f64,
+            counts: vec![0.0; BINS],
+            nodes: 0.0,
             support: (f64::INFINITY, f64::NEG_INFINITY),
         }
     }
 
-    /// Left edge of bin `index`.
-    fn edge(&self, index: usize) -> f64 {
-        (index as f64 - (BINS / 2) as f64) * self.width
-    }
-
-    /// Count a node `value` away from the mean.
     #[inline]
     fn push(&mut self, value: f64) {
         // A float-to-integer cast saturates, so a node past either end is counted
         // in the end bin.
         let bin = (value / self.width + (BINS / 2) as f64) as usize;
-        self.mass[bin.min(BINS - 1)] += 1.0;
+        self.counts[bin.min(BINS - 1)] += 1.0;
+        self.nodes += 1.0;
         self.support = (self.support.0.min(value), self.support.1.max(value));
     }
 
     fn absorb(&mut self, part: &Self) {
-        for (mass, added) in self.mass.iter_mut().zip(&part.mass) {
-            *mass += added;
+        for (count, added) in self.counts.iter_mut().zip(&part.counts) {
+            *count += added;
         }
+        self.nodes += part.nodes;
         self.support = (self.support.0.min(part.support.0), self.support.1.max(part.support.1));
+    }
+}
+
+impl NodeHistogram {
+    /// Left edge of bin `index`.
+    fn edge(&self, index: usize) -> f64 {
+        (index as f64 - (BINS / 2) as f64) * self.width
     }
 
     /// `(F(t), f(t))` of the histogram, uniform within each bin, convolved with
@@ -323,8 +340,8 @@ impl NodeHistogram {
     /// at `sd = 0`.
     fn convolved(&self, point: f64, sd: f64) -> (f64, f64) {
         let (mut cdf, mut density) = (0.0, 0.0);
-        for (index, &mass) in self.mass.iter().enumerate() {
-            if mass == 0.0 {
+        for (index, &count) in self.counts.iter().enumerate() {
+            if count == 0.0 {
                 continue;
             }
             let low = self.edge(index).max(self.support.0);
@@ -339,10 +356,10 @@ impl NodeHistogram {
             } else {
                 normal_or_step(point - (low + 0.5 * (high - low)), sd)
             };
-            cdf += mass * bin_cdf;
-            density += mass * bin_density;
+            cdf += count * bin_cdf;
+            density += count * bin_density;
         }
-        (cdf, density)
+        (cdf / self.nodes, density / self.nodes)
     }
 }
 
@@ -356,13 +373,13 @@ fn normal_or_step(distance: f64, sd: f64) -> (f64, f64) {
     }
 }
 
-impl ProjectedLaw {
+impl ProjectedLaw<NodeHistogram> {
     /// Both equal-tailed quantiles, `alpha` of the mass beyond each and `z` a standard
     /// normal's.
     fn equal_tailed_interval(&self, alpha: f64, z: f64) -> Result<(f64, f64), String> {
         match self {
             Self::Normal { mean, sd } => Ok((mean - z * sd, mean + z * sd)),
-            Self::Nodes { histogram, residual_sd, mean, variance } => {
+            Self::Nodes { sums: histogram, residual_sd, mean, variance } => {
                 let sd = variance.max(0.0).sqrt();
                 if sd == 0.0 {
                     return Ok((*mean, *mean));

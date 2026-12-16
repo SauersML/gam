@@ -847,7 +847,7 @@ class Model:
 
         A shape-constrained smooth (``shape=...``) gets no LR p-value. Its null
         :math:`f = 0` is the apex of the constraint cone and the fitted
-        coefficients are a truncated posterior mean, so no :math:`\\chi^2`,
+        coefficients are a constrained posterior mean, so no :math:`\\chi^2`,
         spectral or chi-bar-square reference is calibrated. Such a term appears
         as a row with only ``name``, ``term_idx``, ``p_value_unavailable``
         (``"shape_constrained"``) and ``explanation``; every tested row carries

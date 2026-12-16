@@ -26,7 +26,7 @@ pub(crate) fn predict_six_subjects(scratch: &Scratch) {
 fn cli_royston_parmar_survival_band_is_the_transformed_eta_interval_3560() {
     let scratch = Scratch::new();
     predict_six_subjects(&scratch);
-    // An active monotonicity constraint makes the interval that of the truncated law instead of
+    // An active monotonicity constraint makes the interval that of the constrained law instead of
     // η ± z·se. The band is still that interval's image, which contains the plug-in survival.
     let constrained = FittedModel::load_from_path(&scratch.path("model.gam"))
         .expect("load the model")

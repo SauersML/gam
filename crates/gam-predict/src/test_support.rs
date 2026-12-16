@@ -7,9 +7,7 @@ use gam_problem::{
     BlockRole, LikelihoodScaleMetadata, LikelihoodSpec, LinearInequalityConstraints,
     LogLikelihoodNormalization,
 };
-use gam_solve::constrained_posterior::{
-    ConstrainedPosteriorGeometry, constrained_posterior_correction_from_covariance,
-};
+use gam_solve::constrained_posterior::ConstrainedPosteriorGeometry;
 use gam_solve::model_types::{
     FitArtifacts, FitGeometry, FitInference, FittedBlock, FittedLinkState,
     SmoothingCorrectionMethod, UnifiedFitResult, UnifiedFitResultParts,
@@ -159,53 +157,49 @@ fn inference(coefficients: usize) -> FitInference {
     }
 }
 
-/// One coefficient with a standard-normal posterior, truncated to `β ≥ 0`.
-pub(crate) fn half_normal_fit() -> UnifiedFitResult {
-    half_normal_fit_beside(0)
+/// One coefficient `max(Z, 0)` with a standard normal `Z`: a standard-normal posterior under
+/// `β ≥ 0`.
+pub(crate) fn half_line_fit() -> UnifiedFitResult {
+    half_line_fit_beside(0)
 }
 
-/// [`half_normal_fit`] with `free` more coefficients, independent standard normals.
-pub(crate) fn half_normal_fit_beside(free: usize) -> UnifiedFitResult {
+/// [`half_line_fit`] with `free` more coefficients, independent standard normals.
+pub(crate) fn half_line_fit_beside(free: usize) -> UnifiedFitResult {
     let coefficients = 1 + free;
     let ambient = Array2::<f64>::eye(coefficients);
     let center = Array1::<f64>::zeros(coefficients);
     let constraints =
         LinearInequalityConstraints::new(ambient.slice(s![..1, ..]).to_owned(), array![0.0])
             .expect("a half-line constraint");
-    let correction =
-        constrained_posterior_correction_from_covariance(&ambient, &center, &constraints)
-            .expect("the correction")
-            .expect("an active half-line");
-    let variance_removed = std::f64::consts::FRAC_2_PI;
-    let (mut mean, mut covariance) = (center.clone(), ambient.clone());
-    mean[0] = variance_removed.sqrt();
-    covariance[[0, 0]] -= variance_removed;
+    let normals = constraints.a.t().to_owned();
+    let law = ConstrainedPosteriorGeometry::new(constraints, center.clone(), center, normals)
+        .expect("the moments");
+    let mean = law.posterior_mean().expect("a mean");
+    let covariance = law.covariance(&ambient).expect("a covariance");
     let mut fit = mean_fit(mean, covariance);
     fit.geometry = Some(FitGeometry {
         coefficient_gauge: gam_problem::gauge::Gauge::identity(&[coefficients]),
         penalized_hessian: ambient.into(),
-        constrained_posterior: Some(ConstrainedPosteriorGeometry::with_moments(
-            constraints,
-            center.clone(),
-            center,
-            Some(correction),
-        )),
+        constrained_posterior: Some(law),
         working: None,
     });
     fit
 }
 
-/// [`half_normal_fit`] with the smoothing correction `C = correction` (gam#3229). Its mode is on the
-/// wall with no slope to keep, so the corrected law is the half-normal `|N(0, 1 + C)|`.
-pub(crate) fn corrected_half_normal_fit(correction: f64) -> UnifiedFitResult {
-    let mut fit = half_normal_fit();
+/// The variance of `max(Z, 0)`: `E[Z²; Z > 0] = 1/2` and `E[max(Z, 0)] = φ(0)`.
+pub(crate) const HALF_LINE_VARIANCE: f64 = 0.5 - 0.5 * std::f64::consts::FRAC_1_PI;
+
+/// [`half_line_fit`] with the smoothing correction `C = correction` (gam#3229): its corrected law
+/// is that of `max(√(1 + C)·Z, 0)`.
+pub(crate) fn corrected_half_line_fit(correction: f64) -> UnifiedFitResult {
+    let mut fit = half_line_fit();
     let correction = array![[correction]];
     let (ambient, law) = fit
         .geometry
         .as_ref()
         .and_then(|geometry| geometry.constrained_posterior.as_ref())
         .expect("a constrained posterior")
-        .smoothing_corrected(&array![[1.0]], &correction, &array![0.0])
+        .smoothing_corrected(&array![[1.0]], &correction)
         .expect("the corrected law");
     let covariance = law.covariance(&ambient).expect("its covariance");
     fit.log_lambdas = array![0.0];

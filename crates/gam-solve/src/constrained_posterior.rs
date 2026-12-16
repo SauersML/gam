@@ -27,18 +27,20 @@ use gam_linalg::triangular::{
     CholeskyGuard, cholesky_factor_in_place, forward_substitution_lower_matrix,
 };
 use gam_problem::LinearInequalityConstraints;
-use ndarray::{Array1, Array2, ArrayView2, Axis, concatenate, s};
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, concatenate, s};
 use serde::{Deserialize, Serialize};
 
 mod boundary_mode;
 pub use boundary_mode::{BoundaryModeApproximation, BoundaryModeCertificate, BoundaryModeRefusal};
 mod node_rule;
-pub use node_rule::NodeRule;
+pub use node_rule::NormalLattice;
 mod projected_face;
-use node_rule::certified_moments;
+use node_rule::{NodeRule, certified_moments};
 use projected_face::{HeldRows, MetricBasis, ProjectedFace};
 mod projection;
 pub use projection::ConstrainedProjectionLaw;
+mod projection_mixture;
+pub use projection_mixture::NormalMixture;
 mod cone_laplace;
 mod normal_lift;
 pub use cone_laplace::{
@@ -455,14 +457,18 @@ impl ConstrainedPosteriorGeometry {
         ))
     }
 
-    /// The nodes of this law for a functional of whole coefficient vectors, `None` where the
-    /// law is its Gaussian. A node `(x, t)` stands for `c + Lx + St`, with
-    /// `SSᵀ = Σ − DDᵀ` in `tangent_dimension` columns.
-    pub fn joint_rule(&self, tangent_dimension: usize) -> Result<Option<NodeRule>, String> {
-        let Some(correction) = self.correction()? else {
-            return Ok(None);
+    /// The bounds `s·β_j ≥ b` that hold one coefficient alone, as `(j, s, b/|a|)`.
+    fn coefficient_bounds(&self) -> Vec<(usize, f64, f64)> {
+        let alone = |(row, &bound): (ArrayView1<'_, f64>, &f64)| {
+            let mut entries = row.iter().enumerate().filter(|(_, value)| **value != 0.0);
+            match (entries.next(), entries.next()) {
+                (Some((index, value)), None) => {
+                    Some((index, value.signum(), bound / value.abs()))
+                }
+                _ => None,
+            }
         };
-        Ok(Some(NodeRule::joint(self.face(correction)?, tangent_dimension)))
+        self.constraints.a.outer_iter().zip(&self.constraints.b).filter_map(alone).collect()
     }
 
     /// Move each row of `draws`, a draw of this law's Gaussian, to its nearest feasible
@@ -501,6 +507,11 @@ impl ConstrainedPosteriorGeometry {
             .map_err(|error| format!("draw {index} of a constrained posterior: {error}"))?;
             draws.row_mut(index).assign(&(moved * unit));
         }
+        // Rounding leaves a draw that lies on a bound on either side of it, and what is
+        // non-negative under the constraints, as a hazard is, would come out below zero.
+        for (column, sign, bound) in self.coefficient_bounds() {
+            draws.column_mut(column).mapv_inplace(|value| sign * (sign * value).max(bound));
+        }
         Ok(())
     }
 
@@ -536,10 +547,15 @@ impl ConstrainedPosteriorGeometry {
             return Ok(approximation.mean.clone());
         }
         let law = self.law()?;
-        Ok(law
-            .correction
-            .as_ref()
-            .map_or_else(|| law.center.clone(), |correction| &law.center + &correction.shift))
+        let Some(correction) = &law.correction else {
+            return Ok(law.center.clone());
+        };
+        let mut mean = &law.center + &correction.shift;
+        // The mean of feasible points is feasible up to rounding.
+        for (index, sign, bound) in self.coefficient_bounds() {
+            mean[index] = sign * (sign * mean[index]).max(bound);
+        }
+        Ok(mean)
     }
 
     /// This posterior with the uncertainty of the smoothing parameters added to the covariance
@@ -573,26 +589,35 @@ impl ConstrainedPosteriorGeometry {
         Ok((ambient, law))
     }
 
-    /// The covariance of this posterior, `ambient` being that of its Gaussian.
+    /// `D` and `Σ − DDᵀ`, `ambient` being the covariance `Σ` of this law's Gaussian: the part of
+    /// a draw that the constraints move, and the covariance of the rest.
     ///
-    /// It is formed as the sum of two Grams, `Σ − DDᵀ` and `MMᵀ`. The variance of a
-    /// coefficient the constraints pin is then a sum of small squares, where a difference
-    /// would leave the rounding of `Σ`, of either sign (#2705). With `Σ = GGᵀ` the columns
-    /// of `U = G⁻¹D` are orthonormal, so the first is the Gram of `G(I − UUᵀ) = G − DUᵀ`.
-    pub fn covariance(&self, ambient: &Array2<f64>) -> Result<Array2<f64>, String> {
+    /// The second is formed as a Gram. The variance of a coefficient the constraints pin is
+    /// then a sum of small squares, where a difference would leave the rounding of `Σ`, of
+    /// either sign (#2705). With `Σ = GGᵀ` the columns of `U = G⁻¹D` are orthonormal, so it is
+    /// the Gram of `G(I − UUᵀ) = G − DUᵀ`.
+    pub fn split(&self, ambient: &Array2<f64>) -> Result<(Array2<f64>, Array2<f64>), String> {
         let Some(correction) = self.correction()? else {
-            return Ok(ambient.clone());
+            return Ok((Array2::zeros((ambient.nrows(), 0)), ambient.clone()));
         };
         let factor = ambient
             .cholesky(faer::Side::Lower)
             .map_err(|error| format!("the covariance of a constrained posterior: {error:?}"))?
             .lower_triangular();
         let drawn = correction.drawn();
-        let untouched =
-            &factor - &drawn.dot(&forward_substitution_lower_matrix(&factor, &drawn).t());
-        let moved = &correction.moved;
-        let mut covariance = untouched.dot(&untouched.t()) + moved.dot(&moved.t());
-        gam_linalg::matrix::symmetrize_in_place(&mut covariance);
+        let root = &factor - &drawn.dot(&forward_substitution_lower_matrix(&factor, &drawn).t());
+        let mut rest = root.dot(&root.t());
+        gam_linalg::matrix::symmetrize_in_place(&mut rest);
+        Ok((drawn, rest))
+    }
+
+    /// The covariance of this posterior, `ambient` being that of its Gaussian.
+    pub fn covariance(&self, ambient: &Array2<f64>) -> Result<Array2<f64>, String> {
+        let (_, mut covariance) = self.split(ambient)?;
+        if let Some(correction) = self.correction()? {
+            covariance += &correction.moved.dot(&correction.moved.t());
+            gam_linalg::matrix::symmetrize_in_place(&mut covariance);
+        }
         Ok(covariance)
     }
 
@@ -722,7 +747,7 @@ fn constrained_correction(
         let q = along.ncols();
         let face = ProjectedFace::new(constraints, &indices, center, along.view(), spread.clone());
         let width = face.widening()?;
-        let mut moments = certified_moments(&NodeRule::of_moments(face))?;
+        let mut moments = certified_moments(&NodeRule::new(face))?;
         if spread.is_some() {
             // The moments of the draw itself are the Gaussian's.
             moments.mean.slice_mut(s![..q]).fill(0.0);
@@ -933,7 +958,7 @@ mod tests {
     /// `E[Φ(aᵀβ)]` for `β₀ ≥ 0`. Given the draw `z` of `β₀`, `aᵀβ` is normal, so the
     /// reference is one integral over `z`.
     #[test]
-    fn the_joint_rule_integrates_a_functional_of_the_whole_vector() {
+    fn projected_lattice_nodes_integrate_a_functional_of_the_whole_vector() {
         let covariance = array![[0.40, 0.24], [0.24, 0.36]];
         let center = array![-0.10, 0.05];
         let slope = covariance[[1, 0]] / covariance[[0, 0]];
@@ -961,19 +986,25 @@ mod tests {
                     * normal_cdf(location / (1.0 + spread * spread).sqrt())
             })
             .sum();
-        let rule = law.joint_rule(1).expect("moments").expect("a near bound");
-        let correction = law.correction().expect("moments").expect("a near bound");
-        let (nodes, along) = (1 << 12, correction.lift.t().dot(&contrast));
-        let mut total = 0.0;
-        for replicate in 0..rule.replicates() {
-            rule.visit_nodes(replicate, 0, nodes, |point, tangent| {
-                let value = contrast.dot(&center) + along.dot(&point) + spread * tangent[0];
-                total += normal_cdf(value) / (nodes * rule.replicates()) as f64;
-                Ok(())
+        let precision = covariance
+            .cholesky(faer::Side::Lower)
+            .expect("a positive definite covariance")
+            .solve_mat(&Array2::eye(2));
+        let (drawn, rest) = law.split(&covariance).expect("both parts");
+        assert_eq!(drawn.ncols(), 1);
+        let rest = array![[rest[[0, 0]].sqrt()], [rest[[1, 1]].sqrt()]];
+        let factor = concatenate![Axis(1), drawn, rest];
+        let lattice = NormalLattice::new(2, 8);
+        let mean = (0..lattice.replicates())
+            .map(|replicate| {
+                let mut draws = lattice.nodes(replicate, 0..1 << 12).dot(&factor.t()) + &center;
+                law.project_draws(&precision, &mut draws).expect("projected nodes");
+                assert!(draws.column(0).iter().all(|&value| value >= 0.0), "a node off the bound");
+                draws.dot(&contrast).mapv(normal_cdf).mean().expect("nodes")
             })
-            .expect("the nodes");
-        }
-        assert!((total - expected).abs() < 1e-3, "{total} against {expected}");
+            .sum::<f64>()
+            / lattice.replicates() as f64;
+        assert!((mean - expected).abs() < 1e-3, "{mean} against {expected}");
     }
 
     /// The centre lies twelve standard deviations outside the bound, so every draw moves to it,

@@ -370,7 +370,7 @@ mod tests {
                 eta: &array![eta],
                 standard_error: array![standard_error],
                 covariance: &PredictionCovarianceBackend::from_dense(&covariance),
-                truncated: None,
+                constrained: None,
             };
             let moments = law_moments(&law, &posterior).expect("posterior moments");
             assert_eq!(moments.mean[0], 1.0, "the fixture saturates");

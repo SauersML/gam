@@ -27,7 +27,6 @@
 //! - `prepare`          — spec validation and prepared-model assembly / finalization.
 //! - `fit`              — the fit entry points and the reduced-parametric-AFT route.
 //! - `predict`          — the residual distribution's survival function.
-//! - `truncated_moments` — the cone-truncated coefficient posterior as a rule.
 //! - `numeric_guards`   — overflow-safe scalar/array arithmetic primitives.
 
 use gam_terms::basis::BasisOptions;
@@ -127,7 +126,6 @@ mod residual_dist;
 mod row_kernel;
 mod spec;
 mod time_block;
-mod truncated_moments;
 mod wiggle_geometry;
 mod wiggle_row_schedule;
 
@@ -157,6 +155,5 @@ pub use residual_dist::*;
 pub use row_kernel::*;
 pub use spec::*;
 pub use time_block::*;
-pub(crate) use truncated_moments::*;
 pub use wiggle_geometry::*;
 pub(crate) use wiggle_row_schedule::*;
