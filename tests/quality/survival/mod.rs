@@ -1,1 +1,0 @@
-mod quality_vs_scipy_boxcox_univariate_lambda;

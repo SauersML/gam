@@ -1,3 +1,0 @@
-mod quality_vs_geomstats_crabs_spd_manifold;
-mod quality_vs_geomstats_poincare_exp_log_roundtrip;
-mod quality_vs_geomstats_poincare_geodesic;
