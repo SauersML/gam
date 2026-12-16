@@ -223,16 +223,16 @@ pub(crate) fn materialize_standard<'a>(
     };
     if wiggle.is_some() {
         // The second stage refits the mean jointly with the link and reads neither.
-        reject_unrealized_precision_priors(config, "link-wiggle fits", false)?;
+        reject_unrealized_precision_priors(config, "a flexible link", false)?;
     }
-    // Keyed priors and groups address the penalty blocks of one realized design.
-    if (!config.coefficient_groups.is_empty() || !config.penalty_block_gamma_priors.is_empty())
+    // Groups address the penalty blocks of one realized design.
+    if !config.coefficient_groups.is_empty()
         && kappa_options.enabled
         && !drivers::spatial_length_scale_term_indices(&spec).is_empty()
     {
         inference_notes.advise(
-            "coefficient_groups and precision_hyperpriors fit spatial smooths at their starting \
-             length scale; it is not optimized"
+            "coefficient_groups fit spatial smooths at their starting length scale; it is not \
+             optimized"
                 .to_string(),
         );
     }

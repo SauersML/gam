@@ -11,7 +11,8 @@
 //! measure-jet spectrum and the residual-cascade route.
 
 use crate::inference::model::{
-    FittedFamily, FittedModel, FittedModelError, GroupMetadata, SavedDeploymentExtension,
+    FittedFamily, FittedModel, FittedModelError, GroupMetadata, PredictModelClass,
+    SavedDeploymentExtension,
 };
 use crate::survival::predict::fit_result_from_saved_model_for_prediction;
 use crate::report::{
@@ -1546,19 +1547,30 @@ pub struct SummaryPayload {
     pub convergence: Option<SummaryConvergence>,
     /// The notes the fit recorded, advisories (`inference_notes`: the model
     /// differs from the literal request) first, then informational notes
-    /// (`informational_notes`: defaults chosen on the user's behalf). Empty
-    /// when the fit recorded none.
+    /// (`informational_notes`: defaults chosen on the user's behalf), then
+    /// what is known about the intervals of a flexible link. Empty when there
+    /// is nothing to say.
     pub notes: Vec<String>,
 }
 
-/// Every note the fit recorded, advisories first.
+/// The measured coverage of a flexible link's intervals, from the table under
+/// `flexible(base)` in `docs/families-and-links.md`.
+const FLEXIBLE_LINK_INTERVALS: &str = "The link of this fit is learned from the data, and its \
+     intervals are less certain than stated in the tails. In simulations where the true link was \
+     not the base link, 95% intervals covered the truth 71% to 88% of the time for a true linear \
+     predictor beyond 1.5 in size, and 84% to 95% in between.";
+
+/// Every note the fit recorded, advisories first, then what is known about its intervals.
 fn summary_notes(model: &FittedModel) -> Vec<String> {
     let payload = model.payload();
+    let learns_its_link =
+        model.predict_model_class() == PredictModelClass::Standard && model.has_link_wiggle();
     payload
         .inference_notes
         .iter()
         .chain(&payload.informational_notes)
         .cloned()
+        .chain(learns_its_link.then(|| FLEXIBLE_LINK_INTERVALS.to_string()))
         .collect()
 }
 

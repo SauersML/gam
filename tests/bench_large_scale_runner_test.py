@@ -1067,10 +1067,7 @@ class MarkerPatternTests(unittest.TestCase):
             "[KAPPA-PHASE-SUMMARY] n_rows=400000 log_kappa_dim=2 n_cost=12 "
             "cost_total_s=5.1840 n_eval=5 eval_total_s=43.8270 n_efs=2 "
             "efs_total_s=4.2196 value_realization_failures=0 "
-            "value_evaluation_failures=0 slow_path_resets=0 design_revision_delta=1 "
-            "nfree_skip_row_touches=0 nfree_miss_shape=0 nfree_miss_value=0 "
-            "nfree_miss_gradient=0 nfree_miss_penalty=0 nfree_miss_revision=0 "
-            "nfree_miss_second_order=0 nfree_miss_other=0 optim_total_s=53.2306"
+            "value_evaluation_failures=0 design_revision_delta=1 optim_total_s=53.2306"
         )
         for text, expected_n_rows in ((short, None), (long, "400000")):
             match = _RUNNER._KAPPA_PHASE_SUMMARY_PATTERN.search(text)

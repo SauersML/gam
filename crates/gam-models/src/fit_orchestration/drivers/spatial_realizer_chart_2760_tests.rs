@@ -117,9 +117,7 @@ mod spatial_realizer_chart_2760_tests {
     }
 
     /// The realizer's rebuild of `design` at the fit's own ψ, after one rebuild
-    /// AWAY from it — the sequence the joint route runs (the ψ-Gram tensor build
-    /// realizes the design at many other ψ before the seed is evaluated), so the
-    /// term is genuinely re-realized rather than served from the initial design.
+    /// AWAY from it, so the term is genuinely re-realized rather than served from the initial design.
     fn replay_at_own_psi<'d>(
         x: ArrayView2<'d, f64>,
         frozen: &TermCollectionSpec,
