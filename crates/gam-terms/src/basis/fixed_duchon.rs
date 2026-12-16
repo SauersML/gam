@@ -383,7 +383,11 @@ impl FixedDuchonBasis {
                 * match axes[..] {
                     [] => value,
                     // On a center the gradient is zero and the second derivative is `φ''(0)·I`.
-                    [a, c] if r == 0.0 && a == c => bend,
+                    [a, c] if r == 0.0 && a == c && bend.is_finite() => bend,
+                    [a, c] if r == 0.0 && a == c => crate::bail_invalid_basis!(
+                        "the second derivative of this Duchon basis is infinite at a center; a \
+                         higher m or power has one"
+                    ),
                     [_] | [_, _] if r == 0.0 => 0.0,
                     [a] => slope * direction(a),
                     [a, c] => {
@@ -486,6 +490,20 @@ mod tests {
                     assert!(beta.dot(&penalty.dot(&beta)) > 0.0, "{case}");
                 }
             }
+        }
+    }
+
+    /// The kernel `r² ln r` has a gradient at its center and no second derivative; `r⁴ ln r` has
+    /// both.
+    #[test]
+    fn an_infinite_second_derivative_is_refused() {
+        let centers = scattered(9, 2, 0.1);
+        let on_a_center = centers.slice(s![2..3, ..]);
+        for (m, finite) in [(2, false), (3, true)] {
+            let basis = FixedDuchonBasis::new(centers.view(), m, &[None, None], None, Some(0.0))
+                .expect("a thin-plate basis");
+            assert!(basis.partials(on_a_center, 1).is_ok(), "m = {m}");
+            assert_eq!(basis.partials(on_a_center, 2).is_ok(), finite, "m = {m}");
         }
     }
 

@@ -671,20 +671,21 @@ pub(super) fn prepare_standard_latent_coord(
     };
 
     let mut rewritten = parsed.clone();
-    let mut matched = false;
+    let mut smooths = 0;
     for term in &mut rewritten.terms {
         if let ParsedTerm::Smooth { vars, .. } = term
             && vars.len() == 1
             && vars[0] == spec.target
         {
             *vars = synthetic_vars.clone();
-            matched = true;
+            smooths += 1;
         }
     }
-    if !matched {
+    // The search moves the points along the gradient of one term.
+    if smooths != 1 {
         return Err(format!(
-            "latents provided '{}' but no formula smooth term s({}, ...) was found",
-            spec.target, spec.target
+            "latents['{0}'] moves the points of one smooth s({0}, ...), and the formula has {smooths}",
+            spec.target
         ));
     }
 

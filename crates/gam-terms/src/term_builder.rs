@@ -1594,13 +1594,13 @@ fn axes_with_declared_period(
 }
 
 /// Option keys that declare a periodic domain by its endpoints.
-const PERIOD_ENDPOINT_OPTION_KEYS: [&str; 4] = ["period_start", "period_end", "start", "end"];
+pub(crate) const PERIOD_ENDPOINT_OPTION_KEYS: [&str; 4] = ["period_start", "period_end", "start", "end"];
 
 /// Option keys that declare a period length.
-const PERIOD_LENGTH_OPTION_KEYS: [&str; 2] = ["period", "periods"];
+pub(crate) const PERIOD_LENGTH_OPTION_KEYS: [&str; 2] = ["period", "periods"];
 
 /// Option keys that place the start of a periodic domain.
-const PERIOD_ORIGIN_OPTION_KEYS: [&str; 5] = [
+pub(crate) const PERIOD_ORIGIN_OPTION_KEYS: [&str; 5] = [
     "origin",
     "origins",
     "period_origin",

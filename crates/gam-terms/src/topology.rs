@@ -10,7 +10,10 @@ use crate::inference::formula_dsl::{
     CallArgSpec, SmoothKind, formula_rhs_terms, parse_function_call, strip_quotes,
 };
 use crate::smooth_descriptor::SmoothDescriptor;
-use crate::term_builder::split_list_option;
+use crate::term_builder::{
+    PERIOD_ENDPOINT_OPTION_KEYS, PERIOD_LENGTH_OPTION_KEYS, PERIOD_ORIGIN_OPTION_KEYS,
+    smooth_options_declare_periodic, split_list_option,
+};
 
 /// A topology with a name; its smooth has the formula's defaults.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -103,6 +106,17 @@ impl AutoSmooth {
                 continue;
             }
             options.remove("bs");
+            let closes_an_axis = smooth_options_declare_periodic(&options)
+                || PERIOD_ENDPOINT_OPTION_KEYS
+                    .iter()
+                    .chain(&PERIOD_LENGTH_OPTION_KEYS)
+                    .chain(&PERIOD_ORIGIN_OPTION_KEYS)
+                    .any(|key| !matches!(*key, "period" | "origin") && options.contains_key(*key));
+            if closes_an_axis {
+                return Err("the candidates of a topology race decide which axes close, so a \
+                            bs=auto smooth takes `period` and `origin` and no other option for it"
+                    .to_string());
+            }
             if found.replace((position, call.name, columns, options)).is_some() {
                 return Err("a topology race fills one bs=auto smooth, and the formula has more"
                     .to_string());
@@ -250,6 +264,11 @@ mod tests {
     fn a_race_without_one_term_for_the_candidate_is_refused() {
         assert!(AutoSmooth::find("y ~ s(x, bs=ps) + z").expect("no bs=auto").is_none());
         assert!(AutoSmooth::find("y ~ s(x, bs=auto) + s(z, bs=auto)").is_err());
+        for option in ["periods=[none, 7]", "periodic=[1]", "bc=['periodic', 'open']", "end=7"] {
+            let formula = format!("y ~ s(a, b, bs=auto, {option})");
+            let error = AutoSmooth::find(&formula).err().expect(option);
+            assert!(error.contains("decide which axes close"), "{option}: {error}");
+        }
         for (candidate, reason) in [
             (json!("circle"), "takes 1 column(s), and the bs=auto term has 2 (a, b)"),
             (json!("klein"), "expected one of `euclidean`, `circle`"),
