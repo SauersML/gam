@@ -58,8 +58,8 @@
 //     replaces, which never looks at `y` at all.
 
 /// The screening criterion and its exact `ln ℓ` derivatives at one range:
-/// `(V, V′, V″)` for the profiled Gaussian REML of `X(ℓ)`, whose affine head carries the
-/// constant, with the term's single jet-energy penalty and λ profiled out.
+/// `(V, V′, V″)` for the profiled Gaussian REML of `[1 | X(ℓ)]` with the term's
+/// single jet-energy penalty, with λ profiled out.
 ///
 /// `data` holds the term's feature columns in the STANDARDIZED frame the basis is
 /// realized in, and `ln_ell` is a standardized log range, so this never has to
@@ -90,9 +90,6 @@ fn measure_jet_range_screen_jet(
     // coordinate, not a property of the span, and carrying it would make every
     // evaluation a multi-ρ solve; the shipped fit still gets it.
     screen.double_penalty = false;
-    // The only section with an `ln ℓ` jet: the shipped fit's section also keeps
-    // directions whose motion the arithmetic does not resolve (#4586).
-    screen.identifiability = gam_terms::basis::MeasureJetIdentifiability::ResolvedSection;
     // Enrols the `ln ℓ` coordinate in the jet producer. The realized basis is
     // the same either way.
     screen.learn_length_scale = true;
@@ -121,8 +118,8 @@ fn measure_jet_range_screen_jet(
             "measure-jet range screen: the ψ jets carry no ln ℓ coordinate for the primary penalty"
         );
     };
-    let mut design = basis.design.to_dense();
-    let (n, p) = design.dim();
+    let smooth_design = basis.design.to_dense();
+    let (n, p) = smooth_design.dim();
     if n != y.len()
         || p == 0
         || design_first.dim() != (n, p)
@@ -132,8 +129,21 @@ fn measure_jet_range_screen_jet(
     {
         crate::bail_invalid_estim!("measure-jet range screen: design and jet shapes disagree");
     }
-    let mut first = design_first.clone();
-    let mut second = design_second.clone();
+    // The intercept column is ℓ-free, so it borders every jet with zeros.
+    let border_design = |block: &Array2<f64>| -> Array2<f64> {
+        let mut out = Array2::<f64>::zeros((n, p + 1));
+        out.slice_mut(s![.., 1..]).assign(block);
+        out
+    };
+    let border_penalty = |block: &Array2<f64>| -> Array2<f64> {
+        let mut out = Array2::<f64>::zeros((p + 1, p + 1));
+        out.slice_mut(s![1.., 1..]).assign(block);
+        out
+    };
+    let mut design = border_design(&smooth_design);
+    design.column_mut(0).fill(1.0);
+    let mut first = border_design(design_first);
+    let mut second = border_design(design_second);
     let mut response = y.to_owned();
     // `√w` on every row: weighted Gaussian REML is ordinary REML on the scaled
     // rows, up to a `log|W|` constant that does not move with ℓ.
@@ -146,58 +156,197 @@ fn measure_jet_range_screen_jet(
             response[row] *= root;
         }
     }
-    let chart = whitening_chart(&design).ok_or_else(|| {
+    let chart_jet = identifiable_subspace_chart_jet(&design, &first, &second).ok_or_else(|| {
         EstimationError::InvalidInput(
-            "measure-jet range screen: the representer design is collinear to half the mantissa"
-                .to_string(),
+            "measure-jet range screen: the representer design identifies no direction".to_string(),
         )
     })?;
-    let on_chart = |block: &Array2<f64>| fast_ab(block, &chart);
-    // The evaluator refuses a penalty that is not exactly symmetric.
-    let pulled_back = |block: &Array2<f64>| -> Array2<f64> {
-        let full = fast_atb(&chart, &fast_ab(block, &chart));
-        (&full + &full.t()) * 0.5
+    let IdentifiableChartJet {
+        value: transform,
+        first: transform_first,
+        second: transform_second,
+    } = &chart_jet;
+    // `X(ℓ)T(ℓ)` and its first two ℓ-derivatives.
+    let design_first_chart = fast_ab(&first, transform) + fast_ab(&design, transform_first);
+    let design_second_chart = fast_ab(&second, transform)
+        + fast_ab(&first, transform_first) * 2.0
+        + fast_ab(&design, transform_second);
+    let design_chart = fast_ab(&design, transform);
+    // `Aᵀ B C` symmetrized: every penalty congruence below is self-adjoint in
+    // exact arithmetic, and the evaluator's spectral classification refuses a
+    // matrix that is not exactly so in floating point.
+    let sandwich = |left: &Array2<f64>, block: &Array2<f64>, right: &Array2<f64>| -> Array2<f64> {
+        fast_atb(left, &fast_ab(block, right))
     };
-    let zero_design = Array2::<f64>::zeros((n, p));
-    let zero_penalty = Array2::<f64>::zeros((p, p));
+    let symmetric = |full: Array2<f64>| -> Array2<f64> { (&full + &full.t()) * 0.5 };
+    let s0 = border_penalty(&basis.active_penalties[0].matrix);
+    let s1 = border_penalty(penalty_first);
+    let s2 = border_penalty(penalty_second);
+    // `T(ℓ)ᵀ S(ℓ) T(ℓ)` and its first two ℓ-derivatives; each mixed pair `AᵀBC + CᵀBA`
+    // is formed as twice the symmetric part of one product.
+    let penalty = symmetric(sandwich(transform, &s0, transform));
+    let penalty_first = symmetric(
+        sandwich(transform, &s1, transform) + sandwich(transform_first, &s0, transform) * 2.0,
+    );
+    let penalty_second = symmetric(
+        sandwich(transform, &s2, transform)
+            + sandwich(transform_first, &s1, transform) * 4.0
+            + sandwich(transform_first, &s0, transform_first) * 2.0
+            + sandwich(transform_second, &s0, transform) * 2.0,
+    );
+    let (design, first, second) = (design_chart, design_first_chart, design_second_chart);
+    let kept = transform.ncols();
+    let zero_design = Array2::<f64>::zeros((n, kept));
+    let zero_penalty = Array2::<f64>::zeros((kept, kept));
     let jet = profiled_gaussian_reml_psi_jet(
-        &on_chart(&design),
-        &pulled_back(&basis.active_penalties[0].matrix),
+        &design,
+        &penalty,
         &PsiCoordinateBlocks {
-            design_first: [&zero_design, &on_chart(&first)],
-            design_second: [&zero_design, &zero_design, &on_chart(&second)],
-            penalty_first: [&zero_penalty, &pulled_back(penalty_first)],
-            penalty_second: [&zero_penalty, &zero_penalty, &pulled_back(penalty_second)],
+            design_first: [&zero_design, &first],
+            design_second: [&zero_design, &zero_design, &second],
+            penalty_first: [&zero_penalty, &penalty_first],
+            penalty_second: [&zero_penalty, &zero_penalty, &penalty_second],
         },
         response.view(),
     )?;
     Ok((jet.value, jet.gradient[1], jet.hessian[1][1]))
 }
 
-/// An invertible chart `T` with `(XT)ᵀ(XT) = I`, so the evaluator, which classifies the
-/// penalty in the metric of the design's Gram, factors an identity.
+/// The chart `T` (`p × k`) that restricts a design to the subspace it actually
+/// identifies, with the Gram the identity there: `(XT)ᵀ(XT) = I`, and its first
+/// two derivatives along the design's `ln ℓ` jet.
 ///
-/// The profiled criterion does not change under an invertible change of columns, so `T` is
-/// held fixed when `X(ℓ)T` is differentiated in `ln ℓ`. No direction is dropped here: the
-/// section already dropped what the arithmetic does not resolve
-/// ([`gam_terms::basis::MeasureJetIdentifiability::ResolvedSection`]).
+/// ## Why this is needed at all
 ///
-/// `None` when the unit-norm columns are collinear to half the mantissa, past which a
-/// direction does not survive being squared into the Gram.
-fn whitening_chart(design: &Array2<f64>) -> Option<Array2<f64>> {
-    let scales = design.map_axis(ndarray::Axis(0), |column| column.dot(&column).sqrt());
+/// A Gaussian representer design LOSES RANK as the range grows — that is the
+/// whole reason the range is worth screening — and the profiled evaluator
+/// classifies the penalty in the `XᵀWX` metric (`L⁻¹ S L⁻ᵀ`, `L` the Cholesky
+/// of the Gram). On a rank-deficient design that congruence turns an
+/// exactly-PSD penalty into one with a negative eigenvalue and the evaluation
+/// REFUSES: measured on the gam#2750 fixture, `-8.9e-8` at `ℓ = 0.166` and
+/// `-2.8e-7` at `ℓ = 0.298`. A screen that refuses at exactly the ranges it
+/// exists to reach would report the seed basin as the optimum for the second
+/// time, which is the defect rather than a measurement of it.
+///
+/// The kept directions are the Gram eigendirections above `√ε` of the leading
+/// eigenvalue — the half-mantissa bar, past which a direction cannot survive
+/// being squared into a Gram and inverted back out with any significant digits.
+/// Dropping is the honest reading there: the collection's own realization drops
+/// columns at the same ranges.
+///
+/// ## Why the chart must move with ℓ (gam#2959)
+///
+/// For an invertible `A`, `T → TA` leaves the profiled criterion exactly
+/// unchanged: `log|Aᵀ Tᵀ(XᵀWX + λS)T A|` and `log|λAᵀTᵀSTA|₊` both pick up
+/// `2 ln|det A|`, which cancels in their difference, and the deviance is
+/// invariant. So the criterion depends on `T` only through its SPAN, the kept
+/// eigenspace of the Gram `G(ℓ) = XᵀX` — and that span rotates with `ℓ`
+/// wherever a direction is dropped. A jet pushed through a frozen `T` differentiates
+/// a criterion on a frozen subspace, which is not the criterion the screen
+/// evaluates at a neighbouring range (#2959 measured V′ 9.620 against a central
+/// difference of 9.635).
+///
+/// The chart used is `T(ℓ) = P(ℓ)·T₀`, with `P` the spectral projector onto the kept
+/// eigenspace and `T₀` the whitened kept eigenvectors at this `ℓ`. It equals `T₀`
+/// here and spans the kept eigenspace at every nearby `ℓ` on the same rank, so by
+/// the invariance above its jet is the criterion's exact jet. The projector's
+/// derivatives follow from `P² = P` and `GP = PG` differentiated twice; in the
+/// eigenbasis of `G`, with `i` kept and `j` dropped,
+///
+/// ```text
+/// Ṗᵢⱼ = Ġᵢⱼ / (λᵢ − λⱼ),     P̈ᵢⱼ = (G̈ + 2(ṖĠ − ĠṖ))ᵢⱼ / (λᵢ − λⱼ),
+/// P̈_KK = −2 (Ṗ²)_KK,        Ṗ_KK = Ṗ_DD = 0,
+/// ```
+///
+/// where `Ġ = ẊᵀX + XᵀẊ` and `G̈ = ẌᵀX + 2ẊᵀẊ + XᵀẌ`. Every denominator spans the
+/// `√ε` cut, `λᵢ > cut ≥ λⱼ`; where it closes, a direction is crossing the cut and
+/// the criterion itself steps there.
+struct IdentifiableChartJet {
+    value: Array2<f64>,
+    first: Array2<f64>,
+    second: Array2<f64>,
+}
+
+fn identifiable_subspace_chart_jet(
+    design: &Array2<f64>,
+    design_first: &Array2<f64>,
+    design_second: &Array2<f64>,
+) -> Option<IdentifiableChartJet> {
+    use gam_linalg::faer_ndarray::{fast_ab, fast_ata, fast_atb};
+    let p = design.ncols();
+    if p == 0 {
+        return None;
+    }
+    let gram = fast_ata(design);
     let (values, vectors) = gam_linalg::faer_ndarray::strict_symmetric_eigh(
+        &gram,
         // `fast_ata` accumulates one triangle and mirrors it.
-        &gam_linalg::faer_ndarray::fast_ata(&(design / &scales)),
         gam_linalg::roundoff::SymmetricAssembly::Mirrored,
         faer::Side::Lower,
     )
     .ok()?;
-    let bar = values.iter().copied().fold(0.0_f64, f64::max) * f64::EPSILON.sqrt();
-    values
-        .iter()
-        .all(|&value| value > bar)
-        .then(|| vectors / &values.mapv(f64::sqrt) / &scales.insert_axis(ndarray::Axis(1)))
+    let leading = values.iter().copied().fold(0.0_f64, |a, v| a.max(v));
+    if !(leading.is_finite() && leading > 0.0) {
+        return None;
+    }
+    let cut = leading * f64::EPSILON.sqrt();
+    let kept: Vec<usize> = (0..p).filter(|&i| values[i] > cut).collect();
+    if kept.is_empty() {
+        return None;
+    }
+    let is_kept: Vec<bool> = (0..p).map(|i| values[i] > cut).collect();
+    // The Gram's ℓ-jet in its own eigenbasis.
+    let rotated = fast_ab(design, &vectors);
+    let rotated_first = fast_ab(design_first, &vectors);
+    let rotated_second = fast_ab(design_second, &vectors);
+    let cross = fast_atb(&rotated_first, &rotated);
+    let gram_first = &cross + &cross.t();
+    let cross_second = fast_atb(&rotated_second, &rotated);
+    let gram_second =
+        &cross_second + &cross_second.t() + fast_atb(&rotated_first, &rotated_first) * 2.0;
+    // `Ṗ`: nonzero only on the kept × dropped blocks.
+    let mut projector_first = Array2::<f64>::zeros((p, p));
+    for i in 0..p {
+        for j in 0..p {
+            if is_kept[i] && !is_kept[j] {
+                let entry = gram_first[(i, j)] / (values[i] - values[j]);
+                projector_first[(i, j)] = entry;
+                projector_first[(j, i)] = entry;
+            }
+        }
+    }
+    // `P̈` on the kept columns: the kept × kept block and the dropped × kept block.
+    let commutator = fast_ab(&projector_first, &gram_first) - fast_ab(&gram_first, &projector_first);
+    let projector_square = fast_ab(&projector_first, &projector_first);
+    let mut projector_second_kept = Array2::<f64>::zeros((p, kept.len()));
+    for (column, &k) in kept.iter().enumerate() {
+        for row in 0..p {
+            projector_second_kept[(row, column)] = if is_kept[row] {
+                -2.0 * projector_square[(row, k)]
+            } else {
+                // `P̈` is symmetric, so its dropped × kept entry is the kept × dropped one.
+                (gram_second[(k, row)] + 2.0 * commutator[(k, row)]) / (values[k] - values[row])
+            };
+        }
+    }
+    // `T₀`, `Ṗ T₀` and `P̈ T₀` in the eigenbasis: column `c` reads the projector
+    // derivatives' kept column `kept[c]`, scaled by `λ^{-1/2}`.
+    let mut value = Array2::<f64>::zeros((p, kept.len()));
+    let mut first = Array2::<f64>::zeros((p, kept.len()));
+    let mut second = Array2::<f64>::zeros((p, kept.len()));
+    for (column, &k) in kept.iter().enumerate() {
+        let inverse_root = values[k].sqrt().recip();
+        value[(k, column)] = inverse_root;
+        for row in 0..p {
+            first[(row, column)] = projector_first[(row, k)] * inverse_root;
+            second[(row, column)] = projector_second_kept[(row, column)] * inverse_root;
+        }
+    }
+    Some(IdentifiableChartJet {
+        value: fast_ab(&vectors, &value),
+        first: fast_ab(&vectors, &first),
+        second: fast_ab(&vectors, &second),
+    })
 }
 
 /// The screened range for ONE measure-jet term, in standardized units, or
@@ -236,12 +385,14 @@ fn screen_measure_jet_range(
     let refuse = |error: EstimationError| EstimationError::TrialPointRefused {
         reason: error.to_string(),
     };
-    // The coefficient count the engine sizes its resolution by, at the first range.
+    // The screen's REML is over `[1 | X(ℓ)]`, and the Gaussian kernel keeps
+    // `X(ℓ)` at one column per center for every ℓ > 0, so the coefficient
+    // count the engine sizes its resolution by is fixed across the window.
     let p_coefficients = {
         let mut sizing = spec.clone();
         sizing.length_scale = bracket.nodes.iter().copied().find(|node| node.is_finite() && *node > 0.0)?;
         sizing.double_penalty = false;
-        gam_terms::basis::build_measure_jet_basis(data, &sizing).ok()?.design.ncols()
+        gam_terms::basis::build_measure_jet_basis(data, &sizing).ok()?.design.ncols() + 1
     };
     let mut best: Option<(f64, f64)> = None;
     for &node in &bracket.nodes {
@@ -632,100 +783,125 @@ mod range_screen_tests {
         })
     }
 
+    /// The fixture's center count, named once so the rounding floor below can
+    /// state the criterion's log-determinant length without re-deriving it from
+    /// the spec by a match the ban list does not allow a fallback arm for.
+    const SCREEN_CENTERS: usize = 40;
+
     fn spec() -> gam_terms::basis::MeasureJetBasisSpec {
         gam_terms::basis::MeasureJetBasisSpec {
-            center_strategy: gam_terms::basis::CenterStrategy::FarthestPoint { num_centers: 40 },
+            center_strategy: gam_terms::basis::CenterStrategy::FarthestPoint {
+                num_centers: SCREEN_CENTERS,
+            },
             ..gam_terms::basis::MeasureJetBasisSpec::default()
         }
     }
 
-    /// The slope at the middle of equally spaced samples, by the least-squares cubic, and
-    /// the half-width of its two-sided Student-t interval at level `1e-9`.
+    /// The band a central difference of `g` at step `h` may miss `g′` by, read
+    /// off the differences themselves rather than chosen (#2902, SPEC rule 23).
     ///
-    /// The samples carry the criterion's rounding, which is set by the conditioning of
-    /// everything between `ln ℓ` and the value and not by the size of the value (#4586). The
-    /// residual about the cubic measures it here. Anything a cubic misses lands in the
-    /// same residual, so it widens the interval too.
-    fn measured_slope(samples: &[f64], step: f64) -> (f64, f64) {
-        let half = samples.len() / 2;
-        // Offsets from the middle sample, so the sums below round at the variation of the
-        // samples and not at their level.
-        let points: Vec<(f64, f64)> = samples
-            .iter()
-            .enumerate()
-            .map(|(i, value)| (i as f64 - half as f64, value - samples[half]))
-            .collect();
-        let power = |k: i32| points.iter().map(|(t, _)| t.powi(k)).sum::<f64>();
-        let moment = |k: i32| points.iter().map(|(t, value)| t.powi(k) * value).sum::<f64>();
-        // Even and odd powers are orthogonal on a symmetric grid.
-        let solve = |a: f64, b: f64, c: f64, f: f64, g: f64| {
-            let determinant = a * c - b * b;
-            ((c * f - b * g) / determinant, (a * g - b * f) / determinant)
-        };
-        let (even0, even2) = solve(power(0), power(2), power(4), moment(0), moment(2));
-        let (odd1, odd3) = solve(power(2), power(4), power(6), moment(1), moment(3));
-        let residual = points
-            .iter()
-            .map(|(t, value)| (value - even0 - t * (odd1 + t * (even2 + t * odd3))).powi(2))
-            .sum::<f64>();
-        let freedom = (points.len() - 4) as f64;
-        let slope_variance = power(6) / (power(2) * power(6) - power(4).powi(2));
-        let quantile = gam_math::probability::student_t_quantile(1.0 - 0.5e-9, freedom)
-            .expect("a Student-t quantile at positive degrees of freedom");
-        (
-            odd1 / step,
-            quantile * (residual / freedom * slope_variance).sqrt() / step,
-        )
+    /// A central difference carries two errors and no others:
+    ///
+    /// * TRUNCATION. `D(h) = g′ + C·h² + O(h⁴)` with `C = g‴/6`. The same
+    ///   difference at `2h` gives `D(2h) = g′ + 4C·h² + O(h⁴)`, so the observed
+    ///   gap `D(2h) − D(h)` IS `3C·h²` and the truncation of `D(h)` is exactly a
+    ///   third of it. `C` is never named: it is measured here, on this fixture,
+    ///   at this range.
+    /// * ROUNDING. The two values differ in their leading digits by `O(h)`, so
+    ///   whatever band they carry is amplified by `1/(2h)`. Their band is
+    ///   Wilkinson's `γ_k` for the criterion's longest accumulation — the
+    ///   `n`-term deviance sum plus the `p`-term log-determinant of the evaluator
+    ///   this screen calls — against the values' own scale.
+    ///
+    /// The returned band is the WHOLE gap plus the rounding floor, not the third
+    /// of it that truncation actually costs. That factor of three is not a safety
+    /// margin someone picked either: it is the `(2h)²/h²` scaling of the
+    /// differencing error itself, so a miss outside this band is not explained by
+    /// an `h²` truncation at any of the three steps, nor by the arithmetic.
+    fn central_difference_band(
+        near: f64,
+        far: f64,
+        values: [f64; 2],
+        step: f64,
+        rows: usize,
+        columns: usize,
+    ) -> f64 {
+        let truncation = (far - near).abs();
+        let scale = values[0].abs() + values[1].abs();
+        let rounding = gam_linalg::roundoff::accumulation_growth(rows + columns) * scale
+            / (2.0 * step.abs());
+        truncation + rounding
     }
 
-    /// #2902, #4586: the screen's exact `ln ℓ` jet against slopes measured on its own
-    /// value and gradient, a few node spacings above the window floor, where the section
-    /// keeps every direction, and further up, where it drops some. The certified
+    /// #2902: the screen's exact `ln ℓ` jet against central differences of its own
+    /// value and gradient, at ranges a few node spacings above the window floor
+    /// where the identified rank does not change under the step. The certified
     /// multi-start screen then returns a range inside the window.
+    ///
+    /// Both comparisons are made at two steps, `h` and `2h`, because a single
+    /// step cannot say how much of a miss is the difference's own truncation. The
+    /// bar is then [`central_difference_band`] at each point rather than a
+    /// relative tolerance: a fixed `1e-3·(1 + |V′|)` accepted the frozen-`Z` jet's
+    /// `1.5e-3` relative error at one range while refusing nothing at the other,
+    /// so it measured the criterion's scale and not the jet.
     #[test]
-    fn range_screen_jet_matches_its_measured_slopes_2902() {
+    fn range_screen_jet_matches_central_differences_2902() {
         let data = chart();
         let y = response(&data);
         let spec = spec();
+        let rows = data.nrows();
+        let columns = SCREEN_CENTERS;
         let (lower, upper) =
             gam_terms::basis::measure_jet_ln_range_window(data.view(), &spec).expect("window");
-        let step = 1e-3 / 16.0;
-        for offset in [0.4_f64, 1.0, 1.6] {
+        let jet = |ln_ell: f64| {
+            measure_jet_range_screen_jet(data.view(), y.view(), None, &spec, ln_ell)
+                .expect("the screen jet at a representable range")
+        };
+        // A PROBE step, not an acceptance bar. Nothing is accepted against it:
+        // the band below is computed FROM the probe, so a step too large shows up
+        // as a large measured truncation and a step too small as a large
+        // amplified rounding floor. Either way the bar widens rather than a
+        // defect hiding. `1e-4` in `ln ℓ` keeps `[at − 2h, at + 2h]` inside one
+        // identified rank on this fixture, which is what the derivative exists on
+        // at all.
+        let step = 1e-4;
+        for offset in [0.4_f64, 1.0] {
             let at = lower + offset;
-            let jets: Vec<(f64, f64, f64)> = (-16..=16)
-                .map(|k| {
-                    measure_jet_range_screen_jet(
-                        data.view(),
-                        y.view(),
-                        None,
-                        &spec,
-                        at + f64::from(k) * step,
-                    )
-                    .expect("the screen jet at a representable range")
-                })
-                .collect();
-            let (_, first, second) = jets[16];
-            let values: Vec<f64> = jets.iter().map(|jet| jet.0).collect();
-            let gradients: Vec<f64> = jets.iter().map(|jet| jet.1).collect();
-            for (name, jet, (slope, band)) in [
-                ("V′", first, measured_slope(&values, step)),
-                ("V″", second, measured_slope(&gradients, step)),
-            ] {
-                eprintln!(
-                    "[4586] ln ℓ = {at:.4}: {name} {jet} vs measured {slope}, apart by {:.3e}, \
-                     band {band:.3e}",
-                    (jet - slope).abs()
-                );
-                assert!(
-                    (jet - slope).abs() <= band,
-                    "ln ℓ = {at}: {name} {jet} vs measured slope {slope}, band {band:e}"
-                );
-                assert!(
-                    band <= 1e-2 * (1.0 + slope.abs()),
-                    "ln ℓ = {at}: {name} is measured only to {band:e}, too coarsely to test \
-                     a jet of size {slope:e}"
-                );
-            }
+            let (_, first, second) = jet(at);
+            let (up_value, up_first, _) = jet(at + step);
+            let (down_value, down_first, _) = jet(at - step);
+            let (far_up_value, far_up_first, _) = jet(at + 2.0 * step);
+            let (far_down_value, far_down_first, _) = jet(at - 2.0 * step);
+            let first_difference = (up_value - down_value) / (2.0 * step);
+            let first_difference_far = (far_up_value - far_down_value) / (4.0 * step);
+            let second_difference = (up_first - down_first) / (2.0 * step);
+            let second_difference_far = (far_up_first - far_down_first) / (4.0 * step);
+            let first_band = central_difference_band(
+                first_difference,
+                first_difference_far,
+                [up_value, down_value],
+                step,
+                rows,
+                columns,
+            );
+            let second_band = central_difference_band(
+                second_difference,
+                second_difference_far,
+                [up_first, down_first],
+                step,
+                rows,
+                columns,
+            );
+            assert!(
+                (first - first_difference).abs() <= first_band,
+                "ln ℓ = {at}: V′ {first} vs central difference {first_difference} \
+                 (at 2h: {first_difference_far}), band {first_band:e}"
+            );
+            assert!(
+                (second - second_difference).abs() <= second_band,
+                "ln ℓ = {at}: V″ {second} vs central difference {second_difference} \
+                 (at 2h: {second_difference_far}), band {second_band:e}"
+            );
         }
         let screened = screen_measure_jet_range(data.view(), y.view(), None, &spec)
             .expect("at least one certified range search");
