@@ -47,6 +47,16 @@ pub(crate) fn probe_refused_checkpoint(
         eval.cost,
         eval.cost - v0
     );
+    // The value's own noise: the same point again, and points too close to differ by the slope.
+    let shifts = [0.0, 1.0e-10, -1.0e-10, 1.0e-9, -1.0e-9, 1.0e-8, -1.0e-8];
+    let noise: Vec<String> = shifts
+        .iter()
+        .map(|shift| {
+            let at = x.mapv(|value| value + shift);
+            format!("{:.2e}", value_at(obj, &at) - v0 - shift * g.sum())
+        })
+        .collect();
+    eprintln!("[PROBE] V minus its own line at shifts 0, +-1e-10, +-1e-9, +-1e-8: {}", noise.join(" "));
     for k in 0..n {
         eprintln!(
             "[PROBE] coord {k}: theta={:.6e} box=[{:.4e}, {:.4e}] g={:.6e} Hkk={:.6e}",
@@ -56,7 +66,7 @@ pub(crate) fn probe_refused_checkpoint(
             g[k],
             hessian.as_ref().map_or(f64::NAN, |h| h[[k, k]])
         );
-        for h in [1.0, 1.0e-2, 1.0e-4] {
+        for h in [1.0, 1.0e-1, 1.0e-2, 1.0e-3, 1.0e-4] {
             if start.elapsed().as_secs() > 240 {
                 eprintln!("[PROBE] stopped: over its time allowance");
                 return;
