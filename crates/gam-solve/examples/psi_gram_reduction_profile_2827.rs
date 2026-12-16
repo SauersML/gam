@@ -51,7 +51,7 @@ fn main() -> Result<(), String> {
     if !why.contains("intentional measurement stop") {
         return Err(why);
     }
-    println!(
+    eprintln!(
         "rows={rows} columns={columns} completed_node_reductions=1 reduction_seconds={:.9}",
         elapsed
             .ok_or("first reduction did not complete")?

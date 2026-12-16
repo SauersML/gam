@@ -73,7 +73,7 @@ impl SweepCase {
                 }
             })
             .collect();
-        xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        xs.sort_by(|a, b| a.total_cmp(b));
         let rows = xs
             .iter()
             .enumerate()

@@ -31,7 +31,7 @@ fn synth_cohort(
     pgs_effect: f64,
     prevalence: f64,
 ) -> Vec<(i32, i32, f64, [f64; NUM_PCS])> {
-    let normal = Normal::new(0.0, 1.0).unwrap();
+    let normal = Normal::new(0.0, 1.0).expect("valid distribution");
     let mut pcs = vec![[0.0f64; NUM_PCS]; n];
     for row in pcs.iter_mut() {
         for v in row.iter_mut() {

@@ -27,5 +27,5 @@ libc = "0.2"
 gam-workspace-hack = { path = "../gam-workspace-hack" }
 tempfile = "3.27.0"
 
-[lints.rust]
-warnings = "deny"
+[lints]
+workspace = true

@@ -67,7 +67,7 @@ fn spd_case_assembly(n: usize) -> SymmetricAssembly {
 
 fn condition_number(matrix: &Array2<f64>) -> f64 {
     let (eigenvalues, _) =
-        strict_symmetric_eigh(matrix, spd_case_assembly(matrix.nrows()), Side::Lower).unwrap();
+        strict_symmetric_eigh(matrix, spd_case_assembly(matrix.nrows()), Side::Lower).expect("eigendecomposition");
     let smallest = eigenvalues.iter().copied().fold(f64::INFINITY, f64::min);
     let largest = eigenvalues.iter().copied().fold(0.0, f64::max);
     largest / smallest

@@ -1855,7 +1855,7 @@ mod dealiased_warp_gauge_priority_tests {
     /// And the ordering points the right way: the warp is the block that yields.
     #[test]
     fn the_warp_is_the_lower_priority_block() {
-        assert!(DEALIASED_WARP_GAUGE_PRIORITY < DEFAULT_GAUGE_PRIORITY);
+        const { assert!(DEALIASED_WARP_GAUGE_PRIORITY < DEFAULT_GAUGE_PRIORITY) };
     }
 }
 

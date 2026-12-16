@@ -11,6 +11,7 @@
 //! blocks and the Rayon row reductions fan out, which is where a fold order
 //! that followed the pool width would show up.
 
+use std::io::Write;
 use std::process::Command;
 
 use csv::StringRecord;
@@ -129,12 +130,15 @@ fn print_child_result(kind: &str) {
         .blocks
         .iter()
         .flat_map(|block| block.beta.iter().copied());
-    println!(
+    // The parent process reads this line.
+    writeln!(
+        std::io::stdout(),
         "RESULT coefficients={} lambdas={} log_likelihood={:016x}",
         words(coefficients),
         words(fit.lambdas.iter().copied()),
         fit.log_likelihood.to_bits()
-    );
+    )
+    .expect("stdout");
 }
 
 #[test]
