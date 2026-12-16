@@ -2559,6 +2559,28 @@ fn frozen_layout_is_the_fitted_layout_without_a_global_intercept() {
     }
 }
 
+/// The spec that a saved model keeps has to give the rows of the fit back. Two replays of it can
+/// agree and both be wrong: a periodic `duchon()` was replayed with the kernel of another order.
+#[test]
+fn a_frozen_spec_rebuilds_the_design_it_was_fitted_with() {
+    let train = prediction_design_dataset(160);
+    let mut moved = Vec::new();
+    for terms in PREDICTED_TERMS {
+        let (fitted, frozen) = fitted_and_frozen(&format!("y ~ {terms}"), &train);
+        let replay =
+            crate::smooth::build_term_collection_prediction_design(train.values.view(), &frozen)
+                .unwrap_or_else(|error| panic!("{terms}: {error}"));
+        let rows = fitted.design.to_dense();
+        let gap = largest_gap(&replay.design.to_dense(), &rows);
+        let offset = (&replay.affine_offset - &fitted.affine_offset).mapv(f64::abs).sum();
+        let scale = gam_linalg::utils::inf_norm(rows.iter().copied()).max(1.0);
+        if !(gap <= 1e-9 * scale && offset <= 1e-9) {
+            moved.push(format!("{terms}: {gap:.1e} of {scale:.1e}, offset {offset:.1e}"));
+        }
+    }
+    assert!(moved.is_empty(), "{moved:#?}");
+}
+
 /// A prediction reads the design and its offset. They have to be those of the full build, and a
 /// frozen smooth must not build its penalties for them.
 #[test]
@@ -2590,7 +2612,7 @@ fn prediction_design_matches_full_build_without_realizing_penalties() {
     }
 }
 
-const PREDICTED_TERMS: [&str; 24] = [
+const PREDICTED_TERMS: [&str; 45] = [
     "s(x) + g",
     "x + s(x) + s(z)",
     "s(x, double_penalty=true)",
@@ -2615,6 +2637,27 @@ const PREDICTED_TERMS: [&str; 24] = [
     "x*g + z:g",
     "x + s(x, by=g)",
     "s(x) + s(g, x, bs=sz)",
+    "duchon(x)",
+    "duchon(x, centers=12, periodic=true, period=1)",
+    "duchon(x, z, centers=12, length_scale=0.4)",
+    "matern(x)",
+    "tps(x)",
+    "s(x, bc=clamped)",
+    "s(x, bc_left=anchored)",
+    "s(x, identifiability=none)",
+    "s(x, knot_placement=quantile)",
+    "s(x, degree=2, penalty_order=1)",
+    "te(x, z, bs=['cc','ps'])",
+    "te(x, z, by=g)",
+    "s(x, bs=curv)",
+    "mjs(x)",
+    "sphere(x, z, radians=true)",
+    "sphere(x, z, radians=true, method=harmonic)",
+    "pca(x, z, basis=[[1, 0.5], [-2, 1]])",
+    "s(z, by=x)",
+    "s(x) + x:z",
+    "s(x) + s(x, by=z)",
+    "0 + s(x)",
 ];
 
 fn new_prediction_rows() -> Array2<f64> {
