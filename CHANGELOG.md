@@ -29,6 +29,11 @@
   inside `s(x)` and large differences between the levels of a factor or random effect do count, so
   very small detail beside them can be lost.
 
+- **A fit is no longer refused with "composite partition breakpoints are not strictly increasing".** The
+  correction for a skewed posterior splits its integral into cells, and may put a border so close to
+  zero that one minus it rounds to one. A check then rejected the split that the same rule had just
+  chosen, and the fit ended with an error. A binomial fit with a cauchit link did so.
+
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`
