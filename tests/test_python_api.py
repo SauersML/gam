@@ -997,21 +997,6 @@ def test_geometric_smooths_round_trip_via_python_binding(formula: str) -> None:
         f"point estimate outside CI for {formula!r}"
 
 
-def test_periodic_spline_curve_basis_is_periodic_and_partitions_unity() -> None:
-    """Cyclic B-spline basis wraps cleanly and rows sum to one."""
-    t = np.array([0.0, 0.07, 0.5, 0.999_999, 1.0, 1.07, -0.93], dtype=float)
-    basis, penalty = gamfit.basis.periodic_spline_curve_basis(t, n_knots=12, degree=3)
-    assert basis.shape == (t.size, 12)
-    assert penalty.shape == (12, 12)
-    # partition of unity
-    assert np.allclose(basis.sum(axis=1), 1.0, atol=1e-12)
-    # endpoints match (t=0 and t=1)
-    assert np.allclose(basis[0], basis[4], atol=1e-12)
-    # cyclic penalty has constant nullspace
-    ones = np.ones((12, 1))
-    assert np.allclose(penalty @ ones, 0.0, atol=1e-10)
-
-
 def test_partial_dependence_and_variance_share() -> None:
     """partial_dependence + variance_share on a multi-term GAM (smoke test)."""
     rng = np.random.default_rng(20260522)
@@ -1057,84 +1042,6 @@ def test_partial_dependence_and_variance_share() -> None:
     s_x1_share = diagnostics.variance_share(frame, term="s(x1)")
     assert isinstance(s_x1_share, float)
     assert 0.0 <= s_x1_share <= 1.0
-
-
-def _assert_symmetric_psd(matrix: np.ndarray, label: str) -> None:
-    """Helper: assert ``matrix`` is symmetric and approximately PSD."""
-    assert matrix.ndim == 2 and matrix.shape[0] == matrix.shape[1], (
-        f"{label}: expected square 2D matrix; got shape {matrix.shape}"
-    )
-    assert np.allclose(matrix, matrix.T, atol=1e-9), f"{label} must be symmetric"
-    w = np.linalg.eigvalsh(0.5 * (matrix + matrix.T))
-    assert w.min() > -1e-8, (
-        f"{label} not PSD; min eigenvalue {w.min():.3e}"
-    )
-
-
-def test_sphere_basis_each_kernel_shapes_and_psd() -> None:
-    """`gamfit.basis.sphere_basis` returns (N, K) basis and (K, K) PSD penalty."""
-    rng = np.random.default_rng(11)
-    n = 50
-    lat = np.degrees(np.arcsin(rng.uniform(-1.0, 1.0, size=n)))
-    lon = rng.uniform(-180.0, 180.0, size=n)
-    points = np.stack([lat, lon], axis=1)
-
-    for kernel in ("sobolev", "harmonic"):
-        n_centers = 10 if kernel != "harmonic" else 4
-        design, penalty = gamfit.basis.sphere_basis(
-            points,
-            n_centers=n_centers,
-            penalty_order=2,
-            kernel=kernel,
-            radians=False,
-        )
-        design = np.asarray(design, dtype=float)
-        penalty = np.asarray(penalty, dtype=float)
-        assert design.ndim == 2 and design.shape[0] == n, (
-            f"kernel={kernel}: design rows {design.shape[0]} != n {n}"
-        )
-        k = design.shape[1]
-        if kernel == "sobolev":
-            # Finite Wahba center kernel: exactly one column per requested center.
-            assert k == n_centers, (
-                f"kernel={kernel}: design cols {k} != {n_centers}"
-            )
-        elif kernel == "harmonic":
-            # Truncated real spherical-harmonic basis of degree L = n_centers.
-            assert k == n_centers * (n_centers + 2), (
-                f"kernel={kernel}: design cols {k} != {n_centers * (n_centers + 2)}"
-            )
-        assert penalty.shape == (k, k), (
-            f"kernel={kernel}: penalty shape {penalty.shape} != ({k}, {k})"
-        )
-        assert np.all(np.isfinite(design)) and np.all(np.isfinite(penalty)), (
-            f"kernel={kernel}: NaN/Inf in basis/penalty"
-        )
-        _assert_symmetric_psd(penalty, f"sphere_basis penalty ({kernel})")
-
-    # The pseudo-spline kernel was removed; its name is refused rather than
-    # silently run as another construction.
-    with pytest.raises(ValueError, match="sobolev', 'harmonic'"):
-        gamfit.basis.sphere_basis(points, n_centers=10, penalty_order=2, kernel="pseudo")
-
-
-def test_periodic_spline_curve_basis_constant_nullspace_and_shapes() -> None:
-    """Cyclic spline returns matching shapes and constant null-space penalty.
-
-    Complements the existing endpoint-equality / partition-of-unity test by
-    inspecting penalty shape and nullspace directly on a smaller knot count.
-    """
-    t = np.linspace(0.0, 1.0, 32, endpoint=False)
-    basis, penalty = gamfit.basis.periodic_spline_curve_basis(t, n_knots=8, degree=3)
-    basis = np.asarray(basis, dtype=float)
-    penalty = np.asarray(penalty, dtype=float)
-    assert basis.shape == (32, 8)
-    assert penalty.shape == (8, 8)
-    # PSD on the penalty (after symmetrising).
-    _assert_symmetric_psd(penalty, "periodic_spline_curve_basis penalty")
-    # Constant vector is in the null-space of the cyclic difference penalty.
-    ones = np.ones((8, 1))
-    np.testing.assert_allclose(penalty @ ones, 0.0, atol=1e-10)
 
 
 def test_a_monotone_smooth_does_not_decrease() -> None:
@@ -1312,85 +1219,6 @@ def test_model_variance_share_is_a_decomposition_summing_to_one() -> None:
         assert -0.05 <= v <= 1.05, f"variance share {name}={v} outside [0,1] band"
     total = sum(float(v) for v in shares.values())
     assert abs(total - 1.0) < 1e-8, f"shares must sum to 1 exactly; got {total}"
-
-
-# ---------------------------------------------------------------------------
-# Smooth dataclass construction smoke tests.
-#
-# Construct each subclass with minimal valid arguments. Verify the
-# `shape_constraint` field accepts each Literal value via attribute set —
-# the dataclasses themselves do not perform runtime Literal validation
-# (mypy / pyright catch invalid strings statically), but the field must
-# at least round-trip through construction and assignment without raising.
-# ---------------------------------------------------------------------------
-
-
-def test_smooth_dataclass_subclasses_construct_with_shape_constraint() -> None:
-    """Every Smooth subclass constructs with each ShapeConstraintLiteral value."""
-    from gamfit.smooth import (
-        BSpline,
-        Categorical,
-        Duchon,
-        Matern,
-        PeriodicSplineCurve,
-        Sphere,
-        TensorBSpline,
-    )
-
-    centers_1d = np.linspace(0.0, 1.0, 10).reshape(-1, 1)
-    centers_2d = np.column_stack(
-        [np.linspace(0.0, 1.0, 10), np.linspace(0.0, 1.0, 10)]
-    )
-
-    constraint_values = (
-        None,
-        "none",
-        "monotone_increasing",
-        "monotone_decreasing",
-        "convex",
-        "concave",
-    )
-
-    factories = [
-        ("Duchon", lambda sc: Duchon(centers=centers_1d, m=2, shape_constraint=sc)),
-        ("BSpline", lambda sc: BSpline(degree=3, shape_constraint=sc)),
-        ("TensorBSpline", lambda sc: TensorBSpline(
-            marginals=[BSpline(degree=3), BSpline(degree=3)],
-            shape_constraint=sc,
-        )),
-        ("Matern", lambda sc: Matern(
-            centers=centers_2d, nu=1.5, length_scale=1.0, shape_constraint=sc,
-        )),
-        ("Sphere", lambda sc: Sphere(
-            n_centers=8, kernel="sobolev", shape_constraint=sc,
-        )),
-        ("PeriodicSplineCurve", lambda sc: PeriodicSplineCurve(
-            n_knots=10, degree=3, output_dim=2, shape_constraint=sc,
-        )),
-        ("Categorical", lambda sc: Categorical(
-            levels=np.zeros(5, dtype=int), n_levels=3, shape_constraint=sc,
-        )),
-    ]
-    for label, factory in factories:
-        for sc in constraint_values:
-            obj = factory(sc)
-            # Round-trip — field must survive construction.
-            assert obj.shape_constraint == sc, (
-                f"{label}.shape_constraint mismatch: stored {obj.shape_constraint!r} "
-                f"vs requested {sc!r}"
-            )
-            # Common base-class fields must default sanely.
-            assert obj.by is None
-            # `double_penalty` is tri-state (`bool | None`) since #2149/#2219:
-            # the default `None` means "defer to the formula/engine default"
-            # (true), so shape-reparameterized null-space columns stay penalized.
-            # An explicit `False` would be the old buggy default that left them
-            # unpenalized. None of these factories pass `double_penalty`, so the
-            # correct constructed default is `None`, not `False`.
-            assert obj.double_penalty is None
-            assert obj.name is None
-
-
 
 
 def test_diagnose_auto_selects_classification_metrics_for_binary_family() -> None:

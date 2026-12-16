@@ -5,10 +5,10 @@ deserializes as ``FitRequestConfigDocument``, which is ``#[serde(deny_unknown_fi
 A key the document does not name is therefore not "ignored" — it is a hard
 ``unknown field`` error that kills the call before any fitting happens.
 
-That is exactly how three documented public kwargs died: ``smooths=``,
-``penalties=`` and ``latents=`` were marshalled under their *kwarg* names while
-the document names them ``smooth_descriptors``, ``analytic_penalties`` and
-``latent_coordinates``. Every call that used them raised ``unknown field``, and
+That is exactly how the public kwargs ``penalties=`` and ``latents=`` died: they
+were marshalled under their *kwarg* names while the document names them
+``analytic_penalties`` and ``latent_coordinates``. Every call that used them raised
+``unknown field``, and
 nothing arbitrated between the two spellings (fixed in ``54aa3340c``).
 
 It is the same failure class as #2631, where the survival time-anchor rule was
@@ -148,10 +148,10 @@ def test_every_emitted_fit_payload_key_is_a_known_wire_config_field() -> None:
     )
 
 
-def test_the_three_historically_misspelled_keys_stay_fixed() -> None:
+def test_the_historically_misspelled_keys_stay_fixed() -> None:
     """The specific spellings that were dead, pinned by name.
 
-    The set test above is the general guard; this one names the three so a
+    The set test above is the general guard; this one names them so a
     regression reads as itself rather than as an anonymous set difference.
     """
 
@@ -160,7 +160,6 @@ def test_the_three_historically_misspelled_keys_stay_fixed() -> None:
     for wire_name, kwarg_name in (
         ("latent_coordinates", "latents"),
         ("analytic_penalties", "penalties"),
-        ("smooth_descriptors", "smooths"),
     ):
         source = payload
         assert wire_name in source, (

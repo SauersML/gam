@@ -8,10 +8,10 @@ import gamfit
 
 def spline_block(t, centered=False):
     degree, knots_inside = 3, 4
-    design = np.asarray(gamfit.basis.bspline_basis(t, knots_inside, degree=degree))
     interior = np.quantile(t, np.linspace(0, 1, knots_inside + 2)[1:-1])
     knots = np.r_[np.repeat(t.min(), degree + 1), interior, np.repeat(t.max(), degree + 1)]
-    penalty = np.asarray(gamfit.basis.smoothness_penalty(knots, degree=degree, order=2)[0])
+    smooth = gamfit.smooth.BSpline(knots=knots, degree=degree)
+    design, penalty = smooth.evaluate(t), smooth.penalty()
     if centered:
         q, _ = np.linalg.qr(design.sum(axis=0).reshape(-1, 1), mode="complete")
         tangent = q[:, 1:]

@@ -113,7 +113,6 @@ def test_removed_names_are_not_top_level(name: str) -> None:
 
 def test_each_name_has_one_public_home() -> None:
     assert gamfit.errors.GamfitError.__name__ == "GamfitError"
-    assert gamfit.topology.Sphere is not gamfit.smooth.Sphere
     for sub in SUBMODULES - {"sklearn"}:
         module = getattr(gamfit, sub)
         exported = getattr(module, "__all__", [])

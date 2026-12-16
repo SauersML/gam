@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 import gamfit
-from gamfit.smooth import BSpline, Duchon, Matern, Pca, PeriodicSplineCurve, Sphere, TensorBSpline
+from gamfit.smooth import BSpline, Duchon, Matern, MeasureJet, Smooth, Sphere, TensorBSpline
 
 RNG = np.random.default_rng(0)
 CLAMPED = np.array([0.0] * 4 + [0.25, 0.5, 0.75] + [1.0] * 4)
@@ -23,57 +23,47 @@ SPHERE_CENTERS = np.array(
 )
 DIRECTIONS = np.column_stack([np.linspace(0.2, 1.0, 8), np.linspace(0.3, 2.5, 8)])
 
-# Each case: a constructor, one array per coordinate, and the number of columns.
-CASES: dict[str, tuple[Callable[[], Any], np.ndarray, int]] = {
-    "bspline": (lambda: BSpline(knots=CLAMPED), LINE[:, None], 7),
-    "bspline_placed": (BSpline, LINE[:, None], 8),
-    "bspline_periodic": (lambda: BSpline(knots=6, periodic=True), LINE[:, None], 10),
-    "periodic_curve": (lambda: PeriodicSplineCurve(n_knots=10), LINE[:, None], 10),
-    "tensor": (
-        lambda: TensorBSpline(marginals=[BSpline(knots=CLAMPED), BSpline(knots=2)]), PLANE, 42,
+# Each case: a smooth, one array per coordinate, and the number of columns.
+CASES: dict[str, tuple[Smooth, np.ndarray, int]] = {
+    "bspline": (BSpline(knots=CLAMPED), LINE[:, None], 7),
+    "bspline_open_ends": (BSpline(knots=np.linspace(-0.6, 1.6, 12), degree=2), LINE[:, None], 9),
+    "bspline_closed": (BSpline(knots=10, period=1.0), LINE[:, None], 10),
+    "bspline_closed_from": (
+        BSpline(knots=6, degree=4, period=0.7, origin=0.2), LINE[:, None], 6,
     ),
-    "cylinder": (lambda: gamfit.topology.Cylinder(n_knots=(7, 5)), PLANE, 35),
-    "torus": (lambda: gamfit.topology.Torus(n_knots=(6, 6)), PLANE, 36),
-    "duchon": (lambda: Duchon(centers=np.linspace(0.0, 1.0, 6)), LINE[:, None], 6),
-    "duchon_placed": (lambda: Duchon(centers=5), LINE[:, None], 5),
+    "tensor": (
+        TensorBSpline([BSpline(knots=CLAMPED), BSpline(knots=CLAMPED[1:-1], degree=2)]), PLANE, 42,
+    ),
+    "cylinder": (
+        TensorBSpline([BSpline(knots=7, period=1.0), BSpline(knots=CLAMPED)]), PLANE, 49,
+    ),
+    "torus": (TensorBSpline([BSpline(knots=6, period=1.0)] * 2), PLANE, 36),
+    "duchon": (Duchon(centers=np.linspace(0.0, 1.0, 6)), LINE[:, None], 6),
     "duchon_periodic": (
-        lambda: Duchon(centers=np.linspace(0.0, 5.0, 6)[:-1], periods=(5.0,)), 7 * LINE[:, None], 5,
+        Duchon(centers=np.linspace(0.0, 5.0, 6)[:-1], periods=(5.0,)), 7 * LINE[:, None], 5,
     ),
     # The two ends of a closed grid are one center.
-    "duchon_closed_grid": (
-        lambda: Duchon(centers=np.arange(6.0), periods=(5.0,)), 3 * LINE[:, None], 5,
-    ),
-    "duchon_cylinder": (lambda: Duchon(centers=DUCHON_CENTERS, periods=(1.0, None)), PLANE, 9),
-    "duchon_torus": (lambda: Duchon(centers=DUCHON_CENTERS, periods=(1.0, 2.0)), PLANE, 9),
-    "duchon_thin_plate": (lambda: Duchon(centers=DUCHON_CENTERS, power=0.0), PLANE, 9),
-    "duchon_blended": (lambda: Duchon(centers=DUCHON_CENTERS, length_scale=0.7), PLANE, 9),
+    "duchon_closed_grid": (Duchon(centers=np.arange(6.0), periods=(5.0,)), 3 * LINE[:, None], 5),
+    "duchon_cylinder": (Duchon(centers=DUCHON_CENTERS, periods=(1.0, None)), PLANE, 9),
+    "duchon_torus": (Duchon(centers=DUCHON_CENTERS, periods=(1.0, 2.0)), PLANE, 9),
+    "duchon_thin_plate": (Duchon(centers=DUCHON_CENTERS, power=0.0), PLANE, 9),
+    "duchon_blended": (Duchon(centers=DUCHON_CENTERS, length_scale=0.7), PLANE, 9),
     "duchon_five_axes": (
-        lambda: Duchon(centers=RNG.uniform(size=(12, 5))), RNG.uniform(size=(5, 5)), 12,
+        Duchon(centers=RNG.uniform(size=(12, 5))), RNG.uniform(size=(5, 5)), 12,
     ),
-    "duchon_order_3": (lambda: Duchon(centers=RNG.uniform(size=(8, 2)), m=3), PLANE, 8),
+    "duchon_order_3": (Duchon(centers=RNG.uniform(size=(8, 2)), m=3), PLANE, 8),
     # The design of a fit drops a nearly dependent column here; its derivatives do not (#2097).
-    "duchon_wide": (lambda: Duchon(centers=RNG.uniform(size=(10, 2))), PLANE, 10),
-    "matern": (lambda: Matern(centers=CENTERS, nu=2.5), PLANE, 6),
-    "matern_rough": (lambda: Matern(centers=CENTERS, nu=0.5, length_scale=0.5), PLANE, 6),
+    "duchon_wide": (Duchon(centers=RNG.uniform(size=(10, 2))), PLANE, 10),
+    "matern": (Matern(centers=CENTERS, nu=2.5, length_scale=1.0), PLANE, 6),
+    "matern_rough": (Matern(centers=CENTERS, nu=0.5, length_scale=0.5), PLANE, 6),
     # A fit drops the repeated center (#755); the columns here do not depend on the points.
     "matern_repeated": (
-        lambda: Matern(centers=CENTERS[[0, 1, 2, 1]], nu=1.5, length_scale=0.6), PLANE, 4,
+        Matern(centers=CENTERS[[0, 1, 2, 1]], nu=1.5, length_scale=0.6), PLANE, 4,
     ),
-    "sphere": (lambda: Sphere(centers=SPHERE_CENTERS, radians=True), DIRECTIONS, 6),
-    "sphere_harmonic": (
-        lambda: Sphere(n_centers=3, kernel="harmonic", radians=True), DIRECTIONS, 15,
-    ),
-    "pca": (lambda: Pca(basis=RNG.normal(size=(5, 3))), RNG.normal(size=(6, 5)), 3),
+    "sphere": (Sphere(centers=SPHERE_CENTERS, radians=True), DIRECTIONS, 6),
+    "sphere_harmonic": (Sphere(degree=3, radians=True), DIRECTIONS, 15),
 }
 every_case = pytest.mark.parametrize("name", CASES)
-
-
-def _case(name: str) -> tuple[Any, np.ndarray, int]:
-    build, points, width = CASES[name]
-    spec = build()
-    # Places automatic knots and centers, away from the points of the test.
-    spec.evaluate(*np.tile(np.linspace(0.0, 1.0, 13), (points.shape[1], 1)))
-    return spec, points, width
 
 
 def _differences(function: Callable[..., np.ndarray], points: np.ndarray) -> np.ndarray:
@@ -86,12 +76,10 @@ def _differences(function: Callable[..., np.ndarray], points: np.ndarray) -> np.
 
 @every_case
 def test_derivatives_match_central_differences(name: str) -> None:
-    spec, points, width = _case(name)
+    spec, points, width = CASES[name]
     rows, d = points.shape
     design = spec.evaluate(*points.T)
     assert design.shape == (rows, width) == (rows, spec.basis_size)
-    assert spec.intrinsic_dim == d
-    np.testing.assert_array_equal(spec(*points.T), design)
     jacobian, hessian = spec.jacobian(*points.T), spec.hessian(*points.T)
     assert jacobian.shape == (rows, width, d)
     assert hessian.shape == (rows, width, d, d)
@@ -106,7 +94,7 @@ def test_derivatives_match_central_differences(name: str) -> None:
 @every_case
 def test_torch_gives_the_same_numbers_and_exact_gradients(name: str) -> None:
     torch = pytest.importorskip("torch")
-    spec, points, _ = _case(name)
+    spec, points, _ = CASES[name]
     coords = [torch.tensor(column, requires_grad=True) for column in points.T]
     for method in ("evaluate", "jacobian", "hessian"):
         result = getattr(spec, method)(*coords)
@@ -126,7 +114,7 @@ def test_jax_gives_the_same_numbers_and_exact_gradients(name: str) -> None:
     from jax.test_util import check_grads
 
     jax.config.update("jax_enable_x64", True)
-    spec, points, _ = _case(name)
+    spec, points, _ = CASES[name]
     expected = spec.evaluate(*points.T)
     coords = [jax.numpy.asarray(column) for column in points.T]
     np.testing.assert_array_equal(jax.jit(spec.evaluate)(*coords), expected)
@@ -137,36 +125,48 @@ def test_jax_gives_the_same_numbers_and_exact_gradients(name: str) -> None:
 
 @every_case
 def test_a_row_does_not_depend_on_the_other_rows(name: str) -> None:
-    spec, points, _ = _case(name)
+    spec, points, _ = CASES[name]
     for method in (spec.evaluate, spec.jacobian, spec.hessian):
         np.testing.assert_array_equal(method(*points[:2].T), method(*points.T)[:2])
 
 
-@pytest.mark.parametrize("name", ["bspline_placed", "duchon_placed"])
-def test_the_size_is_unknown_until_the_data_place_the_basis(name: str) -> None:
-    spec = CASES[name][0]()
-    with pytest.raises(ValueError, match="depends on the data"):
-        _ = spec.basis_size
-
-
-def test_few_points_lower_the_degree() -> None:
-    spec = BSpline()
-    design = spec.evaluate(np.linspace(0.0, 1.0, 3))
-    assert design.shape == (3, spec.basis_size)
-    np.testing.assert_allclose(design.sum(axis=1), 1.0, atol=1e-12)
+@every_case
+def test_no_points_give_no_rows(name: str) -> None:
+    torch = pytest.importorskip("torch")
+    spec, points, width = CASES[name]
+    nowhere = [torch.empty(0, dtype=torch.float64, requires_grad=True) for _ in points.T]
+    design = spec.evaluate(*nowhere)
+    assert design.shape == (0, width)
+    design.sum().backward()
+    assert nowhere[0].grad.shape == (0,)
 
 
 @pytest.mark.parametrize(
-    "name", ["bspline", "bspline_placed", "bspline_periodic", "periodic_curve", "tensor", "torus"]
+    "name", ["bspline", "bspline_open_ends", "bspline_closed", "bspline_closed_from", "tensor", "torus"]
 )
 def test_splines_sum_to_one(name: str) -> None:
-    spec, points, _ = _case(name)
+    spec, points, _ = CASES[name]
     np.testing.assert_allclose(spec.evaluate(*points.T).sum(axis=1), 1.0, atol=1e-12)
 
 
-def test_a_closed_curve_repeats_after_one_turn() -> None:
-    curve = PeriodicSplineCurve(n_knots=12)
-    np.testing.assert_allclose(curve.evaluate(LINE + 1.0), curve.evaluate(LINE), atol=1e-9)
+@pytest.mark.parametrize("degree", [1, 2, 3, 4])
+def test_a_spline_with_open_ends_is_constant_beyond_its_domain(degree: int) -> None:
+    """The slope there was that of the opposite end of the knots (#1348)."""
+    knots = np.linspace(-2.0, 3.0, degree + 10)
+    outside = np.r_[knots[:degree] + 0.1, knots[-degree:] - 0.1]
+    spec = BSpline(knots=knots, degree=degree)
+    ends = spec.evaluate(knots[[degree, -degree - 1]]).repeat(degree, axis=0)
+    np.testing.assert_allclose(spec.evaluate(outside), ends, atol=1e-12)
+    np.testing.assert_array_equal(spec.jacobian(outside), 0.0)
+
+
+@pytest.mark.parametrize("name", ["bspline_closed", "bspline_closed_from", "duchon_periodic"])
+def test_a_closed_smooth_repeats_after_one_turn(name: str) -> None:
+    spec, points, _ = CASES[name]
+    period = spec.periods[0] if isinstance(spec, Duchon) else spec.period
+    np.testing.assert_allclose(
+        spec.evaluate(points[:, 0] + period), spec.evaluate(points[:, 0]), atol=1e-9
+    )
 
 
 def test_matern_slope_is_the_textbook_formula() -> None:
@@ -175,7 +175,7 @@ def test_matern_slope_is_the_textbook_formula() -> None:
     r = np.sqrt(5.0) * np.linalg.norm(apart, axis=2)
     slope = -5.0 / 3.0 * np.exp(-r) * (1.0 + r)
     np.testing.assert_allclose(
-        Matern(centers=centers, nu=2.5).jacobian(*PLANE.T), slope[..., None] * apart, atol=1e-9
+        Matern(centers=centers, nu=2.5, length_scale=1.0).jacobian(*PLANE.T), slope[..., None] * apart, atol=1e-9
     )
 
 
@@ -194,24 +194,62 @@ def test_matern_at_its_own_centers() -> None:
     )
 
 
-def test_wrong_coordinates_are_named() -> None:
-    with pytest.raises(ValueError, match="BSpline takes 1 coordinates, got 2"):
-        BSpline().evaluate(LINE, LINE)
-    with pytest.raises(ValueError, match="one-dimensional"):
-        BSpline().evaluate(LINE[:, None])
-    with pytest.raises(ValueError, match="explicit centers"):
-        Matern().evaluate(LINE)
-    with pytest.raises(NotImplementedError, match="Categorical has no basis outside a fit"):
-        gamfit.smooth.Categorical().evaluate(LINE)
+@pytest.mark.parametrize("nu", [0.5, 1.5, 2.5])
+def test_matern_is_the_closed_form_kernel(nu: float) -> None:
+    r = np.sqrt(2 * nu) * np.linalg.norm(PLANE[:, None, :] - CENTERS[None], axis=2) / 0.4
+    polynomial = {0.5: 1.0, 1.5: 1.0 + r, 2.5: 1.0 + r + r**2 / 3}[nu]
+    design = Matern(centers=CENTERS, nu=nu, length_scale=0.4).evaluate(*PLANE.T)
+    np.testing.assert_allclose(design, polynomial * np.exp(-r), atol=1e-12)
 
 
-@pytest.mark.parametrize("periods", [None, (1.0,)])
-def test_a_duchon_penalty_is_the_integral_of_the_squared_second_derivative(periods: Any) -> None:
-    spec = Duchon(centers=np.array([0.0, 0.1, 0.35, 0.5, 0.8, 0.95]), periods=periods)
-    points = (np.arange(20000) + 0.5) / 20000
-    bend = spec.hessian(points)[:, :, 0, 0]
+@pytest.mark.parametrize(
+    ("smooth", "coords", "match"),
+    [
+        (CASES["bspline"][0], (LINE, LINE), "takes 1 coordinates, got 2"),
+        (CASES["bspline"][0], (LINE[:, None],), "one-dimensional"),
+        (BSpline(), (LINE,), "whole knot vector"),
+        (BSpline(knots="ten"), (LINE,), "a number of knots or a list of knots"),
+        (BSpline(knots=5, period=-1.0), (LINE,), "positive period"),
+        (Duchon(centers=5), (LINE,), "one row per center"),
+        (Matern(centers=CENTERS), PLANE.T, "length_scale"),
+        (Sphere(degree=50), PLANE.T, "cap is 32"),
+        (Sphere(degree=4, centers=CENTERS), PLANE.T, "have no centers"),
+        (MeasureJet(centers=CENTERS), PLANE.T, "only in a fit"),
+    ],
+)
+def test_a_basis_that_cannot_be_evaluated_says_why(smooth: Any, coords: Any, match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        smooth.evaluate(*coords)
+
+
+@pytest.mark.parametrize("name", ["bspline", "bspline_closed", "sphere", "sphere_harmonic", "matern"])
+def test_a_penalty_is_symmetric_and_never_negative(name: str) -> None:
+    spec, _, width = CASES[name]
     penalty = spec.penalty()
-    np.testing.assert_allclose(bend.T @ bend / len(points), penalty, atol=1e-6 * penalty.max())
+    assert penalty.shape == (width, width)
+    np.testing.assert_allclose(penalty, penalty.T, atol=1e-12 * penalty.max())
+    assert np.linalg.eigvalsh(penalty)[0] >= -1e-9 * penalty.max()
+    if name.startswith("bspline"):
+        np.testing.assert_allclose(penalty.sum(axis=1), 0.0, atol=1e-9 * penalty.max())
+
+
+@pytest.mark.parametrize(
+    ("smooth", "period"),
+    [
+        (Duchon(centers=np.array([0.0, 0.1, 0.35, 0.5, 0.8, 0.95])), 1.0),
+        (Duchon(centers=np.array([0.0, 0.1, 0.35, 0.5, 0.8, 0.95]), periods=(1.0,)), 1.0),
+        (BSpline(knots=CLAMPED), 1.0),
+        (BSpline(knots=7, period=2.5), 2.5),
+    ],
+)
+def test_a_penalty_is_the_integral_of_the_squared_second_derivative(
+    smooth: Any, period: float
+) -> None:
+    points = period * (np.arange(20000) + 0.5) / 20000
+    bend = smooth.hessian(points)[:, :, 0, 0]
+    penalty = smooth.penalty()
+    integral = period * bend.T @ bend / len(points)
+    np.testing.assert_allclose(integral, penalty, atol=1e-6 * penalty.max())
 
 
 @pytest.mark.parametrize("options", [{}, {"length_scale": 1.0}, {"m": 3}, {"m": 1}])
@@ -234,17 +272,3 @@ def test_a_duchon_penalty_frees_only_the_polynomials_below_the_order(
     free = {1: 1, 2: d + 1, 3: (d + 1) * (d + 2) // 2}[order]
     # The norm of a polynomial is an exact zero: its row and column are empty.
     assert int((~penalty.any(axis=0)).sum()) == free
-
-
-def test_a_fit_uses_the_basis_that_the_smooth_evaluates() -> None:
-    """With a length scale the fit kept the fractional power that a blended kernel refuses."""
-    rng = np.random.default_rng(3)
-    x, z = rng.uniform(size=(2, 200))
-    frame = {"x": x, "z": z, "y": np.sin(5 * x) * z + 0.05 * rng.standard_normal(200)}
-    for options in ({}, {"length_scale": 0.5}, {"power": 0.0}, {"m": 3}):
-        spec = Duchon(centers=DUCHON_CENTERS, **options)
-        model = gamfit.fit(frame, "y ~ duchon(x, z)", smooths={("x", "z"): spec})
-        design = np.column_stack([np.ones(200), spec.evaluate(x, z)])
-        fitted = np.asarray(model.predict(frame), dtype=float)
-        inside = design @ np.linalg.lstsq(design, fitted, rcond=None)[0]
-        np.testing.assert_allclose(inside, fitted, atol=1e-7)

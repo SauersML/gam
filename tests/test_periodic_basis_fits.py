@@ -8,8 +8,8 @@ import numpy as np
 import pytest
 
 import gamfit
-from gamfit import basis, reml
-from gamfit.smooth import Duchon
+from gamfit import reml
+from gamfit.smooth import BSpline, Duchon
 
 
 def _r2(y: Any, fitted: Any) -> float:
@@ -32,21 +32,19 @@ def test_periodic_duchon_fit_recovers_a_closed_curve_and_wraps() -> None:
 @pytest.mark.parametrize("functions", [12, 16, 20])
 def test_periodic_spline_fit_recovers_the_truth(functions: int) -> None:
     """The basis and its penalty have one width, and the pair fits (#878)."""
+    smooth = BSpline(knots=functions, period=1.0)
     t = np.linspace(0.0, 1.0, 60, endpoint=False)
     y = np.cos(2.0 * np.pi * t) + 0.5 * np.sin(4.0 * np.pi * t)
     y = y + 0.05 * np.random.default_rng(0).standard_normal(t.size)
-    design, penalty = basis.periodic_spline_curve_basis(t, n_knots=functions)
-    assert design.shape == (t.size, functions) and penalty.shape == (functions, functions)
-    np.testing.assert_allclose(
-        design, basis.bspline_basis(t, np.linspace(0.0, 1.0, functions + 1), periodic=True)
-    )
-    assert _r2(y, reml.gaussian_reml_fit(design, y, penalty)["fitted"]) > 0.97
+    fit = reml.gaussian_reml_fit(smooth.evaluate(t), y, smooth.penalty())
+    assert _r2(y, fit["fitted"]) > 0.97
 
 
 def _two_segments() -> tuple[Any, Any, Any, int]:
     n = 60
     t = np.linspace(0.0, 1.0, n, endpoint=False)
-    design, penalty = basis.periodic_spline_curve_basis(t, n_knots=10)
+    smooth = BSpline(knots=10, period=1.0)
+    design, penalty = smooth.evaluate(t), smooth.penalty()
     noise = np.random.default_rng(7).standard_normal((2, n))
     y = np.concatenate([np.sin(2.0 * np.pi * t), np.cos(2.0 * np.pi * t)]) + 0.05 * noise.ravel()
     return np.concatenate([design, design]), y, penalty, n

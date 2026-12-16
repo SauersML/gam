@@ -4,9 +4,6 @@ Each test pins a behaviour that used to be decided in ``gamfit/*.py`` and is
 now decided by one Rust function shared with the CLI and the formula front
 door:
 
-* ``bspline_basis`` and the Duchon basis with no size used a Python ``K = 10``,
-  so ``bspline_basis(x)`` had 14 columns where ``s(x)`` builds 12 (or fewer
-  on sparse data). They now take the formula default from Rust.
 * The multinomial alias set lived in a Python ``set`` literal next to a second
   copy in Rust, and the Python branch dropped ``fisher_rao_w`` silently. The
   single Rust predicate now routes every spelling and refuses what the
@@ -29,53 +26,6 @@ pytest = typing.cast(typing.Any, importlib.import_module("pytest"))
 import gamfit
 from gamfit import _api
 from gamfit._binding import rust_module
-
-
-def _formula_default_open_dim(t: typing.Any) -> int:
-    """``s(x)``'s pilot cubic basis dimension: ``clamp(unique/4, 4, 8) + 4``.
-
-    The formula fit may grow this pilot through its adaptive resolution loop;
-    a bare basis constructor has no fit to refine from and keeps it.
-    """
-    unique = len(np.unique(np.asarray(t, dtype=float)))
-    return min(max(unique // 4, 4), 8) + 4
-
-
-@pytest.mark.parametrize("n", [20, 40, 400])
-def test_bspline_basis_default_has_the_formula_dimension(n: int) -> None:
-    t = np.linspace(0.0, 1.0, n)
-    basis = gamfit.basis.bspline_basis(t)
-    assert basis.shape == (n, _formula_default_open_dim(t))
-    derivative = gamfit.basis.bspline_basis_derivative(t)
-    assert derivative.shape == basis.shape
-
-
-def test_periodic_bspline_basis_default_has_the_cyclic_formula_dimension() -> None:
-    t = np.linspace(0.0, 1.0, 400)
-    # cyclic(x) default: min(internal + degree + 1, 12).
-    assert gamfit.basis.bspline_basis(t, periodic=True).shape == (400, 12)
-    # An explicit K still names K + degree + 1 cyclic controls.
-    assert gamfit.basis.bspline_basis(t, 5, periodic=True).shape == (400, 5 + 3 + 1)
-
-
-def test_duchon_default_centers_are_not_coarser_than_the_default_spline() -> None:
-    t = np.linspace(-1.0, 1.0, 400)
-    for centers, least in ((None, _formula_default_open_dim(t)), (7, 7)):
-        assert gamfit.smooth.Duchon(centers=centers).evaluate(t).shape[1] >= least
-
-
-def test_duchon_basis_size_without_centers_is_data_dependent() -> None:
-    with pytest.raises(ValueError, match="depends on the data"):
-        gamfit.smooth.Duchon().basis_size
-
-
-def test_python_owns_no_basis_defaults_or_multinomial_entry() -> None:
-    for name in ("_DEFAULT_BASIS_K", "_periodic_uniform_grid"):
-        assert not hasattr(_api, name), name
-    rust = rust_module()
-    for name in ("fit_multinomial_formula_pyfunc", "auto_knots_1d", "auto_centers_1d"):
-        assert not hasattr(rust, name), name
-    assert hasattr(rust, "resolve_basis_locations_1d")
 
 
 @pytest.mark.parametrize(

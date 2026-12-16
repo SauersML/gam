@@ -42,7 +42,7 @@ def test_numpy_input_loads_neither_torch_nor_jax() -> None:
     code = (
         "import sys, numpy as np\n"
         "from gamfit.smooth import BSpline\n"
-        "BSpline().evaluate(np.linspace(0, 1, 9))\n"
+        "BSpline(knots=9, period=1.0).evaluate(np.linspace(0, 1, 9))\n"
         "assert not {'torch', 'jax'} & set(sys.modules)\n"
     )
     subprocess.run([sys.executable, "-c", code], check=True)

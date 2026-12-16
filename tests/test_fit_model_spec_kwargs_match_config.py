@@ -59,7 +59,7 @@ def test_expectile_level_sequence_rides_the_request_as_a_list() -> None:
         ("weights", "weights"),
         ("latent_coordinates", "latents"),
         ("analytic_penalties", "penalties"),
-        ("smooth_descriptors", "smooths"),
+        ("smooths", "smooths"),
         ("ctn_stage1", "transformation_normal_stage1"),
         ("response_geometry", "response_geometry"),
     ],
