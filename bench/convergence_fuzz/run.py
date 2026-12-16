@@ -46,7 +46,7 @@ from typing import Any
 
 import psutil
 
-from . import additive, families, terms, triage
+from . import additive, families, triage
 
 BENCH_DIR = Path(__file__).resolve().parent.parent
 try:  # imported as bench.convergence_fuzz
