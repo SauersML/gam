@@ -6136,9 +6136,9 @@ pub(crate) fn design_drift_trace_projected_factor_matches_column_matvecs() {
 
 /// Contract: a drift through implicit derivatives of a term spanning global
 /// columns 1..4 of 5 equals the matrix written out from their dense rows, both by
-/// columns and by row chunks (#2735): one moving derivative along either axis, a
-/// pair with its mixed second derivative, and a derivative paired with itself. The
-/// cases share a cache, so products kept for one of them must not reach another.
+/// columns and by row chunks (#2735): the design alone, one moving derivative along
+/// either axis, a pair with its mixed second derivative, and a derivative paired with
+/// itself. The cases share a cache, so products kept for one must not reach another.
 #[test]
 pub(crate) fn design_drift_through_implicit_rows_matches_the_written_out_matrix_2735() {
     use crate::estimate::reml::{HyperDesignDerivative, ImplicitDerivLevel};
@@ -6198,6 +6198,7 @@ pub(crate) fn design_drift_through_implicit_rows_matches_the_written_out_matrix_
     ];
     let cache = ProjectedFactorCache::default();
     for (name, moved, cross) in [
+        ("design alone", Vec::new(), None),
         ("first axis", one(0), None),
         ("second axis", one(1), None),
         ("mixed", mixed, Some((0, 1))),
@@ -6223,12 +6224,14 @@ pub(crate) fn design_drift_through_implicit_rows_matches_the_written_out_matrix_
         // Both sides accumulate a few hundred rounded products.
         let scale = want.iter().fold(1.0_f64, |acc, value| acc.max(value.abs()));
         let band = 1.0e3 * f64::EPSILON * scale;
-        for (index, &value) in op.mul_mat(&Array2::eye(p)).indexed_iter() {
-            assert!(
-                (value - want[index]).abs() <= band,
-                "{name}, entry {index:?}: {value:.15e} vs {:.15e} (band {band:.3e})",
-                want[index]
-            );
+        for got in [op.mul_mat(&Array2::eye(p)), op.to_dense()] {
+            for (index, &value) in got.indexed_iter() {
+                assert!(
+                    (value - want[index]).abs() <= band,
+                    "{name}, entry {index:?}: {value:.15e} vs {:.15e} (band {band:.3e})",
+                    want[index]
+                );
+            }
         }
         let columns = want.dot(&factor);
         assert_design_drift_projections_agree(&op, &factor, &columns, band, &cache);

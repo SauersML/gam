@@ -332,33 +332,42 @@ fn for_each_projected_row_chunk(
     }
 }
 
-/// Visit `X · F` one row chunk at a time. Every coordinate of a design needs the
-/// same product, so it is kept in `cache` when it fits the library's
-/// operator-cache limit.
+/// `X · F`, which every coordinate of a design needs, from `cache`. `None` when it is over the
+/// library's limit for one cached operator.
+fn shared_projection(
+    x_design: &DesignMatrix,
+    factor: &Array2<f64>,
+    cache: Option<&ProjectedFactorCache>,
+) -> Option<Arc<Array2<f64>>> {
+    let shape = (x_design.nrows(), factor.ncols());
+    let bytes = shape.0.saturating_mul(shape.1).saturating_mul(size_of::<f64>());
+    let limit = gam_runtime::resource::ResourcePolicy::default_library().max_operator_cache_bytes;
+    let cache = cache.filter(|_| bytes <= limit)?;
+    Some(cache.get_or_insert_with(design_product_key("XF", x_design, factor), || {
+        let mut xf = Array2::<f64>::zeros(shape);
+        for_each_projected_row_chunk(x_design, factor, |_, chunk, start| {
+            xf.slice_mut(ndarray::s![start..start + chunk.nrows(), ..])
+                .assign(&chunk);
+        });
+        xf
+    }))
+}
+
+/// Visit `X · F` one row chunk at a time, through [`shared_projection`] where it is kept.
 fn for_each_shared_projected_row_chunk(
     x_design: &DesignMatrix,
     factor: &Array2<f64>,
     cache: Option<&ProjectedFactorCache>,
     mut visit: impl FnMut(std::ops::Range<usize>, ArrayView2<'_, f64>),
 ) {
-    let (n_obs, rank) = (x_design.nrows(), factor.ncols());
-    let bytes = n_obs.saturating_mul(rank).saturating_mul(size_of::<f64>());
-    let limit = gam_runtime::resource::ResourcePolicy::default_library().max_operator_cache_bytes;
-    let Some(cache) = cache.filter(|_| bytes <= limit) else {
+    let Some(xf) = shared_projection(x_design, factor, cache) else {
         for_each_projected_row_chunk(x_design, factor, |_, xf, start| {
             visit(start..start + xf.nrows(), xf.view());
         });
         return;
     };
-    let xf = cache.get_or_insert_with(design_product_key("XF", x_design, factor), || {
-        let mut xf = Array2::<f64>::zeros((n_obs, rank));
-        for_each_projected_row_chunk(x_design, factor, |_, chunk, start| {
-            xf.slice_mut(ndarray::s![start..start + chunk.nrows(), ..])
-                .assign(&chunk);
-        });
-        xf
-    });
-    let chunk_rows = byte_balanced_row_chunk(factor.nrows() + rank, n_obs);
+    let n_obs = xf.nrows();
+    let chunk_rows = byte_balanced_row_chunk(factor.nrows() + factor.ncols(), n_obs);
     for start in (0..n_obs).step_by(chunk_rows) {
         let rows = start..(start + chunk_rows).min(n_obs);
         visit(rows.clone(), xf.slice(ndarray::s![rows, ..]));
@@ -625,6 +634,25 @@ impl DesignDriftOperator {
         trace
     }
 
+    /// `(XF)ᵀ diag(c) XF`, one triangle formed and mirrored. The outer Hessian of a GLM takes one
+    /// for every coordinate, and they are most of its cost.
+    fn projected_curvature(
+        &self,
+        factor: &Array2<f64>,
+        cache: Option<&ProjectedFactorCache>,
+    ) -> Array2<f64> {
+        let mut gram = Array2::<f64>::zeros((factor.ncols(), factor.ncols()));
+        let Some(c) = self.curvature.as_ref() else { return gram };
+        if let Some(xf) = shared_projection(&self.x, factor, cache) {
+            return gam_linalg::faer_ndarray::fast_xt_diag_x(&*xf, &**c);
+        }
+        for_each_projected_row_chunk(&self.x, factor, |_, xf, start| {
+            let c = c.slice(ndarray::s![start..start + xf.nrows()]);
+            gram += &gam_linalg::faer_ndarray::fast_xt_diag_x(&xf, &c);
+        });
+        gram
+    }
+
     /// `FᵀBF = M + Mᵀ + FᵀSF`, with
     /// `M = (Σ_k w_k⊙D_kF + ½c⊙XF)ᵀ XF + (w⊙D_aF)ᵀ D_bF`.
     fn project_over_rows(
@@ -635,27 +663,31 @@ impl DesignDriftOperator {
         if !self.has_rows() {
             return gam_linalg::faer_ndarray::fast_atb(factor, &self.mul_mat(factor));
         }
-        let mut half = Array2::<f64>::zeros((factor.ncols(), factor.ncols()));
-        self.for_each_projected_chunk(factor, cache, |rows, moved, xf| {
-            let mut left = Array2::<f64>::zeros(xf.raw_dim());
-            if let Some((a, b, w)) = self.cross.as_ref() {
-                let w = w.slice(ndarray::s![rows.clone()]);
-                add_weighted_rows(&mut left, 1.0, w, moved[*a].view());
-                half += &gam_linalg::faer_ndarray::fast_atb(&left, &moved[*b]);
-                left.fill(0.0);
-            }
-            for (values, (_, w)) in moved.iter().zip(&self.moved) {
-                if let Some(w) = w {
+        let mut out = if self.moved.is_empty() {
+            self.projected_curvature(factor, cache)
+        } else {
+            let mut half = Array2::<f64>::zeros((factor.ncols(), factor.ncols()));
+            self.for_each_projected_chunk(factor, cache, |rows, moved, xf| {
+                let mut left = Array2::<f64>::zeros(xf.raw_dim());
+                if let Some((a, b, w)) = self.cross.as_ref() {
                     let w = w.slice(ndarray::s![rows.clone()]);
-                    add_weighted_rows(&mut left, 1.0, w, values.view());
+                    add_weighted_rows(&mut left, 1.0, w, moved[*a].view());
+                    half += &gam_linalg::faer_ndarray::fast_atb(&left, &moved[*b]);
+                    left.fill(0.0);
                 }
-            }
-            if let Some(c) = self.curvature.as_ref() {
-                add_weighted_rows(&mut left, 0.5, c.slice(ndarray::s![rows]), xf);
-            }
-            half += &gam_linalg::faer_ndarray::fast_atb(&left, &xf);
-        });
-        let mut out = &half + &half.t();
+                for (values, (_, w)) in moved.iter().zip(&self.moved) {
+                    if let Some(w) = w {
+                        let w = w.slice(ndarray::s![rows.clone()]);
+                        add_weighted_rows(&mut left, 1.0, w, values.view());
+                    }
+                }
+                if let Some(c) = self.curvature.as_ref() {
+                    add_weighted_rows(&mut left, 0.5, c.slice(ndarray::s![rows]), xf);
+                }
+                half += &gam_linalg::faer_ndarray::fast_atb(&left, &xf);
+            });
+            &half + &half.t()
+        };
         if let Some(dense) = self.dense.as_ref() {
             out += &dense_projected_matrix(dense, factor);
         }
