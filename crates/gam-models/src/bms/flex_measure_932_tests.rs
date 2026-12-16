@@ -1,37 +1,10 @@
-//! #932 DIRECT production-path measurement for the BMS empirical-flex row
-//! derivative seam — the evidence gate that replaces the whole-fit Criterion
-//! benchmark (which primes the FIFO-2 cell-moment cache, selects its latent
-//! branch via `Auto`, and cannot attribute per-row allocations).
+//! The empirical-law flex row's heap traffic: `lower_bms_flex_row_order2` on a
+//! 65-node grid with the intercept, row context and scratch prepared outside the
+//! measured region. The gate is the number of allocations per row, which is
+//! deterministic; the time per row is only printed.
 //!
-//! This module measures the EXACT production call
-//! [`lower_bms_flex_row_order2_from_parts`] on a forced 65-node
-//! `LatentMeasureKind::GlobalEmpirical` grid (the branch d1a7a0bc6 optimized),
-//! with the intercept root, row context, and row scratch precomputed OUTSIDE
-//! the measured region:
-//!
-//!   * WARMED row op — the steady-state Newton/Hv inner call. d1a7a0bc6
-//!     removed the four per-row coefficient-buffer `Vec`s
-//!     (`zero_family`/`coeff_u`/`coeff_au`/`coeff_bu`, `128·r` bytes/row); the
-//!     allocation gate below pins the surviving per-row heap traffic so a
-//!     regression re-introducing per-row allocation fails deterministically.
-//!   * COLD row op — fresh scratch + intercept solve + first call, reported
-//!     for the builder-lane comparison (diagnostic only).
-//!
-//! Timing is reported via `eprintln!` as ns/row for the MSI A/B ledger
-//! (parent-of-d1a7a0bc6 → d1a7a0bc6 → HEAD on one pinned CPU); per SPEC there
-//! are NO wall-clock assertions — the asserted gate is allocation counts,
-//! which are deterministic for fixed work.
-//!
-//! Allocation counting is THREAD-SCOPED (`thread_local` `Cell`s) so the
-//! parallel nextest/libtest harness cannot contaminate the counters, and the
-//! measured seam is a single-threaded scalar row kernel. The counting
-//! `#[global_allocator]` costs one const-initialized `thread_local` read per
-//! allocation for the rest of this test binary and is disabled outside the
-//! measured regions.
-//!
-//! Ban-scanner-safe: a bare `#[cfg(test)] mod flex_measure_932_tests;` in
-//! `bms/mod.rs` (the `*_tests` allowed name), reaching the production path as
-//! a private child of the common ancestor `bms`.
+//! The counting `#[global_allocator]` keeps thread-local counters, so other tests
+//! in this binary do not reach them, and counts only inside the measured regions.
 
 use super::family::*;
 use super::hessian_paths::*;

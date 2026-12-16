@@ -3705,14 +3705,6 @@ pub(crate) fn build_latent_measure_decision(
 /// The standard-normal adequacy verdict on a latent-z sample: every statistic
 /// the gate forms, beside the bound it was judged against.
 ///
-/// The gate used to return a bare `bool`, and all three of its call sites threw
-/// the evidence away. That is why "how far is the calibrated residual from
-/// standard normal when the gate trips?" could not be answered from a fit --
-/// the failing clause and its margin existed only inside the conjunction and
-/// were discarded at the `&&`. The conjunction now lives in `Self::passes`
-/// and the evidence survives it, which is what lets the conditional
-/// location-scale branch say what the data did (gam#2484).
-///
 /// Every field is in the units of its own clause; no field is a ratio, so a
 /// consumer can report either the raw statistic or its margin.
 ///
@@ -4550,80 +4542,56 @@ mod stacked_first_stage_sandwich_2484_tests {
     }
 }
 
+pub(crate) mod axis_direction_search;
+mod calibration_cells;
+pub(crate) mod cell_moment_assembly;
+pub(crate) mod custom_family_impl;
+mod empirical_flex_row;
+pub(crate) mod empirical_measure_sensitivity;
+pub(crate) mod row_primary_hessian;
+mod second_correction_traces;
+mod standard_normal_flex_fifth;
+
 #[cfg(test)]
 mod anchor_law_2926_tests;
-pub(crate) mod axis_direction_search;
-pub(crate) mod cell_moment_assembly;
-mod calibration_cells;
 #[cfg(test)]
 mod closed_form_certificate_2926_tests;
 #[cfg(test)]
 mod conditional_law_gate_tests;
 #[cfg(test)]
-mod first_stage_variance_stage_tests;
+mod empirical_grid_fit_3452_tests;
+#[cfg(test)]
+mod empirical_grid_sampling_3452_tests;
 #[cfg(test)]
 mod empirical_intercept_solve_tests;
 #[cfg(test)]
 mod empirical_measure_2484_tests;
-mod empirical_flex_row;
-pub(crate) mod empirical_measure_sensitivity;
 #[cfg(test)]
-mod empirical_grid_sampling_3452_tests;
+mod factored_link_block_3290_tests;
 #[cfg(test)]
-mod empirical_grid_fit_3452_tests;
-#[cfg(test)]
-mod local_law_replay_2929_tests;
-#[cfg(test)]
-mod residual_score_zeta_2985_tests;
-#[cfg(test)]
-mod normal_screen_2926_tests;
-mod standard_normal_flex_fifth;
-// #932 BMS flex single-source jet substrate (runtime-dimension `Jet2` + IFT
-// lift + cell base-moment jets). A bare `#[cfg(test)] mod` with an allowed name
-// so the build.rs ban-scanner exempts it; shared by its own FD gates and the
-// `cell_moment_assembly` flex-fixture oracle gate as a private child of `bms`.
-#[cfg(test)]
-mod test_support;
-// #932 INDEPENDENT adversarial verifier (bms-flex-verify): a high-order
-// finite-difference oracle on the production compiled lowering
-// `lower_bms_flex_row_order2_from_parts` of the canonical BMS FLEX program,
-// plus a moving-edge Leibniz
-// cross-check + a planted-corruption tripwire. Bare `#[cfg(test)] mod` with the
-// allowed `*_tests` name so the build.rs ban-scanner exempts it; owned solely by
-// the verifier (never edits the implementer's row_primary_hessian /
-// gradient_paths / cell_moment_assembly).
-pub(crate) mod custom_family_impl;
-#[cfg(test)]
-mod flex_verify_932_tests;
-// #932 direct production-path measurement: forced 65-node empirical grid,
-// warmed/cold row-op allocation counting + ns/row diagnostics for the MSI
-// A/B ledger. The asserted gate is per-row allocation calls (deterministic);
-// timing is eprintln-only per the SPEC ban on wall-clock correctness budgets.
+mod first_stage_variance_stage_tests;
 #[cfg(test)]
 mod flex_measure_932_tests;
 #[cfg(test)]
-mod third_trace_2998_tests;
-#[cfg(test)]
-mod factored_link_block_3290_tests;
-// gam#2768 unit gates on the shared latent-measure decision and the conditional
-// location-scale calibration it escalates to. Bare `#[cfg(test)] mod` with the
-// allowed `*_tests` name so the build.rs ban-scanner exempts it.
+mod flex_verify_932_tests;
 #[cfg(test)]
 mod latent_measure_2768_tests;
-// gam#979: the rigid ψ axis contractions against the materialized all-beta-axes
-// tensors. Bare `#[cfg(test)] mod` with the allowed `*_tests` name.
 #[cfg(test)]
-mod psi_axis_contractions_979_tests;
-// gnomon#2359: a multistart member reuses only its own same-β stores. Bare
-// `#[cfg(test)] mod` with the allowed `*_tests` name.
+mod local_law_replay_2929_tests;
 #[cfg(test)]
 mod multistart_member_2359_tests;
-// gam#3022: the rigid row kernel's per-row tensor tables. Bare
-// `#[cfg(test)] mod` with the allowed `*_tests` name.
+#[cfg(test)]
+mod normal_screen_2926_tests;
+#[cfg(test)]
+mod psi_axis_contractions_979_tests;
+#[cfg(test)]
+mod residual_score_zeta_2985_tests;
 #[cfg(test)]
 mod rigid_row_tensors_3022_tests;
-pub(crate) mod row_primary_hessian;
-mod second_correction_traces;
+#[cfg(test)]
+mod test_support;
+#[cfg(test)]
+mod third_trace_2998_tests;
 
 pub(crate) use block_specs::finite_law_in_standard_units;
 pub(crate) use block_specs::fit_bernoulli_marginal_slope_terms;

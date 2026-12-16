@@ -780,27 +780,11 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
         true
     }
 
-    // Historically the link-deviation basis used a β-dependent moment anchor
-    // (empirical at the rigid-pilot η₀); as PIRLS drifted η away from η₀,
-    // `Σᵢ wᵢ b(η_currentᵢ)` re-acquired a constant component aliased with
-    // the location intercept, collapsing σ_min(joint H+S) to ridge_floor and
-    // leaking spurious terms into d log|H|/dρ. The basis is now constructed
-    // with a β-INDEPENDENT smoothness-penalty null-space drop (see
-    // `DeviationRuntime::try_new` and
-    // `smoothness_nullspace_orthogonal_complement` in `deviation_runtime.rs`):
-    // the basis structurally cannot represent polynomials of degree
-    // `< max_penalty_derivative_order`, so the location block's intercept and
-    // any unpenalized location-linear absorb constants/linears in η at every
-    // PIRLS iteration. With `S` full-rank on the transformed basis,
-    // `σ_min(H+S) ≥ smallest positive eigenvalue of S` — orders of magnitude
-    // above ridge_floor — so the original "near-null direction" no longer
-    // appears. We retain `HardPseudo` for the exact-newton outer hessian
-    // path because numerical rounding can still leave eigenvalues that are
-    // very small (though no longer at the floor); excluding σ ≤ ε from both
-    // log|H| and its gradient consistently is harmless when there is no
-    // genuine null space and remains correct if a residual one ever
-    // re-appears (defense in depth, mirroring
-    // BinomialLocationScaleWiggleFamily).
+    // The link-deviation basis cannot represent polynomials of degree below its
+    // penalty order (`DeviationRuntime::try_new`), so it never aliases the location
+    // block's intercept and `σ_min(H + S)` stays at the penalty's smallest positive
+    // eigenvalue. `HardPseudo` leaves a direction that rounding still puts at or
+    // below `ε` out of both `log|H|` and its gradient.
     fn pseudo_logdet_mode(&self) -> crate::custom_family::PseudoLogdetMode {
         crate::custom_family::PseudoLogdetMode::HardPseudo
     }
@@ -1292,9 +1276,7 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
                     (firth_weights.as_ref(), firth_pert_info.as_ref())
                 {
                     // `B = grad_H Phi`, emitted by the same prepared artifact
-                    // used for the mixed beta pullback below.  This removes the
-                    // second independent eigendecomposition formerly paid by
-                    // the scalar first-derivative helper.
+                    // used for the mixed beta pullback below.
                     let phi_psi = weights
                         .mixed_information
                         .iter()
@@ -1679,6 +1661,7 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
                 block_states,
                 d_beta_flat,
                 &cache,
+                &BlockwiseFitOptions::default(),
             )
         }
     }
@@ -1713,6 +1696,7 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
                 d_beta_u_flat,
                 d_beta_v_flat,
                 &cache,
+                &BlockwiseFitOptions::default(),
             )
         }
     }
@@ -2021,7 +2005,7 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
     ) -> Result<Option<ExactNewtonJointPsiTerms>, String> {
         match hyper_layout.axis(psi_index) {
             Some(crate::custom_family::CustomFamilyHyperAxis::Family { family_axis: 0 }) => {
-                return self.sigma_exact_joint_psi_terms(block_states, specs);
+                return self.sigma_exact_joint_psi_terms(block_states, specs, &BlockwiseFitOptions::default());
             }
             Some(crate::custom_family::CustomFamilyHyperAxis::Family { family_axis }) => {
                 return Err(format!(
@@ -2042,6 +2026,7 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
             hyper_layout.design_derivative_blocks(),
             psi_index,
             &cache,
+            &BlockwiseFitOptions::default(),
         )
     }
 
@@ -2073,7 +2058,7 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
                 crate::custom_family::CustomFamilyHyperAxis::Family { family_axis: 0 },
                 crate::custom_family::CustomFamilyHyperAxis::Family { family_axis: 0 },
             ) => {
-                return self.sigma_exact_joint_psisecond_order_terms(block_states);
+                return self.sigma_exact_joint_psisecond_order_terms(block_states, &BlockwiseFitOptions::default());
             }
             (
                 crate::custom_family::CustomFamilyHyperAxis::Family { family_axis: 0 },
@@ -2104,6 +2089,7 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
             psi_i,
             psi_j,
             &cache,
+            &BlockwiseFitOptions::default(),
         )
     }
 
@@ -2125,6 +2111,7 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
                 return self.sigma_exact_joint_psihessian_directional_derivative(
                     block_states,
                     d_beta_flat,
+                    &BlockwiseFitOptions::default(),
                 );
             }
             Some(crate::custom_family::CustomFamilyHyperAxis::Family { family_axis }) => {
@@ -2147,6 +2134,7 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
             psi_index,
             d_beta_flat,
             &cache,
+            &BlockwiseFitOptions::default(),
         )
     }
 
@@ -2841,7 +2829,7 @@ impl ExactNewtonJointHessianWorkspace for BernoulliMarginalSlopeExactNewtonJoint
         d_beta_flat: &Array1<f64>,
     ) -> Result<Option<Arc<dyn HyperOperator>>, String> {
         self.family
-            .exact_newton_joint_hessian_directional_derivative_operator_from_cache_with_options(
+            .exact_newton_joint_hessian_directional_derivative_operator_from_cache(
                 &self.block_states,
                 d_beta_flat,
                 &self.cache,
@@ -2854,7 +2842,7 @@ impl ExactNewtonJointHessianWorkspace for BernoulliMarginalSlopeExactNewtonJoint
         d_beta_flats: &[Array1<f64>],
     ) -> Result<Vec<Option<Arc<dyn HyperOperator>>>, String> {
         self.family
-            .exact_newton_joint_hessian_directional_derivative_operators_from_cache_with_options(
+            .exact_newton_joint_hessian_directional_derivative_operators_from_cache(
                 &self.block_states,
                 d_beta_flats,
                 &self.cache,
@@ -2867,7 +2855,7 @@ impl ExactNewtonJointHessianWorkspace for BernoulliMarginalSlopeExactNewtonJoint
         d_beta_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
         self.family
-            .exact_newton_joint_hessian_directional_derivative_from_cache_with_options(
+            .exact_newton_joint_hessian_directional_derivative_from_cache(
                 &self.block_states,
                 d_beta_flat,
                 &self.cache,
@@ -2909,7 +2897,7 @@ impl ExactNewtonJointHessianWorkspace for BernoulliMarginalSlopeExactNewtonJoint
         d_beta_v_flat: &Array1<f64>,
     ) -> Result<Option<Arc<dyn HyperOperator>>, String> {
         self.family
-            .exact_newton_joint_hessiansecond_directional_derivative_operator_from_cache_with_options(
+            .exact_newton_joint_hessiansecond_directional_derivative_operator_from_cache(
                 &self.block_states,
                 d_beta_u_flat,
                 d_beta_v_flat,
@@ -2923,7 +2911,7 @@ impl ExactNewtonJointHessianWorkspace for BernoulliMarginalSlopeExactNewtonJoint
         d_beta_pairs: &[(Array1<f64>, Array1<f64>)],
     ) -> Result<Vec<Option<Arc<dyn HyperOperator>>>, String> {
         self.family
-            .exact_newton_joint_hessiansecond_directional_derivative_operators_from_cache_with_options(
+            .exact_newton_joint_hessiansecond_directional_derivative_operators_from_cache(
                 &self.block_states,
                 d_beta_pairs,
                 &self.cache,
@@ -2937,7 +2925,7 @@ impl ExactNewtonJointHessianWorkspace for BernoulliMarginalSlopeExactNewtonJoint
         d_beta_v_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
         self.family
-            .exact_newton_joint_hessiansecond_directional_derivative_from_cache_with_options(
+            .exact_newton_joint_hessiansecond_directional_derivative_from_cache(
                 &self.block_states,
                 d_beta_u_flat,
                 d_beta_v_flat,
@@ -3252,12 +3240,10 @@ impl BernoulliMarginalSlopeFamily {
             );
         }
         // The rows of each memory chunk fold over the deterministic pairwise tree,
-        // whose base blocks run on Rayon workers. This pass used to fold over CHUNK
-        // indices, and the tree splits only above `BASE_CHUNK` indices, so a fit with
-        // fewer than that many chunks ran every row on one thread: the n=2000 flex
-        // smoke fit is one chunk, and this pass took 146.3 s of its 212.4 s alone on
-        // 24 cpus (#979). The association tree is a pure function of each chunk's
-        // row count, so the traces do not depend on the thread count.
+        // whose base blocks run on Rayon workers: over chunk indices instead, a fit of
+        // few chunks would run every row on one thread (#979). The association tree
+        // is a pure function of each chunk's row count, so the traces do not depend
+        // on the thread count.
         let mut traces = vec![0.0; n_dirs];
         for chunk_idx in 0..n_chunks {
             let start = chunk_idx * rows_per_chunk;
@@ -3565,7 +3551,7 @@ impl crate::marginal_slope_shared::MarginalSlopePsiFamily
     }
 
     fn sigma_first_order_terms(&self) -> Result<Option<ExactNewtonJointPsiTerms>, String> {
-        self.family.sigma_exact_joint_psi_terms_with_options(
+        self.family.sigma_exact_joint_psi_terms(
             &self.block_states,
             &self.specs,
             &self.options,
@@ -3577,7 +3563,7 @@ impl crate::marginal_slope_shared::MarginalSlopePsiFamily
         psi_index: usize,
     ) -> Result<Option<ExactNewtonJointPsiTerms>, String> {
         self.family
-            .exact_newton_joint_psi_terms_from_cache_with_options(
+            .exact_newton_joint_psi_terms_from_cache(
                 &self.block_states,
                 self.hyper_layout.design_derivative_blocks(),
                 psi_index,
@@ -3631,7 +3617,7 @@ impl crate::marginal_slope_shared::MarginalSlopePsiFamily
         &self,
     ) -> Result<Option<ExactNewtonJointPsiSecondOrderTerms>, String> {
         self.family
-            .sigma_exact_joint_psisecond_order_terms_with_options(&self.block_states, &self.options)
+            .sigma_exact_joint_psisecond_order_terms(&self.block_states, &self.options)
     }
 
     fn mixed_sigma_aux_second_order(
@@ -3647,7 +3633,7 @@ impl crate::marginal_slope_shared::MarginalSlopePsiFamily
         psi_j: usize,
     ) -> Result<Option<ExactNewtonJointPsiSecondOrderTerms>, String> {
         self.family
-            .exact_newton_joint_psisecond_order_terms_from_cache_with_options(
+            .exact_newton_joint_psisecond_order_terms_from_cache(
                 &self.block_states,
                 self.hyper_layout.design_derivative_blocks(),
                 psi_i,
@@ -3662,7 +3648,7 @@ impl crate::marginal_slope_shared::MarginalSlopePsiFamily
         alpha_psi: &[f64],
     ) -> Result<Option<gam_problem::ExactNewtonJointPsiSecondOrderContracted>, String> {
         self.family
-            .exact_newton_joint_psisecond_order_terms_contracted_from_cache_with_options(
+            .exact_newton_joint_psisecond_order_terms_contracted_from_cache(
                 &self.block_states,
                 self.hyper_layout.design_derivative_blocks(),
                 alpha_psi,
@@ -3676,7 +3662,7 @@ impl crate::marginal_slope_shared::MarginalSlopePsiFamily
         d_beta_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
         self.family
-            .sigma_exact_joint_psihessian_directional_derivative_with_options(
+            .sigma_exact_joint_psihessian_directional_derivative(
                 &self.block_states,
                 d_beta_flat,
                 &self.options,
@@ -3738,7 +3724,7 @@ impl crate::marginal_slope_shared::MarginalSlopePsiFamily
         d_beta_flat: &Array1<f64>,
     ) -> Result<Option<Arc<dyn HyperOperator>>, String> {
         self.family
-            .exact_newton_joint_psihessian_directional_derivative_operator_from_cache_with_options(
+            .exact_newton_joint_psihessian_directional_derivative_operator_from_cache(
                 &self.block_states,
                 self.hyper_layout.design_derivative_blocks(),
                 psi_index,

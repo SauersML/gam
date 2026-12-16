@@ -3494,9 +3494,8 @@ mod tests {
     use super::*;
     // Deliberately NOT importing `configure_global_policy`: the process-wide
     // policy is a first-writer-wins `OnceLock`, so a test that writes it decides
-    // the backend every other test in this binary selects. `GpuPolicy` itself is
-    // no longer named here either — the availability probe moved behind
-    // `gam_gpu::test_gate::gpu_for_test`, which owns the explicit `Auto`.
+    // the backend every other test in this binary selects. The availability probe
+    // is `gam_gpu::test_gate::gpu_for_test`, which owns the explicit `Auto`.
 
     #[test]
     fn dense_hvp_batches_transpose_column_images_in_bounded_groups_932() {

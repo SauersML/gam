@@ -1425,10 +1425,9 @@ pub(super) struct BernoulliMarginalSlopeExactNewtonJointHessianWorkspace {
         OnceLock<Result<Arc<ExactNewtonJointGradientEvaluation>, String>>,
     /// Outer-only joint-Hessian directional-derivative options. The
     /// `outer_score_subsample` field is the row mask threaded through the
-    /// `_with_options` directional-derivative helpers so the cached joint
+    /// directional-derivative helpers so the cached joint
     /// Hessian Hv-action paths can downscale to the stratified subsample at
-    /// large scale. When `None`, the row iteration is identical to the
-    /// legacy full-data path.
+    /// large scale. `None` reads every row.
     pub(super) options: BlockwiseFitOptions,
 }
 
@@ -1444,7 +1443,7 @@ pub(super) struct BernoulliMarginalSlopeExactNewtonJointPsiWorkspace {
     pub(super) hyper_layout: crate::custom_family::CustomFamilyHyperLayout,
     pub(super) cache: Arc<BernoulliMarginalSlopeExactEvalCache>,
     /// Outer-only ψ-calculus options. The `outer_score_subsample` field is
-    /// the row mask threaded through `sigma_exact_joint_psi_terms_with_options`
+    /// the row mask threaded through `sigma_exact_joint_psi_terms`
     /// and the second-order / Hessian-drift counterparts to make the cached
     /// ψ calculus subsample-aware.
     pub(super) options: BlockwiseFitOptions,
@@ -1564,9 +1563,8 @@ mod early_exit_soundness_tests {
     /// subsample sum is an *unbiased estimator* of the full-data NLL, not a
     /// lower bound on it, so feeding the kernel an HT-weighted subset against a
     /// full-data threshold can falsely reject a trial whose true full-data NLL
-    /// is below the threshold. This is exactly why the BMS line search must
-    /// only ever pass the full-data row set — the auto line-search subsample
-    /// that used to violate this was removed.
+    /// is below the threshold. The BMS line search must therefore only ever pass
+    /// the full-data row set.
     #[test]
     pub(crate) fn ht_subsample_against_full_data_threshold_can_falsely_reject() {
         // True per-row NLL: rows 0..10 contribute 10 each, rows 10..100

@@ -345,13 +345,9 @@ impl BernoulliBlockHessianAccumulator {
     /// Batch the exact h/w pullback terms for one row chunk.
     ///
     /// The large marginal/slope blocks are already accumulated as chunked
-    /// weighted Gram products.  h/w used to be the remaining per-row dense
-    /// path: for every sampled row and every h/w coordinate we performed two
-    /// design-row AXPYs (column plus symmetric row).  At large-scale `n` that
-    /// repeated row materialization dominates even though the h/w blocks are
-    /// tiny.  This routine keeps the same exact Hessian entries, but turns the
-    /// cross terms into `X_chunk^T weights` / `G_chunk^T weights` products and
-    /// sums the tiny h/w self-blocks in registers.
+    /// weighted Gram products. The cross terms with h/w are
+    /// `X_chunk^T weights` / `G_chunk^T weights` products too, and the tiny h/w
+    /// self-blocks are summed in registers.
     pub(super) fn add_weighted_hw_cross_terms(
         &mut self,
         family: &BernoulliMarginalSlopeFamily,

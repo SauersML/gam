@@ -368,8 +368,8 @@ impl BernoulliMarginalSlopeFamily {
         let primary = &cache.primary;
         let n = self.y.len();
 
-        // Host-pin shortcut: when the per-row Hessian is materialised on host
-        // (the legacy path before Phase 3), build the joint-β image by
+        // Host-pin shortcut: when the per-row Hessian is materialised on host,
+        // build the joint-β image by
         // batching the per-row primary directions and dispatching the
         // per-row matvec helper from `crate::gpu_kernels::row_hessian_ops`. On Linux this
         // can be GPU-accelerated by `launch_row_hessian_matvec`; on every
@@ -1153,29 +1153,10 @@ impl BernoulliMarginalSlopeFamily {
         Ok(diagonal)
     }
 
-    pub(super) fn exact_newton_joint_psi_terms_from_cache(
-        &self,
-        block_states: &[ParameterBlockState],
-        derivative_blocks: &[Vec<crate::custom_family::CustomFamilyBlockPsiDerivative>],
-        psi_index: usize,
-        cache: &BernoulliMarginalSlopeExactEvalCache,
-    ) -> Result<Option<ExactNewtonJointPsiTerms>, String> {
-        self.exact_newton_joint_psi_terms_from_cache_with_options(
-            block_states,
-            derivative_blocks,
-            psi_index,
-            cache,
-            &BlockwiseFitOptions::default(),
-        )
-    }
-
-    /// Outer-aware variant of `exact_newton_joint_psi_terms_from_cache`. When
-    /// `options.outer_score_subsample` is `None`, iterates all rows and is
-    /// bit-for-bit equivalent to the legacy implementation. When `Some`, only
-    /// the sampled rows contribute and every row-summed component (objective
-    /// scalar, score vector, Hessian operator blocks) is accumulated with the
-    /// row's Horvitz-Thompson inverse-inclusion weight.
-    pub(crate) fn exact_newton_joint_psi_terms_from_cache_with_options(
+    /// The objective, score and Hessian operator of one ψ derivative, over every
+    /// row, or over the rows of `options.outer_score_subsample` with their
+    /// Horvitz-Thompson weights.
+    pub(crate) fn exact_newton_joint_psi_terms_from_cache(
         &self,
         block_states: &[ParameterBlockState],
         derivative_blocks: &[Vec<crate::custom_family::CustomFamilyBlockPsiDerivative>],
@@ -1471,28 +1452,9 @@ impl BernoulliMarginalSlopeFamily {
         Ok(out)
     }
 
-    pub(super) fn exact_newton_joint_psisecond_order_terms_from_cache(
-        &self,
-        block_states: &[ParameterBlockState],
-        derivative_blocks: &[Vec<crate::custom_family::CustomFamilyBlockPsiDerivative>],
-        psi_i: usize,
-        psi_j: usize,
-        cache: &BernoulliMarginalSlopeExactEvalCache,
-    ) -> Result<Option<ExactNewtonJointPsiSecondOrderTerms>, String> {
-        self.exact_newton_joint_psisecond_order_terms_from_cache_with_options(
-            block_states,
-            derivative_blocks,
-            psi_i,
-            psi_j,
-            cache,
-            &BlockwiseFitOptions::default(),
-        )
-    }
-
-    /// Outer-aware variant of `exact_newton_joint_psisecond_order_terms_from_cache`.
-    /// See `exact_newton_joint_psi_terms_from_cache_with_options` for the
-    /// row-iter / weighting contract.
-    pub(crate) fn exact_newton_joint_psisecond_order_terms_from_cache_with_options(
+    /// The same three quantities for a pair of ψ, over every row, or over the rows of
+    /// `options.outer_score_subsample` with their Horvitz-Thompson weights.
+    pub(crate) fn exact_newton_joint_psisecond_order_terms_from_cache(
         &self,
         block_states: &[ParameterBlockState],
         derivative_blocks: &[Vec<crate::custom_family::CustomFamilyBlockPsiDerivative>],
@@ -1602,8 +1564,7 @@ impl BernoulliMarginalSlopeFamily {
                         {
                             // Materialize each psi-design row once and reuse for
                             // both the primary-space direction and the
-                            // BlockPsiRow embedding (previously two separate
-                            // psi_map.row_vector(row) calls per map per row).
+                            // BlockPsiRow embedding.
                             let psi_local_i = psi_map_i
                                 .row_vector(row)
                                 .map_err(|e| format!("bernoulli psi map_i row {row}: {e}"))?;
@@ -1673,8 +1634,7 @@ impl BernoulliMarginalSlopeFamily {
                             )?;
                             // Per-row HT weighting: scale every row contribution
                             // (gradient, Hessian, third, fourth) by w before
-                            // accumulation. The post-sum scalar that the legacy
-                            // code path applied is biased under variable weights.
+                            // accumulation.
                             if w != 1.0 {
                                 f_pi.mapv_inplace(|v| v * w);
                                 f_pipi.mapv_inplace(|v| v * w);
@@ -1838,7 +1798,7 @@ impl BernoulliMarginalSlopeFamily {
     /// ```
     ///
     /// This is the single-pass generalization of
-    /// [`Self::exact_newton_joint_psisecond_order_terms_from_cache_with_options`]:
+    /// [`Self::exact_newton_joint_psisecond_order_terms_from_cache`]:
     /// instead of `K²` per-pair calls (each tracing a distinct
     /// `D²_β H_L[ψ_i, ψ_j]` operator at O(n·r), see `compute_base_h2_traces`),
     /// it streams the data rows ONCE and, per row, contracts the j-leg quantities
@@ -1856,7 +1816,7 @@ impl BernoulliMarginalSlopeFamily {
     /// Returns `Ok(None)` when any participating axis cannot resolve a primary
     /// block (marginal/slope) location, so the caller keeps the exact
     /// per-pair fallback.
-    pub(crate) fn exact_newton_joint_psisecond_order_terms_contracted_from_cache_with_options(
+    pub(crate) fn exact_newton_joint_psisecond_order_terms_contracted_from_cache(
         &self,
         block_states: &[ParameterBlockState],
         derivative_blocks: &[Vec<crate::custom_family::CustomFamilyBlockPsiDerivative>],
@@ -2267,31 +2227,9 @@ impl BernoulliMarginalSlopeFamily {
         ))
     }
 
-    pub(super) fn exact_newton_joint_psihessian_directional_derivative_from_cache(
-        &self,
-        block_states: &[ParameterBlockState],
-        derivative_blocks: &[Vec<crate::custom_family::CustomFamilyBlockPsiDerivative>],
-        psi_index: usize,
-        d_beta_flat: &Array1<f64>,
-        cache: &BernoulliMarginalSlopeExactEvalCache,
-    ) -> Result<Option<Array2<f64>>, String> {
-        self.exact_newton_joint_psihessian_directional_derivative_from_cache_with_options(
-            block_states,
-            derivative_blocks,
-            psi_index,
-            d_beta_flat,
-            cache,
-            &BlockwiseFitOptions::default(),
-        )
-    }
-
-    /// Outer-aware variant of `exact_newton_joint_psihessian_directional_derivative_from_cache`.
-    /// When `options.outer_score_subsample` is `Some`, only the sampled rows
-    /// are visited and the accumulated dense Hessian-action matrix uses
-    /// per-row Horvitz-Thompson inverse-inclusion weights. See
-    /// `exact_newton_joint_psi_terms_from_cache_with_options` for the
-    /// row-iter / weighting contract.
-    pub(crate) fn exact_newton_joint_psihessian_directional_derivative_from_cache_with_options(
+    /// The ψ derivative of the Hessian along `d_beta_flat`, over every row, or over the rows of
+    /// `options.outer_score_subsample` with their Horvitz-Thompson weights.
+    pub(crate) fn exact_newton_joint_psihessian_directional_derivative_from_cache(
         &self,
         block_states: &[ParameterBlockState],
         derivative_blocks: &[Vec<crate::custom_family::CustomFamilyBlockPsiDerivative>],
@@ -2422,16 +2360,6 @@ impl BernoulliMarginalSlopeFamily {
         Ok(Some(block_acc.to_dense(slices)))
     }
 
-    /// Outer-aware operator builder for the Hessian directional derivative
-    /// from a cached eval. The default-options variant is unused (the
-    /// workspace always threads its own `BlockwiseFitOptions`), so the legacy
-    /// non-`_with_options` shim is omitted.
-    /// When `options.outer_score_subsample` is `Some`, only the masked rows
-    /// are visited and the accumulated block Hessian operator uses per-row
-    /// Horvitz-Thompson inverse-inclusion weights before being wrapped in the
-    /// `HyperOperator`. See
-    /// `exact_newton_joint_psi_terms_from_cache_with_options` for the
-    /// row-iter / weighting contract.
     /// All coefficient derivatives of the spatial information drift. For a
     /// rigid row, eta = X beta has two primary coordinates. Differentiating
     /// D_psi D_beta^3 ell gives a fourth-order primary tensor contraction and
@@ -2818,7 +2746,7 @@ impl BernoulliMarginalSlopeFamily {
             .collect()
     }
 
-    pub(crate) fn exact_newton_joint_psihessian_directional_derivative_operator_from_cache_with_options(
+    pub(crate) fn exact_newton_joint_psihessian_directional_derivative_operator_from_cache(
         &self,
         block_states: &[ParameterBlockState],
         derivative_blocks: &[Vec<crate::custom_family::CustomFamilyBlockPsiDerivative>],
@@ -2951,26 +2879,9 @@ impl BernoulliMarginalSlopeFamily {
         ))
     }
 
-    pub(super) fn exact_newton_joint_hessian_directional_derivative_from_cache(
-        &self,
-        block_states: &[ParameterBlockState],
-        d_beta_flat: &Array1<f64>,
-        cache: &BernoulliMarginalSlopeExactEvalCache,
-    ) -> Result<Option<Array2<f64>>, String> {
-        self.exact_newton_joint_hessian_directional_derivative_from_cache_with_options(
-            block_states,
-            d_beta_flat,
-            cache,
-            &BlockwiseFitOptions::default(),
-        )
-    }
-
-    /// Outer-aware variant of `exact_newton_joint_hessian_directional_derivative_from_cache`.
-    /// When `options.outer_score_subsample` is `Some`, only the masked rows
-    /// are visited and the accumulated dense Hessian directional-derivative
-    /// matrix uses per-row Horvitz-Thompson inverse-inclusion weights before
-    /// densification.
-    pub(crate) fn exact_newton_joint_hessian_directional_derivative_from_cache_with_options(
+    /// The dense Hessian derivative along `d_beta_flat`, over every row, or over the rows of
+    /// `options.outer_score_subsample` with their Horvitz-Thompson weights.
+    pub(crate) fn exact_newton_joint_hessian_directional_derivative_from_cache(
         &self,
         block_states: &[ParameterBlockState],
         d_beta_flat: &Array1<f64>,
@@ -3052,13 +2963,9 @@ impl BernoulliMarginalSlopeFamily {
         Ok(Some(block_acc.to_dense(slices)))
     }
 
-    /// Outer-aware operator builder for the joint-Hessian directional
-    /// derivative. The default-options shim is omitted because the
-    /// `BernoulliMarginalSlopeExactNewtonJointHessianWorkspace` always threads
-    /// its own `BlockwiseFitOptions`. When `options.outer_score_subsample` is `Some`, only the
-    /// sampled rows are visited and the accumulator uses per-row
-    /// Horvitz-Thompson inverse-inclusion weights before being wrapped in the operator.
-    pub(crate) fn exact_newton_joint_hessian_directional_derivative_operator_from_cache_with_options(
+    /// The Hessian derivative along a direction, as an operator, over every row, or over the rows of
+    /// `options.outer_score_subsample` with their Horvitz-Thompson weights.
+    pub(crate) fn exact_newton_joint_hessian_directional_derivative_operator_from_cache(
         &self,
         block_states: &[ParameterBlockState],
         d_beta_flat: &Array1<f64>,
@@ -3143,7 +3050,7 @@ impl BernoulliMarginalSlopeFamily {
         ))
     }
 
-    pub(crate) fn exact_newton_joint_hessian_directional_derivative_operators_from_cache_with_options(
+    pub(crate) fn exact_newton_joint_hessian_directional_derivative_operators_from_cache(
         &self,
         block_states: &[ParameterBlockState],
         d_beta_flats: &[Array1<f64>],
@@ -3219,7 +3126,7 @@ impl BernoulliMarginalSlopeFamily {
         //      lazy build once, leaving the par_iter body to read
         //      already-materialized `Array2` rows in O(p).
         // Mirrors the same discipline applied in
-        // `exact_newton_joint_hessiansecond_directional_derivative_from_cache_with_options`.
+        // `exact_newton_joint_hessiansecond_directional_derivative_from_cache`.
         if !flex_active && n > 0 {
             let warmed = self.rigid_third_full_cached(block_states, cache, 0)?;
             ensure_finite_third_full_cache_row(
@@ -3394,28 +3301,9 @@ impl BernoulliMarginalSlopeFamily {
         Ok(operators)
     }
 
-    pub(super) fn exact_newton_joint_hessiansecond_directional_derivative_from_cache(
-        &self,
-        block_states: &[ParameterBlockState],
-        d_beta_u_flat: &Array1<f64>,
-        d_beta_v_flat: &Array1<f64>,
-        cache: &BernoulliMarginalSlopeExactEvalCache,
-    ) -> Result<Option<Array2<f64>>, String> {
-        self.exact_newton_joint_hessiansecond_directional_derivative_from_cache_with_options(
-            block_states,
-            d_beta_u_flat,
-            d_beta_v_flat,
-            cache,
-            &BlockwiseFitOptions::default(),
-        )
-    }
-
-    /// Outer-aware variant of
-    /// `exact_newton_joint_hessiansecond_directional_derivative_from_cache`.
-    /// When `options.outer_score_subsample` is `Some`, only the masked rows
-    /// are visited and the accumulated dense second-directional Hessian
-    /// matrix uses per-row Horvitz-Thompson inverse-inclusion weights.
-    pub(crate) fn exact_newton_joint_hessiansecond_directional_derivative_from_cache_with_options(
+    /// The dense second Hessian derivative along two directions, over every row, or over the rows of
+    /// `options.outer_score_subsample` with their Horvitz-Thompson weights.
+    pub(crate) fn exact_newton_joint_hessiansecond_directional_derivative_from_cache(
         &self,
         block_states: &[ParameterBlockState],
         d_beta_u_flat: &Array1<f64>,
@@ -3526,13 +3414,9 @@ impl BernoulliMarginalSlopeFamily {
         Ok(Some(block_acc.to_dense(slices)))
     }
 
-    /// Outer-aware operator builder for the joint-Hessian second directional
-    /// derivative. The default-options shim is omitted because the
-    /// `BernoulliMarginalSlopeExactNewtonJointHessianWorkspace` always threads
-    /// its own `BlockwiseFitOptions`. When `options.outer_score_subsample` is `Some`, only the
-    /// sampled rows are visited and the accumulator uses per-row
-    /// Horvitz-Thompson inverse-inclusion weights before being wrapped in the operator.
-    pub(crate) fn exact_newton_joint_hessiansecond_directional_derivative_operator_from_cache_with_options(
+    /// The second Hessian derivative along two directions, as an operator, over every row, or over the rows of
+    /// `options.outer_score_subsample` with their Horvitz-Thompson weights.
+    pub(crate) fn exact_newton_joint_hessiansecond_directional_derivative_operator_from_cache(
         &self,
         block_states: &[ParameterBlockState],
         d_beta_u_flat: &Array1<f64>,
@@ -3641,7 +3525,7 @@ impl BernoulliMarginalSlopeFamily {
         ))
     }
 
-    pub(crate) fn exact_newton_joint_hessiansecond_directional_derivative_operators_from_cache_with_options(
+    pub(crate) fn exact_newton_joint_hessiansecond_directional_derivative_operators_from_cache(
         &self,
         block_states: &[ParameterBlockState],
         d_beta_pairs: &[(Array1<f64>, Array1<f64>)],

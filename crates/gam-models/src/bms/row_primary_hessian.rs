@@ -3247,11 +3247,8 @@ impl BernoulliMarginalSlopeFamily {
     /// every ψ-axis. `None` on the rigid path (rigid rows use
     /// `rigid_third_full`).
     ///
-    /// Each row's tensors are produced by the *slow* third-order cell-walk
-    /// worker (`row_primary_third_contracted_with_moments`) evaluated
-    /// at the two primary-axis basis vectors `e_q`, `e_g` — so the cached
-    /// values are the very contractions the per-axis path used to recompute,
-    /// just computed once and reused.
+    /// Each row's tensors are `row_primary_third_contracted_with_moments` at the
+    /// two primary-axis basis vectors `e_q`, `e_g`.
     ///
     /// Two-level lazy: the outer `RayonSafeOnce` allocates a per-row slot table
     /// on first touch; each inner per-row `RayonSafeOnce` then builds that row

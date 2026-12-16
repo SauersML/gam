@@ -1916,7 +1916,7 @@ fn bernoulli_sigma_psi_terms_subsample_full_equals_unsampled() {
     let specs = vec![dummy_blockspec(1, n), dummy_blockspec(1, n)];
 
     let baseline = family
-        .sigma_exact_joint_psi_terms(&states, &specs)
+        .sigma_exact_joint_psi_terms(&states, &specs, &BlockwiseFitOptions::default())
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "baseline psi terms", e))
         .expect("baseline some");
 
@@ -1925,7 +1925,7 @@ fn bernoulli_sigma_psi_terms_subsample_full_equals_unsampled() {
         OuterScoreSubsample::from_uniform_inclusion_mask((0..n).collect(), n, 0xDEADBEEF),
     ));
     let with_full = family
-        .sigma_exact_joint_psi_terms_with_options(&states, &specs, &opts_full)
+        .sigma_exact_joint_psi_terms(&states, &specs, &opts_full)
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "psi terms with full mask", e))
         .expect("some");
 
@@ -1965,7 +1965,7 @@ fn bernoulli_sigma_psi_terms_subsample_half_scales_correctly() {
         OuterScoreSubsample::from_uniform_inclusion_mask(even_mask.clone(), n, 0xCAFE),
     ));
     let scaled = family
-        .sigma_exact_joint_psi_terms_with_options(&states, &specs, &opts_half)
+        .sigma_exact_joint_psi_terms(&states, &specs, &opts_half)
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "scaled", e))
         .expect("some");
 
@@ -1974,7 +1974,7 @@ fn bernoulli_sigma_psi_terms_subsample_half_scales_correctly() {
         even_mask, m, 0, 1.0,
     )));
     let raw = family
-        .sigma_exact_joint_psi_terms_with_options(&states, &specs, &opts_raw)
+        .sigma_exact_joint_psi_terms(&states, &specs, &opts_raw)
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "raw", e))
         .expect("some");
 
@@ -2008,7 +2008,7 @@ fn bernoulli_sigma_psi_second_order_subsample_full_equals_unsampled() {
     let states = rigid_block_states(&family, 0.3, 0.4);
 
     let baseline = family
-        .sigma_exact_joint_psisecond_order_terms(&states)
+        .sigma_exact_joint_psisecond_order_terms(&states, &BlockwiseFitOptions::default())
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "baseline", e))
         .expect("some");
 
@@ -2017,7 +2017,7 @@ fn bernoulli_sigma_psi_second_order_subsample_full_equals_unsampled() {
         OuterScoreSubsample::from_uniform_inclusion_mask((0..n).collect(), n, 0xDEADBEEF),
     ));
     let with_full = family
-        .sigma_exact_joint_psisecond_order_terms_with_options(&states, &opts_full)
+        .sigma_exact_joint_psisecond_order_terms(&states, &opts_full)
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "with full mask", e))
         .expect("some");
 
@@ -2044,7 +2044,7 @@ fn bernoulli_sigma_psi_second_order_subsample_half_scales_correctly() {
         OuterScoreSubsample::from_uniform_inclusion_mask(even_mask.clone(), n, 0xCAFE),
     ));
     let scaled = family
-        .sigma_exact_joint_psisecond_order_terms_with_options(&states, &opts_half)
+        .sigma_exact_joint_psisecond_order_terms(&states, &opts_half)
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "scaled", e))
         .expect("some");
 
@@ -2053,7 +2053,7 @@ fn bernoulli_sigma_psi_second_order_subsample_half_scales_correctly() {
         even_mask, m, 0, 1.0,
     )));
     let raw = family
-        .sigma_exact_joint_psisecond_order_terms_with_options(&states, &opts_raw)
+        .sigma_exact_joint_psisecond_order_terms(&states, &opts_raw)
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "raw", e))
         .expect("some");
 
@@ -2075,7 +2075,7 @@ fn bernoulli_sigma_psihessian_directional_derivative_subsample_full_equals_unsam
     let dir = array![0.1, -0.2];
 
     let baseline = family
-        .sigma_exact_joint_psihessian_directional_derivative(&states, &dir)
+        .sigma_exact_joint_psihessian_directional_derivative(&states, &dir, &BlockwiseFitOptions::default())
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "baseline", e))
         .expect("some");
 
@@ -2084,7 +2084,7 @@ fn bernoulli_sigma_psihessian_directional_derivative_subsample_full_equals_unsam
         OuterScoreSubsample::from_uniform_inclusion_mask((0..n).collect(), n, 0xDEADBEEF),
     ));
     let with_full = family
-        .sigma_exact_joint_psihessian_directional_derivative_with_options(&states, &dir, &opts_full)
+        .sigma_exact_joint_psihessian_directional_derivative(&states, &dir, &opts_full)
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "with full", e))
         .expect("some");
 
@@ -2108,7 +2108,7 @@ fn bernoulli_sigma_psihessian_directional_derivative_subsample_half_scales_corre
         OuterScoreSubsample::from_uniform_inclusion_mask(even_mask.clone(), n, 0xCAFE),
     ));
     let scaled = family
-        .sigma_exact_joint_psihessian_directional_derivative_with_options(&states, &dir, &opts_half)
+        .sigma_exact_joint_psihessian_directional_derivative(&states, &dir, &opts_half)
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "scaled", e))
         .expect("some");
 
@@ -2117,7 +2117,7 @@ fn bernoulli_sigma_psihessian_directional_derivative_subsample_half_scales_corre
         even_mask, m, 0, 1.0,
     )));
     let raw = family
-        .sigma_exact_joint_psihessian_directional_derivative_with_options(&states, &dir, &opts_raw)
+        .sigma_exact_joint_psihessian_directional_derivative(&states, &dir, &opts_raw)
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "raw", e))
         .expect("some");
 
@@ -2165,7 +2165,7 @@ fn bernoulli_psi_workspace_with_options_threads_subsample_to_first_order() {
 
     // Reference: call the family-level subsample-aware sigma path directly.
     let direct = family
-        .sigma_exact_joint_psi_terms_with_options(&states, &specs, &opts_half)
+        .sigma_exact_joint_psi_terms(&states, &specs, &opts_half)
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "direct sigma terms with options", e))
         .expect("direct some");
 
@@ -7510,7 +7510,7 @@ fn sigma_exact_joint_psi_terms_returns_analytic_terms() {
     let specs = vec![dummy_blockspec(1, z.len()), dummy_blockspec(1, z.len())];
 
     let terms = family
-        .sigma_exact_joint_psi_terms(&block_states, &specs)
+        .sigma_exact_joint_psi_terms(&block_states, &specs, &BlockwiseFitOptions::default())
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "analytic sigma psi terms", e))
         .expect("sigma terms present");
     assert!(terms.objective_psi.is_finite());
@@ -7527,14 +7527,14 @@ fn sigma_exact_joint_psi_terms_returns_analytic_terms() {
     );
 
     let second = family
-        .sigma_exact_joint_psisecond_order_terms(&block_states)
+        .sigma_exact_joint_psisecond_order_terms(&block_states, &BlockwiseFitOptions::default())
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "analytic second sigma terms", e))
         .expect("second sigma terms present");
     assert!(second.objective_psi_psi.is_finite());
     assert_eq!(second.score_psi_psi.len(), 2);
 
     let drift = family
-        .sigma_exact_joint_psihessian_directional_derivative(&block_states, &array![0.1, -0.2])
+        .sigma_exact_joint_psihessian_directional_derivative(&block_states, &array![0.1, -0.2], &BlockwiseFitOptions::default())
         .unwrap_or_else(|e| {
             panic!(
                 "{} failed: {:?}",
@@ -7675,7 +7675,7 @@ fn bernoulli_psi_terms_from_cache_subsample_full_equals_unsampled() {
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "exact eval cache", e));
 
     let baseline = family
-        .exact_newton_joint_psi_terms_from_cache(&states, &derivative_blocks, 0, &cache)
+        .exact_newton_joint_psi_terms_from_cache(&states, &derivative_blocks, 0, &cache, &BlockwiseFitOptions::default())
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "baseline psi terms", e))
         .expect("some");
 
@@ -7684,7 +7684,7 @@ fn bernoulli_psi_terms_from_cache_subsample_full_equals_unsampled() {
         OuterScoreSubsample::from_uniform_inclusion_mask((0..n).collect(), n, 0xDEADBEEF),
     ));
     let with_full = family
-        .exact_newton_joint_psi_terms_from_cache_with_options(
+        .exact_newton_joint_psi_terms_from_cache(
             &states,
             &derivative_blocks,
             0,
@@ -7721,7 +7721,7 @@ fn bernoulli_psi_terms_from_cache_subsample_half_scales_correctly() {
         OuterScoreSubsample::from_uniform_inclusion_mask(even_mask.clone(), n, 0xCAFE),
     ));
     let scaled = family
-        .exact_newton_joint_psi_terms_from_cache_with_options(
+        .exact_newton_joint_psi_terms_from_cache(
             &states,
             &derivative_blocks,
             0,
@@ -7736,7 +7736,7 @@ fn bernoulli_psi_terms_from_cache_subsample_half_scales_correctly() {
         even_mask, m, 0, 1.0,
     )));
     let raw = family
-        .exact_newton_joint_psi_terms_from_cache_with_options(
+        .exact_newton_joint_psi_terms_from_cache(
             &states,
             &derivative_blocks,
             0,
@@ -7773,6 +7773,7 @@ fn bernoulli_psi_second_order_terms_from_cache_subsample_full_equals_unsampled()
             0,
             1,
             &cache,
+            &BlockwiseFitOptions::default(),
         )
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "baseline psi second-order", e))
         .expect("some");
@@ -7782,7 +7783,7 @@ fn bernoulli_psi_second_order_terms_from_cache_subsample_full_equals_unsampled()
         OuterScoreSubsample::from_uniform_inclusion_mask((0..n).collect(), n, 0xDEADBEEF),
     ));
     let with_full = family
-        .exact_newton_joint_psisecond_order_terms_from_cache_with_options(
+        .exact_newton_joint_psisecond_order_terms_from_cache(
             &states,
             &derivative_blocks,
             0,
@@ -7820,7 +7821,7 @@ fn bernoulli_psi_second_order_terms_from_cache_subsample_half_scales_correctly()
         OuterScoreSubsample::from_uniform_inclusion_mask(even_mask.clone(), n, 0xCAFE),
     ));
     let scaled = family
-        .exact_newton_joint_psisecond_order_terms_from_cache_with_options(
+        .exact_newton_joint_psisecond_order_terms_from_cache(
             &states,
             &derivative_blocks,
             0,
@@ -7836,7 +7837,7 @@ fn bernoulli_psi_second_order_terms_from_cache_subsample_half_scales_correctly()
         even_mask, m, 0, 1.0,
     )));
     let raw = family
-        .exact_newton_joint_psisecond_order_terms_from_cache_with_options(
+        .exact_newton_joint_psisecond_order_terms_from_cache(
             &states,
             &derivative_blocks,
             0,
@@ -7878,6 +7879,7 @@ fn bernoulli_psihessian_directional_derivative_from_cache_subsample_full_equals_
             0,
             &d_beta_flat,
             &cache,
+            &BlockwiseFitOptions::default(),
         )
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "baseline", e))
         .expect("some");
@@ -7887,7 +7889,7 @@ fn bernoulli_psihessian_directional_derivative_from_cache_subsample_full_equals_
         OuterScoreSubsample::from_uniform_inclusion_mask((0..n).collect(), n, 0xDEADBEEF),
     ));
     let with_full = family
-        .exact_newton_joint_psihessian_directional_derivative_from_cache_with_options(
+        .exact_newton_joint_psihessian_directional_derivative_from_cache(
             &states,
             &derivative_blocks,
             0,
@@ -7925,7 +7927,7 @@ fn bernoulli_psihessian_directional_derivative_from_cache_subsample_half_scales_
         OuterScoreSubsample::from_uniform_inclusion_mask(even_mask.clone(), n, 0xCAFE),
     ));
     let scaled = family
-        .exact_newton_joint_psihessian_directional_derivative_from_cache_with_options(
+        .exact_newton_joint_psihessian_directional_derivative_from_cache(
             &states,
             &derivative_blocks,
             0,
@@ -7941,7 +7943,7 @@ fn bernoulli_psihessian_directional_derivative_from_cache_subsample_half_scales_
         even_mask, m, 0, 1.0,
     )));
     let raw = family
-        .exact_newton_joint_psihessian_directional_derivative_from_cache_with_options(
+        .exact_newton_joint_psihessian_directional_derivative_from_cache(
             &states,
             &derivative_blocks,
             0,
@@ -7974,7 +7976,7 @@ fn bernoulli_psihessian_operator_from_cache_subsample_full_equals_unsampled() {
     d_beta_flat[slices.slope.start] = -0.04;
 
     let baseline = family
-        .exact_newton_joint_psihessian_directional_derivative_operator_from_cache_with_options(
+        .exact_newton_joint_psihessian_directional_derivative_operator_from_cache(
             &states,
             &derivative_blocks,
             0,
@@ -7991,7 +7993,7 @@ fn bernoulli_psihessian_operator_from_cache_subsample_full_equals_unsampled() {
         OuterScoreSubsample::from_uniform_inclusion_mask((0..n).collect(), n, 0xDEADBEEF),
     ));
     let with_full = family
-        .exact_newton_joint_psihessian_directional_derivative_operator_from_cache_with_options(
+        .exact_newton_joint_psihessian_directional_derivative_operator_from_cache(
             &states,
             &derivative_blocks,
             0,
@@ -8030,7 +8032,7 @@ fn bernoulli_psihessian_operator_from_cache_subsample_half_scales_correctly() {
         OuterScoreSubsample::from_uniform_inclusion_mask(even_mask.clone(), n, 0xCAFE),
     ));
     let scaled = family
-        .exact_newton_joint_psihessian_directional_derivative_operator_from_cache_with_options(
+        .exact_newton_joint_psihessian_directional_derivative_operator_from_cache(
             &states,
             &derivative_blocks,
             0,
@@ -8047,7 +8049,7 @@ fn bernoulli_psihessian_operator_from_cache_subsample_half_scales_correctly() {
         even_mask, m, 0, 1.0,
     )));
     let raw = family
-        .exact_newton_joint_psihessian_directional_derivative_operator_from_cache_with_options(
+        .exact_newton_joint_psihessian_directional_derivative_operator_from_cache(
             &states,
             &derivative_blocks,
             0,

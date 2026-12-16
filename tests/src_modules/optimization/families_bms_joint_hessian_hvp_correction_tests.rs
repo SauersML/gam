@@ -70,7 +70,7 @@ fn rigid_psi_all_beta_axes_matches_directional_and_finite_difference_979() {
                 for axis in 0..5 {
                     let mut direction = Array1::zeros(5);
                     direction[axis] = 1.0;
-                    let old = family.exact_newton_joint_psihessian_directional_derivative_operator_from_cache_with_options(
+                    let old = family.exact_newton_joint_psihessian_directional_derivative_operator_from_cache(
                         &states, &blocks, psi, &direction, &cache, &options,
                     ).unwrap().unwrap().to_dense();
                     let rel = rel_diff_array2(&batch[axis], &old);
@@ -87,7 +87,7 @@ fn rigid_psi_all_beta_axes_matches_directional_and_finite_difference_979() {
                         perturbed[block].eta = designs[block].dot(&perturbed[block].beta);
                         let perturbed_cache = family.build_exact_eval_cache(&perturbed).unwrap();
                         let terms = family
-                            .exact_newton_joint_psi_terms_from_cache_with_options(
+                            .exact_newton_joint_psi_terms_from_cache(
                                 &perturbed,
                                 &blocks,
                                 psi,
@@ -159,7 +159,7 @@ fn rigid_psi_all_beta_axes_wide_timing_979() {
         let mut direction = Array1::zeros(2 * width);
         direction[axis] = 1.0;
         let old = family
-            .exact_newton_joint_psihessian_directional_derivative_operator_from_cache_with_options(
+            .exact_newton_joint_psihessian_directional_derivative_operator_from_cache(
                 &states, &blocks, 0, &direction, &cache, &options,
             )
             .unwrap()
@@ -471,7 +471,7 @@ fn bernoulli_jointhessian_directional_derivative_from_cache_subsample_full_equal
     d_beta_flat[slices.slope.start] = -0.04;
 
     let baseline = family
-        .exact_newton_joint_hessian_directional_derivative_from_cache(&states, &d_beta_flat, &cache)
+        .exact_newton_joint_hessian_directional_derivative_from_cache(&states, &d_beta_flat, &cache, &BlockwiseFitOptions::default())
         .expect("baseline")
         .expect("some");
 
@@ -480,7 +480,7 @@ fn bernoulli_jointhessian_directional_derivative_from_cache_subsample_full_equal
         OuterScoreSubsample::from_uniform_inclusion_mask((0..n).collect(), n, 0xDEADBEEF),
     ));
     let with_full = family
-        .exact_newton_joint_hessian_directional_derivative_from_cache_with_options(
+        .exact_newton_joint_hessian_directional_derivative_from_cache(
             &states,
             &d_beta_flat,
             &cache,
@@ -520,7 +520,7 @@ fn bernoulli_jointhessian_batched_directional_operators_match_single_direction_p
         0xB47C,
     )));
     let batched = family
-        .exact_newton_joint_hessian_directional_derivative_operators_from_cache_with_options(
+        .exact_newton_joint_hessian_directional_derivative_operators_from_cache(
             &states,
             &directions,
             &cache,
@@ -531,7 +531,7 @@ fn bernoulli_jointhessian_batched_directional_operators_match_single_direction_p
 
     for (idx, direction) in directions.iter().enumerate() {
         let single = family
-            .exact_newton_joint_hessian_directional_derivative_operator_from_cache_with_options(
+            .exact_newton_joint_hessian_directional_derivative_operator_from_cache(
                 &states, direction, &cache, &opts,
             )
             .expect("single operator")
@@ -1366,7 +1366,7 @@ fn bernoulli_jointhessian_directional_operator_matches_dense_small_case() {
     d_beta_flat[slices.slope.start] = -0.04;
 
     let dense = family
-        .exact_newton_joint_hessian_directional_derivative_from_cache_with_options(
+        .exact_newton_joint_hessian_directional_derivative_from_cache(
             &states,
             &d_beta_flat,
             &cache,
@@ -1375,7 +1375,7 @@ fn bernoulli_jointhessian_directional_operator_matches_dense_small_case() {
         .expect("dense dH")
         .expect("dH present");
     let operator = family
-        .exact_newton_joint_hessian_directional_derivative_operator_from_cache_with_options(
+        .exact_newton_joint_hessian_directional_derivative_operator_from_cache(
             &states,
             &d_beta_flat,
             &cache,
@@ -1405,7 +1405,7 @@ fn bernoulli_jointhessian_second_directional_operator_matches_dense_small_case()
     d_beta_v[slices.slope.start] = 0.02;
 
     let dense = family
-        .exact_newton_joint_hessiansecond_directional_derivative_from_cache_with_options(
+        .exact_newton_joint_hessiansecond_directional_derivative_from_cache(
             &states,
             &d_beta_u,
             &d_beta_v,
@@ -1415,7 +1415,7 @@ fn bernoulli_jointhessian_second_directional_operator_matches_dense_small_case()
         .expect("dense d2H")
         .expect("d2H present");
     let operator = family
-        .exact_newton_joint_hessiansecond_directional_derivative_operator_from_cache_with_options(
+        .exact_newton_joint_hessiansecond_directional_derivative_operator_from_cache(
             &states,
             &d_beta_u,
             &d_beta_v,
@@ -1465,7 +1465,7 @@ fn bernoulli_jointhessian_directional_derivative_from_cache_subsample_half_scale
         OuterScoreSubsample::from_uniform_inclusion_mask(even_mask.clone(), n, 0xCAFE),
     ));
     let scaled = family
-        .exact_newton_joint_hessian_directional_derivative_from_cache_with_options(
+        .exact_newton_joint_hessian_directional_derivative_from_cache(
             &states,
             &d_beta_flat,
             &cache,
@@ -1479,7 +1479,7 @@ fn bernoulli_jointhessian_directional_derivative_from_cache_subsample_half_scale
         even_mask, m, 0, 1.0,
     )));
     let raw = family
-        .exact_newton_joint_hessian_directional_derivative_from_cache_with_options(
+        .exact_newton_joint_hessian_directional_derivative_from_cache(
             &states,
             &d_beta_flat,
             &cache,

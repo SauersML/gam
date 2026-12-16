@@ -49,7 +49,7 @@ Sources: [issue and original deployment plan](https://github.com/SauersML/gam/is
 | Stable primitive algebra through fourth order | Independent primitive witnesses, including tails, activity, and overflow cases; executed relevant tests | Source audit 09-12, normal log-CDF stack (`gam-math/src/probability.rs` tests), the leaf every BMS and SLS tower composes on: mpmath 100-digit references for the fifth and sixth derivatives at x = −100, −20, −8, −4, −2, 0, 2, 8, 20 (2e-10 relative); 400/450-digit references at x = 38.6 (4 subnormal ulps); central differences for orders 1–3 at x = −8, −4, 8, 20 (2e-5) and fifth/sixth vs the order below at ten points from −100 to 20 (3e-5); exact infinite and NaN limits, a non-cancelling −1e100 left tail, a subnormal-preserving 38.6 right tail, and bit-identical `_through_fifth`/`_through_sixth` across every branch edge. Orders 1–4 have difference and exact-tail witnesses, no high-precision table. `signed_probit_stack_preserves_extreme_tail_derivatives_and_weight_sign` pins the signed stack's infinite-margin, weight-sign and tail semantics exactly. Residual distributions and inverse links carry FD witnesses (`residual_pdfthird_derivative_matchessecond_derivativefd`, `residual_pdffourth_derivative_matches_independent_fd_witness`, `inverse_link_pdfthird_derivative_matches_d3_finite_difference`); the sqrt and power stacks are pinned to their closed forms by `sqrt_and_power_derivative_stacks_match_closed_forms_932` (`c74fbc04b`, passed in pool job 559612), and the gamma stack is not enumerated. Not run in the 09-12 pass |
 | All-channel universal oracle in CI | Independent values and all derivative channels, non-finite rejection and corruption controls, executed in current source | Rigid oracle repair is present; whole-population validation pending |
 | Survival location-scale joint Hessian and directional cutover | Live joint-Hessian capability and callers, all three residual distributions and entry/exit/event channels | Source audit 09-12: every `SurvivalLsRowKernel` surface (order 2, third, fourth, and fifth through `row_nll_fifth_inputs_opt`) is one `sls_row_program` declaration. Witnesses on main, over Gaussian/Gumbel/Logistic: `survival_ls_time_varying_joint_hessian_tower_body` (tower H vs packed assembler, 1e-9; deaths, right censoring, deep left truncation, extreme exit tails, fractional event); `survival_ls_block_gradient_tower_body` (1e-9); `survival_ls_joint_directional_derivative_time_varying_body` (hand `_rescaled_from_parts` vs tower-certified generic directional, 1e-7, six directions); `survival_ls_third_directional_all_axes_matches_difference_of_second_2677` (1e-6); `sls_index_sparse_lowering_matches_independent_fd_all_branches_932` (high-order FD at d = 0, 1, 0.37; 2e-7 / 2e-5). Not run in the 09-12 pass |
-| Implicit roots and moving cell boundaries | One implemented value/derivative expression, differentiated maps, and independent boundary/implicit witnesses | Source audit 09-12: `filtered_implicit_solve_scalar` is one `JetScalar`-generic implicit solve, used by the empirical-rigid intercept jet (`bms/cell_moment_assembly.rs`); gam-math tests pin linear (1e-14) and quadratic analytic-IFT (1e-12) constraints, and the empirical-rigid polynomial oracle covers the live route (434 entries, 1e-9). `implicit_intercept_fifth_composition` feeds `empirical_rigid_row_fifth_full`, which is pinned by `empirical_fifth_tensor_matches_derivative_of_fourth_979` (central differences of the production fourth tensor, 2e-7) and by the degree-5 channels of the independent polynomial oracle `empirical_rigid_all_channels_match_independent_polynomial_932` (all 32 entries, 1e-9). `moving_edge_leibniz_tracks_boundary_flux_932` checks value 1e-9, first 1e-6, second only 1e-3 against a 6000-panel quadrature, so the second-order bar stays open. Not run in the 09-12 pass |
+| Implicit roots and moving cell boundaries | One implemented value/derivative expression, differentiated maps, and independent boundary/implicit witnesses | Source audit 09-12: `filtered_implicit_solve_scalar` is one `JetScalar`-generic implicit solve, used by the empirical-rigid intercept jet (`bms/cell_moment_assembly.rs`); gam-math tests pin linear (1e-14) and quadratic analytic-IFT (1e-12) constraints, and the empirical-rigid polynomial oracle covers the live route (434 entries, 1e-9). `implicit_intercept_fifth_composition` feeds `empirical_rigid_row_fifth_full`, which is pinned by `empirical_fifth_tensor_matches_derivative_of_fourth_979` (central differences of the production fourth tensor, 2e-7) and by the degree-5 channels of the independent polynomial oracle `empirical_rigid_all_channels_match_independent_polynomial_932` (all 32 entries, 1e-9). `zz_measure_2347_t4_richardson` compares the production fourth contraction, moving-boundary terms included, with central differences of the production third at 2e-4 over every primary pair. Not run in the 09-12 pass |
 | Strongest-hand speed evidence for every shipped lowering | Same-contract, same-input, same-output, paired release measurements; full matrices consumed | Incomplete: runtime SLS and BMS flex proxy opponents remain; macro failures above |
 | Continuous release enforcement | Derived tests resolve and execute; no unasserted timer or skipped cell counted as acceptance | BMS flex enforcement repair under validation; runner coverage audit pending |
 | Timewiggle-q compose layer faster than optimized analytic reference | Current full-output hand parity and release measurement of the disputed compose layer | Original analytic-basis opponent now beaten in isolated MSI measurements, with an enforced source gate; integrated release and strongest-hand schedule still pending |
@@ -407,26 +407,12 @@ Pool job 530387 runs the new pins and the #2273 dispatch tests on `11a52ed5f`.
 
 ### BMS oracle census: which bars guard production channels
 
-The #932 tests in `crates/gam-models/src/bms` fall into two groups, and they
-answer the loosened-tolerance row differently.
-
-- **Percent-level finite-difference bars** gate the `#[cfg(test)]` jet substrate
-  in `bms/test_support.rs`, not a production lowering:
-  `cell_base_moment_jets_match_fd_932` (Hessian 1e-3 relative),
-  `cell_base_moment_jets_moving_match_fd_932` (2e-3),
-  `cell_coeff_jet_ab_match_fd_932` (1e-4) and
-  `runtime_jet2_algebra_matches_finite_differences_932` (1e-4 absolute). The
-  substrate (`Jet2`, `RuntimeJet`, `cell_base_moment_jets{,_moving}`,
-  `cell_coeff_jet_ab`) is the test-side oracle that
-  `moving_edge_leibniz_tracks_boundary_flux_932` imports. Its implicit-lift test,
-  `runtime_jet2_implicit_lift_matches_analytic_ift_932`, compares against the
-  analytic IFT at 1e-12.
 - **The production BMS FLEX lowering** is gated by the high-order Richardson
   verifier `production_flex_grad_hess_matches_independent_fd_{score_warp,link_dev}_932`
   (gradient 1e-7, Hessian 1e-5 relative), plus the exact rigid and empirical-rigid
   oracles recorded above.
-- The substrate's `e^{−Δq}` expansion mirrors the survival flex
-  `survival/marginal_slope/timepoint_exact/flex_jet.rs::base_moment_jets`. Its
+- **The survival flex base moments** are
+  `survival/marginal_slope/timepoint_exact/flex_jet.rs::base_moment_jets`. Their
   percent-level finite-difference bars (`base_moment_jets_{first,second}_derivative_matches_fd_932`:
   1e-5 and 2e-4 relative, first and second order only, one cell) are replaced by
   `base_moment_jets_match_exact_theta_derivatives_through_order_five_932`. The new

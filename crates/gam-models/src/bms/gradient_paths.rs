@@ -2408,8 +2408,7 @@ pub(super) fn ensure_finite_fourth_full_cache_row(
 
 pub(crate) fn unary_derivatives_sqrt(x: f64) -> [f64; 5] {
     // One reciprocal: with `s = √x`, `1/x = r²` for `r = 1/s`, so every
-    // derivative is a power of `r` times a constant (the pre-#932 hand chain
-    // divided four times).
+    // derivative is a power of `r` times a constant.
     let s = x.sqrt();
     let r = 1.0 / s;
     let r2 = r * r;

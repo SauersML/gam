@@ -3410,7 +3410,7 @@ mod expected_information_2922_tests {
                     .build_exact_eval_cache(&states)
                     .expect("exact eval cache");
                 let observed = family
-                    .exact_newton_joint_psi_terms_from_cache_with_options(
+                    .exact_newton_joint_psi_terms_from_cache(
                         &states,
                         &derivative_blocks,
                         0,

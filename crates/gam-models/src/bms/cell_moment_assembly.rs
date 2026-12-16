@@ -1210,11 +1210,7 @@ impl BernoulliMarginalSlopeFamily {
     /// Readers are row passes that already run in parallel over rows, so a row
     /// is built serially by its first reader, and concurrent readers of the
     /// same row wait for it ([`RigidRowTensors`]): no reader starts a nested
-    /// full-`n` build and no row is built twice. A whole-table lazy build was
-    /// the old contract, and `RayonSafeOnce` lets every concurrent first caller
-    /// run its own initializer, so each worker that entered a row fold before
-    /// the first publish rebuilt the whole table: up to one full-`n` jet pass
-    /// per pool thread, the extra work growing with the thread count. A failed
+    /// full-`n` build and no row is built twice. A failed
     /// row's `Err` is stored in that row's slot and propagates identically to
     /// every reader of the row.
     pub(super) fn rigid_third_full_cached<'a>(
@@ -1479,14 +1475,8 @@ impl BernoulliMarginalSlopeFamily {
         }
     }
 
-    /// Outer-aware variant of `log_likelihood_only`. When
-    /// `options.outer_score_subsample` is `None` this iterates over all rows
-    /// and returns a value identical (bit-for-bit) to the legacy full-data
-    /// implementation. When it is `Some`, only the sampled rows contribute,
-    /// with their Horvitz-Thompson inverse-inclusion weights taken from
-    /// `OuterScoreSubsample::rows`. This is the row-iter swap that lets outer-only
-    /// score/gradient passes scale to large-scale `n` without distorting the
-    /// full-data inner-PIRLS or covariance code paths.
+    /// The log likelihood, over every row, or over the rows of
+    /// `options.outer_score_subsample` with their Horvitz-Thompson weights.
     pub(crate) fn log_likelihood_only_with_options(
         &self,
         block_states: &[ParameterBlockState],
@@ -1751,25 +1741,10 @@ impl BernoulliMarginalSlopeFamily {
         Ok(())
     }
 
-    pub(super) fn sigma_exact_joint_psi_terms(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-    ) -> Result<Option<ExactNewtonJointPsiTerms>, String> {
-        self.sigma_exact_joint_psi_terms_with_options(
-            block_states,
-            specs,
-            &BlockwiseFitOptions::default(),
-        )
-    }
-
-    /// Outer-aware variant of `sigma_exact_joint_psi_terms`. When
-    /// `options.outer_score_subsample` is `None`, iterates all rows and is
-    /// bit-for-bit equivalent to the legacy implementation. When `Some`, only
-    /// the sampled rows contribute and every row-summed component (objective
-    /// scalar, score vector, Hessian operator blocks) is accumulated with the
-    /// row's Horvitz-Thompson inverse-inclusion weight.
-    pub(crate) fn sigma_exact_joint_psi_terms_with_options(
+    /// The objective, score and Hessian operator of the frailty scale's derivative,
+    /// over every row, or over the rows of `options.outer_score_subsample` with their
+    /// Horvitz-Thompson weights.
+    pub(crate) fn sigma_exact_joint_psi_terms(
         &self,
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
@@ -1844,20 +1819,8 @@ impl BernoulliMarginalSlopeFamily {
         }))
     }
 
-    pub(super) fn sigma_exact_joint_psisecond_order_terms(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<Option<ExactNewtonJointPsiSecondOrderTerms>, String> {
-        self.sigma_exact_joint_psisecond_order_terms_with_options(
-            block_states,
-            &BlockwiseFitOptions::default(),
-        )
-    }
-
-    /// Outer-aware variant of `sigma_exact_joint_psisecond_order_terms`. See
-    /// `sigma_exact_joint_psi_terms_with_options` for the row-iter / weighting
-    /// contract.
-    pub(crate) fn sigma_exact_joint_psisecond_order_terms_with_options(
+    /// The second-order counterpart of [`Self::sigma_exact_joint_psi_terms`].
+    pub(crate) fn sigma_exact_joint_psisecond_order_terms(
         &self,
         block_states: &[ParameterBlockState],
         options: &BlockwiseFitOptions,
@@ -1873,7 +1836,7 @@ impl BernoulliMarginalSlopeFamily {
         let n = self.y.len();
         let row_iter = outer_row_indices(options, n).to_vec();
         // Full-data path carries `w_i == 1.0` for every row, so skip the dense
-        // O(n) HT-weight vector (see `sigma_exact_joint_psi_terms_with_options`).
+        // O(n) HT-weight vector (see `sigma_exact_joint_psi_terms`).
         let row_weights = options
             .outer_score_subsample
             .as_ref()
@@ -1918,23 +1881,9 @@ impl BernoulliMarginalSlopeFamily {
         }))
     }
 
-    pub(super) fn sigma_exact_joint_psihessian_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        self.sigma_exact_joint_psihessian_directional_derivative_with_options(
-            block_states,
-            d_beta_flat,
-            &BlockwiseFitOptions::default(),
-        )
-    }
-
-    /// Outer-aware variant of `sigma_exact_joint_psihessian_directional_derivative`.
-    /// See `sigma_exact_joint_psi_terms_with_options` for the row-iter /
-    /// weighting contract — the returned dense Hessian-derivative matrix is
-    /// accumulated with per-row inverse-inclusion weights when a subsample is active.
-    pub(crate) fn sigma_exact_joint_psihessian_directional_derivative_with_options(
+    /// The frailty scale's derivative of the Hessian along a direction, on the rows
+    /// [`Self::sigma_exact_joint_psi_terms`] reads.
+    pub(crate) fn sigma_exact_joint_psihessian_directional_derivative(
         &self,
         block_states: &[ParameterBlockState],
         d_beta_flat: &Array1<f64>,
@@ -1959,7 +1908,7 @@ impl BernoulliMarginalSlopeFamily {
         let primary = primary_slices(&slices);
         let row_iter = outer_row_indices(options, n).to_vec();
         // Full-data path carries `w_i == 1.0` for every row, so skip the dense
-        // O(n) HT-weight vector (see `sigma_exact_joint_psi_terms_with_options`).
+        // O(n) HT-weight vector (see `sigma_exact_joint_psi_terms`).
         let row_weights = options
             .outer_score_subsample
             .as_ref()
@@ -3575,8 +3524,7 @@ mod empirical_rigid_jet_oracle_tests {
         // of size `q²` cancel to `O(1)`, so every order at or above two carries a
         // relative rounding of `ε·q²` from that one subtraction (four rounded
         // operations: `λ²`, `qλ`, their difference and the solve's quotient by
-        // `Ψ_α`). The old Hermite-moment table missed order five by a factor of a
-        // hundred.
+        // `Ψ_α`).
         let q = 39.0_f64;
         for (k, &exact) in EXACT.iter().enumerate() {
             let table = taylor.partial(k, 0);
@@ -4455,11 +4403,6 @@ mod empirical_flex_jet_oracle_tests {
             );
         }
     }
-
-    // The canonical Order2 witness is `canonical_flex_row_program_order2`, which executes
-    // `BmsFlexRowProgram::evaluate`. The former test-only Jet2 likelihood was
-    // deleted: keeping a second row expression as an oracle defeated the
-    // single-source contract this gate is meant to enforce.
 
     fn runtime_for_primary_dimension(total_dimension: usize) -> DeviationRuntime {
         // A clamped cubic vector with `k` internal knots keeps `k + 1` directions
