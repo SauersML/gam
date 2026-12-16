@@ -12,7 +12,7 @@ pub(crate) mod smooth_truth_scoring;
 use csv::StringRecord;
 use gam::data::EncodedDataset;
 use gam::inference::formula_dsl::parse_formula;
-use gam::matrix::LinearOperator;
+use gam::matrix::{DesignMatrix, LinearOperator};
 use gam::smooth::{TermCollectionSpec, build_term_collection_design};
 use gam::terms::term_builder::build_termspec;
 use gam::test_support::cli_harness::run_or_panic;
@@ -130,21 +130,31 @@ pub(crate) fn refusal(formula: &str, data: &EncodedDataset) -> String {
     }
 }
 
-/// The fitted linear predictor at rows of `width` data columns that hold the
-/// given `(column, values)` and are zero elsewhere.
+/// The design of a fit at rows of `width` data columns that hold the given
+/// `(column, values)` and are zero elsewhere.
+#[track_caller]
+pub(crate) fn design_at(
+    fit: &StandardFitResult,
+    width: usize,
+    columns: &[(usize, &[f64])],
+) -> DesignMatrix {
+    let mut points = Array2::zeros((columns[0].1.len(), width));
+    for &(column, values) in columns {
+        points.column_mut(column).assign(&ArrayView1::from(values));
+    }
+    build_term_collection_design(points.view(), &fit.resolvedspec)
+        .expect("rebuild the design at new points")
+        .design
+}
+
+/// The fitted linear predictor at the rows of `design_at`.
 #[track_caller]
 pub(crate) fn eta_at(
     fit: &StandardFitResult,
     width: usize,
     columns: &[(usize, &[f64])],
 ) -> Vec<f64> {
-    let mut points = Array2::zeros((columns[0].1.len(), width));
-    for &(column, values) in columns {
-        points.column_mut(column).assign(&ArrayView1::from(values));
-    }
-    let design = build_term_collection_design(points.view(), &fit.resolvedspec)
-        .expect("rebuild the design at new points");
-    design.design.apply(&fit.fit.beta).to_vec()
+    design_at(fit, width, columns).apply(&fit.fit.beta).to_vec()
 }
 
 /// Write named numeric columns to `path` as CSV with a header.

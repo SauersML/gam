@@ -1,20 +1,34 @@
 //! A fit is a function of a set of rows. The order of the rows and of the terms may not
 //! change it, and neither may the units, the origin and the axes of the data.
 
-use crate::common::{config, dataset, eta_at, fit_standard, grid, noisy_curve, read_column};
-use gam::estimate::BlockRole;
+use crate::common::{
+    config, dataset, design_at, eta_at, fit_standard, grid, noisy_curve, numbers, read_column,
+    spectrum, table,
+};
+use gam::estimate::{BlockRole, UnifiedFitResult};
 use gam::gamlss::GaussianLocationScaleFitResult;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
 use gam::test_support::rng::TestRng;
-use gam::{FitConfig, FitResult, fit_from_formula};
+use gam::{FitConfig, FitResult, StandardFitResult, fit_from_formula};
 use std::f64::consts::{FRAC_PI_3, TAU};
 use std::path::Path;
 
-/// A fitted curve and, unless an exact solver made it, its degrees of freedom.
+/// A fitted curve and, unless an exact solver made it, its fit.
 struct Curve {
     values: Vec<f64>,
-    edf: Option<f64>,
+    fit: Option<StandardFitResult>,
+}
+
+impl Curve {
+    #[track_caller]
+    fn fit(&self) -> &UnifiedFitResult {
+        &self.fit.as_ref().expect("a standard fit").fit
+    }
+
+    fn edf(&self) -> Option<f64> {
+        self.fit.as_ref().map(|fit| fit.fit.edf_total().expect("degrees of freedom"))
+    }
 }
 
 /// Fit `y ~ {terms}` to the covariates `x` and `z` and predict at `probes`.
@@ -26,11 +40,11 @@ fn curve(terms: &str, covariates: &[Vec<f64>], y: &[f64], probes: &[Vec<f64>]) -
     match fit_from_formula(&format!("y ~ {terms}"), &dataset(&columns), &config("gaussian")) {
         Ok(FitResult::Standard(fit)) => {
             let at: Vec<(usize, &[f64])> = probes.iter().map(Vec::as_slice).enumerate().collect();
-            Curve { values: eta_at(&fit, columns.len(), &at), edf: fit.fit.edf_total() }
+            Curve { values: eta_at(&fit, columns.len(), &at), fit: Some(fit) }
         }
         Ok(FitResult::SplineScan(scan)) => {
             let predict = |&x: &f64| scan.predict(x).expect("a prediction").0;
-            Curve { values: probes[0].iter().map(predict).collect(), edf: None }
+            Curve { values: probes[0].iter().map(predict).collect(), fit: None }
         }
         Ok(_) => panic!("`{terms}` returned another kind of fit"),
         Err(error) => panic!("`{terms}` failed: {error:?}"),
@@ -47,11 +61,23 @@ fn assert_same(what: &str, one: &Curve, other: &Curve, [gap, edf]: [f64; 2]) {
     let differences = one.values.iter().zip(&other.values).map(|(a, b)| (a - b).abs());
     let found = [
         differences.fold(0.0, f64::max),
-        one.edf.zip(other.edf).map_or(0.0, |(a, b)| (a - b).abs()),
+        one.edf().zip(other.edf()).map_or(0.0, |(a, b)| (a - b).abs()),
     ];
     eprintln!("{what}: the curves differ by {:.1e}, the edf by {:.1e}", found[0], found[1]);
-    assert_eq!(one.edf.is_some(), other.edf.is_some(), "{what}: two kinds of fit");
+    assert_eq!(one.fit.is_some(), other.fit.is_some(), "{what}: two kinds of fit");
     assert!(found[0] <= gap && found[1] <= edf, "{what}: {found:?} is over {:?}", [gap, edf]);
+}
+
+/// Require smoothing parameters and a criterion that differ by at most the share `gap`.
+#[track_caller]
+fn assert_same_choice(what: &str, one: &Curve, other: &Curve, gap: f64) {
+    let (one, other) = (one.fit(), other.fit());
+    assert_eq!(one.lambdas.len(), other.lambdas.len(), "{what}: the numbers of penalties");
+    for (a, b) in one.lambdas.iter().zip(&other.lambdas) {
+        assert!((a / b).ln().abs() <= gap, "{what}: the smoothing parameters {a} and {b}");
+    }
+    let [a, b] = [one, other].map(|fit| fit.reml_score().expect("a criterion"));
+    assert!((a - b).abs() <= gap * (1.0 + a.abs()), "{what}: the criteria {a} and {b}");
 }
 
 fn each(values: &[f64], map: impl Fn(f64) -> f64) -> Vec<f64> {
@@ -66,11 +92,13 @@ fn a_smooth_does_not_depend_on_the_units_and_the_origin_of_its_covariate() {
     let probes = each(&grid(15), |u| 0.05 + 0.9 * u);
     let units: [(f64, f64); 4] = [(1e3, 0.0), (1e-3, 0.0), (1e6, 0.0), (1e-6, 0.0)];
     let years = (46.0, 1952.0);
-    let cases: [(&str, f64, &[(f64, f64)]); 6] = [
+    let cases: [(&str, f64, &[(f64, f64)]); 8] = [
         ("s(x, bs=\"cr\")", 1e-6, &units),
         ("s(x, double_penalty=false)", 1e-6, &units[..2]),
         ("s(x, bs=\"tps\")", 1e-4, &[(10.0, 0.0), (1e3, 0.0), (1e-2, 0.0), (1e-3, 0.0)]),
         ("s(x, bs=\"tps\")", 1e-5, &[(1.0, 1.0), (1.0, 10.0), (1.0, 50.0), (1.0, 100.0)]),
+        ("s(x, bs=\"tps\")", 1e-3, &[(1.0, 1e3)]),
+        ("s(x, bs=\"cr\")", 1e-3, &[(1.0, 1.0), (1.0, 1e3)]),
         ("s(x, bs=\"ps\", k=10)", 1e-3, &[(100.0, 0.0), years]),
         ("s(x, bs=\"ps\", k=10, double_penalty=false)", 1e-3, &[(100.0, 0.0), years]),
     ];
@@ -101,13 +129,16 @@ fn a_smooth_of_the_mirror_image_is_the_mirror_image() {
             let [x, probes] = [&x, &probes].map(|values| each(values, |x| sign * x));
             curve("s(x, bs=\"ps\")", &[x], &y, &[probes])
         };
-        assert_same(&format!("sample {sample}"), &fit(1.0), &fit(-1.0), [1e-3, 1e-2]);
+        let (what, one, other) = (format!("sample {sample}"), fit(1.0), fit(-1.0));
+        assert_same(&what, &one, &other, [1e-3, 1e-2]);
+        assert_same_choice(&what, &one, &other, 2e-3);
     }
 }
 
 /// These kernels read distances alone. The covariates were once scaled one by one (#1818),
 /// the range of the Matérn kernel started from the widths along the axes (#2252), and the
-/// null space of the Duchon spline depended on the origin (#1375).
+/// null space of the Duchon spline depended on the origin (#1375). The default Duchon spline
+/// once had parts in the frame of the axes (#2319): now only rounding tells the turned fit.
 #[test]
 fn a_radial_smooth_does_not_depend_on_the_origin_and_the_axes() {
     // Three times as long as wide: a round cloud would hide a scale for each axis.
@@ -134,7 +165,13 @@ fn a_radial_smooth_does_not_depend_on_the_origin_and_the_axes() {
         let base = curve(terms, &cloud, &y, &probes);
         for angle in [0.4, FRAC_PI_3, 2.2] {
             let other = curve(terms, &turned(&cloud, angle), &y, &turned(&probes, angle));
-            assert_same(&format!("{terms} turned by {angle}"), &base, &other, [1e-4, 1e-3]);
+            let what = format!("{terms} turned by {angle}");
+            if terms == "duchon(x, z)" {
+                assert_same(&what, &base, &other, [2e-8, 1e-7]);
+                assert_same_choice(&what, &base, &other, 1e-7);
+            } else {
+                assert_same(&what, &base, &other, [1e-4, 1e-3]);
+            }
         }
         if terms.starts_with("duchon") {
             for by in [10.0, 100.0, 1000.0] {
@@ -145,9 +182,27 @@ fn a_radial_smooth_does_not_depend_on_the_origin_and_the_axes() {
     }
 }
 
+/// The covariance of a Gaussian fit is φ H⁻¹, so the variances of the fitted values add up to
+/// φ tr(H⁻¹ XᵀX), which is φ times the degrees of freedom. A ridge added to H breaks this.
+#[track_caller]
+fn assert_the_variances_add_up(what: &str, curve: &Curve, rows: &[Vec<f64>]) {
+    let rows: Vec<(usize, &[f64])> = rows.iter().map(Vec::as_slice).enumerate().collect();
+    let model = curve.fit.as_ref().expect("a standard fit");
+    let design = design_at(model, rows.len() + 1, &rows).to_dense();
+    let covariance = curve.fit().beta_covariance().expect("a covariance");
+    let total = (design.dot(covariance) * &design).sum();
+    let edf = curve.edf().expect("degrees of freedom");
+    let expected = curve.fit().standard_deviation.powi(2) * edf;
+    let (least, greatest) = spectrum(covariance);
+    assert!(least > 0.0, "{what}: the covariance has the eigenvalue {least:e}");
+    let rounding = design.ncols() as f64 * f64::EPSILON * greatest / least;
+    let gap = (total / expected - 1.0).abs();
+    assert!(gap <= rounding, "{what}: {total} is not {expected}, off by {gap:e} > {rounding:e}");
+}
+
 /// Equal distances between knots were once resolved by the row (#1378). In the sample of
 /// #2123 a loss of accuracy made the search stop early for one order of the rows only,
-/// with 52 degrees of freedom in place of 13.
+/// with 52 degrees of freedom in place of 13, and a ridge had shrunk the covariance.
 #[test]
 fn a_fit_does_not_depend_on_the_order_of_the_rows() {
     let [x, y] = noisy_curve(300, 7, 0.2, |x| (8.0 * x).sin() + 1.2 * x);
@@ -179,7 +234,11 @@ fn a_fit_does_not_depend_on_the_order_of_the_rows() {
             };
             let covariates: Vec<Vec<f64>> = covariates.iter().map(shuffled).collect();
             let other = curve(terms, &covariates, &shuffled(y), probes);
-            assert_same(&format!("{terms}, shuffle {shuffle}"), &base, &other, bounds);
+            let what = format!("{terms}, shuffle {shuffle}");
+            assert_same(&what, &base, &other, bounds);
+            if terms == "te(x, z)" {
+                assert_the_variances_add_up(&what, &other, &covariates);
+            }
         }
     }
 }
@@ -207,6 +266,31 @@ fn a_fit_does_not_depend_on_the_order_of_the_terms_and_the_margins() {
     }
 }
 
+/// The level with the first name has no column of its own beside the constant (#1593).
+#[test]
+fn a_fit_does_not_depend_on_the_names_of_the_levels() {
+    let truths: [fn(f64) -> f64; 3] =
+        [|x| 1.8 * (1.5 * x).sin(), |x| 0.9 * x, |x| 1.3 * (2.0 * x).cos()];
+    let mut rng = TestRng::new(1593);
+    let x: Vec<f64> = (0..900).map(|_| 6.0 * rng.unit() - 3.0).collect();
+    let y: Vec<f64> =
+        x.iter().enumerate().map(|(i, &x)| truths[i % 3](x) + 0.15 * rng.normal()).collect();
+    for terms in ["g + s(x)", "g + s(x, by=g)"] {
+        let fit = |names: [&str; 3]| {
+            let g = (0..900).map(|i| names[i % 3].to_string()).collect();
+            let data = table(&[("x", numbers(&x)), ("g", g), ("y", numbers(&y))]);
+            let fit = fit_standard(&format!("y ~ {terms}"), &data, &config("gaussian"));
+            let design = build_term_collection_design(data.values.view(), &fit.resolvedspec);
+            let values = design.expect("the design").design.apply(&fit.fit.beta).to_vec();
+            Curve { values, fit: Some(fit) }
+        };
+        let base = fit(["a", "b", "c"]);
+        for names in [["b", "c", "a"], ["c", "a", "b"]] {
+            assert_same(&format!("{terms}, {names:?}"), &base, &fit(names), [1e-3, 0.1]);
+        }
+    }
+}
+
 /// A fixed floor under the deviance once changed the smoothing parameter of a small response
 /// (#1127), and the correction for that parameter once carried the dispersion twice (#582).
 #[test]
@@ -217,30 +301,32 @@ fn a_gaussian_fit_moves_and_scales_with_its_response() {
         let y = each(&y, |y| level + unit * y);
         let fit = fit_standard("y ~ s(x)", &dataset(&[("x", &x), ("y", &y)]), &config("gaussian"));
         let values = each(&eta_at(&fit, 2, &[(0, &probes)]), |value| (value - level) / unit);
-        (Curve { values, edf: fit.fit.edf_total() }, fit.fit)
+        Curve { values, fit: Some(fit) }
     };
-    let (base, reference) = fit(1.0, 0.0);
-    let variances = |fit: &gam::estimate::UnifiedFitResult| {
+    let base = fit(1.0, 0.0);
+    let reference = base.fit();
+    let variances = |fit: &UnifiedFitResult| {
         [fit.beta_covariance(), fit.beta_covariance_corrected()]
             .map(|matrix| matrix.expect("a covariance").diag().to_vec())
     };
-    let expected = variances(&reference);
+    let expected = variances(reference);
     let correction = expected[0].iter().zip(&expected[1]).map(|(a, b)| (b / a - 1.0).abs());
     assert!(correction.fold(0.0, f64::max) > 1e-6, "there is no correction to check");
     for unit in [1e8, 1e4, 1e2, 1e-2, 1e-4, 1e-5, 1e-6, 1e-8] {
-        let (scaled, result) = fit(unit, 0.0);
+        let scaled = fit(unit, 0.0);
         assert_same(&format!("{unit} y"), &base, &scaled, [1e-3, 1e-2]);
+        let result = scaled.fit();
         for (found, wanted) in result.lambdas.iter().zip(&reference.lambdas) {
             assert!((found / wanted).ln().abs() < 5e-3, "{unit} y: λ = {found}, not {wanted}");
         }
         let scale = result.standard_deviation / (unit * reference.standard_deviation);
         assert!((scale - 1.0).abs() < 1e-4, "{unit} y: the residual scale is off by {scale}");
-        for (found, wanted) in variances(&result).iter().flatten().zip(expected.iter().flatten()) {
+        for (found, wanted) in variances(result).iter().flatten().zip(expected.iter().flatten()) {
             let ratio = found / (unit * unit * wanted);
             assert!((ratio - 1.0).abs() < 1e-2, "{unit} y: a variance is off by {ratio}");
         }
     }
-    assert_same("y + 1e4", &base, &fit(1.0, 1e4).0, [1e-6, 1e-4]);
+    assert_same("y + 1e4", &base, &fit(1.0, 1e4), [1e-6, 1e-4]);
 }
 
 /// The least sigma was once a fixed number in raw units (#884).
