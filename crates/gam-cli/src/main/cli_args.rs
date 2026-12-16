@@ -339,7 +339,7 @@ pub(crate) struct FitArgs {
     pub(crate) baseline_makeham: Option<f64>,
     /// Time basis for survival mode. Accepted values: `ispline` (default,
     /// monotone non-decreasing I-spline baseline) or `none` (no baseline
-    /// time basis — covariate effects only). `linear` / `bspline` are
+    /// time basis — covariate effects only). `linear` is
     /// rejected at parse time; use the structural survival paths instead.
     #[arg(long = "time-basis", value_parser = parse_time_basis_cli)]
     pub(crate) time_basis: Option<String>,
@@ -765,9 +765,10 @@ pub(crate) fn parse_time_basis_cli(raw: &str) -> Result<String, String> {
     let normalized = raw.trim().to_ascii_lowercase();
     match normalized.as_str() {
         "ispline" | "none" => Ok(normalized),
-        "linear" | "bspline" => Err(format!(
-            "--time-basis {normalized} is not accepted by the CLI survival fitter; use ispline or none"
-        )),
+        "linear" => Err(
+            "--time-basis linear is not accepted by the CLI survival fitter; use ispline or none"
+                .to_string(),
+        ),
         other => Err(format!(
             "unsupported --time-basis '{other}'; accepted values: ispline, none"
         )),

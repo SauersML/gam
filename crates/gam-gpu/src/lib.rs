@@ -16,8 +16,6 @@ pub mod linalg_dispatch;
 pub mod numerics_device;
 pub mod pool;
 pub mod row_kernel_race;
-#[cfg(target_os = "linux")]
-pub mod solver;
 
 pub use device::GpuDeviceInfo;
 pub use device_runtime::{GpuAbsence, GpuAvailability, GpuAvailabilityRef, GpuRuntime};

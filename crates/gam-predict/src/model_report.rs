@@ -638,14 +638,10 @@ fn measure_jet_spectra(
             else {
                 break;
             };
-            let PenaltySource::Other(label) = &info.penalty.source else {
+            let PenaltySource::MeasureJetScale { level } = info.penalty.source else {
                 continue;
             };
-            let level = label
-                .strip_prefix("measure_jet_scale_")
-                .and_then(|level| level.parse::<usize>().ok());
-            if let Some(level) = level
-                && let Some(&norm) = raw_penalty_normalization_scales.get(level)
+            if let Some(&norm) = raw_penalty_normalization_scales.get(level)
                 && norm.is_finite()
                 && norm > 0.0
                 && let Some(slot) = scale_lambdas.get_mut(level)

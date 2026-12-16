@@ -156,7 +156,7 @@ fn a_centered_term_keeps_every_slope_free_2751() {
 }
 
 /// Smoothing only shrinks what the basis can follow, so it cannot stand in for the range. The
-/// data lie on a curve in space, and the longer range does not need more columns.
+/// data lie on a curve in space. The smooth keeps one column for each center at every range.
 #[test]
 fn a_longer_range_follows_what_a_short_one_misses_2761() {
     let along = points(1200, 1).column(0).to_owned();
@@ -174,7 +174,7 @@ fn a_longer_range_follows_what_a_short_one_misses_2761() {
             let design = basis.design.to_dense();
             (size * missed(&with_constant(&design), &truth), design.ncols())
         });
-    assert!(columns_of_long <= columns, "{columns_of_long} columns against {columns}");
+    assert_eq!(columns_of_long, columns, "the range changed the number of columns");
     // Twice the error that noise of 0.1 leaves in a fit with as many columns.
     let noise = 0.2 * (columns as f64 / 1200.0).sqrt();
     assert!(error > noise, "the short range misses {error:e} only");
