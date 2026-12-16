@@ -5,15 +5,10 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
-use crate::inference::automatic_formula::assemble_formula;
 use crate::inference::formula_dsl::{
-    CallArgSpec, SmoothKind, formula_rhs_terms, parse_function_call, strip_quotes,
+    FunctionCall, SmoothKind, option_entries, parse_formula_dsl, parse_function_call,
 };
 use crate::smooth_descriptor::SmoothDescriptor;
-use crate::term_builder::{
-    PERIOD_ENDPOINT_OPTION_KEYS, PERIOD_LENGTH_OPTION_KEYS, PERIOD_ORIGIN_OPTION_KEYS,
-    smooth_options_declare_periodic, split_list_option,
-};
 
 /// A topology with a name; its smooth has the formula's defaults.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -79,68 +74,50 @@ pub struct AutoSmooth {
     response: String,
     terms: Vec<String>,
     position: usize,
-    function: String,
-    columns: Vec<String>,
-    options: BTreeMap<String, String>,
+    /// The term itself, without its `bs=auto`.
+    call: FunctionCall,
 }
 
 impl AutoSmooth {
     /// The `bs=auto` term of `formula`, or `None` if it has none.
     pub fn find(formula: &str) -> Result<Option<Self>, String> {
-        let (response, terms) = formula_rhs_terms(formula)?;
+        let parsed = parse_formula_dsl(formula)?;
         let mut found = None;
-        for (position, term) in terms.iter().enumerate() {
-            // A term that is no call has no options.
-            let Ok(call) = parse_function_call(term) else {
+        for (position, term) in parsed.rhs_terms.iter().enumerate() {
+            let Some(mut call) = parse_function_call(term)? else {
                 continue;
             };
-            let (mut columns, mut options) = (Vec::new(), BTreeMap::new());
-            for argument in call.args {
-                match argument {
-                    CallArgSpec::Positional(column) => columns.push(column),
-                    CallArgSpec::Named { key, value } => drop(options.insert(key, value)),
-                }
-            }
-            let is_auto = |basis: &String| strip_quotes(basis).eq_ignore_ascii_case("auto");
-            if !options.get("bs").is_some_and(is_auto) {
+            if !call.options.get("bs").is_some_and(|basis| basis.eq_ignore_ascii_case("auto")) {
                 continue;
             }
-            options.remove("bs");
-            let closes_an_axis = smooth_options_declare_periodic(&options)
-                || PERIOD_ENDPOINT_OPTION_KEYS
-                    .iter()
-                    .chain(&PERIOD_LENGTH_OPTION_KEYS)
-                    .chain(&PERIOD_ORIGIN_OPTION_KEYS)
-                    .any(|key| !matches!(*key, "period" | "origin") && options.contains_key(*key));
-            if closes_an_axis {
+            call.options.remove("bs");
+            if call.options.contains_key("periodic") {
                 return Err("the candidates of a topology race decide which axes close, so a \
-                            bs=auto smooth takes `period` and `origin` and no other option for it"
+                            bs=auto smooth takes `period` and `origin`, but not `periodic`"
                     .to_string());
             }
-            if found.replace((position, call.name, columns, options)).is_some() {
+            if found.replace((position, call)).is_some() {
                 return Err("a topology race fills one bs=auto smooth, and the formula has more"
                     .to_string());
             }
         }
-        Ok(found.map(|(position, function, columns, options)| Self {
-            response,
-            terms,
+        Ok(found.map(|(position, call)| Self {
+            response: parsed.response_expr,
+            terms: parsed.rhs_terms,
             position,
-            function,
-            columns,
-            options,
+            call,
         }))
     }
 
     /// The number of columns that the term smooths over.
     pub fn columns(&self) -> usize {
-        self.columns.len()
+        self.call.args.len()
     }
 
     /// The formula with the term that `candidate` makes of `bs=auto`.
     pub fn fill(&self, candidate: &TopologyCandidate) -> Result<String, String> {
         use Topology::{Circle, Cylinder, Euclidean, Sphere, Torus};
-        let mut options = self.options.clone();
+        let mut options = self.call.options.clone();
         let mut tensor = false;
         if !matches!(candidate, TopologyCandidate::Named(Circle | Torus | Cylinder)) {
             options.remove("period");
@@ -157,7 +134,7 @@ impl AutoSmooth {
                         topology.name(),
                         if *topology == Circle { 1 } else { 2 },
                         self.columns(),
-                        self.columns.join(", "),
+                        self.call.args.join(", "),
                     ));
                 }
                 tensor = matches!(topology, Torus | Cylinder);
@@ -177,30 +154,30 @@ impl AutoSmooth {
             }
         }
         let options = options.iter().map(|(key, value)| format!("{key}={value}"));
-        let arguments: Vec<String> = self.columns.iter().cloned().chain(options).collect();
-        let function = if tensor { "te" } else { &self.function };
-        let filled = format!("{function}({})", arguments.join(", "));
-        let mut terms: Vec<&str> = self.terms.iter().map(String::as_str).collect();
-        terms[self.position] = &filled;
-        assemble_formula(&self.response, &terms)
+        let arguments: Vec<String> = self.call.args.iter().cloned().chain(options).collect();
+        let function = if tensor { "te" } else { &self.call.name };
+        let mut terms = self.terms.clone();
+        terms[self.position] = format!("{function}({})", arguments.join(", "));
+        Ok(format!("{} ~ {}", self.response, terms.join(" + ")))
     }
 }
 
 /// The `bs` of a cylinder. It closes the only column with a period, or else the
 /// first; the other column loses its period and origin, which would close it too.
 fn close_one_column(options: &mut BTreeMap<String, String>) -> &'static str {
-    let is_open = |entry: &String| entry.eq_ignore_ascii_case("none");
-    let periods = options.get("period").map_or_else(Vec::new, |raw| split_list_option(raw));
+    let is_open = |entry: &str| entry.eq_ignore_ascii_case("none");
+    let periods = options.get("period").map_or_else(Vec::new, |raw| option_entries(raw));
     let closed = match periods.as_slice() {
         [first, second] if is_open(first) && !is_open(second) => 1,
         _ => 0,
     };
     for key in ["period", "origin"] {
         if let Some(raw) = options.get_mut(key) {
-            let mut entries = split_list_option(raw);
+            let mut entries = option_entries(raw);
             if entries.len() == 2 {
-                entries[1 - closed] = "none".to_string();
-                *raw = format!("[{}]", entries.join(", "));
+                entries[1 - closed] = "none";
+                let entries = format!("[{}]", entries.join(", "));
+                *raw = entries;
             }
         }
     }
@@ -264,11 +241,8 @@ mod tests {
     fn a_race_without_one_term_for_the_candidate_is_refused() {
         assert!(AutoSmooth::find("y ~ s(x, bs=ps) + z").expect("no bs=auto").is_none());
         assert!(AutoSmooth::find("y ~ s(x, bs=auto) + s(z, bs=auto)").is_err());
-        for option in ["periods=[none, 7]", "periodic=[1]", "bc=['periodic', 'open']", "end=7"] {
-            let formula = format!("y ~ s(a, b, bs=auto, {option})");
-            let error = AutoSmooth::find(&formula).err().expect(option);
-            assert!(error.contains("decide which axes close"), "{option}: {error}");
-        }
+        let error = AutoSmooth::find("y ~ s(a, b, bs=auto, periodic=[1])").err().expect("periodic");
+        assert!(error.contains("decide which axes close"), "{error}");
         for (candidate, reason) in [
             (json!("circle"), "takes 1 column(s), and the bs=auto term has 2 (a, b)"),
             (json!("klein"), "expected one of `euclidean`, `circle`"),

@@ -18,10 +18,10 @@ pub(super) fn residual_cascade_failure(
     raised_fit_failure(category, error.to_string())
 }
 
-/// The one smooth of a request an exact fast path may take: a Gaussian identity
+/// The one smooth of a request the cascade may take: a Gaussian identity
 /// fit of a single unconstrained smooth, with no other term, no offset, positive
-/// finite weights, a finite response and none of the link, constraint, prior or
-/// latent-coordinate machinery that only the dense path carries.
+/// finite weights, a finite response and none of the link, constraint or prior
+/// machinery that only the dense path carries.
 fn lone_gaussian_smooth<'r>(
     request: &'r StandardFitRequest<'_>,
 ) -> Option<&'r gam_terms::smooth::SmoothTermSpec> {
@@ -31,7 +31,6 @@ fn lone_gaussian_smooth<'r>(
     };
     let eligible = request.family.is_gaussian_identity()
         && request.wiggle.is_none()
-        && request.coefficient_groups.is_empty()
         && request.penalty_block_gamma_priors.is_empty()
         && options.latent_cloglog.is_none()
         && options.mixture_link.is_none()
@@ -42,7 +41,6 @@ fn lone_gaussian_smooth<'r>(
         && spec.linear_terms.is_empty()
         && spec.random_effect_terms.is_empty()
         && term.shape.is_none()
-        && term.joint_null_rotation.is_none()
         && request.y.len() == request.data.nrows()
         && request.y.iter().all(|value| value.is_finite())
         && request.offset.iter().all(|&value| value == 0.0)

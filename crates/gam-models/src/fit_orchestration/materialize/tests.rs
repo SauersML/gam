@@ -1812,13 +1812,13 @@ fn workflow_survival_marginal_slope_routes_slope_linkwiggle_into_score_warp_only
     let config = FitConfig {
         survival_likelihood: Some("marginal-slope".to_string()),
         slope_formula: Some(
-            "1 + linkwiggle(degree=3, internal_knots=7, penalty_order=\"2,3\")".to_string(),
+            "1 + linkwiggle(degree=3, internal_knots=7, penalty_order=[2, 3])".to_string(),
         ),
         z_column: Some("z".to_string()),
         ..FitConfig::default()
     };
     let materialized = materialize(
-            "Surv(age_entry, age_exit, event) ~ s(bmi) + linkwiggle(degree=3, internal_knots=9, penalty_order=\"1\")",
+            "Surv(age_entry, age_exit, event) ~ s(bmi) + linkwiggle(degree=3, internal_knots=9, penalty_order=1)",
             &data,
             &config,
         )
@@ -2234,9 +2234,7 @@ fn bernoulli_marginal_slope_prune_drops_penalized_redundant_scalar_term() {
     let mut spec = TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "constant_spline_col".to_string(),
-            feature_col: 1,
             feature_cols: vec![1],
-            categorical_levels: vec![],
             double_penalty: true,
             coefficient_geometry: gam_terms::smooth::LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,
@@ -2474,7 +2472,7 @@ fn survival_marginal_slope_accepts_explicit_probit_link() {
 fn survival_location_scale_wiggle_rejects_unsupported_inverse_link() {
     let data = workflow_test_dataset();
     let materialized = materialize(
-            "Surv(age_entry, age_exit, event) ~ bmi + linkwiggle(degree=4, internal_knots=3, penalty_order=\"1\")",
+            "Surv(age_entry, age_exit, event) ~ bmi + linkwiggle(degree=4, internal_knots=3, penalty_order=1)",
             &data,
             &FitConfig::default(),
         )
@@ -4493,7 +4491,7 @@ fn bernoulli_marginal_slope_reads_the_link_arguments_2999() {
     assert_eq!(link_dev("event ~ bmi", None), None);
     assert_eq!(link_dev("event ~ bmi", Some("probit")), None);
     assert_eq!(link_dev("event ~ bmi", Some("flexible(probit)")), Some(formula_default));
-    let explicit = "event ~ bmi + linkwiggle(degree=3, internal_knots=9, penalty_order=\"1\")";
+    let explicit = "event ~ bmi + linkwiggle(degree=3, internal_knots=9, penalty_order=1)";
     assert_eq!(
         link_dev(explicit, Some("flexible(probit)")),
         link_dev(explicit, None),
@@ -4932,31 +4930,6 @@ fn precision_hyperpriors_still_reach_the_survival_transformation_fit() {
             );
         }
     }
-}
-
-#[test]
-fn coefficient_groups_are_refused_on_survival_fits() {
-    let survival = competing_risks_weighted_dataset([1.0, 0.0, 1.0, 0.0], [1.0; 4]);
-    let config = FitConfig {
-        coefficient_groups: vec![gam_terms::smooth::CoefficientGroupSpec {
-            name: "g".to_string(),
-            selectors: vec![gam_terms::smooth::CoefficientSelector::LinearTerm(
-                "bmi".to_string(),
-            )],
-            parent: None,
-            prior: None,
-        }],
-        ..FitConfig::default()
-    };
-    let err = materialize("Surv(age_entry, age_exit, event) ~ bmi", &survival, &config)
-        .err()
-        .expect("coefficient groups the survival fit cannot use must be refused");
-    let message = err.to_string();
-    assert!(
-        matches!(err, WorkflowError::InvalidConfig { .. })
-            && message.contains("coefficient_groups is not supported for"),
-        "{message}"
-    );
 }
 
 /// A log-σ formula without an intercept has no column to carry the raw

@@ -77,10 +77,9 @@ const ACTIVE_SET_KKT_DUAL_FEASIBILITY_TOL: f64 = 1e-8;
 /// clause.
 ///
 /// NOTE: this is *not* the mechanism that fixes the `shape=concave` /
-/// `shape=convex` cold-vs-warm cache divergence (#873). The B-spline shape path
-/// reparameterizes curvature into independent *coordinate lower bounds*
-/// `γ_j ≥ 0` (see `shape_lower_bounds_local`); any subset of those active rows
-/// is full rank, so `working_set_rank_deficient` stays `false` and this
+/// `shape=convex` cold-vs-warm cache divergence (#873). The rows of a 1-D
+/// B-spline shape are linearly independent, so any subset of active rows
+/// is full rank, `working_set_rank_deficient` stays `false` and this
 /// relaxation never fires for them — and must not be widened to. That bug is a
 /// *seed* problem (a cold seed landing on the cone vertex with every curvature
 /// row tight); it is fixed at the source by

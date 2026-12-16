@@ -136,6 +136,7 @@ fn non_gaussian_search_converges_in_newton_iterations() {
             penalties.iter().cloned().map(PenaltySpec::Dense).collect(),
             None,
             None,
+            false,
             &opts,
         )
         .unwrap_or_else(|error| panic!("{name}: fit failed: {error:?}"));
@@ -680,7 +681,6 @@ fn prefit_binomial_separation_reads_through_a_scalar_ridge_but_not_a_basis_penal
             local: Array2::<f64>::eye(col_range.len()),
             col_range,
             structure_hint: None,
-            op: None,
         };
         gam_terms::construction::canonicalize_penalty_specs(
             &[spec],
@@ -743,7 +743,6 @@ fn prefit_binomial_separation_reads_a_smooth_penalty_null_space_only() {
                 local,
                 col_range: 1..4,
                 structure_hint: None,
-                op: None,
             })
             .collect::<Vec<_>>(),
         &[1, 2],
@@ -801,7 +800,6 @@ fn prefit_binomial_separation_reads_a_smooth_penalty_null_space_only() {
             local: roughness,
             col_range: 1..4,
             structure_hint: None,
-            op: None,
         }],
         &[1],
         4,
@@ -880,7 +878,6 @@ fn prefit_binomial_separation_reads_a_smooth_null_space_but_not_its_range() {
                 local: local.clone(),
                 col_range: 1..p,
                 structure_hint: None,
-                op: None,
             })
             .collect();
         gam_terms::construction::canonicalize_penalty_specs(
@@ -1217,7 +1214,6 @@ fn decode_invariant_test_parts() -> UnifiedFitResultParts {
             coefficient_influence: None,
             weighted_gram: None,
             identified_subspace: None,
-            working_residual: None,
         }),
         fitted_link: FittedLinkState::Standard(None),
         geometry: Some(FitGeometry {
@@ -2528,7 +2524,6 @@ fn wide_smooth_block_penalties(
         local: d.t().dot(&d),
         col_range: start..start + k,
         structure_hint: None,
-        op: None,
     }];
     if double_penalty {
         let ones = Array1::<f64>::from_elem(k, 1.0 / (k as f64).sqrt());
@@ -2545,7 +2540,6 @@ fn wide_smooth_block_penalties(
             local: null_projector,
             col_range: start..start + k,
             structure_hint: None,
-            op: None,
         });
     }
     let nullspace_dims = vec![0; specs.len()];

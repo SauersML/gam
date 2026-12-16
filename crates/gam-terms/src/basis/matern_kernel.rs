@@ -345,8 +345,6 @@ pub(crate) fn build_thin_plate_basiswithworkspace(
             )?,
             source: PenaltySource::Primary,
             normalization_scale: c_bending,
-            kronecker_factors: None,
-            op: None,
         }];
         if let Some(penalty_ridge) = penalty_ridge {
             let (penalty_ridge_norm, c_ridge) = normalize_penalty(&penalty_ridge);
@@ -357,8 +355,6 @@ pub(crate) fn build_thin_plate_basiswithworkspace(
                 )?,
                 source: PenaltySource::DoublePenaltyNullspace,
                 normalization_scale: c_ridge,
-                kronecker_factors: None,
-                op: None,
             });
         }
         (
@@ -404,8 +400,6 @@ pub(crate) fn build_thin_plate_basiswithworkspace(
             )?,
             source: PenaltySource::Primary,
             normalization_scale: c_bending,
-            kronecker_factors: None,
-            op: None,
         }];
         if spec.double_penalty {
             let (penalty_ridge_norm, c_ridge) = normalize_penalty(&tps.penalty_ridge);
@@ -416,8 +410,6 @@ pub(crate) fn build_thin_plate_basiswithworkspace(
                 )?,
                 source: PenaltySource::DoublePenaltyNullspace,
                 normalization_scale: c_ridge,
-                kronecker_factors: None,
-                op: None,
             });
         }
         let radial_reparam_meta = Some(tps.radial_reparam.clone());
@@ -442,8 +434,6 @@ pub(crate) fn build_thin_plate_basiswithworkspace(
                     matrix,
                     source: candidate.source,
                     normalization_scale: candidate.normalization_scale,
-                    kronecker_factors: None,
-                    op: None,
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -475,16 +465,12 @@ pub(crate) fn build_thin_plate_basiswithworkspace(
                                 candidate.matrix = ridge
                                     .scaled(1.0 / scale, "normalized thin-plate null ridge")?;
                                 candidate.normalization_scale = scale;
-                                candidate.kronecker_factors = None;
-                                candidate.op = None;
                             }
                             // Constrained bending penalty is full rank: no null
                             // space to shrink. Zero the block; the filter drops it.
                             None => {
                                 candidate.matrix = ConstructiveQuadratic::zero(p);
                                 candidate.normalization_scale = 1.0;
-                                candidate.kronecker_factors = None;
-                                candidate.op = None;
                             }
                         }
                     }
@@ -498,7 +484,6 @@ pub(crate) fn build_thin_plate_basiswithworkspace(
         affine_offset: None,
         active_penalties: filtered.active,
         dropped_penalties: filtered.dropped,
-        joint_null_rotation: None,
         metadata: BasisMetadata::ThinPlate {
             centers: original_centers,
             // `input_scale: ONE` below: the builder standardizes nothing, so
@@ -565,8 +550,6 @@ pub fn thin_plate_penalties_at_length_scale(
         )?,
         source: PenaltySource::Primary,
         normalization_scale: c_bending,
-        kronecker_factors: None,
-        op: None,
     }];
     if let Some(penalty_ridge) = penalty_ridge {
         let (penalty_ridge_norm, c_ridge) = normalize_penalty(&penalty_ridge);
@@ -577,8 +560,6 @@ pub fn thin_plate_penalties_at_length_scale(
             )?,
             source: PenaltySource::DoublePenaltyNullspace,
             normalization_scale: c_ridge,
-            kronecker_factors: None,
-            op: None,
         });
     }
     if let Some(gauge) =
@@ -594,8 +575,6 @@ pub fn thin_plate_penalties_at_length_scale(
                     matrix,
                     source: candidate.source,
                     normalization_scale: candidate.normalization_scale,
-                    kronecker_factors: None,
-                    op: None,
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -627,14 +606,10 @@ pub fn thin_plate_penalties_at_length_scale(
                                     "normalized re-keyed thin-plate null ridge",
                                 )?;
                                 candidate.normalization_scale = scale;
-                                candidate.kronecker_factors = None;
-                                candidate.op = None;
                             }
                             None => {
                                 candidate.matrix = ConstructiveQuadratic::zero(p);
                                 candidate.normalization_scale = 1.0;
-                                candidate.kronecker_factors = None;
-                                candidate.op = None;
                             }
                         }
                     }
@@ -720,88 +695,6 @@ pub(crate) fn matern_kernel_from_distance(
         }
     };
     Ok(k)
-}
-
-#[inline(always)]
-pub(crate) fn matern_kernel_log_kappa_derivative_from_distance(
-    r: f64,
-    length_scale: f64,
-    nu: MaternNu,
-) -> Result<f64, BasisError> {
-    validate_matern_inputs(r, length_scale)?;
-
-    let x = r / length_scale;
-    let deriv = match nu {
-        MaternNu::Half => stable_nonnegative_poly_times_exp_neg(x, &[0.0, -1.0]),
-        MaternNu::ThreeHalves => {
-            let a = 3.0_f64.sqrt() * x;
-            stable_nonnegative_poly_times_exp_neg(a, &[0.0, 0.0, -1.0])
-        }
-        MaternNu::FiveHalves => {
-            let a = 5.0_f64.sqrt() * x;
-            stable_nonnegative_poly_times_exp_neg(a, &[0.0, 0.0, -1.0 / 3.0, -1.0 / 3.0])
-        }
-        MaternNu::SevenHalves => {
-            let a = 7.0_f64.sqrt() * x;
-            stable_nonnegative_poly_times_exp_neg(
-                a,
-                &[0.0, 0.0, -1.0 / 5.0, -1.0 / 5.0, -1.0 / 15.0],
-            )
-        }
-        MaternNu::NineHalves => {
-            let a = 9.0_f64.sqrt() * x;
-            stable_nonnegative_poly_times_exp_neg(
-                a,
-                &[0.0, 0.0, -1.0 / 7.0, -1.0 / 7.0, -2.0 / 35.0, -1.0 / 105.0],
-            )
-        }
-    };
-    Ok(deriv)
-}
-
-#[inline(always)]
-pub(crate) fn matern_kernel_log_kappasecond_derivative_from_distance(
-    r: f64,
-    length_scale: f64,
-    nu: MaternNu,
-) -> Result<f64, BasisError> {
-    validate_matern_inputs(r, length_scale)?;
-
-    let x = r / length_scale;
-    let second = match nu {
-        MaternNu::Half => stable_nonnegative_poly_times_exp_neg(x, &[0.0, -1.0, 1.0]),
-        MaternNu::ThreeHalves => {
-            let a = 3.0_f64.sqrt() * x;
-            stable_nonnegative_poly_times_exp_neg(a, &[0.0, 0.0, -2.0, 1.0])
-        }
-        MaternNu::FiveHalves => {
-            let a = 5.0_f64.sqrt() * x;
-            stable_nonnegative_poly_times_exp_neg(a, &[0.0, 0.0, -2.0 / 3.0, -2.0 / 3.0, 1.0 / 3.0])
-        }
-        MaternNu::SevenHalves => {
-            let a = 7.0_f64.sqrt() * x;
-            stable_nonnegative_poly_times_exp_neg(
-                a,
-                &[0.0, 0.0, -2.0 / 5.0, -2.0 / 5.0, -1.0 / 15.0, 1.0 / 15.0],
-            )
-        }
-        MaternNu::NineHalves => {
-            let a = 9.0_f64.sqrt() * x;
-            stable_nonnegative_poly_times_exp_neg(
-                a,
-                &[
-                    0.0,
-                    0.0,
-                    -2.0 / 7.0,
-                    -2.0 / 7.0,
-                    -3.0 / 35.0,
-                    1.0 / 105.0,
-                    1.0 / 105.0,
-                ],
-            )
-        }
-    };
-    Ok(second)
 }
 
 #[inline(always)]
@@ -2076,8 +1969,6 @@ pub(crate) fn build_matern_operator_penalty_aniso_derivatives(
             )?,
             source: PenaltySource::OperatorMass,
             normalization_scale: c0,
-            kronecker_factors: None,
-            op: None,
         },
         PenaltyCandidate {
             matrix: ConstructiveQuadratic::try_from_dense_psd(
@@ -2086,8 +1977,6 @@ pub(crate) fn build_matern_operator_penalty_aniso_derivatives(
             )?,
             source: PenaltySource::OperatorTension,
             normalization_scale: c1,
-            kronecker_factors: None,
-            op: None,
         },
         PenaltyCandidate {
             matrix: ConstructiveQuadratic::try_from_dense_psd(
@@ -2096,8 +1985,6 @@ pub(crate) fn build_matern_operator_penalty_aniso_derivatives(
             )?,
             source: PenaltySource::OperatorStiffness,
             normalization_scale: c2,
-            kronecker_factors: None,
-            op: None,
         },
     ];
     if let Some((_, _, info)) = op3.as_ref() {
@@ -2109,8 +1996,6 @@ pub(crate) fn build_matern_operator_penalty_aniso_derivatives(
             )?,
             source: PenaltySource::OperatorThirdOrder,
             normalization_scale: c3,
-            kronecker_factors: None,
-            op: None,
         });
     }
     let filtered = filter_penalty_candidates(candidates)?;
@@ -2970,52 +2855,6 @@ pub(crate) fn operator_penalty_candidates_closed_form(
     // `D_q^T D_q` Gram remains the mathematically different object.
     let d = centers.ncols();
 
-    // Threshold for emitting an operator-form handle alongside the dense
-    // matrix. Above this raw kernel size, the closed-form factory attaches
-    // a `ClosedFormPenaltyOperator` so downstream consumers (PCG-against-
-    // implicit-H, Hutchinson EDF) can reuse the operator's matvec without
-    // rebuilding the dense Gram. Below threshold, dense-only is preserved
-    // (Cholesky on the small materialized H is faster).
-    let emit_operator = centers.nrows() > CLOSED_FORM_OPERATOR_THRESHOLD;
-
-    use crate::analytic_penalties::{PenaltyOp, ScaledPenaltyOp};
-
-    // `diagonal_lag` is read ONCE per order, by the caller below, and handed to
-    // both the dense Gram and the operator handle, so the two cannot form a
-    // diagonal on different rules. The read is what refuses a centre set with no
-    // separation, and it happens before either of them is built on it.
-    let make_op = |q: usize, c: f64, diagonal_lag: f64| -> Option<std::sync::Arc<dyn PenaltyOp>> {
-        if !emit_operator {
-            return None;
-        }
-        if !duchon_closed_form_operator_penalty_converges(q, p_order, s_order as f64, d) {
-            return None;
-        }
-        let raw_op = std::sync::Arc::new(
-            crate::basis::closed_form_operator::ClosedFormPenaltyOperator::new(
-                centers,
-                q,
-                p_order,
-                s_order,
-                kappa,
-                aniso_log_scales,
-                kernel_nullspace,
-                polynomial_block_cols,
-                outer_identifiability,
-                diagonal_lag,
-            ),
-        );
-        // The candidate's `matrix` is the closed-form Gram divided by its
-        // Frobenius norm `c`. Wrap in `ScaledPenaltyOp` with factor `1/c`
-        // so `op.as_dense()` matches the candidate's dense matrix.
-        // The raw operator is the un-amplified closed form; the dense matrix
-        // it stands in for is `amp2 · raw / c`.
-        let scale = if c.is_finite() && c > 0.0 { amp2 / c } else { amp2 };
-        let scaled: std::sync::Arc<dyn PenaltyOp> =
-            std::sync::Arc::new(ScaledPenaltyOp::new(raw_op, scale));
-        Some(scaled)
-    };
-
     // Each order is materialized ONLY when its spec is active, so a disabled
     // order never touches its `d_q` operand (lets the caller build `D_q` with
     // `max_op = max active order` and skip the `O(d²)`-row Hessian — the
@@ -3031,16 +2870,12 @@ pub(crate) fn operator_penalty_candidates_closed_form(
             )?,
             source: PenaltySource::OperatorMass,
             normalization_scale: c0,
-            kronecker_factors: None,
-            op: None,
         });
     }
     if matches!(spec.tension, OperatorPenaltySpec::Active { .. }) {
         let tension_closed_form =
             duchon_closed_form_operator_penalty_converges(1, p_order, s_order as f64, d);
-        // Read the diagonal lag before anything is built on it. Outside the
-        // closed-form regime nothing reads it, and `make_op` refuses the handle
-        // on the same predicate, so no lag is derived for a route that has none.
+        // Outside the closed-form regime nothing reads the diagonal lag.
         let tension_lag = if tension_closed_form {
             closed_form_diagonal_lag(centers, 1, p_order, s_order, kappa, aniso_log_scales)?
         } else {
@@ -3063,7 +2898,6 @@ pub(crate) fn operator_penalty_candidates_closed_form(
             symmetrize(&fast_ata(d1))
         };
         let (s1, c1) = normalize_penalty(&s1_raw);
-        let op = make_op(1, c1, tension_lag);
         out.push(PenaltyCandidate {
             matrix: ConstructiveQuadratic::try_from_dense_psd(
                 s1,
@@ -3071,16 +2905,12 @@ pub(crate) fn operator_penalty_candidates_closed_form(
             )?,
             source: PenaltySource::OperatorTension,
             normalization_scale: c1,
-            kronecker_factors: None,
-            op,
         });
     }
     if matches!(spec.stiffness, OperatorPenaltySpec::Active { .. }) {
         let stiffness_closed_form =
             duchon_closed_form_operator_penalty_converges(2, p_order, s_order as f64, d);
-        // Read the diagonal lag before anything is built on it. Outside the
-        // closed-form regime nothing reads it, and `make_op` refuses the handle
-        // on the same predicate, so no lag is derived for a route that has none.
+        // Outside the closed-form regime nothing reads the diagonal lag.
         let stiffness_lag = if stiffness_closed_form {
             closed_form_diagonal_lag(centers, 2, p_order, s_order, kappa, aniso_log_scales)?
         } else {
@@ -3103,7 +2933,6 @@ pub(crate) fn operator_penalty_candidates_closed_form(
             symmetrize(&fast_ata(d2))
         };
         let (s2, c2) = normalize_penalty(&s2_raw);
-        let op = make_op(2, c2, stiffness_lag);
         out.push(PenaltyCandidate {
             matrix: ConstructiveQuadratic::try_from_dense_psd(
                 s2,
@@ -3111,20 +2940,10 @@ pub(crate) fn operator_penalty_candidates_closed_form(
             )?,
             source: PenaltySource::OperatorStiffness,
             normalization_scale: c2,
-            kronecker_factors: None,
-            op,
         });
     }
     Ok(out)
 }
-
-/// Threshold above which the closed-form factory emits an operator-form `op`
-/// handle alongside the dense matrix. Above 1500 raw kernel rows, downstream
-/// consumers (PCG-against-implicit-H, Hutchinson EDF) reuse the operator's
-/// matvec without rebuilding the dense Gram. Below it, only the dense form is
-/// emitted — direct Cholesky on the small materialized H is faster than
-/// PCG-against-implicit-H.
-pub(crate) const CLOSED_FORM_OPERATOR_THRESHOLD: usize = 1500;
 
 /// Pure-Duchon (κ=0 / `length_scale = None`) counterpart of
 /// [`closed_form_operator_penalty_in_total_basis`]. Uses
@@ -3255,8 +3074,6 @@ pub(crate) fn operator_penalty_candidates_closed_form_pure(
             )?,
             source: PenaltySource::OperatorMass,
             normalization_scale: c0,
-            kronecker_factors: None,
-            op: None,
         });
     }
     if matches!(spec.tension, OperatorPenaltySpec::Active { .. }) {
@@ -3282,8 +3099,6 @@ pub(crate) fn operator_penalty_candidates_closed_form_pure(
             )?,
             source: PenaltySource::OperatorTension,
             normalization_scale: c1,
-            kronecker_factors: None,
-            op: None,
         });
     }
     if matches!(spec.stiffness, OperatorPenaltySpec::Active { .. }) {
@@ -3309,8 +3124,6 @@ pub(crate) fn operator_penalty_candidates_closed_form_pure(
             )?,
             source: PenaltySource::OperatorStiffness,
             normalization_scale: c2,
-            kronecker_factors: None,
-            op: None,
         });
     }
     Ok(out)
@@ -3337,66 +3150,7 @@ pub(crate) fn collocation_operator_penalty_candidate(
         matrix: ConstructiveQuadratic::from_energy_factor(d.mapv(|v| v / root_scale), context)?,
         source,
         normalization_scale,
-        kronecker_factors: None,
-        op: None,
     })
-}
-
-/// Mass, tension and stiffness candidates gated by `spec`, followed by the
-/// third-order candidate whenever `third_order_gram` is present (its presence is
-/// the gate: the collocation builder emits it exactly when the kernel admits the
-/// operator).
-pub(crate) fn operator_penalty_candidates_from_collocation(
-    d0: &Array2<f64>,
-    d1: &Array2<f64>,
-    d2: &Array2<f64>,
-    third_order_gram: Option<&Array2<f64>>,
-    spec: &DuchonOperatorPenaltySpec,
-) -> Result<Vec<PenaltyCandidate>, BasisError> {
-    fn collocation_candidate(
-        d: &Array2<f64>,
-        source: PenaltySource,
-        context: &str,
-    ) -> Result<PenaltyCandidate, BasisError> {
-        let (_, normalization_scale) = normalize_penalty(&symmetrize(&fast_ata(d)));
-        collocation_operator_penalty_candidate(d, normalization_scale, source, context)
-    }
-    let mut out = Vec::new();
-    if matches!(spec.mass, OperatorPenaltySpec::Active { .. }) {
-        out.push(collocation_candidate(
-            d0,
-            PenaltySource::OperatorMass,
-            "collocation operator mass penalty",
-        )?);
-    }
-    if matches!(spec.tension, OperatorPenaltySpec::Active { .. }) {
-        out.push(collocation_candidate(
-            d1,
-            PenaltySource::OperatorTension,
-            "collocation operator tension penalty",
-        )?);
-    }
-    if matches!(spec.stiffness, OperatorPenaltySpec::Active { .. }) {
-        out.push(collocation_candidate(
-            d2,
-            PenaltySource::OperatorStiffness,
-            "collocation operator stiffness penalty",
-        )?);
-    }
-    if let Some(gram) = third_order_gram {
-        let (s3, c3) = normalize_penalty(&symmetrize(gram));
-        out.push(PenaltyCandidate {
-            matrix: ConstructiveQuadratic::try_from_dense_psd(
-                s3,
-                "collocation operator third-order penalty",
-            )?,
-            source: PenaltySource::OperatorThirdOrder,
-            normalization_scale: c3,
-            kronecker_factors: None,
-            op: None,
-        });
-    }
-    Ok(out)
 }
 
 /// Select, for each surviving operator penalty, its derivative block out of the
@@ -3739,32 +3493,6 @@ pub(crate) fn matern_realized_centers(
     )
 }
 
-pub(crate) fn build_matern_kernel_penalty(
-    centers: ArrayView2<'_, f64>,
-    length_scale: f64,
-    nu: MaternNu,
-    include_intercept: bool,
-    aniso_log_scales: Option<&[f64]>,
-) -> Result<Array2<f64>, BasisError> {
-    let k = centers.nrows();
-    let total_cols = k + usize::from(include_intercept);
-    let mut center_kernel = Array2::<f64>::zeros((k, k));
-    let axis_scales = aniso_log_scales.map(aniso_axis_scales);
-    fill_symmetric_from_row_kernel(&mut center_kernel, |i, j| {
-        let r = if let Some(scales) = axis_scales.as_deref() {
-            aniso_distance_rows_with_scales(centers, i, centers, j, scales)
-        } else {
-            euclidean_distance_rows(centers, i, centers, j)
-        };
-        matern_kernel_from_distance(r, length_scale, nu)
-    })?;
-    let mut penalty_kernel = Array2::<f64>::zeros((total_cols, total_cols));
-    penalty_kernel
-        .slice_mut(s![0..k, 0..k])
-        .assign(&center_kernel);
-    Ok(penalty_kernel)
-}
-
 /// Compute the spatial identifiability transform for a dense design matrix.
 ///
 /// For the `OrthogonalToParametric` policy the transform orthogonalises `design`
@@ -3806,7 +3534,7 @@ pub(crate) fn spatial_identifiability_transform_from_design_matrix(
         SpatialIdentifiability::None => Ok(None),
         SpatialIdentifiability::OrthogonalToParametric => {
             let c = spatial_parametric_constraint_block(data);
-            let z = orthogonality_transform_for_design(design, c.view(), None)?;
+            let z = orthogonality_transform_for_design(design, c.view())?;
             Ok(Some(z))
         }
         SpatialIdentifiability::FrozenTransform { .. } => {
@@ -3941,23 +3669,11 @@ pub(crate) fn normalize_constructive_penalty_candidate(
     matrix: ConstructiveQuadratic,
     source: PenaltySource,
 ) -> Result<PenaltyCandidate, BasisError> {
-    // Same convention as `normalize_penalty`: only an exactly zero quadratic is
-    // left unnormalized with scale 1.
-    let norm = stable_euclidean_norm(matrix.dense().iter().copied());
-    let (matrix, normalization_scale) = if norm == 0.0 {
-        (matrix, 1.0)
-    } else {
-        (
-            matrix.scaled(1.0 / norm, "normalized constructive function penalty")?,
-            norm,
-        )
-    };
+    let (matrix, normalization_scale) = matrix.normalized();
     Ok(PenaltyCandidate {
         matrix,
         source,
         normalization_scale,
-        kronecker_factors: None,
-        op: None,
     })
 }
 
@@ -4472,11 +4188,14 @@ mod third_order_operator_tests {
         let centers = centers_2d();
         let eta = [0.2, -0.2];
         let sources = |nu: MaternNu, aniso: Option<&[f64]>| -> Vec<PenaltySource> {
-            build_matern_operator_penalty_candidates(centers.view(), 0.8, nu, false, None, aniso)
-                .expect("Matérn operator candidates")
-                .into_iter()
-                .map(|candidate| candidate.source)
-                .collect()
+            matern_operator_penalty_triplet_at_length_scale(
+                centers.view(), None, None, nu, false, aniso, 0.8,
+            )
+            .expect("Matérn operator penalties")
+            .active
+            .into_iter()
+            .map(|penalty| penalty.info.source)
+            .collect()
         };
         assert!(!sources(MaternNu::ThreeHalves, None).contains(&PenaltySource::OperatorThirdOrder));
         assert_eq!(

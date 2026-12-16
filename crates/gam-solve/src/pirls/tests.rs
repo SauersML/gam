@@ -1091,10 +1091,16 @@ mod tests {
 
     #[test]
     pub(crate) fn logit_start_uses_log_odds_prevalence() {
+        let design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![
+            [1.0, 5.0, 0.0],
+            [1.0, 6.0, 1.0],
+            [1.0, 7.0, 0.0],
+            [1.0, 8.0, 1.0]
+        ]));
         let y = array![0.0, 1.0, 1.0, 1.0];
         let w = Array1::ones(4);
         let beta =
-            start_coefficients(3, &ResponseFamily::Binomial, &InverseLink::Standard(StandardLink::Logit), y.view(), w.view());
+            start_coefficients(&design, &ResponseFamily::Binomial, &InverseLink::Standard(StandardLink::Logit), y.view(), w.view());
         let prevalence: f64 = (3.0 + 0.5) / (4.0 + 1.0);
         let expected = (prevalence / (1.0 - prevalence)).ln();
         assert!((beta[0] - expected).abs() < 1e-12);
@@ -1104,10 +1110,16 @@ mod tests {
 
     #[test]
     pub(crate) fn probit_start_uses_standard_normal_quantile() {
+        let design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![
+            [1.0, 5.0, 0.0],
+            [1.0, 6.0, 1.0],
+            [1.0, 7.0, 0.0],
+            [1.0, 8.0, 1.0]
+        ]));
         let y = array![0.0, 1.0, 1.0, 1.0];
         let w = Array1::ones(4);
         let beta =
-            start_coefficients(3, &ResponseFamily::Binomial, &InverseLink::Standard(StandardLink::Probit), y.view(), w.view());
+            start_coefficients(&design, &ResponseFamily::Binomial, &InverseLink::Standard(StandardLink::Probit), y.view(), w.view());
         let prevalence: f64 = (3.0 + 0.5) / (4.0 + 1.0);
         let log_odds = (prevalence / (1.0 - prevalence)).ln();
         let expected =
@@ -1116,6 +1128,23 @@ mod tests {
         assert!((beta[0] - expected).abs() < 1e-12);
         assert_eq!(beta[1], 0.0);
         assert_eq!(beta[2], 0.0);
+    }
+
+    /// `y ~ 0 + year`: column zero is a covariate near 2020, and the log of the mean count as its
+    /// coefficient would start every row at a predictor in the thousands.
+    #[test]
+    pub(crate) fn a_start_without_an_intercept_is_the_constant_mean_on_every_row() {
+        let years = array![[2019.0, 1.0], [2020.0, 0.0], [2021.0, 0.0], [2022.0, 1.0]];
+        let design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(years.clone()));
+        let y = array![3.0, 5.0, 4.0, 8.0];
+        let w = array![1.0, 2.0, 0.5, 4.0];
+        let beta =
+            start_coefficients(&design, &ResponseFamily::Poisson, &InverseLink::Standard(StandardLink::Log), y.view(), w.view());
+        let log_mean = (y.dot(&w) / w.sum()).ln();
+        for start in years.dot(&beta) {
+            assert!((start / log_mean - 1.0).abs() < 1e-3, "start {start}, log mean {log_mean}");
+        }
+        assert_eq!(beta[1], 0.0);
     }
 
     #[test]
@@ -1225,7 +1254,6 @@ mod tests {
                     total_dim: p,
                     nullity: p - rank,
                     positive_eigenvalues: vec![1.0; rank],
-                    op: None,
                 }
             })
             .collect();
@@ -1322,7 +1350,6 @@ mod tests {
             total_dim: p,
             nullity: 1,
             positive_eigenvalues: vec![1.0; groups],
-            op: None,
         }];
         let fit = |x: DesignMatrix| {
             fit_at_rho(x, &y, ResponseFamily::Gaussian, StandardLink::Log, &ridge, &array![0.0])
@@ -1414,7 +1441,7 @@ mod tests {
     #[test]
     pub(crate) fn sparse_native_reparam_preserves_declared_penalty() {
         use gam_terms::construction::{
-            CanonicalPenalty, EngineDims, stable_reparameterization_original_frame,
+            CanonicalPenalty, PenaltyFrame, stable_reparameterization,
         };
         use ndarray::array;
 
@@ -1422,13 +1449,9 @@ mod tests {
         let root = array![[1.0, 0.0]];
         let canonical = vec![CanonicalPenalty::from_dense_root(root, p)];
         let lambdas = [3.0f64];
-        let result = stable_reparameterization_original_frame(
-            &canonical,
-            &lambdas,
-            EngineDims::new(p, canonical.len()),
-            None,
-        )
-        .expect("declared penalty must reparameterize");
+        let result =
+            stable_reparameterization(&canonical, &lambdas, p, None, PenaltyFrame::Original)
+                .expect("declared penalty must reparameterize");
 
         let gram = result.e_transformed.t().dot(&result.e_transformed);
         for (actual, expected) in gram.iter().zip(result.s_transformed.iter()) {
@@ -2854,7 +2877,6 @@ mod tests {
                     nullity: 0,
                     local: local.into_shared(),
                     positive_eigenvalues: Vec::new(),
-                    op: None,
                 }
             })
             .collect();
@@ -2976,7 +2998,6 @@ mod tests {
             total_dim: 2,
             nullity: 2,
             positive_eigenvalues: Vec::new(),
-            op: None,
         }];
         let link = InverseLink::Standard(StandardLink::Identity);
         let config = PirlsConfig {
@@ -3106,7 +3127,6 @@ mod tests {
                     nullity: 0,
                     local: local.into_shared(),
                     positive_eigenvalues: Vec::new(),
-                    op: None,
                 }
             })
             .collect();
@@ -4774,7 +4794,6 @@ mod root_cause_tests {
                     nullity: 0,
                     local: local.into_shared(),
                     positive_eigenvalues: Vec::new(),
-                    op: None,
                 }
             })
             .collect();
@@ -4840,7 +4859,6 @@ mod root_cause_tests {
                     total_dim: 3,
                     nullity: 2,
                     positive_eigenvalues: Vec::new(),
-                    op: None,
                 }
             })
             .collect();
@@ -4948,7 +4966,6 @@ mod root_cause_tests {
                         nullity: 0,
                         local: local.into_shared(),
                         positive_eigenvalues: Vec::new(),
-                        op: None,
                     }
                 })
                 .collect();
@@ -5075,7 +5092,6 @@ mod root_cause_tests {
             total_dim: p,
             nullity: 0,
             positive_eigenvalues: Vec::new(),
-            op: None,
         }];
         let config = PirlsConfig {
             likelihood: GlmLikelihoodSpec::canonical(LikelihoodSpec::new(

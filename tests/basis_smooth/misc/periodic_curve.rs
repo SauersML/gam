@@ -51,7 +51,6 @@ fn periodic_bspline_terms_build_with_cyclic_penalty() {
             },
         },
         shape: ShapeConstraint::None.into(),
-        joint_null_rotation: None,
     };
     let mut spec = TermCollectionSpec {
         linear_terms: vec![],

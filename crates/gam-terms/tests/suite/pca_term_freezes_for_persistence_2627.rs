@@ -4,10 +4,9 @@
 //! its fit-time metadata, so save → load → predict rebuilds the training design.
 //! The freezer had no Pca arm, so every Pca term reached the catch-all
 //! "smooth metadata/spec type mismatch while freezing term" refusal and no
-//! `pca()` fit could be assembled (examples/lazy_pca_basis_demo.py, census
-//! 1145256). A frozen centred eager term must carry the TRAINING mean: a rebuild
-//! over a few rows then reproduces those rows of the training design instead of
-//! recentring on the subset.
+//! `pca()` fit could be assembled. A frozen centred term must carry the TRAINING
+//! mean: a rebuild over a few rows then reproduces those rows of the training
+//! design instead of recentring on the subset.
 
 use gam_terms::basis::BasisMetadata;
 use gam_terms::smooth::{
@@ -31,7 +30,7 @@ fn covariates() -> Array2<f64> {
     })
 }
 
-fn eager_pca_spec() -> TermCollectionSpec {
+fn pca_spec() -> TermCollectionSpec {
     // Orthonormal directions over the three covariates (one row per covariate).
     let directions = Array2::from_shape_vec((3, 2), vec![0.6, 0.0, 0.8, 0.0, 0.0, 1.0])
         .expect("3x2 principal directions");
@@ -40,40 +39,36 @@ fn eager_pca_spec() -> TermCollectionSpec {
         random_effect_terms: vec![],
         smooth_terms: vec![SmoothTermSpec {
             frozen_parametric_residualization: None,
-            name: "pca_eager".to_string(),
+            name: "pca".to_string(),
             basis: SmoothBasisSpec::Pca {
                 feature_cols: vec![0, 1, 2],
                 basis_matrix: directions,
                 centered: true,
                 center_mean: None,
-                pca_basis_path: None,
-                chunk_size: 32,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     }
 }
 
 #[test]
-fn an_eager_pca_term_freezes_its_training_centering_2627() {
+fn a_pca_term_freezes_its_training_centering_2627() {
     let data = covariates();
-    let spec = eager_pca_spec();
+    let spec = pca_spec();
     let training = build_term_collection_design(data.view(), &spec).expect("fit-time pca design");
     let BasisMetadata::Pca {
         center_mean: Some(training_mean),
         ..
     } = &training.smooth.terms[0].metadata
     else {
-        panic!("a centred eager pca term records its training mean in its metadata");
+        panic!("a centred pca term records its training mean in its metadata");
     };
 
     let frozen = freeze_term_collection_from_design(&spec, &training)
         .expect("a pca term must freeze for persistence");
     let SmoothBasisSpec::Pca {
         center_mean,
-        pca_basis_path,
         ..
     } = &frozen.smooth_terms[0].basis
     else {
@@ -83,10 +78,6 @@ fn an_eager_pca_term_freezes_its_training_centering_2627() {
         center_mean.as_ref(),
         Some(training_mean),
         "the frozen term carries the training mean"
-    );
-    assert!(
-        pca_basis_path.is_none(),
-        "an eager pca term has no score file to depend on"
     );
 
     let rows = 5;

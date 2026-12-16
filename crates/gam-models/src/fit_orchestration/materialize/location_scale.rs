@@ -6,7 +6,7 @@ pub(crate) fn materialize_location_scale<'a>(
     col_map: &HashMap<String, usize>,
     config: &FitConfig,
 ) -> Result<MaterializedModel<'a>, WorkflowError> {
-    reject_unrealized_precision_priors(config, "location-scale (noise_formula) models", false)?;
+    reject_unrealized_precision_priors(config, "location-scale (noise_formula) models")?;
     let noise_formula = config
         .noise_formula
         .as_deref()

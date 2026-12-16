@@ -42,7 +42,7 @@ struct RequestFacts {
     /// The time basis the fit was materialized on, so the saved model names that
     /// basis and anchor instead of deriving them a second time (#2470).
     survival_time_basis: Option<SavedSurvivalTimeBasis>,
-    /// The columns of the first smooth: the whole model of an exact fast path.
+    /// The columns of the first smooth: the whole model of a residual cascade.
     smooth_columns: Vec<usize>,
 }
 
@@ -208,12 +208,7 @@ fn fit_to_certified_resolution(
     if config.warm_start.is_some() && expectile_levels_for_config(config)?.is_some() {
         return Err(warm_start_refused("an expectile fit"));
     }
-    let start = FitConfig {
-        adaptive_resolution: Some(Vec::new()),
-        ..config.clone()
-    };
-    let first = fit_once(&formula, data, &start)?;
-    let mut fitted = finish_adaptive_spatial_fit(&formula, data, start, first)?;
+    let mut fitted = fit_at_certified_resolution(&formula, data, config)?;
     report_warm_start(config, &mut fitted.inference_notes)?;
     Ok(fitted)
 }
@@ -363,11 +358,8 @@ fn fit_standard(
         Some(fit) => fit,
         None => fit_standard_past_exact_gaussian_boundary(request, realized_design)?,
     };
-    let tests = drivers::variance_component_test_records(&fit.design, &fit.fit);
-    fit.fit.artifacts.random_effect_tests = tests.random_effect;
-    fit.fit.artifacts.linear_term_tests = tests.linear_term;
     fit.basis_adequacy = drivers::basis_adequacy_report(
-        frame.view(),
+        frame,
         &fit.design,
         &fit.resolvedspec,
         &fit.fit,
@@ -501,7 +493,7 @@ fn recorded<T>(fact: Option<T>, name: &str) -> Result<T, WorkflowError> {
     })
 }
 
-/// The header names of an exact fast path's one smooth.
+/// The header names of a residual cascade's one smooth.
 fn smooth_column_names(
     saved: &RequestFacts,
     data: &Dataset,

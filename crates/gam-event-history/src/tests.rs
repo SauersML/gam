@@ -1056,9 +1056,7 @@ fn linear_spec() -> TermCollectionSpec {
     TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "x".to_string(),
-            feature_col: 0,
             feature_cols: vec![0],
-            categorical_levels: Vec::new(),
             double_penalty: false,
             coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,
@@ -1383,7 +1381,7 @@ fn formula_right_hand_side_resolves_against_the_node_columns() {
     )
     .expect("spec");
     assert_eq!(spec.linear_terms.len(), 1);
-    assert_eq!(spec.linear_terms[0].feature_col, 0);
+    assert_eq!(spec.linear_terms[0].feature_cols, [0]);
     assert_eq!(spec.smooth_terms.len(), 1);
     assert!(
         notes.advisories.is_empty(),
@@ -1435,8 +1433,7 @@ fn a_basis_built_differently_from_its_formula_is_recorded_per_mark_4002() {
         .expect("a capped basis still builds");
     assert_eq!(notes.advisories.len(), 1, "{notes:?}");
     assert!(
-        notes.advisories[0].contains("cubic-regression")
-            && notes.advisories[0].contains("from k=10 to k=5"),
+        notes.advisories[0].contains("cubic regression spline reduced from k=10 to k=5"),
         "{notes:?}"
     );
 

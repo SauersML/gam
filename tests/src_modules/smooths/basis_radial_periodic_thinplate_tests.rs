@@ -361,20 +361,8 @@ fn duchon_sae_atom_higher_jets_and_penalty_match_the_design() {
 }
 
 fn evaluate_splines_at_point(x: f64, degree: usize, knots: ArrayView1<f64>) -> Array1<f64> {
-    let num_knots = knots.len();
-    let num_basis = num_knots - degree - 1;
-    let mut basisvalues = Array1::zeros(num_basis);
-    let mut scratch = internal::BsplineScratch::new(degree);
-    internal::evaluate_splines_at_point_into(
-        x,
-        degree,
-        knots,
-        basisvalues
-            .as_slice_mut()
-            .expect("basis row should be contiguous"),
-        &mut scratch,
-    );
-    basisvalues
+    let rows = BsplineRows::new(knots, degree, 0).expect("valid knots");
+    rows.dense(ndarray::aview1(&[x])).row(0).to_owned()
 }
 
 #[test]
@@ -1214,7 +1202,7 @@ fn test_build_bspline_basis_1d_double_penalty() {
     // (never inflate) the null space (#1266), and with rank(S_c)+rank(P) = 8+1 = 9
     // every direction is penalized once.
     let summed = s_c + p_null;
-    let joint_rank = analyze_penalty_block_with_op(&summed, None)
+    let joint_rank = analyze_penalty_block(&summed)
         .unwrap_or_else(|e| panic!("assembled double penalty analyzes failed: {e:?}"))
         .rank;
     assert_eq!(joint_rank, p_constrained);
@@ -1325,9 +1313,9 @@ fn assert_double_penalty_projector_contract(
     let p_null = &result.active_penalties[1].matrix;
     let p_constrained = result.design.ncols();
 
-    let s_c_block = analyze_penalty_block_with_op(s_c, None)
+    let s_c_block = analyze_penalty_block(s_c)
         .unwrap_or_else(|e| panic!("{label}: S_c analyzes failed: {e:?}"));
-    let p_block = analyze_penalty_block_with_op(p_null, None)
+    let p_block = analyze_penalty_block(p_null)
         .unwrap_or_else(|e| panic!("{label}: P analyzes failed: {e:?}"));
 
     assert_eq!(
@@ -1368,7 +1356,7 @@ fn assert_double_penalty_projector_contract(
     // The two blocks together leave NO unpenalized direction: rank(S_c)+rank(P)
     // = p_constrained, the clean partition that lets REML shrink (#1266).
     let summed = s_c + p_null;
-    let joint_rank = analyze_penalty_block_with_op(&summed, None)
+    let joint_rank = analyze_penalty_block(&summed)
         .unwrap_or_else(|e| panic!("{label}: summed penalty analyzes failed: {e:?}"))
         .rank;
     assert_eq!(
@@ -2536,63 +2524,6 @@ fn test_first_derivative_uses_one_sided_endpoint_limits() {
 }
 
 #[test]
-fn test_sparse_derivatives_use_boundary_slope_outside_domain() {
-    let knots = array![0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0, 4.0, 4.0];
-    let degree = 3usize;
-    let support = degree + 1;
-    let mut scratch = BasisEvalScratch::new(degree);
-    let mut d1 = vec![0.0; support];
-    let mut d2 = vec![0.0; support];
-    let mut d1_left = vec![0.0; support];
-    let mut d1_right = vec![0.0; support];
-
-    let start_left = evaluate_splines_derivative_sparse_into(
-        0.0,
-        degree,
-        knots.view(),
-        &mut d1_left,
-        &mut scratch,
-    );
-    let start =
-        evaluate_splines_derivative_sparse_into(-10.0, degree, knots.view(), &mut d1, &mut scratch);
-    assert_eq!(start, start_left);
-    for i in 0..support {
-        assert_abs_diff_eq!(d1[i], d1_left[i], epsilon = 1e-12);
-    }
-
-    let start_right = evaluate_splines_derivative_sparse_into(
-        4.0,
-        degree,
-        knots.view(),
-        &mut d1_right,
-        &mut scratch,
-    );
-    let start =
-        evaluate_splines_derivative_sparse_into(10.0, degree, knots.view(), &mut d1, &mut scratch);
-    assert_eq!(start, start_right);
-    for i in 0..support {
-        assert_abs_diff_eq!(d1[i], d1_right[i], epsilon = 1e-12);
-    }
-
-    evaluate_splinessecond_derivative_sparse_into(
-        -10.0,
-        degree,
-        knots.view(),
-        &mut d2,
-        &mut scratch,
-    );
-    assert!(d2.iter().all(|v| v.abs() < 1e-12));
-    evaluate_splinessecond_derivative_sparse_into(
-        10.0,
-        degree,
-        knots.view(),
-        &mut d2,
-        &mut scratch,
-    );
-    assert!(d2.iter().all(|v| v.abs() < 1e-12));
-}
-
-#[test]
 fn test_create_basis_ispline_boundaryrows() {
     let knots = array![0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 3.0, 3.0];
     let degree = 1usize;
@@ -2688,10 +2619,10 @@ fn test_non_bspline_derivative_orders_are_rejected() {
         2,
         BasisOptions {
             derivative_order: 1,
-            basis_family: BasisFamily::MSpline,
+            basis_family: BasisFamily::ISpline,
         },
     )
-    .expect_err("MSpline derivative order should be rejected");
+    .expect_err("I-spline derivative order should be rejected");
     assert!(matches!(err, BasisError::InvalidInput(_)));
 }
 
@@ -3052,32 +2983,6 @@ fn test_invalid_knot_vector_monotonicity_and_finiteness() {
 }
 
 #[test]
-fn test_fourth_derivative_matches_finite_difference() {
-    let knots = array![0.0, 0.0, 0.0, 0.0, 0.0, 0.3, 0.6, 1.0, 1.0, 1.0, 1.0, 1.0];
-    let degree = 4;
-    let num_basis = knots.len() - degree - 1;
-    let mut d4 = vec![0.0; num_basis];
-
-    let x = 0.47;
-    let h = 1e-4;
-
-    evaluate_bspline_fourth_derivative_scalar(x, knots.view(), degree, &mut d4)
-        .expect("fourth derivative");
-
-    gam_linalg_test_support::assert_central_difference_array!(
-        x,
-        h,
-        |x_eval| {
-            let mut v = vec![0.0; num_basis];
-            evaluate_bsplinethird_derivative_scalar(x_eval, knots.view(), degree, &mut v).unwrap();
-            v
-        },
-        d4,
-        3e-2
-    );
-}
-
-#[test]
 fn test_greville_abscissae_cubic() {
     // Uniform cubic spline on [0, 1] with 1 internal knot at 0.5
     // Knot vector: [0, 0, 0, 0, 0.5, 1, 1, 1, 1] (9 knots)
@@ -3109,7 +3014,7 @@ fn test_geometric_constraint_transform_orthogonality() {
     let knots = array![0.0, 0.0, 0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0, 1.0, 1.0];
     let degree = 3;
 
-    let z = compute_geometric_constraint_transform(&knots, degree)
+    let z = compute_geometric_constraint_transform(&knots, degree, None)
         .expect("should compute transform");
 
     let g = compute_greville_abscissae(&knots, degree)
@@ -3163,8 +3068,9 @@ fn test_orthogonality_transform_handles_heavily_collinear_design() {
         }
     }
     let c = Array2::<f64>::ones((n, 1));
-    let (constrained, z) = applyweighted_orthogonality_constraint(basis.view(), c.view(), None)
+    let z = orthogonality_transform_from_cross_and_gram(&basis.t().dot(&c), &fast_ata(&basis))
         .expect("constraint nullspace must exist when k > q, regardless of design conditioning");
+    let constrained = basis.dot(&z);
 
     let cross = constrained.t().dot(&c);
     let max_violation = cross.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
@@ -3193,7 +3099,7 @@ fn test_geometric_constraint_transform_dimensions() {
             knots[degree + 1 + i] = (i + 1) as f64 / (n_internal + 1) as f64;
         }
 
-        let z = compute_geometric_constraint_transform(&knots, degree)
+        let z = compute_geometric_constraint_transform(&knots, degree, None)
             .expect("should compute transform");
 
         let n_basis = n_knots - degree - 1;
@@ -3913,6 +3819,18 @@ fn assert_matrix_close(lhs: &Array2<f64>, rhs: &Array2<f64>, tol: f64) {
     );
 }
 
+/// Coincident centres have no distance at which the diagonal of the closed-form Gram
+/// can be read, and the error says so.
+#[test]
+fn closed_form_diagonal_refuses_centres_without_separation() {
+    let coincident = Array2::<f64>::from_elem((5, 2), 0.3);
+    let refusal = closed_form_diagonal_lag(coincident.view(), 1, 2, 1, 0.0, None)
+        .expect_err("coincident centres have no lag");
+    assert!(refusal.to_string().contains("no separation"), "{refusal}");
+    let separated = Array2::from_shape_fn((5, 2), |(i, j)| 0.1 + 0.17 * (i * (j + 1)) as f64);
+    assert!(closed_form_diagonal_lag(separated.view(), 1, 2, 1, 0.0, None).is_ok());
+}
+
 #[test]
 fn test_hybrid_duchon_candidate_factory_admits_log_riesz_closed_form() {
     // (d=4, m=1, s=2, q=1) is an even-dimensional log-Riesz case:
@@ -4341,63 +4259,6 @@ fn duchon_nullspace_from_test_m(m: usize) -> DuchonNullspaceOrder {
 }
 
 #[test]
-fn filter_penalty_candidates_preserves_matching_kronecker_factors() {
-    let s = array![[1.0, -1.0], [-1.0, 1.0]];
-    let identity = Array2::<f64>::eye(2);
-    let kron = gam_problem::penalty_matrix::kronecker_product(&s, &identity);
-    let filtered = filter_penalty_candidates(vec![PenaltyCandidate {
-        matrix: ConstructiveQuadratic::try_from_dense_psd(kron, "matching Kronecker test penalty")
-            .expect("PSD Kronecker penalty"),
-        source: PenaltySource::TensorMarginal {
-            dim: 0,
-            range_margins: vec![],
-        },
-        normalization_scale: 1.0,
-        kronecker_factors: Some(vec![s.clone(), identity.clone()]),
-        op: None,
-    }])
-    .expect("matching Kronecker factors should be retained");
-
-    assert_eq!(filtered.active.len(), 1);
-    assert!(filtered.dropped.is_empty());
-    assert!(filtered.active[0].info.kronecker_factors.is_some());
-}
-
-#[test]
-fn filter_penalty_candidates_drops_stale_kronecker_factors_after_projection() {
-    let s = array![[1.0, -1.0], [-1.0, 1.0]];
-    let identity = Array2::<f64>::eye(2);
-    let kron = gam_problem::penalty_matrix::kronecker_product(&s, &identity);
-    let z = array![
-        [1.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0],
-        [0.0, 0.0, 1.0],
-        [1.0, 1.0, 1.0]
-    ];
-    let raw = ConstructiveQuadratic::try_from_dense_psd(kron, "raw Kronecker test penalty")
-        .expect("PSD Kronecker penalty");
-    let gauge = gam_problem::Gauge::from_block_transforms(&[z]);
-    let projected = raw
-        .restricted(&gauge, "projected Kronecker test penalty")
-        .expect("constructive projection");
-    let filtered = filter_penalty_candidates(vec![PenaltyCandidate {
-        matrix: projected,
-        source: PenaltySource::TensorMarginal {
-            dim: 0,
-            range_margins: vec![],
-        },
-        normalization_scale: 1.0,
-        kronecker_factors: Some(vec![s, identity]),
-        op: None,
-    }])
-    .expect("projected penalty should still analyze");
-
-    assert_eq!(filtered.active.len(), 1);
-    assert!(filtered.dropped.is_empty());
-    assert!(filtered.active[0].info.kronecker_factors.is_none());
-}
-
-#[test]
 fn test_pairwise_distance_bounds_helper() {
     let pts = array![[0.0, 0.0], [3.0, 4.0], [6.0, 8.0]];
     let (r_min, r_max) = pairwise_distance_bounds(pts.view())
@@ -4775,7 +4636,6 @@ fn test_matern_center_sum_tozero_produces_kernel_transform() {
         length_scale: MaternLengthScale::fixed(0.7),
         nu: MaternNu::FiveHalves,
         include_intercept: false,
-        double_penalty: false,
         identifiability: MaternIdentifiability::CenterSumToZero,
         aniso_log_scales: None,
     };
@@ -4812,7 +4672,6 @@ fn test_matern_operator_penalties_follow_rkhs_smoothness() {
             length_scale: MaternLengthScale::fixed(0.4),
             nu,
             include_intercept: false,
-            double_penalty: false,
             identifiability: MaternIdentifiability::None,
             aniso_log_scales: None,
         };
@@ -4877,7 +4736,6 @@ fn test_matern_overspecified_centers_yield_full_rank_basis() {
         length_scale: MaternLengthScale::fixed(3.0),
         nu: MaternNu::FiveHalves,
         include_intercept: false,
-        double_penalty: false,
         identifiability: MaternIdentifiability::None,
         aniso_log_scales: None,
     };
@@ -4912,7 +4770,6 @@ fn test_matern_include_intercept_keeps_single_unpenalized_dimension() {
         length_scale: MaternLengthScale::fixed(1.1),
         nu: MaternNu::ThreeHalves,
         include_intercept: true,
-        double_penalty: false,
         identifiability: MaternIdentifiability::CenterSumToZero,
         aniso_log_scales: None,
     };
@@ -4921,58 +4778,6 @@ fn test_matern_include_intercept_keeps_single_unpenalized_dimension() {
     // (k-1) constrained kernel cols + explicit intercept.
     assert_eq!(out.design.ncols(), centers.nrows());
     assert_eq!(out.active_penalties.len(), 3);
-}
-
-#[test]
-fn test_matern_double_penalty_omits_structurally_absent_nullspace_block_without_intercept() {
-    let data = array![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [0.4, 0.7]];
-    let centers = array![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
-    let spec = MaternBasisSpec {
-        periodic: None,
-        center_strategy: CenterStrategy::UserProvided(centers),
-        length_scale: MaternLengthScale::fixed(1.1),
-        nu: MaternNu::ThreeHalves,
-        include_intercept: false,
-        double_penalty: true,
-        identifiability: MaternIdentifiability::CenterSumToZero,
-        aniso_log_scales: None,
-    };
-    let out = build_matern_basis(data.view(), &spec)
-        .expect("Matérn basis should build");
-    assert_eq!(out.active_penalties.len(), 1);
-    assert!(out.dropped_penalties.is_empty());
-    assert!(matches!(
-        out.active_penalties[0].info.source,
-        PenaltySource::Primary
-    ));
-}
-
-#[test]
-fn test_matern_double_penalty_keeps_intercept_shrinkage_block() {
-    let data = array![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [0.4, 0.7]];
-    let centers = array![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
-    let spec = MaternBasisSpec {
-        periodic: None,
-        center_strategy: CenterStrategy::UserProvided(centers),
-        length_scale: MaternLengthScale::fixed(1.1),
-        nu: MaternNu::ThreeHalves,
-        include_intercept: true,
-        double_penalty: true,
-        identifiability: MaternIdentifiability::CenterSumToZero,
-        aniso_log_scales: None,
-    };
-    let out = build_matern_basis(data.view(), &spec)
-        .expect("Matérn basis should build");
-    assert_eq!(out.active_penalties.len(), 2);
-    assert!(out.dropped_penalties.is_empty());
-    assert!(matches!(
-        out.active_penalties[0].info.source,
-        PenaltySource::Primary
-    ));
-    assert!(matches!(
-        out.active_penalties[1].info.source,
-        PenaltySource::DoublePenaltyNullspace
-    ));
 }
 
 /// #1090: a FrozenTransform Matérn build replays a fit whose centers and
@@ -5003,7 +4808,6 @@ fn matern_frozen_transform_skips_rank_reduction_on_degenerate_cloud() {
         length_scale: MaternLengthScale::fixed(1.1),
         nu: MaternNu::ThreeHalves,
         include_intercept: false,
-        double_penalty: false,
         identifiability: MaternIdentifiability::FrozenTransform {
             transform: z.clone(),
         },
@@ -5064,7 +4868,6 @@ fn matern_cold_zero_rank_cloud_fails_loudly() {
         length_scale: MaternLengthScale::fixed(1.0e-3),
         nu: MaternNu::FiveHalves,
         include_intercept: false,
-        double_penalty: false,
         identifiability: MaternIdentifiability::None,
         aniso_log_scales: None,
     };

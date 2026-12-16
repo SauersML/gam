@@ -70,7 +70,7 @@ fn try_build_spatial_term_log_kappa_derivative(
         // (`try_build_spatial_term_log_kappa_aniso_derivativeinfos`):
         // `spatial_term_uses_per_axis_psi` is true for every enrolled
         // measure-jet term, so this isotropic path only sees unenrolled
-        // terms (`measure_jet_enrolls_psi` = false), which expose no ψ bundle.
+        // terms (`measure_jet_psi_dim` = 0), which expose no ψ bundle.
         SmoothBasisSpec::MeasureJet { .. } => return Ok(None),
         SmoothBasisSpec::Matern {
             feature_cols,
@@ -93,20 +93,6 @@ fn try_build_spatial_term_log_kappa_derivative(
                         .standardized_value(),
                 );
             }
-            // The realized Matérn DESIGN penalty is ALWAYS the operator-collocation
-            // {mass, tension, stiffness} triplet — the term-collection assembler
-            // overrides whatever `double_penalty` produced at the basis level with
-            // `matern_operator_penalty_triplet_from_metadata` (see
-            // `gam_terms::smooth::term_specs`, "The Matérn design ALWAYS uses the
-            // operator-collocation … triplet"; #1074/#1270). The ψ=log κ outer
-            // gradient must differentiate the SAME penalty the REML cost is built
-            // on, so the derivative is forced onto the operator-triplet path here.
-            // Honoring `double_penalty: true` instead returned the kernel-Gram
-            // double-penalty ψ-derivatives — a penalty the design does NOT carry —
-            // which desynced the analytic iso-κ gradient from the cost's FD and
-            // stalled the κ-optimizer at its iteration cap with a large residual
-            // gradient (#1122). `double_penalty: false` reproduces the operator
-            // triplet exactly (verified: the 2-D iso-κ FD matches to ~1e-9).
             // The jet is built in the FITTED coefficient chart. The incremental
             // realizer hands this builder a spec whose identifiability the freeze
             // wrote in the TERM-LOCAL chart `z_local` (gam#2760, #3001) so that a design
@@ -130,7 +116,6 @@ fn try_build_spatial_term_log_kappa_derivative(
                     transform: transform.clone(),
                 };
             }
-            spec_local.double_penalty = false;
             build_matern_basis_log_kappa_derivatives(x.view(), &spec_local)
                 .map_err(EstimationError::from)?
         }
@@ -186,8 +171,6 @@ fn try_build_spatial_term_log_kappa_derivative(
         SmoothBasisSpec::BSpline1D { .. }
         | SmoothBasisSpec::TensorBSpline { .. }
         | SmoothBasisSpec::ByVariable { .. }
-        | SmoothBasisSpec::FactorSumToZero { .. }
-        | SmoothBasisSpec::BySmooth { .. }
         | SmoothBasisSpec::FactorSmooth { .. }
         | SmoothBasisSpec::Pca { .. } => {
             return Ok(None);
@@ -196,52 +179,16 @@ fn try_build_spatial_term_log_kappa_derivative(
     let mut implicit_operator = derivative_bundle.implicit_operator;
     let BasisPsiDerivativeResult {
         design_derivative: mut local_x_psi,
-        penalties_derivative: mut local_s_psi,
+        penalties_derivative: local_s_psi,
         implicit_operator: local_implicit_first_unused,
     } = derivative_bundle.first;
     let BasisPsiSecondDerivativeResult {
         designsecond_derivative: mut local_x_psi_psi,
-        penaltiessecond_derivative: mut local_s_psi_psi,
+        penaltiessecond_derivative: local_s_psi_psi,
         implicit_operator: local_implicit_second_unused,
     } = derivative_bundle.second;
     assert!(local_implicit_first_unused.is_none());
     assert!(local_implicit_second_unused.is_none());
-
-    if let Some(rotation) = smooth_term.joint_null_rotation.as_ref() {
-        let q = &rotation.rotation;
-        if let Some(op) = implicit_operator.take() {
-            implicit_operator = Some(op.append_full_transform(q).map_err(EstimationError::from)?);
-        } else {
-            if local_x_psi.ncols() != q.nrows() || local_x_psi_psi.ncols() != q.nrows() {
-                return Ok(None);
-            }
-            local_x_psi = fast_ab(&local_x_psi, q);
-            local_x_psi_psi = fast_ab(&local_x_psi_psi, q);
-        }
-        let rotate_penalty = |s_local: Array2<f64>| -> Option<Array2<f64>> {
-            if s_local.nrows() != q.nrows() || s_local.ncols() != q.nrows() {
-                return None;
-            }
-            let qt_s = gam_linalg::faer_ndarray::fast_atb(q, &s_local);
-            Some(gam_linalg::faer_ndarray::fast_ab(&qt_s, q))
-        };
-        let Some(rotated_s_psi) = local_s_psi
-            .into_iter()
-            .map(|s| rotate_penalty(s))
-            .collect::<Option<Vec<_>>>()
-        else {
-            return Ok(None);
-        };
-        local_s_psi = rotated_s_psi;
-        let Some(rotated_s_psi_psi) = local_s_psi_psi
-            .into_iter()
-            .map(|s| rotate_penalty(s))
-            .collect::<Option<Vec<_>>>()
-        else {
-            return Ok(None);
-        };
-        local_s_psi_psi = rotated_s_psi_psi;
-    }
 
     // gam#2760: the collection owns a FIXED row-space constraint `C`, while
     // its per-realization coefficient whitening is only a coordinate chart.

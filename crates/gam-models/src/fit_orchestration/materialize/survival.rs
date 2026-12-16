@@ -267,8 +267,9 @@ fn refuse_what_the_likelihood_does_not_read(
             return Err(WorkflowError::InvalidConfig { reason });
         }
     }
-    let one_hazard = matches!(mode, Transformation | Weibull);
-    reject_unrealized_precision_priors(config, &chosen, one_hazard)?;
+    if !matches!(mode, Transformation | Weibull) {
+        reject_unrealized_precision_priors(config, &chosen)?;
+    }
     if !matches!(mode, LocationScale | MarginalSlope) {
         refuse_link_spellings(parsed.linkspec.as_ref(), config, &chosen)?;
     }

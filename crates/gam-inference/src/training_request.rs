@@ -1,5 +1,5 @@
 //! The training problem of a saved model, set up again from its training rows for the statistics
-//! that a fit does not keep: likelihood-ratio tests, the profile of a curvature, row scores.
+//! that a fit does not keep: the profile of a curvature, row scores.
 
 use gam_data::EncodedDataset;
 use gam_models::fit_orchestration::{FitConfig, FitRequest, StandardFitRequest, materialize};

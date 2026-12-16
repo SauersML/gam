@@ -156,6 +156,14 @@ pub(crate) fn materialize_standard<'a>(
         },
     );
     options.resource_policy = policy.clone();
+    // A Gaussian identity fit is exact in its coefficients, so its evidence is
+    // the fit it returns.
+    options.evidence_only = config.evidence_only
+        && !family.is_gaussian_identity()
+        && spec
+            .smooth_terms
+            .iter()
+            .any(|term| gam_terms::smooth::adaptive_refinement_can_nest(&term.basis));
     let kappa_options = config.spatial_optimization.clone();
 
     let wiggle = match linkwiggle {
@@ -197,18 +205,7 @@ pub(crate) fn materialize_standard<'a>(
     };
     if wiggle.is_some() {
         // The second stage refits the mean jointly with the link and reads neither.
-        reject_unrealized_precision_priors(config, "a flexible link", false)?;
-    }
-    // Groups address the penalty blocks of one realized design.
-    if !config.coefficient_groups.is_empty()
-        && kappa_options.enabled
-        && !drivers::spatial_length_scale_term_indices(&spec).is_empty()
-    {
-        inference_notes.advise(
-            "coefficient_groups fit spatial smooths at their starting length scale; it is not \
-             optimized"
-                .to_string(),
-        );
+        reject_unrealized_precision_priors(config, "a flexible link")?;
     }
 
     Ok(MaterializedModel {
@@ -223,7 +220,6 @@ pub(crate) fn materialize_standard<'a>(
             options,
             kappa_options,
             wiggle,
-            coefficient_groups: config.coefficient_groups.clone(),
             penalty_block_gamma_priors: config.penalty_block_gamma_priors.clone(),
         }),
         inference_notes,

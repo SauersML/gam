@@ -48,7 +48,6 @@ pub mod psi_terms;
 pub mod roundoff;
 pub mod row_measure;
 pub mod saved_model;
-pub mod schedule;
 // JSON-representation contracts for numeric payloads: `serde_extended_real`
 // gives `+∞` an encoding (JSON has none), and `serde_finite` refuses every
 // OTHER non-finite float structurally, naming its path (#2601).
@@ -185,7 +184,6 @@ pub use psi_terms::{
     ExactNewtonJointPsiTerms,
     ExactNewtonJointPsiWorkspace,
 };
-pub use schedule::{GumbelTemperatureSchedule, ScheduleKind};
 pub use seeding::OrderedRhoBounds;
 pub use solver_contract::{
     DeclaredHessianForm,

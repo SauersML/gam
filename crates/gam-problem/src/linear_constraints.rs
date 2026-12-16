@@ -1,4 +1,4 @@
-use ndarray::{Array1, Array2};
+use ndarray::{Array1, Array2, s};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -104,6 +104,29 @@ impl LinearInequalityConstraints {
         for (r, &idx) in active_rows.iter().enumerate() {
             a[[r, idx]] = 1.0;
             b[r] = lower_bounds[idx];
+        }
+        Some(Self { a, b })
+    }
+
+    /// The rows of `blocks`, each written on its own coefficients from the given column on, as one
+    /// system on `width` coefficients. `None` when no block has a row.
+    pub fn embed_blocks<'a>(
+        width: usize,
+        blocks: impl IntoIterator<Item = (usize, &'a Self)>,
+    ) -> Option<Self> {
+        let blocks: Vec<(usize, &Self)> = blocks.into_iter().collect();
+        let rows: usize = blocks.iter().map(|(_, block)| block.a.nrows()).sum();
+        if rows == 0 {
+            return None;
+        }
+        let mut a = Array2::<f64>::zeros((rows, width));
+        let mut b = Array1::<f64>::zeros(rows);
+        let mut row = 0;
+        for (start, block) in blocks {
+            let (height, columns) = block.a.dim();
+            a.slice_mut(s![row..row + height, start..start + columns]).assign(&block.a);
+            b.slice_mut(s![row..row + height]).assign(&block.b);
+            row += height;
         }
         Some(Self { a, b })
     }

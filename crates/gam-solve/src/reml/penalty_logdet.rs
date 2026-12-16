@@ -2459,7 +2459,6 @@ mod tests {
                 nullity: 1,
                 local: array![[1.0, 0.0], [0.0, 0.0]].into_shared(),
                 positive_eigenvalues: vec![1.0],
-                op: None,
             },
             gam_terms::construction::CanonicalPenalty {
                 root: array![[1.0, 0.0]].into_shared(),
@@ -2468,7 +2467,6 @@ mod tests {
                 nullity: 1,
                 local: array![[1.0, 0.0], [0.0, 0.0]].into_shared(),
                 positive_eigenvalues: vec![1.0],
-                op: None,
             },
         ];
 
@@ -2512,7 +2510,6 @@ mod tests {
                 nullity: 1,
                 local: Array2::from_diag(&array![2.0, 0.5, 3.0, 0.0]).into_shared(),
                 positive_eigenvalues: vec![3.0, 2.0, 0.5],
-                op: None,
             },
             gam_terms::construction::CanonicalPenalty {
                 root: array![[0.0, 1.5_f64.sqrt(), 0.0, 0.0]].into_shared(),
@@ -2521,7 +2518,6 @@ mod tests {
                 nullity: 3,
                 local: Array2::from_diag(&array![0.0, 1.5, 0.0, 0.0]).into_shared(),
                 positive_eigenvalues: vec![1.5],
-                op: None,
             },
             gam_terms::construction::CanonicalPenalty {
                 local: smooth_root.t().dot(&smooth_root).into_shared(),
@@ -2530,7 +2526,6 @@ mod tests {
                 total_dim: p_total,
                 nullity: 1,
                 positive_eigenvalues: vec![3.0, 1.0],
-                op: None,
             },
         ];
 
@@ -2616,7 +2611,6 @@ mod tests {
                 nullity: 1,
                 local: array![[1.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 0.0]].into_shared(),
                 positive_eigenvalues: vec![1.0, 4.0],
-                op: None,
             },
             gam_terms::construction::CanonicalPenalty {
                 root: array![[0.0, 0.0, 3.0]].into_shared(),
@@ -2625,7 +2619,6 @@ mod tests {
                 nullity: 2,
                 local: array![[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 9.0]].into_shared(),
                 positive_eigenvalues: vec![9.0],
-                op: None,
             },
             gam_terms::construction::CanonicalPenalty {
                 root: array![[1.5, 0.0, 0.0], [0.0, 0.0, 0.5]].into_shared(),
@@ -2634,7 +2627,6 @@ mod tests {
                 nullity: 1,
                 local: array![[2.25, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.25]].into_shared(),
                 positive_eigenvalues: vec![2.25, 0.25],
-                op: None,
             },
         ];
 
@@ -2676,7 +2668,6 @@ mod tests {
                 nullity: 1,
                 local: array![[100.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]].into_shared(),
                 positive_eigenvalues: vec![100.0, 1.0],
-                op: None,
             },
             gam_terms::construction::CanonicalPenalty {
                 root: array![[0.0, 0.0, 1.0]].into_shared(),
@@ -2685,7 +2676,6 @@ mod tests {
                 nullity: 2,
                 local: array![[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]].into_shared(),
                 positive_eigenvalues: vec![1.0],
-                op: None,
             },
         ];
 
@@ -3007,7 +2997,6 @@ mod tests {
             total_dim: p_total,
             local: local.into_shared(),
             positive_eigenvalues: Vec::new(),
-            op: None,
         }
     }
 

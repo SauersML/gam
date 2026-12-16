@@ -11,7 +11,7 @@
 //! produced by different code paths — `create_ispline_dense` holds `I_k`
 //! constant past the boundary knots, while the clamped B-spline first-derivative
 //! basis it is a cumulative sum of returns the *boundary slope*, since a clamped
-//! B-spline VALUE extends linearly (`apply_linear_extension_from_first_derivative`).
+//! B-spline VALUE extends linearly (`BsplineRows`).
 //!
 //! That mismatch has been found and repaired three times, in three places, each
 //! time as a separate defect:

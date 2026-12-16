@@ -186,15 +186,11 @@ pub use terms::{basis, construction, term_builder};
 pub mod smooth {
     pub use crate::terms::smooth::*;
     pub use gam_models::fit_orchestration::drivers::{
-        CurvatureInference, FittedTermCollectionWithSpec, SmoothLrCorrection, SmoothLrPValue,
-        SmoothLrProfiledScale, SmoothLrReferenceDf, SmoothLrReferenceSource, SmoothLrSelection,
-        SmoothLrSelectionDecline, SmoothLrUnavailable, SmoothTermLrInference, SmoothTermLrReport,
-        SmoothTermLrUnavailable, SpatialLengthScaleOptimizationTiming,
+        CurvatureInference, FittedTermCollectionWithSpec, SpatialLengthScaleOptimizationTiming,
         build_term_collection_designs_and_freeze_joint, build_term_collection_designs_joint,
         curvature_inference_forspec, fit_term_collection_forspec,
-        fit_term_collection_with_priors,
-        fit_term_collectionwith_spatial_length_scale_optimization, get_constant_curvature_kappa,
-        smooth_term_lr_inference_forspec, smooth_term_lr_unavailable_forspec,
+        fit_term_collectionwith_spatial_length_scale_optimization,
+        get_constant_curvature_kappa,
     };
 }
 

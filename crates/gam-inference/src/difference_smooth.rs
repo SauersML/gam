@@ -164,9 +164,19 @@ pub fn difference_smooth_report(
     // earlier than `1 + linear_terms.len()` (#3522).
     let layout = frozen_term_collection_layout(inputs.termspec, inputs.training_feature_ranges)
         .map_err(|error| format!("difference_smooth coefficient layout: {error}"))?;
+    // The slopes of `x:g` are part of the curves that are compared, and not an effect to average
+    // over.
+    let main_effects: Vec<&str> = inputs
+        .termspec
+        .random_effect_terms
+        .iter()
+        .filter(|term| term.main_effect_of().is_some())
+        .map(|term| term.name.as_str())
+        .collect();
     let random_ranges: Vec<(usize, usize)> = layout
         .random_effect_ranges
         .iter()
+        .filter(|(name, _)| main_effects.contains(&name.as_str()))
         .map(|(_, range)| (range.start, range.end))
         .collect();
     let group_ranges: Vec<(usize, usize)> = layout
@@ -334,16 +344,7 @@ mod tests {
     }
 
     fn random_effect(name: &str, feature_col: usize, levels: usize) -> RandomEffectTermSpec {
-        RandomEffectTermSpec {
-            name: name.to_string(),
-            feature_col,
-            frozen_levels: Some(
-                (0..levels)
-                    .map(|code| gam_data::canonical_level_bits(code as f64))
-                    .collect(),
-            ),
-            lenient_unseen: true,
-        }
+        RandomEffectTermSpec::of_factor(name, feature_col, true).with_levels(&(0..levels).map(|code| code as f64).collect::<Vec<_>>())
     }
 
     /// The engine's own prediction builder, so the columns are the real layout's.
@@ -454,9 +455,7 @@ mod tests {
         let spec = |level| TermCollectionSpec {
             linear_terms: vec![LinearTermSpec {
                 name: "x".to_string(),
-                feature_col: 0,
                 feature_cols: vec![0],
-                categorical_levels: Vec::new(),
                 double_penalty: false,
                 coefficient_geometry: Default::default(),
                 coefficient_min: None,

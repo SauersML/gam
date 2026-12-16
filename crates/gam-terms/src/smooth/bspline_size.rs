@@ -13,12 +13,12 @@
 
 use super::SmoothBasisSpec;
 use crate::basis::{
-    BSplineKnotSpec, BasisError, OneDimensionalBoundary, automatic_knot_vector,
-    refined_internal_knots,
+    BSplineKnotSpec, BandedRows, BasisError, BsplineRows, OneDimensionalBoundary,
+    automatic_knot_vector, refined_internal_knots,
 };
 use gam_math::special::gauss_legendre;
 use gam_problem::log_gradient_resolution;
-use ndarray::{Array1, ArrayView1, ArrayView2, Axis};
+use ndarray::{Array1, ArrayView1, ArrayView2, Axis, Zip};
 use rayon::prelude::*;
 
 /// The working data of one smooth.
@@ -34,14 +34,27 @@ pub struct WorkingData<'a> {
 /// size betters by more than its criterion resolves.
 ///
 /// `None` for a basis this score does not cover: it needs one automatically
-/// sized open B-spline of one column with free ends under `∫(f″)²`. It knows
-/// nothing of a shape constraint; the refit at the size decides.
+/// sized open B-spline of one column with free ends under `∫(f″)²`, or that
+/// times a `by=` variable. It knows nothing of a shape constraint; the refit at
+/// the size decides.
 pub fn needed_internal_knots(
     basis: &SmoothBasisSpec,
     values: ArrayView2<'_, f64>,
     limit: usize,
     data: &WorkingData<'_>,
 ) -> Result<Option<usize>, BasisError> {
+    if let SmoothBasisSpec::ByVariable { inner, by_col, by } = basis {
+        // `w(z − bf)² = wb²(z/b − f)²`. The rows with `b = 0` keep their place in
+        // the covariate, where they help to lay the knots.
+        let factor = values.column(*by_col).mapv(|value| by.factor(value));
+        let weights = &factor * &factor * data.weights;
+        let response = Zip::from(data.response)
+            .and(&factor)
+            .map_collect(|&z, &b| if b == 0.0 { 0.0 } else { z / b });
+        let data =
+            WorkingData { response: response.view(), weights: weights.view(), scale: data.scale };
+        return needed_internal_knots(inner, values, limit, &data);
+    }
     let SmoothBasisSpec::BSpline1D { feature_col, spec } = basis else {
         return Ok(None);
     };
@@ -66,7 +79,7 @@ pub fn needed_internal_knots(
         .par_iter()
         .map(|&size| {
             let knots = automatic_knot_vector(x.view(), size, *placement, spec.degree)?;
-            let model = SizeModel::new(&x, &data, &knots, spec.degree);
+            let model = SizeModel::new(&x, &data, &knots, spec.degree)?;
             Ok(model.best_evidence().map(|value| (value, model.resolution())))
         })
         .collect::<Result<Vec<_>, BasisError>>()?;
@@ -75,50 +88,6 @@ pub fn needed_internal_knots(
     let bar = scored().map(|(value, resolution)| value + resolution).fold(f64::INFINITY, f64::min);
     let needed = scored().position(|(value, _)| value <= bar).map_or(sizes[0], |at| sizes[at]);
     Ok(Some(needed))
-}
-
-/// The `order`-th derivatives of the B-splines on ascending `knots`, at points
-/// between the first and the last knot.
-struct SplineRows<'a> {
-    knots: &'a [f64],
-    degree: usize,
-    order: usize,
-}
-
-impl SplineRows<'_> {
-    fn ncols(&self) -> usize {
-        self.knots.len() - self.degree - 1
-    }
-
-    /// Write the `degree + 1` splines that are nonzero around `x` into `row` and
-    /// return the first one's column. Cox and de Boor's recurrence raises the
-    /// degree, and its last `order` steps differentiate as well:
-    /// `B'_{i,d} = d·(B_{i,d−1}/(t_{i+d} − t_i) − B_{i+1,d−1}/(t_{i+d+1} − t_{i+1}))`.
-    /// Every divisor is the width of an interval that holds the span of `x`.
-    fn row(&self, x: f64, row: &mut [f64]) -> usize {
-        let Self { knots, degree, order } = *self;
-        let inner = &knots[degree + 1..self.ncols()];
-        // The last knot belongs to the span on its left.
-        let first = inner.partition_point(|&knot| knot <= x && knot < knots[knots.len() - 1]);
-        let span = first + degree;
-        row[0] = 1.0;
-        for d in 1..=degree {
-            let mut carried = 0.0;
-            for r in 0..d {
-                let (left, right) = (knots[span + 1 + r - d], knots[span + r + 1]);
-                let share = row[r] / (right - left);
-                if d <= degree - order {
-                    row[r] = carried + (right - x) * share;
-                    carried = (x - left) * share;
-                } else {
-                    row[r] = carried - d as f64 * share;
-                    carried = d as f64 * share;
-                }
-            }
-            row[d] = carried;
-        }
-        first
-    }
 }
 
 /// Rows rotated one at a time into an upper triangle `R`, so that `RᵀR` is the
@@ -265,12 +234,11 @@ impl SizeModel {
         data: &WorkingData<'_>,
         knots: &Array1<f64>,
         degree: usize,
-    ) -> Self {
-        let knots = &knots.to_vec();
-        let basis = SplineRows { knots, degree, order: 0 };
-        let curvature = SplineRows { knots, degree, order: 2 };
-        let (size, width) = (basis.ncols(), degree + 1);
-        let evaluate = |rows: &SplineRows<'_>, at: f64, scale: f64, row: &mut [f64]| {
+    ) -> Result<Self, BasisError> {
+        let basis = BsplineRows::new(knots.view(), degree, 0)?;
+        let curvature = BsplineRows::new(knots.view(), degree, 2)?;
+        let (size, width) = (basis.ncols(), basis.support());
+        let evaluate = |rows: &BsplineRows<'_>, at: f64, scale: f64, row: &mut [f64]| {
             let first = rows.row(at, row);
             row.iter_mut().for_each(|value| *value *= scale);
             first
@@ -278,7 +246,8 @@ impl SizeModel {
         let mut row = vec![0.0; width];
 
         let mut seen = Triangle::zeros(size, width);
-        for ((&x, &weight), &response) in x.iter().zip(data.weights).zip(data.response) {
+        let rows = x.iter().zip(data.weights).zip(data.response);
+        for ((&x, &weight), &response) in rows.filter(|((_, weight), _)| **weight > 0.0) {
             let root = weight.sqrt();
             let first = evaluate(&basis, x, root, &mut row);
             seen.push(first, &mut row, root * response);
@@ -306,7 +275,7 @@ impl SizeModel {
         // length `L`, so no direction outweighs its penalty beyond the upper edge.
         let range = knots[size] - knots[degree];
         let last_step = (knots[size + degree - 1] - knots[size - 1]) / degree as f64;
-        Self {
+        Ok(Self {
             seen,
             gram,
             observations: data.weights.iter().filter(|weight| **weight > 0.0).count() as f64,
@@ -317,7 +286,7 @@ impl SizeModel {
             ),
             normalizer: 2.0 * last_step.ln() - bending.log_det(size - 2),
             bending,
-        }
+        })
     }
 
     /// `None` where the working response leaves no scale to profile, or the rows
@@ -418,6 +387,7 @@ impl SizeModel {
 mod tests {
     use super::*;
     use crate::basis::{BSplineBasisSpec, BSplineIdentifiability, BSplineKnotPlacement};
+    use crate::smooth::ByVariableSpec;
     use faer::Side;
     use gam_linalg::faer_ndarray::FaerEigh;
     use ndarray::{Array2, s};
@@ -433,7 +403,7 @@ mod tests {
     }
 
     fn model(x: &Array1<f64>, data: &WorkingData<'_>, size: usize) -> SizeModel {
-        SizeModel::new(x, data, &knots(x, size), DEGREE)
+        SizeModel::new(x, data, &knots(x, size), DEGREE).expect("valid knots")
     }
 
     /// With all weight on the penalty every size fits the same straight line
@@ -467,24 +437,15 @@ mod tests {
         let data = WorkingData { response: response.view(), weights: weights.view(), scale: None };
         let (knots, model) = (knots(&x, 8), model(&x, &data, 8));
         let (size, rho) = (model.seen.rhs.len(), -3.0_f64);
-        let knots = knots.to_vec();
-        let dense = |order: usize, points: &[f64]| {
-            let rows = SplineRows { knots: &knots, degree: DEGREE, order };
-            let mut dense = Array2::<f64>::zeros((points.len(), size));
-            for (mut out, &x) in dense.rows_mut().into_iter().zip(points) {
-                let mut row = [0.0; DEGREE + 1];
-                let first = rows.row(x, &mut row);
-                out.slice_mut(s![first..=first + DEGREE]).assign(&ndarray::aview1(&row));
-            }
-            dense
-        };
-        let design = dense(0, &x.to_vec());
+        let rows = |order| BsplineRows::new(knots.view(), DEGREE, order).expect("valid knots");
+        let (basis, curvature) = (rows(0), rows(2));
+        let design = basis.dense(x.view());
         let mut penalty = Array2::<f64>::zeros((size, size));
         let (nodes, node_weights) = gauss_legendre(4);
         for span in DEGREE..size {
             let half = 0.5 * (knots[span + 1] - knots[span]);
             for (node, weight) in nodes.iter().zip(&node_weights) {
-                let bend = dense(2, &[knots[span] + half * (1.0 + node)]);
+                let bend = curvature.dense(ndarray::aview1(&[knots[span] + half * (1.0 + node)]));
                 penalty += &(bend.t().dot(&bend) * (half * weight));
             }
         }
@@ -499,7 +460,7 @@ mod tests {
         let misfit = (&residual * &residual * &weights).sum() + rho.exp() * roughness;
         let scale = misfit / freedom;
         let greville = Array1::from_shape_fn(size, |i| {
-            knots[i + 1..=i + DEGREE].iter().sum::<f64>() / DEGREE as f64
+            knots.slice(s![i + 1..=i + DEGREE]).sum() / DEGREE as f64
         });
         let line = size as f64 * greville.dot(&greville) - greville.sum().powi(2);
         let stiffness = penalty.eigh(Side::Lower).expect("a finite penalty").0;
@@ -546,7 +507,30 @@ mod tests {
     /// stretches the range, and most functions of every size see nothing.
     #[test]
     fn a_tone_far_beyond_the_first_size_is_found() {
-        let basis = SmoothBasisSpec::BSpline1D {
+        for range in [1.0, 10.0] {
+            let mut x = covariate(6000);
+            x[5999] = range;
+            let response =
+                Array1::from_shape_fn(x.len(), |i| tone(200.0 * x[i] / range) + noise(i));
+            let weights = Array1::ones(x.len());
+            let data =
+                WorkingData { response: response.view(), weights: weights.view(), scale: None };
+            let values = x.view().insert_axis(Axis(1));
+            let needed = needed_internal_knots(&nine_knots(), values, 700, &data).expect("a valid basis");
+            assert!(needed.is_some_and(|needed| needed >= 400), "range {range}: {needed:?}");
+        }
+    }
+
+    fn tone(turns: f64) -> f64 {
+        (std::f64::consts::TAU * turns).sin()
+    }
+
+    fn noise(row: usize) -> f64 {
+        0.85 * tone(0.618_033_988_749_895 * (row * row) as f64)
+    }
+
+    fn nine_knots() -> SmoothBasisSpec {
+        SmoothBasisSpec::BSpline1D {
             feature_col: 0,
             spec: BSplineBasisSpec {
                 degree: DEGREE,
@@ -561,21 +545,38 @@ mod tests {
                 boundary: OneDimensionalBoundary::Open,
                 boundary_conditions: Default::default(),
             },
-        };
-        let noise = |i: usize| (0.618_033_988_749_895 * (i * i) as f64).fract();
-        for range in [1.0, 10.0] {
-            let mut x = covariate(6000);
-            x[5999] = range;
-            let response = Array1::from_shape_fn(x.len(), |i| {
-                let turn = std::f64::consts::TAU;
-                (turn * 200.0 * x[i] / range).sin() + 0.85 * (turn * noise(i)).sin()
-            });
-            let weights = Array1::ones(x.len());
+        }
+    }
+
+    /// A level of a factor is sized on its own rows, and a numeric `by=` on the
+    /// curve it multiplies, wherever it changes its sign.
+    #[test]
+    fn a_by_variable_sizes_the_curve_it_multiplies() {
+        let x = covariate(6000);
+        let values = Array2::from_shape_fn((x.len(), 3), |(i, column)| match column {
+            0 => x[i],
+            1 => (i % 2) as f64,
+            _ => [-1.5, 0.5, 1.0][i % 3],
+        });
+        let weights = Array1::ones(x.len());
+        let needed = |by_col: usize, by: ByVariableSpec, truth: &dyn Fn(usize) -> f64| {
+            let basis = SmoothBasisSpec::ByVariable { inner: Box::new(nine_knots()), by_col, by };
+            let response = Array1::from_shape_fn(x.len(), |i| truth(i) + noise(i));
             let data =
                 WorkingData { response: response.view(), weights: weights.view(), scale: None };
-            let values = x.view().insert_axis(Axis(1));
-            let needed = needed_internal_knots(&basis, values, 700, &data).expect("a valid basis");
-            assert!(needed.is_some_and(|needed| needed >= 400), "range {range}: {needed:?}");
-        }
+            needed_internal_knots(&basis, values.view(), 700, &data).expect("a valid basis")
+        };
+        let level = |value: f64| ByVariableSpec::Level {
+            value_bits: value.to_bits(),
+            label: value.to_string(),
+        };
+        let by_level = |i: usize| if i % 2 == 1 { tone(100.0 * x[i]) } else { 2.0 * x[i] };
+        let line = needed(1, level(0.0), &by_level);
+        assert!(line.is_some_and(|line| line < 80), "a level with a straight line: {line:?}");
+        let wave = needed(1, level(1.0), &by_level);
+        assert!(wave.is_some_and(|wave| wave >= 200), "a level with a fast wave: {wave:?}");
+        let by_value = |i: usize| values[[i, 2]] * tone(100.0 * x[i]);
+        let wave = needed(2, ByVariableSpec::Numeric, &by_value);
+        assert!(wave.is_some_and(|wave| wave >= 200), "a fast wave times a number: {wave:?}");
     }
 }
