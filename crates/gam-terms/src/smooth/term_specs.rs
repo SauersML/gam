@@ -448,8 +448,8 @@ pub enum FactorSmoothFlavour {
     Fs {},
     Sz,
     Re,
-    /// Per-level slope deviations of a factor-by smooth `s(x, by=g) + x`
-    /// (docs/convergence_theory, Thm 4.1). Each level's smooth is centered
+    /// Per-level slope deviations of a factor-by smooth `s(x, by=g) + x`.
+    /// Each level's smooth is centered
     /// against its own `[1_g, x·1_g]`, so the per-level linear directions live
     /// here instead: the design is `(x − c)·1_g` contrasted by an orthonormal
     /// Helmert `Q` (`G×(G−1)`, `1ᵀQ = 0`), under ONE identity penalty. In level
@@ -8383,7 +8383,7 @@ pub(crate) fn orthonormal_helmert_contrasts(n_levels: usize) -> Array2<f64> {
 /// The penalty is the gauge-invariant exchangeable prior on the level slopes
 /// `b = Qγ`: `‖γ‖² = bᵀ(I − 11ᵀ/G)b = Σ_g (b_g − b̄)²`. The common slope `b̄`
 /// is not in this block at all — it is the linear `x` term — so no second
-/// strength can trade against this one (docs/convergence_theory, Thm 4.1).
+/// strength can trade against this one.
 /// An unseen level at replay has no slope deviation to evaluate and is an
 /// error, as for `fs`/`sz`.
 fn build_factor_level_slopes(
