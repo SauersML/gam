@@ -15,9 +15,8 @@ mod text;
 pub use arrow_table::encode_arrow_record_batch_reader_with_inferred_schema;
 pub use error::{CellProblem, DataError};
 pub use levels::{
-    CATEGORICAL_CELL_SENTINEL, UntypedCell, canonical_level_bits, encode_categorical_codes,
+    UntypedCell, canonical_level_bits, encode_categorical_codes,
     encode_optional_categorical_column, encode_untyped_column, natural_level_cmp,
-    strip_categorical_sentinel,
 };
 pub use load::{
     load_column_text, load_csvwith_inferred_schema, load_dataset_projected,

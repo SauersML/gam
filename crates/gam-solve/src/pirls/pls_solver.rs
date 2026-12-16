@@ -201,6 +201,14 @@ pub(super) fn solve_penalized_least_squares_implicit(
         Some(cache) => cache.xtwy_orig.clone(),
         None => x_original.transpose_vector_multiply(&((&z - &offset) * &weights)),
     };
+    // `XᵀWX·v` in original coordinates, without the penalty that rounds the assembled matrix.
+    let gram_times = |v: &Array1<f64>| match gaussian_fixed_cache {
+        Some(cache) => cache.xtwx_orig.dot(v),
+        None => {
+            let weighted_fit = x_original.matrixvectormultiply(v) * &weights;
+            x_original.transpose_vector_multiply(&weighted_fit)
+        }
+    };
 
     // ── Sparse-native fast path ──────────────────────────────────────────
     // When design is sparse and we are in original coordinates (qs = None),
@@ -228,7 +236,9 @@ pub(super) fn solve_penalized_least_squares_implicit(
         )?)?;
 
         // 2. Sparse Cholesky solve (factor reused from step 1)
-        let betavec = solve_sparse_spd(&factor, &weighted_response())?;
+        let betavec = refined_solution(&weighted_response(), penalty, gram_times, |rhs| {
+            Ok(solve_sparse_spd(&factor, rhs)?)
+        })?;
 
         // 3. EDF — reuse the sparse Cholesky factor from step 1 to avoid a
         // second O(nnz·…) factorization of the identical penalized Hessian.
@@ -306,8 +316,20 @@ pub(super) fn solve_penalized_least_squares_implicit(
     // identified subspace by `minimum_norm_pls_solve`.
     let (betavec, edf) = match StableSolver::new().factorize(&penalized_hessian) {
         Ok(factor @ FaerSymmetricFactor::Llt(_)) => {
-            factor.solve_in_place(array1_to_col_matmut(&mut rhs));
-            if !array_is_finite(&rhs) {
+            let betavec = refined_solution(
+                &rhs,
+                penalty,
+                |beta| match transform {
+                    Some(turn) => turn.apply_transpose(&gram_times(&turn.apply(beta))),
+                    None => gram_times(beta),
+                },
+                |rhs| {
+                    let mut solution = rhs.clone();
+                    factor.solve_in_place(array1_to_col_matmut(&mut solution));
+                    Ok(solution)
+                },
+            )?;
+            if !array_is_finite(&betavec) {
                 return Err(EstimationError::LinearSystemSolveFailed(
                     FaerLinalgError::FactorizationFailed {
                         context: "PIRLS implicit PLS non-finite solve",
@@ -315,7 +337,7 @@ pub(super) fn solve_penalized_least_squares_implicit(
                 ));
             }
             let edf = calculate_edf_from_factor(&factor, penalty)?;
-            (rhs, edf)
+            (betavec, edf)
         }
         _ => minimum_norm_pls_solve(&penalized_hessian, &rhs, penalty)?,
     };
@@ -325,6 +347,42 @@ pub(super) fn solve_penalized_least_squares_implicit(
         penalized_hessian: SymmetricMatrix::Dense(penalized_hessian),
         edf,
     })
+}
+
+/// Solves `(XᵀWX + S_λ)·β = rhs` with a factorization of the assembled matrix, and refines the
+/// solution in that factorization.
+///
+/// The assembled matrix is rounded at the size of its largest entry, so a large smoothing
+/// parameter costs it digits of `XᵀWX`. The solution then keeps a residual `r`, and its penalized
+/// deviance lies `rᵀH⁻¹r` above the minimum. The residual is therefore formed from the two parts
+/// by themselves, the penalty through its root.
+///
+/// A step is taken while that excess is above the rounding of `rhsᵀβ`, the share of the penalized
+/// deviance the coefficients explain, and as long as each step at least halves it. Where one solve
+/// is enough, its solution is returned unchanged.
+fn refined_solution(
+    rhs: &Array1<f64>,
+    penalty: &PirlsPenalty,
+    gram_times: impl Fn(&Array1<f64>) -> Array1<f64>,
+    solve: impl Fn(&Array1<f64>) -> Result<Array1<f64>, EstimationError>,
+) -> Result<Array1<f64>, EstimationError> {
+    let next_step = |beta: &Array1<f64>| {
+        let residual = rhs - &gram_times(beta) - &penalty.apply(beta);
+        let step = solve(&residual)?;
+        let excess = residual.dot(&step);
+        Ok::<_, EstimationError>((step, excess))
+    };
+    let mut beta = solve(rhs)?;
+    let (mut step, mut excess) = next_step(&beta)?;
+    while excess > f64::EPSILON * rhs.dot(&beta).abs() {
+        let refined = &beta + &step;
+        let (following, left) = next_step(&refined)?;
+        if !(left < 0.5 * excess) {
+            break;
+        }
+        (beta, step, excess) = (refined, following, left);
+    }
+    Ok(beta)
 }
 
 /// Minimum-norm penalized least squares on the numerically identified subspace
@@ -378,4 +436,70 @@ fn minimum_norm_pls_solve(
     }
     let edf = (rank as f64 - penalty_trace).clamp(0.0, rank as f64);
     Ok((beta, edf))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ndarray::array;
+
+    /// At `λ = e³⁶` only the straight line is left that second differences do not see, and two
+    /// sums give that line. A single solve of the assembled system misses it by about 1e-2 in the
+    /// penalized deviance.
+    #[test]
+    fn a_heavily_penalized_solve_returns_the_line_the_penalty_leaves_free() {
+        let (n, p) = (20_000, 10);
+        let y = Array1::from_shape_fn(n, |i| i as f64 / n as f64 + (0.7 * i as f64).sin());
+        let mut x = Array2::<f64>::zeros((n, p));
+        let mut triplets = Vec::new();
+        for row in 0..n {
+            let t = (row as f64 + 0.5) / n as f64 * (p - 1) as f64;
+            let knot = (t as usize).min(p - 2);
+            let right = t - knot as f64;
+            for (col, value) in [(knot, 1.0 - right), (knot + 1, right)] {
+                x[[row, col]] = value;
+                triplets.push(faer::sparse::Triplet::new(row, col, value));
+            }
+        }
+        let root = 18.0_f64.exp();
+        let e_transformed = Array2::from_shape_fn((p - 2, p), |(row, col)| match col.wrapping_sub(row) {
+            0 | 2 => root,
+            1 => -2.0 * root,
+            _ => 0.0,
+        });
+        let penalty = PirlsPenalty::Dense {
+            s_transformed: e_transformed.t().dot(&e_transformed),
+            e_transformed,
+        };
+        let lines = Array2::from_shape_fn((p, 2), |(j, k)| (j as f64).powi(k as i32));
+        let seen = x.dot(&lines);
+        let (gram, target) = (seen.t().dot(&seen), seen.t().dot(&y));
+        let level = gram[[1, 1]] * target[0] - gram[[0, 1]] * target[1];
+        let slope = gram[[0, 0]] * target[1] - gram[[0, 1]] * target[0];
+        let determinant = gram[[0, 0]] * gram[[1, 1]] - gram[[0, 1]] * gram[[0, 1]];
+        let free = lines.dot(&array![level / determinant, slope / determinant]);
+
+        let sparse = SparseColMat::try_new_from_triplets(n, p, &triplets).expect("sparse design");
+        let dense = gam_linalg::matrix::DenseDesignMatrix::from(x.clone());
+        for design in [DesignMatrix::Dense(dense), DesignMatrix::from(sparse)] {
+            let fit = solve_penalized_least_squares_implicit(
+                &design,
+                None,
+                y.view(),
+                Array1::ones(n).view(),
+                Array1::zeros(n).view(),
+                &penalty,
+                &mut PirlsWorkspace::default(),
+                None,
+            )
+            .expect("the penalized solve");
+            let miss = x.dot(&(fit.beta.as_ref() - &free));
+            let excess = miss.dot(&miss);
+            assert!(
+                excess < 1e-9,
+                "sparse design: {}, penalized deviance {excess:.3e} above its minimum",
+                design.as_sparse().is_some()
+            );
+        }
+    }
 }

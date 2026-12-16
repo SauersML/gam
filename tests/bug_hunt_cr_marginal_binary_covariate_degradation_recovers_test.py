@@ -72,7 +72,7 @@ def test_univariate_cr_binary_covariate_degrades_and_recovers_slope() -> None:
     # data: the degradation is a no-op on the recoverable signal, not a loss.
     linear = gamfit.fit(d, "y ~ s(x, bs='ps', k=10)")
     assert abs(s - _slope(linear)) < 0.15, (
-        f"degraded bs={bs!r} disagrees with linear basis: {s} vs {_slope(linear)}"
+        f"degraded bs='cr' disagrees with linear basis: {s} vs {_slope(linear)}"
     )
 
 

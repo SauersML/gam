@@ -206,9 +206,7 @@ fn measure_jet_reml_selects_the_representer_range_by_default_2761() {
 /// numeric marker `0.0`, so an explicit `length_scale=0` / `s=0` accepted by
 /// the formula path became indistinguishable from an omitted option and was
 /// silently swapped for the data-derived seed. For `curv` it was worse: the
-/// explicit value set `length_scale_fixed`, pinning ℓ at the auto seed. The
-/// descriptor path (`smooth_overrides`) already refuses these values; the
-/// formula path must too, while an omitted option still selects auto.
+/// explicit value set `length_scale_fixed`, pinning ℓ at the auto seed.
 #[test]
 fn explicit_zero_kernel_range_or_order_is_rejected_not_read_as_auto_3764() {
     let ds = continuous_dataset(
@@ -6242,7 +6240,7 @@ fn a_moved_smooth_takes_along_the_smooths_that_gave_up_columns_to_it() {
     let mut coarse = train.clone();
     coarse.values.column_mut(1).mapv_inplace(|x| (5.0 * x).round() / 5.0);
     for (train, formula, expected) in [
-        (&train, "y ~ matern(x, centers=8) + te(x, z, k=5) + s(x, g, bs=fs, k=5)", 2),
+        (&train, "y ~ matern(x, centers=8) + te(x, z, k=5) + s(x, g, bs=fs, k=5, double_penalty=false)", 2),
         (&coarse, "y ~ matern(x, centers=4) + te(x, z, k=6)", 1),
     ] {
         let data = train.values.view();

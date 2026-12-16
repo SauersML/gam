@@ -8,9 +8,8 @@
 //!   r_A = √( Σ_a exp(2 ψ_a) (t_a − c_a)² ),   ψ_a = η_a − mean(η)   (Σ ψ_a = 0).
 //! ```
 //!
-//! Both `build_matern_basis` (forward, identifiability = None ⇒ raw kernel
-//! columns) and `matern_input_location_jet_nd` / `matern_input_location_hessian_nd`
-//! (backward) thread `aniso_log_scales` through `centered_aniso_contrasts`
+//! Both `matern_design_nd` (forward) and `matern_input_location_jet_nd` /
+//! `matern_input_location_hessian_nd` (backward) thread `aniso_log_scales` through `centered_aniso_contrasts`
 //! (the pure forward transform — an explicit all-zero η is the isotropic metric,
 //! not a geometry-seeding sentinel; see #1042) and then `exp(2·)`, so the
 //! analytic jets must reproduce centered finite
@@ -20,18 +19,10 @@
 //! here.
 
 use gam::terms::basis::{
-    CenterStrategy, MaternBasisSpec, MaternIdentifiability, MaternNu,
-    build_matern_basis_literal_aniso, matern_input_location_hessian_nd,
-    matern_input_location_jet_nd,
+    MaternNu, matern_design_nd, matern_input_location_hessian_nd, matern_input_location_jet_nd,
 };
 use ndarray::{Array2, ArrayView2, array};
 
-/// Raw (un-projected) Matérn kernel design `Φ_{n,k} = φ(r_A)` for the supplied
-/// anisotropy, using the **public** forward path (`build_matern_basis_literal_aniso`,
-/// matching the input-location jet/Hessian FFI). `identifiability = None` and
-/// `include_intercept = false` keep the columns the bare kernel values, and the
-/// literal entry honors an explicit all-zero η as the isotropic metric — exactly
-/// the function the public input-location jet claims to differentiate (#437, #1042).
 fn forward_kernel(
     points: ArrayView2<'_, f64>,
     centers: &Array2<f64>,
@@ -39,20 +30,8 @@ fn forward_kernel(
     nu: MaternNu,
     aniso: Option<&[f64]>,
 ) -> Array2<f64> {
-    let spec = MaternBasisSpec {
-        periodic: None,
-        center_strategy: CenterStrategy::UserProvided(centers.clone()),
-        length_scale: gam::terms::basis::MaternLengthScale::fixed(length_scale),
-        nu,
-        include_intercept: false,
-        double_penalty: false,
-        identifiability: MaternIdentifiability::None,
-        aniso_log_scales: aniso.map(<[f64]>::to_vec),
-    };
-    build_matern_basis_literal_aniso(points, &spec)
-        .expect("forward Matérn kernel should build")
-        .design
-        .to_dense()
+    matern_design_nd(points, centers.view(), length_scale, nu, aniso)
+        .expect("the Matérn kernel should evaluate")
 }
 
 /// Centered finite difference of the forward kernel w.r.t. input coordinate
@@ -100,12 +79,7 @@ fn aniso_input_location_gradient_matches_forward_finite_difference() {
             vec![0.9, -0.3],
         ),
         // d = 3, asymmetric anisotropy that does not sum to zero (exercises the
-        // centering convention). Four well-separated rows keep the 3-center
-        // kernel block full column rank: with fewer data rows than centers the
-        // realized design (and the input-location jet, which mirrors the forward
-        // RRQR center reduction, #755/#1937) would drop a collinear center, so the
-        // fixed `0..centers.nrows()` comparison below would index a center that no
-        // longer exists in the reduced basis.
+        // centering convention).
         (
             array![
                 [0.2, 0.5, -0.1],
@@ -118,10 +92,8 @@ fn aniso_input_location_gradient_matches_forward_finite_difference() {
             vec![0.7, -0.2, 0.15],
         ),
     ];
-    // ν = 1/2 is intentionally excluded: the Matérn-1/2 input-location
-    // derivative has a singular Laplacian at center collisions for d > 1, and
-    // the forward builder rejects that configuration by design.
     for nu in [
+        MaternNu::Half,
         MaternNu::ThreeHalves,
         MaternNu::FiveHalves,
         MaternNu::SevenHalves,
@@ -337,11 +309,6 @@ fn aniso_jet_differs_from_isotropic_and_only_aniso_matches_fd() {
 /// hijacked into an anisotropic metric — proving the override no longer fires.
 #[test]
 fn explicit_zero_aniso_jet_is_isotropic_and_matches_forward_fd() {
-    // Six well-separated rows (spanning the wide center cloud) keep all four
-    // centers in the realized full-rank basis: with fewer data rows than centers
-    // the forward RRQR reduction (and the mirroring input-location jet,
-    // #755/#1937) would drop a collinear center, desyncing the fixed
-    // `0..centers.nrows()` comparison from the reduced column geometry.
     let points = array![
         [0.3, 0.65],
         [0.72, 0.18],
@@ -441,93 +408,24 @@ fn aniso_collision_limit_is_finite_and_zero_gradient() {
     }
 }
 
-/// #755: one center reduction feeds the forward design, the jet and the Hessian.
-///
-/// A duplicated center makes the realized kernel block rank-deficient, so the
-/// forward design drops it. The jet differentiated the reduced columns, but the
-/// Hessian evaluated every requested center, so its width disagreed with the
-/// jet's and the torch boundary's second-order contraction failed on the shape.
-/// Here the forward, jet and Hessian widths all equal the reduced count. The jet
-/// matches central differences of the forward design, and the Hessian matches
-/// central differences of the jet, column by column.
+/// Every center has its column, whatever the points: a fit may drop a repeated center or one that
+/// a few points cannot tell apart (#755), but then the rows of an evaluation would depend on each
+/// other.
 #[test]
-fn duplicated_center_reduces_forward_jet_and_hessian_to_one_width() {
-    let h = 1e-5;
-    let points = array![
-        [0.27, 0.61],
-        [0.83, 0.14],
-        [0.55, 0.49],
-        [-0.31, 0.72],
-        [0.12, -0.44],
-        [-0.66, -0.18]
-    ];
-    let centers = array![
-        [0.0, 0.0],
-        [1.0, 0.2],
-        [0.3, 1.1],
-        [-0.5, 0.4],
-        [1.0, 0.2]
-    ];
-    let aniso = [0.4_f64, -0.4];
-    for nu in [MaternNu::ThreeHalves, MaternNu::FiveHalves] {
-        let ls = 0.8;
-        let forward = forward_kernel(points.view(), &centers, ls, nu, Some(&aniso));
-        assert_eq!(
-            forward.ncols(),
-            centers.nrows() - 1,
-            "ν={}: the forward design must drop the duplicated center",
-            nu_label(nu)
-        );
-        let jet = matern_input_location_jet_nd(points.view(), centers.view(), ls, nu, Some(&aniso))
-            .expect("jet should evaluate");
-        let hess =
-            matern_input_location_hessian_nd(points.view(), centers.view(), ls, nu, Some(&aniso))
-                .expect("Hessian should evaluate");
-        assert_eq!(
-            jet.dim(),
-            (points.nrows(), forward.ncols(), 2),
-            "ν={}: jet width must equal the forward design's",
-            nu_label(nu)
-        );
-        assert_eq!(
-            hess.dim(),
-            (points.nrows(), forward.ncols(), 2, 2),
-            "ν={}: Hessian width must equal the forward design's",
-            nu_label(nu)
-        );
-        for axis in 0..2 {
-            let fd = fd_first(&points, &centers, ls, nu, Some(&aniso), axis, h);
-            let mut plus = points.clone();
-            let mut minus = points.clone();
-            plus.column_mut(axis).mapv_inplace(|v| v + h);
-            minus.column_mut(axis).mapv_inplace(|v| v - h);
-            let jet_plus =
-                matern_input_location_jet_nd(plus.view(), centers.view(), ls, nu, Some(&aniso))
-                    .expect("jet at +h");
-            let jet_minus =
-                matern_input_location_jet_nd(minus.view(), centers.view(), ls, nu, Some(&aniso))
-                    .expect("jet at -h");
-            for n in 0..points.nrows() {
-                for k in 0..forward.ncols() {
-                    let numeric = fd[[n, k]];
-                    let analytic = jet[[n, k, axis]];
-                    assert!(
-                        (analytic - numeric).abs() < 1e-6 + 1e-5 * numeric.abs(),
-                        "ν={} axis={axis} (n={n},k={k}): jet {analytic} vs forward FD {numeric}",
-                        nu_label(nu)
-                    );
-                    for a in 0..2 {
-                        let numeric =
-                            (jet_plus[[n, k, a]] - jet_minus[[n, k, a]]) / (2.0 * h);
-                        let analytic = hess[[n, k, a, axis]];
-                        assert!(
-                            (analytic - numeric).abs() < 1e-6 + 1e-5 * numeric.abs(),
-                            "ν={} (n={n},k={k},a={a},c={axis}): Hessian {analytic} vs jet FD {numeric}",
-                            nu_label(nu)
-                        );
-                    }
-                }
-            }
-        }
-    }
+fn every_center_keeps_its_column_for_any_points() {
+    let points = array![[0.27, 0.61], [0.83, 0.14], [0.55, 0.49]];
+    let centers = array![[0.0, 0.0], [1.0, 0.2], [0.3, 1.1], [-0.5, 0.4], [1.0, 0.2]];
+    let (ls, nu, aniso) = (0.8, MaternNu::ThreeHalves, Some([0.4_f64, -0.4]));
+    let aniso = aniso.as_ref().map(|eta| eta.as_slice());
+    let design = forward_kernel(points.view(), &centers, ls, nu, aniso);
+    let jet = matern_input_location_jet_nd(points.view(), centers.view(), ls, nu, aniso)
+        .expect("jet should evaluate");
+    let hessian = matern_input_location_hessian_nd(points.view(), centers.view(), ls, nu, aniso)
+        .expect("Hessian should evaluate");
+    assert_eq!(design.dim(), (3, 5));
+    assert_eq!(jet.dim(), (3, 5, 2));
+    assert_eq!(hessian.dim(), (3, 5, 2, 2));
+    assert_eq!(design.column(1), design.column(4));
+    let first = forward_kernel(points.slice(ndarray::s![..1, ..]), &centers, ls, nu, aniso);
+    assert_eq!(first.row(0), design.row(0));
 }
