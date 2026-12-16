@@ -12,8 +12,6 @@ use gam_problem::{
     MixtureLinkState, ResponseFamily, SasLinkSpec, SasLinkState, StandardLink, StationarityRung,
 };
 
-pub use gam_problem::ExecutionPath;
-
 pub fn dispersion_from_likelihood(
     likelihood: &GlmLikelihoodSpec,
     profiled_gaussian_standard_deviation: Option<f64>,
@@ -144,7 +142,6 @@ mod per_term_edf_tests {
             reml_score: Some(0.0),
             stable_penalty_term: 0.0,
             penalized_objective: Some(0.0),
-            used_device: false,
             outer_iterations: 0,
             outer_converged: true,
             outer_gradient_norm: Some(0.0),
@@ -257,7 +254,6 @@ mod per_term_edf_tests {
             reml_score: Some(0.0),
             stable_penalty_term: 0.0,
             penalized_objective: Some(0.0),
-            used_device: false,
             outer_iterations: 0,
             outer_converged: true,
             outer_gradient_norm: Some(0.0),
@@ -334,7 +330,6 @@ mod per_term_edf_tests {
             reml_score: Some(0.0),
             stable_penalty_term: 0.0,
             penalized_objective: Some(0.0),
-            used_device: false,
             outer_iterations: 0,
             outer_converged: true,
             outer_gradient_norm: Some(0.0),
@@ -540,7 +535,6 @@ mod per_term_edf_tests {
             reml_score: Some(0.0),
             stable_penalty_term: 0.0,
             penalized_objective: Some(0.0),
-            used_device: false,
             outer_iterations: 0,
             outer_converged: true,
             outer_gradient_norm: Some(0.0),
@@ -3751,7 +3745,6 @@ pub struct UnifiedFitResultParts {
     /// Absent exactly when [`Self::reml_score`] is absent; the constructor
     /// rejects any other pairing.
     pub penalized_objective: Option<f64>,
-    pub used_device: bool,
     pub outer_iterations: usize,
     pub outer_converged: bool,
     pub outer_gradient_norm: Option<f64>,
@@ -4123,7 +4116,6 @@ mod assembly_inner_status_gate_tests {
             reml_score: Some(0.0),
             stable_penalty_term: 0.0,
             penalized_objective: Some(0.0),
-            used_device: false,
             outer_iterations: 0,
             outer_converged: true,
             outer_gradient_norm: Some(0.0),
@@ -5446,9 +5438,6 @@ pub struct UnifiedFitResult {
     /// the same complete objective as `reml_score`, not `-ℓ + penalty + reml_score`,
     /// and it is absent on exactly the fits whose criterion is absent.
     penalized_objective: Option<f64>,
-    /// Whether the converged fit used a GPU execution path for its final inner solve.
-    #[serde(default)]
-    pub used_device: bool,
     /// Number of outer (smoothing parameter) iterations.
     pub outer_iterations: usize,
     /// Sealed proof that the inner and outer optimization layers converged.
@@ -6099,7 +6088,6 @@ impl UnifiedFitResult {
             reml_score,
             stable_penalty_term,
             penalized_objective,
-            used_device,
             outer_iterations,
             outer_converged: _,
             outer_gradient_norm,
@@ -6506,7 +6494,6 @@ impl UnifiedFitResult {
             reml_score,
             stable_penalty_term,
             penalized_objective,
-            used_device,
             outer_iterations,
             convergence,
             outer_gradient_norm,
@@ -6556,7 +6543,6 @@ impl UnifiedFitResult {
             reml_score: self.reml_score,
             stable_penalty_term: self.stable_penalty_term,
             penalized_objective: self.penalized_objective,
-            used_device: self.used_device,
             outer_iterations: self.outer_iterations,
             outer_converged: true,
             outer_gradient_norm: self.outer_gradient_norm,

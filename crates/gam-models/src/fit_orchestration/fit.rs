@@ -3087,7 +3087,6 @@ fn survival_unified_fit_result(
         reml_score: Some(reml_score),
         stable_penalty_term: state.penalty_term,
         penalized_objective: Some(penalized_objective),
-        used_device: false,
         // The OUTER counts come from the smoothing selection, NOT the inner PIRLS
         // `summary` (#2301 defect D). When a certificate is present its projected
         // stationarity residual is the outer gradient; a fixed-outer fit (no

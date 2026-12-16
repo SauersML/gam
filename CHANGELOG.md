@@ -134,6 +134,30 @@
   tie: the model with fewer coefficients goes first, and `evidence_summary` says so. The result has
   a new field `aic_resolution` with that limit. In Rust, `ComparisonCandidate` has a new field
   `coefficients`.
+- **`Model.predict` refuses an option that it would not use.** These were ignored without a word:
+  `observation_interval=True` without `interval`; `observation_interval` for a survival model;
+  `observation_interval` and `time_grid` with `interval="conformal"`; and `covariance_mode` with
+  `training_data`, also as `gam predict --covariance-mode --training-data`. The observation band of
+  a weighted model now needs the weight column in the new data; without the column every row used to
+  count with weight one.
+
+- **Every row of a summary table has the same keys.** `chi_sq`, `p_value`, `statistic`, `edf`,
+  `enrichment_dim`, `enrichment_rank` and `hessian_psd` are `None` where the fit has no value; the
+  key used to be missing.
+
+- **`gam fit --response-geometry NAME --response-columns A,B,C` fits a response on a manifold**, as
+  `gamfit.fit(..., response_geometry=...)` does. `gam predict` and `gam summary` read its models.
+  In both, `label ~ .` takes every column but those of the response; it used to be refused. What
+  such a fit changes in the request, a dropped constant column say, is now a warning and in the
+  `notes` of the summary.
+
+- **A surface fitted as a residual cascade can be printed.** Its `print(model)`, `repr(model)`,
+  `Model.summary()` and `gam summary` failed with "model is missing canonical fit_result payload".
+  Gaussian Duchon and Matérn surfaces are fitted that way when a dense design would be too large.
+  The deviance in its report is now the residual sum of squares, without the penalty. A summary has
+  `log_likelihood_unavailable`, the reason when there is no log-likelihood.
+
+- **`Model.used_device` is gone.** It was `False` in every fit.
 
 - **The gradient of the smoothing criterion no longer counts a penalized direction once too often.**
   With several penalties on the same coefficients, one form of the gradient used the assembled sum
@@ -141,6 +165,8 @@
   lost put 1/2 on the gradient. The check meant to catch this allowed for more the worse the sum
   was. In `te(x, z)` on 3,000 rows the gradient read 0.500 where the criterion was flat, and the
   search kept stepping there.
+  search kept stepping there. (That fit is still slow for another reason.)
+
 - **`GAMRegressor` and `GAMClassifier` take every argument of `gamfit.fit`, in `options`.** It replaces
   `config`, which refused `link`, `noise_formula`, `firth` and every other setting that has a keyword
   in `gamfit.fit`, and the estimators had no such keyword. Write `options={"link": "probit"}`.

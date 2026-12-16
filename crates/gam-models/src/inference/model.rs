@@ -65,7 +65,8 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 /// truncated laws: a constrained fit's smoothing-corrected law is one Gaussian of
 /// covariance `Σ + C`, truncated once. It also gives a multiscale measure-jet
 /// smooth its affine head, so its saved transform has rows for the head below
-/// those of the centers.
+/// those of the centers, and stores a fit's deviance in place of the penalized
+/// residual, and no longer `used_device`, which was false in every fit.
 pub const MODEL_PAYLOAD_VERSION: u32 = 46;
 
 /// Exact topology required to replay a saved survival location-scale fit.
@@ -695,11 +696,6 @@ impl FittedModelPayload {
             FittedFamily::LatentBinary { .. } => Some("latent-binary"),
             _ => None,
         }
-    }
-
-    /// Whether the fit ran on a GPU.
-    pub fn used_device(&self) -> bool {
-        self.fit_result.as_ref().is_some_and(|fit| fit.used_device)
     }
 
     /// The score a single-score marginal-slope model reads.
@@ -5534,7 +5530,6 @@ mod tests {
             reml_score: Some(0.0),
             stable_penalty_term: 0.0,
             penalized_objective: Some(0.0),
-            used_device: false,
             outer_iterations: 0,
             outer_converged: true,
             outer_gradient_norm: None,

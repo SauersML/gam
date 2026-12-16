@@ -147,11 +147,6 @@ impl PyFittedModel {
         &self.model.payload().formula
     }
 
-    #[getter]
-    fn used_device(&self) -> bool {
-        self.model.payload().used_device()
-    }
-
     /// The columns a prediction reads.
     #[getter]
     fn prediction_columns(&self) -> PyResult<Vec<String>> {

@@ -652,7 +652,6 @@ fn truncate_marginal_slope_influence_absorber(
         log_likelihood,
         deviance,
         stable_penalty_term,
-        used_device,
         outer_iterations,
         outer_gradient_norm,
         standard_deviation,
@@ -716,7 +715,6 @@ fn truncate_marginal_slope_influence_absorber(
         // Preserve the GPU-execution flag across the absorber-column
         // truncation: dropping the trailing γ columns does not change which
         // device ran the solve.
-        used_device,
         outer_iterations,
         outer_converged: true,
         outer_gradient_norm,
@@ -3401,7 +3399,6 @@ mod survival_payload_decline_tests {
             reml_score: Some(0.0),
             stable_penalty_term: 0.0,
             penalized_objective: Some(0.0),
-            used_device: false,
             outer_iterations: 0,
             outer_converged: true,
             outer_gradient_norm: None,

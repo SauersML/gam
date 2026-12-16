@@ -328,16 +328,16 @@ def fit(
 
     if response_columns is not None:
         rows, payload["training_table_kind"] = normalize_table(data)
-        return ResponseGeometryModel(
-            rust_module().fit_response_geometry_table(
-                rows,
-                formula,
-                json.dumps(payload),
-                response_geometry,
-                list(response_columns),
-                fisher_rao_w,
-            )
+        native = rust_module().fit_response_geometry_table(
+            rows,
+            formula,
+            json.dumps(payload),
+            response_geometry,
+            list(response_columns),
+            fisher_rao_w,
         )
+        emit_inference_warnings(native.inference_notes)
+        return ResponseGeometryModel(native)
     rows, payload["training_table_kind"] = fit_table(data, formula, payload)
     model = _public(
         rust_module().fit_table(
