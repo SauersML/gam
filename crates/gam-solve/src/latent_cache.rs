@@ -20,7 +20,6 @@ use ndarray::{Array1, Array2, ArrayView2};
 
 use crate::estimate::EstimationError;
 use crate::estimate::reml::DirectionalHyperParam;
-pub use gam_problem::LatentRetractionRegistry;
 use gam_runtime::warm_start::{Fingerprint, Fingerprinter};
 use gam_terms::basis::{DuchonNullspaceOrder, MaternNu, RadialScalarKind};
 use gam_terms::latent::{

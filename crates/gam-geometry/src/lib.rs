@@ -9,8 +9,8 @@ pub mod response_geometry;
 // (`gam_geometry::sphere::SphereManifold`, …) keep resolving after the
 // `manifolds/` regrouping.
 pub use manifolds::{
-    circle, constant_curvature, euclidean, grassmann, lie_so, poincare, product, simplex, spd,
-    sphere, stiefel, torus,
+    circle, constant_curvature, euclidean, grassmann, product, simplex, spd, sphere,
+    stiefel, torus,
 };
 
 pub use curvature_estimand::{
@@ -22,7 +22,6 @@ pub use manifold::{GeometryError, GeometryResult, ManifoldSpec, RiemannianManifo
 pub use manifolds::{
     CircleManifold, ConstantCurvature, EuclideanManifold, GrassmannManifold, ProductManifold,
     SpdManifold, SphereManifold, StiefelManifold, TorusManifold,
-    constant_curvature_dirichlet_penalty, constant_curvature_dirichlet_penalty_kappa_derivative,
     distance_kappa_jet,
 };
 pub use optimizer::{RiemannianObjective, RiemannianTrustRegion, TrustRegionTermination};

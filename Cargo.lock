@@ -3880,7 +3880,6 @@ name = "gam-problem"
 version = "0.3.157"
 dependencies = [
  "faer",
- "gam-geometry",
  "gam-linalg",
  "gam-runtime",
  "gam-spec",

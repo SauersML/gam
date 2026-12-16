@@ -363,7 +363,6 @@ struct SingleBlockLatentCoordDesignCache {
     latent_dim: usize,
     id_mode: gam_terms::latent::LatentIdMode,
     manifold: gam_terms::latent::LatentManifold,
-    retraction_registry: gam_solve::latent_cache::LatentRetractionRegistry,
     latent_id: u64,
     analytic_penalties: Option<std::sync::Arc<gam_terms::AnalyticPenaltyRegistry>>,
     analytic_rho_count: usize,
@@ -424,7 +423,6 @@ impl SingleBlockLatentCoordDesignCache {
             latent_dim: latent.values.latent_dim(),
             id_mode: latent.values.id_mode().clone(),
             manifold: latent.values.manifold().clone(),
-            retraction_registry: latent.values.retraction_registry().clone(),
             latent_id: latent.values.latent_id(),
             analytic_penalties: latent.analytic_penalties.clone(),
             analytic_rho_count,
@@ -659,13 +657,12 @@ impl SingleBlockLatentCoordDesignCache {
             .slice(s![self.rho_dim..self.rho_dim + latent_flat_len])
             .to_owned();
         let latent = std::sync::Arc::new(
-            gam_terms::latent::LatentCoordValues::from_flat_with_manifold_and_retraction_and_id(
+            gam_terms::latent::LatentCoordValues::from_flat_with_manifold_and_id(
                 flat,
                 self.n_obs,
                 self.latent_dim,
                 self.id_mode.clone(),
                 self.manifold.clone(),
-                self.retraction_registry.clone(),
                 self.latent_id,
             ),
         );

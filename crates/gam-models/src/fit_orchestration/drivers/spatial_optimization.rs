@@ -7262,7 +7262,7 @@ fn try_exact_joint_latent_coord_optimization(
     let (auxiliary_lower, auxiliary_upper) = latent_joint_auxiliary_domain(
         theta0.slice(s![rho_dim..]),
         latent_flat_dim,
-        &latent.values.effective_prior_supports(),
+        &latent.values.prior_supports(),
         latent.analytic_penalties.as_deref(),
         &direct_slots,
     )?;

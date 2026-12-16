@@ -46,7 +46,6 @@ pub mod penalty_null_basis;
 mod pseudo_logdet;
 pub mod psi_design_contract;
 pub mod psi_terms;
-pub mod riemannian_retraction;
 // `ρ`-posterior certificate/escalation DATA types contract-downed (#1521) so
 // gam-solve can store/return them without a back-edge into gam-inference; the
 // computation stays UP in the monolith `inference::rho_posterior`.
@@ -75,7 +74,6 @@ pub mod test_support;
 pub mod topology_certificates;
 pub mod types;
 
-pub use riemannian_retraction::LatentRetractionRegistry;
 pub use row_measure::RowSubsampleMask;
 
 pub use basis_error::{BasisError, CovariateSpan};

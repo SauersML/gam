@@ -84,16 +84,6 @@ pub fn simplex_frechet_mean(
     Ok(out)
 }
 
-/// Wrap a (possibly negative) reference index into `0..d`.
-fn resolve_reference(reference: isize, d: usize) -> usize {
-    let d_i = d as isize;
-    let mut r = reference % d_i;
-    if r < 0 {
-        r += d_i;
-    }
-    r as usize
-}
-
 /// Centered log-ratio coordinates: `clr(x)_j = ln x_j - mean_k ln x_k` after
 /// closure. Requires strictly positive compositions.
 pub fn clr(values: ArrayView2<'_, f64>) -> Result<Array2<f64>, String> {
@@ -113,68 +103,6 @@ pub fn clr(values: ArrayView2<'_, f64>) -> Result<Array2<f64>, String> {
         let mean = sum_log / (d as f64);
         for col in 0..d {
             out[[row, col]] -= mean;
-        }
-    }
-    Ok(out)
-}
-
-/// Additive log-ratio coordinates relative to `reference`: `alr(x)_j = ln x_j -
-/// ln x_ref` for `j != ref`, yielding `(d-1)` columns. Requires strictly
-/// positive compositions.
-pub fn alr(values: ArrayView2<'_, f64>, reference: isize) -> Result<Array2<f64>, String> {
-    validate_simplex_array(values)?;
-    require_positive(values, "ALR coordinates")?;
-    let (n, d) = values.dim();
-    let ref_idx = resolve_reference(reference, d);
-    let mut out = Array2::<f64>::zeros((n, d - 1));
-    for row in 0..n {
-        let log_ref = values[[row, ref_idx]].ln();
-        let mut k = 0usize;
-        for col in 0..d {
-            if col == ref_idx {
-                continue;
-            }
-            out[[row, k]] = values[[row, col]].ln() - log_ref;
-            k += 1;
-        }
-    }
-    Ok(out)
-}
-
-/// Inverse additive log-ratio: map `(d-1)` ALR coordinates back to the simplex
-/// via a numerically stable softmax with the reference logit pinned to zero.
-pub fn inverse_alr(coords: ArrayView2<'_, f64>, reference: isize) -> Result<Array2<f64>, String> {
-    let (n, dm1) = coords.dim();
-    if !coords.iter().all(|v| v.is_finite()) {
-        return Err("ALR coordinates must contain only finite values".to_string());
-    }
-    let d = dm1 + 1;
-    let ref_idx = resolve_reference(reference, d);
-    let mut out = Array2::<f64>::zeros((n, d));
-    for row in 0..n {
-        let mut max_v = f64::NEG_INFINITY;
-        let mut k = 0usize;
-        for col in 0..d {
-            let v = if col == ref_idx {
-                0.0
-            } else {
-                let val = coords[[row, k]];
-                k += 1;
-                val
-            };
-            out[[row, col]] = v;
-            if v > max_v {
-                max_v = v;
-            }
-        }
-        let mut total = 0.0_f64;
-        for col in 0..d {
-            let e = (out[[row, col]] - max_v).exp();
-            out[[row, col]] = e;
-            total += e;
-        }
-        for col in 0..d {
-            out[[row, col]] /= total;
         }
     }
     Ok(out)
@@ -342,24 +270,6 @@ mod tests {
         );
     }
 
-    // ── resolve_reference ─────────────────────────────────────────────────────
-
-    #[test]
-    fn resolve_reference_positive_index() {
-        assert_eq!(resolve_reference(1, 3), 1);
-        assert_eq!(resolve_reference(2, 3), 2);
-    }
-
-    #[test]
-    fn resolve_reference_negative_index_wraps() {
-        // -1 → last element (d-1)
-        assert_eq!(resolve_reference(-1, 3), 2);
-        // -2 → second-to-last
-        assert_eq!(resolve_reference(-2, 3), 1);
-        // -3 → first (same as 0)
-        assert_eq!(resolve_reference(-3, 3), 0);
-    }
-
     // ── clr known values ──────────────────────────────────────────────────────
 
     #[test]
@@ -381,23 +291,6 @@ mod tests {
                 row.sum().abs() < 1e-12,
                 "clr row must sum to zero, got {}",
                 row.sum()
-            );
-        }
-    }
-
-    // ── alr / inverse_alr round-trip ─────────────────────────────────────────
-
-    #[test]
-    fn alr_inverse_alr_round_trip() {
-        let m = array![[0.2_f64, 0.5, 0.3]];
-        let coords = alr(m.view(), -1).unwrap(); // reference = last
-        let recovered = inverse_alr(coords.view(), -1).unwrap();
-        for col in 0..3 {
-            assert!(
-                (recovered[[0, col]] - m[[0, col]]).abs() < 1e-12,
-                "col {col}: {} vs {}",
-                recovered[[0, col]],
-                m[[0, col]]
             );
         }
     }

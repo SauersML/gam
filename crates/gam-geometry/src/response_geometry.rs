@@ -4,8 +4,7 @@
 //!
 //! The sphere and the simplex have their own maps and means in their own modules. The other
 //! geometries ([`ResponseManifold`]) share one Riemannian Fréchet mean, a safeguarded
-//! Karcher iteration, and take their maps from [`RiemannianManifold`] and
-//! [`poincare`](crate::manifolds::poincare).
+//! Karcher iteration, and take their maps from [`RiemannianManifold`].
 
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 use opt::{BacktrackConfig, backtracking_line_search, constants};
@@ -95,9 +94,6 @@ impl ResponseManifold {
         value: ArrayView1<'_, f64>,
     ) -> GeometryResult<Array1<f64>> {
         match self {
-            Self::Poincare { curvature, .. } => {
-                crate::manifolds::poincare::log_map(base, value, *curvature)
-            }
             // #2351: the constant-curvature response chart identifies its
             // origin with the base point, so the logarithm evaluates in the
             // base-centred frame: log_0(value − base). At the origin the
@@ -111,9 +107,7 @@ impl ResponseManifold {
                 let centred = &value.to_owned() - &base;
                 chart.log_map(origin.view(), centred.view())
             }
-            Self::Spd { .. } | Self::Grassmann { .. } | Self::Stiefel { .. } => self
-                .riemannian()?
-                .log_map(base, value),
+            _ => self.riemannian()?.log_map(base, value),
         }
     }
 
@@ -124,9 +118,6 @@ impl ResponseManifold {
         tangent: ArrayView1<'_, f64>,
     ) -> GeometryResult<Array1<f64>> {
         match self {
-            Self::Poincare { curvature, .. } => {
-                crate::manifolds::poincare::exp_map(base, tangent, *curvature)
-            }
             // #2351: exact inverse of the centred logarithm above —
             // exp_0(tangent) + base. Round-trips exactly with log_point.
             Self::ConstantCurvature { dim, kappa } => {
@@ -135,36 +126,19 @@ impl ResponseManifold {
                 let centred = chart.exp_map(origin.view(), tangent)?;
                 Ok(centred + &base)
             }
-            Self::Spd { .. } | Self::Grassmann { .. } | Self::Stiefel { .. } => self
-                .riemannian()?
-                .exp_map(base, tangent),
+            _ => self.riemannian()?.exp_map(base, tangent),
         }
     }
 
     /// Squared metric norm `‖v‖²_base` of a tangent at `base`. Used by the
-    /// Karcher iteration's stationarity test. Poincaré uses the conformal
-    /// factor squared; the matrix manifolds and ConstantCurvature use the trait
-    /// metric product.
+    /// Karcher iteration's stationarity test.
     fn sq_metric_norm(
         &self,
         base: ArrayView1<'_, f64>,
         v: ArrayView1<'_, f64>,
     ) -> GeometryResult<f64> {
-        match self {
-            Self::Poincare { curvature, .. } => {
-                let lam = crate::manifolds::poincare::conformal_factor(base, *curvature)?;
-                Ok(lam * lam * v.iter().map(|x| x * x).sum::<f64>())
-            }
-            Self::ConstantCurvature { .. }
-            | Self::Spd { .. }
-            | Self::Grassmann { .. }
-            | Self::Stiefel { .. } => {
-                let gv = self
-                    .riemannian()?
-                    .metric_product(base, v)?;
-                Ok(v.dot(&gv).max(0.0))
-            }
-        }
+        let gv = self.riemannian()?.metric_product(base, v)?;
+        Ok(v.dot(&gv).max(0.0))
     }
 
     /// First-order rounding band of `sq_norm`, the computed
@@ -383,44 +357,23 @@ impl ResponseManifold {
                     * (spread + 2.0 * (1.0 + distance))
             }
             Self::Poincare { dim, curvature } => {
-                // `log_p(x) = (2/λ_p)·log_0((−p) ⊕ x)`, and the metric at `p`
-                // multiplies by `λ_p`, so the band is twice that of `log_0(y)`.
-                // Möbius addition forms three `dim`-term inner products, two
-                // coefficients, a denominator and one quotient per coordinate:
-                // `y` rounds by `γ_{2d+6}(c_u‖p‖ + c_v‖x‖ + ‖y‖·c_d)/denominator`
-                // with `c_u, c_v, c_d` the coefficients' absolute-value sums.
-                // `log_0(y) = atanh(s)/(√k‖y‖)·y`, `s = √k‖y‖`, turns a move `δy`
-                // into at most `δy·(1/(1 − s²) + atanh(s)/s)`: its radial slope and
-                // its angular stretch. The scalar factors add `γ_{2d+4}·d`.
+                // `ConstantCurvature::log_map` with `k = −κ`, `g_q = 1 − k‖q‖²`, `s = ‖x − p‖`
+                // and `D = g_p·g_x + ks²`: the direction `g_p(x − p) − ks²p` of length `s√D`
+                // times `d·g_p/2`, measured by `λ_p = 2/g_p`. A gauge rounds by
+                // `γ_{d+2}(1 + k‖q‖²)`. Relative to the gauges, `d` moves by at most `s/√D` and
+                // the scale by twice `d`. The direction rounds by `γ_{d+5}` of its terms'
+                // sizes, `s(1 + k‖p‖²)` and `ks²‖p‖`.
                 let k = -curvature;
-                let uv = -crate::manifold::dot(base, value);
-                let uu = base.dot(&base);
-                let vv = value.dot(&value);
-                let coeff_u = 1.0 + 2.0 * k * uv + k * vv;
-                let coeff_v = 1.0 - k * uu;
-                let denom = 1.0 + 2.0 * k * uv + k * k * uu * vv;
-                let mut y_sq = 0.0_f64;
-                for (&p, &x) in base.iter().zip(value.iter()) {
-                    let y = (coeff_u * (-p) + coeff_v * x) / denom;
-                    y_sq += y * y;
-                }
-                let y_norm = y_sq.sqrt();
-                let s = k.sqrt() * y_norm;
-                // `log_0` is exact on the whole open ball, and the radial slope
-                // `1/(1 − s²)` below carries its conditioning toward the rim. A
-                // shifted point on the rim to precision has no logarithm to band.
-                if !(s < 1.0) {
-                    return Err(GeometryError::Singular(
-                        "Poincaré logarithm target lies on the ball boundary to precision",
-                    ));
-                }
-                let magnitudes = (1.0 + 2.0 * k * uv.abs() + k * vv) * uu.sqrt()
-                    + (1.0 + k * uu) * vv.sqrt()
-                    + y_norm * (1.0 + 2.0 * k * uv.abs() + k * k * uu * vv);
-                let y_band = accumulation_growth(2 * dim + 6) * magnitudes / denom;
-                let angular = if s > 0.0 { s.atanh() / s } else { 1.0 };
-                2.0 * y_band * (1.0 / (1.0 - s * s) + angular)
-                    + accumulation_growth(2 * dim + 4) * distance
+                let (base_sq, value_sq) = (base.dot(&base), value.dot(&value));
+                let (base_gauge, value_gauge) = (1.0 - k * base_sq, 1.0 - k * value_sq);
+                let step = &value - &base;
+                let span = step.dot(&step).sqrt();
+                let root = (base_gauge * value_gauge + k * span * span).sqrt();
+                let gauges = accumulation_growth(dim + 2)
+                    * ((1.0 + k * base_sq) / base_gauge + (1.0 + k * value_sq) / value_gauge);
+                let direction = (1.0 + k * base_sq + k * span * base_sq.sqrt()) / root;
+                (span / root + 2.0 * distance) * gauges
+                    + accumulation_growth(dim + 6) * distance * (1.0 + direction)
             }
             Self::ConstantCurvature { dim, kappa } => {
                 // The centred chart takes `ℓ = T(κr²)·(x − p)` with `r = ‖x − p‖`,
@@ -2356,13 +2309,11 @@ mod tests {
         );
     }
 
-    /// The Poincaré logarithm is exact on the whole open ball, so two points
-    /// farther apart than `2·artanh(1 − BOUNDARY_EPS)` (the former log clamp's
-    /// horizon, where the mean used to be refused) have their geodesic
-    /// midpoint as the certified Fréchet mean: equidistant from both, to the
-    /// Karcher residual and the rim's conditioning.
+    /// The logarithm is exact on the whole open ball, so two points far apart have their
+    /// geodesic midpoint as the certified Fréchet mean: equidistant from both, to the Karcher
+    /// residual and the rim's conditioning.
     #[test]
-    fn poincare_mean_of_points_beyond_the_former_log_clamp_is_their_midpoint() {
+    fn the_poincare_mean_of_two_far_points_is_their_midpoint() {
         let manifold = ResponseManifold::Poincare {
             dim: 2,
             curvature: -1.0,
@@ -2370,27 +2321,17 @@ mod tests {
         let gap = 1.0e-7;
         let values = array![[1.0 - gap, 0.0], [-0.5, 0.0]];
         let mean = response_frechet_mean(manifold, values.view(), None)
-            .expect("a pair beyond the former clamp horizon has a certified mean");
+            .expect("a far pair has a certified mean");
         let residual = frechet_residual(manifold, values.view(), mean.view());
         let band = certified_band(manifold, values.view(), mean.view());
         assert!(
             residual <= 3.0 * band,
             "mean residual {residual:.3e} exceeds 3 x its rounding band {band:.3e}"
         );
-        let d_far = crate::manifolds::poincare::poincare_distance(mean.view(), values.row(0), -1.0)
-            .expect("distance");
-        let d_near = crate::manifolds::poincare::poincare_distance(mean.view(), values.row(1), -1.0)
-            .expect("distance");
-        let separation = crate::manifolds::poincare::poincare_distance(
-            values.row(0),
-            values.row(1),
-            -1.0,
-        )
-        .expect("distance");
-        assert!(
-            separation > 2.0 * (1.0 - crate::manifolds::poincare::BOUNDARY_EPS).atanh() + 1.0,
-            "the fixture must lie beyond the former clamp horizon: {separation}"
-        );
+        let ball = ConstantCurvature::new(2, -1.0);
+        let distance = |row: usize| ball.distance(mean.view(), values.row(row)).expect("distance");
+        let (d_far, d_near) = (distance(0), distance(1));
+        assert!(d_far + d_near > 13.0, "the fixture must be a far pair: {d_far} + {d_near}");
         // On the geodesic the two logarithms are `d_far·u` and `−d_near·u`,
         // so `|d_far − d_near| = 2‖ξ‖`; each distance also reads the far
         // point's `1 − |x|` to a few `ε/gap`.

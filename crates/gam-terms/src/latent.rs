@@ -65,8 +65,6 @@
 use faer::Side;
 use gam_linalg::faer_ndarray::FaerEigh;
 use gam_linalg::triangular::{CholeskyGuard, cholesky_factor_in_place, cholesky_solve_matrix};
-use gam_problem::LatentRetractionRegistry;
-use gam_problem::riemannian_retraction::RetractionKind;
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 use std::sync::atomic::{AtomicU64, Ordering};
 static NEXT_LATENT_COORD_ID: AtomicU64 = AtomicU64::new(1);
@@ -256,52 +254,6 @@ impl CoordinatePriorSupport {
             Self::Line | Self::Circle { .. } | Self::Interval { .. } => 1,
         }
     }
-
-    fn push_retraction_supports(kind: &RetractionKind, out: &mut Vec<Self>) {
-        match kind {
-            RetractionKind::Euclidean { dim } => out.extend(std::iter::repeat_n(Self::Line, *dim)),
-            RetractionKind::Circle => out.push(Self::Circle {
-                period: std::f64::consts::TAU,
-            }),
-            RetractionKind::Sphere { dim } => out.push(Self::Sphere { dim: *dim }),
-            RetractionKind::Product(product) => {
-                for part in &product.parts {
-                    Self::push_retraction_supports(part, out);
-                }
-            }
-        }
-    }
-}
-
-/// Coordinate-prior supports of a `latent_dim`-axis coordinate block with declared
-/// `manifold` and override `retraction_registry` (see [`LatentManifold::prior_supports`]).
-/// A non-Euclidean declared manifold is authoritative. On a Euclidean one an explicit
-/// override retraction, if any, decides. The factors tile `latent_dim` axes. Every
-/// coordinate representation (the dense per-atom block and the support-sparse slots)
-/// reads its prior supports here.
-pub fn coordinate_prior_supports(
-    manifold: &LatentManifold,
-    retraction_registry: &LatentRetractionRegistry,
-    latent_dim: usize,
-) -> Vec<CoordinatePriorSupport> {
-    let supports = if manifold.is_euclidean() {
-        match retraction_registry.kind() {
-            Some(kind) => {
-                let mut out = Vec::new();
-                CoordinatePriorSupport::push_retraction_supports(kind, &mut out);
-                out
-            }
-            None => vec![CoordinatePriorSupport::Line; latent_dim],
-        }
-    } else {
-        manifold.prior_supports(latent_dim)
-    };
-    let width: usize = supports.iter().map(CoordinatePriorSupport::ambient_axes).sum();
-    assert_eq!(
-        width, latent_dim,
-        "coordinate_prior_supports span {width} axes != latent_dim {latent_dim}"
-    );
-    supports
 }
 
 impl LatentManifold {
@@ -1042,8 +994,6 @@ pub struct LatentCoordValues {
     id_mode: LatentIdMode,
     /// Manifold used for per-row Riemannian updates.
     manifold: LatentManifold,
-    /// Explicit update-side retraction. The empty registry is Euclidean.
-    retraction_registry: LatentRetractionRegistry,
 }
 
 impl LatentCoordValues {
@@ -1053,28 +1003,11 @@ impl LatentCoordValues {
         id_mode: LatentIdMode,
         manifold: LatentManifold,
     ) -> Self {
-        Self::from_matrix_with_manifold_and_retraction(
-            matrix,
-            id_mode,
-            manifold,
-            LatentRetractionRegistry::all_euclidean(),
-        )
-    }
-
-    pub fn from_matrix_with_manifold_and_retraction(
-        matrix: ArrayView2<'_, f64>,
-        id_mode: LatentIdMode,
-        manifold: LatentManifold,
-        retraction_registry: LatentRetractionRegistry,
-    ) -> Self {
         id_mode
             .validate()
             .expect("invalid LatentIdMode for LatentCoordValues::from_matrix_with_manifold");
         let n_obs = matrix.nrows();
         let latent_dim = matrix.ncols();
-        retraction_registry
-            .validate_dim(latent_dim, "LatentCoordValues::from_matrix_with_manifold")
-            .expect("invalid latent retraction dimension");
         let mut values = Array1::<f64>::zeros(n_obs * latent_dim);
         for n in 0..n_obs {
             for k in 0..latent_dim {
@@ -1088,37 +1021,29 @@ impl LatentCoordValues {
             latent_dim,
             id_mode,
             manifold,
-            retraction_registry,
         };
         out.project_all_rows_to_manifold();
         out
     }
 
-    pub fn from_flat_with_manifold_and_retraction_and_id(
+    pub fn from_flat_with_manifold_and_id(
         values: Array1<f64>,
         n_obs: usize,
         latent_dim: usize,
         id_mode: LatentIdMode,
         manifold: LatentManifold,
-        retraction_registry: LatentRetractionRegistry,
         id: u64,
     ) -> Self {
         id_mode
             .validate()
-            .expect("invalid LatentIdMode for LatentCoordValues::from_flat_with_manifold_and_retraction_and_id");
+            .expect("invalid LatentIdMode for LatentCoordValues::from_flat_with_manifold_and_id");
         assert_eq!(
             values.len(),
             n_obs * latent_dim,
-            "LatentCoordValues::from_flat_with_manifold_and_retraction_and_id: length {} != n_obs * latent_dim = {}",
+            "LatentCoordValues::from_flat_with_manifold_and_id: length {} != n_obs * latent_dim = {}",
             values.len(),
             n_obs * latent_dim
         );
-        retraction_registry
-            .validate_dim(
-                latent_dim,
-                "LatentCoordValues::from_flat_with_manifold_and_retraction_and_id",
-            )
-            .expect("invalid latent retraction dimension");
         let mut out = Self {
             id,
             values,
@@ -1126,7 +1051,6 @@ impl LatentCoordValues {
             latent_dim,
             id_mode,
             manifold,
-            retraction_registry,
         };
         out.project_all_rows_to_manifold();
         out
@@ -1161,73 +1085,18 @@ impl LatentCoordValues {
         &self.manifold
     }
 
-    pub fn retraction_registry(&self) -> &LatentRetractionRegistry {
-        &self.retraction_registry
-    }
-
-    /// Effective "is all Euclidean" check used by the inner solver:
-    /// returns `true` only when *both* the declared `LatentManifold` and the
-    /// optional override retraction registry are Euclidean. The registry's
-    /// own `is_all_euclidean` answers a strictly narrower question (was an
-    /// explicit non-Euclidean override installed?) and would silently miss
-    /// non-Euclidean manifolds installed via `from_matrix_with_manifold` /
-    /// `with_manifold`, which left the registry at its `all_euclidean`
-    /// default. See `retract_flat_delta` for the matching update path.
-    pub fn effective_is_all_euclidean(&self) -> bool {
-        self.manifold.is_euclidean() && self.retraction_registry.is_all_euclidean()
-    }
-
-    /// Effective per-axis trust-region metric weights. When the manifold is
-    /// non-Euclidean it is the authoritative geometric description (it
-    /// covers `Interval` and `ProductWithMetric`, which the registry's
-    /// `RetractionKind` cannot express), so we read weights from it. When
-    /// the manifold is Euclidean but an explicit override retraction was
-    /// supplied (e.g. via the JSON `retraction:` key) the registry's
-    /// weights win.
-    pub fn effective_metric_weights(&self) -> Vec<f64> {
-        if self.manifold.is_euclidean() {
-            self.retraction_registry.metric_weights(self.latent_dim)
-        } else {
-            self.manifold.metric_weights()
-        }
-    }
-
-    /// Effective per-axis periodicity (`Some(period)` on wrapped axes). When
-    /// the declared manifold is non-Euclidean it is authoritative; when it is
-    /// Euclidean, an explicit override retraction (if any) decides. Returns a
-    /// `Vec` of length `latent_dim`.
-    pub fn effective_axis_periods(&self) -> Vec<Option<f64>> {
-        let periods = if self.manifold.is_euclidean() {
-            self.retraction_registry.axis_periods(self.latent_dim)
-        } else {
-            self.manifold.axis_periods()
-        };
-        assert_eq!(
-            periods.len(),
-            self.latent_dim,
-            "effective_axis_periods length {} != latent_dim {}",
-            periods.len(),
-            self.latent_dim
-        );
-        periods
-    }
-
-    /// Effective coordinate-prior supports (see [`LatentManifold::prior_supports`]).
-    /// As for [`Self::effective_axis_periods`], a non-Euclidean declared manifold
-    /// is authoritative, and on a Euclidean one an explicit override retraction
-    /// (if any) decides. The factors tile `latent_dim` axes.
-    pub fn effective_prior_supports(&self) -> Vec<CoordinatePriorSupport> {
-        coordinate_prior_supports(&self.manifold, &self.retraction_registry, self.latent_dim)
+    /// The supports of a prior on this block (see [`LatentManifold::prior_supports`]).
+    pub fn prior_supports(&self) -> Vec<CoordinatePriorSupport> {
+        self.manifold.prior_supports(self.latent_dim)
     }
 
     pub fn with_manifold(&self, manifold: LatentManifold) -> Self {
-        Self::from_flat_with_manifold_and_retraction_and_id(
+        Self::from_flat_with_manifold_and_id(
             self.values.clone(),
             self.n_obs,
             self.latent_dim,
             self.id_mode.clone(),
             manifold,
-            self.retraction_registry.clone(),
             self.id,
         )
     }
@@ -1267,37 +1136,27 @@ impl LatentCoordValues {
     /// Apply a flat tangent update row-by-row through the manifold retraction.
     pub fn retract_flat_delta(&mut self, delta: ArrayView1<'_, f64>) {
         assert_eq!(delta.len(), self.values.len());
-        if self.retraction_registry.is_all_euclidean() {
-            if self.manifold.is_euclidean() {
-                for (t, dt) in self.values.iter_mut().zip(delta.iter()) {
-                    *t += *dt;
-                }
-                return;
-            }
-            assert_eq!(
-                self.manifold.ambient_dim(self.latent_dim),
-                self.latent_dim,
-                "LatentCoordValues::retract_flat_delta: manifold ambient dim does not match latent_dim",
-            );
-            for n in 0..self.n_obs {
-                let start = n * self.latent_dim;
-                let end = start + self.latent_dim;
-                let next = self.manifold.retract(
-                    self.values.slice(ndarray::s![start..end]),
-                    delta.slice(ndarray::s![start..end]),
-                );
-                for a in 0..self.latent_dim {
-                    self.values[start + a] = next[a];
-                }
+        if self.manifold.is_euclidean() {
+            for (t, dt) in self.values.iter_mut().zip(delta.iter()) {
+                *t += *dt;
             }
             return;
         }
+        assert_eq!(
+            self.manifold.ambient_dim(self.latent_dim),
+            self.latent_dim,
+            "LatentCoordValues::retract_flat_delta: manifold ambient dim does not match latent_dim",
+        );
         for n in 0..self.n_obs {
             let start = n * self.latent_dim;
             let end = start + self.latent_dim;
-            let mut current = self.values.slice_mut(ndarray::s![start..end]);
-            let xi = delta.slice(ndarray::s![start..end]);
-            self.retraction_registry.retract(&mut current, xi);
+            let next = self.manifold.retract(
+                self.values.slice(ndarray::s![start..end]),
+                delta.slice(ndarray::s![start..end]),
+            );
+            for a in 0..self.latent_dim {
+                self.values[start + a] = next[a];
+            }
         }
     }
 
@@ -1804,7 +1663,7 @@ mod tests {
             sphere,
         );
         assert_eq!(
-            coords.effective_prior_supports(),
+            coords.prior_supports(),
             vec![CoordinatePriorSupport::Sphere { dim: 3 }]
         );
     }
@@ -2043,12 +1902,7 @@ mod tests {
         );
     }
 
-    /// Regression for issue #191 (and the K=2 periodic case of #174):
-    /// `from_matrix_with_manifold(Circle)` must produce a value whose
-    /// update path wraps into `[0, 2π)` even though the override
-    /// `LatentRetractionRegistry` is left at its `all_euclidean` default.
-    /// Before the fix, the retraction silently decayed to Euclidean and
-    /// values drifted outside the circle on every Newton step.
+    /// #191: an update of a circle coordinate wraps into `[0, 2π)`.
     #[test]
     fn circle_manifold_update_wraps_into_canonical_interval() {
         let two_pi = std::f64::consts::TAU;
@@ -2081,9 +1935,7 @@ mod tests {
         );
     }
 
-    /// Mirror of the Circle regression for `LatentManifold::Sphere`: the
-    /// per-row update must preserve unit norm. Before the fix the registry
-    /// stayed Euclidean and the additive update broke the constraint.
+    /// #191: an update of a sphere coordinate keeps its unit norm.
     #[test]
     fn sphere_manifold_update_preserves_unit_norm() {
         let m = array![[1.0_f64, 0.0, 0.0]];

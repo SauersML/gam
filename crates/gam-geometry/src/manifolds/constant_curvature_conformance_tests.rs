@@ -15,14 +15,10 @@
 //! | Möbius-translation invariance | the space really is homogeneous |
 //! | `d_κ(x,y) = d_{±1}(√|κ|x, √|κ|y)/√|κ|` | the κ-family is one manifold rescaled |
 //! | `κ = 0 ⇒ d = 2‖x−y‖` | the flat member is flat (in the `λ₀ = 2` gauge) |
-//! | `κ = −1 ⇒ poincare_distance` | agreement with a **separate implementation** |
+//! | `κ = −1 ⇒ d = arcosh(1 + 2δ)` | the hyperbolic member against its textbook form |
 //! | `J_κ(r) = (sn_κ(r)/r)^{d−1}` | the volume element against its closed form |
 //! | metric axioms | symmetry and the triangle inequality |
 //! | `‖log_x y‖_{g_x} = d(x,y)` | the logarithm and the distance are the same geometry |
-//!
-//! The cross-implementation row is the strongest of these: `poincare.rs` reaches
-//! hyperbolic distance by a different route, so agreement at `1e-15` is evidence
-//! about the mathematics, not about a shared helper.
 //!
 //! ### The κ-jets are checked against the value path, not against themselves
 //!
@@ -56,7 +52,6 @@ use ndarray::Array1;
 
 use crate::manifold::RiemannianManifold;
 use crate::manifolds::constant_curvature::ConstantCurvature;
-use crate::manifolds::poincare;
 
 struct Rng(u64);
 
@@ -221,10 +216,9 @@ fn the_flat_and_hyperbolic_members_match_their_classical_forms() {
     //   κ = 0  — the conformal gauge is λ₀ = 2, so the flat metric is 4δ and
     //            the distance is 2‖x − y‖ (Euclidean up to the isometry x ↦ 2x,
     //            exactly as the module documents).
-    //   κ = −1 — must agree with `poincare.rs`, which computes hyperbolic
-    //            distance by an independent route. This is the only assertion
-    //            in the file that compares two implementations rather than an
-    //            implementation to a formula, and so is the strongest.
+    //   κ = −1 — the textbook distance of the Poincaré ball,
+    //            arcosh(1 + 2‖x−y‖²/((1−‖x‖²)(1−‖y‖²))), whose own error grows like
+    //            ε/d for near points.
     let mut flat_checked = 0usize;
     let mut hyperbolic_checked = 0usize;
     for dim in DIMS {
@@ -246,11 +240,11 @@ fn the_flat_and_hyperbolic_members_match_their_classical_forms() {
             let got = hyperbolic
                 .distance(x.view(), y.view())
                 .expect("hyperbolic distance");
-            let want =
-                poincare::poincare_distance(x.view(), y.view(), -1.0).expect("poincare distance");
+            let delta = (&x - &y).dot(&(&x - &y)) / ((1.0 - x.dot(&x)) * (1.0 - y.dot(&y)));
+            let want = (1.0 + 2.0 * delta).acosh();
             assert!(
-                (got - want).abs() <= 1.0e-12 * want.max(1.0),
-                "dim {dim}: kappa=-1 distance {got} disagrees with poincare.rs {want}"
+                (got - want).abs() <= 1.0e-12 * want.max(1.0) + 8.0 * f64::EPSILON / got,
+                "dim {dim}: kappa=-1 distance {got} disagrees with the textbook form {want}"
             );
             hyperbolic_checked += 1;
         }
