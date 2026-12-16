@@ -80,14 +80,15 @@ impl ChannelRow<6> for GaussianWiggleRow {
     }
 }
 
-impl WiggleRowFamily<6> for GaussianLocationScaleWiggleFamily {
+impl ChannelRowFamily<6> for GaussianLocationScaleWiggleFamily {
     type Row = GaussianWiggleRow;
+    const PREDICTORS: usize = 2;
 
     fn likelihood_rows(
         &self,
         block_states: &[ParameterBlockState],
         directions: usize,
-    ) -> Result<WiggleRows<GaussianWiggleRow>, String> {
+    ) -> Result<LikelihoodRows<GaussianWiggleRow>, String> {
         validate_block_count::<GamlssError>(
             "GaussianLocationScaleWiggleFamily",
             3,
@@ -113,7 +114,7 @@ impl WiggleRowFamily<6> for GaussianLocationScaleWiggleFamily {
             kappa: scalars.kappa[i],
             obs_weight: scalars.obs_weight[i],
         });
-        Ok(WiggleRows {
+        Ok(LikelihoodRows {
             rows: rows.collect(),
             basis,
         })
@@ -264,159 +265,6 @@ impl GaussianLocationScaleWiggleFamily {
         self.likelihood_rows(block_states, 2)?
             .hessian_along_both(&[&xmu, &x_ls], d_beta_u_flat, d_beta_v_flat)
             .map(Some)
-    }
-
-    pub(crate) fn exact_newton_joint_psi_terms_from_designs(
-        &self,
-        block_states: &[ParameterBlockState],
-        derivative_blocks: &[Vec<crate::custom_family::CustomFamilyBlockPsiDerivative>],
-        psi_index: usize,
-        xmu: &Array2<f64>,
-        x_ls: &Array2<f64>,
-    ) -> Result<Option<gam_problem::ExactNewtonJointPsiTerms>, String> {
-        let Some(dir_a) = self.exact_newton_joint_psi_direction(
-            block_states,
-            derivative_blocks,
-            psi_index,
-            xmu,
-            x_ls,
-            &self.policy,
-        )?
-        else {
-            return Ok(None);
-        };
-        let rows = self.likelihood_rows(block_states, 1)?;
-        channel_rows::first_order(&rows.channels(&[xmu, x_ls]), dir_a.motion(), None, rows.row())
-            .map(Some)
-    }
-
-    pub(crate) fn exact_newton_joint_psisecond_order_terms_from_designs(
-        &self,
-        block_states: &[ParameterBlockState],
-        derivative_blocks: &[Vec<crate::custom_family::CustomFamilyBlockPsiDerivative>],
-        psi_i: usize,
-        psi_j: usize,
-        xmu: &Array2<f64>,
-        x_ls: &Array2<f64>,
-    ) -> Result<Option<gam_problem::ExactNewtonJointPsiSecondOrderTerms>, String> {
-        let Some(dir_a) = self.exact_newton_joint_psi_direction(
-            block_states,
-            derivative_blocks,
-            psi_i,
-            xmu,
-            x_ls,
-            &self.policy,
-        )?
-        else {
-            return Ok(None);
-        };
-        let Some(dir_b) = self.exact_newton_joint_psi_direction(
-            block_states,
-            derivative_blocks,
-            psi_j,
-            xmu,
-            x_ls,
-            &self.policy,
-        )?
-        else {
-            return Ok(None);
-        };
-        Ok(Some(
-            self.exact_newton_joint_psisecond_order_terms_from_parts(
-                block_states,
-                derivative_blocks,
-                &dir_a,
-                &dir_b,
-                xmu,
-                x_ls,
-            )?,
-        ))
-    }
-
-    pub(crate) fn exact_newton_joint_psisecond_order_terms_from_parts(
-        &self,
-        block_states: &[ParameterBlockState],
-        derivative_blocks: &[Vec<crate::custom_family::CustomFamilyBlockPsiDerivative>],
-        dir_a: &LocationScaleJointPsiDirection,
-        dir_b: &LocationScaleJointPsiDirection,
-        xmu: &Array2<f64>,
-        x_ls: &Array2<f64>,
-    ) -> Result<gam_problem::ExactNewtonJointPsiSecondOrderTerms, String> {
-        let second_drifts = self.exact_newton_joint_psisecond_design_drifts(
-            block_states,
-            derivative_blocks,
-            dir_a,
-            dir_b,
-            xmu,
-            x_ls,
-        )?;
-        let rows = self.likelihood_rows(block_states, 2)?;
-        channel_rows::second_order(
-            &rows.channels(&[xmu, x_ls]),
-            dir_a.motion(),
-            dir_b.motion(),
-            second_drifts.motion(xmu, x_ls),
-            None,
-            rows.row(),
-        )
-    }
-
-    pub(crate) fn exact_newton_joint_psihessian_directional_derivative_from_parts(
-        &self,
-        block_states: &[ParameterBlockState],
-        dir_a: &LocationScaleJointPsiDirection,
-        d_beta_flat: &Array1<f64>,
-        xmu: &Array2<f64>,
-        x_ls: &Array2<f64>,
-    ) -> Result<Array2<f64>, String> {
-        let rows = self.likelihood_rows(block_states, 2)?;
-        channel_rows::hessian_drift(
-            &rows.channels(&[xmu, x_ls]),
-            dir_a.motion(),
-            d_beta_flat,
-            None,
-            rows.row(),
-        )
-    }
-
-    pub(crate) fn exact_newton_joint_psi_terms_for_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        derivative_blocks: &[Vec<crate::custom_family::CustomFamilyBlockPsiDerivative>],
-        psi_index: usize,
-    ) -> Result<Option<gam_problem::ExactNewtonJointPsiTerms>, String> {
-        let Some((xmu, x_ls)) = self.exact_joint_dense_block_designs(Some(specs))? else {
-            return Ok(None);
-        };
-        self.exact_newton_joint_psi_terms_from_designs(
-            block_states,
-            derivative_blocks,
-            psi_index,
-            &xmu,
-            &x_ls,
-        )
-    }
-
-    pub(crate) fn exact_newton_joint_psisecond_order_terms_for_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        derivative_blocks: &[Vec<crate::custom_family::CustomFamilyBlockPsiDerivative>],
-        psi_i: usize,
-        psi_j: usize,
-    ) -> Result<Option<gam_problem::ExactNewtonJointPsiSecondOrderTerms>, String> {
-        let Some((xmu, x_ls)) = self.exact_joint_dense_block_designs(Some(specs))? else {
-            return Ok(None);
-        };
-        self.exact_newton_joint_psisecond_order_terms_from_designs(
-            block_states,
-            derivative_blocks,
-            psi_i,
-            psi_j,
-            &xmu,
-            &x_ls,
-        )
     }
 }
 
@@ -835,71 +683,7 @@ impl CustomFamily for GaussianLocationScaleWiggleFamily {
         )
     }
 
-    impl_location_scale_joint_psi_custom_family_hooks!("GaussianLocationScaleWiggleFamily");
-
-    fn exact_newton_joint_psi_workspace(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
-    ) -> Result<Option<Arc<dyn ExactNewtonJointPsiWorkspace>>, String> {
-        if hyper_layout.family_axis_count() != 0 {
-            return Err("GaussianLocationScaleWiggleFamily does not declare family-owned hyper axes"
-                .to_string());
-        }
-        if !self.exact_joint_supported() {
-            return Ok(None);
-        }
-        Ok(Some(Arc::new(
-            GaussianLocationScaleWiggleExactNewtonJointPsiWorkspace::new(
-                self.clone(),
-                block_states.to_vec(),
-                specs,
-                hyper_layout.design_derivative_blocks().to_vec(),
-            )?,
-        )))
-    }
-
-    /// Outer-aware joint ψ workspace with optional row subsample.
-    ///
-    /// The wiggle ψ workspace shares the generic `LocationScaleJointPsiWorkspace`
-    /// with the non-wiggle GLS family, and the subsample is plumbed through
-    /// the trait. The wiggle's `ws_psi_*_from_parts` impls currently drop the
-    /// subsample and fall back to the full-data exact wiggle ψ path; see
-    /// their inline rationale and the `apply_ht_mask_*` helpers used by the
-    /// non-wiggle GLS family. Storing the subsample here keeps the workspace
-    /// signature uniform across both families and leaves a hook for the
-    /// follow-up that refactors the wiggle inline arrays into a weights
-    /// struct so HT masking can be applied in one place. Even without that
-    /// refactor, the total outer score under subsampling remains an unbiased
-    /// estimator of the full-data outer score: HT-unbiased LL
-    /// (`log_likelihood_only_with_options`) + HT-unbiased ρ-Hessian
-    /// (`exact_newton_joint_hessian_workspace_with_options`) + exact-unbiased
-    /// ψ (the wiggle workspace path) = unbiased.
-    fn exact_newton_joint_psi_workspace_with_options(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
-        options: &BlockwiseFitOptions,
-    ) -> Result<Option<Arc<dyn ExactNewtonJointPsiWorkspace>>, String> {
-        if hyper_layout.family_axis_count() != 0 {
-            return Err("GaussianLocationScaleWiggleFamily does not declare family-owned hyper axes"
-                .to_string());
-        }
-        if !self.exact_joint_supported() {
-            return Ok(None);
-        }
-        Ok(Some(Arc::new(
-            GaussianLocationScaleWiggleExactNewtonJointPsiWorkspace::new_with_subsample(
-                self.clone(),
-                block_states.to_vec(),
-                specs,
-                hyper_layout.design_derivative_blocks().to_vec(),
-                options.outer_score_subsample.clone(),
-            )?,
-        )))
-    }
+    design_motion_hooks!();
 
     fn block_geometry(
         &self,

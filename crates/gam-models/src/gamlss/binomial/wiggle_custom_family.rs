@@ -147,7 +147,7 @@ impl CustomFamily for BinomialLocationScaleWiggleFamily {
 
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
         let core = self.core(block_states)?;
-        let WiggleRows { rows, basis } = self.likelihood_rows_over(&core, block_states, 0)?;
+        let LikelihoodRows { rows, basis } = self.likelihood_rows_over(&core, block_states, 0)?;
         // The rows differentiate the loss `−ℓ`. The threshold and log-σ blocks
         // carry their row score and within-block curvature, which the caller
         // contracts with the designs it solves on (#3015). The wiggle block's
@@ -455,30 +455,7 @@ impl CustomFamily for BinomialLocationScaleWiggleFamily {
         )
     }
 
-    impl_location_scale_joint_psi_custom_family_hooks!("BinomialLocationScaleWiggleFamily");
-
-    fn exact_newton_joint_psi_workspace(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
-    ) -> Result<Option<Arc<dyn ExactNewtonJointPsiWorkspace>>, String> {
-        if hyper_layout.family_axis_count() != 0 {
-            return Err("BinomialLocationScaleWiggleFamily does not declare family-owned hyper axes"
-                .to_string());
-        }
-        if !self.exact_joint_supported() {
-            return Ok(None);
-        }
-        Ok(Some(Arc::new(
-            BinomialLocationScaleWiggleExactNewtonJointPsiWorkspace::new(
-                self.clone(),
-                block_states.to_vec(),
-                specs,
-                hyper_layout.design_derivative_blocks().to_vec(),
-            )?,
-        )))
-    }
+    design_motion_hooks!();
 
     fn block_geometry(
         &self,

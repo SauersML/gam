@@ -115,42 +115,26 @@ fn at<const K: usize>(values: &[impl Borrow<Array1<f64>>], row: usize) -> [f64; 
     })
 }
 
-/// The derivative of the first `M` designs along one ψ, and that derivative
-/// applied to the current coefficients.
-#[derive(Clone, Copy)]
-pub(crate) struct Motion<'a, const M: usize> {
-    pub(crate) designs: [CustomFamilyPsiLinearMapRef<'a>; M],
-    pub(crate) values: [&'a Array1<f64>; M],
+/// The derivative of the first designs along one ψ, and that derivative applied
+/// to the current coefficients.
+pub(crate) struct Motion {
+    designs: Vec<PsiDesignMap>,
+    values: Vec<Array1<f64>>,
 }
 
-impl LocationScaleJointPsiDirection {
-    pub(crate) fn motion(&self) -> Motion<'_, 2> {
-        Motion {
-            designs: [
-                self.x_primary_psi.as_linear_map_ref(),
-                self.x_ls_psi.as_linear_map_ref(),
-            ],
-            values: [&self.z_primary_psi, &self.z_ls_psi],
-        }
-    }
-}
-
-impl LocationScaleJointPsiSecondDrifts {
-    pub(crate) fn motion(&self, x_primary: &Array2<f64>, x_ls: &Array2<f64>) -> Motion<'_, 2> {
-        let map = |action, dense, design: &Array2<f64>| {
-            second_psi_linear_map(action, dense, design.nrows(), design.ncols())
-        };
-        Motion {
-            designs: [
-                map(
-                    self.x_primary_ab_action.as_ref(),
-                    self.x_primary_ab.as_ref(),
-                    x_primary,
-                ),
-                map(self.x_ls_ab_action.as_ref(), self.x_ls_ab.as_ref(), x_ls),
-            ],
-            values: [&self.z_primary_ab, &self.z_ls_ab],
-        }
+impl Motion {
+    /// `designs[c]` moves the design of block `c`.
+    pub(crate) fn new(
+        designs: Vec<PsiDesignMap>,
+        block_states: &[ParameterBlockState],
+    ) -> Result<Self, String> {
+        let values = designs
+            .iter()
+            .zip(block_states)
+            .map(|(map, state)| map.forward_mul(state.beta.view()))
+            .collect::<Result<_, _>>()
+            .map_err(|error| error.to_string())?;
+        Ok(Self { designs, values })
     }
 }
 
@@ -182,7 +166,7 @@ impl<const K: usize, const F: usize, const P: usize> RowTerms<K, F, P> {
 const FIXED_PAIR: (usize, usize) = (0, 0);
 
 /// No design moves along the coefficients.
-const STILL: &[Motion<'_, 0>] = &[];
+const STILL: &[&Motion] = &[];
 
 fn times<const K: usize>(matrix: &[[f64; K]; K], vector: &[f64; K]) -> [f64; K] {
     std::array::from_fn(|c| dot(&matrix[c], vector))
@@ -245,9 +229,9 @@ fn sampling_weights(
 /// For every left factor the weighted right factors are added up row by row
 /// before one matrix product is taken, and only half of the symmetric Hessian
 /// is accumulated: the result is that half plus its transpose.
-fn assemble<const K: usize, const F: usize, const P: usize, const M: usize>(
+fn assemble<const K: usize, const F: usize, const P: usize>(
     channels: &Channels<'_>,
-    motions: &[Motion<'_, M>],
+    motions: &[&Motion],
     pairs: [(usize, usize); P],
     subsample: Option<&[crate::outer_subsample::WeightedOuterRow]>,
     row_terms: impl Fn(usize) -> Result<RowTerms<K, F, P>, String> + Sync,
@@ -279,12 +263,11 @@ fn assemble<const K: usize, const F: usize, const P: usize, const M: usize>(
                 channels.designs.iter().map(|_| None).collect();
             for (slot, map) in moved.iter_mut().zip(&motion.designs) {
                 *slot = match map {
-                    CustomFamilyPsiLinearMapRef::Zero { .. } => None,
-                    CustomFamilyPsiLinearMapRef::Dense(design) => {
-                        Some(design.slice(s![rows.clone(), ..]).into())
+                    PsiDesignMap::Zero { .. } => None,
+                    PsiDesignMap::Dense { matrix } => {
+                        Some(matrix.slice(s![rows.clone(), ..]).into())
                     }
-                    CustomFamilyPsiLinearMapRef::First(_)
-                    | CustomFamilyPsiLinearMapRef::Second(_) => Some(
+                    PsiDesignMap::First { .. } | PsiDesignMap::Second { .. } => Some(
                         map.row_chunk(rows.clone())
                             .map_err(|error| error.to_string())?
                             .into(),
@@ -419,9 +402,9 @@ pub(crate) fn hessian_along_both<const K: usize, R: ChannelRow<K>>(
 
 /// `V_a`, `s_a` and `H_a`. A design that moves through an implicit operator
 /// gets `H_a` as an operator too, so its derivative is never formed as a matrix.
-pub(crate) fn first_order<const K: usize, const M: usize, R: ChannelRow<K>>(
+pub(crate) fn first_order<const K: usize, R: ChannelRow<K>>(
     channels: &Channels<'_>,
-    a: Motion<'_, M>,
+    a: &Motion,
     subsample: Option<&[crate::outer_subsample::WeightedOuterRow]>,
     row: impl Fn(usize) -> Result<R, String> + Sync,
 ) -> Result<gam_problem::ExactNewtonJointPsiTerms, String> {
@@ -439,7 +422,7 @@ pub(crate) fn first_order<const K: usize, const M: usize, R: ChannelRow<K>>(
     let implicit = a
         .designs
         .iter()
-        .any(|map| matches!(map, CustomFamilyPsiLinearMapRef::First(_)));
+        .any(|map| matches!(map, PsiDesignMap::First { .. }));
     if !implicit {
         let (objective_psi, score_psi, hessian_psi) =
             assemble(channels, &[a], PAIRS, subsample, row_terms)?;
@@ -466,12 +449,13 @@ pub(crate) fn first_order<const K: usize, const M: usize, R: ChannelRow<K>>(
         score_c += &fast_atv(channels.designs[c], &column(&|row| row.score[0][c]));
         let action = match a.designs.get(c) {
             Some(map) => {
-                score_c += &map.transpose_mul(column(&|row| row.score[1][c]).view());
+                score_c += &map
+                    .as_linear_map_ref()
+                    .transpose_mul(column(&|row| row.score[1][c]).view());
                 match map {
-                    CustomFamilyPsiLinearMapRef::First(action) => Some((*action).clone()),
-                    CustomFamilyPsiLinearMapRef::Zero { .. } => None,
-                    CustomFamilyPsiLinearMapRef::Dense(_)
-                    | CustomFamilyPsiLinearMapRef::Second(_) => {
+                    PsiDesignMap::First { action } => Some(action.clone()),
+                    PsiDesignMap::Zero { .. } => None,
+                    PsiDesignMap::Dense { .. } | PsiDesignMap::Second { .. } => {
                         return Err(GamlssError::UnsupportedConfiguration {
                             reason: "one ψ moves an implicit and a dense design".to_string(),
                         }
@@ -509,11 +493,11 @@ pub(crate) fn first_order<const K: usize, const M: usize, R: ChannelRow<K>>(
 }
 
 /// `V_ab`, `s_ab` and `H_ab`.
-pub(crate) fn second_order<const K: usize, const M: usize, R: ChannelRow<K>>(
+pub(crate) fn second_order<const K: usize, R: ChannelRow<K>>(
     channels: &Channels<'_>,
-    a: Motion<'_, M>,
-    b: Motion<'_, M>,
-    ab: Motion<'_, M>,
+    a: &Motion,
+    b: &Motion,
+    ab: &Motion,
     subsample: Option<&[crate::outer_subsample::WeightedOuterRow]>,
     row: impl Fn(usize) -> Result<R, String> + Sync,
 ) -> Result<ExactNewtonJointPsiSecondOrderTerms, String> {
@@ -554,16 +538,21 @@ pub(crate) fn second_order<const K: usize, const M: usize, R: ChannelRow<K>>(
 }
 
 /// `D_u H_a`, the change of `H_a` as the coefficients move along `u`.
-pub(crate) fn hessian_drift<const K: usize, const M: usize, R: ChannelRow<K>>(
+pub(crate) fn hessian_drift<const K: usize, R: ChannelRow<K>>(
     channels: &Channels<'_>,
-    a: Motion<'_, M>,
+    a: &Motion,
     u: &Array1<f64>,
     subsample: Option<&[crate::outer_subsample::WeightedOuterRow]>,
     row: impl Fn(usize) -> Result<R, String> + Sync,
 ) -> Result<Array2<f64>, String> {
     let w = channels.along(u)?;
-    let moved: [Array1<f64>; M] =
-        std::array::from_fn(|c| a.designs[c].forward_mul(u.slice(s![channels.ranges[c].clone()])));
+    let moved: Vec<Array1<f64>> = a
+        .designs
+        .iter()
+        .zip(&channels.ranges)
+        .map(|(map, range)| map.forward_mul(u.slice(s![range.clone()])))
+        .collect::<Result<_, _>>()
+        .map_err(|error| error.to_string())?;
     let (_, _, hessian) = assemble(channels, &[a], [FIXED_PAIR, (1, 0)], subsample, |i| {
         let row = row(i)?;
         let w_i = at(&w, i);

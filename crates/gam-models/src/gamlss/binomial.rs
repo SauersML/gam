@@ -37,6 +37,7 @@ pub(crate) use kernel::binomial_classical_deviance;
 pub(crate) use kernel::*;
 
 mod location_scale;
+pub use location_scale::BinomialLocationScaleFamily;
 
 mod location_scale_workspace;
 pub(crate) use location_scale_workspace::*;
@@ -45,9 +46,6 @@ mod wiggle;
 pub use wiggle::*;
 
 mod wiggle_custom_family;
-
-#[cfg(test)]
-mod design_motion_tests;
 
 #[cfg(test)]
 mod information_rows_932_tests;

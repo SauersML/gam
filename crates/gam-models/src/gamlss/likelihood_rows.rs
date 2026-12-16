@@ -1,18 +1,18 @@
-//! The joint Hessian of a family with a monotone wiggle, and its derivatives
-//! along the coefficients, from one evaluation of the likelihood rows.
+//! The likelihood rows of a family at one set of block states, and the joint
+//! Hessian of a family with a monotone wiggle from one evaluation of them.
 
 use super::channel_rows::{Channels, SharedChannels};
 use super::*;
 use std::sync::OnceLock;
 
 /// The likelihood rows at one set of block states, and the bases
-/// `B(q0), B′(q0), …` that their wiggle channels read.
-pub(crate) struct WiggleRows<R> {
+/// `B(q0), B′(q0), …` that their wiggle channels read; none without a wiggle.
+pub(crate) struct LikelihoodRows<R> {
     pub(crate) rows: Vec<R>,
     pub(crate) basis: Vec<Array2<f64>>,
 }
 
-impl<R: Copy + Sync> WiggleRows<R> {
+impl<R: Copy + Sync> LikelihoodRows<R> {
     pub(crate) fn channels<'a>(&'a self, blocks: &[&'a Array2<f64>]) -> Channels<'a> {
         Channels::new(blocks, &self.basis)
     }
@@ -69,10 +69,15 @@ impl<R: Copy + Sync> WiggleRows<R> {
     }
 }
 
-/// A family whose likelihood row reads the predictors of its blocks and a
-/// monotone wiggle on top of them.
-pub(crate) trait WiggleRowFamily<const K: usize>: CustomFamily + Send + Sync {
+/// A family whose likelihood row reads the predictors of its first blocks and,
+/// where it has one, a monotone wiggle on top of them.
+pub(crate) trait ChannelRowFamily<const K: usize>:
+    CustomFamily + Clone + Send + Sync + 'static
+{
     type Row: ChannelRow<K> + Copy + Send + Sync;
+
+    /// How many blocks bring a design of their own.
+    const PREDICTORS: usize;
 
     /// The rows at `block_states`, deep enough for the Hessian and its
     /// derivatives along up to `directions` coefficient directions.
@@ -80,11 +85,11 @@ pub(crate) trait WiggleRowFamily<const K: usize>: CustomFamily + Send + Sync {
         &self,
         block_states: &[ParameterBlockState],
         directions: usize,
-    ) -> Result<WiggleRows<Self::Row>, String>;
+    ) -> Result<LikelihoodRows<Self::Row>, String>;
 }
 
 /// The matrix-free joint Hessian at fixed block states, with its derivatives.
-pub(crate) struct WiggleHessianWorkspace<const K: usize, F: WiggleRowFamily<K>> {
+pub(crate) struct WiggleHessianWorkspace<const K: usize, F: ChannelRowFamily<K>> {
     family: F,
     block_states: Vec<ParameterBlockState>,
     /// The designs are shared, so this costs no copy of them.
@@ -99,7 +104,7 @@ pub(crate) struct WiggleHessianWorkspace<const K: usize, F: WiggleRowFamily<K>> 
     derivatives: OnceLock<(SharedChannels, Vec<F::Row>)>,
 }
 
-impl<const K: usize, F: WiggleRowFamily<K>> WiggleHessianWorkspace<K, F> {
+impl<const K: usize, F: ChannelRowFamily<K>> WiggleHessianWorkspace<K, F> {
     pub(crate) fn new(
         family: F,
         block_states: &[ParameterBlockState],
@@ -110,7 +115,7 @@ impl<const K: usize, F: WiggleRowFamily<K>> WiggleHessianWorkspace<K, F> {
         let blocks: Vec<SharedDesign> = blocks.into_iter().map(SharedDesign::new).collect();
         let row_factor =
             subsample.map(|rows| outer_subsample_row_factor(rows, blocks[0].matrix().nrows()));
-        let WiggleRows { rows, basis } = family.likelihood_rows(block_states, 0)?;
+        let LikelihoodRows { rows, basis } = family.likelihood_rows(block_states, 0)?;
         let hessian = SharedChannels::new(blocks.clone(), basis)
             .hessian::<K, F::Row>(row_factor.as_ref(), |i| Ok(rows[i]))?;
         Ok(Self {
@@ -130,13 +135,13 @@ impl<const K: usize, F: WiggleRowFamily<K>> WiggleHessianWorkspace<K, F> {
         if let Some(built) = self.derivatives.get() {
             return Ok(built);
         }
-        let WiggleRows { rows, basis } = self.family.likelihood_rows(&self.block_states, 2)?;
+        let LikelihoodRows { rows, basis } = self.family.likelihood_rows(&self.block_states, 2)?;
         let channels = SharedChannels::new(self.blocks.clone(), basis);
         Ok(self.derivatives.get_or_init(|| (channels, rows)))
     }
 }
 
-impl<const K: usize, F: WiggleRowFamily<K>> ExactNewtonJointHessianWorkspace
+impl<const K: usize, F: ChannelRowFamily<K>> ExactNewtonJointHessianWorkspace
     for WiggleHessianWorkspace<K, F>
 {
     fn warm_up_outer_caches_for_mode(

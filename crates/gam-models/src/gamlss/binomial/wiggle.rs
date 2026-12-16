@@ -269,13 +269,13 @@ impl BinomialLocationScaleWiggleFamily {
         )
     }
 
-    /// [`WiggleRowFamily::likelihood_rows`] over the core at `block_states`.
+    /// [`ChannelRowFamily::likelihood_rows`] over the core at `block_states`.
     pub(super) fn likelihood_rows_over(
         &self,
         core: &BinomialLocationScaleCore,
         block_states: &[ParameterBlockState],
         directions: usize,
-    ) -> Result<WiggleRows<BinomialLsWiggleRow>, String> {
+    ) -> Result<LikelihoodRows<BinomialLsWiggleRow>, String> {
         let (n, eta_t, eta_ls, etaw) = self.validated_block_etas(block_states)?;
         let beta_w = &block_states[Self::BLOCK_WIGGLE].beta;
         let (basis, warp) = self.wiggle_taylor(core.q0.view(), beta_w.view(), directions + 2)?;
@@ -295,7 +295,7 @@ impl BinomialLocationScaleWiggleFamily {
                 )?,
             })
         });
-        Ok(WiggleRows {
+        Ok(LikelihoodRows {
             rows: rows.collect::<Result<_, String>>()?,
             basis,
         })
@@ -307,7 +307,7 @@ impl BinomialLocationScaleWiggleFamily {
         &self,
         block_states: &[ParameterBlockState],
         directions: usize,
-    ) -> Result<WiggleRows<BinomialLsWiggleInformationRow>, String> {
+    ) -> Result<LikelihoodRows<BinomialLsWiggleInformationRow>, String> {
         let core = self.core(block_states)?;
         let (n, eta_t, eta_ls, etaw) = self.validated_block_etas(block_states)?;
         let beta_w = &block_states[Self::BLOCK_WIGGLE].beta;
@@ -331,7 +331,7 @@ impl BinomialLocationScaleWiggleFamily {
                 information: [f, f1, f2],
             })
         });
-        Ok(WiggleRows {
+        Ok(LikelihoodRows {
             rows: rows.collect::<Result<_, String>>()?,
             basis,
         })
@@ -389,164 +389,6 @@ impl BinomialLocationScaleWiggleFamily {
             policy: self.policy.clone(),
             jeffreys_armed: self.jeffreys_armed,
         }))
-    }
-
-    pub(crate) fn exact_newton_joint_psi_terms_for_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        derivative_blocks: &[Vec<crate::custom_family::CustomFamilyBlockPsiDerivative>],
-        psi_index: usize,
-    ) -> Result<Option<gam_problem::ExactNewtonJointPsiTerms>, String> {
-        let Some((x_t, x_ls)) = self.exact_joint_dense_block_designs(Some(specs))? else {
-            return Ok(None);
-        };
-        self.exact_newton_joint_psi_terms_from_designs(
-            block_states,
-            derivative_blocks,
-            psi_index,
-            &x_t,
-            &x_ls,
-        )
-    }
-
-    pub(crate) fn exact_newton_joint_psisecond_order_terms_for_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        derivative_blocks: &[Vec<crate::custom_family::CustomFamilyBlockPsiDerivative>],
-        psi_i: usize,
-        psi_j: usize,
-    ) -> Result<Option<gam_problem::ExactNewtonJointPsiSecondOrderTerms>, String> {
-        let Some((x_t, x_ls)) = self.exact_joint_dense_block_designs(Some(specs))? else {
-            return Ok(None);
-        };
-        self.exact_newton_joint_psisecond_order_terms_from_designs(
-            block_states,
-            derivative_blocks,
-            psi_i,
-            psi_j,
-            &x_t,
-            &x_ls,
-        )
-    }
-
-    pub(crate) fn exact_newton_joint_psi_terms_from_designs(
-        &self,
-        block_states: &[ParameterBlockState],
-        derivative_blocks: &[Vec<crate::custom_family::CustomFamilyBlockPsiDerivative>],
-        psi_index: usize,
-        x_t: &Array2<f64>,
-        x_ls: &Array2<f64>,
-    ) -> Result<Option<gam_problem::ExactNewtonJointPsiTerms>, String> {
-        let Some(dir_a) = self.exact_newton_joint_psi_direction(
-            block_states,
-            derivative_blocks,
-            psi_index,
-            x_t,
-            x_ls,
-            &self.policy,
-        )?
-        else {
-            return Ok(None);
-        };
-        let wiggle = self.likelihood_rows(block_states, 1)?;
-        channel_rows::first_order(
-            &wiggle.channels(&[x_t, x_ls]),
-            dir_a.motion(),
-            None,
-            wiggle.row(),
-        )
-        .map(Some)
-    }
-
-    pub(crate) fn exact_newton_joint_psisecond_order_terms_from_designs(
-        &self,
-        block_states: &[ParameterBlockState],
-        derivative_blocks: &[Vec<crate::custom_family::CustomFamilyBlockPsiDerivative>],
-        psi_i: usize,
-        psi_j: usize,
-        x_t: &Array2<f64>,
-        x_ls: &Array2<f64>,
-    ) -> Result<Option<gam_problem::ExactNewtonJointPsiSecondOrderTerms>, String> {
-        let Some(dir_a) = self.exact_newton_joint_psi_direction(
-            block_states,
-            derivative_blocks,
-            psi_i,
-            x_t,
-            x_ls,
-            &self.policy,
-        )?
-        else {
-            return Ok(None);
-        };
-        let Some(dir_b) = self.exact_newton_joint_psi_direction(
-            block_states,
-            derivative_blocks,
-            psi_j,
-            x_t,
-            x_ls,
-            &self.policy,
-        )?
-        else {
-            return Ok(None);
-        };
-        Ok(Some(
-            self.exact_newton_joint_psisecond_order_terms_from_parts(
-                block_states,
-                derivative_blocks,
-                &dir_a,
-                &dir_b,
-                x_t,
-                x_ls,
-            )?,
-        ))
-    }
-
-    pub(crate) fn exact_newton_joint_psisecond_order_terms_from_parts(
-        &self,
-        block_states: &[ParameterBlockState],
-        derivative_blocks: &[Vec<crate::custom_family::CustomFamilyBlockPsiDerivative>],
-        dir_a: &LocationScaleJointPsiDirection,
-        dir_b: &LocationScaleJointPsiDirection,
-        x_t: &Array2<f64>,
-        x_ls: &Array2<f64>,
-    ) -> Result<gam_problem::ExactNewtonJointPsiSecondOrderTerms, String> {
-        let second_drifts = self.exact_newton_joint_psisecond_design_drifts(
-            block_states,
-            derivative_blocks,
-            dir_a,
-            dir_b,
-            x_t,
-            x_ls,
-        )?;
-        let wiggle = self.likelihood_rows(block_states, 2)?;
-        channel_rows::second_order(
-            &wiggle.channels(&[x_t, x_ls]),
-            dir_a.motion(),
-            dir_b.motion(),
-            second_drifts.motion(x_t, x_ls),
-            None,
-            wiggle.row(),
-        )
-    }
-
-    pub(crate) fn exact_newton_joint_psihessian_directional_derivative_from_parts(
-        &self,
-        block_states: &[ParameterBlockState],
-        dir_a: &LocationScaleJointPsiDirection,
-        d_beta_flat: &Array1<f64>,
-        x_t: &Array2<f64>,
-        x_ls: &Array2<f64>,
-    ) -> Result<Array2<f64>, String> {
-        let wiggle = self.likelihood_rows(block_states, 2)?;
-        channel_rows::hessian_drift(
-            &wiggle.channels(&[x_t, x_ls]),
-            dir_a.motion(),
-            d_beta_flat,
-            None,
-            wiggle.row(),
-        )
     }
 
     pub(crate) fn expected_wiggle_information_with_specs(
@@ -612,14 +454,15 @@ impl BinomialLocationScaleWiggleFamily {
     }
 }
 
-impl WiggleRowFamily<6> for BinomialLocationScaleWiggleFamily {
+impl ChannelRowFamily<6> for BinomialLocationScaleWiggleFamily {
     type Row = BinomialLsWiggleRow;
+    const PREDICTORS: usize = 2;
 
     fn likelihood_rows(
         &self,
         block_states: &[ParameterBlockState],
         directions: usize,
-    ) -> Result<WiggleRows<BinomialLsWiggleRow>, String> {
+    ) -> Result<LikelihoodRows<BinomialLsWiggleRow>, String> {
         self.likelihood_rows_over(&self.core(block_states)?, block_states, directions)
     }
 }

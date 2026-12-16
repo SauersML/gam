@@ -1242,24 +1242,6 @@ pub(crate) fn is_zero_array(a: &Array2<f64>) -> bool {
     a.iter().all(|x| *x == 0.0)
 }
 
-pub fn second_psi_linear_map<'a>(
-    action: Option<&'a CustomFamilyPsiSecondDesignAction>,
-    dense: Option<&'a Array2<f64>>,
-    nrows: usize,
-    ncols: usize,
-) -> CustomFamilyPsiLinearMapRef<'a> {
-    if let Some(action) = action {
-        CustomFamilyPsiLinearMapRef::Second(action)
-    } else if let Some(dense) = dense
-        && dense.nrows() == nrows
-        && dense.ncols() == ncols
-    {
-        CustomFamilyPsiLinearMapRef::Dense(dense)
-    } else {
-        CustomFamilyPsiLinearMapRef::Zero { nrows, ncols }
-    }
-}
-
 pub struct CustomFamilyJointDesignChannel {
     pub(crate) range: Range<usize>,
     pub(crate) design: DesignMatrix,
@@ -1744,81 +1726,4 @@ pub fn resolve_custom_family_x_psi_psi_map(
         nrows: row_range.end - row_range.start,
         ncols: p,
     })
-}
-
-pub struct ExactNewtonJointPsiDirectCache<T> {
-    pub(crate) entries: Vec<Mutex<Option<Option<Arc<T>>>>>,
-    pub(crate) lru: Mutex<std::collections::VecDeque<usize>>,
-    pub(crate) limit: usize,
-}
-
-impl<T> ExactNewtonJointPsiDirectCache<T> {
-    pub fn new(len: usize) -> Self {
-        Self {
-            entries: (0..len).map(|_| Mutex::new(None)).collect(),
-            lru: Mutex::new(std::collections::VecDeque::new()),
-            limit: len,
-        }
-    }
-
-    pub(crate) fn touch_lru(&self, index: usize) -> Result<(), CustomFamilyError> {
-        let mut lru = self
-            .lru
-            .lock()
-            .map_err(|_| "joint psi direct cache lru poisoned".to_string())?;
-        lru.retain(|&existing| existing != index);
-        lru.push_back(index);
-        while lru.len() > self.limit {
-            let Some(evict_index) = lru.pop_front() else {
-                break;
-            };
-            if evict_index == index {
-                continue;
-            }
-            if let Some(entry) = self.entries.get(evict_index) {
-                let mut guard = entry
-                    .lock()
-                    .map_err(|_| "joint psi direct cache poisoned".to_string())?;
-                *guard = None;
-            }
-        }
-        Ok(())
-    }
-
-    pub fn get_or_try_init<F>(&self, index: usize, init: F) -> Result<Option<Arc<T>>, CustomFamilyError>
-    where
-        F: FnOnce() -> Result<Option<T>, CustomFamilyError>,
-    {
-        let Some(entry) = self.entries.get(index) else {
-            return Err(CustomFamilyError::DimensionMismatch {
-                reason: format!(
-                    "psi cache index {index} out of bounds for size {}",
-                    self.entries.len()
-                ),
-            });
-        };
-        {
-            let guard = entry
-                .lock()
-                .map_err(|_| "joint psi direct cache poisoned".to_string())?;
-            if let Some(cached) = guard.as_ref() {
-                let cached = cached.clone();
-                // release-early-on-purpose: update LRU after releasing the entry mutex.
-                drop(guard);
-                self.touch_lru(index)?;
-                return Ok(cached);
-            }
-        }
-
-        let computed = init()?.map(Arc::new);
-        let mut guard = entry
-            .lock()
-            .map_err(|_| "joint psi direct cache poisoned".to_string())?;
-        let cached = guard.get_or_insert_with(|| computed.clone());
-        let out = cached.clone();
-        // release-early-on-purpose: update LRU after releasing the entry mutex.
-        drop(guard);
-        self.touch_lru(index)?;
-        Ok(out)
-    }
 }

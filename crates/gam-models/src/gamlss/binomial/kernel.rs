@@ -791,6 +791,7 @@ pub(crate) fn binomial_ls_row_fourth_contracted(
 }
 
 /// One row of the family with the loss derivatives `[ℓ₁, ℓ₂, ℓ₃, ℓ₄]` in `q`.
+#[derive(Clone, Copy)]
 pub(crate) struct BinomialLsRow {
     pub(crate) q0: f64,
     pub(crate) inv_sigma: f64,

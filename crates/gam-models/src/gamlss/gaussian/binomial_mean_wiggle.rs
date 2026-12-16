@@ -119,14 +119,15 @@ impl ChannelRow<5> for MeanWiggleRow {
     }
 }
 
-impl WiggleRowFamily<5> for BinomialMeanWiggleFamily {
+impl ChannelRowFamily<5> for BinomialMeanWiggleFamily {
     type Row = MeanWiggleRow;
+    const PREDICTORS: usize = 1;
 
     fn likelihood_rows(
         &self,
         block_states: &[ParameterBlockState],
         directions: usize,
-    ) -> Result<WiggleRows<MeanWiggleRow>, String> {
+    ) -> Result<LikelihoodRows<MeanWiggleRow>, String> {
         validate_block_count::<GamlssError>("BinomialMeanWiggleFamily", 2, block_states.len())?;
         let eta = &block_states[Self::BLOCK_ETA].eta;
         let etaw = &block_states[Self::BLOCK_WIGGLE].eta;
@@ -151,7 +152,7 @@ impl WiggleRowFamily<5> for BinomialMeanWiggleFamily {
                 loss: self.loss_derivatives(self.y[i], self.weights[i], q, directions == 2)?,
             })
         });
-        Ok(WiggleRows {
+        Ok(LikelihoodRows {
             rows: rows.collect::<Result<_, String>>()?,
             basis,
         })
@@ -235,48 +236,12 @@ impl BinomialMeanWiggleFamily {
             ),
         })
     }
-
-    /// The derivative of the mean design along ψ, and that derivative applied to
-    /// the mean coefficients. `None` for a ψ of another block.
-    fn psi_motion(
-        &self,
-        block_states: &[ParameterBlockState],
-        derivative_blocks: &[Vec<CustomFamilyBlockPsiDerivative>],
-        psi_index: usize,
-        p_eta: usize,
-    ) -> Result<Option<(PsiDesignMap, Array1<f64>)>, String> {
-        if derivative_blocks.len() != 2 {
-            return Err(GamlssError::DimensionMismatch { reason: format!(
-                "BinomialMeanWiggleFamily joint psi terms expect 2 derivative block lists, got {}",
-                derivative_blocks.len()
-            ) }.into());
-        }
-        // The blocks' ψ are numbered in order, so those of the mean block come first.
-        let Some(derivative) = derivative_blocks[Self::BLOCK_ETA].get(psi_index) else {
-            return Ok(None);
-        };
-        let n = self.y.len();
-        let map = resolve_custom_family_x_psi_map(
-            derivative,
-            n,
-            p_eta,
-            0..n,
-            "BinomialMeanWiggleFamily eta",
-            &self.policy,
-        )
-        .map_err(|error| error.to_string())?;
-        let along = map
-            .forward_mul(block_states[Self::BLOCK_ETA].beta.view())
-            .map_err(|error| error.to_string())?;
-        Ok(Some((map, along)))
-    }
 }
 
 impl CustomFamily for BinomialMeanWiggleFamily {
     fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
         true
     }
-
 
     fn block_linear_constraints(
         &self,
@@ -627,31 +592,7 @@ impl CustomFamily for BinomialMeanWiggleFamily {
             .map(Some)
     }
 
-    fn exact_newton_joint_psi_terms(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
-        psi_index: usize,
-    ) -> Result<Option<gam_problem::ExactNewtonJointPsiTerms>, String> {
-        if hyper_layout.family_axis_count() != 0 {
-            return Err("BinomialMeanWiggleFamily does not declare family-owned hyper axes"
-                .to_string());
-        }
-        let x_eta = self.dense_eta_design_fromspecs(specs)?;
-        let derivative_blocks = hyper_layout.design_derivative_blocks();
-        let Some((map, along)) =
-            self.psi_motion(block_states, derivative_blocks, psi_index, x_eta.ncols())?
-        else {
-            return Ok(None);
-        };
-        let wiggle = self.likelihood_rows(block_states, 1)?;
-        let motion = channel_rows::Motion {
-            designs: [map.as_linear_map_ref()],
-            values: [&along],
-        };
-        channel_rows::first_order(&wiggle.channels(&[&x_eta]), motion, None, wiggle.row()).map(Some)
-    }
+    design_motion_hooks!();
 }
 
 impl CustomFamilyGenerative for BinomialMeanWiggleFamily {

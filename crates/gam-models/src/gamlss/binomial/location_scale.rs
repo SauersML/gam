@@ -4,6 +4,24 @@
 // resolve through the parent namespace.
 use super::*;
 
+#[derive(Clone)]
+pub struct BinomialLocationScaleFamily {
+    pub y: Array1<f64>,
+    pub weights: Array1<f64>,
+    pub link_kind: InverseLink,
+    pub threshold_design: Option<DesignMatrix>,
+    pub log_sigma_design: Option<DesignMatrix>,
+    /// Resource policy threaded into PsiDesignMap construction (and any other
+    /// per-call materialization decision) made during exact-Newton joint psi
+    /// derivative evaluation. Defaults to `ResourcePolicy::default_library()`
+    /// when the family is built without an explicit policy.
+    pub policy: gam_runtime::resource::ResourcePolicy,
+    /// Whether this member's Jeffreys/Firth prior is armed. A fit arms it only
+    /// on the unarmed fit's own evidence, through
+    /// `fit_custom_family_arming_on_evidence` (#979).
+    pub jeffreys_armed: bool,
+}
+
 impl BinomialLocationScaleFamily {
     pub(crate) const BLOCK_T: usize = 0;
     pub const BLOCK_LOG_SIGMA: usize = 1;
@@ -381,46 +399,6 @@ impl BinomialLocationScaleFamily {
             .collect()
     }
 
-    pub(crate) fn exact_newton_joint_psi_terms_for_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        derivative_blocks: &[Vec<crate::custom_family::CustomFamilyBlockPsiDerivative>],
-        psi_index: usize,
-    ) -> Result<Option<gam_problem::ExactNewtonJointPsiTerms>, String> {
-        let Some((x_t, x_ls)) = self.exact_joint_dense_block_designs(Some(specs))? else {
-            return Ok(None);
-        };
-        self.exact_newton_joint_psi_terms_from_designs(
-            block_states,
-            derivative_blocks,
-            psi_index,
-            &x_t,
-            &x_ls,
-        )
-    }
-
-    pub(crate) fn exact_newton_joint_psisecond_order_terms_for_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        derivative_blocks: &[Vec<crate::custom_family::CustomFamilyBlockPsiDerivative>],
-        psi_i: usize,
-        psi_j: usize,
-    ) -> Result<Option<gam_problem::ExactNewtonJointPsiSecondOrderTerms>, String> {
-        let Some((x_t, x_ls)) = self.exact_joint_dense_block_designs(Some(specs))? else {
-            return Ok(None);
-        };
-        self.exact_newton_joint_psisecond_order_terms_from_designs(
-            block_states,
-            derivative_blocks,
-            psi_i,
-            psi_j,
-            &x_t,
-            &x_ls,
-        )
-    }
-
     /// Compute the rowwise joint curvature coefficients (D_tt, D_tl, D_ll)
     /// shared by the dense joint Hessian path and the matrix-free workspace:
     /// the Hessian channel of the emitted `binomial_ls_row` surface.
@@ -739,14 +717,18 @@ impl BinomialLocationScaleFamily {
         )?;
         Self::joint_matrix(x_t, x_ls, &[tt, tl, ll]).map(Some)
     }
+}
 
-    /// The rows of `binomial_ls_row` at the current predictors. Only `fourth`
-    /// pays for the fourth derivative of the loss.
-    fn motion_rows(
+impl ChannelRowFamily<2> for BinomialLocationScaleFamily {
+    type Row = BinomialLsRow;
+    const PREDICTORS: usize = 2;
+
+    fn likelihood_rows(
         &self,
         block_states: &[ParameterBlockState],
-        fourth: bool,
-    ) -> Result<impl Fn(usize) -> Result<BinomialLsRow, String> + Sync + '_, String> {
+        directions: usize,
+    ) -> Result<LikelihoodRows<BinomialLsRow>, String> {
+        validate_block_count::<GamlssError>("BinomialLocationScaleFamily", 2, block_states.len())?;
         let core = binomial_location_scale_core(
             &self.y,
             &self.weights,
@@ -755,7 +737,7 @@ impl BinomialLocationScaleFamily {
             None,
             &self.link_kind,
         )?;
-        Ok(move |i: usize| {
+        let rows = (0..self.y.len()).into_par_iter().map(|i| {
             Ok(BinomialLsRow {
                 q0: core.q0[i],
                 inv_sigma: core.sigma[i].recip(),
@@ -765,125 +747,14 @@ impl BinomialLocationScaleFamily {
                     self.weights[i],
                     core.q0[i],
                     &self.link_kind,
-                    fourth,
+                    directions == 2,
                 )?,
             })
+        });
+        Ok(LikelihoodRows {
+            rows: rows.collect::<Result<_, String>>()?,
+            basis: Vec::new(),
         })
-    }
-
-    pub(crate) fn exact_newton_joint_psi_terms_from_designs(
-        &self,
-        block_states: &[ParameterBlockState],
-        derivative_blocks: &[Vec<crate::custom_family::CustomFamilyBlockPsiDerivative>],
-        psi_index: usize,
-        x_t: &Array2<f64>,
-        x_ls: &Array2<f64>,
-    ) -> Result<Option<gam_problem::ExactNewtonJointPsiTerms>, String> {
-        let Some(dir_a) = self.exact_newton_joint_psi_direction(
-            block_states,
-            derivative_blocks,
-            psi_index,
-            x_t,
-            x_ls,
-            &self.policy,
-        )?
-        else {
-            return Ok(None);
-        };
-        channel_rows::first_order(
-            &channel_rows::Channels::new(&[x_t, x_ls], []),
-            dir_a.motion(),
-            None,
-            self.motion_rows(block_states, false)?,
-        )
-        .map(Some)
-    }
-
-    pub(crate) fn exact_newton_joint_psisecond_order_terms_from_designs(
-        &self,
-        block_states: &[ParameterBlockState],
-        derivative_blocks: &[Vec<crate::custom_family::CustomFamilyBlockPsiDerivative>],
-        psi_i: usize,
-        psi_j: usize,
-        x_t: &Array2<f64>,
-        x_ls: &Array2<f64>,
-    ) -> Result<Option<gam_problem::ExactNewtonJointPsiSecondOrderTerms>, String> {
-        let Some(dir_i) = self.exact_newton_joint_psi_direction(
-            block_states,
-            derivative_blocks,
-            psi_i,
-            x_t,
-            x_ls,
-            &self.policy,
-        )?
-        else {
-            return Ok(None);
-        };
-        let Some(dir_j) = self.exact_newton_joint_psi_direction(
-            block_states,
-            derivative_blocks,
-            psi_j,
-            x_t,
-            x_ls,
-            &self.policy,
-        )?
-        else {
-            return Ok(None);
-        };
-        Ok(Some(
-            self.exact_newton_joint_psisecond_order_terms_from_parts(
-                block_states,
-                derivative_blocks,
-                &dir_i,
-                &dir_j,
-                x_t,
-                x_ls,
-            )?,
-        ))
-    }
-
-    pub(crate) fn exact_newton_joint_psisecond_order_terms_from_parts(
-        &self,
-        block_states: &[ParameterBlockState],
-        derivative_blocks: &[Vec<crate::custom_family::CustomFamilyBlockPsiDerivative>],
-        dir_i: &LocationScaleJointPsiDirection,
-        dir_j: &LocationScaleJointPsiDirection,
-        x_t: &Array2<f64>,
-        x_ls: &Array2<f64>,
-    ) -> Result<gam_problem::ExactNewtonJointPsiSecondOrderTerms, String> {
-        let second_drifts = self.exact_newton_joint_psisecond_design_drifts(
-            block_states,
-            derivative_blocks,
-            dir_i,
-            dir_j,
-            x_t,
-            x_ls,
-        )?;
-        channel_rows::second_order(
-            &channel_rows::Channels::new(&[x_t, x_ls], []),
-            dir_i.motion(),
-            dir_j.motion(),
-            second_drifts.motion(x_t, x_ls),
-            None,
-            self.motion_rows(block_states, true)?,
-        )
-    }
-
-    pub(crate) fn exact_newton_joint_psihessian_directional_derivative_from_parts(
-        &self,
-        block_states: &[ParameterBlockState],
-        dir_a: &LocationScaleJointPsiDirection,
-        d_beta_flat: &Array1<f64>,
-        x_t: &Array2<f64>,
-        x_ls: &Array2<f64>,
-    ) -> Result<Array2<f64>, String> {
-        channel_rows::hessian_drift(
-            &channel_rows::Channels::new(&[x_t, x_ls], []),
-            dir_a.motion(),
-            d_beta_flat,
-            None,
-            self.motion_rows(block_states, true)?,
-        )
     }
 }
 
@@ -1207,31 +1078,7 @@ impl CustomFamily for BinomialLocationScaleFamily {
         ))
     }
 
-    impl_location_scale_joint_psi_custom_family_hooks!("BinomialLocationScaleFamily");
-
-    fn exact_newton_joint_psi_workspace(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
-    ) -> Result<Option<Arc<dyn ExactNewtonJointPsiWorkspace>>, String> {
-        if hyper_layout.family_axis_count() != 0 {
-            return Err(
-                "BinomialLocationScaleFamily does not declare family-owned hyper axes".to_string(),
-            );
-        }
-        if !self.exact_joint_supported() {
-            return Ok(None);
-        }
-        Ok(Some(Arc::new(
-            BinomialLocationScaleExactNewtonJointPsiWorkspace::new(
-                self.clone(),
-                block_states.to_vec(),
-                specs,
-                hyper_layout.design_derivative_blocks().to_vec(),
-            )?,
-        )))
-    }
+    design_motion_hooks!();
 
     fn exact_newton_hessian_directional_derivative(
         &self,

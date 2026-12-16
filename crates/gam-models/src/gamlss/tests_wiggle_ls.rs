@@ -854,7 +854,7 @@ pub(crate) fn binomial_location_scale_observed_psi_motion_is_not_the_expected_in
         "the family supplies no expected-information psi motion, so the explicit-psi Jeffreys terms refuse it"
     );
     let observed = family
-        .exact_newton_joint_psi_terms_for_specs(&states, &specs, &derivative_blocks, 0)
+        .exact_newton_joint_psi_terms(&states, &specs, &hyper_layout, 0)
         .expect("observed psi terms")
         .expect("the design axis publishes psi terms");
     let observed = match observed.hessian_psi_operator.as_ref() {
@@ -1781,7 +1781,7 @@ pub(crate) fn binomial_location_scale_wiggle_order2_rows_match_jet_tower_932() {
             jeffreys_armed: probit_family.jeffreys_armed,
         };
 
-        let WiggleRows { rows, basis } = family
+        let LikelihoodRows { rows, basis } = family
             .likelihood_rows(&states, 0)
             .expect("wiggle rows");
 
@@ -1884,7 +1884,7 @@ pub(crate) fn release_measure_bls_wiggle_order2_rows_vs_per_column_tower_932() {
     let etaw = &states[BinomialLocationScaleWiggleFamily::BLOCK_WIGGLE].eta;
     let betaw = &states[BinomialLocationScaleWiggleFamily::BLOCK_WIGGLE].beta;
 
-    let WiggleRows { rows, .. } = family.likelihood_rows(&states, 0).expect("wiggle rows");
+    let LikelihoodRows { rows, .. } = family.likelihood_rows(&states, 0).expect("wiggle rows");
 
     #[inline(never)]
     fn production_row(row: &BinomialLsWiggleRow, eta_t: f64, eta_ls: f64) -> f64 {

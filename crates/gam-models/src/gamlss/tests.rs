@@ -3383,37 +3383,6 @@ pub(crate) fn gaussian_log_sigma_psi_second_order_terms_match_autodiff_scalar_ob
 
 // Sibling oracle: μ also depends on ψ. Used by the joint psi-second-order
 // guardrail; the original oracle leaves μ fixed in ψ.
-pub(crate) fn gaussian_negloglik_log_sigma_psi_full_numdual<D: DualNum<f64> + Copy>(
-    beta_mu: D,
-    beta_ls: D,
-    psi: D,
-    y: &Array1<f64>,
-    weights: &Array1<f64>,
-    x_mu0: &Array1<f64>,
-    x_ls0: &Array1<f64>,
-    x_mu_psi: &Array1<f64>,
-    x_ls_psi: &Array1<f64>,
-    x_mu_psi_psi: &Array1<f64>,
-    x_ls_psi_psi: &Array1<f64>,
-) -> D {
-    let half = D::from(0.5);
-    let mut out = D::zero();
-    for i in 0..y.len() {
-        let x_mu = D::from(x_mu0[i])
-            + psi * D::from(x_mu_psi[i])
-            + half * psi * psi * D::from(x_mu_psi_psi[i]);
-        let eta_mu = x_mu * beta_mu;
-        let x_ls = D::from(x_ls0[i])
-            + psi * D::from(x_ls_psi[i])
-            + half * psi * psi * D::from(x_ls_psi_psi[i]);
-        let eta_ls = x_ls * beta_ls;
-        let sigma = D::from(TEST_SIGMA_FLOOR) + eta_ls.exp();
-        let resid = D::from(y[i]) - eta_mu;
-        out += D::from(weights[i]) * (half * (resid / sigma).powi(2) + sigma.ln());
-    }
-    out
-}
-
 // Oracle with multi-column designs (β vectors). Used by the joint
 // static-Hessian guardrail and its directional derivatives.
 pub(crate) fn gaussian_negloglik_logb_dense_numdual<D: DualNum<f64> + Copy>(
@@ -3955,91 +3924,6 @@ pub(crate) fn gaussian_joint_second_directional_hessian_matches_autodiff() {
     assert!(
         skew <= 1e-10,
         "Gaussian second-directional d2H skew exceeds noise floor: {skew}"
-    );
-}
-
-#[test]
-pub(crate) fn gaussian_joint_psi_second_order_terms_match_autodiff() {
-    // ψ-coupled scenario: both μ and η_ls depend on ψ via per-row
-    // first/second drift vectors, with non-trivial coefficients.
-    let y = array![0.25, -0.4, 1.1, 0.05, -0.2];
-    let weights = array![1.0, 0.7, 1.3, 0.9, 1.1];
-    let x_mu0 = array![1.0, -0.35, 0.6, 0.1, 0.45];
-    let x_ls0 = array![0.8, -0.25, 0.45, -0.1, 0.3];
-    let x_mu_psi = array![0.2, 0.15, -0.1, 0.05, 0.3];
-    let x_ls_psi = array![0.18, -0.12, 0.25, -0.2, 0.07];
-    let x_mu_psi_psi = array![0.04, -0.03, 0.05, 0.06, -0.02];
-    let x_ls_psi_psi = array![0.05, -0.03, 0.04, 0.07, -0.04];
-    // β_ls chosen so η_ls ≈ −0.4 (κ ≈ 0.985, noticeably less than 1).
-    let beta_mu0 = 0.35_f64;
-    let beta_ls0 = -0.4_f64;
-
-    // Per-row predictor drifts.
-    let etamu = &x_mu0 * beta_mu0;
-    let eta_ls = &x_ls0 * beta_ls0;
-    let zmu_psi = &x_mu_psi * beta_mu0;
-    let z_ls_psi = &x_ls_psi * beta_ls0;
-    let zmu_psi_psi = &x_mu_psi_psi * beta_mu0;
-    let z_ls_psi_psi = &x_ls_psi_psi * beta_ls0;
-
-    let rows =
-        gaussian_jointrow_scalars(&y, &etamu, &eta_ls, &weights, TEST_SIGMA_FLOOR).expect("gaussian row scalars");
-    let column = |values: &Array1<f64>| values.clone().insert_axis(Axis(1));
-    let [x_mu0_column, x_ls0_column] = [&x_mu0, &x_ls0].map(column);
-    let [x_mu_a, x_ls_a, x_mu_ab, x_ls_ab] =
-        [&x_mu_psi, &x_ls_psi, &x_mu_psi_psi, &x_ls_psi_psi].map(column);
-    let first = channel_rows::Motion {
-        designs: [
-            CustomFamilyPsiLinearMapRef::Dense(&x_mu_a),
-            CustomFamilyPsiLinearMapRef::Dense(&x_ls_a),
-        ],
-        values: [&zmu_psi, &z_ls_psi],
-    };
-    let second = channel_rows::Motion {
-        designs: [
-            CustomFamilyPsiLinearMapRef::Dense(&x_mu_ab),
-            CustomFamilyPsiLinearMapRef::Dense(&x_ls_ab),
-        ],
-        values: [&zmu_psi_psi, &z_ls_psi_psi],
-    };
-    let analytic = channel_rows::second_order(
-        &channel_rows::Channels::new(&[&x_mu0_column, &x_ls0_column], []),
-        first,
-        first,
-        second,
-        None,
-        |i| Ok(rows.row(i)),
-    )
-    .expect("second-order design-motion terms")
-    .objective_psi_psi;
-
-    // AD: differentiate the full ψ-dependent oracle twice in ψ at ψ=0.
-    let (_, _, ad) = second_derivative(
-        |psi| {
-            gaussian_negloglik_log_sigma_psi_full_numdual(
-                num_dual::Dual2::from_re(beta_mu0),
-                num_dual::Dual2::from_re(beta_ls0),
-                psi,
-                &y,
-                &weights,
-                &x_mu0,
-                &x_ls0,
-                &x_mu_psi,
-                &x_ls_psi,
-                &x_mu_psi_psi,
-                &x_ls_psi_psi,
-            )
-        },
-        0.0,
-    );
-
-    let diff = (analytic - ad).abs();
-    assert!(
-        diff <= 1e-10,
-        "Gaussian joint ψ-ψ objective mismatch (κ < 1, μ and σ both ψ-dependent): analytic={} ad={} diff={}",
-        analytic,
-        ad,
-        diff
     );
 }
 
