@@ -520,6 +520,31 @@ impl InnerSolution<'_> {
             None => &*self.hessian_op,
         }
     }
+
+    /// The profiled Gaussian scale at this mode, `None` where the dispersion is fixed.
+    pub(crate) fn profiled_scale(&self) -> Result<Option<ProfiledGaussianScale>, String> {
+        match self.dispersion {
+            DispersionHandling::Fixed { .. } => Ok(None),
+            DispersionHandling::ProfiledGaussian => profiled_gaussian_scale(
+                self.log_likelihood,
+                self.penalty_quadratic,
+                self.n_observations,
+                self.nullspace_dim,
+                self.dp_floor_scale,
+            )
+            .map(Some),
+        }
+    }
+
+    /// Whether the criterion prices `log|H|` and whether it prices `log|S|₊`.
+    pub(crate) fn priced_determinants(&self) -> (bool, bool) {
+        match self.dispersion {
+            DispersionHandling::ProfiledGaussian => (true, true),
+            DispersionHandling::Fixed { include_logdet_h, include_logdet_s, .. } => {
+                (include_logdet_h, include_logdet_s)
+            }
+        }
+    }
 }
 
 impl<'dp> InnerSolutionBuilder<'dp> {

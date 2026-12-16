@@ -284,8 +284,7 @@ impl HessianDerivativeProvider for GaussianDerivatives {
 /// binomial, log for Poisson), B = 0 so observed = Fisher and the arrays
 /// are populated with the Fisher values unchanged. These arrays are carried
 /// out of PIRLS as the accepted Hessian-side curvature surface and passed
-/// through `RemlState::hessian_cd_arrays` at the construction sites in
-/// `runtime.rs`.
+/// through `RemlState::hessian_surface_arrays`.
 ///
 /// The link-parameter ext_coord path (build_sas_link_ext_coords /
 /// build_mixture_link_ext_coords) independently uses observed weight
@@ -340,7 +339,7 @@ impl HessianDerivativeProvider for SinglePredictorGlmDerivatives {
 
     /// #901 layer-2 fix: the first-order correction stays in OPERATOR form.
     ///
-    /// `coord_corrections` (the ρ AND ψ logdet-gradient drifts) are built
+    /// [`OuterFirstOrder::corrections`] (the ρ AND ψ logdet-gradient drifts) are built
     /// through this method; returning `DriftDerivResult::Operator` routes
     /// every downstream spectral-kernel trace through
     /// `reduce_operator`/`trace_operator`, whose `C·u_a` probes evaluate the

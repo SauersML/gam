@@ -105,89 +105,6 @@ pub(crate) struct PenaltySubspace {
     pub(crate) rank: usize,
 }
 
-/// Trust radii of the two warm-start predictors, each measured from that
-/// predictor's own last error against the flat seed it competes with
-/// (`record_warm_start_prediction_error`). `None` means no measurement yet.
-///
-/// * `ift_radius` is in the predictor's step metric `s = max_k |Δρ_k|`
-///   (`max_k |Δθ_k|` on the joint path). The first-order implicit-function
-///   prediction errs at second order, `E ≈ c₂ s²`, while the flat seed errs
-///   at first order, `F ≈ c₁ s`, so the prediction is the better seed exactly
-///   when `s < c₁ / c₂`; one measured pair `(s, E, F)` gives that radius as
-///   `s · F / E`.
-/// * `tangent_radius` is in `|α + 1|`, where `α` places the new ρ along the
-///   last secant. The secant through `(ρ_prev, β_prev)` and `(ρ_cur, β_cur)`
-///   evaluated at `1 + α` errs by `E ≈ c₂ |α (α + 1)|` and the flat seed by
-///   `F ≈ c₁ |α|`, so the secant wins exactly when `|α + 1| < c₁ / c₂`,
-///   measured as `|α + 1| · F / E`.
-///
-/// `pending` carries the step metric of the prediction handed to the inner
-/// solve, so its error can be attributed when the solve converges.
-#[derive(Default)]
-pub(crate) struct WarmStartTrustState {
-    pub(crate) ift_radius: Option<f64>,
-    pub(crate) tangent_radius: Option<f64>,
-    pub(crate) pending: Option<(WarmStartPredictionSource, f64)>,
-}
-
-#[derive(Clone)]
-pub(crate) struct IftModeResponseRuntimeCache {
-    pub(crate) rho: Array1<f64>,
-    pub(crate) rho_mode_response_cols: Option<Array2<f64>>,
-    pub(crate) ext_mode_response_cols: Option<Array2<f64>>,
-}
-
-#[derive(Clone)]
-pub(crate) struct IftJointModeResponseRuntimeCache {
-    pub(crate) theta: Array1<f64>,
-    pub(crate) rho_dim: usize,
-    pub(crate) beta_original: Array1<f64>,
-    pub(crate) mode_response_cols: Array2<f64>,
-    pub(crate) active_constraints: bool,
-}
-
-pub(crate) fn joint_ift_cache_matches_theta(
-    cache: &IftJointModeResponseRuntimeCache,
-    theta: &Array1<f64>,
-    new_rho: &Array1<f64>,
-) -> bool {
-    if cache.theta.len() <= cache.rho_dim
-        || theta.len() != cache.theta.len()
-        || new_rho.len() != cache.rho_dim
-    {
-        return false;
-    }
-    for i in 0..cache.rho_dim {
-        if theta[i].to_bits() != new_rho[i].to_bits() {
-            return false;
-        }
-    }
-    for i in cache.rho_dim..theta.len() {
-        if theta[i].to_bits() != cache.theta[i].to_bits() {
-            return false;
-        }
-    }
-    true
-}
-
-thread_local! {
-    pub(crate) static IFT_LATEST_OUTER_THETA: std::cell::RefCell<Option<Array1<f64>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-pub(crate) fn record_current_outer_theta_for_ift(theta: &Array1<f64>) {
-    let value = if theta.is_empty() || theta.iter().any(|v| !v.is_finite()) {
-        None
-    } else {
-        Some(theta.clone())
-    };
-    IFT_LATEST_OUTER_THETA.with(|slot| *slot.borrow_mut() = value);
-}
-
-pub(crate) fn latest_outer_theta_for_ift() -> Option<Array1<f64>> {
-    IFT_LATEST_OUTER_THETA.with(|slot| slot.borrow().clone())
-}
-
 pub(crate) fn hash_array_view(hasher: &mut Fingerprinter, values: ndarray::ArrayView1<'_, f64>) {
     hasher.write_usize(values.len());
     for &value in values {
@@ -696,22 +613,6 @@ pub(crate) fn finite_positive_from_bits(bits: u64) -> Option<f64> {
     } else {
         None
     }
-}
-
-pub(crate) fn finite_nonnegative_from_bits(bits: u64) -> Option<f64> {
-    let value = f64::from_bits(bits);
-    if value.is_finite() && value >= 0.0 {
-        Some(value)
-    } else {
-        None
-    }
-}
-
-pub(crate) fn finite_nonnegative_bits_or_no_signal(value: Option<f64>) -> u64 {
-    value
-        .filter(|v| v.is_finite() && *v >= 0.0)
-        .map(f64::to_bits)
-        .unwrap_or(IFT_RESIDUAL_NO_SIGNAL_BITS)
 }
 
 /// A term of the outer criterion computed beside the unified evaluator, over its (ρ, ext)

@@ -2377,13 +2377,8 @@ fn outer_hessian_by_definition(solution: &InnerSolution<'_>, lambdas: &[f64]) ->
             };
             let data_fit = match solution.dispersion {
                 DispersionHandling::ProfiledGaussian => {
-                    let deviance = -2.0 * solution.log_likelihood + solution.penalty_quadratic;
-                    let (floored, slope, curvature) =
-                        crate::estimate::smooth_floor_dp(deviance, solution.dp_floor_scale);
-                    let dof = solution.n_observations as f64 - solution.nullspace_dim;
-                    profiled_data_fit_second_derivative(
-                        a[i], a[j], g[i].dot(&v[j]), pair.a, floored / dof, dof, slope, curvature,
-                    )
+                    let profile = solution.profiled_scale().unwrap().unwrap();
+                    profile.data_fit_second_rate(a[i], a[j], pair.a - g[i].dot(&v[j]))
                 }
                 DispersionHandling::Fixed { .. } => pair.a - g[i].dot(&v[j]),
             };
@@ -2674,6 +2669,85 @@ pub(crate) fn kkt_theta_correction_cross_and_psi_hessian_matches_finite_differen
         correction_h[[0, 2]].abs() + correction_h[[1, 2]].abs() > 1e-9,
         "cross-block correction must be nonzero in this fixture"
     );
+}
+
+/// The correction for an inner residual `r` carries a gradient taken beside the mode to the
+/// gradient at the mode, up to third order in the distance. The coordinate here moves the design
+/// of a logistic fit, so its drift of `H` has a family term.
+#[test]
+fn the_residual_correction_of_a_design_coordinate_is_exact_to_third_order() {
+    let x = array![[1.0, 0.4], [1.0, -0.84], [1.0, 1.54], [1.0, 0.32], [1.0, -1.62], [1.0, 0.78]];
+    // The coordinate moves the second column by `z`.
+    let z = array![0.5, -0.2, 0.7, 1.1, 0.4, -0.6];
+    let y = array![1.0, 0.0, 1.0, 0.0, 0.0, 1.0];
+    let ridge = Array2::from_diag(&array![0.4, 0.9]);
+    let weighted_gram =
+        |weight: &Array1<f64>| x.t().dot(&(&x * &weight.view().insert_axis(ndarray::Axis(1))));
+    let mean = |beta: &Array1<f64>| x.dot(beta).mapv(|eta| 1.0 / (1.0 + (-eta).exp()));
+    let rate = |beta: &Array1<f64>| (mean(beta) - &y).dot(&z) * beta[1];
+    let inner = |beta: &Array1<f64>| {
+        let mu = mean(beta);
+        let hessian = weighted_gram(&mu.mapv(|m| m * (1.0 - m))) + &ridge;
+        let gradient = x.t().dot(&(mu - &y)) + ridge.dot(beta);
+        (gradient, Arc::new(DenseSpectralOperator::from_symmetric(&hessian).unwrap()))
+    };
+    let mut mode = Array1::<f64>::zeros(2);
+    for _ in 0..50 {
+        let (gradient, hessian) = inner(&mode);
+        mode -= &hessian.solve(&gradient);
+    }
+
+    let error = |distance: f64| {
+        let beta = &mode + &(array![1.0, -0.7] * distance);
+        let (gradient, hessian) = inner(&beta);
+        let mu = mean(&beta);
+        let weight = mu.mapv(|m| m * (1.0 - m));
+        let slope = mu.mapv(|m| m * (1.0 - m) * (1.0 - 2.0 * m));
+        let moved = &z * beta[1];
+        let cross = x.t().dot(&(&weight * &z));
+        let mut drift = weighted_gram(&(&slope * &moved));
+        for row in 0..2 {
+            drift[[row, 1]] += cross[row];
+            drift[[1, row]] += cross[row];
+        }
+        let mut solution = build_sentinel_tripwire_solution(
+            DispersionHandling::Fixed {
+                phi: 1.0,
+                include_logdet_h: false,
+                include_logdet_s: false,
+            },
+            Some(ProjectedKktResidual::from_active_projected(gradient)),
+        );
+        solution.hessian_op = hessian;
+        solution.penalty_coords = Vec::new();
+        solution.penalty_logdet =
+            PenaltyLogdetDerivs { value: 0.0, first: Array1::zeros(0), second: None };
+        solution.deriv_provider = Box::new(SinglePredictorGlmDerivatives {
+            c_array: slope,
+            d_array: None,
+            x_transformed: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
+                x.clone(),
+            )),
+            mode_response_rhs: None,
+        });
+        solution.ext_coords = vec![HyperCoord {
+            a: rate(&beta),
+            g: x.t().dot(&(&weight * &moved)) + array![0.0, (&mu - &y).dot(&z)],
+            drift: HyperCoordDrift::from_dense(drift),
+            ld_s: 0.0,
+            b_depends_on_beta: true,
+            is_penalty_like: false,
+        }];
+        solution.beta = beta;
+        let corrected = reml_laml_evaluate(&solution, &[], EvalMode::ValueAndGradient, None)
+            .expect("evaluation beside the mode")
+            .gradient
+            .expect("gradient");
+        (corrected[0] - rate(&mode)).abs()
+    };
+    // A tenth of the distance leaves a thousandth of a third-order error, a hundredth of a second.
+    let (far, near) = (error(0.1), error(0.01));
+    assert!(near * 300.0 < far, "error {far:e} at 0.1 and {near:e} at 0.01");
 }
 
 /// BUG-2 regression: cert exit with r_proj = 0 must not pass an inflated

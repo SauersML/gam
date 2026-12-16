@@ -64,14 +64,14 @@ pub(crate) fn penalty_subspace_trace_factor(kernel: &PenaltySubspaceTrace) -> Ar
     gam_linalg::faer_ndarray::fast_ab(&kernel.u_s, &root)
 }
 
-pub(crate) fn penalty_subspace_trace_drifts_batched(
+pub(crate) fn penalty_subspace_trace_drifts_batched<'d>(
     kernel: &PenaltySubspaceTrace,
-    drifts: &[DriftDerivResult],
+    drifts: impl IntoIterator<Item = &'d DriftDerivResult>,
 ) -> Vec<f64> {
     let factor = penalty_subspace_trace_factor(kernel);
     let cache = ProjectedFactorCache::default();
     drifts
-        .iter()
+        .into_iter()
         .map(|drift| trace_drift_through_factor(drift, &factor, &cache))
         .collect()
 }

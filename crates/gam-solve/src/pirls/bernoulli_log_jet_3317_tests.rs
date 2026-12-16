@@ -216,15 +216,15 @@ fn closed_form_log_jets_agree_with_the_generic_construction_3317() {
 }
 
 #[test]
-fn observed_information_matches_the_ratio_tower_3317() {
+fn observed_information_matches_dual_arithmetic_on_the_link_jet_3317() {
     use gam_problem::{LinkComponent, MixtureLinkState, SasLinkState};
     use ndarray::array;
+    use num_dual::Dual3_64;
 
-    // Away from underflow the ratio tower it replaced for Binomial rows
-    // (`observed_weight_dispatch` for `W, W', W''`, `e_obs_from_jets` for
-    // `W'''`) is a correct evaluation of the same derivatives, so the two must
-    // agree to the tower's error model on every link, including the flexible
-    // ones that go through the generic construction.
+    // `W = y·[(μ'/μ)² − μ''/μ] + (1−y)·[(μ'/(1−μ))² + μ''/(1−μ)]` in third-order dual numbers
+    // seeded with the inverse-link jet carries `W, W', W'', W'''`. Away from underflow that is a
+    // correct evaluation, so the two must agree to its error model on every link, including the
+    // flexible ones that go through the generic construction.
     let sas = SasLinkState {
         epsilon: -0.3,
         log_delta: 0.25,
@@ -269,33 +269,20 @@ fn observed_information_matches_the_ratio_tower_3317() {
             .expect("h5 is defined");
             let one_minus_mu =
                 crate::mixture_link::inverse_link_complement_for_inverse_link(link, eta, jet.mu);
+            let mu = Dual3_64::new(jet.mu, jet.d1, jet.d2, jet.d3);
+            let complement = Dual3_64::new(one_minus_mu, -jet.d1, -jet.d2, -jet.d3);
+            let slope = Dual3_64::new(jet.d1, jet.d2, jet.d3, h4);
+            let bend = Dual3_64::new(jet.d2, jet.d3, h4, h5);
+            let (up, down) = (slope / mu, slope / complement);
+            let (one_side, zero_side) = (up * up - bend / mu, down * down + bend / complement);
             for y in [0.0, 0.35, 1.0] {
-                let vj =
-                    variance_jet_for_weight_family(WeightFamily::Binomial, jet.mu, one_minus_mu);
-                let (w, c, d) = observed_weight_dispatch(
-                    WeightFamily::Binomial,
-                    WeightLink::Other,
-                    y,
-                    jet.mu,
-                    one_minus_mu,
-                    phi,
-                    prior_weight,
-                    jet,
-                    h4,
-                );
-                let resid =
-                    bernoulli_pair_residual(WeightFamily::Binomial, y, jet.mu, one_minus_mu);
-                let e = e_obs_from_jets(
-                    resid, jet.d1, jet.d2, jet.d3, h4, h5, vj, phi, prior_weight,
-                );
-                let tower = [w, c, d, e];
+                let weight = (one_side * y + zero_side * (1.0 - y)) * (prior_weight / phi);
+                let reference = [weight.re, weight.v1, weight.v2, weight.v3];
                 let got = bernoulli_observed_information_jet(link, eta, y, phi, prior_weight)
                     .expect("the observed information is defined");
-                // The tower's terms are the same `~ρ^m` density ratios per
-                // side, so its error model is the one above, mixed by `y` and
-                // `1 − y` and scaled by `prior_weight/φ`; the log-jet route is
-                // the accurate one wherever the two differ. Measured worst over
-                // this grid: 6.1 units (loglog `η = −2.5`, `μ = 5e-6`).
+                // Its terms are the same `~ρ^m` density ratios per side, so its error model is the
+                // one above, mixed by `y` and `1 − y` and scaled by `prior_weight/φ`; the log-jet
+                // route is the accurate one wherever the two differ.
                 let exact = crate::mixture_link::bernoulli_log_jet6_for_inverse_link(link, eta)
                     .expect("the log jets are defined");
                 let rho_mu = 1.0 + exact.log_mu[0].abs();
@@ -307,12 +294,12 @@ fn observed_information_matches_the_ratio_tower_3317() {
                             + prior_weight / phi
                                 * (y * rho_mu.powi(order)
                                     + (1.0 - y) * rho_complement.powi(order)));
-                    let ratio = (tower[k] - got[k]).abs() / model;
+                    let ratio = (reference[k] - got[k]).abs() / model;
                     if !(ratio <= 64.0) {
                         failures.push(format!(
-                            "{link:?} eta={eta} y={y} entry {k}: log-jet {:e} against tower \
+                            "{link:?} eta={eta} y={y} entry {k}: log-jet {:e} against dual \
                              {:e} ({ratio:.1} units of the error model)",
-                            got[k], tower[k],
+                            got[k], reference[k],
                         ));
                     }
                 }

@@ -1354,7 +1354,7 @@ pub(crate) fn freeze_lambda_search_nuisance_at_canonical_anchor_with_ext_count(
     }
     // The anchor must see the same starting predictor on every machine, so an
     // externally supplied seed is not admissible input to it.
-    reml_state.clear_warm_start_predictor_state();
+    reml_state.clear_warm_start_mode();
     reml_state.clear_warm_start_adaptive_signals();
 
     // The anchors are clamped into the envelope of the design's own #2812
@@ -3544,7 +3544,9 @@ where
             let criterion = if final_rho.is_empty() {
                 None
             } else {
-                Some(reml_state.criterion_rank_decision_at(&final_rho)?)
+                let bundle = reml_state.obtain_eval_bundle(&final_rho)?;
+                let decision = reml_state.criterion_rank_decision(&final_rho, &bundle)?;
+                Some((bundle, decision))
             };
             let (spectrum, priced_pirls, decision_reason, root_priced) = match criterion
                 .as_ref()

@@ -1,6 +1,5 @@
-//! A Firth fit with a learned length scale has no outer Hessian over that length scale: the
-//! second derivative of its Laplace correction is known in the smoothing parameters only. The
-//! joint search must end on a certified optimum from gradients alone.
+//! A Firth fit with a learned length scale ends on a certified optimum. The joint search takes
+//! its steps from the gradient; the outer Hessian is formed once, for the certificate.
 //!
 //! The rows are the first 200 of the gam#3236 Gamma surface, with the response replaced by
 //! whether it exceeds 2.

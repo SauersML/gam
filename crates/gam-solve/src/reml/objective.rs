@@ -611,16 +611,41 @@ impl<'a> RemlState<'a> {
         })
     }
 
-    /// `W` and its `η`-derivatives at the mode, up to the fourth on a second-order request.
+    /// `W` and its first four `η`-derivatives at the mode of a Bernoulli fit.
     fn observed_weight_jets(
         &self,
         pirls_result: &PirlsResult,
-        second_order: bool,
     ) -> Result<super::firth_laplace::ObservedWeightJets, EstimationError> {
+        let likelihood = &pirls_result.likelihood;
+        if !matches!(reml_spec(likelihood).response, ResponseFamily::Binomial) {
+            crate::bail_invalid_estim!("the Jeffreys term is defined for Bernoulli responses only");
+        }
         let (w, c, d) = self.hessian_surface_arrays(pirls_result)?;
-        let (_, _, e) = self.hessian_cde_arrays(pirls_result)?;
-        let f = second_order.then(|| self.hessian_f_array(pirls_result)).transpose()?;
-        Ok(super::firth_laplace::ObservedWeightJets { w, c, d, e, f })
+        let link = self.runtime_inverse_link();
+        let phi = reml_fixed_glm_dispersion(likelihood)?;
+        let eta = &pirls_result.final_eta;
+        let rows = crate::pirls::par_certified_rows(eta.len(), |row| {
+            let [_, _, _, e, f] = crate::pirls::bernoulli_observed_information_jet(
+                &link,
+                eta[row],
+                self.y[row],
+                phi,
+                self.weights[row],
+            )?;
+            for (quantity, value) in [("d3W/deta3", e), ("d4W/deta4", f)] {
+                if !value.is_finite() {
+                    return Err(EstimationError::PirlsRowGeometryUnrepresentable {
+                        row,
+                        quantity,
+                        eta: eta[row],
+                        value,
+                    });
+                }
+            }
+            Ok((e, f))
+        })?;
+        let (e, f): (Vec<f64>, Vec<f64>) = rows.into_iter().unzip();
+        Ok(super::firth_laplace::ObservedWeightJets { w, c, d, e: e.into(), f: f.into() })
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
@@ -1032,7 +1057,8 @@ impl<'a> RemlState<'a> {
             second: det2,
         };
 
-        let ctx = self.build_derivative_context(pirls_result, bundle)?;
+        // Firth fits take the dense builder.
+        let ctx = self.build_derivative_context(pirls_result, None)?;
         // Sparse-exact `log|H|` is the ordinary Cholesky log determinant of
         //
         //     H(ρ) = X'W(ρ)X + S_λ(ρ),
@@ -1090,17 +1116,6 @@ impl<'a> RemlState<'a> {
 
         let pirls_result = bundle.pirls_result.as_ref();
 
-        // The curvature the criterion prices, `XᵀWX + S_λ`. A Firth fit's inner curvature
-        // subtracts the Jeffreys part from it (`super::firth_laplace`).
-        let firth_free = match bundle.firth_dense_operator {
-            Some(_) => Some(self.effectivehessian(pirls_result)?),
-            None => None,
-        };
-        let h_original = self.bundle_matrix_in_original_basis(
-            pirls_result,
-            firth_free.as_ref().unwrap_or(bundle.h_total.as_ref()),
-        );
-
         let beta = self.sparse_exact_beta_original(pirls_result);
 
         let e_for_logdet = &pirls_result.reparam_result.e_transformed;
@@ -1114,90 +1129,8 @@ impl<'a> RemlState<'a> {
             mode,
         )?;
 
-        // Every evaluation order prices this one spectral operator. A value-only
-        // Cholesky would resolve the smallest modes of an ill-conditioned H
-        // differently, so the search would rank one surface and differentiate
-        // another (#2834).
-        // The root must use the applied split-projected penalties, just as
-        // the inner solve and the outer penalty derivatives do (#2834).
-        // `reml::laml_logdet` builds the complete operator from this root
-        // instead of from the assembled matrix's spectrum, whose error is
-        // `O(ε·κ(H))` — the residual noise that stalls the outer line search
-        // once one λ has run away. It verifies for itself that the root
-        // reproduces the caller's `H`, and declines otherwise, so an
-        // active-constraint projection or a frame mismatch keeps the assembled
-        // value rather than silently getting the wrong one.
-        let root_lambdas: Vec<f64> = gam_problem::checked_exp_log_strengths(rho.iter().copied())?;
-        let root_penalties = bundle.applied_canonical_penalties(&self.canonical_penalties)?;
-        let root_inputs = super::laml_logdet::HessianRootInputs {
-            design: self.x(),
-            weights: pirls_result.finalweights.view(),
-            penalties: root_penalties.as_slice(),
-            lambdas: &root_lambdas,
-            data_root: Some(&self.data_root_cache),
-        };
-        let hessian_op: Arc<DenseSpectralOperator> = {
-            let build_spectral = || -> Result<std::sync::Arc<DenseSpectralOperator>, EstimationError> {
-                let assembled = DenseSpectralOperator::from_symmetric_on_identified_subspace(
-                    &h_original,
-                    penalty_rank,
-                );
-                // `XᵀWX + S_λ` is PSD by construction. An assembled spectrum that leaves
-                // `log|H|` unresolved, leaves a mode out or is refused as indefinite may
-                // owe it to its own error alone; a root that reproduces this `H` and
-                // resolves every mode says so and prices it (gam#2644, gam#2735).
-                let whole = assembled
-                    .as_ref()
-                    .ok()
-                    .filter(|op| op.active_rank() == op.dim())
-                    .map(|op| (op.raw_spectrum(), op.logdet()));
-                let resolved = whole.is_some_and(|(spectrum, logdet)| {
-                    super::laml_logdet::assembled_logdet_is_resolved(spectrum, logdet)
-                });
-                if !resolved
-                    && let Some(root) = bundle.root_scale_hessian_operator.get_or_init(|| {
-                        super::laml_logdet::root_scale_hessian_operator(
-                            &root_inputs,
-                            &h_original,
-                            whole,
-                        )
-                        .map(std::sync::Arc::new)
-                    })
-                {
-                    return Ok(std::sync::Arc::clone(root));
-                }
-                assembled.map(std::sync::Arc::new).map_err(|e| {
-                    EstimationError::InvalidInput(format!(
-                        "DenseSpectralOperator from original-basis PIRLS Hessian: {e}"
-                    ))
-                })
-            };
-            let operator = build_spectral()?;
-            let decision = || {
-                let root_priced = bundle
-                    .root_scale_hessian_operator
-                    .get()
-                    .and_then(Option::as_ref)
-                    .is_some_and(|root| std::sync::Arc::ptr_eq(root, &operator));
-                super::CriterionRankDecision {
-                    predicate: if root_priced {
-                        super::CriterionRankPredicate::RootScale
-                    } else {
-                        super::CriterionRankPredicate::IdentifiedSubspace
-                    },
-                    penalty_rank,
-                    hessian: std::sync::Arc::new(h_original.clone()),
-                    operator: std::sync::Arc::clone(&operator),
-                }
-            };
-            // Under the constrained Laplace term this operator is `M`, which the
-            // assembly replaces by `Λ` in the criterion's log-determinant, so its
-            // rank is not the rank the criterion charges (gam#2765).
-            if !self.prices_constrained_laplace(pirls_result) {
-                bundle.publish_criterion_rank_decision(decision);
-            }
-            operator
-        };
+        let decision = self.dense_rank_decision(rho, bundle, penalty_rank)?;
+        let hessian_op = Arc::clone(&decision.operator);
 
         let nullspace_dim = beta.len().saturating_sub(penalty_rank) as f64;
 
@@ -1207,22 +1140,16 @@ impl<'a> RemlState<'a> {
             use faer::Side;
             use gam_linalg::faer_ndarray::FaerEigh;
             let h_logdet = hessian_op.logdet();
-            let (h_above_one, h_min, h_max, h_eig_str) = match h_original.eigh(Side::Lower) {
-                Ok((evals, _)) => {
-                    let above = evals.iter().filter(|&&s| s > 1.0).count();
-                    let mn = evals.iter().copied().fold(f64::INFINITY, f64::min);
-                    let mx = evals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                    let mut sorted: Vec<f64> = evals.to_vec();
-                    sorted.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
-                    let s = sorted
-                        .iter()
-                        .map(|v| format!("{v:.3e}"))
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    (above as i64, mn, mx, s)
-                }
-                Err(_) => (-1, f64::NAN, f64::NAN, String::from("err")),
-            };
+            let mut h_eigs = hessian_op.raw_spectrum().to_vec();
+            h_eigs.sort_by(|a, b| b.total_cmp(a));
+            let h_above_one = h_eigs.iter().filter(|&&s| s > 1.0).count();
+            let h_max = h_eigs.first().copied().unwrap_or(f64::NEG_INFINITY);
+            let h_min = h_eigs.last().copied().unwrap_or(f64::INFINITY);
+            let h_eig_str = h_eigs
+                .iter()
+                .map(|v| format!("{v:.3e}"))
+                .collect::<Vec<_>>()
+                .join(",");
             // Penalty Sλ = EᵀE eigenvalues (the SAME e_for_logdet that feeds
             // log|S|+). Sorted spectrum is basis-invariant; compare per-mode λ·d_i
             // against the sorted H spectrum to see which modes are data-dominated
@@ -1279,11 +1206,10 @@ impl<'a> RemlState<'a> {
             .firth_dense_operator
             .as_ref()
             .map(|jeffreys| -> Result<_, EstimationError> {
-                let second_order = mode == super::reml_outer_engine::EvalMode::ValueGradientHessian;
                 let laplace = super::firth_laplace::FirthLaplace::new(
                     Arc::clone(jeffreys),
                     &hessian_op,
-                    self.observed_weight_jets(pirls_result, second_order)?,
+                    self.observed_weight_jets(pirls_result)?,
                 )?;
                 let inner_curvature = DenseSpectralOperator::from_symmetric_with_structural_rank(
                     &self.bundle_matrix_in_original_basis(pirls_result, bundle.h_total.as_ref()),
@@ -1326,32 +1252,120 @@ impl<'a> RemlState<'a> {
         Ok(assembly)
     }
 
-    /// The evaluation bundle at `rho` and the rank decision the dense criterion
-    /// priced there (#2959 D1).
-    ///
-    /// An outer evaluation served from the outer-eval cache builds no assembly,
-    /// so the decision may not be published yet. Then the criterion's own builder
-    /// is run once, which publishes it: the decision is always the builder's, never a
-    /// second call to its predicate. The sparse route prices a strict
-    /// factorization and publishes none.
-    pub(crate) fn criterion_rank_decision_at(
+    /// The spectral operator the dense criterion prices at `bundle`'s point, with
+    /// the rank decision behind it. `H` is decomposed once per point, whatever
+    /// orders are evaluated there.
+    fn dense_rank_decision(
         &self,
         rho: &Array1<f64>,
-    ) -> Result<(EvalShared, Option<std::sync::Arc<super::CriterionRankDecision>>), EstimationError>
-    {
-        let bundle = self.obtain_eval_bundle(rho)?;
-        if bundle.criterion_rank_decision().is_none()
-            && bundle.backend_kind() != GeometryBackendKind::SparseExactSpd
-        {
-            self.build_auto_assembly(
-                rho,
-                &bundle,
-                super::reml_outer_engine::EvalMode::ValueAndGradient,
-                false,
-            )?;
+        bundle: &EvalShared,
+        penalty_rank: usize,
+    ) -> Result<Arc<super::CriterionRankDecision>, EstimationError> {
+        use super::reml_outer_engine::{DenseSpectralOperator, HessianFactorization as _};
+
+        if let Some(decision) = bundle.criterion_rank_decision.get() {
+            return Ok(Arc::clone(decision));
         }
-        let decision = bundle.criterion_rank_decision();
-        Ok((bundle, decision))
+        let pirls_result = bundle.pirls_result.as_ref();
+
+        // The curvature the criterion prices, `XᵀWX + S_λ`. A Firth fit's inner curvature
+        // subtracts the Jeffreys part from it (`super::firth_laplace`).
+        let firth_free = match bundle.firth_dense_operator {
+            Some(_) => Some(self.effectivehessian(pirls_result)?),
+            None => None,
+        };
+        let h_original = self.bundle_matrix_in_original_basis(
+            pirls_result,
+            firth_free.as_ref().unwrap_or(bundle.h_total.as_ref()),
+        );
+
+        // Every evaluation order prices this one spectral operator. A value-only
+        // Cholesky would resolve the smallest modes of an ill-conditioned H
+        // differently, so the search would rank one surface and differentiate
+        // another (#2834).
+        // The root must use the applied split-projected penalties, just as
+        // the inner solve and the outer penalty derivatives do (#2834).
+        // `reml::laml_logdet` builds the complete operator from this root
+        // instead of from the assembled matrix's spectrum, whose error is
+        // `O(ε·κ(H))` — the residual noise that stalls the outer line search
+        // once one λ has run away. It verifies for itself that the root
+        // reproduces the caller's `H`, and declines otherwise, so an
+        // active-constraint projection or a frame mismatch keeps the assembled
+        // value rather than silently getting the wrong one.
+        let root_lambdas: Vec<f64> = gam_problem::checked_exp_log_strengths(rho.iter().copied())?;
+        let root_penalties = bundle.applied_canonical_penalties(&self.canonical_penalties)?;
+        let root_inputs = super::laml_logdet::HessianRootInputs {
+            design: self.x(),
+            weights: pirls_result.finalweights.view(),
+            penalties: root_penalties.as_slice(),
+            lambdas: &root_lambdas,
+            data_root: Some(&self.data_root_cache),
+        };
+        let assembled = DenseSpectralOperator::from_symmetric_on_identified_subspace(
+            &h_original,
+            penalty_rank,
+        );
+        // `XᵀWX + S_λ` is PSD by construction. An assembled spectrum that leaves
+        // `log|H|` unresolved, leaves a mode out or is refused as indefinite may
+        // owe it to its own error alone; a root that reproduces this `H` and
+        // resolves every mode says so and prices it (gam#2644, gam#2735).
+        let whole = assembled
+            .as_ref()
+            .ok()
+            .filter(|op| op.active_rank() == op.dim())
+            .map(|op| (op.raw_spectrum(), op.logdet()));
+        let resolved = whole.is_some_and(|(spectrum, logdet)| {
+            super::laml_logdet::assembled_logdet_is_resolved(spectrum, logdet)
+        });
+        let root = (!resolved)
+            .then(|| super::laml_logdet::root_scale_hessian_operator(&root_inputs, &h_original, whole))
+            .flatten();
+        let predicate = if root.is_some() {
+            super::CriterionRankPredicate::RootScale
+        } else {
+            super::CriterionRankPredicate::IdentifiedSubspace
+        };
+        let operator = match root {
+            Some(root) => root,
+            None => assembled.map_err(|e| {
+                EstimationError::InvalidInput(format!(
+                    "DenseSpectralOperator from original-basis PIRLS Hessian: {e}"
+                ))
+            })?,
+        };
+        let decision = Arc::new(super::CriterionRankDecision {
+            predicate,
+            penalty_rank,
+            hessian: Arc::new(h_original),
+            operator: Arc::new(operator),
+        });
+        Ok(Arc::clone(bundle.criterion_rank_decision.get_or_init(|| decision)))
+    }
+
+    /// The rank the criterion's `½log|H|₊` charges at `bundle`'s point (#2959 D1).
+    ///
+    /// The sparse route prices a strict factorization and has no such decision.
+    /// Under the constrained Laplace term the dense operator is `M`, which the
+    /// assembly replaces by `Λ` in the criterion's log-determinant, so its rank is
+    /// not the rank the criterion charges (gam#2765).
+    pub(crate) fn criterion_rank_decision(
+        &self,
+        rho: &Array1<f64>,
+        bundle: &EvalShared,
+    ) -> Result<Option<Arc<super::CriterionRankDecision>>, EstimationError> {
+        let pirls_result = bundle.pirls_result.as_ref();
+        if bundle.backend_kind() == GeometryBackendKind::SparseExactSpd
+            || self.prices_constrained_laplace(pirls_result)
+        {
+            return Ok(None);
+        }
+        let (penalty_rank, _) = self.dense_penalty_logdet_derivs(
+            rho,
+            &pirls_result.reparam_result.e_transformed,
+            bundle,
+            super::reml_outer_engine::EvalMode::ValueOnly,
+        )?;
+        self.dense_rank_decision(rho, bundle, penalty_rank).map(Some)
     }
 
     /// Build an `InnerAssembly` with the backend `bundle` was prepared for. Both
@@ -1492,7 +1506,6 @@ impl<'a> RemlState<'a> {
                 result.criterion_components.kkt,
             ],
         );
-        self.store_ift_mode_response_cache_from_result(rho, bundle, &result);
         Ok((solution, result))
     }
 
@@ -1520,7 +1533,7 @@ impl<'a> RemlState<'a> {
             let ext_cols = result
                 .ext_mode_response_cols
                 .as_ref()
-                .and_then(|cols| self.mode_response_cols_for_warm_start(bundle, cols));
+                .and_then(|cols| self.unconstrained_mode_response_cols(bundle, cols));
             crate::estimate::outer_eval_capture::record_outer_selected_mode(
                 solution.beta.clone(),
                 ext_cols,
@@ -2236,20 +2249,8 @@ pub(crate) fn positive_penalty_rank_and_logdet(eigenvalues: &[f64]) -> (usize, f
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mixture_link::{
-        beta_logistic_inverse_link_jet, beta_logistic_inverse_link_pdffourth_derivative,
-        beta_logistic_inverse_link_pdfthird_derivative, inverse_link_jet_for_inverse_link,
-        inverse_link_pdffourth_derivative_for_inverse_link,
-        inverse_link_pdfthird_derivative_for_inverse_link, mixture_inverse_link_jet,
-        sas_inverse_link_jet, sas_inverse_link_pdffourth_derivative,
-        sas_inverse_link_pdfthird_derivative, state_fromspec,
-    };
-    use crate::pirls::{VarianceJet, e_obs_from_jets};
     use faer::Side;
-    use gam_linalg::faer_ndarray::FaerCholesky;
-    use gam_problem::{LinkComponent, MixtureLinkSpec};
     use ndarray::array;
-    use num_dual::{Dual3_64, Dual64, DualNum, third_derivative};
 
     #[test]
     pub(crate) fn flat_deterministic_criterion_is_zero_for_every_rho_2623() {
@@ -2366,377 +2367,6 @@ mod tests {
         );
     }
 
-    // ---------------------------------------------------------------------
-    //  Analytic e_i = ∂³W_obs/∂η³ vs. Dual3 AD across non-Logit links.
-    //
-    //  These tests verify the general observed-Hessian path that
-    //  `RemlState::hessian_cde_arrays` invokes for every non-canonical link
-    //  (Probit, CLogLog, SAS, BetaLogistic, Mixture).  The reference is
-    //  `num_dual::third_derivative`, which evaluates W_obs(η₀+δ) in
-    //  third-order dual arithmetic and extracts ∂³W_obs/∂δ³ at δ=0
-    //  symbolically.
-    //
-    //  The trick is that Dual3 only carries (re, v1, v2, v3) so any
-    //  Taylor truncation of μ to order δ³ is propagated *exactly* through
-    //  Dual3 arithmetic.  We therefore parametrise μ(δ), μ'(δ), μ''(δ)
-    //  as length-(4..6) Taylor polynomials whose coefficients come from
-    //  the *independently derived* closed-form helpers in
-    //  `mixture_link.rs` (μ⁽ᵏ⁾(η₀) for k ∈ 0..5).  This makes the test
-    //  link-agnostic: the same AD machinery validates the polynomial
-    //  formula in `pirls::e_obs_from_jets` for every link.
-    // ---------------------------------------------------------------------
-
-    /// Build a Dual3 polynomial in δ representing
-    ///   μ(η₀ + δ) ≈ Σ_{k=0..5} μ⁽ᵏ⁾(η₀)·δᵏ/k!
-    /// truncated at δ³ – Dual3's arithmetic discards higher-order terms
-    /// anyway, so the propagated (re, v1, v2, v3) match the analytic
-    /// values μ⁽⁰⁾..μ⁽³⁾(η₀) exactly.
-    pub(crate) fn taylor_mu_dual3(delta: Dual3_64, h0: f64, h1: f64, h2: f64, h3: f64) -> Dual3_64 {
-        let inv2 = 0.5_f64;
-        let inv6 = 1.0_f64 / 6.0_f64;
-        let d2 = delta * delta;
-        let d3 = d2 * delta;
-        Dual3_64::from_re(h0) + delta * h1 + d2 * (h2 * inv2) + d3 * (h3 * inv6)
-    }
-
-    /// Same Taylor expansion as [`taylor_mu_dual3`] but starting one order
-    /// later in the η-jet, so that the resulting Dual3 represents
-    ///   ∂μ/∂η at η₀+δ ≈ Σ_{k=0..4} μ⁽ᵏ⁺¹⁾(η₀)·δᵏ/k!
-    /// (used as the closed-form `h1(δ)` carrier inside W_obs).
-    pub(crate) fn taylor_mu_eta_dual3(
-        delta: Dual3_64,
-        h1: f64,
-        h2: f64,
-        h3: f64,
-        h4: f64,
-    ) -> Dual3_64 {
-        let inv2 = 0.5_f64;
-        let inv6 = 1.0_f64 / 6.0_f64;
-        let d2 = delta * delta;
-        let d3 = d2 * delta;
-        Dual3_64::from_re(h1) + delta * h2 + d2 * (h3 * inv2) + d3 * (h4 * inv6)
-    }
-
-    /// Closed-form `h2(δ)` carrier (= ∂²μ/∂η² at η₀+δ) as a Dual3 Taylor
-    /// polynomial – picks up `h5` in its δ³ coefficient.
-    pub(crate) fn taylor_mu_etaeta_dual3(
-        delta: Dual3_64,
-        h2: f64,
-        h3: f64,
-        h4: f64,
-        h5: f64,
-    ) -> Dual3_64 {
-        let inv2 = 0.5_f64;
-        let inv6 = 1.0_f64 / 6.0_f64;
-        let d2 = delta * delta;
-        let d3 = d2 * delta;
-        Dual3_64::from_re(h2) + delta * h3 + d2 * (h4 * inv2) + d3 * (h5 * inv6)
-    }
-
-    /// Closed-form W_obs for a binomial likelihood with arbitrary link:
-    ///   W_obs(η) = h₁²/(φV) − (y−μ)·(h₂·V − h₁²·V_μ)/(φV²)
-    /// where V(μ)=μ(1−μ) and V_μ(μ)=1−2μ.  Built entirely from the three
-    /// Taylor carriers (mu, mu_eta, mu_etaeta) using only num_dual ops.
-    pub(crate) fn binomial_w_obs_dual3(
-        mu: Dual3_64,
-        mu_eta: Dual3_64,
-        mu_etaeta: Dual3_64,
-        y: f64,
-        phi: f64,
-    ) -> Dual3_64 {
-        let one = Dual3_64::from_re(1.0);
-        let two = Dual3_64::from_re(2.0);
-        let v = mu * (one - mu);
-        let v_mu = one - two * mu;
-        let h1sq = mu_eta * mu_eta;
-        // φ enters as a constant scalar — fold it into the existing
-        // Dual3 multiplications via `Mul<F>` instead of allocating a new
-        // Dual3 carrier (mathematically identical, just lighter).
-        let phi_v = v * phi;
-        let fisher = h1sq / phi_v;
-        let resid = Dual3_64::from_re(y) - mu;
-        let t_prime = (mu_etaeta * v - h1sq * v_mu) / (phi_v * v);
-        fisher - resid * t_prime
-    }
-
-    /// Drive `pirls::e_obs_from_jets` and Dual3 AD for the same scalar
-    /// fixture and assert the analytic 3rd-η-derivative of W_obs matches
-    /// the AD reference to floating-point tolerance.
-    pub(crate) fn assert_e_obs_matches_dual3_ad(
-        link_label: &str,
-        eta0: f64,
-        y: f64,
-        h0: f64,
-        h1: f64,
-        h2: f64,
-        h3: f64,
-        h4: f64,
-        h5: f64,
-        phi: f64,
-        tol: f64,
-    ) {
-        let v = h0 * (1.0 - h0);
-        let vj = VarianceJet::bernoulli(h0);
-        assert!(
-            v.is_finite() && v > 0.0,
-            "fixture {link_label} (eta={eta0}) has degenerate V(μ)={v}; pick a non-saturated point"
-        );
-        let analytic = e_obs_from_jets(y - h0, h1, h2, h3, h4, h5, vj, phi, 1.0);
-
-        let (_, _, _, d3_w) = third_derivative(
-            |delta| {
-                let mu = taylor_mu_dual3(delta, h0, h1, h2, h3);
-                let mu_eta = taylor_mu_eta_dual3(delta, h1, h2, h3, h4);
-                let mu_etaeta = taylor_mu_etaeta_dual3(delta, h2, h3, h4, h5);
-                binomial_w_obs_dual3(mu, mu_eta, mu_etaeta, y, phi)
-            },
-            0.0_f64,
-        );
-
-        let scale = analytic.abs().max(d3_w.abs()).max(1.0e-12);
-        let rel = (analytic - d3_w).abs() / scale;
-        assert!(
-            rel < tol,
-            "{link_label}: analytic e_obs ({analytic:.12e}) does not match Dual3 AD ({d3_w:.12e}) at eta={eta0}, y={y}; rel={rel:.3e}"
-        );
-    }
-
-    /// Probit + Bernoulli: closed-form e_obs (via `pirls::e_obs_from_jets`)
-    /// matches the Dual3-AD third η-derivative of W_obs at every fixture
-    /// point.  This is the production link for large-scale GAMLSS
-    /// marginal-slope inference, so we cover both shoulders and the
-    /// origin to exercise the (η³,η²,η) polynomial structure of the
-    /// Probit jets.
-    #[test]
-    pub(crate) fn e_obs_from_jets_matches_dual3_ad_probit_bernoulli() {
-        let etas = [-1.4_f64, -0.4, 0.0, 0.6, 1.3];
-        let ys = [0.0_f64, 1.0];
-        let probit = InverseLink::Standard(StandardLink::Probit);
-        for &eta in &etas {
-            let jet = inverse_link_jet_for_inverse_link(&probit, eta).expect("probit jet");
-            let h4 =
-                inverse_link_pdfthird_derivative_for_inverse_link(&probit, eta).expect("probit h4");
-            let h5 = inverse_link_pdffourth_derivative_for_inverse_link(&probit, eta)
-                .expect("probit h5");
-            for &y in &ys {
-                assert_e_obs_matches_dual3_ad(
-                    "probit", eta, y, jet.mu, jet.d1, jet.d2, jet.d3, h4, h5, 1.0, 1.0e-9,
-                );
-            }
-        }
-    }
-
-    /// CLogLog + Bernoulli: same AD vs analytic check.  CLogLog is the
-    /// canonical hazard-link for survival models so its W_obs has a
-    /// non-trivial residual term that exercises the full (h₁..h₅,
-    /// V₀..V₂) polynomial composition inside `e_obs_from_jets`.
-    #[test]
-    pub(crate) fn e_obs_from_jets_matches_dual3_ad_cloglog_bernoulli() {
-        let etas = [-1.6_f64, -0.5, 0.0, 0.4, 1.2];
-        let ys = [0.0_f64, 1.0];
-        let cloglog = InverseLink::Standard(StandardLink::CLogLog);
-        for &eta in &etas {
-            let jet = inverse_link_jet_for_inverse_link(&cloglog, eta).expect("cloglog jet");
-            let h4 = inverse_link_pdfthird_derivative_for_inverse_link(&cloglog, eta)
-                .expect("cloglog h4");
-            let h5 = inverse_link_pdffourth_derivative_for_inverse_link(&cloglog, eta)
-                .expect("cloglog h5");
-            for &y in &ys {
-                assert_e_obs_matches_dual3_ad(
-                    "cloglog", eta, y, jet.mu, jet.d1, jet.d2, jet.d3, h4, h5, 1.0, 1.0e-9,
-                );
-            }
-        }
-    }
-
-    /// Logit + Bernoulli (canonical fast-path consistency check):
-    /// `hessian_cde_arrays` ships canonical Logit through a dedicated
-    /// fast path that returns `pw·μ⁽⁴⁾(η)` (since W = h₁ for the
-    /// canonical pairing).  Independently, the *general* observed-Hessian
-    /// path in `pirls::e_obs_from_jets` must produce the identical value
-    /// when evaluated on the same Logit jets, otherwise the two paths
-    /// would disagree on outer-gradient propagation.  We additionally
-    /// sanity-check both quantities against Dual3 AD.
-    #[test]
-    pub(crate) fn e_obs_from_jets_matches_dual3_ad_logit_bernoulli_canonical_consistency() {
-        let etas = [-1.7_f64, -0.6, 0.0, 0.5, 1.4];
-        let ys = [0.0_f64, 1.0];
-        let logit = InverseLink::Standard(StandardLink::Logit);
-        for &eta in &etas {
-            let jet = inverse_link_jet_for_inverse_link(&logit, eta).expect("logit jet");
-            let h4 =
-                inverse_link_pdfthird_derivative_for_inverse_link(&logit, eta).expect("logit h4");
-            let h5 =
-                inverse_link_pdffourth_derivative_for_inverse_link(&logit, eta).expect("logit h5");
-
-            // The (y−μ) residual term in the general formula must drop
-            // out when y is replaced by μ; pick y = μ to isolate
-            // W_F = h₁²/V = h₁ on the Logit canonical pairing and confirm
-            // that path returns h⁽⁴⁾, which is exactly the value the
-            // canonical fast-path stores in `e_array`.
-            let canonical_fast_path = h4; // W = h₁ ⇒ ∂³W/∂η³ = h⁽⁴⁾.
-            let general_at_y_eq_mu = e_obs_from_jets(
-                0.0,
-                jet.d1,
-                jet.d2,
-                jet.d3,
-                h4,
-                h5,
-                VarianceJet::bernoulli(jet.mu),
-                1.0,
-                1.0,
-            );
-            let rel_fast = (general_at_y_eq_mu - canonical_fast_path).abs()
-                / canonical_fast_path.abs().max(1.0e-12);
-            assert!(
-                rel_fast < 1.0e-10,
-                "Logit canonical fast path ({canonical_fast_path:.12e}) does not match general e_obs at y=μ ({general_at_y_eq_mu:.12e}) at eta={eta}; rel={rel_fast:.3e}"
-            );
-
-            for &y in &ys {
-                assert_e_obs_matches_dual3_ad(
-                    "logit", eta, y, jet.mu, jet.d1, jet.d2, jet.d3, h4, h5, 1.0, 1.0e-9,
-                );
-            }
-        }
-    }
-
-    /// SAS + Bernoulli: validate `e_obs_from_jets` against Dual3 AD using
-    /// the closed-form SAS jets `(μ, h₁..h₃)` from `sas_inverse_link_jet`
-    /// plus the analytic `h₄, h₅` helpers.  Two SAS shape parameters are
-    /// covered to exercise both the symmetric (ε≈0) and skewed regimes.
-    #[test]
-    pub(crate) fn e_obs_from_jets_matches_dual3_ad_sas_bernoulli() {
-        let etas = [-1.1_f64, -0.3, 0.0, 0.5, 1.0];
-        let ys = [0.0_f64, 1.0];
-        let configs = [(-0.25_f64, 0.35_f64), (0.4_f64, -0.2_f64)];
-        for &(epsilon, log_delta) in &configs {
-            let state = crate::mixture_link::sas_link_state_from_raw(epsilon, log_delta)
-                .expect("sas state");
-            let link = InverseLink::Sas(state);
-            for &eta in &etas {
-                let jet = sas_inverse_link_jet(eta, state.epsilon, state.log_delta)
-                    .expect("finite SAS eta");
-                let h4 = sas_inverse_link_pdfthird_derivative(eta, state.epsilon, state.log_delta)
-                    .expect("finite SAS eta");
-                let h5 = sas_inverse_link_pdffourth_derivative(eta, state.epsilon, state.log_delta)
-                    .expect("finite SAS eta");
-                // Cross-check the Result-returning dispatch path used by
-                // `hessian_cde_arrays` against the direct closed-form
-                // helpers — both must return the same h₄, h₅.
-                let h4_dispatch = inverse_link_pdfthird_derivative_for_inverse_link(&link, eta)
-                    .expect("sas h4 via dispatch");
-                let h5_dispatch = inverse_link_pdffourth_derivative_for_inverse_link(&link, eta)
-                    .expect("sas h5 via dispatch");
-                assert!(
-                    (h4 - h4_dispatch).abs() <= 1.0e-12 * h4.abs().max(1.0),
-                    "sas h4 dispatch mismatch at eta={eta}, eps={epsilon}, log_delta={log_delta}: direct={h4} dispatch={h4_dispatch}"
-                );
-                assert!(
-                    (h5 - h5_dispatch).abs() <= 1.0e-12 * h5.abs().max(1.0),
-                    "sas h5 dispatch mismatch at eta={eta}, eps={epsilon}, log_delta={log_delta}: direct={h5} dispatch={h5_dispatch}"
-                );
-                for &y in &ys {
-                    assert_e_obs_matches_dual3_ad(
-                        "sas", eta, y, jet.mu, jet.d1, jet.d2, jet.d3, h4, h5, 1.0, 1.0e-9,
-                    );
-                }
-            }
-        }
-    }
-
-    /// BetaLogistic + Bernoulli: the third production-grade flexible link
-    /// shipped by the GAMLSS marginal-slope family.  Same Dual3 AD test
-    /// against `e_obs_from_jets`, exercised at two (delta, ε) shape pairs.
-    #[test]
-    pub(crate) fn e_obs_from_jets_matches_dual3_ad_beta_logistic_bernoulli() {
-        let etas = [-1.0_f64, -0.25, 0.0, 0.4, 0.9];
-        let ys = [0.0_f64, 1.0];
-        let configs = [(0.18_f64, -0.22_f64), (-0.3_f64, 0.4_f64)];
-        for &(epsilon, log_delta) in &configs {
-            let delta = log_delta.exp();
-            let state = SasLinkState {
-                epsilon,
-                log_delta,
-                delta,
-            };
-            let link = InverseLink::BetaLogistic(state);
-            for &eta in &etas {
-                let jet = beta_logistic_inverse_link_jet(eta, state.log_delta, state.epsilon);
-                let h4 = beta_logistic_inverse_link_pdfthird_derivative(
-                    eta,
-                    state.log_delta,
-                    state.epsilon,
-                );
-                let h5 = beta_logistic_inverse_link_pdffourth_derivative(
-                    eta,
-                    state.log_delta,
-                    state.epsilon,
-                );
-                let h4_dispatch = inverse_link_pdfthird_derivative_for_inverse_link(&link, eta)
-                    .expect("beta-logistic h4 dispatch");
-                let h5_dispatch = inverse_link_pdffourth_derivative_for_inverse_link(&link, eta)
-                    .expect("beta-logistic h5 dispatch");
-                assert!(
-                    (h4 - h4_dispatch).abs() <= 1.0e-12 * h4.abs().max(1.0),
-                    "beta-logistic h4 dispatch mismatch at eta={eta}: direct={h4} dispatch={h4_dispatch}"
-                );
-                assert!(
-                    (h5 - h5_dispatch).abs() <= 1.0e-12 * h5.abs().max(1.0),
-                    "beta-logistic h5 dispatch mismatch at eta={eta}: direct={h5} dispatch={h5_dispatch}"
-                );
-                for &y in &ys {
-                    assert_e_obs_matches_dual3_ad(
-                        "beta-logistic",
-                        eta,
-                        y,
-                        jet.mu,
-                        jet.d1,
-                        jet.d2,
-                        jet.d3,
-                        h4,
-                        h5,
-                        1.0,
-                        1.0e-9,
-                    );
-                }
-            }
-        }
-    }
-
-    /// Mixture-of-links + Bernoulli: μ is a convex combination of standard
-    /// component inverse links, so every η-derivative is the matching
-    /// convex combination of the per-component derivatives.  We cover a
-    /// 4-component Probit/Logit/CLogLog/Cauchit mixture to exercise the
-    /// dispatch path inside `inverse_link_pdf{third,fourth}_derivative_for_inverse_link`.
-    #[test]
-    pub(crate) fn e_obs_from_jets_matches_dual3_ad_mixture_bernoulli() {
-        let spec = MixtureLinkSpec {
-            components: vec![
-                LinkComponent::Probit,
-                LinkComponent::Logit,
-                LinkComponent::CLogLog,
-                LinkComponent::Cauchit,
-            ],
-            initial_rho: Array1::from_vec(vec![0.35, -0.45, 0.2]),
-        };
-        let state = state_fromspec(&spec).expect("mixture state");
-        let link = InverseLink::Mixture(state.clone());
-        let etas = [-1.2_f64, -0.4, 0.0, 0.5, 1.1];
-        let ys = [0.0_f64, 1.0];
-        for &eta in &etas {
-            let jet = mixture_inverse_link_jet(&state, eta);
-            let h4 = inverse_link_pdfthird_derivative_for_inverse_link(&link, eta)
-                .expect("mixture h4 dispatch");
-            let h5 = inverse_link_pdffourth_derivative_for_inverse_link(&link, eta)
-                .expect("mixture h5 dispatch");
-            for &y in &ys {
-                assert_e_obs_matches_dual3_ad(
-                    "mixture", eta, y, jet.mu, jet.d1, jet.d2, jet.d3, h4, h5, 1.0, 1.0e-9,
-                );
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -2776,724 +2406,6 @@ mod lm_lambda_warm_start_tests {
             assert_eq!(lm_lambda_warm_start_hint(lambda, iters, converged), Some(lambda));
         }
     }
-}
-
-#[cfg(test)]
-mod ift_warm_start_tests {
-    use super::*;
-    use gam_linalg::matrix::SymmetricMatrix;
-    use gam_terms::construction::CanonicalPenalty;
-    use ndarray::Array2;
-
-    #[test]
-    pub(crate) fn joint_ift_cache_rejects_pending_theta_when_extended_hyperparameters_change() {
-        let cache = super::IftJointModeResponseRuntimeCache {
-            theta: Array1::from_vec(vec![0.1, -0.2, 0.5]),
-            rho_dim: 2,
-            beta_original: Array1::from_vec(vec![1.0]),
-            mode_response_cols: Array2::zeros((1, 3)),
-            active_constraints: false,
-        };
-        let pending_theta = Array1::from_vec(vec![0.1, -0.2, 0.9]);
-        let new_rho = Array1::from_vec(vec![0.1, -0.2]);
-
-        assert!(
-            !super::joint_ift_cache_matches_theta(&cache, &pending_theta, &new_rho),
-            "extended hyperparameters must participate in joint IFT cache validity"
-        );
-    }
-
-    /// Test-only entry into `predict_warm_start_beta_ift_inner_with_outcome`
-    /// that drops the outcome — the production
-    /// `RemlState::predict_warm_start_beta_ift_with_outcome` path uses the
-    /// outcome to bookkeep the IFT cache, but the regression tests below
-    /// only assert on `Coefficients`.
-    pub(crate) fn predict_warm_start_beta_ift_inner(
-        cache: &super::IftWarmStartCache,
-        canonical_penalties: &[CanonicalPenalty],
-        new_rho: &Array1<f64>,
-        p: usize,
-        trust_radius: Option<f64>,
-    ) -> Option<Coefficients> {
-        super::predict_warm_start_beta_ift_inner_with_outcome(
-            cache,
-            canonical_penalties,
-            new_rho,
-            p,
-            trust_radius,
-            None,
-        )
-        .map(|(coef, _outcome)| coef)
-    }
-
-    /// Variant taking a pre-built `&dyn FactorizedSystem` so the caller can
-    /// reuse a cached Cholesky factor across successive predict calls. The
-    /// negative-test below verifies the factor argument is actually consumed
-    /// (vs silently ignored) by the inner-with-outcome path.
-    pub(super) fn predict_warm_start_beta_ift_with_factor(
-        cache: &super::IftWarmStartCache,
-        canonical_penalties: &[CanonicalPenalty],
-        new_rho: &Array1<f64>,
-        p: usize,
-        trust_radius: Option<f64>,
-        factor_override: &dyn gam_linalg::matrix::FactorizedSystem,
-    ) -> Option<Coefficients> {
-        super::predict_warm_start_beta_ift_inner_with_outcome(
-            cache,
-            canonical_penalties,
-            new_rho,
-            p,
-            trust_radius,
-            Some(factor_override),
-        )
-        .map(|(coef, _outcome)| coef)
-    }
-
-    /// Build a CanonicalPenalty from a dense p×p SPD-ish penalty matrix by
-    /// taking its eigendecomposition and packing the positive-eigenvalue
-    /// components into the `rank × p` root.
-    pub(crate) fn dense_canonical_from_local(local: Array2<f64>, p: usize) -> CanonicalPenalty {
-        use faer::Side;
-        use gam_linalg::faer_ndarray::FaerEigh;
-        let (evals, evecs) = local.eigh(Side::Lower).expect("eigh penalty");
-        let mut rows: Vec<Array1<f64>> = Vec::new();
-        let mut positive_eigenvalues: Vec<f64> = Vec::new();
-        for (idx, &lam) in evals.iter().enumerate() {
-            if lam > 1e-12 {
-                let scale = lam.sqrt();
-                let v = evecs.column(idx).to_owned();
-                rows.push(v.mapv(|x| x * scale));
-                positive_eigenvalues.push(lam);
-            }
-        }
-        let rank = rows.len();
-        let mut root = Array2::<f64>::zeros((rank, p));
-        for (i, row) in rows.iter().enumerate() {
-            for j in 0..p {
-                root[[i, j]] = row[j];
-            }
-        }
-        let nullity = p - rank;
-        CanonicalPenalty {
-            root: root.into_shared(),
-            col_range: 0..p,
-            total_dim: p,
-            nullity,
-            local: local.into_shared(),
-            positive_eigenvalues,
-            op: None,
-        }
-    }
-
-    /// Verify the IFT predictor satisfies the linearized FOC:
-    /// `H_pen · (β_predict − β_cur) ≈ −Σ_k Δρ_k · e^{ρ_k} · S_k · β_cur`.
-    /// Tested in the original-basis path (`frame_was_original = true`).
-    #[test]
-    pub(crate) fn ift_predictor_satisfies_linearized_foc_original_basis() {
-        let p = 5usize;
-        // Hand-built S_1, S_2 — diagonal-dominant SPD blocks so the
-        // local matrices have full rank and the FOC is non-trivial.
-        let s1 = Array2::from_shape_vec(
-            (p, p),
-            vec![
-                2.0, 0.3, 0.0, 0.0, 0.0, 0.3, 2.5, 0.4, 0.0, 0.0, 0.0, 0.4, 1.8, 0.2, 0.0, 0.0,
-                0.0, 0.2, 1.2, 0.1, 0.0, 0.0, 0.0, 0.1, 1.5,
-            ],
-        )
-        .unwrap();
-        let s2 = Array2::from_shape_vec(
-            (p, p),
-            vec![
-                1.1, 0.0, 0.2, 0.0, 0.1, 0.0, 0.9, 0.0, 0.3, 0.0, 0.2, 0.0, 1.4, 0.0, 0.2, 0.0,
-                0.3, 0.0, 1.7, 0.0, 0.1, 0.0, 0.2, 0.0, 2.1,
-            ],
-        )
-        .unwrap();
-        let cp1 = dense_canonical_from_local(s1.clone(), p);
-        let cp2 = dense_canonical_from_local(s2.clone(), p);
-        let canonical = vec![cp1, cp2];
-
-        // Cached β at converged solve.
-        let beta_cur = ndarray::array![0.4, -0.7, 0.2, 0.9, -0.3];
-        // Cached ρ.
-        let rho_cur = ndarray::array![0.2_f64, -0.1];
-        // H_pen at the cached solve. Doesn't have to literally equal
-        // ∇²D + Σ e^ρ_k S_k for the linear-FOC check; it just has to
-        // be SPD and consistent with what the predictor uses. Keep it
-        // simple: use ∇²D = identity and add the penalties.
-        let mut h_pen = Array2::<f64>::eye(p);
-        for (k_idx, cp) in canonical.iter().enumerate() {
-            let lam = rho_cur[k_idx].exp();
-            for i in 0..p {
-                for j in 0..p {
-                    h_pen[[i, j]] += lam * cp.local[[i, j]];
-                }
-            }
-        }
-
-        let cache = super::super::IftWarmStartCache {
-            beta_original: beta_cur.clone(),
-            rho: rho_cur.clone(),
-            penalized_hessian_transformed: SymmetricMatrix::Dense(h_pen.clone()),
-            qs: Array2::eye(p),
-            frame_was_original: true,
-            lambda_s_beta_blocks: None,
-        };
-
-        // Small Δρ — well within the 2.0 cap.
-        let new_rho = ndarray::array![0.25_f64, -0.05];
-        let predicted = predict_warm_start_beta_ift_inner(&cache, &canonical, &new_rho, p, None)
-            .expect("IFT predictor should accept small Δρ");
-
-        // Check the linearized FOC residual:
-        //   H_pen · (β_pred − β_cur) + Σ_k Δρ_k · e^{ρ_k} · S_k · β_cur ≈ 0
-        let dbeta = &predicted.0 - &beta_cur;
-        let lhs = h_pen.dot(&dbeta);
-        let mut rhs = Array1::<f64>::zeros(p);
-        for (k_idx, cp) in canonical.iter().enumerate() {
-            let drho = new_rho[k_idx] - rho_cur[k_idx];
-            let scale = drho * rho_cur[k_idx].exp();
-            let sb = cp.local.dot(&beta_cur);
-            for i in 0..p {
-                rhs[i] += scale * sb[i];
-            }
-        }
-        // residual should be tiny (linear-FOC is exactly satisfied by the IFT
-        // predictor up to factorization round-off).
-        let residual: f64 = lhs
-            .iter()
-            .zip(rhs.iter())
-            .map(|(&a, &b)| (a + b) * (a + b))
-            .sum::<f64>()
-            .sqrt();
-        let scale: f64 = rhs.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-12);
-        assert!(
-            residual / scale < 1e-9,
-            "IFT predictor violates linearized FOC: residual {residual:.3e}, scale {scale:.3e}"
-        );
-
-        // β_predict should be different from β_cur (otherwise the predictor
-        // is a no-op and the test is meaningless).
-        let dbeta_norm: f64 = dbeta.iter().map(|x| x * x).sum::<f64>().sqrt();
-        assert!(
-            dbeta_norm > 1e-6,
-            "IFT predictor produced zero β-update; check that Δρ propagated"
-        );
-    }
-
-    /// The lambda_s_beta_blocks precompute path (commit 2f2670b7) must
-    /// produce BIT-EQUIVALENT output to the inline-mat-vec fallback.
-    /// The 4 existing IFT tests pass `None` for the precompute field,
-    /// leaving the fast path untested. This test populates the field
-    /// from the same penalties the fallback would use and asserts both
-    /// β_predict are identical to ~floating-point round-off.
-    #[test]
-    pub(crate) fn ift_predictor_precompute_path_matches_inline_path() {
-        let p = 5usize;
-        let s1 = Array2::from_shape_vec(
-            (p, p),
-            vec![
-                1.0, 0.2, 0.0, 0.0, 0.0, 0.2, 1.5, 0.1, 0.0, 0.0, 0.0, 0.1, 1.3, 0.0, 0.0, 0.0,
-                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-            ],
-        )
-        .unwrap();
-        let s2 = Array2::from_shape_vec(
-            (p, p),
-            vec![
-                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.1, 0.05, 0.0, 0.0,
-                0.0, 0.05, 1.7, 0.0, 0.0, 0.0, 0.0, 0.0, 2.1,
-            ],
-        )
-        .unwrap();
-        let cp1 = dense_canonical_from_local(s1, p);
-        let cp2 = dense_canonical_from_local(s2, p);
-        let canonical = vec![cp1.clone(), cp2.clone()];
-
-        let beta_cur = ndarray::array![0.4_f64, -0.7, 0.2, 0.9, -0.3];
-        let rho_cur = ndarray::array![0.2_f64, -0.1];
-
-        // Build H_pen consistently with the cached solve.
-        let mut h_pen = Array2::<f64>::eye(p);
-        for (k_idx, cp) in canonical.iter().enumerate() {
-            let lam = rho_cur[k_idx].exp();
-            for i in 0..p {
-                for j in 0..p {
-                    h_pen[[i, j]] += lam * cp.local[[i, j]];
-                }
-            }
-        }
-
-        // Precompute the per-penalty `S_k · β_cur` blocks the same way
-        // updatewarm_start_from does at cache-write time.
-        let lambda_s_beta_blocks: Vec<ndarray::Array1<f64>> = canonical
-            .iter()
-            .map(|cp| {
-                let r = &cp.col_range;
-                let beta_block = beta_cur.slice(s![r.start..r.end]);
-                cp.local.dot(&beta_block)
-            })
-            .collect();
-
-        let cache_inline = super::super::IftWarmStartCache {
-            beta_original: beta_cur.clone(),
-            rho: rho_cur.clone(),
-            penalized_hessian_transformed: SymmetricMatrix::Dense(h_pen.clone()),
-            qs: Array2::eye(p),
-            frame_was_original: true,
-            lambda_s_beta_blocks: None,
-        };
-        let cache_precompute = super::super::IftWarmStartCache {
-            beta_original: beta_cur.clone(),
-            rho: rho_cur.clone(),
-            penalized_hessian_transformed: SymmetricMatrix::Dense(h_pen.clone()),
-            qs: Array2::eye(p),
-            frame_was_original: true,
-            lambda_s_beta_blocks: Some(lambda_s_beta_blocks),
-        };
-
-        let new_rho = ndarray::array![0.25_f64, -0.05];
-        let predicted_inline =
-            predict_warm_start_beta_ift_inner(&cache_inline, &canonical, &new_rho, p, None)
-                .expect("inline-path predict");
-        let predicted_precompute =
-            predict_warm_start_beta_ift_inner(&cache_precompute, &canonical, &new_rho, p, None)
-                .expect("precompute-path predict");
-
-        // Bit-equivalent: the precompute path multiplies and accumulates
-        // in the same order as the inline path, so the two should agree
-        // to round-off at most a few ULPs.
-        for i in 0..p {
-            let diff = (predicted_inline.0[i] - predicted_precompute.0[i]).abs();
-            assert!(
-                diff < 1e-12,
-                "precompute and inline IFT paths diverged at index {i}: \
-                 inline={} precompute={} diff={:.3e}",
-                predicted_inline.0[i],
-                predicted_precompute.0[i],
-                diff,
-            );
-        }
-
-        // Defensive: if the precompute length disagrees with
-        // canonical_penalties.len(), the predictor must fall back to
-        // inline-mat-vec rather than mis-indexing.
-        let cache_wrong_len = super::super::IftWarmStartCache {
-            beta_original: beta_cur.clone(),
-            rho: rho_cur.clone(),
-            penalized_hessian_transformed: SymmetricMatrix::Dense(h_pen.clone()),
-            qs: Array2::eye(p),
-            frame_was_original: true,
-            lambda_s_beta_blocks: Some(vec![ndarray::Array1::zeros(0)]), // length 1, expected 2
-        };
-        let predicted_fallback =
-            predict_warm_start_beta_ift_inner(&cache_wrong_len, &canonical, &new_rho, p, None)
-                .expect("wrong-length precompute should still predict via inline fallback");
-        for i in 0..p {
-            let diff = (predicted_inline.0[i] - predicted_fallback.0[i]).abs();
-            assert!(
-                diff < 1e-12,
-                "wrong-length precompute fell back incorrectly at index {i}",
-            );
-        }
-
-        // Exercise the `_with_factor` production path: build the
-        // factor manually, pass it in, verify the output matches the
-        // inline-factorize path. This covers the H_pen factor cache
-        // (commit ec18559d) which the integration tests only touch
-        // transitively.
-        let pre_built_factor = SymmetricMatrix::Dense(h_pen.clone())
-            // `h_pen` is `2·I`: structurally symmetric.
-            .factorize(gam_linalg::roundoff::SymmetricAssembly::Mirrored)
-            .expect("factorize for _with_factor test");
-        let predicted_via_factor = predict_warm_start_beta_ift_with_factor(
-            &cache_inline,
-            &canonical,
-            &new_rho,
-            p,
-            None,
-            pre_built_factor.as_ref(),
-        )
-        .expect("with_factor predict");
-        for i in 0..p {
-            let diff = (predicted_inline.0[i] - predicted_via_factor.0[i]).abs();
-            assert!(
-                diff < 1e-12,
-                "_with_factor and inline paths diverged at index {i}: \
-                 inline={} factor={} diff={:.3e}",
-                predicted_inline.0[i],
-                predicted_via_factor.0[i],
-                diff,
-            );
-        }
-
-        // Negative test: pass a DIFFERENT factor than the one matching
-        // cache.penalized_hessian_transformed, and verify the predictor
-        // actually USES it (vs silently ignoring and re-factorizing
-        // internally). With a perturbed H, the prediction must
-        // differ measurably from the inline-path prediction.
-        let mut h_perturbed = h_pen.clone();
-        for i in 0..p {
-            // Add 5× to diagonal — produces a factor that maps
-            // back-solves to noticeably smaller magnitudes.
-            h_perturbed[[i, i]] *= 5.0;
-        }
-        let perturbed_factor = SymmetricMatrix::Dense(h_perturbed)
-            // Diagonal scaling of a diagonal matrix: still structurally symmetric.
-            .factorize(gam_linalg::roundoff::SymmetricAssembly::Mirrored)
-            .expect("factorize perturbed H");
-        let predicted_with_wrong_factor = predict_warm_start_beta_ift_with_factor(
-            &cache_inline,
-            &canonical,
-            &new_rho,
-            p,
-            None,
-            perturbed_factor.as_ref(),
-        )
-        .expect("with_factor predict (wrong factor)");
-        let mut max_diff = 0.0_f64;
-        for i in 0..p {
-            let diff = (predicted_inline.0[i] - predicted_with_wrong_factor.0[i]).abs();
-            if diff > max_diff {
-                max_diff = diff;
-            }
-        }
-        assert!(
-            max_diff > 1e-3,
-            "wrong factor produced bit-identical output (max_diff={:.3e}); \
-             _with_factor path is silently ignoring its factor argument",
-            max_diff,
-        );
-    }
-
-    /// Verify the basis-conversion path: when frame_was_original=false,
-    /// solving with H in transformed basis and round-tripping through qs
-    /// (which is orthogonal) must produce the SAME prediction as solving
-    /// in original basis with H_orig = qs · H_tfd · qs^T.
-    #[test]
-    pub(crate) fn ift_predictor_basis_conversion_matches_original() {
-        let p = 4usize;
-        let s1 = Array2::from_shape_vec(
-            (p, p),
-            vec![
-                1.5, 0.2, 0.0, 0.0, 0.2, 1.8, 0.1, 0.0, 0.0, 0.1, 1.2, 0.05, 0.0, 0.0, 0.05, 1.4,
-            ],
-        )
-        .unwrap();
-        let cp1 = dense_canonical_from_local(s1.clone(), p);
-        let canonical = vec![cp1];
-
-        let beta_cur = ndarray::array![0.5, -0.3, 0.8, 0.2];
-        let rho_cur = ndarray::array![0.1_f64];
-
-        // H_orig = I + e^ρ · S
-        let mut h_orig = Array2::<f64>::eye(p);
-        let lam = rho_cur[0].exp();
-        for i in 0..p {
-            for j in 0..p {
-                h_orig[[i, j]] += lam * canonical[0].local[[i, j]];
-            }
-        }
-
-        // Build a non-trivial orthogonal qs (Gram-Schmidt of a random-ish basis).
-        let raw = Array2::from_shape_vec(
-            (p, p),
-            vec![
-                1.0, 0.5, 0.0, 0.1, 0.0, 1.0, 0.3, 0.0, 0.2, 0.0, 1.0, 0.4, 0.0, 0.1, 0.0, 1.0,
-            ],
-        )
-        .unwrap();
-        let (q, _r) = {
-            use gam_linalg::faer_ndarray::FaerQr;
-            raw.qr().expect("QR")
-        };
-        let qs: Array2<f64> = q;
-        // Sanity: qs is orthogonal.
-        let qq = qs.t().dot(&qs);
-        for i in 0..p {
-            for j in 0..p {
-                let target = if i == j { 1.0 } else { 0.0 };
-                assert!(
-                    (qq[[i, j]] - target).abs() < 1e-10,
-                    "qs not orthogonal at [{},{}]: {}",
-                    i,
-                    j,
-                    qq[[i, j]]
-                );
-            }
-        }
-
-        let h_tfd = qs.t().dot(&h_orig).dot(&qs);
-
-        let cache_tfd = super::super::IftWarmStartCache {
-            beta_original: beta_cur.clone(),
-            rho: rho_cur.clone(),
-            penalized_hessian_transformed: SymmetricMatrix::Dense(h_tfd),
-            qs: qs.clone(),
-            frame_was_original: false,
-            lambda_s_beta_blocks: None,
-        };
-        let cache_orig = super::super::IftWarmStartCache {
-            beta_original: beta_cur.clone(),
-            rho: rho_cur.clone(),
-            penalized_hessian_transformed: SymmetricMatrix::Dense(h_orig.clone()),
-            qs: Array2::eye(p),
-            frame_was_original: true,
-            lambda_s_beta_blocks: None,
-        };
-
-        let new_rho = ndarray::array![0.3_f64];
-        let predicted_tfd =
-            predict_warm_start_beta_ift_inner(&cache_tfd, &canonical, &new_rho, p, None)
-                .expect("tfd predict");
-        let predicted_orig =
-            predict_warm_start_beta_ift_inner(&cache_orig, &canonical, &new_rho, p, None)
-                .expect("orig predict");
-
-        for i in 0..p {
-            assert!(
-                (predicted_tfd.0[i] - predicted_orig.0[i]).abs() < 1e-10,
-                "basis-conversion path mismatch at index {i}: tfd={}, orig={}",
-                predicted_tfd.0[i],
-                predicted_orig.0[i],
-            );
-        }
-    }
-
-    /// The IFT predictor's step admission is its measured trust radius, not
-    /// a fixed |Δρ| budget: an unmeasured predictor takes the step, and a
-    /// measured radius rejects exactly the steps at or beyond it. A hand-set
-    /// 2.0 cap used to reject this |Δρ| = 3 step with no measurement behind
-    /// it (gam#2902).
-    #[test]
-    pub(crate) fn ift_predictor_rejects_large_drho() {
-        let p = 3usize;
-        let s1 = Array2::from_shape_vec((p, p), vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])
-            .unwrap();
-        let cp1 = dense_canonical_from_local(s1, p);
-        let canonical = vec![cp1];
-        let beta_cur = ndarray::array![1.0, 1.0, 1.0];
-        let rho_cur = ndarray::array![0.0_f64];
-        let h_pen = Array2::<f64>::eye(p) * 2.0;
-        let cache = super::super::IftWarmStartCache {
-            beta_original: beta_cur,
-            rho: rho_cur,
-            penalized_hessian_transformed: SymmetricMatrix::Dense(h_pen),
-            qs: Array2::eye(p),
-            frame_was_original: true,
-            lambda_s_beta_blocks: None,
-        };
-        let new_rho = ndarray::array![3.0_f64];
-        let unmeasured = predict_warm_start_beta_ift_inner(&cache, &canonical, &new_rho, p, None);
-        assert!(
-            unmeasured.is_some(),
-            "an unmeasured predictor must take the |Δρ| = 3 step, not a hand-set budget's refusal"
-        );
-        let inside = predict_warm_start_beta_ift_inner(&cache, &canonical, &new_rho, p, Some(4.0));
-        assert!(
-            inside.is_some(),
-            "|Δρ| = 3 inside a measured radius of 4 must be accepted"
-        );
-        let beyond = predict_warm_start_beta_ift_inner(&cache, &canonical, &new_rho, p, Some(2.0));
-        assert!(
-            beyond.is_none(),
-            "|Δρ| = 3 beyond a measured radius of 2 must be rejected, got {beyond:?}"
-        );
-    }
-
-    /// All Δρ below the eps floor (effectively-zero outer step) must
-    /// return Some(β_cur, Noop) — preserving the cached β unchanged.
-    /// The inner predictor short-circuits identity predictions before
-    /// paying a fresh O(p³)/3 Cholesky; this test exercises that
-    /// contract directly. The production
-    /// `RemlState::predict_warm_start_beta_ift_with_outcome` wraps the
-    /// same check in front of the H_pen factor lookup so the cache miss
-    /// is also avoided.
-    #[test]
-    pub(crate) fn ift_predictor_returns_noop_when_all_drho_below_eps() {
-        use crate::estimate::reml::IftWarmStartCache;
-
-        let p = 3usize;
-        let s1 = Array2::from_shape_vec((p, p), vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])
-            .unwrap();
-        let cp1 = dense_canonical_from_local(s1, p);
-        let canonical = vec![cp1];
-        let beta_cur = ndarray::array![0.5_f64, -0.3, 1.7];
-        let rho_cur = ndarray::array![0.0_f64];
-        let h_pen = Array2::<f64>::eye(p) * 2.0;
-        let cache = IftWarmStartCache {
-            beta_original: beta_cur.clone(),
-            rho: rho_cur,
-            penalized_hessian_transformed: SymmetricMatrix::Dense(h_pen),
-            qs: Array2::eye(p),
-            frame_was_original: true,
-            lambda_s_beta_blocks: None,
-        };
-        // Δρ = 0: every component of the new ρ is the cached ρ.
-        let new_rho = ndarray::array![0.0_f64];
-        let predicted = predict_warm_start_beta_ift_inner(&cache, &canonical, &new_rho, p, None)
-            .expect("noop must return Some(β_cur)");
-        for i in 0..p {
-            assert_eq!(
-                predicted.0[i], beta_cur[i],
-                "noop must return cached β bit-equal at idx {i}: got {} vs cached {}",
-                predicted.0[i], beta_cur[i]
-            );
-        }
-    }
-
-    /// Empty ρ in the cache (the in-between state where
-    /// updatewarm_start_from has populated β/H but record_warm_start_rho
-    /// has not stamped ρ yet) must return None.
-    #[test]
-    pub(crate) fn ift_predictor_rejects_unstamped_cache() {
-        let p = 2usize;
-        let cache = super::super::IftWarmStartCache {
-            beta_original: ndarray::array![1.0, 2.0],
-            rho: Array1::zeros(0),
-            penalized_hessian_transformed: SymmetricMatrix::Dense(Array2::eye(p)),
-            qs: Array2::eye(p),
-            frame_was_original: true,
-            lambda_s_beta_blocks: None,
-        };
-        let new_rho = ndarray::array![0.1_f64];
-        let predicted = predict_warm_start_beta_ift_inner(&cache, &[], &new_rho, p, None);
-        assert!(predicted.is_none());
-    }
-
-    #[test]
-    pub(crate) fn parallel_lambda_s_beta_blocks_matches_serial() {
-        use rayon::prelude::*;
-        let p = 50usize;
-        let n_penalties = 8usize;
-        let mut canonical = Vec::with_capacity(n_penalties);
-        for k in 0..n_penalties {
-            let scale = (k as f64 + 1.0) * 0.5;
-            let mut s = Array2::<f64>::zeros((p, p));
-            for i in 0..p {
-                s[[i, i]] = scale;
-                if i + 1 < p {
-                    s[[i, i + 1]] = scale * 0.1;
-                    s[[i + 1, i]] = scale * 0.1;
-                }
-            }
-            canonical.push(dense_canonical_from_local(s, p));
-        }
-        let beta_cur =
-            ndarray::Array1::from_shape_fn(p, |i| (i as f64 * 0.1).sin() + (i as f64 * 0.05).cos());
-        // Serial reference.
-        let serial: Vec<ndarray::Array1<f64>> = canonical
-            .iter()
-            .map(|cp| {
-                let r = &cp.col_range;
-                let beta_block = beta_cur.slice(s![r.start..r.end]);
-                cp.local.dot(&beta_block)
-            })
-            .collect();
-        // Parallel (matches the writer at line ~2272).
-        let parallel: Vec<ndarray::Array1<f64>> = canonical
-            .par_iter()
-            .map(|cp| {
-                let r = &cp.col_range;
-                let beta_block = beta_cur.slice(s![r.start..r.end]);
-                cp.local.dot(&beta_block)
-            })
-            .collect();
-        assert_eq!(serial.len(), parallel.len());
-        for (s_block, p_block) in serial.iter().zip(parallel.iter()) {
-            assert_eq!(s_block.len(), p_block.len());
-            for (a, b) in s_block.iter().zip(p_block.iter()) {
-                assert_eq!(
-                    a.to_bits(),
-                    b.to_bits(),
-                    "parallel mat-vec diverged from serial: {a} vs {b}",
-                );
-            }
-        }
-    }
-
-    /// Pin down the NaN-sentinel discipline for the IFT residual
-    /// atomic. The `0` sentinel previously used would have collided
-    /// with `f64::to_bits(0.0) == 0`, making a residual of exactly 0
-    /// indistinguishable from "no signal yet". The new sentinel
-    /// (`IFT_RESIDUAL_NO_SIGNAL_BITS`, a quiet-NaN bit pattern)
-    /// encodes "no signal" via NaN's self-inequality, so any finite
-    /// non-negative value is unambiguously genuine signal.
-    #[test]
-    pub(crate) fn ift_residual_sentinel_is_distinguishable_from_zero() {
-        use super::IFT_RESIDUAL_NO_SIGNAL_BITS;
-        // Sentinel decodes to NaN.
-        assert!(
-            f64::from_bits(IFT_RESIDUAL_NO_SIGNAL_BITS).is_nan(),
-            "sentinel must decode to NaN so reads can detect 'no signal yet'",
-        );
-        // 0.0 round-trips as 0 bits — distinct from the sentinel, so
-        // a stored residual of 0.0 would not be confused with the
-        // no-signal state.
-        assert_eq!(0.0_f64.to_bits(), 0, "f64::to_bits(0.0) is 0 by IEEE 754");
-        assert_ne!(
-            IFT_RESIDUAL_NO_SIGNAL_BITS, 0,
-            "sentinel must not collide with f64::to_bits(0.0)",
-        );
-        // The reader's `r.is_finite() && r >= 0.0` predicate accepts
-        // 0.0 (a real signal) and rejects the NaN sentinel.
-        let r_zero = f64::from_bits(0.0_f64.to_bits());
-        assert!(r_zero.is_finite() && r_zero >= 0.0, "0.0 is genuine signal");
-        let r_sentinel = f64::from_bits(IFT_RESIDUAL_NO_SIGNAL_BITS);
-        assert!(
-            !(r_sentinel.is_finite() && r_sentinel >= 0.0),
-            "sentinel must fail the reader's accept predicate",
-        );
-        // Any finite non-negative residual round-trips through
-        // `to_bits` / `from_bits` losslessly.
-        for &val in &[0.0_f64, 1e-10, 0.05, 0.5, 4.0] {
-            let bits = val.to_bits();
-            let back = f64::from_bits(bits);
-            assert_eq!(back, val, "round-trip failed for {val}");
-        }
-    }
-
-    /// Dim-mismatch rejection paths must return None (so the caller
-    /// falls through to tangent-line / flat warm-start) rather than
-    /// dereferencing into mismatched arrays. The new structured
-    /// markers added in this commit make these silent failure modes
-    /// visible in production logs as bug signals.
-    #[test]
-    pub(crate) fn ift_predictor_rejects_dim_mismatches() {
-        let p = 3usize;
-        let s1 = Array2::from_shape_vec((p, p), vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])
-            .unwrap();
-        let cp1 = dense_canonical_from_local(s1, p);
-        let canonical = vec![cp1];
-        let beta_cur = ndarray::array![1.0_f64, 1.0, 1.0];
-        let rho_cur = ndarray::array![0.0_f64];
-        let cache = super::super::IftWarmStartCache {
-            beta_original: beta_cur,
-            rho: rho_cur,
-            penalized_hessian_transformed: SymmetricMatrix::Dense(Array2::<f64>::eye(p) * 2.0),
-            qs: Array2::eye(p),
-            frame_was_original: true,
-            lambda_s_beta_blocks: None,
-        };
-        // new_rho dim mismatch: cache has 1 ρ, caller passes 2.
-        let bad_new_rho = ndarray::array![0.1_f64, 0.2];
-        assert!(
-            predict_warm_start_beta_ift_inner(&cache, &canonical, &bad_new_rho, p, None).is_none(),
-            "new_rho dim mismatch must reject",
-        );
-        // penalty_penalties dim mismatch: cache has 1 ρ, caller passes 0 penalties.
-        let new_rho = ndarray::array![0.1_f64];
-        assert!(
-            predict_warm_start_beta_ift_inner(&cache, &[], &new_rho, p, None).is_none(),
-            "penalty dim mismatch must reject",
-        );
-        // beta dim mismatch: cache has p=3 β, caller passes p=4.
-        assert!(
-            predict_warm_start_beta_ift_inner(&cache, &canonical, &new_rho, 4, None).is_none(),
-            "beta dim mismatch must reject",
-        );
-    }
-
 }
 
 #[cfg(test)]

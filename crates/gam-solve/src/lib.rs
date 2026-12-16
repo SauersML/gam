@@ -67,5 +67,5 @@ pub use topology_selector::{
     select_topology_candidate_lifecycle, select_topology_with_fit, tk_normalized_score,
 };
 
-/// Log-barrier settings for monotonicity-constrained coefficients.
+/// The simple coordinate bounds `rho_optimizer::OuterCapability` declares.
 pub use estimate::reml::reml_outer_engine::BarrierConfig;
