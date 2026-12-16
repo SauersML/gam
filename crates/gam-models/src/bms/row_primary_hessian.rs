@@ -921,7 +921,7 @@ impl BernoulliMarginalSlopeFamily {
             let crossing = moving_edge_second_partials(row_cells, b, scale);
             row_crossing[row * 3..row * 3 + 3].copy_from_slice(&crossing);
 
-            // ── Observed-point pre-evaluation (mirrors CPU lines 9265–9314).
+            // ── Observed-point pre-evaluation.
             let z_obs = self.z[row];
             let u_obs = a + b * z_obs;
             let obs = shared_observed_denested_cell_partials(
@@ -936,8 +936,7 @@ impl BernoulliMarginalSlopeFamily {
             )?;
             let chi_obs = eval_coeff4_at(&obs.dc_da, z_obs);
             let xi_obs = eval_coeff4_at(&obs.dc_daa, z_obs);
-            // #415: the observed predictor VALUE (degree-0 term), mirroring the
-            // CPU family `eta_val = eval_coeff4_at(&obs.coeff, z_obs)`.
+            // #415: the observed predictor's VALUE (degree-0 term).
             let eta_val = eval_coeff4_at(&obs.coeff, z_obs);
             row_chi.push(chi_obs);
             row_xi.push(xi_obs);
@@ -998,7 +997,6 @@ impl BernoulliMarginalSlopeFamily {
                 )?;
             }
 
-            // Build rho / tau via eval_coeff4_at, mirroring CPU :9319–:9322.
             let row_rho_base = row * r;
             let row_tau_base = row * r;
             for u in 1..r {

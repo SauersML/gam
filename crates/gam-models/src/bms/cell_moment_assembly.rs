@@ -244,12 +244,9 @@ impl BernoulliMarginalSlopeFamily {
     /// for the **rigid** empirical-grid Bernoulli kernel, in primary
     /// coordinates `(m = marginal_eta, g = slope)`.
     ///
-    /// Replaces the historical four-channel bitmask jet and its six Newton
-    /// intercept-refinement passes per row with the exact
-    /// implicit-function-theorem solution. The
-    /// intercept `a(m, g)` is the same scalar fixed point the jet converges to
-    /// ([`Self::empirical_rigid_intercept_for_row`]); its derivatives follow in
-    /// closed form from the grid calibration
+    /// The intercept `a(m, g)` is the root
+    /// [`Self::empirical_rigid_intercept_for_row`] returns; its derivatives follow
+    /// in closed form from the grid calibration
     /// `F(a, m, g) = Σ_k π_k Φ(a + s·g·x_k) − μ(m) = 0`:
     ///
     /// ```text
@@ -299,9 +296,7 @@ impl BernoulliMarginalSlopeFamily {
 
     /// Closed-form uncontracted **third**-derivative tensor of the rigid
     /// empirical-grid row negative log-likelihood, in primary coordinates
-    /// `(m = marginal_eta, g = slope)`. Replaces the historical 64-coefficient
-    /// bitmask jet and its six Newton intercept passes used by
-    /// [`Self::rigid_row_third_full`].
+    /// `(m = marginal_eta, g = slope)`.
     ///
     /// Continues the implicit-function-theorem program of
     /// [`Self::empirical_rigid_primary_grad_hess_closed_form`] one order higher.
@@ -339,9 +334,7 @@ impl BernoulliMarginalSlopeFamily {
 
     /// Closed-form uncontracted **fourth**-derivative tensor of the rigid
     /// empirical-grid row negative log-likelihood, in primary coordinates
-    /// `(m = marginal_eta, g = slope)`. Replaces the historical 256-coefficient
-    /// bitmask jet and its six Newton intercept passes used by
-    /// [`Self::rigid_row_fourth_full`].
+    /// `(m = marginal_eta, g = slope)`.
     ///
     /// Same implicit-function-theorem program as
     /// [`Self::empirical_rigid_third_full_closed_form`], one order higher.
@@ -693,7 +686,7 @@ impl BernoulliMarginalSlopeFamily {
     /// Compile the scalar base-point data for the canonical empirical-latent
     /// row expression. `intercept_seed` is in the raw FLEX coordinate, where
     /// the observed probit index is `scale * (a + b*z + deviations)`. Rigid
-    /// callers convert their historical scaled intercept by dividing by
+    /// callers convert their scaled intercept by dividing by
     /// `scale`, making rigid exactly the zero-deviation specialization.
     pub(super) fn compile_empirical_bms_row_program(
         &self,
@@ -813,7 +806,7 @@ impl BernoulliMarginalSlopeFamily {
     }
 
     /// Rigid empirical-latent specialization of the canonical BMS row plan.
-    /// The historical rigid scalar root is stored in the scaled probit-index
+    /// The rigid scalar root is stored in the scaled probit-index
     /// coordinate; dividing by `scale` maps it into the raw intercept coordinate
     /// used by the shared FLEX expression.
     pub(super) fn compile_empirical_rigid_bms_row_program(

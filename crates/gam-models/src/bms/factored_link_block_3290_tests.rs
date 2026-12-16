@@ -183,6 +183,8 @@ struct RowContractions {
     third: [Array2<f64>; 2],
     fourth: [Array2<f64>; 2],
     elapsed: [[std::time::Duration; 2]; 2],
+    /// The intercept solve with the row's gradient and Hessian, and the third trace.
+    order_two_and_trace: [std::time::Duration; 2],
 }
 
 fn row_contractions(link_internal_knots: usize, repetitions: usize) -> RowContractions {
@@ -252,6 +254,23 @@ fn row_contractions(link_internal_knots: usize, repetitions: usize) -> RowContra
     let fourth = fourth_call();
     let dense_third = dense_third_call();
     let dense_fourth = dense_fourth_call();
+    let order_two_call = || {
+        let (intercept, m_a) = family
+            .solve_row_intercept_base(row, q, b, Some(beta_h), Some(beta_w))
+            .expect("intercept solve");
+        let ctx = BernoulliMarginalSlopeRowExactContext { intercept, m_a };
+        family
+            .compute_row_primary_gradient_hessian(row, &states, &primary, &ctx)
+            .expect("row gradient and Hessian")
+            .2
+    };
+    let gram: Vec<f64> = (0..r * r).map(|index| (1.0 + 0.7 * index as f64).sin()).collect();
+    let trace_call = || {
+        let trace = family
+            .row_third_trace_gradient(row, &states, &cache, &gram)
+            .expect("third trace");
+        Array2::from_shape_fn((1, r), |(_, c)| trace[c])
+    };
     // After those warm calls, the median of `repetitions` calls per route.
     let median = |call: &dyn Fn() -> Array2<f64>| -> std::time::Duration {
         let mut times: Vec<std::time::Duration> = (0..repetitions)
@@ -276,6 +295,7 @@ fn row_contractions(link_internal_knots: usize, repetitions: usize) -> RowContra
         third: [third, dense_third],
         fourth: [fourth, dense_fourth],
         elapsed,
+        order_two_and_trace: [median(&order_two_call), median(&trace_call)],
     }
 }
 
@@ -381,11 +401,12 @@ fn empirical_fourth_trace_matches_the_dense_row_program_3290() {
 /// #3011 fit's per-evaluation wall on its own hardware.
 #[test]
 fn zz_measure_3290_cell_and_dense_contraction_cost() {
-    for link_internal_knots in [2usize, 4, 8, 16] {
-        let result = row_contractions(link_internal_knots, 9);
+    for link_internal_knots in [0usize, 2, 4, 8, 16] {
+        let result = row_contractions(link_internal_knots, 201);
+        let [order_two, trace] = result.order_two_and_trace;
         let [[third, dense_third], [fourth, dense_fourth]] = result.elapsed;
         eprintln!(
-            "gam#3290 cost r={} link width={}: third cells {third:?} dense {dense_third:?}; \
+            "gam#3290 cost r={} link width={}: order two {order_two:?} trace {trace:?}; third cells {third:?} dense {dense_third:?}; \
              fourth cells {fourth:?} dense {dense_fourth:?}",
             result.r, result.link_width
         );

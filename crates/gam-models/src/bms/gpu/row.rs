@@ -1066,18 +1066,9 @@ pub(crate) fn launch_linux(
 // region of the global partial buffer. The reduce kernel then sums those
 // partials in fixed chunk-major order. No atomics.
 
-/// Joint-β block layout shared with the host (mirrors `BlockSlices` in
-/// `bernoulli_marginal_slope.rs`).
-///
-/// Gating: Linux-only. The lone production constructor lives in
-/// `bernoulli_marginal_slope.rs:9189` behind `#[cfg(target_os = "linux")]`
-/// — the device-resident row-Hessian path is the only producer (see
-/// `launch_bms_flex_row_kernel_device_resident`), and the joint-β
-/// consumers `launch_bms_flex_row_hvp` / `_diagonal` / `_dense_block`
-/// are also Linux-only. Any non-Linux test referencing this type must
-/// guard itself with `#[cfg(target_os = "linux")]` too — the build.rs
-/// ban scanner explicitly rejects `#[cfg(any(..., test))]` on items as
-/// a dead-code escape hatch.
+/// Joint-β block layout shared with the host (`BlockSlices`). Only the
+/// device-resident row Hessian builds one, so it is Linux-only like its
+/// consumers.
 #[cfg(target_os = "linux")]
 #[derive(Clone, Debug)]
 pub(crate) struct BmsFlexBlockLayout {

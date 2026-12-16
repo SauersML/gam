@@ -3146,8 +3146,7 @@ fn fit_bernoulli_marginal_slope_terms_under(
     let absorber_rho0 = influence_columns
         .as_ref()
         // A seed for the outer REML search, which the engine bounds on its
-        // own domain; the `±12` clamp that used to sit here bound only past
-        // ~1.6e5 rows, where it silently capped `ln n` (#2469).
+        // own domain (#2469).
         .map(|_| influence_absorber_log_lambda(spec.z.len()));
     let marginal_penalty_count = marginal_design.penalties.len() + absorber_slots;
     let rho_seed = joint_rho_seed(
@@ -4052,24 +4051,10 @@ fn fit_bernoulli_marginal_slope_terms_under(
     // the same span-local cubic row calculus that produced their score and
     // Hessian, including every score_warp/link_dev coefficient. No active block
     // may be padded with zero sensitivity or skipped.
-    // gam#2718. This pair — a fired conditional location-scale calibration and a
-    // non-StandardNormal second-stage measure — is a legitimate POINT-ESTIMATION
-    // state, and the site that mints it (`build_latent_measure_decision`)
-    // says so in as many words. It used to be minted there and destroyed HERE by
-    // a `return Err` that took the point estimates down with the covariance.
     //
-    // gam#2484 kept the refusal at this site because the producing site "cannot
-    // know whether inference was requested". Measured at gam#2718: both
-    // production marginal-slope entry points set `compute_covariance = true`
-    // unconditionally, so no caller could decline inference and the state being
-    // protected was unreachable in practice — minted at measure selection and
-    // destroyed here, on every fit.
-    //
-    // gam#2484 CLOSES that gap rather than declaring it. On the one reachable
-    // non-StandardNormal pair — a fired conditional calibration whose residual
-    // sent the second-stage measure to `GlobalEmpirical` — the correction is now
-    // computed, because the thing that made it "not local in the row" is a
-    // cross-row channel with a closed form rather than an absent one. The
+    // A fired conditional location-scale calibration whose residual sent the
+    // second-stage measure to `GlobalEmpirical` (gam#2718, gam#2484) has a
+    // cross-row channel in closed form. The
     // measure is a deterministic function of ζ (equal-mass bins cut by
     // cumulative WEIGHT, so the allocation is exactly constant in ζ), and
     // Murphy–Topel conditions on the data, so under the same conditioning the
@@ -4082,9 +4067,8 @@ fn fit_bernoulli_marginal_slope_terms_under(
     // build record; everything downstream (`G = S_effᵀ·J`, `Vb·G`, the `V₁`
     // congruence) is untouched and stays PSD.
     //
-    // Withholding survives for the shapes that genuinely have no channel, and
-    // says which one it was rather than restating the measure's name. Publishing
-    // the UNCORRECTED covariance is still inadmissible there — it omits the
+    // The covariance is withheld for the shapes that have no channel, with the
+    // reason. Publishing the UNCORRECTED one is inadmissible there — it omits the
     // first-stage uncertainty the correction exists to add, so the intervals come
     // out too narrow and are indistinguishable on the wire from corrected ones —
     // but a typed absence is not that, and every consumer already destructures an
@@ -4095,9 +4079,7 @@ fn fit_bernoulli_marginal_slope_terms_under(
         latent_measure_build.as_ref(),
         flex_active,
     );
-    // The guard mirrors the refusal it replaces EXACTLY -- including
-    // `covariance_conditional.is_some()`. Without that clause a caller who
-    // declined inference (so there is no covariance to begin with) would be told
+    // Without `covariance_conditional.is_some()` a caller who declined inference (so there is no covariance to begin with) would be told
     // one was *withheld*, which is a different claim and a false one: `Some` on
     // this field must always mean "a covariance existed and was taken away".
     // gam#2943: the decision is logged from the classification itself, so the
