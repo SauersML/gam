@@ -196,9 +196,8 @@ fn factor_by_level_gate_of(term: &SmoothTermSpec) -> Option<(usize, u64)> {
 /// level gate #1276). The sz block is self-identified by its own sum-to-zero
 /// contrast + penalty, so it needs no owner block.
 ///
-/// This is specific to the `Sz` flavour: `Fs`/`Re` random-effect factor smooths
-/// carry a non-zero group mean that genuinely overlaps a shared `s(x)`, so their
-/// deliberate `s(x) + fs` residualization (#978) is preserved.
+/// The curves of `Fs` and `Re` do overlap a shared `s(x)`. They keep their average because
+/// they are random ([`SmoothBasisSpec::is_random_curve`]).
 fn factor_sum_to_zero_group_col(term: &SmoothTermSpec) -> Option<usize> {
     match &term.basis {
         SmoothBasisSpec::FactorSumToZero { by_col, .. } => Some(*by_col),
@@ -212,6 +211,9 @@ fn factor_sum_to_zero_group_col(term: &SmoothTermSpec) -> Option<usize> {
 }
 
 fn smooth_is_owned_by_prior_term(owner: &SmoothTermSpec, target: &SmoothTermSpec) -> bool {
+    if target.basis.is_random_curve() {
+        return false;
+    }
     // The level-slope block is the span `{x·1_g}` the factor-by level smooths
     // handed off (`factor_by_level_slope_axes`), measured from the linear `x`
     // its own `[1 | x]` block already removes. Every prior owner over `(x, g)`

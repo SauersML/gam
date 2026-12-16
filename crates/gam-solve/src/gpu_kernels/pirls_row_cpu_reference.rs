@@ -1,8 +1,7 @@
 //! Reference CPU evaluator (parity gate against the GPU kernel).
 //!
 //! These functions reproduce, byte-for-byte in f64, the formulas in
-//! `src/solver/pirls.rs`'s `update_glmvectors` / `write_poisson_log_working_state`
-//! / `write_gamma_log_working_state` / `write_identityworking_state`. Stage 1
+//! `pirls::WorkingRowRule`. Stage 1
 //! parity tests compare the GPU buffers to these on the V100, and the host
 //! replays them to type a device refusal. Both consumers exist only where the
 //! CUDA launcher does. `pirls_row.rs` declares this file as
@@ -467,7 +466,7 @@ fn row_bernoulli_logit(
         // Saturated row (`|eta|` past ~745.13, where `mu'` rounds to zero): a
         // consistent row's residual rounds to zero with it and its geometry is
         // the analytic zero-weight limit; an inconsistent one has no representable
-        // weight for its unit-order score. Twin of `bernoulli_logit_geometry_from_jet`.
+        // weight for its unit-order score. Twin of `bernoulli_logit_row`.
         if residual != 0.0 {
             return Err(EstimationError::pirls_row_geometry_unrepresentable(
                 row,

@@ -74,6 +74,7 @@ PLANS: dict[str, Plan] = {
             ),
             cells=(
                 Cell("gaussian", 200, "smooth"),
+                Cell("gaussian", 200, "concurvity"),
                 Cell("poisson", 200, "smooth"),
                 Cell("gaussian", 200, "linear"),
             ),
