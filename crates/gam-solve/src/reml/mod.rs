@@ -325,7 +325,7 @@ mod tests {
     ) -> f64 {
         let mode = super::reml_outer_engine::EvalMode::ValueOnly;
         let mut assembly = state
-            .build_auto_assembly(rho, bundle, mode, true, false)
+            .build_auto_assembly(rho, bundle, mode, false)
             .expect("uncorrected synthetic-psi assembly");
         assert!(
             matches!(
@@ -377,7 +377,7 @@ mod tests {
         let capped = bundle_with_inner_kkt_residual(&base, residual);
 
         let corrected = state
-            .evaluate_unified_value_only_with_synthetic_ext_count(&rho, &capped, 1, false)
+            .evaluate_unified_value_only_with_synthetic_ext_count(&rho, &capped, 1)
             .expect("psi value with inner-KKT correction");
         let exact_kkt_assumption =
             evaluate_synthetic_psi_value_without_inner_kkt(&state, &rho, &capped);
@@ -420,7 +420,7 @@ mod tests {
         let stationary = bundle_with_inner_kkt_residual(&base, Array1::zeros(x.ncols()));
 
         let corrected = state
-            .evaluate_unified_value_only_with_synthetic_ext_count(&rho, &stationary, 1, false)
+            .evaluate_unified_value_only_with_synthetic_ext_count(&rho, &stationary, 1)
             .expect("stationary psi value with correction enabled");
         let exact_kkt_assumption =
             evaluate_synthetic_psi_value_without_inner_kkt(&state, &rho, &stationary);
@@ -1595,39 +1595,6 @@ mod tests {
                 .transpose_mul_original(&v)
                 .expect("embedded transpose")
         );
-
-        let qs = array![
-            [1.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-            [0.0, 0.5, 0.5],
-            [0.0, 0.0, 1.0],
-            [0.0, 0.0, 0.0],
-        ];
-        assert_eq!(
-            implicit
-                .transformed(&qs, None)
-                .expect("implicit transformed"),
-            embedded
-                .transformed(&qs, None)
-                .expect("embedded transformed")
-        );
-        let u_transformed = array![1.0, -0.5, 2.0];
-        assert_eq!(
-            implicit
-                .transformed_forward_mul(&qs, None, &u_transformed)
-                .expect("implicit transformed forward"),
-            embedded
-                .transformed_forward_mul(&qs, None, &u_transformed)
-                .expect("embedded transformed forward")
-        );
-        assert_eq!(
-            implicit
-                .transformed_transpose_mul(&qs, None, &v)
-                .expect("implicit transformed transpose"),
-            embedded
-                .transformed_transpose_mul(&qs, None, &v)
-                .expect("embedded transformed transpose")
-        );
     }
 
     #[test]
@@ -2451,6 +2418,211 @@ mod tests {
         );
     }
 
+    /// Logit rows whose design moves along two axes,
+    /// `X(ψ) = X₀ + ψ₁X₁ + ψ₂X₂ + ψ₁ψ₂X₁₂`, under one fixed penalty.
+    struct MovingDesign {
+        y: Array1<f64>,
+        w: Array1<f64>,
+        base: Array2<f64>,
+        axes: [Array2<f64>; 2],
+        cross: Array2<f64>,
+        penalty: Array2<f64>,
+        cfg: RemlConfig,
+        constraints: Option<crate::pirls::LinearInequalityConstraints>,
+    }
+
+    impl MovingDesign {
+        fn new(
+            firth: bool,
+            constraints: Option<crate::pirls::LinearInequalityConstraints>,
+        ) -> Self {
+            let n = 12;
+            let row = |i: usize| i as f64 / (n - 1) as f64 * 2.0 - 1.0;
+            let columns = |f: &dyn Fn(f64) -> [f64; 3]| {
+                Array2::from_shape_fn((n, 3), |(i, j)| f(row(i))[j])
+            };
+            Self {
+                y: Array1::from_shape_fn(n, |i| f64::from(u8::from([2, 4, 5, 7, 9, 10, 11].contains(&i)))),
+                w: Array1::ones(n),
+                base: columns(&|t| [1.0, t, (3.0 * t).sin()]),
+                axes: [
+                    columns(&|t| [0.0, 0.3 * t * t, 0.4 * t * (3.0 * t).cos()]),
+                    columns(&|t| [0.0, 0.2 * (2.0 * t).cos(), -0.3 * t]),
+                ],
+                cross: columns(&|t| [0.0, 0.25 * t, 0.35 * (t - 0.2)]),
+                penalty: array![[0.0, 0.0, 0.0], [0.0, 1.1, 0.2], [0.0, 0.2, 0.8]],
+                cfg: RemlConfig::external(binomial_logit_glm_spec(), 1e-12, firth)
+                    .with_max_iterations(500),
+                constraints,
+            }
+        }
+
+        /// Cost, gradient and Hessian of the Laplace criterion in `(ρ, ψ₁, ψ₂)`,
+        /// before the Tierney-Kadane refinement is added.
+        fn laplace(
+            &self,
+            theta: [f64; 3],
+            mode: super::reml_outer_engine::EvalMode,
+        ) -> (f64, Array1<f64>, Option<Array2<f64>>) {
+            let [rho, psi_1, psi_2] = theta;
+            let x = &self.base
+                + &(&self.axes[0] * psi_1)
+                + &(&self.axes[1] * psi_2)
+                + &(&self.cross * (psi_1 * psi_2));
+            let direction = |axis: usize, other: f64| {
+                let mut second = vec![None, None];
+                second[1 - axis] = Some(self.cross.clone());
+                DirectionalHyperParam::single_penalty(
+                    0,
+                    &self.axes[axis] + &(&self.cross * other),
+                    Array2::zeros((3, 3)),
+                    Some(second),
+                    None,
+                )
+                .expect("moving-design direction")
+            };
+            let hyper_dirs = [direction(0, psi_2), direction(1, psi_1)];
+            let (canonical, _) = gam_terms::construction::canonicalize_penalty_specs(
+                &[crate::estimate::PenaltySpec::Dense(self.penalty.clone())],
+                &[1],
+                3,
+                "moving design",
+            )
+            .expect("canonical penalty");
+            let offset = Array1::zeros(self.y.len());
+            let state = RemlState::newwith_offset(
+                self.y.view(),
+                x,
+                self.w.view(),
+                offset.view(),
+                canonical,
+                3,
+                &self.cfg,
+                Some(vec![1]),
+                None,
+                self.constraints.clone(),
+            )
+            .expect("moving-design state");
+            let rho = array![rho];
+            let bundle = state.obtain_eval_bundle(&rho).expect("inner mode");
+            let second_order = mode == super::reml_outer_engine::EvalMode::ValueGradientHessian;
+            let tau = state
+                .build_tau_objects(&rho, &bundle, &hyper_dirs, second_order)
+                .expect("ψ objects");
+            let mut assembly = state
+                .build_auto_assembly(&rho, &bundle, mode, true)
+                .expect("assembly");
+            assembly.ext_coords = tau.coords;
+            if let Some(second) = tau.second_order {
+                assembly.ext_coord_pair_fn = Some(second.ext_pair);
+                assembly.rho_ext_pair_fn = Some(second.rho_ext_pair);
+                assembly.fixed_drift_deriv = second.fixed_drift;
+            }
+            let solution = assembly.build().expect("inner solution");
+            let result = super::assembly::evaluate_solution(
+                &solution,
+                rho.as_slice().expect("contiguous ρ"),
+                mode,
+                state.build_prior(&rho, mode),
+            )
+            .expect("criterion");
+            let hessian = result.hessian.materialize_dense().expect("dense Hessian");
+            (
+                result.cost,
+                result.gradient.expect("gradient"),
+                hessian,
+            )
+        }
+
+        fn assert_derivatives_match_central_differences(&self, theta: [f64; 3], label: &str) {
+            use super::reml_outer_engine::EvalMode;
+            let h = 1e-4;
+            let (_, gradient, hessian) = self.laplace(theta, EvalMode::ValueGradientHessian);
+            let hessian = hessian.expect("a fixed-dispersion criterion has an outer Hessian");
+            for j in 0..3 {
+                let shifted = |step: f64| {
+                    let mut at = theta;
+                    at[j] += step;
+                    self.laplace(at, EvalMode::ValueAndGradient)
+                };
+                let (cost_plus, gradient_plus, _) = shifted(h);
+                let (cost_minus, gradient_minus, _) = shifted(-h);
+                let slope = (cost_plus - cost_minus) / (2.0 * h);
+                assert!(
+                    (gradient[j] - slope).abs() <= 1e-6 * (1.0 + slope.abs()),
+                    "{label}: gradient[{j}] = {:.10e}, central difference {slope:.10e}",
+                    gradient[j]
+                );
+                for i in 0..3 {
+                    let curvature = (gradient_plus[i] - gradient_minus[i]) / (2.0 * h);
+                    assert!(
+                        (hessian[[i, j]] - curvature).abs() <= 1e-5 * (1.0 + curvature.abs()),
+                        "{label}: hessian[{i},{j}] = {:.10e}, central difference {curvature:.10e}",
+                        hessian[[i, j]]
+                    );
+                }
+            }
+        }
+    }
+
+    /// The Jeffreys term enters `F` as `−Φ`, so its second ψ-partials enter the
+    /// pair objects with a minus sign.
+    #[test]
+    fn firth_moving_design_curvature_matches_central_differences() {
+        MovingDesign::new(true, None)
+            .assert_derivatives_match_central_differences([0.4, 0.3, -0.2], "Firth logit");
+    }
+
+    /// A declared constraint, slack or active, keeps the mode, Hessian,
+    /// constraint rows and ψ coordinates in one coefficient basis.
+    #[test]
+    fn constrained_moving_design_derivatives_match_central_differences() {
+        for (bound, label) in [(-40.0, "slack bound"), (2.5, "active bound")] {
+            MovingDesign::new(
+                false,
+                Some(crate::pirls::LinearInequalityConstraints {
+                    a: array![[0.0, 1.0, 0.0]],
+                    b: array![bound],
+                }),
+            )
+            .assert_derivatives_match_central_differences([0.4, 0.3, -0.2], label);
+        }
+    }
+
+    /// gam#2457: a value-only probe and a derivative-bearing evaluation at one ρ
+    /// price one criterion, however strong the penalty.
+    #[test]
+    fn every_evaluation_order_prices_one_criterion_2457() {
+        use super::reml_outer_engine::EvalMode;
+        let design = MovingDesign::new(false, None);
+        let state = build_logit_state(
+            &design.y,
+            &design.w,
+            &design.base,
+            &design.penalty,
+            &design.cfg,
+        );
+        for rho in [-8.0, 0.0, 14.0, 26.0] {
+            let rho = array![rho];
+            let bundle = state.obtain_eval_bundle(&rho).expect("inner mode");
+            let cost = |mode| {
+                state
+                    .evaluate_unified(&rho, &bundle, mode)
+                    .expect("criterion")
+                    .cost
+            };
+            let value = cost(EvalMode::ValueOnly);
+            for mode in [EvalMode::ValueAndGradient, EvalMode::ValueGradientHessian] {
+                let other = cost(mode);
+                assert!(
+                    (value - other).abs()
+                        <= crate::rho_optimizer::outer_value_agreement_bound(value, other),
+                    "rho={rho}: value-only {value:.16e}, {mode:?} {other:.16e}"
+                );
+            }
+        }
+    }
+
     #[test]
     pub(crate) fn joint_tau_tau_linear_dirs_matchfd_reference_away_fromzero_psi() {
         let y = array![0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0];
@@ -2538,9 +2710,8 @@ mod tests {
     pub(crate) fn joint_hypervalidation_rejects_out_of_boundssecond_order_penalty_index() {
         // The hyper direction declares a second-order penalty derivative
         // against base penalty index 1, but the configured ρ vector has
-        // dimension 1 (so only index 0 is valid).  The pair-callback
-        // builder in `build_tau_penalty_derivative_data` is responsible for
-        // validating both first- and second-order penalty indices against
+        // dimension 1 (so only index 0 is valid).  `build_tau_objects`
+        // validates both first- and second-order penalty indices against
         // `rho.len()`; this test pins that contract.
         //
         // We deliberately keep `firth_bias_reduction = true` here so the
@@ -3512,49 +3683,12 @@ trait DerivativeStorageBackend {
     fn uses_implicit_storage(&self) -> bool;
     fn any_nonzero(&self) -> bool;
     fn materialize(&self) -> Array2<f64>;
-    fn implicit_first_axis_info(
-        &self,
-    ) -> Option<(
-        std::sync::Arc<gam_terms::basis::ImplicitDesignPsiDerivative>,
-        usize,
-    )>;
     fn implicit_axis_count_hint(&self) -> Option<usize>;
     fn design_forward_mul_original(&self, u: &Array1<f64>) -> Result<Array1<f64>, EstimationError>;
     fn design_transpose_mul_original(
         &self,
         v: &Array1<f64>,
     ) -> Result<Array1<f64>, EstimationError>;
-    fn design_transformed(
-        &self,
-        qs: &Array2<f64>,
-        free_basis_opt: Option<&Array2<f64>>,
-    ) -> Result<Array2<f64>, EstimationError>;
-    /// Default materialises through `design_transformed` then `.dot(u)`;
-    /// implicit/latent-coordinate backends override with a direct-operator
-    /// path that skips the dense materialisation.
-    fn design_transformed_forward_mul(
-        &self,
-        qs: &Array2<f64>,
-        free_basis_opt: Option<&Array2<f64>>,
-        u: &Array1<f64>,
-    ) -> Result<Array1<f64>, EstimationError> {
-        Ok(self.design_transformed(qs, free_basis_opt)?.dot(u))
-    }
-    /// Default materialises through `design_transformed` then `.t().dot(v)`;
-    /// implicit/latent-coordinate backends override with a direct path.
-    fn design_transformed_transpose_mul(
-        &self,
-        qs: &Array2<f64>,
-        free_basis_opt: Option<&Array2<f64>>,
-        v: &Array1<f64>,
-    ) -> Result<Array1<f64>, EstimationError> {
-        Ok(self.design_transformed(qs, free_basis_opt)?.t().dot(v))
-    }
-    fn penalty_transformed(
-        &self,
-        qs: &Array2<f64>,
-        free_basis_opt: Option<&Array2<f64>>,
-    ) -> Result<Array2<f64>, EstimationError>;
     fn penalty_scaled_add_to(
         &self,
         target: &mut Array2<f64>,
@@ -3792,14 +3926,6 @@ impl DerivativeStorageBackend for Array2<f64> {
     fn materialize(&self) -> Array2<f64> {
         self.clone()
     }
-    fn implicit_first_axis_info(
-        &self,
-    ) -> Option<(
-        std::sync::Arc<gam_terms::basis::ImplicitDesignPsiDerivative>,
-        usize,
-    )> {
-        None
-    }
     fn implicit_axis_count_hint(&self) -> Option<usize> {
         None
     }
@@ -3829,29 +3955,6 @@ impl DerivativeStorageBackend for Array2<f64> {
             );
         }
         Ok(self.t().dot(v))
-    }
-
-    fn design_transformed(
-        &self,
-        qs: &Array2<f64>,
-        free_basis_opt: Option<&Array2<f64>>,
-    ) -> Result<Array2<f64>, EstimationError> {
-        Ok(gam_linalg::matrix::DenseRightProductView::new(self)
-            .with_factor(qs)
-            .with_optional_factor(free_basis_opt)
-            .materialize())
-    }
-
-    fn penalty_transformed(
-        &self,
-        qs: &Array2<f64>,
-        free_basis_opt: Option<&Array2<f64>>,
-    ) -> Result<Array2<f64>, EstimationError> {
-        let mut transformed = qs.t().dot(self).dot(qs);
-        if let Some(z) = free_basis_opt {
-            transformed = z.t().dot(&transformed).dot(z);
-        }
-        Ok(transformed)
     }
 
     fn penalty_scaled_add_to(
@@ -3895,14 +3998,6 @@ impl DerivativeStorageBackend for ZeroDerivativeMatrix {
     fn materialize(&self) -> Array2<f64> {
         Array2::<f64>::zeros((self.rows, self.cols))
     }
-    fn implicit_first_axis_info(
-        &self,
-    ) -> Option<(
-        std::sync::Arc<gam_terms::basis::ImplicitDesignPsiDerivative>,
-        usize,
-    )> {
-        None
-    }
     fn implicit_axis_count_hint(&self) -> Option<usize> {
         None
     }
@@ -3932,86 +4027,6 @@ impl DerivativeStorageBackend for ZeroDerivativeMatrix {
             );
         }
         Ok(Array1::<f64>::zeros(self.cols))
-    }
-
-    fn design_transformed(
-        &self,
-        qs: &Array2<f64>,
-        free_basis_opt: Option<&Array2<f64>>,
-    ) -> Result<Array2<f64>, EstimationError> {
-        if self.cols != qs.nrows() {
-            crate::bail_invalid_estim!(
-                "zero design derivative width mismatch: total_cols={}, qs rows={}",
-                self.cols,
-                qs.nrows()
-            );
-        }
-        let cols = free_basis_opt.map_or(qs.ncols(), |z| z.ncols());
-        Ok(Array2::<f64>::zeros((self.rows, cols)))
-    }
-
-    fn design_transformed_forward_mul(
-        &self,
-        qs: &Array2<f64>,
-        free_basis_opt: Option<&Array2<f64>>,
-        u: &Array1<f64>,
-    ) -> Result<Array1<f64>, EstimationError> {
-        if self.cols != qs.nrows() {
-            crate::bail_invalid_estim!(
-                "zero design derivative width mismatch: total_cols={}, qs rows={}",
-                self.cols,
-                qs.nrows()
-            );
-        }
-        let cols = free_basis_opt.map_or(qs.ncols(), |z| z.ncols());
-        if u.len() != cols {
-            crate::bail_invalid_estim!(
-                "zero design derivative transformed forward width mismatch: expected {}, vector={}",
-                cols,
-                u.len()
-            );
-        }
-        Ok(Array1::<f64>::zeros(self.rows))
-    }
-
-    fn design_transformed_transpose_mul(
-        &self,
-        qs: &Array2<f64>,
-        free_basis_opt: Option<&Array2<f64>>,
-        v: &Array1<f64>,
-    ) -> Result<Array1<f64>, EstimationError> {
-        if self.rows != v.len() {
-            crate::bail_invalid_estim!(
-                "zero design derivative transpose height mismatch: matrix rows={}, vector={}",
-                self.rows,
-                v.len()
-            );
-        }
-        if self.cols != qs.nrows() {
-            crate::bail_invalid_estim!(
-                "zero design derivative width mismatch: total_cols={}, qs rows={}",
-                self.cols,
-                qs.nrows()
-            );
-        }
-        let cols = free_basis_opt.map_or(qs.ncols(), |z| z.ncols());
-        Ok(Array1::<f64>::zeros(cols))
-    }
-
-    fn penalty_transformed(
-        &self,
-        qs: &Array2<f64>,
-        free_basis_opt: Option<&Array2<f64>>,
-    ) -> Result<Array2<f64>, EstimationError> {
-        if self.cols != qs.nrows() {
-            crate::bail_invalid_estim!(
-                "zero penalty derivative width mismatch: total_dim={}, qs rows={}",
-                self.cols,
-                qs.nrows()
-            );
-        }
-        let cols = free_basis_opt.map_or(qs.ncols(), |z| z.ncols());
-        Ok(Array2::<f64>::zeros((cols, cols)))
     }
 
     fn penalty_scaled_add_to(
@@ -4066,14 +4081,6 @@ impl DerivativeStorageBackend for EmbeddedDerivativeMatrix {
             .assign(&self.local);
         dense
     }
-    fn implicit_first_axis_info(
-        &self,
-    ) -> Option<(
-        std::sync::Arc<gam_terms::basis::ImplicitDesignPsiDerivative>,
-        usize,
-    )> {
-        None
-    }
     fn implicit_axis_count_hint(&self) -> Option<usize> {
         None
     }
@@ -4105,46 +4112,6 @@ impl DerivativeStorageBackend for EmbeddedDerivativeMatrix {
         let pulled = self.local.t().dot(v);
         out.slice_mut(s![self.global_range.clone()]).assign(&pulled);
         Ok(out)
-    }
-
-    fn design_transformed(
-        &self,
-        qs: &Array2<f64>,
-        free_basis_opt: Option<&Array2<f64>>,
-    ) -> Result<Array2<f64>, EstimationError> {
-        if self.total_dim != qs.nrows() {
-            crate::bail_invalid_estim!(
-                "embedded design derivative width mismatch: total_cols={}, qs rows={}",
-                self.total_dim,
-                qs.nrows()
-            );
-        }
-        let qs_local = qs.slice(s![self.global_range.clone(), ..]);
-        let mut transformed = self.local.dot(&qs_local);
-        if let Some(z) = free_basis_opt {
-            transformed = transformed.dot(z);
-        }
-        Ok(transformed)
-    }
-
-    fn penalty_transformed(
-        &self,
-        qs: &Array2<f64>,
-        free_basis_opt: Option<&Array2<f64>>,
-    ) -> Result<Array2<f64>, EstimationError> {
-        if self.total_dim != qs.nrows() {
-            crate::bail_invalid_estim!(
-                "embedded penalty derivative width mismatch: total_dim={}, qs rows={}",
-                self.total_dim,
-                qs.nrows()
-            );
-        }
-        let qs_local = qs.slice(s![self.global_range.clone(), ..]);
-        let mut transformed = qs_local.t().dot(&self.local).dot(&qs_local);
-        if let Some(z) = free_basis_opt {
-            transformed = z.t().dot(&transformed).dot(z);
-        }
-        Ok(transformed)
     }
 
     fn penalty_scaled_add_to(
@@ -4190,17 +4157,6 @@ impl DerivativeStorageBackend for ImplicitDerivativeOp {
     fn materialize(&self) -> Array2<f64> {
         self.materialize_dense().clone()
     }
-    fn implicit_first_axis_info(
-        &self,
-    ) -> Option<(
-        std::sync::Arc<gam_terms::basis::ImplicitDesignPsiDerivative>,
-        usize,
-    )> {
-        match self.level {
-            ImplicitDerivLevel::First(axis) => Some((self.operator.clone(), axis)),
-            _ => None,
-        }
-    }
     fn implicit_axis_count_hint(&self) -> Option<usize> {
         Some(self.operator.n_axes())
     }
@@ -4228,59 +4184,6 @@ impl DerivativeStorageBackend for ImplicitDerivativeOp {
             );
         }
         Ok(self.transpose_mul(v))
-    }
-
-    fn design_transformed(
-        &self,
-        qs: &Array2<f64>,
-        free_basis_opt: Option<&Array2<f64>>,
-    ) -> Result<Array2<f64>, EstimationError> {
-        let dense = self.materialize_dense();
-        Ok(gam_linalg::matrix::DenseRightProductView::new(dense)
-            .with_factor(qs)
-            .with_optional_factor(free_basis_opt)
-            .materialize())
-    }
-
-    fn design_transformed_forward_mul(
-        &self,
-        qs: &Array2<f64>,
-        free_basis_opt: Option<&Array2<f64>>,
-        u: &Array1<f64>,
-    ) -> Result<Array1<f64>, EstimationError> {
-        let mut right = if let Some(z) = free_basis_opt {
-            z.dot(u)
-        } else {
-            u.clone()
-        };
-        right = qs.dot(&right);
-        Ok(self.forward_mul(&right))
-    }
-
-    fn design_transformed_transpose_mul(
-        &self,
-        qs: &Array2<f64>,
-        free_basis_opt: Option<&Array2<f64>>,
-        v: &Array1<f64>,
-    ) -> Result<Array1<f64>, EstimationError> {
-        let mut pulled = qs.t().dot(&self.transpose_mul(v));
-        if let Some(z) = free_basis_opt {
-            pulled = z.t().dot(&pulled);
-        }
-        Ok(pulled)
-    }
-
-    fn penalty_transformed(
-        &self,
-        qs: &Array2<f64>,
-        free_basis_opt: Option<&Array2<f64>>,
-    ) -> Result<Array2<f64>, EstimationError> {
-        let dense = self.materialize_dense();
-        let mut transformed = qs.t().dot(dense).dot(qs);
-        if let Some(z) = free_basis_opt {
-            transformed = z.t().dot(&transformed).dot(z);
-        }
-        Ok(transformed)
     }
 
     fn penalty_scaled_add_to(
@@ -4325,14 +4228,6 @@ impl DerivativeStorageBackend for LatentCoordDerivativeOp {
     fn materialize(&self) -> Array2<f64> {
         self.materialize_dense().clone()
     }
-    fn implicit_first_axis_info(
-        &self,
-    ) -> Option<(
-        std::sync::Arc<gam_terms::basis::ImplicitDesignPsiDerivative>,
-        usize,
-    )> {
-        None
-    }
     fn implicit_axis_count_hint(&self) -> Option<usize> {
         Some(self.operator.n_axes())
     }
@@ -4360,59 +4255,6 @@ impl DerivativeStorageBackend for LatentCoordDerivativeOp {
             );
         }
         Ok(self.transpose_mul(v))
-    }
-
-    fn design_transformed(
-        &self,
-        qs: &Array2<f64>,
-        free_basis_opt: Option<&Array2<f64>>,
-    ) -> Result<Array2<f64>, EstimationError> {
-        let dense = self.materialize_dense();
-        Ok(gam_linalg::matrix::DenseRightProductView::new(dense)
-            .with_factor(qs)
-            .with_optional_factor(free_basis_opt)
-            .materialize())
-    }
-
-    fn design_transformed_forward_mul(
-        &self,
-        qs: &Array2<f64>,
-        free_basis_opt: Option<&Array2<f64>>,
-        u: &Array1<f64>,
-    ) -> Result<Array1<f64>, EstimationError> {
-        let mut right = if let Some(z) = free_basis_opt {
-            z.dot(u)
-        } else {
-            u.clone()
-        };
-        right = qs.dot(&right);
-        Ok(self.forward_mul(&right))
-    }
-
-    fn design_transformed_transpose_mul(
-        &self,
-        qs: &Array2<f64>,
-        free_basis_opt: Option<&Array2<f64>>,
-        v: &Array1<f64>,
-    ) -> Result<Array1<f64>, EstimationError> {
-        let mut pulled = qs.t().dot(&self.transpose_mul(v));
-        if let Some(z) = free_basis_opt {
-            pulled = z.t().dot(&pulled);
-        }
-        Ok(pulled)
-    }
-
-    fn penalty_transformed(
-        &self,
-        qs: &Array2<f64>,
-        free_basis_opt: Option<&Array2<f64>>,
-    ) -> Result<Array2<f64>, EstimationError> {
-        let dense = self.materialize_dense();
-        let mut transformed = qs.t().dot(dense).dot(qs);
-        if let Some(z) = free_basis_opt {
-            transformed = z.t().dot(&transformed).dot(z);
-        }
-        Ok(transformed)
     }
 
     fn penalty_scaled_add_to(
@@ -4586,45 +4428,6 @@ impl HyperDesignDerivative {
         storage_dispatch!(&self.storage, b => b.design_transpose_mul_original(v))
     }
 
-    pub(crate) fn transformed(
-        &self,
-        qs: &Array2<f64>,
-        free_basis_opt: Option<&Array2<f64>>,
-    ) -> Result<Array2<f64>, EstimationError> {
-        storage_dispatch!(&self.storage, b => b.design_transformed(qs, free_basis_opt))
-    }
-
-    pub(crate) fn transformed_forward_mul(
-        &self,
-        qs: &Array2<f64>,
-        free_basis_opt: Option<&Array2<f64>>,
-        u: &Array1<f64>,
-    ) -> Result<Array1<f64>, EstimationError> {
-        storage_dispatch!(&self.storage, b => b.design_transformed_forward_mul(qs, free_basis_opt, u))
-    }
-
-    pub(crate) fn transformed_transpose_mul(
-        &self,
-        qs: &Array2<f64>,
-        free_basis_opt: Option<&Array2<f64>>,
-        v: &Array1<f64>,
-    ) -> Result<Array1<f64>, EstimationError> {
-        storage_dispatch!(&self.storage, b => b.design_transformed_transpose_mul(qs, free_basis_opt, v))
-    }
-
-    /// If this derivative uses implicit storage at the first-derivative level,
-    /// return the shared implicit operator and the axis index.
-    ///
-    /// Returns `None` for dense/embedded storage or for second-derivative levels.
-    pub(crate) fn implicit_first_axis_info(
-        &self,
-    ) -> Option<(
-        std::sync::Arc<gam_terms::basis::ImplicitDesignPsiDerivative>,
-        usize,
-    )> {
-        storage_dispatch!(&self.storage, b => b.implicit_first_axis_info())
-    }
-
     pub(crate) fn implicit_axis_count_hint(&self) -> Option<usize> {
         storage_dispatch!(&self.storage, b => b.implicit_axis_count_hint())
     }
@@ -4671,14 +4474,6 @@ impl HyperPenaltyDerivative {
         self.scaled_add_to(&mut out, amp)
             .expect("scaled materialize uses matching target shape");
         out
-    }
-
-    pub(crate) fn transformed(
-        &self,
-        qs: &Array2<f64>,
-        free_basis_opt: Option<&Array2<f64>>,
-    ) -> Result<Array2<f64>, EstimationError> {
-        storage_dispatch!(&self.storage, b => b.penalty_transformed(qs, free_basis_opt))
     }
 
     pub(crate) fn scaled_add_to(
@@ -4829,35 +4624,11 @@ impl DirectionalHyperParam {
         self.x_tau_original.materialize()
     }
 
-    pub(crate) fn transformed_x_tau(
-        &self,
-        qs: &Array2<f64>,
-        free_basis_opt: Option<&Array2<f64>>,
-    ) -> Result<Array2<f64>, EstimationError> {
-        self.x_tau_original.transformed(qs, free_basis_opt)
-    }
-
     pub(crate) fn x_tau_tau_entry_at(&self, j: usize) -> Option<HyperDesignDerivative> {
         self.x_tau_tau_original
             .as_ref()
             .and_then(|rows| rows.get(j))
             .and_then(|entry| entry.clone())
-    }
-
-    /// Whether this coordinate's design derivative uses implicit storage at the
-    /// first-derivative level.
-    pub(crate) fn has_implicit_operator(&self) -> bool {
-        self.x_tau_original.uses_implicit_storage()
-    }
-
-    /// Extract the implicit design derivative operator and axis, if available.
-    pub(crate) fn implicit_first_axis_info(
-        &self,
-    ) -> Option<(
-        std::sync::Arc<gam_terms::basis::ImplicitDesignPsiDerivative>,
-        usize,
-    )> {
-        self.x_tau_original.implicit_first_axis_info()
     }
 
     pub(crate) fn implicit_axis_count_hint(&self) -> Option<usize> {
@@ -5138,9 +4909,7 @@ pub(crate) struct FirthTauTauExactKernel {
 /// are filled in by 13b; kept with a neutral internal shape so downstream
 /// pair callbacks can hold the kernel across the pair dispatch.
 ///
-/// Wired into the pair-callback's `b_operator` via
-/// `FirthAugmentedPairHyperOperator`, and produced by both
-/// `hphi_tau_tau_partial_prepare_from_partials` and
+/// Produced by `hphi_tau_tau_partial_prepare_from_partials` and
 /// `exact_tau_tau_kernel` (the scalar/p-vector companion).
 #[derive(Clone, Default)]
 pub(crate) struct FirthTauTauPartialKernel {
@@ -5195,15 +4964,6 @@ pub(crate) enum CriterionRankPredicate {
     RootScale,
 }
 
-/// The coefficient frame a criterion rank decision was taken in (#2959 D1).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CriterionFrame {
-    /// PIRLS's transformed frame: the matrix is the bundle's `h_total`.
-    Transformed,
-    /// The original frame: the matrix is `Qs·h_total·Qsᵀ`.
-    Original,
-}
-
 /// The rank decision the dense criterion priced `½log|H|₊` with at one
 /// evaluation point, published by the builder that priced it (#2959 D1).
 ///
@@ -5214,10 +4974,9 @@ pub(crate) enum CriterionFrame {
 /// used.
 pub(crate) struct CriterionRankDecision {
     pub(crate) predicate: CriterionRankPredicate,
-    pub(crate) frame: CriterionFrame,
     /// `rank(S_λ)`, the floor the predicate was taken at.
     pub(crate) penalty_rank: usize,
-    /// The matrix the decision was taken on, in `frame`.
+    /// The matrix the decision was taken on, in the original basis.
     pub(crate) hessian: Arc<Array2<f64>>,
     /// The operator the criterion priced: its raw eigenpairs and active set.
     pub(crate) operator: Arc<reml_outer_engine::DenseSpectralOperator>,
@@ -5284,10 +5043,9 @@ pub(crate) struct EvalShared {
     /// For non-Firth: the effective Hessian itself.
     pub(crate) h_total: Arc<Array2<f64>>,
     pub(crate) sparse_exact: Option<Arc<SparseExactEvalData>>,
+    /// The Jeffreys operator on the original design, present exactly when the
+    /// criterion carries the Jeffreys term.
     pub(crate) firth_dense_operator: Option<Arc<FirthDenseOperator>>,
-    /// Cached FirthDenseOperator built from the original (non-reparameterized)
-    /// design matrix, for use by the sparse evaluation path.
-    pub(crate) firth_dense_operator_original: Option<Arc<FirthDenseOperator>>,
     /// The ONE original-frame penalty pseudo-logdet factorization for this
     /// evaluation point (#931 atom discipline). `log|Σ λ_k S_k|₊`'s VALUE,
     /// ρ-derivatives, τ/ψ components, and ρ×τ cross blocks are all

@@ -6654,7 +6654,7 @@ pub(crate) fn sparse_directional_trace_projected_factor_matches_column_matvecs()
     let hphi = Array2::from_shape_fn((p, p), |(i, j)| 0.01 * (i + j + 1) as f64);
     let factor = Array2::from_shape_fn((p, rank), |(i, k)| ((i * rank + k) as f64 * 0.29).sin());
     let op = SparseDirectionalHyperOperator {
-        x_tau: crate::estimate::reml::HyperDesignDerivative::from(x_tau_data),
+        x_tau: std::sync::Arc::new(crate::estimate::reml::HyperDesignDerivative::from(x_tau_data)),
         x_design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x_data)),
         w_diag: gam_linalg::matrix::SignedWeightsArc::from_array(weights),
         s_tau,
@@ -6709,12 +6709,12 @@ pub(crate) fn sparse_directional_trace_projected_factor_reads_implicit_rows_2735
         ((i * p + j) as f64 * 0.43).cos() + 0.05 * j as f64
     });
     let op = SparseDirectionalHyperOperator {
-        x_tau: crate::estimate::reml::HyperDesignDerivative::from_implicit(
+        x_tau: std::sync::Arc::new(crate::estimate::reml::HyperDesignDerivative::from_implicit(
             implicit,
             crate::estimate::reml::ImplicitDerivLevel::First(1),
             1..4,
             p,
-        ),
+        )),
         x_design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x_data)),
         w_diag: gam_linalg::matrix::SignedWeightsArc::from_array(Array1::from_shape_fn(n, |i| {
             0.8 + 0.05 * i as f64
@@ -8864,6 +8864,30 @@ pub(crate) fn a_face_mode_response_inverts_the_exact_tangent_curvature_2765() {
         assert_relative_eq!(solved[i], exact[i], max_relative = 1e-5);
         assert_relative_eq!(stacked[[i, 0]], solved[i], max_relative = 1e-12);
         assert_relative_eq!(through_span[i], solved[i], max_relative = 1e-12);
+    }
+}
+
+/// A stiff direction normal to the face rounds `ZᵀMZ` at its own scale. An exact
+/// zero on the face then comes back as noise of either sign, which is neither a
+/// saddle nor a curvature to divide by.
+#[test]
+fn stiffness_normal_to_the_face_leaves_a_tangent_zero_unresolved() {
+    let p = 6;
+    for seed in 1..40 {
+        let v = Array1::from_shape_fn(p, |i| ((seed * 7 + i * 3) as f64 * 0.61).sin() + 0.1);
+        let scale = 2.0 / v.dot(&v);
+        let rotation =
+            Array2::from_shape_fn((p, p), |(i, j)| f64::from(u8::from(i == j)) - scale * v[i] * v[j]);
+        let spectrum = array![1e8, 0.0, 0.2, 0.5, 0.8, 1.0];
+        let hessian = (&rotation * &spectrum).dot(&rotation.t());
+        let tangent = rotation.slice(ndarray::s![.., 1..]).to_owned();
+        let response = FaceModeResponse::on_tangent(&tangent, &hessian, 1.0)
+            .expect("a tangent zero is not a saddle");
+        let null_response = response.solve(&rotation.column(1).to_owned());
+        assert!(
+            null_response.iter().all(|value| value.abs() < 1e-5),
+            "seed {seed}: the unresolved direction answered with {null_response:?}"
+        );
     }
 }
 

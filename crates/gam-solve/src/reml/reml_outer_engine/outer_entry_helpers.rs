@@ -1517,7 +1517,7 @@ impl FaceModeResponse {
 
     /// The exact inverse of `m_true` on the tangent `z`.
     ///
-    /// A tangent eigenvalue inside the spectrum's rounding band is an exact zero and prices no
+    /// A tangent eigenvalue inside the rounding band of `ZᵀMZ` is not resolved and prices no
     /// response, as on the unconstrained route (#2901 V22). One resolved below zero says the mode
     /// is a saddle of the face, so the trial point is refused as a fold. Reading either through a
     /// smoothing floor `r_ε(σ) > 0` would report it as a resolved soft curvature instead.
@@ -1536,7 +1536,10 @@ impl FaceModeResponse {
                 "the constrained mode response has a non-finite tangent spectrum".to_string(),
             ));
         }
-        let band = gam_linalg::roundoff::symmetric_spectrum_rounding_band(&eigenvalues);
+        // The products that form `ZᵀMZ` round relative to `‖M‖`, which a stiff penalty normal to
+        // the face can hold far above anything left on the face.
+        let norm = m_true.iter().fold(0.0_f64, |norm, &entry| norm.hypot(entry));
+        let band = z.nrows() as f64 * f64::EPSILON * norm;
         let basis = z.dot(&vectors);
         if eigenvalues.iter().any(|&sigma| sigma < -band) {
             let span = InvertedSpan { basis, eigenvalues };

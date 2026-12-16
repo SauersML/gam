@@ -1081,9 +1081,12 @@ impl DenseCholeskyOperator {
         dense::trace_product(left, right)
     }
 
-    /// Factorize `h` via LLT and cache the exact positive-definite
-    /// log-determinant.
-    fn factorize_positive_definite(h: &Array2<f64>) -> Result<Self, String> {
+    /// Factorize `h` via LLT and cache the exact log-determinant, for
+    /// [`PseudoLogdetMode::PositiveDefinite`].
+    ///
+    /// Failure is the requested definiteness certificate: callers must refuse
+    /// the candidate rather than floor a saddle or singular mode.
+    pub(crate) fn from_positive_definite(h: &Array2<f64>) -> Result<Self, String> {
         use faer::Side;
         use gam_linalg::faer_ndarray::FaerCholesky;
 
@@ -1142,69 +1145,6 @@ impl DenseCholeskyOperator {
         })
     }
 
-    /// Exact factorization for [`PseudoLogdetMode::PositiveDefinite`].
-    ///
-    /// Failure is the requested definiteness certificate: callers must refuse
-    /// the candidate rather than floor a saddle or singular mode.
-    pub(crate) fn from_positive_definite(h: &Array2<f64>) -> Result<Self, String> {
-        Self::factorize_positive_definite(h)
-    }
-
-    /// Value-lane shortcut, admitted only when its exact log-determinant is
-    /// certified to agree with the `log|H|₊` every derivative lane prices on H's
-    /// identified subspace (gam#2457, #2901 V22).
-    ///
-    /// Returns `Err` if `h` is not SPD or if the certificate below cannot be
-    /// met. On refusal, the caller routes the evaluation to
-    /// [`DenseSpectralOperator::from_symmetric_on_identified_subspace`].
-    pub(crate) fn from_spd_with_logdet_agreement(h: &Array2<f64>) -> Result<Self, String> {
-        let operator = Self::factorize_positive_definite(h)?;
-        let n = operator.n_dim;
-        let cached_logdet = operator.cached_logdet;
-
-        // gam#2457 — THIS OPERATOR AND THE SPECTRAL ONE CAN PRICE DIFFERENT SCALARS.
-        //
-        // The LLT returns the exact `Σ ln σ_j` over every eigenvalue. Every
-        // derivative-bearing lane prices `log|H|₊` over H's identified subspace
-        // and drops the eigenvalues inside the rounding band `n·ε·‖H‖₂`. Where
-        // the two disagree, the outer objective returns one value to
-        // `OuterEvalOrder::Value` (line-search probes, the terminal value
-        // certificate) and another to `ValueAndGradient` (the trust-region
-        // model, the certificate's analytic sample) at the SAME ρ — measured at
-        // 663× the value-agreement envelope on
-        // `kappa_zero_fit_recovers_planted_flat_signal` while those lanes still
-        // priced a smooth spectral floor.
-        //
-        // #2834: LLT and eigh also perturb an assembled H differently. At a
-        // legitimate large smoothing penalty, that O(n·ε·‖H‖) perturbation
-        // changes log|H| by tr(H⁻¹ΔH), an O(ε·κ(H)) gap hundreds of times the
-        // audit. Budget both kernels' first-order error with the Frobenius
-        // duality bound `2γ_n‖H‖_F‖H⁻¹‖_F`, and admit the fast path only inside
-        // the same relative envelope the outer audit applies to the scalar this
-        // log-determinant feeds — ONE predicate, named once. That bound also
-        // holds `κ(H) ≤ κ_F(H) ≤ max(|log|H||, 1)/(2n√ε)`, far below `1/(nε)`,
-        // so every eigenvalue of an admitted H clears the rounding band and its
-        // identified subspace is all of it. The terminal audit still checks the
-        // actual agreement independently.
-        let h_inverse = operator.chol.solve_mat(&Array2::<f64>::eye(n));
-        let dimension_roundoff = n as f64 * f64::EPSILON;
-        let gamma_n = dimension_roundoff / (1.0 - dimension_roundoff);
-        let matrix_norm = operator.matrix.iter().fold(0.0_f64, |norm, &v| norm.hypot(v));
-        let inverse_norm = h_inverse.iter().fold(0.0_f64, |norm, &v| norm.hypot(v));
-        let factorization_gap_bound = 2.0 * gamma_n * matrix_norm * inverse_norm;
-        let agreement_envelope =
-            crate::rho_optimizer::outer_value_agreement_bound(cached_logdet, cached_logdet);
-        if !(factorization_gap_bound <= agreement_envelope) {
-            return Err(format!(
-                "DenseCholeskyOperator declines a {n}-dimensional Hessian: its exact \
-                 log-determinant can differ from the identified-subspace log|H| the derivative \
-                 lanes price by an estimated {factorization_gap_bound:.3e} of factorization \
-                 roundoff, above the {agreement_envelope:.3e} value-agreement envelope"
-            ));
-        }
-
-        Ok(operator)
-    }
 }
 
 impl HessianFactorization for DenseCholeskyOperator {

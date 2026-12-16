@@ -209,22 +209,12 @@ impl<'a> RemlState<'a> {
         }
         let polished_solution_beta = solution_beta - polish_step;
         let pirls_result = bundle.pirls_result.as_ref();
-        let beta_original = match pirls_result.coordinate_frame {
-            pirls::PirlsCoordinateFrame::OriginalSparseNative => {
-                if self.criterion_leaves_the_original_basis(pirls_result) {
-                    return;
-                }
-                polished_solution_beta
-            }
-            pirls::PirlsCoordinateFrame::TransformedQs => {
-                if self.criterion_leaves_the_original_basis(pirls_result)
-                    || polished_solution_beta.len() != self.p
-                {
-                    return;
-                }
-                polished_solution_beta
-            }
-        };
+        // A constrained mode is no free stationary point, so a full-space Newton
+        // step from it is not a better start.
+        if self.prices_constrained_laplace(pirls_result) {
+            return;
+        }
+        let beta_original = polished_solution_beta;
         if beta_original.len() != self.p || beta_original.iter().any(|v| !v.is_finite()) {
             return;
         }
@@ -283,14 +273,34 @@ impl<'a> RemlState<'a> {
     }
 
     pub(crate) fn sparse_exact_beta_original(&self, pirls_result: &PirlsResult) -> Array1<f64> {
+        Self::vector_in_original_basis(pirls_result, pirls_result.beta_transformed.as_ref())
+    }
+
+    /// A coefficient or score vector of the P-IRLS frame in the original basis.
+    /// `Qs` is orthogonal, so both rotate as `v ↦ Qs v`.
+    pub(crate) fn vector_in_original_basis(
+        pirls_result: &PirlsResult,
+        vector: &Array1<f64>,
+    ) -> Array1<f64> {
         match pirls_result.coordinate_frame {
-            pirls::PirlsCoordinateFrame::OriginalSparseNative => {
-                pirls_result.beta_transformed.as_ref().clone()
+            pirls::PirlsCoordinateFrame::OriginalSparseNative => vector.clone(),
+            pirls::PirlsCoordinateFrame::TransformedQs => {
+                pirls_result.reparam_result.qs.dot(vector)
             }
-            pirls::PirlsCoordinateFrame::TransformedQs => pirls_result
-                .reparam_result
-                .qs
-                .dot(pirls_result.beta_transformed.as_ref()),
+        }
+    }
+
+    /// Constraint rows of the P-IRLS frame as rows over the original
+    /// coefficients: `A ↦ A Qsᵀ`.
+    pub(crate) fn rows_in_original_basis(
+        pirls_result: &PirlsResult,
+        rows: &Array2<f64>,
+    ) -> Array2<f64> {
+        match pirls_result.coordinate_frame {
+            pirls::PirlsCoordinateFrame::OriginalSparseNative => rows.clone(),
+            pirls::PirlsCoordinateFrame::TransformedQs => {
+                gam_linalg::faer_ndarray::fast_abt(rows, &pirls_result.reparam_result.qs)
+            }
         }
     }
 
@@ -313,120 +323,13 @@ impl<'a> RemlState<'a> {
         &self,
         rho: &Array1<f64>,
         e_for_logdet: &Array2<f64>,
-        penalty_roots: &[Array2<f64>],
         bundle: &EvalShared,
         mode: super::reml_outer_engine::EvalMode,
-        free_basis: Option<&Array2<f64>>,
     ) -> Result<(usize, super::reml_outer_engine::PenaltyLogdetDerivs), EstimationError> {
         let logdet_s_start = std::time::Instant::now();
         let lambdas =
             Array1::from_vec(gam_problem::checked_exp_log_strengths(rho.iter().copied())?);
 
-        // Active-constraint projection consistency (#1380). When an active
-        // shape/box constraint reduces the smooth to a constraint-free subspace
-        // `Z` (columns = `null(A_active)`), the LAML cost's `½(log|H| − log|S|₊)`
-        // pair must be evaluated on ONE common subspace. The Hessian side is
-        // already projected (`h_for_operator = ZᵀHZ`, see `build_dense_assembly`),
-        // but the penalty side below is assembled from the FULL-width canonical
-        // penalties `Σ λ_k S_k` (rank/value/derivatives over the unprojected
-        // p-space). That mismatch makes `log|S|₊` grow like `(rank_full/2)·Σρ`
-        // while the projected `log|H|` grows only like `(dim(Z)/2)·Σρ`, so the
-        // pair `½(log|H| − log|S|₊) → −((rank_full − dim Z)/2)·Σρ` decreases
-        // without bound as λ → ∞ — the REML objective then rails λ to its
-        // ceiling and the convex/concave smooth collapses to the flat linear
-        // corner (EDF pinned, R² ≈ 0) even on a clean convex signal an
-        // unconstrained `s(x)` recovers at R² ≈ 0.99.
-        //
-        // Fix: when `Z` is active, project each per-component penalty root onto
-        // `Z` (`R_k ← R_k·Z`, so `S_k ↦ Zᵀ S_k Z`) and form the penalty logdet,
-        // rank, and exact ρ-derivatives from the SAME projected components. Both
-        // halves of the LAML pair then live in `range(Z)`; `log|S|₊` and
-        // `log|H|` grow at the matched rate and the objective regains the proper
-        // interior minimum in λ. The unconstrained / no-active-constraint path
-        // (`free_basis = None`) is byte-for-byte unchanged.
-        if let Some(z) = free_basis
-            && !self.canonical_penalties.is_empty()
-            && self.canonical_penalties.len() == rho.len()
-        {
-            // Frame consistency (#509 second face / completes #1380 & #1654).
-            // The active-constraint free basis `z` is built from
-            // `pr.linear_constraints_transformed` / `pr.beta_transformed`, so it
-            // lives in the TRANSFORMED (post-Qs, and post box-reparam `T`) PIRLS
-            // frame — the same frame as the Hessian side `h_for_operator = ZᵀHZ`
-            // and `e_for_logdet = E_transformed·Z`. The penalty roots projected
-            // here MUST live in that same transformed frame, otherwise
-            // `Zᵀ S Z` mixes two coordinate systems and `log|S|₊` (and its
-            // ρ-derivatives) desync from the projected `log|H|` whenever the
-            // reparameterization is non-orthogonal. `self.canonical_penalties`
-            // are the ORIGINAL-frame (pre-Qs) block-local roots; for a
-            // shape-constrained smooth under the box reparameterization the
-            // cumulative-sum `T` and the stabilizing `Qs` are both non-orthogonal,
-            // so the original-frame projection produced a wrong outer REML
-            // gradient (verified analytic ≠ central-difference), the Arc
-            // trust-region rejected every step, and the monotone fit parked at
-            // its under-smoothed seed. Use the TRANSFORMED-frame canonical roots
-            // (`reparam_result.canonical_transformed`, the same per-component
-            // roots every other transformed-frame penalty assembly reads) so both
-            // halves of the LAML pair live in `range(Z)` of one frame. The roots
-            // are orthogonal-invariant when `Qs = I` (no reparameterization), so
-            // this is a no-op for the unconstrained / non-reparameterized paths.
-            //
-            // The SAME argument applies to the reparameterization's own
-            // subspace split (#2454): `H` carries `S̃ = Π(Σλ_kS_k)Π`, so the
-            // roots projected onto `Z` must already be the split-projected
-            // ones or `log|S|₊` charges directions `log|H|` cannot inflate —
-            // the two projections compose, `Zᵀ Π S_k Π Z`, and both must be
-            // applied for the LAML pair to live on one subspace.
-            let reparam = &bundle.pirls_result.reparam_result;
-            let applied = if reparam.canonical_transformed.len() == rho.len() {
-                reparam.applied_penalties().map_err(|error| {
-                    EstimationError::LayoutError(format!(
-                        "projecting the constraint-reduced penalty roots onto the \
-                         reparameterization's penalized subspace failed: {error}"
-                    ))
-                })?
-            } else {
-                let null_split = reparam.null_split();
-                self.canonical_penalties
-                    .iter()
-                    .map(|penalty| {
-                        null_split
-                            .project_canonical(penalty, gam_terms::construction::PenaltyFrame::Original)
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|error| {
-                        EstimationError::LayoutError(format!(
-                            "projecting the constraint-reduced original-frame penalty roots onto \
-                             the reparameterization's penalized subspace failed: {error}"
-                        ))
-                    })?
-            };
-            let projected_roots: Vec<Array2<f64>> = applied
-                .iter()
-                .map(|penalty| penalty.full_width_root().dot(z))
-                .collect();
-            let (value, penalty_rank, det1, det2_full) = self
-                .structural_penalty_logdet_value_and_derivatives(&projected_roots, &lambdas)?;
-            log::debug!(
-                "[STAGE] logdet S (Z-projected) rho_dim={} penalty_rank={} elapsed={:.3}s",
-                rho.len(),
-                penalty_rank,
-                logdet_s_start.elapsed().as_secs_f64(),
-            );
-            let det2 = if mode == super::reml_outer_engine::EvalMode::ValueGradientHessian {
-                Some(det2_full)
-            } else {
-                None
-            };
-            return Ok((
-                penalty_rank,
-                super::reml_outer_engine::PenaltyLogdetDerivs {
-                    value,
-                    first: det1,
-                    second: det2,
-                },
-            ));
-        }
         // Value, rank, and ρ-derivatives of `log|Σ λ_k S_k|₊` ALL come from one
         // [`PenaltyPseudologdet`] (one eigendecomposition, one positive
         // eigenspace) so the analytic gradient differentiates exactly the value
@@ -447,22 +350,14 @@ impl<'a> RemlState<'a> {
             let (value, rank, det1, det2) =
                 self.structural_penalty_logdet_value_and_derivatives_block_local(&lambdas, bundle)?;
             (rank, value, det1, det2)
-        } else if !penalty_roots.is_empty() {
-            let (value, rank, det1, det2) =
-                self.structural_penalty_logdet_value_and_derivatives(penalty_roots, &lambdas)?;
-            (rank, value, det1, det2)
         } else {
-            // No canonical penalties (or a length mismatch),
-            // and no penalty roots. This branch carries the combined penalty
-            // `log|Σ λ_k S_k|₊` value+rank from the subspace eigensystem of the
+            // No canonical penalties (or a length mismatch). This branch carries
+            // the combined penalty `log|Σ λ_k S_k|₊` value+rank from the subspace eigensystem of the
             // assembled `E` (the eigenvalues of `EᵀE = Σ λ_k S_k`), but the
             // per-component matrices `S_k` are NOT available here, so the exact
             // ρ-derivatives `∂/∂ρ_k log|ΣλS|₊ = λ_k·tr((ΣλS)⁺ S_k)` (and the
             // second derivative) cannot be formed component-wise from this
-            // object. The two branches above each own a per-component
-            // representation (`canonical_penalties`, explicit roots) and produce
-            // the exact `det1`/`det2` from the SAME positive eigenspace as the
-            // value.
+            // object.
             //
             // REACHABILITY: the cost path keeps `rho.len()` in lockstep with
             // `canonical_penalties.len()` (the smoothing-parameter coordinate is
@@ -486,8 +381,7 @@ impl<'a> RemlState<'a> {
             if !rho.is_empty() {
                 crate::bail_invalid_estim!(
                     "penalty log|Σλ S|₊ ρ-derivatives unavailable: rho_dim={} but no canonical \
-                     penalties and no penalty roots provide a per-component \
-                     S_k representation. The combined EᵀE subspace eigensystem yields the value \
+                     penalties provide a per-component S_k representation. The combined EᵀE subspace eigensystem yields the value \
                      and rank but cannot form the exact ρ-gradient λ_k·tr((ΣλS)⁺ S_k) — refusing \
                      to feed the outer REML optimizer an identically-zero gradient for a \
                      ρ-dependent cost term (#901 objective↔gradient desync). penalty_rank={}",
@@ -2660,113 +2554,42 @@ impl<'a> RemlState<'a> {
             );
         }
 
-        let free_basis_opt = self.criterion_free_basis(pirls_result);
-        let use_original_basis = matches!(
-            pirls_result.coordinate_frame,
-            pirls::PirlsCoordinateFrame::TransformedQs
-        ) && free_basis_opt.is_none();
-        // `firth_bias_reduction == true` here: the early return above bails
-        // out otherwise, so h_total is the only TK-relevant operator.
-        let h_tk_source = bundle.h_total.as_ref();
-        let h_tk_eval = if use_original_basis {
-            self.bundle_matrix_in_original_basis(pirls_result, h_tk_source)
-        } else if let Some(z) = free_basis_opt.as_ref() {
-            Self::projectwith_basis(h_tk_source, z)
-        } else {
-            h_tk_source.clone()
-        };
-        let x_eff_dense = if use_original_basis {
-            self.x()
-                .try_to_dense_arc("Tierney-Kadane correction requires dense original design access")
-                .map_err(EstimationError::InvalidInput)?
-                .as_ref()
-                .clone()
-        } else if let Some(z) = free_basis_opt.as_ref() {
-            pirls_result.x_transformed.to_dense().dot(z)
-        } else {
-            pirls_result.x_transformed.to_dense()
-        };
-
-        let p_eff = x_eff_dense.ncols();
-        // These penalties are consumed below as `A_k β̂ = λ_k S_k β̂` and
-        // `tr(λ_k S_k P)` — both of them `∂H/∂ρ_k` objects. `H` contains the
-        // split-projected `S̃(λ) = E(λ)ᵀE(λ)`, so the penalty spelled here has
-        // to be `λ_k Π S_k Π` for exactly the reason it does in the outer
-        // ρ-gradient (#2454): the difference between the two is β̂'s energy in
-        // the directions the λ-invariant split declares null, multiplied by
-        // `λ_k` — an additive `c·λ` that is invisible at `‖ρ‖ ≤ 1` and grows
-        // without bound above it.
-        //
-        // `project_canonical` returns the penalty untouched when the projection
-        // is below the roots' own representation noise, which is the ordinary
-        // case, so the #1575 batched hot path pays only a comparison. The
-        // sparse-native original-basis arm reads the bundle's cached applied
-        // set (`Π` is λ-invariant, so it is built once per bundle); the
-        // transformed arms read the engine's `applied_penalties`, and the
-        // active-set arm composes the two projections in the order
-        // `Zᵀ (Π S_k Π) Z`.
-        let tk_penalties: Vec<gam_terms::construction::CanonicalPenalty> = if use_original_basis {
-            bundle
-                .applied_canonical_penalties(&self.canonical_penalties)?
-                .as_ref()
-                .clone()
-        } else {
-            let transformed = pirls_result
-                .reparam_result
-                .applied_penalties()
-                .map_err(|error| {
-                    EstimationError::LayoutError(format!(
-                        "projecting the Tierney-Kadane penalty blocks onto the \
-                         reparameterization's penalized subspace failed: {error}"
-                    ))
-                })?;
-            match free_basis_opt.as_ref() {
-                Some(z) => transformed
-                    .iter()
-                    .map(|cp| {
-                        gam_terms::construction::CanonicalPenalty::from_dense_root(
-                            cp.full_width_root().dot(z),
-                            p_eff,
-                        )
-                    })
-                    .collect(),
-                None => transformed,
-            }
-        };
+        let h_f_dense =
+            self.bundle_matrix_in_original_basis(pirls_result, bundle.h_total.as_ref());
+        let x_dense = self
+            .x()
+            .try_to_dense_arc("Tierney-Kadane correction requires dense original design access")
+            .map_err(EstimationError::InvalidInput)?;
+        // These penalties are read as `∂H/∂ρ_k`, and `H` contains the
+        // split-projected `S̃(λ)`, so they are the applied components rather than
+        // the raw blocks (#2454).
+        let tk_penalties = bundle.applied_canonical_penalties(&self.canonical_penalties)?;
         let lambdas = gam_problem::checked_exp_log_strengths(rho.iter().copied())?;
-        let beta = if use_original_basis {
-            self.sparse_exact_beta_original(pirls_result)
-        } else if let Some(z) = free_basis_opt.as_ref() {
-            z.t().dot(pirls_result.beta_transformed.as_ref())
-        } else {
-            pirls_result.beta_transformed.as_ref().clone()
-        };
-        // The early return above guarantees a Jeffreys link here.
-        let firth_op = Self::build_firth_dense_operator_for_link(
-            &self.runtime_inverse_link(),
-            &x_eff_dense,
-            &pirls_result.final_eta.to_owned(),
-            self.weights,
-        )?;
+        let beta = self.sparse_exact_beta_original(pirls_result);
+        let firth_op = bundle.firth_dense_operator.as_ref().ok_or_else(|| {
+            EstimationError::InvalidInput(
+                "the Firth Laplace correction needs the bundle's Jeffreys operator".to_string(),
+            )
+        })?;
         // `h_total` is the Firth Hessian `H_F = H₀ − H_φ`; the plain penalized
         // information `H₀` is recovered by adding the Jeffreys curvature back.
         let hphi = firth_op.hphi_at_mode()?;
-        let h_f = TkSpdFactor::new(&h_tk_eval, "the Firth Hessian H_F")?;
-        let mut h0_dense = &h_tk_eval + &hphi;
+        let h_f = TkSpdFactor::new(&h_f_dense, "the Firth Hessian H_F")?;
+        let mut h0_dense = &h_f_dense + &hphi;
         gam_linalg::matrix::symmetrize_in_place(&mut h0_dense);
         let h_0 = TkSpdFactor::new(&h0_dense, "the penalized information H_0")?;
 
         Self::tierney_kadane_analytic_core(
-            &x_eff_dense,
+            x_dense.as_ref(),
             &c_array,
             &d_array,
             &e_array,
             &f_array,
-            &tk_penalties,
+            tk_penalties.as_slice(),
             &lambdas,
             ext_coords,
             &beta,
-            &firth_op,
+            firth_op.as_ref(),
             &hphi,
             &h_f,
             &h_0,
@@ -2952,21 +2775,8 @@ impl<'a> RemlState<'a> {
         if cols.ncols() == 0 || cols.nrows() != self.p {
             return None;
         }
-        if bundle.backend_kind() == GeometryBackendKind::SparseExactSpd {
-            return Some(cols.clone());
-        }
-        match bundle.pirls_result.coordinate_frame {
-            pirls::PirlsCoordinateFrame::OriginalSparseNative => Some(cols.clone()),
-            pirls::PirlsCoordinateFrame::TransformedQs
-                if !self.criterion_leaves_the_original_basis(bundle.pirls_result.as_ref()) =>
-            {
-                // `build_auto_assembly` routes this case through
-                // `build_dense_original_assembly`, so evaluator columns are
-                // already in the same original basis as the warm-start β.
-                Some(cols.clone())
-            }
-            _ => None,
-        }
+        // A constrained mode's response holds only while its active face does.
+        (!self.prices_constrained_laplace(bundle.pirls_result.as_ref())).then(|| cols.clone())
     }
 
     pub(crate) fn store_ift_mode_response_cache_from_result(
@@ -3032,8 +2842,7 @@ impl<'a> RemlState<'a> {
             self.clear_joint_ift_mode_response_cache();
             return;
         }
-        let active_constraints =
-            self.criterion_leaves_the_original_basis(bundle.pirls_result.as_ref());
+        let active_constraints = self.prices_constrained_laplace(bundle.pirls_result.as_ref());
         if active_constraints {
             self.clear_joint_ift_mode_response_cache();
             log::debug!(
@@ -4841,8 +4650,8 @@ impl<'a> RemlState<'a> {
     /// * the evaluation bundle subtracts the Jeffreys curvature, `h_total -= H_φ`, so the
     ///   precision is `∇²E` too ([`Self::prepare_dense_eval_bundlewithkey`]).
     /// The one Firth object that is NOT the Firth objective's is the inner-KKT envelope kernel,
-    /// which is why `standard_inner_kkt_residual_transformed` still declines there (gam#1821) —
-    /// and a constrained mode presents exact KKT anyway.
+    /// which is why `inner_kkt_residual_original_basis` declines there (gam#1821), as it does at
+    /// a constrained mode.
     ///
     /// This is the fit-level answer, decided before any inner solve, because the outer plan needs
     /// it: a criterion carrying the term is not an EFS fixed point, and at profiled dispersion it
@@ -4884,34 +4693,6 @@ impl<'a> RemlState<'a> {
     /// fixed-scale pair motions (`ProfiledConeHessianScale`).
     pub(crate) fn declares_analytic_outer_hessian(&self) -> bool {
         self.analytic_outer_hessian_enabled()
-    }
-
-    /// Whether this fit's criterion is assembled in the TRANSFORMED PIRLS frame rather than the
-    /// original basis.
-    ///
-    /// Two constructions leave the original basis: an active face, whose free basis `Z` rotates
-    /// every object into a reduced transformed subspace, and a constrained mode pricing the
-    /// constrained Laplace term, which stays full-space but keeps the transformed frame its rows,
-    /// bounds and mode live in (gam#2765). Every consumer that asks "are these coefficient-space
-    /// columns already in the original basis?" reads this one predicate, so a fit cannot be
-    /// assembled in one frame and warm-started from another.
-    pub(crate) fn criterion_leaves_the_original_basis(&self, pr: &PirlsResult) -> bool {
-        self.prices_constrained_laplace(pr) || self.active_constraint_free_basis(pr).is_some()
-    }
-
-    /// The free basis this fit's CRITERION is reduced onto, or `None` where it is not reduced.
-    ///
-    /// One rule for one decision (gam#2765): where the constrained Laplace term prices the
-    /// criterion there is no face to reduce onto, and every object the criterion is assembled
-    /// from — the Hessian, the penalty roots, the design the Firth operator is built on, the
-    /// Tierney-Kadane correction's own evaluation basis — must read the same answer, or two of
-    /// them describe different spaces.
-    pub(crate) fn criterion_free_basis(&self, pr: &PirlsResult) -> Option<Array2<f64>> {
-        if self.prices_constrained_laplace(pr) {
-            None
-        } else {
-            self.active_constraint_free_basis(pr)
-        }
     }
 
     pub(crate) fn active_constraint_free_basis(&self, pr: &PirlsResult) -> Option<Array2<f64>> {
@@ -5058,11 +4839,6 @@ impl<'a> RemlState<'a> {
             )));
         }
         Ok(())
-    }
-
-    pub(super) fn projectwith_basis(matrix: &Array2<f64>, z: &Array2<f64>) -> Array2<f64> {
-        let zt_m = gam_linalg::faer_ndarray::fast_atb(z, matrix);
-        gam_linalg::faer_ndarray::fast_ab(&zt_m, z)
     }
 
     pub(super) fn compute_penalty_subspace(
@@ -6874,6 +6650,30 @@ impl<'a> RemlState<'a> {
         &self.canonical_penalties
     }
 
+    /// The Jeffreys operator at `pirls_result`'s mode on the original design, or
+    /// `None` for a fit without the Jeffreys term. Each evaluation bundle builds
+    /// it once and every consumer shares it. It reads the link state P-IRLS
+    /// solved with, which a flexible link moves away from the configured one.
+    fn jeffreys_operator_at_mode(
+        &self,
+        pirls_result: &PirlsResult,
+    ) -> Result<Option<Arc<FirthDenseOperator>>, EstimationError> {
+        if reml_robust_jeffreys_link(&self.config).is_none() {
+            return Ok(None);
+        }
+        let x_dense = self
+            .x()
+            .try_to_dense_arc("the Jeffreys operator requires a dense design")
+            .map_err(EstimationError::InvalidInput)?;
+        Self::build_firth_dense_operator_for_link(
+            &self.runtime_inverse_link(),
+            x_dense.as_ref(),
+            &pirls_result.final_eta.to_owned(),
+            self.weights,
+        )
+        .map(|operator| Some(Arc::new(operator)))
+    }
+
     pub(super) fn prepare_dense_eval_bundlewithkey(
         &self,
         rho: &Array1<f64>,
@@ -6883,52 +6683,23 @@ impl<'a> RemlState<'a> {
     ) -> Result<EvalShared, EstimationError> {
         let (pirls_result, rows) = self.execute_pirls_if_needed(rho, rows)?;
         let mut h_total = self.effectivehessian(pirls_result.as_ref())?;
-        let mut firth_dense_operator: Option<Arc<FirthDenseOperator>> = None;
-        if let Some(jeffreys_link) = reml_robust_jeffreys_link(&self.config) {
-            // Built at every problem scale: the inner P-IRLS arms the Jeffreys
-            // penalty whenever Firth is requested (`firth_active` in
-            // `loop_driver`), so the outer value, gradient and IFT Jacobian must
-            // carry the same Φ at every n and p or they differentiate a
-            // different objective than the mode the inner solve converged on
-            // (#825, #2900).
-            let x_dense = pirls_result
-                .x_transformed
-                .try_to_dense_arc(
-                    "dense REML eval bundle requires dense transformed design for Firth operator",
-                )
-                .map_err(EstimationError::InvalidInput)?;
-            let firth_build_start = std::time::Instant::now();
-            let firth_op = Arc::new(Self::build_firth_dense_operator_for_link(
-                &jeffreys_link,
-                x_dense.as_ref(),
-                &pirls_result.final_eta.to_owned(),
-                self.weights,
-            )?);
-            log::trace!(
-                "[Firth-op] build n={} p={} r={} half_logdet={:.3e} elapsed={:.3}s",
-                firth_op.x_dense.nrows(),
-                firth_op.x_dense.ncols(),
-                firth_op.k_reduced.nrows(),
-                firth_op.half_log_det,
-                firth_build_start.elapsed().as_secs_f64(),
-            );
-            // Firth-adjusted inner Jacobian for implicit differentiation:
-            //   H_total = Xᵀ W X + S - H_φ,
-            //   H_φ     = ∇²_β Φ
-            //          = 0.5 [ Xᵀ diag(w'' ⊙ h) X - Bᵀ P B ].
-            // This keeps B_k/B_{kl} solves on the same objective surface as
-            // the Firth-augmented stationarity system.
-            //
-            // Conceptually Φ is the identifiable-subspace Jeffreys term
-            // obtained by evaluating W on a canonical orthonormal basis of
-            // the transformed design column space. The hphi block below is
-            // therefore the curvature of that basis-invariant penalty,
-            // represented in the current transformed basis.
-            // A non-finite H_φ is refused rather than skipped: dropping it would
-            // hand the outer criterion the plain `Xᵀ W X + S` while the inner
-            // solve converged on the Firth surface.
-            h_total -= &firth_op.hphi_at_mode()?;
-            firth_dense_operator = Some(firth_op);
+        // The inner P-IRLS arms the Jeffreys penalty whenever Firth is requested
+        // (`firth_active` in `loop_driver`), so the outer criterion carries `Φ` at
+        // every problem scale too (#825, #2900). The implicit solves use the same
+        // surface, `H_total = XᵀWX + S − H_φ`.
+        let firth_dense_operator = self.jeffreys_operator_at_mode(pirls_result.as_ref())?;
+        if let Some(firth_op) = firth_dense_operator.as_ref() {
+            let hphi = firth_op.hphi_at_mode()?;
+            h_total -= &match pirls_result.coordinate_frame {
+                pirls::PirlsCoordinateFrame::OriginalSparseNative => hphi,
+                pirls::PirlsCoordinateFrame::TransformedQs => {
+                    let qs = &pirls_result.reparam_result.qs;
+                    gam_linalg::faer_ndarray::fast_atb(
+                        qs,
+                        &gam_linalg::faer_ndarray::fast_ab(&hphi, qs),
+                    )
+                }
+            };
         }
 
         Ok(EvalShared {
@@ -6939,7 +6710,6 @@ impl<'a> RemlState<'a> {
             h_total: Arc::new(h_total),
             sparse_exact: None,
             firth_dense_operator,
-            firth_dense_operator_original: None,
             penalty_pseudologdet: std::sync::OnceLock::new(),
             root_scale_hessian_operator: std::sync::OnceLock::new(),
             criterion_rank_decision: Arc::new(std::sync::OnceLock::new()),
@@ -7038,24 +6808,7 @@ impl<'a> RemlState<'a> {
         let logdet_s_pos = penalty_logdet.value();
         let (det1_values, _) =
             penalty_logdet.rho_derivatives_from_penalties(&applied_penalties, lambdas_slice);
-        // Built at every problem scale, for the same reason as the dense bundle:
-        // the inner solve carries Φ whenever Firth is requested (#825, #2900).
-        let firth_dense_operator_original = if let Some(jeffreys_link) =
-            reml_robust_jeffreys_link(&self.config)
-        {
-            let x_dense = self
-                .x()
-                .try_to_dense_arc("sparse exact REML runtime requires dense design for Firth operator")
-                .map_err(EstimationError::InvalidInput)?;
-            Some(Arc::new(Self::build_firth_dense_operator_for_link(
-                &jeffreys_link,
-                x_dense.as_ref(),
-                &pirls_result.final_eta.to_owned(),
-                self.weights,
-            )?))
-        } else {
-            None
-        };
+        let firth_dense_operator = self.jeffreys_operator_at_mode(pirls_result.as_ref())?;
 
         Ok(Some(EvalShared {
             key,
@@ -7081,8 +6834,7 @@ impl<'a> RemlState<'a> {
                     det1_values: Arc::new(det1_values),
                 }
             })),
-            firth_dense_operator: None,
-            firth_dense_operator_original,
+            firth_dense_operator,
             penalty_pseudologdet: std::sync::OnceLock::new(),
             root_scale_hessian_operator: std::sync::OnceLock::new(),
             criterion_rank_decision: Arc::new(std::sync::OnceLock::new()),

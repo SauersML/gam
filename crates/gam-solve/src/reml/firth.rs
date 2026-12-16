@@ -1738,16 +1738,13 @@ impl FirthDenseOperator {
     // that are NOT covered by the existing single-τ primitives:
     //
     //   A.  the pure τ×τ second partial of H_φ at fixed β (pair drift inside
-    //       the fixed-β second-derivative trace of B_i,j used by
-    //       build_tau_tau_pair_callback).  This is the Firth analog of the
-    //       penalty-logdet pair term in the outer-derivative cookbook.
+    //       the fixed-β second-derivative trace of B_i,j, `TauGeometry::tau_tau_pair`).
+    //       This is the Firth analog of the penalty-logdet pair term.
     //
     //   B.  the β-derivative of (H_φ)_τ|_β in direction v.  This is the
     //       fixed-drift-derivative M_i[v] = D_β B_i[v] that
-    //       compute_drift_deriv_traces uses through the fixed_drift_deriv
-    //       callback in build_tau_hyper_coords.  It is currently always None
-    //       in the Firth+Logit path, which is what makes the outer Hessian
-    //       approximate for Firth-reweighted models.
+    //       compute_drift_deriv_traces reads through
+    //       `TauGeometry::fixed_drift_derivative`.
     //
     // Both primitives operate in the reduced identifiable subspace (X_r, K_r,
     // S_r, Z=X_r) of the dense Firth operator and are matrix-free in n.  They
@@ -1799,11 +1796,7 @@ impl FirthDenseOperator {
     //   In the outer Hessian entry Ḧ_{i,j} for τ×τ pair (i,j), the fixed-β
     //   second drift of B_i is exactly this primitive (with the Firth sign:
     //   B_i = −(H_φ)_τ_i|_β + other likelihood pieces, so ∂²B_i/∂τ_j|_β
-    //   contributes −∂²H_φ/∂τ_i∂τ_j|_β to the outer Hessian trace).  The
-    //   existing Firth pair callback at build_tau_tau_pair_callback currently
-    //   carries zero for this Firth contribution; wiring this primitive into
-    //   the TauTauPairHyperOperator is the remaining step to make the τ×τ
-    //   outer Hessian exact in the Firth-reweighted Logit path.
+    //   contributes −∂²H_φ/∂τ_i∂τ_j|_β to the outer Hessian trace).
     //
     // DERIVATION (full chain-rule expansion, at fixed β)
     //
@@ -1934,11 +1927,8 @@ impl FirthDenseOperator {
     //   For τ coordinates in the Firth+Logit path, B_τ = (penalty / design
     //   pieces) − (H_φ)_τ|_β, so the Firth share of D_β B_τ[v] is
     //     − D_β((H_φ)_τ|_β)[v].
-    //   Hooking this primitive up through a FixedDriftDerivFn (returning
-    //   DriftDerivResult::Dense of this p×p β-v action) is exactly what
-    //   lets build_tau_hyper_coords pass a non-None fixed_drift_deriv
-    //   closure into the unified evaluator
-    //   (`build_tau_fixed_drift_deriv_original_basis`).
+    //   `TauGeometry::fixed_drift_derivative` returns it to the unified
+    //   evaluator.
     //
     // DERIVATION (β-derivative of each τ-partial term in direction v)
     //

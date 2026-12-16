@@ -3547,16 +3547,8 @@ where
                 .and_then(|(bundle, decision)| decision.as_ref().map(|decision| (bundle, decision)))
             {
                 Some((bundle, decision)) => {
-                    let (hessian, eigenvectors) = match decision.frame {
-                        super::reml::CriterionFrame::Transformed => (
-                            decision.hessian.as_ref().clone(),
-                            decision.operator.eigenvectors.clone(),
-                        ),
-                        super::reml::CriterionFrame::Original => (
-                            qs.t().dot(decision.hessian.as_ref()).dot(qs),
-                            qs.t().dot(&decision.operator.eigenvectors),
-                        ),
-                    };
+                    let hessian = qs.t().dot(decision.hessian.as_ref()).dot(qs);
+                    let eigenvectors = qs.t().dot(&decision.operator.eigenvectors);
                     let root_priced = match decision.predicate {
                         super::reml::CriterionRankPredicate::IdentifiedSubspace => false,
                         super::reml::CriterionRankPredicate::RootScale => true,
