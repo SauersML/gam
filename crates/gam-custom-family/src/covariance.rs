@@ -2400,7 +2400,7 @@ pub struct SmoothingCorrected {
 /// `mint` forms the correction `C` and its identified rank from the covariance `Σ` it is given.
 /// `Σ` is always the inverse of the penalized Hessian, which a constrained fit's reported
 /// covariance is not: that one is already truncated, and both the coefficients' response
-/// `−Σ·U` and the corrected law `N(ĉ, Σ + C)` are those of the Gaussian before the truncation.
+/// `−Σ·U` and the corrected law are those of the Gaussian before the truncation.
 pub(crate) fn smoothing_corrected(
     geometry: &FitGeometry,
     covariance_conditional: &Array2<f64>,
@@ -2434,10 +2434,12 @@ pub(crate) fn smoothing_corrected(
         Ok(minted) => minted,
         Err(absence) => return Ok(Err(absence)),
     };
-    let corrected = ambient + &correction;
     let truncated = match posterior {
-        Some(posterior) => posterior.truncated_covariance_at(&corrected),
-        None => Ok(corrected),
+        Some(posterior) => posterior
+            .slope_at_mode(geometry.penalized_hessian.as_array(), 1.0)
+            .and_then(|slope| posterior.smoothing_corrected(&ambient, &correction, &slope))
+            .and_then(|(ambient, law)| law.truncated_covariance(&ambient)),
+        None => Ok(ambient + &correction),
     };
     Ok(truncated
         .map(|covariance| SmoothingCorrected {
@@ -3737,7 +3739,7 @@ mod smoothing_corrected_tests {
             truncation,
         );
         let reported = posterior
-            .truncated_covariance_at(&ambient)
+            .truncated_covariance(&ambient)
             .expect("the reported covariance");
         let geometry = FitGeometry {
             coefficient_gauge: gam_problem::gauge::Gauge::identity(&[1]),
@@ -3761,8 +3763,8 @@ mod smoothing_corrected_tests {
     }
 
     /// The correction reads the covariance before the truncation, `C = ½²·½`, on both sides of
-    /// the bound, and the corrected law is truncated once, at `Σ + C`. A bound forty standard
-    /// deviations away changes nothing.
+    /// the bound, and the corrected law is truncated once, at `Σ + C` and with the slope the
+    /// density had at the mode. A bound forty standard deviations away changes nothing.
     #[test]
     fn a_constrained_fit_is_corrected_before_it_is_truncated() {
         let (reported, slack) = corrected(40.0);
@@ -3776,5 +3778,22 @@ mod smoothing_corrected_tests {
         assert!((reported[[0, 0]] - half_normal * 0.5).abs() <= 1e-15);
         assert_eq!(active.correction, array![[0.125]]);
         assert!((active.covariance[[0, 0]] - half_normal * 0.625).abs() <= 1e-15);
+
+        // One unit past the wall the slope is `2·(−1 − 0)`, so `C` moves the centre by `−1/4`.
+        let (_, past) = corrected(-1.0);
+        let constraints = gam_problem::LinearInequalityConstraints::new(array![[1.0]], array![0.0])
+            .expect("one nonnegativity row");
+        let ambient = array![[0.625]];
+        let law = constrained_posterior_correction_from_covariance(
+            &ambient,
+            &array![-1.25],
+            &constraints,
+        )
+        .expect("the truncation of the corrected law")
+        .expect("a bound two standard deviations past the centre is visible");
+        let expected = law
+            .truncated_covariance_psd(&ambient, &constraints)
+            .expect("a truncated variance");
+        assert!((past.covariance[[0, 0]] - expected[[0, 0]]).abs() <= 1e-15);
     }
 }

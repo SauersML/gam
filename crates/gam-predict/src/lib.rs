@@ -429,9 +429,9 @@ fn selected_uncertainty_backend<'a>(
 /// The smoothing-corrected law `Vp = Vb + B·Bᵀ` of a fit whose inference
 /// stayed factorized (#3283), applied through the saved penalized Hessian's
 /// factor with the correction's factor `B` beside it. A constrained fit's law
-/// is truncated at `Vp`, from `Vp·Aᵀ = Vb·Aᵀ + B·(Bᵀ·Aᵀ)`, as the fit published
-/// its corrected standard errors. `None` when the fit carries no factorized
-/// correction.
+/// is truncated at `Vp` about the centre `ĉ + B·Bᵀ·g`, `g` its slope at the
+/// mode, from `Vp·Aᵀ = Vb·Aᵀ + B·(Bᵀ·Aᵀ)`, as the fit published its corrected
+/// standard errors. `None` when the fit carries no factorized correction.
 pub fn smoothing_corrected_factorized_backend<'a>(
     fit: &'a UnifiedFitResult,
     expected_dim: usize,
@@ -464,12 +464,16 @@ pub fn smoothing_corrected_factorized_backend<'a>(
         scale,
     )
     .and_then(|backend| {
-        backend.with_smoothing_correction(active_factor, |ambient| match posterior {
-            Some(posterior) => constrained_posterior_correction(
+        let slope = posterior
+            .map(|posterior| posterior.slope_at_mode(hessian, scale))
+            .transpose()?;
+        let shift = slope.map(|slope| active_factor.dot(&active_factor.t().dot(&slope)));
+        backend.with_smoothing_correction(active_factor, |ambient| match posterior.zip(shift) {
+            Some((posterior, shift)) => constrained_posterior_correction(
                 ambient
                     .apply_ambient_active(&posterior.constraints.a.t().to_owned())?
                     .view(),
-                posterior.unconstrained_center()?,
+                &(posterior.unconstrained_center()? + &shift),
                 &posterior.constraints,
             ),
             None => Ok(None),
@@ -1825,7 +1829,7 @@ fn constrained_ambient_covariance(
 /// coefficient frame, and the posterior it is truncated to.
 ///
 /// The conditional law is the persisted geometry itself. The smoothing-corrected
-/// one is that posterior at the wider ambient covariance `Σ + C`, by the call the
+/// one is that posterior widened to the ambient covariance `Σ + C`, by the call the
 /// fit published its smoothing-corrected covariance with.
 struct ConstrainedLaw<'a> {
     ambient: Array2<f64>,
@@ -1867,10 +1871,12 @@ fn constrained_law<'a>(
             },
         ));
     };
-    let mut ambient = conditional + &correction;
-    gam_linalg::matrix::symmetrize_in_place(&mut ambient);
-    let corrected = posterior
-        .at_ambient_covariance(&ambient)
+    let (ambient, corrected) = posterior
+        .slope_at_mode(
+            geometry.penalized_hessian.as_array(),
+            fit.coefficient_covariance_scale()?,
+        )
+        .and_then(|slope| posterior.smoothing_corrected(&conditional, &correction, &slope))
         .map_err(EstimationError::InvalidInput)?;
     Ok(ConstrainedLaw {
         ambient,
@@ -3523,7 +3529,8 @@ mod tests {
             .as_ref()
             .and_then(|geometry| geometry.constrained_posterior.as_ref())
             .expect("constrained geometry")
-            .truncated_covariance_at(&array![[1.0 + correction]])
+            .smoothing_corrected(&array![[1.0]], &smoothing_correction, &array![0.0])
+            .and_then(|(ambient, law)| law.truncated_covariance(&ambient))
             .expect("the corrected law's covariance");
         fit.log_lambdas = array![0.0];
         fit.lambdas = array![1.0];

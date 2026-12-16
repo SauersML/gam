@@ -3175,6 +3175,19 @@ where
         }
         None => None,
     };
+    // The slope of the log posterior density at the mode, `−∇(objective)/φ`, which the active
+    // constraints balance. The smoothing-corrected law keeps it.
+    let slope_at_mode = || -> Array1<f64> {
+        let gradient = pirls_res
+            .reparam_result
+            .qs
+            .dot(&pirls_res.penalized_gradient_transformed);
+        if zero_covariance_boundary {
+            Array1::zeros(gradient.len())
+        } else {
+            gradient / -cov_scale
+        }
+    };
     let reported_beta_orig_internal = match constrained_posterior.as_ref() {
         Some(posterior) => posterior.posterior_mean().map_err(|reason| {
             EstimationError::RemlOptimizationFailed(format!(
@@ -4040,9 +4053,10 @@ where
                     zero_covariance_boundary,
                 )?);
             // #3283: the corrected standard errors of `Vp = Vb + B·Bᵀ` from the
-            // same solved diagonal. A constrained fit truncates `Vp` at its own
-            // lift, as the dense branch does, from `Vp·Aᵀ = Vb·Aᵀ + B·(Bᵀ·Aᵀ)`:
-            // `m` solves against the factor instead of a `p × p` product.
+            // same solved diagonal. A constrained fit truncates `Vp` about its own
+            // centre and at its own lift, as the dense branch does, from
+            // `Vp·Aᵀ = Vb·Aᵀ + B·(Bᵀ·Aᵀ)`: `m` solves against the factor instead
+            // of a `p × p` product.
             if let Some(factor) = smoothing_correction_factor.take() {
                 let truncation = match constrained_posterior
                     .as_ref()
@@ -4060,7 +4074,7 @@ where
                         geometry.unconstrained_center().and_then(|center| {
                             crate::constrained_posterior::constrained_posterior_correction(
                                 ambient_times_normals.view(),
-                                center,
+                                &(center + &factor.dot(&factor.t().dot(&slope_at_mode()))),
                                 &geometry.constraints,
                             )
                         })
@@ -4128,7 +4142,7 @@ where
         // constraints. `beta_covariance` is then already truncated to the feasible set,
         // `Σ_π = Σ − GΔGᵀ`, and `Σ_π + J·V_ρ·Jᵀ` is the covariance of no law: on
         // `y ~ s(x, shape=convex)` it published a negative variance. The corrected law is
-        // `N(ĉ, Σ + J·V_ρ·Jᵀ)` truncated once, at its own width.
+        // the Gaussian of covariance `Σ + J·V_ρ·Jᵀ` and the same slope at the mode, truncated once.
         //
         // It is not the average of the truncated laws over a normal law for `log λ`. The
         // average over `δ = ρ − ρ̂` is `V(ρ̂) + V′·E[δ] + ½·V″·V_ρ + J·V_ρ·Jᵀ` to first order
@@ -4140,17 +4154,21 @@ where
         // errors of thirty groups beside a slack bound 22 % too wide.
         beta_covariance_corrected = match (&beta_covariance, &smoothing_correction) {
             (Some(base_cov), Some(corr)) if base_cov.as_array().dim() == corr.dim() => {
-                let mut ambient = untruncated_conditional_covariance
+                let conditional = untruncated_conditional_covariance
                     .as_ref()
-                    .unwrap_or_else(|| base_cov.as_array())
-                    + corr;
-                gam_linalg::matrix::symmetrize_in_place(&mut ambient);
+                    .unwrap_or_else(|| base_cov.as_array());
                 let corrected = match constrained_posterior
                     .as_ref()
                     .filter(|geometry| geometry.decline().is_none())
                 {
-                    Some(geometry) => geometry.truncated_covariance_at(&ambient),
-                    None => Ok(ambient),
+                    Some(geometry) => geometry
+                        .smoothing_corrected(conditional, corr, &slope_at_mode())
+                        .and_then(|(ambient, law)| law.truncated_covariance(&ambient)),
+                    None => {
+                        let mut ambient = conditional + corr;
+                        gam_linalg::matrix::symmetrize_in_place(&mut ambient);
+                        Ok(ambient)
+                    }
                 };
                 match corrected {
                     Ok(corrected) => Some(corrected),
