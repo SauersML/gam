@@ -226,7 +226,7 @@ pub(crate) fn materialize_survival<'a>(
         });
     }
     let cause_count =
-        crate::survival::cause_count_from_event_codes(event_codes.view()).into_workflow_result()?;
+        crate::survival::cause_count_from_event_codes(event_codes.view()).map_err(|error| error.to_string())?;
     if cause_count > 1
         && !matches!(
             survival_mode,

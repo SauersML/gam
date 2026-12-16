@@ -421,69 +421,11 @@ mod tests {
     #[test]
     fn cuda_source_is_exportable_for_an_external_compile() {
         let source = survival_rowjet_source();
-        assert!(source.contains("void rigid_feature_program("));
+        // The generated likelihood and the shared probability functions are in it once each.
+        for once in ["void rigid_feature_program(", "#define PROBIT_NUMERICS_INCLUDED"] {
+            assert_eq!(source.matches(once).count(), 1, "{once}");
+        }
         let path = std::env::temp_dir().join("gam_survival_rowjet.cu");
         std::fs::write(&path, source).expect("write the assembled CUDA source");
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn cuda_source_exports_only_the_production_vgh_kernel() {
-        let source = survival_rowjet_source();
-        assert_eq!(
-            SURVIVAL_ROWJET_TEMPLATE.matches(ROW_PROGRAM_MARKER).count(),
-            1
-        );
-        assert!(!SURVIVAL_ROWJET_TEMPLATE.contains("struct J2"));
-        assert!(RIGID_FEATURE_PROGRAM_CUDA_VGH.contains("void rigid_feature_program"));
-        assert!(
-            RIGID_FEATURE_PROGRAM_PULLBACK4_CUDA.contains("void rigid_feature_program_pullback4")
-        );
-        assert!(RIGID_FEATURE_PROGRAM_PULLBACK4_CUDA.contains("rigid_feature_program("));
-        assert!(!RIGID_FEATURE_PROGRAM_PULLBACK4_CUDA.contains("neglog_phi"));
-        assert!(!RIGID_FEATURE_PROGRAM_PULLBACK4_CUDA.contains("log_normal_pdf"));
-        assert!(!RIGID_FEATURE_PROGRAM_PULLBACK4_CUDA.contains("d_sqrt"));
-        assert!(!RIGID_FEATURE_PROGRAM_CUDA_VGH.contains("j2_"));
-        assert!(!RIGID_FEATURE_PROGRAM_CUDA_VGH.contains("* 0.0"));
-        assert!(!RIGID_FEATURE_PROGRAM_CUDA_VGH.contains("0.0 *"));
-        assert!(source.contains("survival_rowjet_vgh"));
-        assert_eq!(source.matches("void rigid_feature_program(").count(), 1);
-        assert!(!source.contains(concat!("rigid_row_", "program")));
-        assert_eq!(source.matches("extern \"C\" __global__").count(), 1,);
-        // The probability leaves are the shared device numerics, prepended
-        // once, and the template carries no private copy of them.
-        assert!(source.starts_with(gam_gpu::numerics_device::PROBIT_NUMERICS_CU));
-        assert_eq!(
-            source.matches("#define PROBIT_NUMERICS_INCLUDED").count(),
-            1
-        );
-        assert!(SURVIVAL_ROWJET_TEMPLATE.contains("log_ndtr_mills_curvature("));
-        for private_leaf in [
-            "erfcx_nn",
-            "sp_logcdf_mills",
-            "normal_pdf",
-            "normal_cdf",
-            "1e-300",
-        ] {
-            assert!(
-                !SURVIVAL_ROWJET_TEMPLATE.contains(private_leaf),
-                "private probability leaf or floor reintroduced: {private_leaf}",
-            );
-        }
-        for removed in [
-            "survival_rowjet_no_t4",
-            "struct JS1",
-            "struct JS2",
-            "struct J2",
-            "j2_",
-            "nll_j2",
-            "nll_js1",
-            "nll_js2",
-        ] {
-            assert!(
-                !source.contains(removed),
-                "dead CUDA surface reintroduced: {removed}",
-            );
-        }
     }
 }

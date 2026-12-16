@@ -4,22 +4,6 @@ use gam_problem::{CustomFamilyError, ErrorCategory, EstimationError, FailureCate
 
 use crate::survival::marginal_slope::SurvivalMarginalSlopeError;
 
-pub(crate) trait WorkflowCauseCountResult {
-    fn into_workflow_result(self) -> Result<usize, String>;
-}
-
-impl WorkflowCauseCountResult for usize {
-    fn into_workflow_result(self) -> Result<usize, String> {
-        Ok(self)
-    }
-}
-
-impl<E: ToString> WorkflowCauseCountResult for Result<usize, E> {
-    fn into_workflow_result(self) -> Result<usize, String> {
-        self.map_err(|err| err.to_string())
-    }
-}
-
 /// Why a marginal-slope fit refuses the link its main formula or its `link` argument names.
 /// The calibrated de-nested kernel is probit-only, so every other request is refused with
 /// the rule it breaks rather than fitted as probit.
