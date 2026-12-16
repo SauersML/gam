@@ -2,7 +2,7 @@
 //! Weibull baseline (never double-count it) across the regimes the canonical
 //! repro in `weibull_cli_predict_baseline_double_counted_2129.rs` does NOT
 //! exercise. The canonical test pins a single point — increasing hazard
-//! (`k = 1.5`), single-cause, `t0 = 0`, no timewiggle. Each assertion below
+//! (`k = 1.5`), single-cause, `t0 = 0`. Each assertion below
 //! attacks the same root cause (the CLI double-counting the Weibull baseline)
 //! from a *different* angle, so a regression that slips past the k=1.5 fixture
 //! is still caught:
@@ -20,16 +20,7 @@
 //!   would pass it while silently corrupting `H(t1) − H(t0)` for truncated
 //!   data. This fixture makes the entry-time centering observable.
 //!
-//! * `with_timewiggle` — the MIRROR branch of the predict gate
-//!   `weibull_baseline_in_beta = Weibull && !timewiggle`. With a learned
-//!   `timewiggle(...)` the baseline lives in a *parametric* Weibull offset (the
-//!   time basis is `None`) and the offset MUST be applied — the exact opposite
-//!   of the no-timewiggle case, where it must be dropped. No other test drives
-//!   the CLI Weibull+timewiggle predict path, so a change that broke the gate
-//!   (e.g. inverting the condition, or zeroing the offset unconditionally)
-//!   would go uncaught. Here it would collapse the baseline to `S ≈ 1`.
-//!
-//! All three fit through the real `gam fit` Weibull path and predict at the
+//! Both fit through the real `gam fit` Weibull path and predict at the
 //! baseline covariate (`x = 0`), asserting `eta = log H(t)` is linear in `log t`
 //! with slope ≈ the true shape `k` and the survival curve tracks the truth.
 
@@ -275,24 +266,6 @@ fn weibull_cli_predict_left_truncated_entry_baseline_not_double_counted() {
         10.0, // scale
         0.7,  // beta
         4.0,  // delayed entry ~ U(0, 4) with left truncation
-        40.0, // admin censoring
-    );
-}
-
-/// The MIRROR branch of the predict gate: with a learned `timewiggle(...)` the
-/// baseline lives in the parametric Weibull offset (time basis is `None`) and
-/// the offset MUST be applied — the exact opposite of the no-timewiggle case.
-#[test]
-fn weibull_cli_predict_with_timewiggle_baseline_not_double_counted() {
-    assert_weibull_baseline_recovered(
-        "with timewiggle",
-        "Surv(t0,t1,event) ~ x + timewiggle(internal_knots=6)",
-        0x2545_f491_4f6c_dd1d,
-        2500,
-        1.5,  // shape
-        10.0, // scale
-        0.8,  // beta
-        0.0,  // no left truncation
         40.0, // admin censoring
     );
 }

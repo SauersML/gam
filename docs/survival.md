@@ -53,16 +53,19 @@ formula to change it.
 
 `baseline_target=` starts from a parametric hazard: `"weibull"`, `"gompertz"`
 (hazard rises exponentially, as adult mortality does), `"gompertz-makeham"` (the
-same plus a constant), or `"linear"`. A `timewiggle` term lets the data depart
-from it:
+same plus a constant), or `"linear"`. The default model adds a smooth curve in
+log time to it, so the data can depart from it:
 
 ```python
 model = gamfit.fit(
     data,
-    "Surv(time, dead) ~ s(age) + sex + timewiggle(internal_knots=6)",
+    "Surv(time, dead) ~ s(age) + sex",
     baseline_target="gompertz",
 )
 ```
+
+In a location-scale or marginal-slope model, `timewiggle(internal_knots=6)` in the
+formula does that for a baseline other than `"linear"`. The other models refuse it.
 
 `baseline_scale`, `baseline_shape`, `baseline_rate` and `baseline_makeham` set its
 parameters; without them gamfit picks values from the data.

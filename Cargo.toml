@@ -157,7 +157,6 @@ name = "pirls_gpu_bench"
 path = "bench/cargo_benches/pirls_gpu_bench.rs"
 harness = false
 
-
 [profile.release]
 lto = "thin"
 codegen-units = 1

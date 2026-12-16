@@ -18,7 +18,16 @@ per failure, most fundamental first):
     posterior mean ``exp(eta + Var(eta)/2)`` whose exact value is past
     ``DBL_MAX`` (the worker checks it from the fit's own affine design and
     conditional covariance, ``pred_nonfinite_exact``) is ``+inf`` correctly
-    rounded, not a failure;
+    rounded, not a failure. Neither is an upper limit of ``+inf`` for an inverse
+    link where the interval of ``eta`` reaches 0;
+``mean_outside_interval``
+    with an inverse link the posterior mean lies outside its own interval;
+``outside_unit:<phase>``
+    a predicted binomial or beta mean, or a limit of its interval, is below 0 or above 1;
+``scale_off_truth``
+    a ``families`` fit reports a dispersion more than ``families.SCALE_Z_MAX`` standard
+    errors from the generating one, or a non-finite or non-positive one. A typed refusal
+    of a constant response is correct there, not a failure;
 ``reml_mismatch:<fit|refit>_worse``
     both fits certified but their REML/LAML costs differ by more than
     ``reml_tolerance`` - the same model on permuted rows and affinely
@@ -36,6 +45,8 @@ import sys
 from collections import Counter
 from pathlib import Path
 from typing import Any
+
+from . import families
 
 PHASES = (
     "import",
@@ -84,7 +95,7 @@ def _cert_label(info: dict[str, Any]) -> str:
     return f"{outer.get('kind', '?')}/{conv.get('inner_status', '?')}"
 
 
-def _fit_causes(tag: str, info: dict[str, Any] | None) -> list[str]:
+def _fit_causes(kind: str, tag: str, info: dict[str, Any] | None) -> list[str]:
     if info is None:
         return []
     out: list[str] = []
@@ -92,6 +103,8 @@ def _fit_causes(tag: str, info: dict[str, Any] | None) -> list[str]:
         out.append(f"uncertified:{tag}:no_certificate")
     elif info.get("certified") is not True:
         out.append(f"uncertified:{tag}:{_cert_label(info)}")
+    if kind != "additive":
+        return out
     score = _num(info.get("reml_score"))
     if info.get("reml_score") is None:
         out.append(f"nonfinite:{tag}_reml_score({info.get('reml_score_unavailable')})")
@@ -106,6 +119,9 @@ def failure_causes(rec: dict[str, Any]) -> list[str]:
         return ["hang"]
     if status in ("memcap", "crash"):
         return [str(status)]
+    kind = str(rec["kind"])
+    if kind == "families" and families.refused_constant_response(rec):
+        return []
     causes: list[str] = []
     errors: dict[str, str] = rec.get("errors") or {}
     for phase in PHASES:
@@ -113,12 +129,17 @@ def failure_causes(rec: dict[str, Any]) -> list[str]:
             causes.append(f"raise:{phase}:{_fold(errors[phase])}")
     fit_info = rec if "reml_score" in rec or "convergence" in rec else None
     refit_info = rec.get("refit")
-    causes += _fit_causes("fit", fit_info)
-    causes += _fit_causes("refit", refit_info)
+    causes += _fit_causes(kind, "fit", fit_info)
+    causes += _fit_causes(kind, "refit", refit_info)
     if rec.get("pred_finite") is False and rec.get("pred_nonfinite_exact") is not True:
         causes.append("nonfinite:predict")
-    if rec.get("interval_finite") is False:
-        causes.append("nonfinite:interval")
+    causes += rec.get("faults", [])
+    if kind == "families" and rec.get("scale") is not None:
+        scale = _num(rec["scale"])
+        if scale is None or not (math.isfinite(scale) and scale > 0):
+            causes.append("scale_off_truth")
+        elif abs(families.scale_z(rec) or 0.0) > families.SCALE_Z_MAX:
+            causes.append("scale_off_truth")
     if fit_info is not None and refit_info is not None:
         a = _num(fit_info.get("reml_score"))
         b = _num(refit_info.get("reml_score"))
@@ -152,7 +173,8 @@ def load(path: Path) -> list[dict[str, Any]]:
 
 
 def _key(rec: dict[str, Any]) -> str:
-    return f"case{rec['case']}/{rec['family']}/n{rec['n']}"
+    """The worker arguments that rerun this rep."""
+    return f"{rec['kind']} {rec['case']} '{rec['family']}' {rec['n']} {rec['seed']}"
 
 
 def render(records: list[dict[str, Any]]) -> str:
@@ -184,7 +206,7 @@ def render(records: list[dict[str, Any]]) -> str:
     if walls:
         lines += [
             "",
-            "## Wall time per rep (both fits)",
+            "## Wall time per rep",
             "",
             f"median {walls[len(walls) // 2]:.2f}s, max {walls[-1]:.2f}s",
         ]
