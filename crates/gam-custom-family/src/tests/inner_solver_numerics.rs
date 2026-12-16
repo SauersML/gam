@@ -2703,7 +2703,7 @@ pub(crate) fn checked_penalizedobjective_rejects_non_finite_values() {
 }
 
 #[test]
-pub(crate) fn exact_newton_dh_closure_rejects_non_finite_directional_derivative() {
+pub(crate) fn a_non_finite_hessian_drift_is_refused() {
     #[derive(Clone)]
     struct OneBlockNonFiniteJointDhFamily;
 
@@ -2777,10 +2777,10 @@ pub(crate) fn exact_newton_dh_closure_rejects_non_finite_directional_derivative(
     }];
     let synced_states = Arc::new(
         synchronized_states_from_flat_beta(&family, &specs, &states, &array![0.0])
-            .expect("sync states for exact_newton_dh_closure"),
+            .expect("synchronized states"),
     );
-    let compute_dh = exact_newton_dh_closure(&family, synced_states, &specs, 1, false, 1.0, None);
-    let err = compute_dh(&array![1.0]).expect_err("non-finite dH should fail loudly");
+    let drifts = joint_curvature_drifts(&family, &synced_states, &specs, 1, None);
+    let err = (drifts.compute_dh)(&array![1.0]).expect_err("non-finite dH should fail loudly");
     assert!(err.to_string().contains("non-finite"), "unexpected error: {err}");
 }
 

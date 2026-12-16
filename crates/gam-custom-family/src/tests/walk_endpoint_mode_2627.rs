@@ -38,21 +38,6 @@ impl CustomFamily for CountingGaussianFamily {
         self.gaussian
             .diagonalworking_weights_directional_derivative(block_states, block_idx, d_eta)
     }
-
-    fn diagonalworking_weights_second_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        block_idx: usize,
-        d_eta_u: &Array1<f64>,
-        d_eta_v: &Array1<f64>,
-    ) -> Result<Option<Array1<f64>>, String> {
-        self.gaussian.diagonalworking_weights_second_directional_derivative(
-            block_states,
-            block_idx,
-            d_eta_u,
-            d_eta_v,
-        )
-    }
 }
 
 #[test]

@@ -529,10 +529,6 @@ impl CustomFamily for LatentSurvivalFamily {
         )
         .map(Some)
     }
-
-    fn requires_joint_outer_hyper_path(&self) -> bool {
-        true
-    }
 }
 
 impl crate::custom_family::JeffreysArming for LatentBinaryFamily {
@@ -1026,9 +1022,5 @@ impl CustomFamily for LatentBinaryFamily {
             d_beta_flat,
         )
         .map(Some)
-    }
-
-    fn requires_joint_outer_hyper_path(&self) -> bool {
-        true
     }
 }

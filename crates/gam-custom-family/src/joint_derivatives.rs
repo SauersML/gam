@@ -6,104 +6,42 @@
 use super::*;
 use gam_solve::estimate::reml::reml_outer_engine::formed_second_derivative_corrections_applied;
 
-/// Shared `(term1, term2)` second-derivative correction assembly used by both
-/// the borrowed and owned joint derivative providers. `compute_dh` supplies the
-/// drift derivative `D_β H[u_kl]` (term1) and `compute_d2h` the mixed second
-/// derivative `D²_β H[−v_l, −v_k]` (term2); the two are fused into a single
-/// `CompositeHyperOperator`. Returns `None` as soon as either term is absent.
-pub(crate) fn joint_second_derivative_correction_result(
-    compute_dh: &dyn Fn(&Array1<f64>) -> Result<Option<DriftDerivResult>, CustomFamilyError>,
-    compute_d2h: &dyn Fn(
-        &Array1<f64>,
-        &Array1<f64>,
-    ) -> Result<Option<DriftDerivResult>, CustomFamilyError>,
-    v_k: &Array1<f64>,
-    v_l: &Array1<f64>,
-    u_kl: &Array1<f64>,
-) -> Result<Option<DriftDerivResult>, CustomFamilyError> {
-    let Some(term1) = compute_dh(u_kl)? else {
-        return Ok(None);
-    };
-    let neg_v_k = -v_k;
-    let neg_v_l = -v_l;
-    let Some(term2) = compute_d2h(&neg_v_l, &neg_v_k)? else {
-        return Ok(None);
-    };
-    let op = CompositeHyperOperator {
-        dense: None,
-        operators: vec![term1.into_operator(), term2.into_operator()],
-        dim_hint: u_kl.len(),
-    };
-    Ok(Some(DriftDerivResult::Operator(Arc::new(op))))
-}
+/// `D_βH[δ]` along one direction.
+pub(crate) type DriftFn = Arc<
+    dyn Fn(&Array1<f64>) -> Result<Option<DriftDerivResult>, CustomFamilyError> + Send + Sync,
+>;
 
-/// The corrections `D_βH[u_kl] + D²_βH[v_l, v_k]` of
-/// [`joint_second_derivative_correction_result`], each applied to one vector
-/// `x`, from `1 + K` drifts instead of two per triple (`K` distinct `v_k`).
-///
-/// `H` is the exact coefficient Hessian of one scalar objective
-/// (`ExactNewtonJointHessianWorkspace`), so `D_βH` and `D²_βH` are its third
-/// and fourth derivative tensors, symmetric in every slot:
-/// `D_βH[u]x = D_βH[x]u` and `D²_βH[v_l, v_k]x = D²_βH[x, v_k]v_l`. One drift
-/// `D_βH[x]` and one `D²_βH[x, v_k]` per distinct `v_k` then give every
-/// triple, where the operator form costs a full row pass per triple for each
-/// term. `None` when a drift is unavailable, so the caller forms the
-/// operators exactly as before.
-fn symmetric_second_derivative_corrections_applied(
-    compute_dh: &crate::joint_newton::DriftDerivFn<'_>,
-    compute_d2h: &crate::joint_newton::DriftSecondDerivFn<'_>,
-    compute_d2h_many: Option<&crate::joint_newton::DriftSecondDerivManyFn<'_>>,
-    triples: &[(Array1<f64>, Array1<f64>, Array1<f64>)],
-    x: &Array1<f64>,
-) -> Result<Option<Vec<Option<Array1<f64>>>>, CustomFamilyError> {
-    let Some(drift_at_x) = compute_dh(x)? else {
-        return Ok(None);
-    };
-    // Each triple's first response, by its index among the distinct ones.
-    let mut firsts: Vec<&Array1<f64>> = Vec::new();
-    let first_of: Vec<usize> = triples
-        .iter()
-        .map(|(v_k, _, _)| {
-            firsts.iter().position(|first| *first == v_k).unwrap_or_else(|| {
-                firsts.push(v_k);
-                firsts.len() - 1
-            })
-        })
-        .collect();
-    let second_drifts: Vec<Option<DriftDerivResult>> = match compute_d2h_many {
-        Some(many) => {
-            let pairs: Vec<(Array1<f64>, Array1<f64>)> =
-                firsts.iter().map(|v_k| (x.clone(), (*v_k).clone())).collect();
-            many(&pairs)?
-        }
-        None => {
-            use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
-            firsts
-                .par_iter()
-                .map(|v_k| gam_problem::with_nested_parallel(|| compute_d2h(x, v_k)))
-                .collect::<Result<_, CustomFamilyError>>()?
-        }
-    };
-    if second_drifts.len() != firsts.len() {
-        return Err(CustomFamilyError::trial_point(format!(
-            "second-derivative drifts: {} returned for {} directions",
-            second_drifts.len(),
-            firsts.len()
-        )));
-    }
-    let Some(second_drifts) = second_drifts.into_iter().collect::<Option<Vec<_>>>() else {
-        return Ok(None);
-    };
-    Ok(Some(
-        triples
-            .iter()
-            .zip(&first_of)
-            .map(|((_, v_l, u_kl), &first)| {
-                Some(drift_at_x.apply(u_kl) + second_drifts[first].apply(v_l))
-            })
-            .collect(),
-    ))
-}
+/// `D_βH[δ]` along many directions, from one pass over the rows.
+pub(crate) type DriftManyFn = Arc<
+    dyn Fn(&[Array1<f64>]) -> Result<Vec<Option<DriftDerivResult>>, CustomFamilyError>
+        + Send
+        + Sync,
+>;
+
+/// `D²_βH[u, v]` for one pair.
+pub(crate) type SecondDriftFn = Arc<
+    dyn Fn(&Array1<f64>, &Array1<f64>) -> Result<Option<DriftDerivResult>, CustomFamilyError>
+        + Send
+        + Sync,
+>;
+
+/// `D²_βH[u, v]` for many pairs, from one pass over the rows.
+pub(crate) type SecondDriftManyFn = Arc<
+    dyn Fn(&[(Array1<f64>, Array1<f64>)]) -> Result<Vec<Option<DriftDerivResult>>, CustomFamilyError>
+        + Send
+        + Sync,
+>;
+
+/// `tr(Fᵀ·C·F)` of each `(v_k, v_l, u_kl)` triple's second-order correction
+/// `C` against the logdet factor `F` (gam#2922); `None` when unavailable.
+pub(crate) type SecondCorrectionTracesFn = Arc<
+    dyn Fn(
+            &Array2<f64>,
+            &[(Array1<f64>, Array1<f64>, Array1<f64>)],
+        ) -> Result<Option<Vec<f64>>, CustomFamilyError>
+        + Send
+        + Sync,
+>;
 
 /// Fold an optional dense Jeffreys drift into an optional inner drift result,
 /// preserving the inner result's shape (dense stays dense, operator gains a
@@ -131,175 +69,89 @@ fn compose_drift(
     }
 }
 
-impl HessianDerivativeProvider for BorrowedJointDerivProvider<'_> {
-    fn hessian_derivative_correction(
-        &self,
-        v_k: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        Ok(self
-            .hessian_derivative_correction_result(v_k)?
-            .map(|result| result.into_operator().to_dense()))
-    }
+/// The β-derivatives of the likelihood curvature `H` at one mode.
+///
+/// The evaluator hands over `v_k = H⁻¹(A_k β̂)`, and `∂β̂/∂ρ_k = −v_k`. Every closure here
+/// takes the perturbation `δβ` itself, so the provider negates `v_k` before it calls one.
+pub(crate) struct JointDerivProvider {
+    pub(crate) compute_dh: DriftFn,
+    pub(crate) compute_dh_many: Option<DriftManyFn>,
+    pub(crate) compute_d2h: SecondDriftFn,
+    pub(crate) compute_d2h_many: Option<SecondDriftManyFn>,
+    /// The second-order corrections' logdet traces from the workspace's row
+    /// kernels (gam#2922), for the drifts `compute_dh` and `compute_d2h` form.
+    pub(crate) second_correction_traces: Option<SecondCorrectionTracesFn>,
+}
 
-    fn hessian_derivative_correction_result(
-        &self,
-        v_k: &Array1<f64>,
-    ) -> Result<Option<DriftDerivResult>, String> {
-        let neg_v = -v_k;
-        // Display boundary: `HessianDerivativeProvider` (gam-solve) is a
-        // `String`-erroring trait, so the typed error is rendered HERE and
-        // visibly, rather than by a silent blanket `From` (gam#2689).
-        (self.compute_dh)(&neg_v).map_err(|error| error.to_string())
-    }
-
-    fn hessian_derivative_corrections_result(
-        &self,
-        v_ks: &[Array1<f64>],
-    ) -> Result<Vec<Option<DriftDerivResult>>, String> {
-        let neg_vs: Vec<Array1<f64>> = v_ks.iter().map(|v_k| -v_k).collect();
-        if let Some(compute_dh_many) = self.compute_dh_many {
-            compute_dh_many(&neg_vs).map_err(|error| error.to_string())
-        } else {
-            neg_vs
-                .iter()
-                .map(|neg_v| (self.compute_dh)(neg_v).map_err(|error| error.to_string()))
-                .collect()
-        }
-    }
-
-    fn has_batched_hessian_derivative_corrections(&self) -> bool {
-        self.compute_dh_many.is_some()
-    }
-
-    fn hessian_second_derivative_correction(
-        &self,
-        v_k: &Array1<f64>,
-        v_l: &Array1<f64>,
-        u_kl: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        Ok(self
-            .hessian_second_derivative_correction_result(v_k, v_l, u_kl)?
-            .map(|result| result.into_operator().to_dense()))
-    }
-
-    fn hessian_second_derivative_correction_result(
-        &self,
-        v_k: &Array1<f64>,
-        v_l: &Array1<f64>,
-        u_kl: &Array1<f64>,
-    ) -> Result<Option<DriftDerivResult>, String> {
-        joint_second_derivative_correction_result(self.compute_dh, self.compute_d2h, v_k, v_l, u_kl)
-            .map_err(|error| error.to_string())
-    }
-
-    fn hessian_second_derivative_corrections_result(
-        &self,
-        triples: &[(Array1<f64>, Array1<f64>, Array1<f64>)],
-    ) -> Result<Vec<Option<DriftDerivResult>>, String> {
-        // Fast path: family supplied a batched D²H callback that fuses the
-        // per-row scan across all K(K+1)/2 (v_k, v_l, u_kl) triples in one
-        // pass. Pair it with the (also potentially batched) `compute_dh`
-        // term1 walk over `u_kl` directions to keep the (term1, term2)
-        // CompositeHyperOperator semantics that the singular hook produces.
-        if let Some(compute_d2h_many) = self.compute_d2h_many {
-            let u_kls: Vec<Array1<f64>> = triples.iter().map(|(_, _, u_kl)| u_kl.clone()).collect();
-            let term1s = self.hessian_derivative_corrections_result(
-                &u_kls.iter().map(|u| -u).collect::<Vec<_>>(),
-            )?;
-            let pairs: Vec<(Array1<f64>, Array1<f64>)> =
-                triples.iter().map(|(v_k, v_l, _)| (-v_l, -v_k)).collect();
-            let term2s = compute_d2h_many(&pairs).map_err(|error| error.to_string())?;
-            triples
-                .iter()
-                .enumerate()
-                .map(|(idx, (_, _, u_kl))| match (&term1s[idx], &term2s[idx]) {
-                    (Some(t1), Some(t2)) => {
-                        let op = CompositeHyperOperator {
-                            dense: None,
-                            operators: vec![t1.clone().into_operator(), t2.clone().into_operator()],
-                            dim_hint: u_kl.len(),
-                        };
-                        Ok(Some(DriftDerivResult::Operator(Arc::new(op))))
-                    }
-                    _ => Ok(None),
-                })
-                .collect()
-        } else {
-            triples
-                .iter()
-                .map(|(v_k, v_l, u_kl)| {
-                    self.hessian_second_derivative_correction_result(v_k, v_l, u_kl)
-                })
-                .collect()
-        }
-    }
-
-    fn has_batched_hessian_second_derivative_corrections(&self) -> bool {
-        self.compute_d2h_many.is_some()
-    }
-
-    fn hessian_second_derivative_corrections_applied(
+impl JointDerivProvider {
+    /// The corrections `D_βH[u_kl] + D²_βH[v_l, v_k]` of
+    /// [`HessianDerivativeProvider::hessian_second_derivative_correction_result`],
+    /// each applied to one vector `x`, from `1 + K` drifts instead of two per triple (`K` distinct `v_k`).
+    ///
+    /// `H` is the exact coefficient Hessian of one scalar objective
+    /// (`ExactNewtonJointHessianWorkspace`), so `D_βH` and `D²_βH` are its third
+    /// and fourth derivative tensors, symmetric in every slot:
+    /// `D_βH[u]x = D_βH[x]u` and `D²_βH[v_l, v_k]x = D²_βH[x, v_k]v_l`. One drift
+    /// `D_βH[x]` and one `D²_βH[x, v_k]` per distinct `v_k` then give every
+    /// triple, where the operator form costs a full row pass per triple for each
+    /// term. `None` when a drift is unavailable, so the caller forms the
+    /// operators exactly as before.
+    fn symmetric_second_derivative_corrections_applied(
         &self,
         triples: &[(Array1<f64>, Array1<f64>, Array1<f64>)],
         x: &Array1<f64>,
-    ) -> Result<Vec<Option<Array1<f64>>>, String> {
-        match symmetric_second_derivative_corrections_applied(
-            self.compute_dh,
-            self.compute_d2h,
-            self.compute_d2h_many,
-            triples,
-            x,
-        )
-        .map_err(|error| error.to_string())?
-        {
-            Some(applied) => Ok(applied),
-            None => formed_second_derivative_corrections_applied(self, triples, x),
+    ) -> Result<Option<Vec<Option<Array1<f64>>>>, CustomFamilyError> {
+        let Some(drift_at_x) = (self.compute_dh)(x)? else {
+            return Ok(None);
+        };
+        // Each triple's first response, by its index among the distinct ones.
+        let mut firsts: Vec<&Array1<f64>> = Vec::new();
+        let first_of: Vec<usize> = triples
+            .iter()
+            .map(|(v_k, _, _)| {
+                firsts.iter().position(|first| *first == v_k).unwrap_or_else(|| {
+                    firsts.push(v_k);
+                    firsts.len() - 1
+                })
+            })
+            .collect();
+        let second_drifts: Vec<Option<DriftDerivResult>> = match self.compute_d2h_many.as_ref() {
+            Some(many) => {
+                let pairs: Vec<(Array1<f64>, Array1<f64>)> =
+                    firsts.iter().map(|v_k| (x.clone(), (*v_k).clone())).collect();
+                many(&pairs)?
+            }
+            None => {
+                use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
+                firsts
+                    .par_iter()
+                    .map(|v_k| gam_problem::with_nested_parallel(|| (self.compute_d2h)(x, v_k)))
+                    .collect::<Result<_, CustomFamilyError>>()?
+            }
+        };
+        if second_drifts.len() != firsts.len() {
+            return Err(CustomFamilyError::trial_point(format!(
+                "second-derivative drifts: {} returned for {} directions",
+                second_drifts.len(),
+                firsts.len()
+            )));
         }
-    }
-
-    fn has_corrections(&self) -> bool {
-        true
-    }
-
-    fn family_outer_hessian_operator(&self) -> Option<Arc<dyn gam_problem::HessianOperator>> {
-        self.family_outer_hessian_operator.clone()
+        let Some(second_drifts) = second_drifts.into_iter().collect::<Option<Vec<_>>>() else {
+            return Ok(None);
+        };
+        Ok(Some(
+            triples
+                .iter()
+                .zip(&first_of)
+                .map(|((_, v_l, u_kl), &first)| {
+                    Some(drift_at_x.apply(u_kl) + second_drifts[first].apply(v_l))
+                })
+                .collect(),
+        ))
     }
 }
 
-pub(crate) struct OwnedJointDerivProvider {
-    pub(crate) compute_dh: Arc<
-        dyn Fn(&Array1<f64>) -> Result<Option<DriftDerivResult>, CustomFamilyError> + Send + Sync,
-    >,
-    pub(crate) compute_dh_many: Option<
-        Arc<
-            dyn Fn(&[Array1<f64>]) -> Result<Vec<Option<DriftDerivResult>>, CustomFamilyError>
-                + Send
-                + Sync,
-        >,
-    >,
-    pub(crate) compute_d2h: Arc<
-        dyn Fn(&Array1<f64>, &Array1<f64>) -> Result<Option<DriftDerivResult>, CustomFamilyError>
-            + Send
-            + Sync,
-    >,
-    /// Optional batched second-derivative callback. See the matching field on
-    /// `BorrowedJointDerivProvider` for the dispatch contract.
-    pub(crate) compute_d2h_many: Option<
-        Arc<
-            dyn Fn(
-                    &[(Array1<f64>, Array1<f64>)],
-                ) -> Result<Vec<Option<DriftDerivResult>>, CustomFamilyError>
-                + Send
-                + Sync,
-        >,
-    >,
-    /// The second-order corrections' logdet traces from the workspace's row
-    /// kernels (gam#2922), for the drifts `compute_dh` and `compute_d2h` form.
-    pub(crate) second_correction_traces: Option<Arc<DriftSecondCorrectionTracesFn>>,
-    pub(crate) family_outer_hessian_operator: Option<Arc<dyn gam_problem::HessianOperator>>,
-}
-
-impl HessianDerivativeProvider for OwnedJointDerivProvider {
+impl HessianDerivativeProvider for JointDerivProvider {
     fn hessian_derivative_correction(
         &self,
         v_k: &Array1<f64>,
@@ -356,14 +208,17 @@ impl HessianDerivativeProvider for OwnedJointDerivProvider {
         v_l: &Array1<f64>,
         u_kl: &Array1<f64>,
     ) -> Result<Option<DriftDerivResult>, String> {
-        joint_second_derivative_correction_result(
-            &*self.compute_dh,
-            &*self.compute_d2h,
-            v_k,
-            v_l,
-            u_kl,
-        )
-        .map_err(|error| error.to_string())
+        let Some(first) = (self.compute_dh)(u_kl).map_err(|error| error.to_string())? else {
+            return Ok(None);
+        };
+        let second = (self.compute_d2h)(&-v_l, &-v_k).map_err(|error| error.to_string())?;
+        Ok(second.map(|second| {
+            DriftDerivResult::Operator(Arc::new(CompositeHyperOperator {
+                dense: None,
+                operators: vec![first.into_operator(), second.into_operator()],
+                dim_hint: u_kl.len(),
+            }))
+        }))
     }
 
     fn hessian_second_derivative_corrections_result(
@@ -412,14 +267,9 @@ impl HessianDerivativeProvider for OwnedJointDerivProvider {
         triples: &[(Array1<f64>, Array1<f64>, Array1<f64>)],
         x: &Array1<f64>,
     ) -> Result<Vec<Option<Array1<f64>>>, String> {
-        match symmetric_second_derivative_corrections_applied(
-            &*self.compute_dh,
-            &*self.compute_d2h,
-            self.compute_d2h_many.as_deref(),
-            triples,
-            x,
-        )
-        .map_err(|error| error.to_string())?
+        match self
+            .symmetric_second_derivative_corrections_applied(triples, x)
+            .map_err(|error| error.to_string())?
         {
             Some(applied) => Ok(applied),
             None => formed_second_derivative_corrections_applied(self, triples, x),
@@ -458,10 +308,6 @@ impl HessianDerivativeProvider for OwnedJointDerivProvider {
                 second(v, u).map_err(|error| error.to_string())
             }),
         })
-    }
-
-    fn family_outer_hessian_operator(&self) -> Option<Arc<dyn gam_problem::HessianOperator>> {
-        self.family_outer_hessian_operator.clone()
     }
 }
 
@@ -632,9 +478,9 @@ impl<'a> JeffreysHphiAwareJointDerivatives<'a> {
     /// `D_β H_Φ[δ]` along a direction the caller has ALREADY put in `δβ`
     /// convention, with no sign flip applied here.
     ///
-    /// The second-order correction needs this: `joint_second_derivative_correction_result`
-    /// consumes the second mode response `u_kl` UNNEGATED (only the first-order
-    /// `v_k`, `v_l` are flipped), so routing `u_kl` through [`Self::hphi_drift`]
+    /// The second-order correction needs this: [`JointDerivProvider`] consumes
+    /// the second mode response `u_kl` UNNEGATED (only the first-order `v_k`,
+    /// `v_l` are flipped), so routing `u_kl` through [`Self::hphi_drift`]
     /// would silently price `−u_kl`.
     pub(crate) fn hphi_drift_along(
         &self,
@@ -954,12 +800,6 @@ impl HessianDerivativeProvider for JeffreysHphiAwareJointDerivatives<'_> {
                 Ok(compose_drift(inner, drift.pop(), p))
             }),
         })
-    }
-
-    fn family_outer_hessian_operator(&self) -> Option<Arc<dyn gam_problem::HessianOperator>> {
-        // The family operator knows only its own curvature. The unified
-        // callback above composes the active Jeffreys term into the exact Hv.
-        None
     }
 }
 
@@ -1485,12 +1325,12 @@ mod applied_second_corrections_tests {
     fn provider(
         first_calls: Arc<AtomicUsize>,
         second_calls: Arc<AtomicUsize>,
-    ) -> OwnedJointDerivProvider {
+    ) -> JointDerivProvider {
         let (a, w, beta) = design();
         let t = a.dot(&beta);
         let (a1, w1, t1) = (a.clone(), w.clone(), t.clone());
         let (a2, w2, t2) = (a, w, t);
-        OwnedJointDerivProvider {
+        JointDerivProvider {
             compute_dh: Arc::new(move |u: &Array1<f64>| {
                 first_calls.fetch_add(1, Ordering::Relaxed);
                 let au = a1.dot(u);
@@ -1508,7 +1348,6 @@ mod applied_second_corrections_tests {
             }),
             compute_d2h_many: None,
             second_correction_traces: None,
-            family_outer_hessian_operator: None,
         }
     }
 

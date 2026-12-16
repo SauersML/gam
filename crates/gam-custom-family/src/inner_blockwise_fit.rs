@@ -234,32 +234,20 @@ pub(crate) fn exact_joint_mode_curvature_certificate<
 ) -> Result<ExactJointModeCurvatureCertificate, CustomFamilyError> {
     let workspace =
         family.exact_newton_joint_hessian_workspace_with_options(states, specs, options)?;
-    let source = match workspace.as_ref() {
-        Some(workspace) => exact_newton_joint_hessian_source_from_workspace(
-            workspace,
-            total_p,
-            MaterializationIntent::LogdetFactorization,
-            "fresh exact joint-mode curvature certificate",
-        )?,
-        None => None,
-    };
-    let likelihood_hessian = match source {
-        Some(source) => materialize_joint_hessian_source(
-            &source,
-            total_p,
-            "fresh exact joint-mode curvature certificate",
-        )?,
-        None => exact_newton_joint_hessian_symmetrized(
+    let context = "fresh exact joint-mode curvature certificate";
+    let likelihood_hessian = materialize_joint_hessian_source(
+        &joint_likelihood_hessian(
             family,
             states,
             specs,
             total_p,
-            "fresh exact joint-mode curvature certificate",
-        )?
-        .ok_or_else(|| {
-            "fresh exact joint-mode curvature certificate requires a joint Hessian".to_string()
-        })?,
-    };
+            workspace.as_ref(),
+            MaterializationIntent::LogdetFactorization,
+            context,
+        )?,
+        total_p,
+        context,
+    )?;
     let metric = joint_penalty_preconditioner_diag(
         &likelihood_hessian.diag().to_owned(),
         ranges,
@@ -1033,30 +1021,3 @@ fn inner_blockwise_fit_for_product<F: CustomFamily + Clone + Send + Sync + 'stat
     )
 }
 
-/// Borrowed derivative provider for joint models that wraps closures with
-/// non-`'static` lifetimes.
-///
-/// The closures borrow data from the calling stack frame (family, synced states,
-/// specs), so we use borrowed closures with a non-`'static` lifetime.
-/// Instead we borrow the closures and implement `HessianDerivativeProvider` directly.
-///
-/// # Sign convention
-///
-/// The unified evaluator passes `v_k = H⁻¹(A_k β̂)` to `hessian_derivative_correction`.
-/// By the implicit function theorem, `dβ̂/dρ_k = −v_k`. The stored `compute_dh`
-/// expects the actual perturbation direction `δβ`, so we negate `v_k` before calling it.
-pub(crate) struct BorrowedJointDerivProvider<'a> {
-    pub(crate) compute_dh: &'a DriftDerivFn<'a>,
-    pub(crate) compute_dh_many: Option<&'a DriftDerivManyFn<'a>>,
-    pub(crate) compute_d2h: &'a DriftSecondDerivFn<'a>,
-    /// Optional batched second-derivative callback. The unified evaluator's
-    /// outer-Hessian ρ-ρ pair loop precomputes all K(K+1)/2 (v_k, v_l, u_kl)
-    /// triples and calls this once per outer Hessian assembly when set, so
-    /// families that fuse the per-row D²H walk across pairs (e.g. survival
-    /// marginal-slope which scans n rows once per outer eval) replace
-    /// K(K+1)/2 separate row-walks with one. The default `None` falls back
-    /// to the per-pair `compute_d2h` dispatch and preserves the historical
-    /// dispatch cost.
-    pub(crate) compute_d2h_many: Option<&'a DriftSecondDerivManyFn<'a>>,
-    pub(crate) family_outer_hessian_operator: Option<Arc<dyn gam_problem::HessianOperator>>,
-}

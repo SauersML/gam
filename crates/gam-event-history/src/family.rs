@@ -1313,10 +1313,6 @@ impl CustomFamily for EventHistoryFamily {
         Ok(Some(Arc::new(objective::ComputedHessianWorkspace::new(self.clone(), block_states.to_vec()))))
     }
 
-    fn requires_joint_outer_hyper_path(&self) -> bool {
-        true
-    }
-
     fn inner_coefficient_objective_is_globally_convex(&self) -> bool {
         false
     }

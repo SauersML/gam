@@ -409,10 +409,6 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         })
     }
 
-    fn requires_joint_outer_hyper_path(&self) -> bool {
-        true
-    }
-
     fn exact_newton_joint_hessian_workspace(
         &self,
         block_states: &[ParameterBlockState],

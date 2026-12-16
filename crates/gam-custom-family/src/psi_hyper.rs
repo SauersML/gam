@@ -2992,6 +2992,224 @@ pub(crate) fn certify_inner_mode<F: CustomFamily + Clone + Send + Sync + 'static
     Ok(())
 }
 
+/// The pseudo-determinant of each block's penalty, which its value and every derivative in
+/// ρ and ψ read, from the eigenspace of the assembled matrix (#192, #318, #2954).
+fn penalty_logdet_blocks(
+    specs: &[ParameterBlockSpec],
+    per_block: &[Array1<f64>],
+) -> Result<Vec<PenaltyPseudologdet>, CustomFamilyError> {
+    use rayon::iter::{IntoParallelIterator, ParallelIterator};
+    (0..specs.len())
+        .into_par_iter()
+        .map(|b| {
+            let s_lambda = crate::blockwise_solve::block_s_lambda(b, &specs[b], &per_block[b])?;
+            PenaltyPseudologdet::from_assembled(s_lambda, None)
+                .map_err(CustomFamilyError::trial_point)
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// The ψ coordinates of a gradient or Hessian evaluation: their first-order terms, and for a
+/// Hessian the pair and drift callbacks.
+fn psi_coordinate_bundle<F: CustomFamily + Clone + Send + Sync + 'static>(
+    family: &F,
+    specs: &[ParameterBlockSpec],
+    options: &BlockwiseFitOptions,
+    penalty_counts: &[usize],
+    rho_current: &Array1<f64>,
+    hyper_layout: &SharedCustomFamilyHyperLayout,
+    mode: &ModeCurvature,
+    s_logdet_blocks: Option<Vec<PenaltyPseudologdet>>,
+    completion_present: bool,
+    eval_mode: EvalMode,
+) -> Result<ExtCoordBundle, CustomFamilyError> {
+    let states = mode.states.as_slice();
+    // gam#2930: a ψ coordinate moves the Jeffreys completion exactly when the Jeffreys
+    // information depends on ψ.
+    let completion_moves_with_psi = family.joint_jeffreys_information_depends_on_psi();
+    let hessian_beta_independent = !family.exact_newton_joint_hessian_beta_dependent();
+    let psi_workspace = if eval_mode == EvalMode::ValueGradientHessian
+        || family.exact_newton_joint_psi_workspace_for_first_order_terms()
+    {
+        family.exact_newton_joint_psi_workspace_with_options(
+            states,
+            specs,
+            hyper_layout.as_ref(),
+            options,
+        )?
+    } else {
+        None
+    };
+    let jeffreys_psi_workspace = JeffreysPsiWorkspace::for_evaluation(
+        family,
+        states,
+        specs,
+        hyper_layout.as_ref(),
+        options,
+        psi_workspace.as_ref(),
+    )?;
+    let jeffreys_information_workspace =
+        jeffreys_psi_workspace.information_workspace(psi_workspace.as_ref());
+
+    let rho_slice = rho_current
+        .as_slice()
+        .ok_or_else(|| "outer rho vector must be contiguous".to_string())?;
+    let psi_coords = build_psi_hyper_coords(
+        family,
+        states,
+        specs,
+        hyper_layout.as_ref(),
+        &mode.beta,
+        rho_slice,
+        penalty_counts,
+        s_logdet_blocks.as_deref(),
+        hessian_beta_independent,
+        psi_workspace.clone(),
+        &jeffreys_psi_workspace,
+    )?;
+
+    let (ext_ext_fn, rho_ext_fn, drift_fn, contracted_psi_fn, explicit_completion) =
+        if eval_mode == EvalMode::ValueGradientHessian {
+            // EXPLICIT Firth/Jeffreys ψψ VALUE second-derivative context
+            // (gam#1607). Built ONCE and shared by BOTH the per-pair
+            // `ext_ext_fn` and the contracted hook so whichever ψψ Hessian
+            // path the outer solver uses carries the `−∂²_ψΦ` term matching
+            // the gradient term `−∂_ψΦ` from `build_psi_hyper_coords`.
+            // gam#1607 / #901: the explicit-ψ Firth ψψ VALUE second
+            // derivative `−∂²_ψΦ` is the second-order analogue of the
+            // gradient term `−∂_ψΦ`. It is only well-defined when the
+            // Jeffreys information actually carries explicit ψ-dependence
+            // (`H_info ≡ H_joint`, length-scale ψ reshaping the design).
+            // For families whose Jeffreys info is the data Fisher
+            // information `XᵀWX` and whose ψ are penalty hyperparameters
+            // (design `X` fixed → `∂_ψ H_info ≡ 0`), the engine would form
+            // the second derivative from the WRONG perturbation
+            // `∂²_ψ(penalty)`; suppress the context so both the per-pair
+            // and contracted ψψ Hessian paths drop `−∂²_ψΦ` (true value 0),
+            // mirroring the gradient-side gating in `build_psi_hyper_coords`.
+            let jeffreys_ctx = if family.joint_jeffreys_information_depends_on_psi() {
+                build_jeffreys_hphi_ctx(
+                    family,
+                    states,
+                    specs,
+                    hyper_layout.as_ref(),
+                    mode.beta.len(),
+                )?
+            } else {
+                None
+            };
+            let explicit_curvature = prepare_explicit_jeffreys_curvature_drifts(
+                family,
+                states,
+                specs,
+                Arc::clone(hyper_layout),
+                jeffreys_information_workspace.clone(),
+                jeffreys_ctx.as_ref(),
+            )?;
+            let (ext_ext_fn, rho_ext_fn) = build_psi_pair_callbacks(
+                family,
+                states,
+                specs,
+                Arc::clone(hyper_layout),
+                &mode.beta,
+                rho_slice,
+                penalty_counts,
+                s_logdet_blocks.as_deref(),
+                psi_workspace.clone(),
+                jeffreys_psi_workspace.clone(),
+                jeffreys_ctx.clone(),
+                explicit_curvature.clone(),
+            )?;
+            // #740: build the direction-contracted ψψ hook from the same psi
+            // workspace + penalty data the per-pair `ext_ext_fn` uses, so the
+            // matrix-free outer-Hessian operator collapses the `K²` per-pair
+            // ψψ assembly to one combined-direction family row pass per
+            // matvec. `None` (no contracted family kernel) keeps the exact
+            // per-pair `ext_ext_fn` path. Built before the drift callback
+            // moves `psi_workspace`.
+            // gam#2922: the contracted hook prices the Jeffreys ψψ value from the observed
+            // `hessian_psi`, so another information keeps the exact per-pair path, which
+            // reads the family's own information motion.
+            let contracted_psi_workspace = psi_workspace.clone().filter(|_| {
+                jeffreys_ctx.is_none()
+                    || family.joint_jeffreys_information_matches_observed_hessian()
+            });
+            let contracted_psi_fn = build_contracted_psi_hook(
+                specs,
+                Arc::clone(hyper_layout),
+                &mode.beta,
+                rho_slice,
+                penalty_counts,
+                s_logdet_blocks.as_deref(),
+                contracted_psi_workspace,
+                jeffreys_psi_workspace.clone(),
+                jeffreys_ctx,
+                explicit_curvature.clone(),
+            )?;
+            let explicit_completion = explicit_curvature.clone();
+            let drift_fn = build_psi_drift_deriv_callback(
+                family,
+                states,
+                specs,
+                Arc::clone(hyper_layout),
+                hessian_beta_independent,
+                psi_workspace,
+                explicit_curvature,
+            )?;
+            (
+                Some(ext_ext_fn),
+                Some(rho_ext_fn),
+                drift_fn,
+                contracted_psi_fn,
+                explicit_completion,
+            )
+        } else if completion_moves_with_psi && completion_present {
+            // gam#2930: a gradient of a criterion that prices a ψ-moving completion
+            // reads the completion's explicit ψ derivative, from the same explicit
+            // Jeffreys curvature a Hessian evaluation builds.
+            let jeffreys_ctx = build_jeffreys_hphi_ctx(
+                family,
+                states,
+                specs,
+                hyper_layout.as_ref(),
+                mode.beta.len(),
+            )?;
+            let explicit_curvature = prepare_explicit_jeffreys_curvature_drifts(
+                family,
+                states,
+                specs,
+                Arc::clone(hyper_layout),
+                jeffreys_information_workspace.clone(),
+                jeffreys_ctx.as_ref(),
+            )?;
+            (None, None, None, None, explicit_curvature)
+        } else {
+            (None, None, None, None, None)
+        };
+
+    Ok(ExtCoordBundle {
+        completion_psi: explicit_completion
+            .as_ref()
+            .map(|completion| Arc::clone(&completion.completion_psi)),
+        completion_psi_partial: explicit_completion
+            .as_ref()
+            .map(|completion| Arc::clone(&completion.completion_psi_partial)),
+        completion_psi_pair: explicit_completion
+            .as_ref()
+            .and_then(|completion| completion.completion_psi_pair.clone()),
+        completion_beta_psi: explicit_completion
+            .as_ref()
+            .and_then(|completion| completion.completion_beta_psi.clone()),
+        coords: psi_coords,
+        ext_ext_fn,
+        rho_ext_fn,
+        drift_fn,
+        contracted_psi_fn,
+    })
+}
+
 fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
     specs: &[ParameterBlockSpec],
@@ -3030,7 +3248,6 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
         );
     }
 
-    // ── Common setup: inner solve, ridge, refresh, ranges ──
     let include_logdet_h = include_exact_newton_logdet_h(family, options);
     let include_logdet_s = include_exact_newton_logdet_s(family, options);
     let per_block = split_log_lambdas(rho_current, penalty_counts)?;
@@ -3066,1182 +3283,101 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
         &inner,
     )?;
     let ranges = block_param_ranges(specs);
-    let total = ranges.last().map(|(_, e)| *e).unwrap_or(0);
-    // ── Try to obtain a joint Hessian and route through the unified evaluator ──
-    //
-    // When psi_dim > 0, exact Newton is required because the ψ derivative
-    // callbacks use exact Newton trait methods. When psi_dim == 0,
-    // build_joint_hessian_closures handles both exact Newton and surrogate.
-    let cthf_internal_psi_branch_start = std::time::Instant::now();
-    if psi_dim > 0 {
-        log::debug!(
-            "[STAGE] cthf_internal psi_dim={} eval_mode={:?} pre_unified elapsed={:.3}s",
-            psi_dim,
-            eval_mode,
-            cthf_internal_psi_branch_start.elapsed().as_secs_f64(),
-        );
-        // ψ coordinates present: require exact Newton Hessian for consistency
-        // with the psi derivative callbacks.
-        let beta_flat = flatten_state_betas(&inner.block_states, specs);
-        let synced_joint_states = Arc::new(synchronized_states_from_flat_beta(
-            family,
-            specs,
-            &inner.block_states,
-            &beta_flat,
-        )?);
-        let hessian_workspace = match inner.joint_workspace.clone() {
-            Some(workspace) => Some(workspace),
-            None => family.exact_newton_joint_hessian_workspace_with_options(
-                synced_joint_states.as_ref(),
-                specs,
-                options,
-            )?,
-        };
-        // Outer-eval entry: prime per-row jet caches before the ext-coord
-        // par_iter — see `warm_up_outer_caches_for_mode` doc. gam#979: only the
-        // caches this `eval_mode` consumes are primed.
-        if let Some(workspace) = hessian_workspace.as_ref() {
-            workspace.warm_up_outer_caches_for_mode(eval_mode)?;
-        }
-        let (
-            h_joint_unpen,
-            rho_curvature_scale,
-            hessian_logdet_correction,
-            use_outer_curvature_derivatives,
-        ) = if let Some(curvature) = family.exact_newton_outer_curvature(&inner.block_states)? {
-            (
-                JointHessianSource::Dense(symmetrized_square_matrix(
-                    curvature.hessian,
-                    total,
-                    "joint exact-newton Hessian shape mismatch in joint hyper evaluator (rescaled)",
-                )?),
-                curvature.rho_curvature_scale,
-                curvature.hessian_logdet_correction,
-                true,
-            )
-        } else {
-            let h_joint_unpen = if let Some(workspace) = hessian_workspace.as_ref() {
-                exact_newton_joint_hessian_source_from_workspace(
-                    workspace,
-                    total,
-                    MaterializationIntent::OuterEvaluation,
-                    "joint exact-newton operator mismatch in joint hyper evaluator",
-                )?
-            } else {
-                None
-            };
-            (
-                match h_joint_unpen {
-                    Some(source) => Some(source),
-                    None => exact_newton_joint_hessian_symmetrized(
-                        family,
-                        &inner.block_states,
-                        specs,
-                        total,
-                        "joint exact-newton Hessian shape mismatch in joint hyper evaluator",
-                    )
-                    .map(|source| source.map(JointHessianSource::Dense))?,
-                }
-                .ok_or_else(|| -> CustomFamilyError {
-                    "joint exact-newton Hessian unavailable for full [rho, psi] outer calculus"
-                        .to_string()
-                        .into()
-                })?,
-                1.0,
-                0.0,
-                false,
-            )
-        };
-
-        // Build the exact pseudologdet eigenspace for each penalty block so
-        // the value, ψ gradient, ψψ Hessian, and ρψ mixed block all
-        // differentiate the same log|S|_+ objective.
-        let s_logdet_blocks = if include_logdet_s {
-            use rayon::iter::{IntoParallelIterator, ParallelIterator};
-            let block_results: Vec<Result<PenaltyPseudologdet, CustomFamilyError>> = (0..specs
-                .len())
-                .into_par_iter()
-                .map(|b| {
-                    let spec = &specs[b];
-                    // The block curvature every other consumer reads, on the
-                    // roots (#2954).
-                    let s_lambda = crate::blockwise_solve::block_s_lambda(b, spec, &per_block[b])?;
-                    // No metadata-based structural-nullity hint: the
-                    // PenaltyPseudologdet classifier derives the positive
-                    // eigenspace from the assembled spectrum alone (issues
-                    // #192/#318).
-                    PenaltyPseudologdet::from_assembled(s_lambda, None)
-                        .map_err(CustomFamilyError::trial_point)
-                })
-                .collect();
-            let blocks: Result<Vec<_>, _> = block_results.into_iter().collect();
-            Some(blocks?)
-        } else {
-            None
-        };
-
-        let robust_jeffreys_hphi =
-            custom_family_outer_jeffreys_hphi(family, &inner.block_states, specs, &ranges)?;
-        // gam#2930: a ψ coordinate moves the Jeffreys completion exactly when the
-        // Jeffreys information depends on ψ. An active completion already implies the
-        // active reduced information the ψ completion action is built from, so nothing
-        // else is needed. Decided once, before the requested derivative order is looked
-        // at, so value screening and derivative assembly price one criterion.
-        let completion_moves_with_psi = family.joint_jeffreys_information_depends_on_psi();
-        let has_configured_rho_prior = !matches!(rho_prior, gam_problem::RhoPrior::Flat);
-        let batched_gradient_contract_allows_override =
-            batched_outer_gradient_contract_allows_override(
-                robust_jeffreys_hphi
-                    .as_ref()
-                    .map(|(_phi, hphi, _completion)| hphi),
-            );
-        // The batched outer-gradient override produces the ENVELOPE gradient
-        // `objective_θ + ½tr[..] − ½ld_s` only — it omits the KKT-residual
-        // (one-step Newton profile) correction `−coord.gᵀq + ½qᵀ Ḣ q` that the
-        // unified evaluator applies (cost-side `−½rᵀH⁻¹r`, ρ AND ψ gradient
-        // derivatives) whenever the inner solve exits at β̂ with a nonzero KKT
-        // residual `r = ∇_β L_pen(β̂)`. At exact KKT (`r ≈ 0`) the correction is
-        // identically zero and the batched envelope gradient equals the unified
-        // gradient, so the fast path is used. When the inner exit accepts a
-        // non-negligible residual (near-singular blocks), the omitted term is
-        // amplified by `‖H⁻¹‖·‖r‖` and the envelope gradient diverges from the
-        // true derivative of the corrected objective — so fall back to the
-        // unified evaluator (which carries the correction for every coordinate).
-        let inner_kkt_residual_is_negligible = match inner.kkt_residual.as_ref() {
-            None => true,
-            Some(residual) => {
-                let r = residual.as_array();
-                let r_inf = r.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-                // The KKT correction's leading term `−coord.gᵀ(H⁻¹r)` is bounded
-                // by `‖H⁻¹‖·‖coord.g‖·‖r‖`; treat the residual as exact only when
-                // its inf-norm is at the inner solve's own KKT tolerance, so the
-                // fast batched path is taken on well-converged fits and the
-                // unified correction path is taken whenever `r` is materially
-                // nonzero. A residual whose producer attached no tolerance cannot
-                // be certified negligible, so it takes the unified path.
-                match residual.residual_tol() {
-                    Some(tol) => r_inf <= tol,
-                    None => false,
-                }
-            }
-        };
-        let mut batched_gradient_override: Option<Array1<f64>> = None;
-        if !has_configured_rho_prior
-            && batched_gradient_contract_allows_override
-            && inner_kkt_residual_is_negligible
-            && (eval_mode == EvalMode::ValueAndGradient
-                || eval_mode == EvalMode::ValueGradientHessian)
-            && let Some(batch) = family.batched_outer_gradient_terms(
-                synced_joint_states.as_ref(),
-                specs,
-                hyper_layout.as_ref(),
-                rho_current,
-                options,
-                hessian_workspace.clone(),
-            )?
-        {
-            let expected = rho_dim + psi_dim;
-            batched_outer_gradient_terms_match(&batch, expected)?;
-            let mut gradient = Array1::<f64>::zeros(expected);
-            for j in 0..expected {
-                let trace_term = if include_logdet_h {
-                    0.5 * batch.trace_h_inv_hdot[j]
-                } else {
-                    0.0
-                };
-                let det_term = if include_logdet_s {
-                    0.5 * batch.trace_s_pinv_sdot[j]
-                } else {
-                    0.0
-                };
-                gradient[j] = batch.objective_theta[j] + trace_term - det_term;
-            }
-            if eval_mode == EvalMode::ValueGradientHessian {
-                batched_gradient_override = Some(gradient);
-            } else {
-                // gam#3164: the value is priced with the SAME `D_βH` the value-only
-                // screen of this mode used, so the IFT correction's moving-Hessian
-                // log-det response (gam#1395) is in both or in neither. A null
-                // closure here dropped it from this pass alone, and mode selection
-                // then refused the mode because the derivative pass had "changed
-                // profile objective" by exactly that term.
-                let drift_scale = if use_outer_curvature_derivatives {
-                    1.0
-                } else {
-                    rho_curvature_scale
-                };
-                let value_dh = exact_newton_dh_closure(
-                    family,
-                    Arc::clone(&synced_joint_states),
-                    specs,
-                    total,
-                    use_outer_curvature_derivatives,
-                    drift_scale,
-                    hessian_workspace.clone(),
-                );
-                let value_d2h = exact_newton_d2h_closure(
-                    family,
-                    Arc::clone(&synced_joint_states),
-                    specs,
-                    total,
-                    use_outer_curvature_derivatives,
-                    drift_scale,
-                    hessian_workspace.clone(),
-                );
-                let value_only = joint_outer_evaluate(
-                    &inner,
-                    specs,
-                    &per_block,
-                    rho_current,
-                    &beta_flat,
-                    h_joint_unpen,
-                    &ranges,
-                    total,
-                    rho_curvature_scale,
-                    hessian_logdet_correction,
-                    include_logdet_h,
-                    include_logdet_s,
-                    // The batched BMS gradient contracts traces through the
-                    // family's smooth pseudo-logdet operator. Pair it with the
-                    // same scalar value convention; the projected-subspace
-                    // value belongs only to the generic projected-gradient path.
-                    false,
-                    completion_moves_with_psi,
-                    EvalMode::ValueOnly,
-                    options,
-                    gam_problem::RhoPrior::Flat,
-                    family.pseudo_logdet_mode(),
-                    &value_dh,
-                    None,
-                    &value_d2h,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    robust_jeffreys_hphi.clone(),
-                    None,
-                )?;
-                return Ok(OuterObjectiveEvalResult {
-                    objective: value_only.objective,
-                    criterion_components: value_only.criterion_components,
-                    gradient,
-                    outer_hessian: gam_problem::HessianValue::Unavailable,
-                    warm_start: value_only.warm_start,
-                    inner_converged: inner.converged,
-                    hyper_values: hyper_layout.values().clone(),
-                    ext_mode_response_cols: None,
-                    psi_scores: None,
-                    criterion_rank: value_only.criterion_rank,
-                    incumbent_mode_excess: None,
-                    inner_mode_fold: value_only.inner_mode_fold,
-                    inner: inner.clone(),
-                });
-            }
-        }
-
-        // Build ψ HyperCoords, pair callbacks, and drift derivative callback.
-        let hessian_beta_independent = !family.exact_newton_joint_hessian_beta_dependent();
-        let psi_workspace = if eval_mode != EvalMode::ValueOnly
-            && (eval_mode == EvalMode::ValueGradientHessian
-                || family.exact_newton_joint_psi_workspace_for_first_order_terms())
-        {
-            family.exact_newton_joint_psi_workspace_with_options(
-                synced_joint_states.as_ref(),
-                specs,
-                hyper_layout.as_ref(),
-                options,
-            )?
-        } else {
-            None
-        };
-        let jeffreys_psi_workspace = JeffreysPsiWorkspace::for_evaluation(
-            family,
-            synced_joint_states.as_ref(),
-            specs,
-            hyper_layout.as_ref(),
-            options,
-            psi_workspace.as_ref(),
-        )?;
-        let jeffreys_information_workspace =
-            jeffreys_psi_workspace.information_workspace(psi_workspace.as_ref());
-
-        let rho_slice = rho_current
-            .as_slice()
-            .ok_or_else(|| "outer rho vector must be contiguous".to_string())?;
-        let ext_bundle = if eval_mode == EvalMode::ValueOnly {
-            None
-        } else {
-            let psi_coords = build_psi_hyper_coords(
-                family,
-                synced_joint_states.as_ref(),
-                specs,
-                hyper_layout.as_ref(),
-                &beta_flat,
-                rho_slice,
-                penalty_counts,
-                s_logdet_blocks.as_deref(),
-                hessian_beta_independent,
-                psi_workspace.clone(),
-                &jeffreys_psi_workspace,
-            )?;
-
-            let (ext_ext_fn, rho_ext_fn, drift_fn, contracted_psi_fn, explicit_completion) =
-                if eval_mode == EvalMode::ValueGradientHessian {
-                    // EXPLICIT Firth/Jeffreys ψψ VALUE second-derivative context
-                    // (gam#1607). Built ONCE and shared by BOTH the per-pair
-                    // `ext_ext_fn` and the contracted hook so whichever ψψ Hessian
-                    // path the outer solver uses carries the `−∂²_ψΦ` term matching
-                    // the gradient term `−∂_ψΦ` from `build_psi_hyper_coords`.
-                    // gam#1607 / #901: the explicit-ψ Firth ψψ VALUE second
-                    // derivative `−∂²_ψΦ` is the second-order analogue of the
-                    // gradient term `−∂_ψΦ`. It is only well-defined when the
-                    // Jeffreys information actually carries explicit ψ-dependence
-                    // (`H_info ≡ H_joint`, length-scale ψ reshaping the design).
-                    // For families whose Jeffreys info is the data Fisher
-                    // information `XᵀWX` and whose ψ are penalty hyperparameters
-                    // (design `X` fixed → `∂_ψ H_info ≡ 0`), the engine would form
-                    // the second derivative from the WRONG perturbation
-                    // `∂²_ψ(penalty)`; suppress the context so both the per-pair
-                    // and contracted ψψ Hessian paths drop `−∂²_ψΦ` (true value 0),
-                    // mirroring the gradient-side gating in `build_psi_hyper_coords`.
-                    let jeffreys_ctx = if family.joint_jeffreys_information_depends_on_psi() {
-                        build_jeffreys_hphi_ctx(
-                            family,
-                            synced_joint_states.as_ref(),
-                            specs,
-                            hyper_layout.as_ref(),
-                            beta_flat.len(),
-                        )?
-                    } else {
-                        None
-                    };
-                    let explicit_curvature = prepare_explicit_jeffreys_curvature_drifts(
-                        family,
-                        synced_joint_states.as_ref(),
-                        specs,
-                        Arc::clone(&hyper_layout),
-                        jeffreys_information_workspace.clone(),
-                        jeffreys_ctx.as_ref(),
-                    )?;
-                    let (ext_ext_fn, rho_ext_fn) = build_psi_pair_callbacks(
-                        family,
-                        synced_joint_states.as_ref(),
-                        specs,
-                        Arc::clone(&hyper_layout),
-                        &beta_flat,
-                        rho_slice,
-                        penalty_counts,
-                        s_logdet_blocks.as_deref(),
-                        psi_workspace.clone(),
-                        jeffreys_psi_workspace.clone(),
-                        jeffreys_ctx.clone(),
-                        explicit_curvature.clone(),
-                    )?;
-                    // #740: build the direction-contracted ψψ hook from the same psi
-                    // workspace + penalty data the per-pair `ext_ext_fn` uses, so the
-                    // matrix-free outer-Hessian operator collapses the `K²` per-pair
-                    // ψψ assembly to one combined-direction family row pass per
-                    // matvec. `None` (no contracted family kernel) keeps the exact
-                    // per-pair `ext_ext_fn` path. Built before the drift callback
-                    // moves `psi_workspace`.
-                    // gam#2922: the contracted hook prices the Jeffreys ψψ value from the observed
-                    // `hessian_psi`, so another information keeps the exact per-pair path, which
-                    // reads the family's own information motion.
-                    let contracted_psi_workspace = psi_workspace.clone().filter(|_| {
-                        jeffreys_ctx.is_none()
-                            || family.joint_jeffreys_information_matches_observed_hessian()
-                    });
-                    let contracted_psi_fn = build_contracted_psi_hook(
-                        specs,
-                        Arc::clone(&hyper_layout),
-                        &beta_flat,
-                        rho_slice,
-                        penalty_counts,
-                        s_logdet_blocks.as_deref(),
-                        contracted_psi_workspace,
-                        jeffreys_psi_workspace.clone(),
-                        jeffreys_ctx,
-                        explicit_curvature.clone(),
-                    )?;
-                    let explicit_completion = explicit_curvature.clone();
-                    let drift_fn = build_psi_drift_deriv_callback(
-                        family,
-                        synced_joint_states.as_ref(),
-                        specs,
-                        Arc::clone(&hyper_layout),
-                        hessian_beta_independent,
-                        psi_workspace,
-                        explicit_curvature,
-                    )?;
-                    (
-                        Some(ext_ext_fn),
-                        Some(rho_ext_fn),
-                        drift_fn,
-                        contracted_psi_fn,
-                        explicit_completion,
-                    )
-                } else if completion_moves_with_psi
-                    && robust_jeffreys_hphi
-                        .as_ref()
-                        .is_some_and(|(_phi, _hphi, completion)| completion.is_some())
-                {
-                    // gam#2930: a gradient of a criterion that prices a ψ-moving completion
-                    // reads the completion's explicit ψ derivative, from the same explicit
-                    // Jeffreys curvature a Hessian evaluation builds.
-                    let jeffreys_ctx = build_jeffreys_hphi_ctx(
-                        family,
-                        synced_joint_states.as_ref(),
-                        specs,
-                        hyper_layout.as_ref(),
-                        beta_flat.len(),
-                    )?;
-                    let explicit_curvature = prepare_explicit_jeffreys_curvature_drifts(
-                        family,
-                        synced_joint_states.as_ref(),
-                        specs,
-                        Arc::clone(&hyper_layout),
-                        jeffreys_information_workspace.clone(),
-                        jeffreys_ctx.as_ref(),
-                    )?;
-                    (None, None, None, None, explicit_curvature)
-                } else {
-                    (None, None, None, None, None)
-                };
-
-            Some(ExtCoordBundle {
-                completion_psi: explicit_completion
-                    .as_ref()
-                    .map(|completion| Arc::clone(&completion.completion_psi)),
-                completion_psi_partial: explicit_completion
-                    .as_ref()
-                    .map(|completion| Arc::clone(&completion.completion_psi_partial)),
-                completion_psi_pair: explicit_completion
-                    .as_ref()
-                    .and_then(|completion| completion.completion_psi_pair.clone()),
-                completion_beta_psi: explicit_completion
-                    .as_ref()
-                    .and_then(|completion| completion.completion_beta_psi.clone()),
-                coords: psi_coords,
-                ext_ext_fn,
-                rho_ext_fn,
-                drift_fn,
-                contracted_psi_fn,
-            })
-        };
-
-        // Build derivative provider for the ρ coordinates (D_β H[v]).
-        let compute_dh = exact_newton_dh_closure(
-            family,
-            Arc::clone(&synced_joint_states),
-            specs,
-            total,
-            use_outer_curvature_derivatives,
-            if use_outer_curvature_derivatives {
-                1.0
-            } else {
-                rho_curvature_scale
-            },
-            hessian_workspace.clone(),
-        );
-        let compute_dh_many = if use_outer_curvature_derivatives {
-            None
-        } else {
-            exact_newton_dh_many_closure(rho_curvature_scale, hessian_workspace.clone())
-        };
-        let compute_d2h = exact_newton_d2h_closure(
-            family,
-            Arc::clone(&synced_joint_states),
-            specs,
-            total,
-            use_outer_curvature_derivatives,
-            if use_outer_curvature_derivatives {
-                1.0
-            } else {
-                rho_curvature_scale
-            },
-            hessian_workspace.clone(),
-        );
-        let owned_compute_dh = exact_newton_dh_closure_owned(
-            family.clone(),
-            Arc::clone(&synced_joint_states),
-            specs.to_vec(),
-            total,
-            use_outer_curvature_derivatives,
-            if use_outer_curvature_derivatives {
-                1.0
-            } else {
-                rho_curvature_scale
-            },
-            hessian_workspace.clone(),
-        );
-        let owned_compute_dh_many = if use_outer_curvature_derivatives {
-            None
-        } else {
-            exact_newton_dh_many_closure_owned(rho_curvature_scale, hessian_workspace.clone())
-        };
-        let owned_compute_d2h = exact_newton_d2h_closure_owned(
-            family.clone(),
-            Arc::clone(&synced_joint_states),
-            specs.to_vec(),
-            total,
-            use_outer_curvature_derivatives,
-            if use_outer_curvature_derivatives {
-                1.0
-            } else {
-                rho_curvature_scale
-            },
-            hessian_workspace.clone(),
-        );
-        let compute_d2h_many = if use_outer_curvature_derivatives {
-            None
-        } else {
-            exact_newton_d2h_many_closure(rho_curvature_scale, hessian_workspace.clone())
-        };
-        let owned_compute_d2h_many = if use_outer_curvature_derivatives {
-            None
-        } else {
-            exact_newton_d2h_many_closure_owned(rho_curvature_scale, hessian_workspace.clone())
-        };
-        let owned_second_correction_traces = if use_outer_curvature_derivatives {
-            None
-        } else {
-            exact_newton_second_correction_traces_closure_owned(
-                rho_curvature_scale,
-                hessian_workspace.clone(),
-            )
-        };
-
-        // Route through the unified path (joint_outer_evaluate → reml_laml_evaluate).
-        let mut eval_result = joint_outer_evaluate(
-            &inner,
-            specs,
-            &per_block,
-            rho_current,
-            &beta_flat,
-            h_joint_unpen,
-            &ranges,
-            total,
-            rho_curvature_scale,
-            hessian_logdet_correction,
-            include_logdet_h,
-            include_logdet_s,
-            // ψ-bearing generic path (matern/duchon marginal-slope kernel
-            // length-scales): use the projected #752 generalized determinant when
-            // this call owns all derivatives. If a batched first-order override
-            // is pending, pair its smooth spectral gradient with the same smooth
-            // pseudo-logdet scalar/Hessian convention.
-            if batched_gradient_override.is_some() {
-                false
-            } else {
-                family.use_projected_penalty_logdet()
-            },
-            completion_moves_with_psi,
-            eval_mode,
-            options,
-            rho_prior.clone(),
-            family.pseudo_logdet_mode(),
-            &compute_dh,
-            compute_dh_many.as_deref(),
-            &compute_d2h,
-            compute_d2h_many.as_deref(),
-            Some(owned_compute_dh),
-            owned_compute_dh_many,
-            Some(owned_compute_d2h),
-            owned_compute_d2h_many,
-            owned_second_correction_traces,
-            ext_bundle,
-            None,
-            custom_family_batched_outer_hessian_operator(
-                family,
-                synced_joint_states.as_ref(),
-                specs,
-                hyper_layout.as_ref(),
-                rho_current,
-                hessian_workspace.clone(),
-                eval_mode,
-            )?,
-            robust_jeffreys_hphi,
-            custom_family_outer_jeffreys_hphi_drift_batched(
-                family,
-                &inner.block_states,
-                specs,
-                &ranges,
-            )?,
-        )?;
-        if let Some(gradient) = batched_gradient_override {
-            eval_result.gradient = gradient;
-        }
-        eval_result.hyper_values = hyper_layout.values().clone();
-
-        // The unified evaluator produces gradient/Hessian of size (rho_dim + psi_dim),
-        // with ρ coordinates first and ψ coordinates appended — matching the expected
-        // output order of CustomFamilyJointHyperResult.
-        log::debug!(
-            "[STAGE] cthf_internal psi_dim={} eval_mode={:?} post_unified elapsed={:.3}s",
-            psi_dim,
-            eval_mode,
-            cthf_internal_psi_branch_start.elapsed().as_secs_f64(),
-        );
-        return Ok(eval_result);
-    }
-
-    // ── ρ-only path (psi_dim == 0): route through unified evaluator ──
-    //
-    // Batched fast-path: if the family overrides `batched_outer_gradient_terms`,
-    // factor H once at the family level and amortize all K trace computations in
-    // a single streaming pass. Runs in both `ValueAndGradient` and
-    // `ValueGradientHessian` modes; in VGH the Hessian still flows through the
-    // standard joint_outer_evaluate path below and only the gradient is
-    // replaced. See `BatchedOuterGradientTerms`. The replacement is permitted
-    // only when it differentiates the same objective: if robust Jeffreys
-    // curvature is nonzero, the unified H_phi-aware evaluator owns the gradient.
-    let has_configured_rho_prior = !matches!(rho_prior, gam_problem::RhoPrior::Flat);
+    let mode = ModeCurvature::at(family, &inner, specs, options)?;
     let robust_jeffreys_hphi =
         custom_family_outer_jeffreys_hphi(family, &inner.block_states, specs, &ranges)?;
-    let batched_gradient_contract_allows_override = batched_outer_gradient_contract_allows_override(
-        robust_jeffreys_hphi
-            .as_ref()
-            .map(|(_phi, hphi, _completion)| hphi),
-    );
-    let mut batched_gradient_override: Option<Array1<f64>> = None;
-    if !has_configured_rho_prior
-        && batched_gradient_contract_allows_override
-        && (eval_mode == EvalMode::ValueAndGradient || eval_mode == EvalMode::ValueGradientHessian)
-    {
-        let beta_flat_for_batch = flatten_state_betas(&inner.block_states, specs);
-        let synced_states_for_batch = synchronized_states_from_flat_beta(
-            family,
-            specs,
-            &inner.block_states,
-            &beta_flat_for_batch,
-        )?;
-        let workspace_for_batch = match inner.joint_workspace.clone() {
-            Some(workspace) => Some(workspace),
-            None => family.exact_newton_joint_hessian_workspace_with_options(
-                &synced_states_for_batch,
-                specs,
-                options,
-            )?,
-        };
-        if let Some(batch) = family.batched_outer_gradient_terms(
-            &synced_states_for_batch,
-            specs,
-            hyper_layout.as_ref(),
-            rho_current,
-            options,
-            workspace_for_batch.clone(),
-        )? {
-            let expected = rho_dim + psi_dim;
-            batched_outer_gradient_terms_match(&batch, expected)?;
-            if let Some(joint_bundle_value_only) = build_joint_hessian_closures(
-                family,
-                &inner.block_states,
-                specs,
-                total,
-                options,
-                inner.joint_workspace.clone(),
-                // The bundle's directional closures feed only the
-                // `EvalMode::ValueOnly` `joint_outer_evaluate` below — the
-                // gradient is supplied by the family's batched terms — so
-                // no directional jet cache needs priming (gam#979).
-                EvalMode::ValueOnly,
-            )?
-            {
-                let mut gradient = Array1::<f64>::zeros(expected);
-                for j in 0..expected {
-                    let trace_term = if include_logdet_h {
-                        0.5 * batch.trace_h_inv_hdot[j]
-                    } else {
-                        0.0
-                    };
-                    let det_term = if include_logdet_s {
-                        0.5 * batch.trace_s_pinv_sdot[j]
-                    } else {
-                        0.0
-                    };
-                    gradient[j] = batch.objective_theta[j] + trace_term - det_term;
-                }
-                if eval_mode == EvalMode::ValueGradientHessian {
-                    batched_gradient_override = Some(gradient);
-                } else {
-                    let JointHessianBundle {
-                        source: h_joint_unpen,
-                        beta_flat,
-                        compute_dh,
-                        compute_dh_many,
-                        compute_d2h,
-                        compute_d2h_many,
-                        owned_compute_dh: _,
-                        owned_compute_dh_many: _,
-                        owned_compute_d2h: _,
-                        owned_compute_d2h_many: _,
-                        owned_second_correction_traces: _,
-                        rho_curvature_scale,
-                        hessian_logdet_correction,
-                    } = joint_bundle_value_only;
-                    let value_only = joint_outer_evaluate(
-                        &inner,
-                        specs,
-                        &per_block,
-                        rho_current,
-                        &beta_flat,
-                        h_joint_unpen,
-                        &ranges,
-                        total,
-                        rho_curvature_scale,
-                        hessian_logdet_correction,
-                        include_logdet_h,
-                        include_logdet_s,
-                        // VALUE/GRADIENT CONSISTENCY: this `value_only` is paired
-                        // with the family's BATCHED gradient (computed just above),
-                        // which evaluates the logdet derivative through the
-                        // family's `pseudo_logdet_mode` spectral operator (Smooth
-                        // `r_ε` for BMS) — an internally exact antiderivative pair
-                        // (value `log r_ε`, gradient `φ'=r_ε'/r_ε`). The value must
-                        // therefore use the SAME spectral convention, NOT the
-                        // projected #752 generalized determinant, or value and the
-                        // batched gradient would describe different objectives under
-                        // rank deficiency. The projected determinant is used on the
-                        // non-batched path (the ψ-bearing matern marginal-slope
-                        // route, gam#808/#787), where joint_outer_evaluate produces
-                        // a matched projected value AND gradient in one call.
-                        false,
-                        false,
-                        EvalMode::ValueOnly,
-                        options,
-                        gam_problem::RhoPrior::Flat,
-                        family.pseudo_logdet_mode(),
-                        compute_dh.as_ref(),
-                        compute_dh_many.as_deref(),
-                        compute_d2h.as_ref(),
-                        compute_d2h_many.as_deref(),
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        robust_jeffreys_hphi.clone(),
-                        // ValueOnly: the gradient is supplied separately below, so
-                        // the H_Φ mode-response drift (a gradient-only term) is not
-                        // needed here.
-                        None,
-                    )?;
-                    return Ok(OuterObjectiveEvalResult {
-                        objective: value_only.objective,
-                        criterion_components: value_only.criterion_components,
-                        gradient,
-                        outer_hessian: gam_problem::HessianValue::Unavailable,
-                        warm_start: value_only.warm_start,
-                        inner_converged: inner.converged,
-                        hyper_values: hyper_layout.values().clone(),
-                        ext_mode_response_cols: None,
-                        psi_scores: None,
-                        criterion_rank: value_only.criterion_rank,
-                        incumbent_mode_excess: None,
-                        inner_mode_fold: value_only.inner_mode_fold,
-                        inner: inner.clone(),
-                    });
-                }
-            }
-        }
-    }
-
-    // Try build_joint_hessian_closures which handles both exact Newton and
-    // surrogate Hessian sources, then call joint_outer_evaluate with no
-    // extended coordinates.
-    if let Some(joint_bundle) = build_joint_hessian_closures(
-        family,
-        &inner.block_states,
-        specs,
-        total,
-        options,
-        inner.joint_workspace.clone(),
-        // gam#979: this bundle drives the unified evaluator at the caller's
-        // requested `eval_mode`, so prime exactly the directional caches that
-        // mode consumes (none for value-only line-search / seed-screen probes,
-        // third-only for the first-order gradient, both for the outer Hessian).
-        eval_mode,
-    )? {
-        let JointHessianBundle {
-            source: h_joint_unpen,
-            beta_flat,
-            compute_dh,
-            compute_dh_many,
-            compute_d2h,
-            compute_d2h_many,
-            owned_compute_dh,
-            owned_compute_dh_many,
-            owned_compute_d2h,
-            owned_compute_d2h_many,
-            owned_second_correction_traces,
-            rho_curvature_scale,
-            hessian_logdet_correction,
-        } = joint_bundle;
-        let eval_result = joint_outer_evaluate(
-            &inner,
-            specs,
-            &per_block,
-            rho_current,
-            &beta_flat,
-            h_joint_unpen,
-            &ranges,
-            total,
-            rho_curvature_scale,
-            hessian_logdet_correction,
-            include_logdet_h,
-            include_logdet_s,
-            // VALUE/GRADIENT CONSISTENCY: when a batched (Smooth-mode) gradient
-            // override is pending, it will replace `eval_result.gradient` below,
-            // so the value (and outer Hessian) here must use the SAME spectral
-            // convention as that gradient — the family's `pseudo_logdet_mode`
-            // (Smooth `r_ε`), NOT the projected #752 generalized determinant. The
-            // projected determinant is used only when no batched override is
-            // active (the ψ-bearing matern marginal-slope route, gam#808/#787),
-            // where this call produces a matched projected value+gradient+Hessian.
-            if batched_gradient_override.is_some() {
-                false
-            } else {
-                family.use_projected_penalty_logdet()
-            },
-            false,
-            eval_mode,
-            options,
-            rho_prior.clone(),
-            family.pseudo_logdet_mode(),
-            compute_dh.as_ref(),
-            compute_dh_many.as_deref(),
-            compute_d2h.as_ref(),
-            compute_d2h_many.as_deref(),
-            owned_compute_dh,
-            owned_compute_dh_many,
-            owned_compute_d2h,
-            owned_compute_d2h_many,
-            owned_second_correction_traces,
-            None, // no ext_coords when psi_dim == 0
-            None,
-            custom_family_batched_outer_hessian_operator(
-                family,
-                &inner.block_states,
+    // A family that contracts every gradient trace in one pass over its rows supplies the
+    // whole gradient, where it differentiates the same objective: no prior on ρ, no
+    // Jeffreys curvature, and a mode at its own KKT tolerance. Its terms are the envelope's;
+    // the correction `−gᵀq + ½qᵀḢq` for a residual `r = Hq` left at the mode belongs to the
+    // evaluator below, and `‖H⁻¹‖` can make it large.
+    let at_kkt_tolerance = inner.kkt_residual.as_ref().is_none_or(|residual| {
+        residual
+            .residual_tol()
+            .is_some_and(|tol| residual.as_array().iter().all(|entry| entry.abs() <= tol))
+    });
+    let batched_gradient = if eval_mode != EvalMode::ValueOnly
+        && matches!(rho_prior, gam_problem::RhoPrior::Flat)
+        && at_kkt_tolerance
+        && batched_outer_gradient_contract_allows_override(
+            robust_jeffreys_hphi.as_ref().map(|(_, hphi, _)| hphi),
+        ) {
+        family
+            .batched_outer_gradient_terms(
+                &mode.states,
                 specs,
                 hyper_layout.as_ref(),
                 rho_current,
-                inner.joint_workspace.clone(),
-                eval_mode,
-            )?,
-            robust_jeffreys_hphi,
-            custom_family_outer_jeffreys_hphi_drift_batched(
-                family,
-                &inner.block_states,
-                specs,
-                &ranges,
-            )?,
-        )?;
-
-        let mut eval_result = eval_result;
-        if let Some(batched_grad) = batched_gradient_override.take()
-            && batched_grad.len() == eval_result.gradient.len()
-        {
-            eval_result.gradient = batched_grad;
-        }
-        eval_result.hyper_values = hyper_layout.values().clone();
-        return Ok(eval_result);
-    }
-
-    // Joint Hessian unavailable via either exact Newton or surrogate.
-    // The generic fallback is only mathematically defensible for single-block
-    // families — multi-block families with coupled likelihood curvature require
-    // the joint path.
-    if family.requires_joint_outer_hyper_path() {
-        return Err(
-            "outer hyper-derivative evaluation requires a joint exact path for this family"
-                .to_string()
-                .into(),
-        );
-    }
-
-    // Generic fallback: single-block only. Extract the per-block Hessian and
-    // route through joint_outer_evaluate with the single block as the "joint"
-    // system.
-    if specs.len() != 1 {
-        return Err(
-            "generic outer fallback is only valid for single-block families; multi-block families must provide a joint outer path"
-                .to_string()
-                .into(),
-        );
-    }
-    let eval = family.evaluate(&inner.block_states)?;
-    let b = 0;
-    let spec = &specs[b];
-    let work = &eval.blockworking_sets[b];
-    let p = spec.design.ncols();
-    let mut diagonal_design = None::<DesignMatrix>;
-    let h_joint_unpen = match work {
-        BlockWorkingSet::Diagonal {
-            working_response: _,
-            working_weights,
-        }
-        | BlockWorkingSet::NaturalDiagonal {
-            observed_curvature: working_weights,
-            ..
-        } => with_block_geometry(family, &inner.block_states, spec, b, |x_dyn, _| {
-            diagonal_design = Some(x_dyn.clone());
-            weighted_normal_equations(x_dyn, working_weights)
-        })?,
-        BlockWorkingSet::ExactNewton {
-            gradient: _,
-            hessian,
-        } => {
-            if hessian.nrows() != p || hessian.ncols() != p {
-                crate::bail_dim_custom!(
-                    "block {b} exact-newton Hessian shape mismatch in outer gradient: got {}x{}, expected {}x{}",
-                    hessian.nrows(),
-                    hessian.ncols(),
-                    p,
-                    p
-                );
-            }
-            hessian.to_dense()
-        }
+                options,
+                mode.workspace.clone(),
+            )?
+            .map(|batch| {
+                batched_outer_gradient_terms_match(&batch, rho_dim + psi_dim)?;
+                let mut gradient = batch.objective_theta;
+                if include_logdet_h {
+                    gradient.scaled_add(0.5, &batch.trace_h_inv_hdot);
+                }
+                if include_logdet_s {
+                    gradient.scaled_add(-0.5, &batch.trace_s_pinv_sdot);
+                }
+                Ok::<_, CustomFamilyError>(gradient)
+            })
+            .transpose()?
+    } else {
+        None
     };
-
-    let beta_flat = inner.block_states[b].beta.clone();
-
-    // Build a derivative provider that computes D_β H_L[direction] on demand.
-    let compute_dh =
-        |direction: &Array1<f64>| -> Result<Option<DriftDerivResult>, CustomFamilyError> {
-            if !include_logdet_h {
-                return Ok(None);
-            }
-            match work {
-                BlockWorkingSet::ExactNewton { .. } => {
-                    match family.exact_newton_hessian_directional_derivative(
-                        &inner.block_states,
-                        b,
-                        direction,
-                    )? {
-                        Some(h_exact) => {
-                            Ok(Some(DriftDerivResult::Dense(symmetrized_square_matrix(
-                                h_exact,
-                                p,
-                                &format!("block {b} exact-newton dH shape mismatch"),
-                            )?)))
-                        }
-                        None => Err(CustomFamilyError::UnsupportedConfiguration {
-                            reason: format!(
-                                "missing exact-newton dH callback for block {b} while REML gradient requires H_beta term"
-                            ),
-                        }),
-                    }
-                }
-                BlockWorkingSet::Diagonal {
-                    working_response: _,
-                    working_weights,
-                }
-                | BlockWorkingSet::NaturalDiagonal {
-                    observed_curvature: working_weights,
-                    ..
-                } => {
-                    let x_dyn = diagonal_design.as_ref().ok_or_else(|| {
-                        format!("missing dynamic design for block {b} diagonal correction")
-                    })?;
-                    let n = x_dyn.nrows();
-
-                    let mut d_eta = x_dyn.matrixvectormultiply(direction);
-                    let geom = family.block_geometry_directional_derivative(
-                        &inner.block_states,
-                        b,
-                        spec,
-                        direction,
-                    )?;
-                    let mut d_design = None;
-
-                    if let Some(geom_dir) = geom {
-                        d_eta += &geom_dir.d_offset;
-                        if let Some(dx) = geom_dir.d_design {
-                            d_eta += &dx.dot(&beta_flat);
-                            d_design = Some(dx);
-                        }
-                    }
-
-                    let dw = family
-                    .diagonalworking_weights_directional_derivative(
-                        &inner.block_states,
-                        b,
-                        &d_eta,
-                    )?
-                    .ok_or_else(|| {
-                        format!(
-                            "missing diagonal dW callback for block {b} while REML gradient requires H_beta term"
-                        )
-                    })?;
-                    if dw.len() != n {
-                        return Err(CustomFamilyError::DimensionMismatch {
-                            reason: format!(
-                                "block {b} diagonal dW length mismatch: got {}, expected {}",
-                                dw.len(),
-                                n
-                            ),
-                        });
-                    }
-                    let correction_mat = diagonal_block_hessian_drift(
-                        x_dyn,
-                        &dw,
-                        d_design.as_ref().map(|dx| (dx, working_weights)),
-                    )?;
-                    Ok(Some(DriftDerivResult::Dense(correction_mat)))
-                }
-            }
-        };
-
-    // Build a derivative provider that computes D²_β H_L[u, v] on demand.
-    let compute_d2h = |u: &Array1<f64>,
-                       v: &Array1<f64>|
-     -> Result<Option<DriftDerivResult>, CustomFamilyError> {
-        if !include_logdet_h {
-            return Ok(None);
-        }
-        match work {
-            BlockWorkingSet::ExactNewton { .. } => {
-                match family.exact_newton_hessian_second_directional_derivative(
-                    &inner.block_states,
-                    b,
-                    u,
-                    v,
-                )? {
-                    Some(h_exact) => Ok(Some(DriftDerivResult::Dense(symmetrized_square_matrix(
-                        h_exact,
-                        p,
-                        &format!("block {b} exact-newton d2H shape mismatch"),
-                    )?))),
-                    None => Err(CustomFamilyError::UnsupportedConfiguration {
-                        reason: format!(
-                            "missing exact-newton d2H callback for block {b} while REML Hessian requires H_beta_beta term"
-                        ),
-                    }),
-                }
-            }
-            BlockWorkingSet::Diagonal {
-                working_response: _,
-                working_weights: _,
-            }
-            | BlockWorkingSet::NaturalDiagonal { .. } => {
-                let x_dyn = diagonal_design.as_ref().ok_or_else(|| {
-                    format!("missing dynamic design for block {b} diagonal second correction")
-                })?;
-                let n = x_dyn.nrows();
-
-                let reject_second_order_geometry =
-                    |label: &str,
-                     geom: Option<BlockGeometryDirectionalDerivative>|
-                     -> Result<(), CustomFamilyError> {
-                        if let Some(geom_dir) = geom {
-                            let has_offset = geom_dir.d_offset.iter().any(|value| *value != 0.0);
-                            if geom_dir.d_design.is_some() || has_offset {
-                                return Err(CustomFamilyError::UnsupportedConfiguration {
-                                    reason: format!(
-                                        "block {b} diagonal d2H requires second-order block-geometry derivatives for {label}; use an exact-newton or joint outer path"
-                                    ),
-                                });
-                            }
-                        }
-                        Ok(())
-                    };
-                reject_second_order_geometry(
-                    "first direction",
-                    family.block_geometry_directional_derivative(
-                        &inner.block_states,
-                        b,
-                        spec,
-                        u,
-                    )?,
-                )?;
-                reject_second_order_geometry(
-                    "second direction",
-                    family.block_geometry_directional_derivative(
-                        &inner.block_states,
-                        b,
-                        spec,
-                        v,
-                    )?,
-                )?;
-
-                let d_eta_u = x_dyn.matrixvectormultiply(u);
-                let d_eta_v = x_dyn.matrixvectormultiply(v);
-                let d2w = family
-                    .diagonalworking_weights_second_directional_derivative(
-                        &inner.block_states,
-                        b,
-                        &d_eta_u,
-                        &d_eta_v,
-                    )?
-                    .ok_or_else(|| {
-                        format!(
-                            "missing diagonal d2W callback for block {b} while REML Hessian requires H_beta_beta term"
-                        )
-                    })?;
-                if d2w.len() != n {
-                    return Err(CustomFamilyError::DimensionMismatch {
-                        reason: format!(
-                            "block {b} diagonal d2W length mismatch: got {}, expected {}",
-                            d2w.len(),
-                            n
-                        ),
-                    });
-                }
-                Ok(Some(DriftDerivResult::Dense(diagonal_block_hessian_drift(
-                    x_dyn, &d2w, None,
-                )?)))
-            }
-        }
+    // Beside a batched gradient only the value, or the Hessian, is left to assemble.
+    let assembly_mode = if batched_gradient.is_some() && eval_mode == EvalMode::ValueAndGradient {
+        EvalMode::ValueOnly
+    } else {
+        eval_mode
     };
-
-    let mut eval_result = joint_outer_evaluate(
+    mode.warm_up(assembly_mode)?;
+    let ext_bundle = if psi_dim > 0 && assembly_mode != EvalMode::ValueOnly {
+        Some(psi_coordinate_bundle(
+            family,
+            specs,
+            options,
+            penalty_counts,
+            rho_current,
+            &hyper_layout,
+            &mode,
+            include_logdet_s
+                .then(|| penalty_logdet_blocks(specs, &per_block))
+                .transpose()?,
+            robust_jeffreys_hphi
+                .as_ref()
+                .is_some_and(|(_, _, completion)| completion.is_some()),
+            assembly_mode,
+        )?)
+    } else {
+        None
+    };
+    let drifts = mode.drifts(family, specs);
+    let mut result = joint_outer_evaluate(
         &inner,
         specs,
         &per_block,
         rho_current,
-        &beta_flat,
-        JointHessianSource::Dense(h_joint_unpen),
+        &mode.beta,
+        mode.likelihood,
+        drifts,
         &ranges,
-        total,
-        1.0,
-        0.0,
         include_logdet_h,
         include_logdet_s,
-        family.use_projected_penalty_logdet(),
-        false,
-        eval_mode,
+        // The batched gradient contracts its traces through the family's smooth
+        // pseudo-logdet, so the value beside it takes the same convention; the projected
+        // generalized determinant (#752) belongs to the evaluator's own gradient.
+        batched_gradient.is_none() && family.use_projected_penalty_logdet(),
+        // gam#2930: decided before the derivative order is looked at, so value screening
+        // and derivative assembly price one criterion.
+        psi_dim > 0 && family.joint_jeffreys_information_depends_on_psi(),
+        assembly_mode,
         options,
         rho_prior,
         family.pseudo_logdet_mode(),
-        &compute_dh,
+        ext_bundle,
         None,
-        &compute_d2h,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None, // no ext_coords for generic single-block fallback
-        None,
-        custom_family_batched_outer_hessian_operator(
-            family,
-            &inner.block_states,
-            specs,
-            hyper_layout.as_ref(),
-            rho_current,
-            inner.joint_workspace.clone(),
-            eval_mode,
-        )?,
         robust_jeffreys_hphi,
         custom_family_outer_jeffreys_hphi_drift_batched(
             family,
@@ -4250,9 +3386,11 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
             &ranges,
         )?,
     )?;
-
-    eval_result.hyper_values = hyper_layout.values().clone();
-    Ok(eval_result)
+    if let Some(gradient) = batched_gradient {
+        result.gradient = gradient;
+    }
+    result.hyper_values = hyper_layout.values().clone();
+    Ok(result)
 }
 
 pub fn evaluate_custom_family_joint_hyper<F: CustomFamily + Clone + Send + Sync + 'static>(
@@ -5130,104 +4268,18 @@ pub(crate) fn evaluate_custom_family_joint_hyper_efs_internal_shared<
     refresh_all_block_etas(family, specs, &mut inner.block_states)?;
     refuse_efs_where_the_cone_normalizer_is_priced(family, specs, &inner.block_states)?;
     let ranges = block_param_ranges(specs);
-    let total = ranges.last().map(|(_, e)| *e).unwrap_or(0);
-
-    let beta_flat = flatten_state_betas(&inner.block_states, specs);
-    let synced_joint_states = Arc::new(synchronized_states_from_flat_beta(
-        family,
-        specs,
-        &inner.block_states,
-        &beta_flat,
-    )?);
-    let hessian_workspace = family.exact_newton_joint_hessian_workspace_with_options(
-        synced_joint_states.as_ref(),
-        specs,
-        options,
-    )?;
-    // Outer-eval entry: prime per-row jet caches before the ext-coord
-    // par_iter — see `warm_up_outer_caches_for_mode` doc. The EFS evaluator
-    // always assembles the first-order fixed-point gradient terms, so it
-    // consumes the third-derivative directional cache (gam#979).
-    if let Some(workspace) = hessian_workspace.as_ref() {
-        workspace.warm_up_outer_caches_for_mode(EvalMode::ValueAndGradient)?;
-    }
-    let (
-        h_joint_unpen,
-        rho_curvature_scale,
-        hessian_logdet_correction,
-        use_outer_curvature_derivatives,
-    ) = if let Some(curvature) = family.exact_newton_outer_curvature(&inner.block_states)? {
-        (
-            JointHessianSource::Dense(symmetrized_square_matrix(
-                curvature.hessian,
-                total,
-                "joint exact-newton Hessian shape mismatch in joint hyper EFS evaluator (rescaled)",
-            )?),
-            curvature.rho_curvature_scale,
-            curvature.hessian_logdet_correction,
-            true,
-        )
-    } else {
-        let h_joint_unpen = if let Some(workspace) = hessian_workspace.as_ref() {
-            exact_newton_joint_hessian_source_from_workspace(
-                workspace,
-                total,
-                MaterializationIntent::OuterEvaluation,
-                "joint exact-newton operator mismatch in joint hyper EFS evaluator",
-            )?
-        } else {
-            None
-        };
-        (
-            match h_joint_unpen {
-                Some(source) => Some(source),
-                None => exact_newton_joint_hessian_symmetrized(
-                    family,
-                    &inner.block_states,
-                    specs,
-                    total,
-                    "joint exact-newton Hessian shape mismatch in joint hyper EFS evaluator",
-                )
-                .map(|source| source.map(JointHessianSource::Dense))?,
-            }
-            .ok_or_else(|| -> CustomFamilyError {
-                "joint exact-newton Hessian unavailable for full [rho, psi] fixed-point outer calculus"
-                    .to_string()
-                    .into()
-            })?,
-            1.0,
-            0.0,
-            false,
-        )
-    };
-
-    let s_logdet_blocks = if include_logdet_s {
-        use rayon::iter::{IntoParallelIterator, ParallelIterator};
-        let block_results: Vec<Result<PenaltyPseudologdet, CustomFamilyError>> = (0..specs.len())
-            .into_par_iter()
-            .map(|b| {
-                let spec = &specs[b];
-                // The block curvature every other consumer reads, on the roots
-                // (#2954).
-                let s_lambda = crate::blockwise_solve::block_s_lambda(b, spec, &per_block[b])?;
-                // No metadata-based structural-nullity hint: the
-                // PenaltyPseudologdet classifier derives the positive
-                // eigenspace from the assembled spectrum alone (issues
-                // #192/#318).
-                PenaltyPseudologdet::from_assembled(s_lambda, None)
-                    .map_err(CustomFamilyError::trial_point)
-            })
-            .collect();
-        let blocks: Result<Vec<_>, _> = block_results.into_iter().collect();
-        Some(blocks?)
-    } else {
-        None
-    };
+    let mode = ModeCurvature::at(family, &inner, specs, options)?;
+    mode.warm_up(EvalMode::ValueAndGradient)?;
+    let total = mode.beta.len();
+    let states = mode.states.as_slice();
+    let s_logdet_blocks = include_logdet_s
+        .then(|| penalty_logdet_blocks(specs, &per_block))
+        .transpose()?;
 
     let hessian_beta_independent = !family.exact_newton_joint_hessian_beta_dependent();
     let psi_workspace = if family.exact_newton_joint_psi_workspace_for_first_order_terms() {
         family.exact_newton_joint_psi_workspace_with_options(
-            synced_joint_states.as_ref(),
+            states,
             specs,
             hyper_layout.as_ref(),
             options,
@@ -5237,7 +4289,7 @@ pub(crate) fn evaluate_custom_family_joint_hyper_efs_internal_shared<
     };
     let jeffreys_psi_workspace = JeffreysPsiWorkspace::for_evaluation(
         family,
-        synced_joint_states.as_ref(),
+        states,
         specs,
         hyper_layout.as_ref(),
         options,
@@ -5248,10 +4300,10 @@ pub(crate) fn evaluate_custom_family_joint_hyper_efs_internal_shared<
         .ok_or_else(|| "outer rho vector must be contiguous".to_string())?;
     let psi_coords = build_psi_hyper_coords(
         family,
-        synced_joint_states.as_ref(),
+        states,
         specs,
         hyper_layout.as_ref(),
-        &beta_flat,
+        &mode.beta,
         rho_slice,
         penalty_counts,
         s_logdet_blocks.as_deref(),
@@ -5283,110 +4335,24 @@ pub(crate) fn evaluate_custom_family_joint_hyper_efs_internal_shared<
         contracted_psi_fn: None,
     };
 
-    let compute_dh = exact_newton_dh_closure(
-        family,
-        Arc::clone(&synced_joint_states),
-        specs,
-        total,
-        use_outer_curvature_derivatives,
-        if use_outer_curvature_derivatives {
-            1.0
-        } else {
-            rho_curvature_scale
-        },
-        hessian_workspace.clone(),
-    );
-    let compute_dh_many = if use_outer_curvature_derivatives {
-        None
-    } else {
-        exact_newton_dh_many_closure(rho_curvature_scale, hessian_workspace.clone())
-    };
-    let compute_d2h = exact_newton_d2h_closure(
-        family,
-        Arc::clone(&synced_joint_states),
-        specs,
-        total,
-        use_outer_curvature_derivatives,
-        if use_outer_curvature_derivatives {
-            1.0
-        } else {
-            rho_curvature_scale
-        },
-        hessian_workspace.clone(),
-    );
-    let owned_compute_dh = exact_newton_dh_closure_owned(
-        family.clone(),
-        Arc::clone(&synced_joint_states),
-        specs.to_vec(),
-        total,
-        use_outer_curvature_derivatives,
-        if use_outer_curvature_derivatives {
-            1.0
-        } else {
-            rho_curvature_scale
-        },
-        hessian_workspace.clone(),
-    );
-    let owned_compute_dh_many = if use_outer_curvature_derivatives {
-        None
-    } else {
-        exact_newton_dh_many_closure_owned(rho_curvature_scale, hessian_workspace.clone())
-    };
-    let owned_compute_d2h = exact_newton_d2h_closure_owned(
-        family.clone(),
-        Arc::clone(&synced_joint_states),
-        specs.to_vec(),
-        total,
-        use_outer_curvature_derivatives,
-        if use_outer_curvature_derivatives {
-            1.0
-        } else {
-            rho_curvature_scale
-        },
-        hessian_workspace.clone(),
-    );
-    let compute_d2h_many = if use_outer_curvature_derivatives {
-        None
-    } else {
-        exact_newton_d2h_many_closure(rho_curvature_scale, hessian_workspace.clone())
-    };
-    let owned_compute_d2h_many = if use_outer_curvature_derivatives {
-        None
-    } else {
-        exact_newton_d2h_many_closure_owned(rho_curvature_scale, hessian_workspace.clone())
-    };
-
+    let drifts = mode.drifts(family, specs);
     let efs_eval = joint_outer_evaluate_efs(
         &inner,
         specs,
         &per_block,
         rho_current,
-        &beta_flat,
-        h_joint_unpen,
+        &mode.beta,
+        mode.likelihood,
+        drifts,
         &ranges,
-        total,
-        rho_curvature_scale,
-        hessian_logdet_correction,
         include_logdet_h,
         include_logdet_s,
-        // ψ-bearing EFS path: projected #752 generalized determinant for value
-        // and gradient (matched in this single _efs call). Same root-cause fix as
-        // the VGH ψ path (gam#808/#787); no batched override here.
         family.use_projected_penalty_logdet(),
         options,
         gam_problem::RhoPrior::Flat,
         family.pseudo_logdet_mode(),
-        &compute_dh,
-        compute_dh_many.as_deref(),
-        &compute_d2h,
-        compute_d2h_many.as_deref(),
-        Some(owned_compute_dh),
-        owned_compute_dh_many,
-        Some(owned_compute_d2h),
-        owned_compute_d2h_many,
         Some(ext_bundle),
-    )
-    .map_err(CustomFamilyError::from)?;
+    )?;
 
     let warm = ConstrainedWarmStart {
         rho: rho_current.clone(),

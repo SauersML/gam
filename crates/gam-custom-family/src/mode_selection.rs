@@ -100,7 +100,7 @@ pub(crate) fn penalized_objective_at_mode<F: CustomFamily + Clone + Send + Sync 
         -jeffreys.phi,
         "inner mode selection (gam#3173)",
     )?;
-    let penalty = roots.value_of_states(&inner.block_states);
+    let penalty = roots.value(&inner.block_states);
     Ok(PenalizedObjective {
         value,
         likelihood_rows: joint_observation_count(&inner.block_states),

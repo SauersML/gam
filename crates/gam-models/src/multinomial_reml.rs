@@ -3136,11 +3136,6 @@ impl CustomFamily for MultinomialFamily {
         true
     }
 
-    fn requires_joint_outer_hyper_path(&self) -> bool {
-        // Off-diagonal block coupling in H ⇒ blockwise diagonal surrogate
-        // is mathematically invalid; force the joint exact path.
-        true
-    }
     fn inner_coefficient_hessian_hvp_available(&self, specs: &[ParameterBlockSpec]) -> bool {
         self.specs_match_workspace_shape(specs)
     }

@@ -817,40 +817,27 @@ fn joint_hessian_source_at<F: CustomFamily + Clone + Send + Sync + 'static>(
             })
             .collect::<Option<Vec<_>>>()
     });
-    let square = |hessian: &Array2<f64>, width: usize| {
-        if hessian.dim() == (width, width) {
-            return Ok(());
-        }
-        Err(CustomFamilyError::DimensionMismatch {
-            reason: format!(
-                "joint Newton Hessian source: got {:?}, expected {width}x{width}",
-                hessian.dim()
-            ),
-        })
+    let context = "joint Newton Hessian source";
+    let Some(blocks) = blocks else {
+        return exact_newton_joint_hessian_symmetrized(family, states, specs, total_p, context)
+            .map(JointHessianSource::Dense);
     };
-    let mut hessian = match blocks {
-        Some(blocks) => {
-            let mut joint = Array2::<f64>::zeros((total_p, total_p));
-            for (block, &(start, end)) in blocks.into_iter().zip(ranges) {
-                let block = block.to_dense();
-                square(&block, end - start)?;
-                joint
-                    .slice_mut(s![start..end, start..end])
-                    .assign(&block);
-            }
-            joint
+    let mut hessian = Array2::<f64>::zeros((total_p, total_p));
+    for (block, &(start, end)) in blocks.into_iter().zip(ranges) {
+        let block = block.to_dense();
+        if block.dim() != (end - start, end - start) {
+            return Err(CustomFamilyError::DimensionMismatch {
+                reason: format!(
+                    "{context}: got {:?} for a block of {} coefficients",
+                    block.dim(),
+                    end - start
+                ),
+            });
         }
-        None => family
-            .exact_newton_joint_hessian_with_specs(states, specs)?
-            .ok_or_else(|| CustomFamilyError::UnsupportedConfiguration {
-                reason: "a likelihood that couples its blocks must supply its joint Hessian \
-                         (`exact_newton_joint_hessian` with `has_explicit_joint_hessian`); \
-                         one that does not couple them must declare \
-                         `likelihood_blocks_uncoupled`"
-                    .to_string(),
-            })?,
-    };
-    square(&hessian, total_p)?;
+        hessian
+            .slice_mut(s![start..end, start..end])
+            .assign(&block);
+    }
     symmetrize_dense_in_place(&mut hessian);
     Ok(JointHessianSource::Dense(hessian))
 }
@@ -959,7 +946,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         None
     };
     let penalty_entries = penalty_roots.accumulation_depth();
-    let mut penalty = penalty_roots.value_of_states(&states);
+    let mut penalty = penalty_roots.value(&states);
     let mut phi: Option<JointJeffreysValue> = None;
     let mut trust_radius = 1.0_f64;
     let mut resolution = ObjectiveResolutionWitness::default();
@@ -1319,7 +1306,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                     trial[b].beta.assign(&updated);
                 }
                 refresh_all_block_etas(family, specs, &mut trial)?;
-                let trial_penalty = penalty_roots.value_of_states(&trial);
+                let trial_penalty = penalty_roots.value(&trial);
                 let Ok(trial_phi) = basis
                     .map(|basis| {
                         custom_family_joint_jeffreys_value(family, &trial, specs, &ranges, basis)

@@ -13,6 +13,8 @@
 
 use super::*;
 
+/// The family's own dense joint Hessian. A coupled likelihood that supplies none is
+/// refused: its per-block working sets would drop the curvature between blocks.
 pub(crate) fn exact_newton_joint_hessian_symmetrized<
     F: CustomFamily + Clone + Send + Sync + 'static,
 >(
@@ -21,26 +23,25 @@ pub(crate) fn exact_newton_joint_hessian_symmetrized<
     specs: &[ParameterBlockSpec],
     total: usize,
     context: &str,
-) -> Result<Option<Array2<f64>>, CustomFamilyError> {
-    let Some(mut h) = family.exact_newton_joint_hessian_with_specs(states, specs)? else {
-        return Ok(None);
-    };
-    if h.nrows() != total || h.ncols() != total {
-        return Err(CustomFamilyError::trial_point(format!(
-            "{context}: got {}x{}, expected {}x{}",
-            h.nrows(),
-            h.ncols(),
-            total,
-            total
-        )));
+) -> Result<Array2<f64>, CustomFamilyError> {
+    let mut h = family
+        .exact_newton_joint_hessian_with_specs(states, specs)?
+        .ok_or_else(|| CustomFamilyError::UnsupportedConfiguration {
+            reason: format!(
+                "{context}: a coupled {}-block likelihood must supply its joint Hessian \
+                 (`exact_newton_joint_hessian` with `has_explicit_joint_hessian`); one that does \
+                 not couple its blocks must declare `likelihood_blocks_uncoupled`",
+                specs.len()
+            ),
+        })?;
+    if h.dim() != (total, total) {
+        return Err(CustomFamilyError::DimensionMismatch {
+            reason: format!("{context}: got {:?}, expected {total}x{total}", h.dim()),
+        });
     }
     symmetrize_dense_in_place(&mut h);
-    Ok(Some(h))
+    Ok(h)
 }
-
-// `ExactNewtonOuterCurvature` is single-sourced in `gam-problem`
-// (`custom_family_blockwise`, re-exported as `gam_problem::ExactNewtonOuterCurvature`).
-// The carve left a byte-identical, never-referenced copy here; removed.
 
 pub enum JointHessianSource {
     Dense(Array2<f64>),
@@ -99,74 +100,6 @@ pub(crate) fn ensure_exact_joint_hessian_dense_budget(
     }
     Ok(())
 }
-
-pub(crate) struct JointHessianBundle<'a> {
-    pub(crate) source: JointHessianSource,
-    pub(crate) beta_flat: Array1<f64>,
-    pub(crate) compute_dh: Box<DriftDerivFn<'a>>,
-    pub(crate) compute_dh_many: Option<Box<DriftDerivManyFn<'a>>>,
-    pub(crate) compute_d2h: Box<DriftSecondDerivFn<'a>>,
-    /// Optional batched second-derivative callback. The unified evaluator's
-    /// outer-Hessian ρ-ρ pair loop forwards the K(K+1)/2 (v_k, v_l) pairs
-    /// here in one call when set, so families that fuse the per-row D²H walk
-    /// (e.g. survival marginal-slope scanning n rows once per outer eval)
-    /// amortise the row-walk across all pairs instead of paying it per pair.
-    pub(crate) compute_d2h_many: Option<Box<DriftSecondDerivManyFn<'a>>>,
-    pub(crate) owned_compute_dh:
-        Option<Arc<dyn Fn(&Array1<f64>) -> Result<Option<DriftDerivResult>, CustomFamilyError> + Send + Sync>>,
-    pub(crate) owned_compute_dh_many: Option<
-        Arc<dyn Fn(&[Array1<f64>]) -> Result<Vec<Option<DriftDerivResult>>, CustomFamilyError> + Send + Sync>,
-    >,
-    pub(crate) owned_compute_d2h: Option<
-        Arc<
-            dyn Fn(&Array1<f64>, &Array1<f64>) -> Result<Option<DriftDerivResult>, CustomFamilyError>
-                + Send
-                + Sync,
-        >,
-    >,
-    /// Owned twin of `compute_d2h_many`. Threaded through to
-    /// `OwnedJointDerivProvider` so the unified evaluator can share the
-    /// callback across rayon worker threads when the outer Hessian routes
-    /// through the parallel pair dispatch.
-    pub(crate) owned_compute_d2h_many: Option<
-        Arc<
-            dyn Fn(&[(Array1<f64>, Array1<f64>)]) -> Result<Vec<Option<DriftDerivResult>>, CustomFamilyError>
-                + Send
-                + Sync,
-        >,
-    >,
-    /// The outer Hessian's second-order correction traces from the workspace's
-    /// own row kernels (gam#2922), when it has them. Threaded through to
-    /// `OwnedJointDerivProvider`.
-    pub(crate) owned_second_correction_traces: Option<Arc<DriftSecondCorrectionTracesFn>>,
-    pub(crate) rho_curvature_scale: f64,
-    pub(crate) hessian_logdet_correction: f64,
-}
-
-pub(crate) type DriftDerivFn<'a> =
-    dyn Fn(&Array1<f64>) -> Result<Option<DriftDerivResult>, CustomFamilyError> + Send + Sync + 'a;
-
-pub(crate) type DriftDerivManyFn<'a> =
-    dyn Fn(&[Array1<f64>]) -> Result<Vec<Option<DriftDerivResult>>, CustomFamilyError> + Send + Sync + 'a;
-
-pub(crate) type DriftSecondDerivFn<'a> = dyn Fn(&Array1<f64>, &Array1<f64>) -> Result<Option<DriftDerivResult>, CustomFamilyError>
-    + Send
-    + Sync
-    + 'a;
-
-pub(crate) type DriftSecondDerivManyFn<'a> = dyn Fn(&[(Array1<f64>, Array1<f64>)]) -> Result<Vec<Option<DriftDerivResult>>, CustomFamilyError>
-    + Send
-    + Sync
-    + 'a;
-
-/// `tr(Fᵀ·C·F)` of each `(v_k, v_l, u_kl)` triple's second-order correction
-/// `C` against the logdet factor `F` (gam#2922); `None` when unavailable.
-pub(crate) type DriftSecondCorrectionTracesFn = dyn Fn(
-        &Array2<f64>,
-        &[(Array1<f64>, Array1<f64>, Array1<f64>)],
-    ) -> Result<Option<Vec<f64>>, CustomFamilyError>
-    + Send
-    + Sync;
 
 /// Cheap, deterministic non-finite-curvature probe for the joint Hessian
 /// source (gam#1088). A `NaN`/`Inf` in the penalized Hessian `H_pen = H +
@@ -520,663 +453,241 @@ pub(crate) fn symmetrized_square_matrix(
     Ok(matrix)
 }
 
-/// Try exact Newton joint Hessian first, then surrogate. Returns `None` if
-/// neither path provides a joint Hessian. When successful, returns the joint
-/// Hessian source, flat beta, and boxed closures for computing directional
-/// derivatives `dH[v]` and `d²H[u,v]`.
-///
-/// This eliminates the previously duplicated exact-Newton and surrogate
-/// code blocks in `outerobjectivegradienthessian_internal`.
-pub(crate) fn build_joint_hessian_closures<'a, F: CustomFamily + Clone + Send + Sync + 'static>(
-    family: &'a F,
-    block_states: &'a [ParameterBlockState],
-    specs: &'a [ParameterBlockSpec],
-    total: usize,
-    options: &BlockwiseFitOptions,
-    preferred_workspace: Option<Arc<dyn ExactNewtonJointHessianWorkspace>>,
-    eval_mode: EvalMode,
-) -> Result<Option<JointHessianBundle<'a>>, CustomFamilyError> {
-    // Path 1: exact Newton joint Hessian (preferred).
-    let beta_flat = flatten_state_betas(block_states, specs);
-    let synced = Arc::new(synchronized_states_from_flat_beta(
-        family,
-        specs,
-        block_states,
-        &beta_flat,
-    )?);
-    let hessian_workspace = match preferred_workspace {
-        Some(workspace) => Some(workspace),
-        None => family.exact_newton_joint_hessian_workspace_with_options(
-            synced.as_ref(),
-            specs,
-            options,
-        )?,
-    };
-    // Outer-eval entry: prime any per-row jet caches the workspace will hand
-    // to the directional-derivative path. Runs at top-level rayon (we are
-    // outside the ext-coord `par_iter` here), so the cache build's own
-    // `par_iter` enjoys full thread-pool parallelism. PIRLS-side workspace
-    // construction skips this priming because PIRLS never invokes
-    // `directional_derivative_operator`.
-    //
-    // gam#979: pass `eval_mode` so a value-only probe primes nothing and a
-    // first-order eval primes only the gradient's third-derivative cache —
-    // the dominant per-eval O(n) jet pass at biobank scale.
-    if let Some(workspace) = hessian_workspace.as_ref() {
-        workspace.warm_up_outer_caches_for_mode(eval_mode)?;
-    }
-    if let Some(curvature) = family.exact_newton_outer_curvature(block_states)? {
-        let h_joint_unpen = JointHessianSource::Dense(symmetrized_square_matrix(
-            curvature.hessian,
-            total,
-            "joint exact-newton Hessian shape mismatch in outer gradient (rescaled)",
-        )?);
-        let compute_dh = Box::new(exact_newton_dh_closure(
-            family,
-            Arc::clone(&synced),
-            specs,
-            total,
-            true,
-            1.0,
-            hessian_workspace.clone(),
-        ));
-        let compute_dh_many = None;
-        let compute_d2h = Box::new(exact_newton_d2h_closure(
-            family,
-            Arc::clone(&synced),
-            specs,
-            total,
-            true,
-            1.0,
-            hessian_workspace.clone(),
-        ));
-        let owned_compute_dh = exact_newton_dh_closure_owned(
-            family.clone(),
-            Arc::clone(&synced),
-            specs.to_vec(),
-            total,
-            true,
-            1.0,
-            hessian_workspace.clone(),
-        );
-        let owned_compute_dh_many = None;
-        let owned_compute_d2h = exact_newton_d2h_closure_owned(
-            family.clone(),
-            Arc::clone(&synced),
-            specs.to_vec(),
-            total,
-            true,
-            1.0,
-            hessian_workspace.clone(),
-        );
-        return Ok(Some(JointHessianBundle {
-            source: h_joint_unpen,
-            beta_flat,
-            compute_dh,
-            compute_dh_many,
-            compute_d2h,
-            compute_d2h_many: None,
-            owned_compute_dh: Some(owned_compute_dh),
-            owned_compute_dh_many,
-            owned_compute_d2h: Some(owned_compute_d2h),
-            owned_compute_d2h_many: None,
-            owned_second_correction_traces: None,
-            rho_curvature_scale: curvature.rho_curvature_scale,
-            hessian_logdet_correction: curvature.hessian_logdet_correction,
-        }));
-    }
-    let exact_joint_source = if let Some(workspace) = hessian_workspace.as_ref() {
-        exact_newton_joint_hessian_source_from_workspace(
-            workspace,
-            total,
-            MaterializationIntent::OuterGradient,
-            "joint exact-newton operator mismatch in outer gradient",
-        )?
-    } else {
-        None
-    };
-    let exact_joint_source = match exact_joint_source {
-        Some(source) => Some(source),
-        None => exact_newton_joint_hessian_symmetrized(
-            family,
-            block_states,
-            specs,
-            total,
-            "joint exact-newton Hessian shape mismatch in outer gradient",
-        )
-        .map(|source| source.map(JointHessianSource::Dense))?,
-    };
-    if let Some(h_joint_unpen) = exact_joint_source {
-        let compute_dh = Box::new(exact_newton_dh_closure(
-            family,
-            Arc::clone(&synced),
-            specs,
-            total,
-            false,
-            1.0,
-            hessian_workspace.clone(),
-        ));
-        let compute_dh_many = exact_newton_dh_many_closure(1.0, hessian_workspace.clone());
-        let compute_d2h = Box::new(exact_newton_d2h_closure(
-            family,
-            Arc::clone(&synced),
-            specs,
-            total,
-            false,
-            1.0,
-            hessian_workspace.clone(),
-        ));
-        let owned_compute_dh = exact_newton_dh_closure_owned(
-            family.clone(),
-            Arc::clone(&synced),
-            specs.to_vec(),
-            total,
-            false,
-            1.0,
-            hessian_workspace.clone(),
-        );
-        let owned_compute_dh_many =
-            exact_newton_dh_many_closure_owned(1.0, hessian_workspace.clone());
-        let owned_compute_d2h = exact_newton_d2h_closure_owned(
-            family.clone(),
-            Arc::clone(&synced),
-            specs.to_vec(),
-            total,
-            false,
-            1.0,
-            hessian_workspace.clone(),
-        );
-        let compute_d2h_many = exact_newton_d2h_many_closure(1.0, hessian_workspace.clone());
-        let owned_compute_d2h_many =
-            exact_newton_d2h_many_closure_owned(1.0, hessian_workspace.clone());
-        let owned_second_correction_traces =
-            exact_newton_second_correction_traces_closure_owned(1.0, hessian_workspace.clone());
-        return Ok(Some(JointHessianBundle {
-            source: h_joint_unpen,
-            beta_flat,
-            compute_dh,
-            compute_dh_many,
-            compute_d2h,
-            compute_d2h_many,
-            owned_compute_dh: Some(owned_compute_dh),
-            owned_compute_dh_many,
-            owned_compute_d2h: Some(owned_compute_d2h),
-            owned_compute_d2h_many,
-            owned_second_correction_traces,
-            rho_curvature_scale: 1.0,
-            hessian_logdet_correction: 0.0,
-        }));
-    }
-
-    // Path 2: surrogate joint Hessian (fallback).
-    if let Some(h_joint_unpen) = family
-        .joint_outer_hyper_surrogate_hessian_with_specs(block_states, specs)?
-        .map(|h| {
-            symmetrized_square_matrix(
-                h,
-                total,
-                "joint outer-hyper surrogate Hessian shape mismatch",
-            )
-        })
-        .transpose()?
-    {
-        let beta_flat = flatten_state_betas(block_states, specs);
-
-        let compute_dh = Box::new(
-            move |v_k: &Array1<f64>| -> Result<Option<DriftDerivResult>, CustomFamilyError> {
-                let h_rho = family
-                    .joint_outer_hyper_surrogate_hessian_directional_derivative_with_specs(
-                        block_states,
-                        specs,
-                        v_k,
-                    )?;
-                match h_rho {
-                    Some(h) => Ok(Some(DriftDerivResult::Dense(symmetrized_square_matrix(
-                        h,
-                        total,
-                        "joint surrogate dH shape mismatch",
-                    )?))),
-                    None => Err(CustomFamilyError::UnsupportedConfiguration {
-                        reason: "joint surrogate dH unavailable for analytic outer gradient"
-                            .to_string(),
-                    }),
-                }
-            },
-        );
-        let compute_d2h = Box::new(
-            move |u: &Array1<f64>, v: &Array1<f64>| -> Result<Option<DriftDerivResult>, CustomFamilyError> {
-                match family
-                    .joint_outer_hyper_surrogate_hessian_second_directional_derivative_with_specs(
-                        block_states,
-                        specs,
-                        u,
-                        v,
-                    )? {
-                    Some(m) => Ok(Some(DriftDerivResult::Dense(symmetrized_square_matrix(
-                        m,
-                        total,
-                        "joint surrogate d2H shape mismatch",
-                    )?))),
-                    None => Ok(None),
-                }
-            },
-        );
-        let family_owned = family.clone();
-        let states_owned = block_states.to_vec();
-        let specs_owned = specs.to_vec();
-        let owned_compute_dh = Arc::new(
-            move |v_k: &Array1<f64>| -> Result<Option<DriftDerivResult>, CustomFamilyError> {
-                match family_owned
-                    .joint_outer_hyper_surrogate_hessian_directional_derivative_with_specs(
-                        &states_owned,
-                        &specs_owned,
-                        v_k,
-                    )? {
-                    Some(h) => Ok(Some(DriftDerivResult::Dense(symmetrized_square_matrix(
-                        h,
-                        total,
-                        "joint surrogate dH shape mismatch",
-                    )?))),
-                    None => Err(CustomFamilyError::UnsupportedConfiguration {
-                        reason: "joint surrogate dH unavailable for analytic outer gradient"
-                            .to_string(),
-                    }),
-                }
-            },
-        );
-        let family_owned = family.clone();
-        let states_owned = block_states.to_vec();
-        let specs_owned = specs.to_vec();
-        let owned_compute_d2h = Arc::new(
-            move |u: &Array1<f64>, v: &Array1<f64>| -> Result<Option<DriftDerivResult>, CustomFamilyError> {
-                match family_owned
-                    .joint_outer_hyper_surrogate_hessian_second_directional_derivative_with_specs(
-                        &states_owned,
-                        &specs_owned,
-                        u,
-                        v,
-                    )? {
-                    Some(m) => Ok(Some(DriftDerivResult::Dense(symmetrized_square_matrix(
-                        m,
-                        total,
-                        "joint surrogate d2H shape mismatch",
-                    )?))),
-                    None => Ok(None),
-                }
-            },
-        );
-        return Ok(Some(JointHessianBundle {
-            source: JointHessianSource::Dense(h_joint_unpen),
-            beta_flat,
-            compute_dh,
-            compute_dh_many: None,
-            compute_d2h,
-            compute_d2h_many: None,
-            owned_compute_dh: Some(owned_compute_dh),
-            owned_compute_dh_many: None,
-            owned_compute_d2h: Some(owned_compute_d2h),
-            owned_compute_d2h_many: None,
-            owned_second_correction_traces: None,
-            rho_curvature_scale: 1.0,
-            hessian_logdet_correction: 0.0,
-        }));
-    }
-
-    Ok(None)
-}
-
-/// Build a closure computing `dH[v]` using exact Newton derivatives on synced states.
-/// Non-finite derivative output is treated as a hard error.
-/// Symmetrize-and-scale the dH Dense result, optionally rejecting non-finite
-/// values first.  The borrowed factory (`exact_newton_dh_closure`) guards
-/// against non-finite output (`check_finite = true`); the owned factory
-/// (`exact_newton_dh_closure_owned`) historically does not (`check_finite =
-/// false`).  Routing both through this helper keeps that behavioral
-/// distinction explicit rather than silently divergent.
-pub(crate) fn finalize_dh_dense(
-    h: Array2<f64>,
-    total: usize,
-    scale: f64,
-    check_finite: bool,
-) -> Result<Option<DriftDerivResult>, CustomFamilyError> {
-    if check_finite && h.iter().any(|v| !v.is_finite()) {
-        return Err(CustomFamilyError::NumericalFailure {
-            reason: "joint exact-newton dH returned non-finite values".to_string(),
-        });
-    }
-    let mut sym = symmetrized_square_matrix(h, total, "joint exact-newton dH shape mismatch")?;
-    if scale != 1.0 {
-        sym *= scale;
-    }
-    Ok(Some(DriftDerivResult::Dense(sym)))
-}
-
-/// Single source of truth for the `dH[v]` three-way dispatch shared by the
-/// borrowed (`exact_newton_dh_closure`) and owned
-/// (`exact_newton_dh_closure_owned`) closure factories.  The `check_finite`
-/// flag preserves the lone behavioral difference between the two (the borrowed
-/// variant rejects non-finite dense output, the owned variant does not); all
-/// other logic — outer-curvature path, workspace-operator fast path, and
-/// joint-Hessian fallback — is identical and lives here once.
-pub(crate) fn exact_newton_dh_apply<F: CustomFamily + Sync>(
+/// The likelihood's joint Hessian at `states`: the workspace's where it serves one, else the
+/// family's own dense matrix.
+pub(crate) fn joint_likelihood_hessian<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
-    synced_states: &[ParameterBlockState],
+    states: &[ParameterBlockState],
     specs: &[ParameterBlockSpec],
     total: usize,
-    use_outer_curvature_derivatives: bool,
-    scale: f64,
     workspace: Option<&Arc<dyn ExactNewtonJointHessianWorkspace>>,
-    check_finite: bool,
-    v_k: &Array1<f64>,
-) -> Result<Option<DriftDerivResult>, CustomFamilyError> {
-    // `v_k` is ALREADY the perturbation direction `δβ` the caller wants the
-    // directional Hessian derivative evaluated along. The `HessianDerivativeProvider`s
-    // (`BorrowedJointDerivProvider`/`OwnedJointDerivProvider`) own the implicit-
-    // function-theorem sign `δβ = −H⁻¹(A_k β̂)` and negate before calling this
-    // closure (matching `exact_newton_d2h_apply` and the owned `_many` closure,
-    // which also pass the direction straight through). Re-negating here would
-    // double-negate `D_β H[δβ]`, flipping the mode-response drift in the outer
-    // LAML trace `½ tr(K · (B_i + D_β H[δβ_i]))` and desynchronising the analytic
-    // outer gradient from its objective for every β-dependent-Hessian exact
-    // family (spatial-adaptive, survival/bernoulli marginal-slope). Pass through.
-    let mode_response = v_k.clone();
-    if use_outer_curvature_derivatives {
-        let h_rho = family.exact_newton_outer_curvature_directional_derivative_with_specs(
-            synced_states,
-            specs,
-            &mode_response,
-        )?;
-        return match h_rho {
-            Some(h) => finalize_dh_dense(h, total, scale, check_finite),
-            None => Err(CustomFamilyError::UnsupportedConfiguration {
-                reason: "joint exact-newton dH unavailable for analytic outer gradient".to_string(),
-            }),
-        };
-    }
-
+    intent: MaterializationIntent,
+    context: &str,
+) -> Result<JointHessianSource, CustomFamilyError> {
     if let Some(workspace) = workspace
-        && let Some(operator) = workspace.directional_derivative_operator(&mode_response)?
+        && let Some(source) =
+            exact_newton_joint_hessian_source_from_workspace(workspace, total, intent, context)?
     {
-        return Ok(Some(scale_drift_deriv_result(
-            DriftDerivResult::Operator(operator),
-            scale,
-        )));
+        return Ok(source);
     }
-
-    match family.exact_newton_joint_hessian_directional_derivative_with_specs(
-        synced_states,
-        specs,
-        &mode_response,
-    )? {
-        Some(h) => finalize_dh_dense(h, total, scale, check_finite),
-        None => Err(CustomFamilyError::UnsupportedConfiguration {
-            reason: "joint exact-newton dH unavailable for analytic outer gradient".to_string(),
-        }),
-    }
+    ensure_exact_joint_hessian_dense_budget(total, context)?;
+    exact_newton_joint_hessian_symmetrized(family, states, specs, total, context)
+        .map(JointHessianSource::Dense)
 }
 
-pub(crate) fn exact_newton_dh_closure<'a, F: CustomFamily + Sync>(
-    family: &'a F,
-    synced_states: Arc<Vec<ParameterBlockState>>,
-    specs: &'a [ParameterBlockSpec],
-    total: usize,
-    use_outer_curvature_derivatives: bool,
-    scale: f64,
-    workspace: Option<Arc<dyn ExactNewtonJointHessianWorkspace>>,
-) -> impl Fn(&Array1<f64>) -> Result<Option<DriftDerivResult>, CustomFamilyError> + Send + Sync + 'a {
-    move |v_k: &Array1<f64>| {
-        exact_newton_dh_apply(
-            family,
-            synced_states.as_ref(),
-            specs,
-            total,
-            use_outer_curvature_derivatives,
-            scale,
-            workspace.as_ref(),
-            true,
-            v_k,
-        )
-    }
+/// The likelihood curvature at one mode, in the scale the family states it in.
+pub(crate) struct LikelihoodCurvature {
+    pub(crate) hessian: JointHessianSource,
+    /// The factor every ρ-driven curvature takes in that scale.
+    pub(crate) rho_curvature_scale: f64,
+    /// `log|H|` less the log-determinant of the scaled Hessian.
+    pub(crate) hessian_logdet_correction: f64,
+    /// Whether the family states `H` and its β-derivatives in a scale of its own
+    /// (`exact_newton_outer_curvature`).
+    pub(crate) rescaled: bool,
 }
 
-pub(crate) fn exact_newton_dh_many_closure<'a>(
-    scale: f64,
-    workspace: Option<Arc<dyn ExactNewtonJointHessianWorkspace>>,
-) -> Option<Box<DriftDerivManyFn<'a>>> {
-    let workspace = workspace?;
-    Some(Box::new(move |directions: &[Array1<f64>]| {
-        // `directions` are already the perturbation directions `δβ`; the provider
-        // owns the IFT sign and pre-negates (see `exact_newton_dh_apply`). The
-        // owned `_many` counterpart passes them straight through, so this borrowed
-        // path must too — re-negating here double-flips the mode-response drift.
-        workspace
-            .directional_derivative_operators(directions)?
-            .into_iter()
-            .map(|maybe_operator| {
-                Ok(maybe_operator.map(|operator| {
-                    scale_drift_deriv_result(DriftDerivResult::Operator(operator), scale)
-                }))
-            })
-            .collect()
-    }))
-}
-
-/// Single source of truth for the `d²H[u,v]` three-way dispatch shared by the
-/// borrowed (`exact_newton_d2h_closure`) and owned
-/// (`exact_newton_d2h_closure_owned`) closure factories.  Takes references for
-/// `family`/`specs` so both ownership flavors can call it; the only difference
-/// between the two factories is borrow-vs-own plumbing, which lives in the
-/// wrappers, not here.
-pub(crate) fn exact_newton_d2h_apply<F: CustomFamily + Sync>(
-    family: &F,
-    synced_states: &[ParameterBlockState],
-    specs: &[ParameterBlockSpec],
-    total: usize,
-    use_outer_curvature_derivatives: bool,
-    scale: f64,
-    workspace: Option<&Arc<dyn ExactNewtonJointHessianWorkspace>>,
-    u: &Array1<f64>,
-    v: &Array1<f64>,
-) -> Result<Option<DriftDerivResult>, CustomFamilyError> {
-    if use_outer_curvature_derivatives {
-        return match family.exact_newton_outer_curvature_second_directional_derivative_with_specs(
-            synced_states,
-            specs,
-            u,
-            v,
-        )? {
-            Some(m) => {
-                let mut sym =
-                    symmetrized_square_matrix(m, total, "joint exact-newton d2H shape mismatch")?;
-                if scale != 1.0 {
-                    sym *= scale;
-                }
-                Ok(Some(DriftDerivResult::Dense(sym)))
-            }
-            None => Ok(None),
-        };
-    }
-
-    if let Some(workspace) = workspace
-        && let Some(operator) = workspace.second_directional_derivative_operator(u, v)?
-    {
-        return Ok(Some(scale_drift_deriv_result(
-            DriftDerivResult::Operator(operator),
-            scale,
-        )));
-    }
-
-    match family.exact_newton_joint_hessian_second_directional_derivative_with_specs(
-        synced_states,
-        specs,
-        u,
-        v,
-    )? {
-        Some(m) => {
-            let mut sym =
-                symmetrized_square_matrix(m, total, "joint exact-newton d2H shape mismatch")?;
-            if scale != 1.0 {
-                sym *= scale;
-            }
-            Ok(Some(DriftDerivResult::Dense(sym)))
+impl LikelihoodCurvature {
+    pub(crate) fn at<F: CustomFamily + Clone + Send + Sync + 'static>(
+        family: &F,
+        states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        total: usize,
+        workspace: Option<&Arc<dyn ExactNewtonJointHessianWorkspace>>,
+        intent: MaterializationIntent,
+        context: &str,
+    ) -> Result<Self, CustomFamilyError> {
+        if let Some(curvature) = family.exact_newton_outer_curvature(states)? {
+            return Ok(Self {
+                hessian: JointHessianSource::Dense(symmetrized_square_matrix(
+                    curvature.hessian,
+                    total,
+                    context,
+                )?),
+                rho_curvature_scale: curvature.rho_curvature_scale,
+                hessian_logdet_correction: curvature.hessian_logdet_correction,
+                rescaled: true,
+            });
         }
-        None => Ok(None),
+        joint_likelihood_hessian(family, states, specs, total, workspace, intent, context)
+            .map(Self::unscaled)
+    }
+
+    pub(crate) fn unscaled(hessian: JointHessianSource) -> Self {
+        Self {
+            hessian,
+            rho_curvature_scale: 1.0,
+            hessian_logdet_correction: 0.0,
+            rescaled: false,
+        }
     }
 }
 
-/// Build a closure computing `d²H[u,v]` using exact Newton derivatives on synced states.
-pub(crate) fn exact_newton_d2h_closure<'a, F: CustomFamily + Sync>(
-    family: &'a F,
-    synced_states: Arc<Vec<ParameterBlockState>>,
-    specs: &'a [ParameterBlockSpec],
-    total: usize,
-    use_outer_curvature_derivatives: bool,
-    scale: f64,
-    workspace: Option<Arc<dyn ExactNewtonJointHessianWorkspace>>,
-) -> impl Fn(&Array1<f64>, &Array1<f64>) -> Result<Option<DriftDerivResult>, CustomFamilyError> + Send + Sync + 'a
-{
-    move |u: &Array1<f64>, v: &Array1<f64>| {
-        exact_newton_d2h_apply(
+/// What the outer criterion reads of the likelihood at one mode.
+pub(crate) struct ModeCurvature {
+    pub(crate) beta: Array1<f64>,
+    pub(crate) states: Arc<Vec<ParameterBlockState>>,
+    /// The inner solve's workspace at the mode, or a new one where it kept none.
+    pub(crate) workspace: Option<Arc<dyn ExactNewtonJointHessianWorkspace>>,
+    pub(crate) likelihood: LikelihoodCurvature,
+}
+
+impl ModeCurvature {
+    pub(crate) fn at<F: CustomFamily + Clone + Send + Sync + 'static>(
+        family: &F,
+        inner: &BlockwiseInnerResult,
+        specs: &[ParameterBlockSpec],
+        options: &BlockwiseFitOptions,
+    ) -> Result<Self, CustomFamilyError> {
+        let beta = flatten_state_betas(&inner.block_states, specs);
+        let states =
+            synchronized_states_from_flat_beta(family, specs, &inner.block_states, &beta)?;
+        let workspace = match inner.joint_workspace.clone() {
+            Some(workspace) => Some(workspace),
+            None => {
+                family.exact_newton_joint_hessian_workspace_with_options(&states, specs, options)?
+            }
+        };
+        let likelihood = LikelihoodCurvature::at(
             family,
-            synced_states.as_ref(),
+            &states,
             specs,
-            total,
-            use_outer_curvature_derivatives,
-            scale,
+            beta.len(),
             workspace.as_ref(),
-            u,
-            v,
+            MaterializationIntent::OuterEvaluation,
+            "joint exact-newton Hessian of the outer evaluation",
+        )?;
+        Ok(Self {
+            beta,
+            states: Arc::new(states),
+            workspace,
+            likelihood,
+        })
+    }
+
+    /// Build the caches an evaluation in `eval_mode` reads, here at the top of the thread
+    /// pool: a value reads none, a gradient the third derivatives, a Hessian the fourth
+    /// (gam#979).
+    pub(crate) fn warm_up(&self, eval_mode: EvalMode) -> Result<(), CustomFamilyError> {
+        if let Some(workspace) = self.workspace.as_ref() {
+            workspace.warm_up_outer_caches_for_mode(eval_mode)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn drifts<F: CustomFamily + Clone + Send + Sync + 'static>(
+        &self,
+        family: &F,
+        specs: &[ParameterBlockSpec],
+    ) -> JointDerivProvider {
+        joint_curvature_drifts(
+            family,
+            &self.states,
+            specs,
+            self.beta.len(),
+            self.workspace.as_ref().filter(|_| !self.likelihood.rescaled),
         )
     }
 }
 
-pub(crate) fn exact_newton_d2h_many_closure<'a>(
-    scale: f64,
-    workspace: Option<Arc<dyn ExactNewtonJointHessianWorkspace>>,
-) -> Option<Box<DriftSecondDerivManyFn<'a>>> {
-    let workspace = workspace?;
-    Some(Box::new(move |pairs: &[(Array1<f64>, Array1<f64>)]| {
-        workspace
-            .second_directional_derivative_operators(pairs)?
-            .into_iter()
-            .map(|maybe_operator| {
-                Ok(maybe_operator.map(|operator| {
-                    scale_drift_deriv_result(DriftDerivResult::Operator(operator), scale)
-                }))
-            })
-            .collect()
-    }))
-}
-
-pub(crate) fn exact_newton_dh_closure_owned<F: CustomFamily + Clone + Send + Sync + 'static>(
-    family: F,
-    synced_states: Arc<Vec<ParameterBlockState>>,
-    specs: Vec<ParameterBlockSpec>,
+/// The β-derivatives of the likelihood curvature at `states`: the workspace's operators
+/// where it has them, else the family's dense directional derivatives. A family with a
+/// rescaled curvature (`exact_newton_outer_curvature`) states only the latter in its scale,
+/// so the caller withholds the workspace. Every direction is the perturbation `δβ` itself;
+/// [`JointDerivProvider`] owns the sign of the mode response.
+pub(crate) fn joint_curvature_drifts<F: CustomFamily + Clone + Send + Sync + 'static>(
+    family: &F,
+    states: &Arc<Vec<ParameterBlockState>>,
+    specs: &[ParameterBlockSpec],
     total: usize,
-    use_outer_curvature_derivatives: bool,
-    scale: f64,
-    workspace: Option<Arc<dyn ExactNewtonJointHessianWorkspace>>,
-) -> Arc<dyn Fn(&Array1<f64>) -> Result<Option<DriftDerivResult>, CustomFamilyError> + Send + Sync> {
-    Arc::new(move |v_k: &Array1<f64>| {
-        exact_newton_dh_apply(
-            &family,
-            synced_states.as_ref(),
-            &specs,
-            total,
-            use_outer_curvature_derivatives,
-            scale,
-            workspace.as_ref(),
-            false,
-            v_k,
-        )
-    })
-}
-
-pub(crate) fn exact_newton_dh_many_closure_owned(
-    scale: f64,
-    workspace: Option<Arc<dyn ExactNewtonJointHessianWorkspace>>,
-) -> Option<
-    Arc<dyn Fn(&[Array1<f64>]) -> Result<Vec<Option<DriftDerivResult>>, CustomFamilyError> + Send + Sync>,
-> {
-    let workspace = workspace?;
-    Some(Arc::new(move |directions: &[Array1<f64>]| {
-        workspace
-            .directional_derivative_operators(directions)?
-            .into_iter()
-            .map(|maybe_operator| {
-                Ok(maybe_operator.map(|operator| {
-                    scale_drift_deriv_result(DriftDerivResult::Operator(operator), scale)
-                }))
-            })
-            .collect()
-    }))
-}
-
-pub(crate) fn exact_newton_d2h_closure_owned<F: CustomFamily + Clone + Send + Sync + 'static>(
-    family: F,
-    synced_states: Arc<Vec<ParameterBlockState>>,
-    specs: Vec<ParameterBlockSpec>,
-    total: usize,
-    use_outer_curvature_derivatives: bool,
-    scale: f64,
-    workspace: Option<Arc<dyn ExactNewtonJointHessianWorkspace>>,
-) -> Arc<dyn Fn(&Array1<f64>, &Array1<f64>) -> Result<Option<DriftDerivResult>, CustomFamilyError> + Send + Sync>
-{
-    Arc::new(move |u: &Array1<f64>, v: &Array1<f64>| {
-        exact_newton_d2h_apply(
-            &family,
-            synced_states.as_ref(),
-            &specs,
-            total,
-            use_outer_curvature_derivatives,
-            scale,
-            workspace.as_ref(),
-            u,
-            v,
-        )
-    })
-}
-
-pub(crate) fn exact_newton_d2h_many_closure_owned(
-    scale: f64,
-    workspace: Option<Arc<dyn ExactNewtonJointHessianWorkspace>>,
-) -> Option<
-    Arc<
-        dyn Fn(&[(Array1<f64>, Array1<f64>)]) -> Result<Vec<Option<DriftDerivResult>>, CustomFamilyError>
-            + Send
-            + Sync,
-    >,
-> {
-    let workspace = workspace?;
-    Some(Arc::new(move |pairs: &[(Array1<f64>, Array1<f64>)]| {
-        workspace
-            .second_directional_derivative_operators(pairs)?
-            .into_iter()
-            .map(|maybe_operator| {
-                Ok(maybe_operator.map(|operator| {
-                    scale_drift_deriv_result(DriftDerivResult::Operator(operator), scale)
-                }))
-            })
-            .collect()
-    }))
+    workspace: Option<&Arc<dyn ExactNewtonJointHessianWorkspace>>,
+) -> JointDerivProvider {
+    let point = Arc::new((family.clone(), specs.to_vec(), Arc::clone(states)));
+    let dense = move |drift: Array2<f64>, context: &str| {
+        symmetrized_square_matrix(drift, total, context).map(DriftDerivResult::Dense)
+    };
+    let (first_point, first_workspace) = (Arc::clone(&point), workspace.cloned());
+    let (second_point, second_workspace) = (point, workspace.cloned());
+    let compute_dh: DriftFn = Arc::new(move |direction: &Array1<f64>| {
+        if let Some(workspace) = first_workspace.as_ref()
+            && let Some(operator) = workspace.directional_derivative_operator(direction)?
+        {
+            return Ok(Some(DriftDerivResult::Operator(operator)));
+        }
+        let (family, specs, states) = &*first_point;
+        let drift = family
+            .exact_newton_joint_hessian_directional_derivative_with_specs(states, specs, direction)?
+            .ok_or_else(|| CustomFamilyError::UnsupportedConfiguration {
+                reason: "joint exact-newton dH unavailable for analytic outer gradient".to_string(),
+            })?;
+        dense(drift, "joint exact-newton dH shape mismatch").map(Some)
+    });
+    let compute_d2h: SecondDriftFn = Arc::new(move |u: &Array1<f64>, v: &Array1<f64>| {
+        if let Some(workspace) = second_workspace.as_ref()
+            && let Some(operator) = workspace.second_directional_derivative_operator(u, v)?
+        {
+            return Ok(Some(DriftDerivResult::Operator(operator)));
+        }
+        let (family, specs, states) = &*second_point;
+        family
+            .exact_newton_joint_hessian_second_directional_derivative_with_specs(
+                states, specs, u, v,
+            )?
+            .map(|drift| dense(drift, "joint exact-newton d2H shape mismatch"))
+            .transpose()
+    });
+    // An operator a batch does not have is asked for on its own, so its drift comes from the
+    // family and is not dropped.
+    let compute_dh_many = workspace.cloned().map(|workspace| -> DriftManyFn {
+        let compute_dh = Arc::clone(&compute_dh);
+        Arc::new(move |directions: &[Array1<f64>]| {
+            workspace
+                .directional_derivative_operators(directions)?
+                .into_iter()
+                .zip(directions)
+                .map(|(operator, direction)| match operator {
+                    Some(operator) => Ok(Some(DriftDerivResult::Operator(operator))),
+                    None => compute_dh(direction),
+                })
+                .collect()
+        })
+    });
+    let compute_d2h_many = workspace.cloned().map(|workspace| -> SecondDriftManyFn {
+        let compute_d2h = Arc::clone(&compute_d2h);
+        Arc::new(move |pairs: &[(Array1<f64>, Array1<f64>)]| {
+            workspace
+                .second_directional_derivative_operators(pairs)?
+                .into_iter()
+                .zip(pairs)
+                .map(|(operator, (u, v))| match operator {
+                    Some(operator) => Ok(Some(DriftDerivResult::Operator(operator))),
+                    None => compute_d2h(u, v),
+                })
+                .collect()
+        })
+    });
+    JointDerivProvider {
+        compute_dh,
+        compute_dh_many,
+        compute_d2h,
+        compute_d2h_many,
+        second_correction_traces: workspace.cloned().map(second_correction_traces),
+    }
 }
 
 /// The second-order correction traces from the workspace's row kernels
-/// (gam#2922), for the drifts the `scale`d workspace closures above form.
+/// (gam#2922), for the drifts [`joint_curvature_drifts`] forms.
 ///
 /// The correction for `(v_k, v_l, u_kl)` is `D_β H[u_kl] + D²_β H[−v_l, −v_k]`
-/// (`joint_second_derivative_correction_result`), so its trace against `F` is
-/// the workspace's trace with mode `u_kl` at the direction pair `(v_l, v_k)`:
-/// the two sign flips cancel in the bilinear term. The distinct `v` directions
-/// are passed once each, so the kernel reads all K(K+1)/2 pairs off one
-/// contraction per row. The closure answers `None` when the workspace has no
-/// such kernel.
-pub(crate) fn exact_newton_second_correction_traces_closure_owned(
-    scale: f64,
-    workspace: Option<Arc<dyn ExactNewtonJointHessianWorkspace>>,
-) -> Option<Arc<DriftSecondCorrectionTracesFn>> {
-    let workspace = workspace?;
-    Some(Arc::new(
+/// ([`JointDerivProvider`]), so its trace against `F` is the workspace's trace
+/// with mode `u_kl` at the direction pair `(v_l, v_k)`: the two sign flips
+/// cancel in the bilinear term. The distinct `v` directions are passed once
+/// each, so the kernel reads all K(K+1)/2 pairs off one contraction per row. The
+/// closure answers `None` when the workspace has no such kernel.
+fn second_correction_traces(
+    workspace: Arc<dyn ExactNewtonJointHessianWorkspace>,
+) -> SecondCorrectionTracesFn {
+    Arc::new(
         move |factor: &Array2<f64>, triples: &[(Array1<f64>, Array1<f64>, Array1<f64>)]| {
             let total = factor.nrows();
             let mut second_modes = Array2::<f64>::zeros((total, triples.len()));
@@ -1210,9 +721,9 @@ pub(crate) fn exact_newton_second_correction_traces_closure_owned(
                     ),
                 });
             }
-            Ok(Some(traces.iter().map(|trace| scale * trace).collect()))
+            Ok(Some(traces))
         },
-    ))
+    )
 }
 
 /// The index of `direction` among `distinct`, appending it the first time it
@@ -1680,195 +1191,40 @@ pub(crate) fn blockwise_logdet_terms_with_workspace<
     if !include_logdet_h {
         return Ok((0.0, penalty_logdet_s_total));
     }
-    // Try the shared scale-aware exact curvature path first.
-    if let Some(curvature) = family.exact_newton_outer_curvature(states)? {
-        let mut h_joint = symmetrized_square_matrix(
-            curvature.hessian,
-            total,
-            "joint exact-newton Hessian validation in logdet terms (rescaled)",
-        )?;
-        for (b, s_lambda) in s_lambdas.iter().enumerate() {
-            let (start, end) = ranges[b];
-            h_joint
-                .slice_mut(ndarray::s![start..end, start..end])
-                .scaled_add(curvature.rho_curvature_scale, s_lambda);
-        }
-        if let Some(hphi) = logdet_jeffreys_hphi.as_ref() {
-            h_joint.scaled_add(curvature.rho_curvature_scale, hphi);
-        }
-        let logdet_h_total = active_face_logdet(
-            &h_joint,
-            &ranges,
-            &s_lambdas,
-            active_constraints,
-            strict_spd,
-            joint_observation_count(states),
-            curvature.hessian_logdet_correction,
-        )?;
-        return Ok((logdet_h_total, penalty_logdet_s_total));
-    }
-    let exact_joint_source = if let Some(workspace) = preferred_workspace.as_ref() {
-        exact_newton_joint_hessian_source_from_workspace(
-            workspace,
-            total,
-            MaterializationIntent::LogdetFactorization,
-            "joint exact-newton operator mismatch in logdet terms",
-        )?
-    } else {
-        None
-    };
-    if let Some(source) = exact_joint_source {
-        // Exact determinant of H + S_λ for operator-backed coefficient Hessians.
-        //
-        // The REML gradient and Hessian use analytic trace identities such as
-        // ∂ log|A(θ)| = tr(A⁻¹ A_θ).  Mixing an approximate determinant with
-        // exact traces violates that identity and gives ARC a Hessian for a
-        // different objective.  Materializing the coefficient Hessian by
-        // canonical-basis HVPs keeps the objective/derivative pair exact.  At
-        // large-scale CTN scale `total` is a few hundred, so this is sub-MiB; the
-        // materializer below refuses oversized systems before allocation.
-        let mut h_joint = materialize_joint_hessian_source(
-            &source,
-            total,
-            "joint exact-newton operator dense logdet materialization",
-        )?;
-        for (b, s_lambda) in s_lambdas.iter().enumerate() {
-            let (start, end) = ranges[b];
-            h_joint
-                .slice_mut(ndarray::s![start..end, start..end])
-                .scaled_add(1.0, s_lambda);
-        }
-        if let Some(hphi) = logdet_jeffreys_hphi.as_ref() {
-            h_joint.scaled_add(1.0, hphi);
-        }
-        let logdet_h_total = active_face_logdet(
-            &h_joint,
-            &ranges,
-            &s_lambdas,
-            active_constraints,
-            strict_spd,
-            joint_observation_count(states),
-            0.0,
-        )?;
-        return Ok((logdet_h_total, penalty_logdet_s_total));
-    }
-    // A family that advertises its direct dense joint Hessian builds `total × total`
-    // here at every shape, so it is admitted against the memory governor's
-    // single-materialization cap first, as an operator source is inside
-    // `materialize_joint_hessian_source` (gam#2900).
-    if family.has_explicit_joint_hessian() {
-        ensure_exact_joint_hessian_dense_budget(total, "joint exact-newton logdet dense Hessian")?;
-    }
-    // Fallback: try the non-rescaled symmetrized path (for families that
-    // don't implement exact_newton_outer_curvature but do provide
-    // a plain joint Hessian).
-    if let Some(mut h_joint) = exact_newton_joint_hessian_symmetrized(
+    // The determinant is formed exactly: the derivatives use the exact identities
+    // `∂log|A(θ)| = tr(A⁻¹A_θ)`, which an approximate determinant would contradict.
+    let context = "joint exact-newton Hessian in logdet terms";
+    let curvature = LikelihoodCurvature::at(
         family,
         states,
         specs,
         total,
-        "joint exact-newton Hessian validation in logdet terms",
-    )? {
-        for (b, s_lambda) in s_lambdas.iter().enumerate() {
-            let (start, end) = ranges[b];
-            h_joint
-                .slice_mut(ndarray::s![start..end, start..end])
-                .scaled_add(1.0, s_lambda);
-        }
-        if let Some(hphi) = logdet_jeffreys_hphi.as_ref() {
-            h_joint.scaled_add(1.0, hphi);
-        }
-        let logdet_h_total = active_face_logdet(
-            &h_joint,
-            &ranges,
-            &s_lambdas,
-            active_constraints,
-            strict_spd,
-            joint_observation_count(states),
-            0.0,
-        )?;
-        return Ok((logdet_h_total, penalty_logdet_s_total));
+        preferred_workspace.as_ref(),
+        MaterializationIntent::LogdetFactorization,
+        context,
+    )?;
+    let mut h_joint = match curvature.hessian {
+        JointHessianSource::Dense(hessian) => hessian,
+        source => materialize_joint_hessian_source(&source, total, context)?,
+    };
+    for (&(start, end), s_lambda) in ranges.iter().zip(&s_lambdas) {
+        h_joint
+            .slice_mut(ndarray::s![start..end, start..end])
+            .scaled_add(curvature.rho_curvature_scale, s_lambda);
     }
-
-    let eval = family.evaluate(states)?;
-    if eval.blockworking_sets.len() != specs.len() {
-        return Err(CustomFamilyError::DimensionMismatch { reason: format!(
-            "family returned {} block working sets, expected {}",
-            eval.blockworking_sets.len(),
-            specs.len()
-        ) });
+    if let Some(hphi) = logdet_jeffreys_hphi.as_ref() {
+        h_joint.scaled_add(curvature.rho_curvature_scale, hphi);
     }
-
-    let mut logdet_h_total = 0.0;
-    let mut active_face_hessian = active_constraints
-        .is_some()
-        .then(|| Array2::<f64>::zeros((total, total)));
-    let logdet_s_total = penalty_logdet_s_total;
-    for b in 0..specs.len() {
-        let spec = &specs[b];
-        let work = &eval.blockworking_sets[b];
-        let p = spec.design.ncols();
-        let xtwx = match work {
-            BlockWorkingSet::Diagonal {
-                working_response: _,
-                working_weights,
-            }
-            | BlockWorkingSet::NaturalDiagonal {
-                observed_curvature: working_weights,
-                ..
-            } => with_block_geometry(family, states, spec, b, |x_dyn, _| {
-                weighted_normal_equations(x_dyn, working_weights)
-            })?,
-            BlockWorkingSet::ExactNewton {
-                gradient: _,
-                hessian,
-            } => {
-                if hessian.nrows() != p || hessian.ncols() != p {
-                    return Err(CustomFamilyError::DimensionMismatch { reason: format!(
-                        "block {b} exact-newton Hessian shape mismatch: got {}x{}, expected {}x{}",
-                        hessian.nrows(),
-                        hessian.ncols(),
-                        p,
-                        p
-                    ) });
-                }
-                hessian.to_dense()
-            }
-        };
-
-        let s_lambda = &s_lambdas[b];
-
-        let mut h = xtwx;
-        h += s_lambda;
-        if let Some(h_joint) = active_face_hessian.as_mut() {
-            let (start, end) = ranges[b];
-            h_joint
-                .slice_mut(ndarray::s![start..end, start..end])
-                .assign(&h);
-        } else {
-            logdet_h_total += active_face_logdet(
-                &h,
-                &[(0, p)],
-                std::slice::from_ref(s_lambda),
-                None,
-                strict_spd,
-                joint_observation_count(states),
-                0.0,
-            )?;
-        }
-    }
-    if let Some(h_joint) = active_face_hessian {
-        logdet_h_total = active_face_logdet(
-            &h_joint,
-            &ranges,
-            &s_lambdas,
-            active_constraints,
-            strict_spd,
-            joint_observation_count(states),
-            0.0,
-        )?;
-    }
-    Ok((logdet_h_total, logdet_s_total))
+    let logdet_h_total = active_face_logdet(
+        &h_joint,
+        &ranges,
+        &s_lambdas,
+        active_constraints,
+        strict_spd,
+        joint_observation_count(states),
+        curvature.hessian_logdet_correction,
+    )?;
+    Ok((logdet_h_total, penalty_logdet_s_total))
 }
 
 /// The band `ε_f` one evaluation of the inner objective is accurate to, as the

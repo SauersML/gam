@@ -103,37 +103,6 @@ pub struct ExactNewtonJointGradientEvaluation {
 /// outside a custom family carries the same record (#2822).
 pub use gam_linalg::roundoff::GradientAccumulation;
 
-/// Batched per-θ_j contributions to the analytic outer gradient.
-///
-/// Used by [`CustomFamily::batched_outer_gradient_terms`] to amortize the
-/// joint-Hessian factorization across all K hyperparameters: instead of
-/// computing each `tr(H⁻¹ · Ḣ_j)` independently (K independent solves), the
-/// family factors `H` once, computes per-row leverages `L_i = Z_i H⁻¹ Z_iᵀ`,
-/// and accumulates all K traces in a single streaming pass.
-///
-/// All three vectors have length equal to the total number of outer
-/// hyperparameters (K = `rho.len() + hyper_layout.len()`), in the
-/// same coordinate order as the unified evaluator's gradient: ρ-coords first,
-/// ψ-coords appended.
-///
-/// # Assembly formula
-///
-/// The caller assembles the outer gradient as
-///
-/// ```text
-///   grad[j] = objective_theta[j]
-///           + 0.5 * trace_h_inv_hdot[j]
-///           - 0.5 * trace_s_pinv_sdot[j]
-/// ```
-///
-/// matching the three-term convention in `outer_gradient_entry` (penalty +
-/// trace − det).
-pub struct BatchedOuterHessianTerms {
-    /// Exact profiled outer Hessian over θ = (ρ, ψ), assembled or exposed in
-    /// operator form by the family in one amortized evaluation.
-    pub outer_hessian: gam_problem::HessianValue,
-}
-
 /// Batched contributions used to assemble the profiled REML/LAML gradient.
 ///
 /// Each vector uses the unified outer-coordinate order (smoothing coordinates
@@ -694,33 +663,6 @@ pub trait CustomFamily {
         Self: Sized,
     {
         None
-    }
-
-    /// Whether outer hyper-derivative evaluation must use a joint exact path.
-    ///
-    /// Default `false` allows the generic blockwise diagonal fallback when a
-    /// family does not provide joint exact curvature.
-    ///
-    /// Families with coupled multi-block likelihoods can override this to
-    /// prevent the outer code from silently evaluating a mathematically
-    /// invalid block-local surrogate. The failure mode is:
-    ///
-    /// 1. the outer derivative still has block-local forcing
-    ///      g_k = A_k beta
-    ///    because `rho_k` enters only through the penalty;
-    /// 2. but the fitted mode response is not block-local,
-    ///      H u_k = -g_k,
-    ///    because the likelihood Hessian has off-diagonal block coupling;
-    /// 3. therefore a blockwise solve
-    ///      H_b u_{k,b} = -(A_k beta)_b
-    ///    is not the derivative of the profiled objective the code claims to
-    ///    be optimizing.
-    ///
-    /// When this flag is `true`, the family is asserting that any outer
-    /// hyper-derivative path must first obtain the full joint exact curvature
-    /// before it can return a mathematically valid result.
-    fn requires_joint_outer_hyper_path(&self) -> bool {
-        false
     }
 
     /// Per-block output-channel assignment for the identifiability audit.
@@ -1349,39 +1291,6 @@ pub trait CustomFamily {
         Ok(None)
     }
 
-    /// Optional batched analytic-Hessian / HVP hook.
-    ///
-    /// This is the Hessian-side analogue of
-    /// [`Self::batched_outer_gradient_terms`]: families that can share a
-    /// single factorization, row-leverage stream, or directional θθ kernel
-    /// across all explicit outer-Hessian terms return the exact profiled
-    /// Hessian here.  The evaluator uses this hook only for Hessian-capable
-    /// families and only after the inner mode has been fitted; default
-    /// `None` leaves unsupported families on their existing exact path.
-    fn batched_outer_hessian_terms(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &CustomFamilyHyperLayout,
-        rho: &Array1<f64>,
-        hessian_workspace: Option<Arc<dyn ExactNewtonJointHessianWorkspace>>,
-    ) -> Result<Option<BatchedOuterHessianTerms>, String> {
-        assert_valid_blockspecs(specs, "batched outer Hessian terms");
-        assert_states_match_specs(block_states, specs, "batched outer Hessian terms");
-        assert_hyper_layout_matches_specs(hyper_layout, specs, "batched outer Hessian terms");
-        assert_rho_matches_specs(rho, specs, "batched outer Hessian terms");
-        validate_hessian_workspace_ready(
-            &hessian_workspace,
-            "batched outer Hessian terms",
-            gam_problem::EvalMode::ValueGradientHessian,
-        )?;
-        Ok(self
-            .outer_hyper_hessian_operator(specs)
-            .map(|operator| BatchedOuterHessianTerms {
-                outer_hessian: gam_problem::HessianValue::Operator(operator),
-            }))
-    }
-
     /// Explicit name for the inner coefficient-space Hessian HVP capability.
     ///
     /// Kept separate from outer hyper-Hessian capabilities so CTN/GAMLSS row
@@ -1425,31 +1334,6 @@ pub trait CustomFamily {
     fn outer_hyper_hessian_dense_available(&self, specs: &[ParameterBlockSpec]) -> bool {
         assert_valid_blockspecs(specs, "outer hyper-Hessian dense availability");
         true
-    }
-
-    /// Family-supplied exact outer Hessian operator over θ = (ρ, ψ).
-    ///
-    /// When a family can produce the full profiled outer Hessian as a
-    /// matrix-free Hv operator — using its own directional θθ kernels and
-    /// trace algebra rather than the generic per-pair enumeration — it
-    /// overrides this method and returns `Some(op)`.  The unified REML/LAML
-    /// evaluator wires the operator into `HessianValue::Operator` via
-    /// the `HessianDerivativeProvider::family_outer_hessian_operator` hook
-    /// the family installs on its provider; consumers see a generic
-    /// `Arc<dyn HessianOperator>` (`apply_into`, `apply_mat`, `dim`, and the
-    /// explicit materialization work model).
-    ///
-    /// Default returns `None`, leaving the family on the existing pairwise
-    /// assembly path.  This is the architectural contract for CTN, survival
-    /// (Gompertz-Makeham + timewiggle), GAMLSS location-scale, and
-    /// Bernoulli marginal-slope families to plug their directional
-    /// outer-HVP operators into the same surface.
-    fn outer_hyper_hessian_operator(
-        &self,
-        specs: &[ParameterBlockSpec],
-    ) -> Option<Arc<dyn gam_problem::HessianOperator>> {
-        assert_valid_blockspecs(specs, "outer hyper-Hessian operator");
-        None
     }
 
     /// Optional spec-aware exact joint Hessian.
@@ -2103,58 +1987,13 @@ pub trait CustomFamily {
         None
     }
 
-    /// Optional contracted second beta-derivative of the observed joint
-    /// Newton information:
-    ///
-    ///   ∇²_β tr(W H(β))
-    ///
-    /// for a fixed full-joint trace weight `W`.
-    ///
-    /// This is the wide-p route for Jeffreys' omitted second-directional
-    /// completion. The default returns `None`, so callers fall back to the
-    /// existing p(p+1)/2 pairwise `H''[e_a,e_b]` path.
-    fn exact_newton_joint_contracted_trace_hessian(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        weight: &Array2<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        if block_states.len() != specs.len() {
-            return Err(format!(
-                "exact_newton_joint_contracted_trace_hessian default: block state count {} != spec count {}",
-                block_states.len(),
-                specs.len()
-            ));
-        }
-        let total = specs.iter().map(|spec| spec.design.ncols()).sum::<usize>();
-        if weight.dim() != (total, total) {
-            return Err(format!(
-                "exact_newton_joint_contracted_trace_hessian default: weight shape {:?} != ({total}, {total})",
-                weight.dim()
-            ));
-        }
-        for (block_idx, (state, spec)) in block_states.iter().zip(specs.iter()).enumerate() {
-            let p_block = spec.design.ncols();
-            if state.beta.len() != p_block {
-                return Err(format!(
-                    "exact_newton_joint_contracted_trace_hessian default: block {block_idx} beta length {} != design cols {p_block}",
-                    state.beta.len()
-                ));
-            }
-        }
-        Ok(None)
-    }
-
     /// Contracted second beta-derivative matching
     /// [`Self::joint_jeffreys_information_with_specs`]:
     ///
     ///   ∇²_β tr(W I_J(β)).
     ///
-    /// Defaults to the observed-information contract above. Families that
-    /// override the Jeffreys information with expected/Fisher information
-    /// should override this too when they can compute the contraction in one
-    /// pass; otherwise the default `None` preserves the pairwise `H''`
-    /// fallback through
+    /// A family that can compute the contraction in one pass overrides this; the
+    /// default `None` leaves the pairwise `H''` route through
     /// [`Self::joint_jeffreys_information_second_directional_derivative_with_specs`].
     ///
     /// `W` is any symmetric weight, not necessarily PSD: callers fold signed
@@ -2166,7 +2005,13 @@ pub trait CustomFamily {
         specs: &[ParameterBlockSpec],
         weight: &Array2<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        self.exact_newton_joint_contracted_trace_hessian(block_states, specs, weight)
+        assert_states_match_specs(block_states, specs, "contracted Jeffreys trace Hessian");
+        assert!(
+            weight.is_square(),
+            "contracted Jeffreys trace Hessian: weight shape {:?}",
+            weight.dim()
+        );
+        Ok(None)
     }
 
     /// Whether
@@ -2406,85 +2251,14 @@ pub trait CustomFamily {
     /// factor for `H`, `dH`, `d²H`, and penalized trace operators within that
     /// evaluation, but they do not differentiate the scale itself.
     ///
-    /// Families overriding this must also make
-    /// `exact_newton_outer_curvature_directional_derivative[_with_specs]` and
-    /// `exact_newton_outer_curvature_second_directional_derivative[_with_specs]`
-    /// return derivatives in that same scaled curvature space.
+    /// Families overriding this must also return the directional derivatives of the
+    /// joint Hessian in that same scaled curvature space.
     fn exact_newton_outer_curvature(
         &self,
         block_states: &[ParameterBlockState],
     ) -> Result<Option<ExactNewtonOuterCurvature>, String> {
         assert_blockstates_are_a_point(block_states, "exact Newton outer curvature");
         Ok(None)
-    }
-
-    /// Optional first directional derivative matching
-    /// `exact_newton_outer_curvature`.
-    fn exact_newton_outer_curvature_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        self.exact_newton_joint_hessian_directional_derivative(block_states, d_beta_flat)
-    }
-
-    /// Spec-aware variant of `exact_newton_outer_curvature_directional_derivative`.
-    fn exact_newton_outer_curvature_directional_derivative_with_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        // Dropping the specs on the way to the spec-free variant is only sound
-        // when they describe the very states being differentiated.
-        assert_valid_blockspecs(specs, "exact Newton outer curvature directional derivative");
-        assert_states_match_specs(
-            block_states,
-            specs,
-            "exact Newton outer curvature directional derivative",
-        );
-        self.exact_newton_outer_curvature_directional_derivative(block_states, d_beta_flat)
-    }
-
-    /// Optional second directional derivative matching
-    /// `exact_newton_outer_curvature`.
-    fn exact_newton_outer_curvature_second_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        d_beta_u_flat: &Array1<f64>,
-        d_beta_v_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        self.exact_newton_joint_hessiansecond_directional_derivative(
-            block_states,
-            d_beta_u_flat,
-            d_beta_v_flat,
-        )
-    }
-
-    /// Spec-aware variant of `exact_newton_outer_curvature_second_directional_derivative`.
-    fn exact_newton_outer_curvature_second_directional_derivative_with_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        d_beta_u_flat: &Array1<f64>,
-        d_beta_v_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        // Same contract as the first-order sibling: the specs may only be
-        // dropped once they are known to describe these states.
-        assert_valid_blockspecs(
-            specs,
-            "exact Newton outer curvature second directional derivative",
-        );
-        assert_states_match_specs(
-            block_states,
-            specs,
-            "exact Newton outer curvature second directional derivative",
-        );
-        self.exact_newton_outer_curvature_second_directional_derivative(
-            block_states,
-            d_beta_u_flat,
-            d_beta_v_flat,
-        )
     }
 
     /// Optional spec-aware exact first directional derivative of the joint Hessian.
@@ -2591,68 +2365,6 @@ pub trait CustomFamily {
         )
     }
 
-    /// Optional joint multi-block outer-hyper surrogate Hessian over the
-    /// flattened coefficient vector.
-    ///
-    /// This hook exists for families whose inner working representation is
-    /// block-diagonal/diagonal in `evaluate(...)`, but whose outer profiled
-    /// smoothing derivatives are still joint because the fitted mode response
-    /// couples blocks. The generic blockwise outer-hyper surrogate only sees
-    /// per-block working sets, so it cannot recover missing cross-block
-    /// curvature on its own.
-    ///
-    /// Families that can construct a mathematically valid joint surrogate
-    /// `H_L(beta)` for the current realized `specs` may override this and the
-    /// two directional derivative hooks below. Generic code then reuses the
-    /// same joint rho-calculus as the exact path, but on the family-supplied
-    /// surrogate curvature instead of the exact Newton Hessian.
-    ///
-    /// Default behavior is to reuse the spec-aware exact joint curvature when
-    /// the family already provides it. That is the mathematically correct
-    /// repair for the old broken multi-block blockwise surrogate path: if the
-    /// family knows the full coupled Hessian and its beta-drifts, generic code
-    /// should use that joint information instead of pretending per-block
-    /// working sets are enough.
-    fn joint_outer_hyper_surrogate_hessian_with_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-    ) -> Result<Option<Array2<f64>>, String> {
-        self.exact_newton_joint_hessian_with_specs(block_states, specs)
-    }
-
-    /// Optional first beta-directional derivative of the joint surrogate
-    /// outer-hyper Hessian.
-    fn joint_outer_hyper_surrogate_hessian_directional_derivative_with_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        self.exact_newton_joint_hessian_directional_derivative_with_specs(
-            block_states,
-            specs,
-            d_beta_flat,
-        )
-    }
-
-    /// Optional second beta-directional derivative of the joint surrogate
-    /// outer-hyper Hessian.
-    fn joint_outer_hyper_surrogate_hessian_second_directional_derivative_with_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        d_beta_u_flat: &Array1<f64>,
-        d_betav_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        self.exact_newton_joint_hessian_second_directional_derivative_with_specs(
-            block_states,
-            specs,
-            d_beta_u_flat,
-            d_betav_flat,
-        )
-    }
-
     /// Optional exact directional derivative of diagonal working weights along
     /// a predictor-space direction `d_eta` for `BlockWorkingSet::Diagonal`.
     ///
@@ -2678,39 +2390,6 @@ pub trait CustomFamily {
             block_index,
             d_eta,
             "diagonal working-weight directional derivative",
-        );
-        Ok(None)
-    }
-
-    /// Optional exact second directional derivative of diagonal working weights.
-    ///
-    /// This callback supplies the `d²w` term for static-design single-block
-    /// generic fallback Hessian drift:
-    ///
-    ///   D²_beta H_L[u, v] = X^T diag(D²w[D eta_u, D eta_v]) X.
-    ///
-    /// Families with coefficient-dependent block geometry must use an exact
-    /// Newton Hessian path or a joint outer path until second-order geometry
-    /// hooks are available; the generic diagonal fallback will reject nonzero
-    /// first-order geometry while building `d²H`.
-    fn diagonalworking_weights_second_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        block_index: usize,
-        d_eta_u: &Array1<f64>,
-        d_eta_v: &Array1<f64>,
-    ) -> Result<Option<Array1<f64>>, String> {
-        assert_block_local_eta_direction(
-            block_states,
-            block_index,
-            d_eta_u,
-            "diagonal working-weight second directional derivative (u)",
-        );
-        assert_block_local_eta_direction(
-            block_states,
-            block_index,
-            d_eta_v,
-            "diagonal working-weight second directional derivative (v)",
         );
         Ok(None)
     }

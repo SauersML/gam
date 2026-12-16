@@ -477,58 +477,6 @@ pub(crate) fn weighted_normal_equations(
     Ok(x.xt_diag_x_signed_op(FiniteSignedWeightsView::try_from_array(w)?)?)
 }
 
-/// Directional derivative of a diagonal working-set block's data Hessian
-/// `H = Xᵀ W X`:
-///
-/// `D_β H[d] = Xᵀ diag(dw) X + (dXᵀ W X + Xᵀ W dX)`,
-///
-/// where the bracket appears only when the block geometry moves the design,
-/// i.e. `geometry = Some((dX, w))`. `X` is used as an operator throughout. The
-/// signed Gram streams through `xt_diag_x_signed_op`, and `M = Xᵀ W dX` is
-/// accumulated over bounded row chunks of `X`, with the bracket equal to
-/// `M + Mᵀ`. No n×p copy of the design is ever formed.
-pub(crate) fn diagonal_block_hessian_drift(
-    x: &DesignMatrix,
-    dw: &Array1<f64>,
-    geometry: Option<(&Array2<f64>, &Array1<f64>)>,
-) -> Result<Array2<f64>, CustomFamilyError> {
-    let mut drift = weighted_normal_equations(x, dw)?;
-    let Some((dx, w)) = geometry else {
-        return Ok(drift);
-    };
-    let (n, p) = (x.nrows(), x.ncols());
-    if dx.nrows() != n || dx.ncols() != p || w.len() != n {
-        return Err(CustomFamilyError::DimensionMismatch {
-            reason: format!(
-                "diagonal dH geometry shape mismatch: dX is {}x{}, weights {}, design {n}x{p}",
-                dx.nrows(),
-                dx.ncols(),
-                w.len()
-            ),
-        });
-    }
-    let chunk = gam_linalg::utils::row_chunk_for_byte_budget(n, p);
-    let mut x_rows = Array2::<f64>::zeros((chunk, p));
-    let mut wdx_rows = Array2::<f64>::zeros((chunk, p));
-    let mut xt_w_dx = Array2::<f64>::zeros((p, p));
-    for start in (0..n).step_by(chunk) {
-        let end = (start + chunk).min(n);
-        let len = end - start;
-        let mut x_view = x_rows.slice_mut(s![..len, ..]);
-        gam_linalg::matrix::DenseDesignOperator::row_chunk_into(x, start..end, x_view.view_mut())
-            .map_err(|error| error.to_string())?;
-        let mut wdx_view = wdx_rows.slice_mut(s![..len, ..]);
-        wdx_view.assign(&dx.slice(s![start..end, ..]));
-        for (mut row, &wi) in wdx_view.rows_mut().into_iter().zip(w.slice(s![start..end])) {
-            row *= wi;
-        }
-        xt_w_dx += &fast_atb(&x_view, &wdx_view);
-    }
-    drift += &xt_w_dx;
-    drift += &xt_w_dx.t();
-    Ok(drift)
-}
-
 pub(crate) fn shift_linear_constraints_to_delta(
     constraints: &ConstraintSet,
     beta: &Array1<f64>,
@@ -1075,44 +1023,6 @@ impl BlockPenaltyRoots {
             + self.terms.len()
     }
 
-    /// The concatenated coefficients a joint term reads, formed only when a
-    /// joint term exists (an empty vector otherwise, which no term reads).
-    fn joint_coefficients<'a, B>(&self, block_beta: &B) -> Array1<f64>
-    where
-        B: Fn(usize) -> ndarray::ArrayView1<'a, f64>,
-    {
-        if !self.has_joint {
-            return Array1::zeros(0);
-        }
-        (0..self.s_lambdas.len())
-            .flat_map(|block| block_beta(block).to_vec())
-            .collect()
-    }
-
-    fn value_with<'a, B>(&self, block_beta: B) -> PenaltyValue
-    where
-        B: Fn(usize) -> ndarray::ArrayView1<'a, f64>,
-    {
-        let joint = self.joint_coefficients(&block_beta);
-        let mut value = 0.0_f64;
-        let mut magnitude = 0.0_f64;
-        for term in &self.terms {
-            let coefficients = match term.block {
-                Some(block) => block_beta(block),
-                None => joint.view(),
-            };
-            let term_value =
-                root_term_value(term, coefficients.slice(ndarray::s![term.columns.clone()]));
-            value += term_value.value;
-            magnitude += term_value.magnitude;
-        }
-        PenaltyValue {
-            value,
-            depth: self.accumulation_depth(),
-            magnitude,
-        }
-    }
-
     /// `½Σ_k λ_k‖R_kβ‖²` over every term, with the accumulation that bounds its
     /// rounding.
     ///
@@ -1127,13 +1037,27 @@ impl BlockPenaltyRoots {
     /// On a null direction `ŷ ≈ 0` and the magnitude is `½λγ_q‖m‖²`, so the band
     /// is `O(λu²)`: the root form carries no first-order `λ`-amplified term, which
     /// the dense `½βᵀS_λβ` could not avoid.
-    pub(crate) fn value(&self, betas: &[Array1<f64>]) -> PenaltyValue {
-        self.value_with(|block| betas[block].view())
-    }
-
-    /// [`Self::value`] at the coefficients `states` carry.
-    pub(crate) fn value_of_states(&self, states: &[ParameterBlockState]) -> PenaltyValue {
-        self.value_with(|block| states[block].beta.view())
+    pub(crate) fn value(&self, states: &[ParameterBlockState]) -> PenaltyValue {
+        // Only a joint-bundle term reads the concatenated coefficients.
+        let joint: Array1<f64> = if self.has_joint {
+            states.iter().flat_map(|state| state.beta.iter().copied()).collect()
+        } else {
+            Array1::zeros(0)
+        };
+        let mut value = 0.0_f64;
+        let mut magnitude = 0.0_f64;
+        for term in &self.terms {
+            let coefficients = term.block.map_or(&joint, |block| &states[block].beta);
+            let term_value =
+                root_term_value(term, coefficients.slice(ndarray::s![term.columns.clone()]));
+            value += term_value.value;
+            magnitude += term_value.magnitude;
+        }
+        PenaltyValue {
+            value,
+            depth: self.accumulation_depth(),
+            magnitude,
+        }
     }
 }
 
@@ -1643,6 +1567,14 @@ mod block_penalty_roots_tests {
         (vec![spec], vec![array![log_lambda]])
     }
 
+    /// One block at `beta`; the penalty reads nothing else of a state.
+    fn at(beta: &Array1<f64>) -> [ParameterBlockState; 1] {
+        [ParameterBlockState {
+            beta: beta.clone(),
+            eta: Array1::zeros(0),
+        }]
+    }
+
     /// The bound on a value's rounding.
     fn band(value: &PenaltyValue) -> f64 {
         gam_linalg::roundoff::accumulation_growth(value.depth) * value.magnitude
@@ -1667,7 +1599,7 @@ mod block_penalty_roots_tests {
         for log_lambda in [0.0, 15.0, 30.0] {
             let (specs, log_lambdas) = reweighted_difference_block(log_lambda);
             let roots = BlockPenaltyRoots::new(&specs, &log_lambdas, None).expect("roots");
-            let evaluated = roots.value(std::slice::from_ref(&beta));
+            let evaluated = roots.value(&at(&beta));
             let term = &roots.terms[0];
             assert_eq!(term.root.nrows(), 6, "declared nullity 1 keeps rank 6");
             let reference = dd_rows(&term.root, &beta)
@@ -1712,7 +1644,7 @@ mod block_penalty_roots_tests {
         let roots = BlockPenaltyRoots::new(&specs, &log_lambdas, None).expect("roots");
         let beta = near_null_beta();
         let delta = Array1::from_iter((0..7).map(|j| 1.0e-4 * ((j * j) as f64 - 5.0)));
-        let (start, end) = (roots.value(&[beta.clone()]), roots.value(&[&beta + &delta]));
+        let (start, end) = (roots.value(&at(&beta)), roots.value(&at(&(&beta + &delta))));
         let s_lambda = &roots.s_lambdas()[0];
         let model = delta.dot(&s_lambda.dot(&beta)) + 0.5 * delta.dot(&s_lambda.dot(&delta));
         let term = &roots.terms[0];

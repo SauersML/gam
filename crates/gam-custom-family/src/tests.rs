@@ -141,63 +141,6 @@ pub(crate) fn assert_block_face(
     );
 }
 
-#[derive(Clone)]
-pub(crate) struct BatchedOuterHessianTestFamily {
-    pub(crate) matrix: Array2<f64>,
-}
-
-pub(crate) struct TestHessianOperator {
-    pub(crate) matrix: Array2<f64>,
-}
-
-impl gam_problem::HessianOperator for TestHessianOperator {
-    fn dim(&self) -> usize {
-        self.matrix.nrows()
-    }
-
-    fn apply_into(
-        &self,
-        v: &Array1<f64>,
-        out: &mut Array1<f64>,
-    ) -> Result<(), opt::ObjectiveEvalError> {
-        out.assign(&self.matrix.dot(v));
-        Ok(())
-    }
-
-    fn materialization(&self) -> opt::HessianMaterialization {
-        opt::HessianMaterialization::Explicit
-    }
-
-    fn materialize_dense(&self) -> Result<Array2<f64>, opt::ObjectiveEvalError> {
-        Ok(self.matrix.clone())
-    }
-}
-
-impl CustomFamily for BatchedOuterHessianTestFamily {
-    fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        assert_states_finite(block_states, "batched outer-Hessian family evaluate");
-        Ok(FamilyEvaluation {
-            log_likelihood: 0.0,
-            blockworking_sets: vec![],
-        })
-    }
-
-    fn outer_hyper_hessian_hvp_available(&self, specs: &[ParameterBlockSpec]) -> bool {
-        assert_specs_consistent(specs, "batched outer-Hessian HVP availability");
-        true
-    }
-
-    fn outer_hyper_hessian_operator(
-        &self,
-        specs: &[ParameterBlockSpec],
-    ) -> Option<Arc<dyn gam_problem::HessianOperator>> {
-        assert_specs_consistent(specs, "batched outer-Hessian operator");
-        Some(Arc::new(TestHessianOperator {
-            matrix: self.matrix.clone(),
-        }))
-    }
-}
-
 #[test]
 pub(crate) fn blockwise_fit_from_parts_accepts_stacked_solver_eta_with_canonical_geometry_rows() {
     let canonical_design = DesignMatrix::from(Array2::ones((2, 1)));
@@ -267,64 +210,6 @@ pub(crate) fn blockwise_fit_from_parts_accepts_stacked_solver_eta_with_canonical
 }
 
 #[test]
-pub(crate) fn batched_outer_hessian_terms_materialize_to_exact_small_matrix() {
-    let exact = array![[4.0, -1.0], [-1.0, 3.0]];
-    let family = BatchedOuterHessianTestFamily {
-        matrix: exact.clone(),
-    };
-    let hyper_layout = test_design_hyper_layout(Vec::new());
-    // rho.len() must equal sum(spec.penalties.len()); empty specs ⇒ empty rho.
-    let terms = family
-        .batched_outer_hessian_terms(&[], &[], &hyper_layout, &Array1::<f64>::zeros(0), None)
-        .expect("batched Hessian hook succeeds")
-        .expect("test family exposes batched HVP terms");
-    let operator = match terms.outer_hessian {
-        gam_problem::HessianValue::Operator(operator) => operator,
-        _ => panic!("batched hook should expose an operator"),
-    };
-    let dense = operator
-        .apply_mat(Array2::<f64>::eye(2).view())
-        .expect("operator materializes on small exact case");
-    assert_eq!(dense, exact);
-}
-
-#[test]
-pub(crate) fn batched_outer_hessian_operator_selected_only_for_hessian_eval() {
-    let family = BatchedOuterHessianTestFamily {
-        matrix: array![[2.0, 0.5], [0.5, 5.0]],
-    };
-    let selected = custom_family_batched_outer_hessian_operator(
-        &family,
-        &[],
-        &[],
-        &test_design_hyper_layout(vec![]),
-        &Array1::<f64>::zeros(0),
-        None,
-        EvalMode::ValueGradientHessian,
-    )
-    .expect("selection check succeeds");
-    assert!(
-        selected.is_some(),
-        "supported Hessian/HVP families should select the batched operator path"
-    );
-
-    let not_selected = custom_family_batched_outer_hessian_operator(
-        &family,
-        &[],
-        &[],
-        &test_design_hyper_layout(vec![]),
-        &Array1::<f64>::zeros(0),
-        None,
-        EvalMode::ValueAndGradient,
-    )
-    .expect("non-Hessian selection check succeeds");
-    assert!(
-        not_selected.is_none(),
-        "batched Hessian terms must not run for gradient-only evaluations"
-    );
-}
-
-#[test]
 pub(crate) fn batched_outer_gradient_override_rejected_when_jeffreys_curvature_is_active() {
     assert!(
         batched_outer_gradient_contract_allows_override(None),
@@ -386,6 +271,18 @@ pub(crate) fn solve_blockweighted_system(
         .map_err(|_| CustomFamilyError::NumericalFailure {
             reason: "block solve failed after ridge retries".to_string(),
         })
+}
+
+/// The derivatives of a likelihood whose curvature does not move with `β`, as a provider that
+/// supplies none.
+fn curvature_without_drift() -> JointDerivProvider {
+    JointDerivProvider {
+        compute_dh: Arc::new(|_: &Array1<f64>| Ok(None)),
+        compute_dh_many: None,
+        compute_d2h: Arc::new(|_: &Array1<f64>, _: &Array1<f64>| Ok(None)),
+        compute_d2h_many: None,
+        second_correction_traces: None,
+    }
 }
 
 #[test]
@@ -718,11 +615,6 @@ pub(crate) fn joint_outer_gradient_uses_projected_trace_for_rank_deficient_penal
         use_outer_hessian: false,
         ..BlockwiseFitOptions::default()
     };
-    let no_dh =
-        |_: &Array1<f64>| -> Result<Option<DriftDerivResult>, CustomFamilyError> { Ok(None) };
-    let no_d2h = |_: &Array1<f64>,
-                  _: &Array1<f64>|
-     -> Result<Option<DriftDerivResult>, CustomFamilyError> { Ok(None) };
 
     let projected = joint_outer_evaluate(
         &inner,
@@ -730,11 +622,9 @@ pub(crate) fn joint_outer_gradient_uses_projected_trace_for_rank_deficient_penal
         &per_block,
         &rho,
         &beta,
-        JointHessianSource::Dense(h.clone()),
+        LikelihoodCurvature::unscaled(JointHessianSource::Dense(h.clone())),
+        curvature_without_drift(),
         &ranges,
-        3,
-        1.0,
-        0.0,
         true,
         true,
         true,
@@ -743,16 +633,6 @@ pub(crate) fn joint_outer_gradient_uses_projected_trace_for_rank_deficient_penal
         &options,
         gam_problem::RhoPrior::Flat,
         PseudoLogdetMode::Smooth,
-        &no_dh,
-        None,
-        &no_d2h,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
         None,
         None,
         None,
@@ -766,11 +646,9 @@ pub(crate) fn joint_outer_gradient_uses_projected_trace_for_rank_deficient_penal
         &per_block,
         &rho,
         &beta,
-        JointHessianSource::Dense(h.clone()),
+        LikelihoodCurvature::unscaled(JointHessianSource::Dense(h.clone())),
+        curvature_without_drift(),
         &ranges,
-        3,
-        1.0,
-        0.0,
         true,
         true,
         false,
@@ -779,16 +657,6 @@ pub(crate) fn joint_outer_gradient_uses_projected_trace_for_rank_deficient_penal
         &options,
         gam_problem::RhoPrior::Flat,
         PseudoLogdetMode::Smooth,
-        &no_dh,
-        None,
-        &no_d2h,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
         None,
         None,
         None,
@@ -898,11 +766,6 @@ pub(crate) fn joint_outer_gradient_projected_trace_drops_joint_null() {
         use_outer_hessian: false,
         ..BlockwiseFitOptions::default()
     };
-    let no_dh =
-        |_: &Array1<f64>| -> Result<Option<DriftDerivResult>, CustomFamilyError> { Ok(None) };
-    let no_d2h = |_: &Array1<f64>,
-                  _: &Array1<f64>|
-     -> Result<Option<DriftDerivResult>, CustomFamilyError> { Ok(None) };
 
     let projected = joint_outer_evaluate(
         &inner,
@@ -910,11 +773,9 @@ pub(crate) fn joint_outer_gradient_projected_trace_drops_joint_null() {
         &per_block,
         &rho,
         &beta,
-        JointHessianSource::Dense(h.clone()),
+        LikelihoodCurvature::unscaled(JointHessianSource::Dense(h.clone())),
+        curvature_without_drift(),
         &ranges,
-        3,
-        1.0,
-        0.0,
         true,
         true,
         true,
@@ -923,16 +784,6 @@ pub(crate) fn joint_outer_gradient_projected_trace_drops_joint_null() {
         &options,
         gam_problem::RhoPrior::Flat,
         PseudoLogdetMode::Smooth,
-        &no_dh,
-        None,
-        &no_d2h,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
         None,
         None,
         None,
@@ -983,11 +834,6 @@ pub(crate) fn large_scale_rho_scan_joint_outer_evaluate_is_projection_invariant(
     let h: Array2<f64> =
         array![[4.0, 0.2, 7.0], [0.2, 9.0, -3.0], [7.0, -3.0, 30.0]].mapv(|v| v * n_scale);
 
-    let no_dh =
-        |_: &Array1<f64>| -> Result<Option<DriftDerivResult>, CustomFamilyError> { Ok(None) };
-    let no_d2h = |_: &Array1<f64>,
-                  _: &Array1<f64>|
-     -> Result<Option<DriftDerivResult>, CustomFamilyError> { Ok(None) };
 
     let mut g_un_at_10 = 0.0_f64;
     let mut g_pr_at_10 = 0.0_f64;
@@ -1054,11 +900,9 @@ pub(crate) fn large_scale_rho_scan_joint_outer_evaluate_is_projection_invariant(
             &per_block,
             &rho,
             &beta,
-            JointHessianSource::Dense(h.clone()),
+            LikelihoodCurvature::unscaled(JointHessianSource::Dense(h.clone())),
+            curvature_without_drift(),
             &ranges,
-            3,
-            1.0,
-            0.0,
             true,
             true,
             true,
@@ -1067,16 +911,6 @@ pub(crate) fn large_scale_rho_scan_joint_outer_evaluate_is_projection_invariant(
             &options,
             gam_problem::RhoPrior::Flat,
             PseudoLogdetMode::Smooth,
-            &no_dh,
-            None,
-            &no_d2h,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
             None,
             None,
             None,
@@ -1091,11 +925,9 @@ pub(crate) fn large_scale_rho_scan_joint_outer_evaluate_is_projection_invariant(
             &per_block,
             &rho,
             &beta,
-            JointHessianSource::Dense(h.clone()),
+            LikelihoodCurvature::unscaled(JointHessianSource::Dense(h.clone())),
+            curvature_without_drift(),
             &ranges,
-            3,
-            1.0,
-            0.0,
             true,
             true,
             false,
@@ -1104,16 +936,6 @@ pub(crate) fn large_scale_rho_scan_joint_outer_evaluate_is_projection_invariant(
             &options,
             gam_problem::RhoPrior::Flat,
             PseudoLogdetMode::Smooth,
-            &no_dh,
-            None,
-            &no_d2h,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
             None,
             None,
             None,
@@ -1310,12 +1132,6 @@ pub(crate) fn large_scale_multiblock_outer_gradient_with_realistic_drift_is_boun
     // `hessian_derivative_correction_result` β-chain — not in the
     // evaluator. If it FAILS, the evaluator itself has the defect at
     // large scale + Duchon-shape S.
-    let no_dh =
-        |_: &Array1<f64>| -> Result<Option<DriftDerivResult>, CustomFamilyError> { Ok(None) };
-    let compute_dh = no_dh;
-    let no_d2h = |_: &Array1<f64>,
-                  _: &Array1<f64>|
-     -> Result<Option<DriftDerivResult>, CustomFamilyError> { Ok(None) };
 
     // ── ParameterBlockSpec for each block.
     let mk_spec = |name: &str,
@@ -1433,11 +1249,9 @@ pub(crate) fn large_scale_multiblock_outer_gradient_with_realistic_drift_is_boun
         &per_block,
         &rho,
         &beta_flat,
-        JointHessianSource::Dense(h.clone()),
+        LikelihoodCurvature::unscaled(JointHessianSource::Dense(h.clone())),
+        curvature_without_drift(),
         &ranges,
-        p_total,
-        1.0,
-        0.0,
         true,
         true,
         true,
@@ -1446,16 +1260,6 @@ pub(crate) fn large_scale_multiblock_outer_gradient_with_realistic_drift_is_boun
         &options,
         gam_problem::RhoPrior::Flat,
         PseudoLogdetMode::Smooth,
-        &compute_dh,
-        None,
-        &no_d2h,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
         None,
         None,
         None,
@@ -5558,19 +5362,6 @@ impl CustomFamily for OneBlockGaussianFamily {
         assert_states_finite(block_states, "Gaussian diagonal weight drift");
         Ok(Some(Array1::zeros(d_eta.len())))
     }
-
-    fn diagonalworking_weights_second_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        block_idx: usize,
-        d_eta_u: &Array1<f64>,
-        d_eta_v: &Array1<f64>,
-    ) -> Result<Option<Array1<f64>>, String> {
-        assert_eq!(block_idx, 0);
-        assert_states_finite(block_states, "Gaussian diagonal weight second drift");
-        assert_direction_finite(d_eta_v, "Gaussian diagonal weight second drift");
-        Ok(Some(Array1::zeros(d_eta_u.len())))
-    }
 }
 
 /// One coefficient under `β ≥ lower`, whose likelihood `2 ln x − x` with
@@ -9098,17 +8889,7 @@ pub(crate) fn fold_third_derivative_prices_a_moving_curvature_drift_2765() {
 
     let states = states_at(0.0);
     let synced = Arc::new(states.clone());
-    let dh =
-        crate::joint_newton::exact_newton_dh_closure(&family, Arc::clone(&synced), &specs, 1, false, 1.0, None);
-    let d2h =
-        crate::joint_newton::exact_newton_d2h_closure(&family, Arc::clone(&synced), &specs, 1, false, 1.0, None);
-    let provider = crate::inner_blockwise_fit::BorrowedJointDerivProvider {
-        compute_dh: &dh,
-        compute_dh_many: None,
-        compute_d2h: &d2h,
-        compute_d2h_many: None,
-        family_outer_hessian_operator: None,
-    };
+    let provider = joint_curvature_drifts(&family, &synced, &specs, 1, None);
     let (third, completion) =
         gam_solve::estimate::reml::reml_outer_engine::inner_mode_third_derivative(&provider, &array![1.0])
             .expect("t3 along the curvature's direction");
@@ -9194,10 +8975,6 @@ pub(crate) fn fold_third_derivative_prices_the_moving_jeffreys_completion_2765()
     let states = states_at(&beta);
     let total = 2;
     let synced = Arc::new(states.clone());
-    let dh =
-        crate::joint_newton::exact_newton_dh_closure(&family, Arc::clone(&synced), &specs, total, false, 1.0, None);
-    let d2h =
-        crate::joint_newton::exact_newton_d2h_closure(&family, Arc::clone(&synced), &specs, total, false, 1.0, None);
     for arm in ["priced in the drift", "carried by the right-hand side", "not supplied"] {
         let mut drift =
             custom_family_outer_jeffreys_hphi_drift_batched(&family, &states, &specs, &ranges)
@@ -9215,13 +8992,7 @@ pub(crate) fn fold_third_derivative_prices_the_moving_jeffreys_completion_2765()
         if arm == "not supplied" {
             drift.completion_derivatives_supplied = false;
         }
-        let base = crate::inner_blockwise_fit::BorrowedJointDerivProvider {
-            compute_dh: &dh,
-            compute_dh_many: None,
-            compute_d2h: &d2h,
-            compute_d2h_many: None,
-            family_outer_hessian_operator: None,
-        };
+        let base = joint_curvature_drifts(&family, &synced, &specs, total, None);
         let provider =
             crate::joint_derivatives::JeffreysHphiAwareJointDerivatives::new(Box::new(base), drift, total);
         let (third, completion) =

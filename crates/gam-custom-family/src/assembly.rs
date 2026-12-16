@@ -847,11 +847,9 @@ pub(crate) fn joint_outer_evaluate(
     per_block: &[Array1<f64>],
     rho: &Array1<f64>,
     beta_flat: &Array1<f64>,
-    h_joint_unpen: JointHessianSource,
+    likelihood: LikelihoodCurvature,
+    drifts: JointDerivProvider,
     ranges: &[(usize, usize)],
-    total: usize,
-    rho_curvature_scale: f64,
-    hessian_logdet_correction: f64,
     include_logdet_h: bool,
     include_logdet_s: bool,
     project_hessian_logdet: bool,
@@ -863,36 +861,8 @@ pub(crate) fn joint_outer_evaluate(
     options: &BlockwiseFitOptions,
     rho_prior: gam_problem::RhoPrior,
     pseudo_logdet_mode: PseudoLogdetMode,
-    compute_dh: &DriftDerivFn<'_>,
-    compute_dh_many: Option<&DriftDerivManyFn<'_>>,
-    compute_d2h: &DriftSecondDerivFn<'_>,
-    compute_d2h_many: Option<&DriftSecondDerivManyFn<'_>>,
-    owned_compute_dh: Option<
-        Arc<dyn Fn(&Array1<f64>) -> Result<Option<DriftDerivResult>, CustomFamilyError> + Send + Sync>,
-    >,
-    owned_compute_dh_many: Option<
-        Arc<dyn Fn(&[Array1<f64>]) -> Result<Vec<Option<DriftDerivResult>>, CustomFamilyError> + Send + Sync>,
-    >,
-    owned_compute_d2h: Option<
-        Arc<
-            dyn Fn(&Array1<f64>, &Array1<f64>) -> Result<Option<DriftDerivResult>, CustomFamilyError>
-                + Send
-                + Sync,
-        >,
-    >,
-    owned_compute_d2h_many: Option<
-        Arc<
-            dyn Fn(&[(Array1<f64>, Array1<f64>)]) -> Result<Vec<Option<DriftDerivResult>>, CustomFamilyError>
-                + Send
-                + Sync,
-        >,
-    >,
-    // The outer Hessian's second-order correction traces from the workspace's
-    // row kernels (gam#2922), paired with the owned closures above.
-    owned_second_correction_traces: Option<Arc<DriftSecondCorrectionTracesFn>>,
     ext_bundle: Option<ExtCoordBundle>,
     first_order_trace_skip: Option<Array1<f64>>,
-    batched_outer_hessian_operator: Option<Arc<dyn gam_problem::HessianOperator>>,
     // Universal under-identification robustness (always armed when the family can
     // expose an exact joint Hessian). The
     // outer REML logdet AND its trace derivatives must run on the same
@@ -923,6 +893,13 @@ pub(crate) fn joint_outer_evaluate(
     // provider is used unwrapped.
     jeffreys_hphi_drift: Option<JeffreysHphiDriftBatchFn>,
 ) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
+    let LikelihoodCurvature {
+        hessian: h_joint_unpen,
+        rho_curvature_scale,
+        hessian_logdet_correction,
+        ..
+    } = likelihood;
+    let total = beta_flat.len();
     let (robust_jeffreys_phi, robust_jeffreys_hphi, robust_jeffreys_completion): (
         Option<f64>,
         Option<Array2<f64>>,
@@ -1131,27 +1108,6 @@ pub(crate) fn joint_outer_evaluate(
         criterion_face_tangent(inner)?
     };
 
-    // Build derivative provider from the caller-supplied closures.
-    let base_provider_box: Box<dyn HessianDerivativeProvider + '_> =
-        if let (Some(owned_dh), Some(owned_d2h)) = (owned_compute_dh, owned_compute_d2h) {
-            Box::new(OwnedJointDerivProvider {
-                compute_dh: owned_dh,
-                compute_dh_many: owned_compute_dh_many,
-                compute_d2h: owned_d2h,
-                compute_d2h_many: owned_compute_d2h_many,
-                second_correction_traces: owned_second_correction_traces,
-                family_outer_hessian_operator: batched_outer_hessian_operator.clone(),
-            })
-        } else {
-            Box::new(BorrowedJointDerivProvider {
-                compute_dh,
-                compute_dh_many,
-                compute_d2h,
-                compute_d2h_many,
-                family_outer_hessian_operator: batched_outer_hessian_operator.clone(),
-            })
-        };
-
     // Install the Jeffreys-`H_Φ` mode-response drift on top of the likelihood
     // drift whenever the Jeffreys term is active. This is the term that makes the
     // analytic outer gradient match the augmented objective `½ log|H+S_λ+H_Φ|`;
@@ -1170,11 +1126,11 @@ pub(crate) fn joint_outer_evaluate(
             // operator, so no right-hand-side correction exists.
             drift.completion_present = robust_jeffreys_completion.is_some();
             Box::new(JeffreysHphiAwareJointDerivatives::new(
-            base_provider_box,
+            Box::new(drifts),
             drift,
             total,
         ))},
-        None => base_provider_box,
+        None => Box::new(drifts),
     };
 
     let scaled_s_lambdas: Vec<Array2<f64>> = inner
@@ -1534,62 +1490,24 @@ pub(crate) fn joint_outer_evaluate_efs(
     per_block: &[Array1<f64>],
     rho: &Array1<f64>,
     beta_flat: &Array1<f64>,
-    h_joint_unpen: JointHessianSource,
+    likelihood: LikelihoodCurvature,
+    drifts: JointDerivProvider,
     ranges: &[(usize, usize)],
-    total: usize,
-    rho_curvature_scale: f64,
-    hessian_logdet_correction: f64,
     include_logdet_h: bool,
     include_logdet_s: bool,
     project_hessian_logdet: bool,
     options: &BlockwiseFitOptions,
     rho_prior: gam_problem::RhoPrior,
     pseudo_logdet_mode: PseudoLogdetMode,
-    compute_dh: &DriftDerivFn<'_>,
-    compute_dh_many: Option<&DriftDerivManyFn<'_>>,
-    compute_d2h: &DriftSecondDerivFn<'_>,
-    compute_d2h_many: Option<&DriftSecondDerivManyFn<'_>>,
-    owned_compute_dh: Option<
-        Arc<dyn Fn(&Array1<f64>) -> Result<Option<DriftDerivResult>, CustomFamilyError> + Send + Sync>,
-    >,
-    owned_compute_dh_many: Option<
-        Arc<dyn Fn(&[Array1<f64>]) -> Result<Vec<Option<DriftDerivResult>>, CustomFamilyError> + Send + Sync>,
-    >,
-    owned_compute_d2h: Option<
-        Arc<
-            dyn Fn(&Array1<f64>, &Array1<f64>) -> Result<Option<DriftDerivResult>, CustomFamilyError>
-                + Send
-                + Sync,
-        >,
-    >,
-    owned_compute_d2h_many: Option<
-        Arc<
-            dyn Fn(&[(Array1<f64>, Array1<f64>)]) -> Result<Vec<Option<DriftDerivResult>>, CustomFamilyError>
-                + Send
-                + Sync,
-        >,
-    >,
     ext_bundle: Option<ExtCoordBundle>,
 ) -> Result<gam_problem::EfsEval, CustomFamilyError> {
-    let provider_box: Box<dyn HessianDerivativeProvider + '_> =
-        if let (Some(owned_dh), Some(owned_d2h)) = (owned_compute_dh, owned_compute_d2h) {
-            Box::new(OwnedJointDerivProvider {
-                compute_dh: owned_dh,
-                compute_dh_many: owned_compute_dh_many,
-                compute_d2h: owned_d2h,
-                compute_d2h_many: owned_compute_d2h_many,
-                second_correction_traces: None,
-                family_outer_hessian_operator: None,
-            })
-        } else {
-            Box::new(BorrowedJointDerivProvider {
-                compute_dh,
-                compute_dh_many,
-                compute_d2h,
-                compute_d2h_many,
-                family_outer_hessian_operator: None,
-            })
-        };
+    let LikelihoodCurvature {
+        hessian: h_joint_unpen,
+        rho_curvature_scale,
+        hessian_logdet_correction,
+        ..
+    } = likelihood;
+    let total = beta_flat.len();
 
     let scaled_s_lambdas: Vec<Array2<f64>> = inner
         .s_lambdas
@@ -1691,7 +1609,7 @@ pub(crate) fn joint_outer_evaluate_efs(
         include_logdet_s,
         options,
         rho_prior,
-        provider_box,
+        Box::new(drifts),
         ext_bundle.map(|bundle| bundle.scaled(rho_curvature_scale)),
     )
 }
@@ -1754,330 +1672,26 @@ pub(crate) fn outerobjectiveefs<F: CustomFamily + Clone + Send + Sync + 'static>
     refresh_all_block_etas(family, specs, &mut inner.block_states)?;
     refuse_efs_where_the_cone_normalizer_is_priced(family, specs, &inner.block_states)?;
     let ranges = block_param_ranges(specs);
-    let total = ranges.last().map(|(_, end)| *end).unwrap_or(0);
-
-    let efs_eval = {
-        if let Some(joint_bundle) = build_joint_hessian_closures(
-            family,
-            &inner.block_states,
-            specs,
-            total,
-            options,
-            inner.joint_workspace.clone(),
-            // The EFS evaluator always assembles the first-order (gradient)
-            // fixed-point terms; the third-derivative directional cache is the
-            // one it consumes (gam#979).
-            EvalMode::ValueAndGradient,
-        )? {
-            let JointHessianBundle {
-                source: h_joint_unpen,
-                beta_flat,
-                compute_dh,
-                compute_dh_many,
-                compute_d2h,
-                compute_d2h_many,
-                owned_compute_dh,
-                owned_compute_dh_many,
-                owned_compute_d2h,
-                owned_compute_d2h_many,
-                owned_second_correction_traces: _,
-                rho_curvature_scale,
-                hessian_logdet_correction,
-            } = joint_bundle;
-            joint_outer_evaluate_efs(
-                &inner,
-                specs,
-                &per_block,
-                rho,
-                &beta_flat,
-                h_joint_unpen,
-                &ranges,
-                total,
-                rho_curvature_scale,
-                hessian_logdet_correction,
-                include_logdet_h,
-                include_logdet_s,
-                family.use_projected_penalty_logdet(),
-                options,
-                rho_prior.clone(),
-                family.pseudo_logdet_mode(),
-                compute_dh.as_ref(),
-                compute_dh_many.as_deref(),
-                compute_d2h.as_ref(),
-                compute_d2h_many.as_deref(),
-                owned_compute_dh,
-                owned_compute_dh_many,
-                owned_compute_d2h,
-                owned_compute_d2h_many,
-                None,
-            )
-        } else {
-            if family.requires_joint_outer_hyper_path() {
-                return Err(CustomFamilyError::trial_point(
-                    "outer hyper fixed-point evaluation requires a joint exact path for this family",
-                ));
-            }
-            if specs.len() != 1 {
-                return Err(CustomFamilyError::trial_point(
-                    "generic fixed-point outer fallback is only valid for single-block families; multi-block families must provide a joint outer path",
-                ));
-            }
-
-            let eval = family.evaluate(&inner.block_states)?;
-            let block_idx = 0;
-            let spec = &specs[block_idx];
-            let work = &eval.blockworking_sets[block_idx];
-            let p = spec.design.ncols();
-            let mut diagonal_design = None::<DesignMatrix>;
-            let h_joint_unpen = match work {
-                BlockWorkingSet::Diagonal {
-                    working_response: _,
-                    working_weights,
-                }
-                | BlockWorkingSet::NaturalDiagonal {
-                    observed_curvature: working_weights,
-                    ..
-                } => with_block_geometry(
-                    family,
-                    &inner.block_states,
-                    spec,
-                    block_idx,
-                    |x_dyn, _| {
-                        diagonal_design = Some(x_dyn.clone());
-                        weighted_normal_equations(x_dyn, working_weights)
-                    },
-                )?,
-                BlockWorkingSet::ExactNewton {
-                    gradient: _,
-                    hessian,
-                } => {
-                    if hessian.nrows() != p || hessian.ncols() != p {
-                        return Err(CustomFamilyError::DimensionMismatch { reason: format!(
-                            "block {block_idx} exact-newton Hessian shape mismatch in fixed-point outer evaluation: got {}x{}, expected {}x{}",
-                            hessian.nrows(),
-                            hessian.ncols(),
-                            p,
-                            p
-                        ) });
-                    }
-                    hessian.to_dense()
-                }
-            };
-            let beta_flat = inner.block_states[block_idx].beta.clone();
-            let compute_dh = |direction: &Array1<f64>| -> Result<Option<DriftDerivResult>, CustomFamilyError> {
-                if !include_logdet_h {
-                    return Ok(None);
-                }
-                match work {
-                    BlockWorkingSet::ExactNewton { .. } => {
-                        match family.exact_newton_hessian_directional_derivative(
-                            &inner.block_states,
-                            block_idx,
-                            direction,
-                        )? {
-                            Some(h_exact) => {
-                                Ok(Some(DriftDerivResult::Dense(symmetrized_square_matrix(
-                                    h_exact,
-                                    p,
-                                    &format!(
-                                        "block {block_idx} exact-newton dH shape mismatch in fixed-point outer evaluation"
-                                    ),
-                                )?)))
-                            }
-                            None => Err(CustomFamilyError::UnsupportedConfiguration { reason: format!(
-                                "missing exact-newton dH callback for block {block_idx} while fixed-point evaluation requires H_beta term"
-                            ) }),
-                        }
-                    }
-                    BlockWorkingSet::Diagonal {
-                        working_response: _,
-                        working_weights,
-                    }
-                    | BlockWorkingSet::NaturalDiagonal {
-                        observed_curvature: working_weights,
-                        ..
-                    } => {
-                        let x_dyn = diagonal_design.as_ref().ok_or_else(|| {
-                                    format!(
-                                        "missing dynamic design for block {block_idx} diagonal fixed-point correction"
-                                    )
-                                })?;
-                        let n = x_dyn.nrows();
-
-                        let mut d_eta = x_dyn.matrixvectormultiply(direction);
-                        let geom = family.block_geometry_directional_derivative(
-                            &inner.block_states,
-                            block_idx,
-                            spec,
-                            direction,
-                        )?;
-                        let mut d_design = None;
-                        if let Some(geom_dir) = geom {
-                            d_eta += &geom_dir.d_offset;
-                            if let Some(dx) = geom_dir.d_design {
-                                d_eta += &fast_av(&dx, &beta_flat);
-                                d_design = Some(dx);
-                            }
-                        }
-
-                        let dw = family
-                                    .diagonalworking_weights_directional_derivative(
-                                        &inner.block_states,
-                                        block_idx,
-                                        &d_eta,
-                                    )?
-                                    .ok_or_else(|| {
-                                        format!(
-                                            "missing diagonal dW callback for block {block_idx} while fixed-point evaluation requires H_beta term"
-                                        )
-                                    })?;
-                        if dw.len() != n {
-                            return Err(CustomFamilyError::DimensionMismatch { reason: format!(
-                                "block {block_idx} diagonal dW length mismatch in fixed-point outer evaluation: got {}, expected {}",
-                                dw.len(),
-                                n
-                            ) });
-                        }
-                        let correction_mat = diagonal_block_hessian_drift(
-                            x_dyn,
-                            &dw,
-                            d_design.as_ref().map(|dx| (dx, working_weights)),
-                        )?;
-                        Ok(Some(DriftDerivResult::Dense(correction_mat)))
-                    }
-                }
-            };
-            let compute_d2h = |u: &Array1<f64>,
-                               v: &Array1<f64>|
-             -> Result<Option<DriftDerivResult>, CustomFamilyError> {
-                if !include_logdet_h {
-                    return Ok(None);
-                }
-                match work {
-                    BlockWorkingSet::ExactNewton { .. } => {
-                        match family.exact_newton_hessian_second_directional_derivative(
-                            &inner.block_states,
-                            block_idx,
-                            u,
-                            v,
-                        )? {
-                            Some(h_exact) => {
-                                Ok(Some(DriftDerivResult::Dense(symmetrized_square_matrix(
-                                    h_exact,
-                                    p,
-                                    &format!(
-                                        "block {block_idx} exact-newton d2H shape mismatch in fixed-point outer evaluation"
-                                    ),
-                                )?)))
-                            }
-                            None => Err(CustomFamilyError::UnsupportedConfiguration { reason: format!(
-                                "missing exact-newton d2H callback for block {block_idx} while fixed-point evaluation requires H_beta_beta term"
-                            ) }),
-                        }
-                    }
-                    BlockWorkingSet::Diagonal {
-                        working_response: _,
-                        // The diagonal d2H correction re-derives curvature through
-                        // `diagonalworking_weights_second_directional_derivative`
-                        // (`d2w` below), so the base working weights are unused here.
-                        working_weights: _,
-                    }
-                    | BlockWorkingSet::NaturalDiagonal { .. } => {
-                        let x_dyn = diagonal_design.as_ref().ok_or_else(|| {
-                            format!(
-                                "missing dynamic design for block {block_idx} diagonal fixed-point second correction"
-                            )
-                        })?;
-                        let n = x_dyn.nrows();
-                        let reject_second_order_geometry =
-                            |label: &str,
-                             geom: Option<BlockGeometryDirectionalDerivative>|
-                             -> Result<(), CustomFamilyError> {
-                                if let Some(geom_dir) = geom {
-                                    let has_offset =
-                                        geom_dir.d_offset.iter().any(|value| *value != 0.0);
-                                    if geom_dir.d_design.is_some() || has_offset {
-                                        return Err(CustomFamilyError::UnsupportedConfiguration { reason: format!(
-                                            "block {block_idx} diagonal d2H requires second-order block-geometry derivatives for {label}; use an exact-newton or joint outer path"
-                                        ) });
-                                    }
-                                }
-                                Ok(())
-                            };
-                        reject_second_order_geometry(
-                            "first direction",
-                            family.block_geometry_directional_derivative(
-                                &inner.block_states,
-                                block_idx,
-                                spec,
-                                u,
-                            )?,
-                        )?;
-                        reject_second_order_geometry(
-                            "second direction",
-                            family.block_geometry_directional_derivative(
-                                &inner.block_states,
-                                block_idx,
-                                spec,
-                                v,
-                            )?,
-                        )?;
-                        let d_eta_u = x_dyn.matrixvectormultiply(u);
-                        let d_eta_v = x_dyn.matrixvectormultiply(v);
-                        let d2w = family
-                            .diagonalworking_weights_second_directional_derivative(
-                                &inner.block_states,
-                                block_idx,
-                                &d_eta_u,
-                                &d_eta_v,
-                            )?
-                            .ok_or_else(|| {
-                                format!(
-                                    "missing diagonal d2W callback for block {block_idx} while fixed-point evaluation requires H_beta_beta term"
-                                )
-                            })?;
-                        if d2w.len() != n {
-                            return Err(CustomFamilyError::DimensionMismatch { reason: format!(
-                                "block {block_idx} diagonal d2W length mismatch in fixed-point outer evaluation: got {}, expected {}",
-                                d2w.len(),
-                                n
-                            ) });
-                        }
-                        Ok(Some(DriftDerivResult::Dense(diagonal_block_hessian_drift(
-                            x_dyn, &d2w, None,
-                        )?)))
-                    }
-                }
-            };
-            joint_outer_evaluate_efs(
-                &inner,
-                specs,
-                &per_block,
-                rho,
-                &beta_flat,
-                JointHessianSource::Dense(h_joint_unpen),
-                &ranges,
-                total,
-                1.0,
-                0.0,
-                include_logdet_h,
-                include_logdet_s,
-                family.use_projected_penalty_logdet(),
-                options,
-                rho_prior.clone(),
-                family.pseudo_logdet_mode(),
-                &compute_dh,
-                None,
-                &compute_d2h,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
-        }
-    }?;
+    let mode = ModeCurvature::at(family, &inner, specs, options)?;
+    mode.warm_up(EvalMode::ValueAndGradient)?;
+    let drifts = mode.drifts(family, specs);
+    let efs_eval = joint_outer_evaluate_efs(
+        &inner,
+        specs,
+        &per_block,
+        rho,
+        &mode.beta,
+        mode.likelihood,
+        drifts,
+        &ranges,
+        include_logdet_h,
+        include_logdet_s,
+        family.use_projected_penalty_logdet(),
+        options,
+        rho_prior,
+        family.pseudo_logdet_mode(),
+        None,
+    )?;
 
     let warm = ConstrainedWarmStart {
         rho: rho.clone(),

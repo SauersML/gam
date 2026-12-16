@@ -2149,10 +2149,6 @@ impl CustomFamily for GaussianLocationScaleWiggleFamily {
         Ok(ll)
     }
 
-    fn requires_joint_outer_hyper_path(&self) -> bool {
-        true
-    }
-
     fn exact_newton_hessian_directional_derivative(
         &self,
         block_states: &[ParameterBlockState],

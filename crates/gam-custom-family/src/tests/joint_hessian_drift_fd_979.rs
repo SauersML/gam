@@ -14,7 +14,7 @@
 //! finite-difference reference.
 //!
 //! The specific question these tests were written to settle is the asymmetry in
-//! `joint_second_derivative_correction_result`:
+//! `JointDerivProvider`'s second-order correction:
 //!
 //! ```text
 //! let Some(term1) = compute_dh(u_kl)?;                 // u_kl NOT negated

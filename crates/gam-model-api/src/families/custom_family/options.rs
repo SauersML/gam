@@ -24,8 +24,7 @@ pub use gam_problem::{ExactNewtonOuterObjective, ExactOuterDerivativeOrder};
 // undamped score equation.
 pub use gam_problem::validate_blockspec_consistency;
 
-/// Precondition check for the family capability / operator hooks (e.g.
-/// `batched_outer_hessian_terms`, `outer_hyper_hessian_operator`).
+/// Precondition check for the family capability hooks (e.g. `batched_outer_gradient_terms`).
 ///
 /// These hooks operate on whatever block geometry the caller has assembled and
 /// must validate the *consistency* of the specs they are handed — never the
@@ -159,9 +158,9 @@ pub(crate) fn assert_block_local_beta_direction(
 
 /// Precondition check for the per-block hooks that take `(states, block_index,
 /// d_eta)` where the direction lives in the block's *predictor* space
-/// (`diagonalworking_weights_directional_derivative` and its second-order
-/// sibling): `dw` is indexed by row, so a coefficient-space vector slipped in
-/// here would silently produce a weight derivative of the wrong length.
+/// (`diagonalworking_weights_directional_derivative`): `dw` is indexed by row, so
+/// a coefficient-space vector slipped in here would silently produce a weight
+/// derivative of the wrong length.
 pub(crate) fn assert_block_local_eta_direction(
     states: &[ParameterBlockState],
     block_index: usize,
