@@ -1,8 +1,10 @@
 #![cfg(test)]
-//! The design-motion terms of a family with likelihood rows against Richardson
-//! differences of the quantity one order below, starting from the log-likelihood;
-//! a row subsample against reweighted rows; an implicit design against its dense
-//! matrix; and the outer Hessian they enter against differences of its gradient.
+//! The design-motion terms of every family with likelihood rows against
+//! Richardson differences of the quantity one order below, starting from the
+//! log-likelihood; a row subsample against reweighted rows; an implicit design
+//! against its dense matrix; and the outer Hessian they enter against
+//! differences of its gradient.
+
 use super::*;
 use crate::custom_family::{CustomFamilyHyperLayout, EmbeddedImplicitPsiDerivativeOperator};
 use gam_problem::EvalMode;
@@ -13,6 +15,9 @@ use gam_terms::basis::{ImplicitDesignPsiDerivative, initializewiggle_knots_from_
 
 const N: usize = 12;
 const PT: usize = 3;
+const PLS: usize = 2;
+/// Large enough that σ = b + exp(η) is far from exp(η).
+const SIGMA_FLOOR: f64 = 0.2;
 
 fn design(rows: usize, columns: usize, phase: f64) -> Array2<f64> {
     Array2::from_shape_fn((rows, columns), |(i, j)| {
@@ -416,6 +421,20 @@ fn binary_response() -> Array1<f64> {
     Array1::from_shape_fn(N, |i| if i % 3 == 0 { 0.0 } else { 1.0 })
 }
 
+fn real_response() -> Array1<f64> {
+    Array1::from_shape_fn(N, |i| 0.9 * (0.8 * i as f64).cos())
+}
+
+/// Two ψ move the location design and one moves the log-σ design.
+fn location_scale_predictors() -> Vec<MovingBlock> {
+    vec![MovingBlock::new(PT, 2, 0.4), MovingBlock::new(PLS, 1, 1.9)]
+}
+
+/// The location part puts the warp's index where [`mean_beta`] does.
+fn location_scale_beta() -> Array1<f64> {
+    Array1::from_vec(vec![1.3, 0.9, -0.5, 0.5, -0.3])
+}
+
 fn with_warp(beta: Array1<f64>, width: usize) -> Array1<f64> {
     beta.into_iter()
         .chain((0..width).map(|j| 0.12 + 0.05 * (1.1 * j as f64).sin()))
@@ -432,6 +451,99 @@ fn wiggle_width() -> usize {
     monotone_wiggle_basis_with_derivative_order(Array1::zeros(1).view(), &wiggle_knots(), 3, 0)
         .expect("basis")
         .ncols()
+}
+
+fn binomial(link: StandardLink, weights: Array1<f64>) -> BinomialLocationScaleFamily {
+    BinomialLocationScaleFamily {
+        y: binary_response(),
+        weights,
+        link_kind: InverseLink::Standard(link),
+        threshold_design: None,
+        log_sigma_design: None,
+        policy: gam_runtime::resource::ResourcePolicy::default_library(),
+        jeffreys_armed: false,
+    }
+}
+
+#[test]
+fn binomial_design_motion_matches_differences_932() {
+    for link in [StandardLink::Probit, StandardLink::CLogLog] {
+        Case {
+            build: &|weights, _| binomial(link, weights),
+            predictors: location_scale_predictors(),
+            warp: None,
+            beta: location_scale_beta(),
+            third_direction: false,
+        }
+        .check();
+    }
+}
+
+#[test]
+fn gaussian_design_motion_matches_differences_932() {
+    Case {
+        build: &|weights, _| GaussianLocationScaleFamily {
+            y: real_response(),
+            weights,
+            mu_design: None,
+            log_sigma_design: None,
+            sigma_floor: SIGMA_FLOOR,
+            policy: gam_runtime::resource::ResourcePolicy::default_library(),
+            cached_row_scalars: std::sync::RwLock::new(None),
+        },
+        predictors: location_scale_predictors(),
+        warp: None,
+        beta: location_scale_beta(),
+        third_direction: false,
+    }
+    .check();
+}
+
+#[test]
+fn binomial_wiggle_design_motion_matches_differences_932() {
+    Case {
+        build: &|weights, _| BinomialLocationScaleWiggleFamily {
+            y: binary_response(),
+            weights,
+            link_kind: InverseLink::Standard(StandardLink::Probit),
+            threshold_design: None,
+            log_sigma_design: None,
+            wiggle_knots: wiggle_knots(),
+            wiggle_degree: 3,
+            policy: gam_runtime::resource::ResourcePolicy::default_library(),
+            jeffreys_armed: false,
+        },
+        predictors: location_scale_predictors(),
+        warp: Some(&|family, states| {
+            let q0 = Array1::from_shape_fn(N, |i| -states[0].eta[i] * (-states[1].eta[i]).exp());
+            family.wiggle_design(q0.view()).expect("basis")
+        }),
+        beta: with_warp(location_scale_beta(), wiggle_width()),
+        third_direction: false,
+    }
+    .check();
+}
+
+#[test]
+fn gaussian_wiggle_design_motion_matches_differences_932() {
+    Case {
+        build: &|weights, _| GaussianLocationScaleWiggleFamily {
+            y: real_response(),
+            weights,
+            mu_design: None,
+            log_sigma_design: None,
+            sigma_floor: SIGMA_FLOOR,
+            wiggle_knots: wiggle_knots(),
+            wiggle_degree: 3,
+            policy: gam_runtime::resource::ResourcePolicy::default_library(),
+            jeffreys_armed: false,
+        },
+        predictors: location_scale_predictors(),
+        warp: Some(&|family, states| family.wiggle_design(states[0].eta.view()).expect("basis")),
+        beta: with_warp(location_scale_beta(), wiggle_width()),
+        third_direction: false,
+    }
+    .check();
 }
 
 fn mean_wiggle(
@@ -657,16 +769,15 @@ fn an_implicit_design_moves_like_its_dense_matrix_932() {
     implicit.implicit_operator = Some(Arc::new(
         EmbeddedImplicitPsiDerivativeOperator::new(base, 0..PT, PT).expect("operator"),
     ));
-    let family = mean_wiggle(StandardLink::Logit, case_weights(), None);
-    let mean = design(N, PT, 0.4);
-    let warp = warp_basis(&mean);
-    let beta = with_warp(mean_beta(), wiggle_width());
+    let family = binomial(StandardLink::Logit, case_weights());
+    let designs = [design(N, PT, 0.4), design(N, PLS, 1.9)];
+    let beta = location_scale_beta();
     let states = [
-        block(&mean, beta.slice(s![..PT])),
-        block(&warp, beta.slice(s![PT..])),
+        block(&designs[0], beta.slice(s![..PT])),
+        block(&designs[1], beta.slice(s![PT..])),
     ];
-    let specs = [spec(&mean), spec(&warp)];
-    let direction = Array1::from_shape_fn(beta.len(), |j| 0.4 - 0.1 * j as f64);
+    let specs = [spec(&designs[0]), spec(&designs[1])];
+    let direction = Array1::from_shape_fn(PT + PLS, |j| 0.4 - 0.1 * j as f64);
     let [(first, second, moved), (first_dense, second_dense, moved_dense)] =
         [implicit, dense].map(|derivative| {
             let layout = CustomFamilyHyperLayout::new(

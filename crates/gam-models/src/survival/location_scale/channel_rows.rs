@@ -62,7 +62,6 @@ pub(crate) struct SurvivalLsRow {
 }
 
 impl ChannelRow<SLS_ROW_K> for SurvivalLsRow {
-
     fn gradient_hessian(&self) -> ([f64; SLS_ROW_K], [[f64; SLS_ROW_K]; SLS_ROW_K]) {
         let Some((primary, kernel)) = &self.likelihood else {
             return ([0.0; SLS_ROW_K], [[0.0; SLS_ROW_K]; SLS_ROW_K]);
@@ -89,15 +88,13 @@ impl ChannelRow<SLS_ROW_K> for SurvivalLsRow {
 
     fn fifth(
         &self,
-        z: &[f64; SLS_ROW_K],
-        w: &[f64; SLS_ROW_K],
-        v: &[f64; SLS_ROW_K],
+        along: [&[f64; SLS_ROW_K]; 3],
     ) -> Result<[[f64; SLS_ROW_K]; SLS_ROW_K], String> {
         let Some((primary, kernel)) = &self.likelihood else {
             return Ok([[0.0; SLS_ROW_K]; SLS_ROW_K]);
         };
         let fifth = self.fifth.as_ref().ok_or("the row was built without its fifth derivative")?;
-        let [z, w, v] = [z, w, v].map(|direction| self.tied.spread(direction));
+        let [z, w, v] = along.map(|direction| self.tied.spread(direction));
         let fifth = sls_row_fifth_generated(primary, kernel, fifth, &z, &w, &v);
         Ok(self.tied.gather_both(fifth))
     }
@@ -179,7 +176,6 @@ impl SurvivalLsWiggleRow {
 }
 
 impl ChannelRow<SLS_WIGGLE_K> for SurvivalLsWiggleRow {
-
     fn gradient_hessian(&self) -> ([f64; SLS_WIGGLE_K], [[f64; SLS_WIGGLE_K]; SLS_WIGGLE_K]) {
         let (gradient, hessian) = self
             .evaluate(|primary, amplitudes, kernel, basis| {
@@ -226,7 +222,6 @@ impl SurvivalLocationScaleFamily {
         hyper_layout: &CustomFamilyHyperLayout,
         subsample: Option<Arc<OuterScoreSubsample>>,
     ) -> Result<Option<Arc<dyn ExactNewtonJointPsiWorkspace>>, String> {
-        self.validate_joint_specs(specs, "SurvivalLocationScaleFamily design motion")?;
         let policy = &self.policy;
         if self.x_link_wiggle.is_some() {
             design_motion::workspace::<SLS_WIGGLE_K, _>(
@@ -248,8 +243,10 @@ impl SurvivalLocationScaleFamily {
     fn primary_designs(
         &self,
         block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
         policy: &ResourcePolicy,
     ) -> Result<Vec<ChannelDesign>, String> {
+        self.validate_joint_specs(specs, "SurvivalLocationScaleFamily design motion")?;
         let dynamic = self.build_dynamic_geometry(block_states)?;
         let time = [dynamic.time_jac_entry, dynamic.time_jac_exit, dynamic.time_jac_deriv];
         let mut designs: Vec<ChannelDesign> = time
@@ -296,10 +293,10 @@ impl ChannelRowFamily<SLS_ROW_K> for SurvivalLocationScaleFamily {
     fn channel_designs(
         &self,
         block_states: &[ParameterBlockState],
-        _: &[ParameterBlockSpec],
+        specs: &[ParameterBlockSpec],
         policy: &ResourcePolicy,
     ) -> Result<Vec<ChannelDesign>, String> {
-        self.primary_designs(block_states, policy)
+        self.primary_designs(block_states, specs, policy)
     }
 
     fn likelihood_rows(
@@ -335,18 +332,21 @@ impl ChannelRowFamily<SLS_WIGGLE_K> for SurvivalLocationScaleFamily {
     fn channel_designs(
         &self,
         block_states: &[ParameterBlockState],
-        _: &[ParameterBlockSpec],
+        specs: &[ParameterBlockSpec],
         policy: &ResourcePolicy,
     ) -> Result<Vec<ChannelDesign>, String> {
-        self.primary_designs(block_states, policy)
+        self.primary_designs(block_states, specs, policy)
     }
 
     /// The rows are as deep for one direction as for two.
     fn likelihood_rows(
         &self,
         block_states: &[ParameterBlockState],
-        _: usize,
+        directions: usize,
     ) -> Result<LikelihoodRows<SurvivalLsWiggleRow>, String> {
+        if directions > 2 {
+            return Err("the link-wiggle row ends at its fourth derivative".to_string());
+        }
         let dynamic = self.build_dynamic_geometry(block_states)?;
         let SurvivalLsWiggleRowKernel { base, betaw, b_u0, b_u1, .. } =
             SurvivalLsWiggleRowKernel::new(self, &dynamic, 0.0)?;

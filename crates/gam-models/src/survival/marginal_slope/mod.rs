@@ -109,6 +109,7 @@ pub(crate) use std::sync::Arc;
 
 mod alo_replay;
 mod anchor;
+mod baseline_start;
 mod block_jacobians;
 mod block_layout;
 mod calibration;
@@ -157,6 +158,7 @@ mod timewiggle_geometry;
 
 pub use alo_replay::*;
 pub(crate) use anchor::*;
+pub(crate) use baseline_start::*;
 pub(crate) use block_jacobians::*;
 pub(crate) use block_layout::*;
 pub use error::*;
