@@ -33,6 +33,9 @@
 //! the gam#2766 closed form — and on any other residual shape it is the anchor
 //! of that shape, which no closed form reproduces.
 //!
+//! Where the residual's shape moves with the context as well, the weights do
+//! ([`JointLawShape`], gam#2949); the nodes and everything below are unchanged.
+//!
 //! # Compression
 //!
 //! `n` residual vectors are compressed to at most [`DEFAULT_JOINT_LATENT_NODES`]
@@ -52,6 +55,7 @@
 
 use super::*;
 
+use super::joint_law_shape::{JointShapeRows, dot};
 use crate::bms::ConditionalScoreCovariance;
 use serde::{Deserialize, Serialize};
 
@@ -109,6 +113,10 @@ pub struct SurvivalJointLatentLaw {
     /// entries, `None` for an uncalibrated coordinate.
     #[serde(default)]
     pub score_calibrations: Vec<Option<crate::bms::LatentZConditionalCalibration>>,
+    /// How the weights move with the context, where the fit follows a moving shape
+    /// (gam#2949). Read on the marginal-index span, like [`Self::conditional`].
+    #[serde(default)]
+    pub shape: Option<JointLawShape>,
 }
 
 impl SurvivalJointLatentLaw {
@@ -215,7 +223,14 @@ impl SurvivalJointLatentLaw {
                 self.score_calibrations.len()
             ));
         }
-        Ok(())
+        self.shape.as_ref().map_or(Ok(()), |shape| shape.validate(k, context))
+    }
+
+    /// Whether the transport or the weights are read on the marginal-index span, so
+    /// that prediction must rebuild the span the fit read them on.
+    #[inline]
+    pub fn moves_on_the_span(&self) -> bool {
+        self.conditional.is_some() || self.shape.is_some()
     }
 
     /// Coordinate `j`'s conditional location-scale map, if the fit calibrated
@@ -243,8 +258,8 @@ impl SurvivalJointLatentLaw {
     }
 
     /// Materialise the law for `n_rows` rows whose marginal-index span is
-    /// `conditioning`. The span is required exactly when the law carries a
-    /// conditional covariance.
+    /// `conditioning`. The span is required exactly when the law
+    /// [moves on it](Self::moves_on_the_span).
     pub(crate) fn runtime(
         &self,
         conditioning: Option<ArrayView2<'_, f64>>,
@@ -270,18 +285,28 @@ impl SurvivalJointLatentLaw {
         };
         let weights = self.weights.clone();
         let log_weights = weights.iter().map(|weight| weight.ln()).collect();
+        let residual_nodes: Vec<f64> = self.residual_nodes.iter().flatten().copied().collect();
+        let shape = match self.shape.as_ref() {
+            None => None,
+            Some(shape) => {
+                let span = conditioning.filter(|span| span.nrows() == n_rows).ok_or_else(|| {
+                    format!(
+                        "survival marginal-slope joint latent law has a moving shape and needs the \
+                         marginal-index span it was fitted on at its {n_rows} rows"
+                    )
+                })?;
+                Some(shape.rows(k, &residual_nodes, span)?)
+            }
+        };
         Ok(JointLatentLawRuntime {
             score_dim: k,
             node_count: self.residual_nodes.len(),
-            residual_nodes: self
-                .residual_nodes
-                .iter()
-                .flat_map(|node| node.iter().copied())
-                .collect(),
+            residual_nodes,
             weights,
             log_weights,
             score_mean: self.score_mean.clone(),
             factors,
+            shape,
         })
     }
 }
@@ -340,6 +365,24 @@ pub(crate) struct JointLatentLawRuntime {
     log_weights: Vec<f64>,
     score_mean: Vec<f64>,
     factors: JointFactors,
+    shape: Option<JointShapeRows>,
+}
+
+/// The law at one row: its nodes `u_m(a)` (`M × K`, row-major) and their weights.
+pub(crate) struct JointRowLaw {
+    pub(crate) nodes: Vec<f64>,
+    pub(crate) weights: Vec<f64>,
+    pub(crate) log_weights: Vec<f64>,
+}
+
+impl JointRowLaw {
+    pub(crate) fn new(node_count: usize, score_dim: usize) -> Self {
+        Self {
+            nodes: vec![0.0; node_count * score_dim],
+            weights: vec![0.0; node_count],
+            log_weights: vec![0.0; node_count],
+        }
+    }
 }
 
 impl JointLatentLawRuntime {
@@ -353,6 +396,7 @@ impl JointLatentLawRuntime {
             log_weights,
             score_mean,
             factors,
+            shape,
         } = self;
         hasher.write_usize(*score_dim);
         hasher.write_usize(*node_count);
@@ -370,6 +414,10 @@ impl JointLatentLawRuntime {
                 hasher.write_f64_slice(stack);
             }
         }
+        hasher.write_bool(shape.is_some());
+        if let Some(shape) = shape {
+            shape.fingerprint_into(hasher);
+        }
     }
 
     #[inline]
@@ -382,7 +430,8 @@ impl JointLatentLawRuntime {
         self.node_count
     }
 
-    /// The node weights, one per residual node, summing to one.
+    /// The pooled node weights, one per residual node, summing to one: every row's,
+    /// unless the law's shape moves.
     #[inline]
     pub(crate) fn weights(&self) -> &[f64] {
         &self.weights
@@ -400,6 +449,21 @@ impl JointLatentLawRuntime {
                     stack.len() / kk
                 )
             }),
+        }
+    }
+
+    /// The law at `row`, into `out`.
+    pub(crate) fn read_row(&self, row: usize, out: &mut JointRowLaw) -> Result<(), String> {
+        self.row_nodes_into(row, &mut out.nodes)?;
+        match &self.shape {
+            Some(shape) => {
+                shape.weights_into(row, &self.log_weights, &mut out.weights, &mut out.log_weights)
+            }
+            None => {
+                out.weights.copy_from_slice(&self.weights);
+                out.log_weights.copy_from_slice(&self.log_weights);
+                Ok(())
+            }
         }
     }
 
@@ -434,14 +498,11 @@ impl JointLatentLawRuntime {
         slopes: &[f64],
         shift: f64,
     ) -> Result<crate::bms::EmpiricalZGrid, String> {
-        let mut nodes = vec![0.0; self.node_count * self.score_dim];
-        self.row_nodes_into(row, &mut nodes)?;
+        let mut law = JointRowLaw::new(self.node_count, self.score_dim);
+        self.read_row(row, &mut law)?;
         Ok(crate::bms::EmpiricalZGrid {
-            nodes: nodes
-                .chunks_exact(self.score_dim)
-                .map(|node| shift + slopes.iter().zip(node).map(|(r, u)| r * u).sum::<f64>())
-                .collect(),
-            weights: self.weights.clone(),
+            nodes: law.nodes.chunks_exact(self.score_dim).map(|node| shift + dot(slopes, node)).collect(),
+            weights: law.weights,
         })
     }
 
@@ -449,8 +510,9 @@ impl JointLatentLawRuntime {
     /// `Σ_m w_m Φ(−(α + slopesᵀu_m)) = Φ(−q)`.
     pub(crate) fn anchor(&self, row: usize, q: f64, slopes: &[f64]) -> Result<f64, String> {
         let drive = self.drive_law(row, slopes, 0.0)?;
+        let log_weights: Vec<f64> = drive.weights.iter().map(|weight| weight.ln()).collect();
         let mut standardized = vec![0.0; self.node_count];
-        joint_anchor_root(q, &drive.nodes, &self.weights, &self.log_weights, &mut standardized)
+        joint_anchor_root(q, &drive.nodes, &drive.weights, &log_weights, &mut standardized)
     }
 }
 
@@ -804,6 +866,7 @@ fn compress_joint_sample(
 /// fitted on. `score_units[j]` is the map that took score `j` from the
 /// units it was recorded in onto the axis `scores` hold it on (gam#4331); the
 /// persisted law records it so prediction reads a new score on the same axis.
+/// `follow_shape` fits the weights' move with the context on `conditioning`.
 pub(crate) fn build_joint_latent_law(
     scores: ArrayView2<'_, f64>,
     weights: ArrayView1<'_, f64>,
@@ -813,6 +876,7 @@ pub(crate) fn build_joint_latent_law(
     score_units: &[LatentZNormalization],
     score_calibrations: &[crate::bms::LatentMeasureCalibration],
     node_count: usize,
+    follow_shape: bool,
 ) -> Result<SurvivalJointLatentLaw, String> {
     let (n, k) = scores.dim();
     if k < 2 {
@@ -870,6 +934,19 @@ pub(crate) fn build_joint_latent_law(
     })?;
     let positive_weights: Vec<f64> = weights.iter().map(|&weight| weight.max(0.0)).collect();
     let (nodes, node_weights) = compress_joint_sample(&residuals, &positive_weights, k, node_count)?;
+    let shape = match (follow_shape, conditioning) {
+        (false, _) => None,
+        (true, Some(span)) => {
+            JointLawShape::fit(k, &nodes, &node_weights, &residuals, &positive_weights, span)?
+        }
+        (true, None) => {
+            return Err(
+                "survival marginal-slope joint latent law: a moving shape is fitted on the \
+                 marginal-index span, and there is none"
+                    .to_string(),
+            );
+        }
+    };
     let persisted = SurvivalJointLatentLaw {
         score_dim: k,
         residual_nodes: nodes.chunks(k).map(<[f64]>::to_vec).collect(),
@@ -900,6 +977,7 @@ pub(crate) fn build_joint_latent_law(
                 maps
             }
         },
+        shape,
     };
     persisted.validate("survival marginal-slope joint latent law")?;
     log::debug!(
@@ -1285,7 +1363,7 @@ pub(crate) fn joint_anchor_formulas<S: AnchorScalar>(
 /// Buffers for one row of the anchored vector program, sized once per law.
 pub(crate) struct JointAnchorRowWorkspace {
     score_dim: usize,
-    nodes: Box<[f64]>,
+    row_law: JointRowLaw,
     drive: Box<[f64]>,
     standardized: Box<[f64]>,
     moments: JointAnchorMoments,
@@ -1303,7 +1381,7 @@ impl JointAnchorRowWorkspace {
         let dimension = 3 + k;
         Self {
             score_dim: k,
-            nodes: vec![0.0; m * k].into_boxed_slice(),
+            row_law: JointRowLaw::new(m, k),
             drive: vec![0.0; m].into_boxed_slice(),
             standardized: vec![0.0; m].into_boxed_slice(),
             moments: JointAnchorMoments::new(k),
@@ -1389,7 +1467,7 @@ pub(crate) fn row_primary_anchored_vector_into(
     }
     let JointAnchorRowWorkspace {
         score_dim: _,
-        nodes,
+        row_law,
         drive,
         standardized,
         moments,
@@ -1398,7 +1476,8 @@ pub(crate) fn row_primary_anchored_vector_into(
         jacobian,
         derivative_cells,
     } = workspace;
-    law.row_nodes_into(row, nodes)?;
+    law.read_row(row, row_law)?;
+    let JointRowLaw { nodes, weights, log_weights } = row_law;
     let s = probit_scale;
     let mut linear_dot = 0.0;
     for i in 0..k {
@@ -1416,8 +1495,8 @@ pub(crate) fn row_primary_anchored_vector_into(
         q0,
         nodes,
         drive,
-        &law.weights,
-        &law.log_weights,
+        weights,
+        log_weights,
         standardized,
         moments,
         entry,
@@ -1426,8 +1505,8 @@ pub(crate) fn row_primary_anchored_vector_into(
         q1,
         nodes,
         drive,
-        &law.weights,
-        &law.log_weights,
+        weights,
+        log_weights,
         standardized,
         moments,
         exit,
@@ -1608,7 +1687,8 @@ pub(crate) fn joint_anchored_index_and_rate(
              q={q}, q'={qd}, probit scale={probit_scale}"
         ));
     }
-    law.row_nodes_into(row, &mut workspace.nodes)?;
+    law.read_row(row, &mut workspace.row_law)?;
+    let JointRowLaw { nodes, weights, log_weights } = &workspace.row_law;
     let mut linear_dot = 0.0;
     for i in 0..k {
         linear_dot += slopes[i] * z[i];
@@ -1616,16 +1696,16 @@ pub(crate) fn joint_anchored_index_and_rate(
     for m in 0..law.node_count() {
         let mut value = 0.0;
         for i in 0..k {
-            value += slopes[i] * workspace.nodes[m * k + i];
+            value += slopes[i] * nodes[m * k + i];
         }
         workspace.drive[m] = probit_scale * value;
     }
     joint_anchor_into(
         q,
-        &workspace.nodes,
+        nodes,
         &workspace.drive,
-        &law.weights,
-        &law.log_weights,
+        weights,
+        log_weights,
         &mut workspace.standardized,
         &mut workspace.moments,
         &mut workspace.exit,
@@ -2189,7 +2269,7 @@ impl SurvivalMarginalSlopeFamily {
                 let mut contracted = Array2::<f64>::zeros((dim, total));
                 let mut primaries = vec![0.0; dim];
                 let mut direction = vec![0.0; dim];
-                let mut nodes = vec![0.0; node_count * k];
+                let mut at_row = JointRowLaw::new(node_count, k);
                 let mut drive = vec![0.0; node_count];
                 let mut standardized = vec![0.0; node_count];
                 for row in range {
@@ -2237,31 +2317,31 @@ impl SurvivalMarginalSlopeFamily {
                     let row_covariance: Array2<f64>;
                     let row_law = match law {
                         Some(law) => {
-                            law.row_nodes_into(row, &mut nodes)?;
+                            law.read_row(row, &mut at_row)?;
                             for m in 0..node_count {
                                 let mut value = 0.0;
                                 for i in 0..k {
-                                    value += slopes[i] * nodes[m * k + i];
+                                    value += slopes[i] * at_row.nodes[m * k + i];
                                 }
                                 drive[m] = probit_scale * value;
                             }
                             let alpha_entry = joint_anchor_root(
                                 primaries[0],
                                 &drive,
-                                &law.weights,
-                                &law.log_weights,
+                                &at_row.weights,
+                                &at_row.log_weights,
                                 &mut standardized,
                             )?;
                             let alpha_exit = joint_anchor_root(
                                 primaries[1],
                                 &drive,
-                                &law.weights,
-                                &law.log_weights,
+                                &at_row.weights,
+                                &at_row.log_weights,
                                 &mut standardized,
                             )?;
                             PerScoreRowLaw::Anchored {
-                                nodes: &nodes,
-                                log_weights: &law.log_weights,
+                                nodes: &at_row.nodes,
+                                log_weights: &at_row.log_weights,
                                 alpha_entry,
                                 alpha_exit,
                             }
@@ -2634,7 +2714,7 @@ mod joint_latent_law_tests {
                     let mut j = Array2::<f64>::zeros((P, total));
                     let mut drive_jets: Vec<OneSeed<P>> = Vec::new();
                     let node_count = law.map_or(0, JointLatentLawRuntime::node_count);
-                    let mut nodes = vec![0.0; node_count * k];
+                    let mut at_row = JointRowLaw::new(node_count, k);
                     let mut drive = vec![0.0; node_count];
                     let mut standardized = vec![0.0; node_count];
                     for row in range {
@@ -2691,31 +2771,31 @@ mod joint_latent_law_tests {
                         };
                         let row_law = match (law, covariance.as_ref()) {
                             (Some(law), _) => {
-                                law.row_nodes_into(row, &mut nodes)?;
+                                law.read_row(row, &mut at_row)?;
                                 for m in 0..node_count {
                                     let mut value = 0.0;
                                     for i in 0..k {
-                                        value += slopes[i] * nodes[m * k + i];
+                                        value += slopes[i] * at_row.nodes[m * k + i];
                                     }
                                     drive[m] = probit_scale * value;
                                 }
                                 let alpha_entry = joint_anchor_root(
                                     q0,
                                     &drive,
-                                    &law.weights,
-                                    &law.log_weights,
+                                    &at_row.weights,
+                                    &at_row.log_weights,
                                     &mut standardized,
                                 )?;
                                 let alpha_exit = joint_anchor_root(
                                     q1,
                                     &drive,
-                                    &law.weights,
-                                    &law.log_weights,
+                                    &at_row.weights,
+                                    &at_row.log_weights,
                                     &mut standardized,
                                 )?;
                                 JetRowLaw::Anchored {
-                                    nodes: &nodes,
-                                    weights: &law.weights,
+                                    nodes: &at_row.nodes,
+                                    weights: &at_row.weights,
                                     alpha_entry,
                                     alpha_exit,
                                 }
@@ -2928,6 +3008,7 @@ mod joint_latent_law_tests {
             score_location: vec![0.0; 2],
             score_scale: vec![1.0; 2],
             score_calibrations: Vec::new(),
+            shape: None,
         }
     }
 
@@ -3236,6 +3317,7 @@ mod joint_latent_law_tests {
             &[LatentZNormalization { mean: 0.0, sd: 1.0 }; 2],
             &vec![crate::bms::LatentMeasureCalibration::None; 2],
             DEFAULT_JOINT_LATENT_NODES,
+            false,
         )
         .expect("joint law");
         let runtime = persisted.runtime(Some(design.view()), n).expect("runtime");
@@ -3353,6 +3435,7 @@ mod joint_latent_law_tests {
                 &identity,
                 &vec![crate::bms::LatentMeasureCalibration::None; k],
                 3 * n / 4,
+                false,
             )
             .and_then(|law| law.runtime(None, n))
             .expect("joint law");

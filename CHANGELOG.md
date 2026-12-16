@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **A survival marginal-slope fit on several scores follows a law whose shape moves** (gam#2949).
+  Where the third moment of a score still changes with the covariates after its mean and variance
+  are taken out, the default used to name the score and anchor on one pooled shape. The joint law
+  of the scores now has node weights that move with the covariates, and the cross-fitted
+  certificate chooses between it and the simpler laws. The model saves and predicts as before.
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`
