@@ -1412,31 +1412,24 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                 let accumulation = accumulation_to(trial_objective);
                 resolution.observe(step_norm, actual, predicted, accumulation);
                 let ceiling = accumulation.roundoff_ceiling();
+                let band = joint_objective_evaluation_band(resolution.measured(), ceiling);
                 let update = update_joint_trust_region_radius(
                     trust_radius,
                     step_norm,
                     actual,
                     predicted,
-                    if convex {
-                        joint_quadratic_reduction_along_ray(&rhs, &curvature, &delta)
-                    } else {
-                        predicted
-                    },
-                    0.0,
-                    resolution.measured(),
-                    ceiling,
-                    true,
+                    band,
                 );
                 let slack = joint_objective_roundoff_slack(
                     objective,
                     trial_objective,
                     resolution.measured(),
                 )
-                .max(2.0 * joint_objective_evaluation_band(resolution.measured(), ceiling));
+                .max(2.0 * band);
                 if !(update.accepted && trial_objective <= objective + slack) {
                     break 'trial Refusal::Objective;
                 }
-                trust_radius = update.radius;
+                trust_radius = update.new_radius;
                 step_inf = inf_norm(&delta);
                 break 'attempts Some((
                     trial,

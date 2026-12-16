@@ -1871,77 +1871,6 @@ pub(crate) fn blockwise_logdet_terms_with_workspace<
     Ok((logdet_h_total, logdet_s_total))
 }
 
-/// Classification of which branch of the trust-region radius policy
-/// fired on a single update — surfaced in cycle logs so it is possible
-/// to tell at a glance whether the inner solver is being throttled by
-/// the TR (e.g., `RejectFloor`/`ShrinkOnRejection`) or, conversely,
-/// whether the step is sitting well inside the region (`HoldInside`)
-/// so the slow convergence is NOT a TR-policy issue.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum JointTrustRegionDecision {
-    /// `rho > 0.75`, `step_norm >= 0.99 * old_radius`, AND the model-predicted
-    /// decrease exceeds the objective tolerance — model is good, the step is
-    /// at the TR boundary, and the constrained decrease is resolvable, so
-    /// doubling reflects a real constraint that was just lifted.
-    GrowAtBoundary,
-    /// `rho > 0.75`, but either the step is well inside the region or its
-    /// boundary-model decrease is below objective resolution; radius held
-    /// because there is no evidence the TR constrained useful progress. When
-    /// the inner is converging linearly and this branch fires every cycle, the
-    /// TR is NOT the bottleneck — Newton is finding short or unresolved steps
-    /// for a reason unrelated to the trust radius.
-    HoldInside,
-    /// `0.25 <= rho <= 0.75` (moderate model fidelity) — radius held.
-    HoldModerate,
-    /// `eta_accept = 0.1 < rho < 0.25`: step accepted, but the model was only
-    /// marginally faithful beyond the evaluation band. Radius shrunk to a
-    /// quarter to be more conservative next cycle.
-    ShrinkOnMarginalAccept,
-    /// Step rejected — radius shrunk and capped at half the proposed
-    /// step norm so a re-proposal is constrained inside the rejected
-    /// region.
-    ShrinkOnRejection,
-    /// Radius was already at the floor before this update.  Persistent
-    /// `RejectFloor` is the unambiguous signal of a degenerate ρ region.
-    RejectFloor,
-}
-
-impl JointTrustRegionDecision {
-    pub(crate) fn label(&self) -> &'static str {
-        match self {
-            Self::GrowAtBoundary => "grow_at_boundary",
-            Self::HoldInside => "hold_inside",
-            Self::HoldModerate => "hold_moderate",
-            Self::ShrinkOnMarginalAccept => "shrink_marginal_accept",
-            Self::ShrinkOnRejection => "shrink_reject",
-            Self::RejectFloor => "reject_floor",
-        }
-    }
-
-    /// Map the shared [`opt::TrustRegionDecision`] onto this crate's
-    /// telemetry enum. The two enums are variant-for-variant identical
-    /// (the shared controller was defined to be a faithful superset), so
-    /// the cycle-log labels are byte-identical to the pre-migration ones.
-    fn from_opt(decision: opt::TrustRegionDecision) -> Self {
-        match decision {
-            opt::TrustRegionDecision::GrowAtBoundary => Self::GrowAtBoundary,
-            opt::TrustRegionDecision::HoldInside => Self::HoldInside,
-            opt::TrustRegionDecision::HoldModerate => Self::HoldModerate,
-            opt::TrustRegionDecision::ShrinkOnMarginalAccept => Self::ShrinkOnMarginalAccept,
-            opt::TrustRegionDecision::ShrinkOnRejection => Self::ShrinkOnRejection,
-            opt::TrustRegionDecision::RejectFloor => Self::RejectFloor,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct JointTrustRegionUpdate {
-    pub(crate) rho: f64,
-    pub(crate) radius: f64,
-    pub(crate) accepted: bool,
-    pub(crate) decision: JointTrustRegionDecision,
-}
-
 /// The band `ε_f` one evaluation of the inner objective is accurate to, as the
 /// Sun–Nocedal ratio of [`opt::TrustRegionPolicy::noise_tolerant`] reads it:
 /// every realized reduction is `F(β) − F(β + δ)`, a difference of two
@@ -1979,182 +1908,40 @@ pub(crate) fn joint_objective_evaluation_band(
     }
 }
 
+/// Judge a step on Sun and Nocedal's noise-tolerant ratio (2023, Algorithm 1)
+///
+/// ```text
+/// rho = (actual + 8·ε_f) / (predicted + 8·ε_f)
+/// ```
+///
+/// and move the radius with it. `actual` is a difference of two evaluations, so
+/// rounding puts it off by at most `2·ε_f`. A model that is exact up to rounding
+/// therefore reads `|rho − 1| < 1/4` at every scale: it is accepted and never
+/// shrinks the region (gam#2637, gam#2977, gam#3240). The region grows only after
+/// a very successful step that reached its boundary.
+///
+/// `step_norm` and `radius` must be in the same norm. A per-block norm of a
+/// jointly scaled step reads `1/√K` of the boundary, and the region could then
+/// only ever shrink (gam#2612).
 pub(crate) fn update_joint_trust_region_radius(
-    old_radius: f64,
+    radius: f64,
     step_norm: f64,
     actual_reduction: f64,
     predicted_reduction: f64,
-    reduction_along_ray: f64,
-    objective_tol: f64,
-    measured_resolution: f64,
-    evaluation_roundoff_ceiling: f64,
-    residual_above_tolerance: bool,
-) -> JointTrustRegionUpdate {
-    // Trust-region radius control, delegated to the shared
-    // `opt::TrustRegionPolicy::noise_tolerant` controller: the step is judged
-    // on Sun and Nocedal's noise-tolerant ratio (2023, Algorithm 1)
-    //
-    //     rho = (actual + r·ε_f) / (predicted + r·ε_f),   r = 2/(1 − eta_expand) = 8,
-    //
-    // with `ε_f` the evaluation band of `joint_objective_evaluation_band`
-    // (gam#3240). The realized reduction is a difference of two evaluations,
-    // so it is off from the noise-free one by at most `2ε_f`; a model that is
-    // exact to within that has `|rho − 1| ≤ 2ε_f/(predicted + 8ε_f) < 1/4`, so
-    // it is accepted and never shrunk for rounding, at every scale of
-    // prediction. A prediction the band resolves that realizes nothing has
-    // `rho ≈ 0 < eta_accept = 0.1` and is rejected. A model that predicts an
-    // ascent beyond what the band excuses (`predicted ≤ −8ε_f`) forms no ratio
-    // (`rho = −∞`) and is rejected; a prediction that is non-positive only at
-    // rounding — the step-floor polish of `fit_exact_joint`, whose `rhs·δ` and
-    // `½δᵀHδ` cancel — keeps a positive denominator and is judged on what it
-    // realized. The `×0.25` shrink
-    // capped at `0.5·step_norm` on rejection, the `×2` grow at a boundary that
-    // constrains a model-resolvable decrease, the `[1e-12, 1e6]` clamp and the
-    // `RejectFloor` promotion are the controller's.
-    //
-    // THE BAND REPLACES TWO WORKAROUNDS. The controller used to divide
-    // `actual/predicted` and guard it with a relative `|F|·1e-14` floor that
-    // forced `rho = 1` inside it, and this function carried a second override
-    // (gam#2637) that turned the controller's `predicted <= floor` rejection
-    // back into an accept when the realized decrease cleared the floor and the
-    // evaluation's ceiling (gam#2977 S2). Both were ways of saying "a ratio of
-    // rounding to a promise is not evidence about the region"; the band says it
-    // in the ratio itself, from the evaluation's own arithmetic. The measured
-    // cases they were written for:
-    //
-    //   * gam#2637 (`binomial_location_scale_engine_matches_reference_flow`,
-    //     cycle 8): realized `+2.090e-9` against a prediction of `+2.944e-13`
-    //     was rejected three times running and the radius went `1 → 4.4e-8`.
-    //     With the band the ratio is `(a + 8ε_f)/(p + 8ε_f) ≥ 1`: very
-    //     successful, taken, and held or grown by the boundary rule below.
-    //   * gam#2977 S2 (gnomon#2370): a realized `+2.33e-11` inside a ceiling of
-    //     `2.64e-11` was taken as a decrease by the override, after a ladder of
-    //     noise-decided shrinks had already put the radius at `1.16e-10`. With
-    //     the band none of that ladder's rounding-level attempts is a rejection,
-    //     so there are no noise-decided shrinks for the accept to leave standing.
-    //
-    // Geometry alone is not evidence for growth: when `reduction_along_ray <=
-    // objective_tol`, the quadratic model says no larger step in this direction
-    // would buy a decrease above the solver's own objective resolution, and
-    // where the model is not certified convex that reading is
-    // `predicted_reduction`, the constrained step's own. Treating such a chord
-    // as a useful boundary hit doubled the next chord and made
-    // transformation-normal walk away from its best iterate (gam#2600).
-    //
-    // DO NOT REPLACE `objective_tol` WITH THE ROUND-OFF FLOOR. It is the
-    // obvious-looking repair and it is measurably wrong (gam#2600).
-    //
-    // The reading that motivates it is that `objective_tol` is a CONVERGENCE
-    // tolerance (`inner_tol·(1+|f|)`) sitting eight orders above the
-    // `|f|·1e-14` resolution floor, so it disables growth for the whole
-    // endgame of any converging solve — which is true, and is exactly what it
-    // is for. It is not a resolution test. It is convergence-aware damping:
-    // once the model cannot predict a decrease the solver would call
-    // significant, enlarging the region cannot be justified BY THE MODEL, and
-    // the step is free to wander a flat plateau instead.
-    //
-    // Measured both ways on the wine arm's endgame, same tree, same fixture.
-    // Held (this line), the tail is smooth and monotone —
-    //
-    //     |delta|inf  4.96e-1 -> 3.96e-1     resid  1.18e-1 -> 5.92e-2
-    //
-    // — contracting at `0.98/cycle`. With growth gated on
-    // `actual_reduction > |f|·1e-14` instead, the same tail becomes
-    //
-    //     |delta|inf  8.1e-1, 1.6, 3.1, 1.4, 2.8
-    //     resid       6.9e-2, 7.9e-1, 2.8, 4.1e-1, 2.1
-    //
-    // — every step still accepted first try with a good gain ratio, the
-    // objective still monotone, and the residual oscillating over two orders.
-    // The terminal residual on the arm that had been converging went
-    // `6.13e-2 -> 5.755e-1` and its trend flipped from contracting to
-    // diverging. Growth is not what this endgame is short of.
-    //
-    // What it IS short of is recorded with the measurement: the reduced-face
-    // step is on the trust boundary EVERY cycle from 34 on
-    // (`path=regularized-newton`) because the Hessian is indefinite there, so
-    // the iterate inches down a negative-curvature direction at a frozen
-    // radius and converges linearly. That is a landscape problem, not a
-    // controller one, and neither side of this predicate fixes it.
-    // ... AND `objective_tol` STOPS BEING AN APPLICABLE STANDARD ONCE THE
-    // OBJECTIVE STOPS BEING READABLE (gam#2612).
-    //
-    // Everything above is right about what `objective_tol` is for. It is
-    // convergence-aware damping against the OBJECTIVE, and the inner solve does
-    // not certify on the objective — it certifies on the stationarity residual.
-    // While the two agree about where the solve is, damping on one governs the
-    // other. They stop agreeing exactly where a single evaluation of `F`
-    // carries more rounding than the model's whole predicted decrease: there,
-    // `predicted_reduction <= objective_tol` is not "the model has run out of
-    // useful descent", it is "the objective has run out of digits", and it
-    // holds for every remaining cycle no matter how far the residual still is
-    // from its own target.
-    //
-    // Measured on the penguins witness with the measurement in place and this
-    // clause absent: the ratchet is gone and every cycle accepts (`rho = 1`,
-    // `hold_inside`), but the radius that the ratchet already collapsed can
-    // never grow back — `pred = 3.2e-12` against an `objective_tol` four
-    // decades above it — so the Newton proposal `|prop|inf = 1.365e-4` is
-    // served in `|d|inf = 1.9e-6` slices, a 70x truncation, and the residual
-    // contracts at ~0.95/cycle instead of squaring: `3.57e-6` to `3.72e-7`
-    // over 140 cycles and then flat, terminating on the cycle budget. The
-    // penguins armed refit showed the same fixed point held for 167 cycles
-    // (`r = 1.463e-6`, `|prop|∞ = 8.961e-5` served in `|δ|∞ = 6.023e-8`
-    // slices).
-    //
-    // So in that regime the boundary IS the binding constraint and growth is
-    // justified by the criterion the solve is actually judged on: the step sits
-    // on the boundary, the model predicts a genuine decrease no larger than one
-    // evaluation's band, and the residual is still above its tolerance. All
-    // three are required, and the controller grows only on a very successful
-    // ratio. "Unreadable" is read against the same band the ratio carries, so a
-    // prediction the arithmetic can resolve is judged by `objective_tol` and the
-    // gam#2600 / wine-arm behaviour above is unchanged. The growth is
-    // self-limiting: once the region is large enough for the Newton step to be
-    // interior, the step is no longer on the boundary and this stops.
-    let objective_band =
-        joint_objective_evaluation_band(measured_resolution, evaluation_roundoff_ceiling);
-    let objective_unreadable_at_this_step = objective_band > 0.0
-        && predicted_reduction > 0.0
-        && predicted_reduction <= objective_band
-        && residual_above_tolerance;
-    // ... AND THE STANDARD IS READ ON THE RAY, NOT ON THE CHORD (gam#2714).
-    //
-    // `predicted_reduction` is the decrease at the step the region ALLOWED. On
-    // the boundary that step is the proposal cut to the radius, so its
-    // prediction shrinks with the radius, and "predicts less than
-    // `objective_tol` ⇒ do not grow" becomes "the radius is small ⇒ keep it
-    // small": a fixed point, entered once and then held for every remaining
-    // cycle while the gain ratio sits at one. The question the gam#2600
-    // damping asks is whether a LARGER region would let the model predict a
-    // decrease the solver calls significant, and that is `reduction_along_ray`
-    // — the model's decrease at its own minimum along the step's direction
-    // ([`joint_quadratic_reduction_along_ray`]). It is never below
-    // `predicted_reduction`, so this only ever lets a step grow that the old
-    // test held. Callers pass it only where the model is known convex, where
-    // the minimum exists and bounds what any radius could buy along that ray;
-    // everywhere else they pass `predicted_reduction` and the wine-arm
-    // behaviour above, measured on an indefinite Hessian, is byte-identical.
-    let hit_boundary = joint_block_step_hit_trust_boundary(step_norm, old_radius)
-        && (reduction_along_ray > objective_tol || objective_unreadable_at_this_step);
-    let policy = opt::TrustRegionPolicy::noise_tolerant(
+    objective_band: f64,
+) -> opt::TrustRegionStep {
+    opt::TrustRegionPolicy::noise_tolerant(
         JOINT_TRUST_RADIUS_FLOOR,
         JOINT_TRUST_RADIUS_CEILING,
         objective_band,
-    );
-    let step = policy.update(
-        old_radius,
+    )
+    .update(
+        radius,
         step_norm,
-        hit_boundary,
+        step_norm >= 0.99 * radius,
         actual_reduction,
         predicted_reduction,
-    );
-    JointTrustRegionUpdate {
-        rho: step.rho,
-        radius: step.new_radius,
-        accepted: step.accepted,
-        decision: JointTrustRegionDecision::from_opt(step.decision),
-    }
+    )
 }
 
 /// The smallest change in the inner objective that is a fact about `β` rather
@@ -2341,10 +2128,8 @@ impl ObjectiveAccumulation {
 ///
 /// # Why the solver needs it
 ///
-/// Three sites currently model this quantity and all three model it as a
-/// multiple of `|F|`: the shared trust controller's relative noise floor, the
-/// [`joint_objective_roundoff_slack`] accept band, and the `objective_tol`
-/// convergence scale. When the true resolution is four orders above `ε|F|`
+/// The trust controller's ratio and the [`joint_objective_roundoff_slack`] accept
+/// band both need it. When the true resolution is four orders above `ε|F|`
 /// (see that function's doc block) a rejection is a coin flip, and — because
 /// the response to a rejection is to SHRINK, which weakens the next attempt's
 /// evidence while leaving the noise untouched — it is a coin flip that only
@@ -2500,25 +2285,6 @@ pub(crate) fn joint_trust_region_metric_step_norm_view(
         .map(|(step, weight)| step * step * positive_joint_diagonal_entry(*weight, floor))
         .sum::<f64>()
         .sqrt()
-}
-
-/// Did a step of length `step_norm` reach the boundary of a trust region of
-/// radius `radius`?
-///
-/// **The two arguments must be measured in the same norm.** That is not a
-/// style note: the joint solve carries TWO trust constraints — one D-metric
-/// ball on the whole step (`WhitenedHessianSpectrum::trust_region_step`, which
-/// scales `‖δ‖_D` to `max_b R_b`) and one box per coefficient block — and the
-/// per-block norms of a jointly-scaled step are `‖δ_b‖ = ‖δ‖/√K` when `K`
-/// blocks carry comparable step mass. Asking this question with a per-block
-/// norm and a joint radius therefore answers `false` on a step that is EXACTLY
-/// on the joint sphere, for every `K ≥ 2`, and the trust region becomes a
-/// one-way ratchet: it shrinks on rejection and can never grow back
-/// (gam#2612 — measured on the penguins witness, 4427 accepted attempts at a
-/// held radius, of which ZERO ever reached `0.99` and 1295 sat in the
-/// `[0.70, 0.99)` band that `1/√2` puts a two-block boundary step into).
-pub(crate) fn joint_block_step_hit_trust_boundary(step_norm: f64, radius: f64) -> bool {
-    step_norm.is_finite() && radius > 0.0 && step_norm >= 0.99 * radius
 }
 
 /// The absolute floor and ceiling every joint trust radius is clamped to.
@@ -4518,34 +4284,6 @@ pub(crate) fn joint_quadratic_predicted_reduction(
     delta: &Array1<f64>,
 ) -> f64 {
     rhs.dot(delta) - 0.5 * delta.dot(hpen_delta)
-}
-
-/// The quadratic model's decrease at its minimum along the ray through
-/// `delta`, when that minimum lies beyond `delta`; otherwise the decrease at
-/// `delta` itself.
-///
-/// Along `t·delta` the model decrease is `t·s − ½t²κ` with `s = rhs·delta`
-/// and `κ = delta·H·delta`. With `κ > 0` it peaks at `t* = s/κ` at `s²/(2κ)`.
-/// `t* > 1` means the step stopped short of the model's own minimum along its
-/// direction, so a larger region would buy exactly that much more predicted
-/// decrease — it is the trust-region growth decision's evidence, where the
-/// decrease AT `delta` is the gain ratio's (gam#2714). Scale-invariant in
-/// `delta`, so a chord truncated to the radius reads the same number as the
-/// full proposal it was cut from. With `κ ≤ 0` the ray has no minimum and
-/// with `t* ≤ 1` the step already reached it, and in both cases the decrease
-/// at `delta` is returned unchanged.
-pub(crate) fn joint_quadratic_reduction_along_ray(
-    rhs: &Array1<f64>,
-    hpen_delta: &Array1<f64>,
-    delta: &Array1<f64>,
-) -> f64 {
-    let slope = rhs.dot(delta);
-    let curvature = delta.dot(hpen_delta);
-    if curvature > 0.0 && slope > curvature {
-        slope * slope / (2.0 * curvature)
-    } else {
-        slope - 0.5 * curvature
-    }
 }
 
 pub(crate) fn joint_line_search_log_likelihood<F: CustomFamily + Clone + Send + Sync + 'static>(
