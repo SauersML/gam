@@ -3,7 +3,7 @@ from __future__ import annotations
 import importlib
 import math
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
@@ -45,7 +45,7 @@ def normalize_table(
     data: Any,
     *,
     required_columns: Sequence[str] | None = None,
-    positional_headers: Sequence[str] | None = None,
+    positional_headers: Callable[[int], Sequence[str]] | None = None,
 ) -> tuple[list[str], _EncodedTable, str]:
     """Encode ``data`` as a Rust-owned typed table.
 
@@ -57,9 +57,9 @@ def normalize_table(
     inference rules and one set of ``DataError`` messages. pandas needs no
     pyarrow for any of this.
 
-    ``positional_headers`` names the columns of a NumPy input (by default the
-    synthetic ``x0, x1, ...``); prediction passes the names the model binds a
-    positional array to.
+    ``positional_headers`` names the given number of columns of a NumPy array or a
+    list of rows (by default ``x0, x1, ...``); prediction passes the names that the
+    model binds them to.
     """
     columns, kind = _table_column_views(data, positional_headers)
     if required_columns is not None:
@@ -148,7 +148,7 @@ def _reject_unsupported_dtype(name: str, dtype: Any) -> None:
 
 
 def _table_column_views(
-    data: Any, positional_headers: Sequence[str] | None = None
+    data: Any, positional_headers: Callable[[int], Sequence[str]] | None = None
 ) -> tuple[dict[str, Any], str]:
     """Return zero-copy/lazy column views for the primary Rust table boundary."""
     kind = detect_table_kind(data)
@@ -172,15 +172,12 @@ def _table_column_views(
             values = values[:, None]
         if values.ndim != 2:
             raise ValueError(f"numpy input must be 1D or 2D, got {values.ndim} dimensions")
+        width = values.shape[1]
         names = (
-            [f"x{index}" for index in range(values.shape[1])]
+            [f"x{index}" for index in range(width)]
             if positional_headers is None
-            else list(positional_headers)
+            else positional_headers(width)
         )
-        if len(names) != values.shape[1]:
-            raise ValueError(
-                f"numpy input has {values.shape[1]} columns but {len(names)} names"
-            )
         return {name: values[:, index] for index, name in enumerate(names)}, kind
     if isinstance(data, Mapping):
         columns: dict[str, Any] = {}
@@ -196,7 +193,10 @@ def _table_column_views(
         return columns, "mapping"
     # Record and row inputs are Python objects already; their existing
     # columnisation is the minimal representation.
-    return table_columns(data)
+    columns, kind = table_columns(data)
+    if kind == "rows" and positional_headers is not None:
+        columns = dict(zip(positional_headers(len(columns)), columns.values()))
+    return columns, kind
 
 
 def _vector_view(name: str, values: Any) -> Any:
@@ -396,18 +396,6 @@ def sequence_table_columns(rows: Sequence[Sequence[Any]]) -> dict[str, list[Any]
         for index, value in enumerate(row):
             columns[headers[index]].append(value)
     return columns
-
-
-def numpy_table_width(array: Any) -> int:
-    """Column count of a 1-D (one column) or 2-D NumPy input."""
-    import numpy as np
-
-    shape = np.shape(array)
-    if len(shape) == 1:
-        return 1
-    if len(shape) != 2:
-        raise ValueError(f"numpy input must be 1D or 2D, got {len(shape)} dimensions")
-    return int(shape[1])
 
 
 def numpy_table_columns(array: Any) -> dict[str, list[Any]]:
