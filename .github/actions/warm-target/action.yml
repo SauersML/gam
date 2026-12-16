@@ -1,0 +1,69 @@
+name: warm-target
+description: >
+  Set up the pinned toolchain and the newest target directory main built, so a
+  build repeats only the crates whose files changed since. It exports the flags
+  main built with: with other RUSTFLAGS or incremental builds nothing is reused.
+  Linux only, on the image main built on (ubuntu-24.04).
+inputs:
+  kinds:
+    description: "check (cargo check and clippy), test (cargo test), or both"
+    required: true
+  same-lock:
+    description: "'true' refuses a target built from another Cargo.lock (main's own builds, so old dependencies do not pile up)"
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        rustup toolchain install "$(sed -nE 's/^channel = "([^"]+)"/\1/p' rust-toolchain.toml)" --profile minimal --component clippy
+        echo "RUSTFLAGS=-D warnings" >> "$GITHUB_ENV"
+        echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
+    - uses: actions/cache/restore@v4
+      if: contains(inputs.kinds, 'check')
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+          target
+        key: target-check-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-newest
+        restore-keys: |
+          target-check-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
+          ${{ inputs.same-lock != 'true' && 'target-check-' || '' }}
+    - uses: actions/cache/restore@v4
+      if: contains(inputs.kinds, 'test')
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+          target
+        key: target-test-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-newest
+        restore-keys: |
+          target-test-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
+          ${{ inputs.same-lock != 'true' && 'target-test-' || '' }}
+    # Cargo rebuilds a crate that has a file (or, for a build script, a watched
+    # directory) newer than its last build, and a checkout makes everything new.
+    # Date it all back, then forward again what differs from the commit a
+    # restored target was built at.
+    - name: Date unchanged files before the restored build
+      shell: bash
+      run: |
+        set -euo pipefail
+        shopt -s nullglob
+        stamps=(target/built-at-*)
+        if [ "${#stamps[@]}" -eq 0 ]; then echo "::notice::No warm target yet: this build is cold."; exit 0; fi
+        find . \( -path ./target -o -path ./.git \) -prune -o -print0 | xargs -0 touch -h -d 2000-01-01T00:00:00
+        for stamp in "${stamps[@]}"; do
+          commit=$(cat "$stamp")
+          # A --depth fetch would make a full clone shallow, so only when missing.
+          git cat-file -e "$commit^{commit}" 2>/dev/null || git fetch --quiet --depth=1 --filter=blob:none origin "$commit"
+          git diff --name-only --no-renames -z "$commit" HEAD > "$RUNNER_TEMP/changed"
+          while IFS= read -r -d '' file; do
+            for path in "$file" "$(dirname "$file")"; do
+              if [ -e "$path" ]; then touch -h "$path"; fi
+            done
+          done < "$RUNNER_TEMP/changed"
+          echo "$stamp $commit: $(tr -cd '\0' < "$RUNNER_TEMP/changed" | wc -c) files differ"
+        done
