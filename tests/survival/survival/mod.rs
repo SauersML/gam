@@ -1,4 +1,5 @@
 mod competing_risks_survival;
+mod late_entry_without_a_best_fit_4593;
 mod survival_bug_hunt_regressions;
 mod survival_fit_from_parts_rejects_mismatched_lambda_lengths;
 mod survival_location_scale_constraint_projection_regression;
