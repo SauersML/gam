@@ -629,14 +629,37 @@ struct SiteMotionSystem {
 /// `dū_j = Σ_kΣ_jk(dν̃_k − ū_kdτ̃_k) = w_jᵀAᵀ(dν̃ − ū∘dτ̃)`, so `V ds = [upper(Aᵀdiag(dτ̃)A);
 /// Aᵀ(dν̃ − ū∘dτ̃)]` and `R_d` reads `(−w_jᵀZw_j, w_jᵀz)` back off each site. The coupling has
 /// rank at most `m`, not `p`: the variance channel is the Hadamard square `Σ∘Σ`, whose rank is
-/// that of the symmetric `p × p` matrices, so no `p × p` system carries it.
+/// that of the symmetric `p × p` matrices, so no `p × p` system carries it. `Aᵀdiag(dτ̃)A` is zero
+/// at every coefficient pair no row reads together ([`coupled_pairs`]), so `m` counts only the
+/// pairs that occur.
 #[derive(Clone, Debug)]
 enum SiteMotionSolver {
     /// The partial-pivoting LU of the `2q × 2q` system.
     Direct(FaerLu),
     /// Woodbury through the `m` coordinates: `(I + D_j)⁻¹` per site, `P_j = (I + D_j)⁻¹D_jC_j`,
     /// and the partial-pivoting LU of the capacitance `I_m − VP R_d`.
-    Capacitance { site_inverse: Vec<[f64; 4]>, coupling: Vec<[f64; 4]>, factor: FaerLu },
+    Capacitance {
+        pairs: Vec<(usize, usize)>,
+        site_inverse: Vec<[f64; 4]>,
+        coupling: Vec<[f64; 4]>,
+        factor: FaerLu,
+    },
+}
+
+/// The coefficient pairs `a ≤ c` that some row reads together, in row-major order. Rows over
+/// separate blocks of coefficients couple only inside a block.
+fn coupled_pairs(rows: &Array2<f64>) -> Vec<(usize, usize)> {
+    let p = rows.ncols();
+    let mut coupled = Array2::from_elem((p, p), false);
+    for row in rows.rows() {
+        let support: Vec<usize> = (0..p).filter(|&a| row[a] != 0.0).collect();
+        for (i, &a) in support.iter().enumerate() {
+            for &c in &support[i..] {
+                coupled[[a, c]] = true;
+            }
+        }
+    }
+    coupled.indexed_iter().filter(|&(_, &read)| read).map(|(pair, _)| pair).collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -646,13 +669,13 @@ enum SiteMotionRoute {
 }
 
 impl SiteMotionRoute {
-    /// The route with the smaller leading flop count at `q` sites over `p` coefficients: the
+    /// The route with the smaller leading flop count at `q` sites over `m` coordinates: the
     /// direct LU costs `(2/3)(2q)³`, the capacitance `2q·m²` to form and `(2/3)m³` to factor. Both
     /// are exact, so the choice moves cost and rounding, not the quantity. The capacitance is also
     /// the one whose memory, `m²` against `(2q)²`, stays bounded as `q` grows to the full
     /// constraint count.
-    fn cheaper(q: usize, p: usize) -> Self {
-        let (q, m) = (q as f64, (p * (p + 1) / 2 + p) as f64);
+    fn cheaper(rows: &Array2<f64>) -> Self {
+        let (q, m) = (rows.nrows() as f64, (coupled_pairs(rows).len() + rows.ncols()) as f64);
         let direct = 2.0 / 3.0 * (2.0 * q).powi(3);
         let capacitance = 2.0 * q * m * m + 2.0 / 3.0 * m.powi(3);
         if capacitance < direct { Self::Capacitance } else { Self::Direct }
@@ -954,7 +977,7 @@ fn newton_probe(
     value: f64,
     band: f64,
 ) -> Result<NewtonProbe, ConeLaplaceRefusal> {
-    let (q, p) = mode.rows.dim();
+    let q = mode.rows.nrows();
     let (growth, sweep) = (mode.growth, mode.sweep);
     let Ok((update, units)) = full_update(part, tau, nu, growth, sweep) else {
         return Ok(NewtonProbe::Unavailable);
@@ -973,7 +996,7 @@ fn newton_probe(
         condition_floor: part.condition_floor,
         sweep,
     };
-    let Ok(system) = point.form(SiteMotionRoute::cheaper(q, p)) else {
+    let Ok(system) = point.form(SiteMotionRoute::cheaper(mode.rows)) else {
         return Ok(NewtonProbe::Unavailable);
     };
     let mut direction = &update - &sites;
@@ -1539,9 +1562,8 @@ impl ConeLaplace {
     /// by `dΣ/dτ̃_k = −Σ_{:k}Σ_{k:}`, `dū/dτ̃_k = −Σ_{:k}ū_k` and `dū/dν̃_k = Σ_{:k}`, and site `j`
     /// reads the cavity `(1/Σ_jj − τ̃_j, ū_j/Σ_jj − ν̃_j)`.
     fn linearized_fixed_point(&self) -> Result<&SiteMotionSystem, ConeLaplaceRefusal> {
-        let (q, p) = self.rows.dim();
         self.site_motion_system
-            .get_or_init(|| self.fixed_point().form(SiteMotionRoute::cheaper(q, p)))
+            .get_or_init(|| self.fixed_point().form(SiteMotionRoute::cheaper(&self.rows)))
             .as_ref()
             .map_err(|refusal| refusal.clone())
     }
@@ -1568,8 +1590,8 @@ impl SiteFixedPoint<'_> {
         let (q, p) = self.rows.dim();
         match solver {
             SiteMotionSolver::Direct(factor) => factor.solve_in_place(array1_to_col_matmut(rhs)),
-            SiteMotionSolver::Capacitance { site_inverse, coupling, factor } => {
-                let quad = p * (p + 1) / 2;
+            SiteMotionSolver::Capacitance { pairs, site_inverse, coupling, factor } => {
+                let quad = pairs.len();
                 // x₀ = (I + D)⁻¹rhs.
                 let mut x_tau = Array1::<f64>::zeros(q);
                 let mut x_nu = Array1::<f64>::zeros(q);
@@ -1582,25 +1604,17 @@ impl SiteFixedPoint<'_> {
                 let weighted = Array2::from_shape_fn((q, p), |(j, a)| x_tau[j] * self.rows[[j, a]]);
                 let gram = self.rows.t().dot(&weighted);
                 let mut moved = Array1::<f64>::zeros(quad + p);
-                let mut index = 0;
-                for a in 0..p {
-                    for c in a..p {
-                        moved[index] = gram[[a, c]];
-                        index += 1;
-                    }
+                for (value, &pair) in moved.iter_mut().zip(pairs) {
+                    *value = gram[pair];
                 }
                 let linear = self.rows.t().dot(&(&x_nu - &(self.posterior_mean * &x_tau)));
                 moved.slice_mut(s![quad..]).assign(&linear);
                 factor.solve_in_place(array1_to_col_matmut(&mut moved));
                 // ds = x₀ + P R_d z, with R_d reading (−w_jᵀZw_j, w_jᵀz) off each site.
                 let mut z_matrix = Array2::<f64>::zeros((p, p));
-                let mut index = 0;
-                for a in 0..p {
-                    for c in a..p {
-                        z_matrix[[a, c]] = moved[index];
-                        z_matrix[[c, a]] = moved[index];
-                        index += 1;
-                    }
+                for (&value, &(a, c)) in moved.iter().zip(pairs) {
+                    z_matrix[[a, c]] = value;
+                    z_matrix[[c, a]] = value;
                 }
                 let z_linear = moved.slice(s![quad..]);
                 let quadratic = z_matrix.dot(self.normal_solves);
@@ -1661,7 +1675,8 @@ impl SiteFixedPoint<'_> {
                 })?)
             }
             SiteMotionRoute::Capacitance => {
-                let quad = p * (p + 1) / 2;
+                let pairs = coupled_pairs(self.rows);
+                let quad = pairs.len();
                 let m = quad + p;
                 let mut site_inverse = Vec::with_capacity(q);
                 let mut coupling = Vec::with_capacity(q);
@@ -1708,16 +1723,12 @@ impl SiteFixedPoint<'_> {
                         let row = self.rows.row(j);
                         let w = self.normal_solves.column(j);
                         let [p00, p01, p10, p11] = coupling[j];
-                        let mut index = 0;
-                        for a in 0..p {
-                            for c in a..p {
-                                v[[index, 2 * i]] = row[a] * row[c];
-                                let weight = if a == c { 1.0 } else { 2.0 };
-                                let spread = weight * w[a] * w[c];
-                                read[[2 * i, index]] = -p00 * spread;
-                                read[[2 * i + 1, index]] = -p10 * spread;
-                                index += 1;
-                            }
+                        for (index, &(a, c)) in pairs.iter().enumerate() {
+                            v[[index, 2 * i]] = row[a] * row[c];
+                            let weight = if a == c { 1.0 } else { 2.0 };
+                            let spread = weight * w[a] * w[c];
+                            read[[2 * i, index]] = -p00 * spread;
+                            read[[2 * i + 1, index]] = -p10 * spread;
                         }
                         for a in 0..p {
                             v[[quad + a, 2 * i]] = -mean[j] * row[a];
@@ -1734,7 +1745,7 @@ impl SiteFixedPoint<'_> {
                         reason: format!("the EP site system's capacitance has no pivot in column {column} of {m}"),
                     }
                 })?;
-                SiteMotionSolver::Capacitance { site_inverse, coupling, factor }
+                SiteMotionSolver::Capacitance { pairs, site_inverse, coupling, factor }
             }
         };
         Ok(SiteMotionSystem { jacobians, solver })
@@ -2335,9 +2346,8 @@ mod tests {
     /// crossing, against the same finite differences.
     #[test]
     fn the_capacitance_route_carries_the_same_site_motion_2765() {
-        let retained = Family::new(0.3).term([0.0, 0.0]).retained_rows();
         assert_eq!(
-            SiteMotionRoute::cheaper(retained, 3),
+            SiteMotionRoute::cheaper(&Family::new(0.3).term([0.0, 0.0]).rows),
             SiteMotionRoute::Direct,
             "the family reaches the capacitance by cost, so fixing it here tests nothing new"
         );
@@ -2349,6 +2359,49 @@ mod tests {
                 .through(SiteMotionRoute::Capacitance)
                 .check_second_order(&format!("capacitance, moving rows, M11 {corner}"));
         }
+    }
+
+    /// Rows over separate blocks of coefficients, as a family gives them that bounds each block on
+    /// its own: only the pairs inside a block carry the variance channel, and both routes solve the
+    /// same system.
+    #[test]
+    fn rows_over_separate_blocks_have_the_same_motion_on_both_routes() {
+        let (blocks, width, per_block) = (3, 2, 8);
+        let (q, p) = (blocks * per_block, blocks * width);
+        let rows = Array2::from_shape_fn((q, p), |(j, a)| {
+            let angle = 0.1 + 0.15 * (j % per_block) as f64;
+            match (a / width == j / per_block, a % width) {
+                (false, _) => 0.0,
+                (true, 0) => angle.cos(),
+                (true, _) => angle.sin(),
+            }
+        });
+        assert_eq!(coupled_pairs(&rows).len(), blocks * width * (width + 1) / 2);
+        let m = Array2::from_shape_fn((p, p), |(i, j)| {
+            if i == j { 2.0 + 0.3 * i as f64 } else { 0.4 / (1.0 + i.abs_diff(j) as f64) }
+        });
+        let term = ConeLaplace::evaluate(
+            &rows,
+            &Array1::zeros(q),
+            &Array1::from_elem(p, 0.3),
+            &Array1::zeros(p),
+            &m,
+        )
+        .unwrap_or_else(|refusal| panic!("the term converges: {refusal}"));
+        assert_eq!(term.retained_rows(), q);
+        let solved = |route| {
+            let system = term
+                .fixed_point()
+                .form(route)
+                .unwrap_or_else(|refusal| panic!("{route:?} factors: {refusal}"));
+            let mut motion = Array1::from_shape_fn(2 * q, |i| (0.7 * i as f64).sin());
+            term.fixed_point().solve(&system.solver, &mut motion);
+            motion
+        };
+        let (direct, reduced) = (solved(SiteMotionRoute::Direct), solved(SiteMotionRoute::Capacitance));
+        let largest = |x: &Array1<f64>| x.iter().fold(0.0_f64, |m, value| m.max(value.abs()));
+        let gap = largest(&(&direct - &reduced));
+        assert!(gap <= 1e-10 * largest(&direct), "{gap:e} on {:e}", largest(&direct));
     }
 
     /// Past the continuation's own boundary the tilted variance changes sign: at `σ = −μ²/2` one
