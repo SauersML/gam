@@ -1,5 +1,15 @@
 ## Unreleased
 
+- **Models with several predictors are checked for redundant columns once, by one rule.** A fit
+  ran up to four checks, each with its own idea of rank, and one of them refused models whose
+  columns were only correlated. Now the rows and the penalties decide together. A column that
+  others reproduce yields to them, and the log names it. A fit is refused only where two blocks
+  with an equal claim share a direction, or where one block repeats itself. A column that the rows
+  tell apart in their last digits only, such as the cube of a calendar year beside the year and its
+  square, yields with a warning to centre or rescale the covariate. In the Rust crates,
+  `gam_identifiability::families`, `gam_identifiability::precondition`, `FamilyChannelHessian`,
+  `AliasedPair`, `JointRankCertificate` and `MapUniquenessError` are gone.
+
 - **Errors, warnings and the command-line help say what is wrong and what to do.** They name the
   column, the row or the option at fault. A missing column gives the same message from the data
   file and from the formula, and a fit that finds no optimum comes with advice. `gam fit` says at
@@ -460,6 +470,12 @@
   be on data like the sleep study.
   The test of `x` projects the random curves out and so has no p-value here any more, where it had one
   that was far too small; the estimate and its standard error stay.
+
+- **A smoothing search that starts over keeps the solution it had.** When such a search stalls
+  because its evaluations depend on the ones before them, it starts every later evaluation from
+  one fixed point. It then forgot the coefficients of the point it stood on, and where the fixed
+  point leads to a worse solution, no step from there was accepted and the fit was refused. Both
+  are tried now, and the better one counts.
 
 - **A transformation-normal model predicts the posterior mean, and its observation interval works.**
   `predict` and `gam predict` returned the mean at the fitted coefficients, without the correction

@@ -3259,31 +3259,8 @@ fn fit_cause_specific_survival_transformation_custom(
             );
             nullspace_dims.push(block.nullspace_dim);
         }
-        // Cause-specific blocks share the same time-basis design `x_exit`
-        // (the same I-spline evaluated at the same observed event times), so
-        // the joint design carries K block-pairs of (near-)identical
-        // columns. The model is identifiable because the cause-specific
-        // likelihood routes each cause to disjoint risk sets and
-        // event-indicator masks
-        // (`CauseSpecificRoystonParmarFamily::likelihood_blocks_uncoupled =
-        // true`), but the identifiability audit operates on the unweighted
-        // joint design. With every cause carrying the same `gauge_priority`
-        // and no Jacobian callback to declare channel ownership, the audit's
-        // `hard_alias_pair` gate fires on the strongest cross-block pair and
-        // refuses the full-rank fit even when `joint_rank == p_total`.
-        //
-        // Mirror the multinomial-class block convention: assign descending
-        // priorities (cause 0 highest, cause K-1 lowest) so the audit's
-        // `pa != pb` filter on cross-block alias pairs always succeeds, and
-        // attach an `AdditiveBlockJacobian` with `own_output = cause` so the
-        // channel-aware audit treats each cause's contribution as occupying
-        // its own output-channel rows. The Jacobian callback also takes the
-        // canonical-gauge orthogonalisation pass out of play (the
-        // family-owned-geometry guard defers when any block exposes a
-        // callback), so the shared near-aliased column is not residualised
-        // into a degenerate near-zero column behind the family's back; the
-        // penalty + line search at solve time still resolves any residual
-        // near-collinearity.
+        // The causes share one time-basis design, but the likelihood sends each to
+        // its own risk set and event mask, so each gets its own output channel.
         let cause_priority =
             100u8.saturating_add(u8::try_from(cause_count - cause).unwrap_or(u8::MAX));
         let cause_jacobian = std::sync::Arc::new(AdditiveBlockJacobian {
