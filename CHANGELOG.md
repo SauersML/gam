@@ -1127,7 +1127,8 @@
   rounds. `ln theta` is now a coordinate of the outer search with exact first and second
   derivatives, under the same certificate as the smoothing parameters. **Behavior change:**
   `theta` is the LAML estimate, which charges for the degrees of freedom the mean uses, as
-  mgcv's `nb()` does under REML. The error `NegativeBinomialAlternationDidNotConverge` is gone.
+  mgcv's `nb()` does under REML. The likelihood-ratio test of a smooth scores the model without
+  it at the same `theta`. The error `NegativeBinomialAlternationDidNotConverge` is gone.
 
 - **A pure-Duchon closed-form penalty refuses a centre set with no separation, where the cause
   is visible** (gam#2469). Outside the regimes `closed_form_penalty::self_pair_bundle` covers,
