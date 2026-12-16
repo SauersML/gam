@@ -649,7 +649,8 @@ fn joint_law_is_persisted_and_replayed_at_prediction_2929() {
 /// `z₀` halved the residual is no Gaussian law: the finite joint law is chosen, saved
 /// with the first score's map, and read back by prediction. Where one side of `z₀` is
 /// doubled and the side turns with the sign of `x`, so does the shape, and the chosen
-/// law's weights move with it.
+/// law's weights move with it. That `z₀` is centred at every `x`: its mean would jump
+/// at `x = 0`, and a map linear in the model's terms has no arm that follows a jump.
 #[test]
 fn the_default_certifies_the_joint_law_a_moving_score_follows_2949() {
     use gam_models::bms::{LatentLawConsumed, MovingLawArm};
@@ -684,9 +685,11 @@ fn the_default_certifies_the_joint_law_a_moving_score_follows_2949() {
     }
 
     let bent = |e: f64, side: f64, by: f64| if e * side > 0.0 { by * e } else { e };
+    // `E[max(e, 0)]`, what doubling the upper half adds to the mean.
+    let half_mean = (0.5 * std::f64::consts::FRAC_1_PI).sqrt();
     for (fixture, arm) in [
         (moving(0x2949_0000_0002, &|e, _| bent(e, 1.0, 0.5)), MovingLawArm::LocationScaleEmpirical),
-        (moving(0x2949_0000_0003, &|e, x| bent(e, x, 2.0)), MovingLawArm::Local),
+        (moving(0x2949_0000_0003, &|e, x| bent(e, x, 2.0) - x.signum() * half_mean), MovingLawArm::Local),
     ] {
         let payload = fit_formula_to_payload(formula.to_string(), &fixture.data, &config("auto"))
             .expect("fit the default K=2 model to a saved payload");

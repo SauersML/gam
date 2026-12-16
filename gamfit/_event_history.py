@@ -499,9 +499,10 @@ def fit_event_history(
     """Fit an event-history model.
 
     ``subjects`` has columns ``id, entry, exit``; ``events`` has ``id, time,
-    mark``, and ``value`` when a mark is measured; ``covariates`` has ``id, start`` and the covariate columns, one row
-    per covariate segment (a subject's covariates are constant from ``start``
-    until its next segment), or is absent for a model of time alone. String, boolean or categorical covariate columns
+    mark``, and ``value`` when a mark is measured; ``covariates`` has ``id, start``
+    and the covariate columns, one row per covariate segment (a subject's
+    covariates are constant from ``start`` until its next segment), or is absent
+    for a model of time alone. String, boolean or categorical covariate columns
     are categorical covariates; numeric columns are continuous. ``formula``
     is the right-hand side of a gam formula over the covariate columns and
     ``time``, e.g. ``"x + s(time)"``, or ``"1"`` for an intercept alone.
