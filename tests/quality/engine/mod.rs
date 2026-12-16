@@ -1,8 +1,7 @@
 mod anova_atom_fission;
 mod beta_logistic_link;
-mod custom_beta_family;
-mod custom_dirichlet_family;
 mod custom_poisson_identity_family;
+mod custom_shape_families;
 mod expectile_bands;
 mod expectile_joint_noncrossing;
 mod latent_cloglog_frailty;
