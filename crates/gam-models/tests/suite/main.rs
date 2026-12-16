@@ -12,7 +12,6 @@ mod bms_pooled_pilot_separation_3217;
 mod bms_route_arming_3164;
 mod bspline_nonzero_anchor_affine_2297;
 mod default_basis_by_route_3149;
-mod duchon_grid_fit_and_rotation_2319;
 mod explicit_length_scale_pinned_every_family_3020;
 mod fit_data_boundary;
 mod frequency_weights_and_adaptive_tensors;

@@ -340,6 +340,23 @@ fn a_duchon_spline_is_cubic_in_every_dimension() {
     assert_eq!(spec(2, ", power=0.25"), (DuchonNullspaceOrder::Linear, 0.25));
 }
 
+/// Many points of a regular grid are at the same distance from the centers chosen so far. The
+/// choice was once refused when not all of them fitted into the basis.
+#[test]
+fn a_regular_grid_may_have_more_points_than_the_basis_has_centers_2319() {
+    let [x, z] = [7, 1].map(|step| (0..49).map(|i| (i / step % 7) as f64).collect::<Vec<f64>>());
+    let y: Vec<f64> = x.iter().zip(&z).map(|(x, z)| (0.3 * x).sin() + (0.2 * z).cos()).collect();
+    let data = dataset(&[("x", &x), ("z", &z), ("y", &y)]);
+    for term in ["tps", "duchon"] {
+        for k in [8, 10, 12, 15, 20, 25, 30] {
+            let formula = format!("y ~ {term}(x, z, k={k})");
+            let fit = fit_standard(&formula, &data, &config("gaussian"));
+            let error = rmse(&eta_at(&fit, 3, &[(0, &x), (1, &z)]), &y);
+            assert!(error < 0.1, "{formula}: root mean squared error {error}");
+        }
+    }
+}
+
 /// With 2 (1 + 2) = 6 powers in ten dimensions the kernel has no value at its center. The
 /// power of the formula was once raised without a word.
 #[test]
