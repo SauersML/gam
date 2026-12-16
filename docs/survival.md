@@ -287,7 +287,8 @@ horizon. `pred.columns["rmst"]` holds it for the horizon `pred.rmst_tau`, the
 last grid time; pass `time_grid=` to `predict` to choose another one.
 
 The curves are plain arrays, so
-`pd.DataFrame(pred.survival_at(times), columns=times).to_csv(path)` writes them.
+`pd.DataFrame(pred.survival_at(times), index=pred.row_ids, columns=times).to_csv(path)`
+writes them, with the values of `id_column` in front if `predict` got one.
 
 For separate cause-specific fits, predict each endpoint and assemble CIFs
 on the same grid:
