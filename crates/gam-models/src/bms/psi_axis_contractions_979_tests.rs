@@ -76,8 +76,6 @@ fn rigid_psi_axis_contractions_match_the_materialized_tensors_979() {
         score_warp: None,
         link_dev: None,
         policy: policy.clone(),
-        cell_moment_lru: new_cell_moment_lru_cache(&policy),
-        cell_moment_cache_stats: new_cell_moment_cache_stats(),
         intercept_warm_starts: None,
         outer_start_levels: None,
     };

@@ -1,13 +1,15 @@
 //! gam#3290: an empirical-law FLEX row's derivatives are summed over its nodes
-//! in span-local powers (`empirical_flex_row`) instead of carrying the row
-//! program's dense `r`-wide jets. The dense jets stay here as the oracle: at two link widths, on a row with both deviation
-//! blocks active, the production contractions match the dense row program
-//! contracted along the same directions from the same intercept root.
+//! in span-local powers (`flex_row`) instead of carrying the row program's dense
+//! `r`-wide jets. The dense jets stay here as the oracle: at two link widths, on
+//! a row with both deviation blocks active, the production contractions match the
+//! dense row program contracted along the same directions from the same intercept
+//! root.
 //!
 //! Ban-scanner-safe: a bare `#[cfg(test)] mod factored_link_block_3290_tests;`
 //! in `bms/mod.rs` with the allowed `*_tests` name.
 
 use super::family::*;
+use super::flex_row::FOURTH_DEGREE;
 use super::flex_row_program::BmsFlexRowProgram;
 use super::hessian_paths::*;
 use super::*;
@@ -143,8 +145,6 @@ pub(super) fn empirical_flex_fixture(
         score_warp: Some(score.runtime.clone()),
         link_dev: Some(link.runtime.clone()),
         policy: policy.clone(),
-        cell_moment_lru: new_cell_moment_lru_cache(&policy),
-        cell_moment_cache_stats: new_cell_moment_cache_stats(),
         intercept_warm_starts: None,
         outer_start_levels: None,
     };
@@ -219,16 +219,9 @@ fn row_contractions(link_internal_knots: usize, repetitions: usize) -> RowContra
             .expect("production fourth contraction")
             .remove(0)
     };
-    let point = family
-        .primary_point_from_block_states(row, &states, &primary)
-        .expect("primary point");
-    let (q, b, beta_h, beta_w) = family.primary_point_components(&point, &primary);
-    let primary_point = BernoulliMarginalSlopeFamily::intercept_primary_point(
-        q,
-        b,
-        beta_h.as_ref(),
-        beta_w.as_ref(),
-    );
+    let (q, b) = (states[0].eta[row], states[1].eta[row]);
+    let (beta_h, beta_w) = (&states[2].beta, &states[3].beta);
+    let primary_point = BernoulliMarginalSlopeFamily::intercept_primary_point(q, b, Some(beta_h), Some(beta_w));
     // The dense route compiles the row program on every contraction, as its
     // production callers did, so its time includes the compile.
     let plan = || {
@@ -238,8 +231,8 @@ fn row_contractions(link_internal_knots: usize, repetitions: usize) -> RowContra
                 &primary,
                 q,
                 b,
-                beta_h.as_ref(),
-                beta_w.as_ref(),
+                Some(beta_h),
+                Some(beta_w),
                 row_ctx.intercept,
                 &grid,
             )
@@ -352,23 +345,20 @@ fn empirical_fourth_trace_matches_the_dense_row_program_3290() {
         }
     }
     let traced = family
-        .with_empirical_flex_row(row, &states, row_ctx, |lowered| lowered.fourth_trace(&root, rank))
-        .expect("empirical row lowering")
-        .expect("the fixture's latent law is finite");
-    let point = family
-        .primary_point_from_block_states(row, &states, &primary)
-        .expect("primary point");
-    let (q, b, beta_h, beta_w) = family.primary_point_components(&point, &primary);
+        .with_flex_row(row, &states, &cache, FOURTH_DEGREE, |lowered| lowered.fourth_trace(&root, rank))
+        .expect("empirical row lowering");
+    let (q, b) = (states[0].eta[row], states[1].eta[row]);
+    let (beta_h, beta_w) = (&states[2].beta, &states[3].beta);
     let primary_point =
-        BernoulliMarginalSlopeFamily::intercept_primary_point(q, b, beta_h.as_ref(), beta_w.as_ref());
+        BernoulliMarginalSlopeFamily::intercept_primary_point(q, b, Some(beta_h), Some(beta_w));
     let plan = family
         .compile_empirical_bms_row_program(
             row,
             &primary,
             q,
             b,
-            beta_h.as_ref(),
-            beta_w.as_ref(),
+            Some(beta_h),
+            Some(beta_w),
             row_ctx.intercept,
             &grid,
         )

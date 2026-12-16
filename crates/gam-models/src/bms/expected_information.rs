@@ -24,7 +24,6 @@ use super::family::*;
 use super::hessian_paths::*;
 use super::joint_rows::fold_rows;
 use super::psi_rows::{PsiAxisSpec, moves_design};
-use super::row_primary_hessian::unit_directions;
 use super::*;
 use crate::custom_family::{
     CustomFamilyHyperAxis, CustomFamilyHyperLayout, JeffreysInformationMotion,

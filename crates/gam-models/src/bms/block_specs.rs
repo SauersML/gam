@@ -4,7 +4,6 @@ use super::empirical_measure_sensitivity::{
 };
 use super::family::*;
 use super::gradient_paths::*;
-use super::hessian_paths::{new_cell_moment_cache_stats, new_cell_moment_lru_cache};
 use super::install_flex::validate_spec;
 use super::pilot_total_jacobian::{BmsCalibratedPilot, BmsPilotInputs};
 use super::*;
@@ -3246,8 +3245,6 @@ fn fit_bernoulli_marginal_slope_terms_under(
 
     let intercept_warm_starts = new_intercept_warm_start_cache_on_law(&latent_measure, y.len())
         .map_err(|reason| FitFailure::raised(FailureCategory::Invariant, reason))?;
-    let cell_moment_lru = new_cell_moment_lru_cache(policy);
-    let cell_moment_cache_stats = new_cell_moment_cache_stats();
     let make_family = |marginal_design: &TermCollectionDesign,
                        slope_design: &TermCollectionDesign,
                        sigma: Option<f64>|
@@ -3294,8 +3291,6 @@ fn fit_bernoulli_marginal_slope_terms_under(
             score_warp: score_warp_runtime.clone(),
             link_dev: link_dev_runtime.clone(),
             policy: policy.clone(),
-            cell_moment_lru: Arc::clone(&cell_moment_lru),
-            cell_moment_cache_stats: Arc::clone(&cell_moment_cache_stats),
             intercept_warm_starts: Some(Arc::clone(&intercept_warm_starts)),
             outer_start_levels: spec.outer_start_levels.clone(),
         }

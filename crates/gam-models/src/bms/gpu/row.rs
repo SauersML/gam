@@ -660,8 +660,7 @@ extern "C" __global__ void bms_flex_row_kernel(
     // FIRST-derivative jet (`chi·a_0 + rho_0 = dη_obs/dq`). The host packs
     // the observed value directly in `row_e_obs[row]` (see
     // `pack_bms_flex_row_kernel_inputs`, `eta_val = eval_coeff4_at(obs.coeff,
-    // z_obs)`), matching the CPU family `lower_bms_flex_row_order2_from_parts`
-    // which forms `signed_margin = s_y · eta_val`. #415 parity lock.
+    // z_obs)`), the index the CPU row's loss reads. #415 parity lock.
     double e_obs = row_e_obs[row];
     double m_arg = s * e_obs;
     double log_cdf, lambda, probit_curvature;
@@ -3228,8 +3227,6 @@ mod row_kernel_tests {
                 score_warp: Some(score_prepared.runtime.clone()),
                 link_dev: Some(link_prepared.runtime.clone()),
                 policy: gam_runtime::resource::ResourcePolicy::default_library(),
-                cell_moment_lru: Arc::new(exact_kernel::CellMomentLruCache::new(1024)),
-                cell_moment_cache_stats: Arc::new(exact_kernel::CellMomentCacheStats::default()),
                 intercept_warm_starts: None,
                 outer_start_levels: None,
             };

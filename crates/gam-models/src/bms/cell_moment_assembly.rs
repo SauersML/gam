@@ -123,10 +123,8 @@ pub(super) fn fill_score_basis_cell_coeff_jet(
 /// Fill one deviation-basis column of the *link-wiggle* coefficient jet to
 /// first order only (value plus the `a`/`b`-partials).
 ///
-/// Gradient-path counterpart of [`fill_link_basis_cell_coeff_jet`]: identical
-/// up to the first `a`/`b`-partials, used where the second partials are not
-/// required. Shared, unconditional body across the gradient call sites that
-/// only differ in target arrays and the iterator label string.
+/// The device row kernel's packing reads these; its second partials come from
+/// the moving edges.
 #[inline]
 pub(super) fn fill_link_basis_cell_coeff_gradient(
     idx: usize,
@@ -146,42 +144,6 @@ pub(super) fn fill_link_basis_cell_coeff_gradient(
         super::exact_kernel::link_basis_cell_coefficient_partials(basis_span, a, b);
     ca[idx] = scale_coeff4(dc_aw_raw, scale);
     cb[idx] = scale_coeff4(dc_bw_raw, scale);
-}
-
-/// Fill one deviation-basis column of the *link-wiggle* coefficient jet.
-///
-/// Shared body of the many `for_each_deviation_basis_cubic_at` visitor
-/// closures over a link (`w_range`) deviation basis: value, the two first
-/// `a`/`b`-partials, and the three second `aa`/`ab`/`bb`-partials, each scaled
-/// by `scale`. Identical across every link-wiggle call site, which only differ
-/// in the target arrays and the iterator label string.
-#[inline]
-pub(super) fn fill_link_basis_cell_coeff_jet(
-    idx: usize,
-    basis_span: super::exact_kernel::LocalSpanCubic,
-    a: f64,
-    b: f64,
-    scale: f64,
-    c0: &mut [[f64; 4]],
-    ca: &mut [[f64; 4]],
-    cb: &mut [[f64; 4]],
-    caa: &mut [[f64; 4]],
-    cab: &mut [[f64; 4]],
-    cbb: &mut [[f64; 4]],
-) {
-    c0[idx] = scale_coeff4(
-        super::exact_kernel::link_basis_cell_coefficients(basis_span, a, b),
-        scale,
-    );
-    let (dc_aw_raw, dc_bw_raw) =
-        super::exact_kernel::link_basis_cell_coefficient_partials(basis_span, a, b);
-    let (dc_aaw_raw, dc_abw_raw, dc_bbw_raw) =
-        super::exact_kernel::link_basis_cell_second_partials(basis_span, a, b);
-    ca[idx] = scale_coeff4(dc_aw_raw, scale);
-    cb[idx] = scale_coeff4(dc_bw_raw, scale);
-    caa[idx] = scale_coeff4(dc_aaw_raw, scale);
-    cab[idx] = scale_coeff4(dc_abw_raw, scale);
-    cbb[idx] = scale_coeff4(dc_bbw_raw, scale);
 }
 
 impl BernoulliMarginalSlopeFamily {
@@ -1153,9 +1115,8 @@ impl BernoulliMarginalSlopeFamily {
     ///
     /// This is an explicit prewarm/build helper: callers invoke it from serial
     /// setup code before parallel row folds that would benefit from a full-row
-    /// high-degree bundle. Row-local kernels only read already-built bundles via
-    /// `existing_bundle_for_degree`; they never trigger this full-`n` build from
-    /// inside a Rayon worker.
+    /// high-degree bundle. Row-local kernels only read already-built bundles and
+    /// never trigger this full-`n` build from inside a Rayon worker.
     ///
     /// Returns `Ok(None)` for any `required_degree` outside {15, 21}; callers
     /// handle that the same way as a missing bundle.
@@ -1232,29 +1193,6 @@ impl BernoulliMarginalSlopeFamily {
             ));
         }
         Ok(())
-    }
-
-    pub(crate) fn existing_bundle_for_degree<'a>(
-        &self,
-        cache: &'a BernoulliMarginalSlopeExactEvalCache,
-        required_degree: usize,
-    ) -> Result<Option<&'a RowCellMomentsBundle>, String> {
-        if let Some(bundle) = cache.row_cell_moments.as_ref()
-            && bundle.max_degree >= required_degree
-            && bundle.covers_all_rows()
-        {
-            return Ok(Some(bundle));
-        }
-        let stored = match required_degree {
-            15 => cache.row_cell_moments_d15.get(),
-            21 => cache.row_cell_moments_d21.get(),
-            _ => None,
-        };
-        match stored {
-            Some(Ok(Some(bundle))) => Ok(Some(bundle)),
-            Some(Ok(None)) | None => Ok(None),
-            Some(Err(err)) => Err(err.clone()),
-        }
     }
 
     /// Per-row uncontracted third-derivative tensor in the rigid path.
@@ -1572,13 +1510,6 @@ impl BernoulliMarginalSlopeFamily {
     }
 
     #[inline]
-    pub(super) fn exact_newton_score_component_from_objective_gradient(
-        objective_gradient_component: f64,
-    ) -> f64 {
-        -objective_gradient_component
-    }
-
-    #[inline]
     pub(super) fn score_block_index(&self) -> Option<usize> {
         self.score_warp
             .as_ref()
@@ -1772,55 +1703,6 @@ impl BernoulliMarginalSlopeFamily {
     }
 
     #[inline]
-    pub(super) fn evaluate_cell_moments_lru(
-        &self,
-        cell: exact_kernel::DenestedCubicCell,
-        max_degree: usize,
-    ) -> Result<exact_kernel::CellMomentState, String> {
-        // When a deviation runtime (score-warp / linkwiggle) is active the
-        // denested-partition cells are a function of the *row's* converged
-        // intercept and slope, so their `(c0..c3, left, right)` fingerprints are
-        // effectively row-unique. The fit-lifetime cross-row LRU then runs at
-        // ~0.1% hit rate at large scale while pinning multiple GiB of resident
-        // moment entries and serialising every row behind its mutex (insert +
-        // eviction churn). Intra-β reuse of a single row's moments is already
-        // served by the `RowCellMomentsBundle`; the cross-row layer buys nothing here. Skip it
-        // and evaluate uncached — bit-identical to a cold LRU miss, which still
-        // honours the affine tail-cell memo inside `evaluate_cell_moments`.
-        if self.flex_active() {
-            return exact_kernel::evaluate_cell_moments(cell, max_degree);
-        }
-        exact_kernel::evaluate_cell_moments_cached(
-            cell,
-            max_degree,
-            &self.cell_moment_lru,
-            Some(&self.cell_moment_cache_stats),
-        )
-    }
-
-    #[inline]
-    pub(super) fn evaluate_cell_derivative_moments_lru(
-        &self,
-        cell: exact_kernel::DenestedCubicCell,
-        max_degree: usize,
-    ) -> Result<exact_kernel::CellDerivativeMomentState, String> {
-        // See `evaluate_cell_moments_lru`: under an active deviation runtime the
-        // cross-row LRU never amortises (row-unique cell fingerprints), so it is
-        // pure resident-memory and lock overhead. Evaluate uncached — identical
-        // to a cold LRU miss, which is exactly what the cached path computes via
-        // `evaluate_cell_derivative_moments_uncached` on a miss.
-        if self.flex_active() {
-            return exact_kernel::evaluate_cell_derivative_moments_uncached(cell, max_degree);
-        }
-        exact_kernel::evaluate_cell_derivative_moments_cached(
-            cell,
-            max_degree,
-            &self.cell_moment_lru,
-            Some(&self.cell_moment_cache_stats),
-        )
-    }
-
-    #[inline]
     pub(super) fn for_each_deviation_basis_cubic_at<F>(
         runtime: &DeviationRuntime,
         primary_range: &std::ops::Range<usize>,
@@ -1875,7 +1757,7 @@ impl BernoulliMarginalSlopeFamily {
         let mut tail_rounding = 0.0;
         for partition_cell in cells {
             let cell = partition_cell.cell;
-            let state = self.evaluate_cell_moments_lru(
+            let state = exact_kernel::evaluate_cell_moments(
                 if survival_side {
                     cell.negated()
                 } else {
@@ -2390,8 +2272,6 @@ mod empirical_rigid_jet_oracle_tests {
             score_warp: None,
             link_dev: None,
             policy: policy.clone(),
-            cell_moment_lru: new_cell_moment_lru_cache(&policy),
-            cell_moment_cache_stats: new_cell_moment_cache_stats(),
             intercept_warm_starts: None,
             outer_start_levels: None,
         }
@@ -3322,8 +3202,6 @@ mod empirical_flex_jet_oracle_tests {
                 Some(runtime.clone())
             },
             policy: policy.clone(),
-            cell_moment_lru: new_cell_moment_lru_cache(&policy),
-            cell_moment_cache_stats: new_cell_moment_cache_stats(),
             intercept_warm_starts: None,
             outer_start_levels: None,
         };

@@ -1684,8 +1684,6 @@ mod rigid_row_kernel_closed_form_tests {
             score_warp: None,
             link_dev: None,
             policy: policy.clone(),
-            cell_moment_lru: new_cell_moment_lru_cache(&policy),
-            cell_moment_cache_stats: new_cell_moment_cache_stats(),
             intercept_warm_starts: Some(intercept_warm_starts),
             outer_start_levels: None,
         };

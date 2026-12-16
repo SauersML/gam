@@ -54,8 +54,6 @@ pub(super) fn rigid_fixture() -> (BernoulliMarginalSlopeFamily, Vec<ParameterBlo
         score_warp: None,
         link_dev: None,
         policy: policy.clone(),
-        cell_moment_lru: new_cell_moment_lru_cache(&policy),
-        cell_moment_cache_stats: new_cell_moment_cache_stats(),
         intercept_warm_starts: Some(
             new_intercept_warm_start_cache_on_law(&LatentMeasureKind::StandardNormal, n)
                 .expect("an intercept cache on the standard-normal law"),
@@ -190,8 +188,6 @@ fn flex_fixture() -> (BernoulliMarginalSlopeFamily, Array2<f64>, Array2<f64>, us
         score_warp: None,
         link_dev: Some(link.runtime.clone()),
         policy: policy.clone(),
-        cell_moment_lru: new_cell_moment_lru_cache(&policy),
-        cell_moment_cache_stats: new_cell_moment_cache_stats(),
         intercept_warm_starts: Some(
             new_intercept_warm_start_cache_on_law(&LatentMeasureKind::StandardNormal, n)
                 .expect("an intercept cache on the standard-normal law"),

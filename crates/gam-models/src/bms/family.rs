@@ -31,12 +31,6 @@ pub(super) struct BernoulliMarginalSlopeFamily {
     /// runs pick up the caller's analytic-operator preference instead of an
     /// inline default.
     pub(super) policy: gam_runtime::resource::ResourcePolicy,
-    /// Fit-lifetime byte-limited LRU for de-nested cubic cell moments. The key
-    /// is the exact bit pattern of `(c0, c1, c2, c3, left, right)`, so reuse
-    /// across PIRLS cycles is safe only for byte-identical cells while LRU
-    /// eviction never changes numerical results.
-    pub(super) cell_moment_lru: Arc<exact_kernel::CellMomentLruCache>,
-    pub(super) cell_moment_cache_stats: Arc<exact_kernel::CellMomentCacheStats>,
     /// Per-row warm-start cache for the scalar intercept root-finder
     /// (`solve_row_intercept_base`). The intercept `a` is solved per row at
     /// every inner PIRLS iteration; without a warm start, each call burns

@@ -35,10 +35,8 @@ fn check_link_knots(link_internal_knots: usize) {
         .expect("cell third trace");
     let traced_time = started.elapsed();
 
-    let point = family
-        .primary_point_from_block_states(row, &states, &primary)
-        .expect("primary point");
-    let (q, b, beta_h, beta_w) = family.primary_point_components(&point, &primary);
+    let (q, b) = (states[0].eta[row], states[1].eta[row]);
+    let (beta_h, beta_w) = (&states[2].beta, &states[3].beta);
     let row_grid = family
         .training_row_grid(row)
         .expect("row grid")
@@ -53,18 +51,13 @@ fn check_link_knots(link_internal_knots: usize) {
             &primary,
             q,
             b,
-            beta_h.as_ref(),
-            beta_w.as_ref(),
+            Some(beta_h),
+            Some(beta_w),
             row_ctx.intercept,
             &row_grid,
         )
         .expect("canonical empirical-flex row plan");
-    let primary_point = BernoulliMarginalSlopeFamily::intercept_primary_point(
-        q,
-        b,
-        beta_h.as_ref(),
-        beta_w.as_ref(),
-    );
+    let primary_point = BernoulliMarginalSlopeFamily::intercept_primary_point(q, b, Some(beta_h), Some(beta_w));
     let contracted = dense_third_contracted(&plan, &primary_point, &axes, r, axes.len())
         .expect("per-axis dense third");
     let per_axis_time = started.elapsed();

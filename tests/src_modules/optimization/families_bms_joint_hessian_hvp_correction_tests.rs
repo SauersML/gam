@@ -657,7 +657,7 @@ fn surface_derivative_tables_match_the_row_contractions() {
 }
 
 #[test]
-fn bernoulli_row_cell_moment_upgrade_reuses_base_partitions_without_lru() {
+fn bernoulli_row_cell_moment_upgrade_reuses_base_partitions() {
     let (family, states) = make_flex_hvp_cache_test_family(12);
     let cache = family
         .build_exact_eval_cache(&states)
@@ -670,16 +670,10 @@ fn bernoulli_row_cell_moment_upgrade_reuses_base_partitions_without_lru() {
     assert!(base.covers_all_rows());
     assert_eq!(base.selected_rows, family.y.len());
 
-    let stats_before = family.cell_moment_cache_stats.snapshot();
     let d15 = family
         .bundle_for_degree(&states, &cache, 15)
         .expect("degree-15 bundle result")
         .expect("degree-15 bundle");
-    let stats_after_d15 = family.cell_moment_cache_stats.snapshot();
-    assert_eq!(
-        stats_before, stats_after_d15,
-        "high-degree bundle upgrade must not probe the row-unique fit-lifetime LRU"
-    );
     assert_eq!(d15.max_degree, 15);
     assert!(d15.covers_all_rows());
     assert_eq!(d15.selected_rows, base.selected_rows);
@@ -706,65 +700,8 @@ fn bernoulli_row_cell_moment_upgrade_reuses_base_partitions_without_lru() {
         .bundle_for_degree(&states, &cache, 21)
         .expect("degree-21 bundle result")
         .expect("degree-21 bundle");
-    assert_eq!(family.cell_moment_cache_stats.snapshot(), stats_after_d15);
     assert_eq!(d21.max_degree, 21);
     assert!(d21.covers_all_rows());
-}
-
-#[test]
-fn bernoulli_value_cell_moments_use_shared_lru() {
-    let family = BernoulliMarginalSlopeFamily {
-        jeffreys_armed: true,
-        cell_moment_lru: Arc::new(exact_kernel::CellMomentLruCache::new(16 * 1024 * 1024)),
-        cell_moment_cache_stats: Arc::new(exact_kernel::CellMomentCacheStats::default()),
-        ..default_test_family()
-    };
-    let cell = exact_kernel::DenestedCubicCell {
-        left: -1.25,
-        right: 0.75,
-        c0: 0.15,
-        c1: -0.35,
-        c2: 0.08,
-        c3: -0.015,
-    };
-
-    let before = family.cell_moment_cache_stats.snapshot();
-    let first = family
-        .evaluate_cell_moments_lru(cell, 4)
-        .expect("cold value moments");
-    let (hits, misses, _) = family.cell_moment_cache_stats.hit_rate_delta(before);
-    assert_eq!(hits, 0, "first value-moment call should be cold");
-    assert_eq!(misses, 1, "first value-moment call should record one miss");
-
-    let second = family
-        .evaluate_cell_moments_lru(cell, 4)
-        .expect("warm value moments");
-    assert_eq!(second, first);
-    let (hits, misses, _) = family.cell_moment_cache_stats.hit_rate_delta(before);
-    assert_eq!(hits, 1, "second value-moment call should hit the LRU");
-    assert_eq!(
-        misses, 1,
-        "warm value-moment call must not record another miss"
-    );
-
-    let derivative = family
-        .evaluate_cell_derivative_moments_lru(cell, 4)
-        .expect("cold derivative moments after value moments");
-    let derivative_again = family
-        .evaluate_cell_derivative_moments_lru(cell, 4)
-        .expect("warm derivative moments");
-    assert_eq!(derivative_again, derivative);
-
-    let third = family
-        .evaluate_cell_moments_lru(cell, 4)
-        .expect("value moments preserved beside derivative moments");
-    assert_eq!(third, first);
-    let (hits, misses, _) = family.cell_moment_cache_stats.hit_rate_delta(before);
-    assert_eq!(
-        (hits, misses),
-        (3, 2),
-        "value and derivative moments should share one LRU entry without evicting each other"
-    );
 }
 
 #[test]
@@ -1120,7 +1057,7 @@ fn bernoulli_flex_tiled_hvp_cache_matches_host_cache_small_case() {
 ///   * materialize → each row's primary Hessian is lowered once, `n` in total;
 ///   * stream → `exact_newton_joint_hessian_matvec_from_cache` finds
 ///     `row_primary_hessians` `Empty` and re-runs
-///     `lower_bms_flex_row_order2_with_moments` for every row on every reuse
+///     `lower_flex_row` for every row on every reuse
 ///     pass, `n · expected_reuse_passes` in total.
 ///
 /// So the saving is `(passes − 1) · n` row lowerings — an integer, identical on

@@ -3019,37 +3019,14 @@ mod jet_tower_oracle_tests {
 
 #[cfg(test)]
 mod flex_primary_hessian_oracle_tests {
-    //! #932 correctness gate for the BMS-FLEX per-row primary Hessian assembled
-    //! by hand product-rule in
-    //! [`super::super::row_primary_hessian::BernoulliMarginalSlopeFamily::lower_bms_flex_row_order2_from_parts`]
-    //! (`f_aa += w·φ·(η_aa − η·η_a·η_a)`, the `f_au`/`f_uv`/`a_uv` chain, and the
-    //! final `d2_m·η_u·η_v + d1_m·s_y·η_uv` contraction).
-    //!
-    //! A prior audit found this hand Hessian had NO INDEPENDENT oracle: the only
-    //! covering test (`families_bms_joint_hessian_hvp_correction_tests.rs`)
-    //! asserts batched-vs-nonbatched self-consistency using the SAME hand code on
-    //! both sides, so a dropped product-rule term would pass undetected. This
-    //! module closes that gap with a finite-difference witness that NEVER runs the
-    //! Hessian-assembly branch: it central-differences the flex GRADIENT — which
-    //! is produced by an entirely separate code path (the `need_hessian = false`
-    //! value/`eta_u`-scaling lines, none of which read the `f_aa`/`f_au`/`f_uv`
-    //! product-rule accumulators) — and pins the analytic Hessian against it.
-    //!
-    //! The gradient itself is FD-validated transitively: it is the analytic
-    //! gradient of the same per-row NLL, evaluated at the converged intercept,
-    //! and the FD perturbation re-solves the intercept root per perturbed point
-    //! (rebuilding the row context), so the difference quotient is the true
-    //! mixed/second partial of the row negative log-likelihood — the independent
-    //! truth the hand Hessian must reproduce.
+    //! The FLEX row's Hessian under the standard normal against central differences
+    //! of its gradient, with the intercept solved again at every perturbed point
+    //! (gam#932). The gradient is read without the Hessian, so its pass never forms
+    //! the second-order tables the Hessian is built from.
 
     use super::*;
-    // `BernoulliMarginalSlopeFamily` (and the flex block-config helpers) live in
-    // the sibling `super::family` module and are `pub(super)`; this oracle test
-    // module's `use super::*` does not re-export them, so import the family
-    // namespace explicitly. Mirrors `cell_moment_assembly.rs`'s
-    // `use super::family::*`. Without this the flex oracle fixture fails to
-    // resolve the family type (E0422/E0425/E0433) and blocks the whole lib build.
     use super::family::*;
+    use super::flex_row::{CellMomentSource, HESSIAN_DEGREE};
     use gam_linalg::matrix::DenseDesignMatrix;
     use ndarray::Array1;
     use ndarray::Array2;
@@ -3112,8 +3089,6 @@ mod flex_primary_hessian_oracle_tests {
             score_warp: Some(score_prepared.runtime.clone()),
             link_dev: Some(link_prepared.runtime.clone()),
             policy: gam_runtime::resource::ResourcePolicy::default_library(),
-            cell_moment_lru: Arc::new(exact_kernel::CellMomentLruCache::new(1024)),
-            cell_moment_cache_stats: Arc::new(exact_kernel::CellMomentCacheStats::default()),
             intercept_warm_starts: None,
             outer_start_levels: None,
         };
@@ -3214,7 +3189,7 @@ mod flex_primary_hessian_oracle_tests {
         let mut scratch =
             super::super::hessian_paths::BernoulliMarginalSlopeFlexRowScratch::new(primary.total);
         perturbed
-            .lower_bms_flex_row_order2(row, states, primary, &row_ctx, None, false, &mut scratch)
+            .lower_flex_row(row, states, &row_ctx, CellMomentSource::default(), false, &mut scratch)
             .expect("z-perturbed flex gradient");
         scratch.grad
     }
@@ -3233,13 +3208,10 @@ mod flex_primary_hessian_oracle_tests {
             .expect("flex exact eval cache");
         let primary = &cache.primary;
         let row = 5usize;
-        let row_ctx = BernoulliMarginalSlopeFamily::row_ctx(&cache, row);
-        let mut scratch =
-            super::super::hessian_paths::BernoulliMarginalSlopeFlexRowScratch::new(primary.total);
-        family
-            .lower_bms_flex_row_order2(row, &states, primary, row_ctx, None, false, &mut scratch)
+        let analytic = family
+            .with_flex_row(row, &states, &cache, HESSIAN_DEGREE, |lowered| lowered.score_sensitivity())
+            .map(Array1::from_vec)
             .expect("analytic flex z-sensitivity");
-        let analytic = scratch.score_zeta.clone();
 
         let h = 1e-5_f64;
         let nll_plus = flex_nll_gradient_at_perturbed_z(&family, &states, primary, row, h);

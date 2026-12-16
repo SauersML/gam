@@ -119,8 +119,6 @@ fn default_test_family() -> BernoulliMarginalSlopeFamily {
         score_warp: None,
         link_dev: None,
         policy: gam_runtime::resource::ResourcePolicy::default_library(),
-        cell_moment_lru: Arc::new(exact_kernel::CellMomentLruCache::new(1024)),
-        cell_moment_cache_stats: Arc::new(exact_kernel::CellMomentCacheStats::default()),
         intercept_warm_starts: None,
         outer_start_levels: None,
     }
@@ -3791,14 +3789,8 @@ fn rigid_fast_path_matches_loglik_finite_differences() {
     let (_, primary_grad, primary_hess) = family
         .compute_row_primary_gradient_hessian(0, &block_states, &cache.primary, &row_ctx)
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "rigid exact row derivatives", e));
-    let expected_score_q =
-        BernoulliMarginalSlopeFamily::exact_newton_score_component_from_objective_gradient(
-            primary_grad[0],
-        );
-    let expected_score_g =
-        BernoulliMarginalSlopeFamily::exact_newton_score_component_from_objective_gradient(
-            primary_grad[1],
-        );
+    let expected_score_q = -primary_grad[0];
+    let expected_score_g = -primary_grad[1];
 
     assert!(
         (grad_q - expected_score_q).abs() < 1e-10,

@@ -394,95 +394,20 @@ pub(super) struct BernoulliMarginalSlopeRowExactContext {
     pub(super) m_a: f64,
 }
 
+/// One flexible row's gradient and Hessian in its primaries.
 pub(super) struct BernoulliMarginalSlopeFlexRowScratch {
-    pub(super) m_u: Array1<f64>,
-    pub(super) m_au: Array1<f64>,
-    pub(super) m_uv: Array2<f64>,
-    pub(super) a_u: Array1<f64>,
-    pub(super) a_uv: Array2<f64>,
-    pub(super) rho: Array1<f64>,
-    pub(super) tau: Array1<f64>,
     pub(super) grad: Array1<f64>,
-    /// Per-primary derivative of the row LOG-LIKELIHOOD score with respect to
-    /// the observed generated regressor z. This is the exact Murphy–Topel
-    /// channel `d(score_primary)/dz`, populated by the same flex row calculus
-    /// that fills `grad`.
-    pub(super) score_zeta: Array1<f64>,
     pub(super) hess: Array2<f64>,
-    // Per-row [f64; 4] coefficient buffers used by the flex analytic path. Owned
-    // by the scratch so the hot path never allocates a fresh `Vec` per row.
-    pub(super) coeff_u: Vec<[f64; 4]>,
-    pub(super) coeff_au: Vec<[f64; 4]>,
-    pub(super) coeff_bu: Vec<[f64; 4]>,
-    pub(super) g_u_fixed: Vec<[f64; 4]>,
-    pub(super) g_au_fixed: Vec<[f64; 4]>,
-    pub(super) g_bu_fixed: Vec<[f64; 4]>,
-    // Sparse primary schedule compiled for one empirical-grid cell. The
-    // slope direction is always present; deviation directions are retained
-    // only when at least one coefficient-jet channel is nonzero. Reusing this
-    // buffer makes the moment compiler allocation-free in the warmed row path.
-    pub(super) active_cell_primaries: Vec<usize>,
-    // Constant zero coeff slice shared by every SparsePrimaryCoeffJetView call
-    // that needs `aa_first..bbb_first`. Sized to `primary_dim` once and never
-    // mutated thereafter.
-    pub(super) zero_family: Vec<[f64; 4]>,
 }
 
 impl BernoulliMarginalSlopeFlexRowScratch {
     pub(super) fn new(primary_dim: usize) -> Self {
         Self {
-            m_u: Array1::zeros(primary_dim),
-            m_au: Array1::zeros(primary_dim),
-            m_uv: Array2::zeros((primary_dim, primary_dim)),
-            a_u: Array1::zeros(primary_dim),
-            a_uv: Array2::zeros((primary_dim, primary_dim)),
-            rho: Array1::zeros(primary_dim),
-            tau: Array1::zeros(primary_dim),
             grad: Array1::zeros(primary_dim),
-            score_zeta: Array1::zeros(primary_dim),
             hess: Array2::zeros((primary_dim, primary_dim)),
-            coeff_u: vec![[0.0; 4]; primary_dim],
-            coeff_au: vec![[0.0; 4]; primary_dim],
-            coeff_bu: vec![[0.0; 4]; primary_dim],
-            g_u_fixed: vec![[0.0; 4]; primary_dim],
-            g_au_fixed: vec![[0.0; 4]; primary_dim],
-            g_bu_fixed: vec![[0.0; 4]; primary_dim],
-            active_cell_primaries: Vec::with_capacity(primary_dim),
-            zero_family: vec![[0.0; 4]; primary_dim],
-        }
-    }
-
-    pub(super) fn reset(&mut self, need_hessian: bool) {
-        self.m_u.fill(0.0);
-        self.a_u.fill(0.0);
-        self.rho.fill(0.0);
-        self.tau.fill(0.0);
-        self.grad.fill(0.0);
-        self.score_zeta.fill(0.0);
-        if need_hessian {
-            self.m_au.fill(0.0);
-            self.m_uv.fill(0.0);
-            self.a_uv.fill(0.0);
-            self.hess.fill(0.0);
         }
     }
 }
-
-pub(super) const COEFF_SUPPORT_BHW: CoeffSupport = CoeffSupport {
-    include_primary: true,
-    include_h: true,
-    include_w: true,
-};
-pub(super) const COEFF_SUPPORT_BW: CoeffSupport = CoeffSupport {
-    include_primary: true,
-    include_h: false,
-    include_w: true,
-};
-pub(super) const COEFF_SUPPORT_W: CoeffSupport = CoeffSupport {
-    include_primary: false,
-    include_h: false,
-    include_w: true,
-};
 
 /// Convert an admitted CUDA Gram result into the BMS fail-closed contract.
 ///
@@ -631,31 +556,6 @@ fn try_gpu_xt_diag_y<SX: ndarray::Data<Elem = f64>, SY: ndarray::Data<Elem = f64
         ));
     }
     Ok(None)
-}
-
-pub(super) fn new_cell_moment_lru_cache(
-    policy: &gam_runtime::resource::ResourcePolicy,
-) -> Arc<exact_kernel::CellMomentLruCache> {
-    let budget = policy.max_single_materialization_bytes;
-    // The cell-moment memo holds many small entries and is consulted by every
-    // row of the parallel exact-cache build (one lookup per evaluated cubic
-    // cell, many per row, across all `n` rows in `into_par_iter`). A single
-    // lock therefore serializes the whole build — observed as ~1 busy core at
-    // large-scale n. Partition the cache well past the worker count so concurrent
-    // lookups on distinct cells rarely land in the same shard; entries are
-    // small so splitting the byte budget is harmless.
-    let shard_count = std::thread::available_parallelism()
-        .map(|workers| workers.get().saturating_mul(8))
-        .unwrap_or(32)
-        .clamp(8, 256);
-    Arc::new(exact_kernel::CellMomentLruCache::new_sharded(
-        budget,
-        shard_count,
-    ))
-}
-
-pub(super) fn new_cell_moment_cache_stats() -> Arc<exact_kernel::CellMomentCacheStats> {
-    Arc::new(exact_kernel::CellMomentCacheStats::default())
 }
 
 // Chunk-size and budget constants for row-primary Hessian caches live in

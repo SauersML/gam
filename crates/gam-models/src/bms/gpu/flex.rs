@@ -33,9 +33,8 @@ pub(crate) struct BmsFlexRowKernelCapability {
     pub(crate) residual_repair: bool,
 }
 
-/// The device row kernel (`crate::bms::gpu::row`) transcribes the Gaussian
-/// cell-moment branch of `lower_bms_flex_row_order2_from_parts` field for
-/// field, with score-warp and link-deviation blocks of any width. It has no
+/// The device row kernel (`crate::bms::gpu::row`) lowers a standard-normal flex
+/// row to order two, with score-warp and link-deviation blocks of any width. It has no
 /// discrete-grid lowering and no residual repair rows.
 pub(crate) const BMS_FLEX_ROW_KERNEL_CAPABILITY: BmsFlexRowKernelCapability =
     BmsFlexRowKernelCapability {

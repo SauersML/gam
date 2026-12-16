@@ -9,6 +9,7 @@
 
 use super::exact_eval_cache::*;
 use super::family::*;
+use super::flex_row::{GRADIENT_DEGREE, HESSIAN_DEGREE};
 use super::hessian_paths::*;
 use super::residual_repair_kernel::{ResidualDriveKernel, residual_hessian_dense};
 use super::row_kernel::*;
@@ -95,17 +96,12 @@ impl BernoulliMarginalSlopeFamily {
             return Ok(state);
         }
         let neg_log_lik = if self.effective_flex_active(block_states)? {
-            let degree = if need_hessian { 9 } else { 3 };
-            self.lower_bms_flex_row_order2_with_moments(
+            let degree = if need_hessian { HESSIAN_DEGREE } else { GRADIENT_DEGREE };
+            self.lower_flex_row(
                 row,
                 block_states,
-                &cache.primary,
                 Self::row_ctx(cache, row),
-                cache
-                    .row_cell_moments
-                    .as_ref()
-                    .and_then(|bundle| bundle.row(row, degree)),
-                cache.cell_family_forest.as_ref(),
+                cache.cell_moments(row, degree),
                 need_hessian,
                 scratch,
             )?

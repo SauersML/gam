@@ -8,6 +8,7 @@
 //! the standard-normal gates climb the same ladder to orders three and four.
 
 use super::family::*;
+use super::flex_row::{CellMomentSource, HESSIAN_DEGREE};
 use super::hessian_paths::*;
 use super::*;
 use crate::probability::normal_cdf;
@@ -82,8 +83,6 @@ fn vfixture_on(runtime: DeviationRuntime, is_score_warp: bool, amplitude: f64) -
             Some(runtime.clone())
         },
         policy: policy.clone(),
-        cell_moment_lru: new_cell_moment_lru_cache(&policy),
-        cell_moment_cache_stats: new_cell_moment_cache_stats(),
         intercept_warm_starts: None,
         outer_start_levels: None,
     };
@@ -258,16 +257,14 @@ fn production_value(fx: &VFixture, p: &[f64]) -> f64 {
     };
     let mut scratch = BernoulliMarginalSlopeFlexRowScratch::new(fx.primary.total);
     fx.family
-        .lower_bms_flex_row_order2_from_parts(
+        .lower_flex_row_at(
             0,
-            &fx.primary,
             q,
             b,
             beta_h,
             beta_w,
             &row_ctx,
-            None,
-            None,
+            CellMomentSource::default(),
             false,
             &mut scratch,
         )
@@ -296,16 +293,14 @@ fn production_grad_hess(fx: &VFixture, p: &[f64]) -> (f64, Vec<f64>, Vec<f64>) {
     let mut scratch = BernoulliMarginalSlopeFlexRowScratch::new(r);
     let v = fx
         .family
-        .lower_bms_flex_row_order2_from_parts(
+        .lower_flex_row_at(
             0,
-            &fx.primary,
             q,
             b,
             beta_h,
             beta_w,
             &row_ctx,
-            None,
-            None,
+            CellMomentSource::default(),
             true,
             &mut scratch,
         )
@@ -543,9 +538,10 @@ fn production_flex_grad_hess_matches_independent_fd_link_dev_wide_deviation_932(
 /// fixed-domain assembly is exact, so production grad/Hessian must match the
 /// independent FD with tail-resident nodes too. The link deviation is only C0
 /// at its support edges (clamped knots, constant tails), so under the
-/// standard-normal measure the moving edge does carry a term:
-/// `standard_normal_flex_crossing_second_partials` adds it. A missing term here would fail at the ~1e-7 gradient / ~1e-5
-/// Hessian tolerances (the June measurement of the gap was ~4e-7 relative).
+/// standard-normal measure the moving edge does carry a term, which
+/// `FlexRow::moment_law` adds. A missing term here would fail at the ~1e-7
+/// gradient / ~1e-5 Hessian tolerances (the June measurement of the gap was
+/// ~4e-7 relative).
 #[test]
 fn production_flex_grad_hess_matches_independent_fd_link_dev_constant_tail_2341() {
     run_production_gate_at(false, 0.2, 2.2, 0.06);
@@ -764,8 +760,6 @@ pub(super) fn standard_normal_flex_fixture() -> (BernoulliMarginalSlopeFamily, V
         score_warp: Some(score.runtime.clone()),
         link_dev: Some(link.runtime.clone()),
         policy: policy.clone(),
-        cell_moment_lru: new_cell_moment_lru_cache(&policy),
-        cell_moment_cache_stats: new_cell_moment_cache_stats(),
         intercept_warm_starts: None,
         outer_start_levels: None,
     };
@@ -822,23 +816,14 @@ fn standard_normal_flex_channels(
     let primary = &cache.primary;
     assert_eq!(direction.len(), primary.total);
     let row_ctx = BernoulliMarginalSlopeFamily::row_ctx(cache, row);
-    let row_moments = cache
-        .row_cell_moments
-        .as_ref()
-        .and_then(|bundle| bundle.row(row, 9))
-        .expect("real StandardNormal FLEX row must materialize degree-9 production moments");
+    let moments = cache.cell_moments(row, HESSIAN_DEGREE);
+    assert!(
+        moments.cells.is_some(),
+        "real StandardNormal FLEX row must materialize degree-9 production moments"
+    );
     let mut scratch = BernoulliMarginalSlopeFlexRowScratch::new(primary.total);
     let value = family
-        .lower_bms_flex_row_order2_with_moments(
-            row,
-            states,
-            primary,
-            row_ctx,
-            Some(row_moments),
-            cache.cell_family_forest.as_ref(),
-            true,
-            &mut scratch,
-        )
+        .lower_flex_row(row, states, row_ctx, moments, true, &mut scratch)
         .expect("canonical StandardNormal V/G/H lowering");
     let third = family
         .row_thirds(row, states, cache, std::slice::from_ref(direction))
@@ -1293,78 +1278,6 @@ fn zz_measure_2347_t4_richardson() {
         max_gap <= 2e-4,
         "analytic t4 vs FD(t3) max gap {max_gap:.3e} exceeds 2e-4 — a dropped \
          a-chain or moving-boundary flux term"
-    );
-}
-
-/// #2347 order-4 moment FD check: verify f_auv=∂ₐf_uv, f_aauv=∂ₐf_auv,
-/// f_auv_db=∂_b f_auv (a-fixed) at the (b,b) entry against the closed-form
-/// order-4 calibration moments used by the fourth-order IFT.
-#[test]
-fn zz_measure_2347_bb_moment_fd() {
-    let row = 0usize;
-    let (family, mut states) = standard_normal_flex_fixture();
-    // The fixture's link coefficients are linear in the column index, and on
-    // uniform simple-ended ramps that is a quadratic `w`: no `w'''` jump at any
-    // knot, so no moving-knot flux to measure. An irregular sequence gives every
-    // interior knot its jump, and at this size the flux clears the bar below
-    // (gam#3011).
-    let link_width = states[3].beta.len();
-    states[3].beta = Array1::from_shape_fn(link_width, |index| {
-        -0.008 * (1.5 + (1.7 * index as f64).sin())
-    });
-    let cache = family.build_exact_eval_cache(&states).expect("cache");
-    let a0 = BernoulliMarginalSlopeFamily::row_ctx(&cache, row).intercept;
-    let b = states[1].eta[row];
-    let beta_h = states[2].beta.clone();
-    let beta_w = states[3].beta.clone();
-    let m = |a: f64, b: f64| {
-        family
-            .debug_bb_moments_at_intercept(a, b, Some(&beta_h), Some(&beta_w))
-            .expect("bb moments")
-    };
-    let (f_uv, f_auv, f_aauv, f_auv_db, flux_aauv) = m(a0, b);
-    let da = 1.0e-5_f64;
-    let db = 1.0e-5_f64;
-    // ∂ₐ f_uv, ∂ₐ f_auv (perturb intercept, hold b).
-    let (f_uv_ap, f_auv_ap, _, _, _) = m(a0 + da, b);
-    let (f_uv_am, f_auv_am, _, _, _) = m(a0 - da, b);
-    let fd_auv = (f_uv_ap - f_uv_am) / (2.0 * da);
-    let fd_aauv = (f_auv_ap - f_auv_am) / (2.0 * da);
-    // ∂_b f_auv (perturb b, hold intercept fixed = a-fixed partial).
-    let (_, f_auv_bp, _, _, _) = m(a0, b + db);
-    let (_, f_auv_bm, _, _, _) = m(a0, b - db);
-    let fd_auv_db = (f_auv_bp - f_auv_bm) / (2.0 * db);
-    eprintln!("BMS_BB f_uv={f_uv:.8e}");
-    eprintln!("BMS_BB f_auv (closed)={f_auv:.8e}  (fd ∂ₐf_uv)={fd_auv:.8e}");
-    eprintln!(
-        "BMS_BB f_aauv(closed)={f_aauv:.8e}  +flux={:.8e}  (fd ∂ₐf_auv)={fd_aauv:.8e}",
-        f_aauv + flux_aauv
-    );
-    eprintln!("BMS_BB flux_aauv={flux_aauv:.8e}");
-    eprintln!("BMS_BB f_auv_db(closed)={f_auv_db:.8e}  (fd ∂_b f_auv)={fd_auv_db:.8e}");
-
-    // #2347 regression guards. The order-3 calibration moment f_auv is the exact
-    // fixed-domain derivative (no boundary flux — its integrand ∝ L'' is
-    // continuous). The order-4 moment f_aauv needs the moving-link-knot flux to
-    // match the true ∂ₐf_auv, and the flux is NON-trivial here (proving the test
-    // exercises a real crossing).
-    assert!(
-        (f_auv - fd_auv).abs() <= 1e-4,
-        "f_auv (order-3) must match FD without flux: {f_auv} vs {fd_auv}"
-    );
-    assert!(
-        flux_aauv.abs() > 1e-3,
-        "fixture must exercise a genuine moving link-knot flux, got {flux_aauv}"
-    );
-    assert!(
-        (f_aauv + flux_aauv - fd_aauv).abs() <= 5e-4,
-        "f_aauv closed+flux must match FD ∂ₐf_auv: {} vs {fd_aauv}",
-        f_aauv + flux_aauv
-    );
-    // Without the flux the closed 4th moment is materially wrong.
-    assert!(
-        (f_aauv - fd_aauv).abs() > 1e-3,
-        "the flux must be necessary: closed f_aauv={f_aauv} should be far from {fd_aauv}"
     );
 }
 
