@@ -1097,11 +1097,8 @@ class Model:
         """Materialize posterior-predictive replicate responses at ``data``.
 
         Each of the ``n_draws`` rows is a fresh synthetic response vector drawn
-        from the fitted predictive distribution. The saved model's canonical
-        generative capability supplies both its response-scale predictor and
-        observation law; this includes exact spline-scan fits and fitted
-        location/dispersion-scale or transformation-normal families without a
-        second Python family allowlist.
+        from the fitted predictive distribution, for every model class that has
+        one: ``gam generate`` draws from the same law.
         This is the *observation* replicate path (distinct from :meth:`sample`,
         which draws the *parameter* posterior) and is the engine for
         posterior-predictive checks, synthetic-data generation, and
@@ -1138,7 +1135,7 @@ class Model:
         headers, rows, _ = normalize_table(data)
         try:
             return rust_module().generative_replicates(
-                self._prediction_model, headers, rows, n_draws, int(seed)
+                self._prediction_model, headers, rows, 0, n_draws, int(seed)
             )
         except Exception as exc:
             raise map_exception(exc) from exc
@@ -1197,7 +1194,7 @@ class Model:
             for draw_start in range(0, n_draws, chunk_size):
                 draw_count = min(chunk_size, n_draws - draw_start)
                 try:
-                    chunk = ffi.generative_replicate_chunk(
+                    chunk = ffi.generative_replicates(
                         self._prediction_model,
                         headers,
                         rows,

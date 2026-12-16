@@ -132,7 +132,7 @@ pub(crate) use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, RhoPrio
 
 pub(crate) use gam::families::fit_orchestration::{
     FitConfig, FitRequest, WorkflowError, materialize, materialize_structural,
-    resolve_offset_column, resolve_weight_column,
+    resolve_offset_column,
 };
 
 pub(crate) use ndarray::{Array1, Array2, Array3, ArrayView1, ArrayView2, ArrayView3, Axis, s};

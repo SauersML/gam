@@ -157,31 +157,7 @@ pub(crate) fn run_generate(args: GenerateArgs) -> CliResult<()> {
     let weight_column = model.payload().weight_column.clone();
     let ds = load_datasetwith_model_schema_extra(&args.data, &model, weight_column.as_slice())?;
     require_dataset_rows("generate", &args.data, ds.values.nrows())?;
-    let col_map = ds.column_map();
-    let prior_weights = weight_column
-        .as_deref()
-        .map(|column| resolve_weight_column(&ds, &col_map, Some(column)))
-        .transpose()?;
-    let (generate_offset, generate_noise_offset) = resolve_prediction_offsets(
-        &model,
-        &ds,
-        &col_map,
-        model.offset_column.as_deref(),
-        model.noise_offset_column.as_deref(),
-    )?;
-    let spec = gam_predict::generative_spec_for_saved_model(
-        &model,
-        gam_predict::SavedGenerativeInput {
-            data: ds.values.view(),
-            col_map: &col_map,
-            training_headers: model.training_headers.as_ref(),
-            offset: &generate_offset,
-            offset_noise: &generate_noise_offset,
-            noise_offset_supplied: model.noise_offset_column.is_some(),
-            prior_weights: prior_weights.as_ref(),
-        },
-    )
-    .map_err(|error| error.to_string())?;
+    let spec = gam_predict::generative_spec_for_saved_model(&model, &ds)?;
 
     let seed = args.seed.unwrap_or(42);
     let out = args

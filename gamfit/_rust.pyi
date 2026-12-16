@@ -167,7 +167,6 @@ __all__ = [
     "gaussian_weighted_ridge_array",
     "gaussian_weighted_ridge_batch",
     "gaussian_weighted_ridge_batch_backward",
-    "generative_replicate_chunk",
     "generative_replicates",
     "glm_full_conformal",
     "glm_reml_fit_latent",
@@ -1240,9 +1239,7 @@ def gaussian_weighted_ridge_batch(x: NDArray[np.float64], y: NDArray[np.float64]
 
 def gaussian_weighted_ridge_batch_backward(grad_coef: NDArray[np.float64], grad_fitted: NDArray[np.float64], x: NDArray[np.float64], y: NDArray[np.float64], penalty: NDArray[np.float64], weights: NDArray[np.float64], coef: NDArray[np.float64], ridge_lambda: float, row_counts: NDArray[np.uintp] | None = ...) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]: ...
 
-def generative_replicate_chunk(model: _FittedModel, headers: Sequence[str], rows: _EncodedTable, draw_start: int, n_draws: int, seed: int) -> Any: ...
-
-def generative_replicates(model: _FittedModel, headers: Sequence[str], rows: _EncodedTable, n_draws: int, seed: int) -> Any: ...
+def generative_replicates(model: _FittedModel, headers: Sequence[str], rows: _EncodedTable, draw_start: int, n_draws: int, seed: int) -> Any: ...
 
 def glm_full_conformal(design: NDArray[np.float64], response: NDArray[np.float64], s_lambda: NDArray[np.float64], x_star: NDArray[np.float64], family: str, alpha: float, theta: float | None = ..., offset: NDArray[np.float64] | None = ..., offset_star: float = ...) -> dict[Any, Any]: ...
 

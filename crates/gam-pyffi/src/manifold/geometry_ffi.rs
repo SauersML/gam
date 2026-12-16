@@ -3175,7 +3175,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(predict_table_full_conformal, module)?)?;
     // #1057: posterior-predictive replicate sampling from the fitted model.
     module.add_function(wrap_pyfunction!(generative_replicates, module)?)?;
-    module.add_function(wrap_pyfunction!(generative_replicate_chunk, module)?)?;
     module.add_function(wrap_pyfunction!(predict_array, module)?)?;
     module.add_function(wrap_pyfunction!(competing_risks_cif, module)?)?;
     module.add_function(wrap_pyfunction!(
@@ -4080,112 +4079,31 @@ fn predict_table_full_conformal(
     prediction_into_py(py, &model, prediction)
 }
 
-/// #1057 Posterior-predictive replicate sampling — `model.sample_replicates`.
-///
-/// Draws `n_draws` synthetic response vectors from the fitted predictive
-/// distribution via `gam::inference::generative`:
-///   1. Run the plug-in predictor to get `mean` (response scale).
-///   2. Derive the `NoiseModel` from the saved `LikelihoodSpec` + fitted
-///      dispersion (`standard_deviation` / `likelihood_scale`).
-///   3. Draw the seekable, independently seeded global replicate range.
-///
-/// Returns a row-major flat `Vec<f64>` of shape `(n_draws, n_rows)` plus the
-/// two dimensions, so the Python side can reshape into a numpy array without
-/// a copy. Family/model-class capability dispatch lives in `gam-predict`; this
-/// FFI boundary never keeps its own allowlist or substitutes a different fit.
+/// Rows `draw_start..draw_start + n_draws` of the saved model's stream of synthetic responses at the
+/// table's rows. Every draw has its own seeded generator, so a caller may cut the stream anywhere.
 #[pyfunction]
 fn generative_replicates(
     py: Python<'_>,
     model: PyRef<'_, PyFittedModel>,
     headers: Vec<String>,
     rows: PyRef<'_, PyEncodedTable>,
-    n_draws: usize,
-    seed: u64,
-) -> PyResult<PyObject> {
-    let model = Arc::clone(&model.model);
-    rows.require_headers(&headers).map_err(py_value_error)?;
-    let dataset = rows.dataset.clone();
-    let result =
-        py.detach_on_pool(|| generative_replicates_encoded_impl(&model, dataset, 0, n_draws, seed));
-    match result {
-        Ok((flat, n_rows)) => {
-            let arr = ndarray::Array2::<f64>::from_shape_vec((n_draws, n_rows), flat)
-                .map_err(|e| py_value_error(format!("generative_replicates reshape: {e}")))?;
-            Ok(arr.into_pyarray(py).into_any().unbind())
-        }
-        Err(e) => Err(py_value_error(e)),
-    }
-}
-
-/// Seekable bounded-memory chunk of the saved-model replicate stream.
-///
-/// Each global draw index owns an independent deterministic RNG stream, so
-/// adjacent calls concatenate bit-for-bit to `generative_replicates` and the
-/// caller may change chunk size without changing any draw.
-#[pyfunction]
-fn generative_replicate_chunk(
-    py: Python<'_>,
-    model: PyRef<'_, PyFittedModel>,
-    headers: Vec<String>,
-    rows: PyRef<'_, PyEncodedTable>,
     draw_start: usize,
     n_draws: usize,
     seed: u64,
 ) -> PyResult<PyObject> {
     let model = Arc::clone(&model.model);
     rows.require_headers(&headers).map_err(py_value_error)?;
-    let dataset = rows.dataset.clone();
-    let result = py.detach_on_pool(|| {
-        generative_replicates_encoded_impl(&model, dataset, draw_start, n_draws, seed)
+    let source = rows.dataset.clone();
+    let draws = py.detach_on_pool(|| -> Result<ndarray::Array2<f64>, String> {
+        let dataset = dataset_with_model_schema_from_encoded(&model, &source)?;
+        let spec = gam_predict::generative_spec_for_saved_model(&model, &dataset)?;
+        gam::inference::generative::sampleobservation_seeded_replicates(
+            &spec, draw_start, n_draws, seed,
+        )
+        .map_err(|error| error.to_string())
     });
-    match result {
-        Ok((flat, n_rows)) => {
-            let array = ndarray::Array2::<f64>::from_shape_vec((n_draws, n_rows), flat).map_err(
-                |error| py_value_error(format!("generative_replicate_chunk reshape: {error}")),
-            )?;
-            Ok(array.into_pyarray(py).into_any().unbind())
-        }
-        Err(error) => Err(py_value_error(error)),
-    }
-}
-
-fn generative_replicates_encoded_impl(
-    model: &FittedModel,
-    source: EncodedDataset,
-    draw_start: usize,
-    n_draws: usize,
-    seed: u64,
-) -> Result<(Vec<f64>, usize), String> {
-    use gam::inference::generative::sampleobservation_seeded_replicates;
-    let dataset = dataset_with_model_schema_from_encoded(&model, &source)?;
-    let col_map = dataset.column_map();
-    let offset = resolve_offset_column(&dataset, &col_map, model.offset_column.as_deref())?;
-    let offset_noise =
-        resolve_offset_column(&dataset, &col_map, model.noise_offset_column.as_deref())?;
-    // `None` means the SAVED fit is genuinely unweighted. A saved weight-column
-    // name must resolve in the requested rows; changing it to unit weights would
-    // change the fitted Gaussian observation law `sigma^2 / w_i`.
-    let prior_weights = match model.weight_column.as_deref() {
-        Some(column) => Some(resolve_weight_column(&dataset, &col_map, Some(column))?),
-        None => None,
-    };
-    let spec = gam_predict::generative_spec_for_saved_model(
-        &model,
-        gam_predict::SavedGenerativeInput {
-            data: dataset.values.view(),
-            col_map: &col_map,
-            training_headers: model.training_headers.as_ref(),
-            offset: &offset,
-            offset_noise: &offset_noise,
-            noise_offset_supplied: model.noise_offset_column.is_some(),
-            prior_weights: prior_weights.as_ref(),
-        },
-    )
-    .map_err(|error| format!("generative_replicates: {error}"))?;
-    let n_rows = spec.nobs();
-    let draws = sampleobservation_seeded_replicates(&spec, draw_start, n_draws, seed)
-        .map_err(|e| format!("generative_replicates: sampling failed: {e}"))?;
-    Ok((draws.into_raw_vec_and_offset().0, n_rows))
+    let draws = draws.map_err(|error| py_value_error(format!("generative_replicates: {error}")))?;
+    Ok(draws.into_pyarray(py).into_any().unbind())
 }
 
 /// A table prediction as the library returned it.

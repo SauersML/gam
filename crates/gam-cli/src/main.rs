@@ -41,7 +41,6 @@ pub(crate) use gam_predict::input::build_transformation_normal_observed_scores;
 pub(crate) use gam_predict::{
     InferenceCovarianceMode, PredictOptions, Prediction,
     conformal_routes::{full_conformal_prediction, split_conformal_prediction}, predict_table,
-    resolve_prediction_offsets,
 };
 
 pub(crate) use gam::report;
@@ -63,7 +62,6 @@ pub(crate) use gam::types::LikelihoodSpec;
 pub(crate) use gam::families::fit_orchestration::{
     FitConfig, FitResult, WorkflowError, drop_zero_weight_rows, fit_from_formula_with_notes,
     fit_required_columns, formula_columns, resolve_offset_column,
-    resolve_weight_column,
 };
 
 pub(crate) use ndarray::{Array1, Array2};

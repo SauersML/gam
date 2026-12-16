@@ -91,7 +91,7 @@ use gam::types::{
     ResponseColumnKind, ResponseFamily, StandardLink, WigglePenaltyConfig,
 };
 use gam_predict::{
-    FittedModelPredictExt, PredictOptions, PredictableModel, SavedGenerativeInput,
+    FittedModelPredictExt, PredictOptions, PredictableModel,
     generative_spec_for_saved_model, predict_gam, predict_table,
 };
 use ndarray::{Array1, Array2, ArrayView1, ArrayViewMut2, array, s};
@@ -5567,22 +5567,8 @@ fn gaussian_location_scale_generate_restores_sigma_to_response_units() {
     // Pick the input so σ exits at 2.0 exactly under the real convention:
     // exp(η_ls) = 2.0 − 8·INTERCEPT_ONLY_GAUSSIAN_SIGMA_FLOOR = 1.92.
     let model = intercept_only_gaussian_location_scale_model(-3.0, (1.92f64).ln(), 8.0);
-    let data = ndarray::Array2::<f64>::zeros((2, 0));
-    let headers = vec![];
-    let col_map = HashMap::new();
-    let spec = gam_predict::generative_spec_for_saved_model(
-        &model,
-        gam_predict::SavedGenerativeInput {
-            data: data.view(),
-            col_map: &col_map,
-            training_headers: Some(&headers),
-            offset: &Array1::zeros(data.nrows()),
-            offset_noise: &Array1::zeros(data.nrows()),
-            noise_offset_supplied: false,
-            prior_weights: None,
-        },
-    )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "generate gaussian location-scale", e));
+    let spec = generative_spec_for_saved_model(&model, &rows_without_columns(2))
+        .unwrap_or_else(|e| panic!("{} failed: {:?}", "generate gaussian location-scale", e));
     assert_eq!(spec.mean.to_vec(), vec![-3.0, -3.0]);
     match spec.noise {
         gam::generative::NoiseModel::Gaussian { sigma } => {
@@ -6498,6 +6484,15 @@ fn saved_baseline_timewiggle_components_return_none_without_metadata() {
     assert!(got.is_none());
 }
 
+fn rows_without_columns(rows: usize) -> gam_data::EncodedDataset {
+    gam_data::EncodedDataset {
+        headers: vec![],
+        values: Array2::zeros((rows, 0)),
+        schema: DataSchema { columns: vec![] },
+        column_kinds: vec![],
+    }
+}
+
 /// Two rows of `entry` and `exit` times.
 fn entry_exit_table() -> gam_data::EncodedDataset {
     let column = |name: &str| SchemaColumn {
@@ -6713,21 +6708,8 @@ fn predict_table_supports_saved_latent_window_models() {
     payload.resolved_termspec = Some(empty_termspec());
     let model = SavedModel::from_payload(payload);
 
-    let col_map = table.column_map();
-    let zero = Array1::zeros(data.nrows());
-    let spec = generative_spec_for_saved_model(
-        &model,
-        SavedGenerativeInput {
-            data: data.view(),
-            col_map: &col_map,
-            training_headers: model.training_headers.as_ref(),
-            offset: &zero,
-            offset_noise: &zero,
-            noise_offset_supplied: false,
-            prior_weights: None,
-        },
-    )
-    .expect("saved latent survival model should expose its exact event-window law");
+    let spec = generative_spec_for_saved_model(&model, &table)
+        .expect("saved latent survival model should expose its exact event-window law");
     assert!(
         spec.mean
             .iter()
@@ -6748,19 +6730,8 @@ fn predict_table_supports_saved_latent_window_models() {
     binary_payload.family = "latent-binary".to_string();
     binary_payload.survival_likelihood = Some("latent-binary".to_string());
     let binary_model = SavedModel::from_payload(binary_payload);
-    let binary_spec = generative_spec_for_saved_model(
-        &binary_model,
-        SavedGenerativeInput {
-            data: data.view(),
-            col_map: &col_map,
-            training_headers: binary_model.training_headers.as_ref(),
-            offset: &zero,
-            offset_noise: &zero,
-            noise_offset_supplied: false,
-            prior_weights: None,
-        },
-    )
-    .expect("saved latent-binary model should expose its exact event-window law");
+    let binary_spec = generative_spec_for_saved_model(&binary_model, &table)
+        .expect("saved latent-binary model should expose its exact event-window law");
     assert_eq!(spec.mean, binary_spec.mean);
 
     let options = PredictOptions {
@@ -8060,27 +8031,8 @@ fn binomial_location_scale_wiggle_uses_unified_generate_path() {
         Some(3),
     );
     assert!(model.predictor().is_ok());
-    let data = ndarray::Array2::<f64>::zeros((2, 0));
-    let headers = vec![];
-    let col_map = HashMap::new();
-    let spec = gam_predict::generative_spec_for_saved_model(
-        &model,
-        gam_predict::SavedGenerativeInput {
-            data: data.view(),
-            col_map: &col_map,
-            training_headers: Some(&headers),
-            offset: &Array1::zeros(data.nrows()),
-            offset_noise: &Array1::zeros(data.nrows()),
-            noise_offset_supplied: false,
-            prior_weights: None,
-        },
-    )
-    .unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "generate binomial location-scale through unified predictor", e
-        )
-    });
+    let spec = generative_spec_for_saved_model(&model, &rows_without_columns(2))
+        .expect("generate binomial location-scale through unified predictor");
     assert!(spec.mean.iter().all(|value| value.is_finite()));
     assert!(matches!(spec.noise, gam::generative::NoiseModel::Bernoulli));
 }

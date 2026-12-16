@@ -26,6 +26,12 @@
   mean, and models of the exact smoothers get them too. `Model.sample` on a survival model reads the
   event column of its table, which was dropped before the sampler saw it.
 
+- **`gam generate` and `Model.sample_replicates` draw from every model with a response law.**
+  Residual-cascade fits have a sampler now, and location-scale binomial fits of trial proportions
+  draw proportions. A survival row's window is conditioned on its own entry time directly; it used to
+  evaluate every row at every other row's entry time. Rust: `generative_spec_for_saved_model(model,
+  table)` reads the offsets and weights itself.
+
 - **A split-conformal band is centred on the point it is published with.** Under a curved link it was
   built around the plug-in mean while the table reported the posterior mean. Its scale now reads each
   row's prior weight, and it also applies to the exact smoothers. A full-conformal set outside the

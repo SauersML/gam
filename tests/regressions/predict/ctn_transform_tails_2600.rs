@@ -49,6 +49,7 @@
 //! Truth values are printed for context; the pass criteria are the four
 //! identities above.
 
+use gam::data::EncodedDataset;
 use gam::generative::sampleobservation_seeded_replicates;
 use gam::inference::model::{FittedModel, PredictModelClass};
 use gam::inference::model_payload_builders::fit_formula_to_payload;
@@ -57,7 +58,7 @@ use gam::predict::input::{
     build_transformation_normal_observed_scores, build_transformation_normal_quantile_grid,
 };
 use gam::predict::{
-    FittedModelPredictExt, InferenceCovarianceMode, PosteriorMeanOptions, SavedGenerativeInput,
+    FittedModelPredictExt, InferenceCovarianceMode, PosteriorMeanOptions,
     generative_spec_for_saved_model,
 };
 use gam::probability::{normal_cdf, standard_normal_quantile};
@@ -74,6 +75,7 @@ const N: usize = 256;
 /// The fitted model plus what a caller needs to drive its replay paths.
 struct Fixture {
     model: FittedModel,
+    table: EncodedDataset,
     col_map: HashMap<String, usize>,
     y: Vec<f64>,
 }
@@ -106,7 +108,12 @@ fn fit_lognormal_ctn() -> Fixture {
         "the fixture must produce a transformation-normal model"
     );
     let col_map = dataset.column_map();
-    Fixture { model, col_map, y }
+    Fixture {
+        model,
+        table: dataset,
+        col_map,
+        y,
+    }
 }
 
 impl Fixture {
@@ -341,19 +348,12 @@ fn ctn_inverse_transform_draws_have_no_atoms_at_the_support_2600() {
     let n_rows = 64usize;
     let frame = fixture.frame(n_rows);
     let zero = Array1::<f64>::zeros(n_rows);
-    let spec = generative_spec_for_saved_model(
-        &fixture.model,
-        SavedGenerativeInput {
-            data: frame.view(),
-            col_map: &fixture.col_map,
-            training_headers: fixture.model.training_headers.as_ref(),
-            offset: &zero,
-            offset_noise: &zero,
-            noise_offset_supplied: false,
-            prior_weights: None,
-        },
-    )
-    .expect("a saved CTN model exposes its inverse-transform sampler");
+    let rows = EncodedDataset {
+        values: frame.clone(),
+        ..fixture.table.clone()
+    };
+    let spec = generative_spec_for_saved_model(&fixture.model, &rows)
+        .expect("a saved CTN model exposes its inverse-transform sampler");
 
     let grid = build_transformation_normal_quantile_grid(
         &fixture.model,

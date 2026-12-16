@@ -9,7 +9,7 @@ use crate::interval_policy::{PredictionRequest, resolve_prediction_request};
 use crate::survival_table::SurvivalPass;
 use crate::{
     FittedModelPredictExt, InferenceCovarianceMode, IntervalReference, PointCovarianceProvenance,
-    PredictableModel, joint_expectile_curves,
+    PredictInput, PredictableModel, joint_expectile_curves,
 };
 use gam_data::EncodedDataset;
 use gam_models::fit_orchestration::{resolve_offset_column, resolve_weight_column};
@@ -49,13 +49,32 @@ impl PredictOptions<'_> {
         table: &EncodedDataset,
         col_map: &HashMap<String, usize>,
     ) -> Result<(Array1<f64>, Array1<f64>), String> {
-        resolve_prediction_offsets(
-            model,
-            table,
-            col_map,
-            self.offset_column.or(model.offset_column.as_deref()),
-            self.noise_offset_column.or(model.noise_offset_column.as_deref()),
-        )
+        let noise_offset_column =
+            self.noise_offset_column.or(model.noise_offset_column.as_deref());
+        let class = model.predict_model_class();
+        let second_predictor = match class {
+            PredictModelClass::Standard | PredictModelClass::TransformationNormal => false,
+            PredictModelClass::GaussianLocationScale
+            | PredictModelClass::BinomialLocationScale
+            | PredictModelClass::DispersionLocationScale
+            | PredictModelClass::BernoulliMarginalSlope => true,
+            PredictModelClass::Survival => matches!(
+                require_saved_survival_likelihood_mode(model)?,
+                SurvivalLikelihoodMode::LocationScale | SurvivalLikelihoodMode::MarginalSlope
+            ),
+        };
+        if noise_offset_column.is_some() && !second_predictor {
+            return Err(format!(
+                "a noise offset needs a model with a second predictor (location-scale or \
+                 marginal-slope); this is a {} model without one",
+                class.name()
+            ));
+        }
+        let offset_column = self.offset_column.or(model.offset_column.as_deref());
+        Ok((
+            resolve_offset_column(table, col_map, offset_column)?,
+            resolve_offset_column(table, col_map, noise_offset_column)?,
+        ))
     }
 }
 
@@ -98,39 +117,6 @@ impl Prediction {
         }
         Ok(())
     }
-}
-
-/// The mean and noise offsets of a table's rows, each from its named column or zero.
-pub fn resolve_prediction_offsets(
-    model: &FittedModel,
-    table: &EncodedDataset,
-    col_map: &HashMap<String, usize>,
-    offset_column: Option<&str>,
-    noise_offset_column: Option<&str>,
-) -> Result<(Array1<f64>, Array1<f64>), String> {
-    let class = model.predict_model_class();
-    let second_predictor = match class {
-        PredictModelClass::Standard | PredictModelClass::TransformationNormal => false,
-        PredictModelClass::GaussianLocationScale
-        | PredictModelClass::BinomialLocationScale
-        | PredictModelClass::DispersionLocationScale
-        | PredictModelClass::BernoulliMarginalSlope => true,
-        PredictModelClass::Survival => matches!(
-            require_saved_survival_likelihood_mode(model)?,
-            SurvivalLikelihoodMode::LocationScale | SurvivalLikelihoodMode::MarginalSlope
-        ),
-    };
-    if noise_offset_column.is_some() && !second_predictor {
-        return Err(format!(
-            "a noise offset needs a model with a second predictor (location-scale or \
-             marginal-slope); this is a {} model without one",
-            class.name()
-        ));
-    }
-    Ok((
-        resolve_offset_column(table, col_map, offset_column)?,
-        resolve_offset_column(table, col_map, noise_offset_column)?,
-    ))
 }
 
 /// Predicts every row of `table`, encoded against the model's schema.
@@ -209,7 +195,6 @@ pub fn predict_table(
         );
     }
 
-    let (offset, noise_offset) = options.offsets(model, table, &col_map)?;
     let predictor = model.predictor().map_err(|reason| {
         format!(
             "the saved {} model could not construct a predictor: {reason}",
@@ -218,20 +203,12 @@ pub fn predict_table(
     })?;
     let fit = saved_fit_result(model)?;
     let pass = RowPass {
-        model,
+        inputs: RowInputs::new(model, table, &col_map, options)?,
         predictor: &*predictor,
         covariance_mode: options
             .covariance_mode
             .unwrap_or_else(|| fit.published_covariance_mode()),
         fit,
-        table,
-        col_map: &col_map,
-        offset: &offset,
-        noise_offset: &noise_offset,
-        noise_offset_supplied: options
-            .noise_offset_column
-            .or(model.noise_offset_column.as_deref())
-            .is_some(),
         weights: weights.as_ref(),
         level: options.level,
         observation_interval: options.observation_interval,
@@ -240,7 +217,7 @@ pub fn predict_table(
 }
 
 /// Predicts `rows` rows in parallel, `chunk` at a time, and joins the parts in row order.
-fn in_row_chunks(
+pub(crate) fn in_row_chunks(
     rows: usize,
     chunk: usize,
     predict: impl Fn(Range<usize>) -> Result<Prediction, String> + Sync,
@@ -282,17 +259,56 @@ pub(crate) fn chunk_rows(coefficients: usize) -> usize {
     .max(width)
 }
 
-/// One prediction's model, inputs and request, shared by its row chunks.
-struct RowPass<'a> {
+/// What the predictor of a model reads at a table's rows, built for a range of them at a time.
+pub(crate) struct RowInputs<'a> {
     model: &'a FittedModel,
+    table: &'a EncodedDataset,
+    col_map: &'a HashMap<String, usize>,
+    offset: Array1<f64>,
+    noise_offset: Array1<f64>,
+    noise_offset_supplied: bool,
+}
+
+impl<'a> RowInputs<'a> {
+    pub(crate) fn new(
+        model: &'a FittedModel,
+        table: &'a EncodedDataset,
+        col_map: &'a HashMap<String, usize>,
+        options: &PredictOptions<'_>,
+    ) -> Result<Self, String> {
+        let (offset, noise_offset) = options.offsets(model, table, col_map)?;
+        Ok(Self {
+            model,
+            table,
+            col_map,
+            offset,
+            noise_offset,
+            noise_offset_supplied: options
+                .noise_offset_column
+                .or(model.noise_offset_column.as_deref())
+                .is_some(),
+        })
+    }
+
+    pub(crate) fn of(&self, rows: Range<usize>) -> Result<PredictInput, String> {
+        build_predict_input_for_model(
+            self.model,
+            self.table.values.slice(s![rows.clone(), ..]),
+            self.col_map,
+            self.model.training_headers.as_ref(),
+            &self.offset.slice(s![rows.clone()]).to_owned(),
+            &self.noise_offset.slice(s![rows]).to_owned(),
+            self.noise_offset_supplied,
+        )
+    }
+}
+
+/// One prediction's predictor, inputs and request, shared by its row chunks.
+struct RowPass<'a> {
+    inputs: RowInputs<'a>,
     predictor: &'a dyn PredictableModel,
     fit: &'a UnifiedFitResult,
     covariance_mode: InferenceCovarianceMode,
-    table: &'a EncodedDataset,
-    col_map: &'a HashMap<String, usize>,
-    offset: &'a Array1<f64>,
-    noise_offset: &'a Array1<f64>,
-    noise_offset_supplied: bool,
     weights: Option<&'a Array1<f64>>,
     level: Option<f64>,
     observation_interval: bool,
@@ -300,23 +316,16 @@ struct RowPass<'a> {
 
 impl RowPass<'_> {
     fn predict(&self, rows: Range<usize>) -> Result<Prediction, String> {
-        let data = self.table.values.slice(s![rows.clone(), ..]);
-        let of_rows = |values: &Array1<f64>| values.slice(s![rows.clone()]).to_owned();
-        let input = build_predict_input_for_model(
-            self.model,
-            data,
-            self.col_map,
-            self.model.training_headers.as_ref(),
-            &of_rows(self.offset),
-            &of_rows(self.noise_offset),
-            self.noise_offset_supplied,
-        )?;
+        let model = self.inputs.model;
+        let input = self.inputs.of(rows.clone())?;
         // The measure-jet terms' off-support ignorance is priced on the raw rows: the design input is
         // clipped to the training ranges, which would freeze the distance at the hull.
         let extrapolation_variance = match self.level {
-            Some(_) => self
-                .model
-                .measure_jet_extrapolation_variance(data, self.col_map)
+            Some(_) => model
+                .measure_jet_extrapolation_variance(
+                    self.inputs.table.values.slice(s![rows.clone(), ..]),
+                    self.inputs.col_map,
+                )
                 .map_err(String::from)?,
             None => None,
         };
@@ -324,17 +333,19 @@ impl RowPass<'_> {
             self.predictor,
             &input,
             self.fit,
-            self.model.prediction_uses_posterior_mean(),
+            model.prediction_uses_posterior_mean(),
             &PredictionRequest {
                 interval: self.level,
                 covariance_mode: self.covariance_mode,
                 observation_interval: self.observation_interval,
-                observation_prior_weights: self.weights.map(of_rows),
+                observation_prior_weights: self
+                    .weights
+                    .map(|weights| weights.slice(s![rows]).to_owned()),
                 extrapolation_variance,
             },
         )
         .map_err(|error| format!("prediction failed: {error}"))?;
-        let class = self.model.predict_model_class();
+        let class = model.predict_model_class();
         if self.observation_interval && resolved.observation_lower.is_none() {
             return Err(format!(
                 "a {} model has no conditional response variance to form an observation band from",
@@ -352,7 +363,7 @@ impl RowPass<'_> {
             .predictor
             .predict_noise_scale(&input)
             .map_err(|error| format!("noise-scale prediction failed: {error}"))?;
-        let curves = joint_expectile_curves(self.model, self.predictor, &input, &posterior_mean)
+        let curves = joint_expectile_curves(model, self.predictor, &input, &posterior_mean)
             .map_err(|error| format!("expectile curve prediction failed: {error}"))?;
         let (mean_derivative, probit_derivative) = resolved
             .score_derivative
