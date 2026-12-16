@@ -123,88 +123,9 @@ mod per_term_edf_tests {
         out
     }
 
-    fn fit_with_legacy_tensor_block_sum() -> UnifiedFitResult {
-        let beta = Array1::zeros(36);
-        UnifiedFitResult::try_from_parts(UnifiedFitResultParts {
-            blocks: vec![FittedBlock {
-                beta: beta.clone(),
-                role: BlockRole::Mean,
-                edf: 28.0,
-                lambdas: Array1::from_vec(vec![1.0, 1.0]),
-            }],
-            training_sample_size: 64,
-            training_response_fingerprint: None,
-            log_lambdas: Array1::zeros(2),
-            lambdas: Array1::from_vec(vec![1.0, 1.0]),
-            likelihood_family: Some(LikelihoodSpec::gaussian_identity()),
-            likelihood_scale: LikelihoodScaleMetadata::ProfiledGaussian,
-            log_likelihood_normalization: LogLikelihoodNormalization::Full,
-            log_likelihood: 0.0,
-            deviance: 0.0,
-            reml_score: Some(0.0),
-            stable_penalty_term: 0.0,
-            penalized_objective: Some(0.0),
-            used_device: false,
-            outer_iterations: 0,
-            outer_converged: true,
-            outer_gradient_norm: Some(0.0),
-            standard_deviation: 1.0,
-            covariance_conditional: None,
-            covariance_corrected: None,
-            inference: Some(FitInference {
-                edf_by_block: vec![20.0, 20.0],
-                penalty_block_trace: Vec::new(),
-                edf_rank_bound: Vec::new(),
-                edf_total: 28.0,
-                smoothing_correction: None,
-                smoothing_correction_method: None,
-                smoothing_correction_absence: None,
-                penalized_hessian: gam_problem::dispersion_cov::UnscaledPrecision::wrap(eye(36)),
-                reparam_qs: None,
-                dispersion: Dispersion::estimated(1.0)
-                    .expect("1.0 is a valid estimated dispersion"),
-                factorized_standard_errors: None,
-                smoothing_correction_factorized: None,
-                beta_covariance_frequentist: None,
-                coefficient_influence: None,
-                weighted_gram: None,
-                identified_subspace: None,
-                working_residual: None,
-            }),
-            fitted_link: FittedLinkState::Standard(None),
-            geometry: None,
-            block_states: Vec::new(),
-            pirls_status: crate::pirls::PirlsStatus::Converged,
-            max_abs_eta: 0.0,
-            constraint_kkt: None,
-            artifacts: FitArtifacts::default(),
-            inner_cycles: 0,
-        })
-        .expect("test fixture carries fixed-outer convergence evidence")
-    }
-
-    #[test]
-    fn per_term_edf_legacy_block_sum_is_capped_by_model_total() {
-        let fit = fit_with_legacy_tensor_block_sum();
-
-        let edf = fit.per_term_edf(1..36, 0, 2);
-
-        assert_eq!(edf, 28.0);
-    }
-
-    /// Single-smooth thin-plate model whose EDF channels agree: `edf_total`
-    /// equals the influence-matrix trace `tr(F)` and is consistent with the
-    /// single smooth term's own per-term EDF. Guards issue #1356, where the
-    /// trace channel (`p − Σ tr_kk` from an over-ridged TRANSFORMED Hessian)
-    /// collapsed `edf_total` onto its `1.0` floor while the per-term influence
-    /// trace legitimately reported ~71 EDF — the total fell *below* a single
-    /// term's EDF, which is structurally impossible for a sum of non-negative
-    /// per-term contributions. After the optimizer reconciles both channels to
-    /// the same rank-revealing inverse, `edf_total ≥ max per-term EDF` holds.
-    /// A custom-family fit has no dispersion to scale `H⁻¹` by: its objective
-    /// is the complete negative log-likelihood, so the Laplace covariance is
-    /// the inverse penalized Hessian as it stands (gam#2765). A Gaussian fit
-    /// keeps its profiled `σ̂²`.
+    /// A custom-family fit has no dispersion to scale `H⁻¹` by: its objective is the complete
+    /// negative log-likelihood, so the Laplace covariance is the inverse penalized Hessian as
+    /// it stands (gam#2765). A Gaussian fit keeps its profiled `σ̂²`.
     #[test]
     fn a_fit_without_an_engine_level_family_scales_its_precision_by_one_2765() {
         let gaussian = fit_single_thinplate_consistent_edf();
@@ -295,220 +216,8 @@ mod per_term_edf_tests {
         .expect("test fixture carries fixed-outer convergence evidence")
     }
 
-    /// Build a fit that mirrors a factor `by=` smooth's penalty layout for the
-    /// fallback (no influence matrix) `per_term_edf` channel that the persisted /
-    /// FFI summary path uses. `n_levels` centred by-smooths each own ONE penalty
-    /// block (`penalty_block_trace = 5` over a dim-20 block → EDF 15); the
-    /// UNPENALISED treatment-coded factor main-effect block the `by=` expansion
-    /// injects owns NO penalty block, so `penalty_block_trace.len() == n_levels`
-    /// — strictly less than the number of summary rows (1 RE + n_levels smooths).
-    fn fit_by_factor_penalty_layout(n_levels: usize) -> UnifiedFitResult {
-        let dim = 20usize;
-        let trace_per_block = 5.0_f64; // each by-smooth spends dim − trace = 15 EDF
-        let traces = vec![trace_per_block; n_levels];
-        let edf_per_smooth = dim as f64 - trace_per_block;
-        // 1 unpenalised factor main effect (4 EDF, say) + n_levels × 15 smooth EDF.
-        let edf_total = 4.0 + n_levels as f64 * edf_per_smooth;
-        let p = 1 + dim * n_levels;
-        let lambdas = Array1::from_vec(vec![1.0; n_levels]);
-        UnifiedFitResult::try_from_parts(UnifiedFitResultParts {
-            blocks: vec![FittedBlock {
-                beta: Array1::zeros(p),
-                role: BlockRole::Mean,
-                edf: edf_total,
-                lambdas: lambdas.clone(),
-            }],
-            training_sample_size: 256,
-            training_response_fingerprint: None,
-            log_lambdas: Array1::zeros(n_levels),
-            lambdas,
-            likelihood_family: Some(LikelihoodSpec::gaussian_identity()),
-            likelihood_scale: LikelihoodScaleMetadata::ProfiledGaussian,
-            log_likelihood_normalization: LogLikelihoodNormalization::Full,
-            log_likelihood: 0.0,
-            deviance: 0.0,
-            reml_score: Some(0.0),
-            stable_penalty_term: 0.0,
-            penalized_objective: Some(0.0),
-            used_device: false,
-            outer_iterations: 0,
-            outer_converged: true,
-            outer_gradient_norm: Some(0.0),
-            standard_deviation: 1.0,
-            covariance_conditional: None,
-            covariance_corrected: None,
-            inference: Some(FitInference {
-                edf_by_block: vec![edf_per_smooth; n_levels],
-                penalty_block_trace: traces,
-                edf_rank_bound: Vec::new(),
-                edf_total,
-                smoothing_correction: None,
-                smoothing_correction_method: None,
-                smoothing_correction_absence: None,
-                penalized_hessian: gam_problem::dispersion_cov::UnscaledPrecision::wrap(eye(p)),
-                reparam_qs: None,
-                dispersion: Dispersion::estimated(1.0)
-                    .expect("1.0 is a valid estimated dispersion"),
-                factorized_standard_errors: None,
-                smoothing_correction_factorized: None,
-                beta_covariance_frequentist: None,
-                // No influence matrix: forces the `|coeff_range| − Σ tr_kk`
-                // per-block-trace channel, where the `penalty_cursor` walk matters.
-                coefficient_influence: None,
-                weighted_gram: None,
-                identified_subspace: None,
-                working_residual: None,
-            }),
-            fitted_link: FittedLinkState::Standard(None),
-            geometry: None,
-            block_states: Vec::new(),
-            pirls_status: crate::pirls::PirlsStatus::Converged,
-            max_abs_eta: 0.0,
-            constraint_kkt: None,
-            artifacts: FitArtifacts::default(),
-            inner_cycles: 0,
-        })
-        .expect("test fixture carries fixed-outer convergence evidence")
-    }
-
-    /// Regression for issue #1368. The summary smooth-term loop walks a
-    /// `penalty_cursor` across the flat penalty-block layout. A factor `by=`
-    /// smooth injects an UNPENALISED treatment-coded factor main-effect random
-    /// block that owns NO penalty block; advancing the cursor for it slides every
-    /// following by-level smooth's `penalty_cursor..+k` trace window one block
-    /// down, so the LAST level's slice runs off the end of `penalty_block_trace`
-    /// and `per_term_edf` returns 0 (then the EDF-0 term gets a NaN significance).
-    ///
-    /// This reproduces the exact cursor walk against the fallback per-block-trace
-    /// channel: the BUGGY cursor (advance +1 for the unpenalised RE block) zeroes
-    /// the last level; the FIXED cursor (advance +0 for an unpenalised block, the
-    /// number of penalty blocks it actually owns) gives every level its EDF and
-    /// recovers the per-term sum to within tolerance of `edf_total`.
-    #[test]
-    fn by_factor_unpenalised_main_effect_does_not_zero_last_level_edf() {
-        let n_levels = 5usize;
-        let dim = 20usize;
-        let fit = fit_by_factor_penalty_layout(n_levels);
-        let smooth_start = 1; // global layout: [unpenalised RE block(1) | smooths]
-        let expected_per_smooth = 15.0_f64;
-        let tol = 1e-9;
-
-        // ── BUGGY walk: the unpenalised RE block advances the cursor by 1. ──
-        let mut buggy_cursor = 0usize;
-        buggy_cursor += 1; // RE block treated as owning one penalty block
-        let mut buggy_edfs = Vec::new();
-        for level in 0..n_levels {
-            let start = smooth_start + level * dim;
-            let edf = fit.per_term_edf(start..(start + dim), buggy_cursor, 1);
-            buggy_cursor += 1;
-            buggy_edfs.push(edf);
-        }
-        // The defect: the last by-level smooth's trace window runs off the end of
-        // `penalty_block_trace` (len = n_levels) and collapses to 0 EDF.
-        assert!(
-            buggy_edfs
-                .last()
-                .copied()
-                .expect("the loop above pushed at least one EDF")
-                <= tol,
-            "expected the buggy cursor to zero the last level's EDF, got {:?}",
-            buggy_edfs
-        );
-
-        // ── FIXED walk: the unpenalised RE block owns 0 penalty blocks. ──
-        let mut cursor = 0usize;
-        let re_penalized = false; // the injected factor main effect is unpenalised
-        cursor += usize::from(re_penalized); // advance by blocks actually owned (0)
-        let mut edfs = Vec::new();
-        for level in 0..n_levels {
-            let start = smooth_start + level * dim;
-            let edf = fit.per_term_edf(start..(start + dim), cursor, 1);
-            cursor += 1;
-            edfs.push(edf);
-        }
-        // Every level — including the last — now reports its honest EDF.
-        for (level, &edf) in edfs.iter().enumerate() {
-            assert!(
-                (edf - expected_per_smooth).abs() < tol,
-                "level {level} EDF {edf} != expected {expected_per_smooth} (set {edfs:?})"
-            );
-            assert!(edf > 1.0, "level {level} EDF {edf} must be well above 1");
-        }
-        // The per-term EDFs (smooths + the unpenalised main-effect dof) reconstruct
-        // the model total — the dropped last level previously left a 15-EDF gap.
-        let main_effect_edf = 4.0_f64; // the unpenalised RE block's full dof
-        let reconstructed: f64 = edfs.iter().sum::<f64>() + main_effect_edf;
-        let edf_total = fit.edf_total().expect("edf_total present");
-        assert!(
-            (reconstructed - edf_total).abs() < 1e-6,
-            "Σ per-term EDF ({reconstructed}) must match edf_total ({edf_total})"
-        );
-    }
-
-    /// Sibling of `by_factor_unpenalised_main_effect_does_not_zero_last_level_edf`
-    /// for the OTHER design skip condition. `design_construction.rs` skips an RE
-    /// penalty block when `range.is_empty() || !penalized` — so a PENALIZED random
-    /// effect with zero kept groups (every level filtered → empty coefficient
-    /// range) owns NO entry in the flat `penalty_block_trace` layout, exactly like
-    /// an unpenalised block. The summary cursor must mirror BOTH conditions: a
-    /// `k_pen = usize::from(penalized && !range.is_empty())` advance. A cursor that
-    /// keys only on `penalized` (the partial fix) still advances by 1 for the
-    /// empty penalized block and slides every following smooth's trace window one
-    /// block down — the same #1368 desync that zeroes the last level's EDF.
-    #[test]
-    fn empty_range_penalised_re_does_not_zero_last_level_edf() {
-        let n_levels = 5usize;
-        let dim = 20usize;
-        let fit = fit_by_factor_penalty_layout(n_levels);
-        let smooth_start = 1; // global layout: [empty penalised RE block(0 cols) | smooths]
-        let expected_per_smooth = 15.0_f64;
-        let tol = 1e-9;
-        // The leading RE block is PENALIZED but has an empty coefficient range,
-        // so the design pushed no penalty block for it (penalty_block_trace has
-        // only the n_levels smooth entries).
-        let re_penalized = true;
-        let re_range_empty = true;
-
-        // ── BUGGY walk: cursor keys only on `penalized`, advances by 1. ──
-        let mut buggy_cursor = usize::from(re_penalized);
-        let mut buggy_edfs = Vec::new();
-        for level in 0..n_levels {
-            let start = smooth_start + level * dim;
-            let edf = fit.per_term_edf(start..(start + dim), buggy_cursor, 1);
-            buggy_cursor += 1;
-            buggy_edfs.push(edf);
-        }
-        assert!(
-            buggy_edfs
-                .last()
-                .copied()
-                .expect("the loop above pushed at least one EDF")
-                <= tol,
-            "the penalized-only cursor must zero the last level's EDF, got {buggy_edfs:?}"
-        );
-
-        // ── FIXED walk: cursor mirrors BOTH design conditions. ──
-        let mut cursor = usize::from(re_penalized && !re_range_empty); // = 0
-        let mut edfs = Vec::new();
-        for level in 0..n_levels {
-            let start = smooth_start + level * dim;
-            let edf = fit.per_term_edf(start..(start + dim), cursor, 1);
-            cursor += 1;
-            edfs.push(edf);
-        }
-        for (level, &edf) in edfs.iter().enumerate() {
-            assert!(
-                (edf - expected_per_smooth).abs() < tol,
-                "level {level} EDF {edf} != expected {expected_per_smooth} (set {edfs:?})"
-            );
-        }
-    }
-
-    /// Build a fit whose GLOBAL penalty layout opens with a shared
-    /// `LinearTermRidge` block (trace `lead_trace`) followed by `block_traces`
-    /// further penalty blocks, with NO influence matrix recorded — so
-    /// `per_term_edf` reads the `penalty_block_trace` fallback window, the exact
-    /// path the persisted / column-conditioned summary builders hit.
+    /// A fit without an influence matrix whose penalty layout is one linear ridge followed
+    /// by one block per 10-column smooth.
     fn fit_with_leading_linear_ridge(lead_trace: f64, block_traces: &[f64]) -> UnifiedFitResult {
         let mut traces = vec![lead_trace];
         traces.extend_from_slice(block_traces);
@@ -556,8 +265,6 @@ mod per_term_edf_tests {
                 factorized_standard_errors: None,
                 smoothing_correction_factorized: None,
                 beta_covariance_frequentist: None,
-                // No influence matrix: forces the per-block-trace fallback where
-                // `penalty_cursor` keys into `penalty_block_trace`.
                 coefficient_influence: None,
                 weighted_gram: None,
                 identified_subspace: None,
@@ -575,67 +282,15 @@ mod per_term_edf_tests {
         .expect("test fixture carries fixed-outer convergence evidence")
     }
 
-    /// Regression for issue #1372. The fit's global penalty order is
-    /// `[LinearTermRidge (trace 0.9), s(x) smooth (trace 3.0)]` (a `double_penalty`
-    /// linear term emits the leading shared ridge). For the dim-10 smooth block the
-    /// summary builders must seed `penalty_cursor` PAST that leading ridge: the
-    /// CORRECT cursor=1 reads trace[1]=3.0 → EDF = 10 − 3.0 = 7.0, whereas the
-    /// BUGGY cursor=0 reads trace[0]=0.9 → 9.1. With `coefficient_influence=None`
-    /// the bug is unmasked (small dense fits route through the influence matrix and
-    /// never hit this path).
+    /// Without an influence matrix each term's EDF comes from its own window of the recorded
+    /// traces, and an unpenalized term keeps all its columns (#1219, #1368, #1372).
     #[test]
-    fn summary_penalty_cursor_skips_leading_linear_ridge() {
-        let fit = fit_with_leading_linear_ridge(0.9, &[3.0]);
-        let smooth_range = 1..11; // 10-column smooth block past the intercept
-        let tol = 1e-9;
-
-        // BUGGY cursor (0): reads the leading LinearTermRidge trace (0.9).
-        let buggy = fit.per_term_edf(smooth_range.clone(), 0, 1);
-        assert!(
-            (buggy - 9.1).abs() < tol,
-            "buggy cursor=0 should read trace[0]=0.9 → EDF 9.1, got {buggy}"
-        );
-
-        // FIXED cursor (1): seeded past the leading LinearTermRidge block.
-        let leading_linear_ridge = 1usize;
-        let fixed = fit.per_term_edf(smooth_range, leading_linear_ridge, 1);
-        assert!(
-            (fixed - 7.0).abs() < tol,
-            "cursor seeded past LinearTermRidge should read trace[1]=3.0 → EDF 7.0, got {fixed}"
-        );
-    }
-
-    /// Defect B coverage for issue #1372: with the global order
-    /// `[LinearTermRidge (0.9), <unpenalised RE: 0 blocks>, s(x) (trace 3.0)]`, the
-    /// summary cursor must (a) skip the leading ridge AND (b) NOT advance over the
-    /// unpenalised RE term. Combined, the smooth's cursor lands at 1 (the ridge
-    /// occupies index 0; the RE term owns no penalty block) → trace[1]=3.0 → EDF
-    /// 7.0. Advancing for the RE term (cursor=2) would run off the 2-block trace and
-    /// collapse the EDF to 0.
-    #[test]
-    fn summary_penalty_cursor_skips_leading_ridge_and_unpenalised_re() {
-        let fit = fit_with_leading_linear_ridge(0.9, &[3.0]);
-        let smooth_range = 11..21; // smooth block after the RE block's coefficients
-        let tol = 1e-9;
-
-        // Replay the summary walk: seed past the leading LinearTermRidge, then the
-        // unpenalised RE term owns 0 penalty blocks (does not advance the cursor).
-        let mut cursor = 1usize; // past LinearTermRidge
-        let re_penalized = false;
-        cursor += usize::from(re_penalized); // Defect B: +0 for unpenalised RE
-        let edf = fit.per_term_edf(smooth_range.clone(), cursor, 1);
-        assert!(
-            (edf - 7.0).abs() < tol,
-            "cursor past ridge + unpenalised RE should read trace[1]=3.0 → EDF 7.0, got {edf}"
-        );
-
-        // Sanity: the Defect-B-buggy walk (advance over the unpenalised RE) runs off
-        // the end of the 2-block trace and `per_term_edf` collapses to 0.
-        let buggy = fit.per_term_edf(smooth_range, 2, 1);
-        assert!(
-            buggy <= tol,
-            "buggy cursor=2 should run off the trace and zero the EDF, got {buggy}"
-        );
+    fn a_terms_edf_reads_its_own_penalty_blocks() {
+        let fit = fit_with_leading_linear_ridge(0.9, &[3.0, 5.0]);
+        assert!((fit.per_term_edf(1..11, 1, 1) - 7.0).abs() < 1e-12);
+        assert!((fit.per_term_edf(11..21, 2, 1) - 5.0).abs() < 1e-12);
+        assert!((fit.per_term_edf(1..21, 1, 2) - 12.0).abs() < 1e-12);
+        assert_eq!(fit.per_term_edf(0..1, 0, 0), 1.0);
     }
 
     #[test]
@@ -699,32 +354,22 @@ pub enum FacePositivityRoute {
     CoveredZeroSmoothing,
 }
 
-/// What established a rail coordinate's tail law, and the standard it cleared
-/// (#2348 Inc 5 build-out).
+/// What established a rail coordinate's tail law, and the standard it cleared (#2348).
 ///
-/// The two routes are not two ways of measuring one quantity. They apply
-/// different standards to different evidence, and the floors they clear are not
-/// comparable: one is a settlement radius on a measured estimate of `ĉ`, the
-/// other a backward-error threshold on the smallest eigenvalue of a matrix.
-/// Carrying both in a single `noise_margin: f64` — documented as "the
-/// pencil-constant noise floor for a measured tail, or the eigen-backward-error
-/// margin of the analytic face form" — left every reader unable to tell which
-/// number they held, including this module's own well-formedness guard.
+/// The two routes apply different standards to different evidence, and their floors are not
+/// comparable: one is a settlement radius on a measured estimate of `ĉ`, the other a
+/// backward-error threshold on the smallest eigenvalue of a matrix.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum RailTailEvidence {
-    /// PROVEN at the face. The `λ = ∞` limit was formed exactly and the
-    /// criterion's first-order expansion off the face,
-    /// `V = V_∞ + ½tr((Σ_j A_j/t_j)⁻¹C) + O(|t|²)` with `t_j = e^{−ρ_j}`, is
-    /// strictly positive for every way of coming off it — every finite
-    /// smoothing parameter on the face and on every sub-face, at once.
-    /// [`FacePositivityRoute`] names which exact positivity test decided it.
+    /// PROVEN at the face. The `λ = ∞` limit was formed exactly and the criterion's first-order
+    /// expansion off the face, `V = V_∞ + ½tr((Σ_j A_j/t_j)⁻¹C) + O(|t|²)` with `t_j =
+    /// e^{−ρ_j}`, is strictly positive for every way of coming off it: every finite smoothing
+    /// parameter on the face and on every sub-face, at once. [`FacePositivityRoute`] names the
+    /// test that decided it.
     ///
-    /// A coordinate whose own penalty releases nothing once the REST of the
-    /// face is at `λ = ∞` is unidentified there, and the proof derives
-    /// `tail_constant = 0` for it exactly: `V` does not depend on its smoothing
-    /// parameter at all. That zero is a result of the proof, not a missing
-    /// measurement — which is precisely why the two routes cannot share one
-    /// well-formedness rule.
+    /// A coordinate whose own penalty releases nothing once the REST of the face is at `λ = ∞`
+    /// is unidentified there: `V` does not depend on its smoothing parameter, and the proof
+    /// derives `tail_constant = 0` for it exactly.
     AnalyticFaceProof {
         /// Which exact positivity test proved the face.
         route: FacePositivityRoute,
@@ -756,16 +401,12 @@ pub enum RailTailEvidence {
 }
 
 impl RailTailEvidence {
-    /// Whether `tail_constant` is well formed FOR THIS ROUTE.
+    /// Whether `tail_constant` is well formed for this route.
     ///
-    /// The routes disagree about zero, and both are right. A probed tail reads
-    /// `ĉ` off a window of measured gradients, where a constant its settlement
-    /// radius cannot separate from zero is noise being reported as a law. A proven face derives `ĉ` from the limit
-    /// itself, and derives exactly zero for a coordinate the rest of the face
-    /// has already pinned; refusing that would refuse a face the proof covers.
-    /// Such a coordinate needs another face coordinate to pin its directions, so
-    /// it can only arise on a face of two or more — which is why a
-    /// single-coordinate certificate never exercised the disagreement.
+    /// A probed tail reads `ĉ` off a window of measured gradients, where a constant its
+    /// settlement radius cannot separate from zero is noise. A proven face derives `ĉ` from the
+    /// limit itself, and derives exactly zero for a coordinate the rest of the face has already
+    /// pinned, which takes a face of two or more coordinates.
     pub fn admits(&self, tail_constant: f64) -> bool {
         if !tail_constant.is_finite() {
             return false;
@@ -948,35 +589,14 @@ impl OuterStationarityCertificate {
     }
 }
 
-/// Analytic optimality certificate at the returned optimum (#934).
+/// The gradient-residue floor's verdict on the interior curvature, beside the raw
+/// [`OuterCriterionCertificate::hessian_psd`] measurement.
 ///
-/// Certifies stationarity from the ANALYTIC objective alone — no
-/// finite-difference probes run in production (SPEC rule 2; derivative
-/// cross-checks live only in focused tests). The certificate answers,
-/// machine-checkably, the three questions every non-termination postmortem
-/// asks: does the KKT-projected analytic stationarity equation vanish HERE
-/// (`Self::is_stationary`); is the outer curvature admissible for a minimum
-/// HERE (`Self::curvature_admissible`); did any smoothing coordinate rail
-/// to a box bound (`lambdas_railed`). A failed certificate REJECTS the fit as
-/// typed non-convergence in `run_outer`; it is never a warn-and-continue
-/// diagnostic.
-/// The gradient-residue floor's verdict on the interior curvature, recorded
-/// BESIDE the raw [`OuterCriterionCertificate::hessian_psd`] measurement rather
-/// than replacing it.
-///
-/// Two different questions are being asked of the same matrix, and they have
-/// different right answers:
-///
-/// * *is the interior sub-block positive semidefinite as assembled?* — the
-///   measured fact, which reporting surfaces and any consumer demanding a
-///   genuine PSD certificate (`OwnedModeCurvatureRequirement::CertifiedLocalMinimum`)
-///   must keep receiving unchanged;
-/// * *is its most negative direction distinguishable from zero by the
-///   instrument that produced it?* — the verdict, which is what may admit a
-///   minted optimum.
-///
-/// Collapsing them into one flag would leave every consumer asking the first
-/// question and silently receiving an answer to the second.
+/// Two questions are asked of the same matrix. Whether the interior sub-block is positive
+/// semidefinite as assembled is the measured fact, which reports and any consumer demanding a
+/// genuine PSD certificate (`OwnedModeCurvatureRequirement::CertifiedLocalMinimum`) receive
+/// unchanged. Whether its most negative direction is distinguishable from zero by the
+/// instrument that produced it is the verdict that may admit a minted optimum.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CurvatureFloorClearance {
     /// Smallest eigenvalue of the interior (un-railed) sub-block, as assembled.
@@ -985,56 +605,27 @@ pub struct CurvatureFloorClearance {
     /// negative curvature the floor can absorb:
     /// `λ_min(H) + min|g| ≤ λ_min(H + diag|g|) ≤ λ_min(H) + max|g|`.
     pub gradient_floor: f64,
-    /// Smallest eigenvalue of `H + diag(|g|)` on the judged sub-block — the
-    /// matrix whose sign actually decides `cleared` (#2748).
-    ///
-    /// The two fields above are the ENDS of the Weyl sandwich, not the
-    /// quantity in it. A refusal reporting `interior lambda_min = -8.533e-7`
-    /// beside `gradient_floor = 3.870e-5` reads as a curvature 45x INSIDE its
-    /// own floor and yet refused, because the floor is `max_k |g_k|` while the
-    /// binding end of the sandwich is `min_k |g_k|`: the deciding matrix's
-    /// eigenvalue was never on the record at all. It is now.
+    /// Smallest eigenvalue of `H + diag(|g|)` on the judged sub-block, the matrix whose sign
+    /// decides `cleared` (#2748). The two fields above are the ends of the Weyl sandwich around
+    /// it.
     pub floored_min_eigenvalue: f64,
-    /// The MEASURED curvature resolution `‖δH‖₂` the definiteness test was
-    /// taken at (#2748): the maximum of the identities that are exactly zero in
-    /// exact arithmetic (the symmetrization defect, the penalty-map invariance
-    /// residual). `0.0` when neither could be taken, in which case the
-    /// historical `√ε·max(1, max|H_ii|)` arithmetic shift is what decided.
+    /// The measured curvature resolution `‖δH‖₂` (#2748): the maximum of the identities that
+    /// are exactly zero in exact arithmetic (the symmetrization defect, the penalty-map
+    /// invariance residual). `0.0` when neither could be taken; the arithmetic shift `√ε·max(1,
+    /// max|H_ii|)` then decides.
     pub measured_resolution: f64,
-    /// The shift the verdict was ACTUALLY decided at (#2748): the larger of
-    /// [`Self::measured_resolution`] and the arithmetic shift
-    /// `sqrt(eps)*max(max|H_ii|, 1)`.
-    ///
-    /// [`Self::measured_resolution`] is `0.0` whenever no identity could be
-    /// taken, and on a ρ-Hessian whose largest diagonal is under 1 the shift
-    /// that then decides is a flat `1.49e-8` — eight orders above the
-    /// eigensolver backward error a second layer would derive for itself.
-    /// Recording `0.0` for "the arithmetic shift decided" is the same defect
-    /// [`Self::floored_min_eigenvalue`] exists to fix one field earlier: the
-    /// quantity the decision was taken against was not on the record.
-    ///
-    /// Measured on gam#2748's `geo_disease` k=12 cell: `lambda_min(H+diag|g|)`
-    /// `= -1.129942e-8` cleared at `1.490116e-8`, and the smoothing correction
-    /// then refused the same direction at `2.191651e-16`.
+    /// The shift the verdict was decided at (#2748): the larger of
+    /// [`Self::measured_resolution`] and the arithmetic shift `√ε·max(1, max|H_ii|)`. A later
+    /// layer that judges the same direction must use this one: the eigensolver's own backward
+    /// error can be eight orders smaller, and would refuse what this certificate admitted.
     pub decided_at_resolution: f64,
     /// Whether `H + diag(|g|)` is positive semidefinite on that sub-block.
     pub cleared: bool,
 }
 
-/// One railed coordinate together with the interval and margin it was judged
-/// against (#2530).
-///
-/// `lambdas_railed` is a list of indices, and an index is not a verdict anyone
-/// can check: `ρ=29.994` is railed against `[-30, +30]` and interior to
-/// `[-100, +100]`. Recovering the interval for a single coordinate cost a
-/// thirteen-point seeding sweep on #2462, and that same issue then made the
-/// margin `coordinate_rail_margin(lo, hi)` — **width-capped per coordinate** —
-/// so two coordinates in one fit can be judged against different margins and
-/// `railed=[1, 3]` is not even one statement.
-///
-/// Carried beside `lambdas_railed` rather than replacing it: that field is the
-/// stable index report every consumer already reads, and widening its element
-/// type would churn ~45 call sites to deliver the same facts.
+/// One railed coordinate with the interval and margin it was judged against (#2530). The index
+/// alone is no verdict: `ρ = 29.994` is railed against `[-30, 30]` and interior to `[-100,
+/// 100]`, and the margin is capped by each coordinate's own width.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RailedCoordinateFact {
     /// Index into the θ vector — the same index that appears in
@@ -1117,36 +708,12 @@ impl std::fmt::Display for CertifiedRung {
     }
 }
 
-/// What curvature evidence a certificate actually has (#2561).
+/// What curvature evidence a certificate has (#2561). Only [`Self::Measured`] with `psd: false`
+/// is a negative verdict; every other state passes.
 ///
-/// This was `Option<bool>`, and its `None` carried FOUR structurally different
-/// meanings that `OuterCriterionCertificate::curvature_admissible` accepted
-/// alike:
-///
-/// 1. a multi-start screening pass deliberately declined to spend the
-///    order-four derivative ladder ([`Self::NotSpent`]);
-/// 2. the route exposes no analytic Hessian at all ([`Self::NotAvailable`]);
-/// 3. the EFS/fixed-point route, which has none by construction (same);
-/// 4. there is no outer estimand to have curvature ([`Self::NoEstimand`]).
-///
-/// Case 1 is deliberate and documented — screening is a first-order gate, and
-/// "the one order-four evaluation belongs to the winner". But that design also
-/// promises the winner's verdict is the one that mints, and while `None` meant
-/// all four things at once, nothing could check it: a Mint-fidelity refusal to
-/// measure was byte-identical to a screening pass that chose not to. Naming the
-/// states makes that promise assertable.
-///
-/// Acceptance is unchanged. Only [`Self::Measured`] with `psd: false` is a
-/// negative verdict; every other state passes, exactly as `!= Some(false)` did.
-///
-/// # Serialized form
-///
-/// Serializes as an `Option<bool>` under the key `hessian_psd`, a published
-/// Python contract (`gamfit/_summary.py`) whose domain is `null | true | false`.
-/// The round trip is therefore deliberately LOSSY: every unmeasured state
-/// reloads as `NotAvailable`. That is sound because those states are
-/// acceptance-identical, and screening certificates are never persisted — only
-/// the winner mints.
+/// Serializes as an `Option<bool>` under the key `hessian_psd`, a published Python contract
+/// (`gamfit/_summary.py`) whose domain is `null | true | false`. Every unmeasured state reloads
+/// as `NotAvailable`, which loses nothing that decides acceptance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "Option<bool>", into = "Option<bool>")]
 pub enum CurvatureEvidence {
@@ -1161,43 +728,20 @@ pub enum CurvatureEvidence {
     /// to be admissible or otherwise. Distinct from [`Self::NotAvailable`],
     /// which means a curvature question existed and could not be answered.
     NoEstimand,
-    /// A Hessian was measured, reported a negative direction, and **the
-    /// criterion itself was then asked about that direction and did not fall**
-    /// (#2612).
+    /// A Hessian was measured and reported a negative direction, and the criterion, evaluated
+    /// along it, did not fall (#2612).
     ///
-    /// The escape steps `ρ ± αv` along the reported minimum eigenvector, in
-    /// both signs, from one e-fold down to the step at which the quadratic
-    /// model's own predicted decrease `½|λ_min|α²` reaches the criterion's
-    /// resolution. Below that step the claim predicts nothing the criterion can
-    /// represent, so that ladder covers the claim's WHOLE falsifiable range. A
-    /// direction that lowers the objective nowhere in it is not a descent
-    /// direction of this criterion, whatever the matrix says.
-    ///
-    /// This is a statement about the MATRIX, not about the point, and it is the
-    /// reason the second-order conjunct does not refuse here: refusing would
-    /// spend evidence the criterion has just contradicted. It is deliberately
-    /// NOT [`Self::Measured`] with `psd: true` — nothing established that the
-    /// point is a minimum either; what was established is that this Hessian's
-    /// negative direction has no operational content.
-    ///
-    /// Reachable only where an analytic Hessian exists AND the objective can be
-    /// re-evaluated at trial points, which is exactly where the escape runs.
-    ///
-    /// Serializes as `null` and reloads as [`Self::NotAvailable`]: the
-    /// adjudication is a statement about a run, not a property of a stored model.
+    /// The escape steps `ρ ± αv` along the minimum eigenvector, from one e-fold down to the
+    /// step at which the model's own predicted decrease `½|λ_min|α²` reaches the criterion's
+    /// resolution, so it covers every step at which the claim predicts something the criterion
+    /// can represent. This is a statement about the matrix and not about the point: nothing
+    /// established a minimum, so it is not [`Self::Measured`] with `psd: true`. Reachable only
+    /// where an analytic Hessian exists and the objective can be evaluated at trial points.
     CriterionContradicted,
-    /// A Hessian was measured and reported a negative direction whose claim
-    /// the criterion **cannot resolve at any step the adjudication may take**
-    /// (#3036): even the largest step predicts a decrease `½|λ_min|·α_max²`
-    /// under the criterion's resolution, so no trial could confirm or falsify
-    /// it and none was evaluated.
-    ///
-    /// Like [`Self::CriterionContradicted`] this withdraws the matrix's verdict
-    /// without inverting it, and it is admissible: a negative direction below
-    /// the instrument's own resolution is exactly what
-    /// [`CurvatureAdmissibility::Admissible`] already admits through the
-    /// gradient-residue floor. Serializes as `null` and reloads as
-    /// [`Self::NotAvailable`], for the reason recorded on that variant.
+    /// A Hessian was measured and reported a negative direction whose claim the criterion
+    /// cannot resolve at any step the adjudication may take (#3036): even the largest predicts
+    /// a decrease `½|λ_min|·α_max²` under the criterion's resolution, so no trial was
+    /// evaluated. Admissible, like a direction inside the gradient-residue floor.
     CriterionUnresolvable,
 }
 
@@ -1227,10 +771,9 @@ impl CurvatureEvidence {
         }
     }
 
-    /// Build from a raw optional measurement: `Some` was measured, `None`
-    /// means the route had no analytic Hessian to test. Sites that mean
-    /// [`Self::NotSpent`] or [`Self::NoEstimand`] must say so explicitly —
-    /// that is the point of the type.
+    /// Build from a raw optional measurement: `Some` was measured, `None` means the route had
+    /// no analytic Hessian to test. Sites that mean [`Self::NotSpent`] or [`Self::NoEstimand`]
+    /// must say so explicitly.
     pub(crate) fn from_measurement(psd: Option<bool>) -> Self {
         match psd {
             Some(psd) => Self::Measured { psd },
@@ -1267,15 +810,10 @@ impl std::fmt::Display for CurvatureEvidence {
     }
 }
 
-/// What second-order admissibility a certificate can actually claim (#2578).
-///
-/// The three variants are the three states of the question, and they are NOT
-/// two passes and a failure: `Unevaluated` is the absence of evidence, and it
-/// is reported as such rather than folded into the pass branch. It does not
-/// refuse — refusing every route with no analytic Hessian (the EFS/fixed-point
-/// route, the support-sparse grouped-LAML lane) would be wrong — but a consumer
-/// that needs a real second-order guarantee can now distinguish it, which is
-/// precisely what a bare `bool` made impossible.
+/// What second-order admissibility a certificate can claim (#2578). `Unevaluated` is the
+/// absence of evidence: it does not refuse, because a route with no analytic Hessian
+/// (EFS/fixed-point, the support-sparse grouped-LAML lane) is legitimate, but a consumer that
+/// needs a second-order guarantee can tell it from `Admissible`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CurvatureAdmissibility {
     /// A Hessian existed at the certified point and it is admissible: measured
@@ -1289,12 +827,10 @@ pub enum CurvatureAdmissibility {
     Inadmissible { floor_consulted: bool },
     /// No curvature question was answered here, and this is why.
     Unevaluated { evidence: CurvatureEvidence },
-    /// A Hessian was measured, reported a negative direction, and the CRITERION
-    /// was then asked about that direction and did not fall anywhere in the
-    /// claim's falsifiable range (#2612). Distinct from every variant above:
-    /// it is not admissible (nothing showed the point is a minimum), it is not
-    /// inadmissible (the evidence that would refuse has been contradicted), and
-    /// it is not unevaluated (a measurement was taken and then adjudicated).
+    /// A Hessian was measured and reported a negative direction, and the criterion did not fall
+    /// anywhere along it ([`CurvatureEvidence::CriterionContradicted`], #2612). Nothing showed
+    /// that the point is a minimum, and the evidence that would refuse it has been
+    /// contradicted.
     CriterionContradicted,
 }
 
@@ -1319,6 +855,11 @@ impl std::fmt::Display for CurvatureAdmissibility {
     }
 }
 
+/// Analytic optimality certificate at the returned optimum (#934), from the analytic objective
+/// alone: whether the KKT-projected stationarity equation vanishes here
+/// ([`Self::is_stationary`]), whether the outer curvature is admissible for a minimum
+/// ([`Self::curvature_verdict`]), and which smoothing coordinates railed to a box bound
+/// (`lambdas_railed`). A certificate that fails rejects the fit as non-convergence.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OuterCriterionCertificate {
     pub stationarity: OuterStationarityCertificate,
@@ -1443,26 +984,10 @@ impl OuterCriterionCertificate {
         self.curvature.psd()
     }
 
-    /// Second-order admissibility: a certified optimum must not sit on
-    /// genuinely indefinite analytic curvature. A nearby box rail is only a
-    /// diagnostic; it cannot waive negative curvature in unrelated free
-    /// directions. If a future certificate projects onto the exact critical
-    /// cone, that projected result can be recorded here instead.
-    ///
-    /// Three-valued, because the question has three answers (#2578). The
-    /// predicate this replaced returned `bool`, and its `true` was produced by
-    /// two structurally different facts: a Hessian that was measured and found
-    /// admissible, and a route that never measured one. A gate whose passing
-    /// condition is satisfied by the ABSENCE of an observation cannot fail on
-    /// the case it exists to catch — on the support-sparse grouped-LAML lane,
-    /// which reports `hessian=Unavailable`, every consultation answered `true`
-    /// without inspecting anything.
-    ///
-    /// Acceptance is unchanged. `CurvatureAdmissibility::Unevaluated` does
-    /// not refuse, exactly as `!= Some(false)` did not. The difference is that
-    /// a caller wanting a genuine second-order guarantee can now ask for
-    /// `CurvatureAdmissibility::Admissible` and get one, instead of being
-    /// handed a `true` that means "nobody looked".
+    /// Second-order admissibility: a certified optimum must not sit on genuinely indefinite
+    /// analytic curvature. A nearby box rail is only a diagnostic; it cannot waive negative
+    /// curvature in unrelated free directions. `Unevaluated` does not refuse; a caller that
+    /// needs a second-order guarantee asks for `Admissible` (#2578).
     pub fn curvature_verdict(&self) -> CurvatureAdmissibility {
         match self.curvature {
             CurvatureEvidence::Measured { psd: true } => CurvatureAdmissibility::Admissible,
@@ -1491,10 +1016,8 @@ impl OuterCriterionCertificate {
         }
     }
 
-    /// Whether the second-order conjunct REFUSES this certificate — the shape
-    /// [`Self::refusal`] needs. This is deliberately not named
-    /// `curvature_admissible`: "did not refuse" and "was found admissible" are
-    /// different claims, and conflating them is what #2578 was.
+    /// Whether the second-order conjunct does not refuse this certificate, the shape
+    /// [`Self::refusal`] needs. That is weaker than having been found admissible (#2578).
     pub(crate) fn curvature_not_refused(&self) -> bool {
         !matches!(
             self.curvature_verdict(),
@@ -1502,32 +1025,14 @@ impl OuterCriterionCertificate {
         )
     }
 
-    /// Whether the certificate accepts the returned point as a constrained
-    /// minimum. This is the load-bearing verdict: a `false` here rejects the
-    /// fit with typed non-convergence.
-    ///
-    /// Defined as "no conjunct refused" so that this and [`Self::refusal`]
-    /// cannot disagree. Two renderings of one predicate is exactly what #2550
-    /// was: the verdict string named a cause the predicate had not tested.
+    /// Whether the certificate accepts the returned point as a constrained minimum. `false`
+    /// rejects the fit with typed non-convergence.
     pub fn certifies(&self) -> bool {
         self.refusal().is_none()
     }
 
-    /// WHICH conjunct refused, or `None` when the certificate accepts.
-    ///
-    /// `certifies()` is a conjunction of six independent things and its verdict
-    /// string used to be a three-way branch, so the middle branch had to GUESS
-    /// among four surviving culprits — and guessed curvature every time. It
-    /// printed `INDEFINITE CURVATURE AT INTERIOR OPTIMUM` four words after
-    /// printing `hessian_psd=yes`, on a fit whose actual refusal was a rail
-    /// with a zero pencil constant (#2550, observed at #2348's increment 2).
-    /// A misdirecting refusal is worse than a vague one: it spends the reader's
-    /// attention on the one component the same line proves is not at fault.
-    ///
-    /// The order is the conjunction's own. It is reported first-failure-wins
-    /// because that is what a conjunction means; a certificate failing several
-    /// conjuncts is not better described by listing them than by naming the
-    /// first thing that was wrong with it.
+    /// Which conjunct refused, or `None` when the certificate accepts (#2550). The conjuncts
+    /// are tried in the order of the match, and the first that fails is reported.
     pub fn refusal(&self) -> Option<CertificationRefusal> {
         if !self.stationarity.raw_norm().is_finite()
             || self.stationarity.raw_norm() < 0.0
@@ -1561,30 +1066,11 @@ impl OuterCriterionCertificate {
         None
     }
 
-    /// An `AsymptoteRail` certificate is only admissible when it carries at
-    /// least one rail and every rail's certified facts are finite, with
-    /// non-negative gaps and a pencil constant its own route admits. Non-rail
-    /// certificates trivially pass. This closes the door on a deserialized rail
-    /// certificate with an empty or non-finite `rails` list minting
-    /// convergence.
-    ///
-    /// The pencil-constant rule is delegated to [`RailTailEvidence::admits`]
-    /// rather than fixed here at `ĉ > 0`. That flat rule was the MEASURED
-    /// route's, applied to both: it silently un-certified any analytically
-    /// proven face carrying an unidentified coordinate, whose proven constant is
-    /// exactly zero. The mint logged a successful proof and `certifies()` then
-    /// returned false with nothing recording why — reachable only on a face of
-    /// two or more coordinates, which no single-coordinate fixture produces.
     /// The first rail that fails its own route's admissibility, named.
     ///
-    /// A boolean here was enough for `certifies()` and never enough for a
-    /// reader: "some rail is malformed" among a list of rails, each with its
-    /// own route and its own rule, is the shape of message that sends someone
-    /// to read all of them. The route is carried because the pencil-constant
-    /// rule is delegated to [`RailTailEvidence::admits`] and differs between
-    /// routes — a proven face's constant of exactly zero is admissible on the
-    /// analytic route and not on the measured one, which is precisely the
-    /// distinction that produced #2550's observed misdirection.
+    /// An `AsymptoteRail` certificate needs at least one rail, and every rail finite facts,
+    /// non-negative gaps and a pencil constant its route admits ([`RailTailEvidence::admits`]).
+    /// Other certificates pass.
     fn first_malformed_rail(&self) -> Option<CertificationRefusal> {
         let OuterStationarityCertificate::AsymptoteRail { rails, .. } = &self.stationarity else {
             return None;
@@ -1698,13 +1184,9 @@ impl OuterCriterionCertificate {
             None => "stationary".to_string(),
             Some(refusal) => refusal.to_string(),
         };
-        // A `psd=false` that was nonetheless admitted was admitted BY the
-        // gradient-residue floor, and the numbers that admitted it are already
-        // on the certificate — they were simply never rendered (#2748). A line
-        // reading `hessian_psd=NO ... → stationary` is unreadable without them,
-        // and the downstream smoothing correction re-judges the same direction
-        // and prints its OWN full ledger when it refuses; with both rendered the
-        // two standards can be compared in one log instead of inferred from two.
+        // A `psd=false` that was admitted was admitted by the gradient-residue floor, so the
+        // line shows the numbers that admitted it (#2748). The smoothing correction judges the
+        // same direction again and prints its own when it refuses.
         let curvature_detail = match (self.curvature, self.curvature_floor) {
             (CurvatureEvidence::Measured { psd: false }, Some(clearance)) => format!(
                 " (cleared={} λ_min(H)={:.6e} λ_min(H+diag|g|)={:.6e} max_k|g_k|={:.6e} \
@@ -1725,13 +1207,9 @@ impl OuterCriterionCertificate {
     }
 }
 
-/// Which conjunct of [`OuterCriterionCertificate::certifies`] refused.
-///
-/// Exists so a refusal cannot name a cause that was not the one tested (#2550).
-/// Every rendering of a non-certifying verdict is built from this, so there is
-/// no second place for a verdict string to be inferred.
-// No `Eq`: two variants carry the `f64` quantities that decided the refusal,
-// and reporting them is the point.
+/// Which conjunct of [`OuterCriterionCertificate::certifies`] refused. Every rendering of a
+/// non-certifying verdict is built from this, so none can name a cause that was not tested
+/// (#2550).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CertificationRefusal {
     /// A stationarity norm is non-finite or negative — no comparison is
@@ -1807,8 +1285,7 @@ impl std::fmt::Display for CertificationRefusal {
                 f,
                 "NOT STATIONARY (|Pg|={projected:.3e} > bound={bound:.3e})"
             ),
-            // The historical wording, kept verbatim: downstream refusal text is
-            // asserted on it, and this is now the ONLY branch that can emit it.
+            // Refusal texts downstream are asserted on this wording.
             Self::InadmissibleCurvature {
                 floor_consulted,
                 floor,
@@ -1817,12 +1294,9 @@ impl std::fmt::Display for CertificationRefusal {
                 if *floor_consulted {
                     f.write_str(" (curvature floor did not clear)")?;
                 }
-                // Both measured quantities, appended AFTER the historical
-                // wording so the substrings downstream asserts on are
-                // untouched. Without these a reader cannot tell a genuine
-                // saddle from a negative eigenvalue at the noise floor of a
-                // nearly-flat direction, which is the whole question at large
-                // rho -- and the two call for opposite responses.
+                // Without the measured quantities a reader cannot tell a genuine saddle from a
+                // negative eigenvalue at the noise floor of a nearly flat direction, and the
+                // two call for opposite responses.
                 if let Some(clearance) = floor {
                     write!(
                         f,
@@ -1996,24 +1470,7 @@ impl Default for FitOptions {
     }
 }
 
-/// SPEC's criterion contract, stated executably.
-///
-/// SPEC: *"REML (or LAML) always used for fitting, never GCV"* and *"posterior
-/// mean must always be the default (never MAP)"*. Those are boundaries on what
-/// the shipped deterministic criterion IS, and a boundary stated only in prose
-/// is not stated. `FitOptions::default()` is the single seam every
-/// `gam-models`, CLI and Python fit passes through, so it is where the contract
-/// is checkable.
-///
-/// #2450 is what happens without this gate: `RhoPrior::default()` was
-/// `Normal { mean: 0, sd: 3 }`, so the shipped criterion was `REML + Σρ²/18` —
-/// MAP in ρ, with an underived `sd = 3.0` — for as long as nobody re-read the
-/// `Default` impl. The damage was not only statistical: a prior whose gradient
-/// survives into the λ→∞ tail makes `ĉ = −e^ρ ∂V/∂ρ` divergent, and the
-/// measured rail-reasoning paths (`try_certify_asymptote_rail`,
-/// `detect_wrong_rail_pullback`) decide by testing that `ĉ` is CONSTANT. One
-/// `Default` disabled the face certificate and the repair path for a
-/// coordinate stuck on the wrong bound.
+/// A refusal names the conjunct that failed (#2550).
 #[cfg(test)]
 mod tests_certification_refusal_2550 {
     use super::{
@@ -2078,13 +1535,8 @@ mod tests_certification_refusal_2550 {
         assert!(certificate.summary().contains("stationary"));
     }
 
-    /// ⭐ #2550's observed case, as a gate.
-    ///
-    /// A rail whose pencil constant its own route refuses, with curvature
-    /// MEASURED PSD and the point stationary. The old three-way verdict had
-    /// only "INDEFINITE CURVATURE AT INTERIOR OPTIMUM" available for this
-    /// branch, so it printed that four words after printing `hessian_psd=yes`
-    /// — naming the one component the same line proves is not at fault.
+    /// A rail whose pencil constant its own route refuses, with curvature measured PSD and the
+    /// point stationary: the refusal names the rail and not the curvature.
     #[test]
     fn a_malformed_rail_is_not_blamed_on_curvature() {
         // ProbedTail refuses a non-positive constant; the analytic route does
@@ -2203,9 +1655,7 @@ mod tests_certification_refusal_2550 {
         assert!(!summary.contains("CURVATURE"), "{summary}");
     }
 
-    /// `certifies()` and `refusal()` are one predicate, so they cannot drift.
-    /// This is the invariant the whole change rests on: the defect was two
-    /// renderings of one question disagreeing.
+    /// `certifies()` and `refusal()` are one predicate.
     #[test]
     fn certifies_agrees_with_refusal_across_every_perturbation() {
         let mut cases = vec![
@@ -2282,16 +1732,9 @@ mod rail_tail_evidence_tests {
         }
     }
 
-    /// A PROVEN face carrying an UNIDENTIFIED coordinate must certify.
-    ///
-    /// `certify_rail_face` types a coordinate whose penalty releases nothing —
-    /// once the rest of the face is at `λ = ∞` — as `Unidentified` and derives
-    /// `c = 0` for it exactly: `V` does not depend on its smoothing parameter at
-    /// all. The well-formedness guard used to demand `c > 0` of every rail,
-    /// which is the MEASURED route's rule, so a face the analytic route had
-    /// just proven came back un-certified with nothing recording why. Building
-    /// the state needs a second face coordinate to do the pinning, which is why
-    /// no single-coordinate fixture could reach it.
+    /// A proven face with an unidentified coordinate certifies: `certify_rail_face` derives `c
+    /// = 0` for a coordinate whose penalty releases nothing once the rest of the face is at `λ
+    /// = ∞`, and that takes a second face coordinate to pin it.
     #[test]
     fn a_proven_face_certifies_with_an_unidentified_coordinate_2348() {
         let certificate = certificate(vec![proven_rail(0, 4.25), proven_rail(1, 0.0)]);
@@ -2304,11 +1747,8 @@ mod rail_tail_evidence_tests {
         );
     }
 
-    /// The measured route keeps its own rule. A probed tail reads `ĉ` off a
-    /// window of measured gradients, where a constant its settlement radius
-    /// cannot separate from zero is the instrument reporting itself rather
-    /// than a tail law — that must still refuse, or the fix above would have
-    /// widened both routes at once.
+    /// The measured route keeps its own rule: a probed tail whose constant its settlement
+    /// radius cannot separate from zero is noise, and still refuses.
     #[test]
     fn a_probed_tail_still_refuses_a_non_positive_constant_2348() {
         let probed = RailCoordinate {
@@ -2398,51 +1838,32 @@ mod shipped_criterion_identity_tests {
     }
 }
 
-/// Why a fit that could have published a coefficient covariance deliberately
-/// did not (gam#2718, gam#2484).
+/// Why a fit that could have published a coefficient covariance did not (gam#2718, gam#2484).
 ///
 /// A bare `None` on [`UnifiedFitResult::covariance_conditional`] or
-/// [`UnifiedFitResult::covariance_corrected`] is three states wearing one costume: *not
-/// requested*, *not computed*, and *computed but not valid to publish*. A
-/// consumer cannot tell them apart, so an absence that was a considered refusal
-/// reads exactly like an absence nobody thought about. This enum is the third
-/// state said out loud: it is `Some` only when a fit reached a point where a
-/// covariance was expected, decided it could not stand behind one, and minted
-/// the point estimates anyway.
-///
-/// It is deliberately not a log line. The behaviour this replaces was a hard
-/// `Err` that took the point estimates down with the covariance; the obvious
-/// alternative — publish the uncorrected covariance and warn — is worse than
-/// either, because on the wire a too-narrow interval is indistinguishable from
-/// a corrected one. Absence plus a typed reason is distinguishable, and the
-/// consumer that reads standard errors already destructures the `Option` this
-/// sits beside.
+/// [`UnifiedFitResult::covariance_corrected`] means not requested or not computed. This is
+/// `Some` only when a fit reached a point where a covariance was expected, could not stand
+/// behind one, and published its point estimates anyway. A covariance known to be too narrow
+/// would look like a corrected one to every reader.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "reason", rename_all = "kebab-case")]
 pub enum CovarianceDeclined {
-    /// Bernoulli marginal-slope, conditional latent-z calibration active, a
-    /// second-stage latent measure that is not `StandardNormal`, AND no
-    /// cross-row channel for it.
+    /// Bernoulli marginal-slope with conditional latent-z calibration, a second-stage latent
+    /// measure that is not `StandardNormal`, and no channel for a row's dependence on the other
+    /// rows' `zeta_j` (gam#2484).
     ///
-    /// This is no longer the whole non-StandardNormal class. gam#2484 derived
-    /// the channel the correction was missing: a row's log-likelihood depends on
-    /// `zeta_i` directly and through a grid every other `zeta_j` helped build,
-    /// and the second dependence has a closed form, because the equal-mass bins
-    /// are cut by cumulative WEIGHT and the allocation is therefore exactly
-    /// constant in `zeta`. On the ordinary rigid `global-empirical` fit the
-    /// correction is computed and the covariance IS published.
+    /// The ordinary rigid `global-empirical` fit has that channel in closed form, because the
+    /// equal-mass bins are cut by cumulative weight and the allocation is constant in `zeta`;
+    /// its covariance is corrected and published. The shapes without one are a
+    /// `local-empirical` measure (per-row grids, only reachable by deserializing a saved model,
+    /// so there is no fit-time allocation record), a score-warp / link-deviation block (the
+    /// latent score enters the row a second time through a basis evaluated at it, so the rigid
+    /// intercept's node derivative is not the row's), and data on which the compression is not
+    /// differentiable (a tied `zeta` group that a bin boundary cuts, where the left and right
+    /// derivatives differ).
     ///
-    /// What still declines are the shapes with no such channel, and the variant
-    /// now carries which one: a `local-empirical` measure (per-row grids, only
-    /// reachable by deserializing a saved model, so there is no fit-time
-    /// allocation record), a score-warp / link-deviation block (the latent score
-    /// enters the row a second time through a basis evaluated at it, so the
-    /// rigid intercept's node derivative is not the row's), or data on which the
-    /// compression is not differentiable at all (a tied `zeta` group that a bin
-    /// boundary cuts, where the left and right derivatives genuinely differ).
-    ///
-    /// Point estimation is unaffected and IS published; only the second-stage
-    /// covariance and its standard errors are withheld.
+    /// Point estimation is unaffected and IS published; only the second-stage covariance and
+    /// its standard errors are withheld.
     BmsGeneratedRegressorLatentMeasureNotStandardNormal {
         /// The measure the adequacy gate selected instead, as named by
         /// `LatentMeasureKind`: `global-empirical` or `local-empirical`.
@@ -3038,16 +2459,10 @@ impl std::fmt::Debug for FitArtifacts {
     }
 }
 
-/// Which posterior covariance definition an uncertainty surface was built from.
-///
-/// This is the library's ONE covariance-definition vocabulary, and it lives
-/// here — beside [`SmoothingCorrectionMethod`], which names how the correction
-/// was produced — rather than in a predict-layer crate, so that every consumer
-/// of a fit can say which of the two matrices it read. A family that owns its
-/// own predict surface (the multinomial) sits BELOW `gam-predict` in the crate
-/// graph; when this enum lived up there, that family had no way to express the
-/// distinction and quietly published conditional-only bands while every other
-/// family defaulted to [`Self::SmoothingCorrected`] (gam#2612).
+/// Which posterior covariance definition an uncertainty surface was built from. It lives beside
+/// [`SmoothingCorrectionMethod`] and not in the prediction crate, because a family with its own
+/// prediction surface (the multinomial) sits below that crate and must name the matrix it read
+/// too (gam#2612).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum InferenceCovarianceMode {
     /// Use conditional posterior covariance only:
@@ -3071,13 +2486,10 @@ impl InferenceCovarianceMode {
 impl std::str::FromStr for InferenceCovarianceMode {
     type Err = String;
 
-    /// The one public vocabulary for the covariance-mode knob across every
-    /// surface (`gam predict --covariance-mode`, Python `covariance_mode`).
-    /// The CLI historically said "corrected" and the Python bindings said
-    /// "smoothing" for the SAME mode; both spellings (plus the enum's own
-    /// canonical "smoothing-corrected") are accepted here so the vocabulary
-    /// cannot drift per frontend again. Unknown strings are a hard error so a
-    /// typo never silently degrades to a default covariance.
+    /// The one vocabulary of the covariance-mode option (`gam predict --covariance-mode`,
+    /// Python `covariance_mode`): the short names of both frontends and the canonical
+    /// `smoothing-corrected`. An unknown string is an error, so a typo never becomes a default
+    /// covariance.
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "conditional" => Ok(Self::Conditional),
@@ -3198,18 +2610,14 @@ pub struct FactorizedSmoothingCorrection {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FitInference {
     pub edf_by_block: Vec<f64>,
-    /// Raw per-penalty-block trace `tr_kk = λ_kk·tr(H⁻¹ S_kk)`, one entry per
-    /// smoothing parameter (aligned 1:1 with `lambdas`, like `edf_by_block`).
-    /// Unclamped, in either coefficient basis (the trace of a matrix product is
-    /// basis-invariant). This is the quantity both the dense and survival EDF
-    /// paths already form internally; storing it lets per-term EDF be assembled
-    /// as `edf_term = |coeff_range| − Σ_{kk∈term} tr_kk`, which equals the trace
-    /// of the influence matrix `F = H⁻¹X'WX` over the term's coefficient block,
-    /// is additive across terms, and sums exactly to `edf_total`. The legacy
-    /// `Σ_kk(rank(S_kk) − tr_kk)` block-sum over-counts whenever several
-    /// penalties share one coefficient range (`te`/`ti`, anisotropic, adaptive),
-    /// reporting a per-term EDF that can exceed the model total (issue #1219).
-    /// May be empty for paths that do not record traces; consumers fall back to `coefficient_influence`.
+    /// Raw per-penalty-block trace `tr_kk = λ_kk·tr(H⁻¹ S_kk)`, one entry per smoothing
+    /// parameter (aligned 1:1 with `lambdas`, like `edf_by_block`). Unclamped, in either
+    /// coefficient basis (the trace of a matrix product is basis-invariant). The EDF of a term
+    /// is `|coeff_range| − Σ_{kk∈term} tr_kk`, the trace of the influence matrix `F = H⁻¹X'WX`
+    /// over the term's coefficient block, which is additive across terms and sums to
+    /// `edf_total`. A sum of `edf_by_block` is not a term's EDF where several penalties share
+    /// one coefficient range (`te`/`ti`, anisotropic, adaptive): it can exceed the model total
+    /// (#1219).
     pub penalty_block_trace: Vec<f64>,
     /// Why each block's trace is confined to `[0, rank_k]`, or that it is not
     /// certified (#2901), aligned 1:1 with `penalty_block_trace`. An
@@ -3241,17 +2649,14 @@ pub struct FitInference {
     /// [`Dispersion`] is a validated newtype with no meaningful default (its
     /// source tag and φ are always established by the fit).
     pub dispersion: Dispersion,
-    /// Marginal standard errors published WITHOUT a coefficient covariance.
+    /// Marginal standard errors published WITHOUT a coefficient covariance: the standard
+    /// optimizer's factorized branch solves `diag(M·Σ·Mᵀ)` through the Hessian factor when the
+    /// resource governor refuses the dense bundle (#2960).
     ///
-    /// The standard optimizer's factorized branch solves `diag(M·Σ·Mᵀ)`
-    /// through the Hessian factor when the resource governor refuses the dense
-    /// bundle, and publishes only that diagonal (#2960). Every other fit
-    /// publishes its covariance in [`UnifiedFitResult::covariance_conditional`]
-    /// and [`UnifiedFitResult::covariance_corrected`], the only store of each,
-    /// and [`UnifiedFitResult::beta_standard_errors`] derives the standard
-    /// errors from it (#2955). [`UnifiedFitResult::try_from_parts`] refuses a
-    /// fit that carries both, so a published diagonal has no second copy to go
-    /// stale.
+    /// Every other fit publishes its covariance in [`UnifiedFitResult::covariance_conditional`]
+    /// and [`UnifiedFitResult::covariance_corrected`], the only store of each, and
+    /// [`UnifiedFitResult::beta_standard_errors`] derives the standard errors from it (#2955).
+    /// [`UnifiedFitResult::try_from_parts`] refuses a fit that carries both.
     pub factorized_standard_errors: Option<Array1<f64>>,
     /// The factorized branch's smoothing correction and corrected standard
     /// errors (#3283). `Some` only beside [`Self::factorized_standard_errors`]:
@@ -3265,21 +2670,16 @@ pub struct FitInference {
     /// Where inequality constraints bind, it is the mode's influence on its active
     /// face, `Z(ZᵀHZ)⁻¹Zᵀ·X'WX`.
     pub coefficient_influence: Option<Array2<f64>>,
-    /// Weighted Gram `X'WX = H − S(λ)`, in the penalized Hessian's frame (the
-    /// coefficient gauge's active frame when geometry is present; read it in
-    /// the saved frame through [`UnifiedFitResult::saved_frame_weighted_gram`],
-    /// gam#3346) —
-    /// symmetric PSD by construction on the GLM lanes. Stored directly (issue #1027) so the
-    /// Wood–Pya–Säfken corrected-EDF correction `tr(X'WX·Σ_ρ)` pairs the true
-    /// PSD Gram with `Σ_ρ`, rather than reconstructing it as `H·F` from a
-    /// Hessian surface that need not satisfy `H·F = X'WX` (which made the
-    /// correction indefinite and the corrected EDF drop below the conditional).
+    /// Weighted Gram `X'WX = H − S(λ)`, in the penalized Hessian's frame (the coefficient
+    /// gauge's active frame when geometry is present; read it in the saved frame through
+    /// [`UnifiedFitResult::saved_frame_weighted_gram`], gam#3346). Symmetric PSD by
+    /// construction on the GLM lanes, which the corrected-EDF correction `tr(X'WX·Σ_ρ)` needs:
+    /// `H·F` equals it only where the stored Hessian satisfies `H·F = X'WX` (#1027).
     ///
-    /// A blockwise custom-family fit publishes its likelihood curvature
-    /// `H − S(λ)` here, the observed information of an arbitrary likelihood,
-    /// which is PSD only at a likelihood maximum. Such a fit has no scalar
-    /// covariance scale, so the corrected-EDF correction never reads it; the
-    /// smooth score test refuses a term whose score covariance it leaves
+    /// A blockwise custom-family fit publishes its likelihood curvature `H − S(λ)` here, the
+    /// observed information of an arbitrary likelihood, which is PSD only at a likelihood
+    /// maximum. Such a fit has no scalar covariance scale, so the corrected-EDF correction
+    /// never reads it; the smooth score test refuses a term whose score covariance it leaves
     /// indefinite.
     pub weighted_gram: Option<Array2<f64>>,
     /// The penalized Hessian's identified coefficient subspace at the fitted
@@ -3458,10 +2858,6 @@ pub(crate) fn validate_fitted_link_estimation(
 // ═══════════════════════════════════════════════════════════════════════════
 
 /// Role of a coefficient block within a multi-parameter model.
-///
-/// This type now lives in the neutral `gam-problem` crate; re-exported here so
-/// all existing `crate::model_types::BlockRole` / `gam::estimate::BlockRole`
-/// references keep resolving.
 pub use gam_problem::BlockRole;
 
 /// Inference quantities for one coefficient block.
@@ -3511,23 +2907,15 @@ pub struct FitGeometry {
     /// Stored as `UnscaledPrecision` so the dispersion-ownership invariant
     /// (this matrix is *not* φ-scaled) is enforced at the type level.
     pub penalized_hessian: gam_problem::dispersion_cov::UnscaledPrecision,
-    /// Exact inequality-truncated posterior identity in the active coefficient
-    /// frame, when linear inequality constraints are part of the fitted model.
-    ///
-    /// This is deliberately part of the required wire schema: old constrained
-    /// models must be regenerated rather than silently treating their reported
-    /// coefficient vector as both a posterior mean and an optimizer mode.
+    /// The posterior law under the linear inequality constraints of the fitted model, in the
+    /// active coefficient frame. The key is required, so a reported coefficient vector is never
+    /// read as both a posterior mean and an optimizer mode.
     pub constrained_posterior: Option<crate::constrained_posterior::ConstrainedPosteriorGeometry>,
-    /// Optional owned row-wise diagonal IRLS evidence. `None` is a typed
-    /// statement that the terminal solver geometry has no single diagonal
-    /// row representation; it is never represented by empty or zero-filled
-    /// placeholder vectors.
+    /// Row-wise diagonal IRLS evidence. `None` states that the terminal solver geometry has no
+    /// single diagonal row representation.
     ///
-    /// It is in-memory fit evidence only and is never serialized: both vectors
-    /// have one entry per training row, and a saved model carries no per-row
-    /// training data (speed F6). A loaded fit therefore reads `None`, and a
-    /// payload written at payload version 28 or earlier, which serialized it, has its
-    /// `working` key read past.
+    /// In memory only and never serialized: both vectors have one entry per training row, and a
+    /// saved model carries no per-row training data. A loaded fit reads `None`.
     #[serde(skip)]
     pub working: Option<WorkingGeometry>,
 }
@@ -3538,14 +2926,10 @@ pub struct UnifiedFitResultParts {
     /// Number of training rows that carry weight ([`weighted_row_count`]), not
     /// multiplied by the number of response coordinates.
     pub training_sample_size: usize,
-    /// [`fn@training_response_fingerprint`] of the rows this fit was trained on,
-    /// when the construction site holds them (#4556 P3).
-    ///
-    /// `None` is "this construction has no training response to identify" — a
-    /// fit rebuilt from a payload that predates the field, a fixture, a
-    /// prediction-side reconstruction — and never "the data did not matter".
-    /// A comparison reads it as an absence of established provenance and falls
-    /// back to the necessary conditions it can test.
+    /// [`fn@training_response_fingerprint`] of the rows this fit was trained on, when the
+    /// construction site holds them (#4556 P3). `None` means that this construction has no
+    /// training response to identify; a comparison then falls back to the necessary conditions
+    /// it can test.
     pub training_response_fingerprint: Option<u64>,
     pub log_lambdas: Array1<f64>,
     pub lambdas: Array1<f64>,
@@ -3573,9 +2957,7 @@ pub struct UnifiedFitResultParts {
     pub fitted_link: FittedLinkState,
     pub geometry: Option<FitGeometry>,
     pub block_states: Vec<gam_problem::ParameterBlockState>,
-    // Fields every construction site already fills. They were `#[doc(hidden)]`
-    // as "backward-compatible" leftovers, which hid five REQUIRED fields from
-    // the docs of a struct whose whole job is to be filled in completely.
+    // Terminal state of the inner solve.
     pub pirls_status: crate::pirls::PirlsStatus,
     pub max_abs_eta: f64,
     pub constraint_kkt: Option<crate::pirls::ConstraintKktDiagnostics>,
@@ -3584,25 +2966,17 @@ pub struct UnifiedFitResultParts {
 }
 
 impl FitConvergenceEvidence {
-    /// The inner certificate's own evidence, rendered for a refusal that is
-    /// otherwise unreadable (#2705 group B).
-    ///
-    /// `FitDidNotConverge` names the inner status and then quotes the OUTER
-    /// stationarity residual, because that is the only certificate it holds.
-    /// On a fit refused for `inner status StalledAtValidMinimum` those two
-    /// numbers describe different problems, and the reader is left to guess why
-    /// the inner mode fell short — which is exactly the question #2705 group B
-    /// records as open. The inner certificate is
+    /// The inner certificate's own evidence, for a refusal that names the inner status (#2705).
+    /// `FitDidNotConverge` otherwise quotes only the outer stationarity residual. The inner
+    /// certificate is
     ///
     /// ```text
-    ///     ‖g‖ < tol·√n·√p        OR        ‖g‖ / (1 + natural scale) < tol
+    /// ‖g‖ < tol·√n·√p        OR        ‖g‖ / (1 + natural scale) < tol
     /// ```
     ///
-    /// and for a CONSTRAINED fit `‖g‖` is not a gradient norm at all: it is
-    /// `max(primal feasibility, dual feasibility, complementarity, stationarity)`
-    /// over the constraint-KKT channels. Printing that max without its parts
-    /// hides which channel is deciding — and the four channels do not carry the
-    /// same units, so which one binds is the whole diagnosis.
+    /// and for a CONSTRAINED fit `‖g‖` is the largest of primal feasibility, dual feasibility,
+    /// complementarity and stationarity. The four do not carry the same units, so the text says
+    /// which one decides.
     fn inner_certificate_evidence(parts: &UnifiedFitResultParts) -> String {
         let Some(pirls) = parts.artifacts.pirls.as_ref() else {
             return String::new();
@@ -3677,12 +3051,8 @@ impl FitConvergenceEvidence {
             outer_status,
             outer_iterations: parts.outer_iterations,
             final_value: parts.reml_score,
-            // Both halves from the SAME certificate or neither. The residual
-            // used to fall back to `parts.outer_gradient_norm` while the bound
-            // had no fallback, so a run with no certificate reported a residual
-            // against nothing -- `Some(0.0) against None`, recorded on #2471.
-            // A norm of different provenance is not a degraded version of the
-            // certified residual; it is a different quantity.
+            // Both halves from the same certificate or neither: a gradient norm of another
+            // provenance is a different quantity.
             stationarity: certificate.map_or(FitStationarityEvidence::NoComparison, |value| {
                 FitStationarityEvidence::Certified {
                     residual: value.stationarity.projected_norm(),
@@ -3721,12 +3091,8 @@ impl FitConvergenceEvidence {
         let no_smoothing_coordinate =
             has_no_smoothing_coordinate(&parts.log_lambdas, &parts.artifacts);
         let (outer_iterations, outer) = if no_smoothing_coordinate {
-            // A zero-dimensional analytic certificate (|g|=|Pg|=bound=0)
-            // proves no equation: there was no smoothing coordinate to
-            // optimize. Some orchestration paths still report one
-            // administrative pass through the outer driver; dimensionality,
-            // not that implementation counter, is the semantic authority.
-            // Canonicalize both artifacts to the exact `Fixed` representation.
+            // A zero-dimensional analytic certificate (|g|=|Pg|=bound=0) proves no equation:
+            // there was no smoothing coordinate to optimize, whatever the outer driver counted.
             (0, FitOuterConvergenceEvidence::Fixed)
         } else {
             let outer = match parts.artifacts.criterion_certificate.as_ref() {
@@ -3759,14 +3125,13 @@ impl FitConvergenceEvidence {
     }
 }
 
-/// Whether a fit had no smoothing coordinate to select: no per-block
-/// log-precision and no joint-penalty log-precision.
+/// Whether a fit had no smoothing coordinate to select: no per-block log-precision and no
+/// joint-penalty log-precision.
 ///
 /// A joint-penalty family attaches every smoothing coordinate to
-/// `FitArtifacts::joint_log_lambdas` and leaves the per-block vector empty (the
-/// multinomial per-class carrier, gam#1587), so an empty `log_lambdas` alone is
-/// not a zero-dimensional outer problem. Reading it as one erased the certified
-/// outer evidence of every such fit (#2898).
+/// `FitArtifacts::joint_log_lambdas` and leaves the per-block vector empty (the multinomial
+/// per-class carrier, gam#1587), so an empty `log_lambdas` alone is not a zero-dimensional
+/// outer problem (#2898).
 fn has_no_smoothing_coordinate(log_lambdas: &Array1<f64>, artifacts: &FitArtifacts) -> bool {
     log_lambdas.is_empty()
         && artifacts
@@ -3831,16 +3196,10 @@ mod training_response_fingerprint_tests {
         );
     }
 
-    /// Refs #4556. A survival transformation fit's likelihood reads four
-    /// columns, and each of them makes two datasets two experiments — including
-    /// the event code, which a `(response, weights)` rule cannot see at all:
-    /// two datasets with identical entry times, exit times and weights that
-    /// differ only in which rows were events are not one experiment, and before
-    /// this the survival route published no identity rather than a partial one.
-    ///
-    /// The column COUNT is absorbed before any value, so the four-column
-    /// identity of a survival fit can never equal the two-column identity of a
-    /// standard fit over the same numbers.
+    /// A survival transformation fit's likelihood reads four columns, and each of them makes
+    /// two datasets two experiments, the event code included (#4556). The column COUNT is
+    /// absorbed before any value, so the four-column identity never equals the two-column
+    /// identity of a standard fit over the same numbers.
     #[test]
     fn a_survival_fits_identity_reads_all_four_of_its_columns_4556() {
         let entry = array![0.0, 0.0, 1.5, 2.0];
@@ -4124,11 +3483,8 @@ mod assembly_inner_status_gate_tests {
         }
     }
 
-    /// gam#2943: a covariance correction reaches the published covariances and
-    /// their standard errors in one step. The marginal-slope Murphy–Topel
-    /// correction used to add to the top-level matrices only, so the inference
-    /// copies kept the uncorrected matrix and every saved-model load refused the
-    /// fit; with one store (#2955) there is no second copy to miss.
+    /// gam#2943: a covariance correction reaches the published covariances and their standard
+    /// errors in one step.
     #[test]
     fn covariance_correction_reaches_every_published_copy_2943() {
         let conditional = Array2::from_shape_vec((2, 2), vec![2.0, 0.3, 0.3, 3.0]).expect("2x2");
@@ -4920,42 +4276,22 @@ fn standard_errors_of_published_covariance(covariance: &Array2<f64>) -> Array1<f
     }
 }
 
-/// The identity of the data a fit was trained on: the columns that define its
-/// experiment, by value (#4556 P3).
+/// The identity of the data a fit was trained on: the columns its likelihood reads, by value
+/// (#4556 P3).
 ///
-/// A model comparison is an evidence ratio only between two fits of ONE
-/// experiment. Equal row counts, equal families and equal intercept-only
-/// deviances are NECESSARY for that and none of them establishes it: two
-/// different datasets can agree on all three. This is what establishes it, up
-/// to the hash's collision probability — two fits whose fingerprints agree read
-/// the same response values in the same order under the same weights.
+/// A model comparison is an evidence ratio only between two fits of one experiment. Equal row
+/// counts, families and intercept-only deviances are necessary for that and do not establish
+/// it. Two fits whose fingerprints agree read the same values in the same order, up to the
+/// hash's collision probability.
 ///
-/// EVERY column the fit's likelihood reads is absorbed, because each of them
-/// can make two fits two experiments. A standard fit passes its response and
-/// its prior weights — a weighted likelihood on one response under two
-/// weightings is two experiments, since `−2ℓ` is weighted. A survival
-/// transformation fit passes the entry time, the exit time, the event code and
-/// the weights, because its likelihood reads all four and two datasets that
-/// differ only in which rows were events are not one experiment. One rule for
-/// one quantity: the column SET is the argument, so a new response shape adds a
-/// call site and not a second identity to keep in step with this one.
+/// EVERY column the likelihood reads is absorbed: a standard fit passes its response and prior
+/// weights; a survival transformation fit passes the entry time, the exit time, the event code
+/// and the weights. [`gam_linalg::matrix::array2_bits_fingerprint`] absorbs the column and row
+/// counts before any value, so identities over different column sets never collide.
 ///
-/// The hash is [`gam_linalg::matrix::array2_bits_fingerprint`], the one value
-/// identity this repository builds every fingerprint from. It absorbs the
-/// column count and the row count before any value, so identities over
-/// different column sets can never collide: a survival fit and a Gaussian fit
-/// over the same numbers are different experiments and get different
-/// identities.
-///
-/// This is not the warm-start key that `fit_survival_transformation_model`
-/// hashes over the same four columns. That key answers "is this the same
-/// PROBLEM", so it also absorbs the design, the offsets, the penalty blocks and
-/// `ρ`; two models of one dataset share this identity and must not share that
-/// key.
-///
-/// It is a value identity, not a provenance token: two runs over the same file
-/// agree, a re-read of the same rows agrees, and a change to one observation
-/// does not. An empty column set identifies nothing and no caller passes one.
+/// This is not the warm-start key of `fit_survival_transformation_model`, which also absorbs
+/// the design, the offsets, the penalty blocks and `ρ`: two models of one dataset share this
+/// identity and must not share that key.
 pub fn training_response_fingerprint(columns: &[ndarray::ArrayView1<'_, f64>]) -> u64 {
     // One matrix over every column, with each column's own length absorbed as
     // the matrix's first row. A fit's columns have one length, and a view that
@@ -5014,23 +4350,16 @@ pub struct UnifiedFitResult {
     pub log_likelihood: f64,
     /// Explicit deviance reported by the fitting path.
     pub deviance: f64,
-    /// Complete REML/LAML objective value used for smoothing selection, when
-    /// the fit has one.
+    /// Complete REML/LAML objective value used for smoothing selection, when the fit has one.
     ///
-    /// `None` is a typed statement that **no finite criterion value exists at
-    /// this fit** — it is never "not recorded" and never a stand-in for zero.
-    /// The one state that produces it is the exact-fit Gaussian boundary: when
-    /// the fitted mean reproduces the response to floating-point resolution the
-    /// profiled scale `φ̂` is zero, the restricted likelihood is unbounded, and
-    /// every quantity derived from the criterion (`Summary.raw_reml_score`, the
-    /// Tierney-Kadane comparable score, `compare_models`, Bayes factors) is
-    /// undefined rather than large. Consumers that rank, compare, or normalize
-    /// must refuse `None` by name; the field is private precisely so that a
-    /// consumer cannot read a criterion the fit never had (#2595).
-    ///
-    /// This mirrors the decline already carried one field up:
-    /// `log_likelihood = 0.0` tagged [`LogLikelihoodNormalization::UserProvided`]
-    /// at the same boundary.
+    /// `None` states that **no finite criterion value exists at this fit**. The one state that
+    /// produces it is the exact-fit Gaussian boundary: when the fitted mean reproduces the
+    /// response to floating-point resolution the profiled scale `φ̂` is zero, the restricted
+    /// likelihood is unbounded, and every quantity derived from the criterion is undefined
+    /// rather than large. Consumers that rank, compare, or normalize must refuse `None` by
+    /// name; the field is private so that none can read a criterion the fit never had (#2595).
+    /// `log_likelihood = 0.0` tagged [`LogLikelihoodNormalization::UserProvided`] states the
+    /// same at the same boundary.
     reml_score: Option<f64>,
     /// The quadratic penalty `βᵀSβ` of the published coefficients.
     pub stable_penalty_term: f64,
@@ -5276,22 +4605,14 @@ impl FitInference {
     }
 }
 
-/// Validate the *structural integrity* of an exported penalized Hessian.
+/// Validate the *structural integrity* of an exported penalized Hessian: shape, finiteness,
+/// non-zero (no placeholder), and symmetry, at `O(p²)` once at construction.
 ///
-/// Checks shape, finiteness, non-zero (no placeholder), and symmetry. This is
-/// the right gate for fit-export: every consumer (HMC, sampling, covariance
-/// inversion, diagnostics) needs these invariants, and the cost is `O(p²)`
-/// once at construction.
-///
-/// **Does not** check positive definiteness.  Strict-PD via bare Cholesky is
-/// too narrow a gate for fit-export: legitimate fits can produce penalized
-/// Hessians that are positive *semi*-definite — boundary-projected
-/// coefficients in structurally constrained blocks lose curvature in active
-/// directions; partially converged outer fits (small `outer_max_iter`) may
-/// still have negative diagonal entries; rank-deficient penalty subspaces
-/// require an LM δ-ridge that the inner solver applies during the fit but
-/// that is not (and should not be) baked into the exported `H + Σ λ_k S_k`.
-/// Whether strict-PD is required is a *consumer* property — see
+/// **Does not** check positive definiteness: a legitimate fit can export a positive
+/// *semi*-definite Hessian. Boundary-projected coefficients in structurally constrained blocks
+/// lose curvature in active directions, and a rank-deficient penalty subspace needs an LM
+/// δ-ridge that the inner solver applies during the fit but that is not baked into the exported
+/// `H + Σ λ_k S_k`. A consumer that needs strict definiteness checks it itself; see
 /// [`validate_explicit_dense_hessian_for_whitening`] for the HMC-side gate.
 pub fn validate_dense_hessian_export(
     label: &str,
@@ -5332,19 +4653,13 @@ pub fn validate_dense_hessian_export(
     Ok(())
 }
 
-/// Validate that a saved penalized Hessian is an explicit dense precision
-/// matrix suitable for HMC/NUTS whitening.
+/// Validate that a saved penalized Hessian is an explicit dense precision matrix suitable for
+/// HMC/NUTS whitening.
 ///
-/// The HMC path whitens with a Cholesky factor of this matrix, so HMC's own
-/// entry layer must reject placeholders, missing curvature hidden behind a
-/// covariance, nonsymmetric, or non-SPD matrices. This check is intentionally
-/// the strictest of the validation chain — it composes the structural gate
-/// from [`validate_dense_hessian_export`] with a bare Cholesky that does not
-/// add a δ-ridge (HMC's whitening Jacobian is sensitive to any artificial
-/// floor).  Call this from the HMC entry, not from `try_from_parts`: not
-/// every fit is consumed by HMC, and rejecting partially-converged or
-/// boundary-projected fits at construction would block legitimate non-HMC
-/// downstream uses.
+/// The structural gate of [`validate_dense_hessian_export`] and a bare Cholesky without a
+/// δ-ridge, because the whitening Jacobian is sensitive to any artificial floor. Call it from
+/// the HMC entry and not from `try_from_parts`: a boundary-projected fit fails it and is fine
+/// for everything else.
 pub fn validate_explicit_dense_hessian_for_whitening(
     label: &str,
     hessian: &Array2<f64>,
@@ -5496,22 +4811,17 @@ impl UnifiedFitResult {
     }
 
     /// Value identity of the rows this fit was trained on, when it has one
-    /// ([`fn@training_response_fingerprint`], #4556 P3). `None` is an absence of
-    /// established provenance, not a claim about the data.
+    /// ([`fn@training_response_fingerprint`], #4556 P3).
     pub fn training_response_fingerprint(&self) -> Option<u64> {
         self.training_response_fingerprint
     }
 
-    /// The fit's REML/LAML criterion, or `None` when no finite criterion exists
-    /// at this fit.
+    /// The fit's REML/LAML criterion, or `None` when no finite criterion exists at this fit.
     ///
-    /// `None` is not "unavailable"; it is the statement that the criterion is
-    /// unbounded — see the field documentation. Callers that rank, compare, or
-    /// normalize must propagate the absence, not substitute a number for it —
-    /// [`NO_CRITERION_AT_EXACT_FIT`] is the one explanation to refuse with.
-    ///
-    /// The answer is decided by [`Self::at_zero_dispersion_boundary`] and not
-    /// by the stored number alone.
+    /// Callers that rank, compare, or normalize must propagate the absence, not substitute a
+    /// number for it; [`NO_CRITERION_AT_EXACT_FIT`] is the one explanation to refuse with. The
+    /// answer is decided by [`Self::at_zero_dispersion_boundary`] and not by the stored number
+    /// alone.
     pub fn reml_score(&self) -> Option<f64> {
         self.reml_score
             .filter(|_| !self.at_zero_dispersion_boundary())
@@ -5565,15 +4875,10 @@ impl UnifiedFitResult {
         Ok(Some(raw + 0.5 * (q * log_two_pi - unit_information_logdet)))
     }
 
-    /// `true` at the exact-fit Gaussian boundary: a profiled Gaussian scale
-    /// estimated as exactly zero.
-    ///
-    /// This is the single state in which a fit has neither a normalized
-    /// Lebesgue density nor a REML/LAML criterion — the fitted mean reproduces
-    /// the response, so `φ̂ = 0` and both the full likelihood and the restricted
-    /// likelihood are unbounded. It is DERIVED from the fit's own persisted
-    /// family, scale metadata and `σ̂`, so a model loaded from disk reaches the
-    /// same verdict as the live one, and no separate flag can drift from it.
+    /// `true` at the exact-fit Gaussian boundary: a profiled Gaussian scale estimated as
+    /// exactly zero, the one state in which a fit has neither a normalized density nor a
+    /// REML/LAML criterion. Derived from the fit's own persisted family, scale metadata and
+    /// `σ̂`, so a loaded model reaches the same verdict as the live one.
     pub fn at_zero_dispersion_boundary(&self) -> bool {
         is_zero_dispersion_boundary(
             self.likelihood_family.as_ref(),
@@ -5582,14 +4887,10 @@ impl UnifiedFitResult {
         )
     }
 
-    /// The fit's log-likelihood, or `None` when the fit declined to claim one.
-    ///
-    /// The decline is the same boundary as the criterion's: `log_likelihood`
-    /// carries `0.0` under [`LogLikelihoodNormalization::UserProvided`] there,
-    /// which states that no normalized density exists — a fact a consumer that
-    /// reads the bare `f64` cannot see. Ranking on that zero is how an
-    /// exactly-interpolating fit scores `−2·0 + 2·edf` in a conditional-AIC
-    /// comparison and wins on nothing.
+    /// The fit's log-likelihood, or `None` at the boundary where the criterion is absent too.
+    /// The stored `0.0` under [`LogLikelihoodNormalization::UserProvided`] states there that no
+    /// normalized density exists; ranking on it would let an exactly interpolating fit win an
+    /// AIC comparison with `−2·0 + 2·edf`.
     pub fn reported_log_likelihood(&self) -> Option<f64> {
         (!self.at_zero_dispersion_boundary()).then_some(self.log_likelihood)
     }
@@ -5616,13 +4917,9 @@ impl UnifiedFitResult {
             .filter(|_| !self.at_zero_dispersion_boundary())
     }
 
-    /// Shift the criterion by an additive constant — a response-rescaling
-    /// Jacobian, a normalizer, any term that moves the objective without
-    /// re-solving it.
-    ///
-    /// Absent stays absent: a constant added to a criterion that does not
-    /// exist still does not exist, and silently materializing one here is the
-    /// exact substitution this type was made optional to prevent.
+    /// Shift the criterion by an additive constant: a response-rescaling Jacobian, a
+    /// normalizer, any term that moves the objective without re-solving it. An absent criterion
+    /// stays absent.
     pub fn shift_criterion(&mut self, delta: f64) {
         self.reml_score = self.reml_score.map(|value| value + delta);
         self.penalized_objective = self.penalized_objective.map(|value| value + delta);
@@ -5912,15 +5209,14 @@ impl UnifiedFitResult {
             p
         };
         if let Some(inf) = inference.as_ref() {
-            if !inf.edf_by_block.is_empty() && inf.edf_by_block.len() != lambdas.len() {
+            if inf.edf_by_block.len() != lambdas.len() {
                 bail_fit_result_invariant!(
                     "UnifiedFitResult EDF smoothing-parameter count mismatch: edf_by_block={}, lambdas={}",
                     inf.edf_by_block.len(),
                     lambdas.len()
                 );
             }
-            if !inf.penalty_block_trace.is_empty() && inf.penalty_block_trace.len() != lambdas.len()
-            {
+            if inf.penalty_block_trace.len() != lambdas.len() {
                 bail_fit_result_invariant!(
                     "UnifiedFitResult EDF smoothing-parameter count mismatch: penalty_block_trace={}, lambdas={}",
                     inf.penalty_block_trace.len(),
@@ -6305,26 +5601,17 @@ impl UnifiedFitResult {
         self.inference.as_ref().map(|inf| inf.dispersion)
     }
 
-    /// Canonical residual dispersion `φ̂` — the response-level observation noise
-    /// (Gaussian `σ̂²`, Gamma `1/shape`, Beta `1/(1+φ)`, fixed-scale families
-    /// `1`). This is the predictive observation-noise scale used to widen
-    /// prediction *observation* intervals; it is NOT the coefficient-covariance
-    /// scale (see [`Self::coefficient_covariance_scale`]). For families whose
-    /// IRLS working weight already carries `1/φ`, the two differ: the
-    /// coefficient covariance is `H⁻¹` (scale `1`) while this dispersion stays
-    /// `1/shape` (#679).
+    /// Canonical residual dispersion `φ̂`, the response-level observation noise (Gaussian
+    /// `σ̂²`, Gamma `1/shape`, Beta `1/(1+φ)`, fixed-scale families `1`). It widens prediction
+    /// *observation* intervals; it is NOT the coefficient-covariance scale (see
+    /// [`Self::coefficient_covariance_scale`]). For families whose IRLS working weight already
+    /// carries `1/φ`, the two differ: the coefficient covariance is `H⁻¹` (scale `1`) while
+    /// this dispersion stays `1/shape` (#679).
     ///
-    /// Unlike [`Self::dispersion`], which reads the cached `inference` block,
-    /// this is computed from fields that always survive serialization
-    /// (`likelihood_family`, `likelihood_scale`, `standard_deviation`). That
-    /// matters for deployment-time consumers operating on a saved model whose
-    /// `inference` block was dropped (e.g. `core_saved_fit_result` stores
-    /// `inference: None`): the cached `dispersion()` is then `None`, but the
-    /// scale is still recoverable and identical to the value used at fit time.
-    /// A cached inference dispersion is accepted only when it agrees exactly
-    /// with the scale reconstructed from the family contract. Families without
-    /// a scalar response scale return an error instead of adopting a fictitious
-    /// unit dispersion.
+    /// Unlike [`Self::dispersion`], which reads the `inference` block, this is computed from
+    /// `likelihood_family`, `likelihood_scale` and `standard_deviation`, so it also answers for
+    /// a saved fit without an inference block. A dispersion in that block must agree with it
+    /// exactly. Families without a scalar response scale return an error.
     pub fn dispersion_phi(&self) -> Result<f64, EstimationError> {
         let spec = self.likelihood_family.as_ref().ok_or_else(|| {
             EstimationError::InvalidInput(
@@ -6377,23 +5664,16 @@ impl UnifiedFitResult {
         }
     }
 
-    /// Multiplier that turns the stored unscaled inverse penalized Hessian
-    /// `H⁻¹` into the reported coefficient covariance `Vb = H⁻¹·scale`.
+    /// Multiplier that turns the stored unscaled inverse penalized Hessian `H⁻¹` into the
+    /// reported coefficient covariance `Vb = H⁻¹·scale`: the counterpart of
+    /// `GlmLikelihoodSpec::coefficient_covariance_scale` for a saved model whose `Vb` must be
+    /// reconstructed from the factorized Hessian.
     ///
-    /// This is the deployment-time / serialized-model counterpart of
-    /// `GlmLikelihoodSpec::coefficient_covariance_scale`, used wherever the full
-    /// stored `beta_covariance()` is unavailable and `Vb` must be reconstructed
-    /// from the factorized Hessian (large-model predict path). It returns the
-    /// profiled residual variance `σ̂²` for the scale-free profiled Gaussian and
-    /// `1.0` for every family whose IRLS working weight already carries the
-    /// dispersion / full Fisher information (Gamma, Tweedie, Beta,
-    /// Negative-Binomial, Poisson, Binomial) — see #679. A fit with no
-    /// engine-level family is a custom-family fit whose objective is its
-    /// complete negative log-likelihood — every scale it has is a coefficient —
-    /// so its Laplace posterior precision is the penalized Hessian itself and
-    /// the scale is `1.0`. Refusing it here left a saved custom-family model
-    /// (survival marginal-slope, fitted through the library route) unable to
-    /// reconstruct the covariance the load gate asks for (gam#2765).
+    /// It is the profiled residual variance `σ̂²` for the profiled Gaussian and `1.0` for every
+    /// family whose IRLS working weight already carries the dispersion / full Fisher
+    /// information (Gamma, Tweedie, Beta, Negative-Binomial, Poisson, Binomial; #679). A fit
+    /// with no engine-level family is a custom-family fit whose objective is its complete
+    /// negative log-likelihood, so its scale is `1.0` too (gam#2765).
     pub fn coefficient_covariance_scale(&self) -> Result<f64, EstimationError> {
         match &self.likelihood_family {
             Some(spec) => {
@@ -6433,35 +5713,24 @@ impl UnifiedFitResult {
         !has_no_smoothing_coordinate(&self.log_lambdas, &self.artifacts)
     }
 
-    /// Get the smoothing-parameter-corrected beta covariance (`Vp`) if available.
-    ///
-    /// Wood/mgcv name for the smoothing-parameter-corrected covariance `Vp`.
-    /// When there are no smoothing coordinates, `Var(rho)` has dimension zero
-    /// and the correction `J Var(rho) Jᵀ` is identically zero. In that exact
-    /// case the persisted conditional covariance is already `Vp`; requiring a
-    /// duplicate corrected matrix would make ordinary parametric models lose
-    /// posterior-mean intervals after serialization.
+    /// The smoothing-parameter-corrected covariance `Vp` (Wood/mgcv), if available. With no
+    /// smoothing coordinates the correction `J Var(rho) Jᵀ` is zero and the conditional
+    /// covariance is `Vp`.
     ///
     /// # Which of the two published covariances to use
     ///
-    /// **This one, whenever the smoothing parameters were estimated** — which
-    /// is the default, and what `predict()` uses. It is
-    /// [`Self::beta_covariance`] plus the propagated uncertainty in `λ̂`
-    /// itself, by the law of total covariance
+    /// **This one, whenever the smoothing parameters were estimated**, which is the default,
+    /// and what `predict()` uses. It is [`Self::beta_covariance`] plus the propagated
+    /// uncertainty in `λ̂` itself, by the law of total covariance
     ///
     /// ```text
-    ///     Var(β|y) = E_ρ[φ·H(ρ)⁻¹] + Cov_ρ[β̂(ρ)],
+    /// Var(β|y) = E_ρ[φ·H(ρ)⁻¹] + Cov_ρ[β̂(ρ)],
     /// ```
     ///
-    /// evaluated to first order at `ρ̂` (Wood, Pya & Säfken 2016):
-    /// `Vp = Vβ + J V_ρ Jᵀ`, with `J = ∂β̂/∂ρ` from the implicit function
-    /// theorem and `V_ρ` the inverse outer Hessian on its identified subspace.
-    /// Interval calibration is checked against repeated-data coverage. Use
-    /// [`Self::beta_covariance`] instead only when `λ` is fixed by the caller,
-    /// or when you specifically want the conditional-on-`λ̂` object.
-    ///
-    /// The smoothing contribution is small where the outer criterion is sharply
-    /// determined and can be large where it is broad.
+    /// evaluated to first order at `ρ̂` (Wood, Pya & Säfken 2016): `Vp = Vβ + J V_ρ Jᵀ`, with
+    /// `J = ∂β̂/∂ρ` from the implicit function theorem and `V_ρ` the inverse outer Hessian on
+    /// its identified subspace. Use [`Self::beta_covariance`] only when `λ` is fixed by the
+    /// caller, or for the conditional-on-`λ̂` object itself.
     pub fn beta_covariance_corrected(&self) -> Option<&Array2<f64>> {
         self.covariance_corrected.as_ref().or_else(|| {
             has_no_smoothing_coordinate(&self.log_lambdas, &self.artifacts)
@@ -6511,18 +5780,11 @@ impl UnifiedFitResult {
             .and_then(|inference| inference.smoothing_correction_factorized.as_ref())
     }
 
-    /// Add one correction matrix to the published conditional and corrected
-    /// covariances, the only store of each (#2955), whose standard errors then
-    /// derive from the corrected matrices.
-    ///
-    /// A correction added to one copy of a covariance and not another (gam#2943:
-    /// the marginal-slope Murphy–Topel generated-regressor correction) produced
-    /// fits that every saved-model load refused, and published uncorrected
-    /// standard errors in the meantime; with one store there is no other copy.
-    /// The frequentist covariance and the smoothing-correction matrix are
-    /// separate estimators and stay as they are. A fit that publishes standard
-    /// errors without a covariance is refused, because no correction can reach
-    /// a diagonal alone.
+    /// Add one correction matrix to the published conditional and corrected covariances, the
+    /// only store of each (#2955), whose standard errors then derive from the corrected
+    /// matrices. The frequentist covariance and the smoothing-correction matrix are separate
+    /// estimators and stay as they are. A fit that publishes standard errors without a
+    /// covariance is refused, because no correction can reach a diagonal alone.
     pub fn add_coefficient_covariance_correction(
         &mut self,
         correction: &Array2<f64>,
@@ -6724,30 +5986,11 @@ impl UnifiedFitResult {
         Ok(())
     }
 
-    /// Corrected-preferred, definition-consistent coefficient uncertainty for
-    /// summary/report display surfaces (#2296).
-    ///
-    /// Returns the smoothing-corrected standard errors (with the corrected
-    /// covariance, when persisted) if the fit carries them, else the
-    /// conditional pair. Standard errors and covariance are NEVER mixed
-    /// across definitions: if the preferred definition has SEs but no matrix,
-    /// the matrix slot is `None` rather than a different definition's matrix.
-    /// The returned [`CoefficientCovarianceDefinition`] names what was
-    /// actually selected so presenters serialize result-owned provenance —
-    /// a display policy or request is never evidence of what was used.
-    /// The covariance definition this fit PUBLISHES, and therefore the one
-    /// every default uncertainty surface uses when the caller names none
-    /// (gam#2779): smoothing-corrected whenever the fit carries that matrix,
-    /// or its factorized form on a fit whose inference stayed factorized
-    /// (#3283) — or its exact identity form for a fit with no smoothing coordinates,
-    /// where the correction is the zero matrix — and conditional otherwise.
-    /// A fit certified at an infinite-smoothing rail has a typed-unavailable
-    /// correction and publishes conditional, which is what `summary()` prices
-    /// its standard errors from; `predict`, `predict_conformal`, `diagnose`
-    /// and `partial_dependence` resolve their default through this same
-    /// method so one fitted object tells one story. An EXPLICIT request for
-    /// the corrected definition is a requirement, not a policy, and still
-    /// refuses when the matrix is absent.
+    /// The covariance definition this fit publishes, and the one every default uncertainty
+    /// surface uses when the caller names none (gam#2779, #2296): smoothing-corrected whenever
+    /// the fit carries that matrix, its factorized form (#3283), or its exact identity form for
+    /// a fit with no smoothing coordinates; conditional otherwise. An explicit request for the
+    /// corrected definition is a requirement and refuses when the matrix is absent.
     pub fn published_covariance_mode(&self) -> InferenceCovarianceMode {
         if self.beta_covariance_corrected().is_some()
             || self.smoothing_correction_factorized().is_some()
@@ -6775,18 +6018,10 @@ impl UnifiedFitResult {
             })
     }
 
-    /// Get the penalized Hessian if available.
-    ///
-    /// The matrix is in the active geometry coordinate frame when
-    /// [`Self::geometry`] is present, so it may be smaller than the saved beta
-    /// vector. Pair it with `geometry.coefficient_gauge`; only an identity gauge
-    /// makes this a saved/raw-coordinate Hessian.
-    ///
-    /// Boundary accessor: returns `&Array2<f64>` so out-of-scope consumers
-    /// (CLI, GPU, families) keep their pre-newtype call shape. Use
-    /// the `UnscaledPrecision` newtype directly when the caller wants the
-    /// `UnscaledPrecision` newtype to enforce the dispersion-ownership
-    /// invariant.
+    /// The penalized Hessian, if available, in the active geometry coordinate frame when
+    /// [`Self::geometry`] is present, so it may be smaller than the saved beta vector. Pair it
+    /// with `geometry.coefficient_gauge`; only an identity gauge makes this a
+    /// saved/raw-coordinate Hessian.
     pub fn penalized_hessian(&self) -> Option<&Array2<f64>> {
         self.inference
             .as_ref()
@@ -6837,8 +6072,7 @@ impl UnifiedFitResult {
     }
 
     /// Raw per-penalty-block trace `tr_kk = λ_kk·tr(H⁻¹ S_kk)`, aligned 1:1 with
-    /// `lambdas`. Empty when the producing path did not record traces (issue
-    /// #1219); callers must treat an empty slice as "unavailable".
+    /// `lambdas` (#1219). Empty when the fit carries no inference block.
     pub fn penalty_block_trace(&self) -> &[f64] {
         self.inference
             .as_ref()
@@ -6855,31 +6089,20 @@ impl UnifiedFitResult {
             .unwrap_or(&[])
     }
 
-    /// Per-term effective degrees of freedom over a smooth/random-effect term's
-    /// coefficient block, defined as the trace of the linear-smoother influence
-    /// matrix `F = H⁻¹X'WX` restricted to that block:
+    /// Effective degrees of freedom of a smooth/random-effect term: the trace of the influence
+    /// matrix `F = H⁻¹X'WX` over the term's coefficient block,
     ///
     /// ```text
     /// edf_term = Σ_{j ∈ coeff_range} F[j,j]
     ///          = |coeff_range| − Σ_{kk ∈ term} tr_kk,   tr_kk = λ_kk·tr(H⁻¹ S_kk).
     /// ```
     ///
-    /// This is additive across terms and sums exactly to `edf_total = p − Σ_all
-    /// tr_kk`, so a term's EDF can never exceed the model total or the design
-    /// column count. The legacy per-block EDF sum `Σ_kk (rank(S_kk) − tr_kk)`
-    /// double-counts shared tensor coefficients for `te`/`ti` (and anisotropic /
-    /// adaptive) smooths, where several penalty blocks span the *same* coefficient
-    /// range and `Σ_kk rank(S_kk) ≫ |coeff_range|` (#1219, #1277).
+    /// It is additive across terms and sums to `edf_total = p − Σ_all tr_kk` (#1219, #1277).
     ///
-    /// `penalty_cursor` is the index of the term's first penalty block in the
-    /// flat `lambdas` / `penalty_block_trace` / `edf_by_block` layout, and `k` is
-    /// the number of penalty blocks the term owns (`0` for an unpenalised term).
-    ///
-    /// Resolution order, each exact when available: the influence-matrix trace
-    /// (the model's own definition), then `|coeff_range| − Σ tr_kk` from the
-    /// stored per-block traces (basis-invariant; exact even when `F` was never
-    /// materialised for a large model), then — only when neither was recorded —
-    /// the legacy block-sum as a last resort.
+    /// `penalty_cursor` is the index of the term's first penalty block in the flat `lambdas` /
+    /// `penalty_block_trace` / `edf_by_block` layout, and `k` is the number of penalty blocks
+    /// the term owns (`0` for an unpenalised term). `0.0` when the fit carries no inference
+    /// block.
     pub fn per_term_edf(
         &self,
         coeff_range: std::ops::Range<usize>,
@@ -6887,7 +6110,6 @@ impl UnifiedFitResult {
         k: usize,
     ) -> f64 {
         let dim = coeff_range.len() as f64;
-        // Primary: trace of the influence matrix over the term's coefficient block.
         if let Some(f) = self.coefficient_influence()
             && coeff_range.end <= f.nrows()
             && coeff_range.end <= f.ncols()
@@ -6895,29 +6117,13 @@ impl UnifiedFitResult {
             let tr = coeff_range.clone().map(|j| f[[j, j]]).sum::<f64>();
             return tr.clamp(0.0, dim);
         }
-        // Fallback: |coeff_range| − Σ tr_kk from the stored per-block traces. Equal
-        // to the influence-matrix trace and basis-invariant, so it is exact even
-        // when `F` was never materialised (large models).
         if k == 0 {
-            // Unpenalised term: every coefficient carries one full degree of freedom.
             return dim;
         }
-        let traces = self.penalty_block_trace();
-        if let Some(block) = traces.get(penalty_cursor..penalty_cursor + k) {
-            let sum_trace = block.iter().sum::<f64>();
-            return (dim - sum_trace).clamp(0.0, dim);
-        }
-        // Last resort: the legacy per-block EDF sum. Correct for disjoint penalties;
-        // retained only for fits that recorded neither `F` nor per-block traces.
-        // Clamp to the invariants that remain knowable without `F` or `tr_kk`:
-        // a term sub-trace cannot exceed its coefficient count or the full-model
-        // trace. Without this guard a `te`/`ti` block-sum reports e.g. 40 EDF for
-        // a 36-coefficient model with total EDF 28 (#1277).
-        let upper = self.edf_total().unwrap_or(dim).min(dim).max(0.0);
-        self.edf_by_block()
+        // A large model never materialises `F`; the recorded traces give the same number.
+        self.penalty_block_trace()
             .get(penalty_cursor..penalty_cursor + k)
-            .map(|block| block.iter().sum::<f64>().clamp(0.0, upper))
-            .unwrap_or(0.0)
+            .map_or(0.0, |block| (dim - block.iter().sum::<f64>()).clamp(0.0, dim))
     }
 
     /// Find a block by role.
@@ -6993,18 +6199,10 @@ impl UnifiedFitResult {
             (ResponseFamily::Gaussian, _) | (ResponseFamily::StudentT { .. }, _) => {
                 Ok(FittedLinkState::Standard(None))
             }
-            // Every state-less binomial probability link decodes to the bare
-            // `Standard(None)` payload — the concrete `StandardLink` lives on the
-            // family/spec, not in the fitted-link record. LogLog and Cauchit
-            // belong here alongside Logit/Probit/CLogLog: they are ordinary
-            // state-less links (#2158), so omitting them dropped a fully-fitted
-            // model into the `(Binomial, _)` "unsupported combination" error at
-            // predict time, breaking the fit→predict round-trip. The
-            // state-bearing links (SAS/BetaLogistic/Mixture/LatentCLogLog) are
-            // handled by the arms below. The log link is the state-less
-            // relative-risk cell (a generic variance × link cell with the
-            // feasibility set η < 0); the identity link is not a legal
-            // binomial cell and correctly falls to the catch-all.
+            // Every state-less binomial link decodes to the bare `Standard(None)` payload: the
+            // concrete `StandardLink` lives on the family/spec (#2158). The log link is the
+            // relative-risk cell, with the feasibility set η < 0; the identity link is not a
+            // legal binomial cell and falls to the catch-all.
             (
                 ResponseFamily::Binomial,
                 InverseLink::Standard(
@@ -7169,17 +6367,8 @@ mod curvature_evidence_serialized_contract_2561_tests {
         }
     }
 
-    /// The defect #2561 names, stated as a test: an ABSENT measurement and a
-    /// PRESENT admissible one must not be the same answer.
-    ///
-    /// The old predicate was `hessian_psd != Some(false) || floor cleared`, and
-    /// its `true` was produced by two structurally different facts — a Hessian
-    /// measured and found admissible, and a route that never measured one. A
-    /// gate whose passing condition is satisfied by the ABSENCE of an
-    /// observation cannot fail on the case it exists to catch.
-    ///
-    /// Acceptance is deliberately unchanged (neither refuses), so the only
-    /// thing separating them is the verdict the production certificate reports.
+    /// An absent measurement and a present admissible one are not the same answer (#2561).
+    /// Neither refuses, so the verdict the certificate reports is all that separates them.
     #[test]
     fn an_unmeasured_curvature_is_not_the_same_answer_as_an_admissible_one_2561() {
         // A stationary certificate whose only free conjunct is the curvature

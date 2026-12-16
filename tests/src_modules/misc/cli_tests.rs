@@ -3796,7 +3796,7 @@ fn compact_fit_result_for_batch_preserves_unified_geometry_invariant() {
         covariance_corrected: None,
         inference: Some(FitInference {
             edf_by_block: vec![1.5],
-            penalty_block_trace: vec![],
+            penalty_block_trace: vec![0.5],
             edf_rank_bound: Vec::new(),
             edf_total: 1.5,
             smoothing_correction: None,
