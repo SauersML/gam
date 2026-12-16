@@ -25,8 +25,6 @@ pub(crate) enum CliError {
     #[error("{reason}")]
     ArgumentInvalid { reason: String },
     #[error("{reason}")]
-    IncompatibleConfig { reason: String },
-    #[error("{reason}")]
     FileWriteFailed { reason: String },
     #[error("{reason}")]
     Internal { reason: String },
@@ -37,7 +35,6 @@ impl CliError {
         match self {
             Self::Message { advice, .. } => advice.as_deref(),
             Self::ArgumentInvalid { .. }
-            | Self::IncompatibleConfig { .. }
             | Self::FileWriteFailed { .. }
             | Self::Internal { .. } => None,
         }
@@ -46,9 +43,7 @@ impl CliError {
     pub(crate) fn error_category(&self) -> ErrorCategory {
         match self {
             Self::Message { category, .. } => *category,
-            Self::ArgumentInvalid { .. }
-            | Self::IncompatibleConfig { .. }
-            | Self::FileWriteFailed { .. } => ErrorCategory::Formula,
+            Self::ArgumentInvalid { .. } | Self::FileWriteFailed { .. } => ErrorCategory::Formula,
             Self::Internal { .. } => ErrorCategory::Internal,
         }
     }

@@ -1706,8 +1706,11 @@ fn predict_table(
 #[pyfunction]
 fn ctn_required_fit_columns(formula: String, config_json: String) -> PyResult<Vec<String>> {
     let config = parse_fit_config(Some(&config_json)).map_err(py_value_error)?;
-    gam::inference::ctn::required_fit_columns(&formula, &config)
-        .map(|columns| columns.into_iter().collect()).map_err(py_value_error)
+    let parsed = gam::inference::formula_dsl::parse_formula(&formula)
+        .map_err(|error| py_value_error(error.to_string()))?;
+    gam::families::fit_orchestration::fit_required_columns(&parsed, &config)
+        .map(|columns| columns.into_iter().collect())
+        .map_err(|error| py_value_error(error.to_string()))
 }
 
 #[pyfunction]

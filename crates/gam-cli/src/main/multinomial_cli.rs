@@ -106,11 +106,11 @@ fn print_multinomial_fit_summary(saved: &MultinomialSavedModel) {
 /// service because the multinomial artifact is a softmax multi-output model, not
 /// a scalar `SavedModel`.
 pub(crate) fn run_fit_multinomial(
-    args: &FitArgs,
-    parsed: &ParsedFormula,
-    formula_text: &str,
+    data: &Path,
+    out: &Path,
+    formula: &str,
     fit_config: &FitConfig,
-) -> Result<(), String> {
+) -> CliResult<()> {
     // Refusals of settings the softmax family cannot use. They read the resolved
     // configuration, so a `--request` document meets the same refusals as the flags.
     // The softmax link is fixed and the fit runs
@@ -118,66 +118,42 @@ pub(crate) fn run_fit_multinomial(
     // / link-deviation controls have no meaning here; reject rather than
     // silently ignore.
     if fit_config.noise_formula.is_some() {
-        return Err("--predict-noise is not supported for --family multinomial".to_string());
+        return Err("--predict-noise is not supported for --family multinomial".into());
     }
     if fit_config.slope_formula.is_some() || fit_config.z_column.is_some() {
-        return Err(
-            "--slope-formula/--z-column is not supported for --family multinomial".to_string(),
-        );
+        return Err("--slope-formula/--z-column is not supported for --family multinomial".into());
     }
     if fit_config.transformation_normal {
-        return Err("--transformation-normal conflicts with --family multinomial".to_string());
+        return Err("--transformation-normal conflicts with --family multinomial".into());
     }
     if fit_config.firth {
         return Err(
             "--firth is not accepted for --family multinomial: the Firth/Jeffreys separation \
              stabilizer is armed automatically when the fit detects complete separation"
-                .to_string(),
+                .into(),
         );
     }
     if fit_config.frailty != gam::families::survival::lognormal_kernel::FrailtySpec::None {
-        return Err("frailty options are not supported for --family multinomial".to_string());
+        return Err("frailty options are not supported for --family multinomial".into());
     }
     // Case weights (`--weights-column` → `fit_config.weight_column`) are
     // honored by the shared driver; offsets, every link spelling and the other
     // config fields the softmax family cannot consume are rejected with a typed
     // error inside `fit_penalized_multinomial_formula`, shared with the Python
     // surface.
-    let Some(out) = args.out.as_ref() else {
-        return Err(
-            "fit requires --out; refusing to run a training job that writes no model".to_string(),
-        );
-    };
-
-    let mut requested_columns = formula_columns(parsed)
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .collect::<Vec<_>>();
-    // The weight column is consumed by the fit, not the formula; it must ride
-    // along in the projected dataset for the driver to resolve it by name.
-    requested_columns.extend(fit_config.weight_column.iter().cloned());
-    // Force the categorical response to a factor encoding. An untyped CSV cannot
-    // carry the typed-frame categorical sentinel the Python path uses, so this
-    // is exactly the `response_is_categorical` role the dataset loader already
-    // plumbs (`load_fit_dataset_with_roles`).
-    let ds = load_fit_dataset_with_roles(&args.data, &requested_columns, parsed, true)?;
-    require_dataset_rows("fit", &args.data, ds.values.nrows())?;
-
-    let phase_start = std::time::Instant::now();
-    log::debug!("[PHASE] multinomial fit start n={}", ds.values.nrows());
+    let dataset = load_fit_dataset(data, formula, fit_config, true)?;
+    let automatic = gam::families::fit_orchestration::expand_automatic_fit_formula(
+        formula, &dataset, fit_config,
+    )?;
+    print_inference_summary(&automatic.notes, &[]);
     let saved = fit_penalized_multinomial_formula(&MultinomialFitRequest::new(
-        &ds,
-        formula_text,
+        &dataset,
+        &automatic.formula,
         fit_config,
     ))
-    .map_err(|e| format!("multinomial fit failed: {e}"))?;
-    log::debug!(
-        "[PHASE] multinomial fit end elapsed={:.3}s",
-        phase_start.elapsed().as_secs_f64()
-    );
-
+    .map_err(|error| CliError::from(error).context("multinomial fit failed"))?;
     print_multinomial_fit_summary(&saved);
-    write_multinomial_model(out, saved)
+    Ok(write_multinomial_model(out, saved)?)
 }
 
 /// Predict per-class softmax probabilities for a persisted multinomial model.

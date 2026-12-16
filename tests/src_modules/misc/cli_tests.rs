@@ -1,14 +1,11 @@
 use gam::smooth::BoundedCoefficientPriorSpec;
 use super::{
-    BlockRole, CliError, CliFirthValidation,
-    FittedFamily, LikelihoodSpec, LinkChoice, LinkMode,
+    BlockRole, CliError, FittedFamily, LikelihoodSpec,
     ResponseFamily, SavedModel, SurvivalBaselineTarget,
     SurvivalLikelihoodMode, build_survival_time_basis,
     covariance_from_model,
-    fit_required_columns, formula_columns, load_prediction_id_values, parse_formula,
-    parse_surv_response, parse_survival_time_basis_config, predict_gam,
+    fit_required_columns, formula_columns, load_prediction_id_values, parse_formula, predict_gam,
     prepend_id_column_to_prediction_csv,
-    validate_cli_firth_configuration, validate_fit_args_preflight,
     write_estimand_explicit_prediction_csv, write_prediction_csv,
     write_survival_binary_prediction_csv, write_survival_prediction_csv, ResponseBand,
 };
@@ -47,6 +44,7 @@ use gam::estimate::{
 use gam::families::bms::LatentMeasureKind;
 use gam::families::cubic_cell_kernel as exact_kernel;
 use gam::families::survival::construction::build_survival_baseline_offsets;
+use gam::families::survival::parse_survival_time_basis_config;
 use gam::families::survival::construction::build_survival_timewiggle_from_baseline;
 use gam::families::survival::construction::parse_survival_baseline_config;
 use gam::families::survival::construction::{SurvivalBaselineConfig, evaluate_survival_baseline};
@@ -63,7 +61,8 @@ use gam::inference::data::{
     load_dataset_projected,
 };
 use gam::inference::formula_dsl::{
-    ParsedTerm, effectivelinkwiggle_formulaspec, parse_link_choice, parse_linkwiggle_formulaspec,
+    LinkChoice, LinkMode, ParsedTerm, effectivelinkwiggle_formulaspec, parse_link_choice,
+    parse_linkwiggle_formulaspec, parse_surv_response,
 };
 use gam::inference::model::{
     ColumnKindTag, FittedModelPayload, ModelKind, SavedCompiledFlexBlock,
@@ -1243,24 +1242,6 @@ fn cli_fit_has_no_persistent_warm_start_root_flag() {
 }
 
 #[test]
-fn cli_firth_validation_uses_shared_family_support_rule() {
-    let err = validate_cli_firth_configuration(CliFirthValidation {
-        enabled: true,
-        family: LikelihoodSpec::poisson_log(),
-        predict_noise: false,
-        is_survival: false,
-        link_choice: None,
-    })
-    .expect_err("Poisson Firth should be rejected through the shared family policy");
-
-    let err = err.to_string();
-    assert!(
-        err.contains("Binomial inverse link with a Fisher-weight jet"),
-        "unexpected error message: {err}"
-    );
-}
-
-#[test]
 fn cli_sample_bounded_model_reaches_sampler_config_validation() {
     let td = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
     let model_path = td.path().join("bounded.model.json");
@@ -1417,49 +1398,6 @@ fn cli_resolve_family_rejects_theta_without_negative_binomial() {
     )
     .expect_err("theta without negative-binomial family must be rejected");
     assert!(err.contains("negative_binomial_theta applies only to"), "{err}");
-}
-
-#[test]
-fn cli_firth_validation_rejects_survival_models() {
-    let err = validate_cli_firth_configuration(CliFirthValidation {
-        enabled: true,
-        family: LikelihoodSpec::royston_parmar(),
-        predict_noise: false,
-        is_survival: true,
-        link_choice: None,
-    })
-    .expect_err("survival Firth should be rejected");
-
-    assert_eq!(
-        err.to_string(),
-        "--firth is not supported for survival models"
-    );
-}
-
-#[test]
-fn cli_firth_preflight_accepts_redundant_survival_marginal_slope_flag() {
-    let parsed = parse_formula("Surv(t0, t1, event) ~ x")
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "parse survival formula", e));
-    let mut args = location_scale_fit_args(
-        PathBuf::from("train.csv"),
-        PathBuf::from("model.json"),
-        "Surv(t0, t1, event) ~ x",
-        "unused",
-    );
-    args.predict_noise = None;
-    args.slope_formula = Some("1".to_string());
-    args.z_column = Some("z".to_string());
-    args.survival_likelihood = Some("marginal-slope".to_string());
-    args.firth = true;
-
-    let fit_config = super::resolve_fit_invocation(&args)
-        .expect("fit config should resolve")
-        .fit_config;
-    let result = validate_fit_args_preflight(&args, &parsed, &fit_config);
-    assert!(
-        result.is_ok(),
-        "--firth is redundant, not rejected, for marginal-slope: {result:?}"
-    );
 }
 
 #[test]
@@ -2078,9 +2016,7 @@ fn cli_request_document_firth_is_refused_for_multinomial() {
 }
 
 /// Survival-only settings on a response that is not `Surv(...)` must be refused
-/// whichever entry point supplied them. The flags met that refusal in
-/// `validate_fit_args_preflight`. A `--request` document returned before it, so a
-/// document's survival-only settings on an ordinary response were dropped silently.
+/// whichever entry point supplied them.
 #[test]
 fn cli_request_document_survival_only_settings_need_a_surv_response() {
     let td = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
@@ -2108,7 +2044,7 @@ fn cli_request_document_survival_only_settings_need_a_surv_response() {
         .expect_err("a survival baseline on an ordinary response must be refused")
         .to_string();
     assert!(
-        from_flags.contains("survival-only options require a Surv(entry, exit, event) response"),
+        from_flags.contains("read only by the survival fit path"),
         "unexpected refusal from flags: {from_flags}"
     );
 
@@ -2126,15 +2062,13 @@ fn cli_request_document_survival_only_settings_need_a_surv_response() {
         .expect_err("a request document's survival baseline on an ordinary response must be refused")
         .to_string();
     assert!(
-        from_request.contains("survival-only options require a Surv(entry, exit, event) response"),
+        from_request.contains("read only by the survival fit path"),
         "a --request document's survival-only settings must meet the refusal: {from_request}"
     );
 }
 
 /// A family on a `Surv(...)` response must be refused whichever entry point
-/// supplied it: the survival fit path reads no family, so the setting would be
-/// dropped without a word. The flags met that refusal in
-/// `validate_fit_args_preflight`. A `--request` document returned before it.
+/// supplied it: the survival fit path reads no family.
 #[test]
 fn cli_request_document_family_on_a_surv_response_is_refused() {
     let td = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
@@ -2172,7 +2106,7 @@ fn cli_request_document_family_on_a_surv_response_is_refused() {
         .expect_err("a family on a Surv(...) response must be refused")
         .to_string();
     assert!(
-        from_flags.contains("is ignored by Surv(...) fitting"),
+        from_flags.contains("conflicts with a Surv(...) response"),
         "unexpected refusal from flags: {from_flags}"
     );
 
@@ -2190,7 +2124,7 @@ fn cli_request_document_family_on_a_surv_response_is_refused() {
         .expect_err("a request document's family on a Surv(...) response must be refused")
         .to_string();
     assert!(
-        from_request.contains("is ignored by Surv(...) fitting"),
+        from_request.contains("conflicts with a Surv(...) response"),
         "a --request document's family must meet the Surv(...) refusal: {from_request}"
     );
 }
