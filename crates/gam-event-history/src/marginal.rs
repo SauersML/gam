@@ -1809,11 +1809,12 @@ fn backward_smoother<S: Jet>(
         // evaluated exactly at every inner point; only the smoother residual
         // `log β_{n+1}` is interpolated.
         let kernel = BackwardKernel::new(gh, next, transitions);
-        let factor = normalised_factor(&filtered[n + 1].likelihood, &filtered[n + 1].log_normaliser);
+        let factor =
+            kernel.around(&normalised_factor(&filtered[n + 1].likelihood, &filtered[n + 1].log_normaliser));
         let mut log_beta_n = vec![zero.clone(); size];
-        let mut moments: HashMap<Vec<u8>, Vec<S>> = innovation_exponents
+        let mut moments: Vec<(&Vec<u8>, Vec<f64>, Vec<S>)> = innovation_exponents
             .iter()
-            .map(|e| (e.clone(), vec![zero.clone(); size]))
+            .map(|e| (e, kernel.innovation_power(e), vec![zero.clone(); size]))
             .collect();
         for i in 0..size {
             let terms = kernel.terms(&grid.state(i), &factor, &log_beta[n + 1]);
@@ -1823,10 +1824,8 @@ fn backward_smoother<S: Jet>(
                     .iter()
                     .map(|term| exp(&term.sub(&log_total)))
                     .collect();
-                for (e, moment) in moments.iter_mut() {
-                    moment[i] = weights.iter().enumerate().fold(zero.clone(), |acc, (l, w)| {
-                        acc.add(&w.scale(kernel.innovation_power(l, e)))
-                    });
+                for (_, powers, moment) in &mut moments {
+                    moment[i] = weights.iter().zip(powers.iter()).fold(zero.clone(), |acc, (w, u)| acc.add(&w.scale(*u)));
                 }
             }
             log_beta_n[i] = log_total;
@@ -1834,7 +1833,7 @@ fn backward_smoother<S: Jet>(
         marginals[n] =
             smoothed_marginal(&grid, &log_raw, &log_beta_n, gh, operators, tolerance, &label)?;
         log_beta[n] = log_beta_n;
-        innovation_moments[n] = moments;
+        innovation_moments[n] = moments.into_iter().map(|(e, _, moment)| (e.clone(), moment)).collect();
         grids[n] = Some(grid);
         predicted[n] = Some(log_predicted);
     }
