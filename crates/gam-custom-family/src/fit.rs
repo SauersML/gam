@@ -3687,8 +3687,8 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
             let outer_result = problem.run_certified(&mut obj, "custom family");
             (outer_result, obj.state)
         };
-    // A criterion averaged along a line is searched again from the end of the search until its line
-    // has settled. Each search of a multistart settles its own.
+    // Where the Laplace criterion does not describe the end of a search, one goes on from there
+    // along a line (`soft_line`). Each search of a multistart does so for itself.
     let run_outer =
         |family: &F,
          problem: &OuterProblem,
@@ -3706,31 +3706,28 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
                     warm_cache,
                     line.clone(),
                 );
-                let (Some(line), Ok(certified)) = (line.as_deref(), found.as_ref()) else {
+                let Some(line) = line.as_deref() else {
                     return (found, state);
                 };
-                let rho = certified.rho().clone();
-                line.renew();
-                let renewed = evaluate_on_branch(
-                    family,
-                    specs,
-                    &options_of(&state),
-                    &label_layout,
-                    &rho,
-                    state.mode_starts_for(&rho),
-                    &rho_prior,
-                    EvalMode::ValueOnly,
-                )
-                .map(|renewed| renewed.objective - certified.final_value());
-                match renewed {
-                    Ok(change) if crate::end_of_search_stands(line, change, n_obs) => {
-                        return (found, state);
-                    }
-                    Ok(_) => {}
-                    Err(refusal) => {
-                        return (Err(EstimationError::CustomFamily(refusal.into_trial_point())), state);
-                    }
-                }
+                let next = crate::next_search(line, &found, n_obs, |rho| {
+                    evaluate_on_branch(
+                        family,
+                        specs,
+                        &options_of(&state),
+                        &label_layout,
+                        rho,
+                        state.mode_starts_for(rho),
+                        &rho_prior,
+                        EvalMode::ValueAndGradient,
+                    )
+                    .map(|evaluation| evaluation.gradient)
+                    .map_err(|refusal| EstimationError::CustomFamily(refusal.into_trial_point()))
+                });
+                let rho = match next {
+                    Ok(Some(rho)) => rho,
+                    Ok(None) => return (found, state),
+                    Err(refusal) => return (Err(refusal), state),
+                };
                 problem = problem.with_initial_rho(rho);
                 warm_cache = state.warm_cache;
             }

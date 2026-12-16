@@ -4239,7 +4239,7 @@ where
         let problem =
             crate::exact_mode_branch::OuterWalkSignals::subscribe(walk_signals.as_ref(), problem);
 
-        let certified = {
+        let found = {
             let seed_inner_beta = &mut seed_inner_beta_fn;
             let eval_outer = |ctx: &mut &mut NBlockExactJointState<'_, Mode>,
                               theta: &Array1<f64>,
@@ -4538,34 +4538,30 @@ where
 
             // The outer search's verdict stays typed: a search whose every seed was
             // refused is not the same failure as one that started and stalled.
-            problem.run_certified(&mut obj, "n-block exact-joint spatial")?
+            problem.run_certified(&mut obj, "n-block exact-joint spatial")
         }; // obj dropped here, releasing mutable borrow on state
 
         let Some(line) = soft_line.as_deref() else {
-            break certified;
+            break found?;
         };
-        // The end of the search is priced once more, along the line of the coefficients found
-        // there. The certified evaluation stays the terminal one if that says the same.
-        let theta = certified.rho().clone();
+        // An end that stands keeps the terminal evaluation it was certified with.
         let terminal_mode = state.terminal_mode.take();
-        state.ensure_theta(&theta)?;
-        line.renew();
-        let renewed = (*exact_fn_cell.borrow_mut())(
-            &theta,
-            &collect_specs(&state.cache),
-            &collect_designs(&state.cache),
-            gam_solve::estimate::reml::reml_outer_engine::EvalMode::ValueOnly,
-            None,
-        )
-        .map_err(|error| error.into_trial_error("the end of the search along a new line"))?;
-        if gam_custom_family::end_of_search_stands(
-            line,
-            renewed.objective - certified.final_value(),
-            n_total,
-        ) {
+        let next = gam_custom_family::next_search(line, &found, n_total, |theta| {
+            state.ensure_theta(theta)?;
+            (*exact_fn_cell.borrow_mut())(
+                theta,
+                &collect_specs(&state.cache),
+                &collect_designs(&state.cache),
+                gam_solve::estimate::reml::reml_outer_engine::EvalMode::ValueAndGradient,
+                None,
+            )
+            .map(|evaluation| evaluation.gradient)
+            .map_err(|error| error.into_trial_error("the end of the search along a new line"))
+        })?;
+        let Some(theta) = next else {
             state.terminal_mode = terminal_mode;
-            break certified;
-        }
+            break found?;
+        };
         state.cache.invalidate_objective_memo();
         start = theta;
     };

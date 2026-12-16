@@ -465,11 +465,10 @@ pub struct SoftLine {
     pub strength: f64,
 }
 
-/// The line of one outer search. The average is one function of the smoothing parameters only
-/// while its line stays the same, so the first evaluation chooses it and the others keep it. The
-/// average does not depend on the line, but the Laplace approximation of each fit on it does: when
-/// a search has ended, [`Self::renew`] lets the next evaluation take the line anew, and
-/// [`Self::settles`] says whether the end of the search stands.
+/// The line of one outer search. It has none at first and runs on the Laplace criterion. Where it
+/// ends, [`Self::renew`] lets the next evaluation take a line there, and [`Self::settles`] says
+/// whether the end stands or a search goes on along that line. The criterion is one function of the
+/// smoothing parameters only while the line stays the same, so it changes between searches alone.
 #[derive(Debug, Default)]
 pub struct SearchedLine {
     state: std::sync::Mutex<LineState>,
@@ -478,9 +477,11 @@ pub struct SearchedLine {
 #[derive(Debug, Default)]
 struct LineState {
     line: Option<SoftLine>,
+    /// The line taken where the last search ended.
+    next: Option<SoftLine>,
     renewing: bool,
-    /// How far the criterion moved with the line before the present one.
-    last_change: Option<f64>,
+    /// The decrease that was left at the end of the search before.
+    left: Option<f64>,
 }
 
 impl SearchedLine {
@@ -488,29 +489,35 @@ impl SearchedLine {
         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// The line to average along, if one is chosen, and whether this evaluation is to replace it.
+    /// The line of the search, and whether this evaluation is to take a new one.
     pub fn current(&self) -> (Option<SoftLine>, bool) {
         let state = self.state();
         (state.line.clone(), state.renewing)
-    }
-
-    pub fn keep(&self, line: SoftLine) {
-        let mut state = self.state();
-        state.line = Some(line);
-        state.renewing = false;
     }
 
     pub fn renew(&self) {
         self.state().renewing = true;
     }
 
-    /// Whether a search ends for good where a new line moved the criterion by `change`: when that
-    /// is within `tolerance`, or no longer at most half of the change before. In the second case
-    /// more searches do not bring it down, and it is what the approximation is off by.
-    pub fn settles(&self, change: f64, tolerance: f64) -> bool {
-        let change = change.abs();
-        let before = self.state().last_change.replace(change);
-        change <= tolerance || before.is_some_and(|before| change > 0.5 * before)
+    /// Keeps the line that a renewing evaluation took.
+    pub fn keep(&self, line: SoftLine) {
+        let mut state = self.state();
+        state.next = Some(line);
+        state.renewing = false;
+    }
+
+    /// Whether the end of a search stands where the criterion along the new line has a decrease of
+    /// `left` left: when that is within `tolerance`, or not below half of what was left before, as
+    /// further searches do not bring it down then. Otherwise the new line is the search's.
+    pub fn settles(&self, left: f64, tolerance: f64) -> bool {
+        let mut state = self.state();
+        let before = state.left.replace(left);
+        let next = state.next.take();
+        let stands = left <= tolerance || before.is_some_and(|before| !(left < 0.5 * before));
+        if !stands {
+            state.line = next;
+        }
+        stands
     }
 }
 
@@ -1062,17 +1069,20 @@ mod tests {
     fn a_search_ends_where_its_line_agrees_or_no_longer_improves() {
         let line = SearchedLine::default();
         assert_eq!(line.current(), (None, false));
-        let chosen = SoftLine { direction: Array1::ones(1), strength: 2.0 };
-        line.keep(chosen.clone());
-        line.renew();
-        assert_eq!(line.current(), (Some(chosen.clone()), true));
-        line.keep(chosen.clone());
-        assert_eq!(line.current(), (Some(chosen), false));
-
-        assert!(!line.settles(-0.4, 1e-3), "a first change above the tolerance");
-        assert!(!line.settles(0.1, 1e-3), "a quarter of the change before");
-        assert!(line.settles(0.06, 1e-3), "more than half of the change before");
-        assert!(SearchedLine::default().settles(-1e-3, 1e-3), "a change within the tolerance");
+        let taken = |strength: f64| SoftLine { direction: Array1::ones(1), strength };
+        let ends = |strength: f64, left: f64| {
+            line.renew();
+            assert!(line.current().1);
+            line.keep(taken(strength));
+            line.settles(left, 1e-3)
+        };
+        assert!(!ends(1.0, f64::INFINITY), "a refused search");
+        assert_eq!(line.current(), (Some(taken(1.0)), false));
+        assert!(!ends(2.0, 0.4), "above the tolerance");
+        assert!(!ends(3.0, 0.1), "a quarter of what was left before");
+        assert!(ends(4.0, 0.06), "more than half of what was left before");
+        assert_eq!(line.current(), (Some(taken(3.0)), false), "an end that stands keeps its line");
+        assert!(SearchedLine::default().settles(1e-3, 1e-3), "within the tolerance");
     }
 
     #[test]

@@ -4744,7 +4744,12 @@ fn average_joint_hyper_evaluation<F: CustomFamily + Clone + Send + Sync + 'stati
         roots,
         rivals,
         evaluation,
-        |held_options, start| {
+        eval_mode,
+        |held_options, from, mode| {
+            let (start, solved) = match from {
+                crate::soft_line::PriceFrom::Start(start) => (Some(start), None),
+                crate::soft_line::PriceFrom::Solved(inner) => (None, Some(inner)),
+            };
             evaluate_custom_family_hyper_internal_shared(
                 family,
                 specs,
@@ -4752,10 +4757,10 @@ fn average_joint_hyper_evaluation<F: CustomFamily + Clone + Send + Sync + 'stati
                 penalty_counts,
                 rho,
                 Arc::clone(hyper_layout),
-                Some(start),
+                start,
                 gam_problem::RhoPrior::Flat,
-                eval_mode,
-                None,
+                mode,
+                solved,
             )
         },
     )

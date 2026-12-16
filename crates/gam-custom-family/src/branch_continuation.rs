@@ -842,17 +842,23 @@ pub(crate) fn evaluate_on_branch<F: CustomFamily + Clone + Send + Sync + 'static
             &penalty_roots()?,
             &solutions,
             &mut result,
-            |held_options, start| {
-                let tightened = criterion_inner_solve_options(family, held_options, 0);
-                let (inner, _) = correct_labeled_laplace_mode(
-                    family,
-                    specs,
-                    tightened.as_ref().unwrap_or(held_options),
-                    layout,
-                    rho,
-                    Some(start),
-                )?;
-                let inner = certified_mode(family, specs, held_options, layout, inner)?;
+            eval_mode,
+            |held_options, from, mode| {
+                let inner = match from {
+                    crate::soft_line::PriceFrom::Solved(inner) => inner,
+                    crate::soft_line::PriceFrom::Start(start) => {
+                        let tightened = criterion_inner_solve_options(family, held_options, 0);
+                        let (inner, _) = correct_labeled_laplace_mode(
+                            family,
+                            specs,
+                            tightened.as_ref().unwrap_or(held_options),
+                            layout,
+                            rho,
+                            Some(start),
+                        )?;
+                        certified_mode(family, specs, held_options, layout, inner)?
+                    }
+                };
                 outerobjective_from_coefficient_mode_labeled(
                     family,
                     specs,
@@ -861,7 +867,7 @@ pub(crate) fn evaluate_on_branch<F: CustomFamily + Clone + Send + Sync + 'static
                     rho,
                     rho_prior,
                     inner,
-                    eval_mode,
+                    mode,
                 )
             },
         )?;
