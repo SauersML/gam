@@ -180,6 +180,7 @@ and its slope meet at 0 and 24. Give the start with `origin=`, or the interval w
 | `s(x, y)`, `thinplate(x, y)` | Two or three coordinates in the same units. | `k` (number of centres) |
 | `te(x, z)` | Covariates in different units. One smoothness per direction. | `k=[12, 8]`, `bs=[cr, ps]`, `period=[2*pi, None]` |
 | `ti(x, z)` | Only the interaction, next to `s(x) + s(z)`. | as `te` |
+| `t2(x, z)` | As `te`, with separate smoothness for the main effects and the interaction. | as `te` |
 | `matern(x, y, z)` | Spatial fields with a length scale. | `nu` (`1/2` to `9/2`, default `5/2`), `length_scale`, `scale_dims` |
 | `duchon(x, y, z)` | Any number of coordinates, with no length scale to set. | `k`, `scale_dims` |
 | `sphere(lat, lon)` | Points on a globe. Degrees unless `radians=true`. | `k`, `method=harmonic` |

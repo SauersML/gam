@@ -7,16 +7,16 @@ not executable examples; their number is capped so the tag stays an exception.
 
 The ``python`` fences of one page run in order in one namespace, as they do for a
 reader who works through the page: a fence may use what an earlier one defined.
-The first fence starts with only the builtins, so each page imports, loads or
+A page starts as an empty script, so it imports, loads or
 simulates everything it uses.  The harness injects no data and no model.
 """
 from __future__ import annotations
 
-import builtins
 import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 
 import numpy as np
 import pandas as pd
@@ -78,18 +78,30 @@ PAGES_WITH_PYTHON = [
 ]
 
 
+# Each page runs in its own process, so that a page which hangs fails by name.
+PAGE_SECONDS = 300
+
+
 @pytest.mark.parametrize("path", PAGES_WITH_PYTHON, ids=lambda path: str(path.relative_to(ROOT)))
-def test_python_documentation_page(path, tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("MPLBACKEND", "Agg")
-    namespace = {"__name__": "__main__", "__builtins__": builtins}
+def test_python_documentation_page(path, tmp_path):
     source = path.read_text(encoding="utf-8")
+    # Everything but the python fences becomes a blank line, so a traceback names
+    # the line of the page itself.
+    lines = [""] * (source.count("\n") + 1)
     for match in FENCE.finditer(source):
-        if match["language"] != "python":
-            continue
-        # Pad with newlines so a traceback names the line of the page itself.
-        padding = "\n" * (source.count("\n", 0, match.start()) + 1)
-        exec(compile(padding + match["body"], str(path.relative_to(ROOT)), "exec"), namespace)
+        if match["language"] == "python":
+            start = source.count("\n", 0, match.start("body"))
+            body = match["body"].splitlines()
+            lines[start:start + len(body)] = body
+    script = tmp_path / f"{path.stem}.py"
+    script.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    completed = subprocess.run(
+        [sys.executable, script.name], cwd=tmp_path, env={**os.environ, "MPLBACKEND": "Agg"},
+        text=True, capture_output=True, timeout=PAGE_SECONDS,
+    )
+    assert completed.returncode == 0, (
+        f"{path.relative_to(ROOT)}\n{completed.stdout[-2000:]}\n{completed.stderr[-4000:]}"
+    )
 
 
 def synthetic_data() -> pd.DataFrame:
