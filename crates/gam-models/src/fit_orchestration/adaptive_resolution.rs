@@ -17,8 +17,10 @@ use gam_terms::smooth::AdaptiveResolution;
 /// any other basis the next one
 /// ([`gam_terms::smooth::refined_adaptive_resolution`]). A tensor split is
 /// tried only where the residuals follow the columns it adds
-/// ([`residuals_ask_for`]). The refit's REML/LAML evidence decides whether to
-/// keep a refinement, and only through a comparison that is valid:
+/// ([`residuals_ask_for`]), and nothing where the fit meets the term's data
+/// already ([`gam_terms::smooth::WorkingData::is_met_by`]). The refit's
+/// REML/LAML evidence decides whether to keep a refinement, and only through a
+/// comparison that is valid:
 ///
 /// * the two bases are nested with the same unpenalized null space and the
 ///   same penalty order (checked on the realized, frozen knots and centers,
@@ -329,36 +331,61 @@ fn log_refinements(attempt: &[&AdaptiveRefinement], verdict: &str) {
     }
 }
 
-/// The size smooth term `term` needs by the evidence of the working model at
-/// `result` ([`gam_terms::smooth::needed_internal_knots`]), the other terms held
-/// where the fit left them, or `None` for a term that score does not cover or
-/// whose sizes cannot all be built.
+/// What the working model of a fit shows one smooth, the other terms held where
+/// the fit left them.
+struct TermData<'a> {
+    response: Array1<f64>,
+    weights: ndarray::ArrayView1<'a, f64>,
+    scale: Option<f64>,
+    /// The weighted squares that the fit leaves.
+    misfit: f64,
+}
+
+impl<'a> TermData<'a> {
+    fn of(result: &'a StandardFitResult, term: usize) -> Option<Self> {
+        let mode = result.fit.artifacts.pirls.as_ref()?;
+        let columns = result.design.column_layout().smooth_ranges[term].1.clone();
+        let mut own = Array1::<f64>::zeros(result.fit.beta.len());
+        own.slice_mut(s![columns.clone()]).assign(&result.fit.beta.slice(s![columns]));
+        let missed = &mode.solveworking_response - &mode.final_eta;
+        Some(Self {
+            response: result.design.design.apply(&own) + &missed,
+            weights: mode.solveweights.view(),
+            // An estimated scale still holds the signal that this basis is too small for, so
+            // every size profiles its own. The weights' own estimate is a constant factor.
+            scale: (!result.fit.likelihood_scale.wald_scale_is_estimated()).then_some(1.0),
+            misfit: (&missed * &missed).dot(&mode.solveweights),
+        })
+    }
+
+    fn working(&self) -> gam_terms::smooth::WorkingData<'_> {
+        let Self { response, weights, scale, .. } = self;
+        gam_terms::smooth::WorkingData {
+            response: response.view(),
+            weights: weights.view(),
+            scale: *scale,
+        }
+    }
+
+    fn is_met(&self) -> bool {
+        self.working().is_met_by(self.misfit)
+    }
+}
+
+/// The size a smooth needs by the evidence of its working model
+/// ([`gam_terms::smooth::needed_internal_knots`]), or `None` for a term that
+/// score does not cover or whose sizes cannot all be built.
 fn needed_resolution(
-    result: &StandardFitResult,
+    own: &TermData<'_>,
     basis: &gam_terms::smooth::SmoothBasisSpec,
-    term: usize,
     data: &Dataset,
     limit: &AdaptiveResolution,
 ) -> Option<AdaptiveResolution> {
-    let (Some(mode), AdaptiveResolution::InternalKnots(limit)) =
-        (result.fit.artifacts.pirls.as_ref(), limit)
-    else {
+    let AdaptiveResolution::InternalKnots(limit) = limit else {
         return None;
     };
-    let columns = result.design.column_layout().smooth_ranges[term].1.clone();
-    let mut own = Array1::<f64>::zeros(result.fit.beta.len());
-    own.slice_mut(s![columns.clone()]).assign(&result.fit.beta.slice(s![columns]));
-    let response =
-        result.design.design.apply(&own) + &mode.solveworking_response - &mode.final_eta;
-    let working = gam_terms::smooth::WorkingData {
-        response: response.view(),
-        weights: mode.solveweights.view(),
-        // An estimated scale still holds the signal that this basis is too small for, so
-        // every size profiles its own. The weights' own estimate is a constant factor.
-        scale: (!result.fit.likelihood_scale.wald_scale_is_estimated()).then_some(1.0),
-    };
     let values = data.values.view();
-    let needed = gam_terms::smooth::needed_internal_knots(basis, values, *limit, &working);
+    let needed = gam_terms::smooth::needed_internal_knots(basis, values, *limit, &own.working());
     needed.ok().flatten().map(AdaptiveResolution::InternalKnots)
 }
 
@@ -728,7 +755,9 @@ fn adaptive_refinements(
             _ => support.clone(),
         };
         let mut levels: Vec<(AdaptiveResolution, usize)> = Vec::new();
-        if let Some(proposed) = needed_resolution(result, basis, term_index, data, &limit) {
+        let own = TermData::of(result, term_index);
+        let needed = own.as_ref().and_then(|own| needed_resolution(own, basis, data, &limit));
+        if let Some(proposed) = needed {
             // The term stays open where it needs no more: another term's
             // growth can uncover what this one is short of.
             let added = |to: &AdaptiveResolution| width(to).saturating_sub(width(&current));
@@ -756,8 +785,11 @@ fn adaptive_refinements(
             if levels.is_empty() {
                 open[term_index] = 0;
             }
+            // It stays open without a reason to grow, as above.
+            if own.is_some_and(|own| own.is_met()) {
+                levels.clear();
+            }
             if matches!(current, AdaptiveResolution::TensorIntervals(_)) {
-                // It stays open without a reason to split, as above.
                 levels.retain(|(level, _)| {
                     residuals_ask_for(result, basis, term_index, data, level)
                 });
@@ -855,12 +887,12 @@ mod adaptive_spatial_resolution_tests {
     #[test]
     fn only_a_surface_the_tensor_cannot_follow_asks_for_a_refit() {
         use AdaptiveResolution::TensorIntervals;
-        let asked = |start: Option<AdaptiveResolution>, surface: fn(f64, f64) -> f64| {
+        let asked = |start: Option<AdaptiveResolution>, sd: f64, surface: fn(f64, f64) -> f64| {
             let rows = (0..1500).map(|i| {
                 let x = (f64::from(i) + 0.5) / 1500.0;
                 let z = (0.618_033_988_749_895 * f64::from(i)).fract();
                 let turns = (0.618_033_988_749_895 * f64::from(i * i)).fract();
-                let noise = 0.3 * (std::f64::consts::TAU * turns).sin();
+                let noise = sd * (std::f64::consts::TAU * turns).sin();
                 StringRecord::from([surface(x, z) + noise, x, z].map(|v| v.to_string()).to_vec())
             });
             let headers = ["y", "x", "z"].map(String::from).to_vec();
@@ -883,10 +915,13 @@ mod adaptive_spatial_resolution_tests {
             found.expect("a matching term list").into_iter().map(margins).collect::<Vec<_>>()
         };
         for start in [None, Some(TensorIntervals(vec![16, 16]))] {
-            let splits = asked(start, |x, z| x - 0.5 * z);
+            let splits = asked(start, 0.3, |x, z| x - 0.5 * z);
             assert!(splits.is_empty(), "{splits:?}");
         }
-        let splits = asked(None, |x, z| x * (40.0 * z).sin());
+        // Without noise the residuals always follow finer columns, but nobody sees them.
+        let splits = asked(Some(TensorIntervals(vec![16, 16])), 0.0, |x, z| (2.0 * x).sin() * z);
+        assert!(splits.is_empty(), "{splits:?}");
+        let splits = asked(None, 0.3, |x, z| x * (40.0 * z).sin());
         assert!(splits.contains(&(false, true)) && !splits.contains(&(true, false)), "{splits:?}");
     }
 

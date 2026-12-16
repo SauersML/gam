@@ -3,7 +3,11 @@
 - **A default `s(x)` goes straight to the size its data ask for** (gam#4595). It used to double its
   knots level by level with a refit each time, and gave up at the first level that brought nothing,
   which could miss a fast wave altogether. Now every size is compared on the working data of the
-  fit at hand, and the smooth is refitted at the smallest one with the best evidence.
+  fit at hand, and the smooth is refitted at the smallest one with the best evidence. This also
+  holds for ends that are flat (`bc=clamped`) or fixed at zero (`bc=anchored`).
+
+- **No smooth is refitted once it misses its own curve by less than a thousandth of the curve's
+  spread.** Data without noise used to be refitted up to the largest basis that fits in memory.
 
 - **A default `te(x, z)` gets a finer margin only when its residuals ask for one.** Each margin used to
   be refitted at twice its intervals even where the first fit left nothing over. Now that happens
