@@ -1044,14 +1044,13 @@ pub(crate) fn reml_laml_evaluate(
     // of a rank-sized sum and drifts with the host's summation order. For those
     // coordinates we fuse the subtraction eigenpair-by-eigenpair so the result is
     // host-arithmetic-independent (see
-    // `DenseSpectralOperator::fused_logdet_gradient_minus_rank_full_block`).
+    // `DenseSpectralOperator::fused_logdet_gradient_minus_rank`).
     //
-    // Three fused forms cover the exact-dense path (#2331), all cancellation-free
+    // Two fused forms cover the exact-dense path (#2331), all cancellation-free
     // reassociations of `tr(G_ε λ_k S_k) − det1[k]`:
     //   • INTEGER det derivative (proportional singleton `log|λ_k S_k|₊ =
-    //     rank·ρ_k + const`): fuse `−rank` against the block-coordinate identity
-    //     (`fused_logdet_gradient_minus_rank_full_block`, square full rank) or the
-    //     range projector `P_{S_k}` (`..._minus_rank_deficient_block`, rank-def).
+    //     rank·ρ_k + const`): fuse `−rank` against the range projector `P_{S_k}`
+    //     (`fused_logdet_gradient_minus_rank`).
     //   • FRACTIONAL det derivative (`det1[k] = λ_k·tr(S_λ⁺ S_k)`, the joint
     //     normalizer `log|Σ_l λ_l S_l|₊` — overlapping / coalesced / full-span
     //     stabilization ridge): fuse the per-direction weights `w_jk = λ_k·u_jᵀ
@@ -1107,7 +1106,7 @@ pub(crate) fn reml_laml_evaluate(
                     .map(|idx| {
                         let coord = &solution.penalty_coords[idx];
                         let rank = coord.rank();
-                        let (s_block, start, end) = coord.scaled_block_local(1.0);
+                        let drift = penalty_root_drift(coord, curvature_lambdas[idx]);
                         let det1_k = solution.penalty_logdet.first[idx];
                         // The family curvature correction C[v_k] has no paired det
                         // term; add its logdet trace back so the fused value equals
@@ -1117,10 +1116,9 @@ pub(crate) fn reml_laml_evaluate(
                             .map_or(0.0, |c| c.trace_logdet(hop));
                         // Integer det derivative ⇒ PROPORTIONAL SINGLETON block
                         // (`log|λ_k S_k|₊ = rank·ρ_k + const`), det term is exactly
-                        // `−rank`: fuse against the block-coordinate identity
-                        // (square full rank) or the range projector `P_{S_k}`
-                        // (rank-deficient). Both are value-identical to
-                        // `trace − first[idx]` and cancellation-free at the rail.
+                        // `−rank`: fuse against the range projector `P_{S_k}`, which is
+                        // value-identical to `trace − first[idx]` and cancellation-free at
+                        // the rail.
                         let det_is_integer_rank = !penalty_supports_overlap(&penalty_supports, idx);
                         if det_is_integer_rank {
                             // The structural predicate CHOSE this identity; it did not CHECK
@@ -1152,42 +1150,10 @@ pub(crate) fn reml_laml_evaluate(
                             if !((det1_k - rank as f64).abs() <= integer_band) {
                                 return None;
                             }
-                            let is_square_full_rank = end - start == rank;
-                            let fused = if is_square_full_rank {
-                                ds.fused_logdet_gradient_minus_rank_full_block(
-                                    idx,
-                                    &s_block,
-                                    start,
-                                    end,
-                                    curvature_lambdas[idx],
-                                )
-                            } else {
-                                let (range_root, root_start, root_end) =
-                                    coord.block_local_root()?;
-                                // The root chart's span must be the span this
-                                // coordinate is being evaluated over, or the fused
-                                // gradient below reads the wrong block. Checked
-                                // unconditionally: a `debug_assert` states an
-                                // invariant that then vanishes from every shipped
-                                // build, which is where a mismatch would actually
-                                // do its damage. Two usize comparisons on a path
-                                // that follows a Cholesky are free.
-                                assert_eq!(
-                                    (root_start, root_end),
-                                    (start, end),
-                                    "block-local root chart span ({root_start}, {root_end}) \
-                                     must match the coordinate's evaluated span ({start}, {end})"
-                                );
-                                ds.fused_logdet_gradient_minus_rank_from_root_chart(
-                                    idx,
-                                    &s_block,
-                                    range_root,
-                                    start,
-                                    end,
-                                    curvature_lambdas[idx],
-                                )
-                            };
-                            return Some(fused + correction_trace);
+                            return Some(
+                                ds.fused_logdet_gradient_minus_rank(idx, &drift)
+                                    + correction_trace,
+                            );
                         }
                         // FRACTIONAL det derivative (joint normalizer,
                         // `log|Σ_l λ_l S_l|₊`): weighted fusion over the joint range
@@ -1199,11 +1165,7 @@ pub(crate) fn reml_laml_evaluate(
                             whitenings[idx].as_deref()?;
                         let (fused, weight_sum) = ds.fused_logdet_gradient_weighted_block(
                             idx,
-                            &s_block,
-                            coord.block_local_root()?.0,
-                            start,
-                            end,
-                            curvature_lambdas[idx],
+                            &drift,
                             whitening,
                             *whitening_start,
                         );

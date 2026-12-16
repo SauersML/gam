@@ -315,7 +315,7 @@ pub(crate) fn dense_spectral_rotated_cross_kernels_match_scalar_references_bitwi
 // rank — the surviving O(1/λ_k) gradient is then decided by the last bits of a
 // large accumulation and drifts with the host's summation order. The fused
 // per-eigenpair reformulation
-// (`fused_logdet_gradient_minus_rank_full_block`) never forms that large
+// (`fused_logdet_gradient_minus_rank`) never forms that large
 // intermediate, so on IDENTICAL spectral inputs its result matches a
 // compensated (Neumaier) reference to roundoff while the naive form's error is
 // amplified by the cancellation ratio `rank/|gradient|`. Both errors are
@@ -347,22 +347,19 @@ pub(crate) fn fused_rail_logdet_gradient_beats_naive_trace_minus_rank_on_identic
     // Naive production form: full trace, then subtract the integer rank.
     let naive = op.trace_logdet_block_local(&s_block, lambda, 0, 1) - 1.0;
     // Fused production form.
-    let fused = op.fused_logdet_gradient_minus_rank_full_block(0, &s_block, 0, 1, lambda);
+    let root = array![[s_scalar.sqrt()]];
+    let drift = BlockRootDrift { root: root.view(), start: 0, end: 1, scale: lambda };
+    let fused = op.fused_logdet_gradient_minus_rank(0, &drift);
 
     // Compensated (Neumaier) reference over the SAME per-eigenpair terms the
     // fused method sums naively — the ground truth for the gradient value.
     let g_block = op.g_factor.slice(ndarray::s![0..1, ..]);
     let u_block = op.eigenvectors.slice(ndarray::s![0..1, ..]);
-    let sg = s_block.dot(&g_block);
+    let rg = root.dot(&g_block);
     let mut sum = 0.0_f64;
     let mut comp = 0.0_f64;
     for j in 0..op.n_dim {
-        let s_term: f64 = sg
-            .column(j)
-            .iter()
-            .zip(g_block.column(j).iter())
-            .map(|(&a, &b)| a * b)
-            .sum();
+        let s_term: f64 = rg.column(j).iter().map(|&v| v * v).sum();
         let p_term: f64 = u_block.column(j).iter().map(|&u| u * u).sum();
         let d = lambda * s_term - p_term;
         let t = sum + d;
@@ -459,9 +456,8 @@ pub(crate) fn fused_rail_logdet_hessian_diagonal_beats_naive_and_restores_tail_s
     // Compensated (Neumaier) reference over the SAME per-eigenpair fused terms —
     // the ground truth for the diagonal value on this eigendecomposition.
     let u_block = op.eigenvectors.slice(ndarray::s![0..1, ..]);
-    let su = s_block.dot(&u_block);
-    let mut a_tilde = u_block.t().dot(&su);
-    a_tilde.mapv_inplace(|v| v * lambda);
+    let ru = root.dot(&u_block);
+    let a_tilde = ru.t().dot(&ru) * lambda;
     let four_eps_sq = 4.0 * op.epsilon * op.epsilon;
     let mut sum = 0.0_f64;
     let mut comp = 0.0_f64;
@@ -544,7 +540,7 @@ pub(crate) fn fused_rail_logdet_hessian_diagonal_beats_naive_and_restores_tail_s
 // the integer `rank(S_k)`, but the full-rank fusion subtracts the block WIDTH,
 // so those coordinates were excluded from the fused branch (issue #2298) and
 // took the naive `tr(G_ε λS) − rank` path — the exact over-smoothing-rail
-// cancellation the fusion is designed to reduce. `fused_..._rank_deficient_block`
+// cancellation the fusion is designed to reduce. `fused_logdet_gradient_minus_rank`
 // distributes the `−rank` over the RANGE PROJECTOR `P_{S_k}` instead of the
 // block identity, so `Σ_j p_term = rank` (not width) and the subtraction is
 // matched eigenpair-by-eigenpair. This pins: (1) the projector-mass identity,
@@ -590,14 +586,8 @@ pub(crate) fn fused_rank_deficient_rail_gradient_preserves_value_and_projector_i
     let trace = op.trace_logdet_block_local(&s_block, lambda, 0, width);
     let naive = trace - rank as f64;
     // Production fused (rank-deficient) form.
-    let fused = op.fused_logdet_gradient_minus_rank_from_root_chart(
-        0,
-        &s_block,
-        &range_root,
-        0,
-        width,
-        lambda,
-    );
+    let drift = BlockRootDrift { root: range_root.view(), start: 0, end: width, scale: lambda };
+    let fused = op.fused_logdet_gradient_minus_rank(0, &drift);
 
     // Compensated (Neumaier) reference over mathematically equivalent
     // per-eigenpair terms, with an independently constructed range basis. The
@@ -621,17 +611,12 @@ pub(crate) fn fused_rank_deficient_rail_gradient_preserves_value_and_projector_i
 
     let g_block = op.g_factor.slice(ndarray::s![0..width, ..]);
     let u_block = op.eigenvectors.slice(ndarray::s![0..width, ..]);
-    let sg = s_block.dot(&g_block);
+    let rg = range_root.dot(&g_block);
     let mut sum = 0.0_f64;
     let mut comp = 0.0_f64;
     let mut proj_mass_total = 0.0_f64;
     for j in 0..op.n_dim {
-        let s_term: f64 = sg
-            .column(j)
-            .iter()
-            .zip(g_block.column(j).iter())
-            .map(|(&a, &b)| a * b)
-            .sum();
+        let s_term: f64 = rg.column(j).iter().map(|&v| v * v).sum();
         // p_term = ‖Qᵀ u_j^{blk}‖² over the range basis Q.
         let mut p_term = 0.0_f64;
         for &idx in &active {
@@ -725,7 +710,8 @@ pub(crate) fn fused_rank_projector_uses_root_chart_when_gram_leaks_into_nullspac
     use gam_linalg::faer_ndarray::FaerEigh;
 
     let range_root = array![[1.0_f64, 1.0]];
-    let mut s_block = range_root.t().dot(&range_root);
+    let clean = range_root.t().dot(&range_root);
+    let mut s_block = clean.clone();
     // Emulate the null-direction leakage produced when a transformed root is
     // materialized as RᵀR. The Gram now looks numerically rank 2 even though
     // the canonical coordinate remains structurally rank 1.
@@ -743,9 +729,9 @@ pub(crate) fn fused_rank_projector_uses_root_chart_when_gram_leaks_into_nullspac
     let mut h = Array2::<f64>::eye(2);
     h.scaled_add(lambda, &s_block);
     let op = DenseSpectralOperator::from_symmetric(&h).expect("leaky Gram Hessian");
-    let naive = op.trace_logdet_block_local(&s_block, lambda, 0, 2) - 1.0;
-    let fused =
-        op.fused_logdet_gradient_minus_rank_from_root_chart(0, &s_block, &range_root, 0, 2, lambda);
+    let naive = op.trace_logdet_block_local(&clean, lambda, 0, 2) - 1.0;
+    let drift = BlockRootDrift { root: range_root.view(), start: 0, end: 2, scale: lambda };
+    let fused = op.fused_logdet_gradient_minus_rank(0, &drift);
     assert!(
         (fused - naive).abs() <= 1.0e-12 * (1.0 + naive.abs()),
         "root-chart fusion must subtract structural rank 1: fused={fused:.15e} naive={naive:.15e}"
@@ -773,43 +759,6 @@ fn fused_logdet_hessian_diagonal_keeps_the_dropped_mode_coupling() {
         let fused = op.fused_logdet_hessian_diagonal_block(0, &drift);
         assert_relative_eq!(fused, explicit + cross, max_relative = 1e-12);
     }
-}
-
-// ─── Fused rank-deficient reduces to the full-rank fusion on a full-rank block ─
-//
-// The rank-deficient method is the strict generalization of the full-rank one:
-// when `S_k` is full rank the range projector `P_{S_k}` IS the block identity,
-// so both must return the identical value. This guards against the two code
-// paths drifting apart.
-#[test]
-pub(crate) fn fused_rank_deficient_matches_full_block_on_full_rank_penalty() {
-    let s_block = array![[2.0_f64, 0.3], [0.3, 1.5]];
-    let lambda = 4.0e3_f64;
-    let mut h = array![
-        [1.10_f64, 0.05, 0.02],
-        [0.05, 0.90, -0.03],
-        [0.02, -0.03, 1.25],
-    ];
-    for i in 0..2 {
-        for j in 0..2 {
-            h[[i, j]] += lambda * s_block[[i, j]];
-        }
-    }
-    let op = DenseSpectralOperator::from_symmetric(&h).expect("full-rank fixture");
-    let full = op.fused_logdet_gradient_minus_rank_full_block(0, &s_block, 0, 2, lambda);
-    let deficient = op.fused_logdet_gradient_minus_rank_from_root_chart(
-        0,
-        &s_block,
-        &Array2::<f64>::eye(2),
-        0,
-        2,
-        lambda,
-    );
-    assert!(
-        (full - deficient).abs() <= 1e-12 * (1.0 + full.abs()),
-        "rank-deficient fusion diverged from full-rank fusion on a full-rank block: \
-         full={full:.6e} deficient={deficient:.6e}"
-    );
 }
 
 // ─── General weighted fused kernel for FRACTIONAL det derivatives (#2331) ───
@@ -840,6 +789,7 @@ fn assert_weighted_fused_kernel_gate(
     s_k_full: &[Array2<f64>],
     lambdas: &[f64],
     target: usize,
+    exact: f64,
 ) {
     let p = h.nrows();
     let op = DenseSpectralOperator::from_symmetric(h).expect("SPD fixture");
@@ -870,16 +820,9 @@ fn assert_weighted_fused_kernel_gate(
     // Production naive: full block trace, then subtract the fractional det1.
     let naive = op.trace_logdet_block_local(&s_k_full[target], lambdas[target], 0, p) - det1_k;
     // Production weighted fused.
-    let (fused, weight_sum) = op.fused_logdet_gradient_weighted_block(
-        0,
-        &s_k_full[target],
-        &psd_root(&s_k_full[target]),
-        0,
-        p,
-        lambdas[target],
-        ws,
-        0,
-    );
+    let root = psd_root(&s_k_full[target]);
+    let drift = BlockRootDrift { root: root.view(), start: 0, end: p, scale: lambdas[target] };
+    let (fused, weight_sum) = op.fused_logdet_gradient_weighted_block(0, &drift, ws, 0);
 
     // (1) The per-direction weights sum to the cost's det derivative.
     assert!(
@@ -890,26 +833,14 @@ fn assert_weighted_fused_kernel_gate(
     // Compensated (Neumaier) reference over the SAME per-eigenpair terms the
     // fused method sums naively — ground truth for the gradient value.
     let g_block = op.g_factor.slice(ndarray::s![0..p, ..]);
-    let sg = s_k_full[target].dot(&g_block);
-    let s_k_u = s_k_full[target].dot(&op.eigenvectors);
-    let wt_u = gam_linalg::faer_ndarray::fast_atb(ws, &op.eigenvectors);
-    let wt_sku = gam_linalg::faer_ndarray::fast_atb(ws, &s_k_u);
+    let rg = root.dot(&g_block);
+    let direct = root.dot(&op.eigenvectors);
+    let through = root.dot(ws).dot(&ws.t().dot(&op.eigenvectors));
     let mut sum = 0.0_f64;
     let mut comp = 0.0_f64;
     for j in 0..op.n_dim {
-        let trace_j = lambdas[target]
-            * sg.column(j)
-                .iter()
-                .zip(g_block.column(j).iter())
-                .map(|(&a, &b)| a * b)
-                .sum::<f64>();
-        let w_j = lambdas[target]
-            * wt_u
-                .column(j)
-                .iter()
-                .zip(wt_sku.column(j).iter())
-                .map(|(&a, &b)| a * b)
-                .sum::<f64>();
+        let trace_j = lambdas[target] * rg.column(j).dot(&rg.column(j));
+        let w_j = lambdas[target] * through.column(j).dot(&direct.column(j));
         let d = trace_j - w_j;
         let t = sum + d;
         if sum.abs() >= d.abs() {
@@ -942,6 +873,12 @@ fn assert_weighted_fused_kernel_gate(
     assert!(
         err_fused <= 1.0e-13 * (1.0 + reference.abs()),
         "weighted fused not accurate to roundoff: err_fused={err_fused:.3e}"
+    );
+    // The eigenpairs are common to both, so only the exact value sees an error in how the
+    // terms themselves are read.
+    assert!(
+        (fused - exact).abs() <= 1.0e-12,
+        "weighted fused={fused:.12e} but exactly {exact:.12e}"
     );
     // Fixture is genuinely in the cancellation regime.
     assert!(
@@ -1002,7 +939,9 @@ pub(crate) fn weighted_fused_kernel_rank_deficient_target_beats_naive() {
     let mut h = small_data_hessian(p);
     h.scaled_add(lambdas[0], &s0);
     h.scaled_add(lambdas[1], &s1);
-    assert_weighted_fused_kernel_gate(&h, &[s0, s1], &lambdas, 0);
+    // The value in exact rational arithmetic.
+    let exact = -2.936663889e-6;
+    assert_weighted_fused_kernel_gate(&h, &[s0, s1], &lambdas, 0, exact);
 }
 
 #[test]
@@ -1022,7 +961,9 @@ pub(crate) fn weighted_fused_kernel_full_span_ridge_overlap_beats_naive() {
     let mut h = small_data_hessian(p);
     h.scaled_add(lambdas[0], &s0);
     h.scaled_add(lambdas[1], &ridge);
-    assert_weighted_fused_kernel_gate(&h, &[s0, ridge], &lambdas, 0);
+    // The value in exact rational arithmetic.
+    let exact = -5.012992185e-7;
+    assert_weighted_fused_kernel_gate(&h, &[s0, ridge], &lambdas, 0, exact);
 }
 
 #[test]
@@ -1041,7 +982,9 @@ pub(crate) fn weighted_fused_kernel_coalesced_same_span_pair_beats_naive() {
     let mut h = small_data_hessian(p);
     h.scaled_add(lambdas[0], &s0);
     h.scaled_add(lambdas[1], &s1);
-    assert_weighted_fused_kernel_gate(&h, &[s0, s1], &lambdas, 0);
+    // The value in exact rational arithmetic.
+    let exact = -1.349799629e-6;
+    assert_weighted_fused_kernel_gate(&h, &[s0, s1], &lambdas, 0, exact);
 }
 
 // ─── #2354: fused rank-deficient logdet-gradient matches a central difference
@@ -1116,14 +1059,9 @@ pub(crate) fn fused_rank_deficient_logdet_gradient_masked_null_matches_central_d
     );
 
     let s_block = second_difference_penalty(width);
-    let fused = op.fused_logdet_gradient_minus_rank_from_root_chart(
-        0,
-        &s_block,
-        &second_difference_root(width),
-        0,
-        width,
-        lambda0,
-    );
+    let root = second_difference_root(width);
+    let drift = BlockRootDrift { root: root.view(), start: 0, end: width, scale: lambda0 };
+    let fused = op.fused_logdet_gradient_minus_rank(0, &drift);
 
     // (1) Value identity with the masked naive `trace_active − rank`.
     let naive = op.trace_logdet_block_local(&s_block, lambda0, 0, width) - rank as f64;
@@ -1276,7 +1214,9 @@ pub(crate) fn fused_logdet_gradient_reductions_exact_under_masked_null_space() {
     // (1) Full-rank square block: det derivative = integer rank = width.
     let s_full = array![[1.5_f64, 0.4], [0.4, 2.2]];
     let naive_full = op.trace_logdet_block_local(&s_full, 1.0, 0, 2) - 2.0;
-    let fused_full = op.fused_logdet_gradient_minus_rank_full_block(0, &s_full, 0, 2, 1.0);
+    let root = psd_root(&s_full);
+    let drift = BlockRootDrift { root: root.view(), start: 0, end: 2, scale: 1.0 };
+    let fused_full = op.fused_logdet_gradient_minus_rank(0, &drift);
     assert!(
         (fused_full - naive_full).abs() <= tol(naive_full),
         "full-block fused {fused_full:.15e} vs masked naive {naive_full:.15e}"
@@ -1285,14 +1225,9 @@ pub(crate) fn fused_logdet_gradient_reductions_exact_under_masked_null_space() {
     // (2) Rank-deficient block: 3-wide second difference (rank 1), det = rank.
     let s_def = second_difference_penalty(3);
     let naive_def = op.trace_logdet_block_local(&s_def, 1.0, 0, 3) - 1.0;
-    let fused_def = op.fused_logdet_gradient_minus_rank_from_root_chart(
-        0,
-        &s_def,
-        &second_difference_root(3),
-        0,
-        3,
-        1.0,
-    );
+    let root = second_difference_root(3);
+    let drift = BlockRootDrift { root: root.view(), start: 0, end: 3, scale: 1.0 };
+    let fused_def = op.fused_logdet_gradient_minus_rank(0, &drift);
     assert!(
         (fused_def - naive_def).abs() <= tol(naive_def),
         "deficient fused {fused_def:.15e} vs masked naive {naive_def:.15e}"
@@ -1316,8 +1251,9 @@ pub(crate) fn fused_logdet_gradient_reductions_exact_under_masked_null_space() {
         "weighted fixture det1[0]={det1_0:.6e} must be fractional"
     );
     let naive_w = op.trace_logdet_block_local(&s0, lambdas[0], 0, p) - det1_0;
-    let (fused_w, weight_sum) =
-        op.fused_logdet_gradient_weighted_block(0, &s0, &psd_root(&s0), 0, p, lambdas[0], ws, 0);
+    let root = second_difference_root(p);
+    let drift = BlockRootDrift { root: root.view(), start: 0, end: p, scale: lambdas[0] };
+    let (fused_w, weight_sum) = op.fused_logdet_gradient_weighted_block(0, &drift, ws, 0);
     // Completeness of the weight distribution survives the mask (Σ_j runs over
     // the full eigenbasis), so the self-consistency gate the call site trusts
     // still holds.

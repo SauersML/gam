@@ -235,7 +235,7 @@ pub(crate) fn compute_outer_hessian(
     Ok(hessian)
 }
 
-fn penalty_root_drift(penalty: &PenaltyCoordinate, scale: f64) -> BlockRootDrift<'_> {
+pub(crate) fn penalty_root_drift(penalty: &PenaltyCoordinate, scale: f64) -> BlockRootDrift<'_> {
     let (root, start, end) = penalty
         .block_local_root()
         .expect("every penalty coordinate carries a root");

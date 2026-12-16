@@ -73,6 +73,11 @@ pub(crate) struct HessianRoot {
     pub(crate) penalties: Vec<Option<(std::ops::Range<usize>, f64)>>,
 }
 
+/// `‖column‖²` of each column.
+fn column_energies(matrix: ndarray::ArrayView2<'_, f64>) -> Array1<f64> {
+    matrix.mapv(|value| value * value).sum_axis(ndarray::Axis(0))
+}
+
 impl DenseSpectralOperator {
     /// Create from a symmetric matrix (may be indefinite or singular).
     ///
@@ -519,33 +524,18 @@ impl DenseSpectralOperator {
     /// ρ₁ = 17.2 (lane probe job 1220428), with a penalty railed at λ = 2.95e7
     /// beside a mode at σ ≈ 3e-7.
     pub(crate) fn root_penalty_mode_terms(&self, penalty: usize, scale: f64) -> Option<Array1<f64>> {
-        let rows = self.root_penalty_rows(penalty, scale)?;
-        Some(rows.mapv(|value| value * value).sum_axis(ndarray::Axis(0)))
+        Some(column_energies(self.root_penalty_rows(penalty, scale)?))
     }
 
-    /// Per-mode terms `λ·g_jᵀ S g_j` of `tr(G_ε·λ S)` for a block-local penalty,
-    /// from the root's left singular vectors when this operator was priced from
-    /// the root at this `λ`, else from the eigenvectors.
-    fn penalty_mode_terms(
-        &self,
-        penalty: usize,
-        s_block: &Array2<f64>,
-        start: usize,
-        end: usize,
-        scale: f64,
-    ) -> Array1<f64> {
-        if let Some(terms) = self.root_penalty_mode_terms(penalty, scale) {
-            return terms;
-        }
-        let g_block = self.g_factor.slice(ndarray::s![start..end, ..]);
-        let sg = s_block.dot(&g_block);
-        Array1::from_shape_fn(self.n_dim, |mode| {
-            scale
-                * sg.column(mode)
-                    .iter()
-                    .zip(g_block.column(mode).iter())
-                    .map(|(&a, &b)| a * b)
-                    .sum::<f64>()
+    /// Per-mode terms `λ·g_jᵀSg_j = λ‖Rg_j‖²` of `tr(G_ε·λS)`, from the root's left singular
+    /// vectors when this operator was priced from the root at this `λ`, else from the
+    /// eigenvectors.
+    ///
+    /// The squared block `S = RᵀR` rounds at `ε‖S‖`, which a soft mode divides by its `σ_j`: with
+    /// `λ = 10⁶` beside a mode at `σ = 2` that put 1e-10 into a gradient of 1e-6.
+    fn penalty_mode_terms(&self, penalty: usize, drift: &BlockRootDrift<'_>) -> Array1<f64> {
+        self.root_penalty_mode_terms(penalty, drift.scale).unwrap_or_else(|| {
+            column_energies(Self::block_root_through(&self.g_factor, drift).view()) * drift.scale
         })
     }
 
@@ -563,160 +553,44 @@ impl DenseSpectralOperator {
         &self.g_factor
     }
 
-    /// Cancellation-free logdet-gradient reduction for a SQUARE FULL-RANK block
-    /// penalty: computes `tr(G_ε(H)·λ_k S_k) − rank(S_k)` with the `−rank`
-    /// subtraction distributed across eigenpairs.
+    /// `tr(G_ε(H)·λS) − rank(S)` for a penalty that is alone on its span, so that
+    /// `∂_ρ log|S_λ|₊` is its rank, reduced eigenpair by eigenpair.
     ///
-    /// The ρ_k-gradient of the LAML `½·log|H|` cost carries the term
-    /// `½·(tr(G_ε(H)·λ_k S_k) − ∂_{ρ_k} log|S(λ)|₊)`.  For a penalty coordinate
-    /// whose block is the SOLE penalty of its span the det derivative is the
-    /// exact integer `rank(S_k)`, and at the over-smoothing rail (λ_k → ∞,
-    /// H ≈ λ_k S_k) the trace `tr(G_ε(H)·λ_k S_k) → rank(S_k)` so the difference
-    /// of the two aggregate quantities catastrophically cancels — the surviving
-    /// O(1/λ_k) gradient is then set by the last few bits of a `rank`-sized sum,
-    /// which drift with the host's FMA/SIMD summation order.  Reforming the
-    /// subtraction eigenpair-by-eigenpair keeps every intermediate at the true
-    /// O(1/λ_k) scale, so the result is host-arithmetic-independent.
-    ///
-    /// Uses the identity, valid ONLY when the block is square and full rank
-    /// (`end − start == rank(S_k)`), so the range projection `P_k` of `S_k` is
-    /// the block-coordinate identity:
+    /// On an over-smoothed rail `H ≈ λS` the trace approaches the rank, and the difference of the
+    /// two sums keeps the rounding of either. With `P` the orthogonal projector onto `range(S)`,
+    /// `Σ_j u_jᵀPu_j = rank(S)` over the complete eigenbasis, so
     ///
     /// ```text
-    ///   tr(G_ε λ_k S_k) − rank = Σ_j [ λ_k · (g_jᵀ S_k g_j) − Σ_{i∈block} u_j[i]² ]
+    ///   Σ_j (λ‖Rg_j‖² − ‖Pu_j‖²)
     /// ```
     ///
-    /// where `g_j = g_factor[:, j] = √φ'(σ_j)·u_j` and `u_j = eigenvectors[:, j]`.
-    /// The aggregate `Σ_j Σ_{i∈block} u_j[i]² = Σ_{i∈block} ‖U[i,:]‖² = width =
-    /// rank` holds for ANY eigenbasis (the rows of the full orthogonal `U` are
-    /// unit-norm, mask or no mask), so this is valid under a masked numerical
-    /// null space too (`active_rank() < dim()`, `HardPseudo`): the `−rank`
-    /// distribution runs over the complete (unmasked) `eigenvectors`, while the
-    /// `+` trace reads `g_factor`, which is zeroed on the masked eigenpairs, so
-    /// the fused value is `trace_active − rank` — exactly the active-subspace
-    /// trace minus the integer rank the masked naive path pairs, and still
-    /// cancellation-free (the masked pairs add only the non-negative lump
-    /// `0 − Σ_{i∈block} u_j[i]²`). The `first ≈ rank` gate at the call site is
-    /// what certifies the block is a proportional singleton whose det derivative
-    /// is the integer rank.
-    pub(crate) fn fused_logdet_gradient_minus_rank_full_block(
+    /// is the same number with every term on the gradient's own `O(1/λ)` scale. It holds for a
+    /// spectrum with dropped modes: the trace reads the masked `g_j`, the projector every `u_j`.
+    pub(crate) fn fused_logdet_gradient_minus_rank(
         &self,
         penalty: usize,
-        s_block: &Array2<f64>,
-        start: usize,
-        end: usize,
-        scale: f64,
-    ) -> f64 {
-        let u_block = self.eigenvectors.slice(ndarray::s![start..end, ..]);
-        let trace_terms = self.penalty_mode_terms(penalty, s_block, start, end, scale);
-        let mut fused = 0.0;
-        for j in 0..self.n_dim {
-            let p_term: f64 = u_block.column(j).iter().map(|&u| u * u).sum();
-            fused += trace_terms[j] - p_term;
-        }
-        fused
-    }
-
-    /// Cancellation-free logdet-gradient reduction for a RANK-DEFICIENT singleton
-    /// penalty block: computes `tr(G_ε(H)·λ_k S_k) − rank(S_k)` for a block whose
-    /// penalty `S_k` has a structural null space (`rank(S_k) < end − start`, e.g.
-    /// a spline curvature / difference penalty).
-    ///
-    /// [`fused_logdet_gradient_minus_rank_full_block`] distributes the `−rank`
-    /// subtraction over the block-coordinate identity `P_block`, whose trace is
-    /// the block WIDTH.  That equals the det derivative `∂_{ρ_k} log|λ_k S_k|₊ =
-    /// rank(S_k)` ONLY when the block is full rank (`width = rank`).  For a
-    /// rank-deficient block the det derivative is still the integer `rank(S_k)`
-    /// (a proportional singleton `log|λ_k S_k|₊ = rank·ρ_k + const`) but
-    /// `tr(P_block) = width > rank`, so the full-block fusion over-subtracts.
-    ///
-    /// The correct per-eigenpair `−rank` distribution is the ORTHOGONAL
-    /// PROJECTOR `P_{S_k} = Q Qᵀ` onto `range(S_k)` (with `Q` the orthonormal
-    /// range basis, `QᵀQ = I_r`), because
-    /// `Σ_j (u_j^{blk})ᵀ P_{S_k} (u_j^{blk}) = tr(P_{S_k}·I_block) = rank(S_k)`
-    /// over the complete eigenbasis.  So per eigenpair
-    ///
-    /// ```text
-    ///   fused += λ_k·(g_jᵀ S_k g_j) − ‖Qᵀ u_j^{blk}‖²
-    /// ```
-    ///
-    /// is `tr(G_ε λ_k S_k) − rank(S_k)` reassociated with the subtraction matched
-    /// eigenpair-by-eigenpair.  At the over-smoothing rail the `+` term (mass of
-    /// `G_ε λ_k S_k` on eigendirection `j`) and the `−` term (mass of `u_j` in
-    /// `range(S_k)`) each approach the same per-pair value, so their difference
-    /// stays at the true O(1/λ_k) scale and never emerges from the last bits of a
-    /// rank-sized aggregate — exactly as in the full-rank fusion, of which this
-    /// is the strict generalization (`P_{S_k} = P_block` when `width = rank`).
-    ///
-    /// The `Σ_j ‖Qᵀ u_j^blk‖² = tr(P_{S_k}) = rank` identity holds for ANY
-    /// eigenbasis (`Σ_j u_j u_jᵀ = I` over the complete, unmasked `eigenvectors`),
-    /// so this is valid under a masked numerical null space too
-    /// (`active_rank() < dim()`, `HardPseudo`): the `+` trace reads the masked
-    /// `g_factor`, so the fused value is the active-subspace trace minus the
-    /// integer rank, matching the masked naive pairing and cancellation-free.
-    /// Callers gate only on the det derivative being the integer rank
-    /// (proportional singleton, so `−rank` is the exact det pairing).
-    pub(crate) fn fused_logdet_gradient_minus_rank_from_root_chart(
-        &self,
-        penalty: usize,
-        s_block: &Array2<f64>,
-        range_root: &Array2<f64>,
-        start: usize,
-        end: usize,
-        scale: f64,
+        drift: &BlockRootDrift<'_>,
     ) -> f64 {
         use gam_linalg::faer_ndarray::FaerQr;
-        let width = end - start;
-        assert_eq!(
-            range_root.ncols(),
-            width,
-            "penalty range root width must match its block chart"
-        );
-        let structural_rank = range_root.nrows();
-        let (range_q, _) = range_root
-            .t()
-            .to_owned()
-            .qr()
-            .expect("canonical penalty root QR");
-        assert_eq!(
-            range_q.ncols(),
-            structural_rank,
-            "canonical penalty root rows must be structurally independent"
-        );
-
-        let u_block = self.eigenvectors.slice(ndarray::s![start..end, ..]);
-        let trace_terms = self.penalty_mode_terms(penalty, s_block, start, end, scale);
-        // Range coordinates of every eigenvector's block restriction:
-        // `qt_u[:, j] = Qᵀ u_j^{blk}` (r × n), so `‖qt_u[:, j]‖²` is the mass of
-        // `u_j^{blk}` inside `range(S_k)` — the per-eigenpair `−rank` share.
-        let mut qt_u = Array2::<f64>::zeros((structural_rank, self.n_dim));
-        for out_row in 0..structural_rank {
-            for j in 0..self.n_dim {
-                let mut acc = 0.0;
-                for local in 0..width {
-                    acc += range_q[[local, out_row]] * u_block[[local, j]];
-                }
-                qt_u[[out_row, j]] = acc;
-            }
-        }
-
-        let mut fused = 0.0;
-        for j in 0..self.n_dim {
-            let p_term: f64 = qt_u.column(j).iter().map(|&v| v * v).sum();
-            fused += trace_terms[j] - p_term;
-        }
-        fused
+        let u_block = self.eigenvectors.slice(ndarray::s![drift.start..drift.end, ..]);
+        let within = if drift.root.nrows() == drift.root.ncols() {
+            u_block.to_owned()
+        } else {
+            let (range, _) =
+                drift.root.t().to_owned().qr().expect("canonical penalty root QR");
+            assert_eq!(
+                range.ncols(),
+                drift.root.nrows(),
+                "canonical penalty root rows must be structurally independent"
+            );
+            gam_linalg::faer_ndarray::fast_atb(&range, &u_block)
+        };
+        (self.penalty_mode_terms(penalty, drift) - column_energies(within.view())).sum()
     }
 
-    /// General cancellation-free logdet-gradient reduction for a SINGLETON penalty
-    /// coordinate whose det derivative `det1[k] = λ_k·tr(S_λ⁺ S_k)` is FRACTIONAL —
-    /// the joint-normalizer case (`log|Σ_l λ_l S_l|₊`) that arises when penalty
-    /// blocks overlap (a full-span stabilization ridge, coalesced same-span pairs,
-    /// or any post-reparam coupling). Neither the block-indicator fusion
-    /// ([`fused_logdet_gradient_minus_rank_full_block`]) nor the range-projector
-    /// fusion ([`fused_logdet_gradient_minus_rank_from_root_chart`]) applies there,
-    /// because both distribute an INTEGER `−rank`, whereas the joint det derivative
-    /// is not the integer rank of `S_k`.
+    /// [`Self::fused_logdet_gradient_minus_rank`] for a penalty that overlaps others (a full-span
+    /// stabilization ridge, coalesced same-span pairs), whose det derivative
+    /// `det1[k] = λ_k·tr(S_λ⁺ S_k)` is no integer.
     ///
     /// The correct per-H-eigenpair `−det1[k]` distribution uses the range chart of
     /// the JOINT penalty `S_λ = Σ_l λ_l S_l`, supplied as its whitening factor
@@ -732,9 +606,7 @@ impl DenseSpectralOperator {
     /// naive `trace − det1` path forms, reassociated with the subtraction matched
     /// eigenpair-by-eigenpair. At the over-smoothing rail `H → S_λ`, so
     /// `u_jᵀ[φ'(σ_j)I − S_λ⁺] → 0` per direction and each term stays at the true
-    /// O(1/λ_k) scale — cancellation-free, exactly as the two special-case fusions
-    /// (of which this is the strict generalization: `W_S W_Sᵀ = P_{S_k}/λ_k` when
-    /// `S_λ = λ_k S_k`).
+    /// O(1/λ_k) scale. For `S_λ = λ_k S_k`, `W_S W_Sᵀ` acts on `S_k` as `P_{S_k}/λ_k`.
     ///
     /// `S_k = R_kᵀR_k` enters through its root, `w_jk = λ_k·(R_k W_S W_Sᵀ u_j)·(R_k u_j)`,
     /// so the sum is `λ_k·‖R_k W_S‖_F²` with an error of the order of `W_S`'s own.
@@ -754,30 +626,18 @@ impl DenseSpectralOperator {
     pub(crate) fn fused_logdet_gradient_weighted_block(
         &self,
         penalty: usize,
-        s_block: &Array2<f64>,
-        root: &Array2<f64>,
-        start: usize,
-        end: usize,
-        scale: f64,
+        drift: &BlockRootDrift<'_>,
         whitening: &Array2<f64>,
         whitening_start: usize,
     ) -> (f64, f64) {
-        let trace_terms = self.penalty_mode_terms(penalty, s_block, start, end, scale);
-        let rows = |from: usize, to: usize| self.eigenvectors.slice(ndarray::s![from..to, ..]);
-        let whitened = whitening
-            .t()
-            .dot(&rows(whitening_start, whitening_start + whitening.nrows()));
-        let local = start - whitening_start..end - whitening_start;
-        let through = root.dot(&whitening.slice(ndarray::s![local, ..])).dot(&whitened);
-        let direct = root.dot(&rows(start, end));
-        let mut fused = 0.0;
-        let mut weight_sum = 0.0;
-        for (j, trace_term) in trace_terms.iter().enumerate() {
-            let w_jk = scale * through.column(j).dot(&direct.column(j));
-            fused += trace_term - w_jk;
-            weight_sum += w_jk;
-        }
-        (fused, weight_sum)
+        let covered = whitening_start..whitening_start + whitening.nrows();
+        let whitened = whitening.t().dot(&self.eigenvectors.slice(ndarray::s![covered, ..]));
+        let local = drift.start - whitening_start..drift.end - whitening_start;
+        let through =
+            drift.root.dot(&whitening.slice(ndarray::s![local, ..])).dot(&whitened);
+        let direct = Self::block_root_through(&self.eigenvectors, drift);
+        let weights = (through * direct).sum_axis(ndarray::Axis(0)) * drift.scale;
+        ((self.penalty_mode_terms(penalty, drift) - &weights).sum(), weights.sum())
     }
 
     /// Cancellation-free logdet-HESSIAN diagonal reduction for a block-local
