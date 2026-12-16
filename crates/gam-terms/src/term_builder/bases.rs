@@ -118,7 +118,6 @@ pub(crate) fn build_smooth_basis(
     match basis.as_str() {
         "fs" => smooth.factor_smooth("fs", FactorSmoothFlavour::Fs),
         "sz" => smooth.factor_smooth("sz", FactorSmoothFlavour::Sz),
-        "re" => smooth.factor_smooth("re", FactorSmoothFlavour::Re),
         "ps" => smooth.open_spline(false, notes),
         "cr" => smooth.open_spline(true, notes),
         "cyclic" => smooth.cyclic_spline(),
@@ -264,34 +263,19 @@ impl Smooth<'_> {
         name: &str,
         flavour: FactorSmoothFlavour,
     ) -> Result<SmoothBasisSpec, String> {
-        let is_line = matches!(flavour, FactorSmoothFlavour::Re);
-        let shaping =
-            |key: &&String| *key != "bs" && FACTOR_SMOOTH_OPTION_KEYS.contains(&key.as_str());
-        if let Some(key) = self.options.keys().find(shaping).filter(|_| is_line) {
-            return Err(TermBuilderError::incompatible_config(format!(
-                "bs='re' is a random intercept and slope, the line [1, x] of each level, so \
-                 {key}= has nothing to shape; bs='fs' fits a random curve and takes {key}="
-            ))
-            .to_string());
-        }
-        let known: &[&str] = if is_line { &["bs"] } else { FACTOR_SMOOTH_OPTION_KEYS };
-        validate_known_options(name, self.options, known)?;
+        validate_known_options(name, self.options, FACTOR_SMOOTH_OPTION_KEYS)?;
         let &[first, second] = self.cols else {
             return Err(format!("bs={name} takes one numeric variable and one factor"));
         };
-        let (continuous, factor) = factor_smooth_operands(name, [first, second], self.ds)
-            .ok_or_else(|| {
+        let (continuous, factor) =
+            factor_smooth_operands([first, second], self.ds).ok_or_else(|| {
                 format!("bs={name} needs a factor, and neither of ({}) is one", self.names())
             })?;
         let (col, group_col) = (self.cols[continuous], self.cols[factor]);
         let x = self.column(col);
-        let size = if is_line {
-            SplineSize { internal_knots: 0, degree: 1, penalty_order: 1, inferred: false }
-        } else {
-            // Each curve is fitted to the rows of its own level.
-            let support = min_per_group_unique_count(x, self.column(group_col));
-            self.spline_size(x, FACTOR_SMOOTH_PROVISIONED_BASIS_DIM, support)?
-        };
+        // Each curve is fitted to the rows of its own level.
+        let support = min_per_group_unique_count(x, self.column(group_col));
+        let size = self.spline_size(x, FACTOR_SMOOTH_PROVISIONED_BASIS_DIM, support)?;
         let knotspec = resolve_nonperiodic_bspline_knotspec(
             self.options,
             x,

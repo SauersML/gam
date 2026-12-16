@@ -605,14 +605,17 @@ impl<Notes: FitNoteSink> TermReader<'_, Notes> {
         options: &BTreeMap<String, String>,
         center_cap: Option<usize>,
     ) -> Result<(), TermBuilderError> {
-        let by = match options.get("by") {
-            Some(name) => Some((name, self.column(name)?)),
-            None => None,
-        };
         let cols = vars
             .iter()
             .map(|name| resolve_col(self.col_map, name))
             .collect::<Result<Vec<_>, _>>()?;
+        if bases::smooth_basis_name(kind, cols.len(), options) == "re" {
+            return self.read_random_line(label, vars, &cols, options);
+        }
+        let by = match options.get("by") {
+            Some(name) => Some((name, self.column(name)?)),
+            None => None,
+        };
         let mut options = options.clone();
         options.remove("by");
         // The shape belongs to the term and not to its basis, which decides only whether there
@@ -671,6 +674,69 @@ impl<Notes: FitNoteSink> TermReader<'_, Notes> {
         Ok(())
     }
 
+    /// `s(x, g, bs="re")`: a random intercept for every level of `g`, which is `group(g)`, and a
+    /// random slope in `x`.
+    fn read_random_line(
+        &mut self,
+        label: &str,
+        vars: &[String],
+        cols: &[usize],
+        options: &BTreeMap<String, String>,
+    ) -> Result<(), TermBuilderError> {
+        let shapes_a_curve =
+            |key: &&String| *key != "bs" && bases::FACTOR_SMOOTH_OPTION_KEYS.contains(&key.as_str());
+        if let Some(key) = options.keys().find(shapes_a_curve) {
+            return Err(TermBuilderError::incompatible_config(format!(
+                "bs='re' is a random intercept and slope, the line [1, x] of each level, so {key}= \
+                 has nothing to shape; bs='fs' fits a random curve and takes {key}="
+            )));
+        }
+        validate_known_options("re", options, &["bs"])?;
+        let &[first, second] = cols else {
+            return Err(TermBuilderError::invalid_option(format!(
+                "in term {label}: bs=re takes one numeric variable and one factor"
+            )));
+        };
+        // As in mgcv, the first variable is the group where neither is a column of text.
+        let (x, group) =
+            if !self.is_text(first) && self.is_text(second) { (0, 1) } else { (1, 0) };
+        if self.is_text(cols[x]) {
+            return Err(categorical_coordinate_error(label.to_string(), &vars[x], cols[x], self.ds));
+        }
+        if !self.has_effects_of(&vars[group], cols[group]) {
+            self.push_factor(&vars[group], cols[group], true);
+        }
+        let slopes = slopes_per_level((&vars[group], cols[group]), (&vars[x], cols[x]));
+        self.push_interaction(RandomEffectTermSpec { lenient_unseen: true, ..slopes });
+        Ok(())
+    }
+
+    fn is_text(&self, col: usize) -> bool {
+        matches!(self.ds.column_kinds.get(col), Some(ColumnKindTag::Categorical))
+    }
+
+    /// Whether the model has an effect for every level of a column, or will have one when the
+    /// whole formula is read.
+    fn has_effects_of(&self, name: &str, col: usize) -> bool {
+        self.random_terms.iter().any(|term| term.main_effect_of() == Some(col))
+            || self.terms.iter().any(|term| match term {
+                ParsedTerm::RandomEffect { name: other, .. } => other == name,
+                ParsedTerm::Linear { name: other, explicit: false, .. } => {
+                    other == name && self.is_text(col)
+                }
+                _ => false,
+            })
+    }
+
+    /// Adds an interaction with a factor once, however many terms ask for it. Its effects are
+    /// draws if one of them says so.
+    fn push_interaction(&mut self, term: RandomEffectTermSpec) {
+        match self.interactions.iter_mut().find(|other| other.name == term.name) {
+            Some(other) => other.lenient_unseen |= term.lenient_unseen,
+            None => self.interactions.push(term),
+        }
+    }
+
     /// `s(x, by=g)`: a curve for every level of `g`, and the levels' own effects unless the
     /// formula has them (#1457) or an anchored end sets the level of every curve.
     fn push_curve_per_level(
@@ -681,12 +747,7 @@ impl<Notes: FitNoteSink> TermReader<'_, Notes> {
         curve: &SmoothBasisSpec,
         shape: &ShapeSpec,
     ) {
-        let has_levels = self.random_terms.iter().any(|term| term.name == by_name)
-            || self.terms.iter().any(|term| match term {
-                ParsedTerm::RandomEffect { name, .. }
-                | ParsedTerm::Linear { name, explicit: false, .. } => name == by_name,
-                _ => false,
-            });
+        let has_levels = self.has_effects_of(by_name, by_col);
         if !has_levels && !crate::smooth::anchored_end_sets_the_level(curve) {
             self.constant_in.get_or_insert_with(|| {
                 format!("factor `{by_name}` (the main effect of `{label}`)")
@@ -736,7 +797,7 @@ impl<Notes: FitNoteSink> TermReader<'_, Notes> {
                  much they differ. double_penalty=false is only for a product of numeric columns"
             )));
         }
-        self.interactions.push(RandomEffectTermSpec::interaction(label, factor_cols, numeric_cols));
+        self.push_interaction(RandomEffectTermSpec::interaction(label, factor_cols, numeric_cols));
         Ok(())
     }
 
@@ -746,19 +807,18 @@ impl<Notes: FitNoteSink> TermReader<'_, Notes> {
     /// of each level would give strengths that the data cannot tell apart, and a singular outer
     /// Hessian (docs/convergence_theory, Thm 4.1). The slopes of all levels share one instead.
     fn add_slopes_of_curves_per_level(&mut self) {
+        let mut slopes = Vec::new();
         for smooth in &self.smooth_terms {
             let SmoothBasisSpec::ByVariable { by_col, .. } = &smooth.basis else {
                 continue;
             };
+            let named = |col: usize| (self.ds.headers[col].as_str(), col);
             for axis in crate::smooth::factor_by_level_slope_axes(&self.linear_terms, smooth) {
-                let mut names = [&self.ds.headers[*by_col], &self.ds.headers[axis]];
-                names.sort();
-                let name = names.map(String::as_str).join(":");
-                let slopes = RandomEffectTermSpec::interaction(name, vec![*by_col], vec![axis]);
-                if self.interactions.iter().all(|term| term.name != slopes.name) {
-                    self.interactions.push(slopes);
-                }
+                slopes.push(slopes_per_level(named(*by_col), named(axis)));
             }
+        }
+        for term in slopes {
+            self.push_interaction(term);
         }
     }
 
@@ -785,7 +845,10 @@ impl<Notes: FitNoteSink> TermReader<'_, Notes> {
                 .collect();
             term.beside_levels = !term.numeric_cols.is_empty()
                 && columns.contains(&(term.factor_cols.clone(), Vec::new()));
-            term.parents = parents;
+            // Draws have the mean that the other terms give them. They do not sum to zero.
+            if !term.lenient_unseen {
+                term.parents = parents;
+            }
             let observed = term.observed_cells(self.ds.values.view());
             let cells: Vec<Vec<u64>> = observed.iter().cloned().collect();
             let empty = term.coding(&cells).0.is_empty();
@@ -842,6 +905,17 @@ impl<Notes: FitNoteSink> TermReader<'_, Notes> {
             names.join(", ")
         ));
     }
+}
+
+/// The interaction `x:g`: a slope in the column of `x` for every level of `g`. Each is given by its
+/// name and its place.
+fn slopes_per_level(
+    (group, group_col): (&str, usize),
+    (x, col): (&str, usize),
+) -> RandomEffectTermSpec {
+    let mut names = [group, x];
+    names.sort();
+    RandomEffectTermSpec::interaction(names.join(":"), vec![group_col], vec![col])
 }
 
 /// A product of numbers and of `pi` or `tau`, such as `24`, `2*pi`, `-pi` or `0.5tau`.
@@ -1081,20 +1155,15 @@ fn default_shaped_tensor_margins(
     options.insert("bs".to_string(), format!("[{}]", vec!["ps"; dim].join(", ")));
 }
 
-/// The `(continuous, factor)` operand indices of a two-variable `fs`/`sz`/`re`
-/// factor smooth. `fs`/`sz` need a categorical operand and prefer the second
-/// (`fs(x, g)`); `re` prefers the first, following mgcv's random-slope
-/// spelling `s(g, x, bs="re")`, and treats the first operand as the grouping
-/// variable when neither is categorical. `None` when `fs`/`sz` has no
-/// categorical operand.
-fn factor_smooth_operands(type_name: &str, cols: [usize; 2], ds: &Dataset) -> Option<(usize, usize)> {
-    let categorical =
-        cols.map(|col| matches!(ds.column_kinds.get(col), Some(ColumnKindTag::Categorical)));
-    if type_name == "re" {
-        Some(if !categorical[0] && categorical[1] { (0, 1) } else { (1, 0) })
-    } else if categorical[1] {
+/// The `(continuous, factor)` operand indices of a two-variable `fs` or `sz`
+/// factor smooth, or `None` when neither variable is categorical. When both
+/// are, the second is the factor, as in `fs(x, g)`.
+fn factor_smooth_operands(cols: [usize; 2], ds: &Dataset) -> Option<(usize, usize)> {
+    let is_factor =
+        |col: usize| matches!(ds.column_kinds.get(col), Some(ColumnKindTag::Categorical));
+    if is_factor(cols[1]) {
         Some((0, 1))
-    } else if categorical[0] {
+    } else if is_factor(cols[0]) {
         Some((1, 0))
     } else {
         None
@@ -1106,7 +1175,7 @@ fn factor_smooth_operands(type_name: &str, cols: [usize; 2], ds: &Dataset) -> Op
 ///
 /// A categorical column holds level codes whose order and spacing are
 /// arbitrary, so a smooth over it is meaningless. The only smooths that take
-/// a categorical operand are the factor smooths (`fs`, `sz`, `re`), and only
+/// a categorical operand are the factor smooths (`fs`, `sz`), and only
 /// in their factor slot; a categorical `by=` is removed from `vars` before
 /// this runs and stays valid.
 fn reject_categorical_smooth_coordinates(
@@ -1119,8 +1188,8 @@ fn reject_categorical_smooth_coordinates(
 ) -> Result<(), TermBuilderError> {
     let type_name = bases::smooth_basis_name(kind, cols.len(), options);
     let factor_slot = match cols {
-        [first, second] if matches!(type_name.as_str(), "fs" | "sz" | "re") => {
-            factor_smooth_operands(&type_name, [*first, *second], ds).map(|(_, factor)| factor)
+        [first, second] if matches!(type_name.as_str(), "fs" | "sz") => {
+            factor_smooth_operands([*first, *second], ds).map(|(_, factor)| factor)
         }
         _ => None,
     };

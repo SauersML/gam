@@ -16,6 +16,12 @@
   differ, and that of `x` whether their average slope is zero.
   **Breaking:** `linear(x:g, double_penalty=false)` is refused when `g` is a factor.
 
+- **`s(x, g, bs="re")` is `group(g)` and random slopes `g:x`.** Each has its own ridge, summary row and
+  p-value. With `group(g)` in the formula as well, as the docs advised, the random intercept was in the
+  model twice and its two ridges could not be told apart. It is now there once. The slopes are measured
+  from the mean of `x` instead of the middle of its range.
+  **Breaking:** `by=` is refused with `bs="re"`.
+
 - **`y ~ g*h` fits when a combination of levels has no rows.** Such a combination, or a control group
   with dose 0 in `y ~ g + dose:g`, got a column of zeros, and the whole fit was refused for it. It now
   gets no coefficient, and a warning names it.

@@ -1496,8 +1496,8 @@ fn parse_smooth(
     if let Some(by) = options.get_mut("by") {
         *by = column_name(by, raw)?;
     }
-    // One factor with `bs="re"` is a random intercept; `s(x, g, bs="re")` is a
-    // random slope and stays a smooth.
+    // One factor with `bs="re"` is a random intercept. `s(x, g, bs="re")` has a random slope as
+    // well; which variable is the factor is known only with the data.
     if let ([group], Some("re")) = (
         vars.as_slice(),
         options.get("bs").map(|bs| bs.to_ascii_lowercase()).as_deref(),

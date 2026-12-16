@@ -389,31 +389,6 @@ mod tests {
                 );
             }
         }
-
-        // The random line carries `x` itself, so its slope columns have degree one; the penalties
-        // do not move.
-        let reference = build(&data, factor_smooth(FactorSmoothFlavour::Re, 1.0));
-        for factor in FACTORS {
-            let what = format!("re factor={factor:e}");
-            let line = factor_smooth(FactorSmoothFlavour::Re, factor);
-            let actual = build(&rescaled(&data, 0, factor), line);
-            let mut design = actual.design.to_dense();
-            for slope in (1..design.ncols()).step_by(2) {
-                design.column_mut(slope).mapv_inplace(|value| value / factor);
-            }
-            assert_close(&design, &reference.design.to_dense(), 2e-9, &what);
-            assert_same_penalties(
-                &actual.active_penalties,
-                &reference.active_penalties,
-                2e-10,
-                &what,
-            );
-            assert_eq!(
-                joint_unpenalized_dim(actual.dim, &actual.active_penalties),
-                0,
-                "{what}: the ridges must be full rank together"
-            );
-        }
     }
 
     #[test]

@@ -2886,9 +2886,6 @@ pub(crate) fn random_effect_group_columns(
     for spec in specs {
         for term in &spec.smooth_terms {
             collect_per_level_curve_group_cols(&term.basis, &mut per_level_curve_cols);
-            // `s(x, g, bs="re")` is a smooth term with a `FactorSmooth { flavour: Re }`
-            // basis, not a `random_effect_terms` entry (#2365).
-            lenient_cols.extend(re_factor_smooth_group_col(&term.basis));
         }
         lenient_cols.extend(
             spec.random_effect_terms
@@ -2965,23 +2962,6 @@ pub(crate) fn unseen_numeric_factor_levels(
     out
 }
 
-/// The grouping column of a random-slope factor smooth (`s(x, g, bs="re")`),
-/// unwrapped through a `by=` (#2365). `None` for every
-/// other basis: only the `Re` flavour is a genuine random effect under the
-/// held-out-group contract — `fs`/`sz` estimate a per-level deviation
-/// function, so an unseen level has no zero-deviation population fallback and
-/// stays strict, exactly like a fixed categorical factor (#2102/#2137).
-fn re_factor_smooth_group_col(basis: &gam_terms::smooth::SmoothBasisSpec) -> Option<usize> {
-    use gam_terms::smooth::{FactorSmoothFlavour, SmoothBasisSpec};
-    match basis {
-        SmoothBasisSpec::FactorSmooth { spec } => {
-            matches!(spec.flavour, FactorSmoothFlavour::Re).then_some(spec.group_col)
-        }
-        SmoothBasisSpec::ByVariable { inner, .. } => re_factor_smooth_group_col(inner),
-        _ => None,
-    }
-}
-
 /// Collect the factor columns a smooth basis estimates a per-level CURVE for:
 /// a factor `by=` level smooth (`s(x, by=g)`, stored as one `ByVariable`
 /// `Level` term per level) and the `fs`/`sz` factor smooths. None of them has a population
@@ -2995,7 +2975,7 @@ fn collect_per_level_curve_group_cols(
     basis: &gam_terms::smooth::SmoothBasisSpec,
     out: &mut HashSet<usize>,
 ) {
-    use gam_terms::smooth::{ByVariableSpec, FactorSmoothFlavour, SmoothBasisSpec};
+    use gam_terms::smooth::{ByVariableSpec, SmoothBasisSpec};
     match basis {
         SmoothBasisSpec::ByVariable {
             inner, by_col, by, ..
@@ -3006,9 +2986,7 @@ fn collect_per_level_curve_group_cols(
             collect_per_level_curve_group_cols(inner, out);
         }
         SmoothBasisSpec::FactorSmooth { spec } => {
-            if !matches!(spec.flavour, FactorSmoothFlavour::Re) {
-                out.insert(spec.group_col);
-            }
+            out.insert(spec.group_col);
         }
         // Leaf bases read no grouping column. Enumerated rather than
         // wildcarded so a newly added per-level basis breaks this match

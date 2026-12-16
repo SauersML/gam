@@ -136,7 +136,7 @@ fn compare_smooth_ownership_priority(
 /// level gate #1276). The sz block is self-identified by its own sum-to-zero
 /// contrast + penalty, so it needs no owner block.
 ///
-/// This is specific to the `Sz` flavour: `Fs`/`Re` random-effect factor smooths
+/// This is specific to the `Sz` flavour: the random curves of `Fs`
 /// carry a non-zero group mean that genuinely overlaps a shared `s(x)`, so their
 /// deliberate `s(x) + fs` residualization (#978) is preserved.
 fn factor_sum_to_zero_group_col(term: &SmoothTermSpec) -> Option<usize> {

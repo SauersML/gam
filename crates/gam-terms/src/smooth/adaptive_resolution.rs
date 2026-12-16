@@ -15,7 +15,7 @@
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, CowArray, Ix2};
 use serde::{Deserialize, Serialize};
 
-use super::{ByVariableSpec, FactorSmoothFlavour, SmoothBasisSpec};
+use super::{ByVariableSpec, SmoothBasisSpec};
 use crate::basis::{
     BSplineKnotPlacement, BSplineKnotSpec, CenterStrategy, DuchonNullspaceOrder,
     OneDimensionalBoundary, SPHERICAL_HARMONIC_MAX_DEGREE, SphereMethod, center_strategy_is_auto,
@@ -415,9 +415,7 @@ pub fn adaptive_resolution_of(basis: &SmoothBasisSpec) -> Option<AdaptiveResolut
             ) => Some(AdaptiveResolution::PeriodicBasis(*num_basis)),
             _ => None,
         },
-        B::FactorSmooth { spec }
-            if spec.adaptive && !matches!(spec.flavour, FactorSmoothFlavour::Re) =>
-        {
+        B::FactorSmooth { spec } if spec.adaptive => {
             match &spec.marginal.knotspec {
                 BSplineKnotSpec::Generate {
                     num_internal_knots, ..

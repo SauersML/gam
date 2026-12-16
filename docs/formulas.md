@@ -238,13 +238,15 @@ y ~ s(time, subject, bs="fs")           # partial-pooling random smooths
 y ~ fs(time, subject)                    # alias for bs="fs"
 y ~ s(time) + s(subject, time, bs="sz") # sum-to-zero factor deviations
 y ~ sz(subject, time)                    # alias for bs="sz"
-y ~ group(subject) + s(subject, time, bs="re")  # random intercept + slope
+y ~ time + s(time, subject, bs="re")     # random intercept + slope around a common line
 ```
 
 `group(g)` and `s(g, bs="re")` add a random intercept per level of the
-grouping column. The column may be string- or integer-valued. Random slopes are
-supported with `s(x, group, bs="re")`, usually paired with `group(group)` for
-random intercepts.
+grouping column. The column may be string- or integer-valued. `s(x, g, bs="re")`
+adds that random intercept, unless the formula has it already, and a random slope
+in `x` for each level. The two have a ridge and a summary row each: `g` and `g:x`.
+Unlike the slopes of `x:g`, these are draws from a population: a new group is
+predicted with the average line.
 
 ### How categorical terms are estimated {#factor-terms}
 

@@ -100,18 +100,29 @@ impl RandomEffectTermSpec {
         self.factor_cols.iter().map(|&col| gam_data::canonical_level_bits(row[col])).collect()
     }
 
-    /// The cells with an effect that the data can tell: the product of the numeric columns is not
-    /// zero in all of their rows or, where the cells have effects of their own, not constant.
+    /// What the slopes of the cells are measured from, for the product of the numeric columns in
+    /// the rows of a fit ([`FrozenCells::center`]).
+    fn center_of(&self, products: &Array1<f64>) -> f64 {
+        if self.beside_levels { products.mean().unwrap_or(0.0) } else { 0.0 }
+    }
+
+    /// The cells with an effect that the data can tell. A cell where the product of the numeric
+    /// columns is always at the center has none. Nor has one where it is constant, if the cell
+    /// also has an effect of its own, unless the effects are draws: then both have a share in it.
     pub(crate) fn observed_cells(&self, data: ArrayView2<'_, f64>) -> BTreeSet<Vec<u64>> {
+        let product = |row: ArrayView1<'_, f64>| -> f64 {
+            self.numeric_cols.iter().map(|&col| row[col]).product()
+        };
+        let products: Array1<f64> = data.outer_iter().map(product).collect();
+        let center = self.center_of(&products);
         let mut first_product = BTreeMap::new();
         let mut observed = BTreeSet::new();
-        for row in data.outer_iter() {
+        for (row, &product) in data.outer_iter().zip(&products) {
             let cell = self.cell(row);
-            let product: f64 = self.numeric_cols.iter().map(|&col| row[col]).product();
-            let without_effect = if self.beside_levels {
+            let without_effect = if self.beside_levels && !self.lenient_unseen {
                 *first_product.entry(cell.clone()).or_insert(product)
             } else {
-                0.0
+                center
             };
             if product != without_effect {
                 observed.insert(cell);
@@ -266,10 +277,7 @@ pub fn build_random_effect_block(
     let frozen = match &spec.frozen {
         Some(frozen) => frozen.clone(),
         None => {
-            let center = match &product {
-                Some(product) if spec.beside_levels => product.mean().unwrap_or(0.0),
-                _ => 0.0,
-            };
+            let center = product.as_ref().map_or(0.0, |product| spec.center_of(product));
             FrozenCells {
                 cells: spec.observed_cells(data).into_iter().collect(),
                 center,

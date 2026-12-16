@@ -213,8 +213,6 @@ fn factor_smooth_forms_route_to_new_termspec_variants() {
         }
     ));
 
-    // `bs=re` is a parametric random intercept + slope with no basis dimension,
-    // so the builder refuses `k=` for it; the flavour is selected without one.
     let parsed = parse_formula("y ~ s(fac, x, bs=re)").unwrap();
     let spec = build_termspec(
         &parsed.terms,
@@ -223,15 +221,8 @@ fn factor_smooth_forms_route_to_new_termspec_variants() {
         &mut notes,
     )
     .unwrap();
-    assert!(matches!(
-        spec.smooth_terms[0].basis,
-        SmoothBasisSpec::FactorSmooth {
-            spec: gam::smooth::FactorSmoothSpec {
-                flavour: FactorSmoothFlavour::Re,
-                ..
-            }
-        }
-    ));
+    let names: Vec<&str> = spec.random_effect_terms.iter().map(|term| term.name.as_str()).collect();
+    assert_eq!(names, ["fac", "fac:x"], "a random intercept and a random slope");
 }
 
 #[test]

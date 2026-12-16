@@ -1174,10 +1174,7 @@ mod factor_smooth_heldout_group_tests {
         }
     }
 
-    fn factor_smooth_term(
-        flavour: FactorSmoothFlavour,
-        frozen: Option<Vec<u64>>,
-    ) -> SmoothTermSpec {
+    fn factor_smooth_term(frozen: Option<Vec<u64>>) -> SmoothTermSpec {
         SmoothTermSpec {
             frozen_parametric_residualization: None,
             name: "fs_heldout".to_string(),
@@ -1186,7 +1183,7 @@ mod factor_smooth_heldout_group_tests {
                     feature_col: 0,
                     group_col: 1,
                     marginal: pinned_marginal(),
-                    flavour,
+                    flavour: FactorSmoothFlavour::Fs,
                     group_frozen_levels: frozen,
                     adaptive: false,
                 },
@@ -1201,43 +1198,13 @@ mod factor_smooth_heldout_group_tests {
         FROZEN_01.iter().map(|v| v.to_bits()).collect()
     }
 
-    /// #2365: in the frozen (predict/replay) context, a `bs="re"` row whose
-    /// group is outside the training vocabulary must build with an all-zero
-    /// row — zero fitted deviation, population prediction — instead of
-    /// erroring before the random-effect operator can apply its held-out-group
-    /// contract.
-    #[test]
-    fn re_heldout_group_row_is_zero_deviation() {
-        let data = array![[0.1, 0.0], [0.5, 1.0], [0.9, 7.0]];
-        let term = factor_smooth_term(FactorSmoothFlavour::Re, Some(frozen_bits()));
-        let mut workspace = BasisWorkspace::default();
-        let build = build_single_local_smooth_term(data.view(), &term, &mut workspace)
-            .expect("a held-out group must not fail the bs=\"re\" design build");
-        let dense = build
-            .design
-            .try_to_dense_by_chunks("heldout test")
-            .expect("dense");
-        assert!(
-            dense.row(2).iter().all(|&v| v == 0.0),
-            "unseen-group row must carry zero deviation across every group block, got {:?}",
-            dense.row(2)
-        );
-        assert!(
-            dense.row(0).iter().any(|&v| v != 0.0) && dense.row(1).iter().any(|&v| v != 0.0),
-            "in-vocabulary rows must still populate their group blocks"
-        );
-    }
-
     /// The `fs` flavour estimates a per-level deviation FUNCTION — an unseen
     /// level has no zero-deviation population fallback — so the frozen-context
     /// build must stay strict (#2102/#2137 must not regress through #2365).
     #[test]
     fn fs_heldout_group_stays_strict() {
         let data = array![[0.1, 0.0], [0.5, 1.0], [0.9, 7.0]];
-        let term = factor_smooth_term(
-            FactorSmoothFlavour::Fs,
-            Some(frozen_bits()),
-        );
+        let term = factor_smooth_term(Some(frozen_bits()));
         let mut workspace = BasisWorkspace::default();
         let err = match build_single_local_smooth_term(data.view(), &term, &mut workspace) {
             Ok(_) => panic!("fs must reject an unseen grouping level"),

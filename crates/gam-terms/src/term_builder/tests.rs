@@ -1386,14 +1386,13 @@ fn factor_smooth_spec_for(formula: &str, ds: &Dataset) -> FactorSmoothSpec {
     spec.clone()
 }
 
-/// The curves of `fs` and the slopes of `re` are draws from a prior, so the score
-/// tests of the other terms keep that prior; the deviations of `sz` are fixed.
+/// The curves of `fs` are draws from a prior, so the score tests of the other
+/// terms keep that prior; the deviations of `sz` are fixed.
 #[test]
 fn factor_smooths_drawn_from_a_prior_are_exchangeable() {
     let ds = continuous_x_factor_dataset(180, 4);
     for (formula, drawn) in [
         ("y ~ s(x, g, bs=fs, k=8)", true),
-        ("y ~ s(x, g, bs=re)", true),
         ("y ~ s(x, g, bs=sz, k=8)", false),
     ] {
         let terms = build_formula(formula, &ds);
@@ -1447,6 +1446,39 @@ fn sz_has_a_curvature_penalty_per_level_and_the_pooled_ridges_of_fs() {
 
 fn factor_dataset_l3() -> Dataset {
     curve_and_factor(&["a", "b", "c"], (0..30).map(|i| (i as f64 / 29.0, i % 3)))
+}
+
+/// `s(x, g, bs="re")` is a random intercept and a random slope, each with a ridge of its own. The
+/// intercept is `group(g)`, which the formula may also have. A group that the fit never saw has
+/// neither (#2365).
+#[test]
+fn a_random_line_is_a_random_intercept_and_a_random_slope() {
+    let ds = factor_dataset_l3();
+    let (design, frozen) = fitted_and_frozen("y ~ s(x, g, bs=re)", &ds);
+    let names: Vec<&str> =
+        design.random_effect_ranges.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["g", "g:x"]);
+    assert_eq!(design.exchangeable_ranges, [1..4, 4..7]);
+    assert_eq!(design.penalties.len(), 2);
+    for formula in ["y ~ s(g, x, bs=re)", "y ~ group(g) + s(x, g, bs=re)"] {
+        let (same, _) = fitted_and_frozen(formula, &ds);
+        assert_eq!(same.design.to_dense(), design.design.to_dense(), "{formula}");
+    }
+    // Without text the first variable is the group, and `+ year` is a slope and not its levels.
+    let rows = (0..30).map(|i| vec![0.0, f64::from(2000 + i % 3), f64::from(i) / 29.0]);
+    let numbered = continuous_dataset(&["y", "year", "x"], rows.collect());
+    let (with_trend, _) = fitted_and_frozen("y ~ year + s(year, x, bs=re)", &numbered);
+    assert_eq!(with_trend.exchangeable_ranges.len(), 2);
+    // A group with one row has a slope of its own too: it is a draw like the others.
+    let single = curve_and_factor(&["a", "b", "c"], (0..21).map(|i| (i as f64, i.min(2))));
+    let (sparse, _) = fitted_and_frozen("y ~ s(x, g, bs=re)", &single);
+    assert_eq!(sparse.exchangeable_ranges, [1..4, 4..7]);
+    let held_out = ndarray::array![[0.0, 0.7, 7.0]];
+    let row = crate::smooth::build_term_collection_design(held_out.view(), &frozen)
+        .expect("a held-out group is predicted from the other terms")
+        .design
+        .to_dense();
+    assert_eq!(row.row(0).to_vec(), [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
 }
 
 /// #2791: `bs='re'` is a random intercept and slope. It has no spline, so an option that shapes
@@ -2521,7 +2553,7 @@ fn prediction_design_matches_full_build_without_realizing_penalties() {
     }
 }
 
-const PREDICTED_TERMS: [&str; 22] = [
+const PREDICTED_TERMS: [&str; 24] = [
     "s(x) + g",
     "x + s(x) + s(z)",
     "s(x, double_penalty=true)",
@@ -2543,6 +2575,8 @@ const PREDICTED_TERMS: [&str; 22] = [
     "g + s(x, by=g)",
     "s(x, g, bs=fs)",
     "s(x, g, bs=re)",
+    "x*g + z:g",
+    "x + s(x, by=g)",
     "s(x) + s(g, x, bs=sz)",
 ];
 

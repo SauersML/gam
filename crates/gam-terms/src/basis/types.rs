@@ -1628,7 +1628,7 @@ pub enum BasisMetadata {
         radians: bool,
     },
     /// The marginal B-spline and the levels of a factor smooth
-    /// (`s(x, g, bs="fs"|"sz"|"re")`).
+    /// (`s(x, g, bs="fs"|"sz")`).
     FactorSmooth {
         feature_col: usize,
         group_col: usize,

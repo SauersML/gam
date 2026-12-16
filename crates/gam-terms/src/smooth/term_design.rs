@@ -276,15 +276,13 @@ pub fn term_collection_has_nonzero_anchor(spec: &TermCollectionSpec) -> bool {
         .any(|term| any_boundary_conditions(&term.basis, &|ends| ends.has_nonzero_anchor()))
 }
 
-/// Whether the coefficients of each level are a draw from the fitted prior: the
-/// curves of `fs` and the slopes of `re`. The deviations of `sz` and the level
-/// slopes of a factor-by smooth sum to zero over the levels and are fixed.
+/// Whether the coefficients of each level are a draw from the fitted prior, as
+/// the curves of `fs` are. The deviations of `sz` sum to zero over the levels
+/// and are fixed.
 fn smooth_levels_are_exchangeable(basis: &SmoothBasisSpec) -> bool {
     match basis {
         SmoothBasisSpec::ByVariable { inner, .. } => smooth_levels_are_exchangeable(inner),
-        SmoothBasisSpec::FactorSmooth { spec } => {
-            matches!(spec.flavour, FactorSmoothFlavour::Fs | FactorSmoothFlavour::Re)
-        }
+        SmoothBasisSpec::FactorSmooth { spec } => matches!(spec.flavour, FactorSmoothFlavour::Fs),
         _ => false,
     }
 }

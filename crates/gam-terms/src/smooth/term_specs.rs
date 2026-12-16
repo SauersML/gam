@@ -173,8 +173,7 @@ pub enum SmoothBasisSpec {
         feature_col: usize,
         spec: BSplineBasisSpec,
     },
-    /// Factor-smooth interaction families (`bs="fs"`, `bs="sz"`) and
-    /// random slopes (`bs="re"`).
+    /// Factor-smooth interaction families (`bs="fs"`, `bs="sz"`).
     FactorSmooth { spec: FactorSmoothSpec },
     ThinPlate {
         feature_cols: Vec<usize>,
@@ -367,7 +366,6 @@ pub enum FactorSmoothFlavour {
     /// Random factor smooth (`bs='fs'`).
     Fs,
     Sz,
-    Re,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -6132,7 +6130,7 @@ fn factor_smooth_null_component_penalties(
         .collect()
 }
 
-/// Build a factor smooth: `bs="fs"`, `"sz"` or `"re"`.
+/// Build a factor smooth: `bs="fs"` or `"sz"`.
 ///
 /// Every flavour repeats one marginal design `B` in the covariate over the
 /// levels of the factor, through a coding matrix `C` with one row per level.
@@ -6145,7 +6143,6 @@ fn factor_smooth_null_component_penalties(
 /// |---|---|---|---|
 /// | `fs` | `I` | spline | curvature and null components, summed |
 /// | `sz` | `[I; −1ᵀ]` | spline | curvature per level, null components summed |
-/// | `re` | `I` | `[1, x − c]` | one ridge per column |
 ///
 /// `sz` takes the last level as minus the sum of the others, so the curves sum
 /// to zero at every covariate value. Its levels have one curvature λ each
@@ -6158,12 +6155,6 @@ fn factor_smooth_null_component_penalties(
 /// levels and the spread of the slopes are different variances; the split is
 /// made in function space, so it does not depend on the coefficient chart.
 ///
-/// `re` uses the model matrix of `(1 + x | g)` rather than a degree-one spline,
-/// which is not that matrix outside its boundary knots. Its identity penalties
-/// are the function penalty: `c` is the midpoint of the domain, where the
-/// constant and the slope are orthogonal, and the scale of each is absorbed by
-/// its λ.
-///
 /// The levels are read from the data at the fit and frozen in the metadata. A
 /// prediction leaves out the penalties, which its design does not need.
 pub(crate) fn build_factor_smooth(
@@ -6173,7 +6164,7 @@ pub(crate) fn build_factor_smooth(
     workspace: &mut crate::basis::BasisWorkspace,
     realize_penalties: bool,
 ) -> Result<LocalSmoothTermBuild, BasisError> {
-    use FactorSmoothFlavour::{Fs, Re, Sz};
+    use FactorSmoothFlavour::{Fs, Sz};
     let FactorSmoothSpec { feature_col, group_col, .. } = *spec;
     if feature_col >= data.ncols() || group_col >= data.ncols() {
         crate::bail_dim_basis!(
@@ -6243,21 +6234,12 @@ pub(crate) fn build_factor_smooth(
     };
 
     let n = data.nrows();
-    let base = if matches!(spec.flavour, Fs | Sz) {
-        marginal
-            .design
-            .try_to_dense_by_chunks("factor smooth marginal")
-            .map_err(BasisError::InvalidInput)?
-    } else {
-        let center = factor_smooth_marginal_center(&marginal.metadata);
-        let slope = data
-            .column(feature_col)
-            .mapv(|x| x - center)
-            .insert_axis(Axis(1));
-        ndarray::concatenate![Axis(1), Array2::<f64>::ones((n, 1)), slope]
-    };
+    let base = marginal
+        .design
+        .try_to_dense_by_chunks("factor smooth marginal")
+        .map_err(BasisError::InvalidInput)?;
     let coding = match spec.flavour {
-        Fs | Re => Array2::eye(n_levels),
+        Fs => Array2::eye(n_levels),
         Sz => {
             let mut coding = Array2::<f64>::zeros((n_levels, n_levels - 1));
             coding.diag_mut().fill(1.0);
@@ -6271,12 +6253,7 @@ pub(crate) fn build_factor_smooth(
     for (i, mut row) in design.outer_iter_mut().enumerate() {
         let bits = gam_data::canonical_level_bits(data[[i, group_col]]);
         let Some(level) = levels.iter().position(|b| *b == bits) else {
-            // A new group of a random effect has no deviation: its row stays
-            // zero and predicts the population curve (#2365). A new level of
-            // the other flavours has no curve to evaluate.
-            if matches!(spec.flavour, Re) && spec.group_frozen_levels.is_some() {
-                continue;
-            }
+            // A new level has no curve to evaluate.
             return Err(BasisError::InvalidInput(format!(
                 "factor smooth term '{term_name}' saw an unseen grouping level at row {}",
                 i + 1
@@ -6307,7 +6284,7 @@ pub(crate) fn build_factor_smooth(
     };
     let mut dropped_penalties = Vec::new();
     let summed = quadratic(coding.clone())?;
-    if realize_penalties && matches!(spec.flavour, Fs | Sz) {
+    if realize_penalties {
         let over_levels = if matches!(spec.flavour, Sz) {
             let levels = coding.outer_iter().map(|level| level.insert_axis(Axis(0)).to_owned());
             levels.map(quadratic).collect::<Result<Vec<_>, _>>()?
@@ -6339,12 +6316,6 @@ pub(crate) fn build_factor_smooth(
             }
         }
         dropped_penalties = marginal.dropped_penalties;
-    } else if realize_penalties {
-        for column in 0..p {
-            let mut ridge = Array2::<f64>::zeros((1, p));
-            ridge[[0, column]] = 1.0;
-            penalize(&summed, &quadratic(ridge)?, PenaltySource::Primary, 1.0);
-        }
     }
     let filtered = crate::basis::filter_penalty_candidates(candidates)?;
     dropped_penalties.extend(filtered.dropped);
@@ -6358,17 +6329,6 @@ pub(crate) fn build_factor_smooth(
         metadata,
         linear_constraints: None,
     })
-}
-
-/// Midpoint `c` of a factor smooth's frozen marginal domain `[a, b]`, the
-/// centering point of the `re` column `x − c`.
-fn factor_smooth_marginal_center(metadata: &BasisMetadata) -> f64 {
-    match metadata {
-        BasisMetadata::BSpline1D { knots, .. } if !knots.is_empty() => {
-            0.5 * (knots[0] + knots[knots.len() - 1])
-        }
-        _ => 0.0,
-    }
 }
 
 /// Resolve the grouping levels for a factor smooth: replay the frozen level
