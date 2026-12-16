@@ -1604,7 +1604,6 @@ fn hermite_he(n: usize, x: f64) -> f64 {
     current
 }
 
-
 /// Canonical log-space survival evaluator: returns `ln S(μ,σ)` with its routing
 /// mode. This is the log-domain twin of [`survival_posterior_mean`].
 ///
@@ -3448,7 +3447,7 @@ fn strongly_log_concave_half_line_log_integral(
 type LinkGapJet = (f64, f64, f64);
 
 /// `Var[p(η)]` for `η ~ N(mu, sigma²)` and an increasing inverse link `p`
-/// whose values `p` and `1 − p` are both log-concave (logit, probit, cloglog).
+/// whose values `p` and `1 − p` are both log-concave (probit, cloglog).
 ///
 /// The raw-moment form `E[p²] − E[p]²` cancels catastrophically once the
 /// posterior SD of `p` falls below `√ε` of its mean — exactly the saturated
@@ -3504,25 +3503,6 @@ fn log_concave_link_posterior_variance(
     second - first * first
 }
 
-/// [`LinkGapJet`] of the logistic `σ` about `mu`, from
-/// `σ(x) − σ(mu) = σ(x)σ(mu)(e^{−mu} − e^{−x})` with every factor kept in the
-/// log domain (`ln σ(z) = −softplus(−z)`), `σ′ = σ(x)σ(−x)` and
-/// `σ″/σ′ = 1 − 2σ(x) = −tanh(x/2)`.
-#[inline]
-fn logit_gap_jet(mu: f64, u: f64) -> LinkGapJet {
-    use gam_math::special::softplus;
-    let x = mu + u;
-    let log_gap = if u > 0.0 {
-        -softplus(-x) - softplus(mu) + (-(-u).exp_m1()).ln()
-    } else if u < 0.0 {
-        -softplus(-mu) - softplus(x) + (-(u).exp_m1()).ln()
-    } else {
-        f64::NEG_INFINITY
-    };
-    let log_rate = -softplus(-x) - softplus(x) - log_gap;
-    (log_gap, log_rate, -u.signum() * (0.5 * x).tanh() - log_rate.exp())
-}
-
 /// [`LinkGapJet`] of `Φ` about `mu`, taking the difference on whichever tail
 /// keeps both probabilities away from `1` so it retains full relative
 /// precision; `Φ′ = φ` and `φ′/φ = −x`.
@@ -3566,13 +3546,9 @@ fn cloglog_gap_jet(mu: f64, u: f64) -> LinkGapJet {
 }
 
 /// Posterior mean and variance of `σ(η)`, `η ~ N(eta, se_eta²)`.
-///
-/// The mean is the integral used for the posterior-mean prediction itself,
-/// so the two agree; the variance is the central-moment lobe integral of
-/// `log_concave_link_posterior_variance`.
 pub fn logit_posterior_meanvariance(eta: f64, se_eta: f64) -> Result<(f64, f64), EstimationError> {
     let (mean, _) = logit_posterior_meanwith_deriv(eta, se_eta)?;
-    let var = log_concave_link_posterior_variance(se_eta, 0.0, |u| logit_gap_jet(eta, u));
+    let var = logit_posterior_variance(eta, se_eta)?;
     // `E[σ(η)]` averages values in `[0, 1]`; projecting the ~1e-12-accurate
     // integral onto that support can only move it toward the true value.
     Ok((mean.clamp(0.0, 1.0), var))

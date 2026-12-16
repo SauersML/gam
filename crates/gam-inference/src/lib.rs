@@ -30,10 +30,7 @@ pub use gam_terms::inference::lawley;
 pub use hmc_io as hmc;
 pub mod model_comparison;
 pub mod partial_dependence;
-// #1521: pg_gate_evidence/pg_moments descended into gam-solve (reached downward
-// by gam_sae::structure_harvest); re-exported here so `gam::inference::{
-// pg_gate_evidence, pg_moments}` resolves unchanged.
-pub use gam_solve::inference::{pg_gate_evidence, pg_moments};
+pub use gam_solve::inference::pg_moments;
 pub mod gpu_polya_gamma;
 pub mod polya_gamma;
 pub mod posterior;
@@ -44,11 +41,6 @@ pub use gam_models::inference::{
 pub use gam_terms::inference::formula_dsl;
 pub mod probability;
 pub mod quadrature;
-// `residual_factor` descended into gam-solve (#1521): the structured-residual
-// covariance estimator (#974) whose deps are all ≤ gam-solve (`gam_problem::RowMetric`
-// + `gam-linalg`). Re-exported here so `gam::inference::residual_factor` (named by
-// `tests/identifiability/misc/structured_residual_974.rs`) resolves unchanged.
-pub use gam_solve::inference::residual_factor;
 pub mod rho_posterior;
 pub use gam_solve::inference::riesz;
 pub use gam_solve::row_sampling_measure as row_measure;

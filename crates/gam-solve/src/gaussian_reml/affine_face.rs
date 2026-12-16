@@ -65,7 +65,6 @@ impl AffineFaceReml {
             tangent_design.view(),
             response.view(),
             tangent_penalty.view(),
-            None,
             Some(weights),
             None,
         )?;

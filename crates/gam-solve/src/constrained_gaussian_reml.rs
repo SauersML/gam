@@ -1124,7 +1124,7 @@ mod tests {
         // cache directly so this oracle also covers classification of its raw
         // penalty spectrum, independently of the affine-profile machinery.
         let cache = crate::gaussian_reml::gaussian_reml_eigen_cache_from_lower(
-            gram.clone(), penalty.view(), None, 0,
+            gram.clone(), penalty.view(), 0,
         )
         .unwrap();
         let constraints =

@@ -1,4 +1,4 @@
-use gam::gaussian_reml::{gaussian_reml_closed_form, gaussian_reml_closed_form_with_nullspace_dim, gaussian_reml_multi_closed_form};
+use gam::gaussian_reml::{gaussian_reml_closed_form, gaussian_reml_multi_closed_form};
 use ndarray::{Array1, Array2};
 
 fn fixture() -> (Array2<f64>, Array1<f64>, Array2<f64>) {
@@ -68,21 +68,3 @@ fn closed_form_multi_output_pools_shared_lambda_and_coefficients() {
     assert!(multi.reml_grad_lambda.abs() < 1e-6);
     assert!(multi.reml_hess_lambda.is_finite());
 }
-
-#[test]
-fn closed_form_accepts_and_validates_penalty_nullspace() {
-    let (x, y, s) = fixture();
-    gaussian_reml_closed_form_with_nullspace_dim(x.view(), y.view(), s.view(), Some(0), None, None)
-        .expect("matching nullspace dimension");
-    let err = gaussian_reml_closed_form_with_nullspace_dim(
-        x.view(),
-        y.view(),
-        s.view(),
-        Some(1),
-        None,
-        None,
-    )
-    .expect_err("mismatched nullspace dimension should fail");
-    assert!(format!("{err:?}").contains("nullspace mismatch"));
-}
-
