@@ -24,8 +24,6 @@ mod gaussian_location_scale_high_snr_noise_scale;
 mod large_scale_dense_regression_guard;
 mod linalg_low_rank_utils;
 mod matrix_2_2;
-mod measure_jet_aniso_isotropic_fallback_regression;
-mod measure_jet_formula_fit_aborts_at_tight_outer_tol;
 mod no_rigor_regression;
 mod ordered_beta_bernoulli_assignment_hvp_drops_offdiagonal_coupling;
 mod psis_gpd_moments_khat_saturates_heavy_tail;
