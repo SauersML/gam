@@ -1641,12 +1641,18 @@ mod anchored_frame_tests {
                             let (_, gradient_up, _) = order2_at(&up);
                             let (_, gradient_down, _) = order2_at(&down);
                             // A Hessian carries `ε·q²` of rounding here, which the
-                            // narrow stencil would divide by its width.
-                            up[axis] = primaries[axis] + 8.0 * step;
-                            down[axis] = primaries[axis] - 8.0 * step;
-                            let wide = up[axis] - down[axis];
-                            let (_, _, hessian_up) = order2_at(&up);
-                            let (_, _, hessian_down) = order2_at(&down);
+                            // narrow stencil would divide by its width, and varies on
+                            // the slope scale `1/|q|`: wide central differences, with
+                            // their second-order error extrapolated away.
+                            let [near, far] = [8.0, 16.0].map(|widening| {
+                                let mut up = primaries;
+                                let mut down = primaries;
+                                up[axis] += widening * step;
+                                down[axis] -= widening * step;
+                                let width = up[axis] - down[axis];
+                                let (above, below) = (order2_at(&up).2, order2_at(&down).2);
+                                move |a: usize, b: usize| (above[a][b] - below[a][b]) / width
+                            });
                             for other in 0..STATIC_SLOPE_PRIMARIES {
                                 let finite = (gradient_up[other] - gradient_down[other]) / width;
                                 assert!(
@@ -1656,7 +1662,7 @@ mod anchored_frame_tests {
                                 );
                                 for last in 0..STATIC_SLOPE_PRIMARIES {
                                     let finite =
-                                        (hessian_up[other][last] - hessian_down[other][last]) / wide;
+                                        (4.0 * near(other, last) - far(other, last)) / 3.0;
                                     assert!(
                                         close(finite, third[axis][other][last], 5e-6),
                                         "{context}: third [{axis}][{other}][{last}]: analytic {:+.12e} vs central difference {finite:+.12e}",
