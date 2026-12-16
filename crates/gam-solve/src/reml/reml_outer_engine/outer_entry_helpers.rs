@@ -370,8 +370,8 @@ pub(crate) fn profiled_gaussian_residual_dof(
 /// The profiled Gaussian scale `φ̂ = D_p/ν` at an inner mode, with the pieces the criterion's
 /// value and derivatives read.
 ///
-/// `D_p = −2ℓ(β̂) + β̂ᵀS_λβ̂` is the penalized deviance, floored smoothly and relative to the
-/// response's own deviance scale ([`crate::estimate::smooth_floor_dp`]), and `ν = n − M_p` is the
+/// `D_p = −2ℓ(β̂) + β̂ᵀS_λβ̂` is the penalized deviance, floored smoothly at
+/// its own rounding ([`crate::estimate::smooth_floor_dp`]), and `ν = n − M_p` is the
 /// residual degrees of freedom the scale is estimated from.
 pub(crate) struct ProfiledGaussianScale {
     /// `D_p` before the floor, which the ρ audit reports beside the floored value.
