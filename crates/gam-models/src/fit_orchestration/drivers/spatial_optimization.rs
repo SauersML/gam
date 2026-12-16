@@ -2298,14 +2298,12 @@ fn prepare_exact_joint_spatial_route<'d>(
     // the terminal certificate. Search uses the analytic gradient and therefore
     // stops at the third-order family channel; minting alone consumes the
     // fourth-order spatial contractions.
-    let hessian_refusal = ctx.evaluator.psi_hessian_refusal();
-    let analytic_outer_hessian_available = hessian_refusal.is_none()
-        && exact_joint_spatial_outer_hessian_available(&family, baseline_design);
+    let analytic_outer_hessian_available =
+        exact_joint_spatial_outer_hessian_available(&family, baseline_design);
     if !analytic_outer_hessian_available {
         log::debug!(
             "[{label}] no analytic outer Hessian, so the terminal certificate reports its \
-             curvature as unavailable (coord_dim={coord_dim}): {}",
-            hessian_refusal.unwrap_or("the design has no columns")
+             curvature as unavailable (coord_dim={coord_dim}): the design has no columns"
         );
     }
 

@@ -3520,10 +3520,10 @@ where
     // `½log|H|₊` jumps by `½ln σ` where a direction crosses the rounding band.
     // The derivative certificate at ρ̂ describes a smooth criterion only if that
     // rank is the same over the certificate's own Newton step. The rank and the
-    // unidentified directions are published beside that verdict. A Firth fit
-    // prices a structural rank and a sparse Hessian a strict factorization, so
-    // neither has a band to cross and neither publishes a band-identified
-    // subspace.
+    // unidentified directions are published beside that verdict. A sparse Hessian
+    // is priced by a strict factorization and has no band to cross. A Firth fit's
+    // mode moves by its own inner curvature, which the step bounds below do not
+    // describe. Neither publishes a band-identified subspace.
     //
     // The rank certified is the one the criterion's builder published at ρ̂, on
     // the eigenpairs it priced, judged at the PIRLS state it priced them at
@@ -3534,7 +3534,7 @@ where
     // they refuse is published as not evaluated: the root can price modes below
     // the assembled rounding band, which those bounds cannot resolve.
     let identified_subspace = match &pirls_res.stabilizedhessian_transformed {
-        gam_linalg::matrix::SymmetricMatrix::Dense(dense) if !cfg.firth_bias_reduction => 'subspace: {
+        gam_linalg::matrix::SymmetricMatrix::Dense(dense) if !cfg.firth_bias_reduction => {
             let penalty_rank = pirls_res.reparam_result.e_transformed.nrows();
             let qs = &pirls_res.reparam_result.qs;
             let criterion = if final_rho.is_empty() {
@@ -3552,11 +3552,6 @@ where
                     let root_priced = match decision.predicate {
                         super::reml::CriterionRankPredicate::IdentifiedSubspace => false,
                         super::reml::CriterionRankPredicate::RootScale => true,
-                        // Only a Firth term supplies a structural rank, and a Firth
-                        // fit publishes no band-identified subspace.
-                        super::reml::CriterionRankPredicate::StructuralRank => {
-                            break 'subspace None;
-                        }
                     };
                     (
                         super::identified_hessian::FittedHessianSpectrum::from_eigensystem(

@@ -8,31 +8,6 @@
 
 use super::*;
 
-#[test]
-fn firth_hard_pseudo_rank_is_invariant_to_competing_smoothing_strengths() {
-    let design = array![[1.0, 0.0, 0.0]];
-    let weak_penalty = array![[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]];
-    let penalty_root = array![[0.0, 1.0, 0.0], [0.0, 0.0, 0.0]];
-    let structural_rank = super::super::outer_eval::objective::firth_penalized_structural_rank(
-        &design.t().to_owned(),
-        &penalty_root,
-    )
-    .expect("structural span rank");
-    assert_eq!(structural_rank, 2, "a true structural alias must remain absent");
-
-    for dominant_strength in [1.0, 1.0e8, 1.0e13] {
-        let h = array![
-            [dominant_strength, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-            [0.0, 0.0, 0.0]
-        ];
-        let op = DenseSpectralOperator::from_symmetric_with_structural_rank(&h, structural_rank)
-            .expect("hard-pseudo factorization");
-        assert_eq!(op.active_rank(), 2);
-        assert_relative_eq!(op.trace_hinv_product(&weak_penalty), 1.0, epsilon = 1e-12);
-    }
-}
-
 use crate::estimate::smooth_floor_dp;
 use crate::estimate::smoothing_correction::DP_FLOOR;
 use approx::assert_relative_eq;
@@ -2384,7 +2359,8 @@ fn assembled_outer_hessian(
         .map(|score| solution.mode_response_operator().solve(score))
         .collect();
     let corrections = solution.deriv_provider.hessian_derivative_corrections_result(&modes)?;
-    compute_outer_hessian(solution, lambdas, &modes.iter().collect::<Vec<_>>(), &corrections)
+    let modes: Vec<&Array1<f64>> = modes.iter().collect();
+    compute_outer_hessian(solution, lambdas, &modes, &corrections, None)
 }
 
 /// The outer Hessian by its definition: every drift a dense matrix, every trace and solve on its
@@ -3514,6 +3490,7 @@ pub(crate) fn outer_hessian_with_operator_drifts_and_glm_corrections_matches_its
         c_array,
         d_array: Some(d_array),
         x_transformed: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x)),
+        mode_response_rhs: None,
     };
 
     let mut solution = InnerSolution {
@@ -3553,9 +3530,6 @@ pub(crate) fn outer_hessian_with_operator_drifts_and_glm_corrections_matches_its
             ld_s: 0.07,
             b_depends_on_beta: false,
             is_penalty_like: false,
-            firth_g: None,
-            tk_eta_fixed: None,
-            tk_x_fixed: None,
         }],
         ext_coord_pair_fn: Some(Arc::new(|_, _| {
             Ok(HyperCoordPair {
@@ -3635,6 +3609,7 @@ pub(crate) fn outer_hessian_from_the_contracted_psi_hook_matches_the_pair_callba
             x_transformed: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
                 x.clone(),
             )),
+            mode_response_rhs: None,
         };
         let contracted_psi_second_order = with_hook.then(|| {
             Arc::new(move |alpha: &[f64]| {
@@ -3697,9 +3672,6 @@ pub(crate) fn outer_hessian_from_the_contracted_psi_hook_matches_the_pair_callba
                     ld_s: 0.07 * scale,
                     b_depends_on_beta: false,
                     is_penalty_like: false,
-                    firth_g: None,
-                    tk_eta_fixed: None,
-                    tk_x_fixed: None,
                 })
                 .collect(),
             ext_coord_pair_fn: Some(Arc::new(move |i, j| Ok(psi_pair(i, j)))),
@@ -3873,6 +3845,7 @@ pub(crate) fn outer_hessian_on_a_rank_two_penalty_subspace_matches_its_definitio
         c_array,
         d_array: Some(d_array),
         x_transformed: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x)),
+        mode_response_rhs: None,
     };
 
     // Pre-compute log|H_proj|_+ = ln(det(H_proj)) for the correction term.
@@ -3942,6 +3915,7 @@ pub(crate) fn outer_hessian_on_a_penalty_subspace_with_an_extended_coordinate_ma
         c_array,
         d_array: Some(d_array),
         x_transformed: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x)),
+        mode_response_rhs: None,
     };
     let h_proj = h[[1, 1]];
 
@@ -3988,9 +3962,6 @@ pub(crate) fn outer_hessian_on_a_penalty_subspace_with_an_extended_coordinate_ma
             ld_s: 0.07,
             b_depends_on_beta: false,
             is_penalty_like: false,
-            firth_g: None,
-            tk_eta_fixed: None,
-            tk_x_fixed: None,
         }],
         ext_coord_pair_fn: Some(Arc::new(|_, _| {
             Ok(HyperCoordPair {
@@ -4246,9 +4217,6 @@ pub(crate) fn profiled_gaussian_outer_hessian_matches_its_definition_on_every_ba
             ld_s: 0.07,
             b_depends_on_beta: false,
             is_penalty_like: false,
-            firth_g: None,
-            tk_eta_fixed: None,
-            tk_x_fixed: None,
         }],
         ext_coord_pair_fn: Some(Arc::new(move |_, _| {
             Ok(HyperCoordPair {
@@ -4537,18 +4505,7 @@ pub(crate) fn test_reml_laml_evaluate_gaussian_basic() {
 
 #[test]
 pub(crate) fn fixed_dispersion_firth_cost_subtracts_jeffreys_term() {
-    let x = array![[1.0, 0.0], [1.0, 1.0], [1.0, -1.0]];
-    let eta = array![0.0, 0.4, -0.2];
-    let firth_op = std::sync::Arc::new(
-        super::super::RemlState::build_firth_dense_operator_for_link(
-            &gam_problem::InverseLink::Standard(gam_problem::StandardLink::Logit),
-            &x,
-            &eta,
-            ndarray::Array1::ones(x.nrows()).view(),
-        )
-        .expect("firth operator"),
-    );
-    let firth_value = firth_op.jeffreys_logdet();
+    let firth_value = -1.7;
 
     let solution = InnerSolution {
         cone_normalizer: None,
@@ -4564,12 +4521,12 @@ pub(crate) fn fixed_dispersion_firth_cost_subtracts_jeffreys_term() {
             second: None,
         },
         deriv_provider: Box::new(GaussianDerivatives),
-        firth: Some(ExactJeffreysTerm::new(firth_op)),
+        firth: Some(ExactJeffreysTerm::value_only(firth_value)),
         hessian_logdet_correction: 0.0,
         penalty_subspace_trace: None,
         rho_curvature_scale: 1.0,
         rho_prior: gam_problem::RhoPrior::Flat,
-        n_observations: x.nrows(),
+        n_observations: 3,
         nullspace_dim: 0.0,
         gaussian_weight_log_sum_half: 0.0,
         dp_floor_scale: 1.0,
@@ -6375,6 +6332,7 @@ pub(crate) fn build_leak_proof_solution(
         c_array,
         d_array: None,
         x_transformed: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x.clone())),
+        mode_response_rhs: None,
     };
 
     let r1 = penalty_matrix_root(s1).unwrap();
@@ -7368,9 +7326,7 @@ pub(crate) fn dense_cholesky_rejects_asymmetric_and_non_positive_definite_inputs
 /// of the true GLM Hessian `H(β) = Xᵀ diag(W(η)) X` (logistic: `W = μ(1−μ)`,
 /// `μ = σ(η)`, `η = Xβ`). The provider returns `D_β H[−v_k] = −Xᵀ diag(c ⊙ Xv_k) X`
 /// with `c = dW/dη = W·(1−2μ)`; the FD reference is built from `W` directly, so a
-/// dropped leading minus or a wrong `c` sign fails. This is also the term the
-/// live `FirthAwareGlmDerivatives` wraps (Firth = base − Jeffreys drift), so it
-/// covers the bulk of the Firth curvature path.
+/// dropped leading minus or a wrong `c` sign fails.
 #[test]
 pub(crate) fn single_predictor_glm_hessian_derivative_correction_matches_fd() {
     let x = array![[1.0, 0.2], [-0.4, 1.1], [0.7, -0.8]];
@@ -7387,6 +7343,7 @@ pub(crate) fn single_predictor_glm_hessian_derivative_correction_matches_fd() {
         c_array: c,
         d_array: None,
         x_transformed: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x.clone())),
+        mode_response_rhs: None,
     };
 
     let v_k = array![0.5, -0.3];

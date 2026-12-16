@@ -2,8 +2,6 @@ use super::*;
 use gam_problem::laplace_sampler_contract::BlockNodeEvaluation;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
-pub(crate) const TK_BLOCK_SIZE: usize = 128;
-
 /// Ratio between the outer REML tolerance and the inner P-IRLS KKT tolerance
 /// every inner solve is certified at (#3536). The outer gradient is the
 /// envelope derivative at the inner mode, so an inner residual of size `r`
@@ -188,11 +186,6 @@ pub(crate) fn record_current_outer_theta_for_ift(theta: &Array1<f64>) {
 
 pub(crate) fn latest_outer_theta_for_ift() -> Option<Array1<f64>> {
     IFT_LATEST_OUTER_THETA.with(|slot| slot.borrow().clone())
-}
-
-#[inline]
-pub(crate) fn compute_gradient_for_tk(mode: super::reml_outer_engine::EvalMode) -> bool {
-    mode != super::reml_outer_engine::EvalMode::ValueOnly
 }
 
 pub(crate) fn hash_array_view(hasher: &mut Fingerprinter, values: ndarray::ArrayView1<'_, f64>) {
@@ -721,95 +714,13 @@ pub(crate) fn finite_nonnegative_bits_or_no_signal(value: Option<f64>) -> u64 {
         .unwrap_or(IFT_RESIDUAL_NO_SIGNAL_BITS)
 }
 
+/// A term of the outer criterion computed beside the unified evaluator, over its (ρ, ext)
+/// coordinates.
 #[derive(Clone)]
-pub(crate) struct TkCorrectionTerms {
+pub(crate) struct CriterionCorrection {
     pub(crate) value: f64,
     pub(crate) gradient: Option<Array1<f64>>,
     pub(crate) hessian: Option<Array2<f64>>,
-}
-
-pub(crate) struct TkSharedIntermediates {
-    pub(crate) h_diag: Array1<f64>,
-    pub(crate) x_m: Array1<f64>,
-    pub(crate) y: Array1<f64>,
-    pub(crate) active_blocks: Vec<TkActiveBlock>,
-    /// `Some` when the row-pair sums run through the `TkRowPairTensor` route.
-    pub(crate) row_pair_tensor: Option<TkRowPairTensor>,
-}
-
-/// How the Tierney-Kadane row-pair sums `Σ_ij c_i c_j K_ij^m (…)`, with
-/// `K_ij = x_iᵀH⁻¹x_j`, are evaluated. Both routes are exact and agree to
-/// roundoff; they differ only in work.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TkRowPairRoute {
-    /// The blocked row-pair gram: `O(active²·p)` (for the ρ-Hessian block,
-    /// `O(n²·((2 + k)·p + k²))`).
-    RowPairs,
-    /// Contraction through `T = Σ_j c_j x_j⊗x_j⊗x_j`: `O((active + n)·p³)` time
-    /// and `p³` working memory.
-    Tensor,
-}
-
-impl TkRowPairRoute {
-    /// The route with less leading work for `n` rows, `active` of them with a
-    /// nonzero weight, and `p` columns: the row-pair gram forms `active²·p`
-    /// products, the tensor route `active·p³` to build `T` and `n·p³` to
-    /// contract it against every row.
-    pub(crate) fn predicted(n: usize, active: usize, p: usize) -> Self {
-        let p_cubed = p.saturating_mul(p).saturating_mul(p);
-        let row_pairs = active.saturating_mul(active).saturating_mul(p);
-        let tensor = active.saturating_add(n).saturating_mul(p_cubed);
-        if tensor < row_pairs {
-            Self::Tensor
-        } else {
-            Self::RowPairs
-        }
-    }
-
-    /// The route with less leading work for the ρ-Hessian block of
-    /// `¹⁄₁₂ Σ_ij c_i c_j K_ij³` over `n` rows, `p` columns and `k` smoothing
-    /// coordinates. The row blocks form `n²·((2 + k)·p + k²)` products: `K_ij`,
-    /// every `(K_a)_ij` and `r_i` against the design, then the `k×k` Gram of the
-    /// `(K_a)_ij`. The tensor route forms `n·(1 + k)·p³` to build its tensors
-    /// and `n·((1 + 2k)·p³ + k²·p²)` to contract them.
-    pub(crate) fn predicted_rho_hessian(n: usize, p: usize, k: usize) -> Self {
-        let p_squared = p.saturating_mul(p);
-        let p_cubed = p_squared.saturating_mul(p);
-        let per_pair = k
-            .saturating_add(2)
-            .saturating_mul(p)
-            .saturating_add(k.saturating_mul(k));
-        let row_pairs = n.saturating_mul(n).saturating_mul(per_pair);
-        let per_row = k
-            .saturating_mul(3)
-            .saturating_add(2)
-            .saturating_mul(p_cubed)
-            .saturating_add(k.saturating_mul(k).saturating_mul(p_squared));
-        let tensor = n.saturating_mul(per_row);
-        if tensor < row_pairs {
-            Self::Tensor
-        } else {
-            Self::RowPairs
-        }
-    }
-}
-
-/// Per-row contractions of `T = Σ_j c_j x_j⊗x_j⊗x_j` against `z_i = H⁻¹x_i`.
-pub(crate) struct TkRowPairTensor {
-    /// Row `i` is `r_i = T[z_i, z_i, ·] = Σ_j c_j K_ij² x_j`.
-    pub(crate) r: Array2<f64>,
-    /// `s_i = r_iᵀz_i = Σ_j c_j K_ij³`.
-    pub(crate) s: Array1<f64>,
-    /// `H⁻¹` as a dense matrix.
-    pub(crate) h_inv: Array2<f64>,
-    /// The ledger charge for `r` and `s`.
-    pub(crate) _reservation: gam_runtime::resource::MemoryReservation,
-}
-
-pub(crate) struct TkActiveBlock {
-    pub(crate) start: usize,
-    pub(crate) end: usize,
-    pub(crate) entries: Vec<(usize, f64)>,
 }
 
 /// Family-dependent derivative context shared by all assembly builders.
@@ -817,7 +728,6 @@ pub(crate) struct DerivativeContext {
     pub(crate) deriv_provider: Box<dyn super::reml_outer_engine::HessianDerivativeProvider>,
     pub(crate) dispersion: super::reml_outer_engine::DispersionHandling,
     pub(crate) log_likelihood: f64,
-    pub(crate) firth_op: Option<std::sync::Arc<super::FirthDenseOperator>>,
 }
 
 /// Project a `GlmLikelihoodSpec` onto a `LikelihoodSpec` for pattern matching

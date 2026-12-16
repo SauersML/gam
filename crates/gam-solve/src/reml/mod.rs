@@ -15,6 +15,7 @@ pub mod assembly;
 pub(crate) mod continuation;
 pub(crate) mod eval;
 mod firth;
+mod firth_laplace;
 #[cfg(test)]
 mod gaussian_sufficient_statistics_tests;
 #[cfg(test)]
@@ -33,6 +34,8 @@ pub mod reparameterized_inner;
 mod rho_key;
 mod sparse_exact_penalty;
 
+pub(crate) use firth::FirthDesignFactor;
+pub use firth::{FirthDenseOperator, JeffreysHalfLogDet};
 pub(crate) use sparse_exact_penalty::sparse_penalty_block_count_from_canonical;
 
 pub(crate) const PERSISTENT_LATENT_VALUES_CACHE_CAPACITY: usize = 8;
@@ -340,9 +343,6 @@ mod tests {
             ld_s: 0.0,
             b_depends_on_beta: false,
             is_penalty_like: false,
-            firth_g: None,
-            tk_eta_fixed: None,
-            tk_x_fixed: None,
         }];
         state
             .assemble_and_evaluate(rho, bundle, mode, assembly)
@@ -668,7 +668,7 @@ mod tests {
     }
 
     #[test]
-    fn nonlogit_firth_keeps_tk_value_and_gradient() {
+    fn every_firth_link_prices_the_laplace_remainder() {
         let y = array![0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0];
         let w = Array1::<f64>::ones(y.len());
         let x = array![
@@ -684,39 +684,41 @@ mod tests {
         let s = array![[0.0, 0.0, 0.0], [0.0, 1.2, 0.1], [0.0, 0.1, 0.7]];
         let rho = array![0.15];
 
-        for link in [StandardLink::Probit, StandardLink::CLogLog] {
+        for link in [StandardLink::Logit, StandardLink::Probit, StandardLink::CLogLog] {
             let likelihood = GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
                 ResponseFamily::Binomial,
                 InverseLink::Standard(link),
             ));
             let cfg = RemlConfig::external(likelihood, 1e-9, true).with_max_iterations(500);
             let state = build_logit_state(&y, &w, &x, &s, &cfg);
-            assert!(
-                state.analytic_outer_hessian_enabled(),
-                "{link:?} Firth must carry its analytic TK outer Hessian (#3203)"
-            );
+            let bundle = state.obtain_eval_bundle(&rho).expect("Firth bundle");
+            let mode = super::reml_outer_engine::EvalMode::ValueOnly;
+            let remainder = state
+                .build_auto_assembly(&rho, &bundle, mode, false)
+                .expect("Firth assembly")
+                .firth
+                .and_then(|term| term.laplace)
+                .expect("a Firth criterion carries its Laplace remainder")
+                .value();
+            assert!(remainder.abs() > 1e-12, "{link:?}: remainder {remainder}");
 
-            let bundle = state
-                .obtain_eval_bundle(&rho)
-                .expect("non-logit Firth bundle");
-            let terms = state
-                .tierney_kadane_terms(
+            // The certificate reads `total` less the parts as the inner solve's error, which
+            // the remainder is no share of.
+            crate::estimate::outer_eval_capture::enable_rho_outer_audit();
+            state
+                .compute_outer_eval_with_order(
                     &rho,
-                    &bundle,
-                    super::reml_outer_engine::EvalMode::ValueAndGradient,
-                    &[],
+                    crate::rho_optimizer::OuterEvalOrder::ValueAndGradient,
                 )
-                .expect("non-logit TK correction");
-            let value = terms.value;
-            let gradient = terms.gradient.expect("TK gradient");
+                .expect("Firth gradient");
+            let part = crate::estimate::outer_eval_capture::take_rho_outer_audit()
+                .expect("the audit was armed")
+                .parts[0];
+            let parts = part.fixed_beta + part.logdet_h + part.logdet_s;
             assert!(
-                value.is_finite() && value.abs() > 1e-12,
-                "{link:?} must receive a material finite TK correction, got {value}"
-            );
-            assert_eq!(gradient.len(), rho.len());
-            assert!(
-                gradient.iter().all(|entry| entry.is_finite()),
-                "{link:?} TK gradient must be finite: {gradient:?}"
+                (part.total - parts).abs() <= 1e-12 * (1.0 + part.total.abs()),
+                "{link:?}: gradient {} but its parts sum to {parts}",
+                part.total
             );
         }
     }
@@ -1652,12 +1654,12 @@ mod tests {
             &pr.solve_c_array.to_owned(),
             &eta_dot,
         );
-        let wx = RemlState::row_scale(&x, &pr.finalweights.to_owned());
-        let wx_tau = RemlState::row_scale(&x_tau, &pr.finalweights.to_owned());
+        let wx = super::firth::scaled_rows(&x, &pr.finalweights.to_owned());
+        let wx_tau = super::firth::scaled_rows(&x_tau, &pr.finalweights.to_owned());
         let mut xwtau_x = x.clone();
         match w_direction {
             crate::pirls::DirectionalWorkingCurvature::Diagonal(diag) => {
-                xwtau_x = RemlState::row_scale(&xwtau_x, &diag);
+                xwtau_x = super::firth::scaled_rows(&xwtau_x, &diag);
             }
         }
         let mut h_tau_analytic = gam_linalg::faer_ndarray::fast_atb(&x_tau, &wx);
@@ -1973,27 +1975,20 @@ mod tests {
         ];
         let beta = array![0.1, -0.2, 0.3, 0.05];
         let eta = x.dot(&beta);
-        let op = super::RemlState::build_firth_dense_operator_for_link(
+        let gradphi = super::FirthDenseOperator::build_for_link(
             &gam_problem::InverseLink::Standard(gam_problem::StandardLink::Logit),
             &x,
             &eta,
-            ndarray::Array1::ones(x.nrows()).view(),
         )
-        .expect("firth operator");
+        .expect("firth operator")
+        .jeffreys_beta_gradient();
 
-        // Exact reduced-space Firth gradient:
-        //   gradPhi = 0.5 Xᵀ (w' ⊙ h), with h = diag(X_r K_r X_rᵀ).
-        let gradphi = 0.5 * x.t().dot(&(&op.w1 * &op.h_diag));
-
-        // Check (I - QQᵀ) gradPhi ≈ 0.
-        let q = &op.q_basis;
-        let proj = q.dot(&q.t().dot(&gradphi));
-        let resid = &gradphi - &proj;
-        let rel =
-            resid.mapv(|v| v * v).sum().sqrt() / gradphi.mapv(|v| v * v).sum().sqrt().max(1e-12);
+        // The null direction of the design.
+        let null = array![0.0, 2.0, 0.0, -1.0];
+        let scale = gradphi.dot(&gradphi).sqrt();
         assert!(
-            rel < 1e-10,
-            "Firth gradient should lie in Col(Xᵀ): rel residual={rel:.3e}"
+            gradphi.dot(&null).abs() < 1e-10 * scale,
+            "the Jeffreys score lies in the design's row space: {gradphi:?}"
         );
     }
 
@@ -2417,23 +2412,29 @@ mod tests {
     }
 
     /// Logit rows whose design moves along two axes,
-    /// `X(ψ) = X₀ + ψ₁X₁ + ψ₂X₂ + ψ₁ψ₂X₁₂`, under one fixed penalty.
+    /// `X(ψ) = X₀ + ψ₁X₁ + ψ₂X₂ + ψ₁ψ₂X₁₂`, under one penalty that moves the same way.
     struct MovingDesign {
         y: Array1<f64>,
         w: Array1<f64>,
         base: Array2<f64>,
         axes: [Array2<f64>; 2],
         cross: Array2<f64>,
-        penalty: Array2<f64>,
+        /// `S₀, S₁, S₂, S₁₂`.
+        penalty: [Array2<f64>; 4],
         cfg: RemlConfig,
         constraints: Option<crate::pirls::LinearInequalityConstraints>,
     }
 
     impl MovingDesign {
         fn new(
+            link: StandardLink,
             firth: bool,
             constraints: Option<crate::pirls::LinearInequalityConstraints>,
         ) -> Self {
+            let likelihood = GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
+                ResponseFamily::Binomial,
+                InverseLink::Standard(link),
+            ));
             let n = 12;
             let row = |i: usize| i as f64 / (n - 1) as f64 * 2.0 - 1.0;
             let columns = |f: &dyn Fn(f64) -> [f64; 3]| {
@@ -2448,8 +2449,13 @@ mod tests {
                     columns(&|t| [0.0, 0.2 * (2.0 * t).cos(), -0.3 * t]),
                 ],
                 cross: columns(&|t| [0.0, 0.25 * t, 0.35 * (t - 0.2)]),
-                penalty: array![[0.0, 0.0, 0.0], [0.0, 1.1, 0.2], [0.0, 0.2, 0.8]],
-                cfg: RemlConfig::external(binomial_logit_glm_spec(), 1e-12, firth)
+                penalty: [
+                    array![[0.0, 0.0, 0.0], [0.0, 1.1, 0.2], [0.0, 0.2, 0.8]],
+                    array![[0.0, 0.0, 0.0], [0.0, 0.3, -0.1], [0.0, -0.1, 0.2]],
+                    array![[0.0, 0.0, 0.0], [0.0, -0.2, 0.1], [0.0, 0.1, 0.4]],
+                    array![[0.0, 0.0, 0.0], [0.0, 0.2, 0.05], [0.0, 0.05, -0.1]],
+                ],
+                cfg: RemlConfig::external(likelihood, 1e-12, firth)
                     .with_max_iterations(500),
                 constraints,
             }
@@ -2461,21 +2467,26 @@ mod tests {
                 + &(&self.axes[0] * psi_1)
                 + &(&self.axes[1] * psi_2)
                 + &(&self.cross * (psi_1 * psi_2));
+            let [s_0, s_1, s_2, s_12] = &self.penalty;
+            let penalty = s_0 + &(s_1 * psi_1) + &(s_2 * psi_2) + &(s_12 * (psi_1 * psi_2));
             let direction = |axis: usize, other: f64| {
-                let mut second = vec![None, None];
-                second[1 - axis] = Some(self.cross.clone());
+                let second = |cross: &Array2<f64>| {
+                    let mut second = vec![None, None];
+                    second[1 - axis] = Some(cross.clone());
+                    Some(second)
+                };
                 DirectionalHyperParam::single_penalty(
                     0,
                     &self.axes[axis] + &(&self.cross * other),
-                    Array2::zeros((3, 3)),
-                    Some(second),
-                    None,
+                    &self.penalty[1 + axis] + &(s_12 * other),
+                    second(&self.cross),
+                    second(s_12),
                 )
                 .expect("moving-design direction")
             };
             let hyper_dirs = [direction(0, psi_2), direction(1, psi_1)];
             let (canonical, _) = gam_terms::construction::canonicalize_penalty_specs(
-                &[crate::estimate::PenaltySpec::Dense(self.penalty.clone())],
+                &[crate::estimate::PenaltySpec::Dense(penalty)],
                 &[1],
                 3,
                 "moving design",
@@ -2498,37 +2509,16 @@ mod tests {
             (state, hyper_dirs)
         }
 
-        /// Cost, gradient and Hessian of the Laplace criterion in `(ρ, ψ₁, ψ₂)`,
-        /// before the Tierney-Kadane refinement is added.
-        fn laplace(
+        /// Cost, gradient and Hessian of the criterion in `(ρ, ψ₁, ψ₂)`.
+        fn criterion(
             &self,
             theta: [f64; 3],
             mode: super::reml_outer_engine::EvalMode,
         ) -> (f64, Array1<f64>, Option<Array2<f64>>) {
             let (state, hyper_dirs) = self.state(theta);
-            let rho = array![theta[0]];
-            let bundle = state.obtain_eval_bundle(&rho).expect("inner mode");
-            let second_order = mode == super::reml_outer_engine::EvalMode::ValueGradientHessian;
-            let tau = state
-                .build_tau_objects(&rho, &bundle, &hyper_dirs, second_order)
-                .expect("ψ objects");
-            let mut assembly = state
-                .build_auto_assembly(&rho, &bundle, mode, true)
-                .expect("assembly");
-            assembly.ext_coords = tau.coords;
-            if let Some(second) = tau.second_order {
-                assembly.ext_coord_pair_fn = Some(second.ext_pair);
-                assembly.rho_ext_pair_fn = Some(second.rho_ext_pair);
-                assembly.fixed_drift_deriv = second.fixed_drift;
-            }
-            let solution = assembly.build().expect("inner solution");
-            let result = super::assembly::evaluate_solution(
-                &solution,
-                rho.as_slice().expect("contiguous ρ"),
-                mode,
-                state.build_prior(&rho, mode),
-            )
-            .expect("criterion");
+            let result = state
+                .evaluate_unified_with_psi_ext(&array![theta[0]], None, mode, &hyper_dirs)
+                .expect("criterion");
             let hessian = result.hessian.materialize_dense().expect("dense Hessian");
             (
                 result.cost,
@@ -2540,13 +2530,21 @@ mod tests {
         fn assert_derivatives_match_central_differences(&self, theta: [f64; 3], label: &str) {
             use super::reml_outer_engine::EvalMode;
             let h = 1e-4;
-            let (_, gradient, hessian) = self.laplace(theta, EvalMode::ValueGradientHessian);
+            let (_, gradient, hessian) = self.criterion(theta, EvalMode::ValueGradientHessian);
             let hessian = hessian.expect("a fixed-dispersion criterion has an outer Hessian");
+            let (_, first_order, _) = self.criterion(theta, EvalMode::ValueAndGradient);
+            for (j, (&found, &expected)) in first_order.iter().zip(&gradient).enumerate() {
+                assert!(
+                    (found - expected).abs() <= 1e-8 * (1.0 + expected.abs()),
+                    "{label}: gradient[{j}] = {found:.12e} without a Hessian, {expected:.12e} \
+                     with one"
+                );
+            }
             for j in 0..3 {
                 let shifted = |step: f64| {
                     let mut at = theta;
                     at[j] += step;
-                    self.laplace(at, EvalMode::ValueAndGradient)
+                    self.criterion(at, EvalMode::ValueAndGradient)
                 };
                 let (cost_plus, gradient_plus, _) = shifted(h);
                 let (cost_minus, gradient_minus, _) = shifted(-h);
@@ -2568,75 +2566,15 @@ mod tests {
         }
     }
 
-    /// The Jeffreys term enters `F` as `−Φ`, so its second ψ-partials enter the
-    /// pair objects with a minus sign.
+    /// The whole Firth criterion, its Laplace remainder included, has a Hessian over the
+    /// smoothing and the design-moving coordinates together (#4628).
     #[test]
     fn firth_moving_design_curvature_matches_central_differences() {
-        MovingDesign::new(true, None)
-            .assert_derivatives_match_central_differences([0.4, 0.3, -0.2], "Firth logit");
-    }
-
-    /// Why a Firth criterion refuses its Hessian over ψ (`psi_hessian_refusal`). Its Laplace
-    /// correction has a second derivative in ρ alone, and the blocks this leaves out are the
-    /// second differences of the correction computed from its definition, up to 800 times the
-    /// error allowed to a published entry.
-    #[test]
-    fn firth_criterion_refuses_the_psi_hessian_its_correction_is_missing_from() {
-        use super::reml_outer_engine::{EvalMode, OuterHessianAbsence};
-        let design = MovingDesign::new(true, None);
-        let theta = [0.4, 0.3, -0.2];
-        let criterion = |at: [f64; 3], mode| {
-            let (state, hyper_dirs) = design.state(at);
-            state
-                .evaluate_unified_with_psi_ext(&array![at[0]], None, mode, &hyper_dirs)
-                .expect("Firth criterion")
-        };
-
-        let refused = criterion(theta, EvalMode::ValueGradientHessian);
-        assert!(matches!(refused.hessian, gam_problem::HessianValue::Unavailable));
-        assert_eq!(
-            refused.hessian_absence,
-            Some(OuterHessianAbsence::DeclaredByCriterion)
-        );
-        assert_eq!(refused.gradient.expect("gradient").len(), 3);
-
-        let (_, _, laplace) = design.laplace(theta, EvalMode::ValueGradientHessian);
-        let mut known = laplace.expect("Laplace Hessian");
-        let (state, _) = design.state(theta);
-        let rho = array![theta[0]];
-        let bundle = state.obtain_eval_bundle(&rho).expect("inner mode");
-        known[[0, 0]] += state
-            .tierney_kadane_terms(&rho, &bundle, EvalMode::ValueGradientHessian, &[])
-            .expect("Firth Laplace correction")
-            .hessian
-            .expect("ρ-Hessian of the correction")[[0, 0]];
-
-        let h = 1e-4;
-        let missing = [
-            [0.0, 2.124299e-3, 1.644983e-3],
-            [2.124299e-3, -2.240975e-4, -8.289921e-3],
-            [1.644983e-3, -8.289921e-3, -5.136049e-4],
-        ];
-        for j in 0..3 {
-            let gradient = |step: f64| {
-                let mut at = theta;
-                at[j] += step;
-                criterion(at, EvalMode::ValueAndGradient)
-                    .gradient
-                    .expect("gradient")
-            };
-            let curvature = (gradient(h) - gradient(-h)) / (2.0 * h);
-            for i in 0..3 {
-                let gap = curvature[i] - known[[i, j]];
-                assert!(
-                    (gap - missing[i][j]).abs() < 1e-5,
-                    "hessian[{i},{j}]: central difference {:.10e}, known part {:.10e}, gap \
-                     {gap:.6e}, expected gap {:.6e}",
-                    curvature[i],
-                    known[[i, j]],
-                    missing[i][j]
-                );
-            }
+        for link in [StandardLink::Logit, StandardLink::Probit, StandardLink::CLogLog] {
+            MovingDesign::new(link, true, None).assert_derivatives_match_central_differences(
+                [0.4, 0.3, -0.2],
+                &format!("Firth {link:?}"),
+            );
         }
     }
 
@@ -2645,32 +2583,16 @@ mod tests {
     /// not the evaluation carries a Hessian.
     #[test]
     fn constrained_moving_design_derivatives_match_central_differences() {
-        use super::reml_outer_engine::EvalMode;
-        let theta = [0.4, 0.3, -0.2];
         for (bound, label) in [(-40.0, "slack bound"), (2.5, "active bound")] {
-            let design = MovingDesign::new(
+            MovingDesign::new(
+                StandardLink::Logit,
                 false,
                 Some(crate::pirls::LinearInequalityConstraints {
                     a: array![[0.0, 1.0, 0.0]],
                     b: array![bound],
                 }),
-            );
-            design.assert_derivatives_match_central_differences(theta, label);
-            let (_, checked, _) = design.laplace(theta, EvalMode::ValueGradientHessian);
-            for mode in [EvalMode::ValueAndGradient, EvalMode::ValueGradientHessian] {
-                let (state, hyper_dirs) = design.state(theta);
-                let gradient = state
-                    .evaluate_unified_with_psi_ext(&array![theta[0]], None, mode, &hyper_dirs)
-                    .expect("constrained criterion")
-                    .gradient
-                    .expect("gradient");
-                for (j, (&found, &expected)) in gradient.iter().zip(&checked).enumerate() {
-                    assert!(
-                        (found - expected).abs() <= 1e-8 * (1.0 + expected.abs()),
-                        "{label}, {mode:?}: gradient[{j}] = {found:.12e}, expected {expected:.12e}"
-                    );
-                }
-            }
+            )
+            .assert_derivatives_match_central_differences([0.4, 0.3, -0.2], label);
         }
     }
 
@@ -2679,12 +2601,12 @@ mod tests {
     #[test]
     fn every_evaluation_order_prices_one_criterion_2457() {
         use super::reml_outer_engine::EvalMode;
-        let design = MovingDesign::new(false, None);
+        let design = MovingDesign::new(StandardLink::Logit, false, None);
         let state = build_logit_state(
             &design.y,
             &design.w,
             &design.base,
-            &design.penalty,
+            &design.penalty[0],
             &design.cfg,
         );
         for rho in [-8.0, 0.0, 14.0, 26.0] {
@@ -4804,232 +4726,6 @@ pub(crate) struct SparseExactEvalData {
     pub(crate) det1_values: Arc<Array1<f64>>,
 }
 
-#[derive(Clone)]
-pub struct FirthDenseOperator {
-    // Exact Firth/Jeffreys objects on the identifiable subspace.
-    //
-    // Let X in R^{n×p} potentially be rank-deficient with rank r.
-    // With optional fixed observation weights a_i >= 0 we define A = diag(a),
-    // choose an orthonormal coefficient-space basis Q for the identifiable
-    // subspace of A^{1/2} X, and set:
-    //   X_r := A^{1/2} X Q          (A = I when no fixed observation weights),
-    //   W   := diag(w), with w_i = mu_i (1 - mu_i), 0 < w_i <= 1/4 for finite logit eta,
-    //   I_r := X_rᵀ W X_r,
-    //   S_r := X_rᵀ X_r.
-    //
-    // Firth term is represented as:
-    //   Phi(beta) = 0.5 log |I_r(beta)| - 0.5 log |S_r|,
-    // which is exactly
-    //   0.5 log |Uᵀ W U|
-    // for the canonical orthonormalized identifiable design
-    //   U = X_r S_r^{-1/2}.
-    // This removes the raw-basis term from explicit reduced designs while
-    // keeping the same identifiable-subspace hat matrix and beta derivatives,
-    // because S_r is fixed with respect to beta.
-    //
-    // Mapping back to the full p-space uses:
-    //   I_+^dagger = Q I_r^{-1} Qᵀ.
-    //
-    // We store reduced-space factors so all derivatives can be evaluated exactly
-    // without materializing dense n×n matrices M = X K Xᵀ or P = M⊙M.
-    pub(crate) x_dense: Array2<f64>,
-    pub(crate) x_dense_t: Array2<f64>,
-    // Orthonormal coefficient-space basis for the identifiable subspace,
-    // built from the retained eigenspace of (A^{1/2} X)ᵀ(A^{1/2} X).
-    pub(crate) q_basis: Array2<f64>,
-    // Reduced identifiable design. With fixed observation weights a_i this is
-    // diag(sqrt(a_i)) X Q; otherwise it is X Q.
-    pub(crate) x_reduced: Array2<f64>,
-    // Optional fixed case-weight square roots used when the Jeffreys/Firth
-    // operator is formed from Xᵀ diag(case_weight ⊙ w(η)) X rather than
-    // Xᵀ diag(w(η)) X. The exact directional tau derivatives must project and
-    // row-scale with the same weights so the reduced Fisher, hat diagonals,
-    // and tau kernels all live on one consistent identifiable subspace.
-    pub(crate) observation_weight_sqrt: Option<Array1<f64>>,
-    // I_r^{-1}
-    pub(crate) k_reduced: Array2<f64>,
-    // diag(S_r^{-1}) with S_r = X_rᵀ X_r. In the current canonical reduced
-    // basis this completely characterizes the metric inverse, because Q
-    // diagonalizes the design Gram. It is used to remove the reduced-coordinate
-    // basis term from Phi_tau when the design moves.
-    pub(crate) x_metric_reduced_inv_diag: Array1<f64>,
-    // 0.5 (log|I_r| - log|S_r|) at the current eta.
-    pub(crate) half_log_det: f64,
-    // h = diag(M), M = X_r K_r X_r'
-    pub(crate) h_diag: Array1<f64>,
-    // Logistic Fisher-weight eta-derivatives: w', w'', w''', w'''' as n-vectors.
-    pub(crate) w: Array1<f64>,
-    pub(crate) w1: Array1<f64>,
-    pub(crate) w2: Array1<f64>,
-    pub(crate) w3: Array1<f64>,
-    pub(crate) w4: Array1<f64>,
-    // B = diag(w') X used in D Hphi and D^2 Hphi contractions.
-    pub(crate) b_base: Array2<f64>,
-    // Cached invariant contraction P*B where P = (X_r K_r X_r') ⊙ (X_r K_r X_r').
-    // This avoids recomputing the same O(n r^2 p) block in every directional call.
-    pub(crate) p_b_base: Array2<f64>,
-}
-
-/// β-independent (design-only) factor of the Firth/Jeffreys operator.
-///
-/// Everything stored here depends ONLY on the fixed design `X` and the fixed
-/// prior/observation weights `a_i` — NOT on the current linear predictor `η`
-/// (i.e. NOT on β). For a single inner PIRLS solve the design and prior weights
-/// are constant while `η` changes every Newton iteration, so this factor can be
-/// built once per solve and reused, hoisting the O(n·p²) Gram, the O(p³)
-/// identifiable-subspace eigendecomposition, and the two n×p design clones out
-/// of the per-iteration hot path (#1575).
-///
-/// The β-dependent remainder (Fisher weights `w(η)`, reduced Fisher
-/// `I_r = X_rᵀ W X_r`, its inverse `K_r`, the hat diagonal `h`, and the
-/// half-log-determinant) is rebuilt per iteration from this factor via
-/// [`FirthDenseOperator::build_from_design_factor`]. The design-only work stays
-/// hoisted while the full per-state operator supplies both PIRLS diagnostics
-/// and the exact Jeffreys coefficient curvature.
-#[derive(Clone)]
-pub(crate) struct FirthDesignFactor {
-    // Raw design and its transpose (the operator stores owned copies).
-    pub(crate) x_dense: Array2<f64>,
-    pub(crate) x_dense_t: Array2<f64>,
-    // Orthonormal identifiable-subspace basis Q of (A^{1/2} X)ᵀ(A^{1/2} X).
-    pub(crate) q_basis: Array2<f64>,
-    // Reduced identifiable design X_r = A^{1/2} X Q.
-    pub(crate) x_reduced: Array2<f64>,
-    // Fixed case-weight square roots (sqrt(a_i)), if any.
-    pub(crate) observation_weight_sqrt: Option<Array1<f64>>,
-    // Retained positive spectrum of the design Gram = S_r diagonal.
-    pub(crate) metric_spectrum: Array1<f64>,
-    // diag(S_r^{-1}); precomputed reciprocal of `metric_spectrum`.
-    pub(crate) x_metric_reduced_inv_diag: Array1<f64>,
-    // rank r = ncols(q_basis); n = nrows(x_dense).
-    pub(crate) r: usize,
-    pub(crate) n: usize,
-}
-
-/// The Jeffreys log-density `½ log|I(β)|` of a fixed design under one inverse
-/// link, as a function of `η = Xβ` alone.
-///
-/// It holds the β-independent `FirthDesignFactor` and evaluates the same
-/// identifiable-subspace value [`FirthDenseOperator`] carries, without the
-/// Fisher inverse, hat diagonal, and weight derivatives only the gradient
-/// needs: the per-state cost is `X_rᵀ W X_r` and one factorization. A
-/// Metropolis ratio `|I(β')|^½ / |I(β)|^½` needs nothing more.
-pub struct JeffreysHalfLogDet {
-    pub(crate) factor: FirthDesignFactor,
-    pub(crate) link: InverseLink,
-}
-
-#[derive(Clone)]
-pub(crate) struct FirthDirection {
-    pub(crate) deta: Array1<f64>,
-    pub(crate) g_u_reduced: Array2<f64>,
-    pub(crate) a_u_reduced: Array2<f64>,
-    pub(crate) dh: Array1<f64>,
-    // B_u = diag(w'' ⊙ δη_u) X is represented by the row-scaling vector only.
-    pub(crate) b_uvec: Array1<f64>,
-}
-
-/// Shared contractions of `D H_φ[u]` against one symmetric `Π`, built by
-/// `FirthDenseOperator::hphi_direction_trace_kernel`.
-pub(crate) struct FirthHphiTraceKernel {
-    /// `ℓ = diag(X Π Xᵀ)`.
-    pub(crate) leverage: Array1<f64>,
-    /// `v = ((M⊙M)⊙(X Π Xᵀ)) w'`.
-    pub(crate) hadamard_w1: Array1<f64>,
-    /// `R = Zᵀ diag(w') (M⊙X Π Xᵀ) diag(w') Z` in reduced coordinates.
-    pub(crate) reduced: Array2<f64>,
-}
-
-#[derive(Clone)]
-pub(crate) struct FirthTauPartialKernel {
-    pub(super) deta_partial: Array1<f64>,
-    pub(crate) dotw1: Array1<f64>,
-    pub(crate) dotw2: Array1<f64>,
-    pub(crate) dot_h_partial: Array1<f64>,
-    // Reduced design drift X_{tau,r} = X_tau Q used in exact design-moving
-    // Hadamard-Gram contractions.
-    pub(crate) x_tau_reduced: Array2<f64>,
-    pub(super) dot_i_partial: Array2<f64>,
-    // Reduced Fisher inverse drift:
-    //   dot(K_r) = -K_r dot(I_r) K_r
-    // where dot(I_r) includes explicit X_tau and weight drift at beta-fixed.
-    pub(crate) dot_k_reduced: Array2<f64>,
-}
-
-#[derive(Clone)]
-pub(crate) struct FirthTauExactKernel {
-    pub(crate) gphi_tau: Array1<f64>,
-    pub(crate) phi_tau_partial: f64,
-    pub(crate) tau_kernel: Option<FirthTauPartialKernel>,
-}
-
-/// Pair-level (τ_i × τ_j) exact Firth bundle at fixed β.
-///
-/// Mirrors `FirthTauExactKernel` but for the 2nd-order cross
-/// derivatives:
-///   Phi_{τ_i τ_j}|β  (scalar, `phi_tau_tau_partial`)
-///   (gphi)_{τ_i τ_j}|β (p-vector, `gphi_tau_tau`)
-///
-/// Carries an optional `tau_tau_kernel` so pair callbacks can chain
-/// into Primitive A (`hphi_tau_tau_partial_apply`) for the operator-
-/// valued Hessian 2nd drift without recomputing shared reduced Grams.
-///
-#[derive(Clone)]
-pub(crate) struct FirthTauTauExactKernel {
-    pub(super) phi_tau_tau_partial: f64,
-    pub(super) gphi_tau_tau: Array1<f64>,
-    pub(super) tau_tau_kernel: Option<FirthTauTauPartialKernel>,
-}
-
-/// Prepared state for `∂²H_φ/∂τ_i ∂τ_j |_β` (Primitive A).
-///
-/// Carries both τ-direction reduced designs, their η̇ vectors, and the
-/// reduced-coordinate drifts (İ, K̇, ḣ) for i and j so the apply step can
-/// form M̈_{ij}, K̈_{ij}, ḧ_{ij}, Γ̈_{ij}, and B̈_{ij} matrix-free.  Fields
-/// are filled in by 13b; kept with a neutral internal shape so downstream
-/// pair callbacks can hold the kernel across the pair dispatch.
-///
-/// Produced by `hphi_tau_tau_partial_prepare_from_partials` and
-/// `exact_tau_tau_kernel` (the scalar/p-vector companion).
-#[derive(Clone, Default)]
-pub(crate) struct FirthTauTauPartialKernel {
-    pub(super) x_tau_i_reduced: Array2<f64>,
-    pub(super) x_tau_j_reduced: Array2<f64>,
-    pub(super) deta_i_partial: Array1<f64>,
-    pub(super) deta_j_partial: Array1<f64>,
-    pub(super) dot_h_i_partial: Array1<f64>,
-    pub(super) dot_h_j_partial: Array1<f64>,
-    pub(super) dot_k_i_reduced: Array2<f64>,
-    pub(super) dot_k_j_reduced: Array2<f64>,
-    pub(super) dot_i_i_partial: Array2<f64>,
-    pub(super) dot_i_j_partial: Array2<f64>,
-    pub(super) x_tau_tau_reduced: Option<Array2<f64>>,
-    pub(super) deta_ij_partial: Option<Array1<f64>>,
-}
-
-/// Prepared state for `D_β((H_φ)_τ|_β)[v]` (Primitive B).
-///
-/// Carries the τ-kernel pieces (x_tau_reduced, İ, K̇, ḣ), the
-/// β-direction quantities (δη_v, A_v, dh_v, b-chain), and the mixed
-/// β-τ pieces (D_β(K̇_τ)[v], D_β(ḣ_τ)[v], δη_{τ,v}) so the apply
-/// step collapses to the 9-term β-τ expansion without recomputing
-/// shared reduced Grams.
-#[derive(Clone, Default)]
-pub(crate) struct FirthTauBetaPartialKernel {
-    pub(super) x_tau_reduced: Array2<f64>,
-    pub(super) deta_partial: Array1<f64>,
-    pub(super) dot_h_partial: Array1<f64>,
-    pub(super) dot_i_partial: Array2<f64>,
-    pub(super) dot_k_reduced: Array2<f64>,
-    pub(super) deta_v: Array1<f64>,
-    pub(super) deta_tau_v: Array1<f64>,
-    pub(super) a_v_reduced: Array2<f64>,
-    pub(super) dh_v: Array1<f64>,
-    pub(super) b_vvec: Array1<f64>,
-    pub(super) d_beta_dot_k: Array2<f64>,
-    pub(super) d_beta_dot_h: Array1<f64>,
-}
-
 /// The predicate a dense criterion builder decided `½log|H|₊`'s rank with
 /// (#2959 D1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5037,8 +4733,6 @@ pub(crate) enum CriterionRankPredicate {
     /// `H`'s identified subspace: the eigenvalues above `p·ε·‖H‖₂`, never fewer
     /// than `rank(S_λ)` ([`reml_outer_engine::DenseSpectralOperator::identified_rank`]).
     IdentifiedSubspace,
-    /// A structural rank taken from the unscaled design and penalty roots (Firth).
-    StructuralRank,
     /// The root `B = [√W·X; √λ_k R_k]`'s singular values, every mode priced
     /// (#2644, gam#2735).
     RootScale,
@@ -5256,7 +4950,7 @@ pub(crate) struct BlockLocalCorrectionCache {
     /// coordinates present the seam declines (the cheap zero), and `n_ext` is
     /// fixed for a fit, so one entry suffices.
     pub(crate) n_ext: usize,
-    pub(crate) terms: Arc<outer_eval::TkCorrectionTerms>,
+    pub(crate) terms: Arc<outer_eval::CriterionCorrection>,
     /// Whether `terms` was computed for an evaluation that asked for the
     /// ρ-Hessian. Its `hessian` is then the correction's exact ρ-Hessian, or
     /// `None` because the correction declined or has none on this fit.

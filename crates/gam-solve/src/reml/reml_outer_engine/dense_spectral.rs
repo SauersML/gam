@@ -98,9 +98,8 @@ impl DenseSpectralOperator {
         Self::from_symmetric_with_rank_policy(h, mode, None)
     }
 
-    /// Exact pseudodeterminant on a structurally identified coefficient span.
-    /// Rank is supplied by the unscaled design and penalty roots, never by
-    /// comparing unrelated smoothing strengths in the penalized Hessian.
+    /// Exact pseudodeterminant on the top `rank` eigenpairs, for a caller that
+    /// has the rank from another matrix of the same span.
     pub(crate) fn from_symmetric_with_structural_rank(
         h: &Array2<f64>,
         rank: usize,

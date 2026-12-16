@@ -35,7 +35,7 @@ impl<'a> RemlState<'a> {
     ///    `Δ_b` to the marginal log-likelihood, together with its consistent
     ///    ρ-gradient, so the outer REML/LAML stays consistent.
     ///
-    /// Returns `TkCorrectionTerms` whose `value` is added to the REML cost.
+    /// Returns `CriterionCorrection` whose `value` is added to the REML cost.
     /// Because `Δ_b` is added to the *marginal log-likelihood* it is subtracted
     /// from the cost, so the returned `value` is `−Δ_b` (likewise the gradient).
     /// The gradient is laid out over the ρ coordinates and zero-extended over
@@ -119,7 +119,7 @@ impl<'a> RemlState<'a> {
         n_ext: usize,
         want_hessian: bool,
         own_value_band: f64,
-    ) -> Result<TkCorrectionTerms, EstimationError> {
+    ) -> Result<CriterionCorrection, EstimationError> {
         // This is the ONE seam every spliced evaluation passes through, fresh or
         // cached, so it is where the quadrature's certified error is published to
         // the certificate (#3004). Publishing at the computing site instead would
@@ -324,7 +324,7 @@ impl<'a> RemlState<'a> {
         n_ext: usize,
         want_hessian: bool,
         own_value_band: f64,
-    ) -> Result<(TkCorrectionTerms, f64), EstimationError> {
+    ) -> Result<(CriterionCorrection, f64), EstimationError> {
         // #1521 trait-inversion: the #784 importance-sampling correction and its
         // eigen-diagnostic live UP in the gam-inference `hmc_io` tier; gam-solve
         // calls them through the neutral `gam_problem` sampler contract instead
@@ -334,7 +334,7 @@ impl<'a> RemlState<'a> {
         use gam_problem::laplace_sampler_contract::laplace_trustworthiness_from_skewness;
 
         let n_rho = self.canonical_penalties.len();
-        let zero = || TkCorrectionTerms {
+        let zero = || CriterionCorrection {
             value: 0.0,
             gradient: Some(Array1::zeros(n_rho + n_ext)),
             hessian: None,
@@ -1408,7 +1408,7 @@ impl<'a> RemlState<'a> {
             );
         }
         Ok((
-            TkCorrectionTerms {
+            CriterionCorrection {
                 value: -delta_b,
                 gradient: Some(gradient),
                 hessian: cost_hessian.map(|second_order| second_order.hessian),

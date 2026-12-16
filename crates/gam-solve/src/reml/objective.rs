@@ -2,46 +2,6 @@ use super::*;
 
 use gam_terms::construction::PenaltyFrame;
 
-/// The fitted Hessian is identified by the union of the likelihood span and
-/// the penalty span. Row normalization removes smoothing strength before rank
-/// revelation: a large λ must never erase another block's data curvature.
-pub(crate) fn firth_penalized_structural_rank(
-    likelihood_basis: &Array2<f64>,
-    penalty_root: &Array2<f64>,
-) -> Result<usize, EstimationError> {
-    use gam_linalg::faer_ndarray::rrqr_with_permutation;
-    let p = likelihood_basis.nrows();
-    if penalty_root.ncols() != p {
-        crate::bail_invalid_estim!(
-            "Firth likelihood and penalty spans use different coefficient frames"
-        );
-    }
-    let mut root = Array2::<f64>::zeros((likelihood_basis.ncols() + penalty_root.nrows(), p));
-    root.slice_mut(ndarray::s![..likelihood_basis.ncols(), ..])
-        .assign(&likelihood_basis.t());
-    root.slice_mut(ndarray::s![likelihood_basis.ncols().., ..])
-        .assign(penalty_root);
-    // The likelihood basis may have been projected onto an active face: its
-    // zero rows must retain their roundoff scale, not be normalized into
-    // fictitious directions. Only the λ-scaled penalty rows need rescaling.
-    for mut row in root
-        .slice_mut(ndarray::s![likelihood_basis.ncols().., ..])
-        .rows_mut()
-    {
-        let scale = row
-            .iter()
-            .fold(0.0_f64, |largest, value| largest.max(value.abs()));
-        if scale > 0.0 {
-            row.mapv_inplace(|value| value / scale);
-            let norm = row.dot(&row).sqrt();
-            row.mapv_inplace(|value| value / norm);
-        }
-    }
-    rrqr_with_permutation(&root)
-        .map(|factor| factor.rank)
-        .map_err(EstimationError::LinearSystemSolveFailed)
-}
-
 impl<'a> RemlState<'a> {
     /// Compute the scalar outer objective value used by the planner-selected
     /// outer optimizer.
@@ -575,22 +535,19 @@ impl<'a> RemlState<'a> {
     // Stage: Remember that the sign of ∂β̂/∂λₖ matters; from the implicit-function theorem the linear solve reads
     //     −H_p (∂β̂/∂λₖ) = λₖ Sₖ β̂, giving the minus sign used above.  With that sign the indirect and
     //     direct quadratic pieces are exact negatives, which is what the algebra requires.
-    /// Build the dispersion handling, derivative provider, log-likelihood and
-    /// exact Firth operator every assembly shares. The Tierney-Kadane correction
-    /// is added outside the unified evaluator.
+    /// Build the dispersion handling, derivative provider and log-likelihood every
+    /// assembly shares.
     pub(crate) fn build_derivative_context(
         &self,
         pirls_result: &PirlsResult,
-        bundle: &EvalShared,
+        laplace: Option<&Arc<super::firth_laplace::FirthLaplace>>,
     ) -> Result<DerivativeContext, EstimationError> {
         use super::reml_outer_engine::{
-            DispersionHandling, FirthAwareGlmDerivatives, GaussianDerivatives,
+            DispersionHandling, GaussianDerivatives, ModeResponseRhsCorrectionFn,
             SinglePredictorGlmDerivatives,
         };
 
         let is_gaussian_identity = reml_is_gaussian_identity(&pirls_result.likelihood);
-
-        let firth_op = bundle.firth_dense_operator.clone();
 
         // Dispersion and derivative provider depend on family.
         let (dispersion, deriv_provider): (
@@ -618,20 +575,16 @@ impl<'a> RemlState<'a> {
                     include_logdet_h: true,
                     include_logdet_s: true,
                 },
-                {
-                    let base = SinglePredictorGlmDerivatives {
-                        c_array,
-                        d_array: Some(d_array),
-                        x_transformed: self.x().clone(),
-                    };
-                    // Under Firth the directional drift of `log|H_total|`
-                    // includes `−D(H_φ)[B_k]`.
-                    if let Some(firth_op) = firth_op.clone() {
-                        Box::new(FirthAwareGlmDerivatives::new(base, firth_op))
-                    } else {
-                        Box::new(base)
-                    }
-                },
+                Box::new(SinglePredictorGlmDerivatives {
+                    c_array,
+                    d_array: Some(d_array),
+                    x_transformed: self.x().clone(),
+                    mode_response_rhs: laplace.cloned().map(|laplace| -> ModeResponseRhsCorrectionFn {
+                        Arc::new(move |ext_i, ext_j, v_i, v_j| {
+                            laplace.mode_response_rhs(ext_i, ext_j, v_i, v_j)
+                        })
+                    }),
+                }),
             )
         };
 
@@ -658,8 +611,19 @@ impl<'a> RemlState<'a> {
             deriv_provider,
             dispersion,
             log_likelihood,
-            firth_op,
         })
+    }
+
+    /// `W` and its `η`-derivatives at the mode, up to the fourth on a second-order request.
+    fn observed_weight_jets(
+        &self,
+        pirls_result: &PirlsResult,
+        second_order: bool,
+    ) -> Result<super::firth_laplace::ObservedWeightJets, EstimationError> {
+        let (w, c, d) = self.hessian_surface_arrays(pirls_result)?;
+        let (_, _, e) = self.hessian_cde_arrays(pirls_result)?;
+        let f = second_order.then(|| self.hessian_f_array(pirls_result)).transpose()?;
+        Ok(super::firth_laplace::ObservedWeightJets { w, c, d, e, f })
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
@@ -693,9 +657,8 @@ impl<'a> RemlState<'a> {
     ///
     /// Under Firth bias reduction this gradient is still the right vector: P-IRLS folds the
     /// Jeffreys score into its working response, so the stored residual is `∇E` for
-    /// `E = −ℓ + ½βᵀS_λβ − Φ`, and the evaluation bundle subtracts `H_φ` from the precision, so
-    /// the pair the term reads describes one objective
-    /// (`the_firth_inner_gradient_carries_the_jeffreys_score_2765`).
+    /// `E = −ℓ + ½βᵀS_λβ − Φ` (`the_firth_inner_gradient_carries_the_jeffreys_score_2765`). The
+    /// term is priced on `XᵀWX + S_λ`, as the unconstrained Firth criterion is.
     ///
     /// At profiled Gaussian dispersion the integral is `∫_{Aβ ≥ b} exp(−E(β)/φ̂)`, so the term
     /// is priced on the posterior `φ̂` describes and the scale travels on the input (gam#3234).
@@ -956,9 +919,8 @@ impl<'a> RemlState<'a> {
             );
         }
         Ok(super::assembly::InnerAssembly {
-            // The single-eta GLM lane prices its logdet on the same operator its
-            // inner solve converged against, so the mode response has nothing to
-            // separate from (#2612).
+            // Both are the dense builder's to set: only a Firth fit prices its
+            // log-determinant on another curvature than its inner solve's.
             mode_response_op: None,
             log_likelihood: ctx.log_likelihood,
             penalty_quadratic: pirls_result.stable_penalty_term,
@@ -993,9 +955,7 @@ impl<'a> RemlState<'a> {
             hessian_logdet_correction: 0.0,
             penalty_subspace_trace: None,
             deriv_provider: Some(ctx.deriv_provider),
-            firth: ctx
-                .firth_op
-                .map(crate::estimate::reml::reml_outer_engine::ExactJeffreysTerm::new),
+            firth: None,
             nullspace_dim: Some(nullspace_dim),
             ext_coords: Vec::new(),
             ext_coord_pair_fn: None,
@@ -1129,29 +1089,23 @@ impl<'a> RemlState<'a> {
         mode: super::reml_outer_engine::EvalMode,
         populate_inner_kkt: bool,
     ) -> Result<super::assembly::InnerAssembly<'static>, EstimationError> {
-        use super::reml_outer_engine::DenseSpectralOperator;
+        use super::reml_outer_engine::{DenseSpectralOperator, HessianFactorization as _};
 
         let pirls_result = bundle.pirls_result.as_ref();
 
-        let h_total_original =
-            self.bundle_matrix_in_original_basis(pirls_result, bundle.h_total.as_ref());
+        // The curvature the criterion prices, `XᵀWX + S_λ`. A Firth fit's inner curvature
+        // subtracts the Jeffreys part from it (`super::firth_laplace`).
+        let firth_free = match bundle.firth_dense_operator {
+            Some(_) => Some(self.effectivehessian(pirls_result)?),
+            None => None,
+        };
+        let h_original = self.bundle_matrix_in_original_basis(
+            pirls_result,
+            firth_free.as_ref().unwrap_or(bundle.h_total.as_ref()),
+        );
 
         let beta = self.sparse_exact_beta_original(pirls_result);
 
-        // Firth uses the exact pseudodeterminant on the union of the likelihood
-        // and penalty spans. Its rank is taken before λ scales the Hessian: a
-        // relative cutoff would delete identifiable weaker smooth blocks (#2835).
-        let structural_rank = bundle
-            .firth_dense_operator
-            .as_ref()
-            .map(|firth| {
-                let root_original = Self::rows_in_original_basis(
-                    pirls_result,
-                    &pirls_result.reparam_result.e_transformed,
-                );
-                firth_penalized_structural_rank(&firth.q_basis, &root_original)
-            })
-            .transpose()?;
         let e_for_logdet = &pirls_result.reparam_result.e_transformed;
         // The Hessian-side kernel is intrinsic to H_pen (#901) and does not
         // consume `range(S_+)`. The penalty rank bounds H's identified rank,
@@ -1173,9 +1127,9 @@ impl<'a> RemlState<'a> {
         // instead of from the assembled matrix's spectrum, whose error is
         // `O(ε·κ(H))` — the residual noise that stalls the outer line search
         // once one λ has run away. It verifies for itself that the root
-        // reproduces the caller's `H`, and declines otherwise, so a Firth term,
-        // an active-constraint projection or a frame mismatch keeps the
-        // assembled value rather than silently getting the wrong one.
+        // reproduces the caller's `H`, and declines otherwise, so an
+        // active-constraint projection or a frame mismatch keeps the assembled
+        // value rather than silently getting the wrong one.
         let root_lambdas: Vec<f64> = gam_problem::checked_exp_log_strengths(rho.iter().copied())?;
         let root_penalties = bundle.applied_canonical_penalties(&self.canonical_penalties)?;
         let root_inputs = super::laml_logdet::HessianRootInputs {
@@ -1185,46 +1139,35 @@ impl<'a> RemlState<'a> {
             lambdas: &root_lambdas,
             data_root: Some(&self.data_root_cache),
         };
-        let hessian_op: std::sync::Arc<dyn super::reml_outer_engine::HessianFactorization> = {
-            use super::reml_outer_engine::HessianFactorization as _;
+        let hessian_op: Arc<DenseSpectralOperator> = {
             let build_spectral = || -> Result<std::sync::Arc<DenseSpectralOperator>, EstimationError> {
-                let assembled = if let Some(rank) = structural_rank {
-                    DenseSpectralOperator::from_symmetric_with_structural_rank(
-                        &h_total_original,
-                        rank,
-                    )
-                } else {
-                    DenseSpectralOperator::from_symmetric_on_identified_subspace(
-                        &h_total_original,
-                        penalty_rank,
-                    )
-                };
+                let assembled = DenseSpectralOperator::from_symmetric_on_identified_subspace(
+                    &h_original,
+                    penalty_rank,
+                );
                 // `XᵀWX + S_λ` is PSD by construction. An assembled spectrum that leaves
                 // `log|H|` unresolved, leaves a mode out or is refused as indefinite may
                 // owe it to its own error alone; a root that reproduces this `H` and
-                // resolves every mode says so and prices it (gam#2644, gam#2735). A Firth
-                // term lies outside the sum, so it keeps the assembled verdict.
-                if structural_rank.is_none() {
-                    let whole = assembled
-                        .as_ref()
-                        .ok()
-                        .filter(|op| op.active_rank() == op.dim())
-                        .map(|op| (op.raw_spectrum(), op.logdet()));
-                    let resolved = whole.is_some_and(|(spectrum, logdet)| {
-                        super::laml_logdet::assembled_logdet_is_resolved(spectrum, logdet)
-                    });
-                    if !resolved
-                        && let Some(root) = bundle.root_scale_hessian_operator.get_or_init(|| {
-                            super::laml_logdet::root_scale_hessian_operator(
-                                &root_inputs,
-                                &h_total_original,
-                                whole,
-                            )
-                            .map(std::sync::Arc::new)
-                        })
-                    {
-                        return Ok(std::sync::Arc::clone(root));
-                    }
+                // resolves every mode says so and prices it (gam#2644, gam#2735).
+                let whole = assembled
+                    .as_ref()
+                    .ok()
+                    .filter(|op| op.active_rank() == op.dim())
+                    .map(|op| (op.raw_spectrum(), op.logdet()));
+                let resolved = whole.is_some_and(|(spectrum, logdet)| {
+                    super::laml_logdet::assembled_logdet_is_resolved(spectrum, logdet)
+                });
+                if !resolved
+                    && let Some(root) = bundle.root_scale_hessian_operator.get_or_init(|| {
+                        super::laml_logdet::root_scale_hessian_operator(
+                            &root_inputs,
+                            &h_original,
+                            whole,
+                        )
+                        .map(std::sync::Arc::new)
+                    })
+                {
+                    return Ok(std::sync::Arc::clone(root));
                 }
                 assembled.map(std::sync::Arc::new).map_err(|e| {
                     EstimationError::InvalidInput(format!(
@@ -1242,13 +1185,11 @@ impl<'a> RemlState<'a> {
                 super::CriterionRankDecision {
                     predicate: if root_priced {
                         super::CriterionRankPredicate::RootScale
-                    } else if structural_rank.is_some() {
-                        super::CriterionRankPredicate::StructuralRank
                     } else {
                         super::CriterionRankPredicate::IdentifiedSubspace
                     },
                     penalty_rank,
-                    hessian: std::sync::Arc::new(h_total_original.clone()),
+                    hessian: std::sync::Arc::new(h_original.clone()),
                     operator: std::sync::Arc::clone(&operator),
                 }
             };
@@ -1269,7 +1210,7 @@ impl<'a> RemlState<'a> {
             use faer::Side;
             use gam_linalg::faer_ndarray::FaerEigh;
             let h_logdet = hessian_op.logdet();
-            let (h_above_one, h_min, h_max, h_eig_str) = match h_total_original.eigh(Side::Lower) {
+            let (h_above_one, h_min, h_max, h_eig_str) = match h_original.eigh(Side::Lower) {
                 Ok((evals, _)) => {
                     let above = evals.iter().filter(|&&s| s > 1.0).count();
                     let mn = evals.iter().copied().fold(f64::INFINITY, f64::min);
@@ -1337,7 +1278,28 @@ impl<'a> RemlState<'a> {
             );
         }
 
-        let ctx = self.build_derivative_context(pirls_result, bundle)?;
+        let firth = bundle
+            .firth_dense_operator
+            .as_ref()
+            .map(|jeffreys| -> Result<_, EstimationError> {
+                let second_order = mode == super::reml_outer_engine::EvalMode::ValueGradientHessian;
+                let laplace = super::firth_laplace::FirthLaplace::new(
+                    Arc::clone(jeffreys),
+                    &hessian_op,
+                    self.observed_weight_jets(pirls_result, second_order)?,
+                )?;
+                let inner_curvature = DenseSpectralOperator::from_symmetric_with_structural_rank(
+                    &self.bundle_matrix_in_original_basis(pirls_result, bundle.h_total.as_ref()),
+                    hessian_op.active_rank(),
+                )
+                .map_err(|error| {
+                    EstimationError::InvalidInput(format!("the Firth inner curvature: {error}"))
+                })?;
+                Ok((Arc::new(laplace), inner_curvature))
+            })
+            .transpose()?;
+        let ctx =
+            self.build_derivative_context(pirls_result, firth.as_ref().map(|(laplace, _)| laplace))?;
         let cone_normalizer =
             self.standard_cone_normalizer_input(pirls_result, &ctx, nullspace_dim)?;
         let presented = populate_inner_kkt
@@ -1349,7 +1311,7 @@ impl<'a> RemlState<'a> {
         };
         let inner_kkt_residual =
             self.presented_inner_kkt_residual(inner_kkt_residual, populate_inner_kkt);
-        self.finish_assembly(
+        let mut assembly = self.finish_assembly(
             pirls_result,
             ctx,
             hessian_op,
@@ -1359,7 +1321,12 @@ impl<'a> RemlState<'a> {
             nullspace_dim,
             inner_kkt_residual,
             cone_normalizer,
-        )
+        )?;
+        if let Some((laplace, inner_curvature)) = firth {
+            assembly.mode_response_op = Some(Arc::new(inner_curvature));
+            assembly.firth = Some(super::reml_outer_engine::ExactJeffreysTerm::new(laplace));
+        }
+        Ok(assembly)
     }
 
     /// The evaluation bundle at `rho` and the rank decision the dense criterion
@@ -1463,12 +1430,11 @@ impl<'a> RemlState<'a> {
         }
     }
 
-    /// Evaluate `assembly` with the ρ-prior and both refinements of the Laplace
-    /// term: the Firth Laplace (Tierney–Kadane) correction and the adaptive
-    /// block-local quadrature of issue #784, which replaces the Laplace summary
-    /// in the curvature directions it does not fit. Every evaluation passes
-    /// through here, so the gradient search, Newton and the EFS fixed point
-    /// optimize one criterion.
+    /// Evaluate `assembly` with the ρ-prior and the adaptive block-local
+    /// quadrature of issue #784, which replaces the Laplace summary in the
+    /// curvature directions it does not fit. Every evaluation passes through
+    /// here, so the gradient search, Newton and the EFS fixed point optimize one
+    /// criterion.
     fn evaluate_corrected(
         &self,
         rho: &Array1<f64>,
@@ -1482,8 +1448,6 @@ impl<'a> RemlState<'a> {
         ),
         EstimationError,
     > {
-        self.validate_tk_ext_coords(mode, &assembly.ext_coords)?;
-        let firth_laplace = self.tierney_kadane_terms(rho, bundle, mode, &assembly.ext_coords)?;
         let ext_len = assembly.ext_coords.len();
         // gam#2765: assembling prices the constrained Laplace term, which can refuse this trial
         // point by its typed verdict exactly as evaluating it can.
@@ -1500,7 +1464,6 @@ impl<'a> RemlState<'a> {
             self.build_prior(rho, mode),
         )
         .map_err(|error| Self::refused_trial_point(error, mode, "evaluation"))?;
-        let result = self.add_correction(result, "Firth Laplace", &firth_laplace)?;
         let own_value_band = super::block_quadrature_correction::laplace_value_band(
             &result.criterion_components,
             result.ift_residual_energy,
@@ -1520,6 +1483,8 @@ impl<'a> RemlState<'a> {
         // without `∂²Δ_b`. Otherwise `block` carried `∂²(−Δ_b)` in.
         if self.block_correction_hessian_refusal().is_some() {
             result.hessian = HessianValue::Unavailable;
+            result.hessian_absence =
+                Some(super::reml_outer_engine::OuterHessianAbsence::DeclaredByCriterion);
         }
         crate::estimate::outer_eval_capture::record_outer_criterion_components(
             result.cost,
@@ -1716,9 +1681,6 @@ impl<'a> RemlState<'a> {
                 ld_s: 0.0,
                 b_depends_on_beta: false,
                 is_penalty_like: false,
-                firth_g: None,
-                tk_eta_fixed: None,
-                tk_x_fixed: None,
             })
             .collect();
         self.assemble_and_evaluate(rho, bundle, mode, assembly)
@@ -1747,10 +1709,6 @@ impl<'a> RemlState<'a> {
         mode: super::reml_outer_engine::EvalMode,
         hyper_dirs: &[crate::estimate::reml::DirectionalHyperParam],
     ) -> Result<super::reml_outer_engine::RemlLamlResult, EstimationError> {
-        use super::reml_outer_engine::{EvalMode, OuterHessianAbsence};
-        let hessian_declined =
-            mode == EvalMode::ValueGradientHessian && self.psi_hessian_refusal().is_some();
-        let mode = if hessian_declined { EvalMode::ValueAndGradient } else { mode };
         let t0 = std::time::Instant::now();
         let bundle = if let Some(theta) = cache_theta {
             self.obtain_eval_bundle_for_outer_theta(rho, theta)?
@@ -1764,33 +1722,24 @@ impl<'a> RemlState<'a> {
             rho,
             &bundle,
             hyper_dirs,
-            mode == EvalMode::ValueGradientHessian,
+            mode == super::reml_outer_engine::EvalMode::ValueGradientHessian,
         )?;
-        let ext_coords = tau.coords;
         // gam#2987: θ carries one ψ coordinate per direction, so a builder that
         // returned a different number would give the outer plan a gradient of
         // the wrong length.
-        if ext_coords.len() != hyper_dirs.len() {
+        if tau.coords.len() != hyper_dirs.len() {
             return Err(EstimationError::LayoutError(format!(
                 "the τ-coordinate builder returned {} coordinates for {} ψ directions \
                  ({mode:?} evaluation)",
-                ext_coords.len(),
+                tau.coords.len(),
                 hyper_dirs.len()
             )));
         }
         let tau_build_ms = t1.elapsed().as_secs_f64() * 1000.0;
         let t2 = std::time::Instant::now();
         let mut assembly = self.build_auto_assembly(rho, &bundle, mode, true)?;
-        assembly.ext_coords = ext_coords;
-        if let Some(second_order) = tau.second_order {
-            assembly.ext_coord_pair_fn = Some(second_order.ext_pair);
-            assembly.rho_ext_pair_fn = Some(second_order.rho_ext_pair);
-            assembly.fixed_drift_deriv = second_order.fixed_drift;
-        }
-        let mut result = self.assemble_and_evaluate(rho, &bundle, mode, assembly)?;
-        if hessian_declined {
-            result.hessian_absence = Some(OuterHessianAbsence::DeclaredByCriterion);
-        }
+        tau.install(&mut assembly)?;
+        let result = self.assemble_and_evaluate(rho, &bundle, mode, assembly)?;
         let reml_eval_ms = t2.elapsed().as_secs_f64() * 1000.0;
 
         log::debug!(
@@ -1827,7 +1776,8 @@ impl<'a> RemlState<'a> {
             }
         };
 
-        self.evaluate_efs(p, &bundle, Vec::new())
+        let assembly = self.build_efs_assembly(p, &bundle)?;
+        self.assemble_and_evaluate_efs(p, &bundle, assembly)
     }
 
     /// EFS evaluation with anisotropic or isotropic ψ ext_coords injected.
@@ -1851,14 +1801,10 @@ impl<'a> RemlState<'a> {
             }
         };
 
-        let ext_coords = self
-            .build_tau_objects(rho, &bundle, hyper_dirs, false)?
-            .coords;
-        if ext_coords.is_empty() {
-            return self.compute_efs_steps(rho);
-        }
-
-        self.evaluate_efs(rho, &bundle, ext_coords)
+        let tau = self.build_tau_objects(rho, &bundle, hyper_dirs, false)?;
+        let mut assembly = self.build_efs_assembly(rho, &bundle)?;
+        tau.install(&mut assembly)?;
+        self.assemble_and_evaluate_efs(rho, &bundle, assembly)
     }
 
     pub(crate) fn compute_gradient(&self, p: &Array1<f64>) -> Result<Array1<f64>, EstimationError> {
@@ -2264,25 +2210,22 @@ impl<'a> RemlState<'a> {
             return self.compute_efs_steps(rho);
         }
 
-        self.evaluate_efs(rho, &bundle, ext_coords)
+        let mut assembly = self.build_efs_assembly(rho, &bundle)?;
+        assembly.ext_coords = ext_coords;
+        self.assemble_and_evaluate_efs(rho, &bundle, assembly)
     }
 
-    /// Unified EFS bridge: auto-dispatches backend, injects ext_coords,
-    /// and evaluates via `assemble_and_evaluate_efs`.
-    pub(crate) fn evaluate_efs(
+    fn build_efs_assembly(
         &self,
         rho: &Array1<f64>,
         bundle: &EvalShared,
-        ext_coords: Vec<super::reml_outer_engine::HyperCoord>,
-    ) -> Result<gam_problem::EfsEval, EstimationError> {
-        let mut assembly = self.build_auto_assembly(
+    ) -> Result<super::assembly::InnerAssembly<'static>, EstimationError> {
+        self.build_auto_assembly(
             rho,
             bundle,
             super::reml_outer_engine::EvalMode::ValueOnly,
             true,
-        )?;
-        assembly.ext_coords = ext_coords;
-        self.assemble_and_evaluate_efs(rho, bundle, assembly)
+        )
     }
 }
 
@@ -2294,7 +2237,7 @@ pub(crate) fn positive_penalty_rank_and_logdet(eigenvalues: &[f64]) -> (usize, f
 }
 
 #[cfg(test)]
-mod tk_math_tests {
+mod tests {
     use super::*;
     use crate::mixture_link::{
         beta_logistic_inverse_link_jet, beta_logistic_inverse_link_pdffourth_derivative,
@@ -2423,166 +2366,6 @@ mod tk_math_tests {
         assert!(
             (log_det - 2.0_f64.ln()).abs() < 1e-12,
             "logdet should use the single positive eigenvalue, got {log_det}"
-        );
-    }
-
-    pub(crate) fn solve_vec(h: &Array2<f64>, rhs: &Array1<f64>) -> Array1<f64> {
-        h.cholesky(Side::Lower).expect("chol(H)").solvevec(rhs)
-    }
-
-    pub(crate) fn solve_xt(h: &Array2<f64>, x: &Array2<f64>) -> Array2<f64> {
-        let mut xt = x.t().to_owned();
-        h.cholesky(Side::Lower)
-            .expect("chol(H)")
-            .solve_mat_in_place(&mut xt);
-        xt
-    }
-
-    /// Closed-form TK scalar V_TK in any DualNum-compatible field, for a
-    /// scalar (1×1) Hessian H.  Restricting to p = 1 keeps the matrix
-    /// solve to a single division, which lets us evaluate the entire
-    /// V_TK formula in Dual64 and read the analytic derivative directly
-    /// from the dual part.
-    ///
-    /// All quantities derive from the same closed forms used by
-    /// `tk_scalar_from_shared`, just expanded for the n×1 case:
-    ///   K_ij = (x_i * x_j) / h
-    ///   h_ii = K_ii = x_i² / h
-    ///   m_i  = c_i * h_ii
-    ///   y    = (Σ x_i m_i) / h          (since H⁻¹ is 1/h)
-    ///   q    = Σ x_i m_i
-    ///   V_TK = −¹⁄₈ Σ d_i h_ii²
-    ///          + ¹⁄₁₂ Σᵢⱼ c_i c_j K_ij³
-    ///          + ¹⁄₈ q · y
-    pub(crate) fn tk_scalar_dual<D: DualNum<f64> + Copy>(h: D, x: &[D], c: &[D], d_arr: &[D]) -> D {
-        let n = x.len();
-        let inv_h = D::one() / h;
-        let mut h_diag = vec![D::from(0.0); n];
-        for i in 0..n {
-            h_diag[i] = x[i] * x[i] * inv_h;
-        }
-        let mut d_term = D::from(0.0);
-        for i in 0..n {
-            d_term += d_arr[i] * h_diag[i] * h_diag[i];
-        }
-        d_term *= D::from(-0.125);
-
-        let mut c_term = D::from(0.0);
-        for i in 0..n {
-            for j in 0..n {
-                let k_ij = x[i] * x[j] * inv_h;
-                c_term += c[i] * c[j] * k_ij * k_ij * k_ij;
-            }
-        }
-        c_term *= D::from(1.0 / 12.0);
-
-        let mut q = D::from(0.0);
-        for i in 0..n {
-            q += x[i] * c[i] * h_diag[i];
-        }
-        let q_term = D::from(0.125) * q * q * inv_h;
-
-        d_term + c_term + q_term
-    }
-
-    /// Verify that `tk_gradient_from_shared` computes the exact analytic
-    /// directional derivative ∂V_TK/∂θ along a hand-chosen direction
-    /// (h_dot, x_dot, c_dot = d⊙η_dot, d_dot = e⊙η_dot).
-    ///
-    /// Reference is computed via dual-number AD on the closed-form
-    /// scalar in [`tk_scalar_dual`].  The setup uses p = 1 so the matrix solve
-    /// inside H reduces to a scalar division, which Dual64 handles
-    /// natively.
-    #[test]
-    pub(crate) fn tierney_kadane_gradient_matches_dual_ad_reference_scalarhessian() {
-        // p = 1, n = 4 toy problem.
-        let x_vec = vec![1.3_f64, -0.4, 0.7, -0.9];
-        let h_val = 2.5_f64;
-        let c = array![0.21_f64, -0.13, 0.18, 0.07];
-        let d = array![-0.05_f64, 0.09, 0.04, -0.07];
-        let e = array![0.03_f64, -0.04, 0.02, 0.018];
-        let eta_dot = array![0.11_f64, -0.06, 0.07, -0.085];
-        let x_dot_vec = vec![0.025_f64, -0.018, 0.022, -0.014];
-        let h_dot_val = 0.07_f64;
-
-        // Build dual versions of (h, x, c, d) at θ = 0 with derivatives
-        // (h_dot, x_dot, c_dot = d ⊙ η_dot, d_dot = e ⊙ η_dot).  This is
-        // the same chain rule the production code applies internally.
-        let h_dual = Dual64::new(h_val, h_dot_val);
-        let x_dual: Vec<Dual64> = x_vec
-            .iter()
-            .zip(x_dot_vec.iter())
-            .map(|(&v, &dv)| Dual64::new(v, dv))
-            .collect();
-        let c_dual: Vec<Dual64> = c
-            .iter()
-            .zip(d.iter().zip(eta_dot.iter()))
-            .map(|(&cv, (&dv, &edot))| Dual64::new(cv, dv * edot))
-            .collect();
-        let d_dual: Vec<Dual64> = d
-            .iter()
-            .zip(e.iter().zip(eta_dot.iter()))
-            .map(|(&dv, (&ev, &edot))| Dual64::new(dv, ev * edot))
-            .collect();
-
-        let v_tk_dual = tk_scalar_dual(h_dual, &x_dual, &c_dual, &d_dual);
-        let dv_tk_ad = v_tk_dual.eps;
-        let v_tk_value = v_tk_dual.re;
-
-        // Sanity-check the closed-form scalar against the production
-        // `tk_scalar_from_shared` at θ = 0.
-        let x_mat = Array2::from_shape_vec((4, 1), x_vec.clone()).unwrap();
-        let h_mat = Array2::from_shape_vec((1, 1), vec![h_val]).unwrap();
-        let z_mat = solve_xt(&h_mat, &x_mat);
-        let solve = |rhs: &Array1<f64>| -> Result<Array1<f64>, EstimationError> {
-            Ok(solve_vec(&h_mat, rhs))
-        };
-        let shared = RemlState::tk_shared_intermediates(
-            &x_mat,
-            &z_mat,
-            &c,
-            "tk scalar dual baseline",
-            &solve,
-        )
-        .expect("shared TK intermediates");
-        let mut gram = Array2::<f64>::zeros((TK_BLOCK_SIZE, TK_BLOCK_SIZE));
-        let v_tk_prod = RemlState::tk_scalar_from_shared(&x_mat, &z_mat, &d, &shared, &mut gram)
-            .expect("TK scalar (production)");
-        let scalar_rel =
-            (v_tk_value - v_tk_prod).abs() / v_tk_value.abs().max(v_tk_prod.abs()).max(1.0e-14);
-        assert!(
-            scalar_rel < 1.0e-12,
-            "TK scalar mismatch (production vs closed-form): prod={v_tk_prod:.12e}, dual_re={v_tk_value:.12e}, rel={scalar_rel:.3e}"
-        );
-
-        // Production analytic derivative through the same
-        // `tk_gradient_from_shared` path that runs in REML evaluation.
-        // We treat the derivative as a single ext coordinate so the
-        // returned gradient[0] is precisely ∂V_TK/∂θ.
-        let h_dot_mat = Array2::from_shape_vec((1, 1), vec![h_dot_val]).unwrap();
-        let x_dot_mat = Array2::from_shape_vec((4, 1), x_dot_vec.clone()).unwrap();
-        let gradient = RemlState::tk_gradient_from_shared(
-            &x_mat,
-            &z_mat,
-            &c,
-            &d,
-            &e,
-            &[],
-            &[],
-            &[h_dot_mat],
-            &[Some(eta_dot.clone())],
-            &[Some(x_dot_mat)],
-            &[Array1::<f64>::zeros(x_mat.nrows())],
-            &shared,
-            &mut gram,
-        )
-        .expect("analytic TK derivative");
-        let analytic = gradient[0];
-
-        let rel = (analytic - dv_tk_ad).abs() / analytic.abs().max(dv_tk_ad.abs()).max(1.0e-14);
-        assert!(
-            rel < 1.0e-12,
-            "Tierney-Kadane analytic c/d propagation does not match Dual64 AD reference: analytic={analytic:.12e}, ad={dv_tk_ad:.12e}, rel={rel:.3e}"
         );
     }
 

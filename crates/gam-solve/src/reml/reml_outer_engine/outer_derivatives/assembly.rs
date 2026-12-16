@@ -70,12 +70,14 @@ impl OuterPair {
 }
 
 /// Assemble the outer Hessian from the mode responses `vᵢ` and the drift corrections
-/// `DᵦH[β̇ᵢ]` the gradient formed, both over `(ρ, ψ)`.
+/// `DᵦH[β̇ᵢ]` the gradient formed, both over `(ρ, ψ)`. `remainder` is a term of the criterion beside
+/// `log|H|`: its second derivatives without the share of `β̈`, and its slope in `β`.
 pub(crate) fn compute_outer_hessian(
     solution: &InnerSolution<'_>,
     lambdas: &[f64],
     mode_responses: &[&Array1<f64>],
     corrections: &[Option<DriftDerivResult>],
+    remainder: Option<(&Array2<f64>, &Array1<f64>)>,
 ) -> Result<Array2<f64>, String> {
     let hop = &*solution.hessian_op;
     let subspace = solution.penalty_subspace_trace.as_deref();
@@ -174,7 +176,9 @@ pub(crate) fn compute_outer_hessian(
 
     let logdet_h = if incl_logdet_h {
         let cross = logdet_cross_traces(solution, &coords, &indices, spectral)?;
-        let second = second_response_traces(solution, &coords, &indices, &pairs, factor, &trace)?;
+        let slope = remainder.map(|(_, slope)| slope);
+        let second =
+            second_response_traces(solution, &coords, &indices, &pairs, factor, slope, &trace)?;
         indices
             .iter()
             .zip(&pairs)
@@ -217,7 +221,9 @@ pub(crate) fn compute_outer_hessian(
             None => pair.a - response,
         };
         let logdet_s = if incl_logdet_s { pair.ld_s } else { 0.0 };
-        let entry = data_fit + 0.5 * (logdet_h - logdet_s);
+        let entry = data_fit
+            + 0.5 * (logdet_h - logdet_s)
+            + remainder.map_or(0.0, |(pairs, _)| pairs[[i, j]]);
         if !entry.is_finite() {
             let parts = format!("data_fit={data_fit} logdet_h={logdet_h} logdet_s={logdet_s}");
             log::debug!("[OUTER non-finite] hessian[{i},{j}] {parts}");
@@ -520,16 +526,20 @@ fn factored_cross_traces(
     cross
 }
 
-/// `tr(G·(Dᵦ²H[β̇ᵢ, β̇ⱼ] + DᵦH[β̈ᵢⱼ]))` for every pair.
+/// `tr(G·(Dᵦ²H[β̇ᵢ, β̇ⱼ] + DᵦH[β̈ᵢⱼ])) + 2·slope·β̈ᵢⱼ` for every pair.
 fn second_response_traces(
     solution: &InnerSolution<'_>,
     coords: &[OuterCoordinate<'_>],
     indices: &[(usize, usize)],
     pairs: &[OuterPair],
     factor: Option<(&Array2<f64>, &ProjectedFactorCache)>,
+    slope: Option<&Array1<f64>>,
     trace: &(impl Fn(&DriftDerivResult) -> f64 + Sync),
 ) -> Result<Vec<f64>, String> {
     let deriv = &*solution.deriv_provider;
+    if slope.is_some() && deriv.scalar_glm_ingredients().is_none() {
+        return Err("a criterion remainder needs a single-predictor family".to_string());
+    }
     if !deriv.has_corrections() {
         return Ok(vec![0.0; indices.len()]);
     }
@@ -560,7 +570,10 @@ fn second_response_traces(
             Some(kernel) => kernel.xt_projected_kernel_x_diagonal(ingredients.x),
             None => solution.hessian_op.xt_logdet_kernel_x_diagonal(ingredients.x),
         };
-        let adjoint = compute_adjoint_z_c(&ingredients, mode_kernel, &leverage)?;
+        let mut adjoint = compute_adjoint_z_c(&ingredients, mode_kernel, &leverage)?;
+        if let Some(slope) = slope {
+            adjoint.scaled_add(2.0, &mode_kernel.solve(slope));
+        }
         let fourth = compute_fourth_derivative_trace_matrix(&ingredients, &modes, &leverage)?;
         return Ok(indices
             .iter()
@@ -569,7 +582,6 @@ fn second_response_traces(
             .collect());
     }
 
-    deriv.prepare_pair_directions(&modes)?;
     let mut stacked = Array2::<f64>::zeros((solution.hessian_op.dim(), indices.len()));
     for (mut column, rhs) in stacked.columns_mut().into_iter().zip(&right_hand_sides) {
         column.assign(rhs);

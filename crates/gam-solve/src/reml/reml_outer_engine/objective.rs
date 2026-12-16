@@ -336,7 +336,7 @@ pub(crate) fn reml_laml_evaluate(
         } => {
             // Fixed-dispersion Laplace / maximum penalized likelihood:
             //   V(ρ) = −ℓ(β̂) + ½ β̂ᵀSβ̂
-            //         + [½ log|H| + frozen-curvature TK − Firth]  if include_logdet_h
+            //         + [½ log|H| − Φ + Firth remainder]  if include_logdet_h
             //         − [½ log|S|₊]               if include_logdet_s
             //
             // The additive Gaussian normalization constant 0.5 * M * log(2πφ)
@@ -359,16 +359,7 @@ pub(crate) fn reml_laml_evaluate(
             let cost_logdet_diff = 0.5 * (logdet_pair_h - logdet_pair_s);
             let mut cost = cost_logdet_diff + (-solution.log_likelihood) + penalty_quad_value;
             if *include_logdet_h {
-                // Firth `−½ log|J|`: VALUE here, ρ-DERIVATIVE folded into the
-                // per-coordinate LAML trace (`a_i`) below — paired by
-                // construction through the Jeffreys operator. Tierney-Kadane
-                // is applied by `RemlState::add_correction`
-                // after the unified evaluator returns, so this core evaluator
-                // no longer carries a loose TK value/gradient pair.
-                cost -= solution
-                    .firth
-                    .as_ref()
-                    .map_or(0.0, ExactJeffreysTerm::value);
+                cost += solution.firth.as_ref().map_or(0.0, ExactJeffreysTerm::cost);
             }
             // #2454/#2644: record the SAME two penalty-energy spellings here.
             //
@@ -696,8 +687,7 @@ pub(crate) fn reml_laml_evaluate(
         }
     }
 
-    // Extract logdet flags once (same for all coordinates) — needed here for
-    // the guarded TK correction, and reused for the gradient/Hessian below.
+    // Extract logdet flags once (same for all coordinates).
     let (incl_logdet_h, incl_logdet_s) = match &solution.dispersion {
         DispersionHandling::ProfiledGaussian => (true, true),
         DispersionHandling::Fixed {
@@ -795,10 +785,16 @@ pub(crate) fn reml_laml_evaluate(
     let rho_curvature_a_k_betas =
         PenaltyEnergies::new(&curvature_lambdas, &solution.penalty_coords, &solution.beta)?.scores;
     let need_family_corrections = effective_deriv.has_corrections();
+    let firth_laplace = solution
+        .firth
+        .as_ref()
+        .filter(|_| incl_logdet_h)
+        .and_then(|term| term.laplace.as_deref());
     // The constrained Laplace term's gradient reads every coordinate's mode response (gam#2765).
     let need_rho_mode_responses = need_family_corrections
         || mode == EvalMode::ValueGradientHessian
-        || cone_term.is_some();
+        || cone_term.is_some()
+        || firth_laplace.is_some();
     // Stack the K curvature-penalty RHS whenever a later stage will need
     // rho mode responses (family logdet corrections or outer Hessian
     // assembly), plus all ext-coordinate gradient RHS, into one
@@ -1425,6 +1421,21 @@ pub(crate) fn reml_laml_evaluate(
         }
     }
 
+    let mode_responses: Vec<&Array1<f64>> = rho_v_ks.iter().flatten().chain(&ext_v_is).collect();
+    let firth_laplace = firth_laplace
+        .map(|laplace| {
+            laplace.derivatives(
+                &solution.penalty_coords,
+                &lambdas,
+                &mode_responses,
+                mode == EvalMode::ValueGradientHessian,
+            )
+        })
+        .transpose()?;
+    if let Some(terms) = &firth_laplace {
+        grad += &terms.gradient;
+    }
+
     // ─── Implicit-function-theorem gradient correction ───
     //
     // The envelope formula above is the total derivative dV/dρ_k *only* when
@@ -1537,10 +1548,14 @@ pub(crate) fn reml_laml_evaluate(
 
     // #2454: publish the ρ-block audit AFTER the KKT/IFT fold, so `total` is
     // the gradient entry the caller actually consumes and
-    // `total − (fixed_beta + logdet_h + logdet_s)` is the `kkt` part.
+    // `total − (fixed_beta + logdet_h + logdet_s)` is the `kkt` part. A Firth fit's
+    // remainder belongs to `fixed_beta`, as its value does.
     if capture_rho_parts {
         for part in rho_audit_parts.iter_mut() {
             part.total = grad[part.index];
+            if let Some(terms) = &firth_laplace {
+                part.fixed_beta += terms.gradient[part.index];
+            }
         }
         crate::estimate::outer_eval_capture::record_certificate_parts(&rho_audit_parts);
         crate::estimate::outer_eval_capture::record_rho_gradient_parts(rho_audit_parts);
@@ -1825,10 +1840,6 @@ pub(crate) fn reml_laml_evaluate(
             if mode == EvalMode::ValueGradientHessian
                 && !envelope_suppresses_outputs =>
         {
-            let rho_vs = rho_v_ks
-                .as_ref()
-                .expect("the constrained Laplace term requests every rho mode response");
-            let mode_responses: Vec<&Array1<f64>> = rho_vs.iter().chain(ext_v_is.iter()).collect();
             let assembly_start = std::time::Instant::now();
             let term_hessian = cone_laplace_outer_hessian(
                 solution,
@@ -1877,13 +1888,15 @@ pub(crate) fn reml_laml_evaluate(
                 .into());
             }
             None => {
-                let mode_responses: Vec<&Array1<f64>> =
-                    rho_v_ks.iter().flatten().chain(&ext_v_is).collect();
+                let remainder = firth_laplace
+                    .as_ref()
+                    .and_then(|terms| Some((terms.pairs.as_ref()?, &terms.beta_slope)));
                 gam_problem::HessianValue::Dense(compute_outer_hessian(
                     solution,
                     &lambdas,
                     &mode_responses,
                     &coord_corrections,
+                    remainder,
                 )?)
             }
         };
@@ -2093,13 +2106,6 @@ fn cone_laplace_outer_hessian(
         _ => None,
     };
     let mode_rhs_correction = effective_deriv.mode_response_rhs_correction();
-    // Every direction the pair loop below asks about, handed over once before it
-    // runs, so a provider with single-direction sub-blocks of `D²H` builds each
-    // of them once per direction instead of once per pair (#4528). The pair
-    // values are unchanged.
-    if effective_deriv.has_corrections() {
-        effective_deriv.prepare_pair_directions(mode_responses)?;
-    }
     // The family's fixed-β pair objects, fetched across the pool as the dense Hessian fetches its
     // own; the solution memoizes them, so the log-determinant's Hessian reads these same objects.
     let pair_indices: Vec<(usize, usize, usize, usize)> = (0..total)

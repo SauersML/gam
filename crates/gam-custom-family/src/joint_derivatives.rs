@@ -565,9 +565,7 @@ impl JeffreysHphiDriftBatchFn {
 /// LAML gradient omitted `H_Φ`'s ρ-dependence (through β̂): the objective folds
 /// `H_Φ` into `½ log|H + S_λ + H_Φ|`, so its exact gradient
 ///   `½ tr[(H+S_λ+H_Φ)⁻¹ (∂_ρ S_λ + D_β H_L[v_k] + D_β H_Φ[v_k])]`
-/// MUST include the `D_β H_Φ[v_k]` term. It is the exact analogue of the Tier-A
-/// `FirthAwareGlmDerivatives` (`unified.rs`) `−D(Hφ)[B_k]` first-order term, and
-/// of `BarrierDerivativeProvider`'s additive-correction composition pattern.
+/// MUST include the `D_β H_Φ[v_k]` term.
 ///
 /// SIGN. The trait passes `v_k = H⁻¹(A_kβ̂)`; the mode response is `δβ = −v_k`.
 /// We negate before invoking the drift closure, so `corr = + D_β H_Φ[δβ]` is
@@ -1001,15 +999,6 @@ pub(crate) fn scale_hypercoord(mut coord: HyperCoord, scale: f64) -> HyperCoord 
         return coord;
     }
     coord.g *= scale;
-    if let Some(firth_g) = coord.firth_g.as_mut() {
-        *firth_g *= scale;
-    }
-    if let Some(tk_eta_fixed) = coord.tk_eta_fixed.as_mut() {
-        *tk_eta_fixed *= scale;
-    }
-    if let Some(tk_x_fixed) = coord.tk_x_fixed.as_mut() {
-        *tk_x_fixed *= scale;
-    }
     coord.drift = scale_hypercoord_drift(coord.drift, scale);
     coord
 }

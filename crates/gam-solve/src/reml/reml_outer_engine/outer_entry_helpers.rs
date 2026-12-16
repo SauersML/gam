@@ -75,7 +75,7 @@ pub enum OuterHessianAbsence {
     /// A term of the criterion has no known second derivative over these
     /// coordinates, which is a property of the model. The Hessian of the other
     /// terms is not the criterion's, so none is published
-    /// (`RemlState::psi_hessian_refusal`).
+    /// (`RemlState::block_correction_hessian_refusal`).
     ///
     /// A consumer whose own output is DEFINED without the Hessian -- the
     /// smoothing correction, whose absence leaves the uncorrected covariance --
@@ -1678,9 +1678,6 @@ impl<'a> HessianDerivativeProvider for BorrowedDerivProvider<'a> {
         x: &Array1<f64>,
     ) -> Result<Vec<Option<Array1<f64>>>, String> {
         self.0.hessian_second_derivative_corrections_applied(triples, x)
-    }
-    fn prepare_pair_directions(&self, mode_responses: &[&Array1<f64>]) -> Result<(), String> {
-        self.0.prepare_pair_directions(mode_responses)
     }
     fn hessian_second_derivative_correction_traces(
         &self,

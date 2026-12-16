@@ -290,6 +290,9 @@ pub struct InnerSolution<'dp> {
     /// because `v_k` enters the gradient through the drift trace
     /// `½ tr(M_DD⁻¹ D_β M_DD[v_k])`.
     ///
+    /// A Firth fit of one linear predictor is another: its remainder completes
+    /// `½log|H|` on `XᵀWX + S_λ`, while the inner mode solves `XᵀWX + S_λ − H_φ`.
+    ///
     /// Set this ONLY to a genuinely different operator; leaving it `None` keeps
     /// every existing lane byte-identical.
     pub mode_response_op: Option<Arc<dyn HessianFactorization>>,
@@ -585,9 +588,6 @@ impl<'dp> InnerSolutionBuilder<'dp> {
         self
     }
 
-    /// Install a pre-built Jeffreys/Firth term (Tier-A operator-backed via
-    /// `ExactJeffreysTerm::new`, or the Tier-B value-only carrier via
-    /// `ExactJeffreysTerm::value_only`).
     pub(crate) fn firth_term(mut self, term: Option<ExactJeffreysTerm>) -> Self {
         self.firth = term;
         self

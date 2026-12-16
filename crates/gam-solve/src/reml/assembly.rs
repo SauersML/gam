@@ -194,11 +194,9 @@ pub struct InnerAssembly<'dp> {
 
     // === Optional decorations (sensible defaults when None/zero) ===
     pub deriv_provider: Option<Box<dyn HessianDerivativeProvider + 'dp>>,
-    /// Jeffreys/Firth scalar contribution to the LAML cost. Tier-A GLM callers
-    /// construct it from the dense operator (`ExactJeffreysTerm::new`); the
-    /// Tier-B coupled joint path installs the value-only carrier
-    /// (`ExactJeffreysTerm::value_only`) so the cost subtracts the same gated
-    /// `Φ(β̂)` its inner Newton optimized (gam#979).
+    /// What a Jeffreys-penalized fit adds to the criterion. The coupled joint
+    /// path installs `ExactJeffreysTerm::value_only`, so the cost subtracts the
+    /// same gated `Φ(β̂)` its inner Newton optimized (gam#979).
     pub firth: Option<crate::estimate::reml::reml_outer_engine::ExactJeffreysTerm>,
     pub nullspace_dim: Option<f64>,
     pub kkt_residual: Option<ProjectedKktResidual>,

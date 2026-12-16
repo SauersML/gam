@@ -990,9 +990,6 @@ pub struct HyperCoord {
     pub ld_s: f64,
     pub b_depends_on_beta: bool,
     pub is_penalty_like: bool,
-    pub firth_g: Option<Array1<f64>>,
-    pub tk_eta_fixed: Option<Array1<f64>>,
-    pub tk_x_fixed: Option<Array2<f64>>,
 }
 
 #[derive(Clone)]

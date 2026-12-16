@@ -130,27 +130,52 @@ pub(crate) type HyperPairFn =
 pub(crate) struct TauObjects {
     pub(crate) coords: Vec<super::reml_outer_engine::HyperCoord>,
     /// Present on a second-order request.
-    pub(crate) second_order: Option<TauSecondOrder>,
+    second_order: Option<TauSecondOrder>,
+    /// What a Jeffreys term differentiates along the design; absent without one.
+    jeffreys: Option<Arc<TauGeometry>>,
 }
 
-pub(crate) struct TauSecondOrder {
-    pub(crate) ext_pair: HyperPairFn,
-    pub(crate) rho_ext_pair: HyperPairFn,
+struct TauSecondOrder {
+    ext_pair: HyperPairFn,
+    rho_ext_pair: HyperPairFn,
     /// `D_β B_τ[·]`, absent where the working weights do not move with `β`.
-    pub(crate) fixed_drift: Option<super::reml_outer_engine::FixedDriftDerivFn>,
+    fixed_drift: Option<super::reml_outer_engine::FixedDriftDerivFn>,
+}
+
+impl TauObjects {
+    /// Make these the design-moving coordinates of `assembly`.
+    pub(crate) fn install(
+        self,
+        assembly: &mut super::assembly::InnerAssembly<'_>,
+    ) -> Result<(), EstimationError> {
+        assembly.ext_coords = self.coords;
+        if let Some(second_order) = self.second_order {
+            assembly.ext_coord_pair_fn = Some(second_order.ext_pair);
+            assembly.rho_ext_pair_fn = Some(second_order.rho_ext_pair);
+            assembly.fixed_drift_deriv = second_order.fixed_drift;
+        }
+        if let Some(geometry) = self.jeffreys
+            && let Some(laplace) = assembly.firth.as_ref().and_then(|term| term.laplace.as_ref())
+        {
+            laplace.move_design(geometry)?;
+        }
+        Ok(())
+    }
 }
 
 /// One ψ direction's inputs at the converged mode.
-struct TauDirection {
+pub(super) struct TauDirection {
     x_tau: Arc<HyperDesignDerivative>,
-    s_tau: Array2<f64>,
+    pub(super) s_tau: Array2<f64>,
     /// `X_τ β̂`.
-    eta_tau: Array1<f64>,
+    pub(super) eta_tau: Array1<f64>,
     /// `c ⊙ X_τ β̂`, absent where the working weights do not move with `η`.
     c_eta_tau: Option<Array1<f64>>,
     /// The rows of `X_τ`, held exactly when the criterion carries the Jeffreys
     /// term, whose partials read them.
-    rows: Option<Array2<f64>>,
+    pub(super) rows: Option<Arc<Array2<f64>>>,
+    /// The Jeffreys term's motion along `τ` at a fixed `β`.
+    pub(super) jeffreys: Option<super::firth::JeffreysMotion>,
 }
 
 /// `(a, g)` of one design-moving coordinate from the exact ψ-derivatives
@@ -166,15 +191,15 @@ fn gram_first_partials(
 }
 
 /// `X_{τ_iτ_j}` and `S_{τ_iτ_j}`, each absent where it is zero.
-struct TauSecondPartials {
-    x: Option<HyperDesignDerivative>,
-    s: Option<Array2<f64>>,
+pub(super) struct TauSecondPartials {
+    pub(super) x: Option<HyperDesignDerivative>,
+    pub(super) s: Option<Array2<f64>>,
 }
 
 /// What every ψ object of one evaluation reads, in the original basis.
-struct TauGeometry {
+pub(super) struct TauGeometry {
     x: Arc<DesignMatrix>,
-    beta: Array1<f64>,
+    pub(super) beta: Array1<f64>,
     /// `u = ∂ℓ/∂η`.
     score: Array1<f64>,
     /// Observed-information working weights, signed for non-canonical links.
@@ -184,13 +209,23 @@ struct TauGeometry {
     d: Array1<f64>,
     firth: Option<Arc<super::FirthDenseOperator>>,
     pld: Arc<super::penalty_logdet::PenaltyPseudologdet>,
-    directions: Vec<TauDirection>,
+    pub(super) directions: Vec<TauDirection>,
     /// The upper triangle by columns; empty on a first-order request.
     second: Vec<TauSecondPartials>,
+    /// `∂S_k/∂τ_j`, by direction and then by penalty; empty on a first-order request.
+    pub(super) penalty_partials: Vec<Vec<Option<Array2<f64>>>>,
 }
 
 impl TauGeometry {
-    fn second(&self, i: usize, j: usize) -> &TauSecondPartials {
+    /// `X_τ v`.
+    pub(super) fn forward(&self, index: usize, v: &Array1<f64>) -> Result<Array1<f64>, String> {
+        self.directions[index]
+            .x_tau
+            .forward_mul_original(v)
+            .map_err(|error| format!("ψ coordinate {index}: {error}"))
+    }
+
+    pub(super) fn second(&self, i: usize, j: usize) -> &TauSecondPartials {
         let (row, col) = (i.min(j), i.max(j));
         &self.second[col * (col + 1) / 2 + row]
     }
@@ -237,19 +272,14 @@ impl TauGeometry {
             a += 0.5 * self.beta.dot(&s_beta);
             g += &s_beta;
         }
-        let mut dense = second.s.clone();
-        if let (Some(op), Some(x_i), Some(x_j)) =
-            (self.firth.as_ref(), di.rows.as_ref(), dj.rows.as_ref())
+        if let (Some(op), Some(along_i), Some(along_j)) =
+            (self.firth.as_ref(), di.jeffreys.as_ref(), dj.jeffreys.as_ref())
         {
             let x_ij = second.x.as_ref().map(HyperDesignDerivative::materialize);
-            let partials = op.exact_tau_tau_kernel(x_i, x_j, x_ij.as_ref(), &self.beta, true);
-            a -= partials.phi_tau_tau_partial;
-            g -= &partials.gphi_tau_tau;
-            if let Some(kernel) = partials.tau_tau_kernel.as_ref() {
-                let p = self.beta.len();
-                let hphi = op.hphi_tau_tau_partial_apply(x_i, x_j, kernel, &Array2::eye(p));
-                *dense.get_or_insert_with(|| Array2::zeros((p, p))) -= &hphi;
-            }
+            let eta_ij = x_ij.as_ref().map(|x| x.dot(&self.beta));
+            let (phi, g_phi) = op.curvature(along_i, along_j, x_ij.as_ref(), eta_ij.as_ref());
+            a -= phi;
+            g -= &g_phi;
         }
         Ok(super::reml_outer_engine::HyperCoordPair {
             a,
@@ -260,7 +290,6 @@ impl TauGeometry {
                 i,
                 j,
                 curvature,
-                dense,
             })),
             ld_s: self
                 .pld
@@ -269,19 +298,16 @@ impl TauGeometry {
     }
 
     /// `D_β B_τ[δ] = X_τᵀdiag(c⊙Xδ)X + Xᵀdiag(c⊙Xδ)X_τ
-    ///              + Xᵀdiag(c⊙X_τδ + d⊙Xδ⊙X_τβ̂)X − D_β(H_φ,τ)[δ]`.
+    ///              + Xᵀdiag(c⊙X_τδ + d⊙Xδ⊙X_τβ̂)X`.
     fn fixed_drift_derivative(
         &self,
         index: usize,
         delta: &Array1<f64>,
     ) -> Result<Option<super::reml_outer_engine::DriftDerivResult>, String> {
-        use super::reml_outer_engine::{CompositeHyperOperator, DriftDerivResult, HyperOperator};
+        use super::reml_outer_engine::DriftDerivResult;
         let direction = &self.directions[index];
         let x_delta = self.x.matrixvectormultiply(delta);
-        let mut under_x = direction
-            .x_tau
-            .forward_mul_original(delta)
-            .map_err(|error| format!("tau fixed-drift derivative coordinate {index}: {error}"))?;
+        let mut under_x = self.forward(index, delta)?;
         Zip::from(&mut under_x)
             .and(&self.c)
             .and(&self.d)
@@ -289,45 +315,27 @@ impl TauGeometry {
             .and(&direction.eta_tau)
             .par_for_each(|value, &c, &d, &xd, &eta| *value = c * *value + d * xd * eta);
         let c_x_delta = &self.c * &x_delta;
-        let operator = c_x_delta
+        Ok(c_x_delta
             .iter()
             .chain(under_x.iter())
             .any(|value| *value != 0.0)
-            .then(|| -> Arc<dyn HyperOperator> {
-                Arc::new(TauBetaDriftDerivOperator {
+            .then(|| {
+                DriftDerivResult::Operator(Arc::new(TauBetaDriftDerivOperator {
                     x_tau: Arc::clone(&direction.x_tau),
                     x_design: Arc::clone(&self.x),
                     c_x_u: c_x_delta,
                     c_x_tau_u_plus_d_cross: under_x,
                     p: delta.len(),
-                })
-            });
-        let jeffreys = match (self.firth.as_ref(), direction.rows.as_ref()) {
-            (Some(op), Some(rows)) => op
-                .d_beta_hphi_tau_partial_dense(rows, &self.beta, delta)
-                .map(|matrix| -matrix),
-            _ => None,
-        };
-        Ok(match (jeffreys, operator) {
-            (None, None) => None,
-            (Some(dense), None) => Some(DriftDerivResult::Dense(dense)),
-            (None, Some(operator)) => Some(DriftDerivResult::Operator(operator)),
-            (dense, Some(operator)) => {
-                Some(DriftDerivResult::Operator(Arc::new(CompositeHyperOperator {
-                    dense,
-                    operators: vec![operator],
-                    dim_hint: delta.len(),
-                })))
-            }
-        })
+                }))
+            }))
     }
 }
 
-/// `∂²H/∂τ_i∂τ_j|_β`, with `H = XᵀWX + S − H_φ`:
+/// `∂²H/∂τ_i∂τ_j|_β`, with `H = XᵀWX + S`:
 ///
 /// ```text
 ///   X_iᵀWX_j + X_ijᵀWX + X_iᵀdiag(c⊙η_j)X + X_jᵀdiag(c⊙η_i)X  + transposes
-///   + Xᵀdiag(d⊙η_i⊙η_j + c⊙η_ij)X + S_ij − (H_φ)_ij
+///   + Xᵀdiag(d⊙η_i⊙η_j + c⊙η_ij)X + S_ij
 /// ```
 struct TauTauPairHyperOperator {
     geometry: Arc<TauGeometry>,
@@ -335,8 +343,6 @@ struct TauTauPairHyperOperator {
     j: usize,
     /// `d⊙η_i⊙η_j + c⊙η_ij`.
     curvature: Option<Array1<f64>>,
-    /// `S_ij − (H_φ)_ij`.
-    dense: Option<Array2<f64>>,
 }
 
 impl super::reml_outer_engine::HyperOperator for TauTauPairHyperOperator {
@@ -382,8 +388,8 @@ impl super::reml_outer_engine::HyperOperator for TauTauPairHyperOperator {
             out += &transpose(x_ij, &(w * &x_v));
         }
         out += &geometry.x.transpose_vector_multiply(&under_x);
-        if let Some(dense) = self.dense.as_ref() {
-            out += &dense.dot(v);
+        if let Some(s_ij) = second.s.as_ref() {
+            out += &s_ij.dot(v);
         }
         out
     }
@@ -552,12 +558,12 @@ impl<'a> RemlState<'a> {
     /// coefficient basis every criterion assembly is priced in.
     ///
     /// For each direction `τ`, holding `β` at `β̂`, the partials of
-    /// `F = −ℓ + ½βᵀSβ − Φ`, its score, its Hessian and `log|S|₊`:
+    /// `F = −ℓ + ½βᵀSβ − Φ`, its score, the curvature `XᵀWX + S` and `log|S|₊`:
     ///
     /// | Field   | Formula |
     /// | `a`     | `−uᵀX_τβ̂ + ½β̂ᵀS_τβ̂ − Φ_τ` |
     /// | `g`     | `XᵀWX_τβ̂ + S_τβ̂ − X_τᵀu − (g_Φ)_τ` |
-    /// | `B`     | `X_τᵀWX + XᵀWX_τ + Xᵀdiag(c⊙X_τβ̂)X + S_τ − (H_φ)_τ` |
+    /// | `B`     | `X_τᵀWX + XᵀWX_τ + Xᵀdiag(c⊙X_τβ̂)X + S_τ` |
     /// | `ld_s`  | `tr(S⁺S_τ)` |
     ///
     /// Every lane calls this one builder, so the value, gradient, Hessian and
@@ -576,6 +582,7 @@ impl<'a> RemlState<'a> {
             return Ok(TauObjects {
                 coords: Vec::new(),
                 second_order: None,
+                jeffreys: None,
             });
         }
         let pirls_result = bundle.pirls_result.as_ref();
@@ -627,11 +634,9 @@ impl<'a> RemlState<'a> {
                     ld_s: pld.tau_gradient_component(&s_tau),
                     b_depends_on_beta: false,
                     is_penalty_like: hyper_dirs[0].is_penalty_like,
-                    firth_g: None,
-                    tk_eta_fixed: None,
-                    tk_x_fixed: None,
                 }],
                 second_order: None,
+                jeffreys: None,
             });
         }
 
@@ -640,18 +645,29 @@ impl<'a> RemlState<'a> {
             .iter()
             .map(|dir| {
                 let eta_tau = dir.x_tau_original.forward_mul_original(&beta)?;
+                let rows = firth.as_ref().map(|_| Arc::new(dir.x_tau_dense()));
                 Ok(TauDirection {
                     x_tau: Arc::new(dir.x_tau_original.clone()),
                     s_tau: dir.penalty_total_at(rho, p)?,
                     c_eta_tau: (!is_gaussian_identity)
                         .then(|| directional_curvature_weights(&c, &eta_tau)),
+                    jeffreys: firth.as_ref().map(|op| op.motion(rows.as_ref(), eta_tau.clone())),
                     eta_tau,
-                    rows: firth.as_ref().map(|_| dir.x_tau_dense()),
+                    rows,
                 })
             })
             .collect::<Result<Vec<_>, EstimationError>>()?;
         let mut second = Vec::new();
+        let mut penalty_partials = Vec::new();
         if second_order {
+            for dir in hyper_dirs {
+                let mut partials = vec![None; lambdas.len()];
+                for component in dir.penalty_first_components() {
+                    partials[component.penalty_index] =
+                        Some(component.matrix.scaled_materialize(1.0));
+                }
+                penalty_partials.push(partials);
+            }
             for j in 0..hyper_dirs.len() {
                 for i in 0..=j {
                     let components = Self::get_pairwisesecond_penalty_components(hyper_dirs, i, j)?;
@@ -690,6 +706,7 @@ impl<'a> RemlState<'a> {
             pld,
             directions,
             second,
+            penalty_partials,
         });
         let beta = &geometry.beta;
 
@@ -707,18 +724,10 @@ impl<'a> RemlState<'a> {
                         - &direction.x_tau.transpose_mul_original(&geometry.score)?,
                 ),
             };
-            let mut firth_g = None;
-            let mut dense_drift = direction.s_tau.clone();
-            if let (Some(op), Some(rows)) = (geometry.firth.as_ref(), direction.rows.as_ref()) {
-                let partials =
-                    Self::firth_exact_tau_kernel(op, rows, beta, dir.x_tau_original.any_nonzero());
-                a -= partials.phi_tau_partial;
-                g -= &partials.gphi_tau;
-                if let Some(kernel) = partials.tau_kernel.as_ref() {
-                    dense_drift -=
-                        &Self::firth_hphi_tau_partial_apply(op, rows, kernel, &Array2::eye(p));
-                }
-                firth_g = Some(partials.gphi_tau);
+            if let (Some(op), Some(along)) = (geometry.firth.as_ref(), direction.jeffreys.as_ref())
+            {
+                a -= op.value_slope(along);
+                g -= &op.score_slope(along);
             }
             coords.push(HyperCoord {
                 a,
@@ -727,22 +736,21 @@ impl<'a> RemlState<'a> {
                     x_tau: Arc::clone(&direction.x_tau),
                     x_design: self.x().clone(),
                     w_diag: geometry.weights.clone(),
-                    dense: dense_drift,
+                    dense: direction.s_tau.clone(),
                     c_x_tau_beta: direction.c_eta_tau.clone(),
                     p,
                 })),
                 ld_s: geometry.pld.tau_gradient_component(&direction.s_tau),
                 b_depends_on_beta: !is_gaussian_identity,
                 is_penalty_like: dir.is_penalty_like,
-                firth_g,
-                tk_eta_fixed: Some(direction.eta_tau.clone()),
-                tk_x_fixed: direction.rows.clone(),
             });
         }
+        let jeffreys = geometry.firth.is_some().then(|| Arc::clone(&geometry));
         if !second_order {
             return Ok(TauObjects {
                 coords,
                 second_order: None,
+                jeffreys,
             });
         }
 
@@ -751,22 +759,15 @@ impl<'a> RemlState<'a> {
         let s_k = Self::canonical_penalty_matrices(
             &bundle.applied_canonical_penalties(&self.canonical_penalties)?,
         );
-        // `∂S_k/∂τ_j`, by direction and then by penalty.
-        let mut s_k_tau: Vec<Vec<Option<Array2<f64>>>> =
-            vec![vec![None; lambdas.len()]; hyper_dirs.len()];
-        for (row, dir) in s_k_tau.iter_mut().zip(hyper_dirs) {
-            for component in dir.penalty_first_components() {
-                row[component.penalty_index] = Some(component.matrix.scaled_materialize(1.0));
-            }
-        }
         let ext_geometry = Arc::clone(&geometry);
         let rho_geometry = Arc::clone(&geometry);
         Ok(TauObjects {
             coords,
+            jeffreys,
             second_order: Some(TauSecondOrder {
                 ext_pair: Box::new(move |i: usize, j: usize| ext_geometry.tau_tau_pair(i, j)),
                 rho_ext_pair: Box::new(move |k: usize, j: usize| {
-                    let partial = s_k_tau[j][k].as_ref();
+                    let partial = rho_geometry.penalty_partials[j][k].as_ref();
                     let b_mat = partial.map_or_else(
                         || Array2::zeros((p, p)),
                         |matrix| matrix * lambdas[k],
@@ -1138,9 +1139,6 @@ impl LinkParamPartials {
                     // The weights depend on β through η.
                     b_depends_on_beta: true,
                     is_penalty_like: false,
-                    firth_g: None,
-                    tk_eta_fixed: None,
-                    tk_x_fixed: None,
                 },
             )
             .collect()
