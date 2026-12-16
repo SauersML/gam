@@ -4245,6 +4245,7 @@ impl<'a> RemlState<'a> {
         self.sparse_penalty_block_count = sparse_penalty_block_count;
         self.p = p;
         self.nullspace_dims = nullspace_dims;
+        self.block_corrections = Default::default();
         self.coefficient_lower_bounds = coefficient_lower_bounds;
         self.linear_constraints = linear_constraints;
         // The Gaussian-fixed cache is keyed to (X, y, w, offset); replacing the
@@ -4367,6 +4368,7 @@ impl<'a> RemlState<'a> {
         self.reparam_invariant = reparam_invariant;
         self.sparse_penalty_block_count = sparse_penalty_block_count;
         self.nullspace_dims = nullspace_dims;
+        self.block_corrections = Default::default();
         // The penalized Hessian / logdet depend on S(ψ); a new penalty
         // invalidates every memoized factorization and eval. The design-keyed
         // Gaussian Gram cache and its ψ-derivative are NOT cleared here: those
