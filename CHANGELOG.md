@@ -1,5 +1,15 @@
 ## Unreleased
 
+- **A default tensor smooth grows only along the covariates that need it.** `te(x, z)` used to
+  double the knots of all covariates at once, which multiplies its coefficients by four each time.
+  Each covariate is now refined alone first, and all of them together only when none helps alone
+  and the residuals still show structure.
+
+- **A default smooth keeps growing when a smoothing parameter ends at its limit** (gam#3993). Such
+  a fit recorded no error for its criterion, so it was never compared with a larger basis and
+  stayed at its first, coarse one. `te(x, z)` on data of `x * sin(z)` could miss most of the
+  surface, and one row far from all others could leave a whole curve nearly straight.
+
 - **Fits of yes/no and count data no longer search twice for the same curve** (gam#784, gam#4595).
   Where few rows make the posterior skewed, the smoothing search used to be repeated under a
   corrected criterion. That second search now runs only if the correction moves the curve by more
