@@ -925,6 +925,7 @@ mod required_covariance_tests {
     fn the_correction_drops_directions_under_the_gradient_floor_2346() {
         let correction = |outer_hessian: Array2<f64>| {
             smoothing_correction(CertifiedPosterior {
+                precision: &Array2::eye(2),
                 ambient: &Array2::eye(2),
                 constrained: None,
                 scores: &Array2::eye(2),

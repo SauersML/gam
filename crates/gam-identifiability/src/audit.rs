@@ -311,19 +311,20 @@ impl Information {
                 };
                 format!("{} is reproduced by {}{limit}", name(column), named.join(", "))
             };
+            // Which of two columns told apart yields changes the predictor by nothing a step
+            // resolves, so neither the tie nor the lone block is refused.
             let tie = partners.iter().copied().find(|&partner| {
-                block_of[partner] != block && priority[partner] == priority[column]
+                !told_apart && block_of[partner] != block && priority[partner] == priority[column]
             });
-            if told_apart {
-                // Which column yields changes the predictor by nothing a step resolves.
-            } else if let Some(partner) = tie {
+            if let Some(partner) = tie {
                 refusals.push(format!(
                     "{reason}, and blocks '{}' and '{}' have the same gauge priority {}: absorb \
                      the shared direction into one of them, or reparameterize one with a \
                      sum-to-zero or orthogonality constraint",
                     specs[block].name, specs[block_of[partner]].name, priority[column]
                 ));
-            } else if self.outputs == 1
+            } else if !told_apart
+                && self.outputs == 1
                 // With fewer rows than columns, some block is redundant whatever
                 // the model says (#1388).
                 && self.observations >= width
