@@ -556,6 +556,19 @@ impl GaussianRemlBlocksProfile {
         // criterion's statistical resolution `1/(2n)` instead left `|∂V/∂ρ|`
         // near `1e-3` and every VJP off by `(∂V/∂ρ)·dρ̂/d(input)`.
         let growth = accumulation_growth(self.y.len() + p * p);
+        // Each `y − Xβ` rounds in proportion to its terms, not to the residual they leave. Beside a
+        // steep column the terms are a million times larger.
+        let residual_growth = accumulation_growth(p + 1)
+            * self
+                .design
+                .outer_iter()
+                .zip(self.y.iter().zip(self.weights.iter().zip(residual.iter())))
+                .map(|(row, (&response, (&weight, &left)))| {
+                    let terms: f64 = row.iter().zip(&coefficients).map(|(x, beta)| (x * beta).abs()).sum();
+                    2.0 * weight * left.abs() * (response.abs() + terms)
+                })
+                .sum::<f64>()
+            / q;
         let logdet_normal_magnitude = 2.0
             * (factor.diag().iter().map(|value| value.ln().abs()).sum::<f64>()
                 + scales.iter().map(|value| value.ln().abs()).sum::<f64>());
@@ -579,15 +592,13 @@ impl GaussianRemlBlocksProfile {
                     + logdet_normal_magnitude
                     + logdet_penalty_magnitude)
                 + self.observation_measure.value.abs())
+            + 0.5 * self.nu * residual_growth
             + inner_residual_energy;
         let gradient_band = Array1::from_iter((0..f_blocks).map(|block| {
-            growth
-                * 0.5
-                * (t_values[block]
-                    + self.domain.canonical_penalties[block].rank() as f64
-                    + tau * b_values[block])
+            0.5 * (growth * (t_values[block] + self.domain.canonical_penalties[block].rank() as f64)
+                + (growth + residual_growth) * tau * b_values[block])
         }));
-        let hessian_band = growth * hessian_magnitude.iter().map(|value| value * value).sum::<f64>().sqrt();
+        let hessian_band = (growth + 2.0 * residual_growth) * hessian_magnitude.iter().map(|value| value * value).sum::<f64>().sqrt();
         let bands = DecrementBands {
             objective: objective_band,
             tolerance: objective_band,
