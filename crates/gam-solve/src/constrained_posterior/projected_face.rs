@@ -40,6 +40,7 @@
 //! so the law is read from the normals before and after their move.
 
 use super::RowNearFace;
+use gam_linalg::faer_ndarray::FaerEigh;
 use gam_linalg::roundoff::accumulation_growth;
 use gam_linalg::triangular::{
     CholeskyGuard, cholesky_factor_in_place, forward_substitution_lower_matrix,
@@ -74,6 +75,8 @@ pub(super) struct HeldRows {
     along: Vec<f64>,
     rest: Vec<f64>,
     exchange: Vec<f64>,
+    /// The point being moved, where it was.
+    start: Vec<f64>,
 }
 
 impl HeldRows {
@@ -198,6 +201,20 @@ impl ProjectedFace {
         self
     }
 
+    /// The most by which a step of one standard deviation of the Gaussian exceeds one in
+    /// the metric.
+    pub(super) fn widening(&self) -> Result<f64, String> {
+        let Some(spread) = &self.spread else {
+            return Ok(1.0);
+        };
+        let (squares, _) = spread
+            .t()
+            .dot(spread)
+            .eigh(faer::Side::Lower)
+            .map_err(|error| format!("the widening of a constrained posterior: {error}"))?;
+        Ok(squares.iter().fold(0.0f64, |most, &square| most.max(square)).sqrt())
+    }
+
     /// The number of retained rows, the coordinates of a point.
     pub(super) fn dimension(&self) -> usize {
         self.normals.ncols()
@@ -249,7 +266,8 @@ impl ProjectedFace {
         mut values: ArrayViewMut1<'_, f64>,
     ) -> Result<(), String> {
         held.clear();
-        let start = point.to_vec();
+        held.start.clear();
+        held.start.extend_from_slice(point);
         let mut distance = 0.0;
         while let Some((row, mut value)) = self.most_violated(point, &held.rows) {
             let normal = self.normals.row(row);
@@ -263,9 +281,7 @@ impl ProjectedFace {
                 let (released, limit) = held.first_released();
                 let step = full.min(limit);
                 if step == f64::INFINITY {
-                    return Err(
-                        "no coefficient vector satisfies all inequality constraints".to_string()
-                    );
+                    return Err("the constraints leave no interior".to_string());
                 }
                 for (multiplier, exchange) in held.multipliers.iter_mut().zip(&held.exchange) {
                     *multiplier -= step * exchange;
@@ -285,7 +301,8 @@ impl ProjectedFace {
             }
             // The distance rises with every row that is taken up. Where it does not,
             // what is left of the violation is rounding.
-            let moved: f64 = point.iter().zip(&start).map(|(a, b)| (a - b) * (a - b)).sum();
+            let moved: f64 =
+                point.iter().zip(&held.start).map(|(a, b)| (a - b) * (a - b)).sum();
             if !(moved > distance) {
                 break;
             }
@@ -380,7 +397,7 @@ mod tests {
         let empty = face(vec![-1.0, -1.0], array![[1.0], [-1.0]]);
         let outcome =
             empty.nearest(&mut [0.0], &mut HeldRows::default(), Array1::zeros(1).view_mut());
-        assert!(outcome.expect_err("no point is feasible").contains("satisfies all"));
+        assert!(outcome.expect_err("no point is feasible").contains("no interior"));
     }
 
     /// The optimality conditions determine the nearest point: it is feasible, it
@@ -523,6 +540,25 @@ mod tests {
                 truth[[i, j]]
             );
         }
+    }
+
+    /// A bound six standard deviations of the fit away is two of the wider Gaussian's.
+    #[test]
+    fn a_wider_gaussian_reaches_a_row_the_fit_does_not() {
+        let constraints = LinearInequalityConstraints::new(array![[1.0, 0.0]], array![0.0])
+            .expect("one bound");
+        let center = array![6.0, 1.0];
+        let covariance = Array2::<f64>::eye(2);
+        let geometry = law(&covariance, &center, &center, &constraints);
+        assert!(geometry.correction().expect("moments").is_none(), "out of the fit's reach");
+        let ambient = array![[9.0, 0.0], [0.0, 1.0]];
+        let wider = geometry
+            .under(ambient.dot(&constraints.a.t()).view())
+            .expect("the law of the wider Gaussian");
+        let mean = wider.posterior_mean().expect("a mean");
+        let expected = 6.0 * normal_cdf(2.0) + 3.0 * normal_pdf(2.0);
+        assert!((mean[0] - expected).abs() < 3e-3, "{mean} against {expected}");
+        assert!(expected > 6.02, "the bound moves the mean by more than the tolerance");
     }
 
     /// Rising coefficients whose ends differ by at least one half: five rows on four

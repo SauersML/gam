@@ -139,10 +139,7 @@
 //! whole-face check dropped anything, so the choice is visible on the fit that
 //! made it rather than inferable from this file.
 
-use gam_math::probability::{
-    normal_logsf, standard_normal_quantile,
-    standard_normal_quantile_from_log_cdf,
-};
+use gam_math::probability::{normal_logsf, standard_normal_quantile_from_log_cdf};
 use crate::estimate::ParametricColumnConditioning;
 use gam_problem::LinearInequalityConstraints;
 
@@ -941,14 +938,14 @@ impl ConstrainedPosteriorGeometry {
         let ConstraintLaw::Projected { normals } = &self.law else {
             return Err("a truncated posterior does not move its draws".to_string());
         };
-        let own = covariance.dot(&self.constraints.a.t());
-        let near = projection_candidates(normals.view(), own.view(), &self.mode, &self.constraints)?;
+        let rows = constraint_face_candidates(normals.view(), &self.mode, &self.constraints)?;
         let retained = correction.face();
         let center = self.unconstrained_center()?;
-        let face = ProjectedFace::new(&near, retained, center, &self.constraints)?;
+        let face = ProjectedFace::new(&rows, retained, center, &self.constraints)?;
         if retained.len() == correction.rows.len() {
             return Ok(face);
         }
+        let own = covariance.dot(&self.constraints.a.t());
         Ok(face.spread_by(&GaussianOnFace::new(own.view(), retained, &self.constraints)?.factor))
     }
 
@@ -1388,9 +1385,9 @@ fn scalar_truncated_quantile(
 /// * `unconstrained_center` — `β_unc = β̂ − Σ·∇ℓ_p(β̂)`.
 /// * `constraints` — `A β ≥ b`.
 ///
-/// `None` is returned when every row's standardized slack exceeds the
-/// resolution horizon, which includes the case of a fit whose constraints are
-/// all inactive. Callers must then report `Σ` unchanged, bit for bit.
+/// `None` is returned when no row is within reach of a draw, which
+/// includes the case of a fit whose constraints are all inactive. Callers must then
+/// report `Σ` unchanged, bit for bit.
 pub fn constrained_posterior_correction_from_covariance(
     covariance: &Array2<f64>,
     unconstrained_center: &Array1<f64>,
@@ -1426,27 +1423,54 @@ pub fn constrained_posterior_correction(
     unconstrained_center: &Array1<f64>,
     constraints: &LinearInequalityConstraints,
 ) -> Result<Option<ConstrainedPosteriorCorrection>, String> {
-    let candidates = constraint_face_candidates(
+    let mut rows = constraint_face_candidates(
         sigma_times_constraint_transpose,
         unconstrained_center,
         constraints,
     )?;
-    let Some((face, lift)) = liftable_face(&candidates, unconstrained_center, constraints)? else {
-        return Ok(None);
+    if rows.first().is_some_and(|(_, slack, _)| *slack < 0.0) {
+        let mode = nearest_feasible(&rows, unconstrained_center, constraints)?;
+        standardize_slack(&mut rows, &mode, constraints, |_, variance| variance.sqrt())?;
+    }
+    within_reach(rows, |near, others| {
+        let Some((face, lift)) = liftable_face(near, unconstrained_center, constraints)? else {
+            return Ok(None);
+        };
+        let normal_center = constraints.a.select(Axis(0), &face.rows).dot(unconstrained_center)
+            - constraints.b.select(Axis(0), &face.rows);
+        let (mean, covariance) = box_truncated_moments(&normal_center, &face.upper, &face.w)?;
+        let mut removed = &face.w - &covariance;
+        gam_linalg::matrix::symmetrize_in_place(&mut removed);
+        certify_removed_variance(&removed, &face.w)?;
+        let correction = ConstrainedPosteriorCorrection {
+            lift,
+            removed_normal_variance: removed,
+            normal_mean_shift: mean - normal_center,
+            rows: face.rows,
+            normal_upper_limits: face.upper,
+        };
+        let mean = correction.posterior_mean(unconstrained_center);
+        standardize_slack(others, &mean, constraints, |_, variance| variance.sqrt())?;
+        Ok(Some(correction))
+    })
+}
+
+/// The point nearest to `center` in the metric `Σ⁻¹` that satisfies every row.
+fn nearest_feasible(
+    rows: &[RowNearFace],
+    center: &Array1<f64>,
+    constraints: &LinearInequalityConstraints,
+) -> Result<Array1<f64>, String> {
+    let Some((face, lift)) = liftable_face(rows, center, constraints)? else {
+        return Ok(center.clone());
     };
-    let normal_center = constraints.a.select(Axis(0), &face.rows).dot(unconstrained_center)
+    let region = ProjectedFace::new(rows, &face.rows, center, constraints)?;
+    let mut moved = Array1::<f64>::zeros(face.rows.len());
+    let mut start = vec![0.0; face.rows.len()];
+    region.nearest(&mut start, &mut HeldRows::default(), moved.view_mut())?;
+    let read = constraints.a.select(Axis(0), &face.rows).dot(center)
         - constraints.b.select(Axis(0), &face.rows);
-    let (mean, covariance) = box_truncated_moments(&normal_center, &face.upper, &face.w)?;
-    let mut removed = &face.w - &covariance;
-    gam_linalg::matrix::symmetrize_in_place(&mut removed);
-    certify_removed_variance(&removed, &face.w)?;
-    Ok(Some(ConstrainedPosteriorCorrection {
-        lift,
-        removed_normal_variance: removed,
-        normal_mean_shift: mean - normal_center,
-        rows: face.rows,
-        normal_upper_limits: face.upper,
-    }))
+    Ok(center + &lift.dot(&(moved - read)))
 }
 
 /// The retained rows under a Gaussian of a projected law that is wider than the metric.
@@ -1482,68 +1506,73 @@ fn projected_posterior_correction(
     mode: &Array1<f64>,
     constraints: &LinearInequalityConstraints,
 ) -> Result<Option<ConstrainedPosteriorCorrection>, String> {
-    let near = projection_candidates(metric, own.unwrap_or(metric), mode, constraints)?;
-    let Some((face, lift)) = liftable_face(&near, unconstrained_center, constraints)? else {
-        return Ok(None);
-    };
-    let q = face.rows.len();
-    let projected = ProjectedFace::new(&near, &face.rows, unconstrained_center, constraints)?;
-    let (projected, lift, covariance, copies) = match own {
-        None => (projected, lift, face.w, 1),
-        Some(own) => {
-            let own = GaussianOnFace::new(own, &face.rows, constraints)?;
-            let regression = cholesky_solve_right(&own.factor, &own.normals)?;
-            let departure = lift_identity_departure(&regression, constraints, &face.rows)?;
-            if departure > ORTHANT_MOMENT_RELATIVE_TOLERANCE {
-                return Err(format!(
-                    "the smoothing-corrected covariance of {q} constraint rows is too close to \
-                     singular: its lift misses the identity that defines it by {departure:.3e}"
-                ));
-            }
-            let lift = concatenate![Axis(1), regression - &lift, lift];
-            (projected.spread_by(&own.factor), lift, own.covariance, 2)
-        }
-    };
-    let rows = face.rows.repeat(copies);
-    let covariance =
-        Array2::from_shape_fn((copies * q, copies * q), |(i, j)| covariance[[i % q, j % q]]);
-    let normal_center = constraints.a.select(Axis(0), &rows).dot(unconstrained_center)
-        - constraints.b.select(Axis(0), &rows);
-    let moments = certified_orthant_moments(&OrthantRule::projected(projected), &covariance)?;
-    let mut removed = covariance - &moments.covariance;
-    gam_linalg::matrix::symmetrize_in_place(&mut removed);
-    let mut shift = moments.mean - normal_center;
-    // The moments of the draw itself are the Gaussian's.
-    let before = (copies - 1) * q;
-    removed.slice_mut(s![..before, ..before]).fill(0.0);
-    shift.slice_mut(s![..before]).fill(0.0);
-    Ok(Some(ConstrainedPosteriorCorrection {
-        lift,
-        removed_normal_variance: removed,
-        normal_mean_shift: shift,
-        rows,
-        normal_upper_limits: face.upper.repeat(copies),
-    }))
-}
-
-/// The rows that can bind for a draw moved in the metric whose `ΣAᵀ` is `metric`, with
-/// their columns of it. `own` is that of the Gaussian the draw comes from.
-///
-/// A projection shortens distances, so the moved law stays as close to the moved
-/// centre `mode` as the Gaussian does to its own, and the rows that can bind are
-/// those near `mode`.
-fn projection_candidates(
-    metric: ArrayView2<'_, f64>,
-    own: ArrayView2<'_, f64>,
-    mode: &Array1<f64>,
-    constraints: &LinearInequalityConstraints,
-) -> Result<Vec<RowNearFace>, String> {
-    let mut near = constraint_face_candidates(own, mode, constraints)?;
-    for (row, _, column) in &mut near {
+    // Without a row to bind, the law is its Gaussian.
+    let mut rows = constraint_face_candidates(own.unwrap_or(metric), mode, constraints)?;
+    for (row, _, column) in &mut rows {
         column.assign(&metric.column(*row));
     }
-    near.retain(|(row, _, column)| constraints.a.row(*row).dot(column) > 0.0);
-    Ok(near)
+    rows.retain(|(row, _, column)| constraints.a.row(*row).dot(column) > 0.0);
+    within_reach(rows, |near, others| {
+        let Some((face, lift)) = liftable_face(near, unconstrained_center, constraints)? else {
+            return Ok(None);
+        };
+        let q = face.rows.len();
+        let projected = ProjectedFace::new(near, &face.rows, unconstrained_center, constraints)?;
+        let along = lift.clone();
+        let (projected, lift, covariance, copies) = match own {
+            None => (projected, lift, face.w, 1),
+            Some(own) => {
+                let own = GaussianOnFace::new(own, &face.rows, constraints)?;
+                let regression = cholesky_solve_right(&own.factor, &own.normals)?;
+                let departure = lift_identity_departure(&regression, constraints, &face.rows)?;
+                if departure > ORTHANT_MOMENT_RELATIVE_TOLERANCE {
+                    return Err(format!(
+                        "the smoothing-corrected covariance of {q} constraint rows is too close \
+                         to singular: its lift misses the identity that defines it by \
+                         {departure:.3e}"
+                    ));
+                }
+                let lift = concatenate![Axis(1), regression - &lift, lift];
+                (projected.spread_by(&own.factor), lift, own.covariance, 2)
+            }
+        };
+        let width = projected.widening()?;
+        let rows = face.rows.repeat(copies);
+        let covariance =
+            Array2::from_shape_fn((copies * q, copies * q), |(i, j)| covariance[[i % q, j % q]]);
+        let normal_center = constraints.a.select(Axis(0), &rows).dot(unconstrained_center)
+            - constraints.b.select(Axis(0), &rows);
+        let moments = certified_orthant_moments(&OrthantRule::projected(projected), &covariance)?;
+        let mut removed = covariance - &moments.covariance;
+        gam_linalg::matrix::symmetrize_in_place(&mut removed);
+        let mut shift = moments.mean - normal_center;
+        // The moments of the draw itself are the Gaussian's.
+        let before = (copies - 1) * q;
+        removed.slice_mut(s![..before, ..before]).fill(0.0);
+        shift.slice_mut(s![..before]).fill(0.0);
+        let correction = ConstrainedPosteriorCorrection {
+            lift,
+            removed_normal_variance: removed,
+            normal_mean_shift: shift,
+            rows,
+            normal_upper_limits: face.upper.repeat(copies),
+        };
+        let mean = correction.posterior_mean(unconstrained_center);
+        standardize_slack(others, &mean, constraints, |row, variance| {
+            let Some(own) = own else {
+                return variance.sqrt();
+            };
+            // The part of a normal along the retained ones is moved with them, and the
+            // rest keeps the spread of the Gaussian.
+            let normal = constraints.a.row(row);
+            let part = normal.dot(&along);
+            let moved = part.dot(&face.sigma_at.t().dot(&normal)).max(0.0);
+            let rest = &normal - &part.dot(&constraints.a.select(Axis(0), &face.rows));
+            let spread = &own.column(row) - &own.select(Axis(1), &face.rows).dot(&part);
+            width * moved.sqrt() + rest.dot(&spread).max(0.0).sqrt()
+        })?;
+        Ok(Some(correction))
+    })
 }
 
 /// A face of independent rows among `candidates`, and its lift `G = Σ Aᵀ W⁻¹` to the
@@ -1821,12 +1850,83 @@ struct RefusedFace {
 /// `(row index, standardized slack, Σ a_row)`.
 type RowNearFace = (usize, f64, Array1<f64>);
 
-/// The constraint rows that can still move a moment of a law around `location`, in
-/// the order the rank filter walks them.
+/// The largest probability of an event that moves no moment by more than
+/// [`ORTHANT_MOMENT_RELATIVE_TOLERANCE`].
 ///
-/// A row whose remaining feasible mass `Φ̄(s)` is below `f64::EPSILON` cannot
-/// change any moment at double precision, so the horizon is read off the machine
-/// epsilon rather than chosen.
+/// Where `P(|X| > t) ≤ 2 exp(−t²/2)`, an event of probability `δ` holds at most
+/// `∫ min(δ, P(X² > s)) ds = δ·(2 + 2 ln(2/δ))` of `E X²`, and less of `E|X|`. The two
+/// steps approach the root from below.
+fn negligible_probability() -> f64 {
+    let step = |probability: f64| {
+        ORTHANT_MOMENT_RELATIVE_TOLERANCE / (2.0 + 2.0 * (2.0 / probability).ln())
+    };
+    step(step(ORTHANT_MOMENT_RELATIVE_TOLERANCE.powi(2)))
+}
+
+/// How many of `rows`, the nearest first, a law reaches: it violates any of the others
+/// with no more than the [`negligible_probability`].
+fn reached(rows: &[RowNearFace]) -> usize {
+    let negligible = negligible_probability();
+    let mut violated = 0.0;
+    rows.iter()
+        .rposition(|(_, slack, _)| {
+            violated += (-0.5 * slack.max(0.0).powi(2)).exp();
+            violated > negligible
+        })
+        .map_or(0, |last| last + 1)
+}
+
+/// The correction by the rows its own law reaches.
+///
+/// Conditioning a Gaussian on a convex set leaves it as log-concave as it was, and moving
+/// it to the nearest point of one lengthens no distance. Either way a row's value keeps
+/// the tail `exp(−t²/2)` around its mean, `t` in standard deviations of the Gaussian. The
+/// mean of the law depends on the rows, and many of them together move it by several of
+/// these, so the rows left out are judged again from the mean the others give.
+///
+/// `rows` start in the order of their distance from a feasible point. `correct` takes the
+/// moments under the first of them and measures the others from the mean it finds.
+fn within_reach(
+    mut rows: Vec<RowNearFace>,
+    correct: impl Fn(
+        &[RowNearFace],
+        &mut [RowNearFace],
+    ) -> Result<Option<ConstrainedPosteriorCorrection>, String>,
+) -> Result<Option<ConstrainedPosteriorCorrection>, String> {
+    let mut near = reached(&rows);
+    loop {
+        let (taken, others) = rows.split_at_mut(near);
+        let correction = correct(taken, others)?;
+        let more = if correction.is_some() { reached(others) } else { 0 };
+        if more == 0 {
+            return Ok(correction);
+        }
+        near += more;
+    }
+}
+
+/// Measure `rows` from `location` in units of `deviation`, which is given the row and its
+/// variance `aᵀΣa`, and sort them.
+fn standardize_slack(
+    rows: &mut [RowNearFace],
+    location: &Array1<f64>,
+    constraints: &LinearInequalityConstraints,
+    deviation: impl Fn(usize, f64) -> f64,
+) -> Result<(), String> {
+    for (index, slack, sigma_row) in rows.iter_mut() {
+        let row = constraints.a.row(*index);
+        let distance = row.dot(location) - constraints.b[*index];
+        *slack = distance / deviation(*index, row.dot(sigma_row));
+        if !slack.is_finite() {
+            return Err(format!("constraint row {index} produced a non-finite standardized slack"));
+        }
+    }
+    rows.sort_by(|left, right| left.1.total_cmp(&right.1).then_with(|| left.0.cmp(&right.0)));
+    Ok(())
+}
+
+/// The constraint rows with posterior spread, in the order of their distance from
+/// `location`, which is the one the rank filter walks them in.
 ///
 /// The order is by standardized slack, and that is a STATISTICAL choice which
 /// stays: two near-parallel rows with different offsets are not the same
@@ -1855,36 +1955,17 @@ fn constraint_face_candidates(
             constraints.a.dim()
         ));
     }
-    let slack_horizon = -standard_normal_quantile(f64::EPSILON)
-        .map_err(|error| format!("resolution horizon for the constraint slack: {error}"))?;
     let mut candidates: Vec<RowNearFace> = Vec::new();
-    for row_index in 0..constraints.a.nrows() {
-        let row = constraints.a.row(row_index).to_owned();
-        let sigma_row = sigma_times_constraint_transpose
-            .column(row_index)
-            .to_owned();
+    for (index, row) in constraints.a.outer_iter().enumerate() {
+        let sigma_row = sigma_times_constraint_transpose.column(index).to_owned();
         let variance = row.dot(&sigma_row);
-        if !(variance.is_finite() && variance > 0.0) {
-            // The constraint normal has no posterior spread at all: the fit
-            // cannot move along it, so the truncation removes nothing.
-            continue;
-        }
-        let slack = (row.dot(location) - constraints.b[row_index]) / variance.sqrt();
-        if !slack.is_finite() {
-            return Err(format!(
-                "constraint row {row_index} produced a non-finite standardized slack"
-            ));
-        }
-        if slack < slack_horizon {
-            candidates.push((row_index, slack, sigma_row));
+        // The fit cannot move along a normal without posterior spread, so its row removes
+        // nothing.
+        if variance.is_finite() && variance > 0.0 {
+            candidates.push((index, 0.0, sigma_row));
         }
     }
-    candidates.sort_by(|left, right| {
-        left.1
-            .partial_cmp(&right.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| left.0.cmp(&right.0))
-    });
+    standardize_slack(&mut candidates, location, constraints, |_, variance| variance.sqrt())?;
     Ok(candidates)
 }
 
@@ -2371,7 +2452,7 @@ fn scalar_truncated_moments(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gam_math::probability::normal_cdf;
+    use gam_math::probability::{normal_cdf, standard_normal_quantile};
     use ndarray::{Axis, array};
 
     fn equal_tailed_interval(
@@ -2819,7 +2900,7 @@ mod tests {
     /// clear the floor while the face as a whole does not.
     ///
     /// A Vandermonde face in clustered nodes is the sharp case: seven rows whose
-    /// effective rank is five, all well inside the slack horizon so nothing is
+    /// effective rank is five, all within reach of a draw so nothing is
     /// dropped for statistical reasons. Measured `max|A G − I|` on the face this
     /// fixture produces:
     ///
@@ -2848,27 +2929,23 @@ mod tests {
         let constraints = LinearInequalityConstraints::new(a.clone(), Array1::<f64>::zeros(ROWS))
             .expect("clustered Vandermonde rows");
 
-        // Place the centre so every row sits at ~7 standardized units of slack:
-        // inside the resolution horizon, so each row is a genuine candidate and
-        // nothing is dropped for being statistically irrelevant, while the
-        // truncation itself is nearly invisible — which keeps this gate a
-        // statement about the lift rather than about the cubature.
+        // Place the centre so every row sits at ~3 standardized units of slack:
+        // within reach of a draw, so each row is a genuine candidate and nothing is
+        // dropped for being statistically irrelevant, while the truncation itself is
+        // small — which keeps this gate a statement about the lift rather than about
+        // the cubature.
         let covariance = Array2::<f64>::eye(DIMENSION);
         let mut center = Array1::<f64>::zeros(DIMENSION);
-        center[0] = 7.0;
-        for row in 0..ROWS {
-            let normal = a.row(row);
-            let slack = normal.dot(&center) / normal.dot(&normal).sqrt();
-            assert!(
-                slack < 8.12 && slack > 6.0,
-                "row {row} must be a candidate inside the resolution horizon, got slack {slack}"
-            );
-        }
+        center[0] = 3.0;
+        let sigma_at = covariance.dot(&constraints.a.t());
+        let candidates = constraint_face_candidates(sigma_at.view(), &center, &constraints)
+            .expect("candidate rows");
+        assert_eq!(reached(&candidates), ROWS, "every row must be within reach");
 
         let correction =
             constrained_posterior_correction_from_covariance(&covariance, &center, &constraints)
                 .expect("clustered Vandermonde face")
-                .expect("an active face inside the horizon");
+                .expect("a face within reach");
 
         assert!(
             correction.rows.len() < ROWS,
@@ -2961,12 +3038,12 @@ mod tests {
             .expect("clustered Vandermonde rows");
         let covariance = Array2::<f64>::eye(DIMENSION);
         let mut center = Array1::<f64>::zeros(DIMENSION);
-        center[0] = 7.0;
+        center[0] = 3.0;
 
         let correction =
             constrained_posterior_correction_from_covariance(&covariance, &center, &constraints)
                 .expect("clustered Vandermonde face")
-                .expect("an active face inside the horizon");
+                .expect("a face within reach");
 
         let sigma_at = covariance.dot(&constraints.a.t());
         let candidates = constraint_face_candidates(sigma_at.view(), &center, &constraints)
@@ -3076,9 +3153,9 @@ mod tests {
     /// a few coefficients — and the rows are near-collinear because adjacent
     /// times give near-identical derivative-basis rows. This fixture is that
     /// shape with the data removed: 40 Vandermonde rows at closely spaced nodes
-    /// on 5 columns, identity covariance, every row within the resolution
-    /// horizon of its wall. Nothing here is a recorded spectrum; the geometry
-    /// is written down and the numbers follow from it.
+    /// on 5 columns, identity covariance, every row within reach of a draw.
+    /// Nothing here is a recorded spectrum; the geometry is written down and the
+    /// numbers follow from it.
     ///
     /// The old retention ladder PANICS on this input. Its step
     /// `d ← max_r (k+1)·ε·diagonal_r/pivot_r` retains the row it was aimed at
@@ -3104,9 +3181,8 @@ mod tests {
             .expect("clustered Vandermonde rows");
         let covariance = Array2::<f64>::eye(DIMENSION);
         // Every row's value at the centre is its constant term, so every row
-        // sits one unit above its wall in unscaled units and inside the
-        // resolution horizon once divided by its own spread: all 40 are
-        // candidates, against 5 columns.
+        // sits one unit above its wall in unscaled units, less than one of its
+        // own standard deviations: all 40 are candidates, against 5 columns.
         let mut center = Array1::<f64>::zeros(DIMENSION);
         center[0] = 1.0;
 
@@ -3131,7 +3207,7 @@ mod tests {
         let correction =
             constrained_posterior_correction_from_covariance(&covariance, &center, &constraints)
                 .expect("a rank-deficient constraint system must still produce a face")
-                .expect("an active face inside the horizon");
+                .expect("a face within reach");
 
         // The face it settled on has to satisfy the identity that DEFINES the
         // lift, recomputed here from the returned `lift` rather than from the
@@ -3156,6 +3232,68 @@ mod tests {
             candidates.first().map(|(row, _, _)| row),
             "#2714: the walk dropped the tightest candidate row"
         );
+    }
+
+    /// `β₀ ≥ 0`, `β₁ ≥ 0` and `β₀ + β₁ ≥ −44`, centred at `(−50, 3)` with correlation
+    /// `−0.9`. The centre violates the first row and the last one, and the last one follows
+    /// from the other two. Retained in place of the second row, it leaves `β₁` a mean of
+    /// `−42`. From the feasible point the law sits at, it is out of reach.
+    #[test]
+    fn a_row_violated_at_the_centre_only_does_not_displace_a_binding_one() {
+        let covariance = array![[1.0, -0.9], [-0.9, 1.0]];
+        let center = array![-50.0, 3.0];
+        let rows = array![[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
+        let constraints = LinearInequalityConstraints::new(rows, array![0.0, 0.0, -44.0])
+            .expect("three rows");
+        let correction =
+            constrained_posterior_correction_from_covariance(&covariance, &center, &constraints)
+                .expect("the moments of the corner")
+                .expect("two binding rows");
+        let mut retained = correction.rows.clone();
+        retained.sort_unstable();
+        assert_eq!(retained, vec![0, 1]);
+        // Along either edge of the corner the density falls like `exp(−gx)`, with
+        // `g = −Σ⁻¹c = (249.0, 221.1)`.
+        let mean = correction.posterior_mean(&center);
+        for (value, rate) in mean.iter().zip([47.3 / 0.19, 42.0 / 0.19]) {
+            assert!((value * rate - 1.0).abs() < 0.02, "{mean} against 1/{rate}");
+        }
+    }
+
+    /// A row close to the truncated mean enters although it is far from the centre: forty
+    /// independent bounds move the mean of their sum by five standard deviations.
+    #[test]
+    fn a_row_the_law_moves_towards_is_taken_up() {
+        const BOUNDS: usize = 40;
+        let sum = Array2::from_elem((1, BOUNDS), -1.0);
+        let rows = ndarray::concatenate![Axis(0), Array2::<f64>::eye(BOUNDS), sum];
+        let mut bounds = Array1::<f64>::zeros(BOUNDS + 1);
+        // The half-normal sum has mean `40·√(2/π) = 31.9` and standard deviation `3.8`.
+        bounds[BOUNDS] = -36.0;
+        let constraints = LinearInequalityConstraints::new(rows, bounds).expect("rows");
+        let center = Array1::<f64>::zeros(BOUNDS);
+        let covariance = Array2::<f64>::eye(BOUNDS);
+        let sigma_at = covariance.dot(&constraints.a.t());
+        let candidates = constraint_face_candidates(sigma_at.view(), &center, &constraints)
+            .expect("candidate rows");
+        assert_eq!(reached(&candidates), BOUNDS, "5.7 deviations from the centre");
+        let taken = std::cell::Cell::new(0);
+        let correction = within_reach(candidates, |near, others| {
+            taken.set(near.len());
+            let rows: Vec<usize> = near.iter().map(|(row, _, _)| *row).take(BOUNDS).collect();
+            let correction = ConstrainedPosteriorCorrection {
+                lift: Array2::eye(BOUNDS),
+                removed_normal_variance: Array2::zeros((BOUNDS, BOUNDS)),
+                normal_mean_shift: Array1::from_elem(BOUNDS, (2.0 / std::f64::consts::PI).sqrt()),
+                rows,
+                normal_upper_limits: vec![f64::INFINITY; BOUNDS],
+            };
+            let mean = correction.posterior_mean(&center);
+            standardize_slack(others, &mean, &constraints, |_, variance| variance.sqrt())?;
+            Ok(Some(correction))
+        });
+        assert!(correction.expect("the walk ends").is_some());
+        assert_eq!(taken.get(), BOUNDS + 1);
     }
 
     /// #2714: the walk drops a DIRECTION, and a two-sided bound is one
@@ -3183,8 +3321,7 @@ mod tests {
         // The far wall, in the same units as the near one. Every row's value at
         // the centre is `1`, so `3` leaves a two-unit-wide feasible slab in
         // every constraint-normal direction — wide enough that the region is
-        // not near-empty and narrow enough that the far wall is inside the
-        // resolution horizon and therefore a live candidate.
+        // not near-empty and narrow enough that a draw reaches the far wall.
         const FAR_WALL: f64 = 3.0;
 
         let mut a = Array2::<f64>::zeros((2 * NODES, DIMENSION));
@@ -3226,7 +3363,7 @@ mod tests {
         let correction =
             constrained_posterior_correction_from_covariance(&covariance, &center, &constraints)
                 .expect("a two-sided rank-deficient system must still produce a face")
-                .expect("an active face inside the horizon");
+                .expect("a face within reach");
 
         // Non-vacuity: the folding has to have happened at all.
         assert_eq!(
@@ -3544,9 +3681,8 @@ mod tests {
     /// the coordinate's upper limit rather than be dropped as redundant.
     ///
     /// The fixture is the one measured on #2523 — `Σ = I`, `0 ≤ β₀ ≤ 2`, ambient
-    /// centre `0.6` — where both walls sit far inside the resolution horizon
-    /// (`0.6` and `1.4` standardized against `8.126`), so neither is discarded
-    /// as statistically irrelevant.
+    /// centre `0.6` — where both walls are within reach of a draw (`0.6` and `1.4`
+    /// standard deviations), so neither is discarded as statistically irrelevant.
     #[test]
     fn two_sided_coefficient_bound_keeps_its_far_wall_2523() {
         let columns = 3;
@@ -3601,12 +3737,12 @@ mod tests {
         );
     }
 
-    /// Control for the test above: push the far wall past the resolution horizon
+    /// Control for the test above: push the far wall out of reach
     /// and the answer must return to the half-line one BIT FOR BIT. A coordinate
     /// with no reachable upper limit is not merely close to the old arithmetic,
     /// it takes it.
     #[test]
-    fn a_far_wall_beyond_the_horizon_restores_the_half_line_answer_exactly() {
+    fn a_far_wall_out_of_reach_restores_the_half_line_answer_exactly() {
         let columns = 3;
         let covariance = Array2::<f64>::eye(columns);
         let centre = array![0.6, 0.0, 0.0];

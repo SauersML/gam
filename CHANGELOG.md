@@ -6,6 +6,9 @@
     solver's internal columns, and an improper posterior could be certified as proper when the
     curvature was above about 1e6. A Gaussian response of size 1e-7 lost its shape, and one of
     size 1e9 was refused: the fit now runs in the response's own units.
+    The posterior takes up the constraints that its own draws can reach. It chose them by their
+    distance from the unconstrained estimate, which kept rows no draw comes near and could keep
+    one of these in place of a binding one, with a posterior mean far outside the constraints.
   - *Corrected standard errors* no longer fade with the number of smooths. With 10 independent
     smooths each was 25% too small, with 20 smooths 38%.
   - *Posterior means* of wide linear predictors come from one error-controlled rule. A Cauchit
