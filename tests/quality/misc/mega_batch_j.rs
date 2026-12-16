@@ -152,7 +152,7 @@ fn smooth_with_outlier() {
     let mut rng = StdRng::seed_from_u64(7);
     let noise = Normal::new(0.0, 0.05).expect("sd 0.05 is finite and strictly positive");
     let mut x: Vec<f64> = (0..200).map(|i| i as f64 / 199.0).collect();
-    x.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    x.sort_by(|a, b| a.total_cmp(b));
     let mut y: Vec<f64> = x
         .iter()
         .map(|&t| t.sin() + noise.sample(&mut rng))

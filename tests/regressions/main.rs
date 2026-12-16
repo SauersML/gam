@@ -4,6 +4,11 @@
 //! included here as modules so they link as ONE binary instead of one linker
 //! invocation each. Add new regression-family tests as a module here.
 
+#![expect(
+    clippy::unwrap_used,
+    reason = "a failed unwrap in a helper fails its test"
+)]
+
 mod factors;
 mod families;
 mod gpu;

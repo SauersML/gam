@@ -438,14 +438,14 @@ fn standalone_laml_cost(
     let (beta, _, _, _, h, log_lik) = solve_pirls_logit(y, x, &s_total);
 
     let penalty = beta.dot(&s_total.dot(&beta));
-    let (eigs_h, _) = h.eigh(Side::Lower).unwrap();
+    let (eigs_h, _) = h.eigh(Side::Lower).expect("eigendecomposition");
     let log_det_h: f64 = eigs_h.iter().filter(|v| **v > 1e-14).map(|v| v.ln()).sum();
 
     let total_null: usize = nullspace_dims.iter().sum();
     let penalty_rank = p - total_null;
-    let (eigs_s, _) = s_total.eigh(Side::Lower).unwrap();
+    let (eigs_s, _) = s_total.eigh(Side::Lower).expect("eigendecomposition");
     let mut sorted: Vec<f64> = eigs_s.to_vec();
-    sorted.sort_by(|a, b| b.partial_cmp(a).unwrap());
+    sorted.sort_by(|a, b| b.total_cmp(a));
     let log_det_s: f64 = sorted
         .iter()
         .take(penalty_rank)
