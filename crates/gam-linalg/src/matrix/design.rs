@@ -16,6 +16,7 @@ use super::operator::{
     weighted_normal_product,
 };
 use super::sparse_design::SparseDesignMatrix;
+use super::sparse_factor::SparseFactor;
 use super::weights::FiniteSignedWeightsView;
 use faer::sparse::{SparseColMat, Triplet};
 use gam_runtime::resource::{
@@ -114,6 +115,20 @@ impl LinearOperator for DesignMatrix {
 }
 
 impl DenseDesignOperator for DesignMatrix {
+    fn sparse_factor(&self) -> Option<SparseFactor> {
+        match self {
+            Self::Dense(design) => design.sparse_factor(),
+            Self::Sparse(design) => SparseFactor::sparse(design),
+        }
+    }
+
+    fn structured_row_energy(&self, factor: ArrayView2<'_, f64>) -> Option<Array1<f64>> {
+        match self {
+            Self::Dense(design) => design.structured_row_energy(factor),
+            Self::Sparse(_) => None,
+        }
+    }
+
     fn materialization_policy(&self) -> Option<MaterializationPolicy> {
         match self {
             Self::Dense(design) => design.materialization_policy(),

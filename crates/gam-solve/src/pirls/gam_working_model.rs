@@ -12,7 +12,7 @@ use gam_linalg::pairwise_reduce::{
     deterministic_try_block_fold_by_work, par_deterministic_try_block_fold_by_work,
 };
 use gam_linalg::sparse_exact::{add_symmetric_upper, dense_to_sparse_symmetric_upper};
-use rayon::iter::IntoParallelIterator;
+use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
 /// Rows of an elementwise product that one task takes. A core multiplies this
 /// many in the time it takes to wake another one.
@@ -244,9 +244,10 @@ impl<'a> GamWorkingModel<'a> {
         )? {
             return Ok(objective);
         }
-        let deviance = self.likelihood.loglik_deviance(
+        let deviance = calculate_deviance_from_eta(
             self.y,
             &self.workspace.eta_buf,
+            &self.likelihood,
             &self.link_kind,
             self.priorweights,
         )?;
@@ -956,34 +957,15 @@ impl<'a> GamWorkingModel<'a> {
             d2mu_deta2: &mut self.last_d2mu_deta2,
             d3mu_deta3: &mut self.last_d3mu_deta3,
         };
-        match &self.link_kind {
-            InverseLink::Mixture(_)
-            | InverseLink::LatentCLogLog(_)
-            | InverseLink::Sas(_)
-            | InverseLink::BetaLogistic(_) => {
-                update_glmvectors(
-                    self.y,
-                    &self.workspace.eta_buf,
-                    &self.link_kind,
-                    self.priorweights,
-                    &mut self.lastmu,
-                    &mut self.lastweights,
-                    &mut self.lastz,
-                    Some(derivatives),
-                )?;
-            }
-            InverseLink::Standard(_) => {
-                self.likelihood.irls_update(
-                    self.y,
-                    &self.workspace.eta_buf,
-                    self.priorweights,
-                    &mut self.lastmu,
-                    &mut self.lastweights,
-                    &mut self.lastz,
-                    Some(derivatives),
-                )?;
-            }
-        }
+        WorkingRowRule::new(&self.likelihood, &self.link_kind)?.fill(
+            self.y,
+            &self.workspace.eta_buf,
+            self.priorweights,
+            &mut self.lastmu,
+            &mut self.lastweights,
+            &mut self.lastz,
+            Some(derivatives),
+        )?;
         let (deviance, log_likelihood) = self.current_data_objective()?;
         let penalty_term = self.penalty.quadratic(beta.as_ref());
         self.last_rows = CandidateRows {

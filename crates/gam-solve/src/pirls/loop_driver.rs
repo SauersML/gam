@@ -47,11 +47,9 @@ use super::{
     runworking_model_pirls,
     should_use_sparse_native_pirls,
     solve_penalized_least_squares_implicit,
-    standard_inverse_link_jet,
-    update_glmvectors,
 };
 use super::{
-    GamModelFinalState, WorkingLikelihood, WorkingModel, project_coefficients_to_lower_bounds,
+    GamModelFinalState, WorkingModel, project_coefficients_to_lower_bounds, start_coefficients,
 };
 use crate::active_set;
 use crate::estimate::EstimationError;
@@ -60,11 +58,9 @@ use faer::sparse::{SparseColMat, Triplet};
 use gam_linalg::faer_ndarray::compensated_dot;
 use gam_linalg::matrix::{DesignMatrix, LinearOperator, ReparamOperator};
 use gam_linalg::utils::StableSolver;
-use gam_math::probability::standard_normal_quantile;
 use gam_problem::{
     Coefficients, GlmLikelihoodSpec, InverseLink, LinearPredictor, LinkFunction,
-    LogSmoothingParamsView, MixtureLinkState, ResolvedLikelihoodScale, ResponseFamily,
-    SasLinkState, StandardLink,
+    LogSmoothingParamsView, ResolvedLikelihoodScale, ResponseFamily,
 };
 use gam_terms::construction::ReparamResult;
 use ndarray::{ArcArray1, Array1, Array2, ArrayView1, ArrayView2, s};
@@ -374,353 +370,6 @@ pub fn nfree_skip_row_element_touches() -> u64 {
 
 pub(crate) fn exact_lambdas_from_rho(rho: LogSmoothingParamsView<'_>) -> Array1<f64> {
     rho.exact_exp()
-}
-
-pub(super) fn default_beta_guess_external(
-    p: usize,
-    response: &ResponseFamily,
-    link_function: LinkFunction,
-    y: ArrayView1<f64>,
-    priorweights: ArrayView1<f64>,
-    mixture_link_state: Option<&MixtureLinkState>,
-    sas_link_state: Option<&SasLinkState>,
-) -> Array1<f64> {
-    let mut beta = Array1::<f64>::zeros(p);
-    let intercept_col = 0usize;
-    match link_function {
-        LinkFunction::Logit
-        | LinkFunction::Probit
-        | LinkFunction::CLogLog
-        | LinkFunction::LogLog
-        | LinkFunction::Cauchit
-        | LinkFunction::Sas
-        | LinkFunction::BetaLogistic => {
-            let mut weighted_sum = 0.0;
-            let mut totalweight = 0.0;
-            for (&yi, &wi) in y.iter().zip(priorweights.iter()) {
-                weighted_sum += wi * yi;
-                totalweight += wi;
-            }
-            if totalweight > 0.0 {
-                // The Jeffreys-smoothed prevalence `(Σwy + ½)/(Σw + 1)` lies strictly
-                // inside (0, 1) for any response in [0, 1] (until `Σw` nears 2⁵²), so
-                // the link transforms below need no clamp (#2469).
-                let prevalence = (weighted_sum + 0.5) / (totalweight + 1.0);
-                beta[intercept_col] = match link_function {
-                    LinkFunction::Logit => (prevalence / (1.0 - prevalence)).ln(),
-                    LinkFunction::Probit => {
-                        standard_normal_quantile(prevalence).unwrap_or_else(|err| {
-                            // `prevalence` lies inside (0, 1); this fallback is
-                            // only for defensive robustness under non-finite upstream inputs.
-                            log::trace!(
-                                "[PIRLS init] probit intercept seed: Φ⁻¹({prevalence:.6}) \
-                                 failed ({err}); using the logit transform instead"
-                            );
-                            (prevalence / (1.0 - prevalence)).ln()
-                        })
-                    }
-                    LinkFunction::CLogLog => (-(1.0 - prevalence).ln()).ln(),
-                    LinkFunction::LogLog => -(-prevalence.ln()).ln(),
-                    LinkFunction::Cauchit => (std::f64::consts::PI * (prevalence - 0.5)).tan(),
-                    LinkFunction::Sas => solve_intercept_for_prevalence(
-                        link_function,
-                        prevalence,
-                        mixture_link_state,
-                        sas_link_state,
-                    )
-                    .unwrap_or_else(|| {
-                        standard_normal_quantile(prevalence).unwrap_or_else(|err| {
-                            log::trace!(
-                                "[PIRLS init] intercept seed: Φ⁻¹({prevalence:.6}) failed \
-                                 ({err}); using the logit transform instead"
-                            );
-                            (prevalence / (1.0 - prevalence)).ln()
-                        })
-                    }),
-                    LinkFunction::BetaLogistic => solve_intercept_for_prevalence(
-                        link_function,
-                        prevalence,
-                        mixture_link_state,
-                        sas_link_state,
-                    )
-                    .unwrap_or_else(|| {
-                        standard_normal_quantile(prevalence).unwrap_or_else(|err| {
-                            log::trace!(
-                                "[PIRLS init] intercept seed: Φ⁻¹({prevalence:.6}) failed \
-                                 ({err}); using the logit transform instead"
-                            );
-                            (prevalence / (1.0 - prevalence)).ln()
-                        })
-                    }),
-                    // Outer arm guard already filtered out Log/Identity; fall
-                    // back to the canonical logit transform for defensive safety
-                    // if these are ever reached unexpectedly.
-                    LinkFunction::Log
-                    | LinkFunction::Identity
-                    | LinkFunction::Sqrt
-                    | LinkFunction::Inverse
-                    | LinkFunction::InverseSquared => (prevalence / (1.0 - prevalence)).ln(),
-                };
-                if mixture_link_state.is_some() {
-                    beta[intercept_col] = solve_intercept_for_prevalence(
-                        link_function,
-                        prevalence,
-                        mixture_link_state,
-                        sas_link_state,
-                    )
-                    .unwrap_or(beta[intercept_col]);
-                }
-            }
-        }
-        LinkFunction::Identity => {
-            let mut weighted_sum = 0.0;
-            let mut totalweight = 0.0;
-            for (&yi, &wi) in y.iter().zip(priorweights.iter()) {
-                weighted_sum += wi * yi;
-                totalweight += wi;
-            }
-            if totalweight > 0.0 {
-                beta[intercept_col] = weighted_sum / totalweight;
-            }
-        }
-        LinkFunction::Log if matches!(response, ResponseFamily::Binomial) => {
-            // Relative-risk regression: the intercept-only root of the
-            // Bernoulli score under `μ = exp(η)` is `η = ln p̂`. The
-            // Jeffreys-smoothed prevalence `(Σwy + ½)/(Σw + 1)` lies strictly
-            // inside (0, 1), so the seed lies strictly inside the feasible set
-            // `η < 0` even when every response is one.
-            let mut weighted_sum = 0.0;
-            let mut totalweight = 0.0;
-            for (&yi, &wi) in y.iter().zip(priorweights.iter()) {
-                weighted_sum += wi * yi;
-                totalweight += wi;
-            }
-            if totalweight > 0.0 {
-                beta[intercept_col] = ((weighted_sum + 0.5) / (totalweight + 1.0)).ln();
-            }
-        }
-        LinkFunction::Log => {
-            // For log link, intercept = ln(weighted mean of y)
-            let mut weighted_sum = 0.0;
-            let mut totalweight = 0.0;
-            for (&yi, &wi) in y.iter().zip(priorweights.iter()) {
-                weighted_sum += wi * yi;
-                totalweight += wi;
-            }
-            if totalweight > 0.0 {
-                let mean_y = weighted_sum / totalweight;
-                // A zero weighted mean (every response zero) has no finite
-                // log: the intercept keeps its zero seed and the solve judges
-                // the degenerate data itself, instead of starting at the log
-                // of an invented floor (#2469).
-                if mean_y > 0.0 {
-                    beta[intercept_col] = mean_y.ln();
-                }
-            }
-        }
-        LinkFunction::Sqrt => {
-            // The intercept-only root of every variance function's score under
-            // `μ = η²` is `μ = ȳ` (weighted), i.e. `η = √ȳ`, inside the link's
-            // branch `η > 0`. A non-positive mean has no such root; the
-            // intercept keeps its zero seed and the solve reports the domain
-            // violation itself.
-            let mut weighted_sum = 0.0;
-            let mut totalweight = 0.0;
-            for (&yi, &wi) in y.iter().zip(priorweights.iter()) {
-                weighted_sum += wi * yi;
-                totalweight += wi;
-            }
-            if totalweight > 0.0 {
-                let mean_y = weighted_sum / totalweight;
-                if mean_y > 0.0 {
-                    beta[intercept_col] = mean_y.sqrt();
-                }
-            }
-        }
-        LinkFunction::Inverse | LinkFunction::InverseSquared => {
-            // The intercept-only root of every power-variance score under
-            // `μ = η^(−a)` is `μ = ȳ` (weighted), i.e. `η = ȳ^(−1/a)`: `1/ȳ` for
-            // the inverse link and `1/ȳ²` for the inverse-squared link. That
-            // seed lies inside the link's domain `η > 0` on every row. A
-            // non-positive mean has no such root; the intercept keeps its zero
-            // seed and the solve reports the domain violation itself.
-            let mut weighted_sum = 0.0;
-            let mut totalweight = 0.0;
-            for (&yi, &wi) in y.iter().zip(priorweights.iter()) {
-                weighted_sum += wi * yi;
-                totalweight += wi;
-            }
-            if totalweight > 0.0 {
-                let mean_y = weighted_sum / totalweight;
-                if mean_y > 0.0 {
-                    beta[intercept_col] = match link_function {
-                        LinkFunction::Inverse => mean_y.recip(),
-                        _ => (mean_y * mean_y).recip(),
-                    };
-                }
-            }
-        }
-    }
-    beta
-}
-
-/// The Fisher working weights `w·(dμ/dη)²/V(μ)` at the cold P-IRLS start: the
-/// coefficient guess [`default_beta_guess_external`] that an inner solve with
-/// no warm start begins from, pushed through the same working update that
-/// solve's first iterate makes. It plays the part of the working weight at
-/// `mustart` in mgcv's `initial.sp`: it needs no solve, so it exists wherever
-/// an inner solve could refuse, and it follows the response's units exactly as
-/// the fitted working weight does, because the start mean is the weighted mean
-/// of `y`. The start is the unconstrained guess; shape constraints and coefficient
-/// bounds only move it inside their cone during the solve.
-pub(crate) fn start_working_weights(
-    x: &DesignMatrix,
-    y: ArrayView1<'_, f64>,
-    priorweights: ArrayView1<'_, f64>,
-    offset: ArrayView1<'_, f64>,
-    config: &PirlsConfig,
-) -> Result<Array1<f64>, EstimationError> {
-    let beta = default_beta_guess_external(
-        x.ncols(),
-        &config.likelihood.spec.response,
-        config.link_function(),
-        y,
-        priorweights,
-        config.link_kind.mixture_state(),
-        config.link_kind.sas_state(),
-    );
-    let eta = x.matrixvectormultiply(&beta) + &offset;
-    let n = eta.len();
-    let mut mu = Array1::<f64>::zeros(n);
-    let mut weights = Array1::<f64>::zeros(n);
-    let mut z = Array1::<f64>::zeros(n);
-    match &config.link_kind {
-        InverseLink::Standard(_) => config.likelihood.irls_update(
-            y,
-            &eta,
-            priorweights,
-            &mut mu,
-            &mut weights,
-            &mut z,
-            None,
-        )?,
-        link => update_glmvectors(
-            y,
-            &eta,
-            link,
-            priorweights,
-            &mut mu,
-            &mut weights,
-            &mut z,
-            None,
-        )?,
-    }
-    Ok(weights)
-}
-
-pub(super) fn solve_intercept_for_prevalence(
-    link_function: LinkFunction,
-    prevalence: f64,
-    mixture_link_state: Option<&MixtureLinkState>,
-    sas_link_state: Option<&SasLinkState>,
-) -> Option<f64> {
-    #[inline]
-    fn f_eta(
-        link_function: LinkFunction,
-        eta: f64,
-        prevalence: f64,
-        mixture_link_state: Option<&MixtureLinkState>,
-        sas_link_state: Option<&SasLinkState>,
-    ) -> f64 {
-        let inverse_link = if let Some(state) = mixture_link_state {
-            InverseLink::Mixture(state.clone())
-        } else if let Some(state) = sas_link_state {
-            match link_function {
-                LinkFunction::BetaLogistic => InverseLink::BetaLogistic(*state),
-                _ => InverseLink::Sas(*state),
-            }
-        } else {
-            // SAFETY: when `sas_link_state` is None, `solve_intercept_for_prevalence`
-            // is only invoked with the five legal `StandardLink` variants (the
-            // dispatch site at pirls.rs:4203 routes Sas/BetaLogistic into the
-            // Some branch above with state).
-            InverseLink::Standard(StandardLink::try_from(link_function).expect(
-                "state-bearing link reached state-less arm in solve_intercept_for_prevalence",
-            ))
-        };
-        standard_inverse_link_jet(&inverse_link, eta)
-            .map(|jet| jet.mu - prevalence)
-            .unwrap_or(f64::NAN)
-    }
-
-    let mut lo = -40.0;
-    let mut hi = 40.0;
-    let mut f_lo = f_eta(
-        link_function,
-        lo,
-        prevalence,
-        mixture_link_state,
-        sas_link_state,
-    );
-    let mut f_hi = f_eta(
-        link_function,
-        hi,
-        prevalence,
-        mixture_link_state,
-        sas_link_state,
-    );
-    if !(f_lo.is_finite() && f_hi.is_finite()) {
-        return None;
-    }
-    for _ in 0..8 {
-        if f_lo <= 0.0 && f_hi >= 0.0 {
-            break;
-        }
-        lo *= 2.0;
-        hi *= 2.0;
-        f_lo = f_eta(
-            link_function,
-            lo,
-            prevalence,
-            mixture_link_state,
-            sas_link_state,
-        );
-        f_hi = f_eta(
-            link_function,
-            hi,
-            prevalence,
-            mixture_link_state,
-            sas_link_state,
-        );
-        if !(f_lo.is_finite() && f_hi.is_finite()) {
-            return None;
-        }
-    }
-    if f_lo > 0.0 {
-        return Some(lo);
-    }
-    if f_hi < 0.0 {
-        return Some(hi);
-    }
-    for _ in 0..80 {
-        let mid = 0.5 * (lo + hi);
-        let f_mid = f_eta(
-            link_function,
-            mid,
-            prevalence,
-            mixture_link_state,
-            sas_link_state,
-        );
-        if !f_mid.is_finite() {
-            return None;
-        }
-        if f_mid > 0.0 {
-            hi = mid;
-        } else {
-            lo = mid;
-        }
-    }
-    Some(0.5 * (lo + hi))
 }
 
 pub struct PirlsProblem<'a, X> {
@@ -1512,14 +1161,12 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         .filter(|beta| beta.len() == penalty.p)
         .map(|beta| beta.to_owned())
         .unwrap_or_else(|| {
-            Coefficients::new(default_beta_guess_external(
+            Coefficients::new(start_coefficients(
                 penalty.p,
                 &config.likelihood.spec.response,
-                link_function,
+                &config.link_kind,
                 y,
                 priorweights,
-                config.link_kind.mixture_state(),
-                config.link_kind.sas_state(),
             ))
         });
     if let Some(lb) = penalty.coefficient_lower_bounds {

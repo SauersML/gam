@@ -3,8 +3,9 @@
 use crate::faer_ndarray::{fast_ab, fast_atb, fast_atv};
 use super::design::DesignMatrix;
 use super::operator::{DenseDesignOperator, LinearOperator};
+use super::sparse_factor::SparseFactor;
 use gam_runtime::resource::{MaterializationPolicy, MatrixMaterializationError};
-use ndarray::{Array1, Array2, ArrayViewMut2, Axis};
+use ndarray::{Array1, Array2, ArrayView2, ArrayViewMut2, Axis};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -81,6 +82,15 @@ impl LinearOperator for ReparamOperator {
 }
 
 impl DenseDesignOperator for ReparamOperator {
+    fn sparse_factor(&self) -> Option<SparseFactor> {
+        Some(self.x_original.sparse_factor()?.then(&self.qs))
+    }
+
+    fn structured_row_energy(&self, factor: ArrayView2<'_, f64>) -> Option<Array1<f64>> {
+        self.x_original
+            .structured_row_energy(fast_ab(&self.qs, &factor).view())
+    }
+
     fn compute_xtwy(&self, weights: &Array1<f64>, y: &Array1<f64>) -> Result<Array1<f64>, String> {
         // Qs^T · X^T(w ⊙ y)
         let xtwy = self.x_original.compute_xtwy(weights, y)?;

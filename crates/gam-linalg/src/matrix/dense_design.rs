@@ -13,6 +13,8 @@ use super::operator::{
     DenseDesignOperator, LinearOperator, add_penalty, certified_quadratic_form_diag,
     sequential_matmul_into,
 };
+use super::sparse_design::SparseDesignMatrix;
+use super::sparse_factor::SparseFactor;
 use super::weights::FiniteSignedWeightsView;
 use gam_runtime::resource::{
     Governed, MaterializationPolicy, MatrixMaterializationError, MemoryGovernor, ResourcePolicy,
@@ -34,7 +36,7 @@ use std::sync::{Arc, OnceLock};
 /// keep calling trait methods unchanged.
 #[derive(Clone)]
 pub struct LazyDense {
-    op: Arc<dyn DenseDesignOperator>,
+    pub(super) op: Arc<dyn DenseDesignOperator>,
     pub(super) dense_memo: Arc<OnceLock<Governed<Arc<Array2<f64>>>>>,
 }
 
@@ -94,9 +96,27 @@ impl std::ops::Deref for LazyDense {
     }
 }
 
+/// A dense matrix, with the row-sparse factorization it was multiplied out from
+/// when it has one. Every dense consumer reads the matrix; only
+/// [`DesignMatrix::with_sparse_factor`](super::DesignMatrix::with_sparse_factor)
+/// looks at the factorization.
+#[derive(Clone)]
+pub struct MaterializedDense {
+    values: Arc<Array2<f64>>,
+    pub(super) factor: Option<Arc<SparseFactor>>,
+}
+
+impl std::ops::Deref for MaterializedDense {
+    type Target = Arc<Array2<f64>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.values
+    }
+}
+
 #[derive(Clone)]
 pub enum DenseDesignMatrix {
-    Materialized(Arc<Array2<f64>>),
+    Materialized(MaterializedDense),
     Lazy(LazyDense),
 }
 
@@ -118,13 +138,16 @@ impl std::fmt::Debug for DenseDesignMatrix {
 
 impl From<Arc<Array2<f64>>> for DenseDesignMatrix {
     fn from(value: Arc<Array2<f64>>) -> Self {
-        Self::Materialized(value)
+        Self::Materialized(MaterializedDense {
+            values: value,
+            factor: None,
+        })
     }
 }
 
 impl From<Array2<f64>> for DenseDesignMatrix {
     fn from(value: Array2<f64>) -> Self {
-        Self::Materialized(Arc::new(value))
+        Self::from(Arc::new(value))
     }
 }
 
@@ -138,6 +161,20 @@ where
 }
 
 impl DenseDesignMatrix {
+    /// The dense `product = sparse · transform`, remembering its factors.
+    pub fn from_sparse_product(
+        product: Array2<f64>,
+        sparse: &SparseDesignMatrix,
+        transform: &Array2<f64>,
+    ) -> Self {
+        assert_eq!(product.dim(), (sparse.nrows(), transform.ncols()));
+        assert_eq!(sparse.ncols(), transform.nrows());
+        Self::Materialized(MaterializedDense {
+            values: Arc::new(product),
+            factor: SparseFactor::sparse(sparse).map(|factor| Arc::new(factor.then(transform))),
+        })
+    }
+
     /// Stable identity for cache keying.
     ///
     /// Returns the address of the inner shared `Arc`, which `Clone` shares by
@@ -389,6 +426,23 @@ impl LinearOperator for DenseDesignMatrix {
 }
 
 impl DenseDesignOperator for DenseDesignMatrix {
+    fn sparse_factor(&self) -> Option<SparseFactor> {
+        match self {
+            Self::Materialized(matrix) => Some(match &matrix.factor {
+                Some(factor) => factor.as_ref().clone(),
+                None => SparseFactor::dense(Arc::clone(matrix)),
+            }),
+            Self::Lazy(lazy) => lazy.op.sparse_factor(),
+        }
+    }
+
+    fn structured_row_energy(&self, factor: ArrayView2<'_, f64>) -> Option<Array1<f64>> {
+        match self {
+            Self::Materialized(_) => None,
+            Self::Lazy(lazy) => lazy.op.structured_row_energy(factor),
+        }
+    }
+
     fn compute_xtwy(&self, weights: &Array1<f64>, y: &Array1<f64>) -> Result<Array1<f64>, String> {
         if y.len() != self.nrows() {
             return Err(format!(

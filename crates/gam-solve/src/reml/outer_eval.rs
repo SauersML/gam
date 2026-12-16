@@ -44,6 +44,8 @@ pub(crate) use std::sync::Arc;
 mod block_correction_hessian;
 #[path = "block_quadrature_correction.rs"]
 mod block_quadrature_correction;
+#[path = "canonical_rows.rs"]
+mod canonical_rows;
 #[path = "gradient_hessian.rs"]
 mod gradient_hessian;
 #[path = "objective.rs"]
@@ -53,6 +55,7 @@ mod rail_face_limit;
 #[path = "state_caches.rs"]
 mod state_caches;
 
+pub(crate) use block_quadrature_correction::{BlockCorrectionStore, LaplaceValue};
 pub(crate) use gradient_hessian::*;
 pub(crate) use objective::*;
 pub(crate) use state_caches::*;
