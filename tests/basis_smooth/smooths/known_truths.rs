@@ -2,8 +2,9 @@
 //! the size of its basis.
 
 use crate::common::recovery::{Truth, assert_recovery};
-use crate::common::{config, dataset, eta_at, fit_standard, grid, term_spec};
+use crate::common::{config, dataset, eta_at, fit_standard, grid, refusal, term_spec};
 use gam::basis::DuchonNullspaceOrder;
+use gam::data::EncodedDataset;
 use gam::smooth::{SmoothBasisSpec, build_term_collection_design};
 use gam::test_support::rng::TestRng;
 use gam::{ErrorCategory, fit_from_formula};
@@ -13,6 +14,17 @@ use std::f64::consts::{PI, TAU};
 fn cube(n: usize, d: usize) -> Vec<Vec<f64>> {
     let mut rng = TestRng::new(41);
     (0..n).map(|_| (0..d).map(|_| rng.unit()).collect()).collect()
+}
+
+/// The rows of `cube` with a response, and `x0, x1, ...` as a formula names them.
+fn numbered(n: usize, d: usize) -> (EncodedDataset, String) {
+    let rows = cube(n, d);
+    let names: Vec<String> = (0..d).map(|j| format!("x{j}")).collect();
+    let columns: Vec<Vec<f64>> = (0..d).map(|j| rows.iter().map(|row| row[j]).collect()).collect();
+    let mut table: Vec<(&str, &[f64])> =
+        names.iter().map(String::as_str).zip(columns.iter().map(Vec::as_slice)).collect();
+    table.push(("y", &columns[0]));
+    (dataset(&table), names.join(", "))
 }
 
 /// A square grid of `n` by `n` points inside the unit square.
@@ -88,7 +100,12 @@ fn smooths_of_two_covariates_recover_the_truth() {
         ("y ~ s(x) + s(z) + ti(x, z)", parts),
     ];
     assert_recovery(&["x", "z"], &cube(500, 2), &lattice(12), 0.1, &cases);
-    let cases: [(&str, Truth); 2] = [("y ~ matern(x, z)", slope), ("y ~ tps(x, z)", slope)];
+    let cases: [(&str, Truth); 3] = [
+        ("y ~ matern(x, z)", slope),
+        ("y ~ tps(x, z)", slope),
+        // Without any option this was once an unknown kind of smooth (#154).
+        ("y ~ te(x, z)", slope),
+    ];
     assert_recovery(&["x", "z"], &cube(400, 2), &lattice(12), 0.4, &cases);
 }
 
@@ -170,15 +187,9 @@ fn a_duchon_spline_with_scaled_axes_is_flat_along_an_irrelevant_axis() {
 #[test]
 fn a_duchon_spline_is_cubic_in_every_dimension() {
     let spec = |d: usize, options: &str| {
-        let rows = cube(64 + 24 * d, d);
-        let names: Vec<String> = (0..d).map(|j| format!("x{j}")).collect();
-        let columns: Vec<Vec<f64>> =
-            (0..d).map(|j| rows.iter().map(|row| row[j]).collect()).collect();
-        let mut table: Vec<(&str, &[f64])> =
-            names.iter().map(String::as_str).zip(columns.iter().map(Vec::as_slice)).collect();
-        table.push(("y", &columns[0]));
-        let formula = format!("y ~ duchon({}{options})", names.join(", "));
-        let spec = term_spec(&formula, &dataset(&table)).expect("a smooth");
+        let (data, names) = numbered(64 + 24 * d, d);
+        let formula = format!("y ~ duchon({names}{options})");
+        let spec = term_spec(&formula, &data).expect("a smooth");
         match &spec.smooth_terms[0].basis {
             SmoothBasisSpec::Duchon { spec, .. } => (spec.nullspace_order.clone(), spec.power),
             other => panic!("`{formula}` is {other:?}"),
@@ -188,6 +199,18 @@ fn a_duchon_spline_is_cubic_in_every_dimension() {
         assert_eq!(spec(d, ""), (DuchonNullspaceOrder::Linear, (d as f64 - 1.0) / 2.0), "{d}");
     }
     assert_eq!(spec(2, ", power=0.25"), (DuchonNullspaceOrder::Linear, 0.25));
+}
+
+/// With 2 (1 + 2) = 6 powers in ten dimensions the kernel has no value at its center. The
+/// power of the formula was once raised without a word.
+#[test]
+fn a_duchon_power_that_is_too_small_is_refused_as_it_was_asked_for() {
+    let (data, names) = numbered(200, 10);
+    let options = "centers=40, order=0, power=2, length_scale=1";
+    let error = refusal(&format!("y ~ duchon({names}, {options})"), &data);
+    for part in ["pointwise kernel values", "p=1", "s=2"] {
+        assert!(error.contains(part), "{error}");
+    }
 }
 
 /// A kernel wider than the distance between centers once lost the columns of dense centers:

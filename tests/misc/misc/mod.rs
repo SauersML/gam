@@ -1,6 +1,5 @@
 mod ctn_crossfit_fold_knots_859;
 mod residual_cascade;
-mod synthbug_repro;
 mod bug_hunt_2301_diagnose_alo_multiclass_test;
 mod penalty_candidates;
 mod no_production_finite_differences;

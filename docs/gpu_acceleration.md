@@ -119,4 +119,4 @@ Each benchmark builds deterministic large-scale-shaped synthetic inputs and repo
 
 ## Numerical Stability
 
-`tests/arrow_gpu/gpu/gpu_numerical_stability.rs` compares CPU and CUDA outputs across more than 20 deterministic SPD/PIRLS/REML cases when CUDA is available. The asserted tolerance is `1e-8` relative-or-absolute for Hessians, directions, log determinants, and REML score components.
+The tests in `tests/arrow_gpu/gpu/` compare a small SPD solve and the diagonal of the spectral leverages between the CPU and CUDA to `1e-8` when CUDA is available.
