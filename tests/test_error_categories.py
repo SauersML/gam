@@ -1,9 +1,9 @@
 """One exception hierarchy, chosen by the engine's ``ErrorCategory``.
 
 Every failure the engine reports carries one category (formula, data,
-convergence, not fitted, internal). The Python class is raised under the
-category's base, and the CLI exits with the category's code, so both front
-ends classify a failure the same way without reading its message.
+convergence, not fitted, internal). Python raises the category's class and the
+CLI exits with the category's code, so both front ends classify a failure the
+same way without reading its message.
 """
 
 from __future__ import annotations
@@ -100,8 +100,9 @@ def test_a_malformed_formula_is_a_formula_error():
 def test_a_missing_column_is_a_formula_error():
     with pytest.raises(gamfit.errors.ColumnNotFoundError) as caught:
         gamfit.fit(_categorical_frame(), "y ~ s(absent_column)")
-    assert isinstance(caught.value, gamfit.errors.FormulaError)
     assert caught.value.column == "absent_column"
+    assert caught.value.available == ["y", "x", "grp"]
+    assert caught.value.variant == "WorkflowError::ColumnNotFound"
 
 
 def test_non_finite_data_is_a_data_error():
@@ -129,10 +130,29 @@ def test_an_unpredictable_cell_is_a_data_error():
     model = gamfit.fit(_categorical_frame(), "y ~ s(x) + factor(grp)")
     new = _categorical_frame(6)
     new.loc[2, "grp"] = "west"
-    with pytest.raises(gamfit.errors.PredictInputError, match="'west'") as caught:
+    with pytest.raises(gamfit.errors.DataError, match="'west'") as caught:
         model.predict(new)
-    assert isinstance(caught.value, gamfit.errors.PredictionError)
-    assert isinstance(caught.value, gamfit.errors.DataError)
+    assert not isinstance(caught.value, gamfit.errors.SchemaMismatchError)
+
+
+def test_every_call_on_new_rows_reports_a_missing_column_as_a_schema_mismatch():
+    train = _categorical_frame()
+    model = gamfit.fit(train, "y ~ s(x) + factor(grp)")
+    new = train.drop(columns="x")
+    calls = {
+        "predict": lambda: model.predict(new),
+        "conformal": lambda: model.predict(new, interval="conformal", training_data=train),
+        "design_matrix": lambda: model.design_matrix(new),
+        "residuals": lambda: model.residuals(new),
+        "sample": lambda: model.sample(new),
+        "sample_replicates": lambda: model.sample_replicates(new, 2),
+    }
+    raised = {}
+    for name, call in calls.items():
+        with pytest.raises(gamfit.errors.GamfitError, match="'x'") as caught:
+            call()
+        raised[name] = caught.type
+    assert raised == dict.fromkeys(calls, gamfit.errors.SchemaMismatchError)
 
 
 def test_an_unfinished_solve_is_a_convergence_error():
@@ -140,20 +160,12 @@ def test_an_unfinished_solve_is_a_convergence_error():
     n = 30
     t = np.sort(rng.uniform(-1.0, 1.0, n))
     y = np.c_[np.sin(2.0 * t), t**2, np.cos(1.5 * t)]
-    # Zero trust-region iterations leave a non-stationary caller start untouched.
+    # Without iterations the solve ends at its start.
     with pytest.raises(gamfit.errors.ConvergenceError) as caught:
         gamfit.reml.gaussian_reml_optimize_latent(
-            y=y,
-            n_obs=n,
-            latent_dim=1,
-            centers=np.linspace(-1.0, 1.0, 16).reshape(-1, 1),
-            penalty=np.eye(16),
-            t=t,
-            init="caller",
-            max_iter=0,
+            y, np.linspace(-1.0, 1.0, 16)[:, None], t=t[:, None], max_iter=0
         )
-    assert isinstance(caught.value, gamfit.errors.RemlConvergenceError)
-    assert isinstance(caught.value, RuntimeError)
+    assert caught.value.category == "convergence"
 
 
 def test_an_unfitted_estimator_raises_not_fitted_error():
@@ -168,10 +180,14 @@ def test_an_unfitted_estimator_raises_not_fitted_error():
     assert "GAMRegressor" in str(caught.value)
 
 
-def test_python_argument_validation_maps_to_formula_error():
-    from gamfit._exceptions import map_exception
+@pytest.mark.parametrize("data", [{"x": [1.0, 2.0], "y": [1.0]}, []])
+def test_a_malformed_table_is_a_data_error(data):
+    with pytest.raises(gamfit.errors.DataError) as caught:
+        gamfit.fit(data, "y ~ x")
+    # The Python layer found it, so there is no engine error to name.
+    assert caught.value.variant is None and caught.value.category is None
 
-    mapped = map_exception(ValueError("bad option"))
-    assert type(mapped) is gamfit.errors.FormulaError
-    passed = gamfit.errors.DataError("already typed")
-    assert map_exception(passed) is passed
+
+def test_an_option_without_its_companion_is_a_formula_error():
+    with pytest.raises(gamfit.errors.FormulaError, match="response_columns is required"):
+        gamfit.fit({"y": [1.0]}, "y ~ 1", response_geometry="simplex")

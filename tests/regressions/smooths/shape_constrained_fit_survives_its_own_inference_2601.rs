@@ -1,7 +1,7 @@
 //! Regression for #2601: a shape-constrained fit must survive its own
 //! inference layer.
 //!
-//! `gamfit.fit(frame, "y ~ s(x)", constraints={"s(x)": kind})` on 300 rows of
+//! `gamfit.fit(frame, f"y ~ s(x, shape={kind})")` on 300 rows of
 //! clean increasing linear data — the fixture `#376`'s guard
 //! `test_gaussian_reml_fit_all_shape_constraints_do_not_panic` uses — failed on
 //! three of its four constraint kinds, for three unrelated reasons. Two of them

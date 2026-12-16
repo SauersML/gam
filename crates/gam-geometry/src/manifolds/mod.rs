@@ -19,14 +19,11 @@ pub mod constant_curvature;
 /// against a cancellation-free closed form rather than asserted.
 #[cfg(test)]
 mod constant_curvature_antipodal_resolution_tests;
-/// Independent-oracle checks for the κ-stereographic family, which carries a
-/// continuous parameter and so is not a
-/// [`ManifoldSpec`](crate::manifold::ManifoldSpec) variant.
+/// Independent-oracle checks for the κ-stereographic family.
 #[cfg(test)]
 mod constant_curvature_conformance_tests;
 pub mod euclidean;
 pub mod grassmann;
-pub mod poincare;
 pub mod product;
 pub mod simplex;
 pub mod spd;

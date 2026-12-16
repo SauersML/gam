@@ -5077,6 +5077,7 @@ mod assembly_inner_status_gate_tests {
                 weighted_gram: &gram,
                 coeff_range: 0..2,
                 structural_penalties: &[Array2::eye(2)],
+                random_effects: &[],
                 scale: gam_terms::inference::smooth_score_test::ScoreTestScale::Known {
                     covariance_scale: 1.0,
                 },
