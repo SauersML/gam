@@ -938,10 +938,55 @@ struct RepresenterSectionChart {
     singular: Array1<f64>,
     /// The right singular vectors of `E` as COLUMNS, `q × q`.
     right: Array2<f64>,
-    /// The directions the retention bar keeps, in the transform's column order.
-    kept: Vec<usize>,
-    /// `sign/max(σ, floor)` for each kept column.
-    column_scales: Vec<f64>,
+    /// The directions the retention bar keeps, in the transform's column order, with the
+    /// sign each column carries.
+    kept: Vec<(usize, f64)>,
+    /// The spectral weight `g(σ²)` of every direction: `1/σ` above the damping floor,
+    /// `1/floor` below it, zero for a dropped direction.
+    weights: Vec<f64>,
+    /// The damping floor, infinite when the section passes through.
+    floor: f64,
+}
+
+impl RepresenterSectionChart {
+    /// Whether two directions lie on different branches of the weight: undamped, damped,
+    /// dropped. Their singular values then differ.
+    fn apart(&self, i: usize, j: usize) -> bool {
+        let undamped = |index: usize| self.singular[index] > self.floor;
+        undamped(i) != undamped(j) || (!undamped(i) && self.weights[i] != self.weights[j])
+    }
+
+    /// `g[λ_i, λ_j]`, the first divided difference of the weight over `λ = σ²`.
+    fn first_difference(&self, i: usize, j: usize) -> f64 {
+        let (a, b) = (self.singular[i], self.singular[j]);
+        if self.apart(i, j) {
+            (self.weights[i] - self.weights[j]) / ((a - b) * (a + b))
+        } else if a > self.floor {
+            -1.0 / (a * b * (a + b))
+        } else {
+            0.0
+        }
+    }
+
+    /// `g[λ_i, λ_l, λ_j]`. It is symmetric in its arguments, so when they span two branches
+    /// it is formed across a pair that is apart.
+    fn second_difference(&self, i: usize, l: usize, j: usize) -> f64 {
+        let across = |x: usize, y: usize, z: usize| {
+            let (high, low) = (self.singular[x], self.singular[z]);
+            (self.first_difference(x, y) - self.first_difference(y, z))
+                / ((high - low) * (high + low))
+        };
+        let (a, b, c) = (self.singular[i], self.singular[l], self.singular[j]);
+        if self.apart(i, j) {
+            across(i, l, j)
+        } else if self.apart(i, l) {
+            across(i, j, l)
+        } else if a > self.floor {
+            (a + b + c) / (a * b * c * (a + b) * (b + c) * (c + a))
+        } else {
+            0.0
+        }
+    }
 }
 
 fn representer_section_chart(
@@ -953,8 +998,9 @@ fn representer_section_chart(
         transform: None,
         singular,
         right: Array2::<f64>::eye(width),
-        kept: (0..width).collect(),
-        column_scales: vec![1.0; width],
+        kept: (0..width).map(|index| (index, 1.0)).collect(),
+        weights: vec![1.0; width],
+        floor: f64::INFINITY,
     };
     if width == 0 {
         return Ok(pass_through(Array1::<f64>::zeros(0)));
@@ -996,13 +1042,11 @@ fn representer_section_chart(
     // spurious minimum out there — measured at `V = −447.8` on this fixture's
     // sweep case 1 against `≈ −44` in the honest region, which is precisely
     // where its outer search was terminating.
+    //
+    // A Gaussian kernel value is at most one, so `‖K_cc‖₂` is at most the center count and
+    // reaches it as `ℓ` grows. That bound is the anchor: it does not move with `ℓ`.
     let dimension_factor = evaluation.nrows().max(evaluation.ncols()) as f64;
-    let (_, kernel_singular, _) = k_cc.svd(false, false).map_err(BasisError::LinalgError)?;
-    let anchor = kernel_singular
-        .iter()
-        .copied()
-        .fold(0.0_f64, f64::max)
-        .max(leading);
+    let anchor = k_cc.nrows() as f64;
     // Membership: the backward-error bar of the product that formed `E`. Below
     // it there is no direction, only the roundoff of `K_cc·Z`.
     let existence = anchor * f64::EPSILON * dimension_factor;
@@ -1064,7 +1108,8 @@ fn representer_section_chart(
         kept
     };
     let mut transform = Array2::<f64>::zeros((z_rbf.ncols(), kept.len()));
-    let mut column_scales = Vec::with_capacity(kept.len());
+    let mut weights = vec![0.0; singular.len()];
+    let mut signs = Vec::with_capacity(kept.len());
     for (column, &index) in kept.iter().enumerate() {
         let inverse = singular[index]
             .max(amplification_floor)
@@ -1078,14 +1123,16 @@ fn representer_section_chart(
         for row in 0..z_rbf.ncols() {
             transform[(row, column)] = sign * right[(index, row)] * inverse;
         }
-        column_scales.push(sign * inverse);
+        weights[index] = inverse;
+        signs.push(sign);
     }
     Ok(RepresenterSectionChart {
         transform: Some(transform),
         singular,
         right: right.t().to_owned(),
-        kept,
-        column_scales,
+        kept: kept.into_iter().zip(signs).collect(),
+        weights,
+        floor: amplification_floor,
     })
 }
 
@@ -1130,19 +1177,19 @@ fn representer_null_section(
 ///   rank. Along `N(u) = P(u)N₀(N₀ᵀP(u)N₀)^{-1/2}` with `P = I − C⁺C` and
 ///   `CN₀ = 0`: `N′ = −C⁺C′N₀` and `N″ = −2(C⁺)′C′N₀ − C⁺C″N₀ + N₀N′ᵀN′`, where
 ///   `(C⁺)′ = −C⁺C′C⁺ + C⁺C⁺ᵀC′ᵀ(I − CC⁺) + (I − C⁺C)C′ᵀC⁺ᵀC⁺`.
-/// * `V(ℓ)`, the right singular directions of `E = K_cc·N` the retention bar
-///   keeps. Their span is the dominant invariant subspace of `F = EᵀE`. In the
-///   graph chart `V_K(u) = V_K + V_D·X(u)` of that subspace, the invariance
-///   equation gives, in `E`'s singular basis with `λ = σ²`,
-///   `X′_jk·(λ_k − λ_j) = F′_jk` and
-///   `X″_jk·(λ_k − λ_j) = F″_jk + 2(F′_DD·X′ − X′·F′_KK)_jk`.
+/// * the conditioning `g(F)` of `F = EᵀE`, `E = K_cc·N`: the realized columns are
+///   `N·V_K·g(Λ_K) = N·g(F)·V_K`, with `V_K` the kept eigenvectors of `F`. In `E`'s singular
+///   basis the function's derivatives are its divided differences (Daleckii–Krein),
+///   `(g(F))′_ik = g[λ_i, λ_k]·F′_ik` and
+///   `(g(F))″_ik = g[λ_i, λ_k]·F″_ik + 2·Σ_l g[λ_i, λ_l, λ_k]·F′_il·F′_lk`,
+///   which cover the turning against the dropped directions, the mixing of the kept ones and
+///   their damping at once, and stay finite where two kept singular values meet.
 ///
-/// `D`, the conditioning's damping, and every other chart freedom right-multiply
-/// the section, which the profiled criterion does not see (`X → XT`,
-/// `S → TᵀST`). So on any stretch of ranges where the constraint rank and the
-/// retained count hold, this curve's jets are the realized criterion's jets.
-/// Where either count changes the realized design jumps, and no derivative
-/// describes a jump.
+/// `V_K` is held at this range. It is a rotation of the columns, which neither the profiled
+/// criterion nor the range screen's own cut on the design's Gram sees. A change of scale is
+/// not free in that way: the cut reads the columns' sizes, so it turns with them (#4586).
+/// The jets hold on any stretch of ranges where the constraint rank and the retained count
+/// hold. Where either changes the realized design jumps, and no derivative describes a jump.
 fn representer_section_log_length_jets(
     centers: ArrayView2<'_, f64>,
     masses: ArrayView1<'_, f64>,
@@ -1209,80 +1256,51 @@ fn representer_section_log_length_jets(
         + section.dot(&null_first.t().dot(&null_first));
 
     let chart = representer_section_chart(k_cc, &section)?;
-    let kept = &chart.kept;
-    let dropped: Vec<usize> = (0..width).filter(|index| !kept.contains(index)).collect();
-    // `V_K′` and `V_K″`: with nothing dropped the kept span is the whole section.
     let basis = &chart.right;
-    let (rotation_first, rotation_second) = if dropped.is_empty() {
-        (
-            Array2::<f64>::zeros((width, kept.len())),
-            Array2::<f64>::zeros((width, kept.len())),
-        )
-    } else {
-        // The `u = ln ℓ` jets of `F = EᵀE` in `E`'s singular basis, as products of
-        // the images `E·v`, `E′·v`, `E″·v`: an entry's rounding is then relative to
-        // the two directions it pairs. Rotating a formed `E′ᵀE` instead leaves
-        // `ε‖E′‖‖E‖` on every entry, and next to the retention bar the spectral gap
-        // that divides it is far smaller than that (#4586).
-        let image = k_cc.dot(&section).dot(basis);
-        let image_first = (dk_cc.dot(&section) + k_cc.dot(&null_first)).dot(basis);
-        let image_second = (d2k_cc.dot(&section)
-            + dk_cc.dot(&null_first) * 2.0
-            + k_cc.dot(&null_second))
-        .dot(basis);
-        let symmetric_product = |left: &Array2<f64>, right: &Array2<f64>| -> Array2<f64> {
-            let half = left.t().dot(right);
-            &half + &half.t()
-        };
-        let gram_first = symmetric_product(&image_first, &image);
-        let gram_second =
-            symmetric_product(&image_second, &image) + image_first.t().dot(&image_first) * 2.0;
-        let mut gaps = Array2::<f64>::zeros((dropped.len(), kept.len()));
-        let mut graph_first = Array2::<f64>::zeros((dropped.len(), kept.len()));
-        for (row, &lower) in dropped.iter().enumerate() {
-            for (column, &upper) in kept.iter().enumerate() {
-                let gap = chart.singular[upper].powi(2) - chart.singular[lower].powi(2);
-                if !(gap.is_finite() && gap > 0.0) {
-                    crate::bail_invalid_basis!(
-                        "measure-jet representer section has no spectral gap ({gap:e}) between a \
-                         kept and a dropped direction, so its range jet is undefined there"
-                    );
-                }
-                gaps[(row, column)] = gap;
-                graph_first[(row, column)] = gram_first[(lower, upper)] / gap;
-            }
-        }
-        let coupling = gram_first
-            .select(Axis(0), &dropped)
-            .select(Axis(1), &dropped)
-            .dot(&graph_first)
-            - graph_first.dot(&gram_first.select(Axis(0), kept).select(Axis(1), kept));
-        let mut graph_second = Array2::<f64>::zeros((dropped.len(), kept.len()));
-        for (row, &lower) in dropped.iter().enumerate() {
-            for (column, &upper) in kept.iter().enumerate() {
-                graph_second[(row, column)] = (gram_second[(lower, upper)]
-                    + 2.0 * coupling[(row, column)])
-                    / gaps[(row, column)];
-            }
-        }
-        let dropped_basis = basis.select(Axis(1), &dropped);
-        (
-            dropped_basis.dot(&graph_first),
-            dropped_basis.dot(&graph_second),
-        )
+    // The jets of `F` as products of the images `E·v`, `E′·v`, `E″·v`: an entry's rounding
+    // is then relative to the two directions it pairs. Rotating a formed `E′ᵀE` instead
+    // leaves `ε‖E′‖‖E‖` on every entry, and next to the retention bar the spectral gap that
+    // divides it is far smaller than that (#4586).
+    let image = k_cc.dot(&section).dot(basis);
+    let image_first = (dk_cc.dot(&section) + k_cc.dot(&null_first)).dot(basis);
+    let image_second = (d2k_cc.dot(&section)
+        + dk_cc.dot(&null_first) * 2.0
+        + k_cc.dot(&null_second))
+    .dot(basis);
+    let symmetric_product = |left: &Array2<f64>, right: &Array2<f64>| -> Array2<f64> {
+        let half = left.t().dot(right);
+        &half + &half.t()
     };
-    // The builder also scales the kept columns by `sign/max(σ, floor)`, which moves
-    // with `ℓ`. That right-multiplies the section, so it is held at this range.
-    let scales = Array1::from_vec(chart.column_scales).insert_axis(Axis(0));
-    let rotation_first = rotation_first * &scales;
-    let rotation_second = rotation_second * &scales;
+    let gram_first = symmetric_product(&image_first, &image);
+    let gram_second =
+        symmetric_product(&image_second, &image) + image_first.t().dot(&image_first) * 2.0;
+    let mut motion_first = Array2::<f64>::zeros((width, chart.kept.len()));
+    let mut motion_second = Array2::<f64>::zeros((width, chart.kept.len()));
+    for (column, &(k, sign)) in chart.kept.iter().enumerate() {
+        for i in 0..width {
+            let slope = chart.first_difference(i, k);
+            let bend = (0..width)
+                .map(|l| chart.second_difference(i, l, k) * gram_first[(i, l)] * gram_first[(l, k)])
+                .sum::<f64>();
+            motion_first[(i, column)] = sign * slope * gram_first[(i, k)];
+            motion_second[(i, column)] = sign * (slope * gram_second[(i, k)] + 2.0 * bend);
+        }
+    }
+    let motion_first = basis.dot(&motion_first);
+    let motion_second = basis.dot(&motion_second);
     let transform = chart
         .transform
         .unwrap_or_else(|| Array2::<f64>::eye(width));
-    let first = null_first.dot(&transform) + section.dot(&rotation_first);
+    let first = null_first.dot(&transform) + section.dot(&motion_first);
     let second = null_second.dot(&transform)
-        + null_first.dot(&rotation_first) * 2.0
-        + section.dot(&rotation_second);
+        + null_first.dot(&motion_first) * 2.0
+        + section.dot(&motion_second);
+    if !first.iter().chain(second.iter()).all(|value| value.is_finite()) {
+        crate::bail_invalid_basis!(
+            "measure-jet representer section has no spectral gap between a kept and a dropped \
+             direction, so its range jet is undefined there"
+        );
+    }
     Ok((first, second))
 }
 
@@ -4264,16 +4282,12 @@ mod tests {
             near.dim(),
             "the analytic jet and the rebuilt difference must be the same block"
         );
-        // The section's jet carries the motion of the span of `Z(ℓ)`, and deliberately not the chart
-        // freedoms that right-multiply the section — the rotation of the kept singular directions
-        // among themselves, their scaling and damping — because the profiled criterion does not
-        // see a chart applied to the design and the penalty together
-        // (`representer_section_log_length_jets`). A rebuilt design realizes those freedoms at
-        // every `ℓ`, so its difference quotient differs from the jet by `X·A` for the chart's own
-        // motion `A`: a right-multiplication, inside the design's column space. What the jet must
-        // match is the rest. So the gap between the difference and the jet is projected off
-        // `col(X)`, and what remains must sit inside the difference's own error: the projection
-        // is a contraction, so the remainder of an error `E` is at most `‖E‖_F`, with `E` bounded
+        // The jet holds the rotation of the kept singular directions at this range
+        // (`representer_section_log_length_jets`), and a rebuilt design realizes it at every `ℓ`.
+        // So the two differ by `X·A` for the rotation's own motion `A`, inside the design's
+        // column space, and must agree off it. The gap between them is projected off `col(X)`,
+        // and what remains must sit inside the difference's own error: the projection is a
+        // contraction, so the remainder of an error `E` is at most `‖E‖_F`, with `E` bounded
         // entrywise by the truncation `|D_{2h} − D_h|` plus the rounding the differencing
         // amplifies by `1/(2h)`.
         let rows = data.nrows();
