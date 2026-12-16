@@ -12,8 +12,6 @@ pub struct PirlsWorkspace {
     pub eta_buf: Array1<f64>,
     // Gradient helper
     pub weighted_residual: Array1<f64>,
-    // Step-halving direction (XΔβ)
-    pub delta_eta: Array1<f64>,
     // Reusable n-length buffer for X*β matvec (avoids per-iteration allocation in update).
     pub matvec_buf: Array1<f64>,
     // #1412: device-resident design `X` for the GPU `XᵀWX` Gram. The inner P-IRLS

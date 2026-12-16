@@ -3604,8 +3604,9 @@ mod root_cause_tests {
         state.penalty_term = 2.0;
         let expected = state.penalized_objective();
 
-        let screened = CandidateEvaluation::Screen(CandidateScreen {
+        let screened = CandidateEvaluation::Rows(CandidateRows {
             deviance: state.deviance,
+            log_likelihood: state.log_likelihood,
             penalty_term: state.penalty_term,
             arithmetic_finite: true,
         });

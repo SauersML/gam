@@ -917,7 +917,7 @@ where
         let mut feasibility_witness_this_iter: Option<FeasibilityWitness> = None;
         let curvature_start = std::time::Instant::now();
         // The previous iter's LM accept path computed `accepted_state` via
-        // `update_candidate(candidate_beta, state.hessian_curvature)` and
+        // `evaluate_candidate(candidate_beta, state.hessian_curvature)` and
         // stored it as `final_state`. The new iter starts at exactly that
         // candidate_beta (line `beta = candidate_beta` in the accept branch),
         // and the working model's `last_*` buffers (eta, mu, weights, ...)
@@ -963,7 +963,7 @@ where
         // Per-iter LM-loop accumulators. Surface where the inner Newton
         // spends time when the LM has to halve repeatedly: solve-direction
         // work (assemble + factorize + back-solve), candidate evaluation
-        // (model.update_candidate — for FLEX margslope this is the per-row
+        // (model.evaluate_candidate — for FLEX margslope this is the per-row
         // sextic-kernel intercept root-find, the dominant cost at large-scale
         // shape per memory/scaling_law_margslope_inner_pirls.md), and the
         // predicted-reduction quadratic form. The breakdown emits at
@@ -1294,124 +1294,57 @@ where
                 project_coefficients_to_lower_bounds(&mut candidate_buf, lb);
             }
             let candidate_beta = Coefficients::new(std::mem::take(&mut candidate_buf));
+            // When the predicted reduction is inside the objective's own
+            // rounding band, predicted and actual are both arithmetic —
+            // treat the step as neutral (rho = 1) rather than
+            // hard-rejecting on the sign of noise. The band is the
+            // objective's `γ_{n+p²}·u·(|½·s·D| + |½·βᵀSβ|)` (#2469): it
+            // scales as `O(a²)` under `y → a·y` exactly as the reductions do
+            // (#1127), and a converged objective (`F == 0`) yields a `0` band,
+            // so the `predicted_reduction > band` branch still governs.
+            let noise_floor = penalized_objective_rounding_band(&state, penalized_dev_scale);
             let candidate_eval_start = std::time::Instant::now();
-            let candidate_eval_result = model.screen_candidate(
-                &candidate_beta,
-                direction,
-                &state.eta,
-                state.hessian_curvature,
-            );
+            let candidate = model.evaluate_candidate(&candidate_beta, state.hessian_curvature);
             lm_candidate_total += candidate_eval_start.elapsed();
-            match candidate_eval_result {
-                Ok(candidate_eval) => {
-                    let screening_penalized = candidate_eval
-                        .penalized_objective(options.firth_bias_reduction, penalized_dev_scale);
-                    let screening_reduction = current_penalized - screening_penalized;
-
-                    // 4. Gain Ratio
-                    // When the predicted reduction is inside the objective's own
-                    // rounding band, predicted and actual are both arithmetic —
-                    // treat the step as neutral (rho = 1) rather than
-                    // hard-rejecting on the sign of noise. The band is the
-                    // objective's `γ_{n+p²}·u·(|½·s·D| + |½·βᵀSβ|)` (#2469; it
-                    // replaced a `1e-14·|F|` constant): it scales as `O(a²)`
-                    // under `y → a·y` exactly as the reductions do (#1127), and a
-                    // converged objective (`F == 0`) yields a `0` band, so the
-                    // `predicted_reduction > band` branch still governs.
-                    let noise_floor = penalized_objective_rounding_band(&state, penalized_dev_scale);
-                    let screening_rho = if predicted_reduction > noise_floor {
-                        screening_reduction / predicted_reduction
-                    } else if screening_reduction >= -noise_floor {
-                        // Both reductions are noise — accept the step
-                        1.0
-                    } else {
-                        // Genuine increase despite tiny predicted reduction
-                        -1.0
-                    };
-
-                    // Guard: reject steps that produce non-finite gradients
-                    // or extreme linear predictors. Tail size alone is not a
-                    // reason to reject a candidate; only non-finite objective
-                    // or gradient arithmetic is. Saturation is diagnosed later
-                    // by `pirls_soft_acceptance`.
-                    let candidate_arithmetic_finite = candidate_eval.arithmetic_finite();
-
-                    if screening_rho > 0.0
-                        && screening_penalized.is_finite()
-                        && candidate_arithmetic_finite
-                    {
-                        let accepted_state = if let Some(candidate_state) =
-                            candidate_eval.into_full()
-                        {
-                            candidate_state
-                        } else {
-                            let accepted_curv_start = std::time::Instant::now();
-                            let accepted_curv_result = model
-                                .update_with_curvature(&candidate_beta, state.hessian_curvature);
-                            curvature_total += accepted_curv_start.elapsed();
-                            match accepted_curv_result {
-                                Ok(state) => state,
-                                Err(err) => {
-                                    if !is_lm_retriable_candidate_error(&err) {
-                                        return Err(err);
-                                    }
-                                    let witness = feasibility_witness(&err);
-                                    if witness.is_some() {
-                                        feasibility_witness_this_iter = witness;
-                                    }
-                                    if lm_bound.exhausted_at(loop_lambda) {
-                                        // Every damped step, down to the
-                                        // steepest-descent limit, left the
-                                        // feasible set: the iterate is pressed
-                                        // against its boundary.
-                                        if let Some(witness) = witness {
-                                            return Err(boundary_optimum_error(
-                                                witness,
-                                                iter,
-                                                constrained_stationarity_norm(
-                                                    &state.gradient,
-                                                    beta.as_ref(),
-                                                    options.coefficient_lower_bounds.as_ref(),
-                                                    options.linear_constraints.as_ref(),
-                                                ),
-                                            ));
-                                        }
-                                        return Err(lm_nonconvergence_error(
-                                            options,
-                                            iter,
-                                            constrained_stationarity_norm(
-                                                &state.gradient,
-                                                beta.as_ref(),
-                                                options.coefficient_lower_bounds.as_ref(),
-                                                options.linear_constraints.as_ref(),
-                                            ),
-                                        ));
-                                    }
-                                    candidate_buf = candidate_beta.into();
-                                    // Exhaustion was ruled out just above, so
-                                    // the retry is unconditional; the two
-                                    // historical branches here were identical
-                                    // (one indivisible escalation either way).
-                                    madsen_escalator.escalate(&mut loop_lambda);
-                                    continue;
-                                }
-                            }
-                        };
-                        let candidate_penalized =
-                            penalizedobjective(&accepted_state, penalized_dev_scale);
-                        if candidate_penalized.is_finite()
-                            && candidate_penalized < min_penalized_deviance
-                        {
-                            min_penalized_deviance = candidate_penalized;
-                        }
-                        let actual_reduction = current_penalized - candidate_penalized;
-                        let rho = if predicted_reduction > noise_floor {
-                            actual_reduction / predicted_reduction
-                        } else if actual_reduction >= -noise_floor {
-                            1.0
-                        } else {
-                            -1.0
-                        };
+            let evaluated = candidate.and_then(|candidate| {
+                let candidate_penalized = candidate
+                    .penalized_objective(options.firth_bias_reduction, penalized_dev_scale);
+                let actual_reduction = current_penalized - candidate_penalized;
+                let rho = if predicted_reduction > noise_floor {
+                    actual_reduction / predicted_reduction
+                } else if actual_reduction >= -noise_floor {
+                    1.0
+                } else {
+                    -1.0
+                };
+                // Tail size alone is not a reason to reject a trial; only
+                // non-finite objective or gradient arithmetic is.
+                // Saturation is diagnosed later by `pirls_soft_acceptance`.
+                if !(rho > 0.0
+                    && candidate_penalized.is_finite()
+                    && candidate.arithmetic_finite())
+                {
+                    return Ok((actual_reduction, rho, None));
+                }
+                min_penalized_deviance = min_penalized_deviance.min(candidate_penalized);
+                let accepted_state = match candidate {
+                    CandidateEvaluation::Full(state) => state,
+                    CandidateEvaluation::Rows(rows) => {
+                        let assembly_start = std::time::Instant::now();
+                        let assembled = model.complete_candidate(
+                            &candidate_beta,
+                            state.hessian_curvature,
+                            rows,
+                        )?;
+                        curvature_total += assembly_start.elapsed();
+                        assembled
+                    }
+                };
+                Ok((actual_reduction, rho, Some(accepted_state)))
+            });
+            match evaluated {
+                Ok((actual_reduction, rho, accepted)) => {
+                    if let Some(accepted_state) = accepted {
                         if rho > 100.0 && actual_reduction > noise_floor {
                             log::debug!(
                                 "[PIRLS gain-ratio audit] rho={:.6e} actual_reduction={:.6e} predicted_reduction={:.6e} linear_model_term={:.6e} direction_norm={:.6e} data_reduction={:.6e} penalty_reduction={:.6e} current_deviance={:.6e} candidate_deviance={:.6e} current_penalty={:.6e} candidate_penalty={:.6e}",
@@ -1428,75 +1361,6 @@ where
                                 state.penalty_term,
                                 accepted_state.penalty_term,
                             );
-                        }
-                        if !(rho > 0.0 && candidate_penalized.is_finite()) {
-                            candidate_buf = candidate_beta.into();
-                            // Exhaustion guard, identical to the screening-reject
-                            // branch below. The screening test admitted this trial
-                            // (cheap forward eval looked like a descent) but the full
-                            // penalized gain `rho` came back ≤ 0 — i.e. the step is a
-                            // genuine non-improver at the current iterate. Without
-                            // this guard the loop would bump λ and `continue` forever:
-                            // at a flat optimum (e.g. the larger null space of a
-                            // cyclic `bs='cyclic'` penalty, where the gradient is at
-                            // machine zero and every trial step lies in a direction
-                            // the objective is flat along) `rho` never crosses 0, λ
-                            // grows until it overflows to `inf`, the damped solve then
-                            // returns δ≈0 so the candidate equals the current iterate,
-                            // and `rho` stays ≤ 0 — an unbounded ~0%-CPU spin that
-                            // never increments the outer iteration counter (gam#874).
-                            // When the LM budget is spent we instead recognize a
-                            // genuinely-converged iterate (near-stationary KKT ⇒
-                            // StalledAtValidMinimum) or surface the honest
-                            // non-convergence, mirroring the guarded reject path.
-                            let projected_grad = constrained_stationarity_norm(
-                                &state.gradient,
-                                beta.as_ref(),
-                                options.coefficient_lower_bounds.as_ref(),
-                                options.linear_constraints.as_ref(),
-                            );
-                            let lm_rejection_soft = pirls_soft_acceptance(
-                                &state,
-                                projected_grad,
-                                SoftAcceptProgress::Predicted {
-                                    predicted_reduction,
-                                    current_penalized,
-                                },
-                                options.convergence_tolerance,
-                                kkt_tolerance,
-                            );
-                            if lm_rejection_soft {
-                                log::trace!(
-                                    "[PIRLS] gain-rejection soft acceptance: near-stationary \
-                                     plateau (‖g‖={projected_grad:.3e}, \
-                                     predicted_reduction={predicted_reduction:.3e})"
-                                );
-                                lastgradient_norm = projected_grad;
-                                last_deviance_change = 0.0;
-                                last_step_size = 0.0;
-                                last_step_halving = lm_bound.used();
-                                max_abs_eta = inf_norm(state.eta.iter().copied());
-                                final_state = Some(state);
-                                status = PirlsStatus::StalledAtValidMinimum;
-                                break 'pirls_loop;
-                            }
-                            if lm_bound.exhausted_at(loop_lambda) {
-                                lastgradient_norm = projected_grad;
-                                if state.near_stationary_kkt(projected_grad, kkt_tolerance) {
-                                    status = PirlsStatus::StalledAtValidMinimum;
-                                } else {
-                                    status = PirlsStatus::LmStepSearchExhausted;
-                                }
-                                final_state = Some(state);
-                                break 'pirls_loop;
-                            }
-                            madsen_escalator.escalate_from_rejected_trial(
-                                &mut loop_lambda,
-                                lin,
-                                actual_reduction,
-                                step_rayleigh_curvature,
-                            );
-                            continue;
                         }
                         // Accept Step.
                         // Stash the accepted gain ratio for the
@@ -1861,7 +1725,7 @@ where
                         );
                         let projected_grad = stategrad_norm;
                         // Near stationarity with a noise-floor predicted reduction:
-                        // the screening rejected all candidates, but the gradient
+                        // every trial was rejected, but the gradient
                         // is tiny and the model predicts an essentially-zero step.
                         // Routed through the unified soft-acceptance helper so
                         // this branch stays in lockstep with the per-iter and
@@ -1947,7 +1811,7 @@ where
                         madsen_escalator.escalate_from_rejected_trial(
                             &mut loop_lambda,
                             lin,
-                            screening_reduction,
+                            actual_reduction,
                             step_rayleigh_curvature,
                         );
                     }

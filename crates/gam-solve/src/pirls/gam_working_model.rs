@@ -1,6 +1,6 @@
 //! The concrete GLM `WorkingModel`: `GamWorkingModel` assembles the working
 //! response/weights, the penalized Hessian, and the curvature arrays, and
-//! implements the `WorkingModel` trait (update / candidate-screen). Carries the
+//! implements the `WorkingModel` trait (update / trial evaluation). Carries the
 //! `GamModelFinalState` snapshot.
 //!
 //! No stabilization ridge is added to the penalized Hessian (#2901 V22, SPEC
@@ -130,7 +130,7 @@ pub(crate) struct GamWorkingModel<'a> {
     /// Exact coefficient bits for the state represented by the mutable working
     /// arrays (`lastz`, `lasthessian_weights`, and their derivative siblings).
     ///
-    /// A Firth candidate screen is a full state evaluation.  Rejected LM
+    /// A trial evaluation writes these arrays at its own point.  Rejected LM
     /// candidates therefore leave these scratch arrays at the rejected point
     /// while the loop's authoritative [`WorkingState`] remains at the current
     /// coefficient vector.  Dense Newton solves consume only `WorkingState`,
@@ -214,15 +214,6 @@ impl<'a> GamWorkingModel<'a> {
             deviance,
         )?;
         Ok((deviance, log_kernel))
-    }
-
-    fn current_deviance(&self) -> Result<f64, EstimationError> {
-        self.likelihood.loglik_deviance(
-            self.y,
-            &self.workspace.eta_buf,
-            &self.link_kind,
-            self.priorweights,
-        )
     }
 
     pub(crate) fn new(
@@ -517,18 +508,11 @@ impl<'a> GamWorkingModel<'a> {
     /// Compute X_transformed * β into a pre-allocated buffer, avoiding
     /// per-iteration allocation in the dense case.
     pub(crate) fn transformed_matvec_into(&self, beta: &Coefficients, out: &mut Array1<f64>) {
-        self.transformed_matvec_array_into(beta.as_ref(), out);
-    }
-
-    /// View-based sibling of `transformed_matvec_into` that operates on a raw
-    /// `&Array1<f64>` to avoid wrapping (and cloning into) `Coefficients` on
-    /// hot LM-screen paths.
-    pub(crate) fn transformed_matvec_array_into(&self, beta: &Array1<f64>, out: &mut Array1<f64>) {
         match &self.coordinate_design {
             WorkingCoordinateDesign::TransformedImplicit { transform } => {
                 // Composed: X · (Qs · beta).  Qs·beta is p-dim (cheap),
                 // then write X·(Qs·beta) directly into out when X is dense.
-                let beta_orig = transform.apply(beta);
+                let beta_orig = transform.apply(beta.as_ref());
                 if let Some(dense) = self.x_original.as_dense() {
                     fast_av_into(dense, &beta_orig, out);
                 } else {
@@ -718,135 +702,21 @@ impl<'a> GamWorkingModel<'a> {
         Ok(HessianCurvatureKind::Observed)
     }
 
-    /// LM-screen helper: evaluates a candidate β by reusing the previous
-    /// `current_eta` plus a single design-matrix matvec `X·δ`, then runs the
-    /// inverse-link only far enough to recover μ, w, z and the deviance.
-    /// No Hessian assembly, no derivative buffers, no Jeffreys logdet.
-    ///
-    /// The LM loop calls `update_with_curvature` to upgrade the screen to a
-    /// full `WorkingState` only when the screen is accepted. Rejected LM
-    /// candidates therefore skip the O(np²) curvature build entirely.
-    pub(crate) fn screen_candidate_from_direction(
-        &mut self,
-        beta: &Coefficients,
-        direction: &Array1<f64>,
-        current_eta: &LinearPredictor,
-    ) -> Result<CandidateScreen, EstimationError> {
-        // A screen is speculative and overwrites row-space scratch. Until a
-        // full accepted-state update installs a new identity, those arrays are
-        // not eligible for export.
-        self.working_array_beta_bits.clear();
-        let n = self.offset.len();
-        size_buffer(&mut self.workspace.eta_buf, n);
-        size_buffer(&mut self.workspace.delta_eta, n);
-
-        // Compute δη = X·direction once into the workspace, then assemble
-        // η_cand = η_current + δη in parallel.
-        let mut delta_eta = std::mem::take(&mut self.workspace.delta_eta);
-        // Avoid wrapping/cloning `direction` into a `Coefficients` newtype just
-        // to satisfy the &Coefficients overload — the view-based sibling
-        // performs the identical matvec without the per-LM-attempt clone.
-        self.transformed_matvec_array_into(direction, &mut delta_eta);
-        Zip::from(&mut self.workspace.eta_buf)
-            .and(current_eta.as_ref())
-            .and(&delta_eta)
-            .par_for_each(|eta, &base, &d| *eta = base + d);
-        self.workspace.delta_eta = delta_eta;
-
-        // NB: the Gamma dispersion shape is deliberately NOT re-estimated here.
-        // This screen only evaluates a *trial* β to feed the LM gain-ratio
-        // accept/reject test, whose predicted reduction comes from the gradient
-        // and Hessian built (at the current shape) by the last accepted
-        // `update_with_curvature`. Re-estimating the shape per trial — and per
-        // halving attempt — silently changes the objective the screen reports
-        // (deviance = 2·shape·Σ wᵢ dᵢ) relative to that predicted reduction, so
-        // the gain ratio compares two different objectives, every step is
-        // rejected, λ_LM runs to its ceiling, and the inner solve stalls with a
-        // large residual gradient ("LM step search exhausted"). The shape is a
-        // nuisance scale that must stay fixed within an inner Newton/LM step; it
-        // is updated once per *accepted* iterate in `update_with_curvature`
-        // (block-coordinate β | shape), exactly as mgcv holds the scale fixed
-        // through the inner P-IRLS solve. See issue #511 (regression of #359).
-        match &self.link_kind {
-            InverseLink::Mixture(_)
-            | InverseLink::LatentCLogLog(_)
-            | InverseLink::Sas(_)
-            | InverseLink::BetaLogistic(_) => {
-                update_glmvectors(
-                    self.y,
-                    &self.workspace.eta_buf,
-                    &self.link_kind,
-                    self.priorweights,
-                    &mut self.lastmu,
-                    &mut self.lastweights,
-                    &mut self.lastz,
-                    None,
-                )?;
-            }
-            InverseLink::Standard(_) => {
-                self.likelihood.irls_update(
-                    self.y,
-                    &self.workspace.eta_buf,
-                    self.priorweights,
-                    &mut self.lastmu,
-                    &mut self.lastweights,
-                    &mut self.lastz,
-                    None,
-                )?;
-            }
-        }
-
-        let deviance = self.current_deviance()?;
-        let penalty_term = self.penalty.quadratic(beta.as_ref());
-        // Finiteness is a property of the (deviance, penalty) pair regardless of
-        // the family dispersion scale `k` applied later in the gain ratio, so the
-        // arithmetic screen uses the bare, unscaled `deviance + penalty_term`.
-        let arithmetic_finite = (deviance + penalty_term).is_finite()
-            && self.workspace.eta_buf.iter().all(|v| v.is_finite())
-            && self.lastmu.iter().all(|v| v.is_finite())
-            && self.lastweights.iter().all(|v| v.is_finite());
-        Ok(CandidateScreen {
-            deviance,
-            penalty_term,
-            arithmetic_finite,
-        })
-    }
-}
-
-impl<'a> WorkingModel for GamWorkingModel<'a> {
-    fn update(&mut self, beta: &Coefficients) -> Result<WorkingState, EstimationError> {
-        self.update_with_curvature(beta, HessianCurvatureKind::Fisher)
-    }
-
-    fn penalized_deviance_scale(&self) -> Result<f64, EstimationError> {
-        // Matches the constant dispersion factor `write_*_working_state` bakes
-        // into `self.lastweights` (Gamma `·shape`, Tweedie/fixed-φ Gaussian
-        // `/φ`), reading the SAME `self.likelihood` the weights are built from,
-        // so the gain-ratio objective `k·D + penalty` is exactly consistent with
-        // the k-scaled gradient/Hessian. For a Gamma smooth this is the locked
-        // shape refreshed once per inner solve (see `gamma_shape_locked`).
-        super::curvature::penalized_objective_deviance_scale(&self.likelihood)
-    }
-
-    fn update_with_curvature(
-        &mut self,
-        beta: &Coefficients,
-        requested_curvature: HessianCurvatureKind,
-    ) -> Result<WorkingState, EstimationError> {
+    /// The row quantities and the objective at `beta`: linear predictor, working
+    /// response, weights and their derivatives stay in the model for
+    /// [`WorkingModel::complete_candidate`].
+    fn evaluate_rows(&mut self, beta: &Coefficients) -> Result<CandidateRows, EstimationError> {
         // Invalidate before touching any scratch array.  A failed candidate
         // evaluation must never leave a key that certifies partially-updated
         // row-space operands as belonging to the prior successful state.
         self.working_array_beta_bits.clear();
         self.last_firth_hessian = None;
         let n = self.offset.len();
-        size_buffer(&mut self.workspace.eta_buf, n);
-        size_buffer(&mut self.workspace.matvec_buf, n);
-        size_buffer(&mut self.workspace.weighted_residual, n);
-        let mut matvec_tmp = std::mem::take(&mut self.workspace.matvec_buf);
-        self.transformed_matvec_into(beta, &mut matvec_tmp);
-        self.workspace.eta_buf.assign(&self.offset);
-        self.workspace.eta_buf += &matvec_tmp;
-        self.workspace.matvec_buf = matvec_tmp;
+        let mut eta = std::mem::take(&mut self.workspace.eta_buf);
+        size_buffer(&mut eta, n);
+        self.transformed_matvec_into(beta, &mut eta);
+        eta += &self.offset;
+        self.workspace.eta_buf = eta;
         let resolved_likelihood_scale = self
             .likelihood
             .resolved_scale()
@@ -1012,6 +882,52 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
                 )?;
             }
         }
+        let (deviance, log_likelihood) = self.current_data_objective()?;
+        let penalty_term = self.penalty.quadratic(beta.as_ref());
+        Ok(CandidateRows {
+            deviance,
+            log_likelihood,
+            penalty_term,
+            arithmetic_finite: (deviance + penalty_term).is_finite()
+                && array_is_finite(&self.workspace.eta_buf)
+                && array_is_finite(&self.lastmu)
+                && array_is_finite(&self.lastweights),
+        })
+    }
+}
+
+impl<'a> WorkingModel for GamWorkingModel<'a> {
+    fn update(&mut self, beta: &Coefficients) -> Result<WorkingState, EstimationError> {
+        self.update_with_curvature(beta, HessianCurvatureKind::Fisher)
+    }
+
+    fn penalized_deviance_scale(&self) -> Result<f64, EstimationError> {
+        // Matches the constant dispersion factor `write_*_working_state` bakes
+        // into `self.lastweights` (Gamma `·shape`, Tweedie/fixed-φ Gaussian
+        // `/φ`), reading the SAME `self.likelihood` the weights are built from,
+        // so the gain-ratio objective `k·D + penalty` is exactly consistent with
+        // the k-scaled gradient/Hessian. For a Gamma smooth this is the locked
+        // shape refreshed once per inner solve (see `gamma_shape_locked`).
+        super::curvature::penalized_objective_deviance_scale(&self.likelihood)
+    }
+
+    fn update_with_curvature(
+        &mut self,
+        beta: &Coefficients,
+        requested_curvature: HessianCurvatureKind,
+    ) -> Result<WorkingState, EstimationError> {
+        let rows = self.evaluate_rows(beta)?;
+        self.complete_candidate(beta, requested_curvature, rows)
+    }
+
+    fn complete_candidate(
+        &mut self,
+        beta: &Coefficients,
+        requested_curvature: HessianCurvatureKind,
+        rows: CandidateRows,
+    ) -> Result<WorkingState, EstimationError> {
+        let n = self.offset.len();
+        size_buffer(&mut self.workspace.weighted_residual, n);
         let mut firth = FirthDiagnostics::Inactive;
         if self.firth_bias_reduction {
             if !self.link_kind.has_fisher_weight_jet() {
@@ -1205,10 +1121,7 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
         // so the PIRLS fixed point, `penalty_term` and the gradient expand the
         // same `H = XᵀWX + S_λ` that drives log|H| and the implicit-gradient
         // correction.
-        let (deviance, log_likelihood) = self.current_data_objective()?;
-
-        let penalty_term = self.penalty.quadratic(beta.as_ref());
-        self.last_penalty_term = penalty_term;
+        self.last_penalty_term = rows.penalty_term;
 
         self.working_array_beta_bits
             .extend(beta.as_ref().iter().map(|value| value.to_bits()));
@@ -1224,57 +1137,28 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
                 None => gam_linalg::matrix::SymmetricMatrix::Dense(penalized_hessian),
             },
 
-            log_likelihood,
-            deviance,
-            deviance_magnitude: deviance.abs(),
-            penalty_term,
+            log_likelihood: rows.log_likelihood,
+            deviance: rows.deviance,
+            deviance_magnitude: rows.deviance.abs(),
+            penalty_term: rows.penalty_term,
             firth,
             hessian_curvature,
             gradient_natural_scale,
         })
     }
 
-    fn update_candidate(
+    fn evaluate_candidate(
         &mut self,
         beta: &Coefficients,
-        curvature: HessianCurvatureKind,
-    ) -> Result<WorkingState, EstimationError> {
-        // The LM line-search candidate MUST be built with the SAME objective the
-        // accepted state and `current_penalized` use — i.e. with Firth active
-        // when `firth_bias_reduction` is set. Previously this method transiently
-        // disabled Firth while building the candidate, so the candidate's
-        // `WorkingState.firth` came back `Inactive` and
-        // `CandidateEvaluation::penalized_objective` dropped the `−2·½log|XᵀWX|`
-        // Jeffreys term for the candidate while `current_penalized` (built with
-        // Firth) kept it. The line search then compared a Firth objective against
-        // a non-Firth one, and — because the accepted state IS the candidate
-        // state (`final_state = accepted_state`) and convergence is certified on
-        // `accepted_state.gradient` — the inner solve converged on the ordinary
-        // penalized-MLE stationarity `∇(−ℓ+½βᵀSβ)=0` instead of the
-        // Firth-penalized stationarity `∇(−ℓ+½βᵀSβ)−∇Φ=0`. The returned β̂ then
-        // sat at the WRONG mode, breaking the outer LAML envelope identity
-        // (the dense path carries no KKT-residual correction), so the analytic
-        // smoothing-selection gradient disagreed with the finite difference of
-        // the cost for every Firth fit routed through the LM line search
-        // (gam#1821). Keep Firth active for the candidate so the whole line
-        // search optimizes one coherent Firth-penalized objective.
-        self.update_with_curvature(beta, curvature)
-    }
-
-    fn screen_candidate(
-        &mut self,
-        beta: &Coefficients,
-        direction: &Array1<f64>,
-        current_eta: &LinearPredictor,
         curvature: HessianCurvatureKind,
     ) -> Result<CandidateEvaluation, EstimationError> {
+        // The Jeffreys term of the Firth objective needs the full state.
         if self.firth_bias_reduction {
             return self
                 .update_candidate(beta, curvature)
                 .map(CandidateEvaluation::Full);
         }
-        self.screen_candidate_from_direction(beta, direction, current_eta)
-            .map(CandidateEvaluation::Screen)
+        self.evaluate_rows(beta).map(CandidateEvaluation::Rows)
     }
 
     fn supports_observed_information_curvature(&self) -> bool {
