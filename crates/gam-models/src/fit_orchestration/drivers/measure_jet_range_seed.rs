@@ -852,7 +852,8 @@ mod range_screen_tests {
                 .expect("the screen jet at a representable range")
         };
         let step = 1.25e-4;
-        for offset in [0.4_f64, 1.6, 3.2, 3.8] {
+        // The criterion steps by 3e-5 just above 1.0, so the second window ends below it.
+        for offset in [0.4_f64, 0.995, 1.6, 3.2, 3.8] {
             let at = lower + offset;
             let jets: Vec<(f64, f64, f64)> =
                 (-16..=16).map(|k| jet(at + f64::from(k) * step)).collect();
