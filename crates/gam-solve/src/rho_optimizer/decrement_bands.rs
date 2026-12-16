@@ -75,8 +75,7 @@ pub(crate) fn coordinate_parts<'e>(
 /// decides instead: the route declares no problem size (no formation count to
 /// charge), the evaluation published no parts for some coordinate (no term
 /// magnitudes to charge), its `log|H_β|` came from a factor that derives no
-/// forward error for it, it formed no inner residual, or `band_f` exceeds
-/// `τ_stat` or is not finite.
+/// forward error for it, or it formed no inner residual.
 ///
 /// The verdict's tolerance is [`DecrementTolerance::value`], `max(τ_stat −
 /// band_f, band_f)` over the statistical resolution `τ_stat = 1/(2·n_eff)` (C3,
@@ -125,15 +124,6 @@ pub(crate) fn outer_decrement_bands(
     // resolution `band_f`, the tightest decidable one, as the per-coordinate
     // band decides at `max(ε, τ − ε)` (#2954); the two meet at `band_f =
     // ½τ_stat`, and the decrease a certificate leaves stays within `τ_stat`.
-    // Past `τ_stat` the evaluator cannot resolve a statistically meaningful
-    // decrease at all, so no verdict is taken there (T1; #3192 makes it a hard
-    // typed failure once the running-error band replaces the a priori one).
-    if !(objective_band.total() <= tau_stat) {
-        return Err(DecrementVerdictNotTaken::ObjectiveNotResolvable {
-            band_f: objective_band.total(),
-            tau_stat,
-        });
-    }
     let tolerance = DecrementTolerance {
         tau_stat,
         band_f: objective_band.total(),
@@ -240,8 +230,32 @@ pub(crate) fn outer_objective_band(
 /// band. One whose inward descent the arithmetic resolves fails its bound's KKT
 /// condition, so it is released and judged free with the rest.
 ///
-/// `Err` is [`outer_decrement_bands`]'s: no verdict is taken.
+/// `Err` is [`outer_decrement_bands`]'s, or `band_f` past `τ_stat`: the evaluator cannot
+/// resolve a statistically meaningful decrease at all there, so no verdict is taken (T1;
+/// #3192 makes it a hard typed failure once the running-error band replaces the a priori
+/// one).
 pub(crate) fn outer_decrement_verdict(
+    config: &OuterConfig,
+    hessian: &Array2<f64>,
+    projected_gradient: &Array1<f64>,
+    railed: &[usize],
+    cost: f64,
+    evidence: &CertificateEvidence,
+) -> Result<OuterDecrementDecision, DecrementVerdictNotTaken> {
+    let decision =
+        decrement_at_own_resolution(config, hessian, projected_gradient, railed, cost, evidence)?;
+    let DecrementTolerance { tau_stat, band_f } = decision.tolerance;
+    if band_f <= tau_stat {
+        Ok(decision)
+    } else {
+        Err(DecrementVerdictNotTaken::ObjectiveNotResolvable { band_f, tau_stat })
+    }
+}
+
+/// [`outer_decrement_verdict`] however large `band_f` is. Past `τ_stat` it is no standard
+/// to stop at, but `λ̂² + band_λ²` still bounds the decrease left at a point another rung
+/// certified.
+pub(crate) fn decrement_at_own_resolution(
     config: &OuterConfig,
     hessian: &Array2<f64>,
     projected_gradient: &Array1<f64>,

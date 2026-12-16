@@ -1129,7 +1129,7 @@ mod kappa_recovery_1464_tests {
     use super::*;
     use crate::fit_orchestration::request::StandardFitRequest;
     use crate::fit_orchestration::{FitConfig, FitRequest, materialize};
-    use gam_geometry::manifolds::ConstantCurvature;
+    use gam_geometry::{ConstantCurvature, RiemannianManifold};
     use rand::SeedableRng;
     use rand::rngs::StdRng;
     use rand_distr::{Distribution, Normal, Uniform};

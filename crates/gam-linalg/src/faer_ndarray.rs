@@ -1576,34 +1576,32 @@ pub trait FaerEigh {
 /// Self-adjoint eigendecomposition `A = U diag(S) Uᵀ` of the triangle `side`
 /// names, at [`evd_parallelism`].
 ///
-/// The decomposition's backward error is `O(n·ε·‖A‖)` only while its own
-/// arithmetic stays in the normal range: its Householder reflectors are formed
-/// from sums of squared entries, which underflow once the largest entry is
-/// below `2⁻⁵¹¹` and overflow once `n·max|a|²` exceeds the largest double. On
-/// `diag(3e-313, −2⁻¹⁰⁷⁴)` it returned `−3.96e−320` for the exact `−2⁻¹⁰⁷⁴`, and
-/// a learned-κ Matérn penalty was refused for an eigenvalue of `−1.248e−308`
-/// against a noise floor of `2.4e−315`. Such a matrix is
-/// decomposed as `2^k·A`, with `k` taking its largest entry to `[½, 1)`: a
-/// power-of-two scaling is exact wherever it lands in the normal range, so the
-/// scaled matrix has `A`'s eigenvectors and `2^k` times its eigenvalues, which
-/// are divided back. A matrix whose squares stay normal is decomposed as given,
-/// bit for bit as before.
+/// It decomposes `2^k·A`, with `k` taking the largest entry to `[½, 1)`, and
+/// divides the eigenvalues back, because faer's own error is not relative to a
+/// small matrix: on a Matérn tension penalty of largest entry `3e-16` it returned
+/// `−3.5e-4·‖A‖` for an eigenvalue of `8.5e-9·‖A‖`. A power of two is exact in
+/// the normal range, so scaling `A` by one scales its eigenvalues and nothing
+/// else.
 pub fn self_adjoint_evd(a: MatRef<'_, f64>, side: Side) -> Result<(Diag<f64>, Mat<f64>), solvers::EvdError> {
     let n = a.nrows();
+    let lower = match side {
+        Side::Lower => a,
+        Side::Upper => a.transpose(),
+    };
     let max_abs = (0..n)
-        .flat_map(|i| (0..a.ncols()).map(move |j| (i, j)))
-        .fold(0.0_f64, |acc, (i, j)| acc.max(a[(i, j)].abs()));
-    let square = max_abs * max_abs;
-    let squares_stay_normal = square >= f64::MIN_POSITIVE && (square * n as f64).is_finite();
-    if max_abs == 0.0 || !max_abs.is_finite() || squares_stay_normal {
-        return self_adjoint_evd_as_given(a, side);
+        .flat_map(|j| (j..n).map(move |i| (i, j)))
+        .fold(0.0_f64, |acc, (i, j)| acc.max(lower[(i, j)].abs()));
+    if max_abs == 0.0 || !max_abs.is_finite() {
+        return lower_triangle_evd(lower);
     }
     // `2^k` itself overflows for `k > 1023`, which a subnormal matrix needs, so
     // the power is applied as two representable halves; each product is exact.
     let exponent = (-max_abs.log2().floor() - 1.0) as i32;
     let (lead, tail) = (2.0_f64.powi(exponent / 2), 2.0_f64.powi(exponent - exponent / 2));
-    let scaled = Mat::<f64>::from_fn(n, a.ncols(), |i, j| a[(i, j)] * lead * tail);
-    let (mut s, vectors) = self_adjoint_evd_as_given(scaled.as_ref(), side)?;
+    let scaled = Mat::<f64>::from_fn(n, n, |i, j| {
+        if i >= j { lower[(i, j)] * lead * tail } else { 0.0 }
+    });
+    let (mut s, vectors) = lower_triangle_evd(scaled.as_ref())?;
     for k in 0..n {
         let value = s.as_ref().column_vector()[k];
         s.as_mut().column_vector_mut()[k] = value / lead / tail;
@@ -1611,17 +1609,12 @@ pub fn self_adjoint_evd(a: MatRef<'_, f64>, side: Side) -> Result<(Diag<f64>, Ma
     Ok((s, vectors))
 }
 
-/// [`self_adjoint_evd`] of `a` at its own scale.
-fn self_adjoint_evd_as_given(
-    a: MatRef<'_, f64>,
-    side: Side,
+/// [`self_adjoint_evd`] of a lower triangle at its own scale.
+fn lower_triangle_evd(
+    lower: MatRef<'_, f64>,
 ) -> Result<(Diag<f64>, Mat<f64>), solvers::EvdError> {
-    let n = a.nrows();
+    let n = lower.nrows();
     let par = evd_parallelism(n);
-    let lower = match side {
-        Side::Lower => a,
-        Side::Upper => a.transpose(),
-    };
     let mut s = Diag::<f64>::zeros(n);
     let mut u = Mat::<f64>::zeros(n, n);
     let mut mem = MemBuffer::new(faer::linalg::evd::self_adjoint_evd_scratch::<f64>(
@@ -1749,41 +1742,11 @@ impl<S: Data<Elem = f64>> FaerEigh for ArrayBase<S, Ix2> {
                 context: "self-adjoint eigendecomposition input validation",
             });
         }
-        if let Ok((evals, evecs)) = try_eigh(&owned, side)
-            && evals.iter().all(|value| value.is_finite())
-            && evecs.iter().all(|value| value.is_finite())
-        {
-            return Ok((evals, evecs));
-        }
-
-        let mut repaired = owned.clone();
-        crate::matrix::symmetrize_in_place(&mut repaired);
-
-        let scale = repaired
-            .iter()
-            .fold(0.0_f64, |acc, &value| acc.max(value.abs()));
-        if scale == 0.0 {
-            // The zero matrix has nothing to scale by; its eigenpairs are exactly
-            // (0, I).
-            let n = repaired.nrows();
-            return Ok((Array1::zeros(n), Array2::eye(n)));
-        }
-        let scaled = repaired.mapv(|value| value / scale);
-        // The repair is exact preconditioning and nothing else: the symmetrized
-        // matrix divided by its own magnitude, decomposed once. A decomposition
-        // that still fails or returns non-finite pairs is refused. It is never
-        // retried on a diagonally shifted matrix until some shift happens to
-        // succeed (SPEC rule 21, #2902).
-        let (mut evals, evecs) = try_eigh(&scaled, side)?;
-        if evals.iter().any(|value| !value.is_finite())
-            || evecs.iter().any(|value| !value.is_finite())
-        {
+        let (evals, evecs) = try_eigh(&owned, side)?;
+        if evals.iter().chain(evecs.iter()).any(|value| !value.is_finite()) {
             return Err(FaerLinalgError::SelfAdjointEigenNonFiniteInput {
-                context: "self-adjoint eigendecomposition repaired output validation",
+                context: "self-adjoint eigendecomposition output validation",
             });
-        }
-        for value in &mut evals {
-            *value *= scale;
         }
         Ok((evals, evecs))
     }
@@ -2300,23 +2263,57 @@ mod tests {
         spectrum
     }
 
-    /// A matrix whose squared entries underflow is decomposed at normal scale. On an exact
+    /// A matrix whose squared entries underflow is decomposed at unit scale. On an exact
     /// diagonal the scaled decomposition returns the diagonal itself, to the quantum. Positive
     /// control: decomposed as given, the same matrix's `−2⁻¹⁰⁷⁴` came back as `−3.96e−320`.
     #[test]
-    fn an_underflowing_matrix_is_decomposed_at_normal_scale() {
+    fn an_underflowing_matrix_is_decomposed_at_unit_scale() {
         let quantum = f64::from_bits(1);
         let a = Mat::from_fn(2, 2, |i, j| match (i, j) {
             (0, 0) => 3.0e-313,
             (1, 1) => -quantum,
             _ => 0.0,
         });
-        let (given, _) = self_adjoint_evd_as_given(a.as_ref(), Side::Lower).expect("decomposes as given");
-        let (scaled, _) = self_adjoint_evd(a.as_ref(), Side::Lower).expect("decomposes at normal scale");
+        let (given, _) = lower_triangle_evd(a.as_ref()).expect("decomposes as given");
+        let (scaled, _) = self_adjoint_evd(a.as_ref(), Side::Lower).expect("decomposes at unit scale");
         let (given, scaled) = (sorted_spectrum(&given), sorted_spectrum(&scaled));
-        eprintln!("as given {given:?}; at normal scale {scaled:?}");
+        eprintln!("as given {given:?}; at unit scale {scaled:?}");
         assert_eq!(scaled, vec![-quantum, 3.0e-313]);
         assert_ne!(given, scaled, "the positive control: as given, the spectrum is not the diagonal");
+    }
+
+    /// The spectrum of a small matrix is resolved relative to its own size. The Gram has
+    /// eigenvalues down to `1e-9` of the largest, far above the rounding band. Positive control:
+    /// decomposed as given at `2⁻⁵²`, some of them leave that band.
+    #[test]
+    fn a_small_gram_keeps_its_small_eigenvalues() {
+        let n = 160;
+        let factor = Mat::<f64>::from_fn(n, n, |i, j| {
+            10.0_f64.powf(-4.5 * j as f64 / (n - 1) as f64) * ((i * j + i + 2 * j) as f64).cos() / (n as f64).sqrt()
+        });
+        let gram = factor.transpose() * factor.as_ref();
+        let unit = Mat::from_fn(n, n, |i, j| gram[(i.max(j), i.min(j))]);
+        let small = Mat::from_fn(n, n, |i, j| unit[(i, j)] * f64::EPSILON);
+        let spectrum = |values: &Diag<f64>, scale: f64| -> Vec<f64> {
+            sorted_spectrum(values).into_iter().map(|value| value / scale).collect()
+        };
+        let reference = spectrum(&self_adjoint_evd(unit.as_ref(), Side::Lower).expect("unit").0, 1.0);
+        let scaled = spectrum(&self_adjoint_evd(small.as_ref(), Side::Lower).expect("small").0, f64::EPSILON);
+        assert_eq!(scaled, reference);
+        // Nor does the triangle that is not read set the scale.
+        for (side, unread) in [(Side::Lower, (0, n - 1)), (Side::Upper, (n - 1, 0))] {
+            let mut stray = small.clone();
+            stray[unread] = 1.0e10;
+            let values = self_adjoint_evd(stray.as_ref(), side).expect("stray entry").0;
+            assert_eq!(spectrum(&values, f64::EPSILON), reference);
+        }
+        let given = lower_triangle_evd(small.as_ref()).expect("as given").0;
+        let band = crate::roundoff::symmetric_spectrum_rounding_band(&reference);
+        let error = spectrum(&given, f64::EPSILON)
+            .iter()
+            .zip(&reference)
+            .fold(0.0_f64, |worst, (given, value)| worst.max((given - value).abs()));
+        assert!(error > band, "as given, the worst eigenvalue error {error:e} stays inside {band:e}: the scaling of `self_adjoint_evd` can go");
     }
 
     /// A second-difference penalty `DᵀD` of rank `n − 2`, at `1e−300`, where its squared entries

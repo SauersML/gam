@@ -344,186 +344,46 @@ fn try_build_spatial_log_kappa_hyper_dirs(
     Ok(Some(spatial_log_kappa_hyper_dirs_frominfo_list(info_list)?))
 }
 
-pub(crate) fn try_build_latent_coord_hyper_dirs(
-    latent: std::sync::Arc<gam_terms::latent::LatentCoordValues>,
+/// The outer coordinates of a fit on latent points: every coordinate of every point, which only
+/// moves the design of smooth `term`, and after these the ones that leave the design alone.
+pub(crate) fn latent_coord_hyper_dirs(
+    latent: &gam_terms::latent::LatentCoordValues,
     resolvedspec: &TermCollectionSpec,
     design: &TermCollectionDesign,
-    latent_terms: &[gam_problem::types::SmoothTermIdx],
+    term: gam_problem::types::SmoothTermIdx,
     analytic_rho_count: usize,
-) -> Result<Option<Vec<DirectionalHyperParam>>, EstimationError> {
-    if latent_terms.is_empty() || latent.is_empty() {
-        return Ok(None);
-    }
-    if latent_terms.len() != 1 {
-        crate::bail_invalid_estim!(
-            "LatentCoord standard-fit hyper_dirs currently require exactly one latent smooth term"
-                .to_string(),
-        );
-    }
-    let term_idx = latent_terms[0];
-    let smooth_term = design.smooth.terms.get(term_idx.get()).ok_or_else(|| {
-        EstimationError::InvalidInput(format!(
-            "LatentCoord term index {term_idx} out of bounds for realized smooth design"
-        ))
-    })?;
-    let termspec = resolvedspec
-        .smooth_terms
-        .get(term_idx.get())
-        .ok_or_else(|| {
-            EstimationError::InvalidInput(format!(
-                "LatentCoord term index {term_idx} out of bounds for resolved smooth spec"
-            ))
-        })?;
+) -> Result<Vec<DirectionalHyperParam>, EstimationError> {
+    let (Some(smooth_term), Some(termspec)) = (
+        design.smooth.terms.get(term.get()),
+        resolvedspec.smooth_terms.get(term.get()),
+    ) else {
+        crate::bail_invalid_estim!("the model has no smooth {term} to take latent coordinates");
+    };
     let p_total = design.design.ncols();
     let smooth_start = p_total.saturating_sub(design.smooth.total_smooth_cols());
     let global_range = (smooth_start + smooth_term.coeff_range.start)
         ..(smooth_start + smooth_term.coeff_range.end);
 
-    // Spline bases do not add a separate continuous basis-scale ψ coordinate
-    // here. When they are latent-coordinate terms, their ψ directions are the
-    // latent-coordinate axes below, using the same DirectionalHyperParam layout
-    // as Matérn and Duchon.
-    let operator = match (&termspec.basis, &smooth_term.metadata) {
-        (
-            SmoothBasisSpec::Matern { .. },
-            BasisMetadata::Matern {
-                centers,
-                length_scale,
-                nu,
-                include_intercept,
-                identifiability_transform,
-                input_scale,
-                ..
-            },
-        ) => gam_terms::basis::LatentCoordDesignDerivative::new_matern(
-            latent.clone(),
-            std::sync::Arc::new(centers.clone()),
-            // The metadata's own frame pair: standardized `centers` above,
-            // original-units range here. The constructor owns the single
-            // conversion between them (#2643).
-            *input_scale,
-            *length_scale,
-            *nu,
-            *include_intercept,
-            identifiability_transform.clone(),
-        )
-        .map_err(EstimationError::from)?,
-        (
-            SmoothBasisSpec::Duchon { .. },
-            BasisMetadata::Duchon {
-                centers,
-                length_scale,
-                power,
-                nullspace_order,
-                identifiability_transform,
-                input_scale,
-                radial_reparam,
-                ..
-            },
-        ) => gam_terms::basis::LatentCoordDesignDerivative::new_duchon(
-            latent.clone(),
-            std::sync::Arc::new(centers.clone()),
-            // See the Matérn arm: the pair travels together (#2643).
-            *input_scale,
-            *length_scale,
-            *power,
-            *nullspace_order,
-            // The frozen data-metric radial chart the shipped kernel block is
-            // expressed in (gam#979).
-            radial_reparam.as_ref(),
-            identifiability_transform.clone(),
-        )
-        .map_err(EstimationError::from)?,
-        (
-            SmoothBasisSpec::Sphere { .. },
-            BasisMetadata::Sphere {
-                centers,
-                penalty_order,
-                method,
-                constraint_transform,
-                ..
-            },
-        ) if matches!(*method, gam_terms::basis::SphereMethod::Wahba) => {
-            gam_terms::basis::LatentCoordDesignDerivative::new_sphere(
-                latent.clone(),
-                std::sync::Arc::new(centers.clone()),
-                *penalty_order,
-                constraint_transform.clone(),
-            )
-            .map_err(EstimationError::from)?
-        }
-        (
-            SmoothBasisSpec::BSpline1D { spec, .. },
-            BasisMetadata::BSpline1D {
-                knots,
-                identifiability_transform,
-                periodic,
-                degree: meta_degree,
-                ..
-            },
-        ) => {
-            // Issue #340: use the metadata-recorded effective degree so the
-            // latent-design Jacobian matches what `build_bspline_basis_1d`
-            // actually built at fit time after auto-shrink.
-            let effective_degree = meta_degree.unwrap_or(spec.degree);
-            if let Some((domain_start, period, num_basis)) = periodic {
-                gam_terms::basis::LatentCoordDesignDerivative::new_periodic_bspline(
-                    latent.clone(),
-                    (*domain_start, *domain_start + *period),
-                    effective_degree,
-                    *num_basis,
-                    identifiability_transform.clone(),
-                )
-                .map_err(EstimationError::from)?
-            } else {
-                gam_terms::basis::LatentCoordDesignDerivative::new_tensor_bspline(
-                    latent.clone(),
-                    vec![knots.clone()],
-                    vec![effective_degree],
-                    identifiability_transform.clone(),
-                )
-                .map_err(EstimationError::from)?
-            }
-        }
-        (
-            SmoothBasisSpec::TensorBSpline { .. },
-            BasisMetadata::TensorBSpline {
-                knots,
-                degrees,
-                identifiability_transform,
-                ..
-            },
-        ) => gam_terms::basis::LatentCoordDesignDerivative::new_tensor_bspline(
-            latent.clone(),
-            knots.clone(),
-            degrees.clone(),
-            identifiability_transform.clone(),
-        )
-        .map_err(EstimationError::from)?,
-        (SmoothBasisSpec::Pca { .. }, BasisMetadata::Pca { basis_matrix, .. }) => {
-            gam_terms::basis::LatentCoordDesignDerivative::new_pca(
-                latent.clone(),
-                std::sync::Arc::new(basis_matrix.clone()),
-            )
-            .map_err(EstimationError::from)?
-        }
-        _ => return Ok(None),
-    };
-    if operator.p_out() != global_range.len() {
+    let derivative = gam_terms::smooth::DesignPointDerivative::of_smooth(
+        &termspec.basis,
+        &smooth_term.metadata,
+        latent.as_matrix().view(),
+    )?;
+    if derivative.columns() != global_range.len() {
         crate::bail_invalid_estim!(
-            "LatentCoord derivative width mismatch for term '{}': operator p={}, coeff range={}",
+            "the derivative of smooth '{}' in its latent coordinates has {} columns, the smooth {}",
             smooth_term.name,
-            operator.p_out(),
+            derivative.columns(),
             global_range.len()
         );
     }
-    let operator = std::sync::Arc::new(operator);
-    let mut hyper_dirs = Vec::with_capacity(operator.n_axes());
-    for flat_axis in 0..operator.n_axes() {
+    let derivative = std::sync::Arc::new(derivative);
+    let mut hyper_dirs = Vec::with_capacity(derivative.coordinates());
+    for coordinate in 0..derivative.coordinates() {
         let dir = DirectionalHyperParam::new_compact(
             gam_solve::estimate::reml::HyperDesignDerivative::from_latent_coord(
-                operator.clone(),
-                flat_axis,
+                derivative.clone(),
+                coordinate,
                 global_range.clone(),
                 p_total,
             ),
@@ -539,20 +399,14 @@ pub(crate) fn try_build_latent_coord_hyper_dirs(
         let zero_x = gam_solve::estimate::reml::HyperDesignDerivative::from(Array2::<f64>::zeros(
             (design.design.nrows(), p_total),
         ));
-        for _ in 0..analytic_rho_count {
-            hyper_dirs.push(
-                DirectionalHyperParam::new_compact(zero_x.clone(), Vec::new(), None, None)?
-                    .not_penalty_like(),
-            );
-        }
-        for _ in 0..direct_dim {
+        for _ in 0..analytic_rho_count + direct_dim {
             hyper_dirs.push(
                 DirectionalHyperParam::new_compact(zero_x.clone(), Vec::new(), None, None)?
                     .not_penalty_like(),
             );
         }
     }
-    Ok(Some(hyper_dirs))
+    Ok(hyper_dirs)
 }
 
 /// What one direct latent hyper slot parameterizes (#4266). The slot order is

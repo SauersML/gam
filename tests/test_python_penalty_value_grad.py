@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from gamfit._penalties import (
+from gamfit.penalties import (
     AuxConditionalPriorPenalty,
     IvaeRidgeMeanGauge,
     MechanismSparsityPenalty,
@@ -51,7 +51,6 @@ def test_mechanism_sparsity_value_grad() -> None:
     pen = MechanismSparsityPenalty(
         feature_groups=feature_groups,
         weight=0.7,
-        n_eff=50.0,
         smoothing_eps=1.0e-6,
     )
     w = rng.standard_normal((d_latent, p_features))
@@ -70,7 +69,6 @@ def test_aux_conditional_prior_value_grad() -> None:
     pen = AuxConditionalPriorPenalty(
         lambda_per_row=lambdas,
         weight=0.5,
-        n_eff=n_eff,
     )
     t = rng.standard_normal((n_eff, d))
     _check_grad(pen.value_grad, t, [(0, 0), (3, 1), (5, 2)])
@@ -85,7 +83,6 @@ def test_ivae_ridge_mean_gauge_value_grad() -> None:
     pen = IvaeRidgeMeanGauge(
         aux=aux,
         weight=0.4,
-        n_eff=n_eff,
         ridge_eps=1.0e-6,
     )
     t = rng.standard_normal((n_eff, d))
@@ -103,11 +100,10 @@ def test_parametric_aux_conditional_prior_value_grad() -> None:
     mu = rng.standard_normal((d, q))
     pen = ParametricAuxConditionalPriorPenalty(
         aux=aux,
-        alpha_init=alpha,
-        beta_init=beta,
-        mu_init=mu,
+        alpha=alpha,
+        beta=beta,
+        mu=mu,
         weight=0.6,
-        n_eff=n_eff,
     )
     t = rng.standard_normal((n_eff, d))
     _check_grad(pen.value_grad, t, [(0, 0), (3, 1), (6, 2)])
@@ -118,7 +114,7 @@ def test_ard_value_grad_and_hvp_polymorphic() -> None:
     `.value_grad`. After the composition-engine wiring it goes through the
     same `analytic_penalty_value_grad` Rust kernel REML uses. ARD is also
     purely quadratic in `t` so its `hvp` is exact (diagonal multiply)."""
-    from gamfit._penalties import ARDPenalty
+    from gamfit.penalties import ARDPenalty
 
     rng = np.random.default_rng(4)
     n_eff, d = 5, 3
@@ -141,10 +137,10 @@ def test_ard_value_grad_and_hvp_polymorphic() -> None:
 
 def test_sparsity_value_grad_smoke() -> None:
     """SparsityPenalty (smoothed L1) routes through the polymorphic kernel."""
-    from gamfit._penalties import SparsityPenalty
+    from gamfit.penalties import SparsityPenalty
 
     rng = np.random.default_rng(5)
-    pen = SparsityPenalty(kind="smooth_l1", weight=0.3, eps=1.0e-3)
+    pen = SparsityPenalty(variant="smooth_l1", weight=0.3, smoothing_eps=1.0e-3)
     t = rng.standard_normal((4, 2))
     value, grad = pen.value_grad(t)
     assert np.isfinite(value)

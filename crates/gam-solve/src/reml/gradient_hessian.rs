@@ -7184,24 +7184,23 @@ impl<'a> RemlState<'a> {
             //
             // This relaxes nothing. The retry solves the SAME inner problem
             // with the SAME configuration and the SAME convergence tolerance;
-            // only the initializer changes, and a point that fails both ways
-            // keeps its original verdict. It costs one extra inner solve on
-            // exactly the path that today returns a wrong +inf. The
-            // first-Fisher-step Gram is deliberately not carried into the retry: the flat variant
-            // is admissible only when a warm start supplied its frozen working
-            // weight.
-            let warm_started_non_minimum = warm_start_ref.is_some()
-                && match &result {
-                    Ok((res, _)) => {
-                        !matches!(
-                            res.status,
-                            pirls::PirlsStatus::Converged
-                                | pirls::PirlsStatus::StalledAtValidMinimum
-                        )
-                    }
-                    Err(_) => false,
-                };
-            if warm_started_non_minimum {
+            // only the initializer changes, and a point that stops short both
+            // ways keeps its original verdict. An error gives way to the cold
+            // solve's answer: a predicted start outside the link's domain fails
+            // before the first step, which says nothing about this rho. The
+            // first-Fisher-step Gram is deliberately not carried into the
+            // retry: the flat variant is admissible only when a warm start
+            // supplied its frozen working weight.
+            let reached_minimum = |solve: &Result<(pirls::PirlsResult, _), EstimationError>| {
+                matches!(
+                    solve,
+                    Ok((res, _)) if matches!(
+                        res.status,
+                        pirls::PirlsStatus::Converged | pirls::PirlsStatus::StalledAtValidMinimum
+                    )
+                )
+            };
+            if warm_start_ref.is_some() && !reached_minimum(&result) {
                 let problem_cold = pirls::PirlsProblem {
                     x: &self.x,
                     offset: self.offset.view(),
@@ -7226,18 +7225,10 @@ impl<'a> RemlState<'a> {
                     false,
                     cost_only_gaussian_rows.as_ref(),
                 );
-                let cold_reached_minimum = matches!(
-                    &cold,
-                    Ok((res, _)) if matches!(
-                        res.status,
-                        pirls::PirlsStatus::Converged
-                            | pirls::PirlsStatus::StalledAtValidMinimum
-                    )
-                );
-                if cold_reached_minimum {
+                if result.is_err() || reached_minimum(&cold) {
                     log::debug!(
-                        "[PIRLS] the warm-started inner solve did not reach a valid minimum \
-                         and the cold retry did; taking the cold solve (#2519)"
+                        "[PIRLS] the warm-started inner solve did not reach a valid minimum; \
+                         taking the cold solve (#2519)"
                     );
                     cold
                 } else {

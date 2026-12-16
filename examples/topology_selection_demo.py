@@ -15,11 +15,10 @@ def main() -> None:
     v = rng.uniform(0.0, 2.0 * np.pi, size=n)
     y = np.cos(u + v) + 0.45 * np.sin(2.0 * u) - 0.35 * np.cos(v)
     df = pd.DataFrame({"u": u, "v": v, "y": y + rng.normal(scale=0.12, size=n)})
-    # select_topology takes the response column and races candidate topologies
-    # for one smooth over every other column: here `y ~ s(u, v, type=AUTO)`.
-    result = gamfit.topology.select_topology(df, "y", return_fits=False)
+    # Each candidate fills in `bs=auto`. The periods are for those that close.
+    race = gamfit.topology.select_topology(df, "y ~ s(u, v, bs=auto, period=[2*pi, 2*pi])")
 
-    print(f"selected topology: {result.winner_name}")
+    print(f"selected topology: {race.winner.name}")
 
 
 if __name__ == "__main__":

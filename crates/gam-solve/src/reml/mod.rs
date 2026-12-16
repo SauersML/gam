@@ -4,7 +4,6 @@ use crate::pirls::assemble_and_factor_sparse_penalized_system;
 use gam_linalg::sparse_exact::SparseExactFactor;
 use gam_problem::OuterEval;
 use gam_problem::SasLinkState;
-use gam_terms::basis::LocalDesignJacobianProvider;
 use ndarray::{Array1, Array2, s};
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
@@ -142,7 +141,9 @@ pub(crate) struct IftWarmStartCache {
 #[cfg(test)]
 mod tests {
     use super::atoms::CriterionAtom;
+    use super::reml_outer_engine::HessianFactorization;
     use super::{
+        CriterionRankPredicate,
         DirectionalHyperParam, EvalCacheManager, EvalShared, HyperDesignDerivative,
         HyperPenaltyDerivative, ImplicitDerivLevel, RemlConfig, RemlState,
     };
@@ -2206,6 +2207,61 @@ mod tests {
         }
     }
 
+    /// A Firth fit prices the Jeffreys curvature however strong the penalty is.
+    ///
+    /// `log|H|` of an ill-conditioned `H` is read off a root of `XᵀWX + S_λ`. The root is taken
+    /// when it reproduces `H` to `64·p·ε·λ` and `log|H|` to `16·p·ε·λ·tr(H⁻¹)`, the roundoff of
+    /// the assembled sum. At `λ = e^{31.5}` these are 2.0 and 0.77, while no entry of `H_φ`
+    /// reaches 0.6 and the Jeffreys term is worth 0.56 in `log|H|`: both checks passed and the
+    /// term was lost.
+    ///
+    /// The penalty holds one coefficient alone, so the Schur complement gives `log|H|` in
+    /// arithmetic that the penalty does not touch.
+    #[test]
+    fn a_railed_penalty_does_not_drop_the_jeffreys_curvature() {
+        let x = array![
+            [1.0, -1.0, 0.3],
+            [1.0, -0.7, -0.9],
+            [1.0, -0.4, 0.6],
+            [1.0, -0.1, 0.1],
+            [1.0, 0.2, -0.5],
+            [1.0, 0.5, 0.8],
+            [1.0, 0.8, -0.2],
+            [1.0, 1.1, 0.4]
+        ];
+        let y = array![0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0];
+        let w = Array1::<f64>::ones(y.len());
+        let s0 = array![[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+        let cfg = RemlConfig::external(binomial_logit_glm_spec(), 1e-10, true);
+        let state = build_logit_state(&y, &w, &x, &s0, &cfg);
+
+        let (bundle, decision) = state
+            .criterion_rank_decision_at(&array![31.5])
+            .expect("the Firth criterion evaluates at a railed penalty");
+        let decision = decision.expect("a dense criterion publishes its rank decision");
+        let log_det = |h: &Array2<f64>| {
+            let det = h[[0, 0]] * h[[1, 1]] - h[[0, 1]] * h[[1, 0]];
+            let (a, b) = (h[[0, 2]], h[[1, 2]]);
+            let explained = (h[[1, 1]] * a * a - 2.0 * h[[0, 1]] * a * b + h[[0, 0]] * b * b) / det;
+            det.ln() + (h[[2, 2]] - explained).ln()
+        };
+        let exact = log_det(&*decision.hessian);
+        let firth = bundle
+            .firth_dense_operator
+            .as_ref()
+            .expect("a Firth fit carries its Jeffreys operator");
+        let qs = &bundle.pirls_result.reparam_result.qs;
+        let jeffreys = qs.dot(&firth.hphi_at_mode().expect("H_phi at the mode")).dot(&qs.t());
+        let share = (log_det(&(&*decision.hessian + &jeffreys)) - exact).abs();
+        assert!(share > 0.1, "the fixture must feel the Jeffreys term, but it moves log|H| by {share:.3e}");
+        let gap = (decision.operator.logdet() - exact).abs();
+        assert!(
+            gap < 0.1 * share,
+            "log|H| was priced {gap:.3e} away from its value; the Jeffreys term is worth {share:.3e}"
+        );
+        assert_eq!(decision.predicate, CriterionRankPredicate::StructuralRank);
+    }
+
     /// Clamped B-spline design matrix by the Cox–de Boor recursion. A point
     /// equal to the last knot belongs to the last non-degenerate span, so each
     /// row sums to one on the closed interval.
@@ -3613,7 +3669,6 @@ pub(crate) enum DerivativeMatrixStorage {
 /// total_dim square), which is why the two role-specific methods both live in
 /// one trait rather than two parallel traits.
 trait DerivativeStorageBackend {
-    fn resident_byte_count(&self) -> usize;
     fn design_nrows(&self) -> usize;
     fn design_ncols(&self) -> usize;
     fn penalty_dim(&self) -> usize;
@@ -3662,12 +3717,29 @@ trait DerivativeStorageBackend {
         &self,
         qs: &Array2<f64>,
         free_basis_opt: Option<&Array2<f64>>,
-    ) -> Result<Array2<f64>, EstimationError>;
+    ) -> Result<Array2<f64>, EstimationError> {
+        let transformed = qs.t().dot(&self.materialize()).dot(qs);
+        Ok(match free_basis_opt {
+            Some(free) => free.t().dot(&transformed).dot(free),
+            None => transformed,
+        })
+    }
     fn penalty_scaled_add_to(
         &self,
         target: &mut Array2<f64>,
         amp: f64,
-    ) -> Result<(), EstimationError>;
+    ) -> Result<(), EstimationError> {
+        let dense = self.materialize();
+        if target.raw_dim() != dense.raw_dim() {
+            crate::bail_invalid_estim!(
+                "hyper penalty derivative shape mismatch: target={:?}, matrix={:?}",
+                target.dim(),
+                dense.dim()
+            );
+        }
+        target.scaled_add(amp, &dense);
+        Ok(())
+    }
 }
 
 /// Fans `expr` over the four `DerivativeMatrixStorage` variants in one place
@@ -3729,59 +3801,40 @@ pub(crate) struct ImplicitDerivativeOp {
     pub(crate) cached_dense: std::sync::Arc<gam_runtime::resource::RayonSafeOnce<Array2<f64>>>,
 }
 
+/// `∂X/∂t` for one coordinate `t` of one point: a single row of the design moves with it.
 #[derive(Clone)]
 pub(crate) struct LatentCoordDerivativeOp {
-    pub(crate) operator: std::sync::Arc<gam_terms::basis::LatentCoordDesignDerivative>,
-    pub(crate) flat_axis: usize,
+    pub(crate) derivative: std::sync::Arc<gam_terms::smooth::DesignPointDerivative>,
+    pub(crate) coordinate: usize,
     pub(crate) global_range: Range<usize>,
     pub(crate) total_dim: usize,
-    pub(crate) cached_dense: std::sync::Arc<gam_runtime::resource::RayonSafeOnce<Array2<f64>>>,
 }
 
 impl LatentCoordDerivativeOp {
-    pub(crate) fn materialize_local(&self) -> Array2<f64> {
-        self.operator.materialize_axis(self.flat_axis).expect(
-            "radial scalar evaluation failed during latent-coordinate derivative materialization",
-        )
-    }
-
-    pub(crate) fn materialize_dense(&self) -> &Array2<f64> {
-        self.cached_dense.get_or_compute(|| {
-            let local = self.materialize_local();
-            let mut out = Array2::<f64>::zeros((local.nrows(), self.total_dim));
-            out.slice_mut(s![.., self.global_range.clone()])
-                .assign(&local);
-            out
-        })
-    }
-
-    pub(crate) fn nrows(&self) -> usize {
-        self.operator.n_data()
-    }
-
-    pub(crate) fn ncols(&self) -> usize {
-        self.total_dim
-    }
-
-    pub(crate) fn transpose_mul(&self, v: &Array1<f64>) -> Array1<f64> {
-        let local = self
-            .operator
-            .transpose_mul_axis(self.flat_axis, &v.view())
-            .expect(
-                "radial scalar evaluation failed during latent-coordinate derivative transpose_mul",
-            );
-        let mut out = Array1::<f64>::zeros(self.total_dim);
-        out.slice_mut(s![self.global_range.clone()]).assign(&local);
+    /// `∂X/∂t[rows, ·] · factor`, where the rows of `factor` are the columns of the smooth.
+    fn rows_times(&self, rows: Range<usize>, factor: ndarray::ArrayView2<'_, f64>) -> Array2<f64> {
+        let (row, partials) = self.derivative.row(self.coordinate);
+        let mut out = Array2::<f64>::zeros((rows.len(), factor.ncols()));
+        if rows.contains(&row) {
+            out.row_mut(row - rows.start)
+                .assign(&partials.dot(&factor));
+        }
         out
     }
 
-    pub(crate) fn forward_mul(&self, u: &Array1<f64>) -> Array1<f64> {
-        let u_local = u.slice(s![self.global_range.clone()]).to_owned();
-        self.operator
-            .forward_mul_axis(self.flat_axis, &u_local.view())
-            .expect(
-                "radial scalar evaluation failed during latent-coordinate derivative forward_mul",
-            )
+    fn forward_mul(&self, u: &Array1<f64>) -> Array1<f64> {
+        let (row, partials) = self.derivative.row(self.coordinate);
+        let mut out = Array1::<f64>::zeros(self.derivative.rows());
+        out[row] = partials.dot(&u.slice(s![self.global_range.clone()]));
+        out
+    }
+
+    fn transpose_mul(&self, v: &Array1<f64>) -> Array1<f64> {
+        let (row, partials) = self.derivative.row(self.coordinate);
+        let mut out = Array1::<f64>::zeros(self.total_dim);
+        out.slice_mut(s![self.global_range.clone()])
+            .scaled_add(v[row], &partials);
+        out
     }
 }
 
@@ -3879,9 +3932,6 @@ impl EmbeddedDerivativeMatrix {
 }
 
 impl DerivativeStorageBackend for Array2<f64> {
-    fn resident_byte_count(&self) -> usize {
-        self.len().saturating_mul(std::mem::size_of::<f64>())
-    }
     fn design_nrows(&self) -> usize {
         Array2::nrows(self)
     }
@@ -3982,9 +4032,6 @@ impl DerivativeStorageBackend for Array2<f64> {
 }
 
 impl DerivativeStorageBackend for ZeroDerivativeMatrix {
-    fn resident_byte_count(&self) -> usize {
-        0
-    }
     fn design_nrows(&self) -> usize {
         self.rows
     }
@@ -4149,9 +4196,6 @@ impl DerivativeStorageBackend for ZeroDerivativeMatrix {
 }
 
 impl DerivativeStorageBackend for EmbeddedDerivativeMatrix {
-    fn resident_byte_count(&self) -> usize {
-        self.local.len().saturating_mul(std::mem::size_of::<f64>())
-    }
     fn design_nrows(&self) -> usize {
         self.local.nrows()
     }
@@ -4277,9 +4321,6 @@ impl DerivativeStorageBackend for EmbeddedDerivativeMatrix {
 }
 
 impl DerivativeStorageBackend for ImplicitDerivativeOp {
-    fn resident_byte_count(&self) -> usize {
-        0
-    }
     fn design_nrows(&self) -> usize {
         self.nrows()
     }
@@ -4412,17 +4453,14 @@ impl DerivativeStorageBackend for ImplicitDerivativeOp {
 }
 
 impl DerivativeStorageBackend for LatentCoordDerivativeOp {
-    fn resident_byte_count(&self) -> usize {
-        0
-    }
     fn design_nrows(&self) -> usize {
-        self.nrows()
+        self.derivative.rows()
     }
     fn design_ncols(&self) -> usize {
-        self.ncols()
+        self.total_dim
     }
     fn penalty_dim(&self) -> usize {
-        self.nrows()
+        self.derivative.rows()
     }
     fn uses_implicit_storage(&self) -> bool {
         true
@@ -4431,7 +4469,11 @@ impl DerivativeStorageBackend for LatentCoordDerivativeOp {
         true
     }
     fn materialize(&self) -> Array2<f64> {
-        self.materialize_dense().clone()
+        let (row, partials) = self.derivative.row(self.coordinate);
+        let mut out = Array2::<f64>::zeros((self.derivative.rows(), self.total_dim));
+        out.slice_mut(s![row, self.global_range.clone()])
+            .assign(&partials);
+        out
     }
     fn implicit_first_axis_info(
         &self,
@@ -4442,14 +4484,14 @@ impl DerivativeStorageBackend for LatentCoordDerivativeOp {
         None
     }
     fn implicit_axis_count_hint(&self) -> Option<usize> {
-        Some(self.operator.n_axes())
+        Some(self.derivative.coordinates())
     }
 
     fn design_forward_mul_original(&self, u: &Array1<f64>) -> Result<Array1<f64>, EstimationError> {
-        if self.ncols() != u.len() {
+        if self.total_dim != u.len() {
             crate::bail_invalid_estim!(
-                "latent-coordinate hyper design derivative forward_mul_original width mismatch: operator_cols={}, vector={}",
-                self.ncols(),
+                "latent-coordinate design derivative has {} columns, got a vector of {}",
+                self.total_dim,
                 u.len()
             );
         }
@@ -4460,10 +4502,10 @@ impl DerivativeStorageBackend for LatentCoordDerivativeOp {
         &self,
         v: &Array1<f64>,
     ) -> Result<Array1<f64>, EstimationError> {
-        if self.nrows() != v.len() {
+        if self.derivative.rows() != v.len() {
             crate::bail_invalid_estim!(
-                "latent-coordinate hyper design derivative transpose_mul_original height mismatch: operator_rows={}, vector={}",
-                self.nrows(),
+                "latent-coordinate design derivative has {} rows, got a vector of {}",
+                self.derivative.rows(),
                 v.len()
             );
         }
@@ -4475,11 +4517,12 @@ impl DerivativeStorageBackend for LatentCoordDerivativeOp {
         qs: &Array2<f64>,
         free_basis_opt: Option<&Array2<f64>>,
     ) -> Result<Array2<f64>, EstimationError> {
-        let dense = self.materialize_dense();
-        Ok(gam_linalg::matrix::DenseRightProductView::new(dense)
-            .with_factor(qs)
-            .with_optional_factor(free_basis_opt)
-            .materialize())
+        let factor = qs.slice(s![self.global_range.clone(), ..]);
+        let rows = 0..self.derivative.rows();
+        Ok(match free_basis_opt {
+            Some(free) => self.rows_times(rows, factor.dot(free).view()),
+            None => self.rows_times(rows, factor),
+        })
     }
 
     fn design_transformed_forward_mul(
@@ -4488,13 +4531,11 @@ impl DerivativeStorageBackend for LatentCoordDerivativeOp {
         free_basis_opt: Option<&Array2<f64>>,
         u: &Array1<f64>,
     ) -> Result<Array1<f64>, EstimationError> {
-        let mut right = if let Some(z) = free_basis_opt {
-            z.dot(u)
-        } else {
-            u.clone()
+        let beta = match free_basis_opt {
+            Some(free) => qs.dot(&free.dot(u)),
+            None => qs.dot(u),
         };
-        right = qs.dot(&right);
-        Ok(self.forward_mul(&right))
+        Ok(self.forward_mul(&beta))
     }
 
     fn design_transformed_transpose_mul(
@@ -4503,43 +4544,11 @@ impl DerivativeStorageBackend for LatentCoordDerivativeOp {
         free_basis_opt: Option<&Array2<f64>>,
         v: &Array1<f64>,
     ) -> Result<Array1<f64>, EstimationError> {
-        let mut pulled = qs.t().dot(&self.transpose_mul(v));
-        if let Some(z) = free_basis_opt {
-            pulled = z.t().dot(&pulled);
-        }
-        Ok(pulled)
-    }
-
-    fn penalty_transformed(
-        &self,
-        qs: &Array2<f64>,
-        free_basis_opt: Option<&Array2<f64>>,
-    ) -> Result<Array2<f64>, EstimationError> {
-        let dense = self.materialize_dense();
-        let mut transformed = qs.t().dot(dense).dot(qs);
-        if let Some(z) = free_basis_opt {
-            transformed = z.t().dot(&transformed).dot(z);
-        }
-        Ok(transformed)
-    }
-
-    fn penalty_scaled_add_to(
-        &self,
-        target: &mut Array2<f64>,
-        amp: f64,
-    ) -> Result<(), EstimationError> {
-        let dense = self.materialize_dense();
-        if target.raw_dim() != dense.raw_dim() {
-            crate::bail_invalid_estim!(
-                "latent-coordinate hyper penalty derivative shape mismatch: target={}x{}, matrix={}x{}",
-                target.nrows(),
-                target.ncols(),
-                dense.nrows(),
-                dense.ncols()
-            );
-        }
-        target.scaled_add(amp, dense);
-        Ok(())
+        let pulled = qs.t().dot(&self.transpose_mul(v));
+        Ok(match free_basis_opt {
+            Some(free) => free.t().dot(&pulled),
+            None => pulled,
+        })
     }
 }
 
@@ -4586,25 +4595,21 @@ impl HyperDesignDerivative {
         }
     }
 
+    /// The derivative in one coordinate of one point, numbered as in `derivative`.
     pub fn from_latent_coord(
-        operator: std::sync::Arc<gam_terms::basis::LatentCoordDesignDerivative>,
-        flat_axis: usize,
+        derivative: std::sync::Arc<gam_terms::smooth::DesignPointDerivative>,
+        coordinate: usize,
         global_range: Range<usize>,
         total_cols: usize,
     ) -> Self {
         Self {
             storage: DerivativeMatrixStorage::LatentCoord(LatentCoordDerivativeOp {
-                operator,
-                flat_axis,
+                derivative,
+                coordinate,
                 global_range,
                 total_dim: total_cols,
-                cached_dense: std::sync::Arc::new(gam_runtime::resource::RayonSafeOnce::new()),
             }),
         }
-    }
-
-    pub(crate) fn resident_byte_count(&self) -> usize {
-        storage_dispatch!(&self.storage, b => b.resident_byte_count())
     }
 
     pub(crate) fn nrows(&self) -> usize {
@@ -4631,27 +4636,36 @@ impl HyperDesignDerivative {
         }
     }
 
+    /// The rows this derivative can be nonzero in.
+    pub(crate) fn row_support(&self) -> Range<usize> {
+        match &self.storage {
+            DerivativeMatrixStorage::Zero(_) => 0..0,
+            DerivativeMatrixStorage::LatentCoord(backend) => {
+                let (row, _) = backend.derivative.row(backend.coordinate);
+                row..row + 1
+            }
+            DerivativeMatrixStorage::Dense(_)
+            | DerivativeMatrixStorage::Embedded(_)
+            | DerivativeMatrixStorage::Implicit(_) => 0..self.nrows(),
+        }
+    }
+
     /// `X_τ[rows, ·] · factor`. Stored values multiply directly, and an implicit
-    /// derivative forms its rows one chunk at a time from the term's radial
-    /// jets. `None` only for a latent-coordinate derivative, whose rows exist
-    /// only through its matvecs.
+    /// derivative forms its rows one chunk at a time from the term's radial jets.
     pub(crate) fn dense_rows_times(
         &self,
         rows: Range<usize>,
         factor: &Array2<f64>,
-    ) -> Option<Array2<f64>> {
+    ) -> Array2<f64> {
         match &self.storage {
-            DerivativeMatrixStorage::Dense(dense) => Some(gam_linalg::faer_ndarray::fast_ab(
-                &dense.slice(s![rows, ..]),
-                factor,
-            )),
-            DerivativeMatrixStorage::Zero(_) => {
-                Some(Array2::<f64>::zeros((rows.len(), factor.ncols())))
+            DerivativeMatrixStorage::Dense(dense) => {
+                gam_linalg::faer_ndarray::fast_ab(&dense.slice(s![rows, ..]), factor)
             }
-            DerivativeMatrixStorage::Embedded(backend) => Some(gam_linalg::faer_ndarray::fast_ab(
+            DerivativeMatrixStorage::Zero(_) => Array2::<f64>::zeros((rows.len(), factor.ncols())),
+            DerivativeMatrixStorage::Embedded(backend) => gam_linalg::faer_ndarray::fast_ab(
                 &backend.local.slice(s![rows, ..]),
                 &factor.slice(s![backend.global_range.clone(), ..]),
-            )),
+            ),
             DerivativeMatrixStorage::Implicit(backend) => {
                 let local = match backend.level {
                     ImplicitDerivLevel::First(axis) => backend.operator.row_chunk_first(axis, rows),
@@ -4663,12 +4677,14 @@ impl HyperDesignDerivative {
                     }
                 }
                 .expect("radial scalar evaluation failed during implicit derivative row chunk");
-                Some(gam_linalg::faer_ndarray::fast_ab(
+                gam_linalg::faer_ndarray::fast_ab(
                     &local,
                     &factor.slice(s![backend.global_range.clone(), ..]),
-                ))
+                )
             }
-            DerivativeMatrixStorage::LatentCoord(_) => None,
+            DerivativeMatrixStorage::LatentCoord(backend) => {
+                backend.rows_times(rows, factor.slice(s![backend.global_range.clone(), ..]))
+            }
         }
     }
 
@@ -4762,10 +4778,6 @@ impl HyperPenaltyDerivative {
         }
     }
 
-    pub(crate) fn resident_byte_count(&self) -> usize {
-        storage_dispatch!(&self.storage, b => b.resident_byte_count())
-    }
-
     pub(crate) fn nrows(&self) -> usize {
         storage_dispatch!(&self.storage, b => b.penalty_dim())
     }
@@ -4840,26 +4852,6 @@ pub struct DirectionalHyperParam {
 }
 
 impl DirectionalHyperParam {
-    pub(crate) fn resident_byte_count(&self) -> usize {
-        let mut bytes = self.x_tau_original.resident_byte_count();
-        for component in &self.penalty_first_components {
-            bytes = bytes.saturating_add(component.matrix.resident_byte_count());
-        }
-        if let Some(entries) = self.x_tau_tau_original.as_ref() {
-            for entry in entries.iter().flatten() {
-                bytes = bytes.saturating_add(entry.resident_byte_count());
-            }
-        }
-        if let Some(rows) = self.penaltysecond_components.as_ref() {
-            for components in rows.iter().flatten() {
-                for component in components {
-                    bytes = bytes.saturating_add(component.matrix.resident_byte_count());
-                }
-            }
-        }
-        bytes
-    }
-
     pub(crate) fn canonicalize_penalty_components(
         components: Vec<(usize, HyperPenaltyDerivative)>,
     ) -> Result<Vec<PenaltyDerivativeComponent>, EstimationError> {

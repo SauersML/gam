@@ -2,7 +2,7 @@
 for k >= 2.
 
 ``docs/response-geometry.md`` lists ``"stiefel(k=...)"`` (orthonormal k-frames)
-as a supported manifold-valued response geometry, alongside ``"spherical"``,
+as a supported manifold-valued response geometry, alongside ``"sphere"``,
 ``"simplex"``, ``"spd"``, ``"grassmann(k=...)"`` and ``"poincare"`` — and the
 ``gamfit.fit`` docstring advertises the same. A Stiefel response fit maps each
 frame to the tangent space at the intrinsic Fréchet/Karcher mean of the training
