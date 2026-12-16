@@ -182,13 +182,7 @@ fn fit_at_with(
             ResponseFamily::Binomial,
             InverseLink::Standard(StandardLink::Logit),
         ),
-        options: FitOptions {
-            // Inference on, so the smoothing-correction inverse
-            // (`invert_identified_rho_hessian`, this issue's path 2) runs
-            // alongside the outer certificate (path 1).
-            compute_inference: true,
-            ..FitOptions::default()
-        },
+        options: FitOptions::default(),
         kappa_options,
         wiggle: None,
         coefficient_groups: Vec::new(),

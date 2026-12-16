@@ -100,21 +100,9 @@ fn simulate(n: usize) -> (Array2<f64>, Array1<f64>) {
 
 fn fit_options(skip_rho_posterior_inference: bool) -> FitOptions {
     FitOptions {
-        resource_policy: gam_runtime::resource::ResourcePolicy::default_library(),
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
-        compute_inference: true,
         skip_rho_posterior_inference,
         max_iter: 60,
-        tol: 1e-6,
-        nullspace_dims: vec![],
-        linear_constraints: None,
-        firth_bias_reduction: false,
-        rho_prior: Default::default(),
-        persistent_warm_start_store: None,
+        ..FitOptions::default()
     }
 }
 

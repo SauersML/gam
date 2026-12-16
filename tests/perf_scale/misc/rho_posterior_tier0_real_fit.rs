@@ -83,21 +83,10 @@ fn smooth_spec() -> TermCollectionSpec {
 
 fn fit_options(request_rho_posterior: bool) -> FitOptions {
     FitOptions {
-        resource_policy: gam_runtime::resource::ResourcePolicy::default_library(),
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
-        compute_inference: true,
         skip_rho_posterior_inference: !request_rho_posterior,
         max_iter: 30,
         tol: 1e-8,
-        nullspace_dims: vec![],
-        linear_constraints: None,
-        firth_bias_reduction: false,
-        rho_prior: Default::default(),
-        persistent_warm_start_store: None,
+        ..FitOptions::default()
     }
 }
 
