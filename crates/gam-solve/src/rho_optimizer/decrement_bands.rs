@@ -1,10 +1,23 @@
 //! The bands a Newton-decrement stationarity verdict is decided against, the
 //! face it is taken on, and the gradient bound it publishes (#2954).
 
+use super::native_coordinate;
 use super::run::{OuterConfig, StationarityBoundSource};
-use crate::estimate::outer_eval_capture::CertificateEvidence;
+use crate::estimate::outer_eval_capture::{CertificateEvidence, RhoGradientParts};
 use crate::model_types::{CurvatureEvidence, OuterCriterionCertificate};
 use ndarray::{Array1, Array2};
+
+/// The gradient parts of the coordinate this run calls `k`. An evaluation
+/// publishes its parts under the caller's index, and a canonical run
+/// ([`OuterConfig::native_coordinate_order`]) names coordinates by their slot.
+pub(crate) fn coordinate_parts<'e>(
+    config: &OuterConfig,
+    evidence: &'e CertificateEvidence,
+    k: usize,
+) -> Option<&'e RhoGradientParts> {
+    let native = native_coordinate(config.native_coordinate_order.as_deref(), k);
+    evidence.parts.iter().find(|part| part.index == native)
+}
 
 /// The error bands of a Newton-decrement stationarity certificate at a point
 /// whose curvature is in hand (#2954), over `coordinates` gradient components,
@@ -89,7 +102,7 @@ pub(crate) fn outer_decrement_bands(
     let growth = gam_linalg::roundoff::accumulation_growth(n_obs + p_coefficients * p_coefficients);
     let mut gradient_band = Array1::<f64>::zeros(coordinates);
     for (k, band) in gradient_band.iter_mut().enumerate() {
-        let Some(part) = evidence.parts.iter().find(|part| part.index == k) else {
+        let Some(part) = coordinate_parts(config, evidence, k) else {
             return Err(DecrementVerdictNotTaken::NoGradientParts { coordinate: k });
         };
         let envelope = part.fixed_beta + part.logdet_h + part.logdet_s;
