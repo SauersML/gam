@@ -1,10 +1,11 @@
 #!/usr/bin/env Rscript
 # Paired accuracy of gam and mgcv over many simulated data sets.
 #
-#   Rscript bench/accuracy_draws.R GAM_BINARY SEEDS CORES OUT.tsv [SCENARIO_REGEX [OPTION]]
+#   Rscript bench/accuracy_draws.R GAM_BINARY SEEDS CORES OUT.tsv [SCENARIO_REGEX [CHANGE]]
 #
-# SEEDS is a count (40) or a range (41:80). OPTION, such as double_penalty=false, adds a
-# third arm: gam with that option in every s() and te(), to test one cause of a loss.
+# SEEDS is a count (40) or a range (41:80). CHANGE adds a third arm on the same rows. It is
+# the path of a second gam binary, to compare two builds, or an option such as
+# double_penalty=false that is put in every s() and te(), to test one cause of a loss.
 #
 # One data set cannot tell a worse default from an unlucky draw, so every scenario is
 # repeated over SEEDS and both programs fit the same rows of each. The error is the
@@ -18,12 +19,18 @@
 suppressPackageStartupMessages({library(mgcv); library(parallel)})
 
 argv <- commandArgs(trailingOnly = TRUE)
-if (length(argv) < 4) stop("usage: accuracy_draws.R GAM_BINARY SEEDS CORES OUT.tsv [SCENARIO_REGEX [OPTION]]")
+if (length(argv) < 4) stop("usage: accuracy_draws.R GAM_BINARY SEEDS CORES OUT.tsv [SCENARIO_REGEX [CHANGE]]")
 gam_bin <- normalizePath(argv[1]); cores <- as.integer(argv[3])
 ends <- as.integer(strsplit(argv[2], ":")[[1]]); seeds <- if (length(ends) == 2) ends[1]:ends[2] else seq_len(ends)
-out <- argv[4]; pattern <- if (length(argv) > 4) argv[5] else "."; option <- if (length(argv) > 5) argv[6]
+out <- argv[4]; pattern <- if (length(argv) > 4) argv[5] else "."; change <- if (length(argv) > 5) argv[6]
+other_bin <- if (!is.null(change) && file.exists(change)) normalizePath(change)
 
 # ---- truths ------------------------------------------------------------------------
+wiggly1 <- function() {
+  j <- 1:40; a <- rnorm(40) * j^-runif(1, 0.25, 1)
+  f <- function(x) drop(cos(outer(x, j * pi)) %*% a)
+  unit(f, f(seq(0, 1, length.out = 2000)))
+}
 unit <- function(f, v) { m <- mean(v); s <- sd(v); function(...) (f(...) - m) / s }
 smooth1 <- function() {
   j <- 1:12; a <- rnorm(12) * j^-runif(1, 1.5, 3)
@@ -65,7 +72,8 @@ families <- list(
 
 # ---- scenarios ---------------------------------------------------------------------
 # Each entry returns training covariates, test covariates and the true linear predictor
-# of both; `gam` and `mgcv` are the two formulas.
+# of both; `gam` and `mgcv` are the two formulas. The seed depends on the position in the
+# list, so add new scenarios at the end.
 uniform <- function(n, names) setNames(as.data.frame(matrix(runif(n * length(names)), n)), names)
 scenario <- function(family, n, noise, gam, mgcv, covariates, truth, test = 600L) list(
   family = family, n = n, noise = noise, gam = gam, mgcv = mgcv, covariates = covariates,
@@ -126,7 +134,11 @@ scenarios <- list(
   suite_te_poisson_quadratic = scenario(
     "poisson", 300L, fixed(NA), "y ~ te(x, z, k=[6,6])", "y ~ te(x, z, bs = \"ps\", k = c(6, 6))",
     function(n) data.frame(x = runif(n, -2, 2), z = runif(n, -2, 2)),
-    function() function(d) 0.8 + 0.3 * sin(d$x) + 0.2 * d$z^2))
+    function() function(d) 0.8 + 0.3 * sin(d$x) + 0.2 * d$z^2),
+  random_wiggly_gaussian_n1000 = s1("gaussian", 1000L, loguniform(0.2, 2), 0, 1,
+                                    function() { f <- wiggly1(); function(d) f(d$x) }),
+  random_wiggly_binomial_n3000 = s1("binomial", 3000L, fixed(NA), 0, 1.5,
+                                    function() { f <- wiggly1(); function(d) 1.5 * f(d$x) }))
 
 # ---- one draw ----------------------------------------------------------------------
 rmse <- function(a, b) sqrt(mean((a - b)^2))
@@ -134,14 +146,14 @@ row <- function(name, seed, arm, eta = NA, mu = NA, sec = NA, error = "") data.f
   scenario = name, seed = seed, arm = arm, rmse_eta = eta, rmse_mu = mu, sec = sec,
   error = substr(gsub("[\t\r\n]+", " ", error), 1, 300))
 
-fit_gam <- function(name, seed, arm, formula, family, dir, eta, mu) {
+fit_gam <- function(name, seed, arm, bin, formula, family, dir, eta, mu) {
   model <- file.path(dir, "m.gam"); pred <- file.path(dir, "p.csv"); log <- file.path(dir, "log")
   unlink(c(model, pred))
   t0 <- proc.time()[["elapsed"]]
-  rc <- system2("timeout", c("300", shQuote(gam_bin), "fit", file.path(dir, "train.csv"), shQuote(formula),
+  rc <- system2("timeout", c("300", shQuote(bin), "fit", file.path(dir, "train.csv"), shQuote(formula),
                              "--family", shQuote(family), "--out", model), stdout = log, stderr = log)
   sec <- proc.time()[["elapsed"]] - t0
-  if (rc == 0) rc <- system2(gam_bin, c("predict", model, file.path(dir, "test.csv"), "--out", pred), stdout = log, stderr = log)
+  if (rc == 0) rc <- system2(bin, c("predict", model, file.path(dir, "test.csv"), "--out", pred), stdout = log, stderr = log)
   if (rc != 0) {
     text <- readLines(log, warn = FALSE); text <- text[nzchar(text)]
     hit <- grep("error", text, ignore.case = TRUE, value = TRUE)
@@ -161,10 +173,11 @@ one_draw <- function(job) {
   dir <- tempfile("draw"); dir.create(dir); on.exit(unlink(dir, recursive = TRUE))
   write.csv(train, file.path(dir, "train.csv"), row.names = FALSE, quote = FALSE)
   write.csv(test, file.path(dir, "test.csv"), row.names = FALSE, quote = FALSE)
-  ours <- fit_gam(job$name, job$seed, "gam", s$gam, family$gam, dir, eta, mu)
-  changed <- if (!is.null(option)) fit_gam(
-    job$name, job$seed, "option", gsub("\\b(s|te)\\(([^()]*)\\)", paste0("\\1(\\2, ", option, ")"), s$gam),
-    family$gam, dir, eta, mu)
+  ours <- fit_gam(job$name, job$seed, "gam", gam_bin, s$gam, family$gam, dir, eta, mu)
+  changed <- if (!is.null(other_bin)) fit_gam(job$name, job$seed, "changed", other_bin, s$gam, family$gam, dir, eta, mu)
+  else if (!is.null(change)) fit_gam(
+    job$name, job$seed, "changed", gam_bin,
+    gsub("\\b(s|te)\\(([^()]*)\\)", paste0("\\1(\\2, ", change, ")"), s$gam), family$gam, dir, eta, mu)
   t0 <- proc.time()[["elapsed"]]
   theirs <- tryCatch({
     m <- suppressWarnings(gam(as.formula(s$mgcv), family = eval(family$mgcv), data = train, method = "REML"))
@@ -201,7 +214,7 @@ compare <- function(ours, theirs) {
   }
 }
 compare("gam", "mgcv")
-if (!is.null(option)) { compare("option", "gam"); compare("option", "mgcv") }
+if (!is.null(change)) { compare("changed", "gam"); compare("changed", "mgcv") }
 bad <- results[nzchar(results$error), ]
 if (nrow(bad)) {
   cat("\nfailures\n")
