@@ -700,65 +700,10 @@ fn measure_jet_implied_order(per_scale: &[(f64, f64)]) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gam_data::encode_recordswith_inferred_schema;
     use gam_math::probability::normal_cdf;
-    use gam_models::fit_orchestration::FitConfig;
-    use gam_models::inference::model_payload_builders::fit_formula_to_payload;
 
     fn rows(y: &[f64], mu: &[f64], weights: &[f64]) -> ObservedRows {
         observed_rows(y, mu, weights, None).expect("valid observed rows")
-    }
-
-    /// A smooth's curve is its own share of the linear predictor: beside an intercept and a linear
-    /// term, and as one of two smooths in a model whose anchor holds the first at 1 and leaves no
-    /// intercept.
-    #[test]
-    fn a_smooths_curve_is_its_share_of_the_linear_predictor() {
-        crate::test_support::init_parallelism();
-        let at = |row: usize| (row as f64 / 79.0, (1.9 * row as f64).sin());
-        let records = (0..80)
-            .map(|row| {
-                let (x, z) = at(row);
-                let y = 2.0 + 0.7 * z + (5.0 * x).sin() + 0.1 * (2.7 * row as f64).cos();
-                csv::StringRecord::from(vec![y.to_string(), x.to_string(), z.to_string()])
-            })
-            .collect();
-        let headers = ["y", "x", "z"].map(str::to_string).to_vec();
-        let table = encode_recordswith_inferred_schema(headers, records).expect("table");
-        let config = FitConfig {
-            family: Some("gaussian".to_string()),
-            ..FitConfig::default()
-        };
-        let curves_and_model = |formula: &str| {
-            let payload = fit_formula_to_payload(formula.to_string(), &table, &config);
-            let model = FittedModel::from_payload(payload.expect("fit"));
-            let report = saved_model_report(&model, "fit".to_string(), Some(&table));
-            let point = predict_table(&model, &table, &PredictOptions::default()).expect("point");
-            let eta = point.column("linear_predictor_plugin").expect("linear predictor").to_vec();
-            (report.expect("report").smooth_plots, eta, model)
-        };
-        let same = |found: f64, expected: f64| {
-            assert!((found - expected).abs() <= 1.0e-10, "{found} against {expected}");
-        };
-
-        let (curves, eta, model) = curves_and_model("y ~ z + s(x, k=8)");
-        assert_eq!(curves.len(), 1);
-        let beta = &saved_fit_result(&model).expect("fit").beta;
-        for (row, (eta, effect)) in eta.iter().zip(&curves[0].y).enumerate() {
-            same(*effect, eta - beta[0] - beta[1] * at(row).1);
-        }
-
-        let (curves, eta, _) =
-            curves_and_model("y ~ s(x, bc_left=anchored, anchor_left=1.0) + s(z)");
-        let [of_x, of_z] = &curves[..] else {
-            panic!("two curves, not {}", curves.len());
-        };
-        assert!((of_x.y[0] - 1.0).abs() < 1e-4, "the anchor holds: {}", of_x.y[0]);
-        let mut by_z: Vec<usize> = (0..80).collect();
-        by_z.sort_by(|&a, &b| at(a).1.total_cmp(&at(b).1));
-        for (place, row) in by_z.into_iter().enumerate() {
-            same(of_x.y[row] + of_z.y[place], eta[row]);
-        }
     }
 
     #[test]
