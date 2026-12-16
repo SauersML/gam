@@ -1410,13 +1410,6 @@ pub struct SmoothThresholdPenalty {
     pub thresholds: Array1<f64>,
     pub weight: f64,
     pub smoothing_eps: f64,
-    /// Whether the `latent_dim` log-thresholds are outer coordinates (#4291).
-    /// Always `false`: [`Self::with_learnable_thresholds`] refuses, because the
-    /// energy `w·Σ τ·σ((x−τ)/ε)` is bounded above by `w·n·τ`, so `∫exp(−E) dx`
-    /// diverges and the prior has no mass. Its infimum over `τ` is at `τ → 0`
-    /// for EVERY target, which is exactly the face an unnormalized outer search
-    /// walks to — switching the threshold gate off while reporting convergence.
-    learnable_thresholds: bool,
 }
 
 impl SmoothThresholdPenalty {
@@ -1462,27 +1455,18 @@ impl SmoothThresholdPenalty {
             thresholds,
             weight,
             smoothing_eps,
-            learnable_thresholds: false,
         })
     }
 
-    /// Refuse learnable thresholds: this penalty's prior has no mass (#4291).
+    /// Refuse learnable thresholds: this penalty's prior has no mass (#4291), so an
+    /// outer search over them could only switch the gate off. They are never outer
+    /// coordinates.
     #[must_use = "invalid learnable-threshold requests must be handled"]
     pub fn with_learnable_thresholds(self) -> Result<Self, String> {
         Err(format!(
             "smooth-threshold cannot own learnable thresholds: its energy              w·Σ τ·σ((x−τ)/ε) ∈ (0, w·n·τ) is bounded, so ∫exp(−E(x; τ)) dx diverges and              the prior has no normalizer. The energy's infimum over τ is at τ → 0 for              every target, so an outer search selecting log τ against it can only reach              that face and switch the gate off with no warning              (latent_dim = {}, weight = {})",
             self.latent_dim, self.weight
         ))
-    }
-
-    fn threshold(&self, axis: usize, rho: ArrayView1<'_, f64>) -> f64 {
-        // Resolve the exact multiplicative threshold after the owning seam has
-        // validated its effective log-strength domain.
-        if self.learnable_thresholds {
-            validated_learnable_weight(self.thresholds[axis], rho[axis])
-        } else {
-            self.thresholds[axis]
-        }
     }
 
     pub(crate) fn sigmoid_gate(&self, x: f64) -> f64 {
@@ -1544,45 +1528,15 @@ impl AnalyticPenalty for SmoothThresholdPenalty {
         PenaltyTier::Psi
     }
 
-    fn validate_rho(&self, rho: ArrayView1<'_, f64>) -> Result<(), String> {
-        if rho.len() != self.rho_count() {
-            return Err(format!(
-                "smooth-threshold rho length {} != declared {}",
-                rho.len(),
-                self.rho_count()
-            ));
-        }
-        if !self.learnable_thresholds {
-            return Ok(());
-        }
-        for axis in 0..self.latent_dim {
-            resolve_learnable_weight(self.thresholds[axis], rho[axis])?;
-        }
-        Ok(())
-    }
-
-    fn rho_coordinate_domains(&self) -> Result<Vec<(f64, f64)>, String> {
-        if !self.learnable_thresholds {
-            return Ok(Vec::new());
-        }
-        self.thresholds
-            .iter()
-            .map(|&threshold| {
-                learnable_weight_coordinate_domain(threshold)?.ok_or_else(|| {
-                    "smooth-threshold cannot learn a zero threshold multiplicatively".to_string()
-                })
-            })
-            .collect()
-    }
-
     fn value(&self, target: ArrayView1<'_, f64>, rho: ArrayView1<'_, f64>) -> f64 {
+        assert_eq!(rho.len(), 0, "SmoothThresholdPenalty has no rho parameters");
         let d = self.latent_dim;
         let n_obs = target.len() / d;
         let mut acc = 0.0;
         for row in 0..n_obs {
             let base = row * d;
             for axis in 0..d {
-                let tau = self.threshold(axis, rho);
+                let tau = self.thresholds[axis];
                 let gate = self.sigmoid_gate((target[base + axis] - tau) / self.smoothing_eps);
                 acc += self.weight * tau * gate;
             }
@@ -1591,13 +1545,14 @@ impl AnalyticPenalty for SmoothThresholdPenalty {
     }
 
     fn grad_target(&self, target: ArrayView1<'_, f64>, rho: ArrayView1<'_, f64>) -> Array1<f64> {
+        assert_eq!(rho.len(), 0, "SmoothThresholdPenalty has no rho parameters");
         let d = self.latent_dim;
         let n_obs = target.len() / d;
         let mut grad = Array1::<f64>::zeros(target.len());
         for row in 0..n_obs {
             let base = row * d;
             for axis in 0..d {
-                let tau = self.threshold(axis, rho);
+                let tau = self.thresholds[axis];
                 let gate = self.sigmoid_gate((target[base + axis] - tau) / self.smoothing_eps);
                 grad[base + axis] = self.weight * tau * gate * (1.0 - gate) / self.smoothing_eps;
             }
@@ -1610,13 +1565,14 @@ impl AnalyticPenalty for SmoothThresholdPenalty {
         target: ArrayView1<'_, f64>,
         rho: ArrayView1<'_, f64>,
     ) -> Option<Array1<f64>> {
+        assert_eq!(rho.len(), 0, "SmoothThresholdPenalty has no rho parameters");
         let d = self.latent_dim;
         let n_obs = target.len() / d;
         let mut diag = Array1::<f64>::zeros(target.len());
         for row in 0..n_obs {
             let base = row * d;
             for axis in 0..d {
-                let tau = self.threshold(axis, rho);
+                let tau = self.thresholds[axis];
                 let gate = self.sigmoid_gate((target[base + axis] - tau) / self.smoothing_eps);
                 diag[base + axis] = self.true_hessian_diag_entry(tau, gate);
             }
@@ -1631,13 +1587,14 @@ impl AnalyticPenalty for SmoothThresholdPenalty {
         v: ArrayView1<'_, f64>,
     ) -> Array1<f64> {
         assert_eq!(target.len(), v.len(), "hvp dimension mismatch");
+        assert_eq!(rho.len(), 0, "SmoothThresholdPenalty has no rho parameters");
         let d = self.latent_dim;
         let n_obs = target.len() / d;
         let mut out = Array1::<f64>::zeros(target.len());
         for row in 0..n_obs {
             let base = row * d;
             for axis in 0..d {
-                let tau = self.threshold(axis, rho);
+                let tau = self.thresholds[axis];
                 let gate = self.sigmoid_gate((target[base + axis] - tau) / self.smoothing_eps);
                 out[base + axis] = self.true_hessian_diag_entry(tau, gate) * v[base + axis];
             }
@@ -1657,13 +1614,14 @@ impl AnalyticPenalty for SmoothThresholdPenalty {
         // expose the PSD upper bound implemented by `psd_hessian_diag_entry`:
         // the elementwise max of the re-weighted surrogate and the absolute
         // exact curvature.
+        assert_eq!(rho.len(), 0, "SmoothThresholdPenalty has no rho parameters");
         let d = self.latent_dim;
         let n_obs = target.len() / d;
         let mut diag = Array1::<f64>::zeros(target.len());
         for row in 0..n_obs {
             let base = row * d;
             for axis in 0..d {
-                let tau = self.threshold(axis, rho);
+                let tau = self.thresholds[axis];
                 let gate = self.sigmoid_gate((target[base + axis] - tau) / self.smoothing_eps);
                 diag[base + axis] = self.psd_hessian_diag_entry(tau, gate);
             }
@@ -1672,31 +1630,17 @@ impl AnalyticPenalty for SmoothThresholdPenalty {
     }
 
     fn grad_rho(&self, target: ArrayView1<'_, f64>, rho: ArrayView1<'_, f64>) -> Array1<f64> {
-        let d = self.latent_dim;
-        let n_obs = target.len() / d;
-        let mut out = Array1::<f64>::zeros(self.rho_count());
-        if !self.learnable_thresholds {
-            return out;
-        }
-        for axis in 0..d {
-            let tau = self.threshold(axis, rho);
-            let mut g_tau = 0.0;
-            for row in 0..n_obs {
-                let x = target[row * d + axis];
-                let gate = self.sigmoid_gate((x - tau) / self.smoothing_eps);
-                g_tau += gate - tau * gate * (1.0 - gate) / self.smoothing_eps;
-            }
-            out[axis] = self.weight * tau * g_tau;
-        }
-        out
+        assert_eq!(rho.len(), 0, "SmoothThresholdPenalty has no rho parameters");
+        assert_eq!(
+            target.len() % self.latent_dim,
+            0,
+            "SmoothThresholdPenalty target length must be a multiple of latent_dim"
+        );
+        Array1::<f64>::zeros(0)
     }
 
     fn rho_count(&self) -> usize {
-        if self.learnable_thresholds {
-            self.latent_dim
-        } else {
-            0
-        }
+        0
     }
 
     fn name(&self) -> &str {
