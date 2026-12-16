@@ -2346,7 +2346,7 @@ mod tests {
         let g0 = 0.85_f64; // the slope value b (the g-primary IS the slope)
                            // Stand-in intercept tower a(θ): nonzero value, gradient, Hessian in the
                            // two live axes so a_u and a_uv are both exercised. (In production this
-                           // comes from `filtered_implicit_solve_scalar`; here we plant known derivatives.)
+                           // comes from `filtered_implicit_solve_runtime_scalar`; here we plant known derivatives.)
         let mut a = Tower4::<3>::constant(0.45);
         a.g[0] = 0.7;
         a.g[1] = -0.3;
@@ -2404,7 +2404,7 @@ mod tests {
     /// production base path drops (and only adds in the dir twins, causing the
     /// #932 desync). Here `a` is independent (NOT yet substituted with a(θ)),
     /// so `z_aa = 0` and there is no `a_uv` chain — the implicit intercept solve
-    /// (`filtered_implicit_solve_scalar`) introduces that later. Pins the
+    /// (`filtered_implicit_solve_runtime_scalar`) introduces that later. Pins the
     /// constant before the constraint-tower wiring.
     #[test]
     fn crossing_edge_constraint_frame_matches_bare_velocity_constants() {
