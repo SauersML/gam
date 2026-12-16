@@ -83,6 +83,7 @@ def test_smooth_intervals(quality: Quality, case: Case) -> None:
         ("poisson", poisson, {"family": "poisson"}, "glm({f}, family = poisson(), data = train)"),
         ("gamma", gamma, {"family": "gamma"}, "glm({f}, family = Gamma(link = 'log'), data = train)"),
         ("negbin", negbin, {"family": "negative-binomial"}, "MASS::glm.nb({f}, data = train)"),
+        ("negbin_given_theta", negbin, {"family": "negative-binomial", "negative_binomial_theta": 3.0}, "glm({f}, family = MASS::negative.binomial(3), data = train)"),
     ],
     ids=lambda value: value if isinstance(value, str) and "(" not in value else "",
 )
@@ -97,7 +98,10 @@ def test_unpenalized_fit_is_the_glm(quality: Quality, name: str, draw: Any, opti
     splits = replicates(simulate, 1, seed=27)
     formula = "y ~ linear(x, double_penalty=false) + linear(z, double_penalty=false)"
     ours = predict(fit(splits[0], formula, **options), grid, interval=0.95)
-    theirs = run_r(f"m <- {reference.format(f='y ~ x + z')}; p <- predict(m, test, se.fit = TRUE); out$eta <- p$fit; out$se <- p$se.fit", splits)[0]
+    # R estimates a dispersion for every family it doesn't know; only the Gamma has one.
+    known = "NULL" if name == "gamma" else "1"
+    body = f"m <- {reference.format(f='y ~ x + z')}; p <- predict(m, test, se.fit = TRUE, dispersion = {known}); out$eta <- p$fit; out$se <- p$se.fit"
+    theirs = run_r(body, splits)[0]
     quality.bar("eta_difference", float(np.abs(ours["eta"] - theirs["eta"]).max()), most=1e-3)
     # The tools differ in the dispersion estimate they plug in.
     quality.bar("relative_se_difference", float(np.abs(ours["linear_predictor_standard_error"] / theirs["se"] - 1).max()), most=0.05)

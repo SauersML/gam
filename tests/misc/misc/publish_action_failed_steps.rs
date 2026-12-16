@@ -19,7 +19,11 @@ fn test_publish_action_names_failed_steps_verbatim() {
         assignment("failed_numbers"),
         assignment("failed_detail"),
     );
-    let output = Command::new("bash").arg("-c").arg(&script).output().unwrap();
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(&script)
+        .output()
+        .unwrap();
     assert!(
         output.status.success(),
         "the failed-step labels did not build: {}",

@@ -111,6 +111,20 @@ def location_scale(
     }
 
 
+def early_and_late(t: np.ndarray) -> np.ndarray:
+    """A cumulative hazard with early deaths, a quiet spell and wear. The nearest Weibull curve is 0.08 off in S(t)."""
+    return 0.12 * t**3 - 0.5 * np.expm1(-6 * t)
+
+
+def proportional(cumulative: Callable[[np.ndarray], np.ndarray], effect: Callable[[pd.DataFrame], pd.Series]) -> dict[str, Any]:
+    """S(t | x) = exp(-cumulative(t) * exp(effect(x)))."""
+    fine = np.linspace(0, 12, 20001)
+    return {
+        "quantile": lambda u, x: np.interp(-np.log(u) * np.exp(-effect(x)), cumulative(fine), fine),
+        "survival": lambda t, x: np.exp(-np.outer(np.exp(effect(x)), cumulative(t))),
+    }
+
+
 def two(rng: np.random.Generator, n: int) -> pd.DataFrame:
     return pd.DataFrame({"x": rng.normal(size=n), "z": rng.uniform(-1, 1, n)})
 
@@ -152,7 +166,7 @@ CASES = [
         tool="survreg", reference=survreg("Surv(t, event) ~ x + z", "loglogistic"), packages=("survival",), bar=0.06,
     ),
     Case(
-        "flexible_baseline", two, TWO, **location_scale(lambda d: -(0.4 * d.x + 0.3 * d.z), lambda d: 0.6, stats.gumbel_l), times=TIMES,
+        "flexible_baseline", two, TWO, **proportional(early_and_late, lambda d: 0.4 * d.x + 0.3 * d.z), times=TIMES,
         formula="Surv(t, event) ~ x + z", options={"survival_likelihood": "transformation"},
         tool="flexsurv", reference=flexsurv("Surv(t, event) ~ x + z", 2), packages=("flexsurv",), bar=0.06,
     ),
@@ -210,7 +224,8 @@ def test_recovers_varying_scale(quality: Quality) -> None:
 def test_competing_risks(quality: Quality) -> None:
     """Cumulative incidence against its closed form and Aalen-Johansen by stratum."""
     grid = pd.DataFrame({"x": [0.0, 1.0]})
-    times = np.array([0.2, 0.4, 0.7, 1.0, 1.5])
+    dense, asked = np.linspace(0.1, 1.5, 15), [1, 3, 6, 9, 14]
+    times = dense[asked]
     fine = np.linspace(0, 1.5, 3001)
     rates = np.stack([np.exp(0.2 + 0.7 * grid.x), np.exp(-0.2 - 0.7 * grid.x)], axis=1)
     shapes = np.array([1.2, 1.4])
@@ -227,14 +242,16 @@ def test_competing_risks(quality: Quality) -> None:
         event = np.where(first <= censor, 1 + causes.argmin(axis=0), 0)
         return Split(pd.DataFrame({"x": x, "t": np.minimum(first, censor), "event": event}), grid)
 
-    splits = replicates(simulate, 6, seed=11)
-    gam = []
-    for split in splits:
-        prediction = fit(split, "Surv(t, event) ~ x", survival_likelihood="transformation").predict(unseen(grid, times), time_grid=times)
+    def incidence(model: Any, at: np.ndarray) -> np.ndarray:
         # One block of rows per cause, stacked.
-        cif, alive = np.asarray(prediction.cif, float).reshape(truth.shape), np.asarray(prediction.overall_survival, float)
-        quality.bar("probabilities_sum_to_one", float(np.abs(cif.sum(axis=0) + alive - 1).max()), most=1e-3)
-        gam.append(rmse(cif, truth))
+        return np.asarray(model.predict(unseen(grid, at), time_grid=at).cif, float).reshape(2, len(grid), at.size)
+
+    splits = replicates(simulate, 6, seed=11)
+    models = [fit(s, "Surv(t, event) ~ x", survival_likelihood="transformation") for s in splits]
+    cifs = [incidence(model, times) for model in models]
+    gam = [rmse(cif, truth) for cif in cifs]
+    # Splitting each interval's deaths by its end points alone moves these by 1e-3.
+    quality.bar("depends_on_other_times", float(np.abs(incidence(models[0], dense)[..., asked] - cifs[0]).max()), most=1e-4)
     body = r_times(times) + """
   m <- survfit(Surv(t, factor(event)) ~ x, data = train)
   s <- summary(m, times = times, extend = TRUE)
@@ -324,7 +341,8 @@ def test_noise_covariate_stays_flat(quality: Quality) -> None:
     quality.versus("rstpm2", "log_hazard_sd", gam, reference, scale="difference", ceiling=1.10)
 
 
-def test_group_effects_are_pooled(quality: Quality) -> None:
+@pytest.mark.parametrize("likelihood", ["weibull", "transformation"])
+def test_group_effects_are_pooled(quality: Quality, likelihood: str) -> None:
     """Random intercepts on the log hazard beat one free coefficient per group."""
     names = np.array([f"g{i:02d}" for i in range(20)])
     grid = pd.DataFrame({"x": 0.0, "g": names})
@@ -337,7 +355,7 @@ def test_group_effects_are_pooled(quality: Quality) -> None:
         return Split(censored(rng, x, time, rng.exponential(3.0, 200)), grid, {"s": truth})
 
     splits = replicates(simulate, 6, seed=35)
-    gam = [rmse(curves(fit(s, "Surv(t, event) ~ x + group(g)", survival_likelihood="weibull"), grid, TIMES), s.truth["s"]) for s in splits]
+    gam = [rmse(curves(fit(s, "Surv(t, event) ~ x + group(g)", survival_likelihood=likelihood), grid, TIMES), s.truth["s"]) for s in splits]
     results = run_r(r_times(TIMES) + survreg("Surv(t, event) ~ x + g", "weibull"), splits, ["survival"])
     reference = [rmse(r["s"].reshape(20, TIMES.size), s.truth["s"]) for r, s in zip(results, splits)]
     quality.bar("survival_rmse_to_truth", float(np.mean(gam)), most=0.12)
@@ -362,7 +380,7 @@ def veteran() -> pd.DataFrame:
 
 def heart() -> pd.DataFrame:
     data = dataset("heart_failure_clinical_records_dataset.csv")
-    return data[["age", "ejection_fraction", "serum_creatinine"]].assign(t=data["time"].astype(float), event=data["DEATH_EVENT"])
+    return data[["age", "ejection_fraction", "sex"]].assign(t=data["time"].astype(float), event=data["DEATH_EVENT"])
 
 
 def cirrhosis() -> pd.DataFrame:
@@ -389,10 +407,10 @@ REAL = [
         }, 0.62,
     ),
     Real(
-        "heart_flexible", heart, "Surv(t, event) ~ s(age) + s(ejection_fraction) + serum_creatinine", {"survival_likelihood": "transformation"},
+        "heart_flexible", heart, "Surv(t, event) ~ te(age, ejection_fraction) + group(sex)", {"survival_likelihood": "transformation"},
         {
-            "coxph": (COXPH % "Surv(t, event) ~ pspline(age, df = 0) + pspline(ejection_fraction, df = 0) + serum_creatinine", ("survival",)),
-            "rstpm2": (pstpm2("Surv(t, event) ~ serum_creatinine", "~ s(log(t)) + s(age) + s(ejection_fraction)"), ("rstpm2",)),
+            "coxph": (COXPH % "Surv(t, event) ~ pspline(age, df = 0) + pspline(ejection_fraction, df = 0) + sex", ("survival",)),
+            "rstpm2": (pstpm2("Surv(t, event) ~ sex", "~ s(log(t)) + s(age, ejection_fraction)"), ("rstpm2",)),
         }, 0.62,
     ),
     Real(

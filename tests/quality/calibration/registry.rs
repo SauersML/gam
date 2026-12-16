@@ -27,10 +27,7 @@ use gam::families::multinomial::{
 };
 use gam::families::survival::predict::SurvivalPredictResult;
 use gam::terms::inference::smooth_test::SmoothTestResult;
-use gam_predict::{
-    InferenceCovarianceMode, PredictPosteriorMeanResult,
-    PredictUncertaintyResult,
-};
+use gam_predict::{InferenceCovarianceMode, PredictPosteriorMeanResult, PredictUncertaintyResult};
 use gam_test_support::calibration::{
     AuditMode, CalibrationTarget, FieldAudit, SurfaceKind, assert_registry_covers_fields,
     assert_registry_well_formed,
@@ -640,11 +637,19 @@ fn every_named_gate_exists() {
             let path = entry.expect("source entry").path();
             if path.is_dir() {
                 folders.push(path);
-            } else if path.extension().is_some_and(|kind| kind == "rs" || kind == "py") {
+            } else if path
+                .extension()
+                .is_some_and(|kind| kind == "rs" || kind == "py")
+            {
                 let source = std::fs::read_to_string(&path).expect("source file");
                 let functions = source.split("fn ").skip(1);
-                gates.extend(functions.filter_map(|rest| Some(rest.split_once("()")?.0.to_string())));
-                gates.extend(path.file_stem().map(|stem| stem.to_string_lossy().into_owned()));
+                gates.extend(
+                    functions.filter_map(|rest| Some(rest.split_once("()")?.0.to_string())),
+                );
+                gates.extend(
+                    path.file_stem()
+                        .map(|stem| stem.to_string_lossy().into_owned()),
+                );
             }
         }
     }

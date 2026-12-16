@@ -17,10 +17,8 @@ impl ReferenceResult {
     }
 
     pub fn vector(&self, key: &str) -> &[f64] {
-        let emitted = self.0.keys();
-        self.0
-            .get(key)
-            .unwrap_or_else(|| panic!("R did not emit {key}, only {emitted:?}"))
+        let missing = format!("R emitted no {key}, only {:?}", self.0.keys());
+        self.0.get(key).expect(&missing)
     }
 }
 
@@ -60,7 +58,12 @@ pub fn run_r(columns: &[Column<'_>], body: &str) -> ReferenceResult {
     let line = |cells: Vec<String>| cells.join(",") + "\n";
     let mut csv = line(columns.iter().map(|c| c.name.to_string()).collect());
     for row in 0..rows {
-        csv += &line(columns.iter().map(|c| format!("{:e}", c.data[row])).collect());
+        csv += &line(
+            columns
+                .iter()
+                .map(|c| format!("{:e}", c.data[row]))
+                .collect(),
+        );
     }
     std::fs::write(&data, csv).expect("write the data");
     std::fs::write(&script, format!("{PREAMBLE}{body}\n")).expect("write the script");
@@ -69,7 +72,7 @@ pub fn run_r(columns: &[Column<'_>], body: &str) -> ReferenceResult {
         .arg("--vanilla")
         .args([&script, &data, &out])
         .output()
-        .unwrap_or_else(|error| panic!("REFERENCE_ENV_MISSING:Rscript: {error}"));
+        .expect("REFERENCE_ENV_MISSING: cannot start Rscript");
     let stderr = String::from_utf8_lossy(&run.stderr);
     let missing = if stderr.contains("there is no package called") {
         "REFERENCE_ENV_MISSING: "
@@ -79,11 +82,20 @@ pub fn run_r(columns: &[Column<'_>], body: &str) -> ReferenceResult {
     assert!(run.status.success(), "{missing}R failed:\n{stderr}");
 
     let text = std::fs::read_to_string(&out).expect("R emitted nothing");
-    let parse = |token: &str| token.parse().expect("R emitted something other than a number");
+    let parse = |token: &str| {
+        token
+            .parse()
+            .expect("R emitted something other than a number")
+    };
     let values = text
         .lines()
         .map(|line| line.split_once(':').expect("a key"))
-        .map(|(key, rest)| (key.to_string(), rest.split_whitespace().map(parse).collect()))
+        .map(|(key, rest)| {
+            (
+                key.to_string(),
+                rest.split_whitespace().map(parse).collect(),
+            )
+        })
         .collect();
     std::fs::remove_dir_all(&dir).expect("remove the scratch directory");
     ReferenceResult(values)
