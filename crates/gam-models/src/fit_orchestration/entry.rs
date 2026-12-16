@@ -96,21 +96,13 @@ fn raised_fit_failure(category: FailureCategory, reason: impl Into<String>) -> W
 }
 
 /// An exact smoothing-spline scan refusal, under its category.
-fn spline_scan_failure(error: gam_solve::spline_scan::SplineScoreProofError) -> WorkflowError {
-    use gam_solve::spline_scan::SplineScoreProofError as E;
+fn spline_scan_failure(error: gam_solve::spline_scan::SplineScanError) -> WorkflowError {
+    use gam_solve::spline_scan::SplineScanError as E;
     let category = match &error {
-        E::InnovationContainsZero { .. }
-        | E::NonPositiveInnovation { .. }
-        | E::NonPositiveProfileResidual { .. }
-        | E::InvalidArithmetic { .. }
-        | E::AccumulatorDiverged { .. } => FailureCategory::Numerical,
         E::InvalidInput(_) => FailureCategory::Input,
-        E::MissingEndpointCertificate { .. }
-        | E::GlobalValueOrderingUnresolved { .. }
-        | E::OptimumKktUncertified { .. }
-        | E::Search(_) => FailureCategory::Convergence,
-        // Prose from several kinds of computation.
-        E::Computation(_) => FailureCategory::Unclassified,
+        E::NoResidual { .. } | E::Arithmetic { .. } | E::UnresolvedSpacing { .. } => {
+            FailureCategory::Numerical
+        }
     };
     raised_fit_failure(category, error.to_string())
 }
@@ -4060,9 +4052,7 @@ pub fn spline_scan_fast_path(request: &StandardFitRequest<'_>) -> Option<SplineS
     // Smoothing-spline order m = penalty_order ∈ {1, 2, 3}. The exact scan
     // integrates the order-m integrated-Wiener prior whose natural spline has
     // degree 2m−1 (m=1 → linear, m=2 → cubic, m=3 → quintic), so require that
-    // degree to match user intent. The de Jong exact diffuse leading-block
-    // smoother (#1044) handles the m−1 partially-diffuse leading nodes for all
-    // m ≤ MAX_ORDER; m > MAX_ORDER falls through to the dense path.
+    // degree to match user intent. Higher orders take the dense path.
     let order = bspec.penalty_order;
     // Double-penalty (mgcv `select = TRUE`) is NOT representable by the scan and
     // must fall through to the dense two-rho path (#1266). On a free B-spline the
