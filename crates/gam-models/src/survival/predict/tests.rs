@@ -1362,12 +1362,13 @@ impl Lcg3038 {
 
 /// A marginal-slope fit that declines its covariance, because its score's first
 /// stage was estimated and cannot be corrected for, still predicts: the point is
-/// the mean given that first stage. A band is refused with the fit's reason.
+/// the mean given that first stage. A band is refused with the fit's reason,
+/// which the fit's own notes already gave.
 #[test]
 fn a_declined_covariance_keeps_the_point_and_refuses_the_band() {
-    use crate::fit_orchestration::FitConfig;
+    use crate::fit_orchestration::{FitConfig, FitNotes};
     use crate::inference::model::FittedModel;
-    use crate::inference::model_payload_builders::fit_formula_to_payload;
+    use crate::inference::model_payload_builders::{apply_request_metadata, fit_formula_to_payload};
     use gam_solve::model_types::CovarianceDeclined;
 
     let mut rng = Lcg3038(0x2768);
@@ -1404,6 +1405,9 @@ fn a_declined_covariance_keeps_the_point_and_refuses_the_band() {
     };
     fit.covariance_corrected = None;
     fit.artifacts.covariance_declined = Some(declined);
+    apply_request_metadata(&mut payload, &config, FitNotes::default());
+    let notes = &payload.inference_notes;
+    assert!(notes.iter().any(|note| note.contains("the test took it away")), "{notes:?}");
     let withheld = FittedModel::from_payload(payload);
 
     let col_map = data.column_map();
