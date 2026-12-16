@@ -435,7 +435,7 @@ pub(crate) fn fused_rail_logdet_hessian_diagonal_beats_naive_and_restores_tail_s
     let cross = op.trace_logdet_hessian_cross(&a_dense, &a_dense);
     let naive = base + cross;
     // Fused production form.
-    let fused = op.fused_logdet_hessian_diagonal_block(&s_block, 0, 1, lambda);
+    let fused = op.fused_logdet_hessian_diagonal_block(0, &s_block, 0, 1, lambda);
 
     // Compensated (Neumaier) reference over the SAME per-eigenpair fused terms —
     // the ground truth for the diagonal value on this eigendecomposition.
@@ -783,6 +783,16 @@ pub(crate) fn fused_rank_deficient_matches_full_block_on_full_rank_penalty() {
 // reference to roundoff, and (4) the naive form's error is ≥100× larger (it is
 // in the cancellation regime). Fixtures: rank-deficient target, full-span ridge
 // overlap (the #2298 survival shape), and a coalesced same-span pair.
+/// `R` with `RᵀR = s` for a PSD `s`, one row per resolved eigenpair.
+fn psd_root(s: &Array2<f64>) -> Array2<f64> {
+    let (values, vectors) = s.eigh(faer::Side::Lower).expect("a symmetric matrix decomposes");
+    let band = gam_linalg::roundoff::symmetric_spectrum_rounding_band(&values.to_vec());
+    let kept: Vec<usize> = (0..values.len()).filter(|&i| values[i] > band).collect();
+    Array2::from_shape_fn((kept.len(), s.nrows()), |(row, col)| {
+        values[kept[row]].sqrt() * vectors[[col, kept[row]]]
+    })
+}
+
 fn assert_weighted_fused_kernel_gate(
     h: &Array2<f64>,
     s_k_full: &[Array2<f64>],
@@ -818,8 +828,16 @@ fn assert_weighted_fused_kernel_gate(
     // Production naive: full block trace, then subtract the fractional det1.
     let naive = op.trace_logdet_block_local(&s_k_full[target], lambdas[target], 0, p) - det1_k;
     // Production weighted fused.
-    let (fused, weight_sum) =
-        op.fused_logdet_gradient_weighted_block(0, &s_k_full[target], 0, p, lambdas[target], ws);
+    let (fused, weight_sum) = op.fused_logdet_gradient_weighted_block(
+        0,
+        &s_k_full[target],
+        &psd_root(&s_k_full[target]),
+        0,
+        p,
+        lambdas[target],
+        ws,
+        0,
+    );
 
     // (1) The per-direction weights sum to the cost's det derivative.
     assert!(
@@ -1256,7 +1274,8 @@ pub(crate) fn fused_logdet_gradient_reductions_exact_under_masked_null_space() {
         "weighted fixture det1[0]={det1_0:.6e} must be fractional"
     );
     let naive_w = op.trace_logdet_block_local(&s0, lambdas[0], 0, p) - det1_0;
-    let (fused_w, weight_sum) = op.fused_logdet_gradient_weighted_block(0, &s0, 0, p, lambdas[0], ws);
+    let (fused_w, weight_sum) =
+        op.fused_logdet_gradient_weighted_block(0, &s0, &psd_root(&s0), 0, p, lambdas[0], ws, 0);
     // Completeness of the weight distribution survives the mask (Σ_j runs over
     // the full eigenbasis), so the self-consistency gate the call site trusts
     // still holds.
@@ -1268,6 +1287,56 @@ pub(crate) fn fused_logdet_gradient_reductions_exact_under_masked_null_space() {
         (fused_w - naive_w).abs() <= tol(naive_w),
         "weighted fused {fused_w:.15e} vs masked naive {naive_w:.15e}"
     );
+}
+
+/// Two penalties share one block, at strengths that put the weakest direction of
+/// `S_λ` 1.6e16 below its strongest: under the assembled matrix's rounding band, and
+/// 1.3e8 below at root scale, where it is resolved. `λ_k·‖R_k W‖²` is each penalty's
+/// exact det derivative, its rank, because their ranges are orthogonal. The assembled
+/// whitening is one short, which put the gradient ½ above the criterion's slope.
+#[test]
+fn an_overlapping_penalty_whitening_keeps_the_direction_the_assembled_matrix_loses() {
+    let turn = |angle: f64, i: usize, j: usize| {
+        let mut g = Array2::<f64>::eye(4);
+        let (sin, cos) = angle.sin_cos();
+        g[[i, i]] = cos;
+        g[[j, j]] = cos;
+        g[[i, j]] = -sin;
+        g[[j, i]] = sin;
+        g
+    };
+    let q = turn(0.7, 0, 1).dot(&turn(0.4, 1, 2)).dot(&turn(1.1, 2, 3));
+    let root = |rows: &[(usize, f64)]| {
+        Array2::from_shape_fn((rows.len(), 4), |(row, col)| {
+            rows[row].1.sqrt() * q[[col, rows[row].0]]
+        })
+    };
+    // Coefficients 2..6 of 7; the last mode is in neither range.
+    let coords = [
+        PenaltyCoordinate::from_block_root(root(&[(0, 1.0), (1, 2.7e-6)]), 2, 6, 7),
+        PenaltyCoordinate::from_block_root(root(&[(2, 1.0)]), 2, 6, 7),
+    ];
+    let lambdas = [1.0, 4.3e10];
+    let (whitening, first, error) = overlapping_penalty_whitening(&coords, &lambdas, &[0, 1])
+        .expect("both penalties have roots");
+    assert_eq!((first, whitening.dim()), (2, (4, 3)));
+    assert!(error < 1.0e-6, "{error:e}");
+    let mut assembled = Array2::<f64>::zeros((4, 4));
+    for (coord, lambda) in coords.iter().zip(lambdas) {
+        assembled += &coord.scaled_block_local(lambda).0;
+    }
+    let lossy = super::super::penalty_logdet::PenaltyPseudologdet::from_assembled(assembled, None)
+        .expect("a PSD penalty decomposes");
+    let det1 = |k: usize, w: &Array2<f64>| {
+        let through = coords[k].block_local_root().expect("a block root").0.dot(w);
+        lambdas[k] * through.iter().map(|value| value * value).sum::<f64>()
+    };
+    for (k, rank) in [2.0, 1.0].into_iter().enumerate() {
+        let got = det1(k, &whitening);
+        assert!((got - rank).abs() <= error * rank, "penalty {k}: {got} against {rank}");
+    }
+    let short = det1(0, &lossy.w_factor);
+    assert!((short - 1.0).abs() < 1.0e-3, "the assembled whitening kept the direction: {short}");
 }
 
 // ─── R1: joint normalizer value differs from the per-block sum under overlap ──
@@ -3259,7 +3328,10 @@ pub(crate) fn test_dense_spectral_root_drift_crosses_match_pairwise_dense() {
             .collect();
         let drifts: Vec<EigenbasisDrift<'_>> = roots
             .iter()
-            .map(|root| EigenbasisDrift::Root(*root))
+            .map(|root| EigenbasisDrift::Root {
+                penalty: None,
+                root: *root,
+            })
             .chain(
                 dense
                     .iter()
