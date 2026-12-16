@@ -1582,54 +1582,5 @@ mod expectile_front_end_tests {
                 "coefficients differ between front ends: {saved_coef} vs {library_coef}"
             );
         }
-    }?;
-    refuse_unread_term_constraints(&materialized.request)?;
-    Ok(materialized)
-}
-
-/// Refuse a constrained term in a model whose solver does not read term
-/// constraints. Only the standard fit does; every other family would fit the
-/// coefficient as if it were free.
-fn refuse_unread_term_constraints(request: &FitRequest<'_>) -> Result<(), WorkflowError> {
-    let (model, specs) = match request {
-        FitRequest::Standard(request) if request.wiggle.is_none() => return Ok(()),
-        FitRequest::Standard(request) => ("a link-wiggle fit", vec![&request.spec]),
-        FitRequest::GaussianLocationScale(request) => (
-            "a location-scale fit",
-            vec![&request.spec.meanspec, &request.spec.log_sigmaspec],
-        ),
-        FitRequest::BinomialLocationScale(request) => (
-            "a location-scale fit",
-            vec![&request.spec.thresholdspec, &request.spec.log_sigmaspec],
-        ),
-        FitRequest::DispersionLocationScale(request) => (
-            "a location-scale fit",
-            vec![&request.spec.meanspec, &request.spec.log_dispspec],
-        ),
-        FitRequest::BernoulliMarginalSlope(request) => (
-            "a marginal-slope fit",
-            vec![&request.spec.marginalspec, &request.spec.slopespec],
-        ),
-        FitRequest::TransformationNormal(request) => {
-            ("a transformation-normal fit", vec![&request.covariate_spec])
-        }
-        FitRequest::SurvivalTransformation(request) => {
-            ("a survival fit", vec![&request.spec.covariate_spec])
-        }
-        FitRequest::SurvivalLocationScale(request) => (
-            "a survival fit",
-            vec![&request.spec.thresholdspec, &request.spec.log_sigmaspec],
-        ),
-        FitRequest::SurvivalMarginalSlope(request) => {
-            let mut specs = vec![&request.spec.marginalspec, &request.spec.slopespec];
-            specs.extend(request.spec.slopespecs.iter().flatten());
-            ("a survival fit", specs)
-        }
-        FitRequest::LatentSurvival(request) => ("a survival fit", vec![&request.spec.meanspec]),
-        FitRequest::LatentBinary(request) => {
-            ("a latent-binary fit", vec![&request.spec.meanspec])
-        }
-    };
-    TermCollectionSpec::refuse_constrained_terms(model, specs)
-        .map_err(|reason| WorkflowError::InvalidConfig { reason })
+    }
 }
