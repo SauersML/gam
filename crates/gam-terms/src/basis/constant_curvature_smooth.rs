@@ -102,7 +102,8 @@ use super::{
     BasisBuildResult, BasisError, BasisMetadata, BasisPsiDerivativeBundle,
     BasisPsiDerivativeResult, BasisPsiSecondDerivativeResult, CenterStrategy, CenterStrategyKind,
     ConstructiveQuadratic, PenaltyCandidate, PenaltySource, center_strategy_kind,
-    filter_penalty_candidates, select_centers_by_strategy, weighted_coefficient_sum_to_zero_transform,
+    filter_penalty_candidates, realized_center_strategy, select_centers_by_strategy,
+    weighted_coefficient_sum_to_zero_transform,
 };
 
 /// Realized-design identifiability policy for the constant-curvature smooth.
