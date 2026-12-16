@@ -199,24 +199,16 @@ pub fn uq_surface_registry() -> Vec<CalibrationTarget> {
             audited_by: "quality::misc::quality_vs_statsmodels_negbin_coefficient_se",
         },
         // ---- ALO / LOO predictive standard errors (#1869) -----------------
-        // AloDiagnostics exposes two SEs (alo.rs:88/91): the Bayesian H⁻¹ SE and
-        // the frequentist sandwich SE. Both are validated against exact n-refit
+        // The posterior variance of each local coordinate is validated against exact n-refit
         // brute-force LOO (ground truth) — the strongest possible audit.
         CalibrationTarget {
-            name: "alo_se_bayes",
+            name: "alo_predictive_variance",
             kind: SurfaceKind::AloStandardError,
             mode: AuditMode::CoverageSweep,
             guards: &[1869],
             audited_by: "quality::families::quality_vs_loo_psis_gaussian_smooth \
                          + quality_vs_brute_force_loo_binomial_logit \
                          + quality_vs_brute_force_loo_poisson_log",
-        },
-        CalibrationTarget {
-            name: "alo_se_sandwich",
-            kind: SurfaceKind::AloStandardError,
-            mode: AuditMode::CoverageSweep,
-            guards: &[1869],
-            audited_by: "quality::families::quality_vs_scipy_sandwich_glm_gaussian",
         },
         // ---- Conformal predictive intervals -------------------------------
         CalibrationTarget {

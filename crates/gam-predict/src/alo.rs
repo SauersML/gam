@@ -19,8 +19,7 @@ use gam_models::survival::predict::{
 use gam_models::transformation_normal::ctn_row_nll_derivatives;
 use gam_problem::{EstimationError, Gauge, ResponseFamily};
 use gam_solve::inference::alo::{
-    AloInput, AloRowGeometry, MultiBlockAloDiagnostics, MultiBlockAloInput, compute_alo_from_input,
-    compute_multiblock_alo,
+    AloRowGeometry, MultiBlockAloDiagnostics, MultiBlockAloInput, compute_multiblock_alo,
 };
 use gam_solve::model_types::UnifiedFitResult;
 use gam_problem::GlmLikelihoodSpec;
@@ -431,11 +430,8 @@ fn compute_saved_standard_alo(
     input: &PredictInput,
     observations: &SavedAloObservations,
 ) -> Result<SavedModelAloDiagnostics, EstimationError> {
-    let class = PredictModelClass::Standard;
-    let n = observations.response.len();
-    // `require_saved_hessian` below is the saved *unconstrained* penalized
-    // Hessian: `compute_alo_from_input` feeds it straight into the classical
-    // one-step leave-one-out formula, which assumes a single quadratic
+    // The saved penalized Hessian is the *unconstrained* one, and the
+    // one-step leave-one-out formula assumes a single quadratic
     // neighborhood around beta. A `bounded()` term's active box constraint
     // breaks that assumption — the true leave-one-out geometry at an active
     // bound is piecewise, not a single quadratic — so replaying the saved
@@ -470,90 +466,34 @@ fn compute_saved_standard_alo(
             beta.len()
         )));
     }
-    let geometry = require_saved_geometry(model, class, beta.len())?;
     let eta = input.design.dot(beta) + &input.offset;
     let likelihood =
         GlmLikelihoodSpec::try_new(model.likelihood(), fit.likelihood_scale.clone())
             .map_err(|error| invalid(format!("saved standard ALO likelihood scale: {error}")))?;
-    let mut mean = Array1::<f64>::zeros(n);
-    let mut working_weights = Array1::<f64>::zeros(n);
-    let mut working_response = Array1::<f64>::zeros(n);
-    gam_solve::pirls::update_glmvectors_by_family(
+    let [score, curvature, expected] = gam_solve::pirls::row_likelihood_derivatives(
         observations.response.view(),
         &eta,
-        &likelihood,
         observations.prior_weights.view(),
-        &mut mean,
-        &mut working_weights,
-        &mut working_response,
+        &likelihood,
     )?;
-    let cov_scale = standard_alo_covariance_scale(&likelihood, fit.standard_deviation)?;
-    let (mut active_designs, active_ranges) = pullback_saved_coordinate_designs(
-        class,
-        geometry.gauge,
-        vec![input.design.clone()],
-        vec![0..beta.len()],
-    )?;
-    if active_ranges.len() != 1 || active_ranges[0] != (0..geometry.gauge.reduced_total()) {
-        return Err(invalid(
-            "saved standard ALO gauge does not expose every active coordinate to its sole fitted block",
-        ));
+    let scale = standard_alo_covariance_scale(&likelihood, fit.standard_deviation)?;
+    let coordinates = vec![coordinate("eta", &input.design, &(0..beta.len()))];
+    let mut alo = multicoordinate_alo(model, eta.len(), coordinates, |row| {
+        Ok(AloRowGeometry {
+            nll_score: arr1(&[score[row]]),
+            observed_hessian: arr2(&[[curvature[row]]]),
+            coordinate_values: arr1(&[eta[row]]),
+        })
+    })?;
+    // The engine works in the units of the Hessian, which leave out a Gaussian's residual variance.
+    // A single index weighs its shift with the expected curvature, not with the row's own score.
+    let diagnostics = &mut alo.diagnostics;
+    for (row, variance) in diagnostics.predictive_variance.iter_mut().enumerate() {
+        *variance *= scale;
+        let deletion = diagnostics.eta_tilde[row][0] - eta[row];
+        diagnostics.cook_distance[row] = expected[row] / scale * deletion * deletion;
     }
-    let dense_design = active_designs
-        .pop()
-        .expect("one standard ALO design was constructed")
-        .to_dense();
-    let scalar = compute_alo_from_input(&AloInput::from_penalized_hessian_with_working_state(
-        geometry.penalized_hessian,
-        &dense_design,
-        &eta,
-        &input.offset,
-        cov_scale,
-        &working_weights,
-        &working_response,
-    ))?;
-
-    let eta_tilde = scalar
-        .eta_tilde
-        .iter()
-        .copied()
-        .map(|value| Array1::from_vec(vec![value]))
-        .collect::<Vec<_>>();
-    // Model-based posterior predictive variance: the scalar path's Bayesian
-    // SE squared (cov_scale·x_iᵀH⁻¹x_i), the same quantity the multi-block core
-    // surfaces as diag(A_i) (#2301).
-    let predictive_variance = scalar
-        .se_bayes
-        .iter()
-        .copied()
-        .map(|standard_error| Array1::from_vec(vec![standard_error * standard_error]))
-        .collect::<Vec<_>>();
-    let mut cook_distance = Array1::<f64>::zeros(n);
-    for row in 0..n {
-        let deletion = scalar.eta_tilde[row] - eta[row];
-        // Cook-type influence Δηᵀ C_i Δη with C_i the row score covariance
-        // (Fisher information), matching the multi-block convention. The
-        // replayed working weight is that Fisher information up to the same
-        // covariance scale the Hessian omits: w_i/σ̂² for the scale-free
-        // profiled Gaussian, w_i itself when W already carries 1/φ.
-        let cook = working_weights[row] / cov_scale * deletion * deletion;
-        if !cook.is_finite() || cook < 0.0 {
-            return Err(invalid(format!(
-                "saved standard ALO Cook distance is invalid at row {row}: {cook}"
-            )));
-        }
-        cook_distance[row] = cook;
-    }
-    Ok(SavedModelAloDiagnostics {
-        model_class: class,
-        coordinate_names: vec!["eta".to_string()],
-        diagnostics: MultiBlockAloDiagnostics {
-            eta_tilde,
-            leverage: scalar.leverage,
-            predictive_variance,
-            cook_distance,
-        },
-    })
+    Ok(alo)
 }
 
 /// The diagnostics of `rows` rows whose likelihood `row` reads in the local `coordinates`, which
@@ -955,6 +895,52 @@ mod tests {
         let sum = alo.diagnostics.leverage.sum();
         let edf = fitted(&model).expect("fit").edf_total().expect("degrees of freedom");
         assert!((sum - edf).abs() <= 1.0e-6 * edf, "leverages sum to {sum}, the fit has {edf}");
+    }
+
+    /// The same holds for a single index under a link that is not canonical: its Hessian is made of
+    /// the observed curvature of the rows, and so are its leverages.
+    #[test]
+    fn the_leverages_of_a_noncanonical_link_sum_to_the_effective_degrees_of_freedom() {
+        crate::test_support::init_parallelism();
+        let table = |response: &dyn Fn(usize, f64) -> f64| {
+            let records = (0..160)
+                .map(|row| {
+                    let x = (row as f64 + 0.5) / 160.0;
+                    let fields = [response((37 * row) % 160, x), x];
+                    csv::StringRecord::from(fields.map(|field| field.to_string()).to_vec())
+                })
+                .collect();
+            encode_recordswith_inferred_schema(vec!["y".into(), "x".into()], records).expect("table")
+        };
+        // The rank of a row stands for its uniform draw.
+        let event = |rank: usize, x: f64| {
+            f64::from((rank as f64 + 0.5) / 160.0 < 0.2 + 0.6 * (3.0 * x).sin().powi(2))
+        };
+        let positive = |rank: usize, x: f64| {
+            -(1.0 - (rank as f64 + 0.5) / 160.0).ln() * (1.0 + (4.0 * x).sin()).exp()
+        };
+        for (family, link, table) in [
+            ("binomial", "cloglog", table(&event)),
+            ("binomial", "probit", table(&event)),
+            ("binomial", "sas", table(&event)),
+            ("gamma", "log", table(&positive)),
+        ] {
+            let config = FitConfig {
+                family: Some(family.to_string()),
+                link: Some(link.to_string()),
+                ..FitConfig::default()
+            };
+            let payload = fit_formula_to_payload("y ~ s(x)".to_string(), &table, &config)
+                .unwrap_or_else(|error| panic!("{family}, {link}: {error}"));
+            let model = FittedModel::from_payload(payload);
+            let observed = SavedAloObservations::read(&model, &table).expect("observations");
+            let input = saved_alo_input(&model, &table).expect("rows");
+            let alo = compute_saved_model_alo(&model, &input, &observed)
+                .unwrap_or_else(|error| panic!("{family}, {link}: {error}"));
+            let sum = alo.diagnostics.leverage.sum();
+            let edf = fitted(&model).expect("fit").edf_total().expect("degrees of freedom");
+            assert!((sum - edf).abs() <= 1.0e-6 * edf, "{family}, {link}: {sum} for {edf}");
+        }
     }
 
     #[test]

@@ -12,6 +12,13 @@
     events, as in "no posterior mean can be computed from 1 event in 50 rows". One such model had
     predicted 7e37 events. The fit itself and its summary are still available.
 
+- **`gam diagnose` reads the right curvature under a link that is not canonical.** The leverage of a row
+  of a probit, cloglog or gamma-log fit took the expected curvature of the row and the inverse of a
+  Hessian made of observed ones, so the leverages did not add up to the effective degrees of freedom
+  and the leave-one-out predictor was off. A single-index fit is now the one-coordinate case of the
+  code the other models use. It no longer multiplies the design by a matrix with a column for every
+  row, so its time grows with the number of rows and not with its square.
+
 - **Predictions near the boundary of a link's domain are means again.** A binomial fit with the log
   link predicted probabilities above 1 (`eta = -0.1` with standard error 1 gave 1.49, now 0.34). With
   the `inverse` link a mean fell to 0 as `eta` approached 0, below its own interval, and its standard
