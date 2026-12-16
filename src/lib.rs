@@ -184,7 +184,7 @@ pub use geometry::{
 pub use gpu::GpuPolicy;
 pub use inference::{
     alo, generative, model_comparison, polya_gamma, probability, quadrature,
-    rho_posterior, sample, smooth_test,
+    rho_posterior, sample,
 };
 // The NUTS/HMC engine module was renamed `inference::hmc` -> `inference::hmc_io`.
 // Its public types/functions (NutsConfig, NutsResult, FamilyNutsInputs,

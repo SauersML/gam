@@ -987,11 +987,7 @@ pub struct SmoothTerm {
 impl SmoothTerm {
 
     /// Dimension of the **joint** null space of this term's active penalties:
-    /// the coefficient directions penalized by *no* penalty. The smooth-component
-    /// Wald test ([`crate::inference::smooth_test::wood_smooth_test`]) treats this
-    /// many leading coefficients as genuine unpenalized fixed effects and tests
-    /// them at full rank; the remainder is the penalized sub-block tested with a
-    /// rank-`≈EDF` truncated pseudo-inverse.
+    /// the coefficient directions penalized by *no* penalty.
     ///
     /// Because every penalty block `S_k` is positive semi-definite,
     /// `vᵀ(Σ_k S_k)v = Σ_k vᵀ S_k v = 0` iff `S_k v = 0` for *every* `k`; the

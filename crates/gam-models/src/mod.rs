@@ -64,7 +64,7 @@ pub mod model_types {
 
 /// `crate::inference::{quadrature, probability}` → the carved homes of the two
 /// inference submodules that already live in leaf crates. The remaining
-/// `crate::inference::{model, formula_dsl, smooth_test, predict_io, generative}`
+/// `crate::inference::{model, formula_dsl, predict_io, generative}`
 /// submodules are still in the uncarved monolith (see blocker report) and are
 /// intentionally *not* shimmed here — there is no leaf crate to re-export them
 /// from yet.
