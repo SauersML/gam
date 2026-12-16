@@ -1825,7 +1825,7 @@ fn fma_dot_body(a: &[f64], b: &[f64]) -> f64 {
 /// row is at least [`FMA_LANES`] long.
 #[cfg(target_arch = "x86_64")]
 #[inline]
-fn fma_avx2_available() -> bool {
+pub(crate) fn fma_avx2_available() -> bool {
     std::arch::is_x86_feature_detected!("fma") && std::arch::is_x86_feature_detected!("avx2")
 }
 

@@ -41,6 +41,9 @@ const TENSOR_GEMM_MAX_INTERMEDIATE_BYTES: usize = 128 * 1024 * 1024; // 128 MB
 
 pub use crate::utils::PcgSolveInfo;
 
+mod sparse_factor;
+pub use sparse_factor::{SparseFactor, SparseFactorDesign};
+
 mod sparse_hessian;
 pub(crate) use sparse_hessian::{SparseHessianAccumulator, SparseHessianSymbolic};
 
@@ -1363,6 +1366,21 @@ pub trait DenseDesignOperator: LinearOperator + Send + Sync {
         sequential_matmul_into(chunk.view(), rhs, out)
     }
 
+    /// This operator as `S·T`: the storage at its leaves, and one small
+    /// coefficient transform for everything composed on top of it. `None` when
+    /// some leaf computes its rows instead of storing them.
+    fn sparse_factor(&self) -> Option<SparseFactor> {
+        None
+    }
+
+    /// `‖(X·F)_i‖²` for every row, where the operator has a cheaper route to it
+    /// than streaming its dense rows through `F`; `None` sends the caller to
+    /// that stream.
+    fn structured_row_energy(&self, factor: ArrayView2<'_, f64>) -> Option<Array1<f64>> {
+        assert_eq!(factor.nrows(), self.ncols());
+        None
+    }
+
     /// Extract a dense row chunk without materializing the full matrix.
     /// Non-panicking owned-chunk API built on top of `row_chunk_into`.
     fn try_row_chunk(&self, rows: Range<usize>) -> Result<Array2<f64>, MatrixMaterializationError> {
@@ -1547,9 +1565,26 @@ impl std::ops::Deref for LazyDense {
     }
 }
 
+/// A dense matrix, with the row-sparse factorization it was multiplied out from
+/// when it has one. Every dense consumer reads the matrix; only
+/// [`DesignMatrix::with_sparse_factor`] looks at the factorization.
+#[derive(Clone)]
+pub struct MaterializedDense {
+    values: Arc<Array2<f64>>,
+    factor: Option<Arc<SparseFactor>>,
+}
+
+impl std::ops::Deref for MaterializedDense {
+    type Target = Arc<Array2<f64>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.values
+    }
+}
+
 #[derive(Clone)]
 pub enum DenseDesignMatrix {
-    Materialized(Arc<Array2<f64>>),
+    Materialized(MaterializedDense),
     Lazy(LazyDense),
 }
 
@@ -1571,13 +1606,16 @@ impl std::fmt::Debug for DenseDesignMatrix {
 
 impl From<Arc<Array2<f64>>> for DenseDesignMatrix {
     fn from(value: Arc<Array2<f64>>) -> Self {
-        Self::Materialized(value)
+        Self::Materialized(MaterializedDense {
+            values: value,
+            factor: None,
+        })
     }
 }
 
 impl From<Array2<f64>> for DenseDesignMatrix {
     fn from(value: Array2<f64>) -> Self {
-        Self::Materialized(Arc::new(value))
+        Self::from(Arc::new(value))
     }
 }
 
@@ -1591,6 +1629,20 @@ where
 }
 
 impl DenseDesignMatrix {
+    /// The dense `product = sparse · transform`, remembering its factors.
+    pub fn from_sparse_product(
+        product: Array2<f64>,
+        sparse: &SparseDesignMatrix,
+        transform: &Array2<f64>,
+    ) -> Self {
+        assert_eq!(product.dim(), (sparse.nrows(), transform.ncols()));
+        assert_eq!(sparse.ncols(), transform.nrows());
+        Self::Materialized(MaterializedDense {
+            values: Arc::new(product),
+            factor: SparseFactor::sparse(sparse).map(|factor| Arc::new(factor.then(transform))),
+        })
+    }
+
     /// Stable identity for cache keying.
     ///
     /// Returns the address of the inner shared `Arc`, which `Clone` shares by
@@ -2040,6 +2092,23 @@ impl DenseDesignOperator for DenseDesignMatrix {
         DenseDesignMatrix::as_dense_ref(self)
     }
 
+    fn sparse_factor(&self) -> Option<SparseFactor> {
+        match self {
+            Self::Materialized(matrix) => Some(match &matrix.factor {
+                Some(factor) => factor.as_ref().clone(),
+                None => SparseFactor::dense(Arc::clone(matrix)),
+            }),
+            Self::Lazy(lazy) => lazy.op.sparse_factor(),
+        }
+    }
+
+    fn structured_row_energy(&self, factor: ArrayView2<'_, f64>) -> Option<Array1<f64>> {
+        match self {
+            Self::Materialized(_) => None,
+            Self::Lazy(lazy) => lazy.op.structured_row_energy(factor),
+        }
+    }
+
     fn materialization_policy(&self) -> Option<MaterializationPolicy> {
         match self {
             Self::Materialized(_) => None,
@@ -2240,6 +2309,25 @@ impl DenseDesignOperator for ReparamOperator {
 
     fn as_dense_ref(&self) -> Option<&Array2<f64>> {
         None
+    }
+
+    fn sparse_factor(&self) -> Option<SparseFactor> {
+        Some(self.x_original.sparse_factor()?.then(&self.qs))
+    }
+
+    fn structured_row_energy(&self, factor: ArrayView2<'_, f64>) -> Option<Array1<f64>> {
+        self.x_original
+            .structured_row_energy(fast_ab(&self.qs, &factor).view())
+    }
+
+    fn row_chunk_matmul_into(
+        &self,
+        rows: Range<usize>,
+        rhs: ArrayView2<'_, f64>,
+        out: ArrayViewMut2<'_, f64>,
+    ) -> Result<(), MatrixMaterializationError> {
+        self.x_original
+            .row_chunk_matmul_into(rows, fast_ab(&self.qs, &rhs).view(), out)
     }
 
     fn materialization_policy(&self) -> Option<MaterializationPolicy> {
@@ -2524,6 +2612,10 @@ impl LinearOperator for RandomEffectOperator {
 }
 
 impl DenseDesignOperator for RandomEffectOperator {
+    fn sparse_factor(&self) -> Option<SparseFactor> {
+        Some(SparseFactor::levels(Arc::new(self.clone())))
+    }
+
     fn row_chunk_into(
         &self,
         rows: Range<usize>,
@@ -3202,6 +3294,16 @@ impl LinearOperator for BlockDesignOperator {
 }
 
 impl DenseDesignOperator for BlockDesignOperator {
+    fn sparse_factor(&self) -> Option<SparseFactor> {
+        let parts = self.blocks.iter().map(|block| match block {
+            DesignBlock::Dense(design) => design.sparse_factor(),
+            DesignBlock::Sparse(design) => SparseFactor::sparse(design),
+            DesignBlock::RandomEffect(levels) => Some(SparseFactor::levels(Arc::clone(levels))),
+            DesignBlock::Intercept(n) => Some(SparseFactor::ones(*n)),
+        });
+        Some(SparseFactor::beside(parts.collect::<Option<Vec<_>>>()?))
+    }
+
     fn materialization_policy(&self) -> Option<MaterializationPolicy> {
         self.blocks.iter().fold(None, |policy, block| {
             merge_operator_materialization_policies(policy, block.materialization_policy())
@@ -3656,6 +3758,10 @@ impl DenseDesignOperator for CoefficientTransformOperator {
         self.materialized_combined()
     }
 
+    fn sparse_factor(&self) -> Option<SparseFactor> {
+        Some(self.inner.sparse_factor()?.then(&self.transform))
+    }
+
     fn materialization_policy(&self) -> Option<MaterializationPolicy> {
         self.inner.materialization_policy()
     }
@@ -3846,6 +3952,10 @@ impl LinearOperator for ConditionedDesign {
 }
 
 impl DenseDesignOperator for ConditionedDesign {
+    fn sparse_factor(&self) -> Option<SparseFactor> {
+        Some(self.inner.sparse_factor()?.conditioned(&self.columns))
+    }
+
     fn materialization_policy(&self) -> Option<MaterializationPolicy> {
         self.inner.materialization_policy()
     }
@@ -4580,6 +4690,20 @@ impl LinearOperator for DesignMatrix {
 }
 
 impl DenseDesignOperator for DesignMatrix {
+    fn sparse_factor(&self) -> Option<SparseFactor> {
+        match self {
+            Self::Dense(design) => design.sparse_factor(),
+            Self::Sparse(design) => SparseFactor::sparse(design),
+        }
+    }
+
+    fn structured_row_energy(&self, factor: ArrayView2<'_, f64>) -> Option<Array1<f64>> {
+        match self {
+            Self::Dense(design) => design.structured_row_energy(factor),
+            Self::Sparse(_) => None,
+        }
+    }
+
     fn materialization_policy(&self) -> Option<MaterializationPolicy> {
         match self {
             Self::Dense(design) => design.materialization_policy(),
