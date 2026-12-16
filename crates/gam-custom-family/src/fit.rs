@@ -54,7 +54,7 @@ fn pilot_states(specs: &[ParameterBlockSpec]) -> Vec<ParameterBlockState> {
 fn canonicalize_at_pilot<F: CustomFamily + ?Sized>(
     family: &F,
     specs: &[ParameterBlockSpec],
-) -> Result<gam_identifiability::canonical::CanonicalSpecs, CustomFamilyError> {
+) -> Result<crate::identifiability::canonical::CanonicalSpecs, CustomFamilyError> {
     let states = pilot_states(specs);
     let coordinates: Vec<CoefficientCoordinate> = specs
         .iter()
@@ -67,7 +67,7 @@ fn canonicalize_at_pilot<F: CustomFamily + ?Sized>(
             context: "pre-fit identifiability operating scalars",
             reason,
         })?;
-    gam_identifiability::canonical::canonicalize_for_identifiability_with_operating_scalars(
+    crate::identifiability::canonical::canonicalize_for_identifiability_with_operating_scalars(
         specs,
         &coordinates,
         operating_scalars,
@@ -105,7 +105,7 @@ fn pre_fit_declares_linear_constraints<F: CustomFamily + ?Sized>(
 
 fn fixed_lambda_warm_start_for_reduced_specs<'a>(
     warm_start: Option<&'a CustomFamilyWarmStart>,
-    canonical: &gam_identifiability::canonical::CanonicalSpecs,
+    canonical: &crate::identifiability::canonical::CanonicalSpecs,
 ) -> Option<&'a ConstrainedWarmStart> {
     let warm = warm_start?;
     if !canonical.gauge.is_identity() {
@@ -611,7 +611,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
 /// dropped or rotated column can change the nullity, so that is measured on the result.
 fn pulled_back_joint_penalty_specs<F: CustomFamily + ?Sized>(
     family: &F,
-    canonical: &gam_identifiability::canonical::CanonicalSpecs,
+    canonical: &crate::identifiability::canonical::CanonicalSpecs,
     reduced_total: usize,
 ) -> Result<Vec<gam_problem::JointPenaltySpec>, CustomFamilyError> {
     let t_full = &canonical.gauge.t_full;
@@ -668,7 +668,7 @@ fn criterion_at_given_strengths<F: CustomFamily + Clone + Send + Sync + 'static>
 
 /// A refusal names its descending ray in the coordinates of the caller's blocks (#979).
 fn refusal_in_raw_frame(
-    canonical: &gam_identifiability::canonical::CanonicalSpecs,
+    canonical: &crate::identifiability::canonical::CanonicalSpecs,
     mut refusal: CustomFamilyError,
 ) -> CustomFamilyError {
     refusal.map_descending_ray_direction(&|reduced| {

@@ -1771,7 +1771,7 @@ mod dealiased_warp_gauge_priority_tests {
         let warp = Array2::from_shape_fn((n, 2), |(row, column)| {
             [t(row) + bend * (7.0 * t(row)).sin(), (3.0 * t(row)).cos()][column]
         });
-        gam_identifiability::audit::audit_identifiability(&[
+        gam_custom_family::identifiability::audit::audit_identifiability(&[
             block(mean).intospec("eta").expect("eta spec"),
             block(warp)
                 .intospec_with_gauge_priority("wiggle", warp_priority)

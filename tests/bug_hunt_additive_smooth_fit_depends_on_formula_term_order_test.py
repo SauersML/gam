@@ -13,7 +13,7 @@ tensor margin-order bug (``te(x,z)`` vs ``te(z,x)``), multinomial reference clas
 (#1587), simplex ALR reference (#1549). The identifiability machinery resolves the
 shared nullspace direction (both centred smooths compete for the global intercept)
 by a *priority* ordering of the blocks (``gauge_priority`` in
-``crates/gam-identifiability/src/canonical.rs``); if that priority is anchored to
+``crates/gam-custom-family/src/identifiability/canonical.rs``); if that priority is anchored to
 the typed term order rather than to a symmetric quantity, swapping the terms moves
 the constraint/penalty and drifts the fit — a real #1593-class bug. If the fit is
 genuinely term-order invariant, this banks that as a regression guard.

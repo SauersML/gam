@@ -15,7 +15,7 @@ use gam_problem::{
 };
 use ndarray::{Array2, Axis};
 
-use crate::audit::{IdentifiabilityAudit, Information};
+use super::audit::{IdentifiabilityAudit, Information};
 
 /// Specs in identified coordinates, and the map back to the raw ones.
 #[derive(Debug)]

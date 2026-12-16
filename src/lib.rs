@@ -106,10 +106,10 @@ mod gpu_dispatch_registration_tests {
 
 pub use gam_geometry as geometry;
 pub use gam_gpu as gpu;
-pub use gam_identifiability as identifiability;
 pub use gam_inference as inference;
 pub use gam_linalg as linalg;
 pub use gam_models as families;
+pub use gam_models::custom_family::identifiability;
 pub use gam_models::fit_request as config_resolve;
 pub use gam_models::report;
 /// Prediction, uncertainty propagation, posterior bands, and conformal calibration.

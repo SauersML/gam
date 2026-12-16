@@ -21,6 +21,7 @@
 //! - `jeffreys_calculus` — the derivatives of its curvature the outer criterion reads.
 //! - `covariance`       — joint covariance/geometry + stationarity/KKT residuals.
 //! - `fit`              — the public fit entry points + result assembly.
+//! - [`identifiability`]  — the coefficients a model identifies, and the reduction to them.
 //! - `penalty_labels`   — penalty-label layout + labeled log-λ (de)aggregation.
 //! - `custom_family_persistent_warm_start` — the persistent warm-start cache
 //!   (hosted at crate root since #1521; re-exported into the prelude here).
@@ -144,6 +145,7 @@ mod covariance;
 mod face_model;
 mod fit;
 mod fit_result;
+pub mod identifiability;
 mod inner_blockwise_fit;
 mod jeffreys;
 mod jeffreys_arming;
