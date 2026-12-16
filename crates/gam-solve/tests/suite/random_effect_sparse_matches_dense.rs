@@ -102,9 +102,10 @@ fn many_level_random_effect_sparse_fit_matches_the_dense_fit() {
         assert!((sparse - dense).abs() <= limit, "{what}: sparse {sparse:e}, dense {dense:e}");
     };
 
+    let rho = &dense.log_lambdas;
     let at_the_dense_optimum = designs.map(|design| {
-        let rho = &dense.log_lambdas;
-        evaluate_externalcost(y.view(), ones.view(), design, zeros.view(), &penalties, &options, rho)
+        let (y, ones, zeros) = (y.view(), ones.view(), zeros.view());
+        evaluate_externalcost(y, ones, design, zeros, &penalties, &options, rho)
             .expect("the criterion")
     });
     let limit = 1e-9 * at_the_dense_optimum[0].abs().max(1.0);
