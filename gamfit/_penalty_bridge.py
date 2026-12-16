@@ -1,28 +1,24 @@
 """Single source of truth for the Python ↔ Rust analytic-penalty bridge.
 
-Every penalty surface in gamfit — the ``nn.Module`` autograd shells in
-:mod:`gamfit.torch.penalties`, the penalty-wrapper adapters in
-:mod:`gamfit._penalty_frames`, and the SAE regularizer payload in
-:mod:`gamfit._sae_manifold` — shares the same plumbing:
+Every penalty surface, such as the adapters in :mod:`gamfit._penalty_frames`,
+shares the same plumbing:
 
 * build the latent / penalty JSON the Rust registry consumes
   (:func:`latent_json`, :func:`penalty_json`),
 * run ``analytic_penalty_value_grad`` once at an explicit rho
   (:func:`call_rust_value_grad`, including the isometry-Jacobian variant),
 * wrap the result for the active backend (the JAX ``custom_vjp`` core lives
-  in :func:`jax_value_grad_from_rust`, re-exported here),
-* and anneal the Gumbel temperature through exactly one
-  :class:`GumbelTemperatureSchedule`.
+  in :func:`jax_value_grad_from_rust`, re-exported here).
 
 No penalty math is reimplemented here. The Rust trait in
-``src/terms/analytic_penalties.rs`` and ``src/terms/sae_manifold.rs`` are the
+``src/terms/analytic_penalties.rs`` is the
 single source of truth for the math; this module only marshals JSON / arrays.
 """
 
 from __future__ import annotations
 
 import json
-from typing import Any, Literal
+from typing import Any
 
 from ._binding import rust_module as _rust_module
 from ._penalty_jax_vjp import jax_value_grad_from_rust
@@ -33,7 +29,6 @@ __all__ = [
     "torch_value_grad_from_rust",
     "call_rust_value_grad",
     "jax_value_grad_from_rust",
-    "GumbelTemperatureSchedule",
 ]
 
 
@@ -126,7 +121,7 @@ def call_rust_value_grad(
     ``IsometryPenalty`` variant that also returns ``∂P/∂J`` as the fourth
     element (``None`` when no Jacobian was supplied).
     """
-    from .torch._coerce import from_numpy_like, to_numpy_f64
+    from ._torch_coerce import from_numpy_like, to_numpy_f64
 
     kwargs: dict[str, Any] = {}
     if isometry_jacobian is not None:
@@ -145,77 +140,3 @@ def call_rust_value_grad(
     grad_rho_t = from_numpy_like(grad_rho, rho).reshape_as(rho)
     grad_jac_t = None if grad_jac is None else from_numpy_like(grad_jac, target)
     return value_t, grad_t, grad_rho_t, grad_jac_t
-
-
-# ---------------------------------------------------------------------------
-# Gumbel temperature schedule (one class, both interfaces)
-# ---------------------------------------------------------------------------
-
-
-class GumbelTemperatureSchedule:
-    """Deterministic Gumbel temperature schedule descriptor.
-
-    Holds the schedule fields plus an iteration counter. Supports both call
-    styles in the codebase:
-
-    * stateless — ``current_tau(iter_count)`` evaluates the decay at an
-      explicit step without mutating ``self``;
-    * stateful — ``step()`` advances the internal ``iter_count`` and returns
-      the temperature at the new step.
-
-    The decay arithmetic lives in exactly one place: the Rust
-    ``gam.terms.sae_manifold.GumbelTemperatureSchedule`` reached through the
-    ``gumbel_schedule_tau`` FFI.
-    """
-
-    __slots__ = ("tau_start", "tau_min", "decay", "rate", "steps", "iter_count")
-
-    decay: Literal["geometric", "linear", "reciprocal_iter"]
-
-    def __init__(
-        self,
-        tau_start: float,
-        tau_min: float,
-        decay: str = "geometric",
-        rate: float | None = None,
-        steps: int | None = None,
-        iter_count: int = 0,
-    ) -> None:
-        self.tau_start = float(tau_start)
-        self.tau_min = float(tau_min)
-        self.decay = str(decay).lower().replace("-", "_")  # type: ignore[assignment]
-        # A geometric schedule takes exactly one of an explicit `rate` or the
-        # (tau_start, tau_min, steps) endpoints; there is no default rate. The
-        # Rust descriptor parser derives the rate from `steps` and validates
-        # every field; parsing it once here refuses a bad schedule at
-        # construction.
-        self.rate = rate
-        self.steps = steps
-        self.iter_count = int(iter_count)
-        self.current_tau()
-
-    def to_rust_descriptor(self) -> dict[str, Any]:
-        out: dict[str, Any] = {
-            "tau_start": self.tau_start,
-            "tau_min": self.tau_min,
-            "decay": self.decay,
-            "iter_count": self.iter_count,
-        }
-        if self.rate is not None:
-            out["rate"] = float(self.rate)
-        if self.steps is not None:
-            out["steps"] = int(self.steps)
-        return out
-
-    def current_tau(self, iter_count: int | None = None) -> float:
-        """Temperature at ``iter_count`` (defaults to the internal counter),
-        evaluated by the Rust ``GumbelTemperatureSchedule``."""
-        step = self.iter_count if iter_count is None else int(iter_count)
-        return float(
-            _rust_module().gumbel_schedule_tau(self.to_rust_descriptor(), int(step))
-        )
-
-    def step(self) -> float:
-        """Advance the internal counter and return the temperature there."""
-        self.iter_count += 1
-        return self.current_tau()
