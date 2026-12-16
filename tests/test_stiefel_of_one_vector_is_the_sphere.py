@@ -14,15 +14,14 @@ def test_a_stiefel_response_of_one_vector_is_fitted_like_a_sphere() -> None:
     points[:, 1:] += noise.T
     points /= np.linalg.norm(points, axis=1, keepdims=True)
     data = {"x": x, "a": points[:, 0], "b": points[:, 1], "c": points[:, 2]}
-    sphere, stiefel = (
-        np.asarray(
-            gamfit.fit(
-                data, "r ~ s(x)", response_geometry=geometry, response_columns=["a", "b", "c"]
-            ).predict({"x": x}),
-            dtype=float,
-        )
-        for geometry in ("sphere", "stiefel(k=1)")
-    )
+
+    def predicted(geometry: str) -> np.ndarray:
+        columns = ["a", "b", "c"]
+        model = gamfit.fit(data, "r ~ s(x)", response_geometry=geometry, response_columns=columns)
+        table = model.predict({"x": x}, return_type="dict")
+        return np.column_stack([table[name] for name in columns])
+
+    sphere, stiefel = predicted("sphere"), predicted("stiefel(k=1)")
     assert sphere.shape == (80, 3)
     np.testing.assert_allclose(np.linalg.norm(sphere, axis=1), 1.0, rtol=0.0, atol=1e-12)
     np.testing.assert_allclose(sphere, stiefel, rtol=0.0, atol=1e-8)
