@@ -265,9 +265,18 @@ pub fn decomposition_parallelism() -> Par {
 /// of width 24, 8 and 1 on EPYC 9534 (job 1161259), EPYC 7702 (job 1159471) and
 /// EPYC 7763 (job 1180582), which also shows identical words across pools at
 /// n = 1500 and 3000 for every fixed degree it measured.
+///
+/// Up to the size at which faer's tridiagonal reduction starts to split, a team
+/// of threads only waits: sequential is 1.3× faster at n = 70, 1.15× at 100 and
+/// 1.18× at 130, and equal from 200 on (EPYC 9534, 8 threads).
 #[inline]
-pub fn evd_parallelism() -> Par {
-    Par::rayon(EVD_DEPLOYMENT_DEGREE)
+pub fn evd_parallelism(n: usize) -> Par {
+    const FAER_TRIDIAGONAL_GRAIN: usize = 192 * 256;
+    if n * n / 2 < FAER_TRIDIAGONAL_GRAIN {
+        Par::Seq
+    } else {
+        Par::rayon(EVD_DEPLOYMENT_DEGREE)
+    }
 }
 
 /// #2627/#2267 — the degree the self-adjoint EVD is partitioned at: a named
@@ -1610,7 +1619,7 @@ fn self_adjoint_evd_as_given(
     side: Side,
 ) -> Result<(Diag<f64>, Mat<f64>), solvers::EvdError> {
     let n = a.nrows();
-    let par = evd_parallelism();
+    let par = evd_parallelism(n);
     let lower = match side {
         Side::Lower => a,
         Side::Upper => a.transpose(),
@@ -2124,7 +2133,7 @@ pub fn real_general_spectrum<S: Data<Elem = f64>>(
 /// faer's real eigendecomposition with right eigenvectors, at [`evd_parallelism`].
 fn general_evd(a: MatRef<'_, f64>) -> Result<(Array1<f64>, Array1<f64>, Mat<f64>), solvers::EvdError> {
     let n = a.nrows();
-    let par = evd_parallelism();
+    let par = evd_parallelism(n);
     let mut re = Diag::<f64>::zeros(n);
     let mut im = Diag::<f64>::zeros(n);
     let mut vectors = Mat::<f64>::zeros(n, n);
@@ -2165,7 +2174,7 @@ impl<S: Data<Elem = f64>> FaerEigh for ArrayBase<S, Ix2> {
             // duration and its parallelism; the count makes "one slow call or
             // many?" answerable without a second run.
             let eigh_started = std::time::Instant::now();
-            let eigh_par = evd_parallelism();
+            let eigh_par = evd_parallelism(matrix.nrows());
             let (s, u) = catch_unwind(AssertUnwindSafe(|| self_adjoint_evd(faerview.as_ref(), side)))
                 .map_err(|_| FaerLinalgError::FactorizationFailed {
                     context: "self-adjoint eigendecomposition panic boundary",
@@ -3330,11 +3339,11 @@ mod evd_degree_2627_tests {
     /// pin above could keep passing with the deployment degree inert.
     #[test]
     fn evd_deployment_degree_reaches_faer_as_its_chunk_count_2627() {
+        let n = 1500usize;
         assert!(
-            matches!(evd_parallelism(), Par::Rayon(degree) if degree.get() == EVD_DEPLOYMENT_DEGREE),
+            matches!(evd_parallelism(n), Par::Rayon(degree) if degree.get() == EVD_DEPLOYMENT_DEGREE),
             "the self-adjoint EVD must hand faer the deployment degree"
         );
-        let n = 1500usize;
         let mut state = 0x2627_E7D0_u64;
         let mut a = Mat::<f64>::zeros(n, n);
         for j in 0..n {

@@ -67,15 +67,15 @@ pub(crate) fn fma_avx2_available() -> bool {
 
 /// Defines `$name` as `$body` on the CPU-feature variant this machine supports.
 macro_rules! compiled_for_fma {
-    ($(#[$doc:meta])* $name:ident, $fma_avx2:ident = $body:ident($($arg:ident: $ty:ty),*)) => {
+    ($(#[$doc:meta])* $name:ident, $fma_avx2:ident = $body:ident($($arg:ident: $ty:ty),*) $(-> $ret:ty)?) => {
         #[cfg(target_arch = "x86_64")]
         #[target_feature(enable = "fma,avx2")]
-        fn $fma_avx2($($arg: $ty),*) {
+        fn $fma_avx2($($arg: $ty),*) $(-> $ret)? {
             $body($($arg),*)
         }
 
         $(#[$doc])*
-        pub(crate) fn $name($($arg: $ty),*) {
+        pub(crate) fn $name($($arg: $ty),*) $(-> $ret)? {
             #[cfg(target_arch = "x86_64")]
             if fma_avx2_available() {
                 // SAFETY: the probe covers exactly the features this variant enables.
@@ -86,50 +86,40 @@ macro_rules! compiled_for_fma {
     };
 }
 
-/// Compensated dot product (Ogita, Rump and Oishi's Dot2): the exact error of
-/// every product and sum is carried in a second accumulator per lane, so the
-/// result is as accurate as one computed in twice the precision and rounded.
-/// The extra arithmetic hides under the memory traffic of the matrix.
 #[inline(always)]
-fn compensated_dot(a: &[f64], b: &[f64]) -> f64 {
-    type Lanes = [f64; FMA_LANES];
+fn compensated_dot_body(a: &[f64], b: &[f64]) -> f64 {
     #[inline(always)]
-    fn add_products(x: &Lanes, y: &Lanes, sum: &mut Lanes, compensation: &mut Lanes) {
-        for lane in 0..FMA_LANES {
-            let product = x[lane] * y[lane];
-            let product_error = x[lane].mul_add(y[lane], -product);
-            let total = sum[lane] + product;
-            let added = total - sum[lane];
-            let sum_error = (sum[lane] - (total - added)) + (product - added);
-            sum[lane] = total;
-            compensation[lane] += product_error + sum_error;
-        }
+    fn add_product(x: f64, y: f64, sum: &mut f64, compensation: &mut f64) {
+        let product = x * y;
+        let product_error = x.mul_add(y, -product);
+        let total = *sum + product;
+        let added = total - *sum;
+        let sum_error = (*sum - (total - added)) + (product - added);
+        *sum = total;
+        *compensation += product_error + sum_error;
     }
     assert_eq!(a.len(), b.len(), "compensated_dot: operand length mismatch");
-    let (mut sum, mut compensation): (Lanes, Lanes) = ([0.0; FMA_LANES], [0.0; FMA_LANES]);
-    let (a_runs, a_tail) = a.as_chunks();
-    let (b_runs, b_tail) = b.as_chunks();
-    for (x, y) in a_runs.iter().zip(b_runs) {
-        add_products(x, y, &mut sum, &mut compensation);
+    let mut sum = [0.0_f64; FMA_LANES];
+    let mut compensation = [0.0_f64; FMA_LANES];
+    let (mut a_runs, mut b_runs) = (a.chunks_exact(FMA_LANES), b.chunks_exact(FMA_LANES));
+    for (x, y) in a_runs.by_ref().zip(b_runs.by_ref()) {
+        for lane in 0..FMA_LANES {
+            add_product(x[lane], y[lane], &mut sum[lane], &mut compensation[lane]);
+        }
     }
-    if !a_tail.is_empty() {
-        let (mut x, mut y): (Lanes, Lanes) = ([0.0; FMA_LANES], [0.0; FMA_LANES]);
-        x[..a_tail.len()].copy_from_slice(a_tail);
-        y[..b_tail.len()].copy_from_slice(b_tail);
-        add_products(&x, &y, &mut sum, &mut compensation);
+    let (mut tail, mut tail_compensation) = (0.0, 0.0);
+    for (&x, &y) in a_runs.remainder().iter().zip(b_runs.remainder()) {
+        add_product(x, y, &mut tail, &mut tail_compensation);
     }
-    let mut total = 0.0;
+    let mut total = tail + tail_compensation;
     for lane in 0..FMA_LANES {
         total += sum[lane] + compensation[lane];
     }
     total
 }
 
-/// Dot product with one FMA per term and no compensation, for iterations that
-/// certify their own residual: at 2,000 terms its error is still four orders of
-/// magnitude below a `1e-8` contract.
 #[inline(always)]
-fn fused_dot(a: &[f64], b: &[f64]) -> f64 {
+fn fused_dot_body(a: &[f64], b: &[f64]) -> f64 {
     assert_eq!(a.len(), b.len(), "fused_dot: operand length mismatch");
     let mut sum = [0.0_f64; FMA_LANES];
     let (mut a_runs, mut b_runs) = (a.chunks_exact(FMA_LANES), b.chunks_exact(FMA_LANES));
@@ -143,20 +133,6 @@ fn fused_dot(a: &[f64], b: &[f64]) -> f64 {
         tail = x.mul_add(y, tail);
     }
     tail + ((sum[0] + sum[1]) + (sum[2] + sum[3])) + ((sum[4] + sum[5]) + (sum[6] + sum[7]))
-}
-
-#[inline(always)]
-fn compensated_rows_body(rows: &[f64], v: &[f64], out: &mut [f64]) {
-    for (entry, row) in out.iter_mut().zip(rows.chunks_exact(v.len())) {
-        *entry = compensated_dot(row, v);
-    }
-}
-
-#[inline(always)]
-fn fused_rows_body(rows: &[f64], v: &[f64], out: &mut [f64]) {
-    for (entry, row) in out.iter_mut().zip(rows.chunks_exact(v.len())) {
-        *entry = fused_dot(row, v);
-    }
 }
 
 #[inline(always)]
@@ -176,13 +152,21 @@ fn fma_axpy_into_body(alpha: f64, x: &[f64], y: &mut [f64]) {
     }
 }
 
+// The dot products stay calls, one per row: inlined into a loop over rows, the
+// eight lanes are no longer packed into vectors, and a product that fits in the
+// cache takes two to three times as long.
 compiled_for_fma!(
-    /// `out[i] = rows[i]·v` by [`compensated_dot`].
-    compensated_rows, compensated_rows_fma_avx2 = compensated_rows_body(rows: &[f64], v: &[f64], out: &mut [f64])
+    /// Compensated dot product (Ogita, Rump and Oishi's Dot2): the exact error of
+    /// every product and sum is carried in a second accumulator per lane, so the
+    /// result is as accurate as one computed in twice the precision and rounded.
+    /// The extra arithmetic hides under the memory traffic of the matrix.
+    compensated_dot, compensated_dot_fma_avx2 = compensated_dot_body(a: &[f64], b: &[f64]) -> f64
 );
 compiled_for_fma!(
-    /// `out[i] = rows[i]·v` by [`fused_dot`].
-    fused_rows, fused_rows_fma_avx2 = fused_rows_body(rows: &[f64], v: &[f64], out: &mut [f64])
+    /// Dot product with one FMA per term and no compensation, for iterations that
+    /// certify their own residual: at 2,000 terms its error is still four orders of
+    /// magnitude below a `1e-8` contract.
+    fused_dot, fused_dot_fma_avx2 = fused_dot_body(a: &[f64], b: &[f64]) -> f64
 );
 compiled_for_fma!(
     /// `out += Σ_i v[i]·rows[i]`.
@@ -209,12 +193,22 @@ fn kernel_should_parallelize(n: usize, p: usize) -> bool {
         && rayon::current_num_threads() > 1
 }
 
-/// `out = a·v`, by `rows` when `a` is row-major and contiguous.
+/// One of the dot products above.
+type Dot = fn(&[f64], &[f64]) -> f64;
+
+/// `out[i] = rows[i]·v`.
+fn dot_rows(rows: &[f64], v: &[f64], out: &mut [f64], dot: Dot) {
+    for (entry, row) in out.iter_mut().zip(rows.chunks_exact(v.len())) {
+        *entry = dot(row, v);
+    }
+}
+
+/// `out = a·v`, by one `dot` per row when `a` is row-major and contiguous.
 fn av_into(
     a: ArrayView2<'_, f64>,
     v: ArrayView1<'_, f64>,
     mut out: ArrayViewMut1<'_, f64>,
-    rows: fn(&[f64], &[f64], &mut [f64]),
+    dot: Dot,
 ) {
     let (n, p) = a.dim();
     assert_eq!(v.len(), p, "vector length must match A cols");
@@ -228,9 +222,9 @@ fn av_into(
             let chunk_rows = KERNEL_PAR_MIN_FLOP.div_ceil(p).clamp(64, 1024);
             out.par_chunks_mut(chunk_rows)
                 .zip(a.par_chunks(chunk_rows * p))
-                .for_each(|(out, a)| rows(a, v, out));
+                .for_each(|(out, a)| dot_rows(a, v, out, dot));
         } else {
-            rows(a, v, out);
+            dot_rows(a, v, out, dot);
         }
         return;
     }
@@ -316,7 +310,7 @@ pub fn fast_av_view_into<S1: Data<Elem = f64>, S2: Data<Elem = f64>>(
     v: &ArrayBase<S2, Ix1>,
     out: ArrayViewMut1<'_, f64>,
 ) {
-    av_into(a.view(), v.view(), out, compensated_rows);
+    av_into(a.view(), v.view(), out, compensated_dot);
 }
 
 /// Apply a symmetric matrix by [`fused_dot`], for iterations such as Lanczos
@@ -335,7 +329,7 @@ pub fn symmetric_matvec_into(
             output.len()
         ));
     }
-    av_into(matrix.view(), vector.into(), output.into(), fused_rows);
+    av_into(matrix.view(), vector.into(), output.into(), fused_dot);
     Ok(())
 }
 
@@ -406,7 +400,7 @@ pub(crate) fn fast_normal_av(
     sum_row_blocks(rows, out_slice, |start, rows, sum| {
         let mut products = [0.0; ATV_BLOCK_ROWS];
         let products = &mut products[..rows.len() / v_slice.len()];
-        compensated_rows(rows, v_slice, products);
+        dot_rows(rows, v_slice, products, compensated_dot);
         for (product, &weight) in products.iter_mut().zip(&w[start..]) {
             *product *= weight;
         }

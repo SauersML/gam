@@ -238,7 +238,7 @@ fn standard_fma_av_matches_ndarray_dot() {
     let v = Array1::from_shape_fn(p, |j| ((2 * j + 1) as f64).cos());
     let want = a.dot(&v);
     let mut got = Array1::<f64>::zeros(n);
-    av_into(a.view(), v.view(), got.view_mut(), fused_rows);
+    av_into(a.view(), v.view(), got.view_mut(), fused_dot);
     assert!(
         max_abs_diff_1d(&got, &want) < 1e-12,
         "standard-FMA matrix-vector product mismatch"
@@ -378,12 +378,6 @@ fn dd_dot(a: &[f64], b: &[f64]) -> f64 {
     s + c
 }
 
-fn compensated(a: &[f64], b: &[f64]) -> f64 {
-    let mut out = [0.0];
-    compensated_rows(a, b, &mut out);
-    out[0]
-}
-
 fn naive_dot(a: &[f64], b: &[f64]) -> f64 {
     let mut acc = 0.0f64;
     for (&x, &y) in a.iter().zip(b.iter()) {
@@ -431,16 +425,10 @@ fn fma_avx2_kernel_variants_are_bit_identical_to_the_baseline_bodies() {
     for seed in 0..64u64 {
         let len = 200 + (seed as usize % 57);
         let (a, b) = ill_conditioned_pair(len, 0x9E37_79B9 ^ seed.wrapping_mul(2654435761));
-        let mut baseline = [0.0; 2];
-        let mut variant = [0.0; 2];
-        compensated_rows_body(&a, &b, &mut baseline[..1]);
-        fused_rows_body(&a, &b, &mut baseline[1..]);
+        let baseline = [compensated_dot_body(&a, &b), fused_dot_body(&a, &b)];
         // SAFETY: the assertion above established the CPU features these
         // variants enable.
-        unsafe {
-            compensated_rows_fma_avx2(&a, &b, &mut variant[..1]);
-            fused_rows_fma_avx2(&a, &b, &mut variant[1..]);
-        }
+        let variant = unsafe { [compensated_dot_fma_avx2(&a, &b), fused_dot_fma_avx2(&a, &b)] };
         assert_eq!(variant.map(f64::to_bits), baseline.map(f64::to_bits), "dot seed={seed}");
         // Xᵀv block partial: `len` rows of width 7 (a remainder-bearing
         // width), and the axpy over the same data.
@@ -480,7 +468,7 @@ fn compensated_dot_beats_naive_accuracy() {
         let len = 200 + (seed as usize % 57);
         let (a, b) = ill_conditioned_pair(len, 0x9E37_79B9 ^ seed.wrapping_mul(2654435761));
         let truth = exact_dot(&a, &b);
-        let fe = (compensated(&a, &b) - truth).abs();
+        let fe = (compensated_dot(&a, &b) - truth).abs();
         let ne = (naive_dot(&a, &b) - truth).abs();
         // Compensated (Dot2) summation is pointwise no less accurate than
         // the naive recurrence. The floor term tolerates a few-ulp tie when
