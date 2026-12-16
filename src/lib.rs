@@ -49,12 +49,14 @@ pub use gam_event_history as event_history;
 /// The Rust getting-started guide, compiled as a doc test.
 #[doc = include_str!("../docs/rust-library-surface.md")]
 pub mod getting_started {
-    pub use gam_models::fit_orchestration::fit_from_formula;
+    pub use crate::fit_from_formula;
 }
 
 /// Register the engine's cross-crate hooks (GPU dispatch, the higher-order
 /// LAML corrector, the rho-posterior escalator). Idempotent: only the first
-/// call has effect.
+/// call has effect. [`fit_from_formula`], [`fit_from_formula_with_notes`] and
+/// [`fit_model`] do this themselves. A program that calls lower-level fits
+/// calls this first.
 ///
 /// Parallelism needs no setup. Every entry point runs its computation on the
 /// process's own worker pool through [`parallel::install`], which builds the
@@ -95,12 +97,47 @@ pub fn init_parallelism() {
     });
 }
 
+/// Fit `formula` on `data`.
+pub fn fit_from_formula(
+    formula: &str,
+    data: &data::EncodedDataset,
+    config: &FitConfig,
+) -> Result<FitResult, WorkflowError> {
+    init_parallelism();
+    gam_models::fit_orchestration::fit_from_formula(formula, data, config)
+}
+
+/// [`fit_from_formula`], with what the fit chose by itself.
+pub fn fit_from_formula_with_notes(
+    formula: &str,
+    data: &data::EncodedDataset,
+    config: &FitConfig,
+) -> Result<FormulaFitResult, WorkflowError> {
+    init_parallelism();
+    gam_models::fit_orchestration::fit_from_formula_with_notes(formula, data, config)
+}
+
+/// Fit a request, for example one from [`materialize`].
+pub fn fit_model(request: FitRequest<'_>) -> Result<FitResult, WorkflowError> {
+    init_parallelism();
+    gam_models::fit_orchestration::fit_model(request)
+}
+
 #[cfg(test)]
-mod gpu_dispatch_registration_tests {
+mod hook_tests {
+    /// Without the hooks a fit has another criterion than the program's.
     #[test]
-    fn init_parallelism_registers_gpu_dispatch_hook() {
-        crate::init_parallelism();
+    fn a_fit_registers_the_hooks() {
+        let rows = (0..20)
+            .map(|i| csv::StringRecord::from(vec![i.to_string(), (i * i % 7).to_string()]))
+            .collect();
+        let headers = vec!["x".to_string(), "y".to_string()];
+        let data = crate::encode_recordswith_inferred_schema(headers, rows).expect("the data");
+        let fit = crate::fit_from_formula("y ~ x", &data, &crate::FitConfig::default());
+        assert!(fit.is_ok());
         assert!(gam_linalg::gpu_hook::gpu_dispatch().is_some());
+        assert!(gam_problem::laplace_sampler_contract::laplace_marginal_corrector().is_some());
+        assert!(gam_problem::rho_posterior::rho_posterior_escalator().is_some());
     }
 }
 
@@ -168,9 +205,9 @@ pub use families::gamlss;
 pub use families::transformation_normal;
 pub use gam_models::fit_orchestration::{
     BernoulliMarginalSlopeFitRequest, CtnStage1Recipe, DispersionLocationScaleFitResult, FitConfig,
-    FitRequest, FitResult, MaterializedModel, ResidualCascadeSignature, StandardFitRequest,
-    StandardFitResult, SurvivalLocationScaleFitResult, SurvivalTransformationFitResult,
-    fit_from_formula, fit_from_formula_with_notes, fit_model, fit_residual_cascade_from_formula,
+    FitRequest, FitResult, FormulaFitResult, MaterializedModel, ResidualCascadeSignature,
+    StandardFitRequest, StandardFitResult, SurvivalLocationScaleFitResult,
+    SurvivalTransformationFitResult, WorkflowError, fit_residual_cascade_from_formula,
     fit_spline_scan_from_formula, materialize, residual_cascade_fast_path,
     residual_cascade_structural_signature, resolve_family,
 };

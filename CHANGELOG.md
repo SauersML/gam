@@ -226,6 +226,11 @@
   `analytic_penalty_value_grad` returns `(value, grad, grad_rho)`. The other twelve kinds are
   unchanged.
 
+- **A competing-risks fit keeps the fixed part of an anchored smooth.** With a non-zero
+  `anchor_left=` or `anchor_right=`, a `Surv(time, cause)` fit with several causes, and a survival
+  fit with precision priors, left the anchor's fixed function out of the likelihood while
+  prediction added it. Fit such models again.
+
 - **A multinomial model predicts new rows by their factor labels.** It read the new table's own
   level numbers as the training ones, so one row with group "c" was scored as group "a", and so
   was a label the fit had never seen. Such a label is now refused, except in a `group()` term.
@@ -250,6 +255,14 @@
   refused gradient-only search, and assembling the Hessian took 79% to 94% of its time. The cost
   for a fit above 24 coordinates that already certified is not measured. The default standard
   errors of such a fit can become smoothing-corrected.
+
+- **Two spatial smooths of one predictor no longer share a second derivative.** A smooth with a
+  single length scale was recognized by its axis number, which is 0 for every such smooth. In a
+  marginal-slope or location-scale model with two of them in one predictor, the outer Hessian's
+  entry for the pair of length scales therefore held the first smooth's own second design
+  derivative, where the design has none. The length-scale search and the smoothing-corrected
+  standard errors read that Hessian. A design-derivative operator of the wrong shape is now an
+  error in the second derivative too, where it was read as zero.
 
 - **A fit no longer depends on the units a covariate is recorded in through its log-determinant's
   error bound** (gam#3879). A smoothed positive-definite Hessian published only the eigensolver's
