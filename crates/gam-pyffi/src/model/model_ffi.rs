@@ -55,19 +55,6 @@ fn parse_covariance_mode(
     raw.map(str::parse).transpose()
 }
 
-#[derive(Serialize)]
-struct SchemaIssue {
-    kind: String,
-    message: String,
-    column: Option<String>,
-}
-
-#[derive(Serialize)]
-struct SchemaCheckPayload {
-    ok: bool,
-    issues: Vec<SchemaIssue>,
-}
-
 struct PredictionPayload {
     columns: BTreeMap<String, Vec<f64>>,
     model_class: String,
@@ -325,13 +312,10 @@ impl PyEncodedTable {
             .map_err(frame_error_to_pyerr)
     }
 
-    /// These rows as training data: with the response and the prior weights too.
+    /// These rows as training data: with the response or the event, and the prior weights.
     fn training_rows(&self, py: Python<'_>, model: &FittedModel) -> PyResult<EncodedDataset> {
-        py.detach_on_pool(|| {
-            let columns = prediction_consumable_columns(model).map_err(ModelFrameError::Other)?;
-            project_columns_to_model_schema(model, &self.dataset, &columns)
-        })
-        .map_err(frame_error_to_pyerr)
+        py.detach_on_pool(|| project_observed_to_model_schema(model, &self.dataset))
+            .map_err(frame_error_to_pyerr)
     }
 
     /// The first row as the model codes it, by column. It may lack columns of the model.
@@ -347,94 +331,25 @@ impl PyEncodedTable {
     }
 }
 
-fn schema_check_encoded(
-    model: &FittedModel,
-    source: &EncodedDataset,
-) -> Result<SchemaCheckPayload, String> {
-    let expected = model.prediction_required_columns()?;
-    let present = source.headers.iter().cloned().collect::<BTreeSet<_>>();
-    let mut issues = expected
-        .difference(&present)
-        .map(|missing| SchemaIssue {
-            kind: "missing_column".to_string(),
-            message: format!("missing required column '{missing}'"),
-            column: Some(missing.clone()),
-        })
-        .collect::<Vec<_>>();
-    let consumable = prediction_consumable_columns(model)?;
-    for (column_index, column) in source.headers.iter().enumerate() {
-        if !consumable.contains(column.as_str()) {
-            continue;
-        }
-        if let Some(row) = source
-            .values
-            .column(column_index)
-            .iter()
-            .position(|value| !value.is_finite())
-        {
-            issues.push(SchemaIssue {
-                kind: "non_finite".to_string(),
-                message: format!(
-                    "non-finite value at row {}, column '{column}'",
-                    row + 1
-                ),
-                column: Some(column.clone()),
-            });
-        }
-    }
-    if issues.is_empty()
-        && let Err(error) = project_to_model_schema(model, source)
-    {
-        let column = match &error {
-            ModelFrameError::Input(gam::data::DataError::InvalidCell { column, .. }) => {
-                Some(column.clone())
-            }
-            _ => None,
-        };
-        issues.push(SchemaIssue {
-            kind: "schema_error".to_string(),
-            message: error.to_string(),
-            column,
-        });
-    }
-    Ok(SchemaCheckPayload {
-        ok: issues.is_empty(),
-        issues,
-    })
-}
-
+/// Why the model cannot predict from the rows: `(kind, message, column)` each.
 #[pyfunction]
-fn extract_row_ids(
+fn table_issues(
+    py: Python<'_>,
+    model: PyRef<'_, PyFittedModel>,
     rows: PyRef<'_, PyEncodedTable>,
-    id_column: Option<String>,
-) -> PyResult<Option<Vec<String>>> {
-    let Some(id_column) = id_column else {
-        return Ok(None);
-    };
-    let index = rows
-        .dataset
-        .headers
-        .iter()
-        .position(|header| header == &id_column)
-        .ok_or_else(|| {
-            py_value_error(format!(
-                "id_column '{id_column}' is missing from prediction data"
-            ))
-        })?;
-    let schema =
-        rows.dataset.schema.columns.get(index).ok_or_else(|| {
-            py_value_error(format!("id_column '{id_column}' has no encoded schema"))
-        })?;
-    // Every prediction row needs its own id: a missing id cell is refused, not
-    // relabelled as the first level (`NaN as usize == 0`) or as binary "1".
-    let row_ids = (0..rows.dataset.values.nrows())
-        .map(|row| {
-            schema
-                .present_cell_label(rows.dataset.values[[row, index]], row)
-                .map_err(|err| py_value_error(format!("id_column '{id_column}': {err}")))
-        })
-        .collect::<PyResult<Vec<String>>>()?;
-    Ok(Some(row_ids))
+) -> PyResult<Vec<(String, String, String)>> {
+    let model = Arc::clone(&model.model);
+    let dataset = &rows.dataset;
+    let issues = detach_typed_py_result(
+        py,
+        "table_issues",
+        move || gam_predict::model_frame::frame_issues(&model, dataset),
+        frame_error_to_pyerr,
+    )?;
+    Ok(issues
+        .into_iter()
+        .map(|issue| (issue.kind.to_string(), issue.message, issue.column))
+        .collect())
 }
 
 fn default_survival_time_grid_from_model(
@@ -519,95 +434,14 @@ fn fit_table_columns(
         .map_err(workflow_error_to_pyerr)
 }
 
-/// Column names a positional (NumPy) prediction array of `width` columns
-/// binds to.
-///
-/// A model fitted from a positional array reads the synthetic sequence
-/// `x0..x{width-1}`, so that sequence is used whenever it covers every column
-/// the model reads. A model fitted from a named table binds the array to its
-/// predictor columns in training-table order (the order the sklearn wrapper
-/// reports as `feature_names_in_`), and only when the width equals their
-/// count; any other width is a `SchemaMismatchError` naming the expected
-/// columns, never a guessed binding.
+/// See [`gam_predict::model_frame::positional_headers`].
 #[pyfunction]
 fn positional_prediction_headers(
     model: PyRef<'_, PyFittedModel>,
     width: usize,
 ) -> PyResult<Vec<String>> {
-    let model = model.model.as_ref();
-    let required = model.prediction_required_columns().map_err(py_value_error)?;
-    let synthetic: Vec<String> = (0..width).map(|index| format!("x{index}")).collect();
-    if required.iter().all(|name| synthetic.contains(name)) {
-        return Ok(synthetic);
-    }
-    let predictors: Vec<String> = model
-        .payload()
-        .training_headers
-        .iter()
-        .flatten()
-        .filter(|name| required.contains(name.as_str()))
-        .cloned()
-        .collect();
-    if predictors.len() == required.len() && predictors.len() == width {
-        return Ok(predictors);
-    }
-    Err(SchemaMismatchError::new_err(format!(
-        "a positional array binds to the model's {} predictor column(s) {:?} in \
-         training-table order, but the input has {width} column(s); pass a table \
-         with named columns or an array of matching width",
-        required.len(),
-        if predictors.len() == required.len() {
-            predictors
-        } else {
-            required.into_iter().collect()
-        },
-    )))
-}
-
-fn transformation_score_encoded_table_impl(
-    model: &FittedModel,
-    source: &EncodedDataset,
-) -> Result<Array1<f64>, String> {
-    let transformed;
-    let model = match model.score_transform.as_ref() {
-        Some(transform) => {
-            transformed = FittedModel::from_payload((**transform).clone());
-            &transformed
-        }
-        None => model,
-    };
-    if model.predict_model_class() != PredictModelClass::TransformationNormal {
-        return Err(format!(
-            "transformation_score requires a transformation-normal model; got '{}'",
-            prediction_model_class_label(&model)
-        ));
-    }
-    let response_name =
-        response_column_name(model.payload().formula.as_str()).ok_or_else(|| {
-            "transformation-normal model formula has no plain observed-response column".to_string()
-        })?;
-    if !source.headers.iter().any(|header| header == &response_name) {
-        return Err(format!(
-            "transformation_score data must contain observed response column '{response_name}'"
-        ));
-    }
-    let dataset = project_to_model_schema(model, source).map_err(|error| error.to_string())?;
-    let col_map = dataset.column_map();
-    let response_column = *col_map.get(&response_name).ok_or_else(|| {
-        format!(
-            "transformation_score projection dropped observed response column '{response_name}'"
-        )
-    })?;
-    let response = dataset.values.column(response_column).to_owned();
-    let offset = resolve_offset_column(&dataset, &col_map, model.offset_column.as_deref())?;
-    build_transformation_normal_observed_scores(
-        &model,
-        dataset.values.view(),
-        &col_map,
-        model.training_headers.as_ref(),
-        &response,
-        &offset,
-    )
+    gam_predict::model_frame::positional_headers(&model.model, width)
+        .map_err(frame_error_to_pyerr)
 }
 
 /// Evaluate the labelled-data CTM score `Phi^-1(F_hat(y_i | x_i))`.
@@ -622,9 +456,12 @@ fn transformation_score_table<'py>(
 ) -> PyResult<Py<PyArray1<f64>>> {
     let model = Arc::clone(&model.model);
     let dataset = &rows.dataset;
-    let scores = detach_py_result(py, "transformation_score_table", move || {
-        transformation_score_encoded_table_impl(&model, dataset)
-    })?;
+    let scores = detach_typed_py_result(
+        py,
+        "transformation_score_table",
+        move || gam_predict::model_frame::transformation_scores(&model, dataset),
+        frame_error_to_pyerr,
+    )?;
     Ok(scores.into_pyarray(py).unbind())
 }
 
@@ -674,7 +511,7 @@ fn residuals_table<'py>(
         .parse::<gam::solver::pirls::ResidualKind>()
         .map_err(py_value_error)?;
     let model = Arc::clone(&model.model);
-    let dataset = rows.for_model(py, &model)?;
+    let dataset = rows.training_rows(py, &model)?;
     let residuals = detach_py_result(py, "residuals_table", move || {
         gam::families::inference::saved_residuals::saved_model_residuals(&model, &dataset, kind)
     })?;
@@ -702,7 +539,7 @@ fn predict_table_conformal(
     let covariance_mode = parse_covariance_mode(covariance_mode).map_err(py_value_error)?;
     let model = Arc::clone(&model.model);
     let dataset = rows.for_model(py, &model)?;
-    let calibration = calibration_rows.for_model(py, &model)?;
+    let calibration = calibration_rows.training_rows(py, &model)?;
     let payload = detach_py_result(py, "predict_table_conformal", move || {
         predict_encoded_table_conformal_impl(
             &model,
@@ -777,7 +614,7 @@ fn sample_table(
     seed: Option<u64>,
 ) -> PyResult<Py<PyDict>> {
     let model = Arc::clone(&model.model);
-    let dataset = rows.for_model(py, &model)?;
+    let dataset = rows.training_rows(py, &model)?;
     let model_class = prediction_model_class_label(&model);
     let (draws, config, names) = detach_py_result(py, "sample_table", move || {
         let config = resolve_nuts_config(&model, samples, seed);

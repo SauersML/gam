@@ -40,7 +40,6 @@ __all__ = [
     "basis_adequacy_json",
     "brier_from_predictions",
     "build_info",
-    "check_payload_from_model",
     "classification_metrics",
     "clr",
     "compare_models",
@@ -51,7 +50,6 @@ __all__ = [
     "encoded_table_from_arrow",
     "encoded_table_from_columns",
     "estimate_curvature",
-    "extract_row_ids",
     "fit_event_history",
     "fit_joint_event_model",
     "fit_response_geometry_table",
@@ -104,6 +102,7 @@ __all__ = [
     "survival_null_curve_from_train",
     "survival_score_grid_from_times",
     "sync_log_level_from_python",
+    "table_issues",
     "term_blocks_for_model",
     "term_curvatures",
     "transformation_score_table",
@@ -319,8 +318,6 @@ def brier_from_predictions(observed: Sequence[float], predicted_mean: Sequence[f
 
 def build_info() -> dict[Any, Any]: ...
 
-def check_payload_from_model(model: _FittedModel, rows: _EncodedTable) -> Any: ...
-
 def classification_metrics(observed: Sequence[float], predicted_mean: Sequence[float], null_mean: float | None = ...) -> dict[Any, Any]: ...
 
 def clr(values: ArrayLike) -> Any: ...
@@ -340,8 +337,6 @@ def encoded_table_from_arrow(headers: Sequence[str], source: object) -> _Encoded
 def encoded_table_from_columns(columns: Sequence[tuple[str, NDArray[np.float64] | tuple[NDArray[np.int64], Sequence[object]] | object]]) -> _EncodedTable: ...
 
 def estimate_curvature(values: ArrayLike, weights: ArrayLike | None = ..., level: float = ...) -> tuple[float, tuple[float, float], float, float, NDArray[np.float64], float]: ...
-
-def extract_row_ids(rows: _EncodedTable, id_column: str | None) -> list[str] | None: ...
 
 def fit_event_history(declared_marks: Sequence[tuple[str, str]] | None, covariate_names: Sequence[str], covariate_columns: Sequence[object], subject_ids: Sequence[str], entry: Sequence[float], exit: Sequence[float], event_subject: Sequence[int], event_time: Sequence[float], event_marks: Sequence[str], segment_subject: Sequence[int], segment_start: Sequence[float], segment_row: Sequence[int], formulas: Sequence[str], reference_rows: Sequence[int], reference_stratum: Sequence[int]) -> _EventHistoryModel: ...
 
@@ -446,6 +441,8 @@ def survival_null_curve_from_train(train_times: Sequence[float], train_events: S
 def survival_score_grid_from_times(train_times: Sequence[float]) -> NDArray[np.float64]: ...
 
 def sync_log_level_from_python(effective_level: int) -> None: ...
+
+def table_issues(model: _FittedModel, rows: _EncodedTable) -> list[tuple[str, str, str]]: ...
 
 def term_blocks_for_model(model: _FittedModel) -> list[tuple[str, str, int, int, str | None]]: ...
 

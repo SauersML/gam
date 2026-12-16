@@ -233,6 +233,16 @@ def table_columns(data: Any) -> tuple[dict[str, list[Any]], str]:
     return {name: vector_values(name, view) for name, view in views.items()}, kind
 
 
+def identifiers(data: Any, column: str | None) -> list[Any] | None:
+    """The cells of ``column`` as the caller holds them, so that a result joins their table."""
+    if column is None:
+        return None
+    views, _kind = _table_column_views(data)
+    if column not in views:
+        raise FormulaError(f"id_column {column!r} is not a column of the data")
+    return vector_values(column, views[column])
+
+
 def restore_output_table(
     columns: dict[str, list[Any]],
     *,

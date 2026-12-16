@@ -107,7 +107,7 @@ fn project(data: &EncodedDataset, names: &BTreeSet<String>) -> Result<EncodedDat
 }
 
 /// Evaluate the saved score transform with the native observed-score evaluator.
-pub(crate) fn observed_scores(model: &FittedModel, data: ndarray::ArrayView2<'_, f64>,
+pub fn observed_scores(model: &FittedModel, data: ndarray::ArrayView2<'_, f64>,
                        columns: &HashMap<String, usize>) -> Result<Array1<f64>, String> {
     if model.predict_model_class() != PredictModelClass::TransformationNormal || model.score_transform.is_some() {
         return Err("score transformation requires one standalone fitted CTN".into());

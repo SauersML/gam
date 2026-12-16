@@ -27,7 +27,7 @@ model.predict(
 
 | Argument | Default | Meaning |
 | --- | --- | --- |
-| `data` | required | Table-like input matching the training schema. |
+| `data` | required | Table-like input with the predictor columns of the training table. The response may be absent or unknown. |
 | `interval` | `None` | Single uncertainty knob. `None` returns point predictions only; a float in `(0, 1)` (e.g. `0.95`) requests the full uncertainty decomposition at that pointwise coverage. `"conformal"` requests a distribution-free conformal band: with `training_data` the exact full-conformal set for an eligible Gaussian-identity fit, or with `calibration` the split-conformal band. On standard GLMs and the location-scale families this populates `linear_predictor_standard_error` (the posterior SD of η), `posterior_mean_standard_error` (the posterior SD of the response, `√Var[g⁻¹(η)]` from the same η integral as `posterior_mean`, never the delta method), and `posterior_mean_lower` / `posterior_mean_upper` (the inverse link of the η credible quantiles); the transformation-normal and Bernoulli marginal-slope classes retain their class-specific `std_error` / `mean_lower` / `mean_upper` names. On single-event survival models it populates `survival_lower`, `survival_upper`, `survival_se` and `eta_se`. On competing-risks survival it populates SE/lower/upper arrays for every cause-specific hazard, survival, cumulative hazard, CIF, overall survival, and eta surface. |
 | `conformal_level` | `0.9` | Marginal coverage for `interval="conformal"`. Ignored for numeric Wald intervals. |
 | `calibration` | `None` | Held-out labeled calibration table for the split-conformal band; `interval="conformal"` only. It must include the response column. |
@@ -35,7 +35,7 @@ model.predict(
 | `covariance_mode` | `None` | Python accepts `"conditional"` or `"smoothing"` for interval covariance. `None` uses the covariance the fit *publishes* — the definition `summary()` prices its standard errors from: smoothing-corrected whenever the fit carries that matrix, otherwise conditional (a fit certified at an infinite-smoothing rail, for example) — and the result names the resolved definition in `covariance_source`. Naming a mode is a requirement: `"smoothing"` errors when the fit cannot supply the corrected matrix. Competing-risks predictions expose the resolved source as `covariance_source`; current cause-specific fits provide the full joint conditional covariance, so callers must request `"conditional"` until the fitter produces a smoothing correction. The CLI uses the equivalent `--covariance-mode conditional|corrected` names. |
 | `observation_interval` | `False` | When `True` and `interval` is numeric, adds response-scale prediction interval columns for families with an observation variance. |
 | `return_type` | `None` | One of `"dict"`, `"numpy"`, `"pandas"`, `"polars"`, `"pyarrow"` for table-shaped outputs. Defaults to the input table kind, falling back to the training table kind. |
-| `id_column` | `None` | Name of a column in `data` whose stringified values are carried through into table outputs and `SurvivalPrediction`. |
+| `id_column` | `None` | Name of a column in `data` that comes first in table outputs, with its values as they are. A `SurvivalPrediction` has them in `row_ids`. |
 
 When the table target is `"dict"` (either explicitly or because no input /
 training table kind determines a richer container), the returned object is a
@@ -74,8 +74,7 @@ under a generic `linear_predictor` / `mean` pair (#2785).
 For all point-payload classes, passing `return_type=`, `id_column=`, or
 numeric `interval=` switches output to a table. Transformation-normal
 uses `"z"` as the value column; bernoulli marginal-slope uses `"mean"`
-for probabilities. Passing `id_column=` adds that stringified id column
-first.
+for probabilities. Passing `id_column=` adds that column first.
 
 ## Wald intervals
 
@@ -261,8 +260,8 @@ preds = model.predict(
 #          "mean_plugin": [...], "posterior_mean": [...]}
 ```
 
-The id column is not used by the model. Values are copied through after
-the same string conversion used for table normalization.
+The id column is not used by the model, and its values come back as they
+are: integers, dates and strings join the table they came from.
 
 ## SurvivalPrediction
 
@@ -307,7 +306,7 @@ H = pred.cumulative_hazard_at([10, 20])     # cumulative hazard
 | `survival_lower`, `survival_upper` | `numpy.ndarray \| None` | Central posterior interval of `S(t)` at the coverage given by `interval=`. |
 | `survival_se`, `eta_se` | `numpy.ndarray \| None` | Posterior standard deviation of `S(t)` and of the linear predictor. Set with `interval=`. |
 | `covariance_source` | `str \| None` | The covariance behind the interval: `"conditional"` or `"smoothing-corrected"`. |
-| `id_column`, `row_ids` | `str \| None`, `Sequence[str] \| None` | Set when `id_column=` was passed to `predict`. |
+| `id_column`, `row_ids` | `str \| None`, `Sequence \| None` | Set when `id_column=` was passed to `predict`. |
 
 ### Methods
 

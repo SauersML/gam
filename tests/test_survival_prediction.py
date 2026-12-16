@@ -31,7 +31,7 @@ def _constant_hazard(rates, grid, **fields) -> SurvivalPrediction:
 
 
 @pytest.fixture(scope="module")
-def weibull() -> tuple[gamfit.Model, pd.DataFrame]:
+def weibull_fit() -> tuple[gamfit.Model, pd.DataFrame]:
     rng = np.random.default_rng(42)
     age = rng.uniform(40.0, 75.0, 400)
     event_time = 20.0 * rng.weibull(1.5, 400) * np.exp(-0.03 * (age - 55.0))
@@ -46,7 +46,22 @@ def weibull() -> tuple[gamfit.Model, pd.DataFrame]:
         }
     )
     model = gamfit.fit(data, "Surv(entry, exit, event) ~ age", survival_likelihood="weibull")
+    return model, data
+
+
+@pytest.fixture
+def weibull(weibull_fit) -> tuple[gamfit.Model, pd.DataFrame]:
+    model, data = weibull_fit
     return model, data.head(4)
+
+
+def test_the_posterior_of_a_survival_model_reads_its_events(weibull_fit) -> None:
+    model, data = weibull_fit
+    draws = model.sample(data, samples=100, seed=1)
+    assert draws.samples.shape[1] == len(model.coefficients)
+    assert np.all(np.abs(draws.mean - model.coefficients) < 5.0 * draws.std)
+    with pytest.raises(gamfit.errors.SchemaMismatchError, match="'event'"):
+        model.sample(data.drop(columns="event"))
 
 
 def test_every_real_time_has_a_value() -> None:

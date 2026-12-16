@@ -21,7 +21,7 @@ from ._diagnostics import Diagnostics
 from .errors import FormulaError
 from ._partial_effect import PartialEffect
 from ._sampling import PosteriorSamples
-from ._schema import SchemaCheck
+from ._schema import SchemaCheck, SchemaIssue
 from ._summary import Summary
 from ._survival import (
     CompetingRisksCIF,
@@ -32,6 +32,7 @@ from ._survival import (
 )
 from ._tables import (
     detect_table_kind,
+    identifiers,
     normalize_table,
     numpy_table_width,
     restore_output_table,
@@ -134,8 +135,8 @@ class Model:
 
         return (loads, (self.dumps(),))
 
-    def _table(self, data: Any, id_column: str | None = None) -> tuple[Any, str]:
-        """``data`` with only ``id_column`` and the columns the model was fitted from."""
+    def _table(self, data: Any) -> tuple[Any, str]:
+        """``data`` with only the columns of the table the model was fitted from."""
         fitted = self._prediction_model.training_headers
         positional_headers = None
         if detect_table_kind(data) == "numpy":
@@ -144,7 +145,7 @@ class Model:
             )
         return normalize_table(
             data,
-            columns=None if fitted is None else {*fitted, *([id_column] if id_column else [])},
+            columns=None if fitted is None else set(fitted),
             positional_headers=positional_headers,
         )
 
@@ -282,8 +283,8 @@ class Model:
             column, read by the same names as a DataFrame
             (``pred["posterior_mean_lower"]``).
         id_column : str or None, default None
-            Name of an identifier column in ``data`` to propagate as a row key
-            in the output (so predictions can be joined back to the input).
+            Name of a column of ``data`` that comes first in the output, with its
+            values as they are, so that predictions can be joined to the input.
         time_grid : sequence of float or None, default None
             Survival models only: the times every row's hazard, survival and
             cumulative hazard are evaluated at, in place of the model's own
@@ -347,8 +348,8 @@ class Model:
         distinction instead of presenting two different estimands as a generic
         ``linear_predictor`` / ``mean`` pair (#2785).
         """
-        rows, table_kind = self._table(data, id_column)
-        row_ids = rust_module().extract_row_ids(rows, id_column)
+        rows, table_kind = self._table(data)
+        row_ids = identifiers(data, id_column)
         # interval='conformal' runs the gam_predict::conformal_routes column
         # builders `gam predict --conformal` uses: the exact full-conformal set
         # without a calibration fold, the split-conformal band with one. The
@@ -400,7 +401,7 @@ class Model:
         table_kind: str,
         return_type: str | None,
         id_column: str | None,
-        row_ids: list[str] | None,
+        row_ids: list[Any] | None,
         interval: bool,
     ) -> Any:
         """What :meth:`predict` returns for one engine payload.
@@ -432,7 +433,7 @@ class Model:
         table_kind: str,
         return_type: str | None,
         id_column: str | None,
-        row_ids: list[str] | None,
+        row_ids: list[Any] | None,
     ) -> Any:
         """``columns`` as a table of the requested kind, led by the row identifiers."""
         if id_column in columns:
@@ -465,8 +466,8 @@ class Model:
         array; ``return_type=`` or ``id_column=`` requests a one-column table
         named ``score`` (plus the requested identifier).
         """
-        rows, table_kind = self._table(data, id_column)
-        row_ids = rust_module().extract_row_ids(rows, id_column)
+        rows, table_kind = self._table(data)
+        row_ids = identifiers(data, id_column)
         scores = rust_module().transformation_score_table(
             self._prediction_model, rows
         )
@@ -496,8 +497,8 @@ class Model:
         ``return_type=`` or ``id_column=`` requests a one-column table named
         ``residual`` (plus the requested identifier).
         """
-        rows, table_kind = self._table(data, id_column)
-        row_ids = rust_module().extract_row_ids(rows, id_column)
+        rows, table_kind = self._table(data)
+        row_ids = identifiers(data, id_column)
         residual = rust_module().latent_conditional_residual_table(
             self._prediction_model, rows
         )
@@ -612,10 +613,10 @@ class Model:
         )
 
     def check(self, data: Any) -> SchemaCheck:
-        """Validate ``data`` against the model's training schema."""
+        """What :meth:`predict` would refuse in each column of ``data``, without raising."""
         rows, _ = self._table(data)
-        payload = rust_module().check_payload_from_model(self._prediction_model, rows)
-        return SchemaCheck.from_dict(payload)
+        issues = rust_module().table_issues(self._prediction_model, rows)
+        return SchemaCheck(tuple(SchemaIssue(*issue) for issue in issues))
 
     def curvature(self, data: Any, *, level: float = 0.95) -> list[dict[str, Any]]:
         """The curvature that the training ``data`` give each ``curv(...)`` smooth.
@@ -858,7 +859,7 @@ class Model:
         samples: int | None = None,
         seed: int | None = None,
     ) -> PosteriorSamples:
-        """Draw from the model's posterior with NUTS."""
+        """Draw from the model's posterior, given the table it was fitted to."""
         rows, _ = self._table(data)
         payload = rust_module().sample_table(
             self._prediction_model, rows, samples, seed

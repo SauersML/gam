@@ -22,7 +22,7 @@ The whole point of that shape is that the caller decides when to raise, and gets
 a structured ``(kind, column, message)`` list to log or surface. It holds for the
 failure modes the guard already covers — a missing column returns
 ``ok=False, issues=[('missing_column', 'z')]``, and a string cell in a numeric
-column returns ``ok=False, issues=[('schema_error', None)]`` — but not for a
+column returns ``ok=False, issues=[('schema_mismatch', 'x')]`` — but not for a
 ``NaN`` / ``inf`` cell, which is the single most common defect in a real serving
 frame. There, ``check()`` itself throws:
 
@@ -47,7 +47,7 @@ column.
 
 Expected: ``check()`` returns a ``SchemaCheck`` with ``ok is False`` and an
 issue naming the offending column, exactly as it does for ``missing_column``
-and ``schema_error``. ``check.raise_for_error()`` remains the caller's choice.
+and ``schema_mismatch``. ``check.raise_for_error()`` remains the caller's choice.
 
 Related: the ingest scan is also unscoped, so the same raise happens for columns
 no term consumes — that is a separate defect, tested in

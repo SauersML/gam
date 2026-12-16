@@ -52,6 +52,14 @@
   - Fixed: the `family_name` of a Weibull, location-scale, marginal-slope, latent or
     competing-risks survival model was "Royston Parmar", and that of a transformation-normal
     model "Gaussian Identity". They have names of their own, the same before the fit and after it.
+  - Fixed: `predict`, `check`, `sample_replicates` and the other methods on new rows refused a
+    row whose response is missing, though they do not read it. `gam predict` never did.
+  - Fixed: `id_column=` turned identifiers into text, an integer 101 into "101.0", so predictions
+    could not be joined to the table, and integers above 2^53 changed. They come back as they are.
+  - Fixed: `sample` could not draw from a survival model, since it lost the event column.
+  - Fixed: `check` refused a missing label of a `group(g)`, which `predict` takes. It lists what
+    `predict` refuses in each column now. `SchemaIssue.kind` says `missing_level`, `unseen_level`
+    or `schema_mismatch` where it said `schema_error`; `SchemaCheck.from_dict` is gone.
   - Fixed: only `predict` reported new rows without a needed column as a `SchemaMismatchError`;
     conformal prediction, `sample`, `sample_replicates`, `residuals` and `design_matrix` called it an
     error in the formula.

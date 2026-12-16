@@ -317,17 +317,6 @@ fn cross_fit_shared_precision_groups_json(
 }
 
 #[pyfunction]
-fn check_payload_from_model(
-    py: Python<'_>,
-    model: PyRef<'_, PyFittedModel>,
-    rows: PyRef<'_, PyEncodedTable>,
-) -> PyResult<PyObject> {
-    let model = Arc::clone(&model.model);
-    let dataset = &rows.dataset;
-    detach_to_py(py, "check_payload_from_model", move || schema_check_encoded(&model, dataset))
-}
-
-#[pyfunction]
 fn report_html(py: Python<'_>, model: PyRef<'_, PyFittedModel>) -> PyResult<String> {
     let model = Arc::clone(&model.model);
     detach_py_result(py, "report_html", move || report_html_impl(&model))

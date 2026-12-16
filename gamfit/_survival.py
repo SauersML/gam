@@ -69,7 +69,7 @@ class CompetingRisksPrediction:
     #: when the time grid supports no horizon and that column is absent.
     rmst_tau: float | None
     id_column: str | None = None
-    row_ids: Sequence[str] | None = None
+    row_ids: Sequence[Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,7 +154,7 @@ class SurvivalPrediction:
     #: ``"smoothing-corrected"``.
     covariance_source: str | None = None
     id_column: str | None = None
-    row_ids: Sequence[str] | None = None
+    row_ids: Sequence[Any] | None = None
 
     def _at(self, kind: str, curve: Any, times: Any) -> Any:
         return rust_module().survival_curve_at(kind, self.times, curve, _query_times(times))
@@ -240,7 +240,7 @@ class SurvivalPrediction:
         """Write one ``row[, id], time, survival`` line per row and time."""
         ids = None
         if self.id_column is not None and self.row_ids is not None:
-            ids = (self.id_column, self.row_ids)
+            ids = (self.id_column, [str(value) for value in self.row_ids])
         rust_module().write_survival_csv(
             path, self.times, self.survival, _query_times(times), ids
         )

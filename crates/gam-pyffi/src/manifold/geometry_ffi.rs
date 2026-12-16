@@ -35,7 +35,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(write_survival_csv, module)?)?;
     module.add_function(wrap_pyfunction!(encoded_table_from_columns, module)?)?;
     module.add_function(wrap_pyfunction!(encoded_table_from_arrow, module)?)?;
-    module.add_function(wrap_pyfunction!(extract_row_ids, module)?)?;
     crate::saved_model::register(module)?;
     module.add_function(wrap_pyfunction!(is_multinomial_family_name, module)?)?;
     module.add_function(wrap_pyfunction!(validate_formula, module)?)?;
@@ -91,7 +90,7 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
         cross_fit_shared_precision_groups_json,
         module
     )?)?;
-    module.add_function(wrap_pyfunction!(check_payload_from_model, module)?)?;
+    module.add_function(wrap_pyfunction!(table_issues, module)?)?;
     module.add_function(wrap_pyfunction!(report_html, module)?)?;
     module.add_function(wrap_pyfunction!(diagnostics_from_predictions, module)?)?;
     module.add_function(wrap_pyfunction!(auc_from_predictions, module)?)?;
@@ -687,7 +686,7 @@ fn predict_table_full_conformal(
     use gam_predict::conformal_routes::FullConformalError;
     let model = Arc::clone(&model.model);
     let dataset = rows.for_model(py, &model)?;
-    let training = training_rows.for_model(py, &model)?;
+    let training = training_rows.training_rows(py, &model)?;
     let payload = detach_typed_py_result(
         py,
         "predict_table_full_conformal",

@@ -87,29 +87,3 @@ fn gaussian_log_loss_value_rejects_invalid_sigma_length() {
     let bad_sigma = vec![1.0, 2.0]; // length 2 with n=3
     assert!(gaussian_log_loss_value(&y, &mu, &bad_sigma).is_err());
 }
-
-/// #2033: `sample_replicates` reads the prior weights of its rows, so the column has to come
-/// through the projection onto the model's columns.
-#[test]
-fn the_weight_column_is_one_the_model_consumes_2033() {
-    let mut payload = FittedModelPayload::new(
-        "y ~ x".to_string(),
-        ModelKind::Standard,
-        FittedFamily::Standard {
-            likelihood: LikelihoodSpec::new(
-                ResponseFamily::Gaussian,
-                InverseLink::Standard(StandardLink::Identity),
-            ),
-            link: Some(StandardLink::Identity),
-            latent_cloglog_state: None,
-            mixture_state: None,
-            sas_state: None,
-        },
-        "gaussian".to_string(),
-    );
-    payload.weight_column = Some("w".to_string());
-    let model = FittedModel::from_payload(payload);
-
-    let consumable = prediction_consumable_columns(&model).expect("consumable columns");
-    assert_eq!(consumable, std::collections::BTreeSet::from(["w", "x", "y"].map(str::to_string)));
-}

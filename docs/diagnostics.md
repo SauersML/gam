@@ -7,7 +7,7 @@ A fitted `Model` exposes six inspection methods:
 | `summary()` | `Summary` | Formula, family/link name, model class, deviance, REML/LAML score (in the `reml_score` field), per-coefficient table, smoothing parameters (`lambdas`), group metadata, and deployment extensions. |
 | `basis_check(data)` | `list[dict]` | Per-smooth basis-adequacy report: is each smooth's basis rich enough for the function it was asked to represent? |
 | `diagnose(data)` | `Diagnostics` | Observed values, predicted columns, residuals, and aggregate metrics for point-payload models (the point column is the one the model's class publishes: `posterior_mean`, or `mean` for the transformation-normal and Bernoulli marginal-slope classes). |
-| `check(data)` | `SchemaCheck` | Schema validation result with structured issues. |
+| `check(data)` | `SchemaCheck` | What `predict(data)` would refuse, column by column. |
 | `plot(data, x=, kind=)` | `matplotlib.axes.Axes` | Prediction / residual / observed-vs-predicted plot. |
 | `report(path=None)` | `str` | Self-contained HTML report (string, or written path). |
 
@@ -268,13 +268,14 @@ if check.ok:
 else:
     for issue in check.issues:
         print(issue.kind, issue.column, issue.message)
-    check.raise_for_error()       # raises ValueError
+    check.raise_for_error()       # raises SchemaMismatchError
 ```
 
-`SchemaCheck.ok` is `True` when no issues were reported.
-`bool(check)` returns `check.ok`. `SchemaIssue` has three fields:
-`kind`, `column`, `message`; typical kinds include `missing_column`
-and `schema_error`.
+`SchemaCheck.ok` is `True` when there are no issues, and so is `bool(check)`.
+Each `SchemaIssue` has a `kind`, a `column` and a `message`. The kinds are
+`missing_column`, `non_finite`, `missing_level`, `unseen_level` and
+`schema_mismatch`, a column of another type than in the training table.
+The response is not read, so it may be absent or unknown.
 
 ## validate_formula()
 

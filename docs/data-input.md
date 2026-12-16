@@ -191,4 +191,4 @@ preds = model.predict(
 # preds = {"patient_id": ["P001", "P002"], "linear_predictor": [...], "mean": [...]}
 ```
 
-The id column is excluded from the model and may hold numbers or strings.
+The id column is not part of the model and comes back as it is.
