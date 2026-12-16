@@ -2680,12 +2680,6 @@ pub(crate) fn active_thin_plate_penalty_derivatives(
         .collect()
 }
 
-// The dense per-pair ThinPlate ψ-derivative builder used to live here. It has
-// been replaced by `build_thin_plate_scalar_design_psi_derivatives`, which
-// drives the same math through the shared scalar streaming infrastructure
-// (`build_scalar_design_psi_derivatives_shared`) so large-scale TPS terms no
-// longer materialize dense `(n × p)` first/second derivative arrays.
-
 pub fn build_thin_plate_penalty_psi_derivativeswithworkspace(
     centers: ArrayView2<'_, f64>,
     spec: &ThinPlateBasisSpec,
@@ -3004,22 +2998,15 @@ pub fn build_thin_plate_penalty_psi_derivativeswithworkspace(
     Ok((s_psi_out, s_psi_psi_out, ridge_psi, ridge_pp))
 }
 
-/// Build the design ψ-derivatives for a Thin-Plate Spline term via the shared
-/// scalar streaming infrastructure that Duchon already uses at large scale.
-///
-/// At small `n` this materializes both the first and second derivative arrays
-/// just like the legacy dense path; at large scale the policy elects
-/// streaming and both arrays come back as zero-sized — only an
-/// `ImplicitDesignPsiDerivative` is returned, and downstream consumers
-/// (`spatial_log_kappa_hyper_dirs_frominfo_list`) dispatch matvecs through it
-/// instead of materializing dense `(n × p)` arrays per axis.
+/// The design ψ-derivatives of a Thin-Plate Spline term, as the shared scalar
+/// operator.
 pub(crate) fn build_thin_plate_scalar_design_psi_derivatives(
     data: ArrayView2<'_, f64>,
     centers: ArrayView2<'_, f64>,
     spec: &ThinPlateBasisSpec,
     identifiability_transform: Option<&Array2<f64>>,
     workspace: &mut BasisWorkspace,
-) -> Result<ScalarDesignPsiDerivatives, BasisError> {
+) -> Result<ImplicitDesignPsiDerivative, BasisError> {
     let z_kernel = thin_plate_kernel_constraint_nullspace(centers, &mut workspace.cache)?;
     let constrained_kernel_cols = z_kernel.ncols();
     let kernel_transform = if let Some(v) = spec.radial_reparam.as_ref() {
@@ -3034,20 +3021,13 @@ pub(crate) fn build_thin_plate_scalar_design_psi_derivatives(
     } else {
         z_kernel
     };
-    let kernel_cols = kernel_transform.ncols();
-    let poly_cols = thin_plate_polynomial_basis_dimension(data.ncols());
-    let p_after_pad = kernel_cols + poly_cols;
-    let p_final = identifiability_transform
-        .map(|zf| zf.ncols())
-        .unwrap_or(p_after_pad);
     build_scalar_design_psi_derivatives_shared(
         data,
         centers,
         None,
-        p_final,
         Some(kernel_transform),
         identifiability_transform.cloned(),
-        poly_cols,
+        thin_plate_polynomial_basis_dimension(data.ncols()),
         RadialScalarKind::ThinPlate {
             length_scale: spec.length_scale,
             dim: data.ncols(),
@@ -3090,7 +3070,7 @@ pub(crate) fn build_thin_plate_basis_log_kappa_derivativeswithworkspace(
     if derivative_spec.radial_reparam.is_none() {
         derivative_spec.radial_reparam = radial_reparam;
     }
-    let scalar = build_thin_plate_scalar_design_psi_derivatives(
+    let design_operator = build_thin_plate_scalar_design_psi_derivatives(
         data,
         centers.view(),
         &derivative_spec,
@@ -3122,19 +3102,11 @@ pub(crate) fn build_thin_plate_basis_log_kappa_derivativeswithworkspace(
         &primarysecond_derivative,
         &nullspacesecond_derivative,
     )?;
-    Ok(BasisPsiDerivativeBundle {
-        first: BasisPsiDerivativeResult {
-            design_derivative: scalar.design_first,
-            penalties_derivative,
-            implicit_operator: None,
-        },
-        second: BasisPsiSecondDerivativeResult {
-            designsecond_derivative: scalar.design_second_diag,
-            penaltiessecond_derivative,
-            implicit_operator: None,
-        },
-        implicit_operator: scalar.implicit_operator,
-    })
+    Ok(BasisPsiDerivativeBundle::operator_backed(
+        design_operator,
+        penalties_derivative,
+        penaltiessecond_derivative,
+    ))
 }
 
 /// Applies a sum-to-zero constraint to a basis matrix for model identifiability.
