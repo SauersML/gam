@@ -1227,52 +1227,27 @@ fn push_factor_level_slope_terms(
     Ok(())
 }
 
+/// A product of numbers and of `pi` or `tau`, such as `24`, `2*pi` or `0.5tau`.
 fn parse_numeric_expr(raw: &str) -> Result<f64, String> {
-    let mut acc = 1.0f64;
-    let normalized = raw.replace(' ', "");
-    if normalized.eq_ignore_ascii_case("none") {
-        return Err("None is not numeric".to_string());
-    }
-    for factor in normalized.split('*') {
-        if factor.is_empty() {
-            return Err(format!("invalid numeric expression '{raw}'"));
-        }
-        let value = if factor.eq_ignore_ascii_case("pi") || factor == "π" {
-            std::f64::consts::PI
-        } else if factor.eq_ignore_ascii_case("tau") || factor == "τ" {
-            std::f64::consts::TAU
-        } else if let Some(prefix) = factor
-            .strip_suffix("pi")
-            .or_else(|| factor.strip_suffix("π"))
-        {
-            let coefficient = if prefix.is_empty() {
-                1.0
-            } else {
-                prefix
-                    .parse::<f64>()
-                    .map_err(|err| format!("invalid numeric expression '{raw}': {err}"))?
-            };
-            coefficient * std::f64::consts::PI
-        } else if let Some(prefix) = factor
-            .strip_suffix("tau")
-            .or_else(|| factor.strip_suffix("τ"))
-        {
-            let coefficient = if prefix.is_empty() {
-                1.0
-            } else {
-                prefix
-                    .parse::<f64>()
-                    .map_err(|err| format!("invalid numeric expression '{raw}': {err}"))?
-            };
-            coefficient * std::f64::consts::TAU
-        } else {
-            factor
-                .parse::<f64>()
-                .map_err(|err| format!("invalid numeric expression '{raw}': {err}"))?
+    use std::f64::consts::{PI, TAU};
+    let mut product = 1.0;
+    for factor in raw.split('*') {
+        let factor = factor.trim().to_ascii_lowercase();
+        let constant = [("pi", PI), ("π", PI), ("tau", TAU), ("τ", TAU)]
+            .into_iter()
+            .find_map(|(name, value)| Some((factor.strip_suffix(name)?.trim(), value)));
+        product *= match constant {
+            Some(("", value)) => value,
+            constant => {
+                let (number, value) = constant.unwrap_or((factor.as_str(), 1.0));
+                let number: f64 = number
+                    .parse()
+                    .map_err(|err| format!("invalid numeric expression '{raw}': {err}"))?;
+                number * value
+            }
         };
-        acc *= value;
     }
-    Ok(acc)
+    Ok(product)
 }
 
 /// An explicit `length_scale=` on a kernel smooth. A typed value must be a
@@ -2936,7 +2911,6 @@ pub(crate) fn build_smooth_basis(
                 ))
                 .to_string());
             }
-            let requested_nullspace_order = parse_duchon_order_opt(options)?;
             // gam#3020 — `length_scale` carries provenance: omitted is the
             // scale-free pure Duchon (no κ), `length_scale=auto` is the hybrid
             // Duchon–Matérn kernel with κ seeded from the data and learned, and
@@ -2949,83 +2923,36 @@ pub(crate) fn build_smooth_basis(
                 options,
                 length_scale.is_some_and(|scale| scale.is_fixed()),
             )?;
-            // Resolve `(nullspace_order, power)`. The default (magic) path is a
-            // structural amplitude/slope/curvature smoother: an affine (`Linear`)
-            // polynomial nullspace and spectral power `s = (d - 1)/2`, giving the
-            // cubic kernel `r^3` in 1D. There is no nullspace-order escalation —
-            // the structural cubic smoother is well-defined for every dimension.
-            //
-            // Explicit `power=...` honors the user's value verbatim against their
-            // requested nullspace order; the kernel validator emits a precise
-            // diagnostic for any inadmissible combination. In the scale-free
-            // (non-hybrid) regime fractional powers are admitted and threaded as
-            // `f64`. The hybrid Duchon-Matérn kernel (`length_scale=Some`) is
-            // restricted to integer powers.
-            let (nullspace_order, power) = match parse_duchon_power_policy(options)? {
-                DuchonPowerPolicy::Explicit(req_power) => {
-                    if length_scale.is_some() && req_power.fract() != 0.0 {
-                        return Err(TermBuilderError::incompatible_config(format!(
-                            "hybrid Duchon-Matern smooth '{}' (length_scale=...) requires an integer power, got power={}; \
-                             drop length_scale to use the scale-free structural kernel with a fractional power.",
-                            vars.join(", "),
-                            req_power,
-                        ))
-                        .to_string());
-                    }
-                    (
-                        requested_nullspace_order.unwrap_or(DuchonNullspaceOrder::Linear),
-                        req_power,
-                    )
+            // The default is the cubic kernel `r^3` in every dimension: an affine null
+            // space and the spectral power `(d - 1)/2`. The hybrid kernel exists for
+            // whole powers only, so it takes the one at or below; that still clears
+            // the existence bound `2(p + s) > d` and the collocation bound `> d + 1`.
+            let (default_order, cubic_power) = crate::basis::duchon_cubic_default(cols.len());
+            let nullspace_order = match option_usize(options, "order")? {
+                None => default_order,
+                Some(0) => DuchonNullspaceOrder::Zero,
+                Some(1) => DuchonNullspaceOrder::Linear,
+                Some(degree) => DuchonNullspaceOrder::Degree(degree),
+            };
+            let power = match option_f64(options, "power")? {
+                None if length_scale.is_some() => cubic_power.floor(),
+                None => cubic_power,
+                Some(power) if power < 0.0 => {
+                    return Err(TermBuilderError::invalid_option(format!(
+                        "Duchon smooth '{}' needs a power of at least 0, got {power}",
+                        vars.join(", ")
+                    ))
+                    .to_string());
                 }
-                DuchonPowerPolicy::CubicStructuralDefault => {
-                    // Magic cubic rule (REQUEST-LAYER default): no explicit power ⇒
-                    // affine null space + fractional spectral power s = (d-1)/2, i.e.
-                    // the Duchon kernel φ(r)=r³ in every dimension. An EXPLICIT
-                    // `power=0` is handled above and is honored as the s=0 Duchon
-                    // kernel (r²·log r ≡ the thin-plate kernel in even d) — the magic
-                    // default lives here, not in the basis builder.
-                    // An explicit `order=` names the polynomial null space; the
-                    // structural default then supplies only the spectral power.
-                    // Taking the whole PAIR from the default discarded a
-                    // caller's `order=` whenever no `power=` accompanied it, so
-                    // `duchon(x, z, order=0)` and `order=2` were parsed,
-                    // validated, and thrown away (#2781's family). `order=1` is
-                    // the default null space, so every shipped
-                    // `duchon(..., order=1)` formula is unaffected.
-                    match length_scale {
-                        None => {
-                            let (default_order, s) = crate::basis::duchon_cubic_default(cols.len());
-                            (requested_nullspace_order.unwrap_or(default_order), s)
-                        }
-                        Some(_) => {
-                            // The hybrid Matérn-blended kernel (`length_scale=Some`)
-                            // requires an INTEGER spectral power `s` (the partial-
-                            // fraction split `1/(ρ^{2p}(κ²+ρ²)^s)` is only defined for
-                            // integer `s`). The fractional cubic default `s=(d-1)/2` is
-                            // a half-integer for even `d`, and the basis builder
-                            // refuses a fractional hybrid power (#3541), so the
-                            // default must name an integer here.
-                            //
-                            // Resolve to the same structural cubic default the
-                            // scale-free path uses (affine `Linear` null space, `r³`
-                            // kernel, fractional power `s = (d-1)/2`) but take the
-                            // largest admissible INTEGER at or below it — `⌊(d-1)/2⌋`.
-                            // For odd `d` this is exactly the cubic power (the hybrid
-                            // default then agrees with the scale-free cubic default);
-                            // for even `d` it is the nearest integer below. Either way
-                            // `p = 2` (affine) gives spectral order
-                            // `2(p+s) = d+3` (odd `d`) or `d+2` (even `d`), which
-                            // clears both kernel existence `2(p+s) > d` and the D1
-                            // collocation floor `2(p+s) > d+1` for every `d ≥ 1`.
-                            let (default_order, s_frac) =
-                                crate::basis::duchon_cubic_default(cols.len());
-                            (
-                                requested_nullspace_order.unwrap_or(default_order),
-                                s_frac.floor(),
-                            )
-                        }
-                    }
+                Some(power) if length_scale.is_some() && power.fract() != 0.0 => {
+                    return Err(TermBuilderError::incompatible_config(format!(
+                        "hybrid Duchon-Matern smooth '{}' (length_scale=...) requires an integer \
+                         power, got power={power}; drop length_scale to use a fractional power",
+                        vars.join(", ")
+                    ))
+                    .to_string());
                 }
+                Some(power) => power,
             };
             let centers_explicit = has_explicit_countwith_basis_alias(options, "centers");
             let polynomial_cols = match nullspace_order {
@@ -4948,90 +4875,6 @@ fn parse_matern_nu(raw: &str) -> Result<MaternNu, String> {
         ))
         .to_string()
     })
-}
-
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub(crate) enum DuchonPowerPolicy {
-    Explicit(f64),
-    /// No explicit `power=` given: defer to the cubic structural default, which
-    /// the builder resolves dimension-aware as `s = (d − 1)/2` (so `φ(r) = r³`
-    /// in every dimension). There is no triple-operator minimum any more.
-    CubicStructuralDefault,
-}
-
-pub(crate) fn parse_duchon_power_policy(
-    options: &BTreeMap<String, String>,
-) -> Result<DuchonPowerPolicy, String> {
-    if let Some(raw_nu) = options.get("nu") {
-        return Err(TermBuilderError::incompatible_config(format!(
-            "Duchon smooths use power=<number>, not nu='{}'. Use power=1.5, power=2, etc.",
-            raw_nu
-        ))
-        .to_string());
-    }
-    // `p` is the Duchon whitelist's alias of `power` and was read nowhere, so
-    // `duchon(x, z, p=2)` was accepted and silently used the structural default
-    // (#2781's family).
-    match options.get("power") {
-        Some(raw) => {
-            let value = raw.parse::<f64>().map_err(|err| {
-                TermBuilderError::invalid_option(format!(
-                    "invalid Duchon power '{}'; expected a non-negative number such as power=1.5 or power=2: {}",
-                    raw, err
-                ))
-                .to_string()
-            })?;
-            if !value.is_finite() || value < 0.0 {
-                return Err(TermBuilderError::invalid_option(format!(
-                    "invalid Duchon power '{}'; expected a finite non-negative number such as power=1.5 or power=2",
-                    raw
-                ))
-                .to_string());
-            }
-            Ok(DuchonPowerPolicy::Explicit(value))
-        }
-        None => Ok(DuchonPowerPolicy::CubicStructuralDefault),
-    }
-}
-
-/// Like [`parse_duchon_order`] but reports ABSENCE, so a caller whose default
-/// happens to equal `Linear` can still tell "the user named the affine null
-/// space" apart from "the user named nothing". The `duchon` arm needs that
-/// distinction: its structural cubic default supplies a jointly chosen
-/// `(order, power)` PAIR, and it used to take the order from that pair even
-/// when the caller had named one (#2781's family) — contradicting this module's
-/// own contract that "an explicit `order=0` still selects the constant-only
-/// space".
-pub(crate) fn parse_duchon_order_opt(
-    options: &BTreeMap<String, String>,
-) -> Result<Option<DuchonNullspaceOrder>, String> {
-    if !options.contains_key("order") {
-        return Ok(None);
-    }
-    parse_duchon_order(options).map(Some)
-}
-
-pub(crate) fn parse_duchon_order(
-    options: &BTreeMap<String, String>,
-) -> Result<DuchonNullspaceOrder, String> {
-    // `nullspace_order` is the whitelist's alias of `order` and was read
-    // nowhere (#2781's family).
-    match options.get("order") {
-        // Structural cubic Duchon is affine-by-default: an unspecified order is
-        // the `Linear` (constant + linear) null space, matching the magic
-        // default. An explicit `order=0` still selects the constant-only space.
-        None => Ok(DuchonNullspaceOrder::Linear),
-        Some(raw) => match raw.parse::<usize>() {
-            Ok(0) => Ok(DuchonNullspaceOrder::Zero),
-            Ok(1) => Ok(DuchonNullspaceOrder::Linear),
-            Ok(other) => Ok(DuchonNullspaceOrder::Degree(other)),
-            Err(_) => Err(TermBuilderError::invalid_option(format!(
-                "invalid Duchon order '{}'; expected a non-negative integer such as order=0, order=1, or order=2",
-                raw
-            ))
-            .to_string()),
-        },
-    }
 }
 
 #[cfg(test)]

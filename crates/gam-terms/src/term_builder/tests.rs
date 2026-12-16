@@ -4457,41 +4457,6 @@ fn a_continuous_by_tensor_keeps_its_constant_in_the_penalised_block() {
 }
 
 #[test]
-fn parse_duchon_order_accepts_supportedvalues() {
-    let options = BTreeMap::new();
-    assert_eq!(
-        parse_duchon_order(&options)
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "default Duchon order", e)),
-        DuchonNullspaceOrder::Linear
-    );
-
-    let mut linear = BTreeMap::new();
-    linear.insert("order".to_string(), "1".to_string());
-    assert_eq!(
-        parse_duchon_order(&linear)
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "linear Duchon order", e)),
-        DuchonNullspaceOrder::Linear
-    );
-}
-
-#[test]
-fn parse_duchon_order_accepts_higher_polynomial_degrees_and_rejects_malformedvalues() {
-    let mut quadratic = BTreeMap::new();
-    quadratic.insert("order".to_string(), "2".to_string());
-    assert_eq!(
-        parse_duchon_order(&quadratic)
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "quadratic Duchon order", e)),
-        DuchonNullspaceOrder::Degree(2)
-    );
-
-    let mut malformed = BTreeMap::new();
-    malformed.insert("order".to_string(), "linear".to_string());
-    let malformed_err =
-        parse_duchon_order(&malformed).expect_err("malformed Duchon order should fail");
-    assert!(malformed_err.contains("invalid Duchon order"));
-}
-
-#[test]
 fn pilot_internal_knots_follow_the_resolution_rate_not_a_fixed_cap() {
     // The pilot open cubic basis is the order-2 null space plus the penalized
     // resolution rank `⌈n^{1/3}⌉` of the roughest admissible truth (the
@@ -6461,4 +6426,55 @@ fn endpoint_conditions_are_read_per_end() {
     }
     let error = build_wrapping("y ~ te(x, z, bc=clamped)").expect_err("a tensor has no ends");
     assert!(error.contains("no end conditions"), "{error}");
+}
+
+#[test]
+fn a_duchon_smooth_takes_its_order_and_power_or_the_cubic_kernel() {
+    let built = |formula: &str| match build_wrapping(formula) {
+        Ok(SmoothBasisSpec::Duchon { spec, .. }) => (spec.nullspace_order, spec.power),
+        other => panic!("{formula}: {other:?}"),
+    };
+    use DuchonNullspaceOrder::{Degree, Linear, Zero};
+    for (options, expected) in [
+        ("", (Linear, 0.5)),
+        (", order=0", (Zero, 0.5)),
+        (", order=2", (Degree(2), 0.5)),
+        (", power=0", (Linear, 0.0)),
+        (", order=1, power=1.5", (Linear, 1.5)),
+        (", length_scale=auto", (Linear, 0.0)),
+        (", length_scale=auto, power=1", (Linear, 1.0)),
+    ] {
+        let formula = format!("y ~ duchon(x, z{options})");
+        assert_eq!(built(&formula), expected, "{formula}");
+    }
+    for (options, expected) in [
+        ("order=linear", "order=linear"),
+        ("power=-1", "at least 0"),
+        ("power=fast", "power=fast"),
+        ("length_scale=auto, power=1.5", "requires an integer power"),
+        ("nu=1.5", "does not accept option `nu`"),
+    ] {
+        let error = build_wrapping(&format!("y ~ duchon(x, z, {options})")).expect_err(options);
+        assert!(error.contains(expected), "{options}: {error}");
+    }
+}
+
+#[test]
+fn a_numeric_option_may_be_a_product_with_pi_or_tau() {
+    use std::f64::consts::{PI, TAU};
+    for (raw, expected) in [
+        ("24", 24.0),
+        ("-1.5e2", -150.0),
+        ("pi", PI),
+        ("2*pi", TAU),
+        ("2 * PI", TAU),
+        ("0.5tau", PI),
+        ("3 π", 3.0 * PI),
+        ("τ*2", 2.0 * TAU),
+    ] {
+        assert_eq!(parse_numeric_expr(raw), Ok(expected), "{raw}");
+    }
+    for raw in ["", "2*", "none", "banana", "2+pi", "xpi"] {
+        assert!(parse_numeric_expr(raw).is_err(), "{raw}");
+    }
 }
