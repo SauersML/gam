@@ -65,8 +65,6 @@ pub enum CovarianceSource {
     Conditional,
     /// Bayesian covariance including smoothing-parameter uncertainty (`Vp`).
     SmoothingCorrected,
-    /// Frequentist sandwich covariance (`Ve`).
-    Frequentist,
 }
 
 impl fmt::Display for CovarianceSource {
@@ -74,7 +72,6 @@ impl fmt::Display for CovarianceSource {
         formatter.write_str(match self {
             Self::Conditional => "conditional",
             Self::SmoothingCorrected => "smoothing-corrected",
-            Self::Frequentist => "frequentist",
         })
     }
 }
@@ -124,7 +121,6 @@ fn covariance_by_source(fit: &UnifiedFitResult, source: CovarianceSource) -> Opt
     match source {
         CovarianceSource::Conditional => fit.beta_covariance(),
         CovarianceSource::SmoothingCorrected => fit.beta_covariance_corrected(),
-        CovarianceSource::Frequentist => fit.beta_covariance_ve(),
     }
 }
 

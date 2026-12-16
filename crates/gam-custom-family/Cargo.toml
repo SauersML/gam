@@ -7,8 +7,8 @@ license = "AGPL-3.0-or-later"
 repository = "https://github.com/SauersML/gam"
 rust-version = "1.97"
 
-[lints.rust]
-warnings = "deny"
+[lints]
+workspace = true
 
 
 [dependencies]

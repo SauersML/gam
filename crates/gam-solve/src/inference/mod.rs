@@ -8,9 +8,6 @@ pub mod alo;
 /// `compare_models` ranking.
 pub mod information_criteria;
 
-/// Closed-form Pólya–Gamma moments (#1016), pure functions of `(b, c)`.
-pub mod pg_moments;
-
 /// Closed-form Riesz representers and one-step debiasing for linear functionals
 /// of a fitted smooth.
 pub mod riesz;

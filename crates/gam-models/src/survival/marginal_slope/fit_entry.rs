@@ -288,8 +288,7 @@ fn solve_once(
         time_wiggle_ncols,
         score_warp_runtime: extra.score_warp.map(|warp| warp.runtime),
         link_dev_runtime: extra.link_dev.map(|deviation| deviation.runtime),
-        influence_absorber_width: extra.influence.as_ref().map(|columns| columns.ncols()),
-        influence_absorber_design: extra.influence,
+        cross_block_warnings: extra.dropped,
     };
     Ok(SolvedFit::Fitted(Box::new(result), missed_anchors))
 }

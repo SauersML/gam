@@ -37,7 +37,6 @@
 
 use gam::basis::{
     CenterStrategy, DuchonBasisSpec, DuchonNullspaceOrder, DuchonOperatorPenaltySpec,
-    duchon_max_active_operator_derivative_order, resolve_duchon_orders,
 };
 use gam::estimate::{FitOptions, UnifiedFitResult};
 use gam::smooth::{
@@ -139,13 +138,6 @@ fn add_noise(y_true: &Array1<f64>, seed: u64) -> Array1<f64> {
 }
 
 fn duchon_aniso_pc_spec() -> TermCollectionSpec {
-    let operator_penalties = DuchonOperatorPenaltySpec::default();
-    let (nullspace_order, power) = resolve_duchon_orders(
-        PC_DIM,
-        DuchonNullspaceOrder::Linear,
-        duchon_max_active_operator_derivative_order(&operator_penalties),
-        Some(HYBRID_LENGTH_SCALE),
-    );
     TermCollectionSpec {
         linear_terms: vec![],
         random_effect_terms: vec![],
@@ -162,11 +154,13 @@ fn duchon_aniso_pc_spec() -> TermCollectionSpec {
                     length_scale: Some(gam::basis::MaternLengthScale::auto_resolved(
                         HYBRID_LENGTH_SCALE,
                     )),
-                    power: power as f64,
-                    nullspace_order,
+                    // The smallest power whose kernel has the first derivatives that the
+                    // default penalties need: 2·(2 + power) > PC_DIM + 1.
+                    power: 1.0,
+                    nullspace_order: DuchonNullspaceOrder::Linear,
                     identifiability: gam::basis::SpatialIdentifiability::default(),
                     aniso_log_scales: Some(vec![0.0; PC_DIM]),
-                    operator_penalties,
+                    operator_penalties: DuchonOperatorPenaltySpec::default(),
                     periodic: None,
                     boundary: gam::basis::OneDimensionalBoundary::Open,
                 },

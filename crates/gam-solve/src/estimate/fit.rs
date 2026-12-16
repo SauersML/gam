@@ -99,6 +99,7 @@ fn fit_penalized_design(
         offset,
         specs,
         heuristic_log_lambdas,
+        opts.preliminary,
         &ExternalOptimOptions {
             sas_link: effective_sas_link_for_family(&family, opts.sas_link),
             family,
@@ -113,7 +114,6 @@ fn fit_penalized_design(
             linear_constraints: opts.linear_constraints.clone(),
             firth_bias_reduction: Some(opts.firth_bias_reduction),
             rho_prior: opts.rho_prior.clone(),
-            persistent_warm_start_store: opts.persistent_warm_start_store.clone(),
         },
     )?;
     let mut fit = UnifiedFitResult::try_from_parts(UnifiedFitResultParts {
@@ -137,7 +137,6 @@ fn fit_penalized_design(
         reml_score: result.reml_score,
         stable_penalty_term: result.stable_penalty_term,
         penalized_objective: result.reml_score,
-        used_device: result.used_device,
         outer_iterations: result.iterations,
         outer_converged: result.outer_converged,
         outer_gradient_norm: Some(result.finalgrad_norm),

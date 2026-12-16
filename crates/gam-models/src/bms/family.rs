@@ -31,12 +31,6 @@ pub(super) struct BernoulliMarginalSlopeFamily {
     /// runs pick up the caller's analytic-operator preference instead of an
     /// inline default.
     pub(super) policy: gam_runtime::resource::ResourcePolicy,
-    /// Fit-lifetime byte-limited LRU for de-nested cubic cell moments. The key
-    /// is the exact bit pattern of `(c0, c1, c2, c3, left, right)`, so reuse
-    /// across PIRLS cycles is safe only for byte-identical cells while LRU
-    /// eviction never changes numerical results.
-    pub(super) cell_moment_lru: Arc<exact_kernel::CellMomentLruCache>,
-    pub(super) cell_moment_cache_stats: Arc<exact_kernel::CellMomentCacheStats>,
     /// Per-row warm-start cache for the scalar intercept root-finder
     /// (`solve_row_intercept_base`). The intercept `a` is solved per row at
     /// every inner PIRLS iteration; without a warm start, each call burns
@@ -96,15 +90,8 @@ impl BmsSearchMember {
     }
 }
 
-/// Number of outer-gradient evaluations the auto-subsample schedule
-/// spends in Phase 1 (stratified subsample, ≈ 1 % gradient noise).
-/// After this many calls the family reverts to full data for all
-/// remaining outer evaluations, so BFGS/ARC can drive `‖∇‖` below the
-/// user's tight `outer_tol`. The budget is sized so that BFGS can
-/// reduce a generic ρ-gradient by ≈ 2–3 decades in Phase 1 (typical
-/// L-BFGS rate of one decade per ~5 iterations on a noisy gradient,
-/// stalling at the noise floor) before switching to exact Phase-2
-/// polish.
+/// A solved row intercept with its derivatives in the primaries, from which the next
+/// solve predicts its root.
 #[derive(Clone)]
 pub(super) struct BernoulliInterceptPredictorWarmStart {
     pub(super) intercept: f64,
@@ -118,9 +105,8 @@ pub(super) struct BernoulliInterceptPredictorWarmStart {
 /// the per-row state that uniquely determines the intercept root. Reads return
 /// `Some(a)` only when the caller's tag matches the stored tag AND the stored
 /// value is finite. This makes the cache transactional with respect to
-/// trust-region trials and subsampled probes: a rejected trial at β_A and an
-/// accepted full-data eval at β_B key under distinct tags, so writes from one
-/// cannot poison reads from the other.
+/// trust-region trials: a rejected trial at β_A and an accepted evaluation at β_B
+/// key under distinct tags, so writes from one cannot poison reads from the other.
 ///
 /// The "never written" sentinel is `beta_tag == 0`. Tag helpers
 /// (`hash_intercept_warm_start_key_*`) remap `0` to `1` so the sentinel can
@@ -186,31 +172,6 @@ impl BernoulliInterceptWarmStartCache {
             tag_slot.store(0, Ordering::Release);
             value_slot.store(value.to_bits(), Ordering::Relaxed);
             tag_slot.store(beta_tag, Ordering::Release);
-        }
-    }
-
-    /// CAS-install `(value, beta_tag)` into a slot only if the tag slot is
-    /// still the "never written" sentinel (`0`). Returns `Ok(())` if the seed
-    /// was installed, `Err(prev_tag)` if some prior write already populated
-    /// the slot (in which case the caller should keep the existing entry).
-    #[inline]
-    pub(super) fn compare_exchange_unseeded(
-        &self,
-        row: usize,
-        value: f64,
-        beta_tag: u64,
-    ) -> Result<(), u64> {
-        let value_slot = self.intercept_value.get(row).ok_or(0u64)?;
-        let tag_slot = self.intercept_tag.get(row).ok_or(0u64)?;
-        match tag_slot.compare_exchange(0, beta_tag, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => {
-                // We own the tag; publish the value. A late reader that loads
-                // `tag == beta_tag` and then `value == NaN` will reject via
-                // `is_finite()` and fall back to the closed-form seed.
-                value_slot.store(value.to_bits(), Ordering::Relaxed);
-                Ok(())
-            }
-            Err(prev) => Err(prev),
         }
     }
 
@@ -691,24 +652,3 @@ pub(super) fn append_deviation_function_penalty(
     block.nullspace_dims.push(nullity);
     Ok(())
 }
-
-// Cross-block identifiability for the BMS family's parametric and flex
-// blocks. Each deviation block's basis is individually orthogonal to its
-// own smoothness-penalty null space (`smoothness_nullspace_orthogonal_complement`
-// inside `DeviationRuntime::try_new`), but that only makes each block
-// identifiable in isolation. Two flex blocks of overlapping argument
-// classes (or a flex block whose column span at training rows reproduces
-// parametric features) leave a near-null direction in the joint penalised
-// Hessian: a linear combination of `β` across blocks produces zero net
-// η-contribution at training rows yet costs only the (penalised) basis
-// norm. Newton steps blow up along that direction and the inner solver
-// either drifts indefinitely along the null mode or, at large scale,
-// breaks the constrained QP active-set iteration once `W = p(1−p)` further
-// degrades the data Hessian.
-//
-// The fix is the standard GAM identifiability convention (Wood, §5.4 / mgcv
-// `gam.side`) for a union of anchors: with the anchors stacked into `A` and
-// `P_A^{(W)} = A (AᵀWA)⁻¹ AᵀW`, a later block `C` keeps the directions `V` whose
-// residual `(I − P_A^{(W)}) C V` stands above the numerical noise floor. The
-// test is on that residual: `null(AᵀC) = ∅` does not imply `span(C) ⊆ span(A)`
-// (`A = e₁`, `C = e₁ + e₂`). See `install_bms_flex_block_on_total_jacobian`.

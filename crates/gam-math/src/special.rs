@@ -7,6 +7,11 @@
 use crate::double_double::{DoubleDouble, accurate_sum, push_product_parts};
 use crate::roundoff::{UNIT_ROUNDOFF, accumulation_growth, inflated};
 
+pub use crate::polygamma::{
+    digamma, ln_gamma_binet_remainder, ln_gamma_shift_gap, pentagamma, polygamma_shift_gap_stack,
+    polygamma_stack, stirling_gap, stirling_gap_stack, tetragamma, trigamma,
+};
+
 /// Numerically stable `C(n,k) = n! / (k!·(n−k)!)` as `f64`.  Uses the
 /// symmetry `C(n,k) = C(n, n−k)` to keep the loop count `min(k, n−k)`
 /// and the multiplicative recurrence `C(n,j+1) = C(n,j)·(n−j)/(j+1)`,
@@ -473,118 +478,6 @@ pub fn bessel_i0_log_and_ratio(eta: f64) -> (f64, f64) {
     (eta.abs() + centered_log_i0, ratio)
 }
 
-/// Digamma `ψ(x) = d/dx ln Γ(x)`, for `x > 0`; `NaN` otherwise.
-///
-/// These polygamma functions are the workspace's one implementation. Each
-/// evaluates the same kernel as [`polygamma_stack`] and the `jet_tower` derivative
-/// stacks, so a scalar value and the matching stack entry are bit-identical. The
-/// kernel walks the recurrence `ψ(x) = ψ(x+1) − 1/x` up to `x ≥ 20`, then sums the
-/// Bernoulli asymptotic series through `B₂₀`, where truncation sits far below
-/// `f64` rounding.
-#[inline]
-pub fn digamma(x: f64) -> f64 {
-    crate::jet_tower::digamma_positive(x)
-}
-
-/// Trigamma `ψ₁(x) = d²/dx² ln Γ(x)`, for `x > 0`; `NaN` otherwise. Same kernel
-/// and stack identity as [`digamma`].
-#[inline]
-pub fn trigamma(x: f64) -> f64 {
-    crate::jet_tower::polygamma_positive::<1>(x)
-}
-
-/// Tetragamma `ψ₂(x) = d³/dx³ ln Γ(x)`, for `x > 0`; `NaN` otherwise. Same
-/// kernel and stack identity as [`digamma`].
-#[inline]
-pub fn tetragamma(x: f64) -> f64 {
-    crate::jet_tower::polygamma_positive::<2>(x)
-}
-
-/// Pentagamma `ψ₃(x) = d⁴/dx⁴ ln Γ(x)`, for `x > 0`; `NaN` otherwise. Same
-/// kernel and stack identity as [`digamma`].
-#[inline]
-pub fn pentagamma(x: f64) -> f64 {
-    crate::jet_tower::polygamma_positive::<3>(x)
-}
-
-/// `[ψ(x), ψ₁(x), …]` through the first `orders` entries (at most five), zero past
-/// them; for `x ≤ 0` or non-finite `x` those entries are `NaN`.
-///
-/// One walk of the recurrence serves every order: each step divides once, where
-/// the per-order scalars divide once each. A row that needs several derivatives of
-/// `ln Γ` at one argument reads them here. Entry `k` is bit-identical to the
-/// scalar of that order.
-#[inline]
-pub fn polygamma_stack(x: f64, orders: usize) -> [f64; 5] {
-    crate::jet_tower::polygamma_positive_stack(x, orders)
-}
-
-/// `[ψ(x+½) − ψ(x), ψ₁(x+½) − ψ₁(x), …]` through the first `orders` entries (at
-/// most five), zero past them; for `x ≤ 0` or non-finite `x` those entries are
-/// `NaN`.
-///
-/// Each gap is accurate to a few ulps relative at every `x`, where the
-/// difference of two [`polygamma_stack`] values cancels: it keeps about seven
-/// digits of the digamma gap at `x = 2.5·10⁷`. Half-shifted polygamma gaps are
-/// the `ν`-derivatives of the Student-t normalizer `lgΓ((ν+1)/2) − lgΓ(ν/2)`.
-#[inline]
-pub fn polygamma_half_shift_gap_stack(x: f64, orders: usize) -> [f64; 5] {
-    crate::jet_tower::polygamma_half_shift_gap_stack(x, orders)
-}
-
-/// `[ψ(x+s) − ψ(x), ψ₁(x+s) − ψ₁(x), …]` through the first `orders` entries (at
-/// most five), zero past them; for `x ≤ 0`, non-finite `x`, or a shift that is
-/// negative or non-finite those entries are `NaN`.
-///
-/// Each gap is accurate to a few ulps relative at every `x` and shift, where the
-/// difference of two [`polygamma_stack`] values loses about `log₂(x/s)` bits.
-/// Integer-shifted gaps are the `θ`-derivatives of the negative-binomial
-/// normalizer `ln Γ(θ + y) − ln Γ(θ)`, which cancel toward the Poisson limit.
-#[inline]
-pub fn polygamma_shift_gap_stack(x: f64, shift: f64, orders: usize) -> [f64; 5] {
-    crate::jet_tower::polygamma_shift_gap_stack(x, shift, orders)
-}
-
-/// `ln Γ(x + s) − ln Γ(x)` for `x > 0` and finite `s ≥ 0` (`NaN` otherwise).
-/// Two separate `ln Γ` values of size `x ln x` would leave an `x ln x · ε`
-/// error; this is within a few ulps of `max(|gap|, 1)` at `x ≥ 20` and about
-/// `10⁻¹⁴ · max(|gap|, 1)` below it.
-#[inline]
-pub fn ln_gamma_shift_gap(x: f64, shift: f64) -> f64 {
-    crate::jet_tower::ln_gamma_shift_gap(x, shift)
-}
-
-/// Binet's remainder `r(x) = lnΓ(x) − (x − ½) ln x + x − ½ ln 2π` of Stirling's
-/// formula, for `x > 0`; `NaN` otherwise. Correct to a few ulps relative at every
-/// `x`, where `lnΓ(x) − (x − ½) ln x + x` cancels `O(x ln x)` magnitudes down to
-/// `r(x) ≈ 1/(12x)`.
-#[inline]
-pub fn ln_gamma_binet_remainder(x: f64) -> f64 {
-    crate::jet_tower::ln_gamma_binet_remainder(x)
-}
-
-/// The Stirling gap `g(x) = x ln x − x − lnΓ(x) = ½ ln x − ½ ln 2π − r(x)` for
-/// `x > 0`, `NaN` otherwise; correct to a few ulps of `½|ln x| + ½ ln 2π + r(x)`,
-/// where forming it from `lnΓ` cancels `O(x ln x)` magnitudes.
-#[inline]
-pub fn stirling_gap(x: f64) -> f64 {
-    crate::jet_tower::stirling_gap(x)
-}
-
-/// `[g′(x), g″(x), …]` of the Stirling gap `g(x) = x ln x − x − lnΓ(x)` through
-/// the first `orders` entries (at most five), zero past them; for `x ≤ 0` or
-/// non-finite `x` those entries are `NaN`. Entry `m` is `D^m ln x − ψ_m(x)`,
-/// laid out as [`polygamma_stack`] lays out `ψ_m`.
-///
-/// Where a likelihood carries `x ln x − x − lnΓ(x)` (the Gamma shape, the Beta
-/// precision), its derivatives formed from [`polygamma_stack`] cancel
-/// `O(x^{−m})` magnitudes down to `O(x^{−m−1})`; here every entry is correct to
-/// a few ulps relative.
-#[inline]
-pub fn stirling_gap_derivative_stack(x: f64, orders: usize) -> [f64; 5] {
-    crate::jet_tower::stirling_gap_derivative_stack(x, orders)
-}
-
 /// Gauss-Legendre nodes and weights on `[-1, 1]` for `n` points, computed via
 /// Newton iteration on the Legendre-polynomial roots (Bonnet's three-term
 /// recurrence, cosine initial guess). Returns `(nodes, weights)` with nodes
@@ -990,29 +883,63 @@ pub fn expm1_minus_x(x: f64) -> f64 {
     }
 }
 
-/// `ln(1 + x) − x`, the second-order remainder of the logarithm, with the
-/// same small-argument series treatment as [`expm1_minus_x`].
+/// `ln(1 + x) − x`, the second-order remainder of the logarithm.
+///
+/// With `u = x/(2 + x)`, `ln(1 + x) = 2 atanh(u)` and `2u − x = −x u`, so the
+/// remainder is `−u (x − 2(atanh(u)/u − 1))`. For `|x| ≤ 1/2` that is
+/// [`atanh_excess`] at `u² ≤ 1/9`, whose double is below a sixth of `|x|`: nothing
+/// cancels. Beyond it `ln_1p` is accurate on its own.
 #[inline]
 pub fn log1p_minus_x(x: f64) -> f64 {
+    ln_1p_and_remainder(x).1
+}
+
+/// `(ln(1 + x), ln(1 + x) − x)` for one logarithm or one series; see
+/// [`log1p_minus_x`]. In the series branch the remainder is at most `0.4 |x|`, so
+/// adding it to `x` is accurate.
+#[inline]
+pub fn ln_1p_and_remainder(x: f64) -> (f64, f64) {
     if x.is_nan() || x == f64::INFINITY {
-        return -x;
+        return (x, -x);
     }
     if x.abs() > 0.5 {
-        return x.ln_1p() - x;
+        let log = x.ln_1p();
+        return (log, log - x);
     }
-    let mut power = x * x;
-    let mut sign = -1.0;
-    let mut k = 2.0;
-    let mut sum = sign * power / k;
-    loop {
-        power *= x;
-        sign = -sign;
-        k += 1.0;
-        let next = sum + sign * power / k;
-        if next == sum {
-            return next;
+    let u = x / (2.0 + x);
+    let remainder = -u * (x - 2.0 * atanh_excess(u * u));
+    (x + remainder, remainder)
+}
+
+/// `atanh(√z)/√z − 1 = Σ_{j≥1} z^j/(2j + 1)` for `0 ≤ z ≤ 1/9`.
+///
+/// Every term is positive. The terms past `j = 16` add at most
+/// `z^17/(35(1 − z))`, below half a unit roundoff of the sum, which is at least
+/// `z/3`. The sixteen kept terms are summed in Estrin's order, whose dependency
+/// chain is four steps long where Horner's is sixteen. Up to `z = 1/81` the
+/// terms past `j = 8` add at most `z^9/(19(1 − z))`, below one unit roundoff,
+/// and are left out.
+#[inline(always)]
+pub(crate) fn atanh_excess(z: f64) -> f64 {
+    const TERMS: [f64; 16] = {
+        let mut terms = [0.0; 16];
+        let mut index = 0;
+        while index < terms.len() {
+            terms[index] = 1.0 / (2 * index + 3) as f64;
+            index += 1;
         }
-        sum = next;
+        terms
+    };
+    let z2 = z * z;
+    let z4 = z2 * z2;
+    let z8 = z4 * z4;
+    let pair = |i: usize| TERMS[i] + TERMS[i + 1] * z;
+    let quad = |i: usize| pair(i) + pair(i + 2) * z2;
+    let octet = |i: usize| quad(i) + quad(i + 4) * z4;
+    if z <= 1.0 / 81.0 {
+        z * octet(0)
+    } else {
+        z * (octet(0) + octet(8) * z8)
     }
 }
 
@@ -1226,6 +1153,24 @@ mod exponential_family_kernel_tests {
             }
             let difference = log_exprel(x) - log_exprel(-x);
             assert!((difference / x - 1.0).abs() < 4.0 * f64::EPSILON);
+        }
+    }
+
+    /// `ln(1 + x) − x` against 70-digit values across the series branch, at both of
+    /// its ends (`u² = 1/9` at `x = −1/2`) and where `ln(1 + x)` cancels against `x`.
+    #[test]
+    fn log1p_minus_x_matches_high_precision_references() {
+        for (x, reference) in [
+            (-0.5_f64, -1.9314718055994530942e-1),
+            (-0.25, -3.7682072451780927439e-2),
+            (-0.001, -5.0033358353350016382e-7),
+            (1e-09, -4.9999999966666672920e-19),
+            (0.125, -7.2169643436165454612e-3),
+            (0.375, -5.6546268881465384190e-2),
+            (0.5, -9.4534891891835618022e-2),
+        ] {
+            let relative = ((log1p_minus_x(x) - reference) / reference).abs();
+            assert!(relative <= 4.0 * f64::EPSILON, "x={x:e}: relative error {relative:e}");
         }
     }
 
@@ -2013,7 +1958,7 @@ mod tests {
     /// true of the copies this replaces only to their own `1e-10`.
     #[test]
     fn polygamma_family_is_seamless_and_mutually_consistent() {
-        for threshold in [8.0_f64, 10.0, 20.0] {
+        for threshold in [8.0_f64, 13.0, 20.0] {
             let delta = 1.0e-11 * threshold;
             for f in [digamma as fn(f64) -> f64, trigamma, tetragamma, pentagamma] {
                 let below = f(threshold - delta);
@@ -2073,7 +2018,7 @@ mod tests {
     fn polygamma_stack_entries_are_the_scalars_bit_for_bit() {
         let scalars: [fn(f64) -> f64; 4] = [digamma, trigamma, tetragamma, pentagamma];
         for x in [
-            1e-8_f64, 0.01, 0.135, 0.5, 1.0, 1.4616321449683622, 3.5, 7.4, 19.999, 20.0, 20.001,
+            1e-8_f64, 0.01, 0.135, 0.5, 1.0, 1.4616321449683622, 3.5, 7.4, 12.999, 13.0, 13.001,
             100.0, 1e15,
         ] {
             // Opaque to the optimizer, so neither side is folded at compile time.

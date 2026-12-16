@@ -1299,3 +1299,70 @@ fn every_multistart_lane_runs_on_a_pool_worker_3466() {
         );
     }
 }
+
+/// Two wells on `[−8, 8]`, `V = −exp(−(ρ − 3)²/2) − 2·exp(−(ρ + 5)²/2)`, with the exact
+/// curvature, so a search that ends in the upper one certifies a true local minimum.
+fn two_wells(rho: f64) -> OuterEval {
+    let (mut cost, mut slope, mut bend) = (0.0, 0.0, 0.0);
+    for (depth, centre) in [(1.0, 3.0), (2.0, -5.0)] {
+        let at: f64 = rho - centre;
+        let well = depth * (-at * at / 2.0).exp();
+        cost -= well;
+        slope += at * well;
+        bend += (1.0 - at * at) * well;
+    }
+    OuterEval {
+        cost,
+        gradient: array![slope],
+        hessian: HessianValue::Dense(array![[bend]]),
+        inner_beta_hint: None,
+    }
+}
+
+fn search_two_wells(start: f64) -> Result<OuterResult, EstimationError> {
+    let problem = OuterProblem::new(1)
+        .with_gradient(Derivative::Analytic)
+        .with_hessian(DeclaredHessianForm::Dense)
+        .with_problem_size(300, 1)
+        .with_initial_rho(array![start])
+        .with_bounds(array![-8.0], array![8.0]);
+    let mut obj = problem.build_objective(
+        (),
+        |_: &mut (), theta: &Array1<f64>| Ok(two_wells(theta[0]).cost),
+        |_: &mut (), theta: &Array1<f64>| Ok(two_wells(theta[0])),
+        None::<fn(&mut ())>,
+        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
+    );
+    problem.run(&mut obj, "two wells")
+}
+
+/// A face below a certified minimum proves a lower basin, and the optimum of the search
+/// from there is published. A face above it starts no search (#1561).
+#[test]
+fn a_face_below_a_certified_minimum_publishes_the_basin_it_leads_to_1561() {
+    use crate::model_types::FaceSearch;
+    for (face, optimum, searched) in [(-6.0, -5.0, true), (0.0, 3.0, false)] {
+        let first = search_two_wells(2.5).expect("the first search");
+        assert!((first.rho[0] - 3.0).abs() < 0.01, "the first search ends at {}", first.rho[0]);
+        let (published, probe) = probe_face_for_a_lower_basin(
+            &mut (),
+            first,
+            array![face],
+            |_, rho| Ok(two_wells(rho[0]).cost),
+            |_, start| search_two_wells(start[0]),
+        )
+        .expect("the probe");
+        let second = probe.expect("a certified search is probed").second_search;
+        assert_eq!(
+            matches!(second, FaceSearch::Certified { published: true, .. }),
+            searched,
+            "from the face {face}: {second:?}"
+        );
+        assert_eq!(second == FaceSearch::NotRun, !searched, "from the face {face}: {second:?}");
+        assert!(
+            (published.rho[0] - optimum).abs() < 0.01,
+            "from the face {face}: published {}",
+            published.rho[0]
+        );
+    }
+}

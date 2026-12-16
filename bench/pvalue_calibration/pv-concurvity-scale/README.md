@@ -139,11 +139,10 @@ anti-conservativeness. Fit time is 0.66 s at 1e4 and 14.5 s at 1e5.
      `aic_corrected_unavailable`.
 
 Regression tests:
-- `tests/test_summary_pvalue_weights_and_location_scale.py` (each test fails
-  on main and passes here):
-  - Poisson integer weights vs duplicated rows;
-  - binomial trials vs expanded Bernoulli rows (edf, ref_df, χ², p to rel 1e-5);
-  - the location-scale table.
+- `a_weight_and_equal_rows_give_the_same_table` in
+  `tests/inference/misc/term_p_values.rs`: Poisson weights and binomial trials
+  vs equal rows (edf, ref_df, χ², p to rel 1e-5).
+- `tests/test_summary_report.py`: the location-scale table.
 - The Rust unit tests in `smooth_term_summary.rs`:
   - the statistic is invariant to the centering;
   - a design without a single intercept column keeps its Gram.
@@ -153,7 +152,7 @@ Regression tests:
 
 For the Gaussian family a weight is an inverse-variance prior weight, and σ̂²
 uses the row count (#1617 / #1618,
-`tests/weighted_gaussian_is_prior_weight_not_frequency_weight_test.py`). So a
+`tests/basis_smooth/smooths/fit_symmetries.rs`). So a
 weighted Gaussian fit deliberately does *not* reproduce the duplicated-rows
 standard errors. The exact weights-equal-duplicates identity is therefore
 asserted only for the fixed-dispersion families (Poisson, binomial).

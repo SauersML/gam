@@ -155,18 +155,6 @@ impl FitConfig {
         policy
     }
 
-    /// Opt in to cross-process warm starts at the exact supplied root.
-    ///
-    /// The path is neither canonicalized nor relocated through temp/cache
-    /// discovery. Opening remains lazy until a real fit performs its first
-    /// persistence operation.
-    pub fn with_persistent_warm_start_root(mut self, root: impl Into<std::path::PathBuf>) -> Self {
-        self.persistent_warm_start_store = Some(
-            gam_solve::persistent_warm_start::configured_store(root.into()),
-        );
-        self
-    }
-
     /// Normalize and validate the canonical configuration contract.
     ///
     /// CLI and JSON layers translate syntax only. Model-family legality and
@@ -280,14 +268,6 @@ impl FitConfig {
                 );
             }
         }
-        if self
-            .persistent_warm_start_store
-            .as_ref()
-            .is_some_and(|store| store.root().as_os_str().is_empty())
-        {
-            return Err("persistent_warm_start_root must not be empty".to_string());
-        }
-
         self.frailty.validate().map_err(|error| error.to_string())?;
         self.spatial_optimization.validate()?;
         let likelihood_mode = parse_survival_likelihood_mode(self.resolved_survival_likelihood())?;

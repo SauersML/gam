@@ -223,7 +223,7 @@ not (below).
 
 ## Regression test
 
-`tests/inference/misc/sbc_wood_smooth_test_family_size_curve.rs`: one test
+`tests/inference/misc/term_p_values.rs`: one test
 per family, n = 200, 200 seeded replications (rayon-parallel; the 500-rep
 run above is the bench, and 500 reps × 7 families overruns the per-test CI
 kill), gate
@@ -270,5 +270,5 @@ python analyze.py results/null60.jsonl results/null2000.jsonl results/power200.j
 NPROC=4 python covariance_ablation.py run gaussian,poisson,binomial,gamma 200 500 results/vc200.jsonl
 python covariance_ablation.py analyze results/vc200.jsonl
 python boundary_toy.py
-./build.sh test --test inference sbc_wood_smooth_test_family_size_curve -- --nocapture
+./build.sh test --test suite null_smooth_wald_size -- --nocapture
 ```

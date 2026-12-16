@@ -1077,15 +1077,16 @@ pub fn blockwise_fit_from_parts(
     if let Some(corrected) = smoothing_corrected.as_ref() {
         require_standard_errors("corrected covariance V_c", &corrected.covariance)?;
     }
-    let (smoothing_correction, smoothing_correction_method, corrected_cov) =
-        match smoothing_corrected {
-            Some(corrected) => (
-                Some(corrected.correction),
-                Some(corrected.method),
-                Some(corrected.covariance),
-            ),
-            None => (None, None, None),
-        };
+    let (correction, smoothing_correction_first_order, corrected_cov) = match smoothing_corrected
+    {
+        Some(corrected) => (
+            Some((corrected.correction, corrected.method)),
+            corrected.first_order,
+            Some(corrected.covariance),
+        ),
+        None => (None, None, None),
+    };
+    let (smoothing_correction, smoothing_correction_method) = correction.unzip();
     // The likelihood curvature `H − S(λ)` beside `H`, so the smooth score test
     // can read the score's covariance off the fit as it does on the standard
     // lane. It is stored in `H`'s own frame. Under a gauge `β = Tθ + a` that
@@ -1106,7 +1107,7 @@ pub fn blockwise_fit_from_parts(
         edf_total,
         smoothing_correction,
         smoothing_correction_method,
-        smoothing_correction_first_order: None,
+        smoothing_correction_first_order,
         smoothing_correction_absence,
         penalized_hessian: geom.penalized_hessian.clone(),
         reparam_qs: None,
@@ -1134,7 +1135,6 @@ pub fn blockwise_fit_from_parts(
         reml_score: Some(penalized_objective),
         stable_penalty_term,
         penalized_objective: Some(penalized_objective),
-        used_device: false,
         outer_iterations,
         outer_converged,
         outer_gradient_norm,
@@ -1444,19 +1444,22 @@ impl CustomOuterState {
         };
         ModeStarts {
             incumbent: self.warm_start_for(theta),
+            walk: None,
             fixed,
         }
     }
 
-    /// The starts of one outer evaluation at `theta` once the cold-reeval latch holds
-    /// (#2349): the canonical seed and the fit's fixed starts, unless the latest filed mode
-    /// ([`Self::record_cold_mode`]) was solved at bitwise `theta` from a canonical seed of
-    /// this identity (#3322).
+    /// The starts of one outer evaluation at `theta` once the cold-reeval latch holds (#2349):
+    /// the canonical seed, which wins a tie, then the walk's own mode and the fit's fixed starts.
     ///
-    /// A cold evaluation is one deterministic computation of θ and the canonical seed, so
-    /// solving it again at that θ reproduces the filed selection, and the filed mode is served
-    /// alone. Without this every cold value probe's gradient, and every re-evaluation of the
-    /// terminal point, solved all three starts again: 12 s of a 19 s outer iteration on the
+    /// Without the walk's mode a trial beside an accepted point can publish a higher mode than
+    /// that point's own, and no step from there is accepted. A family whose inner objective has
+    /// one mode has no fixed starts, and the canonical seed is enough.
+    ///
+    /// Where the latest filed mode ([`Self::record_cold_mode`]) was solved at bitwise `theta`
+    /// from this walk's mode, or is that mode, solving again reproduces it, and it is served
+    /// alone (#3322). Without this every cold value probe's gradient, and every re-evaluation of
+    /// the terminal point, solved all three starts again: 12 s of a 19 s outer iteration on the
     /// event-history risk-set centred fit. Like a value probe's mode it is a start, not a
     /// value: the inner solve reuses it only when its own same-ρ check accepts it.
     pub(crate) fn cold_mode_starts_for<'a>(
@@ -1464,33 +1467,34 @@ impl CustomOuterState {
         theta: &Array1<f64>,
         canonical: Option<&'a ConstrainedWarmStart>,
     ) -> ModeStarts<'a> {
+        let walk = self.seed_for(theta);
+        let identity = SeedIdentity::of(walk);
         match &self.value_probe {
             Some(probe)
                 if probe.theta == theta_bits(theta)
-                    && probe.seed == SeedIdentity::of(canonical) =>
+                    && (probe.seed == identity
+                        || SeedIdentity::of(Some(&probe.mode)) == identity) =>
             {
                 ModeStarts {
                     incumbent: Some(&probe.mode),
+                    walk: None,
                     fixed: &[],
                 }
             }
             _ => ModeStarts {
                 incumbent: canonical,
+                walk: walk.filter(|_| !self.fixed_starts.is_empty()),
                 fixed: &self.fixed_starts,
             },
         }
     }
 
     /// File the selected mode of a converged cold evaluation at `theta`, value probe or
-    /// first-order, solved from the canonical seed `canonical` (#3322). It replaces the
-    /// previous filed mode, and [`Self::cold_mode_starts_for`] serves it at bitwise `theta`.
-    pub(crate) fn record_cold_mode(
-        &mut self,
-        theta: &Array1<f64>,
-        canonical: Option<&ConstrainedWarmStart>,
-        mode: ConstrainedWarmStart,
-    ) {
-        self.record_value_probe(theta, SeedIdentity::of(canonical), mode);
+    /// first-order (#3322). It replaces the previous filed mode, and
+    /// [`Self::cold_mode_starts_for`] serves it at bitwise `theta`.
+    pub(crate) fn record_cold_mode(&mut self, theta: &Array1<f64>, mode: ConstrainedWarmStart) {
+        let seed = SeedIdentity::of(self.seed_for(theta));
+        self.record_value_probe(theta, seed, mode);
     }
 
     /// The seed of one outer evaluation at `theta`: the certified mode a walk
@@ -1540,8 +1544,10 @@ impl CustomOuterState {
     /// outer cost-stall guard on a STUCK-stall escape; once seen it latches for
     /// the remainder of the run so ARC descends a consistent surface.
     pub(crate) fn take_force_cold(&mut self) -> bool {
-        if self.force_cold_signal.swap(false, Ordering::Relaxed) {
+        if self.force_cold_signal.swap(false, Ordering::Relaxed) && !self.force_cold_latched {
             self.force_cold_latched = true;
+            // The walk's mode won its ties there.
+            self.value_probe = None;
         }
         self.force_cold_latched
     }
@@ -1685,17 +1691,10 @@ impl CustomOuterState {
         specs: &[ParameterBlockSpec],
         beta: &Array1<f64>,
     ) -> Result<gam_solve::rho_optimizer::SeedOutcome, EstimationError> {
-        // A seed β whose length disagrees with this fit's per-block
-        // coefficient widths is NOT an error: the outer warm-start cache
-        // looks up a *row-relaxed* prefix (`cache_seed_key`), so two folds
-        // of the same model share an ρ-dim and transfer ρ, but their
-        // realized basis ranks — hence the flattened inner β length — are
-        // row-population dependent and legitimately differ across folds
-        // (the LOSO p=37-vs-p=85 case). Cross-length β transfer is the job
-        // of the gauge-projected `FitArtifact` channel, which re-expresses
-        // the parent's raw β into this fold's reduced subspace. Here we
-        // simply decline the incompatible β and let the (already-installed)
-        // ρ seed stand — a ρ-only resume, never a full cold start.
+        // A seed β whose length disagrees with this fit's per-block coefficient
+        // widths is not an error: the realized basis ranks depend on the rows, so
+        // a prior fit's β may have another length. Decline it and let the
+        // already-installed ρ seed stand.
         let expected = specs.iter().map(|spec| spec.design.ncols()).sum::<usize>();
         if beta.len() != expected {
             return Ok(gam_solve::rho_optimizer::SeedOutcome::Incompatible);
@@ -1865,10 +1864,6 @@ pub(crate) fn outer_eval_result_into_joint_hyper_owned_result(
             psi_scores,
         },
     }
-}
-
-pub(crate) struct OwnedDenseHessianOperator {
-    pub(crate) matrix: Array2<f64>,
 }
 
 #[cfg(test)]

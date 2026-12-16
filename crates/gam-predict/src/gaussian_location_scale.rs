@@ -443,7 +443,7 @@ mod tests {
             degree: 3,
             penalty_metadata: None,
             beta: (0..width).map(|j| 0.35 + 0.11 * j as f64).collect(),
-            frozen_index_beta: None,
+            centred: false,
         };
         let x = array![[1.0, -0.60], [1.0, -0.20], [1.0, 0.15], [1.0, 0.55], [1.0, 0.90]];
         let offset = array![0.05, -0.10, 0.00, 0.20, -0.15];

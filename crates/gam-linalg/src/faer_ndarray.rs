@@ -3078,12 +3078,6 @@ mod eigh_ordering_contract_tests {
     /// entirely, and return a basis that is not stable under the perturbation the
     /// function is named for. A silent wrong answer, from a dependency upgrade,
     /// with no test between it and the fit.
-    ///
-    /// Measured 2026-09-05 while attributing 1,383,210 `eigh` calls in one hung
-    /// SAE test: the exact-A spectral block is one of the two callers the native
-    /// stacks caught in the act, reached from `terminal_exact_newton_polish` ->
-    /// `materialize_exact_stationarity_geometry` -> `exact_hessian_spectral_block`.
-    /// The other is `gam_solve::arrow_schur::factorization::row_sub_floor_null_directions`.
     #[test]
     fn eigh_returns_eigenvalues_in_ascending_order() {
         fn hashed_unit(seed: u64) -> f64 {

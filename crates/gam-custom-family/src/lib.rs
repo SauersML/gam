@@ -20,8 +20,6 @@
 //! - `covariance`       — joint covariance/geometry + stationarity/KKT residuals.
 //! - `fit`              — the public fit entry points + result assembly.
 //! - `penalty_labels`   — penalty-label layout + labeled log-λ (de)aggregation.
-//! - `custom_family_persistent_warm_start` — the persistent warm-start cache
-//!   (hosted at crate root since #1521; re-exported into the prelude here).
 //!
 //! Cross-submodule items are `pub(crate)`; each submodule pulls the shared
 //! crate-internal imports below in via `use super::*;`.
@@ -33,12 +31,6 @@
 pub(crate) use gam_problem::{bail_dim_custom, bail_invalid_estim};
 
 // --- crate-internal (gam-solve) imports ---------------------------------
-pub(crate) use crate::custom_family_persistent_warm_start::{
-    capture_fit_artifact,
-    consume_fit_artifact,
-    load_persistent_custom_family_warm_start,
-    store_persistent_custom_family_warm_start,
-};
 pub(crate) use gam_solve::estimate::reml::penalty_logdet::PenaltyPseudologdet;
 pub(crate) use gam_solve::estimate::reml::reml_outer_engine::{
     ActiveConstraintTangentGeometry,
@@ -84,7 +76,6 @@ pub(crate) use gam_linalg::matrix::{
 pub(crate) use ndarray::{Array1, Array2, ArrayView1, ArrayViewMut1, s};
 pub(crate) use std::any::Any;
 pub(crate) use std::cell::RefCell;
-pub(crate) use std::collections::BTreeMap;
 pub(crate) use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 pub(crate) use std::sync::{Arc, Mutex, OnceLock};
 
@@ -134,16 +125,6 @@ pub use gam_problem::{
 // at the carrier scope so the trust-region tests reach it through `super::*`.
 pub(crate) use joint_newton::whitened_spectrum;
 
-// #1521 carve: the persistent (on-disk) warm-start cache descended into this
-// crate alongside the carrier (was crate-root `custom_family_persistent_warm_start`
-// in gam-solve). Its three entry points are re-imported into the prelude above
-// via `crate::custom_family_persistent_warm_start::{...}`.
-mod custom_family_persistent_warm_start;
-// The one design-matrix hash of the persistent warm-start key, for families
-// whose `persistent_warm_start_fingerprint` covers designs held outside the
-// block specs (gam#3002).
-pub use crate::custom_family_persistent_warm_start::hash_cf_design_matrix;
-
 mod assembly;
 mod block_spec;
 mod blockwise_solve;
@@ -169,19 +150,13 @@ pub use self::block_spec::validate_blockspecs;
 pub use assembly::*;
 pub(crate) use blockwise_solve::*;
 // The one penalty evaluator on structural roots (#2954), public so every
-// consumer, and #2977's trust-region acceptance, reads the same function.
-pub use blockwise_solve::{BlockPenaltyRoots, PenaltyIncrement, PenaltyRootTerm, PenaltyValue};
+// consumer reads the same function.
+pub use blockwise_solve::{BlockPenaltyRoots, PenaltyRootTerm, PenaltyValue};
 pub(crate) use branch_continuation::*;
 pub(crate) use covariance::*;
-// Covariance helpers that are part of the public flat-namespace API: one consumed
-// by the relocated families (`crate::projected_linear_constraint_stationarity_vector`),
-// the first-order smoothing correction the single-cause survival fit mints
-// through (#2912), and the corrected pair a fit's parts carry. Surface them publicly (the `pub(crate) use covariance::*` glob
-// above keeps them crate-internal).
-pub use covariance::{
-    SmoothingCorrected, first_order_smoothing_correction,
-    projected_linear_constraint_stationarity_vector,
-};
+// Public beside the crate's own glob above: what the relocated families call, and the corrected
+// law a fit's parts carry.
+pub use covariance::{SmoothingCorrected, projected_linear_constraint_stationarity_vector};
 pub use fit::*;
 pub(crate) use inner_blockwise_fit::*;
 pub use jeffreys_arming::{

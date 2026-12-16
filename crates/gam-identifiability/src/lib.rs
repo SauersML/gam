@@ -1,23 +1,9 @@
-//! Identifiability: one coherent home for every identifiability concern in the
-//! crate.
+//! Which coefficients a model identifies, and the reduction to them.
 //!
-//! - [`audit`] — the joint cross-block identifiability audit.
-//! - [`canonical`] — canonicalization of specs for identifiability.
-//! - [`families`] — the family-agnostic block compiler, its GPU paths, and the
-//!   per-family row-Hessian implementations.
-
-#[macro_export]
-macro_rules! bail_dim_custom {
-    ($fmt:literal $(, $($arg:tt)*)?) => {
-        return Err(gam_problem::CustomFamilyError::DimensionMismatch {
-            reason: format!($fmt $(, $($arg)*)?),
-        })
-    };
-    ($msg:expr $(,)?) => {
-        return Err(gam_problem::CustomFamilyError::DimensionMismatch { reason: $msg })
-    };
-}
+//! - [`audit`]: the joint cross-block verdict.
+//! - [`canonical`]: block specs reduced to identified coefficients.
+//! - [`residual`]: a candidate block reparameterised off its anchors' span.
 
 pub mod audit;
 pub mod canonical;
-pub mod families;
+pub mod residual;

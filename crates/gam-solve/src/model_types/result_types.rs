@@ -12,8 +12,6 @@ use gam_problem::{
     MixtureLinkState, ResponseFamily, SasLinkSpec, SasLinkState, StandardLink, StationarityRung,
 };
 
-pub use gam_problem::ExecutionPath;
-
 pub fn dispersion_from_likelihood(
     likelihood: &GlmLikelihoodSpec,
     profiled_gaussian_standard_deviation: Option<f64>,
@@ -176,7 +174,6 @@ mod per_term_edf_tests {
             reml_score: Some(0.0),
             stable_penalty_term: 0.0,
             penalized_objective: Some(0.0),
-            used_device: false,
             outer_iterations: 0,
             outer_converged: true,
             outer_gradient_norm: Some(0.0),
@@ -244,7 +241,6 @@ mod per_term_edf_tests {
             reml_score: Some(0.0),
             stable_penalty_term: 0.0,
             penalized_objective: Some(0.0),
-            used_device: false,
             outer_iterations: 0,
             outer_converged: true,
             outer_gradient_norm: Some(0.0),
@@ -873,8 +869,9 @@ pub struct OuterCriterionCertificate {
     pub newton_polish: Option<NewtonPolishRecord>,
     /// How far the reported criterion value can sit from the criterion's true
     /// minimum, when the certificate's own evidence bounds it (#3331). `Some`
-    /// only when the Newton decrement certified the point: the decrement is the
-    /// one verdict that bounds the decrease left to the minimum. A first-order
+    /// only when a Newton decrement was formed at the point: it is the one
+    /// verdict that bounds the decrease left to the minimum, also where the
+    /// value's own rounding is above what the data can resolve. A first-order
     /// (gradient-band) certificate bounds the slope, not the value, so it
     /// carries `None`.
     pub criterion_error: Option<CriterionErrorBound>,
@@ -1424,15 +1421,15 @@ pub struct FitOptions {
     /// Prior on the smoothing parameters, added to the criterion. `Flat` leaves
     /// it plain REML/LAML.
     pub rho_prior: gam_problem::RhoPrior,
-    /// Explicit cross-process warm-start capability. `None` is disk-silent;
-    /// `Some` carries one lazy/opened caller-configured store through every
-    /// standard REML owner.
-    pub persistent_warm_start_store: Option<gam_runtime::warm_start::ConfiguredWarmStartStore>,
     /// Where the search starts, one entry per penalty block, when an earlier fit
     /// of the same terms left it: `ln(λ/c)`, `c` the scale the block's penalty was
     /// normalized by. That is the strength of the penalty itself, which a nested
     /// basis of another size shares and the normalized `λ` does not.
     pub start_log_strengths: Option<Vec<f64>>,
+    /// The fit is only where another search starts. Its own search stops at the first
+    /// certified point and does not follow the criterion along level smoothing parameters:
+    /// the later search does that at its own end, on the model that is published.
+    pub preliminary: bool,
 }
 
 impl Default for FitOptions {
@@ -1451,8 +1448,8 @@ impl Default for FitOptions {
             linear_constraints: None,
             firth_bias_reduction: false,
             rho_prior: gam_problem::RhoPrior::default(),
-            persistent_warm_start_store: None,
             start_log_strengths: None,
+            preliminary: false,
         }
     }
 }
@@ -2244,7 +2241,7 @@ pub struct FitArtifacts {
     /// dense covariance was not admitted, persisted whole-fit through
     /// `assemble_standard_payload`). **If a second producer ever appears, check whether it
     /// persists through a compact constructor; if it does, the parameter must be
-    /// threaded and `tests/bms_covariance_declined_2718.rs` extended to cover
+    /// threaded and `a_saved_fit_says_why_it_has_no_covariance` extended to cover
     /// that route.** The round-trip test there pins the wire, not the routing,
     /// so it will not catch a new producer on its own.
     #[serde(default)]
@@ -2940,7 +2937,6 @@ pub struct UnifiedFitResultParts {
     /// Absent exactly when [`Self::reml_score`] is absent; the constructor
     /// rejects any other pairing.
     pub penalized_objective: Option<f64>,
-    pub used_device: bool,
     pub outer_iterations: usize,
     pub outer_converged: bool,
     pub outer_gradient_norm: Option<f64>,
@@ -3057,7 +3053,6 @@ impl FitConvergenceEvidence {
             // there is no step comparison to report either.
             step: FitStationarityEvidence::NoComparison,
             rho_checkpoint: parts.log_lambdas.to_vec(),
-            resume_token: None,
         }
     }
 
@@ -3286,7 +3281,6 @@ mod assembly_inner_status_gate_tests {
             reml_score: Some(0.0),
             stable_penalty_term: 0.0,
             penalized_objective: Some(0.0),
-            used_device: false,
             outer_iterations: 0,
             outer_converged: true,
             outer_gradient_norm: Some(0.0),
@@ -4398,9 +4392,8 @@ fn standard_errors_of_published_covariance(covariance: &Array2<f64>) -> Array1<f
 /// and the weights. [`gam_linalg::matrix::array2_bits_fingerprint`] absorbs the column and row
 /// counts before any value, so identities over different column sets never collide.
 ///
-/// This is not the warm-start key of `fit_survival_transformation_model`, which also absorbs
-/// the design, the offsets, the penalty blocks and `ρ`: two models of one dataset share this
-/// identity and must not share that key.
+/// It is a value identity, not a provenance token: two runs over the same file agree, and a
+/// change to one observation does not. An empty column set identifies nothing.
 pub fn training_response_fingerprint(columns: &[ndarray::ArrayView1<'_, f64>]) -> u64 {
     // One matrix over every column, with each column's own length absorbed as
     // the matrix's first row. A fit's columns have one length, and a view that
@@ -4476,8 +4469,6 @@ pub struct UnifiedFitResult {
     /// the same complete objective as `reml_score`, not `-ℓ + penalty + reml_score`,
     /// and it is absent on exactly the fits whose criterion is absent.
     penalized_objective: Option<f64>,
-    /// Whether the converged fit used a GPU execution path for its final inner solve.
-    pub used_device: bool,
     /// Number of outer (smoothing parameter) iterations.
     pub outer_iterations: usize,
     /// Sealed proof that the inner and outer optimization layers converged.
@@ -5131,7 +5122,6 @@ impl UnifiedFitResult {
             reml_score,
             stable_penalty_term,
             penalized_objective,
-            used_device,
             outer_iterations,
             outer_converged: _,
             outer_gradient_norm,
@@ -5537,7 +5527,6 @@ impl UnifiedFitResult {
             reml_score,
             stable_penalty_term,
             penalized_objective,
-            used_device,
             outer_iterations,
             convergence,
             outer_gradient_norm,
@@ -5587,7 +5576,6 @@ impl UnifiedFitResult {
             reml_score: self.reml_score,
             stable_penalty_term: self.stable_penalty_term,
             penalized_objective: self.penalized_objective,
-            used_device: self.used_device,
             outer_iterations: self.outer_iterations,
             outer_converged: true,
             outer_gradient_norm: self.outer_gradient_norm,

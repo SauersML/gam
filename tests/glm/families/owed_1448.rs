@@ -7,11 +7,9 @@
 //! this fixture: overdispersed counts with a strong, wiggly mean and a rich basis,
 //! where theta still moves while the mean is being resolved.
 
-use csv::StringRecord;
+use crate::common::{dataset, fit_standard};
 use gam::types::LikelihoodScaleMetadata;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitConfig, init_parallelism};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Gamma, Poisson, Uniform};
@@ -52,11 +50,7 @@ fn estimated_negbin_theta_and_smoothing_are_one_optimum_1448() {
         y[i] = sample_negbin(mu, THETA_TRUE, &mut rng);
     }
 
-    let headers = vec!["x".to_string(), "y".to_string()];
-    let rows: Vec<StringRecord> = (0..N)
-        .map(|i| StringRecord::from(vec![x[i].to_string(), y[i].to_string()]))
-        .collect();
-    let ds = encode_recordswith_inferred_schema(headers, rows).expect("encode negbin dataset");
+    let ds = dataset(&[("x", &x), ("y", &y)]);
 
     // ---- Fit A: ESTIMATED theta (negative_binomial_theta = None) -----------
     let cfg_estimated = FitConfig {
@@ -65,11 +59,7 @@ fn estimated_negbin_theta_and_smoothing_are_one_optimum_1448() {
         ..FitConfig::default()
     };
     let formula = format!("y ~ s(x, k={SPLINE_K})");
-    let FitResult::Standard(fit_est) =
-        fit_from_formula(&formula, &ds, &cfg_estimated).expect("gam estimated-θ NB fit")
-    else {
-        panic!("negative-binomial GLM should produce a Standard fit");
-    };
+    let fit_est = fit_standard(&formula, &ds, &cfg_estimated);
     let theta_hat = fit_est
         .fit
         .likelihood_scale
@@ -98,11 +88,7 @@ fn estimated_negbin_theta_and_smoothing_are_one_optimum_1448() {
         negative_binomial_theta: Some(theta_hat),
         ..FitConfig::default()
     };
-    let FitResult::Standard(fit_fixed) =
-        fit_from_formula(&formula, &ds, &cfg_fixed).expect("gam fixed-θ̂ NB fit")
-    else {
-        panic!("negative-binomial GLM should produce a Standard fit");
-    };
+    let fit_fixed = fit_standard(&formula, &ds, &cfg_fixed);
     assert!(
         !matches!(
             fit_fixed.fit.likelihood_scale,
