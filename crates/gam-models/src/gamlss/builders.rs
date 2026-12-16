@@ -2642,7 +2642,9 @@ pub(crate) fn fit_binomial_mean_wiggle(
     // index `q = X·β + B⊥·β_w` of the previous pass. The pilot carries no warp,
     // so on the first pass it is the pilot index itself (#2748).
     let mut working_q = frozen_eta.clone();
-    for _outer in 0..options.outer_max_iter {
+    let mut passes = 0usize;
+    while passes < options.outer_max_iter {
+        passes += 1;
         let (wiggle_block, alias, bda) = build_dealiased(
             &frozen_eta,
             &working_q,
@@ -2746,7 +2748,7 @@ pub(crate) fn fit_binomial_mean_wiggle(
         let mean_slope =
             warp_slope.iter().map(|value| value - 1.0).sum::<f64>() / warp_slope.len() as f64;
         log::debug!(
-            "[WIGGLE-OUTER] #2748 pass {_outer}: delta={last_delta:.6e} scale={last_scale:.6e} \
+            "[WIGGLE-OUTER] #2748 pass {passes}: delta={last_delta:.6e} scale={last_scale:.6e} \
              tol={:.6e} |step|={step_norm:.6e} |step_k|/|step_k-1|={step_ratio:.6e} \
              cos(step_k, step_k-1)={step_cosine:+.6} mu_hat={dominant_multiplier:+.6e} \
              relaxation={relaxation:.6e} max_warp_slope={max_slope:.6e} \
@@ -2790,13 +2792,13 @@ pub(crate) fn fit_binomial_mean_wiggle(
         }
         if consecutive_non_contractions >= 2 {
             log::debug!(
-                "[WIGGLE-OUTER] #2748 pass {_outer}: the scalar relaxed step after a discarded \
+                "[WIGGLE-OUTER] #2748 pass {passes}: the scalar relaxed step after a discarded \
                  history did not contract the residual either; stopping (gam#4570)"
             );
             break;
         }
         log::debug!(
-            "[WIGGLE-OUTER] #2748 pass {_outer}: advance={advance_kind} |residual|={:.6e} \
+            "[WIGGLE-OUTER] #2748 pass {passes}: advance={advance_kind} |residual|={:.6e} \
              history_reset={history_reset}",
             mixer.last_residual_norm().unwrap_or(f64::NAN),
         );
@@ -2824,8 +2826,8 @@ pub(crate) fn fit_binomial_mean_wiggle(
     let converged = converged.ok_or_else(|| {
         GamlssError::NumericalFailure {
             reason: format!(
-                "fit_binomial_mean_wiggle frozen-index fixed point did not converge in {} outer \
-                 iterations: delta={last_delta:.3e}, scale={last_scale:.3e}, \
+                "fit_binomial_mean_wiggle frozen-index fixed point did not converge in {passes} \
+                 passes: delta={last_delta:.3e}, scale={last_scale:.3e}, \
                  tolerance={:.3e}; the fixed-point map's measured dominant multiplier is \
                  mu={dominant_multiplier:.3e} (successive residuals satisfy \
                  d_k = ((1-t)I + tM) d_(k-1) for the relaxation t of the previous advance, so \
@@ -2836,7 +2838,6 @@ pub(crate) fn fit_binomial_mean_wiggle(
                  index the warp and the mean block are competing for is not pinned by this \
                  model at these smoothing parameters. mu <= -1 with the relaxation at 1 would \
                  mean the damping was declined and is a defect here, not a modelling limit",
-                options.outer_max_iter,
                 options.outer_tol * last_scale,
                 frozen_index_relaxation(dominant_multiplier),
             ),

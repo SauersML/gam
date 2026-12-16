@@ -125,7 +125,12 @@
   errors of the linear predictor came out far too large, which pulled the default
   prediction, the posterior mean, towards one half and widened its intervals. `mean_plugin` was
   not affected. `AffineDesign.eta_gradient` is now the same array as `matrix` for these fits.
-
+  In the tails their 95% intervals still cover the truth less often than stated, in simulations
+  71% to 88% of the time. The summary says so, and `docs/families-and-links.md` has the numbers.
+- **A fit with a flexible link says where its link falls.** The learned link can turn downwards, so
+  that a larger linear predictor gives a smaller probability. The fit now looks for this, exactly
+  and over the whole link, and its notes name the ranges, those inside the data apart from those
+  beyond it. The cure, a link that cannot fall, is not in yet (#4630).
 - **A binary marginal-slope fit is no longer certified with its surfaces nearly flat.** The family
   replaced the gradient of the smoothing search with one of its own, which did not belong to the
   value the search minimizes: at some points of a search the two were 1e8 and more apart, and the
@@ -139,7 +144,6 @@
   now: of 15 fits with learned length scales, a 16-dimensional Matern smooth with 24 centres on 768
   rows was certified before and is refused now, because its search stops at a point that is not a
   minimum.
-
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`
