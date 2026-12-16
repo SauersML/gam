@@ -2285,7 +2285,7 @@ mod frozen_linear_term_mass_rebuild_tests {
             let data = Array2::from_shape_fn((n, p), |(i, j)| ((i + j) % 19) as f64);
             let spec = TermCollectionSpec {
                 linear_terms: (0..p).map(|j| LinearTermSpec {
-                    name: format!("x{j}"), feature_col: j, feature_cols: vec![j],
+                    name: format!("x{j}"), feature_cols: vec![j],
                     categorical_levels: vec![], double_penalty: false,
                     coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
                     coefficient_min: None, coefficient_max: None, frozen_function_mass: None,
