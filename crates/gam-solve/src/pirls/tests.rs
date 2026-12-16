@@ -1361,8 +1361,6 @@ mod tests {
     #[test]
     pub(crate) fn sparse_native_stiff_penalty_uses_psd_root_2401() {
         let (x, canonical, rho) = stiff_one_hot_binomial_fixture();
-        let p = x.ncols();
-        let n = x.nrows();
         let x_design = DesignMatrix::from(x.clone());
         let lambdas = rho.mapv(f64::exp);
         let weighted_penalty = &canonical[0].local * lambdas[0] + &canonical[1].local * lambdas[1];
