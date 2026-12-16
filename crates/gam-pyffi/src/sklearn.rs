@@ -1,8 +1,9 @@
 //! What a scikit-learn estimator asks about a formula before it fits it.
 
 use gam::data::DataError;
+use gam::families::fit_orchestration::formula_columns;
 use gam::terms::inference::formula_dsl::{
-    AUTOMATIC_REST_TERM, formula_response_column, formula_with_response,
+    AUTOMATIC_REST_TERM, formula_response_column, formula_with_response, parse_formula,
 };
 use pyo3::prelude::*;
 
@@ -57,6 +58,19 @@ fn sklearn_fit_metadata(
     while weights == target || columns.contains(&weights) {
         weights.push('_');
     }
-    let features = columns.into_iter().filter(|column| *column != target).collect();
+    let features: Vec<String> = columns.into_iter().filter(|column| *column != target).collect();
+    // scikit-learn asks that a table of the wrong width be refused with its width. A formula
+    // that does not parse is left to the fit.
+    if let Some(absent) = parse_formula(&formula)
+        .ok()
+        .and_then(|parsed| formula_columns(&parsed).ok())
+        .and_then(|read| read.into_iter().find(|name| *name != target && !features.contains(name)))
+    {
+        return Err(py_value_error(format!(
+            "the formula '{formula}' reads the column '{absent}', but X has {} feature(s): {}",
+            features.len(),
+            features.join(", ")
+        )));
+    }
     Ok((formula, features, target, weights))
 }

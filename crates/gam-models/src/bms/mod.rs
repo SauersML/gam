@@ -326,10 +326,15 @@ impl ConditionalLawEvidence {
         Self::fires(self.mean_p_value, self.alpha) || Self::fires(self.variance_p_value, self.alpha)
     }
 
+    /// The third standardised moment of the score moves on the span.
+    pub fn shape_moves(&self) -> bool {
+        Self::fires(self.skewness_p_value, self.alpha)
+    }
+
     /// Any tested moment of the conditional law moves on the span: one pooled
     /// law then misstates the law in context.
     pub fn law_moves(&self) -> bool {
-        self.mean_or_variance_moves() || Self::fires(self.skewness_p_value, self.alpha)
+        self.mean_or_variance_moves() || self.shape_moves()
     }
 
     pub(crate) fn summary(&self) -> String {
@@ -985,8 +990,9 @@ pub enum LatentLawConsumed {
         /// certificate can be taken, which `uncertified` then names; a model is
         /// never persisted with neither.
         certificate: Option<MovingLawCertificate>,
-        /// Why no certificate was taken: the anchor is one the certificate does
-        /// not evaluate. `arm` is then the arm the default fits first.
+        /// What no certificate covers. Without one, the anchor is one the
+        /// certificate does not evaluate, and `arm` is the arm the default fits
+        /// first; beside one, a score's shape moves and no arm follows it.
         #[serde(default)]
         uncertified: Option<String>,
     },
@@ -1048,9 +1054,9 @@ impl LatentLawConsumed {
         }
     }
 
-    /// The reason no certificate was taken, when the fit recorded one instead: a
-    /// default whose anchor the certificate cannot evaluate. `None` for every
-    /// certified or declared law, and for a provisional record.
+    /// Why the law is not certified, when the fit recorded a reason: a default whose
+    /// anchor the certificate cannot evaluate, or a moving shape no arm follows.
+    /// `None` for every certified or declared law, and for a provisional record.
     pub fn uncertified_reason(&self) -> Option<&str> {
         match self {
             Self::GaussianUncertified { missing, .. } => Some(missing),
@@ -1073,7 +1079,7 @@ impl LatentLawConsumed {
         self.require_recorded(context)?;
         match self.uncertified_reason() {
             Some(reason) => Err(format!(
-                "{context}: the {} law carries no certificate: {reason}",
+                "{context}: the {} law is not certified: {reason}",
                 self.label()
             )),
             None => Ok(()),

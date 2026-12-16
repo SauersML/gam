@@ -77,6 +77,17 @@ fn stopped_run_checkpoint(
     }
 }
 
+/// Let a trust-region run's result carry the refusals after its last accepted step.
+fn with_refused_trials(
+    outcome: Result<OuterResult, EstimationError>,
+    ledger: &AcceptedStepLedger,
+) -> Result<OuterResult, EstimationError> {
+    outcome.map(|mut result| {
+        result.refused_trials = ledger.refused_since_accepted();
+        result
+    })
+}
+
 /// The domain-wall evidence the cost-stall guard published with its incumbent
 /// (#3400) when that incumbent is the point `at` a run stopped on, else zero: the
 /// evidence says the domain ends within an unresolvable step of the incumbent, and
@@ -1166,7 +1177,7 @@ pub(crate) fn run_outer_with_plan(
                     // resumes from the geometry the previous attempt
                     // already learned instead of redoing the trust-radius
                     // adaptation from the configured initial radius.
-                    match report.status {
+                    let outcome = match report.status {
                         OptimizationStatus::Converged
                         | OptimizationStatus::NumericallyConverged => {
                             let mut result =
@@ -1276,7 +1287,8 @@ pub(crate) fn run_outer_with_plan(
                                 "matrix-free TR solver failed with status={:?}", report.status
                             )))
                         }
-                    }
+                    };
+                    with_refused_trials(outcome, &accepted_steps)
                 } else {
                     let hessian_source = the_plan.hessian_source;
                     let (lo, hi) = &bounds_template;
@@ -1434,7 +1446,7 @@ pub(crate) fn run_outer_with_plan(
                     if matches!(hessian_source, HessianSource::Analytic) {
                         optimizer = optimizer.with_fallback_policy(OptFallbackPolicy::Never);
                     }
-                    match optimizer.run() {
+                    let outcome = match optimizer.run() {
                         Ok(sol) => {
                             // #3279 — opt's ARC ends on a trial whose projected gradient
                             // clears its tolerance before that trial meets the ratio test,
@@ -1641,7 +1653,8 @@ pub(crate) fn run_outer_with_plan(
                         Err(e) => Err(EstimationError::RemlOptimizationFailed(format!(
                             "Arc solver failed: {e:?}"
                         ))),
-                    }
+                    };
+                    with_refused_trials(outcome, &accepted_steps)
                 }
             }
             Solver::Bfgs => {

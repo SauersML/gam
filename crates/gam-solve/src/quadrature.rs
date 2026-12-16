@@ -397,15 +397,25 @@ const LOG_SURVIVAL_PANEL_ARCLENGTH_NODE_DENSITY: f64 = 4.6;
 /// `n = 65, 97, 193, 385, 769` at `σ = 0.5, 2, 8, 60, 200`, i.e. `n − 65` is
 /// `≈ 50·√σ`; 70 carries a 1.4× margin on the fitted slope.
 const LOG_SURVIVAL_PANEL_SIGMA_NODE_SCALE: f64 = 70.0;
+/// Clenshaw–Curtis nodes of the complement branch per `σ·√((b − z_lo)(z_hi − b))`,
+/// with `b = −μ/σ`.
+///
+/// `1 − exp(−e^{μ+σz})` bends once, at `b` over a width of `1/σ`; left of it it is
+/// a plain exponential and right of it a constant. The nodes lie
+/// `π/n·√((z − z_lo)(z_hi − z))` apart at `z`, so the factor is the number of
+/// nodes that puts the ones at the bend `π/10` of its width apart. Measured for
+/// `S > 0.6`, `σ ∈ [0.3, 150]` and orders 0 to 8, as a fraction of what is summed:
+/// a factor of 8 leaves errors up to `3e-13`, 9 up to `2e-14`, 10 only rounding.
+const LOG_SURVIVAL_PANEL_BEND_NODE_SCALE: f64 = 10.0;
 /// Extra nodes per μ-derivative order (the `He_j` factor raises the polynomial
 /// degree of the integrand by `j`, and the panel widens with `j`).
 const LOG_SURVIVAL_PANEL_ORDER_NODES: f64 = 8.0;
 /// Node floor. The panel spans ~20 local scales at small σ and needs 49–65
 /// nodes there; the floor is the measured maximum of that regime.
 const LOG_SURVIVAL_PANEL_MIN_NODES: usize = 65;
-/// Node ceiling. `4.6·T + 70·√σ` reaches this at `σ ≈ 3.3e3`; beyond that the
-/// rule is capped and reports its own conditioning, which is what the
-/// derivative-tower gate reads.
+/// Node ceiling. The survival branch reaches it at `σ ≈ 3.3e3`, the complement
+/// near `σ = 180`; beyond that the rule is capped and reports its own
+/// conditioning, which is what the derivative-tower gate reads.
 const LOG_SURVIVAL_PANEL_MAX_NODES: usize = 4097;
 /// Highest μ-derivative order the panel tower will produce.
 ///
@@ -979,9 +989,10 @@ pub fn logit_posterior_variance(mu: f64, sigma: f64) -> Result<f64, EstimationEr
 ///
 /// Placement is the whole point: `z_lo`/`z_hi` are where the log-integrand
 /// falls [`LOG_SURVIVAL_PANEL_LOG_DROP`] e-folds below its own maximum, and
-/// `nodes` comes from the panel's local-scale arclength plus the σ-dependent
-/// analyticity term. Value and every derivative order are evaluated on THIS
-/// panel, so they are the same approximation surface by construction.
+/// `nodes` resolves the branch's own integrand: its local-scale arclength plus the
+/// σ-dependent analyticity term for the survival, its bend for the complement.
+/// Value and every derivative order are evaluated on THIS panel, so they are the
+/// same approximation surface by construction.
 #[derive(Clone, Copy, Debug)]
 struct LogSurvivalPanel {
     z_lo: f64,
@@ -1189,7 +1200,8 @@ fn log_survival_panel_edge(
     if direction > 0.0 { hi } else { lo }
 }
 
-/// `T = ∫ √(1 + σ² e^{μ+σz}) dz` across the panel, in closed form.
+/// `T = ∫ √(1 + σ² e^{μ+σz}) dz` across a panel of the survival branch, in closed
+/// form.
 ///
 /// This is the panel's length measured in units of the log-integrand's own
 /// local scale `1/√(−L'')`, i.e. how many resolution elements the rule has to
@@ -1267,9 +1279,23 @@ fn log_survival_panel(
         + LOG_SURVIVAL_PANEL_ORDER_LOG_DROP * (order as f64) * (2.0 + z_peak.abs()).ln();
     let z_lo = log_survival_panel_edge(branch, mu, sigma, z_peak, drop, -1.0);
     let z_hi = log_survival_panel_edge(branch, mu, sigma, z_peak, drop, 1.0);
-    let arclength = log_survival_panel_arclength(mu, sigma, z_lo, z_hi);
+    let (arclength, sharpness) = match branch {
+        LogSurvivalBranch::Survival => (
+            log_survival_panel_arclength(mu, sigma, z_lo, z_hi),
+            LOG_SURVIVAL_PANEL_SIGMA_NODE_SCALE * sigma.sqrt(),
+        ),
+        LogSurvivalBranch::Complement => {
+            let bend = (-mu / sigma).max(z_lo).min(z_hi);
+            (
+                z_hi - z_lo,
+                LOG_SURVIVAL_PANEL_BEND_NODE_SCALE
+                    * sigma
+                    * ((bend - z_lo) * (z_hi - bend)).sqrt(),
+            )
+        }
+    };
     let requested = LOG_SURVIVAL_PANEL_ARCLENGTH_NODE_DENSITY * arclength
-        + LOG_SURVIVAL_PANEL_SIGMA_NODE_SCALE * sigma.sqrt()
+        + sharpness
         + LOG_SURVIVAL_PANEL_ORDER_NODES * (order as f64);
     let mut nodes = if requested.is_finite() {
         (requested.ceil() as usize).clamp(
@@ -5818,8 +5844,8 @@ mod log_survival_panel_2714_tests {
     use super::{
         LOG_SURVIVAL_MAX_MU_DERIVATIVE_ORDER, LOG_SURVIVAL_PANEL_MAX_NODES,
         LOG_SURVIVAL_PANEL_MIN_NODES, LOG_SURVIVAL_TOWER_MAX_LOG_CANCELLATION, LogSurvivalBranch,
-        QuadratureContext, log_complement_peak_z, log_survival_jet, log_survival_panel,
-        log_survival_panel_edge,
+        QuadratureContext, hermite_he, log_complement_peak_z, log_survival_jet, log_survival_panel,
+        log_survival_panel_edge, log_survival_panel_moments,
     };
 
     /// #2469: the log-survival root brackets stop at their own floating-point
@@ -6431,6 +6457,59 @@ mod log_survival_panel_2714_tests {
              move is the #2469 inertness that made the escape-hatch quadrature \
              unable to resolve its own transition"
         );
+    }
+
+    /// The complement panel resolves its one bend and spends no more on it than the
+    /// survival panel spends on the same bend, up to a small factor.
+    ///
+    /// By parts, with `u = μ + σz`, `∫ He_j φ (1 − e^{−e^u}) dz` is the integral of
+    /// `e^{u − e^u}` against `He_{j−1}(z) φ(z)`, or against the normal tail for
+    /// `j = 0`. That integrand lives at the bend, so a plain sum gives the reference.
+    #[test]
+    fn the_complement_panel_follows_its_own_bend() {
+        const ORDER: usize = LOG_SURVIVAL_MAX_MU_DERIVATIVE_ORDER;
+        let ctx = QuadratureContext::new();
+        for (mu, sigma) in [
+            (-0.8_f64, 0.15_f64),
+            (-3.0, 0.5),
+            (-1.0, 1.0),
+            (-1.2, 2.0),
+            (-12.0, 2.0),
+            (-3.0, 4.0),
+            (-6.0, 8.0),
+            (-6.5, 20.0),
+            (-20.0, 60.0),
+        ] {
+            let steps_per_unit = 64.0 / sigma.min(1.0);
+            let mut expected = [0.0_f64; ORDER + 1];
+            for index in (-60.0 * steps_per_unit) as i64..(8.0 * steps_per_unit) as i64 {
+                let u = index as f64 / steps_per_unit;
+                let z = (u - mu) / sigma;
+                let weight = (u - u.exp()).exp() / steps_per_unit;
+                let density = (-0.5 * z * z).exp() / (2.0 * std::f64::consts::PI).sqrt();
+                expected[0] += weight * gam_math::probability::normal_cdf(-z);
+                for order in 1..=ORDER {
+                    expected[order] += weight * density * hermite_he(order - 1, z);
+                }
+            }
+            let (moments, nodes) =
+                log_survival_panel_moments(&ctx, LogSurvivalBranch::Complement, mu, sigma, ORDER);
+            for (order, (moment, expected)) in moments.iter().zip(expected).enumerate() {
+                let summed = (moment.log_abs + moment.log_cancellation).exp();
+                let error = (moment.sign * moment.log_abs.exp() - expected).abs();
+                assert!(
+                    error <= 1.0e-13 * summed,
+                    "order {order} at (mu={mu}, sigma={sigma}): off by {error:.1e} of {summed:.1e} \
+                     with {nodes} nodes"
+                );
+            }
+            let survival = log_survival_panel(LogSurvivalBranch::Survival, mu, sigma, ORDER).nodes;
+            assert!(
+                nodes <= 4 * survival,
+                "(mu={mu}, sigma={sigma}): {nodes} nodes for the complement, {survival} for the \
+                 survival"
+            );
+        }
     }
 
     /// The panel is placed by the integrand, so it must bracket the peak and

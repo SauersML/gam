@@ -82,6 +82,42 @@ fn only_a_flexible_link_summary_warns_about_its_tails() {
     }
 }
 
+/// A learned link never falls: along the index, and far beyond the rows of the fit too, the
+/// predicted probability only rises.
+#[test]
+fn a_learned_link_never_falls_4630() {
+    for seed in 0..4 {
+        let dataset = sample(seed);
+        let model = saved_fit("flexible(probit)", &dataset).expect("fit");
+        let fit = model.payload().fit_result.as_ref().expect("saved fit");
+        let mean = &fit.blocks[0].beta;
+        // Rows whose index rises evenly: they run along the two slopes.
+        let along = 1.0 / (mean[1] * mean[1] + mean[2] * mean[2]);
+        let grid = Array2::from_shape_fn((801, 2), |(i, j)| {
+            (i as f64 - 400.0) * 0.02 * mean[1 + j] * along
+        });
+        let columns = HashMap::from([("x1".to_string(), 0), ("x2".to_string(), 1)]);
+        let offset = Array1::zeros(grid.nrows());
+        let headers = Some(&dataset.headers);
+        let input = build_predict_input_for_model(
+            &model, grid.view(), &columns, headers, &offset, &offset, false,
+        )
+        .expect("prediction design");
+        let eta = model
+            .predictor()
+            .expect("predictor")
+            .predict_plugin_response(&input)
+            .expect("prediction")
+            .eta;
+        let rises: Vec<f64> = eta.iter().zip(eta.iter().skip(1)).map(|(a, b)| b - a).collect();
+        let least = rises.iter().copied().fold(f64::INFINITY, f64::min);
+        let most = rises.iter().copied().fold(0.0, f64::max);
+        println!("sample {seed}: steps of 0.02 in the index move the predictor by {least} to {most}");
+        assert!(least > -1e-8, "sample {seed}: the link falls by {least}");
+        assert!(most > 0.022, "sample {seed}: the link is not learned, its steps reach {most}");
+    }
+}
+
 #[test]
 fn flexible_link_intervals_cover_the_truth_under_repeated_sampling_2141() {
     let axis = [-1.2, -0.72, -0.24, 0.24, 0.72, 1.2];

@@ -449,50 +449,7 @@ pub(crate) fn build_thin_plate_basiswithworkspace(
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        // Rebuild the function-metric ridge after the non-square
-        // identifiability chart. A congruence of the raw ridge carries the
-        // correct metric action on surviving null vectors; rebuilding from that
-        // action restricts it to null(S_c) without manufacturing a Euclidean
-        // coefficient projector.
-        if candidates
-            .iter()
-            .any(|c| matches!(c.source, PenaltySource::DoublePenaltyNullspace))
-        {
-            let constrained_bend = candidates
-                .iter()
-                .find(|c| matches!(c.source, PenaltySource::Primary))
-                .map(|c| c.matrix.clone());
-            let constrained_ridge = candidates
-                .iter()
-                .find(|c| matches!(c.source, PenaltySource::DoublePenaltyNullspace))
-                .map(|c| c.matrix.clone());
-            if let (Some(s_c), Some(r_c)) = (constrained_bend, constrained_ridge) {
-                let rebuilt = crate::basis::rebuild_metric_consistent_ridge(&s_c, &r_c)?;
-                let p = s_c.nrows();
-                for candidate in &mut candidates {
-                    if matches!(candidate.source, PenaltySource::DoublePenaltyNullspace) {
-                        match &rebuilt {
-                            Some(ridge) => {
-                                let (_, scale) = normalize_penalty(ridge.dense());
-                                candidate.matrix = ridge
-                                    .scaled(1.0 / scale, "normalized thin-plate null ridge")?;
-                                candidate.normalization_scale = scale;
-                                candidate.kronecker_factors = None;
-                                candidate.op = None;
-                            }
-                            // Constrained bending penalty is full rank: no null
-                            // space to shrink. Zero the block; the filter drops it.
-                            None => {
-                                candidate.matrix = ConstructiveQuadratic::zero(p);
-                                candidate.normalization_scale = 1.0;
-                                candidate.kronecker_factors = None;
-                                candidate.op = None;
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        rebuild_null_ridges(&mut candidates)?;
     }
     let filtered = filter_penalty_candidates(candidates)?;
     Ok(BasisBuildResult {
@@ -513,150 +470,6 @@ pub(crate) fn build_thin_plate_basiswithworkspace(
             radial_reparam: radial_reparam_meta,
         },
     })
-}
-
-/// Rebuild the thin-plate (Matérn-blended) penalty list at a NEW `length_scale`
-/// from FROZEN basis geometry — no data rows touched (#1033, n-free per-ψ
-/// penalty re-key). Mirrors the cold penalty assembly in
-/// `build_thin_plate_basiswithworkspace` (the bending + optional ridge built by
-/// `build_thin_plate_penalty_matrices`, normalized, gauge-restricted through
-/// the frozen identifiability transform, then filtered), but every input is the
-/// already-frozen `BasisMetadata::ThinPlate` (centers, identifiability
-/// transform); only `length_scale` moves.
-///
-/// Returns the per-block penalty matrices (term-local frame, same order/count
-/// the cold build emits) and the active per-block nullspace dims.
-pub fn thin_plate_penalties_at_length_scale(
-    centers: ArrayView2<'_, f64>,
-    identifiability_transform: Option<&Array2<f64>>,
-    radial_reparam: Option<&Array2<f64>>,
-    length_scale: f64,
-    double_penalty: bool,
-    workspace: &mut BasisWorkspace,
-) -> Result<(Vec<Array2<f64>>, Vec<usize>), BasisError> {
-    let internal_kernel_transform =
-        thin_plate_kernel_constraint_nullspace(centers, &mut workspace.cache)?;
-    let reduced_kernel_transform = if let Some(v) = radial_reparam {
-        if v.nrows() != internal_kernel_transform.ncols() {
-            crate::bail_dim_basis!(
-                "thin-plate radial reparam shape {:?} does not match constrained radial dimension {}",
-                v.dim(),
-                internal_kernel_transform.ncols()
-            );
-        }
-        fast_ab(&internal_kernel_transform, v)
-    } else {
-        let (v, _) = thin_plate_radial_reparam_from_centers(
-            centers,
-            length_scale,
-            &internal_kernel_transform,
-        )?;
-        fast_ab(&internal_kernel_transform, &v)
-    };
-    let (penalty_bending, penalty_ridge) = build_thin_plate_penalty_matrices(
-        centers,
-        length_scale,
-        &reduced_kernel_transform,
-        double_penalty,
-    )?;
-    let (penalty_bending_norm, c_bending) = normalize_penalty(&penalty_bending);
-    let mut candidates = vec![PenaltyCandidate {
-        matrix: ConstructiveQuadratic::try_from_dense_psd(
-            penalty_bending_norm,
-            "re-keyed thin-plate bending penalty",
-        )?,
-        source: PenaltySource::Primary,
-        normalization_scale: c_bending,
-        kronecker_factors: None,
-        op: None,
-    }];
-    if let Some(penalty_ridge) = penalty_ridge {
-        let (penalty_ridge_norm, c_ridge) = normalize_penalty(&penalty_ridge);
-        candidates.push(PenaltyCandidate {
-            matrix: ConstructiveQuadratic::try_from_dense_psd(
-                penalty_ridge_norm,
-                "re-keyed thin-plate null-function ridge",
-            )?,
-            source: PenaltySource::DoublePenaltyNullspace,
-            normalization_scale: c_ridge,
-            kronecker_factors: None,
-            op: None,
-        });
-    }
-    if let Some(gauge) =
-        identifiability_transform.map(|z| gam_problem::Gauge::from_block_transforms(&[z.clone()]))
-    {
-        candidates = candidates
-            .into_iter()
-            .map(|candidate| -> Result<PenaltyCandidate, BasisError> {
-                let matrix = candidate
-                    .matrix
-                    .restricted(&gauge, "re-keyed thin-plate identifiability")?;
-                Ok(PenaltyCandidate {
-                    matrix,
-                    source: candidate.source,
-                    normalization_scale: candidate.normalization_scale,
-                    kronecker_factors: None,
-                    op: None,
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        // Preserve the compact function metric through the frozen non-square
-        // identifiability chart. This mirrors the cold build so the n-free
-        // length-scale re-key produces the identical ridge.
-        if candidates
-            .iter()
-            .any(|c| matches!(c.source, PenaltySource::DoublePenaltyNullspace))
-        {
-            let constrained_bend = candidates
-                .iter()
-                .find(|c| matches!(c.source, PenaltySource::Primary))
-                .map(|c| c.matrix.clone());
-            let constrained_ridge = candidates
-                .iter()
-                .find(|c| matches!(c.source, PenaltySource::DoublePenaltyNullspace))
-                .map(|c| c.matrix.clone());
-            if let (Some(s_c), Some(r_c)) = (constrained_bend, constrained_ridge) {
-                let rebuilt = crate::basis::rebuild_metric_consistent_ridge(&s_c, &r_c)?;
-                let p = s_c.nrows();
-                for candidate in &mut candidates {
-                    if matches!(candidate.source, PenaltySource::DoublePenaltyNullspace) {
-                        match &rebuilt {
-                            Some(ridge) => {
-                                let (_, scale) = normalize_penalty(ridge.dense());
-                                candidate.matrix = ridge.scaled(
-                                    1.0 / scale,
-                                    "normalized re-keyed thin-plate null ridge",
-                                )?;
-                                candidate.normalization_scale = scale;
-                                candidate.kronecker_factors = None;
-                                candidate.op = None;
-                            }
-                            None => {
-                                candidate.matrix = ConstructiveQuadratic::zero(p);
-                                candidate.normalization_scale = 1.0;
-                                candidate.kronecker_factors = None;
-                                candidate.op = None;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let filtered = filter_penalty_candidates(candidates)?;
-    Ok((
-        filtered
-            .active
-            .iter()
-            .map(|penalty| penalty.matrix.clone())
-            .collect(),
-        filtered
-            .active
-            .iter()
-            .map(|penalty| penalty.nullity)
-            .collect(),
-    ))
 }
 
 /// Canonical domain guard for Matérn kernel evaluations: distance `r` must be
@@ -927,10 +740,14 @@ pub(crate) fn matern_kernel_radial_tripletwith_safe_ratio(
 /// For ν = 1/2 and ν = 3/2 where t and/or dt_dr diverge at r = 0, the
 /// collision entries are safe because D₁ and D₂ derivatives at coincident
 /// centers vanish via s_a = 0.
+///
+/// Every value is multiplied by `exp(decay)`; see [`nearest_decay`]. With a `decay` other than
+/// zero, `r` must be positive.
 pub(crate) fn matern_aniso_extended_radial_scalars(
     r: f64,
     length_scale: f64,
     nu: MaternNu,
+    decay: f64,
 ) -> Result<(f64, f64, f64, f64, f64), BasisError> {
     if !r.is_finite() || r < 0.0 {
         crate::bail_invalid_basis!(
@@ -949,7 +766,7 @@ pub(crate) fn matern_aniso_extended_radial_scalars(
         MaternNu::Half => {
             let s = 1.0 / length_scale;
             let a = s * r;
-            let e = (-a).exp();
+            let e = (decay - a).exp();
             let phi = e;
             if r == 0.0 {
                 // Center collision. φ(r) = exp(−s r) has a cusp at r = 0, so
@@ -995,7 +812,7 @@ pub(crate) fn matern_aniso_extended_radial_scalars(
         MaternNu::ThreeHalves => {
             let s = 3.0_f64.sqrt() / length_scale;
             let a = s * r;
-            let e = (-a).exp();
+            let e = (decay - a).exp();
             let phi = (1.0 + a) * e;
             let q = -s * s * e;
             if r == 0.0 {
@@ -1025,7 +842,7 @@ pub(crate) fn matern_aniso_extended_radial_scalars(
         MaternNu::FiveHalves => {
             let s = 5.0_f64.sqrt() / length_scale;
             let a = s * r;
-            let e = (-a).exp();
+            let e = (decay - a).exp();
             let phi = (1.0 + a + (a * a) / 3.0) * e;
             let q = -(s * s / 3.0) * (a + 1.0) * e;
             let t = (s * s * s * s / 3.0) * e;
@@ -1043,7 +860,7 @@ pub(crate) fn matern_aniso_extended_radial_scalars(
         MaternNu::SevenHalves => {
             let s = 7.0_f64.sqrt() / length_scale;
             let a = s * r;
-            let e = (-a).exp();
+            let e = (decay - a).exp();
             let phi = (1.0 + a + (2.0 / 5.0) * a * a + (1.0 / 15.0) * a * a * a) * e;
             let q = -(s * s / 15.0) * (a * a + 3.0 * a + 3.0) * e;
             let t = (s * s * s * s / 15.0) * (a + 1.0) * e;
@@ -1061,7 +878,7 @@ pub(crate) fn matern_aniso_extended_radial_scalars(
         MaternNu::NineHalves => {
             let s = 9.0_f64.sqrt() / length_scale;
             let a = s * r;
-            let e = (-a).exp();
+            let e = (decay - a).exp();
             let phi = (1.0
                 + a
                 + (3.0 / 7.0) * a * a
@@ -1080,14 +897,19 @@ pub(crate) fn matern_aniso_extended_radial_scalars(
 /// `d³t/dr³` of the third-order scalar `t` of
 /// [`matern_aniso_extended_radial_scalars`], for a kernel that admits the
 /// third-order operator, else `None`. The second η-derivative of the
-/// third-order tensor's `t'/r` factor needs it.
+/// third-order tensor's `t'/r` factor needs it. It is multiplied by `exp(decay)` as well.
 ///
 /// With `a = s r`, `t = s⁴ e^{−a} T(a)`, and `d/dr [s^m e^{−a} P(a)] =
 /// s^{m+1} e^{−a} (P' − P)(a)`, so `t''' = s⁷ e^{−a} ((D − 1)³ T)(a)`:
 ///   ν = 5/2: T = 1/3,               (D − 1)³T = −1/3;
 ///   ν = 7/2: T = (a + 1)/15,        (D − 1)³T = (2 − a)/15;
 ///   ν = 9/2: T = (a² + 3a + 3)/105, (D − 1)³T = a(3 − a)/105.
-pub(crate) fn matern_third_order_t_rrr(r: f64, length_scale: f64, nu: MaternNu) -> Option<f64> {
+pub(crate) fn matern_third_order_t_rrr(
+    r: f64,
+    length_scale: f64,
+    nu: MaternNu,
+    decay: f64,
+) -> Option<f64> {
     // Coefficients of (D − 1)³T in powers of `a`.
     let (s, [c0, c1, c2]) = match nu {
         MaternNu::Half | MaternNu::ThreeHalves => return None,
@@ -1096,7 +918,7 @@ pub(crate) fn matern_third_order_t_rrr(r: f64, length_scale: f64, nu: MaternNu) 
         MaternNu::NineHalves => (3.0 / length_scale, [0.0, 3.0 / 105.0, -1.0 / 105.0]),
     };
     let a = s * r;
-    Some(s.powi(7) * (-a).exp() * (c0 + a * (c1 + a * c2)))
+    Some(s.powi(7) * (decay - a).exp() * (c0 + a * (c1 + a * c2)))
 }
 
 #[inline(always)]
@@ -1129,6 +951,37 @@ pub(crate) fn center_distance(
         row.expect("centers is standard-layout, so every row is contiguous")
     };
     aniso_distance(row(k), row(j), eta)
+}
+
+/// `√(2ν)·r/ℓ` at the smallest positive distance `r` between two centers: the exponent that the
+/// tension and the third-order operator leave out.
+///
+/// Neither operator has an entry at a coincidence, so all their entries decay at least like
+/// `exp(−√(2ν)·r/ℓ)`. Beyond an exponent of 708 that factor loses digits in `f64`, and beyond 745
+/// it is zero, although the penalty `S/‖S‖_F` does not depend on it. The two operators are
+/// therefore built without it, at every length scale. Mass and stiffness have an entry of ordinary
+/// size at a coincidence and need nothing.
+pub(crate) fn nearest_decay(
+    centers: ArrayView2<'_, f64>,
+    aniso_log_scales: Option<&[f64]>,
+    length_scale: f64,
+    nu: MaternNu,
+) -> f64 {
+    let p = centers.nrows();
+    let nearest = (0..p)
+        .into_par_iter()
+        .map(|k| {
+            (k + 1..p)
+                .map(|j| center_distance(centers, k, j, aniso_log_scales))
+                .filter(|&r| r > 0.0)
+                .fold(f64::INFINITY, f64::min)
+        })
+        .reduce(|| f64::INFINITY, f64::min);
+    if nearest.is_finite() {
+        (2.0 * nu.half_integer_value()).sqrt() / length_scale * nearest
+    } else {
+        0.0
+    }
 }
 
 /// Pass over the collocated third-derivative operator of a radial kernel, for each of the `N`
@@ -1188,7 +1041,8 @@ pub(crate) fn third_order_operator_blocks<const N: usize>(
 }
 
 /// The energy factor of a Matérn kernel's third-order operator `D₃` in the coefficient chart of
-/// the other collocation operators: the triangular `R` with `RᵀR = (D₃Z)ᵀ(D₃Z)`.
+/// the other collocation operators: the triangular `R` with `RᵀR = (D₃Z)ᵀ(D₃Z)`, for `D₃` times
+/// `exp(decay)` ([`nearest_decay`]).
 ///
 /// The transform `Z` acts on the operator, before anything is squared. `Zᵀ(D₃ᵀD₃)Z` formed
 /// from the Gram is a difference of its entries wherever `Z` removes most of the operator, as at
@@ -1202,11 +1056,12 @@ pub(crate) fn matern_third_order_operator(
     include_intercept: bool,
     z_opt: Option<ArrayView2<'_, f64>>,
     aniso_log_scales: Option<&[f64]>,
+    decay: f64,
 ) -> Result<Array2<f64>, BasisError> {
     let kernel_cols = z_opt.map_or(centers.nrows(), |z| z.ncols());
     let mut factor = Array2::<f64>::zeros((0, kernel_cols));
     let radial = |k: usize, r: f64| -> Result<[(f64, f64); 1], BasisError> {
-        let (_, _, t, t_r, _) = matern_aniso_extended_radial_scalars(r, length_scale, nu)?;
+        let (_, _, t, t_r, _) = matern_aniso_extended_radial_scalars(r, length_scale, nu, decay)?;
         Ok([(row_scales[k] * t, row_scales[k] * t_r)])
     };
     third_order_operator_blocks(centers, aniso_log_scales, radial, |block| {
@@ -1551,6 +1406,8 @@ pub(crate) struct MaternCrossPenaltyContext {
     /// The third-order operator's symmetric rows ([`third_order_symmetric_rows`]); empty for
     /// a kernel without it.
     pub(crate) third_rows: Vec<([usize; 3], f64)>,
+    /// What the tension and the third-order operator leave out ([`nearest_decay`]).
+    pub(crate) decay: f64,
 }
 
 /// One penalty operator `D` with its η-rows, and its raw Gram `S = DᵀD` with the Gram's
@@ -1613,16 +1470,23 @@ impl MaternCrossPenaltyContext {
                 let cj: Vec<f64> = (0..d).map(|axis| self.centers[[j, axis]]).collect();
                 let (r, s_vec) = aniso_distance_and_components(&ci, &cj, &self.aniso_log_scales);
                 let (_, _, t, dt_dr, d2t_dr2) =
-                    matern_aniso_extended_radial_scalars(r, self.length_scale, self.nu)?;
-                if n3 > 0 {
-                    let t_rrr = matern_third_order_t_rrr(r, self.length_scale, self.nu)
+                    matern_aniso_extended_radial_scalars(r, self.length_scale, self.nu, 0.0)?;
+                // The tension and the third-order rows are zero at a coincidence.
+                let (_, _, far_t, far_dt_dr, far_d2t_dr2) = if r > 0.0 {
+                    matern_aniso_extended_radial_scalars(r, self.length_scale, self.nu, self.decay)?
+                } else {
+                    (0.0, 0.0, 0.0, 0.0, 0.0)
+                };
+                if n3 > 0 && r > 0.0 {
+                    let t_rrr = matern_third_order_t_rrr(r, self.length_scale, self.nu, self.decay)
                         .ok_or_else(|| {
                             BasisError::InvalidInput(format!(
                                 "Matérn nu={:?} admits no third-order operator",
                                 self.nu
                             ))
                         })?;
-                    let radial = ThirdOrderMetricRadial::new(r, t, dt_dr, d2t_dr2, t_rrr);
+                    let radial =
+                        ThirdOrderMetricRadial::new(r, far_t, far_dt_dr, far_d2t_dr2, t_rrr);
                     let h: Vec<f64> = (0..d).map(|axis| ci[axis] - cj[axis]).collect();
                     for (row, (axes, multiplicity)) in self.third_rows.iter().enumerate() {
                         let entry = ThirdOrderMetricEntry::new(*axes, &h, &metric_weights);
@@ -1640,14 +1504,14 @@ impl MaternCrossPenaltyContext {
                     let w_axis = metric_weights[axis];
                     let row = k * d + axis;
                     d1_cross_raw[[row, j]] = if r > 0.0 {
-                        dt_dr * sa_sb / r * h_axis
+                        far_dt_dr * sa_sb / r * h_axis
                             + if axis == axis_a {
-                                2.0 * t * s_b * h_axis
+                                2.0 * far_t * s_b * h_axis
                             } else {
                                 0.0
                             }
                             + if axis == axis_b {
-                                2.0 * t * s_a * h_axis
+                                2.0 * far_t * s_a * h_axis
                             } else {
                                 0.0
                             }
@@ -1731,6 +1595,7 @@ pub(crate) fn build_matern_operator_penalty_aniso_derivatives(
         }
     }
     let metric_weights = centered_aniso_metric_weights(eta);
+    let decay = nearest_decay(centers, Some(eta), length_scale, nu);
     // The third-order operator's rows, compressed over the symmetric index
     // triples, under the same (ν, d) gate as the forward collocation builder, so
     // both carry the block at every η. Empty for a kernel without it.
@@ -1787,16 +1652,23 @@ pub(crate) fn build_matern_operator_penalty_aniso_derivatives(
                 let (r, s_vec) = aniso_distance_and_components(&ci, &cj, eta);
 
                 let (phi, q, t, dt_dr, d2t_dr2) =
-                    matern_aniso_extended_radial_scalars(r, length_scale, nu)?;
+                    matern_aniso_extended_radial_scalars(r, length_scale, nu, 0.0)?;
+                // The tension and the third-order rows are zero at a coincidence.
+                let (_, far_q, far_t, far_dt_dr, far_d2t_dr2) = if r > 0.0 {
+                    matern_aniso_extended_radial_scalars(r, length_scale, nu, decay)?
+                } else {
+                    (0.0, 0.0, 0.0, 0.0, 0.0)
+                };
 
                 // --- D₃ (third derivatives, symmetric rows) and its η-rows ---
-                if n3 > 0 {
-                    let t_rrr = matern_third_order_t_rrr(r, length_scale, nu).ok_or_else(|| {
+                if n3 > 0 && r > 0.0 {
+                    let t_rrr = matern_third_order_t_rrr(r, length_scale, nu, decay).ok_or_else(|| {
                         BasisError::InvalidInput(format!(
                             "Matérn nu={nu:?} admits no third-order operator"
                         ))
                     })?;
-                    let radial = ThirdOrderMetricRadial::new(r, t, dt_dr, d2t_dr2, t_rrr);
+                    let radial =
+                        ThirdOrderMetricRadial::new(r, far_t, far_dt_dr, far_d2t_dr2, t_rrr);
                     let h: Vec<f64> = (0..d).map(|axis| ci[axis] - cj[axis]).collect();
                     for (row, (axes, multiplicity)) in third_rows.iter().enumerate() {
                         let entry = ThirdOrderMetricEntry::new(*axes, &h, &metric_weights);
@@ -1817,7 +1689,7 @@ pub(crate) fn build_matern_operator_penalty_aniso_derivatives(
                 for axis in 0..d {
                     let h_b = ci[axis] - cj[axis];
                     let w_b = metric_weights[axis];
-                    d1[[axis, j]] = q * w_b * h_b;
+                    d1[[axis, j]] = far_q * w_b * h_b;
                 }
 
                 // --- D₂ (full Hessian, row layout point × axis × axis) ---
@@ -1846,16 +1718,17 @@ pub(crate) fn build_matern_operator_penalty_aniso_derivatives(
                         let h_b = ci[b] - cj[b];
                         let w_b = metric_weights[b];
                         d1_eta[a][[b, j]] = if a == b {
-                            w_b * h_b * (t * s_a + 2.0 * q)
+                            w_b * h_b * (far_t * s_a + 2.0 * far_q)
                         } else {
-                            w_b * h_b * t * s_a
+                            w_b * h_b * far_t * s_a
                         };
                         d1_eta2[a][[b, j]] = if a == b && r > 0.0 {
-                            w_b * h_b * (dt_dr * s_a * s_a / r + 6.0 * t * s_a + 4.0 * q)
+                            w_b * h_b
+                                * (far_dt_dr * s_a * s_a / r + 6.0 * far_t * s_a + 4.0 * far_q)
                         } else if a == b {
                             0.0
                         } else if r > 0.0 {
-                            w_b * h_b * (dt_dr * s_a * s_a / r + 2.0 * t * s_a)
+                            w_b * h_b * (far_dt_dr * s_a * s_a / r + 2.0 * far_t * s_a)
                         } else {
                             0.0
                         };
@@ -1959,22 +1832,23 @@ pub(crate) fn build_matern_operator_penalty_aniso_derivatives(
     };
 
     let mut raw = vec![
-        (PenaltySource::OperatorMass, 1.0, d0_raw, d0_raw_eta, d0_raw_eta2),
-        (PenaltySource::OperatorTension, 0.0, d1_raw, d1_raw_eta, d1_raw_eta2),
-        (PenaltySource::OperatorStiffness, 0.0, d2_raw, d2_raw_eta, d2_raw_eta2),
+        (PenaltySource::OperatorMass, 1.0, 0.0, d0_raw, d0_raw_eta, d0_raw_eta2),
+        (PenaltySource::OperatorTension, 0.0, decay, d1_raw, d1_raw_eta, d1_raw_eta2),
+        (PenaltySource::OperatorStiffness, 0.0, 0.0, d2_raw, d2_raw_eta, d2_raw_eta2),
     ];
     if n3 > 0 {
-        raw.push((PenaltySource::OperatorThirdOrder, 0.0, d3_raw, d3_raw_eta, d3_raw_eta2));
+        raw.push((PenaltySource::OperatorThirdOrder, 0.0, decay, d3_raw, d3_raw_eta, d3_raw_eta2));
     }
     // Per operator, and in each per axis: the first and second derivatives of `S/‖S‖_F`.
     let mut derivatives: Vec<Vec<(Array2<f64>, Array2<f64>)>> = Vec::with_capacity(raw.len());
     let mut operators = Vec::with_capacity(raw.len());
     let mut candidates = Vec::with_capacity(raw.len());
-    for (source, intercept, d_raw, d_raw_eta, d_raw_eta2) in raw {
+    for (source, intercept, left_out, d_raw, d_raw_eta, d_raw_eta2) in raw {
         let d = pad(d_raw, intercept);
         candidates.push(collocation_operator_penalty_candidate(
             &d,
             source,
+            left_out,
             "Matérn anisotropic operator penalty",
         )?);
         let chart = operator_chart_scale(d.iter().copied());
@@ -2024,6 +1898,7 @@ pub(crate) fn build_matern_operator_penalty_aniso_derivatives(
         active_penalties: filtered.active,
         operators,
         third_rows,
+        decay,
     });
     let cross_provider = AnisoPenaltyCrossProvider::new(move |a: usize, b: usize| {
         let (axis_a, axis_b) = if a < b { (a, b) } else { (b, a) };
@@ -2104,76 +1979,6 @@ pub(crate) fn duchon_kernel_radial_triplet(
         );
     }
     Ok(triplet)
-}
-
-#[inline(always)]
-pub(crate) fn lower_triangular_offset(row: usize) -> usize {
-    if row & 1 == 0 {
-        (row / 2)
-            .checked_mul(row + 1)
-            .expect("lower-triangular row offset overflow")
-    } else {
-        row.checked_mul(row / 2 + 1)
-            .expect("lower-triangular row offset overflow")
-    }
-}
-
-pub(crate) fn lower_triangular_len(k: usize) -> usize {
-    if k & 1 == 0 {
-        (k / 2)
-            .checked_mul(k.checked_add(1).expect("lower-triangular length overflow"))
-            .expect("lower-triangular length overflow")
-    } else {
-        k.checked_mul(k / 2 + 1)
-            .expect("lower-triangular length overflow")
-    }
-}
-
-pub(crate) fn symmetric_matrix_from_lower_values(k: usize, values: &[f64]) -> Array2<f64> {
-    assert_eq!(values.len(), lower_triangular_len(k));
-    let mut g = Array2::<f64>::zeros((k, k));
-    let mut idx = 0usize;
-    for i in 0..k {
-        for j in 0..=i {
-            let v = values[idx];
-            g[[i, j]] = v;
-            if i != j {
-                g[[j, i]] = v;
-            }
-            idx += 1;
-        }
-    }
-    g
-}
-
-pub(crate) fn transform_closed_form_raw_block(
-    raw: &Array2<f64>,
-    kernel_nullspace: Option<&Array2<f64>>,
-    polynomial_block_cols: usize,
-    outer_identifiability: Option<&Array2<f64>>,
-) -> Array2<f64> {
-    let kernel_block = if let Some(z) = kernel_nullspace {
-        gam_problem::Gauge::from_block_transforms(&[z.clone()]).restrict_penalty(raw)
-    } else {
-        raw.clone()
-    };
-    let kernel_cols = kernel_block.nrows();
-    let total_pre = kernel_cols + polynomial_block_cols;
-    let padded = if polynomial_block_cols == 0 {
-        kernel_block
-    } else {
-        let mut padded = Array2::<f64>::zeros((total_pre, total_pre));
-        padded
-            .slice_mut(s![0..kernel_cols, 0..kernel_cols])
-            .assign(&kernel_block);
-        padded
-    };
-    let total = if let Some(t) = outer_identifiability {
-        gam_problem::Gauge::from_block_transforms(&[t.clone()]).restrict_penalty(&padded)
-    } else {
-        padded
-    };
-    symmetrize(&total)
 }
 
 pub(crate) fn symmetrize(matrix: &Array2<f64>) -> Array2<f64> {
@@ -2259,922 +2064,6 @@ pub(crate) fn normalize_penalty(matrix: &Array2<f64>) -> (Array2<f64>, f64) {
     }
 }
 
-pub(crate) fn closed_form_anisotropic_pair_value_with_powers(
-    q: usize,
-    m: usize,
-    s: usize,
-    kappa: f64,
-    eta_raw: &[f64],
-    powers: &closed_form_penalty::AnisoMetricPowers,
-    r: &[f64],
-    diagonal_epsilon: f64,
-    origin: closed_form_penalty::PairOrigin,
-) -> f64 {
-    assert_eq!(
-        eta_raw.len(),
-        r.len(),
-        "closed_form_anisotropic_pair_value_with_powers: eta/r dimension mismatch"
-    );
-    let j_prefactor = eta_raw.iter().sum::<f64>().exp();
-    if r.iter().all(|&value| value == 0.0) {
-        // Exact distributional diagonal first. In the convergent spectral
-        // strip the radial pointwise chain is singular at R=0, but the
-        // self-pair integral is finite and has a Gamma/Beta closed form.
-        // Outside that strip, odd-d hybrid Taylor covers the smooth pointwise
-        // diagonal; epsilon regularization is only the final non-convergent
-        // diagonal convention.
-        if let Some(bundle) =
-            closed_form_penalty::self_pair_bundle(q, m, s, kappa, eta_raw, origin)
-        {
-            return bundle.value;
-        }
-        let mut r_eps_buf = vec![0.0_f64; r.len()];
-        if !r_eps_buf.is_empty() {
-            r_eps_buf[0] = diagonal_epsilon * eta_raw[0].exp();
-        }
-        return j_prefactor
-            * closed_form_penalty::duchon_pair_kernel_with_powers(
-                q, m, s as f64, kappa, eta_raw, powers, &r_eps_buf, origin,
-            );
-    }
-
-    j_prefactor
-        * closed_form_penalty::duchon_pair_kernel_with_powers(
-            q, m, s as f64, kappa, eta_raw, powers, r, origin,
-        )
-}
-
-pub fn closed_form_anisotropic_pair_block(
-    centers: ArrayView2<'_, f64>,
-    q: usize,
-    m: usize,
-    s: usize,
-    kappa: f64,
-    aniso_log_scales: Option<&[f64]>,
-) -> Result<Array2<f64>, BasisError> {
-    let diagonal_epsilon =
-        closed_form_diagonal_lag(centers, q, m, s, kappa, aniso_log_scales)?;
-    Ok(closed_form_anisotropic_pair_block_with_origin(
-        centers,
-        q,
-        m,
-        s,
-        kappa,
-        aniso_log_scales,
-        closed_form_penalty::PairOrigin::Full,
-        diagonal_epsilon,
-    ))
-}
-
-/// [`closed_form_anisotropic_pair_block`] for a named kernel representative.
-/// [`closed_form_penalty::PairOrigin::Reduced`] subtracts the kernel's origin
-/// value from every entry, which only a kernel-constraint transform Z annihilates.
-///
-/// `diagonal_epsilon` is the lag the self-pair is read at, from
-/// [`closed_form_diagonal_lag`]. It is an ARGUMENT rather than a decision made
-/// here, so a caller holding an operator that already validated its centre set
-/// hands the same lag back instead of re-deriving it, and this routine stays
-/// infallible for the matrix-free paths that cannot carry a refusal.
-pub(crate) fn closed_form_anisotropic_pair_block_with_origin(
-    centers: ArrayView2<'_, f64>,
-    q: usize,
-    m: usize,
-    s: usize,
-    kappa: f64,
-    aniso_log_scales: Option<&[f64]>,
-    origin: closed_form_penalty::PairOrigin,
-    diagonal_epsilon: f64,
-) -> Array2<f64> {
-    // Math team Letter A §9: G_q(η_raw, κ) ≠ G_q(η_centered, κ) in general;
-    // the relation involves an exp((2d-4m-4s)μ) prefactor and a κ rescaling
-    // that don't reduce to a uniform Jacobian. Use raw η directly so the
-    // pair-block matches the closed-form Lebesgue penalty's natural raw-η
-    // parameterization, and so its η-derivatives (computed elsewhere via
-    // `pair_block_radial_with_j_second_derivatives` with raw η) are already
-    // ∂G_q/∂η_raw without any chain-rule conversion.
-    let k = centers.nrows();
-    let d = centers.ncols();
-    let zeros: Vec<f64>;
-    let eta_raw: &[f64] = match aniso_log_scales {
-        Some(eta) => eta,
-        None => {
-            zeros = vec![0.0_f64; d];
-            &zeros
-        }
-    };
-    let powers = closed_form_penalty::AnisoMetricPowers::new(eta_raw);
-
-    // Parallelize by independent lower-triangular rows. This keeps one lag
-    // scratch buffer per worker row, avoids the sqrt-based flat-index decode
-    // in the hot loop, and still evaluates each symmetric pair only once.
-    let n_pairs = lower_triangular_len(k);
-    let mut values = vec![0.0_f64; n_pairs];
-    let values_ptr = SendPtr(values.as_mut_ptr());
-    (0..k).into_par_iter().for_each(|i| {
-        let row_ptr = values_ptr.add(lower_triangular_offset(i));
-        let mut r_buf: SmallVec<[f64; 16]> = SmallVec::with_capacity(d);
-        r_buf.resize(d, 0.0);
-        for j in 0..=i {
-            for axis in 0..d {
-                r_buf[axis] = centers[[i, axis]] - centers[[j, axis]];
-            }
-            let value = closed_form_anisotropic_pair_value_with_powers(
-                q, m, s, kappa, eta_raw, &powers, &r_buf, diagonal_epsilon, origin,
-            );
-            // SAFETY: values has k(k+1)/2 slots; for i in 0..k and j ∈ 0..=i,
-            // lower_triangular_offset(i)+j is in bounds. Each rayon iteration
-            // owns a distinct lower-triangular row, so writes are disjoint.
-            unsafe {
-                *row_ptr.add(j) = value;
-            }
-        }
-    });
-
-    symmetric_matrix_from_lower_values(k, &values)
-}
-
-/// Pure-Duchon (κ=0) variant of [`closed_form_anisotropic_pair_block`].
-///
-/// Uses the analytic radial-derivative path
-/// `closed_form_penalty::anisotropic_duchon_penalty_radial_with_powers`, which handles
-/// κ=0 cleanly by delegating to pure-Riesz radial derivatives. The
-/// Schoenberg path is undefined at κ=0 in low dimensions, so this variant
-/// must be used in place of [`closed_form_anisotropic_pair_block`] for
-/// `length_scale = None` (pure-Duchon) penalty assembly.
-///
-/// Self-pairs (R=0) take the exact `R → 0⁺` limit
-/// `closed_form_penalty::pure_duchon_self_pair_value` (integer or fractional
-/// `s`): `0` whenever the UV clause `4(m+s) > d + 2q` of
-/// `duchon_closed_form_operator_penalty_converges` holds. Outside that regime
-/// the self-pair diverges and no closed-form block exists, so calling this
-/// without the convergence gate is a contract violation and panics.
-pub fn closed_form_anisotropic_pair_block_pure(
-    centers: ArrayView2<'_, f64>,
-    q: usize,
-    m: usize,
-    s: f64,
-    aniso_log_scales: Option<&[f64]>,
-) -> Array2<f64> {
-    let k = centers.nrows();
-    let d = centers.ncols();
-    let eta_centered: Vec<f64> = if let Some(eta) = aniso_log_scales {
-        let mean = centered_aniso_log_scale_mean(eta);
-        eta.iter()
-            .map(|&v| centered_aniso_log_scale(v, mean))
-            .collect()
-    } else {
-        vec![0.0_f64; d]
-    };
-    let j_prefactor = eta_centered.iter().sum::<f64>().exp();
-
-    // The exact self-pair limit `g_q(0)`, shared by every diagonal entry.
-    let self_pair = j_prefactor
-        * closed_form_penalty::pure_duchon_self_pair_value(q, d, m, s, &eta_centered)
-            .unwrap_or_else(|| {
-                // SAFETY: outside the UV clause `4(m+s) > d + 2q` the self-pair diverges
-                // and no closed-form block exists; callers gate on
-                // `duchon_closed_form_operator_penalty_converges`, so reaching this is a
-                // broken contract, and no finite value may stand in for the limit.
-                panic!(
-                    "closed_form_anisotropic_pair_block_pure: q={q} d={d} m={m} s={s} violates \
-                     the UV clause 4(m+s) > d + 2q, so the self-pair diverges; callers must gate \
-                     on duchon_closed_form_operator_penalty_converges"
-                )
-            });
-    let powers = closed_form_penalty::AnisoMetricPowers::new(&eta_centered);
-
-    // Parallelize by independent lower-triangular rows and evaluate each
-    // symmetric pair once while reusing a single lag scratch buffer per row.
-    let n_pairs = lower_triangular_len(k);
-    let eta_slice: &[f64] = eta_centered.as_slice();
-    let mut values = vec![0.0_f64; n_pairs];
-    let values_ptr = SendPtr(values.as_mut_ptr());
-    (0..k).into_par_iter().for_each(|i| {
-        let row_ptr = values_ptr.add(lower_triangular_offset(i));
-        let mut r_buf: SmallVec<[f64; 16]> = SmallVec::with_capacity(d);
-        r_buf.resize(d, 0.0);
-        for j in 0..=i {
-            for axis in 0..d {
-                r_buf[axis] = centers[[i, axis]] - centers[[j, axis]];
-            }
-            let value = if i == j {
-                self_pair
-            } else {
-                j_prefactor
-                    * closed_form_penalty::anisotropic_duchon_penalty_radial_with_powers(
-                        q, m, s, 0.0, eta_slice, &powers, &r_buf,
-                    )
-            };
-            // SAFETY: values has k(k+1)/2 slots; for i in 0..k and j ∈ 0..=i,
-            // lower_triangular_offset(i)+j is in bounds. Each rayon iteration
-            // owns a distinct lower-triangular row, so writes are disjoint.
-            unsafe {
-                *row_ptr.add(j) = value;
-            }
-        }
-    });
-
-    symmetric_matrix_from_lower_values(k, &values)
-}
-
-/// The lag at which a pure-Duchon (κ = 0) self-pair is read when its zero-lag
-/// integral has no closed form.
-///
-/// `closed_form_penalty::self_pair_bundle` supplies the exact diagonal wherever
-/// the self-pair integral converges, and
-/// `closed_form_anisotropic_pair_value_with_powers` reads it there. Where it does
-/// not converge, the pointwise radial chain is singular at `R = 0` and the
-/// diagonal is a CONVENTION — but the convention is fixed by the arithmetic
-/// rather than chosen. Every lag in the block is formed by one expression,
-/// `R² = Σ_a b_a·δ_a²` with `b_a = exp(−2η_a)`, a `d`-term accumulation whose
-/// forward error is `γ_d·Σ_a b_a·δ_a²` (Higham, *ASNA* 2nd ed., §3.1). At the
-/// block's widest separation that error is
-/// `gam_linalg::roundoff::accumulation_band(d, R²_max)`, and its square root is
-/// the smallest `R` the formula that produced every off-diagonal entry still
-/// resolves from zero. Reading the diagonal there places it as close to the
-/// singularity as binary64 can place a lag that is still a lag, and it is
-/// scale-covariant: rescaling the centres moves the diagonal's lag by the same
-/// factor as every off-diagonal lag.
-///
-/// A centre set with no separation at all (`k <= 1`, `d == 0`, or every centre
-/// identical) has no lag scale, and this regime has no zero-lag value either, so
-/// there is no radius at which the self-pair can be read. That is refused here,
-/// where the cause is visible, rather than left to surface downstream as a
-/// non-representable Gram.
-pub(crate) fn pure_duchon_diagonal_epsilon(
-    centers: ArrayView2<'_, f64>,
-    eta_log_scales: &[f64],
-) -> Result<f64, BasisError> {
-    let k = centers.nrows();
-    let d = centers.ncols();
-    let mut widest_squared_lag = 0.0_f64;
-    if k > 1 && d > 0 {
-        for i in 0..k {
-            for j in 0..i {
-                let mut acc = 0.0_f64;
-                for axis in 0..d {
-                    let delta = centers[[i, axis]] - centers[[j, axis]];
-                    let b = (-2.0 * eta_log_scales[axis]).exp();
-                    acc += b * delta * delta;
-                }
-                widest_squared_lag = widest_squared_lag.max(acc);
-            }
-        }
-    }
-    if !(widest_squared_lag > 0.0) {
-        crate::bail_invalid_basis!(
-            "pure-Duchon closed-form penalty: {k} centre(s) in {d} dimension(s) carry no \
-             separation the lag formula `R² = Σ_a exp(−2η_a)·δ_a²` resolves, and this \
-             (q, m, s, κ) has no analytic zero-lag self-pair value, so there is no radius at \
-             which the diagonal can be read. Supply centres that differ, or a smoothness and \
-             curvature order whose self-pair integral converges"
-        );
-    }
-    Ok(gam_linalg::roundoff::accumulation_band(d, widest_squared_lag).sqrt())
-}
-
-/// The lag a closed-form pair block reads its diagonal at.
-///
-/// Exactly `0` wherever `closed_form_penalty::self_pair_bundle` has the
-/// analytic zero-lag value (the pair routine reads it there and never touches
-/// the lag), and otherwise the smallest separation the centre set resolves,
-/// which refuses when there is none. This is the ONE place that decides between
-/// the two; the pair block, its ψ-derivative sibling and the operator all take
-/// the answer as an argument, so no route can form a diagonal on a different
-/// rule than the one that validated it.
-pub fn closed_form_diagonal_lag(
-    centers: ArrayView2<'_, f64>,
-    q: usize,
-    m: usize,
-    s: usize,
-    kappa: f64,
-    aniso_log_scales: Option<&[f64]>,
-) -> Result<f64, BasisError> {
-    let d = centers.ncols();
-    let zeros: Vec<f64>;
-    let eta_raw: &[f64] = match aniso_log_scales {
-        Some(eta) => eta,
-        None => {
-            zeros = vec![0.0_f64; d];
-            &zeros
-        }
-    };
-    if closed_form_penalty::analytic_self_pair_bundle(q, m, s, kappa, eta_raw).is_some() {
-        return Ok(0.0);
-    }
-    pure_duchon_diagonal_epsilon(centers, eta_raw)
-}
-
-/// The pair-kernel representative a Gram restricted by `kernel_nullspace` may use.
-///
-/// The kernel constraint makes every column of Z orthogonal to the constant. The
-/// origin-reduced kernel changes every pair entry by the same constant
-/// `J·g_q(0)`, so Z^T G Z is unchanged. Without Z the full kernel is required.
-pub(crate) fn closed_form_pair_origin(
-    kernel_nullspace: Option<&Array2<f64>>,
-) -> closed_form_penalty::PairOrigin {
-    if kernel_nullspace.is_some() {
-        closed_form_penalty::PairOrigin::Reduced
-    } else {
-        closed_form_penalty::PairOrigin::Full
-    }
-}
-
-pub(crate) fn closed_form_operator_penalty_in_total_basis(
-    centers: ArrayView2<'_, f64>,
-    q: usize,
-    p_order: usize,
-    s_order: usize,
-    kappa: f64,
-    aniso_log_scales: Option<&[f64]>,
-    kernel_nullspace: Option<&Array2<f64>>,
-    polynomial_block_cols: usize,
-    outer_identifiability: Option<&Array2<f64>>,
-    diagonal_epsilon: f64,
-) -> Array2<f64> {
-    // 1. Closed-form penalty in raw kernel basis (K×K). Z annihilates the
-    //    constant, so a constrained Gram is read on the origin-reduced kernel.
-    let origin = closed_form_pair_origin(kernel_nullspace);
-    let g_raw = closed_form_anisotropic_pair_block_with_origin(
-        centers,
-        q,
-        p_order,
-        s_order,
-        kappa,
-        aniso_log_scales,
-        origin,
-        diagonal_epsilon,
-    );
-    // 2. Apply kernel-constraint nullspace transform Z (K×kernel_cols).
-    let g_kernel = if let Some(z) = kernel_nullspace {
-        gam_problem::Gauge::from_block_transforms(&[z.clone()]).restrict_penalty(&g_raw)
-    } else {
-        g_raw
-    };
-    // 3. Block-diag pad polynomial nullspace (zero penalty in continuous form).
-    let kernel_cols = g_kernel.nrows();
-    let total_pre_cols = kernel_cols + polynomial_block_cols;
-    let g_padded = if polynomial_block_cols == 0 {
-        g_kernel
-    } else {
-        let mut padded = Array2::<f64>::zeros((total_pre_cols, total_pre_cols));
-        padded
-            .slice_mut(s![0..kernel_cols, 0..kernel_cols])
-            .assign(&g_kernel);
-        padded
-    };
-    // 4. Apply outer spatial identifiability transform if any.
-    let g_total = if let Some(t) = outer_identifiability {
-        gam_problem::Gauge::from_block_transforms(&[t.clone()]).restrict_penalty(&g_padded)
-    } else {
-        g_padded
-    };
-    symmetrize(&g_total)
-}
-
-/// Closed-form penalty value `S_q` and its log-κ derivatives `S_q_psi`,
-/// `S_q_psi_psi` in the final (post-transform) basis space, computed via
-/// `pair_block_radial_with_j_second_derivatives` from the closed_form_penalty
-/// module. Bundle's `d_kappa` and `d2_kappa` are κ-derivatives; chain rule
-/// converts to log-κ: `∂/∂ψ = κ·∂/∂κ`,
-/// `∂²/∂ψ² = κ²·∂²/∂κ² + κ·∂/∂κ`.
-///
-/// All three matrices share the same Z + poly-pad + outer-T transform pipeline
-/// as `closed_form_operator_penalty_in_total_basis` (the transforms are
-/// linear and commute with parameter differentiation).
-pub(crate) fn closed_form_psi_derivatives_in_total_basis(
-    centers: ArrayView2<'_, f64>,
-    q: usize,
-    p_order: usize,
-    s_order: usize,
-    kappa: f64,
-    aniso_log_scales: Option<&[f64]>,
-    kernel_nullspace: Option<&Array2<f64>>,
-    polynomial_block_cols: usize,
-    outer_identifiability: Option<&Array2<f64>>,
-) -> Result<(Array2<f64>, Array2<f64>, Array2<f64>), BasisError> {
-    let k = centers.nrows();
-    let d = centers.ncols();
-    let zeros: Vec<f64>;
-    let eta_raw: &[f64] = match aniso_log_scales {
-        Some(eta) => eta,
-        None => {
-            zeros = vec![0.0_f64; d];
-            &zeros
-        }
-    };
-    let r_eps = closed_form_diagonal_lag(centers, q, p_order, s_order, kappa, aniso_log_scales)?;
-    let powers = closed_form_penalty::AnisoMetricPowers::new(eta_raw);
-    let origin = closed_form_pair_origin(kernel_nullspace);
-
-    let n_pairs = lower_triangular_len(k);
-    let mut g_values = vec![0.0_f64; n_pairs];
-    let mut g_psi_values = vec![0.0_f64; n_pairs];
-    let mut g_psi_psi_values = vec![0.0_f64; n_pairs];
-    let g_ptr = SendPtr(g_values.as_mut_ptr());
-    let g_psi_ptr = SendPtr(g_psi_values.as_mut_ptr());
-    let g_psi_psi_ptr = SendPtr(g_psi_psi_values.as_mut_ptr());
-    (0..k).into_par_iter().for_each(|i| {
-        let row_offset = lower_triangular_offset(i);
-        let g_row = g_ptr.add(row_offset);
-        let g_psi_row = g_psi_ptr.add(row_offset);
-        let g_psi_psi_row = g_psi_psi_ptr.add(row_offset);
-        let mut r_buf: SmallVec<[f64; 16]> = SmallVec::with_capacity(d);
-        r_buf.resize(d, 0.0);
-        let mut r_eps_buf: SmallVec<[f64; 16]> = SmallVec::with_capacity(d);
-        r_eps_buf.resize(d, 0.0);
-        if d > 0 {
-            r_eps_buf[0] = r_eps * eta_raw[0].exp();
-        }
-        for j in 0..=i {
-            for axis in 0..d {
-                r_buf[axis] = centers[[i, axis]] - centers[[j, axis]];
-            }
-            let bundle = if i == j {
-                closed_form_penalty::self_pair_bundle(q, p_order, s_order, kappa, eta_raw, origin)
-                    .unwrap_or_else(|| {
-                        closed_form_penalty::pair_block_radial_with_j_second_derivatives_with_powers(
-                            q, p_order, s_order, kappa, eta_raw, &powers, &r_eps_buf, origin,
-                        )
-                    })
-            } else {
-                closed_form_penalty::pair_block_radial_with_j_second_derivatives_with_powers(
-                    q, p_order, s_order, kappa, eta_raw, &powers, &r_buf, origin,
-                )
-            };
-            // SAFETY: each output has k(k+1)/2 slots; for i in 0..k and j ∈ 0..=i,
-            // lower_triangular_offset(i)+j is in bounds. Each rayon iteration
-            // owns that lower-triangular row in every output, so writes are disjoint.
-            unsafe {
-                *g_row.add(j) = bundle.value;
-                *g_psi_row.add(j) = kappa * bundle.d_kappa;
-                *g_psi_psi_row.add(j) = kappa * kappa * bundle.d2_kappa + kappa * bundle.d_kappa;
-            }
-        }
-    });
-    let g = symmetric_matrix_from_lower_values(k, &g_values);
-    let g_psi = symmetric_matrix_from_lower_values(k, &g_psi_values);
-    let g_psi_psi = symmetric_matrix_from_lower_values(k, &g_psi_psi_values);
-
-    // Apply Z + poly-pad + T to each of g, g_psi, g_psi_psi identically.
-    Ok((
-        transform_closed_form_raw_block(
-            &g,
-            kernel_nullspace,
-            polynomial_block_cols,
-            outer_identifiability,
-        ),
-        transform_closed_form_raw_block(
-            &g_psi,
-            kernel_nullspace,
-            polynomial_block_cols,
-            outer_identifiability,
-        ),
-        transform_closed_form_raw_block(
-            &g_psi_psi,
-            kernel_nullspace,
-            polynomial_block_cols,
-            outer_identifiability,
-        ),
-    ))
-}
-
-#[inline(always)]
-pub(crate) fn duchon_closed_form_operator_penalty_converges(
-    q: usize,
-    p_order: usize,
-    s_order: f64,
-    dimension: usize,
-) -> bool {
-    // Real-valued conditions so fractional `s_order` falls inside the
-    // convergent regime when admissible. Integer values reduce to the
-    // original strict inequalities exactly.
-    let four_ms = 4.0 * (p_order as f64 + s_order);
-    let dp2q = (dimension + 2 * q) as f64;
-    let four_m = (4 * p_order) as f64;
-    four_ms > dp2q && dp2q > four_m && 2 * p_order >= q + 1
-}
-
-/// CPD-adequacy gate for the *scale-free* (`length_scale = None`) Duchon
-/// closed-form pair block. The pure-polyharmonic pair block is
-/// `S_q[i, j] ∝ R_J^d(|c_i − c_j|)` with `J = 2(p+s) − q`, which is only
-/// *conditionally* positive-definite — its projection onto the
-/// polynomial-orthogonal complement is PSD iff the spec's polynomial
-/// null-space order is at least the kernel's CPD order
-/// (Wendland Thm 8.17 / 8.18).
-///
-/// For the *hybrid* Matérn-blended path (`length_scale = Some`) the kernel
-/// is strictly positive definite (Matérn regularization at low
-/// frequencies), so no CPD restriction is needed — the UV/IR convergence
-/// check is sufficient. This function is therefore only consulted from
-/// the pure-Duchon candidate factory.
-///
-/// Concrete tripwire: at `d=8, p_order=2, s_order=3.5` with the Linear
-/// null space, the closed-form pair block for q ∈ {1, 2} has CPD order
-/// `(2J − d)/2 + 1 ∈ {7, 6}` (log case fires because `2s = 7` makes
-/// `2J − d` an even integer at even `d`). Without this gate the
-/// closed-form matrix at centers was non-PSD (15 / 30 negative
-/// eigenvalues); with this gate, both q's route to collocation
-/// `D_qᵀD_q` (PSD by construction). TPS sanity: `d=2, p=2, s=0, q=2`
-/// gives `2J − d = 2`, log case, CPD order = 2, matched exactly by
-/// the Linear null space.
-pub(crate) fn duchon_pure_closed_form_pair_block_cpd_adequate(
-    q: usize,
-    p_order: usize,
-    s_order: f64,
-    dimension: usize,
-) -> bool {
-    // β = 2J − d where J = 2(p+s) − q. Equivalently β = 4(p+s) − 2q − d.
-    let beta = 4.0 * (p_order as f64 + s_order) - 2.0 * q as f64 - dimension as f64;
-    if beta < 0.0 {
-        return false;
-    }
-    // Non-log case: kernel `c · r^β` is CPD of order ⌈(β+1)/2⌉ (Wendland
-    // Thm 8.17); for odd β this is `(β+1)/2`, and fractional β rounds up. Log
-    // case: kernel `c · r^{2n}(ln r + A_n)` at `β = 2n` is CPD of order `n + 1`
-    // (Thm 8.18), which is the same `⌈(2n+1)/2⌉`. One expression therefore
-    // decides both, with no test of whether `β` is an even integer.
-    let cpd_required = ((beta + 1.0) / 2.0).ceil() as usize;
-    p_order >= cpd_required
-}
-
-pub(crate) fn operator_penalty_candidates_closed_form(
-    centers: ArrayView2<'_, f64>,
-    d0: &Array2<f64>,
-    d1: &Array2<f64>,
-    d2: &Array2<f64>,
-    // The chart amplitude the collocation blocks already carry (gam#979);
-    // a closed-form Gram that replaces a quadrature is scaled by its square
-    // so both branches agree.
-    kernel_amplification: f64,
-    spec: &DuchonOperatorPenaltySpec,
-    p_order: usize,
-    s_order: usize,
-    length_scale: f64,
-    aniso_log_scales: Option<&[f64]>,
-    kernel_nullspace: Option<&Array2<f64>>,
-    polynomial_block_cols: usize,
-    outer_identifiability: Option<&Array2<f64>>,
-) -> Result<Vec<PenaltyCandidate>, BasisError> {
-    let kappa = duchon_inverse_length_scale(length_scale, "Duchon operator penalty candidates")?;
-    let amp2 = kernel_amplification * kernel_amplification;
-
-    // Per-q Duchon convergence regime: closed-form Lebesgue kernel matrix is
-    // PSD only when both UV `4(m+s) > d + 2q` and IR `d + 2q > 4m` hold,
-    // and the partial-fraction expansion in `isotropic_duchon_penalty`
-    // requires `2m - q ≥ 1`. Even-dimensional log-Riesz terms are handled
-    // analytically by the canonical finite-part shift in `riesz_kernel_value`.
-    // Outside this convergence regime the continuous Lebesgue Gram does not
-    // define the desired PSD operator block, so the finite-K collocation
-    // `D_q^T D_q` Gram remains the mathematically different object.
-    let d = centers.ncols();
-
-    // Threshold for emitting an operator-form handle alongside the dense
-    // matrix. Above this raw kernel size, the closed-form factory attaches
-    // a `ClosedFormPenaltyOperator` so downstream consumers (PCG-against-
-    // implicit-H, Hutchinson EDF) can reuse the operator's matvec without
-    // rebuilding the dense Gram. Below threshold, dense-only is preserved
-    // (Cholesky on the small materialized H is faster).
-    let emit_operator = centers.nrows() > CLOSED_FORM_OPERATOR_THRESHOLD;
-
-    use crate::analytic_penalties::{PenaltyOp, ScaledPenaltyOp};
-
-    // `diagonal_lag` is read ONCE per order, by the caller below, and handed to
-    // both the dense Gram and the operator handle, so the two cannot form a
-    // diagonal on different rules. The read is what refuses a centre set with no
-    // separation, and it happens before either of them is built on it.
-    let make_op = |q: usize, c: f64, diagonal_lag: f64| -> Option<std::sync::Arc<dyn PenaltyOp>> {
-        if !emit_operator {
-            return None;
-        }
-        if !duchon_closed_form_operator_penalty_converges(q, p_order, s_order as f64, d) {
-            return None;
-        }
-        let raw_op = std::sync::Arc::new(
-            crate::basis::closed_form_operator::ClosedFormPenaltyOperator::new(
-                centers,
-                q,
-                p_order,
-                s_order,
-                kappa,
-                aniso_log_scales,
-                kernel_nullspace,
-                polynomial_block_cols,
-                outer_identifiability,
-                diagonal_lag,
-            ),
-        );
-        // The candidate's `matrix` is the closed-form Gram divided by its
-        // Frobenius norm `c`. Wrap in `ScaledPenaltyOp` with factor `1/c`
-        // so `op.as_dense()` matches the candidate's dense matrix.
-        // The raw operator is the un-amplified closed form; the dense matrix
-        // it stands in for is `amp2 · raw / c`.
-        let scale = if c.is_finite() && c > 0.0 { amp2 / c } else { amp2 };
-        let scaled: std::sync::Arc<dyn PenaltyOp> =
-            std::sync::Arc::new(ScaledPenaltyOp::new(raw_op, scale));
-        Some(scaled)
-    };
-
-    // Each order is materialized ONLY when its spec is active, so a disabled
-    // order never touches its `d_q` operand (lets the caller build `D_q` with
-    // `max_op = max active order` and skip the `O(d²)`-row Hessian — the
-    // `D2`-skip). Mass is the *centered* collocation Gram `Σ(f−f̄)²`, identical
-    // to the pure path, so the constant direction is genuinely unpenalized.
-    let mut out = Vec::new();
-    if matches!(spec.mass, OperatorPenaltySpec::Active { .. }) {
-        let (s0, c0) = normalize_penalty(&symmetrize(&centered_design_gram(d0)));
-        out.push(PenaltyCandidate {
-            matrix: ConstructiveQuadratic::try_from_dense_psd(
-                s0,
-                "closed-form operator mass penalty",
-            )?,
-            source: PenaltySource::OperatorMass,
-            normalization_scale: c0,
-            kronecker_factors: None,
-            op: None,
-        });
-    }
-    if matches!(spec.tension, OperatorPenaltySpec::Active { .. }) {
-        let tension_closed_form =
-            duchon_closed_form_operator_penalty_converges(1, p_order, s_order as f64, d);
-        // Read the diagonal lag before anything is built on it. Outside the
-        // closed-form regime nothing reads it, and `make_op` refuses the handle
-        // on the same predicate, so no lag is derived for a route that has none.
-        let tension_lag = if tension_closed_form {
-            closed_form_diagonal_lag(centers, 1, p_order, s_order, kappa, aniso_log_scales)?
-        } else {
-            0.0
-        };
-        let s1_raw = if tension_closed_form {
-            amp2 * closed_form_operator_penalty_in_total_basis(
-                centers,
-                1,
-                p_order,
-                s_order,
-                kappa,
-                aniso_log_scales,
-                kernel_nullspace,
-                polynomial_block_cols,
-                outer_identifiability,
-                tension_lag,
-            )
-        } else {
-            symmetrize(&fast_ata(d1))
-        };
-        let (s1, c1) = normalize_penalty(&s1_raw);
-        let op = make_op(1, c1, tension_lag);
-        out.push(PenaltyCandidate {
-            matrix: ConstructiveQuadratic::try_from_dense_psd(
-                s1,
-                "closed-form operator tension penalty",
-            )?,
-            source: PenaltySource::OperatorTension,
-            normalization_scale: c1,
-            kronecker_factors: None,
-            op,
-        });
-    }
-    if matches!(spec.stiffness, OperatorPenaltySpec::Active { .. }) {
-        let stiffness_closed_form =
-            duchon_closed_form_operator_penalty_converges(2, p_order, s_order as f64, d);
-        // Read the diagonal lag before anything is built on it. Outside the
-        // closed-form regime nothing reads it, and `make_op` refuses the handle
-        // on the same predicate, so no lag is derived for a route that has none.
-        let stiffness_lag = if stiffness_closed_form {
-            closed_form_diagonal_lag(centers, 2, p_order, s_order, kappa, aniso_log_scales)?
-        } else {
-            0.0
-        };
-        let s2_raw = if stiffness_closed_form {
-            amp2 * closed_form_operator_penalty_in_total_basis(
-                centers,
-                2,
-                p_order,
-                s_order,
-                kappa,
-                aniso_log_scales,
-                kernel_nullspace,
-                polynomial_block_cols,
-                outer_identifiability,
-                stiffness_lag,
-            )
-        } else {
-            symmetrize(&fast_ata(d2))
-        };
-        let (s2, c2) = normalize_penalty(&s2_raw);
-        let op = make_op(2, c2, stiffness_lag);
-        out.push(PenaltyCandidate {
-            matrix: ConstructiveQuadratic::try_from_dense_psd(
-                s2,
-                "closed-form operator stiffness penalty",
-            )?,
-            source: PenaltySource::OperatorStiffness,
-            normalization_scale: c2,
-            kronecker_factors: None,
-            op,
-        });
-    }
-    Ok(out)
-}
-
-/// Threshold above which the closed-form factory emits an operator-form `op`
-/// handle alongside the dense matrix. Above 1500 raw kernel rows, downstream
-/// consumers (PCG-against-implicit-H, Hutchinson EDF) reuse the operator's
-/// matvec without rebuilding the dense Gram. Below it, only the dense form is
-/// emitted — direct Cholesky on the small materialized H is faster than
-/// PCG-against-implicit-H.
-pub(crate) const CLOSED_FORM_OPERATOR_THRESHOLD: usize = 1500;
-
-/// Pure-Duchon (κ=0 / `length_scale = None`) counterpart of
-/// [`closed_form_operator_penalty_in_total_basis`]. Uses
-/// [`closed_form_anisotropic_pair_block_pure`] to evaluate the closed-form
-/// penalty via analytic radial derivatives of the pure-Riesz kernel, which
-/// is finite for R > 0 in any (m, s, d, q) regime where
-/// `radial_derivatives_of_isotropic_duchon` is defined. The self-pair (R=0)
-/// takes its exact limit inside the pair-block routine.
-pub(crate) fn closed_form_operator_penalty_in_total_basis_pure(
-    centers: ArrayView2<'_, f64>,
-    q: usize,
-    p_order: usize,
-    s_order: f64,
-    aniso_log_scales: Option<&[f64]>,
-    kernel_nullspace: Option<&Array2<f64>>,
-    polynomial_block_cols: usize,
-    outer_identifiability: Option<&Array2<f64>>,
-) -> Array2<f64> {
-    // The whole scale-free Duchon chain — pair block, anisotropic radial,
-    // uniform-metric branch, isotropic radial derivatives, Riesz kernel, and
-    // the exact self-pair limit — is `f64`-threaded for `kappa = 0`.
-    assert!(
-        s_order.is_finite() && s_order >= 0.0,
-        "closed_form_operator_penalty_in_total_basis_pure: s_order must be finite and ≥ 0, got {s_order}"
-    );
-    let g_raw =
-        closed_form_anisotropic_pair_block_pure(centers, q, p_order, s_order, aniso_log_scales);
-    let g_kernel = if let Some(z) = kernel_nullspace {
-        gam_problem::Gauge::from_block_transforms(&[z.clone()]).restrict_penalty(&g_raw)
-    } else {
-        g_raw
-    };
-    let kernel_cols = g_kernel.nrows();
-    let total_pre_cols = kernel_cols + polynomial_block_cols;
-    let g_padded = if polynomial_block_cols == 0 {
-        g_kernel
-    } else {
-        let mut padded = Array2::<f64>::zeros((total_pre_cols, total_pre_cols));
-        padded
-            .slice_mut(s![0..kernel_cols, 0..kernel_cols])
-            .assign(&g_kernel);
-        padded
-    };
-    let g_total = if let Some(t) = outer_identifiability {
-        gam_problem::Gauge::from_block_transforms(&[t.clone()]).restrict_penalty(&g_padded)
-    } else {
-        g_padded
-    };
-    symmetrize(&g_total)
-}
-
-/// Pure-Duchon (κ=0 / `length_scale = None`) counterpart of
-/// `operator_penalty_candidates_closed_form`.
-///
-/// Builds the three operator penalty candidates (mass, tension, stiffness)
-/// from the pure-Duchon closed-form path, which is a polyharmonic of order
-/// `m + s = p_order + s_order` with no Matérn factor. `q ∈ {0,1,2}` rolls
-/// the penalty differential order — same as the hybrid path.
-///
-/// The closed-form Lebesgue penalty is finite only when the Duchon
-/// convergence conditions hold:
-///   - UV (smoothness at origin): `4(m+s) > d + 2q`
-///   - IR (decay at infinity):    `d + 2q > 4m`
-/// When either condition fails for a given `q`, the closed-form integrand
-/// diverges (UV) or vanishes identically (IR — kernel is a finite-degree
-/// polynomial that drops out of `Δ_B^q`); in those regimes we fall back to
-/// the collocation Gram `D_q^T D_q`, which is the same regularization the
-/// pre-closed-form path used.
-pub(crate) fn operator_penalty_candidates_closed_form_pure(
-    centers: ArrayView2<'_, f64>,
-    d0: &Array2<f64>,
-    d1: &Array2<f64>,
-    d2: &Array2<f64>,
-    // See `operator_penalty_candidates_closed_form` (gam#979).
-    kernel_amplification: f64,
-    spec: &DuchonOperatorPenaltySpec,
-    p_order: usize,
-    s_order: f64,
-    aniso_log_scales: Option<&[f64]>,
-    kernel_nullspace: Option<&Array2<f64>>,
-    polynomial_block_cols: usize,
-    outer_identifiability: Option<&Array2<f64>>,
-) -> Result<Vec<PenaltyCandidate>, BasisError> {
-    // q=0 mass is the *centered* collocation Gram — the data-density-weighted
-    // spring penalty on deviations from the function's mean over the
-    // collocation sites. Centering each design column by its mean across rows
-    // before forming the Gram puts the constant direction exactly into the
-    // penalty's null space (intercept genuinely unpenalized): for the
-    // constant basis column (all-ones), the column mean is one and the
-    // centered column is identically zero, so the resulting Gram row/column
-    // for that direction is zero. Algebraically this is
-    // `(D_0 - 1 μ')^T (D_0 - 1 μ')` where `μ_j = (1/N) Σ_i D_0[i, j]`. This
-    // expresses the "springs to a floating flat sheet" semantics — the level
-    // is free and only deviations get the spring force — while staying inside
-    // the standard quadratic-penalty machinery.
-    let d = centers.ncols();
-    let amp2 = kernel_amplification * kernel_amplification;
-    // Convergence predicate also requires `isotropic_duchon_penalty`'s
-    // partial-fraction precondition `2m ≥ q + 1`; without it, closed-form
-    // panics on configs like m=1, q=2. Even-dimensional log-Riesz branches are
-    // admitted because `riesz_kernel_value` now uses the canonical finite part.
-    // Closed-form pair block is admitted only when both the UV/IR
-    // convergence predicate AND Wendland's CPD-adequacy condition hold;
-    // the second guards against silently-non-PSD pair blocks when the
-    // polynomial null space is too small to absorb the kernel's CPD
-    // order (e.g. d=8, p_order=2, s_order=3.5 log-case). Failing
-    // either test routes to collocation `D_qᵀD_q`, which is PSD by
-    // construction.
-    let closed_form_ok = |q: usize| -> bool {
-        duchon_closed_form_operator_penalty_converges(q, p_order, s_order, d)
-            && duchon_pure_closed_form_pair_block_cpd_adequate(q, p_order, s_order, d)
-    };
-    // Each order is materialized ONLY when its spec is active: a disabled order
-    // never touches its `d_q` operand, so the caller can build `D_q` with
-    // `max_op = max active order` and leave the higher-order designs empty (the
-    // `D2`-skip — decisive in high `d`, where the Hessian has `O(d²)` rows).
-    let mut out = Vec::new();
-    if matches!(spec.mass, OperatorPenaltySpec::Active { .. }) {
-        // q=0 mass is the *centered* collocation Gram — the data-density-weighted
-        // spring penalty on deviations from the function's mean over the
-        // collocation sites; centering puts the constant direction exactly into
-        // the penalty null space (intercept genuinely unpenalized).
-        let (s0, c0) = normalize_penalty(&symmetrize(&centered_design_gram(d0)));
-        out.push(PenaltyCandidate {
-            matrix: ConstructiveQuadratic::try_from_dense_psd(
-                s0,
-                "pure-Duchon operator mass penalty",
-            )?,
-            source: PenaltySource::OperatorMass,
-            normalization_scale: c0,
-            kronecker_factors: None,
-            op: None,
-        });
-    }
-    if matches!(spec.tension, OperatorPenaltySpec::Active { .. }) {
-        let s1_raw = if closed_form_ok(1) {
-            amp2 * closed_form_operator_penalty_in_total_basis_pure(
-                centers,
-                1,
-                p_order,
-                s_order,
-                aniso_log_scales,
-                kernel_nullspace,
-                polynomial_block_cols,
-                outer_identifiability,
-            )
-        } else {
-            symmetrize(&fast_ata(d1))
-        };
-        let (s1, c1) = normalize_penalty(&s1_raw);
-        out.push(PenaltyCandidate {
-            matrix: ConstructiveQuadratic::try_from_dense_psd(
-                s1,
-                "pure-Duchon operator tension penalty",
-            )?,
-            source: PenaltySource::OperatorTension,
-            normalization_scale: c1,
-            kronecker_factors: None,
-            op: None,
-        });
-    }
-    if matches!(spec.stiffness, OperatorPenaltySpec::Active { .. }) {
-        let s2_raw = if closed_form_ok(2) {
-            amp2 * closed_form_operator_penalty_in_total_basis_pure(
-                centers,
-                2,
-                p_order,
-                s_order,
-                aniso_log_scales,
-                kernel_nullspace,
-                polynomial_block_cols,
-                outer_identifiability,
-            )
-        } else {
-            symmetrize(&fast_ata(d2))
-        };
-        let (s2, c2) = normalize_penalty(&s2_raw);
-        out.push(PenaltyCandidate {
-            matrix: ConstructiveQuadratic::try_from_dense_psd(
-                s2,
-                "pure-Duchon operator stiffness penalty",
-            )?,
-            source: PenaltySource::OperatorStiffness,
-            normalization_scale: c2,
-            kronecker_factors: None,
-            op: None,
-        });
-    }
-    Ok(out)
-}
-
 /// The power of two that brings the largest of `entries` into `[1, 2)`, or `1` when none of
 /// them is positive and finite.
 ///
@@ -3206,11 +2095,12 @@ pub(crate) fn operator_chart_scale(entries: impl Iterator<Item = f64>) -> f64 {
 /// that trial, and the outer search stalled against a descent direction it
 /// could not take.
 ///
-/// The recorded scale is that of `D` itself. Where `f64` cannot hold it, it is zero, and its
-/// readers refuse it.
+/// `D` is the operator times `exp(decay)`. The recorded scale is that of the operator itself, and
+/// zero where `f64` cannot hold it.
 pub(crate) fn collocation_operator_penalty_candidate(
     d: &Array2<f64>,
     source: PenaltySource,
+    decay: f64,
     context: &str,
 ) -> Result<PenaltyCandidate, BasisError> {
     let chart = operator_chart_scale(d.iter().copied());
@@ -3220,7 +2110,7 @@ pub(crate) fn collocation_operator_penalty_candidate(
     Ok(PenaltyCandidate {
         matrix: ConstructiveQuadratic::from_energy_factor(charted.mapv(|v| v / root), context)?,
         source,
-        normalization_scale: norm / chart / chart,
+        normalization_scale: norm / chart / chart * (-2.0 * decay).exp(),
         kronecker_factors: None,
         op: None,
     })
@@ -3235,6 +2125,7 @@ pub(crate) fn operator_penalty_candidates_from_collocation(
     d1: &Array2<f64>,
     d2: &Array2<f64>,
     d3: Option<&Array2<f64>>,
+    decay: f64,
     spec: &DuchonOperatorPenaltySpec,
 ) -> Result<Vec<PenaltyCandidate>, BasisError> {
     let mut out = Vec::new();
@@ -3242,6 +2133,7 @@ pub(crate) fn operator_penalty_candidates_from_collocation(
         out.push(collocation_operator_penalty_candidate(
             d0,
             PenaltySource::OperatorMass,
+            0.0,
             "collocation operator mass penalty",
         )?);
     }
@@ -3249,6 +2141,7 @@ pub(crate) fn operator_penalty_candidates_from_collocation(
         out.push(collocation_operator_penalty_candidate(
             d1,
             PenaltySource::OperatorTension,
+            decay,
             "collocation operator tension penalty",
         )?);
     }
@@ -3256,6 +2149,7 @@ pub(crate) fn operator_penalty_candidates_from_collocation(
         out.push(collocation_operator_penalty_candidate(
             d2,
             PenaltySource::OperatorStiffness,
+            0.0,
             "collocation operator stiffness penalty",
         )?);
     }
@@ -3263,6 +2157,7 @@ pub(crate) fn operator_penalty_candidates_from_collocation(
         out.push(collocation_operator_penalty_candidate(
             d3,
             PenaltySource::OperatorThirdOrder,
+            decay,
             "collocation operator third-order penalty",
         )?);
     }
@@ -3350,8 +2245,7 @@ pub(crate) fn frozen_spatial_identifiability_transform(
 ///   smooth appears in multiple formula channels (e.g. marginal and slope).
 ///   Two channels with identical raw bases have cosine-similarity 1.0 between
 ///   the corresponding columns; that aliasing is detected and resolved by the
-///   joint cross-block identifiability audit (`audit_identifiability` /
-///   `audit_identifiability_channel_aware`), not here.
+///   joint cross-block identifiability audit (`audit_identifiability`), not here.
 pub(crate) fn spatial_parametric_constraint_block(data: ArrayView2<'_, f64>) -> Array2<f64> {
     let n = data.nrows();
     Array2::<f64>::ones((n, 1))
@@ -3864,6 +2758,7 @@ pub(crate) fn build_matern_collocation_operator_matrices(
     let mut d1_raw = Array2::<f64>::zeros((p * d, p));
     let mut d2_raw = Array2::<f64>::zeros((p * d * d, p));
     let metric_weights = aniso_log_scales.map(centered_aniso_metric_weights);
+    let decay = nearest_decay(centers, aniso_log_scales, length_scale, nu);
     // Row blocks are independent: output rows [k] in d0, [k*d..(k+1)*d] in d1,
     // and [k*d*d..(k+1)*d*d] in d2 are disjoint for each collocation row k.
     // Keep small assemblies serial to avoid Rayon scheduling overhead.
@@ -3901,17 +2796,14 @@ pub(crate) fn build_matern_collocation_operator_matrices(
                         matern_kernel_radial_tripletwith_safe_ratio(r, length_scale, nu)?
                     };
                 d0_chunk[[local_k, j]] = scale_k * phi;
+                // Zero at a coincidence, and without the decay that all other entries share.
                 if r > 0.0 {
+                    let (_, ratio, _, _, _) =
+                        matern_aniso_extended_radial_scalars(r, length_scale, nu, decay)?;
                     for c in 0..d {
                         let delta = centers[[k, c]] - centers[[j, c]];
                         let axis_scale = metric_weights.as_ref().map(|w| w[c]).unwrap_or(1.0);
-                        d1_chunk[[local_k * d + c, j]] =
-                            scale_k * phi_r_over_r * axis_scale * delta;
-                    }
-                } else {
-                    // Symmetry at center-center coincidence.
-                    for c in 0..d {
-                        d1_chunk[[local_k * d + c, j]] = 0.0;
+                        d1_chunk[[local_k * d + c, j]] = scale_k * ratio * axis_scale * delta;
                     }
                 }
                 // The mixed Hessian term `(φ'' − φ'/r)·(w_a h_a/r)(w_b h_b/r)` is formed
@@ -3999,6 +2891,7 @@ pub(crate) fn build_matern_collocation_operator_matrices(
                 include_intercept,
                 identifiability_transform,
                 aniso_log_scales,
+                decay,
             )
         })
         .transpose()?;
@@ -4031,6 +2924,7 @@ pub(crate) fn build_matern_collocation_operator_matrices(
         kernel_nullspace_transform: None,
         polynomial_block_cols: usize::from(include_intercept),
         kernel_amplification: 1.0,
+        decay,
     })
 }
 
@@ -4090,7 +2984,7 @@ mod third_order_operator_tests {
             let hessian = |x: &[f64; 2], col: usize, b: usize, c: usize| -> f64 {
                 let h: Vec<f64> = (0..d).map(|axis| x[axis] - centers[[col, axis]]).collect();
                 let r = stable_euclidean_norm(h.iter().copied());
-                let (_, q, t, _, _) = matern_aniso_extended_radial_scalars(r, length_scale, nu)
+                let (_, q, t, _, _) = matern_aniso_extended_radial_scalars(r, length_scale, nu, 0.0)
                     .expect("Matérn radial scalars");
                 hessian_operator_entry(q, t, h[b], h[c], 1.0, 1.0, b, c)
             };
@@ -4099,8 +2993,9 @@ mod third_order_operator_tests {
             for col in 0..centers.nrows() {
                 let h: Vec<f64> = (0..d).map(|axis| x0[axis] - centers[[col, axis]]).collect();
                 let r = stable_euclidean_norm(h.iter().copied());
-                let (_, _, t, t_r, _) = matern_aniso_extended_radial_scalars(r, length_scale, nu)
-                    .expect("Matérn radial scalars");
+                let (_, _, t, t_r, _) =
+                    matern_aniso_extended_radial_scalars(r, length_scale, nu, 0.0)
+                        .expect("Matérn radial scalars");
                 for a in 0..d {
                     for b in 0..d {
                         for c in 0..d {
@@ -4140,8 +3035,9 @@ mod third_order_operator_tests {
                 for j in 0..p {
                     let h: Vec<f64> = (0..d).map(|c| centers[[k, c]] - centers[[j, c]]).collect();
                     let r = stable_euclidean_norm(h.iter().copied());
-                    let (_, _, t, t_r, _) = matern_aniso_extended_radial_scalars(r, length_scale, nu)
-                        .expect("Matérn radial scalars");
+                    let (_, _, t, t_r, _) =
+                        matern_aniso_extended_radial_scalars(r, length_scale, nu, 0.0)
+                            .expect("Matérn radial scalars");
                     for a in 0..d {
                         for b in 0..d {
                             for c in 0..d {
@@ -4163,7 +3059,8 @@ mod third_order_operator_tests {
                 None,
             )
             .expect("Matérn collocation operators");
-            let gram = fast_ata(&ops.d3.expect("ν ≥ 5/2 admits the third-order operator"));
+            let whole = (-2.0 * ops.decay).exp();
+            let gram = fast_ata(&ops.d3.expect("ν ≥ 5/2 admits the third-order operator")) * whole;
             let gap = (&gram - &materialized).iter().map(|v| v * v).sum::<f64>().sqrt();
             let scale = materialized.iter().map(|v| v * v).sum::<f64>().sqrt();
             assert!(
@@ -4176,7 +3073,9 @@ mod third_order_operator_tests {
     /// The third-order penalty holds at every length scale. A transform that removes the
     /// linear functions removes the operator's leading part at a long one, and the penalty, a
     /// small difference of the Gram's entries when it was formed from the Gram, was refused as
-    /// indefinite. At a very short one the operator is zero.
+    /// indefinite. At a very short one all entries of the operator are too small for `f64`, and
+    /// between the two they lose digits; the penalty has a limit there, which keeps the nearest
+    /// pairs of centers alone.
     #[test]
     fn the_third_order_penalty_holds_at_any_length_scale() {
         let centers = Array2::from_shape_fn((25, 2), |(i, axis)| {
@@ -4191,7 +3090,9 @@ mod third_order_operator_tests {
             MaternNu::SevenHalves,
             MaternNu::NineHalves,
         ] {
-            for length_scale in [1e-4, 0.3, 3.0, 100.0, 1000.0] {
+            let losing_digits = nearest_decay(centers.view(), None, 1.0, nu) / 720.0;
+            for length_scale in [1e-4, losing_digits, 0.3, 3.0, 100.0, 1000.0] {
+                let decay = nearest_decay(centers.view(), None, length_scale, nu);
                 let candidates = build_matern_operator_penalty_candidates(
                     centers.view(),
                     length_scale,
@@ -4208,21 +3109,35 @@ mod third_order_operator_tests {
                     let k = row / (d * d * d);
                     let h: Vec<f64> = (0..d).map(|c| centers[[k, c]] - centers[[j, c]]).collect();
                     let r = stable_euclidean_norm(h.iter().copied());
-                    let (_, _, t, t_r, _) = matern_aniso_extended_radial_scalars(r, length_scale, nu)
-                        .expect("Matérn radial scalars");
+                    if r == 0.0 {
+                        continue;
+                    }
+                    let (_, _, t, t_r, _) =
+                        matern_aniso_extended_radial_scalars(r, length_scale, nu, decay)
+                            .expect("Matérn radial scalars");
                     *value = third_derivative_operator_entry(
                         t, t_r, r, &h, row / (d * d) % d, row / d % d, row % d,
                     );
                 }
-                let kernel = operator.dot(&z);
-                let expected = normalize_penalty(&symmetrize(&kernel.t().dot(&kernel))).0;
                 let built = penalty.matrix.dense();
-                let gap = (&built.slice(s![..z.ncols(), ..z.ncols()]) - &expected)
-                    .iter()
-                    .fold(0.0_f64, |held, value| held.max(value.abs()));
+                let gap_to = |operator: &Array2<f64>| {
+                    let kernel = operator.dot(&z);
+                    let expected = normalize_penalty(&symmetrize(&kernel.t().dot(&kernel))).0;
+                    (&built.slice(s![..z.ncols(), ..z.ncols()]) - &expected)
+                        .iter()
+                        .fold(0.0_f64, |held, value| held.max(value.abs()))
+                };
+                let gap = gap_to(&operator);
                 assert!(gap <= 1e-9, "nu={nu:?}, length scale {length_scale}: gap {gap:.3e}");
                 assert!(built.column(z.ncols()).iter().all(|&value| value == 0.0));
-                assert_eq!(length_scale < 1e-3, built.iter().all(|&value| value == 0.0));
+                if length_scale == 1e-4 {
+                    // The nearest pairs are the second and third center of each row of the grid.
+                    let nearest = Array2::from_shape_fn((p, p), |(i, j)| {
+                        if i == j && matches!(i % 5, 1 | 2) { 1.0 } else { 0.0 }
+                    });
+                    let gap = gap_to(&nearest);
+                    assert!(gap <= 1e-9, "nu={nu:?}: gap to the limit {gap:.3e}");
+                }
             }
         }
     }
@@ -4370,9 +3285,11 @@ mod third_order_operator_tests {
                         &eta,
                     )
                     .0;
-                    let (_, _, t, t_r, t_rr) = matern_aniso_extended_radial_scalars(r, length_scale, nu)
-                        .expect("Matérn radial scalars");
-                    let t_rrr = matern_third_order_t_rrr(r, length_scale, nu).expect("ν ≥ 5/2");
+                    let (_, _, t, t_r, t_rr) =
+                        matern_aniso_extended_radial_scalars(r, length_scale, nu, 0.0)
+                            .expect("Matérn radial scalars");
+                    let t_rrr =
+                        matern_third_order_t_rrr(r, length_scale, nu, 0.0).expect("ν ≥ 5/2");
                     let radial = ThirdOrderMetricRadial::new(r, t, t_r, t_rr, t_rrr);
                     for a in 0..d {
                         for b in 0..d {
@@ -4402,7 +3319,9 @@ mod third_order_operator_tests {
                 Some(&eta),
             )
             .expect("Matérn collocation operators");
-            let gram = fast_ata(&ops.d3.expect("the metric keeps the third-order operator"));
+            let whole = (-2.0 * ops.decay).exp();
+            let gram =
+                fast_ata(&ops.d3.expect("the metric keeps the third-order operator")) * whole;
             let gap = (&gram - &materialized).iter().map(|v| v * v).sum::<f64>().sqrt();
             let scale = materialized.iter().map(|v| v * v).sum::<f64>().sqrt();
             assert!(
@@ -4449,6 +3368,59 @@ mod third_order_operator_tests {
         }
     }
 
+    /// Moving the weights of all axes together is moving the length scale. The per-axis
+    /// derivatives therefore sum to those in `ψ = ln κ`, also where the decay to the nearest
+    /// center is too small for `f64`.
+    #[test]
+    fn the_metric_derivatives_sum_to_those_of_the_length_scale() {
+        let centers = centers_2d();
+        let eta = [0.25, -0.25];
+        for nu in [
+            MaternNu::FiveHalves,
+            MaternNu::SevenHalves,
+            MaternNu::NineHalves,
+        ] {
+            for decay in [2.0, 200.0, 720.0, 5000.0] {
+                let length_scale = nearest_decay(centers.view(), Some(&eta), 1.0, nu) / decay;
+                let (first, second) = build_matern_operator_penalty_psi_derivatives(
+                    centers.view(),
+                    length_scale,
+                    nu,
+                    false,
+                    None,
+                    Some(&eta),
+                )
+                .expect("Matérn ψ-derivatives");
+                let (per_axis, _, cross) = build_matern_operator_penalty_aniso_derivatives(
+                    centers.view(),
+                    length_scale,
+                    nu,
+                    false,
+                    None,
+                    &eta,
+                )
+                .expect("Matérn η-derivatives");
+                let cross = cross.evaluate(0, 1).expect("Matérn cross η-derivatives");
+                assert_eq!([first.len(), per_axis[0].0.len(), cross.len()], [4; 3]);
+                for block in 0..4 {
+                    let first_sum = &per_axis[0].0[block] + &per_axis[1].0[block];
+                    let second_sum =
+                        &per_axis[0].1[block] + &per_axis[1].1[block] + &cross[block] * 2.0;
+                    // Each derivative brings the exponent down once, and its rounding with it.
+                    for (order, sum, whole) in
+                        [(1, first_sum, &first[block]), (2, second_sum, &second[block])]
+                    {
+                        let gap = (&sum - whole).iter().fold(0.0_f64, |held, v| held.max(v.abs()));
+                        assert!(
+                            gap <= 1e-12 * (1.0 + decay).powi(order),
+                            "nu={nu:?}, decay {decay}, block {block}, order {order}: {gap:.3e}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// The η-derivative builder's blocks (per-axis first and second, and the
     /// cross pair) match central differences of the normalized forward
     /// penalties in the metric's log weights, for every operator the builder
@@ -4478,7 +3450,7 @@ mod third_order_operator_tests {
                         let r =
                             stable_euclidean_norm((0..d).map(|c| weights[c].sqrt() * h[c]));
                         let (phi, q, t, t_r, _) =
-                            matern_aniso_extended_radial_scalars(r, length_scale, nu)
+                            matern_aniso_extended_radial_scalars(r, length_scale, nu, 0.0)
                                 .expect("Matérn radial scalars");
                         mass[[k, j]] = phi;
                         for b in 0..d {
@@ -4801,7 +3773,7 @@ mod operator_chart_tests {
             ((row + 1) as f64).sqrt() - 0.25 * col as f64
         });
         let candidate = |d: &Array2<f64>| {
-            collocation_operator_penalty_candidate(d, PenaltySource::OperatorTension, "test")
+            collocation_operator_penalty_candidate(d, PenaltySource::OperatorTension, 0.0, "test")
                 .expect("a penalty")
         };
         let reference = candidate(&operator);

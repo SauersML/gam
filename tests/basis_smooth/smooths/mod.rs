@@ -42,7 +42,6 @@ mod matern_length_scale_sensitivity;
 mod matern_nu_sweep_easy_truth;
 mod matern_quality_batch_e;
 mod nonperiodic_bspline_derivative_no_wrap;
-mod penalty_joint_nullspace_check;
 mod periodic_bspline_wrap_derivative_continuity_bug;
 mod periodic_duchon_seam_continuity;
 mod ridge_2d_smooth_quality;

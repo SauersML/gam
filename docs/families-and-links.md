@@ -174,11 +174,11 @@ fit(event.astype(float), link="flexible(logit)")
 Learned shapes are visible only when fitted probabilities get close to 0 or 1.
 With probabilities near one half, `sas` may fail to converge; use `logit`.
 
-**The fitted link can fall in places.** The spline offset only rises, but
-its straight part is moved into the coefficients, and the slope left there
-can be negative. A fit whose link falls says so in a warning and in its
-summary, with the range of the linear predictor where it happens, and says
-separately when that range lies beyond the data.
+**The fitted link never falls.** The correction is added to the linear
+predictor and is fitted together with the coefficients. It has no constant
+and no straight part, so the coefficients alone set the shift and the scale
+of the linear predictor. Its slope is bounded so that a larger linear
+predictor never gives a smaller probability, within the data and beyond it.
 
 **Intervals in the tails are less certain than stated.** The table gives how
 often 95% intervals covered the truth in simulated data: two uniform

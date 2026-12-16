@@ -8,18 +8,8 @@ training rows reproduces it (the fixed-link control does, ratio ~1.00). With
 same rows gave ~641 (ratio ~1.55): a model cannot both *fit* at deviance 412 and
 *predict* the same rows at deviance 641.
 
-Root cause (#2141): the frozen-basis de-aliased binomial-mean link fit pins the
-monotone I-spline warp basis ``B`` at the frozen index ``η̂ = X·β`` and scores
-``q = X·β_saved + B(η̂)·γ`` (with ``β_saved = β − A·γ`` the de-aliased mean). The
-predict path evaluated the warp basis at the *de-aliased* base predictor
-``X·β_saved`` instead of at ``η̂``; those differ by the identifiable projection
-``X·A·γ`` (and, when the monotone re-fit fires, by the re-fit's mean movement),
-so predict reconstructed a *different* link. The fix persists the frozen-index
-shift ``s = β_frozen_source − β_saved`` (payload ``link_wiggle_index_shift``) so
-predict evaluates the warp at ``η̂ = X·(β_saved + s)`` and reproduces the fitted
-``q`` exactly.
-
-Before the fix this test fails (~412 vs ~641); after it, fit and predict agree.
+The fit then read the warp at another index than ``predict`` did. Both now read
+it at the fitted linear predictor.
 """
 
 import os
@@ -66,7 +56,7 @@ def test_flexible_link_predict_deviance_matches_fit_2141():
 
     # The core contract (#2141): predict reconstructs the link the fit scored, so
     # the recomputed deviance matches the reported one closely. Before the fix
-    # this gap was ~228 (412 vs 641); the frozen-index reconstruction closes it.
+    # this gap was ~228 (412 vs 641).
     assert abs(flex_predicted - flex_reported) < 1.0 + 1e-3 * abs(flex_reported), (
         f"predict reconstructed a different link than the fit: reported deviance "
         f"{flex_reported} vs predict-on-training deviance {flex_predicted} "

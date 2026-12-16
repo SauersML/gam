@@ -1137,7 +1137,7 @@ pub(crate) fn maternvalue_psi_triplet(
         ),
     };
     let a = s * r;
-    Ok(exp_poly_scaled_power_psi_triplet(s, a, p, 1.0, 0))
+    Ok(exp_poly_scaled_power_psi_triplet(s, a, p, 1.0, 0, 0.0))
 }
 
 /// `y(ψ) = scalar·s(ψ)^m·e^{−a}·P(a)` with its first two derivatives in `ψ = ln κ`. Here
@@ -1147,7 +1147,8 @@ pub(crate) fn maternvalue_psi_triplet(
 ///
 /// Half of the exponential is multiplied before the polynomial and half behind it, so a result
 /// is zero only when it is too small for `f64` itself. A cutoff on `a` would take away the
-/// derivatives of a kernel value that is still there.
+/// derivatives of a kernel value that is still there. All three are multiplied by `exp(decay)`,
+/// a constant here ([`nearest_decay`]).
 #[inline(always)]
 pub(crate) fn exp_poly_scaled_power_psi_triplet(
     s: f64,
@@ -1155,8 +1156,9 @@ pub(crate) fn exp_poly_scaled_power_psi_triplet(
     coeffs: &[f64],
     scalar: f64,
     power: i32,
+    decay: f64,
 ) -> (f64, f64, f64) {
-    let half = (-0.5 * a).exp();
+    let half = (0.5 * (decay - a)).exp();
     if half == 0.0 {
         // The polynomial can be infinite here.
         return (0.0, 0.0, 0.0);
@@ -1176,12 +1178,13 @@ pub(crate) fn exp_poly_scaled_power_psi_triplet(
 /// operator, with their ψ-derivatives at fixed `r` (ψ = log κ):
 ///   t(r)  = (φ''(r) − φ'(r)/r)/r² = s⁴e^{−a}T(a),
 ///   t'(r) = s⁵e^{−a}(T' − T)(a),
-/// returned as `((t, t_ψ, t_ψψ), (t', t'_ψ, t'_ψψ))`, or `None` for a kernel
-/// without the operator.
+/// returned as `((t, t_ψ, t_ψψ), (t', t'_ψ, t'_ψψ))`, each times `exp(decay)`, or `None` for a
+/// kernel without the operator.
 pub(crate) fn matern_third_order_psi_scalars(
     r: f64,
     length_scale: f64,
     nu: MaternNu,
+    decay: f64,
 ) -> Option<((f64, f64, f64), (f64, f64, f64))> {
     let kappa = 1.0 / length_scale;
     let (s, t_poly, t_r_poly): (f64, &[f64], &[f64]) = match nu {
@@ -1200,9 +1203,38 @@ pub(crate) fn matern_third_order_psi_scalars(
     };
     let a = s * r;
     Some((
-        exp_poly_scaled_power_psi_triplet(s, a, t_poly, 1.0, 4),
-        exp_poly_scaled_power_psi_triplet(s, a, t_r_poly, 1.0, 5),
+        exp_poly_scaled_power_psi_triplet(s, a, t_poly, 1.0, 4, decay),
+        exp_poly_scaled_power_psi_triplet(s, a, t_r_poly, 1.0, 5, decay),
     ))
+}
+
+/// `s = √(2ν)/ℓ` and the coefficients of `Q` in `φ'(r)/r = −s²·e^{−a}·Q(a)`, `a = s·r`. For
+/// ν = 1/2 it is `φ'(r)/r = −(s/r)·e^{−a}`.
+fn matern_ratio_polynomial(length_scale: f64, nu: MaternNu) -> (f64, &'static [f64]) {
+    let kappa = 1.0 / length_scale;
+    match nu {
+        MaternNu::Half => (kappa, &[1.0]),
+        MaternNu::ThreeHalves => (3.0_f64.sqrt() * kappa, &[1.0]),
+        MaternNu::FiveHalves => (5.0_f64.sqrt() * kappa, &[1.0 / 3.0, 1.0 / 3.0]),
+        MaternNu::SevenHalves => (7.0_f64.sqrt() * kappa, &[1.0 / 5.0, 1.0 / 5.0, 1.0 / 15.0]),
+        MaternNu::NineHalves => (
+            9.0_f64.sqrt() * kappa,
+            &[1.0 / 7.0, 1.0 / 7.0, 2.0 / 35.0, 1.0 / 105.0],
+        ),
+    }
+}
+
+/// `φ'(r)/r` and its first two derivatives in `ψ = ln κ` at a fixed `r`, each times `exp(decay)`.
+/// For ν = 1/2 or a `decay` other than zero, `r` must be positive.
+fn matern_ratio_psi_triplet(
+    r: f64,
+    length_scale: f64,
+    nu: MaternNu,
+    decay: f64,
+) -> (f64, f64, f64) {
+    let (s, q) = matern_ratio_polynomial(length_scale, nu);
+    let (scalar, power) = if matches!(nu, MaternNu::Half) { (-1.0 / r, 1) } else { (-1.0, 2) };
+    exp_poly_scaled_power_psi_triplet(s, s * r, q, scalar, power, decay)
 }
 
 #[inline(always)]
@@ -1235,61 +1267,46 @@ pub(crate) fn matern_operator_psi_triplet(
     //   phi''(r)      = s^2 * e^{-a} * R_nu(a),
     //   phi'(r)/r     = -s^2 * e^{-a} * Q_nu(a),  (nu>=3/2),
     // where Q_nu, R_nu are low-degree polynomials.
-    // The `q` and `rr` arrays below are the literal coefficient arrays for
-    // Q_nu(a) and R_nu(a), including the normalization factors such as 1/3,
-    // 1/15, and 1/105.
+    // `matern_ratio_polynomial` and the `rr` arrays below are the literal
+    // coefficients of Q_nu(a) and R_nu(a), including the normalization factors
+    // such as 1/3, 1/15, and 1/105.
     //
     // Then psi-derivatives are obtained exactly through
     // exp_poly_scaled_power_psi_triplet.
     let (phi, phi_psi, phi_psi_psi) = maternvalue_psi_triplet(r, length_scale, nu)?;
-    let kappa = 1.0 / length_scale;
     let d = dimension as f64;
-    let (s, q, rr): (f64, &[f64], &[f64]) = match nu {
-        MaternNu::Half => (kappa, &[1.0], &[1.0]),
-        MaternNu::ThreeHalves => (3.0_f64.sqrt() * kappa, &[1.0], &[-1.0, 1.0]),
-        MaternNu::FiveHalves => (
-            5.0_f64.sqrt() * kappa,
-            &[1.0 / 3.0, 1.0 / 3.0],
-            &[-1.0 / 3.0, -1.0 / 3.0, 1.0 / 3.0],
-        ),
-        MaternNu::SevenHalves => (
-            7.0_f64.sqrt() * kappa,
-            &[1.0 / 5.0, 1.0 / 5.0, 1.0 / 15.0],
-            &[-1.0 / 5.0, -1.0 / 5.0, 0.0, 1.0 / 15.0],
-        ),
-        MaternNu::NineHalves => (
-            9.0_f64.sqrt() * kappa,
-            &[1.0 / 7.0, 1.0 / 7.0, 2.0 / 35.0, 1.0 / 105.0],
-            &[
-                -1.0 / 7.0,
-                -1.0 / 7.0,
-                -1.0 / 35.0,
-                2.0 / 105.0,
-                1.0 / 105.0,
-            ],
-        ),
+    let (s, _) = matern_ratio_polynomial(length_scale, nu);
+    let rr: &[f64] = match nu {
+        MaternNu::Half => &[1.0],
+        MaternNu::ThreeHalves => &[-1.0, 1.0],
+        MaternNu::FiveHalves => &[-1.0 / 3.0, -1.0 / 3.0, 1.0 / 3.0],
+        MaternNu::SevenHalves => &[-1.0 / 5.0, -1.0 / 5.0, 0.0, 1.0 / 15.0],
+        MaternNu::NineHalves => &[
+            -1.0 / 7.0,
+            -1.0 / 7.0,
+            -1.0 / 35.0,
+            2.0 / 105.0,
+            1.0 / 105.0,
+        ],
     };
     let a = s * r;
-    let (phi_rr, phi_rr_psi, phi_rr_psi_psi) = exp_poly_scaled_power_psi_triplet(s, a, rr, 1.0, 2);
+    let (phi_rr, phi_rr_psi, phi_rr_psi_psi) =
+        exp_poly_scaled_power_psi_triplet(s, a, rr, 1.0, 2, 0.0);
 
     // nu=1/2: phi'(r)/r = -(s/r)·e^{-a} diverges at a center collision. The
     // value path (`build_matern_collocation_operator_matrices`) defines it
     // there by the exact 1-D convention phi'/r = 0 (the 1-D Laplacian is
     // phi'' alone) and refuses d > 1, so the ψ-derivatives follow that same
     // convention instead of evaluating the divergent ratio at a floored r.
-    let (ratio, ratio_psi, ratio_psi_psi) = if matches!(nu, MaternNu::Half) {
-        if r == 0.0 {
-            if dimension > 1 {
-                crate::bail_invalid_basis!(
-                    "Matérn nu=1/2 has singular Laplacian at center collisions for d>1; choose nu>=3/2 or avoid collocation at centers"
-                );
-            }
-            (0.0, 0.0, 0.0)
-        } else {
-            exp_poly_scaled_power_psi_triplet(s, a, q, -1.0 / r, 1)
+    let (ratio, ratio_psi, ratio_psi_psi) = if matches!(nu, MaternNu::Half) && r == 0.0 {
+        if dimension > 1 {
+            crate::bail_invalid_basis!(
+                "Matérn nu=1/2 has singular Laplacian at center collisions for d>1; choose nu>=3/2 or avoid collocation at centers"
+            );
         }
+        (0.0, 0.0, 0.0)
     } else {
-        exp_poly_scaled_power_psi_triplet(s, a, q, -1.0, 2)
+        matern_ratio_psi_triplet(r, length_scale, nu, 0.0)
     };
 
     let lap = phi_rr + (d - 1.0) * ratio;
@@ -1439,6 +1456,7 @@ pub fn build_matern_operator_penalty_psi_derivatives(
     let metric_weights = aniso_log_scales
         .map(centered_aniso_metric_weights)
         .unwrap_or_else(|| vec![1.0; d]);
+    let decay = nearest_decay(centers, aniso_log_scales, length_scale, nu);
 
     for k in 0..p {
         for j in 0..p {
@@ -1455,7 +1473,7 @@ pub fn build_matern_operator_penalty_psi_derivatives(
                 lap_psi_psi,
             ) = matern_operator_psi_triplet(r, length_scale, nu, d)?;
             let (_, _q_shape, t, _t_r, _t_rr) =
-                matern_aniso_extended_radial_scalars(r, length_scale, nu)?;
+                matern_aniso_extended_radial_scalars(r, length_scale, nu, 0.0)?;
             let q = ratio;
             let q_psi = ratio_psi;
             let q_psi_psi = ratio_psi_psi;
@@ -1491,13 +1509,19 @@ pub fn build_matern_operator_penalty_psi_derivatives(
             d0_raw[[k, j]] = phi;
             d0_raw_psi[[k, j]] = phi_psi;
             d0_raw_psi_psi[[k, j]] = phi_psi_psi;
+            // Zero at a coincidence, and without the decay that all other entries share.
+            let (slope, slope_psi, slope_psi_psi) = if r > 0.0 {
+                matern_ratio_psi_triplet(r, length_scale, nu, decay)
+            } else {
+                (0.0, 0.0, 0.0)
+            };
             for axis in 0..d {
                 let delta = centers[[k, axis]] - centers[[j, axis]];
                 let axis_scale = metric_weights[axis];
                 let row = k * d + axis;
-                d1_raw[[row, j]] = ratio * axis_scale * delta;
-                d1_raw_psi[[row, j]] = ratio_psi * axis_scale * delta;
-                d1_raw_psi_psi[[row, j]] = ratio_psi_psi * axis_scale * delta;
+                d1_raw[[row, j]] = slope * axis_scale * delta;
+                d1_raw_psi[[row, j]] = slope_psi * axis_scale * delta;
+                d1_raw_psi_psi[[row, j]] = slope_psi_psi * axis_scale * delta;
             }
             for b in 0..d {
                 let h_b = centers[[k, b]] - centers[[j, b]];
@@ -1584,11 +1608,12 @@ pub fn build_matern_operator_penalty_psi_derivatives(
             include_intercept,
             z_opt.map(|z| z.view()),
             aniso_log_scales,
+            decay,
         )?;
         let chart = operator_chart_scale(operator.iter().copied());
         let radial = |_: usize, r: f64| -> Result<[(f64, f64); 3], BasisError> {
             let ((t, t_psi, t_psi_psi), (t_r, t_r_psi, t_r_psi_psi)) =
-                matern_third_order_psi_scalars(r, length_scale, nu).ok_or_else(|| {
+                matern_third_order_psi_scalars(r, length_scale, nu, decay).ok_or_else(|| {
                     BasisError::InvalidInput(format!(
                         "Matérn nu={nu:?} admits no third-order operator"
                     ))
@@ -1630,10 +1655,10 @@ pub fn build_matern_operator_penalty_psi_derivatives(
     let mut candidates = Vec::with_capacity(4);
     let mut first_blocks = Vec::with_capacity(4);
     let mut second_blocks = Vec::with_capacity(4);
-    for (gate, source, operator) in [
-        (&matern_spec.mass, PenaltySource::OperatorMass, [&d0, &d0_psi, &d0_psi_psi]),
-        (&matern_spec.tension, PenaltySource::OperatorTension, [&d1, &d1_psi, &d1_psi_psi]),
-        (&matern_spec.stiffness, PenaltySource::OperatorStiffness, [&d2, &d2_psi, &d2_psi_psi]),
+    for (gate, source, left_out, operator) in [
+        (&matern_spec.mass, PenaltySource::OperatorMass, 0.0, [&d0, &d0_psi, &d0_psi_psi]),
+        (&matern_spec.tension, PenaltySource::OperatorTension, decay, [&d1, &d1_psi, &d1_psi_psi]),
+        (&matern_spec.stiffness, PenaltySource::OperatorStiffness, 0.0, [&d2, &d2_psi, &d2_psi_psi]),
     ] {
         // One power of two for all three: the derivatives of `S/‖S‖_F` do not depend on it.
         let chart = operator_chart_scale(operator[0].iter().copied());
@@ -1647,6 +1672,7 @@ pub fn build_matern_operator_penalty_psi_derivatives(
             candidates.push(collocation_operator_penalty_candidate(
                 operator[0],
                 source,
+                left_out,
                 "Matérn operator penalty",
             )?);
         }
@@ -1655,6 +1681,7 @@ pub fn build_matern_operator_penalty_psi_derivatives(
         candidates.push(collocation_operator_penalty_candidate(
             &operator,
             PenaltySource::OperatorThirdOrder,
+            decay,
             "Matérn operator penalty",
         )?);
         let (_, first, second, _) = normalize_penaltywith_psi_derivatives(&s, &s_psi, &s_psi_psi);
@@ -2211,13 +2238,11 @@ pub(crate) fn build_duchon_operator_penalty_psi_derivatives_in_directions(
 
     // Match the value-side Duchon penalty exactly. q=0 mass remains the
     // collocation Gram; q∈{1,2} uses the continuous closed-form Lebesgue
-    // penalty whenever the UV+IR+precondition predicate holds, independent of
-    // the polynomial nullspace order. Polynomial columns are zero-padded in
-    // the closed-form block because they are the unpenalized Duchon nullspace.
-    // The closed-form block takes the same isotropic metric `aniso` as the
-    // collocation operators above, because the value does:
-    // `duchon_operator_penalty_candidates` hands `operator_penalty_candidates_closed_form`
-    // `aniso_log_scales = None`. Differentiating it at the spec's η instead
+    // penalty wherever `DuchonPairKernel` admits the order. Polynomial columns
+    // are zero-padded in the closed-form block because they are the unpenalized
+    // Duchon nullspace. That block takes the same isotropic metric `aniso` as
+    // the collocation operators above, because the value does: `DuchonPairKernel`
+    // knows no other. Differentiating it at the spec's η instead
     // differentiated a block the design never carries (gam#2735).
     let kappa = duchon_inverse_length_scale(length_scale, "sphere Duchon operator penalty")?;
 
@@ -2286,24 +2311,14 @@ pub(crate) fn build_duchon_operator_penalty_psi_derivatives_in_directions(
             second_derivs.push(norm_psi_psi);
         }
     } else if tension_active {
-        let (mut s1, mut s1_psi, mut s1_psi_psi) =
-            gram_and_psi_derivatives_from_operator(&d1, &d1_psi, &d1_psi_psi);
-        if duchon_closed_form_operator_penalty_converges(1, p_order, s_order as f64, d) {
-            let (cf_s, cf_s_psi, cf_s_psi_psi) = closed_form_psi_derivatives_in_total_basis(
-                centers,
-                1,
-                p_order,
-                s_order,
-                kappa,
-                aniso,
-                Some(&z_kernel),
-                poly_cols,
-                identifiability_transform,
-            )?;
-            s1 = amp2 * cf_s;
-            s1_psi = amp2 * cf_s_psi;
-            s1_psi_psi = amp2 * cf_s_psi_psi;
-        }
+        let (s1, s1_psi, s1_psi_psi) =
+            match DuchonPairKernel::new(1, d, p_order, s_order, kappa) {
+                Some(kernel) => kernel
+                    .penalties::<3>(centers, &z_kernel, poly_cols, identifiability_transform)
+                    .map(|block| amp2 * block)
+                    .into(),
+                None => gram_and_psi_derivatives_from_operator(&d1, &d1_psi, &d1_psi_psi),
+            };
         let (s1_norm, s1_norm_psi, s1_norm_psi_psi, c1) =
             normalize_penaltywith_psi_derivatives(&s1, &s1_psi, &s1_psi_psi);
         candidates.push(PenaltyCandidate {
@@ -2320,24 +2335,14 @@ pub(crate) fn build_duchon_operator_penalty_psi_derivatives_in_directions(
         second_derivs.push(s1_norm_psi_psi);
     }
     if stiffness_active {
-        let (mut s2, mut s2_psi, mut s2_psi_psi) =
-            gram_and_psi_derivatives_from_operator(&d2, &d2_psi, &d2_psi_psi);
-        if duchon_closed_form_operator_penalty_converges(2, p_order, s_order as f64, d) {
-            let (cf_s, cf_s_psi, cf_s_psi_psi) = closed_form_psi_derivatives_in_total_basis(
-                centers,
-                2,
-                p_order,
-                s_order,
-                kappa,
-                aniso,
-                Some(&z_kernel),
-                poly_cols,
-                identifiability_transform,
-            )?;
-            s2 = amp2 * cf_s;
-            s2_psi = amp2 * cf_s_psi;
-            s2_psi_psi = amp2 * cf_s_psi_psi;
-        }
+        let (s2, s2_psi, s2_psi_psi) =
+            match DuchonPairKernel::new(2, d, p_order, s_order, kappa) {
+                Some(kernel) => kernel
+                    .penalties::<3>(centers, &z_kernel, poly_cols, identifiability_transform)
+                    .map(|block| amp2 * block)
+                    .into(),
+                None => gram_and_psi_derivatives_from_operator(&d2, &d2_psi, &d2_psi_psi),
+            };
         let (s2_norm, s2_norm_psi, s2_norm_psi_psi, c2) =
             normalize_penaltywith_psi_derivatives(&s2, &s2_psi, &s2_psi_psi);
         candidates.push(PenaltyCandidate {
@@ -3160,7 +3165,8 @@ pub(crate) fn build_matern_aniso_primary_raw_derivative_matrices(
             for j in i..k {
                 let cj: Vec<f64> = (0..dim).map(|a| centers[[j, a]]).collect();
                 let (r, s_vec) = aniso_distance_and_components(&ci, &cj, eta);
-                let (_, q, t, _, _) = matern_aniso_extended_radial_scalars(r, length_scale, nu)?;
+                let (_, q, t, _, _) =
+                    matern_aniso_extended_radial_scalars(r, length_scale, nu, 0.0)?;
                 for a in 0..dim {
                     let s_a = s_vec[a];
                     first_by_axis[a].push(q * s_a);
@@ -3209,7 +3215,7 @@ pub(crate) fn build_matern_aniso_raw_cross_derivative_matrix(
                 let cj: Vec<f64> = (0..dim).map(|ax| centers[[j, ax]]).collect();
                 let (r, s_vec) = aniso_distance_and_components(&ci, &cj, eta);
                 let (_, _, t_val, _, _) =
-                    matern_aniso_extended_radial_scalars(r, length_scale, nu)?;
+                    matern_aniso_extended_radial_scalars(r, length_scale, nu, 0.0)?;
                 values.push(t_val * s_vec[axis_a] * s_vec[axis_b]);
             }
             Ok(values)
@@ -4249,16 +4255,15 @@ mod penalty_normalization_tests {
             .expect("Matérn operator penalty derivatives")
         };
         let h = 1e-5;
-        for scaled_spacing in [20.0, 120.0, 180.0, 300.0] {
+        for scaled_spacing in [20.0, 120.0, 180.0, 300.0, 730.0] {
             let psi = (scaled_spacing / (5.0_f64.sqrt() * 0.15)).ln();
             let (_, second) = blocks(psi);
             let (plus, _) = blocks(psi + h);
             let (minus, _) = blocks(psi - h);
-            assert!(second.len() >= 3, "mass, tension and stiffness are active");
+            assert_eq!(second.len(), 4, "all four penalties are active");
             for (block, second) in second.iter().enumerate() {
                 let difference = (&plus[block] - &minus[block]) / (2.0 * h);
-                // The difference itself is good to about 1e-8 here. Beyond κr = 120 the tension
-                // block is smaller than the bound; the scale test above covers it there.
+                // The difference itself is good to about 1e-8 here.
                 let scale = difference.iter().fold(1e-3_f64, |m, v| m.max(v.abs()));
                 for (got, want) in second.iter().zip(&difference) {
                     assert!(

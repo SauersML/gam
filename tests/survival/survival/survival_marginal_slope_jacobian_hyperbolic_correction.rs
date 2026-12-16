@@ -33,17 +33,12 @@
 //! slope_jacobian_hyperbolic_correction_matches_fd_with_scalars`.
 //!
 //! This file drives the PUBLIC machinery that consumes such a Jacobian, using a
-//! test-local model of the slope block (`SlopeJacobianImpl`, `SlopeOperator`)
+//! test-local model of the slope block (`SlopeJacobianImpl`)
 //! whose formula is the one written above:
 //!
-//! * `ParameterBlockSpec::effective_jacobian_at` must dispatch to the block's
-//!   callback at the requested linearization point and must forward
-//!   `family_scalars` (a stale stored q must not leak through);
-//! * `audit_identifiability_channel_aware` must see the distinct per-row
-//!   scalings of the marginal (c_i) and slope (q·c1_i + s_f·z_i) blocks at
-//!   moderate β and report their overlap as strictly below 1, not a fatal
-//!   alias. A static `s_f·z` shortcut would make both blocks collinear
-//!   (overlap = 1.0) and trigger a spurious fatal audit halt.
+//! `ParameterBlockSpec::effective_jacobian_at` must dispatch to the block's
+//! callback at the requested linearization point and must forward
+//! `family_scalars` (a stale stored q must not leak through).
 //!
 //! No test here compares the test-local formula against an FD of the same
 //! test-local η map in isolation: such a check exercises no library code and
@@ -52,10 +47,8 @@
 use gam::custom_family::{
     BlockEffectiveJacobian, FamilyLinearizationState, ParameterBlockSpec,
 };
-use gam::identifiability::audit::audit_identifiability_channel_aware;
-use gam::identifiability::families::compiler::{IdentityRowHessian, RowJacobianOperator};
 use gam::linalg::matrix::{DenseDesignMatrix, DesignMatrix};
-use ndarray::{Array1, Array2, Array3};
+use ndarray::{Array1, Array2};
 use std::any::Any;
 use std::sync::Arc;
 
@@ -106,7 +99,6 @@ struct SyntheticData {
     /// Slope design matrix Phi, shape (N, P_BLOCK).
     phi: Array2<f64>,
     /// Marginal design matrix, shape (N, P_BLOCK).
-    phi_marg: Array2<f64>,
     /// Baseline q0, q1, qd1 vectors (primary scalars for time/marginal blocks at β=0).
     q0_base: Array1<f64>,
     q1_base: Array1<f64>,
@@ -167,7 +159,6 @@ fn make_synthetic_data(seed: u64) -> SyntheticData {
     let phi = make_design(0.0);
     // The marginal block uses a slightly different offset from the slope design
     // so the two are NOT exactly collinear (tests overlap < 1).
-    let phi_marg = make_design(1.0);
 
     // Baseline q0/q1/qd1: represent pilot values at β_time = β_marg = 0.
     // At β=0 the time and marginal blocks produce constant q. Use modest
@@ -185,7 +176,6 @@ fn make_synthetic_data(seed: u64) -> SyntheticData {
     SyntheticData {
         z,
         phi,
-        phi_marg,
         q0_base,
         q1_base,
         qd1_base,
@@ -348,113 +338,6 @@ impl BlockEffectiveJacobian for SlopeJacobianImpl {
     }
 }
 
-// ── RowJacobianOperator wrapper (for channel-aware audit) ─────────────────
-
-struct SlopeOperator {
-    phi: Array2<f64>,
-    s_f: f64,
-    q0: Array1<f64>,
-    q1: Array1<f64>,
-    qd1: Array1<f64>,
-    z: Array1<f64>,
-    beta: Vec<f64>,
-}
-
-impl RowJacobianOperator for SlopeOperator {
-    fn k(&self) -> usize {
-        3
-    }
-    fn ncols(&self) -> usize {
-        self.phi.ncols()
-    }
-    fn nrows(&self) -> usize {
-        self.phi.nrows()
-    }
-    fn apply_row(&self, row: usize, delta_beta: &[f64], out: &mut [f64]) {
-        assert_eq!(out.len(), 3);
-        // Compute only the single-row scalar (g, c1) for this row.
-        let gi: f64 = self
-            .phi
-            .row(row)
-            .iter()
-            .zip(self.beta.iter())
-            .map(|(&x, &b)| x * b)
-            .sum();
-        let obs_g = self.s_f * gi;
-        let ci = (1.0 + obs_g * obs_g).sqrt();
-        let c1i = self.s_f * self.s_f * gi / ci;
-        let mut dg = 0.0;
-        for (j, &db) in delta_beta.iter().enumerate() {
-            dg += self.phi[[row, j]] * db;
-        }
-        let scale_eta0 = self.q0[row] * c1i + self.s_f * self.z[row];
-        let scale_eta1 = self.q1[row] * c1i + self.s_f * self.z[row];
-        let scale_ad1 = self.qd1[row] * c1i;
-        out[0] = scale_eta0 * dg;
-        out[1] = scale_eta1 * dg;
-        out[2] = scale_ad1 * dg;
-    }
-    fn evaluate_full(&self) -> Array3<f64> {
-        let n = self.phi.nrows();
-        let p = self.phi.ncols();
-        let scalars = compute_row_scalars(&self.phi, &self.beta, self.s_f);
-        let mut out = Array3::<f64>::zeros((n, p, 3));
-        for i in 0..n {
-            let scale_eta0 = self.q0[i] * scalars.c1[i] + self.s_f * self.z[i];
-            let scale_eta1 = self.q1[i] * scalars.c1[i] + self.s_f * self.z[i];
-            let scale_ad1 = self.qd1[i] * scalars.c1[i];
-            for j in 0..p {
-                out[[i, j, 0]] = scale_eta0 * self.phi[[i, j]];
-                out[[i, j, 1]] = scale_eta1 * self.phi[[i, j]];
-                out[[i, j, 2]] = scale_ad1 * self.phi[[i, j]];
-            }
-        }
-        out
-    }
-}
-
-struct MarginalOperator {
-    phi: Array2<f64>,
-    c: Array1<f64>, // sqrt(1 + (s_f*g)^2) for the marginal block (at its own β)
-}
-
-impl RowJacobianOperator for MarginalOperator {
-    fn k(&self) -> usize {
-        3
-    }
-    fn ncols(&self) -> usize {
-        self.phi.ncols()
-    }
-    fn nrows(&self) -> usize {
-        self.phi.nrows()
-    }
-    fn apply_row(&self, row: usize, delta_beta: &[f64], out: &mut [f64]) {
-        assert_eq!(out.len(), 3);
-        // marginal block contributes to η0 and η1 via dq (= c * design · dβ)
-        // and zero contribution to ad1 from this block.
-        let mut dq = 0.0;
-        for (j, &db) in delta_beta.iter().enumerate() {
-            dq += self.phi[[row, j]] * db;
-        }
-        out[0] = self.c[row] * dq;
-        out[1] = self.c[row] * dq;
-        out[2] = 0.0;
-    }
-    fn evaluate_full(&self) -> Array3<f64> {
-        let n = self.phi.nrows();
-        let p = self.phi.ncols();
-        let mut out = Array3::<f64>::zeros((n, p, 3));
-        for i in 0..n {
-            for j in 0..p {
-                out[[i, j, 0]] = self.c[i] * self.phi[[i, j]];
-                out[[i, j, 1]] = self.c[i] * self.phi[[i, j]];
-                // channel 2 (ad1) stays zero
-            }
-        }
-        out
-    }
-}
-
 // ── Helpers: column relative error ───────────────────────────────────────
 
 fn max_col_rel_error(analytic: &Array2<f64>, fd: &Array2<f64>) -> f64 {
@@ -480,23 +363,6 @@ fn max_col_rel_error(analytic: &Array2<f64>, fd: &Array2<f64>) -> f64 {
 }
 
 // ── Test helpers ──────────────────────────────────────────────────────────
-
-fn make_spec_from_dense(name: &str, phi: Array2<f64>) -> ParameterBlockSpec {
-    let n = phi.nrows();
-    ParameterBlockSpec {
-        name: name.to_string(),
-        design: DesignMatrix::Dense(DenseDesignMatrix::from(phi)),
-        offset: Array1::<f64>::zeros(n),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::<f64>::zeros(0),
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
-    }
-}
 
 fn make_slope_spec(
     phi: Array2<f64>,
@@ -552,7 +418,6 @@ fn check_effective_jacobian_matches_fd(
     let state = FamilyLinearizationState {
         beta,
         family_scalars,
-        channel_hessian: None,
         probit_frailty_scale: s_f,
     };
     let jac = spec
@@ -708,95 +573,3 @@ fn effective_jacobian_uses_family_scalars_when_provided() {
         "effective_jacobian with family_scalars override",
     );
 }
-
-/// Channel-aware audit: marginal and slope blocks at moderate β have
-/// DIFFERENT per-row scalings (c_i for marginal vs (q·c1+s_f·z)_i for
-/// slope), so their pairwise overlap in (n·K=3·n) space is < 1.0.
-///
-/// With a static diagonal shortcut, both blocks would use s_f·z_i as their
-/// row scaling, making the overlap = 1.0 and triggering a spurious fatal halt.
-#[test]
-fn channel_aware_audit_overlap_below_one_at_moderate_beta() {
-    let data = make_synthetic_data(2024);
-    let s_f = 0.8_f64;
-    let mut rng = Splitmix64::new(0xFACE_u64);
-
-    let scale = 1.0 / (s_f * (P_BLOCK as f64).sqrt());
-    let beta_slope: Vec<f64> = (0..P_BLOCK).map(|_| rng.next_gauss() * scale).collect();
-
-    // Marginal block: its c_i is from the marginal block's own g_marg = phi_marg · β_marg.
-    // At β_marg = 0 (no marginal predictor shift), g_marg = 0, c_i = 1 for all i.
-    let c_marginal = Array1::<f64>::ones(N);
-
-    // Build RowJacobianOperator instances.
-    let slope_op = Arc::new(SlopeOperator {
-        phi: data.phi.clone(),
-        s_f,
-        q0: data.q0_base.clone(),
-        q1: data.q1_base.clone(),
-        qd1: data.qd1_base.clone(),
-        z: data.z.clone(),
-        beta: beta_slope.clone(),
-    });
-
-    let marg_op = Arc::new(MarginalOperator {
-        phi: data.phi_marg.clone(),
-        c: c_marginal,
-    });
-
-    let specs = [
-        make_spec_from_dense("marginal", data.phi_marg.clone()),
-        make_spec_from_dense("slope", data.phi.clone()),
-    ];
-    let operators: Vec<Arc<dyn RowJacobianOperator>> = vec![
-        marg_op as Arc<dyn RowJacobianOperator>,
-        slope_op as Arc<dyn RowJacobianOperator>,
-    ];
-    let row_hess = IdentityRowHessian::new(N, 3);
-
-    let audit = audit_identifiability_channel_aware(&specs, &operators, &row_hess)
-        .expect("channel-aware audit must run without error");
-
-    // At moderate β the two blocks have different effective scalings, so
-    // no single alias pair at overlap ≥ 0.99 should exist.
-    let max_overlap = audit
-        .aliased_pairs
-        .iter()
-        .map(|p| p.overlap)
-        .fold(0.0_f64, f64::max);
-
-    assert!(
-        max_overlap < 0.99,
-        "channel-aware audit: max cross-block overlap = {max_overlap:.4} (expected < 0.99). \
-         With a static diagonal shortcut, marginal and slope blocks both scale by s_f·z \
-         and this overlap would be 1.0, triggering a fatal halt. The correct hyperbolic \
-         Jacobian has distinct per-row scalings and this overlap must be < 1. \
-         Summary: {}",
-        audit.summary,
-    );
-
-    // Specifically confirm the max is considerably less than 1.
-    assert!(
-        max_overlap < 0.95,
-        "channel-aware audit: max overlap {max_overlap:.4} ≥ 0.95; blocks are more \
-         collinear than expected for distinct effective scalings. \
-         Summary: {}",
-        audit.summary,
-    );
-
-    // Audit should not be fatal (no hard-alias halts).
-    assert!(
-        !audit.fatal,
-        "channel-aware audit should NOT be fatal for correctly-implemented hyperbolic \
-         Jacobian; marginal and slope blocks are separately identifiable. \
-         Summary: {}",
-        audit.summary,
-    );
-}
-
-// The production `SlopeBlockJacobian` contract test moved in-crate
-// (crates/gam-models/src/survival/marginal_slope/tests.rs::
-// slope_jacobian_hyperbolic_correction_matches_fd_with_scalars) when the
-// constructor went crate-internal (#2352). The local-model tests above guard
-// the public plumbing (`effective_jacobian_at`, channel-aware audit), not the
-// production formula.

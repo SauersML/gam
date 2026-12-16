@@ -4915,7 +4915,6 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                     trialobjective,
                     actual_reduction,
                     predicted_reduction,
-                    objective_tol,
                     measured_objective_resolution,
                 );
             // The acceptance gate must read the SAME rounding the controller's

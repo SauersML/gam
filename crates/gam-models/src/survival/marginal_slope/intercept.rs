@@ -163,7 +163,7 @@ impl SurvivalMarginalSlopeFamily {
     /// its own positive probability, and on a finite law every node does, so
     /// nothing subtracts probabilities near one and nothing subtracts the
     /// target `Φ(∓q)`.
-    fn calibration_smaller_tail(
+    pub(crate) fn calibration_smaller_tail(
         &self,
         law: Option<AnchorGrid<'_>>,
         a: f64,

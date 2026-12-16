@@ -6,55 +6,34 @@ use super::*;
 
 use gam_row_macros::row_program;
 
+/// A binomial response with a learned link, `g(μ) = q = η + h(η)` for the warp `h` of a
+/// [`CentredWarp`]. The index `η` and the warp are solved for together, so the warp's columns
+/// move with the index.
 #[derive(Clone)]
 pub struct BinomialMeanWiggleFamily {
     pub y: Array1<f64>,
     pub weights: Array1<f64>,
     pub link_kind: InverseLink,
-    pub wiggle_knots: Array1<f64>,
-    pub wiggle_degree: usize,
-    /// Resource policy threaded into PsiDesignMap construction during
-    /// exact-Newton joint psi evaluation. Defaults to
-    /// `ResourcePolicy::default_library()` when the family is built without
-    /// an explicit policy.
+    pub warp: CentredWarp,
+    /// The memory policy of the designs that the length scales move.
     pub policy: gam_runtime::resource::ResourcePolicy,
-    /// The **frozen, identifiable** warp design
-    /// `B⊥ = (I - P_X) B(η̂)` used for the duration of one inner joint-Newton
-    /// solve (#1596). `None` preserves the original dynamic-basis behaviour;
-    /// `Some(B⊥)` switches the family into the
-    /// frozen-basis Gauss-Newton mode.
-    ///
-    /// **Why frozen.** The fully-coupled `q = η + B(η)·β_w` model regenerates the
-    /// monotone I-spline basis at the *moving* `η` every cycle. The trust-region
-    /// quadratic model freezes `B` at the cycle-start `η`, but the line search
-    /// re-evaluates the objective with `B` rebuilt at the trial `η`; for any step
-    /// that moves `η` the actual reduction diverges from the model, the trust
-    /// radius collapses, and the constrained KKT certificate refuses every
-    /// iterate (`active_set_incomplete`) even when the optimal warp is flat.
-    /// Freezing `B(η̂)` makes `q = η + B⊥·β_w` linear in `(β_η, β_w)` with
-    /// `∂q/∂η = 1` and no `∂B/∂η` chain term — a well-conditioned two-block GLM
-    /// that certifies. The caller re-freezes at the refit `η̂` and returns only
-    /// after the caller-supplied outer convergence policy certifies the resulting
-    /// Gauss-Newton fixed point (`fit_binomial_mean_wiggle`).
-    ///
-    /// **Why observation-space residualized (identifiable).** A monotone
-    /// I-spline of the linear predictor `η` can represent mean-block directions,
-    /// so the raw `B(η̂)` columns alias `X`. The caller fits
-    /// `B⊥ = B - X A`, with `A = (XᵀX)^+XᵀB`, removing only that aliased
-    /// observation-space component while preserving the standard I-spline
-    /// coefficient coordinate. Consequently the exact structural constraint is
-    /// still simply `β_w ≥ 0`; prediction reconstructs `B(η_new)·β_w` and
-    /// compensates the saved mean coefficient by `-Aβ_w`.
-    pub frozen_warp_design: Option<Arc<Array2<f64>>>,
 }
 
 impl MonotoneWiggleFamily for BinomialMeanWiggleFamily {
     fn wiggle_knots(&self) -> &Array1<f64> {
-        &self.wiggle_knots
+        self.warp.knots()
     }
 
     fn wiggle_degree(&self) -> usize {
-        self.wiggle_degree
+        self.warp.degree()
+    }
+
+    fn wiggle_basiswith_options(
+        &self,
+        q0: ArrayView1<'_, f64>,
+        options: BasisOptions,
+    ) -> Result<Array2<f64>, String> {
+        self.warp.basis(q0, options.derivative_order)
     }
 }
 
@@ -139,12 +118,7 @@ impl ChannelRowFamily<5> for BinomialMeanWiggleFamily {
             }
             .into());
         }
-        let (basis, warp) = match self.frozen_warp_design.as_ref() {
-            // The pinned warp design does not move with the live `η`, so
-            // `q = η + B⊥·β_w` has slope one and no basis derivative (#1596).
-            Some(frozen) => (vec![frozen.as_ref().clone()], vec![[1.0, 0.0, 0.0, 0.0]; n]),
-            None => self.wiggle_taylor(eta.view(), betaw.view(), directions + 2)?,
-        };
+        let (basis, warp) = self.wiggle_taylor(eta.view(), betaw.view(), directions + 2)?;
         let rows = (0..n).into_par_iter().map(|i| {
             let q = eta[i] + etaw[i];
             Ok(MeanWiggleRow {
@@ -160,25 +134,6 @@ impl ChannelRowFamily<5> for BinomialMeanWiggleFamily {
 }
 
 impl BinomialMeanWiggleFamily {
-    /// Check a caller-supplied block-state set against this family's fixed
-    /// two-block layout (η, wiggle).
-    ///
-    /// The per-block hooks are handed the whole state set alongside a
-    /// `block_idx` into it, so a set of the wrong length means `block_idx` is
-    /// indexing a layout this family does not own. Callers are permitted to
-    /// pass an empty slice when they have no states to offer (the constraint
-    /// cone and the non-negativity projection are both β-local), and an empty
-    /// slice makes no layout claim to check.
-    fn check_supplied_block_states(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<(), String> {
-        if block_states.is_empty() {
-            return Ok(());
-        }
-        validate_block_count::<String>("BinomialMeanWiggleFamily", 2, block_states.len())
-    }
-
     pub const BLOCK_ETA: usize = 0;
     pub(crate) const BLOCK_WIGGLE: usize = 1;
 
@@ -238,32 +193,25 @@ impl CustomFamily for BinomialMeanWiggleFamily {
         block_idx: usize,
         spec: &ParameterBlockSpec,
     ) -> Result<Option<ConstraintSet>, String> {
-        self.check_supplied_block_states(block_states)?;
+        // An empty set of states makes no claim about the blocks: the bound needs none.
+        if !block_states.is_empty() {
+            validate_block_count::<GamlssError>("BinomialMeanWiggleFamily", 2, block_states.len())?;
+        }
         if block_idx != Self::BLOCK_WIGGLE {
             return Ok(None);
         }
-        // Frozen-basis residualization preserves the original I-spline
-        // coefficient coordinate, so the same exact non-negative cone applies
-        // in both dynamic and frozen modes. For β_w ≥ 0, the M-spline
-        // derivative gives dq/dη = 1 + B'(η)·β_w ≥ 1 everywhere.
-        Ok(monotone_wiggle_nonnegative_constraints(spec.design.ncols()))
-    }
-
-    fn post_update_block_beta(
-        &self,
-        block_states: &[ParameterBlockState],
-        block_idx: usize,
-        block_spec: &ParameterBlockSpec,
-        beta: Array1<f64>,
-    ) -> Result<Array1<f64>, String> {
-        self.check_supplied_block_states(block_states)?;
-        assert!(!block_spec.name.is_empty());
-        if block_idx != Self::BLOCK_WIGGLE {
-            return Ok(beta);
+        let bound = self.warp.never_falling();
+        if bound.a.ncols() != spec.design.ncols() {
+            return Err(GamlssError::DimensionMismatch {
+                reason: format!(
+                    "the warp has {} coefficients but its block has {} columns",
+                    bound.a.ncols(),
+                    spec.design.ncols()
+                ),
+            }
+            .into());
         }
-        let beta = project_monotone_wiggle_beta_nonnegative(beta);
-        validate_monotone_wiggle_beta_nonnegative(&beta, "BinomialMeanWiggleFamily post-update")?;
-        Ok(beta)
+        Ok(Some(ConstraintSet::Dense(bound)))
     }
 
     /// The classical binomial deviance at the wiggled probabilities
@@ -304,24 +252,7 @@ impl CustomFamily for BinomialMeanWiggleFamily {
             }
             .into());
         }
-        // Frozen-basis (#1596): with `B⊥` pinned, `q = η + B⊥·β_w` so
-        // `∂q/∂η = 1` exactly (the warp offset is constant in the live `η`).
-        // Otherwise `∂q/∂η = 1 + B'(η)·β_w`, the dynamic warp slope.
-        let dq_dq0 = if self.frozen_warp_design.is_some() {
-            Array1::<f64>::ones(n)
-        } else {
-            self.wiggle_dq_dq0(eta.view(), betaw.view())?
-        };
-        if dq_dq0.len() != n {
-            return Err(GamlssError::DimensionMismatch {
-                reason: format!(
-                    "BinomialMeanWiggleFamily dq/dq0 length mismatch: got {}, expected {}",
-                    dq_dq0.len(),
-                    n
-                ),
-            }
-            .into());
-        }
+        let dq_dq0 = self.wiggle_dq_dq0(eta.view(), betaw.view())?;
 
         // Certify the entire batch before constructing any working array.  The
         // q-space NLL derivative stack is the single source of truth for both
@@ -503,15 +434,7 @@ impl CustomFamily for BinomialMeanWiggleFamily {
             }
             .into());
         }
-        // Frozen-basis (#1596): return the pinned, identifiable warp design
-        // `B⊥ = (I-P_X)B(η̂)` rather than the live `B(η)`. `B⊥` is constant across
-        // inner cycles, so the engine rebuilds the *same* matrix every cycle —
-        // the death-spiral source (a basis that moves under the line search) is
-        // gone, while the dynamic-geometry plumbing is preserved unchanged.
-        let x = match self.frozen_warp_design.as_ref() {
-            Some(frozen) => frozen.as_ref().clone(),
-            None => self.wiggle_design(eta.view())?,
-        };
+        let x = self.wiggle_design(eta.view())?;
         if x.ncols() != spec.design.ncols() {
             return Err(GamlssError::DimensionMismatch {
                 reason: format!(
@@ -618,25 +541,24 @@ impl CustomFamilyGenerative for BinomialMeanWiggleFamily {
 }
 
 #[cfg(test)]
-mod exact_frozen_monotonicity_tests {
+mod learned_link_tests {
     use super::*;
 
-    fn frozen_family_and_wiggle_spec() -> (BinomialMeanWiggleFamily, ParameterBlockSpec) {
+    fn family_and_wiggle_spec() -> (BinomialMeanWiggleFamily, ParameterBlockSpec) {
         let n = 4;
-        let p = 3;
-        let frozen = Array2::<f64>::zeros((n, p));
+        let knots = gam_terms::basis::monotone_warp_knots(-1.0, 1.0, 4, 3).expect("knots");
+        let warp = CentredWarp::new(&knots, 4).expect("warp");
+        let design = warp.basis(Array1::zeros(n).view(), 0).expect("warp basis");
         let family = BinomialMeanWiggleFamily {
             y: Array1::zeros(n),
             weights: Array1::ones(n),
             link_kind: InverseLink::Standard(StandardLink::Logit),
-            wiggle_knots: Array1::linspace(-1.0, 1.0, 8),
-            wiggle_degree: 3,
+            warp,
             policy: gam_runtime::resource::ResourcePolicy::default_library(),
-            frozen_warp_design: Some(Arc::new(frozen.clone())),
         };
         let spec = ParameterBlockSpec {
             name: "wiggle".to_string(),
-            design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(frozen)),
+            design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(design)),
             offset: Array1::zeros(n),
             penalties: vec![],
             nullspace_dims: vec![],
@@ -662,7 +584,7 @@ mod exact_frozen_monotonicity_tests {
         let n = 4;
         let etaw = Array1::from(vec![0.3, -0.5, 9.0, 40.0]);
         for link in [StandardLink::Probit, StandardLink::Logit] {
-            let (mut family, wiggle_spec) = frozen_family_and_wiggle_spec();
+            let (mut family, wiggle_spec) = family_and_wiggle_spec();
             family.link_kind = InverseLink::Standard(link);
             let mut eta_spec = wiggle_spec.clone();
             eta_spec.name = "eta".to_string();
@@ -708,7 +630,7 @@ mod exact_frozen_monotonicity_tests {
     }
 
     /// The two blocks' COEFFICIENT COORDINATES, as this family answers for them
-    /// (gam#2748), at the probe state `pre_fit_coefficient_coordinates` builds:
+    /// (gam#2748), at the state a fit asks them for:
     /// warm start or zeros, at RAW block width.
     ///
     /// The warp coordinate is structural and the mean coordinate is not, and
@@ -720,7 +642,7 @@ mod exact_frozen_monotonicity_tests {
     /// keeps holding for the right reason rather than by coincidence.
     #[test]
     fn the_warp_coordinate_is_structural_and_the_mean_coordinate_is_not_2748() {
-        let (family, wiggle_spec) = frozen_family_and_wiggle_spec();
+        let (family, wiggle_spec) = family_and_wiggle_spec();
         let n = family.y.len();
         let p_eta = 2;
         let mut eta_spec = wiggle_spec.clone();
@@ -762,7 +684,7 @@ mod exact_frozen_monotonicity_tests {
                     &specs[1]
                 )
                 .is_structural(),
-            "the monotone warp coordinate carries the beta_w >= 0 cone",
+            "the warp coordinate carries the bound that keeps the link from falling",
         );
         assert_eq!(
             family.block_coefficient_coordinate(
@@ -775,195 +697,6 @@ mod exact_frozen_monotonicity_tests {
         );
     }
 
-    #[test]
-    fn frozen_warp_keeps_exact_nonnegative_i_spline_cone() {
-        let (family, spec) = frozen_family_and_wiggle_spec();
-        let constraints = family
-            .block_linear_constraints(&[], BinomialMeanWiggleFamily::BLOCK_WIGGLE, &spec)
-            .expect("frozen constraint construction")
-            .expect("wiggle block must be constrained")
-            .to_dense()
-            .expect("wiggle cone is a small dense system");
-        assert_eq!(constraints.a, Array2::<f64>::eye(3));
-        assert_eq!(constraints.b, Array1::<f64>::zeros(3));
-
-        let solver_slop = Array1::from_vec(vec![
-            -0.5 * gam_solve::pirls::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL,
-            0.2,
-            0.0,
-        ]);
-        let projected = family
-            .post_update_block_beta(
-                &[],
-                BinomialMeanWiggleFamily::BLOCK_WIGGLE,
-                &spec,
-                solver_slop,
-            )
-            .expect("active-set slop projects onto the exact cone");
-        assert_eq!(projected[0], 0.0);
-
-        let material_violation = Array1::from_vec(vec![
-            -2.0 * gam_solve::pirls::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL,
-            0.2,
-            0.0,
-        ]);
-        assert!(
-            family
-                .post_update_block_beta(
-                    &[],
-                    BinomialMeanWiggleFamily::BLOCK_WIGGLE,
-                    &spec,
-                    material_violation,
-                )
-                .is_err(),
-            "a material negative I-spline coefficient must be rejected"
-        );
-    }
-
-    /// WHY THE OUTER `[rho, psi]` SEARCH MUST RUN ON THE FROZEN ARM (gam#2748).
-    ///
-    /// The exact-joint spatial driver used to hand its outer evaluator this
-    /// family with `frozen_warp_design = None`, while the baseline it starts from
-    /// and the refit it mints are both the FROZEN arm. Two properties separate
-    /// them, and both are read straight off the likelihood rows, whose curvature
-    /// in the mean predictor is `coeff_eta = m2*a^2 + m1*b` with `a = dq/dq0`,
-    /// `b = d2q/dq0^2`.
-    ///
-    /// **Convexity.** Frozen, `a = 1` and `b = 0` for every row, so `coeff_eta`
-    /// collapses to `m2 = w*mu*(1-mu) >= 0` and the joint Hessian is
-    /// `[X B_perp]' diag(m2) [X B_perp] + S`, positive semidefinite by
-    /// construction. Dynamic, `b = B''(q0)*beta_w` is signed and `m1 = mu - y` is
-    /// signed, so `coeff_eta` goes NEGATIVE on real rows — the arm is genuinely
-    /// indefinite, which is what `resolvable_negative_curvature=true` on every
-    /// seed of `papuan_oce4_matern_k6` was.
-    ///
-    /// **psi-independence.** The driver declares
-    /// `CustomFamilyHyperLayout::new(vec![eta_derivs, Vec::new()], ..)`, i.e. that
-    /// the wiggle block's design does not move with psi. Frozen, `block_geometry`
-    /// returns the same matrix whatever the eta state is, so that is exactly
-    /// true. Dynamic, it returns `B(eta)` and moves — so the declaration was
-    /// false and the analytic outer gradient was missing
-    /// `dB/dpsi = B'(eta)*(dX/dpsi)*beta`.
-    ///
-    /// Asserted here rather than argued in a comment, and asserted as a PAIR so
-    /// neither half can pass by the fixture going quiet.
-    #[test]
-    fn the_frozen_arm_is_convex_and_psi_independent_and_the_dynamic_arm_is_neither_2748() {
-        let n = 64;
-        let knots = Array1::linspace(-3.0, 3.0, 10);
-        let degree = 3;
-        let dynamic = BinomialMeanWiggleFamily {
-            y: Array1::from_shape_fn(n, |i| if i % 2 == 0 { 1.0 } else { 0.0 }),
-            weights: Array1::ones(n),
-            link_kind: InverseLink::Standard(StandardLink::Logit),
-            wiggle_knots: knots.clone(),
-            wiggle_degree: degree,
-            policy: gam_runtime::resource::ResourcePolicy::default_library(),
-            frozen_warp_design: None,
-        };
-        // An index that spans the knot range, and a SUPERCRITICAL warp: every
-        // coefficient positive and large enough that `max_i B'(q0)_i . beta_w`
-        // exceeds one, which is the regime `papuan_oce4_matern_k6` sits in
-        // (`max_warp_slope` 4.5-9.0 on every pass of its baseline loop).
-        let q0 = Array1::linspace(-2.5, 2.5, n);
-        let basis_width = dynamic
-            .wiggle_design(q0.view())
-            .expect("value basis at the probe index")
-            .ncols();
-        let beta_w = Array1::from_elem(basis_width, 1.5);
-
-        let states_at = |eta: Array1<f64>| {
-            vec![
-                ParameterBlockState {
-                    beta: Array1::zeros(1),
-                    eta,
-                },
-                ParameterBlockState {
-                    beta: beta_w.clone(),
-                    eta: Array1::zeros(n),
-                },
-            ]
-        };
-        // The smallest curvature any row gives the mean predictor.
-        let least_mean_curvature = |family: &BinomialMeanWiggleFamily| {
-            family
-                .likelihood_rows(&states_at(q0.clone()), 0)
-                .expect("rows")
-                .rows
-                .iter()
-                .map(|row| row.gradient_hessian().1[0][0])
-                .fold(f64::MAX, f64::min)
-        };
-        let steepest = dynamic
-            .wiggle_dq_dq0(q0.view(), beta_w.view())
-            .expect("warp slope")
-            .fold(f64::MIN, |most, &slope| most.max(slope));
-        assert!(
-            steepest > 1.0,
-            "NON-VACUITY: the fixture must be in the supercritical warp regime, else the \
-             dynamic arm has nothing to be non-convex about (max dq/dq0 = {steepest})",
-        );
-        let dynamic_min_coeff = least_mean_curvature(&dynamic);
-        assert!(
-            dynamic_min_coeff < 0.0,
-            "the dynamic arm's own eta row coefficient must go negative -- that IS the \
-             indefiniteness the outer search could not solve through (min = {dynamic_min_coeff:.6e})"
-        );
-
-        // The frozen arm, on the same data and the same warp.
-        let frozen_basis = dynamic
-            .wiggle_design(q0.view())
-            .expect("frozen basis is the value basis at the frozen index");
-        let frozen = BinomialMeanWiggleFamily {
-            frozen_warp_design: Some(Arc::new(frozen_basis.clone())),
-            ..dynamic.clone()
-        };
-        let frozen_min_coeff = least_mean_curvature(&frozen);
-        assert!(
-            frozen_min_coeff >= 0.0,
-            "frozen, every row coefficient is `m2 = w*mu*(1-mu) >= 0`, so the joint Hessian \
-             is a Gram plus penalties (min = {frozen_min_coeff:.6e})"
-        );
-
-        // psi-independence: `block_geometry` is a constant function of the eta
-        // state when frozen, and is not when dynamic.
-        let spec = ParameterBlockSpec {
-            name: "wiggle".to_string(),
-            design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-                frozen_basis.clone(),
-            )),
-            offset: Array1::zeros(n),
-            penalties: vec![],
-            nullspace_dims: vec![],
-            initial_log_lambdas: Array1::zeros(0),
-            initial_beta: None,
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
-        };
-        let shifted = &q0 + 0.75;
-        let geometry_of = |fam: &BinomialMeanWiggleFamily, eta: Array1<f64>| {
-            fam.block_geometry(&states_at(eta), &spec)
-                .expect("wiggle block geometry")
-                .0
-                .to_dense()
-        };
-        let frozen_here = geometry_of(&frozen, q0.clone());
-        let frozen_there = geometry_of(&frozen, shifted.clone());
-        assert_eq!(
-            frozen_here, frozen_there,
-            "frozen, the wiggle geometry does not move with the index, which is what the \
-             driver's `vec![eta_derivs, Vec::new()]` psi layout asserts"
-        );
-        let dynamic_here = geometry_of(&dynamic, q0.clone());
-        let dynamic_there = geometry_of(&dynamic, shifted);
-        assert_ne!(
-            dynamic_here, dynamic_there,
-            "NON-VACUITY: dynamic, it MUST move -- otherwise the psi-layout claim would have \
-             been true on that arm too and there would be nothing to repair"
-        );
-    }
     /// The third derivative of [`mean_wiggle_loss`] along `z` by the strongest
     /// hand factorization known: the entries it can move, by Taylor order.
     #[inline(never)]

@@ -3,18 +3,18 @@
 The old public design-matrix endpoint returned a bare matrix for ordinary GAMs
 and rejected link-wiggle fits. That shape encoded neither a model offset nor
 the coefficient or covariance coordinate system. A link-wiggle predictor is
-affine at its fitted state as ``offset + X @ beta_mean + B(index) @ beta_w``;
-critically, #2141 requires ``B`` to be evaluated at the saved frozen index, not
-at the de-aliased base. The joint frame is necessary for mean uncertainty and
+``offset + X @ beta_mean + H(index) @ beta_w`` with the basis ``H`` of the learned
+link at the fitted index. The joint frame is necessary for mean uncertainty and
 mean--wiggle cross-covariance to remain available to external contrasts.
 
-The fit holds the index of ``B`` fixed, so ``eta`` is linear in ``beta`` in both
-frames and ``matrix`` is also ``d eta / d beta``, the operator that pairs with
-the shipped covariances.
+``eta_gradient`` is ``d eta / d beta``, the operator that pairs with the shipped
+covariances. It is ``matrix`` itself in the ordinary frame. A learned link is
+read at an index that the mean coefficients move, so there the mean columns
+carry the slope of the link (#4630).
 
 The DESIGN-MATRIX CONTRACT (frame name, offset/matrix/coefficient shapes, the
-``offset + matrix @ coefficients == linear_predictor`` identity, the frozen
-#2141 index and all three covariance definitions)
+``offset + matrix @ coefficients == linear_predictor`` identity and all three
+covariance definitions)
 is a property of the exact affine representation, independent of which
 convergence lane produced the fit.
 The GREEN contract tests -- ``test_ordinary_affine_design_exposes_model_offset``
@@ -23,11 +23,7 @@ on ordinary GAM fixtures that converge cleanly and are deterministic (their
 covariance is always finite), so they assert the full contract including all
 covariance definitions.
 
-The LINK-WIGGLE frame's contract has a narrow convergent window: an explicit
-``linkwiggle`` warp, a ``double_penalty`` warp, larger ``n``, and a stronger
-slope were each measured to fail to converge, and only the mild default
-``flexible(logit)`` warp converged, with a joint precision close to the PD
-tolerance (#2358). The deterministic covariance-function coverage (exact
+The deterministic covariance-function coverage (exact
 ``M^-1`` and singular-posterior fit refusal) lives in Rust
 ``required_covariance_tests`` (gam-custom-family/src/covariance.rs), which feeds
 a controlled joint precision with no marginal fit involved.
@@ -86,7 +82,26 @@ def _assert_affine_identity(model, data, expected_frame: str) -> gamfit.results.
         )
         assert np.all(np.isfinite(covariance))
 
-    eta_variance = np.einsum("ij,jk,ik->i", affine.matrix, conditional, affine.matrix)
+    if expected_frame == "full":
+        assert affine.eta_gradient is affine.matrix
+    else:
+        np.testing.assert_array_equal(affine.posterior_center, affine.coefficients)
+        # Column 0 is the intercept, so its gradient is the slope of the link.
+        np.testing.assert_array_equal(affine.matrix[:, 0], 1.0)
+        slope = affine.eta_gradient[:, 0]
+        assert np.min(slope) > -1e-6, "a learned link never falls"
+        assert np.ptp(slope) > 1e-3, "the link has to bend for this to say anything"
+        moved = slope[:, None] * affine.matrix
+        for k in range(affine.matrix.shape[1]):
+            gradient = affine.eta_gradient[:, k]
+            is_warp = np.array_equal(gradient, affine.matrix[:, k])
+            assert is_warp or np.allclose(gradient, moved[:, k], rtol=1e-12, atol=0.0)
+    eta_variance = np.einsum(
+        "ij,jk,ik->i",
+        affine.eta_gradient,
+        conditional,
+        affine.eta_gradient,
+    )
     assert np.all(np.isfinite(eta_variance))
     assert float(np.min(eta_variance)) >= -1e-12
 
@@ -141,14 +156,6 @@ def test_link_wiggle_affine_design_covariance_and_identity() -> None:
     values, in the Rust ``required_covariance_tests``
     (gam-custom-family/src/covariance.rs); this test is the end-to-end wiring
     half.
-
-    Do NOT "simplify" the fixture to a leaner or heavier-penalty warp to make the
-    covariance "more PD": an explicit ``linkwiggle(internal_knots=2)``, a
-    ``double_penalty=true`` warp, a larger ``n``, and a stronger signal slope
-    were each measured to FAIL to converge (the binomial mean link-wiggle joint
-    Newton does not certify a stationary optimum). The default flexible(logit)
-    warp is the only fixture in this family's narrow convergent window (#2358),
-    and it is the model the module docstring names as the one to mirror.
     """
     rng = np.random.default_rng(11)
     n = 2500
@@ -176,12 +183,7 @@ def test_link_wiggle_affine_design_covariance_and_identity() -> None:
     assert affine.offset.shape == (n,)
     np.testing.assert_allclose(affine.offset, 0.0, rtol=0.0, atol=0.0)
 
-    # The exact affine identity that ``_assert_affine_identity`` already checked
-    # (offset + [X, B(index)] @ [beta_mean, beta_w] == linear_predictor) can only
-    # hold if B is evaluated at the saved frozen #2141 index, so it pins the
-    # frozen-index behavior end to end. The covariance blocks the helper
-    # validated are the #2299 deliverable: a converged custom-family link-wiggle
-    # fit now carries its joint [Mean, LinkWiggle] covariance.
+    # The joint [Mean, LinkWiggle] covariance is what #2299 asked for.
     assert affine.covariance_conditional is not None
     assert affine.covariance_conditional.shape == (
         affine.coefficients.shape[0],
@@ -281,9 +283,6 @@ def test_link_wiggle_affine_design_flex_link_joint_newton_blowup() -> None:
     is ORTHOGONAL to the #2299 contract, which is exercised on an identifiable
     parametric-mean flexible-link fit in
     ``test_link_wiggle_affine_design_covariance_and_identity``.
-    On this geometry the de-alias shift is material: evaluating B at the base
-    predictor instead of the saved frozen index produced a dramatically
-    different fitted link.
     """
     rng = np.random.default_rng(0)
     n = 500

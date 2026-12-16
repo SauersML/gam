@@ -285,15 +285,6 @@ fn survival_monte_carlo_reference(
         .expect("survival fit carries a conditional covariance");
     let p = fit.beta.len();
     assert_eq!(covariance.dim(), (p, p));
-    assert_eq!(
-        model
-            .saved_prediction_runtime()
-            .expect("prediction runtime")
-            .influence_absorber_width
-            .unwrap_or(0),
-        0,
-        "a frozen score carries no influence absorber; every coefficient is active"
-    );
     let theta_hat = fit.beta.clone();
     let factor = psd_factor(covariance);
     let shape = (data.nrows(), times.len());
