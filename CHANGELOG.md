@@ -3,6 +3,9 @@
 - **Each family has one name.** `bernoulli` is `binomial`, `survival` is `royston-parmar`, `softmax`
   and `categorical` are `multinomial`, and a link goes in parentheses or in `link=`: `gamma(log)`, no longer `gamma-log`.
   Nor does a link take a family's name (`--link binomial-probit`). The error names the accepted form.
+- **The benchmark runner reads every timing record of a length-scale search.** Single-block searches wrote
+  the trial's coordinates in front of the elapsed time, where the runner's pattern did not allow
+  them, so it dropped those records. Both searches now write one record format, and one summary.
 - **P-IRLS runs on the CPU only; the CUDA version is deleted.** Its loop worked on a design held as
   one dense matrix, and formula fits keep theirs as an operator or a sparse matrix: in 14 binomial
   and Poisson fits with Duchon, tensor, P-spline, group and linear terms at 20,000 and 100,000 rows,

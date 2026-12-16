@@ -664,13 +664,6 @@ struct SpatialJointContext<'d> {
     kind: SpatialHyperKind,
     cache: SingleBlockExactJointDesignCache<'d>,
     evaluator: gam_solve::estimate::ExternalJointHyperEvaluator<'d>,
-    /// #2481: failed value-probe attempts, split by the stage that refused.
-    /// Recoverable trial-point failures remain ordinary `Ok(+∞)` domain refusals;
-    /// every other failure is propagated through the typed outer-objective seam.
-    /// The counters retain stage attribution for successful runs that encountered
-    /// recoverable walls before converging.
-    value_realization_failures: usize,
-    value_evaluation_failures: usize,
 }
 
 /// Give the value and derivative lanes one typed answer for a failed trial.
@@ -783,84 +776,41 @@ impl<'d> SpatialJointContext<'d> {
         // surrogate — a cap returns ∞ for a feasible point and re-imports the
         // #787/#808 outer stall), so probe and incumbent values live in ONE
         // refinement regime (measure-consistent Armijo). It is cheaper only
-        // because it skips the gradient / hyper-dir assembly. Time the inner
-        // cost-only solve and report it alongside the trial-θ distance from the
-        // last evaluated point so this convergence-critical regression class is
-        // visible in the STAGE trace (the spatial REML lane has no PROGRESS-
-        // EXTENDED refine multiplier — that knob is SAE-only — so there is no
-        // extended polish to strip from a probe here).
-        //
-        // Capture the previous evaluated θ BEFORE `ensure_theta` overwrites it,
-        // so the logged distance reflects the backtracking step rather than 0.
-        let probe_start = std::time::Instant::now();
-        let psi_distance = self
-            .cache
-            .current_theta
-            .as_ref()
-            .filter(|reference| reference.len() == theta.len())
-            .map(|reference| {
-                reference
-                    .iter()
-                    .zip(theta.iter())
-                    .map(|(a, b)| (a - b) * (a - b))
-                    .sum::<f64>()
-                    .sqrt()
-            })
-            .unwrap_or(f64::NAN);
-        // #2481: preserve the derivative-lane contract. A basis or inner-solve
-        // refusal at this trial is a recoverable domain wall; layout, topology,
-        // and arbitrary invalid-input failures are fatal evaluation failures.
-        if let Err(error) = self.cache.ensure_theta(theta) {
-            self.value_realization_failures += 1;
-            let (theta_norm, log_kappa_norm) = kphase_log_norms(theta, self.rho_dim);
-            if !is_recoverable_trial_point_error(&error) {
-                log::debug!(
-                    "[STAGE] {} value-probe: design realization FAILED fatally at theta_norm={:.4e} log_kappa_norm={:.4e} ({error}); propagating",
-                    self.kind.label(), theta_norm, log_kappa_norm,
-                );
-            }
-            return Err(classify_spatial_value_probe_failure(error));
-        }
+        // because it skips the gradient / hyper-dir assembly.
+        let (label, rho_dim) = (self.kind.label(), self.rho_dim);
+        // #2481: both stages answer through the derivative lane's classifier. A
+        // basis or inner-solve refusal at this trial is a wall the search retreats
+        // from; layout, topology and invalid-input failures end the fit.
+        let refused = |stage: &str, error: EstimationError| {
+            let error = classify_spatial_value_probe_failure(error);
+            log::debug!(
+                "[STAGE] {label} value-probe: {stage} refused at theta={theta:?}, retreating={}: {error}",
+                error.is_trial_point_infeasible(),
+            );
+            error
+        };
+        self.cache
+            .ensure_theta(theta)
+            .map_err(|error| refused("design realization", error))?;
         let warm_beta = self.evaluator.current_beta();
         let design_revision = Some(self.cache.design_revision());
-        let cost_label = self.kind.label();
-        let result = {
-            let design = self.cache.design();
-            self.evaluator.evaluate_cost_only(
+        let design = self.cache.design();
+        let cost = self
+            .evaluator
+            .evaluate_cost_only(
                 &design.design,
                 &design.penalties,
                 &design.nullspace_dims,
                 design.linear_constraints.clone(),
                 theta,
-                self.rho_dim,
+                rho_dim,
                 warm_beta.as_ref().map(|b: &Array1<f64>| b.view()),
-                cost_label,
+                label,
                 design_revision,
             )
-        };
-        match result {
-            Ok(cost) => {
-                log::trace!(
-                    "[STAGE] {cost_label} value-probe (order=Value): elapsed={:.3}s \
-                     cost={cost:.6e} trial_theta_distance={psi_distance:.3e}",
-                    probe_start.elapsed().as_secs_f64(),
-                );
-                self.cache.memo.store_cost(theta, cost);
-                Ok(cost)
-            }
-            // #2481: cost-evaluator failures use the same classifier as
-            // design realization and the derivative-bearing lane.
-            Err(error) => {
-                self.value_evaluation_failures += 1;
-                let (theta_norm, log_kappa_norm) = kphase_log_norms(theta, self.rho_dim);
-                if !is_recoverable_trial_point_error(&error) {
-                    log::debug!(
-                        "[STAGE] {cost_label} value-probe: cost evaluation FAILED fatally at theta_norm={theta_norm:.4e} log_kappa_norm={log_kappa_norm:.4e} ({error}); propagating",
-                    );
-                }
-                Err(classify_spatial_value_probe_failure(error))
-            }
-        }
+            .map_err(|error| refused("cost evaluation", error))?;
+        self.cache.memo.store_cost(theta, cost);
+        Ok(cost)
     }
 
     fn reset(&mut self) {
@@ -892,36 +842,99 @@ impl<'d> SpatialJointContext<'d> {
 /// NOT a gauge direction — it controls the identifiable isotropic scale
 /// κ = exp(ψ̄). The isotropic kind carries one log-κ coordinate per term. In
 /// neither case is a sum-to-zero constraint enforced during optimization.
-/// The ψ tail of `theta`, SIGNED and per-coordinate.
-///
-/// [`kphase_log_norms`] reports `‖ψ‖`, which is the right summary for a
-/// multi-axis anisotropy block and the wrong one for a single signed coordinate:
-/// measure-jet's ψ is `ln ℓ`, so `‖ψ‖ = 0.718` is consistent with a trial at
-/// `ℓ = 2.05` and with one at `ℓ = 0.49`, and only the second is outside the
-/// term's own geometry window. Reading the trajectory of a design-moving
-/// coordinate out of the log requires the sign (gam#2750), so the per-trial
-/// record carries the coordinates themselves alongside the norm.
-fn kphase_psi_display(theta: &Array1<f64>, rho_dim: usize) -> String {
-    let mut out = String::from("[");
-    for (offset, value) in theta.iter().skip(rho_dim).enumerate() {
-        if offset > 0 {
-            out.push(',');
-        }
-        out.push_str(&format!("{value:+.4e}"));
-    }
-    out.push(']');
-    out
+/// The evaluator a spatial search called.
+#[derive(Clone, Copy)]
+enum SearchCall {
+    Cost,
+    Eval(gam_solve::rho_optimizer::OuterEvalOrder),
+    Efs,
 }
 
-fn kphase_log_norms(theta: &Array1<f64>, rho_dim: usize) -> (f64, f64) {
-    let theta_norm = theta.iter().map(|v| v * v).sum::<f64>().sqrt();
-    let log_kappa_norm = theta
-        .iter()
-        .skip(rho_dim)
-        .map(|v| v * v)
-        .sum::<f64>()
-        .sqrt();
-    (theta_norm, log_kappa_norm)
+/// What one spatial search spends: a `[KAPPA-PHASE]` record per evaluator call
+/// and a `[KAPPA-PHASE-SUMMARY]` at its end, both read by the large-scale
+/// benchmark runner.
+struct SearchClock {
+    n_rows: usize,
+    /// Where the length-scale coordinates of `theta` start.
+    psi_start: usize,
+    started: std::time::Instant,
+    design_revision: u64,
+    spent: std::cell::Cell<SpatialLengthScaleOptimizationTiming>,
+}
+
+impl SearchClock {
+    fn start(n_rows: usize, theta_dim: usize, log_kappa_dim: usize, design_revision: u64) -> Self {
+        Self {
+            n_rows,
+            psi_start: theta_dim - log_kappa_dim,
+            started: std::time::Instant::now(),
+            design_revision,
+            spent: std::cell::Cell::new(SpatialLengthScaleOptimizationTiming {
+                log_kappa_dim,
+                ..Default::default()
+            }),
+        }
+    }
+
+    /// Record a call at `theta` that began at `since`. The ψ coordinates are
+    /// written out with their signs: measure-jet's ψ is `ln ℓ`, so `‖ψ‖ = 0.718`
+    /// is a trial at `ℓ = 2.05` or at `ℓ = 0.49`, and only the second is outside
+    /// the term's own geometry window (gam#2750).
+    fn record(
+        &self,
+        call: SearchCall,
+        since: std::time::Instant,
+        theta: &Array1<f64>,
+        design_revision: u64,
+    ) {
+        let elapsed_s = since.elapsed().as_secs_f64();
+        let mut spent = self.spent.get();
+        let (phase, order, calls, total_s) = match call {
+            SearchCall::Cost => ("cost", None, &mut spent.cost_calls, &mut spent.cost_total_s),
+            SearchCall::Eval(order) => {
+                ("eval_outer", Some(order), &mut spent.eval_calls, &mut spent.eval_total_s)
+            }
+            SearchCall::Efs => ("efs", None, &mut spent.efs_calls, &mut spent.efs_total_s),
+        };
+        *calls += 1;
+        *total_s += elapsed_s;
+        let psi = theta.slice(s![self.psi_start..]);
+        let coordinates: Vec<String> = psi.iter().map(|value| format!("{value:+.4e}")).collect();
+        log::debug!(
+            "[KAPPA-PHASE] phase={} call={} order={:?} design_revision={} theta_norm={:.4e} log_kappa_norm={:.4e} elapsed_s={:.4} psi=[{}]",
+            phase,
+            *calls,
+            order,
+            design_revision,
+            theta.dot(theta).sqrt(),
+            psi.dot(&psi).sqrt(),
+            elapsed_s,
+            coordinates.join(","),
+        );
+        self.spent.set(spent);
+    }
+
+    fn stop(&self, design_revision: u64) -> SpatialLengthScaleOptimizationTiming {
+        let spent = SpatialLengthScaleOptimizationTiming {
+            design_revision_delta: design_revision.saturating_sub(self.design_revision),
+            optim_total_s: self.started.elapsed().as_secs_f64(),
+            ..self.spent.get()
+        };
+        log::debug!(
+            "[KAPPA-PHASE-SUMMARY] n_rows={} log_kappa_dim={} n_cost={} cost_total_s={:.4} n_eval={} eval_total_s={:.4} n_efs={} efs_total_s={:.4} design_revision_delta={} optim_total_s={:.4}",
+            self.n_rows,
+            spent.log_kappa_dim,
+            spent.cost_calls,
+            spent.cost_total_s,
+            spent.eval_calls,
+            spent.eval_total_s,
+            spent.efs_calls,
+            spent.efs_total_s,
+            spent.design_revision_delta,
+            spent.optim_total_s,
+        );
+        spent
+    }
 }
 
 fn run_exact_joint_spatial_optimization(
@@ -1005,8 +1018,6 @@ fn run_exact_joint_spatial_optimization(
 
     // Priming is part of search, so it must stop at the order-three gradient
     // lane. The only `ValueGradientHessian` request belongs to the mint audit.
-    let kphase_prime_order = OuterEvalOrder::ValueAndGradient;
-    let kphase_prime_start = std::time::Instant::now();
     // The priming eval is the joint criterion AT THE SEED, and it is the only
     // number that can tell a solver regression apart from a cross-route
     // criterion disagreement at the acceptance gate downstream: that gate grades
@@ -1016,25 +1027,12 @@ fn run_exact_joint_spatial_optimization(
     // "the optimizer made the score worse". Keep it and let the caller state the
     // two contracts separately.
     let seed_value = ctx
-        .eval_full(theta0, kphase_prime_order, analytic_outer_hessian_available)?
+        .eval_full(theta0, OuterEvalOrder::ValueAndGradient, analytic_outer_hessian_available)?
         .0;
-    log::debug!(
-        "[KAPPA-PHASE-PRIME] n_rows={} order={:?} seed_value={seed_value:.12e} elapsed_s={:.4} design_revision={}",
-        data.nrows(),
-        kphase_prime_order,
-        kphase_prime_start.elapsed().as_secs_f64(),
-        ctx.cache.design_revision(),
-    );
+    log::debug!("[{label}] seed_value={seed_value:.12e}");
 
-    let kphase_cost_calls = std::cell::Cell::new(0usize);
-    let kphase_eval_calls = std::cell::Cell::new(0usize);
-    let kphase_efs_calls = std::cell::Cell::new(0usize);
-    let kphase_cost_total_s = std::cell::Cell::new(0.0);
-    let kphase_eval_total_s = std::cell::Cell::new(0.0);
-    let kphase_efs_total_s = std::cell::Cell::new(0.0);
-    let kphase_optim_start = std::time::Instant::now();
-    let kphase_log_kappa_dim = coord_dim;
-    let kphase_design_revision_start = ctx.cache.design_revision();
+    let clock =
+        SearchClock::start(data.nrows(), theta_dim, coord_dim, ctx.cache.design_revision());
 
     let problem = exact_joint_outer_problem(
         theta0,
@@ -1066,22 +1064,9 @@ fn run_exact_joint_spatial_optimization(
                       theta: &Array1<f64>,
                       order: OuterEvalOrder|
      -> Result<OuterEval, EstimationError> {
-        let t0 = std::time::Instant::now();
+        let since = std::time::Instant::now();
         let raw = ctx.eval_full(theta, order, analytic_outer_hessian_available);
-        let elapsed_s = t0.elapsed().as_secs_f64();
-        kphase_eval_calls.set(kphase_eval_calls.get() + 1);
-        kphase_eval_total_s.set(kphase_eval_total_s.get() + elapsed_s);
-        let (theta_norm, log_kappa_norm) = kphase_log_norms(theta, rho_dim);
-        log::debug!(
-            "[KAPPA-PHASE] phase=eval_outer call={} order={:?} design_revision={:?} theta_norm={:.4e} log_kappa_norm={:.4e} psi={} elapsed_s={:.4}",
-            kphase_eval_calls.get(),
-            order,
-            Some(ctx.cache.design_revision()),
-            theta_norm,
-            log_kappa_norm,
-            kphase_psi_display(theta, rho_dim),
-            elapsed_s,
-        );
+        clock.record(SearchCall::Eval(order), since, theta, ctx.cache.design_revision());
         match raw {
             Ok((cost, grad, hess)) => Ok(OuterEval {
                 cost,
@@ -1110,20 +1095,9 @@ fn run_exact_joint_spatial_optimization(
     let obj = problem.build_objective_with_eval_order(
         &mut ctx,
         |ctx: &mut &mut SpatialJointContext<'_>, theta: &Array1<f64>| {
-            let t0 = std::time::Instant::now();
+            let since = std::time::Instant::now();
             let cost = ctx.eval_cost(theta);
-            let elapsed_s = t0.elapsed().as_secs_f64();
-            kphase_cost_calls.set(kphase_cost_calls.get() + 1);
-            kphase_cost_total_s.set(kphase_cost_total_s.get() + elapsed_s);
-            let (theta_norm, log_kappa_norm) = kphase_log_norms(theta, rho_dim);
-            log::debug!(
-                "[KAPPA-PHASE] phase=cost call={} design_revision={:?} theta_norm={:.4e} log_kappa_norm={:.4e} elapsed_s={:.4}",
-                kphase_cost_calls.get(),
-                Some(ctx.cache.design_revision()),
-                theta_norm,
-                log_kappa_norm,
-                elapsed_s,
-            );
+            clock.record(SearchCall::Cost, since, theta, ctx.cache.design_revision());
             cost
         },
         |ctx: &mut &mut SpatialJointContext<'_>, theta: &Array1<f64>| {
@@ -1143,20 +1117,9 @@ fn run_exact_joint_spatial_optimization(
             ctx.reset();
         }),
         Some(|ctx: &mut &mut SpatialJointContext<'_>, theta: &Array1<f64>| {
-            let t0 = std::time::Instant::now();
+            let since = std::time::Instant::now();
             let eval = ctx.eval_efs(theta);
-            let elapsed_s = t0.elapsed().as_secs_f64();
-            kphase_efs_calls.set(kphase_efs_calls.get() + 1);
-            kphase_efs_total_s.set(kphase_efs_total_s.get() + elapsed_s);
-            let (theta_norm, log_kappa_norm) = kphase_log_norms(theta, rho_dim);
-            log::debug!(
-                "[KAPPA-PHASE] phase=efs call={} design_revision={:?} theta_norm={:.4e} log_kappa_norm={:.4e} elapsed_s={:.4}",
-                kphase_efs_calls.get(),
-                Some(ctx.cache.design_revision()),
-                theta_norm,
-                log_kappa_norm,
-                elapsed_s,
-            );
+            clock.record(SearchCall::Efs, since, theta, ctx.cache.design_revision());
             eval
         }),
     );
@@ -1193,37 +1156,7 @@ fn run_exact_joint_spatial_optimization(
         );
     }
     drop(obj);
-    let kphase_total_s = kphase_optim_start.elapsed().as_secs_f64();
-    let kphase_design_revision_delta = ctx
-        .cache
-        .design_revision()
-        .saturating_sub(kphase_design_revision_start);
-    log::debug!(
-        "[KAPPA-PHASE-SUMMARY] n_rows={} log_kappa_dim={} n_cost={} cost_total_s={:.4} n_eval={} eval_total_s={:.4} n_efs={} efs_total_s={:.4} value_realization_failures={} value_evaluation_failures={} design_revision_delta={} optim_total_s={:.4}",
-        data.nrows(),
-        kphase_log_kappa_dim,
-        kphase_cost_calls.get(),
-        kphase_cost_total_s.get(),
-        kphase_eval_calls.get(),
-        kphase_eval_total_s.get(),
-        kphase_efs_calls.get(),
-        kphase_efs_total_s.get(),
-        ctx.value_realization_failures,
-        ctx.value_evaluation_failures,
-        kphase_design_revision_delta,
-        kphase_total_s,
-    );
-    let timing = SpatialLengthScaleOptimizationTiming {
-        log_kappa_dim: kphase_log_kappa_dim,
-        cost_calls: kphase_cost_calls.get(),
-        cost_total_s: kphase_cost_total_s.get(),
-        eval_calls: kphase_eval_calls.get(),
-        eval_total_s: kphase_eval_total_s.get(),
-        efs_calls: kphase_efs_calls.get(),
-        efs_total_s: kphase_efs_total_s.get(),
-        design_revision_delta: kphase_design_revision_delta,
-        optim_total_s: kphase_total_s,
-    };
+    let timing = clock.stop(ctx.cache.design_revision());
     log::trace!(
         "[{}] converged in {} iterations, final_value={:.6e}, grad_norm={}",
         label,
@@ -1360,8 +1293,6 @@ fn prepare_exact_joint_spatial_route<'d>(
         data,
         rho_dim,
         kind,
-        value_realization_failures: 0,
-        value_evaluation_failures: 0,
         cache: SingleBlockExactJointDesignCache::new_with_policy(
             data,
             resolvedspec.clone(),
@@ -2981,7 +2912,6 @@ pub struct SpatialLengthScaleOptimizationResult<FitOut> {
     pub designs: Vec<TermCollectionDesign>,
     pub fit: FitOut,
     pub certified_outer: Option<gam_solve::rho_optimizer::CertifiedOuterResult>,
-    pub timing: Option<SpatialLengthScaleOptimizationTiming>,
 }
 
 /// One exact outer-objective evaluation together with the owned coefficient
@@ -3979,7 +3909,6 @@ where
             designs,
             fit,
             certified_outer: None,
-            timing: None,
         });
     }
 
@@ -4115,37 +4044,8 @@ where
 
     let exact_fn_cell = std::cell::RefCell::new(&mut exact_fn);
 
-    // ── κ-optimization scaling instrumentation ──
-    //
-    // Per-phase wall-clock counters for the two kinds of evaluator
-    // invocation the κ outer drives: cost-only line-search probes and
-    // value-and-gradient(/Hessian) evaluations at accepted iterates. Each
-    // invocation emits one
-    // `[KAPPA-PHASE]` log line with a per-call elapsed time, plus the
-    // running call counter and a summary `theta_norm` /
-    // `log_kappa_norm` so the bench runner can attribute cost to
-    // particular trajectory regions. A single `[KAPPA-PHASE-SUMMARY]`
-    // line is emitted on optimization exit. Grepping these is the
-    // production-fit κ-scaling probe (task #32) — measurement happens
-    // in real large-scale fits rather than a synthetic harness, so the
-    // scaling law reflects the actual workload.
-    use std::cell::Cell;
-    let kphase_cost_calls: Cell<usize> = Cell::new(0);
-    let kphase_cost_total_s: Cell<f64> = Cell::new(0.0);
-    let kphase_eval_calls: Cell<usize> = Cell::new(0);
-    let kphase_eval_total_s: Cell<f64> = Cell::new(0.0);
-    let kphase_optim_start = std::time::Instant::now();
-    let kphase_log_kappa_dim = log_kappa_dim;
-    let kphase_log_norms = |theta: &Array1<f64>| -> (f64, f64) {
-        let theta_norm = theta.iter().map(|v| v * v).sum::<f64>().sqrt();
-        let log_kappa_norm = if kphase_log_kappa_dim > 0 && theta.len() >= kphase_log_kappa_dim {
-            let start = theta.len() - kphase_log_kappa_dim;
-            theta.iter().skip(start).map(|v| v * v).sum::<f64>().sqrt()
-        } else {
-            0.0
-        };
-        (theta_norm, log_kappa_norm)
-    };
+    let clock =
+        SearchClock::start(n_total, theta_dim, log_kappa_dim, state.cache.design_revision());
 
     use gam_problem::{DeclaredHessianForm, Derivative, OuterEval};
     use gam_solve::rho_optimizer::OuterEvalOrder;
@@ -4207,7 +4107,6 @@ where
                 return Ok(finite_eval_or_infeasible(theta, cost, gradient, hessian));
             }
             ctx.ensure_theta(theta)?;
-            let design_revision = Some(ctx.cache.design_revision());
             let specs = collect_specs(&ctx.cache);
             let designs = collect_designs(&ctx.cache);
             // Clamp the requested order against the realized outer
@@ -4233,7 +4132,7 @@ where
             } else {
                 ctx.take_terminal_mode(theta)
             };
-            let t0 = std::time::Instant::now();
+            let since = std::time::Instant::now();
             let result = (*exact_fn_cell.borrow_mut())(
                 theta,
                 &specs,
@@ -4241,19 +4140,7 @@ where
                 eval_mode,
                 owned_value_mode,
             );
-            let elapsed_s = t0.elapsed().as_secs_f64();
-            kphase_eval_calls.set(kphase_eval_calls.get() + 1);
-            kphase_eval_total_s.set(kphase_eval_total_s.get() + elapsed_s);
-            let (theta_norm, log_kappa_norm) = kphase_log_norms(theta);
-            log::debug!(
-                "[KAPPA-PHASE] phase=eval_outer call={} order={:?} design_revision={:?} theta_norm={:.4e} log_kappa_norm={:.4e} elapsed_s={:.4}",
-                kphase_eval_calls.get(),
-                order,
-                design_revision,
-                theta_norm,
-                log_kappa_norm,
-                elapsed_s,
-            );
+            clock.record(SearchCall::Eval(order), since, theta, ctx.cache.design_revision());
             match result {
                 Ok(ExactJointEvaluation {
                     objective: cost,
@@ -4289,7 +4176,6 @@ where
                     return Ok(cost);
                 }
                 ctx.ensure_theta(theta)?;
-                let design_revision = Some(ctx.cache.design_revision());
                 let specs = collect_specs(&ctx.cache);
                 let designs = collect_designs(&ctx.cache);
                 // Cost-only line-search probe: pass `ValueOnly` so the closure
@@ -4298,7 +4184,7 @@ where
                 // gradient construction (≈ 6.5·10⁹ FLOPs per CTN step at
                 // n=320 000, n_grid=293, p_resp=32, p_cov=23) is now paid only
                 // when the outer evaluator actually requests it.
-                let t0 = std::time::Instant::now();
+                let since = std::time::Instant::now();
                 let result = (*exact_fn_cell.borrow_mut())(
                     theta,
                     &specs,
@@ -4306,18 +4192,7 @@ where
                     gam_solve::estimate::reml::reml_outer_engine::EvalMode::ValueOnly,
                     None,
                 );
-                let elapsed_s = t0.elapsed().as_secs_f64();
-                kphase_cost_calls.set(kphase_cost_calls.get() + 1);
-                kphase_cost_total_s.set(kphase_cost_total_s.get() + elapsed_s);
-                let (theta_norm, log_kappa_norm) = kphase_log_norms(theta);
-                log::debug!(
-                    "[KAPPA-PHASE] phase=cost call={} design_revision={:?} theta_norm={:.4e} log_kappa_norm={:.4e} elapsed_s={:.4}",
-                    kphase_cost_calls.get(),
-                    design_revision,
-                    theta_norm,
-                    log_kappa_norm,
-                    elapsed_s,
-                );
+                clock.record(SearchCall::Cost, since, theta, ctx.cache.design_revision());
                 match result {
                     Ok(ExactJointEvaluation {
                         objective: cost,
@@ -4395,34 +4270,7 @@ where
         problem.run_certified(&mut obj, "n-block exact-joint spatial")?
     }; // obj dropped here, releasing mutable borrow on state
 
-    // ── κ-optimization scaling summary ──
-    //
-    // Single line summarizing all per-call wall-clock counters
-    // accumulated above. The bench runner / scaling-law analyzer
-    // can pivot on this directly without parsing the per-call
-    // [KAPPA-PHASE] markers (which remain available for
-    // attribution).
-    let kphase_total_s = kphase_optim_start.elapsed().as_secs_f64();
-    log::debug!(
-        "[KAPPA-PHASE-SUMMARY] log_kappa_dim={} n_cost={} cost_total_s={:.4} n_eval={} eval_total_s={:.4} n_efs=0 efs_total_s=0.0000 optim_total_s={:.4}",
-        kphase_log_kappa_dim,
-        kphase_cost_calls.get(),
-        kphase_cost_total_s.get(),
-        kphase_eval_calls.get(),
-        kphase_eval_total_s.get(),
-        kphase_total_s,
-    );
-    let timing = SpatialLengthScaleOptimizationTiming {
-        log_kappa_dim: kphase_log_kappa_dim,
-        cost_calls: kphase_cost_calls.get(),
-        cost_total_s: kphase_cost_total_s.get(),
-        eval_calls: kphase_eval_calls.get(),
-        eval_total_s: kphase_eval_total_s.get(),
-        efs_calls: 0,
-        efs_total_s: 0.0,
-        design_revision_delta: 0,
-        optim_total_s: kphase_total_s,
-    };
+    clock.stop(state.cache.design_revision());
 
     let certified_outer = result;
     let theta_star = certified_outer.rho().clone();
@@ -4475,7 +4323,6 @@ where
         designs,
         fit,
         certified_outer: Some(certified_outer),
-        timing: Some(timing),
     })
 }
 
