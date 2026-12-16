@@ -190,6 +190,34 @@ fn a_by_smooth_resolves_what_a_plain_smooth_does() {
     }
 }
 
+/// Each level of `s(x, by=g)` gets the size its own rows ask for: a straight line stays small
+/// beside a wave of 40 cycles, of which twice the first size shows nothing.
+#[test]
+fn each_level_of_a_by_smooth_has_its_own_size() {
+    let mut rng = StdRng::seed_from_u64(30787);
+    let ux = Uniform::new(0.0, 1.0).unwrap();
+    let noise = Normal::new(0.0, NOISE_SD).unwrap();
+    let (mut rows, mut truth) = (Vec::new(), Vec::new());
+    for i in 0..2000 {
+        let x: f64 = ux.sample(&mut rng);
+        let (level, curve) =
+            if i % 2 == 0 { ("line", x) } else { ("wave", (2.0 * PI * 40.0 * x).sin()) };
+        truth.push(curve);
+        rows.push(vec![num(x), level.to_string(), num(curve + noise.sample(&mut rng))]);
+    }
+    let data = dataset(&["x", "g", "y"], &rows);
+    let FitResult::Standard(fit) =
+        fit_from_formula("y ~ s(x, by=g)", &data, &gaussian_cfg()).expect("the fit")
+    else {
+        panic!("expected a standard fit");
+    };
+    let widths: Vec<usize> =
+        fit.design.smooth.terms.iter().map(|term| term.coeff_range.len()).collect();
+    assert!(widths[0] < 40 && widths[1] > 80, "columns of the line and of the wave: {widths:?}");
+    let err = centered_rmse(&fit.design.design.apply(&fit.fit.beta).to_vec(), &truth);
+    assert!(err < RECOVERY_BOUND, "recovery RMSE {err:.4} with {widths:?} columns");
+}
+
 /// Legendre polynomial `P_l(t)` by the three-term recurrence.
 fn legendre(l: usize, t: f64) -> f64 {
     let (mut p0, mut p1) = (1.0, t);

@@ -437,13 +437,13 @@ and `knots` is an error. A declared `domain=` also fixes the size. The cyclic de
 by the same loop. A tensor product splits the knot intervals of one margin at
 a time, so a surface that is rough along `z` only gets a fine basis along `z`
 only. It tries all margins together when no margin helps alone and the
-[basis check](diagnostics.md#basis_check-is-the-basis-big-enough) still finds
+[basis check](diagnostics.md#basis-checks) still finds
 structure in the residuals, as it does for a ridge across both covariates. Thin-plate, Duchon,
 `curv`, `mjs` and Wahba `sphere` smooths with automatic centers in at most
 three dimensions (farthest-point placement) grow their center count. A
 `by=` smooth grows as the smooth without `by=` does, from the rows it is
-fitted on: those of its level, or those where the variable is not zero. The
-levels of one factor grow together. These do not grow: an explicit
+fitted on: those of its level, or those where the variable is not zero. Each
+level of a factor gets its own size, and all of them are refitted at once. These do not grow: an explicit
 `k`/`knots`, radial smooths whose center plan re-places every center (the
 equal-mass default above three dimensions, k-means, grid, spectral), and
 Matérn, which keeps its default count.

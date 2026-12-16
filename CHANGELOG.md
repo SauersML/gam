@@ -327,7 +327,8 @@
   year, the first linear predictor was in the thousands and the fit was refused.
 
 - **`s(x, by=g)` fits when a level of `g` has a single row**, or all its rows at one `x`. Such a level
-  has its mean and no curve. The whole model was refused.
+  has its mean and no curve. The whole model was refused, with "the balanced metric on the kept span
+  has eigenvalue 0".
 
 - **`pca()` takes its projections, `pca(x1, x2, basis=[[0.6, 0], [0.8, 1]])`.** It took a file with
   one row of scores for each row of the fit, and never read its variables. A prediction for as many
@@ -376,8 +377,9 @@
 
 - **A `by=` smooth sizes its own basis.** The default basis of `s(x, by=g)` and `s(x, by=z)` was fixed
   at about a dozen functions, while `s(x)` grew its basis for as long as the larger one fitted
-  better. A `by=` smooth now grows too, from the rows it is fitted on. The levels of a factor grow
-  together, so a factor with many levels costs one more fit, not one for each level.
+  better. A `by=` smooth now grows too. Each level of a factor gets the size its own rows ask for,
+  and all levels are refitted at once, so a factor with many levels costs one more fit, not one for
+  each level.
 
 - **An anchored end replaces the intercept only where it sets the level.** `s(x, by=z,
   bc_left=anchored)` with a numeric `z` lost the model's intercept, although `f(x)*z` is zero at
@@ -472,10 +474,6 @@
   `smooth()`, `thinplate()`, `thin_plate()`, `sos()`, `spherical()` or `s2()`.
   `bc=` is refused on `te()`, where it only ever marked a margin as periodic or did nothing. `id=` and
   `ordered=` are refused too: both were accepted and ignored.
-
-- **`s(x, by=g)` fits again when a level of `g` has a single row.** The level's main effect already
-  fits that row, so its smooth keeps no coefficient. The fit was refused with "the balanced metric
-  on the kept span has eigenvalue 0".
 
 - **A formula says what is wrong with it, and nothing written in it is ignored.** A syntax error
   named grammar rules; it now names what is missing and shows what to write. Text that was accepted

@@ -18,7 +18,7 @@ use crate::basis::{
 };
 use gam_math::special::gauss_legendre;
 use gam_problem::log_gradient_resolution;
-use ndarray::{Array1, ArrayView1, ArrayView2, Axis};
+use ndarray::{Array1, ArrayView1, ArrayView2, Axis, Zip};
 use rayon::prelude::*;
 
 /// The working data of one smooth.
@@ -34,14 +34,27 @@ pub struct WorkingData<'a> {
 /// size betters by more than its criterion resolves.
 ///
 /// `None` for a basis this score does not cover: it needs one automatically
-/// sized open B-spline of one column with free ends under `∫(f″)²`. It knows
-/// nothing of a shape constraint; the refit at the size decides.
+/// sized open B-spline of one column with free ends under `∫(f″)²`, or that
+/// times a `by=` variable. It knows nothing of a shape constraint; the refit at
+/// the size decides.
 pub fn needed_internal_knots(
     basis: &SmoothBasisSpec,
     values: ArrayView2<'_, f64>,
     limit: usize,
     data: &WorkingData<'_>,
 ) -> Result<Option<usize>, BasisError> {
+    if let SmoothBasisSpec::ByVariable { inner, by_col, by } = basis {
+        // `w(z − bf)² = wb²(z/b − f)²`. The rows with `b = 0` keep their place in
+        // the covariate, where they help to lay the knots.
+        let factor = values.column(*by_col).mapv(|value| by.factor(value));
+        let weights = &factor * &factor * data.weights;
+        let response = Zip::from(data.response)
+            .and(&factor)
+            .map_collect(|&z, &b| if b == 0.0 { 0.0 } else { z / b });
+        let data =
+            WorkingData { response: response.view(), weights: weights.view(), scale: data.scale };
+        return needed_internal_knots(inner, values, limit, &data);
+    }
     let SmoothBasisSpec::BSpline1D { feature_col, spec } = basis else {
         return Ok(None);
     };
@@ -233,7 +246,8 @@ impl SizeModel {
         let mut row = vec![0.0; width];
 
         let mut seen = Triangle::zeros(size, width);
-        for ((&x, &weight), &response) in x.iter().zip(data.weights).zip(data.response) {
+        let rows = x.iter().zip(data.weights).zip(data.response);
+        for ((&x, &weight), &response) in rows.filter(|((_, weight), _)| **weight > 0.0) {
             let root = weight.sqrt();
             let first = evaluate(&basis, x, root, &mut row);
             seen.push(first, &mut row, root * response);
@@ -373,6 +387,7 @@ impl SizeModel {
 mod tests {
     use super::*;
     use crate::basis::{BSplineBasisSpec, BSplineIdentifiability, BSplineKnotPlacement};
+    use crate::smooth::ByVariableSpec;
     use faer::Side;
     use gam_linalg::faer_ndarray::FaerEigh;
     use ndarray::{Array2, s};
@@ -492,7 +507,30 @@ mod tests {
     /// stretches the range, and most functions of every size see nothing.
     #[test]
     fn a_tone_far_beyond_the_first_size_is_found() {
-        let basis = SmoothBasisSpec::BSpline1D {
+        for range in [1.0, 10.0] {
+            let mut x = covariate(6000);
+            x[5999] = range;
+            let response =
+                Array1::from_shape_fn(x.len(), |i| tone(200.0 * x[i] / range) + noise(i));
+            let weights = Array1::ones(x.len());
+            let data =
+                WorkingData { response: response.view(), weights: weights.view(), scale: None };
+            let values = x.view().insert_axis(Axis(1));
+            let needed = needed_internal_knots(&nine_knots(), values, 700, &data).expect("a valid basis");
+            assert!(needed.is_some_and(|needed| needed >= 400), "range {range}: {needed:?}");
+        }
+    }
+
+    fn tone(turns: f64) -> f64 {
+        (std::f64::consts::TAU * turns).sin()
+    }
+
+    fn noise(row: usize) -> f64 {
+        0.85 * tone(0.618_033_988_749_895 * (row * row) as f64)
+    }
+
+    fn nine_knots() -> SmoothBasisSpec {
+        SmoothBasisSpec::BSpline1D {
             feature_col: 0,
             spec: BSplineBasisSpec {
                 degree: DEGREE,
@@ -507,21 +545,38 @@ mod tests {
                 boundary: OneDimensionalBoundary::Open,
                 boundary_conditions: Default::default(),
             },
-        };
-        let noise = |i: usize| (0.618_033_988_749_895 * (i * i) as f64).fract();
-        for range in [1.0, 10.0] {
-            let mut x = covariate(6000);
-            x[5999] = range;
-            let response = Array1::from_shape_fn(x.len(), |i| {
-                let turn = std::f64::consts::TAU;
-                (turn * 200.0 * x[i] / range).sin() + 0.85 * (turn * noise(i)).sin()
-            });
-            let weights = Array1::ones(x.len());
+        }
+    }
+
+    /// A level of a factor is sized on its own rows, and a numeric `by=` on the
+    /// curve it multiplies, wherever it changes its sign.
+    #[test]
+    fn a_by_variable_sizes_the_curve_it_multiplies() {
+        let x = covariate(6000);
+        let values = Array2::from_shape_fn((x.len(), 3), |(i, column)| match column {
+            0 => x[i],
+            1 => (i % 2) as f64,
+            _ => [-1.5, 0.5, 1.0][i % 3],
+        });
+        let weights = Array1::ones(x.len());
+        let needed = |by_col: usize, by: ByVariableSpec, truth: &dyn Fn(usize) -> f64| {
+            let basis = SmoothBasisSpec::ByVariable { inner: Box::new(nine_knots()), by_col, by };
+            let response = Array1::from_shape_fn(x.len(), |i| truth(i) + noise(i));
             let data =
                 WorkingData { response: response.view(), weights: weights.view(), scale: None };
-            let values = x.view().insert_axis(Axis(1));
-            let needed = needed_internal_knots(&basis, values, 700, &data).expect("a valid basis");
-            assert!(needed.is_some_and(|needed| needed >= 400), "range {range}: {needed:?}");
-        }
+            needed_internal_knots(&basis, values.view(), 700, &data).expect("a valid basis")
+        };
+        let level = |value: f64| ByVariableSpec::Level {
+            value_bits: value.to_bits(),
+            label: value.to_string(),
+        };
+        let by_level = |i: usize| if i % 2 == 1 { tone(100.0 * x[i]) } else { 2.0 * x[i] };
+        let line = needed(1, level(0.0), &by_level);
+        assert!(line.is_some_and(|line| line < 80), "a level with a straight line: {line:?}");
+        let wave = needed(1, level(1.0), &by_level);
+        assert!(wave.is_some_and(|wave| wave >= 200), "a level with a fast wave: {wave:?}");
+        let by_value = |i: usize| values[[i, 2]] * tone(100.0 * x[i]);
+        let wave = needed(2, ByVariableSpec::Numeric, &by_value);
+        assert!(wave.is_some_and(|wave| wave >= 200), "a fast wave times a number: {wave:?}");
     }
 }
