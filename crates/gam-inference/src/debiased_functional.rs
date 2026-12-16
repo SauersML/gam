@@ -262,22 +262,16 @@ fn mean(values: &Array1<f64>, weights: Option<ArrayView1<'_, f64>>) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gam_data::{ColumnKindTag, DataSchema, SchemaColumn};
+    use gam_data::{ColumnKindTag, SchemaColumn};
     use ndarray::array;
 
     fn rows(count: usize) -> EncodedDataset {
-        EncodedDataset {
-            headers: vec!["x".to_string()],
-            values: Array2::zeros((count, 1)),
-            schema: DataSchema {
-                columns: vec![SchemaColumn {
-                    name: "x".to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: Vec::new(),
-                }],
-            },
-            column_kinds: vec![ColumnKindTag::Continuous],
-        }
+        let column = SchemaColumn {
+            name: "x".to_string(),
+            kind: ColumnKindTag::Continuous,
+            levels: Vec::new(),
+        };
+        EncodedDataset::new(vec![column], Array2::zeros((count, 1)))
     }
 
     /// An input that a target leaves unread would answer another question than the caller asked.

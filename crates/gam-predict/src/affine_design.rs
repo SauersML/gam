@@ -6,8 +6,6 @@
 //! expose one shape-stable object instead of inferring coefficient coordinates
 //! or covariance frames from matrix dimensions.
 
-use std::ops::Range;
-
 use gam_linalg::matrix::DesignMatrix;
 use gam_models::inference::model::{FittedModel, PredictModelClass};
 use gam_models::survival::predict::fit_result_from_saved_model_for_prediction;
@@ -67,8 +65,6 @@ pub struct AffineDesign {
     pub matrix: DesignMatrix,
     pub coefficients: Array1<f64>,
     pub coefficient_frame: AffineCoefficientFrame,
-    /// Half-open slice in `coefficient_frame` represented by `coefficients`.
-    pub coefficient_range: Range<usize>,
     /// Covariances in exactly `coefficient_frame`; definitions are never
     /// silently substituted when one is unavailable.
     pub covariances: AffineCovariances,
@@ -176,13 +172,11 @@ fn checked_affine_design(
             ));
         }
     }
-    let width = coefficients.len();
     Ok(AffineDesign {
         offset,
         matrix,
         coefficients,
         coefficient_frame,
-        coefficient_range: 0..width,
         covariances,
         learned_link: None,
     })

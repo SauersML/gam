@@ -14,31 +14,14 @@
 //! responses (data attribution). One identity, read off in whichever
 //! direction a diagnostic needs it.
 //!
-//! Before this, the tree computed `H⁻¹·` in independent dialects with
-//! independent factorizations — an
-//! `ift_dbeta_drho_from_solver` solve-closure and a separate coned variant
-//! (evidence.rs), and the projected pseudo-inverse of the rank-deficient
-//! LAML kernel (unified.rs) — so each site had to answer on its own the
-//! question that actually causes bugs: **which inverse is "H⁻¹"?** The
-//! large-scale fix 0dc469bd and the #901 layer-2 investigation are both
-//! incidents of two sites answering differently.
+//! [`FitSensitivity`] is the single answer to **which inverse is "H⁻¹"?** It is
+//! built once at the optimum from whichever factored form the solver already
+//! has — a faer Cholesky factor, or the projected pseudo-inverse
+//! `U · M⁻¹ · Uᵀ` of a rank-deficient LAML kernel (#752/#901) — and every
+//! consumer asks it, never a factor directly, so no two of them can disagree.
 //!
-//! [`FitSensitivity`] is the single answer. It is built once at the optimum
-//! from whichever factored form the solver already has — a faer Cholesky
-//! factor, a raw lower-triangular (arrow-Schur) factor, or the projected
-//! pseudo-inverse `U · M⁻¹ · Uᵀ` (the #752/#901 intrinsic-quotient
-//! convention) — and every consumer asks it, never a factor directly.
-//! Consumers therefore cannot disagree about the inverse, and every
-//! batching/cone improvement made inside `FitSensitivity::apply_multi` is
-//! inherited by all of them at once.
-//!
-//! The channels, each a one-line restatement of the identity above:
-//!
-//! - [`mode_response`](FitSensitivity::mode_response) — `−H⁻¹ ∂g/∂t`, the
-//!   REML outer gradient's `∂β̂/∂ρ`.
-//! - `mode_response_coned` — the same
-//!   response confined to its cone of influence (#779); the lazy/local form
-//!   the smoothing-correction IFT uses.
+//! [`mode_response`](FitSensitivity::mode_response) is the identity itself,
+//! `−H⁻¹ ∂g/∂t`; the smoothing correction reads `∂β̂/∂ρ` from it.
 //!
 //! What is deliberately NOT folded in: the matrix-free `hop.solve_multi`
 //! (PCG/GPU), the constrained kernel `K_T = K_S − K_S Aᵀ(A K_S Aᵀ)⁻¹A K_S`,
@@ -57,9 +40,6 @@ pub enum FittedInverse<'a> {
     /// Cholesky factor of the (stabilized) penalized Hessian: the
     /// full-rank convention (PIRLS / ALO path).
     FaerCholesky(&'a FaerCholeskyFactor),
-    /// Raw lower-triangular Cholesky factor `L` with `H = L·Lᵀ` (the
-    /// arrow-Schur reduced factor in evidence.rs).
-    LowerTriangular(&'a Array2<f64>),
     /// Projected (pseudo-)inverse `U · M⁻¹ · Uᵀ` over a column basis `U`
     /// (p × r) with reduced inverse `M⁻¹` (r × r) — the rank-deficient
     /// LAML convention (#752/0dc469bd/#901): the inverse acts on
@@ -77,10 +57,10 @@ pub struct FitSensitivity<'a> {
 }
 
 impl<'a> FitSensitivity<'a> {
-    pub fn from_faer_cholesky(factor: &'a FaerCholeskyFactor, dim: usize) -> Self {
+    pub fn from_faer_cholesky(factor: &'a FaerCholeskyFactor) -> Self {
         Self {
             inverse: FittedInverse::FaerCholesky(factor),
-            dim,
+            dim: factor.nrows(),
         }
     }
 
@@ -105,9 +85,6 @@ impl<'a> FitSensitivity<'a> {
         assert_eq!(rhs.len(), self.dim, "FitSensitivity rhs dimension");
         match &self.inverse {
             FittedInverse::FaerCholesky(factor) => factor.solvevec(rhs),
-            FittedInverse::LowerTriangular(factor) => {
-                gam_linalg::triangular::cholesky_solve_vector(factor.view(), rhs.view())
-            }
             FittedInverse::Projected {
                 basis,
                 reduced_inverse,
@@ -134,9 +111,6 @@ impl<'a> FitSensitivity<'a> {
                 factor.solve_mat_in_place(&mut out);
                 out
             }
-            FittedInverse::LowerTriangular(factor) => {
-                gam_linalg::triangular::cholesky_solve_matrix(*factor, rhs)
-            }
             FittedInverse::Projected {
                 basis,
                 reduced_inverse,
@@ -150,10 +124,9 @@ impl<'a> FitSensitivity<'a> {
     /// The IFT mode response `∂β̂/∂t = −H⁻¹ · ∂g/∂t` for a (p × m) block
     /// of score perturbations — THE object of #935.
     ///
-    /// Returns `None` if any solved entry is non-finite (the factored
-    /// curvature was unusable for this channel); callers must not
-    /// substitute an approximation, matching the contract of the deleted
-    /// `ift_dbeta_drho_from_solver`.
+    /// Returns `None` if the block's row count is not the factor's, or if any
+    /// solved entry is non-finite (the factored curvature was unusable for
+    /// this channel); callers must not substitute an approximation.
     pub fn mode_response(&self, dg_dt: ArrayView2<'_, f64>) -> Option<Array2<f64>> {
         if dg_dt.nrows() != self.dim {
             return None;
@@ -165,79 +138,6 @@ impl<'a> FitSensitivity<'a> {
         out.mapv_inplace(|value| -value);
         Some(out)
     }
-
-    /// Cone-of-influence mode response (#779), the lazy/local form of
-    /// [`Self::mode_response`]. Each perturbation column `∂g/∂t_a` is
-    /// structurally supported only within `col_supports[a]`, so its response
-    /// `−H⁻¹ ∂g/∂t_a` is exactly zero outside the coupling component of
-    /// `hessian` containing that support. Columns whose support is empty (a
-    /// structurally inactive channel) are skipped with no solve; the active
-    /// columns are solved as ONE batched block through `Self::apply_multi`
-    /// — strictly better than the per-column BLAS-2 loop this replaces — and
-    /// each result confined to its cone. On a fully coupled `hessian` every
-    /// cone is the whole space and the result equals [`Self::mode_response`]
-    /// bit-for-bit.
-    ///
-    /// `hessian` must be the same curvature this operator inverts; a
-    /// dimension mismatch (or any non-finite solved entry) returns `None`
-    /// rather than silently substituting an approximation.
-    pub(crate) fn mode_response_coned(
-        &self,
-        hessian: ArrayView2<'_, f64>,
-        dg_dt: ArrayView2<'_, f64>,
-        col_supports: &[std::ops::Range<usize>],
-    ) -> Option<Array2<f64>> {
-        let p = self.dim;
-        let r = dg_dt.ncols();
-        if dg_dt.nrows() != p
-            || hessian.nrows() != p
-            || hessian.ncols() != p
-            || col_supports.len() != r
-        {
-            return None;
-        }
-        let labels = crate::evidence::coupling_components(hessian);
-        if labels.len() != p {
-            return None;
-        }
-
-        // Active columns + their cones; structurally inactive columns (empty
-        // support → empty cone) contribute an identically-zero sensitivity
-        // and are skipped entirely (no solve).
-        let mut active: Vec<(usize, Vec<usize>)> = Vec::new();
-        for a in 0..r {
-            let sr = &col_supports[a];
-            let support: Vec<usize> = (sr.start..sr.end)
-                .filter(|idx| *idx < p)
-                .filter(|idx| dg_dt[[*idx, a]] != 0.0)
-                .collect();
-            let cone = crate::evidence::cone_of_influence(&labels, &support);
-            if !cone.is_empty() {
-                active.push((a, cone));
-            }
-        }
-
-        let mut out = Array2::<f64>::zeros((p, r));
-        if active.is_empty() {
-            return Some(out);
-        }
-        // One batched solve over only the active columns.
-        let mut rhs = Array2::<f64>::zeros((p, active.len()));
-        for (j, (a, _)) in active.iter().enumerate() {
-            rhs.column_mut(j).assign(&dg_dt.column(*a));
-        }
-        let solved = self.apply_multi(rhs.view());
-        if solved.iter().any(|value| !value.is_finite()) {
-            return None;
-        }
-        for (j, (a, cone)) in active.iter().enumerate() {
-            for &row in cone {
-                out[[row, *a]] = -solved[[row, j]];
-            }
-        }
-        Some(out)
-    }
-
 }
 
 #[cfg(test)]
@@ -251,10 +151,30 @@ mod tests {
     fn mode_response_refuses_non_finite_channels() {
         let h = array![[2.0, 0.0], [0.0, 1.0]];
         let faer = h.cholesky(Side::Lower).expect("SPD factor");
-        let s = FitSensitivity::from_faer_cholesky(&faer, 2);
+        let s = FitSensitivity::from_faer_cholesky(&faer);
         let bad = array![[1.0], [f64::NAN]];
         assert!(s.mode_response(bad.view()).is_none());
         let wrong_dim = array![[1.0], [0.0], [0.0]];
         assert!(s.mode_response(wrong_dim.view()).is_none());
+    }
+
+    #[test]
+    fn mode_response_is_exactly_zero_in_a_block_the_perturbation_does_not_reach() {
+        // Coefficients {0, 2} and {1, 3} are decoupled and interleaved.
+        let h = array![
+            [4.0, 0.0, 1.0, 0.0],
+            [0.0, 2.0, 0.0, 0.6],
+            [1.0, 0.0, 3.0, 0.0],
+            [0.0, 0.6, 0.0, 5.0]
+        ];
+        let faer = h.cholesky(Side::Lower).expect("SPD factor");
+        let s = FitSensitivity::from_faer_cholesky(&faer);
+        let moved = s
+            .mode_response(array![[0.9], [0.0], [-0.4], [0.0]].view())
+            .expect("finite response");
+        // −[4 1; 1 3]⁻¹ (0.9, −0.4) = (−3.1, 2.5) / 11.
+        assert!((moved[[0, 0]] + 3.1 / 11.0).abs() < 1e-15);
+        assert!((moved[[2, 0]] - 2.5 / 11.0).abs() < 1e-15);
+        assert_eq!((moved[[1, 0]], moved[[3, 0]]), (0.0, 0.0));
     }
 }

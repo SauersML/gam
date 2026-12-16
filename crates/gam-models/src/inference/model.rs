@@ -2,7 +2,8 @@ use crate::bms::{
     LatentLawConsumed, LatentMeasureKind, LatentZConditionalCalibration,
 };
 use crate::survival::construction::{
-    SurvivalBaselineConfig, SurvivalTimeBasisConfig, parse_survival_baseline_config,
+    SurvivalBaselineConfig, SurvivalLikelihoodMode, SurvivalTimeBasisConfig,
+    parse_survival_baseline_config, parse_survival_likelihood_mode,
 };
 use crate::survival::location_scale::{
     ResidualDistribution, SurvivalCovariateTimeBasis, SurvivalLocationScaleTimeParameterization,
@@ -58,9 +59,11 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 /// Since 42 a file states each fact once, and an unknown field is refused. 43
 /// has no exact spline scan any more. 44 records where the posterior of a
 /// curved-link fit is centred (`FitArtifacts::posterior_center`) and no longer
-/// stores `rho_posterior`. 45 keeps a standard fit's learned link in the
-/// coefficients of a [`CentredWarp`], without a shift of its index.
-pub const MODEL_PAYLOAD_VERSION: u32 = 45;
+/// stores `rho_posterior`. 45 stores a residual cascade as its basis, its
+/// coefficients and the sparse posterior precision. 46 keeps a standard fit's
+/// learned link in the coefficients of a [`CentredWarp`], without a shift of
+/// its index.
+pub const MODEL_PAYLOAD_VERSION: u32 = 46;
 
 /// Exact topology required to replay a saved survival location-scale fit.
 /// `None` for every other family; location-scale persistence requires `Some`.
@@ -933,6 +936,28 @@ impl PredictModelClass {
             Self::Survival => "survival",
             Self::TransformationNormal => "transformation-normal",
         }
+    }
+}
+
+/// The family and the class that a survival model goes by, before its fit and after it.
+pub(crate) const fn survival_names(
+    mode: SurvivalLikelihoodMode,
+    causes: usize,
+) -> (&'static str, &'static str) {
+    if causes > 1 {
+        return ("Cause-specific survival", "competing risks survival");
+    }
+    match mode {
+        SurvivalLikelihoodMode::Transformation => ("Royston Parmar", "survival"),
+        SurvivalLikelihoodMode::Weibull => ("Weibull survival", "survival"),
+        SurvivalLikelihoodMode::LocationScale => {
+            ("Survival location-scale", "survival location-scale")
+        }
+        SurvivalLikelihoodMode::MarginalSlope => {
+            ("Survival marginal-slope", "survival marginal-slope")
+        }
+        SurvivalLikelihoodMode::Latent => ("Latent survival", "latent survival"),
+        SurvivalLikelihoodMode::LatentBinary => ("Latent binary", "latent binary"),
     }
 }
 
@@ -3151,41 +3176,35 @@ impl FittedModel {
         self.payload().family_state.likelihood()
     }
 
-    /// The family label every summary surface reports (#913).
-    ///
-    /// For most model classes this is the likelihood's pretty name — `"Gaussian
-    /// Identity"`, `"Tweedie Log"`, `"Royston Parmar"`.
-    ///
-    /// A location-scale model is the exception, and reporting the likelihood's
-    /// name there is a genuine loss of information rather than a shorter
-    /// spelling: `FittedFamily::LocationScale` carries only the MEAN channel's
-    /// law, so a two-channel dispersion GAMLSS (`family="gamma"` plus a
-    /// `noise_formula`, which routes through
-    /// `materialize_location_scale`/`DispersionLocationScaleFitRequest`) and the
-    /// mean-only Gamma GLM both report `"Gamma Log"` and are indistinguishable
-    /// on the summary surface. The fine-grained tag the fit actually used is
-    /// already persisted in `payload.family` by `assemble_location_scale_payload`
-    /// — `"gaussian-location-scale"`, `"binomial-location-scale"`,
-    /// `"gamma-location-scale"`, `"negbin-location-scale"`,
-    /// `"beta-location-scale"`, `"tweedie-location-scale"` — and the CLI's own
-    /// fit line already prints exactly that tag (`run_fit.rs`,
-    /// `family={kind.family_tag()}`). Reading it here is what makes the summary
-    /// agree with the CLI (SPEC rule 9) instead of contradicting it.
-    ///
-    /// The persisted tag is only trusted when it is non-empty, so a payload
-    /// written before the tag existed degrades to the likelihood name rather
-    /// than to a blank family.
+    /// The family and the class of a survival model, `None` for any other.
+    pub(crate) fn survival_names(&self) -> Option<(&'static str, &'static str)> {
+        let payload = self.payload();
+        let mode = match (payload.survival_likelihood(), &payload.family_state) {
+            (Some(label), _) => parse_survival_likelihood_mode(label).ok(),
+            (None, FittedFamily::Survival { .. }) => None,
+            (None, _) => return None,
+        }
+        .unwrap_or(SurvivalLikelihoodMode::Transformation);
+        Some(survival_names(mode, payload.survival_cause_count.unwrap_or(1)))
+    }
+
+    /// The family that summaries, reports and `validate_formula` name: the likelihood, unless the
+    /// likelihood of the solver says less than the model. An expectile fit works with a Gaussian
+    /// one, a location-scale model keeps the one of its mean, and every survival model has the
+    /// same one.
     pub fn display_family_name(&self) -> String {
         let payload = self.payload();
-        // An expectile fit's persisted likelihood is its Gaussian-identity
-        // working model; the estimator tag names what was actually fitted.
         if let FittedEstimator::Expectile { tau } = payload.estimator {
             return expectile_display_name(tau);
+        }
+        if let Some((family, _)) = self.survival_names() {
+            return family.to_string();
         }
         match &payload.family_state {
             FittedFamily::LocationScale { .. } if !payload.family.is_empty() => {
                 payload.family.clone()
             }
+            FittedFamily::TransformationNormal { .. } => "Transformation-normal".to_string(),
             _ => self.likelihood().pretty_name().to_string(),
         }
     }
@@ -3419,7 +3438,7 @@ impl FittedModel {
         let formula = if trimmed.contains('~') {
             trimmed.to_string()
         } else {
-            format!("{response} ~ {trimmed}")
+            gam_terms::inference::formula_dsl::formula_text(response, trimmed)?
         };
         let parsed = parse_formula(formula.as_str()).map_err(|e| e.to_string())?;
         parsed_term_column_names(&parsed.terms, required);
@@ -6490,19 +6509,19 @@ mod tests {
                 (
                     format!("version {version}"),
                     document("gam", version, &payload),
-                    format!("version Some({version})"),
+                    format!("has version {version};"),
                 )
             })
             .collect();
         documents.push((
             "other kind".to_string(),
             document("joint", MODEL_PAYLOAD_VERSION, &payload),
-            "kind Some(\"joint\")".to_string(),
+            "is of kind \"joint\"".to_string(),
         ));
         documents.push((
             "pre-envelope".to_string(),
             serde_json::json!({"model_type": "standard", "payload": payload}).to_string(),
-            "kind None".to_string(),
+            "names no kind".to_string(),
         ));
         for (name, document, named) in documents {
             let error = refused(&document);

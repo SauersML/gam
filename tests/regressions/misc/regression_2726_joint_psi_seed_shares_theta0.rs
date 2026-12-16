@@ -151,7 +151,7 @@ fn run_fit(max_outer_iter: usize) -> Result<(), String> {
     let weights = Array1::ones(N_ROWS);
     let offset = Array1::zeros(N_ROWS);
     let outcome = gam::fit_model(FitRequest::Standard(StandardFitRequest {
-        data: gam::solver::fit_orchestration::StandardFitData::shared(x),
+        data: x.view(),
         y: std::sync::Arc::new(y),
         weights: std::sync::Arc::new(weights),
         offset: std::sync::Arc::new(offset),
@@ -165,7 +165,6 @@ fn run_fit(max_outer_iter: usize) -> Result<(), String> {
         wiggle: None,
         coefficient_groups: Vec::new(),
         penalty_block_gamma_priors: Vec::new(),
-        latent_coord: None,
     }));
     match outcome {
         Ok(FitResult::Standard(_)) => Ok(()),

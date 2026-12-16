@@ -98,7 +98,38 @@ def test_names_like_those_of_an_array_do_not_change_the_order(without_names) -> 
         atol=1e-12,
     )
 
+    draws = both.sample(train, samples=50, seed=1)
+    np.testing.assert_array_equal(
+        draws.predict(without_names(named.to_numpy()))["posterior_mean"],
+        draws.predict(named)["posterior_mean"],
+    )
+
     # The response is no predictor: with it the array is one column too wide.
     one = gamfit.fit(train[["x1", "y"]], "y ~ x1", family="gaussian")
     with pytest.raises(SchemaMismatchError, match=r'\["x1"\]'):
         one.predict(without_names(train[["x1", "y"]].to_numpy()))
+
+
+@pytest.mark.parametrize("without_names", [np.asarray, np.ndarray.tolist])
+def test_the_models_of_other_responses_keep_that_order_too(without_names) -> None:
+    rng = np.random.default_rng(6)
+    x1, x0 = rng.uniform(-1.0, 1.0, (2, 200))
+    score = np.column_stack([x1 - x0, x0, np.zeros(200)]) + rng.normal(0.0, 0.3, (200, 3))
+    parts = np.exp(score) / np.exp(score).sum(axis=1, keepdims=True)
+    train = pd.DataFrame({"x1": x1, "x0": x0, "label": np.array(["a", "b", "c"])[score.argmax(axis=1)]})
+    train[["y0", "y1", "y2"]] = parts
+    named = train[["x1", "x0"]].head(9)
+    rows = without_names(named.to_numpy())
+
+    classes = gamfit.fit(train, "label ~ x0 + x1", family="multinomial")
+    np.testing.assert_allclose(classes.predict(rows), classes.predict(named), rtol=0.0, atol=1e-12)
+
+    space = gamfit.fit(
+        train, "y0 ~ x0 + x1", response_geometry="simplex", response_columns=["y0", "y1", "y2"]
+    )
+    np.testing.assert_allclose(
+        space.predict(rows, return_type="dict")["y0"],
+        space.predict(named, return_type="dict")["y0"],
+        rtol=0.0,
+        atol=1e-12,
+    )

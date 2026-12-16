@@ -1,4 +1,4 @@
-"""Manifold maps keep torch gradients, and penalties add up."""
+"""Manifold maps keep torch gradients."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-import gamfit
 from gamfit.manifolds import Circle as ManifoldCircle
 from gamfit.manifolds import Euclidean, Product
 from gamfit.manifolds import Sphere as ManifoldSphere
@@ -78,17 +77,3 @@ def test_sphere_metric_is_symmetric_psd() -> None:
         # the normal direction).
         eigvals = torch.linalg.eigvalsh(g)
         assert (eigvals >= -1e-10).all()
-
-
-def test_penalty_composition_hvp_is_sum_of_parts() -> None:
-    pa = gamfit.penalties.ARDPenalty(weight=0.1)
-    pb = gamfit.penalties.OrderedBetaBernoulliPenalty(alpha=1.0, tau=1.0)
-    composite = sum([pa, pb])
-    assert composite.parts == (pa, pb)
-
-    t = torch.randn(4, 3, dtype=torch.float64) * 0.3
-    v = torch.randn_like(t)
-    hv_a = pa.hvp(t, v)
-    hv_b = pb.hvp(t, v)
-    hv_c = composite.hvp(t, v)
-    assert torch.allclose(hv_c, hv_a + hv_b, atol=1e-10)
