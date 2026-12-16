@@ -549,8 +549,9 @@ mod tests {
 
     /// The certificate follows the residual's shape: where the moving mean leaves a
     /// Gaussian residual it keeps the closed form on the calibrated scores, and
-    /// where the residual is skewed it chooses the finite joint law, whichever of
-    /// the two the fit started on.
+    /// where the residual is skewed it chooses the finite joint law. A fit that
+    /// started on the closed form over a skewed residual has no certificate: its
+    /// own screen rejects the arm it was fitted on.
     #[test]
     fn the_joint_certificate_chooses_the_law_the_scores_follow_2949() {
         // An exponential residual in standard units.
@@ -573,12 +574,22 @@ mod tests {
                 .collect::<Vec<_>>();
             MovingLawArms::Joint(Box::new(candidates))
                 .certify(&Array1::ones(n), &losses)
-                .expect("certificate")
-                .chosen
+                .map(|certificate| certificate.chosen)
         };
         for finite in [false, true] {
-            assert_eq!(chosen(&gaussian, finite), MovingLawArm::LocationScaleGaussian);
-            assert_eq!(chosen(&skewed, finite), MovingLawArm::LocationScaleEmpirical);
+            assert_eq!(
+                chosen(&gaussian, finite).expect("certificate"),
+                MovingLawArm::LocationScaleGaussian
+            );
         }
+        assert_eq!(chosen(&skewed, true).expect("certificate"), MovingLawArm::LocationScaleEmpirical);
+        let refused = chosen(&skewed, false);
+        assert!(
+            matches!(
+                refused,
+                Err(MovingLawError::FittedArmInadmissible(MovingLawArm::LocationScaleGaussian))
+            ),
+            "{refused:?}"
+        );
     }
 }
