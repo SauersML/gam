@@ -41,6 +41,8 @@ are about accuracy, and about fits that fail, more than about speed.
 - Memory is the peak resident memory of the whole process, as the operating system reports it.
 - Error is the RMSE of the predicted mean against the true mean on the new rows, divided by the
   standard deviation of the true mean: 0 is perfect, 1 is no better than a constant.
+  The electricity series are real data without a known mean, so there the error is against the
+  observed values and includes their noise.
 - All tools get the same rows and the same number of threads (all cores unless `--threads` says
   otherwise). Medians are over `--repeats` data sets.
 - A process over `--limit` seconds is stopped and reported, and that tool skips the larger sizes
