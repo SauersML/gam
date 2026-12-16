@@ -6632,7 +6632,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                 // coefficient state.
                 if has_resolvable_negative_curvature {
                     log::debug!(
-                        "[PIRLS/joint-Newton convergence] cycle {cycle:>3} |                              constrained-stationary plateau decision deferred: the exact                              pre-step spectrum has resolvable negative curvature, so the                              accepted hard-case escape must receive a fresh returned-mode                              curvature certificate next cycle"
+                        "[PIRLS/joint-Newton convergence] cycle {cycle:>3} | constrained-stationary plateau decision deferred: the exact pre-step spectrum has resolvable negative curvature, so the accepted hard-case escape must receive a fresh returned-mode curvature certificate next cycle"
                     );
                     continue;
                 }

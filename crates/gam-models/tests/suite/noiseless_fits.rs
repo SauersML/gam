@@ -96,23 +96,40 @@ fn a_response_without_noise_is_fitted() {
     assert!(failures.is_empty(), "{} of 13 failed:\n{}", failures.len(), failures.join("\n"));
 }
 
-/// The smooth finds the same wave, whatever the slope of the linear term beside it.
+/// The smooth finds the same wave, whatever the slope of the linear term beside it. The second
+/// smooth also has its length scale chosen. It has a coordinate more than the wave, and misses it
+/// by 0.067 without a slope too.
 #[test]
 fn a_steep_linear_term_leaves_the_smooth_beside_it_alone() {
-    for slope in [0.0, 1.0e3, 1.0e5] {
+    let cases = [("y ~ x + s(z)", 0.01), ("y ~ x + matern(z, w)", 0.08)]
+        .into_iter()
+        .flat_map(|(formula, limit)| {
+            [0.0, 1.0e3, 1.0e4, 1.0e5, 1.0e6].map(|slope| (formula, limit, slope))
+        });
+    let mut failures = Vec::new();
+    for (formula, limit, slope) in cases {
         let truth = |x: f64, z: f64| slope * x + (std::f64::consts::TAU * z).sin();
         let rows: Vec<Vec<f64>> = (0..200)
             .map(|i| {
                 let step = |size: f64| (0.5 + size * i as f64).fract();
                 let (x, z) = (step(0.754_877_666_246_693), step(0.569_840_290_998_053));
                 let noise = 0.1 * ((i * 7919 % 101) as f64 / 50.0 - 1.0);
-                vec![x, z, truth(x, z) + noise]
+                vec![x, z, step(0.324_717_957_244_746), truth(x, z) + noise]
             })
             .collect();
-        let fitted = fitted("y ~ x + s(z)", &["x", "z", "y"], &rows).expect("the fit");
+        let fitted = match fitted(formula, &["x", "z", "w", "y"], &rows) {
+            Ok(fitted) => fitted,
+            Err(refusal) => {
+                failures.push(format!("{formula}, slope {slope:e}: {refusal}"));
+                continue;
+            }
+        };
         let missed: f64 = fitted.iter().zip(&rows).map(|(fit, row)| (fit - truth(row[0], row[1])).powi(2)).sum();
         let error = (missed / rows.len() as f64).sqrt();
-        println!("slope {slope:e}: error {error:.3e} against the true curve");
-        assert!(error < 0.05, "slope {slope:e}: error {error:.3e}, the wave has 0.7 and the noise 0.06");
+        println!("{formula}, slope {slope:e}: error {error:.3e} against the true curve");
+        if error >= limit {
+            failures.push(format!("{formula}, slope {slope:e}: error {error:.3e}, limit {limit}"));
+        }
     }
+    assert!(failures.is_empty(), "the wave has 0.7 and the noise 0.06:\n{}", failures.join("\n"));
 }

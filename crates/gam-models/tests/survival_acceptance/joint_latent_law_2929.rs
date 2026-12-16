@@ -524,8 +524,8 @@ fn joint_law_is_persisted_and_replayed_at_prediction_2929() {
         .expect("the saved K=2 model must carry its joint latent law");
     assert_eq!(law.score_dim, 2);
     assert_eq!(
-        payload.z_columns.as_deref(),
-        Some(&["z0".to_string(), "z1".to_string()][..]),
+        payload.z_columns,
+        ["z0", "z1"],
         "the saved K=2 model must name both score columns"
     );
 

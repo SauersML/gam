@@ -19,7 +19,7 @@ name: p-value calibration
 # job could only ever be green and the harness would still measure nothing.
 # `quick` regenerates the committed baseline; commit its output and regenerate
 # the docs table with bench.pvalue_calibration.report.
-# pyGAM comes from bench/pygam_compare/requirements.txt (bench-only; never a
+# pyGAM comes from bench/requirements.txt (bench-only; never a
 # runtime dependency of gamfit).
 
 on:
@@ -86,7 +86,7 @@ jobs:
           python -m pip install --force-reinstall dist/*.whl
 
       - name: Install bench-only requirements (pyGAM)
-        run: python -m pip install -r bench/pygam_compare/requirements.txt
+        run: python -m pip install -r bench/requirements.txt
 
       - name: Run plan
         shell: bash

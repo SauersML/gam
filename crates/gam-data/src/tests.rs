@@ -1066,7 +1066,7 @@ fn projection_re_codes_labels_and_refuses_what_the_schema_cannot_hold() {
     )
     .expect_err("1e-13 is not a binary code");
     assert!(
-        near_code.to_string().contains("expected 0 or 1"),
+        near_code.to_string().contains("column 'b' holds only 0 and 1"),
         "{near_code}"
     );
     let invalid_code =
@@ -1451,15 +1451,15 @@ fn fit_boundary_reports_each_degenerate_column_by_name() {
     let cases = [
         (
             vec![0.0, f64::NAN, 1.0],
-            "has non-finite value NaN at row 2",
+            "has non-finite value NaN at row 2; fill in the value or drop the row",
         ),
         (
             vec![0.0, f64::INFINITY, 1.0],
-            "has non-finite value inf at row 2",
+            "has non-finite value inf at row 2; fill in the value or drop the row",
         ),
         (
             vec![0.0, f64::NEG_INFINITY, 1.0],
-            "has non-finite value -inf at row 2",
+            "has non-finite value -inf at row 2; fill in the value or drop the row",
         ),
         (
             vec![f64::NAN, 2.0, f64::NAN],
@@ -1585,7 +1585,7 @@ fn fit_boundary_checks_only_the_columns_the_fit_reads() {
             .validate_fit_boundary(&consumed)
             .unwrap_err()
             .to_string(),
-        "column 'x' has non-finite value NaN at row 2"
+        "column 'x' has non-finite value NaN at row 2; fill in the value or drop the row"
     );
 }
 
@@ -1710,7 +1710,7 @@ fn a_refused_cell_is_named_by_its_row_in_a_long_file() {
     let path = dir.path().join("bad.csv");
     for (last, problem) in [
         ("7,inf\n", format!("non-finite value at row {}, column 'y'", rows + 1)),
-        ("7,\n", format!("empty field at row {}, column 'y'", rows + 1)),
+        ("7,\n", format!("no value at row {}, column 'y'", rows + 1)),
         ("7\n", format!("row width mismatch at row {}: got 1 fields, expected 2", rows + 1)),
     ] {
         std::fs::write(&path, format!("{text}{last}")).expect("write csv");

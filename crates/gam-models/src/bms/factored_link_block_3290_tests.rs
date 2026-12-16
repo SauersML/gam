@@ -14,7 +14,7 @@ use super::flex_row_program::BmsFlexRowProgram;
 use super::hessian_paths::*;
 use super::*;
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
-use gam_math::jet_scalar::{DynamicJetBatchWorkspace, DynamicOneSeedBatch, DynamicTwoSeedBatch};
+use gam_math::jet_scalar::{DynamicJetArena, DynamicOneSeed, DynamicTwoSeed};
 use gam_math::roundoff::accumulation_growth;
 use gam_problem::{InverseLink, ParameterBlockState, StandardLink};
 use ndarray::{Array1, Array2};
@@ -31,62 +31,40 @@ use std::sync::Arc;
 pub(super) const EMPIRICAL_NODE_TERM_OPERATIONS: usize = 16 * 6 + 5 + (7 * 2 + 6 * 3 + 4) + 2;
 
 /// The dense oracle for a third contraction: the canonical row program in the
-/// runtime-width one-seed jets, `lanes` directions per pass.
+/// runtime-width one-seed jets.
 pub(super) fn dense_third_contracted(
     plan: &BmsFlexRowProgram,
     point: &[f64],
-    directions: &[Array1<f64>],
-    r: usize,
-    lanes: usize,
-) -> Result<Vec<Array2<f64>>, String> {
-    let mut workspace = DynamicJetBatchWorkspace::new(lanes);
-    let mut contracted = Vec::with_capacity(directions.len());
-    for chunk in directions.chunks(lanes) {
-        workspace.reset(chunk.len());
-        let vars = workspace.alloc_slice_fill_with(r, |axis| {
-            DynamicOneSeedBatch::seed_directions(point[axis], axis, r, &workspace, |lane| {
-                chunk[lane][axis]
-            })
-        });
-        let jet = plan.evaluate(vars, 3, &workspace)?;
-        for lane in 0..chunk.len() {
-            contracted.push(
-                Array2::from_shape_vec((r, r), jet.contracted_third(lane).to_vec())
-                    .map_err(|error| format!("dense third-contraction shape: {error}"))?,
-            );
-        }
-    }
-    Ok(contracted)
+    direction: &Array1<f64>,
+) -> Result<Array2<f64>, String> {
+    let r = point.len();
+    let arena = DynamicJetArena::new();
+    let vars: Vec<_> = (0..r)
+        .map(|axis| {
+            DynamicOneSeed::seed_direction(point[axis], axis, direction[axis], r, &arena)
+        })
+        .collect();
+    let jet = plan.evaluate(&vars, 3, &arena)?;
+    Array2::from_shape_vec((r, r), jet.contracted_third().to_vec())
+        .map_err(|error| format!("dense third-contraction shape: {error}"))
 }
 
-/// The dense oracle for ordered fourth contractions `T4[u, v, ·, ·]`: the
-/// canonical row program in the runtime-width two-seed jets, `lanes` pairs per
-/// pass.
+/// The dense oracle for a fourth contraction `T4[u, v, ·, ·]`: the canonical
+/// row program in the runtime-width two-seed jets.
 pub(super) fn dense_fourth_contracted(
     plan: &BmsFlexRowProgram,
     point: &[f64],
-    direction_pairs: &[(&Array1<f64>, &Array1<f64>)],
-    r: usize,
-    lanes: usize,
-) -> Result<Vec<Array2<f64>>, String> {
-    let mut workspace = DynamicJetBatchWorkspace::new(lanes);
-    let mut contracted = Vec::with_capacity(direction_pairs.len());
-    for pairs in direction_pairs.chunks(lanes) {
-        workspace.reset(pairs.len());
-        let vars = workspace.alloc_slice_fill_with(r, |axis| {
-            DynamicTwoSeedBatch::seed_direction_pairs(point[axis], axis, r, &workspace, |lane| {
-                (pairs[lane].0[axis], pairs[lane].1[axis])
-            })
-        });
-        let jet = plan.evaluate(vars, 4, &workspace)?;
-        for lane in 0..pairs.len() {
-            contracted.push(
-                Array2::from_shape_vec((r, r), jet.contracted_fourth(lane).to_vec())
-                    .map_err(|error| format!("dense fourth-contraction shape: {error}"))?,
-            );
-        }
-    }
-    Ok(contracted)
+    u: &Array1<f64>,
+    v: &Array1<f64>,
+) -> Result<Array2<f64>, String> {
+    let r = point.len();
+    let arena = DynamicJetArena::new();
+    let vars: Vec<_> = (0..r)
+        .map(|axis| DynamicTwoSeed::seed(point[axis], axis, u[axis], v[axis], r, &arena))
+        .collect();
+    let jet = plan.evaluate(&vars, 4, &arena)?;
+    Array2::from_shape_vec((r, r), jet.contracted_fourth().to_vec())
+        .map_err(|error| format!("dense fourth-contraction shape: {error}"))
 }
 
 /// A 65-node global empirical grid over `[−2.6, 2.6]` with bell-shaped
@@ -260,14 +238,11 @@ fn row_contractions(link_internal_knots: usize, slope: f64, repetitions: usize) 
             .expect("canonical empirical-flex row plan")
     };
     let dense_third_call = || {
-        dense_third_contracted(&plan(), &primary_point, std::slice::from_ref(&dir_u), r, 1)
-            .expect("dense third contraction")
-            .remove(0)
+        dense_third_contracted(&plan(), &primary_point, &dir_u).expect("dense third contraction")
     };
     let dense_fourth_call = || {
-        dense_fourth_contracted(&plan(), &primary_point, &[(&dir_u, &dir_v)], r, 1)
+        dense_fourth_contracted(&plan(), &primary_point, &dir_u, &dir_v)
             .expect("dense fourth contraction")
-            .remove(0)
     };
     let third = third_call();
     let fourth = fourth_call();
