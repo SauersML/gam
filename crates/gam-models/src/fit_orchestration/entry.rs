@@ -4,7 +4,6 @@ use gam_linalg::matrix::LinearOperator;
 use gam_problem::FailureCategory;
 use gam_solve::estimate::reml::reml_outer_engine::penalty_matrix_root;
 use gam_terms::smooth::AdaptiveResolution;
-use std::collections::BTreeSet;
 
 /// Request-specific inputs to the canonical standard-fit `FitOptions`.
 ///
@@ -161,6 +160,8 @@ pub fn fit_model(request: FitRequest<'_>) -> Result<FitResult, WorkflowError> {
 }
 
 fn fit_model_on_pool(request: FitRequest<'_>) -> Result<FitResult, WorkflowError> {
+    // A request built by hand has not been through `materialize`.
+    refuse_unread_term_constraints(&request)?;
     // Every arm hands back the helper's `FitFailure` whole. This boundary used
     // to wrap each helper's text as `IntegrationFailed`, so every solver
     // failure reached Python as `IntegrationError` whatever had failed (#2937).
@@ -4614,28 +4615,8 @@ fn refuse_unread_term_constraints(request: &FitRequest<'_>) -> Result<(), Workfl
             ("a latent-binary fit", vec![&request.spec.meanspec])
         }
     };
-    refuse_constrained_terms(model, specs)
-}
-
-/// The refusal of [`refuse_unread_term_constraints`] for one model's terms.
-pub(crate) fn refuse_constrained_terms<'a>(
-    model: &str,
-    specs: impl IntoIterator<Item = &'a TermCollectionSpec>,
-) -> Result<(), WorkflowError> {
-    let terms: BTreeSet<&str> = specs
-        .into_iter()
-        .flat_map(TermCollectionSpec::constrained_terms)
-        .collect();
-    if terms.is_empty() {
-        return Ok(());
-    }
-    Err(WorkflowError::InvalidConfig {
-        reason: format!(
-            "{model} does not support constrained terms, and these are constrained: {}. Remove \
-             shape=, min=/max=, bounded(), nonnegative() or nonpositive() from them",
-            terms.into_iter().collect::<Vec<_>>().join(", ")
-        ),
-    })
+    TermCollectionSpec::refuse_constrained_terms(model, specs)
+        .map_err(|reason| WorkflowError::InvalidConfig { reason })
 }
 
 #[cfg(test)]

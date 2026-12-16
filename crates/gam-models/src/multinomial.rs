@@ -3305,8 +3305,8 @@ fn build_formula_design_for_multinomial(
     .map_err(|err| {
         EstimationError::InvalidInput(format!("multinomial fit: build termspec: {err}"))
     })?;
-    crate::fit_orchestration::refuse_constrained_terms("a multinomial fit", [&spec])
-        .map_err(|err| EstimationError::InvalidInput(err.to_string()))?;
+    TermCollectionSpec::refuse_constrained_terms("a multinomial fit", [&spec])
+        .map_err(EstimationError::InvalidInput)?;
     let design = build_term_collection_design(data.values.view(), &spec).map_err(|err| {
         EstimationError::InvalidInput(format!("multinomial fit: build design: {err}"))
     })?;
