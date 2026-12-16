@@ -1120,15 +1120,13 @@ impl<const P: usize, G: SlopeRowGeometry<P>> SurvivalMarginalSlopeRowKernel<P, G
 
     /// `Σ_r Jᵀ K_r J` with `K_r = per_row(r, JWJᵀ)` and `J` the row's Jacobian.
     ///
-    /// Rows run in fixed blocks, each three matrix products with the block's
-    /// Jacobian rows, and the blocks sum in order, so the result does not depend
-    /// on the pool width.
+    /// Each leaf of the row fold is three matrix products with its Jacobian rows,
+    /// and the result does not depend on the pool width.
     pub(super) fn chunked_pullback_reduce(
         &self,
         weight: &Array2<f64>,
         per_row: impl Fn(usize, &[[f64; P]; P]) -> Result<[[f64; P]; P], String> + Sync,
     ) -> Result<Array2<f64>, String> {
-        use crate::outer_subsample::{ARROW_ROW_CHUNK, arrow_row_chunk_count};
         let (n, p) = (self.family.n, self.slices.total);
         if weight.dim() != (p, p) {
             return Err(format!(
@@ -1137,15 +1135,12 @@ impl<const P: usize, G: SlopeRowGeometry<P>> SurvivalMarginalSlopeRowKernel<P, G
             ));
         }
         let identity = Array2::<f64>::eye(p);
-        let blocks = (0..arrow_row_chunk_count(n))
-            .into_par_iter()
-            .map(|block| {
-                let start = block * ARROW_ROW_CHUNK;
-                let rows = start..(start + ARROW_ROW_CHUNK).min(n);
-                self.pullback_chunk(rows, identity.view(), weight, &per_row)
-            })
-            .collect::<Result<Vec<Array2<f64>>, String>>()?;
-        Ok(blocks.into_iter().fold(Array2::zeros((p, p)), |total, block| total + block))
+        let folded = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold(
+            n,
+            |rows| self.pullback_chunk(rows, identity.view(), weight, &per_row),
+            |left, right| Ok::<_, String>(left + right),
+        )?;
+        Ok(folded.unwrap_or_else(|| Array2::zeros((p, p))))
     }
 
     /// One block of [`Self::chunked_pullback_reduce`], out of line so that `per_row`'s

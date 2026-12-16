@@ -1640,15 +1640,18 @@ mod anchored_frame_tests {
                             };
                             let (_, gradient_up, _) = order2_at(&up);
                             let (_, gradient_down, _) = order2_at(&down);
-                            // A Hessian carries `ε·q²` of rounding here, which the
-                            // narrow stencil would divide by its width, and varies on
-                            // the slope scale `1/|q|`: wide central differences, with
-                            // their second-order error extrapolated away.
-                            let [near, far] = [8.0, 16.0].map(|widening| {
+                            // The anchor's table is held to `2⁻³⁶`, which the Hessian
+                            // multiplies by `|q|` and a stencil divides by its width,
+                            // and the row varies on the slope scale `1/|q|`: stencils as
+                            // wide as that scale allows, with their second-order error
+                            // extrapolated away.
+                            let offset =
+                                if axis == PRIMARY_SLOPE { 0.03 / q0.abs() } else { 8.0 * step };
+                            let [near, far] = [offset, 2.0 * offset].map(|offset| {
                                 let mut up = primaries;
                                 let mut down = primaries;
-                                up[axis] += widening * step;
-                                down[axis] -= widening * step;
+                                up[axis] += offset;
+                                down[axis] -= offset;
                                 let width = up[axis] - down[axis];
                                 let (above, below) = (order2_at(&up).2, order2_at(&down).2);
                                 move |a: usize, b: usize| (above[a][b] - below[a][b]) / width
