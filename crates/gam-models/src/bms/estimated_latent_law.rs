@@ -22,6 +22,7 @@
 //!   ([`super::local_law_resolution`]).
 
 use super::*;
+use rayon::iter::{IndexedParallelIterator, IntoParallelRefMutIterator};
 
 /// Rows per grid node a context is sized for: a context compresses about
 /// `LOCAL_LAW_ROWS_PER_NODE · grid_size` training rows into its grid.
