@@ -436,15 +436,12 @@ fn theta_bits(theta: &Array1<f64>) -> Vec<u64> {
     theta.iter().map(|value| value.to_bits()).collect()
 }
 
-/// What an inner solve's result depends on in its seed: the bits of the seed's θ, block
-/// coefficients and active sets, and whose objective a carried cached mode was solved
-/// for. Two solves at one θ from seeds of one identity are one deterministic computation.
+/// The bits of a seed's θ and block coefficients. Two solves at one θ from seeds of one
+/// identity are one deterministic computation.
 #[derive(PartialEq)]
 pub(crate) struct SeedIdentity {
     theta: Vec<u64>,
     block_beta: Vec<Vec<u64>>,
-    active_sets: Vec<Option<Vec<usize>>>,
-    cached_objective: Option<crate::assembly::InnerObjectiveState>,
 }
 
 impl SeedIdentity {
@@ -452,11 +449,6 @@ impl SeedIdentity {
         seed.map(|seed| Self {
             theta: theta_bits(&seed.rho),
             block_beta: seed.block_beta.iter().map(theta_bits).collect(),
-            active_sets: seed.active_sets.clone(),
-            cached_objective: seed
-                .cached_inner
-                .as_ref()
-                .map(|cached| cached.objective_state.clone()),
         })
     }
 }

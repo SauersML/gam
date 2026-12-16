@@ -85,7 +85,6 @@ pub(crate) fn outerobjectivegradienthessian_labeled<
     eval_mode: EvalMode,
 ) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
     let physical_rho = expand_labeled_log_lambdas(rho, layout)?;
-    let physical_warm_start = physical_warm_start_for_labeled(warm_start, &physical_rho, layout);
     // gam#1587: build the per-eval joint penalty bundle from the current outer ρ
     // (each joint spec's λ pulled from its tied outer coordinate) and attach it
     // to the inner-solve options so BOTH the inner β̂ AND the outer evaluator
@@ -99,7 +98,7 @@ pub(crate) fn outerobjectivegradienthessian_labeled<
         options,
         &layout.penalty_counts,
         &physical_rho,
-        physical_warm_start.as_ref().or(warm_start),
+        warm_start,
         gam_problem::RhoPrior::Flat,
         eval_mode,
     )?;

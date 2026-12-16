@@ -111,9 +111,7 @@ fn fixed_lambda_warm_start_for_reduced_specs<'a>(
     if !canonical.gauge.is_identity() {
         return None;
     }
-    if warm.inner.block_beta.len() != canonical.reduced_specs.len()
-        || warm.inner.active_sets.len() != canonical.reduced_specs.len()
-    {
+    if warm.inner.block_beta.len() != canonical.reduced_specs.len() {
         return None;
     }
     let widths_match = warm

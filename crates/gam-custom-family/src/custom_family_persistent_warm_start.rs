@@ -5,14 +5,13 @@
 //! store capability supplied in [`BlockwiseFitOptions`]; omitting that
 //! capability is a disk-silent cold fit. It also owns fingerprint construction.
 
-use crate::{CachedInnerMode, ConstrainedWarmStart, normalize_active_sets};
+use crate::ConstrainedWarmStart;
 use gam_linalg::matrix::DesignMatrix;
 use gam_model_api::families::custom_family::{BlockwiseFitOptions, CustomFamily};
 use gam_problem::{CustomFamilyError, ParameterBlockSpec, PenaltyMatrix};
 use gam_runtime::warm_start::Fingerprinter;
 use gam_solve::persistent_warm_start::{
-    PersistentBlockInnerSummary, PersistentBlockWarmStartRecord, load_block_record,
-    store_block_record,
+    PersistentBlockWarmStartRecord, load_block_record, store_block_record,
 };
 use ndarray::{Array1, Array2};
 use std::any::type_name;
@@ -209,8 +208,7 @@ fn gauge_block_t(gauge: &gam_solve::gauge::Gauge, b: usize) -> Option<Array2<f64
 ///
 /// The returned `ConstrainedWarmStart` carries ρ in the OUTER coordinate
 /// system (same length as `rho_default`) and per-block β in the reduced
-/// (`spec.design.ncols()`) coordinates, with `cached_inner = None` so the
-/// inner solve replays from the seed rather than reusing a stale mode.
+/// (`spec.design.ncols()`) coordinates.
 pub(crate) fn consume_fit_artifact<F: CustomFamily + ?Sized>(
     store: &gam_runtime::warm_start::ConfiguredWarmStartStore,
     specs: &[ParameterBlockSpec],
@@ -290,8 +288,6 @@ pub(crate) fn consume_fit_artifact<F: CustomFamily + ?Sized>(
             Some(ConstrainedWarmStart {
                 rho: result.rho,
                 block_beta: result.block_beta,
-                active_sets: vec![None; specs.len()],
-                cached_inner: None,
             })
         }
         Err(err) => {
@@ -430,12 +426,7 @@ pub(crate) fn persistent_custom_family_key<F: CustomFamily + ?Sized>(
     // `−ℓ + ½βᵀS_λβ − τ·Φ`, so two families that differ ONLY in the
     // Jeffreys/Firth augmentation strength `τ` define different modes at the
     // same ρ and must not share a record. `persistent_warm_start_fingerprint`
-    // above is documented as a fingerprint of "the data that defines their
-    // likelihood" and no production family folds `τ` into it, so the key
-    // carries it here — where every family gets it, rather than in each
-    // family's own fingerprint, where the next one to opt in would have to
-    // remember. This is also what lets `InnerObjectiveState::from_parts` take
-    // `τ` from the loading family instead of from the record.
+    // covers only the likelihood's data.
     hasher.write_f64(family.joint_jeffreys_term_strength());
     hasher.write_usize(specs.len());
     for spec in specs {
@@ -509,45 +500,7 @@ pub(crate) fn load_persistent_custom_family_warm_start<F: CustomFamily + ?Sized>
     if !record.is_compatible(&key, n_rows, &block_names, &block_dims, rho_len) {
         return Ok((Some(cache), None));
     }
-    let active_sets = normalize_active_sets(record.active_sets);
-    let cached_inner = record.inner.map(|inner| CachedInnerMode {
-        solved_inner_tol: inner.solved_inner_tol,
-        log_likelihood: inner.log_likelihood,
-        penalty_value: inner.penalty_value,
-        cycles: inner.cycles,
-        converged: inner.converged,
-        // Persistent warm-start records don't carry the KKT-residual or
-        // active-constraint diagnostics (they're not serialized on disk;
-        // they're rebuilt from the inner solve on next visit), so a
-        // restored cache replay forces the unified evaluator's IFT
-        // correction path to degrade to its no-data branch until a fresh
-        // joint-Newton pass produces them.
-        kkt_residual: None,
-        active_constraints: None,
-        terminal_working_sets: None,
-        terminal_likelihood_score: None,
-        // #2615: the smoothing state the persisted mode was solved at, so the
-        // inner solve can decide reuse against the state itself rather than
-        // against the record's optimizer-coordinate `rho`. #2612: the
-        // augmentation strength comes from `family` rather than from the record
-        // because it is part of `persistent_custom_family_key` — a record that
-        // loaded at all was written at this family's strength.
-        objective_state: crate::assembly::InnerObjectiveState::from_parts(
-            family,
-            inner.block_log_lambdas,
-            inner.joint_log_lambdas,
-        ),
-    });
-    let inner_status = cached_inner.as_ref().map_or("missing", |inner| {
-        if inner.converged {
-            "converged"
-        } else {
-            "partial"
-        }
-    });
-    log::debug!(
-        "[warm-start-cache] restored custom-family persistent warm start key={key} inner={inner_status}"
-    );
+    log::debug!("[warm-start-cache] restored custom-family persistent warm start key={key}");
     Ok((
         Some(cache),
         Some(ConstrainedWarmStart {
@@ -557,30 +510,8 @@ pub(crate) fn load_persistent_custom_family_warm_start<F: CustomFamily + ?Sized>
                 .into_iter()
                 .map(Array1::from_vec)
                 .collect(),
-            active_sets,
-            cached_inner,
         }),
     ))
-}
-
-pub(crate) fn persistent_block_inner_summary(
-    warm_start: &ConstrainedWarmStart,
-) -> Option<PersistentBlockInnerSummary> {
-    warm_start.cached_inner.as_ref().and_then(|cached| {
-        if !cached.log_likelihood.is_finite() || !cached.penalty_value.is_finite() {
-            return None;
-        }
-        let (block_log_lambdas, joint_log_lambdas) = cached.objective_state.to_parts();
-        Some(PersistentBlockInnerSummary {
-            solved_inner_tol: cached.solved_inner_tol,
-            log_likelihood: cached.log_likelihood,
-            penalty_value: cached.penalty_value,
-            cycles: cached.cycles,
-            converged: cached.converged,
-            block_log_lambdas,
-            joint_log_lambdas,
-        })
-    })
 }
 
 pub(crate) fn store_persistent_custom_family_warm_start(
@@ -612,7 +543,5 @@ pub(crate) fn store_persistent_custom_family_warm_start(
         .iter()
         .map(|beta| beta.to_vec())
         .collect();
-    record.active_sets = warm_start.active_sets.clone();
-    record.inner = persistent_block_inner_summary(warm_start);
     store_block_record(&cache.store, &record);
 }

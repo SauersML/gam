@@ -3763,9 +3763,7 @@ fn solve_strictly_convex_quadratic_with_constraint_set_dual(
     // next cycle's working set from it, and decides which blockers were
     // resolved. A silently dropped face row makes the consumer count a direction
     // free that the polytope pins — which is precisely how a PHANTOM saddle is
-    // manufactured, a failure `resolve_constrained_converged_mode` already names
-    // and repairs with `widen_active_sets_to_tight_face` at one call site
-    // (#2589; #2432 turned six reduced-face tests red on exactly this, each
+    // manufactured (#2589; #2432 turned six reduced-face tests red on exactly this, each
     // reporting `[1]` where the face is `[0, 1]`).
     //
     // So report the rows the solve actually established the answer on: the ones

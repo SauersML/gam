@@ -9,21 +9,6 @@ pub(crate) fn screened_outer_warm_start<'a>(
     warm_start.filter(|seed| seed.rho.len() == rho.len())
 }
 
-pub(crate) fn cached_inner_mode_from_result(result: &BlockwiseInnerResult) -> CachedInnerMode {
-    CachedInnerMode {
-        solved_inner_tol: result.solved_inner_tol,
-        log_likelihood: result.log_likelihood,
-        penalty_value: result.penalty_value,
-        cycles: result.cycles,
-        converged: result.converged,
-        kkt_residual: result.kkt_residual.clone(),
-        active_constraints: result.active_constraints.clone(),
-        terminal_working_sets: result.terminal_working_sets.clone(),
-        terminal_likelihood_score: result.terminal_likelihood_score.clone(),
-        objective_state: result.objective_state.clone(),
-    }
-}
-
 /// Preserve the blockwise solver's complete terminal verdict at an outer
 /// trial-point boundary.
 ///
@@ -72,8 +57,6 @@ pub(crate) fn constrained_warm_start_from_inner(
             .iter()
             .map(|state| state.beta.clone())
             .collect(),
-        active_sets: inner.active_sets.clone(),
-        cached_inner: Some(cached_inner_mode_from_result(inner)),
     }
 }
 
@@ -103,8 +86,6 @@ pub(crate) fn constrained_warm_start_from_cached_beta(
     Ok(ConstrainedWarmStart {
         rho: Array1::zeros(rho_dim),
         block_beta,
-        active_sets: vec![None; specs.len()],
-        cached_inner: None,
     })
 }
 
@@ -135,19 +116,6 @@ pub(crate) fn nonconverged_outer_efs_result(
         constrained_warm_start_from_inner(rho, inner),
         false,
     ))
-}
-
-pub(crate) fn warm_start_without_cached_inner_for_psi_derivatives(
-    warm_start: Option<&ConstrainedWarmStart>,
-    has_psi_derivatives: bool,
-) -> Option<ConstrainedWarmStart> {
-    if !has_psi_derivatives {
-        return None;
-    }
-    warm_start.cloned().map(|mut warm| {
-        warm.cached_inner = None;
-        warm
-    })
 }
 
 #[derive(Clone)]
@@ -199,8 +167,6 @@ impl CustomFamilyWarmStart {
             inner: ConstrainedWarmStart {
                 rho: Array1::zeros(0),
                 block_beta,
-                active_sets: vec![None; block_col_counts.len()],
-                cached_inner: None,
             },
         })
     }

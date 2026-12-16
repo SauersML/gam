@@ -220,8 +220,6 @@ fn follow_script(
             warm_start: crate::assembly::ConstrainedWarmStart {
                 rho: array![0.0],
                 block_beta: vec![array![criterion]],
-                active_sets: vec![None],
-                cached_inner: None,
             },
             predictors: vec![criterion],
             criterion,
@@ -877,8 +875,6 @@ fn deep_well_seed_3173() -> crate::assembly::ConstrainedWarmStart {
     crate::assembly::ConstrainedWarmStart {
         rho: array![0.0],
         block_beta: vec![array![-2.0]],
-        active_sets: vec![None],
-        cached_inner: None,
     }
 }
 
@@ -1060,8 +1056,6 @@ fn shallow_well_incumbent_3173() -> CustomFamilyWarmStart {
         inner: crate::assembly::ConstrainedWarmStart {
             rho: array![0.4],
             block_beta: vec![array![2.0]],
-            active_sets: vec![None],
-            cached_inner: None,
         },
     }
 }

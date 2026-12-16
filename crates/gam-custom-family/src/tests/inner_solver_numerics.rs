@@ -1069,7 +1069,7 @@ pub(crate) fn innerfit_uses_joint_exact_path_for_multiblock_constraints() {
     assert_eq!(result.cycles, 1);
     assert!((result.block_states[0].beta[0] - 0.8).abs() < 1e-8);
     assert!((result.block_states[1].beta[0] - 0.8).abs() < 1e-8);
-    assert_eq!(result.active_sets, vec![None, None]);
+    assert!(result.active_constraints.is_none());
 }
 
 #[test]
@@ -3163,25 +3163,6 @@ pub(crate) fn the_penalty_gradient_sums_block_and_joint_penalties() {
     for (&value, expected) in both.iter().zip([38.0, -11.0, -18.0]) {
         assert_relative_eq!(value, expected, epsilon = 1e-12);
     }
-}
-
-#[test]
-pub(crate) fn scatter_preserves_an_authoritative_empty_face_for_constrained_blocks() {
-    let first = ConstraintSet::Dense(
-        LinearInequalityConstraints::new(Array2::eye(2), Array1::zeros(2))
-            .expect("first constraint block"),
-    );
-    let last = ConstraintSet::Dense(
-        LinearInequalityConstraints::new(array![[1.0_f64]], array![0.0_f64])
-            .expect("last constraint block"),
-    );
-    let constraints = vec![Some(first), None, Some(last)];
-
-    let empty = scatter_joint_active_set(&[], &constraints);
-    assert_eq!(empty, vec![Some(Vec::new()), None, Some(Vec::new())]);
-
-    let active = scatter_joint_active_set(&[1, 2], &constraints);
-    assert_eq!(active, vec![Some(vec![1]), None, Some(vec![0])]);
 }
 
 #[test]

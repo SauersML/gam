@@ -77,7 +77,7 @@ pub(crate) fn evaluate_custom_family_hyper_internal<
 /// the requested derivative order (#2668).
 /// Restricted to the ρ-only joint path (`psi_dim == 0`): ψ-bearing
 /// evaluations already pass through the monotone caller-authority rule in
-/// `derivative_quality_options_and_warm_start`; this rule must not impose a
+/// `derivative_quality_options`; this rule must not impose a
 /// second, competing coefficient-quality policy.
 ///
 /// A corrector whose mode the criterion will price solves to these options, so the evaluator
@@ -270,8 +270,6 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
     let include_logdet_h = include_exact_newton_logdet_h(family, options);
     let include_logdet_s = include_exact_newton_logdet_s(family, options);
     let per_block = split_log_lambdas(rho_current, penalty_counts)?;
-    let psi_safe_warm_start =
-        warm_start_without_cached_inner_for_psi_derivatives(warm_start, psi_dim > 0);
 
     let tightened_options = criterion_inner_solve_options(family, options, psi_dim);
     let inner_solve_options = tightened_options.as_ref().unwrap_or(options);
@@ -289,7 +287,7 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
             specs,
             &per_block,
             inner_solve_options,
-            psi_safe_warm_start.as_ref().or(warm_start),
+            warm_start,
         )?,
     };
     certify_inner_mode(family, specs, options, &mut inner, rho_dim, psi_dim)?;
@@ -447,8 +445,7 @@ pub fn evaluate_custom_family_joint_hyper_owned<F: CustomFamily + Clone + Send +
 ) -> Result<CustomFamilyJointHyperOwnedResult, CustomFamilyError> {
     let penalty_counts = validate_blockspecs(specs)?;
     let has_psi_derivatives = !hyper_layout.is_empty();
-    let (eval_options, strict_warm_start) =
-        derivative_quality_options_and_warm_start(options, warm_start, has_psi_derivatives);
+    let eval_options = derivative_quality_options(options, !hyper_layout.is_empty());
     let eval_result = evaluate_custom_family_hyper_internal(
         family,
         specs,
@@ -456,10 +453,7 @@ pub fn evaluate_custom_family_joint_hyper_owned<F: CustomFamily + Clone + Send +
         &penalty_counts,
         rho_current,
         hyper_layout,
-        strict_warm_start
-            .as_ref()
-            .map(|w| &w.inner)
-            .or_else(|| warm_start.map(|w| &w.inner)),
+        warm_start.map(|warm| &warm.inner),
         gam_problem::RhoPrior::Flat,
         eval_mode,
     )?;
@@ -538,19 +532,16 @@ pub fn evaluate_custom_family_joint_hyper_best_mode_shared<
     let per_block = split_log_lambdas(rho_current, &penalty_counts)?;
     let has_psi_derivatives = !hyper_layout.is_empty();
     let psi_dim = hyper_layout.len();
-    let (eval_options, _) =
-        derivative_quality_options_and_warm_start(options, None, has_psi_derivatives);
+    let eval_options = derivative_quality_options(options, has_psi_derivatives);
     let criterion_options = criterion_inner_solve_options(family, &eval_options, psi_dim);
     let solve_options = criterion_options.as_ref().unwrap_or(&eval_options);
     let certify = |start: Option<&ConstrainedWarmStart>| {
-        let uncached =
-            warm_start_without_cached_inner_for_psi_derivatives(start, has_psi_derivatives);
         let mut inner = inner_blockwise_fit(
             family,
             specs,
             &per_block,
             solve_options,
-            uncached.as_ref().or(start),
+            start,
         )?;
         certify_inner_mode(
             family,
@@ -675,8 +666,7 @@ pub fn upgrade_custom_family_joint_hyper_mode_shared<
 
     let penalty_counts = validate_blockspecs(specs)?;
     let has_psi_derivatives = !hyper_layout.is_empty();
-    let (eval_options, _) =
-        derivative_quality_options_and_warm_start(options, None, has_psi_derivatives);
+    let eval_options = derivative_quality_options(options, has_psi_derivatives);
     let mut derivative_eval = evaluate_custom_family_hyper_internal_shared(
         family,
         specs,
@@ -750,8 +740,6 @@ mod mode_selection_value_tests {
             warm_start: ConstrainedWarmStart {
                 rho: Array1::zeros(0),
                 block_beta: Vec::new(),
-                active_sets: Vec::new(),
-                cached_inner: None,
             },
             inner_converged,
             hyper_values: Array1::zeros(0),
@@ -765,7 +753,6 @@ mod mode_selection_value_tests {
                 block_states: Vec::new(),
                 terminal_working_sets: None,
                 terminal_likelihood_score: None,
-                active_sets: Vec::new(),
                 log_likelihood: 0.0,
                 penalty_value: 0.0,
                 objective: PenalizedObjective::default(),
@@ -777,7 +764,6 @@ mod mode_selection_value_tests {
                 joint_workspace: None,
                 kkt_residual: None,
                 active_constraints: None,
-                objective_state: crate::assembly::InnerObjectiveState::unaugmented(&[], None),
                 cone_normalizer: None,
             },
         }
@@ -973,49 +959,20 @@ fn validate_requested_best_mode_derivatives(
     Ok(())
 }
 
-pub(crate) fn derivative_quality_options_and_warm_start(
+/// The options of a coefficient solve whose mode is differentiated in ψ.
+///
+/// The derivative reads `F_β(β̂, θ) = 0`, so the mode is solved to the stricter of the inner
+/// and the outer tolerance. A looser outer target does not relax the inner equation (#2460),
+/// and the cycle budget stays the caller's (#2695).
+pub(crate) fn derivative_quality_options(
     options: &BlockwiseFitOptions,
-    warm_start: Option<&CustomFamilyWarmStart>,
     has_psi_derivatives: bool,
-) -> (BlockwiseFitOptions, Option<CustomFamilyWarmStart>) {
-    let mut eval_options = options.clone();
-    // With zero ψ coordinates this API is the rho-only outer surface. Preserve
-    // its coefficient-solve contract exactly.
-    if !has_psi_derivatives {
-        return (eval_options, None);
+) -> BlockwiseFitOptions {
+    let mut options = options.clone();
+    if has_psi_derivatives && options.inner_max_cycles > 1 {
+        options.inner_tol = options.inner_tol.min(options.outer_tol);
     }
-
-    // A profiled ψ derivative differentiates F_β(β̂, θ) = 0. Its coefficient
-    // mode therefore cannot be certified LESS accurately than the caller asked:
-    // replacing a tight inner tolerance with a looser outer tolerance changes
-    // β̂(θ), while the IFT still treats the selected mode as stationary. That
-    // silently made the analytic response disagree with finite differences on
-    // the selected Matérn profile (#2460).
-    //
-    // The relation is one-way. A stricter outer target may require a tighter
-    // coefficient solve, but a looser outer target grants no authority to relax
-    // the inner stationarity equation. No scale floor or size-dependent escape
-    // belongs here: if the requested inner contract cannot be reached, the inner
-    // solve must report that honestly instead of returning derivatives of a
-    // different profiled objective.
-    let derivative_inner_tol = eval_options.inner_tol.min(eval_options.outer_tol);
-    let tighten =
-        eval_options.inner_max_cycles > 1 && derivative_inner_tol < eval_options.inner_tol;
-    let psi_safe_warm_start = warm_start_without_cached_inner_for_psi_derivatives(
-        warm_start.map(|warm| &warm.inner),
-        true,
-    )
-    .map(|inner| CustomFamilyWarmStart { inner });
-    // The coefficient solve keeps the caller's cycle budget. A budget is not a
-    // tolerance: the one-way rule above may tighten the stationarity target, but
-    // nothing here raises or lowers the budget. A constructor that passed the
-    // outer `max_iter` as the inner budget starved the solve (40 cycles against
-    // the family's 1200); the fix was that constructor, not a floor (#2695).
-    if !tighten {
-        return (eval_options, psi_safe_warm_start);
-    }
-    eval_options.inner_tol = derivative_inner_tol;
-    (eval_options, psi_safe_warm_start)
+    options
 }
 
 pub fn joint_hyper_options_for_outer_tolerance(
@@ -1082,13 +1039,12 @@ pub(crate) fn evaluate_custom_family_joint_hyper_efs_internal_shared<
     let include_logdet_h = include_exact_newton_logdet_h(family, options);
     let include_logdet_s = include_exact_newton_logdet_s(family, options);
     let per_block = split_log_lambdas(rho_current, penalty_counts)?;
-    let psi_safe_warm_start = warm_start_without_cached_inner_for_psi_derivatives(warm_start, true);
     let mut inner = inner_blockwise_fit(
         family,
         specs,
         &per_block,
         options,
-        psi_safe_warm_start.as_ref().or(warm_start),
+        warm_start,
     )?;
     if !inner.converged {
         let theta_dim = rho_dim + psi_dim;

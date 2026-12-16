@@ -51,30 +51,6 @@ impl PenalizedObjective {
         }
     }
 
-    /// The objective at coefficients a warm start carried, whose likelihood is already known.
-    pub(crate) fn at_restored_mode<F: CustomFamily + Clone + Send + Sync + 'static>(
-        family: &F,
-        specs: &[ParameterBlockSpec],
-        roots: &BlockPenaltyRoots,
-        states: &[ParameterBlockState],
-        log_likelihood: f64,
-    ) -> Result<Self, CustomFamilyError> {
-        let mut jeffreys = JointJeffreysValue::default();
-        if family.joint_jeffreys_term_required() {
-            let ranges = block_param_ranges(specs);
-            if let Some(basis) = build_joint_jeffreys_subspace(family, specs, &ranges)? {
-                jeffreys =
-                    custom_family_joint_jeffreys_value(family, states, specs, &ranges, &basis)?;
-            }
-        }
-        Ok(Self::new(
-            log_likelihood,
-            joint_observation_count(states),
-            &roots.value(states),
-            jeffreys,
-        ))
-    }
-
     /// Whether this value is below `incumbent` by more than comparing the two can round by
     /// ([`ObjectiveAccumulation::between_endpoints`]). Two starts that certify one mode differ in
     /// `f` only by rounding, and inside that band a comparison would choose on noise.
@@ -258,8 +234,6 @@ pub(crate) fn fold_crossing_seed(
     Some(ConstrainedWarmStart {
         rho: rho_current.clone(),
         block_beta,
-        active_sets: vec![None; blocks],
-        cached_inner: None,
     })
 }
 

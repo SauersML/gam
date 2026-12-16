@@ -909,7 +909,6 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
     options: &BlockwiseFitOptions,
     mut states: Vec<ParameterBlockState>,
     penalty_roots: &BlockPenaltyRoots,
-    objective_state: crate::assembly::InnerObjectiveState,
 ) -> Result<BlockwiseInnerResult, CustomFamilyError> {
     use gam_problem::JointNewtonTerminalReason as Reason;
     let inner_tol = options.inner_tol;
@@ -1430,31 +1429,14 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
 
     // ---- the result at the last iterate
     let block_constraints = collect_block_linear_constraints(family, &states, specs)?;
-    let active_sets = match assemble_joint_linear_constraints(&block_constraints, &ranges, total_p)?
-    {
-        Some(constraints) => scatter_joint_active_set(
-            &canonical_accepted_active_rows(&constraints, &flatten_state_betas(&states, specs))?,
-            &block_constraints,
-        ),
-        None => vec![None; specs.len()],
-    };
-    let active_constraints = assemble_active_constraint_block(
-        &block_constraints,
-        &crate::blockwise_solve::widen_active_sets_to_tight_face(
-            &block_constraints,
-            &states,
-            &active_sets,
-        )?,
-        &ranges,
-        total_p,
-    )
-    .map(Arc::new);
-    let stationarity = apply_joint_block_penalty(
-        &ranges,
-        &s_lambdas,
-        &flatten_state_betas(&states, specs),
-        joint_bundle,
-    ) - &kkt_gradient;
+    let beta = flatten_state_betas(&states, specs);
+    let active_constraints =
+        match assemble_joint_linear_constraints(&block_constraints, &ranges, total_p)? {
+            Some(constraints) => tight_face(&constraints, &beta)?.map(Arc::new),
+            None => None,
+        };
+    let stationarity =
+        apply_joint_block_penalty(&ranges, &s_lambdas, &beta, joint_bundle) - &kkt_gradient;
     let converged = certified.is_some();
     if let Some(gam_problem::InnerConvergenceTerminalState::JointNewton {
         resolvable_negative_curvature,
@@ -1473,7 +1455,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
     let mut kkt_residual = None;
     let mut terminal_carrying_block = None;
     if let Some(residual_tol) = certified {
-        let active_rows: usize = active_sets.iter().flatten().map(Vec::len).sum();
+        let active_rows = active_constraints.as_ref().map_or(0, |face| face.a.nrows());
         kkt_residual = Some(
             exact_newton_joint_kkt_residual_for_ift(stationarity, &states, &block_constraints)?
                 .with_metadata(residual_tol, total_p.saturating_sub(active_rows)),
@@ -1496,7 +1478,6 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         }),
         block_states: states,
         terminal_working_sets: eval.map(|eval| eval.blockworking_sets),
-        active_sets: normalize_active_sets(active_sets),
         log_likelihood,
         penalty_value: penalty.value,
         objective: PenalizedObjective::new(
@@ -1513,6 +1494,5 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         terminal_carrying_block,
         kkt_residual,
         active_constraints,
-        objective_state,
     })
 }

@@ -2753,7 +2753,7 @@ fn profiled_theta_hvp_outer_hessian_matches_fd_of_gradient_psi_and_mixed() {
         // the ψ outer gradient. NOTE: `evaluate_custom_family_joint_hyper` runs
         // the inner solve at `max(outer_tol, 1e-10)` (the
         // DIRECT_JOINT_HYPER_INNER_TOL_FLOOR in
-        // `derivative_quality_options_and_warm_start`), so requesting a tiny
+        // `derivative_quality_options`), so requesting a tiny
         // `inner_tol` alone is silently clamped UP to the *default* `outer_tol`
         // (1e-5) — five orders of magnitude looser than intended, at which the
         // near-singular matern H (log|H|≈13) amplifies the β-response KKT term

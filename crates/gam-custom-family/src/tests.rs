@@ -581,7 +581,6 @@ pub(crate) fn joint_outer_gradient_uses_projected_trace_for_rank_deficient_penal
         terminal_working_sets: None,
         terminal_likelihood_score: None,
         objective: PenalizedObjective::default(),
-        active_sets: vec![None],
         log_likelihood: 0.0,
         penalty_value: 0.5 * beta.dot(&fast_av(&s_lambda, &beta)),
         cycles: 1,
@@ -592,7 +591,6 @@ pub(crate) fn joint_outer_gradient_uses_projected_trace_for_rank_deficient_penal
         joint_workspace: None,
         kkt_residual: None,
         active_constraints: None,
-        objective_state: crate::assembly::InnerObjectiveState::unaugmented(&[rho.clone()], None),
     };
     let per_block = vec![rho.clone()];
     let options = BlockwiseFitOptions {
@@ -716,7 +714,6 @@ pub(crate) fn joint_outer_gradient_projected_trace_drops_joint_null() {
         terminal_working_sets: None,
         terminal_likelihood_score: None,
         objective: PenalizedObjective::default(),
-        active_sets: vec![None],
         log_likelihood: 0.0,
         penalty_value: 0.5 * beta.dot(&fast_av(&s_lambda, &beta)),
         cycles: 1,
@@ -727,7 +724,6 @@ pub(crate) fn joint_outer_gradient_projected_trace_drops_joint_null() {
         joint_workspace: None,
         kkt_residual: None,
         active_constraints: None,
-        objective_state: crate::assembly::InnerObjectiveState::unaugmented(&[rho.clone()], None),
     };
     let per_block = vec![rho.clone()];
     let options = BlockwiseFitOptions {
@@ -835,7 +831,6 @@ pub(crate) fn large_scale_rho_scan_joint_outer_evaluate_is_projection_invariant(
             terminal_working_sets: None,
             terminal_likelihood_score: None,
             objective: PenalizedObjective::default(),
-            active_sets: vec![None],
             log_likelihood: 0.0,
             penalty_value: 0.5 * lam * beta.dot(&fast_av(&s_unit, &beta)),
             cycles: 1,
@@ -846,10 +841,6 @@ pub(crate) fn large_scale_rho_scan_joint_outer_evaluate_is_projection_invariant(
             joint_workspace: None,
             kkt_residual: None,
             active_constraints: None,
-            objective_state: crate::assembly::InnerObjectiveState::unaugmented(
-                &[rho.clone()],
-                None,
-            ),
         };
         let per_block = vec![rho.clone()];
         let options = BlockwiseFitOptions {
@@ -1161,7 +1152,6 @@ pub(crate) fn large_scale_multiblock_outer_gradient_with_realistic_drift_is_boun
         terminal_working_sets: None,
         terminal_likelihood_score: None,
         objective: PenalizedObjective::default(),
-        active_sets: vec![None, None, None],
         log_likelihood: 0.0,
         penalty_value: 0.5
             * (lams[0]
@@ -1192,7 +1182,6 @@ pub(crate) fn large_scale_multiblock_outer_gradient_with_realistic_drift_is_boun
         joint_workspace: None,
         kkt_residual: None,
         active_constraints: None,
-        objective_state: crate::assembly::InnerObjectiveState::unaugmented(&per_block, None),
     };
 
     let options = BlockwiseFitOptions {
@@ -1286,8 +1275,7 @@ pub(crate) fn direct_joint_hyper_never_loosens_caller_inner_tolerance() {
         inner_max_cycles: 100,
         ..BlockwiseFitOptions::default()
     };
-    let (eval_options, strict_warm_start) =
-        derivative_quality_options_and_warm_start(&options, None, true);
+    let eval_options = derivative_quality_options(&options, true);
 
     assert_eq!(
         eval_options.inner_tol, options.inner_tol,
@@ -1296,9 +1284,8 @@ pub(crate) fn direct_joint_hyper_never_loosens_caller_inner_tolerance() {
     // A budget is not a tolerance: carrying ψ derivatives leaves the caller's
     // cycle budget exactly as given (#2695).
     assert_eq!(eval_options.inner_max_cycles, options.inner_max_cycles);
-    assert!(strict_warm_start.is_none());
 
-    let (rho_default, _) = derivative_quality_options_and_warm_start(&options, None, false);
+    let rho_default = derivative_quality_options(&options, false);
     assert_eq!(
         rho_default.inner_tol, options.inner_tol,
         "rho-only exact joint-hyper evaluation must preserve its inner surface"
@@ -1310,11 +1297,11 @@ pub(crate) fn direct_joint_hyper_never_loosens_caller_inner_tolerance() {
         inner_max_cycles: 100,
         ..BlockwiseFitOptions::default()
     };
-    let (tightened, _) = derivative_quality_options_and_warm_start(&outer_is_stricter, None, true);
+    let tightened = derivative_quality_options(&outer_is_stricter, true);
     assert_eq!(tightened.inner_tol, outer_is_stricter.outer_tol);
     assert_eq!(tightened.inner_max_cycles, outer_is_stricter.inner_max_cycles);
 
-    let (rho_only, _) = derivative_quality_options_and_warm_start(&outer_is_stricter, None, false);
+    let rho_only = derivative_quality_options(&outer_is_stricter, false);
     assert_eq!(rho_only.inner_tol, outer_is_stricter.inner_tol);
     assert_eq!(
         rho_only.inner_max_cycles,
@@ -1327,7 +1314,7 @@ pub(crate) fn direct_joint_hyper_never_loosens_caller_inner_tolerance() {
         inner_max_cycles: 100,
         ..BlockwiseFitOptions::default()
     };
-    let (preserved, _) = derivative_quality_options_and_warm_start(&explicitly_tight, None, true);
+    let preserved = derivative_quality_options(&explicitly_tight, true);
     assert_eq!(preserved.inner_tol, explicitly_tight.inner_tol);
     // Same one-way rule as above: an already-strict inner tolerance and the
     // caller's cycle budget are carried through untouched.
@@ -1344,8 +1331,7 @@ pub(crate) fn exact_spatial_joint_hyper_never_loosens_inner_tolerance() {
     };
     let spatial_outer_tol = 1e-4;
     let eval_input = joint_hyper_options_for_outer_tolerance(&options, spatial_outer_tol);
-    let (eval_options, strict_warm_start) =
-        derivative_quality_options_and_warm_start(&eval_input, None, true);
+    let eval_options = derivative_quality_options(&eval_input, true);
 
     assert_eq!(eval_options.outer_tol, spatial_outer_tol);
     assert_eq!(
@@ -1353,7 +1339,6 @@ pub(crate) fn exact_spatial_joint_hyper_never_loosens_inner_tolerance() {
         "spatial optimization may set its own outer target but may not degrade coefficient stationarity"
     );
     assert_eq!(eval_options.inner_max_cycles, options.inner_max_cycles);
-    assert!(strict_warm_start.is_none());
 }
 
 pub(crate) fn outerobjective_andgradient<F: CustomFamily + Clone + Send + Sync + 'static>(
@@ -2447,15 +2432,12 @@ pub(crate) fn screened_outer_warm_start_reuses_any_matching_rho_dimension() {
     let cache = Some(ConstrainedWarmStart {
         rho: array![0.0, -0.5],
         block_beta: vec![array![1.0, -1.0]],
-        active_sets: vec![None],
-        cached_inner: None,
     });
 
     let retained = screened_outer_warm_start(cache.as_ref(), &rho_far)
         .expect("matching-dimension warm starts should remain reusable");
     assert_eq!(retained.rho, array![0.0, -0.5]);
     assert_eq!(retained.block_beta[0], array![1.0, -1.0]);
-    assert_eq!(retained.active_sets[0], None);
 }
 
 #[test]
@@ -2481,8 +2463,6 @@ pub(crate) fn cached_beta_warm_start_splits_blocks_and_validates_shape() {
         .expect("matching beta");
     assert_eq!(warm.rho.len(), 4);
     assert_eq!(warm.block_beta, vec![array![1., 2.], array![3., 4., 5.]]);
-    assert_eq!(warm.active_sets, vec![None, None]);
-    assert!(warm.cached_inner.is_none());
 
     let err = match constrained_warm_start_from_cached_beta(4, &specs, &array![1., 2., 3.]) {
         Ok(_) => panic!("wrong beta length should be rejected"),
@@ -2555,7 +2535,6 @@ pub(crate) fn custom_outer_state_reset_preserves_seeded_cached_beta() {
         .expect("reset should restore cached beta seed");
     assert_eq!(warm.rho.len(), 1);
     assert_eq!(warm.block_beta, vec![array![4.0, -2.0]]);
-    assert!(warm.cached_inner.is_none());
 }
 
 #[test]
@@ -2563,8 +2542,6 @@ pub(crate) fn custom_outer_state_reset_preserves_existing_persistent_warm_start(
     let persistent = ConstrainedWarmStart {
         rho: array![0.25],
         block_beta: vec![array![1.0, 2.0]],
-        active_sets: vec![None],
-        cached_inner: None,
     };
     let mut state = CustomOuterState::new(Some(persistent.clone()));
 
@@ -2585,8 +2562,6 @@ pub(crate) fn public_warm_start_compatibility_checks_rho_dimension() {
         inner: ConstrainedWarmStart {
             rho: array![0.0, -0.5],
             block_beta: vec![array![1.0, -1.0]],
-            active_sets: vec![None],
-            cached_inner: None,
         },
     };
 
@@ -4567,10 +4542,10 @@ fn cached_mode_is_corrected_when_the_requested_accuracy_tightens_979() {
     assert!(tight.converged);
     assert!(residual(&tight) < 1e-10, "residual={}", residual(&tight));
     let tight_warm = constrained_warm_start_from_inner(&rho, &tight);
-    let reused = inner_blockwise_fit(&family, &specs, &[rho], &loose_options, Some(&tight_warm))
-        .expect("a tighter mode remains reusable for a looser request");
-    assert_eq!(reused.block_states[0].beta, tight.block_states[0].beta);
-    assert_eq!(reused.solved_inner_tol, tight_options.inner_tol);
+    let restarted = inner_blockwise_fit(&family, &specs, &[rho], &tight_options, Some(&tight_warm))
+        .expect("a solve started at its own mode");
+    assert_eq!(restarted.cycles, 0, "the first cycle certifies the mode it starts at");
+    assert_eq!(restarted.block_states[0].beta, tight.block_states[0].beta);
 }
 
 pub(crate) fn jeffreys_seam_spec(p: usize) -> ParameterBlockSpec {
@@ -5385,8 +5360,6 @@ fn infeasible_warm_seed_is_seated_inside_this_evaluations_constraints_2714() {
     let seed_at = |beta: f64| ConstrainedWarmStart {
         rho: Array1::zeros(0),
         block_beta: vec![array![beta]],
-        active_sets: vec![None],
-        cached_inner: None,
     };
 
     // A seed three units outside the set: the solve must start inside it and
@@ -6722,179 +6695,6 @@ pub(crate) fn one_step_returned_saddle_specs_with_outer_coordinate() -> Vec<Para
 }
 
 #[test]
-pub(crate) fn fresh_exact_mode_curvature_certificate_detects_returned_strict_saddle() {
-    let family = OneStepReturnedSaddleFamily::new(0.125);
-    let specs = one_step_returned_saddle_specs();
-    let options = BlockwiseFitOptions::default();
-    let ranges = block_param_ranges(&specs);
-    let s_lambdas = vec![Array2::zeros((1, 1)), Array2::zeros((1, 1))];
-    let at_start = vec![
-        ParameterBlockState {
-            beta: array![0.0],
-            eta: array![0.0],
-        },
-        ParameterBlockState {
-            beta: array![0.0],
-            eta: array![0.0],
-        },
-    ];
-    let start_certificate = exact_joint_mode_curvature_certificate(
-        &family,
-        &at_start,
-        &specs,
-        &options,
-        &ranges,
-        &s_lambdas,
-        None,
-        2,
-        None,
-    )
-    .expect("positive-curvature start should be certifiable");
-    assert!(start_certificate.workspace.is_some());
-    assert!(!start_certificate.has_resolvable_negative_curvature());
-
-    let at_returned_beta = vec![
-        ParameterBlockState {
-            beta: array![family.target],
-            eta: array![family.target],
-        },
-        ParameterBlockState {
-            beta: array![0.0],
-            eta: array![0.0],
-        },
-    ];
-    let returned_certificate = exact_joint_mode_curvature_certificate(
-        &family,
-        &at_returned_beta,
-        &specs,
-        &options,
-        &ranges,
-        &s_lambdas,
-        None,
-        2,
-        None,
-    )
-    .expect("returned strict saddle should produce an honest certificate");
-    assert!(returned_certificate.workspace.is_some());
-    assert!(returned_certificate.has_resolvable_negative_curvature());
-    assert_eq!(returned_certificate.minimum_whitened_eigenvalue, -1.0);
-}
-
-/// gam#2695 item 4: a tight row that carries a ZERO KKT multiplier bounds the mode to a
-/// half-space, so nulling it hides a saddle the mode can descend into.
-///
-/// The fixture is the planted returned saddle above: at `β = (target, 0)` the joint Hessian is
-/// `diag(1, −1)` and the gradient is exactly zero, so the point is first-order stationary with a
-/// strict descent direction along `y`. Add the row `y ≥ 0`. It is tight there, and because the
-/// gradient is zero it carries no multiplier: it touches the mode without blocking it, and the
-/// critical cone is the half-space `{d : d_y ≥ 0}`, which contains the descent direction.
-///
-/// The multipliers keep the row off the face, and the certificate reports the exact planted
-/// curvature `−1`.
-#[test]
-pub(crate) fn a_zero_multiplier_tight_row_does_not_hide_a_returned_saddle_2695() {
-    let family = OneStepReturnedSaddleFamily::new(0.125);
-    let specs = one_step_returned_saddle_specs();
-    let options = BlockwiseFitOptions::default();
-    let ranges = block_param_ranges(&specs);
-    let s_lambdas = vec![Array2::zeros((1, 1)), Array2::zeros((1, 1))];
-    let at_returned_beta = vec![
-        ParameterBlockState {
-            beta: array![family.target],
-            eta: array![family.target],
-        },
-        ParameterBlockState {
-            beta: array![0.0],
-            eta: array![0.0],
-        },
-    ];
-    // `y ≥ 0` over the joint coefficients `[x, y]`, tight at the returned point.
-    let tight_face = ActiveLinearConstraintBlock {
-        a: array![[0.0, 1.0]],
-    };
-    let on_the_positive_multiplier_face = exact_joint_mode_curvature_certificate(
-        &family,
-        &at_returned_beta,
-        &specs,
-        &options,
-        &ranges,
-        &s_lambdas,
-        None,
-        2,
-        Some(&tight_face),
-    )
-    .expect("the positive-multiplier certificate is formed");
-    assert!(
-        on_the_positive_multiplier_face.has_resolvable_negative_curvature(),
-        "the saddle the half-space admits is reported: lambda_min={:.6e}, floor={:.6e}",
-        on_the_positive_multiplier_face.minimum_whitened_eigenvalue,
-        on_the_positive_multiplier_face.numerical_floor,
-    );
-    assert_eq!(
-        on_the_positive_multiplier_face.minimum_whitened_eigenvalue, -1.0,
-        "the planted curvature is reported exactly, not a projection of it",
-    );
-}
-
-/// gam#2695 item 4, the other side: a tight row that DOES carry a positive multiplier stays on
-/// the certified face, so curvature normal to it is not counted against the mode.
-///
-/// The row here is `x ≥ target + 0.05`, evaluated at `x = target + 0.05` so that it is tight AND
-/// carries the gradient. The fixture's score is `∂ℓ/∂x = −(x − target)`, so the objective's own
-/// gradient is `∇E = (x − target, 0) = (0.05, 0)`: it points along the row's normal with a
-/// positive coefficient, and that coefficient IS the KKT multiplier. The row is therefore kept and
-/// the `x` direction nulled. The remaining tangent is `y`, whose curvature there is
-/// `shape = −1 + 2·0.05²/target² = −0.68` at `target = 0.125`, so the certificate must still report a
-/// saddle — read from the tangent, not from the nulled normal. The point of the pair is that the
-/// face is chosen by the multiplier, not by the verdict it produces.
-#[test]
-pub(crate) fn a_positive_multiplier_tight_row_stays_on_the_certified_face_2695() {
-    let family = OneStepReturnedSaddleFamily::new(0.125);
-    let specs = one_step_returned_saddle_specs();
-    let options = BlockwiseFitOptions::default();
-    let ranges = block_param_ranges(&specs);
-    let s_lambdas = vec![Array2::zeros((1, 1)), Array2::zeros((1, 1))];
-    let displaced_x = family.target + 0.05;
-    let off_the_target = vec![
-        ParameterBlockState {
-            beta: array![displaced_x],
-            eta: array![displaced_x],
-        },
-        ParameterBlockState {
-            beta: array![0.0],
-            eta: array![0.0],
-        },
-    ];
-    // `x ≥ target + 0.05`, tight at this point, and carrying the whole gradient.
-    let tight_face = ActiveLinearConstraintBlock {
-        a: array![[1.0, 0.0]],
-    };
-    let certificate = exact_joint_mode_curvature_certificate(
-        &family,
-        &off_the_target,
-        &specs,
-        &options,
-        &ranges,
-        &s_lambdas,
-        None,
-        2,
-        Some(&tight_face),
-    )
-    .expect("the positive-multiplier certificate is formed");
-    assert_eq!(
-        crate::blockwise_solve::positive_multiplier_face(&tight_face.a, &array![0.05, 0.0]),
-        Some(vec![0]),
-        "a row carrying the gradient is on the certified face",
-    );
-    assert!(
-        certificate.has_resolvable_negative_curvature(),
-        "the remaining tangent's own curvature is reported: lambda_min={:.6e}, floor={:.6e}",
-        certificate.minimum_whitened_eigenvalue,
-        certificate.numerical_floor,
-    );
-}
-
-#[test]
 pub(crate) fn joint_newton_rejects_one_step_stationary_strict_saddle_at_returned_beta() {
     let family = OneStepReturnedSaddleFamily::new(0.125);
     let specs = one_step_returned_saddle_specs();
@@ -7060,20 +6860,6 @@ pub(crate) fn joint_newton_recovers_from_returned_strict_saddle_with_remaining_c
         (y.abs() - std::f64::consts::FRAC_1_SQRT_2).abs() <= 1.0e-8,
         "y={y}",
     );
-
-    let certificate = exact_joint_mode_curvature_certificate(
-        &family,
-        &result.block_states,
-        &specs,
-        &options,
-        &block_param_ranges(&specs),
-        &result.s_lambdas,
-        None,
-        2,
-        None,
-    )
-    .expect("recovered local minimum should have certifiable exact curvature");
-    assert!(!certificate.has_resolvable_negative_curvature());
 }
 
 /// #2627: past the cycle budget the solve certifies and never steps. With an
@@ -8079,7 +7865,6 @@ mod joint_hessian_drift_fd_979;
 
 mod residual_summand_floor_2976;
 mod walk_endpoint_mode_2627;
-mod warm_start_retention_2996;
 
 // ── `D_β H_Φ`: the Jeffreys curvature's own β-drift (#2765) ─────────────────
 //

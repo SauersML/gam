@@ -141,21 +141,6 @@ pub(crate) fn add_labeled_rho_prior_to_outer_eval(
     Ok(result)
 }
 
-pub(crate) fn physical_warm_start_for_labeled(
-    warm_start: Option<&ConstrainedWarmStart>,
-    physical_rho: &Array1<f64>,
-    layout: &PenaltyLabelLayout,
-) -> Option<ConstrainedWarmStart> {
-    if !layout.physical_rho_requires_remap() {
-        return None;
-    }
-    warm_start.map(|seed| {
-        let mut physical_seed = seed.clone();
-        physical_seed.rho = physical_rho.clone();
-        physical_seed
-    })
-}
-
 pub(crate) fn pullback_labeled_outer_eval(
     mut result: OuterObjectiveEvalResult,
     rho: &Array1<f64>,
@@ -229,14 +214,13 @@ pub(crate) fn correct_labeled_mode<F: CustomFamily + Clone + Send + Sync + 'stat
 ) -> Result<(BlockwiseInnerResult, ConstrainedWarmStart), CustomFamilyError> {
     let physical_rho = expand_labeled_log_lambdas(rho, layout)?;
     let per_block = split_log_lambdas(&physical_rho, &layout.penalty_counts)?;
-    let physical_warm_start = physical_warm_start_for_labeled(warm_start, &physical_rho, layout);
     let labeled_options = labeled_options_for_rho(options, specs, layout, rho)?;
     let inner = inner_blockwise_fit(
         family,
         specs,
         &per_block,
         labeled_options.as_ref(),
-        physical_warm_start.as_ref().or(warm_start),
+        warm_start,
     )?;
     if !inner.converged {
         return Err(inner_solve_not_converged_error(
@@ -252,8 +236,7 @@ pub(crate) fn correct_labeled_mode<F: CustomFamily + Clone + Send + Sync + 'stat
         0.0,
         "continuation coefficient corrector",
     )?;
-    let mut warm_start = constrained_warm_start_from_inner(&physical_rho, &inner);
-    warm_start.rho = rho.clone();
+    let warm_start = constrained_warm_start_from_inner(rho, &inner);
     Ok((inner, warm_start))
 }
 
@@ -583,112 +566,6 @@ pub(crate) fn assemble_joint_linear_constraints(
     }
     Ok(Some(ConstraintSet::block_diagonal(placed, total_p)?))
 }
-pub(crate) fn scatter_joint_active_set(
-    joint_active: &[usize],
-    block_constraints: &[Option<ConstraintSet>],
-) -> Vec<Option<Vec<usize>>> {
-    let mut per_block = Vec::with_capacity(block_constraints.len());
-    let mut offset = 0usize;
-    for constraints_opt in block_constraints {
-        let rows = constraints_opt.as_ref().map_or(0, ConstraintSet::nrows);
-        if rows == 0 {
-            per_block.push(None);
-            continue;
-        }
-        let mut local = joint_active
-            .iter()
-            .copied()
-            .filter(|&idx| idx >= offset && idx < offset + rows)
-            .map(|idx| idx - offset)
-            .collect::<Vec<_>>();
-        offset += rows;
-        local.sort_unstable();
-        local.dedup();
-        per_block.push(Some(local));
-    }
-    per_block
-}
-
-/// Assemble the **active rows** of the joint linear inequality constraint
-/// matrix into a single `(k_active × total_p)` block, suitable for the
-/// unified evaluator's constraint-aware kernel.
-///
-/// Inputs:
-/// * `block_constraints`: per-block dense `LinearInequalityConstraints`
-///   (the family's full inequality system per block, output of
-///   `collect_block_linear_constraints`).
-/// * `block_active_sets`: per-block indices of rows currently active
-///   (output of the joint Newton's QP solver / `cached_active_sets`).
-/// * `ranges`: per-block column ranges within the joint β.
-/// * `total_p`: sum of block widths.
-///
-/// Returns `None` when no block has any active constraints — the caller
-/// can then skip the constraint-aware kernel entirely.
-/// Widen per-block QP-recorded active sets to the full NUMERICALLY-TIGHT face
-/// at the current per-block β (gam#979).
-///
-/// At a degenerate binding vertex the QP can leave a row with scaled slack
-/// inside the primal-feasibility band OUT of its recorded active set (a
-/// phantom-dual / zero-multiplier omission). Such a row is on the active face
-/// all the same: every mode-geometry consumer — the Laplace tangent of the
-/// curvature certificate, the active-face logdet of the LAML value, the
-/// constrained covariance — must null it, or the face tangent over-counts free
-/// directions and curvature normal to the near-tight row leaks in as a phantom
-/// indefiniteness (the measured survival marginal-slope terminal: tangent
-/// min_eig=−1.09 on a 22-dim tangent whose true tight face is smaller, so the
-/// certified constrained mode is refused as "no Laplace mode"). The union is
-/// per block: the caller's recorded rows plus every finite-bound row whose
-/// scaled slack `(a·β−b)/‖a‖` is below `ACTIVE_SET_PRIMAL_FEASIBILITY_TOL`,
-/// ascending and deduplicated.
-pub(crate) fn widen_active_sets_to_tight_face(
-    block_constraints: &[Option<ConstraintSet>],
-    states: &[ParameterBlockState],
-    cached_active_sets: &[Option<Vec<usize>>],
-) -> Result<Vec<Option<Vec<usize>>>, CustomFamilyError> {
-    let feasibility_tol = gam_solve::active_set::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL;
-    let mut tight_active_sets: Vec<Option<Vec<usize>>> =
-        Vec::with_capacity(block_constraints.len());
-    for (block_idx, constraints_opt) in block_constraints.iter().enumerate() {
-        let Some(constraints) = constraints_opt else {
-            tight_active_sets.push(None);
-            continue;
-        };
-        let block_values = constraints.values(states[block_idx].beta.view())?;
-        let mut rows: Vec<usize> = cached_active_sets
-            .get(block_idx)
-            .and_then(|active| active.clone())
-            .unwrap_or_default();
-        let norms = constraints.all_row_norms();
-        let bounds = constraints.all_bounds();
-        let mut recorded = vec![false; constraints.nrows()];
-        for &row in &rows {
-            if row < recorded.len() {
-                recorded[row] = true;
-            }
-        }
-        for row in 0..constraints.nrows() {
-            if recorded[row] {
-                continue;
-            }
-            let norm = norms[row];
-            if !(norm.is_finite() && norm > 0.0) {
-                continue;
-            }
-            let bound = bounds[row];
-            if bound == f64::NEG_INFINITY {
-                continue;
-            }
-            if (block_values[row] - bound) / norm < feasibility_tol {
-                rows.push(row);
-            }
-        }
-        rows.sort_unstable();
-        rows.dedup();
-        tight_active_sets.push((!rows.is_empty()).then_some(rows));
-    }
-    Ok(tight_active_sets)
-}
-
 /// The rows of a tight face that carry a POSITIVE KKT multiplier at this mode (gam#2695).
 ///
 /// At a KKT point of `min E` on `Aβ ≥ b` the objective's gradient is a nonnegative combination
@@ -732,78 +609,6 @@ pub(crate) fn positive_multiplier_face(
     face.sort_unstable();
     face.dedup();
     Some(face)
-}
-
-pub(crate) fn assemble_active_constraint_block(
-    block_constraints: &[Option<ConstraintSet>],
-    block_active_sets: &[Option<Vec<usize>>],
-    ranges: &[(usize, usize)],
-    total_p: usize,
-) -> Option<ActiveLinearConstraintBlock> {
-    if block_constraints.len() != ranges.len() || block_active_sets.len() != ranges.len() {
-        return None;
-    }
-    let mut active_per_block: Vec<(usize, &[usize], &ConstraintSet)> = Vec::new();
-    let mut total_active = 0usize;
-    for (b, (range, (constraints_opt, active_opt))) in ranges
-        .iter()
-        .zip(block_constraints.iter().zip(block_active_sets.iter()))
-        .enumerate()
-    {
-        let Some(constraints) = constraints_opt else {
-            continue;
-        };
-        let Some(active) = active_opt else {
-            continue;
-        };
-        if active.is_empty() {
-            continue;
-        }
-        if constraints.ncols() != range.1 - range.0 {
-            return None;
-        }
-        if !active.iter().all(|&r| r < constraints.nrows()) {
-            return None;
-        }
-        total_active += active.len();
-        active_per_block.push((b, active.as_slice(), constraints));
-    }
-    if total_active == 0 {
-        return None;
-    }
-    let mut a = ndarray::Array2::<f64>::zeros((total_active, total_p));
-    let mut out_row = 0usize;
-    for (b_idx, active, constraints) in active_per_block {
-        let (start, end) = ranges[b_idx];
-        let block_p = end - start;
-        let gathered = constraints.gather_rows(active).ok()?;
-        for (gathered_row, _) in active.iter().enumerate() {
-            for col in 0..block_p {
-                a[[out_row, start + col]] = gathered.a[[gathered_row, col]];
-            }
-            out_row += 1;
-        }
-    }
-    Some(ActiveLinearConstraintBlock { a })
-}
-
-pub(crate) fn normalize_active_set(mut active_set: Vec<usize>) -> Option<Vec<usize>> {
-    active_set.sort_unstable();
-    active_set.dedup();
-    if active_set.is_empty() {
-        None
-    } else {
-        Some(active_set)
-    }
-}
-
-pub(crate) fn normalize_active_sets(
-    active_sets: Vec<Option<Vec<usize>>>,
-) -> Vec<Option<Vec<usize>>> {
-    active_sets
-        .into_iter()
-        .map(|active_set| active_set.and_then(normalize_active_set))
-        .collect()
 }
 
 /// Whether `beta` satisfies `constraints` to the active-set solver's own contract

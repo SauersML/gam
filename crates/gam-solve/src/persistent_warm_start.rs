@@ -42,7 +42,7 @@ pub fn cache_schema_tag() -> String {
     // under the old layouts so a mixed-schema store never aliases a legacy
     // payload into the new artifact reader (and vice versa).
     // v4 records coefficient-solve accuracy; older entries cannot certify it.
-    // v5 drops the determinants from the block record.
+    // v5 keeps only ρ and the coefficients in the block record.
     "schema3-unified-fingerprinter-v5".to_string()
 }
 
@@ -66,40 +66,6 @@ pub struct PersistentWarmStartRecord {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PersistentBlockInnerSummary {
-    pub solved_inner_tol: f64,
-    pub log_likelihood: f64,
-    pub penalty_value: f64,
-    pub cycles: usize,
-    pub converged: bool,
-    /// Per-block `log λ` this mode was solved at, in block order (#2615).
-    ///
-    /// The record's own `rho` is the OPTIMIZER's coordinate vector, which for a
-    /// labeled / joint-penalty family is neither the per-block strengths nor
-    /// split into them — so it cannot serve as the reuse key. A cached Laplace
-    /// mode replayed at a different smoothing state is a criterion evaluated at
-    /// one ρ and reported at another; the state therefore travels with the mode.
-    pub block_log_lambdas: Vec<Vec<f64>>,
-    /// Joint-bundle `log λ` this mode was solved at; empty for a family that
-    /// declares no joint penalties (#2615).
-    pub joint_log_lambdas: Vec<f64>,
-}
-
-impl PersistentBlockInnerSummary {
-    fn is_valid(&self) -> bool {
-        self.solved_inner_tol.is_finite()
-            && self.solved_inner_tol >= 0.0
-            && self.log_likelihood.is_finite()
-            && self.penalty_value.is_finite()
-            && self
-                .block_log_lambdas
-                .iter()
-                .all(|block| block.iter().all(|v| v.is_finite()))
-            && self.joint_log_lambdas.iter().all(|v| v.is_finite())
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PersistentBlockWarmStartRecord {
     pub version: u32,
     pub key: String,
@@ -111,9 +77,6 @@ pub struct PersistentBlockWarmStartRecord {
     pub block_dims: Vec<usize>,
     pub rho: Vec<f64>,
     pub block_beta: Vec<Vec<f64>>,
-    pub active_sets: Vec<Option<Vec<usize>>>,
-    #[serde(default)]
-    pub inner: Option<PersistentBlockInnerSummary>,
 }
 
 impl PersistentBlockWarmStartRecord {
@@ -135,8 +98,6 @@ impl PersistentBlockWarmStartRecord {
             block_dims,
             rho: Vec::new(),
             block_beta: Vec::new(),
-            active_sets: Vec::new(),
-            inner: None,
         }
     }
 
@@ -167,8 +128,6 @@ impl PersistentBlockWarmStartRecord {
                 .iter()
                 .zip(block_dims.iter())
                 .all(|(beta, dim)| beta.len() == *dim && beta.iter().all(|v| v.is_finite()))
-            && self.active_sets.len() == block_dims.len()
-            && self.inner.as_ref().is_none_or(|inner| inner.is_valid())
     }
 }
 
