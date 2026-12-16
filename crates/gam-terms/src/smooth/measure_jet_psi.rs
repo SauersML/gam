@@ -241,11 +241,5 @@ pub fn set_single_term_measure_jet_psi_dials(
     let SmoothBasisSpec::MeasureJet { spec: mj, .. } = &mut term.basis else {
         crate::bail_invalid_estim!("measure-jet ψ write-back targeted a non-measure-jet term");
     };
-    let length_scale = mj.length_scale;
-    let changed = apply_measure_jet_psi(mj, psi)?;
-    // The other dial, α, moves only the penalty.
-    if mj.length_scale != length_scale {
-        term.mark_design_moved();
-    }
-    Ok(changed)
+    apply_measure_jet_psi(mj, psi)
 }

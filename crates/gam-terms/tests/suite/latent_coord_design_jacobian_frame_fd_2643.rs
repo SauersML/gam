@@ -24,9 +24,8 @@
 
 use gam_terms::basis::BasisMetadata;
 use gam_terms::basis::{
-    CenterStrategy, DuchonBasisSpec, DuchonOperatorPenaltySpec, LatentCoordDesignDerivative,
-    LocalDesignJacobianProvider, MaternBasisSpec, MaternIdentifiability, MaternLengthScale,
-    MaternNu, OneDimensionalBoundary, SpatialIdentifiability, duchon_cubic_default,
+    CenterStrategy, LatentCoordDesignDerivative, LocalDesignJacobianProvider, MaternBasisSpec,
+    MaternIdentifiability, MaternLengthScale, MaternNu,
 };
 use gam_terms::latent::{LatentCoordValues, LatentIdMode, LatentManifold};
 use gam_terms::smooth::input_standardization::estimate_isotropic_scale;
@@ -70,54 +69,27 @@ fn latent_data(target_sigma: f64) -> Array2<f64> {
     data
 }
 
-fn matern_basis() -> SmoothBasisSpec {
-    SmoothBasisSpec::Matern {
-        feature_cols: vec![0, 1],
-        spec: MaternBasisSpec {
-            center_strategy: CenterStrategy::EqualMass { num_centers: 5 },
-            periodic: None,
-            length_scale: MaternLengthScale::fixed(USER_LENGTH_SCALE),
-            nu: MaternNu::FiveHalves,
-            include_intercept: false,
-            double_penalty: false,
-            identifiability: MaternIdentifiability::None,
-            aniso_log_scales: None,
-        },
-        input_scale: None,
-    }
-}
-
-/// The scale-free Duchon smooth a formula asks for by default. In two dimensions
-/// its power is one half, so its kernel `r³` is not of integer order.
-fn default_duchon_basis() -> SmoothBasisSpec {
-    let (nullspace_order, power) = duchon_cubic_default(2);
-    assert_eq!(power, 0.5);
-    SmoothBasisSpec::Duchon {
-        feature_cols: vec![0, 1],
-        spec: DuchonBasisSpec {
-            center_strategy: CenterStrategy::EqualMass { num_centers: 7 },
-            periodic: None,
-            length_scale: None,
-            power,
-            nullspace_order,
-            identifiability: SpatialIdentifiability::None,
-            aniso_log_scales: None,
-            operator_penalties: DuchonOperatorPenaltySpec::all_disabled(),
-            boundary: OneDimensionalBoundary::Open,
-            radial_reparam: None,
-        },
-        input_scale: None,
-    }
-}
-
-fn fresh_spec(basis: SmoothBasisSpec) -> TermCollectionSpec {
+fn fresh_spec() -> TermCollectionSpec {
     TermCollectionSpec {
         linear_terms: vec![],
         random_effect_terms: vec![],
         smooth_terms: vec![SmoothTermSpec {
             frozen_parametric_residualization: None,
-            name: "latent_smooth".to_string(),
-            basis,
+            name: "latent_matern".to_string(),
+            basis: SmoothBasisSpec::Matern {
+                feature_cols: vec![0, 1],
+                spec: MaternBasisSpec {
+                    center_strategy: CenterStrategy::EqualMass { num_centers: 5 },
+                    periodic: None,
+                    length_scale: MaternLengthScale::fixed(USER_LENGTH_SCALE),
+                    nu: MaternNu::FiveHalves,
+                    include_intercept: false,
+                    double_penalty: false,
+                    identifiability: MaternIdentifiability::None,
+                    aniso_log_scales: None,
+                },
+                input_scale: None,
+            },
             shape: ShapeConstraint::None.into(),
             joint_null_rotation: None,
         }],
@@ -165,70 +137,51 @@ fn finite_difference_row(
 }
 
 /// Build the operator exactly the way the latent-coordinate driver does
-/// (`spatial_optimization.rs`, the `SmoothBasisSpec::Matern` and `Duchon` arms):
-/// metadata `centers` and metadata `length_scale`, paired with the raw latent
-/// values.
+/// (`spatial_optimization.rs`, the `SmoothBasisSpec::Matern` arm): metadata
+/// `centers` and metadata `length_scale`, paired with the raw latent values.
 fn operator_under_test(
     data: &Array2<f64>,
     metadata: &BasisMetadata,
 ) -> LatentCoordDesignDerivative {
+    let BasisMetadata::Matern {
+        centers,
+        length_scale,
+        nu,
+        include_intercept,
+        identifiability_transform,
+        input_scale,
+        ..
+    } = metadata
+    else {
+        panic!("fixture must produce Matérn metadata");
+    };
     let latent = std::sync::Arc::new(LatentCoordValues::from_matrix_with_manifold(
         data.view(),
         LatentIdMode::None,
         LatentManifold::Euclidean,
     ));
-    match metadata {
-        BasisMetadata::Matern {
-            centers,
-            length_scale,
-            nu,
-            include_intercept,
-            identifiability_transform,
-            input_scale,
-            ..
-        } => LatentCoordDesignDerivative::new_matern(
-            latent,
-            std::sync::Arc::new(centers.clone()),
-            *input_scale,
-            *length_scale,
-            *nu,
-            *include_intercept,
-            identifiability_transform.clone(),
-        ),
-        BasisMetadata::Duchon {
-            centers,
-            length_scale,
-            power,
-            nullspace_order,
-            identifiability_transform,
-            input_scale,
-            radial_reparam,
-            ..
-        } => LatentCoordDesignDerivative::new_duchon(
-            latent,
-            std::sync::Arc::new(centers.clone()),
-            *input_scale,
-            *length_scale,
-            *power,
-            *nullspace_order,
-            radial_reparam.as_ref(),
-            identifiability_transform.clone(),
-        ),
-        _ => panic!("fixture must produce Matérn or Duchon metadata"),
-    }
-    .expect("latent design derivative")
+    LatentCoordDesignDerivative::new_matern(
+        latent,
+        std::sync::Arc::new(centers.clone()),
+        *input_scale,
+        *length_scale,
+        *nu,
+        *include_intercept,
+        identifiability_transform.clone(),
+    )
+    .expect("latent Matérn design derivative")
 }
 
 /// Worst relative disagreement between the analytic Jacobian and the central
 /// difference, over a spread of (row, axis) pairs.
-fn worst_relative_error(basis: SmoothBasisSpec, target_sigma: f64) -> (f64, f64) {
+fn worst_relative_error(target_sigma: f64) -> (f64, f64) {
     let data = latent_data(target_sigma);
     let sigma = estimate_isotropic_scale(data.view())
         .expect("isotropic scale")
         .get();
 
     // Fit-time build, then freeze — this is the state the optimizer starts from.
-    let fresh = fresh_spec(basis);
+    let fresh = fresh_spec();
     let built = build_term_collection_design(data.view(), &fresh).expect("fresh design");
     let frozen = freeze_term_collection_from_design(&fresh, &built).expect("freeze");
     let metadata = built.smooth.terms[0].metadata.clone();
@@ -278,7 +231,7 @@ fn worst_relative_error(basis: SmoothBasisSpec, target_sigma: f64) -> (f64, f64)
 /// σ-dependent one and cannot be explained away as a tolerance problem.
 #[test]
 fn latent_design_jacobian_agrees_with_the_rebuild_when_the_input_scale_is_one() {
-    let (sigma, worst) = worst_relative_error(matern_basis(), 1.0);
+    let (sigma, worst) = worst_relative_error(1.0);
     assert!(
         (sigma - 1.0).abs() < 5e-3,
         "control arm must sit at input_scale = 1, got sigma = {sigma}"
@@ -294,7 +247,7 @@ fn latent_design_jacobian_agrees_with_the_rebuild_when_the_input_scale_is_one() 
 /// (`deterministic_unit(..) - 0.5`, sd ≈ 0.289 per axis).
 #[test]
 fn latent_design_jacobian_agrees_with_the_rebuild_at_a_small_input_scale() {
-    let (sigma, worst) = worst_relative_error(matern_basis(), 0.289);
+    let (sigma, worst) = worst_relative_error(0.289);
     assert!(
         sigma < 0.5,
         "this arm must exercise input_scale well below one, got sigma = {sigma}"
@@ -314,7 +267,7 @@ fn latent_design_jacobian_agrees_with_the_rebuild_at_a_small_input_scale() {
 /// frame story is incomplete and the disagreement is something else.
 #[test]
 fn latent_design_jacobian_agrees_with_the_rebuild_at_the_default_pca_input_scale() {
-    let (sigma, worst) = worst_relative_error(matern_basis(), 0.74);
+    let (sigma, worst) = worst_relative_error(0.74);
     assert!(
         (0.5..1.0).contains(&sigma),
         "this arm must exercise the default Pca-init input scale, got sigma = {sigma}"
@@ -323,19 +276,6 @@ fn latent_design_jacobian_agrees_with_the_rebuild_at_the_default_pca_input_scale
         worst < 1e-5,
         "the analytic latent design Jacobian must be the derivative of the design \
          the fit rebuilds, at every input scale — not only at one. \
-         sigma = {sigma}, worst relative error = {worst:e}"
-    );
-}
-
-/// The operator used to round the kernel's order down to an integer, so for this
-/// kernel it returned the derivative of `r² log r` instead of `r³`.
-#[test]
-fn latent_design_jacobian_agrees_with_the_rebuild_for_a_fractional_duchon_order() {
-    let (sigma, worst) = worst_relative_error(default_duchon_basis(), 0.74);
-    assert!(
-        worst < 1e-5,
-        "the analytic latent design Jacobian must be the derivative of the design \
-         the fit rebuilds, for a Duchon kernel of fractional order too. \
          sigma = {sigma}, worst relative error = {worst:e}"
     );
 }

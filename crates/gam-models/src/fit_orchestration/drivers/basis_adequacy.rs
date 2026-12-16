@@ -507,8 +507,9 @@ fn score_row_state(fit: &UnifiedFitResult, n_rows: usize) -> Option<ScoreRowStat
     {
         return None;
     }
-    // The working score `s = W_F ⊙ (z − η̂)`, which the fit itself solved to zero. For a Firth
-    // fit it carries the Jeffreys score, unlike `PirlsResult::likelihood_score`.
+    // The working score `s = W_F ⊙ (z − η̂)`: the same object the outer
+    // REML/LAML gradient calls its working residual (`reml/hyper.rs`), so the
+    // score this test differentiates is the score the fit itself solved to zero.
     let score = &pirls.solveweights * &(&pirls.solveworking_response - &pirls.final_eta);
     let hessian_weights = pirls.finalweights.to_owned();
     let score_weights = pirls.solveweights.to_owned();

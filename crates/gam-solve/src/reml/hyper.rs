@@ -1434,7 +1434,9 @@ impl<'a> RemlState<'a> {
             ));
         }
 
-        let u = pirls_result.likelihood_score();
+        // Working residual u = w ⊙ (z − η̂).
+        let u = &pirls_result.solveweights
+            * &(&pirls_result.solveworking_response - &pirls_result.final_eta);
         // #1868: the tau-drift / implicit-derivative Hessian builders below take
         // `&Array1<f64>`; the row fields are now shared `ArcArray1`, so own a copy
         // here (temporary-lifetime-extended to this scope). Cold on the n-free
@@ -2215,7 +2217,8 @@ impl<'a> RemlState<'a> {
             )?;
         }
 
-        let u = pirls_result.likelihood_score();
+        let u = &pirls_result.solveweights
+            * &(&pirls_result.solveworking_response - &pirls_result.final_eta);
         let w_diag =
             gam_linalg::matrix::SignedWeightsArc::from_array(pirls_result.finalweights.to_owned());
         let x_design = self.x().clone();
@@ -2568,7 +2571,8 @@ impl<'a> RemlState<'a> {
         let (x_tau_terms, x_tau_beta_list, x_tau_tau) =
             Self::build_tau_design_data_in_basis(hyper_dirs, &basis, &beta_eval)?;
 
-        let u = pirls_result.likelihood_score();
+        let u = &pirls_result.solveweights
+            * &(&pirls_result.solveworking_response - &pirls_result.final_eta);
         let w_diag = pirls_result.finalweights.to_owned();
         let c_array = pirls_result.solve_c_array.to_owned();
         let d_array = pirls_result.solve_d_array.to_owned();
@@ -2843,7 +2847,9 @@ impl<'a> RemlState<'a> {
         let (x_tau_terms, x_tau_beta_list, x_tau_tau) =
             Self::build_tau_design_data_in_basis(hyper_dirs, &basis, &beta_eval)?;
 
-        let u = pirls_result.likelihood_score();
+        // Working residual u = w ⊙ (z − η̂).
+        let u = &pirls_result.solveweights
+            * &(&pirls_result.solveworking_response - &pirls_result.final_eta);
         let w_diag = pirls_result.finalweights.to_owned();
         let c_array = pirls_result.solve_c_array.to_owned();
         let d_array = pirls_result.solve_d_array.to_owned();

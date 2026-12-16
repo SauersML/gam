@@ -707,33 +707,17 @@ pub(crate) fn run_report(args: ReportArgs) -> CliResult<()> {
                     calibration,
                 });
 
-                // Smooth term partial-effect plots. A term's own `coeff_range` counts
-                // from the smooth block; the layout places it in the whole design.
-                let smooth_ranges = design.column_layout().smooth_ranges;
-                // A smooth anchored at a nonzero value holds the fixed part of its curve in
-                // the affine offset, which is one sum over all smooths.
-                let fixed_part = &design.affine_offset;
-                let drawable =
-                    spec.smooth_terms.len() == 1 || fixed_part.iter().all(|value| *value == 0.0);
-                if !drawable {
-                    notes.push(
-                        "Smooth curves are not drawn: a smooth is anchored at a nonzero value, \
-                         and the model holds the fixed parts of its smooths only as one sum."
-                            .to_string(),
-                    );
-                }
-                for st in spec.smooth_terms.iter().filter(|_| drawable) {
+                // Smooth term partial-effect plots
+                for st in &spec.smooth_terms {
                     if let Some(col) = smooth_term_primary_column(st)
                         && col < ds.values.ncols()
-                        && let Some((_, range)) =
-                            smooth_ranges.iter().find(|(name, _)| *name == st.name)
+                        && let Some(dt) = design.smooth.terms.iter().find(|t| t.name == st.name)
                     {
                         let x_col = ds.values.column(col);
                         let dense_for_smooth = design.design.to_dense();
                         let contrib = dense_for_smooth
-                            .slice(s![.., range.clone()])
-                            .dot(&fit.beta.slice(s![range.clone()]))
-                            + fixed_part;
+                            .slice(s![.., dt.coeff_range.clone()])
+                            .dot(&fit.beta.slice(s![dt.coeff_range.clone()]));
                         let mut pairs: Vec<(f64, f64)> =
                             x_col.iter().copied().zip(contrib.iter().copied()).collect();
                         pairs.sort_by(|a, b| {

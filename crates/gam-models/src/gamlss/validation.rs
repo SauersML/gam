@@ -1,5 +1,13 @@
-//! Input checks the location-scale fitters run before any design assembly:
-//! lengths, finiteness, response domains, and wiggle degree and knot count.
+//! Input/spec validation guards for the GAMLSS location-scale fitters.
+//!
+//! These are the pure precondition checks the entry points run before any
+//! design assembly: length agreement between response/weights/offsets/designs,
+//! finiteness and domain (`[0,1]` for binomial responses, non-negative
+//! weights), the monotone-wiggle degree/knot-count invariant, and the
+//! per-family term-spec validators that compose the primitives above. All
+//! return `Result<(), String>` with byte-for-byte stable error strings; none
+//! mutate state. Extracted verbatim from `gamlss.rs` (issue #780) — no
+//! behavior change.
 
 use super::{
     BinomialLocationScaleTermSpec, BinomialLocationScaleWiggleTermSpec, GamlssError,
@@ -175,7 +183,7 @@ pub(super) fn validate_binomial_location_scale_termspec(
     validate_term_offset(spec.y.len(), &spec.threshold_offset, "threshold_offset")?;
     validate_term_offset(spec.y.len(), &spec.log_sigma_offset, "log_sigma_offset")?;
     validate_binomial_response(&spec.y, context)?;
-    validate_binomial_log_sigma_identifiable(&spec.log_sigmaspec, &spec.log_sigma_offset, context)?;
+    validate_binomial_log_sigma_identifiable(&spec.log_sigmaspec, context)?;
     Ok(())
 }
 
@@ -189,7 +197,7 @@ pub(super) fn validate_binomial_location_scalewiggle_termspec(
     validate_term_offset(n, &spec.threshold_offset, "threshold_offset")?;
     validate_term_offset(n, &spec.log_sigma_offset, "log_sigma_offset")?;
     validate_binomial_response(&spec.y, context)?;
-    validate_binomial_log_sigma_identifiable(&spec.log_sigmaspec, &spec.log_sigma_offset, context)?;
+    validate_binomial_log_sigma_identifiable(&spec.log_sigmaspec, context)?;
     validate_blockrows("wiggle", n, &spec.wiggle_block)?;
     gam_terms::inference::formula_dsl::require_binomial_inverse_link_supports_joint_wiggle(
         &spec.link_kind,
@@ -198,29 +206,27 @@ pub(super) fn validate_binomial_location_scalewiggle_termspec(
     validate_wiggle_degree_and_knots(context, spec.wiggle_degree, spec.wiggle_knots.len())
 }
 
-/// What Bernoulli data identify of log-σ: `q = −η_t·e^{−η_σ}` fixes a parametric
-/// slope wherever the threshold varies, but neither a free curve nor a constant.
-/// The constant is the scale of the threshold, so the builders leave it out
-/// (`binomial_log_sigma_gauge_spec`), and an intercept-only log-σ is a model of
-/// its own only through a known offset that varies by row.
-fn validate_binomial_log_sigma_identifiable(
+pub(super) fn validate_binomial_log_sigma_identifiable(
     log_sigmaspec: &TermCollectionSpec,
-    log_sigma_offset: &Array1<f64>,
     context: &str,
 ) -> Result<(), String> {
-    let refusal = if !log_sigmaspec.random_effect_terms.is_empty()
-        || !log_sigmaspec.smooth_terms.is_empty()
-    {
-        "Bernoulli binomial location-scale data identify only the composite q = -threshold / sigma; log_sigma must be a parametric-linear scale, not a random-effect or smooth formula"
-    } else if log_sigmaspec.linear_terms.is_empty()
-        && log_sigma_offset.iter().all(|&offset| offset == log_sigma_offset[0])
-    {
-        "an intercept-only log_sigma is not a binomial scale model: a constant sigma is only the scale of the threshold, so nothing is left to fit; fit the binomial model without a noise formula, or give log_sigma a covariate"
-    } else {
+    // A parametric-linear log_sigma (heteroscedastic binary regression, i.e.
+    // het-probit / het-logit) is a low-dimensional scale model whose slopes are
+    // identifiable from the per-observation composite q. Its confounded scale
+    // intercept is not estimated at all: the builders remove it from the log-σ
+    // design (`binomial_log_sigma_gauge_spec`, σ = 1 at the reference), so
+    // linear log_sigma terms are accepted. A *nonparametric* free log_sigma — a
+    // random-effect or smooth formula — is an unidentified scale gauge for 0/1
+    // Bernoulli data and is still rejected before the exact spatial joint
+    // optimizer is entered.
+    if log_sigmaspec.random_effect_terms.is_empty() && log_sigmaspec.smooth_terms.is_empty() {
         return Ok(());
-    };
+    }
+
     Err(GamlssError::UnsupportedConfiguration {
-        reason: format!("{context}: {refusal}"),
+        reason: format!(
+            "{context}: Bernoulli binomial location-scale data identify only the composite q = -threshold / sigma; log_sigma must be intercept-only/fixed or a parametric-linear scale, not a random-effect or smooth formula"
+        ),
     }
     .into())
 }

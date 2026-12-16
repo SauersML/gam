@@ -2115,7 +2115,7 @@ pub(crate) fn binomial_location_scalewiggle_termswith_matern_spatial_blocks_fit_
         data.view(),
         spec,
         &spatial_fit_smoke_options(),
-        &SpatialLengthScaleOptimizationOptions::default(),
+        &spatial_kappa_options(),
     )
     .expect("binomial location-scale wiggle spatial fit");
     assert!(fit.fit.penalized_objective().is_some_and(f64::is_finite));
@@ -2182,7 +2182,7 @@ pub(crate) fn binomial_location_scalewiggle_optimum_is_budget_independent_2647()
             data.view(),
             spec,
             &options,
-            &SpatialLengthScaleOptimizationOptions::default(),
+            &spatial_kappa_options(),
         )
         .unwrap_or_else(|error| {
             panic!(

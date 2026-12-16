@@ -1,23 +1,5 @@
 ## Unreleased
 
-- **The curvature of a response space is no longer estimated beside predictors.**
-  `response_geometry="constant_curvature"` read the curve that the responses follow as noise: in
-  60 simulated fits each, true curvatures of -2, 0 and 2.5 all gave a median estimate near -20,
-  no 95% interval held the truth, and flatness was always rejected. Such a fit now asks for the
-  curvature, as in `constant_curvature(kappa=-1)`; a given curvature was silently replaced by the
-  estimate before. With the formula `y ~ 1` it is still estimated.
-
-- **A latent-coordinate Duchon smooth follows the gradient of its own kernel in an even number of
-  dimensions.** The default power is fractional there (one half in two dimensions), and the
-  derivative with respect to the latent coordinates rounded the kernel's order down to an integer.
-  In two dimensions the design used `r³` while its gradient was that of `r² log r`.
-
-- **A periodic one-dimensional Duchon smooth predicts with the kernel it was fitted with.**
-  `duchon(x, periodic=true)` fits with the periodic spline kernel of the requested order (2 by
-  default), but the fitted model recorded order 1, so every prediction evaluated a different
-  kernel under the fitted coefficients. The wrong curve still wrapped at the seam, which is all
-  the existing tests checked. Models saved before this fix must be refitted.
-
 - **Predictions of a flexible-link fit use the right standard errors** (gam#2141). A fit with
   `link(type=flexible(...))` holds the index of its link basis fixed, but its standard errors
   let that index move with the mean coefficients, and so did posterior draws. The standard
@@ -34,12 +16,6 @@
   level numbers as the training ones, so one row with group "c" was scored as group "a", and so
   was a label the fit had never seen. Such a label is now refused, except in a `group()` term.
   Saved multinomial models have to be fitted again.
-
-- **`gam report` draws each smooth's own curve.** With data given, the partial-effect plots and the
-  terminal's preview read a smooth's columns from the start of the design instead of from the start
-  of its smooth block. The curve therefore held the intercept and missed the last basis functions.
-  A smooth anchored at a nonzero value is drawn with its fixed part; beside other smooths, whose
-  fixed parts the model does not hold apart, the report says that it draws no curves.
 
 - **A multinomial formula fit declares its exact outer Hessian at every smoothing dimension**
   (gam#3201). The formula path withheld that Hessian above 24 outer coordinates, so those fits
@@ -585,12 +561,14 @@
   With several scores the anchor reads the drive `rᵀz`, whose law is the joint latent law,
   so the one-score moving-law certificate could not score the arms and the fit threw the
   whole decision away: every column was forced back to the closed form and the primary
-  recorded `gaussian-uncertified`, naming the moving score. An anchor reads the scores only
-  through the drive, so each joint law is one law of the drive per row, and the one-score
-  rule applies to it unchanged. The converged fit now certifies its arm, for the whole score
-  vector, against the closed form on the scores as given, the closed form on the calibrated
-  scores and the finite joint law of the calibrated scores, and re-solves where another arm is
-  preferred. No arm follows a joint law whose shape moves with the covariates.
+  recorded `gaussian-uncertified`, naming the moving score. That was more than the
+  certificate's absence required. The joint law transports one pooled residual law by
+  `μ + L(a)·ε`, and a location-scale arm's map is divided out of the score BEFORE the law is
+  built, so what the law compresses is the standardised residual: every arm but the LOCAL one
+  — the gate's finding that a column's SHAPE moves on the span — is carried exactly. The fit
+  now keeps the fitted arm for those columns and labels it through `uncertified`, the field
+  that exists for an anchor the certificate does not evaluate; a local column still sends
+  every column back to the closed form.
   Carrying the arm means carrying its map: `SurvivalJointLatentLaw` gains one
   `Option<LatentZConditionalCalibration>` per coordinate (`#[serde(default)]`, so every law
   written before this reads back as "no coordinate was calibrated"), prediction applies each
@@ -599,9 +577,9 @@
   coordinate whose map the law does NOT carry is still refused at the point of loss, and so
   is a scalar map beside the law's.
   **Behavior change:** a K >= 2 fit whose score's conditional law moves in mean or variance
-  now anchors on that law instead of the closed form. Its label is `estimated-moving-law`
-  with a certificate, not `gaussian-uncertified`. It saves where the finite joint law is
-  chosen; a closed form over several scores is still refused at save time.
+  now anchors on that law instead of the closed form, and saves. Its label is
+  `estimated-moving-law` with `uncertified` set, not `gaussian-uncertified`. A score whose
+  law moves in SHAPE is unchanged.
 
 
 - **Every binomial `flexible(...)` link fit panicked with `capacity overflow`** (gam#4570). The mean-wiggle
