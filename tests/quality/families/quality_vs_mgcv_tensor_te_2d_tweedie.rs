@@ -65,7 +65,7 @@ fn tweedie_sample(mu: f64, p: f64, phi: f64, rng: &mut StdRng) -> f64 {
 #[test]
 fn gam_tensor_te_2d_tweedie_matches_mgcv() {
     init_parallelism();
-    gam::progress_log::init_logging();
+    gam::progress_log::init_logging_at(log::LevelFilter::Warn);
 
     // ---- synthetic Tweedie truth on the unit square ------------------------
     // eta_true = 2.0 + sin(pi*x)*cos(pi*z) (a genuine interaction); mu = exp(eta)

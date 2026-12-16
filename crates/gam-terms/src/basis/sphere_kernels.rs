@@ -8,10 +8,7 @@ use super::BasisError;
 use super::polylog::{dilog_of_complement, dilog_unit, trilog_unit};
 use super::sphere_half_angle::HalfAngleSeparation;
 use super::sphere_spec::SphereWahbaKernel;
-use super::sphere_spectral::{
-    sobolev_s2_truncated_coefficients, sphere_truncated_spectral_derivative_eval,
-    sphere_truncated_spectral_eval, sphere_truncated_spectral_second_derivative_eval,
-};
+use super::sphere_spectral::{legendre_series, sobolev_s2_truncated_coefficients};
 
 // ============================================================================
 // Wahba/Sobolev kernel on S²
@@ -150,7 +147,7 @@ fn wahba_sphere_kernel_kind_unchecked(
         SphereWahbaKernel::Sobolev => wahba_sphere_kernel_sobolev(sep, penalty_order),
         SphereWahbaKernel::SobolevTruncated { lmax } => {
             let coeffs = sobolev_s2_truncated_coefficients(lmax as usize, penalty_order);
-            sphere_truncated_spectral_eval(sep.cos_gamma(), &coeffs)
+            legendre_series::<0>(sep.cos_gamma(), &coeffs)
         }
     }
 }
@@ -396,7 +393,7 @@ pub(crate) fn wahba_sphere_kernel_derivative_dhav_kind(
         }
         SphereWahbaKernel::SobolevTruncated { lmax } => {
             let coeffs = sobolev_s2_truncated_coefficients(lmax as usize, penalty_order);
-            -2.0 * sphere_truncated_spectral_derivative_eval(sep.cos_gamma(), &coeffs)
+            -2.0 * legendre_series::<1>(sep.cos_gamma(), &coeffs)
         }
     }
 }
@@ -418,7 +415,7 @@ fn wahba_sphere_kernel_sobolev_second_derivative_dhav(sep: HalfAngleSeparation, 
     if !(1..=3).contains(&m) {
         let coeffs = sobolev_s2_truncated_coefficients(sobolev_spectral_l_max(m), m);
         // The sweep produces `d²K/d(cos γ)²`, and `(d(cos γ)/du)² = 4`.
-        return 4.0 * sphere_truncated_spectral_second_derivative_eval(sep.cos_gamma(), &coeffs);
+        return 4.0 * legendre_series::<2>(sep.cos_gamma(), &coeffs);
     }
     let four_pi = 4.0 * std::f64::consts::PI;
     let u = sep.u;
@@ -462,7 +459,7 @@ pub(crate) fn wahba_sphere_kernel_second_derivative_dhav_kind(
         }
         SphereWahbaKernel::SobolevTruncated { lmax } => {
             let coeffs = sobolev_s2_truncated_coefficients(lmax as usize, penalty_order);
-            4.0 * sphere_truncated_spectral_second_derivative_eval(sep.cos_gamma(), &coeffs)
+            4.0 * legendre_series::<2>(sep.cos_gamma(), &coeffs)
         }
     }
 }

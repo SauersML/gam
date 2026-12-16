@@ -1,7 +1,7 @@
 //! GPU-backed outer REML optimization.
 //!
-//! Expensive objective work (inner P-IRLS, trace estimation, Arrow-Schur
-//! factorization, and derivative assembly) stays in the device-backed evaluator.
+//! Expensive objective work (inner P-IRLS, trace estimation, and
+//! derivative assembly) stays in the device-backed evaluator.
 //! Solver policy is shared with the host path through [`opt::Bfgs`], so both
 //! paths use the same bounds, projected-gradient stopping, direction scaling,
 //! hybrid line search, and robustness fixes.

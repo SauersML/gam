@@ -1,15 +1,12 @@
 pub mod bivariate_normal;
 pub mod branch_free;
 pub mod categorical;
-pub mod constrained_partition;
 // The generic variance-function × inverse-link exponential-dispersion row
 // kernel (families.md F2/F3).
 pub mod edm_row;
 pub mod fast_channel;
 pub mod fractional_rank;
-pub mod gaussian_activation;
 pub mod gaussian_reciprocal;
-pub mod graph;
 mod jet_algebra;
 pub mod jet_partitions;
 pub mod jet_scalar;
@@ -35,7 +32,6 @@ pub mod probability;
 pub mod quadrature;
 pub mod roundoff;
 pub mod score_opt;
-pub mod serial_dependence;
 pub mod special;
 
 #[cfg(test)]
@@ -45,7 +41,5 @@ mod jet_gamma_oracle_tests;
 #[cfg(test)]
 mod jet_poisson_oracle_tests;
 pub mod quantile;
-// SwiGLU/SiLU gate kernels for the finite-response calculation (#2946 R9).
-pub mod gaussian_gated;
 mod double_double;
 pub mod sparse_grid;

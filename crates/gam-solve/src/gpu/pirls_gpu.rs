@@ -1,4 +1,4 @@
-use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
+use ndarray::{Array2, ArrayView1, ArrayView2};
 
 /// Family-aware scalar contract for the built-in GPU PIRLS row kernels.
 ///
@@ -57,50 +57,9 @@ impl PirlsLoopLikelihoodScale {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct PirlsGpuInput<'a> {
-    pub x: ArrayView2<'a, f64>,
-    pub weights: ArrayView1<'a, f64>,
-    pub penalty_hessian: ArrayView2<'a, f64>,
-    /// Full descent-direction RHS: `Xᵀ·score − S·β`. The
-    /// returned `PirlsGpuStep::direction = H⁻¹·gradient` (no negation, #257).
-    /// Callers must assemble the corrected RHS before passing it here.
-    pub gradient: ArrayView1<'a, f64>,
-    /// Temporary Levenberg–Marquardt damping; added to H for the solve
-    /// only. Never enters the exported `penalized_hessian`, EDF, REML
-    /// curvature, or penalty term.
-    pub step_lm_lambda: f64,
-}
-
-#[derive(Clone, Debug)]
-pub struct PirlsGpuStep {
-    pub penalized_hessian: Array2<f64>,
-    pub direction: Array1<f64>,
-    pub logdet: f64,
-}
-
-/// Per-step inputs for the stream-pool PIRLS Newton step `cuda::solve_step_on_stream`.
+/// Inputs of one Newton step of the device loop.
 ///
-/// Mirrors [`PirlsGpuInput`] but elides the design matrix `x` because that
-/// lives device-resident in the shared batch state. Each PIRLS Newton step
-/// only changes `weights`, `penalty_hessian` (with the current Sλ sum),
-/// `gradient`, and the LM ridge — these are the small per-step uploads the
-/// stream-pool path streams to the device.
-#[cfg(target_os = "linux")]
-#[derive(Clone, Debug)]
-pub(crate) struct PirlsStepStreamInput<'a> {
-    pub weights: ArrayView1<'a, f64>,
-    pub penalty_hessian: ArrayView2<'a, f64>,
-    pub gradient: ArrayView1<'a, f64>,
-    /// Temporary LM damping for this Newton solve step only. Added to H
-    /// before potrf; stripped out of the snapshotted `penalized_hessian`.
-    pub step_lm_lambda: f64,
-}
-
-/// Stage 3.2 device-input variant of [`PirlsStepStreamInput`].
-///
-/// Where the host-input form uploads `weights` + `gradient` per Newton
-/// step, this form reads them straight from the
+/// Weights and gradient are read straight from the
 /// [`crate::gpu_kernels::pirls_row::RowOutputDevBuffers`] populated by the
 /// device-side row-reweight kernel. The fixed penalty is
 /// uploaded asynchronously; the Newton RHS correction itself stays on device.
@@ -166,7 +125,6 @@ pub struct SigmaPirlsGpuWorkspace {
     /// `None` when `p < FUSED_XTWX_P_THRESHOLD` (fused path). `Some` for the
     /// large-p fallback where the `ddgmm + dgemm` route is faster.
     pub(crate) wx_dev: Option<cudarc::driver::CudaSlice<f64>>,
-    pub(crate) w_dev: cudarc::driver::CudaSlice<f64>,
     /// `X_originalᵀ W X_original` (p×p) — intermediate before Qs projection.
     pub(crate) xtwx_dev: cudarc::driver::CudaSlice<f64>,
     pub(crate) h_dev: cudarc::driver::CudaSlice<f64>,
@@ -202,10 +160,7 @@ pub struct SigmaPirlsGpuWorkspace {
 
 #[cfg(target_os = "linux")]
 pub(crate) mod cuda {
-    use super::{
-        PirlsGpuInput, PirlsGpuSharedData, PirlsGpuStep, PirlsStepStreamDeviceInput,
-        PirlsStepStreamInput, SigmaPirlsGpuWorkspace,
-    };
+    use super::{PirlsGpuSharedData, PirlsStepStreamDeviceInput, SigmaPirlsGpuWorkspace};
     use cudarc::cublas::sys::{
         cublasDdgmm, cublasDgeam, cublasOperation_t, cublasSideMode_t, cublasStatus_t,
     };
@@ -430,9 +385,6 @@ extern "C" __global__ void chol_logdet_col_major(
             } else {
                 None
             };
-            let w_dev = stream
-                .alloc_zeros::<f64>(n)
-                .map_err(|e| format!("cuda alloc W: {e}"))?;
             let xtwx_dev = stream
                 .alloc_zeros::<f64>(pp)
                 .map_err(|e| format!("cuda alloc XtWX: {e}"))?;
@@ -491,7 +443,6 @@ extern "C" __global__ void chol_logdet_col_major(
                 blas,
                 solver,
                 wx_dev,
-                w_dev,
                 xtwx_dev,
                 h_dev,
                 rhs_dev,
@@ -538,326 +489,6 @@ extern "C" __global__ void chol_logdet_col_major(
         ws.stream
             .memcpy_htod(&qs_host, &mut ws.qs_dev)
             .map_err(|e| format!("upload Qs identity: {e}"))
-    }
-
-    /// Apply one fp64 iterative-refinement correction to a Newton step solve.
-    ///
-    /// Compute `r = g − H_step·x` (host, p-vector). When `p ≥ REFINEMENT_MIN_P`
-    /// and `‖r‖` exceeds its own fp64 rounding band, apply one POTRS correction
-    /// and return `x + e`. Returns `direction_raw` unchanged when `p` is too
-    /// small, the residual is already inside that band, or `‖g‖ = 0`.
-    ///
-    /// `H_step·x = penalized_hessian·x + step_lm_delta·x`.
-    fn newton_step_refine_once(
-        solver: &cudarc::cusolver::DnHandle,
-        stream: &std::sync::Arc<cudarc::driver::CudaStream>,
-        p: usize,
-        chol_factor_dev: &CudaSlice<f64>,
-        rhs_dev: &mut CudaSlice<f64>,
-        potrs_info_dev: &mut CudaSlice<i32>,
-        mut direction_raw: Vec<f64>,
-        g: &[f64],
-        penalized_hessian: &ndarray::Array2<f64>,
-        step_lm_delta: f64,
-    ) -> Result<Vec<f64>, String> {
-        use gam_gpu::policy::GpuDispatchPolicy;
-        if p < GpuDispatchPolicy::REFINEMENT_MIN_P {
-            return Ok(direction_raw);
-        }
-        let norm_g = g.iter().map(|v| v * v).sum::<f64>().sqrt();
-        if norm_g == 0.0 {
-            return Ok(direction_raw);
-        }
-        let hx: Vec<f64> = (0..p)
-            .map(|i| {
-                penalized_hessian
-                    .row(i)
-                    .iter()
-                    .zip(direction_raw.iter())
-                    .map(|(hij, xj)| hij * xj)
-                    .sum::<f64>()
-                    + step_lm_delta * direction_raw[i]
-            })
-            .collect();
-        let residual: Vec<f64> = g.iter().zip(hx.iter()).map(|(gi, hxi)| gi - hxi).collect();
-        let norm_r = residual.iter().map(|v| v * v).sum::<f64>().sqrt();
-        // Each residual component is a `p`-term inner product, the shift product and
-        // two additions, so it rounds by at most `γ_{p+2}·(|H||x| + |δ||x| + |g|)`,
-        // whose 2-norm is at most `γ_{p+2}·((‖H‖_F + |δ|)‖x‖₂ + ‖g‖₂)`. A residual
-        // inside that band is as small as fp64 resolves; a correction cannot help.
-        let hessian_frobenius = penalized_hessian.iter().map(|v| v * v).sum::<f64>().sqrt();
-        let norm_x = direction_raw.iter().map(|v| v * v).sum::<f64>().sqrt();
-        let attainable = gam_linalg::roundoff::accumulation_growth(p + 2)
-            * ((hessian_frobenius + step_lm_delta.abs()) * norm_x + norm_g);
-        if norm_r <= attainable {
-            return Ok(direction_raw);
-        }
-        stream
-            .memcpy_htod(&residual, rhs_dev)
-            .map_err(|e| format!("upload residual: {e}"))?;
-        potrs_in_place_reuse(
-            solver,
-            stream,
-            p,
-            1,
-            chol_factor_dev,
-            rhs_dev,
-            potrs_info_dev,
-        )?;
-        let correction = stream
-            .clone_dtoh(rhs_dev)
-            .map_err(|e| format!("download correction: {e}"))?;
-        check_deferred_potrs_info(stream, potrs_info_dev)?;
-        for (xi, ei) in direction_raw.iter_mut().zip(correction.iter()) {
-            *xi += ei;
-        }
-        Ok(direction_raw)
-    }
-
-    /// Drive one PIRLS Newton step on the workspace's CUDA stream.
-    ///
-    /// Build `H = XᵀWX + S + λI`, Cholesky-factor it, solve `H·d = g`,
-    /// return `(H, d, log|H|)`. `input.gradient` is the full descent-direction
-    /// RHS `Xᵀscore − S·β` — the caller is responsible for
-    /// assembling the corrected RHS before calling this function. No negation
-    /// is applied; the returned `direction = H⁻¹·g` is the descent step δ
-    /// directly (#257). The difference vs the one-shot [`solve_step`] is
-    /// purely the execution model: no context creation, no handle creation,
-    /// no design-matrix upload, no per-step buffer allocations.
-    pub(super) fn solve_step_on_stream(
-        shared: &PirlsGpuSharedData,
-        ws: &mut SigmaPirlsGpuWorkspace,
-        input: PirlsStepStreamInput<'_>,
-    ) -> Result<PirlsGpuStep, String> {
-        let n = shared.n;
-        let p = shared.p;
-        if ws.n != n || ws.p != p {
-            return Err(format!(
-                "workspace shape ({}, {}) does not match shared design ({n}, {p})",
-                ws.n, ws.p
-            ));
-        }
-        if input.weights.len() != n {
-            return Err(format!(
-                "weights length {} does not match rows {n}",
-                input.weights.len()
-            ));
-        }
-        if input.penalty_hessian.dim() != (p, p) {
-            return Err(format!(
-                "penalty Hessian shape {:?} does not match p={p}",
-                input.penalty_hessian.dim()
-            ));
-        }
-        if input.gradient.len() != p {
-            return Err(format!(
-                "gradient length {} does not match p={p}",
-                input.gradient.len()
-            ));
-        }
-
-        // Upload per-step weights into the persistent W buffer.
-        let w_slice = input
-            .weights
-            .as_slice()
-            .ok_or("weights must be contiguous")?;
-        ws.stream
-            .memcpy_htod(w_slice, &mut ws.w_dev)
-            .map_err(|e| format!("upload W: {e}"))?;
-
-        // Compute XᵀWX into ws.xtwx_dev.  Two paths:
-        // Fused (p < FUSED_XTWX_P_THRESHOLD): row-sweep kernels, no n*p temp.
-        // Fallback (p >= FUSED_XTWX_P_THRESHOLD): ddgmm + dgemm via wx_dev.
-        let n_i = to_i32(n)?;
-        let p_i = to_i32(p)?;
-        if let Some(ref mut wx_dev) = ws.wx_dev {
-            left_scale_rows(
-                &ws.blas,
-                &ws.stream,
-                n,
-                p,
-                &shared.x_original_dev,
-                &mut ws.w_dev,
-                wx_dev,
-            )?;
-            let cfg = GemmConfig::<f64> {
-                transa: cublasOperation_t::CUBLAS_OP_T,
-                transb: cublasOperation_t::CUBLAS_OP_N,
-                m: p_i,
-                n: p_i,
-                k: n_i,
-                alpha: 1.0,
-                lda: n_i,
-                ldb: n_i,
-                beta: 0.0,
-                ldc: p_i,
-            };
-            // SAFETY: validated i32 dims; shared.x_original_dev and wx_dev are n*p
-            // f64 col-major; ws.xtwx_dev is the p*p output.
-            unsafe {
-                ws.blas
-                    .gemm(cfg, &shared.x_original_dev, wx_dev, &mut ws.xtwx_dev)
-            }
-            .map_err(|e| format!("cublas dgemm XtWX: {e}"))?;
-        } else {
-            launch_xtwx_lower(
-                &ws.stream,
-                &shared.ctx,
-                n,
-                p,
-                &shared.x_original_dev,
-                &ws.w_dev,
-                &mut ws.xtwx_dev,
-            )?;
-            launch_symmetrize_lower(&ws.stream, &shared.ctx, p, &mut ws.xtwx_dev)?;
-        }
-
-        // Upload S + step_lm_lambda·I for the Newton solve (LM damping only).
-        let penalty_step = penalty_with_ridge(input.penalty_hessian, input.step_lm_lambda);
-        let penalty_step_view = penalty_step.view();
-        let penalty_step_col = to_col_major(&penalty_step_view);
-        ws.stream
-            .memcpy_htod(penalty_step_col.as_ref(), &mut ws.penalty_dev)
-            .map_err(|e| format!("upload penalty: {e}"))?;
-
-        // Apply Qs rotation: H_xtx = Qsᵀ · XᵀWX · Qs (two p×p gemms).
-        // Matches solve_step_on_stream_device_inplace (#269 resident-X arch):
-        // X_original stays device-resident, Qs rotates into transformed frame.
-        {
-            let cfg_aq = GemmConfig::<f64> {
-                transa: cublasOperation_t::CUBLAS_OP_N,
-                transb: cublasOperation_t::CUBLAS_OP_N,
-                m: p_i,
-                n: p_i,
-                k: p_i,
-                alpha: 1.0,
-                lda: p_i,
-                ldb: p_i,
-                beta: 0.0,
-                ldc: p_i,
-            };
-            // SAFETY: xtwx_dev and qs_dev p*p col-major; qs_tmp_dev p*p output.
-            unsafe {
-                ws.blas
-                    .gemm(cfg_aq, &ws.xtwx_dev, &ws.qs_dev, &mut ws.qs_tmp_dev)
-            }
-            .map_err(|e| format!("dgemm A·Qs (host-input step): {e}"))?;
-        }
-        {
-            let cfg_qt = GemmConfig::<f64> {
-                transa: cublasOperation_t::CUBLAS_OP_T,
-                transb: cublasOperation_t::CUBLAS_OP_N,
-                m: p_i,
-                n: p_i,
-                k: p_i,
-                alpha: 1.0,
-                lda: p_i,
-                ldb: p_i,
-                beta: 0.0,
-                ldc: p_i,
-            };
-            // SAFETY: qs_dev p*p (transposed); qs_tmp_dev p*p; h_dev p*p output.
-            unsafe {
-                ws.blas
-                    .gemm(cfg_qt, &ws.qs_dev, &ws.qs_tmp_dev, &mut ws.h_dev)
-            }
-            .map_err(|e| format!("dgemm Qsᵀ·A·Qs (host-input step): {e}"))?;
-        }
-        // H_step = Qsᵀ·XᵀWX·Qs + (S + step_lm_lambda·I).
-        geam_add_inplace(&ws.blas, &ws.stream, p, &mut ws.h_dev, &ws.penalty_dev)?;
-
-        // Upload gradient into the persistent RHS buffer.
-        // `input.gradient` is already in transformed coordinates (Qsᵀ-projected
-        // by the caller), so no additional rotation is needed here.
-        let g_slice = input
-            .gradient
-            .as_slice()
-            .ok_or("gradient must be contiguous")?;
-        ws.stream
-            .memcpy_htod(g_slice, &mut ws.rhs_dev)
-            .map_err(|e| format!("upload gradient: {e}"))?;
-
-        // Exported penalised Hessian: H_final = Qsᵀ·XᵀWX·Qs + S.
-        // Apply Qs rotation host-side on the downloaded XᵀWX so LM damping
-        // never contaminates exported EDF / REML curvature.
-        let xtwx_col = ws
-            .stream
-            .clone_dtoh(&ws.xtwx_dev)
-            .map_err(|e| format!("download XᵀWX (host-input step): {e}"))?;
-        let xtwx_host = from_col_major(&xtwx_col, p, p).ok_or("XᵀWX layout conversion failed")?;
-        let qs_col = ws
-            .stream
-            .clone_dtoh(&ws.qs_dev)
-            .map_err(|e| format!("download Qs (host-input step): {e}"))?;
-        let qs_host =
-            from_col_major(&qs_col, p, p).ok_or("Qs layout conversion failed (host-input step)")?;
-        let tmp_aq = xtwx_host.dot(&qs_host);
-        let h_rotated = qs_host.t().dot(&tmp_aq);
-        let penalized_hessian = h_rotated + &input.penalty_hessian;
-
-        // Factor + solve in place on the stream using pre-allocated workspace
-        // and info buffers — no per-step allocation, no per-step info download.
-        potrf_in_place_reuse(
-            &ws.solver,
-            &ws.stream,
-            p,
-            ws.potrf_lwork,
-            &mut ws.h_dev,
-            &mut ws.potrf_work_dev,
-            &mut ws.potrf_info_dev,
-        )?;
-        potrs_in_place_reuse(
-            &ws.solver,
-            &ws.stream,
-            p,
-            1,
-            &ws.h_dev,
-            &mut ws.rhs_dev,
-            &mut ws.potrs_info_dev,
-        )?;
-
-        // Logdet device-side: reduces the previous p² Cholesky-factor
-        // download to a single f64 download. Stage 2's "no per-iteration
-        // host round-trip" budget keeps the p² factor on the device.
-        let logdet = cholesky_logdet_device(&ws.stream, &shared.ctx, p, &ws.h_dev)?;
-
-        // Direction: d = H⁻¹ g (no negation; g is the full corrected RHS, #257).
-        let direction_raw = ws
-            .stream
-            .clone_dtoh(&ws.rhs_dev)
-            .map_err(|e| format!("download direction: {e}"))?;
-        // Check deferred POTRF/POTRS info after the direction download
-        // (which already syncs the stream). Single host round-trip for both
-        // info scalars at end-of-step rather than one per cuSOLVER call.
-        check_deferred_potrf_info(&ws.stream, &ws.potrf_info_dev)?;
-        check_deferred_potrs_info(&ws.stream, &ws.potrs_info_dev)?;
-
-        // Iterative refinement on the Qs-rotated system.
-        // penalized_hessian = Qsᵀ·XtWX·Qs + S.
-        // H_step = penalized_hessian + step_lm_lambda·I.
-        let lm_ridge_delta = input.step_lm_lambda;
-        let direction_raw = newton_step_refine_once(
-            &ws.solver,
-            &ws.stream,
-            p,
-            &ws.h_dev,
-            &mut ws.rhs_dev,
-            &mut ws.potrs_info_dev,
-            direction_raw,
-            g_slice,
-            &penalized_hessian,
-            lm_ridge_delta,
-        )?;
-
-        // No negation: `input.gradient` is the full descent-direction RHS
-        // `Xᵀscore − S·β`; solving H·δ = rhs gives δ directly.
-        let direction = Array1::from_vec(direction_raw);
-
-        Ok(PirlsGpuStep {
-            penalized_hessian,
-            direction,
-            logdet,
-        })
     }
 
     /// In-place Newton step: rhs = Xᵀ·score − S·β (#257, #260).
@@ -915,7 +546,7 @@ extern "C" __global__ void chol_logdet_col_major(
         //         score_p = X_origᵀ grad_eta → ws.rhs_dev.
         if let Some(ref mut wx_dev_ib) = ws.wx_dev {
             // Large-p path: ddgmm then dgemm, then gemv.
-            left_scale_rows_borrowed(
+            left_scale_rows(
                 &ws.blas,
                 &ws.stream,
                 n,
@@ -1136,7 +767,7 @@ extern "C" __global__ void chol_logdet_col_major(
         // XtWX via fused path (no n*p WX temp) or fallback ddgmm + dgemm.
         if let Some(ref mut wx_dev_rh) = ws.wx_dev {
             // Large-p fallback: WX = diag(w_hessian) · X.
-            left_scale_rows_borrowed(
+            left_scale_rows(
                 &ws.blas,
                 &ws.stream,
                 n,
@@ -1251,14 +882,14 @@ extern "C" __global__ void chol_logdet_col_major(
         let blas = CudaBlas::new(stream.clone()).map_err(|e| format!("cublas init: {e}"))?;
         let x_col = to_col_major(&x);
         let x_dev = pinned_htod(&stream, &x_col)?;
-        let mut w_dev = pinned_htod(
+        let w_dev = pinned_htod(
             &stream,
             weights.as_slice().ok_or("weights must be contiguous")?,
         )?;
         let mut wx_dev = stream
             .alloc_zeros::<f64>(n.checked_mul(p).ok_or("X size overflow")?)
             .map_err(|e| format!("cuda alloc WX: {e}"))?;
-        left_scale_rows(&blas, &stream, n, p, &x_dev, &mut w_dev, &mut wx_dev)?;
+        left_scale_rows(&blas, &stream, n, p, &x_dev, &w_dev, &mut wx_dev)?;
         let mut h_dev = stream
             .alloc_zeros::<f64>(p.checked_mul(p).ok_or("H size overflow")?)
             .map_err(|e| format!("cuda alloc H: {e}"))?;
@@ -1286,47 +917,6 @@ extern "C" __global__ void chol_logdet_col_major(
         from_col_major(&h_col, p, p).ok_or_else(|| "H layout conversion failed".to_string())
     }
 
-    pub(super) fn solve_step(input: PirlsGpuInput<'_>) -> Result<PirlsGpuStep, String> {
-        // One-shot path for the legacy single-step API: validate, build a
-        // one-shot shared+workspace, run a single step, drop. This routes
-        // through `solve_step_on_stream` so there is exactly one math path
-        // for both the batch-mode cubature executor and the single-step
-        // test/bench surface.
-        let (_, p) = validate_design(input.x, input.weights)?;
-        if input.penalty_hessian.dim() != (p, p) {
-            return Err(format!(
-                "penalty Hessian shape {:?} does not match p={p}",
-                input.penalty_hessian.dim()
-            ));
-        }
-        if input.gradient.len() != p {
-            return Err(format!(
-                "gradient length {} does not match p={p}",
-                input.gradient.len()
-            ));
-        }
-        // The legacy single-step API has no GLM data — `solve_step_on_stream`
-        // (which this dispatches to) only reads `shared.x_original_dev`.
-        // The shared upload requires y/prior_w/offset for the loop paths, so
-        // pass zero placeholders sized to the design's row count; they are
-        // never read by the one-shot Newton step path.
-        let n_rows = input.x.nrows();
-        let zero_n = ndarray::Array1::<f64>::zeros(n_rows);
-        let shared =
-            PirlsGpuSharedData::upload_impl(input.x, zero_n.view(), zero_n.view(), zero_n.view())?;
-        let mut ws = SigmaPirlsGpuWorkspace::allocate_impl(&shared)?;
-        solve_step_on_stream(
-            &shared,
-            &mut ws,
-            PirlsStepStreamInput {
-                weights: input.weights,
-                penalty_hessian: input.penalty_hessian,
-                gradient: input.gradient,
-                step_lm_lambda: input.step_lm_lambda,
-            },
-        )
-    }
-
     fn validate_design(
         x: ArrayView2<'_, f64>,
         weights: ArrayView1<'_, f64>,
@@ -1344,49 +934,8 @@ extern "C" __global__ void chol_logdet_col_major(
         Ok((n, p))
     }
 
+    /// `WX = diag(w)·X` on the device.
     fn left_scale_rows(
-        blas: &CudaBlas,
-        stream: &std::sync::Arc<cudarc::driver::CudaStream>,
-        n: usize,
-        p: usize,
-        x_dev: &CudaSlice<f64>,
-        w_dev: &mut CudaSlice<f64>,
-        wx_dev: &mut CudaSlice<f64>,
-    ) -> Result<(), String> {
-        let n_i = to_i32(n)?;
-        let p_i = to_i32(p)?;
-        let handle = *blas.handle();
-        let (x_ptr, _x_record) = x_dev.device_ptr(stream);
-        let (w_ptr, _w_record) = w_dev.device_ptr(stream);
-        let (wx_ptr, _wx_record) = wx_dev.device_ptr_mut(stream);
-        // SAFETY: FFI call into cuBLAS; pointers come from live CudaSlice device buffers sized
-        // n*p (x, wx) and n (w), leading dims match column-major layout, handle is valid.
-        let status = unsafe {
-            cublasDdgmm(
-                handle,
-                cublasSideMode_t::CUBLAS_SIDE_LEFT,
-                n_i,
-                p_i,
-                x_ptr as *const f64,
-                n_i,
-                w_ptr as *const f64,
-                1,
-                wx_ptr as *mut f64,
-                n_i,
-            )
-        };
-        if status == cublasStatus_t::CUBLAS_STATUS_SUCCESS {
-            Ok(())
-        } else {
-            Err(format!("cublasDdgmm failed with {status:?}"))
-        }
-    }
-
-    /// Borrowed-input variant of [`left_scale_rows`] used by the Stage 3.2
-    /// device-input PIRLS step. Reads weights through `&CudaSlice` so the
-    /// caller can keep ownership of the row-reweight buffer across the
-    /// PIRLS iteration without an extra device-side copy.
-    fn left_scale_rows_borrowed(
         blas: &CudaBlas,
         stream: &std::sync::Arc<cudarc::driver::CudaStream>,
         n: usize,
@@ -1422,7 +971,7 @@ extern "C" __global__ void chol_logdet_col_major(
         if status == cublasStatus_t::CUBLAS_STATUS_SUCCESS {
             Ok(())
         } else {
-            Err(format!("cublasDdgmm (borrowed) failed with {status:?}"))
+            Err(format!("cublasDdgmm failed with {status:?}"))
         }
     }
 
@@ -3229,24 +2778,6 @@ pub fn weighted_crossprod_gpu(
     }
 }
 
-pub fn solve_pirls_step_gpu(input: PirlsGpuInput<'_>) -> Result<PirlsGpuStep, String> {
-    #[cfg(not(target_os = "linux"))]
-    {
-        return cpu_fallback::solve_step_cpu(input);
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        if gam_gpu::device_runtime::GpuRuntime::resolve(gam_gpu::global_policy())
-            .map_err(|error| error.to_string())?
-            .is_none()
-        {
-            return cpu_fallback::solve_step_cpu(input);
-        }
-        cuda::solve_step(input)
-    }
-}
-
 /// Upload X_original, y, prior_w, and offset once per model and return a
 /// shared device-resident handle reused across all ρ / σ points. All four
 /// arrays must have the same row-count `n`. The shared handle keeps the
@@ -3360,19 +2891,10 @@ pub(crate) fn solve_gaussian_pls_gpu(
     cuda::solve_gaussian_pls_on_stream(a_orig, b_orig, s_transformed, qs)
 }
 
-/// CPU fallback for the PIRLS-step GPU primitives.  When this build has no
-/// CUDA runtime probed, the GPU entry points must still return numerically
-/// correct results so that callers can route a single code path through
-/// `*_gpu` while the canonical policy layer in `crate::gpu` records whether
-/// device execution was selected. Returning `Err` here would silently force
-/// every caller to grow an `if cuda { .. } else { .. }` branch and risk
-/// drifting away from the GPU formula.
+/// The cross-product on a host without a CUDA runtime, so callers have one path.
 mod cpu_fallback {
-    use super::{PirlsGpuInput, PirlsGpuStep};
     use crate::estimate::reml::assembly::xt_diag_x_dense;
-    use faer::Side;
-    use gam_linalg::faer_ndarray::FaerCholesky;
-    use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
+    use ndarray::{Array2, ArrayView1, ArrayView2};
 
     pub(super) fn weighted_crossprod_cpu(
         x: ArrayView2<'_, f64>,
@@ -3382,49 +2904,6 @@ mod cpu_fallback {
         let x_owned = x.to_owned();
         let w_owned = weights.to_owned();
         Ok(xt_diag_x_dense(&x_owned, &w_owned))
-    }
-
-    pub(super) fn solve_step_cpu(input: PirlsGpuInput<'_>) -> Result<PirlsGpuStep, String> {
-        validate(input.x, input.weights)?;
-        let (_n, p) = input.x.dim();
-        if input.penalty_hessian.dim() != (p, p) {
-            return Err(format!(
-                "penalty Hessian shape {:?} does not match p={p}",
-                input.penalty_hessian.dim()
-            ));
-        }
-        if input.gradient.len() != p {
-            return Err(format!(
-                "gradient length {} does not match p={p}",
-                input.gradient.len()
-            ));
-        }
-        let xtwx = weighted_crossprod_cpu(input.x, input.weights)?;
-        // Exported H_final = XᵀWX + S.
-        let mut penalized_hessian = xtwx.clone();
-        penalized_hessian += &input.penalty_hessian;
-        // H_step = XᵀWX + S + step_lm_lambda·I for the Newton solve only.
-        let mut h_step = xtwx;
-        h_step += &input.penalty_hessian;
-        if input.step_lm_lambda != 0.0 {
-            for i in 0..p {
-                h_step[[i, i]] += input.step_lm_lambda;
-            }
-        }
-        let factor = h_step
-            .cholesky(Side::Lower)
-            .map_err(|e| format!("CPU Cholesky failed in PIRLS fallback: {e:?}"))?;
-        let g = Array1::from_iter(input.gradient.iter().copied());
-        // No negation: `input.gradient` is the full descent-direction RHS
-        // `Xᵀscore − S·β`; solving H·δ = rhs gives δ directly (#257).
-        let direction = factor.solvevec(&g);
-        // Logdet comes from H_step's Cholesky (the actual factored matrix).
-        let logdet = 2.0 * factor.diag().iter().map(|v| v.ln()).sum::<f64>();
-        Ok(PirlsGpuStep {
-            penalized_hessian,
-            direction,
-            logdet,
-        })
     }
 
     fn validate(x: ArrayView2<'_, f64>, weights: ArrayView1<'_, f64>) -> Result<(), String> {
@@ -3473,8 +2952,7 @@ mod pirls_loop_likelihood_scale_tests {
     }
 }
 
-/// Device-resident PIRLS tests: the one-shot step against a host oracle on
-/// every host, the device-resident loop against CPU references on a CUDA
+/// Device-resident PIRLS tests: the loop against CPU references on a CUDA
 /// host, and the decline contract on a device-free host.
 #[cfg(all(test, target_os = "linux"))]
 mod stream_device_parity_tests {
@@ -3512,130 +2990,6 @@ mod stream_device_parity_tests {
             refusal.contains("cannot upload shared GPU PIRLS data"),
             "the device-free refusal must name the device-absence reason, got: {refusal}"
         );
-    }
-
-    /// `XᵀWX + S` by an explicit triple loop. Independent of the cuBLAS /
-    /// faer crossproduct the production path runs, so it pins the ANSWER
-    /// instead of replaying the algorithm.
-    fn xtwx_plus_penalty(
-        x: ndarray::ArrayView2<'_, f64>,
-        w: ndarray::ArrayView1<'_, f64>,
-        s: ndarray::ArrayView2<'_, f64>,
-    ) -> ndarray::Array2<f64> {
-        let (n, p) = x.dim();
-        let mut h = ndarray::Array2::<f64>::zeros((p, p));
-        for k in 0..n {
-            for i in 0..p {
-                for j in 0..p {
-                    h[[i, j]] += w[k] * x[[k, i]] * x[[k, j]];
-                }
-            }
-        }
-        h += &s;
-        h
-    }
-
-    /// `ln det(A)` for a 3×3 matrix via the cofactor expansion — no
-    /// factorization at all, so it is independent of the Cholesky whose
-    /// diagonal the production path sums to report `logdet`.
-    fn logdet_3x3(a: ndarray::ArrayView2<'_, f64>) -> f64 {
-        let det = a[[0, 0]] * (a[[1, 1]] * a[[2, 2]] - a[[1, 2]] * a[[2, 1]])
-            - a[[0, 1]] * (a[[1, 0]] * a[[2, 2]] - a[[1, 2]] * a[[2, 0]])
-            + a[[0, 2]] * (a[[1, 0]] * a[[2, 1]] - a[[1, 1]] * a[[2, 0]]);
-        det.ln()
-    }
-
-    /// #2424: assert the defining properties of one PIRLS Newton step against
-    /// an independent host oracle — `H = XᵀWX + S`, the Newton residual
-    /// `(H + λ_lm·I)·δ = rhs`, and `logdet = ln det(H + λ_lm·I)`. Runs on
-    /// every host: on a CUDA box `solve_pirls_step_gpu` executes the device
-    /// step, on a device-free box the documented CPU fallback, and both owe
-    /// the same triple.
-    fn assert_one_shot_step_matches_host_oracle(
-        x: ndarray::ArrayView2<'_, f64>,
-        weights: ndarray::ArrayView1<'_, f64>,
-        penalty: ndarray::ArrayView2<'_, f64>,
-        gradient: ndarray::ArrayView1<'_, f64>,
-        step_lm_lambda: f64,
-    ) -> PirlsGpuStep {
-        let p = x.ncols();
-        assert_eq!(p, 3, "the closed-form 3×3 logdet oracle fixes p = 3");
-        let step = solve_pirls_step_gpu(PirlsGpuInput {
-            x,
-            weights,
-            penalty_hessian: penalty,
-            gradient,
-            step_lm_lambda,
-        })
-        .expect("the one-shot PIRLS step entry must succeed on every host");
-
-        let h_ref = xtwx_plus_penalty(x, weights, penalty);
-        let mut max_h = 0.0_f64;
-        for i in 0..p {
-            for j in 0..p {
-                max_h = max_h.max((step.penalized_hessian[[i, j]] - h_ref[[i, j]]).abs());
-            }
-        }
-        assert!(
-            max_h <= 1e-12,
-            "exported penalized Hessian must equal XᵀWX + S: max |Δ| = {max_h:.3e}"
-        );
-
-        let mut h_step = h_ref;
-        for i in 0..p {
-            h_step[[i, i]] += step_lm_lambda;
-        }
-        let residual = h_step.dot(&step.direction) - &gradient.to_owned();
-        let max_residual = residual.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
-        assert!(
-            max_residual <= 1e-11,
-            "Newton direction must solve (H + λ_lm·I)·δ = rhs: max |residual| = \
-             {max_residual:.3e}"
-        );
-
-        let logdet_ref = logdet_3x3(h_step.view());
-        assert!(
-            (step.logdet - logdet_ref).abs() <= 1e-11,
-            "logdet must equal ln det(H + λ_lm·I): got {} vs cofactor oracle {logdet_ref}",
-            step.logdet
-        );
-        step
-    }
-
-    /// The one-shot step's defining properties at non-uniform weights, a
-    /// general gradient and a nonzero LM ridge, asserted against the host
-    /// oracle on every host; a device-free host additionally owes the decline
-    /// contract (#2424).
-    #[test]
-    fn one_shot_step_matches_host_oracle_at_weights_and_lm_ridge() {
-        let x = arr2(&[
-            [1.0, 0.5, 0.1],
-            [0.2, -0.3, 1.4],
-            [0.7, 1.1, -0.2],
-            [-0.4, 0.9, 0.6],
-            [0.3, -0.8, 0.5],
-        ]);
-        let weights = ndarray::arr1(&[1.0, 0.8, 1.2, 0.9, 1.05]);
-        // A general gradient: Xᵀ·g_eta for a fixed g_eta of length n.
-        let g_eta = ndarray::arr1(&[0.10_f64, -0.20, 0.05, 0.30, -0.15]);
-        let gradient: ndarray::Array1<f64> = x.t().dot(&g_eta);
-        let penalty = arr2(&[[0.4, 0.0, 0.0], [0.0, 0.9, 0.0], [0.0, 0.0, 1.2]]);
-        let lm_ridge = 0.1;
-
-        // EVERY HOST: the production one-shot step owes the host oracle its
-        // (H, direction, logdet) triple — the device path on a CUDA box, the
-        // documented CPU fallback otherwise.
-        drop(assert_one_shot_step_matches_host_oracle(
-            x.view(),
-            weights.view(),
-            penalty.view(),
-            gradient.view(),
-            lm_ridge,
-        ));
-
-        if !device_available() {
-            assert_device_seam_declines_without_cuda();
-        }
     }
 
     /// Deterministic BernoulliLogit hill-climb fixture: `X` from a fixed sine
@@ -3969,14 +3323,12 @@ mod stream_device_parity_tests {
     /// Gaussian-identity fit reaches OLS β to high precision in a
     /// handful of iterations and matches the closed-form
     /// `(XᵀX + Sλ)⁻¹·Xᵀy` solution.
-    ///
-    /// #2424: the same OLS claim is checkable without a device through the
-    /// one-shot production entry — Gaussian identity has `W = I` and score
-    /// `y − Xβ₀ = y` at `β₀ = 0`, so a SINGLE Newton step from zero IS the
-    /// ridge-OLS solution. That half runs on every host; the device-resident
-    /// loop's own convergence stays in the CUDA branch.
     #[test]
     fn pirls_loop_converges_to_ols_solution_on_gaussian_identity() {
+        if !device_available() {
+            assert_device_seam_declines_without_cuda();
+            return;
+        }
         let x = arr2(&[
             [1.0, 0.5, 0.1],
             [0.2, -0.3, 1.4],
@@ -3996,7 +3348,7 @@ mod stream_device_parity_tests {
         let penalty = ndarray::Array2::<f64>::eye(p) * 1e-4; // tiny ridge
         let beta0 = ndarray::Array1::<f64>::zeros(p);
 
-        // Closed-form OLS (with tiny ridge). Shared by both halves.
+        // Closed-form OLS (with tiny ridge).
         let xtx = x.t().dot(&x);
         let xty = x.t().dot(&y);
         let h_ref = xtx + &penalty;
@@ -4006,35 +3358,6 @@ mod stream_device_parity_tests {
             .cholesky(faer::Side::Lower)
             .expect("OLS reference Cholesky");
         let beta_ref: ndarray::Array1<f64> = chol.solvevec(&xty);
-
-        // EVERY HOST: one Newton step from β₀ = 0 under Gaussian identity has
-        // W = I and RHS = Xᵀy, so `direction` IS the ridge-OLS solution. The
-        // one-shot production entry runs the device step on a CUDA box and the
-        // documented CPU fallback otherwise; both owe this β and the host
-        // oracle's (H, residual, logdet) triple.
-        let one_shot = assert_one_shot_step_matches_host_oracle(
-            x.view(),
-            prior_w.view(),
-            penalty.view(),
-            xty.view(),
-            0.0,
-        );
-        let mut max_beta_delta = 0.0_f64;
-        for i in 0..p {
-            max_beta_delta = max_beta_delta.max((one_shot.direction[i] - beta_ref[i]).abs());
-        }
-        assert!(
-            max_beta_delta <= 1e-9,
-            "one-shot Gaussian-identity step must equal the closed-form ridge OLS \
-             solution: max |Δβ| = {max_beta_delta:.3e}"
-        );
-
-        if !device_available() {
-            // The device-resident LOOP needs a device; the decline contract
-            // and the OLS identity above do not.
-            assert_device_seam_declines_without_cuda();
-            return;
-        }
 
         let offset_ols = ndarray::Array1::<f64>::zeros(n);
         let shared = upload_shared_pirls_gpu(x.view(), y.view(), prior_w.view(), offset_ols.view())
