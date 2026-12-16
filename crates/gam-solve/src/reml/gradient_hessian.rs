@@ -4813,21 +4813,10 @@ impl<'a> RemlState<'a> {
     }
 
     pub(crate) fn active_constraint_free_basis(&self, pr: &PirlsResult) -> Option<Array2<f64>> {
-        let lin = pr.linear_constraints_transformed.as_ref()?;
-        // The active face the constrained solver and the outer KKT gate certify:
-        // scaled slack `(aᵢᵀβ − bᵢ)/‖aᵢ‖` within the primal feasibility contract, on
-        // unit-scaled rows (#2469).
-        let face = crate::active_set::active_face(pr.beta_transformed.as_ref(), lin)?;
-        if face.active_idx.is_empty() {
-            return None;
-        }
-        // Orthonormal basis for null(A_active): the SVD's own rank band, completed by
-        // pivoted Gram-Schmidt with no cutoff on an accepted residual.
-        let (rank, null_basis) = crate::active_set::null_space_of_rows(&face.a_active)?;
-        if rank == 0 {
-            return None;
-        }
-        Some(null_basis)
+        crate::active_set::free_basis_of_active_rows(
+            pr.beta_transformed.as_ref(),
+            pr.linear_constraints_transformed.as_ref()?,
+        )
     }
 
     /// Construct a `BarrierConfig` from linear inequality constraints `A β ≥ b`

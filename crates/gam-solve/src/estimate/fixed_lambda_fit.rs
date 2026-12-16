@@ -310,7 +310,21 @@ pub fn fit_nested_at_fitted_log_lambdas(
         && matches!(reporting.scale, LikelihoodScaleMetadata::ProfiledGaussian)
     {
         let observations = inputs.weights.iter().filter(|weight| **weight > 0.0).count() as f64;
-        let residual_df = observations - result.edf;
+        let edf = match super::active_face::ActiveFace::at_mode(&result, inputs.y.len())? {
+            Some(face) => {
+                let reparam = &result.reparam_result;
+                let lambdas = LogSmoothingParamsView::new(rho.view())?.exact_exp();
+                face.edf_bundle(
+                    &reparam.applied_penalties()?,
+                    &reparam.e_transformed,
+                    &lambdas,
+                    true,
+                )?
+                .edf_total
+            }
+            None => result.edf,
+        };
+        let residual_df = observations - edf;
         let deviance = result.deviance;
         if !(residual_df > 0.0 && residual_df <= observations && deviance > 0.0) {
             return Ok(NestedFixedLambdaOutcome::Unsupported(format!(

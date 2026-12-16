@@ -470,6 +470,20 @@ pub(crate) fn null_space_of_rows(rows: &Array2<f64>) -> Option<(usize, Array2<f6
     Some((rank, null_space_complement(&vt, rank)?))
 }
 
+/// Orthonormal basis of the directions the rows active at `beta` leave free, or `None`
+/// where no row binds.
+pub(crate) fn free_basis_of_active_rows(
+    beta: &Array1<f64>,
+    constraints: &LinearInequalityConstraints,
+) -> Option<Array2<f64>> {
+    let face = active_face(beta, constraints)?;
+    if face.active_idx.is_empty() {
+        return None;
+    }
+    let (rank, free) = null_space_of_rows(&face.a_active)?;
+    (rank > 0).then_some(free)
+}
+
 /// Whether a row whose unit-normalized slack is `scaled_slack` is active: the
 /// ONE activity rule of the inequality system, at the resolution the solver
 /// publishes for feasibility ([`ACTIVE_SET_PRIMAL_FEASIBILITY_TOL`]). A

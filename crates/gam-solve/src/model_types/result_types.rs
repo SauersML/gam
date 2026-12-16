@@ -3390,6 +3390,9 @@ pub struct FitInference {
     pub beta_covariance_frequentist: Option<Array2<f64>>,
     /// Coefficient-space influence matrix F = H⁻¹ X'WX. Its trace is the total EDF.
     #[serde(default)]
+    ///
+    /// Where inequality constraints bind, this is the mode's own influence on its
+    /// active face, `Z(ZᵀHZ)⁻¹Zᵀ·X'WX`, and `edf_total` is its trace.
     pub coefficient_influence: Option<Array2<f64>>,
     /// Weighted Gram `X'WX = H − S(λ)`, in the penalized Hessian's frame (the
     /// coefficient gauge's active frame when geometry is present; read it in

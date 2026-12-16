@@ -59,6 +59,7 @@ pub mod reml;
 
 pub use reml::reml_outer_engine::PenaltyCoordinate;
 
+mod active_face;
 mod edf_accounting;
 mod evaluation;
 mod external_options;
