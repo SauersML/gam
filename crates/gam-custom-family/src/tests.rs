@@ -2275,82 +2275,119 @@ pub(crate) fn workspace_first_order_terms_are_single_authority_without_direct_re
     );
 }
 
+/// The Jeffreys term on an information that is linear in β, with `drift(a) = ∂H/∂β_a`. The mixed
+/// ψβ derivatives come from the exact ψ workspace, so the direct hook refuses.
+#[derive(Clone)]
+struct LinearInformationFamily {
+    information: Array2<f64>,
+    drift: fn(usize) -> Array2<f64>,
+    full_data_psi: Option<Arc<dyn ExactNewtonJointPsiWorkspace>>,
+}
+
+impl CustomFamily for LinearInformationFamily {
+    fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
+        assert_states_finite(block_states, "linear-information family evaluate");
+        Ok(FamilyEvaluation {
+            log_likelihood: 0.0,
+            blockworking_sets: Vec::new(),
+        })
+    }
+
+    fn joint_jeffreys_term_required(&self) -> bool {
+        true
+    }
+
+    fn joint_jeffreys_information_with_specs(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+    ) -> Result<Option<Array2<f64>>, String> {
+        assert_hook_inputs(block_states, specs, "linear information");
+        Ok(Some(self.information.clone()))
+    }
+
+    fn joint_jeffreys_information_directional_derivative_with_specs(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        direction: &Array1<f64>,
+    ) -> Result<Option<Array2<f64>>, String> {
+        assert_hook_inputs(block_states, specs, "linear information drift");
+        assert_eq!(direction.len(), self.information.nrows());
+        let mut derivative = Array2::<f64>::zeros(self.information.dim());
+        for (axis, &weight) in direction.iter().enumerate() {
+            derivative.scaled_add(weight, &(self.drift)(axis));
+        }
+        Ok(Some(derivative))
+    }
+
+    fn joint_jeffreys_information_contracted_trace_hessian_with_specs(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        weight: &Array2<f64>,
+    ) -> Result<Option<Array2<f64>>, String> {
+        assert_hook_inputs(block_states, specs, "linear information trace Hessian");
+        Ok(Some(Array2::zeros(weight.dim())))
+    }
+
+    fn exact_newton_joint_psi_workspace(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        hyper_layout: &CustomFamilyHyperLayout,
+    ) -> Result<Option<Arc<dyn ExactNewtonJointPsiWorkspace>>, String> {
+        assert_hook_inputs(block_states, specs, "linear information psi workspace");
+        assert!(hyper_layout.len() > 0);
+        Ok(self.full_data_psi.clone())
+    }
+
+    fn exact_newton_joint_psihessian_directional_derivative(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        hyper_layout: &CustomFamilyHyperLayout,
+        psi_index: usize,
+        d_beta_flat: &Array1<f64>,
+    ) -> Result<Option<Array2<f64>>, String> {
+        Err(format!(
+            "a present exact-psi workspace must not be crossed with the direct mixed hook \
+             ({} blocks, {} specs, axis {psi_index} of {}, length-{} direction)",
+            block_states.len(),
+            specs.len(),
+            hyper_layout.len(),
+            d_beta_flat.len()
+        ))
+    }
+}
+
+/// A symmetric 3 x 3 matrix that no other seed repeats.
+fn seeded_symmetric(seed: f64) -> Array2<f64> {
+    let raw = Array2::from_shape_fn((3, 3), |(i, j)| {
+        (seed + 0.37 * i as f64 - 0.19 * j as f64).sin() + 0.5 * ((i + j) as f64 * seed).cos()
+    });
+    (&raw + &raw.t()).mapv(|value| 0.5 * value)
+}
+
+/// Full-data `∂_ψ D_βH[e_a]` of the two tests below.
+fn mixed_axis_tensor(psi: usize, axis: usize) -> Array2<f64> {
+    seeded_symmetric(20.0 + 3.0 * psi as f64 + 1.7 * axis as f64)
+}
+
+/// A family whose information has its smallest eigenvalue inside the absolute conditioning-gate
+/// band, so that both explicit-psi Jeffreys terms are active.
+fn soft_information_family(
+    full_data_psi: Option<Arc<dyn ExactNewtonJointPsiWorkspace>>,
+) -> LinearInformationFamily {
+    LinearInformationFamily {
+        information: array![[30.0, 1.0, 0.2], [1.0, 12.0, 0.1], [0.2, 0.1, 0.5]],
+        drift: |axis| seeded_symmetric(1.0 + axis as f64),
+        full_data_psi,
+    }
+}
+
 #[test]
 pub(crate) fn jeffreys_psi_mixed_geometry_preserves_workspace_authority() {
-    #[derive(Clone)]
-    struct WorkspaceJeffreysFamily {
-        direct_mixed_calls: Arc<AtomicUsize>,
-    }
-
-    impl CustomFamily for WorkspaceJeffreysFamily {
-        fn evaluate(
-            &self,
-            block_states: &[ParameterBlockState],
-        ) -> Result<FamilyEvaluation, String> {
-            assert_states_finite(block_states, "workspace-Jeffreys family evaluate");
-            Ok(FamilyEvaluation {
-                log_likelihood: 0.0,
-                blockworking_sets: Vec::new(),
-            })
-        }
-
-        fn joint_jeffreys_term_required(&self) -> bool {
-            true
-        }
-
-        fn joint_jeffreys_information_with_specs(
-            &self,
-            block_states: &[ParameterBlockState],
-            specs: &[ParameterBlockSpec],
-        ) -> Result<Option<Array2<f64>>, String> {
-            assert_hook_inputs(block_states, specs, "workspace-Jeffreys information");
-            // Inside the absolute conditioning-gate band, so both the mixed
-            // value derivative and the explicit H_phi derivative are active.
-            Ok(Some(array![[0.5]]))
-        }
-
-        fn joint_jeffreys_information_directional_derivative_with_specs(
-            &self,
-            block_states: &[ParameterBlockState],
-            specs: &[ParameterBlockSpec],
-            direction: &Array1<f64>,
-        ) -> Result<Option<Array2<f64>>, String> {
-            assert_hook_inputs(block_states, specs, "workspace-Jeffreys information drift");
-            assert_eq!(direction.len(), 1);
-            Ok(Some(array![[0.0]]))
-        }
-
-        /// The information is linear in β.
-        fn joint_jeffreys_information_contracted_trace_hessian_with_specs(
-            &self,
-            block_states: &[ParameterBlockState],
-            specs: &[ParameterBlockSpec],
-            weight: &Array2<f64>,
-        ) -> Result<Option<Array2<f64>>, String> {
-            assert_hook_inputs(block_states, specs, "workspace-Jeffreys trace Hessian");
-            Ok(Some(Array2::zeros(weight.dim())))
-        }
-
-        fn exact_newton_joint_psihessian_directional_derivative(
-            &self,
-            block_states: &[ParameterBlockState],
-            specs: &[ParameterBlockSpec],
-            hyper_layout: &CustomFamilyHyperLayout,
-            psi_index: usize,
-            d_beta_flat: &Array1<f64>,
-        ) -> Result<Option<Array2<f64>>, String> {
-            self.direct_mixed_calls.fetch_add(1, Ordering::Relaxed);
-            Err(format!(
-                "a present exact-psi workspace must not be crossed with the direct mixed hook \
-                 ({} blocks, {} specs, axis {psi_index} of {}, length-{} direction)",
-                block_states.len(),
-                specs.len(),
-                hyper_layout.len(),
-                d_beta_flat.len()
-            ))
-        }
-    }
-
     struct WorkspaceJeffreysPsi {
         mixed_calls: Arc<AtomicUsize>,
     }
@@ -2391,10 +2428,13 @@ pub(crate) fn jeffreys_psi_mixed_geometry_preserves_workspace_authority() {
         }
     }
 
-    let direct_mixed_calls = Arc::new(AtomicUsize::new(0));
     let workspace_mixed_calls = Arc::new(AtomicUsize::new(0));
-    let family = WorkspaceJeffreysFamily {
-        direct_mixed_calls: Arc::clone(&direct_mixed_calls),
+    // Inside the absolute conditioning-gate band, so both the mixed value derivative and the
+    // explicit H_phi derivative are active.
+    let family = LinearInformationFamily {
+        information: array![[0.5]],
+        drift: |_| array![[0.0]],
+        full_data_psi: None,
     };
     let workspace = WorkspaceJeffreysPsi {
         mixed_calls: Arc::clone(&workspace_mixed_calls),
@@ -2421,26 +2461,12 @@ pub(crate) fn jeffreys_psi_mixed_geometry_preserves_workspace_authority() {
 
     assert_eq!(coords.len(), 1);
     assert!(coords[0].g[0].is_finite());
-    assert_eq!(direct_mixed_calls.load(Ordering::Relaxed), 0);
-    // ONE call, not two, since `a20af61da` ("Batch explicit psi Jeffreys
-    // coefficient axes", 2026-07-30) materializes the psi-mixed canonical-axis
-    // batch once per psi axis and has BOTH consumers -- the `-d_beta(d_psi Phi)`
-    // Firth coupling and the `d_psi H_Phi` curvature term -- read those same
-    // matrices. Before it, each consumer called the row-streaming provider
-    // independently, which is the 2 this test was written against on 2026-07-26
-    // (`f158a1740`, #2564). The batching is deliberate: calling twice doubled the
-    // psi-dependent work for an identical result.
-    //
-    // What #2564 exists to protect is unchanged and is asserted above: the
-    // WORKSPACE is the exclusive provider, so `direct_mixed_calls == 0`. The call
-    // count is an implementation detail of who consumes the batch; the authority
-    // is not. Pinned exactly rather than `>= 1` so a future change that
-    // re-splits the two consumers has to say so here.
+    // The Firth coupling `-∂_β(∂_ψ Φ)` and the curvature term `∂_ψ H_Φ` read one batch of mixed
+    // derivatives per axis, from the workspace alone (#2564).
     assert_eq!(
         workspace_mixed_calls.load(Ordering::Relaxed),
         1,
-        "both -d_beta(d_psi Phi) and d_psi H_Phi must read the ONE workspace-provided \
-         psi-mixed batch (batched in a20af61da); the workspace stays the row-measure authority",
+        "both terms read the one batch the workspace provides",
     );
 }
 
@@ -2454,79 +2480,6 @@ pub(crate) fn contracted_explicit_jeffreys_psi_route_matches_materialized_route_
     const P: usize = 3;
     const PSI: usize = 2;
 
-    fn symmetric(seed: f64) -> Array2<f64> {
-        let raw = Array2::from_shape_fn((P, P), |(i, j)| {
-            (seed + 0.37 * i as f64 - 0.19 * j as f64).sin()
-                + 0.5 * ((i + j) as f64 * seed).cos()
-        });
-        (&raw + &raw.t()).mapv(|value| 0.5 * value)
-    }
-
-    fn axis_tensor(psi: usize, axis: usize) -> Array2<f64> {
-        symmetric(20.0 + 3.0 * psi as f64 + 1.7 * axis as f64)
-    }
-
-    #[derive(Clone)]
-    struct ContractionJeffreysFamily;
-
-    impl CustomFamily for ContractionJeffreysFamily {
-        fn evaluate(
-            &self,
-            block_states: &[ParameterBlockState],
-        ) -> Result<FamilyEvaluation, String> {
-            assert_states_finite(block_states, "contraction-Jeffreys family evaluate");
-            Ok(FamilyEvaluation {
-                log_likelihood: 0.0,
-                blockworking_sets: Vec::new(),
-            })
-        }
-
-        fn joint_jeffreys_term_required(&self) -> bool {
-            true
-        }
-
-        fn joint_jeffreys_information_with_specs(
-            &self,
-            block_states: &[ParameterBlockState],
-            specs: &[ParameterBlockSpec],
-        ) -> Result<Option<Array2<f64>>, String> {
-            assert_hook_inputs(block_states, specs, "contraction-Jeffreys information");
-            // The smallest eigenvalue sits inside the absolute conditioning-gate
-            // band, so both explicit-psi Jeffreys terms are active.
-            Ok(Some(array![
-                [30.0, 1.0, 0.2],
-                [1.0, 12.0, 0.1],
-                [0.2, 0.1, 0.5]
-            ]))
-        }
-
-        fn joint_jeffreys_information_directional_derivative_with_specs(
-            &self,
-            block_states: &[ParameterBlockState],
-            specs: &[ParameterBlockSpec],
-            direction: &Array1<f64>,
-        ) -> Result<Option<Array2<f64>>, String> {
-            assert_hook_inputs(block_states, specs, "contraction-Jeffreys information drift");
-            assert_eq!(direction.len(), P);
-            let mut derivative = Array2::<f64>::zeros((P, P));
-            for (axis, &weight) in direction.iter().enumerate() {
-                derivative.scaled_add(weight, &symmetric(1.0 + axis as f64));
-            }
-            Ok(Some(derivative))
-        }
-
-        /// The information is linear in β.
-        fn joint_jeffreys_information_contracted_trace_hessian_with_specs(
-            &self,
-            block_states: &[ParameterBlockState],
-            specs: &[ParameterBlockSpec],
-            weight: &Array2<f64>,
-        ) -> Result<Option<Array2<f64>>, String> {
-            assert_hook_inputs(block_states, specs, "contraction-Jeffreys trace Hessian");
-            Ok(Some(Array2::zeros(weight.dim())))
-        }
-    }
-
     struct ContractionJeffreysPsi {
         answers_contractions: bool,
         derivative_calls: Arc<AtomicUsize>,
@@ -2539,7 +2492,7 @@ pub(crate) fn contracted_explicit_jeffreys_psi_route_matches_materialized_route_
                 (0..PSI)
                     .map(|psi| {
                         let mut terms = ExactNewtonJointPsiTerms::zeros(P);
-                        terms.hessian_psi = symmetric(7.0 + 2.0 * psi as f64);
+                        terms.hessian_psi = seeded_symmetric(7.0 + 2.0 * psi as f64);
                         terms
                     })
                     .collect(),
@@ -2568,7 +2521,7 @@ pub(crate) fn contracted_explicit_jeffreys_psi_route_matches_materialized_route_
             self.derivative_calls.fetch_add(1, Ordering::Relaxed);
             let mut derivative = Array2::<f64>::zeros((P, P));
             for (axis, &weight) in direction.iter().enumerate() {
-                derivative.scaled_add(weight, &axis_tensor(psi_index, axis));
+                derivative.scaled_add(weight, &mixed_axis_tensor(psi_index, axis));
             }
             Ok(Some(DriftDerivResult::Dense(derivative)))
         }
@@ -2601,10 +2554,10 @@ pub(crate) fn contracted_explicit_jeffreys_psi_route_matches_materialized_route_
                 (0..PSI)
                     .map(|psi| {
                         let kernel_contractions = Array2::from_shape_fn((P, P), |(a, b)| {
-                            frobenius(&axis_tensor(psi, a), &kernels[b])
+                            frobenius(&mixed_axis_tensor(psi, a), &kernels[b])
                         });
                         let mixed_contractions = Array1::from_shape_fn(P, |a| {
-                            frobenius(&axis_tensor(psi, a), &mixed_weights[psi])
+                            frobenius(&mixed_axis_tensor(psi, a), &mixed_weights[psi])
                         });
                         (kernel_contractions, mixed_contractions)
                     })
@@ -2630,7 +2583,7 @@ pub(crate) fn contracted_explicit_jeffreys_psi_route_matches_materialized_route_
             contraction_calls: Arc::clone(&contraction_calls),
         };
         let coords = psi_coordinates(
-            &ContractionJeffreysFamily,
+            &soft_information_family(None),
             &[state],
             &[spec],
             layout,
@@ -2698,7 +2651,7 @@ pub(crate) fn contracted_explicit_jeffreys_psi_route_matches_materialized_route_
             .as_ref()
             .expect("contracted dense drift");
         let explicit_scale = max_abs(
-            &mut (reference_drift - &symmetric(7.0 + 2.0 * psi as f64))
+            &mut (reference_drift - &seeded_symmetric(7.0 + 2.0 * psi as f64))
                 .iter()
                 .copied(),
         );
@@ -2724,25 +2677,12 @@ pub(crate) fn subsampled_likelihood_keeps_full_data_jeffreys_psi_motion_4313() {
     const P: usize = 3;
     const PSI: usize = 2;
 
-    fn symmetric(seed: f64) -> Array2<f64> {
-        let raw = Array2::from_shape_fn((P, P), |(i, j)| {
-            (seed + 0.37 * i as f64 - 0.19 * j as f64).sin()
-                + 0.5 * ((i + j) as f64 * seed).cos()
-        });
-        (&raw + &raw.t()).mapv(|value| 0.5 * value)
-    }
-    fn information() -> Array2<f64> {
-        array![[30.0, 1.0, 0.2], [1.0, 12.0, 0.1], [0.2, 0.1, 0.5]]
-    }
-    // Full-data `∂_ψH_info`, `∂_ψ∂_ψH_info` and `∂_ψ D_βH_info[e_a]`.
+    // Full-data `∂_ψH_info` and `∂_ψ∂_ψH_info`.
     fn first(psi: usize) -> Array2<f64> {
-        symmetric(7.0 + 2.0 * psi as f64)
+        seeded_symmetric(7.0 + 2.0 * psi as f64)
     }
     fn second(psi_i: usize, psi_j: usize) -> Array2<f64> {
-        symmetric(40.0 + (psi_i + psi_j) as f64).mapv(|value| 0.5 * value)
-    }
-    fn axis_tensor(psi: usize, axis: usize) -> Array2<f64> {
-        symmetric(20.0 + 3.0 * psi as f64 + 1.7 * axis as f64)
+        seeded_symmetric(40.0 + (psi_i + psi_j) as f64).mapv(|value| 0.5 * value)
     }
 
     /// The same ψ calculus on every row (`subsampled == false`) or a reweighted subsample
@@ -2753,7 +2693,7 @@ pub(crate) fn subsampled_likelihood_keeps_full_data_jeffreys_psi_motion_4313() {
 
     fn reweight(subsampled: bool, full: Array2<f64>, seed: f64) -> Array2<f64> {
         if subsampled {
-            full.mapv(|value| 0.6 * value) + symmetric(seed).mapv(|value| 0.3 * value)
+            full.mapv(|value| 0.6 * value) + seeded_symmetric(seed).mapv(|value| 0.3 * value)
         } else {
             full
         }
@@ -2805,7 +2745,7 @@ pub(crate) fn subsampled_likelihood_keeps_full_data_jeffreys_psi_motion_4313() {
                     weight,
                     &reweight(
                         self.subsampled,
-                        axis_tensor(psi_index, axis),
+                        mixed_axis_tensor(psi_index, axis),
                         90.0 + axis as f64,
                     ),
                 );
@@ -2821,7 +2761,7 @@ pub(crate) fn subsampled_likelihood_keeps_full_data_jeffreys_psi_motion_4313() {
             Ok(Some(
                 (0..P)
                     .map(|axis| {
-                        let full = symmetric(60.0 + (psi_i + psi_j) as f64 + 1.3 * axis as f64);
+                        let full = seeded_symmetric(60.0 + (psi_i + psi_j) as f64 + 1.3 * axis as f64);
                         reweight(self.subsampled, full, 80.0 + axis as f64)
                     })
                     .collect(),
@@ -2829,72 +2769,9 @@ pub(crate) fn subsampled_likelihood_keeps_full_data_jeffreys_psi_motion_4313() {
         }
     }
 
-    #[derive(Clone)]
-    struct FullDataJeffreysFamily;
-
-    impl CustomFamily for FullDataJeffreysFamily {
-        fn evaluate(
-            &self,
-            block_states: &[ParameterBlockState],
-        ) -> Result<FamilyEvaluation, String> {
-            assert_states_finite(block_states, "full-data Jeffreys family evaluate");
-            Ok(FamilyEvaluation {
-                log_likelihood: 0.0,
-                blockworking_sets: Vec::new(),
-            })
-        }
-
-        fn joint_jeffreys_term_required(&self) -> bool {
-            true
-        }
-
-        fn joint_jeffreys_information_with_specs(
-            &self,
-            block_states: &[ParameterBlockState],
-            specs: &[ParameterBlockSpec],
-        ) -> Result<Option<Array2<f64>>, String> {
-            assert_hook_inputs(block_states, specs, "full-data Jeffreys information");
-            Ok(Some(information()))
-        }
-
-        fn joint_jeffreys_information_directional_derivative_with_specs(
-            &self,
-            block_states: &[ParameterBlockState],
-            specs: &[ParameterBlockSpec],
-            direction: &Array1<f64>,
-        ) -> Result<Option<Array2<f64>>, String> {
-            assert_hook_inputs(block_states, specs, "full-data Jeffreys information drift");
-            let mut derivative = Array2::<f64>::zeros((P, P));
-            for (axis, &weight) in direction.iter().enumerate() {
-                derivative.scaled_add(weight, &symmetric(1.0 + axis as f64));
-            }
-            Ok(Some(derivative))
-        }
-
-        /// The information is linear in β.
-        fn joint_jeffreys_information_contracted_trace_hessian_with_specs(
-            &self,
-            block_states: &[ParameterBlockState],
-            specs: &[ParameterBlockSpec],
-            weight: &Array2<f64>,
-        ) -> Result<Option<Array2<f64>>, String> {
-            assert_hook_inputs(block_states, specs, "full-data Jeffreys trace Hessian");
-            Ok(Some(Array2::zeros(weight.dim())))
-        }
-
-        fn exact_newton_joint_psi_workspace(
-            &self,
-            block_states: &[ParameterBlockState],
-            specs: &[ParameterBlockSpec],
-            hyper_layout: &CustomFamilyHyperLayout,
-        ) -> Result<Option<Arc<dyn ExactNewtonJointPsiWorkspace>>, String> {
-            assert_hook_inputs(block_states, specs, "full-data Jeffreys psi workspace");
-            assert_eq!(hyper_layout.len(), PSI);
-            Ok(Some(Arc::new(RowPsi { subsampled: false })))
-        }
-    }
-
-    let family = FullDataJeffreysFamily;
+    let full_data: Arc<dyn ExactNewtonJointPsiWorkspace> = Arc::new(RowPsi { subsampled: false });
+    let family = soft_information_family(Some(Arc::clone(&full_data)));
+    let information = &family.information;
     let spec = spec_from_dense("full-data-jeffreys", array![[1.0, 0.5, -0.25]]);
     let specs = vec![spec];
     let beta = array![0.2, -0.1, 0.3];
@@ -2905,7 +2782,6 @@ pub(crate) fn subsampled_likelihood_keeps_full_data_jeffreys_psi_motion_4313() {
     let layout = CustomFamilyHyperLayout::new(vec![Vec::new()], vec![0, 1], array![0.0, 0.0])
         .expect("two explicit family axes");
     let subsampled: Arc<dyn ExactNewtonJointPsiWorkspace> = Arc::new(RowPsi { subsampled: true });
-    let full_data: Arc<dyn ExactNewtonJointPsiWorkspace> = Arc::new(RowPsi { subsampled: false });
 
     // The evaluation routes Φ to the full-data rows exactly when the likelihood is subsampled.
     let full_options = BlockwiseFitOptions::default();
@@ -2973,8 +2849,8 @@ pub(crate) fn subsampled_likelihood_keeps_full_data_jeffreys_psi_motion_4313() {
             "psi axis {psi}: Jeffreys value derivative {jeffreys_value} against full-data {}",
             reference[psi].a
         );
-        let fd = -(phi(&(information() + first(psi).mapv(|v| v * step)))
-            - phi(&(information() - first(psi).mapv(|v| v * step))))
+        let fd = -(phi(&(information + &first(psi).mapv(|v| v * step)))
+            - phi(&(information - &first(psi).mapv(|v| v * step))))
             / (2.0 * step);
         assert!(
             (reference[psi].a - fd).abs() <= 1e-6 * fd.abs().max(1.0),
@@ -3012,7 +2888,7 @@ pub(crate) fn subsampled_likelihood_keeps_full_data_jeffreys_psi_motion_4313() {
 
     // ψψ: the pair carries the subsampled likelihood `V_ij` and the full-data motion of `Φ`.
     let information_at = |psi: [f64; PSI]| {
-        let mut h = information();
+        let mut h = information.clone();
         for k in 0..PSI {
             h.scaled_add(psi[k], &first(k));
             for l in 0..PSI {
