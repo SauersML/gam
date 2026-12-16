@@ -1,8 +1,5 @@
-// ── Phase 7: joint-Hessian directional-derivative subsample tests ──
-
 #[test]
 fn rigid_psi_all_beta_axes_matches_directional_and_finite_difference_979() {
-    use crate::outer_subsample::OuterScoreSubsample;
     // Unequal block widths and nonuniform weights exercise all coefficient
     // permutations, including repeated indices and both moving designs.
     for empirical in [false, true] {
@@ -51,67 +48,55 @@ fn rigid_psi_all_beta_axes_matches_directional_and_finite_difference_979() {
                 )]
             })
             .collect();
-        for subsampled in [false, true] {
-            let mut options = BlockwiseFitOptions::default();
-            if subsampled {
-                options.outer_score_subsample =
-                    Some(Arc::new(OuterScoreSubsample::from_uniform_inclusion_mask(
-                        (0..n).step_by(3).collect(),
-                        n,
-                        979,
-                    )));
-            }
-            let cache = family.build_exact_eval_cache(&states).unwrap();
-            for psi in 0..2 {
-                let batch = family
-                    .rigid_psi_hessian_all_beta_axes(&states, &blocks, psi, &cache, &options)
+        let cache = family.build_exact_eval_cache(&states).unwrap();
+        for psi in 0..2 {
+            let batch = family
+                .rigid_psi_hessian_all_beta_axes(&states, &blocks, psi, &cache)
+                .unwrap()
+                .unwrap();
+            for axis in 0..5 {
+                let mut direction = Array1::zeros(5);
+                direction[axis] = 1.0;
+                let old = family
+                    .joint_psi_hessian_derivative(
+                        &states, &blocks, psi, &direction, &cache,
+                    )
                     .unwrap()
-                    .unwrap();
-                for axis in 0..5 {
-                    let mut direction = Array1::zeros(5);
-                    direction[axis] = 1.0;
-                    let old = family
-                        .joint_psi_hessian_derivative(
-                            &states, &blocks, psi, &direction, &cache, &options,
+                    .unwrap()
+                    .to_dense(&cache.slices);
+                let rel = rel_diff_array2(&batch[axis], &old);
+                assert!(
+                    rel < 2e-12,
+                    "empirical={empirical} psi={psi} axis={axis} directional error={rel}"
+                );
+                let h = 2e-5;
+                let evaluate = |step: f64| {
+                    let mut perturbed = states.clone();
+                    let block = usize::from(axis >= widths[0]);
+                    let local = axis - if block == 0 { 0 } else { widths[0] };
+                    perturbed[block].beta[local] += step;
+                    perturbed[block].eta = designs[block].dot(&perturbed[block].beta);
+                    let perturbed_cache = family.build_exact_eval_cache(&perturbed).unwrap();
+                    let terms = family
+                        .exact_newton_joint_psi_terms_from_cache(
+                            &perturbed,
+                            &blocks,
+                            psi,
+                            &perturbed_cache,
                         )
                         .unwrap()
-                        .unwrap()
-                        .to_dense(&cache.slices);
-                    let rel = rel_diff_array2(&batch[axis], &old);
-                    assert!(
-                        rel < 2e-12,
-                        "empirical={empirical} subsample={subsampled} psi={psi} axis={axis} directional error={rel}"
-                    );
-                    let h = 2e-5;
-                    let evaluate = |step: f64| {
-                        let mut perturbed = states.clone();
-                        let block = usize::from(axis >= widths[0]);
-                        let local = axis - if block == 0 { 0 } else { widths[0] };
-                        perturbed[block].beta[local] += step;
-                        perturbed[block].eta = designs[block].dot(&perturbed[block].beta);
-                        let perturbed_cache = family.build_exact_eval_cache(&perturbed).unwrap();
-                        let terms = family
-                            .exact_newton_joint_psi_terms_from_cache(
-                                &perturbed,
-                                &blocks,
-                                psi,
-                                &perturbed_cache,
-                                &options,
-                            )
-                            .unwrap()
-                            .unwrap();
-                        match terms.hessian_psi_operator {
-                            Some(op) => op.to_dense(),
-                            None => terms.hessian_psi,
-                        }
-                    };
-                    let fd = (evaluate(h) - evaluate(-h)) / (2.0 * h);
-                    let rel = rel_diff_array2(&batch[axis], &fd);
-                    assert!(
-                        rel < 2e-7,
-                        "empirical={empirical} subsample={subsampled} psi={psi} axis={axis} FD error={rel}"
-                    );
-                }
+                        .unwrap();
+                    match terms.hessian_psi_operator {
+                        Some(op) => op.to_dense(),
+                        None => terms.hessian_psi,
+                    }
+                };
+                let fd = (evaluate(h) - evaluate(-h)) / (2.0 * h);
+                let rel = rel_diff_array2(&batch[axis], &fd);
+                assert!(
+                    rel < 2e-7,
+                    "empirical={empirical} psi={psi} axis={axis} FD error={rel}"
+                );
             }
         }
     }
@@ -148,10 +133,9 @@ fn rigid_psi_all_beta_axes_wide_timing_979() {
         Vec::new(),
     ];
     let cache = family.build_exact_eval_cache(&states).unwrap();
-    let options = BlockwiseFitOptions::default();
     let start = std::time::Instant::now();
     let batch = family
-        .rigid_psi_hessian_all_beta_axes(&states, &blocks, 0, &cache, &options)
+        .rigid_psi_hessian_all_beta_axes(&states, &blocks, 0, &cache)
         .unwrap()
         .unwrap();
     let batched = start.elapsed();
@@ -160,7 +144,7 @@ fn rigid_psi_all_beta_axes_wide_timing_979() {
         let mut direction = Array1::zeros(2 * width);
         direction[axis] = 1.0;
         let old = family
-            .joint_psi_hessian_derivative(&states, &blocks, 0, &direction, &cache, &options)
+            .joint_psi_hessian_derivative(&states, &blocks, 0, &direction, &cache)
             .unwrap()
             .unwrap()
             .to_dense(&cache.slices);
@@ -176,7 +160,7 @@ fn rigid_psi_all_beta_axes_wide_timing_979() {
     let start = std::time::Instant::now();
     let third_axes = family
         .rigid_hyper_information_third_axes(
-            &states, &layout, 0, None, Some(&direction), &options,
+            &states, &layout, 0, None, Some(&direction),
         )
         .unwrap()
         .unwrap();
@@ -219,7 +203,6 @@ fn rigid_axis_derivatives_match_the_triple_sum_979() {
     let blocks =
         vec![vec![derivative(&motions[0]), derivative(&motions[1])], vec![derivative(&motions[2])]];
     let axes = family.psi_axes(&blocks, 3).expect("moving designs").expect("each axis moves one");
-    let rows = crate::marginal_slope_shared::outer_weighted_rows(&BlockwiseFitOptions::default(), n);
     // Symmetric tensors: each entry depends on the number of slope primaries alone.
     let tensors = |row: usize| -> super::axis_rows::AxisTensors {
         std::array::from_fn(|k| {
@@ -234,7 +217,7 @@ fn rigid_axis_derivatives_match_the_triple_sum_979() {
     for chosen in [[Some(0), None, None], [Some(0), Some(1), Some(1)], [Some(2), Some(0), None]] {
         let designs = chosen.map(|motion| motion.map(|k: usize| (axes[k].block_idx, &axes[k].psi_map)));
         let assembled = family
-            .rigid_axis_derivatives(&rows, designs, |row, _| Ok(tensors(row)))
+            .rigid_axis_derivatives(designs, |row, _| Ok(tensors(row)))
             .expect("derivatives along every coefficient");
         let mut expected = vec![Array2::<f64>::zeros((p, p)); p];
         for row in 0..n {
@@ -277,8 +260,6 @@ fn rigid_axis_derivatives_match_the_triple_sum_979() {
 
 #[test]
 fn rigid_third_information_axes_match_mixed_drift_finite_difference_979() {
-    use crate::outer_subsample::OuterScoreSubsample;
-
     for empirical in [false, true] {
         let n = 41;
         let mut family = make_block_psi_test_family(n);
@@ -327,17 +308,11 @@ fn rigid_third_information_axes_match_mixed_drift_finite_difference_979() {
             ]
         };
         let states = states_for(&family, &beta);
-        let mut options = BlockwiseFitOptions::default();
-        options.outer_score_subsample = Some(Arc::new(
-            OuterScoreSubsample::from_uniform_inclusion_mask(
-                (0..n).step_by(2).collect(), n, 979,
-            ),
-        ));
         let h = 2e-5;
         for psi in 0..2 {
             let analytic = family
                 .rigid_hyper_information_third_axes(
-                    &states, &layout, psi, None, Some(&direction), &options,
+                    &states, &layout, psi, None, Some(&direction),
                 )
                 .unwrap()
                 .unwrap();
@@ -345,9 +320,7 @@ fn rigid_third_information_axes_match_mixed_drift_finite_difference_979() {
                 let perturbed = states_for(&family, &(&beta + &(&direction * step)));
                 let cache = family.build_exact_eval_cache(&perturbed).unwrap();
                 family
-                    .rigid_psi_hessian_all_beta_axes(
-                        &perturbed, &blocks, psi, &cache, &options,
-                    )
+                    .rigid_psi_hessian_all_beta_axes(&perturbed, &blocks, psi, &cache)
                     .unwrap()
                     .unwrap()
             };
@@ -365,9 +338,7 @@ fn rigid_third_information_axes_match_mixed_drift_finite_difference_979() {
         // Different design blocks have zero explicit cross-design derivative.
         // Moving the slope design isolates the psi_0/psi_1 fifth-order tensor.
         let analytic = family
-            .rigid_hyper_information_third_axes(
-                &states, &layout, 0, Some(1), None, &options,
-            )
+            .rigid_hyper_information_third_axes(&states, &layout, 0, Some(1), None)
             .unwrap()
             .unwrap();
         let slope = family.slope_design.to_dense().to_owned();
@@ -378,9 +349,7 @@ fn rigid_third_information_axes_match_mixed_drift_finite_difference_979() {
             let perturbed_states = states_for(&perturbed_family, &beta);
             let cache = perturbed_family.build_exact_eval_cache(&perturbed_states).unwrap();
             perturbed_family
-                .rigid_psi_hessian_all_beta_axes(
-                    &perturbed_states, &blocks, 0, &cache, &options,
-                )
+                .rigid_psi_hessian_all_beta_axes(&perturbed_states, &blocks, 0, &cache)
                 .unwrap()
                 .unwrap()
         };
@@ -410,44 +379,15 @@ fn dense_hessian_derivative(
     states: &[ParameterBlockState],
     direction: &Array1<f64>,
     cache: &BernoulliMarginalSlopeExactEvalCache,
-    options: &BlockwiseFitOptions,
 ) -> Array2<f64> {
     family
-        .joint_hessian_derivatives(states, std::slice::from_ref(direction), cache, options)
+        .joint_hessian_derivatives(states, std::slice::from_ref(direction), cache)
         .expect("Hessian derivative")[0]
         .to_dense(&cache.slices)
 }
 
 #[test]
-fn bernoulli_jointhessian_derivative_subsample_full_equals_unsampled() {
-    use crate::outer_subsample::OuterScoreSubsample;
-    let n = 200usize;
-    let family = make_block_psi_test_family(n);
-    let states = block_psi_test_block_states(&family, 0.15, 0.25);
-    let cache = family
-        .build_exact_eval_cache(&states)
-        .expect("exact eval cache");
-    let slices = &cache.slices;
-    let mut d_beta_flat = Array1::<f64>::zeros(slices.total);
-    d_beta_flat[slices.marginal.start] = 0.05;
-    d_beta_flat[slices.slope.start] = -0.04;
-
-    let baseline = dense_hessian_derivative(&family, &states, &d_beta_flat, &cache, &BlockwiseFitOptions::default());
-
-    let mut opts_full = BlockwiseFitOptions::default();
-    opts_full.outer_score_subsample = Some(Arc::new(
-        OuterScoreSubsample::from_uniform_inclusion_mask((0..n).collect(), n, 0xDEADBEEF),
-    ));
-    let with_full = dense_hessian_derivative(&family, &states, &d_beta_flat, &cache, &opts_full);
-
-    let rel = rel_diff_array2(&with_full, &baseline);
-    assert!(rel < 1e-12, "joint Hessian dH drift rel {}", rel);
-}
-
-#[test]
 fn bernoulli_jointhessian_batched_derivatives_match_single_directions() {
-    use crate::outer_subsample::OuterScoreSubsample;
-
     let n = 200usize;
     let family = make_block_psi_test_family(n);
     let states = block_psi_test_block_states(&family, 0.15, 0.25);
@@ -464,19 +404,13 @@ fn bernoulli_jointhessian_batched_derivatives_match_single_directions() {
         })
         .collect();
 
-    let mut opts = BlockwiseFitOptions::default();
-    opts.outer_score_subsample = Some(Arc::new(OuterScoreSubsample::from_uniform_inclusion_mask(
-        (0..n).step_by(2).collect(),
-        n,
-        0xB47C,
-    )));
     let batched = family
-        .joint_hessian_derivatives(&states, &directions, &cache, &opts)
+        .joint_hessian_derivatives(&states, &directions, &cache)
         .expect("batched derivatives");
     assert_eq!(batched.len(), directions.len());
 
     for (idx, direction) in directions.iter().enumerate() {
-        let single = dense_hessian_derivative(&family, &states, direction, &cache, &opts);
+        let single = dense_hessian_derivative(&family, &states, direction, &cache);
         let rel = rel_diff_array2(&batched[idx].to_dense(slices), &single);
         assert!(rel < 1e-12, "batched derivative {idx} drift rel {rel}");
     }
@@ -616,16 +550,14 @@ fn bernoulli_row_cell_moment_upgrade_reuses_base_partitions() {
         .as_ref()
         .expect("degree-9 base row-cell bundle");
     assert_eq!(base.max_degree, 9);
-    assert!(base.covers_all_rows());
-    assert_eq!(base.selected_rows, family.y.len());
+    assert_eq!(base.rows.len(), family.y.len());
 
     let d15 = family
         .bundle_for_degree(&states, &cache, 15)
         .expect("degree-15 bundle result")
         .expect("degree-15 bundle");
     assert_eq!(d15.max_degree, 15);
-    assert!(d15.covers_all_rows());
-    assert_eq!(d15.selected_rows, base.selected_rows);
+    assert_eq!(d15.rows.len(), base.rows.len());
 
     for row in 0..family.y.len() {
         let base_row = base.row(row, 9).expect("base row moments");
@@ -650,53 +582,7 @@ fn bernoulli_row_cell_moment_upgrade_reuses_base_partitions() {
         .expect("degree-21 bundle result")
         .expect("degree-21 bundle");
     assert_eq!(d21.max_degree, 21);
-    assert!(d21.covers_all_rows());
-}
-
-#[test]
-fn bernoulli_flex_paired_subsample_ll_delta_sign_matches_full_ll() {
-    use crate::outer_subsample::OuterScoreSubsample;
-
-    let (family, old_states) = make_flex_hvp_cache_test_family(96);
-    let mut trial_states = old_states.clone();
-    trial_states[0].beta[0] += 0.015;
-    trial_states[0].eta += 0.015;
-    trial_states[1].beta[1] -= 0.01;
-    let slope_col =
-        Array1::from_iter((0..96).map(|i| 0.3 - 0.6 * ((i * 23 + 11) % 96) as f64 / 96.0));
-    trial_states[1].eta.scaled_add(-0.01, &slope_col);
-
-    let full_old = family
-        .log_likelihood_only(&old_states)
-        .expect("full old ll");
-    let full_trial = family
-        .log_likelihood_only(&trial_states)
-        .expect("full trial ll");
-
-    let mut opts = BlockwiseFitOptions::default();
-    opts.outer_score_subsample = Some(Arc::new(OuterScoreSubsample::from_uniform_inclusion_mask(
-        (0..96).step_by(2).collect(),
-        96,
-        0x5EED5EED,
-    )));
-    let sub_old = family
-        .log_likelihood_only_with_options(&old_states, &opts)
-        .expect("subsample old ll");
-    let sub_trial = family
-        .log_likelihood_only_with_options(&trial_states, &opts)
-        .expect("subsample trial ll");
-
-    let full_delta = full_trial - full_old;
-    let sub_delta = sub_trial - sub_old;
-    assert!(
-        full_delta.abs() > 1e-8,
-        "synthetic beta-pair should produce a non-degenerate full-LL delta: {full_delta}"
-    );
-    assert_eq!(
-        full_delta.is_sign_positive(),
-        sub_delta.is_sign_positive(),
-        "paired subsample LL delta sign ({sub_delta}) should match full LL delta sign ({full_delta})"
-    );
+    assert_eq!(d21.rows.len(), base.rows.len());
 }
 
 #[test]
@@ -843,7 +729,6 @@ fn bernoulli_flex_hvp_cache_matches_uncached_path_small_case() {
         row_primary_hessians: RowPrimaryEvalCache::Empty,
         surface_thirds: RowTensors::new(family.y.len()),
         surface_fourths: RowTensors::new(family.y.len()),
-        full_data_outer_rows: gam_runtime::resource::RayonSafeOnce::new(),
     };
     let direction =
         Array1::from_iter((0..cached.slices.total).map(|idx| 0.02 * ((idx % 5) as f64 - 2.0)));
@@ -919,7 +804,6 @@ fn bernoulli_flex_tiled_hvp_cache_matches_host_cache_small_case() {
         }),
         surface_thirds: RowTensors::new(family.y.len()),
         surface_fourths: RowTensors::new(family.y.len()),
-        full_data_outer_rows: gam_runtime::resource::RayonSafeOnce::new(),
     };
     let direction =
         Array1::from_iter((0..host_cache.slices.total).map(|idx| 0.015 * ((idx % 7) as f64 - 3.0)));
@@ -1038,41 +922,6 @@ fn bernoulli_large_scale_outer_derivatives_keep_analytic_hessian_route() {
     assert_eq!(hessian, gam_problem::DeclaredHessianForm::Either);
 }
 
-#[test]
-fn bernoulli_jointhessian_derivative_subsample_half_scales_correctly() {
-    use crate::outer_subsample::OuterScoreSubsample;
-    let n = 200usize;
-    let family = make_block_psi_test_family(n);
-    let states = block_psi_test_block_states(&family, 0.15, 0.25);
-    let cache = family
-        .build_exact_eval_cache(&states)
-        .expect("exact eval cache");
-    let slices = &cache.slices;
-    let mut d_beta_flat = Array1::<f64>::zeros(slices.total);
-    d_beta_flat[slices.marginal.start] = 0.05;
-    d_beta_flat[slices.slope.start] = -0.04;
-
-    let even_mask: Vec<usize> = (0..n).filter(|i| i % 2 == 0).collect();
-    let m = even_mask.len();
-
-    let mut opts_half = BlockwiseFitOptions::default();
-    opts_half.outer_score_subsample = Some(Arc::new(
-        OuterScoreSubsample::from_uniform_inclusion_mask(even_mask.clone(), n, 0xCAFE),
-    ));
-    let scaled = dense_hessian_derivative(&family, &states, &d_beta_flat, &cache, &opts_half);
-
-    let mut opts_raw = BlockwiseFitOptions::default();
-    opts_raw.outer_score_subsample = Some(Arc::new(OuterScoreSubsample::with_uniform_weight(
-        even_mask, m, 0, 1.0,
-    )));
-    let raw = dense_hessian_derivative(&family, &states, &d_beta_flat, &cache, &opts_raw);
-
-    let factor = n as f64 / m as f64;
-    let exp = &raw * factor;
-    let rel = rel_diff_array2(&scaled, &exp);
-    assert!(rel < 1e-12, "joint Hessian dH HT rel {}", rel);
-}
-
 /// #740: the direction-contracted ψψ second-order kernel must reproduce the
 /// exact α-contraction of the per-pair `second_order_terms(i, j)`.
 ///
@@ -1163,10 +1012,9 @@ fn bernoulli_contracted_psi_second_order_matches_per_pair_contraction() {
         Array1::zeros(2),
     );
 
-    let opts = BlockwiseFitOptions::default();
     let ws = family
-        .exact_newton_joint_psi_workspace_with_options(&states, &specs, &hyper_layout, &opts)
-        .expect("psi workspace with options")
+        .exact_newton_joint_psi_workspace(&states, &specs, &hyper_layout)
+        .expect("psi workspace")
         .expect("psi workspace some");
 
     let psi_dim = hyper_layout.len();
@@ -1364,9 +1212,8 @@ fn bernoulli_contracted_psi_hook_matches_per_pair_with_penalty() {
         Array1::zeros(2),
     ));
 
-    let opts = BlockwiseFitOptions::default();
     let psi_workspace = family
-        .exact_newton_joint_psi_workspace_with_options(&states, &specs, &hyper_layout, &opts)
+        .exact_newton_joint_psi_workspace(&states, &specs, &hyper_layout)
         .expect("psi workspace")
         .expect("psi workspace some");
 
@@ -1684,9 +1531,8 @@ fn bernoulli_isotropic_matern_psi_psi_joint_hessian_matches_fd_of_first() {
         l_spec.nullspace_dims = design.nullspace_dims.clone();
         l_spec.penalties = penalties;
         let specs = vec![m_spec, l_spec];
-        let opts = BlockwiseFitOptions::default();
         let ws = family
-            .exact_newton_joint_psi_workspace_with_options(&states, &specs, &hyper_layout, &opts)
+            .exact_newton_joint_psi_workspace(&states, &specs, &hyper_layout)
             .expect("ws")
             .expect("ws some");
         let total = p_log + 2;
@@ -1817,7 +1663,8 @@ fn rigid_outer_gradient_is_the_derivative_of_the_criterion_in_log_lambda() {
     spec.nullspace_dims = design.nullspace_dims.clone();
     spec.penalties = penalties;
     let coordinates = 2 * spec.penalties.len();
-    let specs = vec![spec.clone(), spec];
+    let slope = ParameterBlockSpec { name: "slope".to_string(), ..spec.clone() };
+    let specs = vec![spec, slope];
     let family_with = |jeffreys_armed: bool| BernoulliMarginalSlopeFamily {
         jeffreys_armed,
         y: Arc::new(y.clone()),

@@ -334,7 +334,7 @@ impl BernoulliMarginalSlopeFamily {
                     .collect::<Vec<_>>()
             },
             |rows, sums| {
-                let surfaces = self.surface_rows(&rows.clone().collect::<Vec<_>>())?;
+                let surfaces = self.surface_rows(rows.clone())?;
                 let moves = maps
                     .iter()
                     .map(|&(slots, block, map)| {
@@ -565,7 +565,6 @@ impl BernoulliMarginalSlopeFamily {
         let symmetric = 0.5 * (weight + &weight.t());
         self.prewarm_flex_cell_bundle(block_states, &cache, 15)?;
         let sums = self.pull_back_row_matrices(
-            &cache.outer_weighted_rows_cached(&BlockwiseFitOptions::default(), self.y.len()),
             1,
             slices,
             |row| {
@@ -1209,7 +1208,6 @@ mod expected_information_2922_tests {
         let slices = block_slices(&family);
         let observed = family
             .pull_back_row_matrices(
-                &outer_weighted_rows(&BlockwiseFitOptions::default(), family.y.len()),
                 1,
                 &slices,
                 |row| Ok(vec![family.row_sigma_primary_terms(row, &states, false)?.2]),
@@ -1598,7 +1596,6 @@ mod expected_information_2922_tests {
                         &derivative_blocks,
                         0,
                         &cache,
-                        &crate::custom_family::BlockwiseFitOptions::default(),
                     )
                     .expect("observed psi terms")
                     .expect("the fixture axis publishes psi terms")

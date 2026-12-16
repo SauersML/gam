@@ -25,13 +25,13 @@ use crate::latent_anchor::{
 ///
 /// The exact-cache (`BernoulliMarginalSlopeExactEvalCache`) — per-row solved
 /// intercept contexts plus the batched per-row cell-moment partition/moments
-/// — is a *pure* function of the family/data identity, the current coefficient
-/// state (`block_states` betas + etas), and the outer-score subsample mask.
+/// — is a *pure* function of the family/data identity and the current coefficient
+/// state (`block_states` betas + etas).
 /// The outer BFGS issues a `Value` eval immediately followed by a
 /// `ValueAndGradient` eval at the SAME ρ (hence the same converged β̂), and the
 /// line search re-probes ρ values that map back to an already-evaluated β̂; each
 /// such revisit reconstructs a fresh Hessian workspace which rebuilds this
-/// exact-cache from scratch (`build_exact_eval_cache_on_rows` →
+/// exact-cache from scratch (`build_exact_eval_cache` →
 /// `Arc::new`). Together with the joint-Hessian build this O(n·cells) rebuild is
 /// the bulk of biobank-fit wall-clock.
 ///
@@ -876,8 +876,8 @@ impl BernoulliMarginalSlopeFamily {
     /// Content fingerprint of every input that determines the per-row
     /// cell-moment exact-cache, for same-β reuse via [`shared_exact_cache_store`].
     ///
-    /// The exact-cache is `cache(family/data, β-state, subsample-mask,
-    /// want_primary_hessians)`. Reuse is gated on exact equality of this
+    /// The exact-cache is `cache(family/data, β-state, want_primary_hessians)`.
+    /// Reuse is gated on exact equality of this
     /// fingerprint, so a hit means a bit-identical cache. The canonicalization
     /// reuses the shared [`Fnv1a`] hasher (`mix_f64` maps `-0.0 → +0.0` so
     /// numerically equal coefficients hash equal; `mix_opt_beta` is unused here
@@ -889,11 +889,9 @@ impl BernoulliMarginalSlopeFamily {
     /// coefficient vector AND the linear-predictor η (the moments consume η, and
     /// the flex deviation bases consume the score-warp / link-deviation β slices;
     /// hashing all blocks' β and η covers both without per-block special-casing).
-    /// The outer-score subsample is folded by its row mask's indices plus its
-    /// scalar identity fields, so a distinct subsample misses rather than
-    /// aliasing. `want_primary_hessians` is in the key because the build
-    /// optionally materializes `row_primary_hessians`, which a consumer expecting
-    /// it must observe.
+    /// `want_primary_hessians` is in the key because the build optionally
+    /// materializes `row_primary_hessians`, which a consumer expecting it must
+    /// observe.
     /// Mixes the content of everything a row kernel reads besides the β-state:
     /// the `y`/`z`/`weights` values, the probit-frailty SD, the base link, and
     /// the latent law itself — an empirical law's nodes and weights, and a local
@@ -970,7 +968,6 @@ impl BernoulliMarginalSlopeFamily {
     fn shared_exact_cache_fingerprint(
         &self,
         block_states: &[ParameterBlockState],
-        options: &BlockwiseFitOptions,
         want_primary_hessians: bool,
     ) -> u64 {
         let mut hash = Fnv1a::new();
@@ -1001,26 +998,6 @@ impl BernoulliMarginalSlopeFamily {
                 hash.mix_f64(v);
             }
         }
-        // Outer-score subsample identity (the cache build restricts to its mask
-        // rows). A distinct subsample → distinct mask address → miss.
-        hash.mix_byte(0xe4);
-        match options.outer_score_subsample.as_ref() {
-            None => hash.mix_byte(0x00),
-            Some(subsample) => {
-                hash.mix_byte(0x01);
-                hash.mix_usize(subsample.mask.len());
-                for &row in subsample.mask.iter() {
-                    hash.mix_usize(row);
-                }
-                for b in (subsample.n_full as u64).to_le_bytes() {
-                    hash.mix_byte(b);
-                }
-                for b in subsample.seed.to_le_bytes() {
-                    hash.mix_byte(b);
-                }
-                hash.mix_f64(subsample.weight_scale);
-            }
-        }
         // Whether the build materializes `row_primary_hessians`.
         hash.mix_byte(0xe5);
         hash.mix_byte(u8::from(want_primary_hessians));
@@ -1044,11 +1021,9 @@ impl BernoulliMarginalSlopeFamily {
     pub(super) fn build_or_reuse_shared_exact_cache(
         &self,
         block_states: &[ParameterBlockState],
-        options: &BlockwiseFitOptions,
         want_primary_hessians: bool,
     ) -> Result<Arc<BernoulliMarginalSlopeExactEvalCache>, String> {
-        let fingerprint =
-            self.shared_exact_cache_fingerprint(block_states, options, want_primary_hessians);
+        let fingerprint = self.shared_exact_cache_fingerprint(block_states, want_primary_hessians);
         if let Some(cache) = exact_cache_store(self)
             .lock()
             .map_err(|e| format!("BMS exact-cache store mutex poisoned on read: {e}"))?
@@ -1056,11 +1031,7 @@ impl BernoulliMarginalSlopeFamily {
         {
             return Ok(cache);
         }
-        let moment_rows = options
-            .outer_score_subsample
-            .as_ref()
-            .map(|subsample| subsample.mask.as_slice());
-        let mut cache = self.build_exact_eval_cache_on_rows(block_states, None, moment_rows)?;
+        let mut cache = self.build_exact_eval_cache(block_states)?;
         if want_primary_hessians {
             cache.row_primary_hessians =
                 self.build_row_primary_hessian_cache(block_states, &cache)?;
@@ -1091,7 +1062,6 @@ impl BernoulliMarginalSlopeFamily {
     ) -> Result<Option<&'a RowCellMomentsBundle>, String> {
         if let Some(bundle) = cache.row_cell_moments.as_ref()
             && bundle.max_degree >= required_degree
-            && bundle.covers_all_rows()
         {
             return Ok(Some(bundle));
         }
@@ -1104,33 +1074,14 @@ impl BernoulliMarginalSlopeFamily {
         // the closure returns that same type (it IS T).  The outer `?` then
         // unwraps the stored Result on every access.
         let stored = slot.get_or_compute(|| {
-            if required_degree == 21 {
-                if let Some(stored_d15) = cache.row_cell_moments_d15.get() {
-                    match stored_d15 {
-                        Ok(maybe_d15) => {
-                            if let Some(d15) = maybe_d15
-                                && d15.covers_all_rows()
-                            {
-                                return self.extend_row_cell_moments_bundle(d15, required_degree);
-                            }
-                        }
-                        Err(err) => return Err(err.clone()),
-                    }
-                }
-            }
-            if let Some(base) = cache.row_cell_moments.as_ref()
-                && base.covers_all_rows()
-            {
+            let d15 = match cache.row_cell_moments_d15.get() {
+                Some(stored) if required_degree == 21 => stored.as_ref().map_err(String::clone)?.as_ref(),
+                _ => None,
+            };
+            if let Some(base) = d15.or(cache.row_cell_moments.as_ref()) {
                 return self.extend_row_cell_moments_bundle(base, required_degree);
             }
-            // No subsample mask for the outer-derivative trace bundles: they
-            // must cover all rows so that every row lookup succeeds.
-            self.build_row_cell_moments_bundle(
-                block_states,
-                &cache.row_contexts,
-                required_degree,
-                None,
-            )
+            self.build_row_cell_moments_bundle(block_states, &cache.row_contexts, required_degree)
         });
         Ok(stored.as_ref().map_err(|e| e.clone())?.as_ref())
     }
@@ -1225,149 +1176,46 @@ impl BernoulliMarginalSlopeFamily {
         }
     }
 
-    /// The log likelihood, over every row, or over the rows of
-    /// `options.outer_score_subsample` with their Horvitz-Thompson weights.
-    pub(crate) fn log_likelihood_only_with_options(
+    /// The log-likelihood. With `early_exit_threshold` it is an error as soon as the negated
+    /// sum of the first rows exceeds that threshold, see [`sum_row_log_likelihoods`]. No
+    /// branch computes a derivative.
+    pub(crate) fn log_likelihood(
         &self,
         block_states: &[ParameterBlockState],
-        options: &BlockwiseFitOptions,
+        early_exit_threshold: Option<f64>,
     ) -> Result<f64, String> {
         self.validate_exact_monotonicity(block_states)?;
-        let flex_active = self.effective_flex_active(block_states)?;
-        let n = self.y.len();
-        // Line-search accept/reject is an exact full-data decision. A
-        // line-search trial probe (`options.early_exit_threshold =
-        // Some(_)`) never installs an auto Horvitz-Thompson subsample:
-        // the threshold is the *full-data* objective at the old iterate
-        // (`old_objective + slack - trial_penalty`), and an HT-weighted
-        // partial sum is only an *unbiased estimator* of the full-data
-        // NLL, not a deterministic lower bound on it — so an HT
-        // early-exit can falsely reject a step whose true full-data NLL
-        // sits below the threshold. The full-data sweep below keeps a
-        // *sound* early-exit reject: every row contributes
-        // `weight_i * log Φ ≤ 0`, so the running `-total_ll` is a genuine
-        // monotone lower bound on the full-data NLL and short-circuits a
-        // genuinely-rejected trial before the sweep finishes. Outer
-        // derivative passes still subsample via the caller-supplied
-        // `options.outer_score_subsample` (set only for `OuterDerivative`
-        // scope), which `outer_weighted_rows` honors here.
-        let weighted_rows = outer_weighted_rows(options, n);
+        let (n, slope) = (self.y.len(), &block_states[1].eta);
         if let Some(runtime) = self.residual.as_ref() {
-            // Residual repair (gam#2924): the value-only row index shares its
-            // statement of the anchor with the jet row program.
-            let row_ll = |i: usize| -> Result<f64, String> {
-                super::residual_repair::residual_row_neglog_only(self, runtime, block_states, i)
+            return sum_row_log_likelihoods(n, early_exit_threshold, |row| {
+                super::residual_repair::residual_row_neglog_only(self, runtime, block_states, row)
                     .map(|neglog| -neglog)
-            };
-            if let Some(threshold) = options.early_exit_threshold {
-                return bernoulli_margslope_line_search_ll_with_early_exit(
-                    &weighted_rows,
-                    threshold,
-                    row_ll,
-                );
-            }
-            return gam_linalg::pairwise_reduce::par_deterministic_try_block_fold(
-                weighted_rows.len(),
-                |range| -> Result<f64, String> {
-                    let mut ll = 0.0;
-                    for wr in &weighted_rows[range] {
-                        ll += wr.weight * row_ll(wr.index)?;
-                    }
-                    Ok(ll)
-                },
-                |left, right| -> Result<_, String> { Ok(left + right) },
-            )
-            .map(|opt| opt.unwrap_or(0.0));
+            });
         }
-        if !flex_active {
-            // Rigid probit under the active latent measure. Standard-normal
-            // keeps the algebraic Gaussian identity; empirical measure solves
-            // the calibrated intercept against its quadrature grid.
-            //
-            // **Objective-only fast path.** The line-search accept/reject
-            // decision only needs the scalar negative log-likelihood; the
-            // gradient and Hessian returned by `rigid_row_kernel_eval` would
-            // be immediately discarded. `rigid_row_neglog_only` dispatches
-            // to:
-            //   * `rigid_standard_normal_neglog_only` (standard-normal): a single
-            //     `signed_probit_logcdf_and_mills_ratio` call, skipping the
-            //     `u_k`/`c_k`/`eta_*` chain-rule scaffolding.
-            //   * `empirical_rigid_neglog_only` (empirical-grid): the
-            //     converged scalar intercept (from
-            //     `empirical_rigid_intercept_for_row`'s warm-start cache) plus
-            //     a single probit log-CDF eval, skipping derivative-plan
-            //     construction and evaluation (the line search reads no
-            //     derivative coefficients).
-            // The returned value is bit-equivalent to
-            // `rigid_row_kernel_eval(...).0` at the same row state.
-            let b = &block_states[1].eta;
-            let row_ll = |i: usize| -> Result<f64, String> {
-                let marginal_eta = block_states[0].eta[i];
-                let marginal = self.marginal_link_map(marginal_eta)?;
-                let neglog = self.rigid_row_neglog_only(i, marginal, b[i])?;
-                Ok(-neglog)
-            };
-            if let Some(threshold) = options.early_exit_threshold {
-                return bernoulli_margslope_line_search_ll_with_early_exit(
-                    &weighted_rows,
-                    threshold,
-                    row_ll,
-                );
-            }
-            let total: Result<f64, String> =
-                gam_linalg::pairwise_reduce::par_deterministic_try_block_fold(
-                    weighted_rows.len(),
-                    |range| -> Result<f64, String> {
-                        let mut ll = 0.0;
-                        for wr in &weighted_rows[range] {
-                            ll += wr.weight * row_ll(wr.index)?;
-                        }
-                        Ok(ll)
-                    },
-                    |left, right| -> Result<_, String> { Ok(left + right) },
-                )
-                .map(|opt| opt.unwrap_or(0.0));
-            return total;
+        if !self.effective_flex_active(block_states)? {
+            return sum_row_log_likelihoods(n, early_exit_threshold, |row| {
+                let marginal = self.marginal_link_map(block_states[0].eta[row])?;
+                self.rigid_row_neglog_only(row, marginal, slope[row])
+                    .map(|neglog| -neglog)
+            });
         }
-        let beta_h = self.score_beta(block_states)?;
-        let beta_w = self.link_beta(block_states)?;
+        let (beta_h, beta_w) = (self.score_beta(block_states)?, self.link_beta(block_states)?);
         let index = self.flex_index(beta_h, beta_w)?;
-        let row_ll = |row: usize| -> Result<f64, String> {
+        sum_row_log_likelihoods(n, early_exit_threshold, |row| {
             let intercept = self
                 .solve_row_intercept_base(
                     row,
                     block_states[0].eta[row],
-                    block_states[1].eta[row],
+                    slope[row],
                     beta_h,
                     beta_w,
                 )?
                 .0;
-            let [eta, ..] = index.at(intercept, block_states[1].eta[row], self.z[row]);
-            let signed = (2.0 * self.y[row] - 1.0) * eta;
-            let (log_cdf, _) = signed_probit_logcdf_and_mills_ratio(signed);
+            let [eta, ..] = index.at(intercept, slope[row], self.z[row]);
+            let (log_cdf, _) =
+                signed_probit_logcdf_and_mills_ratio((2.0 * self.y[row] - 1.0) * eta);
             Ok(self.weights[row] * log_cdf)
-        };
-        if let Some(threshold) = options.early_exit_threshold {
-            return bernoulli_margslope_line_search_ll_with_early_exit(
-                &weighted_rows,
-                threshold,
-                row_ll,
-            );
-        }
-        let total: Result<f64, String> =
-            gam_linalg::pairwise_reduce::par_deterministic_try_block_fold(
-                weighted_rows.len(),
-                |range| -> Result<f64, String> {
-                    let mut ll = 0.0;
-                    for wr in &weighted_rows[range] {
-                        ll += wr.weight * row_ll(wr.index)?;
-                    }
-                    Ok(ll)
-                },
-                |left, right| -> Result<_, String> { Ok(left + right) },
-            )
-            .map(|opt| opt.unwrap_or(0.0));
-        total
+        })
     }
 
     fn sigma_scale_derivatives(

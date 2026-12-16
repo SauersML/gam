@@ -3235,11 +3235,7 @@ mod flex_primary_hessian_oracle_tests {
         );
 
         let coefficient = family
-            .flex_score_zeta_sensitivity(
-                &states,
-                &BlockwiseFitOptions::default(),
-                cache.slices.total,
-            )
+            .flex_score_zeta_sensitivity(&states, cache.slices.total)
             .expect("full coefficient score-zeta sensitivity");
         assert_eq!(coefficient.dim(), (n, cache.slices.total));
         for range in [
@@ -3261,7 +3257,7 @@ mod flex_primary_hessian_oracle_tests {
             .checked_sub(1)
             .expect("nonempty coefficient frame");
         let error = family
-            .flex_score_zeta_sensitivity(&states, &BlockwiseFitOptions::default(), wrong_width)
+            .flex_score_zeta_sensitivity(&states, wrong_width)
             .expect_err("partial Murphy-Topel covariance frame must be rejected");
         assert!(
             error.contains("covariance/frame mismatch"),

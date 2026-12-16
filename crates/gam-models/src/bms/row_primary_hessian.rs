@@ -9,6 +9,21 @@ use super::hessian_paths::*;
 use super::*;
 use crate::latent_anchor::{smaller_tail_log_target, solve_log_tail_root};
 
+/// The derivative moments through `degree` of one row's cells. The rows keep them for the
+/// whole coefficient point, so they don't go through the per-cell cache.
+fn row_cell_moments(
+    cells: impl IntoIterator<Item = exact_kernel::DenestedPartitionCell>,
+    degree: usize,
+) -> Result<Vec<CachedDenestedCellMoments>, String> {
+    cells
+        .into_iter()
+        .map(|partition_cell| {
+            exact_kernel::evaluate_cell_derivative_moments_uncached(partition_cell.cell, degree)
+                .map(|state| CachedDenestedCellMoments { partition_cell, state })
+        })
+        .collect()
+}
+
 impl BernoulliMarginalSlopeFamily {
     pub(super) fn intercept_primary_point(
         q: f64,
@@ -210,54 +225,22 @@ impl BernoulliMarginalSlopeFamily {
         &self,
         block_states: &[ParameterBlockState],
     ) -> Result<BernoulliMarginalSlopeExactEvalCache, String> {
-        self.build_exact_eval_cache_on_rows(block_states, None, None)
-    }
-
-    /// The exact row state at `block_states`, with the intercepts of `context_rows`
-    /// (`NaN` in the other rows) and the cell moments of `moment_rows`. `None` is
-    /// every row.
-    pub(super) fn build_exact_eval_cache_on_rows(
-        &self,
-        block_states: &[ParameterBlockState],
-        context_rows: Option<&[usize]>,
-        moment_rows: Option<&[usize]>,
-    ) -> Result<BernoulliMarginalSlopeExactEvalCache, String> {
         self.validate_exact_block_state_shapes(block_states)?;
         let slices = block_slices(self);
         let primary = primary_slices(&slices);
         let n = self.y.len();
         let process_monitor_guard = gam_runtime::process_monitor::track_scope(format!(
-            "BMS exact-cache build n={n} context_rows={} p={}",
-            context_rows.map_or(n, <[usize]>::len),
+            "BMS exact-cache build n={n} p={}",
             slices.total
         ));
         if self.effective_flex_active(block_states)? {
             exact_kernel::reset_tail_cell_moment_cache();
         }
-        let solve = |row: usize| self.build_row_exact_context(row, block_states);
-        let row_contexts = match context_rows {
-            None => (0..n)
-                .into_par_iter()
-                .map(solve)
-                .collect::<Result<Vec<_>, String>>()?,
-            Some(rows) => {
-                let solved = rows
-                    .par_iter()
-                    .map(|&row| Ok((row, solve(row)?)))
-                    .collect::<Result<Vec<_>, String>>()?;
-                let unsolved = BernoulliMarginalSlopeRowExactContext {
-                    intercept: f64::NAN,
-                    m_a: f64::NAN,
-                };
-                let mut contexts = vec![unsolved; n];
-                for (row, context) in solved {
-                    contexts[row] = context;
-                }
-                contexts
-            }
-        };
-        let row_cell_moments =
-            self.build_row_cell_moments_bundle(block_states, &row_contexts, 9, moment_rows)?;
+        let row_contexts = (0..n)
+            .into_par_iter()
+            .map(|row| self.build_row_exact_context(row, block_states))
+            .collect::<Result<Vec<_>, String>>()?;
+        let row_cell_moments = self.build_row_cell_moments_bundle(block_states, &row_contexts, 9)?;
         // #979 Stage C: when the dense bundle was refused (the large-n
         // regime), build the certified Chebyshev cell-moment family forest
         // instead — O(leaves × combos × m²) ladder evaluations once per β,
@@ -280,7 +263,6 @@ impl BernoulliMarginalSlopeFamily {
             row_primary_hessians: RowPrimaryEvalCache::Empty,
             surface_thirds: RowTensors::new(n),
             surface_fourths: RowTensors::new(n),
-            full_data_outer_rows: gam_runtime::resource::RayonSafeOnce::new(),
         })
     }
 
@@ -322,18 +304,8 @@ impl BernoulliMarginalSlopeFamily {
         }
         let beta_h = self.score_beta(block_states)?;
         let beta_w = self.link_beta(block_states)?;
-        let mut a_rows = vec![0.0_f64; n];
-        let mut b_rows = vec![0.0_f64; n];
-        for row in 0..n {
-            a_rows[row] = row_contexts[row].intercept;
-            b_rows[row] = block_states[1].eta[row];
-        }
-        // Subsampled cache builds leave unselected rows at NaN intercepts;
-        // the forest requires finite coordinates, so skip the forest rather
-        // than poison the partition (those builds are small by design).
-        if a_rows.iter().any(|v| !v.is_finite()) || b_rows.iter().any(|v| !v.is_finite()) {
-            return Ok(None);
-        }
+        let a_rows = row_contexts.iter().map(|context| context.intercept).collect::<Vec<_>>();
+        let b_rows = block_states[1].eta.to_vec();
         let Ok(mut forest) =
             CellFamilyForest::partition(&a_rows, &b_rows, &score_breaks, &link_breaks)
         else {
@@ -373,201 +345,81 @@ impl BernoulliMarginalSlopeFamily {
         Ok(Some(forest))
     }
 
-    /// Build a top-of-cycle [`RowCellMomentsBundle`] at the given
-    /// `max_degree`. Returns `None` when the FLEX path is inactive, when an
-    /// empirical latent grid is in effect (the row kernel takes a non-cell
-    /// path), or when the estimated resident bytes exceed the active
-    /// resource-policy budget. Numerical equivalence with the per-row path is
-    /// unconditional: callers fall back to on-demand cell evaluation when the
-    /// bundle is absent.
+    /// The moments through `max_degree` of every row's cells, or `None` when the rows have
+    /// no cells (a rigid fit, or a finite law, whose rows sum its nodes) or when they would
+    /// exceed the operator cache; the rows then evaluate their own.
     pub(super) fn build_row_cell_moments_bundle(
         &self,
         block_states: &[ParameterBlockState],
         row_contexts: &[BernoulliMarginalSlopeRowExactContext],
         max_degree: usize,
-        row_mask: Option<&[usize]>,
     ) -> Result<Option<RowCellMomentsBundle>, String> {
-        if !self.effective_flex_active(block_states)? {
-            return Ok(None);
-        }
-        // A finite law's rows sum its nodes and read no cell moments.
-        if !matches!(self.latent_measure, LatentMeasureKind::StandardNormal) {
+        if !self.effective_flex_active(block_states)?
+            || !matches!(self.latent_measure, LatentMeasureKind::StandardNormal)
+        {
             return Ok(None);
         }
         let n = self.y.len();
-        let beta_h = self.score_beta(block_states)?;
-        let beta_w = self.link_beta(block_states)?;
-        let selected_rows: Vec<usize> = match row_mask {
-            Some(mask) => mask.iter().copied().filter(|&row| row < n).collect(),
-            None => (0..n).collect(),
-        };
-        if selected_rows.is_empty() {
-            return Ok(None);
-        }
-        let selected_row_count = selected_rows.len();
-        let max_cells = self.max_denested_partition_cells_per_row();
-        let max_n_cells = selected_row_count.saturating_mul(max_cells);
-        let upper_bound_bytes =
-            RowCellMomentsBundle::estimated_resident_bytes(n, max_n_cells, max_degree);
-        let limit_bytes = self.policy.max_operator_cache_bytes;
-        if upper_bound_bytes > limit_bytes {
-            log::debug!(
-                "[BMS row-cell-moments] skip precompute n={} selected_rows={} max_cells_per_row={} degree={} upper_bound_bytes={} limit_bytes={}",
-                n,
-                selected_row_count,
-                max_cells,
-                max_degree,
-                upper_bound_bytes,
-                limit_bytes
-            );
+        let max_cells = n.saturating_mul(self.max_denested_partition_cells_per_row());
+        if !self.cell_moments_fit(max_cells, max_degree) {
             return Ok(None);
         }
         let process_monitor_guard = gam_runtime::process_monitor::track_scope(format!(
-            "BMS row-cell-moments n={n} selected_rows={selected_row_count} degree={max_degree}"
+            "BMS row-cell-moments n={n} degree={max_degree}"
         ));
-        let partitions: Vec<(usize, Vec<exact_kernel::DenestedPartitionCell>)> = selected_rows
+        let beta_h = self.score_beta(block_states)?;
+        let beta_w = self.link_beta(block_states)?;
+        let rows = (0..n)
             .into_par_iter()
             .map(|row| {
-                self.denested_partition_cells(
+                let cells = self.denested_partition_cells(
                     row_contexts[row].intercept,
                     block_states[1].eta[row],
                     beta_h,
                     beta_w,
-                )
-                .map(|cells| (row, cells))
+                )?;
+                row_cell_moments(cells, max_degree)
             })
             .collect::<Result<Vec<_>, String>>()?;
-        let selected_n = partitions.len();
-        let n_cells = partitions
-            .iter()
-            .map(|(_, cells)| cells.len())
-            .sum::<usize>();
-        let estimated_bytes =
-            RowCellMomentsBundle::estimated_resident_bytes(n, n_cells, max_degree);
-        if estimated_bytes > limit_bytes {
-            log::debug!(
-                "[BMS row-cell-moments] skip precompute n={} selected_rows={} cells={} degree={} estimated_bytes={} limit_bytes={}",
-                n,
-                selected_n,
-                n_cells,
-                max_degree,
-                estimated_bytes,
-                limit_bytes
-            );
-            return Ok(None);
-        }
-        let computed_rows = partitions
-            .into_par_iter()
-            .map(|(row, cells)| {
-                let moments = cells
-                    .into_iter()
-                    .map(|partition_cell| {
-                        // Bundle rows are already the reusable state for this
-                        // beta snapshot. Under linkwiggle the bit-exact
-                        // cross-row LRU key is row-specific, so probing the
-                        // fit-lifetime LRU here just adds lock/eviction churn
-                        // without reuse. Evaluate directly and let the bundle
-                        // carry the reusable moments.
-                        exact_kernel::evaluate_cell_derivative_moments_uncached(
-                            partition_cell.cell,
-                            max_degree,
-                        )
-                        .map(|state| CachedDenestedCellMoments {
-                            partition_cell,
-                            state,
-                        })
-                    })
-                    .collect::<Result<Vec<_>, String>>()?;
-                Ok((row, moments))
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        let mut rows = vec![None; n];
-        for (row, moments) in computed_rows {
-            rows[row] = Some(moments);
-        }
         drop(process_monitor_guard);
-        Ok(Some(RowCellMomentsBundle {
-            max_degree,
-            selected_rows: selected_n,
-            rows,
-        }))
+        Ok(Some(RowCellMomentsBundle { max_degree, rows }))
     }
 
-    pub(crate) fn extend_row_cell_moments_bundle(
+    /// The cells of `base` with their moments through the higher `max_degree`, or `None` when
+    /// those would exceed the operator cache.
+    pub(super) fn extend_row_cell_moments_bundle(
         &self,
         base: &RowCellMomentsBundle,
-        required_degree: usize,
+        max_degree: usize,
     ) -> Result<Option<RowCellMomentsBundle>, String> {
-        if base.max_degree >= required_degree {
-            return Ok(Some(base.clone()));
-        }
-        if !base.covers_all_rows() {
+        if !self.cell_moments_fit(base.rows.iter().map(Vec::len).sum(), max_degree) {
             return Ok(None);
         }
-        let n = self.y.len();
-        if base.rows.len() != n {
-            return Err(format!(
-                "BMS row-cell-moments upgrade row-count mismatch: bundle rows={} expected={n}",
-                base.rows.len()
-            ));
-        }
-        let n_cells = base
-            .rows
-            .iter()
-            .map(|row| row.as_ref().map_or(0, Vec::len))
-            .sum::<usize>();
-        let estimated_bytes =
-            RowCellMomentsBundle::estimated_resident_bytes(n, n_cells, required_degree);
-        let limit_bytes = self.policy.max_operator_cache_bytes;
-        if estimated_bytes > limit_bytes {
-            log::debug!(
-                "[BMS row-cell-moments] skip upgrade n={} selected_rows={} cells={} from_degree={} degree={} estimated_bytes={} limit_bytes={}",
-                n,
-                base.selected_rows,
-                n_cells,
-                base.max_degree,
-                required_degree,
-                estimated_bytes,
-                limit_bytes
-            );
-            return Ok(None);
-        }
-
         let process_monitor_guard = gam_runtime::process_monitor::track_scope(format!(
-            "BMS row-cell-moments upgrade n={n} degree={}->{required_degree}",
+            "BMS row-cell-moments upgrade n={} degree={}->{max_degree}",
+            base.rows.len(),
             base.max_degree
         ));
         let rows = base
             .rows
             .par_iter()
-            .map(|row| {
-                row.as_ref()
-                    .map(|entries| {
-                        entries
-                            .iter()
-                            .map(|entry| {
-                                exact_kernel::evaluate_cell_derivative_moments_uncached(
-                                    entry.partition_cell.cell,
-                                    required_degree,
-                                )
-                                .map(|state| {
-                                    CachedDenestedCellMoments {
-                                        partition_cell: entry.partition_cell,
-                                        state,
-                                    }
-                                })
-                            })
-                            .collect::<Result<Vec<_>, String>>()
-                    })
-                    .transpose()
-            })
+            .map(|cells| row_cell_moments(cells.iter().map(|cell| cell.partition_cell), max_degree))
             .collect::<Result<Vec<_>, String>>()?;
         drop(process_monitor_guard);
-        Ok(Some(RowCellMomentsBundle {
-            max_degree: required_degree,
-            selected_rows: base.selected_rows,
-            rows,
-        }))
+        Ok(Some(RowCellMomentsBundle { max_degree, rows }))
+    }
+
+    /// Whether the moments through `degree` of `cells` cells stay within the operator cache.
+    fn cell_moments_fit(&self, cells: usize, degree: usize) -> bool {
+        let bytes = RowCellMomentsBundle::estimated_resident_bytes(self.y.len(), cells, degree);
+        let limit = self.policy.max_operator_cache_bytes;
+        if bytes > limit {
+            log::debug!(
+                "[BMS row-cell-moments] not stored: n={} cells={cells} degree={degree} bytes={bytes} limit={limit}",
+                self.y.len()
+            );
+        }
+        bytes <= limit
     }
 
     /// BMS-FLEX GPU milestone 1: pack the row-primary Hessian inputs for the
@@ -637,11 +489,9 @@ impl BernoulliMarginalSlopeFamily {
 
         // ── Each row's denested partition. The row-cell-moments bundle
         //    memoizes `denested_partition_cells` at the row's `(a, b)` with its
-        //    degree-9 moments. A row the bundle does not hold (the bundle was
-        //    refused on its byte budget, or built for an outer-score
-        //    subsample) is partitioned here by that same function, as the CPU
-        //    row lowering does for it, so the packing never depends on what the
-        //    memo happens to cover.
+        //    degree-9 moments. When the bundle was refused on its byte budget,
+        //    the rows are partitioned here by that same function, as the CPU
+        //    row lowering does, so the packing never depends on the memo.
         let moment_degree = crate::bms::gpu::row::MOMENT_STRIDE - 1;
         let memo_row = |row: usize| {
             cache
@@ -1544,7 +1394,6 @@ impl BernoulliMarginalSlopeFamily {
     pub(super) fn flex_score_zeta_sensitivity(
         &self,
         block_states: &[ParameterBlockState],
-        options: &BlockwiseFitOptions,
         expected_beta_dim: usize,
     ) -> Result<Array2<f64>, String> {
         if !self.effective_flex_active(block_states)? {
@@ -1553,12 +1402,7 @@ impl BernoulliMarginalSlopeFamily {
                     .to_string(),
             );
         }
-        // Murphy–Topel is a full-data covariance correction. Never inherit an
-        // outer-score subsample mask from an optimization probe.
-        let mut full_options = options.clone();
-        full_options.outer_score_subsample = None;
-        full_options.auto_outer_subsample = false;
-        let cache = self.build_or_reuse_shared_exact_cache(block_states, &full_options, false)?;
+        let cache = self.build_or_reuse_shared_exact_cache(block_states, false)?;
         let slices = &cache.slices;
         let primary = &cache.primary;
         if slices.total != expected_beta_dim {

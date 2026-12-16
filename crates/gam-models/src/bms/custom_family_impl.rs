@@ -53,11 +53,10 @@ impl gam_problem::custom_family::IndependentOuterSearch<BernoulliMarginalSlopeFa
 
     fn outer_search_member(&self, lane: Arc<gam_runtime::resource::SearchLaneBudget>) -> Self {
         Self {
-            // Each search keeps its own row-intercept warm starts and runs its own
-            // auto-subsample schedule from zero, as a freshly built family does at
-            // the start of a fit: shared, a concurrent search's store evicts this
-            // one's slot between a value and a gradient evaluation at the same β,
-            // and the searches spend one Phase-1 budget between them.
+            // Each search keeps its own row-intercept warm starts, as a freshly built
+            // family does at the start of a fit: shared, a concurrent search's store
+            // evicts this one's slot between a value and a gradient evaluation at the
+            // same β.
             intercept_warm_starts: self
                 .intercept_warm_starts
                 .as_ref()
@@ -302,8 +301,8 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
     ) -> crate::custom_family::ExactOuterDerivativeOrder {
         use crate::custom_family::ExactOuterDerivativeOrder;
 
-        // This reports CAPABILITY, so the caller's `use_outer_hessian` /
-        // subsample choices must not change the answer. The options are still
+        // This reports CAPABILITY, so the caller's `use_outer_hessian` must not
+        // change the answer. The options are still
         // a precondition of the reported order being usable: the declared
         // order is consumed against the outer convergence test, and a
         // non-finite or negative outer tolerance would make that test
@@ -350,22 +349,16 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
     }
 
     fn log_likelihood_only(&self, block_states: &[ParameterBlockState]) -> Result<f64, String> {
-        Self::log_likelihood_only_with_options(self, block_states, &BlockwiseFitOptions::default())
+        self.log_likelihood(block_states, None)
     }
 
-    /// Options-aware override: outer hyper-derivative callers may pass a row
-    /// subsample via `outer_score_subsample`. Coefficient inner line searches
-    /// inherit that caller-supplied row measure unchanged (preserving trust-region
-    /// ratio consistency) and disable auto-install so no fresh mask can fire
-    /// mid-iteration; the early-exit monotone lower-bound proof holds for any
-    /// row set with non-negative weights, so the partial-NLL threshold is sound
-    /// regardless of whether the inherited measure is full-data or subsampled.
+    /// Refuses a line-search trial at `options.early_exit_threshold`.
     fn log_likelihood_only_with_options(
         &self,
         block_states: &[ParameterBlockState],
         options: &BlockwiseFitOptions,
     ) -> Result<f64, String> {
-        Self::log_likelihood_only_with_options(self, block_states, options)
+        self.log_likelihood(block_states, options.early_exit_threshold)
     }
 
     fn has_explicit_joint_hessian(&self) -> bool {
@@ -437,49 +430,6 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
                 BernoulliMarginalSlopeExactNewtonJointHessianWorkspace::new(
                     self.clone(),
                     block_states.to_vec(),
-                    BlockwiseFitOptions::default(),
-                )?,
-            )))
-        }
-    }
-
-    fn exact_newton_joint_hessian_workspace_with_options(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        options: &BlockwiseFitOptions,
-    ) -> Result<Option<Arc<dyn ExactNewtonJointHessianWorkspace>>, String> {
-        crate::custom_family::validate_blockspec_consistency(specs).map_err(|err| {
-            format!(
-                "BernoulliMarginalSlopeFamily exact Newton joint Hessian workspace with options: {err}"
-            )
-        })?;
-        if self.residual_active() {
-            // See `exact_newton_joint_hessian_workspace`: the residual block is
-            // served by the exact dense channels, full data only.
-            return Ok(None);
-        }
-        if !self.effective_flex_active(block_states)? {
-            // Rigid path: RowKernel<2> operator wired through the supplied
-            // `RowSet`. With no outer subsample this is `RowSet::All`
-            // (full-data, bit-identical to the pre-threading behaviour);
-            // with an outer subsample installed, the cache and every
-            // assembly function honour it uniformly via the Horvitz–Thompson
-            // weights carried on each `WeightedOuterRow`.
-            let kern = BernoulliRigidRowKernel::new(self.clone(), block_states.to_vec());
-            let rows = crate::row_kernel::row_set_from_options(options, self.y.len());
-            Ok(Some(Arc::new(RowKernelHessianWorkspace::with_rows(
-                kern, rows,
-            )?)))
-        } else {
-            // Flex path: store the options on the workspace so the
-            // directional-derivative methods route through the
-            // `_with_options` helpers and pick up the outer-row subsample.
-            Ok(Some(Arc::new(
-                BernoulliMarginalSlopeExactNewtonJointHessianWorkspace::new(
-                    self.clone(),
-                    block_states.to_vec(),
-                    options.clone(),
                 )?,
             )))
         }
@@ -552,7 +502,6 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
                 block_states,
                 std::slice::from_ref(d_beta_flat),
                 &cache,
-                &BlockwiseFitOptions::default(),
             )?;
             Ok(derivatives.first().map(|derivative| derivative.to_dense(&cache.slices)))
         }
@@ -587,7 +536,6 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
                 block_states,
                 &[(d_beta_u_flat, d_beta_v_flat)],
                 &cache,
-                &BlockwiseFitOptions::default(),
             )?;
             Ok(derivatives.first().map(|derivative| derivative.to_dense(&cache.slices)))
         }
@@ -860,7 +808,7 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
         })?;
         match hyper_layout.axis(psi_index) {
             Some(crate::custom_family::CustomFamilyHyperAxis::Family { family_axis: 0 }) => {
-                return self.sigma_exact_joint_psi_terms(block_states, &BlockwiseFitOptions::default());
+                return self.sigma_exact_joint_psi_terms(block_states);
             }
             Some(crate::custom_family::CustomFamilyHyperAxis::Family { family_axis }) => {
                 return Err(format!(
@@ -881,7 +829,6 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
             hyper_layout.design_derivative_blocks(),
             psi_index,
             &cache,
-            &BlockwiseFitOptions::default(),
         )
     }
 
@@ -913,7 +860,7 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
                 crate::custom_family::CustomFamilyHyperAxis::Family { family_axis: 0 },
                 crate::custom_family::CustomFamilyHyperAxis::Family { family_axis: 0 },
             ) => {
-                return self.sigma_exact_joint_psisecond_order_terms(block_states, &BlockwiseFitOptions::default());
+                return self.sigma_exact_joint_psisecond_order_terms(block_states);
             }
             (
                 crate::custom_family::CustomFamilyHyperAxis::Family { family_axis: 0 },
@@ -944,7 +891,6 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
             psi_i,
             psi_j,
             &cache,
-            &BlockwiseFitOptions::default(),
         )
     }
 
@@ -966,7 +912,6 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
                 return self.sigma_exact_joint_psihessian_directional_derivative(
                     block_states,
                     d_beta_flat,
-                    &BlockwiseFitOptions::default(),
                 );
             }
             Some(crate::custom_family::CustomFamilyHyperAxis::Family { family_axis }) => {
@@ -989,7 +934,6 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
             psi_index,
             d_beta_flat,
             &cache,
-            &BlockwiseFitOptions::default(),
         )?;
         Ok(derivative.map(|derivative| derivative.to_dense(&cache.slices)))
     }
@@ -1013,7 +957,6 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
             psi_index,
             None,
             Some(d_beta_flat),
-            &BlockwiseFitOptions::default(),
         )
     }
 
@@ -1036,7 +979,6 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
             psi_i,
             Some(psi_j),
             None,
-            &BlockwiseFitOptions::default(),
         )
     }
 
@@ -1046,21 +988,6 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
         specs: &[ParameterBlockSpec],
         hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
     ) -> Result<Option<Arc<dyn ExactNewtonJointPsiWorkspace>>, String> {
-        self.exact_newton_joint_psi_workspace_with_options(
-            block_states,
-            specs,
-            hyper_layout,
-            &BlockwiseFitOptions::default(),
-        )
-    }
-
-    fn exact_newton_joint_psi_workspace_with_options(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
-        options: &BlockwiseFitOptions,
-    ) -> Result<Option<Arc<dyn ExactNewtonJointPsiWorkspace>>, String> {
         crate::custom_family::validate_blockspec_consistency(specs)
             .map_err(|err| format!("BernoulliMarginalSlopeFamily psi workspace: {err}"))?;
         Ok(Some(Arc::new(
@@ -1069,7 +996,6 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
                     self.clone(),
                     block_states.to_vec(),
                     hyper_layout.clone(),
-                    options.clone(),
                 )?,
             ),
         )))
@@ -1218,7 +1144,6 @@ impl BernoulliMarginalSlopeExactNewtonJointHessianWorkspace {
     pub(super) fn new(
         family: BernoulliMarginalSlopeFamily,
         block_states: Vec<ParameterBlockState>,
-        options: BlockwiseFitOptions,
     ) -> Result<Self, String> {
         let process_monitor_guard = gam_runtime::process_monitor::track_scope(format!(
             "BMS Hessian-workspace build n={} p={}",
@@ -1227,23 +1152,13 @@ impl BernoulliMarginalSlopeExactNewtonJointHessianWorkspace {
         ));
         // Build, or reuse at a bit-identical β, the cache with the row primary
         // Hessians, which every product at this β contracts again.
-        let cache = family.build_or_reuse_shared_exact_cache(&block_states, &options, true)?;
+        let cache = family.build_or_reuse_shared_exact_cache(&block_states, true)?;
         drop(process_monitor_guard);
-        Self::from_arc_cache(family, block_states, cache, options)
-    }
-
-    pub(super) fn from_arc_cache(
-        family: BernoulliMarginalSlopeFamily,
-        block_states: Vec<ParameterBlockState>,
-        cache: Arc<BernoulliMarginalSlopeExactEvalCache>,
-        options: BlockwiseFitOptions,
-    ) -> Result<Self, String> {
         Ok(Self {
             family,
             block_states,
             cache,
             fused_gradient_dense: OnceLock::new(),
-            options,
         })
     }
 
@@ -1371,7 +1286,6 @@ impl ExactNewtonJointHessianWorkspace for BernoulliMarginalSlopeExactNewtonJoint
             .batched_second_correction_logdet_traces(
                 &self.block_states,
                 &self.cache,
-                &self.options,
                 factor,
                 second_modes,
                 directions,
@@ -1395,7 +1309,6 @@ impl ExactNewtonJointHessianWorkspace for BernoulliMarginalSlopeExactNewtonJoint
             &self.block_states,
             d_beta_flats,
             &self.cache,
-            &self.options,
         )?;
         Ok(self.derivative_operators(derivatives))
     }
@@ -1408,7 +1321,6 @@ impl ExactNewtonJointHessianWorkspace for BernoulliMarginalSlopeExactNewtonJoint
             &self.block_states,
             std::slice::from_ref(d_beta_flat),
             &self.cache,
-            &self.options,
         )?;
         Ok(derivatives.first().map(|derivative| derivative.to_dense(&self.cache.slices)))
     }
@@ -1450,7 +1362,6 @@ impl ExactNewtonJointHessianWorkspace for BernoulliMarginalSlopeExactNewtonJoint
             &self.block_states,
             &[(d_beta_u_flat, d_beta_v_flat)],
             &self.cache,
-            &self.options,
         )?;
         Ok(self.derivative_operators(derivatives).remove(0))
     }
@@ -1463,7 +1374,6 @@ impl ExactNewtonJointHessianWorkspace for BernoulliMarginalSlopeExactNewtonJoint
             &self.block_states,
             &d_beta_pairs.iter().map(|(u, v)| (u, v)).collect::<Vec<_>>(),
             &self.cache,
-            &self.options,
         )?;
         Ok(self.derivative_operators(derivatives))
     }
@@ -1477,7 +1387,6 @@ impl ExactNewtonJointHessianWorkspace for BernoulliMarginalSlopeExactNewtonJoint
             &self.block_states,
             &[(d_beta_u_flat, d_beta_v_flat)],
             &self.cache,
-            &self.options,
         )?;
         Ok(derivatives.first().map(|derivative| derivative.to_dense(&self.cache.slices)))
     }
@@ -1556,7 +1465,6 @@ impl BernoulliMarginalSlopeExactNewtonJointPsiWorkspace {
         family: BernoulliMarginalSlopeFamily,
         block_states: Vec<ParameterBlockState>,
         hyper_layout: crate::custom_family::CustomFamilyHyperLayout,
-        options: BlockwiseFitOptions,
     ) -> Result<Self, String> {
         if hyper_layout.family_axis_count() > 1 {
             return Err(format!(
@@ -1580,13 +1488,12 @@ impl BernoulliMarginalSlopeExactNewtonJointPsiWorkspace {
         // Build (or reuse, at a bit-identical β) the exact-cache. This workspace
         // does not materialize per-row primary Hessians, so it keys a separate
         // store slot from the Hessian-workspace build.
-        let cache = family.build_or_reuse_shared_exact_cache(&block_states, &options, false)?;
+        let cache = family.build_or_reuse_shared_exact_cache(&block_states, false)?;
         Ok(Self {
             family,
             block_states,
             hyper_layout,
             cache,
-            options,
         })
     }
 }
@@ -1618,7 +1525,6 @@ impl gam_problem::ExactNewtonJointPsiAxisContractions
                 &self.block_states,
                 &axes,
                 &self.cache,
-                &self.options,
                 &kernels(),
                 mixed_weights,
             )
@@ -1640,7 +1546,6 @@ impl crate::marginal_slope_shared::MarginalSlopePsiFamily
             psi_index,
             None,
             Some(d_beta_flat),
-            &self.options,
         )
     }
 
@@ -1655,7 +1560,6 @@ impl crate::marginal_slope_shared::MarginalSlopePsiFamily
             psi_i,
             Some(psi_j),
             None,
-            &self.options,
         )
     }
 
@@ -1666,7 +1570,6 @@ impl crate::marginal_slope_shared::MarginalSlopePsiFamily
     fn sigma_first_order_terms(&self) -> Result<Option<ExactNewtonJointPsiTerms>, String> {
         self.family.sigma_exact_joint_psi_terms(
             &self.block_states,
-            &self.options,
         )
     }
 
@@ -1680,7 +1583,6 @@ impl crate::marginal_slope_shared::MarginalSlopePsiFamily
                 self.hyper_layout.design_derivative_blocks(),
                 psi_index,
                 &self.cache,
-                &self.options,
             )
     }
 
@@ -1700,7 +1602,6 @@ impl crate::marginal_slope_shared::MarginalSlopePsiFamily
         let results = self.family.run_psi_row_pass_for_axes(
             &self.block_states,
             &self.cache,
-            &self.options,
             &axes,
         )?;
         Ok(Some(results))
@@ -1721,7 +1622,7 @@ impl crate::marginal_slope_shared::MarginalSlopePsiFamily
         &self,
     ) -> Result<Option<ExactNewtonJointPsiSecondOrderTerms>, String> {
         self.family
-            .sigma_exact_joint_psisecond_order_terms(&self.block_states, &self.options)
+            .sigma_exact_joint_psisecond_order_terms(&self.block_states)
     }
 
     fn mixed_sigma_aux_second_order(
@@ -1743,7 +1644,6 @@ impl crate::marginal_slope_shared::MarginalSlopePsiFamily
                 psi_i,
                 psi_j,
                 &self.cache,
-                &self.options,
             )
     }
 
@@ -1757,7 +1657,6 @@ impl crate::marginal_slope_shared::MarginalSlopePsiFamily
                 self.hyper_layout.design_derivative_blocks(),
                 alpha_psi,
                 &self.cache,
-                &self.options,
             )
     }
 
@@ -1769,7 +1668,6 @@ impl crate::marginal_slope_shared::MarginalSlopePsiFamily
             .sigma_exact_joint_psihessian_directional_derivative(
                 &self.block_states,
                 d_beta_flat,
-                &self.options,
             )
     }
 
@@ -1794,7 +1692,6 @@ impl crate::marginal_slope_shared::MarginalSlopePsiFamily
                     self.hyper_layout.design_derivative_blocks(),
                     psi_index,
                     &self.cache,
-                    &self.options,
                 )
                 .map(|axes| {
                     axes.map(|axes| axes.into_iter().map(DriftDerivResult::Dense).collect())
@@ -1833,7 +1730,6 @@ impl crate::marginal_slope_shared::MarginalSlopePsiFamily
             psi_index,
             d_beta_flat,
             &self.cache,
-            &self.options,
         )?;
         Ok(derivative.map(|derivative| {
             Arc::new(derivative.into_operator(&self.cache.slices)) as Arc<dyn HyperOperator>

@@ -19,11 +19,10 @@ use crate::marginal_slope_shared::{
     build_denested_partition_cells as shared_denested_partition_cells,
     eval_coeff4_at, first_parameter_directional_order2_terms, first_parameter_order2_terms,
     observed_denested_cell_partials as shared_observed_denested_cell_partials,
-    outer_weighted_rows, parameter_block_specs_match_rows, probit_frailty_scale,
+    parameter_block_specs_match_rows, probit_frailty_scale,
     psi_derivative_location, scale_coeff4, second_parameter_order2_terms,
 };
 use crate::model_types::UnifiedFitResult;
-use crate::outer_subsample::WeightedOuterRow;
 use crate::parameter_block::ParameterBlockInput;
 use crate::probability::{
     chi_square_sf, normal_cdf, normal_logcdf, normal_pdf, normal_two_sided_probability,
@@ -4023,7 +4022,6 @@ pub(super) const BMS_ROW_PRIMARY_HESSIAN_SINGLE_FRACTION_DEN: u64 = 4;
 /// that two co-resident workspaces cannot consume it all.
 pub(super) const BMS_ROW_PRIMARY_HESSIAN_GLOBAL_FRACTION_NUM: u64 = 1;
 pub(super) const BMS_ROW_PRIMARY_HESSIAN_GLOBAL_FRACTION_DEN: u64 = 2;
-pub(super) const BERNOULLI_MARGSLOPE_LINE_SEARCH_EARLY_EXIT_CHUNK_ROWS: usize = 10_000;
 
 // ---------------------------------------------------------------------------
 // Submodule declarations

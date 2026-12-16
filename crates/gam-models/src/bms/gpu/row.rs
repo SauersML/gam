@@ -3370,33 +3370,19 @@ mod row_kernel_tests {
 
         /// gam#3000: the row-kernel packer is total over the models the kernel
         /// declares. The row-cell-moments bundle is a memo of
-        /// `denested_partition_cells` and its degree-9 moments, so a bundle
-        /// that covers only some rows (an outer-score subsample) or none (a
-        /// byte-budget refusal) must give the packing the full bundle gives,
-        /// bit for bit, instead of an unsupported-input refusal.
+        /// `denested_partition_cells` and its degree-9 moments, so a cache
+        /// without one (a byte-budget refusal) must give the packing the
+        /// bundle gives, bit for bit, instead of an unsupported-input refusal.
         #[test]
         fn row_kernel_packing_does_not_depend_on_bundle_coverage_3000() {
             let (family, states) = make_flex_parity_family(48, 4, 3);
             let mut cache = family
                 .build_exact_eval_cache(&states)
                 .expect("the full-FLEX fixture's exact cache");
-            let full_bundle = cache
-                .row_cell_moments
-                .clone()
-                .expect("the fixture's bundle fits its byte budget");
+            assert!(cache.row_cell_moments.is_some(), "the fixture's bundle fits its byte budget");
             let full = family
                 .pack_bms_flex_row_kernel_inputs(&states, &cache)
                 .expect("packing with every row memoized");
-
-            let mut half = full_bundle.clone();
-            for row in (0..half.rows.len()).step_by(2) {
-                half.rows[row] = None;
-            }
-            cache.row_cell_moments = Some(half);
-            let masked = family
-                .pack_bms_flex_row_kernel_inputs(&states, &cache)
-                .expect("packing with every other row memoized");
-            assert_same_packing(&full, &masked, "half-covered bundle");
 
             cache.row_cell_moments = None;
             let absent = family

@@ -18,20 +18,17 @@
 use super::exact_eval_cache::*;
 use super::family::*;
 use super::flex_row::FOURTH_DEGREE;
-use crate::custom_family::BlockwiseFitOptions;
 use gam_problem::ParameterBlockState;
 use ndarray::{Array1, Array2};
 
 impl BernoulliMarginalSlopeFamily {
     /// `tr(Fᵀ·(D_β H[u_i] + D²_β H[d_a, d_b])·F)` for each `i`, with `u_i` the
     /// `i`-th column of `second_modes`, `(a, b) = pairs[i]` and `d_a` the `a`-th
-    /// column of `directions`, over the rows (and Horvitz-Thompson weights) the
-    /// joint-Hessian derivative operators visit under `options`.
+    /// column of `directions`.
     pub(super) fn batched_second_correction_logdet_traces(
         &self,
         block_states: &[ParameterBlockState],
         cache: &BernoulliMarginalSlopeExactEvalCache,
-        options: &BlockwiseFitOptions,
         factor: &Array2<f64>,
         second_modes: &Array2<f64>,
         directions: &Array2<f64>,
@@ -86,7 +83,6 @@ impl BernoulliMarginalSlopeFamily {
             .into_iter()
             .map(|column| column.to_owned())
             .collect();
-        let weighted_rows = cache.outer_weighted_rows_cached(options, n);
         let m = directions.ncols();
         // `N_i` is linear in the row's gram `G_i`, so its seeds may be the
         // columns of any root of `G_i`. Past `r` factor columns they are the
@@ -96,9 +92,9 @@ impl BernoulliMarginalSlopeFamily {
         // work and its leaves fan across the pool even at a few hundred rows.
         // The tree is a function of the row count and seed count alone.
         let traces = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold_by_work(
-            weighted_rows.len(),
+            n,
             seed_rank,
-            |index_range| -> Result<Vec<f64>, String> {
+            |rows| -> Result<Vec<f64>, String> {
                 // Each block runs on a Rayon worker: keep the row kernels' own
                 // parallelism sequential so they do not re-fan the pool.
                 gam_problem::with_nested_parallel(|| -> Result<Vec<f64>, String> {
@@ -106,8 +102,7 @@ impl BernoulliMarginalSlopeFamily {
                     let mut acc = vec![0.0; pairs.len()];
                     let mut projection = vec![0.0; r * rank];
                     let mut gram_root = vec![0.0; r * r];
-                    for weighted_row in &weighted_rows[index_range] {
-                        let row = weighted_row.index;
+                    for row in rows {
                         self.row_factor_primary_projection(
                             row,
                             slices,
@@ -157,8 +152,7 @@ impl BernoulliMarginalSlopeFamily {
                         {
                             let row_mode =
                                 self.row_primary_direction_from_flat(row, slices, primary, mode)?;
-                            *value += weighted_row.weight
-                                * (trace_gradient.dot(&row_mode) + fourth[[a, b]]);
+                            *value += trace_gradient.dot(&row_mode) + fourth[[a, b]];
                         }
                     }
                     Ok(acc)
@@ -303,7 +297,6 @@ mod tests {
             .batched_second_correction_logdet_traces(
                 states,
                 &cache,
-                &BlockwiseFitOptions::default(),
                 &factor,
                 &second_modes,
                 &directions,

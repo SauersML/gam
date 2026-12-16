@@ -19,12 +19,13 @@ use super::exact_eval_cache::*;
 use super::family::*;
 use super::gradient_paths::*;
 use super::hessian_paths::*;
-use super::psi_rows::{moves_design, psi_design_rows, row_indices};
+use super::psi_rows::{moves_design, psi_design_rows};
 use super::*;
 use gam_custom_family::PsiDesignMap;
 use gam_linalg::pairwise_reduce::BASE_CHUNK;
 use rayon::prelude::*;
 use std::array::from_fn;
+use std::ops::Range;
 
 /// A symmetric third-order tensor in the primaries.
 pub(super) type RowTensor = [[[f64; 2]; 2]; 2];
@@ -52,7 +53,7 @@ pub(super) fn fixed_designs(still: RowTensor) -> AxisTensors {
     tensors
 }
 
-/// A block of rows, with its weights in the tensors.
+/// A block of rows.
 struct AxisRows<'a> {
     surfaces: SurfaceRows<'a>,
     moved: [Option<(usize, Array2<f64>)>; 3],
@@ -113,7 +114,6 @@ impl BernoulliMarginalSlopeFamily {
     /// `row_tensors` returns from a row's index and its moved design rows.
     pub(super) fn rigid_axis_derivatives(
         &self,
-        rows: &[WeightedOuterRow],
         designs: MovedDesigns<'_>,
         row_tensors: impl Fn(usize, [Option<ArrayView1<'_, f64>>; 3]) -> Result<AxisTensors, String> + Sync,
     ) -> Result<Vec<Array2<f64>>, String> {
@@ -122,10 +122,15 @@ impl BernoulliMarginalSlopeFamily {
         let mut sums = (0..slices.total)
             .map(|_| BernoulliBlockHessianAccumulator::new(&slices))
             .collect::<Vec<_>>();
-        for slab in rows.chunks(SLAB_ROWS) {
-            let blocks = slab
-                .par_chunks(BASE_CHUNK)
-                .map(|rows| self.axis_rows(rows, designs, &row_tensors))
+        let rows = self.y.len();
+        for slab in (0..rows).step_by(SLAB_ROWS) {
+            let end = rows.min(slab + SLAB_ROWS);
+            let blocks = (slab..end)
+                .into_par_iter()
+                .step_by(BASE_CHUNK)
+                .map(|start| {
+                    self.axis_rows(start..end.min(start + BASE_CHUNK), designs, &row_tensors)
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             sums.par_iter_mut().enumerate().try_for_each(|(axis, sum)| {
                 let (surface, column) =
@@ -140,29 +145,29 @@ impl BernoulliMarginalSlopeFamily {
 
     fn axis_rows(
         &self,
-        rows: &[WeightedOuterRow],
+        rows: Range<usize>,
         designs: MovedDesigns<'_>,
         row_tensors: &impl Fn(usize, [Option<ArrayView1<'_, f64>>; 3]) -> Result<AxisTensors, String>,
     ) -> Result<AxisRows<'_>, String> {
         let [first, second, both] = designs.map(|design| {
             design
                 .map(|(block, map)| {
-                    psi_design_rows([(map, 1.0)], rows, map.ncols()).map(|rows| (block, rows))
+                    psi_design_rows([(map, 1.0)], rows.clone(), map.ncols())
+                        .map(|rows| (block, rows))
                 })
                 .transpose()
         });
         let moved = [first?, second?, both?];
         let tensors = rows
-            .iter()
+            .clone()
             .enumerate()
             .map(|(local, row)| {
                 let moved =
                     moved.each_ref().map(|design| design.as_ref().map(|(_, rows)| rows.row(local)));
-                let tensors = row_tensors(row.index, moved)?;
-                Ok(tensors.map(|tensor| tensor.map(|t| t.map(|t| t.map(|value| row.weight * value)))))
+                row_tensors(row, moved)
             })
             .collect::<Result<Vec<_>, String>>()?;
-        Ok(AxisRows { surfaces: self.surface_rows(&row_indices(rows))?, moved, tensors })
+        Ok(AxisRows { surfaces: self.surface_rows(rows)?, moved, tensors })
     }
 
     /// The derivatives along every coefficient of the joint Hessian's derivative along
@@ -173,14 +178,12 @@ impl BernoulliMarginalSlopeFamily {
         derivative_blocks: &[Vec<crate::custom_family::CustomFamilyBlockPsiDerivative>],
         psi_index: usize,
         cache: &BernoulliMarginalSlopeExactEvalCache,
-        options: &BlockwiseFitOptions,
     ) -> Result<Option<Vec<Array2<f64>>>, String> {
         let Some(axis) = self.psi_axis(derivative_blocks, psi_index)? else {
             return Ok(None);
         };
         let block = axis.block_idx;
         self.rigid_axis_derivatives(
-            &cache.outer_weighted_rows_cached(options, self.y.len()),
             [Some((block, &axis.psi_map)), None, None],
             |row, [design, ..]| {
                 let step = design.map_or(0.0, |design| design.dot(&states[block].beta));
@@ -205,7 +208,6 @@ impl BernoulliMarginalSlopeFamily {
         psi_i: usize,
         psi_j: Option<usize>,
         beta_direction: Option<&Array1<f64>>,
-        options: &BlockwiseFitOptions,
     ) -> Result<Option<Vec<Array2<f64>>>, String> {
         if self.effective_flex_active(states)? {
             return Ok(None);
@@ -248,7 +250,6 @@ impl BernoulliMarginalSlopeFamily {
             step
         };
         self.rigid_axis_derivatives(
-            &outer_weighted_rows(options, self.y.len()),
             designs,
             |row, [first, second_row, both]| {
                 let u = step(first, i, states[i].beta.view());

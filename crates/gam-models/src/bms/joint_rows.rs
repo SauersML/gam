@@ -161,8 +161,7 @@ impl BernoulliMarginalSlopeFamily {
                     }
                 }
                 if let Some(hessian) = sums.hessian.as_mut() {
-                    let surfaces = self.surface_rows(&rows.collect::<Vec<_>>())?;
-                    hessian.add_row_matrices(&surfaces, &matrices);
+                    hessian.add_row_matrices(&self.surface_rows(rows)?, &matrices);
                 }
                 Ok(())
             },
@@ -484,36 +483,33 @@ impl BernoulliMarginalSlopeFamily {
             .collect()
     }
 
-    /// `Σ_i w_i·Jᵢᵀ·Tᵢₖ·Jᵢ` for each output `k`, over the rows of `weighted_rows`:
-    /// `row_matrices(i)` returns the row's symmetric primary matrices `Tᵢ₁, …`.
+    /// `Σ_i Jᵢᵀ·Tᵢₖ·Jᵢ` for each output `k`: `row_matrices(i)` returns the symmetric
+    /// primary matrices `Tᵢ₁, …` of row `i`.
     pub(super) fn pull_back_row_matrices(
         &self,
-        weighted_rows: &[WeightedOuterRow],
         outputs: usize,
         slices: &BlockSlices,
         row_matrices: impl Fn(usize) -> Result<Vec<Array2<f64>>, String> + Sync,
     ) -> Result<Vec<BernoulliBlockHessianAccumulator>, String> {
         let primary = primary_slices(slices);
         fold_rows(
-            weighted_rows.len(),
+            self.y.len(),
             outputs.max(1),
             || {
                 (0..outputs)
                     .map(|_| BernoulliBlockHessianAccumulator::new(slices))
                     .collect::<Vec<_>>()
             },
-            |positions, accumulators| {
-                let rows = &weighted_rows[positions];
+            |rows, accumulators| {
                 let mut matrices = (0..outputs)
                     .map(|_| RowMatrices::new(rows.len(), &primary))
                     .collect::<Vec<_>>();
-                for (local, weighted) in rows.iter().enumerate() {
-                    for (matrices, matrix) in matrices.iter_mut().zip(row_matrices(weighted.index)?) {
-                        matrices.add(local, weighted.weight, matrix.view());
+                for (local, row) in rows.clone().enumerate() {
+                    for (matrices, matrix) in matrices.iter_mut().zip(row_matrices(row)?) {
+                        matrices.add(local, 1.0, matrix.view());
                     }
                 }
-                let indices = rows.iter().map(|weighted| weighted.index).collect::<Vec<_>>();
-                let surfaces = self.surface_rows(&indices)?;
+                let surfaces = self.surface_rows(rows)?;
                 for (accumulator, matrices) in accumulators.iter_mut().zip(&matrices) {
                     accumulator.add_row_matrices(&surfaces, matrices);
                 }
@@ -527,15 +523,12 @@ impl BernoulliMarginalSlopeFamily {
         )
     }
 
-    /// The derivative of a flexible fit's joint Hessian along each direction, over
-    /// every row, or over the rows of `options.outer_score_subsample` with their
-    /// Horvitz-Thompson weights.
+    /// The derivative of a flexible fit's joint Hessian along each direction.
     pub(super) fn joint_hessian_derivatives(
         &self,
         block_states: &[ParameterBlockState],
         directions: &[Array1<f64>],
         cache: &BernoulliMarginalSlopeExactEvalCache,
-        options: &BlockwiseFitOptions,
     ) -> Result<Vec<BernoulliBlockHessianAccumulator>, String> {
         let process_monitor_guard = gam_runtime::process_monitor::track_scope(format!(
             "BMS Hessian derivatives n={} p={} directions={}",
@@ -545,7 +538,6 @@ impl BernoulliMarginalSlopeFamily {
         ));
         self.prewarm_flex_cell_bundle(block_states, cache, 15)?;
         let derivatives = self.pull_back_row_matrices(
-            &cache.outer_weighted_rows_cached(options, self.y.len()),
             directions.len(),
             &cache.slices,
             |row| {
@@ -558,13 +550,12 @@ impl BernoulliMarginalSlopeFamily {
     }
 
     /// The second derivative of a flexible fit's joint Hessian along each pair of
-    /// directions, over the rows of [`Self::joint_hessian_derivatives`].
+    /// directions.
     pub(super) fn joint_hessian_second_derivatives(
         &self,
         block_states: &[ParameterBlockState],
         pairs: &[(&Array1<f64>, &Array1<f64>)],
         cache: &BernoulliMarginalSlopeExactEvalCache,
-        options: &BlockwiseFitOptions,
     ) -> Result<Vec<BernoulliBlockHessianAccumulator>, String> {
         let mut directions = Vec::<Array1<f64>>::new();
         let mut position = |direction: &Array1<f64>| {
@@ -585,7 +576,6 @@ impl BernoulliMarginalSlopeFamily {
         ));
         self.prewarm_flex_cell_bundle(block_states, cache, 21)?;
         let derivatives = self.pull_back_row_matrices(
-            &cache.outer_weighted_rows_cached(options, self.y.len()),
             pairs.len(),
             &cache.slices,
             |row| {

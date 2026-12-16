@@ -90,23 +90,6 @@ pub(super) fn primary_slices(slices: &BlockSlices) -> PrimarySlices {
     }
 }
 
-/// The listed design rows, without a copy when they are consecutive rows of a
-/// materialized design.
-pub(super) fn design_rows<'a>(
-    design: &'a DesignMatrix,
-    rows: &[usize],
-) -> Result<ndarray::CowArray<'a, f64, ndarray::Ix2>, String> {
-    let first = rows.first().copied().unwrap_or(0);
-    let consecutive = rows.iter().enumerate().all(|(offset, &row)| row == first + offset);
-    if consecutive && let Some(dense) = design.as_dense_ref() {
-        return Ok(dense.slice(s![first..first + rows.len(), ..]).into());
-    }
-    design
-        .try_row_gather(rows)
-        .map(Into::into)
-        .map_err(|error| format!("bernoulli marginal-slope design rows: {error}"))
-}
-
 /// Symmetric primary matrices of a block of rows, split into the weights that the
 /// design rows of the block multiply.
 pub(super) struct RowMatrices {
@@ -150,11 +133,18 @@ impl RowMatrices {
 pub(super) type SurfaceRows<'a> = [ndarray::CowArray<'a, f64, ndarray::Ix2>; 2];
 
 impl BernoulliMarginalSlopeFamily {
-    pub(super) fn surface_rows(&self, rows: &[usize]) -> Result<SurfaceRows<'_>, String> {
-        Ok([
-            design_rows(&self.marginal_design, rows)?,
-            design_rows(&self.slope_design, rows)?,
-        ])
+    /// The design rows `rows`, without a copy of a materialized design.
+    pub(super) fn surface_rows(&self, rows: std::ops::Range<usize>) -> Result<SurfaceRows<'_>, String> {
+        let [marginal, slope] = [&self.marginal_design, &self.slope_design].map(|design| {
+            match design.as_dense_ref() {
+                Some(dense) => Ok(dense.slice(s![rows.clone(), ..]).into()),
+                None => design
+                    .try_row_chunk(rows.clone())
+                    .map(Into::into)
+                    .map_err(|error| format!("bernoulli marginal-slope design rows: {error}")),
+            }
+        });
+        Ok([marginal?, slope?])
     }
 }
 
@@ -304,34 +294,19 @@ pub(super) struct CachedDenestedCellMoments {
 #[derive(Clone)]
 pub(super) struct RowCellMomentsBundle {
     pub(super) max_degree: usize,
-    pub(super) selected_rows: usize,
-    pub(super) rows: Vec<Option<Vec<CachedDenestedCellMoments>>>,
+    pub(super) rows: Vec<Vec<CachedDenestedCellMoments>>,
 }
 
 impl RowCellMomentsBundle {
-    /// Return the pre-built cell moments for `row` when the bundle was
-    /// constructed at `>= required_degree`.  Returns `None` both when the
-    /// row has no data (e.g. excluded by subsample mask) *and* when the
-    /// bundle's `max_degree` is too low for this caller — the caller must
-    /// fall back to per-row on-demand evaluation in either case.
+    /// The cell moments of `row`, or `None` when the bundle stops below
+    /// `required_degree` and the caller evaluates its own.
     #[inline]
     pub(super) fn row(
         &self,
         row: usize,
         required_degree: usize,
     ) -> Option<&[CachedDenestedCellMoments]> {
-        if self.max_degree < required_degree {
-            return None;
-        }
-        self.rows
-            .get(row)
-            .and_then(Option::as_ref)
-            .map(Vec::as_slice)
-    }
-
-    #[inline]
-    pub(super) fn covers_all_rows(&self) -> bool {
-        self.rows.iter().all(Option::is_some)
+        (self.max_degree >= required_degree).then(|| self.rows[row].as_slice())
     }
 
     pub(super) fn estimated_resident_bytes(
@@ -339,8 +314,7 @@ impl RowCellMomentsBundle {
         n_cells: usize,
         max_degree: usize,
     ) -> usize {
-        let row_vecs =
-            n_rows.saturating_mul(std::mem::size_of::<Option<Vec<CachedDenestedCellMoments>>>());
+        let row_vecs = n_rows.saturating_mul(std::mem::size_of::<Vec<CachedDenestedCellMoments>>());
         let cell_records = n_cells.saturating_mul(std::mem::size_of::<CachedDenestedCellMoments>());
         let required_moments = max_degree.saturating_add(1);
         let moment_payload = if required_moments > exact_kernel::CELL_MOMENT_INLINE_CAPACITY {

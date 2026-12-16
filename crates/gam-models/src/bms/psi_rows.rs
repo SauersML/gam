@@ -13,6 +13,7 @@ use super::*;
 use crate::custom_family::CustomFamilyBlockPsiDerivative;
 use gam_custom_family::PsiDesignMap;
 use gam_linalg::faer_ndarray::{fast_ab, fast_atb};
+use std::ops::Range;
 
 /// The design derivative behind one ψ.
 pub(super) struct PsiAxisSpec {
@@ -87,38 +88,20 @@ pub(super) fn moves_design(
     )
 }
 
-/// The listed rows of `Σ weight·map`, `width` columns wide.
+/// The rows `rows` of `Σ weight·map`, `width` columns wide.
 pub(super) fn psi_design_rows<'a>(
     maps: impl IntoIterator<Item = (&'a PsiDesignMap, f64)>,
-    rows: &[WeightedOuterRow],
+    rows: Range<usize>,
     width: usize,
 ) -> Result<Array2<f64>, String> {
-    let first = rows.first().map_or(0, |row| row.index);
-    let consecutive = rows
-        .iter()
-        .enumerate()
-        .all(|(offset, row)| row.index == first + offset);
     let mut sum = Array2::<f64>::zeros((rows.len(), width));
     for (map, weight) in maps {
-        if consecutive {
-            let block = map
-                .row_chunk(first..first + rows.len())
-                .map_err(|error| format!("bernoulli marginal-slope psi design: {error}"))?;
-            sum.scaled_add(weight, &block);
-            continue;
-        }
-        for (row, mut sum) in rows.iter().zip(sum.rows_mut()) {
-            let row = map
-                .row_vector(row.index)
-                .map_err(|error| format!("bernoulli marginal-slope psi design: {error}"))?;
-            sum.scaled_add(weight, &row);
-        }
+        let design = map
+            .row_chunk(rows.clone())
+            .map_err(|error| format!("bernoulli marginal-slope psi design: {error}"))?;
+        sum.scaled_add(weight, &design);
     }
     Ok(sum)
-}
-
-pub(super) fn row_indices(rows: &[WeightedOuterRow]) -> Vec<usize> {
-    rows.iter().map(|row| row.index).collect()
 }
 
 /// A row's derivatives as [`BernoulliMarginalSlopeFamily::psi_second_order_sums`] reads
@@ -218,21 +201,18 @@ impl BernoulliMarginalSlopeFamily {
         Ok(Some(PsiPair { first, second, second_design }))
     }
 
-    /// The objective, score and Hessian operator of one ψ derivative, over every
-    /// row, or over the rows of `options.outer_score_subsample` with their
-    /// Horvitz-Thompson weights.
+    /// The objective, score and Hessian operator of one ψ derivative.
     pub(crate) fn exact_newton_joint_psi_terms_from_cache(
         &self,
         block_states: &[ParameterBlockState],
         derivative_blocks: &[Vec<CustomFamilyBlockPsiDerivative>],
         psi_index: usize,
         cache: &BernoulliMarginalSlopeExactEvalCache,
-        options: &BlockwiseFitOptions,
     ) -> Result<Option<ExactNewtonJointPsiTerms>, String> {
         let Some(axis) = self.psi_axis(derivative_blocks, psi_index)? else {
             return Ok(None);
         };
-        self.run_psi_row_pass_for_axes(block_states, cache, options, &[axis])
+        self.run_psi_row_pass_for_axes(block_states, cache, &[axis])
             .map(|mut terms| terms.pop())
     }
 
@@ -240,21 +220,20 @@ impl BernoulliMarginalSlopeFamily {
         &self,
         block_states: &[ParameterBlockState],
         cache: &BernoulliMarginalSlopeExactEvalCache,
-        options: &BlockwiseFitOptions,
         axes: &[PsiAxisSpec],
     ) -> Result<Vec<ExactNewtonJointPsiTerms>, String> {
         let slices = &cache.slices;
         self.prewarm_flex_cell_bundle(block_states, cache, 15)?;
-        let weighted_rows = cache.outer_weighted_rows_cached(options, self.y.len());
         let sums = fold_rows(
-            weighted_rows.len(),
+            self.y.len(),
             1,
             || axes.iter().map(|_| PsiSums::zeros(slices)).collect::<Vec<_>>(),
-            |positions, sums| {
-                let rows = &weighted_rows[positions];
+            |rows, sums| {
                 let designs = axes
                     .iter()
-                    .map(|axis| psi_design_rows([(&axis.psi_map, 1.0)], rows, axis.psi_map.ncols()))
+                    .map(|axis| {
+                        psi_design_rows([(&axis.psi_map, 1.0)], rows.clone(), axis.psi_map.ncols())
+                    })
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut terms = axes
                     .iter()
@@ -266,7 +245,7 @@ impl BernoulliMarginalSlopeFamily {
                     })
                     .collect::<Vec<_>>();
                 let mut scratch = BernoulliMarginalSlopeFlexRowScratch::new(cache.primary.total);
-                for (local, &WeightedOuterRow { index: row, weight, .. }) in rows.iter().enumerate() {
+                for (local, row) in rows.clone().enumerate() {
                     let thirds = self.surface_thirds(row, block_states, cache)?;
                     let state = self.row_order_two(row, block_states, cache, true, &mut scratch)?;
                     for (((axis, design), sums), (matrices, crossed)) in
@@ -274,23 +253,23 @@ impl BernoulliMarginalSlopeFamily {
                     {
                         let block = axis.block_idx;
                         let psi_row = design.row(local);
-                        let step = weight * psi_row.dot(&block_states[block].beta);
+                        let step = psi_row.dot(&block_states[block].beta);
                         let curvature = state.hessian.row(block);
                         sums.objective += step * state.gradient[block];
                         sums.score
                             .slice_mut(s![slices.surface(block)])
-                            .scaled_add(weight * state.gradient[block], &psi_row);
+                            .scaled_add(state.gradient[block], &psi_row);
                         self.pullback_primary_vector_add_into(
                             row,
                             slices,
                             (step * &curvature).view(),
                             &mut sums.score.view_mut(),
                         )?;
-                        crossed.row_mut(local).scaled_add(weight, &curvature);
+                        crossed.row_mut(local).assign(&curvature);
                         matrices.add(local, step, thirds[block]);
                     }
                 }
-                let surfaces = self.surface_rows(&row_indices(rows))?;
+                let surfaces = self.surface_rows(rows)?;
                 for (((axis, design), sums), (matrices, crossed)) in
                     axes.iter().zip(&designs).zip(sums.iter_mut()).zip(&terms)
                 {
@@ -328,7 +307,6 @@ impl BernoulliMarginalSlopeFamily {
         outputs: std::ops::Range<usize>,
         legs: &[(usize, f64)],
         cache: &BernoulliMarginalSlopeExactEvalCache,
-        options: &BlockwiseFitOptions,
     ) -> Result<Option<Vec<PsiSums>>, String> {
         let slices = &cache.slices;
         let axes = |indices: &mut dyn Iterator<Item = usize>| {
@@ -354,23 +332,25 @@ impl BernoulliMarginalSlopeFamily {
             })
             .collect::<Result<Vec<_>, String>>()?;
         self.prewarm_flex_cell_bundle(block_states, cache, 21)?;
-        let weighted_rows = cache.outer_weighted_rows_cached(options, self.y.len());
         let r = cache.primary.total;
         fold_rows(
-            weighted_rows.len(),
+            self.y.len(),
             1,
             || outputs.iter().map(|_| PsiSums::zeros(slices)).collect::<Vec<_>>(),
-            |positions, sums| {
-                let rows = &weighted_rows[positions];
-                let surfaces = self.surface_rows(&row_indices(rows))?;
+            |rows, sums| {
+                let surfaces = self.surface_rows(rows.clone())?;
                 let designs = outputs
                     .iter()
                     .zip(&second_designs)
                     .map(|(output, second)| {
                         let width = output.psi_map.ncols();
                         Ok((
-                            psi_design_rows([(&output.psi_map, 1.0)], rows, width)?,
-                            psi_design_rows(second.iter().map(|(map, weight)| (map, *weight)), rows, width)?,
+                            psi_design_rows([(&output.psi_map, 1.0)], rows.clone(), width)?,
+                            psi_design_rows(
+                                second.iter().map(|(map, weight)| (map, *weight)),
+                                rows.clone(),
+                                width,
+                            )?,
                         ))
                     })
                     .collect::<Result<Vec<_>, String>>()?;
@@ -383,12 +363,12 @@ impl BernoulliMarginalSlopeFamily {
                             .zip(legs)
                             .filter(|(axis, _)| axis.block_idx == block)
                             .map(|(axis, leg)| (&axis.psi_map, leg.1));
-                        Ok((block, psi_design_rows(maps, rows, slices.surface(block).len())?))
+                        Ok((block, psi_design_rows(maps, rows.clone(), slices.surface(block).len())?))
                     })
                     .collect::<Result<Vec<_>, String>>()?;
                 let mut scratch = BernoulliMarginalSlopeFlexRowScratch::new(r);
                 let mut row_terms = Vec::with_capacity(rows.len());
-                for (local, &WeightedOuterRow { index: row, .. }) in rows.iter().enumerate() {
+                for (local, row) in rows.clone().enumerate() {
                     let state = self.row_order_two(row, block_states, cache, true, &mut scratch)?;
                     let thirds = self.surface_thirds(row, block_states, cache)?;
                     let fourths = self.surface_fourths(row, block_states, cache)?;
@@ -420,20 +400,18 @@ impl BernoulliMarginalSlopeFamily {
                     let (mut own_crossed, mut second_crossed) = (zeros(), zeros());
                     let mut leg_crossed = [zeros(), zeros()];
                     let mut leg_pairs = Array2::<f64>::zeros((rows.len(), 2));
-                    for (local, (&WeightedOuterRow { index: row, weight, .. }, terms)) in
-                        rows.iter().zip(&row_terms).enumerate()
-                    {
+                    for (local, (row, terms)) in rows.clone().zip(&row_terms).enumerate() {
                         let (own, second) = (own.row(local), second.row(local));
-                        let step = weight * own.dot(beta);
-                        let second_step = weight * second.dot(beta);
+                        let step = own.dot(beta);
+                        let second_step = second.dot(beta);
                         let curvature = terms.curvature.row(block);
                         let curvature_leg = terms.curvature_leg[block];
                         let third = &terms.thirds[block];
 
                         sums.objective += step * curvature_leg + second_step * terms.gradient[block];
                         let mut score = sums.score.slice_mut(s![slices.surface(block)]);
-                        score.scaled_add(weight * terms.gradient[block], &second);
-                        score.scaled_add(weight * curvature_leg, &own);
+                        score.scaled_add(terms.gradient[block], &second);
+                        score.scaled_add(curvature_leg, &own);
                         for (leg_block, design) in &leg_designs {
                             sums.score
                                 .slice_mut(s![slices.surface(*leg_block)])
@@ -441,7 +419,7 @@ impl BernoulliMarginalSlopeFamily {
                             leg_crossed[*leg_block]
                                 .row_mut(local)
                                 .scaled_add(step, &third.row(*leg_block));
-                            leg_pairs[[local, *leg_block]] = weight * curvature[*leg_block];
+                            leg_pairs[[local, *leg_block]] = curvature[*leg_block];
                         }
                         let along_leg = terms.third_leg.row(block);
                         self.pullback_primary_vector_add_into(
@@ -450,8 +428,8 @@ impl BernoulliMarginalSlopeFamily {
                             (second_step * &curvature + step * &along_leg).view(),
                             &mut sums.score.view_mut(),
                         )?;
-                        second_crossed.row_mut(local).scaled_add(weight, &curvature);
-                        own_crossed.row_mut(local).scaled_add(weight, &along_leg);
+                        second_crossed.row_mut(local).assign(&curvature);
+                        own_crossed.row_mut(local).assign(&along_leg);
                         matrices.add(local, step, terms.fourth_legs[block].view());
                         matrices.add(local, second_step, third.view());
                     }
@@ -475,8 +453,7 @@ impl BernoulliMarginalSlopeFamily {
         .map(Some)
     }
 
-    /// The second derivatives along the pair `(ψ_i, ψ_j)`, over the rows of
-    /// [`Self::exact_newton_joint_psi_terms_from_cache`].
+    /// The second derivatives along the pair `(ψ_i, ψ_j)`.
     pub(crate) fn exact_newton_joint_psisecond_order_terms_from_cache(
         &self,
         block_states: &[ParameterBlockState],
@@ -484,7 +461,6 @@ impl BernoulliMarginalSlopeFamily {
         psi_i: usize,
         psi_j: usize,
         cache: &BernoulliMarginalSlopeExactEvalCache,
-        options: &BlockwiseFitOptions,
     ) -> Result<Option<ExactNewtonJointPsiSecondOrderTerms>, String> {
         let sums = self.psi_second_order_sums(
             block_states,
@@ -492,7 +468,6 @@ impl BernoulliMarginalSlopeFamily {
             psi_i..psi_i + 1,
             &[(psi_j, 1.0)],
             cache,
-            options,
         )?;
         Ok(sums
             .and_then(|mut sums| sums.pop())
@@ -507,7 +482,6 @@ impl BernoulliMarginalSlopeFamily {
         derivative_blocks: &[Vec<CustomFamilyBlockPsiDerivative>],
         alpha_psi: &[f64],
         cache: &BernoulliMarginalSlopeExactEvalCache,
-        options: &BlockwiseFitOptions,
     ) -> Result<Option<gam_problem::ExactNewtonJointPsiSecondOrderContracted>, String> {
         let psi_dim = derivative_blocks.iter().map(Vec::len).sum::<usize>();
         if alpha_psi.len() != psi_dim {
@@ -528,7 +502,6 @@ impl BernoulliMarginalSlopeFamily {
             0..psi_dim,
             &legs,
             cache,
-            options,
         )?
         else {
             return Ok(None);
@@ -551,8 +524,7 @@ impl BernoulliMarginalSlopeFamily {
         }))
     }
 
-    /// The derivative of the joint Hessian's ψ derivative along `d_beta_flat`, over the
-    /// rows of [`Self::exact_newton_joint_psi_terms_from_cache`].
+    /// The derivative of the joint Hessian's ψ derivative along `d_beta_flat`.
     pub(super) fn joint_psi_hessian_derivative(
         &self,
         block_states: &[ParameterBlockState],
@@ -560,7 +532,6 @@ impl BernoulliMarginalSlopeFamily {
         psi_index: usize,
         d_beta_flat: &Array1<f64>,
         cache: &BernoulliMarginalSlopeExactEvalCache,
-        options: &BlockwiseFitOptions,
     ) -> Result<Option<BernoulliBlockHessianAccumulator>, String> {
         let slices = &cache.slices;
         let Some(axis) = self.psi_axis(derivative_blocks, psi_index)? else {
@@ -568,18 +539,16 @@ impl BernoulliMarginalSlopeFamily {
         };
         let block = axis.block_idx;
         self.prewarm_flex_cell_bundle(block_states, cache, 21)?;
-        let weighted_rows = cache.outer_weighted_rows_cached(options, self.y.len());
         fold_rows(
-            weighted_rows.len(),
+            self.y.len(),
             1,
             || BernoulliBlockHessianAccumulator::new(slices),
-            |positions, derivative| {
-                let rows = &weighted_rows[positions];
-                let design =
-                    psi_design_rows([(&axis.psi_map, 1.0)], rows, slices.surface(block).len())?;
+            |rows, derivative| {
+                let width = slices.surface(block).len();
+                let design = psi_design_rows([(&axis.psi_map, 1.0)], rows.clone(), width)?;
                 let mut matrices = RowMatrices::new(rows.len(), &cache.primary);
                 let mut crossed = Array2::<f64>::zeros((rows.len(), cache.primary.total));
-                for (local, &WeightedOuterRow { index: row, weight, .. }) in rows.iter().enumerate() {
+                for (local, row) in rows.clone().enumerate() {
                     let direction = self.row_primary_direction_from_flat(
                         row,
                         slices,
@@ -594,10 +563,9 @@ impl BernoulliMarginalSlopeFamily {
                     let fourth =
                         self.row_fourths(row, block_states, cache, &[(&direction, &unit)])?.remove(0);
                     let psi_row = design.row(local);
-                    let step = weight * psi_row.dot(&block_states[block].beta);
-                    let step_derivative =
-                        weight * psi_row.dot(&d_beta_flat.slice(s![slices.surface(block)]));
-                    crossed.row_mut(local).scaled_add(weight, &third.row(block));
+                    let step = psi_row.dot(&block_states[block].beta);
+                    let step_derivative = psi_row.dot(&d_beta_flat.slice(s![slices.surface(block)]));
+                    crossed.row_mut(local).assign(&third.row(block));
                     matrices.add(local, step, fourth.view());
                     matrices.add(
                         local,
@@ -605,7 +573,7 @@ impl BernoulliMarginalSlopeFamily {
                         self.surface_thirds(row, block_states, cache)?[block],
                     );
                 }
-                let surfaces = self.surface_rows(&row_indices(rows))?;
+                let surfaces = self.surface_rows(rows)?;
                 derivative.add_row_matrices(&surfaces, &matrices);
                 derivative.add_moved_rows(&surfaces, block, design.view(), &crossed);
                 Ok(())
@@ -620,35 +588,31 @@ impl BernoulliMarginalSlopeFamily {
     fn log_frailty_sums(
         &self,
         block_states: &[ParameterBlockState],
-        options: &BlockwiseFitOptions,
         second: bool,
     ) -> Result<Option<PsiSums>, String> {
         if !self.has_log_frailty_axis(block_states)? {
             return Ok(None);
         }
         let slices = block_slices(self);
-        let weighted_rows = outer_weighted_rows(options, self.y.len());
         fold_rows(
-            weighted_rows.len(),
+            self.y.len(),
             1,
             || PsiSums::zeros(&slices),
-            |positions, sums| {
-                let rows = &weighted_rows[positions];
+            |rows, sums| {
                 let mut matrices = RowMatrices::new(rows.len(), &primary_slices(&slices));
-                for (local, &WeightedOuterRow { index: row, weight, .. }) in rows.iter().enumerate() {
+                for (local, row) in rows.clone().enumerate() {
                     let (objective, gradient, hessian) =
                         self.row_sigma_primary_terms(row, block_states, second)?;
-                    sums.objective += weight * objective;
+                    sums.objective += objective;
                     self.pullback_primary_vector_add_into(
                         row,
                         &slices,
-                        (weight * gradient).view(),
+                        gradient.view(),
                         &mut sums.score.view_mut(),
                     )?;
-                    matrices.add(local, weight, hessian.view());
+                    matrices.add(local, 1.0, hessian.view());
                 }
-                sums.hessian
-                    .add_row_matrices(&self.surface_rows(&row_indices(rows))?, &matrices);
+                sums.hessian.add_row_matrices(&self.surface_rows(rows)?, &matrices);
                 Ok(())
             },
             |left, right| left.add(&right),
@@ -664,15 +628,13 @@ impl BernoulliMarginalSlopeFamily {
         Ok(self.gaussian_frailty_sd.is_some())
     }
 
-    /// The objective, score and Hessian operator of the log frailty scale's derivative,
-    /// over the rows of [`Self::exact_newton_joint_psi_terms_from_cache`].
+    /// The objective, score and Hessian operator of the log frailty scale's derivative.
     pub(crate) fn sigma_exact_joint_psi_terms(
         &self,
         block_states: &[ParameterBlockState],
-        options: &BlockwiseFitOptions,
     ) -> Result<Option<ExactNewtonJointPsiTerms>, String> {
         Ok(self
-            .log_frailty_sums(block_states, options, false)?
+            .log_frailty_sums(block_states, false)?
             .map(|sums| sums.into_first_order(&block_slices(self))))
     }
 
@@ -680,28 +642,24 @@ impl BernoulliMarginalSlopeFamily {
     pub(crate) fn sigma_exact_joint_psisecond_order_terms(
         &self,
         block_states: &[ParameterBlockState],
-        options: &BlockwiseFitOptions,
     ) -> Result<Option<ExactNewtonJointPsiSecondOrderTerms>, String> {
         Ok(self
-            .log_frailty_sums(block_states, options, true)?
+            .log_frailty_sums(block_states, true)?
             .map(|sums| sums.into_second_order(&block_slices(self))))
     }
 
-    /// The log frailty scale's derivative of the Hessian along a direction, on the rows
-    /// [`Self::sigma_exact_joint_psi_terms`] reads.
+    /// The log frailty scale's derivative of the Hessian along a direction.
     pub(crate) fn sigma_exact_joint_psihessian_directional_derivative(
         &self,
         block_states: &[ParameterBlockState],
         d_beta_flat: &Array1<f64>,
-        options: &BlockwiseFitOptions,
     ) -> Result<Option<Array2<f64>>, String> {
         if !self.has_log_frailty_axis(block_states)? {
             return Ok(None);
         }
         let slices = block_slices(self);
         let primary = primary_slices(&slices);
-        let weighted_rows = outer_weighted_rows(options, self.y.len());
-        let derivatives = self.pull_back_row_matrices(&weighted_rows, 1, &slices, |row| {
+        let derivatives = self.pull_back_row_matrices(1, &slices, |row| {
             let direction =
                 self.row_primary_direction_from_flat(row, &slices, &primary, d_beta_flat)?;
             let direction = [direction[0], direction[1]];
@@ -715,11 +673,11 @@ impl BernoulliMarginalSlopeFamily {
     /// returns, `⟨T_i[a], K_b⟩` in the entry `[a, b]` and `⟨T_i[a], W_i⟩` in the entry `a`,
     /// for symmetric `K_b` and `W_i`.
     ///
-    /// A ψ that moves the surface `β` adds, from a row of weight `w` with the step
-    /// `u = ∂x·β`, for a symmetric `M`,
+    /// A ψ that moves the surface `β` adds, from a row with the step `u = ∂x·β`, for a
+    /// symmetric `M`,
     ///
     /// ```text
-    /// w·x_a·(u·Σ T4[pa, β, c, d]·s[c, d] + 2·Σ_q T3[pa, β, q]·r[q]) + w·∂x_a·Σ T3[β, c, d]·s[c, d]
+    /// x_a·(u·Σ T4[pa, β, c, d]·s[c, d] + 2·Σ_q T3[pa, β, q]·r[q]) + ∂x_a·Σ T3[β, c, d]·s[c, d]
     /// ```
     ///
     /// where `pa` is the primary of `a`, `s[c, d] = x_cᵀ·M·x_d` and `r[q] = ∂xᵀ·M·x_q` over
@@ -730,7 +688,6 @@ impl BernoulliMarginalSlopeFamily {
         states: &[ParameterBlockState],
         axes: &[PsiAxisSpec],
         cache: &BernoulliMarginalSlopeExactEvalCache,
-        options: &BlockwiseFitOptions,
         kernels: &[Array2<f64>],
         mixed_weights: &[Array2<f64>],
     ) -> Result<Vec<(Array2<f64>, Array1<f64>)>, String> {
@@ -749,28 +706,26 @@ impl BernoulliMarginalSlopeFamily {
         let row_dots = |left: ArrayView2<'_, f64>, right: ArrayView2<'_, f64>| {
             (&left * &right).sum_axis(ndarray::Axis(1))
         };
-        let weighted_rows = cache.outer_weighted_rows_cached(options, self.y.len());
         fold_rows(
-            weighted_rows.len(),
+            self.y.len(),
             1,
             || vec![(Array2::<f64>::zeros((p, p)), Array1::<f64>::zeros(p)); axes.len()],
-            |positions, sums| {
-                let rows = &weighted_rows[positions];
-                let surfaces = self.surface_rows(&row_indices(rows))?;
+            |rows, sums| {
+                let surfaces = self.surface_rows(rows.clone())?;
                 let moved = axes
                     .iter()
                     .map(|axis| {
-                        let design =
-                            psi_design_rows([(&axis.psi_map, 1.0)], rows, axis.psi_map.ncols())?;
+                        let width = axis.psi_map.ncols();
+                        let design = psi_design_rows([(&axis.psi_map, 1.0)], rows.clone(), width)?;
                         let steps = design.dot(&states[axis.block_idx].beta);
                         Ok((axis.block_idx, design, steps))
                     })
                     .collect::<Result<Vec<_>, String>>()?;
                 let tensors = rows
-                    .iter()
+                    .clone()
                     .map(|row| {
-                        let thirds = self.surface_thirds(row.index, states, cache)?;
-                        Ok((thirds, self.surface_fourths(row.index, states, cache)?))
+                        let thirds = self.surface_thirds(row, states, cache)?;
+                        Ok((thirds, self.surface_fourths(row, states, cache)?))
                     })
                     .collect::<Result<Vec<_>, String>>()?;
                 // `M·x_q` for both `q`, with `s[0, 0]`, `s[0, 1]` and `s[1, 1]`.
@@ -793,7 +748,7 @@ impl BernoulliMarginalSlopeFamily {
                     });
                     let mut loads: [Array1<f64>; 3] =
                         std::array::from_fn(|_| Array1::zeros(rows.len()));
-                    for (local, (row, (thirds, fourths))) in rows.iter().zip(&tensors).enumerate() {
+                    for (local, (thirds, fourths)) in tensors.iter().enumerate() {
                         let quadratic = |entry: &dyn Fn(usize, usize) -> f64| {
                             entry(0, 0) * quadratics[0][local]
                                 + 2.0 * entry(0, 1) * quadratics[1][local]
@@ -803,10 +758,9 @@ impl BernoulliMarginalSlopeFamily {
                             let along_step = quadratic(&|c, d| fourths[primary + c][[d, block]]);
                             let along_design = thirds[primary][[block, 0]] * crossed[0][local]
                                 + thirds[primary][[block, 1]] * crossed[1][local];
-                            loads[primary][local] =
-                                row.weight * (steps[local] * along_step + 2.0 * along_design);
+                            loads[primary][local] = steps[local] * along_step + 2.0 * along_design;
                         }
-                        loads[2][local] = row.weight * quadratic(&|c, d| thirds[block][[c, d]]);
+                        loads[2][local] = quadratic(&|c, d| thirds[block][[c, d]]);
                     }
                     loads
                 };

@@ -4,12 +4,14 @@ use super::family::*;
 use super::gradient_paths::*;
 use super::hessian_paths::*;
 use super::joint_rows::fold_rows;
-use super::psi_rows::row_indices;
 use super::*;
 use crate::fnv1a::Fnv1a;
 use crate::row_kernel::RowSet;
 use rayon::iter::IndexedParallelIterator;
 use std::sync::{Mutex, OnceLock};
+
+/// Rows summed between two looks at the early-exit threshold.
+const LINE_SEARCH_EARLY_EXIT_ROWS: usize = 10_000;
 
 // The rigid rows' third and fourth tensors at the last two coefficient points. Every
 // outer evaluation builds a fresh [`BernoulliRigidRowKernel`], and a value and a gradient
@@ -444,7 +446,7 @@ impl RowKernel<2> for BernoulliRigidRowKernel {
         rows: &RowSet,
         d_beta: &[f64],
     ) -> Option<Result<Array2<f64>, String>> {
-        self.dense_designs().then(|| {
+        self.dense_pass(rows).then(|| {
             let thirds = self.all_third_full()?;
             let steps = self.primary_steps(d_beta);
             let matrices = thirds
@@ -452,7 +454,7 @@ impl RowKernel<2> for BernoulliRigidRowKernel {
                 .zip(&steps)
                 .map(|(third, step)| contract_third_full(third, step[0], step[1]))
                 .collect::<Vec<_>>();
-            self.pull_back(rows, &matrices)
+            self.pull_back(&matrices)
         })
     }
 
@@ -467,9 +469,9 @@ impl RowKernel<2> for BernoulliRigidRowKernel {
                 self.n_coefficients(),
             )));
         }
-        self.dense_designs().then(|| {
+        self.dense_pass(rows).then(|| {
             let thirds = self.all_third_full()?;
-            self.family.rigid_axis_derivatives(&self.weighted_rows(rows), [None; 3], |row, _| {
+            self.family.rigid_axis_derivatives([None; 3], |row, _| {
                 Ok(fixed_designs(*thirds[row]))
             })
         })
@@ -487,7 +489,7 @@ impl RowKernel<2> for BernoulliRigidRowKernel {
                 self.family.y.len()
             )));
         }
-        self.dense_designs().then(|| self.pull_back(rows, row_hessians))
+        self.dense_pass(rows).then(|| self.pull_back(row_hessians))
     }
 
     fn second_directional_derivative_all_axes_dense_override(
@@ -502,10 +504,10 @@ impl RowKernel<2> for BernoulliRigidRowKernel {
                 self.slices.total,
             )));
         }
-        self.dense_designs().then(|| {
+        self.dense_pass(rows).then(|| {
             let fourths = self.all_fourth_full()?;
             let steps = self.primary_steps(d_beta_u);
-            self.family.rigid_axis_derivatives(&self.weighted_rows(rows), [None; 3], |row, _| {
+            self.family.rigid_axis_derivatives([None; 3], |row, _| {
                 Ok(fixed_designs(along(steps[row], fourths[row])))
             })
         })
@@ -579,19 +581,12 @@ fn rigid_joint_hessian_on_gpu(
 }
 
 impl BernoulliRigidRowKernel {
-    /// Whether the dense passes apply. A sparse design keeps the row by row scatter,
-    /// which reads its nonzeros alone.
-    fn dense_designs(&self) -> bool {
-        !self.family.marginal_design.is_sparse() && !self.family.slope_design.is_sparse()
-    }
-
-    fn weighted_rows(&self, rows: &RowSet) -> Vec<WeightedOuterRow> {
-        (0..rows.walk_len(self.family.y.len()))
-            .map(|position| {
-                let (index, weight) = rows.row_at(position);
-                WeightedOuterRow { index, weight, stratum: 0 }
-            })
-            .collect()
+    /// Whether the dense passes apply, which read every row. A sparse design keeps the row
+    /// by row scatter, which reads its nonzeros alone.
+    fn dense_pass(&self, rows: &RowSet) -> bool {
+        matches!(rows, RowSet::All)
+            && !self.family.marginal_design.is_sparse()
+            && !self.family.slope_design.is_sparse()
     }
 
     /// Every row's step in its primaries along the coefficients' direction `d_beta`.
@@ -605,27 +600,24 @@ impl BernoulliRigidRowKernel {
         marginal.iter().zip(&slope).map(|(&q, &b)| [q, b]).collect()
     }
 
-    /// `Σ_i w_i·J_iᵀ·M_i·J_i` over `rows`, for `matrices` indexed by data row. Every row
-    /// at unit weight goes to the device in one dispatch when its policy admits it.
-    fn pull_back(&self, rows: &RowSet, matrices: &[[[f64; 2]; 2]]) -> Result<Array2<f64>, String> {
+    /// `Σ_i J_iᵀ·M_i·J_i` for every row's matrix `M_i`, from the device in one dispatch when
+    /// its policy admits it.
+    fn pull_back(&self, matrices: &[[[f64; 2]; 2]]) -> Result<Array2<f64>, String> {
         let family = &self.family;
-        if let RowSet::All = rows
-            && let Some(joint) =
-                rigid_joint_hessian_on_gpu(&family.marginal_design, &family.slope_design, matrices)?
+        if let Some(joint) =
+            rigid_joint_hessian_on_gpu(&family.marginal_design, &family.slope_design, matrices)?
         {
             return Ok(joint);
         }
-        let rows = self.weighted_rows(rows);
         let sum = fold_rows(
-            rows.len(),
+            matrices.len(),
             1,
             || BernoulliBlockHessianAccumulator::new(&self.slices),
-            |positions, sum| {
-                let rows = &rows[positions];
-                let weights = [(0, 0), (0, 1), (1, 1)].map(|(a, b)| {
-                    rows.iter().map(|row| row.weight * matrices[row.index][a][b]).collect::<Array1<_>>()
-                });
-                sum.add_surface_grams(&family.surface_rows(&row_indices(rows))?, weights.each_ref());
+            |rows, sum| {
+                let matrices = &matrices[rows.clone()];
+                let weights = [(0, 0), (0, 1), (1, 1)]
+                    .map(|(a, b)| matrices.iter().map(|matrix| matrix[a][b]).collect::<Array1<_>>());
+                sum.add_surface_grams(&family.surface_rows(rows)?, weights.each_ref());
                 Ok(())
             },
             |left, right| left.add(&right),
@@ -640,12 +632,6 @@ pub(super) struct BernoulliMarginalSlopeExactNewtonJointHessianWorkspace {
     pub(super) cache: Arc<BernoulliMarginalSlopeExactEvalCache>,
     pub(super) fused_gradient_dense:
         OnceLock<Result<Arc<ExactNewtonJointFusedDenseEvaluation>, String>>,
-    /// Outer-only joint-Hessian directional-derivative options. The
-    /// `outer_score_subsample` field is the row mask threaded through the
-    /// directional-derivative helpers so the cached joint
-    /// Hessian Hv-action paths can downscale to the stratified subsample at
-    /// large scale. `None` reads every row.
-    pub(super) options: BlockwiseFitOptions,
 }
 
 pub(super) struct ExactNewtonJointFusedDenseEvaluation {
@@ -658,160 +644,85 @@ pub(super) struct BernoulliMarginalSlopeExactNewtonJointPsiWorkspace {
     pub(super) block_states: Vec<ParameterBlockState>,
     pub(super) hyper_layout: crate::custom_family::CustomFamilyHyperLayout,
     pub(super) cache: Arc<BernoulliMarginalSlopeExactEvalCache>,
-    /// Outer-only ψ-calculus options. The `outer_score_subsample` field is
-    /// the row mask threaded through `sigma_exact_joint_psi_terms`
-    /// and the second-order / Hessian-drift counterparts to make the cached
-    /// ψ calculus subsample-aware.
-    pub(super) options: BlockwiseFitOptions,
 }
 
-pub(super) fn bernoulli_margslope_line_search_ll_with_early_exit<F>(
-    weighted_rows: &[WeightedOuterRow],
-    threshold: f64,
-    row_ll: F,
-) -> Result<f64, String>
-where
-    F: Fn(usize) -> Result<f64, String> + Sync,
-{
+/// The sum of the log-likelihoods of `rows` rows, or, with a `threshold`, an error as soon
+/// as the negated sum of the first rows shows that the whole exceeds it.
+///
+/// A row's log-likelihood is a nonnegative weight times `log Φ ≤ 0`, so the negated partial
+/// sum only grows, and a partial sum above the threshold proves the whole above it. The
+/// threshold comes from a sum of the same terms in another order. Each of the two orders
+/// stays within `γ_{n+1}` of the absolute sum of its terms (Wilkinson), so a partial sum is
+/// refused only past both bands together. A trial worse by less than that gets its exact
+/// sum, and the caller decides: a flat trial of 3·10⁵ rows was once refused for one unit in
+/// the last place.
+pub(super) fn sum_row_log_likelihoods(
+    rows: usize,
+    threshold: Option<f64>,
+    row_log_likelihood: impl Fn(usize) -> Result<f64, String> + Sync,
+) -> Result<f64, String> {
+    let sum = |block: std::ops::Range<usize>| {
+        fold_rows(
+            block.len(),
+            1,
+            || 0.0,
+            |rows, sum| {
+                for row in rows {
+                    *sum += row_log_likelihood(block.start + row)?;
+                }
+                Ok(())
+            },
+            |left, right| *left += right,
+        )
+    };
+    let Some(threshold) = threshold else {
+        return sum(0..rows);
+    };
     if !threshold.is_finite() {
         return Err(format!(
             "bernoulli marginal-slope early-exit threshold must be finite, got {threshold}"
         ));
     }
-    // Cross-path accumulation rounding band for the early-exit reject. The
-    // running `-total_ll` here is summed chunk-by-chunk over a parallel
-    // try_fold/try_reduce tree, whereas `threshold` (the current objective the
-    // caller is trying to beat) is produced by a DIFFERENT accumulation order
-    // — `log_likelihood_only_with_options` over the full row set. The two sums
-    // are mathematically equal at the SAME β but, being computed in different
-    // associativity orders over n≈3e5 rows, disagree by a handful of ULP. The
-    // observed false reject was a 3e-11 gap at NLL≈1.5e5 — exactly 1 ULP at
-    // that magnitude (ulp(1.5e5) = 2^(17-52) ≈ 2.9e-11). Each side accumulates
-    // at most `n` weighted row terms with one product apiece, so whatever its
-    // associativity order Wilkinson's bound holds it within `γ_{n+1}` of the
-    // absolute sum of its terms, and the reject band is the two bands together:
-    // `γ_{n+1}·(|threshold| + |partial LL|)`. This stays a valid reject
-    // certificate: it only DEFERS borderline trials whose partial NLL exceeds the
-    // threshold by less than cross-path round-off to the full exact LL return
-    // value plus the caller's objective/ρ accept test; it never early-accepts a
-    // trial whose true full-data NLL is genuinely worse than the threshold by more
-    // than this round-off band.
-    let accumulation_growth = gam_linalg::roundoff::accumulation_growth(weighted_rows.len() + 1);
-    let mut total_ll = 0.0;
-    for chunk in weighted_rows.chunks(BERNOULLI_MARGSLOPE_LINE_SEARCH_EARLY_EXIT_CHUNK_ROWS) {
-        let chunk_ll: f64 = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold(
-            chunk.len(),
-            |range| -> Result<f64, String> {
-                let mut acc = 0.0;
-                for wr in &chunk[range] {
-                    acc += wr.weight * row_ll(wr.index)?;
-                }
-                Ok(acc)
-            },
-            |left, right| -> Result<_, String> { Ok(left + right) },
-        )?
-        .unwrap_or(0.0);
-        total_ll += chunk_ll;
-        // Every Bernoulli marginal-slope row contribution is <= 0 because it is
-        // weight_i * log(CDF(.)) with nonnegative weights, so the running sum is
-        // monotone-down and `-total_ll` only grows as rows are added. When the
-        // line search passes the full-data row set (the only caller — line-search
-        // accept/reject is an exact full-data decision, see
-        // `log_likelihood_only_with_options`), `-total_ll` is therefore a genuine
-        // lower bound on the final full-data negative log-likelihood and can prove
-        // the trial rejected before the sweep finishes. NOTE: this lower-bound
-        // guarantee holds only for the full-data measure; a Horvitz-Thompson
-        // subsample sum (inverse-inclusion weights) is an *unbiased estimator* of
-        // the full-data NLL, not a lower bound, so it must never drive a reject
-        // against a full-data threshold.
-        let early_exit_reject_tol = accumulation_growth * (threshold.abs() + total_ll.abs());
-        if -total_ll > threshold + early_exit_reject_tol {
+    let growth = gam_linalg::roundoff::accumulation_growth(rows + 1);
+    let mut total = 0.0;
+    for start in (0..rows).step_by(LINE_SEARCH_EARLY_EXIT_ROWS) {
+        total += sum(start..rows.min(start + LINE_SEARCH_EARLY_EXIT_ROWS))?;
+        let band = growth * (threshold.abs() + f64::abs(total));
+        if -total > threshold + band {
             return Err(format!(
-                "bernoulli marginal-slope line-search rejected early: partial_nll={} threshold={} (reject band={})",
-                -total_ll, threshold, early_exit_reject_tol
+                "bernoulli marginal-slope line-search rejected early: partial_nll={} threshold={threshold} (reject band={band})",
+                -total
             ));
         }
     }
-    Ok(total_ll)
+    Ok(total)
 }
 
 #[cfg(test)]
 mod early_exit_soundness_tests {
     use super::*;
 
-    pub(crate) fn full_data_rows(n: usize) -> Vec<WeightedOuterRow> {
-        (0..n)
-            .map(|index| WeightedOuterRow {
-                index,
-                weight: 1.0,
-                stratum: 0,
-            })
-            .collect()
-    }
-
-    /// On the full-data measure (weight 1, every row) the running `-total_ll`
-    /// is a genuine monotone lower bound on the full-data NLL, so the early
+    /// The negated partial sum is a monotone lower bound on the whole NLL, so the early
     /// exit is a valid reject certificate: it rejects iff the full NLL exceeds
     /// the threshold and otherwise returns the exact LL.
     #[test]
     pub(crate) fn full_data_early_exit_is_a_valid_reject_certificate() {
         // Each row contributes log Φ = -1.0, i.e. NLL contribution 1.0; full
         // NLL over 100 rows is exactly 100.
-        let rows = full_data_rows(100);
         let row_ll = |_: usize| -> Result<f64, String> { Ok(-1.0) };
 
         // Threshold below the full NLL → must reject.
         assert!(
-            bernoulli_margslope_line_search_ll_with_early_exit(&rows, 50.0, row_ll).is_err(),
+            sum_row_log_likelihoods(100, Some(50.0), row_ll).is_err(),
             "full-data NLL 100 > threshold 50 must reject"
         );
 
         // Threshold above the full NLL → must accept with the exact LL.
-        let ll = bernoulli_margslope_line_search_ll_with_early_exit(&rows, 150.0, row_ll)
+        let ll = sum_row_log_likelihoods(100, Some(150.0), row_ll)
             .expect("full-data NLL 100 < threshold 150 must accept");
         assert!(
             (ll - (-100.0)).abs() < 1e-9,
             "accepted LL must be exact, got {ll}"
-        );
-    }
-
-    /// Regression for the large-scale `IntegrationError`: a Horvitz-Thompson
-    /// subsample sum is an *unbiased estimator* of the full-data NLL, not a
-    /// lower bound on it, so feeding the kernel an HT-weighted subset against a
-    /// full-data threshold can falsely reject a trial whose true full-data NLL
-    /// is below the threshold. The BMS line search must therefore only ever pass
-    /// the full-data row set.
-    #[test]
-    pub(crate) fn ht_subsample_against_full_data_threshold_can_falsely_reject() {
-        // True per-row NLL: rows 0..10 contribute 10 each, rows 10..100
-        // contribute 0. Full-data NLL = 100.
-        let row_ll = |i: usize| -> Result<f64, String> { if i < 10 { Ok(-10.0) } else { Ok(0.0) } };
-        let threshold = 500.0;
-
-        // Full-data decision: NLL 100 < 500 → accept (the correct decision).
-        let full_rows = full_data_rows(100);
-        let full =
-            bernoulli_margslope_line_search_ll_with_early_exit(&full_rows, threshold, row_ll)
-                .expect("full-data NLL 100 < threshold 500 must accept");
-        assert!((full - (-100.0)).abs() < 1e-9);
-
-        // HT subsample that happens to draw the 10 high-NLL rows with
-        // inverse-inclusion weight 10: weighted sum = 10·10·10 = 1000 > 500.
-        // Fed against the full-data threshold the kernel rejects — a FALSE
-        // reject. The product invariant is that this row set is never built
-        // for a line-search probe; the assertion documents the hazard.
-        let ht_rows: Vec<WeightedOuterRow> = (0..10)
-            .map(|index| WeightedOuterRow {
-                index,
-                weight: 10.0,
-                stratum: 1,
-            })
-            .collect();
-        assert!(
-            bernoulli_margslope_line_search_ll_with_early_exit(&ht_rows, threshold, row_ll)
-                .is_err(),
-            "HT-weighted sum 1000 spuriously exceeds the full-data threshold 500 — \
-             demonstrates why an HT subsample must never certify a line-search reject"
         );
     }
 
@@ -828,7 +739,6 @@ mod early_exit_soundness_tests {
         // Threshold at the biobank magnitude where the false reject was seen.
         let threshold = 155_598.382_868_126_53_f64;
         let n = 1000usize;
-        let rows = full_data_rows(n);
 
         // Per-row NLL chosen so the full-data NLL sits exactly 1 ULP ABOVE the
         // threshold — a flat trial separated from the threshold only by
@@ -836,7 +746,7 @@ mod early_exit_soundness_tests {
         let one_ulp_above = threshold + (threshold * f64::EPSILON);
         let per_row_ll = -(one_ulp_above / n as f64);
         let row_ll = move |_: usize| -> Result<f64, String> { Ok(per_row_ll) };
-        let ll = bernoulli_margslope_line_search_ll_with_early_exit(&rows, threshold, row_ll)
+        let ll = sum_row_log_likelihoods(n, Some(threshold), row_ll)
             .expect(
                 "a trial whose full NLL exceeds the threshold by ~1 ULP must not be \
                  early-rejected — the round-off band defers it to the exact LL return",
@@ -852,7 +762,7 @@ mod early_exit_soundness_tests {
         let high_per_row_ll = -((threshold + 1.0) / n as f64);
         let high_row_ll = move |_: usize| -> Result<f64, String> { Ok(high_per_row_ll) };
         assert!(
-            bernoulli_margslope_line_search_ll_with_early_exit(&rows, threshold, high_row_ll)
+            sum_row_log_likelihoods(n, Some(threshold), high_row_ll)
                 .is_err(),
             "a trial worse than the threshold by far more than the round-off band \
              must still early-reject"
@@ -987,7 +897,7 @@ mod rigid_row_kernel_closed_form_tests {
     }
 
     /// gam#3035: the four BLAS-3 dense overrides agree with the generic per-row
-    /// reductions on the full data and on a Horvitz–Thompson-weighted subsample.
+    /// reductions on every row, and a weighted sample of rows takes the generic ones.
     #[test]
     fn rigid_dense_overrides_match_generic_on_every_row_set_3035() {
         for frailty_sd in [None, Some(0.6)] {

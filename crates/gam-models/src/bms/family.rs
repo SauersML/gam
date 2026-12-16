@@ -90,15 +90,8 @@ impl BmsSearchMember {
     }
 }
 
-/// Number of outer-gradient evaluations the auto-subsample schedule
-/// spends in Phase 1 (stratified subsample, ≈ 1 % gradient noise).
-/// After this many calls the family reverts to full data for all
-/// remaining outer evaluations, so BFGS/ARC can drive `‖∇‖` below the
-/// user's tight `outer_tol`. The budget is sized so that BFGS can
-/// reduce a generic ρ-gradient by ≈ 2–3 decades in Phase 1 (typical
-/// L-BFGS rate of one decade per ~5 iterations on a noisy gradient,
-/// stalling at the noise floor) before switching to exact Phase-2
-/// polish.
+/// A solved row intercept with its derivatives in the primaries, from which the next
+/// solve predicts its root.
 #[derive(Clone)]
 pub(super) struct BernoulliInterceptPredictorWarmStart {
     pub(super) intercept: f64,
@@ -112,9 +105,8 @@ pub(super) struct BernoulliInterceptPredictorWarmStart {
 /// the per-row state that uniquely determines the intercept root. Reads return
 /// `Some(a)` only when the caller's tag matches the stored tag AND the stored
 /// value is finite. This makes the cache transactional with respect to
-/// trust-region trials and subsampled probes: a rejected trial at β_A and an
-/// accepted full-data eval at β_B key under distinct tags, so writes from one
-/// cannot poison reads from the other.
+/// trust-region trials: a rejected trial at β_A and an accepted evaluation at β_B
+/// key under distinct tags, so writes from one cannot poison reads from the other.
 ///
 /// The "never written" sentinel is `beta_tag == 0`. Tag helpers
 /// (`hash_intercept_warm_start_key_*`) remap `0` to `1` so the sentinel can

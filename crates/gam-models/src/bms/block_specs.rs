@@ -3877,7 +3877,7 @@ fn fit_bernoulli_marginal_slope_terms_under(
         // the outcome score (gam#3452); only an empirical measure has one.
         let (s, grid_influence) = if flex_active {
             let s = correction_family
-                .flex_score_zeta_sensitivity(&solved_fit.block_states, options, p_beta)
+                .flex_score_zeta_sensitivity(&solved_fit.block_states, p_beta)
                 .map_err(|reason| FitFailure::raised(FailureCategory::Numerical, reason))?;
             (s, None)
         } else if residual_runtime.is_some() {
