@@ -1030,81 +1030,57 @@ pub fn row_kernel_gradient<const K: usize>(
 /// `ARROW_ROW_CHUNK` tile sequentially, adding up to `K` products per row into a
 /// coordinate, and then combines the tile partials in tile order, so its sequential
 /// depth is at most `K · min(rows, ARROW_ROW_CHUNK) + tiles`.
+///
+/// `formation[j]` pulls [`inherited_rounding`] back the same way.
 pub fn row_kernel_gradient_accumulation<const K: usize>(
     kern: &(impl RowKernel<K> + ?Sized),
     cache: &RowKernelCache<K>,
     rows: &RowSet,
 ) -> Result<GradientAccumulation, String> {
-    let (absolute_sums, row_count) =
-        row_kernel_absolute_pullback(kern, cache, rows, |row| Ok(cache.gradients[row]))?;
+    let p = cache.p;
+    let (absolute_sums, formation, _scratch, row_count) = rows.par_try_reduce_fold(
+        cache.n,
+        || (Array1::zeros(p), Array1::zeros(p), vec![0.0_f64; p], 0_usize),
+        |(mut sums, mut formation, mut column, count), row, w| {
+            let primaries = kern.primaries(row)?;
+            for a in 0..K {
+                let mut axis = [0.0_f64; K];
+                axis[a] = w;
+                column.fill(0.0);
+                kern.jacobian_transpose_action(row, &axis, &mut column);
+                let score = cache.gradients[row][a].abs();
+                let inherited = inherited_rounding(&cache.hessians[row][a], &primaries);
+                for (j, reach) in column.iter().enumerate() {
+                    sums[j] += reach.abs() * score;
+                    formation[j] += reach.abs() * inherited;
+                }
+            }
+            Ok::<_, String>((sums, formation, column, count + 1))
+        },
+        |(sums, formation, column, count), (more_sums, more_formation, _, more)| {
+            Ok((sums + more_sums, formation + more_formation, column, count + more))
+        },
+    )?;
     let tile = row_count.min(gam_problem::outer_subsample::ARROW_ROW_CHUNK);
     Ok(GradientAccumulation {
         accumulation_depth: K * tile
             + gam_problem::outer_subsample::arrow_row_chunk_count(row_count),
         absolute_sums,
+        formation: Some(formation),
     })
 }
 
-/// What [`row_kernel_gradient`] inherits from the rounding of the primaries its
-/// rows are evaluated at.
+/// How far the rounding of a row's primaries moves one entry of its gradient, from that
+/// entry's row of the primary Hessian.
 ///
-/// A stored primary `p_b` is known to no better than `u·|p_b|`, and `g_{i,a}` moves
-/// by `|H_{i,ab}|` times that. Where the row curvature is large this exceeds the
-/// rounding of the sum: on a separated fit with a curvature of 2e12 along the slope,
-/// the nearest other slope moves the gradient by 2e-3 (gam#4592). The rounding of the
-/// products behind `p_b` is left out, so the band can only be too narrow.
-fn row_kernel_gradient_formation_bands<const K: usize>(
-    kern: &(impl RowKernel<K> + ?Sized),
-    cache: &RowKernelCache<K>,
-    rows: &RowSet,
-) -> Result<Array1<f64>, String> {
-    let (bands, _) = row_kernel_absolute_pullback(kern, cache, rows, |row| {
-        let primaries = kern.primaries(row)?;
-        let hessian = &cache.hessians[row];
-        // A saturated tail has an infinite primary and no curvature in it.
-        Ok(std::array::from_fn(|a| {
-            (0..K)
-                .filter(|&b| hessian[a][b] != 0.0)
-                .map(|b| gam_linalg::roundoff::UNIT_ROUNDOFF * (hessian[a][b] * primaries[b]).abs())
-                .sum()
-        }))
-    })?;
-    Ok(bands)
-}
-
-/// `Σ_i Σ_a |(Jᵢᵀ e_a)_j · w_i v_{i,a}|` per coefficient `j`, with `v_i` from
-/// `row_vector`, and the number of rows summed.
-fn row_kernel_absolute_pullback<const K: usize>(
-    kern: &(impl RowKernel<K> + ?Sized),
-    cache: &RowKernelCache<K>,
-    rows: &RowSet,
-    row_vector: impl Fn(usize) -> Result<[f64; K], String> + Send + Sync,
-) -> Result<(Array1<f64>, usize), String> {
-    let p = cache.p;
-    let (sums, _scratch, row_count) = rows.par_try_reduce_fold(
-        cache.n,
-        || (vec![0.0_f64; p], vec![0.0_f64; p], 0_usize),
-        |(mut acc, mut product, count), row, w| {
-            let v = row_vector(row)?;
-            for a in 0..K {
-                let mut axis = [0.0_f64; K];
-                axis[a] = w * v[a];
-                product.iter_mut().for_each(|value| *value = 0.0);
-                kern.jacobian_transpose_action(row, &axis, &mut product);
-                for (total, value) in acc.iter_mut().zip(&product) {
-                    *total += value.abs();
-                }
-            }
-            Ok::<_, String>((acc, product, count + 1))
-        },
-        |(mut a, scratch, a_count), (b, _, b_count)| {
-            for (total, value) in a.iter_mut().zip(&b) {
-                *total += value;
-            }
-            Ok((a, scratch, a_count + b_count))
-        },
-    )?;
-    Ok((Array1::from_vec(sums), row_count))
+/// A stored primary `p_b` is known to no better than `u·|p_b|`. Where the row curvature is
+/// large this exceeds the rounding of the sum: on a separated fit with a curvature of 2e12
+/// along the slope, the nearest other slope moves the gradient by 2e-3 (gam#4592). An
+/// infinite primary, a saturated tail, has no nearest other value and adds nothing. The
+/// rounding of the products behind `p_b` is left out, so the band can only be too narrow.
+fn inherited_rounding<const K: usize>(curvature: &[f64; K], primaries: &[f64; K]) -> f64 {
+    let moved = curvature.iter().zip(primaries).filter(|(_, primary)| primary.is_finite());
+    gam_linalg::roundoff::UNIT_ROUNDOFF * moved.map(|(h, primary)| (h * primary).abs()).sum::<f64>()
 }
 
 /// Log-likelihood from cached row kernels: ℓ = -Σ_i w_i · nll_i over `rows`.
@@ -2541,10 +2517,6 @@ impl<const K: usize, T: RowKernel<K> + 'static> ExactNewtonJointHessianWorkspace
         row_kernel_gradient_accumulation(&*self.kern, &self.cache, &self.rows).map(Some)
     }
 
-    fn joint_gradient_formation_bands(&self) -> Result<Option<Array1<f64>>, String> {
-        row_kernel_gradient_formation_bands(&*self.kern, &self.cache, &self.rows).map(Some)
-    }
-
     fn hessian_dense(&self) -> Result<Option<Array2<f64>>, String> {
         // The cached row-kernel state already encodes everything needed to
         // accumulate the dense joint Hessian in one row pass via
@@ -2944,9 +2916,10 @@ mod gram_inner_contraction_tests {
         }
         let bands = RowKernelHessianWorkspace::new(kernel)
             .expect("workspace")
-            .joint_gradient_formation_bands()
-            .expect("the row-kernel workspace measures its primaries")
-            .expect("the row-kernel workspace publishes formation bands");
+            .joint_gradient_accumulation()
+            .expect("the row-kernel workspace measures its summands")
+            .and_then(|accumulation| accumulation.formation)
+            .expect("the row-kernel workspace publishes what its primaries' rounding moves");
         assert_eq!(bands.len(), p);
         for (j, &expected) in reference.iter().enumerate() {
             assert!(expected > 0.0, "coordinate {j} has no curvature to inherit from");
@@ -2956,6 +2929,17 @@ mod gram_inner_contraction_tests {
                 "coordinate {j}: band {} against the serial reference {expected} (gap {gap:.3e})",
                 bands[j]
             );
+        }
+    }
+
+    /// A saturated row has an infinite primary, and its curvature can underflow to a tiny
+    /// value instead of zero. The band stays finite there, or the solver refuses the point.
+    #[test]
+    fn an_infinite_primary_adds_no_inherited_rounding_4592() {
+        let finite = inherited_rounding(&[2.0, 0.0], &[3.0, 0.0]);
+        assert_eq!(finite, 6.0 * gam_linalg::roundoff::UNIT_ROUNDOFF);
+        for tiny in [0.0, 1e-300] {
+            assert_eq!(inherited_rounding(&[2.0, tiny], &[3.0, f64::NEG_INFINITY]), finite);
         }
     }
 

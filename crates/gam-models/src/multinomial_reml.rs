@@ -1796,6 +1796,7 @@ impl MultinomialFamily {
             accumulation: GradientAccumulation {
                 accumulation_depth: n,
                 absolute_sums,
+                formation: None,
             },
         })
     }
@@ -3556,6 +3557,7 @@ impl ExactNewtonJointHessianWorkspace for MultinomialHessianWorkspace {
         Ok(Some(GradientAccumulation {
             accumulation_depth: accumulation.accumulation_depth,
             absolute_sums: accumulation.absolute_sums.clone(),
+            formation: None,
         }))
     }
 

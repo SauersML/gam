@@ -296,6 +296,14 @@ pub struct GradientAccumulation {
     /// `Σ |terms|` per coordinate: every product the reduction adds into that
     /// coordinate, in absolute value.
     pub absolute_sums: ndarray::Array1<f64>,
+    /// Per coordinate, a bound on the error the terms inherit from the predictors they
+    /// are evaluated at, `None` where that is not measured.
+    ///
+    /// Each term is a function of `η = Xβ`, whose computed value is off by a rounding,
+    /// and inherits that error through its derivative in `η`. Where a term is a large
+    /// multiple of a small difference, as `(y − μ)/σ²` is at a high signal-to-noise
+    /// ratio, the inherited error exceeds the sum's. The two bands add.
+    pub formation: Option<ndarray::Array1<f64>>,
 }
 
 /// Backward-error band on the singular values of an `m × n` factor with largest
