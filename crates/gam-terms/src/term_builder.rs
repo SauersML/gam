@@ -1888,48 +1888,32 @@ pub(crate) fn validate_known_options(
     options: &BTreeMap<String, String>,
     known: &[&str],
 ) -> Result<(), String> {
-    let known_set: std::collections::BTreeSet<&&str> = known.iter().collect();
-    for key in options.keys() {
-        if !known_set.contains(&key.as_str()) {
-            // Suggest near-matches (substring or shared prefix ≥ 3).
-            let key_l = key.to_ascii_lowercase();
-            let mut suggestions: Vec<&str> = known
-                .iter()
-                .filter(|k| {
-                    let kl = k.to_ascii_lowercase();
-                    kl.contains(&key_l) || key_l.contains(&kl) || {
-                        let n = kl
-                            .chars()
-                            .zip(key_l.chars())
-                            .take_while(|(a, b)| a == b)
-                            .count();
-                        n >= 3
-                    }
-                })
-                .copied()
-                .collect();
-            suggestions.sort_unstable();
-            suggestions.dedup();
-            let hint = if suggestions.is_empty() {
-                String::new()
-            } else {
-                format!(" — did you mean one of [{}]?", suggestions.join(", "))
-            };
-            return Err(TermBuilderError::invalid_option(format!(
-                "{term_name}() does not accept option `{key}`{hint}. Valid options: [{}]",
-                {
-                    // `by=` belongs to the term and is taken off before the
-                    // basis reads its own options.
-                    let mut sorted = known.to_vec();
-                    sorted.push("by");
-                    sorted.sort_unstable();
-                    sorted.join(", ")
-                }
-            ))
-            .to_string());
-        }
-    }
-    Ok(())
+    let Some(key) = options.keys().find(|key| !known.contains(&key.as_str())) else {
+        return Ok(());
+    };
+    let typed = key.to_ascii_lowercase();
+    // One name in the other, or three letters in common at the start.
+    let near: Vec<String> = known
+        .iter()
+        .filter(|name| {
+            let common = typed.bytes().zip(name.bytes()).take_while(|(a, b)| a == b).count();
+            common >= 3 || name.len() > 1 && (name.contains(&typed) || typed.contains(**name))
+        })
+        .map(|name| format!("`{name}`"))
+        .collect();
+    let hint = if near.is_empty() {
+        String::new()
+    } else {
+        format!(" Did you mean {}?", near.join(" or "))
+    };
+    // `by=` belongs to the term and is taken off before the basis reads its own options.
+    let mut valid = [known, &["by"]].concat();
+    valid.sort_unstable();
+    Err(TermBuilderError::invalid_option(format!(
+        "{term_name}() does not accept option `{key}`.{hint} Valid options: [{}]",
+        valid.join(", ")
+    ))
+    .to_string())
 }
 
 /// Centers of a default Matern smooth. One of a single variable gets no fewer functions

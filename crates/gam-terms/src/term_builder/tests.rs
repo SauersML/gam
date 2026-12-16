@@ -421,7 +421,7 @@ fn validate_known_options_lists_valid_option_names_for_unknown_parameter() {
         "error should name the invalid option, got: {err}"
     );
     assert!(
-        err.contains("did you mean one of [length_scale]"),
+        err.contains("Did you mean `length_scale`?"),
         "error should suggest the closest valid option, got: {err}"
     );
     assert!(
