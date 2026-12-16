@@ -6,9 +6,7 @@ pub(crate) use gam::families::survival::predict::fit_result_from_saved_model_for
 
 pub(crate) use gam::sample::NutsConfig;
 
-pub(crate) use gam::data::{
-    ColumnKindTag, DataSchema, EncodedDataset, SchemaColumn,
-};
+pub(crate) use gam::data::{ColumnKindTag, EncodedDataset, SchemaColumn};
 
 pub(crate) use gam::inference::model::{
     FittedFamily, FittedModel, PredictModelClass,

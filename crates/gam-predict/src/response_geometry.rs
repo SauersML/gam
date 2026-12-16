@@ -119,22 +119,13 @@ fn with_column(dataset: &EncodedDataset, name: &str, values: &Array1<f64>) -> Re
     let mut augmented = Array2::<f64>::zeros((rows, cols + 1));
     augmented.slice_mut(ndarray::s![.., ..cols]).assign(&dataset.values);
     augmented.column_mut(cols).assign(values);
-    let mut schema = dataset.schema.clone();
-    schema.columns.push(SchemaColumn {
+    let mut columns = dataset.schema.columns.clone();
+    columns.push(SchemaColumn {
         name: name.to_string(),
         kind: ColumnKindTag::Continuous,
         levels: Vec::new(),
     });
-    let mut headers = dataset.headers.clone();
-    headers.push(name.to_string());
-    let mut column_kinds = dataset.column_kinds.clone();
-    column_kinds.push(ColumnKindTag::Continuous);
-    Ok(EncodedDataset {
-        headers,
-        values: augmented,
-        schema,
-        column_kinds,
-    })
+    Ok(EncodedDataset::new(columns, augmented))
 }
 
 /// The right-hand side of `response ~ terms`.

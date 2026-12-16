@@ -347,7 +347,7 @@ mod tests {
     use super::*;
     use crate::inference::formula_dsl::parse_formula;
     use crate::term_builder::build_termspec;
-    use gam_data::{ColumnKindTag, DataSchema, EncodedDataset, SchemaColumn};
+    use gam_data::{ColumnKindTag, EncodedDataset, SchemaColumn};
 
     /// Each column with the interval that it fills, at rates that no two columns share.
     const COLUMNS: [(&str, f64, f64); 6] = [
@@ -369,12 +369,7 @@ mod tests {
             kind: ColumnKindTag::Continuous,
             levels: vec![],
         });
-        EncodedDataset {
-            headers: COLUMNS.map(|(name, ..)| name.to_string()).to_vec(),
-            schema: DataSchema { columns: columns.to_vec() },
-            column_kinds: vec![ColumnKindTag::Continuous; COLUMNS.len()],
-            values,
-        }
+        EncodedDataset::new(columns.to_vec(), values)
     }
 
     fn spec(term: &str) -> TermCollectionSpec {

@@ -53,12 +53,7 @@ fn difference_smooth_impl(
         },
         request,
         |values| {
-            let rows = EncodedDataset {
-                headers: schema.columns.iter().map(|column| column.name.clone()).collect(),
-                values,
-                schema: schema.clone(),
-                column_kinds: schema.columns.iter().map(|column| column.kind).collect(),
-            };
+            let rows = EncodedDataset::new(schema.columns.clone(), values);
             gam_predict::partial_effect::standard_mean_design(model, rows)
         },
     )
@@ -253,22 +248,6 @@ fn analytic_penalty_hvp<'py>(
 
 fn parse_fit_config(config_json: Option<&str>) -> Result<FitConfig, String> {
     gam::config_resolve::parse_fit_config_json(config_json)
-}
-
-fn ensure_unique_headers(headers: &[String]) -> Result<(), String> {
-    if headers.is_empty() {
-        return Err("table must have at least one column".to_string());
-    }
-    if headers.iter().any(|header| header.trim().is_empty()) {
-        return Err("table headers must be non-empty strings".to_string());
-    }
-    let mut unique_headers = BTreeSet::<String>::new();
-    for header in headers {
-        if !unique_headers.insert(header.clone()) {
-            return Err(format!("duplicate column name '{header}'"));
-        }
-    }
-    Ok(())
 }
 
 #[pyfunction]

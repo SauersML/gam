@@ -66,7 +66,7 @@ def normalize_table(
     if kind in _ARROW_TABLE_KINDS:
         return rust_module().encoded_table_from_arrow(headers, data), kind
     native = rust_module().encoded_table_from_columns(
-        headers, [_column_payload(name, view) for name, view in views.items()]
+        [(name, _column_payload(name, view)) for name, view in views.items()]
     )
     return native, kind
 

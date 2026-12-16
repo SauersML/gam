@@ -264,64 +264,19 @@ fn encode_py_table_column(
     }
 }
 
-/// Construct an encoded table from columns in their declared layouts: `float64`
-/// vectors and categorical codes cross through rust-numpy without Python
-/// objects, and untyped columns are classified cell by cell here and encoded by
-/// gam-data's single untyped-column rule.
+/// The table of columns in their declared layouts: `float64` vectors and categorical codes cross
+/// without Python objects, and the cells of an untyped column are classified one by one here.
 #[pyfunction]
 fn encoded_table_from_columns(
-    headers: Vec<String>,
-    columns: Vec<PyTableColumn<'_>>,
+    columns: Vec<(String, PyTableColumn<'_>)>,
 ) -> PyResult<PyEncodedTable> {
-    ensure_unique_headers(&headers).map_err(py_value_error)?;
-    if columns.len() != headers.len() {
-        return Err(py_value_error(format!(
-            "received {} columns for {} headers",
-            columns.len(),
-            headers.len()
-        )));
-    }
-    let encoded = headers
+    columns
         .iter()
-        .zip(&columns)
         .map(|(name, column)| encode_py_table_column(name, column))
         .collect::<Result<Vec<_>, _>>()
-        .map_err(data_error_to_pyerr)?;
-    let n_rows = encoded.first().map_or(0, |(_, values)| values.len());
-    if n_rows == 0 {
-        return Err(data_error_to_pyerr(gam::data::DataError::EmptyInput {
-            reason: "table data cannot be empty".to_string(),
-        }));
-    }
-    let mut values = Array2::<f64>::zeros((n_rows, headers.len()));
-    let mut schema_columns = Vec::with_capacity(headers.len());
-    let mut column_kinds = Vec::with_capacity(headers.len());
-    for (column, (schema, encoded_values)) in encoded.into_iter().enumerate() {
-        if encoded_values.len() != n_rows {
-            return Err(data_error_to_pyerr(gam::data::DataError::SchemaMismatch {
-                reason: format!(
-                    "column '{}' has {} rows but expected {n_rows}",
-                    schema.name,
-                    encoded_values.len()
-                ),
-            }));
-        }
-        values
-            .column_mut(column)
-            .assign(&ndarray::ArrayView1::from(&encoded_values));
-        column_kinds.push(schema.kind);
-        schema_columns.push(schema);
-    }
-    Ok(PyEncodedTable {
-        dataset: EncodedDataset {
-            headers,
-            values,
-            schema: DataSchema {
-                columns: schema_columns,
-            },
-            column_kinds,
-        },
-    })
+        .and_then(EncodedDataset::from_columns)
+        .map(|dataset| PyEncodedTable { dataset })
+        .map_err(data_error_to_pyerr)
 }
 
 /// Import a Polars/PyArrow provider through the Arrow C Stream
@@ -385,12 +340,8 @@ impl PyEncodedTable {
         let table = &self.dataset;
         let mut columns = model.prediction_required_columns().map_err(ModelFrameError::Other)?;
         columns.retain(|name| table.headers.contains(name));
-        let first = EncodedDataset {
-            headers: table.headers.clone(),
-            values: table.values.slice(s![..table.values.nrows().min(1), ..]).to_owned(),
-            schema: table.schema.clone(),
-            column_kinds: table.column_kinds.clone(),
-        };
+        let values = table.values.slice(s![..table.values.nrows().min(1), ..]).to_owned();
+        let first = EncodedDataset::new(table.schema.columns.clone(), values);
         let row = project_columns_to_model_schema(model, &first, &columns)?;
         // A table without rows leaves the vector empty, and so the map.
         Ok(row.headers.into_iter().zip(row.values.iter().copied()).collect())
