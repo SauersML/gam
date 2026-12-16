@@ -4679,10 +4679,6 @@ impl CustomFamily for OuterJeffreysModeCountingFamily {
         self.completion_calls.fetch_add(1, Ordering::Relaxed);
         Ok(Some(array![[0.0]]))
     }
-
-    fn joint_jeffreys_information_contracted_trace_hessian_available(&self) -> bool {
-        true
-    }
 }
 
 #[test]
@@ -4875,9 +4871,8 @@ pub(crate) fn joint_jeffreys_information_defaults_delegate_to_observed_hessian()
         "default Jeffreys d2I must be observed H2dot"
     );
 
-    // Contracted hook defaults: declared unavailable and returns None, so
-    // the completion keeps the pairwise H2dot fallback.
-    assert!(!family.joint_jeffreys_information_contracted_trace_hessian_available());
+    // The contracted hook returns None by default, so the completion keeps the
+    // pairwise H2dot fallback.
     let weight = Array2::<f64>::eye(2);
     let contracted = family
         .joint_jeffreys_information_contracted_trace_hessian_with_specs(&states, &specs, &weight)
@@ -4936,10 +4931,6 @@ impl CustomFamily for ContractedJeffreysSeamFamily {
         assert_eq!(block_states.len(), specs.len());
         assert_eq!(weight.dim(), (2, 2));
         Ok(Some(7.0 * Array2::<f64>::eye(2)))
-    }
-
-    fn joint_jeffreys_information_contracted_trace_hessian_available(&self) -> bool {
-        true
     }
 
     fn joint_jeffreys_term_required(&self) -> bool {
@@ -8685,10 +8676,6 @@ impl CustomFamily for GateBandCompletionFamily {
         true
     }
 
-    fn joint_jeffreys_information_contracted_trace_hessian_available(&self) -> bool {
-        true
-    }
-
     fn joint_jeffreys_information_contracted_trace_hessian_with_specs(
         &self,
         block_states: &[ParameterBlockState],
@@ -9101,10 +9088,6 @@ pub(crate) fn a_completion_without_declared_derivatives_is_marked_not_supplied_2
         }
 
         fn joint_jeffreys_term_required(&self) -> bool {
-            true
-        }
-
-        fn joint_jeffreys_information_contracted_trace_hessian_available(&self) -> bool {
             true
         }
 

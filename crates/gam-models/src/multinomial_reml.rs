@@ -3445,10 +3445,6 @@ impl CustomFamily for MultinomialFamily {
             .map(Some)
     }
 
-    fn joint_jeffreys_information_contracted_trace_hessian_available(&self) -> bool {
-        true
-    }
-
     fn exact_newton_joint_hessiansecond_directional_derivative(
         &self,
         block_states: &[ParameterBlockState],

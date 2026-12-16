@@ -85,8 +85,7 @@ pub(crate) fn assert_states_match_specs(
 }
 
 /// Precondition check for the hooks that receive block states *without* the
-/// matching specs (`exact_newton_outer_curvature`,
-/// `exact_newton_joint_loglik_gradient`, ...).
+/// matching specs (`exact_newton_outer_curvature`, ...).
 ///
 /// Those hooks are asked for curvature/score *at the supplied point*, so the
 /// point has to be one: a NaN beta or eta is not an iterate, and a family that

@@ -2220,10 +2220,6 @@ mod required_covariance_tests {
             assert_eq!(specs.len(), 1);
             Ok(Some(array![[-4.0 * weight[[0, 0]]]]))
         }
-
-        fn joint_jeffreys_information_contracted_trace_hessian_available(&self) -> bool {
-            true
-        }
     }
 
     #[test]

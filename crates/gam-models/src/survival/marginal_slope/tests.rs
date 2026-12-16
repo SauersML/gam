@@ -8022,13 +8022,8 @@ fn survival_jeffreys_contracted_trace_hessian_matches_fd_of_trace() {
 /// completion it replaces, at the issue's repro scale (`matern(...,
 /// centers≈20)` ⇒ `p_marginal = p_slope = 20`, total `p = 41`).
 ///
-/// This is the mechanism behind the #979 rescope: the exact Firth/Jeffreys
-/// second-order completion is gated on
-/// `joint_jeffreys_information_contracted_trace_hessian_available()`. Before the
-/// hook that gate was `false` and the completion NEVER ran (the inner Newton
-/// under-modelled curvature near a Firth-active mode ⇒ the near-separation
-/// crawl / 2400 s large_scale timeouts). The completion could not simply be
-/// switched on with the generic pairwise fallback because that costs
+/// This is the mechanism behind the #979 rescope. Without the hook the exact
+/// Firth/Jeffreys second-order completion takes the generic pairwise fallback, which costs
 /// `p(p+1)/2` full-data row-streamed second-directional Hessian passes
 /// (`O(n·p⁴)`) — "hundreds of passes" at production p, far too slow to run every
 /// endgame cycle. The hook produces the identical completion in ONE `O(n·p²)`

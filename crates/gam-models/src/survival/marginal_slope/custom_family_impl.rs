@@ -958,16 +958,6 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         })
     }
 
-    /// See [`Self::joint_jeffreys_information_contracted_trace_hessian_with_specs`]:
-    /// available whenever the rigid (non-per-z, non-flex, non-timewiggle)
-    /// path is taken; every other configuration returns `Ok(None)` from that
-    /// method and callers fall back correctly (no pairwise fallback for
-    /// those configurations, matching the documented cost tradeoff in
-    /// `gam-custom-family/src/jeffreys.rs`).
-    fn joint_jeffreys_information_contracted_trace_hessian_available(&self) -> bool {
-        true
-    }
-
     /// gam#2979: the rigid path's contracted trace Hessian builds every row's order-4 primary
     /// tower, and the tower reads the coefficient snapshot ALONE. The completion drifts ask for
     /// the contraction once per outer coordinate and once per coordinate pair at one snapshot
