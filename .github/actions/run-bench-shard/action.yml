@@ -176,11 +176,15 @@ runs:
         path: bench/results-shards/${{ inputs.scenario }}.outcome.json
         if-no-files-found: warn
 
+    # always(): run_suite.py writes its rows before it decides the exit status, so a
+    # shard that lost, or whose gate failed, has measured numbers. Uploading only on
+    # success hid every one of them. A censored shard wrote no file: warn, not error.
     - name: Upload shard artifact
+      if: always()
       uses: actions/upload-artifact@v4
       with:
         name: bench-${{ inputs.scenario }}
         path: |
           bench/results-shards/${{ inputs.scenario }}.json
           bench/results-shards/figures/${{ inputs.scenario }}.png
-        if-no-files-found: error
+        if-no-files-found: warn
