@@ -22,6 +22,7 @@ use gam_math::branch_free::{EXP_ARGUMENT_LIMIT, FUNCTION_ROUNDINGS, Row, RowKern
 use gam_problem::{GlmLikelihoodSpec, InverseLink, ResponseFamily, StandardLink};
 use ndarray::ArrayView1;
 use std::marker::PhantomData;
+use std::ops::Range;
 
 /// The roundings behind one row of the excess, against the magnitudes
 /// [`Band`] sums: `ρ` (4), `E` and the logarithm, and the six operations that
@@ -48,6 +49,14 @@ struct ModeRow {
 }
 
 impl Family {
+    /// `ψ'(η)` up to the constant that the response adds.
+    fn mean(self, weight: f64, eta: f64) -> f64 {
+        match self {
+            Self::BinomialLogit => weight / (1.0 + (-eta).exp()),
+            Self::PoissonLog => weight * eta.exp(),
+        }
+    }
+
     fn mode_row(self, weight: f64, eta: f64) -> ModeRow {
         match self {
             Self::BinomialLogit => {
@@ -151,13 +160,14 @@ impl<F: DisplacedRow> RowKernel<1, 7, 0, 2> for Band<F> {
     }
 }
 
-/// `ψ''(η̂+s)`.
-struct Curvature<F>(PhantomData<F>);
-impl<F: DisplacedRow> RowKernel<0, 5, 1, 0> for Curvature<F> {
+/// `ψ'(η̂+s) − ψ'(η̂)` and `ψ''(η̂+s)`.
+struct Derivatives<F>(PhantomData<F>);
+impl<F: DisplacedRow> RowKernel<0, 5, 2, 0> for Derivatives<F> {
     #[inline(always)]
-    fn at(row: Row<0, 5, 1>) -> ([f64; 1], [f64; 0]) {
+    fn at(row: Row<0, 5, 2>) -> ([f64; 2], [f64; 0]) {
         let [s, toward, tail, scale, curvature] = row.inputs;
-        ([F::displaced(s, ModeRow { toward, tail, scale, curvature }).curvature], [])
+        let row = F::displaced(s, ModeRow { toward, tail, scale, curvature });
+        ([row.score, row.curvature], [])
     }
 }
 
@@ -244,12 +254,25 @@ impl CanonicalRows {
         compensated_band(ROW_ROUNDINGS, magnitude) + design_growth * design
     }
 
-    /// `ψ''(η̂+s)` into `out`.
-    pub(crate) fn displaced_curvature(&self, eta_hat: ArrayView1<'_, f64>, s: &[f64], out: &mut [f64]) {
-        let Self { toward, tail, scale, curvature, .. } = self;
-        sweep!(self, Curvature, [], [s, toward, tail, scale, curvature], [out]);
-        for (i, out) in out.iter_mut().enumerate().filter(|(_, out)| !out.is_finite()) {
-            *out = self.family.mode_row(self.weight[i], eta_hat[i] + s[i]).curvature;
+    /// `ψ'(η̂+s) − ψ'(η̂)` into `score` and `ψ''(η̂+s)` into `curvature` on the rows
+    /// `rows`. A row past the range of the closed form is evaluated at `η̂+s`.
+    pub(crate) fn displaced(
+        &self,
+        rows: Range<usize>,
+        eta_hat: ArrayView1<'_, f64>,
+        s: &[f64],
+        score: &mut [f64],
+        curvature: &mut [f64],
+    ) {
+        let [toward, tail, scale, at_mode] =
+            [&self.toward, &self.tail, &self.scale, &self.curvature].map(|column| &column[rows.clone()]);
+        sweep!(self, Derivatives, [], [s, toward, tail, scale, at_mode], [&mut *score, &mut *curvature]);
+        for (k, i) in rows.enumerate() {
+            if !(score[k].is_finite() && curvature[k].is_finite()) {
+                let (weight, eta) = (self.weight[i], eta_hat[i]);
+                score[k] = self.family.mean(weight, eta + s[k]) - self.family.mean(weight, eta);
+                curvature[k] = self.family.mode_row(weight, eta + s[k]).curvature;
+            }
         }
     }
 }
@@ -283,11 +306,12 @@ mod tests {
                     let prior = Array1::from_elem(1, 1.7);
                     let rows = CanonicalRows::new(&likelihood, &inverse_link, eta_hat.view(), prior.view(), 0.9)
                         .expect("a canonical family");
-                    let curvature = |v: f64| {
-                        let mut out = [0.0];
-                        rows.displaced_curvature(eta_hat.view(), &[v], &mut out);
-                        out[0]
+                    let displaced = |v: f64| {
+                        let (mut score, mut curvature) = ([0.0], [0.0]);
+                        rows.displaced(0..1, eta_hat.view(), &[v], &mut score, &mut curvature);
+                        (score[0], curvature[0])
                     };
+                    let curvature = |v: f64| displaced(v).1;
                     let weight = curvature(0.0);
                     let integral = |f: &dyn Fn(f64) -> f64| -> f64 {
                         nodes.iter().zip(&weights).map(|(x, w)| 0.5 * s * w * f(0.5 * s * (1.0 + x))).sum()
@@ -303,6 +327,7 @@ mod tests {
                         rows.family
                     );
                     assert!((score[0] - expected_score).abs() <= 1e-12 * expected_score.abs());
+                    assert_eq!(displaced(s).0, score[0]);
                     checked += 1;
                 }
             }
@@ -311,7 +336,7 @@ mod tests {
     }
 
     #[test]
-    fn a_displacement_past_the_exponential_is_reported_and_its_curvature_still_read() {
+    fn a_displacement_past_the_exponential_is_reported_and_its_derivatives_still_read() {
         let likelihood = likelihood(ResponseFamily::Binomial, StandardLink::Logit);
         let eta_hat = Array1::from_vec(vec![0.3, -0.2]);
         let prior = Array1::ones(2);
@@ -320,9 +345,14 @@ mod tests {
         let s = [0.5, -900.0];
         let mut out = [f64::NAN; 2];
         assert!(!rows.excess(&s, &[0.2, 0.2], &[0.0, 0.0], &mut out).is_finite());
-        rows.displaced_curvature(eta_hat.view(), &s, &mut out);
-        let mean = 1.0 / (1.0 + (-0.8_f64).exp());
-        approx::assert_relative_eq!(out[0], mean * (1.0 - mean), max_relative = 1e-14);
-        assert_eq!(out[1], 0.0);
+        let mut score = [f64::NAN; 2];
+        rows.displaced(0..2, eta_hat.view(), &s, &mut score, &mut out);
+        let mean = |eta: f64| 1.0 / (1.0 + (-eta).exp());
+        approx::assert_relative_eq!(out[0], mean(0.8) * (1.0 - mean(0.8)), max_relative = 1e-14);
+        approx::assert_relative_eq!(score[0], mean(0.8) - mean(0.3), max_relative = 1e-14);
+        assert_eq!((score[1], out[1]), (-mean(-0.2), 0.0));
+        // A later range of rows reads its own rows.
+        rows.displaced(1..2, eta_hat.view(), &s[1..], &mut score[..1], &mut out[..1]);
+        assert_eq!((score[0], out[0]), (-mean(-0.2), 0.0));
     }
 }

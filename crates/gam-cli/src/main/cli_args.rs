@@ -28,68 +28,6 @@ pub(crate) struct Cli {
     pub(crate) verbose: u8,
 }
 
-#[derive(Args, Debug)]
-pub(crate) struct JointEventsArgs {
-    #[command(subcommand)]
-    pub(crate) action: JointEventsAction,
-}
-
-#[derive(Subcommand, Debug)]
-pub(crate) enum JointEventsAction {
-    /// Fit the model from subjects and events tables and write the saved model.
-    Fit(JointEventsFitArgs),
-    /// Condition a saved model on each history and forecast after its exit.
-    Forecast(JointEventsForecastArgs),
-}
-
-#[derive(Args, Debug)]
-pub(crate) struct JointEventsFitArgs {
-    #[arg(long, value_name = "CSV", help = "Subjects table: columns id, entry, exit")]
-    pub(crate) subjects: PathBuf,
-    #[arg(
-        long,
-        value_name = "CSV",
-        help = "Events table: columns id, time, mark, with rows in any order; an event at or before its subject's entry is prior history"
-    )]
-    pub(crate) events: PathBuf,
-    #[arg(
-        long,
-        value_delimiter = ',',
-        value_name = "NAME:KIND",
-        help = "The mark vocabulary with each mark's kind (recurrent, once or terminal), e.g. diagnosis:once,death:terminal; without it the observed marks, all recurrent"
-    )]
-    pub(crate) marks: Vec<String>,
-    #[arg(long, value_name = "MODEL.json", help = "Write the saved model here")]
-    pub(crate) out: PathBuf,
-}
-
-#[derive(Args, Debug)]
-pub(crate) struct JointEventsForecastArgs {
-    #[arg(long, value_name = "MODEL.json", help = "A model saved by `gam joint-events fit`")]
-    pub(crate) model: PathBuf,
-    #[arg(
-        long,
-        value_name = "CSV",
-        help = "Histories to condition on: columns id, entry, exit; each forecast opens at its history's exit"
-    )]
-    pub(crate) subjects: PathBuf,
-    #[arg(
-        long,
-        value_name = "CSV",
-        help = "Their events: columns id, time, mark, with rows in any order"
-    )]
-    pub(crate) events: PathBuf,
-    #[arg(
-        long,
-        value_delimiter = ',',
-        required = true,
-        help = "Forecast horizons as offsets after each history's exit, comma separated"
-    )]
-    pub(crate) horizons: Vec<f64>,
-    #[arg(long, value_name = "JSON", help = "Write the forecasts here instead of stdout")]
-    pub(crate) out: Option<PathBuf>,
-}
-
 #[derive(Subcommand, Debug)]
 pub(crate) enum Command {
     /// Fit a model to a table and save it.
@@ -118,14 +56,15 @@ pub(crate) enum Command {
     Sample(SampleArgs),
     /// Simulate responses for given covariates.
     Generate(GenerateArgs),
-    /// Fit a joint latent-signature model of events, or forecast with a saved one.
-    JointEvents(JointEventsArgs),
     /// Fit a model of repeated events per subject, with covariates that change over time.
     FitEvents(FitEventsArgs),
+    /// Forecast histories from a model `gam fit-events --save-model` wrote.
+    ForecastEvents(ForecastEventsArgs),
 }
 
+/// The tables of histories, and what to forecast for them.
 #[derive(Args, Debug)]
-pub(crate) struct FitEventsArgs {
+pub(crate) struct EventTablesArgs {
     #[arg(
         long,
         value_name = "CSV",
@@ -135,7 +74,7 @@ pub(crate) struct FitEventsArgs {
     #[arg(
         long,
         value_name = "CSV",
-        help = "Events table: columns id, time, mark"
+        help = "Events table: columns id, time, mark, with rows in any order; an event at or before its subject's entry is prior history"
     )]
     pub(crate) events: PathBuf,
     #[arg(
@@ -143,7 +82,45 @@ pub(crate) struct FitEventsArgs {
         value_name = "CSV",
         help = "Covariate segments: columns id, start, then the covariate columns; a subject's covariates hold from start until its next segment"
     )]
-    pub(crate) covariates: PathBuf,
+    pub(crate) covariates: Option<PathBuf>,
+    #[arg(
+        long,
+        value_delimiter = ',',
+        help = "Forecast horizons as offsets after each subject's exit (or after --forecast-cutoff), comma separated"
+    )]
+    pub(crate) horizons_after_exit: Vec<f64>,
+    #[arg(
+        long,
+        value_name = "TIME",
+        help = "Forecast every subject from what was known at this time: its history cut at the cutoff (events at or before it, covariate segments begun before it), the horizons counted from it; subjects not under follow-up at the cutoff are skipped"
+    )]
+    pub(crate) forecast_cutoff: Option<f64>,
+    #[arg(
+        long,
+        value_name = "COLUMN",
+        help = "Column of the subjects table with the index, from 0, of each subject's reference stratum: its --reference-row profile in the order given"
+    )]
+    pub(crate) reference_stratum: Option<String>,
+    #[arg(
+        long,
+        value_name = "JSON",
+        help = "Write the JSON document here instead of stdout"
+    )]
+    pub(crate) out: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct ForecastEventsArgs {
+    #[arg(long, value_name = "MODEL.json", help = "A model saved by `gam fit-events --save-model`")]
+    pub(crate) model: PathBuf,
+    #[command(flatten)]
+    pub(crate) tables: EventTablesArgs,
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct FitEventsArgs {
+    #[command(flatten)]
+    pub(crate) tables: EventTablesArgs,
     #[arg(
         long,
         value_name = "RHS",
@@ -165,34 +142,16 @@ pub(crate) struct FitEventsArgs {
     pub(crate) marks: Vec<String>,
     #[arg(
         long,
-        value_delimiter = ',',
-        help = "Forecast horizons as offsets after each subject's exit (or after --forecast-cutoff), comma separated"
-    )]
-    pub(crate) horizons_after_exit: Vec<f64>,
-    #[arg(
-        long,
-        value_name = "TIME",
-        help = "Forecast every subject from what was known at this time: its history cut at the cutoff (events at or before it, covariate segments begun before it), the horizons counted from it; subjects not under follow-up at the cutoff are skipped"
-    )]
-    pub(crate) forecast_cutoff: Option<f64>,
-    #[arg(
-        long,
         value_name = "ROW",
         help = "Centre the baselines on the risk sets rather than on the stationary prior, using this row of the covariates table as the reference population's profile: exp(baseline) is then the incidence among those still at risk at every time, not the rate over the cohort as it started. Repeat once per stratum, with --reference-stratum naming the column that assigns subjects to them"
     )]
     pub(crate) reference_row: Vec<usize>,
     #[arg(
         long,
-        value_name = "COLUMN",
-        help = "Column of the subjects table assigning each subject to a reference stratum; its distinct values, in sorted order, take the --reference-row profiles in the order given"
+        value_name = "MODEL.json",
+        help = "Write what the model predicts with here, for `gam forecast-events`; it holds no subject's records"
     )]
-    pub(crate) reference_stratum: Option<String>,
-    #[arg(
-        long,
-        value_name = "JSON",
-        help = "Write the summary here instead of stdout"
-    )]
-    pub(crate) out: Option<PathBuf>,
+    pub(crate) save_model: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -301,9 +260,9 @@ pub(crate) struct FitArgs {
     /// Response family, with the same names as `gamfit.fit(..., family=...)`:
     /// `gaussian`, `binomial`, `binomial(probit)`, `poisson`, `gamma(log)`,
     /// `negative-binomial`, `tweedie(1.6)`, `student-t`, `royston-parmar`, `expectile`,
-    /// `multinomial` and others. `auto` infers it from the response.
-    #[arg(long = "family", default_value = "auto")]
-    pub(crate) family: String,
+    /// `multinomial` and others. By default, or with `auto`, it follows from the response.
+    #[arg(long = "family")]
+    pub(crate) family: Option<String>,
     /// Fixed size/overdispersion parameter for `--family negative-binomial`.
     #[arg(long = "negative-binomial-theta", value_parser = parse_positive_f64_cli)]
     pub(crate) negative_binomial_theta: Option<f64>,
@@ -322,9 +281,9 @@ pub(crate) struct FitArgs {
     /// transformation for Surv() formulas.
     #[arg(long = "survival-likelihood", value_parser = crate::config_resolve::parse_survival_likelihood_cli)]
     pub(crate) survival_likelihood: Option<String>,
-    /// Baseline target for transformation survival mode.
-    #[arg(long = "baseline-target", default_value = "linear", value_parser = crate::config_resolve::parse_baseline_target_cli)]
-    pub(crate) baseline_target: String,
+    /// Baseline target for transformation survival mode, `linear` by default.
+    #[arg(long = "baseline-target", value_parser = crate::config_resolve::parse_baseline_target_cli)]
+    pub(crate) baseline_target: Option<String>,
     /// Weibull baseline scale (>0) when baseline-target=weibull.
     #[arg(long = "baseline-scale", value_parser = parse_positive_f64_cli)]
     pub(crate) baseline_scale: Option<f64>,
@@ -339,10 +298,10 @@ pub(crate) struct FitArgs {
     pub(crate) baseline_makeham: Option<f64>,
     /// Time basis for survival mode. Accepted values: `ispline` (default,
     /// monotone non-decreasing I-spline baseline) or `none` (no baseline
-    /// time basis — covariate effects only). `linear` / `bspline` are
+    /// time basis — covariate effects only). `linear` is
     /// rejected at parse time; use the structural survival paths instead.
-    #[arg(long = "time-basis", default_value = "ispline", value_parser = parse_time_basis_cli)]
-    pub(crate) time_basis: String,
+    #[arg(long = "time-basis", value_parser = parse_time_basis_cli)]
+    pub(crate) time_basis: Option<String>,
     /// Number of B-spline basis functions for the time margin of the threshold
     /// tensor product (enables time-varying threshold). When omitted, threshold
     /// depends on covariates only.
@@ -363,6 +322,19 @@ pub(crate) struct FitArgs {
     /// `scale_dims=true` or `scale_dims=false` on a term overrides this.
     #[arg(long = "scale-dimensions", default_value_t = false)]
     pub(crate) scale_dimensions: bool,
+    /// The manifold that the response lies on: `sphere`, `simplex`, `spd`, `grassmann(k=2)`,
+    /// `stiefel(k=2)`, `poincare` or `constant_curvature(curvature=0.5)`. The left side of the
+    /// formula is then only a label. Of the other settings, only `--weights-column` applies.
+    #[arg(long = "response-geometry", value_name = "NAME", requires = "response_columns")]
+    pub(crate) response_geometry: Option<String>,
+    /// The columns of a response on a manifold, separated by commas.
+    #[arg(
+        long = "response-columns",
+        value_name = "COLUMNS",
+        value_delimiter = ',',
+        requires = "response_geometry"
+    )]
+    pub(crate) response_columns: Vec<String>,
     /// Where to save the fitted model.
     #[arg(long = "out", required = true)]
     pub(crate) out: Option<PathBuf>,
@@ -401,7 +373,11 @@ pub(crate) struct PredictArgs {
     pub(crate) observation_interval: bool,
     /// Covariance behind the standard errors and intervals. The default is the one `gam
     /// summary` uses for this model. A mode that the model cannot supply is refused.
-    #[arg(long = "covariance-mode", value_parser = parse_covariance_mode_arg)]
+    #[arg(
+        long = "covariance-mode",
+        value_parser = parse_covariance_mode_arg,
+        conflicts_with = "training_data"
+    )]
     pub(crate) covariance_mode: Option<InferenceCovarianceMode>,
     /// Write intervals that cover new observations at `--level` even if the model is wrong.
     /// Needs `--calibration`, or `--training-data` for a Gaussian, binomial, Poisson,
@@ -748,9 +724,10 @@ pub(crate) fn parse_time_basis_cli(raw: &str) -> Result<String, String> {
     let normalized = raw.trim().to_ascii_lowercase();
     match normalized.as_str() {
         "ispline" | "none" => Ok(normalized),
-        "linear" | "bspline" => Err(format!(
-            "--time-basis {normalized} is not accepted by the CLI survival fitter; use ispline or none"
-        )),
+        "linear" => Err(
+            "--time-basis linear is not accepted by the CLI survival fitter; use ispline or none"
+                .to_string(),
+        ),
         other => Err(format!(
             "unsupported --time-basis '{other}'; accepted values: ispline, none"
         )),

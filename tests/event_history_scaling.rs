@@ -16,6 +16,7 @@ use gam::event_history::{
     CovariateSegment, Event, EventHistoryCohort, MarkKind, SubjectHistory,
     fit_event_history_formulas,
 };
+use gam_runtime::test_support::install_diagnostic_logger;
 use ndarray::Array2;
 use std::time::Instant;
 
@@ -54,6 +55,7 @@ fn cohort(subjects: usize, marks: usize, follow_up: f64, seed: u64) -> EventHist
         }
         events.sort_by(|a, b| a.time.total_cmp(&b.time));
         histories.push(SubjectHistory {
+            readings: Vec::new(),
             id: format!("s{s}"),
             entry: 0.0,
             exit: follow_up,
@@ -73,6 +75,8 @@ fn cohort(subjects: usize, marks: usize, follow_up: f64, seed: u64) -> EventHist
 
 #[test]
 fn the_fit_reports_its_cost_against_the_mark_count() {
+    // A fit that never ends still shows where its search went.
+    install_diagnostic_logger();
     let subjects = 150;
     let follow_up = 4.0;
     let mut measured: Vec<(usize, f64)> = Vec::new();

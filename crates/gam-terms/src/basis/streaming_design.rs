@@ -112,7 +112,7 @@ impl RadialScalarKind {
         match self {
             RadialScalarKind::Matern { length_scale, nu } => {
                 let (phi, q, t, _, _) =
-                    matern_aniso_extended_radial_scalars(r, *length_scale, *nu)?;
+                    matern_aniso_extended_radial_scalars(r, *length_scale, *nu, 0.0)?;
                 Ok((phi, q, t))
             }
             RadialScalarKind::Duchon {
@@ -382,6 +382,17 @@ impl RadialScalarKind {
         )
     }
 
+    /// Whether an exact `(φ, q, t)` is one exponential or logarithm and a short
+    /// polynomial, and so costs less than the three Clenshaw sums of a
+    /// [`radial_profile::RadialProfile`].
+    #[inline]
+    pub(crate) fn has_elementary_triplet(&self) -> bool {
+        matches!(
+            self,
+            RadialScalarKind::Matern { .. } | RadialScalarKind::ThinPlate { .. }
+        )
+    }
+
     /// Whether the radial-kind enforces a hard guard against accidental
     /// dense `(n × p)` ψ-derivative materialization. Duchon-family terms
     /// always do (they are streaming-only at any scale). ThinPlate joins
@@ -405,13 +416,10 @@ impl RadialScalarKind {
 
 /// Shared chunked-operator machinery for the streaming basis evaluators.
 ///
-/// `StreamingMaternEvaluator` and `StreamingBSplineEvaluator` differ only in
-/// how a single row chunk of the design is materialized (`for_row_chunk`) and
-/// the chunk size policy (`chunk_rows`); every other operator method — the
-/// chunked matvec, transpose-matvec, weighted Gram and dense materialization —
-/// is identical boilerplate over that one primitive. This trait carries those
-/// shared methods as defaults keyed on `for_row_chunk`, so each evaluator
-/// implements only the per-basis pieces. The `NAME` const bakes the struct
+/// An evaluator supplies how a single row chunk of the design is materialized
+/// (`for_row_chunk`) and the chunk size policy (`chunk_rows`); the chunked
+/// matvec, transpose-matvec, weighted Gram and dense materialization are
+/// defaults over that one primitive. The `NAME` const bakes the struct
 /// name into the panic/error strings so diagnostics stay per-evaluator.
 trait ChunkedDesign {
     /// Struct name used in assertion / error messages.
@@ -748,128 +756,400 @@ impl DenseDesignOperator for StreamingMaternEvaluator {
     }
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct StreamingBSplineEvaluator {
-    pub(crate) data: Arc<Array1<f64>>,
-    pub(crate) knots: Arc<Array1<f64>>,
-    pub(crate) degree: usize,
-    pub(crate) periodic: Option<(f64, f64, usize)>,
-    pub(crate) transform: Option<Arc<Array2<f64>>>,
-    pub(crate) chunk_size: usize,
-    pub(crate) total_cols: usize,
+/// `X·T` for a sparse `X`.
+fn sparse_product(x: &SparseColMat<usize, f64>, transform: &Array2<f64>) -> Array2<f64> {
+    let mut product = Array2::<f64>::zeros((x.nrows(), transform.ncols()));
+    let (symbolic, values) = x.parts();
+    // Entries in row order, so that each task owns the rows it writes.
+    let mut row_starts = vec![0usize; x.nrows() + 1];
+    for &row in symbolic.row_idx() {
+        row_starts[row + 1] += 1;
+    }
+    for row in 0..x.nrows() {
+        row_starts[row + 1] += row_starts[row];
+    }
+    let mut next = row_starts.clone();
+    let mut entries = vec![(0usize, 0.0_f64); values.len()];
+    for column in 0..x.ncols() {
+        for entry in symbolic.col_ptr()[column]..symbolic.col_ptr()[column + 1] {
+            let slot = &mut next[symbolic.row_idx()[entry]];
+            entries[*slot] = (column, values[entry]);
+            *slot += 1;
+        }
+    }
+    product
+        .axis_chunks_iter_mut(Axis(0), ROWS_PER_TASK)
+        .into_par_iter()
+        .zip(row_starts[..x.nrows()].par_chunks(ROWS_PER_TASK))
+        .enumerate()
+        .for_each(|(task, (mut block, starts))| {
+            for (offset, mut out) in block.rows_mut().into_iter().enumerate() {
+                let end = row_starts[task * ROWS_PER_TASK + offset + 1];
+                for &(column, value) in &entries[starts[offset]..end] {
+                    out.scaled_add(value, &transform.row(column));
+                }
+            }
+        });
+    product
 }
 
-impl StreamingBSplineEvaluator {
-    pub(crate) fn new(
-        data: Arc<Array1<f64>>,
-        knots: Arc<Array1<f64>>,
-        degree: usize,
-        periodic: Option<(f64, f64, usize)>,
-        transform: Option<Arc<Array2<f64>>>,
-        chunk_size: Option<usize>,
-    ) -> Result<Self, String> {
-        let raw_cols = bspline_raw_column_count(knots.as_ref(), degree, periodic)?;
-        if let Some(z) = transform.as_ref()
-            && z.nrows() != raw_cols
-        {
-            return Err(format!(
-                "StreamingBSplineEvaluator: transform rows {} != raw basis columns {}",
-                z.nrows(),
-                raw_cols
-            ));
+/// `X·T` as a dense matrix that keeps `X` and `T` beside it, so that a solver
+/// that works through them never pays for the fill.
+fn sparse_product_design(
+    x: &gam_linalg::matrix::SparseDesignMatrix,
+    transform: &Array2<f64>,
+) -> gam_linalg::matrix::DenseDesignMatrix {
+    let product = sparse_product(x, transform);
+    gam_linalg::matrix::DenseDesignMatrix::from_sparse_product(product, x, transform)
+}
+
+/// The design `X·T`: a matrix while `n × p` numbers fit the memory ceiling, an
+/// operator over `X` above it.
+pub(crate) fn charted_design(
+    design: DesignMatrix,
+    transform: &Array2<f64>,
+) -> Result<DesignMatrix, BasisError> {
+    if auto_streaming_chunk_size_for_dense(design.nrows(), transform.ncols()).is_some() {
+        return lazy_charted_design(design, transform);
+    }
+    Ok(DesignMatrix::Dense(match &design {
+        DesignMatrix::Sparse(sparse) => sparse_product_design(sparse, transform),
+        DesignMatrix::Dense(dense) => {
+            gam_linalg::matrix::DenseDesignMatrix::from(fast_ab(&dense.to_dense(), transform))
         }
-        Ok(Self {
-            data: Arc::new(data.as_standard_layout().to_owned()),
-            knots: Arc::new(knots.as_standard_layout().to_owned()),
-            degree,
-            periodic,
-            total_cols: transform.as_ref().map_or(raw_cols, |z| z.ncols()),
-            transform,
-            chunk_size: chunk_size.unwrap_or(DEFAULT_STREAMING_CHUNK_ROWS).max(1),
-        })
+    }))
+}
+
+/// The design `X·T` as an operator over `X`.
+pub(crate) fn lazy_charted_design(
+    design: DesignMatrix,
+    transform: &Array2<f64>,
+) -> Result<DesignMatrix, BasisError> {
+    let inner = match design {
+        DesignMatrix::Dense(inner) => inner,
+        sparse => gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(sparse)),
+    };
+    let operator = CoefficientTransformOperator::new(inner, transform.clone())
+        .map_err(|reason| BasisError::InvalidInput(reason.to_string()))?;
+    Ok(DesignMatrix::Dense(
+        gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(operator)),
+    ))
+}
+
+/// The design `B(x)·T` of a one-dimensional B-spline smooth, evaluated from its
+/// points whenever it is used.
+///
+/// Every product works on the `support` nonzero entries of a row of `B` and
+/// applies `T` once, to a coefficient vector or to the Gram of `B`, so it costs
+/// `O(n·support²)` and stores one number per observation.
+#[derive(Debug, Clone)]
+pub(crate) struct BandedRowsDesign {
+    data: Arc<Array1<f64>>,
+    rows: Arc<dyn BandedRows>,
+    transform: Option<Arc<Array2<f64>>>,
+}
+
+impl BandedRowsDesign {
+    pub(crate) fn new(data: ArrayView1<'_, f64>, rows: Arc<dyn BandedRows>) -> Self {
+        Self {
+            data: Arc::new(Array1::from_iter(data.iter().copied())),
+            rows,
+            transform: None,
+        }
     }
 
-    pub(crate) fn raw_chunk(&self, start: usize, end: usize) -> Array2<f64> {
-        bspline_raw_row_chunk(
-            self.data.view(),
-            self.knots.view(),
-            self.degree,
-            self.periodic,
-            start,
-            end,
+    /// The same smooth in the coefficients `θ` of `β = T·θ`, with `β` its current
+    /// coefficients.
+    pub(crate) fn in_chart(&self, chart: Option<&Array2<f64>>) -> Result<Self, BasisError> {
+        let mut out = self.clone();
+        if let Some(chart) = chart {
+            if chart.nrows() != self.ncols() {
+                crate::bail_dim_basis!(
+                    "B-spline coefficient transform mismatch: the design has {} columns but the \
+                     transform has {} rows",
+                    self.ncols(),
+                    chart.nrows()
+                );
+            }
+            out.transform = Some(Arc::new(match &self.transform {
+                Some(transform) => fast_ab(transform.as_ref(), chart),
+                None => chart.clone(),
+            }));
+        }
+        Ok(out)
+    }
+
+    /// `T`, the coefficients of the functions `B` in terms of the smooth's own.
+    pub(crate) fn chart(&self) -> Option<&Array2<f64>> {
+        self.transform.as_deref()
+    }
+
+    /// The design as it is stored: the sparse `B`, the dense `B·T`, or this
+    /// operator when an `n × p` matrix would pass the memory ceiling.
+    pub(crate) fn into_design_matrix(self) -> DesignMatrix {
+        if auto_streaming_chunk_size_for_dense(self.nrows(), self.ncols()).is_some() {
+            return DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(self)));
+        }
+        let sparse = gam_linalg::matrix::SparseDesignMatrix::new(
+            self.rows.sparse(self.data.view()),
+        );
+        match &self.transform {
+            None => DesignMatrix::Sparse(sparse),
+            Some(transform) => DesignMatrix::Dense(sparse_product_design(&sparse, transform)),
+        }
+    }
+
+    fn points(&self) -> &[f64] {
+        self.data.as_slice().expect("points are stored contiguously")
+    }
+
+    /// Sum `add(observation, first column, row, total)` over the observations.
+    /// The association order depends only on their number.
+    fn accumulate(
+        &self,
+        shape: (usize, usize),
+        add: impl Fn(usize, usize, &[f64], &mut Array2<f64>) + Sync,
+    ) -> Array2<f64> {
+        let points = self.points();
+        gam_linalg::pairwise_reduce::par_deterministic_block_fold(
+            points.len(),
+            |observations: Range<usize>| {
+                let mut total = Array2::<f64>::zeros(shape);
+                let mut row = vec![0.0; self.rows.support()];
+                for index in observations {
+                    let first = self.rows.row(points[index], &mut row);
+                    add(index, first, &row, &mut total);
+                }
+                total
+            },
+            |mut left: Array2<f64>, right: Array2<f64>| {
+                left += &right;
+                left
+            },
         )
-        .expect("StreamingBSplineEvaluator validated inputs should build row chunks")
+        .unwrap_or_else(|| Array2::zeros(shape))
     }
 
-    pub(crate) fn for_row_chunk_impl(&self, start: usize, end: usize) -> Array2<f64> {
-        let raw = self.raw_chunk(start, end);
-        match self.transform.as_ref() {
-            Some(z) => fast_ab(&raw, z),
+    /// `Xᵀ·columns`.
+    pub(crate) fn cross(&self, columns: ArrayView2<'_, f64>) -> Array2<f64> {
+        let raw = self.accumulate(
+            (self.rows.ncols(), columns.ncols()),
+            |index, first, row, total| {
+                for (offset, &value) in row.iter().enumerate() {
+                    total
+                        .row_mut(self.rows.column(first, offset))
+                        .scaled_add(value, &columns.row(index));
+                }
+            },
+        );
+        match &self.transform {
+            Some(transform) => fast_atb(transform.as_ref(), &raw),
             None => raw,
         }
     }
+
+    /// `Xᵀ·diag(weights)·X`, with unit weights when none are given.
+    pub(crate) fn gram(&self, weights: Option<ArrayView1<'_, f64>>) -> Array2<f64> {
+        // Entry `(c, o)` collects the products of function `c` with the one `o`
+        // columns after it.
+        let bands = self.accumulate(
+            (self.rows.ncols(), self.rows.support()),
+            |index, first, row, total| {
+                let weight = weights.map_or(1.0, |weights| weights[index]);
+                for (offset, &value) in row.iter().enumerate() {
+                    let mut band = total.row_mut(self.rows.column(first, offset));
+                    for (entry, &later) in band.iter_mut().zip(&row[offset..]) {
+                        *entry += weight * value * later;
+                    }
+                }
+            },
+        );
+        let mut gram = Array2::<f64>::zeros((self.rows.ncols(), self.rows.ncols()));
+        for ((column, distance), &value) in bands.indexed_iter() {
+            let later = self.rows.column(column, distance);
+            if distance == 0 {
+                gram[[column, column]] += value;
+            } else if value != 0.0 {
+                gram[[column, later]] += value;
+                gram[[later, column]] += value;
+            }
+        }
+        match &self.transform {
+            Some(transform) => {
+                let mut restricted =
+                    fast_atb(transform.as_ref(), &fast_ab(&gram, transform.as_ref()));
+                gam_linalg::matrix::symmetrize_in_place(&mut restricted);
+                restricted
+            }
+            None => gram,
+        }
+    }
+
+    /// Write the design rows of `observations` into `out`.
+    fn fill(&self, observations: Range<usize>, mut out: ArrayViewMut2<'_, f64>) {
+        out.axis_chunks_iter_mut(Axis(0), ROWS_PER_TASK)
+            .into_par_iter()
+            .zip(self.points()[observations].par_chunks(ROWS_PER_TASK))
+            .for_each(|(mut block, points)| {
+                let mut row = vec![0.0; self.rows.support()];
+                for (mut entries, &x) in block.rows_mut().into_iter().zip(points) {
+                    let first = self.rows.row(x, &mut row);
+                    entries.fill(0.0);
+                    for (offset, &value) in row.iter().enumerate() {
+                        let column = self.rows.column(first, offset);
+                        match &self.transform {
+                            Some(transform) => entries.scaled_add(value, &transform.row(column)),
+                            None => entries[column] = value,
+                        }
+                    }
+                }
+            });
+    }
 }
 
-impl ChunkedDesign for StreamingBSplineEvaluator {
-    const NAME: &'static str = "StreamingBSplineEvaluator";
-    const ROW_RANGE_OOB: &'static str = "StreamingBSplineEvaluator row range out of bounds";
-    const ROW_CHUNK_SHAPE_MISMATCH: &'static str =
-        "StreamingBSplineEvaluator row_chunk_into shape mismatch";
-
-    fn op_nrows(&self) -> usize {
+impl LinearOperator for BandedRowsDesign {
+    fn nrows(&self) -> usize {
         self.data.len()
     }
 
-    fn op_ncols(&self) -> usize {
-        self.total_cols
-    }
-
-    fn chunk_rows(&self) -> usize {
-        self.chunk_size.min(self.data.len().max(1))
-    }
-
-    fn for_row_chunk(&self, start: usize, end: usize) -> Array2<f64> {
-        assert!(
-            start <= end && end <= self.data.len(),
-            "StreamingBSplineEvaluator row chunk out of bounds"
-        );
-        self.for_row_chunk_impl(start, end)
-    }
-}
-
-impl LinearOperator for StreamingBSplineEvaluator {
-    fn nrows(&self) -> usize {
-        self.op_nrows()
-    }
-
     fn ncols(&self) -> usize {
-        self.op_ncols()
+        self.transform
+            .as_ref()
+            .map_or_else(|| self.rows.ncols(), |transform| transform.ncols())
     }
 
     fn apply(&self, vector: &Array1<f64>) -> Array1<f64> {
-        self.chunked_apply(vector)
+        let coefficients = match &self.transform {
+            Some(transform) => transform.dot(vector),
+            None => vector.clone(),
+        };
+        assert_eq!(
+            coefficients.len(),
+            self.rows.ncols(),
+            "one coefficient per function"
+        );
+        let mut out = vec![0.0; self.data.len()];
+        out.par_chunks_mut(ROWS_PER_TASK)
+            .zip(self.points().par_chunks(ROWS_PER_TASK))
+            .for_each(|(out, points)| {
+                let mut row = vec![0.0; self.rows.support()];
+                for (out, &x) in out.iter_mut().zip(points) {
+                    let first = self.rows.row(x, &mut row);
+                    *out = row
+                        .iter()
+                        .enumerate()
+                        .map(|(offset, value)| {
+                            value * coefficients[self.rows.column(first, offset)]
+                        })
+                        .sum();
+                }
+            });
+        Array1::from_vec(out)
     }
 
     fn apply_transpose(&self, vector: &Array1<f64>) -> Array1<f64> {
-        self.chunked_apply_transpose(vector)
+        assert_eq!(vector.len(), self.data.len(), "one entry per observation");
+        self.cross(vector.view().insert_axis(Axis(1)))
+            .index_axis_move(Axis(1), 0)
     }
 
     fn diag_xtw_x(&self, weights: &Array1<f64>) -> Result<Array2<f64>, String> {
-        self.chunked_diag_xtw_x(weights)
+        if weights.len() != self.data.len() {
+            return Err(format!(
+                "BandedRowsDesign diag_xtw_x weight length mismatch: weights={}, nrows={}",
+                weights.len(),
+                self.data.len()
+            ));
+        }
+        gam_linalg::matrix::FiniteSignedWeightsView::try_from_array(weights)
+            .map_err(|reason| format!("BandedRowsDesign diag_xtw_x: {reason}"))?;
+        Ok(self.gram(Some(weights.view())))
     }
 }
 
-impl DenseDesignOperator for StreamingBSplineEvaluator {
+impl DenseDesignOperator for BandedRowsDesign {
     fn row_chunk_into(
         &self,
         rows: Range<usize>,
         out: ArrayViewMut2<'_, f64>,
     ) -> Result<(), MatrixMaterializationError> {
-        self.chunked_row_chunk_into(rows, out)
+        if rows.start > rows.end || rows.end > self.data.len() {
+            return Err(MatrixMaterializationError::MissingRowChunk {
+                context: "BandedRowsDesign row range out of bounds",
+            });
+        }
+        if out.dim() != (rows.len(), self.ncols()) {
+            return Err(MatrixMaterializationError::MissingRowChunk {
+                context: "BandedRowsDesign row_chunk_into shape mismatch",
+            });
+        }
+        self.fill(rows, out);
+        Ok(())
     }
 
     fn to_dense(&self) -> Array2<f64> {
-        self.chunked_to_dense()
+        let mut out = Array2::<f64>::zeros((self.data.len(), self.ncols()));
+        self.fill(0..self.data.len(), out.view_mut());
+        out
+    }
+}
+
+#[cfg(test)]
+mod banded_rows_design_tests {
+    use super::*;
+
+    /// Every product of the operator is the product with the dense `B·T` it
+    /// stands for. The cyclic basis has as many functions as a row has entries,
+    /// so its bands wrap; the operator once had the columns of a cyclic smooth
+    /// rotated against its in-memory design.
+    #[test]
+    fn operator_products_are_those_of_the_dense_design() {
+        let knots = internal::generate_full_knot_vector((0.0, 1.0), 3, 3).unwrap();
+        let bases: [Arc<dyn BandedRows>; 2] = [
+            Arc::new(BsplineRows::new(knots.view(), 3, 0).unwrap().into_owned()),
+            Arc::new(PeriodicBsplineRows::new(0.1, 0.8, 3, 4, 0).unwrap()),
+        ];
+        let n = 2 * ROWS_PER_TASK + 77;
+        let data = Array1::from_shape_fn(n, |i| -0.3 + 1.6 * ((i * 37) % 101) as f64 / 100.0);
+        let weights = Array1::from_shape_fn(n, |i| ((i % 7) as f64) - 1.5);
+        for rows in bases {
+            let k = rows.ncols();
+            let transform = Array2::from_shape_fn((k, k - 1), |(i, j)| {
+                ((i * 5 + j * 3) % 7) as f64 / 7.0 - 0.4
+            });
+            let values = rows.dense(data.view());
+            let raw = BandedRowsDesign::new(data.view(), rows);
+            for (design, dense) in [
+                (raw.clone(), values.clone()),
+                (raw.in_chart(Some(&transform)).unwrap(), values.dot(&transform)),
+            ] {
+                let close = |got: &Array2<f64>, want: &Array2<f64>| {
+                    assert_eq!(got.dim(), want.dim());
+                    for (got, want) in got.iter().zip(want) {
+                        assert!((got - want).abs() <= 1e-9, "{got} against {want}");
+                    }
+                };
+                let column = |values: Array1<f64>| values.insert_axis(Axis(1));
+                let theta = Array1::from_shape_fn(dense.ncols(), |j| 0.3 * j as f64 - 0.5);
+                close(&design.to_dense(), &dense);
+                close(&column(design.apply(&theta)), &column(dense.dot(&theta)));
+                close(
+                    &column(design.apply_transpose(&weights)),
+                    &column(dense.t().dot(&weights)),
+                );
+                let weighted = &dense * &weights.view().insert_axis(Axis(1));
+                close(
+                    &design.diag_xtw_x(&weights).unwrap(),
+                    &dense.t().dot(&weighted),
+                );
+                let window = 1000..1500;
+                close(
+                    &design.try_row_chunk(window.clone()).unwrap(),
+                    &dense.slice(s![window, ..]).to_owned(),
+                );
+                close(&design.into_design_matrix().to_dense(), &dense);
+            }
+        }
     }
 }
 
@@ -997,40 +1277,24 @@ impl StreamingRadialState {
             }
             r2.sqrt()
         };
-        let profile = if total >= RADIAL_PROFILE_MIN_PAIRS {
-            let mut r_lo = f64::INFINITY;
-            let mut r_hi = 0.0_f64;
-            for i in 0..n {
-                for j in 0..n_knots {
-                    let r = pair_radius(i, j);
-                    if r > 0.0 {
-                        r_lo = r_lo.min(r);
-                        r_hi = r_hi.max(r);
-                    }
-                }
-            }
-            if r_lo.is_finite() && r_hi > r_lo {
-                radial_profile::RadialProfile::build(&self.radial_kind, r_lo, r_hi)
-            } else {
-                None
-            }
-        } else {
+        // The low-dimensional hybrid Duchon carriers are exact per pair, so a
+        // scalar sweep over them would not read a profile.
+        let exact_scalar_carrier =
+            matches!(self.axis_mode, StreamingAxisMode::ScalarTotal { .. })
+                && self
+                    .radial_kind
+                    .uses_algebraic_per_axis_collision_carrier();
+        let profile = if exact_scalar_carrier {
             None
+        } else {
+            radial_profile::RadialProfile::for_sweep(&self.radial_kind, total, || {
+                radial_profile::radius_range(0..n, n_knots, &pair_radius)
+            })
         };
         for i in 0..n {
             let row_off = i * n_knots;
             for j in 0..n_knots {
                 let r = pair_radius(i, j);
-                let exact_scalar_carrier = matches!(self.axis_mode, StreamingAxisMode::ScalarTotal { .. })
-                    && matches!(
-                        self.radial_kind,
-                        RadialScalarKind::Duchon {
-                            p_order,
-                            s_order,
-                            dim,
-                            ..
-                        } if !duchon_hybrid_stable_integral_applies(p_order, s_order, dim)
-                );
                 let exact_axis_collision = matches!(
                     self.axis_mode,
                     StreamingAxisMode::PerAxis { .. }

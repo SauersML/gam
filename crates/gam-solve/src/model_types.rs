@@ -150,7 +150,7 @@ pub use result_types::{
     BlockRole, CertifiedRung, CoefficientCovarianceDefinition, CoefficientModeSelection,
     CovarianceDeclined, CurvatureAdmissibility, CurvatureEvidence, CurvatureFloorClearance,
     DisplayCoefficientUncertainty,
-    ExecutionPath, FactorizedSmoothingCorrection, FitArtifacts, FitGeometry, FitInference,
+    FactorizedSmoothingCorrection, FitArtifacts, FitGeometry, FitInference,
     FitOptions, FittedBlock,
     FittedLinkState, IdentifiedCoefficientSubspace, IdentifiedRankConstancy,
     InferenceCovarianceMode, FaceProbe, FaceSearch, FaceValue,

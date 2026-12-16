@@ -40,7 +40,7 @@ impl FitRequestDocument {
         Ok(document)
     }
 
-    pub(crate) fn from_json(raw: &str) -> Result<Self, String> {
+    pub fn from_json(raw: &str) -> Result<Self, String> {
         let document = serde_json::from_str::<Self>(raw)
             .map_err(|error| format!("invalid fit request document: {error}"))?;
         document.validate()?;

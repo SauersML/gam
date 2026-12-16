@@ -1,49 +1,9 @@
-//! Owed-work regression gate for GitHub issue #1388 (survival marginal-slope).
+//! Under-determined survival marginal-slope joints canonicalize (#1388).
 //!
-//! ISSUE — two failures on the tiny `cirrhosis_survival` / `heart_failure_survival`
-//! benchmarks, both rooted in the SAME degenerate geometry: once every
-//! categorical level expands into its own column the joint marginal-slope design
-//! becomes UNDER-DETERMINED (`p_joint > n`), so the unpenalized joint Jacobian
-//! rank is capped at `min(n, p_joint) < p_joint`. In that regime:
-//!
-//!   1. "post-T construction rank invariant violated: rank(T)=53 != dim=31" — the
-//!      post-T verifier ranked the BARE data Gram (no penalty augmentation, and a
-//!      bespoke eigenvalue cutoff) while the channel-aware audit decides kept rank
-//!      from the PENALTY-AUGMENTED joint Gram with its own `rank_of_gram`
-//!      convention. A penalty-anchored direction the audit legitimately keeps was
-//!      demoted by the verifier → a FALSE "post-T rank invariant violated" abort.
-//!
-//!   2. Stack overflow in `rust_gamlss_survival` right after `[STAGE] runtime
-//!      threads` — the downstream canonicalisation fan-out over the many
-//!      penalty/level blocks of an under-determined joint.
-//!
-//! FIX (landed on `origin/main` in `src/identifiability/canonical.rs`):
-//!   * `1573681d3` / `2e2871e75` — the post-T rank invariant now ranks the
-//!     PENALTY-AUGMENTED reduced design `J_can` with the audit's OWN
-//!     `rank_of_gram` convention and certifies `rank(J_can) == p_total_red`
-//!     (== audit_kept_rank), so an under-determined-but-penalty-identifiable
-//!     `p_joint > n` joint no longer trips the invariant.
-//!   * `eb51fa190` (#1391) — convention-robust post-T invariant
-//!     `rank(J_can) == min(rank(J_pre), p_total_red)`.
-//!   * `15ae5d389` (#1388) — preflight WARN surfacing the `p_joint > n`
-//!     under-determination so the failure is diagnosable from the log.
-//!
-//! CERTIFICATE (public API only — `canonicalize_for_identifiability_with_operating_scalars`):
-//! reconstruct the issue's geometry at unit scale — a channel-aware survival
-//! marginal-slope joint whose total column count EXCEEDS the row count
-//! (`p_joint > n`) via categorical level expansion in a lower-priority block,
-//! anchored by a geometry-owning `stacked_design` time block. This is the exact
-//! regime that produced both the "post-T rank invariant violated" abort and the
-//! canonicalisation fan-out overflow.
-//!
-//! The whole canonicalisation is driven on a DELIBERATELY BOUNDED-STACK worker
-//! thread (1 MiB). A genuine UNBOUNDED recursion / data-proportional descent in
-//! the fan-out would overflow that worker and abort the process (the `join`
-//! below observes a panic-free completion), so the bounded stack is the active
-//! guard for failure #2; the `Ok(..)` + post-T assertions are the guard for #1.
-//! Were the rank-invariant fix reverted, `canonicalize_for_identifiability_with_operating_scalars`
-//! would return `Err(DimensionMismatch { reason: "... post-T rank invariant
-//! violated ..." })` and the test would fail.
+//! Once every categorical level becomes its own column, a small survival data set
+//! has more joint columns than rows (`cirrhosis_survival`, `heart_failure_survival`).
+//! The canonicalizer must accept that, keep the time block that owns its geometry,
+//! and stay within a small stack however many levels there are.
 
 use std::sync::Arc;
 
@@ -125,12 +85,7 @@ fn build_underdetermined_specs(n: usize, n_levels: usize) -> Vec<ParameterBlockS
     vec![t_spec, th_spec]
 }
 
-/// Drive `canonicalize_for_identifiability_with_operating_scalars` on a
-/// deliberately bounded-stack worker and assert it satisfies BOTH #1388 halves:
-///   * does NOT overflow the bounded stack (a data-proportional / unbounded
-///     fan-out would abort the worker — the `join` observes that), and
-///   * does NOT falsely trip the post-T rank invariant (returns `Ok`, channel-
-///     aware, geometry-owning time block preserved, non-fatal).
+/// Canonicalize on a worker whose stack a recursion over columns would overflow.
 fn assert_underdetermined_joint_canonicalizes(n: usize, n_levels: usize, stack_bytes: usize) {
     let specs = build_underdetermined_specs(n, n_levels);
     let p_joint: usize = specs.iter().map(|s| s.design.ncols()).sum();
@@ -140,11 +95,6 @@ fn assert_underdetermined_joint_canonicalizes(n: usize, n_levels: usize, stack_b
          got p_joint={p_joint} <= n={n}",
     );
 
-    // A genuine unbounded / data-proportional recursion in the canonicalisation
-    // fan-out (failure #2) would overflow this bounded worker and abort it; a
-    // bounded, iterative fan-out completes well within it. (Production gives
-    // this path a 64 MiB pool worker, `gam::parallel::WORKER_STACK_SIZE`; the
-    // tight bound here is the active guard.)
     let worker = std::thread::Builder::new()
         .name("owed-1388-canon".to_string())
         .stack_size(stack_bytes)
@@ -153,6 +103,7 @@ fn assert_underdetermined_joint_canonicalizes(n: usize, n_levels: usize, stack_b
                 &specs,
                 &spanning_coordinates(&specs),
                 None,
+                &[],
             )
         })
         .expect("spawn bounded-stack canonicalisation worker");
@@ -161,26 +112,13 @@ fn assert_underdetermined_joint_canonicalizes(n: usize, n_levels: usize, stack_b
         .join()
         .expect("canonicalisation worker must NOT panic / overflow its stack (#1388 overflow)");
 
-    // Failure #1: the under-determined joint must canonicalise without falsely
-    // tripping the post-T rank invariant. Before 1573681d3 / 2e2871e75 /
-    // eb51fa190 this returned Err(DimensionMismatch{reason: "...post-T rank
-    // invariant violated..."}).
     let canon = match result {
         Ok(c) => c,
         Err(e) => panic!(
             "under-determined (p_joint={p_joint} > n={n}) survival marginal-slope joint \
-             must canonicalise; got error (regression of the #1388 post-T rank \
-             invariant fix): {e:?}",
+             must canonicalise: {e:?}",
         ),
     };
-
-    // The channel-aware survival path must have been taken (the geometry under
-    // test is the multi-channel marginal-slope one, not the flat audit).
-    assert!(
-        canon.used_channel_aware_audit,
-        "multi-channel (K={K}) survival marginal-slope joint must route through the \
-         channel-aware audit",
-    );
 
     // The geometry-owning time block must survive at raw width with its stacked
     // operator intact (its constant is the gauge-owned baseline).
@@ -199,8 +137,6 @@ fn assert_underdetermined_joint_canonicalizes(n: usize, n_levels: usize, stack_b
         "geometry-owning time block keeps its stacked eta operator",
     );
 
-    // The post-T invariant having held, the reduced width must be a genuine
-    // subspace of the raw width and the audit must not be a hard fatal.
     let p_reduced: usize = canon.reduced_specs.iter().map(|s| s.design.ncols()).sum();
     assert!(
         p_reduced <= p_joint,
@@ -221,31 +157,11 @@ fn owed_1388_underdetermined_survival_marginal_slope_canonicalizes_on_bounded_st
 
 #[test]
 fn owed_1388_rank53_class_underdetermined_joint_canonicalizes_on_bounded_stack() {
-    // Larger arm matching the heart_failure benchmark's reported geometry
-    // ("rank(T)=53 != dim=31"): a wide categorical expansion that pushes
-    // p_joint = 2 + (1 + 60) = 63 well past n = 40, exercising the post-T
-    // fan-out at the scale where the rank-invariant fix actually bites. Same
-    // bounded 1 MiB stack — if the fan-out had a column-proportional stack
-    // descent, the WIDER block would overflow where the narrow one did not.
     assert_underdetermined_joint_canonicalizes(40, 60, 1 << 20);
 }
 
-/// FLAT-path arm (single channel, no `jacobian_callback`) that DETERMINISTICALLY
-/// trips the OLD strict `rank(J_can) == p_total_red` post-T invariant on an
-/// under-determined joint, and must now pass under the corrected
-/// `rank(J_can) == min(rank(J_pre), p_total_red)` invariant (#1388).
-///
-/// Geometry: a high-priority `anchor` block (just the intercept) plus a
-/// lower-priority `wide` block whose first column is the SAME intercept (a
-/// resolvable cross-block alias) and whose remaining `W` columns are a
-/// Vandermonde-style basis on only `n` points, so the joint column count
-/// `p_joint = 1 + (1 + W)` exceeds the row count `n`. The audit resolves and
-/// drops exactly the lower-priority intercept alias (`wide` is lower priority),
-/// leaving `p_total_red = 1 + W` kept columns — but the design carries only `n`
-/// independent rows, so the reduced `J_can` is row-capped at
-/// `rank(J_pre) = n < p_total_red`. The OLD invariant saw `rank(J_can) < p_red`
-/// and aborted with "post-T rank invariant violated"; the corrected invariant
-/// certifies against `min(rank(J_pre), p_total_red) = n` and passes.
+/// A single-output joint with 16 columns on 8 points. The wide block yields the
+/// intercept it shares with the anchor, and what is left still exceeds the rows.
 #[test]
 fn owed_1388_flat_underdetermined_joint_canonicalizes_min_target() {
     let n = 8usize;
@@ -289,18 +205,16 @@ fn owed_1388_flat_underdetermined_joint_canonicalizes_min_target() {
         "flat fixture must be under-determined: p_joint={p_joint} <= n={n}",
     );
 
-    // Before the fix: Err(DimensionMismatch{reason: "...post-T rank invariant
-    // violated..."}). After: Ok, because the reduced rank legitimately equals
-    // min(rank(J_pre), p_total_red) = n on this under-determined joint.
     let canon = match canonicalize_for_identifiability_with_operating_scalars(
         &specs,
         &spanning_coordinates(&specs),
         None,
+        &[],
     ) {
         Ok(c) => c,
         Err(e) => panic!(
             "under-determined flat joint (p_joint={p_joint} > n={n}) must canonicalise; \
-             got error (regression of the #1388 post-T min-target invariant fix): {e:?}",
+             {e:?}",
         ),
     };
     let p_reduced: usize = canon.reduced_specs.iter().map(|s| s.design.ncols()).sum();

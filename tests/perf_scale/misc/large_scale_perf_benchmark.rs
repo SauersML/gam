@@ -23,7 +23,7 @@ use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
 };
 use ndarray::Array2;
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::TAU;
 use std::time::Instant;
 
 fn cylinder_data(n: usize) -> gam::data::EncodedDataset {
@@ -58,8 +58,8 @@ fn bc_1d_data(n: usize) -> gam::data::EncodedDataset {
     let rows: Vec<StringRecord> = (0..n)
         .map(|i| {
             let x = (i as f64) / (n as f64 - 1.0);
-            // function with zero at x=0 (the BC anchor)
-            let y = x * (1.0 - x) * (1.0 + 0.5 * (PI * x).sin());
+            // Zero and flat at both ends, as `bc=anchored` makes the curve.
+            let y = 16.0 * (x * (1.0 - x)).powi(2);
             StringRecord::from(vec![x.to_string(), y.to_string()])
         })
         .collect();

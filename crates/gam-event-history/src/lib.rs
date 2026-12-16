@@ -20,34 +20,29 @@ mod covariance;
 mod family;
 mod forecast;
 mod formula;
-pub mod joint;
 mod marginal;
 mod posterior;
 mod predictor;
 mod preserve;
 mod scalar;
 mod static_state;
+mod window;
 
 pub use cohort::{
     CohortNodes, CovariateCells, CovariateSegment, CovariateValue, Event, EventHistoryCohort,
-    EventHistoryError, MarkKind, SubjectHistory, SubjectNodes, code_covariate_value,
+    EventHistoryError, MarkKind, MeasuredUnit, Reading, SubjectHistory, SubjectNodes, code_covariate_value,
     mark_index_of, observed_mark_vocabulary, resolve_mark_vocabulary,
 };
 pub use covariance::{effective_rank, temporal_covariance};
 pub use family::{
-    DecisionIntegral, EventHistoryFamily, EventHistoryFit, QuadratureCertificate, RankStep,
+    DecisionIntegral, EventHistoryFamily, EventHistoryFit, QuadratureCertificate, RankOutcome, RankStep,
     RefinementCheck, RiskSetCentring, UnresolvedGrowth, fit_event_history_formulas,
 };
 pub use forecast::{
-    Forecast, ForecastRequest, FutureSegment, HistoryForecastRequest, PopulationForecastRequest,
-    SmoothedLatentState, SpellPit, forecast, forecast_history, latent_state, pit_uniform_distance,
-    population_forecast, posterior_predictive_forecast, posterior_predictive_forecast_history,
-    posterior_predictive_population_forecast, predictive_pit, baseline_log_rates,
-    predictor_forecast_history, predictor_population_forecast,
-    predictor_posterior_predictive_forecast_history,
+    Forecast, ForecastRequest, FutureSegment, PopulationForecastRequest, SmoothedLatentState, SpellPit,
+    pit_uniform_distance,
 };
-pub use posterior::PosteriorPredictiveForecast;
-pub use predictor::EventHistoryPredictor;
+pub use predictor::{EVENT_HISTORY_MODEL_KIND, EventHistoryPredictor};
 pub use preserve::{ReferenceGrid, ReferenceStrata};
 
 #[cfg(test)]

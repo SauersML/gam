@@ -1,38 +1,19 @@
 use super::*;
+use crate::text_table::TextTable;
 
 use gam_predict::partial_effect::{
     PartialDependenceGrid, encode_labelled_grid, partial_effect, partial_effect_table,
 };
 
-fn read_labelled_grid(path: &Path) -> Result<(Vec<String>, Vec<Vec<String>>), String> {
-    let mut reader = csv::Reader::from_path(path)
-        .map_err(|e| format!("failed to read grid csv '{}': {e}", path.display()))?;
-    let header = reader
-        .headers()
-        .map_err(|e| format!("failed to read grid csv header '{}': {e}", path.display()))?
-        .iter()
-        .map(|name| name.trim().to_string())
-        .collect();
-    let rows = reader
-        .records()
-        .map(|record| {
-            record
-                .map(|record| record.iter().map(str::to_string).collect())
-                .map_err(|e| format!("failed to read grid csv '{}': {e}", path.display()))
-        })
-        .collect::<Result<_, _>>()?;
-    Ok((header, rows))
-}
-
 pub(crate) fn run_partial_effect(args: PartialEffectArgs) -> CliResult<()> {
-    reject_multinomial_model(&args.model, "partial-effect")?;
+    refuse_multi_output_model(&args.model, "partial-effect")?;
     let model = SavedModel::load_from_path(&args.model)?;
     let grid = match &args.grid {
         None => PartialDependenceGrid::TrainingRange {
             n_points: args.n_points,
         },
         Some(path) => {
-            let (header, rows) = read_labelled_grid(path)?;
+            let labelled = TextTable::read(path)?;
             // The default grid's table names the term's axes and their levels,
             // which the labelled grid is encoded against.
             let axes = partial_effect_table(
@@ -40,7 +21,11 @@ pub(crate) fn run_partial_effect(args: PartialEffectArgs) -> CliResult<()> {
                 &args.term,
                 PartialDependenceGrid::TrainingRange { n_points: 2 },
             )?;
-            PartialDependenceGrid::Explicit(encode_labelled_grid(&axes, &header, &rows)?)
+            PartialDependenceGrid::Explicit(encode_labelled_grid(
+                &axes,
+                &labelled.headers,
+                &labelled.rows,
+            )?)
         }
     };
     let effect = partial_effect(&model, &args.term, grid, args.level)?;

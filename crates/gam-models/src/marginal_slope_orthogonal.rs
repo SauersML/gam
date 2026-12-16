@@ -248,16 +248,13 @@ fn row_scale_by_pilot_slope(
 }
 
 /// Residualize the influence columns `Z_infl` against the caller's protected
-/// design span `M` in the rigid-pilot row metric `W` (#461, design §3 — single
-/// source of truth for the BMS and survival absorbed blocks):
+/// design span `M` in the rigid-pilot row metric `W` (#461, design §3):
 ///
 ///   Z̃ = Z − M·(MᵀWM)⁺·MᵀW·Z.
 ///
-/// Survival passes the marginal design only, deliberately keeping the
-/// slope-aligned component so the absorber soaks the leakage direction that
-/// would otherwise manufacture spurious `β(x)` heterogeneity; BMS passes the
-/// stacked marginal + slope design `[M | G]`. `W` is the PIRLS
-/// row inner product at the rigid pilot, so the resulting orthogonality
+/// The Bernoulli marginal-slope fit passes the stacked marginal + slope design
+/// `[M | G]`. `W` is the PIRLS row inner product at the rigid pilot, so the
+/// resulting orthogonality
 /// `MᵀW Z̃ ≈ 0` holds in the same metric the penalized joint solve sees, not
 /// merely in the Euclidean sense.
 ///
@@ -342,12 +339,7 @@ pub(crate) fn residualize_influence_columns(
     Ok(z_infl - &projection)
 }
 
-/// The full §3 absorbed-block projection from the raw score-influence Jacobian —
-/// the single shared entry point for both families.
-///
-/// Performs the entire sequence, so neither BMS (widened marginal design) nor
-/// survival (dedicated η₁ channel) inlines any of it and both get byte-identical
-/// numerics:
+/// The full §3 absorbed-block projection from the raw score-influence Jacobian:
 ///
 ///  1. build the realized leakage directions `Z_infl = diag(s_f·β̂₀)·J`
 ///     ([`influence_block_design`]),
@@ -358,11 +350,8 @@ pub(crate) fn residualize_influence_columns(
 ///
 /// Returns `Err` if the weighted marginal Gram cannot be pseudo-inverted or the
 /// residualized columns are not all finite (e.g. a non-finite pilot slope or row
-/// metric propagated through) — the guards are baked in so neither call site
-/// repeats them. The math is shared; the families differ in the protected span
-/// they pass as `marginal_design` (BMS passes `[M | G]`, survival passes `M`)
-/// and in how they install the returned `Z̃` (BMS widens `[M | Z̃]`; survival
-/// adds a dedicated additive η₁ channel).
+/// metric propagated through). The caller widens its marginal design by the
+/// returned `Z̃`, `[M | Z̃]`.
 ///
 /// `raw_jac` is the bare `n × p₁` score-influence Jacobian (`∂z/∂θ₁`) — i.e.
 /// the value carried by the spec's `score_influence_jacobian` field — which

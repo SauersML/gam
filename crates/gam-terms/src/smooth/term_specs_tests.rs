@@ -1590,78 +1590,6 @@ mod frozen_factor_level_collection_tests {
 }
 
 #[cfg(test)]
-mod operator_chart_tests {
-    use super::{charted_operator, operator_chart_scale};
-    use ndarray::Array2;
-
-    /// A well-scaled operator is not charted at all, and its Gram is the same
-    /// arithmetic it was before #3430 — bit for bit, not to a tolerance. The
-    /// chart is a branch, so this is a property of the code and not of the data
-    /// it happened to be given: `scale == 1.0` selects the unscaled Gram.
-    #[test]
-    fn a_representable_operator_is_left_uncharted_and_its_gram_is_bit_identical() {
-        let operator = Array2::from_shape_fn((5, 3), |(row, col)| {
-            ((row + 1) as f64).sqrt() - 0.25 * col as f64
-        });
-        assert_eq!(operator_chart_scale(&operator), 1.0);
-        let factor = charted_operator(&operator);
-        let charted = factor.t().dot(&factor);
-        let plain = operator.t().dot(&operator);
-        for (a, b) in charted.iter().zip(plain.iter()) {
-            assert_eq!(a.to_bits(), b.to_bits(), "charted {a} vs unscaled {b}");
-        }
-        // The floor is exactly where the square stops being a normal f64, so an
-        // operator sitting on it is still uncharted and one just below it is not.
-        let floor = f64::MIN_POSITIVE.sqrt();
-        assert_eq!(operator_chart_scale(&Array2::from_elem((2, 2), floor)), 1.0);
-        assert!(operator_chart_scale(&Array2::from_elem((2, 2), floor / 2.0)) > 1.0);
-        // An exactly zero operator has an exactly zero Gram at every scale.
-        assert_eq!(operator_chart_scale(&Array2::<f64>::zeros((2, 2))), 1.0);
-    }
-
-    /// Below the floor the plain Gram is EXACTLY zero — the state that made the
-    /// penalty a dropped zero matrix and refused the trial (#3430) — while the
-    /// charted Gram carries the same normalized penalty. The reference is the
-    /// SAME operator written at a magnitude f64 can square, so the assertion is
-    /// against the exact answer and not against the charted path's own output.
-    #[test]
-    fn an_underflowing_operator_keeps_its_normalized_penalty_3430() {
-        let shape = |(row, col): (usize, usize)| ((row + 1) as f64).sqrt() - 0.25 * col as f64;
-        let tiny = Array2::from_shape_fn((5, 3), shape).mapv(|value| value * 1.0e-170);
-        let plain = tiny.t().dot(&tiny);
-        assert!(
-            plain.iter().all(|value| *value == 0.0),
-            "the fixture must reproduce the underflow it exists for: {plain:?}"
-        );
-        let factor = charted_operator(&tiny);
-        let charted = factor.t().dot(&factor);
-        let norm = charted.iter().map(|v| v * v).sum::<f64>().sqrt();
-        assert!(
-            norm.is_finite() && norm > 0.0,
-            "the charted Gram must be representable, got norm {norm}"
-        );
-        let reference = Array2::from_shape_fn((5, 3), shape);
-        let reference_gram = reference.t().dot(&reference);
-        let reference_norm = reference_gram.iter().map(|v| v * v).sum::<f64>().sqrt();
-        // Every fixture entry is positive, so the Gram sums nothing that
-        // cancels: each entry carries the two roundings of `value * 1.0e-170`,
-        // the product's own, and the five-term summation's, and the norm adds
-        // the same again. Thirty-two units of the last place is that budget with
-        // room, and is a rounding allowance rather than a slackened bar — the
-        // charted and exact normalized penalties are the SAME matrix.
-        for (charted_entry, reference_entry) in charted.iter().zip(reference_gram.iter()) {
-            let left = charted_entry / norm;
-            let right = reference_entry / reference_norm;
-            assert!(right > 0.0, "fixture entry must be positive, got {right}");
-            assert!(
-                (left - right).abs() <= 32.0 * f64::EPSILON * right,
-                "normalized penalty entry {left} does not match the exact {right}"
-            );
-        }
-    }
-}
-
-#[cfg(test)]
 mod declared_joint_unpenalized_dim_tests {
     use super::{
         ActivePenalty, ActivePenaltyInfo, PenaltySource, declared_joint_unpenalized_dim,
@@ -1780,5 +1708,59 @@ mod declared_joint_unpenalized_dim_tests {
     fn a_term_with_no_penalty_is_wholly_unpenalized() {
         assert_eq!(declared_joint_unpenalized_dim(4, &[]), 4);
         assert_eq!(declared_joint_unpenalized_dim(0, &[]), 0);
+    }
+}
+
+#[cfg(test)]
+mod level_design_tests {
+    use super::*;
+    use crate::smooth::apply_smooth_transform_to_design;
+
+    /// Every per-level design is the row-wise product of the contrast row of the
+    /// row's level with the marginal row, whichever way it is stored, and so is
+    /// its product with a coefficient transform. The level codes include a
+    /// negative zero and a level no curve knows.
+    #[test]
+    fn a_level_design_is_the_row_wise_contrast_product() {
+        let (n, p) = (90, 3);
+        let base = Array2::from_shape_fn((n, p), |(i, j)| ((i * 7 + j * 5) % 11) as f64 - 4.0);
+        for n_levels in [2usize, 12] {
+            let levels: Vec<u64> = (0..n_levels).map(|level| (level as f64).to_bits()).collect();
+            let codes = Array1::from_shape_fn(n, |i| match i % (n_levels + 1) {
+                0 => -0.0,
+                code => code as f64,
+            });
+            let row_levels = level_indices(codes.view(), &levels);
+            let helmert = orthonormal_helmert_contrasts(n_levels);
+            for contrasts in [Array2::eye(n_levels), helmert] {
+                let dense = Array2::from_shape_fn((n, p * contrasts.ncols()), |(i, column)| {
+                    let level = i % (n_levels + 1);
+                    if level == n_levels {
+                        return 0.0;
+                    }
+                    contrasts[[level, column / p]] * base[[i, column % p]]
+                });
+                let design = level_contrast_design(base.view(), &row_levels, contrasts.view());
+                assert_eq!(design.to_dense(), dense);
+                let filled = dense.iter().filter(|value| **value != 0.0).count();
+                if filled as f64 > BLOCK_SPARSE_MAX_DENSITY * dense.len() as f64 {
+                    assert!(design.as_sparse().is_none());
+                }
+            }
+            // One curve, seen at the rows of one level: its transform keeps the
+            // empty rows empty and is stored sparse with them.
+            let one = level_indices(codes.view(), &levels[1..2]);
+            let design = level_contrast_design(base.view(), &one, Array2::eye(1).view());
+            let transform = Array2::from_shape_fn((p, 2), |(i, j)| (i as f64 - 1.0) * (j as f64 + 0.5));
+            let expected = design.to_dense().dot(&transform);
+            let sparse = design.as_sparse().is_some();
+            assert_eq!(sparse, n_levels == 12);
+            let product = apply_smooth_transform_to_design(design, &transform, "level curve")
+                .expect("transform applies");
+            assert_eq!(product.as_sparse().is_some(), sparse);
+            for (got, want) in product.to_dense().iter().zip(&expected) {
+                assert!((got - want).abs() < 1e-12, "{got} against {want}");
+            }
+        }
     }
 }

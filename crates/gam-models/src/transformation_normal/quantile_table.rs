@@ -97,7 +97,10 @@ const HERMITE_MONOTONE_SLOPE_BOUND: f64 = 3.0;
 ///
 /// Invariants, all checked by [`CtnTransformTable::new`]:
 /// * `grid_y` has `g ≥ 2` finite, strictly increasing entries;
-/// * `h` is `n × g` and strictly increasing along every row;
+/// * `h` is `n × g` and never falls along a row. It may stand still: where the
+///   shape coordinates are zero only the monotonicity floor is left, and over a
+///   narrow cell that is less than a rounding. Such a cell has probability zero
+///   and no latent value falls inside it;
 /// * `h_prime` is `n × g`, finite and strictly positive everywhere.
 ///
 /// Together these make [`CtnTransformTable::invert`] a total, strictly
@@ -166,9 +169,9 @@ impl CtnTransformTable {
                         h[[i, k]]
                     ));
                 }
-                if k > 0 && !(h[[i, k]] > h[[i, k - 1]]) {
+                if k > 0 && h[[i, k]] < h[[i, k - 1]] {
                     return Err(format!(
-                        "CTN transform table row {i} is not strictly increasing between nodes \
+                        "CTN transform table row {i} falls between nodes \
                          {} and {k}: {:.17e} -> {:.17e}",
                         k - 1,
                         h[[i, k - 1]],
@@ -959,13 +962,27 @@ mod tests {
     }
 
     #[test]
-    fn a_non_monotone_row_is_refused() {
+    fn a_falling_row_is_refused() {
         let grid_y = Array1::from_vec(vec![0.0, 1.0, 2.0]);
-        let h = Array2::from_shape_vec((1, 3), vec![0.0, 0.5, 0.5]).expect("shape");
+        let h = Array2::from_shape_vec((1, 3), vec![0.0, 0.5, 0.4]).expect("shape");
         let h_prime = Array2::from_elem((1, 3), 1.0);
         let error =
-            CtnTransformTable::new(grid_y, h, h_prime).expect_err("a flat row must be refused");
-        assert!(error.contains("strictly increasing"), "{error}");
+            CtnTransformTable::new(grid_y, h, h_prime).expect_err("a falling row must be refused");
+        assert!(error.contains("falls between"), "{error}");
+    }
+
+    #[test]
+    fn a_flat_cell_holds_no_probability_and_no_quantile() {
+        // `h` rises by 1 over `[0, 1]`, stands still over `[1, 3]`, then rises by 1.
+        let grid_y = Array1::from_vec(vec![0.0, 1.0, 3.0, 4.0]);
+        let h = Array2::from_shape_vec((1, 4), vec![-1.0, 0.0, 0.0, 1.0]).expect("shape");
+        let table = CtnTransformTable::new(grid_y, h, Array2::from_elem((1, 4), 1.0)).expect("table");
+        assert!((table.invert(0, -0.5) - 0.5).abs() < 1e-12);
+        assert!((table.invert(0, 0.5) - 3.5).abs() < 1e-12);
+        assert_eq!((table.evaluate(0, 1.5), table.evaluate(0, 2.5)), (0.0, 0.0));
+        // The law is symmetric about 2.
+        let mean = table.predictive_quadrature().expect("quadrature").mean(0);
+        assert!((mean - 2.0).abs() < 1e-12, "{mean}");
     }
 
     #[test]

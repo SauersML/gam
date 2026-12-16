@@ -32,14 +32,13 @@ pub struct CollocationOperatorMatrices {
     pub d0: Array2<f64>,
     pub d1: Array2<f64>,
     pub d2: Array2<f64>,
-    /// Gram `D₃ᵀD₃` of the collocated third-derivative operator
-    /// `∂³φ/∂x_a∂x_b∂x_c`, in the same coefficient chart as `d0`–`d2`
-    /// (identifiability-projected, intercept-padded). It is accumulated in closed
-    /// form rather than materializing the `points·d³`-row operator, and is
-    /// present exactly when the kernel admits the third-order operator penalty
+    /// Energy factor of the collocated third-derivative operator `D₃ = ∂³φ/∂x_a∂x_b∂x_c`, in the
+    /// same coefficient chart as `d0`–`d2` (identifiability-projected, intercept-padded): the
+    /// triangular `R` with `RᵀR = D₃ᵀD₃`, not the operator's `C(d+2, 3)` rows per point.
+    /// Present exactly when the kernel admits the third-order operator penalty
     /// (Matérn with ν ≥ 5/2 under either metric, [`MaternNu::admits_third_order_operator`]).
     /// `None` for Duchon.
-    pub third_order_gram: Option<Array2<f64>>,
+    pub d3: Option<Array2<f64>>,
     pub collocation_points: Array2<f64>,
     /// Kernel-constraint nullspace transform `Z` applied internally to the
     /// raw kernel-basis K×K operator matrices (Some for Duchon, None for
@@ -55,6 +54,9 @@ pub struct CollocationOperatorMatrices {
     /// that replace a quadrature must be scaled by `α²` to sit in the same
     /// chart. `1.0` for Matérn and for every un-amplified kernel.
     pub kernel_amplification: f64,
+    /// `d1` and `d3` of a Matérn kernel are the operators times `exp(decay)`: they leave out the
+    /// decay to the nearest center, which can be too small for `f64`. Zero for Duchon.
+    pub decay: f64,
 }
 
 #[derive(Debug, Clone)]

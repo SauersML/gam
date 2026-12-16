@@ -43,5 +43,5 @@ fn a_transformation_normal_model_predicts_its_posterior_mean_and_its_quantiles()
     assert!(!band.contains_key("std_error") && !band.contains_key("mean_lower"), "{band:?}");
 
     let refusal = predict(&["--uncertainty"]).expect_err("the spread of the mean is not known");
-    assert!(refusal.contains("no response-scale standard error"), "{refusal}");
+    assert!(refusal.contains("no interval for the mean"), "{refusal}");
 }

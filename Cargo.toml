@@ -101,11 +101,6 @@ libm = "0.2.16"
 cudarc.workspace = true
 
 [[bench]]
-name = "closed_form_criterion"
-path = "bench/cargo_benches/closed_form_criterion.rs"
-harness = false
-
-[[bench]]
 name = "spatial_basis_construction"
 path = "bench/cargo_benches/spatial_basis_construction.rs"
 harness = false

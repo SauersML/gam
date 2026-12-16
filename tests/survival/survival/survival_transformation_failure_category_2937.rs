@@ -7,15 +7,17 @@
 //! `variant=FitFailure::Unclassified category=Unclassified` with the message
 //! "REML smoothing optimization failed to converge: survival transformation
 //! smoothing-parameter selection (dim=3): ...". The outer search's
-//! `EstimationError` now reaches the boundary whole, so the class names
-//! convergence and the message is the engine's.
+//! `EstimationError` now reaches the boundary whole, so the class names where the
+//! search stopped and the message is the engine's.
 //!
 //! The fixture needs a fit without an optimum. Every row has its event, at a time
 //! whose logarithm is `x` itself, so a baseline that rises as `c·log t` and a slope
 //! `−c` of `x` give all rows the same cumulative hazard. The likelihood then grows
 //! as `n·log c` for ever. Neither penalty holds it back: a straight line in `log t`
 //! is not rough, and the slope of `x` is not penalized. With `s(x, k=8)`, which this
-//! test used before, every direction is penalized and the fit has an optimum. The pin
+//! test used before, every direction is penalized and the fit has an optimum. The
+//! first point of the search already has no curvature left along that direction, so
+//! the search is refused at its start and the category is `StartupSeeds`. The pin
 //! names the category, the typed variant and the route's own words, not one
 //! verdict's text.
 
@@ -57,13 +59,13 @@ fn survival_transformation_search_failure_raises_its_category_2937() {
     );
     assert_eq!(
         error.failure_category(),
-        FailureCategory::Convergence,
+        FailureCategory::StartupSeeds,
         "{error}"
     );
-    assert!(
-        error.variant_name().starts_with("EstimationError::"),
-        "the engine error must reach the boundary typed, got {}",
-        error.variant_name()
+    assert_eq!(
+        error.variant_name(),
+        "EstimationError::StartupSeedsRefused",
+        "the engine error must reach the boundary typed"
     );
     assert!(
         error.to_string().contains("survival transformation"),
