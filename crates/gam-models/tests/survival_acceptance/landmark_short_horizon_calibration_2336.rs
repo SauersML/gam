@@ -90,12 +90,20 @@ fn lower_quantile(p: f64) -> f64 {
     0.5 * (low + high)
 }
 
-/// Check the predicted risks at the three horizons and at the times near 0.
-fn check_risks(name: &str, cohort: &Cohort, config: &FitConfig) {
+/// A fit whose posterior gives means and standard errors.
+fn fitted(name: &str, cohort: &Cohort, config: &FitConfig) -> FittedModel {
     let payload = fit_formula_to_payload(FORMULA.to_string(), &cohort.data, config)
         .unwrap_or_else(|error| panic!("{name}: {error}"));
+    let fit = payload.fit_result.as_ref().expect("a fit");
+    fit.require_posterior_mean("the landmark fit")
+        .unwrap_or_else(|error| panic!("{name}: no usable posterior: {error}"));
+    FittedModel::from_payload(payload)
+}
+
+/// Check the predicted risks at the three horizons and at the times near 0.
+fn check_risks(name: &str, cohort: &Cohort, config: &FitConfig) {
+    let model = fitted(name, cohort, config);
     let probit = config.survival_likelihood.as_deref() == Some("marginal-slope");
-    let model = FittedModel::from_payload(payload);
     let hazards = predict_at(&model, &cohort.data, Some(&TIMES)).cumulative_hazard;
     let mean = |f: &dyn Fn(f64) -> f64| hazards.mapv(f).sum_axis(Axis(0)) / N as f64;
     let survival = mean(&|hazard| (-hazard).exp());
@@ -141,27 +149,21 @@ fn landmark_transformation_reference_is_calibrated_at_short_horizons_2336() {
     check_risks("transformation", &cohort(0.0), &config);
 }
 
-/// With an entry just after 0 the same fit ends on a boundary, where its posterior is improper and
-/// the approximation for a boundary is refused (#979). The model is saved with that reason. It
-/// predicts from its coefficients and refuses posterior means.
+/// An entry at 1e-6 instead of 0 hardly changes what is observed, so it must hardly change the
+/// fit. As delayed entry this cohort once ended on a boundary without a usable posterior.
 #[test]
-fn landmark_delayed_entry_boundary_mode_is_saved_with_its_decline_2336() {
+fn landmark_entry_just_after_the_origin_fits_like_entry_at_the_origin_2336() {
     install();
-    let cohort = cohort(1e-6);
-    let payload = fit_formula_to_payload(FORMULA.to_string(), &cohort.data, &marginal_slope())
-        .unwrap_or_else(|error| panic!("the fit is not saved: {error}"));
-    let fit = payload.fit_result.as_ref().expect("a fit");
-    let decline = fit.posterior_moment_decline().expect("a reason");
-    let summary = decline.summary();
-    assert!(summary.contains("no boundary-mode approximation"), "{summary}");
-    let refusal = decline.boundary_approximation_refusal.as_ref().expect("a refusal");
-    let certificate = refusal.certificate.as_ref().expect("a certificate");
-    let range = certificate.tolerance..=1.0;
-    let mass = certificate.overturn_tail_mass;
-    assert!(mass != certificate.tolerance && range.contains(&mass), "{mass} in {range:?}");
-    assert!(refusal.reason.contains("not certified"), "{refusal}");
-    assert!(fit.require_posterior_mean("survival posterior mean").is_err());
-    let model = FittedModel::from_payload(payload);
-    let hazards = predict_at(&model, &cohort.data, Some(&TIMES[6..])).cumulative_hazard;
-    assert!(hazards.iter().all(|hazard| hazard.is_finite() && *hazard >= 0.0));
+    let origin = cohort(0.0);
+    let [at, after] = [&origin, &cohort(1e-6)].map(|cohort| {
+        let model = fitted("marginal slope", cohort, &marginal_slope());
+        let hazards = predict_at(&model, &cohort.data, Some(&TIMES[6..])).cumulative_hazard;
+        hazards.mapv(|hazard| -(-hazard).exp_m1()).sum_axis(Axis(0))
+    });
+    for ((time, at), after) in TIMES[6..].iter().zip(&at).zip(&after) {
+        let moved = (after / at - 1.0).abs();
+        // A hundredth of the relative standard error that the events allow.
+        let allowed = 0.01 / origin.observed(*time).1.sqrt();
+        assert!(moved <= allowed, "the risk by {time} moves by {moved:.2e}, over {allowed:.2e}");
+    }
 }
