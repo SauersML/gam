@@ -2702,7 +2702,9 @@ fn finish_adaptive_spatial_fit(
 /// ([`gam_terms::smooth::needed_internal_knots`]). For a tensor smooth the
 /// residuals have to follow the columns that `proposed` adds. A term that
 /// neither question covers is always worth a refit, and so is one whose larger
-/// basis cannot be built: the refit then says why and `result` stands.
+/// basis cannot be built: the refit then says why and `result` stands. None is
+/// worth one where `result` meets the data already
+/// ([`gam_terms::smooth::WorkingData::is_met_by`]).
 fn wants_refinement(
     result: &StandardFitResult,
     basis: &gam_terms::smooth::SmoothBasisSpec,
@@ -2710,6 +2712,24 @@ fn wants_refinement(
     data: &Dataset,
     proposed: &AdaptiveResolution,
 ) -> bool {
+    let Some(mode) = result.fit.artifacts.pirls.as_ref() else {
+        return true;
+    };
+    let columns = result.design.column_layout().smooth_ranges[term].1.clone();
+    let mut own = Array1::<f64>::zeros(result.fit.beta.len());
+    own.slice_mut(s![columns.clone()]).assign(&result.fit.beta.slice(s![columns]));
+    let missed = &mode.solveworking_response - &mode.final_eta;
+    let response = result.design.design.apply(&own) + &missed;
+    let working = gam_terms::smooth::WorkingData {
+        response: response.view(),
+        weights: mode.solveweights.view(),
+        // An estimated scale still holds the signal that this basis is too small for, so
+        // every size profiles its own. The weights' own estimate is a constant factor.
+        scale: (!result.fit.likelihood_scale.wald_scale_is_estimated()).then_some(1.0),
+    };
+    if working.is_met_by((&missed * &missed).dot(&mode.solveweights)) {
+        return false;
+    }
     let next = match proposed {
         AdaptiveResolution::InternalKnots(next) => *next,
         AdaptiveResolution::TensorIntervals(_) => {
@@ -2727,21 +2747,6 @@ fn wants_refinement(
         AdaptiveResolution::Centers(_)
         | AdaptiveResolution::PeriodicBasis(_)
         | AdaptiveResolution::HarmonicDegree(_) => return true,
-    };
-    let Some(mode) = result.fit.artifacts.pirls.as_ref() else {
-        return true;
-    };
-    let columns = result.design.column_layout().smooth_ranges[term].1.clone();
-    let mut own = Array1::<f64>::zeros(result.fit.beta.len());
-    own.slice_mut(s![columns.clone()]).assign(&result.fit.beta.slice(s![columns]));
-    let response =
-        result.design.design.apply(&own) + &mode.solveworking_response - &mode.final_eta;
-    let working = gam_terms::smooth::WorkingData {
-        response: response.view(),
-        weights: mode.solveweights.view(),
-        // An estimated scale still holds the signal that this basis is too small for, so
-        // every size profiles its own. The weights' own estimate is a constant factor.
-        scale: (!result.fit.likelihood_scale.wald_scale_is_estimated()).then_some(1.0),
     };
     let needed =
         gam_terms::smooth::needed_internal_knots(basis, data.values.view(), next, &working);
@@ -3220,6 +3225,13 @@ mod adaptive_spatial_resolution_tests {
         let noise = |i: i32| if i % 2 == 0 { 0.3 } else { -0.3 };
         assert_eq!(wanted("y ~ s(x)", None, noise, |x, _| 2.0 * x), [false]);
         assert_eq!(wanted("y ~ s(x)", None, noise, |x, _| (60.0 * x).sin()), [true]);
+        // Without noise a larger basis is better for ever, but no reason to refit.
+        assert_eq!(wanted("y ~ s(x)", None, |_| 0.0, |x, _| (6.0 * x).sin()), [false]);
+        // Both ends are flat.
+        let flat = "y ~ s(x, bc=clamped)";
+        assert_eq!(wanted(flat, None, noise, |_, _| 1.0), [false]);
+        let turn = std::f64::consts::TAU;
+        assert_eq!(wanted(flat, None, noise, |x, _| (turn * 10.0 * x).cos()), [true]);
     }
 
     /// The same for a tensor smooth, split by split: a wave along `z` asks for a
