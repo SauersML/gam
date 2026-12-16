@@ -77,8 +77,9 @@ fn build_survival_frame() -> gam::data::EncodedDataset {
 
 /// Assert the minted transformation-survival fit exposes a well-formed
 /// conditional covariance both on `covariance_conditional` (what the persisted
-/// payload carries to disk) and through `beta_covariance()` (the accessor the
-/// prediction's coefficient law reads).
+/// payload carries to disk) and through `beta_covariance()` (the exact accessor
+/// `select_survival_prediction_covariance` consults at predict time — see
+/// survival/predict.rs).
 fn assert_fit_serves_conditional_covariance(
     fit: &gam::solver::estimate::UnifiedFitResult,
     label: &str,
@@ -100,7 +101,7 @@ fn assert_fit_serves_conditional_covariance(
     );
 
     // (2) The predict-facing accessor returns the SAME matrix: this is the
-    // call the prediction's coefficient law makes
+    // exact call `survival_prediction_posterior_factor` makes
     // (`fit.beta_covariance()`), so a `Some` here is what stops predict from
     // erroring "fit result does not contain conditional covariance".
     let predict_cov = fit.beta_covariance().unwrap_or_else(|| {

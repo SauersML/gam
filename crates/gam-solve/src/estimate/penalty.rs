@@ -116,13 +116,6 @@ impl ParametricColumnConditioning {
         Self::from_column_indices(x, &unpenalized)
     }
 
-    /// What the criterion of the design as given has over the one on
-    /// [`Self::apply_to_design`]'s. A criterion is minus the log of an integral
-    /// over the coefficients, and `β_orig = M·β_int` with `|M| = Π 1/scale_j`.
-    pub(crate) fn criterion_shift(&self) -> f64 {
-        self.columns.iter().map(|&(_, _, scale)| scale.ln()).sum()
-    }
-
     pub(crate) fn is_active(&self) -> bool {
         !self.columns.is_empty()
     }
@@ -437,7 +430,14 @@ impl ParametricColumnConditioning {
                 .backtransform_penalized_hessian(geometry.penalized_hessian.as_array())
                 .into();
             if let Some(posterior) = geometry.constrained_posterior.as_mut() {
-                posterior.rebase(self);
+                posterior.constraints.a = self.right_multiply_by_m_inv(&posterior.constraints.a);
+                posterior.mode = self.backtransform_beta(&posterior.mode);
+                if let Some((unconstrained_center, correction)) = posterior.available_parts_mut() {
+                    *unconstrained_center = self.backtransform_beta(unconstrained_center);
+                    if let Some(correction) = correction {
+                        correction.lift = self.left_multiply_by_m(&correction.lift);
+                    }
+                }
             }
         }
         if let Some(inf) = result.inference.as_mut() {
@@ -519,6 +519,20 @@ impl ParametricColumnConditioning {
                 .smoothing_correction
                 .take()
                 .map(|cov| self.backtransform_covariance(&cov));
+            // The RETAINED first-order correction `J·Var(ρ)·Jᵀ` is the same kind
+            // of object as the primary one above — a coefficient-space covariance
+            // — and takes the same congruence. It was left in the INTERNAL basis
+            // while every matrix it is contracted against (`weighted_gram`, the
+            // penalized Hessian) was carried to the original one, so
+            // `tr(X'WX · C)` mixed two frames on any conditioned model. The two
+            // corrections are read by different consumers — `model_comparison`'s
+            // WPS corrected EDF and, since #2672, the smooth-term LR reference
+            // d.f. — which is exactly why the primary being mapped did not imply
+            // this one was: nothing pairs them, so nothing compared them (#2672).
+            inf.smoothing_correction_first_order = inf
+                .smoothing_correction_first_order
+                .take()
+                .map(|cov| self.backtransform_covariance(&cov));
             // The unidentified directions are coefficient displacements, so they
             // map like β, `β_orig = M·β_int`: a direction `v` with `X_int·v = 0`
             // becomes `M·v`, and `X_orig·M·v = X_int·v = 0` (#2901 V22).
@@ -527,6 +541,7 @@ impl ParametricColumnConditioning {
             }
             inf.reparam_qs = None;
         }
+        result.constraint_kkt = None;
         // `result.artifacts.pirls` is a self-consistent geometric bundle in the
         // PIRLS internal basis (`x_transformed`, `beta_transformed`,
         // `penalized_hessian_transformed`, and the per-observation
@@ -831,7 +846,7 @@ mod factorized_standard_errors_2960_tests {
             removed_normal_variance: array![[0.2]],
             normal_mean_shift: array![0.1],
             rows: vec![0],
-            walls: gam_problem::LinearInequalityConstraints { a: Array2::zeros((0, 1)), b: Array1::zeros(0) },
+            normal_upper_limits: vec![f64::INFINITY],
         };
 
         // The fixture moves the intercept row: its internal-coordinate

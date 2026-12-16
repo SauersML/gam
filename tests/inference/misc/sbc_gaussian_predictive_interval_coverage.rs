@@ -12,7 +12,7 @@
 //!
 //! Model: `y ~ s(x1) + s(x2)`, family = gaussian (two smooths ⇒ dense standard
 //! path). The predictive interval is requested via
-//! `BandRequest::observation`, giving
+//! `PredictUncertaintyOptions::includeobservation_interval`, giving
 //! `observation_lower/upper = μ̂ ± z·√(Var(μ̂) + σ̂²)`. Coverage sweep: draw a
 //! low-frequency additive truth, fit, then draw a genuinely NEW observation
 //! y_new ~ N(f(x⋆), σ²) at one independent interior point and check it lies
@@ -25,7 +25,9 @@
 use csv::StringRecord;
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
 use gam_models::fit_orchestration::{FitConfig, FitResult, fit_from_formula};
-use gam_predict::{BandRequest, InferenceCovarianceMode, RowTerms, predict_gam_posterior};
+use gam_predict::{
+    InferenceCovarianceMode, PredictUncertaintyOptions, predict_gamwith_uncertainty,
+};
 use gam_test_support::calibration::{CalibrationRng, audit_coverage};
 use ndarray::Array1;
 
@@ -98,31 +100,29 @@ fn predictive_interval(fit: &FitResult, level: f64) -> (Array1<f64>, Array1<f64>
     };
     let design = standard.design.design.clone();
     let n = design.nrows();
+    let beta = standard.fit.beta.view();
     let offset = Array1::<f64>::zeros(n);
     let family = standard
         .fit
         .likelihood_family
         .clone()
         .expect("fit records its likelihood family");
-    let options = BandRequest {
-        level,
-        covariance: InferenceCovarianceMode::SmoothingCorrected,
-        observation: true,
+    let options = PredictUncertaintyOptions {
+        confidence_level: level,
+        covariance_mode: InferenceCovarianceMode::SmoothingCorrected,
+        includeobservation_interval: true,
+        ..PredictUncertaintyOptions::default()
     };
     let result =
-        predict_gam_posterior(
-            design,
-            offset.view(),
-            &family,
-            &standard.fit,
-            Some(&options),
-            RowTerms::default(),
-        )
+        predict_gamwith_uncertainty(design, beta, offset.view(), family, &standard.fit, &options)
             .expect("gaussian predictive-interval prediction");
-    let band = result
-        .observation
+    let lower = result
+        .observation_lower
         .expect("gaussian family exposes a predictive observation interval");
-    (band.lower, band.upper)
+    let upper = result
+        .observation_upper
+        .expect("gaussian family exposes a predictive observation interval");
+    (lower, upper)
 }
 
 #[test]

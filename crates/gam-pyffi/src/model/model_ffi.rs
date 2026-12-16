@@ -1,23 +1,18 @@
-use manifold_pyclasses::{
-    CircleManifold, EuclideanManifold, GrassmannManifold, ProductManifold, SpdManifold,
-    SphereManifold, StiefelManifold, TorusManifold,
-};
-
 use sklearn_metadata::sklearn_fit_metadata;
 
-use survival_prediction::survival_surfaces_into_py;
+use survival_prediction::{
+    CompetingRisksTable, survival_model_class, survival_prediction_into_py,
+};
 
 use gam::families::inference::saved_summary::{
-    compare_saved_models, prediction_model_class_label,
-    saved_model_summary, saved_models_evidence_ratio, scan_introspection, scan_smooth_label,
+    SummaryPayload, compare_saved_models, prediction_model_class_label, saved_model_report_input,
+    saved_model_summary, scan_introspection, scan_smooth_label,
 };
 use gam::families::inference::summary_text::render_summary_text;
 
-use summary_render::{summary_html_escape, summary_render_coefficients_html, summary_render_value};
-
 use survival_surface_io::{survival_chunk_ranges, survival_curve_at, write_survival_csv};
 
-/// How to predict, checked once for the table and the array entry.
+/// How to predict.
 struct PyPredictOptions {
     /// `Some(level)` asks for standard errors and pointwise bounds at that
     /// coverage; `None` asks for point predictions only.
@@ -48,16 +43,6 @@ impl PyPredictOptions {
             observation_interval,
         })
     }
-
-    /// The options as the library's one-value-per-row prediction reads them.
-    fn for_table(&self) -> gam_predict::PredictOptions<'static> {
-        gam_predict::PredictOptions {
-            level: self.interval,
-            covariance_mode: self.covariance_mode,
-            observation_interval: self.observation_interval,
-            ..Default::default()
-        }
-    }
 }
 
 /// Validated, typed fitted model retained by the Python `Model` shell.
@@ -76,14 +61,43 @@ impl PyPredictOptions {
 struct PyFittedModel {
     model: Arc<FittedModel>,
     source: Arc<[u8]>,
-    summary: std::sync::OnceLock<serde_json::Value>,
+    summary: std::sync::OnceLock<(serde_json::Value, Option<Array2<f64>>)>,
 }
 
 impl PyFittedModel {
-    fn compile(py: Python<'_>, model_bytes: Vec<u8>) -> PyResult<Self> {
+    /// The fields of `gamfit.Summary`, with the coefficient covariance apart: it is an array in
+    /// Python, not lists.
+    fn summary_fields(&self) -> PyResult<&(serde_json::Value, Option<Array2<f64>>)> {
+        #[derive(serde::Serialize)]
+        struct Fields {
+            #[serde(flatten)]
+            summary: SummaryPayload,
+            text: String,
+        }
+        if let Some(fields) = self.summary.get() {
+            return Ok(fields);
+        }
+        let mut summary = gam_runtime::parallel::install(|| saved_model_summary(&self.model))
+            .map_err(estimation_error_to_pyerr)?;
+        let covariance = summary.covariance.take();
+        let text = render_summary_text(&summary);
+        let fields = serde_json::to_value(Fields { summary, text }).map_err(|error| {
+            category_error(
+                gam::ErrorCategory::Internal,
+                format!("failed to serialize the summary: {error}"),
+            )
+        })?;
+        Ok(self.summary.get_or_init(|| (fields, covariance)))
+    }
+}
+
+#[pymethods]
+impl PyFittedModel {
+    #[new]
+    fn new(py: Python<'_>, model_bytes: Vec<u8>) -> PyResult<Self> {
         let (model, source) = detach_typed_py_result(
             py,
-            "compile_model",
+            "load_model",
             move || load_model_impl(&model_bytes).map(|model| (model, model_bytes)),
             saved_model_error_to_pyerr,
         )?;
@@ -94,20 +108,13 @@ impl PyFittedModel {
         })
     }
 
-    fn summary_value(&self) -> PyResult<&serde_json::Value> {
-        if let Some(summary) = self.summary.get() {
-            return Ok(summary);
-        }
-        let summary = summary_payload_value(&self.model)?;
-        Ok(self.summary.get_or_init(|| summary))
-    }
-}
-
-#[pymethods]
-impl PyFittedModel {
-    #[new]
-    fn py_new(py: Python<'_>, model_bytes: Vec<u8>) -> PyResult<Self> {
-        Self::compile(py, model_bytes)
+    /// The fields of `gamfit.Summary`.
+    fn summary<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let (fields, covariance) = self.summary_fields()?;
+        let summary = json_value_to_py(py, fields)?.into_bound(py);
+        let covariance = covariance.as_ref().map(|matrix| PyArray2::from_array(py, matrix));
+        summary.set_item("covariance", covariance)?;
+        Ok(summary)
     }
 
     fn __reduce__<'py>(
@@ -142,7 +149,7 @@ impl PyFittedModel {
 
     #[getter]
     fn used_device(&self) -> bool {
-        self.model.payload().used_device()
+        self.model.payload().used_device
     }
 
     /// The columns a prediction reads.
@@ -187,11 +194,55 @@ impl PyFittedModel {
     /// survival"`, `"latent survival"`, `"gaussian location-scale"`,
     /// `"transformation-normal"`, or `"standard"`.
     ///
-    /// Derived from the fitted family state, as the predict payloads and the CLI
-    /// derive it.
+    /// The persisted `model_kind` field is the *coarse* [`ModelKind`] enum,
+    /// which collapses distinct model classes onto a single tag; this label is
+    /// derived from the fitted family state.
     #[getter]
     fn predict_class_name(&self) -> String {
         prediction_model_class_label(&self.model)
+    }
+
+    #[getter]
+    fn is_survival(&self) -> bool {
+        matches!(
+            self.model.payload().family_state,
+            FittedFamily::Survival { .. } | FittedFamily::LatentSurvival { .. }
+        )
+    }
+
+    #[getter]
+    fn is_marginal_slope(&self) -> bool {
+        matches!(
+            prediction_model_class_label(&self.model).as_str(),
+            "bernoulli marginal-slope" | "survival marginal-slope"
+        )
+    }
+
+    #[getter]
+    fn is_transformation_normal(&self) -> bool {
+        matches!(self.model.payload().family_state, FittedFamily::TransformationNormal { .. })
+    }
+
+    /// Whether the response is 0 or 1, so that a prediction is scored as a probability.
+    #[getter]
+    fn binary_response(&self) -> bool {
+        match &self.model.payload().family_state {
+            FittedFamily::LatentBinary { .. } => true,
+            FittedFamily::Standard { likelihood, .. }
+            | FittedFamily::LocationScale { likelihood, .. }
+            | FittedFamily::MarginalSlope { likelihood, .. } => {
+                matches!(likelihood.response, ResponseFamily::Binomial)
+            }
+            FittedFamily::Survival { .. }
+            | FittedFamily::TransformationNormal { .. }
+            | FittedFamily::LatentSurvival { .. } => false,
+        }
+    }
+
+    /// The column of a prediction that holds its point on the response scale.
+    #[getter]
+    fn point_column(&self) -> &'static str {
+        self.model.predict_model_class().point_column()
     }
 }
 
@@ -217,6 +268,27 @@ struct SchemaIssue {
 struct SchemaCheckPayload {
     ok: bool,
     issues: Vec<SchemaIssue>,
+}
+
+struct PredictionPayload {
+    columns: BTreeMap<String, Vec<f64>>,
+    model_class: String,
+    /// The response-scale point column of this class (`PredictModelClass::point_column`).
+    point_column: &'static str,
+    /// The point columns of a joint expectile fit, one per level in increasing order.
+    point_columns: Option<Vec<String>>,
+    /// Inverse-link family kind tag (`identity`, `logit`, `probit`, `log`, ...).
+    family: String,
+    /// The conformal construction that made the interval (#942).
+    interval_method: Option<String>,
+    /// The covariance behind a model-based interval.
+    covariance_source: Option<String>,
+    /// The covariance a posterior-mean point integrates (#2296): conditional on curved
+    /// links, whatever the band uses. `None` for a plug-in point.
+    point_covariance_source: Option<String>,
+    /// What a posterior-mean point is conditional on when the fit withheld its covariance
+    /// (gam#2985): `PointCovarianceProvenance::explain`.
+    point_covariance_note: Option<String>,
 }
 
 /// Typed wire payload for NUTS posterior draws.
@@ -317,58 +389,11 @@ fn build_info(py: Python<'_>) -> PyResult<Py<PyDict>> {
     Ok(info.unbind())
 }
 
-/// Rust-owned typed table used by every named-table Python entry point.
-///
-/// The old boundary accepted `Vec<Vec<String>>`, forcing numeric cells through
-/// Python objects and then reparsing their string representations. This class
-/// owns the canonical `EncodedDataset`. Its sequence protocol renders only a
-/// requested row for the few metadata helpers that still consume text.
+/// The typed table that every entry point with named columns takes from Python.
 #[pyclass(module = "gamfit._rust", name = "_EncodedTable", frozen, skip_from_py_object)]
 #[derive(Clone)]
 struct PyEncodedTable {
     dataset: EncodedDataset,
-}
-
-impl PyEncodedTable {
-    fn require_headers(&self, headers: &[String]) -> Result<(), String> {
-        if self.dataset.headers == headers {
-            Ok(())
-        } else {
-            Err(format!(
-                "encoded table headers {:?} do not match call headers {:?}",
-                self.dataset.headers, headers
-            ))
-        }
-    }
-
-    fn rendered_row(&self, row: usize) -> Result<Vec<String>, String> {
-        if row >= self.dataset.values.nrows() {
-            return Err(format!(
-                "encoded table row {row} is outside 0..{}",
-                self.dataset.values.nrows()
-            ));
-        }
-        self.dataset
-            .schema
-            .columns
-            .iter()
-            .enumerate()
-            .map(|(column, schema)| {
-                let value = self.dataset.values[[row, column]];
-                match schema.kind {
-                    // Legacy table entry points still infer from strings. Mark
-                    // this one lazily-rendered row so numeric-looking labels
-                    // retain their categorical source intent.
-                    ColumnKindTag::Categorical => schema.present_cell_label(value, row).map(
-                        |label| format!("{}{label}", gam::data::CATEGORICAL_CELL_SENTINEL),
-                    ),
-                    // A missing binary cell is refused, not rendered as "1".
-                    ColumnKindTag::Binary => schema.present_cell_label(value, row),
-                    ColumnKindTag::Continuous => Ok(format!("{value:?}")),
-                }
-            })
-            .collect()
-    }
 }
 
 #[pymethods]
@@ -377,16 +402,33 @@ impl PyEncodedTable {
         self.dataset.values.nrows()
     }
 
-    fn __getitem__(&self, index: isize) -> PyResult<Vec<String>> {
-        let n = self.dataset.values.nrows() as isize;
-        let normalized = if index < 0 { index + n } else { index };
-        if normalized < 0 || normalized >= n {
+    /// One row: a label for a factor's cell, a number for any other, `None` for a missing label.
+    fn __getitem__(&self, py: Python<'_>, index: usize) -> PyResult<Vec<PyObject>> {
+        let table = &self.dataset;
+        if index >= table.values.nrows() {
             return Err(pyo3::exceptions::PyIndexError::new_err(format!(
-                "encoded table row index {index} out of range for {n} rows"
+                "row {index} of a table with {} rows",
+                table.values.nrows()
             )));
         }
-        self.rendered_row(normalized as usize)
-            .map_err(py_value_error)
+        table
+            .values
+            .row(index)
+            .iter()
+            .zip(&table.schema.columns)
+            .map(|(&value, column)| {
+                if column.kind != ColumnKindTag::Categorical {
+                    return value.into_py_any(py);
+                }
+                if value.is_nan() {
+                    return Ok(py.None());
+                }
+                column
+                    .present_cell_label(value, index)
+                    .map_err(py_value_error)?
+                    .into_py_any(py)
+            })
+            .collect()
     }
 
     #[getter]
@@ -601,16 +643,42 @@ fn encoded_table_from_arrow(
     Ok(PyEncodedTable { dataset })
 }
 
-/// `source` projected onto the model's input contract and re-encoded against the
-/// saved training schema ([`gam_predict::model_frame::project_to_model_schema`],
-/// the projection `gam predict` applies to a Parquet file). A refused cell is
-/// [`PredictError::Input`] and a missing column or a column of the wrong kind is
-/// [`PredictError::SchemaMismatch`], so each reaches Python as its own class.
-fn dataset_with_model_schema_from_encoded(
-    model: &FittedModel,
-    source: &EncodedDataset,
-) -> Result<EncodedDataset, PredictError> {
-    Ok(gam_predict::model_frame::project_to_model_schema(model, source)?)
+impl PyEncodedTable {
+    /// These rows in the model's training schema, by the projection that `gam predict`
+    /// applies to a Parquet file.
+    fn for_model(
+        &self,
+        py: Python<'_>,
+        model: &FittedModel,
+    ) -> PyResult<EncodedDataset> {
+        py.detach_on_pool(|| project_to_model_schema(model, &self.dataset))
+            .map_err(frame_error_to_pyerr)
+    }
+
+    /// These rows as training data: with the response and the prior weights too.
+    fn training_rows(&self, py: Python<'_>, model: &FittedModel) -> PyResult<EncodedDataset> {
+        py.detach_on_pool(|| {
+            let columns = prediction_consumable_columns(model).map_err(ModelFrameError::Other)?;
+            project_columns_to_model_schema(model, &self.dataset, &columns)
+        })
+        .map_err(frame_error_to_pyerr)
+    }
+
+    /// The first row as the model codes it, by column. It may lack columns of the model.
+    fn first_row(&self, model: &FittedModel) -> Result<BTreeMap<String, f64>, ModelFrameError> {
+        let table = &self.dataset;
+        let mut columns = model.prediction_required_columns().map_err(ModelFrameError::Other)?;
+        columns.retain(|name| table.headers.contains(name));
+        let first = EncodedDataset {
+            headers: table.headers.clone(),
+            values: table.values.slice(s![..table.values.nrows().min(1), ..]).to_owned(),
+            schema: table.schema.clone(),
+            column_kinds: table.column_kinds.clone(),
+        };
+        let row = project_columns_to_model_schema(model, &first, &columns)?;
+        // A table without rows leaves the vector empty, and so the map.
+        Ok(row.headers.into_iter().zip(row.values.iter().copied()).collect())
+    }
 }
 
 fn schema_check_encoded(
@@ -649,19 +717,17 @@ fn schema_check_encoded(
         }
     }
     if issues.is_empty()
-        && let Err(error) = dataset_with_model_schema_from_encoded(model, source)
+        && let Err(error) = project_to_model_schema(model, source)
     {
         let column = match &error {
-            PredictError::Input(gam::data::DataError::InvalidCell { column, .. }) => {
+            ModelFrameError::Input(gam::data::DataError::InvalidCell { column, .. }) => {
                 Some(column.clone())
             }
-            PredictError::Input(_) | PredictError::SchemaMismatch(_) | PredictError::Other(_) => {
-                None
-            }
+            _ => None,
         };
         issues.push(SchemaIssue {
             kind: "schema_error".to_string(),
-            message: String::from(error),
+            message: error.to_string(),
             column,
         });
     }
@@ -671,53 +737,17 @@ fn schema_check_encoded(
     })
 }
 
-/// `values` as a finite, non-empty float matrix; a vector becomes one column.
-#[pyfunction]
-fn numeric_matrix_f64<'py>(
-    py: Python<'py>,
-    values: &Bound<'py, PyAny>,
-    label: &str,
-) -> PyResult<Bound<'py, PyArray2<f64>>> {
-    let kwargs = PyDict::new(py);
-    kwargs.set_item("dtype", "float")?;
-    let mut array = py
-        .import("numpy")?
-        .call_method("asarray", (values,), Some(&kwargs))?;
-    match array.getattr("ndim")?.extract::<usize>()? {
-        1 => array = array.call_method1("reshape", (-1, 1))?,
-        2 => {}
-        _ => {
-            return Err(py_value_error(format!(
-                "{label} must be a 1D or 2D numeric array"
-            )));
-        }
-    }
-    let array = array.cast_into::<PyArray2<f64>>()?;
-    {
-        let values = array.readonly();
-        let values = values.as_array();
-        if values.is_empty() {
-            return Err(py_value_error(format!("{label} cannot be empty")));
-        }
-        if !values.iter().all(|value| value.is_finite()) {
-            return Err(py_value_error(format!(
-                "{label} must contain only finite values"
-            )));
-        }
-    }
-    Ok(array)
-}
-
 #[pyfunction]
 fn extract_row_ids(
-    headers: Vec<String>,
     rows: PyRef<'_, PyEncodedTable>,
     id_column: Option<String>,
 ) -> PyResult<Option<Vec<String>>> {
     let Some(id_column) = id_column else {
         return Ok(None);
     };
-    let index = headers
+    let index = rows
+        .dataset
+        .headers
         .iter()
         .position(|header| header == &id_column)
         .ok_or_else(|| {
@@ -725,7 +755,6 @@ fn extract_row_ids(
                 "id_column '{id_column}' is missing from prediction data"
             ))
         })?;
-    rows.require_headers(&headers).map_err(py_value_error)?;
     let schema =
         rows.dataset.schema.columns.get(index).ok_or_else(|| {
             py_value_error(format!("id_column '{id_column}' has no encoded schema"))
@@ -742,54 +771,34 @@ fn extract_row_ids(
     Ok(Some(row_ids))
 }
 
-/// The times a survival model's surfaces are evaluated at when the caller names none; `None` for a
-/// model without surfaces.
 fn default_survival_time_grid_from_model(
     model: &FittedModel,
     dataset: &EncodedDataset,
 ) -> Result<Option<Vec<f64>>, String> {
-    if model.predict_model_class() != PredictModelClass::Survival || predicts_own_window(model) {
+    if !matches!(model.predict_model_class(), PredictModelClass::Survival) {
         return Ok(None);
     }
-    Ok(gam::families::survival::predict::default_survival_time_grid(model, dataset)?)
+    let training_hi =
+        gam::families::survival::predict::survival_training_time_upper_bound(model.payload());
+    gam::families::survival::predict::default_survival_time_grid(
+        model.payload().formula.as_str(),
+        dataset,
+        training_hi,
+    )
 }
 
-#[pyfunction(signature = (
-    headers,
-    rows,
-    formula,
-    config_json = None,
-    fisher_rao_w = None,
-    warm_start_model = None
-))]
-fn fit_table(
+/// Fits `dataset` and returns the saved model. The multinomial family has a
+/// vector response, and with it a driver and a saved form of its own.
+fn fit_dataset(
     py: Python<'_>,
-    headers: Vec<String>,
-    rows: PyRef<'_, PyEncodedTable>,
+    dataset: &EncodedDataset,
     formula: String,
-    config_json: Option<String>,
-    fisher_rao_w: Option<PyReadonlyArray3<'_, f64>>,
+    config_json: &str,
     warm_start_model: Option<Vec<u8>>,
 ) -> PyResult<Py<PyBytes>> {
-    // PyO3 0.28 names the old `allow_threads` API `detach`: the closure
-    // runs without the GIL, so Python signal handling (KeyboardInterrupt,
-    // SIGALRM handlers, etc.) can run while the Rust solver is in progress.
-    rows.require_headers(&headers).map_err(py_value_error)?;
-    let dataset = rows.dataset.clone();
-    // The multinomial-logit family is a vector-response fit with its own
-    // driver and persistence envelope; route it here on the same predicate the
-    // CLI uses, so callers read the model kind off the returned bytes
-    // (`saved_model_kind`) instead of re-deriving it from the family name.
-    // A refused configuration is an `InvalidConfigurationError` here exactly as
-    // it is once the fit runs (`fit_dataset_impl`), not a bare `GamfitError`.
-    let fit_config = parse_fit_config(config_json.as_deref())
-        .map_err(|reason| {
-            workflow_error_to_pyerr(
-                py,
-                gam::families::fit_orchestration::WorkflowError::InvalidConfig { reason },
-            )
-        })?;
-    if fit_config
+    let fit_config = parse_fit_config(Some(config_json))
+        .map_err(|reason| workflow_error_to_pyerr(reason.into()))?;
+    let model_bytes = if fit_config
         .family
         .as_deref()
         .is_some_and(gam::families::fit_orchestration::is_multinomial_family_name)
@@ -799,85 +808,32 @@ fn fit_table(
                 "warm_start_from is not supported for multinomial fits".to_string(),
             ));
         }
-        if fisher_rao_w.is_some() {
-            return Err(py_value_error(
-                "fisher_rao_w is not supported for multinomial fits".to_string(),
-            ));
-        }
-        let model_bytes = detach_pyresult(py, "fit_multinomial", move || {
-            fit_multinomial_dataset(&dataset, &formula, &fit_config)
-        })?;
-        return Ok(PyBytes::new(py, &model_bytes).unbind());
-    }
-    let fisher_values = fisher_rao_w.as_ref().map(|w| w.as_array().to_owned());
-    let model_bytes = detach_workflow_result(py, "fit_table", move || {
-        fit_dataset_impl(
-            dataset,
-            formula,
-            config_json.as_deref(),
-            fisher_values.as_ref().map(|w| w.view()),
-            warm_start_model.as_deref(),
-        )
-    })?;
+        detach_typed_py_result(
+            py,
+            "fit_multinomial",
+            move || multinomial::fit(dataset, &formula, &fit_config),
+            workflow_error_to_pyerr,
+        )?
+    } else {
+        detach_typed_py_result(
+            py,
+            "fit",
+            move || fit_dataset_impl(dataset, formula, fit_config, warm_start_model.as_deref()),
+            workflow_error_to_pyerr,
+        )?
+    };
     Ok(PyBytes::new(py, &model_bytes).unbind())
 }
 
-#[pyfunction(signature = (
-    x,
-    y,
-    formula,
-    config_json = None,
-    fisher_rao_w = None,
-    warm_start_model = None
-))]
-fn fit_array(
+#[pyfunction(signature = (rows, formula, config_json, warm_start_model = None))]
+fn fit_table(
     py: Python<'_>,
-    x: PyReadonlyArray2<'_, f64>,
-    y: PyReadonlyArray2<'_, f64>,
+    rows: PyRef<'_, PyEncodedTable>,
     formula: String,
-    config_json: Option<String>,
-    fisher_rao_w: Option<PyReadonlyArray3<'_, f64>>,
+    config_json: &str,
     warm_start_model: Option<Vec<u8>>,
 ) -> PyResult<Py<PyBytes>> {
-    let x_values = x.as_array().to_owned();
-    let y_values = y.as_array().to_owned();
-    let fisher_values = fisher_rao_w.as_ref().map(|w| w.as_array().to_owned());
-    let model_bytes = detach_workflow_result(py, "fit_array", move || {
-        let dataset = dataset_from_xy_arrays(x_values.view(), y_values.view(), &formula)?;
-        fit_dataset_impl(
-            dataset,
-            formula,
-            config_json.as_deref(),
-            fisher_values.as_ref().map(|w| w.view()),
-            warm_start_model.as_deref(),
-        )
-    })?;
-    Ok(PyBytes::new(py, &model_bytes).unbind())
-}
-
-#[pyfunction]
-fn compile_model(py: Python<'_>, model_bytes: Vec<u8>) -> PyResult<PyFittedModel> {
-    PyFittedModel::compile(py, model_bytes)
-}
-
-/// Akaike evidence ratio of model A over model B on the smoothing-corrected
-/// AIC, `exp(−(AIC_c(A) − AIC_c(B))/2)`, formed by the same Rust comparison as
-/// `compare_models`; `+inf` / `0` once the ratio leaves the `f64` range.
-///
-/// This is the relative likelihood of Burnham & Anderson, NOT a Bayes factor
-/// (no prior is integrated over), and the Python surface names it
-/// `Model.evidence_ratio_vs` accordingly.
-#[pyfunction]
-fn evidence_ratio(
-    py: Python<'_>,
-    model_a: PyRef<'_, PyFittedModel>,
-    model_b: PyRef<'_, PyFittedModel>,
-) -> PyResult<f64> {
-    let model_a = Arc::clone(&model_a.model);
-    let model_b = Arc::clone(&model_b.model);
-    detach_py_result(py, "evidence_ratio", move || {
-        saved_models_evidence_ratio(&model_a, &model_b)
-    })
+    fit_dataset(py, &rows.dataset, formula, config_json, warm_start_model)
 }
 
 /// The LAML-estimated `(σ, ν)` of a scaled Student-t fit, read off the compiled
@@ -890,9 +846,6 @@ fn student_t_parameters_from_model(model: PyRef<'_, PyFittedModel>) -> Option<(f
     }
 }
 
-/// Schema tag of the response-geometry saved-model container (#2114).
-pub(crate) const RESPONSE_GEOMETRY_SCHEMA: &str = gam_predict::response_geometry::RESPONSE_GEOMETRY_SCHEMA;
-
 /// Whether `family` names the multinomial-logit family, by the one engine
 /// predicate `fit_table` and the CLI route on. Python front ends that must
 /// choose before fitting (the sklearn classifier's binary/multi-class split)
@@ -904,31 +857,27 @@ fn is_multinomial_family_name(family: &str) -> bool {
 
 /// The kind of a saved gamfit model, read from its header. A document in the
 /// shared saved-model envelope (gam#3350) is named by its `kind` (`"gam"`,
-/// `"joint"`, ...), read without decoding the model it holds. The containers
-/// that predate the envelope are named by their own tags: the
-/// response-geometry container is `"response_geometry"`; the multinomial
-/// container is `"multinomial"`. Every other document, including bytes that
-/// are not JSON, is `"gam"`, whose loader refuses it by name.
+/// `"joint"`, ...), read without decoding the model it holds. The multinomial
+/// container predates the envelope and is named by its `model_class`. Every
+/// other document, including bytes that are not JSON, is `"gam"`, whose loader
+/// refuses it by name.
 #[pyfunction]
 fn saved_model_kind(model_bytes: Vec<u8>) -> String {
+    use gam::families::multinomial::MULTINOMIAL_MODEL_CLASS;
     if let Ok(header) = gam_problem::saved_model::saved_model_header(&model_bytes)
         && let Some(kind) = header.kind
     {
         return kind;
     }
-    if gam::families::multinomial::is_saved_multinomial(&model_bytes) {
-        return "multinomial".to_string();
-    }
     #[derive(Deserialize)]
-    struct ContainerSchema {
-        schema: String,
+    struct Container {
+        model_class: String,
     }
-    if serde_json::from_slice::<ContainerSchema>(&model_bytes)
-        .is_ok_and(|container| container.schema == RESPONSE_GEOMETRY_SCHEMA)
-    {
-        return "response_geometry".to_string();
+    match serde_json::from_slice::<Container>(&model_bytes) {
+        Ok(container) if container.model_class == MULTINOMIAL_MODEL_CLASS => "multinomial",
+        _ => gam::inference::model::SAVED_MODEL_KIND,
     }
-    gam::inference::model::SAVED_MODEL_KIND.to_string()
+    .to_string()
 }
 
 /// Write a saved gamfit model's bytes to `path` through the one saved-model
@@ -941,7 +890,7 @@ fn write_saved_model_file(
     model_bytes: Vec<u8>,
 ) -> PyResult<()> {
     py.detach(move || gam_problem::saved_model::write_saved_model(&path, &model_bytes))
-        .map_err(crate::ffi::ffi_errors::saved_document_error_to_pyerr)
+        .map_err(saved_document_error_to_pyerr)
 }
 
 #[pyfunction]
@@ -960,45 +909,42 @@ fn extend_model_with_group(
 #[pyfunction]
 fn validate_formula_json(
     py: Python<'_>,
-    headers: Vec<String>,
     rows: PyRef<'_, PyEncodedTable>,
     formula: String,
     config_json: Option<String>,
 ) -> PyResult<String> {
-    rows.require_headers(&headers).map_err(py_value_error)?;
-    let dataset = rows.dataset.clone();
+    let dataset = &rows.dataset;
     detach_py_result(py, "validate_formula_json", move || {
         validate_formula_dataset_json_impl(dataset, formula, config_json.as_deref())
     })
 }
 
-#[pyfunction(signature = (model, headers, rows, interval, covariance_mode=None, observation_interval=false, time_grid=None))]
+#[pyfunction(signature = (model, rows, interval, covariance_mode=None, observation_interval=false, time_grid=None))]
 fn predict_table(
     py: Python<'_>,
     model: PyRef<'_, PyFittedModel>,
-    headers: Vec<String>,
     rows: PyRef<'_, PyEncodedTable>,
     interval: Option<f64>,
     covariance_mode: Option<&str>,
     observation_interval: bool,
     time_grid: Option<Vec<f64>>,
 ) -> PyResult<PyObject> {
-    rows.require_headers(&headers).map_err(py_value_error)?;
     let options =
         PyPredictOptions::new(interval, covariance_mode, observation_interval, time_grid)
             .map_err(py_value_error)?;
-    let dataset = rows.dataset.clone();
+    let dataset = &rows.dataset;
     let model = Arc::clone(&model.model);
-    let predicting = Arc::clone(&model);
-    detach_predict_result(py, "predict_table", move || {
-        predict_encoded_table_impl(&predicting, dataset, options)
-    })?
-    .into_py(py, &model)
+    detach_typed_py_result(
+        py,
+        "predict_table",
+        move || predict_encoded_table_impl(&model, dataset, options),
+        frame_error_to_pyerr,
+    )?
+    .into_py(py)
 }
 
 #[pyfunction]
 fn fit_table_columns(
-    py: Python<'_>,
     formula: &str,
     config_json: &str,
     headers: Vec<String>,
@@ -1007,30 +953,26 @@ fn fit_table_columns(
     parse_fit_config(Some(config_json))
         .map_err(|reason| WorkflowError::InvalidConfig { reason })
         .and_then(|config| fit_table_columns(formula, &config, headers))
-        .map_err(|error| workflow_error_to_pyerr(py, error))
+        .map_err(workflow_error_to_pyerr)
 }
 
-/// Column names a positional (NumPy) prediction array of `width` columns
-/// binds to.
+/// Column names that the `width` columns of a prediction table without names bind to.
 ///
-/// A model fitted from a positional array reads the synthetic sequence
-/// `x0..x{width-1}`, so that sequence is used whenever it covers every column
-/// the model reads. A model fitted from a named table binds the array to its
-/// predictor columns in training-table order (the order the sklearn wrapper
-/// reports as `feature_names_in_`), and only when the width equals their
-/// count; any other width is a `SchemaMismatchError` naming the expected
-/// columns, never a guessed binding.
+/// A model fitted from such a table reads `x0..x{width-1}`. A model fitted from a
+/// named table binds them to its predictor columns in training-table order (the
+/// order the sklearn wrapper reports as `feature_names_in_`), whatever these are
+/// called, and only when the width equals their count; any other width is a
+/// `SchemaMismatchError` naming the expected columns, never a guessed binding.
 #[pyfunction]
 fn positional_prediction_headers(
     model: PyRef<'_, PyFittedModel>,
     width: usize,
 ) -> PyResult<Vec<String>> {
     let model = model.model.as_ref();
-    let required = model.prediction_required_columns().map_err(py_value_error)?;
-    let synthetic: Vec<String> = (0..width).map(|index| format!("x{index}")).collect();
-    if required.iter().all(|name| synthetic.contains(name)) {
-        return Ok(synthetic);
+    if matches!(model.payload().training_table_kind.as_str(), "numpy" | "rows") {
+        return Ok((0..width).map(|index| format!("x{index}")).collect());
     }
+    let required = model.prediction_required_columns().map_err(py_value_error)?;
     let predictors: Vec<String> = model
         .payload()
         .training_headers
@@ -1057,7 +999,7 @@ fn positional_prediction_headers(
 
 fn transformation_score_encoded_table_impl(
     model: &FittedModel,
-    source: EncodedDataset,
+    source: &EncodedDataset,
 ) -> Result<Array1<f64>, String> {
     let transformed;
     let model = match model.score_transform.as_ref() {
@@ -1082,7 +1024,7 @@ fn transformation_score_encoded_table_impl(
             "transformation_score data must contain observed response column '{response_name}'"
         ));
     }
-    let dataset = dataset_with_model_schema_from_encoded(&model, &source)?;
+    let dataset = project_to_model_schema(model, source).map_err(|error| error.to_string())?;
     let col_map = dataset.column_map();
     let response_column = *col_map.get(&response_name).ok_or_else(|| {
         format!(
@@ -1109,12 +1051,10 @@ fn transformation_score_encoded_table_impl(
 fn transformation_score_table<'py>(
     py: Python<'py>,
     model: PyRef<'_, PyFittedModel>,
-    headers: Vec<String>,
     rows: PyRef<'_, PyEncodedTable>,
 ) -> PyResult<Py<PyArray1<f64>>> {
     let model = Arc::clone(&model.model);
-    rows.require_headers(&headers).map_err(py_value_error)?;
-    let dataset = rows.dataset.clone();
+    let dataset = &rows.dataset;
     let scores = detach_py_result(py, "transformation_score_table", move || {
         transformation_score_encoded_table_impl(&model, dataset)
     })?;
@@ -1130,23 +1070,26 @@ fn transformation_score_table<'py>(
 fn latent_conditional_residual_table<'py>(
     py: Python<'py>,
     model: PyRef<'_, PyFittedModel>,
-    headers: Vec<String>,
     rows: PyRef<'_, PyEncodedTable>,
 ) -> PyResult<Option<Py<PyArray1<f64>>>> {
     let model = Arc::clone(&model.model);
-    rows.require_headers(&headers).map_err(py_value_error)?;
-    let source = rows.dataset.clone();
-    let residual = detach_pyresult(py, "latent_conditional_residual_table", move || {
-        let columns = model
-            .latent_conditional_residual_columns()
-            .map_err(py_value_error)?;
-        let dataset =
-            gam_predict::model_frame::project_columns_to_model_schema(&model, &source, &columns)
-                .map_err(|error| predict_error_to_pyerr(error.into()))?;
-        model
-            .latent_conditional_residual(dataset.values.view(), &dataset.column_map())
-            .map_err(|error| PredictInputError::new_err(error.to_string()))
-    })?;
+    let source = &rows.dataset;
+    let residual = detach_typed_py_result(
+        py,
+        "latent_conditional_residual_table",
+        move || {
+            let columns = model
+                .latent_conditional_residual_columns()
+                .map_err(ModelFrameError::Other)?;
+            let dataset = project_columns_to_model_schema(
+                &model, source, &columns,
+            )?;
+            model
+                .latent_conditional_residual(dataset.values.view(), &dataset.column_map())
+                .map_err(|error| ModelFrameError::Other(error.to_string()))
+        },
+        frame_error_to_pyerr,
+    )?;
     Ok(residual.map(|values| values.into_pyarray(py).unbind()))
 }
 
@@ -1157,18 +1100,15 @@ fn latent_conditional_residual_table<'py>(
 fn residuals_table<'py>(
     py: Python<'py>,
     model: PyRef<'_, PyFittedModel>,
-    headers: Vec<String>,
     rows: PyRef<'_, PyEncodedTable>,
     kind: String,
 ) -> PyResult<Py<PyArray1<f64>>> {
-    rows.require_headers(&headers).map_err(py_value_error)?;
     let kind = kind
         .parse::<gam::solver::pirls::ResidualKind>()
         .map_err(py_value_error)?;
-    let source = rows.dataset.clone();
     let model = Arc::clone(&model.model);
+    let dataset = rows.for_model(py, &model)?;
     let residuals = detach_py_result(py, "residuals_table", move || {
-        let dataset = dataset_with_model_schema_from_encoded(&model, &source)?;
         gam::families::inference::saved_residuals::saved_model_residuals(&model, &dataset, kind)
     })?;
     Ok(residuals.into_pyarray(py).unbind())
@@ -1176,19 +1116,17 @@ fn residuals_table<'py>(
 
 /// Distribution-free conformal prediction intervals (issue #310 family path).
 ///
-/// Runs the standard model-based predictor on `(headers, rows)`, then replaces
+/// Runs the standard model-based predictor on `rows`, then replaces
 /// the response-scale `mean_lower` / `mean_upper` with the split-conformal
 /// interval `μ̂(x) ± q̂·s(x)` calibrated at `conformal_level` from the held-out
-/// `(calibration_headers, calibration_rows)` fold — which must contain the
+/// `calibration_rows` fold — which must contain the
 /// response column. The returned interval carries finite-sample marginal
 /// coverage `≥ conformal_level` regardless of model misspecification.
-#[pyfunction(signature = (model, headers, rows, calibration_headers, calibration_rows, conformal_level, covariance_mode=None, observation_interval=false))]
+#[pyfunction(signature = (model, rows, calibration_rows, conformal_level, covariance_mode=None, observation_interval=false))]
 fn predict_table_conformal(
     py: Python<'_>,
     model: PyRef<'_, PyFittedModel>,
-    headers: Vec<String>,
     rows: PyRef<'_, PyEncodedTable>,
-    calibration_headers: Vec<String>,
     calibration_rows: PyRef<'_, PyEncodedTable>,
     conformal_level: f64,
     covariance_mode: Option<&str>,
@@ -1196,43 +1134,19 @@ fn predict_table_conformal(
 ) -> PyResult<PyObject> {
     let covariance_mode = parse_covariance_mode(covariance_mode).map_err(py_value_error)?;
     let model = Arc::clone(&model.model);
-    rows.require_headers(&headers).map_err(py_value_error)?;
-    calibration_rows
-        .require_headers(&calibration_headers)
-        .map_err(py_value_error)?;
-    let dataset = rows.dataset.clone();
-    let calibration_dataset = calibration_rows.dataset.clone();
-    let predicting = Arc::clone(&model);
-    let prediction = detach_py_result(py, "predict_table_conformal", move || {
+    let dataset = rows.for_model(py, &model)?;
+    let calibration = calibration_rows.for_model(py, &model)?;
+    let payload = detach_py_result(py, "predict_table_conformal", move || {
         predict_encoded_table_conformal_impl(
-            &predicting,
+            &model,
             dataset,
-            calibration_dataset,
+            calibration,
             conformal_level,
             covariance_mode,
             observation_interval,
         )
     })?;
-    prediction_into_py(py, &model, prediction)
-}
-
-#[pyfunction]
-fn predict_array<'py>(
-    py: Python<'py>,
-    model: PyRef<'_, PyFittedModel>,
-    x: PyReadonlyArray2<'py, f64>,
-    interval: Option<f64>,
-    covariance_mode: Option<&str>,
-    observation_interval: bool,
-) -> PyResult<Py<PyArray2<f64>>> {
-    let options = PyPredictOptions::new(interval, covariance_mode, observation_interval, None)
-        .map_err(py_value_error)?;
-    let model = Arc::clone(&model.model);
-    let x_values = x.as_array().to_owned();
-    let out = detach_py_result(py, "predict_array", move || {
-        predict_array_impl(&model, x_values.view(), &options)
-    })?;
-    Ok(out.into_pyarray(py).unbind())
+    prediction_payload_into_py(py, payload)
 }
 
 /// Aalen-Johansen cumulative incidence, `(endpoint, row, time)`, and overall survival.
@@ -1267,20 +1181,23 @@ fn competing_risks_cif<'py>(
         .iter()
         .map(|hazard| hazard.as_array().to_owned())
         .collect::<Vec<_>>();
-    let (cif, overall_survival) = detach_pyresult(py, "competing_risks_cif", move || {
-        // `SurvivalError` is raised as the class of its fit category (issue #343).
-        let result = gam::families::survival::assemble_competing_risks_cif_from_endpoints(
-            times.view(),
-            &cumulative_hazards,
-        )
-        .map_err(survival_error_to_pyerr)?;
-        let endpoints = result.cif.iter().map(|cif| cif.view()).collect::<Vec<_>>();
-        let cif = ndarray::stack(Axis(0), &endpoints).map_err(shape_error_to_pyerr)?;
-        Ok((cif, result.overall_survival))
-    })?;
+    let result = detach_typed_py_result(
+        py,
+        "competing_risks_cif",
+        move || {
+            gam::families::survival::assemble_competing_risks_cif_from_endpoints(
+                times.view(),
+                &cumulative_hazards,
+            )
+        },
+        |error| category_error(error.failure_category().error_category(), error.to_string()),
+    )?;
+    let endpoints = result.cif.iter().map(|cif| cif.view()).collect::<Vec<_>>();
+    let cif = ndarray::stack(Axis(0), &endpoints)
+        .map_err(|error| DataError::new_err(error.to_string()))?;
     Ok((
         cif.into_pyarray(py).unbind(),
-        overall_survival.into_pyarray(py).unbind(),
+        result.overall_survival.into_pyarray(py).unbind(),
     ))
 }
 
@@ -1288,16 +1205,14 @@ fn competing_risks_cif<'py>(
 fn sample_table(
     py: Python<'_>,
     model: PyRef<'_, PyFittedModel>,
-    headers: Vec<String>,
     rows: PyRef<'_, PyEncodedTable>,
     samples: Option<usize>,
     seed: Option<u64>,
 ) -> PyResult<Py<PyDict>> {
     let model = Arc::clone(&model.model);
-    rows.require_headers(&headers).map_err(py_value_error)?;
-    let dataset = rows.dataset.clone();
+    let dataset = rows.for_model(py, &model)?;
     let payload = detach_py_result(py, "sample_table", move || {
-        sample_encoded_table_impl(&model, dataset, samples, seed)
+        sample_impl(&model, dataset, samples, seed)
     })?;
     let config = PyDict::new(py);
     config.set_item("n_samples", payload.config.n_samples)?;
@@ -1322,982 +1237,107 @@ fn sample_table(
     Ok(out.unbind())
 }
 
-// paired_sample_table and paired_cumulative_incidence_table pyffi wrappers
-// removed: their payload types (PairedSamplePayload, PairedCifPayload,
-// PyPairedCifOptions) were never defined in the main crate; the orphaned
-// implementations and their helpers were deleted below.
-
-fn dense_affine_design_to_python(
-    py: Python<'_>,
-    affine: DenseAffineDesign,
-) -> PyResult<Py<PyDict>> {
-    let out = PyDict::new(py);
-    out.set_item("offset", affine.offset.into_pyarray(py))?;
-    let matrix = affine.matrix.into_pyarray(py);
-    // The predictor is linear in its coefficients in every frame, so `matrix` is
-    // also ∂η/∂β: one array under both names.
-    out.set_item("eta_gradient", &matrix)?;
-    out.set_item("matrix", &matrix)?;
-    out.set_item("coefficients", affine.coefficients.into_pyarray(py))?;
-    out.set_item("coefficient_frame", affine.coefficient_frame)?;
-    out.set_item("coefficient_start", affine.coefficient_start)?;
-    out.set_item("coefficient_stop", affine.coefficient_stop)?;
-    let center = affine.posterior_center.map(|center| center.into_pyarray(py));
-    out.set_item("posterior_center", center)?;
-    match affine.covariance_conditional {
-        Some(covariance) => out.set_item("covariance_conditional", covariance.into_pyarray(py))?,
-        None => out.set_item("covariance_conditional", py.None())?,
-    }
-    match affine.covariance_smoothing_corrected {
-        Some(covariance) => out.set_item(
-            "covariance_smoothing_corrected",
-            covariance.into_pyarray(py),
-        )?,
-        None => out.set_item("covariance_smoothing_corrected", py.None())?,
-    }
-    match affine.covariance_frequentist {
-        Some(covariance) => out.set_item("covariance_frequentist", covariance.into_pyarray(py))?,
-        None => out.set_item("covariance_frequentist", py.None())?,
-    }
-    Ok(out.unbind())
-}
-
+/// The fitted predictor at the rows as `offset + matrix * coefficients`, with its gradient in the
+/// coefficients and their covariances.
 #[pyfunction]
 fn affine_design_table(
     py: Python<'_>,
     model: PyRef<'_, PyFittedModel>,
-    headers: Vec<String>,
     rows: PyRef<'_, PyEncodedTable>,
 ) -> PyResult<Py<PyDict>> {
     let model = Arc::clone(&model.model);
-    rows.require_headers(&headers).map_err(py_value_error)?;
-    let dataset = rows.dataset.clone();
-    let affine = detach_py_result(py, "affine_design_table", move || {
-        affine_design_encoded_table_impl(&model, dataset)
+    let dataset = rows.for_model(py, &model)?;
+    let (affine, matrix) = detach_py_result(py, "affine_design_table", move || {
+        let affine = gam_predict::model_frame::affine_design_for_model_frame(&model, &dataset)?;
+        let matrix = affine.matrix.try_to_dense_by_chunks("affine design")?;
+        Ok((affine, matrix))
     })?;
-    dense_affine_design_to_python(py, affine)
+    let out = PyDict::new(py);
+    let matrix = matrix.into_pyarray(py);
+    // The predictor is linear in its coefficients, so the design is its gradient.
+    out.set_item("eta_gradient", &matrix)?;
+    out.set_item("matrix", matrix)?;
+    out.set_item("offset", affine.offset.into_pyarray(py))?;
+    out.set_item("coefficients", affine.coefficients.into_pyarray(py))?;
+    out.set_item("coefficient_frame", affine.coefficient_frame.name())?;
+    out.set_item("coefficient_start", affine.coefficient_range.start)?;
+    out.set_item("coefficient_stop", affine.coefficient_range.end)?;
+    let center = affine.covariances.center.map(|center| center.into_pyarray(py));
+    out.set_item("posterior_center", center)?;
+    for (name, covariance) in [
+        ("covariance_conditional", affine.covariances.conditional),
+        ("covariance_smoothing_corrected", affine.covariances.smoothing_corrected),
+        ("covariance_frequentist", affine.covariances.frequentist),
+    ] {
+        out.set_item(name, covariance.map(|matrix| matrix.into_pyarray(py)))?;
+    }
+    Ok(out.unbind())
 }
 
-#[pyfunction]
-fn affine_design_array<'py>(
-    py: Python<'py>,
-    model: PyRef<'_, PyFittedModel>,
-    x: PyReadonlyArray2<'py, f64>,
-) -> PyResult<Py<PyDict>> {
-    let model = Arc::clone(&model.model);
-    let x_values = x.as_array().to_owned();
-    let affine = detach_py_result(py, "affine_design_array", move || {
-        affine_design_array_impl(&model, x_values.view())
-    })?;
-    dense_affine_design_to_python(py, affine)
-}
-
-#[pyfunction(signature = (t, knots, degree = 3, periodic = false))]
-fn bspline_basis<'py>(
-    py: Python<'py>,
-    t: PyReadonlyArray1<'py, f64>,
-    knots: PyReadonlyArray1<'py, f64>,
-    degree: usize,
-    periodic: bool,
-) -> PyResult<Py<PyArray2<f64>>> {
-    let basis = bspline_basis_impl(t.as_array(), knots.as_array(), degree, periodic)
-        .map_err(py_value_error)?;
-    Ok(basis.into_pyarray(py).unbind())
-}
-
-#[pyfunction(signature = (t, knots, degree = 3, order = 1, periodic = false))]
-fn bspline_basis_derivative<'py>(
-    py: Python<'py>,
-    t: PyReadonlyArray1<'py, f64>,
-    knots: PyReadonlyArray1<'py, f64>,
-    degree: usize,
-    order: usize,
-    periodic: bool,
-) -> PyResult<Py<PyArray2<f64>>> {
-    let basis =
-        bspline_basis_derivative_impl(t.as_array(), knots.as_array(), degree, order, periodic)
-            .map_err(py_value_error)?;
-    Ok(basis.into_pyarray(py).unbind())
-}
-
-/// Build a closed cyclic uniform B-spline basis and its exact derivative
-/// roughness penalty on the periodic parameter `t`.
-///
-/// The basis lives on `[0, 1)` (values of `t` are reduced modulo 1 by the
-/// underlying kernel) with `n_knots` cyclic control points, and the
-/// returned penalty is `∮(f^(penalty_order))²` in that basis (the constant
-/// function is its only nullspace direction).
-#[pyfunction(signature = (t, n_knots, degree = 3, penalty_order = 2))]
-fn periodic_spline_curve_basis<'py>(
-    py: Python<'py>,
-    t: PyReadonlyArray1<'py, f64>,
-    n_knots: usize,
-    degree: usize,
-    penalty_order: usize,
-) -> PyResult<(Py<PyArray2<f64>>, Py<PyArray2<f64>>)> {
-    let spec = PeriodicBSplineBasisSpec::new(degree, n_knots, 1.0, 0.0, penalty_order);
-    let basis =
-        build_periodic_bspline_basis_1d(t.as_array(), &spec).map_err(basis_error_to_pyerr)?;
-    let penalty = cyclic_bspline_derivative_penalty_matrix(degree, n_knots, 1.0, penalty_order)
-        .map_err(basis_error_to_pyerr)?;
-    Ok((
-        basis.into_pyarray(py).unbind(),
-        penalty.into_pyarray(py).unbind(),
-    ))
-}
-
-/// Forward Duchon design **and** its analytic input-location first and second
-/// jets, all built from the *same* resolved spec the `duchon_basis` forward
-/// uses. This is the autograd companion the Python `Duchon` descriptor needs:
-/// the returned jets are the exact derivatives of the built design
-/// `X(x) = [α·K(x,C)·Z, P(x)]` — including the polynomial-constraint null-space
-/// projection `Z`, the appended polynomial nullspace columns `P(x)`, the kernel
-/// amplification `α`, the hybrid length-scale / power spectrum, and the
-/// periodic chord embedding — not the raw centerwise radial kernel.
-///
-/// Returns `(Φ, J, H)` with `Φ` shape `(N, M)`, `J` shape `(N, M, d)`, and
-/// `H` shape `(N, M, d, d)`, where `M = n_kernel + n_poly`. The keyword
-/// surface and resolution policy are identical to [`duchon_basis`] so the
-/// forward block of `Φ` is bit-equal to a standalone `duchon_basis` call.
-#[pyfunction(signature = (
-    points,
-    centers,
-    m = 2,
-    periodic_per_axis = None,
-    length_scale = None,
-    nullspace_order = "linear",
-    power = None,
-))]
-fn duchon_basis_with_jets<'py>(
-    py: Python<'py>,
-    points: PyReadonlyArray2<'py, f64>,
-    centers: PyReadonlyArray2<'py, f64>,
-    m: usize,
-    periodic_per_axis: Option<Vec<bool>>,
-    length_scale: Option<f64>,
-    nullspace_order: Option<&str>,
-    power: Option<f64>,
-) -> PyResult<(Py<PyArray2<f64>>, Py<PyArray3<f64>>, Py<PyArray4<f64>>)> {
-    if m == 0 {
-        return Err(py_value_error("Duchon m must be at least 1".to_string()));
-    }
-    let pts = points.as_array();
-    let ctrs = centers.as_array();
-    if pts.ncols() != ctrs.ncols() {
-        return Err(py_value_error(format!(
-            "points has d={} but centers has d={}",
-            pts.ncols(),
-            ctrs.ncols()
-        )));
-    }
-    if pts.iter().any(|value| !value.is_finite()) || ctrs.iter().any(|value| !value.is_finite()) {
-        return Err(py_value_error(
-            "duchon_basis_with_jets requires finite points and centers".to_string(),
-        ));
-    }
-    let d = pts.ncols();
-    let periodic_flags = periodic_per_axis.unwrap_or_else(|| vec![false; d]);
-    if periodic_flags.len() != d {
-        return Err(py_value_error(format!(
-            "periodic_per_axis must have length d={}, got {}",
-            d,
-            periodic_flags.len()
-        )));
-    }
-
-    // Resolve the (nullspace_order, power) pair exactly as the basis-only
-    // `duchon_basis` forward does (`max_op = 0`): the returned jets must
-    // differentiate the *same* matrix the forward builds.
-    let any_periodic = periodic_flags.iter().any(|&b| b);
-    let cfg = resolve_duchon_hybrid_config(
-        d,
-        length_scale,
-        nullspace_order,
-        power,
-        /* max_op = */ 0,
-        any_periodic,
-    )?;
-
-    // Periods for periodic axes: auto-derived as (max − min) over centers,
-    // matching `build_duchon_basis_mixed_periodicity_auto`'s `periods = None`
-    // policy; non-periodic axes carry an unused placeholder.
-    let mut periods = vec![1.0_f64; d];
-    for (j, &per) in periodic_flags.iter().enumerate() {
-        if per {
-            let col = ctrs.column(j);
-            let left = col.iter().fold(f64::INFINITY, |a, &b| a.min(b));
-            let right = col.iter().fold(f64::NEG_INFINITY, |a, &b| a.max(b));
-            if !left.is_finite() || !right.is_finite() || left >= right {
-                return Err(py_value_error(format!(
-                    "duchon_basis_with_jets: periodic axis {j} has degenerate center span [{left}, {right}]"
-                )));
-            }
-            periods[j] = right - left;
-        }
-    }
-
-    let (phi, jet, hess) = py
-        .detach_on_pool(|| {
-            gam::terms::basis::build_duchon_basis_design_and_jets(
-                pts,
-                ctrs,
-                cfg.length_scale,
-                cfg.power,
-                cfg.nullspace_order,
-                &periodic_flags,
-                &periods,
-            )
-        })
-        .map_err(basis_error_to_pyerr)?;
-
-    Ok((
-        phi.into_pyarray(py).unbind(),
-        jet.into_pyarray(py).unbind(),
-        hess.into_pyarray(py).unbind(),
-    ))
-}
-
-/// The Matérn kernel between `points`, `(N, d)`, and `centers`, `(K, d)`: one column per center.
-/// `nu` is `"1/2"`, `"3/2"`, `"5/2"`, `"7/2"` or `"9/2"`.
-#[pyfunction(signature = (points, centers, length_scale = 1.0, nu = "3/2", aniso_log_scales = None))]
-fn matern_basis<'py>(
-    py: Python<'py>,
-    points: PyReadonlyArray2<'py, f64>,
-    centers: PyReadonlyArray2<'py, f64>,
-    length_scale: f64,
-    nu: &str,
-    aniso_log_scales: Option<Vec<f64>>,
-) -> PyResult<Py<PyArray2<f64>>> {
-    let (points, centers) = (points.as_array(), centers.as_array());
-    let nu = parse_matern_nu_py("matern_basis", nu)?;
-    let design = py
-        .detach_on_pool(move || {
-            matern_design_nd(points, centers, length_scale, nu, aniso_log_scales.as_deref())
-        })
-        .map_err(basis_error_to_pyerr)?;
-    Ok(design.into_pyarray(py).unbind())
-}
-
-/// Evaluate the Duchon m-spline basis at `points` against K `centers`,
-/// for any input dimensionality `d ≥ 1`.
-///
-/// `points` is `(N, d)`, `centers` is `(K, d)`. For 1D smooths, pass
-/// shapes `(N, 1)` and `(K, 1)`.
-///
-/// `periodic_per_axis` is an optional `Vec<bool>` of length `d`. Whenever any
-/// axis is periodic (including the 1D circle case), the mixed-periodicity
-/// radial polyharmonic builder is used (cylinder/torus chord distance);
-/// per-axis periods are auto-derived from the centers' span along each
-/// periodic axis.
-#[pyfunction(signature = (
-    points,
-    centers,
-    m = 2,
-    periodic_per_axis = None,
-    length_scale = None,
-    nullspace_order = "linear",
-    power = None,
-))]
-fn duchon_basis<'py>(
-    py: Python<'py>,
-    points: PyReadonlyArray2<'py, f64>,
-    centers: PyReadonlyArray2<'py, f64>,
-    m: usize,
-    periodic_per_axis: Option<Vec<bool>>,
-    length_scale: Option<f64>,
-    nullspace_order: Option<&str>,
-    power: Option<f64>,
-) -> PyResult<Py<PyArray2<f64>>> {
-    if m == 0 {
-        return Err(py_value_error("Duchon m must be at least 1".to_string()));
-    }
-    let pts = points.as_array();
-    let ctrs = centers.as_array();
-    if pts.ncols() != ctrs.ncols() {
-        return Err(py_value_error(format!(
-            "points has d={} but centers has d={}",
-            pts.ncols(),
-            ctrs.ncols()
-        )));
-    }
-    let d = pts.ncols();
-    let periodic_flags = periodic_per_axis.unwrap_or_else(|| vec![false; d]);
-    if periodic_flags.len() != d {
-        return Err(py_value_error(format!(
-            "periodic_per_axis must have length d={}, got {}",
-            d,
-            periodic_flags.len()
-        )));
-    }
-    let any_periodic = periodic_flags.iter().any(|&b| b);
-    // Basis-only PyFFI: the returned object is just the (N, K) design
-    // matrix; no operator penalty crosses the FFI. The downstream basis
-    // builder needs only kernel-existence (`2(p+s) > d`) and — in the
-    // pure-Duchon case — the CPD/nullspace adequacy guard (`2s < d`).
-    // D1 / D2 collocation are *not* required here, so resolve with
-    // ``max_op = 0`` and construct the spec with all three operator
-    // penalties Disabled. This makes documented defaults (e.g. d=2 m=2
-    // thin-plate, d=3 m=2 generalized TPS) succeed without forcing the
-    // caller to pass ``power`` themselves.
-    let cfg = resolve_duchon_hybrid_config(
-        d,
-        length_scale,
-        nullspace_order,
-        power,
-        /* max_op = */ 0,
-        any_periodic,
-    )?;
-    let (spec_length_scale, spec_nullspace, spec_power) =
-        (
-            cfg.length_scale.map(MaternLengthScale::fixed),
-            cfg.nullspace_order,
-            cfg.power,
-        );
-    let basis_only_operator_penalties = DuchonOperatorPenaltySpec {
-        mass: OperatorPenaltySpec::Disabled,
-        tension: OperatorPenaltySpec::Disabled,
-        stiffness: OperatorPenaltySpec::Disabled,
-    };
-    // Any periodic axis (1D or multi-D) routes through the mixed-periodicity
-    // builder (cylinder/torus chord-distance polyharmonic).
-    if any_periodic {
-        let spec = DuchonBasisSpec {
-            radial_reparam: None,
-            center_strategy: CenterStrategy::UserProvided(ctrs.to_owned()),
-            length_scale: spec_length_scale,
-            power: spec_power,
-            nullspace_order: spec_nullspace,
-            identifiability: SpatialIdentifiability::None,
-            aniso_log_scales: None,
-            operator_penalties: basis_only_operator_penalties.clone(),
-            periodic: None,
-            boundary: OneDimensionalBoundary::Open,
-        };
-        let design = py
-            .detach_on_pool(|| {
-                build_duchon_basis_mixed_periodicity_auto(pts, &spec, &periodic_flags, None)
-                    .map(|built| built.design.to_dense())
-            })
-            .map_err(basis_error_to_pyerr)?;
-        return Ok(design.into_pyarray(py).unbind());
-    }
-    let spec = DuchonBasisSpec {
-        radial_reparam: None,
-        center_strategy: CenterStrategy::UserProvided(ctrs.to_owned()),
-        length_scale: spec_length_scale,
-        power: spec_power,
-        nullspace_order: spec_nullspace,
-        identifiability: SpatialIdentifiability::None,
-        aniso_log_scales: None,
-        operator_penalties: basis_only_operator_penalties,
-        periodic: None,
-        boundary: OneDimensionalBoundary::Open,
-    };
-    // Spec chart, NOT the data-metric one (gam#237). This primitive returns a
-    // design matrix and nothing else — there is no fit here to freeze a chart
-    // into and replay at predict time, so adopting a chart derived from the
-    // realized Gram made the COLUMN COUNT a function of the ROW count:
-    // `cols = min(K, n_points + d + 1)`, measured — the same 12-center d=2 spec
-    // gave 4 columns on 1 row and 12 on 30. Deriving the chart from the centers
-    // makes the width `K` for every frame size (63 of 63 configurations).
-    let design = py
-        .detach_on_pool(|| {
-            build_duchon_basis_spec_chart(pts, &spec).map(|built| built.design.to_dense())
-        })
-        .map_err(basis_error_to_pyerr)?;
-    Ok(design.into_pyarray(py).unbind())
-}
-
-/// The knots or centers a 1-D basis-evaluation helper builds on `t`:
-/// `(locations, effective_order, shrunk)`. `knots_or_centers` is `None` (the
-/// formula front door's default for the kind on `t`), an integer size, or an
-/// explicit float64 vector; [`resolve_basis_locations_1d`] owns all three.
-#[pyfunction(signature = (t, basis_kind, knots_or_centers = None, order = 3, periodic = false))]
-fn resolve_basis_locations_1d<'py>(
-    py: Python<'py>,
-    t: PyReadonlyArray1<'py, f64>,
-    basis_kind: &str,
-    knots_or_centers: Option<&Bound<'py, PyAny>>,
-    order: usize,
-    periodic: bool,
-) -> PyResult<(Py<PyArray1<f64>>, usize, bool)> {
-    let kind = PositionBasisKind::parse(basis_kind).map_err(py_value_error)?;
-    let request = position_basis_locations_arg(knots_or_centers)?;
-    let resolved =
-        gam::terms::basis::position_basis::resolve_basis_locations_1d(
-            t.as_array(),
-            kind,
-            request,
-            order,
-            periodic,
-        )
-        .map_err(py_value_error)?;
-    Ok((
-        resolved.locations.into_pyarray(py).unbind(),
-        resolved.order,
-        resolved.shrunk,
-    ))
-}
-
-#[pyfunction(signature = (knots, degree = 3, order = 2))]
-fn smoothness_penalty<'py>(
-    py: Python<'py>,
-    knots: PyReadonlyArray1<'py, f64>,
-    degree: usize,
-    order: usize,
-) -> PyResult<(Py<PyArray2<f64>>, Py<PyArray2<f64>>)> {
-    let (penalty, null_basis) =
-        smoothness_penalty_impl(knots.as_array(), degree, order).map_err(py_value_error)?;
-    Ok((
-        penalty.into_pyarray(py).unbind(),
-        null_basis.into_pyarray(py).unbind(),
-    ))
-}
-
-#[pyfunction(signature = (
-    centers,
-    m = 2,
-    period = None,
-    periodic_per_axis = None,
-    length_scale = None,
-    nullspace_order = "linear",
-    power = None,
-))]
-fn duchon_function_norm_penalty<'py>(
-    py: Python<'py>,
-    centers: PyReadonlyArray2<'py, f64>,
-    m: usize,
-    period: Option<f64>,
-    periodic_per_axis: Option<Vec<bool>>,
-    length_scale: Option<f64>,
-    nullspace_order: Option<&str>,
-    power: Option<f64>,
-) -> PyResult<Py<PyArray2<f64>>> {
-    if m == 0 {
-        return Err(py_value_error("Duchon m must be at least 1".to_string()));
-    }
-    let center_matrix: Array2<f64> = centers.as_array().to_owned();
-    let d = center_matrix.ncols();
-    let periodic_flags: Vec<bool> = if let Some(flags) = periodic_per_axis.clone() {
-        if flags.len() != d {
-            return Err(py_value_error(format!(
-                "periodic_per_axis must have length d={}, got {}",
-                d,
-                flags.len()
-            )));
-        }
-        flags
-    } else {
-        vec![false; d]
-    };
-    let any_periodic = periodic_flags.iter().any(|&b| b);
-    if d == 1 {
-        let col = center_matrix.column(0);
-        validate_duchon_period(col, any_periodic, period).map_err(py_value_error)?;
-    } else if period.is_some() {
-        return Err(py_value_error(
-            "duchon scalar `period` is only valid for d=1 (multi-D periodic axes auto-derive period from centers)".to_string(),
-        ));
-    }
-    let (spec_length_scale, spec_nullspace, spec_power) = match power {
-        Some(explicit_power) => {
-            let cfg = resolve_duchon_hybrid_config(
-                d,
-                length_scale,
-                nullspace_order,
-                Some(explicit_power),
-                /* max_op = */ 0,
-                any_periodic,
-            )?;
-            (cfg.length_scale, cfg.nullspace_order, cfg.power)
-        }
-        None => {
-            let cfg = resolve_duchon_hybrid_config(
-                d,
-                length_scale,
-                nullspace_order,
-                None,
-                0,
-                any_periodic,
-            )?;
-            (cfg.length_scale, cfg.nullspace_order, cfg.power)
-        }
-    };
-    let penalty = core_duchon_function_norm_penalty(
-        center_matrix.view(),
-        spec_length_scale,
-        spec_nullspace,
-        spec_power,
-        &periodic_flags,
-        period,
-    )
-    .map_err(basis_error_to_pyerr)?;
-    Ok(penalty.into_pyarray(py).unbind())
-}
-
-/// Build the spherical-spline (S²) basis and matching penalty matrix.
-///
-/// `points` is an `(N, 2)` array of latitude/longitude pairs (degrees by
-/// default, radians when `radians=True`). The role of `n_centers` depends on
-/// the kernel:
-///
-/// * `"sobolev"` — the finite Wahba center kernel; `n_centers` is the number
-///   of centers and therefore the basis dimension `K`.
-/// * `"harmonic"` — a truncated spherical-harmonic basis of degree
-///   `L = n_centers` (basis dim `K = L * (L + 2)`).
-///
-/// Returns `(design, penalty)` as numpy arrays, with shapes `(N, K)` and
-/// `(K, K)` respectively, where `K` is the chosen basis dimension after
-/// any sum-to-zero identifiability transform applied by the Rust builder.
-#[pyfunction(signature = (points, n_centers, penalty_order = 2, kernel = "sobolev", radians = false))]
-fn sphere_basis<'py>(
-    py: Python<'py>,
-    points: PyReadonlyArray2<'py, f64>,
-    n_centers: usize,
-    penalty_order: usize,
-    kernel: &str,
-    radians: bool,
-) -> PyResult<(Py<PyArray2<f64>>, Py<PyArray2<f64>>)> {
-    let pts = points.as_array();
-    if pts.ncols() != 2 {
-        return Err(py_value_error(format!(
-            "sphere_basis expects points of shape (N, 2) [lat, lon]; got d={}",
-            pts.ncols()
-        )));
-    }
-    if !(1..=4).contains(&penalty_order) {
-        return Err(py_value_error(format!(
-            "sphere_basis penalty_order must be one of 1, 2, 3, 4; got {penalty_order}"
-        )));
-    }
-    let (method, wahba_kernel, max_degree) = match kernel.to_ascii_lowercase().as_str() {
-        "sobolev" => (SphereMethod::Wahba, SphereWahbaKernel::Sobolev, None),
-        "harmonic" => (
-            SphereMethod::Harmonic,
-            SphereWahbaKernel::Sobolev,
-            Some(n_centers),
-        ),
-        other => {
-            return Err(py_value_error(format!(
-                "sphere_basis kernel must be one of 'sobolev', 'harmonic'; got '{other}'"
-            )));
-        }
-    };
-    let spec = SphericalSplineBasisSpec {
-        center_strategy: CenterStrategy::FarthestPoint {
-            num_centers: n_centers,
-        },
-        penalty_order,
-        double_penalty: false,
-        radians,
-        method,
-        max_degree,
-        wahba_kernel,
-        identifiability: SphericalSplineIdentifiability::CenterSumToZero,
-        adaptive_degree: false,
-    };
-    let built = py
-        .detach_on_pool(|| build_spherical_spline_basis(pts, &spec))
-        .map_err(basis_error_to_pyerr)?;
-    let penalty = built
-        .active_penalties
-        .iter()
-        .find(|penalty| {
-            matches!(
-                penalty.info.source,
-                gam::terms::basis::PenaltySource::Primary
-            )
-        })
-        .ok_or_else(|| {
-            py_value_error("sphere_basis: primary penalty was not built; check spec".to_string())
-        })?
-        .matrix
-        .clone();
-    let design = built.design.to_dense();
-    Ok((
-        design.into_pyarray(py).unbind(),
-        penalty.into_pyarray(py).unbind(),
-    ))
-}
-
-/// Farthest-point center selection on S² (lat/lon).
-///
-/// Returns the `(n_centers, 2)` matrix of selected centers in the same
-/// angular convention (`radians` flag) as the input. Centers are a property
-/// of the basis — once selected they are independent of any future
-/// evaluation set, so callers should cache the result.
-#[pyfunction(signature = (points, n_centers, radians = false))]
-fn sphere_select_farthest_point_centers<'py>(
-    py: Python<'py>,
-    points: PyReadonlyArray2<'py, f64>,
-    n_centers: usize,
-    radians: bool,
-) -> PyResult<Py<PyArray2<f64>>> {
-    let pts = points.as_array();
-    if pts.ncols() != 2 {
-        return Err(py_value_error(format!(
-            "sphere_select_farthest_point_centers expects points of shape (N, 2); got d={}",
-            pts.ncols()
-        )));
-    }
-    let centers = select_spherical_farthest_point_centers(pts, n_centers, radians)
-        .map_err(basis_error_to_pyerr)?;
-    Ok(centers.into_pyarray(py).unbind())
-}
-
-/// Spherical-spline basis evaluated against explicit (caller-supplied) centers.
-///
-/// Unlike `sphere_basis`, the basis dimension here is fixed by `centers.nrows()`
-/// and is independent of `points.nrows()`. This is the correct path whenever
-/// the caller has already resolved a center set (e.g. from training data, an
-/// explicit user spec, or a deterministic sphere lattice).
-///
-/// For `kernel = "harmonic"`, centers act only as a degree probe:
-/// `max_degree = centers.nrows()`; the actual points are not sampled from
-/// the center set.
-#[pyfunction(signature = (points, centers, penalty_order = 2, kernel = "sobolev", radians = false))]
-fn sphere_basis_with_centers<'py>(
-    py: Python<'py>,
-    points: PyReadonlyArray2<'py, f64>,
-    centers: PyReadonlyArray2<'py, f64>,
-    penalty_order: usize,
-    kernel: &str,
-    radians: bool,
-) -> PyResult<(Py<PyArray2<f64>>, Py<PyArray2<f64>>)> {
-    let pts = points.as_array();
-    let ctrs = centers.as_array();
-    if pts.ncols() != 2 {
-        return Err(py_value_error(format!(
-            "sphere_basis_with_centers expects points of shape (N, 2) [lat, lon]; got d={}",
-            pts.ncols()
-        )));
-    }
-    if ctrs.ncols() != 2 {
-        return Err(py_value_error(format!(
-            "sphere_basis_with_centers expects centers of shape (K, 2) [lat, lon]; got d={}",
-            ctrs.ncols()
-        )));
-    }
-    if !(1..=4).contains(&penalty_order) {
-        return Err(py_value_error(format!(
-            "sphere_basis_with_centers penalty_order must be one of 1, 2, 3, 4; got {penalty_order}"
-        )));
-    }
-    let (method, wahba_kernel, max_degree) = match kernel.to_ascii_lowercase().as_str() {
-        "sobolev" => (SphereMethod::Wahba, SphereWahbaKernel::Sobolev, None),
-        "harmonic" => (
-            SphereMethod::Harmonic,
-            SphereWahbaKernel::Sobolev,
-            Some(ctrs.nrows()),
-        ),
-        other => {
-            return Err(py_value_error(format!(
-                "sphere_basis_with_centers kernel must be one of 'sobolev', 'harmonic'; got '{other}'"
-            )));
-        }
-    };
-    let spec = SphericalSplineBasisSpec {
-        center_strategy: CenterStrategy::UserProvided(ctrs.to_owned()),
-        penalty_order,
-        double_penalty: false,
-        radians,
-        method,
-        max_degree,
-        wahba_kernel,
-        identifiability: SphericalSplineIdentifiability::CenterSumToZero,
-        adaptive_degree: false,
-    };
-    let built = py
-        .detach_on_pool(|| build_spherical_spline_basis(pts, &spec))
-        .map_err(basis_error_to_pyerr)?;
-    let penalty = built
-        .active_penalties
-        .iter()
-        .find(|penalty| {
-            matches!(
-                penalty.info.source,
-                gam::terms::basis::PenaltySource::Primary
-            )
-        })
-        .ok_or_else(|| {
-            py_value_error(
-                "sphere_basis_with_centers: primary penalty was not built; check spec".to_string(),
-            )
-        })?
-        .matrix
-        .clone();
-    let design = built.design.to_dense();
-    Ok((
-        design.into_pyarray(py).unbind(),
-        penalty.into_pyarray(py).unbind(),
-    ))
-}
-
-/// Resolve `(method, wahba_kernel)` from the user `kernel` string, shared by
-/// the sphere basis + sphere jet entry points. Harmonic carries no Wahba
-/// kernel; the degree probe is supplied separately by each caller.
-fn sphere_kernel_kind_from_str(
-    kernel: &str,
-    site: &str,
-) -> PyResult<(SphereMethod, SphereWahbaKernel)> {
-    match kernel.to_ascii_lowercase().as_str() {
-        "sobolev" => Ok((SphereMethod::Wahba, SphereWahbaKernel::Sobolev)),
-        "harmonic" => Ok((SphereMethod::Harmonic, SphereWahbaKernel::Sobolev)),
-        other => Err(py_value_error(format!(
-            "{site} kernel must be one of 'sobolev', 'harmonic'; got '{other}'"
-        ))),
-    }
-}
-
-/// Column count of the S² basis `sphere_basis` / `sphere_basis_with_centers`
-/// build for `n_centers` centers (the harmonic truncation degree under
-/// `kernel = "harmonic"`), read without evaluating it through
-/// `gam::terms::basis::spherical_spline_basis_width`, the builder's own width
-/// rule. A descriptor the builder refuses (a harmonic degree past the cap,
-/// fewer than two Wahba centers) is refused here with the same error.
-#[pyfunction(signature = (n_centers, kernel = "sobolev"))]
-fn sphere_basis_size(n_centers: usize, kernel: &str) -> PyResult<usize> {
-    let (method, wahba_kernel) = sphere_kernel_kind_from_str(kernel, "sphere_basis_size")?;
-    let max_degree = matches!(method, SphereMethod::Harmonic).then_some(n_centers);
-    let spec = SphericalSplineBasisSpec {
-        center_strategy: CenterStrategy::FarthestPoint {
-            num_centers: n_centers,
-        },
-        penalty_order: 2,
-        double_penalty: false,
-        radians: false,
-        method,
-        max_degree,
-        wahba_kernel,
-        identifiability: SphericalSplineIdentifiability::CenterSumToZero,
-        adaptive_degree: false,
-    };
-    gam::terms::basis::spherical_spline_basis_width(&spec, 0).map_err(basis_error_to_pyerr)
-}
-
-/// Analytic DESIGN jet `∂Φ/∂(lat, lon)` of the spherical-spline basis built by
-/// `sphere_basis` (auto Wahba farthest-point centers, or harmonic degree `L =
-/// n_centers`).
-///
-/// Returns a `(N, K, 2)` array where `K` equals the column count of the
-/// `sphere_basis` design and the last axis is `(∂col/∂lat, ∂col/∂lon)` in the
-/// same angular units as the input (degrees by default, radians when
-/// `radians=True`). All derivatives are exact analytic forms — no finite
-/// differences.
-#[pyfunction(signature = (points, n_centers, penalty_order = 2, kernel = "sobolev", radians = false))]
-fn sphere_basis_jet<'py>(
-    py: Python<'py>,
-    points: PyReadonlyArray2<'py, f64>,
-    n_centers: usize,
-    penalty_order: usize,
-    kernel: &str,
-    radians: bool,
-) -> PyResult<Py<PyArray3<f64>>> {
-    let pts = points.as_array();
-    if pts.ncols() != 2 {
-        return Err(py_value_error(format!(
-            "sphere_basis_jet expects points of shape (N, 2) [lat, lon]; got d={}",
-            pts.ncols()
-        )));
-    }
-    if !(1..=4).contains(&penalty_order) {
-        return Err(py_value_error(format!(
-            "sphere_basis_jet penalty_order must be one of 1, 2, 3, 4; got {penalty_order}"
-        )));
-    }
-    let (method, wahba_kernel) = sphere_kernel_kind_from_str(kernel, "sphere_basis_jet")?;
-    let max_degree = matches!(method, SphereMethod::Harmonic).then_some(n_centers);
-    let spec = SphericalSplineBasisSpec {
-        center_strategy: CenterStrategy::FarthestPoint {
-            num_centers: n_centers,
-        },
-        penalty_order,
-        double_penalty: false,
-        radians,
-        method,
-        max_degree,
-        wahba_kernel,
-        identifiability: SphericalSplineIdentifiability::CenterSumToZero,
-        adaptive_degree: false,
-    };
-    let jet = spherical_spline_design_jet(pts, &spec).map_err(basis_error_to_pyerr)?;
-    Ok(jet.into_pyarray(py).unbind())
-}
-
-/// Analytic DESIGN jet `∂Φ/∂(lat, lon)` of the spherical-spline basis built by
-/// `sphere_basis_with_centers` (explicit Wahba centers; harmonic uses
-/// `L = centers.nrows()` as a degree probe, mirroring the forward).
-///
-/// Returns `(N, K, 2)` aligned column-for-column with the
-/// `sphere_basis_with_centers` design, last axis `(∂col/∂lat, ∂col/∂lon)`.
-#[pyfunction(signature = (points, centers, penalty_order = 2, kernel = "sobolev", radians = false))]
-fn sphere_basis_jet_with_centers<'py>(
-    py: Python<'py>,
-    points: PyReadonlyArray2<'py, f64>,
-    centers: PyReadonlyArray2<'py, f64>,
-    penalty_order: usize,
-    kernel: &str,
-    radians: bool,
-) -> PyResult<Py<PyArray3<f64>>> {
-    let pts = points.as_array();
-    let ctrs = centers.as_array();
-    if pts.ncols() != 2 {
-        return Err(py_value_error(format!(
-            "sphere_basis_jet_with_centers expects points of shape (N, 2) [lat, lon]; got d={}",
-            pts.ncols()
-        )));
-    }
-    if ctrs.ncols() != 2 {
-        return Err(py_value_error(format!(
-            "sphere_basis_jet_with_centers expects centers of shape (K, 2) [lat, lon]; got d={}",
-            ctrs.ncols()
-        )));
-    }
-    if !(1..=4).contains(&penalty_order) {
-        return Err(py_value_error(format!(
-            "sphere_basis_jet_with_centers penalty_order must be one of 1, 2, 3, 4; got {penalty_order}"
-        )));
-    }
-    let (method, wahba_kernel) =
-        sphere_kernel_kind_from_str(kernel, "sphere_basis_jet_with_centers")?;
-    let max_degree = matches!(method, SphereMethod::Harmonic).then_some(ctrs.nrows());
-    let spec = SphericalSplineBasisSpec {
-        center_strategy: CenterStrategy::UserProvided(ctrs.to_owned()),
-        penalty_order,
-        double_penalty: false,
-        radians,
-        method,
-        max_degree,
-        wahba_kernel,
-        identifiability: SphericalSplineIdentifiability::CenterSumToZero,
-        adaptive_degree: false,
-    };
-    let jet = spherical_spline_design_jet(pts, &spec).map_err(basis_error_to_pyerr)?;
-    Ok(jet.into_pyarray(py).unbind())
-}
-
-/// Analytic DESIGN hessian `∂²Φ/∂(lat, lon)²` of the spherical-spline basis,
-/// shape `(N, K, 2, 2)` in the same angular units as the input. With `centers`
-/// it mirrors `sphere_basis_jet_with_centers`, otherwise `sphere_basis_jet`
-/// (auto farthest-point centers, or harmonic degree `L = n_centers`), column for
-/// column. A Wahba basis refuses an evaluation point that coincides with a
-/// center of a kernel that has no Hessian there.
-#[pyfunction(signature = (points, n_centers, centers = None, penalty_order = 2, kernel = "sobolev", radians = false))]
-fn sphere_basis_hessian<'py>(
-    py: Python<'py>,
-    points: PyReadonlyArray2<'py, f64>,
-    n_centers: usize,
-    centers: Option<PyReadonlyArray2<'py, f64>>,
-    penalty_order: usize,
-    kernel: &str,
-    radians: bool,
-) -> PyResult<Py<PyArray4<f64>>> {
-    let pts = points.as_array();
-    if pts.ncols() != 2 {
-        return Err(py_value_error(format!(
-            "sphere_basis_hessian expects points of shape (N, 2) [lat, lon]; got d={}",
-            pts.ncols()
-        )));
-    }
-    if !(1..=4).contains(&penalty_order) {
-        return Err(py_value_error(format!(
-            "sphere_basis_hessian penalty_order must be one of 1, 2, 3, 4; got {penalty_order}"
-        )));
-    }
-    let (method, wahba_kernel) = sphere_kernel_kind_from_str(kernel, "sphere_basis_hessian")?;
-    let harmonic = matches!(method, SphereMethod::Harmonic);
-    let (center_strategy, max_degree) = match centers.as_ref() {
-        Some(ctrs) => {
-            let ctrs = ctrs.as_array();
-            if ctrs.ncols() != 2 {
-                return Err(py_value_error(format!(
-                    "sphere_basis_hessian expects centers of shape (K, 2) [lat, lon]; got d={}",
-                    ctrs.ncols()
-                )));
-            }
-            (
-                CenterStrategy::UserProvided(ctrs.to_owned()),
-                harmonic.then_some(ctrs.nrows()),
-            )
-        }
-        None => (
-            CenterStrategy::FarthestPoint {
-                num_centers: n_centers,
-            },
-            harmonic.then_some(n_centers),
-        ),
-    };
-    let spec = SphericalSplineBasisSpec {
-        center_strategy,
-        penalty_order,
-        double_penalty: false,
-        radians,
-        method,
-        max_degree,
-        wahba_kernel,
-        identifiability: SphericalSplineIdentifiability::CenterSumToZero,
-        adaptive_degree: false,
-    };
-    let hessian = spherical_spline_design_hessian(pts, &spec).map_err(basis_error_to_pyerr)?;
-    Ok(hessian.into_pyarray(py).unbind())
-}
+const PREFERRED_PREDICTION_COLUMNS: &[&str] = &[
+    // Estimand-explicit schema (#2785): the plug-in pair, the posterior
+    // estimand, then its uncertainty columns, in the order the docs list them.
+    "linear_predictor_plugin",
+    "mean_plugin",
+    "posterior_mean",
+    "linear_predictor_standard_error",
+    "posterior_mean_standard_error",
+    "posterior_mean_lower",
+    "posterior_mean_upper",
+    // Class-specific schema retained by the transformation-normal and
+    // Bernoulli marginal-slope classes.
+    "linear_predictor",
+    "mean",
+    "std_error",
+    "mean_lower",
+    "mean_upper",
+    // The marginal-slope posterior mean's derivative in its score column, on
+    // the probability and the probit scale.
+    "mean_score_derivative",
+    "probit_score_derivative",
+    // Response-scale observation (prediction) interval, emitted only when
+    // `observation_interval=True` and the family supports it; ordered after
+    // the credible mean interval so the standard schema stays stable when off.
+    "observation_lower",
+    "observation_upper",
+    // Issue #365: location-scale / GAMLSS families emit the fitted per-row
+    // distribution scale (e.g. Gaussian σ) so the learned `noise_formula`
+    // function is retrievable from Python; ordered after the mean columns.
+    "noise_scale",
+];
 
 /// Select a topology by fitting every candidate on a table and ranking their evidence
 /// (`gam_predict::topology_selection`).
 ///
-/// `candidates_json` is a list of `{"name", "topology"}` with `topology` a
-/// `CandidateTopology`; `defaults` says they are a default portfolio, whose
-/// dimension-mismatched members are not candidates.
+/// `candidates_json` is a list of pairs of a name and a `TopologyCandidate`, or `null` for
+/// the named topologies that take the term's columns.
 ///
 /// Returns `{"ranked", "failures", "warnings"}`: each ranked candidate with its scores and
 /// its saved `model`, best first, and each failed one with the typed exception of its fit.
-#[pyfunction(signature = (
-    headers,
-    rows,
-    formula,
-    candidates_json,
-    defaults,
-    score_kind,
-    score_scale,
-    config_json,
-    latent = None
-))]
+#[pyfunction]
 fn select_topology_table(
     py: Python<'_>,
-    headers: Vec<String>,
     rows: PyRef<'_, PyEncodedTable>,
     formula: String,
     candidates_json: &str,
-    defaults: bool,
     score_kind: &str,
     score_scale: &str,
     config_json: String,
-    latent: Option<String>,
 ) -> PyResult<Py<PyDict>> {
-    use gam_predict::topology_selection::{
-        TopologyCandidateSource, TopologySelectionRequest, select_topology,
-    };
-    rows.require_headers(&headers).map_err(py_value_error)?;
-    let dataset = rows.dataset.clone();
+    use gam_predict::topology_selection::{TopologySelectionRequest, select_topology};
+    let dataset = &rows.dataset;
     let candidates = serde_json::from_str(candidates_json)
-        .map_err(|err| py_value_error(format!("select_topology: invalid candidates: {err}")))?;
+        .map_err(|err| py_value_error(format!("invalid topology candidate: {err}")))?;
     let score_kind =
         gam::solver::TopologySelectionScoreKind::from_name(score_kind).map_err(py_value_error)?;
     let score_scale =
         gam::solver::TopologySelectionScoreScale::from_name(score_scale).map_err(py_value_error)?;
-    let source = if defaults {
-        TopologyCandidateSource::Defaults
-    } else {
-        TopologyCandidateSource::Explicit
-    };
     let (result, models, errors) = detach_py_result(py, "select_topology_table", move || {
         let selection = select_topology(
-            &dataset,
+            dataset,
             TopologySelectionRequest {
                 formula: &formula,
                 candidates,
-                source,
-                latent: latent.as_deref(),
                 score_kind,
                 score_scale,
                 config_json: Some(&config_json),
@@ -2329,11 +1369,10 @@ fn select_topology_table(
         let entry = PyDict::new(py);
         let error = errors
             .remove(&failure.name)
-            .map(|error| workflow_error_to_pyerr(py, error).into_value(py));
+            .map(|error| workflow_error_to_pyerr(error).into_value(py));
         entry.set_item("error", error)?;
         entry.set_item("name", failure.name)?;
         entry.set_item("stage", failure.stage.as_str())?;
-        entry.set_item("error_type", failure.error_type)?;
         entry.set_item("message", failure.message)?;
         entry.set_item("evidence_at_failure", failure.evidence_at_failure)?;
         failures.append(entry)?;
@@ -2387,7 +1426,7 @@ fn compare_models(
     let labels = match names {
         Some(names) => {
             if names.len() != fits.len() {
-                return Err(PyValueError::new_err(format!(
+                return Err(py_value_error(format!(
                     "len(names)={} does not match len(fits)={}",
                     names.len(),
                     fits.len()
@@ -2436,1441 +1475,17 @@ fn compare_models(
     json_value_to_py(py, &comparison)
 }
 
-#[pyfunction(signature = (x, y, penalty, weights, ridge_lambda))]
-fn gaussian_weighted_ridge_array<'py>(
-    py: Python<'py>,
-    x: PyReadonlyArray2<'py, f64>,
-    y: PyReadonlyArray2<'py, f64>,
-    penalty: PyReadonlyArray2<'py, f64>,
-    weights: PyReadonlyArray1<'py, f64>,
-    ridge_lambda: f64,
-) -> PyResult<(Py<PyArray2<f64>>, Py<PyArray2<f64>>)> {
-    let (coefficients, fitted) = gam::linalg::utils::gaussian_weighted_ridge(
-        x.as_array(),
-        y.as_array(),
-        penalty.as_array(),
-        weights.as_array(),
-        ridge_lambda,
-    )
-    .map_err(py_value_error)?;
-    Ok((
-        coefficients.into_pyarray(py).unbind(),
-        fitted.into_pyarray(py).unbind(),
-    ))
-}
-
-#[pyfunction(signature = (x, y, penalty, weights, ridge_lambda, row_counts = None))]
-fn gaussian_weighted_ridge_batch<'py>(
-    py: Python<'py>,
-    x: PyReadonlyArray3<'py, f64>,
-    y: PyReadonlyArray3<'py, f64>,
-    penalty: PyReadonlyArray2<'py, f64>,
-    weights: PyReadonlyArray2<'py, f64>,
-    ridge_lambda: f64,
-    row_counts: Option<PyReadonlyArray1<'py, usize>>,
-) -> PyResult<(Py<PyArray3<f64>>, Py<PyArray3<f64>>)> {
-    let row_count_view = row_counts.as_ref().map(|counts| counts.as_array());
-    let (coefficients, fitted) = gam::linalg::utils::gaussian_weighted_ridge_batch(
-        x.as_array(),
-        y.as_array(),
-        penalty.as_array(),
-        weights.as_array(),
-        ridge_lambda,
-        row_count_view,
-    )
-    .map_err(py_value_error)?;
-    Ok((
-        coefficients.into_pyarray(py).unbind(),
-        fitted.into_pyarray(py).unbind(),
-    ))
-}
-
-#[pyfunction(signature = (x, y, penalty, weights = None, init_lambda = None, by = None, by_start_col = 0))]
-fn gaussian_reml_fit<'py>(
-    py: Python<'py>,
-    x: PyReadonlyArray2<'py, f64>,
-    y: PyReadonlyArray2<'py, f64>,
-    penalty: PyReadonlyArray2<'py, f64>,
-    weights: Option<PyReadonlyArray1<'py, f64>>,
-    init_lambda: Option<f64>,
-    by: Option<PyReadonlyArray1<'py, f64>>,
-    by_start_col: usize,
-) -> PyResult<Py<PyDict>> {
-    let x_values = x.as_array().to_owned();
-    let y_values = y.as_array().to_owned();
-    let penalty_values = penalty.as_array().to_owned();
-    let weight_values = weights.as_ref().map(|w| w.as_array().to_owned());
-    let by_values = by.as_ref().map(|b| b.as_array().to_owned());
-    let fit = detach_pyresult(py, "gaussian_reml_fit", move || {
-        let gated_x = gate_design_for_forward(
-            x_values.view(),
-            by_values.as_ref().map(|b| b.view()),
-            by_start_col,
-        )
-        .map_err(py_value_error)?;
-        let fit_x = gated_x.as_ref().map_or(x_values.view(), |g| g.view());
-        let gated_weights = gate_weights_for_forward(
-            weight_values.as_ref().map(|w| w.view()),
-            by_values.as_ref().map(|b| b.view()),
-            x_values.nrows(),
-        )
-        .map_err(py_value_error)?;
-        // A singular XᵀWX (p > n, or rank-deficient) is fit through the penalty
-        // pencil when the penalty identifies null(W½X) (gam#3366) and refused
-        // with the engine's typed error otherwise (gam#3310).
-        gaussian_reml_multi_closed_form_with_cache(
-            fit_x,
-            y_values.view(),
-            penalty_values.view(),
-            gated_weights.as_ref().map(|w| w.view()),
-            init_lambda,
-            None,
-        )
-        .map_err(estimation_error_to_pyerr)
-    })?;
-    let out = PyDict::new(py);
-    set_ok_gaussian_reml_items(py, &out, fit)?;
-    Ok(out.unbind())
-}
-
-#[pyfunction(signature = (
-    x,
-    y,
-    penalty,
-    grad_lambda = 0.0,
-    grad_coefficients = None,
-    grad_fitted = None,
-    grad_reml_score = 0.0,
-    grad_edf = 0.0,
-    forward_state = None,
-    weights = None,
-    init_lambda = None,
-    by = None,
-    by_start_col = 0
-))]
-fn gaussian_reml_fit_backward<'py>(
-    py: Python<'py>,
-    x: PyReadonlyArray2<'py, f64>,
-    y: PyReadonlyArray2<'py, f64>,
-    penalty: PyReadonlyArray2<'py, f64>,
-    grad_lambda: f64,
-    grad_coefficients: Option<PyReadonlyArray2<'py, f64>>,
-    grad_fitted: Option<PyReadonlyArray2<'py, f64>>,
-    grad_reml_score: f64,
-    grad_edf: f64,
-    forward_state: Option<&Bound<'py, PyDict>>,
-    weights: Option<PyReadonlyArray1<'py, f64>>,
-    init_lambda: Option<f64>,
-    by: Option<PyReadonlyArray1<'py, f64>>,
-    by_start_col: usize,
-) -> PyResult<Py<PyDict>> {
-    let x_values = x.as_array().to_owned();
-    let y_values = y.as_array().to_owned();
-    let penalty_values = penalty.as_array().to_owned();
-    let weight_values = weights.as_ref().map(|w| w.as_array().to_owned());
-    let by_values = by.as_ref().map(|b| b.as_array().to_owned());
-    let grad_coefficients_values = grad_coefficients.as_ref().map(|g| g.as_array().to_owned());
-    let grad_fitted_values = grad_fitted.as_ref().map(|g| g.as_array().to_owned());
-    let forward_fit = forward_state
-        .map(gaussian_reml_fit_state_from_pydict)
-        .transpose()
-        .map_err(py_value_error)?;
-    let (grad_x, grad_by, grad_y, grad_penalty, grad_weights) =
-        detach_estimation_result(py, "gaussian_reml_fit_backward", move || {
-            let gated_x = gate_design_for_forward(
-                x_values.view(),
-                by_values.as_ref().map(|b| b.view()),
-                by_start_col,
-            )
-            .map_err(EstimationError::InvalidInput)?;
-            let fit_x = gated_x.as_ref().map_or(x_values.view(), |g| g.view());
-            let gated_weights = gate_weights_for_forward(
-                weight_values.as_ref().map(|w| w.view()),
-                by_values.as_ref().map(|b| b.view()),
-                x_values.nrows(),
-            )
-            .map_err(EstimationError::InvalidInput)?;
-            let backward = if let Some(fit) = forward_fit.as_ref() {
-                gaussian_reml_multi_closed_form_backward_from_fit(
-                    fit_x,
-                    y_values.view(),
-                    penalty_values.view(),
-                    gated_weights.as_ref().map(|w| w.view()),
-                    fit,
-                    grad_lambda,
-                    grad_coefficients_values.as_ref().map(|g| g.view()),
-                    grad_fitted_values.as_ref().map(|g| g.view()),
-                    grad_reml_score,
-                    grad_edf,
-                )
-            } else {
-                gaussian_reml_multi_closed_form_backward(
-                    fit_x,
-                    y_values.view(),
-                    penalty_values.view(),
-                    gated_weights.as_ref().map(|w| w.view()),
-                    init_lambda,
-                    grad_lambda,
-                    grad_coefficients_values.as_ref().map(|g| g.view()),
-                    grad_fitted_values.as_ref().map(|g| g.view()),
-                    grad_reml_score,
-                    grad_edf,
-                )
-            }?;
-            let (grad_x, grad_by) = ungate_design_gradient(
-                x_values.view(),
-                by_values.as_ref().map(|b| b.view()),
-                by_start_col,
-                backward.grad_x,
-            )
-            .map_err(EstimationError::InvalidInput)?;
-            let grad_weights =
-                ungate_weight_gradient(by_values.as_ref().map(|b| b.view()), backward.grad_weights);
-            Ok((
-                grad_x,
-                grad_by,
-                backward.grad_y,
-                backward.grad_penalty,
-                grad_weights,
-            ))
-        })?;
-
-    let out = PyDict::new(py);
-    out.set_item("grad_x", grad_x.into_pyarray(py))?;
-    out.set_item("grad_y", grad_y.into_pyarray(py))?;
-    out.set_item("grad_penalty", grad_penalty.into_pyarray(py))?;
-    out.set_item("grad_weights", grad_weights.into_pyarray(py))?;
-    if let Some(grad_by) = grad_by {
-        out.set_item("grad_by", grad_by.into_pyarray(py))?;
-    } else {
-        out.set_item("grad_by", py.None())?;
-    }
-    Ok(out.unbind())
-}
-
-/// The typed Python exception for a response-geometry failure: an unusable request is a
-/// `ValueError`, the template fit keeps its workflow class, and the joint REML keeps its
-/// engine class with its resume evidence.
-fn response_geometry_error_to_pyerr(
-    py: Python<'_>,
-    error: gam_predict::response_geometry::ResponseGeometryError,
-) -> PyErr {
-    match error {
-        gam_predict::response_geometry::ResponseGeometryError::Invalid(message) => {
-            py_value_error(message)
-        }
-        gam_predict::response_geometry::ResponseGeometryError::Fit(workflow) => {
-            workflow_error_to_pyerr(py, workflow)
-        }
-        gam_predict::response_geometry::ResponseGeometryError::Engine(engine) => {
-            estimation_error_to_pyerr(engine)
-        }
-    }
-}
-
-/// Fit a response-geometry GAM (`gam_predict::response_geometry`) and return its saved
-/// container.
-#[pyfunction(signature = (
-    headers,
-    rows,
-    formula,
-    config_json,
-    geometry,
-    response_columns,
-    coordinates = None,
-    reference = -1,
-    fisher_rao_w = None
-))]
-fn fit_response_geometry_table<'py>(
-    py: Python<'py>,
-    headers: Vec<String>,
-    rows: PyRef<'py, PyEncodedTable>,
-    formula: String,
-    config_json: Option<String>,
-    geometry: String,
-    response_columns: Vec<String>,
-    coordinates: Option<String>,
-    reference: isize,
-    fisher_rao_w: Option<PyReadonlyArrayDyn<'py, f64>>,
-) -> PyResult<Py<PyBytes>> {
-    rows.require_headers(&headers).map_err(py_value_error)?;
-    let dataset = rows.dataset.clone();
-    let request = gam_predict::response_geometry::ResponseGeometryRequest {
-        geometry,
-        response_columns,
-        coordinates,
-        reference,
-        fisher_rao_w: fisher_rao_w.as_ref().map(|w| w.as_array().to_owned()),
-    };
-    let bytes = detach_typed_py_result(
-        py,
-        "fit_response_geometry_table",
-        move || {
-            let model = gam_predict::response_geometry::fit_response_geometry(
-                &dataset,
-                &formula,
-                &request,
-                config_json.as_deref(),
-            )?;
-            model
-                .to_saved_bytes()
-                .map_err(gam_predict::response_geometry::ResponseGeometryError::Invalid)
-        },
-        response_geometry_error_to_pyerr,
-    )?;
-    Ok(PyBytes::new(py, &bytes).unbind())
-}
-
-fn load_response_geometry_model(
-    model_bytes: &[u8],
-) -> PyResult<gam_predict::response_geometry::ResponseGeometryModel> {
-    gam_predict::response_geometry::ResponseGeometryModel::from_saved_bytes(model_bytes)
-        .map_err(py_value_error)
-}
-
-/// `(response, tangent)` of a saved response-geometry model at the rows of a table,
-/// projected onto its template's schema first.
-#[pyfunction]
-fn response_geometry_predict_table<'py>(
-    py: Python<'py>,
-    model_bytes: Vec<u8>,
-    headers: Vec<String>,
-    rows: PyRef<'py, PyEncodedTable>,
-) -> PyResult<(Py<PyArray2<f64>>, Py<PyArray2<f64>>)> {
-    rows.require_headers(&headers).map_err(py_value_error)?;
-    let model = load_response_geometry_model(&model_bytes)?;
-    let source = rows.dataset.clone();
-    let (response, tangent) = detach_predict_result(py, "response_geometry_predict_table", move || {
-        let dataset = dataset_with_model_schema_from_encoded(model.template(), &source)?;
-        Ok(model.predict(dataset)?)
-    })?;
-    Ok((response.into_pyarray(py).unbind(), tangent.into_pyarray(py).unbind()))
-}
-
-/// The summary of a saved response-geometry model.
-#[pyfunction]
-fn response_geometry_summary(py: Python<'_>, model_bytes: Vec<u8>) -> PyResult<PyObject> {
-    let model = load_response_geometry_model(&model_bytes)?;
-    let summary = model.summary().map_err(py_value_error)?;
-    json_value_to_py(py, &summary)
-}
-
-/// The fields a saved response-geometry model exposes: geometry, response columns, chart,
-/// base point, tangent dimension, training table kind and curvature estimand.
-#[pyfunction]
-fn response_geometry_model_fields(py: Python<'_>, model_bytes: Vec<u8>) -> PyResult<PyObject> {
-    let model = load_response_geometry_model(&model_bytes)?;
-    let fields = serde_json::json!({
-        "response_geometry": model.response_geometry,
-        "response_columns": model.response_columns,
-        "base_point": model.base_point.to_vec(),
-        "coordinates": model.coordinates,
-        "reference": model.reference,
-        "training_table_kind": model.training_table_kind,
-        "tangent_dimension": model.tangent_dimension(),
-        "curvature": model.curvature,
-    });
-    json_value_to_py(py, &fields)
-}
-
-/// Multi-block Gaussian REML forward fit with per-smooth λ_k.
-///
-/// Programmatic (formula-API-bypass) entry into the exact profiled Gaussian
-/// REML criterion differentiated by `gaussian_reml_fit_blocks_backward`.
-/// Each penalty block receives one λ_k and the joint coefficient map must be
-/// identified by the weighted design plus the canonical penalty roots.
-///
-/// Inputs:
-/// - `designs`: list of per-smooth design blocks `(N, K_k)`.
-/// - `penalties`: list of per-smooth penalty blocks `(K_k, K_k)`.
-/// - `y`: response `(N, 1)`. Multi-output `(N, D>1)` is unsupported here.
-/// - `weights`: optional row weights `(N,)`.
-/// - `init_rhos`: optional warm-start log-λ vector of length F.
-///
-/// Returns a dict with `coefficients` `(P_total, 1)`, `fitted` `(N, 1)`,
-/// `lambdas` `(F,)`, `reml_score` (scalar), `edf` `(F,)`, `col_offsets`
-/// `(F+1,)`.
-#[pyfunction(signature = (
-    designs,
-    penalties,
-    y,
-    weights = None,
-    init_rhos = None
-))]
-fn gaussian_reml_fit_blocks_forward<'py>(
-    py: Python<'py>,
-    designs: Vec<PyReadonlyArray2<'py, f64>>,
-    penalties: Vec<PyReadonlyArray2<'py, f64>>,
-    y: PyReadonlyArray2<'py, f64>,
-    weights: Option<PyReadonlyArray1<'py, f64>>,
-    init_rhos: Option<PyReadonlyArray1<'py, f64>>,
-) -> PyResult<Py<PyDict>> {
-    if designs.is_empty() {
-        return Err(py_value_error(
-            "gaussian_reml_fit_blocks_forward requires at least one block".to_string(),
-        ));
-    }
-    if designs.len() != penalties.len() {
-        return Err(py_value_error(format!(
-            "designs and penalties must have equal length; got {} vs {}",
-            designs.len(),
-            penalties.len(),
-        )));
-    }
-
-    let n_rows = designs[0].as_array().nrows();
-    let mut col_offsets: Vec<usize> = vec![0];
-    // Running width: the prefix-sum is carried, never re-read off the tail.
-    let mut p_total = 0usize;
-    for (i, d) in designs.iter().enumerate() {
-        let view = d.as_array();
-        if view.nrows() != n_rows {
-            return Err(py_value_error(format!(
-                "designs[{}].nrows={} does not match designs[0].nrows={}",
-                i,
-                view.nrows(),
-                n_rows,
-            )));
-        }
-        if let Some(((row, col), value)) = view.indexed_iter().find(|(_, value)| !value.is_finite())
-        {
-            return Err(py_value_error(format!(
-                "designs[{i}][{row},{col}] must be finite; got {value}"
-            )));
-        }
-        p_total += view.ncols();
-        col_offsets.push(p_total);
-    }
-    if n_rows == 0 || p_total == 0 {
-        return Err(py_value_error(
-            "gaussian_reml_fit_blocks_forward requires non-empty rows and at least one coefficient column"
-                .to_string(),
-        ));
-    }
-    let designs_owned: Vec<Array2<f64>> = designs
-        .iter()
-        .map(|design| design.as_array().to_owned())
-        .collect();
-    let mut penalties_owned: Vec<Array2<f64>> = Vec::with_capacity(designs.len());
-    for (i, p) in penalties.iter().enumerate() {
-        let pv = p.as_array();
-        let k = col_offsets[i + 1] - col_offsets[i];
-        if pv.nrows() != k || pv.ncols() != k {
-            return Err(py_value_error(format!(
-                "penalties[{}] shape {}x{} does not match design block size {}",
-                i,
-                pv.nrows(),
-                pv.ncols(),
-                k,
-            )));
-        }
-        if let Some(((row, col), value)) = pv.indexed_iter().find(|(_, value)| !value.is_finite()) {
-            return Err(py_value_error(format!(
-                "penalties[{i}][{row},{col}] must be finite; got {value}"
-            )));
-        }
-        penalties_owned.push(pv.to_owned());
-    }
-
-    let y_arr = y.as_array();
-    if y_arr.nrows() != n_rows {
-        return Err(py_value_error(format!(
-            "y.nrows={} does not match design N={}",
-            y_arr.nrows(),
-            n_rows,
-        )));
-    }
-    if y_arr.ncols() != 1 {
-        return Err(py_value_error(format!(
-            "gaussian_reml_fit_blocks_forward requires y of shape (N, 1); got (N, {})",
-            y_arr.ncols(),
-        )));
-    }
-    if let Some(((row, col), value)) = y_arr.indexed_iter().find(|(_, value)| !value.is_finite()) {
-        return Err(py_value_error(format!(
-            "y[{row},{col}] must be finite; got {value}"
-        )));
-    }
-    let y_col: ndarray::Array1<f64> = y_arr.column(0).to_owned();
-
-    let weights_owned: ndarray::Array1<f64> = match weights.as_ref() {
-        Some(w) => {
-            let wa = w.as_array();
-            if wa.len() != n_rows {
-                return Err(py_value_error(format!(
-                    "weights.len={} does not match N={}",
-                    wa.len(),
-                    n_rows,
-                )));
-            }
-            if let Some((row, value)) = wa
-                .iter()
-                .enumerate()
-                .find(|(_, value)| !value.is_finite() || **value < 0.0)
-            {
-                return Err(py_value_error(format!(
-                    "weights[{row}] must be finite and non-negative; got {value}"
-                )));
-            }
-            wa.to_owned()
-        }
-        None => ndarray::Array1::from_elem(n_rows, 1.0),
-    };
-    let heuristic_owned: Option<Vec<f64>> = match init_rhos.as_ref() {
-        Some(r) => {
-            let rv = r.as_array();
-            if rv.len() != designs.len() {
-                return Err(py_value_error(format!(
-                    "init_rhos.len={} does not match F={}",
-                    rv.len(),
-                    designs.len(),
-                )));
-            }
-            if let Some((block, value)) =
-                rv.iter().enumerate().find(|(_, value)| !value.is_finite())
-            {
-                return Err(py_value_error(format!(
-                    "init_rhos[{block}] must be finite; got {value}"
-                )));
-            }
-            Some(rv.iter().copied().collect())
-        }
-        None => None,
-    };
-
-    let weights_for_fit = weights_owned.clone();
-    let fit = detach_estimation_result(py, "gaussian_reml_fit_blocks_forward", move || {
-        gam::solver::gaussian_reml::gaussian_reml_fit_blocks_exact(
-            &designs_owned,
-            &penalties_owned,
-            y_col.view(),
-            Some(weights_for_fit.view()),
-            heuristic_owned.as_deref(),
-        )
-    })?;
-
-    let lambdas = fit.lambdas.clone();
-    if let Some((block, value)) = lambdas
-        .iter()
-        .enumerate()
-        .find(|(_, value)| !value.is_finite() || **value <= 0.0)
-    {
-        return Err(py_value_error(format!(
-            "fitted lambda[{block}] must be finite and positive; got {value}"
-        )));
-    }
-
-    let out = PyDict::new(py);
-    out.set_item("coefficients", fit.coefficients.into_pyarray(py))?;
-    out.set_item("fitted", fit.fitted.into_pyarray(py))?;
-    out.set_item("lambdas", lambdas.into_pyarray(py))?;
-    out.set_item("log_lambdas", fit.log_lambdas.into_pyarray(py))?;
-    out.set_item("reml_score", fit.reml_score)?;
-    out.set_item("edf", fit.edf.into_pyarray(py))?;
-    out.set_item(
-        "col_offsets",
-        ndarray::Array1::from_iter(col_offsets.into_iter().map(|v| v as u64)).into_pyarray(py),
-    )?;
-    Ok(out.unbind())
-}
-
-#[pyfunction(signature = (designs, penalties, y, weights = None, init_rhos = None))]
-fn gaussian_reml_fit_blocks_orthogonal_forward<'py>(
-    py: Python<'py>,
-    designs: Vec<PyReadonlyArray2<'py, f64>>,
-    penalties: Vec<PyReadonlyArray2<'py, f64>>,
-    y: PyReadonlyArray2<'py, f64>,
-    weights: Option<PyReadonlyArray1<'py, f64>>,
-    init_rhos: Option<PyReadonlyArray1<'py, f64>>,
-) -> PyResult<Py<PyDict>> {
-    let designs_owned = designs
-        .iter()
-        .map(|design| design.as_array().to_owned())
-        .collect::<Vec<_>>();
-    let penalties_owned = penalties
-        .iter()
-        .map(|penalty| penalty.as_array().to_owned())
-        .collect::<Vec<_>>();
-    let y_owned = y.as_array().to_owned();
-    let weights_owned = weights
-        .as_ref()
-        .map(|weights| weights.as_array().to_owned());
-    let init_owned = init_rhos.as_ref().map(|rhos| rhos.as_array().to_vec());
-    let fit = detach_estimation_result(
-        py,
-        "gaussian_reml_fit_blocks_orthogonal_forward",
-        move || {
-            gaussian_reml_blocks_orthogonal_shared_scale(
-                &designs_owned,
-                &penalties_owned,
-                y_owned.view(),
-                weights_owned.as_ref().map(|weights| weights.view()),
-                init_owned.as_deref(),
-            )
-        },
-    )?;
-    let out = PyDict::new(py);
-    let coef_list = PyList::empty(py);
-    for coef in fit.coefficients {
-        coef_list.append(coef.into_pyarray(py))?;
-    }
-    out.set_item("coefficients", coef_list)?;
-    out.set_item("fitted", fit.fitted.into_pyarray(py))?;
-    out.set_item("lambdas", fit.lambdas.into_pyarray(py))?;
-    out.set_item("log_lambdas", fit.log_lambdas.into_pyarray(py))?;
-    out.set_item("reml_score", fit.reml_score)?;
-    out.set_item("edf", fit.edf.into_pyarray(py))?;
-    Ok(out.unbind())
-}
-
-/// Analytic backward for the multi-block per-smooth-λ Gaussian REML forward.
-///
-/// Computes VJPs of (coefficients, fitted, lambdas, log_lambdas, reml_score,
-/// edf) back to (design_blocks, penalty_blocks, y, weights). The VJP is
-/// assembled at the converged log-λ vector: fixed-ρ β/fitted/profiled-REML/EDF
-/// terms are accumulated first, then the smoothing-parameter sensitivity is
-/// routed through the F×F profiled REML score Hessian from the implicit optimum.
-#[pyfunction(signature = (
-    designs,
-    penalties,
-    y,
-    weights,
-    log_lambdas,
-    grad_coefficients = None,
-    grad_fitted = None,
-    grad_lambdas = None,
-    grad_log_lambdas = None,
-    grad_reml_score = 0.0,
-    grad_edf = None,
-))]
-fn gaussian_reml_fit_blocks_backward<'py>(
-    py: Python<'py>,
-    designs: Vec<PyReadonlyArray2<'py, f64>>,
-    penalties: Vec<PyReadonlyArray2<'py, f64>>,
-    y: PyReadonlyArray2<'py, f64>,
-    weights: Option<PyReadonlyArray1<'py, f64>>,
-    log_lambdas: PyReadonlyArray1<'py, f64>,
-    grad_coefficients: Option<PyReadonlyArray2<'py, f64>>,
-    grad_fitted: Option<PyReadonlyArray2<'py, f64>>,
-    grad_lambdas: Option<PyReadonlyArray1<'py, f64>>,
-    grad_log_lambdas: Option<PyReadonlyArray1<'py, f64>>,
-    grad_reml_score: f64,
-    grad_edf: Option<PyReadonlyArray1<'py, f64>>,
-) -> PyResult<Py<PyDict>> {
-    if designs.is_empty() {
-        return Err(py_value_error(
-            "gaussian_reml_fit_blocks_backward requires at least one block".to_string(),
-        ));
-    }
-    if designs.len() != penalties.len() {
-        return Err(py_value_error(format!(
-            "designs and penalties must have equal length; got {} vs {}",
-            designs.len(),
-            penalties.len(),
-        )));
-    }
-
-    let n_rows = designs[0].as_array().nrows();
-    let designs_owned: Vec<Array2<f64>> = designs
-        .iter()
-        .enumerate()
-        .map(|(i, d)| {
-            let v = d.as_array();
-            if v.nrows() != n_rows {
-                return Err(py_value_error(format!(
-                    "designs[{}].nrows={} does not match designs[0].nrows={}",
-                    i,
-                    v.nrows(),
-                    n_rows,
-                )));
-            }
-            Ok(v.to_owned())
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let penalties_owned: Vec<Array2<f64>> = penalties
-        .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            let v = p.as_array();
-            let k = designs_owned[i].ncols();
-            if v.nrows() != k || v.ncols() != k {
-                return Err(py_value_error(format!(
-                    "penalties[{}] shape {}x{} does not match design block size {}",
-                    i,
-                    v.nrows(),
-                    v.ncols(),
-                    k,
-                )));
-            }
-            Ok(v.to_owned())
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let y_arr = y.as_array();
-    if y_arr.nrows() != n_rows {
-        return Err(py_value_error(format!(
-            "y.nrows={} does not match design N={}",
-            y_arr.nrows(),
-            n_rows,
-        )));
-    }
-    if y_arr.ncols() != 1 {
-        return Err(py_value_error(format!(
-            "gaussian_reml_fit_blocks_backward requires y of shape (N, 1); got (N, {})",
-            y_arr.ncols(),
-        )));
-    }
-    let y_owned: Array1<f64> = y_arr.column(0).to_owned();
-
-    let weights_owned: Array1<f64> = match weights.as_ref() {
-        Some(w) => {
-            let wa = w.as_array();
-            if wa.len() != n_rows {
-                return Err(py_value_error(format!(
-                    "weights.len={} does not match N={}",
-                    wa.len(),
-                    n_rows,
-                )));
-            }
-            if wa.iter().any(|value| !value.is_finite() || *value < 0.0) {
-                return Err(py_value_error(
-                    "weights must contain finite non-negative values".to_string(),
-                ));
-            }
-            wa.to_owned()
-        }
-        None => Array1::from_elem(n_rows, 1.0),
-    };
-
-    let rhos_view = log_lambdas.as_array();
-    if rhos_view.len() != designs_owned.len() {
-        return Err(py_value_error(format!(
-            "log_lambdas.len={} does not match F={}",
-            rhos_view.len(),
-            designs_owned.len(),
-        )));
-    }
-    let init_rhos: Vec<f64> = rhos_view.iter().copied().collect();
-    if init_rhos.iter().any(|value| !value.is_finite()) {
-        return Err(py_value_error(
-            "log_lambdas must contain only finite values".to_string(),
-        ));
-    }
-
-    let grad_coef_owned = grad_coefficients.as_ref().map(|g| g.as_array().to_owned());
-    let grad_fitted_owned = grad_fitted.as_ref().map(|g| g.as_array().to_owned());
-    let grad_lam_owned = grad_lambdas.as_ref().map(|g| g.as_array().to_owned());
-    let grad_log_lam_owned = grad_log_lambdas.as_ref().map(|g| g.as_array().to_owned());
-    let grad_edf_owned = grad_edf.as_ref().map(|g| g.as_array().to_owned());
-
-    let designs_for_thread = designs_owned.clone();
-    let penalties_for_thread = penalties_owned.clone();
-    let y_for_thread = y_owned.clone();
-    let weights_for_thread = weights_owned.clone();
-    let init_rhos_for_thread = init_rhos.clone();
-
-    let backward = detach_estimation_result(py, "gaussian_reml_fit_blocks_backward", move || {
-        gam::solver::gaussian_reml::gaussian_reml_fit_blocks_backward_analytic(
-            &designs_for_thread,
-            &penalties_for_thread,
-            y_for_thread.view(),
-            weights_for_thread.view(),
-            init_rhos_for_thread.as_slice(),
-            grad_coef_owned.as_ref().map(|a| a.view()),
-            grad_fitted_owned.as_ref().map(|a| a.view()),
-            grad_lam_owned.as_ref().map(|a| a.view()),
-            grad_log_lam_owned.as_ref().map(|a| a.view()),
-            grad_reml_score,
-            grad_edf_owned.as_ref().map(|a| a.view()),
-        )
-    })?;
-
-    let out = PyDict::new(py);
-    let grad_designs_py: Vec<Bound<'py, PyArray2<f64>>> = backward
-        .grad_designs
-        .into_iter()
-        .map(|a| a.into_pyarray(py))
-        .collect();
-    let grad_penalties_py: Vec<Bound<'py, PyArray2<f64>>> = backward
-        .grad_penalties
-        .into_iter()
-        .map(|a| a.into_pyarray(py))
-        .collect();
-    out.set_item("grad_designs", grad_designs_py)?;
-    out.set_item("grad_penalties", grad_penalties_py)?;
-    out.set_item("grad_y", backward.grad_y.into_pyarray(py))?;
-    out.set_item("grad_weights", backward.grad_weights.into_pyarray(py))?;
-    Ok(out.unbind())
-}
-
-/// Constrained Gaussian REML forward fit with a single penalty block and an
-/// optional linear inequality system `A·β ≥ b`.
-///
-/// Wraps the constrained Gaussian REML driver
-/// (`constrained_gaussian_reml_forward` over a `LinearInequalityConstraints`
-/// system) that backs the formula-API shape constraints. Forward-only: no analytic VJP through the active-set
-/// inner solver is exposed here (the BUG-3 tangent-projection backward
-/// is implemented inside the REML driver but not yet plumbed out as a
-/// reusable Python VJP — see `gaussian_reml_fit_blocks_forward` for the
-/// equivalent forward-only contract).
-///
-/// Inputs:
-/// * `x` — design matrix `(N, M)` (single block).
-/// * `y` — response `(N, 1)`.
-/// * `penalty` — `(M, M)` smoothing penalty for the single block.
-/// * `weights` — optional row weights `(N,)`; defaults to ones.
-/// * `init_log_lambda` — optional scalar warm-start in log-λ.
-/// * `a_inequality` — `(R, M)` inequality matrix; pass an empty (0×M)
-///   array (or `None`) for the unconstrained case.
-/// * `b_inequality` — `(R,)` inequality RHS; same length as `a_inequality.nrows()`.
-///
-/// Outputs (dict): `coefficients (M, 1)`, `fitted (N, 1)`,
-/// `lambda` (scalar), `log_lambda` (scalar), `reml_score` (scalar),
-/// `edf` (scalar), `active_indices` (`(K,)` uint64 row indices of `A` at
-/// the converged β).
-#[pyfunction(signature = (
-    x,
-    y,
-    penalty,
-    weights = None,
-    init_log_lambda = None,
-    a_inequality = None,
-    b_inequality = None,
-))]
-fn gaussian_reml_fit_with_constraints_forward<'py>(
-    py: Python<'py>,
-    x: PyReadonlyArray2<'py, f64>,
-    y: PyReadonlyArray2<'py, f64>,
-    penalty: PyReadonlyArray2<'py, f64>,
-    weights: Option<PyReadonlyArray1<'py, f64>>,
-    init_log_lambda: Option<f64>,
-    a_inequality: Option<PyReadonlyArray2<'py, f64>>,
-    b_inequality: Option<PyReadonlyArray1<'py, f64>>,
-) -> PyResult<Py<PyDict>> {
-    let x_view = x.as_array();
-    let y_view = y.as_array();
-    let penalty_view = penalty.as_array();
-
-    let n_rows = x_view.nrows();
-    let p_cols = x_view.ncols();
-
-    if y_view.nrows() != n_rows {
-        return Err(py_value_error(format!(
-            "gaussian_reml_fit_with_constraints_forward: y has {} rows but X has {}",
-            y_view.nrows(),
-            n_rows,
-        )));
-    }
-    if y_view.ncols() != 1 {
-        return Err(py_value_error(format!(
-            "gaussian_reml_fit_with_constraints_forward requires y of shape (N, 1); got (N, {})",
-            y_view.ncols(),
-        )));
-    }
-    if penalty_view.nrows() != p_cols || penalty_view.ncols() != p_cols {
-        return Err(py_value_error(format!(
-            "penalty shape mismatch: expected {p_cols}x{p_cols}, got {}x{}",
-            penalty_view.nrows(),
-            penalty_view.ncols(),
-        )));
-    }
-
-    let weights_owned: Array1<f64> = match weights.as_ref() {
-        Some(w) => {
-            let wa = w.as_array();
-            if wa.len() != n_rows {
-                return Err(py_value_error(format!(
-                    "weights.len={} does not match N={}",
-                    wa.len(),
-                    n_rows,
-                )));
-            }
-            wa.to_owned()
-        }
-        None => Array1::from_elem(n_rows, 1.0),
-    };
-
-    // Build the constraint payload. An empty A (0 rows) is treated as "no
-    // constraint" — same convention used internally when no shape constraint
-    // is active.
-    let constraints_opt: Option<gam::solver::pirls::LinearInequalityConstraints> =
-        match (a_inequality.as_ref(), b_inequality.as_ref()) {
-            (Some(a_arr), Some(b_arr)) => {
-                let a_view = a_arr.as_array();
-                let b_view = b_arr.as_array();
-                if a_view.nrows() == 0 {
-                    None
-                } else {
-                    if a_view.ncols() != p_cols {
-                        return Err(py_value_error(format!(
-                            "a_inequality has {} cols; expected {p_cols} to match X columns",
-                            a_view.ncols(),
-                        )));
-                    }
-                    if b_view.len() != a_view.nrows() {
-                        return Err(py_value_error(format!(
-                            "b_inequality length {} does not match a_inequality rows {}",
-                            b_view.len(),
-                            a_view.nrows(),
-                        )));
-                    }
-                    Some(
-                        gam::solver::pirls::LinearInequalityConstraints::new(
-                            a_view.to_owned(),
-                            b_view.to_owned(),
-                        )
-                        .map_err(py_value_error)?,
-                    )
-                }
-            }
-            (None, None) => None,
-            _ => {
-                return Err(py_value_error(
-                    "a_inequality and b_inequality must both be provided or both omitted"
-                        .to_string(),
-                ));
-            }
-        };
-
-    let x_owned = x_view.to_owned();
-    let y_owned = y_view.to_owned();
-    let penalty_owned = penalty_view.to_owned();
-    let init_lambda = init_log_lambda.map(f64::exp);
-    let fit = detach_estimation_result(
-        py,
-        "gaussian_reml_fit_with_constraints_forward",
-        move || {
-            gam::solver::constrained_gaussian_reml::constrained_gaussian_reml_forward(
-                gam::solver::constrained_gaussian_reml::ConstrainedGaussianRemlForwardProblem {
-                    x: x_owned.view(),
-                    y: y_owned.view(),
-                    penalty: penalty_owned.view(),
-                    weights: Some(weights_owned.view()),
-                    constraints: constraints_opt.as_ref(),
-                    init_lambda,
-                },
-            )
-        },
-    )?;
-
-    let out = PyDict::new(py);
-    out.set_item("coefficients", fit.coefficients.into_pyarray(py))?;
-    out.set_item("fitted", fit.fitted.into_pyarray(py))?;
-    out.set_item("lambda", fit.lambda)?;
-    out.set_item("log_lambda", fit.lambda.ln())?;
-    out.set_item("reml_score", fit.reml_score)?;
-    out.set_item("edf", fit.edf)?;
-    out.set_item("active_indices", fit.active_indices.into_pyarray(py))?;
-    Ok(out.unbind())
-}
-
-/// Analytic backward (VJP) for `gaussian_reml_fit_with_constraints_forward`.
-///
-/// At an active certificate the accepted face is affine,
-/// `A_act β̂ = b_act`, and its tangent space is `null(A_act)`.  The core
-/// adjoint retains the full affine `β̂` while replacing the unconstrained
-/// response and penalty kernels by
-/// `P = Z (ZᵀHZ)⁻¹ Zᵀ` and `Q = Z (ZᵀSZ)⁺ Zᵀ`.  This carries the penalty's
-/// affine cross/constant terms exactly; a response-shifted homogeneous solve
-/// would not.
-///
-/// Implementation status:
-/// - **Interior cert (empty active set):** the projection `Z = I_p` is the
-///   identity, so the tangent-projected VJP coincides with the unconstrained
-///   closed-form Gaussian REML backward. This case delegates to
-///   `gaussian_reml_multi_closed_form_backward` and produces gradients
-///   identical to `gaussian_reml_fit_backward` (round-off agreement).
-/// - **Active cert (non-empty active set):** delegate the cached forward state
-///   and constraint certificate to the core KKT/envelope adjoint.  It supports
-///   nonzero affine bounds and emits a typed `GradientUnavailableError` at a
-///   weakly-active boundary where the derivative is genuinely set-valued.
-#[pyfunction(signature = (
-    x,
-    y,
-    penalty,
-    weights = None,
-    a_inequality = None,
-    b_inequality = None,
-    log_lambda_at_optimum = None,
-    coefficients_at_optimum = None,
-    fitted_at_optimum = None,
-    active_indices = None,
-    grad_coefficients = None,
-    grad_fitted = None,
-    grad_lambda = 0.0,
-    grad_log_lambda = 0.0,
-    grad_reml_score = 0.0,
-    grad_edf = 0.0,
-))]
-fn gaussian_reml_fit_with_constraints_backward<'py>(
-    py: Python<'py>,
-    x: PyReadonlyArray2<'py, f64>,
-    y: PyReadonlyArray2<'py, f64>,
-    penalty: PyReadonlyArray2<'py, f64>,
-    weights: Option<PyReadonlyArray1<'py, f64>>,
-    a_inequality: Option<PyReadonlyArray2<'py, f64>>,
-    b_inequality: Option<PyReadonlyArray1<'py, f64>>,
-    log_lambda_at_optimum: Option<f64>,
-    // The active-face core differentiates the accepted affine KKT state and
-    // therefore consumes the exact forward coefficients instead of launching
-    // a second, potentially different smoothing optimization.
-    coefficients_at_optimum: Option<PyReadonlyArray2<'py, f64>>,
-    fitted_at_optimum: Option<PyReadonlyArray2<'py, f64>>,
-    active_indices: Option<PyReadonlyArray1<'py, u64>>,
-    grad_coefficients: Option<PyReadonlyArray2<'py, f64>>,
-    grad_fitted: Option<PyReadonlyArray2<'py, f64>>,
-    grad_lambda: f64,
-    grad_log_lambda: f64,
-    grad_reml_score: f64,
-    grad_edf: f64,
-) -> PyResult<Py<PyDict>> {
-    if let Some(coefficients) = coefficients_at_optimum.as_ref() {
-        let coeffs = coefficients.as_array();
-        if coeffs.nrows() != x.as_array().ncols() || coeffs.ncols() != y.as_array().ncols() {
-            return Err(py_value_error(format!(
-                "coefficients_at_optimum shape mismatch: expected ({}, {}), got ({}, {})",
-                x.as_array().ncols(),
-                y.as_array().ncols(),
-                coeffs.nrows(),
-                coeffs.ncols()
-            )));
-        }
-    }
-    if let Some(fitted) = fitted_at_optimum.as_ref() {
-        let fit = fitted.as_array();
-        if fit.dim() != y.as_array().dim() {
-            return Err(py_value_error(format!(
-                "fitted_at_optimum shape mismatch: expected {:?}, got {:?}",
-                y.as_array().dim(),
-                fit.dim()
-            )));
-        }
-    }
-
-    // Determine whether the active set is empty (interior cert).
-    let active_empty = match active_indices.as_ref() {
-        Some(a) => a.as_array().len() == 0,
-        None => true,
-    };
-    // No active constraint matrix at all is also the interior-cert case.
-    let no_constraints = match a_inequality.as_ref() {
-        Some(a) => a.as_array().nrows() == 0,
-        None => true,
-    };
-    let is_interior = active_empty || no_constraints;
-
-    if !is_interior {
-        let lambda = log_lambda_at_optimum
-            .map(f64::exp)
-            .filter(|value| value.is_finite() && *value > 0.0)
-            .ok_or_else(|| {
-                py_value_error(
-                    "active constrained REML backward requires the accepted finite log-lambda"
-                        .to_string(),
-                )
-            })?;
-        let coefficients = coefficients_at_optimum.as_ref().ok_or_else(|| {
-            py_value_error(
-                "active constrained REML backward requires coefficients_at_optimum".to_string(),
-            )
-        })?;
-        let a = a_inequality.as_ref().ok_or_else(|| {
-            py_value_error("active constrained REML backward requires a_inequality".to_string())
-        })?;
-        let b = b_inequality.as_ref().ok_or_else(|| {
-            py_value_error("active constrained REML backward requires b_inequality".to_string())
-        })?;
-        let active = active_indices.as_ref().ok_or_else(|| {
-            py_value_error("active constrained REML backward requires active_indices".to_string())
-        })?;
-
-        let x_owned = x.as_array().to_owned();
-        let y_owned = y.as_array().to_owned();
-        let penalty_owned = penalty.as_array().to_owned();
-        let weights_owned = weights.as_ref().map(|values| values.as_array().to_owned());
-        let a_owned = a.as_array().to_owned();
-        let b_owned = b.as_array().to_owned();
-        let active_owned = active.as_array().to_owned();
-        let coefficients_owned = coefficients.as_array().to_owned();
-        let grad_coefficients_owned = grad_coefficients
-            .as_ref()
-            .map(|values| values.as_array().to_owned());
-        let grad_fitted_owned = grad_fitted
-            .as_ref()
-            .map(|values| values.as_array().to_owned());
-        let backward = detach_pyresult(
-            py,
-            "gaussian_reml_fit_with_constraints_backward",
-            move || {
-                gam::solver::constrained_gaussian_reml::constrained_gaussian_reml_backward(
-                    gam::solver::constrained_gaussian_reml::ConstrainedGaussianRemlBackwardProblem {
-                        x: x_owned.view(),
-                        y: y_owned.view(),
-                        penalty: penalty_owned.view(),
-                        weights: weights_owned.as_ref().map(|values| values.view()),
-                        a_inequality: a_owned.view(),
-                        b_inequality: b_owned.view(),
-                        active_indices: active_owned.view(),
-                        lambda,
-                        coefficients: coefficients_owned.view(),
-                        grad_coefficients: grad_coefficients_owned
-                            .as_ref()
-                            .map(|values| values.view()),
-                        grad_fitted: grad_fitted_owned.as_ref().map(|values| values.view()),
-                        grad_lambda,
-                        grad_log_lambda,
-                        grad_reml_score,
-                        grad_edf,
-                    },
-                )
-                .map_err(estimation_error_to_pyerr)
-            },
-        )?;
-        let out = PyDict::new(py);
-        out.set_item("grad_x", backward.grad_x.into_pyarray(py))?;
-        out.set_item("grad_y", backward.grad_y.into_pyarray(py))?;
-        out.set_item("grad_penalty", backward.grad_penalty.into_pyarray(py))?;
-        out.set_item("grad_weights", backward.grad_weights.into_pyarray(py))?;
-        return Ok(out.unbind());
-    }
-
-    // Interior cert: envelope theorem in full p-space. The constrained
-    // forward converges identically to the unconstrained forward (no
-    // constraint is binding), so the closed-form Gaussian REML backward
-    // applied to the unconstrained problem produces the correct VJP.
-    let init_lambda = log_lambda_at_optimum
-        .map(gam::checked_exp_log_strength)
-        .transpose()
-        .map_err(|error| {
-            py_value_error(format!(
-                "gaussian_reml_fit_with_constraints_backward: {error}"
-            ))
-        })?;
-
-    // The constrained forward returns the smoothing parameter as `lambda`
-    // and `log_lambda`. Upstream `grad_lambda` and `grad_log_lambda` both
-    // pull on the same scalar; chain `grad_log_lambda` through
-    // `dlog λ / dλ = 1/λ` and add to `grad_lambda`.
-    let mut effective_grad_lambda = grad_lambda;
-    if grad_log_lambda != 0.0 {
-        let lam = init_lambda.unwrap_or(0.0);
-        if lam > 0.0 {
-            effective_grad_lambda += grad_log_lambda / lam;
-        } else {
-            // log λ undefined / unstable here. Surface a clear error rather
-            // than silently zero the contribution.
-            return Err(py_value_error(
-                "gaussian_reml_fit_with_constraints_backward: \
-                 grad_log_lambda is non-zero but log_lambda_at_optimum is \
-                 missing or λ ≤ 0; cannot chain dlog λ/dλ = 1/λ."
-                    .to_string(),
-            ));
-        }
-    }
-
-    let x_values = x.as_array().to_owned();
-    let y_values = y.as_array().to_owned();
-    let penalty_values = penalty.as_array().to_owned();
-    let weight_values = weights.as_ref().map(|w| w.as_array().to_owned());
-    let grad_coefficients_values = grad_coefficients.as_ref().map(|g| g.as_array().to_owned());
-    let grad_fitted_values = grad_fitted.as_ref().map(|g| g.as_array().to_owned());
-    let backward = detach_pyresult(
-        py,
-        "gaussian_reml_fit_with_constraints_backward",
-        move || {
-            // Typed engine path: `EstimationError` → matching `gamfit.*Error`
-            // subclass via `estimation_error_to_pyerr` (issue #343).
-            gaussian_reml_multi_closed_form_backward(
-                x_values.view(),
-                y_values.view(),
-                penalty_values.view(),
-                weight_values.as_ref().map(|w| w.view()),
-                init_lambda,
-                effective_grad_lambda,
-                grad_coefficients_values.as_ref().map(|g| g.view()),
-                grad_fitted_values.as_ref().map(|g| g.view()),
-                grad_reml_score,
-                grad_edf,
-            )
-            .map_err(estimation_error_to_pyerr)
-        },
-    )?;
-
-    let out = PyDict::new(py);
-    out.set_item("grad_x", backward.grad_x.into_pyarray(py))?;
-    out.set_item("grad_y", backward.grad_y.into_pyarray(py))?;
-    out.set_item("grad_penalty", backward.grad_penalty.into_pyarray(py))?;
-    out.set_item("grad_weights", backward.grad_weights.into_pyarray(py))?;
-    Ok(out.unbind())
-}
-
-#[pyfunction(signature = (
-    x,
-    y,
-    row_offsets,
-    penalty,
-    weights = None,
-    init_lambda = None,
-    by = None,
-    by_start_col = 0
-))]
-fn gaussian_reml_fit_batched<'py>(
-    py: Python<'py>,
-    x: PyReadonlyArray2<'py, f64>,
-    y: PyReadonlyArray2<'py, f64>,
-    row_offsets: PyReadonlyArray1<'py, usize>,
-    penalty: PyReadonlyArray2<'py, f64>,
-    weights: Option<PyReadonlyArray1<'py, f64>>,
-    init_lambda: Option<f64>,
-    by: Option<PyReadonlyArray1<'py, f64>>,
-    by_start_col: usize,
-) -> PyResult<Py<PyDict>> {
-    let x_values = x.as_array().to_owned();
-    let y_values = y.as_array().to_owned();
-    let row_offset_values = row_offsets.as_array().to_owned();
-    let penalty_values = penalty.as_array().to_owned();
-    let weight_values = weights.as_ref().map(|w| w.as_array().to_owned());
-    let by_values = by.as_ref().map(|b| b.as_array().to_owned());
-    let result = detach_py_result(py, "gaussian_reml_fit_batched", move || {
-        let gated_x = gate_design_for_forward(
-            x_values.view(),
-            by_values.as_ref().map(|b| b.view()),
-            by_start_col,
-        )?;
-        let fit_x = gated_x.as_ref().map_or(x_values.view(), |g| g.view());
-        let gated_weights = gate_weights_for_forward(
-            weight_values.as_ref().map(|w| w.view()),
-            by_values.as_ref().map(|b| b.view()),
-            x_values.nrows(),
-        )?;
-        gaussian_reml_fit_batched_impl(
-            fit_x,
-            y_values.view(),
-            row_offset_values.view(),
-            penalty_values.view(),
-            gated_weights.as_ref().map(|w| w.view()),
-            init_lambda,
-        )
-    })?;
-    let out = PyDict::new(py);
-    set_batched_gaussian_reml_dict_items(py, &out, result)?;
-    Ok(out.unbind())
-}
-
-fn set_batched_gaussian_reml_dict_items<'py>(
-    py: Python<'py>,
-    out: &Bound<'py, PyDict>,
-    result: BatchedGaussianRemlResult,
-) -> PyResult<()> {
-    out.set_item("status", result.statuses)?;
-    out.set_item("lambda", result.lambdas.into_pyarray(py))?;
-    out.set_item("rho", result.rhos.into_pyarray(py))?;
-    out.set_item("reml_score", result.reml_scores.into_pyarray(py))?;
-    out.set_item(
-        "reml_grad_lambda",
-        result.reml_grad_lambdas.into_pyarray(py),
-    )?;
-    out.set_item(
-        "reml_hess_lambda",
-        result.reml_hess_lambdas.into_pyarray(py),
-    )?;
-    out.set_item("reml_grad_rho", result.reml_grad_rhos.into_pyarray(py))?;
-    out.set_item("reml_hess_rho", result.reml_hess_rhos.into_pyarray(py))?;
-    out.set_item(
-        "reml_score_roundoff",
-        result.reml_score_roundoffs.into_pyarray(py),
-    )?;
-    out.set_item(
-        "reml_hess_rho_roundoff",
-        result.reml_hess_rho_roundoffs.into_pyarray(py),
-    )?;
-    out.set_item("edf", result.edf.into_pyarray(py))?;
-    out.set_item("coefficients", result.coefficients.into_pyarray(py))?;
-    out.set_item("fitted", result.fitted.into_pyarray(py))?;
-    out.set_item("sigma2", result.sigma2.into_pyarray(py))?;
-    out.set_item(
-        "cache_penalty_eigenvalues",
-        result.cache_penalty_eigenvalues.into_pyarray(py),
-    )?;
-    out.set_item(
-        "cache_eigenvectors",
-        result.cache_eigenvectors.into_pyarray(py),
-    )?;
-    out.set_item(
-        "cache_coefficient_basis",
-        result.cache_coefficient_basis.into_pyarray(py),
-    )?;
-    out.set_item(
-        "cache_data_null_basis",
-        result.cache_data_null_basis.into_pyarray(py),
-    )?;
-    out.set_item(
-        "cache_xtwx_fingerprints",
-        result.cache_xtwx_fingerprints.into_pyarray(py),
-    )?;
-    out.set_item(
-        "cache_penalty_fingerprints",
-        result.cache_penalty_fingerprints.into_pyarray(py),
-    )?;
-    out.set_item(
-        "cache_logdet_xtwx",
-        result.cache_logdet_xtwx.into_pyarray(py),
-    )?;
-    out.set_item(
-        "cache_logdet_penalty_positive",
-        result.cache_logdet_penalty_positive.into_pyarray(py),
-    )?;
-    out.set_item(
-        "cache_penalty_ranks",
-        result.cache_penalty_ranks.into_pyarray(py),
-    )?;
-    out.set_item("cache_nullities", result.cache_nullities.into_pyarray(py))?;
-    Ok(())
-}
-
-#[pyfunction(signature = (
-    x,
-    y,
-    row_offsets,
-    penalty,
-    grad_lambda = None,
-    grad_coefficients = None,
-    grad_fitted = None,
-    grad_reml_score = None,
-    grad_edf = None,
-    forward_state = None,
-    weights = None,
-    init_lambda = None,
-    by = None,
-    by_start_col = 0
-))]
-fn gaussian_reml_fit_batched_backward<'py>(
-    py: Python<'py>,
-    x: PyReadonlyArray2<'py, f64>,
-    y: PyReadonlyArray2<'py, f64>,
-    row_offsets: PyReadonlyArray1<'py, usize>,
-    penalty: PyReadonlyArray2<'py, f64>,
-    grad_lambda: Option<PyReadonlyArray1<'py, f64>>,
-    grad_coefficients: Option<PyReadonlyArray3<'py, f64>>,
-    grad_fitted: Option<PyReadonlyArray2<'py, f64>>,
-    grad_reml_score: Option<PyReadonlyArray1<'py, f64>>,
-    grad_edf: Option<PyReadonlyArray1<'py, f64>>,
-    forward_state: Option<&Bound<'py, PyDict>>,
-    weights: Option<PyReadonlyArray1<'py, f64>>,
-    init_lambda: Option<f64>,
-    by: Option<PyReadonlyArray1<'py, f64>>,
-    by_start_col: usize,
-) -> PyResult<Py<PyDict>> {
-    let forward_fits = forward_state
-        .map(|state| batched_gaussian_reml_fits_from_pydict(state, row_offsets.as_array()))
-        .transpose()
-        .map_err(py_value_error)?;
-    let x_values = x.as_array().to_owned();
-    let y_values = y.as_array().to_owned();
-    let row_offset_values = row_offsets.as_array().to_owned();
-    let penalty_values = penalty.as_array().to_owned();
-    let weight_values = weights.as_ref().map(|w| w.as_array().to_owned());
-    let grad_lambda_values = grad_lambda.as_ref().map(|g| g.as_array().to_owned());
-    let grad_coefficients_values = grad_coefficients.as_ref().map(|g| g.as_array().to_owned());
-    let grad_fitted_values = grad_fitted.as_ref().map(|g| g.as_array().to_owned());
-    let grad_reml_score_values = grad_reml_score.as_ref().map(|g| g.as_array().to_owned());
-    let grad_edf_values = grad_edf.as_ref().map(|g| g.as_array().to_owned());
-    let by_values = by.as_ref().map(|b| b.as_array().to_owned());
-    let (statuses, grad_x, grad_by, grad_y, grad_penalty, grad_weights) =
-        detach_py_result(py, "gaussian_reml_fit_batched_backward", move || {
-            let gated_x = gate_design_for_forward(
-                x_values.view(),
-                by_values.as_ref().map(|b| b.view()),
-                by_start_col,
-            )?;
-            let fit_x = gated_x.as_ref().map_or(x_values.view(), |g| g.view());
-            let gated_weights = gate_weights_for_forward(
-                weight_values.as_ref().map(|w| w.view()),
-                by_values.as_ref().map(|b| b.view()),
-                x_values.nrows(),
-            )?;
-            let backward = gaussian_reml_fit_batched_backward_impl(
-                fit_x,
-                y_values.view(),
-                row_offset_values.view(),
-                penalty_values.view(),
-                gated_weights.as_ref().map(|w| w.view()),
-                init_lambda,
-                grad_lambda_values.as_ref().map(|g| g.view()),
-                grad_coefficients_values.as_ref().map(|g| g.view()),
-                grad_fitted_values.as_ref().map(|g| g.view()),
-                grad_reml_score_values.as_ref().map(|g| g.view()),
-                grad_edf_values.as_ref().map(|g| g.view()),
-                forward_fits.as_deref(),
-            )?;
-            let (grad_x, grad_by) = ungate_design_gradient(
-                x_values.view(),
-                by_values.as_ref().map(|b| b.view()),
-                by_start_col,
-                backward.grad_x,
-            )?;
-            let grad_weights =
-                ungate_weight_gradient(by_values.as_ref().map(|b| b.view()), backward.grad_weights);
-            Ok((
-                backward.statuses,
-                grad_x,
-                grad_by,
-                backward.grad_y,
-                backward.grad_penalty,
-                grad_weights,
-            ))
-        })?;
-
-    let out = PyDict::new(py);
-    out.set_item("status", statuses)?;
-    out.set_item("grad_x", grad_x.into_pyarray(py))?;
-    out.set_item("grad_y", grad_y.into_pyarray(py))?;
-    out.set_item("grad_penalty", grad_penalty.into_pyarray(py))?;
-    out.set_item("grad_weights", grad_weights.into_pyarray(py))?;
-    if let Some(grad_by) = grad_by {
-        out.set_item("grad_by", grad_by.into_pyarray(py))?;
-    } else {
-        out.set_item("grad_by", py.None())?;
-    }
-    Ok(out.unbind())
-}
-
-/// Read a position fit's `knots_or_centers`: `None`, an integer basis size, or
-/// an explicit float64 vector. [`resolve_basis_locations_1d`] owns all three.
-fn position_basis_locations_arg(
-    value: Option<&Bound<'_, PyAny>>,
-) -> PyResult<PositionBasisLocations> {
-    let Some(value) = value else {
-        return Ok(PositionBasisLocations::Default);
-    };
-    if value.is_instance_of::<PyInt>() && !value.is_instance_of::<PyBool>() {
-        let count: i64 = value.extract()?;
-        let count = usize::try_from(count).map_err(|_| {
-            py_value_error(format!(
-                "knots_or_centers: an integer basis size must be non-negative, got {count}"
-            ))
-        })?;
-        return Ok(PositionBasisLocations::Count(count));
-    }
-    if let Ok(given) = value.extract::<PyReadonlyArray1<'_, f64>>() {
-        return Ok(PositionBasisLocations::Given(given.as_array().to_owned()));
-    }
-    let given: Vec<f64> = value.extract().map_err(|_| {
-        PyTypeError::new_err(
-            "knots_or_centers must be None, an integer basis size, or a 1-D float vector",
-        )
-    })?;
-    Ok(PositionBasisLocations::Given(Array1::from_vec(given)))
-}
-
 #[cfg(test)]
 mod prediction_payload_tests {
     use super::parse_covariance_mode;
-    use gam_predict::InferenceCovarianceMode;
+    use gam_predict::{InferenceCovarianceMode, PredictUncertaintyOptions};
 
     #[test]
     fn public_covariance_modes_are_exact_and_default_to_required_smoothing() {
+        assert_eq!(
+            PredictUncertaintyOptions::default().covariance_mode,
+            InferenceCovarianceMode::SmoothingCorrected
+        );
         assert_eq!(parse_covariance_mode(None).expect("default mode"), None);
         assert_eq!(
             parse_covariance_mode(Some("conditional")).expect("conditional mode"),

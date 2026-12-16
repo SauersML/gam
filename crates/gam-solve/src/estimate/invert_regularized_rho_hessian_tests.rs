@@ -593,7 +593,7 @@ fn a_psd_verdict_taken_at_its_shift_travels_to_the_correction_1561() {
         crate::model_types::CurvatureEvidence::Measured { psd: true },
         Some(clearance),
     );
-    let shift = super::optimizer::inference::certificate_curvature_verdict_resolution(Some(&certificate))
+    let shift = super::optimizer::certificate_curvature_verdict_resolution(Some(&certificate))
         .expect("a PSD verdict decided at a shift publishes that shift");
     assert_eq!(shift, clearance.decided_at_resolution);
     let forwarded = [gam_linalg::curvature_resolution::MeasuredHessianError::new(
@@ -617,7 +617,7 @@ fn a_psd_verdict_taken_at_its_shift_travels_to_the_correction_1561() {
 #[test]
 fn only_a_cleared_measured_verdict_publishes_its_shift_1561() {
     use crate::model_types::{CurvatureEvidence, CurvatureFloorClearance};
-    use super::optimizer::inference::certificate_curvature_verdict_resolution as publish;
+    use super::optimizer::certificate_curvature_verdict_resolution as publish;
 
     let cleared = CurvatureFloorClearance {
         interior_min_eigenvalue: -0.05,
@@ -702,10 +702,10 @@ fn a_criterion_contradicted_direction_travels_to_the_correction_1561() {
     // The withdrawn verdict carries no floor, so the #2748 channel forwards nothing.
     let certificate = certificate_with(CurvatureEvidence::CriterionContradicted, None);
     assert_eq!(
-        super::optimizer::inference::certificate_curvature_verdict_resolution(Some(&certificate)),
+        super::optimizer::certificate_curvature_verdict_resolution(Some(&certificate)),
         None
     );
-    let falsified = super::optimizer::inference::certificate_contradicted_curvature_error(
+    let falsified = super::optimizer::certificate_contradicted_curvature_error(
         Some(&certificate),
         Some(&hessian),
         None,
@@ -740,7 +740,7 @@ fn a_criterion_contradicted_direction_travels_to_the_correction_1561() {
 /// whose judged block still reports a negative eigenvalue, and nothing else.
 #[test]
 fn only_a_contradicted_verdict_publishes_its_falsified_curvature_1561() {
-    use super::optimizer::inference::certificate_contradicted_curvature_error as publish;
+    use super::optimizer::certificate_contradicted_curvature_error as publish;
     use crate::model_types::{CurvatureEvidence, CurvatureFloorClearance};
 
     let (indefinite, _q) = build_with_spectrum(&[0.4, 0.05, -1.651e-6]);

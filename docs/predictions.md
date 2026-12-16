@@ -32,7 +32,7 @@ model.predict(
 | `conformal_level` | `0.9` | Marginal coverage for `interval="conformal"`. Ignored for numeric Wald intervals. |
 | `calibration` | `None` | Held-out labeled calibration table for the split-conformal band; `interval="conformal"` only. It must include the response column. |
 | `training_data` | `None` | Labeled rows (normally the training table) for the exact full-conformal set; `interval="conformal"` only, exclusive with `calibration`. It must include the response column. |
-| `covariance_mode` | `None` | Python accepts `"conditional"` or `"smoothing"` for interval covariance. `None` uses the covariance the fit *publishes* — the definition `summary()` prices its standard errors from: smoothing-corrected whenever the fit carries that matrix, otherwise conditional (a fit certified at an infinite-smoothing rail, for example) — and the result names the resolved definition in `covariance_source`. Naming a mode is a requirement: `"smoothing"` errors when the fit cannot supply the corrected matrix. Cause-specific fits carry the full joint conditional covariance and no smoothing correction, so competing-risks bands are conditional. The CLI uses the equivalent `--covariance-mode conditional|corrected` names. |
+| `covariance_mode` | `None` | Python accepts `"conditional"` or `"smoothing"` for interval covariance. `None` uses the covariance the fit *publishes* — the definition `summary()` prices its standard errors from: smoothing-corrected whenever the fit carries that matrix, otherwise conditional (a fit certified at an infinite-smoothing rail, for example) — and the result names the resolved definition in `covariance_source`. Naming a mode is a requirement: `"smoothing"` errors when the fit cannot supply the corrected matrix. Competing-risks predictions expose the resolved source as `covariance_source`; current cause-specific fits provide the full joint conditional covariance, so callers must request `"conditional"` until the fitter produces a smoothing correction. The CLI uses the equivalent `--covariance-mode conditional|corrected` names. |
 | `observation_interval` | `False` | When `True` and `interval` is numeric, adds response-scale prediction interval columns for families with an observation variance. |
 | `return_type` | `None` | One of `"dict"`, `"numpy"`, `"pandas"`, `"polars"`, `"pyarrow"` for table-shaped outputs. Defaults to the input table kind, falling back to the training table kind. |
 | `id_column` | `None` | Name of a column in `data` whose stringified values are carried through into table outputs and `SurvivalPrediction`. |
@@ -158,22 +158,19 @@ limit:
 --calibration FILE) --level L` runs the same routes; exactly one of the two
 labeled tables is required.
 
-With `training_data` it is the full-conformal set: for every candidate response,
-the labeled rows plus the test row are refitted and the candidate is kept unless
-too many labeled rows conform better than it. It covers Gaussian-identity,
-Bernoulli-logit, Poisson-log, negative-binomial-log and Gamma-log models fitted
-without prior weights; offsets are honoured. The saved model keeps only the
-`p x p` penalty, never per-row training data, so the labeled rows (normally the
-training table, response column included) are passed again at predict time.
-
-Gaussian, Bernoulli and Poisson fits re-select the smoothing strengths with the
-test row included, so it is treated exactly like a training row and the
-finite-sample coverage theorem holds. The output column `conformal_certificate`
-says so per row: `0` (exact_frozen, nothing to re-select), `1` (honest_refit) or
-`2` (conservative_frozen). A negative code is a typed refusal, where the row
-carries the frozen-penalty set with no finite-sample guarantee: `-7` for the
-negative-binomial theta and the Gamma dispersion, which are fitted on the labeled
-rows alone, and the other codes for a model or criterion that cannot re-select.
+With `training_data` it is the full-conformal set of the fit that re-selects
+the smoothing strength by REML on the labeled rows plus the candidate test row,
+for a Gaussian-identity model fitted without prior weights, offsets, or a link
+wiggle. The test row is treated exactly like a training row, so the
+finite-sample coverage theorem holds. The saved model keeps only the `p x p`
+frozen penalty `S_lambda` and its smoothing-parameter count, never per-row
+training data, so the labeled rows (normally the training table, response
+column included) are passed again at predict time. The output adds
+`conformal_certificate`: `0` (exact_frozen, nothing to re-select) or `1`
+(honest_refit) where the guarantee holds, and a negative code for a typed
+refusal (`-1` several smoothing parameters, `-2` a model saved without the
+count, `-3` to `-6` a degenerate criterion or refit), where the row carries the
+frozen-smoothing set with no finite-sample guarantee.
 
 ```python
 import numpy as np
@@ -191,9 +188,7 @@ full = model.predict(
 ```
 
 With `calibration` it is the split-conformal band `mu_hat(x) ± q_hat · s(x)`
-calibrated from a held-out labeled fold: `mu_hat` is the posterior mean the table
-reports and `s` the standard deviation of a fresh response, which reads each
-row's own weight when the fit was weighted. It carries finite-sample marginal
+calibrated from a held-out labeled fold. It carries finite-sample marginal
 coverage `≥ conformal_level` regardless of model misspecification, and applies
 to any standard GAM family.
 
@@ -225,31 +220,28 @@ It may be any size and is independent of the training set. `covariance_mode`,
 `observation_interval`, `return_type`, and `id_column` behave as in
 `predict`.
 
-## Predicting from a numeric array
+## Predicting from a NumPy array
 
-For models fitted via `gamfit.fit_array(...)` (positional columns
-`x0, x1, ..., x{p-1}`), predict directly from a numeric feature matrix:
+A 2-D NumPy array has no column names. A model fitted on an array reads its
+columns as `x0, x1, ...`:
 
 ```python
 import numpy as np
 import gamfit
 
 rng = np.random.default_rng(0)
-X_train = rng.uniform(0, 1, (300, 2))
-y = np.sin(6 * X_train[:, 0]) + X_train[:, 1] ** 2 + rng.normal(0, 0.2, 300)
+X = rng.uniform(0, 1, (300, 2))
+y = np.sin(6 * X[:, 0]) + X[:, 1] ** 2 + rng.normal(0, 0.2, 300)
 X_test = rng.uniform(0, 1, (20, 2))
 
-model = gamfit.fit_array(X_train, y, "y ~ s(x0) + s(x1)")
-y_hat = model.predict_array(X_test)                    # 1-D ndarray of point predictions
-table = model.predict_array(X_test, interval=0.95)     # adds posterior-mean uncertainty columns
+model = gamfit.fit(np.column_stack([X, y]), "x2 ~ s(x0) + s(x1)")
+y_hat = model.predict(X_test)                    # 1-D array of point predictions
+table = model.predict(X_test, interval=0.95)     # structured array, one field per column
 ```
 
-`predict_array` accepts `interval`, `covariance_mode`, and
-`observation_interval` (same semantics as `predict`); it does not take
-`return_type` or `id_column`. It is rejected for models fitted from a named
-table — call `predict` with a `dict` / DataFrame there so columns match by
-name. The companion `model.design_matrix_array(X)` returns the same typed
-[`AffineDesign`](#fitted-affine-design) contract as `design_matrix`.
+A model fitted on a named table takes the columns of an array as its predictors,
+in the order of the training table, and refuses an array of another width.
+`design_matrix` and the other methods that take rows read arrays the same way.
 
 ## Carrying an identifier column
 
@@ -455,22 +447,18 @@ pred = model.predict(
 
 pred.covariance_source       # "conditional"
 pred.cif_se                  # (K * n_rows, n_times)
-pred.cif_lower, pred.cif_upper  # central 95% interval, same shape
+pred.cif_band_refusal        # why the CIF carries no band; see below
 pred.overall_survival_se     # (n_rows, n_times)
 ```
 
-Each band is the central interval of its surface's own posterior law, read off the coefficient
-posterior the point estimate integrates. `CIF_k(t) = ∫ h_k S du` depends on every cause's whole
-curve, so its band evaluates that integral at each posterior node.
+The cumulative incidence carries no band: `CIF_k(t) = ∫ h_k S du` depends on every cause's whole
+linear-predictor curve, so no central interval of its posterior law is derived, and
+`cif_band_refusal` gives that reason in place of `cif_lower`/`cif_upper`.
 
-Omitting `covariance_mode` uses the covariance the fit publishes, here the
-conditional one, and `covariance_source` names it. `"smoothing"` raises when the
-fit has no smoothing-corrected covariance.
-
-Latent and latent-binary models have no survival curve to expose: they predict
-the probability of each row's own window. `predict` returns that probability,
-the window's survival or, for `"latent-binary"`, the event's probability, and
-with `interval=` a table that adds its posterior standard error and central band.
+Covariance selection is exact. Omitting `covariance_mode` means required
+smoothing-corrected covariance; if the fit has only conditional covariance,
+prediction raises instead of silently substituting it. Latent and
+latent-binary survival still do not expose these surfaces.
 
 ### Competing-risks CIF
 

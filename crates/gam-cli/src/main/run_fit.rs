@@ -208,7 +208,7 @@ pub(crate) fn run_fit(args: FitArgs) -> CliResult<()> {
         .collect::<Vec<_>>();
     // Force `group(g)` / `factor(g)` grouping columns to a factor
     // encoding even when their labels are numeric. An untyped CSV cannot carry
-    // the typed-frame categorical sentinel the Python path uses, so without this
+    // a column's type as a data frame does, so without this
     // a numeric-coded grouping column would be demoted to a single continuous
     // ramp — a strictly lower-capacity design than `gamfit.fit` builds for the
     // same data. Bare `+ x` and `s(x)` stay value-inferred, so a continuous
@@ -370,6 +370,7 @@ fn run_canonical_standard_fit(
                     dataset.headers.clone(),
                     dataset.feature_ranges(),
                 );
+                payload.weight_column = fit_config.weight_column.clone();
                 apply_request_metadata(&mut payload, fit_config, outcome.inference_notes);
                 write_payload_json(out, payload)?;
             }
@@ -595,3 +596,48 @@ pub(crate) fn validate_positive_optional_usize(
     }
     Ok::<(), _>(())
 }
+
+pub(crate) fn smooth_term_primary_column(term: &SmoothTermSpec) -> Option<usize> {
+    match &term.basis {
+        SmoothBasisSpec::ByVariable { inner, .. }
+        | SmoothBasisSpec::FactorSumToZero { inner, .. } => {
+            smooth_term_primary_column(&SmoothTermSpec {
+                frozen_parametric_residualization: None,
+                name: term.name.clone(),
+                basis: (**inner).clone(),
+                shape: term.shape.clone(),
+                joint_null_rotation: None,
+            })
+        }
+        SmoothBasisSpec::BySmooth { smooth, .. } => smooth_term_primary_column(&SmoothTermSpec {
+            frozen_parametric_residualization: None,
+            name: term.name.clone(),
+            basis: (**smooth).clone(),
+            shape: term.shape.clone(),
+            joint_null_rotation: None,
+        }),
+        SmoothBasisSpec::FactorSmooth { spec } => {
+            if spec.continuous_cols.len() == 1 {
+                Some(spec.continuous_cols[0])
+            } else {
+                None
+            }
+        }
+        SmoothBasisSpec::BSpline1D { feature_col, .. } => Some(*feature_col),
+        SmoothBasisSpec::ThinPlate { feature_cols, .. }
+        | SmoothBasisSpec::Sphere { feature_cols, .. }
+        | SmoothBasisSpec::ConstantCurvature { feature_cols, .. }
+        | SmoothBasisSpec::Matern { feature_cols, .. }
+        | SmoothBasisSpec::MeasureJet { feature_cols, .. }
+        | SmoothBasisSpec::Duchon { feature_cols, .. }
+        | SmoothBasisSpec::Pca { feature_cols, .. }
+        | SmoothBasisSpec::TensorBSpline { feature_cols, .. } => {
+            if feature_cols.len() == 1 {
+                Some(feature_cols[0])
+            } else {
+                None
+            }
+        }
+    }
+}
+

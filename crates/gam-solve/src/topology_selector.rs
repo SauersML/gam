@@ -46,6 +46,8 @@ use ndarray::{Array2, ArrayView2};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+const TK_LOG_2PI: f64 = 1.8378770664093453_f64;
+
 /// Number of cross-validation folds used to build the selection-time held-out
 /// predictive log-density table for cross-class stacking. Fixed (no flag).
 pub const STACKING_CV_FOLDS: usize = 5;
@@ -484,9 +486,8 @@ pub struct TopologyAutoFitEvidence<FitHandle> {
     /// selector then refuses to certify any margin against this candidate
     /// rather than treating the absence as an exact zero.
     pub raw_reml_roundoff: Option<f64>,
-    /// Added to `raw_reml`, this gives the score that compares across models
-    /// ([`crate::model_types::UnifiedFitResult::comparable_reml_score`]).
-    pub null_space_normalizer: f64,
+    pub null_dim: f64,
+    pub null_space_logdet: Option<f64>,
     pub effective_dim: f64,
     pub n_obs: usize,
     pub fit_handle: FitHandle,
@@ -623,7 +624,8 @@ impl TopologySelectionScoreScale {
 /// Typed metadata extracted from one completed candidate fit.
 ///
 /// Optional fields are score-specific: LAML requires `laml`, and TK/LAML
-/// require `null_space_normalizer`. The lifecycle selector validates only the
+/// require `null_dim` (plus `null_space_logdet` when the
+/// null dimension is non-zero). The lifecycle selector validates only the
 /// requested headline score; unavailable secondary scores are omitted from the
 /// disagreement diagnostic instead of changing candidate eligibility.
 #[derive(Debug, Clone)]
@@ -631,8 +633,8 @@ pub struct TopologyCandidateEvidence {
     pub name: String,
     pub raw_reml: f64,
     pub laml: Option<f64>,
-    /// The comparable score less the raw one, as on [`TopologyAutoFitEvidence`].
-    pub null_space_normalizer: Option<f64>,
+    pub null_dim: Option<f64>,
+    pub null_space_logdet: Option<f64>,
     pub effective_dim: f64,
     pub basis_size: usize,
     pub n_obs: usize,
@@ -643,7 +645,6 @@ pub struct TopologyCandidateEvidence {
 pub struct TopologyCandidateFailure {
     pub name: String,
     pub stage: TopologyCandidateFailureStage,
-    pub error_type: String,
     pub message: String,
     pub evidence_at_failure: Option<f64>,
 }
@@ -923,10 +924,11 @@ where
     for candidate in &fused {
         match fit_one(*candidate) {
             Ok(evidence) => {
-                let (tk_score, tk_score_resolution) = match tk_normalized_score(
+                let (tk_score, tk_score_resolution) = match tk_normalized_score_with_resolution(
                     evidence.raw_reml,
                     evidence.raw_reml_roundoff,
-                    evidence.null_space_normalizer,
+                    evidence.null_dim,
+                    evidence.null_space_logdet,
                     evidence.n_obs,
                     selector.score_scale,
                 ) {
@@ -998,7 +1000,53 @@ where
     })
 }
 
-/// The normalized, scaled score and its own numerical RESOLUTION, carried
+pub fn tk_normalized_score(
+    raw_reml: f64,
+    null_dim: f64,
+    null_space_logdet: Option<f64>,
+    n_obs: usize,
+    score_scale: TopologyScoreScale,
+) -> Result<f64, String> {
+    tk_normalized_score_with_resolution(
+        raw_reml,
+        None,
+        null_dim,
+        null_space_logdet,
+        n_obs,
+        score_scale,
+    )
+    .map(|(score, _)| score)
+}
+
+/// One fit's cross-model comparable REML/LAML criterion: its raw criterion plus
+/// the rank-aware Tierney-Kadane normalizer over the penalty null space,
+/// unscaled.
+///
+/// Every surface that publishes a `reml_score` beside the raw criterion reads it
+/// here: the saved-model summary, `compare_models`, and the HTML report. A fit
+/// with no null-space metadata has no comparable criterion, and `Ok(None)` says
+/// so. Publishing its raw criterion under the comparable name would label a
+/// number without the normalizer as one with it (#2627); the raw criterion stays
+/// published as `raw_reml_score`.
+pub fn comparable_reml_score(
+    raw_reml_score: f64,
+    null_dim: Option<f64>,
+    null_space_logdet: Option<f64>,
+) -> Result<Option<f64>, String> {
+    let Some(null_dim) = null_dim else {
+        return Ok(None);
+    };
+    tk_normalized_score(
+        raw_reml_score,
+        null_dim,
+        null_space_logdet,
+        1,
+        TopologyScoreScale::PerObservation,
+    )
+    .map(Some)
+}
+
+/// [`tk_normalized_score`] carrying the score's own numerical RESOLUTION
 /// through the same normalization (#2729).
 ///
 /// `raw_reml_roundoff` is the forward-error bound the evidence producer
@@ -1007,16 +1055,15 @@ where
 /// divisor scales it exactly as it scales the score — no tolerance is chosen
 /// anywhere. `None` in propagates to `None` out: an unmeasured resolution must
 /// not become a zero one.
-fn tk_normalized_score(
+pub(crate) fn tk_normalized_score_with_resolution(
     raw_reml: f64,
     raw_reml_roundoff: Option<f64>,
-    normalizer: f64,
+    null_dim: f64,
+    null_space_logdet: Option<f64>,
     n_obs: usize,
     score_scale: TopologyScoreScale,
 ) -> Result<(f64, Option<f64>), String> {
-    if !normalizer.is_finite() {
-        return Err("topology evidence null-space normalizer must be finite".to_string());
-    }
+    let normalizer = topology_tk_normalizer(Some(null_dim), null_space_logdet)?;
     let tk = raw_reml + normalizer;
     // The normalizer is itself a rounded sum of two products; the addition that
     // folds it into `raw_reml` rounds on the magnitude of the result.
@@ -1035,6 +1082,30 @@ fn tk_normalized_score(
     let resolution =
         tk_roundoff.map(|bound| bound / scale + gam_linalg::roundoff::UNIT_ROUNDOFF * score.abs());
     Ok((score, resolution))
+}
+
+fn topology_tk_normalizer(
+    null_dim: Option<f64>,
+    null_space_logdet: Option<f64>,
+) -> Result<f64, String> {
+    let null_dim = null_dim.ok_or_else(|| {
+        "topology evidence requires null-dimension metadata for TK normalization".to_string()
+    })?;
+    // A null dimension is a count carried as f64 (`null_space_dim as f64` on every
+    // producer), so it is exact: refuse a negative one and read zero as zero (#2469).
+    if !null_dim.is_finite() || null_dim < 0.0 {
+        return Err("topology evidence null dimension must be finite and non-negative".to_string());
+    }
+    if null_dim == 0.0 {
+        return Ok(0.0);
+    }
+    let logdet = null_space_logdet.ok_or_else(|| {
+        "topology evidence TK normalizer requires null-space Hessian logdet".to_string()
+    })?;
+    if !logdet.is_finite() {
+        return Err("topology evidence null-space Hessian logdet must be finite".to_string());
+    }
+    Ok(-0.5 * null_dim.max(0.0) * TK_LOG_2PI + 0.5 * logdet)
 }
 
 fn topology_candidate_raw_score(
@@ -1056,14 +1127,10 @@ fn topology_candidate_raw_score(
             evidence.name, evidence.raw_reml
         ));
     }
-    let normalizer = || {
-        evidence.null_space_normalizer.filter(|value| value.is_finite()).ok_or_else(|| {
-            format!("candidate {:?} publishes no null-space normalizer", evidence.name)
-        })
-    };
     match score_kind {
         TopologySelectionScoreKind::Reml => Ok(evidence.raw_reml),
-        TopologySelectionScoreKind::Tk => Ok(evidence.raw_reml + normalizer()?),
+        TopologySelectionScoreKind::Tk => Ok(evidence.raw_reml
+            + topology_tk_normalizer(evidence.null_dim, evidence.null_space_logdet)?),
         TopologySelectionScoreKind::Laml => {
             let laml = evidence.laml.ok_or_else(|| {
                 format!(
@@ -1077,7 +1144,7 @@ fn topology_candidate_raw_score(
                     evidence.name
                 ));
             }
-            Ok(laml + normalizer()?)
+            Ok(laml + topology_tk_normalizer(evidence.null_dim, evidence.null_space_logdet)?)
         }
     }
 }
@@ -1171,8 +1238,6 @@ pub fn select_topology_candidate_lifecycle(
                     Err(message) => failed.push(TopologyCandidateFailure {
                         name: evidence.name,
                         stage: TopologyCandidateFailureStage::Evidence,
-                        error_type: "gam_solve::topology_selector::EvidenceValidationError"
-                            .to_string(),
                         message,
                         evidence_at_failure: evidence
                             .raw_reml
@@ -2356,7 +2421,8 @@ mod tests {
                 topology_name: "torus".to_string(),
                 raw_reml: 3.0,
                 raw_reml_roundoff: None,
-                null_space_normalizer: 0.0,
+                null_dim: 0.0,
+                null_space_logdet: None,
                 effective_dim: 2.0,
                 n_obs: 40,
                 fit_handle: (),
@@ -2381,7 +2447,8 @@ mod tests {
             name: name.to_string(),
             raw_reml,
             laml,
-            null_space_normalizer: Some(0.0),
+            null_dim: Some(0.0),
+            null_space_logdet: None,
             effective_dim,
             basis_size: 4,
             n_obs: 20,
@@ -2453,7 +2520,6 @@ mod tests {
                 TopologyCandidateOutcome::Failed(TopologyCandidateFailure {
                     name: "assembly_bad".to_string(),
                     stage: TopologyCandidateFailureStage::Assembly,
-                    error_type: "ValueError".to_string(),
                     message: "dimension mismatch".to_string(),
                     evidence_at_failure: None,
                 }),
@@ -2686,4 +2752,23 @@ mod tests {
             "bracketing seven requires the certified eighth order"
         );
     }
+
+    #[test]
+    fn comparable_reml_score_without_null_space_metadata_is_absent_2627() {
+        // #2627: without the penalty null space there is no Tierney-Kadane
+        // normalizer, so the comparable criterion is absent, not the raw one.
+        assert_eq!(comparable_reml_score(51.973668, None, None), Ok(None));
+        // With metadata it is the raw criterion plus the normalizer (the CLI
+        // before/after fixture: null_dim 1, null-space logdet log 200).
+        let logdet = 200.0_f64.ln();
+        let comparable = comparable_reml_score(51.973668, Some(1.0), Some(logdet))
+            .expect("the normalizer evaluates with metadata")
+            .expect("a fit with metadata has a comparable criterion");
+        let expected = 51.973668 - 0.5 * (2.0 * std::f64::consts::PI).ln() + 0.5 * logdet;
+        assert!(
+            (comparable - expected).abs() < 1e-12,
+            "comparable criterion {comparable} should be {expected}"
+        );
+    }
 }
+

@@ -27,7 +27,7 @@ use gam_models::inference::model::FittedModel;
 use gam_models::inference::model_payload_builders::fit_formula_to_payload;
 use gam_models::survival::{
     SurvivalPredictEstimand, SurvivalPredictRequest, SurvivalPredictResult,
-    InferenceCovarianceMode, predict_survival,
+    SurvivalPredictionCovarianceMode, predict_survival,
 };
 use ndarray::Array1;
 use std::collections::HashMap;
@@ -203,7 +203,7 @@ fn predict_on(
             with_uncertainty: false,
             estimand: SurvivalPredictEstimand::Plugin,
         },
-        InferenceCovarianceMode::Conditional,
+        SurvivalPredictionCovarianceMode::Conditional,
     )
     .map_err(|error| error.to_string())
 }

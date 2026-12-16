@@ -105,7 +105,7 @@ Every quantity is available at the current iterate.
 
 **Proposition 1.5 (no location/scale invariance; proper null model) [P].**
 - For θ ↦ θ' with h' = α + βh, β > 0 constant, f changes by Σ[½((α+βh_i)² − h_i²)] − n log β. This is not identically zero, so there is no flat direction in θ.
-- Take the null space {h = a + b(y − m)}, which for intercept-only models is shared by S1 (order-1 affine-invariant, `response_basis.rs:155`), S2 (order-2) and S3 (the double penalty, `tensor_penalties.rs`). On it, f(a, b) = ½Σ(a + b(y_i − m))² − n log b, whose Hessian is PD for n ≥ 2 distinct y. So the λ → ∞ limit is the Gaussian-linear transformation model, which exists and is unique.
+- Take the null space {h = a + b(y − m)}, which for intercept-only models is shared by S1 (order-1 affine-invariant, `response_basis.rs:155`), S2 (order-2) and S3 (the double penalty, `kronecker_design.rs:443-457`). On it, f(a, b) = ½Σ(a + b(y_i − m))² − n log b, whose Hessian is PD for n ≥ 2 distinct y. So the λ → ∞ limit is the Gaussian-linear transformation model, which exists and is unique.
 
 **Proposition 1.6 (existence at λ = 0, an LP certificate) [P].** The unpenalized CTN MLE on the cone 𝒦 exists and is unique iff there is no v ≠ 0 with Bv = 0, Dv ≥ 0 and v in the recession cone of 𝒦.
 
@@ -371,7 +371,7 @@ Each item gives what to delete, what to build, and the certificate or tolerance.
    - Build E, the extreme rays of cone{ψ(x_i)}: (a) merge exactly equal rows (a hash of the bit patterns, which is exact); (b) drop row i if the LP ψ(x_i) = Σ_{j≠i}ν_jψ(x_j), ν ≥ 0, is feasible, solved in exact-arithmetic-safe form by the existing active-set LP. Emit |E|·(p_resp−1) rows.
    - For intercept-only models, emit simple bounds.
    - Then `active_set.rs:1816` (`exactly_parallel_representative`), `:1878` (`khatri_rao_cone_reduced_face`) and `MAX_FEASIBILITY_REPAIR_DEPTH = 16` at `:1085` become unnecessary and should be deleted. LICQ then holds on each face (Prop. 3.2).
-3. **λ-chart face certification for the overlapping response penalties** (`build_tensor_penalties_kronecker` in `tensor_penalties.rs`; `response_basis.rs:155`).
+3. **λ-chart face certification for the overlapping response penalties** (`kronecker_design.rs:401` `build_tensor_penalties_kronecker`, with the projector at 443–457; `response_basis.rs:155`).
    - The outer works in ρ in the interior. A coordinate j is moved to the λ_j chart when λ_j·|bracket_j| < e_j, i.e. when the ρ-gradient is below its own error bound.
    - Certify by (i)–(iv) of §3.2, with the bracket computed *without* the λ_j factor.
    - Never accept |∂V/∂ρ_j| ≤ ε as stationarity for a coordinate whose bracket is negative (Cor. 2.2): that is the over-fit mode.

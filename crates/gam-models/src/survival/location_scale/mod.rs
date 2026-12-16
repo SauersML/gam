@@ -6,7 +6,7 @@
 //! - `error`            — the [`SurvivalLocationScaleError`] type and conversions.
 //! - `residual_dist`    — residual distribution, its derivative ops, link mapping,
 //!                          and the probit / q0 scalar numeric primitives.
-//! - `spec`             — public input / spec / result types, the
+//! - `spec`             — public input / spec / result / predict-IO types, the
 //!                          smoothing-parameter layout, and `survival_fit_from_parts`.
 //! - `family`           — the `SurvivalLocationScaleFamily` struct and its small
 //!                          per-row state companions.
@@ -20,14 +20,13 @@
 //!                          and the spatial-ψ transform.
 //! - `time_block`       — time-block identifiability, structural constraints, the
 //!                          reduced-AFT time-warp pinning, and projection helpers.
-//! - `moments`          — covariance factorization and the finalization gauge.
+//! - `moments`          — exact Gaussian response-moment integration.
 //! - `family_solver`    — the `CustomFamily` impl, joint-Hessian / gradient
 //!                          assembly, the parametric-AFT direct MLE, and the
 //!                          exact-Newton workspaces.
 //! - `prepare`          — spec validation and prepared-model assembly / finalization.
 //! - `fit`              — the fit entry points and the reduced-parametric-AFT route.
-//! - `predict`          — the residual distribution's survival function.
-//! - `truncated_moments` — the cone-truncated coefficient posterior as a rule.
+//! - `predict`          — the predict entry points and prediction helpers.
 //! - `numeric_guards`   — overflow-safe scalar/array arithmetic primitives.
 
 use gam_terms::basis::BasisOptions;
@@ -47,9 +46,15 @@ use crate::location_scale_engine::build_location_scale_exact_joint_setup;
 
 use crate::parameter_block::ParameterBlockInput;
 
-use crate::scale_design::infer_non_intercept_start_design;
+use crate::scale_design::{
+    ScaleDeviationTransform, build_scale_deviation_operator, infer_non_intercept_start_design,
+};
 
 use crate::sigma_link::exp_sigma_inverse_from_eta_scalar;
+
+use crate::survival::predict::{
+    LocationScaleEtaComponents, PosteriorMoment, location_scale_eta_components,
+};
 
 use crate::survival::time_constraints::{
     GuardConstraintFailure, GuardPolicy, build_time_derivative_guard_constraints,
@@ -62,8 +67,8 @@ use crate::wiggle::{
 };
 
 use gam_linalg::matrix::{
-    DenseDesignMatrix, DesignMatrix, MultiChannelOperator, RowwiseKroneckerOperator,
-    SymmetricMatrix,
+    BlockDesignOperator, DenseDesignMatrix, DesignBlock, DesignMatrix, MultiChannelOperator,
+    RowwiseKroneckerOperator, SymmetricMatrix,
 };
 
 use gam_solve::mixture_link::{
@@ -150,8 +155,7 @@ pub use error::*;
 pub(crate) use family::*;
 pub(crate) use fit::*;
 pub(crate) use moments::*;
-pub use moments::factorize_psd_covariance;
-pub(crate) use predict::*;
+pub use predict::*;
 pub(crate) use prepare::*;
 pub use residual_dist::*;
 pub use row_kernel::*;

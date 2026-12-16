@@ -91,8 +91,10 @@ pub(crate) struct GamWorkingModel<'a> {
     /// response, so — like the Beta precision, and unlike the scale-free Gamma
     /// shape — re-estimating it per Newton/LM iterate would move the penalized
     /// argmin β̂ and stall the LM gain ratio. It is therefore estimated once from
-    /// the warm-start η and held fixed within the inner solve. Only the first solve
-    /// of a search that does not hold `theta` estimates it here. Issue #802.
+    /// the warm-start η and held fixed within the inner solve, refreshing across
+    /// outer iterations (a fresh working model is built per inner solve). The
+    /// converged-η joint refresh in `loop_driver` re-arms this lock so the
+    /// reported `theta` is exactly the ML estimate at the reported η. Issue #802.
     pub(crate) negbin_theta_locked: bool,
     /// Frozen-weight first-Fisher-step data-fit Gram `XᵀWX` (#1111 / #1033
     /// mechanism (c)), in the same *original* (conditioned `x_fit`) frame

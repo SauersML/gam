@@ -116,9 +116,8 @@ is bit-for-bit identical to the allocating call for the same data, draw count,
 and seed. Both forms are useful for simulation, posterior-predictive checks,
 and calibration probes.
 
-Multinomial models expose the categorical analogue, `posterior_predict`, which
-draws replicate class labels with the probabilities `predict` returns. You can
-feed them into your own posterior-predictive check:
+A multinomial model has `sample_replicates` too. It draws class labels with the
+probabilities that `predict` returns, for your own posterior-predictive check:
 
 ```python
 import numpy as np
@@ -130,7 +129,7 @@ site = np.array(["A", "B", "C"])[np.digitize(x + rng.normal(0, 1, 300), [-1, 1])
 train_df = {"x": x, "site": site}
 
 model = gamfit.fit(train_df, "site ~ s(x)", family="multinomial")
-reps = model.posterior_predict(train_df, n_draws=200, seed=42)
+reps = model.sample_replicates(train_df, n_draws=200, seed=42)
 # shape: (200, n_rows); object array of class labels
 ```
 
@@ -198,8 +197,7 @@ Fields:
 | `seed` | `int` |
 
 `n_warmup` is the warmup the run spent per chain (`0` for independent
-draws), and `n_chains` is always `2`. `posterior.config.to_dict()` returns
-the same fields as a plain dict.
+draws), and `n_chains` is always `2`.
 
 ## PosteriorSamples
 
@@ -260,8 +258,7 @@ model = gamfit.fit(train_df, "y ~ s(x)")
 posterior = model.sample(train_df, samples=200, seed=42)
 
 ci = posterior.interval(level=0.95)        # (n_coeffs, 2)
-summary = posterior.summary(level=0.95)    # Summary object
-print(summary)                             # text repr; HTML in notebooks
+print(posterior.summary(level=0.95))       # mean, std, lower, upper; requires pandas
 ```
 
 `interval` and `summary` reject `level` outside `(0, 1)`.
@@ -301,14 +298,15 @@ bands = posterior.predict(test_df, level=0.95)
 #  "posterior_mean",   "posterior_mean_lower",   "posterior_mean_upper"}
 ```
 
-Each draw takes the place of the fitted coefficients in the model's own
-predictor, so offsets, location-scale, flexible-link, marginal-slope and
-transformation-normal models are predicted as `Model.predict` predicts them. The
-rows are read in blocks: memory does not grow with `n_rows`.
+`predict` builds the saved model's standard design matrix, computes
+`samples @ X.T`, and collapses the resulting link-scale draws to per-row
+mean and quantiles inside Rust. The link-scale columns are keyed
+`linear_predictor*`; no engine-internal `eta` key is exposed.
 
-`predict` raises if the `PosteriorSamples` was loaded from disk without bundled
-model bytes, and for a survival model, whose surfaces and their bands come from
-`Model.predict(..., interval=...)`.
+`predict` raises `RuntimeError` if the `PosteriorSamples` was loaded
+from disk without bundled model bytes. Model classes lacking a
+closed-form design matrix (link-wiggle, survival, others) raise from
+the FFI; use `Model.predict(...)` for those.
 
 ### Full draws
 
@@ -333,6 +331,9 @@ pp.summary(level=0.95)   # same dict as posterior.predict
 `predict_draws` materializes the full `(n_draws, n_rows)` matrix. For
 large prediction sets prefer `posterior.predict(...)`.
 
+The response-scale inverse link supports `identity`, `logit`, `probit`,
+`cloglog`, and `log`; other tags raise a `gamfit.errors.GamfitError`.
+
 ### Trace plots
 
 ```python
@@ -352,6 +353,12 @@ fig = posterior.plot_trace(coefficients=["beta_0", "beta_1"], max_panels=4)
 Each row has two panels: the trace (draws vs iteration index) on the
 left, a marginal density histogram on the right. With `coefficients=None`
 the first `min(max_panels, n_coeffs)` coefficients are plotted.
+
+`posterior.predict(...)` works for models with a closed-form design
+matrix. Model classes that require the full saved-model predict path
+(link-wiggle, survival, Bernoulli marginal-slope, transformation-normal,
+and any model with a custom `predict` pipeline) raise from the FFI;
+use `Model.predict(...)` for those.
 
 ## Convergence
 

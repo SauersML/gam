@@ -49,15 +49,16 @@ pub mod penalty_null_basis;
 mod pseudo_logdet;
 pub mod psi_design_contract;
 pub mod psi_terms;
-pub mod riemannian_retraction;
 pub mod rho_posterior;
 pub mod roundoff;
 pub mod row_measure;
 pub mod row_metric;
 pub mod saved_model;
 pub mod schedule;
-// JSON has no non-finite float: `serde_finite` refuses each one structurally,
-// naming its path (#2601).
+// JSON-representation contracts for numeric payloads: `serde_extended_real`
+// gives `+∞` an encoding (JSON has none), and `serde_finite` refuses every
+// OTHER non-finite float structurally, naming its path (#2601).
+pub mod serde_extended_real;
 pub mod serde_finite;
 pub mod laplace_sampler_contract;
 #[cfg(test)]
@@ -71,7 +72,6 @@ pub mod test_support;
 pub mod topology_certificates;
 pub mod types;
 
-pub use riemannian_retraction::LatentRetractionRegistry;
 pub use row_measure::RowSubsampleMask;
 
 pub use basis_error::{BasisError, CovariateSpan};
@@ -90,6 +90,7 @@ pub use block_spec::{
     ParameterBlockState,
 };
 pub use constraint_set::{
+    ConstraintRowId,
     ConstraintSet,
     ContractFeasibleStep,
     ContractFeasibleStepError,
@@ -125,6 +126,8 @@ pub use estimation_error::{
     FixedLambdaSolverStage,
     FixedLambdaStallReason,
     FixedLambdaStationarityEvidence,
+    NegbinRootDisplacementGap,
+    NegbinThetaRootDisplacement,
     StationarityRung,
     StationarityStandard,
 };

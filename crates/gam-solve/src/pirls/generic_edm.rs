@@ -89,7 +89,7 @@ pub(crate) fn generic_edm_link_jet(
     eta: f64,
 ) -> Result<([f64; 6], f64), EstimationError> {
     require_generic_edm_feasible(cell, eta)?;
-    let link: [f64; 6] = crate::mixture_link::standard_ladder_link_jet6(cell.link(), eta)
+    let link = crate::mixture_link::standard_ladder_link_jet6(cell.link(), eta)
         .expect("every generic cell's link is on the power/log ladder")?;
     // The one saturating mean here is the relative-risk `μ = e^η < 1`, whose
     // complement is formed without cancellation.

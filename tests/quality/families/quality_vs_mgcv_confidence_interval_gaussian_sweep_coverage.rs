@@ -32,8 +32,10 @@
 //! Data (fed IDENTICALLY to both engines): n=300, x~U[0,1],
 //! true eta = 2*sin(2*pi*x), y ~ N(eta, sd=0.15), per-replicate seeds derived
 //! deterministically from base seed 99. Model: y ~ s(x, k=12), Gaussian
-//! identity, REML. gam's band is asked for under the conditional covariance, the
-//! exact analogue of mgcv's `se.fit`.
+//! identity, REML. Boundary correction is disabled in gam's
+//! `PredictUncertaintyOptions` to isolate the base conditional-covariance
+//! interval (the exact analogue of mgcv's `se.fit`), so the comparison is
+//! apples-to-apples.
 
 use csv::StringRecord;
 use gam::smooth::build_term_collection_design;
@@ -41,7 +43,9 @@ use gam::types::LikelihoodSpec;
 use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
 };
-use gam_predict::{BandRequest, InferenceCovarianceMode, RowTerms, predict_gam_posterior};
+use gam_predict::{
+    InferenceCovarianceMode, PredictUncertaintyOptions, predict_gamwith_uncertainty,
+};
 use ndarray::{Array1, Array2};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -150,6 +154,16 @@ fn gam_confidence_interval_domain_averaged_coverage_hits_nominal() {
                 panic!("expected a standard GAM fit for y ~ s(x, k=12)");
             };
 
+            // Conditional posterior covariance Vb = H^{-1}*phi — the exact
+            // analogue of what mgcv's predict(se.fit=TRUE) reports.
+            let cov: Array2<f64> = fit
+                .fit
+                .beta_covariance()
+                .expect(
+                    "gam must expose a conditional coefficient covariance for a Gaussian smooth",
+                )
+                .clone();
+
             // Rebuild the frozen design at the shared eval grid.
             let mut grid_mat = Array2::<f64>::zeros((N_GRID, ds.headers.len()));
             for (i, &xg) in grid.iter().enumerate() {
@@ -159,21 +173,22 @@ fn gam_confidence_interval_domain_averaged_coverage_hits_nominal() {
                 .expect("rebuild s(x) design at eval grid");
             let offset = Array1::<f64>::zeros(N_GRID);
 
-            let pred = predict_gam_posterior(
+            // Base conditional-covariance Wald interval: boundary correction OFF
+            // so this is the unadorned eta_hat ± z*se path, matching mgcv.
+            let pred = predict_gamwith_uncertainty(
                 &eval_design.design,
+                fit.fit.beta.view(),
                 offset.view(),
-                &LikelihoodSpec::gaussian_identity(),
-                &fit.fit,
-                Some(&BandRequest {
-                    level: CONFIDENCE_LEVEL,
-                    covariance: InferenceCovarianceMode::Conditional,
-                    observation: false,
-                }),
-                RowTerms::default(),
+                LikelihoodSpec::gaussian_identity(),
+                &cov,
+                &PredictUncertaintyOptions {
+                    confidence_level: CONFIDENCE_LEVEL,
+                    covariance_mode: InferenceCovarianceMode::Conditional,
+                    includeobservation_interval: false,
+                    ..PredictUncertaintyOptions::default()
+                },
             )
-            .expect("gam conditional-covariance interval prediction")
-            .credible
-            .expect("a credible band");
+            .expect("gam conditional-covariance interval prediction");
 
             // Score: is the TRUE eta inside [eta_lower, eta_upper] per grid point?
             assert_eq!(

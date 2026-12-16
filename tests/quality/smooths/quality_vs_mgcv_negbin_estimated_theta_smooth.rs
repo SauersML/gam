@@ -16,9 +16,11 @@
 //! is the interesting one: theta enters the NB2 variance `Var=mu+mu^2/theta`, so
 //! the PIRLS working weight `W=mu*theta/(theta+mu)` depends on theta, which in
 //! turn depends on the fitted mean, which depends on the REML-selected smoothing
-//! parameter lambda. gam estimates theta with the smoothing parameters as one
-//! optimum of the REML criterion, as mgcv's `nb()` does. A divergence here would
-//! be a real bug (a #1426-class over/under-smoothing that, for
+//! parameter lambda. gam resolves this with an OUTER theta<->lambda alternation
+//! (#1448/#1463): freeze theta during the lambda search, ML-refresh theta at the
+//! converged eta, and re-run the lambda search if theta drifted past tolerance.
+//! mgcv's `nb()` does the analogous nested estimation. A divergence here would be
+//! a real, previously-unguarded bug (a #1426-class over/under-smoothing that, for
 //! a non-Gaussian family, also corrupts the recovered theta).
 //!
 //! ## Data
@@ -94,8 +96,8 @@ fn gam_negbin_estimated_theta_smooth_matches_mgcv_nb() {
 
     // ---- fit with gam: y ~ s(x, k=12), NB(log), theta ESTIMATED, REML ------
     // CRITICAL: no `negative_binomial_theta` => `theta_fixed = false` => gam
-    // estimates theta jointly with the mean and the REML smoothing parameter
-    // (#1448/#1463). This is the path mgcv's
+    // ML-estimates theta jointly with the mean and the REML smoothing parameter
+    // (the #1448/#1463 outer theta<->lambda alternation). This is the path mgcv's
     // nb() family exercises and the one no prior mgcv test covered.
     let headers = vec!["x".to_string(), "y".to_string()];
     let rows: Vec<csv::StringRecord> = (0..N)
@@ -227,7 +229,7 @@ fn gam_negbin_estimated_theta_smooth_matches_mgcv_nb() {
     // (3) THETA truth-recovery: gam's ESTIMATED theta lands within 40% of the
     // true theta=4. theta is a high-variance estimate (the band is deliberately
     // wide) but this still excludes the frozen seed 1.0 (75% low) and the Poisson
-    // clamp (1e6), so it is a real claim that the estimate is near the truth.
+    // clamp (1e6), so it is a real claim that the alternation converged near truth.
     assert!(
         gam_theta > THETA_TRUE * 0.6 && gam_theta < THETA_TRUE * 1.4,
         "gam estimated theta {gam_theta:.4} must recover theta_true={THETA_TRUE} \

@@ -236,7 +236,7 @@ accuracy (not strict domination) and its bands under-cover at extreme tau.
 - files: crates/gam-solve/src/rho_optimizer/bridges.rs (~1500-1560),
   crates/gam-solve/src/pirls/family_state.rs:224,
   crates/gam-solve/src/pirls/sas_saturated_row_2733_tests.rs, the SAS link
-  state in gam-spec/gam-math, tests/ (python), crates/gam-cli/tests/suite/sas_link_fits.rs.
+  state in gam-spec/gam-math, tests/ (python), crates/gam-cli/tests/suite/bug_hunt_sas_link_*.rs.
 - size: S-M.
 
 ### F5. Expectile regression: supported and REML-principled, but its intervals under-cover

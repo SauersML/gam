@@ -781,6 +781,12 @@ pub fn survival_fit_from_parts(
             penalty_block_trace: penalty_block_trace.clone(),
             edf_rank_bound: edf_rank_bound.clone(),
             edf_total,
+            // This lane's correction is only ever the first-order IFT term
+            // (the custom-family fit never runs a cubature upgrade), so the
+            // retained "first-order" pair is exactly the primary pair and the
+            // #946 exact corrected-EDF/AIC channel reads a populated value.
+            smoothing_correction_first_order: smoothing_correction_matrix.clone(),
+            smoothing_correction_method_first_order: smoothing_correction_method,
             smoothing_correction: smoothing_correction_matrix.clone(),
             smoothing_correction_method,
             smoothing_correction_absence: smoothing_correction_absence.clone(),
@@ -827,6 +833,7 @@ pub fn survival_fit_from_parts(
         constraint_kkt: None,
         artifacts: crate::model_types::FitArtifacts {
             pirls: None,
+            posterior_center: Default::default(),
             null_space_logdet: None,
             null_space_dim: None,
             null_deviance: None,
@@ -857,7 +864,6 @@ pub fn survival_fit_from_parts(
             // point `warm_start_from` could resume.
             outer_warm_start: None,
             coefficient_mode_selection,
-            posterior_center: Default::default(),
             // Parts carry no designs; the term fit records the threshold
             // predictor's random-effect rows once its designs are assembled.
             random_effect_tests: Vec::new(),
@@ -866,6 +872,39 @@ pub fn survival_fit_from_parts(
         inner_cycles: 0,
     })
     .map_err(|e| e.to_string())
+}
+
+#[derive(Clone)]
+pub struct SurvivalLocationScalePredictInput {
+    pub x_time_exit: Array2<f64>,
+    pub eta_time_offset_exit: Array1<f64>,
+    pub time_wiggle_knots: Option<Array1<f64>>,
+    pub time_wiggle_degree: Option<usize>,
+    pub time_wiggle_ncols: usize,
+    pub x_threshold: DesignMatrix,
+    pub eta_threshold_offset: Array1<f64>,
+    pub x_log_sigma: DesignMatrix,
+    pub eta_log_sigma_offset: Array1<f64>,
+    pub x_link_wiggle: Option<DesignMatrix>,
+    pub link_wiggle_knots: Option<Array1<f64>>,
+    pub link_wiggle_degree: Option<usize>,
+    pub inverse_link: InverseLink,
+}
+
+#[derive(Clone, Debug)]
+pub struct SurvivalLocationScalePredictResult {
+    pub eta: Array1<f64>,
+    pub survival_prob: Array1<f64>,
+    /// `ln` of `survival_prob`, evaluated in log space (finite wherever `eta` is).
+    pub log_survival_prob: Array1<f64>,
+}
+
+#[derive(Clone)]
+pub struct SurvivalLocationScalePredictUncertaintyResult {
+    pub eta: Array1<f64>,
+    pub survival_prob: Array1<f64>,
+    pub eta_standard_error: Array1<f64>,
+    pub response_standard_error: Option<Array1<f64>>,
 }
 
 pub(crate) fn initial_log_lambdas<T>(

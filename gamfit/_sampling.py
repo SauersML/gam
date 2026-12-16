@@ -10,7 +10,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Iterator, Mapping
 
-from ._summary import Summary, _ColumnarCoefficientRecords
+from ._binding import rust_module
+from .errors import FormulaError
 
 
 @dataclass(frozen=True, eq=False, slots=True)
@@ -37,7 +38,8 @@ class PosteriorPredictive:
     def summary(self, level: float = 0.95) -> dict[str, Any]:
         """Each row's posterior mean and credible band, named as in
         :meth:`PosteriorSamples.predict`."""
-        return _call("posterior_draw_bands", self.eta, self.mean, float(level))
+        bands: dict[str, Any] = rust_module().posterior_draw_bands(self.eta, self.mean, float(level))
+        return bands
 
     def __repr__(self) -> str:
         return (
@@ -46,29 +48,12 @@ class PosteriorPredictive:
         )
 
 
-def _call(name: str, *args: Any) -> Any:
-    from ._binding import rust_module
-    from ._exceptions import map_exception
-    try:
-        return getattr(rust_module(), name)(*args)
-    except Exception as exc:
-        raise map_exception(exc) from exc
-
-
 @dataclass(frozen=True, slots=True)
 class SamplingConfig:
     n_samples: int
     n_warmup: int
     n_chains: int
     seed: int
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "n_samples": self.n_samples,
-            "n_warmup": self.n_warmup,
-            "n_chains": self.n_chains,
-            "seed": self.seed,
-        }
 
 
 @dataclass(frozen=True, eq=False, slots=True)
@@ -101,7 +86,7 @@ class PosteriorSamples:
         )
 
     @classmethod
-    def from_ffi_payload(cls, payload: Mapping[str, Any], *, model: Any = None) -> "PosteriorSamples":
+    def from_ffi_payload(cls, payload: Mapping[str, Any], *, model: Any) -> "PosteriorSamples":
         fields = dict(payload)
         return cls(
             coefficient_names=tuple(fields.pop("coefficient_names")),
@@ -145,35 +130,24 @@ class PosteriorSamples:
         return pd.DataFrame(self.samples, columns=list(self.coefficient_names))
 
     def interval(self, level: float = 0.95) -> Any:
-        return _call("posterior_credible_interval", self.samples, float(level))
+        return rust_module().posterior_credible_interval(self.samples, float(level))
 
-    def summary(self, level: float = 0.95) -> Summary:
-        credible_level = float(level)
-        coefficients = _ColumnarCoefficientRecords(
-            self.coefficient_names, self.mean, self.std, self.interval(credible_level)
+    def summary(self, level: float = 0.95) -> Any:
+        """The mean, the standard deviation and the equal-tailed credible interval of each
+        coefficient, as a :class:`pandas.DataFrame` with the columns ``mean``, ``std``, ``lower``
+        and ``upper`` and a row for each of :attr:`coefficient_names`."""
+        import pandas as pd
+
+        lower, upper = self.interval(level).T
+        return pd.DataFrame(
+            {"mean": self.mean, "std": self.std, "lower": lower, "upper": upper},
+            index=self.coefficient_names,
         )
-        return Summary.from_dict({
-            "kind": "posterior_samples",
-            "method": self.method,
-            "acceptance_rate": self.acceptance_rate,
-            "exact": self.exact,
-            "covariance_source": self.covariance_source,
-            "model_class": self.model_class,
-            "family_kind": self.family_kind,
-            "n_draws": self.n_draws,
-            "n_coeffs": self.n_coeffs,
-            "rhat": self.rhat,
-            "ess": self.ess,
-            "converged": self.converged,
-            "credible_interval": credible_level,
-            "config": self.config.to_dict(),
-            "coefficients": coefficients,
-        })
 
     def _predict(self, binding: str, new_data: Any, *args: Any) -> Any:
         from ._tables import normalize_table
-        headers, rows, _ = normalize_table(new_data, columns=self._model.training_headers)
-        return _call(binding, self._model, headers, rows, self.samples, *args)
+        rows, _ = normalize_table(new_data, columns=self._model.training_headers)
+        return getattr(rust_module(), binding)(self._model, rows, self.samples, *args)
 
     def predict(self, new_data: Any, *, level: float = 0.95) -> dict[str, Any]:
         """Posterior predictive bands for ``new_data``.
@@ -187,7 +161,10 @@ class PosteriorSamples:
         schema (#2785) — the draw average is the posterior mean of the
         response — and no engine-internal ``eta`` key is exposed.
         """
-        return self._predict("posterior_predict_bands_table", new_data, float(level))
+        bands: dict[str, Any] = self._predict(
+            "posterior_predict_bands_table", new_data, float(level)
+        )
+        return bands
 
     def predict_draws(self, new_data: Any) -> PosteriorPredictive:
         return PosteriorPredictive(**self._predict("posterior_predict_table", new_data))
@@ -206,7 +183,7 @@ class PosteriorSamples:
             key if isinstance(key, str) else self.coefficient_names[key] for key in coefficients
         ]
         if not names:
-            raise ValueError("plot_trace: no coefficients selected")
+            raise FormulaError("plot_trace: no coefficients selected")
         frame = pd.DataFrame({name: self[name] for name in names})
         n = frame.shape[1]
         fig, axes_arr = plt.subplots(n, 2, figsize=(10, 2.2 * n), squeeze=False)
@@ -233,9 +210,6 @@ class PosteriorSamples:
                    else f"acceptance_rate={self.acceptance_rate:.4f}, ")
                 + f"rhat={self.rhat:.4f}, ess={self.ess:.1f}, "
                 f"converged={self.converged})")
-
-    def _repr_html_(self) -> str:
-        return self.summary()._repr_html_()
 
 
 __all__ = ["PosteriorPredictive", "PosteriorSamples", "SamplingConfig"]

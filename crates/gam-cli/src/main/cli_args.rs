@@ -407,7 +407,8 @@ pub(crate) struct PredictArgs {
     /// With `--uncertainty`, also publish the response-scale observation
     /// (prediction) band for a NEW response at `--level` as
     /// `observation_lower` / `observation_upper`: the same band
-    /// `predict(observation_interval=True)` returns from Python. A prior-weighted fit prices each
+    /// `predict(observation_interval=True)` returns from Python, built by the
+    /// shared `resolve_prediction_request`. A prior-weighted fit prices each
     /// row's band from its own weight (`Var(y_i) = σ̂²/w_i`, #2077), so the
     /// prediction table must then carry the model's weight column. A family
     /// that publishes no observation band refuses the request.

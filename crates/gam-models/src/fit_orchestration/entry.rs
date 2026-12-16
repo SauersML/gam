@@ -1118,8 +1118,7 @@ fn deterministic_gaussian_standard_fit(
         // phi = 0 with zero covariance would be wrong. The square case
         // `free_dim == n+` has a nonsingular `A` and would pass the
         // factorization below, so it is declined here.
-        let supported_rows =
-            gam_solve::model_types::weighted_row_count(request.weights.view());
+        let supported_rows = request.weights.iter().filter(|&&w| w > 0.0).count();
         if free_dim >= supported_rows {
             return Ok(GaussianStandardRoute::Iterative(Some(design)));
         }
@@ -1317,6 +1316,8 @@ fn deterministic_gaussian_standard_fit(
         edf_total,
         smoothing_correction: None,
         smoothing_correction_method: None,
+        smoothing_correction_first_order: None,
+        smoothing_correction_method_first_order: None,
         smoothing_correction_absence: None,
         penalized_hessian: penalized_hessian_precision.clone(),
         reparam_qs: None,
@@ -1354,9 +1355,7 @@ fn deterministic_gaussian_standard_fit(
                 edf: edf_total,
                 lambdas: lambdas.clone(),
             }],
-            training_sample_size: gam_solve::model_types::weighted_row_count(
-                request.weights.view(),
-            ),
+            training_sample_size: request.y.len(),
             training_response_fingerprint: Some(
                 gam_solve::model_types::training_response_fingerprint(&[
                     request.y.view(),
@@ -4438,6 +4437,7 @@ fn materialize_impl<'a>(
     let config = &config;
     gam_gpu::configure_global_policy(config.gpu_policy);
     let parsed = parse_formula(formula)?;
+    check_smooths(&parsed, config)?;
     data.validate_fit_boundary(&fit_required_columns(&parsed, config)?)?;
     let col_map = data.column_map();
     let family_transformation_normal =

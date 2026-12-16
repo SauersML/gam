@@ -10,9 +10,11 @@
 //! which are now EMPTY — producing an `S(t|x)` with no `log t` dependence (flat /
 //! wrong) for every saved reduced-AFT model.
 //!
-//! Prediction reads the regime from the saved structure and mirrors the fit's location shift: `−log t`
-//! (floored at `SURVIVAL_TIME_FLOOR`) on the location channel with `h ≡ 0`, so the predicted residual
-//! is `(log t − μ)/σ`.
+//! The fix (src/families/survival_predict.rs `predict_survival_location_scale_batch`)
+//! detects the regime from the saved payload (empty time-warp β + no timewiggle)
+//! and MIRRORS the fit's location shift: per query time it adds `−log t` (floored
+//! at `SURVIVAL_TIME_FLOOR`) to the location channel with `h ≡ 0`, so the
+//! predicted residual reproduces `(log t − μ)/σ`.
 //!
 //! This test fits lognormal-AFT data through the real `gam fit` location-scale
 //! path, SAVES + LOADS the model, drives the library predict surface
@@ -29,7 +31,7 @@ use std::process::Command;
 use csv::StringRecord;
 use gam::encode_recordswith_inferred_schema;
 use gam::families::survival::predict::{
-    SurvivalPredictRequest, InferenceCovarianceMode, predict_survival,
+    SurvivalPredictRequest, SurvivalPredictionCovarianceMode, predict_survival,
 };
 use gam::inference::data::EncodedDataset;
 use gam::inference::model::FittedModel;
@@ -131,7 +133,7 @@ fn predict_surface(model: &FittedModel, dataset: &EncodedDataset, grid: &[f64]) 
         with_uncertainty: false,
         estimand: gam::families::survival::predict::SurvivalPredictEstimand::Plugin,
     };
-    let result = predict_survival(request, InferenceCovarianceMode::Conditional)
+    let result = predict_survival(request, SurvivalPredictionCovarianceMode::Conditional)
         .expect("reduced-AFT location-scale survival predict must succeed");
     result.survival.row(0).to_vec()
 }

@@ -1407,6 +1407,12 @@ pub const NO_DECLARED_NULLITY: usize = 0;
 /// The cut is taken from the range directions only. An indefinite block's
 /// negative-curvature directions are already excluded from the root and are not
 /// null, so `block_dim − declared` would miscount them.
+///
+/// # What this does not decide
+///
+/// It does not decide that a FITTED term respected its declaration. That
+/// acceptance is `gam_solve::estimate::term_edf_below_declared_null`, read
+/// against `SmoothTerm::declared_unpenalized_dim`, where the EDF is published.
 pub fn canonicalize_penalty_spec_declared(
     spec: &crate::PenaltySpec,
     p: usize,

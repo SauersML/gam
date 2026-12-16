@@ -37,7 +37,7 @@ def main() -> None:
         ],
     )
     summary = model.summary()
-    print(f"family={summary['family_name']} reml={summary['reml_score']:.6g}")
+    print(f"family={summary.family_name} reml={summary.reml_score:.6g}")
 
 
 if __name__ == "__main__":

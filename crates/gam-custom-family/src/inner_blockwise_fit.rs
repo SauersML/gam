@@ -904,13 +904,18 @@ fn certified_reduced_face_candidate(
                 normalized_a.row_mut(row).mapv_inplace(|value| value / norm);
                 normalized_b[row] /= norm;
             }
-            let kept =
-                gam_solve::active_set::independent_row_positions(normalized_a.view());
-            Ok((
-                normalized_a.select(ndarray::Axis(0), &kept),
-                normalized_b.select(ndarray::Axis(0), &kept),
-                kept.into_iter().map(|row| unique[row]).collect(),
-            ))
+            let groups = unique.iter().copied().map(|row| vec![row]).collect();
+            let (a, b, groups, _dependence) =
+                gam_solve::active_set::rank_reduce_rows_pivoted_qr_with_dependence(
+                    normalized_a,
+                    normalized_b,
+                    groups,
+                );
+            let representatives = groups
+                .into_iter()
+                .filter_map(|group| group.into_iter().min())
+                .collect();
+            Ok((a, b, representatives))
         };
     let model_gain = |delta: &Array1<f64>| {
         let h_delta = exact_hessian.dot(delta);
@@ -1035,7 +1040,7 @@ fn certified_reduced_face_candidate(
             // expensive part.
             //
             // (The redundancy itself is now also gone at its source: the scan
-            // in `independent_row_positions` reorthogonalizes,
+            // in `rank_reduce_rows_pivoted_qr_with_dependence` reorthogonalizes,
             // so it no longer keeps a row whose independence is an artifact of
             // its own accumulated loss of orthogonality. This path does not
             // depend on that — it is total over rank-deficient faces either
@@ -1530,11 +1535,18 @@ fn canonical_accepted_active_rows(
     let Some(constraints) = constraints else {
         return Ok(endpoint_active.to_vec());
     };
-    gam_solve::active_set::independent_tight_rows(
+    gam_solve::active_set::ConstraintSetReducedFace::reduced_face(
         constraints,
         accepted_beta.view(),
         gam_solve::active_set::ACTIVE_SET_WORKING_FACE_TOL,
     )
+    .map_err(|error| CustomFamilyError::trial_point(error.to_string()))
+    .map(|face| {
+        face.representatives
+            .into_iter()
+            .map(|row| row.index())
+            .collect()
+    })
     .map_err(|error| {
         CustomFamilyError::trial_point(format!(
             "accepted constrained-Newton canonical face reduction failed: {error}"

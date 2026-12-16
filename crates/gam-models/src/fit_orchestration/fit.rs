@@ -1489,6 +1489,7 @@ fn publish_raw_gaussian_location_scale_predictors(
             let runtime = SavedLinkWiggleRuntime {
                 knots: knots.to_vec(),
                 degree,
+                penalty_metadata: None,
                 beta: beta.clone(),
                 frozen_index_beta: None,
             };
@@ -2660,6 +2661,27 @@ fn survival_bound_truncated_posterior(
     Ok(Some(geometry))
 }
 
+/// `N(β_unc, Σ)` restricted to the fit's cone, for the ambient covariance `Σ`
+/// of one covariance definition (conditional `Vb` or corrected `Vp`). The
+/// truncation is rebuilt AT `Σ` — its own lift `ΣAᵀW⁻¹` and orthant moments at
+/// `W = AΣAᵀ` — because a lift derived from another covariance is not a
+/// projector for this one; it is assembled in the sum-of-Grams form whose
+/// diagonal cannot cancel below zero (#2705).
+fn survival_truncated_covariance(
+    geometry: &gam_solve::constrained_posterior::ConstrainedPosteriorGeometry,
+    ambient: &Array2<f64>,
+) -> Result<Array2<f64>, String> {
+    let center = geometry.unconstrained_center()?;
+    match gam_solve::constrained_posterior::constrained_posterior_correction_from_covariance(
+        ambient,
+        center,
+        &geometry.constraints,
+    )? {
+        Some(correction) => correction.truncated_covariance_psd(ambient, &geometry.constraints),
+        None => Ok(ambient.clone()),
+    }
+}
+
 fn survival_unified_fit_result(
     beta: Array1<f64>,
     lambdas: Array1<f64>,
@@ -2694,6 +2716,12 @@ fn survival_unified_fit_result(
     // coefficients (gam#2921).
     evaluate_at: &dyn Fn(&Array1<f64>) -> Result<gam_solve::pirls::WorkingState, String>,
 ) -> Result<UnifiedFitResult, String> {
+    if state.eta.len() != training_sample_size {
+        return Err(format!(
+            "survival transformation state has {} rows but the training data has {training_sample_size}",
+            state.eta.len()
+        ));
+    }
     let log_lambdas = Array1::from_vec(
         lambdas
             .iter()
@@ -2789,7 +2817,7 @@ fn survival_unified_fit_result(
     // itself. Its mean — not the mode — is what the fit publishes, and its
     // covariance is the truncated one. With no cone row within reach of the
     // ambient law the truncation is invisible and nothing changes.
-    let constrained_posterior = match (ambient_conditional.as_ref(), coefficient_lower_bounds) {
+    let mut constrained_posterior = match (ambient_conditional.as_ref(), coefficient_lower_bounds) {
         (Some(ambient), Some(lower_bounds)) => survival_bound_truncated_posterior(
             ambient,
             &beta,
@@ -2801,7 +2829,7 @@ fn survival_unified_fit_result(
     };
     let covariance_conditional = match (constrained_posterior.as_ref(), ambient_conditional.as_ref())
     {
-        (Some(geometry), Some(ambient)) => Some(geometry.covariance(ambient)?),
+        (Some(geometry), Some(ambient)) => Some(survival_truncated_covariance(geometry, ambient)?),
         _ => ambient_conditional.clone(),
     };
     // Standard errors derive from this matrix (#2955) under the one gate that
@@ -2829,7 +2857,7 @@ fn survival_unified_fit_result(
     // over, so the smoothing correction `J*V_rho*J'` is the zero matrix and
     // `Vp = Vb + 0 = Vb`. This is an identity of the definition, not a fallback
     // to a weaker uncertainty object -- it is the same one `gam-predict`'s
-    // `reported_covariance` applies when `lambdas.is_empty()`, stated on
+    // `select_uncertainty_backend` applies when `lambdas.is_empty()`, stated on
     // the ESTIMATOR instead of on the coordinate count, which is what this path
     // needs: it carries penalty blocks (so `lambdas` is non-empty) whose lambdas
     // were never selected.
@@ -2852,7 +2880,7 @@ fn survival_unified_fit_result(
     // refused interior keeps the typed absence: handing back `Vb` under a
     // corrected request would silently under-report every interval.
     let lambda_is_fixed = outer_iterations == 0 && criterion_certificate.is_none();
-    let (smoothing_corrected, mut smoothing_correction_absence) = if lambda_is_fixed {
+    let (smoothing_corrected, smoothing_correction_absence) = if lambda_is_fixed {
         (None, None)
     } else {
         // `A = Vb·U` is the sensitivity of the UNTRUNCATED law's centre, so the
@@ -2884,6 +2912,10 @@ fn survival_unified_fit_result(
                     outer_hessian,
                     outer_gradient.as_ref().unwrap_or(&no_gradient),
                     &excluded,
+                    // gam#3229: this mint assembles `U` from `lambdas[coordinate] * S_beta`
+                    // per block range and never forms the drift MATRICES `D_k = lambda_k S_k`
+                    // the curvature half contracts, so it carries the first-order term only.
+                    &[],
                 )
                 .map_err(|reason| {
                     format!("survival transformation smoothing correction: {reason}")
@@ -2917,31 +2949,77 @@ fn survival_unified_fit_result(
             _ => (None, None),
         }
     };
-    // A constrained posterior's corrected law is the Gaussian of covariance `Vb + C` and the
-    // same slope at the mode, truncated once.
+    // A constrained posterior's smoothing-corrected law is the θ-mixture of its
+    // node truncations (gam#3229), the object the custom-family routes publish
+    // through `attach_smoothing_mixture`: its covariance is the corrected
+    // covariance and a predictor reads its law, so the interval and the standard
+    // error describe one posterior. The drift of `H` along `ρ_k` is `λ_k S_k`
+    // over block k's range, in the identity gauge `H` lives in. A mixture the
+    // nodes cannot form leaves the first-order truncation below in place.
+    let mut mixture_covariance = None;
+    if let (false, Some(geometry), Some(_), Some(outer_hessian), Some(certificate)) = (
+        lambda_is_fixed,
+        constrained_posterior.as_mut(),
+        smoothing_corrected.as_ref(),
+        outer_hessian.as_ref(),
+        criterion_certificate.as_ref(),
+    ) && outer_hessian.nrows() == penalty_blocks.len()
+    {
+        let mut excluded: Vec<usize> = certificate.lambdas_railed.clone();
+        for rail in certificate.stationarity.rails() {
+            if !excluded.contains(&rail.index) {
+                excluded.push(rail.index);
+            }
+        }
+        let p = beta.len();
+        let drifts: Vec<Array2<f64>> = penalty_blocks
+            .iter()
+            .enumerate()
+            .map(|(coordinate, block)| {
+                let mut drift = Array2::<f64>::zeros((p, p));
+                drift
+                    .slice_mut(s![block.range.clone(), block.range.clone()])
+                    .scaled_add(lambdas[coordinate], &block.matrix);
+                drift
+            })
+            .collect();
+        let no_gradient = Array1::<f64>::zeros(0);
+        match gam_custom_family::attach_smoothing_mixture(
+            geometry,
+            penalized_hessian.as_array(),
+            &drifts,
+            outer_hessian,
+            outer_gradient.as_ref().unwrap_or(&no_gradient),
+            &excluded,
+            0,
+        )
+        .map_err(|reason| format!("survival transformation smoothing mixture: {reason}"))?
+        {
+            None => {
+                mixture_covariance = geometry
+                    .smoothing_mixture()
+                    .and_then(|mixture| mixture.covariance().cloned());
+            }
+            Some(absence) => log::debug!(
+                "[smoothing-correction] survival transformation publishes the first-order \
+                 truncation: {absence}"
+            ),
+        }
+    }
     let covariance_corrected = if lambda_is_fixed {
         covariance_conditional.clone()
+    } else if mixture_covariance.is_some() {
+        mixture_covariance
     } else {
-        let terms = smoothing_corrected.as_ref().zip(ambient_conditional.as_ref());
-        match (terms, constrained_posterior.as_ref()) {
-            (Some(((correction, _), conditional)), Some(geometry)) => {
-                let truncated = geometry
-                    .slope_at_mode(penalized_hessian.as_array(), 1.0)
-                    .and_then(|slope| geometry.smoothing_corrected(conditional, correction, &slope))
-                    .and_then(|(ambient, law)| law.covariance(&ambient));
-                match truncated {
-                    Ok(truncated) => Some(truncated),
-                    Err(detail) => {
-                        smoothing_correction_absence = Some(
-                            gam_solve::model_types::SmoothingCorrectionAbsence::ConstrainedTruncationRefused {
-                                detail,
-                            },
-                        );
-                        None
-                    }
-                }
+        let ambient_corrected = smoothing_corrected
+            .as_ref()
+            .zip(ambient_conditional.as_ref())
+            .map(|((correction, _), v_cond)| v_cond + correction);
+        match (ambient_corrected, constrained_posterior.as_ref()) {
+            (Some(ambient), Some(geometry)) => {
+                Some(survival_truncated_covariance(geometry, &ambient)?)
             }
-            (terms, _) => terms.map(|((correction, _), conditional)| conditional + correction),
+            (ambient, _) => ambient,
         }
     };
     covariance_corrected
@@ -2957,10 +3035,18 @@ fn survival_unified_fit_result(
         penalty_block_trace,
         edf_rank_bound,
         edf_total,
+        // This lane computes only the first-order correction, so its retained
+        // first-order pair is its primary pair, as on the custom-family lane.
         smoothing_correction: smoothing_corrected
             .as_ref()
             .map(|(correction, _)| correction.clone()),
         smoothing_correction_method: smoothing_corrected.as_ref().map(|(_, method)| *method),
+        smoothing_correction_first_order: smoothing_corrected
+            .as_ref()
+            .map(|(correction, _)| correction.clone()),
+        smoothing_correction_method_first_order: smoothing_corrected
+            .as_ref()
+            .map(|(_, method)| *method),
         smoothing_correction_absence,
         penalized_hessian: penalized_hessian.clone(),
         reparam_qs: None,
@@ -4261,7 +4347,7 @@ pub(crate) fn fit_survival_transformation_model(
         lambdas,
         &summary,
         &state,
-        gam_solve::model_types::weighted_row_count(spec.weights.view()),
+        spec.age_exit.len(),
         survival_identity,
         &penalty_blocks,
         survival_outer_iterations,

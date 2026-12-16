@@ -264,11 +264,18 @@ fn corrected_covariance_is_calibrated_at_a_saturated_direction_2728() {
     let SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
         active_rank,
         rho_dimension,
-    } = method;
+    } = method
+    else {
+        panic!("the corrected covariance must be the analytic first-order one; got {method:?}");
+    };
     assert!(active_rank <= rho_dimension);
     let correction = fit
         .smoothing_correction()
         .expect("the first-order correction is published");
+    let first_order = fit
+        .smoothing_correction_first_order()
+        .expect("the first-order correction is retained");
+    assert_eq!(correction, first_order);
     assert!(
         trace(correction) >= 0.0,
         "J V_rho J^T is a Gram and carries non-negative variance: {:.6e}",

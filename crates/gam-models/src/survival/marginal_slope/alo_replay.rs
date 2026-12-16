@@ -9,7 +9,6 @@
 use super::*;
 use crate::bms::exact_runtime_from_saved;
 use crate::inference::model::{SavedAnchorKind, SavedCompiledFlexBlock};
-use gam_solve::inference::alo::{AloRowGeometry, AloRowProgram};
 
 pub struct SurvivalMarginalSlopeSavedAloReplayInput<'a> {
     pub design_entry: &'a DesignMatrix,
@@ -71,9 +70,16 @@ pub struct SurvivalMarginalSlopeSavedAloReplayInput<'a> {
     pub local_law_conditioning: Option<&'a Array2<f64>>,
 }
 
+#[derive(Clone, Debug)]
+pub struct SurvivalMarginalSlopeSavedAloRowGeometry {
+    pub nll_score: Array1<f64>,
+    pub observed_hessian: Array2<f64>,
+    pub coordinate_values: Array1<f64>,
+}
+
+#[derive(Clone, Debug)]
 pub struct SurvivalMarginalSlopeSavedAloReplay {
-    /// A row's likelihood, every raw coefficient of which is its own coordinate.
-    pub row: AloRowProgram,
+    pub rows: Vec<SurvivalMarginalSlopeSavedAloRowGeometry>,
     pub block_dimensions: Vec<usize>,
 }
 
@@ -470,43 +476,49 @@ pub fn replay_saved_survival_marginal_slope_alo(
             slices.total,
         ));
     }
-    let block_dimensions = block_states.iter().map(|state| state.beta.len()).collect();
-    let row = move |row: usize| -> Result<AloRowGeometry, String> {
+    let mut rows = Vec::with_capacity(n);
+    let mut q_geometry = SurvivalMarginalSlopeDynamicRow::empty_workspace();
+    for row in 0..n {
+        if input.prior_weights[row] == 0.0 {
+            rows.push(SurvivalMarginalSlopeSavedAloRowGeometry {
+                nll_score: Array1::zeros(slices.total),
+                observed_hessian: Array2::zeros((slices.total, slices.total)),
+                coordinate_values: coordinate_values.clone(),
+            });
+            continue;
+        }
+        family.row_dynamic_q_geometry_into(row, &block_states, &mut q_geometry)?;
+        let (_, primary_score, primary_hessian) = if flex_active {
+            family.compute_row_flex_primary_gradient_hessian_exact(
+                row,
+                &block_states,
+                &q_geometry,
+                &primary,
+            )?
+        } else {
+            family.compute_row_primary_gradient_hessian_uncached(row, &block_states)?
+        };
         let mut log_likelihood_score = Array1::<f64>::zeros(slices.total);
         let mut observed_hessian = Array2::<f64>::zeros((slices.total, slices.total));
-        if family.weights[row] != 0.0 {
-            let mut q_geometry = SurvivalMarginalSlopeDynamicRow::empty_workspace();
-            family.row_dynamic_q_geometry_into(row, &block_states, &mut q_geometry)?;
-            let (_, primary_score, primary_hessian) = if flex_active {
-                family.compute_row_flex_primary_gradient_hessian_exact(
-                    row,
-                    &block_states,
-                    &q_geometry,
-                    &primary,
-                )?
-            } else {
-                family.compute_row_primary_gradient_hessian_uncached(row, &block_states)?
-            };
-            family.accumulate_dynamic_q_joint_row(
-                row,
-                &slices,
-                &q_geometry,
-                primary_score.view(),
-                primary_hessian.view(),
-                &identity_blocks,
-                &mut log_likelihood_score,
-                &mut observed_hessian,
-            )?;
-        }
-        Ok(AloRowGeometry {
+        family.accumulate_dynamic_q_joint_row(
+            row,
+            &slices,
+            &q_geometry,
+            primary_score.view(),
+            primary_hessian.view(),
+            &identity_blocks,
+            &mut log_likelihood_score,
+            &mut observed_hessian,
+        )?;
+        rows.push(SurvivalMarginalSlopeSavedAloRowGeometry {
             nll_score: -log_likelihood_score,
             observed_hessian,
             coordinate_values: coordinate_values.clone(),
-        })
-    };
+        });
+    }
     Ok(SurvivalMarginalSlopeSavedAloReplay {
-        row: Box::new(row),
-        block_dimensions,
+        rows,
+        block_dimensions: block_states.iter().map(|state| state.beta.len()).collect(),
     })
 }
 
@@ -583,7 +595,7 @@ mod tests {
                 local_law_conditioning: None,
             })
             .expect("rigid saved survival row replays");
-        let row = (replay.row)(1).expect("row 1");
+        let row = &replay.rows[1];
         let mills0 = normal_pdf(-q0) / normal_cdf(-q0);
         let mills1 = normal_pdf(-q1) / normal_cdf(-q1);
         let score0 = -weight * mills0;

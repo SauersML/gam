@@ -8,13 +8,14 @@ pub mod estimate;
 pub mod evidence;
 pub mod exact_jet_objective;
 pub mod gauge;
+pub mod gaussian_marginal;
 pub mod gaussian_reml;
+pub mod gaussian_reml_multi_penalty;
 pub mod glm_sufficient_lane;
 pub mod gpu;
 pub mod gpu_kernels;
 pub mod inference;
 pub mod inner_status;
-pub mod latent_cache;
 pub mod loop_guard;
 pub mod mixture_link;
 pub mod model_types;
@@ -36,11 +37,12 @@ pub(crate) use gam_problem::bail_invalid_estim;
 pub mod row_measure;
 pub mod row_sampling_measure;
 pub mod seeding;
+pub mod segmented_gaussian_reml;
 pub mod sensitivity;
+pub mod soft_line_marginal;
 pub mod spline_scan;
 pub(crate) mod startup_stats;
 pub mod structure_search;
-pub mod topology_formula;
 pub mod topology_selector;
 pub mod topology_stack_gaussian;
 pub mod warm_start_artifact;
@@ -64,7 +66,7 @@ pub use topology_selector::{
     TopologySelectionScoreScale, adjudicate_predictive_race,
     deterministic_cv_folds_seeded, fit_free_cluster_rung,
     fit_ring_of_clusters_rung, run_topology_race_parallel,
-    select_topology_candidate_lifecycle, select_topology_with_fit,
+    select_topology_candidate_lifecycle, select_topology_with_fit, tk_normalized_score,
 };
 
 /// Log-barrier settings for monotonicity-constrained coefficients.

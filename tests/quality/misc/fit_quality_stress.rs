@@ -614,7 +614,9 @@ fn zz_measure_hifreq_tensor_k8_lambda_readout() {
 // iteration because the seed is on the wall" cannot be read off it.
 //
 // `penalty_rank = 575` of `p = 576` also pins the joint penalty nullity at
-// exactly 1 -- the intercept.
+// exactly 1 -- the intercept -- which is the `mp` the collapse check in
+// `gam_solve::estimate::collapsed_to_penalty_null_space` measures `edf` against
+// for this fixture.
 //
 // Still unmeasured: the k10 fit's converged `edf` on the resized grid. This probe
 // exhausts the focused lane's 600s execution budget mid-fit, so that number needs

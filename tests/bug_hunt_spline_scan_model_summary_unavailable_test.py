@@ -26,6 +26,7 @@ point returns a finite, principled value reconstructed from the scan state.
 
 from __future__ import annotations
 
+import dataclasses
 import importlib
 import json
 from typing import Any
@@ -171,21 +172,22 @@ def test_scan_design_matrix_gives_actionable_error():
     assert "double_penalty" not in msg
 
 
-def test_scan_predict_conformal_covers_the_calibration_fold():
-    """Split conformal needs a point and a spread at each row, and a scan
-    publishes both."""
-    df = _dataset(n=300)
-    train, fold = df.iloc[::2], df.iloc[1::2]
-    model = _fit_scan(train, degree=3, penalty_order=2)
-    out = model.predict(
-        fold, interval="conformal", calibration=fold, conformal_level=0.9, return_type="dict"
-    )
-    response = np.asarray(fold["y"])
-    lower = np.asarray(out["posterior_mean_lower"])
-    upper = np.asarray(out["posterior_mean_upper"])
-    covered = np.mean((lower <= response) & (response <= upper))
-    assert 0.9 <= covered < 1.0
-    np.testing.assert_allclose(0.5 * (lower + upper), out["posterior_mean"], atol=1e-9)
+def test_scan_predict_conformal_gives_actionable_error():
+    """Split-conformal needs the dense predictor a scan model does not carry, so
+    predict(interval="conformal", calibration=...) must fail with a precise
+    message pointing to the scan-aware posterior-interval path, not the cryptic
+    resolved_termspec one."""
+    df = _dataset(n=200)
+    model = _fit_scan(df, degree=3, penalty_order=2)
+    tr, cal, te = df.iloc[:120], df.iloc[120:160], df.iloc[160:]
+    del tr
+    with pytest.raises(Exception) as exc:
+        model.predict(
+            te, interval="conformal", calibration=cal, conformal_level=0.9, return_type="dict"
+        )
+    msg = str(exc.value).lower()
+    assert "spline scan" in msg
+    assert "interval" in msg or "double_penalty" in msg
 
 
 def test_scan_predict_point_and_interval_still_work():
@@ -291,7 +293,7 @@ def test_scan_predictions_intervals_and_summary_replay_exactly_after_save_load(t
 
     s0 = model.summary()
     s1 = reloaded.summary()
-    assert s1.to_dict() == s0.to_dict()
+    assert dataclasses.asdict(s1) == dataclasses.asdict(s0)
     l0 = model.smoothing_parameters()
     l1 = reloaded.smoothing_parameters()
     assert l1 == l0

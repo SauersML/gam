@@ -1149,14 +1149,8 @@ fn sample_standard_truncated(
          inequality-truncated posterior identity; refit with the current schema"
             .to_string()
     })?;
-    // In the units of the solve, whose tolerance the feasible start answers to.
-    let unit = constrained.coefficient_unit();
-    let mode = &constrained.mode / unit;
-    let center = constrained.unconstrained_center()? / unit;
-    let constraints = gam_problem::LinearInequalityConstraints {
-        a: constrained.constraints.a.clone(),
-        b: &constrained.constraints.b / unit,
-    };
+    let mode = constrained.mode.clone();
+    let center = constrained.unconstrained_center()?.clone();
     let p = mode.len();
     if p == 0 {
         return Err(
@@ -1176,18 +1170,17 @@ fn sample_standard_truncated(
     let penalized_hessian =
         explicit_fit_hessian_for_whitening(&fit, p, "saved standard constrained model")?;
     let sqrt_cov_scale =
-        sampling_sqrt_covariance_scale(&fit, "standard constrained-coefficient posterior")? / unit;
+        sampling_sqrt_covariance_scale(&fit, "standard constrained-coefficient posterior")?;
 
-    let mut draws = crate::truncated_gaussian::sample_truncated_gaussian_posterior(
+    let draws = crate::truncated_gaussian::sample_truncated_gaussian_posterior(
         &center,
         &mode,
         &penalized_hessian,
         sqrt_cov_scale,
-        &constraints,
+        &constrained.constraints,
         cfg.n_samples,
         chain_stream_seed(cfg.seed, 0, 0x7290_C047_5D6E_B14Du64),
     )?;
-    draws.chains *= unit;
     // Reflective HMC draws are iid only while no wall is hit; an active
     // constraint at the mode makes every trajectory reflect, correlating
     // consecutive draws. Measure the diagnostics on the kept draws instead of

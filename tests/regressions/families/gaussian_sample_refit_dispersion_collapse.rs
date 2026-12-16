@@ -12,7 +12,7 @@
 
 use gam::hmc::NutsConfig;
 use gam::inference::model::{
-    FittedFamily, FittedModel, FittedModelPayload,
+    FittedFamily, FittedModel, FittedModelPayload, ModelKind,
 };
 use gam::sample::sample_saved_model;
 use gam::smooth::{build_term_collection_design, freeze_term_collection_from_design};
@@ -68,6 +68,7 @@ fn saved_standard_gaussian_model(
 
     let mut payload = FittedModelPayload::new(
         formula.to_string(),
+        ModelKind::Standard,
         FittedFamily::Standard {
             likelihood: LikelihoodSpec::gaussian_identity(),
             link: Some(StandardLink::Identity),

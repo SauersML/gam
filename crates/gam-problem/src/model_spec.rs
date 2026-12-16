@@ -1806,14 +1806,6 @@ impl FamilySpecKind {
 }
 
 impl LikelihoodSpec {
-    /// Whether `E[g⁻¹(η)]` over the coefficients' posterior differs from `g⁻¹(E[η])`, so that a
-    /// posterior-mean prediction reads their covariance. An identity link is linear, except in a
-    /// Royston-Parmar model, whose response is a survival probability.
-    pub fn has_curved_mean(&self) -> bool {
-        self.link_function() != LinkFunction::Identity
-            || self.response == ResponseFamily::RoystonParmar
-    }
-
     /// Unchecked constructor: assembles a `(response, link)` cell *without*
     /// validating the legal matrix. Reserved for the in-crate named const
     /// constructors below (`gaussian_identity`, `poisson_log`, `gamma_log`,
@@ -3515,7 +3507,10 @@ impl GlmLikelihoodSpec {
     /// `max_iter` (the #1082 negative-binomial tensor timeout). Holding θ fixed
     /// across the λ-search makes the REML objective `F(ρ) = REML(ρ, θ_frozen)` a
     /// genuine stationary function of ρ, so the loop converges in a handful of
-    /// iterations. The reported fit keeps that θ. No-op for non-NB families and
+    /// iterations — and θ is still ML-refreshed at the single final, reported fit
+    /// (the `refine_dispersion_at_converged_eta = true` accept-fit), exactly as
+    /// the function-level docs require ("estimate the scale at the converged fit,
+    /// not inside the λ search; mgcv likewise"). No-op for non-NB families and
     /// for an already user-fixed θ.
     #[inline]
     #[must_use]

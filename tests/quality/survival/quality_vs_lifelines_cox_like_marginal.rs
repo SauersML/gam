@@ -71,7 +71,7 @@ use gam::test_support::reference::{Column, run_python};
 use gam::{FitConfig, init_parallelism, load_csvwith_inferred_schema};
 use gam_models::inference::model::FittedModel;
 use gam_models::inference::model_payload_builders::fit_formula_to_payload;
-use gam_models::survival::predict::{SurvivalPredictEstimand, SurvivalPredictRequest, InferenceCovarianceMode, harrell_concordance, predict_survival};
+use gam_models::survival::predict::{SurvivalPredictEstimand, SurvivalPredictRequest, SurvivalPredictionCovarianceMode, harrell_concordance, predict_survival};
 use ndarray::{Array1, Axis};
 use std::path::Path;
 use std::time::Instant;
@@ -112,7 +112,7 @@ fn gam_marginal_slope_heldout_concordance_matches_or_beats_lifelines_coxph() {
             time_grid: Some(&[100.0]),
             with_uncertainty: false,
             estimand: SurvivalPredictEstimand::PosteriorMean,
-        }, InferenceCovarianceMode::SmoothingCorrected).expect("production survival prediction")
+        }, SurvivalPredictionCovarianceMode::SmoothingCorrected).expect("production survival prediction")
     };
     let predicted = evaluate(&test);
     let gam_risk = predicted.cumulative_hazard.column(0).to_vec();

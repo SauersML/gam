@@ -1,6 +1,10 @@
-//! The one producer of a fit's null-space normalizer metadata
-//! (`FitArtifacts::null_space_dim` and `FitArtifacts::null_space_logdet`, #2627),
-//! which [`UnifiedFitResult::comparable_reml_score`] turns into the normalizer.
+//! The one producer of a fit's Tierney-Kadane null-space normalizer metadata
+//! (`FitArtifacts::null_space_dim` and `FitArtifacts::null_space_logdet`, #2627).
+//!
+//! [`crate::topology_selector::comparable_reml_score`] adds
+//! `½·log|H_null| − ½·q·log 2π` to a fit's raw criterion. Every route that
+//! publishes a `reml_score` calls this function where it forms its artifacts,
+//! so the normalizer's dimension and determinant come from one computation.
 
 use crate::model_types::UnifiedFitResult;
 use faer::Side;

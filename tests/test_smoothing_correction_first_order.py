@@ -65,6 +65,7 @@ def test_six_smooth_glm_publishes_the_first_order_correction(family, tmp_path) -
     assert geometry["rho_dimension"] == n_rho, geometry
     assert 1 <= geometry["active_rank"] <= n_rho, geometry
     assert inference["smoothing_correction"] is not None
+    assert inference["smoothing_correction_method_first_order"] == method
 
     grid = {k: v[:40] for k, v in data.items() if k != "y"}
     corrected = model.predict(grid, interval=0.95, return_type="dict")

@@ -122,7 +122,6 @@ LOAD_PATH_MODULES = (
     "gamfit/_diagnostics.py",
     "gamfit/diagnostics/__init__.py",
     "gamfit/manifolds.py",
-    "gamfit/kernels.py",
 )
 
 # Anything in here is a heavy/optional dep. Top-level imports of these in

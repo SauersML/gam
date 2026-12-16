@@ -9,7 +9,6 @@ pub mod fractional_rank;
 pub mod gaussian_activation;
 pub mod gaussian_reciprocal;
 pub mod graph;
-pub mod half_line_normal;
 mod jet_algebra;
 pub mod jet_partitions;
 pub mod jet_scalar;

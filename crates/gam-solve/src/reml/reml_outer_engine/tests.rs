@@ -8653,7 +8653,8 @@ fn barrier_recognizes_a_box_row_that_carries_a_unit_entry() {
 fn barrier_recognizes_a_column_conditioned_box_row_2705() {
     // The production path: the SAME row, pushed through the SAME transform the
     // optimizer applies. `x` on an even grid over [-1, 1] has population mean 0
-    // and std 1/sqrt(3).
+    // and std 1/sqrt(3), which is the fixture in
+    // `tests/regressions/misc/linear_box_constraint_violated_by_internal_scaling.rs`.
     let scale = (1.0_f64 / 3.0).sqrt();
     let conditioning = crate::estimate::penalty::ParametricColumnConditioning {
         intercept_idx: Some(0),

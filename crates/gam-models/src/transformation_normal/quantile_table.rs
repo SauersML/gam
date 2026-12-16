@@ -17,7 +17,7 @@
 //! then not a separate convention: they are the same Hermite rule degenerating
 //! to its end slopes, because since gam#2600 the CTN transformation really is
 //! affine beyond the boundary knots at exactly `h'(y_lo)` and `h'(y_hi)`
-//! (`CtnResponseChart::bases_at` continues the I-spline value basis linearly there).
+//! (`ctn_response_bases_at` continues the I-spline value basis linearly there).
 //!
 //! # Why the tails are part of the object
 //!

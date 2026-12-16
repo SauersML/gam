@@ -49,7 +49,7 @@ use csv::StringRecord;
 use rand::RngExt;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
-use rand_distr::{Bernoulli, Distribution, Gamma, Normal, Poisson};
+use rand_distr::{Bernoulli, Distribution, Normal, Poisson};
 
 /// Which null family/DGP a replicate is drawn from. In every case the smooth's
 /// covariate `z ~ U(0,1)` has NO effect on the mean — the smooth `s(z)` is
@@ -73,8 +73,6 @@ enum NullFamily {
     /// on nominal says the reference is right and the residual elsewhere is the
     /// expansion; a Gaussian cell that misses says it is not, and by how much.
     GaussianIdentity,
-    /// `y ~ NB(μ = exp(0.8 + 0.8 x), θ = 1.5)`, log link, with `θ` estimated.
-    NegativeBinomialLog,
 }
 
 impl NullFamily {
@@ -83,7 +81,6 @@ impl NullFamily {
             NullFamily::PoissonLog => "poisson",
             NullFamily::BernoulliLogit => "binomial",
             NullFamily::GaussianIdentity => "gaussian",
-            NullFamily::NegativeBinomialLog => "negative-binomial",
         }
     }
     fn label(self) -> &'static str {
@@ -91,7 +88,6 @@ impl NullFamily {
             NullFamily::PoissonLog => "poisson/log",
             NullFamily::BernoulliLogit => "bernoulli/logit",
             NullFamily::GaussianIdentity => "gaussian/identity",
-            NullFamily::NegativeBinomialLog => "negative-binomial/log",
         }
     }
 }
@@ -120,18 +116,6 @@ fn null_replicate(family: NullFamily, n: usize, seed: u64) -> gam::data::Encoded
             NullFamily::GaussianIdentity => {
                 let mean = 0.3 + 0.8 * x; // no z term — the smooth is null-true.
                 Normal::new(mean, 0.5).expect("normal").sample(&mut rng)
-            }
-            NullFamily::NegativeBinomialLog => {
-                let mean = (0.8 + 0.8 * x).exp(); // no z term — the smooth is null-true.
-                let theta = 1.5;
-                let rate: f64 = Gamma::new(theta, mean / theta)
-                    .expect("gamma shape")
-                    .sample(&mut rng);
-                if rate > 0.0 {
-                    Poisson::new(rate).expect("poisson rate").sample(&mut rng)
-                } else {
-                    0.0
-                }
             }
         };
         rows.push(StringRecord::from(vec![
@@ -707,60 +691,6 @@ fn gaussian_null_size_is_calibrated_where_the_expansion_is_exact_2672() {
     }
 
     assert_grid_calibration(&cells, REPS, "gaussian");
-}
-
-/// The size where the outer search estimates a parameter of the likelihood. Both models
-/// are scored under the fitted `θ`. With a `θ` of its own the null model outscores the
-/// full one wherever REML shrinks the term away, and the statistic is cut to zero there.
-#[test]
-fn negative_binomial_null_size_is_calibrated_under_the_searched_theta() {
-    init_parallelism();
-
-    const REPS: usize = 120;
-    let family = NullFamily::NegativeBinomialLog;
-    let mut cells = Vec::<CellResult>::new();
-    let mut used = 0usize;
-    let mut cut_to_zero = 0usize;
-    for k in [6usize, 12] {
-        for n in [50usize, 100] {
-            let mut counts = SizeCounts::default();
-            let mut refused = 0usize;
-            for rep in 0..REPS {
-                let seed = mix_seed(family.label(), n, k, rep);
-                match run_one(family, k, &null_replicate(family, n, seed)) {
-                    Ok(Some(report)) => {
-                        used += 1;
-                        cut_to_zero += usize::from(report.statistic_lr == 0.0);
-                        counts.ingest(&report);
-                    }
-                    Ok(None) => panic!("the model has the term s(z)"),
-                    Err(message) => {
-                        refused += 1;
-                        eprintln!("[negative-binomial] n={n} k={k} rep={rep}: {message}");
-                    }
-                }
-            }
-            cells.push(CellResult {
-                n,
-                k,
-                label: family.label(),
-                used: counts.used,
-                refused,
-                corrected_applied: counts.corrected_applied,
-                size_first_05: counts.size(counts.rej_first_05),
-                size_corrected_05: counts.size(counts.rej_corrected_05),
-                size_first_01: counts.size(counts.rej_first_01),
-                size_corrected_01: counts.size(counts.rej_corrected_01),
-            });
-        }
-    }
-
-    eprintln!("[negative-binomial] {cut_to_zero} of {used} statistics cut to zero");
-    assert_grid_calibration(&cells, REPS, "negative-binomial");
-    assert!(
-        cut_to_zero * 20 <= used,
-        "the null model scored higher than the full one in {cut_to_zero} of {used} replicates"
-    );
 }
 
 /// Deterministic per-cell, per-replicate seed so the grid is fully reproducible

@@ -143,14 +143,9 @@ impl ProjectedKktResidual {
 
 pub use gam_terms::penalty_spec::PenaltySpec;
 
-mod constrained_law;
 pub(crate) mod result_types;
 
-pub use constrained_law::reduced_factor;
-
 pub(crate) use result_types::CERTIFICATE_RAIL_MARGIN;
-pub(crate) use constrained_law::reduced_covariance;
-pub use constrained_law::reduced_factor;
 pub use result_types::{
     BlockRole, CertifiedRung, CoefficientCovarianceDefinition, CoefficientModeSelection,
     CovarianceDeclined, CurvatureAdmissibility, CurvatureEvidence, CurvatureFloorClearance,
@@ -170,7 +165,7 @@ pub use result_types::{
     SmoothingCorrectionMethod, UnifiedFitResult, UnifiedFitResultParts, WorkingGeometry,
     ensure_finite_scalar, is_zero_dispersion_boundary,
     saved_latent_cloglog_state_from_fit, saved_mixture_state_from_fit, saved_sas_state_from_fit,
-    training_response_fingerprint, weighted_row_count,
+    training_response_fingerprint,
     validate_all_finite, validate_dense_hessian_export,
     validate_explicit_dense_hessian_for_whitening,
 };

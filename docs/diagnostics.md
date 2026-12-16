@@ -16,7 +16,7 @@ criterion, which is a different statement from "not recorded". A Gaussian
 fit whose fitted mean reproduces the response to floating-point resolution
 has `sigma_hat = 0`, so its restricted likelihood is unbounded and every
 score derived from it — the comparable REML/LAML headline, `Summary.aic_corrected`,
-`Model.evidence_ratio_vs`, `gamfit.compare_models` — is undefined rather than
+`gamfit.compare_models` — is undefined rather than
 large. `Summary.reml_score_unavailable` then carries the explanation, and
 those ranking surfaces raise it instead of ranking a stand-in value. Compare
 such a model on predictive accuracy, or refit on data whose response is not
@@ -24,12 +24,6 @@ an exact function of the design.
 
 `gamfit.validate_formula(...)` validates a formula and data against the
 parser and schema without fitting.
-
-`gamfit.inference` has the instruments `lawley_bartlett_factor` and
-`glm_full_conformal`. These are low-level
-building blocks rather than `Model` methods; see the
-[API reference](api-reference.md) for signatures. (`debiased_functional`, by
-contrast, is a `Model` method.)
 
 ## summary()
 
@@ -44,24 +38,21 @@ model = gamfit.fit(train_df, "y ~ s(x)")
 
 s = model.summary()
 print(s)                       # text repr; HTML in notebooks
-s["formula"]
-s["family_name"]
-s["model_class"]
-s["deviance"]
-s["reml_score"]
-s["scale"]                     # dispersion phi-hat (Gaussian sigma^2)
-s["convergence"]               # certificate incl. outer/inner iteration counts
-s["coefficients"]              # list of dicts (per-term records)
-s.coefficients                 # same list via property
-s.to_dict()                    # full payload as a dict
+s.formula
+s.family_name
+s.model_class
+s.deviance
+s.reml_score
+s.scale                        # dispersion phi-hat (Gaussian sigma^2)
+s.convergence                  # certificate incl. outer/inner iteration counts
+s.coefficients                 # list of dicts (per-term records)
 s.coefficients_frame()         # pandas.DataFrame; requires pandas
 ```
 
-`Summary` supports `__getitem__` and `get(key, default)` like a dict.
+`Summary` is a dataclass, so `dataclasses.asdict(s)` returns every field.
 
 `model.smoothing_parameters()` returns a `{penalty_index: lambda}` dict of
-the fitted smoothing/precision parameters by penalty index (via a dedicated
-FFI call), the same values surfaced under `summary()["lambdas"]`.
+the fitted smoothing/precision parameters, the values of `summary().lambdas`.
 
 ### Fit notes, warnings, and solver logs
 
@@ -250,10 +241,9 @@ Returns a frozen `Diagnostics` dataclass:
 | `response_name` | `str` | Resolved response column. |
 | `observed` | `list[float]` | Observed values. |
 | `residuals` | `list[float]` | `observed - predicted[point_column]`. |
-| `predicted` | `dict[str, list[float]]` | The predict-table columns (at least the point column; with `interval` also its `_lower` / `_upper` bands). |
+| `predicted` | `dict[str, ndarray]` | The predict-table columns (at least the point column; with `interval` also its `_lower` / `_upper` bands). |
 | `point_column` | `str` | Name of the response-scale point series in `predicted`: `"posterior_mean"` for standard and location-scale fits, `"mean"` for the transformation-normal and Bernoulli marginal-slope classes. |
-| `metrics` | `dict[str, int \| float]` | `n_obs`, `mae`, `rmse`, `bias`; adds `r_squared` when the response variance is positive. |
-| `interval_lower`, `interval_upper` | `list[float] \| None` | Aliases for the `f"{point_column}_lower"` / `f"{point_column}_upper"` columns. |
+| `metrics` | `dict[str, int \| float]` | `n_obs`, `mae`, `rmse`, `bias`; adds `r_squared` when the response variance is positive. For a response of 0 and 1: `n_obs`, `auc`, `pr_auc`, `brier`, `logloss`, `nagelkerke_r2`, `ece`. |
 
 `diagnose` raises `ValueError` when the response column cannot be
 inferred or is missing from `data`. The point column it reads is the one
@@ -359,14 +349,15 @@ x = rng.uniform(0, 10, 300)
 train_df = {"x": x, "y": np.sin(x) + rng.normal(0, 0.3, 300)}
 model = gamfit.fit(train_df, "y ~ s(x)")
 
-model.report("report.html", data=train_df)  # writes the file and returns its path
-html = model.report()                       # returns the HTML string
+model.report("report.html")       # writes the file and returns its path
+html = model.report()             # returns the HTML string
 ```
 
-The report is a self-contained HTML document with the summary, coefficient and
-EDF-by-block tables. With labelled rows it adds residual diagnostics, leave-one-out
-influence, calibration, and the fitted smooths, the same page that
-`gam report MODEL DATA` writes. A model shows its report without rows in a notebook.
+The report is a self-contained HTML document containing the summary
+table, coefficient table, and EDF-by-block table rendered by the
+`gam::report` module (`crates/gam-models/src/report.rs`). Python `Model.report()` currently omits data-dependent
+diagnostics and smooth plots. The HTML is also used as `Model._repr_html_`
+for notebook display.
 
 ## Inspecting the model object
 
@@ -402,6 +393,6 @@ These are read-only properties.
 | `diagnose()` raises about the response column | Pass `y="column_name"` explicitly. |
 | `check()` reports `missing_column` | The prediction data is missing a required feature. |
 | `predict` raises `SchemaMismatchError` | Run `check()` first to identify the offending column. |
-| `predict` raises `PredictionError` | Prediction failed for a non-schema reason; inspect the exception and confirm the fitted model class and prediction mode are supported. |
+| `predict` raises another `DataError` | A cell cannot be predicted from (the message names it), or the model cannot give what was asked for. |
 
 See [exceptions.md](exceptions.md) for the full exception hierarchy.

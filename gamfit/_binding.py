@@ -3,7 +3,6 @@ from __future__ import annotations
 import importlib
 import logging
 from functools import lru_cache
-from types import ModuleType
 from typing import TYPE_CHECKING, cast
 
 from .cuda import cuda_diagnostics, load_cuda_libraries
@@ -39,22 +38,6 @@ class RustExtensionUnavailableError(ImportError):
     """
 
 
-def _normalize_rust_exception_modules(module: ModuleType) -> None:
-    """Make Rust-defined exception classes import-addressable for pickle."""
-    gam_error = getattr(module, "GamfitError", None)
-    if not isinstance(gam_error, type):
-        return
-    for value in vars(module).values():
-        if not isinstance(value, type):
-            continue
-        try:
-            is_gam_error = issubclass(value, gam_error)
-        except TypeError:
-            continue
-        if is_gam_error:
-            value.__module__ = "gamfit._rust"
-
-
 def rust_module() -> RustModule:
     """The compiled engine, with its log filter matched to the ``gamfit`` logger.
 
@@ -77,7 +60,6 @@ def _load_rust_module() -> RustModule:
         raise RustExtensionUnavailableError(
             "gamfit._rust is not available. Build or install the package with maturin first."
         ) from exc
-    _normalize_rust_exception_modules(module)
     return cast("RustModule", module)
 
 

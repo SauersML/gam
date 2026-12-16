@@ -11,6 +11,7 @@ torch = pytest.importorskip("torch")
 
 import gamfit
 from gamfit.manifolds import Circle as ManifoldCircle
+from gamfit.manifolds import Euclidean, Product
 from gamfit.manifolds import Sphere as ManifoldSphere
 
 
@@ -42,8 +43,6 @@ def test_circle_cylinder_ambient_dim_matches_rust_source_of_truth() -> None:
     must agree with the Rust manifold, which uses the 1-D angle
     parameterization (ambient == intrinsic). Following the old ``R^2``
     "unit 2-vector" docstring raised a hard ``GamfitError``."""
-    from gamfit.manifolds import CylinderManifold
-
     circle = ManifoldCircle()
     # The dimension is read from the Rust manifold; there is no Python cache.
     assert circle.ambient_dim == 1
@@ -53,8 +52,8 @@ def test_circle_cylinder_ambient_dim_matches_rust_source_of_truth() -> None:
     assert out.shape == (1,)
     assert math.isclose(float(out[0]), 0.6, abs_tol=1e-12)
 
-    for open_dim in (0, 1, 3):
-        cyl = CylinderManifold(open_dim)
+    for open_dim in (1, 3):
+        cyl = Product(circle, Euclidean(open_dim))
         assert cyl.ambient_dim == 1 + open_dim
         # A point is [theta, x_1, ..., x_k] of width 1 + open_dim.
         p = np.zeros(1 + open_dim, dtype=np.float64)

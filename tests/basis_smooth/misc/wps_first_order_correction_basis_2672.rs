@@ -1,6 +1,17 @@
-//! #2672: the smoothing-parameter correction `C` is carried into the original
-//! coefficient basis, like the weighted Gram it is contracted against in the corrected
-//! effective degrees of freedom, `tr(X'WX · C)/φ`.
+//! #2672: the RETAINED first-order smoothing-parameter correction must be
+//! carried into the original coefficient basis, like every matrix it is
+//! contracted against.
+//!
+//! `backtransform_external_result` maps the inference block out of the internal
+//! (parametric-column-conditioned) basis. It back-transformed the PRIMARY
+//! correction `smoothing_correction` as a covariance (`M·C·Mᵀ`) and the weighted
+//! Gram `X'WX` as a congruence, but left `smoothing_correction_first_order`
+//! untouched — so the WPS corrected-EDF trace `tr(X'WX · C)/φ` contracted an
+//! original-basis Gram against an internal-basis correction on every model with
+//! a conditioned parametric column. The two corrections are read by different
+//! consumers (`model_comparison`'s corrected EDF/AIC, and since #2672 the
+//! smooth-term LR reference d.f.), so nothing ever paired them and nothing ever
+//! compared them.
 //!
 //! ## The discriminator
 //!
@@ -123,7 +134,9 @@ fn wps_rho_uncertainty_df_is_invariant_to_rescaling_a_parametric_column_2672() {
             "the WPS ρ̂-uncertainty d.f. must not depend on the units of a \
              parametric covariate: {rho_a:.9e} at x-scale 1 vs {rho_b:.9e} at \
              x-scale 1000 (seed {seed}). A gap here means `tr(X'WX · C)` is \
-             contracting matrices from two different coefficient bases (#2672)."
+             contracting matrices from two different coefficient bases — the \
+             #2672 defect: `smoothing_correction_first_order` was left in the \
+             internal basis while `weighted_gram` was carried to the original one."
         );
 
         // And it must remain a non-negative degrees-of-freedom increment on both

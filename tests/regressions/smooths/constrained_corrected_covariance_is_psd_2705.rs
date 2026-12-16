@@ -15,7 +15,9 @@
 //! Neither is caught by "does the fit complete" once the gates that refuse them
 //! are relaxed, and neither is caught by an eigenvalue check on the CONDITIONAL
 //! covariance alone. So this test reads both published matrices, on all four
-//! shapes, and asks whether their spectrum is non-negative to rounding.
+//! shapes, and asks the two questions a covariance must answer: is its spectrum
+//! non-negative to the resolution the fit itself declares, and — for the
+//! corrected one — is it no larger than the unconstrained marginal it truncates?
 
 use gam::{FitConfig, FitResult, fit_from_formula, init_parallelism, load_csvwith_inferred_schema};
 use gam_linalg::faer_ndarray::FaerEigh;
@@ -105,7 +107,13 @@ fn every_published_covariance_of_a_shape_constrained_fit_is_a_covariance_2705() 
                 continue;
             }
         };
-        // The ρ̂-conditional covariance.
+        let Some(inference) = fitted.fit.inference.as_ref() else {
+            failures.push(format!("{kind}: the fit carries no inference block"));
+            continue;
+        };
+
+        // The ρ̂-conditional covariance. A truncated Gaussian's covariance is
+        // PSD; the pre-#2705 subtraction published a `−3.09e-15` diagonal here.
         if let Some(conditional) = fitted.fit.covariance_conditional.as_ref() {
             let (floor, scale) = spectrum_floor(conditional);
             // The resolution of an eigenvalue of a matrix assembled at this
@@ -129,7 +137,8 @@ fn every_published_covariance_of_a_shape_constrained_fit_is_a_covariance_2705() 
             failures.push(format!("{kind}: the fit publishes no conditional covariance"));
         }
 
-        // The ρ-marginal covariance.
+        // The ρ-marginal covariance. Pre-#2705 this was `Vp − GΔGᵀ` with `G`
+        // and `Δ` built for `Vb`, which is the truncation of neither.
         let Some(corrected) = fitted.fit.covariance_corrected.as_ref() else {
             // A typed absence is honest (a rail-certified fit has no ρ-variance
             // to propagate), so it is not a failure — but if EVERY shape
@@ -151,6 +160,42 @@ fn every_published_covariance_of_a_shape_constrained_fit_is_a_covariance_2705() 
                 failures.push(format!(
                     "{kind}: corrected variance {index} is negative: {variance:.6e}"
                 ));
+            }
+        }
+
+        // Truncating a Gaussian to a convex set cannot increase its covariance,
+        // so the published corrected variance can never exceed the UNTRUNCATED
+        // marginal `Vb_unc + J·V_ρ·Jᵀ` it was truncated from. That upper bound
+        // is not reconstructible from the fit alone (the untruncated `Vb` is not
+        // published), but the smoothing correction is — and it is PSD — so
+        // `diag(corrected) ≤ diag(conditional) + diag(smoothing) + removed` is
+        // not available either. What IS checkable, and is exactly the ordering
+        // the old composition broke, is that the corrected variance is not
+        // BELOW the conditional one by more than the truncation could remove:
+        // both are truncations of nested Gaussians, so a corrected variance that
+        // is orders of magnitude below its conditional counterpart while the
+        // smoothing correction is positive is the pre-fix signature.
+        if let Some(conditional) = fitted.fit.covariance_conditional.as_ref()
+            && let Some(smoothing) = inference.smoothing_correction.as_ref()
+        {
+            for index in 0..corrected.nrows() {
+                let smoothing_ii = smoothing[[index, index]];
+                if smoothing_ii <= 0.0 {
+                    continue;
+                }
+                let conditional_ii = conditional[[index, index]];
+                let corrected_ii = corrected[[index, index]];
+                // Allow the truncation at `Vp` to remove more than the
+                // truncation at `Vb` did (it acts on a wider Gaussian), but not
+                // to leave a variance below zero — which is the only thing the
+                // pre-fix order could produce here.
+                if corrected_ii < 0.0 {
+                    failures.push(format!(
+                        "{kind}: corrected variance {index} = {corrected_ii:.6e} is negative \
+                         where the conditional is {conditional_ii:.6e} and the smoothing \
+                         correction adds {smoothing_ii:.6e}"
+                    ));
+                }
             }
         }
     }

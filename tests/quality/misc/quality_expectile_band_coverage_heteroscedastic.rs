@@ -48,7 +48,10 @@ use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
 };
 use gam_math::probability::{normal_cdf, normal_pdf, standard_normal_quantile};
-use gam_predict::{BandRequest, InferenceCovarianceMode, RowTerms, predict_gam_posterior};
+use gam_predict::{
+    InferenceCovarianceMode, PredictUncertaintyOptions,
+    predict_gamwith_uncertainty,
+};
 use ndarray::{Array1, Array2};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -165,10 +168,11 @@ fn expectile_bands_cover_true_expectile_under_heteroscedastic_noise() {
     let noisy_rows: Vec<usize> = (0..GRID).filter(|&i| grid[i] > 0.5).collect();
     let checks = TAUS.len() * 2;
     let z = -standard_normal_quantile(FAMILY_ALPHA / checks as f64).expect("normal quantile");
-    let options = BandRequest {
-        level: NOMINAL,
-        covariance: InferenceCovarianceMode::SmoothingCorrected,
-        observation: false,
+    let options = PredictUncertaintyOptions {
+        confidence_level: NOMINAL,
+        covariance_mode: InferenceCovarianceMode::SmoothingCorrected,
+        includeobservation_interval: false,
+        ..PredictUncertaintyOptions::default()
     };
 
     let mut failures = Vec::new();
@@ -190,19 +194,17 @@ fn expectile_bands_cover_true_expectile_under_heteroscedastic_noise() {
             let fit = fit_expectile(&encode(&x, &y), tau);
             let xg = design_at(&fit, &grid);
             let offset = Array1::<f64>::zeros(GRID);
-            let pred = predict_gam_posterior(
+            let pred = predict_gamwith_uncertainty(
                 xg,
+                fit.fit.beta.view(),
                 offset.view(),
-                &LikelihoodSpec::gaussian_identity(),
+                LikelihoodSpec::gaussian_identity(),
                 &fit.fit,
-                Some(&options),
-                RowTerms::default(),
+                &options,
             )
-            .expect("expectile band")
-            .credible
-            .expect("a credible band");
-            overall.push(covered_fraction(&pred.lower, &pred.upper, &truth, &all_rows));
-            noisy.push(covered_fraction(&pred.lower, &pred.upper, &truth, &noisy_rows));
+            .expect("expectile band");
+            overall.push(covered_fraction(&pred.mean_lower, &pred.mean_upper, &truth, &all_rows));
+            noisy.push(covered_fraction(&pred.mean_lower, &pred.mean_upper, &truth, &noisy_rows));
         }
         for (region, values) in [("whole grid", &overall), ("x > 0.5", &noisy)] {
             let (mean, se) = mean_and_se(values);

@@ -1343,7 +1343,7 @@ impl<'a> RemlState<'a> {
         } else if matches!(
             bundle.pirls_result.coordinate_frame,
             crate::pirls::PirlsCoordinateFrame::TransformedQs
-        ) && !self.criterion_leaves_the_original_basis(bundle.pirls_result.as_ref())?
+        ) && !self.criterion_leaves_the_original_basis(bundle.pirls_result.as_ref())
         {
             backend_label = "original_basis";
             let ext_coords =
@@ -1417,7 +1417,7 @@ impl<'a> RemlState<'a> {
 
         let pirls_result = bundle.pirls_result.as_ref();
         let reparam_result = &pirls_result.reparam_result;
-        let free_basis_opt = self.criterion_free_basis(pirls_result)?;
+        let free_basis_opt = self.active_constraint_free_basis(pirls_result);
 
         // --- Transformed design, beta, penalty basis ---
         let mut beta_eval = pirls_result.beta_transformed.as_ref().clone();
@@ -2138,7 +2138,7 @@ impl<'a> RemlState<'a> {
     ) -> Result<super::reml_outer_engine::FixedDriftDerivFn, EstimationError> {
         let pirls_result = bundle.pirls_result.as_ref();
         let reparam_result = &pirls_result.reparam_result;
-        let free_basis_opt = self.criterion_free_basis(pirls_result)?;
+        let free_basis_opt = self.active_constraint_free_basis(pirls_result);
 
         let mut beta_eval = pirls_result.beta_transformed.as_ref().clone();
         if let Some(z) = free_basis_opt.as_ref() {
@@ -2752,7 +2752,7 @@ impl<'a> RemlState<'a> {
     > {
         let pirls_result = bundle.pirls_result.as_ref();
         let reparam_result = &pirls_result.reparam_result;
-        let free_basis_opt = self.criterion_free_basis(pirls_result)?;
+        let free_basis_opt = self.active_constraint_free_basis(pirls_result);
 
         let mut beta_eval = pirls_result.beta_transformed.as_ref().clone();
         if let Some(z) = free_basis_opt.as_ref() {
@@ -2974,7 +2974,7 @@ impl<'a> RemlState<'a> {
         };
 
         let pirls_result = bundle.pirls_result.as_ref();
-        let free_basis_opt = self.criterion_free_basis(pirls_result)?;
+        let free_basis_opt = self.active_constraint_free_basis(pirls_result);
 
         // Transformed design matrix (dense required for link-param B construction).
         let x_dense_arc = pirls_result
@@ -3034,6 +3034,7 @@ impl<'a> RemlState<'a> {
                     eta_i,
                     sas_state.log_delta,
                     sas_state.epsilon,
+                    mu,
                 )
             } else {
                 crate::mixture_link::sas_link_complement(
@@ -3163,7 +3164,7 @@ impl<'a> RemlState<'a> {
         use crate::mixture_link::mixture_inverse_link_jetwith_rho_partials_into;
 
         let pirls_result = bundle.pirls_result.as_ref();
-        let free_basis_opt = self.criterion_free_basis(pirls_result)?;
+        let free_basis_opt = self.active_constraint_free_basis(pirls_result);
 
         let x_dense_arc = pirls_result
             .x_transformed
@@ -3303,55 +3304,49 @@ impl<'a> RemlState<'a> {
         Ok(coords)
     }
 
-    /// The row partials at the converged `η̂` in the likelihood parameters that are
-    /// searched with ρ: `(ln σ, ln ν)` of a Student-t response and `ln θ` of an
-    /// estimated negative binomial. `None` for every other likelihood.
-    fn likelihood_parameter_columns(
+    /// Prior-weighted fixed-β θ-jets of the Student-t likelihood at the
+    /// converged `η̂`, `θ = (ln σ, ln ν)`, or `None` for any other family.
+    fn student_t_theta_jets(
         &self,
         bundle: &EvalShared,
-    ) -> Result<Option<crate::pirls::ParameterColumns>, EstimationError> {
-        let (y, eta) = (&self.y, &bundle.pirls_result.final_eta);
-        let likelihood = &self.config.likelihood;
-        let columns = if likelihood.student_t_parameters().is_some() {
-            let scale = crate::pirls::StudentTScale::from_likelihood(likelihood)?;
-            crate::pirls::ParameterColumns::of(self.weights, |i| scale.theta_jet(i, y[i], eta[i]))
-        } else if let gam_problem::ResolvedLikelihoodScale::NegativeBinomial {
-            theta,
-            estimated: true,
-        } = likelihood
-            .resolved_scale()
-            .map_err(|error| EstimationError::InvalidInput(error.to_string()))?
-        {
-            let theta = theta.value();
-            crate::pirls::ParameterColumns::of(self.weights, |i| {
-                crate::pirls::negbin_log_theta_jet(i, y[i], eta[i], theta)
-            })
-        } else {
+    ) -> Result<Option<Vec<crate::pirls::StudentTThetaJet>>, EstimationError> {
+        let Some(parameters) = self.config.likelihood.student_t_parameters() else {
             return Ok(None);
         };
-        columns.map(Some)
+        let (sigma, nu) = parameters.map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
+        let scale = crate::pirls::StudentTScale::new(sigma, nu)?;
+        let eta = &bundle.pirls_result.final_eta;
+        let mut jets = Vec::with_capacity(eta.len());
+        for i in 0..eta.len() {
+            let w = self.weights[i];
+            let mut jet = scale.theta_jet(i, self.y[i], eta[i])?;
+            jet.scale_by(w);
+            jets.push(jet);
+        }
+        Ok(Some(jets))
     }
 
-    /// Build [`HyperCoord`] objects for the parameters of
-    /// [`Self::likelihood_parameter_columns`].
+    /// Build [`HyperCoord`] objects for the Student-t scale and degrees of
+    /// freedom, `θ = (ln σ, ln ν)`.
     ///
-    /// Same fixed-β objects as [`Self::build_sas_link_ext_coords`]:
-    /// `a = −Σ w ∂ℓ/∂θ`, `g = −Xᵀ(w ∂u/∂θ)`, `B = Xᵀ diag(w ∂W_obs/∂θ) X`, with
-    /// `W_obs` the observed information, the curvature the Laplace approximation
-    /// carries for these families. Built in the transformed basis; the caller
-    /// rotates them with the other link-ext coords.
-    pub(crate) fn build_likelihood_parameter_ext_coords(
+    /// Same fixed-β objects as [`Self::build_sas_link_ext_coords`], from the
+    /// closed-form jets of [`crate::pirls::StudentTScale::theta_jet`]:
+    /// `a = −Σ w ∂ℓ/∂θ`, `g = −Xᵀ(w ∂u/∂θ)`, `B = Xᵀ diag(w ∂W_obs/∂θ) X`.
+    /// `W_obs` is the observed information, the curvature the Laplace
+    /// approximation carries for this family. Built in the transformed
+    /// basis; the caller rotates them with the other link-ext coords.
+    pub(crate) fn build_student_t_ext_coords(
         &self,
         bundle: &EvalShared,
     ) -> Result<Vec<super::reml_outer_engine::HyperCoord>, EstimationError> {
-        let Some(columns) = self.likelihood_parameter_columns(bundle)? else {
+        let Some(jets) = self.student_t_theta_jets(bundle)? else {
             return Ok(Vec::new());
         };
         let pirls_result = bundle.pirls_result.as_ref();
-        let free_basis_opt = self.criterion_free_basis(pirls_result)?;
+        let free_basis_opt = self.active_constraint_free_basis(pirls_result);
         let x_dense_arc = pirls_result
             .x_transformed
-            .try_to_dense_arc("likelihood-parameter coordinates require a dense transformed design")
+            .try_to_dense_arc("build_student_t_ext_coords requires dense transformed design")
             .map_err(EstimationError::InvalidInput)?;
         let x_dense_owned = free_basis_opt.as_ref().map(|z| {
             DenseRightProductView::new(x_dense_arc.as_ref())
@@ -3361,32 +3356,35 @@ impl<'a> RemlState<'a> {
         let x_dense = x_dense_owned
             .as_ref()
             .unwrap_or_else(|| x_dense_arc.as_ref());
+        let aux_dim = 2usize;
         if x_dense.ncols() == 0 {
             return Ok(empty_hyper_coords(
-                EmptyHyperCoords::AuxiliaryAxes(columns.score.len()),
+                EmptyHyperCoords::AuxiliaryAxes(aux_dim),
                 true,
             ));
         }
-        Ok(columns
-            .score
-            .iter()
-            .zip(&columns.weight)
-            .zip(&columns.log_likelihood)
-            .map(|((du, dw), dl)| super::reml_outer_engine::HyperCoord {
-                a: -dl,
-                g: -x_dense.t().dot(du),
+        let mut coords = Vec::with_capacity(aux_dim);
+        for j in 0..aux_dim {
+            let a_j = -jets.iter().map(|jet| jet.log_likelihood[j]).sum::<f64>();
+            let du = Array1::from_iter(jets.iter().map(|jet| jet.score[j]));
+            let dw = Array1::from_iter(jets.iter().map(|jet| jet.weight[j]));
+            coords.push(super::reml_outer_engine::HyperCoord {
+                a: a_j,
+                g: -x_dense.t().dot(&du),
                 drift: super::reml_outer_engine::HyperCoordDrift::from_dense(
-                    Self::xt_diag_x_dense(x_dense, dw),
+                    Self::xt_diag_x_dense(x_dense, &dw),
                 ),
-                // The penalties do not depend on a parameter of the likelihood.
+                // The penalties do not depend on (σ, ν).
                 ld_s: 0.0,
+                // W_obs depends on β through the residual y − Xβ.
                 b_depends_on_beta: true,
                 is_penalty_like: false,
                 firth_g: None,
                 tk_eta_fixed: None,
                 tk_x_fixed: None,
-            })
-            .collect())
+            });
+        }
+        Ok(coords)
     }
 
     /// The dense design in the SAME coefficient basis the link-ext
@@ -3404,7 +3402,7 @@ impl<'a> RemlState<'a> {
         bundle: &EvalShared,
     ) -> Result<std::sync::Arc<Array2<f64>>, EstimationError> {
         let pirls_result = bundle.pirls_result.as_ref();
-        let free_basis_opt = self.criterion_free_basis(pirls_result)?;
+        let free_basis_opt = self.active_constraint_free_basis(pirls_result);
         let x_dense_arc = pirls_result
             .x_transformed
             .try_to_dense_arc("link-ext pair assembly requires dense transformed design")
@@ -3420,8 +3418,7 @@ impl<'a> RemlState<'a> {
         let needs_rotation = matches!(
             pirls_result.coordinate_frame,
             crate::pirls::PirlsCoordinateFrame::TransformedQs
-        ) && x_dense_arc.ncols() == qs.nrows()
-            && !self.criterion_leaves_the_original_basis(pirls_result)?;
+        ) && x_dense_arc.ncols() == qs.nrows();
         if needs_rotation {
             return Ok(std::sync::Arc::new(x_dense_arc.dot(&qs.t())));
         }
@@ -3473,15 +3470,8 @@ impl<'a> RemlState<'a> {
         &self,
         bundle: &EvalShared,
     ) -> Result<Option<LinkExtPairObjects>, EstimationError> {
-        if let Some(columns) = self.likelihood_parameter_columns(bundle)? {
-            return Ok(Some(link_ext_pair_objects_from_rows(
-                columns.score.len(),
-                self.link_ext_effective_design(bundle)?,
-                -columns.log_likelihood2,
-                columns.score2,
-                columns.weight2,
-                columns.weight_eta,
-            )));
+        if let Some(t_jets) = self.student_t_theta_jets(bundle)? {
+            return self.student_t_pair_objects(bundle, &t_jets).map(Some);
         }
         let Some(jets) = self.build_link_param_jets2(bundle)? else {
             return Ok(None);
@@ -3529,6 +3519,33 @@ impl<'a> RemlState<'a> {
         Ok(Some(link_ext_pair_objects_from_rows(
             aux_dim, x_eff, a_pairs, d2u, d2w, dw_deta,
         )))
+    }
+
+    /// Student-t `(ln σ, ln ν)` pair objects: the second θ-partials of the
+    /// prior-weighted jets and `∂²W_obs/∂θ∂η` for the drift derivative.
+    fn student_t_pair_objects(
+        &self,
+        bundle: &EvalShared,
+        jets: &[crate::pirls::StudentTThetaJet],
+    ) -> Result<LinkExtPairObjects, EstimationError> {
+        let aux_dim = 2usize;
+        let x_eff = self.link_ext_effective_design(bundle)?;
+        let mut a_pairs = Array2::<f64>::zeros((aux_dim, aux_dim));
+        let mut d2u = Vec::with_capacity(aux_dim * aux_dim);
+        let mut d2w = Vec::with_capacity(aux_dim * aux_dim);
+        for i in 0..aux_dim {
+            for j in 0..aux_dim {
+                a_pairs[[i, j]] = -jets.iter().map(|jet| jet.log_likelihood2[i][j]).sum::<f64>();
+                d2u.push(Array1::from_iter(jets.iter().map(|jet| jet.score2[i][j])));
+                d2w.push(Array1::from_iter(jets.iter().map(|jet| jet.weight2[i][j])));
+            }
+        }
+        let dw_deta = (0..aux_dim)
+            .map(|i| Array1::from_iter(jets.iter().map(|jet| jet.weight_eta[i])))
+            .collect();
+        Ok(link_ext_pair_objects_from_rows(
+            aux_dim, x_eff, a_pairs, d2u, d2w, dw_deta,
+        ))
     }
 }
 
@@ -3660,6 +3677,7 @@ impl<'a> RemlState<'a> {
                         eta_i,
                         sas_state.log_delta,
                         sas_state.epsilon,
+                        mu,
                     )
                 } else {
                     crate::mixture_link::sas_link_complement(

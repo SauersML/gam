@@ -2927,6 +2927,7 @@ fn fit_bernoulli_marginal_slope_terms_under(
     let z = Arc::new(
         FittedLatentScoreMap {
             normalization: &saved_normalization,
+            rank_int: None,
             conditional: conditional_calibration,
             span: LatentConditioningSpan::PrimaryDesign,
         }
