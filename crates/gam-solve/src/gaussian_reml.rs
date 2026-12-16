@@ -637,6 +637,42 @@ impl GaussianRemlBlocksProfile {
     }
 }
 
+/// Refuse an array of the wrong shape or with a non-finite entry.
+fn require_finite_shape<S, D>(
+    name: impl std::fmt::Display,
+    array: &ndarray::ArrayBase<S, D>,
+    shape: &[usize],
+) -> Result<(), EstimationError>
+where
+    S: ndarray::Data<Elem = f64>,
+    D: ndarray::Dimension,
+{
+    if array.shape() != shape {
+        crate::bail_invalid_estim!("{name} has shape {:?}, expected {shape:?}", array.shape());
+    }
+    if let Some((index, value)) = array.indexed_iter().find(|(_, value)| !value.is_finite()) {
+        crate::bail_invalid_estim!("{name}[{index:?}] must be finite; got {value}");
+    }
+    Ok(())
+}
+
+/// The column offset of every block and, last, the total width, for blocks of `n`
+/// rows whose penalties match their widths.
+fn block_offsets(
+    designs: &[Array2<f64>],
+    penalties: &[Array2<f64>],
+    n: usize,
+) -> Result<Vec<usize>, EstimationError> {
+    let mut offsets = vec![0_usize];
+    for (block, (design, penalty)) in designs.iter().zip(penalties).enumerate() {
+        let width = design.ncols().max(1);
+        require_finite_shape(format_args!("designs[{block}]"), design, &[n, width])?;
+        require_finite_shape(format_args!("penalties[{block}]"), penalty, &[width, width])?;
+        offsets.push(offsets[block] + width);
+    }
+    Ok(offsets)
+}
+
 /// Exact profiled Gaussian REML for a joint additive design with one
 /// smoothing parameter per coefficient block.
 ///
@@ -665,72 +701,13 @@ pub fn gaussian_reml_fit_blocks_exact(
             penalties.len()
         )));
     }
-    if let Some(rhos) = init_rhos {
-        if rhos.len() != f_blocks {
-            return Err(EstimationError::InvalidInput(format!(
-                "exact block Gaussian REML init_rhos length mismatch: expected {f_blocks}, got {}",
-                rhos.len()
-            )));
-        }
-        if let Some((block, value)) = rhos
-            .iter()
-            .enumerate()
-            .find(|(_, value)| !value.is_finite())
-        {
-            return Err(EstimationError::InvalidInput(format!(
-                "exact block Gaussian REML init_rhos[{block}] must be finite; got {value}"
-            )));
-        }
-    }
-
     let n = y.len();
-    if n == 0 {
-        return Err(EstimationError::InvalidInput(
-            "exact block Gaussian REML requires at least one observation".to_string(),
-        ));
+    require_finite_shape("y", &y, &[n.max(1)])?;
+    if let Some(rhos) = init_rhos {
+        require_finite_shape("init_rhos", &ArrayView1::from(rhos), &[f_blocks])?;
     }
-    if let Some((row, value)) = y.iter().enumerate().find(|(_, value)| !value.is_finite()) {
-        return Err(EstimationError::InvalidInput(format!(
-            "exact block Gaussian REML y[{row}] must be finite; got {value}"
-        )));
-    }
-
-    let mut offsets = Vec::with_capacity(f_blocks + 1);
-    offsets.push(0_usize);
-    let mut p_total = 0_usize;
-    for (block, (design, penalty)) in designs.iter().zip(penalties.iter()).enumerate() {
-        if design.nrows() != n {
-            return Err(EstimationError::InvalidInput(format!(
-                "exact block Gaussian REML designs[{block}] has {} rows, expected {n}",
-                design.nrows()
-            )));
-        }
-        if design.ncols() == 0 || penalty.dim() != (design.ncols(), design.ncols()) {
-            return Err(EstimationError::InvalidInput(format!(
-                "exact block Gaussian REML block {block} requires a non-empty square penalty \
-                 matching its {} design columns; got {}x{}",
-                design.ncols(),
-                penalty.nrows(),
-                penalty.ncols()
-            )));
-        }
-        if let Some(((row, col), value)) =
-            design.indexed_iter().find(|(_, value)| !value.is_finite())
-        {
-            return Err(EstimationError::InvalidInput(format!(
-                "exact block Gaussian REML designs[{block}][{row},{col}] must be finite; got {value}"
-            )));
-        }
-        if let Some(((row, col), value)) =
-            penalty.indexed_iter().find(|(_, value)| !value.is_finite())
-        {
-            return Err(EstimationError::InvalidInput(format!(
-                "exact block Gaussian REML penalties[{block}][{row},{col}] must be finite; got {value}"
-            )));
-        }
-        p_total += design.ncols();
-        offsets.push(p_total);
-    }
+    let offsets = block_offsets(designs, penalties, n)?;
+    let p_total = offsets[f_blocks];
 
     let weight = gaussian_reml_weights(n, weights)?;
     let mut design = Array2::<f64>::zeros((n, p_total));
@@ -3630,6 +3607,13 @@ fn add_deviance_profile_vjp(
         }
         grad_weights[i] += scale * r * r;
     }
+}
+
+/// Whether `rho` is a face of its search domain, to the rounding of a round trip
+/// through `λ`.
+pub(crate) fn rho_is_box_active(rho: f64, (lower, upper): (f64, f64)) -> bool {
+    rho <= lower + f64::EPSILON * lower.abs().max(1.0)
+        || rho >= upper - f64::EPSILON * upper.abs().max(1.0)
 }
 
 fn validate_initial_lambda(lambda: f64) -> Result<f64, EstimationError> {
@@ -7595,43 +7579,115 @@ mod tests {
         })
     }
 
-    /// A rank-one penalty `vvᵀ` whose direction turns keeps its rank while its null
-    /// space rotates, so the score is differentiable along the turn and
-    /// `⟨grad_penalty, dS⟩` must match the refitted score's difference quotient.
+    /// A penalty `RᵀR` whose root turns keeps its rank while its null space rotates,
+    /// so the score is differentiable along the turn and `⟨grad_penalty, dS⟩` must
+    /// match the refitted score's difference quotient, with more rows than
+    /// coefficients and with fewer.
     #[test]
     fn score_gradient_follows_a_rotating_penalty_null_space() {
-        let x = finite_difference_design();
-        let y = finite_difference_response(1);
-        let weights = finite_difference_weights();
-        let direction = array![0.3, 0.8, -0.5, 1.1, 0.4];
-        let turn = array![-0.7, 0.2, 0.9, 0.1, -0.6];
+        let root = array![
+            [0.3, 0.8, -0.5, 1.1, 0.4],
+            [-0.6, 0.1, 0.9, 0.2, 0.7],
+            [1.2, -0.3, 0.2, 0.5, -0.8]
+        ];
+        let turn = array![
+            [-0.7, 0.2, 0.9, 0.1, -0.6],
+            [0.4, 0.5, -0.1, -0.8, 0.3],
+            [0.1, -0.9, 0.6, 0.2, 0.5]
+        ];
         let penalty = |step: f64| {
-            let v = &direction + &(&turn * step);
-            Array2::from_shape_fn((5, 5), |(row, col)| v[row] * v[col])
+            let turned = &root + &(&turn * step);
+            turned.t().dot(&turned)
         };
-        let score = |step: f64| {
-            gaussian_reml_multi_closed_form(
-                x.view(), y.view(), penalty(step).view(), Some(weights.view()), None,
+        for rows in [20usize, 4] {
+            let pick: Vec<usize> = (0..rows).map(|row| row * 19 / (rows - 1)).collect();
+            let x = finite_difference_design().select(Axis(0), &pick);
+            let y = finite_difference_response(1).select(Axis(0), &pick);
+            let weights = finite_difference_weights().select(Axis(0), &pick);
+            let score = |step: f64| {
+                gaussian_reml_multi_closed_form(
+                    x.view(), y.view(), penalty(step).view(), Some(weights.view()), None,
+                )
+                .unwrap_or_else(|error| panic!("{rows} rows, step {step}: {error}"))
+                .reml_score
+            };
+            let backward = gaussian_reml_multi_closed_form_backward(
+                x.view(), y.view(), penalty(0.0).view(), Some(weights.view()), None,
+                0.0, None, None, 1.0, 0.0,
             )
-            .expect("the rank-one penalized fit exists along the turn")
-            .reml_score
-        };
-        let backward = gaussian_reml_multi_closed_form_backward(
-            x.view(), y.view(), penalty(0.0).view(), Some(weights.view()), None,
-            0.0, None, None, 1.0, 0.0,
-        )
-        .expect("backward");
-        let change = Array2::from_shape_fn((5, 5), |(row, col)| {
-            turn[row] * direction[col] + direction[row] * turn[col]
-        });
-        let analytic = (&backward.grad_penalty * &change).sum();
-        let step = 1e-4;
-        let numerical = (score(step) - score(-step)) / (2.0 * step);
-        assert!(numerical.abs() > 1e-2, "the turn must move the score, moved {numerical}");
-        assert!(
-            (analytic - numerical).abs() <= 1e-5 * (1.0 + numerical.abs()),
-            "analytic {analytic} against the refitted score's {numerical}"
-        );
+            .unwrap_or_else(|error| panic!("{rows} rows: {error}"));
+            let change = turn.t().dot(&root) + root.t().dot(&turn);
+            let analytic = (&backward.grad_penalty * &change).sum();
+            let step = 1e-4;
+            let numerical = (score(step) - score(-step)) / (2.0 * step);
+            assert!(
+                (analytic - numerical).abs() <= 1e-5 * (1.0 + numerical.abs()),
+                "{rows} rows: analytic {analytic} against the refitted score's {numerical}"
+            );
+        }
+    }
+
+    /// Block 1's truth is linear, so its strength often ends on the upper face of its
+    /// domain. That face does not depend on `y`: a loss on `log λ₁` has no `y`
+    /// gradient, and a loss on the free block's `log λ₀` follows the refitted one.
+    #[test]
+    fn a_block_strength_on_its_bound_has_no_implicit_response_gradient() {
+        let n = 60usize;
+        let a = |row: usize| -1.0 + 2.0 * row as f64 / (n - 1) as f64;
+        let b = |row: usize| (2.3 * row as f64).sin();
+        let designs = [
+            Array2::from_shape_fn((n, 4), |(row, col)| a(row).powi(col as i32)),
+            Array2::from_shape_fn((n, 3), |(row, col)| b(row).powi(col as i32 + 1)),
+        ];
+        let penalties = [
+            Array2::from_diag(&array![0.0, 0.0, 1.0, 1.0]),
+            Array2::from_diag(&array![0.0, 1.0, 1.0]),
+        ];
+        let weights = Array1::<f64>::ones(n);
+        let mut on_the_face = 0usize;
+        for seed in 1..=12 {
+            let y = Array1::from_shape_fn(n, |row| {
+                (3.0 * a(row)).sin()
+                    + 0.5 * b(row)
+                    + 0.3 * (1.7 * (seed * (row + 1) * (row + 3)) as f64).sin()
+            });
+            let fit = |y: &Array1<f64>| {
+                gaussian_reml_fit_blocks_exact(
+                    &designs, &penalties, y.view(), Some(weights.view()), None,
+                )
+                .unwrap_or_else(|error| panic!("seed {seed}: {error}"))
+                .log_lambdas
+            };
+            let rhos = fit(&y);
+            let gradient = |seeded: usize| {
+                let mut seeds = Array1::<f64>::zeros(2);
+                seeds[seeded] = 1.0;
+                gaussian_reml_fit_blocks_backward_analytic(
+                    &designs, &penalties, y.view(), weights.view(),
+                    rhos.as_slice().expect("contiguous"), None, None, None,
+                    Some(seeds.view()), 0.0, None,
+                )
+                .unwrap_or_else(|error| panic!("seed {seed} backward: {error}"))
+                .grad_y
+            };
+            let step = 1e-3;
+            let (mut up, mut down) = (y.clone(), y.clone());
+            up[17] += step;
+            down[17] -= step;
+            let (up, down) = (fit(&up), fit(&down));
+            if rhos[1] != up[1] || rhos[1] != down[1] {
+                continue;
+            }
+            on_the_face += 1;
+            assert!(gradient(1).iter().all(|&value| value == 0.0), "seed {seed}");
+            let numerical = (up[0] - down[0]) / (2.0 * step);
+            let analytic = gradient(0)[[17, 0]];
+            assert!(
+                (analytic - numerical).abs() <= 1e-2 * (1.0 + numerical.abs()),
+                "seed {seed}: {analytic} against {numerical}"
+            );
+        }
+        assert!(on_the_face > 0, "no data set put block 1 on its bound");
     }
 
     /// Fallible forward-scalar probe. Returns `None` when the closed-form fit
@@ -8829,67 +8885,27 @@ pub fn gaussian_reml_fit_blocks_backward_analytic(
     if f_blocks == 0 || penalties_raw.len() != f_blocks {
         return Err(EstimationError::InvalidInput(format!(
             "gaussian_reml_fit_blocks_backward requires equal non-zero design and penalty \
-             block counts; got designs={}, penalties={}",
-            f_blocks,
+             block counts; got designs={f_blocks}, penalties={}",
             penalties_raw.len()
         )));
     }
-    let mut offsets = Vec::with_capacity(f_blocks + 1);
-    let mut cursor = 0_usize;
-    offsets.push(cursor);
-    for (block, design) in designs.iter().enumerate() {
-        if design.nrows() != n {
-            return Err(EstimationError::InvalidInput(format!(
-                "designs[{block}] has {} rows, expected {n}",
-                design.nrows()
-            )));
-        }
-        if penalties_raw[block].dim() != (design.ncols(), design.ncols()) {
-            return Err(EstimationError::InvalidInput(format!(
-                "penalties[{block}] has shape {}x{}, expected {}x{}",
-                penalties_raw[block].nrows(),
-                penalties_raw[block].ncols(),
-                design.ncols(),
-                design.ncols()
-            )));
-        }
-        cursor += design.ncols();
-        offsets.push(cursor);
+    let offsets = block_offsets(designs, penalties_raw, n)?;
+    let p_total = offsets[f_blocks];
+    require_finite_shape("y", &y, &[n.max(1)])?;
+    require_finite_shape("log_lambdas", &ArrayView1::from(rhos), &[f_blocks])?;
+    if let Some(seed) = grad_coefficients {
+        require_finite_shape("grad_coefficients", &seed, &[p_total, 1])?;
     }
-    // The fold's running total IS the last offset, so there is nothing to
-    // re-read and no emptiness to assert.
-    let p_total = cursor;
-    if n == 0 || p_total == 0 {
-        return Err(EstimationError::InvalidInput(
-            "gaussian_reml_fit_blocks_backward requires non-empty rows and at least one coefficient column"
-                .to_string(),
-        ));
+    if let Some(seed) = grad_fitted {
+        require_finite_shape("grad_fitted", &seed, &[n, 1])?;
     }
-
-    if rhos.len() != f_blocks {
-        return Err(EstimationError::InvalidInput(format!(
-            "log_lambdas length mismatch: expected {f_blocks}, got {}",
-            rhos.len()
-        )));
-    }
-    if let Some(gc) = grad_coefficients {
-        if gc.dim() != (p_total, 1) {
-            return Err(EstimationError::InvalidInput(format!(
-                "grad_coefficients shape mismatch: expected {}x1, got {}x{}",
-                p_total,
-                gc.nrows(),
-                gc.ncols()
-            )));
-        }
-    }
-    if let Some(gf) = grad_fitted {
-        if gf.dim() != (n, 1) {
-            return Err(EstimationError::InvalidInput(format!(
-                "grad_fitted shape mismatch: expected {}x1, got {}x{}",
-                n,
-                gf.nrows(),
-                gf.ncols()
-            )));
+    for (name, seed) in [
+        ("grad_lambdas", grad_lambdas),
+        ("grad_log_lambdas", grad_log_lambdas),
+        ("grad_edf", grad_edf),
+    ] {
+        if let Some(seed) = seed {
+            require_finite_shape(name, &seed, &[f_blocks])?;
         }
     }
     if !grad_reml_score.is_finite() {
@@ -8897,97 +8913,8 @@ pub fn gaussian_reml_fit_blocks_backward_analytic(
             "grad_reml_score must be finite; got {grad_reml_score}"
         )));
     }
-    if let Some(vec) = grad_lambdas {
-        if vec.len() != f_blocks {
-            return Err(EstimationError::InvalidInput(format!(
-                "grad_lambdas length mismatch: expected {f_blocks}, got {}",
-                vec.len()
-            )));
-        }
-    }
-    if let Some(vec) = grad_log_lambdas {
-        if vec.len() != f_blocks {
-            return Err(EstimationError::InvalidInput(format!(
-                "grad_log_lambdas length mismatch: expected {f_blocks}, got {}",
-                vec.len()
-            )));
-        }
-    }
-    if let Some(vec) = grad_edf {
-        if vec.len() != f_blocks {
-            return Err(EstimationError::InvalidInput(format!(
-                "grad_edf length mismatch: expected {f_blocks}, got {}",
-                vec.len()
-            )));
-        }
-    }
-    if let Some(gc) = grad_coefficients {
-        if let Some(((row, col), value)) = gc.indexed_iter().find(|(_, value)| !value.is_finite()) {
-            return Err(EstimationError::InvalidInput(format!(
-                "grad_coefficients[{row},{col}] must be finite; got {value}"
-            )));
-        }
-    }
-    if let Some(gf) = grad_fitted {
-        if let Some(((row, col), value)) = gf.indexed_iter().find(|(_, value)| !value.is_finite()) {
-            return Err(EstimationError::InvalidInput(format!(
-                "grad_fitted[{row},{col}] must be finite; got {value}"
-            )));
-        }
-    }
-    if let Some(vec) = grad_lambdas {
-        if let Some((block, value)) = vec.iter().enumerate().find(|(_, value)| !value.is_finite()) {
-            return Err(EstimationError::InvalidInput(format!(
-                "grad_lambdas[{block}] must be finite; got {value}"
-            )));
-        }
-    }
-    if let Some(vec) = grad_log_lambdas {
-        if let Some((block, value)) = vec.iter().enumerate().find(|(_, value)| !value.is_finite()) {
-            return Err(EstimationError::InvalidInput(format!(
-                "grad_log_lambdas[{block}] must be finite; got {value}"
-            )));
-        }
-    }
-    if let Some(vec) = grad_edf {
-        if let Some((block, value)) = vec.iter().enumerate().find(|(_, value)| !value.is_finite()) {
-            return Err(EstimationError::InvalidInput(format!(
-                "grad_edf[{block}] must be finite; got {value}"
-            )));
-        }
-    }
-    for (block, design) in designs.iter().enumerate() {
-        if let Some(((row, col), value)) =
-            design.indexed_iter().find(|(_, value)| !value.is_finite())
-        {
-            return Err(EstimationError::InvalidInput(format!(
-                "designs[{block}][{row},{col}] must be finite; got {value}"
-            )));
-        }
-    }
-    for (block, penalty) in penalties_raw.iter().enumerate() {
-        if let Some(((row, col), value)) =
-            penalty.indexed_iter().find(|(_, value)| !value.is_finite())
-        {
-            return Err(EstimationError::InvalidInput(format!(
-                "penalties[{block}][{row},{col}] must be finite; got {value}"
-            )));
-        }
-    }
-    if let Some((row, value)) = y.iter().enumerate().find(|(_, value)| !value.is_finite()) {
-        return Err(EstimationError::InvalidInput(format!(
-            "y[{row}] must be finite; got {value}"
-        )));
-    }
-    if let Some((row, value)) = weights
-        .iter()
-        .enumerate()
-        .find(|(_, value)| !value.is_finite() || **value < 0.0)
-    {
-        return Err(EstimationError::InvalidInput(format!(
-            "weights[{row}] must be finite and non-negative; got {value}"
-        )));
-    }
+    let weight = gaussian_reml_weights(n, Some(weights))?;
+    let weights = weight.view();
 
     let mut z = Array2::<f64>::zeros((n, p_total));
     for k in 0..f_blocks {
@@ -9243,7 +9170,20 @@ pub fn gaussian_reml_fit_blocks_backward_analytic(
         )));
     }
 
-    if alpha.iter().any(|value| *value != 0.0) {
+    // A strength on a face of its ρ domain is the face itself, which does not follow
+    // the response, so it has no implicit root. Its own curvature there is rounding,
+    // and solving with it would amplify the seed by its inverse.
+    let (rho_lower, rho_upper) = crate::estimate::rho_domain::resolvability_domain_from_gram_blocks(
+        &fast_xt_diag_x(&z.view(), &weights),
+        blockwise_penalties
+            .iter()
+            .map(|penalty| (penalty.col_range.clone(), &penalty.local)),
+        f_blocks,
+    );
+    let free: Vec<usize> = (0..f_blocks)
+        .filter(|&block| !rho_is_box_active(rhos[block], (rho_lower[block], rho_upper[block])))
+        .collect();
+    if free.iter().any(|&block| alpha[block] != 0.0) {
         let mut outer_h = Array2::<f64>::zeros((f_blocks, f_blocks));
         for k in 0..f_blocks {
             for j in 0..f_blocks {
@@ -9269,10 +9209,10 @@ pub fn gaussian_reml_fit_blocks_backward_analytic(
                 "outer rho curvature entry ({row},{col}) is non-finite: {value}"
             )));
         }
-        let rho_adj = gam_linalg::utils::certified_symmetric_solve(
-            &outer_h,
+        let free_adjoint = gam_linalg::utils::certified_symmetric_solve(
+            &outer_h.select(Axis(0), &free).select(Axis(1), &free),
             gam_linalg::roundoff::SymmetricAssembly::Mirrored,
-            &alpha,
+            &alpha.select(Axis(0), &free),
             "block Gaussian REML outer-rho adjoint",
         )
         .map(gam_linalg::utils::CertifiedSymmetricSolution::into_solution)
@@ -9281,14 +9221,9 @@ pub fn gaussian_reml_fit_blocks_backward_analytic(
                 "block Gaussian REML outer-rho adjoint is not exactly solvable: {error}"
             ))
         })?;
-        if let Some((block, value)) = rho_adj
-            .iter()
-            .enumerate()
-            .find(|(_, value)| !value.is_finite())
-        {
-            return Err(EstimationError::InvalidInput(format!(
-                "outer rho adjoint for block {block} is non-finite: {value}"
-            )));
+        let mut rho_adj = Array1::<f64>::zeros(f_blocks);
+        for (&block, &value) in free.iter().zip(free_adjoint.iter()) {
+            rho_adj[block] = value;
         }
         let weighted_b_sum = rho_adj
             .iter()

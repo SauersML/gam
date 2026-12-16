@@ -22,6 +22,7 @@ use crate::estimate::EstimationError;
 use crate::gaussian_reml::{
     AffineFaceReml, GaussianRemlBackwardResult, GaussianRemlEigenCache,
     finish_gaussian_reml_weight_vjp, gaussian_reml_multi_closed_form_with_cache,
+    rho_is_box_active,
 };
 use faer::Side;
 use gam_linalg::faer_ndarray::{FaerCholesky, rrqr_nullspace_basis, rrqr_with_permutation};
@@ -467,7 +468,7 @@ pub fn constrained_gaussian_reml_backward(
     // Every output other than the optimized score itself can pull through the
     // stationary smoothing root.  At an optimizer box face rho is locally
     // constant, so that root channel is exactly absent.
-    if out.lambda != 0.0 && !rho_is_box_active(problem.lambda, state.rho_domain) {
+    if out.lambda != 0.0 && !rho_is_box_active(problem.lambda.ln(), state.rho_domain) {
         let curvature = rho_score_curvature(&problem, &state);
         let scale = rho_curvature_scale(&problem, &state);
         let resolution = f64::EPSILON.sqrt() * ((n + p + d).max(1) as f64).sqrt() * scale.max(1.0);
@@ -937,12 +938,6 @@ fn trace(matrix: &Array2<f64>) -> f64 {
 
 fn trace_product(left: &Array2<f64>, right: &Array2<f64>) -> f64 {
     (&left.t() * right).sum()
-}
-
-fn rho_is_box_active(lambda: f64, (lower, upper): (f64, f64)) -> bool {
-    let rho = lambda.ln();
-    rho <= lower + f64::EPSILON * lower.abs().max(1.0)
-        || rho >= upper - f64::EPSILON * upper.abs().max(1.0)
 }
 
 #[cfg(test)]
