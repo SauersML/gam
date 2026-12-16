@@ -250,14 +250,8 @@ fn owed_1395_pseudo_laplace_psi_objective_keeps_full_logdet() {
             1.0
         ]])),
         offset: array![0.0],
-        penalties: vec![],
-        nullspace_dims: vec![],
-        initial_log_lambdas: Array1::zeros(0),
         initial_beta: Some(array![0.0]),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
     let deriv = CustomFamilyBlockPsiDerivative::new(
         Some(0),
@@ -325,10 +319,7 @@ fn owed_1395_pseudo_laplace_rho_objective_matches_closed_form() {
         nullspace_dims: vec![0],
         initial_log_lambdas: array![0.0],
         initial_beta: Some(array![0.0]),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
     let hyper_layout = CustomFamilyHyperLayout::new(
         vec![Vec::<CustomFamilyBlockPsiDerivative>::new()],
@@ -506,10 +497,7 @@ fn diagonal_pseudo_laplace_rho_spec(p: usize) -> ParameterBlockSpec {
         nullspace_dims: vec![0],
         initial_log_lambdas: array![0.0],
         initial_beta: Some(Array1::zeros(p)),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     }
 }
 

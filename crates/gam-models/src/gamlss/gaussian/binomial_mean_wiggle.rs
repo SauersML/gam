@@ -1772,14 +1772,7 @@ mod exact_frozen_monotonicity_tests {
             name: "wiggle".to_string(),
             design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(frozen)),
             offset: Array1::zeros(n),
-            penalties: vec![],
-            nullspace_dims: vec![],
-            initial_log_lambdas: Array1::zeros(0),
-            initial_beta: None,
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         };
         (family, spec)
     }
@@ -2075,14 +2068,7 @@ mod exact_frozen_monotonicity_tests {
                 frozen_basis.clone(),
             )),
             offset: Array1::zeros(n),
-            penalties: vec![],
-            nullspace_dims: vec![],
-            initial_log_lambdas: Array1::zeros(0),
-            initial_beta: None,
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         };
         let states_at = |eta: Array1<f64>| {
             vec![

@@ -513,23 +513,14 @@ fn exact_joint_quadratic_lamlgradient_matches_three_autodiff_engines() {
             nullspace_dims: vec![0],
             initial_log_lambdas: array![0.0],
             initial_beta: Some(array![0.0]),
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         },
         ParameterBlockSpec {
             name: "aux".to_string(),
             design: DesignMatrix::Dense(gam::matrix::DenseDesignMatrix::from(array![[1.0]])),
             offset: array![0.0],
-            penalties: vec![],
-            nullspace_dims: vec![],
-            initial_log_lambdas: Array1::zeros(0),
             initial_beta: Some(array![0.0]),
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         },
     ];
     let derivative_blocks = vec![
@@ -604,10 +595,7 @@ fn exact_joint_quadratic_lamlgradient_respects_active_constraint_tangent_space()
         nullspace_dims: vec![0],
         initial_log_lambdas: array![0.0],
         initial_beta: Some(array![lower]),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     }];
     let derivative_blocks = vec![Vec::<CustomFamilyBlockPsiDerivative>::new()];
     let options = BlockwiseFitOptions {
@@ -681,23 +669,14 @@ fn exact_joint_quadratic_lamlgradient_requires_joint_stationarity() {
             nullspace_dims: vec![0],
             initial_log_lambdas: array![0.0],
             initial_beta: Some(array![0.0]),
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         },
         ParameterBlockSpec {
             name: "aux".to_string(),
             design: DesignMatrix::Dense(gam::matrix::DenseDesignMatrix::from(array![[1.0]])),
             offset: array![0.0],
-            penalties: vec![],
-            nullspace_dims: vec![],
-            initial_log_lambdas: Array1::zeros(0),
             initial_beta: Some(array![0.0]),
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         },
     ];
     let derivative_blocks = vec![
@@ -779,23 +758,14 @@ fn exact_joint_quadratic_lamlhessian_matches_gradient_finite_difference() {
             nullspace_dims: vec![0],
             initial_log_lambdas: array![0.0],
             initial_beta: Some(array![0.0]),
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         },
         ParameterBlockSpec {
             name: "aux".to_string(),
             design: DesignMatrix::Dense(gam::matrix::DenseDesignMatrix::from(array![[1.0]])),
             offset: array![0.0],
-            penalties: vec![],
-            nullspace_dims: vec![],
-            initial_log_lambdas: Array1::zeros(0),
             initial_beta: Some(array![0.0]),
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         },
     ];
     let derivative_blocks = vec![

@@ -71,14 +71,7 @@ fn flat_audit_flags_fatal_on_shared_raw_columns() {
             name: name.to_string(),
             design: DesignMatrix::Dense(DenseDesignMatrix::from(d)),
             offset: Array1::<f64>::zeros(n),
-            penalties: Vec::new(),
-            nullspace_dims: Vec::new(),
-            initial_log_lambdas: Array1::<f64>::zeros(0),
-            initial_beta: None,
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         }
     };
 

@@ -91,16 +91,12 @@ fn fit_constant_exposure_cause_specific(event_counts: &[usize], n: usize) -> Arr
             name: format!("cause_{}", cause + 1),
             design: DesignMatrix::from(Arc::clone(&x_exit)),
             offset: Array1::zeros(n),
-            penalties: Vec::new(),
-            nullspace_dims: Vec::new(),
-            initial_log_lambdas: Array1::zeros(0),
             initial_beta: Some(Array1::from_vec(vec![
                 ((event_counts[cause] as f64 + 0.5) / n as f64).ln(),
             ])),
             gauge_priority: cause_priority,
             jacobian_callback: Some(cause_jacobian),
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         });
     }
     let family = CauseSpecificRoystonParmarFamily::new(blocks)

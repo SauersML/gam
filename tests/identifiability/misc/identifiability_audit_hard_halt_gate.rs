@@ -274,14 +274,8 @@ fn cross_block_alias_with_distinct_priorities_is_not_fatal() {
             name: name.to_string(),
             design: DesignMatrix::Dense(DenseDesignMatrix::from(design)),
             offset: Array1::<f64>::zeros(n_rows),
-            penalties: Vec::new(),
-            nullspace_dims: Vec::new(),
-            initial_log_lambdas: Array1::<f64>::zeros(0),
-            initial_beta: None,
             gauge_priority: priority,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         }
     };
 

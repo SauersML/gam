@@ -3776,10 +3776,7 @@ fn bms_true_hessian_fixed_theta_c12_probe() {
             nullspace_dims: vec![first_penalized],
             initial_log_lambdas: array![-4.0],
             initial_beta: Some(Array1::zeros(p)),
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         }
     };
     let specs = vec![

@@ -801,11 +801,7 @@ fn gam_dirichlet_regression_recovers_truth() {
             penalties: penalties.clone(),
             nullspace_dims: nullspace_dims.clone(),
             initial_log_lambdas: Array1::zeros(n_pen),
-            initial_beta: None,
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         })
         .collect();
 
@@ -1125,11 +1121,7 @@ fn gam_dirichlet_regression_recovers_truth_on_real_data() {
             penalties: penalties.clone(),
             nullspace_dims: nullspace_dims.clone(),
             initial_log_lambdas: Array1::zeros(n_pen),
-            initial_beta: None,
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         })
         .collect();
 
@@ -1154,14 +1146,7 @@ fn gam_dirichlet_regression_recovers_truth_on_real_data() {
             name: format!("alpha{k}_constant"),
             design: DesignMatrix::from(Array2::<f64>::ones((n_train, 1))),
             offset: Array1::zeros(n_train),
-            penalties: Vec::new(),
-            nullspace_dims: Vec::new(),
-            initial_log_lambdas: Array1::zeros(0),
-            initial_beta: None,
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         })
         .collect();
     let null_fit = fit_custom_family(&DirichletCommonFamily { log_y }, &null_specs, &options)

@@ -254,9 +254,6 @@ fn custom_poisson_identity_link_recovers_truth_and_predicts() {
         name: "poisson_identity".to_string(),
         design: DesignMatrix::Dense(DenseDesignMatrix::from(xmat_train.clone())),
         offset: Array1::<f64>::zeros(n_train),
-        penalties: vec![],
-        nullspace_dims: vec![],
-        initial_log_lambdas: Array1::<f64>::zeros(0),
         initial_beta: Some(beta0),
         ..ParameterBlockSpec::defaults()
     };
