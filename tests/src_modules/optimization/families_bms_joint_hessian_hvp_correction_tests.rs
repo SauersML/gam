@@ -2179,73 +2179,80 @@ fn bernoulli_isotropic_matern_psi_psi_joint_hessian_matches_fd_of_first() {
     );
 }
 
-/// The outer gradient in `log λ` is the derivative of the criterion's own value, from light to
-/// heavy smoothing, for a rigid fit with a global-empirical score law. A search asks for the
-/// gradient with or without the Hessian, so both are checked, with and without the Jeffreys
-/// term.
+/// The outer gradient in `log λ` is the derivative of the criterion's own value, for a rigid fit
+/// with a global-empirical score law. One smoothing parameter is heavy and the others are light:
+/// an error in proportion to a single `λ` doesn't show where all of them move together. A search
+/// asks for the gradient with or without the Hessian, so both are checked, with and without the
+/// Jeffreys term.
 #[test]
 fn rigid_outer_gradient_is_the_derivative_of_the_criterion_in_log_lambda() {
+    use crate::fit_orchestration::{FitConfig, FitRequest, materialize};
     use gam_custom_family::evaluate_custom_family_joint_hyper;
+    use gam_linalg::utils::splitmix64;
     use gam_problem::EvalMode;
-    use gam_terms::basis::{CenterStrategy, MaternBasisSpec, MaternLengthScale, MaternNu};
-    use gam_terms::smooth::{
-        ShapeConstraint, SmoothBasisSpec, SmoothTermSpec, build_term_collection_design,
-    };
+    use gam_terms::smooth::build_term_collection_design;
 
-    let n = 240usize;
-    let data = Array2::from_shape_fn((n, 2), |(i, j)| match j {
-        0 => 2.0 * i as f64 / (n as f64 - 1.0) - 1.0,
-        _ => (0.41 * i as f64).sin(),
-    });
-    let z = Array1::from_shape_fn(n, |i| ((i * 7) % 9) as f64 / 4.0 - 1.0);
-    let y = Array1::from_shape_fn(n, |i| {
-        let index = -0.3 + 0.8 * data[[i, 0]] + (0.6 + 0.5 * data[[i, 1]]) * z[i];
-        let draw = ((i * 2654435761) % 1000) as f64 / 1000.0;
-        if draw < 1.0 / (1.0 + (-index).exp()) { 1.0 } else { 0.0 }
-    });
-    let surface = TermCollectionSpec {
-        level: Default::default(),
-        linear_terms: Vec::new(),
-        random_effect_terms: Vec::new(),
-        smooth_terms: vec![SmoothTermSpec {
-            frozen_parametric_residualization: None,
-            name: "surface".to_string(),
-            basis: SmoothBasisSpec::Matern {
-                feature_cols: vec![0, 1],
-                spec: MaternBasisSpec {
-                    periodic: None,
-                    center_strategy: CenterStrategy::EqualMass { num_centers: 7 },
-                    length_scale: MaternLengthScale::auto_resolved(1.1),
-                    nu: MaternNu::ThreeHalves,
-                    include_intercept: false,
-                    double_penalty: true,
-                    identifiability: Default::default(),
-                    aniso_log_scales: None,
-                },
-                input_scale: None,
-            },
-            shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
-        }],
+    const COVARIATES: usize = 6;
+    fn unit(state: &mut u64) -> f64 {
+        (splitmix64(state) >> 11) as f64 / (1u64 << 53) as f64
+    }
+    fn gauss(state: &mut u64) -> f64 {
+        let radius = (-2.0 * unit(state).max(f64::MIN_POSITIVE).ln()).sqrt();
+        radius * (std::f64::consts::TAU * unit(state)).cos()
+    }
+    let n = 200usize;
+    let mut state = 0u64;
+    let centres: Vec<[f64; COVARIATES]> =
+        (0..5).map(|_| std::array::from_fn(|_| 0.9 * gauss(&mut state))).collect();
+    let records = (0..n)
+        .map(|_| {
+            let centre = &centres[(5.0 * unit(&mut state)) as usize];
+            let x: [f64; COVARIATES] = std::array::from_fn(|j| centre[j] + 0.45 * gauss(&mut state));
+            let z = gauss(&mut state);
+            let group = f64::from(unit(&mut state) < 0.45);
+            let index = -0.52 + 0.2 * (group - 0.45) + 0.3 * x[0];
+            let slope = 0.55 * (0.25 * x[1]).exp();
+            let event = gauss(&mut state) < index * (1.0 + slope * slope).sqrt() + slope * z;
+            let mut record = vec![u8::from(event).to_string(), z.to_string(), group.to_string()];
+            record.extend(x.iter().map(f64::to_string));
+            csv::StringRecord::from(record)
+        })
+        .collect();
+    let names: Vec<String> = (1..=COVARIATES).map(|j| format!("x{j}")).collect();
+    let mut headers: Vec<String> = ["y", "z", "group"].map(str::to_string).to_vec();
+    headers.extend(names.iter().cloned());
+    let data = gam_data::encode_recordswith_inferred_schema(headers, records).expect("table");
+    let smooth = |centers: usize| format!("s({}, bs=duchon, centers={centers})", names.join(", "));
+    let config = FitConfig {
+        family: Some("bernoulli-marginal-slope".to_string()),
+        z_column: Some("z".to_string()),
+        slope_formula: Some(format!("1 + {}", smooth(8))),
+        latent_measure: Some("global-empirical".to_string()),
+        ..FitConfig::default()
     };
-    let design = build_term_collection_design(data.view(), &surface).expect("surface design");
-    let penalties = design.penalties_as_penalty_matrix();
-    // The same surface in the marginal and in the slope formula.
-    let mut spec = dummy_blockspec(design.design.ncols(), n);
-    spec.design = design.design.clone();
-    spec.initial_log_lambdas = Array1::zeros(penalties.len());
-    spec.nullspace_dims = design.nullspace_dims.clone();
-    spec.penalties = penalties;
-    let coordinates = 2 * spec.penalties.len();
-    let slope = ParameterBlockSpec { name: "slope".to_string(), ..spec.clone() };
-    let specs = vec![spec, slope];
+    let model = materialize(&format!("y ~ group + {}", smooth(9)), &data, &config).expect("request");
+    let FitRequest::BernoulliMarginalSlope(request) = model.request else {
+        panic!("another family");
+    };
+    let specs = [("marginal", &request.spec.marginalspec), ("slope", &request.spec.slopespec)]
+        .map(|(name, terms)| {
+            let design = build_term_collection_design(request.data, terms).expect("design");
+            let mut spec = dummy_blockspec(design.design.ncols(), n);
+            spec.name = name.to_string();
+            spec.penalties = design.penalties_as_penalty_matrix();
+            spec.initial_log_lambdas = Array1::zeros(spec.penalties.len());
+            spec.nullspace_dims = design.nullspace_dims.clone();
+            spec.design = design.design.clone();
+            spec
+        })
+        .to_vec();
     let family_with = |jeffreys_armed: bool| BernoulliMarginalSlopeFamily {
         jeffreys_armed,
-        y: Arc::new(y.clone()),
-        weights: Arc::new(Array1::ones(n)),
-        z: Arc::new(z.clone()),
-        marginal_design: design.design.clone(),
-        slope_design: design.design.clone(),
+        y: Arc::new(request.spec.y.clone()),
+        weights: Arc::new(request.spec.weights.clone()),
+        z: Arc::new(request.spec.z.clone()),
+        marginal_design: specs[0].design.clone(),
+        slope_design: specs[1].design.clone(),
         latent_measure: empirical_rigid_fd_fixture().0.latent_measure,
         ..default_test_family()
     };
@@ -2264,16 +2271,17 @@ fn rigid_outer_gradient_is_the_derivative_of_the_criterion_in_log_lambda() {
         (result.objective, result.gradient)
     };
 
+    let light = ndarray::array![3.85, 1.0, -5.22, -1.8, -4.08];
+    assert_eq!(specs.iter().map(|spec| spec.penalties.len()).sum::<usize>(), light.len());
     let step = 0.02;
-    let mut points: Vec<Array1<f64>> =
-        [-2.0, 3.0, 8.0, 12.0].map(|level| Array1::from_elem(coordinates, level)).to_vec();
-    points.push(Array1::from_shape_fn(coordinates, |k| if k % 2 == 0 { -1.0 } else { 12.0 }));
     let mut misses = Vec::new();
-    for (jeffreys, rho) in [true, false].iter().flat_map(|j| points.iter().map(move |rho| (j, rho))) {
-        let family = family_with(*jeffreys);
+    for (jeffreys, heavy) in [true, false].into_iter().flat_map(|j| [1, 3].map(|k| (j, k))) {
+        let family = family_with(jeffreys);
+        let mut rho = light.clone();
+        rho[heavy] = 11.0;
         let gradients = [EvalMode::ValueAndGradient, EvalMode::ValueGradientHessian]
-            .map(|mode| evaluate(&family, rho, mode).1);
-        for k in 0..coordinates {
+            .map(|mode| evaluate(&family, &rho, mode).1);
+        for k in 0..rho.len() {
             let value = |steps: f64| {
                 let mut moved = rho.clone();
                 moved[k] += steps * step;
