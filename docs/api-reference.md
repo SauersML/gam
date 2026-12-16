@@ -250,8 +250,6 @@ Everything else lives in a public submodule, imported on first access
 
 ::: gamfit.penalties.BlockSparsityPenalty
 
-::: gamfit.penalties.OrderedBetaBernoulliPenalty
-
 ::: gamfit.penalties.IsometryPenalty
 
 ::: gamfit.penalties.IvaeRidgeMeanGauge
@@ -417,8 +415,6 @@ the extra when matplotlib is missing.
 ::: gamfit.basis.Smooth
 
 ::: gamfit.basis.SmoothSum
-
-::: gamfit.smooth.Smooth
 
 ## Response geometry
 
