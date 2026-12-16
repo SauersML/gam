@@ -367,25 +367,6 @@ pub(super) struct BmsFlexRowProgram {
 }
 
 impl BmsFlexRowProgram {
-    pub(super) fn for_each_calibration_order2(
-        active_primaries: &[usize],
-        need_hessian: bool,
-        mut visit: impl FnMut(BmsFlexCalibrationOrder2Node),
-    ) {
-        let result = Self::try_for_each_calibration_order2(
-            active_primaries,
-            need_hessian,
-            |node| -> Result<(), std::convert::Infallible> {
-                visit(node);
-                Ok(())
-            },
-        );
-        match result {
-            Ok(()) => {}
-            Err(never) => match never {},
-        }
-    }
-
     /// Interpret the canonical sparse Order2 schedule for one calibration
     /// cell. `active_primaries` excludes the marginal target coordinate, whose
     /// `-mu(q)` derivatives are emitted by the row finalizer.
@@ -952,7 +933,15 @@ mod tests {
     fn derivative_node_stream_owns_sparse_primary_and_direction_order() {
         let active = [1, 4];
         let mut order2 = Vec::new();
-        BmsFlexRowProgram::for_each_calibration_order2(&active, true, |node| order2.push(node));
+        BmsFlexRowProgram::try_for_each_calibration_order2(
+            &active,
+            true,
+            |node| -> Result<(), std::convert::Infallible> {
+                order2.push(node);
+                Ok(())
+            },
+        )
+        .expect("the visitor never fails");
         assert_eq!(
             order2,
             vec![
