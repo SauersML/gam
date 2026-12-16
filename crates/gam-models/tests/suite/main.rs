@@ -9,6 +9,7 @@ mod bms_generated_regressor_covariance_2943;
 mod bms_latent_conditional_residual_3016;
 mod bms_learned_sigma_finite_law_3059;
 mod bms_per_smooth_summary_2997;
+mod bms_rigid_fit_keeps_its_surface;
 mod bms_route_arming_3164;
 mod bms_pooled_pilot_separation_3217;
 mod bspline_nonzero_anchor_affine_2297;
