@@ -4,7 +4,7 @@ pub(crate) use gam::solver::estimate::EstimationError;
 
 pub(crate) use gam::families::survival::predict::fit_result_from_saved_model_for_prediction;
 
-pub(crate) use gam::sample::{NutsConfig, NutsResult};
+pub(crate) use gam::sample::NutsConfig;
 
 pub(crate) use gam::data::{
     ColumnKindTag, DataSchema, EncodedDataset, SchemaColumn,
@@ -14,7 +14,6 @@ pub(crate) use gam::inference::model::{
     FittedFamily, FittedModel, PredictModelClass,
 };
 
-pub(crate) use gam::inference::model_extension::ExtendGroupRequest;
 pub(crate) use gam::inference::training_request::standard_training_request;
 
 pub(crate) use gam_predict::posterior_bands;
@@ -52,8 +51,6 @@ pub(crate) use numpy::{
 pub(crate) use pyo3::IntoPyObjectExt;
 
 pub(crate) type PyObject = pyo3::Py<pyo3::PyAny>;
-
-pub(crate) use pyo3::exceptions::PyTypeError;
 
 pub(crate) use pyo3::prelude::*;
 

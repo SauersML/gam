@@ -537,7 +537,7 @@ mod tests {
                 "the saved model is not a model document",
             ),
         ] {
-            let refused = crate::load_model_impl(document.as_bytes())
+            let refused = gam::inference::model::FittedModel::from_saved_bytes(document.as_bytes())
                 .err()
                 .expect("these bytes are not a model this build can read");
             let raised = saved_model_error_to_pyerr(refused);

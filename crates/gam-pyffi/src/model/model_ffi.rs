@@ -6,10 +6,9 @@ use survival_prediction::{
 
 use gam::families::inference::coefficient_layout::{coefficient_layout, draw_names};
 use gam::families::inference::saved_summary::{
-    SummaryPayload, compare_saved_models, prediction_model_class_label, saved_model_report_input,
-    saved_model_summary, scan_introspection, scan_smooth_label,
+    prediction_model_class_label, saved_model_report_input, scan_introspection,
+    scan_smooth_label,
 };
-use gam::families::inference::summary_text::render_summary_text;
 
 use survival_surface_io::{survival_chunk_ranges, survival_curve_at, write_survival_csv};
 
@@ -43,207 +42,6 @@ impl PyPredictOptions {
             covariance_mode: parse_covariance_mode(covariance_mode)?,
             observation_interval,
         })
-    }
-}
-
-/// Validated, typed fitted model retained by the Python `Model` shell.
-///
-/// Persistence remains byte-based, but every accessor shares this immutable
-/// value instead of reparsing and revalidating the JSON archive per call. `Arc`
-/// makes detaching work from the GIL a constant-time ownership transfer without
-/// cloning the fitted payload. The summary is derived from the typed model on
-/// first use and retained, so summary-backed accessors never rebuild it.
-///
-/// The saved-model bytes it was compiled from are kept beside it (O(p²), no
-/// per-row data), so the handle is a value: two handles are equal when they
-/// were compiled from the same saved model, and it pickles and copies as those
-/// bytes, recompiled on load.
-#[pyclass(module = "gamfit._rust", name = "_FittedModel", frozen)]
-struct PyFittedModel {
-    model: Arc<FittedModel>,
-    source: Arc<[u8]>,
-    summary: std::sync::OnceLock<(serde_json::Value, Option<Array2<f64>>)>,
-}
-
-impl PyFittedModel {
-    /// The fields of `gamfit.Summary`, with the coefficient covariance apart: it is an array in
-    /// Python, not lists.
-    fn summary_fields(&self) -> PyResult<&(serde_json::Value, Option<Array2<f64>>)> {
-        #[derive(serde::Serialize)]
-        struct Fields {
-            #[serde(flatten)]
-            summary: SummaryPayload,
-            text: String,
-        }
-        if let Some(fields) = self.summary.get() {
-            return Ok(fields);
-        }
-        let mut summary = gam_runtime::parallel::install(|| saved_model_summary(&self.model))
-            .map_err(estimation_error_to_pyerr)?;
-        let covariance = summary.covariance.take();
-        let text = render_summary_text(&summary);
-        let fields = serde_json::to_value(Fields { summary, text }).map_err(|error| {
-            category_error(
-                gam::ErrorCategory::Internal,
-                format!("failed to serialize the summary: {error}"),
-            )
-        })?;
-        Ok(self.summary.get_or_init(|| (fields, covariance)))
-    }
-}
-
-#[pymethods]
-impl PyFittedModel {
-    #[new]
-    fn new(py: Python<'_>, model_bytes: Vec<u8>) -> PyResult<Self> {
-        let (model, source) = detach_typed_py_result(
-            py,
-            "load_model",
-            move || load_model_impl(&model_bytes).map(|model| (model, model_bytes)),
-            saved_model_error_to_pyerr,
-        )?;
-        Ok(Self {
-            model: Arc::new(model),
-            source: source.into(),
-            summary: std::sync::OnceLock::new(),
-        })
-    }
-
-    /// The fields of `gamfit.Summary`.
-    fn summary<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let (fields, covariance) = self.summary_fields()?;
-        let summary = json_value_to_py(py, fields)?.into_bound(py);
-        let covariance = covariance.as_ref().map(|matrix| PyArray2::from_array(py, matrix));
-        summary.set_item("covariance", covariance)?;
-        Ok(summary)
-    }
-
-    fn __reduce__<'py>(
-        slf: &Bound<'py, Self>,
-    ) -> (Bound<'py, pyo3::types::PyType>, (Bound<'py, PyBytes>,)) {
-        let source = PyBytes::new(slf.py(), &slf.get().source);
-        (slf.get_type(), (source,))
-    }
-
-    fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
-        other
-            .cast::<Self>()
-            .is_ok_and(|other| *other.get().source == *self.source)
-    }
-
-    fn __hash__(&self) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        self.source.hash(&mut hasher);
-        hasher.finish()
-    }
-
-    #[getter]
-    fn formula(&self) -> &str {
-        &self.model.payload().formula
-    }
-
-    #[getter]
-    fn family(&self) -> &str {
-        &self.model.payload().family
-    }
-
-    #[getter]
-    fn used_device(&self) -> bool {
-        self.model.payload().used_device
-    }
-
-    /// The columns a prediction reads.
-    #[getter]
-    fn prediction_columns(&self) -> PyResult<Vec<String>> {
-        let columns = self.model.prediction_required_columns().map_err(py_value_error)?;
-        Ok(columns.into_iter().collect())
-    }
-
-    /// The columns of the table the model was fitted from.
-    #[getter]
-    fn training_headers(&self) -> Option<Vec<String>> {
-        self.model.training_headers.clone()
-    }
-
-    #[getter]
-    fn training_table_kind(&self) -> &str {
-        &self.model.training_table_kind
-    }
-
-    /// Human-readable inference advisories recorded while the model was fit —
-    /// the mgcv-style "k reduced to the data support" / basis-degradation notes
-    /// from the cr/cs/sz cap (#1541, #1542), and any other materialization
-    /// advisory. The CLI prints these; gamfit surfaces the SAME notes as
-    /// `GamInferenceWarning`s and via `model.notes` (#1543).
-    #[getter]
-    fn inference_notes(&self) -> Vec<String> {
-        self.model.payload().inference_notes.clone()
-    }
-
-    /// Informational notes recorded while the model was fit: defaults the
-    /// engine chose (the auto knot count of a default B-spline, per-margin
-    /// tensor sizes). gamfit exposes them via `model.notes` and the summary
-    /// but does not warn. Empty for payloads that predate the field.
-    #[getter]
-    fn informational_notes(&self) -> Vec<String> {
-        self.model.payload().informational_notes.clone()
-    }
-
-    /// The canonical fine-grained prediction class label — e.g. `"bernoulli
-    /// marginal-slope"`, `"survival marginal-slope"`, `"competing risks
-    /// survival"`, `"latent survival"`, `"gaussian location-scale"`,
-    /// `"transformation-normal"`, or `"standard"`.
-    ///
-    /// The persisted `model_kind` field is the *coarse* [`ModelKind`] enum,
-    /// which collapses distinct model classes onto a single tag; this label is
-    /// derived from the fitted family state.
-    #[getter]
-    fn predict_class_name(&self) -> String {
-        prediction_model_class_label(&self.model)
-    }
-
-    #[getter]
-    fn is_survival(&self) -> bool {
-        matches!(
-            self.model.payload().family_state,
-            FittedFamily::Survival { .. } | FittedFamily::LatentSurvival { .. }
-        )
-    }
-
-    #[getter]
-    fn is_marginal_slope(&self) -> bool {
-        matches!(
-            prediction_model_class_label(&self.model).as_str(),
-            "bernoulli marginal-slope" | "survival marginal-slope"
-        )
-    }
-
-    #[getter]
-    fn is_transformation_normal(&self) -> bool {
-        matches!(self.model.payload().family_state, FittedFamily::TransformationNormal { .. })
-    }
-
-    /// Whether the response is 0 or 1, so that a prediction is scored as a probability.
-    #[getter]
-    fn binary_response(&self) -> bool {
-        match &self.model.payload().family_state {
-            FittedFamily::LatentBinary { .. } => true,
-            FittedFamily::Standard { likelihood, .. }
-            | FittedFamily::LocationScale { likelihood, .. }
-            | FittedFamily::MarginalSlope { likelihood, .. } => {
-                matches!(likelihood.response, ResponseFamily::Binomial)
-            }
-            FittedFamily::Survival { .. }
-            | FittedFamily::TransformationNormal { .. }
-            | FittedFamily::LatentSurvival { .. } => false,
-        }
-    }
-
-    /// The column of a prediction that holds its point on the response scale.
-    #[getter]
-    fn point_column(&self) -> &'static str {
-        self.model.predict_model_class().point_column()
     }
 }
 
@@ -290,48 +88,6 @@ struct PredictionPayload {
     point_covariance_note: Option<String>,
 }
 
-/// Typed wire payload for NUTS posterior draws.
-///
-/// Bulk numeric fields stay as ndarrays until the PyO3 edge, where they become
-/// NumPy arrays. Only names and scalar diagnostics become ordinary Python
-/// objects; no draw-sized JSON or Python list is materialized.
-struct SamplePayload {
-    samples: Array2<f64>,
-    coefficient_names: Vec<String>,
-    posterior_mean: Array1<f64>,
-    posterior_std: Array1<f64>,
-    rhat: f64,
-    ess: f64,
-    converged: bool,
-    config: SampleConfigPayload,
-    model_class: String,
-    /// The sampler that produced the draws, stamped by that sampler itself
-    /// (`PosteriorSampler::label`): `"nuts"`, `"polya-gamma"`,
-    /// `"polya-gamma-jeffreys"`, `"laplace"`, `"truncated-laplace"`, or
-    /// `"conjugate-gaussian"`. Callers use it to badge the posterior or to warn
-    /// when a class has fallen back to the approximate path.
-    method: String,
-    /// Metropolis acceptance rate of the draws (`PosteriorSampler::acceptance_rate`),
-    /// present only for a sampler with an accept/reject step.
-    acceptance_rate: Option<f64>,
-    /// Whether `method` targets the model's exact posterior (the MCMC routes and
-    /// the closed-form conjugate Gaussian route) rather than a Gaussian
-    /// approximation of it (every Laplace form).
-    exact: bool,
-    /// Which coefficient covariance the draws describe, in the same
-    /// vocabulary `predict()` reports (`"conditional"` or
-    /// `"smoothing-corrected"`).
-    covariance_source: String,
-}
-
-#[derive(Serialize)]
-struct SampleConfigPayload {
-    n_samples: usize,
-    n_warmup: usize,
-    n_chains: usize,
-    seed: u64,
-}
-
 #[derive(Serialize)]
 struct ValidationPayload {
     formula: String,
@@ -346,10 +102,6 @@ struct ValidationPayload {
 #[pyfunction]
 fn build_info(py: Python<'_>) -> PyResult<Py<PyDict>> {
     let info = PyDict::new(py);
-    info.set_item("crate", "gam-pyffi")?;
-    info.set_item("engine_crate", "gam")?;
-    info.set_item("python_module", "gam._rust")?;
-    info.set_item("abi3", "cp310+")?;
     info.set_item("version", env!("CARGO_PKG_VERSION"))?;
     // The version is shared by every commit between releases, so the commit
     // and the saved-model payload version are what tell two engines apart
@@ -360,22 +112,6 @@ fn build_info(py: Python<'_>) -> PyResult<Py<PyDict>> {
     info.set_item(
         "model_payload_version",
         gam::inference::model::MODEL_PAYLOAD_VERSION,
-    )?;
-    info.set_item(
-        "supported_model_classes",
-        vec![
-            "standard",
-            "transformation-normal",
-            "survival",
-            "competing-risks-survival",
-            "bernoulli-marginal-slope",
-            "survival-marginal-slope",
-            "survival-location-scale",
-            "latent-survival",
-            "latent-binary",
-            "gaussian-location-scale",
-            "binomial-location-scale",
-        ],
     )?;
     Ok(info.unbind())
 }
@@ -778,65 +514,6 @@ fn default_survival_time_grid_from_model(
     )
 }
 
-/// Fits `dataset` and returns the saved model. The multinomial family has a
-/// vector response, and with it a driver and a saved form of its own.
-fn fit_dataset(
-    py: Python<'_>,
-    dataset: &EncodedDataset,
-    formula: String,
-    config_json: &str,
-    warm_start_model: Option<Vec<u8>>,
-) -> PyResult<Py<PyBytes>> {
-    let fit_config = parse_fit_config(Some(config_json))
-        .map_err(|reason| workflow_error_to_pyerr(reason.into()))?;
-    let model_bytes = if fit_config
-        .family
-        .as_deref()
-        .is_some_and(gam::families::fit_orchestration::is_multinomial_family_name)
-    {
-        if warm_start_model.is_some() {
-            return Err(py_value_error(
-                "warm_start_from is not supported for multinomial fits".to_string(),
-            ));
-        }
-        detach_typed_py_result(
-            py,
-            "fit_multinomial",
-            move || multinomial::fit(dataset, &formula, &fit_config),
-            workflow_error_to_pyerr,
-        )?
-    } else {
-        detach_typed_py_result(
-            py,
-            "fit",
-            move || fit_dataset_impl(dataset, formula, fit_config, warm_start_model.as_deref()),
-            workflow_error_to_pyerr,
-        )?
-    };
-    Ok(PyBytes::new(py, &model_bytes).unbind())
-}
-
-#[pyfunction(signature = (rows, formula, config_json, warm_start_model = None))]
-fn fit_table(
-    py: Python<'_>,
-    rows: PyRef<'_, PyEncodedTable>,
-    formula: String,
-    config_json: &str,
-    warm_start_model: Option<Vec<u8>>,
-) -> PyResult<Py<PyBytes>> {
-    fit_dataset(py, &rows.dataset, formula, config_json, warm_start_model)
-}
-
-/// The LAML-estimated `(σ, ν)` of a scaled Student-t fit, read off the compiled
-/// model's likelihood; `None` for every other response family.
-#[pyfunction]
-fn student_t_parameters_from_model(model: PyRef<'_, PyFittedModel>) -> Option<(f64, f64)> {
-    match model.model.likelihood().response {
-        ResponseFamily::StudentT { sigma, nu } => Some((sigma, nu)),
-        _ => None,
-    }
-}
-
 /// Whether `family` names the multinomial-logit family, by the one engine
 /// predicate `fit_table` and the CLI route on. Python front ends that must
 /// choose before fitting (the sklearn classifier's binary/multi-class split)
@@ -844,57 +521,6 @@ fn student_t_parameters_from_model(model: PyRef<'_, PyFittedModel>) -> Option<(f
 #[pyfunction]
 fn is_multinomial_family_name(family: &str) -> bool {
     gam::families::fit_orchestration::is_multinomial_family_name(family)
-}
-
-/// The kind of a saved gamfit model, read from its header. A document in the
-/// shared saved-model envelope (gam#3350) is named by its `kind` (`"gam"`,
-/// `"joint"`, ...), read without decoding the model it holds. The multinomial
-/// container predates the envelope and is named by its `model_class`. Every
-/// other document, including bytes that are not JSON, is `"gam"`, whose loader
-/// refuses it by name.
-#[pyfunction]
-fn saved_model_kind(model_bytes: Vec<u8>) -> String {
-    use gam::families::multinomial::MULTINOMIAL_MODEL_CLASS;
-    if let Ok(header) = gam_problem::saved_model::saved_model_header(&model_bytes)
-        && let Some(kind) = header.kind
-    {
-        return kind;
-    }
-    #[derive(Deserialize)]
-    struct Container {
-        model_class: String,
-    }
-    match serde_json::from_slice::<Container>(&model_bytes) {
-        Ok(container) if container.model_class == MULTINOMIAL_MODEL_CLASS => "multinomial",
-        _ => gam::inference::model::SAVED_MODEL_KIND,
-    }
-    .to_string()
-}
-
-/// Write a saved gamfit model's bytes to `path` through the one saved-model
-/// writer every surface shares (gam#3054): atomic, so a failed save leaves the
-/// previous file whole, and durable on Unix before it returns.
-#[pyfunction]
-fn write_saved_model_file(
-    py: Python<'_>,
-    path: std::path::PathBuf,
-    model_bytes: Vec<u8>,
-) -> PyResult<()> {
-    py.detach(move || gam_problem::saved_model::write_saved_model(&path, &model_bytes))
-        .map_err(saved_document_error_to_pyerr)
-}
-
-#[pyfunction]
-fn extend_model_with_group(
-    py: Python<'_>,
-    model: PyRef<'_, PyFittedModel>,
-    request_json: String,
-) -> PyResult<Py<PyBytes>> {
-    let model = Arc::clone(&model.model);
-    let out = detach_py_result(py, "extend_model_with_group", move || {
-        extend_model_with_group_impl(&model, &request_json)
-    })?;
-    Ok(PyBytes::new(py, &out).unbind())
 }
 
 #[pyfunction]
@@ -1206,28 +832,38 @@ fn sample_table(
 ) -> PyResult<Py<PyDict>> {
     let model = Arc::clone(&model.model);
     let dataset = rows.for_model(py, &model)?;
-    let payload = detach_py_result(py, "sample_table", move || {
-        sample_impl(&model, dataset, samples, seed)
+    let model_class = prediction_model_class_label(&model);
+    let (draws, config, names) = detach_py_result(py, "sample_table", move || {
+        let config = resolve_nuts_config(&model, samples, seed);
+        let draws = gam::inference::sample::sample_saved_model(
+            &model,
+            dataset.values.view(),
+            &dataset.column_map(),
+            model.training_headers.as_ref(),
+            &config,
+        )?;
+        let names = draw_names(&model, draws.samples.ncols())?;
+        Ok((draws, config, names))
     })?;
-    let config = PyDict::new(py);
-    config.set_item("n_samples", payload.config.n_samples)?;
-    config.set_item("n_warmup", payload.config.n_warmup)?;
-    config.set_item("n_chains", payload.config.n_chains)?;
-    config.set_item("seed", payload.config.seed)?;
+    let settings = PyDict::new(py);
+    settings.set_item("n_samples", config.n_samples)?;
+    settings.set_item("n_warmup", draws.warmup_transitions)?;
+    settings.set_item("n_chains", gam::sample::NUTS_CHAINS)?;
+    settings.set_item("seed", config.seed)?;
     let out = PyDict::new(py);
-    out.set_item("samples", payload.samples.into_pyarray(py))?;
-    out.set_item("coefficient_names", payload.coefficient_names)?;
-    out.set_item("posterior_mean", payload.posterior_mean.into_pyarray(py))?;
-    out.set_item("posterior_std", payload.posterior_std.into_pyarray(py))?;
-    out.set_item("rhat", payload.rhat)?;
-    out.set_item("ess", payload.ess)?;
-    out.set_item("converged", payload.converged)?;
-    out.set_item("config", config)?;
-    out.set_item("model_class", payload.model_class)?;
-    out.set_item("method", payload.method)?;
-    out.set_item("acceptance_rate", payload.acceptance_rate)?;
-    out.set_item("exact", payload.exact)?;
-    out.set_item("covariance_source", payload.covariance_source)?;
+    out.set_item("samples", draws.samples.into_pyarray(py))?;
+    out.set_item("coefficient_names", names)?;
+    out.set_item("posterior_mean", draws.posterior_mean.into_pyarray(py))?;
+    out.set_item("posterior_std", draws.posterior_std.into_pyarray(py))?;
+    out.set_item("rhat", draws.rhat)?;
+    out.set_item("ess", draws.ess)?;
+    out.set_item("converged", draws.converged)?;
+    out.set_item("config", settings)?;
+    out.set_item("model_class", model_class)?;
+    out.set_item("method", draws.sampler.label())?;
+    out.set_item("acceptance_rate", draws.sampler.acceptance_rate())?;
+    out.set_item("exact", draws.sampler.targets_exact_posterior())?;
+    out.set_item("covariance_source", draws.covariance.as_str())?;
     Ok(out.unbind())
 }
 
@@ -1357,7 +993,11 @@ fn select_topology_table(
     let ranked = PyList::empty(py);
     for row in result.ranked {
         let entry = PyDict::new(py);
-        entry.set_item("model", models.get(&row.name).map(|bytes| PyBytes::new(py, bytes)))?;
+        let model = models
+            .get(&row.name)
+            .map(|saved| PyFittedModel::open(PyBytes::new(py, saved)))
+            .transpose()?;
+        entry.set_item("model", model)?;
         entry.set_item("name", row.name)?;
         entry.set_item("score", row.score)?;
         entry.set_item("raw_reml", row.raw_reml)?;
@@ -1415,66 +1055,6 @@ fn stack_topologies_gaussian(
 fn stacked_predictive_mean(weights: Vec<f64>, means: Vec<Vec<f64>>) -> PyResult<Vec<f64>> {
     gam::solver::topology_stack_gaussian::stacked_predictive_mean(&weights, &means)
         .map_err(py_value_error)
-}
-
-/// Rank fitted models on their smoothing-corrected AIC. The ranking is
-/// `compare_saved_models`, the same one `gam compare` prints.
-#[pyfunction(signature = (fits, names = None))]
-fn compare_models(
-    py: Python<'_>,
-    fits: Vec<Py<PyAny>>,
-    names: Option<Vec<String>>,
-) -> PyResult<PyObject> {
-    let labels = match names {
-        Some(names) => {
-            if names.len() != fits.len() {
-                return Err(py_value_error(format!(
-                    "len(names)={} does not match len(fits)={}",
-                    names.len(),
-                    fits.len()
-                )));
-            }
-            names
-        }
-        None => (0..fits.len()).map(|idx| format!("fit_{idx}")).collect(),
-    };
-    let model_bytes = fits
-        .iter()
-        .map(|fit| {
-            let fit = fit.bind(py);
-            if let Ok(bytes) = fit.extract::<Vec<u8>>() {
-                return Ok(bytes);
-            }
-            if fit.hasattr("_model_bytes")? {
-                return fit.getattr("_model_bytes")?.extract::<Vec<u8>>();
-            }
-            Err(PyTypeError::new_err(format!(
-                "compare_models: expected a gamfit.Model or its saved bytes; got {}",
-                fit.get_type().name()?
-            )))
-        })
-        .collect::<PyResult<Vec<_>>>()?;
-    let models = detach_typed_py_result(
-        py,
-        "compare_models",
-        move || {
-            model_bytes
-                .iter()
-                .map(|bytes| load_model_impl(bytes))
-                .collect::<Result<Vec<_>, _>>()
-        },
-        saved_model_error_to_pyerr,
-    )?;
-    let comparison = detach_py_result(py, "compare_models", move || {
-        let named = labels
-            .into_iter()
-            .zip(models.iter())
-            .collect::<Vec<_>>();
-        let comparison = compare_saved_models(&named)?;
-        serde_json::to_value(comparison)
-            .map_err(|err| format!("failed to serialize model comparison: {err}"))
-    })?;
-    json_value_to_py(py, &comparison)
 }
 
 #[cfg(test)]

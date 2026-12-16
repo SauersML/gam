@@ -47,8 +47,8 @@ fn load_model_rejects_payload_version_mismatch() {
     }))
     .expect("mismatched model should serialize");
 
-    let err = match load_model_impl(&mismatched_bytes) {
-        Ok(_) => panic!("load_model_impl should reject mismatched payload versions"),
+    let err = match FittedModel::from_saved_bytes(&mismatched_bytes) {
+        Ok(_) => panic!("a model of another payload version should be refused"),
         Err(e) => e,
     };
     assert!(

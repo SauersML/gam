@@ -36,13 +36,8 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(encoded_table_from_columns, module)?)?;
     module.add_function(wrap_pyfunction!(encoded_table_from_arrow, module)?)?;
     module.add_function(wrap_pyfunction!(extract_row_ids, module)?)?;
-    module.add_function(wrap_pyfunction!(fit_table, module)?)?;
-    module.add_class::<PyFittedModel>()?;
-    module.add_function(wrap_pyfunction!(student_t_parameters_from_model, module)?)?;
-    module.add_function(wrap_pyfunction!(saved_model_kind, module)?)?;
-    module.add_function(wrap_pyfunction!(write_saved_model_file, module)?)?;
+    crate::saved_model::register(module)?;
     module.add_function(wrap_pyfunction!(is_multinomial_family_name, module)?)?;
-    module.add_function(wrap_pyfunction!(extend_model_with_group, module)?)?;
     module.add_function(wrap_pyfunction!(validate_formula_json, module)?)?;
     module.add_function(wrap_pyfunction!(predict_table, module)?)?;
     module.add_function(wrap_pyfunction!(transformation_score_table, module)?)?;
@@ -63,7 +58,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(select_topology_table, module)?)?;
     module.add_function(wrap_pyfunction!(stack_topologies_gaussian, module)?)?;
     module.add_function(wrap_pyfunction!(stacked_predictive_mean, module)?)?;
-    module.add_function(wrap_pyfunction!(compare_models, module)?)?;
     module.add_function(wrap_pyfunction!(reml::gaussian_weighted_ridge, module)?)?;
     module.add_function(wrap_pyfunction!(reml::gaussian_weighted_ridge_batch, module)?)?;
     module.add_function(wrap_pyfunction!(reml::gaussian_reml_fit, module)?)?;
@@ -121,75 +115,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module
     )?)?;
     Ok(())
-}
-
-fn fit_dataset_impl(
-    dataset: &EncodedDataset,
-    formula: String,
-    mut fit_config: FitConfig,
-    warm_start_model: Option<&[u8]>,
-) -> Result<Vec<u8>, WorkflowError> {
-    // `warm_start_from` (gam#3002): the saved model's certified outer point,
-    // resolved against exactly the data and request this fit runs on.
-    if let Some(model_bytes) = warm_start_model {
-        let prior = load_model_impl(model_bytes).map_err(String::from)?;
-        fit_config.warm_start = Some(gam::families::fit_orchestration::resolve_warm_start(
-            prior.payload(),
-            &formula,
-            dataset,
-            &fit_config,
-        )?);
-    }
-    let payload = gam::inference::model_payload_builders::fit_formula_to_payload(
-        formula,
-        dataset,
-        &fit_config,
-    )?;
-    let model = FittedModel::from_payload(payload);
-    // A fitted model the engine cannot serialize breaks its own persistence
-    // contract; it is not a solver failure of the fit (#2937).
-    model.to_saved_bytes().map_err(|err| {
-        gam::families::fit_orchestration::WorkflowError::Fit(
-            gam::families::fit_orchestration::FitFailure::raised(
-                gam::FailureCategory::Invariant,
-                format!("failed to serialize model: {err}"),
-            ),
-        )
-    })
-}
-
-/// A saved model's bytes, parsed and validated, or the typed refusal that says
-/// why they are not a model this binary can read (gam#3008).
-fn load_model_impl(
-    model_bytes: &[u8],
-) -> Result<FittedModel, gam::inference::model::FittedModelError> {
-    FittedModel::from_saved_bytes(model_bytes)
-}
-
-fn extend_model_with_group_impl(
-    model: &FittedModel,
-    request_json: &str,
-) -> Result<Vec<u8>, String> {
-    let mut model = model.clone();
-    // Refuse non-standard model classes here rather than leaning on the core
-    // guard, so the Python error keeps naming the fine-grained saved-family
-    // label (`competing risks survival`, `latent binary`, …) that only the FFI
-    // layer's `prediction_model_class_label` reconstructs.
-    if !matches!(model.predict_model_class(), PredictModelClass::Standard) {
-        return Err(format!(
-            "extend_with_group currently supports standard GAM models only; got '{}'",
-            prediction_model_class_label(&model)
-        ));
-    }
-    let request: ExtendGroupRequest = serde_json::from_str(request_json)
-        .map_err(|err| format!("failed to parse extend_with_group request: {err}"))?;
-    // The mutation, its guards and the two save-time validations live in
-    // gam-models so the CLI and Rust library callers reach the same capability
-    // (SPEC rule 9); this boundary only speaks JSON.
-    model.extend_with_group(request)?;
-    model
-        .to_saved_bytes()
-        .map_err(|err| format!("failed to serialize extended model: {err}"))
 }
 
 fn validate_formula_dataset_json_impl(

@@ -18,18 +18,19 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 
 /// A fitted model of a response on a manifold. It pickles as its saved bytes.
 #[pyclass(module = "gamfit._rust", name = "_ResponseGeometryModel", frozen)]
-struct PyResponseGeometryModel {
+pub(crate) struct PyResponseGeometryModel {
     model: Arc<ResponseGeometryModel>,
 }
 
 #[pymethods]
 impl PyResponseGeometryModel {
     #[new]
-    fn new(py: Python<'_>, saved: Vec<u8>) -> PyResult<Self> {
+    pub(crate) fn open(saved: Bound<'_, PyBytes>) -> PyResult<Self> {
+        let document = saved.as_bytes();
         let model = detach_typed_py_result(
-            py,
-            "loading a response-geometry model",
-            move || ResponseGeometryModel::from_saved_bytes(&saved),
+            saved.py(),
+            "opening a saved response-geometry model",
+            move || ResponseGeometryModel::from_saved_bytes(document),
             saved_document_error_to_pyerr,
         )?;
         Ok(Self {

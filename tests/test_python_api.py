@@ -105,19 +105,6 @@ def test_build_info_reports_real_extension() -> None:
     assert isinstance(info["dirty"], bool), info
     assert isinstance(info["model_payload_version"], int), info
     assert info["model_payload_version"] >= 29, info
-    assert info["supported_model_classes"] == [
-        "standard",
-        "transformation-normal",
-        "survival",
-        "competing-risks-survival",
-        "bernoulli-marginal-slope",
-        "survival-marginal-slope",
-        "survival-location-scale",
-        "latent-survival",
-        "latent-binary",
-        "gaussian-location-scale",
-        "binomial-location-scale",
-    ]
 
 
 def test_validate_formula_reports_model_metadata() -> None:

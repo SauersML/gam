@@ -152,7 +152,7 @@ def select_topology(
         raise TopologySelectionError(failures)
     ranked = []
     for row in outcome["ranked"]:
-        ranked.append(RankedTopology(**row | {"model": Model(_model_bytes=row["model"])}))
+        ranked.append(RankedTopology(**row | {"model": Model(row["model"])}))
     return TopologySelection(tuple(ranked), failures, tuple(outcome["warnings"]))
 
 

@@ -90,6 +90,13 @@
     responses; it was `posterior_predict`. Its `predict(..., interval=)` says in `declined` why
     a row has no interval, which was only NaN before, and names its covariance in
     `covariance_source`. `n_iter_` is gone; the summary has the number.
+  - Multinomial models are saved in the same document as every other model, and files from
+    before have to be fitted again. `gam fit` writes them so that a save that fails keeps the
+    old file. The other commands of `gam` read which kind a saved model is from the start of
+    the file, where they used to parse the whole model once before they loaded it.
+  - A fitted model holds its saved bytes once, not twice. `compare_models` takes models only;
+    `gamfit.loads` opens bytes. `build_info()` has no `supported_model_classes`, a list that
+    lacked classes, and no `crate`, `engine_crate`, `python_module` and `abi3`.
   - `gamfit.inference` keeps `cross_fit_shared_precision_groups`, which takes its groups as
     `SharedPrecisionGroup` objects only. `glm_full_conformal`,
     `lawley_bartlett_factor` and `lawley_bartlett_factor_estimated_lambda` took a design matrix, a

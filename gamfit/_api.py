@@ -1,15 +1,16 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias, overload
 
 from ._binding import extension_status
 from ._binding import rust_module as rust_module
 from ._calibrated_slope import CtnStage1 as CtnStage1
-from .errors import DataError, FormulaError
+from .errors import FormulaError
 from ._fit_request import fit_request, fit_table
+from ._joint_events import JointEventModel
 from ._model import Model
 from ._multinomial import MultinomialModel
 from ._response_geometry import ResponseGeometryModel
@@ -21,7 +22,6 @@ if TYPE_CHECKING:
     from typing_extensions import Unpack
 
     from ._fit_request import FitOptions, ScalarFitOptions
-    from ._joint_events import JointEventModel
 
 # ``family`` spellings that route ``fit`` to the multinomial-logit solver; the
 # runtime check also folds case and ``_``/``-``, which a Literal cannot express.
@@ -68,8 +68,7 @@ def build_info() -> dict[str, Any]:
           commit's engine; None when ``commit`` is None.
         - ``model_payload_version`` (int): the saved-model format this engine
           writes. A model saved with a newer payload version is refused by name.
-        - ``supported_model_classes`` (list of str) and ``cuda_diagnostics``
-          (dict).
+        - ``cuda_diagnostics`` (dict).
 
         When the extension did not load, ``reason`` describes why.
 
@@ -82,28 +81,17 @@ def build_info() -> dict[str, Any]:
     return extension_status()
 
 
-def _warm_start_model_bytes(warm_start_from: Any) -> bytes | None:
-    """The saved bytes of the fitted model a new fit resumes from, or ``None``."""
-    if warm_start_from is None:
-        return None
-    if not isinstance(warm_start_from, Model):
-        raise TypeError(
-            "warm_start_from takes a fitted gamfit.Model; got "
-            f"{type(warm_start_from).__name__}"
-        )
-    return bytes(warm_start_from._model_bytes)
+_PUBLIC_CLASSES: dict[str, Callable[[Any], LoadedModel]] = {
+    "_FittedModel": Model,
+    "_MultinomialModel": MultinomialModel,
+    "_ResponseGeometryModel": ResponseGeometryModel,
+    "_JointEventModel": JointEventModel,
+}
 
 
-def _opened(model_bytes: bytes) -> LoadedModel:
-    """The model of a fit that just ended.
-
-    What the fit had to change in the request, such as a ``k`` reduced to the
-    support of the data, comes out as a warning (#1543).
-    """
-    model = loads(model_bytes)
-    if isinstance(model, Model):
-        emit_inference_warnings(model._fit_notes()[0])
-    return model
+def _public(native: Any) -> LoadedModel:
+    """The model of the public API around a compiled one."""
+    return _PUBLIC_CLASSES[type(native).__name__](native)
 
 
 def is_multinomial_family(family: str | None) -> bool:
@@ -436,7 +424,11 @@ def fit(
     elif warm_start_from is not None:
         raise FormulaError("warm_start_from is not supported with response_geometry")
 
-    warm_start_bytes = _warm_start_model_bytes(warm_start_from)
+    if warm_start_from is not None and not isinstance(warm_start_from, Model):
+        raise TypeError(
+            "warm_start_from takes a fitted gamfit.Model; got "
+            f"{type(warm_start_from).__name__}"
+        )
     payload = fit_request(
         {
             "family": family,
@@ -487,9 +479,17 @@ def fit(
             )
         )
     rows, payload["training_table_kind"] = fit_table(data, formula, payload)
-    return _opened(
-        rust_module().fit_table(rows, formula, json.dumps(payload), warm_start_bytes)
+    model = _public(
+        rust_module().fit_table(
+            rows,
+            formula,
+            json.dumps(payload),
+            None if warm_start_from is None else warm_start_from._prediction_model,
+        )
     )
+    if isinstance(model, Model):
+        emit_inference_warnings(model._prediction_model.inference_notes)
+    return model
 
 
 def load(path: str | Path) -> LoadedModel:
@@ -518,10 +518,7 @@ def load(path: str | Path) -> LoadedModel:
 def loads(model_bytes: bytes) -> LoadedModel:
     """Load a fitted model from an in-memory bytes payload.
 
-    The Rust ``saved_model_kind`` reads the saved model's header and selects
-    the loader: response geometry, multinomial, a joint event model (kind ``"joint"``, #3053), or a
-    saved GAM (kind ``"gam"``) for :class:`Model`. A saved model of any other
-    kind is refused by name.
+    The header of a saved model names its kind, which decides the class of the result.
 
     Parameters
     ----------
@@ -543,21 +540,7 @@ def loads(model_bytes: bytes) -> LoadedModel:
     >>> with open("model.gam", "rb") as fh:
     ...     model = gamfit.loads(fh.read())
     """
-    kind = rust_module().saved_model_kind(model_bytes)
-    if kind == "response-geometry":
-        return ResponseGeometryModel(rust_module()._ResponseGeometryModel(model_bytes))
-    if kind == "multinomial":
-        return MultinomialModel(_model_bytes=model_bytes)
-    if kind == "joint":
-        from ._joint_events import JointEventModel  # local import avoids cycle
-
-        return JointEventModel(rust_module().loads_joint_event_model(model_bytes))
-    if kind != "gam":
-        raise DataError(
-            f"this is a saved model of kind {kind!r}; gamfit.loads reads saved "
-            "GAM, multinomial, response-geometry and joint event models"
-        )
-    return Model(_model_bytes=model_bytes)
+    return _public(rust_module().open_saved_model(bytes(model_bytes)))
 
 
 def validate_formula(

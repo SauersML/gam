@@ -11,7 +11,7 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator, Literal, Sequence, cast
+from typing import TYPE_CHECKING, Any, Iterator, Literal, Sequence, cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -36,6 +36,9 @@ from ._tables import (
     numpy_table_width,
     restore_output_table,
 )
+
+if TYPE_CHECKING:
+    from ._rust import _FittedModel
 
 # What a prediction says about its own uncertainty; it travels beside the columns.
 _PREDICTION_NOTES = (
@@ -121,20 +124,15 @@ class Model:
     go through the same bytes.
     """
 
-    __slots__ = ("_model_bytes", "_prediction_model")
+    __slots__ = ("_prediction_model",)
 
-    def __init__(self, *, _model_bytes: bytes) -> None:
-        self._model_bytes = _model_bytes
-        self._prediction_model = rust_module()._FittedModel(_model_bytes)
+    def __init__(self, native: _FittedModel) -> None:
+        self._prediction_model = native
 
     def __reduce__(self) -> tuple[Any, tuple[bytes]]:
-        """Pickle (and ``copy.copy`` / ``copy.deepcopy``) through the saved-model
-        bytes, rebuilt by :func:`gamfit.loads`: the archive :meth:`dumps` returns
-        is the only serialized form, and the compiled prediction handle is
-        rebuilt from it rather than pickled."""
         from ._api import loads  # local import avoids cycle
 
-        return (loads, (self._model_bytes,))
+        return (loads, (self.dumps(),))
 
     def _table(self, data: Any, id_column: str | None = None) -> tuple[Any, str]:
         """``data`` with only ``id_column`` and the columns the model was fitted from."""
@@ -1058,7 +1056,7 @@ class Model:
         The save is atomic: a failed save leaves the file at ``path`` as it
         was. On Unix it is durable before it returns.
         """
-        rust_module().write_saved_model_file(path, self._model_bytes)
+        rust_module().write_saved_model_file(path, self.dumps())
 
     def extend_with_group(
         self,
@@ -1074,15 +1072,11 @@ class Model:
             request["metadata"] = metadata
         if prior is not None:
             request["prior"] = prior
-        return Model(
-            _model_bytes=rust_module().extend_model_with_group(
-                self._prediction_model, json.dumps(request)
-            )
-        )
+        return Model(self._prediction_model.extend_with_group(json.dumps(request)))
 
     def dumps(self) -> bytes:
         """Return the serialised model as raw bytes."""
-        return self._model_bytes
+        return self._prediction_model.saved()
 
     @property
     def formula(self) -> str:
@@ -1095,13 +1089,13 @@ class Model:
     @property
     def student_t_sigma(self) -> float | None:
         """LAML-estimated scale σ of a ``family="student-t"`` fit; ``None`` otherwise."""
-        params = rust_module().student_t_parameters_from_model(self._prediction_model)
+        params = self._prediction_model.student_t
         return None if params is None else params[0]
 
     @property
     def student_t_nu(self) -> float | None:
         """LAML-estimated degrees of freedom ν of a ``family="student-t"`` fit; ``None`` otherwise."""
-        params = rust_module().student_t_parameters_from_model(self._prediction_model)
+        params = self._prediction_model.student_t
         return None if params is None else params[1]
 
     @property
@@ -1125,12 +1119,8 @@ class Model:
         Empty when the fit used exactly the requested configuration and chose
         no defaults worth recording.
         """
-        advisories, informational = self._fit_notes()
-        return [*advisories, *informational]
-
-    def _fit_notes(self) -> tuple[list[str], list[str]]:
-        compiled = self._prediction_model
-        return list(compiled.inference_notes), list(compiled.informational_notes)
+        fitted = self._prediction_model
+        return [*fitted.inference_notes, *fitted.informational_notes]
 
     @property
     def used_device(self) -> bool:

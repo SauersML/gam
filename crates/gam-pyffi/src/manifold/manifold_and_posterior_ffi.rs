@@ -16,55 +16,6 @@ fn posterior_predict_impl(
     Ok((matrices.eta, matrices.mean))
 }
 
-fn sample_impl(
-    model: &FittedModel,
-    dataset: EncodedDataset,
-    samples: Option<usize>,
-    seed: Option<u64>,
-) -> Result<SamplePayload, String> {
-    let cfg = resolve_nuts_config(&model, samples, seed);
-    let col_map = dataset.column_map();
-    let training_headers = model.training_headers.as_ref();
-    let nuts = gam::inference::sample::sample_saved_model(
-        &model,
-        dataset.values.view(),
-        &col_map,
-        training_headers,
-        &cfg,
-    )?;
-    build_sample_payload(&model, nuts, &cfg)
-}
-
-fn build_sample_payload(
-    model: &FittedModel,
-    nuts: NutsResult,
-    cfg: &NutsConfig,
-) -> Result<SamplePayload, String> {
-    Ok(SamplePayload {
-        coefficient_names: draw_names(model, nuts.samples.ncols())?,
-        samples: nuts.samples,
-        posterior_mean: nuts.posterior_mean,
-        posterior_std: nuts.posterior_std,
-        rhat: nuts.rhat,
-        ess: nuts.ess,
-        converged: nuts.converged,
-        config: SampleConfigPayload {
-            n_samples: cfg.n_samples,
-            n_warmup: nuts.warmup_transitions,
-            n_chains: gam::sample::NUTS_CHAINS,
-            seed: cfg.seed,
-        },
-        model_class: prediction_model_class_label(model),
-        // The badge is a property of the draws, stamped by the sampler that
-        // produced them (gam#2778); nothing here re-derives it from the
-        // model class.
-        method: nuts.sampler.label().to_string(),
-        acceptance_rate: nuts.sampler.acceptance_rate(),
-        exact: nuts.sampler.targets_exact_posterior(),
-        covariance_source: nuts.covariance.as_str().to_string(),
-    })
-}
-
 fn difference_smooth_impl(
     model: &FittedModel,
     request: gam::inference::difference_smooth::DifferenceSmoothRequest,
