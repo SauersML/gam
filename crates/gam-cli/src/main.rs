@@ -7,10 +7,7 @@ pub(crate) use clap::{Args, Parser, Subcommand, ValueEnum};
 
 pub(crate) use comfy_table::{Cell, ContentArrangement, Row, Table, presets::UTF8_FULL};
 
-pub(crate) use gam::estimate::{
-    SummaryBlockOffset, UnifiedFitResult,
-    smooth_term_summary_rows,
-};
+pub(crate) use gam::estimate::UnifiedFitResult;
 
 pub(crate) use gam::sample::NutsConfig;
 
@@ -66,7 +63,7 @@ pub(crate) use gam::families::fit_orchestration::{
 
 pub(crate) use ndarray::{Array1, Array2};
 
-pub(crate) use std::collections::{BTreeSet, HashMap};
+pub(crate) use std::collections::BTreeSet;
 
 pub(crate) use std::path::{Path, PathBuf};
 

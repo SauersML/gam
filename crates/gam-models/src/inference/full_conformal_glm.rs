@@ -3488,7 +3488,7 @@ mod reselection_tests {
     /// which the shared-strength walk decides, and the others are decided alone.
     #[test]
     fn poisson_honest_set_covers_at_its_rank() {
-        let xs = [-1.2, -0.83, -0.19, 0.36, 0.77, 1.41];
+        let xs = [-1.2_f64, -0.83, -0.19, 0.36, 0.77, 1.41];
         let y = array![1., 0., 2., 1., 4., 7.];
         let x = Array2::from_shape_fn((6, 2), |(i, j)| xs[i].powi(j as i32));
         let mut accepted = 0usize;

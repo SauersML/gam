@@ -40,7 +40,9 @@ mod per_term_edf_tests {
     use csv::StringRecord;
     // `FitConfig`/`FitResult` are already in scope via `super::*` (re-exported in
     // `main.rs`); only the formula-fit entry points need an explicit import.
-    use gam::estimate::parametric_term_summary_rows;
+    use gam::estimate::{
+        SummaryBlockOffset, parametric_term_summary_rows, smooth_term_summary_rows,
+    };
     use gam::{encode_recordswith_inferred_schema, fit_from_formula};
 
     /// Regression for issue #1219: the per-term effective degrees of freedom of a
