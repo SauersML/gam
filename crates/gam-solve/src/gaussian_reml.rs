@@ -3759,7 +3759,7 @@ fn weighted_design_qr(
     sign_normalized_design_qr(gam_linalg::faer_ndarray::HouseholderQr::new(weighted_view.as_ref()))
 }
 
-pub(crate) fn householder_upper(qr: &gam_linalg::faer_ndarray::HouseholderQr) -> Array2<f64> {
+fn householder_upper(qr: &gam_linalg::faer_ndarray::HouseholderQr) -> Array2<f64> {
     let upper_view = qr.r();
     Array2::from_shape_fn((upper_view.nrows(), upper_view.ncols()), |(row, col)| {
         upper_view[(row, col)]

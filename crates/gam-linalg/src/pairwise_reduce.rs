@@ -337,7 +337,7 @@ where
     if n == 0 {
         return Ok(None);
     }
-    par_try_block_fold_range(0, n, BASE_CHUNK, &base, &combine).map(Some)
+    try_block_fold_range(0, n, BASE_CHUNK, true, &base, &combine).map(Some)
 }
 
 /// [`par_deterministic_block_fold`] over indices that each carry `rows_per_index`
@@ -386,13 +386,36 @@ where
         return Ok(None);
     }
     let leaf = leaf_indices_for_work(rows_per_index);
-    par_try_block_fold_range(0, n, leaf, &base, &combine).map(Some)
+    try_block_fold_range(0, n, leaf, true, &base, &combine).map(Some)
 }
 
-fn par_try_block_fold_range<T, E, B, F>(
+/// [`par_deterministic_try_block_fold_by_work`] on the calling thread, for leaves that do
+/// not fit in memory side by side: one leaf is alive at a time. The tree is the same, so
+/// the result has the same bits.
+pub fn serial_deterministic_try_block_fold_by_work<T, E, B, F>(
+    n: usize,
+    rows_per_index: usize,
+    base: B,
+    combine: F,
+) -> Result<Option<T>, E>
+where
+    T: Send,
+    E: Send,
+    B: Fn(core::ops::Range<usize>) -> Result<T, E> + Sync,
+    F: Fn(T, T) -> Result<T, E> + Sync,
+{
+    if n == 0 {
+        return Ok(None);
+    }
+    let leaf = leaf_indices_for_work(rows_per_index);
+    try_block_fold_range(0, n, leaf, false, &base, &combine).map(Some)
+}
+
+fn try_block_fold_range<T, E, B, F>(
     lo: usize,
     hi: usize,
     leaf: usize,
+    parallel: bool,
     base: &B,
     combine: &F,
 ) -> Result<T, E>
@@ -408,10 +431,9 @@ where
     }
     let mid = lo + left_split_over_leaves(len, leaf);
     let (left, right) = gam_runtime::parallel::fan_out(|| {
-        rayon::join(
-            || par_try_block_fold_range(lo, mid, leaf, base, combine),
-            || par_try_block_fold_range(mid, hi, leaf, base, combine),
-        )
+        let left = || try_block_fold_range(lo, mid, leaf, parallel, base, combine);
+        let right = || try_block_fold_range(mid, hi, leaf, parallel, base, combine);
+        if parallel { rayon::join(left, right) } else { (left(), right()) }
     });
     combine_pair(combine, left?, right?)
 }
@@ -706,6 +728,35 @@ mod tests {
         assert_eq!(leaf_indices_for_work(8192), 1);
         assert_eq!(left_split_over_leaves(33, 2), 32);
         assert_eq!(left_split_over_leaves(BASE_CHUNK + 1, BASE_CHUNK), left_split(BASE_CHUNK + 1));
+    }
+
+    /// The serial fold has the parallel fold's bits, and inside a pool too it never holds two
+    /// leaves at once.
+    #[test]
+    fn the_serial_by_work_fold_has_the_parallel_bits_and_one_leaf_at_a_time() {
+        let alive = std::sync::atomic::AtomicUsize::new(0);
+        let sum = |range: core::ops::Range<usize>| -> Result<f64, String> {
+            Ok(range.map(|i| ((i as f64) * 0.317).sin() / (1.0 + i as f64)).sum())
+        };
+        let add = |a: f64, b: f64| Ok(a + b);
+        let (parallel, serial) = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .expect("pool")
+            .install(|| {
+                let alone = |range| {
+                    assert_eq!(alive.fetch_add(1, std::sync::atomic::Ordering::SeqCst), 0);
+                    let sum = sum(range);
+                    alive.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    sum
+                };
+                (
+                    par_deterministic_try_block_fold_by_work(37, BASE_CHUNK, sum, add),
+                    serial_deterministic_try_block_fold_by_work(37, BASE_CHUNK, alone, add),
+                )
+            });
+        let bits = |sum: Result<Option<f64>, String>| sum.expect("no error").expect("n > 0").to_bits();
+        assert_eq!(bits(serial), bits(parallel));
     }
 
     /// The by-work fold at one row per index builds the unweighted fold's tree, so every
