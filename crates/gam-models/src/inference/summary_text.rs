@@ -80,9 +80,13 @@ pub fn render_summary_text(summary: &SummaryPayload) -> String {
             format_significant,
         ),
     );
+    let score = criterion_row(summary.reml_score, summary.raw_reml_score, format_significant);
     line(
         "REML score",
-        criterion_row(summary.reml_score, summary.raw_reml_score, format_significant),
+        match summary.reml_score_unavailable {
+            Some(reason) if summary.raw_reml_score.is_some() => format!("{score} ({reason})"),
+            _ => score,
+        },
     );
     line(
         "Log-likelihood",

@@ -5,7 +5,10 @@
 use csv::StringRecord;
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
 use gam_models::fit_orchestration::{FitConfig, FitResult, fit_model, materialize};
+use gam_models::inference::model::FittedModel;
 use gam_models::inference::model_payload_builders::fit_formula_to_payload;
+use gam_models::inference::saved_summary::saved_model_summary;
+use gam_models::inference::summary_text::render_summary_text;
 use gam_solve::estimate::UnifiedFitResult;
 
 const ROWS: usize = 120;
@@ -164,4 +167,26 @@ fn a_fit_without_null_space_metadata_has_no_comparable_score() {
     fit.artifacts.null_space_logdet = None;
     assert!(fit.reml_score().is_some());
     assert_eq!(fit.comparable_reml_score(), Ok(None));
+}
+
+/// The criterion leaves out what a shape rules out, so it ranks no models, and the
+/// printed summary says so beside the raw number.
+#[test]
+fn a_constrained_fit_has_no_comparable_score_and_its_summary_says_why() {
+    let rows = (0..ROWS).map(|i| {
+        let [x, z, y] = row(i);
+        [x, z, y, 1.0]
+    });
+    let formula = "y ~ s(z, shape=concave)".to_string();
+    let payload = fit_formula_to_payload(formula, &encode(rows), &config("gaussian"))
+        .expect("the constrained fit certifies");
+    let fit = payload.fit_result.as_ref().expect("a standard payload carries its fit");
+    assert!(fit.artifacts.null_space_dim.is_some());
+    assert_eq!(fit.comparable_reml_score(), Ok(None));
+    let summary = saved_model_summary(&FittedModel::from_payload(payload)).expect("summary");
+    assert!(summary.raw_reml_score.is_some() && summary.reml_score.is_none());
+    let reason = summary.reml_score_unavailable.expect("a reason for the absence");
+    assert!(reason.contains("inequality constraints"), "{reason}");
+    let text = render_summary_text(&summary);
+    assert!(text.contains(&format!("({reason})")), "{text}");
 }

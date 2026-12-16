@@ -129,11 +129,17 @@ fn candidate_evidence(
     let effective_dim = summary
         .edf_total
         .ok_or_else(|| ("the candidate summary publishes no edf_total".to_string(), Some(raw_reml)))?;
+    // The candidates share the formula's constraints, so their scores rank them even where
+    // the summary publishes none for comparison with other models.
+    let normalized = match model.unified() {
+        Some(fit) => fit.normalized_reml_score().map_err(|error| (error, Some(raw_reml)))?,
+        None => None,
+    };
     Ok(TopologyCandidateEvidence {
         name: name.to_string(),
         raw_reml,
         laml: None,
-        null_space_normalizer: summary.reml_score.map(|comparable| comparable - raw_reml),
+        null_space_normalizer: normalized.map(|score| score - raw_reml),
         effective_dim,
         basis_size: summary.coefficients.len(),
         n_obs,

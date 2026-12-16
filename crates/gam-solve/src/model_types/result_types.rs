@@ -4711,12 +4711,8 @@ fn flatten_block_lambdas(blocks: &[FittedBlock]) -> Array1<f64> {
     flatten_blocks_field(blocks, |b| &b.lambdas)
 }
 
-/// The one explanation every ranking surface gives for an absent criterion.
-///
-/// Kept as a single constant so the summary, `evidence`, `compare_models` and
-/// the Bayes-factor path cannot drift into describing the same state three
-/// different ways (#2595).
-pub const NO_CRITERION_AT_EXACT_FIT: &str = "this fit has no REML/LAML criterion value: the fitted mean reproduces the response to \
+/// Why a fit at the zero-dispersion boundary has no criterion at all (#2595).
+const NO_CRITERION_AT_EXACT_FIT: &str = "this fit has no REML/LAML criterion value: the fitted mean reproduces the response to \
      floating-point resolution, so the profiled Gaussian scale is exactly zero and the \
      restricted likelihood is unbounded. Evidence, Bayes factors and cross-model comparison \
      are undefined for an exactly-interpolating fit; compare it on predictive accuracy \
@@ -4730,6 +4726,14 @@ pub const NO_COMPARABLE_CRITERION_WITHOUT_NULL_SPACE: &str = "this fit reports i
      penalty null-space dimension and log-determinant, and this fit family does not produce \
      them. Compare its raw criterion only against fits of the same family and penalty \
      structure, or compare on predictive accuracy";
+
+/// Why a fit under inequality constraints has no comparable criterion. A standard fit takes
+/// its criterion from the fit without them, and a custom family integrates over what they
+/// leave of the posterior; neither divides by what they leave of the prior.
+const NO_COMPARABLE_CRITERION_UNDER_CONSTRAINTS: &str = "this fit obeys inequality constraints (a shape, a bound on a coefficient or an increasing \
+     link), and its raw REML/LAML criterion (raw_reml_score) leaves out what they rule out, so \
+     it can't be compared with the criterion of another model. Compare on corrected AIC or on \
+     predictive accuracy";
 
 /// The exact-fit Gaussian boundary, from the three quantities that define it.
 ///
@@ -4819,9 +4823,8 @@ impl UnifiedFitResult {
     /// The fit's REML/LAML criterion, or `None` when no finite criterion exists at this fit.
     ///
     /// Callers that rank, compare, or normalize must propagate the absence, not substitute a
-    /// number for it; [`NO_CRITERION_AT_EXACT_FIT`] is the one explanation to refuse with. The
-    /// answer is decided by [`Self::at_zero_dispersion_boundary`] and not by the stored number
-    /// alone.
+    /// number for it; [`Self::no_comparable_criterion`] explains it. The answer is decided by
+    /// [`Self::at_zero_dispersion_boundary`] and not by the stored number alone.
     pub fn reml_score(&self) -> Option<f64> {
         self.reml_score
             .filter(|_| !self.at_zero_dispersion_boundary())
@@ -4837,16 +4840,41 @@ impl UnifiedFitResult {
     /// `½·q·log 2π − ½·log|H₀/(nφ)|`, which cancels those units and leaves the
     /// `½·q·log n` of BIC.
     ///
-    /// `Ok(None)` when [`Self::reml_score`] is `None`, since the normalizer is a
-    /// correction to a criterion and a fit without one has no comparable score,
-    /// and when the fit carries no null-space metadata
-    /// ([`NO_COMPARABLE_CRITERION_WITHOUT_NULL_SPACE`]).
+    /// `Ok(None)` exactly when [`Self::no_comparable_criterion`] gives a reason.
     pub fn comparable_reml_score(&self) -> Result<Option<f64>, String> {
+        match self.no_comparable_criterion() {
+            Some(_) => Ok(None),
+            None => self.normalized_reml_score(),
+        }
+    }
+
+    /// [`Self::comparable_reml_score`] whether or not the fit is constrained. It ranks only
+    /// fits under the same constraints, such as the candidates of one topology choice.
+    pub fn normalized_reml_score(&self) -> Result<Option<f64>, String> {
         match (self.artifacts.null_space_dim, self.artifacts.null_space_logdet) {
             (Some(null_dim), Some(hessian_logdet)) => {
                 self.comparable_reml_score_over(null_dim, hessian_logdet)
             }
             _ => Ok(None),
+        }
+    }
+
+    /// Why this fit has no criterion that ranks it against another model, if it has none.
+    pub fn no_comparable_criterion(&self) -> Option<&'static str> {
+        let constrained = self
+            .geometry
+            .as_ref()
+            .is_some_and(|geometry| geometry.constrained_posterior.is_some());
+        let normalized =
+            self.artifacts.null_space_dim.is_some() && self.artifacts.null_space_logdet.is_some();
+        if self.reml_score().is_none() {
+            Some(NO_CRITERION_AT_EXACT_FIT)
+        } else if constrained {
+            Some(NO_COMPARABLE_CRITERION_UNDER_CONSTRAINTS)
+        } else if !normalized {
+            Some(NO_COMPARABLE_CRITERION_WITHOUT_NULL_SPACE)
+        } else {
+            None
         }
     }
 

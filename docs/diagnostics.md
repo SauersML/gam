@@ -22,6 +22,11 @@ those ranking surfaces raise it instead of ranking a stand-in value. Compare
 such a model on predictive accuracy, or refit on data whose response is not
 an exact function of the design.
 
+A fit under inequality constraints (a `shape=`, a bound on a coefficient or an
+increasing link) has a `raw_reml_score` but no `reml_score`: its criterion leaves
+out what the constraints rule out, so it can't be compared with another model's.
+`Summary.aic_corrected` and `gamfit.compare_models` work for it.
+
 `gamfit.validate_formula(...)` validates a formula and data against the
 parser and schema without fitting.
 

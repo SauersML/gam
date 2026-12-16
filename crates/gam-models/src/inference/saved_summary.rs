@@ -1111,11 +1111,7 @@ pub fn saved_model_summary(model: &FittedModel) -> Result<SummaryPayload, Estima
         response_fingerprint: fit.training_response_fingerprint(),
         reml_score,
         raw_reml_score,
-        reml_score_unavailable: match (raw_reml_score, reml_score) {
-            (None, _) => Some(gam_solve::estimate::NO_CRITERION_AT_EXACT_FIT),
-            (Some(_), None) => Some(gam_solve::estimate::NO_COMPARABLE_CRITERION_WITHOUT_NULL_SPACE),
-            (Some(_), Some(_)) => None,
-        },
+        reml_score_unavailable: fit.no_comparable_criterion(),
         null_dim: fit.artifacts.null_space_dim.map(|dim| dim as f64),
         edf_total: fit.edf_total(),
         edf_rank_bound: fit.edf_rank_bound().to_vec(),
@@ -1485,13 +1481,15 @@ pub struct SummaryPayload {
     /// Cross-model comparable criterion: `raw_reml_score` plus the rank-aware
     /// Tierney-Kadane normalizer over the penalty null space.
     ///
-    /// `null` in two cases, each named by `reml_score_unavailable`, and no
+    /// `null` in three cases, each named by `reml_score_unavailable`, and no
     /// surface substitutes a number for it:
     /// - the fit has **no** criterion at all (`raw_reml_score` is `null` too),
     ///   which is a different statement from "not recorded": an
     ///   exactly-interpolating Gaussian fit has `φ̂ = 0`, so its restricted
     ///   likelihood is unbounded and every score derived from it is undefined
     ///   (#2595);
+    /// - the fit obeys inequality constraints, and its criterion leaves out what
+    ///   they rule out;
     /// - the fit has a raw criterion but no penalty null-space metadata, so the
     ///   normalizer cannot be formed and no score comparable across fits exists
     ///   (#2627).

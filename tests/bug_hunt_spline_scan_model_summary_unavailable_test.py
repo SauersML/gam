@@ -92,7 +92,8 @@ def test_scan_model_predicts_and_summarizes(degree, penalty_order, order):
     assert "no comparable" in summary.reml_score_unavailable
     # The printed summary names the same cause, never the exact-fit words.
     printed = str(summary)
-    assert "REML score: none comparable (no null-space metadata); raw criterion" in printed, printed
+    assert "REML score: none comparable; raw criterion" in printed, printed
+    assert summary.reml_score_unavailable in printed, printed
     assert "exact fit" not in printed, printed
     log_likelihood = float(summary.log_likelihood)
     assert np.isfinite(log_likelihood)
