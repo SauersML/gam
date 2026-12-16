@@ -21,6 +21,7 @@
 //! 3. A one-level request is the single-level LAWS fit itself, and the saved
 //!    joint model refuses estimator metadata that would break the ordering.
 
+use super::expectile_bands::standard_normal_expectile;
 use csv::StringRecord;
 use gam::inference::model::{FittedEstimator, FittedModel};
 use gam::inference::model_payload_builders::fit_formula_to_payload;
@@ -43,24 +44,6 @@ fn truth_mean(x: f64) -> f64 {
 /// Strongly heteroscedastic scale: wide on the left, almost zero on the right.
 fn heteroscedastic_scale(x: f64) -> f64 {
     0.02 + 1.2 * (1.0 - x).powi(2)
-}
-
-fn standard_normal_expectile(tau: f64) -> f64 {
-    let phi = |z: f64| (-(z * z) / 2.0).exp() / (2.0 * std::f64::consts::PI).sqrt();
-    let balance = |m: f64| {
-        let cdf = gam_math::probability::normal_cdf(m);
-        tau * (phi(m) - m * (1.0 - cdf)) - (1.0 - tau) * (phi(m) + m * cdf)
-    };
-    let (mut lo, mut hi) = (-8.0_f64, 8.0_f64);
-    for _ in 0..200 {
-        let mid = 0.5 * (lo + hi);
-        if balance(mid) > 0.0 {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    0.5 * (lo + hi)
 }
 
 fn build_data(n: usize, seed: u64, scale: fn(f64) -> f64) -> gam::data::EncodedDataset {

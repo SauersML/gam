@@ -79,7 +79,7 @@ fn truth_scale(x: f64) -> f64 {
 /// `τ·E[(Z−m)₊] = (1−τ)·E[(m−Z)₊]`, with `E[(Z−m)₊] = φ(m) − m(1−Φ(m))` and
 /// `E[(m−Z)₊] = φ(m) + mΦ(m)`. The balance is strictly decreasing in `m`, so
 /// bisection to the float fixed point is exact.
-fn standard_normal_expectile(tau: f64) -> f64 {
+pub(super) fn standard_normal_expectile(tau: f64) -> f64 {
     let balance = |m: f64| {
         tau * (normal_pdf(m) - m * (1.0 - normal_cdf(m)))
             - (1.0 - tau) * (normal_pdf(m) + m * normal_cdf(m))
