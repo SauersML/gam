@@ -51,7 +51,7 @@ fn standard_smooth_fit_saves_successfully_with_out() {
     assert!(
         !stderr.contains("without an analytic stationarity certificate"),
         "the outer criterion certificate \
-          was dropped before save-time revalidation.\nstderr tail: {}",
+         was dropped before save-time revalidation.\nstderr tail: {}",
         stderr.lines().rev().take(10).collect::<Vec<_>>().join("\n")
     );
 

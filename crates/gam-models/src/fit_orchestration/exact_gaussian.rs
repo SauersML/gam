@@ -65,29 +65,16 @@ fn deterministic_gaussian_standard_fit(
     request: &StandardFitRequest<'_>,
     exact_boundary: Option<ExactGaussianBoundary>,
 ) -> Result<GaussianStandardRoute, WorkflowError> {
-    if !request.family.is_gaussian_identity() || request.y.is_empty() {
-        return Err(WorkflowError::InvalidConfig {
-            reason:
-                "deterministic Gaussian shortcut requires a non-empty Gaussian identity request"
-                    .to_string(),
-        });
-    }
-    if request.y.iter().any(|value| !value.is_finite())
+    // A direct library request has not been through the formula's weight checks.
+    let weight_sum = request.weights.sum();
+    if !(weight_sum.is_finite() && weight_sum > 0.0)
+        || request.weights.iter().any(|&weight| weight < 0.0)
         || request.offset.iter().any(|value| !value.is_finite())
-        || request
-            .weights
-            .iter()
-            .any(|value| !value.is_finite() || *value < 0.0)
     {
         return Err(WorkflowError::InvalidConfig {
-            reason: "deterministic Gaussian shortcut requires finite response, offset, and non-negative weights"
+            reason: "an exactly reproduced Gaussian fit requires finite offsets and finite \
+                     non-negative weights with a positive sum"
                 .to_string(),
-        });
-    }
-    let weight_sum = request.weights.sum();
-    if !(weight_sum.is_finite() && weight_sum > 0.0) {
-        return Err(WorkflowError::InvalidConfig {
-            reason: "deterministic Gaussian shortcut requires positive total weight".to_string(),
         });
     }
     let (design, exact_boundary) = match exact_boundary {
@@ -108,20 +95,7 @@ fn deterministic_gaussian_standard_fit(
     let p = design.design.ncols();
     let n_penalties = design.penalties.len();
     let (beta, penalty_faces) = match exact_boundary {
-        Some((beta, penalty_faces)) => {
-            if beta.len() != p || penalty_faces.len() != n_penalties {
-                return Err(raised_fit_failure(
-                    FailureCategory::Invariant,
-                    format!(
-                        "deterministic Gaussian boundary does not match its design: \
-                         coefficients {} vs {p}, penalty faces {} vs {n_penalties}",
-                        beta.len(),
-                        penalty_faces.len(),
-                    ),
-                ));
-            }
-            (beta, penalty_faces)
-        }
+        Some(boundary) => boundary,
         None => {
             // Dispatch proved every represented `y - offset` value is
             // identical. Use that exact value instead of recomputing it as a
@@ -155,18 +129,8 @@ fn deterministic_gaussian_standard_fit(
         .map(f64::abs)
         .fold(0.0_f64, f64::max);
 
-    // Dispatch has proved an exact fitted response (residual ≡ 0). For the
-    // penalized constant-response case, every wiggle is unsupported and shrinks
-    // out; exact parametric fits carry no penalty coordinate. A fit is usable
-    // only if it carries a
-    // complete inference bundle — the penalized Hessian, EDF, dispersion, and
-    // covariance that null-space metadata, `edf_total()`, prediction bands, and
-    // the persistence payload all read. The prior shortcut returned `inference:
-    // None`/`geometry: None`, so the model builder then hard-failed with
-    // "null-space Hessian logdet requires fitted penalized Hessian" (#2254) even
-    // for `y ~ 1`. We assemble that bundle here at a fully-smoothed λ. Because the
-    // residual is exactly zero the estimated dispersion φ̂ = 0, so every
-    // coefficient covariance is exactly zero (no ill-conditioned inverse needed).
+    // The residual is exactly zero, so φ̂ and every coefficient covariance are too.
+    // The rest of the inference bundle is assembled at the boundary (#2254).
     let x_dense = design
         .design
         .try_to_dense_arc_with_policy(
@@ -179,29 +143,6 @@ fn deterministic_gaussian_standard_fit(
     let mut infinite_face_penalty = Array2::<f64>::zeros((p, p));
     for (penalty_index, block) in design.penalties.iter().enumerate() {
         let r = block.col_range.clone();
-        if r.is_empty()
-            || r.end > p
-            || block.local.nrows() != r.len()
-            || block.local.ncols() != r.len()
-        {
-            return Err(raised_fit_failure(
-                FailureCategory::Invariant,
-                format!(
-                    "deterministic Gaussian shortcut received malformed penalty {penalty_index}: \
-                     range={r:?}, local={}x{}, design width={p}",
-                    block.local.nrows(),
-                    block.local.ncols()
-                ),
-            ));
-        }
-        if block.local.iter().any(|value| !value.is_finite()) {
-            return Err(raised_fit_failure(
-                FailureCategory::Numerical,
-                format!(
-                    "deterministic Gaussian shortcut received non-finite penalty {penalty_index}"
-                ),
-            ));
-        }
         if penalty_faces[penalty_index] == DeterministicPenaltyFace::Infinite {
             infinite_face_penalty
                 .slice_mut(ndarray::s![r.clone(), r])
@@ -209,16 +150,11 @@ fn deterministic_gaussian_standard_fit(
         }
     }
 
-    // Infinite-face penalties are hard constraints; zero-face penalties vanish.
-    // The exact quotient geometry below does not approximate either endpoint.
-    // `UnifiedFitResult` nevertheless has a finite smoothing-coordinate schema,
-    // so serialize the upper endpoint at floating-point resolution and the lower
-    // endpoint at the exact supported log-strength minimum. Derive the upper
-    // proxy from the ACTUAL joint infinite-face penalty spectrum: the weakest
-    // numerically non-null penalty direction must dominate the largest
-    // data-information scale by 1/sqrt(ε). Unlike the former `1e10` multiplier,
-    // this is invariant to rescaling either X'WX or S and contains no
-    // model-specific tuning knob.
+    // Infinite-face penalties are hard constraints and zero-face ones vanish; the
+    // quotient geometry below approximates neither. The saved fit still needs finite
+    // smoothing coordinates: the smallest supported log-strength for the lower
+    // endpoint, and for the upper one the strength at which the weakest penalized
+    // direction dominates the data information by 1/sqrt(ε).
     let has_infinite_face = penalty_faces
         .iter()
         .any(|face| *face == DeterministicPenaltyFace::Infinite);
@@ -322,22 +258,8 @@ fn deterministic_gaussian_standard_fit(
                 .collect();
             (lambda, range_basis, null_basis, range_eigenvalues)
         };
-    // Canonicalize λ through its log-strength coordinate BEFORE anything reads
-    // it. `UnifiedFitResult` requires `lambdas[i]` to be BITWISE equal to
-    // `checked_exp_log_strength(log_lambdas[i])`, and ρ is the canonical
-    // coordinate everywhere else in the engine (`gam_problem::log_strength`,
-    // `joint_penalty.rs:317`) — λ is DERIVED from ρ, never the reverse. This
-    // shortcut computes λ straight from the penalty spectrum, so deriving
-    // `ρ = ln(λ)` afterwards cannot satisfy that invariant: `exp(ln(x))` differs
-    // from `x` by an ulp for most `x` and the check is exact, which is why a
-    // constant-response fit reported "log_lambdas must equal ln(lambdas)
-    // elementwise" (#2254) despite converging.
-    //
-    // Deriving BOTH stored values from this one `ρ` — rather than round-tripping
-    // and hoping it is idempotent — makes the pair consistent by construction,
-    // and doing it here rather than at the reporting site gives every serialized
-    // smoothing field one canonical value. The exact boundary geometry below
-    // does not substitute these finite proxies into its Hessian.
+    // A saved λ must equal `checked_exp_log_strength(log λ)` bit for bit, and
+    // `exp(ln(x))` is not `x`, so λ is derived from its own logarithm (#2254).
     let log_lambda_infinite = if has_infinite_face {
         lambda_infinite.ln()
     } else {
@@ -375,11 +297,6 @@ fn deterministic_gaussian_standard_fit(
         DeterministicPenaltyFace::Zero => lambda_zero,
     }));
 
-    // At the exact mixed face, beta lies in every infinite-face null space and
-    // every zero-face strength vanishes. Thus beta' S(lambda) beta is exactly
-    // zero. Multiplying finite endpoint proxies would turn certified
-    // annihilation round-off into an artificial positive objective term.
-    let penalty_quadratic = 0.0_f64;
     // Effective degrees of freedom come from the exact constrained influence
     // matrix `F = Z (Z'X'WX Z)⁻¹ Z'X'WX`, whose trace is `dim(Z)`. The joint
     // pseudoinverse of the infinite-face penalty allocates its removed rank
@@ -423,24 +340,10 @@ fn deterministic_gaussian_standard_fit(
             Array2::<f64>::zeros((p, p))
         } else {
             let (equilibrated, scale) = gam_linalg::decision::equilibrate_gram(&free_information);
-            // `A = Z. X.WX Z` is PSD by construction and positive DEFINITE only
-            // when the data identify every free direction, i.e.
-            // `rank(X Z) = dim(Z)`. That factorization IS the shortcut's
-            // applicability test: the exact face is a REML optimum only where
-            // the data pin every direction the face leaves free. When they do
-            // not -- `free_dim > n` makes `A` singular by construction, since
-            // `rank(X Z) <= n`, and a double-penalized smooth deliberately
-            // admits `p > n` (only `n > M_p` is required, see
-            // `reject_prefit_unidentifiable_unpenalized_space`) -- the unpenalized
-            // interpolant the boundary was built from is not the optimum at
-            // all: with a penalty on those directions the criterion's
-            // `log|X'WX + S_λ| - log|S_λ|₊` terms move the optimum off the
-            // zero face, and the shrinkage penalty, not the data, sets the
-            // effective rank. So an indefinite tangent precision is the
-            // shortcut declining, not the fit failing: return `None` and let
-            // the iterative solver, whose inner pivoted factorization owns the
-            // n-vs-rank decision, fit the model (the n=30 wine-shaped fold of
-            // #1089 is exactly this shape).
+            // `Z'X'WX Z` is positive definite only when the data identify every free
+            // direction. Where they do not, as in a double-penalized smooth with
+            // `p > n`, the shrinkage penalty sets the effective rank and the exact face
+            // is not the REML optimum, so the iterative solver takes the fit (#1089).
             let Ok(chol) = equilibrated.cholesky(faer::Side::Lower) else {
                 return Ok(GaussianStandardRoute::Iterative(Some(design)));
             };
@@ -489,12 +392,8 @@ fn deterministic_gaussian_standard_fit(
             )?;
             for (kk, block) in design.penalties.iter().enumerate() {
                 let r = block.col_range.clone();
-                // The per-block ceiling is `rank(S_k)`, NOT the block's column
-                // count: they differ by `nullity(S_k)`, a whole integer of
-                // reported complexity for every penalized block, and the rank is
-                // what the REML criterion already prices as `rank(S_k)·ρ_k`
-                // (#2470). This path previously measured against `block_cols`
-                // and so reported each block with its penalty nullity added.
+                // A block's degrees of freedom are capped by `rank(S_k)`, not by its
+                // column count, which includes the penalty's null space (#2470).
                 let root = penalty_matrix_root(&block.local).map_err(|reason| {
                     raised_fit_failure(
                         FailureCategory::Numerical,
@@ -660,24 +559,13 @@ fn deterministic_gaussian_standard_fit(
             lambdas,
             likelihood_family: Some(request.family.clone()),
             likelihood_scale: gam_problem::LikelihoodScaleMetadata::ProfiledGaussian,
-            // Dispatch has certified that the fitted mean reproduces the
-            // response, so `φ̂ = 0` and the profiled Gaussian likelihood is
-            // unbounded: neither a normalized log-density nor a REML/LAML
-            // criterion exists here. Both are DECLINED — the log-likelihood by
-            // the `UserProvided` tag it has always carried, the criterion by
-            // the absence `UnifiedFitResult` gained in #2595. Writing `0.0`
-            // into `reml_score` was the only option before that, and it is what
-            // made `Summary.raw_reml_score` report a criterion of zero on every
-            // exactly-interpolating fit.
+            // With `φ̂ = 0` the profiled likelihood is unbounded, so the fit has
+            // neither a normalized log-density nor a criterion to report (#2595).
             log_likelihood_normalization: gam_problem::LogLikelihoodNormalization::UserProvided,
             log_likelihood: 0.0,
             deviance: 0.0,
             reml_score: None,
-            // βᵀS(λ)β at the exact boundary: every infinite-face penalty
-            // annihilates beta by certification and every zero-face penalty has
-            // exactly zero strength. This deliberately does not evaluate the
-            // finite smoothing-coordinate proxies stored for serialization.
-            stable_penalty_term: penalty_quadratic,
+            stable_penalty_term: 0.0,
             penalized_objective: None,
             used_device: false,
             outer_iterations: 0,
@@ -693,10 +581,7 @@ fn deterministic_gaussian_standard_fit(
             pirls_status: gam_solve::pirls::PirlsStatus::Converged,
             max_abs_eta,
             constraint_kkt: None,
-            artifacts: gam_solve::estimate::FitArtifacts {
-                pirls: None,
-                ..Default::default()
-            },
+            artifacts: Default::default(),
             inner_cycles: 0,
         },
     )
@@ -730,29 +615,31 @@ pub(super) fn gaussian_response_is_constant(request: &StandardFitRequest<'_>) ->
     if !request.family.is_gaussian_identity() || request.y.is_empty() {
         return false;
     }
-    // An inhomogeneous anchor adds a data-dependent affine channel only when
-    // the term collection is realized. The shortcut predicate intentionally
-    // does not build that design, so it cannot prove `y - user_offset -
-    // anchor_offset` is constant. Keep such models on the ordinary exact fit
-    // path; treating the user offset alone as complete would mint a false
-    // zero-residual fit.
+    // An anchor adds an offset that only the realized design knows, and this check
+    // does not build one.
     if gam_terms::smooth::term_collection_has_nonzero_anchor(&request.spec) {
         return false;
     }
-    // The shortcut carries the constant on the global intercept column. A
-    // design without one (`0 + x`, `0 + factor`, an anchored B-spline gauging
-    // the level) has nowhere to put it: β = 0 would leave η = offset ≠ y and
-    // still be certified exact with φ̂ = 0. Such models go to the exact-boundary
-    // certificate, which proves exactness from the realized design instead.
+    // The constant goes on the global intercept. A design without one (`0 + x`,
+    // `0 + factor`) goes to the certificate on its realized design instead.
     if !gam_terms::smooth::term_collection_has_global_intercept(&request.spec) {
         return false;
     }
-    // The intercept-only shortcut is exact — residual ≡ 0 — precisely when the
-    // OFFSET-ADJUSTED response `y − offset` is constant: then `η = offset +
-    // intercept = y` at every row. Testing the raw `y` alone would (a) miss an
-    // exact fit where a varying offset cancels a varying `y`, and (b) wrongly
-    // fire on a constant `y` under a varying offset, where the fit is NOT exact
-    // and the zero-dispersion inference the shortcut mints would be invalid.
+    // Every other coefficient is zero on this route, which a bound can exclude.
+    let admits_zero = |term: &gam_terms::smooth::LinearTermSpec| {
+        term.coefficient_min.is_none_or(|min| min <= 0.0)
+            && term.coefficient_max.is_none_or(|max| max >= 0.0)
+            && match term.coefficient_geometry {
+                gam_terms::smooth::LinearCoefficientGeometry::Unconstrained => true,
+                gam_terms::smooth::LinearCoefficientGeometry::Bounded { min, max, .. } => {
+                    min < 0.0 && max > 0.0
+                }
+            }
+    };
+    if !request.spec.linear_terms.iter().all(admits_zero) {
+        return false;
+    }
+    // The fit is exact when `y − offset` is constant, whatever `y` itself does.
     if request.y.len() != request.offset.len() {
         return false;
     }
@@ -1129,6 +1016,17 @@ mod constant_response_intercept_tests {
             "y = 5 is not in the span of 0 + x, so the fit is not exact"
         );
     }
+
+    /// The shortcut sets every slope to zero, which these bounds exclude.
+    #[test]
+    fn a_slope_bounded_away_from_zero_is_not_the_intercept_only_fit() {
+        let data = constant_response();
+        for term in ["linear(x, min=1, max=2)", "bounded(x, min=1, max=2)"] {
+            let request = standard_request(&format!("y ~ {term}"), &data);
+            assert!(!gaussian_response_is_constant(&request), "{term}");
+        }
+        assert!(gaussian_response_is_constant(&standard_request("y ~ nonnegative(x)", &data)));
+    }
 }
 
 /// Certify that a Gaussian design represents its adjusted response exactly and
@@ -1209,22 +1107,6 @@ fn exact_gaussian_boundary(
     let mut restricted_certification = false;
     for (penalty_index, block) in design.penalties.iter().enumerate() {
         let r = block.col_range.clone();
-        if r.is_empty()
-            || r.end > p
-            || block.local.nrows() != r.len()
-            || block.local.ncols() != r.len()
-            || block.local.iter().any(|value| !value.is_finite())
-        {
-            return Err(raised_fit_failure(
-                FailureCategory::Invariant,
-                format!(
-                    "deterministic Gaussian candidate received malformed penalty \
-                     {penalty_index}: range={r:?}, local={}x{}, design width={p}",
-                    block.local.nrows(),
-                    block.local.ncols(),
-                ),
-            ));
-        }
         // Classify every face against the ONE exact coefficient certified by
         // the full design. Asking whether each penalty null space can reproduce
         // the response independently is not closed under intersection when X
