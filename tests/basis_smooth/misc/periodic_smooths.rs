@@ -25,6 +25,12 @@ fn torus(n: usize) -> Vec<Vec<f64>> {
     (0..n * n).map(|i| vec![angle(i / n), angle(i % n)]).collect()
 }
 
+/// The same with a row at both ends of each period, so the observed range is the period.
+fn closed_torus(n: usize) -> Vec<Vec<f64>> {
+    let angles: Vec<f64> = grid(n).iter().map(|u| TAU * u).collect();
+    (0..n * n).map(|i| vec![angles[i / n], angles[i % n]]).collect()
+}
+
 const WAVE: Truth = |t| 1.0 + t[0].cos() + 0.3 * (2.0 * t[0]).sin();
 const COSINE: Truth = |t| t[0].cos();
 const TUBE: Truth = |p| {
@@ -81,6 +87,9 @@ fn cylinder_and_torus_smooths_recover_the_truth() {
         ("y ~ s(u, v, periodic=[0,1], period=[2*pi, 2*pi], k=6)", DOUGHNUT),
     ];
     assert_recovery(&["u", "v"], &torus(20), &torus(7), 0.05, &cases);
+    // These margins name no period (#1776).
+    let cases: [(&str, Truth); 1] = [("y ~ te(u, v, bs=c('cyclic','cyclic'))", DOUGHNUT)];
+    assert_recovery(&["u", "v"], &closed_torus(21), &torus(7), 0.05, &cases);
 }
 
 /// A value depends on the place on the circle alone, and the two sides of the seam
@@ -96,7 +105,7 @@ fn circle_smooths_wrap_at_their_period() {
         ("cyclic(t, k=10, origin=0, period=2*pi)", 0.0, TAU, 0.8),
         // The observed range is the period of a smooth that names none.
         ("cyclic(t)", 2.0, 3.0, 1.0),
-        ("duchon(t, periodic=true, k=8)", 2.0, 3.0, 1.0),
+        ("duchon(t, periodic=true)", 2.0, 3.0, 1.0),
         ("duchon(t, periodic=true, k=18)", 0.0, TAU, 1.0),
     ];
     for (term, origin, period, share) in cases {
@@ -135,7 +144,7 @@ fn circle_smooths_wrap_at_their_period() {
 
 #[test]
 fn cylinder_and_torus_smooths_wrap() {
-    let cases: [(&str, Vec<Vec<f64>>, Truth, &[[f64; 2]]); 2] = [
+    let cases: [(&str, Vec<Vec<f64>>, Truth, &[[f64; 2]]); 3] = [
         (
             "y ~ te(a, b, period=[2*pi, None], k=5)",
             cylinder(20, 6),
@@ -147,6 +156,12 @@ fn cylinder_and_torus_smooths_wrap() {
             torus(16),
             DOUGHNUT,
             &[[1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [-1.0, -1.0], [2.0, -2.0]],
+        ),
+        (
+            "y ~ te(a, b, bs=c('cyclic','cyclic'))",
+            closed_torus(17),
+            DOUGHNUT,
+            &[[1.0, 0.0], [0.0, 1.0], [-1.0, 2.0]],
         ),
     ];
     for (formula, rows, truth, turns) in cases {

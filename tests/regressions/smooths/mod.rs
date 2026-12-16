@@ -12,7 +12,6 @@ mod matern_2d_kappa_nonconvergence;
 mod matern_aniso_input_loc;
 mod shape_constraints;
 mod new_smooths_misc_regressions;
-mod periodic_radial_refactor_cc_margin_and_duchon;
 mod quadrature_alo_smooth_test;
 mod regression_scale_basis_parsimony_501;
 mod smooth_extrapolation_axes_whole_class;

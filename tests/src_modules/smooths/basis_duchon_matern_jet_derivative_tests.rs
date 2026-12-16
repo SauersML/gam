@@ -525,14 +525,19 @@ fn the_hybrid_kernel_is_the_transform_of_its_spectrum() {
 }
 
 /// Below `κr = 1/8` the kernel is a series of Riesz kernels and one of even powers of `r`.
-/// Without the second, close pairs came out near zero (#4135).
+/// Without the second, close pairs came out near zero (#4135). The values are sums of partial
+/// fractions with 60 digits; in seven dimensions their terms are 5e7 times the sum.
 #[test]
-fn the_series_of_the_hybrid_kernel_meets_its_sum_of_kernels() {
-    for (d, a, b) in [(3, 1, 4), (3, 3, 2), (4, 1, 4), (5, 1, 4), (7, 3, 4)] {
-        let (kappa, r) = (0.08, DUCHON_SMALL_CHI_SERIES_MAX / 0.08);
-        let series = duchon_small_chi_riesz_series_radial_derivatives(d, a, b, kappa, r, 0, 0)[0];
-        let sum = hybrid_partial_fraction_value(d, a, b, kappa, r);
-        assert_near(series, sum, 1e-9, format_args!("{d} dimensions, powers {a} and {b}"));
+fn the_series_of_the_hybrid_kernel_has_its_exact_values() {
+    for (d, a, b, exact) in [
+        (3, 1, 4, 1185179.6100889352),
+        (3, 3, 2, 9501200.1649995824),
+        (4, 1, 4, 8044.4308277115019),
+        (5, 1, 4, 80.397356449010056),
+        (7, 3, 4, 2001.9920264057397),
+    ] {
+        let value = duchon_small_chi_riesz_series_radial_derivatives(d, a, b, 0.08, 1.5625, 0, 0);
+        assert_near(value[0], exact, 1e-12, format_args!("{d} dimensions, powers {a} and {b}"));
     }
 }
 

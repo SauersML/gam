@@ -19,32 +19,6 @@ pub(crate) fn assert_recovery(
     sd: f64,
     cases: &[(&str, Truth)],
 ) {
-    recover(names, train, probes, sd, None, cases);
-}
-
-/// The same for bases that cannot express the truth: they may miss it by `floor`, and the
-/// band covers the best that they can do.
-#[track_caller]
-pub(crate) fn assert_recovery_within(
-    floor: f64,
-    names: &[&str],
-    train: &[Vec<f64>],
-    probes: &[Vec<f64>],
-    sd: f64,
-    cases: &[(&str, Truth)],
-) {
-    recover(names, train, probes, sd, Some(floor), cases);
-}
-
-#[track_caller]
-fn recover(
-    names: &[&str],
-    train: &[Vec<f64>],
-    probes: &[Vec<f64>],
-    sd: f64,
-    floor: Option<f64>,
-    cases: &[(&str, Truth)],
-) {
     let alpha = FAMILY_WISE_ALPHA / cases.len() as f64;
     let covariates: Vec<Vec<f64>> =
         (0..names.len()).map(|j| train.iter().map(|row| row[j]).collect()).collect();
@@ -64,11 +38,11 @@ fn recover(
         let scored = fit_and_score(formula, &data, &at, &expected, &signal, alpha);
         let scored = scored.and_then(|score| {
             // A basis built wrongly is a poor one: its best can be far from the truth.
-            if score.floor > floor.unwrap_or(score.error) {
+            if score.floor > score.error {
                 return Err(format!("the basis cannot express the truth: {score}"));
             }
             // A band that is much too wide covers everything.
-            if score.rmse > sd + floor.unwrap_or(0.0) {
+            if score.rmse > sd {
                 return Err(format!("the fit is further from the truth than a row: {score}"));
             }
             Ok(())

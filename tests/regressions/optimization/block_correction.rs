@@ -153,6 +153,8 @@ fn its_admission_does_not_depend_on_the_start_1082() {
         }
         let data = dataset(&[("x", &x), ("z", &z), ("y", &y)]);
         let problem = Problem::from_formula(formula, &data, "poisson").firth(false);
+        let (_, correction) = problem.audited_cost(&problem.everywhere(-6.0));
+        assert!(correction.is_some(), "`{formula}` is not skewed at the start -6");
         let [low, high] = [-6.0, 3.0].map(|start| problem.fit_from(start));
         let rule = |fit: &Optimum| {
             fit.correction.as_ref().map(|c| (c.axis_orders.clone(), c.block_cols.clone()))

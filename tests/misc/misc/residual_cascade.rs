@@ -210,9 +210,11 @@ fn a_saved_cascade_predicts_the_same_and_is_checked() {
         assert!((before.1 - after.1).abs() <= 1e-9 * (1.0 + before.1.abs()), "{point:?}");
     }
     let spoil: [(&str, fn(&mut ResidualCascadeState)); 5] = [
-        ("a coefficient is missing", |state| drop(state.coeff.pop())),
+        ("a coefficient is missing", |state| state.coeff.truncate(state.coeff.len() - 1)),
         ("the variance is negative", |state| state.sigma2 = -1.0),
-        ("an entry of the factor is missing", |state| drop(state.predict_chol.pop())),
+        ("an entry of the factor is missing", |state| {
+            state.predict_chol.truncate(state.predict_chol.len() - 1);
+        }),
         ("the order is too high", |state| state.sobolev_s = 10.0),
         ("a pivot is zero", |state| state.predict_chol[0] = 0.0),
     ];

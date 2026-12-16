@@ -18,6 +18,7 @@ fn labels(classes: &[usize], names: [&str; 3]) -> Vec<String> {
 }
 
 fn fit(formula: &str, columns: &[Column]) -> MultinomialSavedModel {
+    gam::init_parallelism();
     let (data, config) = (table(columns), FitConfig::default());
     fit_penalized_multinomial_formula(&MultinomialFitRequest::new(&data, formula, &config))
         .expect("a multinomial fit")

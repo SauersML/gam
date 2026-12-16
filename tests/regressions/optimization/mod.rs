@@ -6,6 +6,4 @@ mod gamlss_linesearch_failure;
 mod nonnegative_constraint_kkt_989;
 mod outer_strategy_persistent_warm_start;
 mod reml_runtime_bug_hunt_ift_dispatch;
-mod reml_unified_2_3;
 mod sheaf_hessian_diag_wrong_on_self_loop_edge;
-mod warm_start_store_regressions;

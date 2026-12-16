@@ -122,6 +122,7 @@ fn a_location_scale_law_is_certified_on_its_gaussian_residual_2926() {
 /// there too (#2985).
 #[test]
 fn the_closed_form_is_certified_with_more_scores_2985() {
+    gam::init_parallelism();
     let data = rows(4_000, 2985, |_| Law::normal(), |x| -0.3 + 0.4 * x[0]);
     let [with, without] = [with_more_scores(), plain()].map(|settings| {
         let fit = fit("y ~ x1", &data, &settings);

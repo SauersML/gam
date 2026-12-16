@@ -29,6 +29,7 @@ fn the_code_of_an_event_is_a_small_integer() {
 /// rate of a cause is its number of events for each row.
 #[test]
 fn each_cause_gets_its_own_rate_1025() {
+    gam::init_parallelism();
     let tables: [(usize, &[usize]); 4] =
         [(900, &[117]), (1000, &[120, 70]), (1200, &[96, 60, 36]), (1200, &[180, 96])];
     for (n, counts) in tables {

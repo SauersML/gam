@@ -377,6 +377,7 @@ fn location_scale_predictive_interval_covers_new_observation_at_nominal() {
 fn two_class_fit(
     rng: &mut CalibrationRng,
 ) -> (MultinomialSavedModel, impl Fn(f64) -> f64 + use<>) {
+    gam::init_parallelism();
     let eta = smooth(rng, -0.3..0.3, 0.5..1.0, 0.7..1.4);
     let row = |x: f64| {
         let label = if rng.unit() < logistic(eta(x)) { "hi" } else { "lo" };

@@ -7,7 +7,8 @@ use gam::estimate::outer_eval_capture::{
     QuadratureMarginalAudit, enable_rho_outer_audit, take_rho_outer_audit,
 };
 use gam::estimate::{
-    ExternalOptimOptions, evaluate_externalcost, evaluate_externalgradient,
+    ExternalJointHyperEvaluator, ExternalOptimOptions, evaluate_externalcost,
+    evaluate_externalgradient,
     optimize_external_designwith_heuristic_log_lambdas,
 };
 use gam::matrix::DesignMatrix;
@@ -16,6 +17,7 @@ use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use gam::{FitRequest, materialize};
 use gam_problem::estimation_error::EstimationError;
 use ndarray::{Array1, Array2};
+use std::time::Instant;
 
 pub(crate) struct Problem {
     x: DesignMatrix,
@@ -109,6 +111,39 @@ impl Problem {
         )
     }
 
+    /// The least number of seconds for a value of the criterion at one of the `points`, for an
+    /// evaluator that has seen the design before.
+    pub(crate) fn seconds_per_value(&self, points: &[Vec<f64>]) -> f64 {
+        let mut evaluator = ExternalJointHyperEvaluator::new(
+            self.y.view(),
+            self.weights.view(),
+            &self.x,
+            self.offset.view(),
+            &self.penalties,
+            &self.options,
+            "values over ρ",
+        )
+        .expect("the evaluator");
+        let mut seconds = |rho: &[f64]| {
+            let start = Instant::now();
+            let value = evaluator.evaluate_cost_only(
+                &self.x,
+                &self.penalties,
+                &self.options.nullspace_dims,
+                self.options.linear_constraints.clone(),
+                &Array1::from(rho.to_vec()),
+                self.penalties.len(),
+                None,
+                "a value over ρ",
+                Some(0),
+            );
+            assert!(value.expect("the criterion").is_finite());
+            start.elapsed().as_secs_f64()
+        };
+        seconds(&self.everywhere(0.0));
+        points.iter().map(|rho| seconds(rho)).fold(f64::INFINITY, f64::min)
+    }
+
     /// The criterion, and the block correction in it if there is one.
     #[track_caller]
     pub(crate) fn audited_cost(&self, rho: &[f64]) -> (f64, Option<QuadratureMarginalAudit>) {
@@ -165,6 +200,11 @@ impl Problem {
         );
     }
 
+    /// The point with the same `ρ` in every coordinate.
+    pub(crate) fn everywhere(&self, rho: f64) -> Vec<f64> {
+        vec![rho; self.penalties.len()]
+    }
+
     /// Search from `ρ = start` in every coordinate, without the inference after it.
     #[track_caller]
     pub(crate) fn fit_from(&self, start: f64) -> Optimum {
@@ -181,7 +221,7 @@ impl Problem {
             self.x.clone(),
             self.offset.view(),
             self.penalties.clone(),
-            Some(&vec![start; self.penalties.len()]),
+            Some(&self.everywhere(start)),
             &options,
         )
         .expect("the outer search");

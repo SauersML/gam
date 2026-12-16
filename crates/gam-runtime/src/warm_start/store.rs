@@ -2076,6 +2076,7 @@ mod tests {
             store
                 .save(&key, &payload, Some(i as f64), None, EntryKind::Checkpoint)
                 .unwrap();
+            store.lookup(&keys[0]).unwrap();
         }
         // Walk the store root and confirm total bytes is bounded.
         let mut total = 0u64;
@@ -2091,8 +2092,9 @@ mod tests {
             total <= 8 * 1024,
             "eviction failed to bound size (got {total})"
         );
-        // Earliest keys must have been evicted; latest survive.
-        assert!(store.lookup(&keys[0]).unwrap().is_none());
+        // Earliest keys must have been evicted, except the one that was hit; latest survive.
+        assert!(store.lookup(&keys[0]).unwrap().is_some());
+        assert!(store.lookup(&keys[1]).unwrap().is_none());
         assert!(store.lookup(keys.last().unwrap()).unwrap().is_some());
     }
 
