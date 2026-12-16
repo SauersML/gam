@@ -73,6 +73,12 @@ impl UnifiedFitResult {
     /// The conditional law is the saved one, at `Vb` and what the fit added to it. The
     /// smoothing-corrected one is that posterior at `C` more, by the call the fit published its
     /// covariance with.
+    ///
+    /// What the fit added is there as published only in the directions its active bounds leave free.
+    /// The exact law would be the mixture of the truncated laws over the error of the added part, and
+    /// one truncated normal is narrower. For a coefficient centred on its bound, of variance one and
+    /// with `d` added, its standard deviation is 0.613 where the exact one is 0.643 at `d = 0.25`, and
+    /// 0.641 against 0.767 at `d = 1`.
     pub fn constrained_law(
         &self,
         mode: InferenceCovarianceMode,

@@ -153,10 +153,10 @@ fn shift_from_mode(
 /// The displacement at which `gradient`, that of the averaged log posterior, vanishes, found by
 /// steps of the `covariance` at the mode.
 ///
-/// The steps close in on the centre while the averaged curvature is less than twice the mode's.
-/// Where it is more, a normal of the mode's covariance is too narrow for the posterior and an
-/// average over it is no estimate, so a step that lies within the posterior's own spread and does
-/// not close in ends the search.
+/// The averaged curvature can be many times the mode's, where a level has no events, or a fraction
+/// of it. The length of a step is therefore the inverse curvature that the one before it showed.
+/// Where the averaged log posterior is concave a step that is short enough always closes in, so a
+/// centre that exists is found.
 fn shift_to_center(
     coefficients: usize,
     gradient: impl Fn(&Array1<f64>) -> Result<Array1<f64>, EstimationError>,
@@ -165,30 +165,38 @@ fn shift_to_center(
     let step_at = |shift: &Array1<f64>| {
         let gradient = gradient(shift)?;
         let step = covariance(&gradient)?;
-        let distance = gradient.dot(&step).sqrt();
-        if !distance.is_finite() {
+        let square = gradient.dot(&step);
+        if !square.is_finite() {
             crate::bail_invalid_estim!("the averaged log posterior is not finite");
         }
-        Ok((step, distance))
+        Ok((gradient, step, square.max(0.0).sqrt()))
     };
     let mut shift = Array1::<f64>::zeros(coefficients);
-    let (mut step, mut distance) =
+    let (mut slope, mut step, mut distance) =
         step_at(&shift).map_err(|error: EstimationError| error.to_string())?;
+    let mut length = 1.0;
     while distance > SETTLED {
-        let mut length = 1.0;
-        (shift, step, distance) = loop {
-            let trial = &shift + &(&step * length);
-            match step_at(&trial) {
-                Ok((next, left)) if left < distance => break (trial, next, left),
-                Ok(_) if length * distance < 1.0 => {
-                    return Err("the posterior is too far from normal".to_string());
+        let trial = &shift + &(&step * length);
+        match step_at(&trial) {
+            Ok((next_slope, next_step, left)) if left < distance => {
+                let kept = slope.dot(&next_step);
+                let lost = distance * distance - kept;
+                let change = lost - kept + left * left;
+                if lost > 0.0 && change > 0.0 {
+                    length *= lost / change;
                 }
-                Err(error) if length * distance < SETTLED => return Err(error.to_string()),
-                _ => length *= 0.5,
+                (shift, slope, step, distance) = (trial, next_slope, next_step, left);
             }
-        };
+            refused if length * distance < SETTLED * SETTLED => {
+                return Err(match refused {
+                    Ok(_) => "the averaged log posterior has no maximum near the mode".to_string(),
+                    Err(error) => error.to_string(),
+                });
+            }
+            _ => length *= 0.5,
+        }
     }
-    Ok(shift + step)
+    Ok(shift + step * length)
 }
 
 /// The posterior law of every row's linear predictor around a centre, as nodes at which all rows
@@ -307,16 +315,43 @@ mod tests {
         }
     }
 
-    /// A curvature of three times the mode's: every step overshoots, and none is a centre.
+    /// Whole steps of the mode's covariance overshoot from twice its curvature on.
     #[test]
-    fn a_posterior_narrower_than_its_normal_has_no_centre() {
+    fn a_centre_is_found_at_any_curvature_and_refused_without_one() {
         let steps = |curvature: f64| {
             shift_to_center(1, |at| Ok(at.mapv(|at| 0.5 - curvature * at)), |step| Ok(step.clone()))
         };
-        let shift = steps(1.8).expect("a centre");
-        assert!((shift[0] - 0.5 / 1.8).abs() < SETTLED, "{shift}");
-        let reason = steps(3.0).expect_err("no centre");
-        assert!(reason.contains("too far from normal"), "{reason}");
+        for curvature in [0.01, 1.8, 3.0, 1e4] {
+            let shift = steps(curvature).expect("a centre")[0];
+            assert!((shift * curvature / 0.5 - 1.0).abs() < 1e-2, "{shift} at {curvature}");
+        }
+        let reason = steps(0.0).expect_err("no centre");
+        assert!(reason.contains("no maximum"), "{reason}");
+    }
+
+    /// Three rows of zero counts under a wide normal prior: at the mode the average is a million,
+    /// at the centre 0.033, and over the posterior itself 0.019.
+    #[test]
+    fn a_level_without_events_has_a_centre() {
+        let (rows, precision) = (3.0, 1.0 / 225.0);
+        let slope = |eta: f64, mean: f64| -rows * mean - precision * eta;
+        let mut mode = 0.0_f64;
+        for _ in 0..200 {
+            mode += slope(mode, mode.exp()) / (rows * mode.exp() + precision);
+        }
+        let variance = 1.0 / (rows * mode.exp() + precision);
+        let law = RowLaw::new(row(variance.sqrt()), EtaFeasibility::Unrestricted);
+        let averaged = |shift: f64| {
+            law.average(&row(mode + shift), |eta| Ok(eta.mapv(f64::exp))).expect("an average")[0]
+        };
+        let shift = shift_to_center(
+            1,
+            |shift| Ok(row(slope(mode + shift[0], averaged(shift[0])))),
+            |gradient| Ok(gradient * variance),
+        )
+        .expect("a centre")[0];
+        assert!(averaged(0.0) > 1e6, "{}", averaged(0.0));
+        assert!((averaged(shift) / 0.0332 - 1.0).abs() < 1e-2, "{}", averaged(shift));
     }
 
     /// Outside the domain a step is shortened, and it never ends there.

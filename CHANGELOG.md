@@ -8,9 +8,10 @@
   mean zero. The coefficients, `linear_predictor` and `mean_plugin` do not change.
   - Single predictions do not come closer to the true risk. In the same fits the 95% bands cover it in
     90% of the rows, where they covered it in 93%, and the log loss rises by 0.003.
-  - With one or two events there may be no such centre. The prediction then refuses and names the
-    events, as in "no posterior mean can be computed from 1 event in 50 rows". One such model had
-    predicted 7e37 events. The fit itself and its summary are still available.
+  - With one or two events the mean of a row may be known to no better than a factor of 3000 either
+    way. The prediction then refuses and names the events, as in "no posterior mean can be computed
+    from 1 event in 50 rows". One such model had predicted 7e37 events. The fit itself and its summary
+    are still available.
 
 - **The band of a constrained fit uses the covariance the fit reports.** An expectile fit reports a
   sandwich covariance, and a marginal-slope fit adds the uncertainty of its estimated score. With a
