@@ -19,6 +19,10 @@
   accurate in 2-D. It now keeps its own basis at every size. At n = 525,000 the 3-D fit takes 12
   minutes and 19 GB, and the 2-D fit 14 s instead of 50 s.
 
+- **`matern(x1, x2, x3)` fits past about 20,000 rows.** It was refused with "Indefinite penalty
+  matrix". The symmetric eigensolver lost accuracy on matrices with small entries and returned a
+  negative eigenvalue for a positive definite penalty. Every matrix is now decomposed at unit scale.
+
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`
