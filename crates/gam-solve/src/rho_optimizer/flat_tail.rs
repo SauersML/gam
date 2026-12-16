@@ -28,7 +28,8 @@ use ndarray::Array1;
 pub(super) enum FlatTail {
     /// The point's own model shows a minimum in every coordinate, so nothing was evaluated.
     Settled,
-    /// The criterion does not fall along the coordinates that walked.
+    /// The criterion does not fall along the coordinates that walked, or by no more than its
+    /// values can be trusted to.
     Minimum,
     /// The lowest state on either way; its value is lower than the point's own by more than
     /// the dominance band and the errors both values were computed with.
@@ -55,8 +56,8 @@ pub(super) enum FlatTail {
 /// where a slope first shows. A slope below the rounding of the criterion counts as that.
 ///
 /// A trial the criterion refuses says nothing about the point. Where several coordinates
-/// moved, each then walks alone, so one that leads to a refusal does not hide the others;
-/// a coordinate refused alone ends that way.
+/// moved, each half of them then walks by itself, and so on, so one that leads to a refusal
+/// does not hide the others; a coordinate refused alone ends that way.
 ///
 /// Towards either end the penalized Hessian can lose its condition, and the criterion is then
 /// computed with an error far above the band `b`. A trial is lower only by what exceeds `b`
@@ -111,7 +112,8 @@ pub(super) fn walk_tails(
                     Err(error) if error.is_fatal_outer_evaluation() => return Err(error),
                     _ => {
                         if walking.len() > 1 {
-                            groups.extend(walking.iter().map(|&alone| vec![alone]));
+                            let half = walking.len().div_ceil(2);
+                            groups.extend(walking.chunks(half).map(<[_]>::to_vec));
                         }
                         log::info!(
                             "[CERTIFICATE] {context}: the walk along the smoothing parameters \
@@ -133,9 +135,16 @@ pub(super) fn walk_tails(
                 let error = outer_value_band(config, eval.cost, Some(&evidence));
                 let (floor, floor_error) =
                     lowest.as_ref().map_or((value, own_error), |&(_, value, error)| (value, error));
-                let band = outer_dominance_band(config, floor, eval.cost) + floor_error + error;
-                if floor - eval.cost > band {
+                let (fall, errors) = (floor - eval.cost, floor_error + error);
+                let band = outer_dominance_band(config, floor, eval.cost);
+                if fall > band + errors {
                     lowest = Some((trial, eval.cost, error));
+                } else if fall > band {
+                    log::info!(
+                        "[CERTIFICATE] {context}: {reach:.1} e-folds along {walking:?} the \
+                         criterion is {fall:.6e} lower, but its values carry errors of up to \
+                         {errors:.6e}, so the fall is not counted"
+                    );
                 }
             }
         }

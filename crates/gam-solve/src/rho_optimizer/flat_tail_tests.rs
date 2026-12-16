@@ -27,12 +27,12 @@ fn contrast(rho: f64, estimate_sq: f64, variance: f64) -> (f64, f64, f64) {
 
 /// Hand `run` the sum of `contrasts` (`θ̂²` and `s²` of each) on `rows` observations, started
 /// from `start`, and return its answer with the number of derivative evaluations. The
-/// criterion refuses the points where `refuses` holds.
+/// criterion refuses the points where `refuses` holds, and none without it.
 fn on_contrasts<R>(
     contrasts: Vec<(f64, f64)>,
     rows: usize,
     start: Array1<f64>,
-    refuses: fn(&Array1<f64>) -> bool,
+    refuses: Option<fn(&Array1<f64>) -> bool>,
     run: impl FnOnce(&OuterProblem, &mut dyn OuterObjective) -> R,
 ) -> (R, usize) {
     let dim = contrasts.len();
@@ -56,7 +56,7 @@ fn on_contrasts<R>(
         },
         move |evaluations: &mut usize, rho: &Array1<f64>| {
             *evaluations += 1;
-            if refuses(rho) {
+            if refuses.is_some_and(|refuses| refuses(rho)) {
                 return Ok(OuterEval::infeasible(rho.len()));
             }
             let terms = terms(rho);
@@ -82,7 +82,7 @@ fn search(
     rows: usize,
     start: Array1<f64>,
 ) -> (Result<CertifiedOuterResult, EstimationError>, usize) {
-    on_contrasts(contrasts, rows, start, |_| false, |problem, obj| {
+    on_contrasts(contrasts, rows, start, None, |problem, obj| {
         problem.run_certified(obj, "penalized contrast")
     })
 }
@@ -92,7 +92,7 @@ fn search(
 fn one_look(
     contrasts: Vec<(f64, f64)>,
     start: Array1<f64>,
-    refuses: fn(&Array1<f64>) -> bool,
+    refuses: Option<fn(&Array1<f64>) -> bool>,
 ) -> Option<(Array1<f64>, f64)> {
     on_contrasts(contrasts, 100_000, start.clone(), refuses, |problem, obj| {
         let at_start = obj
@@ -183,7 +183,7 @@ fn a_level_tail_the_criterion_rises_from_stays_an_optimum() {
 #[test]
 fn a_small_gain_on_one_tail_does_not_hide_a_large_one_on_another() {
     let contrasts = vec![(5.0e-4, 1.0e-3), (4.0e5, 100.0)];
-    let (rho, fall) = one_look(contrasts, array![15.3, 28.0], |_| false).expect("a fall");
+    let (rho, fall) = one_look(contrasts, array![15.3, 28.0], None).expect("a fall");
     let minimum = -(4.0e5_f64 - 100.0).ln();
     assert!(
         fall > 1900.0 && (rho[1] - minimum).abs() < 6.0,
@@ -196,7 +196,7 @@ fn a_small_gain_on_one_tail_does_not_hide_a_large_one_on_another() {
 #[test]
 fn a_refused_trial_does_not_hide_the_fall_along_another_coordinate() {
     let contrasts = vec![(5.0e-4, 1.0e-3), (4.0, 1.0e-3)];
-    let look = one_look(contrasts, array![28.0, 28.0], |rho| rho[0] != 28.0);
+    let look = one_look(contrasts, array![28.0, 28.0], Some(|rho| rho[0] != 28.0));
     let (rho, fall) = look.expect("a fall");
     assert!(fall > 1900.0 && rho[0] == 28.0, "lowest state rho={rho:?}, {fall} below the start");
 }
@@ -209,7 +209,9 @@ fn a_fall_within_the_error_of_its_values_is_not_a_fall() {
         let source = InnerResidualSource::InnerGradient;
         record_certificate_inner_residual(InnerResidualCharge { energy, source });
     }
-    let look = |errs| one_look(vec![(4.0, 1.0e-3)], array![28.0], errs);
+    let look = |errs: fn(&Array1<f64>) -> bool| {
+        one_look(vec![(4.0, 1.0e-3)], array![28.0], Some(errs))
+    };
     let sharp = look(|_| {
         known_to(10.0);
         false
