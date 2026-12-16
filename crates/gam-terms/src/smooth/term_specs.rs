@@ -5543,12 +5543,7 @@ pub(crate) fn normalize_penalty_in_constrained_space(
         &matrix,
         "constrained-space penalty normalization",
     )?;
-    let c = matrix.iter().map(|v| v * v).sum::<f64>().sqrt();
-    if c.is_finite() && c > 0.0 {
-        Ok((matrix.mapv(|v| v / c), c))
-    } else {
-        Ok((matrix, 1.0))
-    }
+    Ok(crate::basis::normalize_penalty(&matrix))
 }
 
 pub(crate) fn tensor_product_design_from_sparse_marginals(

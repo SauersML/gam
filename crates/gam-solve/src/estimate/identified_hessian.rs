@@ -511,6 +511,8 @@ impl HessianSpectrumBounds {
             lower -= rows;
             upper += rows;
         }
+        // `hi` is finite and its product with an entry overflows.
+        upper_unbounded |= upper.iter().any(|entry| !entry.is_finite());
         let lower_charge = lo.abs() * residual;
         let upper_charge = hi * residual;
         let mut symmetric = hessian.clone();
@@ -1783,5 +1785,45 @@ mod tests {
             );
         }
         certify_at_identified_rank(&[1.0, 0.2], 0, &bounds_for(0.2, 0.3, None)).unwrap_err();
+    }
+
+    /// #3113: a step whose first-order motion is twice the weight leaves a logistic direction with
+    /// `e^{−2}` of its curvature, so the rank stays 2. An observed weight can move that far, and the
+    /// same numbers refuse. So does a motion whose `e^m` is finite and overflows in the product with
+    /// the weight.
+    #[test]
+    fn an_expected_information_weight_does_not_pass_zero_3113() {
+        let certify = |spectrum: [f64; 2], relative_motion: [f64; 2], fisher: bool| {
+            let weights = array![spectrum[0], spectrum[1]];
+            let factor = array![(-relative_motion[0]).exp(), (-relative_motion[1]).exp()];
+            let reach = [&weights * &factor, weights.clone(), weights.clone()];
+            let motion = HessianSpectrumMotion::over_weights(
+                weights.view(),
+                (&weights * &array![relative_motion[0], relative_motion[1]]).view(),
+                fisher.then_some(&reach),
+                |mass| Ok(Array2::from_diag(mass)),
+            )
+            .unwrap();
+            let bounds = HessianSpectrumBounds::over_reach(
+                &diagonal(&spectrum),
+                &diagonal(&[0.0, 0.0]),
+                [(0..2, diagonal_root(&[0.0, 0.0]))],
+                array![0.0].view(),
+                array![0.0].view(),
+                motion,
+            )
+            .unwrap();
+            certify_at_identified_rank(&spectrum, 0, &bounds)
+        };
+        assert_eq!(certify([1.0, 0.1], [0.5, 2.0], true).unwrap().0, 2);
+        for refused in [
+            certify([1.0, 0.1], [0.5, 2.0], false),
+            certify([1e3, 1e2], [705.0, 705.0], true),
+        ] {
+            assert!(matches!(
+                refused,
+                Err(EstimationError::IdentifiedRankNotLocallyConstant { rank: 2, .. })
+            ));
+        }
     }
 }

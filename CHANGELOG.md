@@ -443,9 +443,28 @@
 - **A Gaussian response without noise is fitted, not refused.** Where the smooths reproduce the
   response to its last digits, the search for the smoothing parameters kept gaining from digits that
   are only rounding and ended without an optimum. A residual sum of squares below 1e-8 of what the
-  penalized terms have to explain now counts as an exact fit. An offset is left out of that measure,
-  so a large one no longer flattens the smooth beside it. A steep trend does count, inside `s(x)` or
-  as a linear term, which has a penalty by default, so very small detail beside it can be lost.
+  smooths have to explain now counts as an exact fit. An offset and the trend of a linear term are
+  left out of that measure, so a large one no longer flattens the smooth beside it. A steep trend
+  inside `s(x)` and large differences between the levels of a factor or random effect do count, so
+  very small detail beside them can be lost.
+
+- **A fit is no longer refused with "composite partition breakpoints are not strictly increasing".** The
+  correction for a skewed posterior splits its integral into cells, and may put a border so close to
+  zero that one minus it rounds to one. A check then rejected the split that the same rule had just
+  chosen, and the fit ended with an error. A binomial fit with a cauchit link did so.
+
+- **A fit is no longer refused because a row's weight might pass zero** (gam#3113).
+  At its end a fit has to show that the model keeps its rank over the last uncertainty in the
+  smoothing parameters. That check let each row's curvature weight move along a straight line, and a
+  long step took it below zero, which no logit or Poisson weight can reach. The check now reads the
+  weight itself at both ends of the step, for every link.
+
+- **Fits with many zeros or a flexible link are no longer refused for one distant integration node.**
+  The correction for a skewed posterior looks at points far from the best fit. At a linear predictor
+  beyond 700, a log link had no curvature there, and a beta-logistic or sinh-arcsinh link divided by
+  a probability that had become zero, so Tweedie and beta-logistic fits ended with an error. The
+  curvature now comes from formulas that hold at any distance.
+
 - **A constrained fit is no longer refused because its likelihood curves the wrong way across a
   binding constraint** (gam#3173). A monotone warp or a marginal-slope fit can sit on a constraint
   that only its multiplier holds: the curvature along the constraint's normal is negative. Below
