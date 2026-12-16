@@ -2492,6 +2492,39 @@ mod tests {
         }
     }
 
+    /// The rows of one design share a ladder of quadrature rules, and sharing it changes no row.
+    #[test]
+    fn rows_of_one_design_integrate_as_single_rows_do() {
+        let coefficients = array![[1.1, -0.6]];
+        let covariance = array![[3.0, 0.7], [0.7, 1.8]];
+        let moments = |design: Array2<f64>| {
+            integrate_multinomial_design_moments(
+                coefficients.view(),
+                covariance.view(),
+                design.view(),
+                &control(2.0e-9),
+            )
+            .expect("wide two-logit posterior")
+        };
+        let design = [1.0, -0.4, 1.0, 1.7];
+        let together = moments(Array2::from_shape_fn((design.len(), 1), |(row, _)| design[row]));
+        for (row, &x) in design.iter().enumerate() {
+            let alone = moments(array![[x]]);
+            for class in 0..3 {
+                let label = format!("row {row}, class {class}");
+                let (mean, deviation) =
+                    (&together.class_mean, &together.class_standard_deviation);
+                assert_close(mean[[row, class]], alone.class_mean[[0, class]], 2.0e-14, &label);
+                assert_close(
+                    deviation[[row, class]],
+                    alone.class_standard_deviation[[0, class]],
+                    2.0e-14,
+                    &label,
+                );
+            }
+        }
+    }
+
     #[test]
     fn zero_covariance_is_exact_softmax_point_mass() {
         let active_mean = Array1::from_vec(vec![0.7, -0.4]);

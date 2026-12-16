@@ -34,11 +34,6 @@ cudarc.workspace = true
 gam-workspace-hack = { path = "../gam-workspace-hack" }
 approx = "0.5.1"
 gam-linalg-test-support = { path = "../gam-linalg-test-support" }
-# Test-only utilities used by the in-crate `#[cfg(test)]` suites carved out of
-# the root `gam` crate (#1521): `num-dual` for the autodiff jet cross-checks in
-# `reml::objective` tests, `rand` for deterministic synthetic designs, and
-# `tempfile` for the cache-session round-trip tests. Versions track the root
-# workspace crate so the carved tests compile against the same APIs.
 num-dual = "0.14.1"
 rand = "0.10.1"
 rand_distr = "0.6.0"

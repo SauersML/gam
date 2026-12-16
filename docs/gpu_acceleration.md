@@ -54,7 +54,7 @@ writes the symmetric row Hessian back to host-pinned storage.
 CUDA is not behind a Cargo feature gate in this crate; `cudarc` is linked with `fallback-dynamic-loading`, and the typed `GpuRuntime::availability()` cache probes lazily at runtime whether CUDA is available, absent, or faulted. The probe also discovers every usable CUDA device into a pool (`crates/gam-gpu/src/pool.rs`, `scatter_batched` / `balanced_partition`), so multi-GPU work is fanned across devices by score.
 
 ```toml
-cudarc = { version = "0.19.6", default-features = false, features = ["std", "driver", "runtime", "nvrtc", "cublas", "cublaslt", "cusparse", "cusolver", "cusolvermg", "curand", "nvtx", "cupti", "fallback-dynamic-loading", "cuda-12080"] }
+cudarc = { version = "0.19.8", default-features = false, features = ["std", "driver", "runtime", "nvrtc", "cublas", "cusolver", "fallback-dynamic-loading", "cuda-12000"] }
 ```
 
 The runtime policy switch is:
