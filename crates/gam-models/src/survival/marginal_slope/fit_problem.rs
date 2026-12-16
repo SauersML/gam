@@ -3,7 +3,11 @@
 //! every solve of it is built from.
 
 use super::*;
-use crate::bms::{CrossBlockIdentifiabilityWarning, DeviationPrepared, EmpiricalZGrid, LatentMeasureCalibration, LatentMeasureKind};
+use crate::bms::pilot_total_jacobian::BmsCalibratedPilot;
+use crate::bms::{
+    CrossBlockIdentifiabilityWarning, DeviationPrepared, EmpiricalZGrid, LatentMeasureCalibration,
+    LatentMeasureKind,
+};
 use crate::fit_orchestration::FitFailure;
 use crate::fit_orchestration::drivers::{
     joint_rho_resolvability_domain, penalized_block_rho_domain,
@@ -218,71 +222,131 @@ pub(super) struct ExtraBlocks {
     pub(super) dropped: Vec<CrossBlockIdentifiabilityWarning>,
 }
 
-/// The one-step pilot's reading of the training rows, which the extra blocks are
-/// orthogonalised at.
-struct PilotGeometry<'a> {
-    /// `[time_exit | marginal]`.
-    location_anchor: &'a DesignMatrix,
-    slope_design: &'a DesignMatrix,
+/// The rows the extra blocks are judged at: the rigid model calibrated at the
+/// one-step pilot. A flex coefficient moves `η₁` directly and through the row's
+/// intercept, which averages the basis over the latent law, so every block enters
+/// with its total `∂η₁/∂β` (gam#3320). On raw basis values a straight-line part of a
+/// deviation counts as new, though it is a change of the slope.
+pub(super) struct FlexPilot<'a> {
+    calibrated: BmsCalibratedPilot<'a>,
     z_primary: &'a Array1<f64>,
-    eta: &'a Array1<f64>,
-    /// The row curvature in `η₁` at `eta`. Orthogonality has to hold in the metric
-    /// the joint Hessian has; in the plain sample-weight metric the blocks keep a
-    /// near-null alias direction that a small λ lets run away.
+    /// `∂η₁/∂β` of `[time_exit | marginal]`, of the slope block and then of the
+    /// score warp.
+    anchors: Vec<Array2<f64>>,
+    /// The row curvature in `η₁`. Orthogonality has to hold in the metric the joint
+    /// Hessian has; in the plain sample-weight metric the blocks keep a near-null
+    /// alias direction that a small λ lets run away.
     row_metric: Array1<f64>,
 }
 
-impl ExtraBlocks {
-    fn prepare(
+impl<'a> FlexPilot<'a> {
+    pub(super) fn new(
         spec: &SurvivalMarginalSlopeTermSpec,
-        pilot: &PilotGeometry<'_>,
+        latent_measure: &'a LatentMeasureKind,
+        z_primary: &'a Array1<f64>,
+        rigid: &NonRigidPilot,
+        [location, slope]: [&DesignMatrix; 2],
+        probit_scale: f64,
+    ) -> Result<Self, String> {
+        let calibrated = BmsCalibratedPilot::calibrated(
+            latent_measure,
+            &spec.base_link,
+            probit_scale,
+            z_primary,
+            &rigid.marginal_index,
+            &rigid.slope * probit_scale,
+        )?;
+        Ok(Self {
+            anchors: vec![
+                calibrated.marginal_jacobian(location)?,
+                calibrated.slope_jacobian(slope)?,
+            ],
+            row_metric: survival_pilot_irls_row_metric_at_eta(
+                &calibrated.eta,
+                &spec.weights,
+                &spec.event_target,
+            )?,
+            calibrated,
+            z_primary,
+        })
+    }
+}
+
+impl ExtraBlocks {
+    pub(super) fn prepare(
+        spec: &SurvivalMarginalSlopeTermSpec,
+        mut pilot: FlexPilot<'_>,
     ) -> Result<Self, FitFailure> {
-        let mut dropped = Vec::new();
-        // The scalar warp is orthogonalised before it is striped over the scores, so
-        // every stripe carries the same residual basis.
-        let score_warp = spec
-            .score_warp
-            .as_ref()
-            .map(|config| -> Result<PerZScoreWarpPrepared, FitFailure> {
-                let mut base = build_score_warp_deviation_block_from_seed(pilot.z_primary, config)
-                    .map_err(crate::gamlss::wiggle_basis_failure)?;
-                dropped.extend(pilot.orthogonalize(
-                    "score_warp",
-                    &mut base,
-                    pilot.z_primary,
-                    config,
-                    &[],
-                )?);
-                stripe_score_warp_across_z_coords(base.block, base.runtime, &spec.z)
-                    .map_err(FitFailure::invariant)
-            })
-            .transpose()?;
-        let link_dev = spec
-            .link_dev
-            .as_ref()
-            .map(|config| -> Result<DeviationPrepared, FitFailure> {
-                let mut prepared = build_link_deviation_block_from_knots_design_seed_and_weights(
-                    &padded_deviation_seed(pilot.eta, 1.0, 0.5),
-                    pilot.eta,
-                    config,
-                )
+        let mut extra = Self::default();
+        // The scalar warp is reparameterised before it is striped over the scores, so
+        // every stripe carries the same basis.
+        if let Some(config) = &spec.score_warp {
+            let mut warp = build_score_warp_deviation_block_from_seed(pilot.z_primary, config)
                 .map_err(crate::gamlss::wiggle_basis_failure)?;
-                let warp_basis = score_warp
-                    .as_ref()
-                    .map(|warp| warp.runtime.design(pilot.z_primary))
-                    .transpose()
-                    .map_err(FitFailure::invariant)?;
-                dropped.extend(pilot.orthogonalize(
-                    "link_deviation",
-                    &mut prepared,
-                    pilot.eta,
-                    config,
-                    warp_basis.as_slice(),
-                )?);
-                Ok(prepared)
-            })
-            .transpose()?;
-        Ok(Self { score_warp, link_dev, dropped })
+            let jacobian = pilot
+                .calibrated
+                .score_warp_jacobian(&warp.runtime)
+                .map_err(FitFailure::numerical)?;
+            extra.install("score_warp", &mut warp, config, &jacobian, pilot.z_primary, &pilot)?;
+            pilot.anchors.push(
+                pilot
+                    .calibrated
+                    .score_warp_jacobian(&warp.runtime)
+                    .map_err(FitFailure::numerical)?,
+            );
+            extra.score_warp = Some(
+                stripe_score_warp_across_z_coords(warp.block, warp.runtime, &spec.z)
+                    .map_err(FitFailure::invariant)?,
+            );
+        }
+        if let Some(config) = &spec.link_dev {
+            let argument = pilot.calibrated.link_argument();
+            let mut deviation = build_link_deviation_block_from_knots_design_seed_and_weights(
+                &padded_deviation_seed(argument, 1.0, 0.5),
+                argument,
+                config,
+            )
+            .map_err(crate::gamlss::wiggle_basis_failure)?;
+            let jacobian = pilot
+                .calibrated
+                .link_deviation_jacobian(&deviation.runtime)
+                .map_err(FitFailure::numerical)?;
+            extra.install("link_deviation", &mut deviation, config, &jacobian, argument, &pilot)?;
+            extra.link_dev = Some(deviation);
+        }
+        Ok(extra)
+    }
+
+    /// Reparameterises a flex block onto the directions its anchors do not span. A
+    /// fully aliased block keeps its columns: the identifiability audit of the
+    /// joint design attributes and drops them.
+    fn install(
+        &mut self,
+        candidate_label: &'static str,
+        block: &mut DeviationPrepared,
+        config: &DeviationBlockConfig,
+        jacobian: &Array2<f64>,
+        argument: &Array1<f64>,
+        pilot: &FlexPilot<'_>,
+    ) -> Result<(), FitFailure> {
+        let outcome = install_bms_flex_block_on_total_jacobian(
+            block,
+            config,
+            jacobian,
+            &pilot.anchors,
+            &pilot.row_metric,
+            argument,
+        )
+        .map_err(FitFailure::unclassified)?;
+        if let FlexCompileOutcome::FullyAliased { reason } = outcome {
+            let warp = if pilot.anchors.len() > 2 { "+score_warp" } else { "" };
+            self.dropped.push(CrossBlockIdentifiabilityWarning {
+                candidate_label,
+                anchor_summary: format!("time+marginal+slope{warp}"),
+                reason,
+            });
+        }
+        Ok(())
     }
 
     /// Each block's design and dense penalties, in block order.
@@ -310,48 +374,6 @@ impl ExtraBlocks {
             score_warp_beta: self.score_warp.as_ref().and_then(|_| beta(3)),
             link_dev_beta: self.link_dev.as_ref().and_then(|_| beta(link_dev_block)),
         }
-    }
-}
-
-impl PilotGeometry<'_> {
-    /// Reparameterises a flex block onto the directions its anchors do not span. A
-    /// fully aliased block keeps its columns: the identifiability audit of the
-    /// joint design attributes and drops them. That block is returned.
-    fn orthogonalize(
-        &self,
-        candidate_label: &'static str,
-        block: &mut DeviationPrepared,
-        argument: &Array1<f64>,
-        config: &DeviationBlockConfig,
-        flex_anchors: &[Array2<f64>],
-    ) -> Result<Option<CrossBlockIdentifiabilityWarning>, FitFailure> {
-        let mut anchors = Vec::with_capacity(2 + flex_anchors.len());
-        for design in [self.location_anchor, self.slope_design] {
-            let dense = design
-                .try_to_dense_arc("survival marginal-slope flex anchor")
-                .map_err(FitFailure::input)?;
-            anchors.push(dense.as_ref().clone());
-        }
-        anchors.extend_from_slice(flex_anchors);
-        let basis = block.runtime.design(argument).map_err(FitFailure::unclassified)?;
-        let outcome = install_bms_flex_block_on_total_jacobian(
-            block,
-            config,
-            &basis,
-            &anchors,
-            &self.row_metric,
-            argument,
-        )
-        .map_err(FitFailure::unclassified)?;
-        Ok(match outcome {
-            FlexCompileOutcome::Reparameterised => None,
-            FlexCompileOutcome::FullyAliased { reason } => Some(CrossBlockIdentifiabilityWarning {
-                candidate_label,
-                anchor_summary: "time+marginal+slope".to_string()
-                    + if flex_anchors.is_empty() { "" } else { "+score_warp" },
-                reason,
-            }),
-        })
     }
 }
 
@@ -602,24 +624,20 @@ impl SurvivalFitProblem {
             probit_scale,
         )
         .map_err(FitFailure::numerical)?;
-        let row_metric = survival_pilot_irls_row_metric_at_eta(
-            &pilot.eta1,
-            &spec.weights,
-            &spec.event_target,
-        )
-        .map_err(|e| {
-            FitFailure::numerical(format!("survival cross-block W metric construction: {e}"))
-        })?;
-        let extra = ExtraBlocks::prepare(
-            &spec,
-            &PilotGeometry {
-                location_anchor: &location_anchor,
-                slope_design: &tensored_slope.design,
-                z_primary: &z_primary,
-                eta: &pilot.eta1,
-                row_metric,
-            },
-        )?;
+        let extra = if spec.score_warp.is_some() || spec.link_dev.is_some() {
+            let flex_pilot = FlexPilot::new(
+                &spec,
+                latent.calibration.primary_measure(),
+                &z_primary,
+                &pilot,
+                [&location_anchor, &tensored_slope.design],
+                probit_scale,
+            )
+            .map_err(FitFailure::numerical)?;
+            ExtraBlocks::prepare(&spec, flex_pilot)?
+        } else {
+            ExtraBlocks::default()
+        };
         let time_width = spec.time_block.design_exit.ncols();
         let pilot_coefficients = [
             pilot.location_beta.slice(s![..time_width]).to_owned(),

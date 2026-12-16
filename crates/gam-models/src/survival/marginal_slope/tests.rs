@@ -1140,6 +1140,48 @@ fn flex_gate_spec(score_dim: usize, score_warp: bool) -> SurvivalMarginalSlopeTe
     }
 }
 
+/// On a score with two values a warp only moves the distance between them, which the
+/// slope does already, so the fit drops the warp and names it. A third value is
+/// something the slope cannot follow. Judged on raw basis values, where the slope
+/// block is a column of ones, the first warp counted as new.
+#[test]
+fn a_score_warp_on_a_two_valued_score_is_the_slope_and_is_named() {
+    let dropped = |nodes: &[f64]| {
+        let n = 12 * nodes.len();
+        let spec = SurvivalMarginalSlopeTermSpec {
+            event_target: Array1::from_shape_fn(n, |row| (row % 5 % 2) as f64),
+            weights: Array1::ones(n),
+            z: Array2::from_shape_fn((n, 1), |(row, _)| nodes[row % nodes.len()]),
+            ..flex_gate_spec(1, true)
+        };
+        let grid = crate::bms::EmpiricalZGrid::new(
+            nodes.to_vec(),
+            vec![1.0 / nodes.len() as f64; nodes.len()],
+            "the score's own law",
+        )
+        .expect("grid");
+        let measure = crate::bms::LatentMeasureKind::GlobalEmpirical { grid };
+        let z = spec.z.column(0).to_owned();
+        let time = Array2::from_shape_fn((n, 2), |(row, col)| {
+            if col == 0 { 1.0 } else { row as f64 / n as f64 - 0.5 }
+        });
+        let rigid = NonRigidPilot {
+            marginal_index: time.column(1).mapv(|time| 1.3 * time - 0.2),
+            slope: Array1::from_elem(n, 0.8),
+            location_beta: Array1::zeros(2),
+            slope_beta: Array1::zeros(1),
+        };
+        let designs = [&DesignMatrix::from(time), &DesignMatrix::from(Array2::ones((n, 1)))];
+        let pilot = fit_problem::FlexPilot::new(&spec, &measure, &z, &rigid, designs, 1.0)
+            .expect("the calibrated pilot");
+        let extra = fit_problem::ExtraBlocks::prepare(&spec, pilot).expect("the score warp");
+        assert!(extra.score_warp.is_some());
+        extra.dropped.iter().map(|block| block.candidate_label).collect::<Vec<_>>()
+    };
+    assert_eq!(dropped(&[-1.0, 1.0]), ["score_warp"]);
+    assert!(dropped(&[-1.0, 0.25, 1.0]).is_empty());
+}
+
 /// gam#2948: the anchored-frame gate admits a score-warp flex block on ONE
 /// score, and refuses it on a joint law.
 ///

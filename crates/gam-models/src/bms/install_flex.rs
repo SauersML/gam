@@ -237,8 +237,7 @@ fn rebuild_reparameterised_block(
 /// so a basis carrying a per-row anchor subtraction would not be the function
 /// the objective evaluates. Identifiability of the kept directions against the
 /// anchors is the audit's rank statement, not a subtraction. The survival
-/// marginal-slope rows read the basis the same way; that family passes the
-/// basis at the pilot's own arguments as the Jacobian.
+/// marginal-slope rows read the basis the same way, at their exit index.
 ///
 /// * `candidate_jacobian` — `∂η/∂β_candidate` at the training rows (n × p).
 /// * `anchor_jacobians` — the same for every anchor block.
