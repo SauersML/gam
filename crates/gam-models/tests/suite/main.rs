@@ -16,6 +16,7 @@ mod default_basis_by_route_3149;
 mod duchon_grid_fit_and_rotation_2319;
 mod exact_gaussian_boundary_2663;
 mod explicit_length_scale_pinned_every_family_3020;
+mod firth_learned_length_scale;
 mod fit_data_boundary;
 mod frequency_weights_and_adaptive_tensors;
 mod multinomial_contracted_jeffreys_2612;

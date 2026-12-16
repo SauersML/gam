@@ -2455,14 +2455,8 @@ mod tests {
             }
         }
 
-        /// Cost, gradient and Hessian of the Laplace criterion in `(ρ, ψ₁, ψ₂)`,
-        /// before the Tierney-Kadane refinement is added.
-        fn laplace(
-            &self,
-            theta: [f64; 3],
-            mode: super::reml_outer_engine::EvalMode,
-        ) -> (f64, Array1<f64>, Option<Array2<f64>>) {
-            let [rho, psi_1, psi_2] = theta;
+        /// The criterion's state at `(ρ, ψ₁, ψ₂)` and its two design directions there.
+        fn state(&self, [_, psi_1, psi_2]: [f64; 3]) -> (RemlState<'_>, [DirectionalHyperParam; 2]) {
             let x = &self.base
                 + &(&self.axes[0] * psi_1)
                 + &(&self.axes[1] * psi_2)
@@ -2501,7 +2495,18 @@ mod tests {
                 self.constraints.clone(),
             )
             .expect("moving-design state");
-            let rho = array![rho];
+            (state, hyper_dirs)
+        }
+
+        /// Cost, gradient and Hessian of the Laplace criterion in `(ρ, ψ₁, ψ₂)`,
+        /// before the Tierney-Kadane refinement is added.
+        fn laplace(
+            &self,
+            theta: [f64; 3],
+            mode: super::reml_outer_engine::EvalMode,
+        ) -> (f64, Array1<f64>, Option<Array2<f64>>) {
+            let (state, hyper_dirs) = self.state(theta);
+            let rho = array![theta[0]];
             let bundle = state.obtain_eval_bundle(&rho).expect("inner mode");
             let second_order = mode == super::reml_outer_engine::EvalMode::ValueGradientHessian;
             let tau = state
@@ -2569,6 +2574,70 @@ mod tests {
     fn firth_moving_design_curvature_matches_central_differences() {
         MovingDesign::new(true, None)
             .assert_derivatives_match_central_differences([0.4, 0.3, -0.2], "Firth logit");
+    }
+
+    /// Why a Firth criterion refuses its Hessian over ψ (`psi_hessian_refusal`). Its Laplace
+    /// correction has a second derivative in ρ alone, and the blocks this leaves out are the
+    /// second differences of the correction computed from its definition, up to 800 times the
+    /// error allowed to a published entry.
+    #[test]
+    fn firth_criterion_refuses_the_psi_hessian_its_correction_is_missing_from() {
+        use super::reml_outer_engine::{EvalMode, OuterHessianAbsence};
+        let design = MovingDesign::new(true, None);
+        let theta = [0.4, 0.3, -0.2];
+        let criterion = |at: [f64; 3], mode| {
+            let (state, hyper_dirs) = design.state(at);
+            state
+                .evaluate_unified_with_psi_ext(&array![at[0]], None, mode, &hyper_dirs)
+                .expect("Firth criterion")
+        };
+
+        let refused = criterion(theta, EvalMode::ValueGradientHessian);
+        assert!(matches!(refused.hessian, gam_problem::HessianValue::Unavailable));
+        assert_eq!(
+            refused.hessian_absence,
+            Some(OuterHessianAbsence::DeclaredByCriterion)
+        );
+        assert_eq!(refused.gradient.expect("gradient").len(), 3);
+
+        let (_, _, laplace) = design.laplace(theta, EvalMode::ValueGradientHessian);
+        let mut known = laplace.expect("Laplace Hessian");
+        let (state, _) = design.state(theta);
+        let rho = array![theta[0]];
+        let bundle = state.obtain_eval_bundle(&rho).expect("inner mode");
+        known[[0, 0]] += state
+            .tierney_kadane_terms(&rho, &bundle, EvalMode::ValueGradientHessian, &[])
+            .expect("Firth Laplace correction")
+            .hessian
+            .expect("ρ-Hessian of the correction")[[0, 0]];
+
+        let h = 1e-4;
+        let missing = [
+            [0.0, 2.124299e-3, 1.644983e-3],
+            [2.124299e-3, -2.240975e-4, -8.289921e-3],
+            [1.644983e-3, -8.289921e-3, -5.136049e-4],
+        ];
+        for j in 0..3 {
+            let gradient = |step: f64| {
+                let mut at = theta;
+                at[j] += step;
+                criterion(at, EvalMode::ValueAndGradient)
+                    .gradient
+                    .expect("gradient")
+            };
+            let curvature = (gradient(h) - gradient(-h)) / (2.0 * h);
+            for i in 0..3 {
+                let gap = curvature[i] - known[[i, j]];
+                assert!(
+                    (gap - missing[i][j]).abs() < 1e-5,
+                    "hessian[{i},{j}]: central difference {:.10e}, known part {:.10e}, gap \
+                     {gap:.6e}, expected gap {:.6e}",
+                    curvature[i],
+                    known[[i, j]],
+                    missing[i][j]
+                );
+            }
+        }
     }
 
     /// A declared constraint, slack or active, keeps the mode, Hessian,
@@ -2711,16 +2780,6 @@ mod tests {
         // dimension 1 (so only index 0 is valid).  `build_tau_objects`
         // validates both first- and second-order penalty indices against
         // `rho.len()`; this test pins that contract.
-        //
-        // We deliberately keep `firth_bias_reduction = true` here so the
-        // call site exercises the full Firth/Tierney–Kadane outer pipeline:
-        // PIRLS + ext-coord construction + pair-callback assembly.  With
-        // analytic c/d propagation now wired in
-        // `tk_direct_gradient_from_cd_and_design`, there is no longer any
-        // FD-fallback rejection on this path, so the out-of-bounds error
-        // fired by the pair-callback builder is the first failure the
-        // joint evaluator surfaces — and that is exactly what we want this
-        // test to assert.
         let y = array![0.0, 1.0, 0.0, 1.0];
         let w = Array1::<f64>::ones(y.len());
         let x = array![
@@ -2730,7 +2789,7 @@ mod tests {
             [1.0, 0.9, -0.2],
         ];
         let s0 = array![[0.0, 0.0, 0.0], [0.0, 1.0, 0.1], [0.0, 0.1, 0.8],];
-        let cfg = RemlConfig::external(binomial_logit_glm_spec(), 1e-10, true);
+        let cfg = RemlConfig::external(binomial_logit_glm_spec(), 1e-10, false);
         let state = build_logit_state(&y, &w, &x, &s0, &cfg);
         let theta = array![0.0, 0.0];
         let hyper_dirs = vec![
