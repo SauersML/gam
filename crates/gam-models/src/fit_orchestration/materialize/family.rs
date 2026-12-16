@@ -66,24 +66,12 @@ const REMOVED_FAMILY_SPELLINGS: &[(&str, &str)] = &[
 /// The accepted spelling for an unaccepted family head, if there is exactly
 /// one: a removed alias, or an underscore spelling of a hyphenated family.
 fn canonical_family_head(head: &str) -> Option<&'static str> {
-    let lookup = |spelling: &str| -> Option<&'static str> {
-        REMOVED_FAMILY_SPELLINGS
-            .iter()
-            .find(|(removed, _)| *removed == spelling)
-            .map(|(_, canonical)| *canonical)
-            .or_else(|| SCALAR_FAMILY_HEADS.iter().copied().find(|h| *h == spelling))
-    };
-    if let Some(canonical) = REMOVED_FAMILY_SPELLINGS
+    let spelling = head.replace('_', "-");
+    REMOVED_FAMILY_SPELLINGS
         .iter()
-        .find(|(removed, _)| *removed == head)
+        .find(|(removed, _)| *removed == spelling)
         .map(|(_, canonical)| *canonical)
-    {
-        return Some(canonical);
-    }
-    if head.contains('_') {
-        return lookup(&head.replace('_', "-"));
-    }
-    None
+        .or_else(|| SCALAR_FAMILY_HEADS.iter().copied().find(|h| *h == spelling))
 }
 
 /// Project an ingest-layer [`ColumnKindTag`] (plus the column's level table)
@@ -191,18 +179,8 @@ fn require_legal_link(response: &ResponseFamily, link: LinkFunction) -> Result<(
 /// link argument (e.g. `"log"`, `"probit"`); `name` is the original
 /// user-supplied family string, used only for error messages.
 ///
-/// The link is parsed with the shared [`parse_linkname`] vocabulary, validated
-/// against the family with [`require_legal_link`], and applied to the
-/// family's response variant (preserving e.g. NB θ, Tweedie p, Beta φ). The
-/// result is pinned (`link_pinned = true`): an explicit link spelled into the
-/// family name pins it exactly as the hyphen spelling `binomial-probit` does,
-/// so a later contradictory `link(type=...)` is rejected downstream.
-///
-/// This is the single seam that makes *every* legal `family(link)` pairing —
-/// the canonical default-link spellings `poisson(log)` / `gamma(log)` /
-/// `gaussian(identity)` as much as the link-changing `binomial(probit)` —
-/// resolve uniformly, and rejects illegal links (`gaussian(logit)`) and unknown
-/// link names (`poisson(banana)`) with a precise message (#1129).
+/// The link must be legal for the family ([`require_legal_link`]). The result is
+/// pinned, so a contradictory `link(type=...)` is refused later (#1129).
 fn apply_paren_link(
     base: (LikelihoodSpec, bool),
     link_str: &str,
@@ -234,43 +212,29 @@ fn apply_paren_link(
         }
         .into());
     }
-    // Build the inverse link. State-less links narrow into `StandardLink`; the
-    // state-bearing `Sas` / `BetaLogistic` links (legal only for Binomial, which
-    // `require_legal_link` already enforced) carry the canonical zero seed,
-    // exactly as the `link(type=...)` path constructs them — their effective
-    // state is rebuilt later from `FitOptions`.
-    let inverse_link = match link {
-        LinkFunction::Sas => {
-            let state = state_from_sasspec(SasLinkSpec {
-                initial_epsilon: 0.0,
-                initial_log_delta: 0.0,
-            })
-            .map_err(|err| format!("SAS link initial state: {err}"))?;
-            InverseLink::Sas(state)
-        }
-        LinkFunction::BetaLogistic => {
-            let state = state_from_beta_logisticspec(SasLinkSpec {
-                initial_epsilon: 0.0,
-                initial_log_delta: 0.0,
-            })
-            .map_err(|err| format!("Beta-Logistic link initial state: {err}"))?;
-            InverseLink::BetaLogistic(state)
-        }
-        // The remaining links are state-less and narrow into `StandardLink`;
-        // `try_from` only rejects the two state-bearing links handled above, so
-        // its error is surfaced (not panicked) to keep this seam total.
-        standard => InverseLink::Standard(StandardLink::try_from(standard).map_err(|err| {
-            let reason: String = WorkflowError::InvalidConfig {
-                reason: format!(
-                    "link '{}' has no state-less representation: {err}",
-                    standard.name()
-                ),
-            }
-            .into();
-            reason
-        })?),
+    Ok((LikelihoodSpec::new(base_spec.response, seeded_inverse_link(link)?), true))
+}
+
+/// The inverse link of `link`. The SAS and beta-logistic links start at their zero
+/// seed; the fit takes their state from `FitOptions`.
+fn seeded_inverse_link(link: LinkFunction) -> Result<InverseLink, String> {
+    let seed = SasLinkSpec {
+        initial_epsilon: 0.0,
+        initial_log_delta: 0.0,
     };
-    Ok((LikelihoodSpec::new(base_spec.response, inverse_link), true))
+    match link {
+        LinkFunction::Sas => state_from_sasspec(seed)
+            .map(InverseLink::Sas)
+            .map_err(|err| format!("SAS link initial state: {err}")),
+        LinkFunction::BetaLogistic => state_from_beta_logisticspec(seed)
+            .map(InverseLink::BetaLogistic)
+            .map_err(|err| format!("Beta-Logistic link initial state: {err}")),
+        standard => StandardLink::try_from(standard)
+            .map(InverseLink::Standard)
+            .map_err(|err| {
+                format!("link '{}' has no state-less representation: {err}", standard.name())
+            }),
+    }
 }
 
 /// Nuisance parameters that a family NAME cannot carry on its own.
@@ -347,39 +311,22 @@ pub fn scalar_family_from_name(
         }
         None => 1.0,
     };
-    // Resolve the optional theta only inside a structurally selected NB arm.
-    // Outside NB, the option is an invalid configuration rather than a global
-    // scalar that happens to be fabricated as one.
-    let resolve_negative_binomial_theta = || -> Result<(f64, bool), String> {
-        const ESTIMATED_THETA_SEED: f64 = 1.0;
-        let (theta, fixed) = match negative_binomial_theta {
-            Some(theta) => (theta, true),
-            None => (ESTIMATED_THETA_SEED, false),
-        };
+    // A supplied θ is held fixed; without one θ is estimated from this seed (#983).
+    let negative_binomial = || -> Result<ResponseFamily, String> {
+        let theta = negative_binomial_theta.unwrap_or(1.0);
         if !(theta.is_finite() && theta > 0.0) {
             return Err(format!(
                 "negative-binomial theta must be finite and > 0; got {theta}"
             ));
         }
-        Ok((theta, fixed))
+        Ok(ResponseFamily::NegativeBinomial {
+            theta,
+            theta_fixed: negative_binomial_theta.is_some(),
+        })
     };
     // Family names are case-insensitive and hyphen-separated; an underscore
-    // spelling (`student_t`) is refused with the hyphen spelling named. A
-    // family may carry an explicit link as `family(link)` (e.g.
-    // "poisson(log)", "Gamma(log)", "gaussian(identity)",
-    // "binomial(probit)"). Parse that form
-    // *structurally* — separate the family head from the link argument —
-    // rather than flattening it to a `family-link` string and depending
-    // on a hand-written match arm existing for that exact pair.
-    // Flattening is why the canonical default-link spellings
-    // `poisson(log)` / `gamma(log)` / `gaussian(identity)` were rejected
-    // as "unknown family": those families only ever had a bare arm, never
-    // a `poisson-log` / `gamma-log` / `gaussian-identity` arm (#1129).
-    // Resolving the head as a family and validating the link against it
-    // (`apply_paren_link`) makes every legal pairing accept uniformly and
-    // rejects illegal ones with a precise message. Non-parenthesized
-    // names — bare (`poisson`) and the historical hyphen spellings
-    // (`binomial-probit`) — match the table directly as before.
+    // spelling (`student_t`) is refused with the hyphen spelling named. The
+    // argument of `family(link)` is validated against the family (#1129).
     let lowered = name.to_ascii_lowercase();
     let (head_name, paren_link): (&str, Option<&str>) = if let Some(open) =
         lowered.find('(')
@@ -398,46 +345,20 @@ pub fn scalar_family_from_name(
     } else {
         (lowered.as_str(), None)
     };
-    // Tweedie carries its variance power as the
-    // parenthesized argument (`tweedie(1.6)` / `tweedie(p=1.6)`), NOT a
-    // link name. When the head is Tweedie and the argument parses as a
-    // number, interpret it as the power `p` and consume the argument so
-    // it is not misrouted to the link resolver — which previously
-    // rejected `tweedie(1.5)` as `unknown link '1.5'` (#2026), leaving
-    // no user-facing way to set `p`. A non-numeric argument
-    // (e.g. `tweedie(log)`) still flows through to the link resolver.
+    // A number in Tweedie's parentheses is its variance power, not a link, and wins
+    // over a power supplied out of band (#2026).
     let (paren_link, tweedie_p_override): (Option<&str>, Option<f64>) =
         if matches!(head_name, "tweedie" | "tweedie-log")
             && let Some(arg) = paren_link
         {
             let numeric = arg.strip_prefix("p=").unwrap_or(arg).trim();
             match numeric.parse::<f64>() {
-                Ok(p) => {
-                    // Reuse the single Tweedie-power validity gate
-                    // (`p` finite and strictly in (1, 2)) that the
-                    // latent FFI and PIRLS deviance paths enforce, so a
-                    // bad power fails here with an actionable message
-                    // instead of an opaque downstream NaN deviance.
-                    if !gam_spec::is_valid_tweedie_power(p) {
-                        return Err(WorkflowError::InvalidConfig {
-                            reason: format!(
-                                "tweedie power p must be finite and strictly \
-                                 between 1 and 2; got {p}"
-                            ),
-                        }
-                        .into());
-                    }
-                    (None, Some(p))
-                }
+                Ok(p) => (None, Some(p)),
                 Err(_) => (Some(arg), tweedie_power),
             }
         } else {
             (paren_link, tweedie_power)
         };
-    // A power supplied out of band (the FFI's `tweedie_p` argument) passes the
-    // same validity gate as the parenthesized `tweedie(p=…)` form above, so one
-    // bad power fails identically whichever surface named the family. A power
-    // written into the name wins, because it is the more specific statement.
     if matches!(head_name, "tweedie" | "tweedie-log")
         && tweedie_p_override.is_none()
     {
@@ -455,208 +376,44 @@ pub fn scalar_family_from_name(
         }
         .into());
     }
+    let tweedie = || ResponseFamily::Tweedie {
+        p: tweedie_p_override.expect("explicit Tweedie power validated above"),
+    };
+    let standard = |response: ResponseFamily, link: StandardLink| {
+        LikelihoodSpec::new(response, InverseLink::Standard(link))
+    };
+    use ResponseFamily::{Beta, Binomial, Gamma, Gaussian, InverseGaussian, Poisson, StudentT};
+    use StandardLink::{CLogLog, Identity, InverseSquared, Log, Logit, Probit};
     let resolved = match head_name {
-        "gaussian" => (
-            LikelihoodSpec::new(
-                ResponseFamily::Gaussian,
-                InverseLink::Standard(StandardLink::Identity),
-            ),
-            false,
-        ),
-        "gaussian-identity" => (
-            LikelihoodSpec::new(
-                ResponseFamily::Gaussian,
-                InverseLink::Standard(StandardLink::Identity),
-            ),
-            true,
-        ),
-        "binomial" | "bernoulli" => (
-            LikelihoodSpec::new(
-                ResponseFamily::Binomial,
-                InverseLink::Standard(StandardLink::Logit),
-            ),
-            false,
-        ),
-        "binomial-logit" | "bernoulli-logit" | "logistic" => (
-            LikelihoodSpec::new(
-                ResponseFamily::Binomial,
-                InverseLink::Standard(StandardLink::Logit),
-            ),
-            true,
-        ),
-        "binomial-probit" | "bernoulli-probit" | "probit" => (
-            LikelihoodSpec::new(
-                ResponseFamily::Binomial,
-                InverseLink::Standard(StandardLink::Probit),
-            ),
-            true,
-        ),
-        "binomial-cloglog" | "bernoulli-cloglog" | "cloglog" => (
-            LikelihoodSpec::new(
-                ResponseFamily::Binomial,
-                InverseLink::Standard(StandardLink::CLogLog),
-            ),
-            true,
-        ),
-        "latent-cloglog-binomial" => (
-            LikelihoodSpec::new(
-                ResponseFamily::Binomial,
-                InverseLink::LatentCLogLog(
-                    LatentCLogLogState::new(1.0)
-                        .map_err(|err| format!("latent cloglog default state: {err}"))?,
-                ),
-            ),
-            true,
-        ),
-        "poisson" => (
-            LikelihoodSpec::new(
-                ResponseFamily::Poisson,
-                InverseLink::Standard(StandardLink::Log),
-            ),
-            false,
-        ),
-        "poisson-log" => (
-            LikelihoodSpec::new(
-                ResponseFamily::Poisson,
-                InverseLink::Standard(StandardLink::Log),
-            ),
-            true,
-        ),
-        // #983: a user-supplied `--negative-binomial-theta` holds θ
-        // fixed at exactly that value (`theta_fixed = true` →
-        // `FixedNegBinTheta` scale → the PIRLS refresh gate, which opens only
-        // for `EstimatedNegBinTheta`, stays closed). With no flag,
-        // θ is the running ML estimate (the #802 default seed 1.0).
-        "negative-binomial" => {
-            let (theta, theta_fixed) = resolve_negative_binomial_theta()?;
-            (
-                LikelihoodSpec::new(
-                    ResponseFamily::NegativeBinomial { theta, theta_fixed },
-                    InverseLink::Standard(StandardLink::Log),
-                ),
-                false,
-            )
+        "gaussian" => (standard(Gaussian, Identity), false),
+        // The transformation-normal fit learns its transformation outside this spec.
+        "gaussian-identity" | "transformation-normal" => (standard(Gaussian, Identity), true),
+        "binomial" | "bernoulli" => (standard(Binomial, Logit), false),
+        "binomial-logit" | "bernoulli-logit" | "logistic" => (standard(Binomial, Logit), true),
+        "binomial-probit" | "bernoulli-probit" | "probit" => (standard(Binomial, Probit), true),
+        "binomial-cloglog" | "bernoulli-cloglog" | "cloglog" => (standard(Binomial, CLogLog), true),
+        "latent-cloglog-binomial" => {
+            let state = LatentCLogLogState::new(1.0)
+                .map_err(|err| format!("latent cloglog default state: {err}"))?;
+            (LikelihoodSpec::new(Binomial, InverseLink::LatentCLogLog(state)), true)
         }
-        "negative-binomial-log" => {
-            let (theta, theta_fixed) = resolve_negative_binomial_theta()?;
-            (
-                LikelihoodSpec::new(
-                    ResponseFamily::NegativeBinomial { theta, theta_fixed },
-                    InverseLink::Standard(StandardLink::Log),
-                ),
-                true,
-            )
-        }
-        "beta" | "beta-regression" => (
-            LikelihoodSpec::new(
-                ResponseFamily::Beta { phi: beta_phi },
-                InverseLink::Standard(StandardLink::Logit),
-            ),
-            false,
-        ),
-        "beta-logit" | "beta-regression-logit" => (
-            LikelihoodSpec::new(
-                ResponseFamily::Beta { phi: beta_phi },
-                InverseLink::Standard(StandardLink::Logit),
-            ),
-            true,
-        ),
-        // The Student-t scale σ and degrees of freedom ν are LAML
-        // hyperparameters: the optimizer replaces this placeholder with its
-        // data-derived seed (σ = weighted MAD of y, ν = 1) before the first
-        // evaluation, so the values written here never reach a fit.
-        "student-t" => (
-            LikelihoodSpec::new(
-                ResponseFamily::StudentT {
-                    sigma: 1.0,
-                    nu: 1.0,
-                },
-                InverseLink::Standard(StandardLink::Identity),
-            ),
-            false,
-        ),
-        "gamma" => (
-            LikelihoodSpec::new(
-                ResponseFamily::Gamma,
-                InverseLink::Standard(StandardLink::Log),
-            ),
-            false,
-        ),
-        "gamma-log" => (
-            LikelihoodSpec::new(
-                ResponseFamily::Gamma,
-                InverseLink::Standard(StandardLink::Log),
-            ),
-            true,
-        ),
-        // Inverse-Gaussian with its canonical `1/μ²` link. The log link is
-        // reached through `inverse-gaussian(log)`.
-        "inverse-gaussian" => (
-            LikelihoodSpec::new(
-                ResponseFamily::InverseGaussian,
-                InverseLink::Standard(StandardLink::InverseSquared),
-            ),
-            false,
-        ),
-        // Royston-Parmar flexible-parametric survival and the
-        // transformation-normal response model are CLI/formula families
-        // whose materialization is dispatched before the scalar GLM
-        // family resolver runs (survival via `Surv(...)`, transformation
-        // via the dedicated transformation-normal path). They are listed
-        // here so this resolver is the single total source of truth for
-        // every family name the surface accepts: `royston-parmar` maps to
-        // the canonical flexible-parametric likelihood, and
-        // `transformation-normal` shares Gaussian-identity scalar
-        // semantics (the transformation is learned outside this spec).
+        "poisson" => (standard(Poisson, Log), false),
+        "poisson-log" => (standard(Poisson, Log), true),
+        "negative-binomial" => (standard(negative_binomial()?, Log), false),
+        "negative-binomial-log" => (standard(negative_binomial()?, Log), true),
+        "beta" | "beta-regression" => (standard(Beta { phi: beta_phi }, Logit), false),
+        "beta-logit" | "beta-regression-logit" => (standard(Beta { phi: beta_phi }, Logit), true),
+        // The optimizer replaces σ and ν with its data-derived seed before the first
+        // evaluation.
+        "student-t" => (standard(StudentT { sigma: 1.0, nu: 1.0 }, Identity), false),
+        "gamma" => (standard(Gamma, Log), false),
+        "gamma-log" => (standard(Gamma, Log), true),
+        "inverse-gaussian" => (standard(InverseGaussian, InverseSquared), false),
         "royston-parmar" => (LikelihoodSpec::royston_parmar(), true),
-        "transformation-normal" => (
-            LikelihoodSpec::new(
-                ResponseFamily::Gaussian,
-                InverseLink::Standard(StandardLink::Identity),
-            ),
-            true,
-        ),
-        // Tweedie compound-Poisson-Gamma family. The variance power p
-        // must lie strictly in (1, 2) and callers set it explicitly via
-        // `tweedie(1.6)` / `tweedie(p=1.6)`: profiling it without an
-        // analytic p-derivative would violate SPEC.md's ban on
-        // derivative-free hyperparameter search. The link is fixed to
-        // log (the only link wired through the Tweedie working-response
-        // and dispersion machinery).
-        "tweedie" => (
-            LikelihoodSpec::new(
-                ResponseFamily::Tweedie {
-                    p: tweedie_p_override.expect("explicit Tweedie power validated above"),
-                },
-                InverseLink::Standard(StandardLink::Log),
-            ),
-            false,
-        ),
-        "tweedie-log" => (
-            LikelihoodSpec::new(
-                ResponseFamily::Tweedie {
-                    p: tweedie_p_override.expect("explicit Tweedie power validated above"),
-                },
-                InverseLink::Standard(StandardLink::Log),
-            ),
-            true,
-        ),
+        "tweedie" => (standard(tweedie(), Log), false),
+        "tweedie-log" => (standard(tweedie(), Log), true),
         head if MULTINOMIAL_FAMILY_NAMES.contains(&head.replace('_', "-").as_str()) => {
-            // Multinomial-logit is a vector-response family with K-1
-            // active linear predictors and a per-row dense Fisher
-            // block — it cannot be represented by the scalar
-            // `LikelihoodSpec` (one `ResponseFamily` × one
-            // `InverseLink`) that this entry point produces.
-            //
-            // The principled coefficient-space solver lives in
-            // `crate::multinomial::fit_penalized_multinomial`,
-            // which routes the canonical
-            // `MultinomialLogitLikelihood: VectorLikelihood` through
-            // `gam_solve::pirls::dense_block_xtwx` in output-major
-            // coefficient ordering. The table fit entry points (CLI
-            // `fit`, Python `fit_table`) route these names there via
-            // `is_multinomial_family_name` before reaching this scalar
-            // resolver.
+            // K − 1 linear predictors do not fit one `ResponseFamily` and one link.
             return Err(WorkflowError::InvalidConfig {
                 reason: format!(
                     "family '{name}' is a vector-response family; fit it \
@@ -773,112 +530,17 @@ pub fn resolve_family(
     };
 
     if let Some(choice) = link_choice {
-        let from_link: LikelihoodSpec = if let Some(components) = choice.mixture_components.as_ref()
-        {
-            let n = components.len();
-            let free = n.saturating_sub(1);
-            let mix_spec = MixtureLinkSpec {
+        let link = match choice.mixture_components.as_ref() {
+            Some(components) => state_fromspec(&MixtureLinkSpec {
                 components: components.clone(),
-                initial_rho: Array1::<f64>::zeros(free),
-            };
-            let state = state_fromspec(&mix_spec)
-                .map_err(|err| format!("mixture link initial state: {err}"))?;
-            LikelihoodSpec::new(ResponseFamily::Binomial, InverseLink::Mixture(state))
-        } else {
-            match choice.link {
-                LinkFunction::Identity => LikelihoodSpec::new(
-                    ResponseFamily::Gaussian,
-                    InverseLink::Standard(StandardLink::Identity),
-                ),
-                // `log`, `sqrt`, `1/μ` and `1/μ²` are each legal for several
-                // families (the generic variance × link cells carry the
-                // non-canonical ones), and nothing in the link distinguishes
-                // them: a variance function is a modelling choice, not
-                // something to read off whether `y` happens to be
-                // integer-valued. The caller names the family. With an
-                // explicit family only `from_link.link` is carried below, so
-                // the response here is immaterial.
-                LinkFunction::Log if explicit.is_some() => LikelihoodSpec::new(
-                    ResponseFamily::Gamma,
-                    InverseLink::Standard(StandardLink::Log),
-                ),
-                LinkFunction::Sqrt if explicit.is_some() => LikelihoodSpec::new(
-                    ResponseFamily::Gamma,
-                    InverseLink::Standard(StandardLink::Sqrt),
-                ),
-                LinkFunction::Inverse if explicit.is_some() => LikelihoodSpec::new(
-                    ResponseFamily::Gamma,
-                    InverseLink::Standard(StandardLink::Inverse),
-                ),
-                LinkFunction::InverseSquared if explicit.is_some() => LikelihoodSpec::new(
-                    ResponseFamily::Gamma,
-                    InverseLink::Standard(StandardLink::InverseSquared),
-                ),
-                link @ (LinkFunction::Log
-                | LinkFunction::Sqrt
-                | LinkFunction::Inverse
-                | LinkFunction::InverseSquared) => {
-                    return Err(WorkflowError::InvalidConfig {
-                        reason: format!(
-                            "link '{}' does not determine a response family; name one \
-                             with family=: {}",
-                            link.name(),
-                            LikelihoodSpec::families_admitting(link).join("|")
-                        ),
-                    }
-                    .into());
-                }
-                LinkFunction::Logit => LikelihoodSpec::new(
-                    ResponseFamily::Binomial,
-                    InverseLink::Standard(StandardLink::Logit),
-                ),
-                LinkFunction::Probit => LikelihoodSpec::new(
-                    ResponseFamily::Binomial,
-                    InverseLink::Standard(StandardLink::Probit),
-                ),
-                LinkFunction::CLogLog => LikelihoodSpec::new(
-                    ResponseFamily::Binomial,
-                    InverseLink::Standard(StandardLink::CLogLog),
-                ),
-                LinkFunction::LogLog => LikelihoodSpec::new(
-                    ResponseFamily::Binomial,
-                    InverseLink::Standard(StandardLink::LogLog),
-                ),
-                LinkFunction::Cauchit => LikelihoodSpec::new(
-                    ResponseFamily::Binomial,
-                    InverseLink::Standard(StandardLink::Cauchit),
-                ),
-                LinkFunction::Sas => {
-                    // The SAS initial state (epsilon, log_delta) is carried into
-                    // the fit through `FitOptions.sas_link`, not the family spec:
-                    // the standard path's `effective_sas_link_for_family` rebuilds
-                    // the inverse link from that option, overriding whatever the
-                    // family embeds here. The canonical zero seed is therefore the
-                    // correct, link-only placeholder for family resolution.
-                    let state = state_from_sasspec(SasLinkSpec {
-                        initial_epsilon: 0.0,
-                        initial_log_delta: 0.0,
-                    })
-                    .map_err(|err| format!("SAS link initial state: {err}"))?;
-                    LikelihoodSpec::new(ResponseFamily::Binomial, InverseLink::Sas(state))
-                }
-                LinkFunction::BetaLogistic => {
-                    let state = state_from_beta_logisticspec(SasLinkSpec {
-                        initial_epsilon: 0.0,
-                        initial_log_delta: 0.0,
-                    })
-                    .map_err(|err| format!("Beta-Logistic link initial state: {err}"))?;
-                    LikelihoodSpec::new(ResponseFamily::Binomial, InverseLink::BetaLogistic(state))
-                }
-            }
+                initial_rho: Array1::<f64>::zeros(components.len().saturating_sub(1)),
+            })
+            .map(InverseLink::Mixture)
+            .map_err(|err| format!("mixture link initial state: {err}"))?,
+            None => seeded_inverse_link(choice.link)?,
         };
         if let Some((explicit_spec, link_pinned)) = explicit.as_ref() {
-            // An explicit response family was supplied: never re-infer the
-            // family from the link. Validate that the requested link is legal
-            // for *this* family, then apply the link (carrying any embedded
-            // Sas/BetaLogistic/Mixture state, which `from_link.link` already
-            // holds) to the explicit family's response variant (preserving e.g.
-            // NB theta, Tweedie p, Beta phi).
+            // The link refines the named family and never replaces it.
             if matches!(
                 choice.mode,
                 gam_terms::inference::formula_dsl::LinkMode::Flexible
@@ -900,7 +562,7 @@ pub fn resolve_family(
             if mixture_requested {
                 // The mixture link is a Binomial latent construct; it has no
                 // legal pairing with any other response family.
-                if !LikelihoodSpec::is_legal_cell(&explicit_spec.response, &from_link.link) {
+                if !LikelihoodSpec::is_legal_cell(&explicit_spec.response, &link) {
                     return Err(WorkflowError::InvalidConfig {
                         reason: format!(
                             "a mixture link is not supported for family `{}`; {}",
@@ -915,8 +577,7 @@ pub fn resolve_family(
             }
             // A family name that pinned its own link (e.g. "binomial-probit")
             // may not be re-pointed at a different link by `link(type=...)`.
-            if *link_pinned && explicit_spec.link.link_function() != from_link.link.link_function()
-            {
+            if *link_pinned && explicit_spec.link.link_function() != link.link_function() {
                 return Err(WorkflowError::InvalidConfig {
                     reason: format!(
                         "family '{}' pins link '{}', which conflicts with requested link '{}'",
@@ -927,12 +588,36 @@ pub fn resolve_family(
                 }
                 .into());
             }
-            return Ok(LikelihoodSpec::new(
-                explicit_spec.response.clone(),
-                from_link.link,
-            ));
+            return Ok(LikelihoodSpec::new(explicit_spec.response.clone(), link));
         }
-        return Ok(from_link);
+        let response = match choice.link {
+            _ if choice.mixture_components.is_some() => ResponseFamily::Binomial,
+            LinkFunction::Identity => ResponseFamily::Gaussian,
+            // Several families admit these, and a variance function is a modelling
+            // choice, not something to read off the values of `y`.
+            link @ (LinkFunction::Log
+            | LinkFunction::Sqrt
+            | LinkFunction::Inverse
+            | LinkFunction::InverseSquared) => {
+                return Err(WorkflowError::InvalidConfig {
+                    reason: format!(
+                        "link '{}' does not determine a response family; name one \
+                         with family=: {}",
+                        link.name(),
+                        LikelihoodSpec::families_admitting(link).join("|")
+                    ),
+                }
+                .into());
+            }
+            LinkFunction::Logit
+            | LinkFunction::Probit
+            | LinkFunction::CLogLog
+            | LinkFunction::LogLog
+            | LinkFunction::Cauchit
+            | LinkFunction::Sas
+            | LinkFunction::BetaLogistic => ResponseFamily::Binomial,
+        };
+        return Ok(LikelihoodSpec::new(response, link));
     }
 
     if let Some((spec, _)) = explicit {
