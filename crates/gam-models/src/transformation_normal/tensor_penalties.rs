@@ -281,39 +281,6 @@ pub(crate) fn weighted_function_gram(
     Ok(sym)
 }
 
-/// Weighted cross Gram `Aᵀ diag(w) B` of two row-aligned bases `A` (`n × p`) and
-/// `B` (`n × q`) under the empirical measure `w`. Used to differentiate the
-/// covariate mass Gram `G_x = Ψᵀ W Ψ`: `dG_x/dκ_a = M + Mᵀ` with
-/// `M = (∂Ψ/∂κ_a)ᵀ W Ψ`, and the second derivative adds the analogous
-/// `(∂²Ψ/∂κ_a∂κ_b)ᵀ W Ψ` and `(∂Ψ/∂κ_a)ᵀ W (∂Ψ/∂κ_b)` cross terms.
-pub(crate) fn weighted_cross_gram(
-    a: ArrayView2<'_, f64>,
-    b: ArrayView2<'_, f64>,
-    weights: ArrayView1<'_, f64>,
-) -> Result<Array2<f64>, String> {
-    if a.nrows() != weights.len() || b.nrows() != weights.len() {
-        return Err(format!(
-            "weighted_cross_gram row/weight mismatch: left {}x{}, right {}x{}, {} weights \
-             (both factors must have one row per observation; an unconformable factor here is \
-             usually an unmaterialized 0x0 x_psi placeholder — materialize it from the implicit \
-             operator before contracting)",
-            a.nrows(),
-            a.ncols(),
-            b.nrows(),
-            b.ncols(),
-            weights.len()
-        ));
-    }
-    let weighted = weight_rows(&b.to_owned(), &weights.to_owned());
-    Ok(a.t().dot(&weighted))
-}
-
-/// Symmetrize a cross-Gram contribution: `M + Mᵀ`. Used to assemble the exact
-/// symmetric derivative matrices `dG_x/dκ` and `d²G_x/dκ²`.
-pub(crate) fn symmetrize_sum(m: &Array2<f64>) -> Array2<f64> {
-    m + &m.t()
-}
-
 // ---------------------------------------------------------------------------
 // Utilities
 // ---------------------------------------------------------------------------

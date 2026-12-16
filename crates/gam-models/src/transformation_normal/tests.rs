@@ -904,6 +904,11 @@ pub(crate) fn ctn_coefficient_objective_is_globally_convex_4567() {
     }
 }
 
+/// `h'`, read back from the first derivative `−w/h'` the row quantities keep.
+fn transformation_slope(family: &TransformationNormalFamily, row: &RowQuantities) -> Array1<f64> {
+    -(family.weights.as_ref() / &row.barrier[0])
+}
+
 #[test]
 pub(crate) fn ctn_row_quantity_cache_matches_direct_formulas() {
     let psi = array![0.15, -0.10];
@@ -920,6 +925,7 @@ pub(crate) fn ctn_row_quantity_cache_matches_direct_formulas() {
     let direct_h_prime =
         tensor(&family.basis.slope).mapv(|hp| hp + TRANSFORMATION_MONOTONICITY_EPS);
     let weights = family.weights.as_ref();
+    let h_prime = transformation_slope(&family, &row);
 
     for i in 0..direct_h.len() {
         assert!(
@@ -929,9 +935,9 @@ pub(crate) fn ctn_row_quantity_cache_matches_direct_formulas() {
             direct_h[i]
         );
         assert!(
-            (row.h_prime[i] - direct_h_prime[i]).abs() <= 1.0e-14,
+            (h_prime[i] - direct_h_prime[i]).abs() <= 1.0e-14,
             "h_prime[{i}] mismatch: cached={} direct={}",
-            row.h_prime[i],
+            h_prime[i],
             direct_h_prime[i]
         );
     }
@@ -1012,7 +1018,7 @@ pub(crate) fn ctn_row_quantity_cache_is_exact_beta_keyed() {
         .row_quantities(&state.beta)
         .expect("same beta row quantity lookup");
     assert!(Arc::ptr_eq(&row_a.h, &row_a_again.h));
-    assert!(Arc::ptr_eq(&row_a.h_prime, &row_a_again.h_prime));
+    assert!(Arc::ptr_eq(&row_a.barrier, &row_a_again.barrier));
 
     let mut beta_b = state.beta.clone();
     beta_b[0] += 0.125;
@@ -1100,14 +1106,9 @@ pub(crate) fn the_warm_start_shape_seed_stays_inside_the_cone_off_the_first_colu
             vec![],
             &toy_scop_ctn_config(),
         );
-        let row = family
+        family
             .row_quantities(&family.initial_beta)
             .expect("the seed is monotone on every row, so the family's own gate accepts it");
-        let min_h_prime = row.h_prime.iter().copied().fold(f64::INFINITY, f64::min);
-        assert!(
-            min_h_prime > 0.0,
-            "h' at the seed is positive on every row: min = {min_h_prime:e}"
-        );
         (family.initial_beta.clone(), family.p_resp())
     };
 
@@ -1199,7 +1200,7 @@ pub(crate) fn warm_start_absorbs_offset_into_affine_seed() {
         .row_quantities(&family.initial_beta)
         .expect("row quantities at initial beta");
     let h = row.h.as_ref();
-    let h_prime = row.h_prime.as_ref();
+    let h_prime = transformation_slope(&family, &row);
     // expected_h[i] = (response[i] - location)/scale.
     let expected_h: Array1<f64> = response.mapv(|y| {
         (y - location) / scale + TRANSFORMATION_MONOTONICITY_EPS * (y - family.response_chart().median())

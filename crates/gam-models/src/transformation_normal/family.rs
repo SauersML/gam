@@ -76,12 +76,11 @@ pub struct TransformationNormalFamily {
     pub(crate) value_gram: Arc<gam_runtime::resource::RayonSafeOnce<Array2<f64>>>,
 }
 
-/// `h`, `h'` and what the likelihood needs of them at one β.
+/// `h` and what the likelihood needs of `h'` at one β.
 #[derive(Clone)]
 pub(crate) struct RowQuantities {
     pub(crate) beta: Arc<Array1<f64>>,
     pub(crate) h: Arc<Array1<f64>>,
-    pub(crate) h_prime: Arc<Array1<f64>>,
     /// Derivatives of `−w ln h'` in `h'`, orders one to four.
     pub(crate) barrier: Arc<[Array1<f64>; 4]>,
     /// The most-likely-transformation log-likelihood
@@ -128,7 +127,6 @@ impl RowQuantities {
         Ok(Self {
             beta: Arc::new(beta.clone()),
             h: Arc::new(h),
-            h_prime: Arc::new(h_prime),
             barrier: Arc::new(barrier),
             log_likelihood,
         })
