@@ -36,14 +36,6 @@ impl gam_linalg::gpu_hook::GpuGemmDispatch for CudaGemmDispatch {
         try_fast_ab(a, b)
     }
 
-    fn try_fast_av(&self, a: ArrayView2<'_, f64>, v: ArrayView1<'_, f64>) -> Option<Array1<f64>> {
-        try_fast_av(a, v)
-    }
-
-    fn try_fast_atv(&self, a: ArrayView2<'_, f64>, v: ArrayView1<'_, f64>) -> Option<Array1<f64>> {
-        try_fast_atv(a, v)
-    }
-
     fn try_fast_xt_diag_x(
         &self,
         x: ArrayView2<'_, f64>,
@@ -123,8 +115,6 @@ pub enum DispatchOp {
     SmallDenseBatchedPotrf { p: usize, batch: usize },
     /// Triangular matrix solve.
     Trsm { m: usize, n: usize },
-    /// Matrix-vector (or matrix · single-column) product.
-    Gemv { m: usize, k: usize },
     /// `Xᵀ · diag(w) · X` reduction with n rows and p columns.
     XtDiagX { n: usize, p: usize },
     /// `Xᵀ · diag(w) · Y` reduction; px and q are the design and response widths.
@@ -157,7 +147,18 @@ fn runtime_for_dispatch(policy: GpuPolicy) -> Option<&'static GpuRuntime> {
 #[inline]
 #[track_caller]
 fn decline_gpu<T>(operation: &'static str, reason: &'static str) -> Option<T> {
-    if super::global_policy() == GpuPolicy::Required {
+    decline_gpu_with_policy(operation, reason, super::global_policy())
+}
+
+/// [`decline_gpu`] under the policy of one request.
+#[inline]
+#[track_caller]
+fn decline_gpu_with_policy<T>(
+    operation: &'static str,
+    reason: &'static str,
+    gpu_policy: GpuPolicy,
+) -> Option<T> {
+    if gpu_policy == GpuPolicy::Required {
         // SAFETY: this legacy `Option` hook has no typed error channel and
         // `None` explicitly authorizes CPU execution, which Required forbids.
         panic!("gpu=required operation '{operation}' cannot execute on the GPU: {reason}");
@@ -174,28 +175,6 @@ fn invalid_gpu_request(operation: &'static str, reason: &'static str) -> ! {
     // SAFETY: invalid dimensions are caller-contract violations, not an
     // optional accelerator decline that may be represented by `None`.
     panic!("GPU operation '{operation}' received invalid input: {reason}");
-}
-
-/// Non-Linux decline that still honours `GpuPolicy::Required`. Compiled only
-/// where the CUDA backend is not, so a Linux-only call-graph sweep sees no
-/// caller: d484a091a deleted it on that reading and the `x86_64-pc-windows-gnu`
-/// cross-check of the compile gate failed at its two call sites. A
-/// `#[cfg(not(target_os = "linux"))]` item is linked by the platforms the sweep
-/// does not build.
-#[cfg(not(target_os = "linux"))]
-#[inline]
-#[track_caller]
-fn decline_gpu_with_policy<T>(
-    operation: &'static str,
-    reason: &'static str,
-    gpu_policy: GpuPolicy,
-) -> Option<T> {
-    if gpu_policy == GpuPolicy::Required {
-        // SAFETY: this legacy `Option` hook has no typed error channel and
-        // `None` explicitly authorizes CPU execution, which Required forbids.
-        panic!("gpu=required operation '{operation}' cannot execute on the GPU: {reason}");
-    }
-    None
 }
 
 /// A malformed device result is an execution fault, never an Auto decline.
@@ -237,7 +216,6 @@ impl DispatchOp {
             Self::BatchedGemm { batch, m, n, k } => {
                 2u128 * (batch as u128) * (m as u128) * (n as u128) * (k as u128)
             }
-            Self::Gemv { m, k } => 2u128 * (m as u128) * (k as u128),
             Self::Potrf { p, batch } => (batch as u128) * (p as u128).pow(3) / 3,
             Self::SmallDenseBatchedPotrf { p, batch } => (batch as u128) * (p as u128).pow(3) / 3,
             Self::Trsm { m, n } => (m as u128) * (m as u128) * (n as u128),
@@ -248,6 +226,39 @@ impl DispatchOp {
                 2u128 * (n as u128) * total * total
             }
         }
+    }
+
+    /// Bytes the operands, their scaled copies and the result take on a device
+    /// that holds the whole operation at once.
+    #[cfg(target_os = "linux")]
+    const fn device_bytes(self) -> u128 {
+        let doubles = match self {
+            Self::Gemm { m, n, k } => {
+                let (m, n, k) = (m as u128, n as u128, k as u128);
+                (m + n) * k + m * n
+            }
+            Self::BatchedGemm { batch, m, n, k } => {
+                let (m, n, k) = (m as u128, n as u128, k as u128);
+                (batch as u128) * ((m + n) * k + m * n)
+            }
+            Self::Potrf { p, batch } | Self::SmallDenseBatchedPotrf { p, batch } => {
+                (batch as u128) * (p as u128) * (p as u128)
+            }
+            Self::Trsm { m, n } => (m as u128) * (m as u128 + n as u128),
+            Self::XtDiagX { n, p } => {
+                let (n, p) = (n as u128, p as u128);
+                n * (2 * p + 1) + p * p
+            }
+            Self::XtDiagY { n, px, q } => {
+                let (n, px, q) = (n as u128, px as u128, q as u128);
+                n * (px + 2 * q + 1) + px * q
+            }
+            Self::JointHessian2x2 { n, pa, pb } => {
+                let (n, p) = (n as u128, pa as u128 + pb as u128);
+                n * (2 * p + 1) + p * p
+            }
+        };
+        doubles * size_of::<f64>() as u128
     }
 
     /// True when SOME reachable Auto dispatch policy could admit this op.
@@ -273,7 +284,6 @@ impl DispatchOp {
             Self::BatchedGemm { batch, m, n, k } => {
                 self.flops() >= min_gemm && batch > 1 && m.min(n).min(k) > 0
             }
-            Self::Gemv { m, k } => self.flops() >= min_gemm && m > 0 && k > 0,
             Self::Potrf { p, batch } => {
                 p > 0
                     && batch > 0
@@ -341,9 +351,6 @@ pub fn route_through_gpu_with_policy(
         DispatchOp::BatchedGemm { batch, m, n, k } => {
             op.flops() >= (policy.gemm_min_flops as u128) && batch > 1 && m.min(n).min(k) > 0
         }
-        DispatchOp::Gemv { m, k } => {
-            op.flops() >= (policy.gemm_min_flops as u128) && m > 0 && k > 0
-        }
         DispatchOp::Potrf { p, batch } => {
             p > 0
                 && batch > 0
@@ -365,6 +372,28 @@ pub fn route_through_gpu_with_policy(
         }
     };
     if admit { Some(runtime) } else { None }
+}
+
+/// [`route_through_gpu_with_policy`] for an operation one device holds whole.
+/// One that exceeds that device's memory budget is declined like an unprofitable
+/// one: the host can still run it, while a failed device allocation is fatal.
+#[cfg(target_os = "linux")]
+fn route_whole_to_device(
+    operation: &'static str,
+    op: DispatchOp,
+    ordinal: Option<usize>,
+    gpu_policy: GpuPolicy,
+) -> Option<&'static GpuRuntime> {
+    let runtime = route_through_gpu_with_policy(op, gpu_policy)?;
+    let budget = runtime.memory_budget_for(ordinal.unwrap_or(runtime.device.ordinal));
+    if op.device_bytes() > budget as u128 {
+        return decline_gpu_with_policy(
+            operation,
+            "its operands exceed the device's memory budget",
+            gpu_policy,
+        );
+    }
+    Some(runtime)
 }
 
 /// Minimum batch size before a batched kernel is worth splitting across more
@@ -624,7 +653,12 @@ pub(crate) fn try_fast_ab(a: ArrayView2<'_, f64>, b: ArrayView2<'_, f64>) -> Opt
     }
     #[cfg(target_os = "linux")]
     {
-        let runtime = route_through_gpu(DispatchOp::Gemm { m, n, k })?;
+        let runtime = route_whole_to_device(
+            "A·B",
+            DispatchOp::Gemm { m, n, k },
+            None,
+            super::global_policy(),
+        )?;
         Some(complete_gpu_attempt(
             "A·B",
             cuda_backend::gemm(runtime, a, b, false, false),
@@ -649,7 +683,12 @@ pub(crate) fn try_fast_atb(a: ArrayView2<'_, f64>, b: ArrayView2<'_, f64>) -> Op
     }
     #[cfg(target_os = "linux")]
     {
-        let runtime = route_through_gpu(DispatchOp::Gemm { m: p, n: q, k: n_a })?;
+        let runtime = route_whole_to_device(
+            "Aᵀ·B",
+            DispatchOp::Gemm { m: p, n: q, k: n_a },
+            None,
+            super::global_policy(),
+        )?;
         Some(complete_gpu_attempt(
             "Aᵀ·B",
             cuda_backend::gemm(runtime, a, b, true, false),
@@ -701,8 +740,7 @@ pub fn try_fast_atb_on_ordinal(
     #[cfg(target_os = "linux")]
     {
         // The size/policy gate is identical to `try_fast_atb`; only the target
-        // device differs. We still consult `route_through_gpu` so a below-floor
-        // shape declines to the caller's CPU path rather than paying PCIe cost.
+        // device differs.
         //
         // Arrow-Schur's `tile_schur_partial` reaches this gate after stacking
         // its per-row factors into one transpose tile GEMM:
@@ -711,58 +749,15 @@ pub fn try_fast_atb_on_ordinal(
         // 2*(n*M)*p^2 = 201_326_592_000 flops for one stacked tile, or
         // 1_610_612_736_000 flops across K=8 batches, so admission must be
         // keyed on work rather than the observation row count.
-        route_through_gpu(DispatchOp::Gemm { m: p, n: q, k: n_a })?;
+        route_whole_to_device(
+            "ordinal-pinned Aᵀ·B",
+            DispatchOp::Gemm { m: p, n: q, k: n_a },
+            Some(ordinal),
+            super::global_policy(),
+        )?;
         Some(complete_gpu_attempt(
             "ordinal-pinned Aᵀ·B",
             cuda_backend::gemm_on_ordinal(ordinal, a, b, true, false),
-        ))
-    }
-}
-
-#[inline]
-#[must_use]
-pub(crate) fn try_fast_av(a: ArrayView2<'_, f64>, v: ArrayView1<'_, f64>) -> Option<Array1<f64>> {
-    let (m, k) = a.dim();
-    if k != v.len() {
-        invalid_gpu_request("A·v", "the matrix width and vector length differ");
-    }
-    if m == 0 || k == 0 {
-        return decline_gpu("A·v", "the workload has an empty dimension");
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        return decline_gpu("A·v", "the CUDA backend is not compiled on this platform");
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let runtime = route_through_gpu(DispatchOp::Gemv { m, k })?;
-        Some(complete_gpu_attempt(
-            "A·v",
-            cuda_backend::gemv(runtime, a, v, false),
-        ))
-    }
-}
-
-#[inline]
-#[must_use]
-pub(crate) fn try_fast_atv(a: ArrayView2<'_, f64>, v: ArrayView1<'_, f64>) -> Option<Array1<f64>> {
-    let (n, p) = a.dim();
-    if n != v.len() {
-        invalid_gpu_request("Aᵀ·v", "the matrix height and vector length differ");
-    }
-    if n == 0 || p == 0 {
-        return decline_gpu("Aᵀ·v", "the workload has an empty dimension");
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        return decline_gpu("Aᵀ·v", "the CUDA backend is not compiled on this platform");
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let runtime = route_through_gpu(DispatchOp::Gemv { m: p, k: n })?;
-        Some(complete_gpu_attempt(
-            "Aᵀ·v",
-            cuda_backend::gemv(runtime, a, v, true),
         ))
     }
 }
@@ -786,7 +781,12 @@ pub fn try_fast_xt_diag_x(x: ArrayView2<'_, f64>, w: ArrayView1<'_, f64>) -> Opt
     }
     #[cfg(target_os = "linux")]
     {
-        let runtime = route_through_gpu(DispatchOp::XtDiagX { n, p })?;
+        let runtime = route_whole_to_device(
+            "Xᵀ·diag(w)·X",
+            DispatchOp::XtDiagX { n, p },
+            None,
+            super::global_policy(),
+        )?;
         Some(complete_gpu_attempt(
             "Xᵀ·diag(w)·X",
             cuda_backend::xt_diag_x(runtime, x, w),
@@ -837,109 +837,16 @@ pub fn try_fast_xt_diag_x_on_ordinal_with_policy(
     }
     #[cfg(target_os = "linux")]
     {
-        route_through_gpu_with_policy(DispatchOp::XtDiagX { n, p }, gpu_policy)?;
+        route_whole_to_device(
+            "ordinal-pinned Xᵀ·diag(w)·X",
+            DispatchOp::XtDiagX { n, p },
+            Some(ordinal),
+            gpu_policy,
+        )?;
         Some(complete_gpu_attempt(
             "ordinal-pinned Xᵀ·diag(w)·X",
             cuda_backend::xt_diag_x_on_ordinal(ordinal, x, w),
         ))
-    }
-}
-
-/// #1017 Phase 3: a device-resident design matrix for repeated `Xᵀ·diag(w)·X`
-/// Gram evaluations that uploads `X` to the device ONCE.
-///
-/// The per-call [`try_fast_xt_diag_x`] re-uploads the full `n×p` `X` on every
-/// call. The SAE / IRLS inner loop holds `X` fixed and rebuilds the Gram once
-/// per Newton/PIRLS weight update, so the repeated H2D of `X` is pure waste —
-/// measured on an A100 (#1412) it makes the `XtWX` GEMM ~98% of the pipeline at
-/// <20% device utilisation (the device is starved by staging, not arithmetic).
-/// This handle uploads `X` once at construction; each [`Self::gram`] crosses
-/// only the `n`-vector `w` H2D and the `p×p` Gram D2H, so the per-Gram transfer
-/// shrinks by a factor of `p`.
-///
-/// Admission keys on the same work-based [`DispatchOp::XtDiagX`] gate as the
-/// per-call path (so it engages exactly when the Gram is GPU-profitable) and the
-/// numerics are bit-identical to [`try_fast_xt_diag_x`] on the same device
-/// (same `cublasDdgmm` row-scale + `gemm` reduction order). On a non-CUDA host
-/// or a below-threshold shape, Auto makes [`Self::try_new`] return `None` and
-/// the caller keeps its CPU/per-call path; Required fails instead. Once
-/// admitted, upload or execution failures are fatal under every policy —
-/// residency never changes the result, only where (and how often) `X` is staged.
-pub struct ResidentDesignGram {
-    #[cfg(target_os = "linux")]
-    inner: super::blas::ResidentWeightedGram,
-    #[cfg(not(target_os = "linux"))]
-    _never: std::convert::Infallible,
-}
-
-impl ResidentDesignGram {
-    /// Upload `x` (`n×p`) to the device once. Auto returns `None` when CUDA is
-    /// unavailable or the shape is below the GPU Gram threshold; Required
-    /// fails loudly. An admitted upload failure is fatal under every policy.
-    #[must_use]
-    pub fn try_new(x: ArrayView2<'_, f64>) -> Option<Self> {
-        let (n, p) = x.dim();
-        if n == 0 || p == 0 {
-            return decline_gpu("resident weighted Gram upload", "the design matrix is empty");
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            decline_gpu(
-                "resident weighted Gram upload",
-                "the CUDA backend is not compiled on this platform",
-            )
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let runtime = route_through_gpu(DispatchOp::XtDiagX { n, p })?;
-            let inner = complete_gpu_attempt(
-                "resident weighted Gram upload",
-                super::blas::ResidentWeightedGram::new(runtime.device.ordinal, x),
-            );
-            Some(Self { inner })
-        }
-    }
-
-    /// Compute `Xᵀ·diag(w)·X` reusing the resident `X`. `w` must have one entry
-    /// per design row. Shape mismatches and device failures after construction
-    /// are fatal rather than being converted into a CPU continuation.
-    #[must_use]
-    pub fn gram(&self, w: ArrayView1<'_, f64>) -> Option<Array2<f64>> {
-        #[cfg(not(target_os = "linux"))]
-        {
-            // SAFETY: off CUDA, `try_new` never constructs `Self`, so this
-            // method is statically unreachable. Returning a benign `None` would
-            // silently launder that impossibility into a "GPU declined"
-            // sentinel, so fail loudly. The `w.len()` use also consumes the
-            // parameter on this target.
-            panic!(
-                "ResidentDesignGram cannot be constructed off CUDA (w.len()={})",
-                w.len()
-            )
-        }
-        #[cfg(target_os = "linux")]
-        {
-            Some(complete_gpu_attempt(
-                "resident Xᵀ·diag(w)·X",
-                self.inner.gram(w),
-            ))
-        }
-    }
-
-    /// `(n, p)` of the resident design.
-    #[must_use]
-    pub fn dims(&self) -> (usize, usize) {
-        #[cfg(not(target_os = "linux"))]
-        {
-            // SAFETY: statically unreachable off CUDA (see `gram`) — no `Self`
-            // is ever constructed on this target; fail loudly rather than
-            // return a benign sentinel.
-            panic!("ResidentDesignGram cannot be constructed off CUDA")
-        }
-        #[cfg(target_os = "linux")]
-        {
-            self.inner.dims()
-        }
     }
 }
 
@@ -997,9 +904,7 @@ pub fn try_fast_spectral_leverage_diagonal(
     }
     #[cfg(target_os = "linux")]
     {
-        // n·p² gate is shared with the X^T diag(w) X reduction — the leverage
-        // diagonal is the same O(n·p·rank)-class dense pass over the design.
-        let runtime = route_through_gpu(DispatchOp::XtDiagX { n, p })?;
+        let runtime = route_through_gpu(DispatchOp::Gemm { m: n, n: rank, k: p })?;
         let device_count = runtime.device_count().max(1);
         let byte_chunk = gam_runtime::resource::byte_balanced_row_chunk(p + rank, n);
         let target_chunks = device_count
@@ -1076,7 +981,12 @@ pub(crate) fn try_fast_xt_diag_y(
     }
     #[cfg(target_os = "linux")]
     {
-        let runtime = route_through_gpu(DispatchOp::XtDiagY { n, px, q })?;
+        let runtime = route_whole_to_device(
+            "Xᵀ·diag(w)·Y",
+            DispatchOp::XtDiagY { n, px, q },
+            None,
+            super::global_policy(),
+        )?;
         Some(complete_gpu_attempt(
             "Xᵀ·diag(w)·Y",
             cuda_backend::xt_diag_y(runtime, x, w, y),
@@ -1113,7 +1023,12 @@ pub fn try_fast_joint_hessian_2x2(
     }
     #[cfg(target_os = "linux")]
     {
-        let runtime = route_through_gpu(DispatchOp::JointHessian2x2 { n, pa, pb })?;
+        let runtime = route_whole_to_device(
+            "joint 2×2 Hessian",
+            DispatchOp::JointHessian2x2 { n, pa, pb },
+            None,
+            super::global_policy(),
+        )?;
         Some(complete_gpu_attempt(
             "joint 2×2 Hessian",
             cuda_backend::joint_hessian_2x2(runtime, x_a, x_b, w_aa, w_ab, w_bb),
@@ -1308,6 +1223,15 @@ mod pre_probe_gate_tests {
     //! outcomes with and without a CUDA runtime.
     use super::{DispatchOp, GpuDispatchPolicy};
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_weighted_gram_counts_the_design_and_its_scaled_copy() {
+        // Profitable by its flops, and too large for a card of 16 GB.
+        let gram = DispatchOp::XtDiagX { n: 3_000_000, p: 500 };
+        assert!(gram.admissible_under_any_policy());
+        assert_eq!(gram.device_bytes(), 8 * (3_000_000 * (2 * 500 + 1) + 500 * 500));
+    }
+
     #[test]
     fn admissibility_bound_never_tightens_the_real_admission() {
         // For every op the pre-probe bound admits AT LEAST what the seed policy
@@ -1340,7 +1264,6 @@ mod pre_probe_gate_tests {
                 n: 64,
                 k: 8,
             },
-            DispatchOp::Gemv { m: 512, k: 512 },
             DispatchOp::Potrf { p: 64, batch: 1 },
             DispatchOp::Potrf { p: 63, batch: 1 },
             DispatchOp::Potrf { p: 24, batch: 512 },
@@ -1370,9 +1293,6 @@ mod pre_probe_gate_tests {
                         op.flops() >= policy.gemm_min_flops as u128
                             && batch > 1
                             && m.min(n).min(k) > 0
-                    }
-                    DispatchOp::Gemv { m, k } => {
-                        op.flops() >= policy.gemm_min_flops as u128 && m > 0 && k > 0
                     }
                     DispatchOp::Potrf { p, batch } => {
                         p > 0
@@ -1762,7 +1682,7 @@ mod cuda_backend {
     //! Successful numerical results match the CPU code modulo IEEE-754
     //! reduction order.
 
-    use ndarray::{Array1, Array2, Array3, ArrayView1, ArrayView2, ArrayView3};
+    use ndarray::{Array2, Array3, ArrayView1, ArrayView2, ArrayView3};
 
     use super::super::device_runtime::GpuRuntime;
     use super::CholeskyVerdict;
@@ -1790,16 +1710,6 @@ mod cuda_backend {
         trans_b: bool,
     ) -> Option<Array2<f64>> {
         super::super::blas::gemm_on_ordinal_cuda(ordinal, a, b, trans_a, trans_b)
-    }
-
-    #[inline]
-    pub(super) fn gemv(
-        runtime: &GpuRuntime,
-        a: ArrayView2<'_, f64>,
-        v: ArrayView1<'_, f64>,
-        trans_a: bool,
-    ) -> Option<Array1<f64>> {
-        super::super::blas::gemv_cuda(runtime, a, v, trans_a)
     }
 
     #[inline]

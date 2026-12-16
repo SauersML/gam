@@ -12,7 +12,6 @@ use gam_models::inference::generative::{
     GenerativeSpec, NoiseModel, family_noise_parameter, generativespec_from_predict,
 };
 use gam_models::inference::model::{FittedEstimator, FittedFamily, FittedModel, PredictModelClass};
-use gam_models::inference::predict_io::PredictResult;
 use gam_models::survival::predict::{
     SurvivalPredictEstimand, SurvivalPredictRequest, SurvivalPredictionCovarianceMode,
     predict_competing_risks_survival, predict_latent_window_survival, predict_survival,
@@ -625,11 +624,10 @@ pub fn generative_spec_for_saved_model(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gam_data::{ColumnKindTag, DataSchema, SchemaColumn};
     use gam_models::inference::model::{
         FittedModel, FittedModelPayload, ModelKind,
     };
-    use ndarray::{Array2, array};
+    use ndarray::Array2;
 
     #[test]
     fn event_window_probability_is_the_conditional_survival_ratio() {

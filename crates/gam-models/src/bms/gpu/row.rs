@@ -3583,8 +3583,8 @@ mod row_kernel_tests {
 mod tests {
     use super::*;
     // Deliberately NOT importing `configure_global_policy`: the process-wide
-    // policy is a first-writer-wins `OnceLock`, so a test that writes it decides
-    // the backend every other test in this binary selects. `GpuPolicy` itself is
+    // policy is shared, so a test that writes it changes the backend the other
+    // tests running in this binary select. `GpuPolicy` itself is
     // no longer named here either — the availability probe moved behind
     // `gam_gpu::test_gate::gpu_for_test`, which owns the explicit `Auto`.
 

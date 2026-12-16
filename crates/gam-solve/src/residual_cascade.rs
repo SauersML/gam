@@ -179,8 +179,7 @@ use gam_math::score_opt::{
     AffineRemlProfile, ScoreJet, certified_ln_positive,
 };
 use gam_linalg::sparse_exact::{
-    SparseExactFactor, factorize_sparse_spd_strict, logdet_from_factor, solve_sparse_spd,
-    sparse_spd_factor_nnz,
+    SparseExactFactor, SparseFactorPlan, factorize_sparse_spd_strict, logdet_from_factor, solve_sparse_spd,
 };
 use gam_terms::grid_spline_2d::{chol_solve, cholesky_logdet};
 use ndarray::Array1;
@@ -3137,9 +3136,11 @@ impl Core {
     fn sparse_exact_factor(&self, lambda: f64) -> Result<Option<SparseExactFactor>, String> {
         let a = self.sparse_upper_system(lambda)?;
         let nnz_a = a.compute_nnz();
-        let nnz_l = sparse_spd_factor_nnz(&a).map_err(|error| {
-            format!("residual cascade: sparse normal-equation symbolic analysis failed: {error}")
-        })?;
+        let nnz_l = SparseFactorPlan::new(&a)
+            .map_err(|error| {
+                format!("residual cascade: sparse normal-equation symbolic analysis failed: {error}")
+            })?
+            .factor_nnz();
         log::debug!(
             "[2546-FILL] m={} nnz(A)={nnz_a} nnz(L)={nnz_l} dense_upper={} \
              fill_vs_A={:.2} fraction_of_dense={:.4}",
@@ -7080,7 +7081,7 @@ mod refinement_decision_tests {
             let core = &design.core;
             let system = core.sparse_upper_system(1.0).expect("sparse normal equations");
             let nnz_a = system.compute_nnz();
-            let nnz_l = sparse_spd_factor_nnz(&system).expect("symbolic analysis");
+            let nnz_l = SparseFactorPlan::new(&system).expect("symbolic analysis").factor_nnz();
             let dense_upper = core.m * (core.m + 1) / 2;
             println!(
                 "#2546 levels={levels} m={} nnz(A)={nnz_a} nnz(L)={nnz_l} dense_upper={dense_upper} \

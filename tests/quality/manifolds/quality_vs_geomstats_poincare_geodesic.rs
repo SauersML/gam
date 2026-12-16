@@ -34,7 +34,7 @@
 //! each point sampled in `[-0.99, 0.99]^d` then rescaled to norm ≤ 0.9 so it
 //! lies strictly inside the open unit ball where the arccosh formula is smooth.
 
-use gam::geometry::poincare::poincare_distance;
+use gam::geometry::{ConstantCurvature, RiemannianManifold};
 use gam::test_support::reference::{
     Column, QualityPair, max_abs_diff, relative_l2, rmse, run_python,
 };
@@ -109,7 +109,7 @@ fn poincare_geodesic_is_a_correct_metric() {
     fn gam_dist(flat_a: &[f64], flat_b: &[f64], dim: usize, i: usize, j: usize) -> f64 {
         let av = ArrayView1::from(point(flat_a, dim, i));
         let bv = ArrayView1::from(point(flat_b, dim, j));
-        poincare_distance(av, bv, CURVATURE).expect("gam poincare_distance")
+        ConstantCurvature::new(dim, CURVATURE).distance(av, bv).expect("gam distance")
     }
 
     for &dim in &[2usize, 4, 8] {

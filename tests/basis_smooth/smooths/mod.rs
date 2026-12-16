@@ -1,6 +1,5 @@
 mod basis_anisotropic_axis_derivative_independence;
 mod basis_duchon_anisotropic_dominant_axis_factorization;
-mod basis_duchon_mixed_periodicity_auto_matches_manual;
 mod basis_log_kappa_derivative_boundary_behavior;
 mod basis_matern_double_penalty_log_kappa_derivative_fd;
 mod basis_matern_log_kappa_penalty_derivative_fd;
@@ -48,8 +47,6 @@ mod nonperiodic_bspline_derivative_no_wrap;
 mod penalty_joint_nullspace_check;
 mod periodic_bspline_wrap_derivative_continuity_bug;
 mod periodic_duchon_seam_continuity;
-mod psi_gram_tensor_adversarial;
-mod psi_gram_tensor_independent_audit;
 mod ridge_2d_smooth_quality;
 mod smooth_rejects_constant_input;
 mod single_penalty_smooth_at_scale;

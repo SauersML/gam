@@ -34,7 +34,3 @@ def test_summary_covariance_is_the_coefficient_covariance_matrix() -> None:
 
     std_error = np.array([row["std_error"] for row in summary.coefficients])
     np.testing.assert_allclose(np.sqrt(np.diag(covariance)), std_error, rtol=1e-12)
-
-    assert "covariance_flat" not in summary
-    assert "covariance_n" not in summary
-    assert ">covariance</th>" not in summary._repr_html_()

@@ -408,7 +408,7 @@ inner_solve(β0, ρ) -> (β̃, InnerCertificate) | NonExistence(LP witness)
 | `gam-custom-family/src/joint_newton.rs:2021, 2302, 2307, 2584, 2722, 2737, 2857-2858, 3272, 3434, 3475, 3496, 3505, 5652-5660, 6181` | trust noise floor 1e-14, factors 0.5/2/4, radius [1e-12,1e6], 300 iterations, PCG constants | convex blocks: Thm B; non-convex: Moré–Sorensen with Prop 4 noise floor; PCG stopping by the decrement-noise criterion (residual in H⁻¹-norm ≤ λ_fp) | Prop 4, Thm C |
 | `inner_blockwise_fit/exact_joint_fit.rs:821-823, 848, 914, 938, 958, 1053, 1172, 2715-2716, 3284, 5974` | stall constants 30/40/0.9, `LINEAR_RATE_PROJECTION_CAP=100`, `JOINT_TRUST_MAX_ATTEMPTS=24`, … | delete; Thm B/C | Thm B, C |
 | `gam-custom-family/src/blockwise_solve.rs:713, 2211` | `MAX_BISECT=12`, 1e-14 | delete: step is closed form | Thm B |
-| `gam-solve/src/gpu/reml_outer.rs:272, 304, 333`; `gpu_kernels/sae_resident.rs:1404-1405` | 10/100/10; 16, 1e-9 | same inner loop and Prop 4 stop on GPU (γ_n with the GPU accumulation length) | Prop 4 |
+| `gpu_kernels/sae_resident.rs:1404-1405` | 16, 1e-9 | same inner loop and Prop 4 stop on GPU (γ_n with the GPU accumulation length) | Prop 4 |
 | `gam-solve/src/reml/reparameterized_inner.rs:216` | `orth_tol = 128·p·ε` | derive the factor from Higham Thm 19.4 (Householder QR, γ̃ ∝ mnu); 128 is not derived | Higham |
 
 Blockwise (Gauss–Seidel) custom-family fits: for a jointly convex objective, replace block cycles with the joint Newton step of Thm B. The joint H is already assembled for LAML. Block-coordinate descent has no computable a-posteriori certificate comparable to Thm A.

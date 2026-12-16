@@ -7,12 +7,11 @@
 pub(crate) use super::reduced_solve::ArrowSchurError;
 pub(crate) use super::system::ArrowRowBlock;
 pub(crate) use faer::Side;
-pub(crate) use gam_linalg::faer_ndarray::{FaerArrayView, FaerEigh, FaerLlt, FaerQr};
+pub(crate) use gam_linalg::faer_ndarray::{FaerArrayView, FaerEigh, FaerLlt, householder_r};
 pub(crate) use gam_linalg::triangular::{
     cholesky_solve_matrix, cholesky_solve_vector, forward_substitution_lower_matrix,
 };
 pub(crate) use gam_runtime::warm_start::Fingerprinter;
-pub(crate) use gam_terms::latent::{LatentCoordValues, LatentManifold};
 pub(crate) use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 pub(crate) use std::ops::Range;
 pub(crate) use std::sync::Arc;
@@ -104,6 +103,6 @@ pub type StreamingArrowRowBuilder =
 /// receives `out` (K doubles), and handles the H_ββ contribution on the CPU side.
 ///
 /// Constructed by `crate::gpu_kernels::arrow_schur::gpu_schur_matvec_backend` when
-/// `cuda_selected()` and K ≥ 5000. The closure is `Send + Sync` so PCG callers
+/// the runtime's `reduced_schur_matvec_should_offload` holds. The closure is `Send + Sync` so PCG callers
 /// can hold it in an `Arc`.
 pub type GpuSchurMatvec = Arc<dyn Fn(&Array1<f64>, &mut Array1<f64>) + Send + Sync>;

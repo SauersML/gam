@@ -2,8 +2,7 @@ use super::*;
 
 /// Collect the columns a parsed formula uses in a *factor-by-construction*
 /// role, so the untyped CSV/TSV/parquet-numeric loader can force them to a
-/// categorical encoding (the role-based analogue of the typed-frame
-/// categorical sentinel).
+/// categorical encoding, which a data frame declares by its column types.
 ///
 /// Only roles that are factors *regardless of the data's values* are included:
 ///

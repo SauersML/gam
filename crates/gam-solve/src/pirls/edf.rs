@@ -1,11 +1,12 @@
 use crate::estimate::EstimationError;
 use gam_linalg::faer_ndarray::{FaerSymmetricFactor, array2_to_matmut};
 use gam_linalg::matrix::SymmetricMatrix;
-use gam_linalg::utils::{StableSolver, array_is_finite};
+use gam_linalg::roundoff::SymmetricAssembly;
+use gam_linalg::sparse_exact::{SparseExactFactor, solve_sparse_spdmulti};
 use gam_problem::Coefficients;
 use ndarray::Array2;
 
-use super::{PirlsPenalty, PirlsWorkspace};
+use super::PirlsPenalty;
 
 /// Result of the stable penalized least squares solve
 #[derive(Clone)]
@@ -18,56 +19,18 @@ pub(crate) struct StablePLSResult {
     pub edf: f64,
 }
 
-/// EDF from an already-factorized dense regularized Hessian (dense path).
-///
-/// Mirrors `calculate_edfwithworkspace_with_penalty` but accepts the
-/// `FaerSymmetricFactor` that PLS already produced, eliminating the redundant
-/// second O(p³) factorization inside every PIRLS outer iteration.
-pub(super) fn calculate_edfwithworkspace_from_factor(
+/// EDF from the factorization of a dense penalized Hessian.
+pub(super) fn calculate_edf_from_factor(
     factor: &FaerSymmetricFactor,
     penalty: &PirlsPenalty,
-    workspace: &mut PirlsWorkspace,
 ) -> Result<f64, EstimationError> {
-    match penalty {
-        PirlsPenalty::Dense { e_transformed, .. } => {
-            let p = factor.n();
-            let r = e_transformed.nrows();
-            let mp = (p as f64 - r as f64).max(0.0);
-            if r == 0 {
-                return Ok(p as f64);
-            }
-            if workspace.final_aug_matrix.nrows() != p || workspace.final_aug_matrix.ncols() != r {
-                workspace.final_aug_matrix = Array2::zeros((p, r));
-            }
-            for j in 0..r {
-                for i in 0..p {
-                    workspace.final_aug_matrix[[i, j]] = e_transformed[[j, i]];
-                }
-            }
-            {
-                let mut rhsview = array2_to_matmut(&mut workspace.final_aug_matrix);
-                factor.solve_in_place(rhsview.as_mut());
-            }
-            if workspace.final_aug_matrix.nrows() == p
-                && workspace.final_aug_matrix.ncols() == r
-                && array_is_finite(&workspace.final_aug_matrix)
-            {
-                return edf_from_solution(p, r, mp, e_transformed, |i, j| {
-                    workspace.final_aug_matrix[(i, j)]
-                });
-            }
-            Err(EstimationError::InnerSolveUnresolvedAtRho {
-                context: "penalized Hessian augmented solve",
-            })
-        }
-    }
+    edf_from_solve(&penalty.root, |mut rhs| {
+        factor.solve_in_place(array2_to_matmut(&mut rhs));
+        Some(rhs)
+    })
 }
 
-/// EDF from an already-factorized sparse penalized Hessian (sparse path).
-///
-/// Mirrors `calculate_edf_with_penalty` but accepts the `SparseExactFactor`
-/// that PLS already produced, eliminating the redundant second sparse
-/// factorization inside every PIRLS outer iteration.
+/// EDF from an already-factorized sparse penalized Hessian.
 ///
 /// `tr(H⁻¹ S_λ) = tr(H⁻¹ EᵀE)` is exact either way it is formed: as
 /// `Σ_r e_r H⁻¹ e_rᵀ` against the Takahashi selected inverse (every pair inside
@@ -77,170 +40,63 @@ pub(super) fn calculate_edfwithworkspace_from_factor(
 /// is taken. For a many-level random effect `r` is the level count and the
 /// recurrence is linear in it, where the solves are quadratic.
 pub(super) fn calculate_edf_from_sparse_factor(
-    factor: &gam_linalg::sparse_exact::SparseExactFactor,
+    factor: &SparseExactFactor,
     penalty: &PirlsPenalty,
 ) -> Result<f64, EstimationError> {
-    let PirlsPenalty::Dense { e_transformed, .. } = penalty;
-    // e_transformed has shape (r, p) — cols give the coefficient dimension p.
-    let p = e_transformed.ncols();
-    let r = e_transformed.nrows();
-    let mp = (p as f64 - r as f64).max(0.0);
-    if r == 0 {
-        return Ok(p as f64);
-    }
-    let unresolved_at_rho = || EstimationError::InnerSolveUnresolvedAtRho {
-        context: "penalized Hessian selected inverse",
-    };
-    let solve_flops = 4usize.saturating_mul(factor.factor_nnz()).saturating_mul(r);
+    let root = &penalty.root;
+    let solve_flops = factor.factor_nnz().saturating_mul(4 * root.nrows());
     if factor.selected_inverse_flops() < solve_flops {
-        let taka = factor.selected_inverse().map_err(|_| unresolved_at_rho())?;
-        let tr = taka.trace_root_gram(e_transformed.view(), 0);
-        if tr.is_finite() {
-            return Ok((p as f64 - tr).clamp(mp, p as f64));
-        }
-        return Err(unresolved_at_rho());
+        let trace = factor
+            .selected_inverse()
+            .map_or(f64::NAN, |inverse| inverse.trace_root_gram(root.view(), 0));
+        return edf_from_trace(root, trace);
     }
-    let rhs_arr = e_transformed.t().to_owned();
-    let sol = gam_linalg::sparse_exact::solve_sparse_spdmulti(factor, &rhs_arr)
-        .map_err(|_| unresolved_at_rho())?;
-    if sol.nrows() == p && sol.ncols() == r && sol.iter().all(|v| v.is_finite()) {
-        return edf_from_solution(p, r, mp, e_transformed, |i, j| {
-            sol[[i, j]]
-        });
-    }
-    Err(unresolved_at_rho())
+    edf_from_solve(root, |rhs| solve_sparse_spdmulti(factor, &rhs).ok())
 }
 
+/// EDF of a penalized Hessian on either storage.
+///
+/// The factorization is a certified Cholesky, so an indefinite `H` is refused
+/// rather than turned into an EDF. `X'WX` comes from `fast_xt_diag_x`, which
+/// mirrors, so the penalty root's Gram over `r` rows is the only term that can
+/// separate the two triangles.
 pub(super) fn calculate_edf(
     penalized_hessian: &SymmetricMatrix,
-    e_transformed: &Array2<f64>,
+    penalty: &PirlsPenalty,
 ) -> Result<f64, EstimationError> {
-    let p = penalized_hessian.ncols();
-    let r = e_transformed.nrows();
-    let mp = (p as f64 - r as f64).max(0.0);
-    if r == 0 {
-        return Ok(p as f64);
-    }
-    let rhs_arr = e_transformed.t().to_owned();
-    // SymmetricMatrix::factorize() is a certified Cholesky on either storage,
-    // so an indefinite H is refused rather than turned into an EDF. `X'WX`
-    // comes from `fast_xt_diag_x`, which mirrors, so the penalty root's Gram
-    // over `r` rows is the only term that can separate the two triangles.
-    let factor = penalized_hessian
-        .factorize(gam_linalg::roundoff::SymmetricAssembly::penalized_gram(
-            0, r,
-        ))
-        .map_err(|_| EstimationError::InnerSolveUnresolvedAtRho {
-            context: "penalized Hessian Cholesky",
-        })?;
-    let sol =
-        factor
-            .solvemulti(&rhs_arr)
-            .map_err(|_| EstimationError::InnerSolveUnresolvedAtRho {
-                context: "penalized Hessian multi-solve",
-            })?;
-    if sol.nrows() == p && sol.ncols() == r && sol.iter().all(|v| v.is_finite()) {
-        return edf_from_solution(p, r, mp, e_transformed, |i, j| {
-            sol[[i, j]]
-        });
-    }
-
-    Err(EstimationError::InnerSolveUnresolvedAtRho {
-        context: "penalized Hessian solve produced a non-finite EDF block",
+    let assembly = SymmetricAssembly::penalized_gram(0, penalty.rank());
+    edf_from_solve(&penalty.root, |rhs| {
+        penalized_hessian.factorize(assembly).ok()?.solvemulti(&rhs).ok()
     })
 }
 
-pub(super) fn calculate_edf_with_penalty(
-    penalized_hessian: &SymmetricMatrix,
-    penalty: &PirlsPenalty,
+/// `p − tr(H⁻¹S)` for `S = EᵀE`, where `solve` maps `Eᵀ` to `H⁻¹Eᵀ`.
+fn edf_from_solve(
+    root: &Array2<f64>,
+    solve: impl FnOnce(Array2<f64>) -> Option<Array2<f64>>,
 ) -> Result<f64, EstimationError> {
-    match penalty {
-        PirlsPenalty::Dense { e_transformed, .. } => {
-            calculate_edf(penalized_hessian, e_transformed)
-        }
+    if root.nrows() == 0 {
+        return Ok(root.ncols() as f64);
     }
+    let trace = solve(root.t().to_owned()).map_or(f64::NAN, |solution| {
+        solution
+            .iter()
+            .zip(root.t())
+            .fold(0.0, |trace, (&solved, &entry)| trace + solved * entry)
+    });
+    edf_from_trace(root, trace)
 }
 
-pub(super) fn calculate_edfwithworkspace(
-    penalized_hessian: &Array2<f64>,
-    e_transformed: &Array2<f64>,
-    workspace: &mut PirlsWorkspace,
-) -> Result<f64, EstimationError> {
-    let p = penalized_hessian.ncols();
-    let r = e_transformed.nrows();
-    let mp = (p as f64 - r as f64).max(0.0);
-    if r == 0 {
-        return Ok(p as f64);
-    }
-    if workspace.final_aug_matrix.nrows() != p || workspace.final_aug_matrix.ncols() != r {
-        workspace.final_aug_matrix = Array2::zeros((p, r));
-    }
-    for j in 0..r {
-        for i in 0..p {
-            workspace.final_aug_matrix[[i, j]] = e_transformed[[j, i]];
-        }
-    }
-
-    let factor = StableSolver::new()
-        .factorize(penalized_hessian)
-        .map_err(|_| EstimationError::InnerSolveUnresolvedAtRho {
-            context: "penalized Hessian stable factorization",
-        })?;
-    {
-        let mut rhsview = array2_to_matmut(&mut workspace.final_aug_matrix);
-        factor.solve_in_place(rhsview.as_mut());
-    }
-    if workspace.final_aug_matrix.nrows() == p
-        && workspace.final_aug_matrix.ncols() == r
-        && array_is_finite(&workspace.final_aug_matrix)
-    {
-        return edf_from_solution(p, r, mp, e_transformed, |i, j| {
-            workspace.final_aug_matrix[(i, j)]
-        });
-    }
-
-    Err(EstimationError::InnerSolveUnresolvedAtRho {
-        context: "penalized Hessian solve produced a non-finite EDF block",
-    })
-}
-
-pub(super) fn calculate_edfwithworkspace_with_penalty(
-    penalized_hessian: &Array2<f64>,
-    penalty: &PirlsPenalty,
-    workspace: &mut PirlsWorkspace,
-) -> Result<f64, EstimationError> {
-    match penalty {
-        PirlsPenalty::Dense { e_transformed, .. } => {
-            calculate_edfwithworkspace(penalized_hessian, e_transformed, workspace)
-        }
-    }
-}
-
-#[inline]
-pub(super) fn edf_from_solution<F>(
-    p: usize,
-    r: usize,
-    mp: f64,
-    e_transformed: &Array2<f64>,
-    solved_at: F,
-) -> Result<f64, EstimationError>
-where
-    F: Fn(usize, usize) -> f64,
-{
-    let mut tr = 0.0;
-    for j in 0..r {
-        for i in 0..p {
-            tr += solved_at(i, j) * e_transformed[(j, i)];
-        }
-    }
-    // `clamp` passes NaN through, so a non-finite trace must be refused here:
-    // there is no EDF to report when tr(H⁻¹S) is not a number.
-    if !tr.is_finite() {
+/// The EDF for `trace = tr(H⁻¹S)`, at least the dimension the penalty leaves free.
+/// `clamp` passes NaN through, so a trace that is not a number is refused first.
+fn edf_from_trace(root: &Array2<f64>, trace: f64) -> Result<f64, EstimationError> {
+    if !trace.is_finite() {
         return Err(EstimationError::InnerSolveUnresolvedAtRho {
-            context: "the penalized trace tr(H^-1 S) is not a number",
+            context: "the penalized trace tr(H^-1 S)",
         });
     }
-    Ok((p as f64 - tr).clamp(mp, p as f64))
+    let (rank, p) = root.dim();
+    Ok((p as f64 - trace).clamp(p.saturating_sub(rank) as f64, p as f64))
 }
 
 #[cfg(test)]
@@ -269,7 +125,11 @@ mod tests {
         assert_eq!(e_transformed.nrows(), 3);
         assert_eq!(e_transformed.ncols(), p);
 
-        let edf = calculate_edf(&hessian, &e_transformed)
+        let penalty = PirlsPenalty {
+            gram: e_transformed.t().dot(&e_transformed),
+            root: e_transformed,
+        };
+        let edf = calculate_edf(&hessian, &penalty)
             .expect("EDF solve should succeed for an SPD Hessian with r > p");
 
         // mp = max(p - r, 0) = 0, so the EDF is floored at 0 and capped at p.
@@ -290,7 +150,7 @@ mod tests {
     #[test]
     fn sparse_factor_edf_matches_dense_edf() {
         use faer::sparse::{SparseColMat, Triplet};
-        use gam_linalg::sparse_exact::{factorize_sparse_spd, solve_sparse_spdmulti};
+        use gam_linalg::sparse_exact::factorize_sparse_spd;
 
         let levels = 9usize;
         let smooth = 3usize;
@@ -326,11 +186,11 @@ mod tests {
         let h_sparse = SparseColMat::try_new_from_triplets(p, p, &triplets).unwrap();
         let factor = factorize_sparse_spd(&h_sparse).unwrap();
 
-        let dense_edf = calculate_edf(&SymmetricMatrix::Dense(h.clone()), &e).unwrap();
-        let penalty = PirlsPenalty::Dense {
-            s_transformed: s,
-            e_transformed: e.clone(),
+        let penalty = PirlsPenalty {
+            gram: s,
+            root: e.clone(),
         };
+        let dense_edf = calculate_edf(&SymmetricMatrix::Dense(h), &penalty).unwrap();
         let sparse_edf = calculate_edf_from_sparse_factor(&factor, &penalty).unwrap();
         let tol = 1e-12 * p as f64;
         assert!(
