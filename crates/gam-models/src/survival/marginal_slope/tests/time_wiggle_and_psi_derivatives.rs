@@ -476,7 +476,8 @@ fn every_frame_beta_calculus_matches_finite_differences_2893() {
     let options = BlockwiseFitOptions::default();
     for frame in CompositionFrame::ALL {
         let family = frame.family();
-        assert!(family.composed());
+        let row_kernel_frame = matches!(frame, CompositionFrame::RigidWithoutWiggle);
+        assert_ne!(family.composed(), row_kernel_frame);
         let beta = composition_beta(&family);
         let states = composition_states(&family, &beta);
         let specs: Vec<_> = states
@@ -943,6 +944,7 @@ fn timewiggle_baseline_psi_third_information_matches_finite_difference_3061() {
 /// `∂²_θθ' {ℓ̄, ∇_β ℓ̄, H}` against the displaced `∂_θ` terms, and the chart-by-design pair
 /// terms `∂²_θψ {ℓ̄, ∇_β ℓ̄, H}` and `{D_β_a ∂²_θψ H}` against the displaced design ψ terms and
 /// sweep, for every coordinate of a Gompertz–Makeham chart and every design ψ the frame serves.
+/// These are the pairs `psi_curvature_served` declares (gam#2765, gam#3201).
 #[test]
 fn timewiggle_baseline_psi_drift_and_pair_terms_match_finite_difference_3304() {
     let options = BlockwiseFitOptions::default();
@@ -953,6 +955,10 @@ fn timewiggle_baseline_psi_drift_and_pair_terms_match_finite_difference_3304() {
         let states = composition_states(&base, &beta);
         let total = beta.len();
         let v = Array1::from_shape_fn(total, |i| ((i * 5 + 1) % 13) as f64 / 13.0 - 0.5);
+        let design_axes = frame.psi_axes().len();
+        let priced = matches!(frame, CompositionFrame::RigidWithoutWiggle);
+        assert!(base.psi_curvature_served(design_axes, false));
+        assert_ne!(base.psi_curvature_served(design_axes, true), priced);
         let theta_len = base
             .rigid_baseline_geometry()
             .expect("the fixture installs a baseline chart")
