@@ -41,9 +41,16 @@ const ROWS_PER_GROUP: usize = 256;
 
 /// Bins of a [`NodeHistogram`]. Over its `2·HISTOGRAM_REACH` standard deviations
 /// a bin is `0.016 sd` wide. The histogram's CDF is the nodes' own at every bin
-/// edge and linear between edges, so it is off by at most `h²/8·max|f′|`, under
-/// `1e-5` for a log-concave law, a hundredth of what the cubature certifies.
+/// edge and linear between edges, so inside the law's support it is off by at most
+/// `h²/8·max|f′|`, under `1e-5` for a log-concave law, a hundredth of what the
+/// cubature certifies. The density jumps at a wall, so the two outermost occupied
+/// bins end at the outermost nodes.
 const BINS: usize = 2048;
+
+/// Below this fraction of the residual standard deviation a bin convolves as a
+/// point mass at its middle: that is off by `(w/sd)²/24`, while the difference of
+/// two edge integrals loses `ε·sd/w`.
+const POINT_BIN: f64 = 1e-3;
 
 /// Half-width of a [`NodeHistogram`] in standard deviations of what it bins. A
 /// log-concave law, which every projection of a truncated Gaussian is, keeps at
@@ -98,7 +105,6 @@ enum ProjectedLaw {
 /// A projection that still has to be read off the nodes.
 struct PendingProjection {
     row: usize,
-    ambient_mean: f64,
     lift: Array1<f64>,
     residual_sd: f64,
     mean: f64,
@@ -337,7 +343,6 @@ impl<'a> TruncatedLaw<'a> {
             laws.push(ProjectedLaw::Normal { mean: f64::NAN, sd: f64::NAN });
             pending.push(PendingProjection {
                 row,
-                ambient_mean,
                 mean: ambient_mean + lift.dot(&truncation.correction.normal_mean_shift),
                 lift: lift.to_owned(),
                 residual_sd: residual_variance.sqrt(),
@@ -350,7 +355,9 @@ impl<'a> TruncatedLaw<'a> {
                 projection.node_variance =
                     projection.lift.dot(&cubature.covariance.dot(&projection.lift));
             }
-            let histograms = cubature.histograms(&truncation.normal_center, &pending)?;
+            let normal_mean =
+                &truncation.normal_center + &truncation.correction.normal_mean_shift;
+            let histograms = cubature.histograms(&normal_mean, &pending)?;
             for (projection, histogram) in pending.into_iter().zip(histograms) {
                 laws[projection.row] = ProjectedLaw::Nodes {
                     histogram,
@@ -442,24 +449,21 @@ impl ProjectionTruncation<'_> {
 
 impl ProjectionCubature {
     /// The histogram of `ambient_mean + lᵀ(u − E_untrunc[u])` over the nodes, for
-    /// every projection `l`.
+    /// every projection `l`, centred on its mean.
     ///
     /// The replicates run in parallel, each into histograms of its own, and are
     /// absorbed in replicate order, so the result does not depend on the thread
     /// count. As many are alive at once as there are threads.
     fn histograms(
         &self,
-        normal_center: &Array1<f64>,
+        normal_mean: &Array1<f64>,
         projections: &[PendingProjection],
     ) -> Result<Vec<NodeHistogram>, String> {
-        let mut lifts = Array2::<f64>::zeros((projections.len(), normal_center.len()));
+        let mut lifts = Array2::<f64>::zeros((projections.len(), normal_mean.len()));
         for (mut row, projection) in lifts.outer_iter_mut().zip(projections) {
             row.assign(&projection.lift);
         }
-        let offsets: Array1<f64> = projections
-            .iter()
-            .map(|projection| projection.ambient_mean - projection.lift.dot(normal_center))
-            .collect();
+        let offsets = lifts.dot(normal_mean);
         let empty: Vec<NodeHistogram> = projections
             .iter()
             .map(|projection| {
@@ -494,7 +498,7 @@ impl ProjectionCubature {
                         {
                             for (&value, &weight) in row.iter().zip(&weights) {
                                 if weight > 0.0 {
-                                    histogram.push(offset + value, weight);
+                                    histogram.push(value - offset, weight);
                                 }
                             }
                         }
@@ -531,11 +535,12 @@ impl ProjectionCubature {
     }
 }
 
-/// A weighted node set on the line, binned.
+/// A weighted node set on the line, binned. Everything but `center` is relative to
+/// it, so a projection the constraint hardly moves keeps its resolution however
+/// large its mean is.
 #[derive(Clone)]
 struct NodeHistogram {
-    /// Left edge of bin 0.
-    origin: f64,
+    center: f64,
     /// Bin width; zero when the nodes share one value.
     width: f64,
     mass: Vec<f64>,
@@ -546,18 +551,24 @@ struct NodeHistogram {
 impl NodeHistogram {
     fn empty(center: f64, sd: f64) -> Self {
         Self {
-            origin: center - HISTOGRAM_REACH * sd,
+            center,
             width: 2.0 * HISTOGRAM_REACH * sd / BINS as f64,
             mass: vec![0.0; BINS],
             support: (f64::INFINITY, f64::NEG_INFINITY),
         }
     }
 
+    /// Left edge of bin `index`.
+    fn edge(&self, index: usize) -> f64 {
+        (index as f64 - (BINS / 2) as f64) * self.width
+    }
+
+    /// Count a node `value` away from the centre.
     #[inline]
     fn push(&mut self, value: f64, weight: f64) {
         // A float-to-integer cast saturates, so a node past either end is counted
-        // in the end bin, and `0/0` on a zero-width histogram in bin 0.
-        let bin = ((value - self.origin) / self.width) as usize;
+        // in the end bin.
+        let bin = (value / self.width + (BINS / 2) as f64) as usize;
         self.mass[bin.min(BINS - 1)] += weight;
         self.support = (self.support.0.min(value), self.support.1.max(value));
     }
@@ -576,37 +587,43 @@ impl NodeHistogram {
     /// `(F(t), f(t))` of the histogram, uniform within each bin, convolved with
     /// `N(0, sd²)`.
     ///
-    /// The convolved CDF of a unit step is `Φ(d/sd)`, so a bin `[a, a + h]`
-    /// contributes `(J(t − a) − J(t − a − h))/h` with
+    /// The convolved CDF of a unit step is `Φ(d/sd)`, so a bin `[a, b]` contributes
+    /// `(J(t − a) − J(t − b))/(b − a)` with
     /// `J(d) = ∫_{−∞}^d Φ(x/sd)dx = d·Φ(d/sd) + sd·φ(d/sd)`, which is `max(d, 0)`
     /// at `sd = 0`.
     fn convolved(&self, point: f64, sd: f64) -> (f64, f64) {
-        if !(self.width > 0.0) {
-            let distance = point - self.origin;
-            if sd > 0.0 {
-                let (cdf, density) = normal_cdf_and_pdf(distance / sd);
-                return (cdf, density / sd);
-            }
-            return (if distance >= 0.0 { 1.0 } else { 0.0 }, 0.0);
-        }
-        let edge = |index: usize| {
-            let distance = point - (self.origin + index as f64 * self.width);
-            if sd > 0.0 {
-                let (cdf, density) = normal_cdf_and_pdf(distance / sd);
-                (distance * cdf + sd * density, cdf)
-            } else {
-                (distance.max(0.0), if distance >= 0.0 { 1.0 } else { 0.0 })
-            }
-        };
+        let point = point - self.center;
         let (mut cdf, mut density) = (0.0, 0.0);
-        let mut left = edge(0);
         for (index, &mass) in self.mass.iter().enumerate() {
-            let right = edge(index + 1);
-            cdf += mass * (left.0 - right.0);
-            density += mass * (left.1 - right.1);
-            left = right;
+            if mass == 0.0 {
+                continue;
+            }
+            let low = self.edge(index).max(self.support.0);
+            let high = self.edge(index + 1).min(self.support.1);
+            let (bin_cdf, bin_density) = if high - low > POINT_BIN * sd {
+                let integral = |distance: f64| {
+                    let (cdf, density) = normal_or_step(distance, sd);
+                    (distance * cdf + sd * sd * density, cdf)
+                };
+                let (left, right) = (integral(point - low), integral(point - high));
+                ((left.0 - right.0) / (high - low), (left.1 - right.1) / (high - low))
+            } else {
+                normal_or_step(point - (low + 0.5 * (high - low)), sd)
+            };
+            cdf += mass * bin_cdf;
+            density += mass * bin_density;
         }
-        (cdf / self.width, density / self.width)
+        (cdf, density)
+    }
+}
+
+/// `(F(d), f(d))` of `N(0, sd²)`, the unit step without a density at `sd = 0`.
+fn normal_or_step(distance: f64, sd: f64) -> (f64, f64) {
+    if sd > 0.0 {
+        let (cdf, density) = normal_cdf_and_pdf(distance / sd);
+        (cdf, density / sd)
+    } else {
+        (if distance >= 0.0 { 1.0 } else { 0.0 }, 0.0)
     }
 }
 
@@ -625,7 +642,10 @@ impl ProjectedLaw {
     /// Bounds the law puts all of its mass between, as far as they are known.
     fn support(&self) -> (f64, f64) {
         match self {
-            Self::Nodes { histogram, residual_sd, .. } if *residual_sd == 0.0 => histogram.support,
+            Self::Nodes { histogram, residual_sd, .. } if *residual_sd == 0.0 => {
+                let (low, high) = histogram.support;
+                (histogram.center + low, histogram.center + high)
+            }
             _ => (f64::NEG_INFINITY, f64::INFINITY),
         }
     }
@@ -633,14 +653,7 @@ impl ProjectedLaw {
     /// `(F(t), f(t))`, with `f = 0` where the law has no density.
     fn cdf_and_density(&self, point: f64) -> (f64, f64) {
         match *self {
-            Self::Normal { mean, sd } => {
-                if sd > 0.0 {
-                    let (cdf, density) = normal_cdf_and_pdf((point - mean) / sd);
-                    (cdf, density / sd)
-                } else {
-                    (if point >= mean { 1.0 } else { 0.0 }, 0.0)
-                }
-            }
+            Self::Normal { mean, sd } => normal_or_step(point - mean, sd),
             Self::Scalar { ambient_mean, lift, center, variance, upper } => {
                 let value = center + (point - ambient_mean) / lift;
                 let (cdf, density) = scalar_truncated_cdf_and_density(center, variance, upper, value);
@@ -782,5 +795,75 @@ impl MixtureQuantile {
         self.previous_step = step;
         self.point = next;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::constrained_posterior_correction_from_covariance;
+    use super::*;
+    use gam_problem::LinearInequalityConstraints;
+    use ndarray::array;
+
+    /// Three independent unit normals about `center`, the first two kept
+    /// non-negative, read at each row of `contrasts`.
+    fn intervals(center: Array1<f64>, contrasts: Array2<f64>, level: f64) -> Vec<(f64, f64)> {
+        let covariance = Array2::<f64>::eye(3);
+        let constraints = LinearInequalityConstraints::new(
+            array![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            array![0.0, 0.0],
+        )
+        .expect("two non-negativity rows");
+        let correction =
+            constrained_posterior_correction_from_covariance(&covariance, &center, &constraints)
+                .expect("correction")
+                .expect("both walls bind");
+        assert_eq!(correction.rows.len(), 2, "one retained row has a closed form of its own");
+        let geometry = ConstrainedPosteriorGeometry::with_moments(
+            constraints,
+            center.mapv(|value| value.max(0.0)),
+            center,
+            Some(correction),
+        );
+        ConstrainedProjectionLaw::new(&covariance, &geometry)
+            .expect("projection law")
+            .equal_tailed_intervals(contrasts.view(), level)
+            .expect("intervals")
+    }
+
+    /// A term that is orthogonal to the constrained one up to rounding has a lift
+    /// near `1e-16`, and its interval is the unconstrained normal's.
+    #[test]
+    fn a_projection_the_constraint_hardly_moves_keeps_its_normal_interval() {
+        let z = standard_normal_quantile(0.975).expect("quantile");
+        for lift in [1e-16, 1e-15, 1e-13, 1e-12, 1e-9, 1e-6] {
+            let (lower, upper) =
+                intervals(array![0.1, -0.2, 50.0], array![[lift, 0.0, 1.0]], 0.95)[0];
+            assert!(
+                (lower - (50.0 - z)).abs() < 1e-5 && (upper - (50.0 + z)).abs() < 1e-5,
+                "lift {lift:e}: [{lower}, {upper}] against 50 -+ {z}"
+            );
+        }
+    }
+
+    /// The density jumps at a wall. With independent normals the constrained
+    /// coordinate's law is a scalar truncated normal, so its CDF at the reported
+    /// ends has a closed form.
+    #[test]
+    fn the_interval_of_a_coordinate_on_its_wall_leaves_the_stated_tails() {
+        for center in [0.0, -3.0] {
+            for level in [0.95, 0.99, 0.999] {
+                let (lower, upper) =
+                    intervals(array![center, -0.2, 0.0], array![[1.0, 0.0, 0.0]], level)[0];
+                let tail = 0.5 * (1.0 - level);
+                for (end, wanted) in [(lower, tail), (upper, 1.0 - tail)] {
+                    let (cdf, _) = scalar_truncated_cdf_and_density(center, 1.0, f64::INFINITY, end);
+                    assert!(
+                        (cdf - wanted).abs() < 2e-4,
+                        "centre {center}, level {level}: the CDF at {end} is {cdf}, not {wanted}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -210,12 +210,17 @@ pub(super) struct MomentAccuracy {
     /// Which block of lattice shifts the replicates run. Laws whose errors are
     /// averaged take different streams, so the errors are independent.
     stream: usize,
+    /// Independently shifted lattices the standard error is read from.
+    pub(super) replicates: usize,
 }
 
 impl MomentAccuracy {
     /// One law, published on its own: `averaged(0, 1)`.
-    pub(super) const SINGLE: Self =
-        Self { standard_error: ORTHANT_MOMENT_RELATIVE_TOLERANCE, stream: 0 };
+    pub(super) const SINGLE: Self = Self {
+        standard_error: ORTHANT_MOMENT_RELATIVE_TOLERANCE,
+        stream: 0,
+        replicates: ORTHANT_MOMENT_REPLICATES,
+    };
 
     /// Law `index` of `count` whose equally weighted average is what is
     /// published. The average of `count` independent errors of standard error
@@ -225,6 +230,7 @@ impl MomentAccuracy {
         Self {
             standard_error: ORTHANT_MOMENT_RELATIVE_TOLERANCE * (count as f64).sqrt(),
             stream: index,
+            ..Self::SINGLE
         }
     }
 }
@@ -264,7 +270,7 @@ pub(super) fn certified_orthant_moments(
         ));
     }
     let scale: Vec<f64> = (0..q).map(|i| covariance[[i, i]].sqrt()).collect();
-    let mut replicates: Vec<OrthantAccumulator> = (0..ORTHANT_MOMENT_REPLICATES)
+    let mut replicates: Vec<OrthantAccumulator> = (0..rule.replicates())
         .map(|_| OrthantAccumulator::new(q))
         .collect();
     let mut evaluated = 0usize;
@@ -277,7 +283,7 @@ pub(super) fn certified_orthant_moments(
             })
         })?;
         evaluated = target;
-        let nodes = evaluated * ORTHANT_MOMENT_REPLICATES;
+        let nodes = evaluated * rule.replicates();
         let per_replicate = replicates
             .iter()
             .map(OrthantAccumulator::moments)
@@ -292,8 +298,9 @@ pub(super) fn certified_orthant_moments(
         if error <= standard_error {
             log::trace!(
                 "[orthant-cubature] q={q} certified at {nodes} nodes over \
-                 {ORTHANT_MOMENT_REPLICATES} replicate lattices: replicate standard error \
+                 {} replicate lattices: replicate standard error \
                  {error:.3e} (target {standard_error:.1e}), proposal efficiency {:.3}%, tilt {}",
+                rule.replicates(),
                 100.0 * efficiency,
                 rule.tilt_status
             );
@@ -1025,7 +1032,7 @@ pub(super) struct OrthantRule {
     tilt_status: TiltStatus,
     /// `q + tangent_dimension` lattice generators.
     generator: Vec<f64>,
-    /// [`ORTHANT_MOMENT_REPLICATES`] shifts of the same length.
+    /// shifts of the same length, one per replicate.
     shifts: Vec<Vec<f64>>,
     tangent_dimension: usize,
     accuracy: MomentAccuracy,
@@ -1067,13 +1074,13 @@ impl OrthantRule {
     ) -> Self {
         let q = face.mean.len();
         let dimension = q + tangent_dimension;
-        let first_replicate = accuracy.stream * ORTHANT_MOMENT_REPLICATES;
+        let first_replicate = accuracy.stream * accuracy.replicates;
         Self {
             face,
             tilt: tilt.unwrap_or_else(|| Array1::zeros(q)),
             tilt_status,
             generator: kronecker_generator(dimension),
-            shifts: (first_replicate..first_replicate + ORTHANT_MOMENT_REPLICATES)
+            shifts: (first_replicate..first_replicate + accuracy.replicates)
                 .map(|replicate| lattice_shift(replicate, dimension))
                 .collect(),
             tangent_dimension,
@@ -1100,8 +1107,9 @@ impl OrthantRule {
     ) -> Result<(), String> {
         let shift = self.shifts.get(replicate).ok_or_else(|| {
             format!(
-                "the orthant rule carries {ORTHANT_MOMENT_REPLICATES} replicate lattices; \
-                 replicate {replicate} does not exist"
+                "the orthant rule carries {} replicate lattices; replicate {replicate} does \
+                 not exist",
+                self.shifts.len()
             )
         })?;
         for start in (first..last).step_by(BLOCK_NODES) {
@@ -1239,10 +1247,11 @@ impl OrthantRule {
             "truncated moments for a {q}-dimensional constraint face did not reach the certified \
              accuracy: the replicate standard error {error:.3e} still exceeds \
              {:.1e} at {nodes} cubature nodes over \
-             {ORTHANT_MOMENT_REPLICATES} replicate lattices; the proposal's effective sample size \
+             {} replicate lattices; the proposal's effective sample size \
              is {:.4}% of its nodes and its tilt {} (wall depth {depth_min:.2}..{depth_max:.2} \
              sd, max |correlation| between constraint normals {corr_max:.3})",
             self.accuracy.standard_error,
+            self.replicates(),
             100.0 * efficiency,
             self.tilt_status
         )
