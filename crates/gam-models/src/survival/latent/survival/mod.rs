@@ -2315,6 +2315,45 @@ pub fn latent_window_log_survival(
     latent_survival_row_primary_value(quadctx, &row, point, false)
 }
 
+/// Log-likelihood of one row at `mu` and `sigma`, its derivative along `log σ`,
+/// and minus its second derivative there, from the row the latent families fit.
+pub fn latent_survival_row_frailty_score(
+    quadctx: &QuadratureContext,
+    row: &LatentSurvivalRow,
+    mu: f64,
+    sigma: f64,
+) -> Result<[f64; 3], LatentSurvivalError> {
+    row.validate()
+        .map_err(|error| LatentSurvivalError::InvalidDataset {
+            reason: error.to_string(),
+        })?;
+    let (exit, right, qdot_exit) = match row.event_type {
+        LatentSurvivalEventType::RightCensored => (row.mass_exit, row.mass_exit, 1.0),
+        LatentSurvivalEventType::ExactEvent => (
+            row.mass_exit,
+            row.mass_exit,
+            row.hazard_loaded / row.mass_exit,
+        ),
+        LatentSurvivalEventType::IntervalCensored => (row.mass_left, row.mass_right, 1.0),
+    };
+    let point = LatentSurvivalPrimaryPoint {
+        q_entry: row.mass_entry.ln(),
+        q_exit: exit.ln(),
+        qdot_exit,
+        q_right: right.ln(),
+        mu,
+        sigma,
+    };
+    let jet = latent_survival_row_primary_jet::<LATENT_SURVIVAL_PRIMARY_DIM, _>(
+        &LatentOrder2Backend,
+        quadctx,
+        row,
+        point,
+    )?;
+    let s = LATENT_SURVIVAL_PRIMARY_LOG_SIGMA;
+    Ok([jet.value(), jet.g()[s], -jet.h()[s][s]])
+}
+
 fn latent_survival_row_primary_one_seed_fixed_sigma(
     quadctx: &QuadratureContext,
     row: &LatentSurvivalRow,
