@@ -5,8 +5,6 @@ pub mod edm_row;
 pub mod fast_channel;
 pub mod fractional_rank;
 pub mod gaussian_reciprocal;
-mod jet_algebra;
-pub mod jet_partitions;
 pub mod jet_scalar;
 pub mod jet_tower;
 pub mod nested_dual;
@@ -29,3 +27,5 @@ mod edm_row_oracle_tests;
 mod jet_gamma_oracle_tests;
 #[cfg(test)]
 mod jet_poisson_oracle_tests;
+#[cfg(test)]
+mod partition_rule_tests;
