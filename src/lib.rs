@@ -62,12 +62,11 @@ pub mod getting_started {
 // `gam::…` paths and stay drop-in for both compilation units.
 extern crate self as gam;
 
-
 /// Register the engine's cross-crate hooks (GPU dispatch, the higher-order
 /// LAML corrector, the rho-posterior escalator). Idempotent: only the first
 /// call has effect. [`fit_from_formula`], [`fit_from_formula_with_notes`] and
-/// [`fit_model`] do this themselves. A program that calls lower-level fits calls
-/// this first, because without the hooks they leave the corrections out.
+/// [`fit_model`] do this themselves. A program that calls lower-level fits
+/// calls this first.
 ///
 /// Parallelism needs no setup. Every entry point runs its computation on the
 /// process's own worker pool through [`parallel::install`], which builds the
@@ -136,7 +135,7 @@ pub fn fit_model(request: FitRequest<'_>) -> Result<FitResult, WorkflowError> {
 
 #[cfg(test)]
 mod hook_tests {
-    /// Without the hooks a fit silently has another criterion than the program's.
+    /// Without the hooks a fit has another criterion than the program's.
     #[test]
     fn a_fit_registers_the_hooks() {
         let rows = (0..20)
@@ -323,8 +322,9 @@ pub use gam_models::fit_orchestration::{
     SurvivalLocationScaleFitRequest, SurvivalLocationScaleFitResult,
     SurvivalMarginalSlopeFitRequest, SurvivalTransformationFitRequest,
     SurvivalTransformationFitResult, SurvivalTransformationTermSpec,
-    TransformationNormalFitRequest, WorkflowError, fit_residual_cascade_from_formula, fit_spline_scan_from_formula, is_binary_response,
-    materialize, prepare_survival_time_stack, residual_cascade_fast_path,
+    TransformationNormalFitRequest, WorkflowError, fit_residual_cascade_from_formula,
+    fit_spline_scan_from_formula, is_binary_response, materialize, prepare_survival_time_stack,
+    residual_cascade_fast_path,
     residual_cascade_structural_signature, resolve_family,
     resolve_offset_column, resolve_weight_column, response_column_kind, spline_scan_fast_path,
 };
