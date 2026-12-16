@@ -133,11 +133,7 @@ pub(crate) fn parse_formula_dsl(formula: &str) -> Result<FormulaDslParse, String
     validate_balanced_delimiters(formula, "invalid formula syntax")?;
     let mut parsed =
         FormulaParser::parse(Rule::formula, formula).map_err(|e| FormulaDslError::ParseError {
-            reason: format!(
-                "invalid formula syntax: {}\n{}",
-                e.renamed_rules(rule_name),
-                formula_syntax_hint(formula)
-            ),
+            reason: format!("invalid formula syntax: {e}"),
         })?;
     let formula_pair = parsed.next().ok_or_else(|| FormulaDslError::ParseError {
         reason: "invalid formula syntax: empty parse".to_string(),
@@ -211,35 +207,6 @@ impl QuoteTracker {
 
 fn delimiter_balance_error(prefix: &str) -> String {
     format!("{prefix}: unbalanced parentheses or quotes")
-}
-
-/// What a grammar rule is called in an error message.
-fn rule_name(rule: &Rule) -> String {
-    match rule {
-        Rule::add_op => "`+` or `-`".to_string(),
-        Rule::mul_op => "`*` or `/`".to_string(),
-        Rule::interact_op => "`:`".to_string(),
-        Rule::pow_op => "`^`".to_string(),
-        Rule::EOI => "end of formula".to_string(),
-        other => format!("{other:?}"),
-    }
-}
-
-/// The next step after a grammar failure, by what the formula lacks.
-fn formula_syntax_hint(formula: &str) -> &'static str {
-    let mut quotes = QuoteTracker::default();
-    let mut has_tilde = false;
-    for ch in formula.chars() {
-        if !quotes.step(ch) && ch == '~' {
-            has_tilde = true;
-        }
-    }
-    if has_tilde {
-        "Write a formula as `response ~ term + term`, for example `y ~ s(x) + z`. \
-         Put a column name with a space or symbol in backticks, as in s(`body mass`)."
-    } else {
-        "A formula needs `~` between the response and the terms, for example `y ~ s(x) + z`."
-    }
 }
 
 // Pest reports malformed delimiters as a generic parse failure. We validate the
@@ -2356,7 +2323,7 @@ pub(crate) fn option_usize(
             FormulaDslError::InvalidArgument {
                 reason: format!(
                     "option `{key}={raw}` is not a non-negative integer; \
-                     use a whole number, 0 or more ({err})"
+                     expected a whole number >= 0: {err}"
                 ),
             }
             .into()
@@ -3925,9 +3892,7 @@ fn parse_term_quoted(raw: &str) -> Result<ParsedTerm, String> {
             }
             _ => {
                 return Err(format!(
-                    "unknown term function `{name}` in '{raw}'. A formula has no functions of a \
-                     column such as log(x) or I(x^2): compute the column in the data and use \
-                     its name, or use s(x). Supported: bounded(), linear(), nonnegative(), nonpositive(), smooth()/s(), cyclic(), thinplate()/thin_plate()/tps(), te(), t2(), ti(), fs(), sz(), group(), factor(), sphere()/sos()/spherical(), s2(), matern(), duchon(), mjs(), curv(), pca(), slope(), linkwiggle(), timewiggle(), link(), survmodel()"
+                    "unknown term function `{name}` in '{raw}'. Supported: bounded(), linear(), nonnegative(), nonpositive(), smooth()/s(), cyclic(), thinplate()/thin_plate()/tps(), te(), t2(), ti(), fs(), sz(), group(), factor(), sphere()/sos()/spherical(), s2(), matern(), duchon(), mjs(), curv(), pca(), slope(), linkwiggle(), timewiggle(), link(), survmodel()"
                 ));
             }
         }
