@@ -2933,10 +2933,87 @@ mod gram_inner_contraction_tests {
         assert_eq!(published.absolute_sums, accumulation.absolute_sums);
     }
 
-    /// gam#4592: one ulp of a primary moves the gradient by the row curvature times
-    /// that ulp. The workspace must publish at least the movement that the nearest
-    /// other representable primaries cause, or a mode at the resolution of its own
-    /// coefficients is refused.
+    /// One coefficient, read by every row as its primary, against `½c(β − yᵢ)²`.
+    struct StiffKernel {
+        beta: f64,
+        curvature: f64,
+        targets: Vec<f64>,
+    }
+
+    impl gam_math::jet_tower::RowProgram<1> for StiffKernel {
+        fn n_rows(&self) -> usize {
+            self.targets.len()
+        }
+        fn primaries(&self, _: usize) -> Result<[f64; 1], String> {
+            Ok([self.beta])
+        }
+        fn eval<S: gam_math::jet_scalar::JetScalar<1>>(
+            &self,
+            row: usize,
+            p: &[S; 1],
+        ) -> Result<S, String> {
+            let gap = p[0].sub(&S::constant(self.targets[row]));
+            Ok(gap.mul(&gap).scale(0.5 * self.curvature))
+        }
+    }
+
+    impl RowKernel<1> for StiffKernel {
+        fn n_coefficients(&self) -> usize {
+            1
+        }
+        fn jacobian_action(&self, _: usize, d_beta: &[f64]) -> [f64; 1] {
+            [d_beta[0]]
+        }
+        fn jacobian_transpose_action(&self, _: usize, v: &[f64; 1], out: &mut [f64]) {
+            out[0] += v[0];
+        }
+        fn add_pullback_hessian(&self, _: usize, h: &[[f64; 1]; 1], target: &mut Array2<f64>) {
+            target[[0, 0]] += h[0][0];
+        }
+        fn add_diagonal_quadratic(&self, _: usize, h: &[[f64; 1]; 1], diag: &mut [f64]) {
+            diag[0] += h[0][0];
+        }
+    }
+
+    /// gam#4592: the targets sit on two neighbouring numbers, so the optimum lies
+    /// between them and no coefficient has a smaller gradient than either. The bands
+    /// must cover that residual, and must not cover one of ten bands.
+    #[test]
+    fn a_mode_between_two_numbers_is_within_its_bands_and_a_real_residual_is_not_4592() {
+        let (lower, curvature) = (12.4_f64, 4.0e13);
+        let targets: Vec<f64> = [lower, lower.next_up()].repeat(4);
+        let hessian = curvature * targets.len() as f64;
+        let read = |beta: f64| {
+            let targets = targets.clone();
+            let workspace = RowKernelHessianWorkspace::new(StiffKernel { beta, curvature, targets })
+                .expect("workspace");
+            let gradient = workspace.joint_gradient_evaluation().unwrap().unwrap().gradient[0];
+            let sum = workspace.joint_gradient_accumulation().unwrap().unwrap();
+            let sum_band = gam_linalg::roundoff::accumulation_growth(sum.accumulation_depth)
+                * sum.absolute_sums[0];
+            let formation = workspace
+                .joint_gradient_formation_bands()
+                .unwrap()
+                .expect("the row-kernel workspace publishes formation bands")[0];
+            (gradient.abs(), sum_band, formation)
+        };
+        for beta in [lower, lower.next_up()] {
+            let (residual, sum_band, formation) = read(beta);
+            assert!(residual > 0.1, "the optimum is not representable, residual {residual:.3e}");
+            assert!(sum_band < 1.0e-3 * residual, "the sum alone resolves {sum_band:.3e}");
+            assert!(residual <= sum_band + formation, "{residual:.3e} above {formation:.3e}");
+        }
+        let band = read(lower).2;
+        let (residual, sum_band, formation) = read(lower + 10.0 * band / hessian);
+        assert!(
+            residual > 5.0 * (sum_band + formation),
+            "a residual of ten bands is {residual:.3e} against {:.3e}",
+            sum_band + formation
+        );
+    }
+
+    /// gam#4592: the bands sum every curvature entry, the mixed ones included, against
+    /// an independent serial reference.
     #[test]
     fn formation_bands_cover_the_rounding_of_the_primaries_4592() {
         use gam_math::jet_tower::RowProgram;
