@@ -2670,7 +2670,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                 // PCG closure so each CG iter (called hundreds-to-
                 // thousands of times per outer iter at large scale)
                 // reuses the buffer instead of allocating per call.
-                // RefCell because solve_spd_pcg* expects `Fn` (immutable
+                // RefCell because solve_spd_pcg_with_info_into expects `Fn` (immutable
                 // borrow of captures) and we need interior mutability
                 // to write into the workspace.
                 let penalty_workspace = RefCell::new(Array1::<f64>::zeros(total_p));
