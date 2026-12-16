@@ -1137,13 +1137,11 @@ pub(crate) fn rescale_gaussian_location_scale_to_raw(
     response_scale: f64,
     raw_offsets: &GaussianLocationScaleRawOffsets,
 ) -> Result<(), String> {
-    let units = if result
-        .fit
-        .fit
-        .geometry
-        .as_ref()
-        .map_or(true, |geometry| geometry.coefficient_gauge.is_identity())
-    {
+    // A constrained posterior is stated on the active coordinates, like the precision it
+    // truncates. Composing the units into the gauge leaves both as solved.
+    let units = if result.fit.fit.geometry.as_ref().map_or(true, |geometry| {
+        geometry.coefficient_gauge.is_identity() && geometry.constrained_posterior.is_none()
+    }) {
         ActiveFrameUnits::RescalePrecision
     } else {
         ActiveFrameUnits::ComposeIntoGauge
