@@ -6485,43 +6485,11 @@ const RESOLVED_AXIS_POINTS: usize = 129;
 /// the tails the grid does not reach cannot move a reported level.
 const RESOLVED_AXIS_HALFWIDTH: f64 = 8.0;
 
-/// The coordinate of a Gaussian law along which a response moves most, in the
-/// law's own units (gam#3560): `argmax_i |g(mu + h_i e_i) − g(mu − h_i e_i)|`
-/// with `h_i` a half standard deviation of coordinate `i`.
-///
-/// This is a choice of WHICH axis [`central_response_interval`] resolves
-/// exactly, and it cannot bias that interval: the factorization
-/// `F(s) = E_V[P(h_V(T) ≤ s)]` is an identity for every ordering of the
-/// coordinates, so the pick moves only which of the two error terms dominates —
-/// the outer Gauss–Hermite rule's, or the resolved axis's. Picking the
-/// coordinate the response actually moves along puts the exact treatment where
-/// the law's spread reaches the response, and leaves the quadrature the
-/// directions it integrates well.
-///
-/// The step is a half standard deviation rather than a derivative's: the
-/// comparison is over the bulk of the law, where the response's motion decides
-/// the band, not at a point where its local slope might.
-///
-/// A coordinate with no spread is never picked. When no coordinate has any, the
-/// law is a point mass and the first coordinate is returned; the interval then
-/// reports `Ok(None)` for it.
-pub fn most_responsive_axis<const D: usize, F, E>(
-    mu: [f64; D],
-    cov: [[f64; D]; D],
-    g: F,
-) -> Result<usize, E>
-where
-    F: Fn([f64; D]) -> Result<f64, E>,
-    E: From<String>,
-{
-    Ok(rank_axes_by_response_motion(mu, cov, g)?
-        .first()
-        .copied()
-        .unwrap_or(0))
-}
-
 /// Every coordinate of a Gaussian law, ordered by how far the response moves
-/// along it in the law's own units (gam#3560): the motion
+/// along it in the law's own units (gam#3560), for [`central_response_interval`]
+/// to resolve exactly. The factorization `F(s) = E_V[P(h_V(T) ≤ s)]` holds for
+/// every ordering, so the order moves only which error term dominates. It is the
+/// motion
 /// `|g(mu + h_i e_i) − g(mu − h_i e_i)|` with `h_i` a half standard deviation of
 /// coordinate `i`. Ties keep the lower coordinate, so the order is a function of
 /// the law and the response and not of an iteration order. A coordinate with no
@@ -7021,7 +6989,7 @@ where
 /// the precondition is selecting a valid decomposition, not falling back from an
 /// invalid one.
 ///
-/// Axes are tried in the order [`most_responsive_axis`] ranks them, so the exact
+/// Axes are tried in the order [`rank_axes_by_response_motion`] ranks them, so the exact
 /// treatment lands where the law's spread reaches the response whenever that
 /// axis is admissible. A coordinate with no spread resolves nothing and the next
 /// is tried; when no coordinate has any, the law is a point mass in the response
@@ -7446,8 +7414,8 @@ mod response_interval_tests {
         };
         let identity = [[1.0, 0.0], [0.0, 1.0]];
         assert_eq!(
-            most_responsive_axis::<2, _, String>([0.0, 0.0], identity, response)
-                .expect("a finite response ranks its axes"),
+            rank_axes_by_response_motion::<2, _, String>([0.0, 0.0], identity, response)
+                .expect("a finite response ranks its axes")[0],
             0,
             "precondition: the turning coordinate must be the one the response moves most along, \
              or this test never reaches the pass-over"
