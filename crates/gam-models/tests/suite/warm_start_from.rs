@@ -147,6 +147,50 @@ fn a_warm_refit_on_the_parents_inputs_resumes_its_point_with_no_outer_iteration(
     );
 }
 
+/// A fit drops its zero-weight rows before it records its inputs, so the same
+/// table with such a row is still the parent's own.
+#[test]
+fn a_zero_weight_row_does_not_stop_a_resume() {
+    let plain = fixture(0x57A2_7F20);
+    let mut headers = plain.headers.clone();
+    headers.push("w".to_string());
+    let records = plain
+        .values
+        .rows()
+        .into_iter()
+        .enumerate()
+        .map(|(row, values)| {
+            let weight = if row == 7 { "0" } else { "1" };
+            values
+                .iter()
+                .map(f64::to_string)
+                .chain([weight.to_string()])
+                .collect::<StringRecord>()
+        })
+        .collect();
+    let data = encode_recordswith_inferred_schema(headers, records).expect("encode the weights");
+    let weighted = FitConfig {
+        weight_column: Some("w".to_string()),
+        ..config("age0")
+    };
+    let cold = fit(&data, &weighted);
+    let warm_start = resolve_warm_start(&cold, FORMULA, &data, &weighted)
+        .expect("a model of the same formula resolves");
+    assert!(warm_start.same_inputs, "the same table and request");
+    let warm = fit(
+        &data,
+        &FitConfig {
+            warm_start: Some(warm_start.clone()),
+            ..weighted
+        },
+    );
+    assert_eq!(
+        warm_start.recorded(),
+        Some(gam_problem::custom_family::WarmStartOutcome::Resumed)
+    );
+    assert_eq!(outer_iterations(&warm), 0);
+}
+
 #[test]
 fn a_warm_start_from_other_data_joins_the_multistart_and_never_raises_the_criterion() {
     let parent = fit(&fixture(0x57A2_7F20), &config("age0"));
