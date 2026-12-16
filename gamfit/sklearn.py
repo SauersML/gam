@@ -44,15 +44,19 @@ _BaseT = TypeVar("_BaseT", bound="_BaseGAMEstimator")
 # the SurvivalPrediction object returned by Model.predict.
 
 
-def _positional_columns(X: Any) -> dict[str, Any]:
+def _positional_columns(X: Any, min_samples: int = 1) -> dict[str, Any]:
     """Validate an unnamed ``X`` and bind its columns as ``x0, x1, ...``.
 
     Unnamed inputs (numpy arrays, nested lists, ``__array__`` objects, frames
     without string column labels) carry no schema, so they must be numeric;
     scikit-learn's own validator rejects sparse, complex, empty, and
     non-finite input with the messages the estimator contract expects.
+    ``min_samples`` is 2 for a fit: one row leaves no residual contrast to
+    estimate a scale or a smoothing parameter from.
     """
-    array = check_array(X, dtype="numeric", input_name="X")
+    array = check_array(
+        X, dtype="numeric", input_name="X", ensure_min_samples=min_samples
+    )
     columns, _kind = _table_column_views(array)
     return columns
 
@@ -110,7 +114,7 @@ class _BaseGAMEstimator(BaseEstimator):
     def _fit_model(self: _BaseT, X: Any, y: Any, sample_weight: Any) -> _BaseT:
         names = _input_column_names(X)
         if names is None:
-            table: Any = _positional_columns(X)
+            table: Any = _positional_columns(X, min_samples=2)
             columns = list(table)
         else:
             table = X
