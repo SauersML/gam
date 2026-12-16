@@ -1,4 +1,3 @@
-mod anova_atom_fission;
 mod beta_logistic_link;
 mod custom_poisson_identity_family;
 mod custom_shape_families;
