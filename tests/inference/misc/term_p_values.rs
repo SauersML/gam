@@ -156,6 +156,48 @@ fn assert_null_smooth_is_uniform(family: &str, index: u64, draw: fn(f64, &mut St
     assert_uniform(family, &p_values, 0.001);
 }
 
+/// The weights move the centers of the smooths, and no number of the table may depend on them.
+#[test]
+fn a_weight_and_equal_rows_give_the_same_table() {
+    for family in ["poisson", "binomial"] {
+        let mut rng = StdRng::seed_from_u64(3031);
+        let (mut weighted, mut single) = (Vec::new(), Vec::new());
+        for i in 0..150 {
+            let copies = 1 + i % 3;
+            let (x1, x2) = (unit(&mut rng), unit(&mut rng));
+            let eta = 0.8 * (TAU * x1).sin() + 0.4 * (TAU * x2).cos();
+            let y: Vec<f64> = if family == "poisson" {
+                vec![poisson(eta.exp(), &mut rng); copies]
+            } else {
+                (0..copies).map(|_| bernoulli(logistic(eta), &mut rng)).collect()
+            };
+            let mean = y.iter().sum::<f64>() / copies as f64;
+            weighted.push([x1, x2, mean, copies as f64]);
+            single.extend(y.into_iter().map(|y| [x1, x2, y]));
+        }
+        let with_weights = FitConfig { weight_column: Some("w".to_string()), ..config(family) };
+        let [one, other] = [
+            (columns(["x1", "x2", "y", "w"], &weighted), with_weights),
+            (columns(["x1", "x2", "y"], &single), config(family)),
+        ]
+        .map(|(data, config)| {
+            let fit = fit_standard("y ~ s(x1) + s(x2)", &data, &config);
+            smooth_term_summary_rows(&fit.design, &fit.fit, SummaryBlockOffset::default())
+        });
+        assert_eq!([one.len(), other.len()], [2; 2], "{family}");
+        for (one, other) in one.iter().zip(&other) {
+            let [a, b] = [one, other].map(|row| {
+                let (statistic, p) = (row.chi_sq.expect("a statistic"), row.pvalue.expect("a p"));
+                [row.edf, row.ref_df, statistic, p]
+            });
+            for (a, b) in a.into_iter().zip(b) {
+                let gap = (a - b).abs();
+                assert!(gap <= 1e-5 * b.abs() + 1e-12, "{family}, {}: {a} and {b}", one.name);
+            }
+        }
+    }
+}
+
 #[test]
 fn gaussian_null_smooth_wald_size_is_within_monte_carlo_error() {
     assert_null_smooth_is_uniform("gaussian", 0, |f, rng| f + normal(0.5, rng));
