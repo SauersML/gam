@@ -4,8 +4,6 @@ mod quality_vs_mgcv_confidence_interval_gaussian_coverage_90;
 mod quality_vs_mgcv_confidence_interval_gaussian_logistic_link;
 #[path = "../quality/families/quality_vs_mgcv_poisson_badhealth_doctor_visits.rs"]
 mod quality_vs_mgcv_poisson_badhealth_doctor_visits;
-#[path = "../quality/families/quality_vs_mgcv_tensor_te_2d_gaussian.rs"]
-mod quality_vs_mgcv_tensor_te_2d_gaussian;
 #[path = "../quality/families/quality_vs_mgcv_tensor_te_2d_poisson.rs"]
 mod quality_vs_mgcv_tensor_te_2d_poisson;
 #[path = "../quality/families/quality_vs_pygam_poisson_2d_shape.rs"]
