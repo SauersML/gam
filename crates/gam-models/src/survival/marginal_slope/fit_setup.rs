@@ -633,8 +633,8 @@ impl PooledPilotState {
 /// minimizer. The last is a score that keeps its sign out to the end of the
 /// f64 range, or flattens to rounding with no curvature left, as a separable
 /// or degenerate pilot does. The slope becomes part of the model (the slope
-/// block's fixed offset, the frailty identification gate, the absorber
-/// columns and the saved `baseline_slope`), so a best-so-far probe or a
+/// block's fixed offset, the frailty identification gate
+/// and the saved `baseline_slope`), so a best-so-far probe or a
 /// silent `0.0` would change the fitted model with nothing recording it.
 ///
 /// The solve has no iteration cap and no absolute tolerance. The bracket

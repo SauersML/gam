@@ -69,7 +69,8 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 /// * a fit's deviance is stored in place of the penalized residual, and
 ///   `used_device`, which was false in every fit, no longer is;
 /// * a standard fit's learned link is kept in the coefficients of a
-///   [`CentredWarp`], without a shift of its index.
+///   [`CentredWarp`], without a shift of its index;
+/// * the influence columns of a survival marginal-slope fit are no longer stored.
 pub const MODEL_PAYLOAD_VERSION: u32 = 46;
 
 /// Exact topology required to replay a saved survival location-scale fit.
@@ -389,14 +390,6 @@ pub struct FittedModelPayload {
     pub slope_time_basis: Option<SurvivalCovariateTimeBasis>,
     pub score_warp_runtime: Option<SavedCompiledFlexBlock>,
     pub link_deviation_runtime: Option<SavedCompiledFlexBlock>,
-    /// Width `p₁` of the survival marginal-slope absorbed Stage-1 influence block
-    /// (#461) when present (the dedicated trailing absorber block). Predict drops
-    /// its `γ`; this records the column count so the predictor can account for
-    /// the extra block and slice `γ` out of the joint covariance.
-    pub influence_absorber_width: Option<usize>,
-    /// Exact residualized training-row design paired with the trailing
-    /// survival marginal-slope influence block; `None` without an absorber.
-    pub influence_absorber_design: Option<Vec<Vec<f64>>>,
     /// Exact latent-score covariance used by the fitted survival
     /// marginal-slope preservation map.
     pub survival_marginal_slope_score_covariance: Option<Vec<Vec<f64>>>,
@@ -643,8 +636,6 @@ impl FittedModelPayload {
             slope_time_basis: None,
             score_warp_runtime: None,
             link_deviation_runtime: None,
-            influence_absorber_width: None,
-            influence_absorber_design: None,
             survival_marginal_slope_score_covariance: None,
             survival_marginal_slope_joint_latent_law: None,
             survival_entry: None,
@@ -1044,16 +1035,6 @@ pub struct SavedPredictionRuntime {
     /// `Some`, the predictor replaces the normalized `z` by `ζ = (z−m(C))/√v(C)`
     /// using the marginal prediction design as the conditioning span.
     pub latent_z_conditional_calibration: Option<LatentZConditionalCalibration>,
-    /// Width `p₁` of the absorbed Stage-1 influence block (#461) when the
-    /// survival marginal-slope fit hosted a dedicated additive absorber (the
-    /// trailing block). `None` when no CTN Stage-1 chain produced an influence
-    /// Jacobian. At predict the absorber's `γ` is DROPPED (the orthogonalized
-    /// β̂ is a training-fit property), so the predictor uses this width only to
-    /// (a) account for the extra trailing block in the saved block count and
-    /// (b) slice `γ`'s rows/cols out of the joint covariance. Survival hosts the
-    /// absorber as its own block (unlike the BMS A2 widened-marginal design),
-    /// so it never widens any persisted prediction design.
-    pub influence_absorber_width: Option<usize>,
     /// The residual genetic repair geometry (gam#2924) carried into the
     /// Bernoulli marginal-slope predictor build. `None` for every other model
     /// and for fits without a residual block.
@@ -1397,7 +1378,6 @@ fn validate_marginal_slope_saved_fit(
         "bernoulli",
         2,
         "marginal, slope",
-        None,
     )
 }
 
@@ -1415,7 +1395,6 @@ fn validate_survival_marginal_slope_saved_fit(
         "survival",
         3,
         "time, marginal, slope",
-        payload.influence_absorber_width,
     )
     .and_then(|()| validate_survival_marginal_slope_replay_state(payload, fit, fit_label))
 }
@@ -1436,13 +1415,11 @@ fn validate_marginal_slope_saved_fit_impl(
     family_kind: &str,
     base_block_count: usize,
     base_block_role_list: &str,
-    influence_absorber_width: Option<usize>,
 ) -> Result<(), FittedModelError> {
     let expected_blocks = base_block_count
         + usize::from(residual_width.is_some())
         + usize::from(score_warp.is_some())
-        + usize::from(link_deviation.is_some())
-        + usize::from(influence_absorber_width.is_some());
+        + usize::from(link_deviation.is_some());
     if fit.blocks.len() != expected_blocks {
         let residual_suffix = if residual_width.is_some() {
             ", residual-repair"
@@ -1459,14 +1436,9 @@ fn validate_marginal_slope_saved_fit_impl(
         } else {
             ""
         };
-        let influence_suffix = if influence_absorber_width.is_some() {
-            ", influence-absorber"
-        } else {
-            ""
-        };
         return Err(FittedModelError::SchemaMismatch {
             reason: format!(
-                "{family_kind} marginal-slope saved {fit_label} requires {expected_blocks} blocks [{base_block_role_list}{residual_suffix}{score_warp_suffix}{link_deviation_suffix}{influence_suffix}], got {}",
+                "{family_kind} marginal-slope saved {fit_label} requires {expected_blocks} blocks [{base_block_role_list}{residual_suffix}{score_warp_suffix}{link_deviation_suffix}], got {}",
                 fit.blocks.len(),
             ),
         });
@@ -1506,19 +1478,6 @@ fn validate_marginal_slope_saved_fit_impl(
                     "{family_kind} marginal-slope saved {fit_label} link-deviation coefficient mismatch: beta has {} entries but runtime expects {}",
                     beta.len(),
                     runtime.basis_dim
-                ),
-            });
-        }
-    }
-    if let Some(width) = influence_absorber_width {
-        let idx = base_block_count
-            + usize::from(score_warp.is_some())
-            + usize::from(link_deviation.is_some());
-        if width == 0 || fit.blocks[idx].beta.len() != width {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "{family_kind} marginal-slope saved {fit_label} influence absorber width is {width}, but its fitted block has {} coefficients",
-                    fit.blocks[idx].beta.len(),
                 ),
             });
         }
@@ -1618,33 +1577,6 @@ fn validate_survival_marginal_slope_replay_state(
             });
         }
     }
-    match (
-        payload.influence_absorber_width,
-        payload.influence_absorber_design.as_ref(),
-    ) {
-        (None, None) => {}
-        (Some(width), Some(rows)) => {
-            if rows.is_empty()
-                || rows
-                    .iter()
-                    .any(|row| row.len() != width || row.iter().any(|value| !value.is_finite()))
-            {
-                return Err(FittedModelError::SchemaMismatch {
-                    reason: format!(
-                        "survival marginal-slope saved {fit_label} influence absorber must be a non-empty finite rectangular matrix with width {width}"
-                    ),
-                });
-            }
-        }
-        _ => {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "survival marginal-slope saved {fit_label} influence absorber width and exact training-row design must be present together"
-                ),
-            });
-        }
-    }
-
     let timewiggle_metadata = (
         payload.baseline_timewiggle_knots.as_ref(),
         payload.baseline_timewiggle_degree,
@@ -3699,7 +3631,6 @@ impl FittedModel {
                 .payload()
                 .latent_z_conditional_calibration
                 .clone(),
-            influence_absorber_width: self.payload().influence_absorber_width,
             residual_repair: self.payload().residual_repair.clone(),
         };
         if matches!(
