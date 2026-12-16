@@ -1,6 +1,6 @@
-//! User-defined families with one linear predictor per shape parameter, fitted
-//! through `fit_custom_family`: a Beta with softplus shapes and a Dirichlet with
-//! log shapes. Each writes its row likelihood once; jets supply the derivatives.
+//! User-defined families fitted through `fit_custom_family`: a Beta with softplus
+//! shapes, a Dirichlet with log shapes and a Poisson whose mean is the predictor.
+//! Each writes its row likelihood once; jets supply the derivatives.
 
 use gam::basis::{
     BSplineBasisSpec, BSplineIdentifiability, BSplineKnotSpec, build_bspline_basis_1d,
@@ -15,10 +15,10 @@ use gam::test_support::reference::rmse;
 use gam_math::jet_scalar::JetScalar;
 use gam_math::jet_tower::Tower4;
 use gam_math::special::trigamma;
-use ndarray::{Array1, Array2, Axis, s};
+use ndarray::{Array1, Array2, Axis, array, s};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
-use rand_distr::{Beta, Distribution, Gamma, StandardNormal, Uniform};
+use rand_distr::{Beta, Distribution, Gamma, Poisson, StandardNormal, Uniform};
 use std::array::from_fn;
 use std::path::Path;
 
@@ -208,6 +208,7 @@ fn fit<L: RowLikelihood<K> + 'static, const K: usize>(
     likelihood: L,
     designs: [Array2<f64>; K],
     penalties: &[(PenaltyMatrix, usize)],
+    start: Option<[Array1<f64>; K]>,
 ) -> [Array1<f64>; K] {
     gam::init_parallelism();
     let specs: Vec<ParameterBlockSpec> = designs
@@ -220,6 +221,7 @@ fn fit<L: RowLikelihood<K> + 'static, const K: usize>(
             penalties: penalties.iter().map(|(s, _)| s.clone()).collect(),
             nullspace_dims: penalties.iter().map(|(_, nullity)| *nullity).collect(),
             initial_log_lambdas: Array1::zeros(penalties.len()),
+            initial_beta: start.as_ref().map(|start| start[a].clone()),
             ..ParameterBlockSpec::defaults()
         })
         .collect();
@@ -304,6 +306,7 @@ fn beta_with_two_predictors_recovers_the_mean() {
             .each_ref()
             .map(|x| x.slice(s![..half, ..]).to_owned()),
         &[(ridge, 0)],
+        None,
     );
     let eta = predictors(designs.each_ref(), &beta);
     let error = rmse(
@@ -405,7 +408,7 @@ fn dirichlet_recovers_composition_and_concentration() {
     x.extend(grid.clone());
     let (design, penalties) = p_spline(x, 8);
     let train = design.slice(s![..N, ..]).to_owned();
-    let beta = fit(LogDirichlet(log_y), from_fn(|_| train.clone()), &penalties);
+    let beta = fit(LogDirichlet(log_y), from_fn(|_| train.clone()), &penalties, None);
     let on_grid = design.slice(s![N.., ..]).to_owned();
     let fitted = predictors([&on_grid; 3], &beta);
     let truth: Vec<[f64; 3]> = grid.map(true_eta).collect();
@@ -454,14 +457,61 @@ fn dirichlet_on_lavas_beats_a_constant_composition() {
 
     let on_train = design.slice(s![..split, ..]).to_owned();
     let on_test = design.slice(s![split.., ..]).to_owned();
-    let beta = fit(observed.clone(), from_fn(|_| on_train.clone()), &penalties);
+    let beta = fit(observed.clone(), from_fn(|_| on_train.clone()), &penalties, None);
     let smooth = mean_nll(&held_out, &predictors([&on_test; 3], &beta));
     let ones = |rows: usize| Array2::<f64>::ones((rows, 1));
-    let beta = fit(observed, from_fn(|_| ones(split)), &[]);
+    let beta = fit(observed, from_fn(|_| ones(split)), &[], None);
     let constant = mean_nll(&held_out, &predictors([&ones(test.len()); 3], &beta));
     println!("lavas: held-out {smooth:.4} nats, constant {constant:.4}");
     assert!(
         smooth < constant,
         "held-out loss {smooth:.4}, constant composition {constant:.4}"
     );
+}
+
+/// Counts whose mean is the predictor itself.
+#[derive(Clone)]
+struct IdentityPoisson(Vec<f64>);
+
+/// Trial steps can reach predictors that are no mean; they count as this one.
+const SMALLEST_MEAN: f64 = 1e-8;
+
+impl RowLikelihood<1> for IdentityPoisson {
+    fn nll<S: JetScalar<1>>(&self, row: usize, eta: &[S; 1]) -> S {
+        let mean = eta[0].with_value(eta[0].value().max(SMALLEST_MEAN));
+        mean.sub(&mean.ln().scale(self.0[row]))
+    }
+
+    fn fisher(&self, eta: [f64; 1]) -> Option<[f64; 1]> {
+        Some([1.0 / eta[0].max(SMALLEST_MEAN)])
+    }
+}
+
+/// Without a penalty the fit solves the likelihood equations, and it lies within
+/// the 99.9% region of the truth.
+#[test]
+fn identity_poisson_solves_its_likelihood_equations() {
+    const N: usize = 500;
+    let mut rng = StdRng::seed_from_u64(0x9E37_79B9);
+    let uniform = Uniform::new(-1.0, 1.0).expect("a valid range");
+    let x: Vec<f64> = (0..N).map(|_| uniform.sample(&mut rng)).collect();
+    let design = Array2::from_shape_fn((N, 4), |(i, power)| x[i].powi(power as i32));
+    let truth = array![4.0, 1.5, 0.8, -0.6];
+    let y: Vec<f64> = design
+        .dot(&truth)
+        .iter()
+        .map(|&mean| Poisson::new(mean).expect("a mean").sample(&mut rng))
+        .collect();
+    let level = array![y.iter().sum::<f64>() / N as f64, 0.0, 0.0, 0.0];
+    let [beta] = fit(IdentityPoisson(y.clone()), [design.clone()], &[], Some([level]));
+
+    let mean = design.dot(&beta);
+    let residual = Array1::from_iter(y.iter().zip(&mean).map(|(y, mean)| y / mean - 1.0));
+    let score = design.t().dot(&residual);
+    let distance: f64 = std::iter::zip(design.dot(&(&beta - &truth)), &mean)
+        .map(|(error, mean)| error * error / mean)
+        .sum();
+    println!("poisson: score {score:.2e}, squared distance {distance:.2} on 4 coefficients");
+    assert!(score.iter().all(|s| s.abs() < 1e-4), "score {score}");
+    assert!(distance < 18.5, "squared distance {distance:.2}");
 }

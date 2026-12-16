@@ -1,6 +1,5 @@
 mod beta_logistic_link;
-mod custom_poisson_identity_family;
-mod custom_shape_families;
+mod custom_families;
 mod expectile_bands;
 mod expectile_joint_noncrossing;
 mod latent_cloglog_frailty;
