@@ -928,6 +928,28 @@ impl CustomFamilyPsiDesignAction {
     }
 }
 
+/// The operator both ψ axes act on; `None` where they share none, and the design has no
+/// derivative `∂²X/∂ψ_i∂ψ_j` across the pair.
+///
+/// The axes of one anisotropic group share an operator, and a coordinate shares its own with
+/// itself (gam#1607). A smooth with a single length scale carries no group and numbers its axis
+/// 0, so two such smooths of one block agree in both, and only their operators tell them apart.
+pub fn shared_psi_operator<'a>(
+    deriv_i: &'a CustomFamilyBlockPsiDerivative,
+    deriv_j: &CustomFamilyBlockPsiDerivative,
+) -> Option<&'a Arc<dyn CustomFamilyPsiDerivativeOperator>> {
+    let operator = deriv_i.implicit_operator.as_ref()?;
+    let shared = match (deriv_i.implicit_group_id, deriv_j.implicit_group_id) {
+        (Some(group_i), Some(group_j)) => group_i == group_j,
+        (None, None) => deriv_j
+            .implicit_operator
+            .as_ref()
+            .is_some_and(|other| Arc::ptr_eq(operator, other)),
+        _ => false,
+    };
+    shared.then_some(operator)
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum CustomFamilyPsiSecondDesignLevel {
     Diag(usize),
@@ -952,7 +974,7 @@ impl CustomFamilyPsiSecondDesignAction {
         label: &str,
     ) -> Result<Option<Self>, CustomFamilyError> {
         check_psi_rows(&row_range, total_rows, label)?;
-        let Some(op) = deriv_i.implicit_operator.as_ref() else {
+        let Some(op) = shared_psi_operator(deriv_i, deriv_j) else {
             return Ok(None);
         };
         if op.n_data() != total_rows || op.p_out() != p {
@@ -962,22 +984,6 @@ impl CustomFamilyPsiSecondDesignAction {
                     total_rows, p
                 ),
             });
-        }
-        // `∂²X/∂ψ_i∂ψ_j` is nonzero for two axes of one anisotropic group and for a
-        // coordinate with itself (gam#1607). A smooth with a single length scale carries
-        // no group and numbers its axis 0, so two such smooths of one block agree in both:
-        // only their operators tell them apart. Each moves its own columns, and the
-        // design has no derivative across the pair.
-        let same_operator = match (deriv_i.implicit_group_id, deriv_j.implicit_group_id) {
-            (Some(group_i), Some(group_j)) => group_i == group_j,
-            (None, None) => deriv_j
-                .implicit_operator
-                .as_ref()
-                .is_some_and(|other| Arc::ptr_eq(op, other)),
-            _ => false,
-        };
-        if !same_operator {
-            return Ok(None);
         }
         let level = if deriv_i.implicit_axis == deriv_j.implicit_axis {
             CustomFamilyPsiSecondDesignLevel::Diag(deriv_i.implicit_axis)

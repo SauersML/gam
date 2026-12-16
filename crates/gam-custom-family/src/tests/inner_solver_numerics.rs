@@ -2899,6 +2899,29 @@ fn two_isotropic_smooths_have_no_design_derivative_across_the_pair() {
     assert_eq!(second(0, 1), Array2::<f64>::zeros((n, p)));
     assert_eq!(second(1, 0), Array2::<f64>::zeros((n, p)));
 
+    // Two axes of one anisotropic group have one, whichever operator object serves each.
+    let cross = array![[0.1, 0.2], [0.3, 0.4], [0.5, 0.6]];
+    let axis = |axis: usize, other: usize, group: usize| {
+        let mut deriv = smooth(&second_a, 0..2);
+        deriv.implicit_operator = Some(
+            build_embedded_dense_psi_operator(
+                &second_b, &second_a, Some(&vec![(other, cross.clone())]), 0..2, p, axis,
+            )
+            .expect("dense operator"),
+        );
+        deriv.implicit_axis = axis;
+        deriv.implicit_group_id = Some(group);
+        deriv
+    };
+    let first = axis(0, 1, 0);
+    let across = |other: &CustomFamilyBlockPsiDerivative| {
+        resolve_custom_family_x_psi_psi_map(&first, other, 1, n, p, 0..n, "group", &policy)
+            .and_then(|map| map.row_chunk(0..n))
+            .expect("second design derivative")
+    };
+    assert_eq!(across(&axis(1, 0, 0)).slice(ndarray::s![.., 0..2]), cross);
+    assert_eq!(across(&axis(1, 0, 1)), Array2::<f64>::zeros((n, p)));
+
     let narrow = resolve_custom_family_x_psi_psi_map(
         &block[0], &block[0], 0, n, p + 1, 0..n, "narrow", &policy,
     );
