@@ -46,6 +46,9 @@ impl AffineCoefficientFrame {
 /// ever substituted for another.
 #[derive(Clone, Debug, Default)]
 pub struct AffineCovariances {
+    /// The centre of the posterior they are the covariances of. Under a curved link it is not the
+    /// fitted coefficients, which are the posterior's mode. `None` where it could not be found.
+    pub center: Option<Array1<f64>>,
     /// Conditional Bayesian covariance `Vb = Var(beta | lambda_hat)`.
     pub conditional: Option<Array2<f64>>,
     /// Smoothing-parameter-corrected Bayesian covariance `Vp`.
@@ -73,6 +76,10 @@ pub struct AffineDesign {
 
 fn fitted_covariances(fit: &gam_solve::estimate::UnifiedFitResult) -> AffineCovariances {
     AffineCovariances {
+        center: fit.posterior_shift().ok().map(|shift| match shift {
+            Some(shift) => &fit.beta + shift,
+            None => fit.beta.clone(),
+        }),
         conditional: fit.beta_covariance().cloned(),
         smoothing_corrected: fit.beta_covariance_corrected().cloned(),
         frequentist: fit.beta_covariance_ve().cloned(),
@@ -314,6 +321,7 @@ mod tests {
             array![0.5, -0.25],
             AffineCoefficientFrame::Full,
             AffineCovariances {
+                center: None,
                 conditional: Some(Array2::eye(1)),
                 smoothing_corrected: None,
                 frequentist: None,

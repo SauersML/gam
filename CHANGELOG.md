@@ -1,18 +1,5 @@
 ## Unreleased
 
-- **Predictions of rare events add up.** A posterior-mean prediction averaged over a normal centred on
-  the fitted coefficients. Those are the mode of the posterior, and with few events its mean lies
-  elsewhere. In simulated binomial fits with five expected events the predictions added up to 1.57
-  times the true number of events; they now add up to 1.02 times. The average, its band and the draws
-  of `Model.sample` that come from a normal are centred where the gradient of the log posterior has
-  mean zero. The coefficients, `linear_predictor` and `mean_plugin` do not change.
-  - Single predictions do not come closer to the true risk. In the same fits the 95% bands cover it in
-    90% of the rows, where they covered it in 93%, and the log loss rises by 0.003.
-  - With one or two events the mean of a row may be known to no better than a factor of 3000 either
-    way. The prediction then refuses and names the events, as in "no posterior mean can be computed
-    from 1 event in 50 rows". One such model had predicted 7e37 events. The fit itself and its summary
-    are still available.
-
 - **The band of a constrained fit uses the covariance the fit reports.** An expectile fit reports a
   sandwich covariance, and a marginal-slope fit adds the uncertainty of its estimated score. With a
   monotone or bounded term the standard errors held these and the credible band did not: it was built
@@ -171,6 +158,23 @@
   terminal's preview read a smooth's columns from the start of the design instead of from the start
   of its smooth block. The curve therefore held the intercept and missed the last basis functions.
   A smooth anchored at a nonzero value is drawn with its fixed part.
+
+- **Predictions of rare events add up.** A posterior-mean prediction averaged over a normal centred on
+  the fitted coefficients. Those are the mode of the posterior, and with few events its mean lies
+  elsewhere. In simulated binomial fits with five expected events the predictions added up to 1.57
+  times the true number of events; they now add up to 1.02 times. The average, its band and the draws
+  of `Model.sample` that come from a normal stand on the centre of the posterior, where the gradient
+  of its logarithm has mean zero. `Model.design_matrix` returns it as `posterior_center`. The
+  coefficients, `linear_predictor_plugin` and `mean_plugin` do not change.
+  - Single predictions do not come closer to the true risk. In the same fits the 95% bands cover it in
+    90% of the rows, where they covered it in 93%, and the log loss rises by 0.003.
+  - With one or two events the data may say too little for a mean: a linear predictor with a posterior
+    standard deviation above 8 would be known to no better than a factor of 3000 either way. The
+    prediction then refuses and names the events, as in "no posterior mean can be computed from 1
+    event in 50 rows". One such model had predicted 7e37 events. The fit itself and its summary are
+    still available.
+  - Fits with inequality constraints or with the Firth penalty still average around the fitted
+    coefficients. Saved models have to be fitted again.
 
 - **A multinomial formula fit declares its exact outer Hessian at every smoothing dimension**
   (gam#3201). The formula path withheld that Hessian above 24 outer coordinates, so those fits
