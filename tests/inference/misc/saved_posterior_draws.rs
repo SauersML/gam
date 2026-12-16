@@ -11,6 +11,7 @@ use gam::smooth::build_term_collection_design;
 use ndarray::{Array1, Array2, ArrayView2, Axis, s};
 
 fn saved(formula: &str, data: &EncodedDataset) -> FittedModel {
+    gam::init_parallelism();
     let payload = fit_formula_to_payload(formula.to_string(), data, &FitConfig::default());
     FittedModel::from_payload(payload.expect("a Gaussian fit"))
 }

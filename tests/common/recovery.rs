@@ -8,9 +8,9 @@ use gam::test_support::rng::TestRng;
 pub(crate) type Truth = fn(&[f64]) -> f64;
 
 /// Fit each formula to its truth at the rows `train` plus noise of size `sd`, and
-/// require that the band of the fit covers the truth at the rows `probes`. The rows
-/// hold the covariates `names`; the response is `y`. The cases share one false alarm
-/// rate.
+/// require that the band of the fit covers the truth at the rows `probes`, and that the
+/// fit is closer to it than one row of the data. The rows hold the covariates `names`; the
+/// response is `y`. The cases share one false alarm rate.
 #[track_caller]
 pub(crate) fn assert_recovery(
     names: &[&str],
@@ -61,11 +61,17 @@ fn recover(
         columns.push(("y", &y));
         let data = dataset(&columns);
         let at = probe_matrix(&with_response);
-        // A basis built wrongly is a poor one: its best can be far from the truth.
         let scored = fit_and_score(formula, &data, &at, &expected, &signal, alpha);
-        let scored = scored.and_then(|score| match score.floor <= floor.unwrap_or(score.error) {
-            true => Ok(()),
-            false => Err(format!("the basis cannot express the truth: {score}")),
+        let scored = scored.and_then(|score| {
+            // A basis built wrongly is a poor one: its best can be far from the truth.
+            if score.floor > floor.unwrap_or(score.error) {
+                return Err(format!("the basis cannot express the truth: {score}"));
+            }
+            // A band that is much too wide covers everything.
+            if score.rmse > sd + floor.unwrap_or(0.0) {
+                return Err(format!("the fit is further from the truth than a row: {score}"));
+            }
+            Ok(())
         });
         if let Err(error) = scored {
             failures.push(format!("`{formula}` on {} rows: {error}", train.len()));

@@ -240,6 +240,7 @@ fn log_normal_location_scale() {
 /// the coefficients and must not change the model.
 #[test]
 fn the_time_anchor_does_not_change_the_surface() {
+    gam::init_parallelism();
     let data = dataset(&named(&Sample { n: 600, ..RISING }.columns()));
     let fits = [1e-7, 5.0].map(|anchor| {
         let config = FitConfig {
@@ -264,6 +265,7 @@ fn the_time_anchor_does_not_change_the_surface() {
 /// saved scale once came from that constant and was near 1 (#899).
 #[test]
 fn the_saved_weibull_baseline_is_the_fitted_one() {
+    gam::init_parallelism();
     let law = Law::Weibull { shape: 1.5, scale: 60.0, slope: 0.0 };
     let sample = Sample { law, entry: (30.0, 50.0), end: 120.0, n: 500 };
     let data = dataset(&named(&sample.columns()));
