@@ -763,7 +763,6 @@ fn matern_length_scale_provenance_drives_prebuild_kappa_locking() {
             name: "spatial".to_string(),
             basis,
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
     };
 
@@ -2763,15 +2762,12 @@ fn no_whitelisted_smooth_option_is_accepted_and_inert() {
 /// the transform drops exactly one column, its shape matches `Z`'s, and it used
 /// to be taken for `Z` silently. That gave a penalty one column wider than the
 /// design, which panicked in the penalty placement. The combination is now
-/// refused whenever a transform arrives: at every center count when the term
-/// is centered, and for the uncentered default here, whose joint penalty has a
-/// null space that the joint-null rotation takes. An uncentered term whose
-/// penalties jointly have full rank gets no transform. It is realized as
-/// `[K·Z | 1]`, with every penalty exactly on the term's own columns. The same
-/// term without the appended constant builds with every penalty inside the
-/// design.
+/// refused at every center count when the term is centered. An uncentered term
+/// gets no transform. It is realized as `[K·Z | 1]`, with every penalty exactly
+/// on the term's own columns. The same term without the appended constant builds
+/// with every penalty inside the design.
 #[test]
-fn matern_include_intercept_is_refused_whenever_the_collection_transforms_it() {
+fn matern_include_intercept_is_refused_when_the_collection_transforms_it() {
     let ds = continuous_dataset(
         &["y", "x", "zbig"],
         (0..240)
@@ -2799,50 +2795,19 @@ fn matern_include_intercept_is_refused_whenever_the_collection_transforms_it() {
     for centers in ["", ", centers=6", ", centers=9", ", centers=16", ", centers=30"] {
         refused(&format!("y ~ matern(x, zbig, include_intercept=true{centers})"));
     }
-    // The uncentered default count: whether a transform arrives depends on whether
-    // the joint penalty at that count has a null space, and the count is the
-    // rate-derived default (bc42d5ca46), not a fixed number. So the contract is
-    // checked either way: refused naming the option when a transform arrives,
-    // otherwise realized as `[K·Z | 1]` with every penalty on the term's columns.
-    {
-        let formula = "y ~ matern(x, zbig, include_intercept=true, identifiability=none)";
-        match build(formula) {
-            Err(err) => {
-                assert!(err.to_string().contains("include_intercept"), "`{formula}`: {err}")
-            }
-            Ok(design) => {
-                assert_eq!(design.smooth.terms.len(), 1, "`{formula}`");
-                let local = design.smooth.terms[0].coeff_range.clone();
-                let start = design.intercept_range.end;
-                let columns = start + local.start..start + local.end;
-                assert_eq!(columns.end, design.design.to_dense().ncols(), "`{formula}`");
-                assert!(!design.penalties.is_empty(), "`{formula}`");
-                let mut joint = Array2::<f64>::zeros((columns.len(), columns.len()));
-                for penalty in &design.penalties {
-                    assert_eq!(
-                        penalty.col_range, columns,
-                        "`{formula}`: penalty off the term's columns"
-                    );
-                    joint += &penalty.local;
-                }
-                let constant = columns.len() - 1;
-                assert!(
-                    joint[[constant, constant]] > 0.0,
-                    "`{formula}`: the appended constant is shrunk"
-                );
-            }
-        }
-    }
-    for centers in [6usize, 9, 16, 30] {
+    for centers in [None, Some(6usize), Some(9), Some(16), Some(30)] {
+        let count = centers.map_or(String::new(), |centers| format!(", centers={centers}"));
         let formula =
-            format!("y ~ matern(x, zbig, include_intercept=true, centers={centers}, identifiability=none)");
+            format!("y ~ matern(x, zbig, include_intercept=true{count}, identifiability=none)");
         let design = build(&formula).unwrap_or_else(|err| panic!("`{formula}` builds: {err}"));
         assert_eq!(design.smooth.terms.len(), 1, "`{formula}`");
         // The smooth block follows the intercept; there are no linear terms.
         let local = design.smooth.terms[0].coeff_range.clone();
         let start = design.intercept_range.end;
         let columns = start + local.start..start + local.end;
-        assert_eq!(columns.len(), centers + 1, "`{formula}` realizes [K·Z | 1]");
+        if let Some(centers) = centers {
+            assert_eq!(columns.len(), centers + 1, "`{formula}` realizes [K·Z | 1]");
+        }
         assert_eq!(columns.end, design.design.to_dense().ncols(), "`{formula}`");
         assert!(!design.penalties.is_empty(), "`{formula}`");
         let mut joint = Array2::<f64>::zeros((columns.len(), columns.len()));
@@ -3371,10 +3336,7 @@ fn factor_by_smooth_plus_bare_categorical_does_not_duplicate_factor_block() {
 fn factor_by_penalties_carry_full_expanded_null_geometry_2293() {
     let ds = factor_dataset_l3();
     let col_map = ds.column_map();
-    // Leave the marginal null space unshrunk so every level-specific term
-    // must carry a non-trivial joint-null chart. The production default is
-    // double-penalized, whose primary and null-space ridge have a full-rank
-    // joint sum and therefore correctly produce no joint-null rotation.
+    // Leave the marginal null space unshrunk, so that every penalty has one.
     let parsed =
         parse_formula("y ~ s(x, by=g, k=8, double_penalty=false)").expect("parse by smooth");
     let mut notes = Vec::new();
@@ -3414,13 +3376,6 @@ fn factor_by_penalties_carry_full_expanded_null_geometry_2293() {
             assert_eq!(basis.nrows(), built.dim);
             assert_eq!(basis.ncols(), penalty.nullity);
         }
-        let joint = built
-            .joint_null_rotation
-            .as_ref()
-            .expect("factor-level joint null geometry");
-        assert!(joint.joint_nullity > 0);
-        assert_eq!(joint.rotation.nrows(), built.dim);
-        assert_eq!(joint.rotation.ncols(), built.dim);
     }
 }
 

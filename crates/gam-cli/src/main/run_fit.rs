@@ -605,7 +605,6 @@ pub(crate) fn smooth_term_primary_column(term: &SmoothTermSpec) -> Option<usize>
                 name: term.name.clone(),
                 basis: (**inner).clone(),
                 shape: term.shape.clone(),
-                joint_null_rotation: None,
             })
         }
         SmoothBasisSpec::FactorSmooth { spec } => {

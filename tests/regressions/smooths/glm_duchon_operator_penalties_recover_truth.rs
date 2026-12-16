@@ -138,7 +138,6 @@ fn promoted_duchon_spec(operator_penalties: DuchonOperatorPenaltySpec) -> TermCo
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     }

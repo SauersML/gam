@@ -110,7 +110,6 @@ fn build_clean_cohort(n: usize) -> (Array2<f64>, BernoulliMarginalSlopeTermSpec)
             },
         },
         shape: ShapeConstraint::None.into(),
-        joint_null_rotation: None,
     };
 
     let marginalspec = TermCollectionSpec {

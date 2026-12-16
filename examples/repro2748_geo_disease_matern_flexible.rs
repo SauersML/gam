@@ -172,7 +172,6 @@ fn smooth_term(n_pcs: usize, centers: usize) -> SmoothTermSpec {
             input_scale: None,
         },
         shape: ShapeConstraint::None.into(),
-        joint_null_rotation: None,
     }
 }
 

@@ -55,7 +55,6 @@ fn frozen_bspline_spec_and_data() -> (TermCollectionSpec, Array2<f64>) {
                 },
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -99,7 +98,6 @@ fn frozen_bspline_spec_and_data() -> (TermCollectionSpec, Array2<f64>) {
                 },
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -219,7 +217,6 @@ fn residualized_linear_plus_smooth_derivative_matches_central_difference() {
                 },
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -353,7 +350,6 @@ fn an_interaction_takes_only_its_own_product_from_a_smooth() {
                 name: "smooth".to_string(),
                 basis: basis.clone(),
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             }],
             level: Default::default(),
         };
@@ -404,7 +400,6 @@ fn nonzero_anchor_derivative_carries_exact_affine_slope() {
                 },
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };

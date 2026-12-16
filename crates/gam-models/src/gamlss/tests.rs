@@ -2224,7 +2224,6 @@ pub(crate) fn simple_matern_term_collection(
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     }

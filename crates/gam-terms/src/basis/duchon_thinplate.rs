@@ -943,7 +943,6 @@ fn build_duchon_basis_uncached(
         affine_offset: None,
         active_penalties: filtered.active,
         dropped_penalties: filtered.dropped,
-        joint_null_rotation: None,
         metadata: BasisMetadata::Duchon {
             centers,
             // The builder standardizes nothing of its own — it emits

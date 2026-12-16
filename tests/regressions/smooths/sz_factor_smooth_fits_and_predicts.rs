@@ -1,21 +1,11 @@
 //! Regression for #700 — sum-to-zero factor smooths (`bs="sz"`) must FIT and
 //! REPLAY, not crash basis generation.
 //!
-//! `s(g, x, bs="sz")` is one inner marginal, replicated into `L-1` sum-to-zero deviation blocks. The sz path
-//! forces the inner marginal to a single penalty (free per-level null space, to
-//! match mgcv), so the L-1-block penalty keeps a non-trivial null space and the
-//! raw builder computes a joint-null absorption rotation `Q` in the FULL
-//! `p·(L-1)`-column design space. `place_smooth_terms` then tried
-//! to fold that full-design `Q` into the term's PER-MARGINAL metadata, a hard
-//! dimension mismatch that crashed every sz fit ("identifiability transform
-//! mismatch: existing is pxr, extra is (p·(L-1))x(p·(L-1))").
-//!
-//! Fix: the per-marginal metadata is left untouched for a factor smooth; the raw
-//! builder already applies `Q` to the re-stacked design and recomputes it
-//! deterministically from the (frozen) penalties at predict time. This test guards
-//! the fix from a moderate-`n`, multi-level, fresh-grid-prediction angle that
-//! complements the small-`n` exact-replay unit in
-//! `bug_hunt_factor_smooth_degree_shrink_predict_replay`.
+//! `s(g, x, bs="sz")` is one inner marginal, replicated into `L-1` sum-to-zero deviation
+//! blocks. Its metadata describes the marginal, so a chart of all `p·(L-1)` columns must not
+//! be folded into it: that was a dimension mismatch that crashed every sz fit. This test
+//! guards it from a moderate-`n`, multi-level, fresh-grid-prediction angle that complements
+//! the small-`n` exact-replay unit in `bug_hunt_factor_smooth_degree_shrink_predict_replay`.
 
 use csv::StringRecord;
 use gam::matrix::LinearOperator;

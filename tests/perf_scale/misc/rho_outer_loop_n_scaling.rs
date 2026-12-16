@@ -113,7 +113,6 @@ fn bspline_smooth(name: &str, col: usize) -> SmoothTermSpec {
             },
         },
         shape: ShapeConstraint::None.into(),
-        joint_null_rotation: None,
     }
 }
 

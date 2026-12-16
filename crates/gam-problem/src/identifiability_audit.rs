@@ -10,9 +10,7 @@
 //! fields.
 
 /// Per-block accounting record. `original_dim` is the spec's column
-/// count at audit entry (post `joint_null_rotation` absorption — the
-/// audit is contractually run on the rotated specs). `effective_dim`
-/// is what remains after the audit drops aliased columns. Equal values
+/// count at audit entry. `effective_dim` is what remains after the audit drops aliased columns. Equal values
 /// mean the block carried no redundant directions w.r.t. earlier
 /// blocks.
 #[derive(Debug, Clone)]

@@ -3526,8 +3526,7 @@ pub(crate) fn penalized_multinomial_formula_parts(
     let (raw_spec, design, y_col, response_name, y_kind) =
         build_formula_design_for_multinomial(formula, data, config)?;
     // Freeze the data-derived basis state (B-spline knot vectors, by-factor
-    // level sets, spatial centers, joint-null rotations, residualization
-    // charts) from the fit design back onto the spec. The raw geometry spec
+    // level sets, spatial centers, residualization charts) from the fit design back onto the spec. The raw geometry spec
     // records only *which* columns and *what kind* of basis each smooth uses;
     // the actual column count and basis evaluation depend on quantities the
     // builder derives from the training data (knot placement, the distinct

@@ -126,7 +126,6 @@ fn build_problem(
             },
         },
         shape: ShapeConstraint::None.into(),
-        joint_null_rotation: None,
     };
     let marginalspec = TermCollectionSpec {
         linear_terms: vec![],

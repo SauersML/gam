@@ -291,7 +291,6 @@ mod tests {
                 identity,
                 role: TermRole::Mean,
                 basis_meta: basis_meta_stub(),
-                joint_null_rotation: None,
                 raw_beta: vec![0.0; 5],
                 rho_for_term,
             }],

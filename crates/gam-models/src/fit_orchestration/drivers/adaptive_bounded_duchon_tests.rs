@@ -69,7 +69,6 @@ mod adaptive_bounded_duchon_tests {
                 },
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         };
         let spec = TermCollectionSpec {
             // Two linear columns but only the first emits a function-space
@@ -250,7 +249,6 @@ mod adaptive_bounded_duchon_tests {
                     input_scale: None,
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             }],
             level: Default::default(),
         };
@@ -339,7 +337,6 @@ mod adaptive_bounded_duchon_tests {
                     },
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             }],
             level: Default::default(),
         };
@@ -409,7 +406,6 @@ mod adaptive_bounded_duchon_tests {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         };
 
         let meanspec = TermCollectionSpec {
@@ -483,7 +479,6 @@ mod adaptive_bounded_duchon_tests {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         };
 
         let meanspec = TermCollectionSpec {

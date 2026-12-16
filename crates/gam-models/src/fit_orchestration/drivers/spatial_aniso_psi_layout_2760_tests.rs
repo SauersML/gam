@@ -2,16 +2,10 @@
 // two readings of ONE decision: how many ψ coordinates a spatial term enrolls.
 // The layout is sized from the resolved spec and the directions are built from
 // the realizer's replay spec, so any predicate that reads a field the two specs
-// disagree about splits the decision in half. `joint_null_rotation` is exactly
-// such a field — the collection clears it once it composes `Q·T0` into the
-// gauge, and the replay spec carries it so the local build reproduces the
-// collection's block — and reading it for enrollment refused every anisotropic
-// Duchon fit before its first outer evaluation:
+// disagree about splits the decision in half. One such field refused every
+// anisotropic Duchon fit before its first outer evaluation:
 //
 //     joint hyper-gradient derivative count mismatch: psi_dim=6, hyper_dirs=1
-//
-// `Q` belongs in the per-axis producer, which now applies it exactly as the
-// isotropic arm always has.
 #[cfg(test)]
 mod spatial_aniso_psi_layout_2760_tests {
     use super::*;
@@ -69,7 +63,6 @@ mod spatial_aniso_psi_layout_2760_tests {
                     input_scale: None,
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             }],
             level: Default::default(),
         }
@@ -122,34 +115,11 @@ mod spatial_aniso_psi_layout_2760_tests {
         }
         cache.ensure_theta(&theta_away).expect("realize away");
 
-        // Non-vacuity 2: this fixture really has a joint-null rotation, and it
-        // lives in the two places the collection keeps it. Without a rotation
-        // the two layouts could not disagree and the pin would be empty.
-        //
-        // The replay spec carries it so that the smooth's own build is the collection's, and
-        // the enrollment predicate used to read that field. The gauge carries it because the
-        // collection's chart was chosen on the rotated block. The metadata has it composed into
-        // the chart that the per-axis derivatives are built in.
+        // Non-vacuity 2: the collection moved this term's chart, so the replay spec
+        // is not the spec the fit started from.
         assert!(
-            cache.spec().smooth_terms[0].joint_null_rotation.is_some(),
-            "the replay spec must carry the collection's joint-null rotation (gam#2760)"
-        );
-        let gauge = cache.design().smooth.terms[0]
-            .collection_gauge
-            .as_ref()
-            .expect("a spliced collection term keeps its gauge");
-        let gauge_rotation = gauge
-            .joint_null_rotation
-            .as_ref()
-            .expect("the fixture must have a joint-null rotation, or this pin is empty (gam#2760)");
-        assert_eq!(
-            gauge_rotation.rotation.nrows(),
-            gauge_rotation.rotation.ncols(),
-            "the absorption rotation is square in the term's local coefficients"
-        );
-        assert!(
-            gauge_rotation.joint_nullity > 0,
-            "a recorded rotation always absorbs a non-trivial joint null space"
+            cache.design().smooth.terms[0].collection_gauge.is_some(),
+            "a spliced collection term keeps its gauge"
         );
         // The decision itself: the same on the spec that sized θ and on the
         // spec that builds the directions.
@@ -166,7 +136,7 @@ mod spatial_aniso_psi_layout_2760_tests {
             cache.design(),
             &spatial_terms,
         )
-        .expect("the per-axis ψ derivative list builds on a rotated replay")
+        .expect("the per-axis ψ derivative list builds on the replay")
         .expect("the joint κ route is available for an enrolled per-axis term");
         assert_eq!(
             info_list.len(),

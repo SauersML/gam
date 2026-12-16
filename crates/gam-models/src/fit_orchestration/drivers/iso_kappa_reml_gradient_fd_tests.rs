@@ -404,7 +404,6 @@ fn build_iso_kappa_fixture(
             name: "variant_1d".to_string(),
             basis,
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -1178,7 +1177,6 @@ fn iso_kappa_matern_2d_psi_fd_step_sweep_diagnostic() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -1536,7 +1534,6 @@ fn build_duchon_probit_setup() -> DuchonProbitSetup {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -2066,7 +2063,6 @@ fn iso_kappa_duchon_dx_dpsi_matches_fd() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -2329,7 +2325,6 @@ fn zz_measure_monotone_fixture_through_checkable_evaluator_2454() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -2609,7 +2604,6 @@ fn rho_gradient_part_ladder_family_2454(
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -3406,7 +3400,6 @@ fn a_root_priced_rho_gradient_matches_its_value_2959() {
                 },
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -3575,7 +3568,6 @@ fn assert_production_kappa_route_psi_gradient_matches_its_value(
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };

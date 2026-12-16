@@ -6,10 +6,9 @@
 //! Root-cause class behind #1425: the penalty pipeline used to split the
 //! spectrum with a binary `ev <= tol` test, which has no name for the negative
 //! class and so folded genuine O(1) negative-curvature directions into the null
-//! space. Downstream, the canonical penalty root and the joint-null absorption
-//! then treated those negative-curvature directions as *unpenalized* and
-//! absorbed them into the parametric block — silently truncating real negative
-//! curvature out of the model.
+//! space. Downstream, the canonical penalty root then treated those
+//! negative-curvature directions as *unpenalized* — silently truncating real
+//! negative curvature out of the model.
 //!
 //! `CanonicalPenaltyBlock` now exposes the full partition (`rank` / `nullity` /
 //! `negative_dim`). This test certifies, directly on a hand-built indefinite

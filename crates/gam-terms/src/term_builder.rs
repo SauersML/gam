@@ -680,7 +680,6 @@ pub fn build_termspec(
                                         },
                                     },
                                     shape: shape.clone(),
-                                    joint_null_rotation: None,
                                 });
                             }
                         }
@@ -710,7 +709,6 @@ pub fn build_termspec(
                                     by: ByVariableSpec::Numeric,
                                 },
                                 shape,
-                                joint_null_rotation: None,
                             });
                         }
                     }
@@ -731,7 +729,6 @@ pub fn build_termspec(
                         name: label.clone(),
                         basis: inner_basis,
                         shape,
-                        joint_null_rotation: None,
                     });
                 }
             }
@@ -956,7 +953,6 @@ fn push_factor_level_slope_terms(
                 },
             },
             shape: ShapeSpec::None,
-            joint_null_rotation: None,
         });
     }
     Ok(())

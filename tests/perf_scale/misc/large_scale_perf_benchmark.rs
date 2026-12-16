@@ -341,16 +341,14 @@ fn large_scale_perf_binomial_cylinder_n100k() {
 // large-scale N. The same problem is built twice:
 //
 //   * `identifiability = None`  → triggers the sparse Khatri-Rao path
-//     (`build_tensor_bspline_basis` returns `DesignMatrix::Sparse`). With no
-//     null-function ridge the tensor penalty has a joint null space, so the
-//     collection applies the joint-null rotation Q; it is applied by operator
-//     over the sparse inner, and the term design is never materialized dense.
+//     (`build_tensor_bspline_basis` returns `DesignMatrix::Sparse`), and the term
+//     design is never materialized dense.
 //   * `identifiability = SumToZero` → forces the existing dense fall-back
 //     (the identifiability transform requires a fully materialized basis).
 //
 // The contract the sparse run pins is storage, not the enum variant: after the
 // timed `X·β` loop the term design is either `Sparse` or an operator-backed
-// `Dense` with no materialized `X` or `X·Q` copy. Times are reported via
+// `Dense` with no materialized copy. Times are reported via
 // eprintln so they show up in CI logs without gating CI on a hard latency budget.
 
 fn te_xh_design_spec(
@@ -400,7 +398,6 @@ fn te_xh_design_spec(
                 },
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     }
@@ -479,7 +476,7 @@ fn large_scale_perf_sparse_vs_dense_te_n1m_p128() {
     assert!(
         never_materialized,
         "identifiability=None on B-spline marginals must keep the sparse Khatri-Rao design \
-         unmaterialized, with the joint-null rotation applied by operator"
+         unmaterialized"
     );
 
     let spec_dense = te_xh_design_spec(8, 16, TensorBSplineIdentifiability::SumToZero);
@@ -515,7 +512,7 @@ fn large_scale_perf_sparse_vs_dense_te_n100k_p128() {
     assert!(
         never_materialized,
         "identifiability=None on B-spline marginals must keep the sparse Khatri-Rao design \
-         unmaterialized, with the joint-null rotation applied by operator"
+         unmaterialized"
     );
 
     let spec_dense = te_xh_design_spec(8, 16, TensorBSplineIdentifiability::SumToZero);

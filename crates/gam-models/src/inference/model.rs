@@ -109,7 +109,10 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 // fit, and neither carried `½ tr(V″ V_θ)`. A v40 document of a constrained fit carries a `C`
 // under one of those readings and no mixture, so it is a different wire shape at the same
 // field names and must not be read as this one.
-pub const MODEL_PAYLOAD_VERSION: u32 = 41;
+// v42 deletes a smooth's joint-null rotation `Q`, an orthogonal change of coordinates that v36
+// saved beside the term's own chart. The replay is `(B·z_local)·T − C·R`. The coefficients of a
+// v41 document are in the rotated coordinates, so it must not be read as this one.
+pub const MODEL_PAYLOAD_VERSION: u32 = 42;
 
 /// Coefficient parameterization of a saved transformation-normal (CTN) fit.
 ///
@@ -7018,7 +7021,6 @@ mod tests {
                 name: "sphere(lat, lon)".to_string(),
                 basis,
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             }],
             level: Default::default(),
         };
@@ -7278,7 +7280,6 @@ mod tests {
                     name: "s(x):by".to_string(),
                     basis: curve,
                     shape: ShapeConstraint::None.into(),
-                    joint_null_rotation: None,
                 }],
                 level: Default::default(),
             });
@@ -7739,7 +7740,6 @@ mod tests {
                     input_scale: None,
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             }],
             level: Default::default(),
         }

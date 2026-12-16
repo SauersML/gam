@@ -497,7 +497,6 @@ pub(crate) fn build_thin_plate_basiswithworkspace(
         affine_offset: None,
         active_penalties: filtered.active,
         dropped_penalties: filtered.dropped,
-        joint_null_rotation: None,
         metadata: BasisMetadata::ThinPlate {
             centers: original_centers,
             // `input_scale: ONE` below: the builder standardizes nothing, so

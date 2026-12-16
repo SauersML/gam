@@ -24,7 +24,8 @@ use serde::{Deserialize, Serialize};
 
 /// On-disk schema version for [`FitArtifact`]. Bump when the serialized
 /// layout changes in a way that makes prior payloads unsafe to consume.
-pub const FIT_ARTIFACT_SCHEMA: u32 = 1;
+/// Version 1 kept coefficients in a rotated chart of each smooth.
+pub const FIT_ARTIFACT_SCHEMA: u32 = 2;
 
 /// Structural role a term plays in the (possibly multi-channel) model.
 ///
@@ -207,10 +208,6 @@ pub struct TermArtifact {
     /// data-derived arrays), so we persist only the fields needed to
     /// re-derive identity and reason about the basis at consume time.
     pub basis_meta: SerializableBasisMeta,
-    /// Joint-null absorption rotation captured at fit time, if any. Stored as
-    /// a flat row-major matrix so the function-space β projection (Phase 2)
-    /// can replay it; `None` when the term carried no rotation.
-    pub joint_null_rotation: Option<SerializableMatrix>,
     /// RAW per-term coefficients (post-gauge-lift, pre-identifiability),
     /// concatenated in the term's raw column order.
     pub raw_beta: Vec<f64>,
@@ -224,19 +221,7 @@ impl TermArtifact {
     pub fn is_finite(&self) -> bool {
         self.raw_beta.iter().all(|v| v.is_finite())
             && self.rho_for_term.iter().all(|v| v.is_finite())
-            && self
-                .joint_null_rotation
-                .as_ref()
-                .is_none_or(|m| m.data.iter().all(|v| v.is_finite()))
     }
-}
-
-/// A serializable row-major dense matrix snapshot.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SerializableMatrix {
-    pub nrows: usize,
-    pub ncols: usize,
-    pub data: Vec<f64>,
 }
 
 /// Serializable structural subset of a term's basis metadata. Captures the
@@ -298,7 +283,6 @@ impl FitArtifact {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ndarray::Array2;
 
     /// Build a block-layer term identity (the surviving, fold-invariant
     /// identity API). One unlabeled penalty with the given nullspace dim and a
@@ -444,7 +428,6 @@ mod tests {
                 identity: id,
                 role: TermRole::Mean,
                 basis_meta: basis_meta_stub(4),
-                joint_null_rotation: None,
                 raw_beta: vec![0.1, 0.2, 0.3, 0.4],
                 rho_for_term: vec![1.0],
             }],
@@ -477,19 +460,5 @@ mod tests {
         assert_eq!(meta, back);
         assert_eq!(back.n_centers, Some(7));
         assert_eq!(back.kind, "block-spec");
-    }
-
-    #[test]
-    fn serializable_matrix_can_carry_rotation() {
-        let q = Array2::from_shape_vec((2, 2), vec![1.0, 0.0, 0.0, 1.0]).unwrap();
-        let m = SerializableMatrix {
-            nrows: q.nrows(),
-            ncols: q.ncols(),
-            data: q.iter().copied().collect(),
-        };
-        let bytes = serde_json::to_vec(&m).expect("serialize");
-        let back: SerializableMatrix = serde_json::from_slice(&bytes).expect("deserialize");
-        assert_eq!(back.nrows, 2);
-        assert_eq!(back.data, vec![1.0, 0.0, 0.0, 1.0]);
     }
 }

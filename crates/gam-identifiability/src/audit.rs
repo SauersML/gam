@@ -658,9 +658,7 @@ fn signed_cosine(dot: f64, norm_a: f64, norm_b: f64) -> f64 {
 }
 
 /// Run the pre-fit cross-block identifiability audit on a finalised
-/// list of `ParameterBlockSpec`s. The caller is responsible for
-/// having applied any within-smooth `joint_null_rotation`; the audit
-/// inspects the post-rotation columns only.
+/// list of `ParameterBlockSpec`s.
 ///
 /// The algorithm:
 ///   1. Densify each block once (chunked, n × p_block; large-scale n,

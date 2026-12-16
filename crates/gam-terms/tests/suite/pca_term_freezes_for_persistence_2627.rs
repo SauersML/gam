@@ -50,7 +50,6 @@ fn eager_pca_spec() -> TermCollectionSpec {
                 chunk_size: 32,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     }

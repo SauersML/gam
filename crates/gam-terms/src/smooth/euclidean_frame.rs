@@ -210,7 +210,6 @@ mod tests {
                 name: "rescaled".to_string(),
                 basis,
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
             &mut BasisWorkspace::new(),
         )
@@ -550,7 +549,6 @@ mod tests {
                 name: "matern".to_string(),
                 basis: matern(1.0),
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             }],
             level: Default::default(),
         };

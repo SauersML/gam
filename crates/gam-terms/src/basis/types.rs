@@ -1671,60 +1671,6 @@ pub struct BasisBuildResult {
     /// active matrices.
     pub dropped_penalties: Vec<DroppedPenaltyInfo>,
     pub metadata: BasisMetadata,
-    /// Joint-null absorption rotation for this basis, when the basis carries
-    /// any penalties with a non-trivial joint null space.
-    ///
-    /// `Some(rotation)` records `Q = [U_range | U_null]` where `U_null` spans
-    /// the joint null space `null(Σ_k S_k)` over this basis's active
-    /// penalties (unscaled — the structural joint null is independent of
-    /// `λ`). After the basis pipeline applies this rotation, the design
-    /// becomes `X · Q` and each penalty becomes `Qᵀ S_k Q`, block-diagonal
-    /// with a guaranteed-zero null tail. The same `Q` must be replayed at
-    /// prediction time, so it is persisted in the fitted model. `None`
-    /// indicates either no penalties on this basis, or a full-rank joint
-    /// penalty (joint nullity = 0). A `Some` value is never recorded with
-    /// `joint_nullity == 0` — the `None` discriminant is canonical for
-    /// "nothing to absorb".
-    ///
-    /// Stage-2 commit A: this field is plumbed into the struct but neither
-    /// computed nor applied yet. Stage-2 commit B populates it; Stage-2
-    /// commit D applies the rotation to `design` and `penalties`.
-    pub joint_null_rotation: Option<JointNullRotation>,
-}
-
-/// Joint-null absorption rotation, attached to a smooth's basis when the
-/// basis's joint penalty `Σ_k S_k` has a non-trivial null space.
-///
-/// The `rotation` field stores the orthonormal eigenvector matrix
-/// `Q = [U_range | U_null]` of the symmetric joint penalty: the first
-/// `range_dim = rotation.ncols() - joint_nullity` columns span
-/// `range(Σ_k S_k)`; the remaining `joint_nullity` columns span
-/// `null(Σ_k S_k)`. After the pipeline applies the rotation, the smooth's
-/// coefficient vector satisfies `β = Q · γ`, the design becomes `X · Q`,
-/// and each per-block penalty `S_k` becomes `Qᵀ S_k Q`, which is guaranteed
-/// block-diagonal with a zero `(joint_nullity × joint_nullity)` tail
-/// (because the joint null annihilates every active `S_k`).
-#[derive(Clone, Serialize, Deserialize)]
-pub struct JointNullRotation {
-    /// `(p_smooth × p_smooth)` orthonormal matrix; range columns first,
-    /// joint-null columns last.
-    pub rotation: Array2<f64>,
-    /// Number of columns at the tail of `rotation` that span the joint
-    /// null space. Always `> 0` when wrapped in `Some` — the value `0`
-    /// is encoded as `None`.
-    pub joint_nullity: usize,
-}
-
-impl std::fmt::Debug for JointNullRotation {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("JointNullRotation")
-            .field(
-                "rotation",
-                &format_args!("{}×{}", self.rotation.nrows(), self.rotation.ncols()),
-            )
-            .field("joint_nullity", &self.joint_nullity)
-            .finish()
-    }
 }
 
 impl std::fmt::Debug for BasisBuildResult {
@@ -1738,7 +1684,6 @@ impl std::fmt::Debug for BasisBuildResult {
             .field("active_penalties", &self.active_penalties)
             .field("dropped_penalties", &self.dropped_penalties)
             .field("metadata", &self.metadata)
-            .field("joint_null_rotation", &self.joint_null_rotation)
             .finish()
     }
 }
@@ -1839,8 +1784,8 @@ pub struct ActivePenaltyInfo {
     ///
     /// Runtime-only, like `kronecker_factors` and `structural_null_frame`: a
     /// frozen replay rebuilds it from the basis factory, the single source.
-    /// It travels with `matrix` through every congruence -- a rotation `Q`
-    /// sends `matrix ← QᵀSQ` and `A ← AQ`, since `(AQ)ᵀ(AQ) = QᵀAᵀAQ` -- so
+    /// It travels with `matrix` through every congruence -- a chart `T`
+    /// sends `matrix ← TᵀST` and `A ← AT`, since `(AT)ᵀ(AT) = TᵀAᵀAT` -- so
     /// `AᵀA` equals `matrix` wherever the record goes, to the rounding of the
     /// symmetrization `matrix` carries and the congruence's own arithmetic. It
     /// is not a bitwise identity and no consumer may test it as one.
@@ -2299,7 +2244,7 @@ pub struct CanonicalPenaltyBlock {
     pub nullity: usize,
     /// Number of genuine negative-curvature eigendirections (`ev < -tol`).
     /// A non-PSD penalty has `negative_dim > 0`; these directions are
-    /// neither range nor null and are never absorbed as unpenalized (#1425).
+    /// neither range nor null (#1425).
     pub negative_dim: usize,
     pub rank_tol: f64,
     pub noise_tol: f64,

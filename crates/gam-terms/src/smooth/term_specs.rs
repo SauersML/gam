@@ -451,16 +451,6 @@ pub struct SmoothTermSpec {
     pub name: String,
     pub basis: SmoothBasisSpec,
     pub shape: ShapeSpec,
-    /// Joint-null absorption rotation captured at fit time. `Some(Q)` means
-    /// the fitted coefficient vector lives in `γ`-coordinates with
-    /// `β_raw = Q · γ`; prediction must rotate the raw-basis design via
-    /// `X_new = X_new_raw · Q` to match. `None` means either the smooth had
-    /// no joint null space (penalty already full-rank) or rotation was
-    /// suppressed (smooth carries shape constraints whose cone geometry
-    /// would not survive an arbitrary orthogonal rotation). Persisted so
-    /// `save → load → predict` is bit-equivalent to in-memory prediction.
-    #[serde(default)]
-    pub joint_null_rotation: Option<crate::basis::JointNullRotation>,
     /// The span-preserving parametric orthogonalization this term carries
     /// (#2747), when it takes that arm. Persisted so `save → load → predict`
     /// rebuilds the design the fitted coefficients belong to.
@@ -479,13 +469,13 @@ impl SmoothTermSpec {
 }
 
 /// How a smooth's block is kept orthogonal to `C`, the columns other terms carry: it is
-/// `X·T − C·R`, with `X` the smooth's own build after its joint-null rotation `Q`.
+/// `X·T − C·R`, with `X` the smooth's own build.
 ///
-/// A saved model replays this record. The fit applies `((B·z)·Q)·T` as three products, and one
-/// product with `z·Q·T` rounds differently, so the model would not predict its own fitted
-/// values (#3001). The frozen spec therefore keeps `z` in its basis, `Q` on
-/// [`SmoothTermSpec::joint_null_rotation`] and `T` here. `C` is made on the new rows. `R` and
-/// the list of owners are facts of the training rows and are not derived again (#978).
+/// A saved model replays this record. The fit applies `(B·z)·T` as two products, and one
+/// product with `z·T` rounds differently, so the model would not predict its own fitted
+/// values (#3001). The frozen spec therefore keeps `z` in its basis and `T` here. `C` is made
+/// on the new rows. `R` and the list of owners are facts of the training rows and are not
+/// derived again (#978).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParametricResidualizationChart {
     /// The smooths whose blocks are in `C`, as indices into `TermCollectionSpec::smooth_terms`,
@@ -514,11 +504,9 @@ pub struct SmoothCollectionGauge {
     /// `C` on the rows of this design, `n × q`.
     pub constraint_block: Array2<f64>,
     pub chart: ParametricResidualizationChart,
-    /// `z`, the chart of the smooth's own build. The metadata has the composition `z·Q·T`, which
+    /// `z`, the chart of the smooth's own build. The metadata has the composition `z·T`, which
     /// a rebuild must not start from: it would apply `T` twice (#2760).
     pub local_identifiability_transform: Option<Array2<f64>>,
-    /// `Q`. `T` was chosen on the rotated block, so a rebuild rotates first (#2760).
-    pub joint_null_rotation: Option<crate::basis::JointNullRotation>,
 }
 
 #[derive(Debug, Clone)]
@@ -583,9 +571,6 @@ pub(crate) fn joint_unpenalized_dim(p_local: usize, active_penalties: &[ActivePe
         // No penalty ⇒ a wholly unpenalized (fixed-effect) block.
         return p_local;
     }
-    // The covariance block the Wald test slices lives in this same coefficient
-    // basis (post joint-null rotation), so the rank is computed in the right
-    // metric.
     let mut s_total = Array2::<f64>::zeros((p_local, p_local));
     for penalty in active_penalties {
         let s = &penalty.matrix;
@@ -1691,18 +1676,18 @@ fn compose_affine_offset(
 /// Which parts of a smooth build the caller consumes.
 ///
 /// A fitted model's frozen spec already carries every coefficient chart the
-/// design needs (identifiability transforms, persisted joint-null rotations,
-/// residualization corrections), so evaluating it on new rows needs only the
-/// design and its affine offset. Realizing the penalties there repeats the
-/// fit-time penalty normalization, PSD projection and collection-chart
-/// filtering on every prediction call, all of it discarded.
+/// design needs (identifiability transforms, residualization charts), so
+/// evaluating it on new rows needs only the design and its affine offset.
+/// Realizing the penalties there repeats the fit-time penalty normalization, PSD
+/// projection and collection-chart filtering on every prediction call, all of
+/// it discarded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SmoothPenaltyDemand {
     /// Build the design and the full penalty set (fitting, rebuilds, summaries).
     Realize,
     /// Build the design and affine offset only. A term whose design still
-    /// depends on its penalties (an unfrozen spec, whose joint-null rotation is
-    /// computed from them) realizes them regardless.
+    /// depends on its penalties (an unfrozen spec, whose place in the collection
+    /// is chosen with them) realizes them regardless.
     DesignOnly,
 }
 
@@ -2624,17 +2609,6 @@ pub fn spatial_term_uses_per_axis_psi(resolvedspec: &TermCollectionSpec, term_id
         return false;
     };
     match &term.basis {
-        // gam#2760 — enrollment is a property of the MODEL, so it must not read
-        // `joint_null_rotation`. That field records whether the spec at hand
-        // asks its local build to apply the stage-2 rotation `Q`, which is a
-        // property of the REALIZATION PATH: the collection clears it once it
-        // composes `Q·T0` into the gauge, and a ψ-replay spec carries it so the
-        // local build reproduces the collection's block. The θ layout is sized
-        // from the resolved spec and the hyper-directions are built from the
-        // realizer's, so a predicate that reads the field answers `d` on one and
-        // `1` on the other and the joint route refuses on the shape mismatch
-        // (`psi_dim=6, hyper_dirs=1` on every `--scale-dimensions` Duchon fit).
-        // The derivatives are built in the composed chart of the term's metadata.
         SmoothBasisSpec::Duchon { spec, .. } => {
             crate::basis::duchon_spec_supports_axis_psi(spec, d)
         }
@@ -5932,7 +5906,6 @@ pub(crate) fn build_tensor_bspline_basis(
         affine_offset: None,
         active_penalties: filtered.active,
         dropped_penalties: filtered.dropped,
-        joint_null_rotation: None,
         metadata: BasisMetadata::TensorBSpline {
             feature_cols: feature_cols.to_vec(),
             knots: marginal_knots,
@@ -6141,47 +6114,9 @@ pub struct LocalSmoothTermBuild {
     /// Fixed row-wise term contribution for an affine basis chart.
     pub affine_offset: Option<Array1<f64>>,
     pub active_penalties: Vec<ActivePenalty>,
-    /// `Q = [U_range | U_null]` of the sum of the penalties, not applied yet: see
-    /// [`Self::absorb_joint_null`]. `None` when that sum has full rank or there is no penalty.
-    pub joint_null_rotation: Option<crate::basis::JointNullRotation>,
     pub dropped_penalties: Vec<DroppedPenaltyInfo>,
     pub metadata: BasisMetadata,
     pub linear_constraints: Option<LinearInequalityConstraints>,
-}
-
-impl LocalSmoothTermBuild {
-    /// Rotate the term's coefficients to `Q = [U_range | U_null]` of its joint penalty `Σ_k S_k`,
-    /// which leaves that penalty full rank on the range columns, and return the applied `Q`.
-    ///
-    /// `Q` is orthogonal, so the likelihood is unchanged, `X ← XQ`, `S_k ← QᵀS_kQ`, and every
-    /// frame and factor of a penalty moves with its matrix. A shaped smooth keeps the chart its
-    /// rows are written in.
-    pub fn absorb_joint_null(
-        &mut self,
-        name: &str,
-    ) -> Result<Option<crate::basis::JointNullRotation>, BasisError> {
-        use gam_linalg::faer_ndarray::{fast_ab, fast_atb};
-        let Some(rotation) = self.joint_null_rotation.take() else {
-            return Ok(None);
-        };
-        if self.linear_constraints.is_some() {
-            return Ok(None);
-        }
-        let q = &rotation.rotation;
-        self.design = apply_smooth_transform_to_design(self.design.clone(), q, name)?;
-        for penalty in &mut self.active_penalties {
-            penalty.matrix = fast_ab(&fast_atb(q, &penalty.matrix), q);
-            for frame in [&mut penalty.null_eigenvectors, &mut penalty.info.structural_null_frame] {
-                *frame = frame.as_ref().map(|frame| fast_atb(q, frame));
-            }
-            // `(AQ)ᵀ(AQ) = QᵀSQ`: the rank is read from this factor, so it must be the
-            // rotated penalty's.
-            penalty.info.energy_factor =
-                penalty.info.energy_factor.as_ref().map(|factor| fast_ab(factor, q));
-            penalty.info.kronecker_factors = None;
-        }
-        Ok(Some(rotation))
-    }
 }
 
 #[derive(Clone)]
@@ -6648,7 +6583,6 @@ pub fn build_pca_smooth_basis(
             affine_offset: None,
             active_penalties: filtered.active,
             dropped_penalties: filtered.dropped,
-            joint_null_rotation: None,
             metadata: BasisMetadata::Pca {
                 feature_cols: feature_cols.to_vec(),
                 basis_matrix: basis_matrix.clone(),
@@ -6694,7 +6628,6 @@ pub fn build_pca_smooth_basis(
         affine_offset: None,
         active_penalties: filtered.active,
         dropped_penalties: filtered.dropped,
-        joint_null_rotation: None,
         metadata: BasisMetadata::Pca {
             feature_cols: feature_cols.to_vec(),
             basis_matrix: basis_matrix.clone(),
@@ -7027,7 +6960,6 @@ pub(crate) fn build_factor_smooth(
                 },
             },
             shape: ShapeSpec::None,
-            joint_null_rotation: None,
         },
         workspace,
     )?;
@@ -7186,7 +7118,6 @@ pub(crate) fn build_factor_smooth(
         dim: design.ncols(),
         design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(design)),
         affine_offset: marginal.affine_offset,
-        joint_null_rotation: crate::basis::compute_joint_null_rotation(&filtered.active)?,
         active_penalties: filtered.active,
         dropped_penalties,
         metadata,
@@ -7269,7 +7200,7 @@ pub fn build_single_local_smooth_term(
 /// consumes. Under [`SmoothPenaltyDemand::DesignOnly`] a term whose coefficient
 /// chart is already frozen returns no penalties; a numeric or level `by=`
 /// passes the demand to its inner term. Factor smooths always build
-/// everything: their joint-null rotation comes from their penalties.
+/// everything.
 pub(crate) fn build_single_local_smooth_term_for(
     data: ArrayView2<'_, f64>,
     term: &SmoothTermSpec,
@@ -7294,29 +7225,23 @@ pub(crate) fn build_single_local_smooth_term_for(
         if matches!(by, ByVariableSpec::Level { .. }) {
             defer_inner_model_centering_to_factor_level_wrapper(&mut inner_basis);
         }
-        // The inner build is the one that decides this term's joint-null
-        // rotation, so it carries the term's frozen rotation decision: the
-        // persisted `Q` and the frozen residualization that states the fit
-        // applied none (#3001). Row gating only rescales the inner design, so
-        // the inner term needs exactly the penalties the caller needs.
+        // Row gating only rescales the inner design, so the inner term needs
+        // exactly the penalties the caller needs, and the frozen chart says
+        // which those are.
         let inner_term = SmoothTermSpec {
             frozen_parametric_residualization: term.frozen_parametric_residualization.clone(),
             name: term.name.clone(),
             basis: inner_basis,
             shape: term.shape.clone(),
-            joint_null_rotation: term.joint_null_rotation.clone(),
         };
         let built = build_single_local_smooth_term_for(data, &inner_term, workspace, demand)?;
         return apply_by_variable_to_local_build(built, data, *by_col, by, &term.name);
     }
 
-    // A frozen chart needs no penalty to place its design: the joint-null
-    // rotation is the only penalty-derived design input, and a frozen spec
-    // persists it or has none. The condition is the one under which the
-    // rotation below is derived rather than taken from the spec.
+    // A frozen term has its chart and needs no penalty for its design. The chart
+    // of a new one is chosen with its penalties (`penalty_balanced_collection_chart`).
     let realize_penalties = demand == SmoothPenaltyDemand::Realize
-        || (term.joint_null_rotation.is_none()
-            && !smooth_has_frozen_identifiability(term)
+        || (!smooth_has_frozen_identifiability(term)
             && term.frozen_parametric_residualization.is_none());
     let mut built: BasisBuildResult = match &term.basis {
         SmoothBasisSpec::BSpline1D { feature_col, spec } => {
@@ -7743,28 +7668,11 @@ pub(crate) fn build_single_local_smooth_term_for(
         .with_build_numbering(&build_numbering)?;
     dropped_penalties_t.extend(filtered.dropped);
     let linear_constraints = shape_constraint_rows(term, &metadata, p_local)?;
-    // Joint-null absorption rotation. Fresh fit specs compute Q from the final
-    // per-smooth penalty set (after all in-smooth reparameterizations have
-    // already been applied). Frozen specs already carry the complete realized
-    // coefficient chart in their `FrozenTransform`; recomputing Q there would
-    // rotate an already-frozen chart a second time and desynchronize value
-    // rebuilds from derivative operators.
-    // A frozen parametric residualization is the fit's whole collection-chart
-    // decision, `Q` included: its spec carries the fit's rotation, so an absent
-    // one means the fit applied none (#3001).
-    let joint_null_rotation = match term.joint_null_rotation.clone() {
-        Some(persisted) => Some(persisted),
-        None if smooth_has_frozen_identifiability(term) => None,
-        None if term.frozen_parametric_residualization.is_some() => None,
-        None => crate::basis::compute_joint_null_rotation(&filtered.active)?,
-    };
-
     Ok(LocalSmoothTermBuild {
         dim: p_local,
         design: design_t,
         affine_offset,
         active_penalties: filtered.active,
-        joint_null_rotation,
         dropped_penalties: dropped_penalties_t,
         metadata,
         linear_constraints,

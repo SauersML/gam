@@ -76,10 +76,7 @@ fn build_planned_term_collection(
                 .par_iter()
                 .map(|term| -> Result<_, BasisError> {
                     let mut workspace = crate::basis::BasisWorkspace::with_policy(policy.clone());
-                    let mut local =
-                        build_single_local_smooth_term_for(data, term, &mut workspace, demand)?;
-                    let rotation = local.absorb_joint_null(&term.name)?;
-                    Ok((local, rotation))
+                    build_single_local_smooth_term_for(data, term, &mut workspace, demand)
                 })
                 .collect::<Result<Vec<_>, _>>()
         },
@@ -1007,7 +1004,7 @@ fn constraint_block_first_derivative(
 }
 
 /// The chart a basis applied to its own columns, as its metadata has it before the collection
-/// composes `Q·T` onto it. A kind without one is listed, so a new kind has to answer.
+/// composes `T` onto it. A kind without one is listed, so a new kind has to answer.
 fn basis_local_identifiability_transform(metadata: &BasisMetadata) -> Option<Array2<f64>> {
     match metadata {
         BasisMetadata::BSpline1D {
@@ -1272,11 +1269,10 @@ fn penalty_balanced_collection_chart(
 /// metadata, penalties and shape rows in the same coefficients.
 ///
 /// The fit, its replay on new rows and every step of a search over the term's own basis
-/// parameters come here, so they build one model. `local` has its rotation `Q` applied.
+/// parameters come here, so they build one model.
 fn place_in_collection(
     termspec: &SmoothTermSpec,
     local: LocalSmoothTermBuild,
-    rotation: Option<crate::basis::JointNullRotation>,
     frame: Option<(Array2<f64>, ParametricResidualizationChart)>,
     demand: SmoothPenaltyDemand,
 ) -> Result<(DesignMatrix, SmoothTerm), BasisError> {
@@ -1310,25 +1306,16 @@ fn place_in_collection(
                 local_identifiability_transform: basis_local_identifiability_transform(
                     &local.metadata,
                 ),
-                joint_null_rotation: rotation.clone(),
             })
         }
     };
     let transform = collection_gauge.as_ref().map(|gauge| &gauge.chart.coefficient_transform);
-    // A factor smooth's metadata describes the curve of one level, and `Q` and `T` act on all
-    // levels at once. Its builder makes `Q` again, and the gauge keeps `T`.
+    // A factor smooth's metadata describes the curve of one level, and `T` acts on all levels at
+    // once. The gauge keeps it.
     let metadata = if matches!(local.metadata, BasisMetadata::FactorSmooth { .. }) {
         local.metadata
     } else {
-        let composed = match (&rotation, transform) {
-            (Some(rotation), Some(transform)) => {
-                Some(gam_linalg::faer_ndarray::fast_ab(&rotation.rotation, transform))
-            }
-            (rotation, transform) => {
-                transform.or(rotation.as_ref().map(|rotation| &rotation.rotation)).cloned()
-            }
-        };
-        with_identifiability_transform(&local.metadata, composed.as_ref())?
+        with_identifiability_transform(&local.metadata, transform)?
     };
     let (active_penalties, dropped_penalties) = match demand {
         SmoothPenaltyDemand::Realize => penalties_in_collection_chart(
@@ -1361,20 +1348,19 @@ fn place_in_collection(
 
 /// Put a rebuild of one smooth, such as one at a new length scale, back into its collection.
 ///
-/// `gauge` is what the collection recorded for the term. `R` follows the new design; `C`, `T`
-/// and `Q` stay.
+/// `gauge` is what the collection recorded for the term. `R` follows the new design; `C` and
+/// `T` stay.
 pub fn place_smooth_term(
     termspec: &SmoothTermSpec,
-    mut local: LocalSmoothTermBuild,
+    local: LocalSmoothTermBuild,
     gauge: Option<&SmoothCollectionGauge>,
 ) -> Result<(DesignMatrix, SmoothTerm), BasisError> {
-    let rotation = local.absorb_joint_null(&termspec.name)?;
     let frame = gauge.map(|gauge| {
         let mut chart = gauge.chart.clone();
         chart.correction_is_stale = true;
         (gauge.constraint_block.clone(), chart)
     });
-    place_in_collection(termspec, local, rotation, frame, SmoothPenaltyDemand::Realize)
+    place_in_collection(termspec, local, frame, SmoothPenaltyDemand::Realize)
 }
 
 /// Place every smooth, and add up their fixed offsets.
@@ -1390,7 +1376,7 @@ fn place_smooth_terms(
     data: ArrayView2<'_, f64>,
     linear_terms: &[LinearTermSpec],
     termspecs: &[SmoothTermSpec],
-    locals: Vec<(LocalSmoothTermBuild, Option<crate::basis::JointNullRotation>)>,
+    locals: Vec<LocalSmoothTermBuild>,
     demand: SmoothPenaltyDemand,
 ) -> Result<(SmoothDesign, Array1<f64>), BasisError> {
     let SmoothStructureAnalysis { ownership_order, term_owners, .. } =
@@ -1400,8 +1386,7 @@ fn place_smooth_terms(
     let mut placed: Vec<Option<(DesignMatrix, SmoothTerm)>> = vec![None; termspecs.len()];
     for idx in ownership_order {
         let termspec = &termspecs[idx];
-        let (local, rotation) =
-            locals[idx].take().expect("the ownership order has every smooth once");
+        let local = locals[idx].take().expect("the ownership order has every smooth once");
         if let Some(offset) = &local.affine_offset {
             affine_offset += offset;
         }
@@ -1431,7 +1416,7 @@ fn place_smooth_terms(
                 new_collection_frame(data, linear_terms, termspec, owners, &local)?
             }
         };
-        placed[idx] = Some(place_in_collection(termspec, local, rotation, frame, demand)?);
+        placed[idx] = Some(place_in_collection(termspec, local, frame, demand)?);
     }
     let mut smooth = SmoothDesign {
         term_designs: Vec::with_capacity(termspecs.len()),
@@ -2091,8 +2076,8 @@ fn with_identifiability_transform(
 ///
 /// The freeze of a collection-gauged term writes the TERM-LOCAL chart the
 /// gauge was derived on, not the composition its metadata records, because a
-/// replay applies the local chart, the joint-null rotation and the collection
-/// chart as three products, as the fit does (#3001).
+/// replay applies the local chart and the collection chart as two products, as
+/// the fit does (#3001).
 pub(crate) fn with_replaced_identifiability_transform(
     metadata: &BasisMetadata,
     transform: Option<&Array2<f64>>,
@@ -2225,19 +2210,15 @@ fn map_identifiability_transform(
             //
             // A centered term always gets such a transform: it centers the
             // appended constant away against the model's constant. An
-            // uncentered one (`identifiability=none`) gets one only when its
-            // joint penalty has a null space, and the joint-null rotation then
-            // acts on all realized columns. When the penalties jointly have
-            // full rank (the double penalty shrinks the constant), no
-            // transform arrives and `[K·Z | 1]` is realized as is.
+            // uncentered one (`identifiability=none`) shares nothing with the
+            // other terms and is realized as `[K·Z | 1]`.
             if *include_intercept && chart(None)?.is_some() {
                 crate::bail_invalid_basis!(
                     "matern include_intercept=true appends a constant column after the kernel \
-                     chart, but this term collection transforms the term's realized columns: it \
-                     centers the term against the model's constant, or it rotates the term's \
-                     joint penalty null space into the parametric block. The Matérn chart acts \
-                     on the kernel columns alone, so it cannot carry that transform. The \
-                     model's intercept already spans the constant; drop include_intercept=true"
+                     chart, but this term collection transforms the term's realized columns to \
+                     center the term against the model's constant. The Matérn chart acts on the \
+                     kernel columns alone, so it cannot carry that transform. The model's \
+                     intercept already spans the constant; drop include_intercept=true"
                 );
             }
             Ok(BasisMetadata::Matern {
@@ -2433,10 +2414,10 @@ mod sparse_transform_tests {
         (sparse, dense)
     }
 
-    /// The joint-null rotation reaches a sparse tensor design through this arm. It
-    /// must stay an operator over the sparse inner: no materialized `X` and no
-    /// cached `X · T`, before or after the matvec and cross-product a solver calls,
-    /// while agreeing with the dense `X · T` to rounding.
+    /// The collection's chart on a sparse design must stay an operator over the
+    /// sparse inner: no materialized `X` and no cached `X · T`, before or after
+    /// the matvec and cross-product a solver calls, while agreeing with the dense
+    /// `X · T` to rounding.
     #[test]
     fn a_sparse_design_takes_its_coefficient_transform_by_operator_without_a_dense_copy() {
         let (sparse, dense) = two_per_row_sparse();
@@ -2488,8 +2469,7 @@ mod sparse_transform_tests {
     }
 
     /// The inner the operator wraps is the Khatri-Rao tensor design itself: a cubic ⊗
-    /// cubic `te(x, h)` with no identifiability chart and no double penalty (the case
-    /// whose joint penalty null space yields a rotation) stores at most
+    /// cubic `te(x, h)` with no identifiability chart stores at most
     /// ∏(degree + 1) = 16 nonzeros per row.
     #[test]
     fn a_cubic_te_design_stores_at_most_sixteen_nonzeros_per_row() {

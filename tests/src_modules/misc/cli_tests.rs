@@ -4085,7 +4085,6 @@ fn warns_for_repeated_univariate_duchon_spatial_terms() {
                     input_scale: None,
                 },
                 shape: gam::smooth::ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
             SmoothTermSpec {
                 frozen_parametric_residualization: None,
@@ -4107,7 +4106,6 @@ fn warns_for_repeated_univariate_duchon_spatial_terms() {
                     input_scale: None,
                 },
                 shape: gam::smooth::ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
             SmoothTermSpec {
                 frozen_parametric_residualization: None,
@@ -4129,7 +4127,6 @@ fn warns_for_repeated_univariate_duchon_spatial_terms() {
                     input_scale: None,
                 },
                 shape: gam::smooth::ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
         ],
         level: Default::default(),
@@ -4171,7 +4168,6 @@ fn does_notwarn_for_singlemultivariate_matern_spatial_term() {
                 input_scale: None,
             },
             shape: gam::smooth::ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -4204,7 +4200,6 @@ fn warns_for_repeated_univariate_thinplate_spatial_terms() {
                     input_scale: None,
                 },
                 shape: gam::smooth::ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
             SmoothTermSpec {
                 frozen_parametric_residualization: None,
@@ -4222,7 +4217,6 @@ fn warns_for_repeated_univariate_thinplate_spatial_terms() {
                     input_scale: None,
                 },
                 shape: gam::smooth::ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
         ],
         level: Default::default(),
@@ -4272,7 +4266,6 @@ fn warns_for_linear_terms_overlappingwith_smoothvariables() {
                 input_scale: None,
             },
             shape: gam::smooth::ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -4315,7 +4308,6 @@ fn warns_for_nested_smooth_terms_with_hierarchical_ownership() {
                     input_scale: None,
                 },
                 shape: gam::smooth::ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
             SmoothTermSpec {
                 frozen_parametric_residualization: None,
@@ -4336,7 +4328,6 @@ fn warns_for_nested_smooth_terms_with_hierarchical_ownership() {
                     },
                 },
                 shape: gam::smooth::ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
         ],
         level: Default::default(),

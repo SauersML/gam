@@ -786,10 +786,9 @@ fn measure_jet_eiv_input_variance_matches_fitted_surface_2225() {
     };
 
     // Lift the term's fitted reduced coefficients to raw representer+head space. The realized
-    // columns are `(B·Z)·Q·T`: the frozen spec keeps the local chart `Z` in the basis, the
-    // joint-null rotation `Q` on the term and the collection's chart `T` on its residualization
-    // chart, and the design applies them in that order, so a realized coefficient reaches the
-    // raw representers as `Z·Q·T·β`. Lifting through `Z` alone read one column past the term.
+    // columns are `(B·Z)·T`: the frozen spec keeps the local chart `Z` in the basis and the
+    // collection's chart `T` on its residualization chart, so a realized coefficient reaches the
+    // raw representers as `Z·T·β`. Lifting through `Z` alone read one column past the term.
     let full_cols = fit.design.design.ncols();
     assert_eq!(fit.fit.beta.len(), full_cols, "β length vs design columns");
     let realized_cols = fit.design.smooth.total_smooth_cols();
@@ -801,9 +800,6 @@ fn measure_jet_eiv_input_variance_matches_fitted_surface_2225() {
         .to_owned();
     if let Some(chart) = term.frozen_parametric_residualization.as_ref() {
         local = chart.coefficient_transform.dot(&local);
-    }
-    if let Some(rotation) = term.joint_null_rotation.as_ref() {
-        local = rotation.rotation.dot(&local);
     }
     assert_eq!(
         local.len(),

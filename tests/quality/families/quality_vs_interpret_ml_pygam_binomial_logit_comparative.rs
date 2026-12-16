@@ -195,8 +195,7 @@ fn gam_binomial_logit_holdout_predictive_quality() {
 
         // FREEZE the trained spec against the trained design before predicting.
         // `StandardFitResult::resolvedspec` is the *unfrozen* spec: its smooth
-        // knots/centers, joint-null absorption rotation, and identifiability
-        // transform are still data-derived. Rebuilding a design from it on the
+        // knots/centers and identifiability transform are still data-derived. Rebuilding a design from it on the
         // held-out rows would re-plan those artifacts from the TEST data,
         // yielding a basis that does not correspond to the trained `beta` and
         // therefore a meaningless eta. The canonical predict path

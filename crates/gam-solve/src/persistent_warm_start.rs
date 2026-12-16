@@ -555,7 +555,6 @@ mod warm_start_artifact_tests {
                     matern_nu: None,
                     periodic: false,
                 },
-                joint_null_rotation: None,
                 raw_beta: vec![0.1, -0.2, 0.3, 0.4, -0.5, 0.6, -0.7, 0.8],
                 rho_for_term: rho,
             }],

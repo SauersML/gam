@@ -655,21 +655,16 @@ pub fn freeze_term_collection_from_design(
             }
             continue;
         }
-        // The replay applies the term's own chart, `Q` and `T` one after another, as the fit
-        // did, so each is saved apart and not the composition in the metadata (#3001).
-        let (metadata, rotation) = match &fitted.collection_gauge {
-            Some(gauge) => {
-                let own = gauge.local_identifiability_transform.as_ref();
-                let metadata = super::term_design::with_replaced_identifiability_transform(
-                    &fitted.metadata,
-                    own,
-                )?;
-                (metadata, gauge.joint_null_rotation.clone())
-            }
-            None => (fitted.metadata.clone(), None),
+        // The replay applies the term's own chart and `T` one after another, as the fit did, so
+        // each is saved apart and not the composition in the metadata (#3001).
+        let metadata = match &fitted.collection_gauge {
+            Some(gauge) => super::term_design::with_replaced_identifiability_transform(
+                &fitted.metadata,
+                gauge.local_identifiability_transform.as_ref(),
+            )?,
+            None => fitted.metadata.clone(),
         };
         freeze_smooth_basis_from_metadata(&mut term.basis, &metadata, &term.name)?;
-        term.joint_null_rotation = rotation;
         term.frozen_parametric_residualization = chart.cloned();
     }
 

@@ -158,7 +158,6 @@ pub(crate) fn capture_fit_artifact<F: CustomFamily + ?Sized>(
                 matern_nu: None,
                 periodic: false,
             },
-            joint_null_rotation: None,
             raw_beta,
             rho_for_term,
         });

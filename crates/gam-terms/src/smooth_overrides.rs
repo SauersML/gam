@@ -1436,7 +1436,6 @@ mod tests {
                 spec: open_bspline_spec(),
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }
     }
 

@@ -195,7 +195,6 @@ fn build_non_periodic_design(n: usize) -> (DesignMatrix, Array2<f64>) {
                 },
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -217,9 +216,9 @@ fn build_non_periodic_design(n: usize) -> (DesignMatrix, Array2<f64>) {
         .design
         .to_dense();
     let khatri_rao = khatri_rao_dense(&[x_basis, h_basis]);
-    // The collection folds every realized coefficient transform (here the
-    // joint-null rotation) into the term's metadata, so the reference is the raw
-    // Khatri-Rao design times that recorded transform.
+    // The collection folds every realized coefficient transform into the term's
+    // metadata, so the reference is the raw Khatri-Rao design times that recorded
+    // transform.
     let reference = match &design.smooth.terms[0].metadata {
         gam::basis::BasisMetadata::TensorBSpline {
             identifiability_transform,
@@ -235,7 +234,7 @@ fn build_non_periodic_design(n: usize) -> (DesignMatrix, Array2<f64>) {
 }
 
 /// The sparse path's storage contract: the design is `Sparse`, or an
-/// operator-backed `Dense` with neither a materialized `X` nor a cached `X · Q`.
+/// operator-backed `Dense` with neither a materialized `X` nor a cached product.
 fn assert_never_materialized_dense(label: &str, design: &DesignMatrix) {
     match design {
         DesignMatrix::Sparse(_) => {}
@@ -303,7 +302,6 @@ fn build_cylinder_design(n: usize) -> (DesignMatrix, Array2<f64>) {
                 },
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };

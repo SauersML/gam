@@ -4075,7 +4075,7 @@ pub fn spline_scan_fast_path(request: &StandardFitRequest<'_>) -> Option<SplineS
         return None;
     }
     let term = &spec.smooth_terms[0];
-    if !term.shape.is_none() || term.joint_null_rotation.is_some() {
+    if !term.shape.is_none() {
         return None;
     }
     let gam_terms::smooth::SmoothBasisSpec::BSpline1D {
@@ -4281,7 +4281,7 @@ pub fn residual_cascade_structural_signature(
         return None;
     }
     let term = &spec.smooth_terms[0];
-    if !term.shape.is_none() || term.joint_null_rotation.is_some() {
+    if !term.shape.is_none() {
         return None;
     }
     // Only scattered radial spatial smooths (Duchon / Matérn) over 2–3 axes.

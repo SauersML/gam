@@ -42,7 +42,6 @@ mod n_block_realization_refusal_2953_tests {
                     input_scale: None,
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             }],
         };
         let (meanspec, noisespec) = (spec("mean"), spec("noise"));

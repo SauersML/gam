@@ -116,7 +116,6 @@ fn remap_feature_columns_rewrites_every_index_bearing_field() {
                 name: "bspline".to_string(),
                 basis: remap_test_bspline(3),
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
             SmoothTermSpec {
             frozen_parametric_residualization: None,
@@ -127,7 +126,6 @@ fn remap_feature_columns_rewrites_every_index_bearing_field() {
                     by: ByVariableSpec::Numeric,
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
             SmoothTermSpec {
             frozen_parametric_residualization: None,
@@ -146,7 +144,6 @@ fn remap_feature_columns_rewrites_every_index_bearing_field() {
                     },
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
             SmoothTermSpec {
             frozen_parametric_residualization: None,
@@ -164,7 +161,6 @@ fn remap_feature_columns_rewrites_every_index_bearing_field() {
                     input_scale: None,
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
         ],
         level: Default::default(),
@@ -753,7 +749,6 @@ fn freeze_term_collection_handles_thin_plate_auto_promotion_to_duchon() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -835,7 +830,6 @@ fn term_collection_design_combines_linear_and_smooth() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -885,7 +879,6 @@ fn spatial_smooth_columns_do_not_duplicate_global_intercept() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -947,7 +940,6 @@ fn spatial_smooth_drops_matching_linear_trend_columns() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -1014,7 +1006,6 @@ fn spatial_option5_is_orthogonal_to_parametric_block() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -1092,7 +1083,6 @@ fn thin_plate_default_identifiability_centers_against_intercept_only_without_lin
                     input_scale: None,
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             })
             .collect(),
         level: Default::default(),
@@ -1165,7 +1155,6 @@ fn spatial_option5_does_not_overconstrain_on_nonoverlapping_linear_terms() {
                     input_scale: None,
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
             SmoothTermSpec {
             frozen_parametric_residualization: None,
@@ -1183,7 +1172,6 @@ fn spatial_option5_does_not_overconstrain_on_nonoverlapping_linear_terms() {
                     input_scale: None,
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
         ],
         level: Default::default(),
@@ -1244,7 +1232,6 @@ fn overlapping_linear_term_residualizes_bspline_smooth() {
                 },
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -1281,7 +1268,6 @@ fn standalone_tps_keeps_centered_linear_nullspace() {
             input_scale: None,
         },
         shape: ShapeConstraint::None.into(),
-        joint_null_rotation: None,
     };
     let spec = TermCollectionSpec {
         linear_terms: vec![],
@@ -1344,7 +1330,6 @@ fn hierarchical_smooth_ownership_is_order_independent_for_bspline_and_duchon() {
             },
         },
         shape: ShapeConstraint::None.into(),
-        joint_null_rotation: None,
     };
     let duchon_term = SmoothTermSpec {
             frozen_parametric_residualization: None,
@@ -1366,7 +1351,6 @@ fn hierarchical_smooth_ownership_is_order_independent_for_bspline_and_duchon() {
             input_scale: None,
         },
         shape: ShapeConstraint::None.into(),
-        joint_null_rotation: None,
     };
 
     let spec_a = TermCollectionSpec {
@@ -1486,7 +1470,6 @@ fn freeze_roundtrip_preserves_hierarchical_smooth_transforms() {
                     input_scale: None,
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
             SmoothTermSpec {
             frozen_parametric_residualization: None,
@@ -1507,7 +1490,6 @@ fn freeze_roundtrip_preserves_hierarchical_smooth_transforms() {
                     },
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
         ],
         level: Default::default(),
@@ -1587,7 +1569,6 @@ fn spatial_option5_preserves_lazy_thin_plate_terms_at_large_scale() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -1644,7 +1625,6 @@ fn spatial_frozen_transform_rebuild_is_exact_on_trainingrows() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -1698,7 +1678,6 @@ fn spatial_frozen_transform_rebuild_is_exact_on_trainingrows() {
                 input_scale: Some(input_scale),
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -1760,7 +1739,6 @@ fn frozen_spatial_replay_preserves_standardized_length_scale_compensation() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -1787,7 +1765,6 @@ fn frozen_spatial_replay_preserves_standardized_length_scale_compensation() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -1816,7 +1793,6 @@ fn frozen_spatial_replay_preserves_standardized_length_scale_compensation() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -1893,7 +1869,6 @@ fn term_collection_joint_duchon_carries_frozen_transform_into_metadata() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -1947,7 +1922,6 @@ fn frozen_joint_maternspec_rebuild_keeps_adaptive_cache_in_sync() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -2009,7 +1983,6 @@ fn centered_tensor_penalties_canonicalize_in_transformed_basis_width() {
             },
         },
         shape: ShapeConstraint::None.into(),
-        joint_null_rotation: None,
     };
     let spec = TermCollectionSpec {
         linear_terms: vec![],
@@ -2129,7 +2102,6 @@ fn tensor_bspline_supports_two_periodic_margins_as_torus() {
                 },
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -2317,7 +2289,6 @@ fn exact_joint_two_block_spatial_length_scale_freezes_matern_centers() {
             input_scale: None,
         },
         shape: ShapeConstraint::None.into(),
-        joint_null_rotation: None,
     };
 
     let meanspec = TermCollectionSpec {
@@ -2393,7 +2364,6 @@ fn spatial_aniso_joint_exact_hessian_materializes_small_case() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -2570,7 +2540,6 @@ fn exact_spatial_joint_engine_aniso_iso_parity_1d() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -2751,7 +2720,6 @@ fn psi_gram_tensor_lane_matches_streamed_reml_cost_and_gradient() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -3117,7 +3085,6 @@ fn psi_gram_tensor_e2e_kappa_optimum_matches_streamed() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -3446,7 +3413,6 @@ fn incremental_frozen_realizer_matches_unified_full_rebuild() {
                     input_scale: None,
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
             SmoothTermSpec {
             frozen_parametric_residualization: None,
@@ -3467,7 +3433,6 @@ fn incremental_frozen_realizer_matches_unified_full_rebuild() {
                     },
                 },
                 shape: ShapeConstraint::MonotoneIncreasing.into(),
-                joint_null_rotation: None,
             },
         ],
         level: Default::default(),
@@ -3593,7 +3558,6 @@ fn two_block_exact_joint_design_cache_clears_memo_on_theta_change() {
             input_scale: None,
         },
         shape: ShapeConstraint::None.into(),
-        joint_null_rotation: None,
     };
 
     let meanspec = TermCollectionSpec {
@@ -3738,7 +3702,6 @@ fn single_block_exact_joint_design_cache_clears_memo_on_theta_change() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -3847,7 +3810,6 @@ fn external_joint_evaluator_reuse_matches_fresh_state_after_theta_update() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -4059,7 +4021,6 @@ fn exact_matern_log_kappa_derivative_uses_feature_columns_only() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -4168,7 +4129,6 @@ fn a_trial_the_collection_gauge_cannot_place_refuses_instead_of_failing_2959() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -4274,7 +4234,6 @@ fn duchon_terms_participate_in_kappa_optimization() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -4366,7 +4325,6 @@ fn pure_duchon_scale_dimensions_seed_geometry_but_enroll_no_hyper_axis() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -4411,7 +4369,6 @@ fn thin_plate_terms_anchor_length_scale_and_enroll_no_kappa_axis() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -4452,7 +4409,6 @@ fn pure_duchon_from_length_scales_aniso_is_isotropic_single_psi() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -4508,7 +4464,6 @@ fn explicit_duchon_aniso_length_scale_is_pinned_kappa() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
     };
 
@@ -4567,7 +4522,6 @@ fn from_length_scales_aniso_keeps_nonaniso_spatial_terms_scalar() {
                     input_scale: None,
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
             SmoothTermSpec {
             frozen_parametric_residualization: None,
@@ -4591,7 +4545,6 @@ fn from_length_scales_aniso_keeps_nonaniso_spatial_terms_scalar() {
                     input_scale: None,
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
         ],
         level: Default::default(),
@@ -4637,7 +4590,6 @@ fn aniso_bounds_clamp_preserves_in_range_global_length_scale_and_eta() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -4712,7 +4664,6 @@ fn pure_duchon_aniso_fit_optimizes_without_introducing_hybrid_scale() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -4850,7 +4801,6 @@ fn incremental_realizer_replays_raw_duchon_spec_in_emitted_chart_2433() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };

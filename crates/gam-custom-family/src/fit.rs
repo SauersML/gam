@@ -2522,10 +2522,8 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
     // direct caller of `fit_custom_family` without each family needing
     // its own canonicalisation hook.
     //
-    // Contract: specs arrive *after* `nullspace-lead`'s
-    // `joint_null_rotation` absorption. The canonical step inspects
-    // post-rotation columns only, runs the joint RRQR identifiability
-    // audit, and converts attributed cross-block drops into a per-block
+    // The canonical step runs the joint RRQR identifiability audit on the
+    // blocks' columns, and converts attributed cross-block drops into a per-block
     // selection transform `T_i`. The inner solve runs in the reduced
     // coordinate space; coefficients and joint geometry are lifted back
     // to the raw space at result assembly via `T_i` and the joint

@@ -2783,15 +2783,14 @@ fn spatial_realized_radial_chart_shape(metadata: &BasisMetadata) -> Option<(usiz
 
 /// Which identifiability a spatial replay spec carries, for diagnostics.
 ///
-/// THREE CARRIERS DECIDE A SPATIAL TERM'S WIDTH, AND A WIDTH REFUSAL HAS TO SAY
+/// TWO CARRIERS DECIDE A SPATIAL TERM'S WIDTH, AND A WIDTH REFUSAL HAS TO SAY
 /// WHICH ONE MOVED (gam#2959). A term-local rebuild reproduces the collection's
 /// column count only if every ψ-invariant narrowing the collection applied
 /// travels on the replay spec: the data-metric radial chart `V`
-/// ([`spatial_frozen_radial_chart_shape`]), the identifiability transform read
-/// here, and the joint-null absorption rotation `Q`
-/// ([`spatial_joint_null_rotation_shape`]). Each is persisted by a DIFFERENT
-/// line of `freeze_term_collection_from_design`, each fails independently, and
-/// each has its own repair.
+/// ([`spatial_frozen_radial_chart_shape`]) and the identifiability transform
+/// read here. Each is persisted by a DIFFERENT line of
+/// `freeze_term_collection_from_design`, each fails independently, and each has
+/// its own repair.
 ///
 /// `orthogonal_to_parametric` is the one value that is not self-contained: it
 /// names a policy whose execution belongs to the collection's global
@@ -2821,25 +2820,6 @@ fn spatial_frozen_identifiability_kind(termspec: &SmoothTermSpec) -> String {
         },
         _ => "n/a".to_string(),
     }
-}
-
-/// A joint-null absorption `Q` as `(rows, cols, joint_nullity)`, for diagnostics.
-///
-/// `Q` is the third ψ-invariant narrowing (see
-/// [`spatial_frozen_identifiability_kind`]). The rotation itself is SQUARE
-/// `p × p` with the joint-null directions ordered last, so the width it costs is
-/// `joint_nullity`, not a shrunk column count — which is why the nullity travels
-/// beside the shape here. A rebuild that DERIVES its own `Q` instead of
-/// replaying the frozen one can resolve a different `joint_nullity` at the trial
-/// ψ, and one direction's difference is exactly the observed
-/// `rebuilt_cols = cached_cols + 1`.
-fn spatial_joint_null_rotation_shape(
-    rotation: Option<&gam_terms::basis::JointNullRotation>,
-) -> Option<(usize, usize, usize)> {
-    rotation.map(|rot| {
-        let (rows, cols) = rot.rotation.dim();
-        (rows, cols, rot.joint_nullity)
-    })
 }
 
 fn rebuild_term_collection_auxiliary_state(
@@ -2985,8 +2965,8 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
         let penalty_ranges = smooth_penalty_ranges(&design)?;
         // The design in hand decides what a rebuild starts from, not the caller's spec: the
         // collection can restrict a smooth's chart and drop a penalty, and a rebuild from the
-        // caller's spec would bring both back (#2433). The freeze keeps a smooth's own chart and
-        // `Q` apart from the collection's `T`, which `place_smooth_term` applies to each rebuild
+        // caller's spec would bring both back (#2433). The freeze keeps a smooth's own chart
+        // apart from the collection's `T`, which `place_smooth_term` applies to each rebuild
         // (#2760, #3001).
         let spec = freeze_term_collection_from_design(&spec, &design)
             .map_err(|e| format!("failed to freeze incremental replay specification: {e}"))?;
@@ -3811,11 +3791,9 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
 
         // What this trial was rebuilt FROM, so a shape refusal downstream names
         // the trial rather than only its arithmetic (gam#2760).
-        // All THREE ψ-invariant narrowings, not just the radial chart (gam#2959).
+        // Both ψ-invariant narrowings, not just the radial chart (gam#2959).
         // A width refusal that reports only the two totals cannot say which
-        // carrier failed to replay, and they have three different repairs; the
-        // #2760 note below already makes this argument one level down, for the
-        // two halves of the gauge. Measured cost of not having them: every
+        // carrier failed to replay, and they have different repairs. Measured cost of not having them: every
         // Duchon ψ/κ finite-difference fixture refuses at its first trial with
         // `rebuilt_cols = cached_cols + 1`, and the message names a lost chart
         // direction — the opposite of a rebuild that is one column WIDER — so
@@ -3823,13 +3801,10 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
         let trial_report = format!(
             "psi={psi:?}, length_scale={next_length_scale:?}, geometry_cached={geometry_cached}, \
              frozen_radial_chart={:?}, realized_radial_chart={:?}, \
-             frozen_identifiability={}, frozen_joint_null={:?}, realized_joint_null={:?}, \
-             local_cols={}",
+             frozen_identifiability={}, local_cols={}",
             spatial_frozen_radial_chart_shape(&build_spec),
             spatial_realized_radial_chart_shape(&local.metadata),
             spatial_frozen_identifiability_kind(&build_spec),
-            spatial_joint_null_rotation_shape(build_spec.joint_null_rotation.as_ref()),
-            spatial_joint_null_rotation_shape(local.joint_null_rotation.as_ref()),
             local.design.ncols(),
         );
         // The n×k realization is the trial's dominant cost and had no timer of

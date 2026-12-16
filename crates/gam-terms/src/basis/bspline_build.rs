@@ -366,7 +366,6 @@ pub(crate) fn build_bspline_basis_1d_realizing(
                 // Periodic B-splines wrap and carry no endpoint anchor.
                 anchor_offset_coeffs: None,
             },
-            joint_null_rotation: None,
         });
     }
     // Auto-streaming decision for non-periodic B-spline: we need `p_raw` to
@@ -476,7 +475,6 @@ pub(crate) fn build_bspline_basis_1d_realizing(
                 // conditions (see the `is_free()` gate above), so no anchor.
                 anchor_offset_coeffs: None,
             },
-            joint_null_rotation: None,
         });
     }
     // Non-free endpoint boundary conditions are structural: they must be baked
@@ -763,7 +761,6 @@ pub(crate) fn build_bspline_basis_1d_realizing(
             auto_shrink_note,
             anchor_offset_coeffs,
         },
-        joint_null_rotation: None,
     })
 }
 
@@ -884,7 +881,6 @@ pub(crate) fn build_cubic_regression_basis_1d(
             knots: knots.clone(),
             identifiability_transform,
         },
-        joint_null_rotation: None,
     })
 }
 
@@ -1830,8 +1826,7 @@ pub(crate) fn spectral_noise_tolerance(evals: &Array1<f64>) -> f64 {
 ///   genuinely penalizes (positive curvature). Spans `range(S)`; its square
 ///   root enters the penalty root `R` (so `RᵀR = S` on this subspace).
 /// * [`Null`](EigenClass::Null) — `|ev| <= tol`: an *unpenalized* direction
-///   (`Sβ = 0`). Spans `null(S)`; this is what gets absorbed into the
-///   parametric block so the inner solve sees no flat penalty direction.
+///   (`Sβ = 0`). Spans `null(S)`.
 /// * [`Negative`](EigenClass::Negative) — `ev < -tol`: a direction of genuine
 ///   *negative* curvature — the penalty is non-PSD there. This is NEITHER
 ///   range nor null: it must never be square-rooted into `R` (its sqrt is
@@ -1875,10 +1870,9 @@ impl EigenClass {
 /// spectrum: which eigen-indices are range, null, and negative-curvature.
 ///
 /// This is the single source of truth for `rank` / `nullity` /
-/// `negative_dim` and for every subspace basis (`null_basis`, the joint
-/// absorption ordering). Building it once from `(evals, tol)` and deriving
-/// all answers from it is what makes the range/null/negative convention
-/// impossible to apply inconsistently across call sites (#1425).
+/// `negative_dim` and for the null basis. Building it once from `(evals, tol)`
+/// and deriving all answers from it is what makes the range/null/negative
+/// convention impossible to apply inconsistently across call sites (#1425).
 #[derive(Debug, Clone)]
 pub(crate) struct SpectralClassification {
     /// Indices (into the eigenvalue array) with `ev > tol`.
@@ -1887,13 +1881,6 @@ pub(crate) struct SpectralClassification {
     pub(crate) null_idx: Vec<usize>,
     /// Indices with `ev < -tol` — genuine negative curvature (non-PSD).
     pub(crate) negative_idx: Vec<usize>,
-    /// The rank cutoff the Range/Null split was computed against.
-    pub(crate) rank_tol: f64,
-    /// The noise cutoff the Null/Negative split was computed against. Carried
-    /// separately because a single stored tolerance cannot reproduce a
-    /// two-tolerance partition — a reconstruction from one value would silently
-    /// re-merge the two decisions this split exists to separate.
-    pub(crate) noise_tol: f64,
 }
 
 impl SpectralClassification {
@@ -1917,8 +1904,6 @@ impl SpectralClassification {
             range_idx,
             null_idx,
             negative_idx,
-            rank_tol,
-            noise_tol,
         }
     }
 
@@ -1961,33 +1946,6 @@ impl SpectralClassification {
             return None;
         }
         Some(evecs.select(Axis(1), &self.null_idx))
-    }
-
-    /// Column order for the absorption rotation `Q = [U_range | U_neg | U_null]`:
-    /// genuinely-penalized directions first (range, then any non-PSD negative
-    /// directions — penalized in the sense of *not unpenalized*), with the
-    /// `nullity()` genuine null columns LAST so the absorption stage can take
-    /// the trailing block. Within range, descending by eigenvalue for a stable,
-    /// well-conditioned leading block.
-    pub(crate) fn absorption_order(&self, evals: &Array1<f64>) -> Vec<usize> {
-        let mut order: Vec<usize> = (0..evals.len()).collect();
-        order.sort_by(|&a, &b| {
-            let null_a =
-                EigenClass::of(evals[a], self.rank_tol, self.noise_tol) == EigenClass::Null;
-            let null_b =
-                EigenClass::of(evals[b], self.rank_tol, self.noise_tol) == EigenClass::Null;
-            match (null_a, null_b) {
-                (false, true) => std::cmp::Ordering::Less,
-                (true, false) => std::cmp::Ordering::Greater,
-                // Both genuinely null (or both non-null): descending by
-                // eigenvalue. NaN/sign ties are unlikely on a symmetric
-                // penalty but handled safely.
-                _ => evals[b]
-                    .partial_cmp(&evals[a])
-                    .unwrap_or(std::cmp::Ordering::Equal),
-            }
-        });
-        order
     }
 }
 
@@ -2117,10 +2075,7 @@ pub fn analyze_penalty_block(penalty: &Array2<f64>) -> Result<CanonicalPenaltyBl
 /// `block.sym_penalty` at eigenvalues `|ev| ≤ block.rank_tol` (genuine null
 /// directions only — never the negative-curvature class) — exactly the
 /// directions along which `Sβ = 0` and on which `H_pen = H_loglik + S` carries no
-/// curvature from the penalty. These are the directions that must be
-/// absorbed into the parametric block at construction time so that the
-/// smooth's design is orthogonal to its own null space and the inner Newton
-/// solve does not get stuck refusing a non-existent stationary point.
+/// curvature from the penalty.
 pub(crate) fn nullspace_basis_from_block(block: &CanonicalPenaltyBlock) -> Option<Array2<f64>> {
     if block.nullity == 0 {
         return None;
@@ -2130,77 +2085,6 @@ pub(crate) fn nullspace_basis_from_block(block: &CanonicalPenaltyBlock) -> Optio
     // (`|ev| <= tol`), never the negative-curvature directions (#1425).
     SpectralClassification::new(&block.eigenvalues, block.rank_tol, block.noise_tol)
         .null_basis(&block.eigenvectors)
-}
-
-/// Compute the joint-null absorption rotation for a smooth with one or more
-/// active penalty blocks.
-///
-/// Given the smooth's active penalties `S_1, ..., S_K` (all `p × p`,
-/// symmetric PSD, in the same local coordinate system), return `Q` such
-/// that `Q = [U_range | U_null]` with `U_null` spanning the *joint* null
-/// space `null(Σ_k S_k)` — i.e., the directions annihilated by every
-/// active penalty.
-///
-/// Why the joint and not the per-block null: a per-block null
-/// `null(S_k)` may be penalized by some other `S_j` (`j ≠ k`), so
-/// absorbing it would lose smoothing the data is paying for. Only
-/// directions in the joint null are *genuinely* unpenalized and qualify
-/// for absorption into the parametric block.
-///
-/// Returns `None` when there is no penalty (`penalties.is_empty()`),
-/// when the local dimension is zero, or when the joint penalty is
-/// full-rank (joint nullity = 0). A non-trivial `joint_nullity` is the
-/// only state encoded as `Some`.
-pub(crate) fn compute_joint_null_rotation(
-    penalties: &[ActivePenalty],
-) -> Result<Option<JointNullRotation>, BasisError> {
-    if penalties.is_empty() {
-        return Ok(None);
-    }
-    let p = penalties[0].matrix.nrows();
-    if p == 0 {
-        return Ok(None);
-    }
-    for (k, penalty) in penalties.iter().enumerate() {
-        let s = &penalty.matrix;
-        if s.nrows() != p || s.ncols() != p {
-            crate::bail_dim_basis!(
-                "compute_joint_null_rotation: penalty[{}] is {}×{}, expected {}×{}",
-                k,
-                s.nrows(),
-                s.ncols(),
-                p,
-                p
-            );
-        }
-    }
-    let mut s_sum = Array2::<f64>::zeros((p, p));
-    for penalty in penalties {
-        s_sum += &penalty.matrix;
-    }
-    let (_, evals, evecs) = spectral_summary(&s_sum)?;
-    let tol = spectral_tolerance(&evals);
-    let noise_tol = spectral_noise_tolerance(&evals);
-    // Classify the joint penalty `Σ_k S_k` through the single canonical
-    // partition. Only the genuine joint null (`|ev| <= tol`) is absorbed; a
-    // negative joint eigenvalue (`ev < -tol`) is negative curvature, NOT an
-    // unpenalized direction, and stays in the leading (non-absorbed) block
-    // (#1425).
-    let classes = SpectralClassification::new(&evals, tol, noise_tol);
-    let joint_nullity = classes.nullity();
-    if joint_nullity == 0 {
-        return Ok(None);
-    }
-    // Order columns of Q as [U_range | U_neg | U_null]: the absorption stage
-    // takes the trailing `joint_nullity` columns as the absorbed parametric
-    // block, so the genuine null columns must come last and negative-curvature
-    // columns must NOT be among them.
-    let order = classes.absorption_order(&evals);
-    let rotation = evecs.select(Axis(1), &order);
-    Ok(Some(JointNullRotation {
-        rotation,
-        joint_nullity,
-    }))
 }
 
 /// Canonicalize candidate matrices and partition them into active penalty
