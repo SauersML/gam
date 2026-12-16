@@ -49,8 +49,9 @@ slope; mgcv has no such model, so gam runs alone.
   observed values and includes their noise.
 - All tools get the same rows and the same number of threads (all cores unless `--threads` says
   otherwise). Medians are over `--repeats` data sets; the error of the worst one is in brackets.
-- A process over `--limit` seconds is stopped and reported, and that tool skips the larger sizes
-  of that model. A failed fit is reported, never dropped.
+- A process over `--limit` seconds is stopped and reported. That tool then skips the other data sets
+  and the larger sizes of that model, and the report lists each of them as not run. A failed fit is
+  reported, never dropped.
 
 The published numbers and the losses, sorted by how far gam is behind, are in
 [docs/benchmarks.md](../../docs/benchmarks.md).
