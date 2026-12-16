@@ -898,6 +898,26 @@ pub fn build_matern_basiswithworkspace(
     build_matern_basis_seeded(data, spec, workspace, AnisoSeedMode::AutoSeedFromGeometry)
 }
 
+/// `k(|A(x − c)|)` for one data row and one center, `A = diag(e^{η_a})` when
+/// contrasts `η` are given.
+fn matern_row_kernel(
+    length_scale: f64,
+    nu: MaternNu,
+    aniso_log_scales: Option<&[f64]>,
+) -> impl Fn(&[f64], &[f64]) -> f64 + Send + Sync + 'static {
+    let axis_scales = aniso_log_scales.map(aniso_axis_scales);
+    move |x, center| {
+        let r = match &axis_scales {
+            Some(scales) => stable_euclidean_norm(
+                x.iter().zip(center).zip(scales).map(|((x, c), scale)| scale * (x - c)),
+            ),
+            None => stable_euclidean_norm(x.iter().zip(center).map(|(x, c)| x - c)),
+        };
+        matern_kernel_from_distance(r, length_scale, nu)
+            .expect("validated Matérn inputs should not fail")
+    }
+}
+
 pub(crate) fn build_matern_basis_seeded(
     data: ArrayView2<'_, f64>,
     spec: &MaternBasisSpec,
@@ -966,57 +986,40 @@ pub(crate) fn build_matern_basis_seeded(
     let design_cols =
         z_opt.as_ref().map_or(centers.nrows(), Array2::ncols) + usize::from(spec.include_intercept);
     let dense_bytes = dense_design_bytes(data.nrows(), design_cols);
-    let matern_auto_chunk = auto_streaming_chunk_size_for_dense(data.nrows(), design_cols);
-    let use_streaming = matern_auto_chunk.is_some();
-    let use_lazy = !use_streaming
-        && should_use_lazy_spatial_design(data.nrows(), design_cols, workspace.policy());
-    let (design, candidates) = if let Some(chunk) = matern_auto_chunk {
-        log::debug!(
-            "Matérn basis auto-streaming evaluator: n={} p={} chunk_size={}",
-            data.nrows(),
-            design_cols,
-            chunk,
+    if data.ncols() == 0 || centers.nrows() == 0 {
+        crate::bail_invalid_basis!(
+            "Matérn basis requires at least one covariate dimension and one center"
         );
-        let shared_data = shared_owned_data_matrix(data, &workspace.cache);
-        let op = StreamingMaternEvaluator::new(
-            shared_data,
-            Arc::new(centers.clone()),
-            length_scale,
-            spec.nu,
-            aniso.clone(),
-            z_opt.as_ref().map(|z| Arc::new(z.clone())),
-            spec.include_intercept,
-            Some(chunk),
-        )
-        .map_err(BasisError::InvalidInput)?;
-        let design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(op)));
-        let candidates = if spec.double_penalty {
-            let penalty_kernel = build_matern_kernel_penalty(
-                centers.view(),
-                length_scale,
-                spec.nu,
-                spec.include_intercept,
-                aniso.as_deref(),
-            )?;
-            let primary = matern_primary_penalty(&penalty_kernel, full_transform.as_ref())?;
-            let function_gram = matern_center_function_gram(
-                &penalty_kernel,
-                spec.include_intercept,
-                full_transform.as_ref(),
-            )?;
-            matern_double_penalty_candidates(primary, &function_gram, spec.include_intercept)?
-        } else {
-            build_matern_operator_penalty_candidates(
-                centers.view(),
-                length_scale,
-                spec.nu,
-                spec.include_intercept,
-                z_opt.as_ref(),
-                aniso.as_deref(),
-            )?
-        };
-        (design, candidates)
-    } else if use_lazy {
+    }
+    if data.iter().chain(centers.iter()).any(|value| !value.is_finite()) {
+        crate::bail_invalid_basis!("Matérn basis requires finite data and center values");
+    }
+    if let Some(eta) = aniso.as_ref() {
+        if eta.len() != data.ncols() {
+            crate::bail_dim_basis!(
+                "aniso_log_scales length {} does not match data dimension {}",
+                eta.len(),
+                data.ncols()
+            );
+        }
+        if eta.iter().any(|value| !value.is_finite()) {
+            crate::bail_invalid_basis!("aniso_log_scales must contain finite values");
+        }
+    }
+    let kernel = matern_row_kernel(length_scale, spec.nu, aniso.as_deref());
+    let operator = ChunkedKernelDesignOperator::new(
+        shared_owned_data_matrix(data, &workspace.cache),
+        Arc::new(centers.clone()),
+        kernel,
+        z_opt
+            .as_ref()
+            .map(|z| Arc::new(gam_problem::Gauge::from_block_transforms(&[z.clone()]))),
+        spec.include_intercept
+            .then(|| Arc::new(Array2::<f64>::ones((data.nrows(), 1)))),
+        workspace.policy().material_policy(),
+    )
+    .map_err(BasisError::InvalidInput)?;
+    let design = if should_use_lazy_spatial_design(data.nrows(), design_cols, workspace.policy()) {
         // log::debug! — deliberate memory-saving choice, not an anomaly.
         log::debug!(
             "Matérn basis switching to lazy chunked design: n={} p={} ({:.1} MiB dense)",
@@ -1024,111 +1027,35 @@ pub(crate) fn build_matern_basis_seeded(
             design_cols,
             dense_bytes as f64 / (1024.0 * 1024.0),
         );
-        let shared_data = shared_owned_data_matrix(data, &workspace.cache);
-        let d = data.ncols();
-        let nu = spec.nu;
-        let poly_basis = if spec.include_intercept {
-            Some(Arc::new(Array2::<f64>::ones((data.nrows(), 1))))
-        } else {
-            None
-        };
-        let kernel_gauge = z_opt
-            .as_ref()
-            .map(|z| Arc::new(gam_problem::Gauge::from_block_transforms(&[z.clone()])));
-        let design = if let Some(eta) = aniso.as_ref() {
-            let metric_weights = eta.iter().map(|&v| (2.0 * v).exp()).collect::<Vec<_>>();
-            let kernel = move |data_row: &[f64], center_row: &[f64]| -> f64 {
-                let mut q = 0.0f64;
-                for axis in 0..data_row.len() {
-                    let delta = data_row[axis] - center_row[axis];
-                    q += metric_weights[axis] * delta * delta;
-                }
-                matern_kernel_from_distance(q.sqrt(), length_scale, nu)
-                    .expect("validated Matérn inputs should not fail")
-            };
-            let op = ChunkedKernelDesignOperator::new(
-                shared_data.clone(),
-                Arc::new(centers.clone()),
-                kernel,
-                kernel_gauge.clone(),
-                poly_basis.clone(),
-                workspace.policy().material_policy(),
-            )
-            .map_err(BasisError::InvalidInput)?;
-            DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(op)))
-        } else {
-            let kernel = move |data_row: &[f64], center_row: &[f64]| -> f64 {
-                let r = stable_euclidean_norm((0..d).map(|axis| data_row[axis] - center_row[axis]));
-                matern_kernel_from_distance(r, length_scale, nu)
-                    .expect("validated Matérn inputs should not fail")
-            };
-            let op = ChunkedKernelDesignOperator::new(
-                shared_data,
-                Arc::new(centers.clone()),
-                kernel,
-                kernel_gauge,
-                poly_basis,
-                workspace.policy().material_policy(),
-            )
-            .map_err(BasisError::InvalidInput)?;
-            DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(op)))
-        };
-        let candidates = if spec.double_penalty {
-            let penalty_kernel = build_matern_kernel_penalty(
-                centers.view(),
-                length_scale,
-                spec.nu,
-                spec.include_intercept,
-                aniso.as_deref(),
-            )?;
-            let primary = matern_primary_penalty(&penalty_kernel, full_transform.as_ref())?;
-            let function_gram = matern_center_function_gram(
-                &penalty_kernel,
-                spec.include_intercept,
-                full_transform.as_ref(),
-            )?;
-            matern_double_penalty_candidates(primary, &function_gram, spec.include_intercept)?
-        } else {
-            build_matern_operator_penalty_candidates(
-                centers.view(),
-                length_scale,
-                spec.nu,
-                spec.include_intercept,
-                z_opt.as_ref(),
-                aniso.as_deref(),
-            )?
-        };
-        (design, candidates)
+        gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(operator))
     } else {
-        let m = create_matern_spline_basiswithworkspace(
-            data,
+        gam_linalg::matrix::DenseDesignMatrix::from(operator.to_dense())
+    };
+    let design = DesignMatrix::Dense(design);
+    let candidates = if spec.double_penalty {
+        let penalty_kernel = build_matern_kernel_penalty(
             centers.view(),
             length_scale,
             spec.nu,
             spec.include_intercept,
             aniso.as_deref(),
-            workspace,
         )?;
-        let design = if let Some(transform) = full_transform.as_ref() {
-            DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(fast_ab(
-                &m.basis, transform,
-            )))
-        } else {
-            DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(m.basis.clone()))
-        };
-        let candidates = if spec.double_penalty {
-            build_matern_double_penalty_candidates(&m, full_transform.as_ref())?
-        } else {
-            build_matern_operator_penalty_candidates(
-                centers.view(),
-                length_scale,
-                spec.nu,
-                spec.include_intercept,
-                z_opt.as_ref(),
-                aniso.as_deref(),
-            )?
-        };
-        (design, candidates)
+        let primary = matern_primary_penalty(&penalty_kernel, full_transform.as_ref())?;
+        let function_gram = matern_center_function_gram(
+            &penalty_kernel,
+            spec.include_intercept,
+            full_transform.as_ref(),
+        )?;
+        matern_double_penalty_candidates(primary, &function_gram, spec.include_intercept)?
+    } else {
+        build_matern_operator_penalty_candidates(
+            centers.view(),
+            length_scale,
+            spec.nu,
+            spec.include_intercept,
+            z_opt.as_ref(),
+            aniso.as_deref(),
+        )?
     };
     let filtered = filter_penalty_candidates(candidates)?;
     Ok(BasisBuildResult {
