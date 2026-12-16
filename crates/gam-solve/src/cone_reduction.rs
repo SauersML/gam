@@ -10,7 +10,7 @@
 
 use gam_linalg::faer_ndarray::{FaerEigh, FaerSvd};
 use gam_linalg::roundoff::{factor_singular_band, symmetric_spectrum_rounding_band};
-use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis};
+use ndarray::{Array1, Array2, ArrayView2, Axis};
 use serde::{Deserialize, Serialize};
 
 /// Inertia `(positive, zero, negative)` of a symmetric matrix.
@@ -55,12 +55,12 @@ pub struct ConeProperness {
     /// LINEALITY space: both `±d` are feasible there, so a negative direction is
     /// impropriety.
     pub lineality_inertia: Inertia,
-    /// `min wᵀMw` over the unit simplex: the posterior is proper where it is above
+    /// `min wᵀMw` over the unit simplex, each `w_i` in the unit that gives the direction
+    /// of row `i` length one: the posterior is proper where it is above
     /// [`Self::minimum_rounding`]. `None` means the face is too wide for the exact `2^q`
     /// enumeration, so properness is undecided — never assumed.
     pub copositive_minimum: Option<f64>,
-    /// Bound on the rounding error of [`Self::copositive_minimum`]; zero where that is
-    /// absent.
+    /// Bound on the rounding error of `wᵀMw` everywhere on that simplex.
     pub minimum_rounding: f64,
     /// The simplex point attaining [`Self::copositive_minimum`]. Where that minimum
     /// is non-positive, its support names the constraint rows whose normal
@@ -146,18 +146,6 @@ pub(crate) struct ConeReduction {
     lift: Array2<f64>,
     /// Rounding error of `dᵀHd` in those units, for a `d` of length one.
     band: f64,
-}
-
-impl ConeReduction {
-    /// Bound on the rounding error of `wᵀMw`.
-    ///
-    /// `Gw` is stationary, so to first order an error in `G` does not move the value, and
-    /// what remains is the error of `dᵀHd` at `d = Gw`. It is in units of `H`, which can be
-    /// larger than `M` by any factor.
-    fn rounding(&self, w: ArrayView1<'_, f64>) -> f64 {
-        let direction = self.lift.dot(&w);
-        self.band * direction.dot(&direction)
-    }
 }
 
 /// Reduce `H` to the recession cone's normal coordinates.
@@ -326,24 +314,34 @@ pub(crate) fn reduced_cone_precision(
 
 /// Decide whether the Laplace posterior with precision `hessian`, truncated to
 /// `{d : constraints·d ≥ b}`, is proper.
+///
+/// `Gw` is stationary, so to first order an error in `G` does not move `wᵀMw`, and what
+/// remains is the rounding of `dᵀHd` at `d = Gw`. Neither the inertia of `M` nor its
+/// copositivity depends on the units of `w`. With every column of `G` of length one,
+/// `|Gw| ≤ 1` on the whole simplex, and a direction that rounding does not resolve cannot
+/// hide behind a smaller value along another row.
 pub(crate) fn cone_properness_certificate(
     hessian: ArrayView2<'_, f64>,
     constraints: ArrayView2<'_, f64>,
 ) -> Result<ConeProperness, String> {
     let reduction = reduced_cone_precision(hessian, constraints)?;
-    let (values, vectors) = reduction
-        .precision
+    let lengths = reduction.lift.map_axis(Axis(0), |column| column.dot(&column).sqrt());
+    let mut precision = reduction.precision.clone();
+    for ((row, column), value) in precision.indexed_iter_mut() {
+        *value /= lengths[row] * lengths[column];
+    }
+    let (values, _) = precision
         .eigh(faer::Side::Lower)
         .map_err(|error| format!("reduced precision eigendecomposition failed: {error}"))?;
-    let spectrum_band = symmetric_spectrum_rounding_band(&values.to_vec());
-    let reduced_inertia = Inertia::of_spectrum(&values, |index| {
-        spectrum_band.max(reduction.rounding(vectors.column(index)))
-    });
+    // `|Gv|² ≤ q` for an eigenvector `v` of length one.
+    let spectrum_band = symmetric_spectrum_rounding_band(&values.to_vec())
+        .max(lengths.len() as f64 * reduction.band);
+    let reduced_inertia = Inertia::of_spectrum(&values, |_| spectrum_band);
     // Only enumerate when the answer would be exact. `copositive_simplex_minimum`
     // owns that range, and an out-of-range face reports UNDECIDED rather than
     // borrowing a cheaper sufficient condition and calling it a proof.
     let (copositive_minimum, copositive_minimizer) =
-        match copositive_simplex_minimum(reduction.precision.view()) {
+        match copositive_simplex_minimum(precision.view()) {
             Ok((minimum, point)) => (Some(minimum), Some(point)),
             Err(out_of_range) => {
                 log::trace!("[cone properness] exact copositivity not enumerated: {out_of_range}");
@@ -351,9 +349,7 @@ pub(crate) fn cone_properness_certificate(
             }
         };
     Ok(ConeProperness {
-        minimum_rounding: copositive_minimizer
-            .as_ref()
-            .map_or(0.0, |point| reduction.rounding(point.view())),
+        minimum_rounding: reduction.band,
         reduced: reduction.precision,
         reduced_inertia,
         lineality_inertia: reduction.lineality_inertia,
@@ -637,8 +633,7 @@ mod tests {
             "H is PD on null(A), which is what licenses marginalizing the tangent"
         );
         assert_eq!(certificate.ambient_inertia().negative, 1);
-        let minimum = certificate
-            .copositive_minimum
+        let (minimum, _) = copositive_simplex_minimum(certificate.reduced.view())
             .expect("q = 6 is inside the exact enumeration range");
         assert!(
             (minimum - 6.683215003061817).abs() < 1e-6,
@@ -694,9 +689,10 @@ mod tests {
     fn a_nonpositive_simplex_minimum_names_the_constraint_rows_it_is_attained_along() {
         // `A = I` on three coordinates leaves no lineality space, so `M = H` and
         // copositivity alone decides. The leading block has eigenvalues 4 and −2,
-        // and its −2 eigenvector lies inside the orthant: `w = (½, ½, 0)` gives
-        // `wᵀMw = −1`, the simplex minimum. The third row carries only positive
-        // curvature, so the named support must leave it out (#979).
+        // and its −2 eigenvector lies inside the orthant. In units where every row
+        // of `H` is at most one that block is `[[1, −1], [−1, 1/9]]`, with the
+        // simplex minimum −2/7 at `w = (5/14, 9/14, 0)`. The third row carries only
+        // positive curvature, so the named support must leave it out (#979).
         let hessian = array![[1.0, -3.0, 0.0], [-3.0, 1.0, 0.0], [0.0, 0.0, 2.0]];
         let constraints = Array2::<f64>::eye(3);
         let certificate = cone_properness_certificate(hessian.view(), constraints.view())
@@ -714,16 +710,18 @@ mod tests {
             .copositive_minimum
             .expect("q = 3 is inside the exact enumeration range");
         assert!(
-            (minimum + 1.0).abs() < 1e-12,
-            "min wᵀMw over the simplex was {minimum:.15e}, expected −1"
+            (minimum + 2.0 / 7.0).abs() < 1e-12,
+            "min wᵀMw over the simplex was {minimum:.15e}, expected −2/7"
         );
         let point = certificate
             .copositive_minimizer
             .as_ref()
             .expect("the minimizer accompanies an enumerated minimum");
         assert!(
-            (point[0] - 0.5).abs() < 1e-12 && (point[1] - 0.5).abs() < 1e-12 && point[2] == 0.0,
-            "the minimizer is (½, ½, 0), got {point:?}"
+            (point[0] - 5.0 / 14.0).abs() < 1e-12
+                && (point[1] - 9.0 / 14.0).abs() < 1e-12
+                && point[2] == 0.0,
+            "the minimizer is (5/14, 9/14, 0), got {point:?}"
         );
         assert_eq!(certificate.is_proper(), Some(false));
         let summary = certificate.summary();
@@ -957,6 +955,36 @@ mod tests {
         }
     }
 
+    /// `H = diag(h, λvvᵀ)` is flat along the feasible direction `(0, 1, −v₁/v₂)`, whatever
+    /// the curvature `h` of the row beside it. A curvature of `10⁻³` there is resolved.
+    #[test]
+    fn a_weakly_curved_row_does_not_hide_a_flat_direction() {
+        let walls = array![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        for beside in [1.0, 1e-6, 1e-12] {
+            for (scale, floor, proper) in [(1e12, 0.0, false), (1e6, 0.0, false), (1e6, 1e-3, true)] {
+                for step in 1..40 {
+                    let v = [0.2 + 0.0437 * step as f64, 1.9 - 0.0391 * step as f64];
+                    let mut hessian = Array2::<f64>::zeros((3, 3));
+                    hessian[[0, 0]] = beside;
+                    for row in 0..2 {
+                        for column in 0..2 {
+                            hessian[[1 + row, 1 + column]] = scale * v[row] * v[column];
+                        }
+                        hessian[[1 + row, 1 + row]] += floor;
+                    }
+                    let certificate = cone_properness_certificate(hessian.view(), walls.view())
+                        .expect("curvature along the free coordinate");
+                    assert_eq!(
+                        certificate.is_proper(),
+                        Some(proper),
+                        "{beside:e}, {scale:e}, step {step}: {}",
+                        certificate.summary()
+                    );
+                }
+            }
+        }
+    }
+
     /// The bound on the rounding is that of the direction it judges: a block with a
     /// curvature of `1e18` leaves the unit curvature of another block resolved.
     #[test]
@@ -965,8 +993,9 @@ mod tests {
         let certificate =
             cone_properness_certificate(hessian.view(), array![[0.0, 0.0, 1.0]].view())
                 .expect("a full-rank face with a resolved lineality block");
+        // `M = 5/3`, along a direction of squared length `7/3`.
         let minimum = certificate.copositive_minimum.expect("one row");
-        assert!((minimum - 5.0 / 3.0).abs() <= certificate.minimum_rounding, "{minimum}");
+        assert!((minimum - 5.0 / 7.0).abs() <= certificate.minimum_rounding, "{minimum}");
         assert_eq!(certificate.is_proper(), Some(true), "{}", certificate.summary());
         assert_eq!(certificate.ambient_inertia(), Inertia { positive: 3, zero: 0, negative: 0 });
     }

@@ -46,6 +46,7 @@ impl OrthantRule {
     fn tilted(&self) -> &TiltedFace {
         match &self.nodes {
             NodeLaw::Truncated(face) => face,
+            // SAFETY: a test helper, called on truncated rules only.
             NodeLaw::Projected(_) => panic!("a projected face has no tilt"),
         }
     }
@@ -491,8 +492,8 @@ fn the_saddle_point_is_stationary_on_the_captured_faces() {
             residual,
         } => {
             println!("MEASURE979 saddle: {iterations} Newton steps, residual {residual:.3e}");
-            assert!(residual < 1e-8, "residual {residual:.3e}");
-            assert!(iterations < 200, "{iterations} Newton steps");
+            assert!(*residual < 1e-8, "residual {residual:.3e}");
+            assert!(*iterations < 200, "{iterations} Newton steps");
         }
         TiltStatus::Untilted { reason } => panic!("the #979 face must be tilted: {reason}"),
     }
