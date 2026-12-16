@@ -19,7 +19,6 @@ mod frequency_weights_and_adaptive_tensors;
 mod learned_link_likelihood;
 mod multinomial_contracted_jeffreys_2612;
 mod multinomial_dominated_face_2627;
-mod multinomial_lambda_selection_561;
 mod multinomial_outer_derivatives_1082;
 mod multinomial_predict_factor_levels;
 mod multinomial_predictive_ratio_2612;

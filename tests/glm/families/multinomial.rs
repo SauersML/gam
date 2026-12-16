@@ -163,7 +163,8 @@ fn classes_have_degrees_of_freedom_and_strengths_have_names() {
 }
 
 /// One term is wavy and the other one straight. Each has smoothing of its own, and the wave
-/// needs a larger basis than the line (#1373).
+/// needs a larger basis than the line (#1373). The search once kept the strengths that it started
+/// with, or found one for all terms (#561), so it runs from two starts here.
 #[test]
 fn a_wavy_and_a_straight_term_are_both_found_1373() {
     let mut rng = StdRng::seed_from_u64(0x5EED_C0DE);
@@ -189,8 +190,23 @@ fn a_wavy_and_a_straight_term_are_both_found_1373() {
         ("x3", numbers(&x3)),
         ("y", labels(&classes, ["a", "b", "c"])),
     ];
-    let model = fit("y ~ s(x1, k=12) + s(x2, k=6) + x3", &columns);
-    let fitted = predict_multinomial_formula(&model, &table(&columns)).expect("probabilities");
+    gam::init_parallelism();
+    let (data, config) = (table(&columns), FitConfig::default());
+    let request = MultinomialFitRequest::new(&data, "y ~ s(x1, k=12) + s(x2, k=6) + x3", &config);
+    let [fitted, other] = [1.0, 50.0].map(|init_lambda| {
+        let request = MultinomialFitRequest { init_lambda, ..request };
+        let model = fit_penalized_multinomial_formula(&request).expect("a multinomial fit");
+        let own = &model.lambdas[..model.lambdas_per_block[0]];
+        let least = own.iter().copied().fold(f64::INFINITY, f64::min);
+        let greatest = own.iter().copied().fold(0.0, f64::max);
+        assert!(greatest > 5.0 * least, "from {init_lambda}: one strength for all, {own:?}");
+        let edf = model.edf_per_class.as_ref().expect("degrees of freedom");
+        let most = 0.9 * model.p_per_class as f64;
+        assert!(edf.iter().all(|edf| *edf > 0.0 && *edf < most), "from {init_lambda}: {edf:?}");
+        predict_multinomial_formula(&model, &data).expect("probabilities")
+    });
+    let gap = farthest(&fitted, &other);
+    assert!(gap < 1e-3, "the two starts give probabilities that differ by {gap:e}");
     let truth = Array2::from_shape_vec((200, 3), truth).expect("three classes");
     let error = (fitted - truth).mapv(|gap| gap * gap).mean().expect("rows").sqrt();
     // With 6 functions for the wave the best possible fit misses by 0.19.
