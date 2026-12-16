@@ -1195,22 +1195,7 @@ pub(crate) fn maternvalue_psi_triplet(
     length_scale: f64,
     nu: MaternNu,
 ) -> Result<(f64, f64, f64), BasisError> {
-    // Exact value + hyper-derivatives for psi = log(kappa)
-    // Half-integer Matérn kernels are represented as:
-    //   phi(r) = p(a) * exp(-a),
-    //   a = s r,   s = sqrt(2 nu) * kappa,   kappa = 1/length_scale.
-    //
-    // Differentiating with respect to a:
-    //   d/da [p(a)e^{-a}]       = (p' - p)e^{-a}
-    //   d^2/da^2 [p(a)e^{-a}]   = (p'' - 2p' + p)e^{-a}.
-    //
-    // We need derivatives w.r.t. psi=log(kappa), not r:
-    //   da/dpsi = a,
-    // therefore
-    //   phi_psi      = a * (dphi/da)
-    //   phi_psi_psi  = a*(dphi/da) + a^2*(d^2phi/da^2).
-    //
-    // This path is fully analytic and avoids FD in the hyper-derivative chain.
+    // `φ(r) = P(a)·e^{−a}` with `a = s·r` and `s = √(2ν)·κ`, differentiated in `ψ = ln κ`.
     validate_matern_inputs(r, length_scale)?;
 
     let kappa = 1.0 / length_scale;
@@ -1225,59 +1210,17 @@ pub(crate) fn maternvalue_psi_triplet(
         ),
     };
     let a = s * r;
-    // When a > 700, exp(-a) underflows to 0 while p(a) can overflow to Inf,
-    // producing 0 * Inf = NaN.  All terms carry exp(-a) as a factor, so the
-    // triplet is exactly zero for large a.
-    if a > 700.0 {
-        return Ok((0.0, 0.0, 0.0));
-    }
-    let e = (-a).exp();
-    let (p0, p1, p2) = eval_polywith_derivatives(p, a);
-    let value = e * p0;
-    // Chain through psi=log(kappa): da/dpsi = a.
-    let value_psi = e * a * (p1 - p0);
-    let value_psi_psi = e * (a * (p1 - p0) + a * a * (p2 - 2.0 * p1 + p0));
-    Ok((value, value_psi, value_psi_psi))
+    Ok(exp_poly_scaled_power_psi_triplet(s, a, p, 1.0, 0))
 }
 
-#[inline(always)]
-pub(crate) fn exp_poly_scaled_s2_psi_triplet(
-    s: f64,
-    a: f64,
-    coeffs: &[f64],
-    scalar: f64,
-) -> (f64, f64, f64) {
-    // Helper for operator terms of the form:
-    //   y(psi) = scalar * s(psi)^2 * exp(-a) * P(a),
-    // where
-    //   a = s r,  ds/dpsi = s,  da/dpsi = a.
-    //
-    // Product/chain expansion gives:
-    //   y'  = scalar*s^2*e^{-a} [2P + a(P' - P)]
-    //   y'' = scalar*s^2*e^{-a} [4P + 5a(P' - P) + a^2(P'' - 2P' + P)].
-    //
-    // Used for:
-    // - phi''(r) pieces
-    // - phi'(r)/r closed forms for nu>=3/2
-    // under psi-derivatives.
-    // When a > 700, exp(-a) underflows to 0 while the polynomial can overflow,
-    // giving 0 * Inf = NaN.  All terms carry exp(-a), so the result is exactly 0.
-    if a > 700.0 {
-        return (0.0, 0.0, 0.0);
-    }
-    let e = (-a).exp();
-    let (p0, p1, p2) = eval_polywith_derivatives(coeffs, a);
-    let d = p1 - p0;
-    let y = scalar * s * s * e * p0;
-    let y_psi = scalar * s * s * e * (2.0 * p0 + a * d);
-    let y_psi_psi = scalar * s * s * e * (4.0 * p0 + 5.0 * a * d + a * a * (p2 - 2.0 * p1 + p0));
-    (y, y_psi, y_psi_psi)
-}
-
-/// [`exp_poly_scaled_s2_psi_triplet`] at a general power of `s`:
-///   y(ψ) = scalar·s(ψ)^m·e^{−a}·P(a),  a = s r,  ds/dψ = s,  da/dψ = a,
+/// `y(ψ) = scalar·s(ψ)^m·e^{−a}·P(a)` with its first two derivatives in `ψ = ln κ`. Here
+/// `a = s·r`, so `ds/dψ = s` and `da/dψ = a`:
 ///   y'   = scalar·s^m e^{−a}[mP + a(P' − P)],
 ///   y''  = scalar·s^m e^{−a}[m²P + (2m+1)a(P' − P) + a²(P'' − 2P' + P)].
+///
+/// Half of the exponential is multiplied before the polynomial and half behind it, so a result
+/// is zero only when it is too small for `f64` itself. A cutoff on `a` would take away the
+/// derivatives of a kernel value that is still there.
 #[inline(always)]
 pub(crate) fn exp_poly_scaled_power_psi_triplet(
     s: f64,
@@ -1286,20 +1229,19 @@ pub(crate) fn exp_poly_scaled_power_psi_triplet(
     scalar: f64,
     power: i32,
 ) -> (f64, f64, f64) {
-    // Every term carries exp(-a); past its underflow the result is exactly 0 and
-    // evaluating the polynomial would only risk 0·inf.
-    if a > 700.0 {
+    let half = (-0.5 * a).exp();
+    if half == 0.0 {
+        // The polynomial can be infinite here.
         return (0.0, 0.0, 0.0);
     }
-    let e = (-a).exp();
     let (p0, p1, p2) = eval_polywith_derivatives(coeffs, a);
     let d = p1 - p0;
     let m = f64::from(power);
-    let scale = scalar * s.powi(power) * e;
+    let scale = scalar * s.powi(power) * half;
     (
-        scale * p0,
-        scale * (m * p0 + a * d),
-        scale * (m * m * p0 + (2.0 * m + 1.0) * a * d + a * a * (p2 - 2.0 * p1 + p0)),
+        scale * p0 * half,
+        scale * (m * p0 + a * d) * half,
+        scale * (m * m * p0 + (2.0 * m + 1.0) * a * d + a * a * (p2 - 2.0 * p1 + p0)) * half,
     )
 }
 
@@ -1371,7 +1313,7 @@ pub(crate) fn matern_operator_psi_triplet(
     // 1/15, and 1/105.
     //
     // Then psi-derivatives are obtained exactly through
-    // exp_poly_scaled_s2_psi_triplet.
+    // exp_poly_scaled_power_psi_triplet.
     let (phi, phi_psi, phi_psi_psi) = maternvalue_psi_triplet(r, length_scale, nu)?;
     let kappa = 1.0 / length_scale;
     let d = dimension as f64;
@@ -1401,7 +1343,7 @@ pub(crate) fn matern_operator_psi_triplet(
         ),
     };
     let a = s * r;
-    let (phi_rr, phi_rr_psi, phi_rr_psi_psi) = exp_poly_scaled_s2_psi_triplet(s, a, rr, 1.0);
+    let (phi_rr, phi_rr_psi, phi_rr_psi_psi) = exp_poly_scaled_power_psi_triplet(s, a, rr, 1.0, 2);
 
     // nu=1/2: phi'(r)/r = -(s/r)·e^{-a} diverges at a center collision. The
     // value path (`build_matern_collocation_operator_matrices`) defines it
@@ -1417,12 +1359,10 @@ pub(crate) fn matern_operator_psi_triplet(
             }
             (0.0, 0.0, 0.0)
         } else {
-            let e = (-a).exp();
-            let g = -(s / r) * e;
-            (g, g * (1.0 - a), g * (1.0 - 3.0 * a + a * a))
+            exp_poly_scaled_power_psi_triplet(s, a, q, -1.0 / r, 1)
         }
     } else {
-        exp_poly_scaled_s2_psi_triplet(s, a, q, -1.0)
+        exp_poly_scaled_power_psi_triplet(s, a, q, -1.0, 2)
     };
 
     let lap = phi_rr + (d - 1.0) * ratio;
