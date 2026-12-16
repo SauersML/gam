@@ -113,6 +113,26 @@
   and whose penalized Hessian is singular to rounding, the Laplace draws were exactly zero along
   that direction. Burn-in that would outgrow memory now ends with the effective sample size reached.
 
+- **A 2-D or 3-D Duchon or Matérn smooth of very many rows is fitted with one exact sparse
+  Cholesky factor.** This is the residual cascade, which takes over from the dense kernel for
+  Gaussian responses past a certain number of rows. It had three solvers. What changes:
+  - All these fits move at rounding level.
+  - Many rows at few places are fitted. Rows with equal coordinates are merged, with their
+    scatter kept in the residual. 700,000 rows at 30 places were refused before as not positive
+    semidefinite. The rows must lie at no fewer than two more places than there are coordinates.
+  - A response far from zero gets the right smoothing parameter. The residual it is chosen from
+    was 2 % off at a mean of a million noise standard deviations.
+  - A coordinate with a long tail or one far outlier can be refused where it was fitted. The fit
+    stops when the ranges of the coordinates differ by more than a factor of 1,000, and asks
+    you to rescale them. It used to compare their standard deviations.
+  - A saved cascade has a new form, so the saved-model version is 43. Models saved before have to
+    be fitted again.
+  - `gam fit` no longer prints `rel_resid`, and the Rust fit has no `certificate` field.
+
+- **Rust code that nothing in this repository used is gone:** the arrow-Schur solver, the
+  randomized eigensolver, the SO(n) maps, the constant-curvature Dirichlet penalties, and the
+  dictionary, ANOVA-atom, gated and interchange decoder modules. The Apple-GPU matrix products and
+  the GPU version of the sphere kernel are gone too; the CPU computes both.
 - **`gamfit` describes a fit and carries arrays; the engine does the rest** (gam#2899). The
   Python layer no longer has formulas, defaults or checks of its own, and what was there in two
   versions is there once. This breaks code that used the parts below.

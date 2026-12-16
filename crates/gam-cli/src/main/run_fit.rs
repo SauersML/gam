@@ -356,13 +356,12 @@ fn run_canonical_standard_fit(
             }
             cli_out!(
                 "residual-cascade fit | levels={} | centers={} | sigma2={:.6e} | \
-                 log_lambda={:.4} | reml={:.6e} | rel_resid={:.2e}",
+                 log_lambda={:.4} | reml={:.6e}",
                 cascade.num_levels(),
                 cascade.num_centers(),
                 cascade.sigma2,
                 cascade.log_lambda(),
                 cascade.restricted_loglik,
-                cascade.certificate.solve_rel_residual,
             );
             if let Some(out) = args.out.as_ref() {
                 let mut payload = assemble_residual_cascade_payload(
@@ -372,7 +371,7 @@ fn run_canonical_standard_fit(
                     dataset.schema.clone(),
                     dataset.headers.clone(),
                     dataset.feature_ranges(),
-                )?;
+                );
                 apply_request_metadata(&mut payload, fit_config, outcome.inference_notes);
                 write_payload_json(out, payload)?;
             }
