@@ -69,7 +69,7 @@ gamfit picks it; `posterior.method` names it.
 | `"truncated-laplace"` | Shape-constrained smooths | a normal approximation, cut to the constraint |
 
 All of them hold the smoothing parameters at their estimates. For ordinary models
-the draws are then widened to include smoothing uncertainty where the fit has it;
+the draws then also carry the smoothing uncertainty where the fit has it;
 see `posterior.covariance_source`.
 
 ## Has it converged?
