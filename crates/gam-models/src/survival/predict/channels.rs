@@ -160,6 +160,24 @@ impl Channel {
             .transpose()
     }
 
+    /// The gradients of the channel and of its time derivative in its coefficients.
+    pub(super) fn gradients(
+        &self,
+        rows: &ChannelRows,
+        row: usize,
+        margin: Option<&SlopeTimeMarginRows>,
+        time: usize,
+    ) -> [Array1<f64>; 2] {
+        let covariates = rows.design.row(row);
+        match margin {
+            None => [covariates.to_owned(), Array1::zeros(covariates.len())],
+            Some(margin) => [&margin.value, &margin.derivative].map(|margin| {
+                let margin = margin.row(time);
+                covariates.iter().flat_map(|x| margin.iter().map(move |t| x * t)).collect()
+            }),
+        }
+    }
+
     pub(super) fn table(
         &self,
         nodes: ArrayView2<'_, f64>,

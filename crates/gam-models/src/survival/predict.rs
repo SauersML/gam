@@ -42,6 +42,7 @@ mod latent_window;
 mod location_scale;
 mod log_hazard;
 mod marginal_slope;
+mod scaled_index;
 mod surface;
 use bands::*;
 use location_scale::LocationScaleModel;
@@ -473,7 +474,9 @@ fn survival_family<'a>(
 ///   taken on `η` and carried through the decreasing map `S = Φ(−η)`, which
 ///   preserves quantiles and keeps both ends resolved where `S` is within
 ///   rounding of a rail.
-/// - Every other marginal-slope band, and a location-scale band, is the
+/// - A location-scale band inverts the law of the two linear predictors behind
+///   its index in the same way.
+/// - Under a cone-truncated posterior or with a wiggle, either band is the
 ///   certified pair of quantiles of `S` over the nodes of the coefficient law.
 /// - A transformation or Weibull cell's `log H` is linear in the coefficients
 ///   and `S = exp(−H)` is decreasing in it. Under a normal posterior the band is

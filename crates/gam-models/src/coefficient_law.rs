@@ -474,7 +474,10 @@ pub(crate) enum FunctionalScale {
     /// A probability whose posterior standard deviation exceeds its distance from 0 or 1, such as
     /// a survival of 1e-6 far in the tail, owes that deviation to a few nodes, and no node count
     /// settles it to a hundredth of itself. There its error is asked to be a hundredth of the
-    /// largest spread a probability with its mean `m` can have, `sqrt(m(1 − m))`.
+    /// largest spread a probability with its mean `m` can have, `sqrt(m(1 − m))`. That makes it
+    /// right as a probability and not relative to itself: where no node reaches the coefficients
+    /// that carry the tail, its mean and deviation come out too small. A surface of a normal law
+    /// that reads a few projections is integrated over those instead, tail included.
     Bounded,
     /// Only its mean is certified, against its standard deviation: an unbounded functional, such
     /// as a hazard, can have a tail so heavy that the replicate spread of its standard deviation

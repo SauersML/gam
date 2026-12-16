@@ -8,18 +8,20 @@
 //! η  = e^{−s}·h + q + w(q),  η' = e^{−s}·(h' − h·s') + (1 + w'(q))·q',
 //! ```
 //!
-//! and `S = 1 − F(η)`, `f = F'(η)·η'` for the residual distribution `F`. The index is not linear in
-//! the coefficients, so every posterior surface integrates over the nodes of the fit's
-//! [`CoefficientLaw`](crate::coefficient_law::CoefficientLaw), each a
-//! coefficient vector the fit admits (gam#3038, gam#3560).
+//! and `S = 1 − F(η)`, `f = F'(η)·η'` for the residual distribution `F`. Without a wiggle a cell reads
+//! `(h − m, s)` and their rates alone, and under a normal posterior its surfaces integrate the law of
+//! those ([`ScaledIndexCell`]). Every other posterior surface integrates over the nodes of the fit's
+//! [`CoefficientLaw`], each a coefficient vector the fit admits (gam#3038, gam#3560).
 
 use std::ops::Range;
 
 use ndarray::Axis;
 
 use super::channels::*;
+use super::scaled_index::ScaledIndexCell;
 use super::surface::*;
 use super::*;
+use crate::coefficient_law::CoefficientLaw;
 use crate::sigma_link::exp_sigma_inverse_from_eta_scalar;
 use crate::survival::construction::{SURVIVAL_TIME_FLOOR, SlopeTimeMarginRows};
 use crate::survival::location_scale::{
@@ -338,6 +340,74 @@ impl LocationScaleModel {
         Ok((grid, exit))
     }
 
+    /// The law of `(h − m, s)` and their rates in one cell, `time` its row of `times`.
+    fn scaled_index(
+        &self,
+        law: &CoefficientLaw,
+        chunk: &Chunk,
+        times: &Times,
+        row: usize,
+        time: usize,
+    ) -> Result<ScaledIndexCell, String> {
+        let mut gradients = Array2::zeros((4, law.mean().len()));
+        if let Some((_, block)) = &self.transform {
+            for (at, transform) in [(0, &times.transform.level), (2, &times.transform.rate)] {
+                gradients.slice_mut(s![at, block.clone()]).assign(&transform.row(time));
+            }
+        }
+        for (at, sign, channel, rows, margin) in [
+            (0, -1.0, &self.location, &chunk.location, &times.location_margin),
+            (1, 1.0, &self.log_scale, &chunk.log_scale, &times.log_scale_margin),
+        ] {
+            let [value, rate] = channel.gradients(rows, row, margin.as_ref(), time);
+            for (at, gradient) in [(at, value), (at + 2, rate)] {
+                gradients
+                    .slice_mut(s![at, channel.block.clone()])
+                    .assign(&(gradient * sign));
+            }
+        }
+        let offsets = [
+            times.transform.level_offset[time]
+                - chunk.location.offset[row]
+                - times.location.0[time],
+            chunk.log_scale.offset[row],
+            times.transform.rate_offset[time] - times.location.1[time],
+            0.0,
+        ];
+        let values = gradients.dot(law.mean());
+        ScaledIndexCell::new(
+            std::array::from_fn(|k| values[k] + offsets[k]),
+            &gradients,
+            law.covariance(),
+        )
+    }
+
+    /// The posterior moments of every cell when `(h − m, s)` and their rates are jointly normal.
+    fn normal_moments(
+        &self,
+        law: &CoefficientLaw,
+        plugin: &SurvivalPredictResult,
+        band_level: Option<f64>,
+    ) -> Result<SurvivalPosteriorMoments, SurvivalPredictError> {
+        integrate_cells(
+            plugin,
+            &self.reported,
+            band_level,
+            |rows| Ok((self.chunk(rows)?, gam_solve::quadrature::QuadratureContext::new())),
+            |(chunk, quadrature), row, time, band_level| {
+                let (times, time) = match (&self.reported, time) {
+                    (ReportedTimes::Grid { rows, .. }, Some(time)) => (rows, time),
+                    _ => (&chunk.exit, row),
+                };
+                Ok(self.scaled_index(law, chunk, times, row, time)?.posterior(
+                    quadrature,
+                    band_level,
+                    |index, rate| self.survival_and_density(index, rate),
+                )?)
+            },
+        )
+    }
+
     /// `(S, −dS/dt)` at an index and its rate.
     fn survival_and_density(&self, index: f64, rate: f64) -> Result<(f64, f64), String> {
         let survival = inverse_link_survival_prob_checked(&self.link, index)?;
@@ -401,8 +471,15 @@ impl SurvivalFamily for LocationScaleModel {
         plugin: &SurvivalPredictResult,
         band_level: Option<f64>,
     ) -> Result<SurvivalPosteriorMoments, SurvivalPredictError> {
+        let law = coefficient_law(&self.fit, mode)?;
+        // The identity distribution's density jumps, which no refinement of a rule settles.
+        let smooth = !matches!(self.link, InverseLink::Standard(StandardLink::Identity));
+        let affine = self.time_wiggle.is_none() && self.link_wiggle.is_none();
+        if law.is_normal() && smooth && affine {
+            return self.normal_moments(&law, plugin, band_level);
+        }
         integrate_family(
-            &coefficient_law(&self.fit, mode)?,
+            &law,
             plugin,
             band_level,
             true,
