@@ -205,6 +205,11 @@
   lifts that precision. The model is now written and predicts its posterior mean; a standard error
   or an interval is refused with the fit's reason.
 
+- **A competing-risks fit keeps the fixed part of an anchored smooth.** With a non-zero
+  `anchor_left=` or `anchor_right=`, a `Surv(time, cause)` fit with several causes, and a survival
+  fit with precision priors, left the anchor's fixed function out of the likelihood while
+  prediction added it. Fit such models again.
+
 - **A multinomial model predicts new rows by their factor labels.** It read the new table's own
   level numbers as the training ones, so one row with group "c" was scored as group "a", and so
   was a label the fit had never seen. Such a label is now refused, except in a `group()` term.
@@ -257,6 +262,14 @@
 - **A binomial location-scale fit refuses an intercept-only log-sigma again** (gam#3879), such as
   `noise_formula="1"`. A constant sigma is only the scale of the threshold, so there is nothing to
   fit. It is still accepted with a known log-sigma offset that varies by row.
+
+- **Two spatial smooths of one predictor no longer share a second derivative.** A smooth with a
+  single length scale was recognized by its axis number, which is 0 for every such smooth. In a
+  marginal-slope or location-scale model with two of them in one predictor, the outer Hessian's
+  entry for the pair of length scales therefore held the first smooth's own second design
+  derivative, where the design has none. The length-scale search and the smoothing-corrected
+  standard errors read that Hessian. A design-derivative operator of the wrong shape is now an
+  error in the second derivative too, where it was read as zero.
 
 - **A fit no longer depends on the units a covariate is recorded in through its log-determinant's
   error bound** (gam#3879). A smoothed positive-definite Hessian published only the eigensolver's
