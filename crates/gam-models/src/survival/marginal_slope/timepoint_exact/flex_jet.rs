@@ -4303,24 +4303,22 @@ impl SurvivalMarginalSlopeFamily {
                     )
                 })
                 .collect();
-            let (entry_geometry, entry_basis_d5) = self
-                .time_wiggle_geometry_with_basis_d5(
+            let entry_geometry = self
+                .time_wiggle_geometry(
                     Array1::from_vec(vec![h0]).view(),
                     beta_time_wiggle,
                 )?
                 .ok_or_else(|| {
                     "FLEX family timewiggle entry geometry is unavailable".to_string()
                 })?;
-            let (exit_geometry, exit_basis_d5) = self
-                .time_wiggle_geometry_with_basis_d5(
+            let exit_geometry = self
+                .time_wiggle_geometry(
                     Array1::from_vec(vec![h1]).view(),
                     beta_time.slice(s![time_tail]),
                 )?
                 .ok_or_else(|| "FLEX family timewiggle exit geometry is unavailable".to_string())?;
-            let entry_basis =
-                TimewiggleBasisDerivativeRows::from_geometry(&entry_geometry, &entry_basis_d5, 0);
-            let exit_basis =
-                TimewiggleBasisDerivativeRows::from_geometry(&exit_geometry, &exit_basis_d5, 0);
+            let entry_basis = TimewiggleBasisDerivativeRows::from_geometry(&entry_geometry, 0);
+            let exit_basis = TimewiggleBasisDerivativeRows::from_geometry(&exit_geometry, 0);
             let q = timewiggle_q_from_basis_derivative_rows(
                 &h0_jet,
                 &h1_jet,

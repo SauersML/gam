@@ -570,23 +570,18 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
                 .exact_newton_joint_hessian_directional_derivative_per_z(block_states, d_beta_flat)
                 .map(Some);
         }
-        if self.effective_flex_active(block_states)? {
-            return if self.flex_timewiggle_active() {
-                self.exact_newton_joint_hessian_directional_derivative_timewiggle_flex(
-                    block_states,
-                    d_beta_flat,
-                )
-            } else {
-                self.exact_newton_joint_hessian_directional_derivative_flex_no_wiggle(
-                    block_states,
-                    d_beta_flat,
-                )
-            }
-            .map(Some);
-        }
         if self.flex_timewiggle_active() {
             return self
-                .exact_newton_joint_hessian_directional_derivative_timewiggle(
+                .timewiggle_psi_terms(
+                    block_states,
+                    &ZetaCoordinate::Coefficient(d_beta_flat),
+                    &vec![1.0; self.n],
+                )
+                .map(|terms| Some(terms.hessian_psi));
+        }
+        if self.effective_flex_active(block_states)? {
+            return self
+                .exact_newton_joint_hessian_directional_derivative_flex_no_wiggle(
                     block_states,
                     d_beta_flat,
                 )
@@ -616,27 +611,19 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         if self.per_z_slope_active() {
             return Ok(None);
         }
-        if self.effective_flex_active(block_states)? {
-            if self.flex_timewiggle_active() {
-                return self
-                    .exact_newton_joint_hessiansecond_directional_derivative_timewiggle(
-                        block_states,
-                        d_beta_u_flat,
-                        d_beta_v_flat,
-                    )
-                    .map(Some);
-            }
-            return self
-                .exact_newton_joint_hessiansecond_directional_derivative_flex_no_wiggle(
-                    block_states,
-                    d_beta_u_flat,
-                    d_beta_v_flat,
-                )
-                .map(Some);
-        }
         if self.flex_timewiggle_active() {
             return self
-                .exact_newton_joint_hessiansecond_directional_derivative_timewiggle(
+                .timewiggle_psi_pair_terms(
+                    block_states,
+                    &ZetaCoordinate::Coefficient(d_beta_u_flat),
+                    &ZetaCoordinate::Coefficient(d_beta_v_flat),
+                    &vec![1.0; self.n],
+                )
+                .map(|terms| Some(terms.hessian_psi_psi));
+        }
+        if self.effective_flex_active(block_states)? {
+            return self
+                .exact_newton_joint_hessiansecond_directional_derivative_flex_no_wiggle(
                     block_states,
                     d_beta_u_flat,
                     d_beta_v_flat,
@@ -680,9 +667,8 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         // #979 Jeffreys hot path pays per arms-the-gate cycle. The batched API
         // builds the kernel once and dispatches to the kernel's BLAS-3 all-axes
         // override when present, falling back to the bit-identical per-axis sweep
-        // otherwise. Flex directional derivatives, with or without a time wiggle,
-        // build their dynamic-q row geometry once below; a time wiggle alone and a
-        // per-z slope keep the per-axis path.
+        // otherwise. Flex directional derivatives and a time wiggle build each row's
+        // geometry once below; a per-z slope keeps the per-axis path.
         if !self.per_z_slope_active()
             && !self.effective_flex_active(block_states)?
             && !self.flex_timewiggle_active()
@@ -717,17 +703,11 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
             return Ok(Some(axes));
         }
 
-        // Flex with a time wiggle: the same build-once sweep, adding the time-wiggle
-        // transport of the q Jacobian per axis (gam#2893).
-        if !self.per_z_slope_active()
-            && self.effective_flex_active(block_states)?
-            && self.flex_timewiggle_active()
-        {
-            let axes = self
-                .exact_newton_joint_hessian_directional_derivative_timewiggle_flex_all_axes(
-                    block_states,
-                )?;
-            return Ok(Some(axes));
+        // A time wiggle: one row pass of the ζ composition serves every axis (gam#2893).
+        if self.timewiggle_zeta_available() {
+            return self
+                .timewiggle_joint_hessian_all_beta_axes(block_states)
+                .map(Some);
         }
 
         let p = specs.iter().map(|spec| spec.design.ncols()).sum::<usize>();
@@ -796,7 +776,7 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         // A time wiggle: one row pass of the ζ composition in `timewiggle_third` serves every axis
         // on every frame it serves, where the per-axis loop below rebuilds each row's program once
         // per axis (gam#2893).
-        if self.flex_timewiggle_active() && self.timewiggle_zeta_available() {
+        if self.timewiggle_zeta_available() {
             return self
                 .timewiggle_hessian_all_beta_axes(
                     block_states,

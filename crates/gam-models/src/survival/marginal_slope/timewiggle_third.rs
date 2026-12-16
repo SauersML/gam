@@ -1330,7 +1330,7 @@ type ZetaTerms = (f64, Array1<f64>, Array2<f64>);
 
 /// The derivatives of the joint objective along coordinates that move ζ. With `ζ = Ãβ + o`, a
 /// coordinate `i` moves ζ by `w_i = Ã_iβ + o_i` and the images by `Ã_i`, and a pair moves them by
-/// `w_ij` and `Ã_ij`. The four evaluators below are the first and second derivatives of
+/// `w_ij` and `Ã_ij`. The evaluators below are the first and second derivatives of
 /// `ℓ(G(ζ))`, `∇_β = Ãᵀ∇` and `H = Ãᵀ∇²Ã` along such coordinates, and the derivatives of those
 /// Hessians along every coefficient axis. A motion that is zero drops its terms.
 impl SurvivalMarginalSlopeFamily {
@@ -1664,6 +1664,25 @@ impl SurvivalMarginalSlopeFamily {
             hessian_psi_psi,
             hessian_psi_psi_operator: None,
         })
+    }
+
+    /// `D_β H[e_a]` along every coefficient axis `a`: a row contributes `Ãᵀ∇³[Ãe_a]Ã`.
+    pub(crate) fn timewiggle_joint_hessian_all_beta_axes(
+        &self,
+        block_states: &[ParameterBlockState],
+    ) -> Result<Vec<Array2<f64>>, String> {
+        let frame = self.timewiggle_zeta_frame(block_states)?;
+        self.sum_zeta_axes(
+            &frame,
+            block_states,
+            ZetaReach::Axes,
+            &vec![1.0; self.n],
+            |calc, _, scratch, acc| {
+                let images = calc.images.as_slice();
+                scratch.sweep(&[(&calc.order_three_axes()?, images)], 1.0, images, images, acc);
+                Ok(())
+            },
+        )
     }
 
     /// `{D_β_a ∂_i H}` along every coefficient axis `a` for a coordinate `i`, under the row measure

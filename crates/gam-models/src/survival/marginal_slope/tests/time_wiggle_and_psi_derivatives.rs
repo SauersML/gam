@@ -665,37 +665,40 @@ fn timewiggle_follow_up_slope_beta_calculus_matches_finite_difference_2767() {
     });
 }
 
-/// gam#2893: the build-once flex + time-wiggle sweep reproduces the single-axis `D_β H[e_a]` on
-/// every coefficient axis.
+/// gam#2893: the time-wiggle sweep of `D_β H[e_a]` through the ζ composition reproduces the
+/// single-direction derivative on every coefficient axis, on every ζ frame.
 #[test]
-fn timewiggle_flex_all_axes_directional_derivative_matches_single_axis_2893() {
-    let family = timewiggle_marginal_slope_family(Some(test_deviation_runtime()));
-    let beta = timewiggle_marginal_slope_beta(&family);
-    let states = timewiggle_marginal_slope_states(&family, &beta);
-    let axes = family
-        .exact_newton_joint_hessian_directional_derivative_timewiggle_flex_all_axes(&states)
-        .expect("build-once all-axes sweep");
-    assert_eq!(axes.len(), beta.len());
-    for (index, swept) in axes.iter().enumerate() {
-        let mut axis = Array1::<f64>::zeros(beta.len());
-        axis[index] = 1.0;
-        let single = family
-            .exact_newton_joint_hessian_directional_derivative(&states, &axis)
-            .expect("single-axis D_beta H")
-            .expect("a time wiggle publishes D_beta H");
-        let scale = single
-            .iter()
-            .fold(0.0_f64, |acc, value| acc.max(value.abs()))
-            .max(1e-12);
-        let gap = (swept - &single)
-            .iter()
-            .fold(0.0_f64, |acc, value| acc.max(value.abs()));
-        assert!(
-            gap <= 1e-12 * scale,
-            "axis {index}: build-once sweep vs single axis: gap {gap:e}, scale {scale:e}"
-        );
+fn timewiggle_all_axes_directional_derivative_matches_single_axis_2893() {
+    for frame in TimewiggleDesignPsiFrame::ALL {
+        let family = frame.family();
+        let beta = timewiggle_marginal_slope_beta(&family);
+        let states = timewiggle_marginal_slope_states(&family, &beta);
+        let axes = family
+            .timewiggle_joint_hessian_all_beta_axes(&states)
+            .expect("build-once all-axes sweep");
+        assert_eq!(axes.len(), beta.len());
+        for (index, swept) in axes.iter().enumerate() {
+            let mut axis = Array1::<f64>::zeros(beta.len());
+            axis[index] = 1.0;
+            let single = family
+                .exact_newton_joint_hessian_directional_derivative(&states, &axis)
+                .expect("single-axis D_beta H")
+                .expect("a time wiggle publishes D_beta H");
+            let scale = single
+                .iter()
+                .fold(0.0_f64, |acc, value| acc.max(value.abs()))
+                .max(1e-12);
+            let gap = (swept - &single)
+                .iter()
+                .fold(0.0_f64, |acc, value| acc.max(value.abs()));
+            assert!(
+                gap <= 1e-12 * scale,
+                "{frame:?} axis {index}: ζ sweep vs single axis: gap {gap:e}, scale {scale:e}"
+            );
+        }
     }
 }
+
 /// gam#2893: the time-wiggle joint third information derivative `D³H[u, v, e_a]`, served by the
 /// Jeffreys hook through the ζ composition, matches a Ridders-certified central difference of the ζ
 /// sweep `{D²H[v, e_a]}` along `u` on every coefficient axis, and it is symmetric under swapping its

@@ -10,18 +10,14 @@ pub(crate) use scalar_q::{
 };
 
 impl<'a> TimewiggleBasisDerivativeRows<'a> {
-    pub(crate) fn from_geometry(
-        geometry: &'a SurvivalTimeWiggleGeometry,
-        basis_d5: &'a Array2<f64>,
-        row: usize,
-    ) -> Self {
+    pub(crate) fn from_geometry(geometry: &'a SurvivalTimeWiggleGeometry, row: usize) -> Self {
         Self::new(
             geometry.basis.row(row),
             geometry.basis_d1.row(row),
             geometry.basis_d2.row(row),
             geometry.basis_d3.row(row),
             geometry.basis_d4.row(row),
-            basis_d5.row(row),
+            geometry.basis_d5.row(row),
         )
     }
 }
@@ -76,24 +72,13 @@ impl SurvivalMarginalSlopeFamily {
         }))
     }
 
+    /// The first-order geometry with the third to fifth basis derivatives the generic scalar q
+    /// program reads.
     pub(crate) fn time_wiggle_geometry(
         &self,
         h0: ndarray::ArrayView1<'_, f64>,
         beta_w: ndarray::ArrayView1<'_, f64>,
     ) -> Result<Option<SurvivalTimeWiggleGeometry>, String> {
-        Ok(self
-            .time_wiggle_geometry_with_basis_d5(h0, beta_w)?
-            .map(|(geometry, _basis_d5)| geometry))
-    }
-
-    /// Full geometry plus the per-coefficient fifth basis derivative retained
-    /// for the generic scalar q program. The public current-geometry wrapper
-    /// discards `basis_d5` after aggregating it, preserving its existing type.
-    pub(crate) fn time_wiggle_geometry_with_basis_d5(
-        &self,
-        h0: ndarray::ArrayView1<'_, f64>,
-        beta_w: ndarray::ArrayView1<'_, f64>,
-    ) -> Result<Option<(SurvivalTimeWiggleGeometry, Array2<f64>)>, String> {
         let first = self.time_wiggle_first_order_geometry(h0, beta_w)?;
         let Some(first) = first else {
             return Ok(None);
@@ -122,23 +107,17 @@ impl SurvivalMarginalSlopeFamily {
             .into());
         }
         let d3q_dq03 = fast_av(&basis_d3, &beta_w);
-        let d4q_dq04 = fast_av(&basis_d4, &beta_w);
-        let d5q_dq05 = fast_av(&basis_d5, &beta_w);
-        Ok(Some((
-            SurvivalTimeWiggleGeometry {
-                basis: first.basis,
-                basis_d1: first.basis_d1,
-                basis_d2: first.basis_d2,
-                basis_d3,
-                basis_d4,
-                dq_dq0: first.dq_dq0,
-                d2q_dq02: first.d2q_dq02,
-                d3q_dq03,
-                d4q_dq04,
-                d5q_dq05,
-            },
+        Ok(Some(SurvivalTimeWiggleGeometry {
+            basis: first.basis,
+            basis_d1: first.basis_d1,
+            basis_d2: first.basis_d2,
+            basis_d3,
+            basis_d4,
             basis_d5,
-        )))
+            dq_dq0: first.dq_dq0,
+            d2q_dq02: first.d2q_dq02,
+            d3q_dq03,
+        }))
     }
 
     pub(crate) fn row_dynamic_q_values(
@@ -451,14 +430,14 @@ impl SurvivalMarginalSlopeFamily {
         let h1 = x_exit_base.dot(&beta_time_base) + self.offset_exit[row] + base_marginal;
         let d_raw = x_deriv_base.dot(&beta_time_base) + self.derivative_offset_exit[row];
 
-        let (entry_geom, entry_basis_d5) = self
-            .time_wiggle_geometry_with_basis_d5(Array1::from_vec(vec![h0]).view(), beta_time_w)?
+        let entry_geom = self
+            .time_wiggle_geometry(Array1::from_vec(vec![h0]).view(), beta_time_w)?
             .ok_or_else(|| {
                 "survival marginal-slope timewiggle metadata is present but geometry could not be built at entry"
                     .to_string()
             })?;
-        let (exit_geom, exit_basis_d5) = self
-            .time_wiggle_geometry_with_basis_d5(Array1::from_vec(vec![h1]).view(), beta_time_w)?
+        let exit_geom = self
+            .time_wiggle_geometry(Array1::from_vec(vec![h1]).view(), beta_time_w)?
             .ok_or_else(|| {
                 "survival marginal-slope timewiggle metadata is present but geometry could not be built at exit"
                     .to_string()
@@ -467,10 +446,8 @@ impl SurvivalMarginalSlopeFamily {
         let beta_time_w_scalars = beta_time_w.as_slice().ok_or_else(|| {
             "survival marginal-slope timewiggle coefficient view must be contiguous".to_string()
         })?;
-        let entry_basis =
-            TimewiggleBasisDerivativeRows::from_geometry(&entry_geom, &entry_basis_d5, 0);
-        let exit_basis =
-            TimewiggleBasisDerivativeRows::from_geometry(&exit_geom, &exit_basis_d5, 0);
+        let entry_basis = TimewiggleBasisDerivativeRows::from_geometry(&entry_geom, 0);
+        let exit_basis = TimewiggleBasisDerivativeRows::from_geometry(&exit_geom, 0);
         let scalar_q = timewiggle_q_from_basis_derivative_rows(
             &h0,
             &h1,
