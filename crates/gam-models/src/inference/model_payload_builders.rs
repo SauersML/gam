@@ -1521,6 +1521,9 @@ pub fn assemble_latent_window_payload(
 /// function is the single owner of that copy so the two cannot drift again;
 /// `frontend_request_metadata_parity_2470` is the executable statement of it.
 /// (#2470)
+///
+/// A covariance the fit declined to publish joins the advisories, so the user
+/// hears of it with the fit and not at the first interval they ask for.
 pub fn apply_request_metadata(
     payload: &mut FittedModelPayload,
     fit_config: &FitConfig,
@@ -1530,6 +1533,10 @@ pub fn apply_request_metadata(
     payload.training_table_kind = fit_config.training_table_kind.clone();
     payload.inference_notes = notes.advisories;
     payload.informational_notes = notes.informational;
+    let fit = payload.fit_result.as_ref();
+    if let Some(declined) = fit.and_then(|fit| fit.artifacts.covariance_declined.as_ref()) {
+        payload.inference_notes.push(declined.explain());
+    }
 }
 
 pub(crate) fn payload_for_transformation_normal(
