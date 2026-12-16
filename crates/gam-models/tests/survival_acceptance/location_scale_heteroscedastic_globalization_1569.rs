@@ -444,3 +444,134 @@ fn a_saved_model_predicts_the_log_likelihood_it_was_fit_at_2695() {
         );
     }
 }
+
+/// A warped location-scale fit contains every lognormal without covariates, and no penalty
+/// charges for one, so its mode cannot have a lower log-likelihood. With the location's
+/// intercept fixed at zero no such lognormal was in the model, and on these rows, where the
+/// one below reaches -53.9, the two fits stopped at -117.0 and -180.9.
+#[test]
+fn a_warped_fit_is_no_worse_than_a_lognormal_without_covariates() {
+    use gam_math::probability::normal_cdf;
+
+    super::initialize_cpu_fitting();
+    let tau = 2.0 * std::f64::consts::PI;
+    let mut rng = Lcg::new(1234);
+    let (mut rows, mut lognormal) = (Vec::new(), 0.0);
+    let (location, log_scale) = (-0.84_f64, -0.24_f64);
+    for _ in 0..200 {
+        let x = -2.0 + 4.0 * rng.unit();
+        let scale = (-0.5 + 0.3 * (tau * x).sin()).exp();
+        let median = scale * std::f64::consts::LN_2.powf(2.0 / 3.0);
+        let base = scale * (-rng.unit().max(1e-300).ln()).powf(2.0 / 3.0);
+        let time = median * (base / median).powf(1.0 + 0.4 * (tau * x).cos());
+        let censoring = 1.76 * (-0.5_f64).exp() * (-rng.unit().max(1e-300).ln()).powf(2.0 / 3.0);
+        let (exit, event) = (time.min(censoring), time <= censoring);
+        let z = (exit.ln() - location) * (-log_scale).exp();
+        lognormal += if event {
+            -0.5 * (z * z + tau.ln()) - log_scale - exit.ln()
+        } else {
+            normal_cdf(-z).ln()
+        };
+        rows.push(csv::StringRecord::from(vec![
+            "0".to_string(),
+            format!("{exit:.17e}"),
+            u8::from(event).to_string(),
+            format!("{x:.17e}"),
+        ]));
+    }
+    let headers = ["entry", "exit", "event", "x"].map(str::to_string).to_vec();
+    let data = encode_recordswith_inferred_schema(headers, rows).expect("encode data");
+    let cfg = FitConfig {
+        survival_likelihood: Some("location-scale".to_string()),
+        survival_distribution: "gaussian".to_string(),
+        noise_formula: Some("s(x, k=4)".to_string()),
+        ..FitConfig::default()
+    };
+    for location in ["s(x, k=6)", "1"] {
+        let formula = format!("Surv(entry, exit, event) ~ {location}");
+        let fit = fit_formula_to_payload(formula, &data, &cfg)
+            .unwrap_or_else(|error| panic!("location {location}: {error}"))
+            .fit_result
+            .expect("the payload carries its fit");
+        let mode = fit.log_likelihood_at_mode();
+        eprintln!("#level location {location}: mode {mode:.3}, lognormal {lognormal:.3}");
+        assert!(
+            mode >= lognormal,
+            "location {location}: the mode's log-likelihood {mode:.3} is below {lognormal:.3}, \
+             that of a lognormal without covariates"
+        );
+    }
+}
+
+/// A warped location-scale fit recovers the level of a lognormal truth: at each row's true
+/// median its residual `Φ⁻¹(1 − S)` averages to zero. With all else known, an intercept in
+/// units of the scale has a standard error of about `1/√events`, and four are allowed.
+#[test]
+fn a_warped_fit_recovers_the_level_of_a_lognormal_truth() {
+    super::initialize_cpu_fitting();
+    let n = 400usize;
+    let mut rng = Lcg::new(2718);
+    let (mut rows, mut at_median, mut events) = (Vec::new(), Vec::new(), 0usize);
+    let record = |exit: f64, event: bool, x: f64| {
+        csv::StringRecord::from(vec![
+            "0".to_string(),
+            format!("{exit:.17e}"),
+            u8::from(event).to_string(),
+            format!("{x:.17e}"),
+        ])
+    };
+    for _ in 0..n {
+        let x = -2.0 + 4.0 * rng.unit();
+        let median = (1.0 + 0.3 * (std::f64::consts::PI * x).sin()).exp();
+        let time = median * ((-0.7 + 0.3 * x).exp() * rng.normal()).exp();
+        let censoring = -8.0 * rng.unit().max(1e-300).ln();
+        let event = time <= censoring;
+        events += usize::from(event);
+        rows.push(record(time.min(censoring), event, x));
+        at_median.push(record(median, true, x));
+    }
+    let headers = ["entry", "exit", "event", "x"].map(str::to_string).to_vec();
+    let data = encode_recordswith_inferred_schema(headers.clone(), rows).expect("encode data");
+    let at_median = encode_recordswith_inferred_schema(headers, at_median).expect("encode medians");
+    let cfg = FitConfig {
+        survival_likelihood: Some("location-scale".to_string()),
+        survival_distribution: "gaussian".to_string(),
+        noise_formula: Some("s(x)".to_string()),
+        ..FitConfig::default()
+    };
+    let payload =
+        fit_formula_to_payload("Surv(entry, exit, event) ~ s(x)".to_string(), &data, &cfg)
+            .unwrap_or_else(|error| panic!("survival location-scale fit: {error}"));
+    let model = FittedModel::from_payload(payload);
+    let col_map: HashMap<String, usize> =
+        data.headers.iter().cloned().enumerate().map(|(index, name)| (name, index)).collect();
+    let zeros = ndarray::Array1::<f64>::zeros(n);
+    let predicted = predict_survival(
+        SurvivalPredictRequest {
+            model: &model,
+            data: at_median.values.view(),
+            col_map: &col_map,
+            training_headers: Some(&data.headers),
+            primary_offset: &zeros,
+            noise_offset: &zeros,
+            time_grid: None,
+            with_uncertainty: false,
+            estimand: SurvivalPredictEstimand::Plugin,
+        },
+        SurvivalPredictionCovarianceMode::Conditional,
+    )
+    .unwrap_or_else(|error| panic!("survival prediction: {error}"));
+    let level = (0..n)
+        .map(|row| {
+            standard_normal_quantile(1.0 - predicted.survival[[row, 0]])
+                .expect("a survival strictly between zero and one")
+        })
+        .sum::<f64>()
+        / n as f64;
+    let bound = 4.0 / (events as f64).sqrt();
+    eprintln!("#level at the true medians {level:.3}, {events} events, bound {bound:.3}");
+    assert!(
+        level.abs() <= bound,
+        "the fit's level at the true medians is {level:.3}, over the bound {bound:.3}"
+    );
+}
