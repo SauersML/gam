@@ -977,7 +977,7 @@ fn the_published_mode_is_the_lowest_penalized_mode_among_the_starts_3173() {
 }
 
 /// #3173: an outer evaluation's starts are the incumbent's and the fit's fixed starts, except at
-/// a θ where the rule already published a mode (here a value probe's): the fixed starts would
+/// a θ where the rule already published a mode (here the incumbent's): the fixed starts would
 /// reproduce that selection there, so they are left out, and only there.
 #[test]
 fn the_fixed_starts_are_left_out_only_where_the_rule_already_published_3173() {
@@ -985,16 +985,14 @@ fn the_fixed_starts_are_left_out_only_where_the_rule_already_published_3173() {
         CustomOuterState::new(None).with_fixed_starts(vec![Some(deep_well_seed_3173())]);
     let theta = array![0.5];
     assert_eq!(state.mode_starts_for(&theta).len(), 2);
-    let seed = crate::outer_search::SeedIdentity::of(state.seed_for(&theta));
-    let published = crate::assembly::ConstrainedWarmStart {
+    state.record_first_order_mode(crate::assembly::ConstrainedWarmStart {
         rho: theta.clone(),
         ..deep_well_seed_3173()
-    };
-    state.record_value_probe(&theta, seed, published);
+    });
     assert_eq!(
         state.mode_starts_for(&theta).len(),
         1,
-        "the value probe's published mode at this θ was selected against the same fixed starts"
+        "the incumbent's mode at this θ was selected against the same fixed starts"
     );
     assert_eq!(
         state.mode_starts_for(&array![0.6]).len(),

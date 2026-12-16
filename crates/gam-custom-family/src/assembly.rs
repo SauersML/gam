@@ -1,6 +1,5 @@
 //! Inner-assembly construction, the unified joint cost/gradient/EFS
-//! evaluators, the assembled-operator cache, the joint outer-evaluate
-//! entry points, and block-local penalty assembly, split out of
+//! evaluators, the joint outer-evaluate entry points, and block-local penalty assembly, split out of
 //! `outer_objective.rs` by concern (#1145). Re-exported via `custom_family`.
 
 use super::*;
@@ -170,107 +169,17 @@ fn unified_evaluation_error(
     }
 }
 
-/// Same-matrix assembled-operator reuse for the custom-family outer driver.
-///
-/// The outer Hessian operator the cost-side `hop.logdet()` and the gradient
-/// traces consume is `BlockCoupledOperator::from_joint_hessian_with_mode(J, mode)`
-/// for the assembled, symmetrized `J = H_unpen + S_λ + S_joint + scale·H_Φ`. Its
-/// expensive part is the dense factorization and the spectral caches built
-/// lazily inside `BlockCoupledOperator` the first time a logdet/trace method is
-/// touched. BFGS issues a `Value` eval immediately followed by a
-/// `ValueAndGradient` eval at the SAME ρ (and the line search re-probes ρ), so
-/// without reuse the same operator is refactorized 2–4× per fit.
-///
-/// The key is the builder's complete input: the assembled matrix `J` itself and
-/// the pseudo-logdet mode, compared by exact element equality (`±0.0` compare
-/// equal, and `J` is finite because materialization refuses non-finite
-/// curvature). A hit therefore hands back the operator a fresh build of the same
-/// arguments would produce, for every source kind and for every fit sharing this
-/// process-global cache: two fits whose `(ρ, β̂)` or Hessian diagonal coincide
-/// but whose curvature differs have different `J` and never share an operator
-/// (gam#3641). The key does not assume anything about which family, data or ψ
-/// produced `J`.
-///
-/// A hit still pays the materialization of `J` (`Θ(n·p²)` for an operator
-/// source); it skips the `O(p³)` factorization and the lazily built spectral
-/// caches. Memory is bounded to the last two distinct assemblies, each held
-/// once as `J` next to its operator.
-struct AssembledOperatorCache {
-    /// At most the last two distinct assemblies.
-    entries: Vec<AssembledOperatorEntry>,
-}
-
-struct AssembledOperatorEntry {
-    mode: PseudoLogdetMode,
-    matrix: Array2<f64>,
-    operator: Arc<dyn HessianFactorization>,
-}
-
-impl AssembledOperatorCache {
-    const CAPACITY: usize = 2;
-
-    fn get(
-        &self,
-        matrix: &Array2<f64>,
-        mode: PseudoLogdetMode,
-    ) -> Option<Arc<dyn HessianFactorization>> {
-        self.entries
-            .iter()
-            .find(|entry| entry.mode == mode && entry.matrix == *matrix)
-            .map(|entry| Arc::clone(&entry.operator))
-    }
-
-    fn insert(&mut self, entry: AssembledOperatorEntry) {
-        if self.get(&entry.matrix, entry.mode).is_some() {
-            return;
-        }
-        if self.entries.len() >= Self::CAPACITY {
-            // Evict the oldest entry (front); newest assemblies stay resident so
-            // the immediate Value→ValueAndGradient pair at one ρ always hits.
-            self.entries.remove(0);
-        }
-        self.entries.push(entry);
-    }
-}
-
-fn assembled_operator_cache() -> &'static Mutex<AssembledOperatorCache> {
-    static CACHE: OnceLock<Mutex<AssembledOperatorCache>> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        Mutex::new(AssembledOperatorCache {
-            entries: Vec::with_capacity(AssembledOperatorCache::CAPACITY),
-        })
-    })
-}
-
-/// The outer Hessian operator for the assembled, symmetrized joint matrix `J`:
-/// the cached operator when an earlier evaluation built one from exactly this
-/// `(J, mode)`, a fresh `BlockCoupledOperator` otherwise. See
-/// [`AssembledOperatorCache`].
-pub(crate) fn assembled_joint_operator(
-    matrix: Array2<f64>,
+/// The factorization of an assembled, symmetrized joint matrix.
+fn joint_operator(
+    matrix: &Array2<f64>,
     mode: PseudoLogdetMode,
 ) -> Result<Arc<dyn HessianFactorization>, CustomFamilyError> {
-    if let Some(cached) = assembled_operator_cache()
-        .lock()
-        .ok()
-        .and_then(|cache| cache.get(&matrix, mode))
-    {
-        log::trace!("[OUTER hessian-route] reusing cached assembled operator (same matrix)");
-        return Ok(cached);
+    match BlockCoupledOperator::from_joint_hessian_with_mode(matrix, mode) {
+        Ok(operator) => Ok(Arc::new(operator)),
+        Err(error) => Err(CustomFamilyError::trial_point(format!(
+            "BlockCoupledOperator from joint Hessian: {error}"
+        ))),
     }
-    let operator: Arc<dyn HessianFactorization> = Arc::new(
-        BlockCoupledOperator::from_joint_hessian_with_mode(&matrix, mode).map_err(|e| {
-            CustomFamilyError::trial_point(format!("BlockCoupledOperator from joint Hessian: {e}"))
-        })?,
-    );
-    if let Ok(mut cache) = assembled_operator_cache().lock() {
-        cache.insert(AssembledOperatorEntry {
-            mode,
-            matrix,
-            operator: Arc::clone(&operator),
-        });
-    }
-    Ok(operator)
 }
 
 /// gam#2945 positive controls, for tests only: nothing outside a test sets it. An outer
@@ -371,11 +280,11 @@ pub(crate) fn joint_outer_evaluate(
         matrix
     };
     let curvature = jeffreys.as_ref().map(|jeffreys| &jeffreys.curvature);
-    let hessian_op = assembled_joint_operator(with_jeffreys(curvature), pseudo_logdet_mode)?;
+    let hessian_op = joint_operator(&with_jeffreys(curvature), pseudo_logdet_mode)?;
     let mode_response_op = jeffreys
         .as_ref()
         .map(|jeffreys| {
-            assembled_joint_operator(with_jeffreys(Some(&jeffreys.complete)), pseudo_logdet_mode)
+            joint_operator(&with_jeffreys(Some(&jeffreys.complete)), pseudo_logdet_mode)
         })
         .transpose()?;
 
@@ -539,7 +448,7 @@ pub(crate) fn joint_outer_evaluate_efs(
     let scale = likelihood.rho_curvature_scale;
     let (penalty, precision) =
         penalized_curvature(inner, &likelihood, ranges, beta_flat.len(), options);
-    let hessian_op = assembled_joint_operator(precision.clone(), pseudo_logdet_mode)?;
+    let hessian_op = joint_operator(&precision, pseudo_logdet_mode)?;
     let kernel = if criterion_is_projected(
         inner,
         project_hessian_logdet,
@@ -1164,96 +1073,4 @@ impl std::fmt::Debug for BlockwiseInnerResult {
 pub(crate) struct ConstrainedWarmStart {
     pub(crate) rho: Array1<f64>,
     pub(crate) block_beta: Vec<Array1<f64>>,
-}
-
-#[cfg(test)]
-mod assembled_operator_cache_tests {
-    use super::{
-        AssembledOperatorCache, AssembledOperatorEntry, BlockCoupledOperator, HessianFactorization,
-        PseudoLogdetMode, assembled_joint_operator,
-    };
-    use ndarray::array;
-    use std::sync::Arc;
-
-    /// gam#3641: the process-global cache is shared by every fit, so the key has
-    /// to be the operator's whole build input. Two assemblies with the same
-    /// diagonal (the old Operator-source key, together with coincident ρ and β̂)
-    /// but different off-diagonal curvature must each be priced by their own
-    /// matrix: `log|[[2,0],[0,2]]| = ln 4` and `log|[[2,1],[1,2]]| = ln 3`.
-    #[test]
-    fn same_diagonal_different_curvature_never_shares_an_operator_3641() {
-        let uncoupled = array![[2.0, 0.0], [0.0, 2.0]];
-        let coupled = array![[2.0, 1.0], [1.0, 2.0]];
-        for mode in [
-            PseudoLogdetMode::Smooth,
-            PseudoLogdetMode::HardPseudo,
-            PseudoLogdetMode::PositiveDefinite,
-        ] {
-            let first = assembled_joint_operator(uncoupled.clone(), mode).expect("uncoupled");
-            let second = assembled_joint_operator(coupled.clone(), mode).expect("coupled");
-            let again = assembled_joint_operator(uncoupled.clone(), mode).expect("uncoupled again");
-            let fresh = |matrix| {
-                BlockCoupledOperator::from_joint_hessian_with_mode(matrix, mode)
-                    .expect("fresh build")
-                    .logdet()
-            };
-            assert_eq!(first.logdet(), fresh(&uncoupled), "{mode:?}");
-            assert_eq!(second.logdet(), fresh(&coupled), "{mode:?}");
-            assert_eq!(again.logdet(), fresh(&uncoupled), "{mode:?}");
-            assert!((first.logdet() - 4f64.ln()).abs() <= 1e-14, "{mode:?}");
-            assert!((second.logdet() - 3f64.ln()).abs() <= 1e-14, "{mode:?}");
-        }
-    }
-
-    /// The key is the exact `(matrix, mode)` pair: equal matrices under one mode
-    /// hit, a different mode or a single differing entry misses. The previous
-    /// fingerprint folded the mode to `mode == Smooth`, so `HardPseudo` and
-    /// `PositiveDefinite` assemblies of one matrix aliased.
-    #[test]
-    fn the_cache_key_is_the_exact_matrix_and_mode_3641() {
-        let matrix = array![[3.0, 0.5], [0.5, 1.0]];
-        let operator: Arc<dyn HessianFactorization> = Arc::new(
-            BlockCoupledOperator::from_joint_hessian_with_mode(
-                &matrix,
-                PseudoLogdetMode::HardPseudo,
-            )
-            .expect("build"),
-        );
-        let mut cache = AssembledOperatorCache {
-            entries: Vec::with_capacity(AssembledOperatorCache::CAPACITY),
-        };
-        cache.insert(AssembledOperatorEntry {
-            mode: PseudoLogdetMode::HardPseudo,
-            matrix: matrix.clone(),
-            operator: Arc::clone(&operator),
-        });
-        let hit = cache
-            .get(&matrix, PseudoLogdetMode::HardPseudo)
-            .expect("same matrix and mode must hit");
-        assert!(Arc::ptr_eq(&hit, &operator));
-        assert!(cache.get(&matrix, PseudoLogdetMode::PositiveDefinite).is_none());
-        assert!(cache.get(&matrix, PseudoLogdetMode::Smooth).is_none());
-        let mut perturbed = matrix.clone();
-        perturbed[[1, 0]] = f64::from_bits(perturbed[[1, 0]].to_bits() + 1);
-        assert!(cache.get(&perturbed, PseudoLogdetMode::HardPseudo).is_none());
-        let mut signed_zero = array![[3.0, 0.0], [0.0, 1.0]];
-        let zero_operator: Arc<dyn HessianFactorization> = Arc::new(
-            BlockCoupledOperator::from_joint_hessian_with_mode(
-                &signed_zero,
-                PseudoLogdetMode::HardPseudo,
-            )
-            .expect("build"),
-        );
-        cache.insert(AssembledOperatorEntry {
-            mode: PseudoLogdetMode::HardPseudo,
-            matrix: signed_zero.clone(),
-            operator: Arc::clone(&zero_operator),
-        });
-        signed_zero[[0, 1]] = -0.0;
-        let zero_hit = cache
-            .get(&signed_zero, PseudoLogdetMode::HardPseudo)
-            .expect("-0.0 and +0.0 are the same entry");
-        assert!(Arc::ptr_eq(&zero_hit, &zero_operator));
-        assert_eq!(cache.entries.len(), AssembledOperatorCache::CAPACITY);
-    }
 }

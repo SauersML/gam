@@ -191,21 +191,43 @@ impl OuterCriterion<'_> {
         if mode != EvalMode::ValueOnly {
             outer.begin_terminal_evaluation();
         }
-        let starts = if force_cold {
-            outer.cold_mode_starts_for(rho, self.canonical_start)
+        let seed = SeedIdentity::of(if force_cold {
+            self.canonical_start
         } else {
-            outer.mode_starts_for(rho)
+            outer.seed_for(rho)
+        });
+        let priced = match outer.published_at(rho, &seed) {
+            Some(inner) => outerobjective_from_coefficient_mode_labeled(
+                family,
+                self.specs,
+                self.options,
+                self.layout,
+                rho,
+                self.rho_prior,
+                inner.clone(),
+                mode,
+            ),
+            None => {
+                let starts: Vec<_> = if force_cold {
+                    std::iter::once(self.canonical_start)
+                        .chain(outer.fixed_starts.iter().map(Option::as_ref))
+                        .collect()
+                } else {
+                    outer.mode_starts_for(rho)
+                };
+                evaluate_labeled_lowest_mode(
+                    family,
+                    self.specs,
+                    self.options,
+                    self.layout,
+                    rho,
+                    &starts,
+                    self.rho_prior,
+                    mode,
+                )
+            }
         };
-        let eval = match evaluate_labeled_lowest_mode(
-            family,
-            self.specs,
-            self.options,
-            self.layout,
-            rho,
-            &starts,
-            self.rho_prior,
-            mode,
-        ) {
+        let eval = match priced {
             Ok(eval) => eval,
             Err(error) => {
                 let refusal = error.into_trial_point();
@@ -218,12 +240,8 @@ impl OuterCriterion<'_> {
             return Ok(OuterEval::infeasible(rho.len()));
         }
         publish_outer_selected_evaluation(&eval);
-        // The next evaluation at this very θ is served the mode found here (#979, #3322).
-        if force_cold {
-            outer.record_cold_mode(rho, self.canonical_start, eval.warm_start.clone());
-        } else if mode == EvalMode::ValueOnly {
-            let seed = SeedIdentity::of(outer.seed_for(rho));
-            outer.record_value_probe(rho, seed, eval.warm_start.clone());
+        if force_cold || mode == EvalMode::ValueOnly {
+            outer.record_published(rho, seed, eval.inner.clone());
         }
         outer.last_criterion_rank = eval.criterion_rank;
         outer.last_incumbent_mode_excess = eval.incumbent_mode_excess;
@@ -313,7 +331,7 @@ impl OuterCriterion<'_> {
             self.options,
             &self.layout.penalty_counts,
             rho,
-            outer.warm_start_for(rho),
+            outer.seed_for(rho),
             self.rho_prior.clone(),
         ) {
             Ok((step, mode, true, _)) => {
@@ -409,18 +427,8 @@ pub(crate) struct CustomOuterState {
     /// seeds β from it. One mode per walk, not per iterate: inside a walk the
     /// incumbent's own θ is served by `warm_cache`.
     pub(crate) walk_endpoints: Vec<(Vec<u64>, ConstrainedWarmStart)>,
-    /// The converged mode of the latest value probe, filed under the bits of its θ and
-    /// the identity of the seed it was solved from (#979).
-    ///
-    /// A line search prices a trial θ by value, then asks for the gradient at the same θ,
-    /// and both lanes start from the same seed. The second lane's inner solve therefore
-    /// re-derives this mode: on the n=2000 BMS flex fit, 12 value/gradient pairs at 12 θ,
-    /// every pair with matching cycle counts (job 1244570). The mode is served only at
-    /// bitwise that θ, and only while [`Self::seed_for`] still returns a seed of the same
-    /// identity. So it seeds no other θ (#2668), and a seed that moved never inherits it.
-    /// Like a walk endpoint it is a start, not a value: the inner solve reuses it only
-    /// when its own same-ρ check accepts it.
-    pub(crate) value_probe: Option<ValueProbeMode>,
+    /// The mode the latest value probe or cold evaluation published (#979, #3322).
+    pub(crate) published: Option<PublishedAt>,
     /// Kept rank of the criterion the most recent successful evaluation priced (#2765),
     /// published to the outer search through `OuterObjective::criterion_rank`.
     pub(crate) last_criterion_rank: Option<usize>,
@@ -453,11 +461,16 @@ impl SeedIdentity {
     }
 }
 
-/// A converged value probe's mode with the θ it priced and the seed it was solved from.
-pub(crate) struct ValueProbeMode {
+/// A published mode, the bits of the θ it was published at, and the seed it was solved from.
+///
+/// An evaluation is one deterministic computation of θ and its seed. A line search asks for a
+/// value and then for the gradient at the same θ, and a certificate asks again at the last one.
+/// Such an evaluation prices this mode and solves nothing. At any other θ, and once the seed
+/// has moved, the mode is not used at all, so it carries no history (#2668).
+pub(crate) struct PublishedAt {
     theta: Vec<u64>,
     seed: Option<SeedIdentity>,
-    mode: ConstrainedWarmStart,
+    inner: BlockwiseInnerResult,
 }
 
 impl CustomOuterState {
@@ -482,7 +495,7 @@ impl CustomOuterState {
             pending_first_order_mode: None,
             walk_iterate: None,
             walk_endpoints: Vec::new(),
-            value_probe: None,
+            published: None,
             last_criterion_rank: None,
             last_incumbent_mode_excess: None,
             fixed_starts: Vec::new(),
@@ -498,23 +511,18 @@ impl CustomOuterState {
         self
     }
 
-    /// The starts of one outer evaluation at `theta` (gam#3173): the incumbent's
-    /// ([`Self::warm_start_for`]), then the fit's fixed starts.
+    /// The starts of one outer evaluation at `theta` (gam#3173): [`Self::seed_for`]'s, then the
+    /// fit's fixed starts.
     ///
-    /// A start that is already this rule's published mode at bitwise `theta` (a value probe's, a
-    /// walk's, or the evaluated incumbent's own) was selected there against the same fixed
-    /// starts, and solving them again at `theta` reproduces that selection, so they are left out.
+    /// A seed that is already this rule's published mode at bitwise `theta` (a walk's, or the
+    /// evaluated incumbent's own) was selected there against the same fixed starts, and solving
+    /// them again reproduces that selection, so they are left out.
     pub(crate) fn mode_starts_for(
         &self,
         theta: &Array1<f64>,
     ) -> Vec<Option<&ConstrainedWarmStart>> {
         let key = theta_bits(theta);
-        let seed = self.seed_for(theta);
         let published_here = self.walk_endpoints.iter().any(|(bits, _)| *bits == key)
-            || self
-                .value_probe
-                .as_ref()
-                .is_some_and(|probe| probe.theta == key && probe.seed == SeedIdentity::of(seed))
             || (self.incumbent_established
                 && self
                     .warm_cache
@@ -525,50 +533,9 @@ impl CustomOuterState {
         } else {
             &self.fixed_starts
         };
-        std::iter::once(self.warm_start_for(theta))
+        std::iter::once(self.seed_for(theta))
             .chain(fixed.iter().map(Option::as_ref))
             .collect()
-    }
-
-    /// The starts of one outer evaluation at `theta` once the cold-reeval latch holds
-    /// (#2349): the canonical seed and the fit's fixed starts, unless the latest filed mode
-    /// ([`Self::record_cold_mode`]) was solved at bitwise `theta` from a canonical seed of
-    /// this identity (#3322).
-    ///
-    /// A cold evaluation is one deterministic computation of θ and the canonical seed, so
-    /// solving it again at that θ reproduces the filed selection, and the filed mode is served
-    /// alone. Without this every cold value probe's gradient, and every re-evaluation of the
-    /// terminal point, solved all three starts again: 12 s of a 19 s outer iteration on the
-    /// event-history risk-set centred fit. Like a value probe's mode it is a start, not a
-    /// value: the inner solve reuses it only when its own same-ρ check accepts it.
-    pub(crate) fn cold_mode_starts_for<'a>(
-        &'a self,
-        theta: &Array1<f64>,
-        canonical: Option<&'a ConstrainedWarmStart>,
-    ) -> Vec<Option<&'a ConstrainedWarmStart>> {
-        match &self.value_probe {
-            Some(probe)
-                if probe.theta == theta_bits(theta)
-                    && probe.seed == SeedIdentity::of(canonical) =>
-            {
-                vec![Some(&probe.mode)]
-            }
-            _ => std::iter::once(canonical)
-                .chain(self.fixed_starts.iter().map(Option::as_ref))
-                .collect(),
-        }
-    }
-
-    /// File the selected mode of a converged cold evaluation at `theta`, value probe or
-    /// first-order, solved from the canonical seed `canonical` (#3322). It replaces the
-    /// previous filed mode, and [`Self::cold_mode_starts_for`] serves it at bitwise `theta`.
-    pub(crate) fn record_cold_mode(
-        &mut self,
-        theta: &Array1<f64>,
-        canonical: Option<&ConstrainedWarmStart>,
-        mode: ConstrainedWarmStart,
-    ) {
-        self.record_value_probe(theta, SeedIdentity::of(canonical), mode);
     }
 
     /// The seed of one outer evaluation at `theta`: the certified mode a walk
@@ -584,32 +551,25 @@ impl CustomOuterState {
         screened_outer_warm_start(endpoint.or(self.warm_cache.as_ref()), theta)
     }
 
-    /// The start of one outer evaluation at `theta`: the latest value probe's mode when
-    /// it priced bitwise this θ from a seed of the identity [`Self::seed_for`] returns now,
-    /// otherwise that seed (#979).
-    pub(crate) fn warm_start_for(&self, theta: &Array1<f64>) -> Option<&ConstrainedWarmStart> {
-        let seed = self.seed_for(theta);
-        match &self.value_probe {
-            Some(probe) if probe.theta == theta_bits(theta) && probe.seed == SeedIdentity::of(seed) => {
-                Some(&probe.mode)
-            }
-            _ => seed,
-        }
+    /// The recorded mode, where it was published at bitwise `theta` from a seed of this identity.
+    pub(crate) fn published_at(
+        &self,
+        theta: &Array1<f64>,
+        seed: &Option<SeedIdentity>,
+    ) -> Option<&BlockwiseInnerResult> {
+        self.published
+            .as_ref()
+            .filter(|published| published.theta == theta_bits(theta) && published.seed == *seed)
+            .map(|published| &published.inner)
     }
 
-    /// File a converged value probe's mode at `theta`, solved from a seed of identity
-    /// `seed` (#979). It replaces the previous probe's.
-    pub(crate) fn record_value_probe(
+    pub(crate) fn record_published(
         &mut self,
         theta: &Array1<f64>,
         seed: Option<SeedIdentity>,
-        mode: ConstrainedWarmStart,
+        inner: BlockwiseInnerResult,
     ) {
-        self.value_probe = Some(ValueProbeMode {
-            theta: theta_bits(theta),
-            seed,
-            mode,
-        });
+        self.published = Some(PublishedAt { theta: theta_bits(theta), seed, inner });
     }
 
     /// Observe the shared cold-reeval pulse (consuming it) and the sticky
@@ -697,6 +657,7 @@ impl CustomOuterState {
             // none of them is the exact stage's certified mode at its θ (#2627).
             self.walk_endpoints.clear();
             self.walk_iterate = None;
+            self.published = None;
             self.pending_first_order_mode = None;
         }
         transitioned

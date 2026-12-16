@@ -14,6 +14,7 @@
 use super::*;
 use crate::penalty_labels::penalty_label_layout_with_joint;
 use crate::test_support::outerobjectivegradienthessian_labeled;
+use gam_solve::rho_optimizer::OuterEvalOrder;
 
 /// The Gaussian fixture, counting every family evaluation. The inner solve's
 /// share of the count is the work a cold re-solve repeats.
@@ -110,7 +111,7 @@ fn terminal_installations_reuse_the_walks_certified_mode_after_reset_2627() {
     let final_theta = array![1.5];
     for theta in [&start_theta, &rejected_theta, &final_theta] {
         state.adopt_accepted_steps();
-        let eval = evaluate(state.warm_start_for(theta), theta, EvalMode::ValueAndGradient).0;
+        let eval = evaluate(state.seed_for(theta), theta, EvalMode::ValueAndGradient).0;
         state.record_first_order_mode(eval.warm_start.clone());
     }
     accepted_steps.fetch_add(1, Ordering::Relaxed);
@@ -152,7 +153,7 @@ fn terminal_installations_reuse_the_walks_certified_mode_after_reset_2627() {
             state.reset();
         }
         state.adopt_accepted_steps();
-        let (eval, count) = evaluate(state.warm_start_for(&final_theta), &final_theta, mode);
+        let (eval, count) = evaluate(state.seed_for(&final_theta), &final_theta, mode);
         let (control, control_count) = if mode == EvalMode::ValueOnly {
             (&reuse_value, reuse_value_count)
         } else {
@@ -184,23 +185,19 @@ fn terminal_installations_reuse_the_walks_certified_mode_after_reset_2627() {
     // Only the accepted final iterate was filed. The rejected trial and the
     // superseded starting iterate still solve from the caller's seed.
     state.reset();
-    assert!(state.warm_start_for(&rejected_theta).is_none());
-    assert!(state.warm_start_for(&start_theta).is_none());
+    assert!(state.seed_for(&rejected_theta).is_none());
+    assert!(state.seed_for(&start_theta).is_none());
     assert_eq!(
-        state.warm_start_for(&final_theta).map(|seed| seed.rho.clone()),
+        state.seed_for(&final_theta).map(|seed| seed.rho.clone()),
         Some(final_theta),
     );
 }
 
-/// #979: a line search prices a trial θ by value and then asks for its gradient at the
-/// same θ, and both lanes start from one seed. So the gradient lane's inner solve
-/// re-derived the mode the value probe had just converged to. On the n=2000 BMS flex fit
-/// that was 12 value/gradient pairs whose cycle counts matched lane for lane: 7.48 s of
-/// solve wall (job 1244570, arm B). The probe's mode is now served to the gradient lane at
-/// bitwise that θ, while the seed it was solved from is still the seed. This replays one
-/// trial step against `CustomOuterState` and counts the family evaluations.
+/// #979: a line search prices a trial θ by value and then asks for its gradient at the same θ.
+/// The gradient prices the mode the value published. The two together evaluate the family as
+/// often as one gradient from the same seed does, and read the same numbers, bit for bit.
 #[test]
-fn a_value_probe_hands_its_mode_to_the_gradient_at_the_same_theta_979() {
+fn the_gradient_after_a_value_at_one_theta_solves_nothing_979() {
     let evaluations = Arc::new(AtomicUsize::new(0));
     let family = CountingGaussianFamily {
         gaussian: OneBlockGaussianFamily {
@@ -209,7 +206,7 @@ fn a_value_probe_hands_its_mode_to_the_gradient_at_the_same_theta_979() {
         evaluations: Arc::clone(&evaluations),
     };
     let specs = vec![ParameterBlockSpec {
-        name: "value_probe".to_string(),
+        name: "published_mode".to_string(),
         design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![
             [1.0, -1.0],
             [1.0, -0.6],
@@ -235,88 +232,54 @@ fn a_value_probe_hands_its_mode_to_the_gradient_at_the_same_theta_979() {
     let penalty_counts = validate_blockspecs(&specs).expect("valid value-probe spec");
     let layout = penalty_label_layout_with_joint(&specs, penalty_counts, Vec::new())
         .expect("valid value-probe layout");
-    let evaluate = |seed: Option<&ConstrainedWarmStart>, theta: &Array1<f64>, mode: EvalMode| {
+    let criterion = crate::outer_search::OuterCriterion {
+        specs: &specs,
+        options: &options,
+        layout: &layout,
+        rho_prior: &gam_problem::RhoPrior::Flat,
+        canonical_start: None,
+        store: None,
+        hessian_declared: true,
+    };
+    let evaluate = |state: &mut CustomOuterState, theta: &Array1<f64>, order: OuterEvalOrder| {
         evaluations.store(0, Ordering::Relaxed);
-        let eval = outerobjectivegradienthessian_labeled(
-            &family,
-            &specs,
-            &options,
-            &layout,
-            theta,
-            seed,
-            &gam_problem::RhoPrior::Flat,
-            mode,
-        )
-        .expect("value-probe outer evaluation");
-        assert!(eval.inner_converged, "the Gaussian inner solve converges at {theta:?}");
+        let eval = criterion
+            .evaluate(&family, state, theta, order)
+            .expect("the Gaussian criterion is priced everywhere");
         (eval, evaluations.load(Ordering::Relaxed))
     };
     let bits = |values: &Array1<f64>| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
-
     let accepted_steps = Arc::new(AtomicUsize::new(0));
-    let mut state = CustomOuterState::new_with_cold_signal(
-        None,
-        Arc::new(AtomicBool::new(false)),
-        Arc::clone(&accepted_steps),
-    );
-    // The walk's starting iterate, accepted as soon as it is evaluated.
-    let start_theta = array![0.5];
-    state.adopt_accepted_steps();
-    let start = evaluate(state.warm_start_for(&start_theta), &start_theta, EvalMode::ValueAndGradient).0;
-    state.record_first_order_mode(start.warm_start.clone());
+    let walk = || {
+        CustomOuterState::new_with_cold_signal(
+            None,
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&accepted_steps),
+        )
+    };
+    let (start_theta, trial_theta) = (array![0.5], array![1.5]);
 
-    // A trial θ, priced first by the line search's value probe.
-    let trial_theta = array![1.5];
-    state.adopt_accepted_steps();
-    let seed_identity = crate::outer_search::SeedIdentity::of(state.seed_for(&trial_theta));
-    let probe = evaluate(state.warm_start_for(&trial_theta), &trial_theta, EvalMode::ValueOnly).0;
-    state.record_value_probe(&trial_theta, seed_identity, probe.warm_start.clone());
+    let mut control = walk();
+    evaluate(&mut control, &start_theta, OuterEvalOrder::ValueAndGradient);
+    let (fresh, fresh_count) = evaluate(&mut control, &trial_theta, OuterEvalOrder::ValueAndGradient);
 
-    // Controls at the trial θ. The negative control is what the gradient lane did: solve
-    // from the seed. The positive control solves from the probe's mode, a same-ρ reuse.
-    let seed = state.seed_for(&trial_theta).cloned();
-    let (fresh, fresh_count) = evaluate(seed.as_ref(), &trial_theta, EvalMode::ValueAndGradient);
-    let (_, reuse_count) =
-        evaluate(Some(&probe.warm_start), &trial_theta, EvalMode::ValueAndGradient);
-    assert!(
-        fresh_count > reuse_count,
-        "the evaluation count must tell a solve from the seed ({fresh_count}) from a reuse \
-         ({reuse_count}), or this test cannot see the repeated solve",
-    );
+    let mut state = walk();
+    evaluate(&mut state, &start_theta, OuterEvalOrder::ValueAndGradient);
+    let (_, value_count) = evaluate(&mut state, &trial_theta, OuterEvalOrder::Value);
+    assert!(value_count > 0, "a solve evaluates the family, or the sum below says nothing");
+    let (served, served_count) = evaluate(&mut state, &trial_theta, OuterEvalOrder::ValueAndGradient);
+    assert_eq!(value_count + served_count, fresh_count, "the gradient solves no mode again");
+    assert_eq!(served.cost.to_bits(), fresh.cost.to_bits());
+    assert_eq!(bits(&served.gradient), bits(&fresh.gradient));
 
-    // The gradient lane: it must cost a reuse and price what a solve from the seed prices,
-    // bit for bit.
-    state.adopt_accepted_steps();
-    let (lane, lane_count) =
-        evaluate(state.warm_start_for(&trial_theta), &trial_theta, EvalMode::ValueAndGradient);
-    assert_eq!(
-        lane_count, reuse_count,
-        "the gradient lane made {lane_count} family evaluations; a reuse of the probe's mode \
-         makes {reuse_count} and a solve from the seed {fresh_count}",
-    );
-    assert_eq!(lane.objective.to_bits(), fresh.objective.to_bits());
-    assert_eq!(bits(&lane.gradient), bits(&fresh.gradient));
-    assert_eq!(
-        bits(&lane.inner.block_states[0].beta),
-        bits(&fresh.inner.block_states[0].beta),
-    );
-
-    // The probe seeds no other θ: every other θ still starts from the incumbent.
+    // The mode is served at no other θ, and not once the seed has moved.
+    let seed = |state: &CustomOuterState, theta: &Array1<f64>| {
+        crate::outer_search::SeedIdentity::of(state.seed_for(theta))
+    };
     let other_theta = array![2.0];
-    assert_eq!(
-        state.warm_start_for(&other_theta).map(|seed| seed.rho.clone()),
-        Some(start_theta.clone()),
-    );
-
-    // A seed that moved never inherits the probe. Once the trial step is accepted the seed
-    // is the gradient lane's own mode, and that is what the trial θ is served.
-    state.record_first_order_mode(lane.warm_start.clone());
+    assert!(state.published_at(&trial_theta, &seed(&state, &trial_theta)).is_some());
+    assert!(state.published_at(&other_theta, &seed(&state, &other_theta)).is_none());
     accepted_steps.fetch_add(1, Ordering::Relaxed);
     state.adopt_accepted_steps();
-    let served = state.warm_start_for(&trial_theta).expect("the accepted mode seeds the trial θ");
-    let moved_seed = state.seed_for(&trial_theta).expect("the accepted mode is the seed");
-    assert!(
-        std::ptr::eq(served, moved_seed),
-        "after the seed moved, the trial θ must be served the new seed, not the older probe",
-    );
+    assert!(state.published_at(&trial_theta, &seed(&state, &trial_theta)).is_none());
 }
