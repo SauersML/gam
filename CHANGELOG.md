@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **A constraint is no longer dropped without a word.** `nonnegative()`, `nonpositive()`, `bounded()`,
+  `linear(min=, max=)` and `shape=` are read by standard fits only. Location-scale, survival,
+  marginal-slope, transformation and link-wiggle models accepted them and fitted the term as if it
+  were free. They now refuse it and name the term.
 - **One routine now evaluates every spline of one covariate, which corrects three results.** A cyclic
   smooth fitted on data too large to hold its design in memory predicted a shifted curve. A knot
   repeated at the right end of the data gave zeros there. A latent tensor smooth was flat outside

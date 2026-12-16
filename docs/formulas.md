@@ -548,6 +548,10 @@ with `by=` accept `shape=`. Periodic (`cyclic()`), cubic-regression
 thin-plate/Duchon/Matérn/sphere smooths reject a non-`none` shape with an
 error.
 
+Shapes, `linear()` bounds and `bounded()` hold in standard fits only. A fit
+with `noise_formula`, a survival response, a marginal slope, a transformation
+or a link wiggle refuses a constrained term.
+
 The [tour](tour.md#shape-constraints-a-monotone-curve-cars) fits a
 monotone curve to real data.
 
