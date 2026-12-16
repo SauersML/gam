@@ -11,6 +11,7 @@ from the model and compares it with the norms the summary printed.
 from __future__ import annotations
 
 import importlib
+import json
 import re
 from typing import Any
 
@@ -33,8 +34,8 @@ def test_multinomial_summary_norm_strides_correctly() -> None:
     cls = np.array(["A", "B", "C"])[[rng.choice(3, p=row) for row in prob]]
     model = gamfit.fit(pd.DataFrame({"x": x, "y": cls}), "y ~ x", family="multinomial")
 
-    flat = np.asarray(model._metadata["coefficients_flat"], dtype=float)
-    m = len(model._metadata["class_levels"]) - 1
+    flat = np.array(json.loads(model.dumps())["saved"]["coefficients_flat"])
+    m = len(model.classes_) - 1
     p = flat.size // m
     assert m >= 2 and p * m == flat.size, (m, flat.size)
     strided = np.array([np.linalg.norm(flat[a::m]) for a in range(m)])

@@ -27,7 +27,7 @@ The machine load average was about 37 on 4 CPUs throughout, so absolute timings 
 | `spline_order` | `degree=` 0..5 accepted | ok (but see B-parse) |
 | `lam` per term | none. λ always from REML (SPEC) | by design, not a gap |
 | `penalties='derivative'/'l2'/None` | `penalty_order=`, `double_penalty=` (null-space ridge). `penalty=none`, `fx=true` rejected | ok by SPEC. Multi-order silently ignored (bug) |
-| `constraints='monotonic_inc/dec'`, `'convex'`, `'concave'` | `shape=monotone_increasing/...`, `constraints={"s(x)": kind}` kwarg | hard cone, better in kind. **Accuracy bug**, see A1 |
+| `constraints='monotonic_inc/dec'`, `'convex'`, `'concave'` | `shape=monotone_increasing/...` | hard cone, better in kind. **Accuracy bug**, see A1 |
 | constraints list `[inc, concave]` | rejected (`shape=[..]`, `'a,b'`) | **gap** |
 | constraints + `by=` | rejected for `by=g` and `by=z` | **gap** |
 | te margin constraint | rejected (`te(..., shape=...)` scalar or list) | **gap** |
