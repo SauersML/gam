@@ -1675,7 +1675,6 @@ pub(crate) fn payload_for_survival_marginal_slope(
     time_basis: SavedSurvivalTimeBasis,
 ) -> Result<FittedModelPayload, String> {
     use crate::survival::construction::{SurvivalLikelihoodMode, survival_likelihood_modename};
-    use ndarray::s;
 
     let frozen_marginal = freeze_term_collection_from_design(
         &ms_result.marginalspec_resolved,
