@@ -128,6 +128,11 @@ use ndarray::{Array1, Array2, Axis, s};
 /// other's moves; the block only turns the `O(p²)` work per site into matrix products.
 const SWEEP_BLOCK: usize = 32;
 
+/// The continued tilted variance changes sign at `τ_c = −CONTINUED_VARIANCE_ZERO·ν_c²`. With
+/// `z = |ν_c|/√(2|τ_c|)` the continued mass is `√(2/|τ_c|)` times Dawson's function of `z`, and the
+/// second derivative of its logarithm vanishes at `z = 1.751946`, where this is `1/(2z²)`.
+const CONTINUED_VARIANCE_ZERO: f64 = 0.162903;
+
 /// Why the constrained Laplace term could not be formed at a trial point.
 #[derive(Clone, Debug)]
 pub enum ConeLaplaceRefusal {
@@ -143,13 +148,11 @@ pub enum ConeLaplaceRefusal {
     NotIntegrable { row: usize, cavity_precision: f64, cavity_shift: f64, sweep: usize },
     /// The continued tilted variance of a site is not positive: the constrained mode's fold.
     ///
-    /// It carries the cavity that produced it. The verdict is a SIGN test on a cumulant that
-    /// vanishes at the continuation's own boundary `τ_c = −μ²/2`, so a mode sitting near that
-    /// boundary returns a small negative number, and the number alone cannot say whether it is
-    /// past the fold or unresolved from zero. The cavity says which: `τ_c > 0` means the variance
-    /// is a genuine variance and a non-positive one is a degeneracy, while `τ_c ≤ 0` means it is
-    /// the principal-value continuation's formal second cumulant, read at `τ_c` against the
-    /// boundary `−ν_c²/2` (gam#4571).
+    /// It carries the cavity that produced it. The variance is negative below
+    /// `τ_c = −0.162903ν_c²` ([`CONTINUED_VARIANCE_ZERO`]), so a cavity near that boundary returns a
+    /// small negative number, and only the cavity says whether it is past the fold or unresolved
+    /// from zero. At `τ_c > 0` the variance is a genuine one, and a non-positive value is a
+    /// degeneracy (gam#4571).
     Fold {
         row: usize,
         variance: f64,
@@ -211,7 +214,7 @@ impl std::fmt::Display for ConeLaplaceRefusal {
                  and tau_i*Sigma_ii={:.17e}, which sits {:.3e} from 1 against a band of at least \
                  {:.3e}; the constrained mode is at a fold, outside the boundary Laplace regime \
                  (gam#2765, gam#3173, gam#4571)",
-                -0.5 * cavity_shift * cavity_shift,
+                -CONTINUED_VARIANCE_ZERO * cavity_shift * cavity_shift,
                 site_precision * posterior_variance,
                 (1.0 - site_precision * posterior_variance).abs(),
                 condition_floor * f64::EPSILON,
