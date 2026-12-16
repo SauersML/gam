@@ -97,20 +97,21 @@ def machine() -> str:
 def run(args: argparse.Namespace) -> list[dict]:
     tools = [tool for tool in args.tools if available(tool) or print(f"{tool}: not installed, left out")]
     names = [name for name in (HARD if args.hard else EVERYDAY) if any(part.lower() in name.lower() for part in args.only)]
-    records, too_slow = [], set()
+    records, too_slow = [], {}
     host = {"machine": machine(), "threads": args.threads, "date": time.strftime("%Y-%m-%d")}
     with tempfile.TemporaryDirectory() as folder, open(args.out, "a") as out:
         for rows, name in dict.fromkeys((MODELS[name].rows or rows, name) for rows in sorted(args.rows) for name in names):
             for seed in range(args.repeats):
-                todo = [t for t in tools if (t, name) not in too_slow and MODELS[name].has(t)]
-                if not todo:
-                    continue
-                make = [sys.executable, str(HERE / "simulate.py"), "make", name, str(rows), str(seed), folder]
-                subprocess.run(make, check=True)
+                todo = [tool for tool in tools if MODELS[name].has(tool)]
+                if any((tool, name) not in too_slow for tool in todo):
+                    make = [sys.executable, str(HERE / "simulate.py"), "make", name, str(rows), str(seed), folder]
+                    subprocess.run(make, check=True)
                 for tool in todo:
-                    got = measure(tool, name, Path(folder), args.threads, args.limit)
-                    if got.get("failed", "").startswith("over"):
-                        too_slow.add((tool, name))  # a larger n would not finish either
+                    # What is skipped is written down too: a slowdown must not look like a shorter table.
+                    got = {"failed": too_slow[tool, name]} if (tool, name) in too_slow else None
+                    got = got or measure(tool, name, Path(folder), args.threads, args.limit)
+                    if got.get("failed", "").startswith("over"):  # a larger n would not finish either
+                        too_slow[tool, name] = f"not run, {got['failed']} at {rows:,} rows"
                     record = {"tool": tool, "model": name, "rows": rows, "seed": seed} | got | host
                     records.append(record)
                     print(json.dumps(record), file=out, flush=True)
@@ -141,16 +142,17 @@ def report(records: list[dict]) -> str:
             best = min((v for v in values.values() if v is not None), default=None)
             row = []
             for tool, value in values.items():
+                tried = cells.get((model, rows, tool), [])
+                failed = [r["failed"] for r in tried if "failed" in r]
                 if value is not None:
                     text = format(value, digits)
                     text = f"**{text}**" if value == best else text
-                    fits = [r for r in cells[model, rows, tool] if "failed" not in r]
+                    fits = [r for r in tried if "failed" not in r]
                     if measure == "error" and len(fits) > 1:  # a median hides a fault that only some data sets have
                         text += f" ({max(r['error'] for r in fits):{digits}})"
-                    row.append(text)
+                    row.append(text + (f", {len(failed)} of {len(tried)} failed" if failed else ""))
                 else:
-                    failed = [r["failed"] for r in cells.get((model, rows, tool), [])]
-                    row.append("" if not failed else failed[0] if failed[0].startswith("over") else "failed")
+                    row.append("" if not failed else "failed" if failed[0].startswith("exit") else failed[0])
             lines.append(f"| {model} | {rows:,} | " + " | ".join(row) + " |")
         return lines
 

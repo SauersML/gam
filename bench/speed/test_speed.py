@@ -63,6 +63,32 @@ def test_report_puts_losses_first_and_names_failures(tmp_path: Path) -> None:
     assert "- `gam`, 20 smooths, 1,000 rows, seed 0: over 300 s" in done.stdout
 
 
+def test_what_a_time_limit_skips_is_written_down(tmp_path: Path, monkeypatch) -> None:
+    sys.path.insert(0, str(Path(__file__).parent))
+    import run
+
+    def measure(tool: str, name: str, folder: Path, threads: int, limit: float) -> dict:
+        calls.append(tool)
+        if tool == "gam" and calls.count("gam") == 2:
+            return {"failed": f"over {limit:g} s", "peak_mb": 1.0}
+        return {"fit_s": 0.5, "predict_s": 0.1, "peak_mb": 1.0, "error": 0.1, "version": "1"}
+
+    calls: list[str] = []
+    out = tmp_path / "speed.jsonl"
+    monkeypatch.setattr(run, "measure", measure)
+    monkeypatch.setattr(run, "available", lambda tool: True)
+    command = ["run.py", "--rows", "40,50", "--repeats", "3", "--only", "one smooth", "--limit", "7"]
+    monkeypatch.setattr(sys, "argv", [*command, "--tools", "gam,mgcv_gam", "--out", str(out)])
+    run.main()
+    records = [json.loads(line) for line in out.read_text().splitlines()]
+    assert len(records) == 12 and calls.count("gam") == 2 and calls.count("mgcv_gam") == 6
+    failed = [r.get("failed") for r in records if r["tool"] == "gam"]
+    assert failed == [None, "over 7 s", *["not run, over 7 s at 40 rows"] * 4]
+    text = run.report(records)
+    assert "| one smooth | 40 | **0.5**, 2 of 3 failed | **0.5** |" in text
+    assert "| one smooth | 50 | not run, over 7 s at 40 rows | **0.5** |" in text
+
+
 def test_a_refused_hard_model_counts_as_a_failure_of_gam(tmp_path: Path) -> None:
     sys.path.insert(0, str(Path(__file__).parent))
     from models import HARD
