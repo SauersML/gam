@@ -352,12 +352,6 @@ fn smooth<const M: usize>(
     let nodes = &data.nodes;
     let mut moments = Moments::<M>::with_capacity(nodes.len());
     let sums = filter::run::<M, 1>(nodes, [q], Some(&mut moments));
-    // Squared, this error is √ε of a posterior variance.
-    if moments.mean_rounding > f64::EPSILON.powf(0.25) {
-        return Err(SplineScanError::UnresolvedSpacing {
-            standard_errors: moments.mean_rounding,
-        });
-    }
     let residual_dof = (data.rows - M) as f64;
     let energy = sums.energy.0[0] + data.within_ties;
     let sigma2 = sigma2.unwrap_or(energy / residual_dof);
@@ -366,6 +360,12 @@ fn smooth<const M: usize>(
             log_lambda,
             quantity: "noise variance",
         });
+    }
+    // The filter's covariance is at σ² = 1. Squared, this limit is √ε of a
+    // posterior variance.
+    let standard_errors = moments.mean_rounding / sigma2.sqrt();
+    if standard_errors > f64::EPSILON.powf(0.25) {
+        return Err(SplineScanError::UnresolvedSpacing { standard_errors });
     }
     // Up to λ- and σ-free constants. At the profiled σ² the last term is the
     // constant `residual_dof`.

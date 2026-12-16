@@ -423,7 +423,7 @@ pub(super) struct Moments<const M: usize> {
     pub(super) mean: Vec<f64>,
     pub(super) factor: Vec<f64>,
     /// The largest rounding error of a filtered mean component, estimated in
-    /// units of that component's filtered standard deviation.
+    /// units of that component's filtered standard deviation at `σ² = 1`.
     pub(super) mean_rounding: f64,
 }
 

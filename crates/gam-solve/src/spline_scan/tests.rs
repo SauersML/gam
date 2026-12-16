@@ -600,6 +600,21 @@ fn persistence_seam_round_trips_without_the_optimizer_2614() {
     }
 }
 
+/// The unit of the response changes neither `λ` nor whether there is a fit.
+#[test]
+fn the_unit_of_the_response_does_not_matter() {
+    let (x, y, w) = noisy_curve(200, 6.0, 0.1, 19);
+    for order in 1..=MAX_ORDER {
+        let plain = fit_spline_scan(&x, &y, &w, order).expect("plain");
+        for unit in [1e-13, 1e13] {
+            let y: Vec<f64> = y.iter().map(|value| unit * value).collect();
+            let scaled = fit_spline_scan(&x, &y, &w, order).expect("scaled");
+            assert!((scaled.log_lambda - plain.log_lambda).abs() < 1e-6);
+            assert!((scaled.sigma2 / (unit * unit * plain.sigma2) - 1.0).abs() < 1e-6);
+        }
+    }
+}
+
 /// A constant response shift is an exact null-space transformation for
 /// every supported spline order. Pin that theorem at the fixed-lambda
 /// evaluator seam, including tied rows with non-unit weights: all invariant
