@@ -5,10 +5,9 @@
 //! two basins: the signal lives in the basis's most-penalized directions, so
 //! from the least-penalized face the criterion falls to a basin that fits it,
 //! rises over a ridge, and falls again to a `λ → ∞` plateau where the smooth is
-//! flat. The analytic `initial.sp` start sits on the plateau's side, so the one
-//! search certified the plateau and the fit predicted a constant (truth RMSE
-//! 0.7063 against the signal's own RMS 0.7071, reference-quality
-//! `gam_duchon_1d_matches_mgcv_ds`). mgcv's REML stops on the same plateau; on
+//! flat. The analytic `initial.sp` start sits on the plateau's side, and a search
+//! that certifies the plateau predicts a constant (truth RMSE 0.7063 against the
+//! signal's own RMS 0.7071, reference-quality `gam_duchon_1d_matches_mgcv_ds`). mgcv's REML stops on the same plateau; on
 //! its scale the criterion there is 216.28 and in the lower basin −147.7.
 //!
 //! The probe reads the criterion once at the domain's least-penalized face. A
@@ -17,9 +16,11 @@
 //! control is a smooth signal whose optimum is interior, where the face value
 //! is above the optimum and nothing runs.
 //!
-//! The face says nothing about a basin inside the box. That is what the scan along
-//! every smoothing parameter is for (`rho_optimizer/smoothing_scan.rs`); the tests
-//! at the end hold whole fits to it.
+//! The face says nothing about a basin inside the box, and a plateau is not a
+//! minimum. The scan along every smoothing parameter that shows no minimum handles both
+//! (`rho_optimizer/smoothing_scan.rs`); the tests at the end hold whole fits to it. So
+//! the probe decides only where the first search ends in a true local minimum, which
+//! `multistart_tests.rs` covers.
 //!
 //! The single declaration of this module in `fit_orchestration.rs` is
 //! `#[cfg(test)] mod ...;`, so this file is test-only.
@@ -120,36 +121,26 @@ fn one_and_three_periods(x: f64) -> f64 {
     one_period(x) + 0.4 * one_period(3.0 * x)
 }
 
-/// The derived start certifies the `λ → ∞` plateau; the face is below it, the
-/// search from the face certifies the lower basin, and that optimum is the one
-/// published, with a smooth that recovers the signal rather than a constant.
+/// The derived start leads to the `λ → ∞` plateau. Whichever search finds the lower basin,
+/// the fit published is the one there: no higher than the face, and a smooth that recovers
+/// the signal rather than a constant.
 #[test]
-fn a_face_below_the_certified_optimum_publishes_the_lower_basin_1561() {
+fn a_start_on_the_plateau_publishes_the_lower_basin_1561() {
     let (probe, rmse, flat) = fit_duchon(eight_periods, 0.05);
     let FaceValue::Evaluated { criterion: face } = probe.face else {
         panic!("the face's inner solve refused: {:?}", probe.face);
     };
-    assert!(
-        face < probe.certified_criterion,
-        "the fixture's first search must certify the plateau, with the face below it: face \
-         {face} against the certified {}",
-        probe.certified_criterion
-    );
-    let FaceSearch::Certified {
-        criterion,
-        published: displaced,
-        ..
-    } = probe.second_search
-    else {
-        panic!("the search from the face did not certify: {:?}", probe.second_search);
+    let published = match probe.second_search {
+        FaceSearch::Certified { criterion, published: true, .. } => criterion,
+        _ => probe.certified_criterion,
     };
     assert!(
-        displaced && criterion < probe.certified_criterion,
-        "the lower basin's optimum {criterion} must displace the plateau's {} and be published",
-        probe.certified_criterion
+        published <= face,
+        "the published optimum {published} is above the face {face}: {:?}",
+        probe.second_search
     );
     assert!(
-        rmse < flat,
+        rmse < 0.5 * flat,
         "the published smooth must recover the signal, not the plateau's constant: truth RMSE \
          {rmse} against the flat predictor's {flat}"
     );
