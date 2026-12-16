@@ -13,7 +13,7 @@ impl PyManifold {
         &self,
         py: Python<'_>,
         arrays: [ArrayView2<'_, f64>; N],
-        map: impl Fn([ArrayView1<'_, f64>; N]) -> GeometryResult<T> + Send,
+        map: impl Fn([ArrayView1<'_, f64>; N]) -> GeometryResult<T> + Sync,
     ) -> PyResult<Vec<T>> {
         let shape = (arrays[0].nrows(), self.0.ambient_dim());
         if let Some(array) = arrays.iter().find(|array| array.dim() != shape) {

@@ -8,8 +8,6 @@
 
 pub(crate) use csv::StringRecord;
 
-pub(crate) use faer::Side;
-
 pub(crate) use gam::solver::estimate::{
     EstimationError,
 };
@@ -61,8 +59,7 @@ pub(crate) use gam::families::fit_orchestration::{
 pub(crate) use ndarray::{Array1, Array2, Array3, ArrayView1, ArrayView2, Axis, s};
 
 pub(crate) use numpy::{
-    IntoPyArray, PyArray1, PyArray2, PyArray3, PyArrayMethods,
-    PyReadonlyArray1, PyReadonlyArray2,
+    IntoPyArray, PyArray1, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2,
 };
 
 pub(crate) use pyo3::IntoPyObjectExt;
@@ -73,7 +70,7 @@ pub(crate) use pyo3::exceptions::PyTypeError;
 
 pub(crate) use pyo3::prelude::*;
 
-pub(crate) use pyo3::types::{PyAny, PyBytes, PyDict, PyList, PyString, PyType};
+pub(crate) use pyo3::types::{PyAny, PyBytes, PyDict, PyList, PyType};
 
 pub(crate) use serde::{Deserialize, Serialize};
 

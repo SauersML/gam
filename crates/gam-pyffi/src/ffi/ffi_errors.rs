@@ -34,7 +34,7 @@ use crate::ffi_prelude::*;
 
 use gam::ErrorCategory;
 use pyo3::create_exception;
-use pyo3::exceptions::{PyAttributeError, PyRuntimeError};
+use pyo3::exceptions::{PyAttributeError, PyRuntimeError, PyValueError};
 use pyo3::types::PyTuple;
 
 /// Create an exception type with several bases. `create_exception!` takes one
