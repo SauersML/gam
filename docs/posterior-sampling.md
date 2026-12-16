@@ -11,9 +11,9 @@ the linear optimal-transport map `T = Vb^{-1/2}(Vb^{1/2} V_c Vb^{1/2})^{1/2}
 Vb^{-1/2}` that carries the conditional `Vb` onto the published
 smoothing-corrected `V_c` (`T Vb T = V_c`), so the draws integrate the
 smoothing uncertainty for every family while keeping the exact likelihood's
-shape. `V_c` may be wider or narrower than `Vb` in a given direction (the
-sigma-point cubature correction averages the curvature over `ρ`); the map
-reaches it either way. The Laplace route draws from the covariance the
+shape. `V_c` may be wider or narrower than `Vb` in a given direction (it
+averages the curvature over each smoothing parameter); the map reaches it
+either way. The Laplace route draws from the covariance the
 fit *publishes* — the smoothing-corrected `Vp` whenever the fit carries one —
 so its draw spread agrees with `summary().std_error` and with the default
 `predict(interval=...)` band on the same object. Every draw set reports
