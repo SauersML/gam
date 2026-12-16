@@ -89,7 +89,7 @@
 use faer::Side;
 use ndarray::{Array1, Array2};
 
-use gam_linalg::faer_ndarray::{fast_atb, rrqr_with_permutation, with_nested_parallel};
+use gam_linalg::faer_ndarray::{FaerEigh, fast_atb, rrqr_with_permutation, with_nested_parallel};
 use gam_problem::{
     CustomFamilyError, EstimationError, FamilyLinearizationState,
     ParameterBlockSpec,
