@@ -26,9 +26,9 @@
     `stack_topologies` is gone: it scored held-out rows of every family as Gaussian, with a
     standard deviation read back from the prediction band. `compare_models` ranks fitted models by
     their corrected AIC.
-  - **REML on arrays.** `gamfit.reml` has one function per problem, on NumPy, torch and JAX arrays,
-    and gradients come from the library's own differentiation. The `*_backward`, `*_positions` and
-    `*_latent` functions are gone.
+  - **REML on arrays.** `gamfit.reml` has one function per problem, on anything that NumPy reads as
+    numbers. The `state` of a fit gives its gradient: `fit["state"].backward(grad_fitted=...)`. The
+    `*_backward`, `*_positions` and `*_latent` functions are gone.
   - **Response geometry.** `predict(include_tangent=)` is gone; predictions are points of the space.
     Fixed: a fit ignored fourteen options that it cannot use, such as `negative_binomial_theta`; it
     refuses all of them now.
@@ -36,6 +36,7 @@
     binomial model of proportions `diagnose` reported classification scores, with every response
     above one half as a positive case; it reports the regression scores now. A binomial response of
     labels, such as `"yes"` and `"no"`, was refused although the fit reads it; it is scored now.
+    `plot_terms` without matplotlib names the extra to install, as `plot` does.
   - **Tables without names.** Every model reads an array or a list of rows by what it was fitted
     from: such a table gives `x0`, `x1`, …, and a named one gives its predictors in their order.
     The names `x0`, `x1`, … won before whenever a named table had columns called so, and columns

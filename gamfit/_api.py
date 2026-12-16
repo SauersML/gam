@@ -368,8 +368,7 @@ def fit(
     Raises
     ------
     TypeError
-        For malformed ``penalties`` / ``smooths`` containers or unexpected
-        keyword arguments.
+        For a malformed ``smooths`` mapping or an unexpected keyword argument.
     ValueError
         For missing response-geometry fields, invalid penalty targets, invalid
         Fisher-Rao blocks, or formula/data mismatches surfaced before the Rust

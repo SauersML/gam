@@ -15,7 +15,7 @@ attribute access:
 - ``gamfit.results`` -- result, prediction, and posterior-sample types
 - ``gamfit.smooth`` -- smooth terms and their bases
 - ``gamfit.reml`` -- array-level REML / ridge primitives
-- ``gamfit.topology`` -- topology selection and stacking
+- ``gamfit.topology`` -- choice between topologies
 - ``gamfit.manifolds`` -- Riemannian manifolds: exponential and logarithm maps
 - ``gamfit.inference``, ``gamfit.response_geometry``, ``gamfit.cuda``,
   ``gamfit.sklearn``
