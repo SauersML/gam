@@ -929,11 +929,12 @@ fn validate_known_options_lists_valid_option_names_for_unknown_parameter() {
 
 #[test]
 fn validate_known_options_exempts_the_engine_injected_namespace() {
-    // The pipeline injects `__by_col` (BySmooth) and `__secondary_center_cap`
-    // (secondary-predictor parsimony) into a term's option map; neither is a
-    // user key, so no arm's whitelist has to know them and none may refuse them.
+    // The pipeline injects `__default_sizing_rows` (factor `by=`) and
+    // `__secondary_center_cap` (secondary-predictor parsimony) into a term's
+    // option map; neither is a user key, so no arm's whitelist has to know them
+    // and none may refuse them.
     assert!(is_engine_option(SECONDARY_CENTER_CAP_OPTION));
-    assert!(is_engine_option("__by_col"));
+    assert!(is_engine_option(DEFAULT_SIZING_ROWS_OPTION));
     assert!(!is_engine_option("by"));
     for (arm, known) in [
         ("thinplate", THINPLATE_SMOOTH_OPTION_KEYS),
@@ -942,7 +943,7 @@ fn validate_known_options_exempts_the_engine_injected_namespace() {
         ("cyclic", CYCLIC_SMOOTH_OPTION_KEYS),
     ] {
         let mut options = BTreeMap::new();
-        options.insert("__by_col".to_string(), "2".to_string());
+        options.insert(DEFAULT_SIZING_ROWS_OPTION.to_string(), "2".to_string());
         options.insert(SECONDARY_CENTER_CAP_OPTION.to_string(), "12".to_string());
         validate_known_options(arm, &options, known)
             .unwrap_or_else(|err| panic!("{arm}: engine-injected options must pass: {err}"));
@@ -2472,17 +2473,6 @@ fn no_whitelisted_smooth_option_is_accepted_and_inert() {
             // different smooth kind, which is what every other arm's row in
             // this table already covers.
             (_, "bs") => Some("selects the arm; covered by the other rows"),
-            // `by=` is consumed by the `BySmooth` wrapper before the arm
-            // dispatch (and `__by_col` is the engine-injected column index
-            // that wrapper writes), so it never reaches the arm's options.
-            (_, "by" | "__by_col") => Some("consumed by the BySmooth wrapper, not the arm"),
-            // `ordered=` qualifies a FACTOR `by=` variable, so it is read by
-            // the same wrapper.
-            (_, "ordered") => Some("qualifies a factor by=, read by the BySmooth wrapper"),
-            // `id=` is the smoothing-parameter-sharing tag: it groups terms
-            // in the solver's rho vector and deliberately leaves each term's
-            // basis untouched.
-            (_, "id") => Some("shares a smoothing parameter; does not touch the basis"),
             // The Matérn cold build ships the ridge candidate unconditionally
             // and lets the bootstrap-κ spectral test decide at FIT time
             // whether it survives, pinning the outcome into the frozen
@@ -3388,9 +3378,7 @@ fn factor_by_penalties_carry_full_expanded_null_geometry_2293() {
     assert_eq!(terms.smooth_terms.len(), 3, "one smooth per factor level");
 
     // Formula construction represents an unordered factor-by smooth as one
-    // explicit level-gated term per factor level. Validate the complete
-    // realized expansion, rather than inspecting only its first level or
-    // assuming the legacy monolithic BySmooth::Factor representation.
+    // explicit level-gated term per factor level. Validate every level.
     for term in &terms.smooth_terms {
         assert!(matches!(
             &term.basis,
@@ -4161,8 +4149,7 @@ fn by_level_thin_plate_sizes_default_centers_from_the_smallest_level() {
         let mut options = BTreeMap::new();
         options.insert("bs".to_string(), "tps".to_string());
         if with_by {
-            options.insert("by".to_string(), "g".to_string());
-            options.insert("__by_col".to_string(), "2".to_string());
+            inject_by_level_sizing_rows(&mut options, &ds, 2);
         }
         let mut notes = Vec::new();
         build_smooth_basis(
@@ -4180,12 +4167,6 @@ fn by_level_thin_plate_sizes_default_centers_from_the_smallest_level() {
     let tp_centers = |basis: &SmoothBasisSpec| -> usize {
         match basis {
             SmoothBasisSpec::ThinPlate { spec, .. } => spec.center_strategy.planned_num_centers(1),
-            SmoothBasisSpec::BySmooth { smooth, .. } => match smooth.as_ref() {
-                SmoothBasisSpec::ThinPlate { spec, .. } => {
-                    spec.center_strategy.planned_num_centers(1)
-                }
-                other => panic!("expected ThinPlate inside BySmooth, got {other:?}"),
-            },
             other => panic!("expected ThinPlate, got {other:?}"),
         }
     };
@@ -4295,8 +4276,7 @@ fn by_level_radial_univariate_floor_sizes_from_the_smallest_level_3179() {
         let mut options = BTreeMap::new();
         options.insert("bs".to_string(), "duchon".to_string());
         if with_by {
-            options.insert("by".to_string(), "g".to_string());
-            options.insert("__by_col".to_string(), "2".to_string());
+            inject_by_level_sizing_rows(&mut options, &ds, 2);
         }
         let mut notes = Vec::new();
         let basis = build_smooth_basis(
@@ -5573,12 +5553,10 @@ fn prediction_design_matches_full_build_without_realizing_penalties() {
         );
 
         for term in &frozen.smooth_terms {
-            // These kinds place their outer design from the inner penalties.
+            // A factor smooth always realizes its penalties.
             if matches!(
                 term.basis,
-                crate::smooth::SmoothBasisSpec::BySmooth { .. }
-                    | crate::smooth::SmoothBasisSpec::FactorSmooth { .. }
-                    | crate::smooth::SmoothBasisSpec::FactorSumToZero { .. }
+                crate::smooth::SmoothBasisSpec::FactorSmooth { .. }
             ) {
                 continue;
             }

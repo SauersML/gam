@@ -1543,9 +1543,7 @@ pub enum BasisMetadata {
         /// `centers`, and the odd one out among the four Euclidean spatial
         /// families (ThinPlate/Matern/Duchon all store original units).  The
         /// asymmetry is deliberate: a frozen MeasureJet range replays
-        /// verbatim.  It used to live only in a private policy enum
-        /// (`InputFrameNormalization::AutoStandardizedFreshOriginalReplayRealized`)
-        /// that the value could not carry; the tag now carries it (#2636).
+        /// verbatim, and the type carries that (#2636).
         length_scale: crate::StandardizedUnits,
         eps_band: Vec<f64>,
         order_s: f64,
@@ -1638,15 +1636,8 @@ pub enum BasisMetadata {
         max_degree: usize,
         radians: bool,
     },
-    /// Wrap an inner basis metadata to record a multiplicative `by` (continuous or
-    /// factor) along a column of the dataset.
-    BySmooth {
-        inner: Box<BasisMetadata>,
-        by_col: usize,
-        levels: Option<Vec<u64>>,
-        ordered: bool,
-    },
-    /// Factor-by-smooth (mgcv-style `s(x, by=g, bs="fs"|"sz"|"re")`).
+    /// The marginal B-spline and the levels of a factor smooth
+    /// (`s(x, g, bs="fs"|"sz"|"re")`).
     FactorSmooth {
         continuous_cols: Vec<usize>,
         group_col: usize,
@@ -1654,13 +1645,6 @@ pub enum BasisMetadata {
         degree: usize,
         periodic: Option<(f64, f64, usize)>,
         group_levels: Vec<u64>,
-        flavour: String,
-        /// `true` when the per-level marginal is a cubic regression spline
-        /// (`NaturalCubicRegression` knotspec, mgcv's `bs="sz"` default marginal,
-        /// #1074). Predict-time freeze must then restore a cr knotspec from the
-        /// stored value-knots rather than treating them as a B-spline knot
-        /// vector. Defaults to `false` (B-spline marginal) for backward compat.
-        marginal_is_cr: bool,
     },
 }
 

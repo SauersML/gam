@@ -433,7 +433,6 @@ pub fn shape_tensor_margin_count(basis: &SmoothBasisSpec) -> Option<usize> {
     match basis {
         SmoothBasisSpec::TensorBSpline { spec, .. } => Some(spec.marginalspecs.len()),
         SmoothBasisSpec::ByVariable { inner, .. } => shape_tensor_margin_count(inner),
-        SmoothBasisSpec::BySmooth { smooth, .. } => shape_tensor_margin_count(smooth),
         _ => None,
     }
 }
@@ -582,7 +581,7 @@ pub(super) fn validate_shape_request(term: &SmoothTermSpec) -> Result<(), BasisE
         )))
     };
     match (&term.basis, shape) {
-        (SmoothBasisSpec::ByVariable { .. } | SmoothBasisSpec::BySmooth { .. }, _) => Ok(()),
+        (SmoothBasisSpec::ByVariable { .. }, _) => Ok(()),
         (SmoothBasisSpec::BSpline1D { spec, .. }, ShapeSpec::Joint(_)) => {
             match open_bspline_chart_obstruction(spec) {
                 Some(why) => fail(why.to_string()),
@@ -975,41 +974,6 @@ pub fn tensor_bspline_shape_linear_constraints(
         a,
         b: Array1::zeros(rows),
     }))
-}
-
-/// Replicate a term-local shape realization over the level blocks of a
-/// factor `by=` smooth: coordinate bounds tile, cone rows go block-diagonal,
-/// so every level's curve carries the full constraint independently.
-pub(super) fn replicate_shape_constraints_over_levels(
-    lower_bounds: Option<&Array1<f64>>,
-    linear: Option<&LinearInequalityConstraints>,
-    block_width: usize,
-    levels: usize,
-) -> (Option<Array1<f64>>, Option<LinearInequalityConstraints>) {
-    let bounds = lower_bounds.map(|lb| {
-        let mut tiled = Array1::<f64>::from_elem(block_width * levels, f64::NEG_INFINITY);
-        for level in 0..levels {
-            tiled
-                .slice_mut(s![level * block_width..(level + 1) * block_width])
-                .assign(lb);
-        }
-        tiled
-    });
-    let rows = linear.map(|c| {
-        let m = c.a.nrows();
-        let mut a = Array2::<f64>::zeros((m * levels, block_width * levels));
-        let mut b = Array1::<f64>::zeros(m * levels);
-        for level in 0..levels {
-            a.slice_mut(s![
-                level * m..(level + 1) * m,
-                level * block_width..(level + 1) * block_width
-            ])
-            .assign(&c.a);
-            b.slice_mut(s![level * m..(level + 1) * m]).assign(&c.b);
-        }
-        LinearInequalityConstraints { a, b }
-    });
-    (bounds, rows)
 }
 
 pub(super) fn shape_order_and_sign(shape: ShapeConstraint) -> Option<(usize, f64)> {
@@ -1750,21 +1714,5 @@ mod shape_spec_tests {
             )
             .is_err()
         );
-    }
-
-    #[test]
-    fn factor_level_replication_is_block_diagonal() {
-        let cone = LinearInequalityConstraints {
-            a: array![[-1.0, 1.0, 0.0], [0.0, -1.0, 1.0]],
-            b: Array1::zeros(2),
-        };
-        let lb = array![f64::NEG_INFINITY, 0.0, 0.0];
-        let (bounds, rows) = replicate_shape_constraints_over_levels(Some(&lb), Some(&cone), 3, 2);
-        let bounds = bounds.unwrap();
-        assert_eq!(bounds.slice(s![..3]), lb);
-        assert_eq!(bounds.slice(s![3..]), lb);
-        let rows = rows.unwrap();
-        assert_eq!(rows.a, kron(&Array2::eye(2), &cone.a));
-        assert_eq!(rows.b, Array1::<f64>::zeros(4));
     }
 }

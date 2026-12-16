@@ -30,7 +30,7 @@ use crate::inference::formula_dsl::{
     parsed_term_column_names, strip_quotes,
 };
 use crate::smooth::{
-    BySmoothKind, ByVarKind, ByVariableSpec, FactorSmoothFlavour, FactorSmoothSpec,
+    ByVariableSpec, FactorSmoothFlavour, FactorSmoothSpec,
     LinearCoefficientGeometry, LinearTermSpec, ModelLevel, RandomEffectTermSpec, ShapeSpec,
     SmoothBasisSpec, SmoothTermSpec, TensorBSplineIdentifiability,
     TensorBSplinePenaltyDecomposition, TensorBSplineSpec, TermCollectionSpec,
@@ -400,8 +400,8 @@ fn encoded_levels_for_column(ds: &Dataset, col: ColIdx) -> Vec<(u64, String)> {
 /// ill-conditioned 100-column mean block whose truth-recovery floor (0.111)
 /// no λ could beat, while the same smooth sized for the level's own 100 rows
 /// recovers to ~0.036. Explicit user `centers=`/`k=` bypass the default and
-/// are unaffected. Stripped at the top of `build_smooth_basis` like
-/// `__by_col`, so per-kind option allow-lists never see it.
+/// are unaffected. Stripped at the top of `build_smooth_basis`, so per-kind
+/// option allow-lists never see it.
 const DEFAULT_SIZING_ROWS_OPTION: &str = "__default_sizing_rows";
 
 /// The smallest per-level row count of a categorical by-column: the effective
@@ -678,25 +678,12 @@ pub fn build_termspec(
             } => {
                 let smooth_vars = vars.clone();
                 let by_name = options.get("by").cloned();
-                // `bs="sz"` (sum-to-zero), like `bs="fs"`/`bs="re"`, is a
-                // factor-smooth family handled natively by `build_smooth_basis`'s
-                // fs/sz/re path: it detects the categorical factor among the
-                // variables and emits a `SmoothBasisSpec::FactorSmooth { Sz }`
-                // with the correct single-penalty marginal and modest default
-                // basis. Route sz straight through `build_smooth_basis` rather
-                // than intercepting it into a legacy `FactorSumToZero` envelope
-                // here (which left `sz(fac, x)` mis-typed as `FactorSumToZero`
-                // instead of the expected `FactorSmooth { Sz }`).
                 let cols = smooth_vars
                     .iter()
                     .map(|v| resolve_col(col_map, v))
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut inner_options = options.clone();
                 inner_options.remove("by");
-                // `ordered=` is consumed here (ByVarKind::Factor routing) and
-                // must not propagate to the inner basis builder, which has no
-                // allow-list entry for it and would reject it as an unknown option.
-                inner_options.remove("ordered");
                 // Pop the shape constraint before `build_smooth_basis` runs so
                 // it never reaches the per-kind `validate_known_options`
                 // allow-lists (the constraint is a property of the smooth term,
@@ -747,15 +734,6 @@ pub fn build_termspec(
                     )
                     .map_err(TermBuilderError::invalid_option)?,
                 };
-                // `bs="sz"` deliberately stays typed as `SmoothBasisSpec::FactorSmooth
-                // { Sz }` (#1403, owner-confirmed in #1887): the `FactorSumToZero`
-                // envelope is the *legacy, mis-typed* representation. `build_factor_smooth`
-                // reuses the sum-to-zero construction internally as its single source of
-                // truth for the zero-sum geometry (term_specs.rs) while keeping the
-                // freeze-consistent `FactorSmooth` metadata shape shared by fs/sz/re, so
-                // there is no reason to re-wrap the spec into the legacy envelope here —
-                // doing so (#1981) mis-typed `sz(fac, x)` back to `FactorSumToZero` and
-                // broke the refit/predict freeze path's `(FactorSmooth, …)` metadata match.
                 if let Some(by_name) = by_name {
                     let by_col = resolve_col(col_map, &by_name)?;
                     match ds.column_kinds.get(by_col).copied().ok_or_else(|| {
@@ -811,12 +789,7 @@ pub fn build_termspec(
                                     lenient_unseen: false,
                                 });
                             }
-                            // Unordered factor-by smooths are independent
-                            // level-specific smooths. Preserve that
-                            // term-spec structure explicitly so later
-                            // hierarchy/identifiability passes can see the
-                            // per-level ownership rather than a generic
-                            // BySmooth envelope.
+                            // One independent smooth per level.
                             for (level_bits, level_label) in levels {
                                 smooth_terms.push(SmoothTermSpec {
                                     frozen_parametric_residualization: None,
@@ -824,7 +797,6 @@ pub fn build_termspec(
                                     basis: SmoothBasisSpec::ByVariable {
                                         inner: Box::new(inner_basis.clone()),
                                         by_col,
-                                        kind: BySmoothKind::Level { level_bits },
                                         by: ByVariableSpec::Level {
                                             value_bits: level_bits,
                                             label: level_label,
@@ -860,7 +832,6 @@ pub fn build_termspec(
                                 basis: SmoothBasisSpec::ByVariable {
                                     inner: Box::new(inner_basis),
                                     by_col,
-                                    kind: BySmoothKind::Numeric,
                                     by: ByVariableSpec::Numeric,
                                 },
                                 shape,
@@ -1748,7 +1719,7 @@ pub(crate) fn build_smooth_basis(
     inference_notes: &mut dyn FitNoteSink,
 ) -> Result<SmoothBasisSpec, String> {
     // Strip the internal by-level sizing carrier before any per-kind option
-    // allow-list runs (the `__by_col` pattern): `sizing_rows` feeds every
+    // allow-list runs: `sizing_rows` feeds every
     // n-scaling BASIS DEFAULT below; explicit user counts are untouched.
     let stripped_sizing_options;
     let (options, sizing_rows) = match options.get(DEFAULT_SIZING_ROWS_OPTION) {
@@ -1873,57 +1844,6 @@ pub(crate) fn build_smooth_basis(
             }
         }
     }
-    if let Some(by_name) = options.get("by").cloned() {
-        let by_col = options
-            .get("__by_col")
-            .and_then(|raw| raw.parse::<usize>().ok())
-            .or_else(|| vars.iter().position(|v| v == &by_name).map(|idx| cols[idx]))
-            .ok_or_else(|| format!("unknown by= column '{by_name}'"))?;
-        let mut inner_options = options.clone();
-        inner_options.remove("by");
-        inner_options.remove("__by_col");
-        inner_options.remove("id");
-        // Size the inner basis's n-scaling defaults from the smallest
-        // by-level's rows (see `DEFAULT_SIZING_ROWS_OPTION`); numeric-by
-        // smooths keep pooled sizing.
-        inject_by_level_sizing_rows(&mut inner_options, ds, by_col);
-        let mut inner = build_smooth_basis(
-            kind,
-            vars,
-            cols,
-            &inner_options,
-            ds,
-            inference_notes,
-        )?;
-        // Same rule as the formula path: a continuous by-variable's constant
-        // direction is the by-variable itself, so it stays in the penalised
-        // block unless an explicit `identifiability=` says otherwise.
-        if matches!(ds.column_kinds.get(by_col), Some(ColumnKindTag::Continuous))
-            && !options.contains_key("identifiability")
-        {
-            crate::smooth::keep_constant_in_numeric_by_smooth(&mut inner);
-        }
-        let by_kind = match ds.column_kinds.get(by_col).copied() {
-            Some(ColumnKindTag::Categorical) => ByVarKind::Factor {
-                feature_col: by_col,
-                ordered: option_bool(options, "ordered")?.unwrap_or(false),
-                frozen_levels: None,
-            },
-            Some(ColumnKindTag::Continuous | ColumnKindTag::Binary) => ByVarKind::Numeric {
-                feature_col: by_col,
-            },
-            None => {
-                return Err(format!(
-                    "internal column-kind lookup failed for by='{by_name}'"
-                ));
-            }
-        };
-        return Ok(SmoothBasisSpec::BySmooth {
-            smooth: Box::new(inner),
-            by_kind,
-        });
-    }
-
     let smooth_double_penalty = option_bool(options, "double_penalty")?.unwrap_or(true);
     let type_opt = resolve_smooth_type_name(kind, cols.len(), options);
 
@@ -2070,7 +1990,7 @@ pub(crate) fn build_smooth_basis(
             boundary: OneDimensionalBoundary::Open,
         };
         let flavour = match type_opt.as_str() {
-            "fs" => FactorSmoothFlavour::Fs {},
+            "fs" => FactorSmoothFlavour::Fs,
             "sz" => FactorSmoothFlavour::Sz,
             "re" => FactorSmoothFlavour::Re,
             // Outer `matches!` already restricts to fs/sz/re.
@@ -3426,9 +3346,7 @@ pub fn enable_scale_dimensions(spec: &mut TermCollectionSpec) {
             // construction through their marginals. Enumerated rather than
             // wildcarded so a new basis kind has to answer this question.
             SmoothBasisSpec::ByVariable { .. }
-            | SmoothBasisSpec::FactorSumToZero { .. }
             | SmoothBasisSpec::BSpline1D { .. }
-            | SmoothBasisSpec::BySmooth { .. }
             | SmoothBasisSpec::FactorSmooth { .. }
             | SmoothBasisSpec::ThinPlate { .. }
             | SmoothBasisSpec::Sphere { .. }
@@ -4218,7 +4136,6 @@ pub(crate) const FACTOR_SMOOTH_OPTION_KEYS: &[&str] = &[
     "degree",
     "penalty_order",
     "double_penalty",
-    "ordered",
 ];
 
 /// Options of `bs='re'`, the PARAMETRIC random intercept + slope.
@@ -4229,7 +4146,7 @@ pub(crate) const FACTOR_SMOOTH_OPTION_KEYS: &[&str] = &[
 /// penalty, so none of the basis-shaping keys of
 /// [`FACTOR_SMOOTH_OPTION_KEYS`] can be honoured — and until #2791 all ten of
 /// them were accepted and silently discarded.
-pub(crate) const RANDOM_EFFECT_SMOOTH_OPTION_KEYS: &[&str] = &["bs", "ordered"];
+pub(crate) const RANDOM_EFFECT_SMOOTH_OPTION_KEYS: &[&str] = &["bs"];
 
 /// The keys `bs='re'` refuses with a reason rather than a bare "unknown
 /// option": they are all spelled correctly and all valid on `bs='fs'`, so the
@@ -4265,20 +4182,17 @@ fn validate_random_effect_smooth_options(options: &BTreeMap<String, String>) -> 
 
 pub(crate) const CYCLIC_SMOOTH_OPTION_KEYS: &[&str] = &[
     "bs",
-    "by",
     "k",
     "degree",
     "penalty_order",
     "period",
     "origin",
     "double_penalty",
-    "id",
     "identifiability",
 ];
 
 pub(crate) const BSPLINE_SMOOTH_OPTION_KEYS: &[&str] = &[
     "bs",
-    "by",
     "k",
     "knots",
     "knot_placement",
@@ -4295,30 +4209,25 @@ pub(crate) const BSPLINE_SMOOTH_OPTION_KEYS: &[&str] = &[
     "origin",
     "domain",
     "double_penalty",
-    "id",
     "identifiability",
 ];
 
 pub(crate) const THINPLATE_SMOOTH_OPTION_KEYS: &[&str] = &[
     "bs",
-    "by",
     "length_scale",
     "centers",
     "k",
     "include_intercept",
     "double_penalty",
-    "id",
     "identifiability",
 ];
 
 pub(crate) const SPHERE_SMOOTH_OPTION_KEYS: &[&str] = &[
     "bs",
-    "by",
     "centers",
     "k",
     "penalty_order",
     "double_penalty",
-    "id",
     "method",
     "radians",
     "max_degree",
@@ -4327,17 +4236,14 @@ pub(crate) const SPHERE_SMOOTH_OPTION_KEYS: &[&str] = &[
 
 pub(crate) const CURVATURE_SMOOTH_OPTION_KEYS: &[&str] = &[
     "bs",
-    "by",
     "centers",
     "k",
     "kappa",
     "length_scale",
-    "id",
 ];
 
 pub(crate) const MEASURE_JET_SMOOTH_OPTION_KEYS: &[&str] = &[
     "bs",
-    "by",
     "centers",
     "k",
     "s",
@@ -4347,26 +4253,22 @@ pub(crate) const MEASURE_JET_SMOOTH_OPTION_KEYS: &[&str] = &[
     "double_penalty",
     "multiscale",
     "learn_length_scale",
-    "id",
 ];
 
 pub(crate) const MATERN_SMOOTH_OPTION_KEYS: &[&str] = &[
     "bs",
-    "by",
     "nu",
     "length_scale",
     "centers",
     "k",
     "include_intercept",
     "double_penalty",
-    "id",
     "identifiability",
     "scale_dims",
 ];
 
 pub(crate) const DUCHON_SMOOTH_OPTION_KEYS: &[&str] = &[
     "bs",
-    "by",
     "length_scale",
     "centers",
     "k",
@@ -4378,12 +4280,10 @@ pub(crate) const DUCHON_SMOOTH_OPTION_KEYS: &[&str] = &[
     "period",
     "scale_dims",
     "double_penalty",
-    "id",
 ];
 
 pub(crate) const TENSOR_SMOOTH_OPTION_KEYS: &[&str] = &[
     "bs",
-    "by",
     "k",
     "knot_placement",
     "degree",
@@ -4394,12 +4294,10 @@ pub(crate) const TENSOR_SMOOTH_OPTION_KEYS: &[&str] = &[
     "origin",
     "domain",
     "identifiability",
-    "id",
 ];
 
 pub(crate) const PCA_SMOOTH_OPTION_KEYS: &[&str] = &[
     "bs",
-    "by",
     "k",
     "lazy_path",
     "path",
@@ -4407,19 +4305,14 @@ pub(crate) const PCA_SMOOTH_OPTION_KEYS: &[&str] = &[
     "chunk_size",
     "centered",
     "double_penalty",
-    "id",
 ];
 
 /// Prefix of the engine-injected option namespace. Options the pipeline adds
-/// to a term's option map on the user's behalf — the `by=` column index the
-/// `BySmooth` wrapper resolves (`__by_col`), the secondary-predictor center cap
-/// ([`SECONDARY_CENTER_CAP_OPTION`]) — carry this prefix. They are never typed
+/// to a term's option map on the user's behalf, such as the secondary-predictor
+/// center cap ([`SECONDARY_CENTER_CAP_OPTION`]), carry this prefix. They are never typed
 /// in a formula, so `validate_known_options` does not judge them: that
 /// validator answers "is this USER key spelled right?", and an engine key is
-/// neither a user key nor a member of any one arm's vocabulary. Listing
-/// `__by_col` in every arm's whitelist, and the cap in none, is how a
-/// location-scale `noise_formula` with a `thinplate()` smooth came to refuse on
-/// its own injected option (gam#2781 tightened the whitelists).
+/// neither a user key nor a member of any one arm's vocabulary.
 pub(crate) const ENGINE_OPTION_PREFIX: &str = "__";
 
 /// Whether `key` belongs to the engine-injected option namespace.
@@ -4465,7 +4358,10 @@ pub(crate) fn validate_known_options(
             return Err(TermBuilderError::invalid_option(format!(
                 "{term_name}() does not accept option `{key}`{hint}. Valid options: [{}]",
                 {
+                    // `by=` belongs to the term and is taken off before the
+                    // basis reads its own options.
                     let mut sorted = known.to_vec();
+                    sorted.push("by");
                     sorted.sort_unstable();
                     sorted.join(", ")
                 }

@@ -2977,20 +2977,6 @@ pub(crate) fn cubic_regression_function_gram(
     piecewise_polynomial_function_gram(&knots.to_vec(), 4, &mut |pts| Ok(cr.design(pts)))
 }
 
-/// Exact slope energy `D₁ = ∫ b'(x) b'(x)ᵀ dx` of the natural cubic regression
-/// basis over its knot range, the same range [`cubic_regression_function_gram`]
-/// integrates over.
-pub(crate) fn cubic_regression_slope_energy(
-    knots: &Array1<f64>,
-) -> Result<Array2<f64>, BasisError> {
-    let cr = CubicRegressionBasis::new(knots.clone())?;
-    // The derivative of a cubic is quadratic, so the integrand has degree four on
-    // each span, exactly integrated by three Gauss–Legendre points.
-    piecewise_polynomial_function_gram(&knots.to_vec(), 3, &mut |pts| {
-        cr.interior_derivative_design(pts)
-    })
-}
-
 /// Exact L² Gram of a periodic cardinal B-spline basis over one full period.
 pub(crate) fn periodic_bspline_function_gram(
     start: f64,

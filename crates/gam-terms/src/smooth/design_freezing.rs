@@ -29,9 +29,8 @@ use crate::basis::{
 /// eigen-truncation, identifiability constraint) on the prediction rows.
 ///
 /// This is the SINGLE source of truth for freezing, shared by stand-alone
-/// terms and by `by=`-wrapped / factor-sum-to-zero inner smooths. The wrapper
-/// arms recurse into this same function, so every inner basis kind is frozen
-/// with identical logic. A previous split implementation froze only B-spline
+/// terms and by the inner smooth of a `by=` term, which recurses into this same
+/// function, so every inner basis kind is frozen with identical logic. A previous split implementation froze only B-spline
 /// inners, leaving spatial inner bases (`bs='tps'`/`matern`/`duchon`/`sos`)
 /// unfrozen and recomputed on the prediction grid (#704).
 fn freeze_smooth_basis_from_metadata(
@@ -40,8 +39,7 @@ fn freeze_smooth_basis_from_metadata(
     term_name: &str,
 ) -> Result<(), EstimationError> {
     match (&mut *basis, metadata) {
-        (SmoothBasisSpec::ByVariable { inner, .. }, meta)
-        | (SmoothBasisSpec::FactorSumToZero { inner, .. }, meta) => {
+        (SmoothBasisSpec::ByVariable { inner, .. }, meta) => {
             freeze_smooth_basis_from_metadata(inner, meta, term_name)?;
         }
         (
@@ -130,7 +128,7 @@ fn freeze_smooth_basis_from_metadata(
         ) => {
             s.center_strategy = crate::basis::CenterStrategy::UserProvided(centers.clone());
             // Original units, replayed verbatim: the next build runs this spec
-            // back through `normalize_euclidean_frame`, which re-applies the
+            // back through `standardize_euclidean_frame`, which re-applies the
             // standardization. The tag names which side of that we are on.
             s.length_scale = length_scale.original_value();
             s.identifiability = match identifiability_transform {
@@ -541,29 +539,16 @@ fn freeze_smooth_basis_from_metadata(
                 degree,
                 periodic,
                 group_levels,
-                marginal_is_cr,
                 ..
             },
         ) => {
-            s.marginal.knotspec = if *marginal_is_cr {
-                // A cubic regression spline marginal (mgcv's `bs="sz"` default,
-                // #1074) stores its `k` value-knots, not a B-spline knot vector.
-                // Restore the cr knotspec so the predict-time rebuild replays the
-                // SAME marginal instead of misreading the value-knots as a
-                // B-spline knot vector.
-                BSplineKnotSpec::NaturalCubicRegression {
-                    knots: knots.clone(),
-                }
-            } else {
-                periodic
-                    .map(
-                        |(domain_start, period, num_basis)| BSplineKnotSpec::PeriodicUniform {
-                            data_range: (domain_start, domain_start + period),
-                            num_basis,
-                            adaptive: false,
-                        },
-                    )
-                    .unwrap_or_else(|| BSplineKnotSpec::Provided(knots.clone()))
+            s.marginal.knotspec = match *periodic {
+                Some((domain_start, period, num_basis)) => BSplineKnotSpec::PeriodicUniform {
+                    data_range: (domain_start, domain_start + period),
+                    num_basis,
+                    adaptive: false,
+                },
+                None => BSplineKnotSpec::Provided(knots.clone()),
             };
             // Restore the FROZEN marginal degree (#555 predict-replay). With
             // a `Provided(knots)` knotspec the per-margin basis count is
@@ -571,8 +556,7 @@ fn freeze_smooth_basis_from_metadata(
             // lowered the marginal degree (small per-group n: cubic →
             // quadratic/linear), rebuilding with the original spec degree
             // would yield a different per-level `p` and corrupt the
-            // block-diagonal replay. Mirror the sibling BySmooth arm, which
-            // restores `inner.degree = *degree` for exactly this reason.
+            // block-diagonal replay.
             s.marginal.degree = *degree;
             s.group_frozen_levels = Some(group_levels.clone());
         }
@@ -604,63 +588,6 @@ fn freeze_smooth_basis_from_metadata(
             *center_mean = fitted_mean.clone();
             *pca_basis_path = fitted_path.clone();
             *chunk_size = *fitted_chunk_size;
-        }
-        (
-            SmoothBasisSpec::BySmooth { smooth, by_kind },
-            BasisMetadata::FactorSmooth {
-                knots,
-                degree,
-                periodic,
-                group_levels,
-                ..
-            },
-        ) => {
-            if let ByVarKind::Factor { frozen_levels, .. } = by_kind {
-                *frozen_levels = Some(group_levels.clone());
-            }
-            if let SmoothBasisSpec::BSpline1D { spec: inner, .. } = smooth.as_mut() {
-                // Issue #340: FactorSmooth metadata records the per-axis
-                // spline degree directly (not optional); reflect it on
-                // the inner spec so reload sees a self-consistent
-                // (degree, knots) pair after fit-time auto-shrink.
-                inner.degree = *degree;
-                inner.knotspec = periodic
-                    .map(
-                        |(domain_start, period, num_basis)| BSplineKnotSpec::PeriodicUniform {
-                            data_range: (domain_start, domain_start + period),
-                            num_basis,
-                            adaptive: false,
-                        },
-                    )
-                    .unwrap_or_else(|| BSplineKnotSpec::Provided(knots.clone()));
-                inner.identifiability = BSplineIdentifiability::None;
-            }
-        }
-        (
-            SmoothBasisSpec::BySmooth { smooth, by_kind },
-            BasisMetadata::BySmooth { inner, levels, .. },
-        ) => {
-            // A `by=` smooth whose metadata is wrapped in `BySmooth`:
-            // restore the frozen grouping levels, then recurse so the inner
-            // basis is frozen with EXACTLY the same logic used for a
-            // stand-alone term.
-            if let ByVarKind::Factor { frozen_levels, .. } = by_kind
-                && let Some(levels) = levels
-            {
-                *frozen_levels = Some(levels.clone());
-            }
-            freeze_smooth_basis_from_metadata(smooth, inner, term_name)?;
-        }
-        (SmoothBasisSpec::BySmooth { smooth, .. }, metadata) => {
-            // `by=` wrapper carrying the inner basis metadata directly
-            // (numeric `by`, or a factor `by` lowered to one gated block).
-            // Recurse so a spatial inner basis (thin-plate, Matern, Duchon,
-            // sphere, tensor, …) is frozen identically to a stand-alone
-            // term. Previously only a B-spline inner was frozen here, so a
-            // `s(x, by=g, bs='tps')` smooth left its data-dependent kernel
-            // and eigen-truncation to be recomputed on the prediction grid,
-            // crashing the predict-time design rebuild (#704).
-            freeze_smooth_basis_from_metadata(smooth, metadata, term_name)?;
         }
         _ => {
             crate::bail_invalid_estim!(
@@ -747,7 +674,7 @@ pub fn freeze_term_collection_from_design(
         // metadata; they persist it as an unabsorbed chart below instead.
         let absorbs_collection_chart = !matches!(
             &term.basis,
-            SmoothBasisSpec::FactorSumToZero { .. } | SmoothBasisSpec::FactorSmooth { .. }
+            SmoothBasisSpec::FactorSmooth { .. }
         );
         match fitted.collection_gauge.as_ref() {
             Some(gauge) if absorbs_collection_chart => {
@@ -792,10 +719,6 @@ pub fn freeze_term_collection_from_design(
         // longer match it.
         if let Some(z) = fitted.unabsorbed_global_orthogonality.as_ref() {
             match &mut term.basis {
-                SmoothBasisSpec::FactorSumToZero {
-                    frozen_global_orthogonality,
-                    ..
-                } => *frozen_global_orthogonality = Some(z.clone()),
                 SmoothBasisSpec::FactorSmooth { spec } => {
                     spec.frozen_global_orthogonality = Some(z.clone());
                 }

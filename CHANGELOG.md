@@ -48,7 +48,8 @@
   The values of `identifiability=` and `knot_placement=` have one name each too, and an error for
   an unknown value lists the valid ones. `curv()` no longer takes `double_penalty=`, which had no
   effect.
-  `bc=` is refused on `te()`, where it only ever marked a margin as periodic or did nothing.
+  `bc=` is refused on `te()`, where it only ever marked a margin as periodic or did nothing. `id=` and
+  `ordered=` are refused too: both were accepted and ignored.
 
 - **A three-way interaction no longer depends on the names of the factor levels.** In
   `x + g + h + x:g:h` each factor dropped its first level because the main effects were present, so

@@ -530,10 +530,8 @@ pub fn term_collection_has_nonzero_anchor(spec: &TermCollectionSpec) -> bool {
 
 fn smooth_basis_has_nonzero_anchor(basis: &SmoothBasisSpec) -> bool {
     match basis {
-        SmoothBasisSpec::ByVariable { inner, .. }
-        | SmoothBasisSpec::FactorSumToZero { inner, .. } => smooth_basis_has_nonzero_anchor(inner),
+        SmoothBasisSpec::ByVariable { inner, .. } => smooth_basis_has_nonzero_anchor(inner),
         SmoothBasisSpec::BSpline1D { spec, .. } => spec.boundary_conditions.has_nonzero_anchor(),
-        SmoothBasisSpec::BySmooth { smooth, .. } => smooth_basis_has_nonzero_anchor(smooth),
         SmoothBasisSpec::TensorBSpline { spec, .. } => spec
             .marginalspecs
             .iter()
@@ -553,14 +551,12 @@ fn smooth_basis_has_nonzero_anchor(basis: &SmoothBasisSpec) -> bool {
 
 fn smooth_basis_has_anchored_bspline(basis: &SmoothBasisSpec) -> bool {
     match basis {
-        SmoothBasisSpec::ByVariable { inner, .. }
-        | SmoothBasisSpec::FactorSumToZero { inner, .. } => {
+        SmoothBasisSpec::ByVariable { inner, .. } => {
             smooth_basis_has_anchored_bspline(inner)
         }
         SmoothBasisSpec::BSpline1D { spec, .. } => {
             bspline_conditions_have_anchor(&spec.boundary_conditions)
         }
-        SmoothBasisSpec::BySmooth { smooth, .. } => smooth_basis_has_anchored_bspline(smooth),
         SmoothBasisSpec::TensorBSpline { spec, .. } => spec
             .marginalspecs
             .iter()
@@ -1044,7 +1040,7 @@ fn smooth_term_first_derivative_block(
                 "analytic average-derivative design only supports non-periodic 1-D B-spline \
                  smooths over the differentiated covariate; term '{}' uses unsupported basis {}",
                 termspec.name,
-                smooth_basis_kind_label(other)
+                other.structural_kind()
             )));
         }
     };
@@ -1279,26 +1275,6 @@ fn constraint_block_first_derivative(
     Ok(out)
 }
 
-/// Short human-readable label for a smooth basis variant, used only in the
-/// unsupported-basis error of the analytic average-derivative design.
-fn smooth_basis_kind_label(basis: &SmoothBasisSpec) -> &'static str {
-    match basis {
-        SmoothBasisSpec::BSpline1D { .. } => "BSpline1D",
-        SmoothBasisSpec::TensorBSpline { .. } => "TensorBSpline",
-        SmoothBasisSpec::ByVariable { .. } => "ByVariable",
-        SmoothBasisSpec::FactorSumToZero { .. } => "FactorSumToZero",
-        SmoothBasisSpec::FactorSmooth { .. } => "FactorSmooth",
-        SmoothBasisSpec::BySmooth { .. } => "BySmooth",
-        SmoothBasisSpec::ThinPlate { .. } => "ThinPlate",
-        SmoothBasisSpec::Duchon { .. } => "Duchon",
-        SmoothBasisSpec::Matern { .. } => "Matern",
-        SmoothBasisSpec::Sphere { .. } => "Sphere",
-        SmoothBasisSpec::ConstantCurvature { .. } => "ConstantCurvature",
-        SmoothBasisSpec::MeasureJet { .. } => "MeasureJet",
-        SmoothBasisSpec::Pca { .. } => "Pca",
-    }
-}
-
 /// How one smooth's realized design is made orthogonal to its constraint block.
 ///
 /// The two arms are not a preference. A DELETION costs one coefficient direction
@@ -1395,9 +1371,6 @@ fn basis_local_identifiability_transform(metadata: &BasisMetadata) -> Option<Arr
             constraint_transform,
             ..
         } => constraint_transform.clone(),
-        // A `by=` wrapper keeps its inner basis's chart, in the slot
-        // `with_identifiability_transform` composes into.
-        BasisMetadata::BySmooth { inner, .. } => basis_local_identifiability_transform(inner),
         BasisMetadata::Pca { .. }
         | BasisMetadata::SphereHarmonics { .. }
         | BasisMetadata::FactorSmooth { .. } => None,
@@ -2576,7 +2549,7 @@ fn apply_global_smooth_identifiability(
         // the chart its penalties live in.
         let absorbs_realized_transform = !matches!(
             &termspec.basis,
-            SmoothBasisSpec::FactorSumToZero { .. } | SmoothBasisSpec::FactorSmooth { .. }
+            SmoothBasisSpec::FactorSmooth { .. }
         );
         let placed_metadata = if absorbs_realized_transform {
             with_identifiability_transform(&term.metadata, realized_transform.as_ref())?
@@ -2647,21 +2620,11 @@ fn apply_global_smooth_identifiability(
         // metadata, so it is exported on the term instead and persisted onto
         // the spec by `freeze_term_collection_from_design` (#978):
         //
-        // - Block-replicated factor smooths (`bs="sz"` → `FactorSumToZero`)
-        //   carry PER-MARGINAL metadata (predict rebuilds the single inner
-        //   marginal then re-stacks the `L-1` sum-to-zero deviation blocks).
-        //   The realized transform lives in the FULL `p·(L-1)`-column design
-        //   space, so it cannot be folded into the per-marginal metadata (the
-        //   dimensions don't compose; folding it in both crashed basis
-        //   generation and would double-count `Q` on rebuild, #700). The raw
-        //   design builder reapplies `Q` deterministically at predict time, so
-        //   only the global-orthogonality `Z` (post-`Q` chart) is exported.
-        //
-        // - `FactorSmooth` (`fs`/`re`) metadata has no transform slot at all
-        //   (its `with_identifiability_transform` arm rejects one). Like `sz`,
-        //   any stage-2 joint-null `Q` is recomputed by the raw builder on
-        //   rebuild (and is typically absent: `fs` penalties are full-rank),
-        //   so the exported chart is likewise the post-`Q` `Z` alone.
+        // A `FactorSmooth` carries the metadata of its MARGINAL: predict rebuilds
+        // the marginal and re-stacks the level blocks. The realized transform
+        // lives in the full stacked column space, so it has no place in that
+        // metadata (#700). The raw builder recomputes `Q` on rebuild, so only
+        // the post-`Q` chart `Z` is exported.
         //
         // Without this export the overlap residualization of
         // `s(x) + s(g, x, bs=sz)` / `s(x) + fs(x, g)` was silently dropped:
@@ -3078,10 +3041,6 @@ fn frozen_parametric_residualization(
 /// the (new) rows.
 fn frozen_global_orthogonality(termspec: &SmoothTermSpec) -> Option<&Array2<f64>> {
     match &termspec.basis {
-        SmoothBasisSpec::FactorSumToZero {
-            frozen_global_orthogonality,
-            ..
-        } => frozen_global_orthogonality.as_ref(),
         SmoothBasisSpec::FactorSmooth { spec } => spec.frozen_global_orthogonality.as_ref(),
         _ => None,
     }
@@ -3396,21 +3355,11 @@ fn maybe_smooth_identifiability_transform(
 /// `skip_global_transform` regardless.
 fn smooth_requires_parametric_orthogonality(termspec: &SmoothTermSpec) -> bool {
     match &termspec.basis {
-        SmoothBasisSpec::ByVariable { inner, .. }
-        | SmoothBasisSpec::FactorSumToZero { inner, .. } => {
+        SmoothBasisSpec::ByVariable { inner, .. } => {
             smooth_requires_parametric_orthogonality(&SmoothTermSpec {
                 frozen_parametric_residualization: None,
                 name: termspec.name.clone(),
                 basis: (**inner).clone(),
-                shape: termspec.shape.clone(),
-                joint_null_rotation: None,
-            })
-        }
-        SmoothBasisSpec::BySmooth { smooth, .. } => {
-            smooth_requires_parametric_orthogonality(&SmoothTermSpec {
-                frozen_parametric_residualization: None,
-                name: termspec.name.clone(),
-                basis: (**smooth).clone(),
                 shape: termspec.shape.clone(),
                 joint_null_rotation: None,
             })
@@ -3722,17 +3671,6 @@ fn map_identifiability_transform(
             is_cr: is_cr.clone(),
             identifiability_transform: chart(identifiability_transform.as_ref())?,
         }),
-        BasisMetadata::BySmooth {
-            inner,
-            by_col,
-            levels,
-            ordered,
-        } => Ok(BasisMetadata::BySmooth {
-            inner: Box::new(map_identifiability_transform(inner, chart)?),
-            by_col: *by_col,
-            levels: levels.clone(),
-            ordered: *ordered,
-        }),
         BasisMetadata::FactorSmooth {
             continuous_cols,
             group_col,
@@ -3740,8 +3678,6 @@ fn map_identifiability_transform(
             degree,
             periodic,
             group_levels,
-            flavour,
-            marginal_is_cr,
         } => {
             // Factor-smooth metadata has no transform slot; the global pass
             // exports its transform via `SmoothTerm::unabsorbed_global_orthogonality`
@@ -3762,8 +3698,6 @@ fn map_identifiability_transform(
                 degree: *degree,
                 periodic: *periodic,
                 group_levels: group_levels.clone(),
-                flavour: flavour.clone(),
-                marginal_is_cr: *marginal_is_cr,
             })
         }
         BasisMetadata::Pca {

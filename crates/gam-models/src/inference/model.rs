@@ -2887,7 +2887,7 @@ impl FittedFamily {
 }
 
 /// The grouping column of a random-slope factor smooth (`s(x, g, bs="re")`),
-/// unwrapped through `by=`/sum-to-zero wrappers (#2365). `None` for every
+/// unwrapped through a `by=` (#2365). `None` for every
 /// other basis: only the `Re` flavour is a genuine random effect under the
 /// held-out-group contract — `fs`/`sz` estimate a per-level deviation
 /// function, so an unseen level has no zero-deviation population fallback and
@@ -2898,17 +2898,14 @@ fn re_factor_smooth_group_col(basis: &gam_terms::smooth::SmoothBasisSpec) -> Opt
         SmoothBasisSpec::FactorSmooth { spec } => {
             matches!(spec.flavour, FactorSmoothFlavour::Re).then_some(spec.group_col)
         }
-        SmoothBasisSpec::ByVariable { inner, .. }
-        | SmoothBasisSpec::FactorSumToZero { inner, .. } => re_factor_smooth_group_col(inner),
-        SmoothBasisSpec::BySmooth { smooth, .. } => re_factor_smooth_group_col(smooth),
+        SmoothBasisSpec::ByVariable { inner, .. } => re_factor_smooth_group_col(inner),
         _ => None,
     }
 }
 
 /// Collect the factor columns a smooth basis estimates a per-level CURVE for:
 /// a factor `by=` level smooth (`s(x, by=g)`, stored as one `ByVariable`
-/// `Level` term per level, or as a `BySmooth` `Factor`), a sum-to-zero factor
-/// smooth, and the `fs`/`sz` factor smooths. None of them has a population
+/// `Level` term per level) and the `fs`/`sz` factor smooths. None of them has a population
 /// curve that an unseen level could fall back to. The `by=` level gate reads
 /// an out-of-vocabulary code as "no level matches", so the row's curve would be
 /// silently zero; the `fs`/`sz` operators refuse such a row. Either way the
@@ -2919,7 +2916,7 @@ fn collect_per_level_curve_group_cols(
     basis: &gam_terms::smooth::SmoothBasisSpec,
     out: &mut HashSet<usize>,
 ) {
-    use gam_terms::smooth::{ByVarKind, ByVariableSpec, FactorSmoothFlavour, SmoothBasisSpec};
+    use gam_terms::smooth::{ByVariableSpec, FactorSmoothFlavour, SmoothBasisSpec};
     match basis {
         SmoothBasisSpec::ByVariable {
             inner, by_col, by, ..
@@ -2928,16 +2925,6 @@ fn collect_per_level_curve_group_cols(
                 out.insert(*by_col);
             }
             collect_per_level_curve_group_cols(inner, out);
-        }
-        SmoothBasisSpec::FactorSumToZero { inner, by_col, .. } => {
-            out.insert(*by_col);
-            collect_per_level_curve_group_cols(inner, out);
-        }
-        SmoothBasisSpec::BySmooth { smooth, by_kind } => {
-            if let ByVarKind::Factor { feature_col, .. } = by_kind {
-                out.insert(*feature_col);
-            }
-            collect_per_level_curve_group_cols(smooth, out);
         }
         SmoothBasisSpec::FactorSmooth { spec } => {
             if !matches!(spec.flavour, FactorSmoothFlavour::Re) {
@@ -3008,12 +2995,8 @@ fn collect_smooth_extrapolation_axes(
             }
         }
         // Wrappers delegate to the inner smooth they modulate / replicate.
-        SmoothBasisSpec::ByVariable { inner, .. }
-        | SmoothBasisSpec::FactorSumToZero { inner, .. } => {
+        SmoothBasisSpec::ByVariable { inner, .. } => {
             collect_smooth_extrapolation_axes(inner, n_training_headers, out)
-        }
-        SmoothBasisSpec::BySmooth { smooth, .. } => {
-            collect_smooth_extrapolation_axes(smooth, n_training_headers, out)
         }
         // Sphere: latitude is clipped to manifold bounds, longitude is periodic —
         // both handled elsewhere with non-plateau semantics. Pca: no extrapolation
@@ -3049,28 +3032,12 @@ fn collect_by_variable_numeric_axes(
     n_training_headers: usize,
     out: &mut std::collections::HashSet<usize>,
 ) {
-    use gam_terms::smooth::{BySmoothKind, ByVarKind, SmoothBasisSpec};
+    use gam_terms::smooth::{ByVariableSpec, SmoothBasisSpec};
     match basis {
-        SmoothBasisSpec::ByVariable {
-            inner,
-            by_col,
-            kind,
-            ..
-        } => {
-            if matches!(kind, BySmoothKind::Numeric) && *by_col < n_training_headers {
+        SmoothBasisSpec::ByVariable { inner, by_col, by } => {
+            if matches!(by, ByVariableSpec::Numeric) && *by_col < n_training_headers {
                 out.insert(*by_col);
             }
-            collect_by_variable_numeric_axes(inner, n_training_headers, out);
-        }
-        SmoothBasisSpec::BySmooth { smooth, by_kind } => {
-            if let ByVarKind::Numeric { feature_col } = by_kind
-                && *feature_col < n_training_headers
-            {
-                out.insert(*feature_col);
-            }
-            collect_by_variable_numeric_axes(smooth, n_training_headers, out);
-        }
-        SmoothBasisSpec::FactorSumToZero { inner, .. } => {
             collect_by_variable_numeric_axes(inner, n_training_headers, out);
         }
         // Leaf bases: they carry no wrapped inner spec and no `by=` column, so
@@ -3138,12 +3105,8 @@ fn collect_periodic_axes(
                 }
             }
         }
-        SmoothBasisSpec::ByVariable { inner, .. }
-        | SmoothBasisSpec::FactorSumToZero { inner, .. } => {
+        SmoothBasisSpec::ByVariable { inner, .. } => {
             collect_periodic_axes(inner, n_training_headers, out)
-        }
-        SmoothBasisSpec::BySmooth { smooth, .. } => {
-            collect_periodic_axes(smooth, n_training_headers, out)
         }
         // Leaf bases with no wrap-around coordinate. Enumerated rather than
         // wildcarded so a newly added periodic basis breaks this match instead
@@ -3181,12 +3144,8 @@ fn collect_sphere_latitude_bounds(
                 out.insert(lat_col, (-bound, bound));
             }
         }
-        SmoothBasisSpec::ByVariable { inner, .. }
-        | SmoothBasisSpec::FactorSumToZero { inner, .. } => {
+        SmoothBasisSpec::ByVariable { inner, .. } => {
             collect_sphere_latitude_bounds(inner, n_training_headers, out)
-        }
-        SmoothBasisSpec::BySmooth { smooth, .. } => {
-            collect_sphere_latitude_bounds(smooth, n_training_headers, out)
         }
         SmoothBasisSpec::BSpline1D { .. }
         | SmoothBasisSpec::TensorBSpline { .. }
@@ -7067,7 +7026,9 @@ mod tests {
     #[test]
     fn axis_clip_treats_noise_and_by_wrapped_sphere_like_a_mean_sphere() {
         use gam_terms::basis::SphericalSplineBasisSpec;
-        use gam_terms::smooth::{ByVarKind, ShapeConstraint, SmoothBasisSpec, SmoothTermSpec};
+        use gam_terms::smooth::{
+            ByVariableSpec, ShapeConstraint, SmoothBasisSpec, SmoothTermSpec,
+        };
         let sphere = SmoothBasisSpec::Sphere {
             feature_cols: vec![0, 1],
             spec: SphericalSplineBasisSpec::default(),
@@ -7113,9 +7074,10 @@ mod tests {
         let mut noise_surface = base.clone();
         noise_surface.resolved_termspec_noise = Some(single_smooth(sphere.clone()));
         let mut by_wrapped = base;
-        by_wrapped.resolved_termspec = Some(single_smooth(SmoothBasisSpec::BySmooth {
-            smooth: Box::new(sphere),
-            by_kind: ByVarKind::Numeric { feature_col: 2 },
+        by_wrapped.resolved_termspec = Some(single_smooth(SmoothBasisSpec::ByVariable {
+            inner: Box::new(sphere),
+            by_col: 2,
+            by: ByVariableSpec::Numeric,
         }));
 
         for (label, payload) in [
@@ -7287,8 +7249,7 @@ mod tests {
         use gam_data::{UnseenCategoryPolicy, encode_recordswith_schema};
         use gam_terms::basis::SphericalSplineBasisSpec;
         use gam_terms::smooth::{
-            BySmoothKind, ByVarKind, ByVariableSpec, RandomEffectTermSpec, ShapeConstraint,
-            SmoothBasisSpec, SmoothTermSpec,
+            ByVariableSpec, RandomEffectTermSpec, ShapeConstraint, SmoothBasisSpec, SmoothTermSpec,
         };
         let headers = ["x", "g", "h"];
         let levels = vec!["a".to_string(), "b".to_string(), "c".to_string()];
@@ -7315,9 +7276,6 @@ mod tests {
         let level_curve = |by_col: usize| SmoothBasisSpec::ByVariable {
             inner: Box::new(inner.clone()),
             by_col,
-            kind: BySmoothKind::Level {
-                level_bits: 0.0_f64.to_bits(),
-            },
             by: ByVariableSpec::Level {
                 value_bits: 0.0_f64.to_bits(),
                 label: "a".to_string(),
@@ -7367,32 +7325,17 @@ mod tests {
             )
         };
 
-        for (label, curve) in [
-            ("by=g level smooth", level_curve(1)),
-            (
-                "BySmooth factor by=g",
-                SmoothBasisSpec::BySmooth {
-                    smooth: Box::new(inner.clone()),
-                    by_kind: ByVarKind::Factor {
-                        feature_col: 1,
-                        frozen_levels: None,
-                        ordered: false,
-                    },
-                },
-            ),
-        ] {
-            let model = model_with(curve);
-            assert!(
-                !model.random_effect_group_columns().contains("g"),
-                "{label}: g carries per-level curves, so it must not be lenient"
-            );
-            let err = encode_unseen_g(&model)
-                .expect_err("an unseen g must be refused when g carries per-level curves");
-            assert!(
-                err.contains("unseen level"),
-                "{label}: expected an unseen-level schema mismatch, got: {err}"
-            );
-        }
+        let model = model_with(level_curve(1));
+        assert!(
+            !model.random_effect_group_columns().contains("g"),
+            "g carries per-level curves, so it must not be lenient"
+        );
+        let err = encode_unseen_g(&model)
+            .expect_err("an unseen g must be refused when g carries per-level curves");
+        assert!(
+            err.contains("unseen level"),
+            "expected an unseen-level schema mismatch, got: {err}"
+        );
 
         let model = model_with(level_curve(2));
         assert!(

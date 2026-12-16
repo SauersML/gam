@@ -4,58 +4,33 @@ use crate::basis::{
     SphericalSplineIdentifiability,
 };
 
-use super::{
-    ByVarKind, FactorSmoothFlavour, SmoothBasisSpec, SmoothTermSpec, TensorBSplineIdentifiability,
-};
+use super::{FactorSmoothFlavour, SmoothBasisSpec, SmoothTermSpec, TensorBSplineIdentifiability};
 
 use std::collections::BTreeSet;
 
-fn smooth_basis_feature_cols(basis: &SmoothBasisSpec) -> Vec<usize> {
-    match basis {
-        SmoothBasisSpec::ByVariable { inner, by_col, .. }
-        | SmoothBasisSpec::FactorSumToZero { inner, by_col, .. } => {
-            let mut cols = smooth_basis_feature_cols(inner);
-            cols.push(*by_col);
-            cols.sort_unstable();
-            cols.dedup();
-            cols
-        }
-        SmoothBasisSpec::BySmooth { smooth, .. } => smooth_basis_feature_cols(smooth),
-        SmoothBasisSpec::BSpline1D { feature_col, .. } => vec![*feature_col],
-        SmoothBasisSpec::ThinPlate { feature_cols, .. }
-        | SmoothBasisSpec::Sphere { feature_cols, .. }
-        | SmoothBasisSpec::ConstantCurvature { feature_cols, .. }
-        | SmoothBasisSpec::Matern { feature_cols, .. }
-        | SmoothBasisSpec::MeasureJet { feature_cols, .. }
-        | SmoothBasisSpec::Duchon { feature_cols, .. }
-        | SmoothBasisSpec::Pca { feature_cols, .. }
-        | SmoothBasisSpec::TensorBSpline { feature_cols, .. } => feature_cols.clone(),
-        SmoothBasisSpec::FactorSmooth { spec } => {
-            let mut cols = spec.continuous_cols.clone();
-            cols.push(spec.group_col);
-            cols.sort_unstable();
-            cols.dedup();
-            cols
-        }
-    }
-}
-
+/// Every column the smooth reads: its covariates and, in column order with
+/// them, its `by=` or grouping column.
 pub fn smooth_term_feature_cols(term: &SmoothTermSpec) -> Vec<usize> {
-    smooth_basis_feature_cols(&term.basis)
+    let mut cols = term.basis.structural_feature_cols();
+    let covariates = cols.len();
+    let mut basis = &term.basis;
+    while let SmoothBasisSpec::ByVariable { inner, by_col, .. } = basis {
+        cols.push(*by_col);
+        basis = inner;
+    }
+    if let SmoothBasisSpec::FactorSmooth { spec } = basis {
+        cols.push(spec.group_col);
+    }
+    if cols.len() > covariates {
+        cols.sort_unstable();
+        cols.dedup();
+    }
+    cols
 }
 
-fn smooth_basis_family_rank(term: &SmoothTermSpec) -> u8 {
-    match &term.basis {
-        SmoothBasisSpec::ByVariable { inner, .. }
-        | SmoothBasisSpec::FactorSumToZero { inner, .. } => {
-            smooth_basis_family_rank(&SmoothTermSpec {
-                frozen_parametric_residualization: None,
-                name: term.name.clone(),
-                basis: (**inner).clone(),
-                shape: term.shape.clone(),
-                joint_null_rotation: None,
-            })
-        }
+fn smooth_basis_family_rank(basis: &SmoothBasisSpec) -> u8 {
+    match basis {
+        SmoothBasisSpec::ByVariable { inner, .. } => smooth_basis_family_rank(inner),
         SmoothBasisSpec::BSpline1D { .. } => 0,
         SmoothBasisSpec::TensorBSpline { .. } => 1,
         SmoothBasisSpec::ThinPlate { .. } => 2,
@@ -65,29 +40,17 @@ fn smooth_basis_family_rank(term: &SmoothTermSpec) -> u8 {
         SmoothBasisSpec::Pca { .. } => 6,
         SmoothBasisSpec::ConstantCurvature { .. } => 8,
         SmoothBasisSpec::MeasureJet { .. } => 9,
-        SmoothBasisSpec::BySmooth { smooth, .. } => smooth_basis_family_rank(&SmoothTermSpec {
-            frozen_parametric_residualization: None,
-            name: term.name.clone(),
-            basis: (**smooth).clone(),
-            shape: term.shape.clone(),
-            joint_null_rotation: None,
-        }),
         SmoothBasisSpec::FactorSmooth { .. } => 7,
     }
 }
 
 pub(crate) fn smooth_has_frozen_identifiability(term: &SmoothTermSpec) -> bool {
-    match &term.basis {
-        SmoothBasisSpec::ByVariable { inner, .. }
-        | SmoothBasisSpec::FactorSumToZero { inner, .. } => {
-            smooth_has_frozen_identifiability(&SmoothTermSpec {
-                frozen_parametric_residualization: None,
-                name: term.name.clone(),
-                basis: (**inner).clone(),
-                shape: term.shape.clone(),
-                joint_null_rotation: None,
-            })
-        }
+    basis_has_frozen_identifiability(&term.basis)
+}
+
+fn basis_has_frozen_identifiability(basis: &SmoothBasisSpec) -> bool {
+    match basis {
+        SmoothBasisSpec::ByVariable { inner, .. } => basis_has_frozen_identifiability(inner),
         SmoothBasisSpec::BSpline1D { spec, .. } => {
             matches!(
                 spec.identifiability,
@@ -123,10 +86,6 @@ pub(crate) fn smooth_has_frozen_identifiability(term: &SmoothTermSpec) -> bool {
             spec.identifiability,
             MaternIdentifiability::FrozenTransform { .. }
         ),
-        SmoothBasisSpec::BySmooth { by_kind, .. } => match by_kind {
-            ByVarKind::Factor { frozen_levels, .. } => frozen_levels.is_some(),
-            ByVarKind::Numeric { .. } => true,
-        },
         SmoothBasisSpec::FactorSmooth { spec } => spec.group_frozen_levels.is_some(),
         SmoothBasisSpec::Duchon { spec, .. } => matches!(
             spec.identifiability,
@@ -157,7 +116,7 @@ fn compare_smooth_ownership_priority(
         .len()
         .cmp(&rhs_cols.len())
         .then_with(|| lhs_cols.cmp(&rhs_cols))
-        .then_with(|| smooth_basis_family_rank(lhs).cmp(&smooth_basis_family_rank(rhs)))
+        .then_with(|| smooth_basis_family_rank(&lhs.basis).cmp(&smooth_basis_family_rank(&rhs.basis)))
         .then_with(|| lhs.name.cmp(&rhs.name))
         .then(lhs_idx.cmp(&rhs_idx))
 }
@@ -182,8 +141,7 @@ fn factor_by_level_gate_of(term: &SmoothTermSpec) -> Option<(usize, u64)> {
 }
 
 /// The grouping column of a sum-to-zero factor *deviation* smooth
-/// (`s(g, x, bs="sz")`, lowered to either `FactorSmooth { Sz }` or the internal
-/// `FactorSumToZero`), or `None` for any other smooth.
+/// (`s(g, x, bs="sz")`), or `None` for any other smooth.
 ///
 /// An sz smooth's per-level design columns are sum-to-zero ACROSS the grouping
 /// factor at every covariate value (the last level's block is `-Σ` of the
@@ -201,7 +159,6 @@ fn factor_by_level_gate_of(term: &SmoothTermSpec) -> Option<(usize, u64)> {
 /// deliberate `s(x) + fs` residualization (#978) is preserved.
 fn factor_sum_to_zero_group_col(term: &SmoothTermSpec) -> Option<usize> {
     match &term.basis {
-        SmoothBasisSpec::FactorSumToZero { by_col, .. } => Some(*by_col),
         SmoothBasisSpec::FactorSmooth { spec }
             if matches!(spec.flavour, FactorSmoothFlavour::Sz) =>
         {
@@ -313,7 +270,7 @@ pub(crate) fn analyze_smooth_ownership(smoothspecs: &[SmoothTermSpec]) -> Smooth
 mod tests {
     use super::*;
     use crate::basis::{BSplineBasisSpec, BSplineKnotSpec, OneDimensionalBoundary};
-    use crate::smooth::{BySmoothKind, ByVariableSpec, ShapeConstraint};
+    use crate::smooth::{ByVariableSpec, ShapeConstraint};
 
     fn bspline(feature_col: usize) -> SmoothBasisSpec {
         SmoothBasisSpec::BSpline1D {
@@ -354,7 +311,6 @@ mod tests {
             SmoothBasisSpec::ByVariable {
                 inner: Box::new(bspline(feature_col)),
                 by_col,
-                kind: BySmoothKind::Level { level_bits },
                 by: ByVariableSpec::Level {
                     value_bits: level_bits,
                     label: name.to_string(),
@@ -388,7 +344,6 @@ mod tests {
                         spec: Default::default(),
                     }),
                     by_col: 2,
-                    kind: BySmoothKind::Level { level_bits: 42 },
                     by: ByVariableSpec::Level {
                         value_bits: 42,
                         label: "B".to_string(),

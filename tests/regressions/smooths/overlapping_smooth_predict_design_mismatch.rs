@@ -7,7 +7,7 @@
 //! (an owner-orthogonalization transform `Z` that *removes* columns). For an
 //! ordinary B-spline that `Z` is folded into the term's frozen identifiability
 //! transform and replayed at predict. But a block-replicated factor smooth
-//! (`FactorSumToZero` / `FactorSmooth`) carries PER-MARGINAL metadata into which
+//! (`FactorSmooth`) carries PER-MARGINAL metadata into which
 //! the FULL-design `Z` cannot be folded, so `Z` was simply dropped. At predict
 //! the term's inner basis is now frozen, which sets `skip_global_transform`, so
 //! the global pass that would have recomputed `Z` is also skipped. Result: the

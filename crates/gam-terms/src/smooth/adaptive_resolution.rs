@@ -15,7 +15,7 @@
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis};
 use serde::{Deserialize, Serialize};
 
-use super::{ByVarKind, ByVariableSpec, FactorSmoothFlavour, SmoothBasisSpec};
+use super::{ByVariableSpec, FactorSmoothFlavour, SmoothBasisSpec};
 use crate::basis::{
     BSplineKnotPlacement, BSplineKnotSpec, CenterStrategy, DuchonNullspaceOrder,
     OneDimensionalBoundary, SPHERICAL_HARMONIC_MAX_DEGREE, SphereMethod, center_strategy_is_auto,
@@ -123,10 +123,9 @@ fn radial_center_strategy(basis: &SmoothBasisSpec) -> Option<(&CenterStrategy, &
 fn radial_center_strategy_any(basis: &SmoothBasisSpec) -> Option<(&CenterStrategy, &[usize])> {
     use SmoothBasisSpec as B;
     match basis {
-        B::ByVariable { inner, .. } | B::FactorSumToZero { inner, .. } => {
+        B::ByVariable { inner, .. } => {
             radial_center_strategy_any(inner)
         }
-        B::BySmooth { smooth, .. } => radial_center_strategy_any(smooth),
         B::ThinPlate {
             feature_cols, spec, ..
         } => Some((&spec.center_strategy, feature_cols.as_slice())),
@@ -154,10 +153,9 @@ fn radial_center_strategy_mut(
 ) -> Option<(&mut CenterStrategy, Vec<usize>)> {
     use SmoothBasisSpec as B;
     match basis {
-        B::ByVariable { inner, .. } | B::FactorSumToZero { inner, .. } => {
+        B::ByVariable { inner, .. } => {
             radial_center_strategy_mut(inner)
         }
-        B::BySmooth { smooth, .. } => radial_center_strategy_mut(smooth),
         B::ThinPlate {
             feature_cols, spec, ..
         } => Some((&mut spec.center_strategy, feature_cols.clone())),
@@ -286,11 +284,7 @@ fn rows_nest(coarse: &Array2<f64>, fine: &Array2<f64>) -> bool {
 pub fn realized_basis_nests(coarse: &SmoothBasisSpec, fine: &SmoothBasisSpec) -> bool {
     use SmoothBasisSpec as B;
     match (coarse, fine) {
-        (B::ByVariable { inner: a, .. }, B::ByVariable { inner: b, .. })
-        | (B::FactorSumToZero { inner: a, .. }, B::FactorSumToZero { inner: b, .. }) => {
-            realized_basis_nests(a, b)
-        }
-        (B::BySmooth { smooth: a, .. }, B::BySmooth { smooth: b, .. }) => {
+        (B::ByVariable { inner: a, .. }, B::ByVariable { inner: b, .. }) => {
             realized_basis_nests(a, b)
         }
         (
@@ -489,26 +483,17 @@ pub fn smooth_identification_rows(
                 .find(|(bits, _)| *bits == level)
                 .map_or(0.0, |(_, count)| count)
         }
-        SmoothBasisSpec::BySmooth {
-            by_kind: ByVarKind::Factor { feature_col, .. },
-            ..
-        } => level_observations(*feature_col)
-            .into_iter()
-            .map(|(_, count)| count)
-            .reduce(f64::min)
-            .unwrap_or(0.0),
         _ => (0..data.nrows()).map(carried).sum(),
     };
     total.round() as usize
 }
 
-/// The radial basis inside the row-gating wrappers (`by=`, factor
-/// sum-to-zero), which do not change what its centers resolve.
+/// The basis inside a `by=` wrapper, which does not change what its centers
+/// resolve.
 fn radial_inner(basis: &SmoothBasisSpec) -> &SmoothBasisSpec {
     use SmoothBasisSpec as B;
     match basis {
-        B::ByVariable { inner, .. } | B::FactorSumToZero { inner, .. } => radial_inner(inner),
-        B::BySmooth { smooth, .. } => radial_inner(smooth),
+        B::ByVariable { inner, .. } => radial_inner(inner),
         other => other,
     }
 }

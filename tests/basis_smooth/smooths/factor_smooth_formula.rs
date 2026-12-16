@@ -4,7 +4,7 @@ use gam::basis::BSplineKnotSpec;
 use gam::inference::data::EncodedDataset;
 use gam::inference::formula_dsl::{ParsedTerm, parse_formula};
 use gam::inference::model::{ColumnKindTag, DataSchema, SchemaColumn};
-use gam::smooth::{BySmoothKind, FactorSmoothFlavour, SmoothBasisSpec};
+use gam::smooth::{ByVariableSpec, FactorSmoothFlavour, SmoothBasisSpec};
 use gam::terms::term_builder::build_termspec;
 
 #[test]
@@ -135,9 +135,7 @@ fn factor_smooth_forms_route_to_new_termspec_variants() {
 
     // Unordered categorical `by=` expands to one independent per-level
     // `ByVariable { Level }` smooth per training level (#1981, resolving
-    // #1887): production deliberately emits per-level ownership rather than a
-    // single `BySmooth { Factor }` envelope, so later hierarchy /
-    // identifiability passes see each level's block explicitly. `fac` has two
+    // #1887). `fac` has two
     // levels, so the term expands to two per-level smooths. A bare `+ fac`
     // categorical is auto-promoted to the penalized random block that owns the
     // level offsets, so no extra fixed main effect is added here (#1457).
@@ -154,7 +152,7 @@ fn factor_smooth_forms_route_to_new_termspec_variants() {
         spec.smooth_terms.iter().all(|term| matches!(
             term.basis,
             SmoothBasisSpec::ByVariable {
-                kind: BySmoothKind::Level { .. },
+                by: ByVariableSpec::Level { .. },
                 ..
             }
         )),
@@ -174,7 +172,7 @@ fn factor_smooth_forms_route_to_new_termspec_variants() {
     assert!(matches!(
         spec.smooth_terms[0].basis,
         SmoothBasisSpec::ByVariable {
-            kind: BySmoothKind::Numeric,
+            by: ByVariableSpec::Numeric,
             ..
         }
     ));
@@ -191,7 +189,7 @@ fn factor_smooth_forms_route_to_new_termspec_variants() {
         spec.smooth_terms[0].basis,
         SmoothBasisSpec::FactorSmooth {
             spec: gam::smooth::FactorSmoothSpec {
-                flavour: FactorSmoothFlavour::Fs { .. },
+                flavour: FactorSmoothFlavour::Fs,
                 ..
             }
         }
@@ -252,7 +250,7 @@ fn fs_default_basis_is_capped_by_least_resolved_group() {
     let SmoothBasisSpec::FactorSmooth { spec } = &spec.smooth_terms[0].basis else {
         panic!("expected FactorSmooth term");
     };
-    assert!(matches!(spec.flavour, FactorSmoothFlavour::Fs { .. }));
+    assert!(matches!(spec.flavour, FactorSmoothFlavour::Fs));
     assert!(spec.marginal.double_penalty);
     assert_eq!(spec.marginal.degree, 3);
     match &spec.marginal.knotspec {

@@ -438,12 +438,11 @@ fn radial_enrichment(covariates: ArrayView2<'_, f64>, centers: usize) -> Option<
 /// gated by each level's indicator. A pooled enrichment would only test the
 /// groups' shared curve and miss group curves that cancel on average.
 fn enrichment_frame(basis: &gam_terms::smooth::SmoothBasisSpec) -> (Vec<usize>, Option<usize>) {
-    match basis {
-        gam_terms::smooth::SmoothBasisSpec::FactorSmooth { spec } => {
-            (spec.continuous_cols.clone(), Some(spec.group_col))
-        }
-        other => (other.structural_feature_cols(), None),
-    }
+    let group = match basis {
+        gam_terms::smooth::SmoothBasisSpec::FactorSmooth { spec } => Some(spec.group_col),
+        _ => None,
+    };
+    (basis.structural_feature_cols(), group)
 }
 
 /// The distinct levels of `group_col` on the selected rows, and each row's

@@ -1150,11 +1150,7 @@ pub(super) fn smooth_basis_feature_cols_for_latent(
         | gam_terms::smooth::SmoothBasisSpec::TensorBSpline { feature_cols, .. } => {
             Some(feature_cols.clone())
         }
-        gam_terms::smooth::SmoothBasisSpec::BySmooth { smooth, .. } => {
-            smooth_basis_feature_cols_for_latent(smooth)
-        }
-        gam_terms::smooth::SmoothBasisSpec::ByVariable { inner, .. }
-        | gam_terms::smooth::SmoothBasisSpec::FactorSumToZero { inner, .. } => {
+        gam_terms::smooth::SmoothBasisSpec::ByVariable { inner, .. } => {
             smooth_basis_feature_cols_for_latent(inner)
         }
         gam_terms::smooth::SmoothBasisSpec::FactorSmooth { .. } => None,
@@ -1210,11 +1206,7 @@ pub(super) fn natural_latent_manifold_for_basis(
                 LatentManifold::Product(parts)
             }
         }
-        gam_terms::smooth::SmoothBasisSpec::BySmooth { smooth, .. } => {
-            natural_latent_manifold_for_basis(smooth, d)
-        }
-        gam_terms::smooth::SmoothBasisSpec::ByVariable { inner, .. }
-        | gam_terms::smooth::SmoothBasisSpec::FactorSumToZero { inner, .. } => {
+        gam_terms::smooth::SmoothBasisSpec::ByVariable { inner, .. } => {
             natural_latent_manifold_for_basis(inner, d)
         }
         gam_terms::smooth::SmoothBasisSpec::ThinPlate { .. }

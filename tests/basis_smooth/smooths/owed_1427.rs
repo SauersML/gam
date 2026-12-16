@@ -5,9 +5,8 @@
 //! and the gap GREW with data (a structural defect, not noise). The defect had
 //! two coupled roots, both now fixed on `main`:
 //!
-//!   1. Shared-λ (commit 044fb7596): the `ByVarKind::Factor` arm of
-//!      `build_by_smooth_local` (`term_specs.rs`) tiled ONE inner penalty across
-//!      every level's diagonal block, so all factor levels shared a SINGLE
+//!   1. Shared-λ (commit 044fb7596): the by-smooth builder tiled ONE inner
+//!      penalty across every level's diagonal block, so all factor levels shared a SINGLE
 //!      smoothing parameter. The design is block-diagonal and block-separable,
 //!      so a correct REML must reproduce the independent per-group fits — which
 //!      one shared λ cannot when per-group smoothness is uneven. The fix emits

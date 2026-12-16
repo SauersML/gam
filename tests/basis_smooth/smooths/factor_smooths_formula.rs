@@ -2,7 +2,7 @@ use gam::inference::data::EncodedDataset;
 use gam::inference::formula_dsl::{ParsedTerm, parse_formula};
 use gam::inference::model::{ColumnKindTag, DataSchema, SchemaColumn};
 use gam::smooth::{
-    BySmoothKind, FactorSmoothFlavour, SmoothBasisSpec, build_term_collection_design,
+    ByVariableSpec, FactorSmoothFlavour, SmoothBasisSpec, build_term_collection_design,
 };
 use gam::term_builder::build_termspec;
 use ndarray::Array2;
@@ -85,7 +85,6 @@ fn by_fs_sz_and_random_slope_build_termspec() {
         "y ~ sz(fac, x)",
         "y ~ s(fac, x, bs=\"re\") + group(fac)",
         "y ~ te(x, x2, by=fac)",
-        "y ~ s(x, by=fac, id=1)",
         "y ~ s(x) + s(x2, fac, bs=\"fs\", k=5) + s(z, k=20)",
     ] {
         let parsed = parse_formula(formula).unwrap_or_else(|e| panic!("parse {formula}: {e}"));
@@ -110,7 +109,7 @@ fn termspec_routes_new_constructs_to_new_variants() {
     assert!(matches!(
         spec.smooth_terms[0].basis,
         SmoothBasisSpec::ByVariable {
-            kind: BySmoothKind::Numeric,
+            by: ByVariableSpec::Numeric,
             ..
         }
     ));
@@ -124,7 +123,7 @@ fn termspec_routes_new_constructs_to_new_variants() {
     assert!(spec.smooth_terms.iter().all(|term| matches!(
         term.basis,
         SmoothBasisSpec::ByVariable {
-            kind: BySmoothKind::Level { .. },
+            by: ByVariableSpec::Level { .. },
             ..
         }
     )));
@@ -132,7 +131,7 @@ fn termspec_routes_new_constructs_to_new_variants() {
     let parsed = parse_formula("y ~ fs(x, fac)").unwrap();
     let spec = build_termspec(&parsed.terms, &data, &col_map, &mut vec![]).unwrap();
     assert!(
-        matches!(spec.smooth_terms[0].basis, SmoothBasisSpec::FactorSmooth { ref spec } if matches!(spec.flavour, FactorSmoothFlavour::Fs { .. }))
+        matches!(spec.smooth_terms[0].basis, SmoothBasisSpec::FactorSmooth { ref spec } if matches!(spec.flavour, FactorSmoothFlavour::Fs))
     );
 }
 

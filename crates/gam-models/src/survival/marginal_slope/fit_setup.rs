@@ -569,10 +569,9 @@ pub(crate) fn enable_surface_identifiability_double_penalty(spec: &mut TermColle
 fn enable_double_penalty_on_basis(basis: &mut gam_terms::smooth::SmoothBasisSpec) {
     use gam_terms::smooth::SmoothBasisSpec as B;
     match basis {
-        B::ByVariable { inner, .. } | B::FactorSumToZero { inner, .. } => {
+        B::ByVariable { inner, .. } => {
             enable_double_penalty_on_basis(inner)
         }
-        B::BySmooth { smooth, .. } => enable_double_penalty_on_basis(smooth),
         B::BSpline1D { spec, .. } => spec.double_penalty = true,
         B::ThinPlate { spec, .. } => spec.double_penalty = true,
         B::Matern { spec, .. } => spec.double_penalty = true,

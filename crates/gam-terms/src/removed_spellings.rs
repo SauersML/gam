@@ -62,7 +62,8 @@ pub(crate) const SMOOTH_OPTION_KEYS: &[RemovedSpelling] = &[
     ("nullspace_order", "order"),
 ];
 
-/// Smooth options that said in two keys, or for one end, what other options say.
+/// Smooth options that said in two keys, or for one end, what other options say,
+/// and options of other packages that never did anything here.
 const REPLACED_SMOOTH_OPTIONS: &[(&[&str], &str)] = &[
     (
         &["period_start", "period_end", "start", "end"],
@@ -70,6 +71,16 @@ const REPLACED_SMOOTH_OPTIONS: &[(&[&str], &str)] = &[
     ),
     (&["side"], "use `bc_left` or `bc_right`"),
     (&["units"], "angles are in degrees unless radians=true"),
+    (
+        &["id"],
+        "every smooth has its own smoothing parameters; s(x, g, bs=\"fs\") shares them between \
+         the levels of g",
+    ),
+    (
+        &["ordered"],
+        "by= fits one curve per level; s(x) + s(g, x, bs=\"sz\") fits a common curve and the \
+         deviation of every level from it",
+    ),
 ];
 
 /// `method=` values of the sphere smooth.
@@ -237,6 +248,11 @@ mod tests {
                  starts, e.g. period=24, origin=0",
             ),
             (&[("side", "left")], "unknown option `side` in s(); use `bc_left` or `bc_right`"),
+            (
+                &[("id", "1")],
+                "unknown option `id` in s(); every smooth has its own smoothing parameters; \
+                 s(x, g, bs=\"fs\") shares them between the levels of g",
+            ),
         ];
         for (pairs, expected) in cases {
             let err = reject_removed_smooth_spellings("s", &opts(pairs)).unwrap_err();

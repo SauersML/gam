@@ -20,17 +20,8 @@ include!("smooth/term_specs.rs");
 // functions that must agree coordinate-for-coordinate; see its own header.
 include!("smooth/measure_jet_psi.rs");
 
-/// Exhaustive coordinate-scale laws for every smooth-basis constructor.
-///
-/// Kept next to the term specification rather than in an individual basis
-/// implementation: wrappers and tensor products are basis trees, so only the
-/// specification layer can state (and validate) the complete composed law.
-mod scale_contract;
-pub use scale_contract::{
-    BasisCoordinateScaleAction, BasisDerivativeScaleLaw, BasisDesignScaleLaw,
-    BasisNullGeometryScaleLaw, BasisPenaltyScaleLaw, BasisScaleContract, BasisScaleFamily,
-    DimensionfulBasisParameter, DimensionfulParameterScale,
-};
+mod euclidean_frame;
+use euclidean_frame::standardize_euclidean_frame;
 
 pub mod structure_analysis;
 use self::structure_analysis::smooth_has_frozen_identifiability;

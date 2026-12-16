@@ -186,8 +186,6 @@ fn try_build_spatial_term_log_kappa_derivative(
         SmoothBasisSpec::BSpline1D { .. }
         | SmoothBasisSpec::TensorBSpline { .. }
         | SmoothBasisSpec::ByVariable { .. }
-        | SmoothBasisSpec::FactorSumToZero { .. }
-        | SmoothBasisSpec::BySmooth { .. }
         | SmoothBasisSpec::FactorSmooth { .. }
         | SmoothBasisSpec::Pca { .. } => {
             return Ok(None);

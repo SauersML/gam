@@ -1132,7 +1132,7 @@ mod factor_smooth_null_component_tests {
 
     #[test]
     fn fs_null_penalties_charge_the_constant_and_the_centred_line_separately() {
-        let built = build(FactorSmoothFlavour::Fs {}, 2);
+        let built = build(FactorSmoothFlavour::Fs, 2);
         let p = knots().len() - DEGREE - 1;
         let nulls: Vec<Array2<f64>> = built.active_penalties[1..]
             .iter()
@@ -1289,18 +1289,6 @@ mod factor_smooth_null_component_tests {
         assert!((parts[0][[0, 0]] - 1.0).abs() <= 1e-12);
         assert!((parts[1][[1, 1]] - 1.0).abs() <= 1e-12 && (parts[1][[2, 2]] - 1.0).abs() <= 1e-12);
     }
-
-    /// The cubic-regression slope energy is exact on the functions it can
-    /// represent: zero on the constant and `b − a` on `f(x) = x`, whose value
-    /// coefficients are the knots themselves.
-    #[test]
-    fn cubic_regression_slope_energy_is_exact_on_linear_functions() {
-        let cr_knots = Array1::from(vec![-0.4, 0.1, 0.35, 1.2, 2.0]);
-        let d = crate::basis::cubic_regression_slope_energy(&cr_knots).expect("D1");
-        let ones = Array1::<f64>::ones(cr_knots.len());
-        assert!(charge(&d, &ones).abs() <= 1e-12);
-        assert!((charge(&d, &cr_knots) - 2.4).abs() <= 1e-12);
-    }
 }
 
 #[cfg(test)]
@@ -1386,7 +1374,7 @@ mod factor_smooth_heldout_group_tests {
     fn fs_heldout_group_stays_strict() {
         let data = array![[0.1, 0.0], [0.5, 1.0], [0.9, 7.0]];
         let term = factor_smooth_term(
-            FactorSmoothFlavour::Fs {},
+            FactorSmoothFlavour::Fs,
             Some(frozen_bits()),
         );
         let mut workspace = BasisWorkspace::default();
@@ -1508,47 +1496,28 @@ mod frozen_factor_level_collection_tests {
     fn collector_unifies_linear_random_effect_and_nested_smooth_factor_carriers() {
         let nested = SmoothBasisSpec::ByVariable {
             by_col: 2,
-            kind: BySmoothKind::Level {
-                level_bits: 3.0_f64.to_bits(),
-            },
             by: ByVariableSpec::Level {
                 value_bits: 3.0_f64.to_bits(),
                 label: "three".to_string(),
             },
-            inner: Box::new(SmoothBasisSpec::FactorSumToZero {
-                by_col: 3,
-                levels: vec![5.0_f64.to_bits(), 4.0_f64.to_bits()],
-                frozen_global_orthogonality: None,
-                inner: Box::new(SmoothBasisSpec::BySmooth {
-                    by_kind: ByVarKind::Factor {
-                        feature_col: 4,
-                        ordered: false,
-                        frozen_levels: Some(vec![7.0_f64.to_bits(), 6.0_f64.to_bits()]),
-                    },
-                    smooth: Box::new(SmoothBasisSpec::FactorSmooth {
-                        spec: FactorSmoothSpec {
-                            continuous_cols: vec![8],
-                            group_col: 5,
-                            marginal: marginal(),
-                            flavour: FactorSmoothFlavour::Fs {},
-                            group_frozen_levels: Some(vec![9.0_f64.to_bits(), 8.0_f64.to_bits()]),
-                            frozen_global_orthogonality: None,
-                            adaptive: false,
-                        },
-                    }),
-                }),
+            inner: Box::new(SmoothBasisSpec::FactorSmooth {
+                spec: FactorSmoothSpec {
+                    continuous_cols: vec![8],
+                    group_col: 3,
+                    marginal: marginal(),
+                    flavour: FactorSmoothFlavour::Sz,
+                    group_frozen_levels: Some(vec![5.0_f64.to_bits(), 4.0_f64.to_bits()]),
+                    frozen_global_orthogonality: None,
+                    adaptive: false,
+                },
             }),
         };
         let numeric_wrappers = SmoothBasisSpec::ByVariable {
             by_col: 10,
-            kind: BySmoothKind::Numeric,
             by: ByVariableSpec::Numeric,
-            inner: Box::new(SmoothBasisSpec::BySmooth {
-                by_kind: ByVarKind::Numeric { feature_col: 11 },
-                smooth: Box::new(SmoothBasisSpec::BSpline1D {
-                    feature_col: 12,
-                    spec: marginal(),
-                }),
+            inner: Box::new(SmoothBasisSpec::BSpline1D {
+                feature_col: 12,
+                spec: marginal(),
             }),
         };
         let spec = TermCollectionSpec {
@@ -1573,14 +1542,12 @@ mod frozen_factor_level_collection_tests {
         assert_eq!(levels.get(&1), Some(&canonical_levels(&[1.0, 2.0])));
         assert_eq!(levels.get(&2), Some(&canonical_levels(&[3.0])));
         assert_eq!(levels.get(&3), Some(&canonical_levels(&[4.0, 5.0])));
-        assert_eq!(levels.get(&4), Some(&canonical_levels(&[6.0, 7.0])));
-        assert_eq!(levels.get(&5), Some(&canonical_levels(&[8.0, 9.0])));
         assert_eq!(
             levels.len(),
-            6,
+            4,
             "only categorical carriers belong in the map"
         );
-        for numeric_col in [8, 10, 11, 12] {
+        for numeric_col in [8, 10, 12] {
             assert!(
                 !levels.contains_key(&numeric_col),
                 "numeric feature column {numeric_col} was misclassified as categorical"

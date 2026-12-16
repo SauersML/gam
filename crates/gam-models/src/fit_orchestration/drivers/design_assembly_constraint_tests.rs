@@ -85,10 +85,8 @@ fn structural_kind_and_feature_cols_track_basis_identity(/* #869 */) {
 #[test]
 fn remap_feature_columns_rewrites_every_index_bearing_field() {
     // Exhaustively verify that TermCollectionSpec::remap_feature_columns
-    // re-resolves *every* stored column index across every basis variant —
-    // including the two that the old survival-only walk silently skipped
-    // (BySmooth's by_kind.feature_col and FactorSmooth's
-    // continuous_cols/group_col). This is the predict-time realignment
+    // re-resolves *every* stored column index across every basis variant,
+    // the `by=` and grouping columns included. This is the predict-time realignment
     // contract (#803): a stale training index that survives the walk would
     // dereference the wrong predict column.
     let spec = TermCollectionSpec {
@@ -126,18 +124,7 @@ fn remap_feature_columns_rewrites_every_index_bearing_field() {
                 basis: SmoothBasisSpec::ByVariable {
                     inner: Box::new(remap_test_bspline(4)),
                     by_col: 5,
-                    kind: BySmoothKind::Numeric,
                     by: ByVariableSpec::Numeric,
-                },
-                shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
-            },
-            SmoothTermSpec {
-            frozen_parametric_residualization: None,
-                name: "by_smooth".to_string(),
-                basis: SmoothBasisSpec::BySmooth {
-                    smooth: Box::new(remap_test_bspline(6)),
-                    by_kind: ByVarKind::Numeric { feature_col: 7 },
                 },
                 shape: ShapeConstraint::None.into(),
                 joint_null_rotation: None,
@@ -198,8 +185,7 @@ fn remap_feature_columns_rewrites_every_index_bearing_field() {
     assert_eq!(remapped.random_effect_terms[0].feature_col, 102);
 
     let collected = collect_feature_columns(&remapped);
-    let mut expected: Vec<usize> = (3..=11).map(|i| i + 100).collect();
-    expected.sort_unstable();
+    let expected = [3, 4, 5, 8, 9, 10, 11].map(|i| i + 100);
     assert_eq!(
         collected, expected,
         "every smooth-basis column index must be remapped exactly once"
@@ -214,20 +200,11 @@ fn remap_feature_columns_rewrites_every_index_bearing_field() {
 fn collect_feature_columns(spec: &TermCollectionSpec) -> Vec<usize> {
     fn walk(basis: &SmoothBasisSpec, out: &mut Vec<usize>) {
         match basis {
-            SmoothBasisSpec::ByVariable { inner, by_col, .. }
-            | SmoothBasisSpec::FactorSumToZero { inner, by_col, .. } => {
+            SmoothBasisSpec::ByVariable { inner, by_col, .. } => {
                 out.push(*by_col);
                 walk(inner, out);
             }
             SmoothBasisSpec::BSpline1D { feature_col, .. } => out.push(*feature_col),
-            SmoothBasisSpec::BySmooth { smooth, by_kind } => {
-                match by_kind {
-                    ByVarKind::Numeric { feature_col } | ByVarKind::Factor { feature_col, .. } => {
-                        out.push(*feature_col)
-                    }
-                }
-                walk(smooth, out);
-            }
             SmoothBasisSpec::FactorSmooth { spec } => {
                 out.extend(spec.continuous_cols.iter().copied());
                 out.push(spec.group_col);
@@ -1729,17 +1706,9 @@ fn spatial_frozen_transform_rebuild_is_exact_on_trainingrows() {
     // `input_scale` is not optional here, and omitting it was this test's own
     // bug (#2636 family). `BasisMetadata::ThinPlate` declares that `centers`
     // live in the STANDARDIZED frame while `length_scale` is in ORIGINAL units,
-    // and `scale_contract.rs` keys the difference off exactly this field:
-    //
-    //     let replay = stored_scale.is_some();
-    //     ...
-    //     if !replay { standardize_resolved_center_strategy(center_strategy, input_scale); }
-    //
-    // with the comment "its center matrix was emitted by the builder in the
-    // realized standardized frame ... so scaling it again would double divide
-    // fit-time geometry at prediction". Rebuilding with `input_scale: None`
-    // makes `replay` false, so the already-standardized centers are divided a
-    // second time — which is what this test was measuring as
+    // and `standardize_euclidean_frame` divides the centers only when the field
+    // is `None`. Rebuilding with `None` divides the already-standardized centers
+    // a second time — which is what this test was measuring as
     // `max_abs=1.4952067936546536`, not a defect in the frozen path.
     //
     // The production freezing path never does this: `design_freezing.rs` sets

@@ -16,7 +16,7 @@ use gam_terms::basis::{
     PenaltySource,
 };
 use gam_terms::smooth::{
-    BySmoothKind, ByVariableSpec, ShapeConstraint, SmoothBasisSpec, SmoothTermSpec,
+    ByVariableSpec, ShapeConstraint, SmoothBasisSpec, SmoothTermSpec,
     TermCollectionSpec, build_term_collection_design, freeze_term_collection_from_design,
 };
 use ndarray::Array2;
@@ -57,9 +57,6 @@ fn level_term(level: f64) -> SmoothTermSpec {
                 },
             }),
             by_col: 1,
-            kind: BySmoothKind::Level {
-                level_bits: level.to_bits(),
-            },
             by: ByVariableSpec::Level {
                 value_bits: level.to_bits(),
                 label: format!("g{level}"),

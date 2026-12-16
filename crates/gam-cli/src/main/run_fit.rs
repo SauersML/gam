@@ -599,8 +599,7 @@ pub(crate) fn validate_positive_optional_usize(
 
 pub(crate) fn smooth_term_primary_column(term: &SmoothTermSpec) -> Option<usize> {
     match &term.basis {
-        SmoothBasisSpec::ByVariable { inner, .. }
-        | SmoothBasisSpec::FactorSumToZero { inner, .. } => {
+        SmoothBasisSpec::ByVariable { inner, .. } => {
             smooth_term_primary_column(&SmoothTermSpec {
                 frozen_parametric_residualization: None,
                 name: term.name.clone(),
@@ -609,13 +608,6 @@ pub(crate) fn smooth_term_primary_column(term: &SmoothTermSpec) -> Option<usize>
                 joint_null_rotation: None,
             })
         }
-        SmoothBasisSpec::BySmooth { smooth, .. } => smooth_term_primary_column(&SmoothTermSpec {
-            frozen_parametric_residualization: None,
-            name: term.name.clone(),
-            basis: (**smooth).clone(),
-            shape: term.shape.clone(),
-            joint_null_rotation: None,
-        }),
         SmoothBasisSpec::FactorSmooth { spec } => {
             if spec.continuous_cols.len() == 1 {
                 Some(spec.continuous_cols[0])

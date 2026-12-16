@@ -12,8 +12,7 @@
 //! rebuild computes a DIFFERENT per-level `p`, so the replicated block-diagonal
 //! design has the wrong width per level — either a hard dimension error or a
 //! silently corrupted prediction (β no longer aligns with the columns). The fix
-//! restores `s.marginal.degree = *degree` from the frozen metadata, mirroring
-//! the BySmooth-via-FactorSmooth arm.
+//! restores `s.marginal.degree = *degree` from the frozen metadata.
 //!
 //! The test fits an `fs` smooth on data with FEW points per group (so the cubic
 //! default auto-shrinks), then re-predicts on the SAME rows through the frozen

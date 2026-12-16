@@ -40,7 +40,7 @@ use crate::basis::{
 };
 use crate::fit_notes::FitNoteSink;
 use crate::smooth::{
-    BySmoothKind, ByVariableSpec, SmoothBasisSpec, SmoothTermSpec, TensorBSplineSpec,
+    ByVariableSpec, SmoothBasisSpec, SmoothTermSpec, TensorBSplineSpec,
     TermCollectionSpec,
 };
 use crate::term_builder::duchon_center_strategy;
@@ -117,11 +117,9 @@ fn pin_adaptive_bspline_default(
 ) -> Result<(), String> {
     use crate::basis::BSplineKnotPlacement;
     match basis {
-        SmoothBasisSpec::ByVariable { inner, .. }
-        | SmoothBasisSpec::FactorSumToZero { inner, .. } => {
+        SmoothBasisSpec::ByVariable { inner, .. } => {
             pin_adaptive_bspline_default(inner, data)
         }
-        SmoothBasisSpec::BySmooth { smooth, .. } => pin_adaptive_bspline_default(smooth, data),
         SmoothBasisSpec::BSpline1D { feature_col, spec } => {
             let BSplineKnotSpec::Automatic {
                 num_internal_knots,
@@ -216,7 +214,6 @@ fn apply_by_variable(
             term.basis = SmoothBasisSpec::ByVariable {
                 inner: Box::new(inner),
                 by_col,
-                kind: BySmoothKind::Numeric,
                 by: ByVariableSpec::Numeric,
             };
             inference_notes.inform(format!(
@@ -286,37 +283,11 @@ fn locate_smooth_term<'a>(
 ) -> Option<&'a mut SmoothTermSpec> {
     let needle: HashSet<usize> = vars.iter().copied().collect();
     for term in spec.smooth_terms.iter_mut() {
-        if smooth_basis_feature_cols(&term.basis)
-            .map(|got| got.iter().copied().collect::<HashSet<_>>() == needle)
-            .unwrap_or(false)
-        {
+        if HashSet::from_iter(term.basis.structural_feature_cols()) == needle {
             return Some(term);
         }
     }
     None
-}
-
-/// Recover the underlying `feature_cols` from a `SmoothBasisSpec`, unwrapping
-/// `ByVariable` / `FactorSumToZero` / `BySmooth` envelopes the formula DSL
-/// inserts around the geometric core. Returns `None` for term shapes that
-/// don't carry an explicit column list (e.g. factor smooths whose marginal
-/// references a single continuous column via `continuous_cols`).
-fn smooth_basis_feature_cols(basis: &SmoothBasisSpec) -> Option<Vec<usize>> {
-    match basis {
-        SmoothBasisSpec::ByVariable { inner, .. }
-        | SmoothBasisSpec::FactorSumToZero { inner, .. } => smooth_basis_feature_cols(inner),
-        SmoothBasisSpec::BySmooth { smooth, .. } => smooth_basis_feature_cols(smooth),
-        SmoothBasisSpec::BSpline1D { feature_col, .. } => Some(vec![*feature_col]),
-        SmoothBasisSpec::FactorSmooth { spec } => Some(spec.continuous_cols.clone()),
-        SmoothBasisSpec::ThinPlate { feature_cols, .. }
-        | SmoothBasisSpec::Sphere { feature_cols, .. }
-        | SmoothBasisSpec::ConstantCurvature { feature_cols, .. }
-        | SmoothBasisSpec::Matern { feature_cols, .. }
-        | SmoothBasisSpec::MeasureJet { feature_cols, .. }
-        | SmoothBasisSpec::Duchon { feature_cols, .. }
-        | SmoothBasisSpec::Pca { feature_cols, .. }
-        | SmoothBasisSpec::TensorBSpline { feature_cols, .. } => Some(feature_cols.clone()),
-    }
 }
 
 fn apply_one_override(
@@ -373,9 +344,7 @@ fn apply_kind_specific(
     // Recurse through the row-gating envelopes so the override targets the
     // geometric core, not the gating wrapper.
     let gating_envelope_core: Option<&mut SmoothBasisSpec> = match basis {
-        SmoothBasisSpec::ByVariable { inner, .. }
-        | SmoothBasisSpec::FactorSumToZero { inner, .. } => Some(&mut **inner),
-        SmoothBasisSpec::BySmooth { smooth, .. } => Some(&mut **smooth),
+        SmoothBasisSpec::ByVariable { inner, .. } => Some(&mut **inner),
         _ => None,
     };
     if let Some(core) = gating_envelope_core {
@@ -447,26 +416,8 @@ fn apply_kind_specific(
         (other, _) => Err(format!(
             "smooths[{symbol:?}] descriptor kind={other:?} is not compatible with the \
              formula-built smooth shape (term basis: {})",
-            smooth_basis_kind_name(basis),
+            basis.structural_kind(),
         )),
-    }
-}
-
-fn smooth_basis_kind_name(basis: &SmoothBasisSpec) -> &'static str {
-    match basis {
-        SmoothBasisSpec::ByVariable { .. } => "by_variable",
-        SmoothBasisSpec::FactorSumToZero { .. } => "factor_sum_to_zero",
-        SmoothBasisSpec::BSpline1D { .. } => "bspline_1d",
-        SmoothBasisSpec::BySmooth { .. } => "by_smooth",
-        SmoothBasisSpec::FactorSmooth { .. } => "factor_smooth",
-        SmoothBasisSpec::ThinPlate { .. } => "thin_plate",
-        SmoothBasisSpec::Sphere { .. } => "sphere",
-        SmoothBasisSpec::ConstantCurvature { .. } => "constant_curvature",
-        SmoothBasisSpec::MeasureJet { .. } => "measurejet",
-        SmoothBasisSpec::Matern { .. } => "matern",
-        SmoothBasisSpec::Duchon { .. } => "duchon",
-        SmoothBasisSpec::Pca { .. } => "pca",
-        SmoothBasisSpec::TensorBSpline { .. } => "tensor_bspline",
     }
 }
 
@@ -1530,11 +1481,9 @@ mod tests {
             SmoothBasisSpec::ByVariable {
                 inner,
                 by_col,
-                kind,
                 by,
             } => {
                 assert_eq!(*by_col, 1, "by= must resolve to column 'g' (index 1)");
-                assert!(matches!(kind, BySmoothKind::Numeric));
                 assert!(matches!(by, ByVariableSpec::Numeric));
                 assert!(
                     matches!(**inner, SmoothBasisSpec::BSpline1D { feature_col: 0, .. }),

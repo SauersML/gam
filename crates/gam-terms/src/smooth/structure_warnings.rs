@@ -51,12 +51,8 @@ pub(crate) fn spatial_basis_warning_family_and_cols_basis(
     basis: &SmoothBasisSpec,
 ) -> Option<(&'static str, &[usize])> {
     match basis {
-        SmoothBasisSpec::ByVariable { inner, .. }
-        | SmoothBasisSpec::FactorSumToZero { inner, .. } => {
+        SmoothBasisSpec::ByVariable { inner, .. } => {
             spatial_basis_warning_family_and_cols_basis(inner)
-        }
-        SmoothBasisSpec::BySmooth { smooth, .. } => {
-            spatial_basis_warning_family_and_cols_basis(smooth)
         }
         SmoothBasisSpec::ThinPlate { feature_cols, .. } => Some(("thinplate/tps", feature_cols)),
         SmoothBasisSpec::Sphere { feature_cols, .. } => Some(("sphere/sos", feature_cols)),

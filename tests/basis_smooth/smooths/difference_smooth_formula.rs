@@ -1,7 +1,7 @@
 use gam::inference::data::EncodedDataset;
 use gam::inference::formula_dsl::parse_formula;
 use gam::inference::model::{ColumnKindTag, DataSchema, SchemaColumn};
-use gam::smooth::{BySmoothKind, FactorSmoothFlavour, SmoothBasisSpec};
+use gam::smooth::{ByVariableSpec, FactorSmoothFlavour, SmoothBasisSpec};
 use gam::terms::term_builder::build_termspec;
 use ndarray::array;
 
@@ -78,7 +78,7 @@ fn unordered_by_factor_expands_to_level_smooths_and_random_main_effect() {
     assert!(spec.smooth_terms.iter().all(|term| matches!(
         term.basis,
         SmoothBasisSpec::ByVariable {
-            kind: BySmoothKind::Level { .. },
+            by: ByVariableSpec::Level { .. },
             ..
         }
     )));
@@ -99,7 +99,7 @@ fn binary_by_and_sz_parse_to_specialized_basis_specs() {
     assert!(matches!(
         binary.smooth_terms[0].basis,
         SmoothBasisSpec::ByVariable {
-            kind: BySmoothKind::Numeric,
+            by: ByVariableSpec::Numeric,
             ..
         }
     ));
@@ -112,17 +112,8 @@ fn binary_by_and_sz_parse_to_specialized_basis_specs() {
         &mut notes,
     )
     .expect("sz termspec");
-    // `bs="sz"` types as `FactorSmooth { flavour: Sz }`, NOT the legacy
-    // `FactorSumToZero` envelope this previously asserted. That envelope is the
-    // mis-typed representation #1981 reintroduced and #1403 removed again
-    // (owner-confirmed in #1887, and documented at the construction site in
-    // term_builder.rs): re-wrapping `sz(fac, x)` into it broke the
-    // refit/predict freeze path's `(FactorSmooth, …)` metadata match. The
-    // zero-sum geometry is still the construction underneath — it is reused
-    // internally — so what identifies the term is the flavour plus the factor it
-    // is keyed to. Levels are not carried on the spec at PARSE time
-    // (`group_frozen_levels` is populated at freeze), so the 2-level factor is
-    // pinned by its column instead: `group` is index 2 of the fixture headers.
+    // The levels are read from the data at the fit, so the parsed term is
+    // identified by its flavour and its factor: `group` is column 2.
     assert!(
         sz.smooth_terms.iter().any(|term| matches!(
             term.basis,
