@@ -41,17 +41,12 @@ pub mod seeding;
 pub mod segmented_gaussian_reml;
 pub mod sensitivity;
 pub(crate) mod startup_stats;
-pub mod topology_selector;
 pub mod warm_start_artifact;
 pub mod warm_start_transfer;
 
 pub use evidence::{
     StackingCertificate, StackingCheckpoint, StackingConfig, StackingError, StackingWeights,
-    TopologyScoreScale, solve_stacking_weights,
-};
-pub use topology_selector::{
-    TopologyCandidateFailureStage, TopologyRaceParallelCandidate, run_topology_race_parallel,
-    tk_normalized_score,
+    solve_stacking_weights,
 };
 
 /// Log-barrier settings for monotonicity-constrained coefficients.
