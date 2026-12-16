@@ -31,6 +31,7 @@ use gam_solve::estimate::outer_eval_capture::{
     republish_certificate_evidence,
 };
 use gam_solve::line_average::{Line, LineError, LinePoint, average_over_line};
+use gam_solve::model_types::EstimationError;
 
 /// A value at one point of the outer search, with the derivatives that were asked for.
 #[derive(Clone, Debug)]
