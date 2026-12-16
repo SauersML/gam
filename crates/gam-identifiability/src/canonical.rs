@@ -15,7 +15,7 @@ use gam_problem::{
 };
 use ndarray::{Array2, Axis};
 
-use crate::audit::{IdentifiabilityAudit, Information, Precision};
+use crate::audit::{IdentifiabilityAudit, Information};
 
 /// Specs in identified coordinates, and the map back to the raw ones.
 #[derive(Debug)]
@@ -128,10 +128,9 @@ pub fn canonicalize_for_identifiability_with_operating_scalars(
 /// Refuse a fit whose reduction no longer describes the model at its mode.
 ///
 /// The rows must still tell apart as many directions of the columns the fit ran as
-/// the pilot identified. Where the pilot dropped columns, the raw model must also
-/// identify no more than those columns do: a direction that appears at the mode is
-/// one the fit never saw. A near copy was dropped for the solver's precision and
-/// with a warning, so crossing that limit at the mode is no such direction.
+/// the pilot identified, and a column that the pilot dropped must have no part outside
+/// them: that is a direction the fit never saw. A near copy was dropped for the
+/// solver's precision and with a warning, so it may cross that limit at the mode.
 pub fn check_converged_identifiability(
     raw_specs: &[ParameterBlockSpec],
     canonical: &CanonicalSpecs,
@@ -140,17 +139,14 @@ pub fn check_converged_identifiability(
 ) -> Result<(), CustomFamilyError> {
     let information = Information::assemble(raw_specs, joint_penalties, mode)?;
     let pilot: usize = canonical.audit.blocks.iter().map(|block| block.effective_dim).sum();
-    let run = information.rank_of(&canonical.kept, Precision::Rows)?;
-    let unseen = if canonical.kept.len() < information.width() {
-        let recognized: Vec<usize> = (0..information.width())
-            .filter(|column| canonical.near_copies.binary_search(column).is_err())
-            .collect();
-        information
-            .rank_of(&recognized, Precision::Solver)?
-            .saturating_sub(information.rank_of(&canonical.kept, Precision::Solver)?)
-    } else {
-        0
-    };
+    let dropped: Vec<usize> = (0..information.width())
+        .filter(|column| {
+            [&canonical.kept, &canonical.near_copies]
+                .iter()
+                .all(|columns| columns.binary_search(column).is_err())
+        })
+        .collect();
+    let (run, unseen) = information.identified_by(&canonical.kept, &dropped)?;
     if run < pilot || unseen > 0 {
         return Err(CustomFamilyError::Optimization {
             context: "converged identifiability audit",

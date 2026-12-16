@@ -25,7 +25,7 @@ use faer::Side;
 use gam_linalg::decompose::{QrMode, qr};
 use gam_linalg::faer_ndarray::FaerEigh;
 use gam_linalg::roundoff::{
-    factor_rank_partition, factor_singular_band, resolved_eigenvalue_band,
+    FactorRankPartition, factor_rank_partition, factor_singular_band, resolved_eigenvalue_band,
     symmetric_spectrum_rounding_band_at_dim,
 };
 use gam_problem::{
@@ -220,28 +220,29 @@ impl Information {
         self.factor.ncols()
     }
 
+    /// The singular values and directions of the rows on `columns`.
+    fn rows_on(&self, columns: &[usize]) -> Result<FactorRankPartition, CustomFamilyError> {
+        // The factor stands for every row, so it is resolved as the whole
+        // Jacobian is and not as a matrix of its own size.
+        let width = columns.len();
+        let formation = factor_singular_band(
+            self.outputs * self.observations,
+            width,
+            (width as f64).sqrt(),
+        );
+        factor_rank_partition(&self.factor.select(Axis(1), columns), formation).map_err(undecided)
+    }
+
     fn relations(
         &self,
         columns: &[usize],
         precision: Precision,
     ) -> Result<Relations, CustomFamilyError> {
         let width = columns.len();
-        // The factor stands for every row, so it is resolved as the whole
-        // Jacobian is and not as a matrix of its own size.
-        let formation = factor_singular_band(
-            self.outputs * self.observations,
-            width,
-            (width as f64).sqrt(),
-        );
-        let data = factor_rank_partition(&self.factor.select(Axis(1), columns), formation)
-            .map_err(undecided)?;
+        let data = self.rows_on(columns)?;
         let limit = match precision {
             Precision::Rows => data.band,
-            // An eigenvalue `σ²` of the curvature is resolved to `√p·ε` of the largest.
-            Precision::Solver => {
-                let largest = data.singular_values.first().copied().unwrap_or(0.0);
-                data.band.max(largest * ((width as f64).sqrt() * f64::EPSILON).sqrt())
-            }
+            Precision::Solver => solver_limit(&data),
         };
         let rank = data.singular_values.partition_point(|&value| value > limit);
         let free = data.right_vectors.slice(s![rank.., ..]).t().to_owned();
@@ -296,13 +297,34 @@ impl Information {
         })
     }
 
-    /// Identified directions among `columns` alone.
-    pub(crate) fn rank_of(
+    /// How many directions of the columns `kept` the rows or a penalty tell apart, and
+    /// how many a step could resolve that only `dropped` columns have.
+    pub(crate) fn identified_by(
         &self,
-        columns: &[usize],
-        precision: Precision,
-    ) -> Result<usize, CustomFamilyError> {
-        Ok(columns.len() - self.relations(columns, precision)?.basis.ncols())
+        kept: &[usize],
+        dropped: &[usize],
+    ) -> Result<(usize, usize), CustomFamilyError> {
+        let identified = kept.len() - self.relations(kept, Precision::Rows)?.basis.ncols();
+        if dropped.is_empty() {
+            return Ok((identified, 0));
+        }
+        let data = self.rows_on(kept)?;
+        let rank = data.singular_values.partition_point(|&value| value > data.band);
+        let mut span = self
+            .factor
+            .select(Axis(1), kept)
+            .dot(&data.right_vectors.slice(s![..rank, ..]).t());
+        for (mut direction, &size) in span.columns_mut().into_iter().zip(&data.singular_values) {
+            direction /= size;
+        }
+        // Below the span, the triangle holds what the dropped columns have outside it.
+        let both = concatenate![Axis(1), span, self.factor.select(Axis(1), dropped)];
+        let triangle = qr(both.view(), QrMode::R).map_err(undecided)?.r;
+        let rest = triangle.slice(s![rank.., rank..]).to_owned();
+        let limit = solver_limit(&data);
+        let sizes = factor_rank_partition(&rest, 0.0).map_err(undecided)?.singular_values;
+        let unseen = sizes.iter().filter(|&&size| size > limit).count();
+        Ok((identified, unseen))
     }
 
     /// Which columns yield, and whether the model decides that.
@@ -447,6 +469,14 @@ pub fn audit_identifiability(
         probit_frailty_scale: 1.0,
     };
     Ok(Information::assemble(specs, &[], &origin)?.verdict(specs)?.audit)
+}
+
+/// The singular value below which a direction is lost in the curvature, whose
+/// eigenvalues `σ²` are resolved to `√p·ε` of the largest.
+fn solver_limit(data: &FactorRankPartition) -> f64 {
+    let largest = data.singular_values.first().copied().unwrap_or(0.0);
+    let resolved = (data.singular_values.len() as f64).sqrt() * f64::EPSILON;
+    data.band.max(largest * resolved.sqrt())
 }
 
 fn undecided(error: impl std::fmt::Display) -> CustomFamilyError {

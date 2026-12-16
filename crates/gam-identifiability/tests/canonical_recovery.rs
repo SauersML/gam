@@ -331,3 +331,38 @@ fn crossing_the_solver_s_limit_at_the_mode_is_no_change() {
         if refused { assert_refused(verdict) } else { verdict.expect("nothing changed") }
     }
 }
+
+/// An exact alias of one column of a pair moves the pair's singular value, and that
+/// is no new direction, however close the pair is to the solver's limit at the mode.
+#[test]
+fn an_alias_beside_a_pair_near_the_limit_adds_nothing_at_the_mode() {
+    let pair = |apart: f64| columns(&[&[(0, 1.0)], &[(0, 1.0), (1, apart)]]);
+    let copy = |apart: f64| columns(&[&[(0, 1.0), (1, apart)], &[(5, 1.0)]]);
+    for step in 0..40 {
+        let apart = 5e-8 * 1.02_f64.powi(step);
+        let specs = [
+            two_channel_block(1, pair(2e-7), pair(apart), 120),
+            two_channel_block(2, copy(2e-7), copy(apart), 100),
+        ];
+        let canonical = canonicalize(&specs, &[CoefficientCoordinate::Spanning; 2]);
+        assert_eq!(drops(&canonical), vec![("surface_2", 0)]);
+        check_mode(&specs, &canonical).unwrap_or_else(|error| panic!("{apart:e}: {error}"));
+    }
+}
+
+/// Two equal columns that a penalty tells apart use up one direction of the rows, not
+/// two, so a column that turns away from them at the mode is still found.
+#[test]
+fn a_new_direction_shows_beside_columns_only_a_penalty_tells_apart() {
+    let twins = columns(&[&[(0, 1.0)], &[(0, 1.0)]]);
+    let mut specs = [
+        two_channel_block(1, columns(&[&[(0, 1.0)]]), columns(&[&[(1, 1.0)]]), 100),
+        two_channel_block(2, twins.clone(), twins, 120),
+    ];
+    specs[1].penalties = vec![PenaltyMatrix::Dense(ndarray::array![[1.0, -1.0], [-1.0, 1.0]])];
+    specs[1].initial_log_lambdas = Array1::zeros(1);
+    specs[1].nullspace_dims = vec![1];
+    let canonical = canonicalize(&specs, &[CoefficientCoordinate::Spanning; 2]);
+    assert_eq!(drops(&canonical), vec![("surface_1", 0)]);
+    assert_refused(check_mode(&specs, &canonical));
+}
