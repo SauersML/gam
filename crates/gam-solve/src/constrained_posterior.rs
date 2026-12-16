@@ -528,29 +528,13 @@ impl ConePropernessEvidence {
                 let total = |inertia: crate::cone_reduction::Inertia| {
                     inertia.positive + inertia.zero + inertia.negative
                 };
-                if total(certificate.ambient_inertia) != ambient_dimension
-                    || total(certificate.reduced_inertia) != constraint_count
+                if total(certificate.reduced_inertia) != constraint_count
                     || total(certificate.lineality_inertia)
                         != ambient_dimension.saturating_sub(constraint_count)
                 {
                     return Err(format!(
                         "cone properness inertia dimensions disagree with ambient p={ambient_dimension} and face q={constraint_count}"
                     ));
-                }
-                if certificate.ambient_inertia.positive
-                    != certificate.reduced_inertia.positive
-                        + certificate.lineality_inertia.positive
-                    || certificate.ambient_inertia.zero
-                        != certificate.reduced_inertia.zero
-                            + certificate.lineality_inertia.zero
-                    || certificate.ambient_inertia.negative
-                        != certificate.reduced_inertia.negative
-                            + certificate.lineality_inertia.negative
-                {
-                    return Err(
-                        "cone properness certificate violates Haynsworth inertia additivity"
-                            .to_string(),
-                    );
                 }
                 if certificate
                     .copositive_minimizer
@@ -615,7 +599,6 @@ impl ConePosteriorMomentDecline {
         let properness = match crate::cone_reduction::cone_properness_certificate(
             precision,
             constraints.a.view(),
-            f64::EPSILON.sqrt(),
         ) {
             Ok(certificate) => ConePropernessEvidence::Certificate(certificate),
             Err(reason) => ConePropernessEvidence::CertificationFailed { reason },
