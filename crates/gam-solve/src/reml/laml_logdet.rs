@@ -58,14 +58,13 @@
 //! route's error bound `p·ε·σ_max·tr(H⁻¹)` exceeds `√ε·(1+|log|H||)`, i.e. exactly when
 //! the criterion cannot be reproduced to the tolerance its own consumers apply.
 
-use faer::Mat;
-use gam_linalg::faer_ndarray::{FaerArrayView, FaerSvd, householder_r};
+use gam_linalg::faer_ndarray::{FaerSvd, householder_r};
 use gam_linalg::matrix::DesignMatrix;
 use gam_linalg::pairwise_reduce::{
-    par_deterministic_try_block_fold_by_work, serial_deterministic_try_block_fold_by_work,
+    deterministic_try_block_fold_by_work, par_deterministic_try_block_fold_by_work,
 };
 use gam_runtime::resource::MemoryGovernor;
-use ndarray::{Array1, Array2, ArrayView1};
+use ndarray::{Array1, Array2, ArrayView1, ShapeBuilder, s};
 
 use super::reml_outer_engine::{DenseSpectralOperator, PseudoLogdetMode};
 use gam_terms::construction::CanonicalPenalty;
@@ -99,6 +98,9 @@ pub(crate) struct DataRoot {
     source_rows: usize,
     /// The most QRs that any row went through. Each one adds its own rounding.
     factorizations: usize,
+    /// The most rows, over those QRs together, that any row was factored with. The worst-case
+    /// rounding of the root grows with them.
+    path_rows: usize,
 }
 
 /// One design's memoized data root. It is keyed on the weights alone, so the
@@ -176,24 +178,30 @@ fn data_root_rows(
         for (mut row, &w) in block
             .rows_mut()
             .into_iter()
-            .zip(inputs.weights.slice(ndarray::s![rows]))
+            .zip(inputs.weights.slice(s![rows]))
         {
             row *= w.sqrt();
             for (total, v) in column_sq.iter_mut().zip(&row) {
                 *total += v * v;
             }
         }
-        let columns = FaerArrayView::new(&block).as_ref().to_owned();
+        let mut columns = Array2::zeros(block.raw_dim().f());
+        columns.assign(&block);
         drop(block);
-        Ok((householder_r(columns), column_sq, 1usize))
+        let path = (1usize, columns.nrows());
+        Ok((householder_r(columns), column_sq, path))
     };
-    type Factor = (Mat<f64>, Array1<f64>, usize);
-    let combine = |(upper, upper_sq, upper_depth): Factor, (lower, lower_sq, lower_depth): Factor| {
+    type Factor = (Array2<f64>, Array1<f64>, (usize, usize));
+    let combine = |(upper, upper_sq, upper_path): Factor, (lower, lower_sq, lower_path): Factor| {
         let above = upper.nrows();
-        let stacked = Mat::from_fn(above + lower.nrows(), p, |i, j| {
-            if i < above { upper[(i, j)] } else { lower[(i - above, j)] }
-        });
-        Ok((householder_r(stacked), upper_sq + lower_sq, upper_depth.max(lower_depth) + 1))
+        let mut stacked = Array2::zeros((above + lower.nrows(), p).f());
+        stacked.slice_mut(s![..above, ..]).assign(&upper);
+        stacked.slice_mut(s![above.., ..]).assign(&lower);
+        let path = (
+            upper_path.0.max(lower_path.0) + 1,
+            upper_path.1.max(lower_path.1) + stacked.nrows(),
+        );
+        Ok((householder_r(stacked), upper_sq + lower_sq, path))
     };
     // A design is streamed because it may not fit, so the blocks that run side by side are
     // reserved. That happens once and before the fold: a leaf that waited for memory inside it
@@ -212,16 +220,17 @@ fn data_root_rows(
     let folded = if reservation.is_some() {
         par_deterministic_try_block_fold_by_work(blocks, block_rows, factor_blocks, combine)
     } else {
-        serial_deterministic_try_block_fold_by_work(blocks, block_rows, factor_blocks, combine)
+        deterministic_try_block_fold_by_work(blocks, block_rows, factor_blocks, combine)
     }?;
-    let (r, column_sq, factorizations) =
-        folded.unwrap_or_else(|| (Mat::zeros(0, p), Array1::zeros(p), 0));
+    let (r, column_sq, (factorizations, path_rows)) =
+        folded.unwrap_or_else(|| (Array2::zeros((0, p)), Array1::zeros(p), (0, 0)));
     let root = std::sync::Arc::new(DataRoot {
         weights: inputs.weights.to_owned(),
-        rows: (0..r.nrows()).map(|i| Array1::from_shape_fn(p, |j| r[(i, j)])).collect(),
+        rows: r.rows().into_iter().map(|row| row.to_owned()).collect(),
         column_norms: column_sq.mapv(f64::sqrt),
         source_rows: n,
         factorizations,
+        path_rows,
     });
     if let Some(cache) = inputs.data_root {
         cache.store(std::sync::Arc::clone(&root));
@@ -443,10 +452,12 @@ fn root_scale_hessian_operator_inner(
     // `BᵀB` and the caller's `H` are two assemblies of the same sum, so they may differ by their
     // own roundoff and nothing more. That has two parts. The caller formed `XᵀWX` as a Gram, so
     // entry `(i, j)` carries up to `γ_n·‖b_i‖‖b_j‖` (`b = √W·X`), and the QR root's `RᵀR`
-    // reproduces `BᵀB` to `2γ_{n·p}·‖b_i‖‖b_j‖` from its columnwise backward error; the rest is
-    // the assembly roundoff of the penalty sum, `64·p·ε·max|H|`.
-    let gram_growth = gam_math::roundoff::accumulation_growth(data_root.source_rows.max(1))
-        + 2.0 * gam_math::roundoff::accumulation_growth(data_root.source_rows.max(1) * p.max(1));
+    // reproduces `BᵀB` to `2γ_{m·p}·‖b_i‖‖b_j‖` from its columnwise backward error, where `m` is
+    // the most rows any row was factored with; the rest is the assembly roundoff of the penalty
+    // sum, `64·p·ε·max|H|`.
+    let qr_bound = gam_math::roundoff::accumulation_growth(data_root.path_rows.max(1) * p.max(1));
+    let gram_growth =
+        gam_math::roundoff::accumulation_growth(data_root.source_rows.max(1)) + 2.0 * qr_bound;
     let assembly_band = 64.0 * (p as f64) * f64::EPSILON * scale.max(1.0);
     let mut worst = 0.0_f64;
     let mut reconstruction_tolerance = 0.0_f64;
@@ -558,7 +569,7 @@ fn root_scale_hessian_operator_inner(
         .into_iter()
         .map(|rows| {
             rows.map(|(range, lambda)| {
-                (left.slice(ndarray::s![range, ..p]).to_owned(), lambda)
+                (left.slice(s![range, ..p]).to_owned(), lambda)
             })
         })
         .collect();
@@ -567,16 +578,13 @@ fn root_scale_hessian_operator_inner(
     // ── The first-order error of `log|H| = 2·Σ ln σ_i`. The SVD moves each `σ_i` by at most
     //    `root_band`. The data half's QR moves column `j` of `B` by `Δb_j`, at most
     //    `γ_{m·p}·‖b_j‖`, and with it `log|BᵀB|` by `2·Σ_j Δb_jᵀ·B·H⁻¹e_j`, where
-    //    `‖B·H⁻¹e_j‖ = √(H⁻¹)_jj`. Of `m ≤ 5n/4` rows, `n` are the design's; the rest is the `p`
-    //    rows of `R` each block of at least `4p` rows takes along. The assembled matrix's band
-    //    `p·ε·‖H‖·Σ 1/σ_i²` is not this route's error: it is what the root was taken to avoid.
-    let qr_rows = data_root.source_rows + data_root.source_rows / 4;
-    let qr_growth = gam_math::roundoff::accumulation_growth(qr_rows.max(1) * p);
+    //    `‖B·H⁻¹e_j‖ = √(H⁻¹)_jj`. The assembled matrix's band `p·ε·‖H‖·Σ 1/σ_i²` is not this
+    //    route's error: it is what the root was taken to avoid.
     let from_svd: f64 = singular.iter().map(|sigma| root_band / sigma).sum();
     let from_qr: f64 = (0..p)
         .map(|j| {
             let inverse: f64 = (0..p).map(|i| (vectors_t[[i, j]] / singular[i]).powi(2)).sum();
-            qr_growth * data_root.column_norms[j] * inverse.sqrt()
+            qr_bound * data_root.column_norms[j] * inverse.sqrt()
         })
         .sum();
     let mut operator = DenseSpectralOperator::from_eigenpairs(
@@ -1223,12 +1231,14 @@ mod tests {
         assert_eq!(root.rows.len(), p);
         // Nine blocks: every row goes through its own QR and at most four more.
         assert_eq!(root.factorizations, 5);
+        assert_eq!(root.path_rows, 1024 + 4 * 2 * p);
         let ample = MemoryGovernor::with_budget_bytes(1 << 30);
         for governor in [&ample, &MemoryGovernor::with_budget_bytes(1)] {
             let other = root_on(4, governor);
             assert_eq!(root.rows, other.rows);
             assert_eq!(root.column_norms, other.column_norms);
             assert_eq!(root.factorizations, other.factorizations);
+            assert_eq!(root.path_rows, other.path_rows);
         }
 
         let stacked = Array2::from_shape_fn((p, p), |(i, j)| root.rows[i][j]);

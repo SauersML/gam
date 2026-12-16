@@ -3163,9 +3163,7 @@ pub(crate) fn operator_penalty_candidates_closed_form(
 /// consumers (PCG-against-implicit-H, Hutchinson EDF) reuse the operator's
 /// matvec without rebuilding the dense Gram. Below it, only the dense form is
 /// emitted — direct Cholesky on the small materialized H is faster than
-/// PCG-against-implicit-H. The crossover was measured by
-/// `bench_hessian_solve_dense_vs_implicit` in `benches/closed_form_criterion.rs`
-/// against the synthetic SPD-with-coupled-penalty fixture there.
+/// PCG-against-implicit-H.
 pub(crate) const CLOSED_FORM_OPERATOR_THRESHOLD: usize = 1500;
 
 /// Pure-Duchon (κ=0 / `length_scale = None`) counterpart of
