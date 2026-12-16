@@ -290,8 +290,7 @@ class LatentCoord:
     The bare data-fit ``½ ‖y − Φ(t) β‖²`` is invariant under any
     diffeomorphism ``t ↦ φ(t)`` (any reparameterization can be absorbed
     into a re-fit of β). This makes the inner Hessian *rank-deficient*
-    along the gauge orbit and IFT breaks. Supply ``aux_prior`` or pair this
-    block with an :class:`gamfit.penalties.IsometryPenalty` before fitting. ARD via
+    along the gauge orbit and IFT breaks. Supply ``aux_prior``. ARD via
     ``dim_selection=True`` is useful for pruning axes after the gauge is
     pinned, but it is rotation-symmetric and is not itself a gauge fix.
 
@@ -324,7 +323,7 @@ class LatentCoord:
     dim_selection : bool, default False
         Enable ARD on each latent axis. One ridge penalty per axis with
         its own log-precision; REML drives unused axes' precision to ∞.
-        Combines cleanly with ``aux_prior`` or ``IsometryPenalty``: the
+        Combines cleanly with ``aux_prior``: the
         gauge fix pins which axes are interpretable, ARD prunes which axes
         are needed. ARD alone does not identify a coordinate system.
     manifold : str | dict, default ``"auto"``

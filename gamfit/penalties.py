@@ -35,7 +35,6 @@ __all__ = [
     "BlockOrthogonalityPenalty",
     "BlockSparsityPenalty",
     "HarmonicRoughnessPenalty",
-    "IsometryPenalty",
     "IvaeRidgeMeanGauge",
     "MechanismSparsityPenalty",
     "MonotonicityPenalty",
@@ -98,7 +97,7 @@ class Penalty:
         )
 
     def _value_grad(self, t: np.ndarray) -> tuple[float, np.ndarray]:
-        value, grad, *_ = rust_module().analytic_penalty_value_grad(
+        value, grad = rust_module().analytic_penalty_value_grad(
             *self._documents_on(t.shape), t.ravel()
         )
         return value, grad.reshape(t.shape)
@@ -192,20 +191,6 @@ class BlockOrthogonalityPenalty(_BlockPenalty):
     groups: Sequence[Sequence[int]]
     weight: float = 1.0
     learnable: bool = False
-
-
-@dataclass(frozen=True, eq=False)
-class IsometryPenalty(_BlockPenalty):
-    """Keeps distances up to one common scale.
-
-    ``weight / 2`` times the squared difference between ``J'J / g`` and the identity, summed
-    over the rows, for the Jacobian ``J`` of the decoder and the mean ``g`` of the diagonal of
-    ``J'J`` over all rows. It has no value without a decoder, so ``value_grad`` refuses it.
-    """
-
-    kind = "isometry"
-
-    weight: float = 1.0
 
 
 @dataclass(frozen=True, eq=False)

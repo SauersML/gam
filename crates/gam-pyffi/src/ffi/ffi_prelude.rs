@@ -64,7 +64,7 @@ pub(crate) use gam::terms::smooth::build_term_collection_design;
 pub(crate) use gam::families::fit_orchestration::descriptors::build_analytic_penalty_registry_from_descriptors as build_analytic_penalty_registry_from_json;
 
 pub(crate) use gam::terms::{
-    AnalyticPenaltyKind, AnalyticPenaltyRegistry, IsometryEvaluationOrder, PenaltyTier,
+    AnalyticPenaltyKind, AnalyticPenaltyRegistry,
 };
 
 pub(crate) use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
