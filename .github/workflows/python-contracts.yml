@@ -84,7 +84,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          rm -rf dist
           maturin build --release -i python3 -o dist
           python -m pip install --force-reinstall dist/*.whl
 
