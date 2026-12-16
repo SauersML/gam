@@ -636,6 +636,15 @@ impl<S: JetField> Grid<S> {
         Self::new(gh, centre, factor, self.atoms.clone(), &self.weights[0])
     }
 
+    /// The grid of this grid's Gaussian given `readings`.
+    pub fn given(&self, gh: &GaussHermite, readings: &Readings<S>) -> Self {
+        let axes = self.dimension();
+        let law = GivenReadings::new(readings, &self.factor, axes);
+        let (shift, _) = law.at(&self.centre);
+        let centre = self.centre.iter().zip(product(&self.factor, &shift, axes)).map(|(m, step)| m.add(&step)).collect();
+        Self::new(gh, centre, product(&self.factor, &law.spread, axes), self.atoms.clone(), &self.weights[0])
+    }
+
     /// This grid moved to `centre`.
     pub fn recentred(&self, gh: &GaussHermite, centre: Vec<S>) -> Self {
         Self::new(gh, centre, self.factor.clone(), self.atoms.clone(), &self.weights[0])
@@ -1319,6 +1328,96 @@ impl<S: JetField> FactorAround<S> {
     }
 }
 
+/// The readings of the state at one node, as a function of it. Reading `r` is
+/// `y = c + σ (a · z + ε)` with standard normal `ε`, so it adds
+/// `−½ (residual_r − a_r · z)²` and a constant to the log-likelihood, with
+/// `residual = (y − c)/σ`.
+///
+/// Together they are Gaussian in `z`. Every Gaussian law they meet is therefore
+/// updated exactly ([`GivenReadings`]) before anything is integrated by a rule: a
+/// precise reading leaves a law far narrower than the prediction, which no rule
+/// spread like the prediction resolves.
+#[derive(Clone, Debug)]
+pub(crate) struct Readings<S> {
+    pub residuals: Vec<S>,
+    /// Readings by atoms.
+    pub loadings: Vec<S>,
+    /// The log of the product of the noise densities' peaks.
+    pub constant: S,
+}
+
+impl<S: JetField> Readings<S> {
+    /// `residual_r − a_r · z` at every one of `states`.
+    pub fn remainders(&self, r: usize, states: &States<'_, S>) -> impl Iterator<Item = S> + use<S> {
+        let atoms = states.centre.len();
+        let against: Vec<S> = self.loadings[r * atoms..(r + 1) * atoms].iter().map(JetField::neg).collect();
+        states.along(&self.residuals[r], &against)
+    }
+
+    /// The log-likelihood at every one of `states`.
+    pub fn log_likelihood(&self, states: &States<'_, S>) -> Vec<S> {
+        (0..self.residuals.len()).fold(vec![self.constant.clone(); states.size()], |mut sums, r| {
+            for (sum, rest) in sums.iter_mut().zip(self.remainders(r, states)) {
+                *sum = sum.sub(&square(&rest).scale(0.5));
+            }
+            sums
+        })
+    }
+}
+
+/// The law `N(m, F Fᵀ)` of a state given [`Readings`] of it, for any mean `m`. In
+/// the whitened coordinates `y` of `z = m + F y` it is `N(shift, M Mᵀ)` with
+/// `M Mᵀ = (I + BᵀB)⁻¹` and `B = A F`, which has no difference that a precise
+/// reading could cancel.
+struct GivenReadings<'a, S> {
+    readings: &'a Readings<S>,
+    /// `B`, readings by axes.
+    slopes: Vec<S>,
+    /// `M`, lower triangular.
+    spread: Vec<S>,
+    /// `ln det M` plus the readings' constant.
+    peak: S,
+}
+
+impl<'a, S: JetField> GivenReadings<'a, S> {
+    fn new(readings: &'a Readings<S>, factor: &[S], axes: usize) -> Self {
+        let slopes = product(&readings.loadings, factor, axes);
+        let zero = readings.constant.constant_like(0.0);
+        let precision: Vec<S> = (0..axes * axes)
+            .map(|at| {
+                let (i, j) = (at / axes, at % axes);
+                let own = zero.constant_like(if i == j { 1.0 } else { 0.0 });
+                slopes.chunks_exact(axes).fold(own, |sum, b| sum.add(&b[i].mul(&b[j])))
+            })
+            .collect();
+        let spread = precision_factor(&precision, axes);
+        let peak = (0..axes).fold(readings.constant.clone(), |peak, c| peak.add(&ln(&spread[c * axes + c])));
+        Self { readings, slopes, spread, peak }
+    }
+
+    /// `shift` for the mean `m`, and the log density of the readings under
+    /// `N(m, F Fᵀ)`.
+    fn at(&self, mean: &[S]) -> (Vec<S>, S) {
+        let axes = mean.len();
+        let zero = self.peak.constant_like(0.0);
+        let mut pull = vec![zero.clone(); axes];
+        let mut density = self.peak.clone();
+        for (r, residual) in self.readings.residuals.iter().enumerate() {
+            let a = &self.readings.loadings[r * axes..(r + 1) * axes];
+            let rest = a.iter().zip(mean).fold(residual.clone(), |rest, (a, m)| rest.sub(&a.mul(m)));
+            density = density.sub(&square(&rest).scale(0.5));
+            for (pull, b) in pull.iter_mut().zip(&self.slopes[r * axes..(r + 1) * axes]) {
+                *pull = pull.add(&b.mul(&rest));
+            }
+        }
+        let half: Vec<S> = (0..axes)
+            .map(|c| (c..axes).fold(zero.clone(), |sum, r| sum.add(&self.spread[r * axes + c].mul(&pull[r]))))
+            .collect();
+        let density = half.iter().fold(density, |density, h| density.add(&square(h).scale(0.5)));
+        (product(&self.spread, &half, axes), density)
+    }
+}
+
 /// A filtered log density split as `ln α(z) = s(z) + f(z)`: a smooth part
 /// `s` carried by its values on the density's grid, and the node
 /// log-likelihood factors `f` conditioned on since the last gap, kept as the
@@ -1469,6 +1568,9 @@ impl<'a, S: Jet> ForwardKernel<'a, S> {
 ///
 /// The function read there is the logarithm of a smoother residual, carried by
 /// the not-a-knot cubic spline through the nodes of `to`, linear beyond its hull.
+///
+/// Where the state is read at the gap's end, the inner points are those of its law
+/// given the readings too, and every term carries their predictive density.
 pub(crate) struct BackwardKernel<'a, S> {
     gh: &'a GaussHermite,
     to: &'a Grid<S>,
@@ -1477,33 +1579,75 @@ pub(crate) struct BackwardKernel<'a, S> {
     log_inner_weights: Vec<f64>,
     /// `F⁻¹` of `to`.
     inverse: Vec<S>,
-    /// `√q` on its atom's axis, atoms by axes.
+    /// `√q` on its atom's axis, atoms by axes: the factor of the state at the gap's
+    /// end given its start.
+    innovation_factor: Vec<S>,
+    /// The readings at the gap's end, in the coordinates `innovation_factor` whitens.
+    readings: Option<GivenReadings<'a, S>>,
+    /// The factor of the inner points: `innovation_factor`, given the readings.
     state_factor: Vec<S>,
-    /// `F⁻¹ √q`, lower triangular.
+    /// `F⁻¹` times `state_factor`, lower triangular.
     standardised_factor: Vec<S>,
 }
 
+/// Where a state is at the end of a gap ([`BackwardKernel`]).
+struct Arrival<S> {
+    /// The mean at the gap's end, by atom.
+    centre: Vec<S>,
+    /// With readings there: the mean of the standardised innovation by axis, and
+    /// the log density of the readings.
+    read: Option<(Vec<S>, S)>,
+}
+
 impl<'a, S: Jet> BackwardKernel<'a, S> {
-    pub fn new(gh: &'a GaussHermite, to: &'a Grid<S>, transitions: &'a [AtomTransition<S>]) -> Self {
+    pub fn new(
+        gh: &'a GaussHermite,
+        to: &'a Grid<S>,
+        transitions: &'a [AtomTransition<S>],
+        readings: Option<&'a Readings<S>>,
+    ) -> Self {
         let axes = to.dimension();
         let inverse = inverse_factor(&to.factor, &to.atoms);
-        let mut state_factor: Vec<S> = to.factor.iter().map(|f| f.constant_like(0.0)).collect();
+        let mut innovation_factor: Vec<S> = to.factor.iter().map(|f| f.constant_like(0.0)).collect();
         for (c, &k) in to.atoms.iter().enumerate() {
-            state_factor[k * axes + c] = innovation_root(&transitions[k]);
+            innovation_factor[k * axes + c] = innovation_root(&transitions[k]);
         }
+        let readings = readings.map(|readings| GivenReadings::new(readings, &innovation_factor, axes));
+        let state_factor = match &readings {
+            Some(law) => product(&innovation_factor, &law.spread, axes),
+            None => innovation_factor.clone(),
+        };
         let standardised_factor = product(&inverse, &state_factor, axes);
         let (rules, log_inner_weights) = inner_rules(gh, &standardised_factor, axes);
-        Self { gh, to, transitions, rules, log_inner_weights, inverse, state_factor, standardised_factor }
+        Self {
+            gh,
+            to,
+            transitions,
+            rules,
+            log_inner_weights,
+            inverse,
+            innovation_factor,
+            readings,
+            state_factor,
+            standardised_factor,
+        }
     }
 
-    /// Where the state `start` is on average at the gap's end.
-    fn centre(&self, start: &[S]) -> Vec<S> {
-        self.transitions.iter().zip(start).map(|(transition, z)| transition.phi.mul(z)).collect()
+    fn arrival(&self, start: &[S]) -> Arrival<S> {
+        let centre: Vec<S> = self.transitions.iter().zip(start).map(|(transition, z)| transition.phi.mul(z)).collect();
+        let Some(law) = &self.readings else { return Arrival { centre, read: None } };
+        let (shift, density) = law.at(&centre);
+        let steps = product(&self.innovation_factor, &shift, start.len());
+        Arrival { centre: centre.iter().zip(&steps).map(|(z, step)| z.add(step)).collect(), read: Some((shift, density)) }
     }
 
     /// `values` on `to`, at every inner point of the state `start`.
     pub fn read(&self, start: &[S], values: &[S]) -> Vec<S> {
-        let offset: Vec<S> = self.centre(start).iter().zip(&self.to.centre).map(|(z, mu)| z.sub(mu)).collect();
+        self.read_around(&self.arrival(start).centre, values)
+    }
+
+    fn read_around(&self, centre: &[S], values: &[S]) -> Vec<S> {
+        let offset: Vec<S> = centre.iter().zip(&self.to.centre).map(|(z, mu)| z.sub(mu)).collect();
         let standardised: Vec<S> =
             product(&self.inverse, &offset, self.rules.len()).iter().map(|y| y.scale(FRAC_1_SQRT_2)).collect();
         InnerPoints::new(self.gh.order, &standardised, &self.standardised_factor, &self.rules, |xs| {
@@ -1517,18 +1661,39 @@ impl<'a, S: Jet> BackwardKernel<'a, S> {
         factor.around(&self.state_factor, &self.rules)
     }
 
-    /// The log of every inner term of `E[exp(factor + values) | start]`.
+    /// The log of every inner term of `E[exp(factor + values) L | start]`, with `L` the
+    /// likelihood of the readings at the gap's end.
     pub fn terms(&self, start: &[S], factor: &FactorAround<S>, values: &[S]) -> Vec<S> {
-        factor
-            .at(&self.centre(start))
-            .iter()
-            .zip(self.read(start, values))
+        let Arrival { centre, read } = self.arrival(start);
+        let terms = factor
+            .at(&centre)
+            .into_iter()
+            .zip(self.read_around(&centre, values))
             .zip(&self.log_inner_weights)
-            .map(|((node, value), &weight)| add_real(&node.add(&value), weight))
-            .collect()
+            .map(|((node, value), &weight)| add_real(&node.add(&value), weight));
+        match read {
+            Some((_, density)) => terms.map(|term| term.add(&density)).collect(),
+            None => terms.collect(),
+        }
     }
 
-    /// `Π_k u_k^{powers[k]}` of the standardised innovations at every inner point.
+    /// The standardised innovation `u` of every atom at every inner point of the
+    /// state `start`, where readings at the gap's end make it depend on the start.
+    /// `None` without them: [`Self::innovation_power`] then serves every start.
+    pub fn innovations(&self, start: &[S]) -> Option<Vec<Vec<S>>> {
+        let law = self.readings.as_ref()?;
+        let (shift, _) = self.arrival(start).read?;
+        let axes = start.len();
+        let mut by_atom = vec![Vec::new(); axes];
+        for (c, &k) in self.to.atoms.iter().enumerate() {
+            let slopes: Vec<S> = law.spread[c * axes..(c + 1) * axes].iter().map(|m| m.scale(SQRT_2)).collect();
+            by_atom[k] = affine(shift[c].clone(), &slopes, &self.rules).collect();
+        }
+        Some(by_atom)
+    }
+
+    /// `Π_k u_k^{powers[k]}` of the standardised innovations at every inner point of
+    /// any state, without readings at the gap's end.
     pub fn innovation_power(&self, powers: &[u8]) -> Vec<f64> {
         self.rules.iter().zip(&self.to.atoms).fold(vec![1.0], |products, (rule, &k)| {
             rule.iter()

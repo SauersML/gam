@@ -7,8 +7,8 @@ use crate::model_build::print_inference_summary;
 use crate::text_table::{TextTable, declared_marks, write_json};
 use gam::families::custom_family::BlockwiseFitOptions;
 use gam::event_history::{
-    CovariateCells, CovariateSegment, CovariateValue, Event, EventHistoryCohort,
-    EventHistoryPredictor, ForecastRequest, FutureSegment, PopulationForecastRequest,
+    CovariateCells, CovariateSegment, CovariateValue, EventHistoryCohort, EventHistoryPredictor,
+    ForecastRequest, FutureSegment, MarkKind, PopulationForecastRequest,
     ReferenceStrata, SubjectHistory, code_covariate_value, fit_event_history_formulas,
     mark_index_of, pit_uniform_distance, resolve_mark_vocabulary,
 };
@@ -32,10 +32,11 @@ impl<'a> EventTables<'a> {
         })
     }
 
-    /// Every subject's history. `marks` holds the mark index of each event row, and a
-    /// segment's row is its row in the covariates table; without that table everybody
-    /// has row zero throughout.
-    fn histories(&self, marks: &[usize]) -> Result<Vec<SubjectHistory>, String> {
+    /// Every subject's history. `marks` holds the mark index of each event row and `kinds`
+    /// the kind of each mark; a measured mark's row has its value in the optional column
+    /// `value`, which is empty elsewhere. A segment's row is its row in the covariates
+    /// table; without that table everybody has row zero throughout.
+    fn histories(&self, marks: &[usize], kinds: &[MarkKind]) -> Result<Vec<SubjectHistory>, String> {
         let ids = self.subjects.column("id")?;
         let index: HashMap<&str, usize> = ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
         if index.len() < ids.len() {
@@ -56,11 +57,20 @@ impl<'a> EventTables<'a> {
                 exit,
                 events: Vec::new(),
                 segments: Vec::new(),
+                readings: Vec::new(),
             })
             .collect();
         let times = self.events.numbers("time")?;
-        for ((id, time), &mark) in self.events.column("id")?.into_iter().zip(times).zip(marks) {
-            histories[position(id, "events")?].events.push(Event { time, mark });
+        let values = if self.events.headers.iter().any(|name| name == "value") {
+            self.events.column("value")?
+        } else {
+            vec![""; times.len()]
+        };
+        for (((id, time), &mark), value) in self.events.column("id")?.into_iter().zip(times).zip(marks).zip(values) {
+            let value = (!value.is_empty())
+                .then(|| value.parse::<f64>().map_err(|_| format!("the value {value:?} of a measured mark is not a number")))
+                .transpose()?;
+            histories[position(id, "events")?].record(kinds, time, mark, value).map_err(|e| e.to_string())?;
         }
         if let Some(table) = &self.covariates {
             let starts = table.numbers("start")?;
@@ -139,7 +149,7 @@ pub(crate) fn run_forecast_events(args: ForecastEventsArgs) -> CliResult<()> {
     let tables = EventTables::read(&args.tables)?;
     let mark = |label| mark_index_of(predictor.mark_names(), label).map_err(|e| e.to_string());
     let marks = tables.events.column("mark")?.into_iter().map(mark).collect::<Result<Vec<_>, _>>()?;
-    let histories = tables.histories(&marks)?;
+    let histories = tables.histories(&marks, predictor.mark_kinds())?;
     let names = predictor.covariate_names();
     let covariates = tables.covariate_matrix(names, |j, cells| {
         let levels = &predictor.covariate_levels()[j];
@@ -265,7 +275,7 @@ pub(crate) fn run_fit_events(args: FitEventsArgs) -> CliResult<()> {
     }
     let (mark_names, mark_kinds, marks) = resolve_mark_vocabulary(declared_marks(&args.marks)?, &event_marks)
         .map_err(|e| e.to_string())?;
-    let subjects = tables.histories(&marks)?;
+    let subjects = tables.histories(&marks, &mark_kinds)?;
     let covariate_names = tables.covariate_names();
     let mut covariate_levels = Vec::with_capacity(covariate_names.len());
     let table = tables.covariate_matrix(&covariate_names, |_, cells| {
@@ -318,6 +328,12 @@ pub(crate) fn run_fit_events(args: FitEventsArgs) -> CliResult<()> {
         "mark_kinds".to_string(),
         json!(mark_kinds.iter().map(|k| k.name()).collect::<Vec<_>>()),
     );
+    let noise = fit.measurement_noise();
+    if !noise.is_empty() {
+        let noise: Map<String, Value> =
+            noise.into_iter().map(|(mark, sd)| (mark_names[mark].clone(), json!(sd))).collect();
+        summary.insert("measurement_noise".to_string(), Value::Object(noise));
+    }
     summary.insert("covariates".to_string(), json!(covariate_names));
     summary.insert("covariate_levels".to_string(), json!(covariate_levels));
     summary.insert(

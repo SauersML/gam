@@ -19,7 +19,7 @@
 use super::chain::{GaussHermite, log_sum_exp, product_grid_size};
 use super::cohort::{
     CohortNodes, CovariateSegment, EventHistoryCohort, EventHistoryError, MarkKind, SubjectHistory,
-    SubjectNodes, cell_rule, expand_nodes, mesh_cells,
+    SubjectNodes, cell_rule, expand_nodes_in, mesh_cells,
 };
 use super::marginal::{FilteredNode, SubjectInputs, expected_intensities, filter_to_end};
 use super::predictor::{EventHistoryPredictor, ParameterState};
@@ -75,12 +75,17 @@ impl IntensityRows {
         eta0
     }
 
-    /// The posterior mean of `exp(η⁰)`, `rows × marks`.
+    /// The posterior mean of `exp(η⁰)`, `rows × marks`. For a measured mark it is
+    /// that of the mean reading, in the mark's own unit.
     pub(crate) fn mean_rates(&self, model: &EventHistoryPredictor) -> Result<Array2<f64>, EventHistoryError> {
         let marks = self.designs.len();
         let eta0 = self.eta0(&model.fitted);
         let mut rates = Array2::from_shape_fn((self.times.len(), marks), |(row, d)| eta0[row * marks + d]);
         for (d, design) in self.designs.iter().enumerate() {
+            if let Some(unit) = model.document.units.iter().find(|unit| unit.mark == d) {
+                rates.column_mut(d).mapv_inplace(|eta| unit.centre + unit.scale * eta);
+                continue;
+            }
             let over_the_mode = model.document.posterior.mean_exponentials(d, design, model.quadrature_tolerance())?;
             for (rate, factor) in rates.column_mut(d).iter_mut().zip(&over_the_mode) {
                 *rate = rate.exp() * factor;
@@ -122,6 +127,7 @@ impl Intensities {
             gh,
             continuation_gap: 0.0,
             log_normaliser: self.log_normaliser.as_ref().map(|values| &values[rows]),
+            log_noise: &state.log_noise,
         }
     }
 }
@@ -158,7 +164,13 @@ impl HistoryNodes {
             subjects: vec![history.clone()],
         };
         one.validate()?;
-        let nodes = expand_nodes(&one, model.document.quadrature_order, model.document.mesh_refinement + refinement)?;
+        let document = &model.document;
+        let nodes = expand_nodes_in(
+            &one,
+            document.units.clone(),
+            document.quadrature_order,
+            document.mesh_refinement + refinement,
+        )?;
         let rows = IntensityRows::new(model, nodes.node_data.view())?;
         Ok(Self { nodes, rows })
     }
@@ -411,6 +423,7 @@ impl Window<'_> {
                 exposures: Array2::from_shape_fn((count, marks), |(n, d)| if run.exposed[d] { weights[n] } else { 0.0 }),
                 counts: Array2::zeros((count, marks)),
                 covariate_rows: vec![0; count],
+                readings: vec![Vec::new(); count],
                 times,
                 weights,
             };

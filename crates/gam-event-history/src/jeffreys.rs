@@ -35,11 +35,16 @@ use std::sync::Arc;
 impl EventHistoryFamily {
     /// Record what bounds the coefficients without Jeffreys' prior: a matrix whose
     /// kernel is what neither a penalty of a mark's block nor an event of the mark
-    /// reaches. Every other block is held out of the kernel whole.
+    /// reaches. Every other block, and that of a measured mark, is held out of the
+    /// kernel whole.
     pub(super) fn with_penalties(mut self, specs: &[ParameterBlockSpec]) -> Self {
         let offsets = self.block_offsets();
         let mut bounded = Array2::eye(self.total_width());
+        let measured: Vec<usize> = self.measured_marks().collect();
         for (d, (design, spec)) in self.designs.iter().zip(specs).enumerate() {
+            if measured.contains(&d) {
+                continue;
+            }
             let block = offsets[d]..offsets[d + 1];
             let mut sum = Array2::zeros((block.len(), block.len()));
             let events = fast_xt_diag_x(&**design, &self.at_nodes(|subject| subject.counts.column(d).to_vec()));

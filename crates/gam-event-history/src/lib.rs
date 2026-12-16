@@ -30,7 +30,7 @@ mod window;
 
 pub use cohort::{
     CohortNodes, CovariateCells, CovariateSegment, CovariateValue, Event, EventHistoryCohort,
-    EventHistoryError, MarkKind, SubjectHistory, SubjectNodes, code_covariate_value,
+    EventHistoryError, MarkKind, MeasuredUnit, Reading, SubjectHistory, SubjectNodes, code_covariate_value,
     mark_index_of, observed_mark_vocabulary, resolve_mark_vocabulary,
 };
 pub use covariance::{effective_rank, temporal_covariance};

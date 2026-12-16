@@ -94,6 +94,7 @@ impl EventHistoryFamily {
         let marks = self.marks();
         let latent = &beta[self.block_offsets()[marks]..];
         let rates = self.atom_rates(latent);
+        let log_noise = self.log_noise(beta);
         let normaliser = match self.centring() {
             Some(tables) => Some((tables, self.log_normaliser(tables, beta)?)),
             None => None,
@@ -105,7 +106,7 @@ impl EventHistoryFamily {
                 nodes: subject, eta0: &self.node_predictors(states, beta, rows),
                 loadings: &latent[..marks * self.atoms], rates: &rates,
                 time_scale: self.time_scale, gh: &self.gh, continuation_gap: 0.0,
-                log_normaliser: held.as_deref(),
+                log_normaliser: held.as_deref(), log_noise: &log_noise,
             };
             subject_marginal(&inputs, Evaluation::Value).map(|result| result.loglik)
         }).collect();
@@ -127,6 +128,7 @@ impl EventHistoryFamily {
         let total = beta.len();
         let latent = &beta[self.block_offsets()[marks]..];
         let rates = self.atom_rates(latent);
+        let log_noise = self.log_noise(beta);
         let charts: Vec<Option<[S; 2]>> = self.free_rate_slots().iter()
             .map(|slot| slot.map(|slot| rate_chart_derivatives(self.rate_band, &latent[slot])))
             .collect();
@@ -154,7 +156,7 @@ impl EventHistoryFamily {
                 nodes: subject, eta0: &self.node_predictors(states, beta, rows),
                 loadings: &latent[..marks * self.atoms], rates: &rates,
                 time_scale: self.time_scale, gh: &self.gh, continuation_gap: 0.0,
-                log_normaliser: held.as_ref().map(|(values, _)| values.as_slice()),
+                log_normaliser: held.as_ref().map(|(values, _)| values.as_slice()), log_noise: &log_noise,
             };
             let coefficients = Coefficients {
                 designs: &designs, charts: &charts,
@@ -279,6 +281,7 @@ mod tests {
             covariate_names: Vec::new(), covariate_levels: Vec::new(),
             covariates: Array2::zeros((1, 0)),
             subjects: vec![SubjectHistory {
+                readings: Vec::new(),
                 id: "one".to_string(), entry: 0.0, exit: 6.0,
                 events: vec![Event { time: 6.0, mark: 0 }],
                 segments: vec![CovariateSegment { start: 0.0, row: 0 }],
@@ -435,7 +438,7 @@ mod tests {
         let mut cohort = EventHistoryCohort {
             mark_names: vec!["event".to_string()], mark_kinds: vec![MarkKind::Recurrent],
             covariate_names: Vec::new(), covariate_levels: Vec::new(), covariates: Array2::zeros((1, 0)),
-            subjects: vec![SubjectHistory { id: "one".to_string(), entry: 0.0, exit: 1.0,
+            subjects: vec![SubjectHistory { readings: Vec::new(), id: "one".to_string(), entry: 0.0, exit: 1.0,
                 events: vec![Event { time: event_time, mark: 0 }],
                 segments: vec![CovariateSegment { start: 0.0, row: 0 }] }],
         };
@@ -726,6 +729,7 @@ mod tests {
         let subjects: Vec<SubjectHistory> = (0..4).map(|i| {
             let exit = 6.0 - 0.75 * i as f64;
             SubjectHistory {
+                readings: Vec::new(),
                 id: format!("s{i}"), entry: 0.0, exit,
                 events: if i % 2 == 0 { vec![Event { time: exit, mark: 0 }] } else { Vec::new() },
                 segments: vec![CovariateSegment { start: 0.0, row: 0 }],

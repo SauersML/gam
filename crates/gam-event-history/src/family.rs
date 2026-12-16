@@ -528,11 +528,25 @@ impl EventHistoryFamily {
         self.atoms > 0
     }
 
+    /// The measured marks, in mark order: those with a noise scale.
+    pub(crate) fn measured_marks(&self) -> impl Iterator<Item = usize> {
+        self.nodes.units.iter().map(|unit| unit.mark)
+    }
+
+    /// Every measured mark with its log noise scale `ln σ_d`, in the units of
+    /// `CohortNodes::units`. They end the coefficient vector, so `coefficients` may
+    /// be any tail of it that holds them.
+    fn log_noise<S: Clone>(&self, coefficients: &[S]) -> Vec<(usize, S)> {
+        let noise = &coefficients[coefficients.len() - self.nodes.units.len()..];
+        self.measured_marks().zip(noise.iter().cloned()).collect()
+    }
+
+    /// The width of every block: one per mark, then the latent block of a model with
+    /// atoms, then the noise block of one with measured marks.
     fn block_widths(&self) -> Vec<usize> {
         let mut widths: Vec<usize> = self.designs.iter().map(|d| d.ncols()).collect();
-        if self.has_latent_block() {
-            widths.push(self.latent_width());
-        }
+        widths.extend(self.has_latent_block().then(|| self.latent_width()));
+        widths.extend(Some(self.nodes.units.len()).filter(|&width| width > 0));
         widths
     }
 
@@ -547,22 +561,19 @@ impl EventHistoryFamily {
         offsets
     }
 
-    /// Total coefficient count: every mark block then the latent block.
+    /// Total coefficient count.
     pub fn total_width(&self) -> usize {
         self.block_widths().iter().sum()
     }
 
     fn validate_states(&self, states: &[ParameterBlockState]) -> Result<(), String> {
         let marks = self.marks();
-        let expected = marks + usize::from(self.has_latent_block());
-        if states.len() != expected {
+        let widths = self.block_widths();
+        if states.len() != widths.len() {
             return Err(format!(
-                "event-history family expects {expected} blocks (one per mark{}), got {}",
-                if self.has_latent_block() {
-                    " plus the latent block"
-                } else {
-                    ""
-                },
+                "event-history family of {marks} marks and {} atoms expects {} blocks, got {}",
+                self.atoms,
+                widths.len(),
                 states.len()
             ));
         }
@@ -582,12 +593,13 @@ impl EventHistoryFamily {
                 ));
             }
         }
-        if self.has_latent_block() && states[marks].beta.len() != self.latent_width() {
-            return Err(format!(
-                "latent block has {} coefficients, expected {}",
-                states[marks].beta.len(),
-                self.latent_width()
-            ));
+        for (state, width) in states.iter().zip(&widths).skip(marks) {
+            if state.beta.len() != *width {
+                return Err(format!(
+                    "a block after the marks' has {} coefficients, expected {width}",
+                    state.beta.len()
+                ));
+            }
         }
         Ok(())
     }
@@ -681,7 +693,11 @@ impl EventHistoryFamily {
     /// `c = w E[λ | past]`, both under the FILTERED density, which is what
     /// makes them the increments of a martingale — uncorrelated under the
     /// null, with `Σ_n c_n` as the exact predictable variation the
-    /// covariance score subtracts.
+    /// covariance score subtracts. A reading's score is that of its own predictive
+    /// density `p(y | past)` in the predictor `η`, and its curvature the information
+    /// there: `(y − E[η | past])/S` and `1/S` for the predictive variance `S`. Both
+    /// are read as `E[(y − η)/σ² | y, past]` and `1/σ² − Var(η | y, past)/σ⁴`, on the
+    /// grid the reading placed.
     pub(crate) fn residuals(
         &self,
         states: &[ParameterBlockState],
@@ -692,6 +708,7 @@ impl EventHistoryFamily {
         let latent: Vec<f64> = states[marks..].iter().flat_map(|state| state.beta.iter().copied()).collect();
         let loadings = &latent[..marks * atoms];
         let rates = self.atom_rates(&latent);
+        let log_noise = self.log_noise(&latent);
         let centring = if let Some(reference) = self.reference.as_ref() {
             let values = self.refresh_normaliser(states)?;
             Some(reference.carry_to_nodes(
@@ -725,11 +742,13 @@ impl EventHistoryFamily {
                     gh,
                     continuation_gap: 0.0,
                     log_normaliser: normaliser.as_deref(),
+                    log_noise: &log_noise,
                 };
                 let mut scores = Vec::with_capacity(n * marks);
                 let mut curvatures = Vec::with_capacity(n * marks);
+                let mut fourth_cumulants = Vec::with_capacity(n * marks);
                 let mut node = 0;
-                forward_filter(&inputs, None, &all_marks, false, &mut |filtered| {
+                forward_filter(&inputs, None, &all_marks, !log_noise.is_empty(), &mut |filtered| {
                     let intensities = expected_intensities(
                         &filtered.grid,
                         &filtered.log_predicted,
@@ -743,6 +762,11 @@ impl EventHistoryFamily {
                         let c = subject.exposures[[node, d]] * intensities[d];
                         scores.push(subject.counts[[node, d]] - c);
                         curvatures.push(c);
+                        fourth_cumulants.push(c);
+                    }
+                    for (mark, score, information) in filtered.reading_scores() {
+                        scores[node * marks + mark] = score;
+                        curvatures[node * marks + mark] = information;
                     }
                     node += 1;
                 })
@@ -751,6 +775,7 @@ impl EventHistoryFamily {
                     times: subject.times.clone(),
                     scores,
                     curvatures,
+                    fourth_cumulants,
                 })
             })
             .collect()
@@ -1371,11 +1396,25 @@ impl EventHistoryFit {
         self.nodes.marks
     }
 
+    /// `ln σ` of every measured mark, in the units of `CohortNodes::units`; `None`
+    /// without one.
+    pub(crate) fn log_noise(&self) -> Option<&Array1<f64>> {
+        self.fit.block_states.last().map(|state| &state.beta).filter(|_| !self.nodes.units.is_empty())
+    }
+
+    /// Every measured mark with the standard deviation of a reading about its
+    /// predictor and the latent state, in the mark's own unit.
+    pub fn measurement_noise(&self) -> Vec<(usize, f64)> {
+        let log_noise = self.log_noise().into_iter().flatten();
+        self.nodes.units.iter().zip(log_noise).map(|(unit, log)| (unit.mark, unit.scale * log.exp())).collect()
+    }
+
     /// Fitted coefficients of the mark-`d` block: the coefficients of the
     /// population log-intensity surface `η⁰`. `exp(η⁰)` is the intensity
     /// averaged over the latent state, since the latent term enters as
     /// `−½|a_d|² + a_d · z`, whose Gaussian mixing the shift cancels exactly
-    /// (`docs/event-history.md` derives it).
+    /// (`docs/event-history.md` derives it). For a measured mark `η⁰` is the mean
+    /// reading, as `(value − centre)/scale` of its `MeasuredUnit`.
     pub fn mark_coefficients(&self, d: usize) -> &Array1<f64> {
         &self.fit.block_states[d].beta
     }
@@ -1494,6 +1533,24 @@ pub(crate) fn latent_block_spec(
         nullspace_dims,
         initial_log_lambdas: Array1::from(log_lambdas),
         initial_beta: Some(initial_beta),
+        gauge_priority: 100,
+        jacobian_callback: None,
+        stacked_design: None,
+        stacked_offset: None,
+    })
+}
+
+/// The log noise scales of the measured marks. `None` starts every one at its mark's
+/// own standard deviation, one in the model's units.
+fn noise_block_spec(n_obs: usize, measured: usize, start: Option<&Array1<f64>>) -> Result<ParameterBlockSpec, EventHistoryError> {
+    Ok(ParameterBlockSpec {
+        name: "noise".to_string(),
+        design: DesignMatrix::Dense(DenseDesignMatrix::from(Arc::new(identity_pattern_design(n_obs, measured)?))),
+        offset: Array1::zeros(n_obs),
+        penalties: Vec::new(),
+        nullspace_dims: Vec::new(),
+        initial_log_lambdas: Array1::zeros(0),
+        initial_beta: Some(start.cloned().unwrap_or_else(|| Array1::zeros(measured))),
         gauge_priority: 100,
         jacobian_callback: None,
         stacked_design: None,
@@ -1672,6 +1729,8 @@ pub(crate) struct RankStart {
     /// so a candidate starts its population surfaces where the fit one rank
     /// down left them rather than from zero; empty when nothing is carried.
     pub mark_betas: Vec<Array1<f64>>,
+    /// Its log noise scales; `None` without measured marks or without an incumbent.
+    pub log_noise: Option<Array1<f64>>,
     /// The rank-`K` loadings, `marks × K` row-major.
     pub loadings: Vec<f64>,
     /// `ln(rate · T̄)` of every atom the fit already has.
@@ -1694,6 +1753,7 @@ impl RankStart {
     pub(crate) fn of(fit: &EventHistoryFit, atom: Option<NewAtom>) -> Self {
         Self {
             mark_betas: fit.fit.block_states[..fit.marks()].iter().map(|s| s.beta.clone()).collect(),
+            log_noise: fit.log_noise().cloned(),
             loadings: fit.loadings.iter().copied().collect(),
             log_rates: fit.log_rates.clone(),
             log_lambdas: fit.atom_log_lambdas.clone(),
@@ -2315,6 +2375,10 @@ pub(crate) fn fit_at_rank(
                 rate_band(&nodes, time_scale)?,
             )?);
         }
+        if !nodes.units.is_empty() {
+            let start = start.and_then(|start| start.log_noise.as_ref());
+            specs.push(noise_block_spec(nodes.total_nodes, nodes.units.len(), start)?);
+        }
         let family = EventHistoryFamily::new(
             Arc::clone(&nodes),
             dense.clone(),
@@ -2703,7 +2767,9 @@ fn added_atom_probe(
             loadings[d * atoms + k] = fit.loadings[[d, k]];
         }
     }
-    states.push(ParameterBlockState { beta: loadings, eta: Array1::zeros(nodes.total_nodes) });
+    for beta in std::iter::once(loadings).chain(fit.log_noise().cloned()) {
+        states.push(ParameterBlockState { beta, eta: Array1::zeros(nodes.total_nodes) });
+    }
     let probe = EventHistoryFamily::new(
         nodes, designs, atoms, order, fit.time_scale, rates, fit.family.quadrature_tolerance,
     )?

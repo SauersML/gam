@@ -74,6 +74,11 @@ def _same_value(a: Any, b: Any) -> bool:
         return False
 
 
+def _reading(value: Any) -> float | None:
+    """A measured mark's value; ``None`` where a table leaves the cell empty."""
+    return None if value is None or value != value else float(value)
+
+
 def _is_categorical(values: np.ndarray) -> bool:
     """A covariate column is categorical when it is not numeric: strings,
     booleans, pandas categoricals. Numeric codes stay continuous; declare
@@ -105,7 +110,7 @@ class EventHistoryPredictor:
 
     @property
     def mark_kinds(self) -> dict[str, str]:
-        """Kind of every mark: ``recurrent``, ``once`` or ``terminal``."""
+        """Kind of every mark: ``recurrent``, ``once``, ``terminal`` or ``measured``."""
         return dict(zip(self._predictor.mark_names(), self._predictor.mark_kinds()))
 
     @property
@@ -127,7 +132,8 @@ class EventHistoryPredictor:
 
     def baseline_rates(self, covariates: Mapping[str, Any] | Sequence[Any], times: Sequence[float], *, stratum: int = 0) -> np.ndarray:
         """Each mark's baseline rate ``exp(η⁰)`` at the given times, times ×
-        marks: its posterior mean. The centring law defines what population
+        marks: its posterior mean. For a measured mark it is the mean reading, in
+        the mark's own unit. The centring law defines what population
         the rate averages over; a late-start population forecast is a different
         conditional quantity."""
         return np.asarray(self._predictor.baseline_rates(
@@ -162,7 +168,7 @@ class EventHistoryPredictor:
         self,
         entry: float,
         exit: float,
-        events: Sequence[tuple[float, Any]],
+        events: Sequence[tuple[float, Any] | tuple[float, Any, float]],
         covariates: Mapping[str, Any] | Sequence[Any] | Sequence[tuple[float, Any]],
         horizons: Sequence[float],
         *,
@@ -172,7 +178,8 @@ class EventHistoryPredictor:
     ) -> dict[str, Any]:
         """Forecast a history that is not a training subject's, from its own
         records: ``entry`` and ``exit``, ``events`` as ``(time, mark)`` pairs
-        (mark names; an event at or before the entry is prior history), and
+        (mark names; an event at or before the entry is prior history) and
+        ``(time, mark, value)`` for a reading of a measured mark, and
         ``covariates`` as one record holding from the entry or ``(start,
         record)`` pairs whose first start is at or before the entry. With
         ``cutoff``, the history is cut to what was known then — events at or
@@ -181,8 +188,9 @@ class EventHistoryPredictor:
         cutoff, and records after it cannot change it; ``horizons`` and the
         forecast window then open at the cutoff. ``future`` is the covariate
         path over the window as in :meth:`EventHistoryModel.forecast`."""
-        event_time = [float(time) for time, _ in events]
-        event_marks = [str(mark) for _, mark in events]
+        event_time = [float(event[0]) for event in events]
+        event_marks = [str(event[1]) for event in events]
+        event_values = [_reading(*event[2:]) if len(event) > 2 else None for event in events]
         segments = self._future(covariates, float(entry))
         if not segments:
             raise FormulaError("forecast_history needs the history's covariate values")
@@ -195,6 +203,7 @@ class EventHistoryPredictor:
             float(exit),
             event_time,
             event_marks,
+            event_values,
             starts,
             records,
             None if cutoff is None else float(cutoff),
@@ -292,6 +301,12 @@ class EventHistoryModel(EventHistoryPredictor):
         return self._native.reference_certificate()
 
     @property
+    def measurement_noise(self) -> dict[str, float]:
+        """For every measured mark, the standard deviation of a reading about its
+        predictor and the latent state, in the mark's own unit."""
+        return dict(self._native.measurement_noise())
+
+    @property
     def atom_evidence(self) -> np.ndarray:
         """Decrease in the fitted Laplace criterion for each accepted atom.
         This is an approximate structure score, not an exact Bayes factor."""
@@ -314,7 +329,8 @@ class EventHistoryModel(EventHistoryPredictor):
         """``C(0)``: the posterior mean of the covariance across marks of the
         latent log-intensity deviations at one time, shape ``(marks, marks)``.
         This is the latent object the model identifies; each atom contributes
-        its mode ``a aᵀ`` plus the posterior spread of its loadings."""
+        its mode ``a aᵀ`` plus the posterior spread of its loadings. A measured mark
+        enters in standard deviations of its training readings."""
         return np.asarray(self._native.covariance())
 
     @property
@@ -482,7 +498,7 @@ def fit_event_history(
     """Fit an event-history model.
 
     ``subjects`` has columns ``id, entry, exit``; ``events`` has ``id, time,
-    mark``; ``covariates`` has ``id, start`` and the covariate columns, one row
+    mark``, and ``value`` when a mark is measured; ``covariates`` has ``id, start`` and the covariate columns, one row
     per covariate segment (a subject's covariates are constant from ``start``
     until its next segment), or is absent for a model of time alone. String, boolean or categorical covariate columns
     are categorical covariates; numeric columns are continuous. ``formula``
@@ -496,6 +512,14 @@ def fit_event_history(
     A terminal mark ends follow-up (the subject's ``exit`` is its time), a
     once-only mark removes the subject from that mark's risk set, a recurrent
     mark can fire any number of times.
+
+    A ``measured`` mark never fires. Its rows in ``events`` are readings, such as
+    laboratory values: each has a ``value``, which is empty (``None`` or NaN) for
+    every other mark. A reading is ``predictor + latent state + noise``: its formula
+    gives the mean, the latent state is the one all marks share, so a reading moves
+    the risks it goes together with, and the noise is Gaussian with a fitted standard
+    deviation (``measurement_noise``). A reading nobody took is no row; readings lie
+    between the subject's ``entry`` and ``exit``.
 
     The rank of the latent covariance is grown from zero by the evidence:
     each atom is proposed by the covariance score of the residuals, its
@@ -543,6 +567,10 @@ def fit_event_history(
     event_time = _column(events, "time").astype(float).tolist()
     if covariates is None:
         covariates = {id_column: subject_values, "start": _column(subjects, "entry")}
+    event_values = (
+        [_reading(value) for value in _column(events, "value")]
+        if "value" in _column_names(events) else [None] * len(event_time)
+    )
     covariate_names = [
         c for c in _column_names(covariates) if c not in (id_column, "start")
     ]
@@ -605,6 +633,7 @@ def fit_event_history(
         event_subject,
         event_time,
         mark_values,
+        event_values,
         segment_subject,
         segment_start,
         segment_row,
