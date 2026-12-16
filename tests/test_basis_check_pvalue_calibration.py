@@ -52,6 +52,9 @@ LEVELS = (0.10, 0.05, 0.01)
 TAIL = 1e-3
 TESTED = "radial_enrichment"
 NOT_MEASURED = "conditional_reference_unavailable"
+# At n=200 the alternative has at most 25 columns. A default smooth whose knots
+# grew past that is already finer than the alternative, so there is no test.
+GROWN = "enrichment_budget_below_realized_width"
 
 
 def _draw(family: str, eta: np.ndarray, rng: np.random.Generator) -> np.ndarray:
@@ -138,12 +141,14 @@ def _low_rate(x):
 )
 def test_basis_check_is_uniform_under_an_adequate_basis(family, truth, reps, not_measured_rate):
     p_values, provenance = _basis_check_p_values(family, 200, "y ~ s(x)", truth, reps, SEED)
-    assert set(provenance) <= {TESTED, NOT_MEASURED, "fit_refused"}, provenance
+    assert set(provenance) <= {TESTED, NOT_MEASURED, GROWN, "fit_refused"}, provenance
     measured = reps - provenance["fit_refused"]
     # The rate at which the conditional reference declines is a property of the
     # regime; it is bounded by the rate the bench measured, not assumed zero.
     ceiling = int(stats.binom.isf(TAIL, measured, not_measured_rate)) if not_measured_rate else 0
     assert provenance[NOT_MEASURED] <= ceiling, provenance
+    # The Gaussian cell measured 5 grown smooths in 300 at this seed.
+    assert provenance[GROWN] <= int(stats.binom.isf(TAIL, measured, 5 / 300)), provenance
     _assert_calibrated(p_values)
 
 
