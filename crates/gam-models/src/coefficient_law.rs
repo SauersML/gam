@@ -36,7 +36,8 @@ use crate::survival::location_scale::{
 use crate::survival::predict::PosteriorMoment;
 
 /// The accuracy every integrated functional is certified to, as a fraction of its own posterior
-/// standard deviation: the replicate standard error of its mean and of its standard deviation.
+/// standard deviation: the replicate standard error of its mean and of its standard deviation. For
+/// the standard deviation of a probability in its tail see [`FunctionalScale::Bounded`].
 /// For a band end of tail level `p` it is the replicate standard error of the level the end
 /// attains, as a fraction of `sqrt(p(1 − p))`; at 95% that is a tail of 2.5% ± 0.16%. A hundredth
 /// of the reported uncertainty is below what the uncertainty itself resolves.
@@ -516,10 +517,15 @@ impl CoefficientLaw {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FunctionalScale {
     /// Its mean and its standard deviation are both certified.
+    ///
+    /// A probability whose posterior standard deviation exceeds its distance from 0 or 1, such as
+    /// a survival of 1e-6 far in the tail, owes that deviation to a few nodes, and no node count
+    /// settles it to a hundredth of itself. There its error is asked to be a hundredth of the
+    /// largest spread a probability with its mean `m` can have, `sqrt(m(1 − m))`.
     Bounded,
-    /// An unbounded functional, such as a hazard, whose posterior can have a tail heavy enough
-    /// that its fourth moment, and so the replicate spread of its standard deviation, does not
-    /// settle. Its mean is certified against its standard deviation.
+    /// Only its mean is certified, against its standard deviation: an unbounded functional, such
+    /// as a hazard, can have a tail so heavy that the replicate spread of its standard deviation
+    /// does not settle.
     Unbounded,
 }
 
@@ -738,14 +744,20 @@ impl RowState {
             deviations.push(law.variance().sqrt());
             pooled.merge(1.0, law);
         }
-        let mut spread = replicate_standard_error(&means);
-        if scale == FunctionalScale::Bounded {
-            spread = spread.max(replicate_standard_error(&deviations));
-        }
         // A functional is `f64` arithmetic on inner products of the coefficients, so a spread
         // within their rounding is not integration error.
-        let excess = spread - rounding * (1.0 + pooled.mean().abs());
-        let error = if excess <= 0.0 { 0.0 } else { excess / pooled.variance().sqrt() };
+        let (mean, deviation) = (pooled.mean(), pooled.variance().sqrt());
+        let rounding = rounding * (1.0 + mean.abs());
+        let share = |estimates: &[f64], of: f64| {
+            let excess = replicate_standard_error(estimates) - rounding;
+            if excess <= 0.0 { 0.0 } else { excess / of }
+        };
+        let mut error = share(&means, deviation);
+        if scale == FunctionalScale::Bounded {
+            let in_tail = deviation > mean.min(1.0 - mean);
+            let largest = if in_tail { (mean * (1.0 - mean)).max(0.0).sqrt() } else { 0.0 };
+            error = error.max(share(&deviations, deviation.max(largest)));
+        }
         (pooled, error)
     }
 }

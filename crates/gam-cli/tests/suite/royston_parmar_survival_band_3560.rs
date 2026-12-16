@@ -45,9 +45,16 @@ fn cli_royston_parmar_survival_band_is_the_transformed_eta_interval_3560() {
         assert!(0.0 < lower && lower < upper && upper < 1.0, "row {row}: [{lower:e}, {upper:e}]");
         assert!(lower <= plugin && plugin <= upper, "row {row}: {plugin} in [{lower}, {upper}]");
         if !constrained {
-            // Every number is written as its shortest round-trip decimal, so the bits agree.
-            let ends = [eta[row] + z * eta_se[row], eta[row] - z * eta_se[row]].map(survival);
-            assert_eq!([lower, upper].map(f64::to_bits), ends.map(f64::to_bits), "row {row}");
+            let z_se = z * eta_se[row];
+            for (got, bound) in [(lower, eta[row] + z_se), (upper, eta[row] - z_se)] {
+                // `exp(-exp(b))` turns a rounding of `b` into `exp(b)` times as much of itself.
+                let want = survival(bound);
+                let roundings = 2.0 + 4.0 * bound.exp() * (1.0 + bound.abs());
+                assert!(
+                    (got - want).abs() <= roundings * f64::EPSILON * want,
+                    "row {row}: the band end {got:e} is not the transformed eta bound {want:e}"
+                );
+            }
         }
     }
 }

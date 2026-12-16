@@ -1206,10 +1206,12 @@ fn record(time: f64, event: u8, x: f64) -> csv::StringRecord {
     ])
 }
 
-/// 4000 draws of a saved fit's cone-truncated coefficient posterior by rejection: the ambient
-/// `N(β_unc, Σ)`, kept only where every constraint of the fit holds. `surfaces` is evaluated at each,
-/// so the reference shares nothing with the rule that publishes the posterior mean.
-fn cone_rejection_draws(
+/// 4000 draws of a saved fit's cone-truncated coefficient posterior by exact Hamiltonian dynamics
+/// (Pakman and Paninski, 2014): in the coordinates `z` where the ambient `N(β_unc, Σ)` is standard
+/// normal, a particle moves as `z cos t + v sin t` and is reflected by each wall of the cone.
+/// `surfaces` is evaluated at each, so the reference shares nothing with the rule that publishes
+/// the posterior mean.
+fn cone_draws(
     model: &SavedModel,
     seed: u64,
     surfaces: impl Fn(&SavedModel) -> Vec<f64> + Sync,
@@ -1247,48 +1249,51 @@ fn cone_rejection_draws(
     let active = inverse_root.dot(&inverse_root.t()).dot(&gauge.t_full.t()).dot(&factor);
     let cone = constrained.constraints.a.dot(&active);
     let slack = constrained.constraints.a.dot(unconstrained) - &constrained.constraints.b;
-    // For any `λ ≥ 0` the cone `Cz + s ≥ 0` lies in the half-space `(Cᵀλ)·z ≥ −λ·s`, so normal draws
-    // from that half-space, rejected outside the cone, have the same law. Draws from the whole space
-    // would hardly ever reach a cone out in its tail. Hildreth's iteration finds the deepest one.
-    let mut multipliers = Array1::<f64>::zeros(cone.nrows());
-    let mut normal = Array1::<f64>::zeros(cone.ncols());
-    for i in (0..cone.nrows()).cycle().take(1000 * cone.nrows()) {
-        let row = cone.row(i);
-        let square = row.dot(&row);
-        if square > 0.0 {
-            let step = (-(row.dot(&normal) + slack[i]) / square).max(-multipliers[i]);
-            multipliers[i] += step;
-            normal.scaled_add(step, &row);
-        }
-    }
-    let length = normal.dot(&normal).sqrt();
-    let depth = if length > 0.0 { -multipliers.dot(&slack) / length } else { 0.0 };
+    // The columns of `factor` are orthogonal, and the posterior mean is inside the cone.
+    let displacement = &fit.beta - &center;
+    let start = Array1::from_shape_fn(factor.ncols(), |j| {
+        factor.column(j).dot(&displacement) / factor.column(j).dot(&factor.column(j))
+    });
+    const LEGS_PER_DRAW: usize = 8;
     (0..16_u64)
         .into_par_iter()
-        .flat_map_iter(|chunk| {
-            let mut rng = Lcg3038(seed ^ ((chunk + 1) << 32));
+        .flat_map_iter(|chain| {
+            let mut rng = Lcg3038(seed ^ ((chain + 1) << 32));
+            let mut z = start.clone();
             let mut kept = Vec::new();
-            let mut proposals = 0_u32;
-            while kept.len() < 250 {
-                proposals += 1;
-                assert!(
-                    proposals < 4_000_000,
-                    "{} draws inside the cone, whose half-space is {depth} deep",
-                    kept.len()
-                );
-                let mut z = Array1::from_shape_fn(factor.ncols(), |_| rng.normal());
-                if depth > 0.0 {
-                    // Marsaglia's exact draw of a normal beyond `depth`.
-                    let beyond = loop {
-                        let value = (depth * depth - 2.0 * rng.unit().ln()).sqrt();
-                        if rng.unit() * value <= depth {
-                            break value;
+            for leg in 1..=255 * LEGS_PER_DRAW {
+                let mut velocity = Array1::from_shape_fn(z.len(), |_| rng.normal());
+                let mut left = std::f64::consts::FRAC_PI_2;
+                while left > 0.0 {
+                    let (position, speed) = (cone.dot(&z), cone.dot(&velocity));
+                    // `s + r cos(t − φ)` first falls to zero at `φ + arccos(−s/r)`.
+                    let reached = |wall: usize| {
+                        let radius = position[wall].hypot(speed[wall]);
+                        if slack[wall] + position[wall] <= 0.0 && speed[wall] < 0.0 {
+                            0.0
+                        } else if radius <= slack[wall] {
+                            f64::INFINITY
+                        } else {
+                            let turn = (-slack[wall] / radius).min(1.0).acos();
+                            (speed[wall].atan2(position[wall]) + turn)
+                                .rem_euclid(2.0 * std::f64::consts::PI)
                         }
                     };
-                    let along = z.dot(&normal) / length;
-                    z.scaled_add((beyond - along) / length, &normal);
+                    let (time, wall) = (0..cone.nrows())
+                        .map(|wall| (reached(wall), wall))
+                        .min_by(|a, b| a.0.total_cmp(&b.0))
+                        .expect("a cone has walls");
+                    let (sin, cos) = time.min(left).sin_cos();
+                    let moved = &z * cos + &velocity * sin;
+                    velocity = &velocity * cos - &z * sin;
+                    z = moved;
+                    if time < left {
+                        let row = cone.row(wall);
+                        velocity.scaled_add(-2.0 * row.dot(&velocity) / row.dot(&row), &row);
+                    }
+                    left -= time;
                 }
-                if (&slack + &cone.dot(&z)).iter().all(|&value| value >= 0.0) {
+                if leg > 5 * LEGS_PER_DRAW && leg % LEGS_PER_DRAW == 0 {
                     let draw =
                         saved_model_with_survival_coefficients(model, &(&center + &factor.dot(&z)))
                             .expect("draw model");
@@ -1381,7 +1386,7 @@ fn location_scale_posterior_mean_integrates_the_cone_truncated_law_3038() {
     };
     let published = predict_survival(request, InferenceCovarianceMode::Conditional)
         .expect("the posterior-mean surfaces integrate the truncated law");
-    let draws = cone_rejection_draws(&model, 0x5eed_3038, |draw| {
+    let draws = cone_draws(&model, 0x5eed_3038, |draw| {
         let law = predict_survival_coefficient_law(SurvivalPredictRequest {
             model: draw,
             with_uncertainty: false,
@@ -1416,8 +1421,8 @@ fn location_scale_posterior_mean_integrates_the_cone_truncated_law_3038() {
 
 /// gam#3575: a Royston-Parmar fit whose monotone baseline has a flat segment pins coefficients on
 /// their bound. Its posterior-mean surfaces integrate the truncated law: a strictly positive survival
-/// SE, and moments matching a rejection Monte Carlo of the same law. The rule this replaced collapsed
-/// every node onto the mode and published the plug-in with a standard error near zero.
+/// SE, and moments matching draws of the same law by an unrelated sampler. The rule this replaced
+/// collapsed every node onto the mode and published the plug-in with a standard error near zero.
 #[test]
 fn royston_parmar_posterior_mean_integrates_the_cone_truncated_law_3575() {
     // Events early, `t ∈ (0.1, 0.3)`, and late, `t ∈ (8, 12)`, with subjects censored across the gap
@@ -1473,7 +1478,7 @@ fn royston_parmar_posterior_mean_integrates_the_cone_truncated_law_3575() {
         published.survival_plugin.as_ref(),
         "the posterior mean must integrate the law, not re-publish the plug-in"
     );
-    let draws = cone_rejection_draws(&model, 0x5eed_3575, |draw| {
+    let draws = cone_draws(&model, 0x5eed_3575, |draw| {
         predict_survival_coefficient_law(SurvivalPredictRequest {
             model: draw,
             with_uncertainty: false,
@@ -1529,9 +1534,9 @@ fn royston_parmar_posterior_mean_integrates_the_cone_truncated_law_3575() {
 /// competing-risks surface describes the cone-truncated law of the joint
 /// coefficient vector.
 ///
-/// The reference is independent of the rule: rejection draws from the ambient
-/// normal kept only inside the cone, each replayed through the plug-in
-/// competing-risks prediction. The published means and standard deviations match
+/// The reference is independent of the rule: draws of the truncated law by exact
+/// Hamiltonian dynamics, each replayed through the plug-in competing-risks
+/// prediction. The published means and standard deviations match
 /// the draws' within four Monte Carlo standard errors plus the certified
 /// accuracy, and each published 90% band, the cumulative incidence's included,
 /// leaves 5% of the draws on either side of it to the same precision.
@@ -1612,7 +1617,7 @@ fn competing_risks_surfaces_describe_the_cone_truncated_law_3575_3560() {
             .copied()
             .collect()
     };
-    let draws = cone_rejection_draws(&model, 0x5eed_3560, |draw_model| {
+    let draws = cone_draws(&model, 0x5eed_3560, |draw_model| {
         let draw = predict_competing_risks_survival(
             SurvivalPredictRequest {
                 model: draw_model,
