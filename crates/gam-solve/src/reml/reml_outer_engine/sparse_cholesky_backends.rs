@@ -717,22 +717,6 @@ impl HessianFactorization for SparseCholeskyOperator {
         self.trace_hinv_operator_cross_exact(left, right)
     }
 
-    fn trace_logdet_hessian_cross_matrix_operator(
-        &self,
-        h_i: &Array2<f64>,
-        h_j: &dyn HyperOperator,
-    ) -> f64 {
-        -self.trace_hinv_matrix_operator_cross(h_i, h_j)
-    }
-
-    fn trace_logdet_hessian_cross_operator(
-        &self,
-        h_i: &dyn HyperOperator,
-        h_j: &dyn HyperOperator,
-    ) -> f64 {
-        -self.trace_hinv_operator_cross(h_i, h_j)
-    }
-
     fn contracts_block_root_drifts(&self) -> bool {
         true
     }
@@ -1024,22 +1008,6 @@ impl HessianFactorization for DenseCholeskyOperator {
                 .zip(block_factor.iter())
                 .map(|(&factor, &block_factor)| factor * block_factor)
                 .sum::<f64>()
-    }
-
-    fn trace_logdet_hessian_cross_matrix_operator(
-        &self,
-        h_i: &Array2<f64>,
-        h_j: &dyn HyperOperator,
-    ) -> f64 {
-        -self.trace_hinv_matrix_operator_cross(h_i, h_j)
-    }
-
-    fn trace_logdet_hessian_cross_operator(
-        &self,
-        h_i: &dyn HyperOperator,
-        h_j: &dyn HyperOperator,
-    ) -> f64 {
-        -self.trace_hinv_operator_cross(h_i, h_j)
     }
 
     fn active_rank(&self) -> usize {

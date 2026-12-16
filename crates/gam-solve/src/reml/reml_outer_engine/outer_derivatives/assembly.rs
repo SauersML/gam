@@ -14,6 +14,7 @@
 
 use super::*;
 use crate::estimate::smooth_floor_dp;
+use std::collections::{BTreeMap, BTreeSet};
 
 struct OuterCoordinate<'a> {
     /// `∂F/∂θ|_β`.
@@ -33,21 +34,23 @@ struct OuterPair {
     /// `gᵢⱼ`; `None` is zero.
     g: Option<Array1<f64>>,
     ld_s: f64,
-    /// `∂²H|_β + Dᵦ(∂ᵢH)[β̇ⱼ] + Dᵦ(∂ⱼH)[β̇ᵢ]`.
-    drifts: Vec<DriftDerivResult>,
+    /// `tr(G·(∂²H|_β + Dᵦ(∂ᵢH)[β̇ⱼ] + Dᵦ(∂ⱼH)[β̇ᵢ]))`. Only the trace is kept: the `p × p` drifts
+    /// of all pairs do not fit in memory together.
+    drift_trace: f64,
 }
 
-impl From<HyperCoordPair> for OuterPair {
-    fn from(pair: HyperCoordPair) -> Self {
-        let drift = match pair.b_operator {
-            Some(operator) => Some(DriftDerivResult::Operator(operator)),
-            None => (pair.b_mat.nrows() > 0).then_some(DriftDerivResult::Dense(pair.b_mat)),
+impl OuterPair {
+    fn new(pair: HyperCoordPair, trace: &impl Fn(&DriftDerivResult) -> f64) -> Self {
+        let drift_trace = match pair.b_operator {
+            Some(operator) => trace(&DriftDerivResult::Operator(operator)),
+            None if pair.b_mat.is_empty() => 0.0,
+            None => trace(&DriftDerivResult::Dense(pair.b_mat)),
         };
         Self {
             a: pair.a,
             g: Some(pair.g),
             ld_s: pair.ld_s,
-            drifts: drift.into_iter().collect(),
+            drift_trace,
         }
     }
 }
@@ -144,29 +147,30 @@ pub(crate) fn compute_outer_hessian(
     let indices: Vec<(usize, usize)> = (0..total * (total + 1) / 2)
         .map(|index| upper_triangle_pair_from_index(index, total))
         .collect();
-    let pairs = outer_pairs(solution, &coords, &indices, |i, j| OuterPair {
+    // `G = F·Fᵀ` for a spectral log-determinant and for the penalty subspace alike, so every trace
+    // is read through `F` and shares its products with the design.
+    let subspace_factor = subspace
+        .map(|kernel| (penalty_subspace_trace_factor(kernel), ProjectedFactorCache::default()));
+    let spectral = hop.as_exact_dense_spectral().filter(|_| subspace.is_none());
+    let factor = match (&subspace_factor, spectral) {
+        (Some((factor, cache)), _) => Some((factor, cache)),
+        (None, Some(ds)) => Some((ds.logdet_gradient_factor(), &ds.projected_factor_cache)),
+        (None, None) => None,
+    };
+    let trace = |drift: &DriftDerivResult| match factor {
+        _ if !incl_logdet_h => 0.0,
+        Some((factor, cache)) => trace_drift_through_factor(drift, factor, cache),
+        None => drift.trace_logdet(hop),
+    };
+    let rho_pair = |i: usize, j: usize| OuterPair {
         a: if i == j { rho_rates[i] } else { 0.0 },
         g: (i == j).then(|| &penalty_scores[i] * solution.rho_curvature_scale),
         ld_s: penalty_logdet[[i, j]],
-        drifts: Vec::new(),
-    })?;
+        drift_trace: 0.0,
+    };
+    let pairs = outer_pairs(solution, &coords, &indices, rho_pair, &trace)?;
 
     let logdet_h = if incl_logdet_h {
-        // `G = F·Fᵀ` for a spectral log-determinant and for the penalty subspace alike, so every
-        // trace is read through `F` and shares its products with the design.
-        let subspace_factor = subspace.map(|kernel| {
-            (penalty_subspace_trace_factor(kernel), ProjectedFactorCache::default())
-        });
-        let spectral = hop.as_exact_dense_spectral().filter(|_| subspace.is_none());
-        let factor = match (&subspace_factor, spectral) {
-            (Some((factor, cache)), _) => Some((factor, cache)),
-            (None, Some(ds)) => Some((ds.logdet_gradient_factor(), &ds.projected_factor_cache)),
-            (None, None) => None,
-        };
-        let trace = |drift: &DriftDerivResult| match factor {
-            Some((factor, cache)) => trace_drift_through_factor(drift, factor, cache),
-            None => drift.trace_logdet(hop),
-        };
         let cross = logdet_cross_traces(solution, &coords, &drifts, &indices, spectral)?;
         let second = second_response_traces(solution, &coords, &drifts, &indices, &pairs, factor, &trace)?;
         indices
@@ -175,7 +179,7 @@ pub(crate) fn compute_outer_hessian(
             .zip(cross.iter().zip(&second))
             .map(|((&(i, j), pair), (cross, second))| {
                 if i != j || i >= k {
-                    return cross + pair.drifts.iter().map(&trace).sum::<f64>() + second;
+                    return cross + pair.drift_trace + second;
                 }
                 let penalty = &solution.penalty_coords[i];
                 let scale = curvature_lambdas[i];
@@ -249,16 +253,18 @@ fn outer_pairs(
     coords: &[OuterCoordinate<'_>],
     indices: &[(usize, usize)],
     rho_pair: impl Fn(usize, usize) -> OuterPair,
+    trace: &(impl Fn(&DriftDerivResult) -> f64 + Sync),
 ) -> Result<Vec<OuterPair>, String> {
-    let mut psi_pairs = psi_pairs(solution)?.into_iter();
+    let mut psi_pairs = psi_pairs(solution, trace)?.into_iter();
     indices
         .iter()
         .map(|&(i, j)| {
             let mut pair = match (coords[i].ext, coords[j].ext) {
                 (None, None) => rho_pair(i, j),
                 (None, Some(ext)) => {
-                    solution.rho_ext_pair_fn.as_ref().ok_or_else(|| missing_pairs(solution))?(i, ext)?
-                        .into()
+                    let pair_fn =
+                        solution.rho_ext_pair_fn.as_ref().ok_or_else(|| missing_pairs(solution))?;
+                    OuterPair::new(pair_fn(i, ext)?, trace)
                 }
                 // The ψ coordinates follow the ρ ones, so these pairs come in `psi_pairs`' order.
                 (Some(_), _) => psi_pairs.next().ok_or_else(|| missing_pairs(solution))?,
@@ -266,8 +272,9 @@ fn outer_pairs(
             if let Some(fixed_drift_deriv) = solution.fixed_drift_deriv.as_ref() {
                 for (moving, along) in [(i, j), (j, i)] {
                     if let (Some(ext), true) = (coords[moving].ext, coords[moving].b_depends_on_beta)
+                        && let Some(drift) = fixed_drift_deriv(ext, &-coords[along].v)?
                     {
-                        pair.drifts.extend(fixed_drift_deriv(ext, &-coords[along].v)?);
+                        pair.drift_trace += trace(&drift);
                     }
                 }
             }
@@ -284,7 +291,10 @@ fn missing_pairs(solution: &InnerSolution<'_>) -> String {
 }
 
 /// The upper-triangle ψψ pairs, row by row.
-fn psi_pairs(solution: &InnerSolution<'_>) -> Result<Vec<OuterPair>, String> {
+fn psi_pairs(
+    solution: &InnerSolution<'_>,
+    trace: &(impl Fn(&DriftDerivResult) -> f64 + Sync),
+) -> Result<Vec<OuterPair>, String> {
     let dim = solution.ext_coords.len();
     let pair_count = dim * (dim + 1) / 2;
     if pair_count == 0 {
@@ -293,23 +303,26 @@ fn psi_pairs(solution: &InnerSolution<'_>) -> Result<Vec<OuterPair>, String> {
     // A family with a contracted ψψ kernel answers a whole column of pairs in one row pass (#740),
     // where the pair callback takes a pass per pair.
     if let Some(contracted) = solution.contracted_psi_second_order.as_ref() {
-        let columns: Option<Vec<gam_problem::ContractedPsiSecondOrder>> = (0..dim)
+        let columns: Option<Vec<_>> = (0..dim)
             .map(|column| {
                 let mut axis = vec![0.0; dim];
                 axis[column] = 1.0;
-                contracted(&axis)
+                Ok(contracted(&axis)?.map(|column| {
+                    let traces: Vec<f64> = column.hessian.iter().map(trace).collect();
+                    (column.objective, column.score, column.ld_s, traces)
+                }))
             })
             .collect::<Result<_, String>>()?;
         if let Some(columns) = columns {
             return Ok((0..pair_count)
                 .map(|index| {
                     let (row, column) = upper_triangle_pair_from_index(index, dim);
-                    let column = &columns[column];
+                    let (objective, score, ld_s, traces) = &columns[column];
                     OuterPair {
-                        a: column.objective[row],
-                        g: Some(column.score.row(row).to_owned()),
-                        ld_s: column.ld_s[row],
-                        drifts: vec![column.hessian[row].clone()],
+                        a: objective[row],
+                        g: Some(score.row(row).to_owned()),
+                        ld_s: ld_s[row],
+                        drift_trace: traces[row],
                     }
                 })
                 .collect());
@@ -321,7 +334,9 @@ fn psi_pairs(solution: &InnerSolution<'_>) -> Result<Vec<OuterPair>, String> {
         .into_par_iter()
         .map(|index| {
             let (row, column) = upper_triangle_pair_from_index(index, dim);
-            gam_problem::with_nested_parallel(|| pair_fn(row, column)).map(OuterPair::from)
+            gam_problem::with_nested_parallel(|| {
+                Ok(OuterPair::new(pair_fn(row, column)?, trace))
+            })
         })
         .collect()
 }
@@ -364,28 +379,99 @@ fn logdet_cross_traces(
             })
             .collect();
     }
-    let hop = &*solution.hessian_op;
-    let solved: Vec<Option<Array2<f64>>> = coords
+    Ok(factored_cross_traces(&*solution.hessian_op, coords, drifts, indices))
+}
+
+/// `−tr(H⁻¹ḢᵢH⁻¹Ḣⱼ) = −Σᵣ⟨Ḣᵢ H⁻¹eᵣ, H⁻¹Ḣⱼ eᵣ⟩` for every pair, in one pass over blocks of unit
+/// columns. A pair needs only the columns its narrower drift acts on, a coordinate is solved once
+/// per column instead of once per pair, and no more than two column blocks per coordinate are
+/// alive at a time.
+fn factored_cross_traces(
+    hop: &dyn HessianFactorization,
+    coords: &[OuterCoordinate<'_>],
+    drifts: &[DriftDerivResult],
+    indices: &[(usize, usize)],
+) -> Vec<f64> {
+    let dim = hop.dim();
+    let supports: Vec<std::ops::Range<usize>> = drifts
         .iter()
-        .zip(drifts)
-        .map(|(coord, drift)| match (coord.root, drift) {
-            (Some(_), _) => None,
-            (None, DriftDerivResult::Dense(matrix)) => Some(hop.solve_multi(matrix)),
-            (None, DriftDerivResult::Operator(operator)) => {
-                Some(hop.solve_multi(&operator.to_dense()))
+        .map(|drift| match drift {
+            DriftDerivResult::Dense(_) => 0..dim,
+            DriftDerivResult::Operator(operator) => {
+                operator.block_local_data().map_or(0..dim, |(_, start, end)| start..end)
             }
         })
         .collect();
-    Ok(indices
-        .iter()
-        .map(|&(i, j)| match (coords[i].root, coords[j].root, &solved[i], &solved[j]) {
-            (Some(left), Some(right), _, _) => {
-                hop.trace_logdet_hessian_cross_block_roots(left, right)
-            }
-            (_, _, Some(left), Some(right)) => -gam_linalg::dense::trace_product(left, right),
-            _ => drifts[i].trace_logdet_hessian_cross(&drifts[j], hop),
-        })
-        .collect())
+    let mut cross = vec![0.0; indices.len()];
+    let mut open = Vec::with_capacity(indices.len());
+    for (slot, &(i, j)) in indices.iter().enumerate() {
+        if let (Some(left), Some(right)) = (coords[i].root, coords[j].root) {
+            cross[slot] = hop.trace_logdet_hessian_cross_block_roots(left, right);
+        } else if supports[i].len() < supports[j].len() {
+            open.push((slot, j, i));
+        } else {
+            open.push((slot, i, j));
+        }
+    }
+    let width = SparseCholeskyOperator::OPERATOR_SOLVE_CHUNK;
+    for start in (0..dim).step_by(width) {
+        let block = start..(start + width).min(dim);
+        let active: Vec<(usize, usize, usize)> = open
+            .iter()
+            .copied()
+            .filter(|&(_, _, narrow)| {
+                supports[narrow].start < block.end && block.start < supports[narrow].end
+            })
+            .collect();
+        if active.is_empty() {
+            continue;
+        }
+        let mut unit = Array2::<f64>::zeros((dim, block.len()));
+        for (column, row) in block.clone().enumerate() {
+            unit[[row, column]] = 1.0;
+        }
+        let inverse = hop.solve_multi(&unit);
+        let images: BTreeMap<usize, Array2<f64>> = active
+            .iter()
+            .map(|&(_, wide, _)| wide)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|wide| {
+                let image = match &drifts[wide] {
+                    DriftDerivResult::Dense(matrix) => {
+                        gam_linalg::faer_ndarray::fast_ab(matrix, &inverse)
+                    }
+                    DriftDerivResult::Operator(operator) => operator.mul_mat(&inverse),
+                };
+                (wide, image)
+            })
+            .collect();
+        let solved: BTreeMap<usize, Array2<f64>> = active
+            .iter()
+            .map(|&(_, _, narrow)| narrow)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|narrow| {
+                let columns = match &drifts[narrow] {
+                    DriftDerivResult::Dense(matrix) => {
+                        matrix.slice(ndarray::s![.., block.clone()]).to_owned()
+                    }
+                    DriftDerivResult::Operator(operator) => {
+                        let mut columns = Array2::<f64>::zeros((dim, block.len()));
+                        operator.mul_basis_columns_into(block.start, columns.view_mut());
+                        columns
+                    }
+                };
+                (narrow, hop.solve_multi(&columns))
+            })
+            .collect();
+        for (slot, wide, narrow) in active {
+            cross[slot] -= Zip::from(&images[&wide])
+                .and(&solved[&narrow])
+                .fold(0.0, |sum, &image, &solved| sum + image * solved);
+        }
+    }
+    cross
 }
 
 /// `tr(G·(Dᵦ²H[β̇ᵢ, β̇ⱼ] + DᵦH[β̈ᵢⱼ]))` for every pair.

@@ -1577,29 +1577,6 @@ impl HessianFactorization for DenseSpectralOperator {
         ])[[0, 1]]
     }
 
-    fn trace_logdet_hessian_cross_matrix_operator(
-        &self,
-        h_i: &Array2<f64>,
-        h_j: &dyn HyperOperator,
-    ) -> f64 {
-        let hp_i = self.rotate_to_eigenbasis(h_i);
-        let hp_j = self.projected_operator(&self.eigenvectors, h_j);
-        self.trace_logdet_hessian_cross_rotated(&hp_i, &hp_j)
-    }
-
-    fn trace_logdet_hessian_cross_operator(
-        &self,
-        h_i: &dyn HyperOperator,
-        h_j: &dyn HyperOperator,
-    ) -> f64 {
-        let hp_i = self.projected_operator(&self.eigenvectors, h_i);
-        if std::ptr::addr_eq(h_i, h_j) {
-            return self.trace_logdet_hessian_cross_rotated(&hp_i, &hp_i);
-        }
-        let hp_j = self.projected_operator(&self.eigenvectors, h_j);
-        self.trace_logdet_hessian_cross_rotated(&hp_i, &hp_j)
-    }
-
     fn active_rank(&self) -> usize {
         self.active_mask.iter().filter(|&&active| active).count()
     }

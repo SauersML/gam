@@ -4091,12 +4091,25 @@ pub(crate) fn test_gaussian_derivatives_has_no_corrections() {
 }
 
 /// A Gaussian penalty confined to a coefficient block stays its root wherever the backend
-/// contracts roots, beside a penalty and an extended coordinate that do not.
+/// contracts roots, beside a full-width penalty and a narrow extended drift. The coefficients span
+/// two column blocks of the factored backends, and the narrow drift lies across their border.
 #[test]
 pub(crate) fn profiled_gaussian_outer_hessian_matches_its_definition_on_every_backend() {
-    let h = array![[2.4, 0.2], [0.2, 1.7]];
-    let beta = array![0.35, -0.55];
-    let penalty_root_0 = array![[1.0, 0.2], [0.0, 0.4]];
+    let dim = SparseCholeskyOperator::OPERATOR_SOLVE_CHUNK + 6;
+    let banded = move |diagonal: f64, slope: f64, off: f64| {
+        Array2::from_shape_fn((dim, dim), |(row, col)| match row.abs_diff(col) {
+            0 => diagonal + slope * row as f64,
+            1 => off,
+            _ => 0.0,
+        })
+    };
+    let wave = move |scale: f64, rate: f64| {
+        Array1::from_shape_fn(dim, |row| scale * (rate * row as f64 + 0.3).cos())
+    };
+    let h = banded(2.4, 0.03, 0.4);
+    let beta = wave(0.35, 0.7);
+    let penalty_root_0 =
+        Array2::from_shape_fn((3, dim), |(row, col)| 0.3 * ((row + 1) as f64 * col as f64).sin());
     let mut solution = InnerSolution {
         cone_normalizer: None,
         log_likelihood: -8.0,
@@ -4106,7 +4119,7 @@ pub(crate) fn profiled_gaussian_outer_hessian_matches_its_definition_on_every_ba
         beta,
         penalty_coords: vec![
             PenaltyCoordinate::from_dense_root(penalty_root_0),
-            PenaltyCoordinate::from_block_root(array![[0.9]], 1, 2, 2),
+            PenaltyCoordinate::from_block_root(Array2::eye(20) * 0.9, 50, 70, dim),
         ],
         penalty_logdet: PenaltyLogdetDerivs {
             value: 0.0,
@@ -4126,9 +4139,12 @@ pub(crate) fn profiled_gaussian_outer_hessian_matches_its_definition_on_every_ba
         dispersion: DispersionHandling::ProfiledGaussian,
         ext_coords: vec![HyperCoord {
             a: -0.21,
-            g: array![0.33, -0.42],
-            drift: HyperCoordDrift::from_operator(Arc::new(DenseMatrixHyperOperator {
-                matrix: array![[0.45, -0.15], [-0.15, 0.35]],
+            g: wave(0.42, 1.1),
+            drift: HyperCoordDrift::from_operator(Arc::new(BlockLocalDrift {
+                local: banded(0.45, -0.01, -0.15).slice(ndarray::s![..8, ..8]).to_owned(),
+                start: 60,
+                end: 68,
+                total_dim: dim,
             })),
             ld_s: 0.07,
             b_depends_on_beta: false,
@@ -4137,21 +4153,21 @@ pub(crate) fn profiled_gaussian_outer_hessian_matches_its_definition_on_every_ba
             tk_eta_fixed: None,
             tk_x_fixed: None,
         }],
-        ext_coord_pair_fn: Some(Arc::new(|_, _| {
+        ext_coord_pair_fn: Some(Arc::new(move |_, _| {
             Ok(HyperCoordPair {
                 a: 0.09,
-                g: array![0.16, -0.12],
-                b_mat: array![[0.08, 0.03], [0.03, -0.04]],
+                g: wave(0.16, 0.4),
+                b_mat: banded(0.08, -0.002, 0.03),
                 b_operator: None,
                 ld_s: -0.05,
             })
         })),
-        rho_ext_pair_fn: Some(Arc::new(|rho, _| {
+        rho_ext_pair_fn: Some(Arc::new(move |rho, _| {
             let scale = 1.0 + rho as f64;
             Ok(HyperCoordPair {
                 a: -0.14 * scale,
-                g: array![-0.18, 0.22] * scale,
-                b_mat: array![[0.05, -0.02], [-0.02, 0.07]] * scale,
+                g: wave(0.22, 0.9) * scale,
+                b_mat: banded(0.05, 0.001, -0.02) * scale,
                 b_operator: None,
                 ld_s: 0.04,
             })
@@ -7212,12 +7228,6 @@ pub(crate) fn dense_cholesky_exact_algebra_matches_positive_definite_spectral() 
         epsilon = 1e-10,
         max_relative = 1e-10
     );
-    assert_relative_eq!(
-        cholesky.trace_logdet_hessian_cross_operator(&a_operator, &b_operator),
-        spectral.trace_logdet_hessian_cross_operator(&a_operator, &b_operator),
-        epsilon = 1e-10,
-        max_relative = 1e-10
-    );
 
     let block =
         factor_joint_hessian(&h, PseudoLogdetMode::PositiveDefinite)
@@ -7236,11 +7246,6 @@ pub(crate) fn dense_cholesky_exact_algebra_matches_positive_definite_spectral() 
     assert_relative_eq!(
         block.trace_hinv_operator_cross(&a_operator, &b_operator),
         cholesky.trace_hinv_operator_cross(&a_operator, &b_operator),
-        epsilon = 1e-12
-    );
-    assert_relative_eq!(
-        block.trace_logdet_hessian_cross_operator(&a_operator, &b_operator),
-        cholesky.trace_logdet_hessian_cross_operator(&a_operator, &b_operator),
         epsilon = 1e-12
     );
 }

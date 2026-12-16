@@ -322,31 +322,6 @@ pub trait HessianFactorization: Send + Sync {
         self.trace_logdet_hessian_cross(&dense_a, &b.to_dense(self.dim()))
     }
 
-    /// Operator-backed mixed form of `trace_logdet_hessian_cross`.
-    ///
-    /// The default materializes the operator; spectral and sparse backends
-    /// override this to keep the exact analytic cross trace matrix-free.
-    fn trace_logdet_hessian_cross_matrix_operator(
-        &self,
-        h_i: &Array2<f64>,
-        h_j: &dyn HyperOperator,
-    ) -> f64 {
-        self.trace_logdet_hessian_cross(h_i, &h_j.to_dense())
-    }
-
-    /// Operator-backed form of `trace_logdet_hessian_cross`.
-    ///
-    /// The default materializes both operators; exact backends override this
-    /// when they can contract the logdet-Hessian kernel against operator
-    /// projections directly.
-    fn trace_logdet_hessian_cross_operator(
-        &self,
-        h_i: &dyn HyperOperator,
-        h_j: &dyn HyperOperator,
-    ) -> f64 {
-        self.trace_logdet_hessian_cross(&h_i.to_dense(), &h_j.to_dense())
-    }
-
     /// Number of active dimensions (rank of pseudo-inverse).
     fn active_rank(&self) -> usize;
 

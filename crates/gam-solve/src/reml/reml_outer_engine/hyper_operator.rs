@@ -2,8 +2,6 @@ use super::*;
 
 pub(crate) trait DriftDerivTraceExt {
     fn trace_logdet(&self, hop: &dyn HessianFactorization) -> f64;
-
-    fn trace_logdet_hessian_cross(&self, rhs: &Self, hop: &dyn HessianFactorization) -> f64;
 }
 
 impl DriftDerivTraceExt for DriftDerivResult {
@@ -11,21 +9,6 @@ impl DriftDerivTraceExt for DriftDerivResult {
         match self {
             Self::Dense(matrix) => hop.trace_logdet_gradient(matrix),
             Self::Operator(operator) => hop.trace_logdet_operator(operator.as_ref()),
-        }
-    }
-
-    fn trace_logdet_hessian_cross(&self, rhs: &Self, hop: &dyn HessianFactorization) -> f64 {
-        match (self, rhs) {
-            (Self::Dense(left), Self::Dense(right)) => hop.trace_logdet_hessian_cross(left, right),
-            (Self::Dense(left), Self::Operator(right)) => {
-                hop.trace_logdet_hessian_cross_matrix_operator(left, right.as_ref())
-            }
-            (Self::Operator(left), Self::Dense(right)) => {
-                hop.trace_logdet_hessian_cross_matrix_operator(right, left.as_ref())
-            }
-            (Self::Operator(left), Self::Operator(right)) => {
-                hop.trace_logdet_hessian_cross_operator(left.as_ref(), right.as_ref())
-            }
         }
     }
 }
@@ -607,6 +590,10 @@ impl HyperOperator for GlmCurvatureCorrectionOperator {
     /// per-column one.
     fn mul_mat(&self, factor: &Array2<f64>) -> Array2<f64> {
         assert_eq!(factor.nrows(), self.p);
+        if matches!(self.x_design, DesignMatrix::Sparse(_)) {
+            // A row chunk of a sparse design is mostly zeros; its own products skip them.
+            return gam_problem::mul_mat_by_columns(self, factor);
+        }
         let mut out = Array2::<f64>::zeros((self.p, factor.ncols()));
         for_each_projected_row_chunk(&self.x_design, factor, |rows, xf, start| {
             let mut weighted = xf;
