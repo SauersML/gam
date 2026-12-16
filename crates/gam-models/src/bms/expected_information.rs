@@ -1386,7 +1386,7 @@ impl BernoulliMarginalSlopeFamily {
                 let mut scratch = BernoulliMarginalSlopeFlexRowScratch::new(primary.total);
                 for row in rows {
                     let Some(state) =
-                        self.expected_information_row_state(row, block_states, &cache, false, &mut scratch)?
+                        self.expected_information_row_state(row, block_states, &cache, &mut scratch)?
                     else {
                         continue;
                     };
@@ -1484,7 +1484,7 @@ impl BernoulliMarginalSlopeFamily {
                 let mut slope_row = Array2::<f64>::zeros((1, slices.slope.len()));
                 for row in rows {
                     let Some(state) =
-                        self.expected_information_row_state(row, block_states, &cache, false, &mut scratch)?
+                        self.expected_information_row_state(row, block_states, &cache, &mut scratch)?
                     else {
                         continue;
                     };
@@ -2869,7 +2869,7 @@ mod expected_information_2922_tests {
         let mut outcomes = [false; 2];
         for row in 0..family.y.len() {
             let Some(state) = family
-                .expected_information_row_state(row, &states, &cache, false, &mut scratch)
+                .expected_information_row_state(row, &states, &cache, &mut scratch)
                 .expect("row state")
             else {
                 continue;
@@ -3003,7 +3003,7 @@ mod expected_information_2922_tests {
         let mut scratch = BernoulliMarginalSlopeFlexRowScratch::new(cache.primary.total);
         assert!(
             family
-                .expected_information_row_state(0, &states, &cache, false, &mut scratch)
+                .expected_information_row_state(0, &states, &cache, &mut scratch)
                 .expect("row state")
                 .is_none(),
             "the well-classified row at slope 40 must be unresolved"
@@ -3036,7 +3036,7 @@ mod expected_information_2922_tests {
                 let cache = family.build_exact_eval_cache(&states).expect("exact eval cache");
                 let mut scratch = BernoulliMarginalSlopeFlexRowScratch::new(cache.primary.total);
                 let Some(state) = family
-                    .expected_information_row_state(0, &states, &cache, false, &mut scratch)
+                    .expected_information_row_state(0, &states, &cache, &mut scratch)
                     .expect("row state")
                 else {
                     continue;
