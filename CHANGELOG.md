@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **An estimated dispersion that jumps back and forth no longer ends the fit.** Gamma, Tweedie,
+  Beta, negative-binomial and other fits with an estimated scale solve the mean and the scale in
+  turns. When the scale jumped over its solution without coming closer, the fit was refused with
+  "did not reach its converged-η fixed point". It is now searched for between the two sides.
+
 - **Predictions of a flexible-link fit use the right standard errors** (gam#2141). A fit with
   `link(type=flexible(...))` holds the index of its link basis fixed, but its standard errors
   let that index move with the mean coefficients, and so did posterior draws. The standard

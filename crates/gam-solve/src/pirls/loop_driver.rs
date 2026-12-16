@@ -219,80 +219,60 @@ fn install_certified_refresh(
     summary.state = state;
 }
 
-/// The progress record of a converged-η scale alternation
-/// `scale ← estimate(η̂(scale))`.
+/// The search for the scale that its own mean model gives back, `s = estimate(η̂(s))`.
 ///
-/// The loop it guards ends at its certificate, never at a pass count: a pass is
-/// run because the reported pair is not yet stationary at the installed scale,
-/// and stops being justified when the alternation can no longer reach a scale
-/// at which it would be. Two facts end it, both read off the sequence:
+/// Every pass solves the mean at one scale and estimates the scale from it, and that estimate is the
+/// next scale to try. It may move away for a while and still arrive: a Beta fit from a cold start
+/// climbed `φ: 1.1 → 6.4 → 50 → 1.6e3` before it settled. But once one estimate lay above its scale
+/// and one below, the fixed point is between those two scales, and jumping from one side to the
+/// other need never come closer. The next scale is then where the line through both gaps
+/// `ln(estimate/s)` crosses zero. The gap of an end that stays while the other moves twice in a row
+/// counts half, so that both ends close in (the Illinois rule).
 ///
-/// * **The scale stopped resolving.** A movement at or below `resolution` — the
-///   relative band the estimator's own `n`-term accumulation can hold — is one
-///   the estimator cannot see. The alternation has converged; if β̂ is still not
-///   stationary there, no further pass can change that, and the contradiction
-///   is the fact to report.
-/// * **The alternation oscillates without contracting.** A pass that neither
-///   contracts (`rel_k < rel_{k−1}`) nor continues in the direction the
-///   previous pass moved is neither approaching a fixed point nor leaving the
-///   region where one could exist.
-///
-/// A MONOTONE non-contracting run is deliberately left alone. Refusing on
-/// `r_k ≥ 1` alone would refuse fits that converge: the measured Beta cold
-/// start recorded at that refresh below climbs `φ: 1.1 → 6.4 → 50 → 1.6e3`
-/// with `r_k > 1` at every step, and the same fixture carrying dispersion
-/// climbed to `φ ≈ 1.5e5` through such passes before the next pass converged.
-/// A monotone run that does NOT converge leaves the representable range, and
-/// the estimator and the inner re-solve refuse it there — which is what that
-/// incident measured.
-///
-/// `net` is the caller's own budget for a fixed-point search at this site
-/// (`WorkingModelPirlsOptions::max_iterations`, the iterations it allotted the
-/// inner β fixed point). It is a net, not the criterion: the two rules above
-/// end every healthy and every recognisable unhealthy alternation far inside
-/// it, and reaching it means neither fired while the certificate never passed.
-struct ScaleAlternationProgress {
-    previous_relative_change: Option<f64>,
-    previous_direction: Option<f64>,
+/// The search ends without a scale when the estimate is its scale to the estimator's `resolution`,
+/// when the two sides have met, or after `net` passes, the caller's budget for the inner solve. The
+/// certificate of the reported pair is read before that, so each of the three is a failed fit.
+struct ScaleSearch {
+    /// `ln s` and `ln(estimate/s)` of the nearest scale whose estimate lies below it, and above it.
+    ends: [Option<(f64, f64)>; 2],
+    last_side: Option<usize>,
     passes: usize,
     net: usize,
 }
 
-impl ScaleAlternationProgress {
-    fn new(options: &WorkingModelPirlsOptions) -> Self {
+impl ScaleSearch {
+    fn new(net: usize) -> Self {
         Self {
-            previous_relative_change: None,
-            previous_direction: None,
+            ends: [None; 2],
+            last_side: None,
             passes: 0,
-            net: options.max_iterations,
+            net,
         }
     }
 
-    /// Record pass `k`'s relative scale movement and the direction it moved in,
-    /// and say whether another pass is justified.
-    fn justifies_another_pass(
-        &mut self,
-        relative_change: f64,
-        direction: f64,
-        resolution: f64,
-    ) -> bool {
+    /// The next scale to solve the mean at, after a solve at `scale` gave `estimate`.
+    fn next_scale(&mut self, scale: f64, estimate: f64, resolution: f64) -> Option<f64> {
         self.passes += 1;
-        let contracting = match self.previous_relative_change {
-            Some(previous) => relative_change < previous,
-            None => true,
+        let gap = (estimate / scale).ln();
+        if !(gap.abs() > resolution) || self.passes >= self.net {
+            return None;
+        }
+        let side = usize::from(gap > 0.0);
+        self.ends[side] = Some((scale.ln(), gap));
+        if self.last_side == Some(side)
+            && let Some((_, stayed)) = &mut self.ends[1 - side]
+        {
+            *stayed *= 0.5;
+        }
+        self.last_side = Some(side);
+        let [Some((above, down)), Some((below, up))] = self.ends else {
+            return Some(estimate);
         };
-        let monotone = match self.previous_direction {
-            Some(previous) => previous == direction,
-            None => true,
-        };
-        self.previous_relative_change = Some(relative_change);
-        self.previous_direction = Some(direction);
-        relative_change > resolution && (contracting || monotone) && self.passes < self.net
+        ((above - below).abs() > resolution)
+            .then(|| (below + (above - below) * up / (up - down)).exp())
     }
 
-    /// The refusal a stalled alternation earns, naming both halves of the
-    /// verdict: the reported pair is not stationary at the scale it would be
-    /// reported with, and no further pass is implied by the passes already run.
+    /// Why the pair after the last pass may not be reported as a fit (#3544).
     fn refuse(
         &self,
         quantity: &str,
@@ -301,23 +281,12 @@ impl ScaleAlternationProgress {
         residual: f64,
         band: f64,
     ) -> EstimationError {
-        let ended = if relative_change <= resolution {
-            "the scale has converged to the resolution of its own estimator"
-        } else if self.passes >= self.net {
-            "the inner solve's own fixed-point budget is spent"
-        } else {
-            "the alternation neither contracts nor keeps its direction"
-        };
-        let previous = match self.previous_relative_change {
-            Some(previous) => format!("{previous:e}"),
-            None => "none".to_string(),
-        };
         EstimationError::InvalidInput(format!(
-            "{quantity} did not reach its converged-η fixed point: after {passes} pass(es) β̂ is \
-             not stationary at the refreshed value (relative stationarity residual {residual:e} \
-             > certificate band {band:e}) and {ended} (relative change {relative_change:e}, \
-             previous {previous}, estimator resolution {resolution:e})",
-            passes = self.passes
+            "{quantity} did not reach its converged-η fixed point: after {} pass(es) β̂ is not \
+             stationary at the refreshed value (relative stationarity residual {residual:e} > \
+             certificate band {band:e}), and the last pass moved it by {relative_change:e} \
+             (estimator resolution {resolution:e})",
+            self.passes
         ))
     }
 }
@@ -1868,12 +1837,10 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             }
         )
     {
-        // The alternation runs until the reported pair certifies or its own
-        // progress record ends it: `converged_eta_refresh_band` supplies the
-        // certificate, `ScaleAlternationProgress` the reason a further pass is
-        // justified. Neither is a pass count.
+        // The search runs until the reported pair certifies
+        // (`converged_eta_refresh_band`) or `ScaleSearch` has no further scale.
         let resolution = scale_estimator_resolution(y.len());
-        let mut progress = ScaleAlternationProgress::new(&options);
+        let mut search = ScaleSearch::new(options.max_iterations);
         loop {
             // The shape is the stationary point of the Laplace marginal
             // likelihood at fixed λ, whose −½ log|H| term charges the edf of
@@ -1927,22 +1894,16 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
                 );
                 break;
             }
-            if !progress.justifies_another_pass(
-                relative_change,
-                (refreshed_shape - prior_shape).signum(),
-                resolution,
-            ) {
-                // Not a joint (β, shape) fixed point, and the alternation is no
-                // longer moving toward one, so this may not be reported as a fit
-                // (#3544) — exactly as the Gaussian φ refresh below refuses.
-                return Err(progress.refuse(
+            let Some(next) = search.next_scale(prior_shape, refreshed_shape, resolution) else {
+                return Err(search.refuse(
                     "Gamma shape",
                     relative_change,
                     resolution,
                     reading.relative_residual,
                     band,
                 ));
-            }
+            };
+            working_model.likelihood = working_model.likelihood.clone().with_gamma_shape(next);
             // The shape moved: re-solve β at the corrected shape, warm-started
             // at the converged β, so the final working state is rebuilt with the
             // refreshed ν.
@@ -1990,7 +1951,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             // Same rule as the Gamma shape above: the pass is bought by the
             // certificate, not by a count.
             let resolution = scale_estimator_resolution(y.len());
-            let mut progress = ScaleAlternationProgress::new(&options);
+            let mut search = ScaleSearch::new(options.max_iterations);
             loop {
                 // Pearson moment on the residual degrees of freedom n₊ − edf
                 // (#4075), with the edf of the current converged mean model.
@@ -2038,21 +1999,16 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
                     );
                     break;
                 }
-                if !progress.justifies_another_pass(
-                    relative_change,
-                    (refreshed_phi - prior_phi).signum(),
-                    resolution,
-                ) {
-                    // Not a joint (β, φ) fixed point, and no further pass is
-                    // implied by the ones already run, so not a fit (#3544).
-                    return Err(progress.refuse(
+                let Some(next) = search.next_scale(prior_phi, refreshed_phi, resolution) else {
+                    return Err(search.refuse(
                         "Tweedie dispersion φ",
                         relative_change,
                         resolution,
                         reading.relative_residual,
                         band,
                     ));
-                }
+                };
+                working_model.likelihood = working_model.likelihood.clone().with_tweedie_phi(next);
                 // φ moved materially: re-solve β at the corrected φ, warm-started
                 // at the converged β, so the final working state is rebuilt with
                 // the refreshed φ.
@@ -2071,10 +2027,8 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
     // The same converged-η refresh as the Tweedie φ above, with the scale that
     // makes the Laplace marginal likelihood stationary at fixed λ,
     // `φ̂ = Σ wᵢ dᵢ / (n₊ − edf)` (#4075), in place of the Pearson moment. As in
-    // every converged-η refresh, a φ whose alternation has stopped contracting
-    // while β̂ is still off-stationary at it is a failed fit, not a reported one:
-    // the reported φ must be the estimate at the reported η, with β̂ stationary
-    // there.
+    // every converged-η refresh, the reported φ must be the estimate at the
+    // reported η, with β̂ stationary there.
     if refine_dispersion_at_converged_eta
         && matches!(
             working_model
@@ -2088,7 +2042,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         )
     {
         let resolution = scale_estimator_resolution(y.len());
-        let mut progress = ScaleAlternationProgress::new(&options);
+        let mut search = ScaleSearch::new(options.max_iterations);
         loop {
             let mean_model_edf =
                 calculate_edf_with_penalty(&working_summary.state.hessian, &penalty_active)?;
@@ -2123,19 +2077,16 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
                 );
                 break;
             }
-            if !progress.justifies_another_pass(
-                relative_change,
-                (refreshed_phi - prior_phi).signum(),
-                resolution,
-            ) {
-                return Err(progress.refuse(
+            let Some(next) = search.next_scale(prior_phi, refreshed_phi, resolution) else {
+                return Err(search.refuse(
                     "dispersion φ",
                     relative_change,
                     resolution,
                     reading.relative_residual,
                     band,
                 ));
-            }
+            };
+            working_model.likelihood = working_model.likelihood.clone().with_dispersion_phi(next);
             working_summary = runworking_model_pirls(
                 &mut working_model,
                 working_summary.beta.clone(),
@@ -2193,11 +2144,9 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         )
     {
         // The mean moves between passes (φ feeds back through the digamma
-        // score), so this alternation climbs before it contracts; the progress
-        // record below allows a monotone climb for exactly that reason and
-        // never counts passes.
+        // score), so φ may climb for some passes before it settles.
         let resolution = scale_estimator_resolution(y.len());
-        let mut progress = ScaleAlternationProgress::new(&options);
+        let mut search = ScaleSearch::new(options.max_iterations);
         let mut refresh_pass = 0_usize;
         loop {
             refresh_pass += 1;
@@ -2243,23 +2192,16 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
                 );
                 break;
             }
-            if !progress.justifies_another_pass(
-                relative_change,
-                (refreshed_phi - prior_phi).signum(),
-                resolution,
-            ) {
-                // The mean was solved at a precision the installed one no longer
-                // matches, and φ feeds back through the digamma mean score, so β̂
-                // is not stationary at the reported φ. Not a joint (β, φ) fixed
-                // point, so not a fit (#3544).
-                return Err(progress.refuse(
+            let Some(next) = search.next_scale(prior_phi, refreshed_phi, resolution) else {
+                return Err(search.refuse(
                     "Beta precision φ",
                     relative_change,
                     resolution,
                     reading.relative_residual,
                     band,
                 ));
-            }
+            };
+            working_model.likelihood = working_model.likelihood.clone().with_beta_phi(next);
             // φ moved materially: re-solve β at the corrected φ, warm-started at
             // the converged β, so the mean is refit under the better precision
             // and the final working state is rebuilt consistently.
@@ -2357,11 +2299,10 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         )
     {
         // θ feeds back through the working response, so — like the Beta
-        // precision and unlike the scale-free Gamma shape — this alternation can
-        // climb out of a cold θ before it contracts. Same progress record, same
-        // certificate, no pass count.
+        // precision and unlike the scale-free Gamma shape — it may climb for some
+        // passes before it settles.
         let resolution = scale_estimator_resolution(y.len());
-        let mut progress = ScaleAlternationProgress::new(&options);
+        let mut search = ScaleSearch::new(options.max_iterations);
         loop {
             let refreshed_theta = super::estimate_negbin_theta_from_eta(
                 y,
@@ -2402,23 +2343,16 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
                 );
                 break;
             }
-            if !progress.justifies_another_pass(
-                relative_change,
-                (refreshed_theta - prior_theta).signum(),
-                resolution,
-            ) {
-                // The mean was solved under a variance function whose θ the
-                // installed one no longer matches, and θ enters the NB2 working
-                // response, so β̂ is not stationary at the reported θ. Not a joint
-                // (β, θ) fixed point, so not a fit (#3544).
-                return Err(progress.refuse(
+            let Some(next) = search.next_scale(prior_theta, refreshed_theta, resolution) else {
+                return Err(search.refuse(
                     "negative-binomial θ",
                     relative_change,
                     resolution,
                     reading.relative_residual,
                     band,
                 ));
-            }
+            };
+            working_model.likelihood = working_model.likelihood.clone().with_negbin_theta(next);
             // θ moved materially: re-solve β at the corrected θ, warm-started at
             // the converged β, so the mean is refit under the better variance
             // function and the final working state is rebuilt consistently.
@@ -2736,5 +2670,34 @@ mod multiplier_refresh_tests {
         assert!(!multiplier_refresh_certifies(residual, band, 10.0 * resolution, resolution));
         // Nor does a converged scale excuse a residual beyond what its resolution induces.
         assert!(!multiplier_refresh_certifies(band + 2.0 * resolution, band, change, resolution));
+    }
+}
+
+#[cfg(test)]
+mod scale_search_tests {
+    use super::ScaleSearch;
+
+    /// Each map gives back a scale whose logarithm lies on the other side of the fixed point, for
+    /// the last three at least as far away as before. Taking the estimate as the next scale never
+    /// arrives there. The first map comes closer from one side.
+    #[test]
+    fn a_scale_that_jumps_over_its_fixed_point_is_found_between_the_two_sides() {
+        for slope in [0.5, -0.5, -1.0, -1.5, -3.0] {
+            let estimate = |scale: f64| {
+                let log = scale.ln();
+                (0.7 + slope * log - 0.01 * log.powi(3)).exp()
+            };
+            let mut search = ScaleSearch::new(100);
+            let mut scale = 10.0;
+            while let Some(next) = search.next_scale(scale, estimate(scale), 1e-13) {
+                scale = next;
+            }
+            let gap = (estimate(scale) / scale).ln().abs();
+            assert!(
+                gap <= 1e-12 && search.passes < 60,
+                "slope {slope}: {gap:.1e} from the fixed point after {} passes",
+                search.passes
+            );
+        }
     }
 }
