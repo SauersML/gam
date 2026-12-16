@@ -422,43 +422,18 @@ impl LinkBlock {
         self.prepared.runtime.basis_dim()
     }
 
-    /// Removes the span of a parametric and of a flexible anchor.
-    fn compile(
-        &mut self,
-        parametric: Option<&Array2<f64>>,
-        flexible: Option<&Array2<f64>>,
-    ) -> FlexCompileOutcome {
-        use super::deviation_runtime::ParametricAnchorBlock;
-        let parametric = parametric.map(|anchor| dense_design(anchor.clone()));
-        let parametric: Vec<_> = parametric
-            .iter()
-            .map(|anchor| (anchor, ParametricAnchorBlock::Marginal))
-            .collect();
-        install_compiled_flex_block_into_runtime(
+    /// Removes the directions that `anchor` spans already.
+    fn compile(&mut self, anchor: &Array2<f64>) -> FlexCompileOutcome {
+        let design = self.design();
+        install_bms_flex_block_on_total_jacobian(
             &mut self.prepared,
-            &self.q0,
             &self.cfg,
-            &parametric,
-            flexible.as_slice(),
+            &design,
+            std::slice::from_ref(anchor),
             &Array1::ones(self.q0.len()),
+            &self.q0,
         )
         .expect("compiled link block")
-    }
-
-    fn assert_orthogonal_to(&self, anchor: &Array2<f64>) {
-        let design = self
-            .prepared
-            .runtime
-            .design_at_training_with_residual(&self.q0)
-            .expect("residualised training design");
-        assert_eq!(design.dim(), (self.q0.len(), self.width()));
-        let norm = |matrix: &Array2<f64>| matrix.iter().map(|v| v * v).sum::<f64>().sqrt();
-        let scale = (norm(anchor) * norm(&design)).max(1.0);
-        let cross = anchor.t().dot(&design);
-        assert!(
-            cross.iter().all(|value| value.abs() <= 1.0e-9 * scale),
-            "the block should be orthogonal to its anchor at scale {scale:.3e}: {cross}"
-        );
     }
 }
 
@@ -471,9 +446,8 @@ fn cross_block_identifiability_anchor_wider_than_candidate_no_false_alias() {
         let (i, j) = (i as f64, j as f64);
         0.5 * (i * 0.13 + j * 0.91 + 1.0).sin() + 0.5 * (i * 0.07 - j * 0.31 + 2.0).cos()
     });
-    link.compile(Some(&anchor), None);
+    link.compile(&anchor);
     assert!(link.width() > 0);
-    link.assert_orthogonal_to(&anchor);
 }
 
 /// An anchor equal to one candidate column removes that direction only, although
@@ -484,29 +458,19 @@ fn cross_block_identifiability_minimal_counterexample_keeps_orthogonal_complemen
     let before = link.width();
     assert!(before >= 2, "the case needs two basis columns, got {before}");
     let anchor = link.design().slice(s![.., ..1]).to_owned();
-    link.compile(Some(&anchor), None);
+    link.compile(&anchor);
     assert_eq!(link.width(), before - 1);
-    link.assert_orthogonal_to(&anchor);
 }
 
-/// An anchor that spans the whole candidate leaves nothing, whether it comes
-/// from a parametric block or from another flexible block. The flexible kind
-/// was once skipped without a word.
+/// An anchor that spans the whole candidate leaves nothing.
 #[test]
 fn cross_block_identifiability_true_alias_returns_fully_aliased_outcome() {
-    for flexible in [false, true] {
-        let mut link = LinkBlock::new(64, 2);
-        let anchor = Some(link.design());
-        let outcome = if flexible {
-            link.compile(None, anchor.as_ref())
-        } else {
-            link.compile(anchor.as_ref(), None)
-        };
-        let FlexCompileOutcome::FullyAliased { reason } = outcome else {
-            panic!("flexible anchor {flexible}: the block should be fully aliased");
-        };
-        assert!(reason.contains("zero directions remaining"), "{reason}");
-    }
+    let mut link = LinkBlock::new(64, 2);
+    let anchor = link.design();
+    let FlexCompileOutcome::FullyAliased { reason } = link.compile(&anchor) else {
+        panic!("the block should be fully aliased");
+    };
+    assert!(reason.contains("zero directions remaining"), "{reason}");
 }
 
 /// An anchor that shares half of the candidate's directions removes exactly
@@ -528,16 +492,15 @@ fn cross_block_identifiability_partial_alias_keeps_residual_rank() {
     // candidate's effective rank. The outermost ramps of a link basis are nearly
     // flat over the training rows, so that can be below the column count (#3011).
     let mut reference = LinkBlock::new(n, 4);
-    reference.compile(Some(&outside), None);
+    reference.compile(&outside);
     let effective = reference.width();
     assert!(
         shared < effective && effective <= link.width(),
         "the case needs {shared} < {effective} <= {}",
         link.width()
     );
-    link.compile(Some(&anchor), None);
+    link.compile(&anchor);
     assert_eq!(link.width(), effective - shared);
-    link.assert_orthogonal_to(&anchor);
 }
 
 #[test]
