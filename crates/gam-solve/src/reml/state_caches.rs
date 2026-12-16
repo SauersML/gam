@@ -227,6 +227,16 @@ pub(crate) fn current_outer_rho_model_upper_bounds_for_ift() -> Option<OuterRhoM
     IFT_CURRENT_OUTER_RHO_MODEL_UPPER_BOUNDS.with(|slot| slot.borrow().clone())
 }
 
+/// Runs `work` as if the outer search had no upper bounds. A fit that is one of several in an average
+/// keeps the derivatives of a coordinate on its bound: only the average may be cut off there.
+pub fn without_outer_bounds<T>(work: impl FnOnce() -> T) -> T {
+    let exchange = |bounds| IFT_CURRENT_OUTER_RHO_MODEL_UPPER_BOUNDS.with(|slot| slot.replace(bounds));
+    let hidden = exchange(None);
+    let done = work();
+    exchange(hidden);
+    done
+}
+
 pub(crate) fn latest_outer_theta_for_ift() -> Option<Array1<f64>> {
     IFT_LATEST_OUTER_THETA.with(|slot| slot.borrow().clone())
 }

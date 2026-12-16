@@ -59,3 +59,4 @@ pub(crate) use block_quadrature_correction::{BlockCorrectionStore, LaplaceValue}
 pub(crate) use gradient_hessian::*;
 pub(crate) use objective::*;
 pub(crate) use state_caches::*;
+pub use state_caches::without_outer_bounds;

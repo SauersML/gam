@@ -24,8 +24,10 @@
 //! Under the density `q` of `T`, with `U = f + L − b f′`, `T_i = E[U_i]` and
 //! `T_ij = E[U_ij] − Cov(U_i, U_j)`. `b` has derivatives of its own, from the averages under
 //! `e^{−f}`. `f′_i` comes with each fit ([`AlongLine`]). `f′_ij` does not: it is the slope of `f_ij`
-//! along the line, so an average of it is one of `f_ij` by integration by parts. All of them belong
-//! to one function only while `w` and `τ` stay the same, so a search holds them from start to end.
+//! along the line, so an average of it is one of `f_ij` by integration by parts. That needs an
+//! `f_ij` without jumps: where an inequality row becomes active within the line, the gradient is
+//! still that of `T` and the Hessian isn't. All of them belong to one function only while `w` and
+//! `τ` stay the same, so a search holds them from start to end.
 //!
 //! # When
 //! Most fits have one well-curved solution, and there Laplace is as good. So a search runs on Laplace
@@ -37,6 +39,7 @@ use gam_solve::estimate::outer_eval_capture::{
     CertificateEvidence, QuadratureCharge, peek_certificate_evidence, record_certificate_quadrature,
     republish_certificate_evidence,
 };
+use gam_solve::estimate::reml::outer_eval::without_outer_bounds;
 use gam_solve::line_average::{Line, LineError, LineNode, LinePoint, average_over_line};
 use gam_solve::model_types::EstimationError;
 
@@ -293,10 +296,10 @@ pub(crate) enum PriceFrom<'a> {
 }
 
 /// Replaces the Laplace criterion of `evaluation` by the criterion along the search's line, if it
-/// has one or is to take one. `options` are those `evaluation` was priced with and `roots` its penalties; `rivals` are the
-/// coefficients of the inner solutions found there. `price` makes the same evaluation with other
-/// options. The published mode stays the evaluation's own. A solution beside the line, whose share
-/// the criterion would resolve, refuses the point.
+/// has one or is to take one. `options` are those `evaluation` was priced with and `roots` its
+/// penalties; `rivals` are the coefficients of the inner solutions found there. `price` makes the
+/// same evaluation with other options. The published mode stays the evaluation's own. A solution
+/// beside the line, whose share the criterion would resolve, refuses the point.
 pub(crate) fn average_evaluation<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
     specs: &[ParameterBlockSpec],
@@ -405,16 +408,16 @@ pub(crate) fn average_evaluation<F: CustomFamily + Clone + Send + Sync + 'static
         Ok(averaged)
     };
 
-    let averaged = match line {
-        Some(line) if !renewing => average(&line)?,
+    let averaged = without_outer_bounds(|| match line {
+        Some(line) if !renewing => average(&line),
         line => {
             let mean = line.map(|line| average(&line)).transpose()?.map(|before| before.coefficients);
             let line = around.softest_line(mean.as_ref().unwrap_or(&around.mode))?;
             let averaged = average(&line)?;
             search.keep(line, averaged.error);
-            averaged
+            Ok(averaged)
         }
-    };
+    })?;
     log::debug!(
         "[soft line] the criterion {:.9e} along the line, {:.9e} by Laplace; {} fits, {:.3}s",
         averaged.criterion.cost,

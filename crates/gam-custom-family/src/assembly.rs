@@ -2433,6 +2433,10 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static>
         &self,
         psi_index: usize,
     ) -> Result<Option<gam_solve::constrained_posterior::ConeRowMotion>, String> {
+        // The place of a held fit comes after the shape parameters, and moves no row.
+        if psi_index >= self.hyper_layout.len() {
+            return Ok(None);
+        }
         self.assemble(|block| {
             self.family.block_linear_constraint_psi_derivative(
                 &self.states,
@@ -2449,6 +2453,9 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static>
         psi_index_e: usize,
         psi_index_f: usize,
     ) -> Result<Option<gam_solve::constrained_posterior::ConeRowMotion>, String> {
+        if psi_index_e.max(psi_index_f) >= self.hyper_layout.len() {
+            return Ok(None);
+        }
         self.assemble(|block| {
             self.family.block_linear_constraint_psi_second_derivative(
                 &self.states,

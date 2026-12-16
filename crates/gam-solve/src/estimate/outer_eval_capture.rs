@@ -845,6 +845,18 @@ mod tests {
     /// second fixed: the search has one coordinate, and its evidence is the sum
     /// of the tied parts, as its gradient is.
     #[test]
+    fn a_fit_inside_an_average_sees_no_outer_bound() {
+        use crate::estimate::reml::outer_eval;
+        let rho = Array1::from(vec![3.0, 0.0]);
+        outer_eval::record_current_outer_theta_for_ift(&rho);
+        outer_eval::record_current_outer_rho_model_upper_bounds_for_ift(&Array1::from(vec![3.0, 5.0]));
+        let bound = || crate::estimate::reml::reml_outer_engine::active_upper_rho_mask(&[3.0, 0.0]);
+        assert_eq!(bound(), [true, false]);
+        assert_eq!(outer_eval::without_outer_bounds(bound), [false, false]);
+        assert_eq!(bound(), [true, false]);
+    }
+
+    #[test]
     fn tied_penalties_publish_one_coordinates_evidence() {
         let part = |index, rank, fixed_beta| RhoGradientParts {
             index,

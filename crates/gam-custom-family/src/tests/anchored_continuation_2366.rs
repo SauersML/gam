@@ -2439,13 +2439,29 @@ fn double_well_marginal(rho: f64) -> f64 {
 }
 
 /// The tilted double well with the second derivative of its curvature, so that it has an outer
-/// Hessian.
+/// Hessian, and with a lower bound on its coefficient where one is given.
 #[derive(Clone)]
-struct TwiceMovedDoubleWellFamily(TiltedDoubleWellFamily);
+struct TwiceMovedDoubleWellFamily {
+    wells: TiltedDoubleWellFamily,
+    lower: Option<f64>,
+}
 
 impl CustomFamily for TwiceMovedDoubleWellFamily {
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        self.0.evaluate(block_states)
+        self.wells.evaluate(block_states)
+    }
+
+    fn block_linear_constraints(
+        &self,
+        block_states: &[ParameterBlockState],
+        block_idx: usize,
+        block_spec: &ParameterBlockSpec,
+    ) -> Result<Option<ConstraintSet>, String> {
+        Ok(self.lower.map(|lower| {
+            let (a, b) = (array![[1.0]], array![lower]);
+            assert_block_face(block_states, block_idx, block_spec, &a, &b);
+            ConstraintSet::Dense(LinearInequalityConstraints { a, b })
+        }))
     }
 
     fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
@@ -2456,7 +2472,7 @@ impl CustomFamily for TwiceMovedDoubleWellFamily {
         &self,
         block_states: &[ParameterBlockState],
     ) -> Result<Option<Array2<f64>>, String> {
-        self.0.exact_newton_joint_hessian(block_states)
+        self.wells.exact_newton_joint_hessian(block_states)
     }
 
     fn exact_newton_joint_hessian_directional_derivative(
@@ -2464,7 +2480,7 @@ impl CustomFamily for TwiceMovedDoubleWellFamily {
         block_states: &[ParameterBlockState],
         direction: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        self.0
+        self.wells
             .exact_newton_joint_hessian_directional_derivative(block_states, direction)
     }
 
@@ -2480,15 +2496,16 @@ impl CustomFamily for TwiceMovedDoubleWellFamily {
 }
 
 /// A held fit reports how its criterion and its objective move with the place it is held at, and
-/// its own derivatives are those of a fit with one more fixed penalty.
+/// its own derivatives are those of a fit with one more fixed penalty. A bound on the coefficient
+/// takes part in all of them, whether it holds the coefficient or is only close.
 #[test]
 fn a_held_fit_knows_how_it_moves_with_its_place() {
-    let family = TwiceMovedDoubleWellFamily(TiltedDoubleWellFamily::new(TILT));
     let specs = [double_well_over_rows(0.5)];
     let labels = penalty_label_layout_with_joint(&specs, vec![1], Vec::new()).expect("one penalty");
     let strength = 6.0;
     // The coefficient, the criterion, its gradient and Hessian, and the motion.
-    let held_at = |place: f64, rho: f64| {
+    let held_at = |lower: Option<f64>, place: f64, rho: f64| {
+        let family = TwiceMovedDoubleWellFamily { wells: TiltedDoubleWellFamily::new(TILT), lower };
         let held = gam_problem::HeldDirection { direction: array![1.0], strength, place };
         let penalties = gam_problem::JointPenaltyBundle::new(Arc::default(), Vec::new(), 1)
             .and_then(|bundle| bundle.holding(held))
@@ -2516,12 +2533,20 @@ fn a_held_fit_knows_how_it_moves_with_its_place() {
         let coefficient = priced.warm_start.block_beta[0][0];
         (coefficient, priced.objective, priced.gradient[0], hessian[[0, 0]], along)
     };
-    for (place, rho) in [(-1.1, 0.0), (0.2, 0.5), (1.3, -0.4)] {
+    for (lower, place, rho) in [
+        (None, -1.1, 0.0),
+        (None, 0.2, 0.5),
+        (None, 1.3, -0.4),
+        (Some(-1.2), -0.9, 0.0),
+        (Some(-0.5), -1.0, 0.3),
+    ] {
         let step = 1e-3;
-        let (coefficient, _, gradient, hessian, along) = held_at(place, rho);
-        let [(near, low, ..), (far, high, ..)] = [held_at(place - step, rho), held_at(place + step, rho)];
+        let (coefficient, _, gradient, hessian, along) = held_at(lower, place, rho);
+        assert_eq!(lower == Some(coefficient), lower == Some(-0.5), "{lower:?} and {coefficient}");
+        let [(near, low, ..), (far, high, ..)] =
+            [held_at(lower, place - step, rho), held_at(lower, place + step, rho)];
         let [(less, below, first, ..), (more, above, second, ..)] =
-            [held_at(place, rho - step), held_at(place, rho + step)];
+            [held_at(lower, place, rho - step), held_at(lower, place, rho + step)];
         let difference = |low: f64, high: f64| (high - low) / (2.0 * step);
         for (name, found, expected) in [
             ("the slope", along.slope, difference(low, high)),
@@ -2530,7 +2555,7 @@ fn a_held_fit_knows_how_it_moves_with_its_place() {
             ("the gradient", gradient, difference(below, above)),
             ("the Hessian", hessian, difference(first, second)),
         ] {
-            assert!((found - expected).abs() < 1e-4, "at {place} ({coefficient}): {name} {found}, {expected} by differences");
+            assert!((found - expected).abs() < 1e-4, "{lower:?}, at {place} ({coefficient}): {name} {found}, {expected} by differences");
         }
     }
 }
