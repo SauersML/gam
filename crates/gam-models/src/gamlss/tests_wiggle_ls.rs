@@ -1964,7 +1964,7 @@ pub(crate) fn release_measure_bls_wiggle_order2_rows_vs_per_column_tower_932() {
         eta_ls: f64,
     ) -> f64 {
         let h = program
-            .order2_row(row, eta_t, eta_ls, BinomialWiggleRowOuter::Observed)
+            .order2_row(row, eta_t, eta_ls)
             .expect("production wiggle order-two row");
         h[0][0] + h[0][1] + h[2][2] + h[0][2]
     }

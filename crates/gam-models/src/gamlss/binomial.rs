@@ -51,3 +51,6 @@ mod wiggle_custom_family;
 
 mod wiggle_workspace;
 pub(crate) use wiggle_workspace::*;
+
+#[cfg(test)]
+mod information_rows_932_tests;

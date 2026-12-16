@@ -4,6 +4,8 @@
 // resolve through the parent namespace.
 use super::*;
 
+use gam_row_macros::row_program;
+
 /// Canonical runtime-width scalar program for one binomial location-scale
 /// wiggle row.  The model expression is
 ///
@@ -97,33 +99,37 @@ impl BinomialLocationScaleWiggleRowParts {
     }
 }
 
-/// Which outer scalar the canonical row program composes onto `q(β)`.
-///
-/// `Observed` composes the negative-log-likelihood derivative tower
-/// `[0, φ', φ'', φ''', φ'''']`; because that IS the derivative stack of a
-/// genuine scalar `φ∘q`, *every* jet channel of the composition — value,
-/// gradient, Hessian, and the third/fourth channels read by the directional
-/// lowerings — is an exact derivative of the observed penalized objective.
-///
-/// `ExpectedInformation` composes the *pseudo*-stack `[0, 0, f, f₁, f₂]`
-/// (`f` = expected q-information, `f₁,f₂` its q-derivatives). Its **order-2**
-/// channel `f·q_a·q_b` is exactly the Fisher information `M_ab = Σ f_i
-/// (∇q_i)_a (∇q_i)_b`, which is what [`Self::order2_rows`] extracts. It is,
-/// however, **NOT the second derivative of any scalar** — `M` has no `∂²q`
-/// curvature term — so reading the next symmetric jet channel of this
-/// composition to get `D_u M` injects a spurious `f·q_ab·(∇q·u)` term (the
-/// `φ'` slot is zero only at the base point, not off it). That was the O(1)
-/// analytic-vs-FD defect of gam#2353. The expected-information directional
-/// derivatives must therefore be assembled by differentiating the bilinear
-/// form directly ([`Self::expected_first_directional_rows`] /
-/// [`Self::expected_second_directional_rows`]), and this variant is valid
-/// ONLY for the order-2 build — the directional jet lowerings
-/// ([`Self::first_directional_rows`]/[`Self::second_directional_rows`]) are
-/// `Observed`-only by construction and do not accept it.
-#[derive(Clone, Copy)]
-pub(crate) enum BinomialWiggleRowOuter {
-    Observed,
-    ExpectedInformation,
+// Expected information `f(q)·q_a·q_b` of one row and its directional
+// derivatives (#932). At one row a wiggle coefficient vector `w` moves `q` by
+// the function `Σ_j w_j B_j(q0)`, of which only the Taylor coefficients at the
+// row's `q0` matter: `wiggle_d` moves the `d`th. They are zero at the row, so
+// their supplied stacks are `(0, 1, 0, …)`. A coefficient direction `u_w` moves
+// `wiggle_d` by `B^{(d)}(q0)·u_w`, and the matrix column of `wiggle_d` belongs
+// to the design `B^{(d)}(q0)`.
+row_program! {
+    pub(crate) fn binomial_ls_wiggle_information(
+        eta_t, eta_ls, wiggle_0, wiggle_1, wiggle_2;
+        inv_sigma, warp_1, warp_2, warp_3, f, f1, f2
+    )
+    emit [order2, third, fourth];
+    leaves { taylor => supplied }
+    witnesses [];
+    {
+        let log_inv_sigma = neg(eta_ls);
+        let inv = compose(
+            taylor, log_inv_sigma, inv_sigma, inv_sigma, inv_sigma, inv_sigma, inv_sigma
+        );
+        let q0 = neg(mul(eta_t, inv));
+        let warp = compose(taylor, q0, 0.0, warp_1, warp_2, warp_3, 0.0);
+        let constant = compose(taylor, wiggle_0, 0.0, 1.0, 0.0, 0.0, 0.0);
+        let slope = compose(taylor, wiggle_1, 0.0, 1.0, 0.0, 0.0, 0.0);
+        let curvature = compose(taylor, wiggle_2, 0.0, 1.0, 0.0, 0.0, 0.0);
+        let linear = compose(taylor, q0, 0.0, 1.0, 0.0, 0.0, 0.0);
+        let quadratic = compose(taylor, q0, 0.0, 0.0, 1.0, 0.0, 0.0);
+        let wiggle = add(constant, add(mul(slope, linear), mul(curvature, quadratic)));
+        let q = add(add(q0, warp), wiggle);
+        return information(taylor, q, f, f1, f2, 0.0, 0.0);
+    }
 }
 
 /// Evaluate the one canonical predictor expression over an arbitrary scalar
@@ -292,28 +298,29 @@ impl<'a> BinomialLocationScaleWiggleRowProgram<'a> {
         Ok([0.0, m1, m2, m3, m4])
     }
 
-    #[inline]
-    fn outer_stack(
+    /// `(f, f′, f″)` of the row's expected information at its `q`.
+    fn information_stack(&self, row: usize) -> Result<(f64, f64, f64), String> {
+        binomial_expected_q_information_derivatives(
+            self.family.weights[row],
+            self.core().q0[row] + self.etaw[row],
+            &self.family.link_kind,
+            self.core().mu[row],
+            self.core().dmu_dq[row],
+            self.core().d2mu_dq2[row],
+            self.core().d3mu_dq3[row],
+        )
+    }
+
+    /// One coefficient direction in the coordinates of [`binomial_ls_wiggle_information`].
+    fn information_direction(
         &self,
         row: usize,
-        derivative_order: usize,
-        outer: BinomialWiggleRowOuter,
-    ) -> Result<[f64; 5], String> {
-        match outer {
-            BinomialWiggleRowOuter::Observed => self.objective_stack(row, derivative_order),
-            BinomialWiggleRowOuter::ExpectedInformation => {
-                let (information, first, second) = binomial_expected_q_information_derivatives(
-                    self.family.weights[row],
-                    self.core().q0[row] + self.etaw[row],
-                    &self.family.link_kind,
-                    self.core().mu[row],
-                    self.core().dmu_dq[row],
-                    self.core().d2mu_dq2[row],
-                    self.core().d3mu_dq3[row],
-                )?;
-                Ok([0.0, 0.0, information, first, second])
-            }
-        }
+        d_eta_t: &Array1<f64>,
+        d_eta_ls: &Array1<f64>,
+        d_w: ArrayView1<'_, f64>,
+    ) -> [f64; 5] {
+        let [value, slope, curvature, _, _] = self.linear_basis_stack(row, d_w, None);
+        [d_eta_t[row], d_eta_ls[row], value, slope, curvature]
     }
 
     #[inline]
@@ -324,7 +331,6 @@ impl<'a> BinomialLocationScaleWiggleRowProgram<'a> {
         warp_stack: [f64; 5],
         terms: &[(usize, [f64; 5])],
         derivative_order: usize,
-        outer: BinomialWiggleRowOuter,
     ) -> Result<S, String> {
         use gam_math::nested_dual::JetField;
         let q = binomial_location_scale_wiggle_predictor_expression(
@@ -338,7 +344,7 @@ impl<'a> BinomialLocationScaleWiggleRowProgram<'a> {
             JetField::neg,
             JetField::compose_unary,
         );
-        Ok(q.compose_unary(self.outer_stack(row, derivative_order, outer)?))
+        Ok(q.compose_unary(self.objective_stack(row, derivative_order)?))
     }
 
     /// One row's typed-probe order-2 Hessian over `(eta_t, eta_ls,
@@ -353,7 +359,6 @@ impl<'a> BinomialLocationScaleWiggleRowProgram<'a> {
         row: usize,
         eta_t: f64,
         eta_ls: f64,
-        outer: BinomialWiggleRowOuter,
     ) -> Result<[[f64; 4]; 4], String> {
         use gam_math::jet_scalar::{JetScalar, Order2};
 
@@ -366,23 +371,23 @@ impl<'a> BinomialLocationScaleWiggleRowProgram<'a> {
             std::array::from_fn(|axis| Order2::variable(values[axis], axis));
         let warp = self.linear_basis_stack(row, self.beta_w.view(), Some(self.etaw[row]));
         Ok(self
-            .eval_fixed(row, &primaries, warp, &probe_terms, 2, outer)?
+            .eval_fixed(row, &primaries, warp, &probe_terms, 2)?
             .into_channels()
             .2)
     }
 
-    fn order2_rows(
-        &self,
-        outer: BinomialWiggleRowOuter,
-    ) -> Result<BinomialWiggleOrder2Rows, String> {
-        let n = self.family.y.len();
-        let mut rows = BinomialWiggleOrder2Rows::zeros(
-            n,
+    fn zero_order2_rows(&self) -> BinomialWiggleOrder2Rows {
+        BinomialWiggleOrder2Rows::zeros(
+            self.family.y.len(),
             self.basis_derivatives()[0].clone(),
             self.basis_derivatives()[1].clone(),
-        );
-        for row in 0..n {
-            let h = self.order2_row(row, self.eta_t[row], self.eta_ls[row], outer)?;
+        )
+    }
+
+    fn order2_rows(&self) -> Result<BinomialWiggleOrder2Rows, String> {
+        let mut rows = self.zero_order2_rows();
+        for row in 0..self.family.y.len() {
+            let h = self.order2_row(row, self.eta_t[row], self.eta_ls[row])?;
             rows.coeff_tt[row] = h[0][0];
             rows.coeff_tl[row] = h[0][1];
             rows.coeff_ll[row] = h[1][1];
@@ -396,12 +401,9 @@ impl<'a> BinomialLocationScaleWiggleRowProgram<'a> {
     }
 
     /// Typed-probe lowering of the observed joint-Hessian directional
-    /// derivative `D H[u]`. This reads the *third* symmetric jet channel of a
-    /// `φ∘q` composition, so it is exact ONLY for a genuine scalar outer —
-    /// hence the hard-wired [`BinomialWiggleRowOuter::Observed`]. The expected
-    /// Fisher information is not the Hessian of a scalar and must never be
-    /// routed here (gam#2353); its directional derivative is assembled by
-    /// [`Self::expected_first_directional_rows`].
+    /// derivative `D H[u]`, the third symmetric jet channel of `φ∘q`. The
+    /// expected information is no scalar's Hessian and has its own rows,
+    /// [`Self::information_first_directional_rows`] (#2353).
     pub(super) fn first_directional_rows(
         &self,
         d_eta_t: &Array1<f64>,
@@ -409,7 +411,6 @@ impl<'a> BinomialLocationScaleWiggleRowProgram<'a> {
         u_w: ArrayView1<'_, f64>,
     ) -> Result<BinomialWiggleFirstDirectionalRows, String> {
         use gam_math::jet_scalar::OneSeed;
-        let outer = BinomialWiggleRowOuter::Observed;
 
         let n = self.family.y.len();
         assert_eq!(d_eta_t.len(), n);
@@ -432,28 +433,15 @@ impl<'a> BinomialLocationScaleWiggleRowProgram<'a> {
             terms[0] = (2, direction_stack);
             terms[1..].copy_from_slice(&probe_terms);
             let h = self
-                .eval_fixed(row, &primaries, warp, &terms, 3, outer)?
+                .eval_fixed(row, &primaries, warp, &terms, 3)?
                 .contracted_third();
-            rows.coeff_tt[row] = h[0][0];
-            rows.coeff_tl[row] = h[0][1];
-            rows.coeff_ll[row] = h[1][1];
-            rows.coeff_tw_b[row] = h[0][3];
-            rows.coeff_tw_d[row] = h[0][4];
-            rows.coeff_tw_dd[row] = h[0][5];
-            rows.coeff_lw_b[row] = h[1][3];
-            rows.coeff_lw_d[row] = h[1][4];
-            rows.coeff_lw_dd[row] = h[1][5];
-            rows.coeff_ww_bb[row] = h[3][3];
-            rows.coeff_ww_bd[row] = h[3][4];
+            rows.set(row, &h, 3);
         }
         Ok(rows)
     }
 
     /// Typed-probe lowering of the observed joint-Hessian second directional
-    /// derivative `D² H[u, v]`. Reads the *fourth* symmetric jet channel of a
-    /// `φ∘q` composition and is exact only for a genuine scalar outer — hence
-    /// the hard-wired [`BinomialWiggleRowOuter::Observed`]. See the enum docs
-    /// and [`Self::expected_second_directional_rows`] (gam#2353).
+    /// derivative `D² H[u, v]`, the fourth symmetric jet channel of `φ∘q`.
     pub(super) fn second_directional_rows(
         &self,
         d_eta_t_u: &Array1<f64>,
@@ -464,7 +452,6 @@ impl<'a> BinomialLocationScaleWiggleRowProgram<'a> {
         v_w: ArrayView1<'_, f64>,
     ) -> Result<BinomialWiggleSecondDirectionalRows, String> {
         use gam_math::jet_scalar::TwoSeed;
-        let outer = BinomialWiggleRowOuter::Observed;
 
         let n = self.family.y.len();
         assert_eq!(d_eta_t_u.len(), n);
@@ -518,122 +505,87 @@ impl<'a> BinomialLocationScaleWiggleRowProgram<'a> {
             terms[1] = (3, self.linear_basis_stack(row, v_w, None));
             terms[2..].copy_from_slice(&probe_terms);
             let h = self
-                .eval_fixed(row, &primaries, warp, &terms, 4, outer)?
+                .eval_fixed(row, &primaries, warp, &terms, 4)?
                 .contracted_fourth();
-            rows.coeff_tt[row] = h[0][0];
-            rows.coeff_tl[row] = h[0][1];
-            rows.coeff_ll[row] = h[1][1];
-            rows.coeff_tw_b[row] = h[0][4];
-            rows.coeff_tw_d[row] = h[0][5];
-            rows.coeff_tw_dd[row] = h[0][6];
+            rows.set(row, &h, 4);
             rows.coeff_tw_d3[row] = h[0][7];
-            rows.coeff_lw_b[row] = h[1][4];
-            rows.coeff_lw_d[row] = h[1][5];
-            rows.coeff_lw_dd[row] = h[1][6];
             rows.coeff_lw_d3[row] = h[1][7];
-            rows.coeff_ww_bb[row] = h[4][4];
-            rows.coeff_ww_bd[row] = h[4][5];
-            rows.coeff_ww_bdd[row] = h[4][6];
-            rows.coeff_ww_dd[row] = h[5][5];
         }
         Ok(rows)
     }
 
-    /// Exact directional derivative `D_u M` of the EXPECTED Fisher information
-    /// for the 3-block binomial location-scale wiggle family.
-    ///
-    /// The expected information is the bilinear form
-    ///
-    ///   M_ab = sum_i f_i (∇q_i)_a (∇q_i)_b,     f_i = expected q-information,
-    ///
-    /// which — unlike the observed Hessian — has NO `∂²q` curvature term. It is
-    /// therefore not the second derivative of any scalar, so its directional
-    /// derivative cannot be taken as the next symmetric channel of a jet
-    /// composition `φ∘q` with `φ''=f`, `φ'=0`: that identity injects a spurious
-    /// `f·q_ab·(∇q·u)` term (the `φ'` slot is zero only at the base point, not
-    /// off it), producing an O(1) analytic-vs-FD gap (gam#2353). Instead we
-    /// differentiate the bilinear form directly,
-    ///
-    ///   D_u M_ab = f1 (∇q·u) g_a g_b + f (g_a^u g_b + g_a g_b^u),
-    ///
-    /// with `g = ∇q` and `g^u = D_u ∇q`. This is the wiggle generalization of
-    /// the non-wiggle explicit formula (`expected_joint_information_directional_
-    /// from_designs`): `q_t,q_ls` carry the full warp gradient `m·q0_t, m·q0_ls`
-    /// and the wiggle block enters through `∂q/∂β_w[j] = B_j(q0)` with
-    /// `D_u B_j = B'_j(q0)·(∇q0·u)`.
-    pub(super) fn expected_first_directional_rows(
+    /// The expected information itself. A row that carries none (zero weight, a
+    /// saturated tail) keeps its zero coefficients, here and in its directional
+    /// derivatives below.
+    fn information_rows(&self) -> Result<BinomialWiggleOrder2Rows, String> {
+        let mut rows = self.zero_order2_rows();
+        for row in 0..self.family.y.len() {
+            let (f, f1, f2) = self.information_stack(row)?;
+            if f == 0.0 {
+                continue;
+            }
+            let warp = self.linear_basis_stack(row, self.beta_w.view(), None);
+            let (_, _, h, _) = binomial_ls_wiggle_information_order2(
+                self.eta_t[row],
+                self.eta_ls[row],
+                0.0,
+                0.0,
+                0.0,
+                self.core().sigma[row].recip(),
+                warp[1],
+                warp[2],
+                warp[3],
+                f,
+                f1,
+                f2,
+            );
+            rows.coeff_tt[row] = h[0][0];
+            rows.coeff_tl[row] = h[0][1];
+            rows.coeff_ll[row] = h[1][1];
+            rows.coeff_tw_b[row] = h[0][2];
+            rows.coeff_lw_b[row] = h[1][2];
+            rows.coeff_ww[row] = h[2][2];
+        }
+        Ok(rows)
+    }
+
+    /// Directional derivative `D_u` of the expected information.
+    fn information_first_directional_rows(
         &self,
         d_eta_t: &Array1<f64>,
         d_eta_ls: &Array1<f64>,
         u_w: ArrayView1<'_, f64>,
     ) -> Result<BinomialWiggleFirstDirectionalRows, String> {
         let n = self.family.y.len();
-        assert_eq!(d_eta_t.len(), n);
-        assert_eq!(d_eta_ls.len(), n);
         let mut rows = BinomialWiggleFirstDirectionalRows::zeros(n);
         for row in 0..n {
-            let (f, f1, _) = binomial_expected_q_information_derivatives(
-                self.family.weights[row],
-                self.core().q0[row] + self.etaw[row],
-                &self.family.link_kind,
-                self.core().mu[row],
-                self.core().dmu_dq[row],
-                self.core().d2mu_dq2[row],
-                self.core().d3mu_dq3[row],
-            )?;
-            // Row carries no expected information (weight 0 / saturated tail):
-            // every coefficient below is a multiple of f or f1, so leave the
-            // zero-initialized entries.
+            let (f, f1, f2) = self.information_stack(row)?;
             if f == 0.0 && f1 == 0.0 {
                 continue;
             }
-            let q0g = nonwiggle_q_derivs(self.eta_t[row], self.core().sigma[row]);
-            let ud = nonwiggle_q_directional(q0g, d_eta_t[row], d_eta_ls[row]);
-            let warp = self.linear_basis_stack(row, self.beta_w.view(), Some(self.etaw[row]));
-            let m = 1.0 + warp[1];
-            let g2 = warp[2];
-            let dir = self.linear_basis_stack(row, u_w, None);
-            let s0_u = dir[0];
-            let s1_u = dir[1];
-            // Full warp gradient of q and its directional derivative along u.
-            let q_t = m * q0g.q_t;
-            let q_ls = m * q0g.q_ls;
-            let delta_q0 = ud.delta_q;
-            let delta_q = q_t * d_eta_t[row] + q_ls * d_eta_ls[row] + s0_u;
-            let delta_m = g2 * delta_q0 + s1_u;
-            let delta_q_t = delta_m * q0g.q_t + m * ud.delta_q_t;
-            let delta_q_ls = delta_m * q0g.q_ls + m * ud.delta_q_ls;
-            rows.coeff_tt[row] = f1 * delta_q * q_t * q_t + 2.0 * f * q_t * delta_q_t;
-            rows.coeff_tl[row] =
-                f1 * delta_q * q_t * q_ls + f * (delta_q_t * q_ls + q_t * delta_q_ls);
-            rows.coeff_ll[row] = f1 * delta_q * q_ls * q_ls + 2.0 * f * q_ls * delta_q_ls;
-            rows.coeff_tw_b[row] = f1 * delta_q * q_t + f * delta_q_t;
-            rows.coeff_tw_d[row] = f * q_t * delta_q0;
-            // coeff_tw_dd stays 0: the expected-info derivative has no B'' channel.
-            rows.coeff_lw_b[row] = f1 * delta_q * q_ls + f * delta_q_ls;
-            rows.coeff_lw_d[row] = f * q_ls * delta_q0;
-            rows.coeff_ww_bb[row] = f1 * delta_q;
-            rows.coeff_ww_bd[row] = f * delta_q0;
+            let warp = self.linear_basis_stack(row, self.beta_w.view(), None);
+            let h = binomial_ls_wiggle_information_third_contracted(
+                self.eta_t[row],
+                self.eta_ls[row],
+                0.0,
+                0.0,
+                0.0,
+                self.core().sigma[row].recip(),
+                warp[1],
+                warp[2],
+                warp[3],
+                f,
+                f1,
+                f2,
+                &self.information_direction(row, d_eta_t, d_eta_ls, u_w),
+            );
+            rows.set(row, &h, 2);
         }
         Ok(rows)
     }
 
-    /// Exact second directional derivative `D_v D_u M` of the expected Fisher
-    /// information (companion to [`Self::expected_first_directional_rows`]).
-    ///
-    /// Differentiating `D_u M_ab = f1 (∇q·u) g_a g_b + f(g_a^u g_b + g_a g_b^u)`
-    /// once more along `v` gives
-    ///
-    ///   D_v D_u M_ab = f_uv g_a g_b
-    ///                + f_u (g_a^v g_b + g_a g_b^v) + f_v (g_a^u g_b + g_a g_b^u)
-    ///                + f (g_a^{uv} g_b + g_a^u g_b^v + g_a^v g_b^u + g_a g_b^{uv}),
-    ///
-    /// with `f_u = f1 (∇q·u)`, `f_uv = f2 (∇q·u)(∇q·v) + f1 D_v D_u q`, and the
-    /// gradient/curvature directional derivatives assembled from the q0 warp
-    /// geometry (`nonwiggle_q_derivs`/`nonwiggle_q_directional`) and the wiggle
-    /// basis derivative stack. As in the first-order case the `∂²q` symmetric
-    /// term never appears (gam#2353).
-    pub(super) fn expected_second_directional_rows(
+    /// Second directional derivative `D_v D_u` of the expected information.
+    fn information_second_directional_rows(
         &self,
         d_eta_t_u: &Array1<f64>,
         d_eta_ls_u: &Array1<f64>,
@@ -643,95 +595,30 @@ impl<'a> BinomialLocationScaleWiggleRowProgram<'a> {
         v_w: ArrayView1<'_, f64>,
     ) -> Result<BinomialWiggleSecondDirectionalRows, String> {
         let n = self.family.y.len();
-        assert_eq!(d_eta_t_u.len(), n);
-        assert_eq!(d_eta_ls_u.len(), n);
-        assert_eq!(d_eta_t_v.len(), n);
-        assert_eq!(d_eta_ls_v.len(), n);
         let mut rows = BinomialWiggleSecondDirectionalRows::zeros(n);
         for row in 0..n {
-            let (f, f1, f2) = binomial_expected_q_information_derivatives(
-                self.family.weights[row],
-                self.core().q0[row] + self.etaw[row],
-                &self.family.link_kind,
-                self.core().mu[row],
-                self.core().dmu_dq[row],
-                self.core().d2mu_dq2[row],
-                self.core().d3mu_dq3[row],
-            )?;
+            let (f, f1, f2) = self.information_stack(row)?;
             if f == 0.0 && f1 == 0.0 && f2 == 0.0 {
                 continue;
             }
-            let q0g = nonwiggle_q_derivs(self.eta_t[row], self.core().sigma[row]);
-            let ud = nonwiggle_q_directional(q0g, d_eta_t_u[row], d_eta_ls_u[row]);
-            let vd = nonwiggle_q_directional(q0g, d_eta_t_v[row], d_eta_ls_v[row]);
-            let warp = self.linear_basis_stack(row, self.beta_w.view(), Some(self.etaw[row]));
-            let m = 1.0 + warp[1];
-            let g2 = warp[2];
-            let g3 = warp[3];
-            let du = self.linear_basis_stack(row, u_w, None);
-            let dv = self.linear_basis_stack(row, v_w, None);
-            let q_t = m * q0g.q_t;
-            let q_ls = m * q0g.q_ls;
-            let dq0u = ud.delta_q;
-            let dq0v = vd.delta_q;
-            // Second directional derivative of q0: D_v D_u q0 = (D_v q0_t) u_et
-            // + (D_v q0_ls) u_el.
-            let dq0uv = vd.delta_q_t * d_eta_t_u[row] + vd.delta_q_ls * d_eta_ls_u[row];
-            let dm_u = g2 * dq0u + du[1];
-            let dm_v = g2 * dq0v + dv[1];
-            let dqu = q_t * d_eta_t_u[row] + q_ls * d_eta_ls_u[row] + du[0];
-            let dqv = q_t * d_eta_t_v[row] + q_ls * d_eta_ls_v[row] + dv[0];
-            // D_v D_u q through the warp: D_v(dm_u)·q0-part is folded via dm_v
-            // acting on the u-direction q0 gradient.
-            let dquv = dm_v * (q0g.q_t * d_eta_t_u[row] + q0g.q_ls * d_eta_ls_u[row])
-                + m * dq0uv
-                + du[1] * dq0v;
-            // Gradient directional derivatives g^u, g^v (t and ls components).
-            let gu_t = dm_u * q0g.q_t + m * ud.delta_q_t;
-            let gu_ls = dm_u * q0g.q_ls + m * ud.delta_q_ls;
-            let gv_t = dm_v * q0g.q_t + m * vd.delta_q_t;
-            let gv_ls = dm_v * q0g.q_ls + m * vd.delta_q_ls;
-            // Second directional derivative of the warp slope m and of the q0
-            // gradient (third-order q0 geometry).
-            let dmu_v = g3 * dq0u * dq0v + g2 * dq0uv + du[2] * dq0v + dv[2] * dq0u;
-            let dtu_v = q0g.q_tl_ls * d_eta_ls_u[row] * d_eta_ls_v[row];
-            let dlsu_v = q0g.q_tl_ls
-                * (d_eta_t_u[row] * d_eta_ls_v[row] + d_eta_ls_u[row] * d_eta_t_v[row])
-                + q0g.q_ll_ls * d_eta_ls_u[row] * d_eta_ls_v[row];
-            let guv_t = dmu_v * q0g.q_t + dm_u * vd.delta_q_t + dm_v * ud.delta_q_t + m * dtu_v;
-            let guv_ls =
-                dmu_v * q0g.q_ls + dm_u * vd.delta_q_ls + dm_v * ud.delta_q_ls + m * dlsu_v;
-            let fu = f1 * dqu;
-            let fv = f1 * dqv;
-            let fuv = f2 * dqu * dqv + f1 * dquv;
-            rows.coeff_tt[row] = fuv * q_t * q_t
-                + 2.0 * fu * gv_t * q_t
-                + 2.0 * fv * gu_t * q_t
-                + f * (2.0 * guv_t * q_t + 2.0 * gu_t * gv_t);
-            rows.coeff_tl[row] = fuv * q_t * q_ls
-                + fu * (gv_t * q_ls + q_t * gv_ls)
-                + fv * (gu_t * q_ls + q_t * gu_ls)
-                + f * (guv_t * q_ls + gu_t * gv_ls + gv_t * gu_ls + q_t * guv_ls);
-            rows.coeff_ll[row] = fuv * q_ls * q_ls
-                + 2.0 * fu * gv_ls * q_ls
-                + 2.0 * fv * gu_ls * q_ls
-                + f * (2.0 * guv_ls * q_ls + 2.0 * gu_ls * gv_ls);
-            rows.coeff_tw_b[row] = fuv * q_t + fu * gv_t + fv * gu_t + f * guv_t;
-            rows.coeff_tw_d[row] = fu * q_t * dq0v
-                + fv * q_t * dq0u
-                + f * (gu_t * dq0v + gv_t * dq0u + q_t * dq0uv);
-            rows.coeff_tw_dd[row] = f * q_t * dq0u * dq0v;
-            // coeff_tw_d3 stays 0.
-            rows.coeff_lw_b[row] = fuv * q_ls + fu * gv_ls + fv * gu_ls + f * guv_ls;
-            rows.coeff_lw_d[row] = fu * q_ls * dq0v
-                + fv * q_ls * dq0u
-                + f * (gu_ls * dq0v + gv_ls * dq0u + q_ls * dq0uv);
-            rows.coeff_lw_dd[row] = f * q_ls * dq0u * dq0v;
-            // coeff_lw_d3 stays 0.
-            rows.coeff_ww_bb[row] = fuv;
-            rows.coeff_ww_bd[row] = fu * dq0v + fv * dq0u + f * dq0uv;
-            rows.coeff_ww_bdd[row] = f * dq0u * dq0v;
-            rows.coeff_ww_dd[row] = 2.0 * f * dq0u * dq0v;
+            let warp = self.linear_basis_stack(row, self.beta_w.view(), None);
+            let h = binomial_ls_wiggle_information_fourth_contracted(
+                self.eta_t[row],
+                self.eta_ls[row],
+                0.0,
+                0.0,
+                0.0,
+                self.core().sigma[row].recip(),
+                warp[1],
+                warp[2],
+                warp[3],
+                f,
+                f1,
+                f2,
+                &self.information_direction(row, d_eta_t_u, d_eta_ls_u, u_w),
+                &self.information_direction(row, d_eta_t_v, d_eta_ls_v, v_w),
+            );
+            rows.set(row, &h, 2);
         }
         Ok(rows)
     }
@@ -2800,7 +2687,7 @@ impl BinomialLocationScaleWiggleFamily {
         block_states: &[ParameterBlockState],
     ) -> Result<BinomialWiggleOrder2Rows, String> {
         self.wiggle_row_program(block_states)?
-            .order2_rows(BinomialWiggleRowOuter::Observed)
+            .order2_rows()
     }
 
     pub(crate) fn expected_wiggle_information_with_specs(
@@ -2812,7 +2699,7 @@ impl BinomialLocationScaleWiggleFamily {
             return Ok(None);
         };
         let program = BinomialLocationScaleWiggleRowProgram::new(self, block_states, 2)?;
-        let rows = program.order2_rows(BinomialWiggleRowOuter::ExpectedInformation)?;
+        let rows = program.information_rows()?;
         Ok(Some(rows.assemble_dense(x_t.as_ref(), x_ls.as_ref())?))
     }
 
@@ -2830,7 +2717,7 @@ impl BinomialLocationScaleWiggleFamily {
         let (u_t, u_ls, u_w) = layout.split_three(d_beta_flat, "expected wiggle d_beta")?;
         let d_eta_t = fast_av(&x_t, &u_t);
         let d_eta_ls = fast_av(&x_ls, &u_ls);
-        let rows = program.expected_first_directional_rows(&d_eta_t, &d_eta_ls, u_w.view())?;
+        let rows = program.information_first_directional_rows(&d_eta_t, &d_eta_ls, u_w.view())?;
         Ok(Some(rows.assemble_dense(
             x_t.as_ref(),
             x_ls.as_ref(),
@@ -2856,7 +2743,7 @@ impl BinomialLocationScaleWiggleFamily {
         let d_eta_ls_u = fast_av(&x_ls, &u_ls);
         let d_eta_t_v = fast_av(&x_t, &v_t);
         let d_eta_ls_v = fast_av(&x_ls, &v_ls);
-        let rows = program.expected_second_directional_rows(
+        let rows = program.information_second_directional_rows(
             &d_eta_t_u,
             &d_eta_ls_u,
             u_w.view(),
@@ -2977,6 +2864,22 @@ impl BinomialWiggleFirstDirectionalRows {
         }
     }
 
+    /// Row `row` from its matrix over `(eta_t, eta_ls)` and the probes of `B`,
+    /// `B'` and `B''`, which start at axis `probe`.
+    fn set<const K: usize>(&mut self, row: usize, h: &[[f64; K]; K], probe: usize) {
+        self.coeff_tt[row] = h[0][0];
+        self.coeff_tl[row] = h[0][1];
+        self.coeff_ll[row] = h[1][1];
+        self.coeff_tw_b[row] = h[0][probe];
+        self.coeff_tw_d[row] = h[0][probe + 1];
+        self.coeff_tw_dd[row] = h[0][probe + 2];
+        self.coeff_lw_b[row] = h[1][probe];
+        self.coeff_lw_d[row] = h[1][probe + 1];
+        self.coeff_lw_dd[row] = h[1][probe + 2];
+        self.coeff_ww_bb[row] = h[probe][probe];
+        self.coeff_ww_bd[row] = h[probe][probe + 1];
+    }
+
     pub(super) fn assemble_dense(
         &self,
         x_t: &Array2<f64>,
@@ -3049,6 +2952,24 @@ impl BinomialWiggleSecondDirectionalRows {
             coeff_ww_bdd: Array1::zeros(n),
             coeff_ww_dd: Array1::zeros(n),
         }
+    }
+
+    /// Row `row` from its matrix over `(eta_t, eta_ls)` and the probes of `B`,
+    /// `B'` and `B''`, which start at axis `probe`.
+    fn set<const K: usize>(&mut self, row: usize, h: &[[f64; K]; K], probe: usize) {
+        self.coeff_tt[row] = h[0][0];
+        self.coeff_tl[row] = h[0][1];
+        self.coeff_ll[row] = h[1][1];
+        self.coeff_tw_b[row] = h[0][probe];
+        self.coeff_tw_d[row] = h[0][probe + 1];
+        self.coeff_tw_dd[row] = h[0][probe + 2];
+        self.coeff_lw_b[row] = h[1][probe];
+        self.coeff_lw_d[row] = h[1][probe + 1];
+        self.coeff_lw_dd[row] = h[1][probe + 2];
+        self.coeff_ww_bb[row] = h[probe][probe];
+        self.coeff_ww_bd[row] = h[probe][probe + 1];
+        self.coeff_ww_bdd[row] = h[probe][probe + 2];
+        self.coeff_ww_dd[row] = h[probe + 1][probe + 1];
     }
 
     pub(super) fn assemble_dense(
