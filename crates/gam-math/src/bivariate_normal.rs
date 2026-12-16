@@ -17,9 +17,9 @@
 //!   `apex_form`. [`BivariateNormalPartials`] carries a per-evaluation rounding bound next to each partial. Neither
 //!   includes the caller's own argument error.
 //! - **Rounding model.** Under round-to-nearest every `+ − × ÷ √` errs by at most `u = ε/2` of its result. The
-//!   partials add one ulp, `2u`, per libm `exp` or `erfc`: the contract `gaussian_activation` states for its own
-//!   bounds. A count of `k` rounded operations is carried as Wilkinson's `γ_k` ([`accumulation_growth`]), which sits
-//!   above the first-order `k·u` and agrees with it to `O(u²)`.
+//!   partials add one ulp, `2u`, per libm `exp` or `erfc`, which is assumed of the platform's libm. A count of `k`
+//!   rounded operations is carried as Wilkinson's `γ_k` ([`accumulation_growth`]), which sits above the first-order
+//!   `k·u` and agrees with it to `O(u²)`.
 //! - **Exact branches.** Infinite bounds and `ρ ∈ {−1, 0, 1}` are exact special cases.
 //! - **Correlation input.** A caller who resolves `1 − ρ²` more finely than `ρ` passes it to the `_with_complement`
 //!   entry points. Every `1 ∓ ρ` is then derived from it, and the input conditioning `φ₂·δρ` of a rounded `ρ`
