@@ -1823,7 +1823,7 @@ impl OuterStepCensus {
 
 impl OptimizerObserver for OuterAcceptObserver {
     fn on_step_accepted(&mut self, info: &StepInfo) {
-        log::trace!(
+        log::debug!(
             "outer step accepted iter={} step_norm={:.3e} predicted_decrease={:.3e} actual_decrease={:.3e}",
             info.iter,
             info.step_norm,
@@ -1845,7 +1845,7 @@ impl OptimizerObserver for OuterAcceptObserver {
     }
 
     fn on_step_rejected(&mut self, info: &StepInfo) {
-        log::trace!(
+        log::debug!(
             "outer step rejected iter={} step_norm={:.3e} predicted_decrease={:.3e} actual_decrease={:.3e}",
             info.iter,
             info.step_norm,
@@ -1858,7 +1858,7 @@ impl OptimizerObserver for OuterAcceptObserver {
     }
 
     fn on_trial_refused(&mut self, info: &StepInfo) {
-        log::trace!(
+        log::debug!(
             "outer trial refused iter={} step_norm={:.3e} predicted_decrease={:.3e}",
             info.iter,
             info.step_norm,
