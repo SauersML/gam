@@ -1504,9 +1504,9 @@ _OUTER_EVAL_END_PATTERN = re.compile(
 # κ-optimization driver instrumentation: one `[KAPPA-PHASE]` per closure
 # invocation plus a `[KAPPA-PHASE-SUMMARY]` at exit. Two summary
 # variants are emitted (the exact-joint driver prefixes `n_rows=` and
-# appends the no-free-lunch miss counters), so the fields are captured
-# by NAME rather than by position — a positional read would silently
-# shift by one against the longer variant.
+# adds its failure counts), so the fields are captured by NAME rather
+# than by position — a positional read would silently shift by one
+# against the longer variant.
 _KAPPA_PHASE_PATTERN = re.compile(
     r"\[KAPPA-PHASE\]\s+phase=(\w+)\s+call=(\d+)(?:\s+order=\S+)?"
     r"(?:\s+design_revision=\S+)?"
