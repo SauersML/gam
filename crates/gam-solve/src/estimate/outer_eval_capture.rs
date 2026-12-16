@@ -350,10 +350,6 @@ pub struct PenaltyFrameAudit {
 /// the raw values is the whole point: the sign question this decides is which
 /// side of `d(cost)/dρ = −d(Δ_b)/dρ` each channel already lives on, and a record
 /// that pre-applied a sign would assume the answer.
-///
-/// `spliced` is the entry the assembly actually adds to the cost gradient, so
-/// `spliced` vs `−(explicit_a + trace_bc + mode_d)` is the disagreement itself,
-/// readable without re-deriving it.
 #[derive(Clone, Debug)]
 pub struct QuadratureMarginalAudit {
     /// `Δ_b` as the corrector reports it: added to the block marginal
@@ -372,10 +368,8 @@ pub struct QuadratureMarginalAudit {
     /// Per-axis quadrature errors: a Gauss–Hermite axis's paired difference with
     /// the rule one order lower, or a composite axis's Gauss–Kronrod error.
     pub axis_quadrature_errors: Vec<f64>,
-    /// The activation evidence: `max|γ_r|` over curvature directions and the
-    /// threshold `τ(n_eff)` it had to exceed.
+    /// The activation evidence: `max|γ_r|` over curvature directions.
     pub max_abs_skewness: f64,
-    pub skewness_threshold: f64,
     /// Which `H` eigenvector indices form the integrated block, ascending.
     ///
     /// An FD stencil must compare this ACROSS its points. The block is selected
@@ -399,8 +393,6 @@ pub struct QuadratureMarginalAudit {
     pub trace_bc: Vec<f64>,
     /// Channel (d), `g_dᵀ · dβ̂/dρ_j`.
     pub mode_d: Vec<f64>,
-    /// The gradient entry the assembly writes into the cost gradient.
-    pub spliced: Vec<f64>,
 }
 
 /// One outer evaluation's ρ-block audit: the criterion value decomposition and

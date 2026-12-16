@@ -67,8 +67,7 @@ DOCS_BEGIN = "<!-- BEGIN pvalue_calibration table (generated; do not edit) -->"
 DOCS_END = "<!-- END pvalue_calibration table -->"
 
 SURFACE_LABEL = {
-    "gamfit.wald": "gamfit Wald (`summary`)",
-    "gamfit.lr": "gamfit LR (`smooth_significance`)",
+    "gamfit.wald": "gamfit smooth term",
     "gamfit.coef": "gamfit coefficient",
     "pygam.wald": "pyGAM, fixed lam",
     "pygam_gs.wald": "pyGAM, gridsearch",

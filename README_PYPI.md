@@ -42,7 +42,7 @@ data = pd.read_csv("https://vincentarelbundock.github.io/Rdatasets/csv/MASS/mcyc
 model = gamfit.fit(data, "accel ~ s(times)")               # fit
 
 print(model.summary())                                     # check the terms
-print(model.basis_check(data))                             # is each basis large enough?
+print(model.summary().basis_checks)                        # is each basis large enough?
 model.plot_terms()
 
 new = pd.DataFrame({"times": [10.0, 20.0, 30.0]})

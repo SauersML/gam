@@ -211,7 +211,7 @@ fn validate_binomial_log_sigma_identifiable(
     let refusal = if !log_sigmaspec.random_effect_terms.is_empty()
         || !log_sigmaspec.smooth_terms.is_empty()
     {
-        "a binomial noise formula cannot have smooth or group terms, because outcomes of 0 and 1 identify only the composite q = -threshold / sigma; use linear terms"
+        "a binomial noise formula cannot have smooth, group or factor terms, because outcomes of 0 and 1 identify only the composite q = -threshold / sigma; use linear terms"
     } else if log_sigmaspec.linear_terms.is_empty()
         && log_sigma_offset.iter().all(|&offset| offset == log_sigma_offset[0])
     {

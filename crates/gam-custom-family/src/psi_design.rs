@@ -1586,7 +1586,7 @@ pub fn resolve_custom_family_x_psi_map(
                     ),
                 });
             }
-            DerivativeStorageMode::MaterializeIfSmall | DerivativeStorageMode::DiagnosticsOnly => {
+            DerivativeStorageMode::MaterializeIfSmall => {
                 let matrix = if row_range.start == 0 && row_range.end == n {
                     Arc::new(deriv.x_psi.clone())
                 } else {
@@ -1677,8 +1677,7 @@ pub fn resolve_custom_family_x_psi_psi_map(
                         ),
                     });
                 }
-                DerivativeStorageMode::MaterializeIfSmall
-                | DerivativeStorageMode::DiagnosticsOnly => {
+                DerivativeStorageMode::MaterializeIfSmall => {
                     let matrix = if row_range.start == 0 && row_range.end == n {
                         Arc::new(x_ab.clone())
                     } else {

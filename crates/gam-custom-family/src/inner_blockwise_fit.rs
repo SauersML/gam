@@ -604,7 +604,7 @@ fn clip_infeasible_candidate_to_certified_feasible_chord(
     // only to start that search closer to the answer, and fall back to the
     // whole chord when it declines to answer.
     let (raw_boundary_step, ratio_test_row) = constraints
-        .max_feasible_step(reference.view(), direction.view(), &[])
+        .max_feasible_step(reference.view(), direction.view())
         .map_err(|error| {
             CustomFamilyError::trial_point(format!(
                 "feasible-chord boundary ratio test failed: {error}"
@@ -3913,10 +3913,26 @@ fn inner_blockwise_fit_for_product<F: CustomFamily + Clone + Send + Sync + 'stat
     // and the envelope ρ-gradient would not be the derivative of the value
     // (gam#3371). Whenever the family arms Φ and a joint Hessian exists, the
     // joint path owns the solve, single-block and separable alike.
+    //
+    // A penalty over all coefficients is the same case: the block-coordinate
+    // cycle steps on and measures each block's own penalties only, so it would
+    // return the mode without the joint one while the outer value prices it.
     let blocks_separable = specs.len() >= 2 && family.likelihood_blocks_uncoupled();
     let jeffreys_armed = family.joint_jeffreys_term_required();
+    let jointly_penalized = options
+        .joint_penalties
+        .as_deref()
+        .is_some_and(|bundle| !bundle.is_empty());
+    if jointly_penalized && !has_joint_exacthessian {
+        return Err(CustomFamilyError::trial_point(
+            "a joint penalty needs the family's exact joint Hessian: the block-by-block solve \
+             does not carry it"
+                .to_string(),
+        ));
+    }
     let use_joint_newton = has_joint_exacthessian
         && (jeffreys_armed
+            || jointly_penalized
             || ((specs.len() >= 2 || has_workspace_source) && !blocks_separable));
     let joint_workspace_requested = use_joint_newton && has_workspace_source;
     // Row-measure consistency for the outer-score subsample (gam#1135 HT path).

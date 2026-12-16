@@ -26,7 +26,6 @@ use crate::model_types::PosteriorCenter;
 use crate::rho_optimizer::{OuterFirstOrderMeasurement, certified_optimum};
 use gam_linalg::utils::inf_norm;
 use gam_problem::EtaFeasibility;
-use gam_terms::inference::smooth_score_test::WorkingResidual;
 use std::sync::atomic::Ordering;
 
 mod identified_rank;
@@ -61,7 +60,8 @@ where
     X: Into<DesignMatrix>,
 {
     let specs = s_list.into_iter().map(PenaltySpec::from_blockwise).collect();
-    optimize_external_design_with_specs(y, w, x.into(), offset, specs, heuristic_log_lambdas, opts)
+    let start = heuristic_log_lambdas;
+    optimize_external_design_with_specs(y, w, x.into(), offset, specs, start, false, false, opts)
 }
 
 pub(crate) fn optimize_external_design_with_specs(
@@ -71,6 +71,8 @@ pub(crate) fn optimize_external_design_with_specs(
     offset: ArrayView1<'_, f64>,
     s_list: Vec<PenaltySpec>,
     heuristic_log_lambdas: Option<&[f64]>,
+    evidence_only: bool,
+    preliminary: bool,
     opts: &ExternalOptimOptions,
 ) -> Result<ExternalOptimResult, EstimationError> {
     const ROUTE: &str = "external-design fit";
@@ -165,9 +167,6 @@ pub(crate) fn optimize_external_design_with_specs(
     if let Some((variance, energies)) = state.least_squares_energies() {
         domain.lower_past_energies(variance, &energies);
     }
-    if let Some(store) = opts.persistent_warm_start_store.clone() {
-        state.attach_persistent_warm_start_store(store);
-    }
     // The anchor's mode is not where the search starts.
     state.setwarm_start_original_beta(None);
     let search = SearchProblem {
@@ -181,6 +180,7 @@ pub(crate) fn optimize_external_design_with_specs(
         start_curvature,
         domain,
         least_penalized,
+        preliminary,
     };
 
     let mut cfg = cfg;
@@ -216,17 +216,11 @@ pub(crate) fn optimize_external_design_with_specs(
         // under it from this optimum (#1082). The band the certificate judged
         // the criterion in is what the correction is resolved to (#3004).
         let rho = outer.rho.slice(s![..k]).to_owned();
-        if shape.as_ref().is_none_or(ShapeSearch::takes_block_correction)
+        if !evidence_only
+            && shape.as_ref().is_none_or(ShapeSearch::takes_block_correction)
             && certified_optimum(&outer)
             && state.block_correction_admission_deferred()
-            && state.decide_block_correction_admission(
-                &rho,
-                outer
-                    .criterion_certificate
-                    .as_ref()
-                    .and_then(|certificate| certificate.criterion_error)
-                    .map(|error| error.value_band),
-            )?
+            && state.decide_block_correction_admission(&rho, &outer)?
         {
             restart = Some(Restart {
                 rho,
@@ -268,6 +262,19 @@ pub(crate) fn optimize_external_design_with_specs(
         );
         outer.final_value = value;
         outer.final_grad_norm = Some(finalgrad_norm);
+    }
+    // A correction too small to search under is added to the published criterion.
+    if let Some(correction) = state.negligible_block_correction() {
+        outer.final_value += correction.cost;
+        if let Some(certificate) = outer.criterion_certificate.as_mut() {
+            if let Some(band) = certificate.value_band.as_mut() {
+                *band += correction.error;
+            }
+            if let Some(error) = certificate.criterion_error.as_mut() {
+                error.value_band += correction.error;
+                error.decrease_left += correction.decrease_left;
+            }
+        }
     }
 
     let gaussian = cfg.likelihood.spec.is_gaussian_identity();
@@ -421,19 +428,6 @@ pub(crate) fn optimize_external_design_with_specs(
             }
             .posterior_center();
         }
-        // At the accepted step the score is `u = W_F(z − η)` with `W_F` the
-        // Fisher weight, and the norm is `Σ u²/W_F`, each row of null mean `φ`
-        // (gam#3832).
-        let working_residual = if gaussian {
-            Some(WorkingResidual {
-                weighted_norm: accepted_deviance,
-                rows,
-            })
-        } else {
-            let scores = &accepted.solveweights
-                * &(&accepted.solveworking_response - &accepted.final_eta);
-            WorkingResidual::of(accepted.solveweights.view(), scores.view())
-        };
         inference = Some(FitInference {
             edf_by_block: factors.edf.edf_by_block,
             penalty_block_trace: factors.edf.penalty_block_trace,
@@ -444,7 +438,6 @@ pub(crate) fn optimize_external_design_with_specs(
             smoothing_correction_first_order: covariance.first_order_correction,
             smoothing_correction_absence: covariance.correction_absence,
             penalized_hessian: penalized_hessian.clone().into(),
-            reparam_qs: Some(accepted.reparam_result.qs.clone()),
             dispersion: dispersion.response,
             factorized_standard_errors: covariance.standard_errors,
             smoothing_correction_factorized: covariance.factorized_correction,
@@ -452,7 +445,6 @@ pub(crate) fn optimize_external_design_with_specs(
             coefficient_influence: covariance.influence,
             weighted_gram: covariance.weighted_gram,
             identified_subspace,
-            working_residual,
         });
     }
     drop(memory);
@@ -518,7 +510,6 @@ pub(crate) fn optimize_external_design_with_specs(
         pirls_status: accepted.status,
         deviance,
         stable_penalty_term: penalty,
-        used_device: accepted.used_device,
         max_abs_eta: inf_norm(eta.iter().copied()),
         geometry: keeps_geometry.then(|| FitGeometry {
             coefficient_gauge: gam_problem::Gauge::identity(&[beta.len()]),

@@ -49,9 +49,9 @@ class Summary:
         contract has no scalar dispersion: a custom family that declares none,
         or Royston-Parmar survival.
     log_likelihood : float or None
-        Ordinary reported log-likelihood at the converged fit. Every rankable
-        model carries a finite value; ``None`` is reserved for the exact
-        zero-dispersion boundary where no normalized Gaussian density exists.
+        Ordinary reported log-likelihood at the converged fit.
+    log_likelihood_unavailable : str or None
+        Why :attr:`log_likelihood` is ``None``. Present exactly when it is.
     reml_score : float or None
         Comparable REML / LAML cost at convergence: :attr:`raw_reml_score`
         with a unit-information prior on the penalty null space in place of a
@@ -126,29 +126,23 @@ class Summary:
     smooth_terms : list of dict
         The mgcv-style per-smooth significance table: one record per
         smooth / random-effect term with keys ``name``, ``edf``, ``ref_df``,
-        ``lambdas`` (the term's smoothing parameters) and — for penalized
-        smooths — ``chi_sq`` and ``p_value`` from the
-        variance-component score test of ``f = 0`` (Lin 1997; Zhang & Lin 2003).
-        A row has ``edf_rank_bound``, the reason in words, when the fit could not
+        ``lambdas`` (the term's smoothing parameters), ``chi_sq`` and ``p_value`` from the
+        variance-component test of ``f = 0``: the likelihood ratio of the term's
+        score with and without the effect, averaged over the size of the effect.
+        The other terms are projected out, and the term's own fitted smoothing
+        parameter is never read, so the p-value is an exact null tail for a
+        Gaussian response. ``chi_sq`` is the squared length of the whitened score
+        and ``ref_df`` its number of coordinates, which is its null mean; the
+        p-value also uses the direction of the score.
+        For the levels of a balanced factor it is the analysis-of-variance ``F``
+        test. With few groups, a term that is constant within groups gets a p-value
+        that is too small when the ``edf`` of the group is near zero. A row has ``edf_rank_bound``, the reason in words, when the fit could not
         certify that ``edf`` lies between 0 and the rank of its penalty; ``edf`` and
-        :attr:`edf_total` are then the computed values, whatever they are.
-        The score fits the other terms only and weights the term's directions by
-        its fixed structural penalties, one variance component per penalty on
-        its own null scale, so it never reads the term's own fitted
-        smoothing parameter, and its reference law (a weighted
-        :math:`\\chi^2_1` sum, over :math:`\\chi^2_\\nu/\\nu` when the scale is
-        estimated, with the scale taken from the residual of the full model fit
-        unpenalized on :math:`\\nu = n^+ - \\mathrm{rank}(X^\\top W X)`) is
-        the null law at the fitted smoothing parameters of the other terms;
-        ``chi_sq`` is scaled so its null mean is ``ref_df``.
-        Random-effect blocks carry the score test of their variance component
-        against its exact boundary null law, or a ``"random_effect_*"``
-        reason when it could not be scored. A smooth with no valid
-        p-value has no ``chi_sq`` or ``p_value`` and carries a
-        ``p_value_unavailable`` reason instead: ``"shape_constrained"`` (the
-        null is the apex of the constraint cone), ``"unpenalized_direction"``
-        (a direction no penalty shrinks is a fixed effect the variance-component
-        null does not remove), ``"fit_curvature_unavailable"`` (the model kept no
+        :attr:`edf_total` are then the computed values, whatever they are. A term with no valid
+        p-value has ``None`` for ``chi_sq`` and ``p_value`` and carries a
+        ``p_value_unavailable`` reason: ``"shape_constrained"`` (the
+        null is the apex of the constraint cone),
+        ``"fit_curvature_unavailable"`` (the model kept no
         exact penalized Hessian and weighted Gram), ``"dispersion_unavailable"``
         (the coefficient covariance scale cannot be resolved),
         ``"not_identified"``, ``"indefinite_curvature"`` (a custom family's
@@ -167,11 +161,6 @@ class Summary:
         reason, so an absence is never reported without its reason — the same
         contract as :attr:`reml_score_unavailable`.
 
-        This ``p_value`` needs only the saved model. For the **second-order-accurate**, Bartlett-corrected
-        likelihood-ratio p-value (the exact Lawley factor auto-applied whenever the
-        family carries closed-form cumulant jets) call
-        :meth:`Model.smooth_significance(data) <gamfit.Model.smooth_significance>`,
-        which runs the per-term constrained refits the saved-model summary cannot.
     covariance_kind : str or None
         ``"smoothing-corrected"`` or ``"conditional"`` depending on which
         posterior covariance variant was returned. The kind, the ``std_error``
@@ -189,11 +178,10 @@ class Summary:
         record per smooth term with ``name``, ``term_idx``, ``basis_dim`` (the
         realized ``k'``), ``nullspace_dim``, ``edf``, ``enrichment_dim``,
         ``enrichment_rank``, ``statistic``, ``p_value`` and ``provenance``. A
-        field the check did not measure is omitted, so a row whose
-        ``provenance`` is not ``"radial_enrichment"`` carries no ``p_value``. A
+        field the check did not measure is ``None``, as ``p_value`` is in a row
+        whose ``provenance`` is not ``"radial_enrichment"``. A
         small ``p_value`` says the fit's residuals still carry structure in that
-        smooth's covariates which its realized basis cannot represent. See
-        :meth:`gamfit.Model.basis_check` for the construction and its limits.
+        smooth's covariates which its realized basis cannot represent.
         Empty when the fit recorded none.
     convergence : dict
         How the optimization that produced this fit terminated, read from the
@@ -222,8 +210,7 @@ class Summary:
         ``projected_gradient_norm``, ``stationarity_bound``, ``hessian_psd`` and
         ``lambdas_railed``. The projected norm and the bound are in the same
         gauge, so a caller can impose a tolerance of their own without reading a
-        log. ``None`` for routes that certify no optimizer (the O(n) spline
-        scan).
+        log. ``None`` for a multiresolution residual cascade, which is solved exactly.
     notes : list of str
         The notes the fit recorded, as in :attr:`gamfit.Model.notes`:
         advisories (the model differs from the literal request, also raised as
@@ -261,6 +248,7 @@ class Summary:
     deviance_explained_unavailable: str | None
     scale: float | None
     log_likelihood: float | None
+    log_likelihood_unavailable: str | None
     n_obs: int
     reml_score: float | None
     raw_reml_score: float | None
@@ -301,8 +289,8 @@ class Summary:
         table: columns ``name``, ``edf``, ``ref_df``, ``chi_sq`` (the
         variance-component score statistic, scaled so its null mean is
         ``ref_df``), ``p_value``, ``lambdas``. A row with no valid p-value has
-        no ``chi_sq`` or ``p_value`` and adds a ``p_value_unavailable`` column
-        naming the reason, and a multi-predictor model adds a ``predictor``
+        ``None`` for both and adds a ``p_value_unavailable`` column naming the
+        reason, and a multi-predictor model adds a ``predictor``
         column (``"marginal"`` / ``"slope"``).
         """
         import pandas as pd

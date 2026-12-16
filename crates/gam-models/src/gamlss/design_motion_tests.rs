@@ -546,19 +546,13 @@ fn gaussian_wiggle_design_motion_matches_differences_932() {
     .check();
 }
 
-fn mean_wiggle(
-    link: StandardLink,
-    weights: Array1<f64>,
-    frozen_warp_design: Option<Arc<Array2<f64>>>,
-) -> BinomialMeanWiggleFamily {
+fn mean_wiggle(link: StandardLink, weights: Array1<f64>) -> BinomialMeanWiggleFamily {
     BinomialMeanWiggleFamily {
         y: binary_response(),
         weights,
         link_kind: InverseLink::Standard(link),
-        wiggle_knots: wiggle_knots(),
-        wiggle_degree: 3,
+        warp: CentredWarp::new(&wiggle_knots(), 3).expect("warp"),
         policy: gam_runtime::resource::ResourcePolicy::default_library(),
-        frozen_warp_design,
     }
 }
 
@@ -570,29 +564,19 @@ fn mean_beta() -> Array1<f64> {
 
 /// The warp basis at the index of [`mean_beta`] on `design`.
 fn warp_basis(design: &Array2<f64>) -> Array2<f64> {
-    mean_wiggle(StandardLink::Probit, case_weights(), None)
+    mean_wiggle(StandardLink::Probit, case_weights())
         .wiggle_design(design.dot(&mean_beta()).view())
         .expect("basis")
 }
 
-/// With the warp design live, and with it frozen at one index.
 #[test]
 fn mean_wiggle_design_motion_matches_differences_932() {
-    let mean = || MovingBlock::new(PT, 2, 0.4);
-    let basis = Arc::new(warp_basis(&mean().base));
-    for (link, frozen) in [
-        (StandardLink::Probit, None),
-        (StandardLink::CLogLog, None),
-        (StandardLink::Probit, Some(basis)),
-    ] {
+    for link in [StandardLink::Probit, StandardLink::CLogLog] {
         Case {
-            build: &|weights, _| mean_wiggle(link, weights, frozen.clone()),
-            predictors: vec![mean()],
-            warp: Some(&|family, states| match family.frozen_warp_design.as_deref() {
-                Some(frozen) => frozen.clone(),
-                None => family.wiggle_design(states[0].eta.view()).expect("basis"),
-            }),
-            beta: with_warp(mean_beta(), wiggle_width()),
+            build: &|weights, _| mean_wiggle(link, weights),
+            predictors: vec![MovingBlock::new(PT, 2, 0.4)],
+            warp: Some(&|family, states| family.wiggle_design(states[0].eta.view()).expect("basis")),
+            beta: with_warp(mean_beta(), wiggle_width() - 1),
             third_direction: false,
         }
         .check();
@@ -605,7 +589,7 @@ fn mean_wiggle_design_motion_matches_differences_932() {
 fn the_outer_hessian_matches_differences_of_its_gradient_3201() {
     let mean = MovingBlock::new(PT, 2, 0.4);
     let basis = warp_basis(&mean.base);
-    let family = mean_wiggle(StandardLink::Probit, case_weights(), Some(Arc::new(basis.clone())));
+    let family = mean_wiggle(StandardLink::Probit, case_weights());
     let options = BlockwiseFitOptions {
         use_remlobjective: true,
         inner_tol: 1e-11,

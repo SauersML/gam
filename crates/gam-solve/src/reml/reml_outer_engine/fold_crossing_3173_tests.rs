@@ -17,7 +17,6 @@ fn record(sigma: f64, third: Option<f64>, share: Option<f64>) -> InnerModeFold {
         softest_direction: array![1.0, 0.0],
         third_derivative: third,
         cubic_correction: share,
-        quartic_correction: QuarticShare::NotPriced,
         completion: third.map(|_| CompletionShare::Priced),
     }
 }

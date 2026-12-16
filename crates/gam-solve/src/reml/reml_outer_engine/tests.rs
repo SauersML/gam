@@ -8456,4 +8456,3 @@ pub(crate) fn the_profiled_constrained_criterion_is_differentiable_across_a_face
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }
-

@@ -1,21 +1,6 @@
-//! gam#3425: the F15 synthetic chicago Poisson model
-//! `y ~ s(time) + s(tmpd) + te(pm10, o3)` on `_chicago_like(1, 1000)` must end
-//! on a certified outer optimum.
-//!
-//! The rows are drawn by NumPy `default_rng(1)` in
-//! `tests/pygam_covariance_refusal_test.py::_chicago_like` and stored as CSV
-//! (17-significant-digit `repr` floats) because the generator is not
-//! reproducible from Rust.
-//!
-//! This cell was red at `847f0eb7` and `12e97796`: the `s(time)` refinement
-//! stopped on `ArcUnprogressingStallCheckpoint` with a PSD analytic outer
-//! Hessian and `|Pg| = 3.015e-2` against a stationarity bound of `1.539e-2`.
-//! It certifies from `32560e9b` onward, so this file is the regression guard
-//! for that recovery, not a reproduction of a live refusal.
-//!
-//! A fit is only minted from a converged optimization, so a returned payload is
-//! itself the certificate; a refusal carries its own checkpoint name and
-//! `|Pg|`-versus-bound numbers in the error this test panics with.
+//! Deaths per day by the day, the temperature and two pollutants, 1,000 rows. The search once
+//! stopped twice as far from the optimum as its bound allows (#3425), and an earlier correction of
+//! the covariance failed here. The rows are from NumPy (`default_rng(1)`).
 
 use csv::StringRecord;
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
@@ -61,4 +46,6 @@ fn poisson_chicago_like_seed1_n1000_certifies_3425() {
         fit.reml_score().is_some_and(f64::is_finite),
         "the certified fit has a finite criterion"
     );
+    let covariance = fit.beta_covariance_corrected().expect("a corrected covariance");
+    assert!(covariance.iter().all(|value| value.is_finite()));
 }

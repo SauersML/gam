@@ -73,6 +73,7 @@ use gam_solve::mixture_link::{
 };
 use gam_solve::model_types::{FittedLinkState, UnifiedFitResult, reduced_factor};
 use gam_solve::quadrature::QuadratureContext;
+use gam_terms::basis::BasisOptions;
 use gam_problem::{InverseLink, LikelihoodSpec, ResponseFamily};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
@@ -836,20 +837,59 @@ where
     Ok(local[0][0].mapv(|v| v.max(0.0).sqrt()))
 }
 
-/// `[X, B(u)]`: the design of a standard link-wiggle fit in its joint
-/// `[Mean, LinkWiggle]` coefficient frame.
+/// A standard fit with a learned link on new rows.
 ///
-/// The fit held the warp index `u` fixed (#2141), so its predictor
-/// `η = X·β + offset + B(u)·β_w` is linear in the joint coefficients. This one
-/// matrix is therefore its value operator and its derivative, and the operator
-/// the fit's covariances belong to.
-fn frozen_warp_design(
-    runtime: &SavedLinkWiggleRuntime,
-    input: &PredictInput,
-) -> Result<DesignMatrix, EstimationError> {
-    let index = runtime.frozen_index(&input.design, &input.offset)?;
-    let warp = DesignMatrix::from(runtime.design(&index)?);
-    DesignMatrix::hstack(vec![input.design.clone(), warp]).map_err(EstimationError::InvalidInput)
+/// Its predictor is `η = u + h(u)` at the index `u = X·β + offset`, with the warp `h = H·c`. The
+/// coefficients move it by `dη = (1 + h′(u))·X·dβ + H(u)·dc`.
+struct WarpedIndex {
+    eta: Array1<f64>,
+    /// `1 + h′(u)` at every row.
+    slope: Array1<f64>,
+    /// `H(u)`.
+    basis: Array2<f64>,
+}
+
+impl WarpedIndex {
+    fn new(
+        runtime: &SavedLinkWiggleRuntime,
+        input: &PredictInput,
+        beta: &Array1<f64>,
+    ) -> Result<Self, EstimationError> {
+        let index = input.design.dot(beta) + &input.offset;
+        let warp = Array1::from(runtime.beta.clone());
+        let basis = runtime.constrained_basis(&index, BasisOptions::value())?;
+        let basis_slope = runtime.constrained_basis(&index, BasisOptions::first_derivative())?;
+        Ok(Self {
+            eta: index + basis.dot(&warp),
+            slope: basis_slope.dot(&warp) + 1.0,
+            basis,
+        })
+    }
+
+    /// The standard errors of `eta` under a covariance of `(β, c)`.
+    fn standard_errors(
+        &self,
+        design: &DesignMatrix,
+        backend: &PredictionCovarianceBackend<'_>,
+    ) -> Result<Array1<f64>, EstimationError> {
+        let (mean, width) = (design.ncols(), design.ncols() + self.basis.ncols());
+        if backend.nrows() != width {
+            return Err(EstimationError::InvalidInput(format!(
+                "a learned link's covariance has {} coefficients, expected {width}",
+                backend.nrows()
+            )));
+        }
+        linear_predictor_se_from_backend(backend, design.nrows(), |rows| {
+            let mut gradient = Array2::<f64>::zeros((rows.len(), width));
+            let x = design_row_chunk(design, rows.clone())?;
+            let slope = self.slope.slice(ndarray::s![rows.clone()]);
+            let mut mean_part = gradient.slice_mut(ndarray::s![.., ..mean]);
+            mean_part.assign(&(&x * &slope.insert_axis(ndarray::Axis(1))));
+            let basis = self.basis.slice(ndarray::s![rows, ..]);
+            gradient.slice_mut(ndarray::s![.., mean..]).assign(&basis);
+            Ok(vec![gradient])
+        })
+    }
 }
 
 fn padded_design_standard_errors_from_backend(
@@ -3253,7 +3293,6 @@ mod tests {
             reml_score: Some(0.0),
             stable_penalty_term: 0.0,
             penalized_objective: Some(0.0),
-            used_device: false,
             outer_iterations: 0,
             outer_converged: true,
             outer_gradient_norm: None,
@@ -3340,7 +3379,6 @@ mod tests {
             smoothing_correction_first_order: None,
             smoothing_correction_absence: None,
             penalized_hessian: array![[1.0]].into(),
-            reparam_qs: None,
             dispersion: gam_problem::Dispersion::UNIT,
             factorized_standard_errors: None,
             smoothing_correction_factorized: None,
@@ -3348,7 +3386,6 @@ mod tests {
             coefficient_influence: None,
             weighted_gram: None,
             identified_subspace: None,
-            working_residual: None,
         });
         fit
     }
@@ -3514,7 +3551,6 @@ mod tests {
             reml_score: Some(0.0),
             stable_penalty_term: 0.0,
             penalized_objective: Some(0.0),
-            used_device: false,
             outer_iterations: 0,
             outer_converged: true,
             outer_gradient_norm: None,
@@ -3575,7 +3611,6 @@ mod tests {
             reml_score: Some(0.0),
             stable_penalty_term: 0.0,
             penalized_objective: Some(0.0),
-            used_device: false,
             outer_iterations: 0,
             outer_converged: true,
             outer_gradient_norm: None,
@@ -4360,7 +4395,6 @@ mod tests {
             smoothing_correction_first_order: None,
             smoothing_correction_absence: None,
             penalized_hessian: Array2::<f64>::eye(p).into(),
-            reparam_qs: None,
             dispersion: gam_problem::Dispersion::UNIT,
             factorized_standard_errors: None,
             smoothing_correction_factorized: None,
@@ -4368,7 +4402,6 @@ mod tests {
             coefficient_influence: None,
             weighted_gram: None,
             identified_subspace: None,
-            working_residual: None,
         };
         UnifiedFitResult::try_from_parts(UnifiedFitResultParts {
             blocks: vec![FittedBlock {
@@ -4389,7 +4422,6 @@ mod tests {
             reml_score: Some(0.0),
             stable_penalty_term: 0.0,
             penalized_objective: Some(0.0),
-            used_device: false,
             outer_iterations: 0,
             outer_converged: true,
             outer_gradient_norm: None,

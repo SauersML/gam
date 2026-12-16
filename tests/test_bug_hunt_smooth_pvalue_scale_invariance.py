@@ -1,21 +1,9 @@
-"""Response-scale invariance of the smooth-term Wald test (issue #675).
+"""The smooth p-value does not depend on the units of the response (#675).
 
-For estimated-scale families (Gaussian/Gamma) the per-smooth Wald p-value
-reported by ``Model.summary()`` must not depend on the *units* of the
-response.  Multiplying every ``y`` by a positive constant is a pure
-relabelling that changes nothing about the fit's geometry, so the
-chi-square statistic, the F-statistic it implies, and the resulting
-p-value must all be invariant.
-
-The defect (now fixed): the estimated-scale branch of ``wood_smooth_test``
-divided the Wald statistic by the dispersion ``phi`` a *second* time, even
-though the posterior covariance that formed the statistic already had
-``phi`` baked in.  That made the F-statistic scale as ``1 / phi`` (i.e.
-``1 / c**2`` under ``y -> c * y``), pushing a strongly significant smooth
-toward ``p ~ 0.63`` at ``c = 100``.
-
-``chi_sq`` was already empirically scale-invariant, which is what isolates
-the defect to the p-value transform rather than the statistic itself.
+Multiplying every ``y`` by a constant relabels a Gaussian response and changes
+nothing about the fit, so a smooth's statistic and p-value must not move. An
+earlier test divided by the dispersion twice, which sent a strong effect to
+``p ~ 0.63`` when ``y`` was multiplied by 100.
 """
 
 import contextlib
@@ -46,7 +34,7 @@ SCALES = (1.0, 10.0, 100.0, 1000.0)
 
 
 def test_smooth_chi_square_is_scale_invariant():
-    """Anchor: the Wald chi-square statistic is already scale-invariant.
+    """The statistic is scale-invariant.
 
     This passed before the fix too; it isolates the defect to the p-value
     transform.  If this ever regresses, the covariance scaling itself broke.

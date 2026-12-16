@@ -26,15 +26,7 @@ pub(crate) fn reject_marginal_slope_controls_for_transformation_normal(
 /// Reject `timewiggle(...)` / `survmodel(...)` in a formula whose response is
 /// not `Surv(...)`.
 ///
-/// These two DSL controls only have meaning under the survival likelihood: a
-/// `timewiggle(...)` term parameterizes the time-varying baseline-hazard /
-/// log-cumulative-hazard surface, and `survmodel(...)` selects the survival
-/// likelihood mode. Both are read exclusively by `materialize_survival`. When
-/// the main formula has no `Surv(...)` response, leaving them unguarded means
-/// the term is parsed and option-validated and then dropped on the floor —
-/// the contract violation reported in #371. We error instead, with the same
-/// "only supported in the main survival formula" phrasing the auxiliary-formula
-/// path already uses.
+/// Only `materialize_survival` reads them, so they would be dropped (#371).
 pub(crate) fn reject_survival_only_terms_for_nonsurvival(
     parsed: &ParsedFormula,
 ) -> Result<(), WorkflowError> {
@@ -57,33 +49,11 @@ pub(crate) fn reject_survival_only_terms_for_nonsurvival(
     Ok(())
 }
 
-/// Reject an explicitly-requested survival-only `FitConfig` knob when the
-/// response is not `Surv(...)`.
-///
-/// `survival_likelihood` selects the survival likelihood mode
-/// (`"transformation"`, `"location-scale"`, `"weibull"`, `"marginal-slope"`,
-/// `"latent"`, `"latent-binary"`, …) and is read *exclusively* inside
-/// `materialize_survival`. When the main formula has no `Surv(...)` response the
-/// survival materializer is never reached, so a survival-only knob like
-/// `survival_likelihood="weibull"` is parsed, validated, and then dropped on the
-/// floor — the request silently degrades to an ordinary Gaussian GAM (#1767),
-/// the same silent-no-op contract violation as the survival-only *terms* guarded
-/// by [`reject_survival_only_terms_for_nonsurvival`].
-///
-/// `survival_likelihood` is now `Option<String>` defaulting to `None` at every
-/// entrance (#2301): the single canonical default (`"transformation"`) is
-/// resolved at the `Surv(...)` seam, not stored. So `None` is unambiguously
-/// "unset" (allowed through), and ANY `Some(mode)` is an explicit request that
-/// must be rejected on a non-survival response — the type carries the intent, so
-/// this seam no longer has to guess default-vs-explicit from a string value.
+/// Reject a survival-only setting when the response is not `Surv(...)`: only
+/// `materialize_survival` reads it, so an ordinary GAM would be fitted (#1767).
 pub(crate) fn reject_survival_only_config_for_nonsurvival(
     config: &FitConfig,
 ) -> Result<(), WorkflowError> {
-    // The baseline, follow-up time basis and time-varying block settings are
-    // read only by `materialize_survival`. On a non-survival response they would
-    // be dropped and an ordinary GAM fitted. The CLI refused them, but a
-    // `gamfit.fit` call or a Rust caller did not, so the refusal lives here,
-    // where every front end arrives.
     let defaults = FitConfig::default();
     let survival_only_settings: Vec<&str> = [
         ("baseline_scale", config.baseline_scale.is_some()),
@@ -131,15 +101,6 @@ pub(crate) fn reject_survival_only_config_for_nonsurvival(
             ),
         });
     }
-    // `survival_likelihood` is `None` by default across every entrance (#2301):
-    // the sole canonical default is resolved to `"transformation"` at the
-    // `Surv(...)` seam, not stored here. So `None` is genuinely "unset" and must
-    // not poison ordinary GAM materialization, while ANY explicit `Some(mode)`
-    // on a non-survival response is a survival knob that only
-    // `materialize_survival` reads — it would be silently dropped, degrading the
-    // fit to an ordinary GAM (#1767). Reject it, exactly as the survival-only
-    // formula terms are rejected. Carrying intent in the `Option` is what lets
-    // this seam distinguish default from explicit without guessing.
     let Some(mode) = config.survival_likelihood.as_deref() else {
         return Ok(());
     };
@@ -347,39 +308,22 @@ pub(super) fn reject_too_few_rows_for_formula(
     })
 }
 
-/// Refuse precision hyperpriors and coefficient groups on a model class whose
-/// fit request has no place for them.
-///
-/// `FitConfig::penalty_block_gamma_priors` (the frontends' `precision_hyperpriors`)
-/// is realized only by the standard fit and by the survival
-/// transformation/Weibull fit. `FitConfig::coefficient_groups` is realized only
-/// by the standard fit. Every other materializer builds a request without these
-/// fields, so without this check the fit would run with the default flat
-/// smoothing-parameter prior while the caller believes the requested prior was
-/// used.
+/// Refuse precision hyperpriors on a model class whose fit does not read them: only
+/// the standard fit and the survival transformation and Weibull fits do.
 pub(super) fn reject_unrealized_precision_priors(
     config: &FitConfig,
     model: &str,
-    realizes_penalty_block_priors: bool,
 ) -> Result<(), WorkflowError> {
-    if !realizes_penalty_block_priors && !config.penalty_block_gamma_priors.is_empty() {
-        return Err(WorkflowError::InvalidConfig {
-            reason: format!(
-                "precision_hyperpriors is not supported for {model}: only standard and \
-                 survival transformation/weibull fits realize penalty-block Gamma priors, \
-                 so this fit would ignore them"
-            ),
-        });
+    if config.penalty_block_gamma_priors.is_empty() {
+        return Ok(());
     }
-    if !config.coefficient_groups.is_empty() {
-        return Err(WorkflowError::InvalidConfig {
-            reason: format!(
-                "coefficient_groups is not supported for {model}: only standard fits \
-                 realize coefficient groups, so this fit would ignore them"
-            ),
-        });
-    }
-    Ok(())
+    Err(WorkflowError::InvalidConfig {
+        reason: format!(
+            "precision_hyperpriors is not supported for {model}: only standard and \
+             survival transformation/weibull fits realize penalty-block Gamma priors, \
+             so this fit would ignore them"
+        ),
+    })
 }
 
 /// Detect whether a response column is binary (0/1 only).

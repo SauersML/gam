@@ -49,180 +49,88 @@ pub(crate) fn lift_block_states_to_raw(
         .collect()
 }
 
-/// Operating-point `family_scalars` for the PRE-fit identifiability audit, built
-/// from each block spec's warm-start `initial_beta` (the pilot β the family
-/// seeded; zeros where it seeded none).
-///
-/// A family whose effective channel weights depend on β — survival marginal-slope,
-/// `c_i = √(1+(s·g_i)²)` — collapses to its raw design when linearized at β = 0,
-/// aliasing structurally-identical blocks that are only distinguished by that
-/// weighting and producing a FALSE identifiability refusal before the fit even
-/// starts. Linearizing the pre-fit audit at the pilot operating point (the same
-/// geometry `audit_converged_identifiability` uses post-convergence) ranks the
-/// design the fit actually sees. Static families return `None` (the trait
-/// default) and the audit linearizes at the zero/init point exactly as before.
-///
-/// `eta` is unused by `current_identifiability_family_scalars` (it reads β only),
-/// so a zero placeholder keeps each synthetic state well-formed.
-fn pre_fit_operating_scalars<F: CustomFamily + ?Sized>(
-    family: &F,
-    specs: &[ParameterBlockSpec],
-) -> Result<Option<Arc<dyn std::any::Any + Send + Sync>>, CustomFamilyError> {
-    let states: Vec<ParameterBlockState> = specs
+/// The blocks at the coefficients the caller seeded, zeros where it seeded none, at raw
+/// width. The predictors are placeholders: what is asked here reads coefficients only.
+fn pilot_states(specs: &[ParameterBlockSpec]) -> Vec<ParameterBlockState> {
+    specs
         .iter()
-        .map(|spec| {
-            let beta = spec
+        .map(|spec| ParameterBlockState {
+            beta: spec
                 .initial_beta
                 .clone()
-                .unwrap_or_else(|| Array1::zeros(spec.design.ncols()));
-            let eta = Array1::zeros(spec.design.nrows());
-            ParameterBlockState { beta, eta }
+                .unwrap_or_else(|| Array1::zeros(spec.design.ncols())),
+            eta: Array1::zeros(spec.design.nrows()),
         })
-        .collect();
-    family
-        .current_identifiability_family_scalars(&states)
-        .map_err(|reason| CustomFamilyError::Optimization {
-            context: "pre-fit identifiability operating scalars",
-            reason,
-        })
+        .collect()
 }
 
-/// Ask the family, block by block, whether that block's COEFFICIENT COORDINATE
-/// is model content or only its column space is (#2748).
+/// Remove the directions that neither data nor penalty identify, judged at the seeded
+/// coefficients.
 ///
-/// The identifiability canonicaliser decides whether it may reparameterise a
-/// block — `β ↦ Vᵀβ`, penalties pulled back as `VᵀSV` — and that is exact only
-/// when any basis of the block's column space is the same model. It is not for a
-/// monotone link-wiggle warp, whose family imposes `β_w ≥ 0` componentwise on
-/// those very coefficients and rebuilds its design at that exact width. The
-/// canonicaliser takes only specs, so the family has to be asked here, at the
-/// one site that holds both.
-///
-/// The probe state mirrors [`pre_fit_operating_scalars`]: the warm start when
-/// there is one, zeros otherwise, at RAW block width — which is what every
-/// implementor of `block_linear_constraints` validates its index and width
-/// against, so the derived default in
-/// [`CustomFamily::block_coefficient_coordinate`] can answer for every family
-/// instead of panicking on an empty state slice.
-fn pre_fit_coefficient_coordinates<F: CustomFamily + ?Sized>(
+/// Channel weights that move with the coefficients can tell two blocks apart that coincide
+/// at zero (survival marginal-slope's `√(1 + (s·g)²)`). A block whose coefficients are
+/// themselves model content keeps them, such as a warp whose family bounds each one
+/// (#2748). A family may state its penalties on the stacked coefficients of all blocks and
+/// none on the blocks (gam#1587), and those identify directions as well.
+fn canonicalize_at_pilot<F: CustomFamily + ?Sized>(
     family: &F,
     specs: &[ParameterBlockSpec],
-) -> Vec<CoefficientCoordinate> {
-    let states: Vec<ParameterBlockState> = specs
-        .iter()
-        .map(|spec| {
-            let beta = spec
-                .initial_beta
-                .clone()
-                .unwrap_or_else(|| Array1::zeros(spec.design.ncols()));
-            let eta = Array1::zeros(spec.design.nrows());
-            ParameterBlockState { beta, eta }
-        })
-        .collect();
+) -> Result<gam_identifiability::canonical::CanonicalSpecs, CustomFamilyError> {
+    let states = pilot_states(specs);
     let coordinates: Vec<CoefficientCoordinate> = specs
         .iter()
         .enumerate()
         .map(|(index, spec)| family.block_coefficient_coordinate(&states, index, spec))
         .collect();
-    let structural: Vec<&str> = specs
-        .iter()
-        .zip(coordinates.iter())
-        .filter(|(_, coordinate)| coordinate.is_structural())
-        .map(|(spec, _)| spec.name.as_str())
-        .collect();
-    if !structural.is_empty() {
-        log::debug!(
-            "[CANON] structural coefficient coordinate(s) declared: [{}] — these blocks keep \
-             their basis AND their width through canonicalisation (#2748)",
-            structural.join(", "),
-        );
-    }
-    coordinates
+    let operating_scalars = family
+        .current_identifiability_family_scalars(&states)
+        .map_err(|reason| CustomFamilyError::Optimization {
+            context: "pre-fit identifiability operating scalars",
+            reason,
+        })?;
+    gam_identifiability::canonical::canonicalize_for_identifiability_with_operating_scalars(
+        specs,
+        &coordinates,
+        operating_scalars,
+        &raw_joint_penalties(family)?,
+    )
+}
+
+/// The family's joint penalties on the raw stacked coefficients.
+fn raw_joint_penalties<F: CustomFamily + ?Sized>(
+    family: &F,
+) -> Result<Vec<gam_problem::JointPenaltySpec>, CustomFamilyError> {
+    family
+        .joint_penalty_specs()
+        .map_err(|reason| CustomFamilyError::Optimization {
+            context: "joint penalty specs",
+            reason,
+        })
 }
 
 /// Does the family declare a linear inequality on any block (gam#2765)?
 ///
 /// Such a family's criterion prices the constrained Laplace normalizer, which the EFS fixed point
-/// does not model, so its outer search takes the gradient route. The probe state is
-/// [`pre_fit_coefficient_coordinates`]'s. A family that cannot answer there is treated as
-/// constrained: the gradient route is valid for every family, the fixed point is not.
+/// does not model, so its outer search takes the gradient route. A family that cannot answer
+/// at the seeded coefficients is treated as constrained: the gradient route is valid for every
+/// family, the fixed point is not.
 fn pre_fit_declares_linear_constraints<F: CustomFamily + ?Sized>(
     family: &F,
     specs: &[ParameterBlockSpec],
 ) -> bool {
-    let states: Vec<ParameterBlockState> = specs
-        .iter()
-        .map(|spec| {
-            let beta = spec
-                .initial_beta
-                .clone()
-                .unwrap_or_else(|| Array1::zeros(spec.design.ncols()));
-            let eta = Array1::zeros(spec.design.nrows());
-            ParameterBlockState { beta, eta }
-        })
-        .collect();
+    let states = pilot_states(specs);
     specs.iter().enumerate().any(|(index, spec)| {
         !matches!(family.block_linear_constraints(&states, index, spec), Ok(None))
     })
 }
 
-/// The `(pilot, current)` β pair the converged drift audit prices against each
-/// other, flattened over blocks in spec order.
-///
-/// The pilot is the operating point the PRE-FIT audit linearized at, and
-/// [`pre_fit_operating_scalars`] builds that from `spec.initial_beta` — zeros
-/// are its fallback for a block with no warm start, not the pilot itself.
-///
-/// Handing the drift audit a bare zero vector instead is not a cosmetic slip.
-/// `maybe_log_audit_drift` publishes
-/// `beta_relative_change = ‖β̂ − β₀‖ / (‖β₀‖ + f64::EPSILON)`, so a zeros
-/// reference puts MACHINE EPSILON in the denominator and the reported number is
-/// ~1e16 for every warm-started fit regardless of how far it actually
-/// travelled — it cannot distinguish the two cases it exists to distinguish
-/// (#2360).
-///
-/// Both halves live here so there is one place that decides the pair, and so
-/// the contract is reachable from a test: `audit_converged_identifiability` has
-/// no other route to it.
-pub(crate) fn drift_audit_beta_pair(
-    specs: &[ParameterBlockSpec],
-    raw_states: &[ParameterBlockState],
-) -> (Vec<f64>, Vec<f64>) {
-    let pilot: Vec<f64> = specs
-        .iter()
-        .flat_map(|spec| match spec.initial_beta.as_ref() {
-            Some(beta) => beta.to_vec(),
-            None => vec![0.0; spec.design.ncols()],
-        })
-        .collect();
-    let current: Vec<f64> = raw_states
-        .iter()
-        .flat_map(|state| state.beta.iter().copied())
-        .collect();
-    (pilot, current)
-}
-
-/// Re-run the identifiability audit at the converged raw-coordinate state when a
-/// family exposes dynamic primary scalars, and refuse on any verdict change.
-///
-/// The converged verdict is measured by the SAME audit function that produced the
-/// pilot verdict. For a channel-aware family that is
-/// `channel_aware_audit_at_operating_scalars`, re-run at the converged operating
-/// scalars over the raw specs and over the canonical reduced specs. Re-measuring with
-/// the penalty-augmented flat audit instead reported every penalty-covered design
-/// alias as recovered, so an unchanged model refused after convergence (#2627 finding
-/// 9). Flat-routed families keep the flat audit.
-///
-/// A channel-aware verdict refuses when a rank or fatality changes: the raw problem's,
-/// or that of the problem the fit ran through the pilot's gauge. A drop set that names
-/// other members of the same alias classes is a representative swap. It is logged, and
-/// it does not refuse. See `ConvergedChannelAwareVerdict::refuses`.
+/// Refuse a fit whose reduction no longer describes the model at its mode. Only a
+/// family that exposes scalars has Jacobians that move with the coefficients.
 fn audit_converged_identifiability<F: CustomFamily + ?Sized>(
     family: &F,
     raw_specs: &[ParameterBlockSpec],
     canonical: &gam_identifiability::canonical::CanonicalSpecs,
     reduced_states: &[ParameterBlockState],
-    outer_iter: usize,
 ) -> Result<(), CustomFamilyError> {
     let raw_states = lift_block_states_to_raw(canonical, reduced_states.to_vec());
     let Some(family_scalars) = family
@@ -234,114 +142,17 @@ fn audit_converged_identifiability<F: CustomFamily + ?Sized>(
     else {
         return Ok(());
     };
-    let (beta_pilot, beta_current) = drift_audit_beta_pair(raw_specs, &raw_states);
-    let (drift, refuses, pilot_gauge_rank) = if canonical.used_channel_aware_audit {
-        let verdict = gam_identifiability::canonical::converged_channel_aware_verdict(
-            raw_specs,
-            canonical,
-            Arc::clone(&family_scalars),
-            gam_identifiability::audit::audit_beta_relative_change(&beta_pilot, &beta_current),
-            outer_iter,
-        )?;
-        let refuses = verdict.refuses();
-        let pilot_gauge_rank = verdict.pilot_gauge_rank();
-        if verdict.representative_swap() {
-            let newly_dropped: Vec<String> = verdict
-                .drift
-                .newly_dropped
-                .iter()
-                .map(|dropped| format!("{}[{}]", dropped.block, dropped.column))
-                .collect();
-            log::debug!(
-                "[AUDIT-DRIFT] converged identifiability accepted a representative swap: the pivot \
-                 chose other members of the same alias classes (rank {}, pilot gauge rank {} at \
-                 convergence); newly_dropped=[{}] recovered=[{}]",
-                verdict.drift.current_rank,
-                pilot_gauge_rank,
-                newly_dropped.join(", "),
-                verdict.drift.recovered.join(", "),
-            );
-        }
-        if verdict.recovered_under_identity_gauge() {
-            log::debug!(
-                "[AUDIT-DRIFT] converged identifiability accepted a recovery on the identity \
-                 gauge: the fit ran every raw column, and convergence identifies rank {} where \
-                 the pilot identified {}; recovered=[{}]",
-                verdict.drift.current_rank,
-                verdict.drift.pilot_rank,
-                verdict.drift.recovered.join(", "),
-            );
-        }
-        (verdict.drift, refuses, Some(pilot_gauge_rank))
-    } else {
-        let drift = gam_identifiability::audit::maybe_log_audit_drift(
-            raw_specs,
-            &canonical.audit,
-            &beta_pilot,
-            &beta_current,
-            Some(&family_scalars),
-            outer_iter,
-            1,
-            family.identifiability_probit_frailty_scale(),
-        )
-        .map_err(|error| CustomFamilyError::Optimization {
-            context: "converged identifiability audit",
-            reason: error.to_string(),
-        })?
-        .ok_or_else(|| CustomFamilyError::Optimization {
-            context: "converged identifiability audit",
-            reason: "period-one converged audit did not run".to_string(),
-        })?;
-        let refuses = drift.verdict_changed();
-        (drift, refuses, None)
-    };
-    if refuses {
-        return Err(CustomFamilyError::Optimization {
-            context: "converged identifiability audit",
-            reason: format!(
-                "identifiability verdict changed after convergence: pilot_rank={} current_rank={} pilot_fatal={} current_fatal={} newly_dropped={} recovered={} pilot_gauge_rank={}",
-                drift.pilot_rank,
-                drift.current_rank,
-                drift.pilot_fatal,
-                drift.current_fatal,
-                drift.newly_dropped.len(),
-                drift.recovered.len(),
-                pilot_gauge_rank.map_or_else(|| "n/a (flat audit)".to_string(), |rank| rank.to_string()),
-            ),
-        });
-    }
-    // #2360 (#2337 §8 Thm 8.3) — say WHY this accepted.
-    //
-    // Agreeing endpoint ranks is a statement about two points, and the fit
-    // lives on the path between them: the pilot verdict can hold at both ends
-    // while the interior went somewhere else entirely. When the pilot's
-    // certificate transported, the agreement is a genuine path guarantee. When
-    // its margin was provably exhausted, the agreement is a coincidence that
-    // happens to be the right answer, and the record should not read as more
-    // than that. The verdict stays as-is either way — this is the honest
-    // provenance of an acceptance, not a new refusal.
-    match drift.pilot_certificate_transported {
-        Some(false) => {
-            let (excursion, radius) = drift.excursion_vs_radius.unwrap_or((f64::NAN, f64::NAN));
-            log::debug!(
-                "[AUDIT-TRANSPORT] converged identifiability accepted on ENDPOINT AGREEMENT \
-                 ONLY (rank={}): the pilot certificate's transport radius {radius:.3e} was \
-                 exhausted by an excursion of at least {excursion:.3e}, so the pilot verdict is \
-                 not certified along the path it travelled",
-                drift.current_rank
-            );
-        }
-        Some(true) => {
-            let (excursion, radius) = drift.excursion_vs_radius.unwrap_or((f64::NAN, f64::NAN));
-            log::trace!(
-                "[AUDIT-TRANSPORT] converged identifiability rank={} TRANSPORTED from the pilot \
-                 (excursion {excursion:.3e} within radius {radius:.3e})",
-                drift.current_rank
-            );
-        }
-        None => {}
-    }
-    Ok(())
+    let beta = flatten_state_betas(&raw_states, raw_specs);
+    gam_identifiability::canonical::check_converged_identifiability(
+        raw_specs,
+        canonical,
+        &raw_joint_penalties(family)?,
+        &gam_problem::FamilyLinearizationState {
+            beta: &beta.to_vec(),
+            family_scalars: Some(family_scalars),
+            probit_frailty_scale: family.identifiability_probit_frailty_scale(),
+        },
+    )
 }
 
 /// Lift a reduced-space conditional covariance and retain the exact active
@@ -442,6 +253,15 @@ pub(crate) struct BlockwiseFitAssembly<'a> {
         Option<gam_problem::jeffreys_arming::JeffreysArmingEvidence>,
 }
 
+/// The outer coordinates that the certificate holds at a rail, of the search box or at an
+/// asymptote.
+fn railed_coordinates(
+    certificate: &gam_solve::rho_optimizer::OuterCriterionCertificate,
+) -> Vec<usize> {
+    let asymptotes = certificate.stationarity.rails().iter().map(|rail| rail.index);
+    certificate.lambdas_railed.iter().copied().chain(asymptotes).collect()
+}
+
 /// The family's classical deviance at the converged mode, as a typed
 /// `CustomFamilyError` so the four assembly sites share one mapping.
 fn classical_deviance_at_mode<F: CustomFamily + ?Sized>(
@@ -489,13 +309,17 @@ pub(crate) fn assemble_custom_family_fit_result(
             let block_states = lift_block_states_to_raw(canonical, inner.block_states);
             let (covariance_conditional, geometry) =
                 lift_fit_geometry_to_raw(canonical, covariance_conditional, geometry)?;
-            // The correction is a coefficient-space bilinear form exactly like
+            // The corrections are coefficient-space bilinear forms exactly like
             // the conditional covariance: same gauge congruence (#2346).
             let smoothing_corrected =
                 smoothing_corrected.map(|corrected| crate::covariance::SmoothingCorrected {
                     correction: canonical.gauge.lift_covariance(&corrected.correction),
+                    first_order: corrected
+                        .first_order
+                        .as_ref()
+                        .map(|first_order| canonical.gauge.lift_covariance(first_order)),
                     covariance: canonical.gauge.lift_covariance(&corrected.covariance),
-                    method: corrected.method,
+                    ..corrected
                 });
             (
                 block_states,
@@ -542,19 +366,12 @@ pub(crate) fn assemble_custom_family_fit_result(
     Ok(fit)
 }
 
-/// Install the channel-aware `AdditiveBlockJacobian` callbacks declared by a
-/// family's [`CustomFamily::output_channel_assignment`].
+/// Give every block the output channel its family declares in
+/// [`CustomFamily::output_channel_assignment`], so the identifiability audit does
+/// not read a covariate basis shared by two predictors as an alias (#558). A block
+/// with its own `jacobian_callback` keeps it.
 ///
-/// Multi-output families that build their specs by hand (or through the
-/// low-level `fit_custom_family` API) declare their per-block output channel
-/// here so the pre-fit identifiability audit routes channel-aware instead of
-/// mistaking a shared covariate basis for cross-block aliases (#558). Blocks
-/// that already carry an explicit `jacobian_callback` are left untouched
-/// (the family wired its own, possibly β-dependent, multi-output Jacobian).
-///
-/// Returns `None` when the family declares no assignment (single-output flat
-/// route, the default) so the caller can keep borrowing the original specs
-/// without an allocation.
+/// `None` means there is nothing to add.
 pub(crate) fn wire_output_channels<F: CustomFamily + ?Sized>(
     family: &F,
     specs: &[ParameterBlockSpec],
@@ -574,25 +391,17 @@ pub(crate) fn wire_output_channels<F: CustomFamily + ?Sized>(
     }
     let n_family_outputs = channels.iter().copied().max().map(|m| m + 1).unwrap_or(1);
     if n_family_outputs <= 1 {
-        // A single output channel is exactly the flat route — nothing to wire.
         return Ok(None);
     }
-    // When every block already carries an explicit (family-wired) callback,
-    // the channel-aware route is already taken — avoid cloning the specs.
     if specs.iter().all(|s| s.jacobian_callback.is_some()) {
         return Ok(None);
     }
     let mut wired = specs.to_vec();
     for (idx, spec) in wired.iter_mut().enumerate() {
-        // Respect a family-supplied callback (e.g. multinomial / location-scale
-        // already wire their own multi-output, possibly β-dependent Jacobian).
         if spec.jacobian_callback.is_some() {
             continue;
         }
         let own_output = channels[idx];
-        // The block's effective design at β=0 (with no callback) is exactly
-        // its linear design — the additive-block Jacobian for an `η_r = X_r β_r`
-        // channel.
         let dense = spec.effective_design("wire_output_channels").map_err(|e| {
             CustomFamilyError::DimensionMismatch {
                 reason: format!("block {idx} effective design for channel wiring: {e}"),
@@ -965,11 +774,11 @@ fn stacked_block_design_gram(specs: &[ParameterBlockSpec]) -> Option<Array2<f64>
 /// (the warp basis is evaluated at the current index), transformation models
 /// with an `I`-spline cone, constrained PIRLS, locscale with a nonlinear warp —
 /// `argmin ℓ_p(·, ρ)` can be a set of disconnected modes. Without a selection rule,
-/// `θ̂` is a functional of the solver's trajectory and of the persistent cache,
+/// `θ̂` is a functional of the solver's trajectory and of the start it was given,
 /// so `V` is not a function, and three things follow that this codebase has been
 /// treating as separate defects:
 ///
-/// * the same data and model fit differently depending on cache state (#2363);
+/// * the same data and model fit differently depending on the start (#2363);
 /// * the envelope identity `dV/dρ = ∂ℓ_p/∂ρ|_θ̂` holds only along a branch that
 ///   is continuous in ρ, so evaluations that land on different branches produce
 ///   a gradient describing one branch and a value sequence walking another —
@@ -2533,126 +2342,15 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
     options: &BlockwiseFitOptions,
     rho_prior: gam_problem::RhoPrior,
 ) -> Result<gam_solve::model_types::UnifiedFitResult, CustomFamilyError> {
-    // Multi-output families that omitted the per-block channel callback get it
-    // installed here from their declared `output_channel_assignment`, so the
-    // identifiability audit routes channel-aware (single source of truth for
-    // the channel-wiring; no per-test/per-builder duplication — #558).
     let wired = wire_output_channels(family, specs)?;
     let raw_specs: &[ParameterBlockSpec] = wired.as_deref().unwrap_or(specs);
     validate_blockspecs(raw_specs)?;
 
-    // Pre-fit cross-block identifiability canonicalisation. Every
-    // blockwise fit path in the tree (standard, gaussian/binomial
-    // location-scale, survival, BMS, transformation-normal, custom
-    // families) reaches this entry point with a finalised
-    // `ParameterBlockSpec` list, so wiring the canonicalisation here
-    // covers all four `solver::fit_orchestration.rs` entry points plus every
-    // direct caller of `fit_custom_family` without each family needing
-    // its own canonicalisation hook.
-    //
-    // Contract: specs arrive *after* `nullspace-lead`'s
-    // `joint_null_rotation` absorption. The canonical step inspects
-    // post-rotation columns only, runs the joint RRQR identifiability
-    // audit, and converts attributed cross-block drops into a per-block
-    // selection transform `T_i`. The inner solve runs in the reduced
-    // coordinate space; coefficients and joint geometry are lifted back
-    // to the raw space at result assembly via `T_i` and the joint
-    // block-diagonal `T_full = blockdiag(T_i)`.
-    //
-    // An audit that is fatal *without* attributed drops (the >2-way
-    // structural alias case where RRQR couldn't pin redundancy onto a
-    // single block/column) still aborts: silently absorbing it would
-    // change model semantics beyond what canonicalisation can repair.
-    // Per the panic-vs-Err contract: never panic mid-construction.
-    let canonical_started = std::time::Instant::now();
-    let canonical_n_rows = raw_specs.first().map(|s| s.design.nrows()).unwrap_or(0);
-    let canonical_n_cols_raw: usize = raw_specs.iter().map(|s| s.design.ncols()).sum();
-    log::debug!(
-        "[STAGE] identifiability canonicalise: start blocks={} n={} p_total_raw={}",
-        raw_specs.len(),
-        canonical_n_rows,
-        canonical_n_cols_raw,
-    );
-    let canonical =
-        gam_identifiability::canonical::canonicalize_for_identifiability_with_operating_scalars(
-            raw_specs,
-            &pre_fit_coefficient_coordinates(family, raw_specs),
-            pre_fit_operating_scalars(family, raw_specs)?,
-        )?;
-    let canonical_n_cols_red: usize = canonical
-        .reduced_specs
-        .iter()
-        .map(|s| s.design.ncols())
-        .sum();
-    log::debug!(
-        "[STAGE] identifiability canonicalise: end elapsed={:.3}s alias_pairs={} dropped_cols={} \
-         p_total_raw={} p_total_reduced={} fatal_attributed={}",
-        canonical_started.elapsed().as_secs_f64(),
-        canonical.audit.aliased_pairs.len(),
-        canonical.audit.dropped_columns.len(),
-        canonical_n_cols_raw,
-        canonical_n_cols_red,
-        canonical.audit.fatal,
-    );
-    if !canonical.audit.aliased_pairs.is_empty() {
-        log::debug!("[identifiability audit] {}", canonical.audit.summary);
-        // Aggregate by (block_a, block_b) so the log stays bounded by the
-        // block-pair count rather than the quadratic direction-pair count
-        // — a few wide blocks alone produce 100+ pair-lines and bury the
-        // useful structural signal. INFO carries the cluster shape (count,
-        // overlap range, perfect-collinearity count); DEBUG prints the
-        // worst three sample pairs per cluster for forensic users.
-        let mut by_pair: BTreeMap<(&str, &str), Vec<&_>> = BTreeMap::new();
-        for pair in &canonical.audit.aliased_pairs {
-            by_pair
-                .entry((pair.block_a.as_str(), pair.block_b.as_str()))
-                .or_default()
-                .push(pair);
-        }
-        for ((a, b), pairs) in &by_pair {
-            let count = pairs.len();
-            let max = pairs
-                .iter()
-                .map(|p| p.overlap)
-                .fold(f64::NEG_INFINITY, f64::max);
-            let min = pairs
-                .iter()
-                .map(|p| p.overlap)
-                .fold(f64::INFINITY, f64::min);
-            let near_one = pairs.iter().filter(|p| p.overlap >= 0.9999).count();
-            log::debug!(
-                "[identifiability audit] alias-cluster {a} ~ {b}: {count} direction-pair{plural} \
-                 (overlap {min:.4}..{max:.4}; {near_one} ≥0.9999)",
-                plural = if count == 1 { "" } else { "s" },
-            );
-        }
-        if log::log_enabled!(log::Level::Trace) {
-            for ((a, b), pairs) in &by_pair {
-                let mut sorted = pairs.clone();
-                sorted.sort_by(|p, q| {
-                    q.overlap
-                        .partial_cmp(&p.overlap)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
-                for pair in sorted.iter().take(3) {
-                    log::trace!(
-                        "[identifiability audit]   sample {a}[{ai}] ~ {b}[{bi}] overlap={ov:.4}",
-                        ai = pair.direction_a,
-                        bi = pair.direction_b,
-                        ov = pair.overlap,
-                    );
-                }
-            }
-        }
-    }
-    for drop in &canonical.audit.dropped_columns {
-        log::debug!(
-            "[identifiability audit] dropped: block='{}' local_col={} ({})",
-            drop.block,
-            drop.column,
-            drop.reason,
-        );
-    }
+    // Every blockwise fit passes here, so this is the one place where directions
+    // that neither data nor penalty identify are removed. The solve runs in the
+    // reduced coordinates, and the fit is lifted back when it is assembled.
+    let canonical = canonicalize_at_pilot(family, raw_specs)?;
+    log::debug!("{}", canonical.audit.summary);
     let specs: &[ParameterBlockSpec] = &canonical.reduced_specs;
     let penalty_counts = validate_blockspecs(specs)?;
     crate::inner_blockwise_fit::refuse_non_finite_declared_joint_curvature(family, specs)?;
@@ -2664,71 +2362,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
     let joint_specs = pulled_back_joint_penalty_specs(family, &canonical, reduced_total)?;
 
     let label_layout = penalty_label_layout_with_joint(specs, penalty_counts.clone(), joint_specs)?;
-    let mut rho0 = label_layout.initial_rho.clone();
-    // One warm-start source per fit: a `warm_start_from` point (gam#3002) replaces
-    // the persistent store's records and artifacts.
-    let (persistent_warm_start_cache, mut persistent_warm_start) = if options.warm_start.is_some() {
-        (None, None)
-    } else {
-        load_persistent_custom_family_warm_start::<F>(family, specs, options, rho0.len())?
-    };
-    // The cross-fit `FitArtifact` transfer (consume/capture below) reuses
-    // per-block β/ρ from a structurally-matching prior fit under a descriptor
-    // key that deliberately EXCLUDES the response. Per the
-    // `persistent_warm_start_fingerprint` contract, reusing β across fits is
-    // only admissible for families that opt into persistent warm-starts by
-    // providing a likelihood-data fingerprint (which is exactly what makes
-    // `persistent_warm_start_cache` `Some`). A family that opts out refuses a
-    // configured store above (gam#3002), so with no store it cold-starts and
-    // repeat fits of the same model are
-    // bit-reproducible: without this gate a second structurally-identical fit
-    // warm-starts off the first and settles on a different point within the
-    // inner solve's flat-basin tolerance (gam#1607 cluster 4 — the location-
-    // scale engine-vs-reference exact-replay parity), and successive process
-    // runs drift as each seeds off the previous run's on-disk artifact.
-    // Cross-fit warm start: when the exact response-keyed inner cache MISSES
-    // (a new fold / row population / reduced width), fall back to the
-    // descriptor-indexed FitArtifact store and transfer BOTH the smoothing
-    // parameters ρ AND a function-space-projected starting β from a
-    // structurally-matching prior fit. The parent stores RAW β; we least-
-    // squares project it onto this fold's reduced subspace via the new gauge
-    // lift `T_b`, so the transfer survives a differing reduced width (the LOSO
-    // p=37 vs p=35 case that the exact-key path skips with "cached inner beta
-    // length mismatch"). This is exactness-preserving — a warm (ρ, β) only sets
-    // the inner Newton / outer REML starting iterate, which still runs to its
-    // KKT/REML certificate — and behavior-neutral on a cold store (no parent ⇒
-    // rho0 + cold β unchanged). Any anomaly degrades that block (or the whole
-    // transfer) to cold.
-    if persistent_warm_start.is_none() && !rho0.is_empty() {
-        if let Some(cache) = persistent_warm_start_cache.as_ref() {
-            if let Some(warm) = consume_fit_artifact::<F>(
-                &cache.store,
-                specs,
-                &canonical.gauge,
-                &label_layout.physical_to_outer,
-                &rho0,
-            ) {
-                let beta_widths_ok = warm.block_beta.len() == specs.len()
-                    && warm
-                        .block_beta
-                        .iter()
-                        .zip(specs.iter())
-                        .all(|(beta, spec)| beta.len() == spec.design.ncols());
-                if warm.rho.len() == rho0.len()
-                    && warm.rho.iter().all(|v| v.is_finite())
-                    && beta_widths_ok
-                {
-                    rho0 = warm.rho.clone();
-                    // Route the projected β through the same inner warm-start
-                    // channel the exact-key path uses (`CustomOuterState::new`):
-                    // the inner solve's cold-start path copies per-block β where
-                    // the reduced width matches and ignores it otherwise.
-                    persistent_warm_start = Some(warm);
-                }
-            }
-        }
-    }
-
+    let rho0 = label_layout.initial_rho.clone();
     if rho0.is_empty() {
         let physical_rho0 = expand_labeled_log_lambdas(&rho0, &label_layout)?;
         let per_block = split_labeled_log_lambdas(&rho0, &label_layout)?;
@@ -2737,7 +2371,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
             specs,
             &per_block,
             options,
-            persistent_warm_start.as_ref(),
+            None,
         )
         .map_err(|mut refusal| {
             refusal.map_descending_ray_direction(&|reduced| {
@@ -2745,15 +2379,6 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
             });
             refusal
         })?;
-        let warm_start = constrained_warm_start_from_inner(&rho0, &inner);
-        // An unconverged solve never seeds a later fit (#2902).
-        if inner.converged {
-            store_persistent_custom_family_warm_start(
-                persistent_warm_start_cache.as_ref(),
-                specs,
-                &warm_start,
-            );
-        }
         if !inner.converged {
             // The terminal verdict travels typed, as the fixed-log-lambda route
             // returns it (#1561): the Jeffreys arming lifecycle reads its terminal
@@ -2765,7 +2390,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
             return Err(refusal);
         }
         refresh_all_block_etas(family, specs, &mut inner.block_states)?;
-        audit_converged_identifiability(family, raw_specs, &canonical, &inner.block_states, 0)?;
+        audit_converged_identifiability(family, raw_specs, &canonical, &inner.block_states)?;
         let hessian = materialize_owned_terminal_unpenalized_hessian(
             family,
             specs,
@@ -2798,6 +2423,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
             mut geometry,
             reported_beta,
             improper_penalty_null_posterior,
+            ..
         } = posterior;
         let reml_term = if options.use_remlobjective {
             let logdet_h = inner
@@ -2826,23 +2452,6 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
             context: "fit_custom_family no-smoothing penalized objective",
             reason: reason.to_string(),
         })?;
-        // Cross-fit FitArtifact capture (Phase 0/1): persist the converged
-        // raw-β + ρ under the descriptor-indexed keyspace so a later fold
-        // can warm-start its ρ. Best-effort; never affects this fit. Gated on
-        // the same opt-in as the consume side (gam#1607) so opt-out families
-        // publish nothing and stay bit-reproducible across repeat fits/runs.
-        if let Some(cache) = persistent_warm_start_cache.as_ref() {
-            capture_fit_artifact::<F>(
-                &cache.store,
-                specs,
-                &canonical.gauge,
-                &warm_start.block_beta,
-                &warm_start.rho,
-                &label_layout.physical_to_outer,
-                penalized_objective,
-                true,
-            );
-        }
         install_reported_posterior_mean(
             family,
             specs,
@@ -3016,8 +2625,8 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
     // whole fit does not make `V(ρ)` well defined, it only denies the caller the
     // answer that the pre-#2366 seed would have produced. Measured on the
     // penguins stride-4 armed refit, that asymmetry was the entire user-visible
-    // failure — a `FIT FAILED after 8.9s` where the seed the caller had already
-    // certified was sitting in `persistent_warm_start`.
+    // failure — a `FIT FAILED after 8.9s` where the caller's own seed was already
+    // certified.
     //
     // What a decline costs is real and is logged rather than hidden: the mode is
     // then selected by the caller's coefficients, so `θ̂` is a functional of the
@@ -3106,15 +2715,12 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
                 log::debug!(
                     "[OUTER] #2661 anchored continuation declined with typed refusal: {refusal}"
                 );
-                (
-                    persistent_warm_start.clone(),
-                    declined_continuation_selection(&refusal),
-                )
+                (None, declined_continuation_selection(&refusal))
             }
         }
     } else {
         (
-            persistent_warm_start.clone(),
+            None,
             gam_solve::model_types::CoefficientModeSelection::UniqueMode,
         )
     };
@@ -3131,7 +2737,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
     // objective (`evaluate_on_branch`). A family whose inner objective has one mode needs none.
     let fixed_starts = fixed_mode_starts(
         family,
-        [canonical_seed.clone(), persistent_warm_start.clone()],
+        [canonical_seed.clone(), None],
     );
     let problem = OuterProblem::new(n_rho)
         .with_stuck_stall_cold_reeval_signal(
@@ -3211,41 +2817,6 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
     // The search enters from the one start `rho0`: the caller's pinned ρ, the
     // validated warm ρ, or the derived cold start. No seed lattice is ranked
     // in front of it; the certified outer search owns every move from there.
-    let warm_start_present = persistent_warm_start.is_some();
-    // A low-level caller-keyed session wins. Otherwise derive the outer stream
-    // from the same explicit store and structural key used by the block record
-    // and cross-fit artifact owners.
-    // One warm-start source per fit: a warm start replaces the opportunistic
-    // outer cache.
-    let cache_session = if options.warm_start.is_some() {
-        None
-    } else {
-        options.cache_session.clone().or_else(|| {
-            persistent_warm_start_cache.as_ref().and_then(|cache| {
-                gam_solve::persistent_warm_start::open_outer_session(&cache.store, &cache.key)
-            })
-        })
-    };
-    let outer_cache_attached = cache_session.is_some();
-    let problem = if let Some(session) = cache_session {
-        let key_hex = session.key().to_hex();
-        log::debug!(
-            "[CACHE] attach key={}.. family-tag={} backend=outer-strategy mirrors={}",
-            &key_hex[..8.min(key_hex.len())],
-            std::any::type_name::<F>()
-                .rsplit("::")
-                .next()
-                .unwrap_or("?"),
-            options.cache_mirror_sessions.len(),
-        );
-        let mut p = problem.with_cache_session(session);
-        if !options.cache_mirror_sessions.is_empty() {
-            p = p.with_cache_mirror_sessions(options.cache_mirror_sessions.clone());
-        }
-        p
-    } else {
-        problem
-    };
     // The one warm-start rule (gam#3002, `OuterProblem::with_warm_start`): on the
     // parent's inputs the point resumes the search that certified it, and every
     // other search runs cold; on other inputs it can only join the independent
@@ -3305,7 +2876,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
                     // The gradient at this θ starts from the same seed and would
                     // re-derive this mode; it is served there instead (#979, #3322).
                     if force_cold {
-                        outer.record_cold_mode(rho, canonical_seed.as_ref(), eval.warm_start.clone());
+                        outer.record_cold_mode(rho, eval.warm_start.clone());
                     } else {
                         outer.record_value_probe(rho, seed_identity, eval.warm_start.clone());
                     }
@@ -3422,14 +2993,9 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
                 let warm_start = eval.warm_start.clone();
                 // A cold evaluation's mode is served again at bitwise this θ (#3322).
                 if force_cold {
-                    outer.record_cold_mode(rho, canonical_seed.as_ref(), warm_start.clone());
+                    outer.record_cold_mode(rho, warm_start.clone());
                 }
                 outer.record_first_order_mode(warm_start.clone());
-                store_persistent_custom_family_warm_start(
-                    persistent_warm_start_cache.as_ref(),
-                    specs,
-                    &warm_start,
-                );
                 outer.last_error = None;
                 outer.last_criterion_rank = eval.criterion_rank;
                 outer.last_incumbent_mode_excess = eval.incumbent_mode_excess;
@@ -3565,7 +3131,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
                     // The gradient at this θ starts from the same seed and would
                     // re-derive this mode; it is served there instead (#979, #3322).
                     if force_cold {
-                        outer.record_cold_mode(rho, canonical_seed.as_ref(), eval.warm_start.clone());
+                        outer.record_cold_mode(rho, eval.warm_start.clone());
                     } else {
                         outer.record_value_probe(rho, seed_identity, eval.warm_start.clone());
                     }
@@ -3705,12 +3271,9 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
 
     // A family that declares starts beside the fit's own searches each one in its
     // own run, in parallel, and keeps the best certified (gnomon#2359), when it runs
-    // each search on its own member. A warm start or a cached outer session already
-    // names the search's start, so those fits run the one search from it.
+    // each search on its own member.
     let independent_search = family.independent_outer_search().filter(|search| {
         !search.additional_outer_start_levels().is_empty()
-            && !warm_start_present
-            && !outer_cache_attached
     });
     let (outer_result, mut outer_state) = if let Some(search) = independent_search {
         // The family predicts one search's working set with its caches at the
@@ -3794,13 +3357,6 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
                 .as_ref()
                 .map(|warm| warm.rho.to_vec())
                 .unwrap_or_else(|| rho0.to_vec());
-            if let Some(warm) = outer_state.warm_cache.as_ref() {
-                store_persistent_custom_family_warm_start(
-                    persistent_warm_start_cache.as_ref(),
-                    specs,
-                    warm,
-                );
-            }
             return Err(CustomFamilyError::OuterSmoothingFailed {
                 reason: format!(
                     "outer smoothing optimization failed certified-fit validation after exhausting strategy fallbacks: \
@@ -3842,10 +3398,9 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
     let mode = bind_certified_custom_family_terminal_mode(terminal, &certified_outer)?;
     let CustomFamilyOwnedMode {
         objective: penalized_objective,
-        rho: mode_rho,
         hyper_values: mode_hyper_values,
         mut inner,
-        psi_scores: _,
+        ..
     } = mode;
     if !mode_hyper_values.is_empty() {
         return Err(CustomFamilyError::Optimization {
@@ -3881,19 +3436,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
         final_options.joint_penalties = Some(std::sync::Arc::new(bundle));
     }
 
-    let final_warm_start = constrained_warm_start_from_inner(&mode_rho, &inner);
-    store_persistent_custom_family_warm_start(
-        persistent_warm_start_cache.as_ref(),
-        specs,
-        &final_warm_start,
-    );
-    audit_converged_identifiability(
-        family,
-        raw_specs,
-        &canonical,
-        &inner.block_states,
-        certified_outer.iterations(),
-    )?;
+    audit_converged_identifiability(family, raw_specs, &canonical, &inner.block_states)?;
 
     // Consume the exact returned-beta authority retained by the inner solve.
     // Coupled paths own a joint workspace; explicitly uncoupled paths own
@@ -3933,24 +3476,8 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
         mut geometry,
         reported_beta,
         improper_penalty_null_posterior,
+        likelihood,
     } = posterior;
-    // Cross-fit FitArtifact capture (Phase 0/1) for the converged smoothing
-    // fit: persist the descriptor-indexed raw-β + ρ so a later fold transfers
-    // ρ. Best-effort; never affects this fit's result. Gated on the same opt-in
-    // as the consume side (gam#1607) so opt-out families publish nothing and
-    // stay bit-reproducible across repeat fits/runs.
-    if let Some(cache) = persistent_warm_start_cache.as_ref() {
-        capture_fit_artifact::<F>(
-            &cache.store,
-            specs,
-            &canonical.gauge,
-            &final_warm_start.block_beta,
-            &final_warm_start.rho,
-            &label_layout.physical_to_outer,
-            penalized_objective,
-            true,
-        );
-    }
     let rho_star_physical = expand_labeled_log_lambdas(&rho_star, &label_layout)?;
     let physical_lambdas = exact_lambdas_from_log_strengths(
         &rho_star_physical,
@@ -3985,40 +3512,30 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
     // EDF. `None` (no allocation) for every per-block-only family.
     let joint_log_lambdas = (!label_layout.joint_specs.is_empty())
         .then(|| Array1::from(label_layout.joint_log_lambdas(&rho_star)));
-    // #2346: first-order ρ-uncertainty smoothing correction for the joint
-    // coefficient covariance, from the SAME analytic outer ρ-Hessian the
-    // certificate judged. Rail coordinates (box rails + typed AsymptoteRail
-    // rails) have no finite ρ-variance and are excluded (#2337 Thm 2.3);
-    // directions under the certificate's gradient floor are dropped from V_ρ,
+    // #2346: what the uncertainty of the strengths adds to the coefficients'
+    // covariance, from the SAME analytic outer ρ-Hessian the certificate judged.
+    // Directions under the certificate's gradient floor are dropped from V_ρ,
     // and a refused interior yields a typed absence, never an error.
     let (smoothing_corrected, smoothing_correction_absence) = match (
         covariance_conditional.as_ref(),
         certified_outer.final_hessian(),
     ) {
         (Some(v_cond), Some(outer_hessian)) => {
-            let certificate = certified_outer.criterion_certificate();
-            let mut excluded: Vec<usize> = certificate.lambdas_railed.clone();
-            for rail in certificate.stationarity.rails() {
-                if !excluded.contains(&rail.index) {
-                    excluded.push(rail.index);
-                }
-            }
             let no_gradient = Array1::<f64>::zeros(0);
             match crate::covariance::smoothing_corrected(
                 &geometry,
                 v_cond,
-                rho_star.len(),
-                |ambient| {
-                    crate::covariance::joint_smoothing_correction(
-                        ambient,
-                        specs,
-                        &label_layout,
-                        &rho_star,
-                        &inner.block_states,
-                        outer_hessian,
-                        certified_outer.final_gradient().unwrap_or(&no_gradient),
-                        &excluded,
-                    )
+                likelihood,
+                &crate::covariance::OuterOptimum {
+                    specs,
+                    per_block_log_lambdas: &per_block,
+                    joint_penalties: final_options.joint_penalties.as_deref(),
+                    outer_of: &label_layout.evaluator_to_outer(),
+                    rho: &rho_star,
+                    psi_scores: None,
+                    hessian: outer_hessian,
+                    gradient: certified_outer.final_gradient().unwrap_or(&no_gradient),
+                    excluded: &railed_coordinates(certified_outer.criterion_certificate()),
                 },
             )
             .map_err(|reason| CustomFamilyError::Optimization {
@@ -4140,19 +3657,12 @@ fn pulled_back_joint_penalty_specs<F: CustomFamily + Clone + Send + Sync + 'stat
     canonical: &gam_identifiability::canonical::CanonicalSpecs,
     reduced_total: usize,
 ) -> Result<Vec<gam_problem::JointPenaltySpec>, CustomFamilyError> {
-    let raw_specs_joint =
-        family
-            .joint_penalty_specs()
-            .map_err(|reason| CustomFamilyError::Optimization {
-                context: "fit_custom_family joint penalty specs",
-                reason,
-            })?;
     let t_full = &canonical.gauge.t_full;
     let gauge_is_identity = t_full.nrows() == t_full.ncols()
         && t_full
             .indexed_iter()
             .all(|((i, j), &v)| v == if i == j { 1.0 } else { 0.0 });
-    raw_specs_joint
+    raw_joint_penalties(family)?
         .into_iter()
         .map(|spec| {
             if spec.matrix.nrows() != t_full.nrows() {
@@ -4227,12 +3737,7 @@ fn fit_custom_family_user_fixed_log_lambdas_impl<
     // multi-output family's shared constant columns read as cross-block aliases.
     let wired = wire_output_channels(family, raw_specs)?;
     let raw_specs: &[ParameterBlockSpec] = wired.as_deref().unwrap_or(raw_specs);
-    let canonical =
-        gam_identifiability::canonical::canonicalize_for_identifiability_with_operating_scalars(
-            raw_specs,
-            &pre_fit_coefficient_coordinates(family, raw_specs),
-            pre_fit_operating_scalars(family, raw_specs)?,
-        )?;
+    let canonical = canonicalize_at_pilot(family, raw_specs)?;
     let specs: &[ParameterBlockSpec] = &canonical.reduced_specs;
     let penalty_counts = validate_blockspecs(specs)?;
     crate::inner_blockwise_fit::refuse_non_finite_declared_joint_curvature(family, specs)?;
@@ -4289,7 +3794,7 @@ fn fit_custom_family_user_fixed_log_lambdas_impl<
         reason: reason.to_string(),
     })?;
     refresh_all_block_etas(family, specs, &mut inner.block_states)?;
-    audit_converged_identifiability(family, raw_specs, &canonical, &inner.block_states, 0)?;
+    audit_converged_identifiability(family, raw_specs, &canonical, &inner.block_states)?;
     let hessian = materialize_owned_terminal_unpenalized_hessian(
         family,
         specs,
@@ -4325,6 +3830,7 @@ fn fit_custom_family_user_fixed_log_lambdas_impl<
         mut geometry,
         reported_beta,
         improper_penalty_null_posterior,
+        ..
     } = posterior;
     install_reported_posterior_mean(
         family,
@@ -4526,12 +4032,7 @@ fn fit_custom_family_fixed_log_lambdas_from_owned_mode_with_provenance<
     // a certified mode is refused as still needing reduction (#2714).
     let wired = wire_output_channels(family, specs)?;
     let audit_specs: &[ParameterBlockSpec] = wired.as_deref().unwrap_or(specs);
-    let canonical =
-        gam_identifiability::canonical::canonicalize_for_identifiability_with_operating_scalars(
-            audit_specs,
-            &pre_fit_coefficient_coordinates(family, audit_specs),
-            pre_fit_operating_scalars(family, audit_specs)?,
-        )?;
+    let canonical = canonicalize_at_pilot(family, audit_specs)?;
     if !canonical.gauge.is_identity()
         || canonical.reduced_specs.len() != specs.len()
         || canonical
@@ -4542,17 +4043,14 @@ fn fit_custom_family_fixed_log_lambdas_from_owned_mode_with_provenance<
     {
         return Err(CustomFamilyError::InvalidInput {
             context: "fit_custom_family_fixed_log_lambdas_from_owned_mode canonical geometry",
-            reason: "the terminal outer evaluator returned a mode in a coefficient geometry that still requires identifiability reduction; exact outer evaluation must own the canonical geometry before certification"
-                .to_string(),
+            reason: format!(
+                "the search ran on columns that the data and the penalties do not tell apart, and \
+                 its mode cannot be reduced afterwards: {}",
+                canonical.audit.summary
+            ),
         });
     }
-    audit_converged_identifiability(
-        family,
-        audit_specs,
-        &canonical,
-        &inner.block_states,
-        outer_iterations,
-    )?;
+    audit_converged_identifiability(family, audit_specs, &canonical, &inner.block_states)?;
 
     let hessian = materialize_owned_terminal_unpenalized_hessian(
         family,
@@ -4587,8 +4085,9 @@ fn fit_custom_family_fixed_log_lambdas_from_owned_mode_with_provenance<
         mut geometry,
         reported_beta,
         improper_penalty_null_posterior,
+        likelihood,
     } = posterior;
-    // #2677: first-order hyperparameter-uncertainty correction over the full
+    // #2677: the hyperparameter-uncertainty correction over the full
     // certified outer coordinate θ = [ρ | ψ], from the SAME analytic outer
     // Hessian the certificate judged and the ψ scores the owning evaluation
     // assembled. A user-fixed mode has no outer uncertainty to propagate.
@@ -4597,7 +4096,6 @@ fn fit_custom_family_fixed_log_lambdas_from_owned_mode_with_provenance<
         certified_outer,
     ) {
         (Some(v_cond), Some(outer)) if !rho.is_empty() || !hyper_values.is_empty() => {
-            let theta_dimension = rho.len() + hyper_values.len();
             let psi_dimension = hyper_values.len();
             match (outer.final_hessian(), psi_scores.as_ref()) {
                 (None, _) => (
@@ -4617,39 +4115,30 @@ fn fit_custom_family_fixed_log_lambdas_from_owned_mode_with_provenance<
                     ),
                 ),
                 (Some(outer_hessian), recorded) => {
-                    let no_psi_scores = Array2::<f64>::zeros((v_cond.nrows(), 0));
-                    let scores = recorded.unwrap_or(&no_psi_scores);
-                    if scores.ncols() != psi_dimension {
+                    let columns = recorded.map_or(0, |scores| scores.ncols());
+                    if columns != psi_dimension {
                         return Err(CustomFamilyError::DimensionMismatch {
                             reason: format!(
-                                "owned-mode smoothing correction: {} psi score column(s) for {psi_dimension} family hyperparameter(s)",
-                                scores.ncols()
+                                "owned-mode smoothing correction: {columns} psi score column(s) for {psi_dimension} family hyperparameter(s)",
                             ),
                         });
                     }
-                    let certificate = outer.criterion_certificate();
-                    let mut excluded: Vec<usize> = certificate.lambdas_railed.clone();
-                    for rail in certificate.stationarity.rails() {
-                        if !excluded.contains(&rail.index) {
-                            excluded.push(rail.index);
-                        }
-                    }
                     let no_gradient = Array1::<f64>::zeros(0);
+                    let outer_of: Vec<Option<usize>> = (0..rho.len()).map(Some).collect();
                     match crate::covariance::smoothing_corrected(
                         &geometry,
                         v_cond,
-                        theta_dimension,
-                        |ambient| {
-                            crate::covariance::owned_mode_smoothing_correction(
-                                ambient,
-                                specs,
-                                &rho,
-                                &inner.block_states,
-                                scores,
-                                outer_hessian,
-                                outer.final_gradient().unwrap_or(&no_gradient),
-                                &excluded,
-                            )
+                        likelihood,
+                        &crate::covariance::OuterOptimum {
+                            specs,
+                            per_block_log_lambdas: &per_block,
+                            joint_penalties: options.joint_penalties.as_deref(),
+                            outer_of: &outer_of,
+                            rho: &rho,
+                            psi_scores: recorded,
+                            hessian: outer_hessian,
+                            gradient: outer.final_gradient().unwrap_or(&no_gradient),
+                            excluded: &railed_coordinates(outer.criterion_certificate()),
                         },
                     )? {
                         Ok(corrected) => (Some(corrected), None),
@@ -4851,12 +4340,7 @@ pub fn fit_custom_family_fixed_log_lambda_warm_start<
     // The same channel wiring the outer entry installs (#558).
     let wired = wire_output_channels(family, raw_specs)?;
     let raw_specs: &[ParameterBlockSpec] = wired.as_deref().unwrap_or(raw_specs);
-    let canonical =
-        gam_identifiability::canonical::canonicalize_for_identifiability_with_operating_scalars(
-            raw_specs,
-            &pre_fit_coefficient_coordinates(family, raw_specs),
-            pre_fit_operating_scalars(family, raw_specs)?,
-        )?;
+    let canonical = canonicalize_at_pilot(family, raw_specs)?;
     let specs: &[ParameterBlockSpec] = &canonical.reduced_specs;
     let penalty_counts = validate_blockspecs(specs)?;
     crate::inner_blockwise_fit::refuse_non_finite_declared_joint_curvature(family, specs)?;
@@ -4882,3 +4366,21 @@ pub fn fit_custom_family_fixed_log_lambda_warm_start<
     Ok((block_beta, inner.converged, inner.cycles))
 }
 
+#[cfg(test)]
+mod pilot_tests {
+    use super::*;
+    use gam_problem::test_support::spec_from_dense;
+    use ndarray::array;
+
+    /// Redundancy is judged at the coefficients a fit starts from, and at zero only
+    /// for a block without a warm start (#2360).
+    #[test]
+    fn the_pilot_is_the_warm_start_2360() {
+        let mut warm = spec_from_dense("warm", array![[1.0, 2.0]]);
+        warm.initial_beta = Some(array![0.25, -0.75]);
+        let cold = spec_from_dense("cold", array![[1.0]]);
+        let pilot: Vec<_> =
+            pilot_states(&[warm, cold]).into_iter().map(|state| state.beta).collect();
+        assert_eq!(pilot, [array![0.25, -0.75], array![0.0]]);
+    }
+}

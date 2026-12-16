@@ -48,10 +48,8 @@ pub struct SurvivalMarginalSlopeSavedAloReplayInput<'a> {
     pub slope_beta: &'a Array1<f64>,
     pub score_warp_beta: Option<&'a Array1<f64>>,
     pub link_deviation_beta: Option<&'a Array1<f64>>,
-    pub influence_beta: Option<&'a Array1<f64>>,
     pub score_warp_runtime: Option<&'a SavedCompiledFlexBlock>,
     pub link_deviation_runtime: Option<&'a SavedCompiledFlexBlock>,
-    pub influence_design: Option<&'a Array2<f64>>,
     pub gaussian_frailty_sd: Option<f64>,
     /// The latent measure the saved fit integrated against (gam#2923). A
     /// declared empirical law is replayed by the anchored frame, exactly as the
@@ -256,19 +254,6 @@ fn validate_replay_input(
             "saved survival marginal-slope ALO timewiggle tail exceeds time beta".to_string(),
         );
     }
-    match (input.influence_beta, input.influence_design) {
-        (None, None) => {}
-        (Some(beta), Some(design))
-            if !beta.is_empty()
-                && design.dim() == (n, beta.len())
-                && design.iter().all(|value| value.is_finite()) => {}
-        _ => {
-            return Err(
-                "saved survival marginal-slope ALO influence beta/design are inconsistent"
-                    .to_string(),
-            );
-        }
-    }
     for (label, runtime, beta) in [
         (
             "score-warp",
@@ -422,13 +407,12 @@ pub fn replay_saved_survival_marginal_slope_alo(
         slope_layout,
         score_warp,
         link_dev,
-        influence_absorber: input.influence_design.cloned(),
         time_linear_constraints: None,
         time_wiggle_knots: input.time_wiggle_knots.cloned(),
         time_wiggle_degree: input.time_wiggle_degree,
         time_wiggle_ncols: input.time_wiggle_ncols,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let mut block_states = vec![
         ParameterBlockState {
@@ -451,12 +435,6 @@ pub fn replay_saved_survival_marginal_slope_alo(
         block_states.push(ParameterBlockState {
             beta: beta.clone(),
             eta: Array1::zeros(n),
-        });
-    }
-    if let (Some(beta), Some(design)) = (input.influence_beta, input.influence_design) {
-        block_states.push(ParameterBlockState {
-            beta: beta.clone(),
-            eta: design.dot(beta),
         });
     }
 
@@ -561,10 +539,8 @@ mod tests {
                 slope_beta: &slope_beta,
                 score_warp_beta: None,
                 link_deviation_beta: None,
-                influence_beta: None,
                 score_warp_runtime: None,
                 link_deviation_runtime: None,
-                influence_design: None,
                 gaussian_frailty_sd: None,
                 latent_measure: None,
                 local_law_conditioning: None,

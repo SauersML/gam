@@ -12,9 +12,11 @@ use gam_data::{ColumnKindTag, EncodedDataset, SchemaColumn};
 use gam_geometry::response_geometry::ResponseGeometry;
 use gam_linalg::faer_ndarray::FaerEigh;
 use gam_problem::saved_model::{SavedModelError, read_saved_model_bytes, saved_model_text};
-use gam_models::fit_orchestration::{FitConfig, WorkflowError, drop_zero_weight_rows};
+use gam_models::fit_orchestration::{
+    FitConfig, WorkflowError, drop_zero_weight_rows, expand_automatic_fit_formula,
+};
 use gam_models::inference::model::FittedModel;
-use gam_models::inference::model_payload_builders::fit_provisioned_standard_formula;
+use gam_models::fit_orchestration::fit_provisioned_standard_formula;
 use gam_models::response_geometry::fit_tangent_coordinates;
 use gam_solve::estimate::EstimationError;
 use gam_terms::inference::formula_dsl::formula_with_response;
@@ -130,6 +132,14 @@ fn with_column(dataset: &EncodedDataset, name: &str, values: &Array1<f64>) -> Re
     Ok(EncodedDataset::new(columns, augmented))
 }
 
+/// The columns of `dataset` that are not in `names`.
+fn without_columns(dataset: &EncodedDataset, names: &[String]) -> EncodedDataset {
+    let kept: Vec<usize> =
+        (0..dataset.headers.len()).filter(|&index| !names.contains(&dataset.headers[index])).collect();
+    let columns = kept.iter().map(|&index| dataset.schema.columns[index].clone()).collect();
+    EncodedDataset::new(columns, dataset.values.select(Axis(1), &kept))
+}
+
 fn gaussian_identity(fit_config: &FitConfig) -> FitConfig {
     let mut config = fit_config.clone();
     config.family = Some("gaussian".to_string());
@@ -192,6 +202,13 @@ pub fn fit_response_geometry(
     let dataset = drop_zero_weight_rows(dataset, &fit_config).map_err(ResponseGeometryError::Fit)?;
     let weights = weights_of(&dataset)?;
 
+    let automatic = expand_automatic_fit_formula(
+        formula,
+        &without_columns(&dataset, &request.response_columns),
+        &fit_config,
+    )
+    .map_err(ResponseGeometryError::Fit)?;
+
     let columns = request.response_columns.len();
     let mut values = Array2::<f64>::zeros((kept.len(), columns));
     for (name, mut values) in request.response_columns.iter().zip(values.columns_mut()) {
@@ -233,12 +250,15 @@ pub fn fit_response_geometry(
     // The joint coefficients act on the design of the template, so they are fitted on the one
     // it realized. Its bases are the provisioned ones: a resolution grown for one coordinate
     // would be the wrong one for the others.
-    let (design, payload) = fit_provisioned_standard_formula(
-        formula_with_response(formula, TEMPLATE_RESPONSE_COLUMN)?,
+    let (design, mut payload) = fit_provisioned_standard_formula(
+        formula_with_response(&automatic.formula, TEMPLATE_RESPONSE_COLUMN)?,
         &with_column(&dataset, TEMPLATE_RESPONSE_COLUMN, &template_response)?,
         &gaussian_identity(&fit_config),
     )
     .map_err(ResponseGeometryError::Fit)?;
+    let mut notes = automatic.notes;
+    notes.append(&mut payload.inference_notes);
+    payload.inference_notes = notes;
     if design.affine_offset.iter().any(|value| *value != 0.0) {
         return Err(ResponseGeometryError::Invalid(
             "a smooth with a non-zero anchor is not supported with response_geometry: the anchor \
@@ -260,7 +280,7 @@ pub fn fit_response_geometry(
     )
     .map_err(ResponseGeometryError::Engine)?;
     Ok(ResponseGeometryModel {
-        formula: formula.to_string(),
+        formula: automatic.formula,
         response_geometry: geometry.to_string(),
         response_columns: request.response_columns.clone(),
         base_point,
@@ -320,6 +340,8 @@ impl ResponseGeometryModel {
 
     /// Everything the model reports: the fields of the fit without its coefficients.
     pub fn summary(&self) -> serde_json::Value {
+        let notes = self.template.payload();
+        let notes = [notes.inference_notes.as_slice(), &notes.informational_notes].concat();
         serde_json::json!({
             "model_class": SAVED_RESPONSE_GEOMETRY_KIND,
             "formula": self.formula,
@@ -329,6 +351,7 @@ impl ResponseGeometryModel {
             "reml_score": self.reml_score,
             "sigma2": self.sigma2,
             "penalties": self.penalties,
+            "notes": notes,
         })
     }
 
@@ -594,6 +617,22 @@ mod tests {
         assert!(error.contains("estimate_curvature"), "{error}");
     }
 
+    /// The joint tangent fit solves without inequalities.
+    #[test]
+    fn a_constrained_term_is_refused() {
+        let (dataset, request) = (directions(20, 0.02), request("sphere", &SPHERE));
+        for term in ["s(x, shape=monotone_increasing)", "linear(x, min=0)"] {
+            let refusal = fit_response_geometry(&dataset, &format!("y0 ~ {term}"), &request, "{}")
+                .err()
+                .expect("the constraint would not be held")
+                .to_string();
+            assert!(
+                refusal.contains("a response-geometry fit does not support constrained terms"),
+                "{term}: {refusal}"
+            );
+        }
+    }
+
     /// A request field the joint tangent fit cannot see is refused by its front-door name.
     #[test]
     fn a_request_field_the_joint_fit_cannot_honour_is_refused() {
@@ -620,22 +659,5 @@ mod tests {
         }
         // `family = "auto"` names no family, and a `false` flag sets nothing.
         assert!(fit(r#"{"family": "auto", "firth": false}"#).is_ok());
-    }
-
-    /// The joint tangent fit solves without inequalities.
-    #[test]
-    fn a_constrained_term_is_refused() {
-        let dataset = directions(20, 0.02);
-        for term in ["s(x, shape=monotone_increasing)", "linear(x, min=0)"] {
-            let formula = format!("y0 ~ {term}");
-            let refusal = fit_response_geometry(&dataset, &formula, &request("sphere", &SPHERE), "{}")
-                .err()
-                .map(|error| error.to_string())
-                .unwrap_or_default();
-            assert!(
-                refusal.contains("a response-geometry fit does not support constrained terms"),
-                "{term}: {refusal:?}"
-            );
-        }
     }
 }

@@ -1,32 +1,18 @@
 use super::*;
 
-pub(crate) fn compact_fit_result_for_batch(fit: &mut UnifiedFitResult) {
-    // GUARD (#2030): the geometry carrier's optional owned row evidence MUST
-    // survive compaction of the in-memory fit: `None` correctly means
-    // unavailable, while truncating a present vector would corrupt a valid
-    // single-diagonal fit. It is never serialized (a saved model carries no
-    // per-row training data), so compaction has nothing to gain from it.
-    if let Some(inf) = fit.inference.as_mut() {
-        inf.reparam_qs = None;
-    }
-    // Only the PIRLS diagnostic payload is heavy; every other artifact field
-    // is a handful of scalars. Resetting the whole struct to `Default`
-    // previously also wiped `criterion_certificate`, which the very next
-    // save-time `validate_numeric_finiteness` call requires whenever
-    // `outer_iterations > 0` (#934) — every standard `gam fit --out ...`
-    // then failed with "outer iterations ran without an analytic
-    // stationarity certificate" despite having genuinely converged.
-    fit.artifacts.pirls = None;
-}
-
 fn read_fit_request_json_file(path: &Path, label: &str) -> Result<String, String> {
     std::fs::read_to_string(path)
         .map_err(|error| format!("failed to read {label} '{}': {error}", path.display()))
 }
 
-fn fit_request_document_from_fit_args(
+/// The request of the invocation, from `--request` or from the flags.
+pub(crate) fn fit_request_document(
     args: &FitArgs,
 ) -> Result<crate::config_resolve::FitRequestDocument, String> {
+    if let Some(path) = args.request.as_ref() {
+        let raw = read_fit_request_json_file(path, "--request document")?;
+        return crate::config_resolve::FitRequestDocument::from_json(&raw);
+    }
     let formula = args
         .formula_positional
         .as_deref()
@@ -45,9 +31,9 @@ fn fit_request_document_from_fit_args(
         baseline_rate: args.baseline_rate,
         baseline_scale: args.baseline_scale,
         baseline_shape: args.baseline_shape,
-        baseline_target: Some(args.baseline_target.clone()),
+        baseline_target: args.baseline_target.clone(),
         expectile_tau: args.expectile_tau.clone(),
-        family: Some(args.family.clone()),
+        family: args.family.clone(),
         firth: args.firth.then_some(true),
         frailty_kind,
         frailty_sd: args.frailty_sd,
@@ -64,7 +50,7 @@ fn fit_request_document_from_fit_args(
         // canonical default; `Some(mode)` is the explicit request (#2301).
         survival_likelihood: args.survival_likelihood.clone(),
         threshold_time_k: args.threshold_time_k,
-        time_basis: Some(args.time_basis.clone()),
+        time_basis: args.time_basis.clone(),
         weights: args.weights_column.clone(),
         z_column: args.z_column.clone(),
         residual_columns: (!args.residual_columns.is_empty())
@@ -77,14 +63,7 @@ fn fit_request_document_from_fit_args(
 pub(crate) fn resolve_fit_invocation(
     args: &FitArgs,
 ) -> Result<crate::config_resolve::ResolvedFitRequest, String> {
-    if let Some(path) = args.request.as_ref() {
-        let raw = read_fit_request_json_file(path, "--request document")?;
-        crate::config_resolve::parse_fit_request_json(&raw)
-    } else {
-        crate::config_resolve::resolve_fit_request_document(fit_request_document_from_fit_args(
-            args,
-        )?)
-    }
+    crate::config_resolve::resolve_fit_request_document(fit_request_document(args)?)
 }
 
 /// Expand an automatic `.` term against every column of the data file with the
@@ -116,7 +95,10 @@ fn expand_cli_automatic_formula(
 }
 
 /// Mistakes that would otherwise show as a syntax error, or only after the fit.
-fn refuse_swapped_arguments_and_missing_folder(args: &FitArgs, formula: &str) -> Result<(), String> {
+pub(crate) fn refuse_swapped_arguments_and_missing_folder(
+    args: &FitArgs,
+    formula: &str,
+) -> Result<(), String> {
     if !formula.contains('~') && args.data.to_string_lossy().contains('~') {
         return Err("the data file comes first: gam fit DATA FORMULA --out MODEL".to_string());
     }
@@ -130,6 +112,9 @@ fn refuse_swapped_arguments_and_missing_folder(args: &FitArgs, formula: &str) ->
 }
 
 pub(crate) fn run_fit(args: FitArgs) -> CliResult<()> {
+    if let Some(geometry) = args.response_geometry.as_deref() {
+        return run_fit_response_geometry(&args, geometry);
+    }
     let resolved_invocation = resolve_fit_invocation(&args)?;
     refuse_swapped_arguments_and_missing_folder(&args, &resolved_invocation.formula)?;
     let fit_config = resolved_invocation.fit_config;
@@ -276,7 +261,7 @@ fn run_canonical_standard_fit(
     );
 
     match outcome.result {
-        FitResult::Standard(mut result) => {
+        FitResult::Standard(result) => {
             let family = result
                 .fit
                 .likelihood_family
@@ -294,7 +279,6 @@ fn run_canonical_standard_fit(
             // is printed from the assembled payload, as the library route prints it.
             // Printed before assembly, the fit carried no metadata and the line
             // published the raw criterion under reml_score.
-            compact_fit_result_for_batch(&mut result.fit);
             let mut payload = assemble_standard_payload(StandardPayloadInputs {
                 formula: formula.to_string(),
                 dataset,
@@ -570,46 +554,8 @@ pub(crate) fn validate_positive_optional_usize(
 }
 
 pub(crate) fn smooth_term_primary_column(term: &SmoothTermSpec) -> Option<usize> {
-    match &term.basis {
-        SmoothBasisSpec::ByVariable { inner, .. }
-        | SmoothBasisSpec::FactorSumToZero { inner, .. } => {
-            smooth_term_primary_column(&SmoothTermSpec {
-                frozen_parametric_residualization: None,
-                name: term.name.clone(),
-                basis: (**inner).clone(),
-                shape: term.shape.clone(),
-                joint_null_rotation: None,
-            })
-        }
-        SmoothBasisSpec::BySmooth { smooth, .. } => smooth_term_primary_column(&SmoothTermSpec {
-            frozen_parametric_residualization: None,
-            name: term.name.clone(),
-            basis: (**smooth).clone(),
-            shape: term.shape.clone(),
-            joint_null_rotation: None,
-        }),
-        SmoothBasisSpec::FactorSmooth { spec } => {
-            if spec.continuous_cols.len() == 1 {
-                Some(spec.continuous_cols[0])
-            } else {
-                None
-            }
-        }
-        SmoothBasisSpec::BSpline1D { feature_col, .. } => Some(*feature_col),
-        SmoothBasisSpec::ThinPlate { feature_cols, .. }
-        | SmoothBasisSpec::Sphere { feature_cols, .. }
-        | SmoothBasisSpec::ConstantCurvature { feature_cols, .. }
-        | SmoothBasisSpec::Matern { feature_cols, .. }
-        | SmoothBasisSpec::MeasureJet { feature_cols, .. }
-        | SmoothBasisSpec::Duchon { feature_cols, .. }
-        | SmoothBasisSpec::Pca { feature_cols, .. }
-        | SmoothBasisSpec::TensorBSpline { feature_cols, .. } => {
-            if feature_cols.len() == 1 {
-                Some(feature_cols[0])
-            } else {
-                None
-            }
-        }
+    match term.basis.structural_feature_cols()[..] {
+        [column] => Some(column),
+        _ => None,
     }
 }
-

@@ -149,9 +149,6 @@ impl ResponseUnits {
                 correction.factor *= scale;
                 correction.standard_errors *= scale;
             }
-            if let Some(residual) = inference.working_residual.as_mut() {
-                residual.weighted_norm *= variance;
-            }
         }
         if let Some(pirls) = fit.artifacts.pirls.as_mut() {
             *pirls.beta_transformed *= scale;
@@ -220,7 +217,6 @@ mod tests {
             }),
             firth_bias_reduction: None,
             rho_prior: Default::default(),
-            persistent_warm_start_store: None,
         };
         optimize_external_designwith_heuristic_log_lambdas(
             y.view(),

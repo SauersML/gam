@@ -703,7 +703,7 @@ def test_predict_can_passthrough_id_column() -> None:
 # marginal-slope on the calibrated score, and survival prediction surfaces.
 # They go through the Python binding (``gamfit.fit`` / ``model.predict``), not
 # the CLI — the CLI contract is covered separately by
-# ``tests/integration_pit_pipeline.py``.
+# ``tests/test_marginal_slope_commands.py``.
 # ---------------------------------------------------------------------------
 
 
@@ -818,7 +818,7 @@ def test_transformation_normal_returns_its_observation_interval() -> None:
     """The documented call: the quantiles of a fresh response beside the posterior mean."""
     _require_extension()
     y = np.exp(np.random.default_rng(0).standard_normal(256))
-    model = gamfit.fit({"y": y}, "y ~ 1", transformation_normal=True)
+    model = gamfit.fit({"y": y}, "y ~ 1", family="transformation-normal")
 
     point = np.asarray(model.predict({"y": y[:3]}), dtype=float)
     band = model.predict(
@@ -934,10 +934,10 @@ def test_survival_marginal_slope_weibull_n3000_returns_under_60s() -> None:
     started = time.monotonic()
     model = gamfit.fit(
         df,
-        "Surv(entry, exit, event) ~ smooth(bmi) + smooth(hba1c)",
+        "Surv(entry, exit, event) ~ s(bmi) + s(hba1c)",
         survival_likelihood="marginal-slope",
         z_column="age",
-        slope_formula="smooth(bmi) + smooth(hba1c)",
+        slope_formula="s(bmi) + s(hba1c)",
     )
     elapsed = time.monotonic() - started
     assert elapsed < 60.0, f"survival marginal-slope fit took {elapsed:.1f}s"

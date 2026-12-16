@@ -69,7 +69,6 @@ mod adaptive_bounded_duchon_tests {
                 },
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         };
         let spec = TermCollectionSpec {
             // Two linear columns but only the first emits a function-space
@@ -77,9 +76,7 @@ mod adaptive_bounded_duchon_tests {
             linear_terms: vec![
                 LinearTermSpec {
                     name: "penalized_linear".to_string(),
-                    feature_col: 0,
                     feature_cols: vec![0],
-                    categorical_levels: vec![],
                     double_penalty: true,
                     coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
                     coefficient_min: None,
@@ -88,9 +85,7 @@ mod adaptive_bounded_duchon_tests {
                 },
                 LinearTermSpec {
                     name: "unpenalized_linear".to_string(),
-                    feature_col: 1,
                     feature_cols: vec![1],
-                    categorical_levels: vec![],
                     double_penalty: false,
                     coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
                     coefficient_min: None,
@@ -100,12 +95,7 @@ mod adaptive_bounded_duchon_tests {
             ],
             // The random effect owns exactly one ridge between the linear
             // ridges and the smooths. Column 3 is unused.
-            random_effect_terms: vec![RandomEffectTermSpec {
-                name: "penalized_group".to_string(),
-                feature_col: 2,
-                frozen_levels: Some(vec![0, 1]),
-                lenient_unseen: true,
-            }],
+            random_effect_terms: vec![RandomEffectTermSpec::of_factor("penalized_group", 2, true).with_levels(&[0.0, 1.0])],
             // Distinct feature ownership is essential here. Two copies of the
             // same smooth are deliberately collapsed by global hierarchical
             // identifiability, in which case the second term correctly owns no
@@ -158,13 +148,8 @@ mod adaptive_bounded_duchon_tests {
             }
         }
 
-        // Independent consumer cross-check: the incremental κ realizer's
-        // production range resolver translates the actual emitter layout into
-        // smooth-local coordinates without constructing a second spec cursor.
-        let (smooth_ranges, full_ranges) = emitted_smooth_penalty_ranges(&design)
-            .expect("incremental realizer accepts composed emitted layout");
-        assert_eq!(smooth_ranges, vec![0..2, 2..4]);
-        assert_eq!(full_ranges, vec![first, second]);
+        // The search over length scales reads the same places.
+        assert_eq!(smooth_penalty_ranges(&design).expect("consistent layout"), [first, second]);
     }
 
     #[test]
@@ -204,17 +189,13 @@ mod adaptive_bounded_duchon_tests {
                 label,
             )
             .expect("canonicalize penalties");
-            let invariant = gam_terms::construction::precompute_reparam_invariant_from_canonical(
-                &canonical_penalties,
-                p_total,
-            )
-            .expect("reparam invariant");
             let lambdas = vec![1.0; canonical_penalties.len()];
-            let reparam = gam_terms::construction::stable_reparameterizationwith_invariant(
+            let reparam = gam_terms::construction::stable_reparameterization(
                 &canonical_penalties,
                 &lambdas,
                 p_total,
-                &invariant,
+                None,
+                gam_terms::construction::PenaltyFrame::Transformed,
             )
             .expect("stable reparameterization");
             let max_asym = max_asymmetry(&reparam.s_transformed);
@@ -255,7 +236,6 @@ mod adaptive_bounded_duchon_tests {
                     input_scale: None,
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             }],
             level: Default::default(),
         };
@@ -319,12 +299,7 @@ mod adaptive_bounded_duchon_tests {
 
         let spec = TermCollectionSpec {
             linear_terms: vec![],
-            random_effect_terms: vec![RandomEffectTermSpec {
-                name: "grp".to_string(),
-                feature_col: 1,
-                frozen_levels: None,
-                lenient_unseen: true,
-            }],
+            random_effect_terms: vec![RandomEffectTermSpec::of_factor("grp", 1, true)],
             smooth_terms: vec![SmoothTermSpec {
             frozen_parametric_residualization: None,
                 name: "ps".to_string(),
@@ -344,7 +319,6 @@ mod adaptive_bounded_duchon_tests {
                     },
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             }],
             level: Default::default(),
         };
@@ -376,9 +350,7 @@ mod adaptive_bounded_duchon_tests {
             _ => panic!("expected P-spline term"),
         }
         assert!(
-            fitted.resolvedspec.random_effect_terms[0]
-                .frozen_levels
-                .is_some(),
+            fitted.resolvedspec.random_effect_terms[0].frozen.is_some(),
             "random-effect levels should be frozen in single-block no-spatial fast path"
         );
     }
@@ -414,7 +386,6 @@ mod adaptive_bounded_duchon_tests {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         };
 
         let meanspec = TermCollectionSpec {
@@ -488,7 +459,6 @@ mod adaptive_bounded_duchon_tests {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         };
 
         let meanspec = TermCollectionSpec {
@@ -619,9 +589,7 @@ mod adaptive_bounded_duchon_tests {
             linear_terms: vec![
                 LinearTermSpec {
                     name: "x".to_string(),
-                    feature_col: 0,
                     feature_cols: vec![0],
-                    categorical_levels: vec![],
                     double_penalty: false,
                     coefficient_geometry: LinearCoefficientGeometry::Bounded {
                         min: 0.0,
@@ -634,9 +602,7 @@ mod adaptive_bounded_duchon_tests {
                 },
                 LinearTermSpec {
                     name: "z".to_string(),
-                    feature_col: 1,
                     feature_cols: vec![1],
-                    categorical_levels: vec![],
                     double_penalty: false,
                     coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
                     coefficient_min: None,
@@ -698,9 +664,7 @@ mod adaptive_bounded_duchon_tests {
             linear_terms: vec![
                 LinearTermSpec {
                     name: "x".to_string(),
-                    feature_col: 0,
                     feature_cols: vec![0],
-                    categorical_levels: vec![],
                     double_penalty: false,
                     coefficient_geometry: LinearCoefficientGeometry::Bounded {
                         min: -0.5,
@@ -713,9 +677,7 @@ mod adaptive_bounded_duchon_tests {
                 },
                 LinearTermSpec {
                     name: "z".to_string(),
-                    feature_col: 1,
                     feature_cols: vec![1],
-                    categorical_levels: vec![],
                     double_penalty: false,
                     coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
                     coefficient_min: None,
@@ -814,9 +776,7 @@ mod adaptive_bounded_duchon_tests {
         let spec = TermCollectionSpec {
             linear_terms: vec![LinearTermSpec {
                 name: "x".to_string(),
-                feature_col: 0,
                 feature_cols: vec![0],
-                categorical_levels: vec![],
                 double_penalty: false,
                 coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
                 coefficient_min: Some(0.0),
@@ -839,33 +799,13 @@ mod adaptive_bounded_duchon_tests {
     }
 
     #[test]
-    fn linear_termspec_defaults_to_unpenalized_mle_when_field_is_omitted() {
-        // Parametric effects are UNPENALIZED/MLE by default -- the field's own
-        // doc says so and `default_linear_term_double_penalty()` returns false;
-        // `linear(x, double_penalty=true)` is the opt-in. This copy encoded the
-        // retired "null recovery" semantics, and the owning crate carries the
-        // OPPOSITE assertion on byte-identical JSON
-        // (`missing_linear_double_penalty_deserializes_to_unpenalized_mle`), so
-        // the two were asserting contradictory defaults for one deserialization.
-        let json = r#"{"name":"x","feature_col":0}"#;
-        let term: LinearTermSpec = serde_json::from_str(json).expect("deserialize linear term");
-        assert!(!term.double_penalty);
-        assert!(matches!(
-            term.coefficient_geometry,
-            LinearCoefficientGeometry::Unconstrained
-        ));
-    }
-
-    #[test]
     fn linear_effects_get_distinct_function_space_penalty_blocks() {
         let data = array![[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]];
         let spec = TermCollectionSpec {
             linear_terms: vec![
                 LinearTermSpec {
                     name: "x1".to_string(),
-                    feature_col: 0,
                     feature_cols: vec![0],
-                    categorical_levels: vec![],
                     double_penalty: true,
                     coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
                     coefficient_min: None,
@@ -874,9 +814,7 @@ mod adaptive_bounded_duchon_tests {
                 },
                 LinearTermSpec {
                     name: "x2".to_string(),
-                    feature_col: 1,
                     feature_cols: vec![1],
-                    categorical_levels: vec![],
                     double_penalty: true,
                     coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
                     coefficient_min: None,

@@ -17,11 +17,11 @@
 
 use csv::StringRecord;
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
-use gam_linalg::utils::splitmix64;
 use gam_math::probability::{normal_cdf, standard_normal_quantile};
 use gam_models::fit_orchestration::{FitConfig, FitResult, fit_model, materialize};
 use gam_models::inference::model::FittedModel;
 use gam_models::inference::model_payload_builders::fit_formula_to_payload;
+use gam_test_support::rng::TestRng;
 use ndarray::{Array1, Axis};
 use std::collections::HashMap;
 
@@ -41,21 +41,6 @@ const CENTRING_FALSE_ALARM: f64 = 1.0e-9;
 /// The survival arm's `log t` coefficient in the marginal index.
 const TRUE_LOG_TIME: f64 = 0.8;
 
-fn next_unit(state: &mut u64) -> f64 {
-    (splitmix64(state) >> 11) as f64 / (1u64 << 53) as f64
-}
-
-fn next_gauss(state: &mut u64) -> f64 {
-    let u1 = next_unit(state).max(f64::MIN_POSITIVE);
-    let u2 = next_unit(state);
-    (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-}
-
-/// A uniform draw on the open interval (0, 1).
-fn next_open_unit(state: &mut u64) -> f64 {
-    ((splitmix64(state) >> 11) as f64 + 0.5) / (1u64 << 53) as f64
-}
-
 struct Sample {
     dataset: EncodedDataset,
     x: Vec<f64>,
@@ -65,15 +50,15 @@ fn draw(n: usize, seed: u64) -> Sample {
     let headers = ["y", "z", "x"].iter().map(|s| s.to_string()).collect::<Vec<_>>();
     let residual_sd = (1.0 - M_SHIFT * M_SHIFT).sqrt();
     let c_true = (1.0 + TRUE_SLOPE * TRUE_SLOPE).sqrt();
-    let mut state = seed;
+    let mut rng = TestRng::new(seed);
     let mut rows = Vec::with_capacity(n);
     let mut x = Vec::with_capacity(n);
     for _ in 0..n {
-        let xi = next_gauss(&mut state);
-        let zeta = next_gauss(&mut state);
+        let xi = rng.normal();
+        let zeta = rng.normal();
         let z = M_SHIFT * xi + residual_sd * zeta;
         let eta = (TRUE_INTERCEPT + TRUE_BETA_X * xi) * c_true + TRUE_SLOPE * zeta;
-        let y = u8::from(next_unit(&mut state) < normal_cdf(eta));
+        let y = u8::from(rng.unit() < normal_cdf(eta));
         rows.push(StringRecord::from(vec![
             y.to_string(),
             format!("{:.17e}", RAW_CENTER + RAW_SCALE * z),
@@ -263,7 +248,7 @@ fn a_saved_model_returns_the_conditional_residual_its_fit_applied_3016() {
     // 4. A conditioning design of another width than the one m(a) and v(a) were
     // fitted on is refused rather than read against the wrong columns.
     let mut mismatched = loaded;
-    let wider = fit_formula(&train, "y ~ smooth(x)", "conditional-location-scale");
+    let wider = fit_formula(&train, "y ~ s(x)", "conditional-location-scale");
     mismatched.resolved_termspec = wider.resolved_termspec.clone();
     let refusal = mismatched
         .latent_conditional_residual(
@@ -289,21 +274,21 @@ fn draw_survival(n: usize, seed: u64) -> Sample {
     let headers = ["time", "event", "z", "x"].iter().map(|s| s.to_string()).collect::<Vec<_>>();
     let residual_sd = (1.0 - M_SHIFT * M_SHIFT).sqrt();
     let c_true = (1.0 + TRUE_SLOPE * TRUE_SLOPE).sqrt();
-    let mut state = seed;
+    let mut rng = TestRng::new(seed);
     let mut rows = Vec::with_capacity(n);
     let mut xs = Vec::with_capacity(n);
     for _ in 0..n {
-        let x = next_gauss(&mut state);
-        let zeta = next_gauss(&mut state);
+        let x = rng.normal();
+        let zeta = rng.normal();
         let z = M_SHIFT * x + residual_sd * zeta;
         xs.push(x);
         // Invert `Φ⁻¹(F(t | x, ζ)) = q(t, x)·c + b·ζ` at a uniform draw.
-        let eta = standard_normal_quantile(next_open_unit(&mut state))
+        let eta = standard_normal_quantile(rng.unit())
             .expect("a finite quantile of a probability in (0, 1)");
         let log_t =
             ((eta - TRUE_SLOPE * zeta) / c_true - TRUE_INTERCEPT - TRUE_BETA_X * x) / TRUE_LOG_TIME;
         let event_time = log_t.exp();
-        let censor_time = 1.5 + 3.0 * next_unit(&mut state);
+        let censor_time = 1.5 + 3.0 * rng.unit();
         let (time, event) = if event_time <= censor_time {
             (event_time, 1u8)
         } else {
@@ -342,13 +327,13 @@ fn a_saved_survival_model_returns_the_conditional_residual_without_time_columns_
     let config = FitConfig {
         survival_likelihood: Some("marginal-slope".to_string()),
         z_column: Some("z".to_string()),
-        slope_formula: Some("smooth(x)".to_string()),
+        slope_formula: Some("s(x)".to_string()),
         baseline_target: "linear".to_string(),
         latent_measure: Some("conditional-location-scale".to_string()),
         ..FitConfig::default()
     };
     let payload = fit_formula_to_payload(
-        "Surv(time, event) ~ smooth(x)".to_string(),
+        "Surv(time, event) ~ s(x)".to_string(),
         &train.dataset,
         &config,
     )

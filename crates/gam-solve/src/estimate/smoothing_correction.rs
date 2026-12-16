@@ -346,7 +346,7 @@ pub(crate) fn first_order_correction(
         &outer_hessian,
         invariance.dimension(),
         outer_gradient,
-        invariance.theta_directions(lambdas, rho.len(), 0).as_ref(),
+        invariance.theta_directions(lambdas, rho.len()).as_ref(),
         railed,
         measured_error,
     )?;

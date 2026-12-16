@@ -5,14 +5,12 @@ use serde::{Deserialize, Serialize};
 use crate::model_types::{Dispersion, EstimationError};
 use gam_linalg::faer_ndarray::FaerCholesky;
 use gam_linalg::utils::stack_offsets;
-use gam_terms::inference::smooth_score_test::WorkingResidual;
+use gam_terms::inference::smooth_score_test::WorkingModel;
 use gam_problem::{
     FitStationarityEvidence, GlmLikelihoodSpec, InverseLink, LatentCLogLogState,
     LikelihoodScaleMetadata, LikelihoodSpec, LogLikelihoodNormalization, MixtureLinkSpec,
     MixtureLinkState, ResponseFamily, SasLinkSpec, SasLinkState, StandardLink, StationarityRung,
 };
-
-pub use gam_problem::ExecutionPath;
 
 pub fn dispersion_from_likelihood(
     likelihood: &GlmLikelihoodSpec,
@@ -176,7 +174,6 @@ mod per_term_edf_tests {
             reml_score: Some(0.0),
             stable_penalty_term: 0.0,
             penalized_objective: Some(0.0),
-            used_device: false,
             outer_iterations: 0,
             outer_converged: true,
             outer_gradient_norm: Some(0.0),
@@ -194,7 +191,6 @@ mod per_term_edf_tests {
                 smoothing_correction_first_order: None,
                 smoothing_correction_absence: None,
                 penalized_hessian: gam_problem::dispersion_cov::UnscaledPrecision::wrap(eye(p)),
-                reparam_qs: None,
                 dispersion: Dispersion::estimated(1.0)
                     .expect("1.0 is a valid estimated dispersion"),
                 factorized_standard_errors: None,
@@ -203,7 +199,6 @@ mod per_term_edf_tests {
                 coefficient_influence: Some(influence),
                 weighted_gram: None,
                 identified_subspace: None,
-                working_residual: None,
             }),
             fitted_link: FittedLinkState::Standard(None),
             geometry: None,
@@ -244,7 +239,6 @@ mod per_term_edf_tests {
             reml_score: Some(0.0),
             stable_penalty_term: 0.0,
             penalized_objective: Some(0.0),
-            used_device: false,
             outer_iterations: 0,
             outer_converged: true,
             outer_gradient_norm: Some(0.0),
@@ -261,7 +255,6 @@ mod per_term_edf_tests {
                 smoothing_correction_first_order: None,
                 smoothing_correction_absence: None,
                 penalized_hessian: gam_problem::dispersion_cov::UnscaledPrecision::wrap(eye(p)),
-                reparam_qs: None,
                 dispersion: Dispersion::estimated(1.0)
                     .expect("1.0 is a valid estimated dispersion"),
                 factorized_standard_errors: None,
@@ -270,7 +263,6 @@ mod per_term_edf_tests {
                 coefficient_influence: None,
                 weighted_gram: None,
                 identified_subspace: None,
-                working_residual: None,
             }),
             fitted_link: FittedLinkState::Standard(None),
             geometry: None,
@@ -873,8 +865,9 @@ pub struct OuterCriterionCertificate {
     pub newton_polish: Option<NewtonPolishRecord>,
     /// How far the reported criterion value can sit from the criterion's true
     /// minimum, when the certificate's own evidence bounds it (#3331). `Some`
-    /// only when the Newton decrement certified the point: the decrement is the
-    /// one verdict that bounds the decrease left to the minimum. A first-order
+    /// only when a Newton decrement was formed at the point: it is the one
+    /// verdict that bounds the decrease left to the minimum, also where the
+    /// value's own rounding is above what the data can resolve. A first-order
     /// (gradient-band) certificate bounds the slope, not the value, so it
     /// carries `None`.
     pub criterion_error: Option<CriterionErrorBound>,
@@ -903,14 +896,6 @@ pub struct CriterionErrorBound {
     pub decrease_left: f64,
     /// The rounding band of the criterion value at the certified point.
     pub value_band: f64,
-}
-
-impl CriterionErrorBound {
-    /// The reported value's error below its exact minimum is at most
-    /// `value_band`; above it, at most `decrease_left + value_band`.
-    pub fn above_minimum(&self) -> f64 {
-        self.decrease_left + self.value_band
-    }
 }
 
 /// The Newton polish a mint took before certifying (#2954).
@@ -1424,15 +1409,19 @@ pub struct FitOptions {
     /// Prior on the smoothing parameters, added to the criterion. `Flat` leaves
     /// it plain REML/LAML.
     pub rho_prior: gam_problem::RhoPrior,
-    /// Explicit cross-process warm-start capability. `None` is disk-silent;
-    /// `Some` carries one lazy/opened caller-configured store through every
-    /// standard REML owner.
-    pub persistent_warm_start_store: Option<gam_runtime::warm_start::ConfiguredWarmStartStore>,
+    /// Fit for the evidence alone: the search ends at its certified Laplace
+    /// optimum and admits no block correction there. The basis-growth loop
+    /// compares sizes by that evidence and returns none of these fits.
+    pub evidence_only: bool,
     /// Where the search starts, one entry per penalty block, when an earlier fit
     /// of the same terms left it: `ln(λ/c)`, `c` the scale the block's penalty was
     /// normalized by. That is the strength of the penalty itself, which a nested
     /// basis of another size shares and the normalized `λ` does not.
     pub start_log_strengths: Option<Vec<f64>>,
+    /// The fit is only where another search starts. Its own search stops at the first
+    /// certified point and does not follow the criterion along level smoothing parameters:
+    /// the later search does that at its own end, on the model that is published.
+    pub preliminary: bool,
 }
 
 impl Default for FitOptions {
@@ -1451,8 +1440,9 @@ impl Default for FitOptions {
             linear_constraints: None,
             firth_bias_reduction: false,
             rho_prior: gam_problem::RhoPrior::default(),
-            persistent_warm_start_store: None,
+            evidence_only: false,
             start_log_strengths: None,
+            preliminary: false,
         }
     }
 }
@@ -2240,11 +2230,11 @@ pub struct FitArtifacts {
     ///
     /// **Outside tests, today that returns** `bms/block_specs.rs` (the BMS
     /// Murphy-Topel seam), `survival/marginal_slope/generated_regressor.rs`,
-    /// and `fit_orchestration/entry.rs` (the expectile sandwich on a fit whose
+    /// and `fit_orchestration/expectile.rs` (the expectile sandwich on a fit whose
     /// dense covariance was not admitted, persisted whole-fit through
     /// `assemble_standard_payload`). **If a second producer ever appears, check whether it
     /// persists through a compact constructor; if it does, the parameter must be
-    /// threaded and `tests/bms_covariance_declined_2718.rs` extended to cover
+    /// threaded and `a_saved_fit_says_why_it_has_no_covariance` extended to cover
     /// that route.** The round-trip test there pins the wire, not the routing,
     /// so it will not catch a new producer on its own.
     #[serde(default)]
@@ -2262,26 +2252,12 @@ pub struct FitArtifacts {
     /// [`CoefficientModeSelection::NotRecorded`], which claims nothing.
     #[serde(default)]
     pub coefficient_mode_selection: CoefficientModeSelection,
-    /// The variance-component score test of every random-effect term, computed
-    /// once on the training fit's own IRLS row state
-    /// (`gam_terms::inference::random_effect_test`). The summary's
-    /// random-effect rows read their p-value (or its typed absence) from here,
-    /// so the CLI, Rust and persisted-model surfaces report the same number.
-    /// Empty on a model with no such term and on a payload written before the
-    /// test existed; a summary treats a term missing from it as not recorded.
-    /// Ridged linear terms are recorded in `linear_term_tests`, never here.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub random_effect_tests:
-        Vec<gam_terms::inference::random_effect_test::RandomEffectTestRecord>,
-    /// The same variance-component score test for every linear term carrying
-    /// the null-recovery ridge (`TermCollectionDesign::ridged_linear_ranges`),
-    /// computed on the same row state (#3573). The summary's ridged linear
-    /// rows read their statistic and p-value from here instead of from the
-    /// Wald ratio of the shrunk coefficient. Empty when no linear term is
-    /// ridged; a summary treats a ridged term missing from it as not recorded.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub linear_term_tests:
-        Vec<gam_terms::inference::random_effect_test::RandomEffectTestRecord>,
+    /// The working linear model a standard fit's score tests read
+    /// (`gam_terms::inference::smooth_score_test`), in the frame of `beta`: a
+    /// saved fit keeps no rows to rebuild it from. `None` for a family that
+    /// records none, whose tests read its stationarity instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_model: Option<WorkingModel>,
 }
 
 /// A certified outer point (gam#3002): `theta`, the outer coordinates in the order
@@ -2441,8 +2417,7 @@ impl std::fmt::Debug for FitArtifacts {
                     .as_ref()
                     .map(|seed| (seed.theta.len(), seed.beta.len())),
             )
-            .field("random_effect_tests", &self.random_effect_tests)
-            .field("linear_term_tests", &self.linear_term_tests)
+            .field("working_model", &self.working_model)
             .finish()
     }
 }
@@ -2638,7 +2613,6 @@ pub struct FitInference {
     /// Stored as `UnscaledPrecision` so callers that need the φ-scaled
     /// covariance `Vb` know they must pair this with [`Self::dispersion`].
     pub penalized_hessian: gam_problem::dispersion_cov::UnscaledPrecision,
-    pub reparam_qs: Option<Array2<f64>>,
     /// Dispersion/scale used to scale all coefficient covariance matrices.
     /// [`Dispersion`] is a validated newtype with no meaningful default (its
     /// source tag and φ are always established by the fit).
@@ -2684,12 +2658,6 @@ pub struct FitInference {
     /// structural rank, a sparse Hessian's strict factorization, or a route that
     /// does not form this Hessian.
     pub identified_subspace: Option<IdentifiedCoefficientSubspace>,
-    /// The working residual `‖z − Xβ̂‖²_W` over the `n⁺` rows that carry
-    /// curvature, in the metric of [`Self::weighted_gram`]. The smooth score
-    /// test's estimated scale reads the full model's unpenalized residual off
-    /// it (gam#3832). `None` where the fit publishes no working model in that
-    /// metric.
-    pub working_residual: Option<WorkingResidual>,
 }
 
 /// The coefficient directions the REML criterion scored `½log|H|₊` over at the
@@ -2940,7 +2908,6 @@ pub struct UnifiedFitResultParts {
     /// Absent exactly when [`Self::reml_score`] is absent; the constructor
     /// rejects any other pairing.
     pub penalized_objective: Option<f64>,
-    pub used_device: bool,
     pub outer_iterations: usize,
     pub outer_converged: bool,
     pub outer_gradient_norm: Option<f64>,
@@ -3057,7 +3024,6 @@ impl FitConvergenceEvidence {
             // there is no step comparison to report either.
             step: FitStationarityEvidence::NoComparison,
             rho_checkpoint: parts.log_lambdas.to_vec(),
-            resume_token: None,
         }
     }
 
@@ -3255,6 +3221,7 @@ mod training_response_fingerprint_tests {
 #[cfg(test)]
 mod assembly_inner_status_gate_tests {
     use super::*;
+    use crate::estimate::smooth_term_summary::ScoreTestFit;
     use crate::pirls::PirlsStatus;
 
     /// Assemble a minimal, otherwise-valid fit whose only variable is the inner
@@ -3286,7 +3253,6 @@ mod assembly_inner_status_gate_tests {
             reml_score: Some(0.0),
             stable_penalty_term: 0.0,
             penalized_objective: Some(0.0),
-            used_device: false,
             outer_iterations: 0,
             outer_converged: true,
             outer_gradient_norm: Some(0.0),
@@ -3303,7 +3269,6 @@ mod assembly_inner_status_gate_tests {
                 smoothing_correction_first_order: None,
                 smoothing_correction_absence: None,
                 penalized_hessian: gam_problem::dispersion_cov::UnscaledPrecision::wrap(hessian),
-                reparam_qs: None,
                 dispersion: Dispersion::estimated(1.0)
                     .expect("1.0 is a valid estimated dispersion"),
                 factorized_standard_errors: None,
@@ -3312,7 +3277,6 @@ mod assembly_inner_status_gate_tests {
                 coefficient_influence: None,
                 weighted_gram: None,
                 identified_subspace: None,
-                working_residual: None,
             }),
             fitted_link: FittedLinkState::Standard(None),
             geometry: None,
@@ -4080,7 +4044,12 @@ mod assembly_inner_status_gate_tests {
             constrained_posterior: None,
             working: None,
         });
-        UnifiedFitResult::try_from_parts(parts).expect("identity-frame fixture assembles")
+        let mut fit =
+            UnifiedFitResult::try_from_parts(parts).expect("identity-frame fixture assembles");
+        // A family of two blocks, whose scale is one.
+        fit.likelihood_family = None;
+        fit.likelihood_scale = LikelihoodScaleMetadata::Unspecified;
+        fit
     }
 
     fn score_test_p_value(fit: &UnifiedFitResult) -> f64 {
@@ -4091,12 +4060,9 @@ mod assembly_inner_status_gate_tests {
         fit: &UnifiedFitResult,
         random_effects: &[std::ops::Range<usize>],
     ) -> f64 {
-        let mut test = crate::estimate::smooth_term_summary::ScoreTestFit::of(fit)
-            .expect("the fit carries its curvatures");
-        test.scale = gam_terms::inference::smooth_score_test::ScoreTestScale::Known {
-            covariance_scale: 1.0,
-        };
-        test.test_coefficients(0..2, &[Array2::eye(2)], random_effects)
+        ScoreTestFit::of(fit, random_effects.to_vec())
+            .expect("the fit carries its curvatures")
+            .test(0..2, gam_terms::inference::smooth_score_test::EffectPrior::Independent)
             .expect("the term is testable")
             .p_value
     }
@@ -4154,11 +4120,10 @@ mod assembly_inner_status_gate_tests {
         use crate::constrained_posterior::{
             ConePosteriorMomentDecline, ConstrainedPosteriorGeometry,
         };
-        use crate::estimate::SmoothPValueUnavailable;
+        use crate::estimate::PValueUnavailable;
         use gam_terms::inference::smooth_score_test::{
-            ScoreTestScale, SmoothScoreTestInput, smooth_score_test,
+            EffectPrior, ScoreTestScale, SmoothScoreTestInput, smooth_score_test,
         };
-        let known = ScoreTestScale::Known { covariance_scale: 1.0 };
         let gram = ndarray::array![[3.0, 0.5, 0.2], [0.5, 2.0, 0.1], [0.2, 0.1, 1.5]];
         let mut hessian = gram.clone();
         hessian[[0, 0]] += 0.7;
@@ -4181,21 +4146,23 @@ mod assembly_inner_status_gate_tests {
             assert_eq!(decline.active_rows, vec![0]);
             fit.geometry.as_mut().expect("the fixture has a geometry").constrained_posterior =
                 Some(ConstrainedPosteriorGeometry::with_decline(constraints, beta, decline));
-            let mut test = crate::estimate::smooth_term_summary::ScoreTestFit::of(&fit)
-                .expect("the face carries a working score");
-            test.scale = known;
-            test.test_coefficients(0..1, &[Array2::eye(1)], &[]).map(|test| test.p_value)
+            ScoreTestFit::of(&fit, Vec::new())
+                .expect("the face carries a working moment")
+                .test(0..1, EffectPrior::Independent)
+                .map(|test| test.p_value)
         };
 
         let on_face = |form: &Array2<f64>| form.slice(ndarray::s![0..2, 0..2]).to_owned();
         let expected = smooth_score_test(SmoothScoreTestInput {
-            beta: ndarray::array![0.3, -0.2].view(),
+            working_moment: on_face(&hessian).dot(&ndarray::array![0.3, -0.2]).view(),
             penalized_hessian: &on_face(&hessian),
             weighted_gram: &on_face(&gram),
+            score_gram: &on_face(&gram),
             coeff_range: 0..1,
-            structural_penalties: &[Array2::eye(1)],
+            prior: EffectPrior::Independent,
             random_effects: &[],
-            scale: known,
+            prior_uncertainty: None,
+            scale: ScoreTestScale::Known { covariance_scale: 1.0 },
         })
         .expect("the model without the fixed coefficient is testable")
         .p_value;
@@ -4207,12 +4174,12 @@ mod assembly_inner_status_gate_tests {
         assert!(expected > 0.0 && expected < 1.0);
         assert_eq!(
             p_value(ndarray::array![0.0, -0.2, 1.0], [1.0, 0.0, 0.0], 0.0).err(),
-            Some(SmoothPValueUnavailable::NotIdentified),
+            Some(PValueUnavailable::NotIdentified),
             "the active row fixes the term itself"
         );
         assert_eq!(
             p_value(ndarray::array![0.3, -0.2, 1.0], [1.0, 0.0, 0.0], 0.3).err(),
-            Some(SmoothPValueUnavailable::FitCurvatureUnavailable),
+            Some(PValueUnavailable::FitCurvatureUnavailable),
             "the active row holds the term away from the centre of its penalty"
         );
     }
@@ -4398,9 +4365,8 @@ fn standard_errors_of_published_covariance(covariance: &Array2<f64>) -> Array1<f
 /// and the weights. [`gam_linalg::matrix::array2_bits_fingerprint`] absorbs the column and row
 /// counts before any value, so identities over different column sets never collide.
 ///
-/// This is not the warm-start key of `fit_survival_transformation_model`, which also absorbs
-/// the design, the offsets, the penalty blocks and `ρ`: two models of one dataset share this
-/// identity and must not share that key.
+/// It is a value identity, not a provenance token: two runs over the same file agree, and a
+/// change to one observation does not. An empty column set identifies nothing.
 pub fn training_response_fingerprint(columns: &[ndarray::ArrayView1<'_, f64>]) -> u64 {
     // One matrix over every column, with each column's own length absorbed as
     // the matrix's first row. A fit's columns have one length, and a view that
@@ -4476,8 +4442,6 @@ pub struct UnifiedFitResult {
     /// the same complete objective as `reml_score`, not `-ℓ + penalty + reml_score`,
     /// and it is absent on exactly the fits whose criterion is absent.
     penalized_objective: Option<f64>,
-    /// Whether the converged fit used a GPU execution path for its final inner solve.
-    pub used_device: bool,
     /// Number of outer (smoothing parameter) iterations.
     pub outer_iterations: usize,
     /// Sealed proof that the inner and outer optimization layers converged.
@@ -4712,9 +4676,6 @@ impl FitInference {
                 "fit_result.smoothing_correction_first_order",
                 v.iter().copied(),
             )?;
-        }
-        if let Some(v) = self.reparam_qs.as_ref() {
-            validate_all_finite_estimation("fit_result.reparam_qs", v.iter().copied())?;
         }
         Ok(())
     }
@@ -5131,7 +5092,6 @@ impl UnifiedFitResult {
             reml_score,
             stable_penalty_term,
             penalized_objective,
-            used_device,
             outer_iterations,
             outer_converged: _,
             outer_gradient_norm,
@@ -5495,17 +5455,6 @@ impl UnifiedFitResult {
                     p
                 );
             }
-            if let Some(qs) = inf.reparam_qs.as_ref()
-                && (qs.nrows() != p || qs.ncols() != p)
-            {
-                bail_fit_result_invariant!(
-                    "UnifiedFitResult reparam_qs shape mismatch: got {}x{}, expected {}x{}",
-                    qs.nrows(),
-                    qs.ncols(),
-                    p,
-                    p
-                );
-            }
         }
         if let Some(geom) = geometry.as_ref() {
             if let Some(inf) = inference.as_ref() {
@@ -5537,7 +5486,6 @@ impl UnifiedFitResult {
             reml_score,
             stable_penalty_term,
             penalized_objective,
-            used_device,
             outer_iterations,
             convergence,
             outer_gradient_norm,
@@ -5587,7 +5535,6 @@ impl UnifiedFitResult {
             reml_score: self.reml_score,
             stable_penalty_term: self.stable_penalty_term,
             penalized_objective: self.penalized_objective,
-            used_device: self.used_device,
             outer_iterations: self.outer_iterations,
             outer_converged: true,
             outer_gradient_norm: self.outer_gradient_norm,
@@ -6090,7 +6037,6 @@ impl UnifiedFitResult {
                     inference.coefficient_influence.is_some(),
                     "coefficient influence matrix",
                 ),
-                (inference.reparam_qs.is_some(), "reparameterization basis"),
             ] {
                 if present {
                     crate::bail_invalid_estim!(

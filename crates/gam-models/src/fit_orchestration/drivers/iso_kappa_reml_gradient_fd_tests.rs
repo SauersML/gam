@@ -329,14 +329,6 @@ fn build_iso_kappa_fixture(
                 length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(1.0),
                 nu: MaternNu::FiveHalves,
                 include_intercept: false,
-                // The realized Matérn design ALWAYS carries the operator triplet
-                // ({mass, tension, stiffness}, see
-                // `matern_operator_penalty_triplet_at_length_scale`); the
-                // `double_penalty` flag selects the COLD-build value-path penalty
-                // but the κ-optimizer re-keys onto the operator triplet either
-                // way. A `"*_dp"` label keeps the production default
-                // `double_penalty: true` to mirror `matern(x1, x2)` exactly.
-                double_penalty: label.contains("_dp"),
                 identifiability: MaternIdentifiability::CenterSumToZero,
                 aniso_log_scales: None,
             },
@@ -404,7 +396,6 @@ fn build_iso_kappa_fixture(
             name: "variant_1d".to_string(),
             basis,
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -1026,8 +1017,8 @@ fn iso_kappa_matern_gaussian_identity_fd() {
 /// at too low a rank drops modes from the trace and can only UNDERSTATE it; it
 /// cannot overstate it. This fixture's printed topology is
 /// `rho_dim=4 psi_dim=1 penalty_sources=[1..8, 1..8, 1..8, 1..8]` — four
-/// penalty blocks over ONE column span (the Matérn operator-penalty family;
-/// the `_dp` double penalty is off for this label) — so the weighted sum's
+/// penalty blocks over ONE column span (the Matérn operator-penalty family)
+/// — so the weighted sum's
 /// rank is not the sum of the block ranks, and the frozen structural rank is
 /// what decides it. That is the same quantity `6e89ef39e9` re-read from the
 /// energy factor instead of from its squared Gram, one symptom further along:
@@ -1170,14 +1161,12 @@ fn iso_kappa_matern_2d_psi_fd_step_sweep_diagnostic() {
                     length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(length_scale),
                     nu: MaternNu::FiveHalves,
                     include_intercept: false,
-                    double_penalty: true,
                     identifiability: MaternIdentifiability::CenterSumToZero,
                     aniso_log_scales: None,
                 },
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -1238,10 +1227,9 @@ fn iso_kappa_matern_2d_psi_fd_step_sweep_diagnostic() {
             if let Some(t) = frozen.smooth_terms.get(ti) {
                 let s = match &t.basis {
                     SmoothBasisSpec::Matern { spec, .. } => format!(
-                        "Matern{{nu={:?}, ls={:.8}, dp={}, ident={}, aniso={:?}, centers_kind={}}}",
+                        "Matern{{nu={:?}, ls={:.8}, ident={}, aniso={:?}, centers_kind={}}}",
                         spec.nu,
                         spec.length_scale.resolved().unwrap(),
-                        spec.double_penalty,
                         match &spec.identifiability {
                             MaternIdentifiability::FrozenTransform { transform } =>
                                 format!("FrozenTransform{{z_dims={:?}}}", transform.dim()),
@@ -1534,7 +1522,6 @@ fn build_duchon_probit_setup() -> DuchonProbitSetup {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -2058,7 +2045,6 @@ fn iso_kappa_duchon_dx_dpsi_matches_fd() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -2314,14 +2300,12 @@ fn zz_measure_monotone_fixture_through_checkable_evaluator_2454() {
                     length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(12.0),
                     nu: MaternNu::FiveHalves,
                     include_intercept: false,
-                    double_penalty: true,
                     identifiability: MaternIdentifiability::CenterSumToZero,
                     aniso_log_scales: None,
                 },
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -2593,14 +2577,12 @@ fn rho_gradient_part_ladder_family_2454(
                     length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(12.0),
                     nu: MaternNu::FiveHalves,
                     include_intercept: false,
-                    double_penalty: true,
                     identifiability: MaternIdentifiability::CenterSumToZero,
                     aniso_log_scales: None,
                 },
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -2664,12 +2646,11 @@ fn rho_gradient_part_ladder_family_2454(
                 )
                 .expect("single-penalty balanced rank");
                 println!(
-                    "[2454-DIAG] k={k} col_range={:?} local={}x{} local_frob={frob:.3e} local_rank={local_rank} hint={:?} op={}",
+                    "[2454-DIAG] k={k} col_range={:?} local={}x{} local_frob={frob:.3e} local_rank={local_rank} hint={:?}",
                     cp.col_range,
                     cp.local.nrows(),
                     cp.local.ncols(),
-                    cp.structure_hint,
-                    cp.op.is_some()
+                    cp.structure_hint
                 );
             }
             let balanced = gam_terms::construction::balanced_penalty_structural_rank(
@@ -3372,12 +3353,7 @@ fn a_root_priced_rho_gradient_matches_its_value_2959() {
     }
     let spec = TermCollectionSpec {
         linear_terms: vec![],
-        random_effect_terms: vec![RandomEffectTermSpec {
-            name: "grp".to_string(),
-            feature_col: 1,
-            frozen_levels: None,
-            lenient_unseen: true,
-        }],
+        random_effect_terms: vec![RandomEffectTermSpec::of_factor("grp", 1, true)],
         smooth_terms: vec![SmoothTermSpec {
             frozen_parametric_residualization: None,
             name: "ps".to_string(),
@@ -3397,7 +3373,6 @@ fn a_root_priced_rho_gradient_matches_its_value_2959() {
                 },
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -3558,14 +3533,12 @@ fn assert_production_kappa_route_psi_gradient_matches_its_value(
                     length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(12.0),
                     nu: MaternNu::FiveHalves,
                     include_intercept: false,
-                    double_penalty: true,
                     identifiability: MaternIdentifiability::CenterSumToZero,
                     aniso_log_scales: None,
                 },
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -3629,7 +3602,6 @@ fn assert_production_kappa_route_psi_gradient_matches_its_value(
         &inputs.external_opts,
         &resolvedspec,
         &best.design,
-        family,
         &fit_opts,
         &spatial_terms,
         &seed.dims_per_term,
@@ -3773,7 +3745,6 @@ fn iso_kappa_gradient_is_certified_six_e_folds_past_the_box_2461() {
         ("matern_gaussian", 80usize, LikelihoodSpec::gaussian_identity()),
         ("duchon_gaussian", 80, LikelihoodSpec::gaussian_identity()),
         ("matern_gaussian_2d", 120, LikelihoodSpec::gaussian_identity()),
-        ("matern_gaussian_2d_dp", 120, LikelihoodSpec::gaussian_identity()),
     ] {
         let report = iso_kappa_fd_variant_driver(label, n, family, false, false, &CERTIFIABLE);
         summary.push(format!(
@@ -3813,15 +3784,13 @@ fn iso_kappa_gradient_is_certified_six_e_folds_past_the_box_2461() {
 /// stopped including it — `RhoPrior::default()` is now `Flat` — so the gate is
 /// turned around to pin the property that replaced it, rather than deleted.
 ///
-/// Why this direction is the one worth pinning. Every rail path in
+/// Why this direction is the one worth pinning. The measured rail certificate in
 /// `rho_optimizer::run` decides by asking whether `ĉ = −e^ρ·∂V/∂ρ` is CONSTANT
-/// over a probe run (`try_certify_asymptote_rail` #2348 Inc 1,
-/// `detect_wrong_rail_pullback` #2392). That law is a
+/// over a probe run (`try_certify_asymptote_rail` #2348 Inc 1). That law is a
 /// statement about a REML/LAML criterion, whose λ=∞ face gives
 /// `∂V/∂ρ = O(e^{−ρ})`. A ρ-prior whose gradient survives into the tail makes
 /// `ĉ` divergent and no coordinate can ever be certified at an asymptote — one
-/// `Default` disabled the face certificate AND the pullback that repairs a
-/// coordinate stuck on the wrong bound.
+/// `Default` disabled the face certificate.
 ///
 /// Measured under the fixed default (same fixture, same ladder, A10):
 ///

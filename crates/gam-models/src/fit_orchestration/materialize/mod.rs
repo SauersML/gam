@@ -4,6 +4,7 @@ mod columns;
 mod family;
 mod location_scale;
 mod marginal_slope;
+mod response;
 mod secondary;
 mod standard;
 mod survival;
@@ -41,6 +42,7 @@ pub(crate) use validation::{
     requests_bernoulli_marginal_slope,
 };
 
+use response::{ResponseModel, resolve_response_model};
 use secondary::*;
 use validation::*;
 
@@ -62,7 +64,6 @@ fn blockwise_fit_options(config: &FitConfig) -> BlockwiseFitOptions {
     with_caller_warm_start(
         BlockwiseFitOptions {
             compute_covariance: config.compute_covariance.unwrap_or(true),
-            persistent_warm_start_store: config.persistent_warm_start_store.clone(),
             ..BlockwiseFitOptions::default()
         },
         config,

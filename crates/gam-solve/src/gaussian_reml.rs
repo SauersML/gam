@@ -7,6 +7,7 @@ use gam_linalg::faer_ndarray::{
     fast_xt_diag_y, rrqr_with_permutation,
 };
 use gam_linalg::matrix::array2_bits_fingerprint;
+
 use gam_linalg::roundoff::{UNIT_ROUNDOFF, accumulation_growth};
 use gam_problem::StationarityStandard;
 use gam_terms::construction::CanonicalPenalty;
@@ -1030,10 +1031,9 @@ struct ObjectiveEval {
     hess: f64,
     edf: f64,
     /// Forward-error bound on `cost`: the accumulated floating-point roundoff of
-    /// the very additions and cancellations that produced it (#2729). Carried
-    /// alongside the cost for the same reason `pairwise_mean_with_roundoff`
-    /// carries one — a score compared against another score is only a decision
-    /// above this magnitude; below it the comparison has no digits left.
+    /// the very additions and cancellations that produced it (#2729). A score
+    /// compared against another score is only a decision above this magnitude;
+    /// below it the comparison has no digits left.
     cost_roundoff: f64,
     /// Forward-error bound on `hess`, accumulated in lock-step with it from the
     /// same term bounds. A ρ-curvature at or below this magnitude was not
@@ -1337,8 +1337,10 @@ fn gaussian_reml_dispersion_term(
     nu: f64,
     rho: f64,
 ) -> TermDerivs {
+    let parts =
+        dispersion_residual_parts(cache, unpenalized_residual, projected_rhs_squared, output, rho);
     dispersion_term_from_parts(
-        dispersion_residual_parts(cache, unpenalized_residual, projected_rhs_squared, output, rho),
+        parts,
         ywy[output],
         cache.penalty_eigenvalues.len(),
         nu,
@@ -3298,8 +3300,8 @@ pub(crate) fn gaussian_reml_eigen_cache_from_lower(
         .filter(|&&value| value > natural_tolerance)
         .count();
     let nullity = p - penalty_rank;
-    // S = C'C. Singular values of C L^-T preserve relative accuracy without forming
-    // the ill-conditioned squared operator L^-1 S L^-T.
+    // S = C'C. Singular values of C L^-T preserve relative accuracy
+    // without forming the ill-conditioned squared operator L^-1 S L^-T.
     let root_transpose = Array2::from_shape_fn((p, p), |(row, col)| {
         if col < nullity {
             0.0
@@ -4605,6 +4607,43 @@ fn optimize_rho(
         )
     };
     Ok((enumerate_and_select_rho(eval, enclose, init_rho, domain, None)?.rho, domain))
+}
+
+/// `ln λ` at the global minimum of the REML criterion of a one-response problem given as its
+/// spectrum: each mode `(δ, c²)` has `δ > 0` and adds `ln(1 + λδ) − ln λ` to the log-determinant
+/// and `c²·λδ/(1 + λδ)` to the residual. `response_energy` is the size of the response, against
+/// which the residual has to be resolved.
+pub(crate) fn reml_log_lambda_of_spectrum(
+    modes: &[(f64, f64)],
+    unpenalized_residual: f64,
+    response_energy: f64,
+    residual_degrees_of_freedom: usize,
+) -> Result<f64, EstimationError> {
+    let no_basis = Array2::zeros((0, 0));
+    optimize_rho(
+        &GaussianRemlPrepared {
+            cache: GaussianRemlEigenCache {
+                penalty_eigenvalues: modes.iter().map(|mode| mode.0).collect(),
+                eigenvectors: no_basis.clone(),
+                coefficient_basis: no_basis.clone(),
+                data_null_basis: no_basis.clone(),
+                xtwx_fingerprint: 0,
+                penalty_fingerprint: 0,
+                logdet_xtwx: 0.0,
+                logdet_penalty_positive: 0.0,
+                penalty_rank: modes.len(),
+                nullity: 0,
+            },
+            ywy: Array1::from_elem(1, response_energy),
+            projected_rhs_squared: Array2::from_shape_fn((modes.len(), 1), |(mode, _)| modes[mode].1),
+            projected_rhs: no_basis,
+            unpenalized_residual: Array1::from_elem(1, unpenalized_residual),
+            n_effective: residual_degrees_of_freedom,
+            n_outputs: 1,
+            observation_measure: gaussian_reml_observation_measure(Array1::zeros(0).view(), 1),
+        },
+        None,
+    )
 }
 
 /// The REML objective with one profiled dispersion per response column.
@@ -8616,3 +8655,4 @@ mod eigenvalue_range_predicate_agreement_2740_tests {
         ));
     }
 }
+

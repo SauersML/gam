@@ -131,7 +131,7 @@
 //! # Why not measure the arms separately and normalise afterwards
 //!
 //! Because it does not work, and it fails in **both** directions. `iperf2`
-//! measured this directly on `gam-solve::inner_fit_core_scaling`, a gate whose
+//! measured this directly on a core-scaling gate whose
 //! two arms genuinely cannot be interleaved — one fans out over the whole Rayon
 //! pool and the other is held serial by a guard, so external load hurts them
 //! unequally. They divided the ratio by the parallel headroom the machine was
@@ -421,7 +421,7 @@ where
 ///
 /// That decision is made by the TEST that opens the gate, never by this
 /// module: test code may query its own build configuration, library code may
-/// not (`build.rs` bans `cfg!(debug_assertions)` outside test modules, because
+/// not, because
 /// a library branch that only runs in one build configuration silently means
 /// something else in the other). A gate opened in the dev lane would assert
 /// about the wrong program, so the test returns before opening it:

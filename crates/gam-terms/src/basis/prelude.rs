@@ -1,7 +1,7 @@
 pub(crate) use gam_linalg::faer_ndarray::FaerEigh;
 use gam_linalg::faer_ndarray::{
-    fast_ab, fast_abt, fast_ata, fast_atb, rrqr_nullspace_basis, rrqr_nullspace_basis_with_cutoff,
-    rrqr_with_permutation,
+    fast_ab, fast_abt, fast_ata, fast_atb, householder_r, rrqr_nullspace_basis,
+    rrqr_nullspace_basis_with_cutoff, rrqr_with_permutation,
 };
 
 use gam_math::sparse_grid::CompensatedSum;
@@ -22,13 +22,13 @@ use gam_problem::RhoPrior;
 
 use faer::Side;
 
-use faer::sparse::{SparseColMat, Triplet};
+use faer::sparse::SparseColMat;
 
 use ndarray::parallel::prelude::*;
 
 use ndarray::{
-    Array, Array1, Array2, Array3, Array4, Array5, ArrayView1, ArrayView2, ArrayViewMut1,
-    ArrayViewMut2, Axis, s,
+    Array, Array1, Array2, Array3, Array4, ArrayView1, ArrayView2, ArrayViewMut1, ArrayViewMut2,
+    Axis, ShapeBuilder, s,
 };
 
 use rayon::prelude::*;

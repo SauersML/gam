@@ -857,11 +857,8 @@ pub(crate) fn joint_outer_gradient_projected_trace_drops_joint_null() {
 // term ½ λ β'Sβ grows linearly in λ regardless of projection, and the trace
 // pair cancels in both routes here. The clustered-PC marginal-slope failure
 // (#808/#787) is a DIFFERENT geometry — a near-collinear penalty-null trend
-// whose likelihood determinant the range(Sλ)-only route drops. That route is
-// now disabled for all marginal-slope families: the project_hessian_logdet
-// flag at every joint_outer_evaluate/_efs call site reads
-// `use_projected_penalty_logdet()` (default true), so value and analytic
-// gradient share the range(H+Sλ) generalized determinant.
+// whose likelihood determinant the range(Sλ)-only route drops. Fits therefore
+// always use the range(H+Sλ) generalized determinant for value and gradient.
 #[test]
 pub(crate) fn large_scale_rho_scan_joint_outer_evaluate_is_projection_invariant() {
     // Same fixture shape as the rank-deficient projected-trace test,
@@ -1537,17 +1534,6 @@ pub(crate) struct CountingHessianWorkspace {
 }
 
 impl ExactNewtonJointHessianWorkspace for CountingHessianWorkspace {
-    fn warm_up_outer_caches_for_mode(
-        &self,
-        eval_mode: gam_problem::EvalMode,
-    ) -> Result<(), String> {
-        match eval_mode {
-            gam_problem::EvalMode::ValueOnly
-            | gam_problem::EvalMode::ValueAndGradient
-            | gam_problem::EvalMode::ValueGradientHessian => Ok(()),
-        }
-    }
-
     fn hessian_dense(&self) -> Result<Option<Array2<f64>>, String> {
         self.dense_calls.fetch_add(1, Ordering::Relaxed);
         Ok(Some(Array2::eye(2)))
@@ -1666,15 +1652,6 @@ pub(crate) struct FusedTrialWorkspace {
 }
 
 impl ExactNewtonJointHessianWorkspace for FusedTrialWorkspace {
-    fn warm_up_outer_caches_for_mode(&self, eval_mode: EvalMode) -> Result<(), String> {
-        // No directional cache to prime, in any mode.
-        match eval_mode {
-            EvalMode::ValueOnly | EvalMode::ValueAndGradient | EvalMode::ValueGradientHessian => {
-                Ok(())
-            }
-        }
-    }
-
     fn directional_derivative(
         &self,
         direction: &Array1<f64>,
@@ -1837,15 +1814,6 @@ pub(crate) fn fused_trial_returns_workspace_and_exact_likelihood_together() {
 }
 
 impl ExactNewtonJointHessianWorkspace for InnerPreludeCountingWorkspace {
-    fn warm_up_outer_caches_for_mode(&self, eval_mode: EvalMode) -> Result<(), String> {
-        // No directional cache to prime, in any mode.
-        match eval_mode {
-            EvalMode::ValueOnly | EvalMode::ValueAndGradient | EvalMode::ValueGradientHessian => {
-                Ok(())
-            }
-        }
-    }
-
     fn hessian_dense(&self) -> Result<Option<Array2<f64>>, String> {
         self.dense_calls.fetch_add(1, Ordering::Relaxed);
         Ok(Some(array![[1.0]]))
@@ -2124,15 +2092,6 @@ impl DeclaredDenseQuarticWorkspace {
 }
 
 impl ExactNewtonJointHessianWorkspace for DeclaredDenseQuarticWorkspace {
-    fn warm_up_outer_caches_for_mode(&self, eval_mode: EvalMode) -> Result<(), String> {
-        // No directional cache to prime, in any mode.
-        match eval_mode {
-            EvalMode::ValueOnly | EvalMode::ValueAndGradient | EvalMode::ValueGradientHessian => {
-                Ok(())
-            }
-        }
-    }
-
     fn hessian_dense(&self) -> Result<Option<Array2<f64>>, String> {
         Ok(Some(array![[self.served_curvature()]]))
     }
@@ -2321,48 +2280,6 @@ pub(crate) fn a_workspace_family_materializes_its_declared_curvature_once_per_fi
     );
 }
 
-/// gam#3002: a family that does not fingerprint its likelihood data cannot key
-/// a persistent warm-start record, so a configured store is refused by name
-/// instead of being silently dropped into a cold fit. The refusal comes from
-/// the key, before the store is opened, so the root is never touched.
-#[test]
-pub(crate) fn a_configured_store_is_refused_by_a_family_without_a_fingerprint_3002() {
-    let family = declared_dense_quartic_family(false, false, JointHessianSourcePreference::Dense);
-    let specs = declared_dense_quartic_specs();
-    assert!(
-        family
-            .persistent_warm_start_fingerprint(&specs, &declared_dense_quartic_options())
-            .is_none(),
-        "the quartic test family must inherit the no-fingerprint default for this to pin anything",
-    );
-    let root = std::env::temp_dir().join(format!(
-        "gam-3002-unopened-warm-start-root-{}",
-        std::process::id()
-    ));
-    let options = BlockwiseFitOptions {
-        persistent_warm_start_store: Some(gam_solve::persistent_warm_start::configured_store(
-            root.clone(),
-        )),
-        ..declared_dense_quartic_options()
-    };
-    let refused = fit_custom_family(&family, &specs, &options)
-        .expect_err("a store the family cannot key must be refused, not ignored");
-    let message = refused.to_string();
-    assert!(
-        message.contains("DeclaredDenseQuarticWorkspaceFamily")
-            && message.contains("does not fingerprint"),
-        "the refusal must name the family and the missing fingerprint: {message}",
-    );
-    assert!(
-        !root.exists(),
-        "the refusal must come before the store is opened",
-    );
-
-    // The same fit without the store certifies: the store alone was refused.
-    fit_custom_family(&family, &specs, &declared_dense_quartic_options())
-        .expect("the quartic REML fit without a store must certify");
-}
-
 /// #979, gam#1088: a NaN only in the declared curvature of a workspace-source family is
 /// refused, with the canonical message, by both fit entries.
 #[test]
@@ -2461,17 +2378,6 @@ struct IntentRefiningHessianWorkspace {
 }
 
 impl ExactNewtonJointHessianWorkspace for IntentRefiningHessianWorkspace {
-    fn warm_up_outer_caches_for_mode(
-        &self,
-        eval_mode: gam_problem::EvalMode,
-    ) -> Result<(), String> {
-        match eval_mode {
-            gam_problem::EvalMode::ValueOnly
-            | gam_problem::EvalMode::ValueAndGradient
-            | gam_problem::EvalMode::ValueGradientHessian => Ok(()),
-        }
-    }
-
     fn hessian_dense(&self) -> Result<Option<Array2<f64>>, String> {
         self.dense_calls.fetch_add(1, Ordering::Relaxed);
         Ok(Some(Array2::eye(2)))
@@ -2710,14 +2616,14 @@ pub(crate) fn custom_outer_state_reset_preserves_seeded_cached_beta() {
 }
 
 #[test]
-pub(crate) fn custom_outer_state_reset_preserves_existing_persistent_warm_start() {
-    let persistent = ConstrainedWarmStart {
+pub(crate) fn custom_outer_state_reset_restores_the_given_warm_start() {
+    let given = ConstrainedWarmStart {
         rho: array![0.25],
         block_beta: vec![array![1.0, 2.0]],
         active_sets: vec![None],
         cached_inner: None,
     };
-    let mut state = CustomOuterState::new(Some(persistent.clone()));
+    let mut state = CustomOuterState::new(Some(given.clone()));
 
     state.warm_cache = None;
     state.reset();
@@ -2725,9 +2631,9 @@ pub(crate) fn custom_outer_state_reset_preserves_existing_persistent_warm_start(
     let warm = state
         .warm_cache
         .as_ref()
-        .expect("reset should restore persistent warm start");
-    assert_eq!(warm.rho, persistent.rho);
-    assert_eq!(warm.block_beta, persistent.block_beta);
+        .expect("reset should restore given warm start");
+    assert_eq!(warm.rho, given.rho);
+    assert_eq!(warm.block_beta, given.block_beta);
 }
 
 #[test]
@@ -4778,10 +4684,6 @@ impl CustomFamily for OuterJeffreysModeCountingFamily {
         self.completion_calls.fetch_add(1, Ordering::Relaxed);
         Ok(Some(array![[0.0]]))
     }
-
-    fn joint_jeffreys_information_contracted_trace_hessian_available(&self) -> bool {
-        true
-    }
 }
 
 #[test]
@@ -4985,9 +4887,8 @@ pub(crate) fn joint_jeffreys_information_defaults_delegate_to_observed_hessian()
         "default Jeffreys d2I must be observed H2dot"
     );
 
-    // Contracted hook defaults: declared unavailable and returns None, so
-    // the completion keeps the pairwise H2dot fallback.
-    assert!(!family.joint_jeffreys_information_contracted_trace_hessian_available());
+    // The contracted hook returns None by default, so the completion keeps the
+    // pairwise H2dot fallback.
     let weight = Array2::<f64>::eye(2);
     let contracted = family
         .joint_jeffreys_information_contracted_trace_hessian_with_specs(&states, &specs, &weight)
@@ -5046,10 +4947,6 @@ impl CustomFamily for ContractedJeffreysSeamFamily {
         assert_eq!(block_states.len(), specs.len());
         assert_eq!(weight.dim(), (2, 2));
         Ok(Some(7.0 * Array2::<f64>::eye(2)))
-    }
-
-    fn joint_jeffreys_information_contracted_trace_hessian_available(&self) -> bool {
-        true
     }
 
     fn joint_jeffreys_term_required(&self) -> bool {
@@ -6716,15 +6613,6 @@ pub(crate) struct ReturnedModeSaddleWorkspace {
 }
 
 impl ExactNewtonJointHessianWorkspace for ReturnedModeSaddleWorkspace {
-    fn warm_up_outer_caches_for_mode(&self, eval_mode: EvalMode) -> Result<(), String> {
-        // No directional cache to prime, in any mode.
-        match eval_mode {
-            EvalMode::ValueOnly | EvalMode::ValueAndGradient | EvalMode::ValueGradientHessian => {
-                Ok(())
-            }
-        }
-    }
-
     fn hessian_dense(&self) -> Result<Option<Array2<f64>>, String> {
         Ok(Some(self.hessian.clone()))
     }
@@ -7670,15 +7558,6 @@ pub(crate) fn owned_joint_penalty_geometry_uses_terminal_workspace_without_famil
     struct FixedJointQuadraticWorkspace;
 
     impl ExactNewtonJointHessianWorkspace for FixedJointQuadraticWorkspace {
-        fn warm_up_outer_caches_for_mode(&self, eval_mode: EvalMode) -> Result<(), String> {
-            // No directional cache to prime, in any mode.
-            match eval_mode {
-                EvalMode::ValueOnly
-                | EvalMode::ValueAndGradient
-                | EvalMode::ValueGradientHessian => Ok(()),
-            }
-        }
-
         fn hessian_dense(&self) -> Result<Option<Array2<f64>>, String> {
             Ok(Some(Array2::eye(2)))
         }
@@ -8265,115 +8144,6 @@ mod residual_summand_floor_2976;
 mod walk_endpoint_mode_2627;
 mod warm_start_retention_2996;
 
-/// gam#2360. `audit_converged_identifiability` handed the drift audit a bare
-/// `vec![0.0; n]` as the pilot β. The pilot the PRE-FIT audit linearized at is
-/// `spec.initial_beta` — `pre_fit_operating_scalars` builds it that way, and
-/// zeros are only its fallback for a block with no warm start.
-///
-/// The consequence is numeric, not cosmetic. `maybe_log_audit_drift` publishes
-/// `beta_relative_change = ‖β̂ − β₀‖ / (‖β₀‖ + f64::EPSILON)`; with a zeros
-/// reference the denominator IS machine epsilon, so the number is ~1e16 for
-/// every warm-started fit however far it travelled.
-///
-/// This gates `drift_audit_beta_pair`, which is the only route
-/// `audit_converged_identifiability` has to the pair it prices — so the
-/// assertion covers the code that runs in production, not a parallel copy. It
-/// pins the warm start, the per-block zeros fallback, and the current side, and
-/// then pins the numeric separation the repair is for: a value the zeros
-/// reference could not produce.
-#[test]
-fn the_drift_audits_pilot_beta_is_the_warm_start_not_zeros_2360() {
-    let design_a =
-        Array2::<f64>::from_shape_fn((6, 2), |(i, j)| 1.0 + (i as f64) * (j as f64 + 1.0));
-    let design_b = Array2::<f64>::from_shape_fn((6, 3), |(i, j)| 0.5 - (i as f64) * 0.1 + j as f64);
-    let warm_a = array![0.25, -0.75];
-
-    let spec = |name: &str, design: Array2<f64>, initial_beta: Option<Array1<f64>>| {
-        let rows = design.nrows();
-        ParameterBlockSpec {
-            name: name.to_string(),
-            design: DesignMatrix::from(design),
-            offset: Array1::zeros(rows),
-            penalties: Vec::new(),
-            nullspace_dims: Vec::new(),
-            initial_log_lambdas: Array1::zeros(0),
-            initial_beta,
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
-        }
-    };
-    let specs = vec![
-        spec("warm", design_a, Some(warm_a.clone())),
-        spec("cold", design_b, None),
-    ];
-    let states = vec![
-        ParameterBlockState {
-            beta: array![0.30, -0.70],
-            eta: Array1::zeros(6),
-        },
-        ParameterBlockState {
-            beta: array![0.02, 0.0, -0.01],
-            eta: Array1::zeros(6),
-        },
-    ];
-
-    let (pilot, current) = drift_audit_beta_pair(&specs, &states);
-
-    assert_eq!(pilot.len(), 5, "the pilot is flattened over blocks, 2 + 3");
-    assert_eq!(
-        current.len(),
-        5,
-        "the current side is flattened the same way"
-    );
-    assert_eq!(
-        &pilot[..2],
-        warm_a.as_slice().expect("contiguous"),
-        "the warm start must survive into the pilot vector"
-    );
-    assert_eq!(
-        &pilot[2..],
-        &[0.0, 0.0, 0.0],
-        "zeros are the fallback for the un-warm-started block ALONE"
-    );
-    assert_eq!(
-        &current[..2],
-        &[0.30, -0.70],
-        "the current side is the converged block states, in the same order"
-    );
-    assert!(
-        pilot.iter().any(|value| *value != 0.0),
-        "an all-zero pilot is exactly the defect: it makes ‖β₀‖ = 0, so the \
-         published beta_relative_change is ‖β̂‖ / f64::EPSILON for every fit"
-    );
-
-    // The separation the repair exists for, in the published quantity's own
-    // formula. Against the real pilot this fit barely moved; against a zeros
-    // pilot the SAME β̂ reports a number no real movement could produce.
-    let relative_change = |reference: &[f64]| -> f64 {
-        let reference_norm: f64 = reference.iter().map(|v| v * v).sum::<f64>().sqrt();
-        let diff_norm: f64 = current
-            .iter()
-            .zip(reference.iter())
-            .map(|(a, b)| (a - b).powi(2))
-            .sum::<f64>()
-            .sqrt();
-        diff_norm / (reference_norm + f64::EPSILON)
-    };
-    let honest = relative_change(&pilot);
-    let zeros = relative_change(&[0.0_f64; 5]);
-    assert!(
-        honest < 1.0,
-        "against the real pilot this fit barely moved; got {honest}"
-    );
-    assert!(
-        zeros > 1.0e15,
-        "against a zeros pilot the same fit reports {zeros}, which is the epsilon \
-         denominator rather than a movement"
-    );
-}
-
 // ── `D_β H_Φ`: the Jeffreys curvature's own β-drift (#2765) ─────────────────
 //
 // The outer criterion folds `H_Φ` into `½ log|H + S_λ + H_Φ|`, so its analytic
@@ -8892,10 +8662,6 @@ impl CustomFamily for GateBandCompletionFamily {
         true
     }
 
-    fn joint_jeffreys_information_contracted_trace_hessian_available(&self) -> bool {
-        true
-    }
-
     fn joint_jeffreys_information_contracted_trace_hessian_with_specs(
         &self,
         block_states: &[ParameterBlockState],
@@ -9326,10 +9092,6 @@ pub(crate) fn a_completion_without_declared_derivatives_is_marked_not_supplied_2
         }
 
         fn joint_jeffreys_term_required(&self) -> bool {
-            true
-        }
-
-        fn joint_jeffreys_information_contracted_trace_hessian_available(&self) -> bool {
             true
         }
 

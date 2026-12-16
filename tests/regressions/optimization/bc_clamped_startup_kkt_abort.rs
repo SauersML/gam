@@ -33,23 +33,16 @@
 //! quality. The deferred degeneracy was fixed but left UNGUARDED — a future
 //! regression in the constrained-chart penalty geometry would silently
 //! re-collapse the clamped fit with nothing red. This test now pins the
-//! quality so the fix cannot rot. (The sibling `bc_fit_quality_sanity.rs`
-//! pins the same contract on the `+0.3`-offset dataset.)
+//! quality so the fix cannot rot.
 
-use csv::StringRecord;
-use gam::matrix::LinearOperator;
-use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
-use ndarray::Array2;
+use crate::common::{config, dataset, eta_at, fit_standard};
+use gam::{FitResult, fit_from_formula};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Uniform};
 
 fn truth(x: f64) -> f64 {
-    // Zero vertical offset — the only difference from the passing
-    // `bc_fit_quality_sanity.rs` dataset, and the trigger for #500.
+    // No vertical offset: with one, #500 did not show.
     (2.0 * std::f64::consts::PI * x).sin()
 }
 
@@ -63,34 +56,12 @@ fn make_data(n: usize, sigma: f64, seed: u64) -> gam::data::EncodedDataset {
         .iter()
         .map(|t| truth(*t) + noise.sample(&mut rng))
         .collect();
-    let headers = ["x", "y"].into_iter().map(String::from).collect();
-    let rows: Vec<StringRecord> = x
-        .iter()
-        .zip(y.iter())
-        .map(|(a, b)| StringRecord::from(vec![a.to_string(), b.to_string()]))
-        .collect();
-    encode_recordswith_inferred_schema(headers, rows).expect("encode")
+    dataset(&[("x", &x), ("y", &y)])
 }
 
 fn fit_and_probe(formula: &str, data: &gam::data::EncodedDataset, eval_xs: &[f64]) -> Vec<f64> {
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, data, &cfg)
-        .unwrap_or_else(|e| panic!("fit failed for `{formula}`: {e}"));
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard fit for `{formula}`")
-    };
-    let n = eval_xs.len();
-    let mut m = Array2::<f64>::zeros((n, 2));
-    for (i, &x) in eval_xs.iter().enumerate() {
-        m[[i, 0]] = x;
-        m[[i, 1]] = 0.0;
-    }
-    let design = build_term_collection_design(m.view(), &fit.resolvedspec)
-        .unwrap_or_else(|e| panic!("predict design failed for `{formula}`: {e:?}"));
-    design.design.apply(&fit.fit.beta).to_vec()
+    let fit = fit_standard(formula, data, &config("gaussian"));
+    eta_at(&fit, 2, &[(0, eval_xs)])
 }
 
 fn rmse(pred: &[f64], eval_xs: &[f64]) -> f64 {
@@ -104,21 +75,16 @@ fn rmse(pred: &[f64], eval_xs: &[f64]) -> f64 {
 
 #[test]
 fn clamped_zero_offset_sine_does_not_abort_startup_validation() {
-    init_parallelism();
     let data = make_data(300, 0.1, 7);
     let eval_xs: Vec<f64> = (0..101).map(|i| 0.10 + 0.80 * (i as f64) / 100.0).collect();
 
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
 
     // The #500 contract: the clamped fit must COMPLETE — not abort during
     // outer startup validation. Before the fix this returned
     // `Err(RemlOptimizationFailed("... no candidate seeds passed outer
     // startup validation ..."))` because every seed was refused over a
     // spuriously-inflated raw primal-KKT residual.
-    let result = fit_from_formula("y ~ s(x, k=12, bc=clamped)", &data, &cfg);
+    let result = fit_from_formula("y ~ s(x, k=12, bc=clamped)", &data, &config("gaussian"));
     let result = result.unwrap_or_else(|e| {
         panic!(
             "#500 regression: clamped fit aborted instead of completing: {e}\n\

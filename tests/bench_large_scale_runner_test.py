@@ -295,7 +295,7 @@ class LargeScaleRunnerTests(unittest.TestCase):
             centers=18,
         )
         self.assertIn("matern(pc1_std, pc2_std, pc3_std, pc4_std, centers=18)", mean_formula)
-        self.assertIn("smooth(age_entry_std)", slope_formula)
+        self.assertIn("s(age_entry_std)", slope_formula)
 
     def _survival_contract_train_rows(self) -> list[dict[str, float]]:
         return [
