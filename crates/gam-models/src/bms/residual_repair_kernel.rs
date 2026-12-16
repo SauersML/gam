@@ -1959,7 +1959,7 @@ mod row_covariance_cache_tests {
     use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
     use gam_problem::{InverseLink, StandardLink};
     use ndarray::{Array1, Array2};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     /// A deterministic draw in `(0, 1)`.
     fn unit(i: usize, salt: u64) -> f64 {
@@ -2037,9 +2037,7 @@ mod row_covariance_cache_tests {
             cell_moment_lru: new_cell_moment_lru_cache(&policy),
             cell_moment_cache_stats: new_cell_moment_cache_stats(),
             intercept_warm_starts: None,
-            auto_subsample_phase_counter: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             outer_start_levels: None,
-            auto_subsample_last_rho: Arc::new(Mutex::new(None)),
         };
         let marginal_beta = Array1::from_vec(vec![-0.3, 0.2, -0.1]);
         let slope_beta = Array1::from_vec(vec![0.5, -0.2]);
