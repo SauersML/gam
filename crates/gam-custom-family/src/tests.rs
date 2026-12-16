@@ -1585,7 +1585,7 @@ pub(crate) fn the_inner_prevalidation_refuses_a_non_finite_consumed_source_in_a_
     for (source_preference, refusal) in [
         (
             JointHessianSourcePreference::Dense,
-            "joint Newton Hessian source: dense Hessian contains non-finite values",
+            "joint Newton Hessian source: matrix contains non-finite values",
         ),
         (
             JointHessianSourcePreference::Operator,
