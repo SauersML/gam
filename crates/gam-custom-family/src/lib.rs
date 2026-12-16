@@ -166,6 +166,7 @@ pub(crate) use self::block_spec::custom_family_block_role;
 pub use self::block_spec::validate_blockspecs;
 pub(crate) use anchored_continuation::*;
 pub use assembly::*;
+pub use blockwise_solve::BlockPenaltyRoots;
 pub(crate) use blockwise_solve::*;
 pub(crate) use covariance::*;
 pub use covariance::{

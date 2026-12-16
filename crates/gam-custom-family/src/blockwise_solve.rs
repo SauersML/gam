@@ -18,19 +18,6 @@ pub(crate) fn exact_lambdas_from_log_strengths(
         })
 }
 
-pub(crate) fn exact_lambdas_by_block(
-    block_log_strengths: &[Array1<f64>],
-    label: &str,
-) -> Result<Vec<Array1<f64>>, CustomFamilyError> {
-    block_log_strengths
-        .iter()
-        .enumerate()
-        .map(|(block, values)| {
-            exact_lambdas_from_log_strengths(values, &format!("{label} block {block}"))
-        })
-        .collect()
-}
-
 pub(crate) fn aggregate_labeled_hessian(
     hessian: &Array2<f64>,
     layout: &PenaltyLabelLayout,
@@ -603,7 +590,7 @@ pub(crate) struct PenaltyValue {
 /// A dense `½βᵀS_λβ` is unstable where `λ` is large: a stored null eigenvalue of
 /// `O(u·‖S_k‖)` times `λ` reads as a penalty on directions the penalty leaves free.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct BlockPenaltyRoots {
+pub struct BlockPenaltyRoots {
     terms: Vec<PenaltyRootTerm>,
     s_lambdas: Vec<Array2<f64>>,
     /// Whether any term is a joint-bundle term, which reads the concatenated
@@ -615,7 +602,7 @@ impl BlockPenaltyRoots {
     /// Root every block penalty of `specs` at the strengths `block_log_lambdas`,
     /// and take the joint bundle's own validated roots. A penalty's rank is
     /// [`gam_problem::structural_penalty_root`]'s, capped by its declared nullity.
-    pub(crate) fn new(
+    pub fn new(
         specs: &[ParameterBlockSpec],
         block_log_lambdas: &[Array1<f64>],
         joint: Option<&gam_problem::JointPenaltyBundle>,
@@ -669,6 +656,31 @@ impl BlockPenaltyRoots {
     /// and are applied by the bundle itself.
     pub(crate) fn s_lambdas(&self) -> &[Array2<f64>] {
         &self.s_lambdas
+    }
+
+    /// Block `b`'s terms, in the order of its penalties.
+    pub(crate) fn block_terms(&self, b: usize) -> impl Iterator<Item = &PenaltyRootTerm> {
+        self.terms.iter().filter(move |term| term.block == Some(b))
+    }
+
+    /// `log|S_λ|₊` of each block, which the ψ derivatives of the criterion read.
+    ///
+    /// The rank is the penalties' own, as in the criterion's value. The assembled `S_λ` loses its
+    /// weak modes in its rounding when the strengths lie far apart.
+    pub(crate) fn pseudologdets(&self) -> Result<Vec<PenaltyPseudologdet>, CustomFamilyError> {
+        use rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
+        self.s_lambdas
+            .par_iter()
+            .enumerate()
+            .map(|(b, s_lambda)| {
+                let (penalties, lambdas): (Vec<_>, Vec<_>) = self
+                    .block_terms(b)
+                    .map(|term| (term.embedded_penalty(s_lambda.nrows()), term.lambda))
+                    .unzip();
+                PenaltyPseudologdet::from_components(&penalties, &lambdas, 0.0)
+            })
+            .collect::<Result<_, String>>()
+            .map_err(CustomFamilyError::trial_point)
     }
 
     /// The depth of the accumulation [`Self::value`] charges, which the roots'
@@ -972,6 +984,51 @@ mod block_penalty_roots_tests {
             ..gam_problem::test_support::spec_from_dense("reweighted_difference", Array2::<f64>::eye(p))
         };
         (vec![spec], vec![array![log_lambda]])
+    }
+
+    /// Two penalties with the disjoint ranges of 18 and 2 rotated directions, moving as `1 + 4ψ`
+    /// and `1 + 2ψ`: at every strength the derivatives of `log|S_λ|₊` at `ψ = 0` are `4·18 + 2·2`
+    /// and `−(4²·18 + 2²·2)`. The band is the rounding of the assembled `∂S_λ/∂ψ`, which the ratio
+    /// of the strengths magnifies.
+    #[test]
+    fn the_pseudologdet_of_a_block_keeps_every_penalized_mode() {
+        let width = 20;
+        let reflection = Array2::from_shape_fn((width, width), |(i, j)| {
+            f64::from(u8::from(i == j)) - 2.0 / width as f64
+        });
+        let penalties = [0..18, 18..width].map(|rows| {
+            let root = reflection.slice(ndarray::s![rows, ..]);
+            root.t().dot(&root)
+        });
+        for (bend, shrink) in [(0.0, 0.0), (18.0, 1.0), (30.0, 1.0), (1.0, 18.0), (1.0, 30.0)] {
+            let strengths = array![bend, shrink];
+            let specs = [ParameterBlockSpec {
+                penalties: penalties.iter().cloned().map(PenaltyMatrix::Dense).collect(),
+                nullspace_dims: vec![2, 18],
+                initial_log_lambdas: strengths.clone(),
+                ..gam_problem::test_support::spec_from_dense("rotated", Array2::eye(width))
+            }];
+            let roots = BlockPenaltyRoots::new(&specs, &[strengths], None).expect("roots");
+            let logdet = &roots.pseudologdets().expect("block log-determinant")[0];
+            let moved = &penalties[0] * (4.0 * f64::exp(bend))
+                + &penalties[1] * (2.0 * f64::exp(shrink));
+            let band = 1e-10 + 100.0 * f64::EPSILON * f64::abs(bend - shrink).exp();
+            for (name, found, exact, band) in [
+                ("value", logdet.value(), 18.0 * bend + 2.0 * shrink, band),
+                ("first derivative", logdet.tau_gradient_component(&moved), 76.0, band),
+                (
+                    "second derivative",
+                    logdet.tau_hessian_component(&moved, &moved, None),
+                    -296.0,
+                    8.0 * band,
+                ),
+            ] {
+                assert!(
+                    (found - exact).abs() < band,
+                    "log λ = ({bend}, {shrink}): the {name} is {found}, not {exact}"
+                );
+            }
+        }
     }
 
     /// One block at `beta`; the penalty reads nothing else of a state.

@@ -141,16 +141,20 @@ fn projected_kernel(
 
 /// A unified-evaluator failure as the custom family reports it (gam#2765): an inner mode at a fold,
 /// or a constrained Laplace normalizer that cannot be formed, refuses the trial point by its typed
-/// verdict, and any other failure keeps its diagnostic.
+/// verdict, and any other failure keeps its diagnostic. `at` describes the direction of a fold.
 fn unified_evaluation_error(
     error: gam_solve::estimate::reml::reml_outer_engine::RemlLamlError,
     eval_mode: EvalMode,
     route: &str,
+    at: impl Fn(&Array1<f64>) -> String,
 ) -> CustomFamilyError {
     match error {
         gam_solve::estimate::reml::reml_outer_engine::RemlLamlError::InnerModeFold(fold) => {
             CustomFamilyError::TrialPointRefused {
-                reason: format!("the {eval_mode:?} {route} refused this trial point: {fold}"),
+                reason: format!(
+                    "the {eval_mode:?} {route} refused this trial point: {fold}{}",
+                    at(&fold.softest_direction)
+                ),
             }
         }
         gam_solve::estimate::reml::reml_outer_engine::RemlLamlError::ConeNormalizer(refusal) => {
@@ -162,6 +166,29 @@ fn unified_evaluation_error(
             CustomFamilyError::from(reason)
         }
     }
+}
+
+/// Where the direction lies whose curvature the Laplace check cannot resolve, and the curvature
+/// `penalty` gives it. At zero no penalty strength resolves it, so the block's own data must.
+pub(crate) fn unresolved_direction(
+    direction: &Array1<f64>,
+    penalty: &Array2<f64>,
+    specs: &[ParameterBlockSpec],
+) -> String {
+    let shares = block_param_ranges(specs).into_iter().map(|(start, end)| {
+        let part = direction.slice(s![start..end]);
+        part.dot(&part)
+    });
+    let widest = specs.iter().zip(shares).max_by(|left, right| left.1.total_cmp(&right.1));
+    widest.map_or_else(String::new, |(spec, share)| {
+        format!(
+            "; that direction lies {:.0} % in block `{}`, and the penalties give it a curvature \
+             of {:.3e}",
+            100.0 * share / direction.dot(direction),
+            spec.name,
+            direction.dot(&penalty.dot(direction)),
+        )
+    })
 }
 
 /// The factorization of an assembled, symmetrized joint matrix.
@@ -209,7 +236,7 @@ pub(crate) fn joint_outer_evaluate(
     beta_flat: &Array1<f64>,
     likelihood: LikelihoodCurvature,
     drifts: JointDerivProvider,
-    ranges: &[(usize, usize)],
+    specs: &[ParameterBlockSpec],
     project_hessian_logdet: bool,
     eval_mode: EvalMode,
     options: &BlockwiseFitOptions,
@@ -220,7 +247,8 @@ pub(crate) fn joint_outer_evaluate(
 ) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
     let total = beta_flat.len();
     let scale = likelihood.rho_curvature_scale;
-    let (penalty, precision) = penalized_curvature(inner, &likelihood, ranges, total, options);
+    let ranges = block_param_ranges(specs);
+    let (penalty, precision) = penalized_curvature(inner, &likelihood, &ranges, total, options);
     let with_jeffreys = |curvature: Option<&Array2<f64>>| {
         let mut matrix = precision.clone();
         if let Some(curvature) = curvature {
@@ -297,7 +325,7 @@ pub(crate) fn joint_outer_evaluate(
         inner,
         per_block,
         beta_flat,
-        ranges,
+        &ranges,
         hessian_op,
         kernel,
         scale,
@@ -315,7 +343,11 @@ pub(crate) fn joint_outer_evaluate(
         .map(|jeffreys| ExactJeffreysTerm::value_only(jeffreys.value));
     let mut result = assembly
         .evaluate(&coordinates, eval_mode, None)
-        .map_err(|error| unified_evaluation_error(error, eval_mode, "evaluation"))?;
+        .map_err(|error| {
+            unified_evaluation_error(error, eval_mode, "evaluation", |direction| {
+                unresolved_direction(direction, &(&penalty / scale), specs)
+            })
+        })?;
 
     let dimension = coordinates.len() + psi_dimension;
     let gradient = result
@@ -416,10 +448,10 @@ pub(crate) fn joint_outer_evaluate_efs(
     let mode = EvalMode::ValueAndGradient;
     let solution = assembly
         .build()
-        .map_err(|error| unified_evaluation_error(error, mode, "EFS assembly"))?;
+        .map_err(|error| unified_evaluation_error(error, mode, "EFS assembly", |_| String::new()))?;
     let result =
         gam_solve::estimate::reml::assembly::evaluate_solution(&solution, &coordinates, mode, None)
-            .map_err(|error| unified_evaluation_error(error, mode, "EFS evaluation"))?;
+            .map_err(|error| unified_evaluation_error(error, mode, "EFS evaluation", |_| String::new()))?;
     let gradient = result
         .gradient
         .ok_or_else(|| "EFS evaluation did not return the required gradient".to_string())?
