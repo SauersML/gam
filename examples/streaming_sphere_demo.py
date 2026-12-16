@@ -22,7 +22,7 @@ def main() -> None:
         family="gaussian",
     )
     summary = model.summary()
-    print(f"sphere fit: {summary['family_name']} deviance={summary['deviance']:.3f}")
+    print(f"sphere fit: {summary.family_name} deviance={summary.deviance:.3f}")
 
 
 if __name__ == "__main__":
