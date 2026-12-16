@@ -3222,7 +3222,6 @@ dependencies = [
  "csv",
  "cudarc",
  "faer",
- "gam-config",
  "gam-data",
  "gam-event-history",
  "gam-geometry",
@@ -3234,10 +3233,8 @@ dependencies = [
  "gam-models",
  "gam-predict",
  "gam-problem",
- "gam-report",
  "gam-runtime",
  "gam-solve",
- "gam-spec",
  "gam-terms",
  "gam-test-support",
  "gam-workspace-hack",
@@ -3254,7 +3251,6 @@ dependencies = [
  "serde_json",
  "statrs 0.19.0",
  "tempfile",
- "wide 1.5.0",
 ]
 
 [[package]]
@@ -3275,8 +3271,8 @@ dependencies = [
  "gam-build-identity",
  "gam-data",
  "gam-math",
- "gam-model-api",
  "gam-predict",
+ "gam-problem",
  "gam-runtime",
  "gam-test-support",
  "gam-workspace-hack",
@@ -3293,21 +3289,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gam-config"
-version = "0.3.157"
-dependencies = [
- "gam-gpu",
- "gam-inference",
- "gam-models",
- "gam-problem",
- "gam-solve",
- "gam-workspace-hack",
- "ndarray 0.17.2",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "gam-custom-family"
 version = "0.3.157"
 dependencies = [
@@ -3315,11 +3296,9 @@ dependencies = [
  "faer",
  "gam-identifiability",
  "gam-linalg",
- "gam-model-api",
  "gam-problem",
  "gam-runtime",
  "gam-solve",
- "gam-spec",
  "gam-terms",
  "gam-workspace-hack",
  "log",
@@ -3334,8 +3313,8 @@ version = "0.3.157"
 dependencies = [
  "arrow",
  "csv",
+ "gam-problem",
  "gam-runtime",
- "gam-spec",
  "gam-workspace-hack",
  "log",
  "ndarray 0.17.2",
@@ -3354,7 +3333,6 @@ dependencies = [
  "gam-data",
  "gam-linalg",
  "gam-math",
- "gam-model-api",
  "gam-problem",
  "gam-runtime",
  "gam-solve",
@@ -3500,39 +3478,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gam-model-api"
-version = "0.3.157"
-dependencies = [
- "gam-linalg",
- "gam-problem",
- "gam-runtime",
- "gam-workspace-hack",
- "ndarray 0.17.2",
- "rayon",
- "serde",
- "serde_json",
- "thiserror 2.0.19",
-]
-
-[[package]]
-name = "gam-model-kernels"
-version = "0.3.157"
-dependencies = [
- "gam-linalg",
- "gam-math",
- "gam-problem",
- "gam-runtime",
- "gam-solve",
- "gam-spec",
- "gam-workspace-hack",
- "libm",
- "ndarray 0.17.2",
- "opt",
- "smallvec",
- "wide 1.5.0",
-]
-
-[[package]]
 name = "gam-models"
 version = "0.3.157"
 dependencies = [
@@ -3549,15 +3494,11 @@ dependencies = [
  "gam-linalg",
  "gam-linalg-test-support",
  "gam-math",
- "gam-model-api",
- "gam-model-kernels",
  "gam-predict",
  "gam-problem",
- "gam-report",
  "gam-row-macros",
  "gam-runtime",
  "gam-solve",
- "gam-spec",
  "gam-terms",
  "gam-test-support",
  "gam-workspace-hack",
@@ -3575,6 +3516,7 @@ dependencies = [
  "statrs 0.19.0",
  "tempfile",
  "thiserror 2.0.19",
+ "wide 1.5.0",
 ]
 
 [[package]]
@@ -3583,18 +3525,15 @@ version = "0.3.157"
 dependencies = [
  "csv",
  "faer",
- "gam-config",
  "gam-data",
  "gam-geometry",
  "gam-inference",
  "gam-linalg",
  "gam-math",
- "gam-model-kernels",
  "gam-models",
  "gam-problem",
  "gam-runtime",
  "gam-solve",
- "gam-spec",
  "gam-terms",
  "gam-test-support",
  "gam-workspace-hack",
@@ -3615,7 +3554,6 @@ dependencies = [
  "gam-geometry",
  "gam-linalg",
  "gam-runtime",
- "gam-spec",
  "gam-workspace-hack",
  "ndarray 0.17.2",
  "opt",
@@ -3635,8 +3573,8 @@ dependencies = [
  "gam",
  "gam-build-identity",
  "gam-math",
- "gam-model-api",
  "gam-predict",
+ "gam-problem",
  "gam-runtime",
  "gam-workspace-hack",
  "log",
@@ -3647,14 +3585,6 @@ dependencies = [
  "rand_distr 0.6.0",
  "rayon",
  "serde",
- "serde_json",
-]
-
-[[package]]
-name = "gam-report"
-version = "0.3.157"
-dependencies = [
- "gam-workspace-hack",
  "serde_json",
 ]
 
@@ -3699,10 +3629,8 @@ dependencies = [
  "gam-linalg",
  "gam-linalg-test-support",
  "gam-math",
- "gam-model-api",
  "gam-problem",
  "gam-runtime",
- "gam-spec",
  "gam-terms",
  "gam-workspace-hack",
  "log",
@@ -3716,16 +3644,6 @@ dependencies = [
  "serde_json",
  "statrs 0.19.0",
  "tempfile",
-]
-
-[[package]]
-name = "gam-spec"
-version = "0.3.157"
-dependencies = [
- "gam-workspace-hack",
- "ndarray 0.17.2",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -3743,7 +3661,6 @@ dependencies = [
  "gam-math",
  "gam-problem",
  "gam-runtime",
- "gam-spec",
  "gam-workspace-hack",
  "log",
  "memmap2",

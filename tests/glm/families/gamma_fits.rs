@@ -61,7 +61,7 @@ fn only_count_families_refuse_fractions() {
             Ok(_) => panic!("fractions as counts"),
             Err(error) => error.to_string(),
         };
-        assert!(error.contains(gam_spec::COUNT_RESPONSE_SUPPORT_REQUIREMENT), "{error}");
+        assert!(error.contains(gam_problem::COUNT_RESPONSE_SUPPORT_REQUIREMENT), "{error}");
     }
 }
 

@@ -8,8 +8,9 @@
 
 use crate::common::{config, dataset};
 use gam::data::EncodedDataset;
+use gam::families::fit_orchestration::WorkflowError;
 use gam::{
-    FailureCategory, FitConfig, FitRequest, FitResult, WorkflowError, fit_from_formula, fit_model,
+    FailureCategory, FitConfig, FitRequest, FitResult, fit_from_formula, fit_model,
     init_parallelism, materialize,
 };
 

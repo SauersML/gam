@@ -146,7 +146,7 @@ fn load_joint_event_model(path: &str) -> PyResult<PyJointEventModel> {
 #[pyfunction]
 fn loads_joint_event_model(model_bytes: Vec<u8>) -> PyResult<PyJointEventModel> {
     let text = std::str::from_utf8(&model_bytes).map_err(|error| {
-        saved_document_error_to_pyerr(gam_model_api::saved_model::SavedModelError::Malformed {
+        saved_document_error_to_pyerr(gam_problem::saved_model::SavedModelError::Malformed {
             reason: error.to_string(),
         })
     })?;

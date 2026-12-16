@@ -4,4 +4,5 @@ mod channel_aware_identifiability_audit;
 mod constant_curvature_inference;
 mod identifiability_audit_hard_halt_gate;
 mod identifiability_audit_leverage_thresholds;
+mod response_curvature_estimand_sims;
 mod topology_mixture_rung;

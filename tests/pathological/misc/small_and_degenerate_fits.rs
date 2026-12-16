@@ -2,8 +2,9 @@
 //! answer to most of them; a panic or a number that is not finite never is.
 
 use crate::common::{config, dataset, eta_at};
+use gam::families::fit_orchestration::WorkflowError;
 use gam::test_support::rng::TestRng;
-use gam::{FitResult, StandardFitResult, WorkflowError, fit_from_formula};
+use gam::{FitResult, StandardFitResult, fit_from_formula};
 use std::f64::consts::TAU;
 
 const MODELS: [(&str, &str); 12] = [

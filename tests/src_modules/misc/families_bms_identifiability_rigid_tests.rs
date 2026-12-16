@@ -115,7 +115,7 @@ fn default_test_family() -> BernoulliMarginalSlopeFamily {
         slope_design: empty_design,
         latent_measure: LatentMeasureKind::StandardNormal,
         gaussian_frailty_sd: None,
-        base_link: InverseLink::Standard(gam_spec::StandardLink::Probit),
+        base_link: InverseLink::Standard(gam_problem::StandardLink::Probit),
         score_warp: None,
         link_dev: None,
         policy: gam_runtime::resource::ResourcePolicy::default_library(),

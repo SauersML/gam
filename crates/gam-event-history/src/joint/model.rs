@@ -15,7 +15,7 @@ use super::data::{
 };
 use super::law::{JointLikelihood, JointSpecification, invalid};
 use crate::{EventHistoryError, MarkKind};
-use gam_model_api::saved_model::{
+use gam_problem::saved_model::{
     SavedModelError, read_saved_model_file, read_saved_model_text, saved_model_text,
     write_saved_model,
 };
@@ -378,7 +378,7 @@ mod tests {
     /// One JSON field as the shared envelope WRITES it, `"name":value`, taken
     /// from the writer rather than assumed.
     ///
-    /// `gam_model_api::saved_model` writes a document with
+    /// `gam_problem::saved_model` writes a document with
     /// `serde_json::to_string`, which is compact. The mutants below are text
     /// edits of that document, so each one has to be spelled the way the
     /// writer spells it; spelling them with a space after the colon made every
