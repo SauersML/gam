@@ -530,6 +530,13 @@ impl JeffreysHphiDriftBase {
             .get_or_init(|| InverseDividedDifferences::new(&self.evals, self.floor))
     }
 
+    /// `H_Φ` itself, the divided-difference curvature every derivative here differentiates.
+    pub fn curvature(&self) -> Array2<f64> {
+        let mut curvature = self.weighted_gram() * (-0.5 * self.gate_weight);
+        symmetrize_contiguous(&mut curvature);
+        curvature
+    }
+
     /// `aw_rows · a_rowsᵀ`, the Gram the gate's motion scales, formed on first use.
     fn weighted_gram(&self) -> &Array2<f64> {
         self.weighted_gram
@@ -1670,7 +1677,6 @@ impl JeffreysHphiDriftBase {
         }
         self.refuse_inverse_kernel_branch_boundary()?;
         let e = symmetric_basis_contraction(pert.view(), self.ambient_eigenbasis.view());
-        let rows = axes.rows;
         let (g_min, g_max) =
             conditioning_gate_weight_grad(self.evals[self.idx_min], self.evals[self.idx_max]);
         let min = e[[self.idx_min, self.idx_min]];
@@ -1683,11 +1689,11 @@ impl JeffreysHphiDriftBase {
         let floor_motion = floor_scale * max;
         let gate = g_min * min + g_max * max;
         let mut first = self.first_frechet_rows(&self.a_rows, &e, floor_motion);
-        first += &self.inverse_frechet_rows(&rows, &[], 0);
-        let raw = (first.dot(&self.a_rows.t()) + self.aw_rows.dot(&rows.t())) * -0.5;
+        first += &self.inverse_frechet_rows(&axes.rows, &[], 0);
+        let raw = (first.dot(&self.a_rows.t()) + self.aw_rows.dot(&axes.rows.t())) * -0.5;
         Ok(JeffreysDirectionFrame {
             e,
-            rows,
+            axes,
             first,
             raw,
             min,
@@ -1772,14 +1778,14 @@ impl JeffreysHphiDriftBase {
         if floor_uv != 0.0 {
             wuv.scaled_add(floor_uv, &self.inverse_frechet_rows(a, &[], 1));
         }
-        wuv += &self.first_frechet_rows(&v.rows, e, u.floor_motion);
-        wuv += &self.first_frechet_rows(&u.rows, f, v.floor_motion);
+        wuv += &self.first_frechet_rows(&v.axes.rows, e, u.floor_motion);
+        wuv += &self.first_frechet_rows(&u.axes.rows, f, v.floor_motion);
         wuv += &self.inverse_frechet_rows(auv, &[], 0);
         let w = &self.aw_rows;
         let raw = self.weighted_gram() * -0.5;
         let mut result = (wuv.dot(&a.t())
-            + u.first.dot(&v.rows.t())
-            + v.first.dot(&u.rows.t())
+            + u.first.dot(&v.axes.rows.t())
+            + v.first.dot(&u.axes.rows.t())
             + w.dot(&auv.t()))
             * (-0.5 * self.gate_weight);
         result.scaled_add(u.gate, &v.raw);
@@ -1870,8 +1876,8 @@ struct FrozenSecondDriftWeights {
 pub struct JeffreysDirectionFrame {
     /// Rotated information derivative `Uᵀ H[u] U`.
     e: Array2<f64>,
-    /// Rotated coefficient-axis derivatives `vec(Uᵀ H²[u,e_a] U)`.
-    rows: Array2<f64>,
+    /// `{D² H[u, e_a]}`.
+    axes: JeffreysRotatedAxes,
     /// First Fréchet rows of the capped inverse along `u`, floor motion included.
     first: Array2<f64>,
     /// `D H_Φ_raw[u]` before the gate weight.
@@ -1880,6 +1886,12 @@ pub struct JeffreysDirectionFrame {
     max: f64,
     floor_motion: f64,
     gate: f64,
+}
+
+impl JeffreysDirectionFrame {
+    pub fn axes(&self) -> &JeffreysRotatedAxes {
+        &self.axes
+    }
 }
 
 #[cfg(test)]
@@ -2043,7 +2055,16 @@ mod tests {
                     &base.rotate_axis_rows(&au).unwrap(),
                 )
                 .unwrap();
-            let score = base.explicit_score_pair(&e, &f, &ef, &au, &av, &auv).unwrap();
+            let score = base
+                .explicit_score_pair(
+                    &e,
+                    &f,
+                    &ef,
+                    &base.rotate_axes(&au).unwrap(),
+                    &base.rotate_axes(&av).unwrap(),
+                    &base.rotate_axes(&auv).unwrap(),
+                )
+                .unwrap();
             for axis in 0..3 {
                 let at = |t: f64| joint_jeffreys_phi_explicit_param_second_derivative(
                     (&h + &axes[axis]*t).view(), z.view(),

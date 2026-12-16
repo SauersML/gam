@@ -1152,7 +1152,7 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
             }
             // EXPLICIT Firth VALUE ψ-derivative context (gam#1607). The outer LAML
             // cost folds `−Φ(β̂)` where `Φ = ½ log|Z_Jᵀ H_info Z_J|₊` (gated). The
-            // hypercoord reference path (`build_psi_hyper_coords`, whose `coord.a`
+            // hypercoord reference path (`PsiCalculus`, whose `coord.a`
             // this batched `objective_theta[idx]` must match) subtracts the explicit
             // ψ-derivative `−∂_ψΦ` per axis; this batched override dropped it,
             // leaving the ψ objective term short by the full Firth value motion.
@@ -1280,7 +1280,7 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
                     rhs_block += &s_psi_beta_local;
                 }
                 // EXPLICIT Firth Hessian β-COUPLING `−∂_β∂_ψΦ` (gam#1607), mirroring
-                // the hypercoord reference (`build_psi_hyper_coords`, `g[a] -= ...`).
+                // the hypercoord reference (`PsiCalculus`, `g[a] -= ...`).
                 // The outer mode-response uses the coord score `g_ψ = ∂_β∂_ψV|_β`;
                 // the Firth value `−Φ(β̂)` contributes `−∂_β∂_ψΦ` to it (β̂ moves with
                 // ψ as the length-scale reshapes the design). Dropping it left the
@@ -3914,7 +3914,7 @@ impl BernoulliMarginalSlopeExactNewtonJointPsiWorkspace {
         // Prime the per-row uncontracted third-derivative tensor at workspace
         // construction (rigid path only). The build runs at top-level rayon
         // here, so the parallel row pass uses all cores. If we instead let
-        // it run lazily inside `build_psi_hyper_coords` axis calls, those
+        // it run lazily inside `PsiCalculus` axis calls, those
         // calls are themselves at top level — so leaving lazy would also be
         // parallel — but priming here lifts the first-axis cost out of the
         // workspace's `first_order_terms` measurement. The warm-up writes the

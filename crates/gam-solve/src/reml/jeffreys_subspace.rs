@@ -4470,8 +4470,7 @@ impl JeffreysHphiDriftBase {
 ///
 /// This is the single-perturbation entry point used by the explicit-ρ-derivative
 /// path; it prepares a [`JeffreysHphiDriftBase`] and applies one perturbation.
-/// The batched mode-response drift instead prepares the base ONCE and applies it
-/// across every direction (see `custom_family_outer_jeffreys_hphi_drift_batched`).
+/// A caller with many directions prepares the base once and applies it to each.
 pub fn joint_jeffreys_hphi_perturbation_derivative<BaseFn, PertFn>(
     h_joint: ArrayView2<'_, f64>,
     z_j: ArrayView2<'_, f64>,
@@ -5719,7 +5718,7 @@ mod tests {
     /// difference_below_floor` grades the test-only per-direction oracle, not
     /// `JeffreysHphiDriftBase::perturbation_derivative_batched_axes` — the object
     /// the outer LAML gradient actually folds through
-    /// `JeffreysHphiAwareJointDerivatives`. And it plants `H(β) = H₀ + β₀A₀`, for
+    /// `JeffreysAwareJointDerivatives`. And it plants `H(β) = H₀ + β₀A₀`, for
     /// which `H²dot[δ, e_a] ≡ 0`: the entire second-directional half of the drift
     /// is multiplied by zero, so a defect there passes. Every real family has a
     /// non-zero `H²dot` — a row-streamed information is quadratic in β at least.

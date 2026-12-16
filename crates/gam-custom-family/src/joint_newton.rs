@@ -792,7 +792,7 @@ pub fn custom_family_outer_hessian_absence<F: CustomFamily + ?Sized>(
     //
     // An armed Jeffreys term is part of that calculus: its exact outer Hessian
     // needs the family's third information derivative for the mode-response
-    // completion and the mixed H_Φ drift (`custom_family_outer_jeffreys_hphi_drift_batched`).
+    // completion and the mixed H_Φ drift (`JeffreysCalculus`).
     // Without it no exact curvature exists, and declaring one made every seed
     // evaluation refuse at the completion instead of searching first-order.
     if !options.use_outer_hessian {

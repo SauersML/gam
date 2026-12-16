@@ -740,7 +740,7 @@ pub(super) struct BernoulliMarginalSlopeExactEvalCache {
     /// caller did not opt in to materialization.
     pub(super) row_primary_hessians: RowPrimaryEvalCache,
     /// Per-row uncontracted third-derivative tensor in the rigid path,
-    /// lazily built on first access. The `build_psi_hyper_coords` row pass
+    /// lazily built on first access. The `PsiCalculus` row pass
     /// hits `rigid_row_third_contracted` once per (row, ψ-axis) — 32× per
     /// row at large-scale shape — but the per-row jet is axis-invariant. This
     /// cache lets the closed-form third-derivative tensor

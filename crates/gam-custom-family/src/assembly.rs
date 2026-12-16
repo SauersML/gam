@@ -837,8 +837,29 @@ pub fn set_completion_curvature_ablation(term: Option<CompletionCurvatureAblatio
     );
 }
 
-fn completion_curvature_ablated(term: CompletionCurvatureAblation) -> bool {
+pub(crate) fn completion_curvature_ablated(term: CompletionCurvatureAblation) -> bool {
     COMPLETION_CURVATURE_ABLATION.load(std::sync::atomic::Ordering::SeqCst) == term.code()
+}
+
+/// Whether the criterion's log-determinant is the projected one, `½ log|Zᵀ M Z|₊` on the inner
+/// mode's active face (`Z = I` when no row is active).
+///
+/// Where the constrained Laplace term prices the criterion, its log-determinant is taken on
+/// `Λ = M + AᵀT̃A`, which is positive definite at a strict cone minimum. A kept-spectrum projected
+/// determinant beside it would be a second rule for the same quantity, one whose penalty-rank
+/// floor dropped `M`'s material negative eigenvalues (gam#2765, gam#3303).
+pub(crate) fn criterion_is_projected(
+    inner: &BlockwiseInnerResult,
+    project_hessian_logdet: bool,
+    include_logdet_h: bool,
+    include_logdet_s: bool,
+    pseudo_logdet_mode: PseudoLogdetMode,
+) -> bool {
+    project_hessian_logdet
+        && include_logdet_h
+        && include_logdet_s
+        && pseudo_logdet_mode == PseudoLogdetMode::Smooth
+        && inner.cone_normalizer.is_none()
 }
 
 pub(crate) fn joint_outer_evaluate(
@@ -853,45 +874,13 @@ pub(crate) fn joint_outer_evaluate(
     include_logdet_h: bool,
     include_logdet_s: bool,
     project_hessian_logdet: bool,
-    // Whether an explicit ψ coordinate of this evaluation moves the Jeffreys
-    // completion (gam#2930). A property of the family and its hyper layout, the
-    // same for every `eval_mode`: see `completion_priced` below.
-    completion_moves_with_psi: bool,
     eval_mode: EvalMode,
     options: &BlockwiseFitOptions,
     rho_prior: gam_problem::RhoPrior,
     pseudo_logdet_mode: PseudoLogdetMode,
     ext_bundle: Option<ExtCoordBundle>,
     first_order_trace_skip: Option<Array1<f64>>,
-    // Universal under-identification robustness (always armed when the family can
-    // expose an exact joint Hessian). The
-    // outer REML logdet AND its trace derivatives must run on the same
-    // Jeffreys-augmented Hessian `H + S_λ + H_Φ` the inner Newton converged on,
-    // or the LAML value and its analytic gradient describe different objectives.
-    // Folding `H_Φ` into the operator's matvec augments the inverse/logdet, but is
-    // NOT by itself sufficient: `H_Φ` depends on ρ THROUGH β̂, so the trace
-    // contraction also needs its mode-response drift `D_β H_Φ[v_k]` — supplied
-    // separately via `jeffreys_hphi_drift` and folded into the first-order trace
-    // by `JeffreysHphiAwareJointDerivatives`. `None` means this evaluation has
-    // no active Jeffreys curvature (empty system, unavailable exact derivatives,
-    // or the conditioning gate proved the term zero), not a user-selected
-    // robustness-off mode.
-    // Gated Jeffreys VALUE `Φ(β̂)` paired with the divided-difference curvature
-    // `H_Φ` and its (optional) second-order completion, all from the same term
-    // evaluation. The value is folded into the LAML cost (`cost −= Φ`) so the
-    // outer criterion is the Laplace approximation of the SAME Firth-augmented
-    // objective the inner Newton converged on. The completion is folded into
-    // the mode-response operator, and into the criterion when the family
-    // supplies its β-drifts (see `custom_family_outer_jeffreys_hphi`) (gam#979,
-    // gam#2894).
-    robust_jeffreys_phi_hphi: Option<(f64, Array2<f64>, Option<Array2<f64>>)>,
-    // Companion mode-response drift `D_β H_Φ[δβ]` for the outer gradient's trace
-    // identity. `Some` exactly when `robust_jeffreys_phi_hphi` is `Some` (same
-    // under-identified span); installing it wraps the derivative provider so the
-    // first-order trace gains the `½ tr[(H+S_λ+H_Φ)⁻¹ D_β H_Φ[v_k]]` term that
-    // makes the analytic gradient match the augmented objective. `None` ⇒ the
-    // provider is used unwrapped.
-    jeffreys_hphi_drift: Option<JeffreysHphiDriftBatchFn>,
+    jeffreys: Option<JeffreysCriterion>,
 ) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
     let LikelihoodCurvature {
         hessian: h_joint_unpen,
@@ -900,205 +889,29 @@ pub(crate) fn joint_outer_evaluate(
         ..
     } = likelihood;
     let total = beta_flat.len();
-    let (robust_jeffreys_phi, robust_jeffreys_hphi, robust_jeffreys_completion): (
-        Option<f64>,
-        Option<Array2<f64>>,
-        Option<Array2<f64>>,
-    ) = match robust_jeffreys_phi_hphi {
-        Some((phi, hphi, completion)) => (Some(phi), Some(hphi), completion),
-        None => (None, None, None),
-    };
-    // Mode-response operator curvature: the divided-difference `H_Φ` PLUS its
-    // second-order completion when available — the TRUE Hessian of the
-    // Φ-augmented inner objective, which is what `v_k = ∂β̂/∂ρ_k` solves
-    // against. The logdet VALUE and its trace kernel keep the bare `H_Φ`
-    // unless the projected criterion prices the completion together with its
-    // β-drifts (gam#2894); see `custom_family_outer_jeffreys_hphi`.
-    //
-    // #2765: the log-determinant operator must NEVER carry a term whose drift
-    // the gradient cannot produce — on ANY route, not merely on the routes that
-    // happen to hand the scalar to a different object.
-    //
-    // The completion was folded into `hessian_op` whenever the projected-logdet
-    // route was going to own the value and the traces, on the reasoning that
-    // the operator is then used only for solves and its `logdet()` cancels
-    // exactly against `projected_logdet − hessian_op.logdet()`. That reasoning
-    // is sound and it is also a PRECONDITION a downstream lane can invalidate,
-    // which is what happens on an active inequality face: the tangent-projected
-    // evaluator drops the projected kernel (correctly — a p-space subspace
-    // kernel does not act on an m-dimensional face) and takes its determinant
-    // from `hessian_op`'s dense assembly directly. The completion is then in
-    // the VALUE with nothing to differentiate it, and the outer gradient is
-    // short by `½tr(K · D_β[completion][v])` — a third directional derivative
-    // no family exposes, so the term is not merely missing but unobtainable.
-    // Measured on #2765 as the residual `logdet_h` gap after the correction
-    // pairing was fixed: 4.4% on both ρ coordinates, identical to four digits,
-    // and linear in `v` exactly as `D_β[·][v]` must be.
-    //
-    // So the completion goes to the IFT operator unconditionally, which is the
-    // #2612 separation applied as an invariant instead of as a route-dependent
-    // convenience. `hessian_op` is the value/trace object everywhere, and no
-    // later lane can make it one by surprise.
-
-    // The IFT operator differentiates the SELECTED INNER STATIONARITY system.
-    // Its curvature is therefore the complete coefficient Hessian
-    //
-    //     M_true = H + S_λ + H_Φ + completion,
-    //
-    // not the divided-difference `H_Φ` used by the deliberately distinct
-    // projected-logdet value/trace kernel. Whether `H_Φ + completion` is PSD
-    // in isolation is irrelevant: an additive component of a valid Hessian may
-    // be indefinite, and replacing it because of that changes `dβ̂/dθ`.
-    // gam#2460 measured exactly that desynchronization on the selected Matérn
-    // profile (6.0% / 22.1% coefficient-response error). The full penalized
-    // operator below is the object whose solve decides the mode response.
-    //
-    // When no projected logdet owns the scalar criterion, `hessian_op` remains
-    // the value/trace object and completion stays out: introducing it there
-    // without its third-order drift would define a different scalar. Under the
-    // projected route, however, the scalar and IFT kernels are already separate,
-    // so every available completion belongs in the IFT operator unconditionally.
-    let robust_jeffreys_hphi_for_operator: Option<Array2<f64>> = robust_jeffreys_hphi.clone();
-    // Pre-scale the outer-REML Jeffreys curvature into the same rescaled space as
-    // the penalties so the projected-logdet path and the operator agree. `None`
-    // (flag OFF / no under-identified span) keeps the released outer REML exact.
-    let scaled_robust_jeffreys_hphi: Option<Array2<f64>> = robust_jeffreys_hphi
-        .as_ref()
-        .map(|hphi| hphi.mapv(|value| rho_curvature_scale * value));
-
-    // gam#2894 (option A). The projected route owns the scalar criterion and its traces, so
-    // it prices `½·log|Zᵀ M Z|₊` on the inner mode's active face (`Z = I` when no row is
-    // active). `M` carries the complete Jeffreys curvature `H_Φ + completion` when the family
-    // supplies the completion's β-drifts, so the value, its traces and the mode response all
-    // read `M_true`.
-    //
-    // gam#2930: that holds in every eval mode, whether or not a ψ coordinate moves the
-    // completion. The rule it replaces kept `M_DD` where ψ moved the completion and read that
-    // from whether this call had built the ψ completion action, which only a Hessian request
-    // does: value screening and gradients priced `M_true`, the outer Hessian `M_DD`, and seed
-    // validation refused every covariate-bearing constant-slope survival fit. `M_DD` is also
-    // the curvature whose smallest eigenvalue crosses zero near survival optima (#2894). A
-    // gradient of the `M_true` criterion adds the completion's explicit derivative
-    // `∂C/∂ψ|_β` to each ψ coordinate's drift below. Its ψψ and ρψ curvature adds
-    // `∂²C/∂ψ∂ψ|_β` to each ψ pair's drift and `∂_ψ D_β C[v]` to the fixed-drift derivative where
-    // the workspace contracts every ψ-moved trace Hessian; elsewhere a Hessian request on such a
-    // criterion is refused, and the fit declares no outer Hessian.
-    // gam#2765: where the constrained Laplace term prices the criterion, its log-determinant is
-    // taken on Λ = M + AᵀT̃A, which is positive definite and of full rank at a strict cone
-    // minimum. A kept-spectrum projected determinant beside it would be a SECOND rule for the
-    // same quantity — the rule whose penalty-rank floor silently dropped `M`'s material negative
-    // eigenvalues (gam#3303) — so it is off wherever the term is on, exactly as `face_tangent` is.
-    let projected_criterion = project_hessian_logdet
-        && include_logdet_h
-        && include_logdet_s
-        && pseudo_logdet_mode == PseudoLogdetMode::Smooth
-        && inner.cone_normalizer.is_none();
-    let completion_priced = projected_criterion
-        && robust_jeffreys_completion.is_some()
-        && jeffreys_hphi_drift.as_ref().is_some_and(|drift| {
-            drift.completion_first.is_some() && drift.completion_second.is_some()
-        });
-    let mut ext_bundle = ext_bundle;
-    let mut completion_psi_partials: Vec<Array2<f64>> = Vec::new();
-    if completion_priced && completion_moves_with_psi {
-        let curvature_served = ext_bundle.as_ref().is_some_and(|bundle| {
-            bundle.completion_psi_pair.is_some() && bundle.completion_beta_psi.is_some()
-        });
-        if eval_mode == EvalMode::ValueGradientHessian && !curvature_served {
-            return Err(CustomFamilyError::UnsupportedConfiguration {
-                reason: "the outer Hessian of a criterion that prices a psi-moving Jeffreys \
-                         completion needs the completion's second psi partial and its mixed \
-                         psi-beta drift, which this frame's workspace does not contract (gam#2930)"
-                    .to_string(),
-            });
-        }
-        if let Some(bundle) = ext_bundle.as_mut() {
-            let completion_psi_partial = bundle.completion_psi_partial.clone().ok_or_else(|| {
-                CustomFamilyError::trial_point(
-                    "a criterion that prices a psi-moving Jeffreys completion requires the \
-                     completion's explicit psi derivative (gam#2930)",
-                )
-            })?;
-            for (psi, coord) in bundle.coords.iter_mut().enumerate() {
-                let partial = completion_psi_partial(psi)?;
-                if partial.dim() != (total, total) {
-                    return Err(CustomFamilyError::trial_point(format!(
-                        "the Jeffreys completion's psi partial for axis {psi} has shape {:?}, \
-                         expected ({total}, {total}) (gam#2930)",
-                        partial.dim()
-                    )));
-                }
-                let partial = (&partial + &partial.t()).mapv(|value| 0.5 * value);
-                match coord.drift.dense.as_mut() {
-                    Some(dense) => *dense += &partial,
-                    None => coord.drift.dense = Some(partial.clone()),
-                }
-                completion_psi_partials.push(partial);
-            }
-            if eval_mode == EvalMode::ValueGradientHessian
-                && let (Some(pair), Some(beta_psi)) = (
-                    bundle.completion_psi_pair.clone(),
-                    bundle.completion_beta_psi.clone(),
-                )
-            {
-                if !completion_curvature_ablated(CompletionCurvatureAblation::PsiPair)
-                    && let Some(inner_pair) = bundle.ext_ext_fn.take()
-                {
-                    bundle.ext_ext_fn = Some(Box::new(move |psi_i: usize, psi_j: usize| {
-                        let mut pair_terms = inner_pair(psi_i, psi_j)?;
-                        let completion = pair(psi_i, psi_j)?;
-                        let completion = (&completion + &completion.t()).mapv(|value| 0.5 * value);
-                        if pair_terms.b_mat.dim() == completion.dim() {
-                            pair_terms.b_mat += &completion;
-                        } else {
-                            pair_terms.b_operator = Some(Arc::new(CompositeHyperOperator {
-                                dim_hint: completion.nrows(),
-                                dense: Some(completion),
-                                operators: pair_terms.b_operator.into_iter().collect(),
-                            }));
-                        }
-                        Ok(pair_terms)
-                    })
-                        as Box<
-                            dyn Fn(usize, usize) -> Result<HyperCoordPair, CustomFamilyError>
-                                + Send
-                                + Sync,
-                        >);
-                }
-                if !completion_curvature_ablated(CompletionCurvatureAblation::BetaPsi) {
-                    let inner_drift = bundle.drift_fn.take();
-                    bundle.drift_fn = Some(Box::new(move |psi: usize, direction: &Array1<f64>| {
-                        let completion = beta_psi(psi, direction).map_err(|error| error.to_string())?;
-                        let inner = match inner_drift.as_ref() {
-                            Some(drift) => drift(psi, direction)?,
-                            None => None,
-                        };
-                        Ok(Some(match inner {
-                            Some(DriftDerivResult::Dense(matrix)) => DriftDerivResult::Dense(matrix + completion),
-                            Some(DriftDerivResult::Operator(operator)) => {
-                                DriftDerivResult::Operator(Arc::new(CompositeHyperOperator {
-                                    dim_hint: completion.nrows(),
-                                    dense: Some(completion),
-                                    operators: vec![operator],
-                                }))
-                            }
-                            None => DriftDerivResult::Dense(completion),
-                        }))
-                    }) as FixedDriftDerivFn);
-                }
-                // The direction-contracted ψψ hook carries no completion terms, so the per-pair
-                // assembly above owns this criterion's ψψ curvature.
-                bundle.contracted_psi_fn = None;
-            }
-        }
+    // Two operators read the Jeffreys term (gam#979, #2612). The mode response `∂β̂/∂ρ_k` is a
+    // property of the stationarity system the inner Newton solved, so it is always solved on the
+    // complete coefficient Hessian `H + S_λ + H_Φ + C`. The log-determinant, its trace kernel and
+    // the drifts that move them are one object: the same Hessian where the family supplies the
+    // completion's derivatives and the projected route prices it (gam#2894), and `H + S_λ + H_Φ`,
+    // whose drift is exact, elsewhere (#2765).
+    let curvature = jeffreys.as_ref().map(|jeffreys| &jeffreys.curvature);
+    let complete_curvature = jeffreys.as_ref().and_then(|jeffreys| {
+        let completion = jeffreys.completion.as_ref()?;
+        Some(&jeffreys.curvature + completion)
+    });
+    let projected_criterion = criterion_is_projected(
+        inner,
+        project_hessian_logdet,
+        include_logdet_h,
+        include_logdet_s,
+        pseudo_logdet_mode,
+    );
+    let scaled_criterion_jeffreys = match jeffreys.as_ref() {
+        Some(jeffreys) if jeffreys.completion_priced => complete_curvature.as_ref(),
+        _ => curvature,
     }
-    let scaled_criterion_jeffreys: Option<Array2<f64>> =
-        match (robust_jeffreys_hphi.as_ref(), robust_jeffreys_completion.as_ref()) {
-            (Some(hphi), Some(completion)) if completion_priced => {
-                Some((hphi + completion).mapv(|value| rho_curvature_scale * value))
-            }
-            _ => scaled_robust_jeffreys_hphi,
-        };
+    .map(|curvature| curvature * rho_curvature_scale);
     // gam#2765: a mode whose constraints the constrained Laplace term integrates prices its
     // log-determinant over the full space, and the term carries the truncation; a face
     // determinant would drop the pinned directions a second time.
@@ -1108,28 +921,19 @@ pub(crate) fn joint_outer_evaluate(
         criterion_face_tangent(inner)?
     };
 
-    // Install the Jeffreys-`H_Φ` mode-response drift on top of the likelihood
-    // drift whenever the Jeffreys term is active. This is the term that makes the
-    // analytic outer gradient match the augmented objective `½ log|H+S_λ+H_Φ|`;
-    // without it the gradient omits `D_β H_Φ[v_k]` and the line search / KKT
-    // certification drifts in exactly the near-separating regime this machinery
-    // exists for. `None` ⇒ provider used unwrapped (byte-identical released path).
-    let provider_box: Box<dyn HessianDerivativeProvider + '_> = match jeffreys_hphi_drift {
-        Some(mut drift) => {
-            if !completion_priced {
-                drift.completion_first = None;
-                drift.completion_second = None;
-            }
-            drift.completion_psi = ext_bundle.as_ref().and_then(|bundle| bundle.completion_psi.clone());
-            drift.response_scale = rho_curvature_scale;
-            // gam#2765: without a completion the stationarity operator is the log-determinant
-            // operator, so no right-hand-side correction exists.
-            drift.completion_present = robust_jeffreys_completion.is_some();
-            Box::new(JeffreysHphiAwareJointDerivatives::new(
-            Box::new(drifts),
-            drift,
-            total,
-        ))},
+    let provider_box: Box<dyn HessianDerivativeProvider + '_> = match jeffreys
+        .as_ref()
+        .and_then(|jeffreys| Some((jeffreys.drifts.clone()?, jeffreys.completion_priced)))
+    {
+        Some((jeffreys_drifts, completion_priced)) => Box::new(JeffreysAwareJointDerivatives {
+            inner: Box::new(drifts),
+            jeffreys: CriterionJeffreysDrifts {
+                drifts: jeffreys_drifts,
+                completion_priced,
+                scale: rho_curvature_scale,
+            },
+            p: total,
+        }),
         None => Box::new(drifts),
     };
 
@@ -1209,44 +1013,11 @@ pub(crate) fn joint_outer_evaluate(
         assembled_joint_operator(j_for_traces, pseudo_logdet_mode)
     };
 
-    let hessian_op = assemble_operator(robust_jeffreys_hphi_for_operator.as_ref())?;
-
-    // THE IFT OPERATOR IS NOT THE LOGDET OPERATOR (#2612).
-    //
-    // `v_k = ∂β̂/∂ρ_k` is a property of the inner stationarity system, so it
-    // solves against `M_true = H + S_λ + H_Φ + completion` — the exact Hessian
-    // of the Φ-augmented objective the inner Newton converged on. The logdet
-    // VALUE and its trace kernel must instead share ONE object whose β-drift the
-    // provider supplies: `M_true` on the active face when the family supplies the
-    // completion's drifts (gam#2894), and the divided-difference
-    // `M_DD = H + S_λ + H_Φ` otherwise.
-    //
-    // Under the projected/`Smooth` route those two roles are ALREADY separate —
-    // the projected kernel owns the value and the traces, so `hessian_op` is
-    // free to carry the completion, which is what `completion_in_operator`
-    // arranges. Under every other route (`PseudoLogdetMode::PositiveDefinite`,
-    // which is what the multinomial declares) `hessian_op` is the value/trace
-    // object, so the completion cannot go into it — and before this the mode
-    // response silently borrowed that same object and solved on `M_DD`.
-    //
-    // `v_k` reaches the outer gradient through the drift trace
-    // `½ tr(M_DD⁻¹ D_β M_DD[v_k])`, so a `v_k` from the wrong operator makes the
-    // analytic gradient the derivative of a DIFFERENT function than the value —
-    // measured on the penguins arm as up to 150% relative error with the sign
-    // wrong on three coordinates, which is what dropped the Jeffreys-armed refit
-    // into `line_search=StepSizeTooSmall` and refused the fit.
-    //
-    // So build the second object when, and only when, the completion exists and
-    // is not already in `hessian_op`. `None` everywhere else keeps every other
-    // family and every clean fit byte-identical: no completion (or no Jeffreys
-    // term at all) means `M_true == M_DD` and there is nothing to separate.
-    let mode_response_op: Option<Arc<dyn HessianFactorization>> = match (
-        robust_jeffreys_hphi.as_ref(),
-        robust_jeffreys_completion.as_ref(),
-    ) {
-        (Some(hphi), Some(completion)) => Some(assemble_operator(Some(&(hphi + completion)))?),
-        _ => None,
-    };
+    let hessian_op = assemble_operator(curvature)?;
+    let mode_response_op = complete_curvature
+        .as_ref()
+        .map(|curvature| assemble_operator(Some(curvature)))
+        .transpose()?;
 
     // The pseudo-log-determinant this route installs and the kernel that
     // differentiates it are ONE object (#2765): the correction rides on the
@@ -1277,15 +1048,6 @@ pub(crate) fn joint_outer_evaluate(
     } else {
         None
     };
-    if let Some(kernel) = penalty_subspace_trace.as_ref() {
-        for (psi, partial) in completion_psi_partials.iter().enumerate() {
-            log::debug!(
-                "[2930-COMPLETION-PSI] psi={psi} half_trace={:.6e}",
-                0.5 * rho_curvature_scale * kernel.trace_projected_logdet(partial)
-            );
-        }
-    }
-
     // gam#1587/#561: `unified_joint_cost_gradient` appends one coordinate per
     // full-width joint penalty (the centered `M⊗S_t` multinomial penalty) AFTER
     // the per-block ρ coordinates — the returned gradient/Hessian have length
@@ -1392,7 +1154,7 @@ pub(crate) fn joint_outer_evaluate(
             } else {
                 first_order_trace_skip
             },
-            robust_jeffreys_phi,
+            jeffreys.as_ref().map(|jeffreys| jeffreys.value),
         )?;
     if !objective.is_finite() {
         log::debug!(

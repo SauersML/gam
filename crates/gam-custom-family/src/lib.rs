@@ -15,8 +15,10 @@
 //! - `outer_objective`  — the outer (ρ) objective and inner-fit driver.
 //! - `assembly`, `inner_blockwise_fit`, `joint_derivatives`, `warm_start`
 //!   — the #1145 split of `outer_objective`.
-//! - `psi_hyper`        — ψ `HyperCoord` construction + hyper-objective eval.
+//! - `psi_calculus`     — the ψ coordinates of one outer evaluation and their pairs.
+//! - `psi_hyper`        — the hyper-objective over ρ and ψ.
 //! - `jeffreys`         — the Jeffreys-prior contribution to the joint objective.
+//! - `jeffreys_calculus` — the derivatives of its curvature the outer criterion reads.
 //! - `covariance`       — joint covariance/geometry + stationarity/KKT residuals.
 //! - `fit`              — the public fit entry points + result assembly.
 //! - `penalty_labels`   — penalty-label layout + labeled log-λ (de)aggregation.
@@ -153,12 +155,14 @@ mod fit_result;
 mod inner_blockwise_fit;
 mod jeffreys;
 mod jeffreys_arming;
+mod jeffreys_calculus;
 mod joint_derivatives;
 mod joint_newton;
 mod mode_selection;
 mod outer_objective;
 mod outer_search;
 mod penalty_labels;
+mod psi_calculus;
 mod psi_design;
 mod psi_hyper;
 mod rho_domain;
@@ -189,6 +193,7 @@ pub use jeffreys_arming::{
     fit_custom_family_arming_on_evidence_with_rho_prior,
 };
 pub(crate) use jeffreys::*;
+pub(crate) use jeffreys_calculus::*;
 pub(crate) use joint_derivatives::*;
 pub use joint_newton::*;
 pub(crate) use mode_selection::*;
@@ -201,6 +206,7 @@ pub(crate) use penalty_labels::*;
 // `gam_custom_family::*` (and thence `crate::custom_family::*` in
 // gam-models via the facade glob).
 pub use self::psi_design::*;
+pub(crate) use psi_calculus::*;
 pub use psi_hyper::*;
 pub use rho_domain::*;
 pub use warm_start::*;

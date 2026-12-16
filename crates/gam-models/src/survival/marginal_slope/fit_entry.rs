@@ -2102,7 +2102,7 @@ pub(crate) fn fit_survival_marginal_slope_terms_impl(
         //
         // An exact outer Hessian over ψ reads `second_order_terms` for every ψ pair and, while the
         // Jeffreys objective is armed, the ψ-mixed third information derivatives
-        // (`prepare_explicit_jeffreys_curvature_drifts`). The pairs are installed among design,
+        // (`JeffreysCalculus`). The pairs are installed among design,
         // baseline-chart and learned log-σ axes, and between a chart and a design axis only through
         // the FLEX family program. The third derivatives have closed forms on the rigid frame for
         // design and chart axes but not for a learned log σ (gam#2765), and through the ζ
@@ -2117,8 +2117,8 @@ pub(crate) fn fit_survival_marginal_slope_terms_impl(
         // the gradient everywhere. Its ψψ and ρψ curvature is served where the rigid frame contracts
         // every ψ-moved trace Hessian in one pass, which covers baseline-chart and design axes on a
         // time-constant slope; any other such θ declares no curvature.
-        let completion_moves_with_psi = initial_family.jeffreys_completion_outer_derivatives().is_some()
-            && initial_family.joint_jeffreys_information_depends_on_psi();
+        let completion_moves_with_psi =
+            initial_family.jeffreys_completion_outer_derivatives().is_some();
         let psi_moves_priced_completion =
             initial_family.joint_jeffreys_term_required() && completion_moves_with_psi;
         // gam#2945: a learned log σ moves the priced completion too, and the completion's explicit σ

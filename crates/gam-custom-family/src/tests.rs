@@ -5,6 +5,52 @@
 use super::*;
 use crate::test_support::outerobjectivegradienthessian_labeled;
 
+/// The ψ coordinates of `family` on the row measures given, with its Jeffreys term where it has
+/// one, and their callbacks with `second_order`.
+fn psi_coordinates<F: CustomFamily + Clone + Send + Sync + 'static>(
+    family: &F,
+    states: &[ParameterBlockState],
+    specs: &[ParameterBlockSpec],
+    layout: CustomFamilyHyperLayout,
+    likelihood: Arc<dyn ExactNewtonJointPsiWorkspace>,
+    jeffreys_rows: JeffreysPsiWorkspace,
+    second_order: bool,
+) -> Result<ExtCoordBundle, CustomFamilyError> {
+    let jeffreys = OuterJeffreys::at(family, states, specs, &block_param_ranges(specs))?
+        .and_then(|jeffreys| jeffreys.calculus);
+    PsiCalculus::with_workspace(
+        family,
+        states,
+        specs,
+        &Arc::new(layout),
+        &vec![Array1::zeros(0); specs.len()],
+        None,
+        Some(likelihood),
+        jeffreys_rows,
+        jeffreys.as_ref(),
+        false,
+        second_order,
+    )
+}
+
+/// A family that leaves every ψ term to its workspace.
+#[derive(Clone)]
+struct WorkspaceOnlyFamily;
+
+impl CustomFamily for WorkspaceOnlyFamily {
+    fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
+        assert_states_finite(block_states, "workspace-only family evaluate");
+        Ok(FamilyEvaluation {
+            log_likelihood: 0.0,
+            blockworking_sets: vec![],
+        })
+    }
+
+    fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
+        true
+    }
+}
+
 pub(crate) fn test_design_hyper_layout(
     design_derivative_blocks: Vec<Vec<CustomFamilyBlockPsiDerivative>>,
 ) -> CustomFamilyHyperLayout {
@@ -635,12 +681,10 @@ pub(crate) fn joint_outer_gradient_uses_projected_trace_for_rank_deficient_penal
         true,
         true,
         true,
-        false,
         EvalMode::ValueAndGradient,
         &options,
         gam_problem::RhoPrior::Flat,
         PseudoLogdetMode::Smooth,
-        None,
         None,
         None,
         None,
@@ -659,12 +703,10 @@ pub(crate) fn joint_outer_gradient_uses_projected_trace_for_rank_deficient_penal
         true,
         true,
         false,
-        false,
         EvalMode::ValueAndGradient,
         &options,
         gam_problem::RhoPrior::Flat,
         PseudoLogdetMode::Smooth,
-        None,
         None,
         None,
         None,
@@ -787,12 +829,10 @@ pub(crate) fn joint_outer_gradient_projected_trace_drops_joint_null() {
         true,
         true,
         true,
-        false,
         EvalMode::ValueAndGradient,
         &options,
         gam_problem::RhoPrior::Flat,
         PseudoLogdetMode::Smooth,
-        None,
         None,
         None,
         None,
@@ -915,12 +955,10 @@ pub(crate) fn large_scale_rho_scan_joint_outer_evaluate_is_projection_invariant(
             true,
             true,
             true,
-            false,
             EvalMode::ValueAndGradient,
             &options,
             gam_problem::RhoPrior::Flat,
             PseudoLogdetMode::Smooth,
-            None,
             None,
             None,
             None,
@@ -940,12 +978,10 @@ pub(crate) fn large_scale_rho_scan_joint_outer_evaluate_is_projection_invariant(
             true,
             true,
             false,
-            false,
             EvalMode::ValueAndGradient,
             &options,
             gam_problem::RhoPrior::Flat,
             PseudoLogdetMode::Smooth,
-            None,
             None,
             None,
             None,
@@ -1265,12 +1301,10 @@ pub(crate) fn large_scale_multiblock_outer_gradient_with_realistic_drift_is_boun
         true,
         true,
         true,
-        false,
         EvalMode::ValueAndGradient,
         &options,
         gam_problem::RhoPrior::Flat,
         PseudoLogdetMode::Smooth,
-        None,
         None,
         None,
         None,
@@ -2750,20 +2784,17 @@ pub(crate) fn workspace_first_order_terms_are_single_authority_without_direct_re
     let layout = CustomFamilyHyperLayout::new(vec![Vec::new()], vec![0], array![0.0])
         .expect("one explicit family axis");
 
-    let coords = build_psi_hyper_coords(
+    let coords = psi_coordinates(
         &family,
         &[state],
         &[spec],
-        &layout,
-        &array![0.0],
-        &[],
-        &[0],
-        None,
-        true,
-        Some(Arc::new(AuthoritativeWorkspace)),
-        &JeffreysPsiWorkspace::Likelihood,
+        layout,
+        Arc::new(AuthoritativeWorkspace),
+        JeffreysPsiWorkspace::Likelihood,
+        false,
     )
-    .expect("workspace-owned first-order coordinate");
+    .expect("workspace-owned first-order coordinate")
+    .coords;
 
     assert_eq!(coords.len(), 1);
     assert_eq!(coords[0].a.to_bits(), 2.0_f64.to_bits());
@@ -2819,6 +2850,18 @@ pub(crate) fn jeffreys_psi_mixed_geometry_preserves_workspace_authority() {
             assert_specs_consistent(specs, "workspace-Jeffreys information drift");
             assert_eq!(direction.len(), 1);
             Ok(Some(array![[0.0]]))
+        }
+
+        /// The information is linear in β.
+        fn joint_jeffreys_information_contracted_trace_hessian_with_specs(
+            &self,
+            block_states: &[ParameterBlockState],
+            specs: &[ParameterBlockSpec],
+            weight: &Array2<f64>,
+        ) -> Result<Option<Array2<f64>>, String> {
+            assert_states_finite(block_states, "workspace-Jeffreys trace Hessian");
+            assert_specs_consistent(specs, "workspace-Jeffreys trace Hessian");
+            Ok(Some(Array2::zeros(weight.dim())))
         }
 
         fn exact_newton_joint_psihessian_directional_derivative(
@@ -2909,20 +2952,17 @@ pub(crate) fn jeffreys_psi_mixed_geometry_preserves_workspace_authority() {
     let layout = CustomFamilyHyperLayout::new(vec![Vec::new()], vec![0], array![0.0])
         .expect("one explicit family axis");
 
-    let coords = build_psi_hyper_coords(
+    let coords = psi_coordinates(
         &family,
         &[state],
         &[spec],
-        &layout,
-        &array![0.0],
-        &[],
-        &[0],
-        None,
+        layout,
+        Arc::new(workspace),
+        JeffreysPsiWorkspace::Likelihood,
         false,
-        Some(Arc::new(workspace)),
-        &JeffreysPsiWorkspace::Likelihood,
     )
-    .expect("one coherent workspace-owned Jeffreys psi coordinate");
+    .expect("one coherent workspace-owned Jeffreys psi coordinate")
+    .coords;
 
     assert_eq!(coords.len(), 1);
     assert!(coords[0].g[0].is_finite());
@@ -3020,6 +3060,18 @@ pub(crate) fn contracted_explicit_jeffreys_psi_route_matches_materialized_route_
                 derivative.scaled_add(weight, &symmetric(1.0 + axis as f64));
             }
             Ok(Some(derivative))
+        }
+
+        /// The information is linear in β.
+        fn joint_jeffreys_information_contracted_trace_hessian_with_specs(
+            &self,
+            block_states: &[ParameterBlockState],
+            specs: &[ParameterBlockSpec],
+            weight: &Array2<f64>,
+        ) -> Result<Option<Array2<f64>>, String> {
+            assert_states_finite(block_states, "contraction-Jeffreys trace Hessian");
+            assert_specs_consistent(specs, "contraction-Jeffreys trace Hessian");
+            Ok(Some(Array2::zeros(weight.dim())))
         }
     }
 
@@ -3137,20 +3189,17 @@ pub(crate) fn contracted_explicit_jeffreys_psi_route_matches_materialized_route_
             derivative_calls: Arc::clone(&derivative_calls),
             contraction_calls: Arc::clone(&contraction_calls),
         };
-        let coords = build_psi_hyper_coords(
+        let coords = psi_coordinates(
             &ContractionJeffreysFamily,
             &[state],
             &[spec],
-            &layout,
-            &beta,
-            &[],
-            &[0],
-            None,
+            layout,
+            Arc::new(workspace),
+            JeffreysPsiWorkspace::Likelihood,
             false,
-            Some(Arc::new(workspace)),
-            &JeffreysPsiWorkspace::Likelihood,
         )
-        .expect("explicit-psi Jeffreys coordinates");
+        .expect("explicit-psi Jeffreys coordinates")
+        .coords;
         (
             coords,
             derivative_calls.load(Ordering::Relaxed),
@@ -3262,14 +3311,15 @@ pub(crate) fn subsampled_likelihood_keeps_full_data_jeffreys_psi_motion_4313() {
         subsampled: bool,
     }
 
-    impl RowPsi {
-        fn reweight(&self, full: Array2<f64>, seed: f64) -> Array2<f64> {
-            if self.subsampled {
-                full.mapv(|value| 0.6 * value) + symmetric(seed).mapv(|value| 0.3 * value)
-            } else {
-                full
-            }
+    fn reweight(subsampled: bool, full: Array2<f64>, seed: f64) -> Array2<f64> {
+        if subsampled {
+            full.mapv(|value| 0.6 * value) + symmetric(seed).mapv(|value| 0.3 * value)
+        } else {
+            full
         }
+    }
+    fn pair_curvature(subsampled: bool, psi_i: usize, psi_j: usize) -> Array2<f64> {
+        reweight(subsampled, second(psi_i, psi_j), 70.0 + (psi_i + psi_j) as f64)
     }
 
     impl ExactNewtonJointPsiWorkspace for RowPsi {
@@ -3278,7 +3328,7 @@ pub(crate) fn subsampled_likelihood_keeps_full_data_jeffreys_psi_motion_4313() {
                 (0..PSI)
                     .map(|psi| {
                         let mut terms = ExactNewtonJointPsiTerms::zeros(P);
-                        terms.hessian_psi = self.reweight(first(psi), 50.0 + psi as f64);
+                        terms.hessian_psi = reweight(self.subsampled, first(psi), 50.0 + psi as f64);
                         if self.subsampled {
                             terms.objective_psi = 1.25 + psi as f64;
                             terms.score_psi = array![0.1, -0.2, 0.3].mapv(|v| v * (psi + 1) as f64);
@@ -3298,7 +3348,7 @@ pub(crate) fn subsampled_likelihood_keeps_full_data_jeffreys_psi_motion_4313() {
             Ok(Some(ExactNewtonJointPsiSecondOrderTerms {
                 objective_psi_psi: if self.subsampled { 0.7 } else { 0.0 },
                 score_psi_psi: Array1::zeros(P),
-                hessian_psi_psi: self.reweight(second(psi_i, psi_j), 70.0 + (psi_i + psi_j) as f64),
+                hessian_psi_psi: pair_curvature(self.subsampled, psi_i, psi_j),
                 hessian_psi_psi_operator: None,
             }))
         }
@@ -3313,10 +3363,29 @@ pub(crate) fn subsampled_likelihood_keeps_full_data_jeffreys_psi_motion_4313() {
             for (axis, &weight) in direction.iter().enumerate() {
                 derivative.scaled_add(
                     weight,
-                    &self.reweight(axis_tensor(psi_index, axis), 90.0 + axis as f64),
+                    &reweight(
+                        self.subsampled,
+                        axis_tensor(psi_index, axis),
+                        90.0 + axis as f64,
+                    ),
                 );
             }
             Ok(Some(DriftDerivResult::Dense(derivative)))
+        }
+
+        fn second_order_hessian_directional_derivative_all_beta_axes(
+            &self,
+            psi_i: usize,
+            psi_j: usize,
+        ) -> Result<Option<Vec<Array2<f64>>>, String> {
+            Ok(Some(
+                (0..P)
+                    .map(|axis| {
+                        let full = symmetric(60.0 + (psi_i + psi_j) as f64 + 1.3 * axis as f64);
+                        reweight(self.subsampled, full, 80.0 + axis as f64)
+                    })
+                    .collect(),
+            ))
         }
     }
 
@@ -3364,6 +3433,18 @@ pub(crate) fn subsampled_likelihood_keeps_full_data_jeffreys_psi_motion_4313() {
             Ok(Some(derivative))
         }
 
+        /// The information is linear in β.
+        fn joint_jeffreys_information_contracted_trace_hessian_with_specs(
+            &self,
+            block_states: &[ParameterBlockState],
+            specs: &[ParameterBlockSpec],
+            weight: &Array2<f64>,
+        ) -> Result<Option<Array2<f64>>, String> {
+            assert_states_finite(block_states, "full-data Jeffreys trace Hessian");
+            assert_specs_consistent(specs, "full-data Jeffreys trace Hessian");
+            Ok(Some(Array2::zeros(weight.dim())))
+        }
+
         fn exact_newton_joint_psi_workspace(
             &self,
             block_states: &[ParameterBlockState],
@@ -3397,10 +3478,8 @@ pub(crate) fn subsampled_likelihood_keeps_full_data_jeffreys_psi_motion_4313() {
         eta: array![0.075],
         beta: beta.clone(),
     }];
-    let layout = Arc::new(
-        CustomFamilyHyperLayout::new(vec![Vec::new()], vec![0, 1], array![0.0, 0.0])
-            .expect("two explicit family axes"),
-    );
+    let layout = CustomFamilyHyperLayout::new(vec![Vec::new()], vec![0, 1], array![0.0, 0.0])
+        .expect("two explicit family axes");
     let subsampled: Arc<dyn ExactNewtonJointPsiWorkspace> = Arc::new(RowPsi { subsampled: true });
     let full_data: Arc<dyn ExactNewtonJointPsiWorkspace> = Arc::new(RowPsi { subsampled: false });
 
@@ -3424,29 +3503,28 @@ pub(crate) fn subsampled_likelihood_keeps_full_data_jeffreys_psi_motion_4313() {
         .expect("Jeffreys psi workspace route")
     };
     assert!(matches!(route(&full_options), JeffreysPsiWorkspace::Likelihood));
-    let routed = route(&subsample_options);
-    assert!(matches!(routed, JeffreysPsiWorkspace::FullData(Some(_))));
+    assert!(matches!(
+        route(&subsample_options),
+        JeffreysPsiWorkspace::FullData(Some(_))
+    ));
 
-    let coords_with = |likelihood: &Arc<dyn ExactNewtonJointPsiWorkspace>,
-                       jeffreys: &JeffreysPsiWorkspace| {
-        build_psi_hyper_coords(
+    let bundle_with = |likelihood: &Arc<dyn ExactNewtonJointPsiWorkspace>,
+                       jeffreys_rows: JeffreysPsiWorkspace| {
+        let bundle = psi_coordinates(
             &family,
             &states,
             &specs,
-            &layout,
-            &beta,
-            &[],
-            &[0],
-            None,
-            false,
-            Some(Arc::clone(likelihood)),
-            jeffreys,
+            layout.clone(),
+            Arc::clone(likelihood),
+            jeffreys_rows,
+            true,
         )
-        .expect("explicit-psi Jeffreys coordinates")
+        .expect("explicit-psi Jeffreys coordinates");
+        (bundle.coords, bundle.ext_ext_fn.expect("psi pairs"))
     };
-    let candidate = coords_with(&subsampled, &routed);
-    let reference = coords_with(&full_data, &JeffreysPsiWorkspace::Likelihood);
-    let pre_fix = coords_with(&subsampled, &JeffreysPsiWorkspace::Likelihood);
+    let (candidate, candidate_pairs) = bundle_with(&subsampled, route(&subsample_options));
+    let (reference, reference_pairs) = bundle_with(&full_data, JeffreysPsiWorkspace::Likelihood);
+    let (pre_fix, _) = bundle_with(&subsampled, JeffreysPsiWorkspace::Likelihood);
     let likelihood_terms = subsampled
         .first_order_terms_all()
         .expect("subsampled terms")
@@ -3508,28 +3586,7 @@ pub(crate) fn subsampled_likelihood_keeps_full_data_jeffreys_psi_motion_4313() {
         );
     }
 
-    // ψψ: the pair value carries the subsampled likelihood `V_ij` and the full-data `−∂²Φ`.
-    let pairs_with = |likelihood: &Arc<dyn ExactNewtonJointPsiWorkspace>,
-                      jeffreys: JeffreysPsiWorkspace| {
-        build_psi_pair_callbacks(
-            &family,
-            &states,
-            &specs,
-            Arc::clone(&layout),
-            &beta,
-            &[],
-            &[0],
-            None,
-            Some(Arc::clone(likelihood)),
-            jeffreys,
-            Some((z.clone(), information())),
-            None,
-        )
-        .expect("psi pair callbacks")
-        .0
-    };
-    let candidate_pairs = pairs_with(&subsampled, routed.clone());
-    let reference_pairs = pairs_with(&full_data, JeffreysPsiWorkspace::Likelihood);
+    // ψψ: the pair carries the subsampled likelihood `V_ij` and the full-data motion of `Φ`.
     let information_at = |psi: [f64; PSI]| {
         let mut h = information();
         for k in 0..PSI {
@@ -3542,8 +3599,28 @@ pub(crate) fn subsampled_likelihood_keeps_full_data_jeffreys_psi_motion_4313() {
     };
     for psi_i in 0..PSI {
         for psi_j in 0..PSI {
-            let candidate_a = candidate_pairs(psi_i, psi_j).expect("candidate pair").a - 0.7;
-            let reference_a = reference_pairs(psi_i, psi_j).expect("reference pair").a;
+            let candidate = candidate_pairs(psi_i, psi_j).expect("candidate pair");
+            let reference = reference_pairs(psi_i, psi_j).expect("reference pair");
+            let jeffreys_curvature = |pair: &HyperCoordPair, subsampled: bool| {
+                &pair.b_mat - &pair_curvature(subsampled, psi_i, psi_j)
+            };
+            let curvature = jeffreys_curvature(&reference, false);
+            assert!(max_abs(&curvature) > 1e-8, "psi pair ({psi_i}, {psi_j}): no Jeffreys motion");
+            assert!(
+                max_abs(&(&jeffreys_curvature(&candidate, true) - &curvature))
+                    <= 1e-10 * max_abs(&curvature),
+                "psi pair ({psi_i}, {psi_j}): Jeffreys curvature differs from the full-data one"
+            );
+            let score_scale = reference.g.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
+            assert!(score_scale > 1e-8, "psi pair ({psi_i}, {psi_j}): no Jeffreys score");
+            assert!(
+                (&candidate.g - &reference.g)
+                    .iter()
+                    .all(|gap| gap.abs() <= 1e-10 * score_scale),
+                "psi pair ({psi_i}, {psi_j}): Jeffreys score differs from the full-data one"
+            );
+            let candidate_a = candidate.a - 0.7;
+            let reference_a = reference.a;
             assert!(
                 (candidate_a - reference_a).abs() <= 1e-12 * reference_a.abs().max(1.0),
                 "psi pair ({psi_i}, {psi_j}): Jeffreys value {candidate_a} against full-data \
@@ -3567,22 +3644,6 @@ pub(crate) fn subsampled_likelihood_keeps_full_data_jeffreys_psi_motion_4313() {
 
 #[test]
 pub(crate) fn psi_drift_deriv_workspace_preserves_block_local_operator() {
-    #[derive(Clone)]
-    struct ZeroFamily;
-
-    impl CustomFamily for ZeroFamily {
-        fn evaluate(
-            &self,
-            block_states: &[ParameterBlockState],
-        ) -> Result<FamilyEvaluation, String> {
-            assert_states_finite(block_states, "zero family evaluate");
-            Ok(FamilyEvaluation {
-                log_likelihood: 0.0,
-                blockworking_sets: vec![],
-            })
-        }
-    }
-
     struct BlockLocalPsiWorkspace;
 
     impl ExactNewtonJointPsiWorkspace for BlockLocalPsiWorkspace {
@@ -3616,16 +3677,17 @@ pub(crate) fn psi_drift_deriv_workspace_preserves_block_local_operator() {
         }
     }
 
-    let callback = build_psi_drift_deriv_callback(
-        &ZeroFamily,
+    let callback = psi_coordinates(
+        &WorkspaceOnlyFamily,
         &[],
         &[],
-        Arc::new(test_design_hyper_layout(vec![])),
-        false,
-        Some(Arc::new(BlockLocalPsiWorkspace)),
-        None,
+        test_design_hyper_layout(vec![]),
+        Arc::new(BlockLocalPsiWorkspace),
+        JeffreysPsiWorkspace::Likelihood,
+        true,
     )
-    .expect("non-Gaussian psi drift callback should be available")
+    .expect("psi coordinates")
+    .drift_fn
     .expect("workspace-owned drift derivative callback must be installed");
 
     let result = callback(0, &array![1.0, 2.0, 3.0])
@@ -3709,7 +3771,11 @@ pub(crate) fn contracted_psi_hook_declines_partial_axis_coverage_before_pair_tab
         stacked_design: None,
         stacked_offset: None,
     }];
-    let hyper_layout = Arc::new(test_design_hyper_layout(vec![vec![
+    let states = [ParameterBlockState {
+        beta: array![0.0],
+        eta: array![0.0],
+    }];
+    let hyper_layout = test_design_hyper_layout(vec![vec![
         CustomFamilyBlockPsiDerivative::new(
             None,
             Array2::zeros((1, 1)),
@@ -3728,20 +3794,18 @@ pub(crate) fn contracted_psi_hook_declines_partial_axis_coverage_before_pair_tab
             None,
             None,
         ),
-    ]]));
-    let hook = build_contracted_psi_hook(
+    ]]);
+    let hook = psi_coordinates(
+        &WorkspaceOnlyFamily,
+        &states,
         &specs,
         hyper_layout,
-        &array![0.0],
-        &[],
-        &[0],
-        None,
-        Some(Arc::new(PartialContractedPsiWorkspace)),
+        Arc::new(PartialContractedPsiWorkspace),
         JeffreysPsiWorkspace::Likelihood,
-        None,
-        None,
+        true,
     )
-    .expect("partial contracted psi hook probe should not error");
+    .expect("partial contracted psi hook probe should not error")
+    .contracted_psi_fn;
 
     assert!(
         hook.is_none(),
@@ -3803,7 +3867,11 @@ pub(crate) fn contracted_psi_hook_rejects_wrong_score_width_before_installing_op
         stacked_design: None,
         stacked_offset: None,
     }];
-    let hyper_layout = Arc::new(test_design_hyper_layout(vec![vec![
+    let states = [ParameterBlockState {
+        beta: array![0.0],
+        eta: array![0.0],
+    }];
+    let hyper_layout = test_design_hyper_layout(vec![vec![
         CustomFamilyBlockPsiDerivative::new(
             None,
             Array2::zeros((1, 1)),
@@ -3813,19 +3881,16 @@ pub(crate) fn contracted_psi_hook_rejects_wrong_score_width_before_installing_op
             None,
             None,
         ),
-    ]]));
+    ]]);
 
-    let err = match build_contracted_psi_hook(
+    let err = match psi_coordinates(
+        &WorkspaceOnlyFamily,
+        &states,
         &specs,
         hyper_layout,
-        &array![0.0],
-        &[],
-        &[0],
-        None,
-        Some(Arc::new(WrongScoreWidthPsiWorkspace)),
+        Arc::new(WrongScoreWidthPsiWorkspace),
         JeffreysPsiWorkspace::Likelihood,
-        None,
-        None,
+        true,
     ) {
         Ok(_) => panic!("wrong contracted score width must be rejected before hook install"),
         Err(err) => err,
@@ -4699,33 +4764,19 @@ fn outer_jeffreys_geometry_is_derivative_order_invariant() {
     let states = vec![jeffreys_seam_state(array![0.0])];
     let ranges = block_param_ranges(&specs);
 
-    let (_, _, completion) = custom_family_outer_jeffreys_hphi(&family, &states, &specs, &ranges)
+    let jeffreys = OuterJeffreys::at(&family, &states, &specs, &ranges)
         .expect("Jeffreys term")
         .expect("active Jeffreys term");
-    assert!(completion.is_some());
+    assert!(jeffreys.completion.is_some() && jeffreys.calculus.is_some());
     assert_eq!(
-        information_calls.load(Ordering::Relaxed),
-        1,
-        "H_Phi and its second-order completion share one materialized information",
-    );
-    assert_eq!(axis_batch_calls.load(Ordering::Relaxed), 1);
-    assert_eq!(completion_calls.load(Ordering::Relaxed), 1);
-
-    let drift = custom_family_outer_jeffreys_hphi_drift_batched(&family, &states, &specs, &ranges)
-        .expect("Jeffreys drift construction");
-    assert!(
-        drift.is_some(),
-        "active Jeffreys geometry must expose one lazy drift independent of derivative order",
-    );
-    assert_eq!(
-        information_calls.load(Ordering::Relaxed),
-        2,
-        "lazy drift construction must materialize the information matrix exactly once",
-    );
-    assert_eq!(
-        axis_batch_calls.load(Ordering::Relaxed),
-        1,
-        "drift axes stay lazy until the derivative provider consumes the closure",
+        (
+            information_calls.load(Ordering::Relaxed),
+            axis_batch_calls.load(Ordering::Relaxed),
+            completion_calls.load(Ordering::Relaxed),
+        ),
+        (1, 1, 1),
+        "the value, H_Phi, its completion and their drifts share one information and one sweep \
+         of its coefficient axes",
     );
 }
 
@@ -7880,10 +7931,10 @@ pub(crate) fn owned_mode_finalizer_preserves_prior_and_active_jeffreys_without_r
         beta: beta.clone(),
         eta: specs[0].design.apply(&beta),
     }];
-    let (phi, _, _) =
-        custom_family_outer_jeffreys_hphi(&family, &states, &specs, &block_param_ranges(&specs))
-            .expect("Jeffreys profile probe")
-            .expect("absolute curvature below one must arm the Jeffreys profile");
+    let phi = OuterJeffreys::at(&family, &states, &specs, &block_param_ranges(&specs))
+        .expect("Jeffreys profile probe")
+        .expect("absolute curvature below one must arm the Jeffreys profile")
+        .value;
     assert_ne!(phi.to_bits(), 0.0_f64.to_bits());
     let evaluations_before_finalization = family.evaluations.load(Ordering::Relaxed);
 
@@ -8166,8 +8217,7 @@ mod warm_start_retention_2996;
 //
 // The outer criterion folds `H_Φ` into `½ log|H + S_λ + H_Φ|`, so its analytic
 // gradient carries `½ tr[(·)⁻¹ D_β H_Φ[v_k]]` beside the likelihood drift
-// `D_β H[v_k]`. That term is built by
-// `custom_family_outer_jeffreys_hphi_drift_batched`, and nothing differenced it
+// `D_β H[v_k]`. That term is built by `JeffreysCalculus`, and nothing differenced it
 // against the object it claims to differentiate: the shipped coverage is
 // laziness/call-count and per-direction-vs-batched agreement, both of which a
 // consistently wrong drift passes. This gate closes that, in the same shape as
@@ -8398,6 +8448,17 @@ fn the_jeffreys_value_refuses_a_point_whose_information_is_unavailable_2765() {
     );
 }
 
+fn active_jeffreys_calculus<F: CustomFamily + Clone + Send + Sync + 'static>(
+    family: &F,
+    states: &[ParameterBlockState],
+    specs: &[ParameterBlockSpec],
+) -> Arc<JeffreysCalculus<F>> {
+    OuterJeffreys::at(family, states, specs, &block_param_ranges(specs))
+        .expect("Jeffreys term")
+        .and_then(|jeffreys| jeffreys.calculus)
+        .expect("an active Jeffreys term")
+}
+
 /// `D_β H_Φ[δ]` must match a Richardson-certified central difference of the
 /// `H_Φ` the same helper pair produces.
 #[test]
@@ -8411,21 +8472,17 @@ fn outer_jeffreys_hphi_drift_matches_a_central_difference_of_hphi_2765() {
     let hphi_at = |t: f64| -> Array2<f64> {
         let states = vec![jeffreys_seam_state(&beta + &(&direction * t))];
         // The drift is `D_β H_Φ`; the mode-response completion does not enter it.
-        let (_, hphi, _) = custom_family_outer_jeffreys_hphi(&family, &states, &specs, &ranges)
+        OuterJeffreys::at(&family, &states, &specs, &ranges)
             .expect("Jeffreys term")
-            .expect("the small information keeps the conditioning gate active");
-        hphi
+            .expect("the small information keeps the conditioning gate active")
+            .curvature
     };
 
     let states = vec![jeffreys_seam_state(beta.clone())];
-    let drift = custom_family_outer_jeffreys_hphi_drift_batched(&family, &states, &specs, &ranges)
-        .expect("Jeffreys drift construction")
-        .expect("an active Jeffreys geometry exposes a drift");
-    let analytic = drift
-        .criterion_first(std::slice::from_ref(&direction))
+    let analytic = active_jeffreys_calculus(&family, &states, &specs)
+        .first(std::slice::from_ref(&direction), false)
         .expect("drift evaluation")
         .pop()
-        .flatten()
         .expect("the drift is defined along this direction");
 
     let h = 1e-3;
@@ -8468,11 +8525,8 @@ fn outer_jeffreys_hphi_drift_matches_a_central_difference_of_hphi_2765() {
 fn batched_mixed_jeffreys_drift_matches_each_pair_alone_979() {
     let family = BetaDependentJeffreysInformationFamily;
     let specs = vec![jeffreys_seam_spec(2)];
-    let ranges = block_param_ranges(&specs);
     let states = vec![jeffreys_seam_state(array![0.7, -0.4])];
-    let drift = custom_family_outer_jeffreys_hphi_drift_batched(&family, &states, &specs, &ranges)
-        .expect("Jeffreys drift construction")
-        .expect("an active Jeffreys geometry exposes a drift");
+    let calculus = active_jeffreys_calculus(&family, &states, &specs);
     let responses = [array![0.35, 0.22], array![-0.18, 0.41], array![0.05, -0.3]];
     let mut pairs = Vec::new();
     for left in 0..responses.len() {
@@ -8480,10 +8534,11 @@ fn batched_mixed_jeffreys_drift_matches_each_pair_alone_979() {
             pairs.push((responses[left].clone(), responses[right].clone()));
         }
     }
-    let together = (drift.second)(&pairs).expect("batched mixed drift");
+    let together = calculus.second(&pairs, false).expect("batched mixed drift");
     assert_eq!(together.len(), pairs.len());
     for (pair, batched) in pairs.iter().zip(&together) {
-        let alone = (drift.second)(std::slice::from_ref(pair))
+        let alone = calculus
+            .second(std::slice::from_ref(pair), false)
             .expect("single-pair mixed drift")
             .pop()
             .expect("one pair yields one drift");
@@ -8508,22 +8563,21 @@ fn batched_mixed_jeffreys_drift_matches_each_pair_alone_979() {
 fn completion_drift_along_repeated_responses_matches_a_fresh_drift_979() {
     let family = BetaDependentJeffreysInformationFamily;
     let specs = vec![jeffreys_seam_spec(2)];
-    let ranges = block_param_ranges(&specs);
     let states = vec![jeffreys_seam_state(array![0.7, -0.4])];
-    let build = || {
-        custom_family_outer_jeffreys_hphi_drift_batched(&family, &states, &specs, &ranges)
-            .expect("Jeffreys drift construction")
-            .expect("an active Jeffreys geometry exposes a drift")
-    };
+    let build = || active_jeffreys_calculus(&family, &states, &specs);
     let kept = build();
     let responses = [array![0.35, 0.22], array![-0.18, 0.41], array![0.05, -0.3]];
     for repeat in 0..2 {
         for left in 0..responses.len() {
             for right in 0..responses.len() {
-                let u = -&responses[right];
+                let along = Direction::Beta(&responses[right]);
                 let v = &responses[left];
-                let along_kept = (kept.completion_beta)(&u, v).expect("completion along kept responses");
-                let fresh = (build().completion_beta)(&u, v).expect("completion from a fresh drift");
+                let along_kept = kept
+                    .completion_action(along, v)
+                    .expect("completion along kept responses");
+                let fresh = build()
+                    .completion_action(along, v)
+                    .expect("completion from a fresh drift");
                 assert!(
                     along_kept.iter().any(|value| *value != 0.0),
                     "pair ({left},{right}): the fixture must exercise a nonzero completion"
@@ -8902,13 +8956,105 @@ pub(crate) fn fold_third_derivative_prices_a_moving_curvature_drift_2765() {
     );
 }
 
+/// [`GateBandCompletionFamily`] with its contracted-trace completion and no declared third
+/// information derivative.
+#[derive(Clone)]
+struct GateBandWithoutThirdDerivativeFamily;
+
+impl JeffreysCompletionOuterDerivatives for GateBandWithoutThirdDerivativeFamily {
+    fn contracted_trace_hessian_directional(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        weight: &Array2<f64>,
+        d_beta_u_flat: &Array1<f64>,
+    ) -> Result<Option<Array2<f64>>, String> {
+        GateBandCompletionFamily.contracted_trace_hessian_directional(
+            block_states,
+            specs,
+            weight,
+            d_beta_u_flat,
+        )
+    }
+
+    fn contracted_trace_hessian_second_directional(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        weight: &Array2<f64>,
+        d_beta_u_flat: &Array1<f64>,
+        d_beta_w_flat: &Array1<f64>,
+    ) -> Result<Option<Array2<f64>>, String> {
+        GateBandCompletionFamily.contracted_trace_hessian_second_directional(
+            block_states,
+            specs,
+            weight,
+            d_beta_u_flat,
+            d_beta_w_flat,
+        )
+    }
+}
+
+impl CustomFamily for GateBandWithoutThirdDerivativeFamily {
+    fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
+        GateBandCompletionFamily.evaluate(block_states)
+    }
+
+    fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
+        true
+    }
+
+    fn diagonalworking_weights_directional_derivative(
+        &self,
+        block_states: &[ParameterBlockState],
+        block_idx: usize,
+        d_eta: &Array1<f64>,
+    ) -> Result<Option<Array1<f64>>, String> {
+        GateBandCompletionFamily.diagonalworking_weights_directional_derivative(
+            block_states,
+            block_idx,
+            d_eta,
+        )
+    }
+
+    fn exact_newton_joint_hessiansecond_directional_derivative(
+        &self,
+        block_states: &[ParameterBlockState],
+        u: &Array1<f64>,
+        v: &Array1<f64>,
+    ) -> Result<Option<Array2<f64>>, String> {
+        GateBandCompletionFamily
+            .exact_newton_joint_hessiansecond_directional_derivative(block_states, u, v)
+    }
+
+    fn joint_jeffreys_term_required(&self) -> bool {
+        true
+    }
+
+    fn joint_jeffreys_information_contracted_trace_hessian_with_specs(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        weight: &Array2<f64>,
+    ) -> Result<Option<Array2<f64>>, String> {
+        GateBandCompletionFamily
+            .joint_jeffreys_information_contracted_trace_hessian_with_specs(block_states, specs, weight)
+    }
+
+    fn jeffreys_completion_outer_derivatives(
+        &self,
+    ) -> Option<&dyn JeffreysCompletionOuterDerivatives> {
+        Some(self)
+    }
+}
+
 /// gam#2765 / gam#979: the fold record's `t₃` on a live, moving Jeffreys completion. The
 /// `GateBandCompletionFamily` mode sits at `β = 0`, where nothing moves along `v`, so the pin searches
 /// coefficient states for one where the conditioning gate is armed and moving and `vᵀ M(β + t·v) v`,
 /// `M = H + H_Φ + completion`, is resolved by its central difference along the softest eigenvector.
 /// There the production third derivative through the Jeffreys-aware provider matches the difference
 /// with the completion priced in the log-determinant drift, and with it carried by the
-/// right-hand-side correction. A provider that declares the completion's derivatives not supplied
+/// right-hand-side correction. The same family without a declared third information derivative
 /// records `NotSupplied` and misses the difference by more than its bar: the positive control that
 /// the right-hand-side term is seen. The penalty does not move with `β`, so it drops out.
 #[test]
@@ -8930,9 +9076,8 @@ pub(crate) fn fold_third_derivative_prices_the_moving_jeffreys_completion_2765()
         let information = family
             .exact_newton_joint_hessian_with_specs(states, &specs)
             .ok()??;
-        let (_, hphi, completion) =
-            custom_family_outer_jeffreys_hphi(&family, states, &specs, &ranges).ok()??;
-        Some(&information + &hphi + &completion?)
+        let jeffreys = OuterJeffreys::at(&family, states, &specs, &ranges).ok()??;
+        Some(&information + &jeffreys.curvature + &jeffreys.completion?)
     };
     let candidates = [
         array![0.4, -0.3],
@@ -8972,26 +9117,24 @@ pub(crate) fn fold_third_derivative_prices_the_moving_jeffreys_completion_2765()
     let states = states_at(&beta);
     let total = 2;
     let synced = Arc::new(states.clone());
-    for arm in ["priced in the drift", "carried by the right-hand side", "not supplied"] {
-        let mut drift =
-            custom_family_outer_jeffreys_hphi_drift_batched(&family, &states, &specs, &ranges)
-                .expect("Jeffreys drift construction")
-                .expect("an active Jeffreys geometry exposes a drift");
-        assert!(
-            drift.completion_first.is_some() && drift.completion_derivatives_supplied,
-            "the family exposes the completion's drifts and derivatives"
-        );
-        drift.completion_present = true;
-        if arm != "priced in the drift" {
-            drift.completion_first = None;
-            drift.completion_second = None;
-        }
-        if arm == "not supplied" {
-            drift.completion_derivatives_supplied = false;
-        }
+    let supplied = active_jeffreys_calculus(&family, &states, &specs);
+    let declined = active_jeffreys_calculus(&GateBandWithoutThirdDerivativeFamily, &states, &specs);
+    let arms: [(&str, Arc<dyn JeffreysDrifts>, bool); 3] = [
+        ("priced in the drift", supplied.clone(), true),
+        ("carried by the right-hand side", supplied, false),
+        ("not supplied", declined, false),
+    ];
+    for (arm, drifts, completion_priced) in arms {
         let base = joint_curvature_drifts(&family, &synced, &specs, total, None);
-        let provider =
-            crate::joint_derivatives::JeffreysHphiAwareJointDerivatives::new(Box::new(base), drift, total);
+        let provider = JeffreysAwareJointDerivatives {
+            inner: Box::new(base),
+            jeffreys: CriterionJeffreysDrifts {
+                drifts,
+                completion_priced,
+                scale: 1.0,
+            },
+            p: total,
+        };
         let (third, completion) =
             inner_mode_third_derivative(&provider, &direction).expect("t3 along the softest direction");
         eprintln!(
@@ -9013,143 +9156,4 @@ pub(crate) fn fold_third_derivative_prices_the_moving_jeffreys_completion_2765()
             );
         }
     }
-}
-
-/// gam#2765: the drift builder reads whether a completion's motion can be priced from the family's
-/// declaration. `GateBandCompletionFamily` declares its third information derivative, so its drift
-/// marks the completion's derivatives supplied. The same family without that declaration keeps its
-/// contracted-trace completion and is marked not supplied, which the fold record reports as
-/// `NotSupplied` instead of asking for derivatives that do not exist.
-#[test]
-pub(crate) fn a_completion_without_declared_derivatives_is_marked_not_supplied_2765() {
-    #[derive(Clone)]
-    struct GateBandWithoutThirdDerivativeFamily;
-
-    impl JeffreysCompletionOuterDerivatives for GateBandWithoutThirdDerivativeFamily {
-        fn contracted_trace_hessian_directional(
-            &self,
-            block_states: &[ParameterBlockState],
-            specs: &[ParameterBlockSpec],
-            weight: &Array2<f64>,
-            d_beta_u_flat: &Array1<f64>,
-        ) -> Result<Option<Array2<f64>>, String> {
-            GateBandCompletionFamily.contracted_trace_hessian_directional(
-                block_states,
-                specs,
-                weight,
-                d_beta_u_flat,
-            )
-        }
-
-        fn contracted_trace_hessian_second_directional(
-            &self,
-            block_states: &[ParameterBlockState],
-            specs: &[ParameterBlockSpec],
-            weight: &Array2<f64>,
-            d_beta_u_flat: &Array1<f64>,
-            d_beta_w_flat: &Array1<f64>,
-        ) -> Result<Option<Array2<f64>>, String> {
-            GateBandCompletionFamily.contracted_trace_hessian_second_directional(
-                block_states,
-                specs,
-                weight,
-                d_beta_u_flat,
-                d_beta_w_flat,
-            )
-        }
-    }
-
-    impl CustomFamily for GateBandWithoutThirdDerivativeFamily {
-        fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-            GateBandCompletionFamily.evaluate(block_states)
-        }
-
-        fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
-            true
-        }
-
-        fn diagonalworking_weights_directional_derivative(
-            &self,
-            block_states: &[ParameterBlockState],
-            block_idx: usize,
-            d_eta: &Array1<f64>,
-        ) -> Result<Option<Array1<f64>>, String> {
-            GateBandCompletionFamily.diagonalworking_weights_directional_derivative(
-                block_states,
-                block_idx,
-                d_eta,
-            )
-        }
-
-        fn exact_newton_joint_hessiansecond_directional_derivative(
-            &self,
-            block_states: &[ParameterBlockState],
-            u: &Array1<f64>,
-            v: &Array1<f64>,
-        ) -> Result<Option<Array2<f64>>, String> {
-            GateBandCompletionFamily
-                .exact_newton_joint_hessiansecond_directional_derivative(block_states, u, v)
-        }
-
-        fn joint_jeffreys_term_required(&self) -> bool {
-            true
-        }
-
-        fn joint_jeffreys_information_contracted_trace_hessian_with_specs(
-            &self,
-            block_states: &[ParameterBlockState],
-            specs: &[ParameterBlockSpec],
-            weight: &Array2<f64>,
-        ) -> Result<Option<Array2<f64>>, String> {
-            GateBandCompletionFamily
-                .joint_jeffreys_information_contracted_trace_hessian_with_specs(block_states, specs, weight)
-        }
-
-        fn jeffreys_completion_outer_derivatives(
-            &self,
-        ) -> Option<&dyn JeffreysCompletionOuterDerivatives> {
-            Some(self)
-        }
-    }
-
-    let mut spec = default_diagonal_exact_hook_spec();
-    spec.initial_beta = Some(Array1::zeros(2));
-    let specs = [spec];
-    let ranges = block_param_ranges(&specs);
-    let states = [Array1::zeros(2), array![0.4, -0.3], array![0.8, 0.5]]
-        .into_iter()
-        .map(|beta| {
-            let eta = specs[0].design.apply(&beta);
-            vec![ParameterBlockState { beta, eta }]
-        })
-        .find(|states| {
-            custom_family_outer_jeffreys_hphi_drift_batched(
-                &GateBandCompletionFamily,
-                states,
-                &specs,
-                &ranges,
-            )
-            .is_ok_and(|drift| drift.is_some())
-        })
-        .expect("a searched state arms the Jeffreys term");
-    let declared =
-        custom_family_outer_jeffreys_hphi_drift_batched(&GateBandCompletionFamily, &states, &specs, &ranges)
-            .expect("Jeffreys drift construction")
-            .expect("the searched state arms the Jeffreys term");
-    assert!(
-        declared.completion_derivatives_supplied,
-        "a family declaring its third information derivative supplies the completion's derivatives"
-    );
-    let undeclared = custom_family_outer_jeffreys_hphi_drift_batched(
-        &GateBandWithoutThirdDerivativeFamily,
-        &states,
-        &specs,
-        &ranges,
-    )
-    .expect("Jeffreys drift construction")
-    .expect("the same state arms the Jeffreys term");
-    assert!(
-        undeclared.completion_first.is_some() && !undeclared.completion_derivatives_supplied,
-        "a completion without a declared third information derivative is marked not supplied"
-    );
 }
