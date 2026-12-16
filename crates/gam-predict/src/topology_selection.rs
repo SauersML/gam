@@ -1,7 +1,6 @@
 //! Select a topology by fitting every candidate and ranking their evidence (#2899 P10).
 //!
-//! Each candidate fills the formula's `s(..., bs=auto)` term. The column of that term may be a
-//! latent coordinate, which then lives where the candidate's smooth does.
+//! Each candidate fills the formula's `s(..., bs=auto)` term.
 //!
 //! Candidates rank on the comparable score that each fitted model's summary publishes.
 

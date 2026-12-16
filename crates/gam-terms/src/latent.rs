@@ -1,22 +1,12 @@
-//! Latent coordinates: a point of `R^d` for each row, which the fit estimates with the rest.
-//!
-//! The rows of the design of a smooth of a latent move with its points
-//! ([`crate::smooth::DesignPointDerivative`]), so the points are outer coordinates of the fit, as a
-//! length scale is.
-//!
-//! A coordinate is a number on the line, whatever the smooth makes of it. A periodic smooth repeats
-//! by itself, and a point that walks over a pole of a sphere comes down on the other side. So a
-//! coordinate has no edge at which a search could stop, and a prior on it has no jump.
+//! Latent coordinates: a point of `R^d` for each row, which a search estimates with the rest.
 //!
 //! The data alone cannot fix the points, because the smooth can absorb any change of their
-//! coordinates. A [`LatentPrior`] holds them near a linear function of observed columns, as in
-//! nonlinear ICA with an auxiliary variable (Khemakhem et al. 2020), or a penalty on the points
-//! does it.
+//! coordinates. An [`AuxPrior`] holds them near a linear function of observed columns, as in
+//! nonlinear ICA with an auxiliary variable (Khemakhem et al. 2020).
 
 use faer::Side;
 use gam_linalg::faer_ndarray::FaerEigh;
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
-use std::sync::Arc;
 
 /// A normal prior on the points `t` of a latent around their regression on observed columns `u`,
 /// `½ μ ‖t − ĥ(u)‖²`.
@@ -26,75 +16,6 @@ pub struct AuxPrior {
     pub u: Array2<f64>,
     /// The precision `μ`; REML selects it when it is absent.
     pub strength: Option<f64>,
-}
-
-/// The prior on the points of a latent.
-#[derive(Debug, Clone)]
-pub struct LatentPrior {
-    pub aux: AuxPrior,
-    /// Adds a normal prior around zero for each axis, whose precision REML selects, which shrinks
-    /// the axes that are not needed. Alone it would leave the points free to rotate.
-    pub dim_selection: bool,
-}
-
-/// The coordinates of one latent, a point of `R^d` for each row.
-#[derive(Debug, Clone)]
-pub struct LatentCoordValues {
-    /// Row by row.
-    values: Array1<f64>,
-    latent_dim: usize,
-    prior: Option<Arc<LatentPrior>>,
-}
-
-impl LatentCoordValues {
-    pub fn new(points: ArrayView2<'_, f64>, prior: Option<LatentPrior>) -> Self {
-        Self {
-            values: points.iter().copied().collect(),
-            latent_dim: points.ncols(),
-            prior: prior.map(Arc::new),
-        }
-    }
-
-    /// The same latent with its points elsewhere.
-    pub fn moved_to(&self, values: Array1<f64>) -> Self {
-        assert_eq!(values.len(), self.values.len(), "a latent keeps its rows");
-        Self {
-            values,
-            ..self.clone()
-        }
-    }
-
-    pub fn n_obs(&self) -> usize {
-        self.values.len() / self.latent_dim
-    }
-
-    pub fn latent_dim(&self) -> usize {
-        self.latent_dim
-    }
-
-    /// How many coordinates all points have together.
-    pub fn len(&self) -> usize {
-        self.values.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.values.is_empty()
-    }
-
-    pub fn prior(&self) -> Option<&LatentPrior> {
-        self.prior.as_deref()
-    }
-
-    /// The coordinates row by row.
-    pub fn as_flat(&self) -> &Array1<f64> {
-        &self.values
-    }
-
-    /// One row for each point.
-    pub fn as_matrix(&self) -> Array2<f64> {
-        let shape = (self.n_obs(), self.latent_dim);
-        Array2::from_shape_fn(shape, |(row, axis)| self.values[row * self.latent_dim + axis])
-    }
 }
 
 /// Closed-form auxiliary-prior REML statistics at a fixed outer coordinate `t`.
@@ -398,17 +319,6 @@ mod tests {
             (energy - expected).abs() <= 1e-12 * expected,
             "scaled large-coordinate energy: expected {expected}, got {energy}"
         );
-    }
-
-    #[test]
-    fn a_latent_keeps_its_points_in_order_when_it_moves() {
-        let points = array![[1.0_f64, 2.0], [3.0, 4.0], [5.0, 6.0]];
-        let latent = LatentCoordValues::new(points.view(), None);
-        assert_eq!((latent.n_obs(), latent.latent_dim(), latent.len()), (3, 2, 6));
-        assert_eq!(latent.as_flat(), &array![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
-        assert_eq!(latent.as_matrix(), points);
-        let moved = latent.moved_to(latent.as_flat() - 7.0);
-        assert_eq!(moved.as_matrix(), &points - 7.0);
     }
 
     /// Two copies of a column hold no more than one, and the residual is orthogonal to both.

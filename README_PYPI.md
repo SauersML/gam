@@ -463,9 +463,9 @@ effect with pointwise intervals and a simultaneous band, from the numbers
 draws residual and observed-vs-predicted panels; `model.report("out.html")`
 writes a self-contained HTML report.
 
-PyTorch and JAX. The REML solves of `gamfit.reml`, the bases of `gamfit.smooth`,
-the penalties and the manifold maps take torch tensors and JAX arrays, return the
-same kind, and can be differentiated.
+PyTorch and JAX. The REML solves of `gamfit.reml`, the bases of `gamfit.smooth`
+and the manifold maps take torch tensors and JAX arrays, return the same kind, and
+can be differentiated.
 
 scikit-learn wrappers:
 

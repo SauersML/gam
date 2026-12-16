@@ -37,7 +37,7 @@ use super::*;
 /// * The row-major `LatentCoordValues` layout means each per-axis ridge is
 ///   strided in memory rather than contiguous.
 ///
-/// When to use: any [`crate::latent::LatentCoordValues`] block
+/// When to use: any block of latent coordinates
 /// where the intrinsic dimension is unknown. Compose with `IsometryPenalty`
 /// for full gauge fixing.
 #[derive(Debug, Clone)]

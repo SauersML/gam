@@ -21,8 +21,7 @@ Everything else lives in a public submodule, imported on first access
 | --- | --- |
 | `gamfit.errors` | exception hierarchy rooted at `GamfitError`, plus `GamInferenceWarning` |
 | `gamfit.results` | prediction, summary, diagnostics, and posterior-sample result types |
-| `gamfit.smooth` | smooth terms and their bases (`BSpline`, `Duchon`, ...), and `LatentCoord` |
-| `gamfit.penalties` | analytic latent-coordinate penalties |
+| `gamfit.smooth` | smooth terms and their bases (`BSpline`, `Duchon`, ...) |
 | `gamfit.reml` | array-level Gaussian / GLM REML and ridge primitives |
 | `gamfit.topology` | topology selection and stacking |
 | `gamfit.manifolds` | Riemannian manifolds: exponential and logarithm maps, metrics, distances |
@@ -279,23 +278,10 @@ Everything else lives in a public submodule, imported on first access
       show_root_heading: true
       heading_level: 3
 
-::: gamfit.smooth.LatentCoord
-    options:
-      show_root_heading: true
-      heading_level: 3
-
 ::: gamfit.results.TermBlock
     options:
       show_root_heading: true
       heading_level: 3
-
-## Penalties and latent-coordinate tools
-
-::: gamfit.penalties
-    options:
-      show_root_heading: false
-      heading_level: 3
-      inherited_members: false
 
 ## Manifolds
 

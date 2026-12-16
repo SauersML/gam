@@ -262,55 +262,9 @@ class Sphere(Smooth):
     radians: bool | None = None
 
 
-@dataclass(slots=True)
-class LatentCoord:
-    """A covariate that the fit estimates: a point of ``d`` coordinates for each row.
-
-    ``fit(data, "y ~ s(t)", latents={"t": LatentCoord(...)})`` estimates the points together with
-    the curve or surface over them, as in a principal curve, a latent variable model or nonlinear
-    ICA with an auxiliary variable.
-
-    The data alone cannot fix the points, because the smooth can absorb any change of coordinates.
-    So a latent needs ``aux_u``, which holds the points near a linear function of observed columns,
-    or one of :mod:`gamfit.penalties` in the ``penalties`` of the fit.
-
-    A coordinate is any number. A periodic smooth repeats by itself, and past 90 degrees of
-    latitude a ``sphere`` smooth goes on down the opposite meridian.
-
-    Parameters
-    ----------
-    d : int
-        Number of coordinates. With ``dim_selection=True`` it is the most that may be used.
-    init : array-like of shape ``(n, d)``, optional
-        Where the points start, one row for each row of the table. By default the first coordinate
-        starts at the standardized response and the others at small fixed numbers.
-    aux_u : array-like of shape ``(n, p)``, optional
-        Observed columns. A normal prior holds the points near their least-squares regression on
-        these columns.
-    aux_strength : float, optional
-        The precision of that prior. By default REML estimates it.
-    dim_selection : bool, default False
-        Give each coordinate a precision of its own, estimated by REML, which shrinks those that
-        are not needed. This does not fix the points, so it needs ``aux_u`` too.
-
-    Examples
-    --------
-    >>> import gamfit
-    >>> t = gamfit.smooth.LatentCoord(d=1, aux_u=observed)
-    >>> gamfit.fit(data, "y ~ s(t)", latents={"t": t})
-    """
-
-    d: int
-    init: Any = None
-    aux_u: Any = None
-    aux_strength: float | None = None
-    dim_selection: bool = False
-
-
 __all__ = [
     "BSpline",
     "Duchon",
-    "LatentCoord",
     "Matern",
     "MeasureJet",
     "Pca",

@@ -8,8 +8,7 @@ to use. This test pins three properties:
 
 1. Each dedicated keyword sets its request key, and unset keywords emit no key.
 2. Every ``config`` spelling of a keyword is refused, including the Rust request
-   names of ``latents`` / ``penalties`` / ``smooths`` / ``transformation_normal_stage1``
-   and the response-geometry keywords.
+   names of ``transformation_normal_stage1`` and the response-geometry keywords.
 3. A ``config`` key with no dedicated keyword passes through unchanged.
 """
 
@@ -57,8 +56,6 @@ def test_expectile_level_sequence_rides_the_request_as_a_list() -> None:
         ("family", "family"),
         ("offset", "offset"),
         ("weights", "weights"),
-        ("latent_coordinates", "latents"),
-        ("analytic_penalties", "penalties"),
         ("smooths", "smooths"),
         ("ctn_stage1", "transformation_normal_stage1"),
         ("response_geometry", "response_geometry"),

@@ -44,7 +44,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     // #1057: posterior-predictive replicate sampling from the fitted model.
     module.add_function(wrap_pyfunction!(generative_replicates, module)?)?;
     module.add_function(wrap_pyfunction!(competing_risks_cif, module)?)?;
-    module.add_function(wrap_pyfunction!(sheaf_harmonic_modes, module)?)?;
     module.add_function(wrap_pyfunction!(sample_table, module)?)?;
     module.add_function(wrap_pyfunction!(affine_design_table, module)?)?;
     module.add_class::<basis::PyFixedBasis>()?;
@@ -61,8 +60,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<reml::BatchedGaussianRemlState>()?;
     module.add_class::<reml::ConstrainedGaussianRemlState>()?;
     module.add_class::<reml::BlockGaussianRemlState>()?;
-    module.add_function(wrap_pyfunction!(analytic_penalty_value_grad, module)?)?;
-    module.add_function(wrap_pyfunction!(analytic_penalty_hvp, module)?)?;
     crate::response_geometry::register(module)?;
     crate::sklearn::register(module)?;
     crate::joint_event_ffi::register(module)?;

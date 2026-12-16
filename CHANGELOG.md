@@ -29,10 +29,6 @@
   - **REML on arrays.** `gamfit.reml` has one function per problem, on NumPy, torch and JAX arrays,
     and gradients come from the library's own differentiation. The `*_backward`, `*_positions` and
     `*_latent` functions are gone; `gaussian_reml_optimize_latent` stays.
-  - **Penalties.** `value`, `value_grad` and `hvp` work on arrays of the three libraries.
-    `CompositePenalty` is `PenaltySum`, which `+` makes. `IsometryPenalty` is gone: no fit could
-    use it, since it needs the derivatives of a decoder that a fit does not have. `penalties=`
-    takes these classes and no raw descriptions.
   - **Response geometry.** `predict(include_tangent=)` is gone; predictions are points of the space.
     Fixed: a fit ignored fourteen options that it cannot use, such as `negative_binomial_theta`; it
     refuses all of them now.
@@ -60,23 +56,12 @@
     `log` lost digits for near points, half of them at a distance of 1e-8; they keep all now.
   - **Families.** The model of a categorical response has the one name `"multinomial"`. The
     spellings `"softmax"`, `"categorical"`, `"categorical-logit"` and `"multinomial-logit"` are gone.
-  - **Latent coordinates.** `LatentCoord` has no `manifold=` and no `retraction=`. A coordinate is
-    a number on the line, which a periodic smooth repeats and which may walk over a pole of a
-    sphere. Before, the search ended half a period from its start and at the poles, the prior
-    jumped where a coordinate wrapped, and a latent of a sphere smooth was kept on the unit circle
-    instead of on latitudes and longitudes. The derivative that moves the points was wrong for a
-    closed axis of a Duchon or tensor smooth, a cubic regression margin, a fractional Duchon power
-    and scales per axis; it now comes from the same basis as the design, and spherical harmonics
-    and `bs=cr` have one too.
-    `LatentCoord(d, init, aux_u, aux_strength, dim_selection)` is all there is: the table gives the
-    number of rows, the key in `latents` the name, `aux_u` and `aux_strength` replace the dictionary
-    `aux_prior`, and `init` is an array or absent. The families `"ridge"` and `"linear"` of the
-    prior were one projection, so there is no choice, here and in `gaussian_reml_optimize_latent`.
-    Fixed: a latent held by a penalty instead of `aux_u` was refused with the advice to pass
-    `id_mode='none'`, which `LatentCoord` does not have; a latent in a location-scale,
-    marginal-slope, survival, transformation-normal or multinomial fit was ignored when the table
-    had a column of its name, and is refused now; and a search of the points that did not converge
-    raised `DataError` instead of `ConvergenceError`.
+  - **Latent coordinates.** `fit(latents=, penalties=)`, `LatentCoord` and `gamfit.penalties` are
+    gone. The criterion of such a fit has no minimum: every row has a point of its own, so the
+    points can follow the response until the residual, and with it the estimated scale, is zero.
+    With 60 rows of `tanh(t)` plus noise and the true precision of the prior, the criterion with
+    the prior is 21 at the true points and −745 next to the response. A search that stopped
+    somewhere on the way returned that place as the fit.
   - **Errors.** There is one class per category that the engine and the CLI's exit codes know:
     `FormulaError` (with `ColumnNotFoundError`), `DataError` (with `SchemaMismatchError`),
     `ConvergenceError`, `NotFittedError` and `InternalError`. Thirty finer classes are gone, such as

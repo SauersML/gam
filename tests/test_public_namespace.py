@@ -43,7 +43,6 @@ SUBMODULES = {
     "errors",
     "inference",
     "manifolds",
-    "penalties",
     "reml",
     "response_geometry",
     "results",

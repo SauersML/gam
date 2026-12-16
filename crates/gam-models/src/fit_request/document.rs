@@ -120,8 +120,6 @@ pub struct FitRequestConfigDocument {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hazard_loading: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub latent_coordinates: Option<BTreeMap<String, LatentCoordinateDocument>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub link: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slope_formula: Option<String>,
@@ -133,8 +131,6 @@ pub struct FitRequestConfigDocument {
     pub noise_offset: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offset: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub analytic_penalties: Option<Vec<JsonValue>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub precision_hyperpriors: Option<BTreeMap<String, PrecisionHyperpriorDocument>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -229,25 +225,6 @@ pub struct DeclaredLatentLawDocument {
 pub struct PrecisionHyperpriorDocument {
     pub shape: f64,
     pub rate: f64,
-}
-
-/// A covariate that the fit estimates: a point of `d` coordinates for each row of the table.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct LatentCoordinateDocument {
-    pub d: usize,
-    /// Where the points start, row by row; by default at the standardized response.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub init: Option<Vec<Vec<f64>>>,
-    /// Observed columns, row by row: a normal prior holds the points near their regression on them.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub aux_u: Option<Vec<Vec<f64>>>,
-    /// The precision of that prior; REML selects it when it is absent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub aux_strength: Option<f64>,
-    /// Give each coordinate a precision of its own, which shrinks those that are not needed.
-    #[serde(default)]
-    pub dim_selection: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]

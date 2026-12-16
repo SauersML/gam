@@ -154,8 +154,6 @@ def fit(
     response_geometry: str | None = None,
     response_columns: Sequence[str] | None = None,
     fisher_rao_w: Any | None = None,
-    latents: Mapping[str, Any] | None = None,
-    penalties: Sequence[Any] | None = None,
     smooths: Mapping[Any, Any] | None = None,
     config: Mapping[str, Any] | None = None,
 ) -> Model | MultinomialModel | ResponseGeometryModel:
@@ -346,14 +344,6 @@ def fit(
         Request fields that have no dedicated keyword, such as
         ``group_metadata``. A key that
         duplicates a dedicated keyword is refused.
-    latents:
-        Mapping from formula symbol to :class:`gamfit.smooth.LatentCoord`. This is
-        the standard fit API surface for per-row latent coordinates. The Rust
-        standard workflow maps the named formula smooth onto the latent
-        coordinate matrix and optimizes it jointly with the REML parameters.
-    penalties:
-        Penalties on the latent blocks declared in ``latents``, from
-        :mod:`gamfit.penalties`.
     smooths:
         Settings of the formula's smooth terms, by the term's column (``"x"``) or tuple of
         columns (``("lat", "lon")``), in the order of the formula: a smooth from
@@ -435,8 +425,6 @@ def fit(
             "noise_offset": noise_offset,
             "flexible_link": flexible_link,
             "precision_hyperpriors": precision_hyperpriors,
-            "latents": latents,
-            "penalties": penalties,
             "smooths": smooths,
             "config": config,
         },

@@ -153,9 +153,7 @@ fn unsupported_request_fields(
             (field, _) => !["weights", "gpu", "training_table_kind"].contains(&field),
         })
         .map(|(field, _)| match field.as_str() {
-            "analytic_penalties" => "penalties",
             "ctn_stage1" | "frozen_ctn" => "transformation_normal_stage1",
-            "latent_coordinates" => "latents",
             field => field,
         })
         .collect()

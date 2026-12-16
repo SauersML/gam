@@ -13,8 +13,7 @@ attribute access:
 
 - ``gamfit.errors`` -- the exception hierarchy (``gamfit.errors.GamfitError``, ...)
 - ``gamfit.results`` -- result, prediction, and posterior-sample types
-- ``gamfit.smooth`` / ``gamfit.penalties`` -- smooth terms and their bases, and
-  analytic penalties
+- ``gamfit.smooth`` -- smooth terms and their bases
 - ``gamfit.reml`` -- array-level REML / ridge primitives
 - ``gamfit.topology`` -- topology selection and stacking
 - ``gamfit.manifolds`` -- Riemannian manifolds: exponential and logarithm maps
@@ -86,7 +85,6 @@ _SUBMODULES = frozenset(
         "errors",
         "inference",
         "manifolds",
-        "penalties",
         "reml",
         "response_geometry",
         "results",
@@ -104,7 +102,6 @@ if _TYPE_CHECKING:
         errors,
         inference,
         manifolds,
-        penalties,
         reml,
         response_geometry,
         results,

@@ -50,8 +50,6 @@ class ScalarFitOptions(TypedDict, total=False):
     noise_offset: str | None
     flexible_link: bool | None
     precision_hyperpriors: Any | None
-    latents: Mapping[str, Any] | None
-    penalties: Sequence[Any] | None
     smooths: Mapping[Any, Any] | None
     config: Mapping[str, Any] | None
 
@@ -62,11 +60,6 @@ class FitOptions(ScalarFitOptions, total=False):
     family: str
 
 
-# The options whose name in the document is not the option's own.
-_DOCUMENT_NAMES = {
-    "latents": "latent_coordinates",
-    "penalties": "analytic_penalties",
-}
 # The :func:`gamfit.fit` arguments that act outside the document.
 OUTSIDE_THE_REQUEST = (
     "warm_start_from",
@@ -102,7 +95,7 @@ def fit_request(options: Mapping[str, Any], *, caller: str) -> dict[str, Any]:
                     f"{type(value).__name__}"
                 )
             continue
-        document[_DOCUMENT_NAMES.get(name, name)] = _ENCODERS.get(name, jsonable)(value)
+        document[name] = _ENCODERS.get(name, jsonable)(value)
     for name, value in (options.get("config") or {}).items():
         keyword = _KEYWORD_FOR.get(name)
         if keyword is not None:
@@ -159,33 +152,6 @@ def _expectile_levels(value: Any) -> float | list[float]:
     return levels
 
 
-def _latent_documents(latents: Mapping[str, Any]) -> dict[str, Any]:
-    import numpy as np
-
-    from .smooth import LatentCoord
-
-    def rows(columns: Any) -> Any:
-        return None if columns is None else np.column_stack([columns])
-
-    out = {}
-    for name, latent in latents.items():
-        if not isinstance(latent, LatentCoord):
-            raise TypeError(
-                f"latents[{name!r}] is a {type(latent).__name__}, not a gamfit.smooth.LatentCoord"
-            )
-        document = {
-            "d": latent.d,
-            "init": rows(latent.init),
-            "aux_u": rows(latent.aux_u),
-            "aux_strength": latent.aux_strength,
-            "dim_selection": latent.dim_selection,
-        }
-        out[name] = {
-            field: jsonable(value) for field, value in document.items() if value is not None
-        }
-    return out
-
-
 def smooth_documents(smooths: Mapping[Any, Any]) -> list[dict[str, Any]]:
     """``smooths={columns: smooth}`` as the engine reads it.
 
@@ -206,37 +172,15 @@ def smooth_documents(smooths: Mapping[Any, Any]) -> list[dict[str, Any]]:
     return out
 
 
-def penalty_documents(penalties: Sequence[Any]) -> list[dict[str, Any]]:
-    """Analytic penalties as the engine reads them."""
-    from .penalties import Penalty
-
-    if isinstance(penalties, (str, bytes)) or not isinstance(penalties, Sequence):
-        raise TypeError("penalties must be a list of penalties from gamfit.penalties")
-    out: list[dict[str, Any]] = []
-    for index, penalty in enumerate(penalties):
-        if isinstance(penalty, Penalty):
-            out.extend(part.to_rust_descriptor() for part in penalty._parts())
-        else:
-            # A smooth describes a formula term and has its own argument.
-            raise TypeError(
-                f"penalties[{index}] is a {type(penalty).__name__}, not a penalty from "
-                "gamfit.penalties; a smooth goes into smooths={<symbol>: ...}"
-            )
-    return out
-
-
 _ENCODERS: dict[str, Callable[[Any], Any]] = {
     **{name: partial(_column, name) for name in ("offset", "weights", "noise_offset", "z_column")},
     "expectile_tau": _expectile_levels,
     "residual_columns": lambda names: [str(name) for name in names],
-    "latents": _latent_documents,
-    "penalties": penalty_documents,
     "smooths": smooth_documents,
 }
 # Every document field that has its own keyword, by the name `config` would use.
 _KEYWORD_FOR = {
     **{name: name for name in FitOptions.__annotations__ if name != "config"},
-    **{field: name for name, field in _DOCUMENT_NAMES.items()},
     **{name: name for name in OUTSIDE_THE_REQUEST},
     "ctn_stage1": "transformation_normal_stage1",
     "frozen_ctn": "transformation_normal_stage1",

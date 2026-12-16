@@ -34,8 +34,6 @@ __all__ = [
     "__doc__",
     "__version__",
     "affine_design_table",
-    "analytic_penalty_hvp",
-    "analytic_penalty_value_grad",
     "auc_from_predictions",
     "basis_adequacy_json",
     "brier_from_predictions",
@@ -85,7 +83,6 @@ __all__ = [
     "residuals_table",
     "sample_table",
     "select_topology_table",
-    "sheaf_harmonic_modes",
     "simplex_frechet_mean",
     "sklearn_fit_metadata",
     "smooth_significance",
@@ -304,10 +301,6 @@ class _ResponseGeometryModel:
 
 def affine_design_table(model: _FittedModel, rows: _EncodedTable) -> dict[Any, Any]: ...
 
-def analytic_penalty_hvp(blocks: Sequence[tuple[int, int]], penalties_json: str, target: NDArray[np.float64], v: NDArray[np.float64]) -> NDArray[np.float64]: ...
-
-def analytic_penalty_value_grad(blocks: Sequence[tuple[int, int]], penalties_json: str, target: NDArray[np.float64]) -> tuple[float, NDArray[np.float64]]: ...
-
 def auc_from_predictions(observed: Sequence[float], predicted_mean: Sequence[float]) -> float: ...
 
 def basis_adequacy_json(model: _FittedModel, rows: _EncodedTable) -> str: ...
@@ -405,8 +398,6 @@ def residuals_table(model: _FittedModel, rows: _EncodedTable, kind: str) -> NDAr
 def sample_table(model: _FittedModel, rows: _EncodedTable, samples: int | None, seed: int | None) -> dict[Any, Any]: ...
 
 def select_topology_table(rows: _EncodedTable, formula: str, candidates_json: str, config_json: str) -> tuple[list[tuple[str, float, _FittedModel]], list[tuple[str, str, str, Any | None]]]: ...
-
-def sheaf_harmonic_modes(blocks: Sequence[tuple[int, int]], penalties_json: str) -> int: ...
 
 def simplex_frechet_mean(values: ArrayLike, weights: ArrayLike | None = ...) -> NDArray[np.float64]: ...
 

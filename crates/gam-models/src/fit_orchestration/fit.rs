@@ -124,8 +124,7 @@ fn resolved_wiggle_inverse_link(
 
 type StandardBaseFit = crate::fit_orchestration::drivers::FittedTermCollectionWithSpec;
 
-/// Run the base standard fit: the three-way latent / coefficient-group /
-/// spatial dispatch.
+/// Run the base standard fit: with coefficient groups or by the spatial search.
 ///
 /// `realized_design` is the design already realized from `request.spec`,
 /// `request.data` and `options.resource_policy`, when a caller holds one. Only
@@ -136,26 +135,7 @@ fn fit_standard_base(
 ) -> Result<StandardBaseFit, gam_solve::estimate::EstimationError> {
     let family = &request.family;
     let options = &request.options;
-    if let Some(latent_coord) = request.latent_coord.as_ref() {
-        if !request.coefficient_groups.is_empty() || !request.penalty_block_gamma_priors.is_empty()
-        {
-            return Err(gam_solve::estimate::EstimationError::InvalidInput(
-                "latent-coordinate standard fits do not support coefficient_groups or \
-                 penalty_block_gamma_priors in the same request"
-                    .to_string(),
-            ));
-        }
-        fit_term_collectionwith_latent_coord_optimization(
-            request.data.view(),
-            request.y.as_ref().clone(),
-            request.weights.as_ref().clone(),
-            request.offset.as_ref().clone(),
-            &request.spec,
-            latent_coord,
-            family.clone(),
-            options,
-        )
-    } else if !request.coefficient_groups.is_empty()
+    if !request.coefficient_groups.is_empty()
         || !request.penalty_block_gamma_priors.is_empty()
     {
         let fitted = fit_term_collection_with_coefficient_groups_and_penalty_block_gamma_priors(
@@ -461,7 +441,7 @@ pub(crate) fn fit_standard_model_on_design(
     // spacing) and the response screen. Which one a model got depended on which
     // branch of the dispatch below it happened to take — the screen ran inside
     // `fit_term_collectionwith_spatial_length_scale_optimization`, so a
-    // collection carrying a latent coordinate or coefficient groups was resolved
+    // collection carrying coefficient groups was resolved
     // by geometry alone. `ℓ` decides WHICH span the representers occupy and λ
     // cannot move a span, so that is not a tuning difference between branches;
     // it is a different model. One sentinel gets one resolver, and it runs where

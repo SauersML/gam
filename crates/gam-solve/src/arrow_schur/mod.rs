@@ -25,8 +25,8 @@
 //!
 //! ## What this module does
 //!
-//! When a [`gam_terms::latent::LatentCoordValues`] block is
-//! registered with the design, each inner Gauss–Newton iteration must
+//! When every row has a latent point of its own, each inner Gauss–Newton
+//! iteration must
 //! solve the same normal equations that bundle adjustment solves:
 //! per-3D-point blocks are our per-row latent coordinates `t_i`, and
 //! per-camera shared parameters are our decoder coefficients `β`.

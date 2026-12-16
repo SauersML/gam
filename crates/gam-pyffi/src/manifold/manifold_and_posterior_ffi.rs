@@ -66,12 +66,11 @@ fn basis_adequacy_dataset_json_impl(
         .map_err(|err| format!("failed to serialize basis adequacy: {err}"));
     }
     let standard = standard_training_request(model, training, "basis_adequacy")?;
-    // The refit below is a plain standard fit at the frozen spec — no link
-    // wiggle and no latent-coordinate estimation — so its row law is the
-    // canonical family's whenever the likelihood is.
+    // The refit below is a plain standard fit at the frozen spec, with no link
+    // wiggle, so its row law is the canonical family's whenever the likelihood is.
     let canonical_family =
         gam::families::fit_orchestration::drivers::basis_adequacy_canonical_family(
-            &standard.family, false, false,
+            &standard.family, false,
         );
     let fitted = gam::families::fit_orchestration::drivers::fit_term_collection_forspec(
         standard.data.view(),
@@ -123,86 +122,6 @@ fn report_html_impl(model: &FittedModel) -> Result<String, String> {
         "Python report currently omits data-dependent diagnostics and smooth plots.".to_string(),
     );
     render_html(&report_input)
-}
-
-/// The analytic penalties of `penalties_json`, whose targets are positions in `blocks`, the rows
-/// and coordinates of the points that each reads.
-fn read_analytic_penalties(
-    blocks: Vec<(usize, usize)>,
-    penalties_json: &str,
-) -> Result<AnalyticPenaltyRegistry, String> {
-    let penalties: Vec<serde_json::Value> =
-        serde_json::from_str(penalties_json).map_err(|error| error.to_string())?;
-    let blocks = blocks
-        .into_iter()
-        .enumerate()
-        .map(|(position, (n, d))| LatentBlock::new(position.to_string(), n, d))
-        .collect::<Result<Vec<_>, _>>()?;
-    build_analytic_penalties(&blocks, &penalties)
-}
-
-/// How many independent sections a sheaf consistency penalty leaves free: the dimension of
-/// its null space.
-#[pyfunction]
-fn sheaf_harmonic_modes(blocks: Vec<(usize, usize)>, penalties_json: &str) -> PyResult<usize> {
-    let registry = read_analytic_penalties(blocks, penalties_json).map_err(py_value_error)?;
-    match registry.penalties.as_slice() {
-        [AnalyticPenaltyKind::SheafConsistency(penalty)] => {
-            penalty.harmonic_modes().map_err(py_value_error)
-        }
-        _ => Err(py_value_error("expected one sheaf consistency penalty".to_string())),
-    }
-}
-
-/// Calls `visit` with every penalty and its outer coordinates, which are all zero: the strength
-/// that its descriptor gives.
-fn each_analytic_penalty(
-    blocks: Vec<(usize, usize)>,
-    penalties_json: &str,
-    mut visit: impl FnMut(&AnalyticPenaltyKind, ArrayView1<'_, f64>),
-) -> PyResult<()> {
-    let registry = read_analytic_penalties(blocks, penalties_json).map_err(py_value_error)?;
-    let rho = Array1::<f64>::zeros(registry.total_rho_count());
-    registry.validate_rho(rho.view()).map_err(py_value_error)?;
-    for (penalty, (range, ..)) in registry.penalties.iter().zip(registry.rho_layout()) {
-        visit(penalty, rho.slice(s![range]));
-    }
-    Ok(())
-}
-
-/// The sum of the penalties at `target`, and its gradient.
-#[pyfunction]
-fn analytic_penalty_value_grad<'py>(
-    py: Python<'py>,
-    blocks: Vec<(usize, usize)>,
-    penalties_json: &str,
-    target: PyReadonlyArray1<'py, f64>,
-) -> PyResult<(f64, Bound<'py, PyArray1<f64>>)> {
-    let target = target.as_array();
-    let mut value = 0.0;
-    let mut grad = Array1::<f64>::zeros(target.len());
-    each_analytic_penalty(blocks, penalties_json, |penalty, rho| {
-        value += penalty.value(target, rho);
-        grad += &penalty.grad_target(target, rho);
-    })?;
-    Ok((value, grad.into_pyarray(py)))
-}
-
-/// The Hessian of the sum of the penalties at `target`, times `v`.
-#[pyfunction]
-fn analytic_penalty_hvp<'py>(
-    py: Python<'py>,
-    blocks: Vec<(usize, usize)>,
-    penalties_json: &str,
-    target: PyReadonlyArray1<'py, f64>,
-    v: PyReadonlyArray1<'py, f64>,
-) -> PyResult<Bound<'py, PyArray1<f64>>> {
-    let (target, v) = (target.as_array(), v.as_array());
-    let mut product = Array1::<f64>::zeros(target.len());
-    each_analytic_penalty(blocks, penalties_json, |penalty, rho| {
-        product += &penalty.hvp(target, rho, v);
-    })?;
-    Ok(product.into_pyarray(py))
 }
 
 fn parse_fit_config(config_json: Option<&str>) -> Result<FitConfig, String> {

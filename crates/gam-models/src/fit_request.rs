@@ -13,7 +13,7 @@ mod document;
 
 pub use document::{
     CtnStage1ConfigDocument, CtnStage1Document, FitRequestConfigDocument, FitRequestDocument,
-    LatentCoordinateDocument, PrecisionHyperpriorDocument,
+    PrecisionHyperpriorDocument,
 };
 
 pub use crate::survival::{
@@ -133,8 +133,6 @@ pub(crate) fn resolve_fit_request_config(
     }
     fit_config.penalty_block_gamma_priors =
         parse_precision_hyperpriors(json_config.precision_hyperpriors)?;
-    fit_config.latents = json_config.latent_coordinates.unwrap_or_default();
-    fit_config.analytic_penalties = json_config.analytic_penalties.unwrap_or_default();
     fit_config.smooths = json_config.smooths.unwrap_or_default();
     fit_config.family = json_config.family;
     fit_config.negative_binomial_theta = json_config.negative_binomial_theta;
