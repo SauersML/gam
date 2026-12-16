@@ -4,8 +4,12 @@
   such a fit are the mean of a normal truncated to its constraints, but a row was deleted from that
   mean with the curvature at the mode. Where a constraint binds this moved the mean across it: for 12
   rows and a location that must not be negative, the predictor without a row was off by 0.077 for a
-  true change of at most 0.031, and is now within 0.005. Leverages and predictor variances of these
+  true change of at most 0.031, and is now within 0.006. Leverages and predictor variances of these
   fits are those of the truncated law; a constrained fit without posterior moments is refused.
+- **`gam diagnose` weighs the rows of an expectile fit as the fit did.** The leverages and leave-one-out
+  predictors left out the weight that depends on the side of the curve a row is on. At `tau = 0.9` the
+  leverages of 40 rows summed to 4.17 for one coefficient, now 1; the predictor without a row was off
+  by up to 0.247 for a true change of at most 0.155, now 0.006.
 - **The band of a constrained fit uses the covariance the fit reports.** An expectile fit reports a
   sandwich covariance, and a marginal-slope fit adds the uncertainty of its estimated score. With a
   monotone or bounded term the standard errors held these and the credible band did not: it was built

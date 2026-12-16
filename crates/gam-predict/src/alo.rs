@@ -2,15 +2,16 @@ use std::{ops::Range, sync::Arc};
 
 use gam_data::EncodedDataset;
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix, ReparamOperator};
-use gam_models::fit_orchestration::resolve_weight_column;
+use gam_models::fit_orchestration::{expectile_row_weights, resolve_weight_column};
 use gam_models::gamlss::{
     BinomialLocationScaleAloRowInput, DispersionFamilyKind, GaussianLocationScaleAloRowInput,
     binomial_location_scale_alo_row_geometry, dispersion_alo_row_geometry,
     gaussian_location_scale_alo_row_geometry,
 };
 use gam_models::inference::model::{
-    FittedModel, PredictModelClass, SavedLinkWiggleRuntime, binomial_location_scale_threshold_beta,
-    gaussian_location_scale_mean_beta, location_scale_noise_beta,
+    FittedEstimator, FittedModel, PredictModelClass, SavedLinkWiggleRuntime,
+    binomial_location_scale_threshold_beta, gaussian_location_scale_mean_beta,
+    location_scale_noise_beta,
 };
 use gam_models::survival::predict::{
     FittedSurvivalRows, SurvivalPredictEstimand, SurvivalPredictRequest, fitted_survival_rows,
@@ -435,27 +436,6 @@ fn standard_likelihood(model: &FittedModel) -> Result<(GlmLikelihoodSpec, f64), 
     Ok((likelihood, scale))
 }
 
-/// The covariance, at unit dispersion, of the law a constrained fit reports: a normal truncated to
-/// its constraints, whose mean are the saved coefficients. `None` for a fit without constraints.
-fn truncated_covariance(model: &FittedModel) -> Result<Option<Array2<f64>>, EstimationError> {
-    let fit = fitted(model)?;
-    let constrained = fit.geometry.as_ref().and_then(|saved| saved.constrained_posterior.as_ref());
-    if constrained.is_none() {
-        return Ok(None);
-    }
-    let covariance = fit.beta_covariance().ok_or_else(|| {
-        invalid(
-            "leave-one-out diagnostics of a constrained fit delete a row from its truncated \
-             posterior, whose moments this fit does not report",
-        )
-    })?;
-    let scale = match model.predict_model_class() {
-        PredictModelClass::Standard => standard_likelihood(model)?.1,
-        _ => 1.0,
-    };
-    Ok(Some(covariance / scale))
-}
-
 fn compute_saved_standard_alo(
     model: &FittedModel,
     input: &PredictInput,
@@ -499,12 +479,18 @@ fn compute_saved_standard_alo(
     }
     let eta = input.design.dot(beta) + &input.offset;
     let (likelihood, scale) = standard_likelihood(model)?;
-    let [score, curvature, expected] = gam_solve::pirls::row_likelihood_derivatives(
-        observations.response.view(),
-        &eta,
-        observations.prior_weights.view(),
-        &likelihood,
-    )?;
+    let (response, prior) = (observations.response.view(), observations.prior_weights.view());
+    // An expectile fit solved for a Gaussian working model whose weights depend on the residuals.
+    let weights = match model.estimator() {
+        FittedEstimator::Expectile { tau } => {
+            expectile_row_weights(response, eta.view(), prior, *tau)
+        }
+        FittedEstimator::Likelihood | FittedEstimator::ExpectileLocationScale { .. } => {
+            prior.to_owned()
+        }
+    };
+    let [score, curvature, expected] =
+        gam_solve::pirls::row_likelihood_derivatives(response, &eta, weights.view(), &likelihood)?;
     let coordinates = vec![coordinate("eta", &input.design, &(0..beta.len()))];
     let mut alo = multicoordinate_alo(model, eta.len(), coordinates, |row| {
         Ok(AloRowGeometry {
@@ -528,7 +514,8 @@ fn compute_saved_standard_alo(
 /// together span the fitted coefficients.
 ///
 /// The Hessian of a constrained fit belongs to its mode, not to the mean it reports, so its rows are
-/// deleted from the truncated law around that mean.
+/// deleted from the truncated law around that mean. What a fit adds to its covariance afterwards, a
+/// sandwich or the uncertainty of an estimated score, is no part of that law.
 fn multicoordinate_alo(
     model: &FittedModel,
     rows: usize,
@@ -546,14 +533,12 @@ fn multicoordinate_alo(
         designs.push(design);
         ranges.push(range);
     }
-    let truncated = truncated_covariance(model)?;
-    let (designs, ranges, posterior) = match &truncated {
-        Some(covariance) => (designs, ranges, AloPosterior::Covariance(covariance)),
-        None => {
-            let (designs, ranges) =
-                pullback_saved_coordinate_designs(class, geometry.gauge, designs, ranges)?;
-            (designs, ranges, AloPosterior::Precision(geometry.penalized_hessian))
-        }
+    let (designs, ranges) =
+        pullback_saved_coordinate_designs(class, geometry.gauge, designs, ranges)?;
+    let truncated = fitted(model)?.solved_constrained_covariance()?;
+    let posterior = match &truncated {
+        Some(covariance) => AloPosterior::Covariance(covariance),
+        None => AloPosterior::Precision(geometry.penalized_hessian),
     };
     let diagnostics = compute_multiblock_alo(&MultiBlockAloInput {
         n_obs: rows,
@@ -894,7 +879,8 @@ mod tests {
     /// The rows of an interval-censored fit are replayed with the likelihood it was fitted by: at the
     /// mode the saved Hessian is their information plus the penalty, so their leverages sum to the
     /// fit's effective degrees of freedom. The fit itself reports the mean of the law truncated to its
-    /// monotone baseline, whose variances are smaller.
+    /// monotone baseline, whose variances are smaller. What it adds to the covariance it reports is no
+    /// part of the law a row is deleted from.
     #[test]
     fn interval_censored_leverages_sum_to_the_effective_degrees_of_freedom() {
         crate::test_support::init_parallelism();
@@ -930,6 +916,11 @@ mod tests {
             compute_saved_model_alo(model, &input, &observed).expect("replay")
         };
         let reported = replay(&FittedModel::from_payload(payload.clone()));
+        let mut widened = payload.clone();
+        let covariance = widened.fit_result.as_mut().and_then(|fit| fit.covariance_conditional.as_mut());
+        covariance.expect("a published covariance").mapv_inplace(|value| 4.0 * value);
+        let widened = replay(&FittedModel::from_payload(widened));
+        assert_eq!(widened.diagnostics.leverage, reported.diagnostics.leverage);
 
         let fit = payload.fit_result.as_mut().expect("fit");
         let geometry = fit.geometry.as_mut().expect("geometry");
@@ -954,9 +945,10 @@ mod tests {
     }
 
     /// The same holds for a single index under a link that is not canonical: its Hessian is made of
-    /// the observed curvature of the rows, and so are its leverages.
+    /// the observed curvature of the rows, and so are its leverages. That of an expectile fit has the
+    /// asymmetric weights of the rows.
     #[test]
-    fn the_leverages_of_a_noncanonical_link_sum_to_the_effective_degrees_of_freedom() {
+    fn the_leverages_of_a_single_index_sum_to_the_effective_degrees_of_freedom() {
         crate::test_support::init_parallelism();
         let table = |response: &dyn Fn(usize, f64) -> f64| {
             let records = (0..160)
@@ -984,27 +976,29 @@ mod tests {
         let headers = learned.headers().expect("headers").iter().map(str::to_string).collect();
         let records = learned.records().collect::<Result<Vec<_>, _>>().expect("records");
         let learned = encode_recordswith_inferred_schema(headers, records).expect("table");
-        for (family, link, table) in [
-            ("binomial", "cloglog", table(&event)),
-            ("binomial", "probit", table(&event)),
-            ("binomial", "sas", learned),
-            ("gamma", "log", table(&positive)),
+        for (family, link, levels, table) in [
+            ("binomial", Some("cloglog"), None, table(&event)),
+            ("binomial", Some("probit"), None, table(&event)),
+            ("binomial", Some("sas"), None, learned),
+            ("gamma", Some("log"), None, table(&positive)),
+            ("expectile", None, Some(vec![0.9]), table(&|rank, x| positive(rank, x).ln())),
         ] {
             let config = FitConfig {
                 family: Some(family.to_string()),
-                link: Some(link.to_string()),
+                link: link.map(str::to_string),
+                expectile_tau: levels,
                 ..FitConfig::default()
             };
             let payload = fit_formula_to_payload("y ~ s(x)".to_string(), &table, &config)
-                .unwrap_or_else(|error| panic!("{family}, {link}: {error}"));
+                .unwrap_or_else(|error| panic!("{family}, {link:?}: {error}"));
             let model = FittedModel::from_payload(payload);
             let observed = SavedAloObservations::read(&model, &table).expect("observations");
             let input = saved_alo_input(&model, &table).expect("rows");
             let alo = compute_saved_model_alo(&model, &input, &observed)
-                .unwrap_or_else(|error| panic!("{family}, {link}: {error}"));
+                .unwrap_or_else(|error| panic!("{family}, {link:?}: {error}"));
             let sum = alo.diagnostics.leverage.sum();
             let edf = fitted(&model).expect("fit").edf_total().expect("degrees of freedom");
-            assert!((sum - edf).abs() <= 1.0e-6 * edf, "{family}, {link}: {sum} for {edf}");
+            assert!((sum - edf).abs() <= 1.0e-6 * edf, "{family}, {link:?}: {sum} for {edf}");
         }
     }
 

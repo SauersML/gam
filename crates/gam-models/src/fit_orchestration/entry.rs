@@ -300,7 +300,7 @@ fn weighted_empirical_expectile(z: &[f64], p: &[f64], tau: f64) -> Result<f64, S
 /// matches Newey–Powell's lower-closed asymmetric loss and is what `expectreg`
 /// uses. The fixed point is independent of the tie convention because ties form
 /// a measure-zero set under any continuous response.
-fn expectile_row_weights(
+pub fn expectile_row_weights(
     y: ArrayView1<f64>,
     mu: ArrayView1<f64>,
     base: ArrayView1<f64>,

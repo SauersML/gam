@@ -1,8 +1,8 @@
 //! The posterior of a constrained fit under either covariance definition, as its intervals and its
 //! draws read it.
 
-use super::{EstimationError, InferenceCovarianceMode, UnifiedFitResult};
-use crate::constrained_posterior::ConstrainedPosteriorGeometry;
+use super::{EstimationError, FitGeometry, InferenceCovarianceMode, UnifiedFitResult};
+use crate::constrained_posterior::{ConstrainedPosteriorGeometry, ConstrainedPosteriorMomentStatus};
 use faer::Side;
 use gam_linalg::faer_ndarray::FaerCholesky;
 use gam_linalg::matrix::{SymmetricMatrix, symmetrize_in_place};
@@ -42,6 +42,15 @@ pub(crate) fn reduced_covariance(gauge: &Gauge, raw: &Array2<f64>) -> Result<Arr
     reduced_factor(gauge, &half)
 }
 
+/// What the Hessian of a constrained fit says of its coefficients, in the active coordinates.
+struct SolvedLaw<'a> {
+    geometry: &'a FitGeometry,
+    posterior: &'a ConstrainedPosteriorGeometry,
+    /// `scale·H⁻¹`, the covariance of the Gaussian the constraints act on.
+    gaussian: Array2<f64>,
+    scale: f64,
+}
+
 /// The published covariance and the one its Hessian gives are one where they differ by less than this
 /// part of the standard deviations, a tenth of the accuracy of the truncated moments in them.
 const SAME_COVARIANCE: f64 = 1e-4;
@@ -67,6 +76,47 @@ impl UnifiedFitResult {
         Ok(differs.then_some(added))
     }
 
+    fn solved_law(&self) -> Result<SolvedLaw<'_>, EstimationError> {
+        self.require_posterior_mean("the law of a constrained fit")?;
+        let geometry = self.geometry.as_ref();
+        let (Some(geometry), Some(posterior)) =
+            (geometry, geometry.and_then(|held| held.constrained_posterior.as_ref()))
+        else {
+            return Err(EstimationError::InvalidInput(
+                "this fit carries no constrained posterior".to_string(),
+            ));
+        };
+        geometry.coefficient_gauge.validate().map_err(EstimationError::InvalidInput)?;
+        let p = geometry.coefficient_gauge.reduced_total();
+        posterior.validate_for_dimension(p).map_err(EstimationError::InvalidInput)?;
+        let hessian = SymmetricMatrix::Dense(geometry.penalized_hessian.as_array().clone());
+        let scale = self.coefficient_covariance_scale()?;
+        let mut gaussian = hessian
+            .factorize(SymmetricAssembly::penalized_gram(0, p))
+            .and_then(|factor| factor.solvemulti(&Array2::eye(p)))
+            .map_err(EstimationError::InvalidInput)?
+            * scale;
+        symmetrize_in_place(&mut gaussian);
+        Ok(SolvedLaw { geometry, posterior, gaussian, scale })
+    }
+
+    /// The covariance of a constrained fit's posterior at unit dispersion, in the active coordinates
+    /// and from its Hessian alone: the law each row had its part in, without what the fit added to
+    /// the covariance it reports. `None` for a fit without constraints.
+    pub fn solved_constrained_covariance(&self) -> Result<Option<Array2<f64>>, EstimationError> {
+        if self.geometry.as_ref().is_none_or(|held| held.constrained_posterior.is_none()) {
+            return Ok(None);
+        }
+        let SolvedLaw { posterior, gaussian, scale, .. } = self.solved_law()?;
+        let covariance = match &posterior.moment_status {
+            ConstrainedPosteriorMomentStatus::BoundaryApproximation { approximation, .. } => {
+                approximation.covariance()
+            }
+            _ => posterior.covariance(&gaussian).map_err(EstimationError::InvalidInput)?,
+        };
+        Ok(Some(covariance / scale))
+    }
+
     /// The constrained posterior in the active coefficient frame, with the covariance of the
     /// Gaussian its constraints act on.
     ///
@@ -83,27 +133,8 @@ impl UnifiedFitResult {
         &self,
         mode: InferenceCovarianceMode,
     ) -> Result<(Array2<f64>, ConstrainedPosteriorGeometry), EstimationError> {
-        self.require_posterior_mean("the law of a constrained fit")?;
-        let geometry = self.geometry.as_ref();
-        let (Some(geometry), Some(posterior)) =
-            (geometry, geometry.and_then(|held| held.constrained_posterior.as_ref()))
-        else {
-            return Err(EstimationError::InvalidInput(
-                "this fit carries no constrained posterior".to_string(),
-            ));
-        };
+        let SolvedLaw { geometry, posterior, gaussian: conditional, scale } = self.solved_law()?;
         let gauge = &geometry.coefficient_gauge;
-        gauge.validate().map_err(EstimationError::InvalidInput)?;
-        let p = gauge.reduced_total();
-        posterior.validate_for_dimension(p).map_err(EstimationError::InvalidInput)?;
-        let hessian = SymmetricMatrix::Dense(geometry.penalized_hessian.as_array().clone());
-        let scale = self.coefficient_covariance_scale()?;
-        let mut conditional = hessian
-            .factorize(SymmetricAssembly::penalized_gram(0, p))
-            .and_then(|factor| factor.solvemulti(&Array2::eye(p)))
-            .map_err(EstimationError::InvalidInput)?
-            * scale;
-        symmetrize_in_place(&mut conditional);
         let added = self.added_covariance(gauge, &conditional, posterior)?;
         // `C`, kept whole or as its factor `B` (#3283).
         let smoothing = if mode == InferenceCovarianceMode::Conditional {
