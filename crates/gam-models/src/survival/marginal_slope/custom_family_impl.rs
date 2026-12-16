@@ -536,6 +536,11 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         !self.per_z_slope_active() && parameter_block_specs_match_rows(specs, self.n)
     }
 
+    fn outer_hyper_hessian_dense_available(&self, specs: &[ParameterBlockSpec]) -> bool {
+        // One slope per score publishes no second derivative of the joint Hessian.
+        !self.per_z_slope_active() && parameter_block_specs_match_rows(specs, self.n)
+    }
+
     fn outer_hyper_hessian_hvp_available(&self, specs: &[ParameterBlockSpec]) -> bool {
         // The exact outer Hessian over θ=(ρ,ψ[,log σ]) can be applied without
         // pairwise θθ materialization: coefficient-Hessian drift terms use the

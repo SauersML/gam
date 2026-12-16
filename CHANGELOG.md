@@ -23,6 +23,8 @@
   outer Hessian is now marked incomplete, the certificate reports "curvature not checked" beside
   the gradient test, which is as strict as before, and the fit publishes no smoothing-corrected
   covariance and says why. The conditional covariance is unaffected.
+  A survival marginal-slope fit with one slope per score lacked a term in the same way. It now
+  chooses its smoothing on the gradient alone.
 
 - **Predictions of a flexible-link fit use the right standard errors** (gam#2141). A fit with
   `link(type=flexible(...))` holds the index of its link basis fixed, but its standard errors

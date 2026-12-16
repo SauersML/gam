@@ -53,6 +53,8 @@ struct TiltedDoubleWellFamily {
     homotopy_zero_builds: Option<Arc<AtomicUsize>>,
     /// Whether the family publishes `d⁴w/dβ⁴`, which the outer Hessian needs.
     publishes_second_curvature_derivative: bool,
+    /// Whether the family declares an outer Hessian.
+    declares_outer_hessian: bool,
 }
 
 /// The convexifier a homotopy member blends the double well into, so the zero
@@ -70,6 +72,7 @@ impl TiltedDoubleWellFamily {
             homotopy_builds: None,
             homotopy_zero_builds: None,
             publishes_second_curvature_derivative: true,
+            declares_outer_hessian: true,
         }
     }
 
@@ -190,6 +193,10 @@ impl CustomFamily for TiltedDoubleWellFamily {
         Ok(self
             .publishes_second_curvature_derivative
             .then(|| array![[quartic * 24.0 * u[0] * v[0]]]))
+    }
+
+    fn outer_hyper_hessian_dense_available(&self, specs: &[ParameterBlockSpec]) -> bool {
+        self.declares_outer_hessian && !specs.is_empty()
     }
 
     fn exact_newton_outer_curvature(
@@ -519,21 +526,19 @@ fn a_custom_family_fit_publishes_its_likelihood_curvature() {
     assert!(curvature[[0, 0]] < 0.0, "the double well's data curvature is negative at its mode");
 }
 
-/// Without the second derivative of its curvature a family has no complete outer Hessian. Its fit
-/// says so, and takes no covariance correction from the incomplete one.
+/// Without the second derivative of its curvature a family has no outer Hessian. One that declares
+/// the Hessian all the same is refused with the name of what is missing, and one that does not is
+/// searched on its gradient. At this optimum the Hessian without that term is 3.50 and the complete
+/// one 6.77, so Newton steps on it would shrink the error by 0.93 each.
 #[test]
 fn a_missing_second_curvature_derivative_is_named() {
-    use gam_solve::model_types::CurvatureEvidence;
-    let fit = |publishes_second_curvature_derivative| {
+    let fit = |publishes_second_curvature_derivative, declares_outer_hessian| {
         let family = TiltedDoubleWellFamily {
             publishes_second_curvature_derivative,
+            declares_outer_hessian,
             ..TiltedDoubleWellFamily::new(TILT)
         };
-        let options = BlockwiseFitOptions {
-            use_outer_hessian: true,
-            compute_covariance: true,
-            ..double_well_options()
-        };
+        let options = BlockwiseFitOptions { use_outer_hessian: true, ..double_well_options() };
         // One row resolves the criterion to 1/2, and the search then stops where its curvature is
         // negative. A thousand rows resolve its minimum.
         let rows = gam_problem::test_support::spec_from_dense("rows", Array2::ones((1000, 1)));
@@ -543,18 +548,17 @@ fn a_missing_second_curvature_derivative_is_named() {
             ..double_well_spec(2.0)
         };
         fit_custom_family(&family, &[spec], &options)
-            .expect("the gradient alone decides stationarity where the curvature is incomplete")
     };
-    let certificate = |fit: &gam_solve::model_types::UnifiedFitResult| {
-        let certificate = fit.artifacts.criterion_certificate.as_ref();
-        certificate.expect("a searched fit carries its certificate").clone()
-    };
-    let complete = certificate(&fit(true));
-    assert!(matches!(complete.curvature, CurvatureEvidence::Measured { psd: true }), "{complete:?}");
-    let incomplete = fit(false);
-    let withheld = certificate(&incomplete);
-    assert!(matches!(withheld.curvature, CurvatureEvidence::Incomplete { .. }), "{withheld:?}");
-    assert!(incomplete.covariance_corrected.is_none());
+    let complete = fit(true, true).expect("the complete Hessian certifies the minimum");
+    let certificate = complete.artifacts.criterion_certificate.as_ref();
+    assert_eq!(certificate.expect("a searched fit is certified").hessian_psd(), Some(true));
+    let refused = fit(false, true).expect_err("a declared Hessian needs all its terms");
+    assert!(
+        refused.to_string().contains("exact_newton_joint_hessiansecond_directional_derivative"),
+        "{refused}"
+    );
+    let on_gradient = fit(false, false).expect("the gradient alone finds the minimum");
+    assert!((on_gradient.log_lambdas[0] - 1.62403028).abs() < 1.0e-5, "{}", on_gradient.log_lambdas);
 }
 
 /// The end-to-end property: a whole production fit is a function of the model
