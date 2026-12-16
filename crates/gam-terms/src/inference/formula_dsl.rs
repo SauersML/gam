@@ -948,13 +948,17 @@ pub(crate) fn option_bool(
 }
 
 /// The entries of a list value, without their quotes, or `None` for a single value.
-/// `[a, b]`, `c(a, b)` and `(a, b)` are the same list, and a list may hold lists.
+/// `[a, b]`, `c(a, b)` and `(a, b)` are the same list, and a list may hold lists. An
+/// entry left out, as in `[a, , b]`, stays as an empty one for the option to refuse.
 pub(crate) fn option_list(raw: &str) -> Option<Vec<&str>> {
     let raw = raw.trim();
     let body = raw
         .strip_prefix('[')
         .and_then(|rest| rest.strip_suffix(']'))
         .or_else(|| raw.strip_prefix('c').unwrap_or(raw).strip_prefix('(')?.strip_suffix(')'))?;
+    if body.trim().is_empty() {
+        return Some(Vec::new());
+    }
     let mut depth = 0usize;
     let entries = body.split(|c: char| {
         if matches!(c, '[' | '(') {
@@ -964,7 +968,7 @@ pub(crate) fn option_list(raw: &str) -> Option<Vec<&str>> {
         }
         c == ',' && depth == 0
     });
-    Some(entries.map(|entry| strip_quotes(entry.trim())).filter(|entry| !entry.is_empty()).collect())
+    Some(entries.map(|entry| strip_quotes(entry.trim())).collect())
 }
 
 /// [`option_list`], reading a single value as a list of one.

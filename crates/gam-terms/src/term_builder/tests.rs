@@ -2310,7 +2310,12 @@ fn per_margin_options_take_one_value_or_one_per_margin() {
         assert_eq!(read(list, 2), Ok(vec![Some(1), Some(3)]), "{list}");
     }
     assert_eq!(read("[1, none]", 2), Ok(vec![Some(1), None]));
-    for (raw, expected) in [("[1, 2, 3]", "3 entries for 2 margins"), ("[1, banana]", "'banana'")] {
+    for (raw, expected) in [
+        ("[1, 2, 3]", "3 entries for 2 margins"),
+        ("[1, banana]", "'banana'"),
+        ("[, 3]", "'' is not a number"),
+        ("[1, 3,]", "'' is not a number"),
+    ] {
         let error = read(raw, 2).expect_err(raw);
         assert!(error.contains(expected) && error.contains(raw), "{error}");
     }
@@ -5394,6 +5399,8 @@ fn scalar_bs_on_te_is_broadcast_to_every_margin() {
 #[test]
 fn domain_is_validated_against_the_data_and_its_own_shape() {
     let ds = smooth_option_dataset();
+    let gap = formula_error("y ~ s(x, domain=[0, , 1])", &ds);
+    assert!(gap.contains("domain=[0, , 1] must be an interval"), "{gap}");
     let outside = formula_error("y ~ s(x, domain=[0.1, 1])", &ds);
     assert!(outside.contains("in term s(x"), "{outside}");
     assert!(outside.contains("domain=[0.1, 1] does not contain the data"), "{outside}");

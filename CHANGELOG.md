@@ -43,7 +43,8 @@
   built in coefficients of its own. It now has the basis and penalties of `s(x)`, as a list of
   shapes and `te()` already had.
   **Breaking:** each shape has one name. `increasing`, `mono_inc`, `mpi`, `cvx` and the like are
-  refused with the name to use.
+  refused with the name to use. An empty entry in the list of any option, as in
+  `domain=[0,,1]`, is refused instead of dropped.
 
 - **Smooths wrap where the formula says.** `duchon(x, periodic=true, period=2*pi)` wrapped at the
   observed range and ignored the period, and `te(x, z, bs='cyclic')` left both margins open unless

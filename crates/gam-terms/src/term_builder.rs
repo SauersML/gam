@@ -610,13 +610,9 @@ pub fn build_termspec(
                 inner_options.remove("by");
                 // The shape belongs to the term and not to its basis, which decides only
                 // whether there is one shape or one per margin.
-                let shape_expr = inner_options
-                    .remove("shape")
-                    .map(|raw| crate::smooth::parse_shape_expr(&raw))
-                    .transpose()
-                    .map_err(TermBuilderError::invalid_option)?;
-                if let Some(expr) = &shape_expr {
-                    default_shaped_tensor_margins(*kind, vars.len(), expr, &mut inner_options);
+                let shape = inner_options.remove("shape");
+                if let Some(raw) = &shape {
+                    default_shaped_tensor_margins(*kind, vars.len(), raw, &mut inner_options);
                 }
                 if let Some((_, by_col, _)) = by {
                     inject_by_level_sizing_rows(&mut inner_options, ds, by_col);
@@ -640,13 +636,15 @@ pub fn build_termspec(
                 // Name the term: an option error ("penalty_order=3 exceeds
                 // ...") is ambiguous in a formula with several smooths.
                 .map_err(|e| format!("in term {label}: {e}"))?;
-                let shape = match &shape_expr {
+                let shape = match shape {
                     None => ShapeSpec::None,
-                    Some(expr) => crate::smooth::resolve_shape_spec(
-                        expr,
+                    Some(raw) => crate::smooth::parse_shape_spec(
+                        &raw,
                         crate::smooth::shape_tensor_margin_count(&inner_basis),
                     )
-                    .map_err(TermBuilderError::invalid_option)?,
+                    .map_err(|error| {
+                        TermBuilderError::invalid_option(format!("in term {label}: {error}"))
+                    })?,
                 };
                 if let Some((by_name, by_col, by_kind)) = by {
                     match by_kind {
@@ -1185,7 +1183,7 @@ fn explicit_knots(options: &BTreeMap<String, String>) -> Option<Vec<&str>> {
 fn default_shaped_tensor_margins(
     kind: SmoothKind,
     dim: usize,
-    shape: &crate::smooth::ShapeExpr,
+    shape: &str,
     options: &mut BTreeMap<String, String>,
 ) {
     if !matches!(kind, SmoothKind::Te | SmoothKind::Ti)
@@ -1193,10 +1191,13 @@ fn default_shaped_tensor_margins(
     {
         return;
     }
-    let crate::smooth::ShapeExpr::List(entries) = shape else {
+    let Some(margins) = option_list(shape) else {
         return;
     };
-    if entries.len() != dim || entries.iter().all(|entry| entry.is_none()) {
+    let is_free = |margin: &&str| {
+        option_entries(margin).iter().all(|shape| shape.eq_ignore_ascii_case("none"))
+    };
+    if margins.len() != dim || margins.iter().all(is_free) {
         return;
     }
     options.insert("bs".to_string(), format!("[{}]", vec!["ps"; dim].join(", ")));

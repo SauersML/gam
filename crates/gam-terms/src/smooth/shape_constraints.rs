@@ -10,10 +10,7 @@
 //! A term's request is a [`ShapeSpec`]: either one conjunction of atomic
 //! shapes for a 1-D smooth (`shape=[monotone_increasing, concave]`), or one
 //! conjunction per margin of a `te()` tensor product
-//! (`shape=[monotone_increasing, none]`). This module is the single source of
-//! truth for the shape grammar: the formula DSL, the `smooths={...}` override
-//! descriptors and the Python `constraints=` rewrite all parse through
-//! [`parse_shape_expr`] / [`resolve_shape_spec`].
+//! (`shape=[monotone_increasing, none]`). [`parse_shape_spec`] reads both.
 
 use super::{
     ShapeConstraint, SmoothBasisSpec, SmoothTermSpec, TensorBSplineIdentifiability,
@@ -22,6 +19,7 @@ use super::{
 use crate::basis::{
     BSplineBasisSpec, BSplineIdentifiability, BSplineKnotSpec, BasisError, BasisMetadata, OneDimensionalBoundary,
 };
+use crate::inference::formula_dsl::{option_entries, option_list};
 use gam_problem::LinearInequalityConstraints;
 use ndarray::{Array1, Array2, ArrayView1, s};
 use serde::{Deserialize, Serialize};
@@ -32,8 +30,10 @@ use std::fmt;
 /// At most one monotone direction and one curvature direction can be held, so
 /// the contradictory pairs (increasing with decreasing, convex with concave)
 /// are unrepresentable: [`ShapeSet::insert`] rejects them with an explanation
-/// of the degenerate function class they would force.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// of the degenerate function class they would force. It is saved as its list of
+/// atoms, so a saved model cannot hold them either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(try_from = "Vec<ShapeConstraint>", into = "Vec<ShapeConstraint>")]
 pub struct ShapeSet {
     monotone: Option<ShapeConstraint>,
     curvature: Option<ShapeConstraint>,
@@ -102,13 +102,23 @@ impl ShapeSet {
             _ => None,
         }
     }
+}
 
-    fn from_atoms(atoms: &[ShapeConstraint]) -> Result<Self, String> {
+impl TryFrom<Vec<ShapeConstraint>> for ShapeSet {
+    type Error = String;
+
+    fn try_from(atoms: Vec<ShapeConstraint>) -> Result<Self, String> {
         let mut set = Self::default();
-        for &atom in atoms {
+        for atom in atoms {
             set.insert(atom)?;
         }
         Ok(set)
+    }
+}
+
+impl From<ShapeSet> for Vec<ShapeConstraint> {
+    fn from(set: ShapeSet) -> Self {
+        set.atoms().collect()
     }
 }
 
@@ -130,12 +140,7 @@ impl fmt::Display for ShapeSet {
 ///   wrapper) by a conjunction of atoms.
 /// * [`ShapeSpec::PerMargin`] constrains a `te()` tensor product along each
 ///   margin in margin order; an empty entry leaves that margin free.
-///
-/// Persisted payloads written before per-margin and multi-atom shapes existed
-/// store a bare [`ShapeConstraint`] variant name, and a spec with at most one
-/// atom still serializes that way.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(try_from = "ShapeSpecRepr", into = "ShapeSpecRepr")]
 pub enum ShapeSpec {
     #[default]
     None,
@@ -209,213 +214,6 @@ impl fmt::Display for ShapeSpec {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(untagged)]
-enum ShapeSpecRepr {
-    Atom(ShapeConstraint),
-    Joint {
-        joint: Vec<ShapeConstraint>,
-    },
-    PerMargin {
-        per_margin: Vec<Vec<ShapeConstraint>>,
-    },
-}
-
-impl TryFrom<ShapeSpecRepr> for ShapeSpec {
-    type Error = String;
-
-    fn try_from(repr: ShapeSpecRepr) -> Result<Self, String> {
-        Ok(match repr {
-            ShapeSpecRepr::Atom(atom) => atom.into(),
-            ShapeSpecRepr::Joint { joint } => Self::from_joint(ShapeSet::from_atoms(&joint)?),
-            ShapeSpecRepr::PerMargin { per_margin } => Self::from_margins(
-                per_margin
-                    .iter()
-                    .map(|atoms| ShapeSet::from_atoms(atoms))
-                    .collect::<Result<_, _>>()?,
-            ),
-        })
-    }
-}
-
-impl From<ShapeSpec> for ShapeSpecRepr {
-    fn from(spec: ShapeSpec) -> Self {
-        match spec {
-            ShapeSpec::None => Self::Atom(ShapeConstraint::None),
-            ShapeSpec::Joint(set) => match set.single_atom() {
-                Some(atom) => Self::Atom(atom),
-                None if set.is_empty() => Self::Atom(ShapeConstraint::None),
-                None => Self::Joint {
-                    joint: set.atoms().collect(),
-                },
-            },
-            ShapeSpec::PerMargin(margins) => Self::PerMargin {
-                per_margin: margins.iter().map(|set| set.atoms().collect()).collect(),
-            },
-        }
-    }
-}
-
-/// Context-free syntax tree of a `shape=` value: an atom or a (possibly
-/// nested) list. Its meaning depends on the term it is attached to and is
-/// assigned by [`resolve_shape_spec`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ShapeExpr {
-    Atom(ShapeConstraint),
-    List(Vec<ShapeExpr>),
-}
-
-impl fmt::Display for ShapeExpr {
-    /// Canonical DSL text, round-tripping through [`parse_shape_expr`].
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Atom(atom) => f.write_str(atom.dsl_str()),
-            Self::List(items) => {
-                let parts: Vec<String> = items.iter().map(ToString::to_string).collect();
-                write!(f, "[{}]", parts.join(", "))
-            }
-        }
-    }
-}
-
-impl ShapeExpr {
-    /// True when the expression requests nothing anywhere.
-    pub fn is_none(&self) -> bool {
-        match self {
-            Self::Atom(atom) => *atom == ShapeConstraint::None,
-            Self::List(items) => items.iter().all(Self::is_none),
-        }
-    }
-}
-
-/// Parse the text of a `shape=` value into its syntax tree.
-///
-/// Lists may be written `[a, b]`, `c(a, b)` or `(a, b)` and nest (one entry
-/// per `te()` margin, each entry itself a conjunction). Atoms are the
-/// spellings accepted by [`super::parse_shape_constraint`], optionally quoted.
-pub fn parse_shape_expr(raw: &str) -> Result<ShapeExpr, String> {
-    let chars: Vec<char> = raw.chars().collect();
-    let mut pos = 0usize;
-    let expr = parse_shape_expr_at(&chars, &mut pos, raw)?;
-    skip_shape_whitespace(&chars, &mut pos);
-    if pos != chars.len() {
-        return Err(format!(
-            "invalid shape constraint {raw:?}: unexpected {:?} after the shape value",
-            chars[pos..].iter().collect::<String>()
-        ));
-    }
-    Ok(expr)
-}
-
-fn skip_shape_whitespace(chars: &[char], pos: &mut usize) {
-    while *pos < chars.len() && chars[*pos].is_whitespace() {
-        *pos += 1;
-    }
-}
-
-fn closing_shape_bracket(open: char) -> char {
-    if open == '[' { ']' } else { ')' }
-}
-
-fn parse_shape_expr_at(chars: &[char], pos: &mut usize, raw: &str) -> Result<ShapeExpr, String> {
-    skip_shape_whitespace(chars, pos);
-    let Some(&first) = chars.get(*pos) else {
-        return Ok(ShapeExpr::Atom(ShapeConstraint::None));
-    };
-    // `c(` opens an R-style vector exactly like `(`.
-    let list_open = match first {
-        '[' | '(' => Some(first),
-        'c' if {
-            let mut q = *pos + 1;
-            skip_shape_whitespace(chars, &mut q);
-            chars.get(q) == Some(&'(')
-        } =>
-        {
-            *pos += 1;
-            skip_shape_whitespace(chars, pos);
-            Some('(')
-        }
-        _ => None,
-    };
-    if let Some(open) = list_open {
-        *pos += 1;
-        let close = closing_shape_bracket(open);
-        let mut items = Vec::new();
-        skip_shape_whitespace(chars, pos);
-        if chars.get(*pos) == Some(&close) {
-            *pos += 1;
-            return Ok(ShapeExpr::List(items));
-        }
-        loop {
-            items.push(parse_shape_expr_at(chars, pos, raw)?);
-            skip_shape_whitespace(chars, pos);
-            match chars.get(*pos) {
-                Some(',') => *pos += 1,
-                Some(&c) if c == close => {
-                    *pos += 1;
-                    return Ok(ShapeExpr::List(items));
-                }
-                Some(&c) => {
-                    return Err(format!(
-                        "invalid shape constraint {raw:?}: expected ',' or '{close}' but found '{c}'"
-                    ));
-                }
-                None => {
-                    return Err(format!(
-                        "invalid shape constraint {raw:?}: unclosed '{open}'"
-                    ));
-                }
-            }
-        }
-    }
-    let token = if first == '"' || first == '\'' {
-        *pos += 1;
-        let start = *pos;
-        while *pos < chars.len() && chars[*pos] != first {
-            *pos += 1;
-        }
-        if *pos == chars.len() {
-            return Err(format!(
-                "invalid shape constraint {raw:?}: unterminated quote"
-            ));
-        }
-        let token: String = chars[start..*pos].iter().collect();
-        *pos += 1;
-        token
-    } else {
-        let start = *pos;
-        while *pos < chars.len()
-            && (chars[*pos].is_ascii_alphanumeric() || chars[*pos] == '_' || chars[*pos] == '-')
-        {
-            *pos += 1;
-        }
-        if start == *pos {
-            return Err(format!(
-                "invalid shape constraint {raw:?}: unexpected '{first}'"
-            ));
-        }
-        chars[start..*pos].iter().collect()
-    };
-    super::parse_shape_constraint(&token).map(ShapeExpr::Atom)
-}
-
-/// Syntax tree of a JSON `shape_constraint` descriptor value: a string (in
-/// the DSL grammar), `null`, or a (nested) array of those.
-pub fn shape_expr_from_json(value: &serde_json::Value) -> Result<ShapeExpr, String> {
-    match value {
-        serde_json::Value::Null => Ok(ShapeExpr::Atom(ShapeConstraint::None)),
-        serde_json::Value::String(raw) => parse_shape_expr(raw),
-        serde_json::Value::Array(items) => items
-            .iter()
-            .map(shape_expr_from_json)
-            .collect::<Result<_, _>>()
-            .map(ShapeExpr::List),
-        other => Err(format!(
-            "shape constraint must be a string, null or a list of those, got {other}"
-        )),
-    }
-}
-
 /// Number of tensor margins a `shape=` list addresses for `basis`, looking
 /// through `by=` wrappers; `None` for a 1-D (or non-tensor) smooth.
 pub fn shape_tensor_margin_count(basis: &SmoothBasisSpec) -> Option<usize> {
@@ -426,86 +224,56 @@ pub fn shape_tensor_margin_count(basis: &SmoothBasisSpec) -> Option<usize> {
     }
 }
 
-fn conjunction_from_expr(expr: &ShapeExpr, set: &mut ShapeSet, where_: &str) -> Result<(), String> {
-    match expr {
-        ShapeExpr::Atom(atom) => set.insert(*atom).map_err(|e| format!("{where_}: {e}")),
-        ShapeExpr::List(items) => {
-            for item in items {
-                match item {
-                    ShapeExpr::Atom(atom) => {
-                        set.insert(*atom).map_err(|e| format!("{where_}: {e}"))?;
-                    }
-                    ShapeExpr::List(_) => {
-                        return Err(format!(
-                            "{where_}: shape list {expr} nests too deeply; a conjunction is a flat \
-                             list of shapes such as [monotone_increasing, concave], and nested \
-                             lists (one entry per margin) are only meaningful on te() tensor \
-                             smooths"
-                        ));
-                    }
-                }
-            }
-            Ok(())
+/// The shapes of one curve: a name, or a list of names that hold together.
+fn parse_shape_set(raw: &str) -> Result<ShapeSet, String> {
+    let mut set = ShapeSet::default();
+    for name in option_entries(raw) {
+        if option_list(name).is_some() {
+            return Err(format!(
+                "shape {raw} is a list of lists, which only te() takes, with one entry per margin; \
+                 several shapes of one curve are a flat list such as \
+                 [monotone_increasing, concave]"
+            ));
         }
+        set.insert(super::parse_shape_constraint(name)?)?;
     }
+    Ok(set)
 }
 
-/// Assign meaning to a parsed `shape=` value in the context of its term.
-///
-/// For a 1-D smooth (`tensor_margins == None`) the value is one conjunction:
-/// an atom or a flat list of atoms. For a `te()` product over `d` margins it
-/// must be `none` or a list of exactly `d` entries, entry `j` being an atom or
-/// flat conjunction constraining the surface along margin `j`.
-pub fn resolve_shape_spec(
-    expr: &ShapeExpr,
-    tensor_margins: Option<usize>,
-) -> Result<ShapeSpec, String> {
-    if expr.is_none() {
-        return Ok(ShapeSpec::None);
-    }
-    let Some(margins) = tensor_margins else {
-        let mut set = ShapeSet::default();
-        conjunction_from_expr(expr, &mut set, "shape")?;
-        return Ok(ShapeSpec::from_joint(set));
-    };
-    match expr {
-        ShapeExpr::Atom(atom) => {
-            let example: Vec<&str> = std::iter::once(atom.dsl_str())
-                .chain(std::iter::repeat_n("none", margins.saturating_sub(1)))
-                .collect();
-            Err(format!(
-                "shape={} on a te() tensor smooth over {margins} margins does not say which margin \
-                 it constrains; give one entry per margin in margin order, e.g. shape=[{}]",
-                atom.dsl_str(),
-                example.join(", ")
-            ))
-        }
-        ShapeExpr::List(items) => {
-            if items.len() != margins {
-                return Err(format!(
-                    "shape={expr} on a te() tensor smooth has {} entries but the tensor has \
-                     {margins} margins; give exactly one entry (a shape, a [..] conjunction, or \
-                     none) per margin in margin order",
-                    items.len()
-                ));
-            }
-            let sets = items
-                .iter()
-                .enumerate()
-                .map(|(j, item)| {
-                    let mut set = ShapeSet::default();
-                    conjunction_from_expr(item, &mut set, &format!("shape margin {j}"))?;
-                    Ok(set)
-                })
-                .collect::<Result<Vec<_>, String>>()?;
-            Ok(ShapeSpec::from_margins(sets))
-        }
-    }
-}
-
-/// [`parse_shape_expr`] followed by [`resolve_shape_spec`].
+/// Read a `shape=` value for a smooth of one variable, or for a `te()` over
+/// `tensor_margins` margins, which takes one entry per margin.
 pub fn parse_shape_spec(raw: &str, tensor_margins: Option<usize>) -> Result<ShapeSpec, String> {
-    resolve_shape_spec(&parse_shape_expr(raw)?, tensor_margins)
+    let Some(margins) = tensor_margins else {
+        return Ok(ShapeSpec::from_joint(parse_shape_set(raw)?));
+    };
+    let Some(entries) = option_list(raw) else {
+        let set = parse_shape_set(raw)?;
+        if set.is_empty() {
+            return Ok(ShapeSpec::None);
+        }
+        let mut example = vec!["none".to_string(); margins];
+        example[0] = set.to_string();
+        return Err(format!(
+            "shape={set} does not say which of the {margins} margins it constrains; give one entry per \
+             margin, in their order, such as shape=[{}]",
+            example.join(", ")
+        ));
+    };
+    if entries.len() != margins {
+        return Err(format!(
+            "shape={raw} has {} entries for {margins} margins; give a shape, a list of shapes or none \
+             for each margin, in their order",
+            entries.len()
+        ));
+    }
+    let sets = entries
+        .iter()
+        .enumerate()
+        .map(|(margin, entry)| {
+            parse_shape_set(entry).map_err(|error| format!("shape of margin {margin}: {error}"))
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(ShapeSpec::from_margins(sets))
 }
 
 /// Why a raw B-spline marginal chart cannot carry the exact coefficient cone,
@@ -1151,7 +919,7 @@ mod shape_spec_tests {
     }
 
     fn set(atoms: &[ShapeConstraint]) -> ShapeSet {
-        ShapeSet::from_atoms(atoms).unwrap()
+        ShapeSet::try_from(atoms.to_vec()).unwrap()
     }
 
     /// `kron(left, right)` with `left` outermost, the row-major tensor layout.
@@ -1169,45 +937,35 @@ mod shape_spec_tests {
     }
 
     #[test]
-    fn dsl_lists_parse_in_every_spelling_and_round_trip() {
+    fn shape_lists_parse_and_round_trip() {
         use ShapeConstraint::{Concave, Convex, MonotoneIncreasing};
-        let expected = ShapeExpr::List(vec![
-            ShapeExpr::Atom(MonotoneIncreasing),
-            ShapeExpr::Atom(Concave),
-        ]);
+        let both = ShapeSpec::Joint(set(&[MonotoneIncreasing, Concave]));
         for raw in [
             "[monotone_increasing, concave]",
             "c('monotone_increasing', \"concave\")",
             "(monotone_increasing,concave)",
             " [ Monotone_Increasing , concave ] ",
         ] {
-            assert_eq!(parse_shape_expr(raw).unwrap(), expected, "{raw}");
+            assert_eq!(parse_shape_spec(raw, None).unwrap(), both, "{raw}");
         }
-        let nested = parse_shape_expr("[[monotone_increasing, concave], none]").unwrap();
-        assert_eq!(
-            parse_shape_expr(&nested.to_string()).unwrap(),
-            nested,
-            "canonical text must re-parse to the same tree"
-        );
-        assert_eq!(parse_shape_expr("convex").unwrap(), ShapeExpr::Atom(Convex));
+        assert_eq!(parse_shape_spec("convex", None).unwrap(), Convex);
+        let nested = parse_shape_spec("[[monotone_increasing, concave], none]", Some(2)).unwrap();
+        assert_eq!(parse_shape_spec(&nested.to_string(), Some(2)).unwrap(), nested);
         for bad in [
+            "",
             "[monotone_increasing",
             "[monotone_increasing concave]",
             "monotone_increasing]",
             "'convex",
             "[,]",
+            "[convex,]",
         ] {
-            assert!(parse_shape_expr(bad).is_err(), "{bad} must be rejected");
+            assert!(parse_shape_spec(bad, None).is_err(), "{bad} must be rejected");
         }
         for (removed, canonical) in crate::removed_spellings::SHAPES {
-            let error = parse_shape_expr(removed).unwrap_err();
+            let error = parse_shape_spec(removed, None).unwrap_err();
             assert!(error.contains(&format!("use `{canonical}`")), "{removed}: {error}");
         }
-        let json = serde_json::json!([["monotone_increasing", "concave"], null]);
-        assert_eq!(
-            shape_expr_from_json(&json).unwrap().to_string(),
-            nested.to_string()
-        );
     }
 
     #[test]
@@ -1237,7 +995,7 @@ mod shape_spec_tests {
             "{err}"
         );
         let err = parse_shape_spec("[[monotone_increasing], none]", None).unwrap_err();
-        assert!(err.contains("te() tensor"), "{err}");
+        assert!(err.contains("only te()"), "{err}");
     }
 
     #[test]
@@ -1265,25 +1023,18 @@ mod shape_spec_tests {
     }
 
     #[test]
-    fn persisted_shape_keeps_the_legacy_atom_encoding() {
-        use ShapeConstraint::{Concave, Convex, MonotoneDecreasing, MonotoneIncreasing};
-        let legacy: ShapeSpec = serde_json::from_str("\"MonotoneIncreasing\"").unwrap();
-        assert_eq!(legacy, MonotoneIncreasing);
-        assert_eq!(
-            serde_json::to_string(&legacy).unwrap(),
-            "\"MonotoneIncreasing\""
-        );
-        assert_eq!(serde_json::to_string(&ShapeSpec::None).unwrap(), "\"None\"");
+    fn a_saved_shape_reads_back_and_cannot_contradict_itself() {
+        use ShapeConstraint::{Concave, Convex, MonotoneDecreasing};
         for spec in [
+            ShapeSpec::None,
             ShapeSpec::Joint(set(&[MonotoneDecreasing, Convex])),
             ShapeSpec::PerMargin(vec![set(&[]), set(&[Concave])]),
         ] {
             let text = serde_json::to_string(&spec).unwrap();
-            let back: ShapeSpec = serde_json::from_str(&text).unwrap();
-            assert_eq!(back, spec, "{text}");
+            assert_eq!(serde_json::from_str::<ShapeSpec>(&text).unwrap(), spec, "{text}");
         }
-        let err = serde_json::from_str::<ShapeSpec>("{\"joint\":[\"Convex\",\"Concave\"]}");
-        assert!(err.is_err(), "a contradictory payload must not deserialize");
+        let error = serde_json::from_str::<ShapeSpec>("{\"Joint\":[\"Convex\",\"Concave\"]}");
+        assert!(error.unwrap_err().to_string().contains("contradictory"));
     }
 
     /// Controls `d_i` of the first derivative, rebuilt into coefficients

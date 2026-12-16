@@ -3,10 +3,7 @@ pub use error::SmoothError;
 use input_standardization::estimate_isotropic_scale;
 
 use shape_constraints::{shape_constraint_rows, validate_shape_request};
-pub use shape_constraints::{
-    ShapeExpr, ShapeSet, ShapeSpec, parse_shape_expr, parse_shape_spec, resolve_shape_spec,
-    shape_expr_from_json, shape_tensor_margin_count,
-};
+pub use shape_constraints::{ShapeSet, ShapeSpec, parse_shape_spec, shape_tensor_margin_count};
 
 pub(crate) fn describe_thin_plate_center_request(strategy: &CenterStrategy) -> String {
     match strategy {
@@ -125,11 +122,11 @@ pub enum ShapeConstraint {
 }
 
 /// Parse the name of one shape: `none`, `monotone_increasing`, `monotone_decreasing`, `convex` or
-/// `concave`, for the formula's `shape=` and for `Smooth.shape_constraint` alike.
-pub fn parse_shape_constraint(raw: &str) -> Result<ShapeConstraint, String> {
+/// `concave`.
+pub(crate) fn parse_shape_constraint(raw: &str) -> Result<ShapeConstraint, String> {
     let name = raw.trim().to_ascii_lowercase();
     match name.as_str() {
-        "" | "none" => Ok(ShapeConstraint::None),
+        "none" => Ok(ShapeConstraint::None),
         "monotone_increasing" => Ok(ShapeConstraint::MonotoneIncreasing),
         "monotone_decreasing" => Ok(ShapeConstraint::MonotoneDecreasing),
         "convex" => Ok(ShapeConstraint::Convex),
@@ -137,10 +134,10 @@ pub fn parse_shape_constraint(raw: &str) -> Result<ShapeConstraint, String> {
         other => {
             use crate::removed_spellings::{SHAPES, canonical_for};
             Err(match canonical_for(SHAPES, other) {
-                Some(canonical) => format!("unknown shape `{other}`; use `{canonical}`"),
+                Some(canonical) => format!("unknown shape constraint `{other}`; use `{canonical}`"),
                 None => format!(
-                    "unknown shape `{other}`; use none, monotone_increasing, monotone_decreasing, \
-                     convex or concave"
+                    "unknown shape constraint `{other}`; use none, monotone_increasing, \
+                     monotone_decreasing, convex or concave"
                 ),
             })
         }

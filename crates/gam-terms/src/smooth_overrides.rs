@@ -311,19 +311,13 @@ fn apply_one_override(
     // loudly downstream via `validate_shape_request`. The value is a DSL
     // string or a (nested) JSON list, resolved against the final basis so a
     // `te()` list addresses the tensor's margins.
-    let shape_expr = descriptor
-        .get("shape_constraint")
-        .map(|value| {
-            crate::smooth::shape_expr_from_json(value)
-                .map_err(|e| format!("smooths[{symbol:?}].shape_constraint: {e}"))
-        })
-        .transpose()?;
+    let shape = descriptor.get("shape_constraint").map(shape_text);
 
     apply_kind_specific(&mut term.basis, kind, descriptor, symbol)?;
 
-    if let Some(expr) = shape_expr {
-        term.shape = crate::smooth::resolve_shape_spec(
-            &expr,
+    if let Some(shape) = shape {
+        term.shape = crate::smooth::parse_shape_spec(
+            &shape,
             crate::smooth::shape_tensor_margin_count(&term.basis),
         )
         .map_err(|e| format!("smooths[{symbol:?}].shape_constraint: {e}"))?;
@@ -333,6 +327,18 @@ fn apply_one_override(
         "smooths[{symbol:?}] descriptor (kind={kind}) merged onto formula-built term",
     ));
     Ok(())
+}
+
+/// A shape descriptor as the formula writes it.
+fn shape_text(value: &JsonValue) -> String {
+    match value {
+        JsonValue::Null => "none".to_string(),
+        JsonValue::String(shape) => shape.clone(),
+        JsonValue::Array(entries) => {
+            format!("[{}]", entries.iter().map(shape_text).collect::<Vec<_>>().join(", "))
+        }
+        other => other.to_string(),
+    }
 }
 
 fn apply_kind_specific(
