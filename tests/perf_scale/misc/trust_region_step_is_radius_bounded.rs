@@ -14,6 +14,9 @@ impl RiemannianObjective for Linear {
         self.evaluated_points.push(point.to_owned());
         Ok((point.dot(&g), g))
     }
+    fn value_band(&self) -> gam::geometry::ValueBand {
+        gam::geometry::ValueBand::representation()
+    }
 }
 
 #[test]
@@ -24,7 +27,7 @@ fn trust_region_step_is_radius_bounded() {
     };
     let solver = RiemannianTrustRegion {
         radius: 0.25,
-        value_band: f64::EPSILON,
+        stationarity_reference: None,
         max_iter: 1,
         grad_tol: 0.0,
     };

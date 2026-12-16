@@ -6,7 +6,7 @@
 
 use gam_geometry::{
     GeometryResult, ManifoldSpec, RiemannianManifold, RiemannianObjective, RiemannianTrustRegion,
-    SPECTRAL_SEED_NEIGHBORS, TrustRegionTermination, laplacian_eigenmap_coords,
+    SPECTRAL_SEED_NEIGHBORS, ValueBand, laplacian_eigenmap_coords,
 };
 use gam_problem::EstimationError;
 use gam_solve::gaussian_reml::{
@@ -279,35 +279,26 @@ impl LatentGaussianReml {
             Some(t) => t,
             None => self.spectral_start()?,
         };
+        let start = start.as_standard_layout();
         // A start without a fit is an error; a trial point without one is only a rejected step.
         self.fit_at(start.view())?;
         let geometry = |error: gam_geometry::GeometryError| {
             EstimationError::InvalidInput(error.to_string())
         };
         let manifold = self.space.manifold(shape.0, shape.1).map_err(geometry)?;
-        let mut objective = Objective(self);
-        let point = Array1::from_iter(start.iter().copied());
-        let termination = match stationarity_reference {
-            None => trust_region.minimize_reporting_termination(
-                manifold.as_ref(),
-                &mut objective,
-                point.view(),
-            ),
-            Some(reference) => trust_region.resume(
-                manifold.as_ref(),
-                &mut objective,
-                &TrustRegionTermination {
-                    point,
-                    iterations: 0,
-                    residual: f64::INFINITY,
-                    tolerance: trust_region.grad_tol,
-                    radius: trust_region.radius,
-                    stationarity_reference: reference,
-                    model_error: None,
-                    resolution_limited: false,
-                },
-            ),
+        let mut objective = Objective {
+            problem: self,
+            roundoff: 0.0,
+        };
+        let termination = RiemannianTrustRegion {
+            stationarity_reference,
+            ..trust_region.clone()
         }
+        .minimize_reporting_termination(
+            manifold.as_ref(),
+            &mut objective,
+            ArrayView1::from(start.as_slice().expect("the start is in row order")),
+        )
         .map_err(geometry)?;
         let stationarity = LatentStationarity {
             gradient_norm: termination.residual * termination.stationarity_reference.max(1.0),
@@ -336,12 +327,16 @@ impl LatentGaussianReml {
     }
 }
 
-struct Objective<'a>(&'a LatentGaussianReml);
+struct Objective<'a> {
+    problem: &'a LatentGaussianReml,
+    /// The error bound of the last value.
+    roundoff: f64,
+}
 
 impl Objective<'_> {
     fn rows<'p>(&self, point: ArrayView1<'p, f64>) -> ArrayView2<'p, f64> {
         point
-            .into_shape_with_order((self.0.y.nrows(), self.0.centers.ncols()))
+            .into_shape_with_order((self.problem.y.nrows(), self.problem.centers.ncols()))
             .expect("the manifold has one coordinate per latent coordinate")
     }
 }
@@ -351,13 +346,24 @@ impl RiemannianObjective for Objective<'_> {
         &mut self,
         point: ArrayView1<'_, f64>,
     ) -> GeometryResult<(f64, Array1<f64>)> {
-        Ok(match self.0.fit_at(self.rows(point)) {
-            Ok(at) => (
-                at.fit.reml_score,
-                Array1::from_iter(at.gradient.iter().copied()),
-            ),
-            Err(_) => (f64::INFINITY, Array1::zeros(point.len())),
+        Ok(match self.problem.fit_at(self.rows(point)) {
+            Ok(at) => {
+                self.roundoff = at.fit.reml_score_roundoff.unwrap_or(f64::INFINITY);
+                (at.fit.reml_score, Array1::from_iter(at.gradient.iter().copied()))
+            }
+            Err(_) => {
+                self.roundoff = f64::INFINITY;
+                (f64::INFINITY, Array1::zeros(point.len()))
+            }
         })
+    }
+
+    /// The deviances of a close fit cancel, so the score carries far more than its own rounding.
+    fn value_band(&self) -> ValueBand {
+        ValueBand {
+            absolute: self.roundoff,
+            ..ValueBand::representation()
+        }
     }
 }
 

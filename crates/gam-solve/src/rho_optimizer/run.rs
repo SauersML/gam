@@ -2413,13 +2413,14 @@ pub(crate) enum SaddleAdjudication {
         best_seen_cost: f64,
     },
     /// The claim's falsifiable range is empty (#3036): even the largest step
-    /// predicts a decrease `½|λ_min|·α_max²` the criterion cannot resolve, so no
-    /// trial could confirm or falsify it and none was evaluated. A curvature the
-    /// criterion cannot resolve cannot refuse the point.
+    /// predicts a decrease the criterion cannot resolve, so no trial could confirm
+    /// or falsify it and none was evaluated. A curvature the criterion cannot
+    /// resolve cannot refuse the point.
     Unresolvable {
         /// The eigenvalue in dispute on the judged sub-block.
         lambda_min: f64,
-        /// `½|λ_min|·α_max²`, the claim's prediction at its largest step.
+        /// `s·α_max + ½|λ_min|·α_max²`, the claim's prediction at its largest step
+        /// to the side the criterion falls to with slope `s ≥ 0`.
         predicted_at_largest: f64,
         /// The resolution that prediction does not exceed.
         objective_resolution: f64,
@@ -7349,16 +7350,16 @@ pub(crate) const NEGATIVE_CURVATURE_LADDER_LARGEST_STEP: f64 = 1.0;
 /// `τ` at the evaluated value
 /// ([`outer_resolution`](super::decrement_bands::outer_resolution); #1082, #2817, #3286).
 ///
-/// Along an eigenvector of `λ < 0` at a stationary point the quadratic model
-/// predicts the decrease `½|λ|α²`. The largest step the negative-curvature
-/// adjudication takes is [`NEGATIVE_CURVATURE_LADDER_LARGEST_STEP`], so a direction
-/// with `½|λ|·α_max² ≤ τ` predicts nothing the criterion resolves anywhere in the
-/// range that could falsify it: this is `opt::unresolvable_curvature_magnitude` at
-/// that step and resolution, the number the adjudication's own resolvability verdict
-/// (`opt::negative_curvature_claim`, #3036) reads. The bridge's definiteness verdict,
+/// Along an eigenvector of `λ < 0` the curvature predicts the decrease `½|λ|α²`.
+/// The largest step the negative-curvature adjudication takes is
+/// [`NEGATIVE_CURVATURE_LADDER_LARGEST_STEP`], so a curvature with
+/// `½|λ|·α_max² ≤ τ` predicts nothing the criterion resolves by itself: this is
+/// `opt::unresolvable_curvature_magnitude` at that step and resolution. The
+/// adjudication's own verdict also counts the slope along the direction
+/// (`opt::negative_curvature_claim`, #3036). The bridge's definiteness verdict,
 /// the seed's verdict, and the decrement that both the in-loop stop and the
-/// certificate's curvature rung take all read it too. `0.0` (the arithmetic shift
-/// alone) when the resolution is zero or unusable.
+/// certificate's curvature rung take all read this number. `0.0` (the arithmetic
+/// shift alone) when the resolution is zero or unusable.
 pub(crate) fn criterion_curvature_resolution(objective_resolution: f64) -> f64 {
     opt::unresolvable_curvature_magnitude(
         NEGATIVE_CURVATURE_LADDER_LARGEST_STEP,

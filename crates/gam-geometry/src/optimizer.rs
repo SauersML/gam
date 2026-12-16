@@ -1,3 +1,4 @@
+use gam_runtime::resource::ResourcePolicy;
 use ndarray::{Array1, ArrayView1};
 
 use crate::manifold::{GeometryError, GeometryResult, RiemannianManifold, check_len};
@@ -5,17 +6,20 @@ use crate::manifold::{GeometryError, GeometryResult, RiemannianManifold, check_l
 pub trait RiemannianObjective {
     fn value_gradient(&mut self, point: ArrayView1<'_, f64>) -> GeometryResult<(f64, Array1<f64>)>;
 
+    /// The error the last evaluated value carries. [`ValueBand::representation`] is only
+    /// right where nothing is summed: with an error declared too small, a solve takes
+    /// noise for a rise and stops early.
+    fn value_band(&self) -> ValueBand;
+
     /// Riemannian Hessian–vector product `H(x)·v` for a tangent direction `v`
     /// at `point`, returned in the same ambient/tangent coordinates as the
     /// gradient.
     ///
     /// This is what upgrades the trust-region subproblem from a Cauchy-point
     /// step (the exact minimizer of the *linear* model along the steepest
-    /// descent direction) to a Steihaug truncated-CG step that exploits real
-    /// curvature. An objective that exposes no second-order information returns
-    /// `None` (the default), and the trust region transparently falls back to
-    /// the Cauchy point — never to plain clipped steepest descent, which has no
-    /// model, no predicted/actual reduction ratio, and no accept/reject.
+    /// descent direction) to a Krylov step that exploits real curvature. An
+    /// objective that exposes no second-order information returns `None` (the
+    /// default), and the trust region falls back to the Cauchy point.
     ///
     /// The Riemannian-Hessian quadratic model the trust region builds from this
     /// product is a valid second-order model of `f` only along a (≥)second-order
@@ -44,60 +48,25 @@ pub trait RiemannianObjective {
 pub(crate) const TRUST_REGION_RELATIVE_GRADIENT_CONTEXT: &str =
     "Riemannian trust-region optimization (relative gradient norm)";
 
-/// Terminal state of a trust-region run: the iterate reached, and the numbers the
-/// first-order certificate was decided against.
-#[derive(Clone, Debug)]
-pub struct TrustRegionTermination {
-    /// The last iterate. Present whether or not the certificate holds — this is
-    /// the work a budget-exhausted run has to hand back.
-    pub point: Array1<f64>,
-    /// Iterations actually executed (zero when the budget was zero).
-    pub iterations: usize,
-    /// Relative stationarity `‖g_final‖ / max(‖g_0‖, 1)` at `point`.
-    pub residual: f64,
-    /// The bound `residual` was compared against.
-    pub tolerance: f64,
-    /// The trust radius the last iteration used.
-    pub radius: f64,
-    /// The gradient norm the certificate is scaled by (the first run's across
-    /// resumes).
-    pub stationarity_reference: f64,
-    /// The model's measured error rate at the last trial, which sets the next
-    /// radius (`opt::ModelError`); carried by a resume.
-    pub model_error: Option<opt::ModelError>,
-    /// Whether the run ended because no step its measured error bound allows could
-    /// promise a decrease the objective's values resolve.
-    pub resolution_limited: bool,
-}
-
-impl TrustRegionTermination {
-    /// Whether `point` satisfies the first-order certificate that controls the
-    /// loop. This is the same test `minimize` applies before returning a point.
-    pub(crate) fn certifies(&self) -> bool {
-        self.residual <= self.tolerance
-    }
-}
+pub use opt::{RiemannianTrustRegionTermination as TrustRegionTermination, ValueBand};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RiemannianTrustRegion {
-    /// The first trial's radius, used until the model's error has been measured.
+    /// The longest first step.
     pub radius: f64,
-    /// Relative rounding of the objective's values (`opt::RiemannianTrustRegion`):
-    /// a decrease below `value_band·|f|` is not resolved. The default is float64's
-    /// own; an objective accumulating many terms, or computed in lower precision,
-    /// declares its larger band.
-    pub value_band: f64,
     pub max_iter: usize,
     pub grad_tol: f64,
+    /// The gradient norm the certificate is scaled by; `None` takes the first one.
+    pub stationarity_reference: Option<f64>,
 }
 
 impl Default for RiemannianTrustRegion {
     fn default() -> Self {
         Self {
             radius: 1.0,
-            value_band: f64::EPSILON,
             max_iter: 64,
             grad_tol: 1.0e-8,
+            stationarity_reference: None,
         }
     }
 }
@@ -107,13 +76,12 @@ impl RiemannianTrustRegion {
     ///
     /// The method is `opt::RiemannianTrustRegion`, because general outer
     /// optimizer work lives in `opt` (SPEC rule 24): a quadratic model in the
-    /// tangent space under the manifold metric, a Steihaug truncated-CG step when
+    /// tangent space under the manifold metric, minimized over its Krylov space when
     /// the objective supplies Hessian–vector products and the manifold's
     /// retraction is second-order ([`RiemannianManifold::retraction_is_second_order`]),
-    /// the Cauchy point otherwise (issue #956), and radii from the model's measured
-    /// error (`opt::ModelError`, no step constant). This type adapts a manifold and an
-    /// objective of this crate to it, and returns a point only when the
-    /// relative-gradient certificate holds.
+    /// the Cauchy point otherwise (issue #956), and step lengths from the model's
+    /// measured error. This type adapts a manifold and an objective of this crate to
+    /// it, and returns a point only when the relative-gradient certificate holds.
     pub fn minimize(
         &self,
         manifold: &dyn RiemannianManifold,
@@ -150,12 +118,11 @@ impl RiemannianTrustRegion {
         objective: &mut dyn RiemannianObjective,
         initial: ArrayView1<'_, f64>,
     ) -> GeometryResult<TrustRegionTermination> {
-        self.run(manifold, objective, initial, self.radius, None, None)
+        self.run(manifold, objective, initial, None, self.stationarity_reference)
     }
 
     /// Continue the solve a [`TrustRegionTermination`] reports, for this solver's
-    /// iteration budget: from its point, radius and measured model error, with its
-    /// certificate scale.
+    /// iteration budget: from its point and step state, with its certificate scale.
     /// A solve split into resumed pieces takes the same steps as one uninterrupted
     /// solve, so a caller can interleave other work (re-deciding what the objective
     /// holds fixed) between iterations without relearning the step scale or moving
@@ -166,7 +133,7 @@ impl RiemannianTrustRegion {
         objective: &mut dyn RiemannianObjective,
         from: &TrustRegionTermination,
     ) -> GeometryResult<TrustRegionTermination> {
-        self.run(manifold, objective, from.point.view(), from.radius, from.model_error, Some(from.stationarity_reference))
+        self.run(manifold, objective, from.point.view(), Some(from.steps), Some(from.stationarity_reference))
     }
 
     fn run(
@@ -174,35 +141,25 @@ impl RiemannianTrustRegion {
         manifold: &dyn RiemannianManifold,
         objective: &mut dyn RiemannianObjective,
         initial: ArrayView1<'_, f64>,
-        radius: f64,
-        model_error: Option<opt::ModelError>,
+        resume: Option<opt::StepState>,
         stationarity_reference: Option<f64>,
     ) -> GeometryResult<TrustRegionTermination> {
         let solver = opt::RiemannianTrustRegion {
-            radius,
-            value_band: self.value_band,
-            model_error,
+            radius: self.radius,
+            resume,
+            // The basis of a model step may take what one dense matrix may.
+            basis_bytes: ResourcePolicy::default_library().max_single_materialization_bytes,
             max_iter: self.max_iter,
             grad_tol: self.grad_tol,
             stationarity_reference,
         };
-        let termination = solver
+        solver
             .minimize(
                 &ManifoldGeometry(manifold),
                 &mut ObjectiveCallbacks(objective),
                 initial,
             )
-            .map_err(geometry_error)?;
-        Ok(TrustRegionTermination {
-            point: termination.point,
-            iterations: termination.iterations,
-            residual: termination.residual,
-            tolerance: termination.tolerance,
-            radius: termination.radius,
-            stationarity_reference: termination.stationarity_reference,
-            model_error: termination.model_error,
-            resolution_limited: termination.resolution_limited,
-        })
+            .map_err(geometry_error)
     }
 }
 
@@ -255,6 +212,10 @@ impl opt::RiemannianObjective<GeometryError> for ObjectiveCallbacks<'_, '_> {
         self.0.value_gradient(point)
     }
 
+    fn value_band(&self) -> ValueBand {
+        self.0.value_band()
+    }
+
     fn hessian_vector_product(
         &mut self,
         point: ArrayView1<'_, f64>,
@@ -278,12 +239,9 @@ fn geometry_error(error: opt::RiemannianTrustRegionError<GeometryError>) -> Geom
         Refusal::InvalidRadius => {
             GeometryError::InvalidPoint("trust-region radius must be finite and positive")
         }
-        Refusal::InvalidValueBand => {
-            GeometryError::InvalidPoint("trust-region value band must be finite and non-negative")
-        }
-        Refusal::InvalidModelErrorRate => {
-            GeometryError::InvalidPoint("trust-region model error rate must be finite and positive")
-        }
+        Refusal::InvalidValueBand => GeometryError::InvalidPoint(
+            "trust-region objective declared a value error that is not finite and non-negative",
+        ),
         Refusal::InvalidGradientTolerance => GeometryError::InvalidPoint(
             "trust-region gradient tolerance must be finite and non-negative",
         ),
@@ -293,9 +251,6 @@ fn geometry_error(error: opt::RiemannianTrustRegionError<GeometryError>) -> Geom
         Refusal::NonFiniteValue => {
             GeometryError::InvalidPoint("trust-region objective returned a non-finite value")
         }
-        Refusal::NonFiniteTerminalValue => GeometryError::InvalidPoint(
-            "trust-region objective returned a non-finite terminal value",
-        ),
         Refusal::MetricBoundOverflow => {
             GeometryError::InvalidPoint("Riemannian metric norm error bound overflowed")
         }
@@ -310,8 +265,8 @@ fn geometry_error(error: opt::RiemannianTrustRegionError<GeometryError>) -> Geom
         Refusal::CurvatureWithdrawnMidSubproblem => GeometryError::Unsupported(
             "Hessian–vector product became unavailable mid-subproblem",
         ),
-        Refusal::CurvatureWithdrawnWhileScoring => GeometryError::Unsupported(
-            "Hessian–vector product unavailable while scoring the model",
+        Refusal::NonFiniteCurvature => GeometryError::InvalidPoint(
+            "Hessian–vector product returned a non-finite curvature",
         ),
     }
 }
@@ -409,6 +364,9 @@ mod tests {
             let x = point[0];
             Ok((x * x, Array1::from_vec(vec![2.0 * x])))
         }
+        fn value_band(&self) -> ValueBand {
+            ValueBand::representation()
+        }
         fn hessian_vector_product(
             &mut self,
             point: ArrayView1<'_, f64>,
@@ -431,6 +389,9 @@ mod tests {
             let x = point[0];
             Ok((x * x, Array1::from_vec(vec![2.0 * x])))
         }
+        fn value_band(&self) -> ValueBand {
+            ValueBand::representation()
+        }
     }
 
     /// General convex quadratic `f(x) = ½ xᵀ A x − bᵀ x` on Euclidean R^n with
@@ -448,6 +409,9 @@ mod tests {
             let val = 0.5 * point.dot(&ax) - self.b.dot(&point.to_owned());
             let grad = &ax - &self.b;
             Ok((val, grad))
+        }
+        fn value_band(&self) -> ValueBand {
+            ValueBand::representation()
         }
         fn hessian_vector_product(
             &mut self,
@@ -468,7 +432,7 @@ mod tests {
         let manifold = EuclideanManifold::new(1);
         let tr = RiemannianTrustRegion {
             radius: 1.0,
-            value_band: 0.0,
+            stationarity_reference: None,
             max_iter: 100,
             grad_tol: 1.0e-12,
         };
@@ -494,7 +458,7 @@ mod tests {
         let manifold = EuclideanManifold::new(1);
         let tr = RiemannianTrustRegion {
             radius: 1.0,
-            value_band: 0.0,
+            stationarity_reference: None,
             max_iter: 1,
             grad_tol: 1.0e-12,
         };
@@ -520,7 +484,7 @@ mod tests {
         let manifold = EuclideanManifold::new(1);
         let tr = RiemannianTrustRegion {
             radius: 1.0,
-            value_band: 0.0,
+            stationarity_reference: None,
             max_iter: 500,
             grad_tol: 1.0e-12,
         };
@@ -546,7 +510,7 @@ mod tests {
             a: ndarray::array![[4.0, 1.0, 0.0], [1.0, 3.0, 1.0], [0.0, 1.0, 2.0],],
             b: Array1::from_vec(vec![1.0, 2.0, -1.0]),
         };
-        let solver = |max_iter| RiemannianTrustRegion { radius: 0.25, value_band: 0.0, max_iter, grad_tol: 1.0e-12 };
+        let solver = |max_iter| RiemannianTrustRegion { radius: 0.25, max_iter, grad_tol: 1.0e-12, stationarity_reference: None };
         let start = Array1::from_vec(vec![5.0, -3.0, 2.0]);
         let straight = solver(8)
             .minimize_reporting_termination(&manifold, &mut objective(), start.view())
@@ -556,7 +520,7 @@ mod tests {
             .expect("TR runs");
         let resumed = solver(5).resume(&manifold, &mut objective(), &first).expect("TR runs");
         assert_eq!(resumed.point, straight.point);
-        assert_eq!(resumed.radius.to_bits(), straight.radius.to_bits());
+        assert_eq!(resumed.steps, straight.steps);
         assert_eq!(resumed.residual.to_bits(), straight.residual.to_bits());
     }
 
@@ -572,7 +536,7 @@ mod tests {
         let mut obj = Quadratic { a, b };
         let tr = RiemannianTrustRegion {
             radius: 1.0,
-            value_band: 0.0,
+            stationarity_reference: None,
             max_iter: 200,
             grad_tol: 1.0e-12,
         };
@@ -600,6 +564,9 @@ mod tests {
             ) -> GeometryResult<(f64, Array1<f64>)> {
                 assert_eq!(point.len(), 1, "NanGradient is one-dimensional");
                 Ok((0.0, Array1::from_vec(vec![f64::NAN])))
+            }
+            fn value_band(&self) -> ValueBand {
+                ValueBand::representation()
             }
         }
 
@@ -724,6 +691,9 @@ mod tests {
             ) -> GeometryResult<(f64, Array1<f64>)> {
                 assert_eq!(point.len(), 4, "Flat is four-dimensional");
                 Ok((0.0, Array1::ones(4)))
+            }
+            fn value_band(&self) -> ValueBand {
+                ValueBand::representation()
             }
         }
 

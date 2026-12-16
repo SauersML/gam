@@ -1145,6 +1145,9 @@ mod second_order_tests {
                 let g = self.apply(point);
                 Ok((0.5 * point.dot(&g), g))
             }
+            fn value_band(&self) -> crate::ValueBand {
+                crate::ValueBand::representation()
+            }
             fn hessian_vector_product(&mut self, point: ArrayView1<'_, f64>, tangent: ArrayView1<'_, f64>) -> GeometryResult<Option<Array1<f64>>> {
                 let (g, h) = (self.apply(point), self.apply(tangent));
                 Ok(Some(self.m.riemannian_hessian(point, g.view(), h.view(), tangent)?))

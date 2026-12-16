@@ -25,7 +25,7 @@ pub use manifolds::{
     SpdManifold, SphereManifold, StiefelManifold, TorusManifold,
     distance_kappa_jet,
 };
-pub use optimizer::{RiemannianObjective, RiemannianTrustRegion, TrustRegionTermination};
+pub use optimizer::{RiemannianObjective, RiemannianTrustRegion, TrustRegionTermination, ValueBand};
 pub use response_curvature::{CurvatureEstimate, estimate_curvature};
 pub use response_geometry::{ResponseGeometry, ResponseManifold, TangentFrame};
 

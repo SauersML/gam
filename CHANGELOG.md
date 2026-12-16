@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **A search for the smoothing no longer ends on a level stretch above a point it has already
+  found.** A step was taken as the answer once its gradient was small, before the values were
+  compared. In a Gaussian fit with four penalties the search went from a criterion of -13001.93 to
+  one of +12142.31 that way, on a stretch where the gradient is 7e-15. The values are compared first
+  now, and such a step is rejected.
 - **`gamfit` describes a fit and carries arrays; the engine does the rest** (gam#2899). The
   Python layer no longer has formulas, defaults or checks of its own, and what was there in two
   versions is there once. This breaks code that used the parts below.
@@ -261,6 +266,11 @@
   points inside that. A row of weight 3 and three copies of it, or two starting points, gave
   predictions that differed in the fourth digit. A certified point now takes the Newton steps it
   still has, down to the rounding of the criterion. A resumed fit keeps the point it was given.
+- **A negative curvature is no longer called too small to matter while the slope along it is
+  left out** (gam#3036). The smoothing-parameter search accepts a point with a slightly negative
+  curvature when the decrease it predicts is below what the criterion resolves. Only the
+  curvature's share was counted. The slope left in the gradient now counts too, so such a point is
+  tried first, and the error a fit states for its criterion includes both shares.
 
 - **Predictions of a flexible-link fit use the right standard errors** (gam#2141). A fit with
   `link(type=flexible(...))` holds the index of its link basis fixed, but its standard errors

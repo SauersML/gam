@@ -169,6 +169,9 @@ fn trust_region_step_should_never_exceed_radius() {
             let hp = self.h.dot(&point.to_owned());
             Ok((0.5 * point.dot(&hp), hp))
         }
+        fn value_band(&self) -> gam::geometry::ValueBand {
+            gam::geometry::ValueBand::representation()
+        }
     }
     let mut obj = RecordingQuadObjective {
         h: array![[1.0, 0.0], [0.0, 1.0]],
@@ -176,7 +179,7 @@ fn trust_region_step_should_never_exceed_radius() {
     };
     let opt = RiemannianTrustRegion {
         radius: 0.05,
-        value_band: f64::EPSILON,
+        stationarity_reference: None,
         max_iter: 1,
         grad_tol: 0.0,
     };

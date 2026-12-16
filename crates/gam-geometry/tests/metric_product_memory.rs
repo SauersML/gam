@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use gam_geometry::{
     GeometryResult, GrassmannManifold, RiemannianManifold, RiemannianObjective,
-    RiemannianTrustRegion,
+    RiemannianTrustRegion, ValueBand,
 };
 use ndarray::{Array1, ArrayView1};
 
@@ -136,6 +136,14 @@ impl RiemannianObjective for DiagonalRayleigh {
             gradient[index] = -weight * point[index];
         }
         Ok((value, gradient))
+    }
+
+    /// Every term of the sum has one sign, so each of its roundings is one of the whole value.
+    fn value_band(&self) -> ValueBand {
+        ValueBand {
+            absolute: 0.0,
+            relative: (self.d * self.k) as f64 * f64::EPSILON,
+        }
     }
 }
 

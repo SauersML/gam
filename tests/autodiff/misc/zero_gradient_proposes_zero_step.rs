@@ -10,6 +10,9 @@ impl RiemannianObjective for Flat {
     ) -> gam::GeometryResult<(f64, Array1<f64>)> {
         Ok((point.sum() * 0.0 + 1.0, arr1(&[0.0, 0.0, 0.0])))
     }
+    fn value_band(&self) -> gam::geometry::ValueBand {
+        gam::geometry::ValueBand::representation()
+    }
 }
 
 #[test]
