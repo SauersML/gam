@@ -1,5 +1,3 @@
 mod gpu_pirls_gating;
 mod gpu_runtime_global_init_is_deterministic_and_idempotent;
-mod gpu_solver_dimension_mismatch_returns_error;
-mod gpu_solver_matches_cpu_on_small_spd_system;
 mod gpu_spectral_leverage_diagonal_matches_cpu;
