@@ -1,7 +1,5 @@
 pub use gam_data as data;
 pub use gam_solve::inference::alo;
-pub mod certificate_impls;
-pub mod certificates;
 pub mod coefficient_layout;
 pub mod debiased_functional;
 pub use gam_problem::diagnostics;
@@ -30,7 +28,6 @@ pub mod quadrature;
 pub use gam_solve::inference::residual_factor;
 pub mod rho_posterior;
 pub use gam_solve::inference::riesz;
-pub use gam_solve::row_sampling_measure as row_measure;
 pub mod row_metric;
 pub mod sample;
 pub mod shared_precision;

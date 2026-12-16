@@ -16,14 +16,6 @@ pub mod alo;
 /// `compare_models` ranking.
 pub mod information_criteria;
 
-/// `Certificate` implementations for the gam-solve-owned certificate types
-/// (`OuterCriterionCertificate`, `CoresetCertificate`, `CollapseEvent`).
-/// Descended from the monolith `inference::certificate_impls` (#1521): the impls
-/// depend only on gam-solve-tier types plus the contracted-down certificate
-/// ladder, so they do not pull `gam_sae` (the gam-sae-owned impls live in
-/// `gam_sae::certificate_impls`).
-pub mod certificate_impls;
-
 /// Structured residual-covariance estimator (#974) and the single producer of
 /// [`MetricProvenance::WhitenedStructured`](gam_problem::MetricProvenance::WhitenedStructured).
 /// Descended from the monolith `inference::residual_factor` (#1521): its only

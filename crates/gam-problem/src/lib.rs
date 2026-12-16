@@ -69,7 +69,6 @@ pub mod solver_contract;
 // downstream crates' test builds reach them through a leaf dependency instead of
 // the model-layer `gam-test-support` crate.
 pub mod test_support;
-pub mod topology_certificates;
 pub mod types;
 
 pub use riemannian_retraction::LatentRetractionRegistry;
