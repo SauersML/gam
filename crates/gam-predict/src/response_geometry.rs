@@ -643,7 +643,7 @@ mod tests {
         };
         let model = fit("constant_curvature(curvature=0.25)").expect("fit");
         assert_eq!(model.response_geometry, "constant_curvature(curvature=0.25)");
-        let error = fit("constant_curvature").expect_err("a curvature is missing").to_string();
+        let error = fit("constant_curvature").err().expect("a curvature is missing").to_string();
         assert!(error.contains("estimate_curvature"), "{error}");
     }
 

@@ -945,7 +945,6 @@ fn predict_table(
 
 #[pyfunction]
 fn fit_table_columns(
-    py: Python<'_>,
     formula: &str,
     config_json: &str,
     headers: Vec<String>,
