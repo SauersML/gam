@@ -1,5 +1,12 @@
 ## Unreleased
 
+- **A Duchon smooth with a half-integer power works in an odd number of dimensions**, for example
+  `duchon(x, y, z, power=0.5)`. Its kernel is `r² log r` there, and gam left out the logarithm:
+  what remained was a multiple of `r²`, about 10¹⁴ times too large, which the smooth's side
+  conditions remove, so its curved part was rounding error. Affected are smooths without a length
+  scale in `d` = 3, 5, 7, … dimensions with `power` = 0.5, 1.5, … below `d/2`. The default power,
+  whole powers and even dimensions do not change.
+
 - **A latent-coordinate Duchon smooth follows the gradient of its own kernel in an even number of
   dimensions.** The default power is fractional there (one half in two dimensions), and the
   derivative with respect to the latent coordinates rounded the kernel's order down to an integer.

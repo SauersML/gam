@@ -92,7 +92,7 @@ impl RadialScalarKind {
     }
 
     /// The raw polyharmonic block's own exponent `α = 2m − d` and whether it is
-    /// the logarithmic case (`d` even and `α` a non-negative even integer), as
+    /// the logarithmic case (`α` a non-negative even integer), as
     /// `PolyharmonicBlockCoeff` evaluates `φ(r) = c·r^α (log r)`. It is not the
     /// ψ-scaling exponent `d − 2(p + s)` of `duchon_scaling_exponent`, which has
     /// the opposite sign and describes how the kernel moves with `κ`, not how it
