@@ -38,9 +38,9 @@
 //!   `null(A)`;
 //! * `u ~ N(A β_unc − b, W)`.
 //!
-//! Feasibility is exactly `u ≥ 0`, which constrains ONLY `u`. Because `t` is
-//! independent of `u`, conditioning leaves `t` untouched, so the truncated
-//! moments are exactly
+//! Feasibility is `u ≥ 0` and what the rows beside `A` ask of `u` (below), which
+//! constrains ONLY `u`. Because `t` is independent of `u`, conditioning leaves `t`
+//! untouched, so the truncated moments are exactly
 //!
 //! ```text
 //! E_π[β]   = β_unc + G·(E[u] − E_untrunc[u])
@@ -48,7 +48,7 @@
 //! ```
 //!
 //! with `(E[u], Cov[u])` the first two moments of the `q`-dimensional Gaussian
-//! `N(A β_unc − b, W)` restricted to the orthant `u ≥ 0`.
+//! `N(A β_unc − b, W)` restricted to that region.
 //!
 //! # Why the two obvious answers are both wrong
 //!
@@ -85,51 +85,17 @@
 //! double-precision resolution, a bound read off `f64::EPSILON` rather than
 //! tuned.
 //!
-//! # Which rows the answer is built from
+//! # More rows than directions
 //!
-//! There is a second cut, and it is about independence rather than tightness. A
-//! shape constraint is normally imposed at every data row — a monotone survival
-//! baseline arrives as one derivative-guard row per observed exit time — so the
-//! system can carry far more rows than the coefficient block has columns, and
-//! `W = A Σ Aᵀ` is then rank-deficient by construction. Its `q × q` inverse is
-//! not a quantity double precision has.
-//!
-//! So the correction is built on a RETAINED FACE. Rows are walked in ascending
-//! standardized slack and one joins only while its constraint normal is
-//! independent enough of those already accepted for the lift `G = Σ Aᵀ W⁻¹` to
-//! be solved to the accuracy the moments are reported to; the assembled face is
-//! then checked as a whole, because per-row independence is necessary and not
-//! sufficient, and its least independent row is dropped until the check passes.
-//!
-//! The two halves of that cut cost different amounts, and it is worth being
-//! exact about which is which.
-//!
-//! * The PER-ROW floor is nearly free. A row it refuses lies within `O(θ)` of
-//!   the span of the rows already accepted, with `θ` below `5e-7` radians at
-//!   the floor, and the accepted row it is nearly parallel to has the SMALLER
-//!   standardized slack because the walk is ordered by slack — so its wall is
-//!   the binding one and the refused row imposes nothing new. The exception is
-//!   a row ANTI-parallel to an accepted one, which carries no new direction
-//!   while genuinely halving the support; that one is kept, as the far wall of
-//!   a two-sided bound, rather than dropped.
-//!
-//! * The WHOLE-FACE check is not free, and no `O(θ)` argument covers it. It
-//!   fires exactly when every row cleared the floor and the face is still worse
-//!   conditioned than any of its rows, and the direction it then drops can sit
-//!   at a genuinely resolvable angle — `pivot/diagonal = 1e-3` is `θ ≈ 0.03`
-//!   radians, not `5e-7`. What is dropped there is a real constraint, and the
-//!   reported truncation is the one carried by the retained face.
-//!
-//! That trade is deliberate and it is the honest one available. The moments are
-//! computed for a BOX in the retained coordinates; a face that kept mutually
-//! dependent rows would cut the same region along diagonals, which is a general
-//! polyhedron and not something `box_truncated_moments` computes — and the lift
-//! that carries the answer back out of those coordinates cannot be formed at
-//! all when `W` is numerically singular. The alternatives are therefore a
-//! subset-truncated posterior or none, not a subset-truncated posterior or an
-//! exact one. Which rows survived is reported (`log::debug!`) whenever the
-//! whole-face check dropped anything, so the choice is visible on the fit that
-//! made it rather than inferable from this file.
+//! A shape constraint can bring far more rows than the coefficients have directions: a
+//! derivative bound at every observed exit time, or the `2k(k − 1)` differences of a `k × k`
+//! surface that rises both ways, all of which meet where the surface is flat. `W = A Σ Aᵀ` over
+//! all of them is singular, so the coordinates `u` are as many independent rows as have a lift
+//! `G = Σ Aᵀ W⁻¹` to the accuracy the moments are reported to. Every other row the law reaches
+//! is linear in `u` up to a part without posterior spread, `a·β − b = c·u − t` with `c = a·G`,
+//! and stays as the wall `c·u ≥ t` ([`ConstrainedPosteriorCorrection::walls`]). The far side of
+//! a two-sided bound is the wall `−u_k ≥ −upper`. Without these walls the mean of a surface
+//! fitted to falling data lies outside its constraints.
 
 use gam_math::probability::{normal_logsf, standard_normal_quantile_from_log_cdf};
 use crate::estimate::ParametricColumnConditioning;
@@ -147,14 +113,13 @@ fn log1mexp_of_log_removed_mass(d: f64) -> f64 {
     }
     gam_math::probability::log1mexp_positive(-d)
 }
-use gam_linalg::triangular::forward_substitution_lower_matrix;
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis};
 use serde::{Deserialize, Serialize};
 
 mod boundary_mode;
 pub use boundary_mode::{BoundaryModeApproximation, BoundaryModeCertificate, BoundaryModeRefusal};
 mod orthant_rule;
-use orthant_rule::{OrthantRule, box_truncated_moments};
+use orthant_rule::{OrthantRule, truncated_moments};
 mod projection;
 pub use projection::ConstrainedProjectionLaw;
 mod cone_laplace;
@@ -243,35 +208,13 @@ pub struct ConstrainedPosteriorCorrection {
     /// `E[u] − E_untrunc[u]`, `q`: how far truncation moves the posterior mean
     /// in constraint-normal coordinates. Positive componentwise for a
     /// half-line coordinate — the posterior mean is interior even when the mode
-    /// is not — and of either sign for a coordinate that also carries an upper
-    /// limit, where the far face pulls the mean back down.
+    /// is not — and of either sign where a wall pulls the mean back down.
     pub normal_mean_shift: Array1<f64>,
     /// Indices, into the caller's constraint system, of the rows retained.
     pub rows: Vec<usize>,
-    /// Upper limit on each retained coordinate: `u_k ≤ normal_upper_limits[k]`,
-    /// with `f64::INFINITY` where the coordinate is a half-line.
-    ///
-    /// A two-sided coefficient bound `l ≤ β_j ≤ u` arrives as two rows whose
-    /// normals are exactly anti-parallel. The second carries no constraint-normal
-    /// DIRECTION the first does not already carry, so the rank filter drops it —
-    /// correctly, as a direction. It is still a constraint, and this is where it
-    /// is kept (#2523).
-    ///
-    /// `#[serde(default)]` with an empty vector reading as "every retained
-    /// coordinate is a half-line" is the encoding of a model saved before upper
-    /// limits existed, which is exactly what those models meant. Live
-    /// constructions always carry one entry per retained row.
-    ///
-    /// `+∞` is the COMMON case here — every one-sided shape or box constraint
-    /// contributes one — and JSON has no literal for it. Without an explicit
-    /// codec `serde_json` writes the entry as `null` and `Vec<f64>` then refuses
-    /// its own output on the way back in, which made every shape-constrained fit
-    /// that retains a face unloadable (#2601). `serde_extended_real::vec_f64`
-    /// makes `null` mean `+∞` in both directions; that is byte-identical to what
-    /// was already being written, so models saved before the codec existed read
-    /// back with the meaning they always had.
-    #[serde(default, with = "gam_problem::serde_extended_real::vec_f64")]
-    pub normal_upper_limits: Vec<f64>,
+    /// What the other rows the law reaches ask of the retained ones: `walls.a · u ≥ walls.b`,
+    /// beside `u ≥ 0`.
+    pub walls: LinearInequalityConstraints,
 }
 
 impl ConstrainedPosteriorCorrection {
@@ -464,16 +407,6 @@ impl ConstrainedPosteriorCorrection {
     /// `E_π[β] = β_unc + G·(E[u] − E_untrunc[u])`.
     pub fn posterior_mean(&self, unconstrained_center: &Array1<f64>) -> Array1<f64> {
         unconstrained_center + &self.lift.dot(&self.normal_mean_shift)
-    }
-
-    /// Upper limit per retained coordinate, materializing the legacy encoding of
-    /// [`Self::normal_upper_limits`].
-    pub fn upper_limits(&self) -> Vec<f64> {
-        if self.normal_upper_limits.is_empty() {
-            vec![f64::INFINITY; self.rows.len()]
-        } else {
-            self.normal_upper_limits.clone()
-        }
     }
 }
 
@@ -875,9 +808,7 @@ impl ConstrainedPosteriorGeometry {
         if let Some(correction) = self.correction.as_mut() {
             correction.removed_normal_variance *= scale * scale;
             correction.normal_mean_shift *= scale;
-            for limit in &mut correction.normal_upper_limits {
-                *limit *= scale;
-            }
+            correction.walls.b *= scale;
         }
     }
 
@@ -1060,13 +991,17 @@ impl ConstrainedPosteriorGeometry {
             if correction.removed_normal_variance.dim() != (q, q)
                 || correction.normal_mean_shift.len() != q
                 || correction.rows.len() != q
+                || correction.walls.a.dim() != (correction.walls.b.len(), q)
             {
                 return Err(format!(
-                    "constrained posterior normal geometry is inconsistent: lift={}x{q}, removed={:?}, mean={}, rows={}",
+                    "constrained posterior normal geometry is inconsistent: lift={}x{q}, \
+                     removed={:?}, mean={}, rows={}, walls={:?} with {} bounds",
                     correction.lift.nrows(),
                     correction.removed_normal_variance.dim(),
                     correction.normal_mean_shift.len(),
-                    correction.rows.len()
+                    correction.rows.len(),
+                    correction.walls.a.dim(),
+                    correction.walls.b.len()
                 ));
             }
             let mut unique_rows = correction.rows.clone();
@@ -1088,31 +1023,13 @@ impl ConstrainedPosteriorGeometry {
                 .iter()
                 .chain(correction.removed_normal_variance.iter())
                 .chain(correction.normal_mean_shift.iter())
+                .chain(&correction.walls.a)
+                .chain(&correction.walls.b)
                 .any(|value| !value.is_finite())
             {
                 return Err(
                     "constrained posterior correction contains a non-finite value".to_string()
                 );
-            }
-            if !correction.normal_upper_limits.is_empty()
-                && correction.normal_upper_limits.len() != q
-            {
-                return Err(format!(
-                    "constrained posterior carries {} upper limits for {q} retained rows",
-                    correction.normal_upper_limits.len()
-                ));
-            }
-            // `+∞` is the half-line coordinate and is admissible; anything at or
-            // below the wall would make the retained region empty.
-            if correction
-                .normal_upper_limits
-                .iter()
-                .any(|limit| !(*limit > 0.0))
-            {
-                return Err(format!(
-                    "constrained posterior upper limits must be positive, got {:?}",
-                    correction.normal_upper_limits
-                ));
             }
         }
         Ok(())
@@ -1162,36 +1079,17 @@ impl ConstrainedPosteriorJointRule {
     pub fn new(
         normal_center: &Array1<f64>,
         normal_covariance: &Array2<f64>,
-        upper_limits: &[f64],
+        walls: &LinearInequalityConstraints,
         tangent_dimension: usize,
     ) -> Result<Self, String> {
-        let q = normal_center.len();
-        if q == 0 {
-            return Err("joint constrained cubature needs at least one constraint normal".to_string());
-        }
-        if normal_covariance.dim() != (q, q) || upper_limits.len() != q {
-            return Err(format!(
-                "joint constrained cubature geometry mismatch: centre={q}, covariance={:?}, \
-                 upper limits={}",
-                normal_covariance.dim(),
-                upper_limits.len()
-            ));
-        }
-        if upper_limits.iter().any(|limit| !(*limit > 0.0)) {
-            return Err(format!(
-                "joint constrained cubature: every upper limit must sit strictly above its wall, \
-                 got {upper_limits:?}"
-            ));
-        }
-        Ok(Self {
-            rule: OrthantRule::with_tangent(
-                normal_center,
-                upper_limits,
-                normal_covariance,
-                tangent_dimension,
-                JOINT_RULE_REPLICATES,
-            )?,
-        })
+        let rule = OrthantRule::with_tangent(
+            normal_center,
+            walls,
+            normal_covariance,
+            tangent_dimension,
+            JOINT_RULE_REPLICATES,
+        )?;
+        Ok(Self { rule })
     }
 
     /// Independently shifted replicate lattices the rule carries. A certificate
@@ -1222,8 +1120,8 @@ impl ConstrainedPosteriorJointRule {
     /// Visit nodes `first..last` of replicate lattice `replicate`.
     ///
     /// Each visit hands over the node's UNNORMALIZED log weight, its
-    /// constraint-normal coordinates `u = Aβ − b` on the retained rows — inside
-    /// `[0, upper]` by construction, so a consumer puts exactly zero mass on
+    /// constraint-normal coordinates `u = Aβ − b` on the retained rows — non-negative
+    /// and inside the walls by construction, so a consumer puts no mass on
     /// coefficient vectors the fit excluded — and its `tangent_dimension`
     /// independent standard-normal coordinates. A node whose feasible mass
     /// underflowed is not visited. The first error `visit` returns is returned, and
@@ -1364,21 +1262,22 @@ pub fn constrained_posterior_correction(
         measure_from_mode(&mut rows, unconstrained_center, constraints)?;
     }
     within_reach(rows, |near, others| {
-        let Some((face, lift)) = liftable_face(near, unconstrained_center, constraints)? else {
+        let Some(face) = retained_face(near, constraints)? else {
             return Ok(None);
         };
+        let walls = walls_on_face(&face, near, unconstrained_center, constraints)?;
         let normal_center = constraints.a.select(Axis(0), &face.rows).dot(unconstrained_center)
             - constraints.b.select(Axis(0), &face.rows);
-        let (mean, covariance) = box_truncated_moments(&normal_center, &face.upper, &face.w)?;
+        let (mean, covariance) = truncated_moments(&normal_center, &walls, &face.w)?;
         let mut removed = &face.w - &covariance;
         gam_linalg::matrix::symmetrize_in_place(&mut removed);
         certify_removed_variance(&removed, &face.w)?;
         let correction = ConstrainedPosteriorCorrection {
-            lift,
+            lift: face.lift,
             removed_normal_variance: removed,
             normal_mean_shift: mean - normal_center,
             rows: face.rows,
-            normal_upper_limits: face.upper,
+            walls,
         };
         let mean = correction.posterior_mean(unconstrained_center);
         standardize_slack(others, &mean, constraints)?;
@@ -1386,314 +1285,157 @@ pub fn constrained_posterior_correction(
     })
 }
 
+/// The rows of `taken` beside the retained `face`, as walls on its coordinates.
+///
+/// With `c = a·G` a row is `a·β − b = c·u − t + r·(β − β_unc)`, where `r = a − c·A` is
+/// uncorrelated with `u` and all but free of spread. The row is taken at the mean of that part.
+fn walls_on_face(
+    face: &RetainedFace,
+    taken: &[RowNearFace],
+    center: &Array1<f64>,
+    constraints: &LinearInequalityConstraints,
+) -> Result<LinearInequalityConstraints, String> {
+    let rows = constraints.a.select(Axis(0), &face.rows);
+    let bounds = constraints.b.select(Axis(0), &face.rows);
+    let sizes = rows.mapv(f64::abs);
+    let (mut slopes, mut heights) = (Vec::new(), Vec::new());
+    for (index, _, _) in taken.iter().filter(|(index, _, _)| !face.rows.contains(index)) {
+        let row = constraints.a.row(*index);
+        let slope = row.dot(&face.lift);
+        // What is left of `r` after rounding would meet a centre that may lie anywhere.
+        let size = slope.mapv(f64::abs).dot(&sizes) + row.mapv(f64::abs);
+        let mut rest = &row - &slope.dot(&rows);
+        let terms = 2 * (row.len() + face.rows.len());
+        rest.zip_mut_with(&size, |rest, &size| {
+            if rest.abs() <= gam_linalg::roundoff::accumulation_band(terms, size) {
+                *rest = 0.0;
+            }
+        });
+        let height = constraints.b[*index] - slope.dot(&bounds) - rest.dot(center);
+        // `u ≥ 0` implies a wall that rises with every coordinate from at most zero.
+        if height > 0.0 || slope.iter().any(|&slope| slope < 0.0) {
+            slopes.extend(slope);
+            heights.push(height);
+        }
+    }
+    let slopes = Array2::from_shape_vec((heights.len(), face.rows.len()), slopes)
+        .map_err(|error| error.to_string())?;
+    LinearInequalityConstraints::new(slopes, Array1::from_vec(heights))
+}
+
 /// Measure `rows` from the mode under all of them, the feasible point nearest to `center` in
-/// the metric `Σ⁻¹`. Those that hold it there come first: others can touch it too, and the
-/// ones that hold it imply them.
+/// the metric `Σ⁻¹`.
 fn measure_from_mode(
     rows: &mut [RowNearFace],
     center: &Array1<f64>,
     constraints: &LinearInequalityConstraints,
 ) -> Result<(), String> {
-    let Some((face, lift)) = liftable_face(rows, center, constraints)? else {
+    let Some(face) = retained_face(rows, constraints)? else {
         return Ok(());
     };
-    // With `W = LLᵀ`, the point `center + G·L·s` is `|s|` away and the row `a` changes there by
-    // `sᵀL⁻¹·A·Σa`. The unit is the largest distance, so the solver's tolerance is relative.
-    let order: Vec<usize> = rows.iter().map(|(row, _, _)| *row).collect();
-    let columns: Vec<ArrayView1<'_, f64>> = rows.iter().map(|(_, _, column)| column.view()).collect();
-    let columns = ndarray::stack(Axis(1), &columns).map_err(|error| error.to_string())?;
-    let retained = constraints.a.select(Axis(0), &face.rows);
-    let normals = forward_substitution_lower_matrix(face.factor.view(), &retained.dot(&columns));
+    // The point `center + G·L·s` is `|s|` away and a row changes there by its loadings times `s`.
+    // The unit is the largest distance, so the solver's tolerance is relative.
     let unit = rows.iter().fold(1.0_f64, |unit, (_, slack, _)| unit.max(slack.abs()));
-    let near = constraints.a.select(Axis(0), &order);
-    let bounds = (constraints.b.select(Axis(0), &order) - near.dot(center)) / unit;
-    let region = LinearInequalityConstraints::new(normals.reversed_axes(), bounds)?;
+    let missing = |(row, _, _): &RowNearFace| {
+        (constraints.b[*row] - constraints.a.row(*row).dot(center)) / unit
+    };
+    let region = LinearInequalityConstraints::new(face.loadings, rows.iter().map(missing).collect())?;
     let origin = Array1::<f64>::zeros(face.rows.len());
-    let (nearest, holding) = crate::active_set::solve_quadratic_with_linear_constraints(
+    let nearest = crate::active_set::solve_quadratic_with_linear_constraints(
         &Array2::eye(origin.len()),
         &origin,
         &origin,
         &region,
         None,
     )
-    .map_err(|error| format!("the mode of a constrained posterior: {error}"))?;
-    let mode = center + &lift.dot(&face.factor.dot(&(nearest * unit)));
-    standardize_slack(rows, &mode, constraints)?;
-    let holding: Vec<usize> = holding.into_iter().map(|position| order[position]).collect();
-    rows.sort_by_key(|(row, _, _)| !holding.contains(row));
-    Ok(())
+    .map_err(|error| format!("the mode of a constrained posterior: {error}"))?
+    .0;
+    let mode = center + &face.lift.dot(&face.factor.dot(&(nearest * unit)));
+    standardize_slack(rows, &mode, constraints)
 }
 
-/// A face of independent rows among `candidates`, and its lift `G = Σ Aᵀ W⁻¹` to the
-/// accuracy the moments are reported to. `None` without candidates.
-fn liftable_face(
-    candidates: &[RowNearFace],
-    unconstrained_center: &Array1<f64>,
-    constraints: &LinearInequalityConstraints,
-) -> Result<Option<(RetainedFace, Array2<f64>)>, String> {
-
-    // The retention floor is the accuracy the retained face must deliver, and
-    // it asks for exactly the accuracy this module reports its moments to. It
-    // is necessary and not sufficient (see [`assemble_retained_face`]), so when
-    // the assembled face's lift misses the identity that defines it, a row has
-    // to come out and the face has to be rebuilt.
-    //
-    // THE LADDER IS INDEXED BY THE FACE, NOT BY A FLOOR (#2714). Two rules have
-    // been tried here and both failed for the same underlying reason — the
-    // quantity being searched over was a real number that only stands in for
-    // the face:
-    //
-    // 1. `demanded_accuracy /= departure/tolerance` read its step size off the
-    //    PER-ROW error model `departure ≈ ε·diagonal/pivot`, which holds only
-    //    when the face is no worse conditioned than its worst row — i.e. never,
-    //    in the only case the ladder runs in. One pass could carry the floor
-    //    from `1e-3` past every intermediate face to below `f64::EPSILON`.
-    //
-    // 2. Stepping to `max_r d_r`, with `d_r = (k+1)·ε·diagonal_r/pivot_r` the
-    //    floor at which accepted row `r` drops, is exact in real arithmetic —
-    //    the test becomes `pivot > pivot` — and is NOT exact in floating point.
-    //    `d_r` is a rounded quotient and the retention test recomputes
-    //    `(k+1)·ε·diagonal_r/d_r`, a second rounded quotient; that round trip
-    //    lands strictly below `pivot_r` for about 5% of `(k, diagonal, pivot)`
-    //    triples, so the row the step was aimed at is retained, the rebuilt
-    //    face is bit-identical, `max_r d_r` recomputes to the value it already
-    //    has, and the walk stops descending. Inverting a floating-point
-    //    comparison to name the next face cannot be made reliable by rounding
-    //    the quotient the other way either: the retention test is the
-    //    definition of the face, and only the test can decide it.
-    //
-    // So the walk carries the face itself. A rejected face names the accepted
-    // row whose `pivot/diagonal` is smallest — the most nearly dependent one,
-    // which is both the row rule 2 was trying to reach and the row that
-    // contributes least constraint information — and that row is EXCLUDED by
-    // index, together with any opposite face folded into it, before the face is
-    // rebuilt at the unchanged floor. What leaves is a DIRECTION, not a row:
-    // promoting an excluded row's anti-parallel partner in its place would
-    // report the slacker of two walls as a one-sided bound.
-    //
-    // Termination is now structural rather than numerical. The excluded set
-    // gains at least one row per pass, never re-adds one (an excluded row is
-    // skipped before it can be accepted or folded), and is a subset of the
-    // candidates — so there are at most `candidates.len()` passes; the first
-    // unexcluded row always clears the floor (`accepted = 0` makes
-    // `pivot = diagonal` and the floor `ε·diagonal/1e-3`), so a nonempty
-    // unexcluded set always yields a nonempty face; and the last such face is a
-    // single row, whose `1×1` lift is exact and whose departure gate cannot
-    // fail. No float comparison is inverted anywhere on that argument.
-    //
-    // Excluding at the UNCHANGED floor is also strictly less lossy than rule 2,
-    // which tightened the floor for every surviving row as a side effect of
-    // dropping one. Every face rule 2 could reach is still reachable here — run
-    // the walk excluding precisely the rows that floor rejected, and each
-    // surviving row clears the looser floor a fortiori — while faces that only
-    // a tighter floor would have destroyed are kept.
-    let demanded_accuracy = ORTHANT_MOMENT_RELATIVE_TOLERANCE;
-    let mut first_pass = true;
-    let mut faces_tried = 0usize;
-    let mut ladder: Vec<LadderRung> = Vec::new();
-    let mut excluded: Vec<usize> = Vec::new();
-    let mut last_refused: Option<RefusedFace> = None;
-    while excluded.len() <= candidates.len() {
-        let Some(face) = assemble_retained_face(
-            candidates,
-            demanded_accuracy,
-            constraints,
-            unconstrained_center,
-            &excluded,
-        )?
-        else {
-            if first_pass {
-                return Ok(None);
-            }
-            report_terminal_refusal(last_refused.as_ref(), &ladder, excluded.len());
-            return Err(format!(
-                "no constraint face survives the accuracy its own lift must deliver: excluding \
-                 {} of {} candidate row(s) at the retention floor {demanded_accuracy:.3e} left \
-                 no retained row after {faces_tried} face(s){}",
-                excluded.len(),
-                candidates.len(),
-                render_ladder(&ladder, candidates.len())
-            ));
-        };
-        first_pass = false;
-        faces_tried += 1;
-        // `G = Σ Aᵀ W⁻¹` solved through the factor built above, one column of
-        // `Gᵀ` at a time: `W Gᵀ_col = (Σ Aᵀ)ᵀ_col`.
-        let lift = cholesky_solve_right(&face.factor, &face.sigma_at)?;
-        let departure = lift_identity_departure(&lift, constraints, &face.rows)?;
-        ladder.push(LadderRung {
-            excluded: excluded.len(),
-            retained: face.rows.len(),
-            departure,
-        });
-        if departure > ORTHANT_MOMENT_RELATIVE_TOLERANCE {
-            last_refused = Some(RefusedFace {
-                rows: face.rows.clone(),
-                w: face.w.clone(),
-            });
-            if face.rows.len() == 1 {
-                report_terminal_refusal(last_refused.as_ref(), &ladder, excluded.len());
-                return Err(format!(
-                    "a single retained constraint row still misses the identity that defines \
-                     its lift: max|A G - I| = {departure:.6e} exceeds \
-                     {ORTHANT_MOMENT_RELATIVE_TOLERANCE:.1e}, which one row cannot be \
-                     ill-conditioned enough to cause{}",
-                    render_ladder(&ladder, candidates.len())
-                ));
-            }
-            // Drop the most nearly dependent accepted DIRECTION — that row and
-            // any opposite face folded into it — and rebuild. A face with two
-            // or more rows always names one, so the empty case is a statement
-            // about `assemble_retained_face`, not a fallback.
-            if face.least_independent_direction.is_empty() {
-                report_terminal_refusal(last_refused.as_ref(), &ladder, excluded.len());
-                return Err(format!(
-                    "the constraint face misses the identity that defines its lift \
-                     (max|A G - I| = {departure:.6e} against \
-                     {ORTHANT_MOMENT_RELATIVE_TOLERANCE:.1e}) over {} retained row(s), and \
-                     names no least-independent direction to drop, after {faces_tried} \
-                     face(s){}",
-                    face.rows.len(),
-                    render_ladder(&ladder, candidates.len())
-                ));
-            }
-            excluded.extend_from_slice(&face.least_independent_direction);
-            continue;
-        }
-
-        if !excluded.is_empty() {
-            // The walk ran, so the reported truncation is carried by a SUBSET
-            // of the rows the user asked for. That is a fact about the answer,
-            // not about the solve — the dropped rows are within `O(θ)` of the
-            // span of the retained ones, but "within `O(θ)`" is a claim the
-            // reader is entitled to see stated on their own fit.
-            log::debug!(
-                "[CONSTRAINED-FACE] {} of {} candidate constraint row(s) retained after \
-                 dropping {} nearly dependent direction(s) over {faces_tried} face(s); the \
-                 retained lift satisfies its identity to {departure:.3e}",
-                face.rows.len(),
-                candidates.len(),
-                excluded.len()
-            );
-        }
-
-        return Ok(Some((face, lift)));
-    }
-    report_terminal_refusal(last_refused.as_ref(), &ladder, excluded.len());
-    Err(format!(
-        "the constraint-normal lift never reached the accuracy it is certified to: \
-         {faces_tried} constraint face(s) were tried and every candidate row was excluded. \
-         The walk drops one accepted direction per pass and a single-row face's lift is \
-         exact, so this says the single-row face was never reached — which it must be.{}",
-        render_ladder(&ladder, candidates.len())
-    ))
-}
-
-/// Print the evidence a terminal refusal of the retention walk rests on: the
-/// last face it refused, at full precision, and the trail that got there.
-fn report_terminal_refusal(
-    last_refused: Option<&RefusedFace>,
-    ladder: &[LadderRung],
-    excluded: usize,
-) {
-    let Some(face) = last_refused else {
-        return;
-    };
-    let departure = ladder.last().map_or(f64::NAN, |rung| rung.departure);
-    log_refused_face(face, departure, excluded);
-}
-
-/// One rung of the retention walk: how many rows had been excluded when it ran,
-/// the face that produced, and how far that face's lift missed the identity
-/// that defines it.
-///
-/// Recorded because every terminal refusal in this walk is a statement about a
-/// TRAJECTORY — "the walk never reached a face whose lift is accurate" — and a
-/// message that reports only its last rung cannot be told apart from one that
-/// took a single wrong step. #2714's witness reached the terminal message after
-/// exactly one rung under the pre-`92332c45c` rule, and the message said
-/// nothing that would have distinguished that from forty.
-struct LadderRung {
-    excluded: usize,
-    retained: usize,
-    departure: f64,
-}
-
-/// Render the ladder trail for a terminal message, newest rung last.
-///
-/// The walk can take one pass per candidate row, and a message carrying two
-/// hundred rungs is one nobody reads, so the ends are printed and the middle is
-/// counted. The ends are what carry the diagnosis: the first rung is the face
-/// the retention floor produced on its own and the last is the one the walk
-/// died on. The middle is not summarizable beyond its count — the RETAINED
-/// count is not monotone, because excluding a nearly dependent row raises the
-/// pivots of the rows after it and can admit ones the floor had refused — but
-/// the `excluded` column is, and it is the walk's actual index.
-fn render_ladder(ladder: &[LadderRung], candidates: usize) -> String {
-    const SHOWN_AT_EACH_END: usize = 4;
-    let mut rendered = format!(" [walk over {candidates} candidate row(s):");
-    let render_rung = |rung: &LadderRung, into: &mut String| {
-        into.push_str(&format!(
-            " (excluded={} retained={} departure={:.3e})",
-            rung.excluded, rung.retained, rung.departure
-        ));
-    };
-    if ladder.len() <= 2 * SHOWN_AT_EACH_END + 1 {
-        for rung in ladder {
-            render_rung(rung, &mut rendered);
-        }
-    } else {
-        for rung in &ladder[..SHOWN_AT_EACH_END] {
-            render_rung(rung, &mut rendered);
-        }
-        rendered.push_str(&format!(
-            " ... {} further rung(s) ...",
-            ladder.len() - 2 * SHOWN_AT_EACH_END
-        ));
-        for rung in &ladder[ladder.len() - SHOWN_AT_EACH_END..] {
-            render_rung(rung, &mut rendered);
-        }
-    }
-    rendered.push(']');
-    rendered
-}
-
-/// Emit a refused face itself, at full precision, on the diagnostic channel.
-///
-/// Called ONLY from the walk's terminal error paths, not per rung. Dropping
-/// rows is the walk working, not the walk failing — a `q × q` matrix printed on
-/// every rung would be a megabyte of warnings for a correction that then
-/// succeeds — while a terminal refusal is unreproducible without the face,
-/// because the walk's decisions are a function of `W` alone and the fit that
-/// produced `W` costs three quarters of an hour to reach this line on the
-/// #2714 witness. Printing it there turns that refusal into a unit fixture.
-fn log_refused_face(face: &RefusedFace, departure: f64, excluded: usize) {
-    if !log::log_enabled!(log::Level::Debug) {
-        return;
-    }
-    let q = face.rows.len();
-    let mut rendered = String::new();
-    for i in 0..q {
-        for j in 0..q {
-            rendered.push_str(&format!("{:.17e},", face.w[[i, j]]));
-        }
-    }
-    log::debug!(
-        "[CONSTRAINED-FACE] refused excluded={excluded} departure={departure:.6e} \
-         q={q} rows={:?} w=[{rendered}]",
-        face.rows
-    );
-}
-
-/// The last face the walk refused, kept so a terminal error can print it.
-///
-/// Only `rows` and `W` are retained: they are what makes the refusal
-/// reproducible, and keeping the whole [`RetainedFace`] alive across a pass
-/// would hold its `p × q` block and its factor for a walk that may run once per
-/// candidate row.
-struct RefusedFace {
+/// Independent rows among the ones taken, the coordinates of the law.
+struct RetainedFace {
     rows: Vec<usize>,
+    /// `W = A Σ Aᵀ` over them, and its lower Cholesky factor `L`.
     w: Array2<f64>,
+    factor: Array2<f64>,
+    /// What each taken row reads of `s` where the retained ones read `L·s`.
+    loadings: Array2<f64>,
+    /// `G = Σ Aᵀ W⁻¹`.
+    lift: Array2<f64>,
+}
+
+/// As many independent rows of `taken` as have a lift to the accuracy the moments are reported
+/// to. `None` without rows.
+///
+/// This is the Cholesky factorization of all rows' covariance, pivoted on the share of a row's
+/// variance that the rows before it leave free; of equal shares the nearest row comes first.
+/// The other rows are then combinations of the retained ones with coefficients of order one.
+/// Taken by distance alone, the first rows of a dense grid are neighbours, the coefficients
+/// reach 3e5 on 40 rows over 5 coefficients (1.1 by pivots), and moments right to
+/// 1e-3 in the retained rows say nothing about the others.
+///
+/// The lift is solved through the factor and loses `ε / share` of its accuracy, which ends the
+/// walk where a row is within `5e-7` radians of the span of the others. The face can be worse
+/// conditioned than its last row, which then leaves until `A G = I` holds (#2714). The lift of
+/// a single row is exact.
+fn retained_face(
+    taken: &[RowNearFace],
+    constraints: &LinearInequalityConstraints,
+) -> Result<Option<RetainedFace>, String> {
+    if taken.is_empty() {
+        return Ok(None);
+    }
+    let order: Vec<usize> = taken.iter().map(|(row, _, _)| *row).collect();
+    let normals = constraints.a.select(Axis(0), &order);
+    let variance: Array1<f64> =
+        taken.iter().zip(normals.rows()).map(|((_, _, reach), normal)| normal.dot(reach)).collect();
+    let mut free = variance.clone();
+    let mut pivots: Vec<usize> = Vec::new();
+    let (mut crossed, mut columns) = (Vec::<Array1<f64>>::new(), Vec::<Array1<f64>>::new());
+    loop {
+        let share = |row: usize| free[row] / variance[row];
+        let next = (1..taken.len()).fold(0, |best, row| if share(row) > share(best) { row } else { best });
+        let floor = (pivots.len() + 1) as f64 * f64::EPSILON / ORTHANT_MOMENT_RELATIVE_TOLERANCE;
+        if !(share(next) > floor) {
+            break;
+        }
+        let own = free[next].sqrt();
+        let cross = normals.dot(&taken[next].2);
+        let mut column = cross.clone();
+        for before in &columns {
+            column.scaled_add(-before[next], before);
+        }
+        column /= own;
+        column[next] = own;
+        for &settled in &pivots {
+            column[settled] = 0.0;
+        }
+        free.zip_mut_with(&column, |free, part| *free -= part * part);
+        free[next] = 0.0;
+        pivots.push(next);
+        crossed.push(cross);
+        columns.push(column);
+    }
+    let stacked = |axis: Axis, vectors: Vec<ArrayView1<'_, f64>>| {
+        ndarray::stack(axis, &vectors).map_err(|error| error.to_string())
+    };
+    loop {
+        let q = pivots.len();
+        let rows: Vec<usize> = pivots.iter().map(|&row| order[row]).collect();
+        let loadings = stacked(Axis(1), columns[..q].iter().map(|column| column.view()).collect())?;
+        let factor = loadings.select(Axis(0), &pivots);
+        let reach = stacked(Axis(0), pivots.iter().map(|&row| taken[row].2.view()).collect())?;
+        let lift =
+            gam_linalg::triangular::cholesky_solve_matrix(factor.view(), reach.view()).reversed_axes();
+        let identity = constraints.a.select(Axis(0), &rows).dot(&lift) - Array2::<f64>::eye(q);
+        if q == 1 || identity.iter().all(|off| off.abs() <= ORTHANT_MOMENT_RELATIVE_TOLERANCE) {
+            let w = Array2::from_shape_fn((q, q), |(i, j)| crossed[i.min(j)][pivots[i.max(j)]]);
+            return Ok(Some(RetainedFace { rows, w, factor, loadings, lift }));
+        }
+        pivots.pop();
+    }
 }
 
 /// `(row index, standardized slack, Σ a_row)`.
@@ -1771,20 +1513,7 @@ fn standardize_slack(
     Ok(())
 }
 
-/// The constraint rows with posterior spread, in the order of their distance from
-/// `location`, which is the one the rank filter walks them in.
-///
-/// The order is by standardized slack, and that is a STATISTICAL choice which
-/// stays: two near-parallel rows with different offsets are not the same
-/// constraint, and the tighter one dominates, so retaining the slacker of a pair
-/// would quietly relax the constraint by a multiple of its own standard
-/// deviation. Ordering by pivot magnitude instead would reveal the face's
-/// conditioning but pay exactly that cost — which is why
-/// [`assemble_retained_face`]'s per-row floor is necessary and not sufficient,
-/// and why the caller has to check the assembled face.
-///
-/// Named and extracted so a test can build the same candidate list the
-/// production walk builds, rather than a second implementation of it.
+/// The constraint rows with posterior spread, in the order of their distance from `location`.
 fn constraint_face_candidates(
     sigma_times_constraint_transpose: ArrayView2<'_, f64>,
     location: &Array1<f64>,
@@ -1813,388 +1542,6 @@ fn constraint_face_candidates(
     }
     standardize_slack(&mut candidates, location, constraints)?;
     Ok(candidates)
-}
-
-/// One assembled constraint face: the retained rows in acceptance order, the
-/// lower Cholesky factor of `W = A Σ Aᵀ` built while retaining them, `W` itself,
-/// and the `Σ Aᵀ` block restricted to those rows.
-struct RetainedFace {
-    rows: Vec<usize>,
-    factor: Array2<f64>,
-    w: Array2<f64>,
-    sigma_at: Array2<f64>,
-    /// Upper limit per retained coordinate, `f64::INFINITY` for a half-line.
-    upper: Vec<f64>,
-    /// The retained row whose `pivot/diagonal` is smallest, together with every
-    /// refused row whose far wall was folded into it. Empty for an empty face.
-    ///
-    /// `pivot/diagonal` is the squared sine of the angle between a row's
-    /// constraint normal and the span of the rows accepted before it, in the
-    /// `Σ` metric, so the minimizer is the retained row that is most nearly
-    /// dependent on the others — the one carrying the least constraint
-    /// information and the most of the face's ill-conditioning. It is what the
-    /// retention walk drops when the assembled face's lift misses its own
-    /// identity, and it is reported BY INDEX so that decision is a set
-    /// operation rather than the inversion of a floating-point comparison
-    /// (#2714).
-    ///
-    /// The FOLDED rows travel with it because the walk drops a DIRECTION, not a
-    /// row. A row anti-parallel to an accepted one is refused as a direction and
-    /// keeps its wall as that row's upper limit (see
-    /// [`record_opposed_face_limit`]); if the accepted row is then dropped for
-    /// being nearly dependent, its opposite face is the same nearly dependent
-    /// direction and is no more liftable. Leaving it behind would let the next
-    /// pass accept it in the dropped row's place — with the SLACKER of the two
-    /// walls, since the walk is ordered by slack, and with nothing to fold its
-    /// own far wall into — turning a two-sided bound into a one-sided one on
-    /// the wrong side.
-    ///
-    /// The first accepted row has an empty forward-substitution column, hence
-    /// `pivot == diagonal` and a ratio of exactly `1`, which is the maximum the
-    /// ratio can take; combined with the walk's tie-break toward the later (and
-    /// therefore slacker) row, that makes the tightest wall the one row a face
-    /// of two or more can never drop.
-    least_independent_direction: Vec<usize>,
-}
-
-/// Greedy pivoted-Cholesky rank filter on `W = A Σ Aᵀ`, walking the candidates
-/// in their slack order and skipping any whose constraint-row index appears in
-/// `excluded`.
-///
-/// The factor is built incrementally here and handed back, so the face is
-/// factorized exactly once: a second factorization of the same `W` under a
-/// different guard would let one matrix be judged by two standards, and near the
-/// retention floor those two standards disagree.
-///
-/// `excluded` is the caller's record of the rows its previous faces already
-/// judged too nearly dependent to lift accurately. It is a plain index list
-/// rather than a set because it is walked once per candidate and never holds
-/// more entries than the face had rows.
-fn assemble_retained_face(
-    candidates: &[RowNearFace],
-    demanded_accuracy: f64,
-    constraints: &LinearInequalityConstraints,
-    unconstrained_center: &Array1<f64>,
-    excluded: &[usize],
-) -> Result<Option<RetainedFace>, String> {
-    let columns = constraints.a.ncols();
-    // Each of `cross[k]`, `W_kk` and `diagonal` is one length-`p` inner product
-    // of a constraint row against a `Σ` column, so each carries the standard
-    // `γ_p ≈ p·ε` dot-product rounding; the anti-parallel test below compares
-    // two products of such quantities, which propagates to about `4(p+1)ε`.
-    // Nothing here is fitted to a fixture: it is the resolution at which "the
-    // same direction, reversed" stops being decidable in double precision.
-    let antiparallel_tolerance = 4.0 * (columns as f64 + 1.0) * f64::EPSILON;
-    let mut rows: Vec<usize> = Vec::new();
-    let mut least_independent: Option<(usize, f64)> = None;
-    let mut sigma_a_columns: Vec<Array1<f64>> = Vec::new();
-    let mut upper: Vec<f64> = Vec::new();
-    // Per accepted position, the refused rows whose far wall was folded into
-    // it. Parallel to `rows` and `upper`.
-    let mut folded: Vec<Vec<usize>> = Vec::new();
-    let mut w_accepted = Array2::<f64>::zeros((0, 0));
-    let mut factor = Array2::<f64>::zeros((0, 0));
-    for (row_index, _, sigma_row) in candidates {
-        if excluded.contains(row_index) {
-            continue;
-        }
-        let row = constraints.a.row(*row_index);
-        let accepted = rows.len();
-        let diagonal = row.dot(sigma_row);
-        let mut cross = Array1::<f64>::zeros(accepted);
-        for (position, column) in sigma_a_columns.iter().enumerate() {
-            cross[position] = row.dot(column);
-        }
-        // Forward-substitute the new column through the accepted factor.
-        let mut new_column = Array1::<f64>::zeros(accepted);
-        for i in 0..accepted {
-            let mut sum = cross[i];
-            for k in 0..i {
-                sum -= factor[[i, k]] * new_column[k];
-            }
-            new_column[i] = sum / factor[[i, i]];
-        }
-        let pivot = diagonal - new_column.dot(&new_column);
-        // `pivot / diagonal` is the squared sine of the angle between this row's
-        // constraint normal and the span of the rows accepted before it, in the
-        // `Σ` metric. The lift `G = Σ Aᵀ W⁻¹` is solved through this same factor,
-        // so its relative error grows like `ε · diagonal / pivot`. A floor at the
-        // bare DETECTABILITY limit — `pivot ≈ ε · diagonal`, i.e. "reject only a
-        // row that is dependent to the last bit" — therefore retains rows whose
-        // lift carries no correct digits: measured 1.3e-2 relative error against
-        // an exact rational reference at `pivot = 2 ε · diagonal`.
-        //
-        // So the floor is the one that keeps the retained face's own numerical
-        // error under the accuracy demanded of it, and dropping instead costs
-        // `O(θ)` with `θ` the angle between the two normals — below `5e-7`
-        // radians at the first pass's floor — so a dropped row imposes no
-        // constraint the retained one does not already impose.
-        //
-        // This is necessary and NOT sufficient, which is why the caller checks
-        // the assembled face and excludes its least independent row when it
-        // falls short: `min pivot / diagonal` is the smallest pivot of the
-        // correlation matrix and bounds its smallest eigenvalue only when the
-        // elimination is ordered by pivot magnitude. This walk is ordered by
-        // slack, so every row can clear the floor while the face as a whole
-        // does not.
-        let rank_floor = (accepted + 1) as f64 * f64::EPSILON * diagonal / demanded_accuracy;
-        if !(pivot.is_finite() && pivot > rank_floor) {
-            // Redundant AS A DIRECTION. That is not the same as redundant as a
-            // CONSTRAINT, and the two come apart exactly at an anti-parallel
-            // row: `l ≤ β_j ≤ u` arrives as `e_jᵀβ ≥ l` and `−e_jᵀβ ≥ −u`, and
-            // the second adds no constraint-normal direction while halving the
-            // support. Dropping it reports a one-sided posterior for a
-            // two-sided bound (#2523).
-            //
-            // A row PARALLEL to an accepted one is genuinely implied, and the
-            // slack ordering is what makes that true rather than hoped: rows are
-            // walked by ascending standardized slack and `sd` scales with the
-            // row, so the accepted row's `slack/sd` is the smaller, which is
-            // exactly the statement that its wall is the binding one. Those
-            // still drop, unchanged.
-            if let Some(position) = record_opposed_face_limit(
-                *row_index,
-                &cross,
-                diagonal,
-                &AcceptedFace {
-                    w_accepted: &w_accepted,
-                    rows: &rows,
-                    constraints,
-                    unconstrained_center,
-                    antiparallel_tolerance,
-                },
-                &mut upper,
-            )? {
-                folded[position].push(*row_index);
-            }
-            continue;
-        }
-        let mut grown = Array2::<f64>::zeros((accepted + 1, accepted + 1));
-        grown
-            .slice_mut(ndarray::s![..accepted, ..accepted])
-            .assign(&factor);
-        for i in 0..accepted {
-            grown[[accepted, i]] = new_column[i];
-        }
-        grown[[accepted, accepted]] = pivot.sqrt();
-        factor = grown;
-
-        let mut grown_w = Array2::<f64>::zeros((accepted + 1, accepted + 1));
-        grown_w
-            .slice_mut(ndarray::s![..accepted, ..accepted])
-            .assign(&w_accepted);
-        for i in 0..accepted {
-            grown_w[[accepted, i]] = cross[i];
-            grown_w[[i, accepted]] = cross[i];
-        }
-        grown_w[[accepted, accepted]] = diagonal;
-        w_accepted = grown_w;
-
-        rows.push(*row_index);
-        sigma_a_columns.push(sigma_row.clone());
-        upper.push(f64::INFINITY);
-        folded.push(Vec::new());
-        // The independence ratio of the row just accepted. `diagonal > 0` is
-        // guaranteed by `constraint_face_candidates`, and `pivot > rank_floor > 0`
-        // by the branch above, so the ratio is a finite positive number and the
-        // comparison never sees a NaN.
-        //
-        // `<=` keeps the LAST minimizer, and the rows arrive in ascending slack
-        // order, so a tie is broken toward the slacker row. That matters at the
-        // one tie that is structural rather than accidental: the first accepted
-        // row has an empty `new_column`, hence `pivot == diagonal` and a ratio
-        // of exactly `1`, so on a face whose rows are all mutually orthogonal
-        // in the `Σ` metric every ratio is `1` and a `<` rule would drop the
-        // TIGHTEST wall.
-        let independence = pivot / diagonal;
-        if least_independent.is_none_or(|(_, best)| independence <= best) {
-            least_independent = Some((rows.len() - 1, independence));
-        }
-    }
-    if rows.is_empty() {
-        return Ok(None);
-    }
-
-    let q = rows.len();
-    let p = sigma_a_columns[0].len();
-    let mut sigma_at = Array2::<f64>::zeros((p, q));
-    for (position, column) in sigma_a_columns.iter().enumerate() {
-        sigma_at.column_mut(position).assign(column);
-    }
-    let least_independent_direction = match least_independent {
-        Some((position, _)) => {
-            let mut direction = vec![rows[position]];
-            direction.extend_from_slice(&folded[position]);
-            direction
-        }
-        None => Vec::new(),
-    };
-    Ok(Some(RetainedFace {
-        rows,
-        factor,
-        w: w_accepted,
-        sigma_at,
-        upper,
-        least_independent_direction,
-    }))
-}
-
-/// The accepted face an anti-parallel test reads: the retained rows with their
-/// `W` block, the constraint system those rows index into, the centre the walls
-/// are measured from, and the correlation at which two normals count as opposed.
-///
-/// These five never vary independently at the call site — they all describe one
-/// accepted face — so they travel as one borrow rather than as five parameters
-/// whose covariance the signature does not state.
-struct AcceptedFace<'a> {
-    w_accepted: &'a Array2<f64>,
-    rows: &'a [usize],
-    constraints: &'a LinearInequalityConstraints,
-    unconstrained_center: &'a Array1<f64>,
-    antiparallel_tolerance: f64,
-}
-
-/// Keep the far wall of a two-sided bound that the rank filter has just refused
-/// as a direction.
-///
-/// The refused row `a_r` carries no constraint-normal direction beyond the
-/// accepted ones. When it is the OPPOSITE face of one of them — `a_r = −γ a_k`
-/// for some `γ > 0`, up to a remainder with no posterior variance — it still
-/// bounds that coordinate, from above:
-///
-/// ```text
-/// a_rᵀβ ≥ b_r   ⟺   a_kᵀβ ≤ (ν − b_r)/γ   ⟺   u_k ≤ δ/γ,
-/// ```
-///
-/// with `u_k = a_kᵀβ − b_k`, `ν = (a_r + γ a_k)ᵀβ` (almost surely constant,
-/// precisely because its posterior variance is the pivot that just failed) and
-/// `δ = (a_rᵀβ_unc − b_r) + γ(a_kᵀβ_unc − b_k)`.
-///
-/// The test is run in the `Σ` metric on quantities the filter has already
-/// formed: `a_r = −γ a_k` makes the correlation `cross_k/√(W_kk·diagonal)`
-/// exactly `−1`, and `γ = −cross_k/W_kk`. Running it in that metric rather than
-/// on the raw rows is not a convenience — two rows that differ by a direction
-/// with no posterior spread impose the same constraint on this posterior, and
-/// the `Σ` metric is what sees that.
-///
-/// Rows that are refused for any other reason are left dropped, which is what
-/// they were before. That is a narrower repair than "every dependent row", and
-/// deliberately so: a row depending on two or more accepted normals at once cuts
-/// the face along a diagonal, which no per-coordinate limit can represent.
-///
-/// Returns the accepted POSITION the wall was folded into, so the caller can
-/// keep the pair together: the folded row is the opposite face of that accepted
-/// row's direction, and if the retention walk later drops the direction the far
-/// wall has to go with it rather than be promoted in its place (#2714).
-fn record_opposed_face_limit(
-    row_index: usize,
-    cross: &Array1<f64>,
-    diagonal: f64,
-    face: &AcceptedFace<'_>,
-    upper: &mut [f64],
-) -> Result<Option<usize>, String> {
-    let mut opposed: Option<(usize, f64, f64)> = None;
-    for position in 0..face.rows.len() {
-        let w_kk = face.w_accepted[[position, position]];
-        let scale = (w_kk * diagonal).sqrt();
-        if !(scale.is_finite() && scale > 0.0) {
-            continue;
-        }
-        let correlation = cross[position] / scale;
-        if correlation + 1.0 > face.antiparallel_tolerance {
-            continue;
-        }
-        let gamma = -cross[position] / w_kk;
-        if !(gamma.is_finite() && gamma > 0.0) {
-            continue;
-        }
-        // Two accepted rows cannot both be anti-parallel to this one without
-        // being parallel to each other, which the filter already refused; take
-        // the most opposed and let the identity gate catch a face that is not.
-        if opposed.is_none_or(|(_, best, _)| correlation < best) {
-            opposed = Some((position, correlation, gamma));
-        }
-    }
-    let Some((position, _, gamma)) = opposed else {
-        return Ok(None);
-    };
-    let accepted_row = face.rows[position];
-    let delta = (face.constraints.a.row(row_index).dot(face.unconstrained_center)
-        - face.constraints.b[row_index])
-        + gamma
-            * (face.constraints.a.row(accepted_row).dot(face.unconstrained_center)
-                - face.constraints.b[accepted_row]);
-    let limit = delta / gamma;
-    if !(limit.is_finite() && limit > 0.0) {
-        return Err(format!(
-            "constraint rows {accepted_row} and {row_index} bound the same coefficient \
-             direction from opposite sides with no width between them (upper limit \
-             {limit:.6e} above the lower wall): the retained region is empty or a single \
-             point, which is an equality constraint and not a posterior this module can \
-             report moments for"
-        ));
-    }
-    if limit < upper[position] {
-        upper[position] = limit;
-    }
-    Ok(Some(position))
-}
-
-/// `max |A G - I|` over the retained rows.
-///
-/// `G = Σ Aᵀ W⁻¹` satisfies `A G = I` on those rows EXACTLY, because
-/// `A (Σ Aᵀ) = W` by construction of `W`. The departure from that identity is
-/// therefore not a modelling approximation: it is precisely the accuracy the
-/// retained face's conditioning destroyed, measured on the object that is
-/// actually used rather than on a proxy for it. Across a sweep of near-parallel
-/// constraint normals it tracked the true error in `G` — against an exact
-/// rational reference — to three significant digits at every angle.
-fn lift_identity_departure(
-    lift: &Array2<f64>,
-    constraints: &LinearInequalityConstraints,
-    rows: &[usize],
-) -> Result<f64, String> {
-    let q = rows.len();
-    let mut departure = 0.0_f64;
-    for (i, &row_index) in rows.iter().enumerate() {
-        let row = constraints.a.row(row_index);
-        for j in 0..q {
-            let entry = row.dot(&lift.column(j));
-            let target = if i == j { 1.0 } else { 0.0 };
-            let deviation = (entry - target).abs();
-            if !deviation.is_finite() {
-                return Err(format!(
-                    "the constraint-normal lift is not finite at retained row {row_index}, \
-                     constraint-normal coordinate {j}"
-                ));
-            }
-            departure = departure.max(deviation);
-        }
-    }
-    Ok(departure)
-}
-
-/// Solve `X W = B` for `X` given the lower Cholesky factor `L` of the symmetric
-/// `W = L Lᵀ`, i.e. return `B W⁻¹`. `W` is symmetric so `X = (W⁻¹ Bᵀ)ᵀ`.
-///
-/// The triangular solves themselves belong to `gam_linalg::triangular`, which
-/// owns the dense scalar Cholesky kernel (#4544). This keeps only the shape
-/// check and the transpose that turns a right-solve into the owner's
-/// left-solve; the owner walks the same rows in the same order, so every entry
-/// is the one the hand-rolled loop produced.
-fn cholesky_solve_right(factor: &Array2<f64>, b: &Array2<f64>) -> Result<Array2<f64>, String> {
-    let q = factor.nrows();
-    if b.ncols() != q {
-        return Err(format!(
-            "constraint-normal solve: factor is {q}x{q} but the right-hand side has {} columns",
-            b.ncols()
-        ));
-    }
-    Ok(
-        gam_linalg::triangular::cholesky_solve_matrix(factor.view(), b.t())
-            .t()
-            .to_owned(),
-    )
 }
 
 /// Refuse a correction that is not a genuine variance REMOVAL. `Δ = W − Cov[u]`
@@ -2767,349 +2114,6 @@ mod tests {
         );
     }
 
-    /// The retention floor is necessary and NOT sufficient, so the assembled
-    /// face has to be checked and the floor raised until it delivers. Because
-    /// the filter walks candidates in slack order rather than in pivot order —
-    /// a statistical choice, since two near-parallel rows with different offsets
-    /// are not the same constraint and the tighter one dominates — its per-row
-    /// pivots do not reveal the assembled face's conditioning. Every pivot can
-    /// clear the floor while the face as a whole does not.
-    ///
-    /// A Vandermonde face in clustered nodes is the sharp case: seven rows whose
-    /// effective rank is five, all within reach of a draw so nothing is
-    /// dropped for statistical reasons. Measured `max|A G − I|` on the face this
-    /// fixture produces:
-    ///
-    /// * bare detectability floor, no check — `3.26e-1`, 326× the accuracy this
-    ///   module reports its moments to;
-    /// * one pass at the derived floor — `1.21e-1`, still 121× over;
-    /// * the floor raised by the amount it missed by — `3.53e-5`, inside, in two
-    ///   passes.
-    ///
-    /// So this gate fails on the shipped filter, fails on a single-pass floor
-    /// change, and passes only when the realized lift governs the retained face.
-    #[test]
-    fn the_retained_face_satisfies_the_identity_that_defines_its_lift() {
-        const ROWS: usize = 7;
-        const DIMENSION: usize = 8;
-        const DEGREE: usize = 5;
-        const SPACING: f64 = 1.0e-2;
-
-        let mut a = Array2::<f64>::zeros((ROWS, DIMENSION));
-        for row in 0..ROWS {
-            let node = row as f64 * SPACING;
-            for power in 0..DEGREE {
-                a[[row, power]] = node.powi(power as i32);
-            }
-        }
-        let constraints = LinearInequalityConstraints::new(a.clone(), Array1::<f64>::zeros(ROWS))
-            .expect("clustered Vandermonde rows");
-
-        // Place the centre so every row sits at ~3 standardized units of slack:
-        // within reach of a draw, so each row is a genuine candidate and nothing is
-        // dropped for being statistically irrelevant, while the truncation itself is
-        // small — which keeps this gate a statement about the lift rather than about
-        // the cubature.
-        let covariance = Array2::<f64>::eye(DIMENSION);
-        let mut center = Array1::<f64>::zeros(DIMENSION);
-        center[0] = 3.0;
-        let sigma_at = covariance.dot(&constraints.a.t());
-        let candidates = constraint_face_candidates(sigma_at.view(), &center, &constraints)
-            .expect("candidate rows");
-        assert_eq!(reached(&candidates), ROWS, "every row must be within reach");
-
-        let correction =
-            constrained_posterior_correction_from_covariance(&covariance, &center, &constraints)
-                .expect("clustered Vandermonde face")
-                .expect("a face within reach");
-
-        assert!(
-            correction.rows.len() < ROWS,
-            "the fixture must exercise the filter: all {ROWS} rows were retained"
-        );
-        assert!(
-            correction.rows.len() >= 2,
-            "the face must not collapse to a single row, or the identity below is vacuous: \
-             retained {:?}",
-            correction.rows
-        );
-
-        let mut departure = 0.0_f64;
-        for (i, &row_index) in correction.rows.iter().enumerate() {
-            for j in 0..correction.rows.len() {
-                let entry = a.row(row_index).dot(&correction.lift.column(j));
-                let target = if i == j { 1.0 } else { 0.0 };
-                departure = departure.max((entry - target).abs());
-            }
-        }
-        assert!(
-            departure <= ORTHANT_MOMENT_RELATIVE_TOLERANCE,
-            "the reported lift must satisfy A·G = I, the identity it is defined by, to the \
-             accuracy this module certifies its moments to: max|A G - I| = {departure:e} on \
-             the retained rows {:?}",
-            correction.rows
-        );
-    }
-
-    /// The retained-face walk and its oracle, sharing one face assembler.
-    ///
-    /// `excluded` is the set of constraint-row indices held out of the greedy
-    /// walk. Returns the retained rows and whether their lift satisfies the
-    /// identity that defines it, or `None` when the exclusion leaves no face.
-    fn face_at_exclusion(
-        candidates: &[(usize, f64, Array1<f64>)],
-        constraints: &LinearInequalityConstraints,
-        center: &Array1<f64>,
-        excluded: &[usize],
-    ) -> Option<(Vec<usize>, bool)> {
-        let face = assemble_retained_face(
-            candidates,
-            ORTHANT_MOMENT_RELATIVE_TOLERANCE,
-            constraints,
-            center,
-            excluded,
-        )
-        .expect("face assembly")?;
-        let lift = cholesky_solve_right(&face.factor, &face.sigma_at).expect("lift solve");
-        let departure =
-            lift_identity_departure(&lift, constraints, &face.rows).expect("identity departure");
-        Some((face.rows, departure <= ORTHANT_MOMENT_RELATIVE_TOLERANCE))
-    }
-
-    /// #2714: the walk must return the LARGEST admissible face, and it must
-    /// reach it by a rule that terminates.
-    ///
-    /// Two earlier rules searched a REAL NUMBER — the retention floor — where
-    /// the object being chosen is a SET of rows, and both failed on that:
-    ///
-    /// * `demanded_accuracy /= departure/tolerance` stepped by a factor read off
-    ///   a per-row error model the filter itself documents as not tight, so it
-    ///   skipped faces and could leave the loop in one pass;
-    /// * stepping to `max_r (k+1)·ε·diagonal_r/pivot_r` is exact in real
-    ///   arithmetic and not in floating point — see
-    ///   `the_floor_round_trip_retains_the_row_it_was_aimed_at_2714`, which
-    ///   measures the round trip directly.
-    ///
-    /// The oracle here is brute force over EVERY exclusion set, which is the
-    /// full family the walk searches (128 of them at `ROWS = 7`), rather than
-    /// the floor-indexed subfamily the previous version of this test swept.
-    /// Both sides use the SAME `constraint_face_candidates` /
-    /// `assemble_retained_face`, so this compares search strategies over one
-    /// face family rather than two implementations of the face.
-    #[test]
-    fn the_walk_returns_the_largest_admissible_face_2714() {
-        const ROWS: usize = 7;
-        const DIMENSION: usize = 8;
-        const DEGREE: usize = 5;
-        const SPACING: f64 = 1.0e-2;
-
-        let mut a = Array2::<f64>::zeros((ROWS, DIMENSION));
-        for row in 0..ROWS {
-            let node = row as f64 * SPACING;
-            for power in 0..DEGREE {
-                a[[row, power]] = node.powi(power as i32);
-            }
-        }
-        let constraints = LinearInequalityConstraints::new(a.clone(), Array1::<f64>::zeros(ROWS))
-            .expect("clustered Vandermonde rows");
-        let covariance = Array2::<f64>::eye(DIMENSION);
-        let mut center = Array1::<f64>::zeros(DIMENSION);
-        center[0] = 3.0;
-
-        let correction =
-            constrained_posterior_correction_from_covariance(&covariance, &center, &constraints)
-                .expect("clustered Vandermonde face")
-                .expect("a face within reach");
-
-        let sigma_at = covariance.dot(&constraints.a.t());
-        let candidates = constraint_face_candidates(sigma_at.view(), &center, &constraints)
-            .expect("candidate rows");
-        let candidate_rows: Vec<usize> = candidates.iter().map(|(row, _, _)| *row).collect();
-
-        let mut admissible_faces: Vec<Vec<usize>> = Vec::new();
-        let mut distinct_faces: Vec<Vec<usize>> = Vec::new();
-        for mask in 0..(1u32 << candidate_rows.len()) {
-            let excluded: Vec<usize> = candidate_rows
-                .iter()
-                .enumerate()
-                .filter(|(position, _)| mask & (1 << position) != 0)
-                .map(|(_, row)| *row)
-                .collect();
-            let Some((rows, admissible)) =
-                face_at_exclusion(&candidates, &constraints, &center, &excluded)
-            else {
-                continue;
-            };
-            if !distinct_faces.contains(&rows) {
-                distinct_faces.push(rows.clone());
-            }
-            if admissible && !admissible_faces.contains(&rows) {
-                admissible_faces.push(rows);
-            }
-        }
-        let largest = admissible_faces
-            .iter()
-            .map(Vec::len)
-            .max()
-            .expect("some exclusion set must yield a face satisfying its own identity");
-
-        // Non-vacuity: the fixture has to make the walk WORK. If the unexcluded
-        // face were already admissible, or if only one face existed, this test
-        // would pass on a walk that never ran.
-        assert!(
-            distinct_faces.len() >= 3,
-            "#2714: the exclusion sweep saw only {} distinct face(s), so the fixture does not \
-             exercise a walk: {distinct_faces:?}",
-            distinct_faces.len()
-        );
-        let (unexcluded, unexcluded_admissible) =
-            face_at_exclusion(&candidates, &constraints, &center, &[])
-                .expect("the unexcluded face");
-        assert!(
-            !unexcluded_admissible,
-            "#2714: the unexcluded face {unexcluded:?} already satisfies its own lift identity, \
-             so the walk is not exercised"
-        );
-        assert!(
-            unexcluded.len() > largest,
-            "#2714: the unexcluded face {unexcluded:?} is no larger than the {largest}-row \
-             answer, so nothing had to be dropped"
-        );
-
-        // The walk's face must BE one of the admissible faces — this is what
-        // says it returned a face it can actually lift — and it must be one of
-        // the largest, which is what says it stopped dropping as soon as it
-        // could. Asserting membership plus size rather than equality with one
-        // enumerated face is deliberate: several distinct faces reach the
-        // maximum, so an equality would be pinning the oracle's enumeration
-        // order, not a property of the walk.
-        assert!(
-            admissible_faces.contains(&correction.rows),
-            "#2714: the walk returned {:?}, which is not among the {} faces whose lift satisfies \
-             its own identity: {admissible_faces:?}",
-            correction.rows,
-            admissible_faces.len()
-        );
-        assert_eq!(
-            correction.rows.len(),
-            largest,
-            "#2714: the walk returned the {}-row face {:?} where an admissible face of {largest} \
-             rows exists. Dropping the least independent accepted row is the step that reaches \
-             the largest one; stepping a retention floor cannot, because the floor is a proxy \
-             for the face and the proxy is not injective.",
-            correction.rows.len(),
-            correction.rows
-        );
-        // And among the largest, the one the SLACK ordering asks for: the walk
-        // opens on the tightest candidate row and only ever drops rows that are
-        // nearly dependent on rows already accepted, so the binding wall cannot
-        // be the row that leaves. An enumeration over exclusion sets has no
-        // such preference — on this fixture it also reaches a maximum-size face
-        // that drops the tightest row — so this is the assertion that separates
-        // the walk from "any largest face".
-        assert_eq!(
-            correction.rows.first(),
-            candidate_rows.first(),
-            "#2714: the walk returned {:?}, which does not retain the tightest candidate row \
-             {:?}. The slack ordering is the reason a dropped row imposes no constraint the \
-             retained ones do not; dropping the binding wall would relax the posterior by a \
-             multiple of its own standard deviation.",
-            correction.rows,
-            candidate_rows.first()
-        );
-    }
-
-    /// The production entry point on the geometry #2714's witness actually has:
-    /// far MORE constraint rows than the coefficient block has columns, so
-    /// `W = A Σ Aᵀ` is structurally rank-deficient and the retention walk is the
-    /// only thing between the fit and a face it can lift.
-    ///
-    /// A shape-constrained survival fit imposes its monotonicity guard at every
-    /// observed exit time — one constraint row per data row, on a time block of
-    /// a few coefficients — and the rows are near-collinear because adjacent
-    /// times give near-identical derivative-basis rows. This fixture is that
-    /// shape with the data removed: 40 Vandermonde rows at closely spaced nodes
-    /// on 5 columns, identity covariance, every row within reach of a draw.
-    /// Nothing here is a recorded spectrum; the geometry is written down and the
-    /// numbers follow from it.
-    ///
-    /// The old retention ladder PANICS on this input. Its step
-    /// `d ← max_r (k+1)·ε·diagonal_r/pivot_r` retains the row it was aimed at
-    /// on pass 26, rebuilds a bit-identical face, recomputes the same step, and
-    /// trips `assert!(next < demanded_accuracy)` — which is why this test's
-    /// primary assertion is that the call RETURNS. `constrained_posterior_correction`
-    /// is reached from the terminal geometry of every constrained fit, so a
-    /// panic there is a panic in a library, on data.
-    #[test]
-    fn a_rank_deficient_constraint_system_still_yields_a_liftable_face_2714() {
-        const ROWS: usize = 40;
-        const DIMENSION: usize = 5;
-        const SPACING: f64 = 2.0e-2;
-
-        let mut a = Array2::<f64>::zeros((ROWS, DIMENSION));
-        for row in 0..ROWS {
-            let node = row as f64 * SPACING;
-            for power in 0..DIMENSION {
-                a[[row, power]] = node.powi(power as i32);
-            }
-        }
-        let constraints = LinearInequalityConstraints::new(a, Array1::<f64>::zeros(ROWS))
-            .expect("clustered Vandermonde rows");
-        let covariance = Array2::<f64>::eye(DIMENSION);
-        // Every row's value at the centre is its constant term, so every row
-        // sits one unit above its wall in unscaled units, less than one of its
-        // own standard deviations: all 40 are candidates, against 5 columns.
-        let mut center = Array1::<f64>::zeros(DIMENSION);
-        center[0] = 1.0;
-
-        let sigma_at = covariance.dot(&constraints.a.t());
-        let candidates = constraint_face_candidates(sigma_at.view(), &center, &constraints)
-            .expect("candidate rows");
-        assert!(
-            candidates.len() > DIMENSION,
-            "#2714: the fixture must be rank-deficient to exercise the walk, and it offers only \
-             {} candidate row(s) against {DIMENSION} columns",
-            candidates.len()
-        );
-        let (unexcluded, unexcluded_admissible) =
-            face_at_exclusion(&candidates, &constraints, &center, &[])
-                .expect("the unexcluded face");
-        assert!(
-            !unexcluded_admissible,
-            "#2714: the unexcluded face {unexcluded:?} already satisfies its own lift identity, \
-             so the walk never runs and this fixture asserts nothing"
-        );
-
-        let correction =
-            constrained_posterior_correction_from_covariance(&covariance, &center, &constraints)
-                .expect("a rank-deficient constraint system must still produce a face")
-                .expect("a face within reach");
-
-        // The face it settled on has to satisfy the identity that DEFINES the
-        // lift, recomputed here from the returned `lift` rather than from the
-        // walk's own bookkeeping.
-        let departure = lift_identity_departure(&correction.lift, &constraints, &correction.rows)
-            .expect("identity departure of the returned lift");
-        assert!(
-            departure <= ORTHANT_MOMENT_RELATIVE_TOLERANCE,
-            "#2714: the returned {}-row face {:?} misses the identity that defines its lift by \
-             {departure:.6e}, above {ORTHANT_MOMENT_RELATIVE_TOLERANCE:.1e}",
-            correction.rows.len(),
-            correction.rows
-        );
-        assert!(
-            correction.rows.len() < unexcluded.len(),
-            "#2714: the walk returned {:?}, which is not smaller than the inadmissible \
-             unexcluded face {unexcluded:?} — so it accepted a face it had already rejected",
-            correction.rows
-        );
-        assert_eq!(
-            correction.rows.first(),
-            candidates.first().map(|(row, _, _)| row),
-            "#2714: the walk dropped the tightest candidate row"
-        );
-    }
-
     /// A row close to the truncated mean enters although it is far from the centre: forty
     /// independent bounds move the mean of their sum by five standard deviations.
     #[test]
@@ -3136,7 +2140,7 @@ mod tests {
                 removed_normal_variance: Array2::zeros((BOUNDS, BOUNDS)),
                 normal_mean_shift: Array1::from_elem(BOUNDS, (2.0 / std::f64::consts::PI).sqrt()),
                 rows,
-                normal_upper_limits: vec![f64::INFINITY; BOUNDS],
+                walls: ceilings(&[f64::INFINITY; BOUNDS]),
             };
             let mean = correction.posterior_mean(&center);
             standardize_slack(others, &mean, &constraints)?;
@@ -3146,162 +2150,237 @@ mod tests {
         assert_eq!(taken.get(), BOUNDS + 1);
     }
 
-    /// #2714: the walk drops a DIRECTION, and a two-sided bound is one
-    /// direction.
-    ///
-    /// A row anti-parallel to an accepted one is refused as a direction and
-    /// keeps its wall as that row's upper limit (#2523), so a two-sided bound
-    /// reaches the moments as one retained row carrying a finite `upper`. If
-    /// the retention walk then drops that row for being nearly dependent and
-    /// leaves its partner in the candidate pool, the next pass accepts the
-    /// PARTNER in its place — with a full half-line and nothing to fold its own
-    /// far wall into, because the row that carried it is excluded. The bound
-    /// silently becomes one-sided, and on the wrong side: the walk is ordered
-    /// by ascending slack, so the row that leaves is the tighter wall.
-    ///
-    /// The fixture is the rank-deficient geometry with every row given an
-    /// opposite face, and the assertion is the invariant rather than one
-    /// hand-picked pair: NO retained row may report an infinite upper limit,
-    /// because every candidate direction in this system is two-sided.
+    /// Two walls at each of many close points of a quartic, far more rows than it has
+    /// coefficients: the lift satisfies the identity that defines it, every other row is a small
+    /// combination of the retained ones, and the mean lies between all the walls (#2714, #2523).
     #[test]
-    fn dropping_a_direction_takes_its_opposite_face_with_it_2714() {
-        const NODES: usize = 40;
+    fn walls_at_many_close_points_hold_the_mean_between_them() {
         const DIMENSION: usize = 5;
-        const SPACING: f64 = 2.0e-2;
-        // The far wall, in the same units as the near one. Every row's value at
-        // the centre is `1`, so `3` leaves a two-unit-wide feasible slab in
-        // every constraint-normal direction — wide enough that the region is
-        // not near-empty and narrow enough that a draw reaches the far wall.
-        const FAR_WALL: f64 = 3.0;
-
-        let mut a = Array2::<f64>::zeros((2 * NODES, DIMENSION));
-        let mut b = Array1::<f64>::zeros(2 * NODES);
-        for node in 0..NODES {
-            let position = node as f64 * SPACING;
-            for power in 0..DIMENSION {
-                let entry = position.powi(power as i32);
-                a[[node, power]] = entry;
-                a[[NODES + node, power]] = -entry;
+        for (points, spacing) in [(7, 1.0e-2), (40, 2.0e-2)] {
+            let a = Array2::from_shape_fn((2 * points, DIMENSION), |(row, power)| {
+                let side = if row < points { 1.0 } else { -1.0 };
+                side * ((row % points) as f64 * spacing).powi(power as i32)
+            });
+            let b = Array1::from_shape_fn(2 * points, |row| if row < points { 0.0 } else { -3.0 });
+            let constraints = LinearInequalityConstraints::new(a, b).expect("two walls a point");
+            let covariance = Array2::<f64>::eye(DIMENSION);
+            let mut center = Array1::<f64>::zeros(DIMENSION);
+            center[0] = 1.0;
+            let correction =
+                constrained_posterior_correction_from_covariance(&covariance, &center, &constraints)
+                    .expect("the moments between the walls")
+                    .expect("walls within reach");
+            let q = correction.rows.len();
+            assert!((2..=DIMENSION).contains(&q), "{:?}", correction.rows);
+            let identity =
+                constraints.a.select(Axis(0), &correction.rows).dot(&correction.lift) - Array2::<f64>::eye(q);
+            for off in &identity {
+                assert!(off.abs() <= ORTHANT_MOMENT_RELATIVE_TOLERANCE, "{identity}");
             }
-            b[node] = 0.0;
-            b[NODES + node] = -FAR_WALL;
-        }
-        let constraints =
-            LinearInequalityConstraints::new(a, b).expect("two-sided Vandermonde slabs");
-        let covariance = Array2::<f64>::eye(DIMENSION);
-        let mut center = Array1::<f64>::zeros(DIMENSION);
-        center[0] = 1.0;
-
-        let sigma_at = covariance.dot(&constraints.a.t());
-        let candidates = constraint_face_candidates(sigma_at.view(), &center, &constraints)
-            .expect("candidate rows");
-        assert_eq!(
-            candidates.len(),
-            2 * NODES,
-            "#2714: both walls of every slab must be candidates, or the fixture is not \
-             two-sided where the walk runs"
-        );
-        let (unexcluded, unexcluded_admissible) =
-            face_at_exclusion(&candidates, &constraints, &center, &[])
-                .expect("the unexcluded face");
-        assert!(
-            !unexcluded_admissible,
-            "#2714: the unexcluded face {unexcluded:?} already satisfies its own lift identity, \
-             so no direction is ever dropped and this fixture asserts nothing"
-        );
-
-        let correction =
-            constrained_posterior_correction_from_covariance(&covariance, &center, &constraints)
-                .expect("a two-sided rank-deficient system must still produce a face")
-                .expect("a face within reach");
-
-        // Non-vacuity: the folding has to have happened at all.
-        assert_eq!(
-            correction.normal_upper_limits.len(),
-            correction.rows.len(),
-            "#2714: one upper limit per retained row"
-        );
-        for (position, &row) in correction.rows.iter().enumerate() {
-            assert!(
-                correction.normal_upper_limits[position].is_finite(),
-                "#2714: retained row {row} reports an infinite upper limit on a system where \
-                 EVERY direction is two-sided. Its opposite face was left in the candidate pool \
-                 when the direction that carried the fold was dropped, so a two-sided bound is \
-                 being reported as a half-line: rows {:?}, limits {:?}",
-                correction.rows,
-                correction.normal_upper_limits
-            );
-        }
-        // And the near wall is the one that survived: every retained row is a
-        // NEAR wall (index below `NODES`), never the far wall promoted in its
-        // place.
-        for &row in &correction.rows {
-            assert!(
-                row < NODES,
-                "#2714: the walk retained far-wall row {row}, which sits at slack {FAR_WALL} \
-                 against the near wall's 1 — the slacker of the pair replaced the binding one: \
-                 {:?}",
-                correction.rows
-            );
+            assert!(correction.walls.b.len() >= points, "both sides: {}", correction.walls.b);
+            for slope in &correction.walls.a {
+                assert!(slope.abs() < 3.0, "{points} points, slope {slope}: {:?}", correction.rows);
+            }
+            let mean = correction.posterior_mean(&center);
+            for (row, slack) in (constraints.a.dot(&mean) - &constraints.b).iter().enumerate() {
+                assert!(*slack > 0.0, "{points} points, row {row} is {slack} at {mean}");
+            }
         }
     }
 
-    /// The measurement that kills the retention-floor step (#2714), stated as a
-    /// property of `f64` rather than as a story about one fit.
-    ///
-    /// The previous rule named the next face by the floor `d_r =
-    /// (k+1)·ε·diagonal/pivot` at which accepted row `r` drops, because the
-    /// retention test `pivot > (k+1)·ε·diagonal/d` then reads `pivot > pivot`.
-    /// It does not: both sides are ROUNDED quotients, and the round trip lands
-    /// strictly below `pivot` often enough to be reached by any fit. When it
-    /// does, the rebuilt face is bit-identical, the recomputed step is the value
-    /// the floor already has, and the walk stops descending — which the old code
-    /// caught with a debug assertion, i.e. by panicking inside a library.
-    ///
-    /// The sweep is over the same three quantities the filter forms, across the
-    /// magnitudes a penalized posterior actually produces. A single surviving
-    /// triple is enough to refute the step rule; the count is reported so a
-    /// change in the arithmetic cannot silently make this vacuous.
+    /// Upper limits on coordinates that are non-negative anyway, as walls; `∞` is none.
+    pub(super) fn ceilings(upper: &[f64]) -> LinearInequalityConstraints {
+        let finite: Vec<usize> = (0..upper.len()).filter(|&k| upper[k].is_finite()).collect();
+        LinearInequalityConstraints {
+            a: Array2::from_shape_fn((finite.len(), upper.len()), |(wall, k)| {
+                if finite[wall] == k { -1.0 } else { 0.0 }
+            }),
+            b: finite.iter().map(|&k| -upper[k]).collect(),
+        }
+    }
+
+    /// How often each rank falls on each cell when a `side × side` table is filled in every
+    /// order that increases along rows and columns.
+    fn count_rankings(
+        side: usize,
+        filled: &mut Vec<usize>,
+        placed: &mut Vec<usize>,
+        counts: &mut Array2<f64>,
+    ) {
+        if placed.len() == side * side {
+            for (rank, &cell) in placed.iter().enumerate() {
+                counts[[cell, rank]] += 1.0;
+            }
+        }
+        for row in 0..side {
+            if filled[row] < side && (row == 0 || filled[row - 1] > filled[row]) {
+                placed.push(row * side + filled[row]);
+                filled[row] += 1;
+                count_rankings(side, filled, placed, counts);
+                filled[row] -= 1;
+                placed.pop();
+            }
+        }
+    }
+
+    /// A surface that rises both ways has `2k(k − 1)` rows over `k² − 1` directions, and they all
+    /// meet where it is flat. Independent standard normal coefficients conditioned on them are
+    /// `k²` ranked draws in one of the orders the rows allow, each as likely as the others, so
+    /// the moments follow from those of the order statistics.
     #[test]
-    fn the_floor_round_trip_retains_the_row_it_was_aimed_at_2714() {
-        let mut retained = 0usize;
-        let mut exact_stalls = 0usize;
-        let mut examined = 0usize;
-        for accepted in 0..12usize {
-            for diagonal_exponent in -8i32..=4 {
-                for pivot_decades in 1..=15i32 {
-                    for tweak in 0..64u32 {
-                        let diagonal = 10.0_f64.powi(diagonal_exponent)
-                            * (1.0 + f64::from(tweak) / 64.0);
-                        let pivot = diagonal * 10.0_f64.powi(-pivot_decades);
-                        let scale = (accepted + 1) as f64 * f64::EPSILON * diagonal;
-                        let step = scale / pivot;
-                        let rebuilt_floor = scale / step;
-                        examined += 1;
-                        if pivot > rebuilt_floor {
-                            retained += 1;
-                            // The face is then unchanged, so the next step is
-                            // recomputed from the same three numbers.
-                            if scale / pivot == step {
-                                exact_stalls += 1;
-                            }
-                        }
+    fn a_corner_with_more_rows_than_directions_has_the_law_of_ranked_draws() {
+        for side in [2, 3, 4] {
+            let cells = side * side;
+            let mut pairs = Vec::new();
+            for cell in 0..cells {
+                if cell % side + 1 < side {
+                    pairs.push((cell + 1, cell));
+                }
+                if cell + side < cells {
+                    pairs.push((cell + side, cell));
+                }
+            }
+            let a = Array2::from_shape_fn((pairs.len(), cells), |(row, cell)| {
+                f64::from(u8::from(pairs[row].0 == cell)) - f64::from(u8::from(pairs[row].1 == cell))
+            });
+            let constraints = LinearInequalityConstraints::new(a, Array1::zeros(pairs.len()))
+                .expect("a rising surface");
+            let covariance = Array2::<f64>::eye(cells);
+            let center = Array1::<f64>::zeros(cells);
+            let correction =
+                constrained_posterior_correction_from_covariance(&covariance, &center, &constraints)
+                    .expect("the moments of the corner")
+                    .expect("binding rows");
+            assert_eq!(correction.rows.len(), cells - 1);
+            assert_eq!(correction.walls.b.len(), pairs.len() + 1 - cells);
+
+            let mut counts = Array2::<f64>::zeros((cells, cells));
+            count_rankings(side, &mut vec![0; side], &mut Vec::new(), &mut counts);
+            let orders = counts.row(0).sum();
+            // Order statistics of `cells` draws, by the trapezoid rule.
+            let mut moments = Array2::<f64>::zeros((cells, 3));
+            for step in -900..=900 {
+                let x = f64::from(step) * 0.01;
+                for rank in 0..cells {
+                    let density = normal_cdf(x).powi(rank as i32)
+                        * normal_cdf(-x).powi((cells - 1 - rank) as i32)
+                        * (-0.5 * x * x).exp();
+                    for power in 0..3 {
+                        moments[[rank, power]] += density * x.powi(power as i32);
                     }
                 }
             }
+            let mean = correction.posterior_mean(&center);
+            let truncated = correction.apply_to_covariance(&covariance);
+            for cell in 0..cells {
+                let over_ranks = |power: usize| {
+                    (0..cells)
+                        .map(|rank| counts[[cell, rank]] / orders * moments[[rank, power]] / moments[[rank, 0]])
+                        .sum::<f64>()
+                };
+                let (first, second) = (over_ranks(1), over_ranks(2));
+                assert!(
+                    (mean[cell] - first).abs() < 10.0 * ORTHANT_MOMENT_RELATIVE_TOLERANCE,
+                    "side {side}, cell {cell}: mean {} against {first}",
+                    mean[cell]
+                );
+                assert!(
+                    (truncated[[cell, cell]] - (second - first * first)).abs()
+                        < 10.0 * ORTHANT_MOMENT_RELATIVE_TOLERANCE,
+                    "side {side}, cell {cell}: variance {} against {}",
+                    truncated[[cell, cell]],
+                    second - first * first
+                );
+            }
         }
-        assert!(
-            retained > 0,
-            "#2714: the floor round trip never retained the row it was aimed at across \
-             {examined} triples, which would make this refutation vacuous"
-        );
-        assert_eq!(
-            retained, exact_stalls,
-            "#2714: {retained} of {examined} triples retained the row the step was aimed at, and \
-             {exact_stalls} of those recompute the same step. Every retention IS a stall — the \
-             face is bit-identical, so the step is a function of unchanged inputs — and the old \
-             rule's descent assertion fires on each one."
-        );
+    }
+
+    /// The same surface fitted to steeply falling data. The mean has to rise both ways, which it
+    /// did not when only independent rows were kept, and the cubature has to certify it.
+    #[test]
+    fn a_surface_against_its_data_keeps_a_mean_inside_every_row() {
+        const SIDE: usize = 5;
+        const CELLS: usize = SIDE * SIDE;
+        let mut rows = Vec::new();
+        for cell in 0..CELLS {
+            for (inside, next) in [(cell % SIDE + 1 < SIDE, cell + 1), (cell + SIDE < CELLS, cell + SIDE)] {
+                if inside {
+                    let mut row = [0.0; CELLS];
+                    row[next] = 1.0;
+                    row[cell] = -1.0;
+                    rows.push(row);
+                }
+            }
+        }
+        let a = Array2::from_shape_fn((rows.len(), CELLS), |(row, cell)| rows[row][cell]);
+        let constraints = LinearInequalityConstraints::new(a, Array1::zeros(rows.len())).expect("rows");
+        // Neighbours share half their spread, and the data fall by twelve deviations each way.
+        let covariance = Array2::from_shape_fn((CELLS, CELLS), |(one, two)| {
+            let apart = (one / SIDE).abs_diff(two / SIDE) + (one % SIDE).abs_diff(two % SIDE);
+            0.5_f64.powi(apart as i32)
+        });
+        let center =
+            Array1::from_shape_fn(CELLS, |cell| -3.0 * (cell / SIDE + cell % SIDE) as f64);
+        let correction =
+            constrained_posterior_correction_from_covariance(&covariance, &center, &constraints)
+                .expect("the cubature certifies the corner")
+                .expect("binding rows");
+        let mean = correction.posterior_mean(&center);
+        for (row, slack) in constraints.a.dot(&mean).iter().enumerate() {
+            assert!(*slack > 0.0, "row {row} is {slack} at the mean");
+        }
+    }
+
+    /// A row across two coordinates that cuts their corner off, against the density on a grid.
+    #[test]
+    fn a_wall_across_two_coordinates_cuts_the_corner_off() {
+        let covariance = array![[1.0, 0.5], [0.5, 1.0]];
+        let center = array![-0.3, 0.4];
+        let constraints = LinearInequalityConstraints::new(
+            array![[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]],
+            array![0.0, 0.0, 1.5],
+        )
+        .expect("a cut corner");
+        let correction =
+            constrained_posterior_correction_from_covariance(&covariance, &center, &constraints)
+                .expect("the moments of a cut corner")
+                .expect("binding rows");
+        let precision = array![[4.0, -2.0], [-2.0, 4.0]] / 3.0;
+        let simpson = |k: usize, last: usize| match k {
+            0 => 1.0,
+            k if k == last => 1.0,
+            k => 2.0 + 2.0 * (k % 2) as f64,
+        };
+        // Along each coordinate from its lowest feasible value; the first one's grid has a node
+        // where that of the second bends.
+        let (coarse, fine) = (600, 600);
+        let mut sums = [0.0_f64; 6];
+        for i in 0..=coarse {
+            let x = 7.5 * i as f64 / coarse as f64;
+            let from = (1.5 - x).max(0.0);
+            for j in 0..=fine {
+                let y = from + 8.0 * j as f64 / fine as f64;
+                let away = array![x, y] - &center;
+                let weight = simpson(i, coarse) * simpson(j, fine)
+                    * (-0.5 * away.dot(&precision.dot(&away))).exp();
+                for (sum, value) in sums.iter_mut().zip([1.0, x, y, x * x, x * y, y * y]) {
+                    *sum += weight * value;
+                }
+            }
+        }
+        let [mass, x, y, xx, xy, yy] = sums;
+        let (x, y) = (x / mass, y / mass);
+        let mean = correction.posterior_mean(&center);
+        let truncated = correction.apply_to_covariance(&covariance);
+        for (name, got, want) in [
+            ("first mean", mean[0], x),
+            ("second mean", mean[1], y),
+            ("first variance", truncated[[0, 0]], xx / mass - x * x),
+            ("covariance", truncated[[0, 1]], xy / mass - x * y),
+            ("second variance", truncated[[1, 1]], yy / mass - y * y),
+        ] {
+            assert!((got - want).abs() < 4e-3, "{name}: {got} against {want}");
+        }
     }
 
     /// The cubature must reproduce the closed form when the orthant factorizes
@@ -3315,7 +2394,7 @@ mod tests {
         let mean = array![-0.5, 0.25, -1.5];
         let covariance = array![[2.0, 0.0, 0.0], [0.0, 0.5, 0.0], [0.0, 0.0, 1.0]];
         let (moment_mean, moment_covariance) =
-            box_truncated_moments(&mean, &vec![f64::INFINITY; mean.len()], &covariance)
+            truncated_moments(&mean, &ceilings(&[f64::INFINITY; 3]), &covariance)
                 .expect("independent orthant");
         for i in 0..3 {
             let (exact_mean, exact_variance) =
@@ -3478,9 +2557,8 @@ mod tests {
 
     /// More rows than directions, around a centre at `(−50, 3)` with correlation `−0.9`.
     /// The corner `β₀ ≥ 0`, `β₁ ≥ 0` implies the third row, which the centre violates by more
-    /// than the second. Retained in the second row's place it leaves `β₁` a mean of `−42`
-    /// under `β₀ + β₁ ≥ −44`, and one below zero under `β₀ + β₁ ≥ 0`, which touches the
-    /// corner.
+    /// than the second. In the second row's place it leaves `β₁` a mean of `−42` under
+    /// `β₀ + β₁ ≥ −44`, and one below zero under `β₀ + β₁ ≥ 0`, which touches the corner.
     #[test]
     fn a_row_violated_at_the_centre_only_does_not_displace_a_binding_one() {
         let covariance = array![[1.0, -0.9], [-0.9, 1.0]];
@@ -3499,7 +2577,6 @@ mod tests {
             )
             .expect("the moments of the corner")
             .expect("two binding rows");
-            assert!(!correction.rows.contains(&implied), "{:?}", correction.rows);
             assert_eq!(correction.rows.len(), 2);
             // Along either edge of the corner the density falls like `exp(−gx)`, with
             // `g = −Σ⁻¹c = (249.0, 221.1)`.
@@ -3650,12 +2727,11 @@ mod tests {
             1,
             "the anti-parallel row adds no direction, so exactly one is retained"
         );
-        let limits = correction.upper_limits();
-        assert_eq!(limits.len(), 1);
+        assert_eq!(correction.walls.a, array![[-1.0]]);
         assert!(
-            (limits[0] - 2.0).abs() < 1e-12,
-            "the far wall of [0, 2] must arrive as the coordinate's upper limit, got {}",
-            limits[0]
+            (correction.walls.b[0] + 2.0).abs() < 1e-12,
+            "the far wall of [0, 2] must stay in the law, got {:?}",
+            correction.walls
         );
 
         // The retained law is now `u ~ N(0.6, 1)` on `[0, 2]`, not on `[0, ∞)`.
@@ -3714,8 +2790,8 @@ mod tests {
 
         assert_eq!(two_sided.rows.len(), 1);
         assert_eq!(
-            two_sided.upper_limits(),
-            vec![f64::INFINITY],
+            two_sided.walls.b.len(),
+            0,
             "a wall 39.4 standard deviations away is not a candidate at all"
         );
         assert_eq!(
@@ -3729,81 +2805,27 @@ mod tests {
         );
     }
 
-    /// A retained face whose coordinates are half-lines must SURVIVE
-    /// persistence (#2601).
-    ///
-    /// `+∞` is the value an unbounded upper limit takes — not a sentinel, not a
-    /// defect — and JSON has no literal for it. Before the extended-real codec,
-    /// `serde_json` wrote each one as `null` and `Vec<f64>` refused its own
-    /// output on the way back in with `invalid type: null, expected f64`, so
-    /// every shape-constrained fit that retained a face produced a model that
-    /// could not be loaded. The failure surfaced at LOAD, arbitrarily far from
-    /// the fit, and named neither the field nor the fit.
-    ///
-    /// This is the type-level guard: whatever the fit produces, a correction
-    /// carrying infinite, finite, and mixed limits must come back bit-for-bit.
+    /// A correction reloads as it was, with and without walls (#2601).
     #[test]
-    fn a_half_line_upper_limit_survives_the_json_round_trip_2601() {
-        for limits in [
-            vec![f64::INFINITY; 3],
-            vec![2.5, f64::INFINITY, 1e300],
-            Vec::new(),
-        ] {
-            let q = limits.len().max(1);
-            let correction = ConstrainedPosteriorCorrection {
-                lift: Array2::<f64>::zeros((4, q)),
-                removed_normal_variance: Array2::<f64>::eye(q),
-                normal_mean_shift: Array1::<f64>::zeros(q),
-                rows: (0..q).collect(),
-                normal_upper_limits: limits.clone(),
-            };
-            let json = serde_json::to_string(&correction).expect("serialize correction");
+    fn a_correction_survives_the_json_round_trip_2601() {
+        let covariance = Array2::<f64>::eye(3);
+        for (far, walls) in [(2.0, 1), (40.0, 0)] {
+            let correction = constrained_posterior_correction_from_covariance(
+                &covariance,
+                &array![0.6, 0.0, 0.0],
+                &two_sided_bound_rows(0.0, far, 3),
+            )
+            .expect("a correction")
+            .expect("an active lower bound corrects the posterior");
+            assert_eq!(correction.walls.b.len(), walls);
+            assert!(gam_problem::ensure_serialized_floats_are_finite(&correction).is_ok());
+            let json = serde_json::to_string(&correction).expect("serialize");
             let back: ConstrainedPosteriorCorrection =
-                serde_json::from_str(&json).unwrap_or_else(|e| {
-                    panic!("a correction with limits {limits:?} must reload: {e}\n{json}")
-                });
-            assert_eq!(
-                back.normal_upper_limits, limits,
-                "upper limits must round-trip bit for bit"
-            );
-            assert_eq!(back.upper_limits(), correction.upper_limits());
+                serde_json::from_str(&json).expect("a correction must reload");
+            assert_eq!(back.walls.a, correction.walls.a);
+            assert_eq!(back.walls.b, correction.walls.b);
+            assert_eq!(back.normal_mean_shift, correction.normal_mean_shift);
         }
-    }
-
-    /// The end-to-end shape of the same defect: a correction produced by the
-    /// solver (not hand-built) must reload. `Σ = I` with a lower bound only
-    /// gives exactly the `+∞`-limit face that #2601's `[concave]` fit produced.
-    #[test]
-    fn a_solver_produced_half_line_correction_reloads_2601() {
-        let columns = 3;
-        let covariance = Array2::<f64>::eye(columns);
-        let centre = array![0.6, 0.0, 0.0];
-        let mut lower_only = Array2::<f64>::zeros((1, columns));
-        lower_only[[0, 0]] = 1.0;
-        let correction = constrained_posterior_correction_from_covariance(
-            &covariance,
-            &centre,
-            &LinearInequalityConstraints::new(lower_only, array![0.0]).expect("lower wall"),
-        )
-        .expect("one-sided correction")
-        .expect("an active lower bound corrects the posterior");
-        assert_eq!(
-            correction.normal_upper_limits,
-            vec![f64::INFINITY],
-            "precondition: a half-line coordinate carries an infinite upper limit"
-        );
-
-        let json = serde_json::to_string(&correction).expect("serialize");
-        let back: ConstrainedPosteriorCorrection =
-            serde_json::from_str(&json).expect("a solver-produced correction must reload");
-        assert_eq!(back.normal_upper_limits, vec![f64::INFINITY]);
-
-        // And the structural write-side guard must NOT mistake the legitimate
-        // half-line for the defect it exists to catch.
-        assert!(
-            gam_problem::ensure_serialized_floats_are_finite(&correction).is_ok(),
-            "an unbounded upper limit is a value, not a non-finite defect"
-        );
     }
 
     /// The regime a two-sided bound is declared FOR: the unconstrained fit lands
@@ -3825,27 +2847,18 @@ mod tests {
         .expect("overshooting correction")
         .expect("both walls bind");
 
-        let limits = correction.upper_limits();
-        assert!(
-            (limits[0] - 2.0).abs() < 1e-12,
-            "the slab is two units wide, got {}",
-            limits[0]
-        );
         let reported_mean = -2.0 + correction.normal_mean_shift[0];
         let reported_variance = 1.0 - correction.removed_normal_variance[[0, 0]];
         assert!(
-            reported_mean > 0.0 && reported_mean < limits[0],
-            "the posterior mean of a law supported on [0, {}] cannot sit outside it, \
-             got {reported_mean}",
-            limits[0]
+            reported_mean > 0.0 && reported_mean < 2.0,
+            "the posterior mean of a law supported on [0, 2] cannot sit outside it, \
+             got {reported_mean}"
         );
         // Popoviciu: any law on an interval of width `w` has variance at most
-        // `w²/4`. A one-sided answer here would report ~0.06 on a coordinate the
-        // box confines to at most 1.0, so this separates them.
+        // `w²/4`.
         assert!(
-            reported_variance > 0.0 && reported_variance <= limits[0] * limits[0] / 4.0,
-            "variance {reported_variance} exceeds the width bound for [0, {}]",
-            limits[0]
+            reported_variance > 0.0 && reported_variance <= 1.0,
+            "variance {reported_variance} exceeds the width bound for [0, 2]"
         );
         let (expected_mean, expected_variance) = quadrature_box_moments(-2.0, 1.0, 2.0);
         assert!(
@@ -3931,7 +2944,7 @@ mod tests {
         let covariance = Array2::from_diag(&array![1.0, 0.5, 2.0]);
         let upper = vec![1.5, 0.8, f64::INFINITY];
         let (cubature_mean, cubature_covariance) =
-            box_truncated_moments(&mean, &upper, &covariance).expect("box moments");
+            truncated_moments(&mean, &ceilings(&upper), &covariance).expect("box moments");
         for i in 0..mean.len() {
             let (reference_mean, reference_variance) =
                 scalar_truncated_moments(mean[i], covariance[[i, i]], upper[i])
@@ -3993,7 +3006,7 @@ mod tests {
         let mean = array![depth, depth];
         let covariance = Array2::<f64>::eye(2);
         let upper = vec![2.0, 2.0];
-        let (cubature_mean, cubature_covariance) = box_truncated_moments(&mean, &upper, &covariance)
+        let (cubature_mean, cubature_covariance) = truncated_moments(&mean, &ceilings(&upper), &covariance)
             .expect("a slab deep in a tail still carries mass");
         let (reference_mean, reference_variance) = quadrature_box_moments(depth, 1.0, 2.0);
         // The density rises across the whole slab, so the mean sits near the far
@@ -4783,7 +3796,6 @@ mod projection_law_2446_tests {
 
         // `A = I`, so the constraint-normal coordinate IS the coefficient
         // vector and `W = Σ`, `E_untrunc[u] = centre`.
-        let upper_limits = correction.upper_limits();
         let normal_center = Array1::from_vec(
             correction
                 .rows
@@ -4810,7 +3822,7 @@ mod projection_law_2446_tests {
 
         const POINTS: usize = 1 << 13;
         let rule =
-            ConstrainedPosteriorJointRule::new(&normal_center, &normal_covariance, &upper_limits, 1)
+            ConstrainedPosteriorJointRule::new(&normal_center, &normal_covariance, &correction.walls, 1)
                 .expect("joint rule on a retained two-row face");
         // Replicate 0 as `(log weight, u, t)`, normalized below over the nodes visited.
         let mut joint: Vec<(f64, Array1<f64>, f64)> = Vec::with_capacity(POINTS);

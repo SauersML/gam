@@ -23,6 +23,9 @@
     The posterior takes up the constraints that its own draws can reach. It chose them by their
     distance from the unconstrained estimate, which kept rows no draw comes near and could keep
     one of these in place of a binding one, with a posterior mean far outside the constraints.
+    Constraints that meet in a corner all count. A surface that rises in both directions has more
+    of them than coefficients, and those left over were ignored, so a fit against the trend of
+    the data could report a mean outside them.
     A coefficient with a bound of its own never rounds past it, which refused predictions.
   - *Corrected standard errors* no longer fade with the number of smooths. With 10 independent
     smooths each was 25% too small, with 20 smooths 38%.
