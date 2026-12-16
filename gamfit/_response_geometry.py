@@ -53,8 +53,8 @@ class ResponseGeometryModel:
         ``include_tangent`` adds the prediction in the tangent space at ``base_point`` as
         ``tangent_0``, ``tangent_1``, ...
         """
-        headers, rows, input_kind = normalize_table(data)
-        response, tangent = self._native.predict(headers, rows)
+        rows, input_kind = normalize_table(data)
+        response, tangent = self._native.predict(rows)
         out: dict[str, list[float]] = dict(zip(self.response_columns, response.T.tolist()))
         if include_tangent:
             out |= {f"tangent_{index}": column for index, column in enumerate(tangent.T.tolist())}

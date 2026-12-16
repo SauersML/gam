@@ -639,10 +639,9 @@ def fit(
     )
 
     if response_columns is not None:
-        headers, rows, payload["training_table_kind"] = normalize_table(data)
+        rows, payload["training_table_kind"] = normalize_table(data)
         return ResponseGeometryModel(
             rust_module().fit_response_geometry_table(
-                headers,
                 rows,
                 formula,
                 json.dumps(payload),
@@ -651,9 +650,9 @@ def fit(
                 fisher_rao_w,
             )
         )
-    headers, rows, payload["training_table_kind"] = fit_table(data, formula, payload)
+    rows, payload["training_table_kind"] = fit_table(data, formula, payload)
     return _opened(
-        rust_module().fit_table(headers, rows, formula, json.dumps(payload), warm_start_bytes)
+        rust_module().fit_table(rows, formula, json.dumps(payload), warm_start_bytes)
     )
 
 
@@ -783,6 +782,6 @@ def validate_formula(
         The model the formula describes and the shape of its data.
     """
     payload = fit_request(options, caller="validate_formula")
-    headers, rows, _table_kind = fit_table(data, formula, payload)
-    raw = rust_module().validate_formula_json(headers, rows, formula, json.dumps(payload))
+    rows, _ = fit_table(data, formula, payload)
+    raw = rust_module().validate_formula_json(rows, formula, json.dumps(payload))
     return FormulaValidation(**json.loads(raw))

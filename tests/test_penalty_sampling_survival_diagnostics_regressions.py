@@ -100,15 +100,10 @@ def test_sampling_and_diagnostics_regressions():
     model = fit(rows, "y ~ x")
     cfg = dict(samples=20, seed=123)
     py_draws = model.sample(rows, **cfg)
-    # #1512: ffi.sample_table now takes the normalized STRING-cell table that
-    # Model.sample() builds via normalize_table (rows: list[list[str]]), not raw
-    # float cells — passing floats raises "TypeError: 'float' object is not an
-    # instance of 'str' while processing 'rows'". Build the table exactly as the
-    # Model.sample() path does so the direct-FFI comparison is apples-to-apples.
     from gamfit._tables import normalize_table
 
-    headers, table_rows, _ = normalize_table(rows)
-    payload = ffi.sample_table(model._prediction_model, headers, table_rows, cfg["samples"], cfg["seed"])
+    table_rows, _ = normalize_table(rows)
+    payload = ffi.sample_table(model._prediction_model, table_rows, cfg["samples"], cfg["seed"])
     direct_draws = PosteriorSamples.from_ffi_payload(payload, model=model._prediction_model)
     assert np.array_equal(py_draws.samples, direct_draws.samples), "Python Model.sample and direct Rust sample_table should return identical NUTS draws for the same seed."
 

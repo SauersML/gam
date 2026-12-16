@@ -40,12 +40,11 @@ fn posterior_predict_result_to_py(
 fn posterior_predict_table(
     py: Python<'_>,
     model: PyRef<'_, PyFittedModel>,
-    headers: Vec<String>,
     rows: PyRef<'_, PyEncodedTable>,
     samples: PyReadonlyArray2<'_, f64>,
 ) -> PyResult<Py<PyDict>> {
     let model = Arc::clone(&model.model);
-    let dataset = rows.for_model(py, &headers, &model)?;
+    let dataset = rows.for_model(py, &model)?;
     let samples = owned_row_major_f64(samples.as_array());
     let result = detach_py_result(py, "posterior_predict_table", move || {
         posterior_predict_impl(&model, dataset, samples)
@@ -57,13 +56,12 @@ fn posterior_predict_table(
 fn posterior_predict_bands_table(
     py: Python<'_>,
     model: PyRef<'_, PyFittedModel>,
-    headers: Vec<String>,
     rows: PyRef<'_, PyEncodedTable>,
     samples: PyReadonlyArray2<'_, f64>,
     level: f64,
 ) -> PyResult<Py<PyDict>> {
     let model = Arc::clone(&model.model);
-    let dataset = rows.for_model(py, &headers, &model)?;
+    let dataset = rows.for_model(py, &model)?;
     let samples = owned_row_major_f64(samples.as_array());
     posterior_bands_to_py(
         py,
@@ -114,12 +112,10 @@ fn posterior_credible_interval(
 fn curvature_inference_json(
     py: Python<'_>,
     model: PyRef<'_, PyFittedModel>,
-    headers: Vec<String>,
     rows: PyRef<'_, PyEncodedTable>,
     level: Option<f64>,
 ) -> PyResult<String> {
     let model = Arc::clone(&model.model);
-    rows.require_headers(&headers).map_err(py_value_error)?;
     let dataset = rows.dataset.clone();
     detach_py_result(py, "curvature_inference_json", move || {
         curvature_inference_dataset_json_impl(&model, dataset, level.unwrap_or(0.95))
@@ -142,11 +138,9 @@ fn curvature_inference_json(
 fn smooth_term_lr_inference_json(
     py: Python<'_>,
     model: PyRef<'_, PyFittedModel>,
-    headers: Vec<String>,
     rows: PyRef<'_, PyEncodedTable>,
 ) -> PyResult<String> {
     let model = Arc::clone(&model.model);
-    rows.require_headers(&headers).map_err(py_value_error)?;
     let dataset = rows.dataset.clone();
     detach_py_result(py, "smooth_term_lr_inference_json", move || {
         smooth_term_lr_inference_dataset_json_impl(&model, dataset)
@@ -166,11 +160,9 @@ fn smooth_term_lr_inference_json(
 fn basis_adequacy_json(
     py: Python<'_>,
     model: PyRef<'_, PyFittedModel>,
-    headers: Vec<String>,
     rows: PyRef<'_, PyEncodedTable>,
 ) -> PyResult<String> {
     let model = Arc::clone(&model.model);
-    rows.require_headers(&headers).map_err(py_value_error)?;
     let dataset = rows.dataset.clone();
     detach_py_result(py, "basis_adequacy_json", move || {
         basis_adequacy_dataset_json_impl(&model, dataset)
@@ -207,12 +199,10 @@ fn basis_adequacy_json(
 fn model_debiased_functional_json(
     py: Python<'_>,
     model: PyRef<'_, PyFittedModel>,
-    headers: Vec<String>,
     rows: PyRef<'_, PyEncodedTable>,
     target_spec_json: String,
 ) -> PyResult<String> {
     let model = Arc::clone(&model.model);
-    rows.require_headers(&headers).map_err(py_value_error)?;
     let dataset = rows.dataset.clone();
     detach_py_result(py, "model_debiased_functional_json", move || {
         model_debiased_functional_dataset_json_impl(&model, dataset, &target_spec_json)
@@ -645,20 +635,6 @@ fn summary_payload_value(model: &FittedModel) -> PyResult<serde_json::Value> {
     Ok(value)
 }
 
-fn json_object_to_py_dict(py: Python<'_>, value: &serde_json::Value) -> PyResult<PyObject> {
-    let serde_json::Value::Object(items) = value else {
-        return Err(py_value_error(
-            "model summary payload must be a JSON object".to_string(),
-        ));
-    };
-    let out = PyDict::new(py);
-    for (key, value) in items {
-        let py_value = json_value_to_py(py, value)?;
-        out.set_item(key, py_value.bind(py))?;
-    }
-    Ok(out.unbind().into_any())
-}
-
 fn json_value_to_py(py: Python<'_>, value: &serde_json::Value) -> PyResult<PyObject> {
     match value {
         serde_json::Value::Null => Ok(py.None()),
@@ -862,18 +838,15 @@ fn cross_fit_shared_precision_groups_json(
 fn check_payload_from_model(
     py: Python<'_>,
     model: PyRef<'_, PyFittedModel>,
-    headers: Vec<String>,
     rows: PyRef<'_, PyEncodedTable>,
 ) -> PyResult<PyObject> {
     let model = Arc::clone(&model.model);
-    rows.require_headers(&headers).map_err(py_value_error)?;
-    let dataset = rows.dataset.clone();
-    let payload = detach_py_result(py, "check_payload_from_model", move || {
-        let check_json = check_dataset_json_impl(&model, dataset)?;
-        serde_json::from_str::<serde_json::Value>(&check_json)
-            .map_err(|err| format!("invalid schema check JSON: {err}"))
+    let dataset = &rows.dataset;
+    let check = detach_py_result(py, "check_payload_from_model", move || {
+        let check = schema_check_encoded(&model, dataset)?;
+        serde_json::to_value(check).map_err(|error| error.to_string())
     })?;
-    json_object_to_py_dict(py, &payload)
+    json_value_to_py(py, &check)
 }
 
 #[pyfunction]

@@ -55,18 +55,16 @@ fn fit_multinomial_dataset(
 
 /// Predict class probabilities for a saved multinomial model. The returned
 /// `(N_new, K)` numpy array column-aligns with `MultinomialSavedModel.class_levels`.
-#[pyfunction(signature = (model_bytes, headers, rows))]
+#[pyfunction(signature = (model_bytes, rows))]
 fn predict_multinomial_formula_pyfunc<'py>(
     py: Python<'py>,
     model_bytes: Vec<u8>,
-    headers: Vec<String>,
     rows: PyRef<'py, PyEncodedTable>,
 ) -> PyResult<Py<PyArray2<f64>>> {
-    rows.require_headers(&headers).map_err(py_value_error)?;
-    let dataset = rows.dataset.clone();
+    let dataset = &rows.dataset;
     let probs = detach_estimation_result(py, "predict_multinomial_formula", move || {
         let envelope = MultinomialModelEnvelope::from_json_bytes(&model_bytes)?;
-        gam::families::multinomial::predict_multinomial_formula(&envelope.saved, &dataset)
+        gam::families::multinomial::predict_multinomial_formula(&envelope.saved, dataset)
     })?;
     Ok(probs.into_pyarray(py).unbind())
 }
@@ -82,21 +80,19 @@ fn predict_multinomial_formula_pyfunc<'py>(
 /// its measured `mass_defect`, and `declined[row]` is `None` where the row's
 /// interval published, or a dict naming why it did not (#1082); a declined row's
 /// `prob_se`, `mean_lower` and `mean_upper` are NaN.
-#[pyfunction(signature = (model_bytes, headers, rows, level = 0.95))]
+#[pyfunction(signature = (model_bytes, rows, level = 0.95))]
 fn predict_multinomial_intervals_pyfunc<'py>(
     py: Python<'py>,
     model_bytes: Vec<u8>,
-    headers: Vec<String>,
     rows: PyRef<'py, PyEncodedTable>,
     level: f64,
 ) -> PyResult<Py<PyDict>> {
-    rows.require_headers(&headers).map_err(py_value_error)?;
-    let dataset = rows.dataset.clone();
+    let dataset = &rows.dataset;
     let intervals = detach_estimation_result(py, "predict_multinomial_intervals", move || {
         let envelope = MultinomialModelEnvelope::from_json_bytes(&model_bytes)?;
         gam::families::multinomial::predict_multinomial_formula_with_intervals(
             &envelope.saved,
-            &dataset,
+            dataset,
             level,
         )
     })?;
@@ -148,23 +144,21 @@ fn predict_multinomial_intervals_pyfunc<'py>(
 /// every row's class with its posterior-mean probabilities. Returns a dict with
 /// `draws` (an `(n_draws, N_new)` int64 array of class INDICES `0..K`) and
 /// `class_levels` (the label list those indices index). Deterministic in `seed`.
-#[pyfunction(signature = (model_bytes, headers, rows, n_draws, seed = 0))]
+#[pyfunction(signature = (model_bytes, rows, n_draws, seed = 0))]
 fn posterior_predict_multinomial_pyfunc<'py>(
     py: Python<'py>,
     model_bytes: Vec<u8>,
-    headers: Vec<String>,
     rows: PyRef<'py, PyEncodedTable>,
     n_draws: usize,
     seed: u64,
 ) -> PyResult<Py<PyDict>> {
-    rows.require_headers(&headers).map_err(py_value_error)?;
-    let dataset = rows.dataset.clone();
+    let dataset = &rows.dataset;
     let (draws, class_levels) =
         detach_estimation_result(py, "posterior_predict_multinomial", move || {
             let envelope = MultinomialModelEnvelope::from_json_bytes(&model_bytes)?;
             let draws = gam::families::multinomial::posterior_predict_multinomial_formula(
                 &envelope.saved,
-                &dataset,
+                dataset,
                 n_draws,
                 seed,
             )?;

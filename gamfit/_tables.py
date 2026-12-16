@@ -35,21 +35,13 @@ class PredictionResult(dict[str, Any]):
             ) from exc
 
 
-# Mirror of gam-data's `CATEGORICAL_CELL_SENTINEL`: a rendered row of an encoded
-# table prefixes each categorical cell with it, so a level whose label parses as
-# a number ("0", "1") keeps its categorical source intent when the row is
-# re-read by the string-row entry points (#1317). A leading NUL never appears in
-# a numeric literal and is stripped before any level matching.
-CATEGORICAL_CELL_SENTINEL = "\x00"
-
-
 def normalize_table(
     data: Any,
     *,
     columns: Collection[str] | Callable[[list[str]], Collection[str]] | None = None,
     positional_headers: Sequence[str] | None = None,
-) -> tuple[list[str], _EncodedTable, str]:
-    """The table as ``(headers, encoded rows, container kind)``.
+) -> tuple[_EncodedTable, str]:
+    """The table as ``(encoded rows, container kind)``.
 
     ``columns`` names what the request reads, or finds it from the headers. No other
     column is encoded, so it may hold anything. The engine reports a name the table
@@ -57,7 +49,6 @@ def normalize_table(
     """
     views, kind = _table_column_views(data, positional_headers)
     if not views:
-        from .errors import DataError
         raise DataError("column '<table>' has no columns")
     if columns is not None:
         wanted = columns(list(views)) if callable(columns) else columns
@@ -68,17 +59,16 @@ def normalize_table(
     headers = list(views)
     reject_duplicate_column_names(headers, kind)
     if len(views[headers[0]]) == 0:
-        from .errors import DataError
         raise DataError("column '<table>' has no observations")
 
     from ._binding import rust_module
 
     if kind in _ARROW_TABLE_KINDS:
-        return headers, rust_module().encoded_table_from_arrow(headers, data), kind
+        return rust_module().encoded_table_from_arrow(headers, data), kind
     native = rust_module().encoded_table_from_columns(
         headers, [_column_payload(name, view) for name, view in views.items()]
     )
-    return headers, native, kind
+    return native, kind
 
 
 # Table kinds whose frames export the Arrow C stream themselves (Polars natively,
@@ -131,7 +121,6 @@ def _column_payload(name: str, values: Any) -> Any:
 
 def _reject_unsupported_dtype(name: str, dtype: Any) -> None:
     if dtype.kind not in _NUMERIC_DTYPE_KINDS + _CELL_DTYPE_KINDS:
-        from .errors import DataError
 
         raise DataError(
             f"unsupported column dtype {dtype} for column '{name}'; "
@@ -363,7 +352,6 @@ def reject_duplicate_column_names(names: Sequence[str], kind: str) -> None:
         if seen[name] == 2:
             duplicates.append(name)
     if duplicates:
-        from .errors import DataError
         raise DataError(f"column {duplicates[0]!r} has a duplicate name")
 
 

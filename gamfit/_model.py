@@ -143,7 +143,7 @@ class Model:
         data: Any,
         id_column: str | None = None,
         positional_headers: Sequence[str] | None = None,
-    ) -> tuple[Any, Any, str]:
+    ) -> tuple[Any, str]:
         """``data`` with only ``id_column`` and the columns the model was fitted from."""
         fitted = self._prediction_model.training_headers
         return normalize_table(
@@ -360,8 +360,8 @@ class Model:
             positional_headers = rust_module().positional_prediction_headers(
                 self._prediction_model, numpy_table_width(data)
             )
-        headers, rows, table_kind = self._table(data, id_column, positional_headers)
-        row_ids = rust_module().extract_row_ids(headers, rows, id_column)
+        rows, table_kind = self._table(data, id_column, positional_headers)
+        row_ids = rust_module().extract_row_ids(rows, id_column)
         # interval='conformal' runs the gam_predict::conformal_routes column
         # builders `gam predict --conformal` uses: the exact full-conformal set
         # without a calibration fold, the split-conformal band with one. The
@@ -373,22 +373,18 @@ class Model:
                     "(exact full conformal) or calibration= (split conformal)"
                 )
             if training_data is not None:
-                train_headers, train_rows, _ = self._table(training_data)
+                train_rows, _ = self._table(training_data)
                 payload = rust_module().predict_table_full_conformal(
                     self._prediction_model,
-                    headers,
                     rows,
-                    train_headers,
                     train_rows,
                     conformal_level,
                 )
             else:
-                cal_headers, cal_rows, _ = self._table(calibration)
+                cal_rows, _ = self._table(calibration)
                 payload = rust_module().predict_table_conformal(
                     self._prediction_model,
-                    headers,
                     rows,
-                    cal_headers,
                     cal_rows,
                     conformal_level,
                     covariance_mode,
@@ -401,7 +397,6 @@ class Model:
             raise FormulaError('training_data= applies only to interval="conformal"')
         payload = rust_module().predict_table(
             self._prediction_model,
-            headers,
             rows,
             interval,
             covariance_mode,
@@ -483,10 +478,10 @@ class Model:
         array; ``return_type=`` or ``id_column=`` requests a one-column table
         named ``score`` (plus the requested identifier).
         """
-        headers, rows, table_kind = self._table(data, id_column)
-        row_ids = rust_module().extract_row_ids(headers, rows, id_column)
+        rows, table_kind = self._table(data, id_column)
+        row_ids = rust_module().extract_row_ids(rows, id_column)
         scores = rust_module().transformation_score_table(
-            self._prediction_model, headers, rows
+            self._prediction_model, rows
         )
         if return_type is None and id_column is None:
             return scores
@@ -514,10 +509,10 @@ class Model:
         ``return_type=`` or ``id_column=`` requests a one-column table named
         ``residual`` (plus the requested identifier).
         """
-        headers, rows, table_kind = self._table(data, id_column)
-        row_ids = rust_module().extract_row_ids(headers, rows, id_column)
+        rows, table_kind = self._table(data, id_column)
+        row_ids = rust_module().extract_row_ids(rows, id_column)
         residual = rust_module().latent_conditional_residual_table(
-            self._prediction_model, headers, rows
+            self._prediction_model, rows
         )
         if residual is None or (return_type is None and id_column is None):
             return residual
@@ -663,15 +658,15 @@ class Model:
 
         ``gam residuals MODEL DATA --type TYPE`` returns the same values.
         """
-        headers, rows, _ = self._table(data)
+        rows, _ = self._table(data)
         return rust_module().residuals_table(
-            self._prediction_model, headers, rows, type
+            self._prediction_model, rows, type
         )
 
     def check(self, data: Any) -> SchemaCheck:
         """Validate ``data`` against the model's training schema."""
-        headers, rows, _ = self._table(data)
-        payload = rust_module().check_payload_from_model(self._prediction_model, headers, rows)
+        rows, _ = self._table(data)
+        payload = rust_module().check_payload_from_model(self._prediction_model, rows)
         return SchemaCheck.from_dict(payload)
 
     def curvature(self, data: Any, *, level: float = 0.95) -> list[dict[str, Any]]:
@@ -708,9 +703,9 @@ class Model:
 
         Returns an empty list when the model has no ``curv(...)`` smooth.
         """
-        headers, rows, _ = self._table(data)
+        rows, _ = self._table(data)
         raw = rust_module().curvature_inference_json(
-            self._prediction_model, headers, rows, level
+            self._prediction_model, rows, level
         )
         payload = json.loads(raw)
         return list(payload.get("curvature_terms", []))
@@ -820,9 +815,9 @@ class Model:
         :meth:`curvature` does. Rows are in term order. Returns an empty list
         when the model has no penalized smooth term.
         """
-        headers, rows, _ = self._table(data)
+        rows, _ = self._table(data)
         raw = rust_module().smooth_term_lr_inference_json(
-            self._prediction_model, headers, rows
+            self._prediction_model, rows
         )
         payload = json.loads(raw)
         terms = list(payload["smooth_terms"]) + list(payload["unavailable"])
@@ -929,8 +924,8 @@ class Model:
         >>> [(row["name"], row["p_value"]) for row in model.basis_check(train)]
         [('duchon(pc1, ..., centers=24)', 9.0e-16)]
         """
-        headers, rows, _ = self._table(data)
-        raw = rust_module().basis_adequacy_json(self._prediction_model, headers, rows)
+        rows, _ = self._table(data)
+        raw = rust_module().basis_adequacy_json(self._prediction_model, rows)
         payload = json.loads(raw)
         return list(payload.get("basis_checks", []))
 
@@ -995,7 +990,7 @@ class Model:
             ``penalty_bias`` (estimated regularization bias removed),
             ``ci_lower`` / ``ci_upper`` (95% normal-approximation CI).
         """
-        headers, rows, _ = self._table(data)
+        rows, _ = self._table(data)
         spec: dict[str, Any] = {"target": target}
         if x0 is not None:
             spec["x0"] = {k: v for k, v in x0.items()}
@@ -1006,7 +1001,7 @@ class Model:
         if deriv_var is not None:
             spec["deriv_var"] = deriv_var
         raw = rust_module().model_debiased_functional_json(
-            self._prediction_model, headers, rows, json.dumps(spec)
+            self._prediction_model, rows, json.dumps(spec)
         )
         return dict(json.loads(raw))
 
@@ -1026,9 +1021,9 @@ class Model:
         seed: int | None = None,
     ) -> PosteriorSamples:
         """Draw from the model's posterior with NUTS."""
-        headers, rows, _ = self._table(data)
+        rows, _ = self._table(data)
         payload = rust_module().sample_table(
-            self._prediction_model, headers, rows, samples, seed
+            self._prediction_model, rows, samples, seed
         )
         return PosteriorSamples.from_ffi_payload(payload, model=self._prediction_model)
 
@@ -1080,9 +1075,9 @@ class Model:
         n_draws = int(n_draws)
         if n_draws < 1:
             raise FormulaError(f"n_draws must be >= 1, got {n_draws}")
-        headers, rows, _ = self._table(data)
+        rows, _ = self._table(data)
         return rust_module().generative_replicates(
-            self._prediction_model, headers, rows, 0, n_draws, int(seed)
+            self._prediction_model, rows, 0, n_draws, int(seed)
         )
 
     def iter_replicates(
@@ -1132,7 +1127,7 @@ class Model:
         if chunk_size < 1:
             raise FormulaError(f"chunk_size must be >= 1, got {chunk_size}")
 
-        headers, rows, _ = self._table(data)
+        rows, _ = self._table(data)
         ffi = rust_module()
 
         def chunks() -> Iterator[NDArray[np.float64]]:
@@ -1140,7 +1135,6 @@ class Model:
                 draw_count = min(chunk_size, n_draws - draw_start)
                 yield ffi.generative_replicates(
                     self._prediction_model,
-                    headers,
                     rows,
                     draw_start,
                     draw_count,
@@ -1170,8 +1164,8 @@ class Model:
         coupled multi-surface models have no finite single-frame affine
         representation and are rejected explicitly.
         """
-        headers, rows, _ = self._table(data)
-        payload = rust_module().affine_design_table(self._prediction_model, headers, rows)
+        rows, _ = self._table(data)
+        payload = rust_module().affine_design_table(self._prediction_model, rows)
         return _affine_design_from_payload(payload)
 
     def design_matrix_array(self, X: Any) -> AffineDesign:
@@ -1199,10 +1193,10 @@ class Model:
         """Covariance-aware pairwise difference smooths (Rust-backed)."""
         template: dict[str, str] = {}
         if data is not None:
-            headers, rows, _ = self._table(data)
+            rows, _ = self._table(data)
             if rows:
                 first = rows[0]
-                template = dict(zip(headers, map(str, first), strict=True))
+                template = dict(zip(rows.headers, map(str, first), strict=True))
         rows_out = rust_module().difference_smooth_rows(
             self._prediction_model,
             view,
@@ -1463,9 +1457,9 @@ class Model:
         predictor. Returns ``{term: share}`` for every non-intercept term, or
         the scalar share when ``term`` is given.
         """
-        headers, rows, _ = self._table(data)
+        rows, _ = self._table(data)
         pairs = rust_module().model_variance_share(
-            self._prediction_model, headers, rows, term
+            self._prediction_model, rows, term
         )
         shares = {str(name): float(frac) for name, frac in pairs}
         if term is not None:
@@ -1703,10 +1697,10 @@ class MultinomialModel:
         REML-fitted models (which carry the covariance); a model without stored
         covariance raises.
         """
-        headers, rows, _ = normalize_table(data, columns=self._metadata["training_headers"])
+        rows, _ = normalize_table(data, columns=self._metadata["training_headers"])
         if interval is None:
             probs = rust_module().predict_multinomial_formula_pyfunc(
-                self._model_bytes, headers, rows
+                self._model_bytes, rows
             )
             return probs
         if interval != "confidence":
@@ -1716,18 +1710,9 @@ class MultinomialModel:
             )
         if not (0.0 < level < 1.0):
             raise FormulaError(f"level must be in (0, 1), got {level}")
-        # Pass the LEVEL, not a z-score. The pyfunction's signature is
-        # `(model_bytes, headers, rows, level = 0.95)` and the Rust side does its
-        # own `standard_normal_quantile(0.5 + 0.5 * level)`. Converting here sent
-        # z = 1.96 in as a "level", so the quantile was taken at 0.5 + 0.98.
         out = rust_module().predict_multinomial_intervals_pyfunc(
-            self._model_bytes, headers, rows, level
+            self._model_bytes, rows, level
         )
-        if out.get("prob_se") is None:
-            raise FormulaError(
-                "MultinomialModel.predict(interval='confidence'): this model carries no "
-                "posterior covariance (refit with the current REML path to enable intervals)"
-            )
         return MultinomialPrediction(
             classes=self.classes_,
             mean=out["probs"],
@@ -1774,9 +1759,9 @@ class MultinomialModel:
         n_draws = int(n_draws)
         if n_draws < 1:
             raise FormulaError(f"n_draws must be >= 1, got {n_draws}")
-        headers, rows, _ = normalize_table(data, columns=self._metadata["training_headers"])
+        rows, _ = normalize_table(data, columns=self._metadata["training_headers"])
         out = rust_module().posterior_predict_multinomial_pyfunc(
-            self._model_bytes, headers, rows, n_draws, int(seed)
+            self._model_bytes, rows, n_draws, int(seed)
         )
         idx = np.asarray(out["draws"])
         levels = list(out["class_levels"])

@@ -64,11 +64,10 @@ impl PyResponseGeometryModel {
     fn predict<'py>(
         &self,
         py: Python<'py>,
-        headers: Vec<String>,
         rows: PyRef<'py, PyEncodedTable>,
     ) -> PyResult<(Bound<'py, PyArray2<f64>>, Bound<'py, PyArray2<f64>>)> {
         let model = Arc::clone(&self.model);
-        let dataset = rows.for_model(py, &headers, model.template())?;
+        let dataset = rows.for_model(py, model.template())?;
         let (response, tangent) = detach_typed_py_result(
             py,
             "response-geometry prediction",
@@ -80,7 +79,6 @@ impl PyResponseGeometryModel {
 }
 
 #[pyfunction(signature = (
-    headers,
     rows,
     formula,
     config_json,
@@ -90,7 +88,6 @@ impl PyResponseGeometryModel {
 ))]
 fn fit_response_geometry_table<'py>(
     py: Python<'py>,
-    headers: Vec<String>,
     rows: PyRef<'py, PyEncodedTable>,
     formula: String,
     config_json: String,
@@ -98,8 +95,7 @@ fn fit_response_geometry_table<'py>(
     response_columns: Vec<String>,
     fisher_rao_w: Option<Numbers>,
 ) -> PyResult<PyResponseGeometryModel> {
-    rows.require_headers(&headers).map_err(py_value_error)?;
-    let dataset = rows.dataset.clone();
+    let dataset = &rows.dataset;
     let request = ResponseGeometryRequest {
         geometry,
         response_columns,
@@ -108,7 +104,7 @@ fn fit_response_geometry_table<'py>(
     let model = detach_typed_py_result(
         py,
         "fit_response_geometry_table",
-        move || fit_response_geometry(&dataset, &formula, &request, &config_json),
+        move || fit_response_geometry(dataset, &formula, &request, &config_json),
         |error| match error {
             ResponseGeometryError::Invalid(message) => py_value_error(message),
             ResponseGeometryError::Fit(error) => workflow_error_to_pyerr(error),

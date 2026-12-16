@@ -129,7 +129,7 @@ def select_topology(
         If no candidate could be ranked.
     """
     request = fit_request(fit_options, caller="select_topology")
-    headers, rows, request["training_table_kind"] = (
+    rows, request["training_table_kind"] = (
         fit_table(data, formula, request) if "~" in formula else normalize_table(data)
     )
     if candidates is not None:
@@ -140,7 +140,6 @@ def select_topology(
         if not all(isinstance(name, str) for name, _ in named):
             raise TypeError('a smooth in candidates needs a name: {"mine": smooth}')
     outcome = rust_module().select_topology_table(
-        headers,
         rows,
         formula,
         json.dumps(None if candidates is None else named),

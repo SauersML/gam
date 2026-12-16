@@ -111,7 +111,7 @@ def fit_request(options: Mapping[str, Any], *, caller: str) -> dict[str, Any]:
     return document
 
 
-def fit_table(data: Any, formula: str, payload: Mapping[str, Any]) -> tuple[Any, Any, str]:
+def fit_table(data: Any, formula: str, payload: Mapping[str, Any]) -> tuple[Any, str]:
     """The training table of one request, holding only the columns the fit reads."""
     return normalize_table(
         data,

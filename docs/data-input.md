@@ -1,8 +1,7 @@
 # Data input formats
 
 `gamfit.fit()` and `Model.predict()` accept several rectangular Python
-inputs. The Python layer normalises the input to `(headers, rows)`
-before crossing the Rust FFI boundary.
+inputs. Each column crosses to the engine once, as numbers or as labels.
 
 ## Supported input types
 

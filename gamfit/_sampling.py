@@ -166,8 +166,8 @@ class PosteriorSamples:
 
     def _predict(self, binding: str, new_data: Any, *args: Any) -> Any:
         from ._tables import normalize_table
-        headers, rows, _ = normalize_table(new_data, columns=self._model.training_headers)
-        return getattr(rust_module(), binding)(self._model, headers, rows, self.samples, *args)
+        rows, _ = normalize_table(new_data, columns=self._model.training_headers)
+        return getattr(rust_module(), binding)(self._model, rows, self.samples, *args)
 
     def predict(self, new_data: Any, *, level: float = 0.95) -> dict[str, Any]:
         """Posterior predictive bands for ``new_data``.

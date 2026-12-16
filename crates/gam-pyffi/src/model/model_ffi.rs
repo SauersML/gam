@@ -328,58 +328,11 @@ fn build_info(py: Python<'_>) -> PyResult<Py<PyDict>> {
     Ok(info.unbind())
 }
 
-/// Rust-owned typed table used by every named-table Python entry point.
-///
-/// The old boundary accepted `Vec<Vec<String>>`, forcing numeric cells through
-/// Python objects and then reparsing their string representations. This class
-/// owns the canonical `EncodedDataset`. Its sequence protocol renders only a
-/// requested row for the few metadata helpers that still consume text.
+/// The typed table that every entry point with named columns takes from Python.
 #[pyclass(module = "gamfit._rust", name = "_EncodedTable", frozen, skip_from_py_object)]
 #[derive(Clone)]
 struct PyEncodedTable {
     dataset: EncodedDataset,
-}
-
-impl PyEncodedTable {
-    fn require_headers(&self, headers: &[String]) -> Result<(), String> {
-        if self.dataset.headers == headers {
-            Ok(())
-        } else {
-            Err(format!(
-                "encoded table headers {:?} do not match call headers {:?}",
-                self.dataset.headers, headers
-            ))
-        }
-    }
-
-    fn rendered_row(&self, row: usize) -> Result<Vec<String>, String> {
-        if row >= self.dataset.values.nrows() {
-            return Err(format!(
-                "encoded table row {row} is outside 0..{}",
-                self.dataset.values.nrows()
-            ));
-        }
-        self.dataset
-            .schema
-            .columns
-            .iter()
-            .enumerate()
-            .map(|(column, schema)| {
-                let value = self.dataset.values[[row, column]];
-                match schema.kind {
-                    // Legacy table entry points still infer from strings. Mark
-                    // this one lazily-rendered row so numeric-looking labels
-                    // retain their categorical source intent.
-                    ColumnKindTag::Categorical => schema.present_cell_label(value, row).map(
-                        |label| format!("{}{label}", gam::data::CATEGORICAL_CELL_SENTINEL),
-                    ),
-                    // A missing binary cell is refused, not rendered as "1".
-                    ColumnKindTag::Binary => schema.present_cell_label(value, row),
-                    ColumnKindTag::Continuous => Ok(format!("{value:?}")),
-                }
-            })
-            .collect()
-    }
 }
 
 #[pymethods]
@@ -388,16 +341,33 @@ impl PyEncodedTable {
         self.dataset.values.nrows()
     }
 
-    fn __getitem__(&self, index: isize) -> PyResult<Vec<String>> {
-        let n = self.dataset.values.nrows() as isize;
-        let normalized = if index < 0 { index + n } else { index };
-        if normalized < 0 || normalized >= n {
+    /// One row: a label for a factor's cell, a number for any other, `None` for a missing label.
+    fn __getitem__(&self, py: Python<'_>, index: usize) -> PyResult<Vec<PyObject>> {
+        let table = &self.dataset;
+        if index >= table.values.nrows() {
             return Err(pyo3::exceptions::PyIndexError::new_err(format!(
-                "encoded table row index {index} out of range for {n} rows"
+                "row {index} of a table with {} rows",
+                table.values.nrows()
             )));
         }
-        self.rendered_row(normalized as usize)
-            .map_err(py_value_error)
+        table
+            .values
+            .row(index)
+            .iter()
+            .zip(&table.schema.columns)
+            .map(|(&value, column)| {
+                if column.kind != ColumnKindTag::Categorical {
+                    return value.into_py_any(py);
+                }
+                if value.is_nan() {
+                    return Ok(py.None());
+                }
+                column
+                    .present_cell_label(value, index)
+                    .map_err(py_value_error)?
+                    .into_py_any(py)
+            })
+            .collect()
     }
 
     #[getter]
@@ -618,10 +588,8 @@ impl PyEncodedTable {
     fn for_model(
         &self,
         py: Python<'_>,
-        headers: &[String],
         model: &FittedModel,
     ) -> PyResult<EncodedDataset> {
-        self.require_headers(headers).map_err(py_value_error)?;
         py.detach_on_pool(|| project_to_model_schema(model, &self.dataset))
             .map_err(frame_error_to_pyerr)
     }
@@ -685,14 +653,15 @@ fn schema_check_encoded(
 
 #[pyfunction]
 fn extract_row_ids(
-    headers: Vec<String>,
     rows: PyRef<'_, PyEncodedTable>,
     id_column: Option<String>,
 ) -> PyResult<Option<Vec<String>>> {
     let Some(id_column) = id_column else {
         return Ok(None);
     };
-    let index = headers
+    let index = rows
+        .dataset
+        .headers
         .iter()
         .position(|header| header == &id_column)
         .ok_or_else(|| {
@@ -700,7 +669,6 @@ fn extract_row_ids(
                 "id_column '{id_column}' is missing from prediction data"
             ))
         })?;
-    rows.require_headers(&headers).map_err(py_value_error)?;
     let schema =
         rows.dataset.schema.columns.get(index).ok_or_else(|| {
             py_value_error(format!("id_column '{id_column}' has no encoded schema"))
@@ -737,7 +705,7 @@ fn default_survival_time_grid_from_model(
 /// vector response, and with it a driver and a saved form of its own.
 fn fit_dataset(
     py: Python<'_>,
-    dataset: EncodedDataset,
+    dataset: &EncodedDataset,
     formula: String,
     config_json: &str,
     warm_start_model: Option<Vec<u8>>,
@@ -757,31 +725,29 @@ fn fit_dataset(
         detach_typed_py_result(
             py,
             "fit_multinomial",
-            move || fit_multinomial_dataset(&dataset, &formula, &fit_config),
+            move || fit_multinomial_dataset(dataset, &formula, &fit_config),
             workflow_error_to_pyerr,
         )?
     } else {
         detach_typed_py_result(
             py,
             "fit",
-            move || fit_dataset_impl(&dataset, formula, fit_config, warm_start_model.as_deref()),
+            move || fit_dataset_impl(dataset, formula, fit_config, warm_start_model.as_deref()),
             workflow_error_to_pyerr,
         )?
     };
     Ok(PyBytes::new(py, &model_bytes).unbind())
 }
 
-#[pyfunction(signature = (headers, rows, formula, config_json, warm_start_model = None))]
+#[pyfunction(signature = (rows, formula, config_json, warm_start_model = None))]
 fn fit_table(
     py: Python<'_>,
-    headers: Vec<String>,
     rows: PyRef<'_, PyEncodedTable>,
     formula: String,
     config_json: &str,
     warm_start_model: Option<Vec<u8>>,
 ) -> PyResult<Py<PyBytes>> {
-    rows.require_headers(&headers).map_err(py_value_error)?;
-    fit_dataset(py, rows.dataset.clone(), formula, config_json, warm_start_model)
+    fit_dataset(py, &rows.dataset, formula, config_json, warm_start_model)
 }
 
 #[pyfunction(signature = (x, y, formula, config_json, warm_start_model = None))]
@@ -796,7 +762,7 @@ fn fit_array(
     let (x, y) = (x.matrix("X")?, y.matrix("Y")?);
     let dataset = dataset_from_xy_arrays(x.view(), y.view(), &formula)
         .map_err(DataError::new_err)?;
-    fit_dataset(py, dataset, formula, config_json, warm_start_model)
+    fit_dataset(py, &dataset, formula, config_json, warm_start_model)
 }
 
 #[pyfunction]
@@ -897,34 +863,30 @@ fn extend_model_with_group(
 #[pyfunction]
 fn validate_formula_json(
     py: Python<'_>,
-    headers: Vec<String>,
     rows: PyRef<'_, PyEncodedTable>,
     formula: String,
     config_json: Option<String>,
 ) -> PyResult<String> {
-    rows.require_headers(&headers).map_err(py_value_error)?;
-    let dataset = rows.dataset.clone();
+    let dataset = &rows.dataset;
     detach_py_result(py, "validate_formula_json", move || {
         validate_formula_dataset_json_impl(dataset, formula, config_json.as_deref())
     })
 }
 
-#[pyfunction(signature = (model, headers, rows, interval, covariance_mode=None, observation_interval=false, time_grid=None))]
+#[pyfunction(signature = (model, rows, interval, covariance_mode=None, observation_interval=false, time_grid=None))]
 fn predict_table(
     py: Python<'_>,
     model: PyRef<'_, PyFittedModel>,
-    headers: Vec<String>,
     rows: PyRef<'_, PyEncodedTable>,
     interval: Option<f64>,
     covariance_mode: Option<&str>,
     observation_interval: bool,
     time_grid: Option<Vec<f64>>,
 ) -> PyResult<PyObject> {
-    rows.require_headers(&headers).map_err(py_value_error)?;
     let options =
         PyPredictOptions::new(interval, covariance_mode, observation_interval, time_grid)
             .map_err(py_value_error)?;
-    let dataset = rows.dataset.clone();
+    let dataset = &rows.dataset;
     let model = Arc::clone(&model.model);
     detach_typed_py_result(
         py,
@@ -996,7 +958,7 @@ fn positional_prediction_headers(
 
 fn transformation_score_encoded_table_impl(
     model: &FittedModel,
-    source: EncodedDataset,
+    source: &EncodedDataset,
 ) -> Result<Array1<f64>, String> {
     let transformed;
     let model = match model.score_transform.as_ref() {
@@ -1021,7 +983,7 @@ fn transformation_score_encoded_table_impl(
             "transformation_score data must contain observed response column '{response_name}'"
         ));
     }
-    let dataset = project_to_model_schema(&model, &source).map_err(|error| error.to_string())?;
+    let dataset = project_to_model_schema(model, source).map_err(|error| error.to_string())?;
     let col_map = dataset.column_map();
     let response_column = *col_map.get(&response_name).ok_or_else(|| {
         format!(
@@ -1048,12 +1010,10 @@ fn transformation_score_encoded_table_impl(
 fn transformation_score_table<'py>(
     py: Python<'py>,
     model: PyRef<'_, PyFittedModel>,
-    headers: Vec<String>,
     rows: PyRef<'_, PyEncodedTable>,
 ) -> PyResult<Py<PyArray1<f64>>> {
     let model = Arc::clone(&model.model);
-    rows.require_headers(&headers).map_err(py_value_error)?;
-    let dataset = rows.dataset.clone();
+    let dataset = &rows.dataset;
     let scores = detach_py_result(py, "transformation_score_table", move || {
         transformation_score_encoded_table_impl(&model, dataset)
     })?;
@@ -1069,12 +1029,10 @@ fn transformation_score_table<'py>(
 fn latent_conditional_residual_table<'py>(
     py: Python<'py>,
     model: PyRef<'_, PyFittedModel>,
-    headers: Vec<String>,
     rows: PyRef<'_, PyEncodedTable>,
 ) -> PyResult<Option<Py<PyArray1<f64>>>> {
     let model = Arc::clone(&model.model);
-    rows.require_headers(&headers).map_err(py_value_error)?;
-    let source = rows.dataset.clone();
+    let source = &rows.dataset;
     let residual = detach_typed_py_result(
         py,
         "latent_conditional_residual_table",
@@ -1083,7 +1041,7 @@ fn latent_conditional_residual_table<'py>(
                 .latent_conditional_residual_columns()
                 .map_err(ModelFrameError::Other)?;
             let dataset = gam_predict::model_frame::project_columns_to_model_schema(
-                &model, &source, &columns,
+                &model, source, &columns,
             )?;
             model
                 .latent_conditional_residual(dataset.values.view(), &dataset.column_map())
@@ -1101,7 +1059,6 @@ fn latent_conditional_residual_table<'py>(
 fn residuals_table<'py>(
     py: Python<'py>,
     model: PyRef<'_, PyFittedModel>,
-    headers: Vec<String>,
     rows: PyRef<'_, PyEncodedTable>,
     kind: String,
 ) -> PyResult<Py<PyArray1<f64>>> {
@@ -1109,7 +1066,7 @@ fn residuals_table<'py>(
         .parse::<gam::solver::pirls::ResidualKind>()
         .map_err(py_value_error)?;
     let model = Arc::clone(&model.model);
-    let dataset = rows.for_model(py, &headers, &model)?;
+    let dataset = rows.for_model(py, &model)?;
     let residuals = detach_py_result(py, "residuals_table", move || {
         gam::families::inference::saved_residuals::saved_model_residuals(&model, &dataset, kind)
     })?;
@@ -1118,19 +1075,17 @@ fn residuals_table<'py>(
 
 /// Distribution-free conformal prediction intervals (issue #310 family path).
 ///
-/// Runs the standard model-based predictor on `(headers, rows)`, then replaces
+/// Runs the standard model-based predictor on `rows`, then replaces
 /// the response-scale `mean_lower` / `mean_upper` with the split-conformal
 /// interval `μ̂(x) ± q̂·s(x)` calibrated at `conformal_level` from the held-out
-/// `(calibration_headers, calibration_rows)` fold — which must contain the
+/// `calibration_rows` fold — which must contain the
 /// response column. The returned interval carries finite-sample marginal
 /// coverage `≥ conformal_level` regardless of model misspecification.
-#[pyfunction(signature = (model, headers, rows, calibration_headers, calibration_rows, conformal_level, covariance_mode=None, observation_interval=false))]
+#[pyfunction(signature = (model, rows, calibration_rows, conformal_level, covariance_mode=None, observation_interval=false))]
 fn predict_table_conformal(
     py: Python<'_>,
     model: PyRef<'_, PyFittedModel>,
-    headers: Vec<String>,
     rows: PyRef<'_, PyEncodedTable>,
-    calibration_headers: Vec<String>,
     calibration_rows: PyRef<'_, PyEncodedTable>,
     conformal_level: f64,
     covariance_mode: Option<&str>,
@@ -1138,8 +1093,8 @@ fn predict_table_conformal(
 ) -> PyResult<PyObject> {
     let covariance_mode = parse_covariance_mode(covariance_mode).map_err(py_value_error)?;
     let model = Arc::clone(&model.model);
-    let dataset = rows.for_model(py, &headers, &model)?;
-    let calibration = calibration_rows.for_model(py, &calibration_headers, &model)?;
+    let dataset = rows.for_model(py, &model)?;
+    let calibration = calibration_rows.for_model(py, &model)?;
     let payload = detach_py_result(py, "predict_table_conformal", move || {
         predict_encoded_table_conformal_impl(
             &model,
@@ -1232,13 +1187,12 @@ fn competing_risks_cif<'py>(
 fn sample_table(
     py: Python<'_>,
     model: PyRef<'_, PyFittedModel>,
-    headers: Vec<String>,
     rows: PyRef<'_, PyEncodedTable>,
     samples: Option<usize>,
     seed: Option<u64>,
 ) -> PyResult<Py<PyDict>> {
     let model = Arc::clone(&model.model);
-    let dataset = rows.for_model(py, &headers, &model)?;
+    let dataset = rows.for_model(py, &model)?;
     let payload = detach_py_result(py, "sample_table", move || {
         sample_impl(&model, dataset, samples, seed)
     })?;
@@ -1306,11 +1260,10 @@ fn dense_affine_design_to_python(
 fn affine_design_table(
     py: Python<'_>,
     model: PyRef<'_, PyFittedModel>,
-    headers: Vec<String>,
     rows: PyRef<'_, PyEncodedTable>,
 ) -> PyResult<Py<PyDict>> {
     let model = Arc::clone(&model.model);
-    let dataset = rows.for_model(py, &headers, &model)?;
+    let dataset = rows.for_model(py, &model)?;
     let affine = detach_py_result(py, "affine_design_table", move || {
         affine_design_for_dataset(&model, dataset)
     })?;
@@ -1374,7 +1327,6 @@ const PREFERRED_PREDICTION_COLUMNS: &[&str] = &[
 #[pyfunction]
 fn select_topology_table(
     py: Python<'_>,
-    headers: Vec<String>,
     rows: PyRef<'_, PyEncodedTable>,
     formula: String,
     candidates_json: &str,
@@ -1383,8 +1335,7 @@ fn select_topology_table(
     config_json: String,
 ) -> PyResult<Py<PyDict>> {
     use gam_predict::topology_selection::{TopologySelectionRequest, select_topology};
-    rows.require_headers(&headers).map_err(py_value_error)?;
-    let dataset = rows.dataset.clone();
+    let dataset = &rows.dataset;
     let candidates = serde_json::from_str(candidates_json)
         .map_err(|err| py_value_error(format!("invalid topology candidate: {err}")))?;
     let score_kind =
@@ -1393,7 +1344,7 @@ fn select_topology_table(
         gam::solver::TopologySelectionScoreScale::from_name(score_scale).map_err(py_value_error)?;
     let (result, models, errors) = detach_py_result(py, "select_topology_table", move || {
         let selection = select_topology(
-            &dataset,
+            dataset,
             TopologySelectionRequest {
                 formula: &formula,
                 candidates,

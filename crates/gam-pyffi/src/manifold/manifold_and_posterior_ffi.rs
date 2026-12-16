@@ -803,11 +803,6 @@ fn postfit_standard_materialization_config(model: &FittedModel) -> Result<FitCon
     Ok(fit_config)
 }
 
-fn check_dataset_json_impl(model: &FittedModel, dataset: EncodedDataset) -> Result<String, String> {
-    let check = schema_check_encoded(&model, &dataset)?;
-    serde_json::to_string(&check).map_err(|err| format!("failed to serialize schema check: {err}"))
-}
-
 fn report_html_impl(model: &FittedModel) -> Result<String, String> {
     let mut report_input = saved_model_report_input(&model, "<in-memory>".to_string())?;
     report_input.notes.push(
@@ -1288,15 +1283,7 @@ fn string_records_from_rows(
                     headers.len()
                 ));
             }
-            // A typed Python frame marks categorical-dtype cells with a leading
-            // sentinel (forces factor inference at fit time, #1317/#1318). The
-            // saved schema stores clean level labels, so strip the marker here
-            // before the schema-guided encode matches a cell against a level.
-            let cleaned: Vec<&str> = row
-                .iter()
-                .map(|cell| gam::data::strip_categorical_sentinel(cell).0)
-                .collect();
-            Ok(StringRecord::from(cleaned))
+            Ok(StringRecord::from(row.as_slice()))
         })
         .collect()
 }

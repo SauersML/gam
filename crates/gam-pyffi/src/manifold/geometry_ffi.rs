@@ -363,21 +363,24 @@ fn extend_model_with_group_impl(
 }
 
 fn validate_formula_dataset_json_impl(
-    mut dataset: EncodedDataset,
+    dataset: &EncodedDataset,
     formula: String,
     config_json: Option<&str>,
 ) -> Result<String, String> {
     let mut fit_config = parse_fit_config(config_json)?;
+    let transformed;
+    let mut dataset = dataset;
     if fit_config.ctn_stage1.is_some() || fit_config.frozen_ctn.is_some() {
-        (dataset, fit_config) =
-            gam::inference::ctn::structural_inputs(&formula, &dataset, &fit_config)?;
+        (transformed, fit_config) =
+            gam::inference::ctn::structural_inputs(&formula, dataset, &fit_config)?;
+        dataset = &transformed;
     }
     // Structural-only: validate must NOT fit. The survival baseline-θ resolution
     // (a real BFGS-over-`fit_model` inner fit for location-scale / latent modes)
     // is skipped, so a non-converging baseline fit can no longer surface as a
     // validation error. Metadata (family / model_class / schema) is
     // unchanged by the baseline-θ optimization, so the payload is identical.
-    let materialized = materialize_structural(&formula, &dataset, &fit_config)?;
+    let materialized = materialize_structural(&formula, dataset, &fit_config)?;
     let (family_name, model_class) = request_metadata(&materialized.request);
     let response_column = response_column_name(&formula);
     let payload = ValidationPayload {
@@ -395,7 +398,7 @@ fn validate_formula_dataset_json_impl(
 
 fn predict_encoded_table_impl(
     model: &FittedModel,
-    source: EncodedDataset,
+    source: &EncodedDataset,
     mut options: PyPredictOptions,
 ) -> Result<TablePrediction, ModelFrameError> {
     let model_class = model.predict_model_class();
@@ -403,7 +406,7 @@ fn predict_encoded_table_impl(
     // supplies them (a study reads each row's own follow-up window, not the
     // whole training range) and at the model's default grid otherwise.
     options.time_grid = match options.time_grid {
-        None => default_survival_time_grid_from_model(model, &source)
+        None => default_survival_time_grid_from_model(model, source)
             .map_err(ModelFrameError::Other)?,
         Some(times) => {
             if !matches!(model_class, PredictModelClass::Survival) {
@@ -419,7 +422,7 @@ fn predict_encoded_table_impl(
             Some(times)
         }
     };
-    let dataset = project_to_model_schema(model, &source)?;
+    let dataset = project_to_model_schema(model, source)?;
     predict_dataset_with_options_impl(model, model_class, dataset, &options)
         .map_err(ModelFrameError::Other)
 }
@@ -977,7 +980,7 @@ fn predict_encoded_table_full_conformal_impl(
 ///
 /// Routes `predict(interval='conformal', training_data=...)` to a certified
 /// full-conformal set: the saved model carries only the frozen `p x p` penalty
-/// `Sλ`, and the labeled `(training_headers, training_rows)` — which must
+/// `Sλ`, and the labeled `training_rows` — which must
 /// contain the response column — supply the design and responses the set
 /// augments. Gaussian-identity, Bernoulli-logit, Poisson-log,
 /// negative-binomial-log and Gamma-log standard models are supported, with or
@@ -1000,20 +1003,18 @@ fn predict_encoded_table_full_conformal_impl(
 /// Raises `FormulaError` for ineligible models (prior weights — pointing to split
 /// conformal with `calibration=` — unsupported family, scan-routed, …) and
 /// `DataError` for a numerical failure.
-#[pyfunction(signature = (model, headers, rows, training_headers, training_rows, conformal_level=0.9))]
+#[pyfunction(signature = (model, rows, training_rows, conformal_level=0.9))]
 fn predict_table_full_conformal(
     py: Python<'_>,
     model: PyRef<'_, PyFittedModel>,
-    headers: Vec<String>,
     rows: PyRef<'_, PyEncodedTable>,
-    training_headers: Vec<String>,
     training_rows: PyRef<'_, PyEncodedTable>,
     conformal_level: f64,
 ) -> PyResult<PyObject> {
     use gam_predict::conformal_routes::FullConformalError;
     let model = Arc::clone(&model.model);
-    let dataset = rows.for_model(py, &headers, &model)?;
-    let training = training_rows.for_model(py, &training_headers, &model)?;
+    let dataset = rows.for_model(py, &model)?;
+    let training = training_rows.for_model(py, &model)?;
     let payload = detach_typed_py_result(
         py,
         "predict_table_full_conformal",
@@ -1036,14 +1037,13 @@ fn predict_table_full_conformal(
 fn generative_replicates<'py>(
     py: Python<'py>,
     model: PyRef<'_, PyFittedModel>,
-    headers: Vec<String>,
     rows: PyRef<'_, PyEncodedTable>,
     first_draw: usize,
     n_draws: usize,
     seed: u64,
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
     let model = Arc::clone(&model.model);
-    let dataset = rows.for_model(py, &headers, &model)?;
+    let dataset = rows.for_model(py, &model)?;
     let draws = detach_py_result(py, "generative_replicates", move || {
         generative_replicates_impl(&model, dataset, first_draw, n_draws, seed)
     })?;
@@ -1355,16 +1355,15 @@ fn model_partial_effect<'py>(
     Ok(out.unbind())
 }
 
-#[pyfunction(signature = (model, headers, rows, term = None))]
+#[pyfunction(signature = (model, rows, term = None))]
 fn model_variance_share(
     py: Python<'_>,
     model: PyRef<'_, PyFittedModel>,
-    headers: Vec<String>,
     rows: PyRef<'_, PyEncodedTable>,
     term: Option<String>,
 ) -> PyResult<Vec<(String, f64)>> {
     let model = Arc::clone(&model.model);
-    let dataset = rows.for_model(py, &headers, &model)?;
+    let dataset = rows.for_model(py, &model)?;
     detach_py_result(py, "model_variance_share", move || {
         model_variance_share_impl(&model, dataset, term)
     })
