@@ -11,7 +11,7 @@ pub(crate) use crate::estimate::EstimationError;
 pub(crate) use crate::estimate::reml::{FirthDenseOperator, FirthDesignFactor};
 
 pub(crate) use gam_linalg::faer_ndarray::{
-    FaerCholesky, FaerEigh, FaerLinalgError, FaerQr, FaerSymmetricFactor, array1_to_col_matmut,
+    FaerCholesky, FaerEigh, FaerQr, FaerSymmetricFactor, array1_to_col_matmut,
     fast_ab, fast_av, fast_av_into,
 };
 

@@ -70,7 +70,7 @@ fn try_build_spatial_term_log_kappa_derivative(
         // (`try_build_spatial_term_log_kappa_aniso_derivativeinfos`):
         // `spatial_term_uses_per_axis_psi` is true for every enrolled
         // measure-jet term, so this isotropic path only sees unenrolled
-        // terms (`measure_jet_enrolls_psi` = false), which expose no ψ bundle.
+        // terms (`measure_jet_psi_dim` = 0), which expose no ψ bundle.
         SmoothBasisSpec::MeasureJet { .. } => return Ok(None),
         SmoothBasisSpec::Matern {
             feature_cols,

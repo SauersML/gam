@@ -2376,9 +2376,6 @@ impl SpatialLogKappaCoords {
         let mut vals = Vec::new();
         let mut dims = Vec::new();
         for &term_idx in term_indices {
-            // Measure-jet: dial coordinates seeded directly from the term's
-            // realized (α, τ[, s]); the −ln(length_scale) convention below is
-            // κ-semantics and never applies to dials.
             if let Some(mj) = measure_jet_term_spec(spec, term_idx) {
                 let seed = measure_jet_psi_seed(mj);
                 dims.push(seed.len());
@@ -2512,26 +2509,15 @@ impl SpatialLogKappaCoords {
         let mut cursor = 0;
         for (slot, &term_idx) in term_indices.iter().enumerate() {
             let d = dims_per_term[slot];
-            // Measure-jet: per-coordinate dial boxes, never the κ-window
-            // geometry (`-ln(length_scale)` is not this term's chart, and that
-            // window would reject legitimate dial values outright). The
-            // design-moving `ln ℓ` dial still gets a DATA-derived window — its
-            // own node-spacing floor and node-diameter ceiling — because it is a
-            // length in the chart the basis is realized in (gam#2750).
+            // A measure-jet term has windows of its own (#2750).
             if measure_jet_term_spec(spec, term_idx).is_some() {
-                let term = spec
-                    .smooth_terms
-                    .get(term_idx)
-                    .expect("measure_jet_term_spec resolved this index");
-                let bounds = measure_jet_psi_bound_values(
-                    data,
-                    &term.basis,
-                    matches!(end, AnisoBoundEnd::Upper),
-                )?;
-                for (offset, bound) in bounds.into_iter().enumerate() {
-                    if offset < d {
-                        values[cursor + offset] = bound;
-                    }
+                let windows = measure_jet_psi_windows(data, &spec.smooth_terms[term_idx].basis)?;
+                let mut slots = values.slice_mut(s![cursor..cursor + d]);
+                for (value, (lower, upper)) in slots.iter_mut().zip(windows) {
+                    *value = match end {
+                        AnisoBoundEnd::Lower => lower,
+                        AnisoBoundEnd::Upper => upper,
+                    };
                 }
                 cursor += d;
                 continue;
@@ -2829,7 +2815,7 @@ pub fn center_aniso_log_scales(eta: &[f64]) -> Vec<f64> {
 /// hyperparameter vector.
 pub fn spatial_term_uses_per_axis_psi(resolvedspec: &TermCollectionSpec, term_idx: usize) -> bool {
     if let Some(mj) = measure_jet_term_spec(resolvedspec, term_idx) {
-        return measure_jet_enrolls_psi(mj);
+        return measure_jet_psi_dim(mj) > 0;
     }
     let Some(d) = get_spatial_feature_dim(resolvedspec, term_idx) else {
         return false;
@@ -3002,10 +2988,8 @@ pub fn spatial_term_supports_hyper_optimization(
         return !matern.length_scale.is_fixed();
     }
 
-    // Measure-jet geometry dials are outer ψ coordinates; enrollment is
-    // owned by `measure_jet_enrolls_psi`.
     if let Some(mj) = measure_jet_term_spec(spec, term_idx) {
-        return measure_jet_enrolls_psi(mj);
+        return measure_jet_psi_dim(mj) > 0;
     }
 
     // Constant-curvature smooths always enroll (#944 stage 3): κ̂ is the headline

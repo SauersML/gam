@@ -149,24 +149,12 @@ fn measure_jet_reml_selects_the_representer_range_by_default_2761() {
         let SmoothBasisSpec::MeasureJet { spec, .. } = &terms.smooth_terms[0].basis else {
             panic!("expected a measure-jet smooth for '{body}'");
         };
-        // Read through the SAME accessors the outer engine's θ-layout uses,
-        // so a default that stops reaching ψ enrollment fails here too.
-        let learns = crate::smooth::measure_jet_learns_length_scale(spec);
-        assert_eq!(
-            spec.learn_length_scale, learns,
-            "'{body}': the ψ accessor and the spec field must not disagree"
-        );
         assert_eq!(
             crate::smooth::measure_jet_psi_dim(spec),
-            usize::from(learns),
-            "'{body}': single-scale ψ dimension is exactly the ℓ coordinate"
+            usize::from(spec.learn_length_scale),
+            "'{body}': the range is the only coordinate of a single-scale term"
         );
-        assert_eq!(
-            crate::smooth::measure_jet_enrolls_psi(spec),
-            learns,
-            "'{body}': single-scale enrollment is exactly the ℓ coordinate"
-        );
-        learns
+        spec.learn_length_scale
     };
 
     assert!(

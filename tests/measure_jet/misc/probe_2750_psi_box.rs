@@ -1,7 +1,7 @@
 //! #2750 probe — the outer ψ box the `ln ℓ` search is given, against the box
 //! the term's own geometry defines.
 //!
-//! `measure_jet_psi_bound_values` hands every measure-jet ψ coordinate the same
+//! `measure_jet_psi_windows` hands every measure-jet ψ coordinate the same
 //! kind of box: a chosen absolute interval. For the two PENALTY dials (`α`,
 //! `ln τ`) that is right — they are dimensionless and no geometry bounds them.
 //! For `ln ℓ` it is not: `ℓ` is a LENGTH in the chart the basis is realized in,
