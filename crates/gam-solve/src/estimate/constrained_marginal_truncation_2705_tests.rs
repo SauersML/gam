@@ -11,10 +11,9 @@
 //! the ρ-marginal one. Along a coordinate the constraint pins, `(GΔGᵀ)_ii`
 //! cancels `Σ_ii` to the last digit, so the residue `(Vp − Σ)_ii` — a
 //! second-order, legitimately sign-indefinite increment — becomes the entire
-//! published variance and can be negative. The repair first truncated `Vp` at
-//! its own lift; gam#3229 then replaced that with the θ-mixture of truncated
-//! node laws (`crate::constrained_posterior::SmoothingMixture`), each node
-//! truncated at its own width in the sum-of-Grams form pinned below.
+//! published variance and can be negative. The truncation belongs on `Vp`, with
+//! its own lift and its own orthant moments
+//! ([`ConstrainedPosteriorGeometry::truncated_covariance_at`]).
 //!
 //! **(2) The subtraction itself has no digits left on a pinned coordinate.**
 //! `Σ − GΔGᵀ` is a cancellation whose residue carries a sign. `Δ` is a cubature
@@ -224,16 +223,13 @@ fn marginal_covariance_truncated_at_itself_is_a_valid_covariance_2705() {
     );
 }
 
-/// A geometry whose moments were DECLINED never truncated the conditional
-/// covariance, and it cannot carry the smoothing-corrected θ-mixture either
-/// (gam#3229): the mixture is a mixture of ambient truncations, and a declined
-/// posterior has no ambient law to truncate. The optimizer then publishes the
-/// marginal untruncated, as the conditional covariance is.
+/// A posterior whose moments were declined has no ambient law, so it has none at a wider
+/// ambient covariance either: the optimizer publishes that marginal untruncated, as it does the
+/// conditional covariance.
 #[test]
-fn a_declined_geometry_carries_no_smoothing_mixture_3229() {
-    let constraints = pinning_constraints();
-    let mut geometry = ConstrainedPosteriorGeometry::with_decline(
-        constraints.clone(),
+fn a_declined_posterior_has_no_law_at_another_ambient_covariance_2705() {
+    let geometry = ConstrainedPosteriorGeometry::with_decline(
+        pinning_constraints(),
         array![0.0_f64, 0.5],
         ConePosteriorMomentDecline {
             ambient_precision_failure: "probe: the ambient route declined".to_string(),
@@ -244,31 +240,22 @@ fn a_declined_geometry_carries_no_smoothing_mixture_3229() {
             boundary_approximation_refusal: None,
         },
     );
-    let precision = array![[25.0_f64, 0.0], [0.0, 11.0]];
-    let center = array![0.1_f64, 0.5];
-    let precision_center = precision.dot(&center);
-    let roots = [array![[1.0_f64, 0.0]]];
-    let mixture = crate::constrained_posterior::SmoothingMixture::build(
-        crate::constrained_posterior::SmoothingMixtureInputs {
-            center: center.view(),
-            precision_center: precision_center.view(),
-            covariance_scale: 1.0,
-            drift_roots: &roots,
-            rho_covariance: array![[0.2_f64]].view(),
-            constraints: &constraints,
-        },
-        |weights| {
-            crate::constrained_posterior::DenseNodePrecision::factor(
-                precision.view(),
-                &roots,
-                weights,
-            )
-        },
-    )
-    .expect("a two-coefficient mixture builds");
     let refusal = geometry
-        .set_smoothing_mixture(mixture)
-        .expect_err("a declined geometry has no ambient law to mix");
-    assert!(refusal.contains("no ambient moments"), "{refusal}");
-    assert!(geometry.smoothing_mixture().is_none());
+        .truncated_covariance_at(&conditional_covariance())
+        .expect_err("a declined posterior has no centre to truncate about");
+    assert!(refusal.contains("moments were declined"), "{refusal}");
+}
+
+/// A constraint too far away to matter leaves every ambient covariance as it is, so a fit with
+/// a slack constraint publishes the corrected covariance of the fit without it.
+#[test]
+fn a_slack_constraint_leaves_the_corrected_covariance_alone() {
+    let ambient = &conditional_covariance() + &smoothing_increment();
+    let geometry = ConstrainedPosteriorGeometry::with_moments(
+        pinning_constraints(),
+        array![40.0_f64, 0.5],
+        array![40.0_f64, 0.5],
+        None,
+    );
+    assert_eq!(geometry.truncated_covariance_at(&ambient), Ok(ambient));
 }

@@ -342,23 +342,6 @@ fn constraint_normals(
     Ok(qs.dot(&solved) * dispersion.covariance_scale)
 }
 
-/// The covariance of `posterior`, `ambient` being that of the Gaussian it moves. It is
-/// a sum of Grams, so a pinned coordinate's variance is a sum of squares and not a
-/// cancellation (#2705).
-fn constrained_covariance(
-    posterior: &ConstrainedPosteriorGeometry,
-    ambient: &Array2<f64>,
-) -> Result<Array2<f64>, EstimationError> {
-    match posterior.correction().map_err(failed)? {
-        Some(correction) => correction
-            .truncated_covariance_psd(ambient, &posterior.constraints)
-            .map_err(|reason| {
-                failed(format!("constrained posterior covariance is not a covariance: {reason}"))
-            }),
-        None => Ok(ambient.clone()),
-    }
-}
-
 /// The coefficient covariances and the smoothing correction of one fit.
 #[derive(Default)]
 pub(super) struct CoefficientCovariance {
@@ -438,7 +421,7 @@ impl CoefficientCovariance {
             .flatten();
         let mut unconstrained = None;
         if let Some(posterior) = posterior {
-            let moved = constrained_covariance(posterior, &conditional)?;
+            let moved = posterior.covariance(&conditional).map_err(failed)?;
             unconstrained = Some(std::mem::replace(&mut conditional, moved));
         }
         // `H` is positive definite, so a zero variance is a defect, unless the
@@ -564,9 +547,7 @@ impl CoefficientCovariance {
             constrained.map_or(conditional, |(_, unconstrained)| unconstrained) + correction;
         gam_linalg::matrix::symmetrize_in_place(&mut corrected);
         if let Some((posterior, _)) = constrained {
-            let normals = corrected.dot(&posterior.constraints.a.t());
-            let marginal = posterior.under(normals.view()).map_err(failed)?;
-            corrected = constrained_covariance(&marginal, &corrected)?;
+            corrected = posterior.truncated_covariance_at(&corrected).map_err(failed)?;
         }
         se_from_covariance(&corrected).map_err(|error| {
             failed(format!(

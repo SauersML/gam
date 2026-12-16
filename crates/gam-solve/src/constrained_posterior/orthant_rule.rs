@@ -171,13 +171,12 @@ fn draw_interval(
 
 /// First two moments of `u ~ N(mean, covariance)` restricted to the box
 /// `0 ≤ u ≤ upper`, where `upper_i = f64::INFINITY` makes coordinate `i` the
-/// half-line the orthant is built from, certified to `accuracy`. One dimension
-/// has the closed form and is evaluated exactly.
+/// half-line the orthant is built from. One dimension has the closed form and is
+/// evaluated exactly.
 pub(super) fn box_truncated_moments(
     mean: &Array1<f64>,
     upper: &[f64],
     covariance: &Array2<f64>,
-    accuracy: MomentAccuracy,
 ) -> Result<(Array1<f64>, Array2<f64>), String> {
     let q = mean.len();
     if covariance.nrows() != q || covariance.ncols() != q {
@@ -201,43 +200,9 @@ pub(super) fn box_truncated_moments(
     if q == 1 {
         return scalar_truncated_moments(mean[0], covariance[[0, 0]], upper[0]);
     }
-    let rule = OrthantRule::new(mean, upper, covariance, 0, accuracy)?;
+    let rule = OrthantRule::new(mean, upper, covariance)?;
     let certified = certified_orthant_moments(&rule, covariance)?;
     Ok((certified.mean, certified.covariance))
-}
-
-/// What a set of truncated moments is certified to.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct MomentAccuracy {
-    /// Largest admitted replicate standard error of a moment entry, in the
-    /// pre-truncation metric `sd_i = sqrt(W_ii)`.
-    pub(super) standard_error: f64,
-    /// Which block of lattice shifts the replicates run. Laws whose errors are
-    /// averaged take different streams, so the errors are independent.
-    pub(super) stream: usize,
-    /// Independently shifted lattices the standard error is read from.
-    pub(super) replicates: usize,
-}
-
-impl MomentAccuracy {
-    /// One law, published on its own: `averaged(0, 1)`.
-    pub(super) const SINGLE: Self = Self {
-        standard_error: ORTHANT_MOMENT_RELATIVE_TOLERANCE,
-        stream: 0,
-        replicates: ORTHANT_MOMENT_REPLICATES,
-    };
-
-    /// Law `index` of `count` whose equally weighted average is what is
-    /// published. The average of `count` independent errors of standard error
-    /// `e` has standard error `e/√count`, so each law is certified to `√count`
-    /// times what the average has to meet.
-    pub(super) fn averaged(index: usize, count: usize) -> Self {
-        Self {
-            standard_error: ORTHANT_MOMENT_RELATIVE_TOLERANCE * (count as f64).sqrt(),
-            stream: index,
-            ..Self::SINGLE
-        }
-    }
 }
 
 /// The moments a certified run of the orthant rule delivers.
@@ -249,7 +214,7 @@ pub(super) struct CertifiedOrthantMoments {
 }
 
 /// Run `rule` on every replicate lattice until the replicate standard error of
-/// every moment entry is within the accuracy the rule was built for.
+/// every moment entry is within [`ORTHANT_MOMENT_RELATIVE_TOLERANCE`].
 ///
 /// The replicates run in parallel and each is accumulated sequentially, so the
 /// result does not depend on the thread count.
@@ -267,7 +232,7 @@ pub(super) fn certified_orthant_moments(
     covariance: &Array2<f64>,
 ) -> Result<CertifiedOrthantMoments, String> {
     let q = rule.dimension();
-    let standard_error = rule.accuracy.standard_error;
+    let standard_error = ORTHANT_MOMENT_RELATIVE_TOLERANCE;
     if covariance.dim() != (q, q) {
         return Err(format!(
             "orthant certificate: the rule has {q} coordinates but the covariance is {:?}",
@@ -1027,8 +992,8 @@ fn saddle_point_tilt(
 /// Nodes come from a tent-periodized Kronecker lattice. Replicate `r` is the
 /// same lattice under a shift of its own ([`lattice_shift`]), so the replicates
 /// are distinct equidistributed point sets whose spread measures the estimator's
-/// error. The whole rule is a function of the face geometry and the accuracy
-/// alone and regenerates identically wherever it is evaluated.
+/// error. The whole rule is a function of the face geometry alone and regenerates
+/// identically wherever it is evaluated.
 pub(super) struct OrthantRule {
     nodes: NodeLaw,
     /// `q + tangent_dimension` lattice generators.
@@ -1036,7 +1001,6 @@ pub(super) struct OrthantRule {
     /// shifts of the same length, one per replicate.
     shifts: Vec<Vec<f64>>,
     tangent_dimension: usize,
-    accuracy: MomentAccuracy,
 }
 
 /// The law whose nodes a rule makes.
@@ -1174,8 +1138,17 @@ impl OrthantRule {
         mean: &Array1<f64>,
         upper: &[f64],
         covariance: &Array2<f64>,
+    ) -> Result<Self, String> {
+        Self::with_tangent(mean, upper, covariance, 0, ORTHANT_MOMENT_REPLICATES)
+    }
+
+    /// The rule with independent standard normals beside the truncated coordinates.
+    pub(super) fn with_tangent(
+        mean: &Array1<f64>,
+        upper: &[f64],
+        covariance: &Array2<f64>,
         tangent_dimension: usize,
-        accuracy: MomentAccuracy,
+        replicates: usize,
     ) -> Result<Self, String> {
         let q = mean.len();
         if q == 0 {
@@ -1195,31 +1168,29 @@ impl OrthantRule {
         }
         let tilt = tilt.unwrap_or_else(|| Array1::zeros(q));
         let nodes = NodeLaw::Truncated(TiltedFace { face, tilt, tilt_status });
-        Ok(Self::over(nodes, q, tangent_dimension, accuracy))
+        Ok(Self::over(nodes, q, tangent_dimension, replicates))
     }
 
     /// The rule of a Gaussian moved to its nearest feasible point.
     pub(super) fn projected(face: ProjectedFace) -> Self {
         let q = face.dimension();
-        Self::over(NodeLaw::Projected(face), q, 0, MomentAccuracy::SINGLE)
+        Self::over(NodeLaw::Projected(face), q, 0, ORTHANT_MOMENT_REPLICATES)
     }
 
     fn over(
         nodes: NodeLaw,
         coordinates: usize,
         tangent_dimension: usize,
-        accuracy: MomentAccuracy,
+        replicates: usize,
     ) -> Self {
         let dimension = coordinates + tangent_dimension;
-        let first_replicate = accuracy.stream * accuracy.replicates;
         Self {
             nodes,
             generator: kronecker_generator(dimension),
-            shifts: (first_replicate..first_replicate + accuracy.replicates)
+            shifts: (0..replicates)
                 .map(|replicate| lattice_shift(replicate, dimension))
                 .collect(),
             tangent_dimension,
-            accuracy,
         }
     }
 
@@ -1304,10 +1275,10 @@ impl OrthantRule {
         };
         format!(
             "the moments of a {}-dimensional constraint face did not reach the certified \
-             accuracy: the replicate standard error {error:.3e} still exceeds {:.1e} at {nodes} \
+             accuracy: the replicate standard error {error:.3e} still exceeds \
+             {ORTHANT_MOMENT_RELATIVE_TOLERANCE:.1e} at {nodes} \
              cubature nodes over {} replicate lattices{difficulty}",
             self.dimension(),
-            self.accuracy.standard_error,
             self.replicates()
         )
     }

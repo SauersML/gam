@@ -163,16 +163,9 @@ use serde::{Deserialize, Serialize};
 
 mod boundary_mode;
 pub use boundary_mode::{BoundaryModeApproximation, BoundaryModeCertificate, BoundaryModeRefusal};
-mod smoothing_mixture;
-pub use smoothing_mixture::{
-    DenseNodePrecision, NodePrecision, NodeSolve, NodeTruncation, SmoothingMixture,
-    SmoothingMixtureInputs, drift_root,
-};
 mod orthant_rule;
 mod projected_face;
-use orthant_rule::{
-    MomentAccuracy, OrthantRule, box_truncated_moments, certified_orthant_moments,
-};
+use orthant_rule::{OrthantRule, box_truncated_moments, certified_orthant_moments};
 use projected_face::{HeldRows, ProjectedFace};
 mod projection;
 pub use projection::ConstrainedProjectionLaw;
@@ -358,21 +351,6 @@ impl ConstrainedPosteriorCorrection {
         covariance: &Array2<f64>,
         constraints: &LinearInequalityConstraints,
     ) -> Result<Array2<f64>, String> {
-        self.truncated_covariance_certified_to(
-            covariance,
-            constraints,
-            ORTHANT_MOMENT_RELATIVE_TOLERANCE,
-        )
-    }
-
-    /// [`Self::truncated_covariance_psd`] for a correction whose moments are
-    /// certified to `standard_error`.
-    fn truncated_covariance_certified_to(
-        &self,
-        covariance: &Array2<f64>,
-        constraints: &LinearInequalityConstraints,
-        standard_error: f64,
-    ) -> Result<Array2<f64>, String> {
         use gam_linalg::faer_ndarray::{FaerCholesky, FaerEigh};
 
         let p = covariance.nrows();
@@ -427,12 +405,13 @@ impl ConstrainedPosteriorCorrection {
         let (eigenvalues, eigenvectors) = truncated_normal
             .eigh(faer::Side::Lower)
             .map_err(|error| format!("truncated constraint-normal covariance eigendecomposition: {error:?}"))?;
-        // The cubature certifies `Δ` to `standard_error` relative to the PRE-TRUNCATION scale, so that same band — carried on
+        // The cubature certifies `Δ` relative to the PRE-TRUNCATION scale, so that same band — carried on
         // the largest pre-truncation variance, times the face dimension the
         // certificate is stated over — is the resolution at which an eigenvalue
         // of `C = W − Δ` can be called negative.
         let pre_truncation_scale = (0..q).fold(0.0_f64, |worst, index| worst.max(w[[index, index]]));
-        let negative_floor = -standard_error * (q as f64) * pre_truncation_scale;
+        let negative_floor =
+            -ORTHANT_MOMENT_RELATIVE_TOLERANCE * (q as f64) * pre_truncation_scale;
         let mut normal_factor = Array2::<f64>::zeros((q, q));
         for index in 0..q {
             let eigenvalue = eigenvalues[index];
@@ -755,15 +734,6 @@ pub struct ConstrainedPosteriorGeometry {
     /// One coefficient unit of the solve, in the units of `mode`.
     #[serde(default = "unscaled")]
     coefficient_unit: f64,
-    /// The smoothing-corrected posterior of this constrained fit: the θ-mixture
-    /// of its node laws (gam#3229, payload v41). The fit's smoothing-corrected
-    /// covariance is this mixture's covariance and a predictor's
-    /// smoothing-corrected law is this mixture, so the two are one object.
-    /// `None` when the fit selected no smoothing coordinate, when its moments
-    /// are not the ambient truncation this mixture is built on, or when the
-    /// correction is absent for a typed reason.
-    #[serde(default)]
-    smoothing_mixture: Option<SmoothingMixture>,
 }
 
 fn unscaled() -> f64 {
@@ -782,30 +752,6 @@ impl ConstrainedPosteriorGeometry {
         crate::active_set::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL * self.coefficient_unit
     }
 
-    /// The smoothing-corrected θ-mixture this fit publishes, if any (gam#3229).
-    pub fn smoothing_mixture(&self) -> Option<&SmoothingMixture> {
-        self.smoothing_mixture.as_ref()
-    }
-
-    /// Attach the smoothing-corrected θ-mixture. Only a law with ambient moments
-    /// has one: a declined or boundary-mode posterior is not a truncation of an
-    /// ambient Gaussian, so it cannot carry a mixture of such truncations.
-    pub fn set_smoothing_mixture(&mut self, mixture: SmoothingMixture) -> Result<(), String> {
-        if !matches!(
-            self.moment_status,
-            ConstrainedPosteriorMomentStatus::Available
-        ) {
-            return Err(
-                "a smoothing mixture is a mixture of ambient truncations, and this constrained \
-                 posterior has no ambient moments"
-                    .to_string(),
-            );
-        }
-        mixture.validate_for_dimension(self.mode.len())?;
-        self.smoothing_mixture = Some(mixture);
-        Ok(())
-    }
-
     /// The posterior of [`ConstraintLaw::Projected`], with the correction
     /// [`projected_posterior_correction`] gives.
     pub fn projected(
@@ -818,20 +764,6 @@ impl ConstrainedPosteriorGeometry {
             law: ConstraintLaw::Projected,
             ..Self::with_moments(constraints, mode, unconstrained_center, correction)
         }
-    }
-
-    /// The projected posterior with the same centre and constraints and another
-    /// covariance `Σ`, of which `normals` is `ΣAᵀ`.
-    pub fn under(&self, normals: ArrayView2<'_, f64>) -> Result<Self, String> {
-        let center = self.unconstrained_center()?;
-        let correction =
-            projected_posterior_correction(normals, center, &self.mode, &self.constraints)?;
-        Ok(Self::projected(
-            self.constraints.clone(),
-            self.mode.clone(),
-            center.clone(),
-            correction,
-        ))
     }
 
     /// The posterior of [`ConstraintLaw::Truncated`].
@@ -850,7 +782,6 @@ impl ConstrainedPosteriorGeometry {
             moment_status: ConstrainedPosteriorMomentStatus::Available,
             mode_log_likelihood: None,
             coefficient_unit: 1.0,
-            smoothing_mixture: None,
         }
     }
 
@@ -868,7 +799,6 @@ impl ConstrainedPosteriorGeometry {
             moment_status: ConstrainedPosteriorMomentStatus::Declined(decline),
             mode_log_likelihood: None,
             coefficient_unit: 1.0,
-            smoothing_mixture: None,
         }
     }
 
@@ -893,7 +823,6 @@ impl ConstrainedPosteriorGeometry {
             },
             mode_log_likelihood: None,
             coefficient_unit: 1.0,
-            smoothing_mixture: None,
         }
     }
 
@@ -962,9 +891,6 @@ impl ConstrainedPosteriorGeometry {
                 *limit *= scale;
             }
         }
-        if let Some(mixture) = self.smoothing_mixture.as_mut() {
-            mixture.rescale(scale, locate);
-        }
     }
 
     /// The same posterior for the coefficients of the original columns, from the one
@@ -977,9 +903,6 @@ impl ConstrainedPosteriorGeometry {
         }
         if let Some(correction) = self.correction.as_mut() {
             correction.lift = conditioning.left_multiply_by_m(&correction.lift);
-        }
-        if let Some(mixture) = self.smoothing_mixture.as_mut() {
-            mixture.rebase(conditioning);
         }
     }
 
@@ -1030,6 +953,48 @@ impl ConstrainedPosteriorGeometry {
             .correction()?
             .map(|correction| correction.posterior_mean(center))
             .unwrap_or_else(|| center.clone()))
+    }
+
+    /// The covariance of this posterior, `ambient` being that of its Gaussian. It is a sum
+    /// of Grams, so the variance of a coordinate the constraints pin is a sum of squares and
+    /// not a cancellation (#2705).
+    pub fn covariance(&self, ambient: &Array2<f64>) -> Result<Array2<f64>, String> {
+        match self.correction()? {
+            Some(correction) => correction.truncated_covariance_psd(ambient, &self.constraints),
+            None => Ok(ambient.clone()),
+        }
+    }
+
+    /// This posterior with another covariance `Σ` of its Gaussian, of which `normals` is
+    /// `ΣAᵀ`. A fit's smoothing-corrected law is the one at `Vb + J·V_ρ·Jᵀ`, so a constraint
+    /// too far away to matter leaves the correction of an unconstrained fit.
+    ///
+    /// The moments are taken again, because a lift derived from another covariance is not a
+    /// projector for this one (#2705).
+    pub fn under(&self, normals: ArrayView2<'_, f64>) -> Result<Self, String> {
+        let center = self.unconstrained_center()?;
+        let correction = match self.law {
+            ConstraintLaw::Truncated => {
+                constrained_posterior_correction(normals, center, &self.constraints)?
+            }
+            ConstraintLaw::Projected => {
+                projected_posterior_correction(normals, center, &self.mode, &self.constraints)?
+            }
+        };
+        Ok(Self {
+            correction,
+            ..self.clone()
+        })
+    }
+
+    /// [`Self::under`] for a covariance held as a matrix.
+    pub fn at_ambient_covariance(&self, ambient: &Array2<f64>) -> Result<Self, String> {
+        self.under(ambient.dot(&self.constraints.a.t()).view())
+    }
+
+    /// The covariance of [`Self::at_ambient_covariance`].
+    pub fn truncated_covariance_at(&self, ambient: &Array2<f64>) -> Result<Array2<f64>, String> {
+        self.at_ambient_covariance(ambient)?.covariance(ambient)
     }
 
     pub fn validate_for_dimension(&self, dimension: usize) -> Result<(), String> {
@@ -1169,18 +1134,6 @@ impl ConstrainedPosteriorGeometry {
                 ));
             }
         }
-        if let Some(mixture) = self.smoothing_mixture.as_ref() {
-            if !matches!(
-                self.moment_status,
-                ConstrainedPosteriorMomentStatus::Available
-            ) {
-                return Err(
-                    "a constrained posterior without ambient moments carries a smoothing mixture"
-                        .to_string(),
-                );
-            }
-            mixture.validate_for_dimension(dimension)?;
-        }
         Ok(())
     }
 }
@@ -1250,12 +1203,12 @@ impl ConstrainedPosteriorJointRule {
             ));
         }
         Ok(Self {
-            rule: OrthantRule::new(
+            rule: OrthantRule::with_tangent(
                 normal_center,
                 upper_limits,
                 normal_covariance,
                 tangent_dimension,
-                MomentAccuracy { replicates: JOINT_RULE_REPLICATES, ..MomentAccuracy::SINGLE },
+                JOINT_RULE_REPLICATES,
             )?,
         })
     }
@@ -1421,31 +1374,12 @@ pub fn constrained_posterior_correction(
     unconstrained_center: &Array1<f64>,
     constraints: &LinearInequalityConstraints,
 ) -> Result<Option<ConstrainedPosteriorCorrection>, String> {
-    constrained_posterior_correction_certified_to(
-        sigma_times_constraint_transpose,
-        unconstrained_center,
-        constraints,
-        MomentAccuracy::SINGLE,
-    )
-}
-
-/// [`constrained_posterior_correction`] with the accuracy its moments are
-/// certified to, for a law that is one component of a published average.
-fn constrained_posterior_correction_certified_to(
-    sigma_times_constraint_transpose: ArrayView2<'_, f64>,
-    unconstrained_center: &Array1<f64>,
-    constraints: &LinearInequalityConstraints,
-    accuracy: MomentAccuracy,
-) -> Result<Option<ConstrainedPosteriorCorrection>, String> {
     correction_on_retained_face(
         sigma_times_constraint_transpose,
         unconstrained_center,
         unconstrained_center,
         constraints,
-        accuracy,
-        |face, normal_center, _| {
-            box_truncated_moments(normal_center, &face.upper, &face.w, accuracy)
-        },
+        |face, normal_center, _| box_truncated_moments(normal_center, &face.upper, &face.w),
     )
 }
 
@@ -1466,7 +1400,6 @@ pub fn projected_posterior_correction(
         unconstrained_center,
         mode,
         constraints,
-        MomentAccuracy::SINGLE,
         |face, _, candidates| {
             let projected =
                 ProjectedFace::new(candidates, &face.rows, unconstrained_center, constraints)?;
@@ -1483,7 +1416,6 @@ fn correction_on_retained_face(
     unconstrained_center: &Array1<f64>,
     location: &Array1<f64>,
     constraints: &LinearInequalityConstraints,
-    accuracy: MomentAccuracy,
     moments: impl Fn(
         &RetainedFace,
         &Array1<f64>,
@@ -1660,7 +1592,7 @@ fn correction_on_retained_face(
 
         let mut removed = &face.w - &normal_covariance;
         gam_linalg::matrix::symmetrize_in_place(&mut removed);
-        certify_removed_variance(&removed, &face.w, accuracy.standard_error)?;
+        certify_removed_variance(&removed, &face.w)?;
 
         if !excluded.is_empty() {
             // The walk ran, so the reported truncation is carried by a SUBSET
@@ -2250,15 +2182,11 @@ fn cholesky_solve_right(factor: &Array2<f64>, b: &Array2<f64>) -> Result<Array2<
 /// there was). Either failure means the cubature returned something that is not
 /// the moment of a distribution, which is a numerical failure and not a number
 /// to report.
-fn certify_removed_variance(
-    removed: &Array2<f64>,
-    w: &Array2<f64>,
-    standard_error: f64,
-) -> Result<(), String> {
+fn certify_removed_variance(removed: &Array2<f64>, w: &Array2<f64>) -> Result<(), String> {
     let q = removed.nrows();
     // Scale-free bound: both `Δ` and `W − Δ = Cov[u]` are checked against the
     // cubature's own accuracy in the pre-truncation metric.
-    let slack = standard_error * (q as f64);
+    let slack = ORTHANT_MOMENT_RELATIVE_TOLERANCE * (q as f64);
     for i in 0..q {
         let scale = w[[i, i]];
         if removed[[i, i]] < -slack * scale {
@@ -2525,7 +2453,6 @@ mod tests {
             moment_status: ConstrainedPosteriorMomentStatus::Available,
             mode_log_likelihood: None,
             coefficient_unit: 1.0,
-            smoothing_mixture: None,
         };
         let (lower, upper) = equal_tailed_interval(
             &covariance,
@@ -2584,7 +2511,6 @@ mod tests {
                 moment_status: ConstrainedPosteriorMomentStatus::Available,
                 mode_log_likelihood: None,
                 coefficient_unit: 1.0,
-                smoothing_mixture: None,
             };
             let (lower, upper) = equal_tailed_interval(
                 &covariance,
@@ -2676,7 +2602,6 @@ mod tests {
             moment_status: ConstrainedPosteriorMomentStatus::Available,
             mode_log_likelihood: None,
             coefficient_unit: 1.0,
-            smoothing_mixture: None,
         };
         let contrasts = array![
             [1.0, 0.0, 0.0],
@@ -3328,7 +3253,7 @@ mod tests {
         let mean = array![-0.5, 0.25, -1.5];
         let covariance = array![[2.0, 0.0, 0.0], [0.0, 0.5, 0.0], [0.0, 0.0, 1.0]];
         let (moment_mean, moment_covariance) =
-            box_truncated_moments(&mean, &vec![f64::INFINITY; mean.len()], &covariance, MomentAccuracy::SINGLE)
+            box_truncated_moments(&mean, &vec![f64::INFINITY; mean.len()], &covariance)
                 .expect("independent orthant");
         for i in 0..3 {
             let (exact_mean, exact_variance) =
@@ -3847,7 +3772,7 @@ mod tests {
         let covariance = Array2::from_diag(&array![1.0, 0.5, 2.0]);
         let upper = vec![1.5, 0.8, f64::INFINITY];
         let (cubature_mean, cubature_covariance) =
-            box_truncated_moments(&mean, &upper, &covariance, MomentAccuracy::SINGLE).expect("box moments");
+            box_truncated_moments(&mean, &upper, &covariance).expect("box moments");
         for i in 0..mean.len() {
             let (reference_mean, reference_variance) =
                 scalar_truncated_moments(mean[i], covariance[[i, i]], upper[i])
@@ -3909,7 +3834,7 @@ mod tests {
         let mean = array![depth, depth];
         let covariance = Array2::<f64>::eye(2);
         let upper = vec![2.0, 2.0];
-        let (cubature_mean, cubature_covariance) = box_truncated_moments(&mean, &upper, &covariance, MomentAccuracy::SINGLE)
+        let (cubature_mean, cubature_covariance) = box_truncated_moments(&mean, &upper, &covariance)
             .expect("a slab deep in a tail still carries mass");
         let (reference_mean, reference_variance) = quadrature_box_moments(depth, 1.0, 2.0);
         // The density rises across the whole slab, so the mean sits near the far
@@ -4085,7 +4010,6 @@ mod tests {
             moment_status: ConstrainedPosteriorMomentStatus::Available,
             mode_log_likelihood: None,
             coefficient_unit: 1.0,
-            smoothing_mixture: None,
         };
         let (low, high) = equal_tailed_interval(
             &covariance,

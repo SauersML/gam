@@ -46,6 +46,7 @@ use gam_models::survival::{
 use gam_models::wiggle::{buildwiggle_block_input_from_orders, split_wiggle_penalty_orders};
 use gam_problem::types::{LikelihoodSpec, ResponseFamily};
 use gam_runtime::resource::{MemoryGovernor, ResourcePolicy, rows_for_target_bytes};
+use gam_solve::constrained_posterior::ConstraintLaw;
 use gam_solve::estimate::validate_all_finite;
 use gam_terms::smooth::build_term_collection_design;
 use gam_terms::smooth::{LinearCoefficientGeometry, weighted_blockwise_penalty_sum};
@@ -448,11 +449,17 @@ pub(crate) fn laplace_gaussian_fallback(
         }
     };
 
-    // `validate_nuts_config` above guarantees `n_samples >= 4`, so the draw
-    // grid is always non-empty and densely filled — no `.max(1)` clamping or
-    // bounds guard is needed.
-    let n_total = cfg.n_samples.saturating_mul(NUTS_CHAINS);
-    let mut samples = Array2::<f64>::zeros((n_total, p));
+    Ok(independent_draws(gaussian_draws(&mode, &factor, cfg), factor.covariance_source()))
+}
+
+/// Draws of `center + δ`, one a row, with `δ` from `factor`.
+fn gaussian_draws(
+    center: &Array1<f64>,
+    factor: &LaplaceDrawFactor,
+    cfg: &NutsConfig,
+) -> Array2<f64> {
+    let p = center.len();
+    let mut samples = Array2::<f64>::zeros((cfg.n_samples.saturating_mul(NUTS_CHAINS), p));
     let mut eps = Array1::<f64>::zeros(p);
     let mut delta = Array1::<f64>::zeros(p);
     for chain in 0..NUTS_CHAINS {
@@ -468,27 +475,30 @@ pub(crate) fn laplace_gaussian_fallback(
             }
             factor.apply(&eps, &mut delta);
             for i in 0..p {
-                samples[(k, i)] = mode[i] + delta[i];
+                samples[(k, i)] = center[i] + delta[i];
             }
         }
     }
+    samples
+}
 
+/// The result of draws that are independent by construction.
+fn independent_draws(samples: Array2<f64>, covariance: InferenceCovarianceMode) -> NutsResult {
     let posterior_mean = samples
         .mean_axis(ndarray::Axis(0))
-        .unwrap_or_else(|| Array1::<f64>::zeros(p));
+        .unwrap_or_else(|| Array1::<f64>::zeros(samples.ncols()));
     let posterior_std = samples.std_axis(ndarray::Axis(0), 1.0);
-
-    Ok(NutsResult {
+    NutsResult {
+        ess: samples.nrows() as f64,
         samples,
         posterior_mean,
         posterior_std,
         rhat: 1.0,
-        ess: n_total as f64,
         converged: true,
         warmup_transitions: 0,
         sampler: PosteriorSampler::Laplace,
-        covariance: factor.covariance_source(),
-    })
+        covariance,
+    }
 }
 
 /// The linear map that turns a standard-normal vector into a zero-mean draw
@@ -1093,31 +1103,33 @@ fn sample_standard_bounded(
     )
     .map_err(|e| format!("standard bounded-coefficient posterior sampling failed: {e}"))?;
 
-    let posterior_mean = samples
-        .mean_axis(ndarray::Axis(0))
-        .unwrap_or_else(|| Array1::<f64>::zeros(p));
-    let posterior_std = samples.std_axis(ndarray::Axis(0), 1.0);
-
-    Ok(NutsResult {
-        samples,
-        posterior_mean,
-        posterior_std,
-        rhat: 1.0,
-        ess: n_total as f64,
-        converged: true,
-        warmup_transitions: 0,
-        sampler: PosteriorSampler::Laplace,
-        covariance: InferenceCovarianceMode::Conditional,
-    })
+    Ok(independent_draws(samples, InferenceCovarianceMode::Conditional))
 }
 
-/// Exact posterior draws for a standard GLM whose coefficients carry linear
+/// Independent draws of a standard fit's constrained posterior: draws of its Gaussian,
+/// each moved to its nearest feasible point, under the covariance the fit publishes.
+fn sample_projected(
+    fit: &gam_solve::estimate::UnifiedFitResult,
+    gauge: &gam_problem::gauge::Gauge,
+    cfg: &NutsConfig,
+) -> Result<NutsResult, String> {
+    let mode = fit.published_covariance_mode();
+    let (covariance, posterior) = fit.constrained_law(mode).map_err(|error| error.to_string())?;
+    let p = covariance.nrows();
+    let factor = LaplaceDrawFactor::from_covariance(&covariance, p, mode, "constrained posterior")?;
+    let mut draws = gaussian_draws(posterior.unconstrained_center()?, &factor, cfg);
+    posterior.project_draws(&covariance, &mut draws)?;
+    Ok(independent_draws(lift_active_samples_to_saved(draws, gauge)?, mode))
+}
+
+/// Posterior draws for a fit whose coefficients carry linear
 /// *inequality* constraints `A β ≥ b` — `nonnegative()` / `linear(min,max)` /
 /// `linear(min=, max=)` box bounds on a parametric term (#1507) and the
 /// monotone/convex/concave shape cone `γ_j ≥ 0` on a spline (#1509).
 ///
-/// The posterior is the Laplace Gaussian `N(mode, φ·H⁻¹)` *truncated* to the
-/// feasible polytope. For a Gaussian-identity model this is the exact
+/// A standard fit's draws are moved to their nearest feasible point
+/// ([`sample_projected`]). Any other posterior is the Laplace Gaussian `N(mode, φ·H⁻¹)`
+/// *truncated* to the feasible polytope. For a Gaussian-identity model this is the exact
 /// posterior; for a non-Gaussian GLM it is the constraint-respecting Laplace
 /// approximation — the same modelling choice the `bounded()` term makes. The
 /// draws are produced by exact reflective Hamiltonian Monte Carlo
@@ -1146,6 +1158,9 @@ fn sample_standard_truncated(
          inequality-truncated posterior identity; refit with the current schema"
             .to_string()
     })?;
+    if constrained.law == ConstraintLaw::Projected {
+        return sample_projected(fit, &geometry.coefficient_gauge, cfg);
+    }
     // In the units of the solve, whose tolerance the feasible start answers to.
     let unit = constrained.coefficient_unit();
     let mode = &constrained.mode / unit;

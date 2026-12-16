@@ -35,7 +35,7 @@ impl OrthantRule {
                 reason: "test rule".to_string(),
             },
         });
-        Ok(Self::over(nodes, q, 0, MomentAccuracy::SINGLE))
+        Ok(Self::over(nodes, q, 0, ORTHANT_MOMENT_REPLICATES))
     }
 
     /// The caller's index of the coordinate integrated at `position`.
@@ -194,7 +194,7 @@ fn the_tilt_turns_a_monte_carlo_draw_back_into_a_cubature_2601() {
 
     let previous = OrthantRule::in_given_order_untilted(&mean, &upper, &w).expect("factor");
     let (untilted_ess, untilted_decades) = weight_efficiency(&previous, 1 << 16);
-    let rule = OrthantRule::new(&mean, &upper, &w, 0, MomentAccuracy::SINGLE).expect("rule");
+    let rule = OrthantRule::new(&mean, &upper, &w).expect("rule");
     assert!(
         matches!(rule.tilted().tilt_status, TiltStatus::Converged { .. }),
         "this face is tilted: {}",
@@ -268,7 +268,7 @@ fn the_face_that_refuses_2601_produces_the_right_moments() {
     );
 
     let (produced_mean, produced_cov) =
-        box_truncated_moments(&mean, &upper, &w, MomentAccuracy::SINGLE).expect("the face #2601 reports must produce moments");
+        box_truncated_moments(&mean, &upper, &w).expect("the face #2601 reports must produce moments");
 
     let previous = OrthantRule::in_given_order_untilted(&mean, &upper, &w).expect("factor");
     let mut reference = OrthantAccumulator::new(q);
@@ -308,9 +308,9 @@ fn the_tilt_resolves_every_correlated_face_the_sweep_could_not() {
                 let previous =
                     OrthantRule::in_given_order_untilted(&mean, &upper, &w).expect("factor");
                 let (ess, decades) = weight_efficiency(&previous, 1 << 14);
-                let rule = OrthantRule::new(&mean, &upper, &w, 0, MomentAccuracy::SINGLE).expect("rule");
+                let rule = OrthantRule::new(&mean, &upper, &w).expect("rule");
                 let (tilted_ess, tilted_decades) = weight_efficiency(&rule, 1 << 14);
-                let outcome = box_truncated_moments(&mean, &upper, &w, MomentAccuracy::SINGLE);
+                let outcome = box_truncated_moments(&mean, &upper, &w);
                 println!(
                     "MEASURE2601 q={q} depth={c} corr={corr} \
                      ess {:.2}%->{:.2}% decades {decades:.1}->{tilted_decades:.1} {} ({})",
@@ -412,7 +412,7 @@ fn the_979_face_is_certified_and_matches_an_independent_reference() {
 
     let previous = OrthantRule::in_given_order_untilted(&mean, &upper, &w).expect("factor");
     let (previous_ess, previous_decades) = weight_efficiency(&previous, 1 << 14);
-    let rule = OrthantRule::new(&mean, &upper, &w, 0, MomentAccuracy::SINGLE).expect("rule");
+    let rule = OrthantRule::new(&mean, &upper, &w).expect("rule");
     let (ess, decades) = weight_efficiency(&rule, 1 << 14);
     println!(
         "MEASURE979 caller-order untilted ess={:.4}% over {previous_decades:.0} decades; \
@@ -438,7 +438,7 @@ fn the_979_face_is_certified_and_matches_an_independent_reference() {
     );
 
     let (moments_mean, moments_cov) =
-        box_truncated_moments(&mean, &upper, &w, MomentAccuracy::SINGLE).expect("the #979 face certifies");
+        box_truncated_moments(&mean, &upper, &w).expect("the #979 face certifies");
     let mut worst_mean_gap = 0.0f64;
     let mut worst_variance_gap = 0.0f64;
     for i in 0..q {
@@ -484,7 +484,7 @@ fn the_979_face_is_certified_and_matches_an_independent_reference() {
 fn the_saddle_point_is_stationary_on_the_captured_faces() {
     let (mean, w, _) = face_979();
     let upper = vec![f64::INFINITY; mean.len()];
-    let rule = OrthantRule::new(&mean, &upper, &w, 0, MomentAccuracy::SINGLE).expect("rule");
+    let rule = OrthantRule::new(&mean, &upper, &w).expect("rule");
     match rule.tilted().tilt_status {
         TiltStatus::Converged {
             iterations,
@@ -498,7 +498,7 @@ fn the_saddle_point_is_stationary_on_the_captured_faces() {
     }
     let (mean, w) = refusing_face();
     let upper = vec![f64::INFINITY; mean.len()];
-    let rule = OrthantRule::new(&mean, &upper, &w, 0, MomentAccuracy::SINGLE).expect("rule");
+    let rule = OrthantRule::new(&mean, &upper, &w).expect("rule");
     assert!(
         matches!(rule.tilted().tilt_status, TiltStatus::Converged { residual, .. } if residual < 1e-8),
         "the #2601 face must be tilted: {}",
@@ -513,7 +513,7 @@ fn a_box_face_is_tilted() {
     let mean = array![-1.5, -0.8, 0.3];
     let w = array![[1.0, 0.7, 0.4], [0.7, 1.0, 0.6], [0.4, 0.6, 1.0]];
     let upper = vec![1.0, f64::INFINITY, 2.5];
-    let rule = OrthantRule::new(&mean, &upper, &w, 0, MomentAccuracy::SINGLE).expect("rule");
+    let rule = OrthantRule::new(&mean, &upper, &w).expect("rule");
     assert!(
         matches!(rule.tilted().tilt_status, TiltStatus::Converged { residual, .. } if residual < 1e-8),
         "a box face reaches its saddle point: {}",
@@ -628,9 +628,9 @@ fn the_ordering_integrates_the_most_constraining_coordinate_first() {
     let diagonal = Array2::from_diag(&array![1.0, 4.0, 0.25]);
     let mean = array![-0.5, 1.0, -2.0];
     let upper = vec![f64::INFINITY; 3];
-    let rule = OrthantRule::new(&mean, &upper, &diagonal, 0, MomentAccuracy::SINGLE).expect("rule");
+    let rule = OrthantRule::new(&mean, &upper, &diagonal).expect("rule");
     assert_ne!(rule.original_index(0), 0, "the diagonal face is reordered");
-    let (moments_mean, _) = box_truncated_moments(&mean, &upper, &diagonal, MomentAccuracy::SINGLE).expect("moments");
+    let (moments_mean, _) = box_truncated_moments(&mean, &upper, &diagonal).expect("moments");
     for i in 0..3 {
         let (exact, _) =
             scalar_truncated_moments(mean[i], diagonal[[i, i]], f64::INFINITY).expect("scalar");
@@ -649,7 +649,7 @@ fn pooled_accumulators_are_the_union_of_their_nodes() {
     let (mean, w) = refusing_face();
     let q = mean.len();
     let upper = vec![f64::INFINITY; q];
-    let rule = OrthantRule::new(&mean, &upper, &w, 0, MomentAccuracy::SINGLE).expect("rule");
+    let rule = OrthantRule::new(&mean, &upper, &w).expect("rule");
     let mut single = OrthantAccumulator::new(q);
     let mut parts: Vec<OrthantAccumulator> = (0..4).map(|_| OrthantAccumulator::new(q)).collect();
     for (replicate, part) in parts.iter_mut().enumerate() {

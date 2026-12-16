@@ -143,9 +143,11 @@ impl ProjectedKktResidual {
 
 pub use gam_terms::penalty_spec::PenaltySpec;
 
+mod constrained_law;
 pub(crate) mod result_types;
 
 pub(crate) use result_types::CERTIFICATE_RAIL_MARGIN;
+pub use constrained_law::reduced_factor;
 pub use result_types::{
     BlockRole, CertifiedRung, CoefficientCovarianceDefinition, CoefficientModeSelection,
     CovarianceDeclined, CurvatureAdmissibility, CurvatureEvidence, CurvatureFloorClearance,

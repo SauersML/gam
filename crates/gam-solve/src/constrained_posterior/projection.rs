@@ -1,6 +1,5 @@
 //! Every scalar projection `cᵀβ` of an inequality-constrained Gaussian posterior,
-//! or of an equally weighted mixture of them, prepared once and read for many
-//! contrasts.
+//! prepared once and read for many contrasts.
 //!
 //! # The law of one projection
 //!
@@ -12,9 +11,8 @@
 //! ```
 //!
 //! where `cᵀt` is an independent scalar Gaussian and `u` are the retained
-//! constraint normals under the posterior's [`ConstraintLaw`]. An interval comes from the quantiles of that
-//! convolution, not from `posterior_mean ± z·posterior_sd`. A mixture's CDF is
-//! the mean of its components' CDFs, so its quantiles are settled on that mean.
+//! constraint normals under the posterior's [`ConstraintLaw`]. An interval comes from
+//! the quantiles of that convolution, not from `posterior_mean ± z·posterior_sd`.
 //!
 //! # How many contrasts share one cubature
 //!
@@ -23,15 +21,15 @@
 //! is gigabytes on a hundred-row face. So nothing is held: the rule regenerates
 //! its nodes, every contrast of a group projects each block as it is made, and
 //! what is kept per contrast is the [`NodeHistogram`] of `(Gᵀc)ᵀ(u − E_untrunc[u])`.
-//! Peak storage is [`ROWS_PER_GROUP`]`·`[`BINS`] numbers per component,
-//! independent of the node count and of the number of prediction rows.
+//! Peak storage is [`ROWS_PER_GROUP`]`·`[`BINS`] numbers, independent of the node
+//! count and of the number of prediction rows.
 
-use super::orthant_rule::{MomentAccuracy, OrthantRule, certified_orthant_moments};
+use super::orthant_rule::{OrthantRule, certified_orthant_moments};
 use super::{
-    ConstrainedPosteriorCorrection, ConstrainedPosteriorGeometry, ConstraintLaw, ProjectedFace,
-    constraint_face_candidates, scalar_truncated_moments, scalar_truncated_quantile,
+    ConstrainedPosteriorCorrection, ConstrainedPosteriorGeometry, ConstraintLaw,
+    scalar_truncated_quantile,
 };
-use gam_math::probability::{normal_cdf_and_pdf, normal_logsf, standard_normal_quantile};
+use gam_math::probability::{normal_cdf_and_pdf, standard_normal_quantile};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis};
 use rayon::prelude::*;
 use std::sync::OnceLock;
@@ -57,14 +55,8 @@ const POINT_BIN: f64 = 1e-3;
 /// most `e^{1−16} < 4e-7` of its mass outside; it is counted in the end bins.
 const HISTOGRAM_REACH: f64 = 16.0;
 
-/// Every scalar projection of one truncated law or of an equally weighted
-/// mixture of them (see the module doc).
+/// Every scalar projection of one constrained posterior (see the module doc).
 pub struct ConstrainedProjectionLaw<'a> {
-    components: Vec<TruncatedLaw<'a>>,
-}
-
-/// One inequality-constrained Gaussian, as its projections read it.
-struct TruncatedLaw<'a> {
     ambient_covariance: &'a Array2<f64>,
     unconstrained_center: &'a Array1<f64>,
     /// `max_i |Σ_ii|`, the scale the ambient-variance floor is stated in.
@@ -92,7 +84,7 @@ struct ProjectionCubature {
     covariance: Array2<f64>,
 }
 
-/// The law of one projection under one component.
+/// The law of one projection.
 enum ProjectedLaw {
     /// `N(mean, sd²)`; `sd = 0` is a point mass.
     Normal { mean: f64, sd: f64 },
@@ -122,130 +114,10 @@ struct PendingProjection {
 }
 
 impl<'a> ConstrainedProjectionLaw<'a> {
-    /// The law of one truncated posterior: `ambient_covariance` is `Σ`, and the
-    /// affine shift of a saved coefficient gauge is not part of it, so callers
-    /// add that deterministic shift to both endpoints.
+    /// The law whose Gaussian has the covariance `ambient_covariance`. The affine shift
+    /// of a saved coefficient gauge is not part of it, so callers add that shift to both
+    /// endpoints.
     pub fn new(
-        ambient_covariance: &'a Array2<f64>,
-        geometry: &'a ConstrainedPosteriorGeometry,
-    ) -> Result<Self, String> {
-        Ok(Self { components: vec![TruncatedLaw::new(ambient_covariance, geometry)?] })
-    }
-
-    /// The equally weighted mixture of `laws`, at least one: the
-    /// smoothing-corrected law of a constrained fit, one component per θ node.
-    pub fn mixture(laws: Vec<Self>) -> Result<Self, String> {
-        let components: Vec<_> = laws.into_iter().flat_map(|law| law.components).collect();
-        if components.is_empty() {
-            return Err("a mixture projection law needs at least one component".to_string());
-        }
-        Ok(Self { components })
-    }
-
-    /// Equal-tailed intervals for the projections `contrasts.row(r)ᵀβ`, one per
-    /// row, at `level`.
-    pub fn equal_tailed_intervals(
-        &self,
-        contrasts: ArrayView2<'_, f64>,
-        level: f64,
-    ) -> Result<Vec<(f64, f64)>, String> {
-        if !(level.is_finite() && level > 0.0 && level < 1.0) {
-            return Err(format!(
-                "constrained projection interval level must lie in (0, 1), got {level}"
-            ));
-        }
-        let alpha = 0.5 * (1.0 - level);
-        let z = standard_normal_quantile(1.0 - alpha)
-            .map_err(|error| format!("constrained projection normal quantile: {error}"))?;
-        let mut intervals = Vec::with_capacity(contrasts.nrows());
-        for group in contrasts.axis_chunks_iter(Axis(0), ROWS_PER_GROUP) {
-            let projected = self
-                .components
-                .iter()
-                .enumerate()
-                .map(|(index, component)| {
-                    component.project(group, MomentAccuracy::averaged(index, self.components.len()))
-                })
-                .collect::<Result<Vec<_>, String>>()?;
-            let settled = (0..group.nrows())
-                .into_par_iter()
-                .map(|row| {
-                    let laws: Vec<&ProjectedLaw> =
-                        projected.iter().map(|component| &component[row]).collect();
-                    equal_tailed_interval(&laws, alpha, z)
-                })
-                .collect::<Result<Vec<_>, String>>()?;
-            intervals.extend(settled);
-        }
-        Ok(intervals)
-    }
-}
-
-/// Both equal-tailed quantiles of the equally weighted mixture of `laws`. A
-/// single law with a closed-form quantile reads it.
-fn equal_tailed_interval(
-    laws: &[&ProjectedLaw],
-    alpha: f64,
-    z: f64,
-) -> Result<(f64, f64), String> {
-    if let [ProjectedLaw::Normal { mean, sd }] = laws {
-        return Ok((mean - z * sd, mean + z * sd));
-    }
-    if let [ProjectedLaw::Scalar { ambient_mean, lift, center, variance, upper }] = laws {
-        let quantile = |probability: f64| -> Result<f64, String> {
-            let probability = if *lift > 0.0 { probability } else { 1.0 - probability };
-            let value = scalar_truncated_quantile(*center, *variance, *upper, probability)?;
-            Ok(ambient_mean + lift * (value - center))
-        };
-        return Ok((quantile(alpha)?, quantile(1.0 - alpha)?));
-    }
-    let weight = 1.0 / laws.len() as f64;
-    let mut mean = 0.0;
-    let mut second = 0.0;
-    let mut support = (f64::INFINITY, f64::NEG_INFINITY);
-    let mut resolution = 0.0f64;
-    for law in laws {
-        let (law_mean, variance) = law.mean_and_variance()?;
-        mean += weight * law_mean;
-        second += weight * (variance + law_mean * law_mean);
-        let (low, high) = law.support();
-        if let ProjectedLaw::Nodes { end_resolution, .. } = law {
-            resolution = resolution.max(*end_resolution);
-        }
-        support = (support.0.min(low), support.1.max(high));
-    }
-    // The moment-matched normal's quantiles start the iteration; its spread sets
-    // the resolution.
-    let spread = (second - mean * mean).max(0.0).sqrt();
-    if spread == 0.0 {
-        return Ok((mean, mean));
-    }
-    let quantile = |probability: f64, start: f64| -> Result<f64, String> {
-        let mut quantile = MixtureQuantile::new(probability, start, spread);
-        loop {
-            if let Some(value) = quantile.value {
-                return Ok(if value < support.0 + resolution {
-                    support.0
-                } else if value > support.1 - resolution {
-                    support.1
-                } else {
-                    value
-                });
-            }
-            let (mut cdf, mut density) = (0.0, 0.0);
-            for law in laws {
-                let (law_cdf, law_density) = law.cdf_and_density(quantile.point);
-                cdf += weight * law_cdf;
-                density += weight * law_density;
-            }
-            quantile.advance(cdf, density)?;
-        }
-    };
-    Ok((quantile(alpha, mean - z * spread)?, quantile(1.0 - alpha, mean + z * spread)?))
-}
-
-impl<'a> TruncatedLaw<'a> {
-    fn new(
         ambient_covariance: &'a Array2<f64>,
         geometry: &'a ConstrainedPosteriorGeometry,
     ) -> Result<Self, String> {
@@ -295,13 +167,35 @@ impl<'a> TruncatedLaw<'a> {
         Ok(Self { ambient_covariance, unconstrained_center, covariance_scale, truncation })
     }
 
-    /// The law of each row of `contrasts` under this component, `accuracy` being
-    /// what its cubature is certified to.
-    fn project(
+    /// Equal-tailed intervals for the projections `contrasts.row(r)ᵀβ`, one per
+    /// row, at `level`.
+    pub fn equal_tailed_intervals(
         &self,
         contrasts: ArrayView2<'_, f64>,
-        accuracy: MomentAccuracy,
-    ) -> Result<Vec<ProjectedLaw>, String> {
+        level: f64,
+    ) -> Result<Vec<(f64, f64)>, String> {
+        if !(level.is_finite() && level > 0.0 && level < 1.0) {
+            return Err(format!(
+                "constrained projection interval level must lie in (0, 1), got {level}"
+            ));
+        }
+        let alpha = 0.5 * (1.0 - level);
+        let z = standard_normal_quantile(1.0 - alpha)
+            .map_err(|error| format!("constrained projection normal quantile: {error}"))?;
+        let mut intervals = Vec::with_capacity(contrasts.nrows());
+        for group in contrasts.axis_chunks_iter(Axis(0), ROWS_PER_GROUP) {
+            let settled = self
+                .project(group)?
+                .par_iter()
+                .map(|law| law.equal_tailed_interval(alpha, z))
+                .collect::<Result<Vec<_>, String>>()?;
+            intervals.extend(settled);
+        }
+        Ok(intervals)
+    }
+
+    /// The law of each row of `contrasts`.
+    fn project(&self, contrasts: ArrayView2<'_, f64>) -> Result<Vec<ProjectedLaw>, String> {
         let p = self.ambient_covariance.nrows();
         if contrasts.ncols() != p {
             return Err(format!(
@@ -375,7 +269,7 @@ impl<'a> TruncatedLaw<'a> {
             });
         }
         if let (Some(truncation), false) = (&self.truncation, pending.is_empty()) {
-            let cubature = truncation.cubature(accuracy)?;
+            let cubature = truncation.cubature()?;
             for projection in &mut pending {
                 projection.node_variance =
                     projection.lift.dot(&cubature.covariance.dot(&projection.lift));
@@ -449,7 +343,7 @@ fn row_quadratic_forms(rows: ArrayView2<'_, f64>, matrix: &Array2<f64>) -> Array
 }
 
 impl ProjectionTruncation<'_> {
-    fn cubature(&self, accuracy: MomentAccuracy) -> Result<&ProjectionCubature, String> {
+    fn cubature(&self) -> Result<&ProjectionCubature, String> {
         self.cubature
             .get_or_init(|| {
                 let rule = match self.geometry.law {
@@ -457,8 +351,6 @@ impl ProjectionTruncation<'_> {
                         &self.normal_center,
                         &self.upper_limits,
                         &self.normal_covariance,
-                        0,
-                        accuracy,
                     )?,
                     ConstraintLaw::Projected => {
                         OrthantRule::projected(self.geometry.projected_face(
@@ -665,84 +557,59 @@ fn normal_or_step(distance: f64, sd: f64) -> (f64, f64) {
 }
 
 impl ProjectedLaw {
-    fn mean_and_variance(&self) -> Result<(f64, f64), String> {
-        Ok(match *self {
-            Self::Normal { mean, sd } => (mean, sd * sd),
-            Self::Scalar { ambient_mean, lift, center, variance, upper } => {
-                let (mean, covariance) = scalar_truncated_moments(center, variance, upper)?;
-                (ambient_mean + lift * (mean[0] - center), lift * lift * covariance[[0, 0]])
-            }
-            Self::Nodes { mean, variance, .. } => (mean, variance),
-        })
-    }
-
-    /// Bounds the law puts all of its mass between, as far as they are known.
-    fn support(&self) -> (f64, f64) {
+    /// Both equal-tailed quantiles, `alpha` of the mass beyond each and `z` a standard
+    /// normal's.
+    fn equal_tailed_interval(&self, alpha: f64, z: f64) -> Result<(f64, f64), String> {
         match self {
-            Self::Nodes { histogram, residual_sd, .. } if *residual_sd == 0.0 => {
-                let (low, high) = histogram.support;
-                (histogram.center + low, histogram.center + high)
-            }
-            _ => (f64::NEG_INFINITY, f64::INFINITY),
-        }
-    }
-
-    /// `(F(t), f(t))`, with `f = 0` where the law has no density.
-    fn cdf_and_density(&self, point: f64) -> (f64, f64) {
-        match *self {
-            Self::Normal { mean, sd } => normal_or_step(point - mean, sd),
+            Self::Normal { mean, sd } => Ok((mean - z * sd, mean + z * sd)),
             Self::Scalar { ambient_mean, lift, center, variance, upper } => {
-                let value = center + (point - ambient_mean) / lift;
-                let (cdf, density) = scalar_truncated_cdf_and_density(center, variance, upper, value);
-                if lift > 0.0 { (cdf, density / lift) } else { (1.0 - cdf, density / -lift) }
+                let quantile = |probability: f64| -> Result<f64, String> {
+                    let probability = if *lift > 0.0 { probability } else { 1.0 - probability };
+                    let value = scalar_truncated_quantile(*center, *variance, *upper, probability)?;
+                    Ok(ambient_mean + lift * (value - center))
+                };
+                Ok((quantile(alpha)?, quantile(1.0 - alpha)?))
             }
-            Self::Nodes { ref histogram, residual_sd, .. } => histogram.convolved(point, residual_sd),
+            Self::Nodes { histogram, residual_sd, mean, variance, end_resolution } => {
+                let sd = variance.max(0.0).sqrt();
+                if sd == 0.0 {
+                    return Ok((*mean, *mean));
+                }
+                // Without a residual the law lies between its outermost nodes.
+                let (low, high) = if *residual_sd == 0.0 {
+                    let (low, high) = histogram.support;
+                    (histogram.center + low, histogram.center + high)
+                } else {
+                    (f64::NEG_INFINITY, f64::INFINITY)
+                };
+                let quantile = |probability: f64, start: f64| -> Result<f64, String> {
+                    let mut quantile = NodeQuantile::new(probability, start, sd);
+                    loop {
+                        match quantile.value {
+                            Some(value) if value < low + end_resolution => return Ok(low),
+                            Some(value) if value > high - end_resolution => return Ok(high),
+                            Some(value) => return Ok(value),
+                            None => {}
+                        }
+                        let (cdf, density) = histogram.convolved(quantile.point, *residual_sd);
+                        quantile.advance(cdf, density)?;
+                    }
+                };
+                Ok((quantile(alpha, mean - z * sd)?, quantile(1.0 - alpha, mean + z * sd)?))
+            }
         }
     }
 }
 
-/// `(F(v), f(v))` of `N(center, variance)` restricted to `[0, upper]`, in
-/// survival space so a deeply truncated face never forms `1 − Φ` of a tail.
-fn scalar_truncated_cdf_and_density(
-    center: f64,
-    variance: f64,
-    upper: f64,
-    value: f64,
-) -> (f64, f64) {
-    if value <= 0.0 {
-        return (0.0, 0.0);
-    }
-    if value >= upper {
-        return (1.0, 0.0);
-    }
-    let sd = variance.sqrt();
-    let wall = -center / sd;
-    let at = (value - center) / sd;
-    let log_mass_above_wall = normal_logsf(wall);
-    // `P(wall ≤ Z ≤ at) / P(wall ≤ Z ≤ top)`, each a difference of tail masses
-    // formed as `Φ̄(wall)·(1 − e^{ln Φ̄(x) − ln Φ̄(wall)})`.
-    let retained_to = -(normal_logsf(at) - log_mass_above_wall).exp_m1();
-    let retained_total = if upper.is_finite() {
-        -(normal_logsf((upper - center) / sd) - log_mass_above_wall).exp_m1()
-    } else {
-        1.0
-    };
-    let density_at = normal_cdf_and_pdf(at).1;
-    let density = (density_at.ln() - log_mass_above_wall).exp() / (retained_total * sd);
-    (retained_to / retained_total, density)
-}
-
-/// Safeguarded Newton iteration for one quantile of a node mixture.
+/// Safeguarded Newton iteration for one quantile of [`ProjectedLaw::Nodes`].
 ///
-/// The mixture CDF is smooth and strictly increasing, and its derivative is the
-/// mixture density, which the same pass over the nodes returns, so Newton from
-/// the moment-matched normal quantile converges quadratically. Every pass also
-/// tightens a bracket `[lower, upper]` around the root; a Newton step that leaves
+/// The CDF is increasing, and one pass over the histogram returns it with its
+/// derivative, so Newton from the moment-matched normal quantile converges
+/// quadratically where the law has a density. Every pass also tightens a bracket `[lower, upper]` around the root; a Newton step that leaves
 /// it, or that fails to halve the step before it, is replaced by bisection, and
 /// an unbracketed side is approached by doubling steps. The iteration stops at
-/// the resolution `√ε·max(ambient sd, residual sd)`, which is the resolution the
-/// quantile is stated at.
-struct MixtureQuantile {
+/// the resolution `√ε·sd`.
+struct NodeQuantile {
     probability: f64,
     point: f64,
     lower: f64,
@@ -753,7 +620,7 @@ struct MixtureQuantile {
     value: Option<f64>,
 }
 
-impl MixtureQuantile {
+impl NodeQuantile {
     fn new(probability: f64, start: f64, scale: f64) -> Self {
         Self {
             probability,
@@ -767,7 +634,7 @@ impl MixtureQuantile {
         }
     }
 
-    /// Fold the mixture's CDF and density at `self.point` into the bracket and
+    /// Fold the CDF and density at `self.point` into the bracket and
     /// choose the next point, or settle the quantile.
     fn advance(&mut self, cdf: f64, density: f64) -> Result<(), String> {
         let point = self.point;
