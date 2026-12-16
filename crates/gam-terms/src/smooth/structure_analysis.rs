@@ -10,7 +10,7 @@ use super::{
 
 use std::collections::BTreeSet;
 
-fn smooth_basis_feature_cols(basis: &SmoothBasisSpec) -> Vec<usize> {
+pub fn smooth_basis_feature_cols(basis: &SmoothBasisSpec) -> Vec<usize> {
     match basis {
         SmoothBasisSpec::ByVariable { inner, by_col, .. }
         | SmoothBasisSpec::FactorSumToZero { inner, by_col, .. } => {

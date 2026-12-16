@@ -506,7 +506,7 @@ mod tests {
             );
         }
         assert!((linear_estimate - report.theta_onestep).abs() < 1e-10);
-        let expected_se = plugin_standard_error(&report.representer.centered_influence)
+        let expected_se = plugin_standard_error(&centered(&report.representer.influence))
             .expect("standard error");
         assert_eq!(report.se, expected_se);
     }
