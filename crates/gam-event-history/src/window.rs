@@ -16,7 +16,7 @@
 //!   nodes, and the designs there, do not depend on the coefficients. How fine
 //!   the mesh and the rule must be is `super::posterior`'s to decide.
 
-use super::chain::{GaussHermite, Grid, SplitDensity, product_grid_size};
+use super::chain::{GaussHermite, Grid, SplitDensity, log_sum_exp, product_grid_size};
 use super::cohort::{
     CohortNodes, CovariateSegment, EventHistoryCohort, EventHistoryError, MarkKind, SubjectHistory,
     SubjectNodes, cell_rule, expand_nodes, mesh_cells,
@@ -360,8 +360,7 @@ impl WindowSpec<'_> {
 
 impl Window<'_> {
     /// The survival and every mark's expected count, `horizons × (1 + marks)`,
-    /// at one parameter state under Gauss-Hermite rule `gh`. An entry is NaN
-    /// where the mesh is too coarse to represent it.
+    /// at one parameter state under Gauss-Hermite rule `gh`.
     pub(crate) fn evaluate(&self, state: &ParameterState, gh: &GaussHermite) -> Result<Array2<f64>, EventHistoryError> {
         let marks = self.model.mark_kinds().len();
         // A filter keeps three densities per node of its longest chain.
@@ -440,11 +439,12 @@ impl Window<'_> {
             inputs.continuation_gap = from.map_or(0.0, |s| nodes.times[0] - s.time);
             forward_filter(&inputs, from.map(|s| (&*s.grid, s.log_alpha.as_slice(), &s.density)), &run.exposed)
         };
-        let mut sub_densities = vec![0.0; marks];
+        // Every sum starts from no mass, which is all an idle mark has.
+        let mut log_sub_densities = vec![vec![f64::NEG_INFINITY]; marks];
         for j in 0..order {
             let first_row = step.first_row + order + j * (order + 1);
             let pass = filter(first_row, order + 1)?;
-            let survival = pass.log_normalisers.iter().sum::<f64>().exp();
+            let log_survival: f64 = pass.log_normalisers.iter().sum();
             let row = (first_row + order) * marks..(first_row + order + 1) * marks;
             let expected = expected_intensities(
                 &pass.grids[order],
@@ -456,11 +456,12 @@ impl Window<'_> {
                 state.rates.len(),
             );
             for d in (0..marks).filter(|&d| run.reported[d] || run.exposed[d]) {
-                sub_densities[d] += self.weights[step.first_row + j] * survival * expected[d];
+                log_sub_densities[d].push((self.weights[step.first_row + j] * expected[d]).ln() + log_survival);
             }
         }
         let pass = filter(step.first_row, order)?;
-        let (log_decrement, increments) = coupled(run, pass.log_normalisers.iter().sum(), &sub_densities);
+        let log_sub_densities: Vec<f64> = log_sub_densities.iter().map(|terms| log_sum_exp(terms)).collect();
+        let (log_decrement, increments) = coupled(run, pass.log_normalisers.iter().sum(), &log_sub_densities);
         let survival = from.log_survival.exp();
         let mut counts = from.counts.clone();
         if survival > 0.0 {
@@ -495,35 +496,28 @@ fn within_budget(values: f64, what: &str) -> Result<(), EventHistoryError> {
 
 /// A run's step as one evolution of survival and incidence: the log survival
 /// decrement and every reported mark's increment, relative to the survival at
-/// the step's start.
+/// the step's start, from the log of every mark's sub-density sum.
 ///
 /// The marks that kill the run share the survival decrement `−expm1(L)` in
 /// proportion to their sub-density sums, so a constant hazard is exact on any
-/// mesh. A reported mark that does not kill the run keeps its sub-density sum.
-/// A run that nothing kills keeps its survival exactly, whatever roundoff its
-/// filter's normalisers carry.
-///
-/// Killing marks whose sub-densities all sum to zero gain nothing where the
-/// survival did not move either. A survival that fell while they underflowed is
-/// a step too long to represent, and the increments are NaN.
-fn coupled(run: &KilledRun, log_decrement: f64, sub_densities: &[f64]) -> (f64, Vec<f64>) {
-    let kills = run.exposed.contains(&true);
-    let decrement = -log_decrement.exp_m1();
-    let killing: f64 = sub_densities.iter().zip(&run.exposed).filter(|(_, exposed)| **exposed).map(|(density, _)| *density).sum();
+/// mesh. The shares are formed from logarithms: a hazard that kills everyone
+/// early in the step leaves sub-densities far below the smallest number, in
+/// the same proportions. A reported mark that does not kill the run keeps its
+/// sub-density sum. A run that nothing kills keeps its survival exactly,
+/// whatever roundoff its filter's normalisers carry.
+fn coupled(run: &KilledRun, log_decrement: f64, log_sub_densities: &[f64]) -> (f64, Vec<f64>) {
+    let killing: Vec<f64> =
+        log_sub_densities.iter().zip(&run.exposed).map(|(density, exposed)| if *exposed { *density } else { f64::NEG_INFINITY }).collect();
+    let killed = log_sum_exp(&killing);
     let increments = (0..run.reported.len())
-        .map(|d| {
-            if !run.reported[d] {
-                0.0
-            } else if kills && killing == 0.0 && decrement != 0.0 {
-                f64::NAN
-            } else if run.exposed[d] {
-                if killing > 0.0 { decrement * sub_densities[d] / killing } else { 0.0 }
-            } else {
-                sub_densities[d]
-            }
+        .map(|d| match (run.reported[d], run.exposed[d]) {
+            (false, _) => 0.0,
+            (true, false) => log_sub_densities[d].exp(),
+            (true, true) if killed == f64::NEG_INFINITY => 0.0,
+            (true, true) => -log_decrement.exp_m1() * (log_sub_densities[d] - killed).exp(),
         })
         .collect();
-    (if kills { log_decrement } else { 0.0 }, increments)
+    (if run.exposed.contains(&true) { log_decrement } else { 0.0 }, increments)
 }
 
 #[cfg(test)]
@@ -538,17 +532,21 @@ mod tests {
     }
 
     #[test]
-    fn a_step_whose_killing_hazard_underflowed_adds_nothing_and_stays_representable() {
-        // A terminal hazard whose every outer-node sub-density underflowed
-        // (η⁰ near −800), with the survival unmoved: nothing was killed, so the
-        // step has zero incidence.
-        assert_eq!(coupled(&terminal_and_recurrent(), 0.0, &[0.0, 0.3]), (0.0, vec![0.0, 0.3]));
+    fn a_step_whose_killing_hazard_is_zero_adds_nothing() {
+        // A terminal log rate near −800: its hazard is zero in arithmetic, and
+        // the survival did not move.
+        let (log_decrement, increments) = coupled(&terminal_and_recurrent(), 0.0, &[f64::NEG_INFINITY, 0.3_f64.ln()]);
+        assert_eq!((log_decrement, increments[0]), (0.0, 0.0));
+        assert!((increments[1] - 0.3).abs() < 1e-15);
     }
 
     #[test]
-    fn a_survival_that_fell_with_no_represented_sub_density_is_unresolved() {
-        let (_, increments) = coupled(&terminal_and_recurrent(), -800.0, &[0.0, 0.0]);
-        assert!(increments.iter().all(|increment| increment.is_nan()), "{increments:?}");
+    fn a_step_nobody_survives_still_shares_its_deaths() {
+        // Hazards so high that every sub-density at the step's nodes is below
+        // the smallest number: the marks still share all the deaths.
+        let run = KilledRun { exposed: vec![true, true], reported: vec![true, true] };
+        let (_, increments) = coupled(&run, -2.0e4, &[-900.0, -900.0 + 3.0_f64.ln()]);
+        assert!((increments[0] - 0.25).abs() < 1e-12 && (increments[1] - 0.75).abs() < 1e-12, "{increments:?}");
     }
 
     #[test]
@@ -557,13 +555,13 @@ mod tests {
             exposed: vec![true, true, false],
             reported: vec![true, true, true],
         };
-        let (log_decrement, increments) = coupled(&run, -3.0, &[0.61, 0.29, 1.7]);
+        let (log_decrement, increments) = coupled(&run, -3.0, &[0.61_f64.ln(), 0.29_f64.ln(), 1.7_f64.ln()]);
         // Each route is a handful of operations on numbers of at most three.
         let bar = 32.0 * f64::EPSILON;
         let sum = log_decrement.exp() + increments[0] + increments[1];
         assert!((sum - 1.0).abs() <= bar, "survival and incidences sum to {sum}");
         let ratio = increments[0] / increments[1];
         assert!((ratio - 0.61 / 0.29).abs() <= bar, "share ratio {ratio} vs {}", 0.61 / 0.29);
-        assert_eq!(increments[2], 1.7);
+        assert!((increments[2] - 1.7).abs() <= bar);
     }
 }

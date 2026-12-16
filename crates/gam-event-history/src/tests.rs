@@ -3138,6 +3138,43 @@ fn constant_hazard_forecasts_are_exact_at_every_horizon() {
     }
 }
 
+/// Two terminal log rates known to within a factor of `e^{±5}` only: at some
+/// draws nobody survives the first node of the window's mesh, at others nobody
+/// dies. The forecast is still a number, and survival and the two causes of
+/// death still account for everyone.
+#[test]
+fn a_forecast_under_a_very_wide_posterior_accounts_for_everyone() {
+    let (cohort, fit, rates) = constant_hazard_fit();
+    let mut predictor = predictor_of(&fit, &cohort);
+    let width = predictor.coefficients().len();
+    let mut covariance = Array2::<f64>::zeros((width, width));
+    for d in 0..2 {
+        covariance[[d, d]] = 25.0;
+    }
+    predictor.draws = PosteriorDraws::of(&covariance).expect("two directions");
+    let f = constant_hazard_population(&predictor, &[1.0 / (rates[0] + rates[1])]);
+    let mass = f.survival[0] + f.expected_counts[[0, 0]] + f.expected_counts[[0, 1]];
+    assert!((mass - 1.0).abs() < 1e-12, "survival and terminal incidences average to {mass}");
+    assert!(f.survival_sd[0] > 0.3, "survival is nearly unknown, and its sd is {}", f.survival_sd[0]);
+}
+
+/// Which directions of the posterior are drawn does not depend on the units of
+/// a covariate: a coefficient whose standard deviation is `1e-9` keeps its
+/// direction beside one of standard deviation one.
+#[test]
+fn a_coefficient_in_small_units_keeps_its_posterior_direction() {
+    let draws = |unit: f64| {
+        let covariance = array![[1.0, 0.5 * unit], [0.5 * unit, unit * unit]];
+        PosteriorDraws::of(&covariance).expect("two directions").steps
+    };
+    let (small, one) = (draws(1e-9), draws(1.0));
+    assert_eq!(small.ncols(), 2);
+    for column in 0..2 {
+        assert!((small[[0, column]] - one[[0, column]]).abs() < 1e-14);
+        assert!((small[[1, column]] * 1e9 - one[[1, column]]).abs() < 1e-14);
+    }
+}
+
 /// A forecast is the posterior mean of the final probability, not the
 /// probability at a mean coefficient (gam#2964).
 ///
@@ -3197,7 +3234,7 @@ fn a_forecast_is_the_posterior_mean_of_its_probability_2964() {
         assert!(unresolved < 0.1 * error, "the reference does not resolve the average");
         // The draws are fixed; four standard errors is the bar of one look.
         assert!((f.survival[i] - mean).abs() <= 4.0 * error, "survival {} for {mean} ± {error}", f.survival[i]);
-        assert!((f.survival_sd[i] / sd - 1.0).abs() < 1.0 / 3.0, "posterior sd {} for {sd}", f.survival_sd[i]);
+        assert!((f.survival_sd[i] / sd - 1.0).abs() <= 4.0 * predictor.quadrature_tolerance(), "posterior sd {} for {sd}", f.survival_sd[i]);
         assert!(
             2.0 * (f.survival[i] - mean).abs() < (at_the_fitted_rates - mean).abs(),
             "survival {} is as near the fitted rates' {at_the_fitted_rates} as the posterior mean {mean}",

@@ -14,9 +14,10 @@
 //! does not pass is refined. The third is the standard error of the average.
 //!
 //! Draws come in pairs `θ̂ ± s`, so whatever is odd in `θ − θ̂` cancels, and
-//! pairs are added until the standard error passes. The mean of a pair varies
-//! no more than a single draw does, so `1 + tolerance⁻²` pairs always suffice,
-//! whatever the number of coefficients. Draw `j` is seeded by `j`: a forecast
+//! pairs are added until the standard error passes, and with it the standard
+//! error of the reported standard deviation. The mean of a pair varies no more
+//! than a single draw does, so `1 + tolerance⁻²` pairs always resolve the mean,
+//! whatever the number of coefficients, and no more are drawn. Draw `j` is seeded by `j`: a forecast
 //! is reproducible, and forecasts of different subjects are averaged over the
 //! same coefficients.
 
@@ -33,27 +34,34 @@ use rand_distr::{Distribution, StandardNormal};
 use rayon::prelude::*;
 use std::sync::{Arc, Mutex, PoisonError};
 
-/// Pairs in the first batch; each later batch doubles the count. A standard
-/// error read from `n` pairs is itself uncertain by `1/√(2n)`: 18 % here.
+/// Pairs in the first batch, which the mesh and the rule are judged by. A
+/// standard deviation read from `n` pairs is uncertain by about `1/√(2n)`: 18 %
+/// here.
 const FIRST_PAIRS: usize = 16;
 
 /// The coefficient posterior, and the parameter states drawn from it so far.
 pub(crate) struct PosteriorDraws {
-    /// `√λ_k v_k` per eigenvalue of the posterior covariance the
-    /// decomposition resolves, as columns.
-    steps: Array2<f64>,
+    /// `√λ_k D v_k` per eigenvalue `λ_k` of the posterior correlation matrix
+    /// the decomposition resolves, as columns, with `D` the coefficients'
+    /// posterior standard deviations.
+    pub(crate) steps: Array2<f64>,
     pairs: Mutex<Vec<Arc<[ParameterState; 2]>>>,
 }
 
 impl PosteriorDraws {
     pub(crate) fn of(covariance: &Array2<f64>) -> Result<Self, EventHistoryError> {
-        let (values, vectors) = eigenmodes(covariance, SymmetricAssembly::Mirrored)?;
+        // The correlations are decomposed, not the covariances: which directions
+        // are resolved must not depend on the units of the covariates.
+        let scales = covariance.diag().mapv(|variance| if variance > 0.0 { variance.sqrt() } else { 1.0 });
+        let correlation = Array2::from_shape_fn(covariance.dim(), |(i, j)| covariance[[i, j]] / (scales[i] * scales[j]));
+        let (values, vectors) = eigenmodes(&correlation, SymmetricAssembly::Mirrored)?;
         // The eigensolver's backward error; the values are descending.
         let floor = values.len() as f64 * f64::EPSILON * values.first().copied().unwrap_or(0.0);
         let resolved = values.iter().take_while(|value| **value > floor).count();
         let mut steps = vectors.slice_move(s![.., ..resolved]);
         for (mut step, value) in steps.columns_mut().into_iter().zip(&values) {
             step *= value.sqrt();
+            step *= &scales;
         }
         Ok(Self { steps, pairs: Mutex::new(Vec::new()) })
     }
@@ -100,7 +108,18 @@ impl EventHistoryPredictor {
     ) -> Result<(), EventHistoryError> {
         let drawn = self.posterior_pairs(count)?[tables.len()..]
             .par_iter()
-            .map(|pair| Ok([window.evaluate(&pair[0], gh)?, window.evaluate(&pair[1], gh)?]))
+            .map(|pair| {
+                let at = |state: &ParameterState| -> Result<Array2<f64>, EventHistoryError> {
+                    let table = window.evaluate(state, gh)?;
+                    if table.iter().all(|value| value.is_finite()) {
+                        return Ok(table);
+                    }
+                    Err(EventHistoryError::NumericalFailure {
+                        reason: "a forecast is not finite at a draw from the coefficients' posterior".to_string(),
+                    })
+                };
+                Ok([at(&pair[0])?, at(&pair[1])?])
+            })
             .collect::<Result<Vec<_>, EventHistoryError>>()?;
         tables.extend(drawn);
         Ok(())
@@ -111,6 +130,9 @@ impl EventHistoryPredictor {
     pub(crate) fn posterior_mean(&self, spec: &WindowSpec<'_>) -> Result<Forecast, EventHistoryError> {
         let first = if self.draws.steps.ncols() == 0 { 0 } else { FIRST_PAIRS };
         let tolerance = self.quadrature_tolerance();
+        // The mean of a pair varies no more than one draw, so this many pairs
+        // resolve every mean.
+        let most = 1 + (1.0 / (tolerance * tolerance)).ceil() as usize;
         let mut refinement = 0;
         let mut window = spec.on_mesh(self, refinement)?;
         let mut raised: Option<GaussHermite> = None;
@@ -137,9 +159,10 @@ impl EventHistoryPredictor {
                 }
                 gap += &order_gap;
             }
-            while !average.resolves(&average.standard_error, tolerance) {
-                let count = 2 * tables.len();
-                self.draw(&window, gh, count, &mut tables)?;
+            while tables.len() < most
+                && !(average.resolves(&average.standard_error, tolerance) && average.resolves(&average.sd_error, tolerance))
+            {
+                self.draw(&window, gh, (2 * tables.len()).min(most), &mut tables)?;
                 average = Average::of(&tables, &fitted);
             }
             let error = Zip::from(&gap)
@@ -157,11 +180,12 @@ fn finest(value: f64) -> f64 {
 }
 
 /// The posterior mean and standard deviation of a window's values, and the
-/// standard error of that mean.
+/// standard errors of both.
 struct Average {
     mean: Array2<f64>,
     sd: Array2<f64>,
     standard_error: Array2<f64>,
+    sd_error: Array2<f64>,
 }
 
 impl Average {
@@ -170,24 +194,28 @@ impl Average {
     fn of(pairs: &[[Array2<f64>; 2]], fitted: &Array2<f64>) -> Self {
         let zero = || Array2::<f64>::zeros(fitted.dim());
         if pairs.is_empty() {
-            return Self { mean: fitted.clone(), sd: zero(), standard_error: zero() };
+            return Self { mean: fitted.clone(), sd: zero(), standard_error: zero(), sd_error: zero() };
         }
         let count = pairs.len() as f64;
-        let mut mean = zero();
-        for table in pairs.iter().flatten() {
-            mean.scaled_add(0.5 / count, table);
-        }
-        let (mut variance, mut mean_variance) = (zero(), zero());
-        for [plus, minus] in pairs {
-            Zip::from(&mut variance).and(&mut mean_variance).and(&mean).and(plus).and(minus).for_each(
-                |variance, mean_variance, mean, plus, minus| {
-                    let (plus, minus) = (plus - mean, minus - mean);
-                    *variance += (plus * plus + minus * minus) / (2.0 * count);
-                    *mean_variance += (0.5 * (plus + minus)).powi(2) / (count * (count - 1.0));
-                },
-            );
-        }
-        Self { mean, sd: variance.mapv(f64::sqrt), standard_error: mean_variance.mapv(f64::sqrt) }
+        let average = |of: &dyn Fn(&[Array2<f64>; 2]) -> Array2<f64>| -> [Array2<f64>; 2] {
+            let mut mean = zero();
+            for pair in pairs {
+                mean.scaled_add(1.0 / count, &of(pair));
+            }
+            let mut square = zero();
+            for pair in pairs {
+                square += &(of(pair) - &mean).mapv(|x| x * x / (count * (count - 1.0)));
+            }
+            [mean, square.mapv(f64::sqrt)]
+        };
+        let [mean, standard_error] = average(&|[plus, minus]| 0.5 * (plus + minus));
+        let squared = |table: &Array2<f64>| (table - &mean).mapv(|x| x * x);
+        let [variance, variance_error] = average(&|[plus, minus]| 0.5 * (squared(plus) + squared(minus)));
+        let sd = variance.mapv(f64::sqrt);
+        let sd_error = Zip::from(&variance_error)
+            .and(&sd)
+            .map_collect(|error, sd| if *sd > 0.0 { 0.5 * error / sd } else { 0.0 });
+        Self { mean, sd, standard_error, sd_error }
     }
 
     /// Whether an error is within `tolerance` posterior standard deviations of

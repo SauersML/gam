@@ -2978,11 +2978,13 @@ enum Proposal {
 ///
 /// The start seeds the joint fit, whose own certificate resolves its
 /// coefficients, so what this has to resolve is whether the evidence takes the
-/// atom. It is unresolved when no Gauss-Hermite rung remains to check that, when
-/// the next rung's log-likelihood at the loading the decision turns on would
-/// change it, or when a mesh rung of curvature error moves the start by more than
-/// `tolerance` posterior sd ([`proposal_start_shift`]): on a mesh too coarse for
-/// the atom's rate the joint fit has no interior mode to find (#2627).
+/// atom. It is unresolved when no Gauss-Hermite rung remains to check that, or
+/// when the next rung's log-likelihood at the loading the decision turns on would
+/// change it. Two orders can also agree on the verdict while the likelihood of one
+/// of them means nothing, so where the atom is accepted neither the next order nor
+/// a mesh rung of curvature error ([`proposal_start_shift`]) may move the start by
+/// more than `tolerance` posterior sd: on a mesh too coarse for the atom's rate
+/// the joint fit has no interior mode to find (#2627).
 fn propose_atom(
     fit: &EventHistoryFit,
     cohort: &EventHistoryCohort,
@@ -3051,6 +3053,11 @@ fn propose_atom(
     // top direction where it does not. An atom whose likelihood only falls away
     // from zero has no such loading.
     let turning = if refined.accepted { refined.mode_scale } else { profiles[0].peak() };
+    let spreads: Vec<f64> = if refined.accepted {
+        profiles.iter().map(|profile| profile.mode_spread(lambda)).collect()
+    } else {
+        Vec::new()
+    };
     if turning > 0.0 {
         let next_order = 2 * order - 1;
         let (value, slope) = probe.gain(vectors.column(0), turning)?;
@@ -3079,9 +3086,26 @@ fn propose_atom(
                 ),
             ));
         }
+        // To first order a slope error `Δg′` moves the mode by `Δg′·σ²`. A
+        // profile without a finite spread along some direction is not resolved
+        // at this order whatever the slope.
+        let order_shift = match spreads.first() {
+            None => 0.0,
+            Some(_) if spreads.iter().any(|spread| !(*spread > 0.0 && spread.is_finite())) => f64::INFINITY,
+            Some(spread) => (next_slope - slope).abs() * spread,
+        };
+        if !(order_shift <= tolerance) {
+            return Ok(Proposal::Unresolved(
+                DecisionIntegral::DirectionalProfile,
+                Rung::GaussHermite,
+                format!(
+                    "Gauss-Hermite order {next_order} moves the proposed start by {order_shift:.3e} posterior sd and the log-likelihood there by {:.3e} nats, above the tolerance {tolerance} sd",
+                    next_value - value
+                ),
+            ));
+        }
     }
     if refined.accepted && lambda.is_finite() {
-        let spreads: Vec<f64> = profiles.iter().map(|profile| profile.mode_spread(lambda)).collect();
         // The node quadrature of the latent path is part of the same integral,
         // so the curvature is also read one mesh rung up, at the same
         // coefficients and order, and priced the same way (#2627). Where no
