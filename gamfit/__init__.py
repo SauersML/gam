@@ -1,4 +1,4 @@
-"""Formula-first generalized additive models with a high-performance Rust core.
+"""Formula-first generalized additive models with a Rust core.
 
 Fit Gaussian, binomial, Poisson, and Gamma GLMs with smooth terms, random
 effects, location-scale extensions, survival likelihoods, and learnable
