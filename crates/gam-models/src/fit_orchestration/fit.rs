@@ -2834,11 +2834,8 @@ fn survival_unified_fit_result(
     // conditional covariance" (survival/predict.rs). The coefficient gauge here
     // is the identity (`Gauge::identity(&[beta.len()])` below), so `H⁻¹` is
     // already in the raw block coordinates β lives in — no gauge lift is needed
-    // (unlike the location-scale path's `lift_conditional_covariance`). Mirror
-    // that path's PD-failure semantics (survival/location_scale/fit.rs): an SPD
-    // Hessian yields the symmetrized inverse; a non-SPD one mints the fit with a
-    // typed-absent covariance so predict refuses honestly rather than consuming
-    // a fabricated nearby matrix.
+    // (unlike the location-scale path's `lift_conditional_covariance`). The
+    // caller's `reml_score` has already refused a mode whose Hessian is not SPD.
     let ambient_conditional =
         survival_conditional_covariance_from_penalized_hessian(&penalized_hessian);
     // gam#3575: the inner solve enforced the baseline cone `β_j ≥ lb_j`, so the
