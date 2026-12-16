@@ -646,7 +646,7 @@ fn every_named_gate_exists() {
             let path = entry.expect("source entry").path();
             if path.is_dir() {
                 folders.push(path);
-            } else if path.extension().is_some_and(|extension| extension == "rs") {
+            } else if path.extension().is_some_and(|kind| kind == "rs" || kind == "py") {
                 let source = std::fs::read_to_string(&path).expect("source file");
                 let functions = source.split("fn ").skip(1);
                 gates.extend(functions.filter_map(|rest| Some(rest.split_once("()")?.0.to_string())));
