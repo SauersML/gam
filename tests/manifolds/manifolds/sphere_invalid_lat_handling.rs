@@ -29,7 +29,7 @@ fn make_data_with_lats(lats: &[f64]) -> gam::data::EncodedDataset {
         }
     }
     encode_recordswith_inferred_schema(headers, rows)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "encode", e))
+        .expect("encode")
 }
 
 #[test]
@@ -42,7 +42,7 @@ fn sphere_training_rejects_lat_above_90() {
     let data = make_data_with_lats(&bad_lats);
     let err = fit_from_formula("y ~ sphere(lat, lon, k=10)", &data, &config("gaussian"))
         .err()
-        .unwrap_or_else(|| panic!("{} failed", "must fail with lat=95"));
+        .expect("must fail with lat=95");
     let msg = err.to_string().to_lowercase();
     assert!(
         msg.contains("latitude") && msg.contains("90"),
@@ -60,7 +60,7 @@ fn sphere_training_rejects_lat_below_neg90() {
     let data = make_data_with_lats(&bad_lats);
     let err = fit_from_formula("y ~ sphere(lat, lon, k=10)", &data, &config("gaussian"))
         .err()
-        .unwrap_or_else(|| panic!("{} failed", "must fail with lat=-100"));
+        .expect("must fail with lat=-100");
     let msg = err.to_string().to_lowercase();
     assert!(
         msg.contains("latitude") && msg.contains("90"),
@@ -109,12 +109,7 @@ fn sphere_lat_exactly_at_pole_accepts() {
         .chain([90.0, -90.0])
         .collect();
     let data = make_data_with_lats(&lats);
-    fit_from_formula("y ~ sphere(lat, lon, k=10)", &data, &config("gaussian")).unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "lat=±90 exactly must be accepted as the pole", e
-        )
-    });
+    fit_from_formula("y ~ sphere(lat, lon, k=10)", &data, &config("gaussian")).expect("lat=±90 exactly must be accepted as the pole");
 }
 
 #[test]
@@ -131,12 +126,7 @@ fn sphere_lat_at_90_plus_tiny_eps_fails_with_useful_message() {
     let data = make_data_with_lats(&lats);
     let err = fit_from_formula("y ~ sphere(lat, lon, k=10)", &data, &config("gaussian"))
         .err()
-        .unwrap_or_else(|| {
-            panic!(
-                "{} failed",
-                "90.0 + 1e-12 should still fail strict validation"
-            )
-        });
+        .expect("90.0 + 1e-12 should still fail strict validation");
     let msg = err.to_string().to_lowercase();
     assert!(
         msg.contains("latitude") && msg.contains("90"),

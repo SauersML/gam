@@ -38,7 +38,7 @@ fn cylinder_data(n: usize) -> gam::data::EncodedDataset {
         })
         .collect();
     encode_recordswith_inferred_schema(headers, rows)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "cyl", e))
+        .expect("cyl")
 }
 
 fn periodic_1d_data(n: usize) -> gam::data::EncodedDataset {
@@ -51,7 +51,7 @@ fn periodic_1d_data(n: usize) -> gam::data::EncodedDataset {
         })
         .collect();
     encode_recordswith_inferred_schema(headers, rows)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "p1d", e))
+        .expect("p1d")
 }
 
 fn bc_1d_data(n: usize) -> gam::data::EncodedDataset {
@@ -65,7 +65,7 @@ fn bc_1d_data(n: usize) -> gam::data::EncodedDataset {
         })
         .collect();
     encode_recordswith_inferred_schema(headers, rows)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "bc", e))
+        .expect("bc")
 }
 
 fn sphere_data(n: usize) -> gam::data::EncodedDataset {
@@ -85,7 +85,7 @@ fn sphere_data(n: usize) -> gam::data::EncodedDataset {
         })
         .collect();
     encode_recordswith_inferred_schema(headers, rows)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "sphere", e))
+        .expect("sphere")
 }
 
 /// Time one fit. The fit must succeed and be a standard fit; its error is
@@ -190,7 +190,7 @@ fn noisy_cylinder_data(n: usize, noise_sd: f64, seed: u64) -> gam::data::Encoded
         })
         .collect();
     encode_recordswith_inferred_schema(headers, rows)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "noisy", e))
+        .expect("noisy")
 }
 
 #[test]
@@ -264,7 +264,7 @@ fn large_scale_perf_mixed_three_smooths_n100k() {
         })
         .collect();
     let data = encode_recordswith_inferred_schema(headers, rows)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "mixed", e));
+        .expect("mixed");
     let (ms, p, _) = time_fit(
         "y ~ cyclic(theta, period_start=0, period_end=6.283185307179586) + s(x, bc=anchored) + sphere(lat, lon, method=harmonic, max_degree=3)",
         &data,
@@ -293,7 +293,7 @@ fn large_scale_perf_binomial_cylinder_n100k() {
         })
         .collect();
     let data = encode_recordswith_inferred_schema(headers, rows)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "bin", e));
+        .expect("bin");
     let (ms, p, _) = time_fit(
         "y ~ te(theta, h, periodic=[0], period=[6.283185307179586, None])",
         &data,
@@ -401,7 +401,7 @@ fn time_design_build_and_apply(
 
     let t_build = Instant::now();
     let design = build_term_collection_design(data.view(), spec)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "te(x, h) design build", e));
+        .expect("te(x, h) design build");
     let ms_build = t_build.elapsed().as_secs_f64() * 1e3;
     let term = &design.smooth.term_designs[0];
     let p = term.ncols();
