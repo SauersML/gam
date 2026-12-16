@@ -147,7 +147,20 @@ pub fn constrained_gaussian_reml_forward(
     if constraints.a.nrows() == 0 {
         return Ok(unconstrained_result(unconstrained));
     }
-    let unconstrained_active = binding_rows(constraints, unconstrained.coefficients.column(0));
+    // The active set is decided in units of the largest coefficient or bound. Its
+    // tolerances are absolute, so in the response's own units a response of size
+    // `1e-9` would hold every row active and one of size `1e9` none.
+    let unit = match coefficient_scale(constraints, unconstrained.coefficients.column(0)) {
+        0.0 => 1.0,
+        scale => scale,
+    };
+    let unit_constraints =
+        LinearInequalityConstraints::new(constraints.a.clone(), &constraints.b / unit)
+            .map_err(EstimationError::ParameterConstraintViolation)?;
+    let unconstrained_active = binding_rows(
+        &unit_constraints,
+        (&unconstrained.coefficients.column(0) / unit).view(),
+    );
     if unconstrained_active.is_empty() {
         return Ok(unconstrained_result(unconstrained));
     }
@@ -161,9 +174,9 @@ pub fn constrained_gaussian_reml_forward(
     let weighted_x = &problem.x.to_owned() * &weights.view().insert_axis(Axis(1));
     let gram = problem.x.t().dot(&weighted_x);
     let weighted_y = &problem.y.to_owned() * &weights.view().insert_axis(Axis(1));
-    let rhs = problem.x.t().dot(&weighted_y).column(0).to_owned();
+    let rhs = &problem.x.t().dot(&weighted_y).column(0) / unit;
     let mut beta_start =
-        feasible_point_for_linear_constraints(constraints, p).ok_or_else(|| {
+        feasible_point_for_linear_constraints(&unit_constraints, p).ok_or_else(|| {
             EstimationError::ParameterConstraintViolation(
                 "constrained Gaussian REML could not construct a feasible coefficient seed"
                     .to_string(),
@@ -186,10 +199,10 @@ pub fn constrained_gaussian_reml_forward(
             &rhs,
             lambda,
             &beta_start,
-            constraints,
+            &unit_constraints,
             Some(&active_hint),
         )?;
-        let active = binding_rows(constraints, qp_beta.view());
+        let active = binding_rows(&unit_constraints, qp_beta.view());
         if active.is_empty() {
             return Err(EstimationError::GradientUnavailable {
                 context: "constrained Gaussian REML forward",
@@ -211,7 +224,7 @@ pub fn constrained_gaussian_reml_forward(
             affine_face_reml(problem.x, problem.y, penalty.view(), weights.view(), &face)?
                 .optimize(rho)?;
 
-        let accepted_beta = accepted.coefficients.column(0).to_owned();
+        let accepted_beta = &accepted.coefficients.column(0) / unit;
         let (qp_check, next_hint) = solve_spectral_constrained_quadratic(
             &unconstrained.cache,
             &gram,
@@ -219,10 +232,10 @@ pub fn constrained_gaussian_reml_forward(
             &rhs,
             accepted.lambda,
             &accepted_beta,
-            constraints,
+            &unit_constraints,
             Some(&qp_active),
         )?;
-        let next_active = binding_rows(constraints, qp_check.view());
+        let next_active = binding_rows(&unit_constraints, qp_check.view());
         if next_active == active {
             let beta_scale = accepted_beta
                 .iter()
@@ -376,13 +389,19 @@ fn unconstrained_result(
     }
 }
 
+/// The largest coefficient or bound: the scale a slack of unit rows is read at.
+fn coefficient_scale(constraints: &LinearInequalityConstraints, beta: ArrayView1<'_, f64>) -> f64 {
+    beta.iter()
+        .chain(constraints.b.iter())
+        .fold(0.0_f64, |scale, value| scale.max(value.abs()))
+}
+
 fn binding_rows(
     constraints: &LinearInequalityConstraints,
     beta: ArrayView1<'_, f64>,
 ) -> Array1<u64> {
-    let beta_scale = beta
-        .iter()
-        .fold(1.0_f64, |scale, &value| scale.max(value.abs()));
+    let resolution = crate::pirls::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL
+        * coefficient_scale(constraints, beta);
     let mut active = Vec::new();
     for row in 0..constraints.a.nrows() {
         let normal = constraints.a.row(row);
@@ -390,8 +409,6 @@ fn binding_rows(
             continue;
         }
         let slack = normal.dot(&beta) - constraints.b[row];
-        let resolution = crate::pirls::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL
-            * beta_scale.max(constraints.b[row].abs().max(1.0));
         if slack <= resolution {
             active.push(row as u64);
         }
@@ -666,9 +683,8 @@ fn certify_strict_complementarity(
 ) -> Result<(), EstimationError> {
     let p = problem.x.ncols();
     let beta = state.beta.column(0);
-    let beta_scale = beta
-        .iter()
-        .fold(1.0_f64, |scale, &value| scale.max(value.abs()));
+    let tolerance = crate::pirls::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL
+        * coefficient_scale(constraints, beta);
     let mut active_mask = vec![false; constraints.a.nrows()];
     for &index in problem.active_indices {
         active_mask[index as usize] = true;
@@ -679,8 +695,6 @@ fn certify_strict_complementarity(
             continue;
         }
         let slack = a.dot(&beta) - constraints.b[row];
-        let tolerance = crate::pirls::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL
-            * beta_scale.max(constraints.b[row].abs().max(1.0));
         if active_mask[row] {
             if slack.abs() > tolerance {
                 return Err(EstimationError::GradientUnavailable {
@@ -698,8 +712,8 @@ fn certify_strict_complementarity(
 
     // Stationarity for A beta >= b is grad f - A' mu = 0, mu >= 0.
     let weighted_residual = &state.residual.column(0) * &state.weights;
-    let gradient =
-        -problem.x.t().dot(&weighted_residual) + problem.lambda * state.penalty.dot(&beta);
+    let penalty_gradient = problem.lambda * state.penalty.dot(&beta);
+    let gradient = &penalty_gradient - &problem.x.t().dot(&weighted_residual);
     let normal_gram = face.a.dot(&face.a.t());
     let normal_inverse = normal_gram
         .cholesky(Side::Lower)
@@ -711,10 +725,14 @@ fn certify_strict_complementarity(
     let residual_inf = residual
         .iter()
         .fold(0.0_f64, |scale, &value| scale.max(value.abs()));
-    let gradient_scale = gradient
+    // The operands whose cancellation leaves the gradient, which is itself rounding
+    // on a weakly active face.
+    let response_gradient = problem.x.t().dot(&(&problem.y.column(0) * &state.weights));
+    let gradient_scale = penalty_gradient
         .iter()
+        .chain(response_gradient.iter())
         .chain(reconstructed.iter())
-        .fold(1.0_f64, |scale, &value| scale.max(value.abs()));
+        .fold(0.0_f64, |scale, &value| scale.max(value.abs()));
     let arithmetic_uncertainty =
         f64::EPSILON * ((p + face.a.nrows()).max(1) as f64) * gradient_scale;
     let normal_left_inverse = normal_inverse.dot(&face.a);
@@ -1011,6 +1029,64 @@ mod tests {
                 fit.reml_score
             );
             assert!((scaled.lambda.ln() - fit.lambda.ln()).abs() <= 1e-8);
+        }
+    }
+
+    /// The fit of `c·y` under `β ≥ c·b` is `c` times the fit of `y` under `β ≥ b`, on
+    /// the same face at the same strength, in any units. The second constraint
+    /// is slack.
+    #[test]
+    fn the_constrained_fit_is_equivariant_to_the_response_units() {
+        let fixture = |unit: f64| {
+            let mut fixture = affine_fixture();
+            fixture.y *= unit;
+            fixture.constraints = LinearInequalityConstraints::new(
+                array![[0.0, 0.0, 1.0], [0.0, 1.0, 0.0]],
+                array![0.1 * unit, -0.5 * unit],
+            )
+            .unwrap();
+            let fit = fit_fixture(&fixture);
+            let backward =
+                constrained_gaussian_reml_backward(ConstrainedGaussianRemlBackwardProblem {
+                    x: fixture.x.view(),
+                    y: fixture.y.view(),
+                    penalty: fixture.penalty.view(),
+                    weights: Some(fixture.weights.view()),
+                    a_inequality: fixture.constraints.a.view(),
+                    b_inequality: fixture.constraints.b.view(),
+                    active_indices: fit.active_indices.view(),
+                    lambda: fit.lambda,
+                    coefficients: fit.coefficients.view(),
+                    grad_coefficients: Some(array![[0.7], [-0.3], [1.1]].view()),
+                    grad_fitted: None,
+                    grad_lambda: 0.0,
+                    grad_log_lambda: 0.0,
+                    grad_reml_score: 0.0,
+                    grad_edf: 0.0,
+                })
+                .unwrap_or_else(|error| panic!("unit {unit} backward: {error}"));
+            (fit, backward.grad_y)
+        };
+        let (base, base_gradient) = fixture(1.0);
+        assert_eq!(base.active_indices, array![0]);
+        for unit in [1e-10, 1e10] {
+            let (scaled, scaled_gradient) = fixture(unit);
+            assert_eq!(scaled.active_indices, base.active_indices, "unit {unit}");
+            assert!((scaled.lambda.ln() - base.lambda.ln()).abs() <= 1e-7, "unit {unit}");
+            for (value, expected) in scaled.coefficients.iter().zip(base.coefficients.iter()) {
+                assert!(
+                    (value / unit - expected).abs() <= 1e-8,
+                    "unit {unit}: {value} against {expected}"
+                );
+            }
+            // `β̂` is homogeneous of degree one in `(y, b)`, so its derivative in `y`
+            // does not carry the unit.
+            for (value, expected) in scaled_gradient.iter().zip(base_gradient.iter()) {
+                assert!(
+                    (value - expected).abs() <= 1e-6 * (1.0 + expected.abs()),
+                    "unit {unit}: grad_y {value} against {expected}"
+                );
+            }
         }
     }
 

@@ -3020,57 +3020,6 @@ fn scan_operator_violations(
     })
 }
 
-/// Goldfarb--Idnani dual active-set solve of the strictly convex operator
-/// metric projection
-///
-/// ```text
-/// minimize  ½ βᵀHβ − rhsᵀβ    subject to   Aβ ≥ b,   H ≻ 0.
-/// ```
-///
-/// # Why this algorithm and not an add/drop primal face iteration
-///
-/// The predecessor solved the equality-constrained subproblem on a working
-/// face, added violated rows, dropped negative-multiplier rows, and repeated.
-/// That iteration has **no monotone merit function**: nothing forbids it from
-/// returning to a face it has already left, so its only termination argument was
-/// an exact-state memo plus a temporary ban set — and on a degenerate face
-/// (`m ≫ p` with many parallel rows, exactly the shape-constrained
-/// transformation carriers this solver exists for) it duly cycled and refused
-/// (#2432: 565 / 390 / 210 / 70 dual transitions across three shapes).
-///
-/// The dual method removes that failure mode *structurally*:
-///
-/// * between separators, `(β, μ)` is the exact minimizer subject to the active
-///   rows held as EQUALITIES, with `μ ≥ 0`; during a separator pivot, its
-///   cumulative pending multiplier is part of that same primal/dual
-///   representation until the row is fully admitted;
-/// * an entering row is closed by a step `t = min(t₁, t₂)` along
-///   `z = H⁻¹(n_p − Nᵀr)`, where `t₂` reaches that row's boundary and `t₁` is the
-///   largest step keeping every multiplier nonnegative;
-/// * a **full** step (`t = t₂ > 0`) strictly increases the dual objective, so no
-///   active set can ever be revisited;
-/// * a **partial** step (`t = t₁ < t₂`) drops exactly one row and keeps the same
-///   entering row, so at most `|A| ≤ p` of them can occur consecutively without
-///   an intervening strict increase.
-///
-/// Together those are a finite-termination proof that does not assume
-/// non-degeneracy: no anti-cycling rule, no ban set and no state memo is needed,
-/// because a cycle is not representable. Linear independence of the active
-/// normals is maintained rather than assumed — a row dependent on the face
-/// (`‖z_w‖ ≈ 0`) can only be admitted after a dual drop makes room for it, and
-/// if no drop is available the feasible set is empty and the solve refuses with
-/// that diagnosis instead of grinding.
-///
-/// # Operator-native cost
-///
-/// Full constraint scans (`ops.values`) happen only when the candidate queue
-/// empties; an individual entering row costs one single-row gather plus an
-/// `O(p·k²)` face factorization with `k ≤ p`. Observation-row cardinality
-/// therefore affects linear scans only, never the size or number of dense
-/// systems — the #979 property, preserved. The caller's warm active set and the
-/// batched independent-separator scan feed the queue as *ordering hints only*:
-/// the returned minimizer is a function of `(H, rhs, A, b)` alone, so warm-start
-/// history can change how fast this solve runs but never what it returns.
 /// The two dual KKT channels of the metric projection, judged in the same
 /// units as its stationarity channel: relative to `gradient_scale`, the
 /// natural scale of the gradient (`exceeds_at_gradient_scale`). The
@@ -3202,6 +3151,50 @@ fn stationarity_roundoff_excess(
     worst
 }
 
+/// Goldfarb--Idnani dual active-set solve of the strictly convex operator
+/// metric projection
+///
+/// ```text
+/// minimize  ½ βᵀHβ − rhsᵀβ    subject to   Aβ ≥ b,   H ≻ 0.
+/// ```
+///
+/// # Termination
+///
+/// A primal walk that adds violated rows and drops negative multipliers has no
+/// monotone merit function and cycles on degenerate faces (#2432). The dual
+/// method cannot:
+///
+/// * between separators, `(β, μ)` is the exact minimizer subject to the active
+///   rows held as EQUALITIES, with `μ ≥ 0`; during a separator pivot, its
+///   cumulative pending multiplier is part of that same primal/dual
+///   representation until the row is fully admitted;
+/// * an entering row is closed by a step `t = min(t₁, t₂)` along
+///   `z = H⁻¹(n_p − Nᵀr)`, where `t₂` reaches that row's boundary and `t₁` is the
+///   largest step keeping every multiplier nonnegative;
+/// * a **full** step (`t = t₂ > 0`) strictly increases the dual objective, so no
+///   active set can ever be revisited;
+/// * a **partial** step (`t = t₁ < t₂`) drops exactly one row and keeps the same
+///   entering row, so at most `|A| ≤ p` of them can occur consecutively without
+///   an intervening strict increase.
+///
+/// Together those are a finite-termination proof that does not assume
+/// non-degeneracy: no anti-cycling rule, no ban set and no state memo is needed,
+/// because a cycle is not representable. Linear independence of the active
+/// normals is maintained rather than assumed — a row dependent on the face
+/// (`‖z_w‖ ≈ 0`) can only be admitted after a dual drop makes room for it, and
+/// if no drop is available the feasible set is empty and the solve refuses with
+/// that diagnosis instead of grinding.
+///
+/// # Operator-native cost
+///
+/// Full constraint scans (`ops.values`) happen only when the candidate queue
+/// empties; an individual entering row costs one single-row gather plus an
+/// `O(p·k²)` face factorization with `k ≤ p`. Observation-row cardinality
+/// therefore affects linear scans only, never the size or number of dense
+/// systems — the #979 property, preserved. The caller's warm active set and the
+/// batched independent-separator scan feed the queue as *ordering hints only*:
+/// the returned minimizer is a function of `(H, rhs, A, b)` alone, so warm-start
+/// history can change how fast this solve runs but never what it returns.
 fn solve_operator_metric_projection_dual_active_set(
     hessian: &Array2<f64>,
     rhs: &Array1<f64>,
