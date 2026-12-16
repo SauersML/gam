@@ -1,11 +1,10 @@
 //! B-splines and their derivatives, inside and outside the domain.
 
 use gam::terms::basis::{
-    BasisOptions, Dense, KnotSource, PeriodicBSplineBasisSpec, Sparse, SplineScratch,
-    build_periodic_bspline_basis_1d, create_basis, evaluate_bspline_basis_scalar,
-    evaluate_bspline_derivative_scalar, periodic_bspline_derivative_nd,
+    BasisOptions, Dense, KnotSource, PeriodicBSplineBasisSpec, Sparse,
+    build_periodic_bspline_basis_1d, create_basis, periodic_bspline_derivative_nd,
 };
-use ndarray::{Array1, Array2, ArrayView1, Axis, array};
+use ndarray::{Array1, Array2, ArrayView1, Axis, array, s};
 
 /// The derivatives of the given order at `x`, on which the dense and the sparse builder
 /// must agree.
@@ -37,7 +36,7 @@ fn greatest(matrix: &Array2<f64>) -> f64 {
 
 /// Beyond a domain with repeated end knots the splines go on as straight lines, and beyond
 /// one with simple end knots as constants. A point near the end of simple knots was once
-/// moved by a period, and the sparse and the scalar evaluator kept a slope there (#1348).
+/// moved by a period, and the sparse designs kept a slope there (#1348).
 #[test]
 fn bspline_designs_match_their_derivatives_and_extend_beyond_the_domain() {
     let layouts = [(6, true, true), (6, false, true), (6, true, false), (37, true, true)];
@@ -89,22 +88,6 @@ fn bspline_designs_match_their_derivatives_and_extend_beyond_the_domain() {
                 assert!(gap.iter().all(|v| v.abs() < 1e-9), "{what}: order {order} at {x} is off");
             }
         }
-
-        let first = design(&[&inside[..], &outside].concat(), 1);
-        for (row, x) in inside.iter().chain(&outside).enumerate() {
-            let mut found = vec![0.0; first.ncols()];
-            evaluate_bspline_derivative_scalar(*x, knots.view(), degree, &mut found)
-                .expect("a slope");
-            let gap = &first.row(row) - &Array1::from(found.clone());
-            assert!(gap.iter().all(|v| v.abs() < 1e-9), "{what}: the scalar slope at {x}");
-            if row < inside.len() {
-                let mut scratch = SplineScratch::new(degree);
-                evaluate_bspline_basis_scalar(*x, knots.view(), degree, &mut found, &mut scratch)
-                    .expect("a value");
-                let gap = &values.row(row) - &Array1::from(found);
-                assert!(gap.iter().all(|v| v.abs() < 1e-12), "{what}: the scalar value at {x}");
-            }
-        }
     }
 }
 
@@ -113,18 +96,16 @@ fn bspline_designs_match_their_derivatives_and_extend_beyond_the_domain() {
 #[test]
 fn bspline_derivative_at_a_double_knot_is_the_difference_of_lower_splines() {
     let knots = array![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.5, 2.0, 2.0, 2.0];
-    for x in [0.25, 0.5, 0.75, 1.0, 1.25] {
-        let mut lower = [0.0; 8];
-        let mut slope = [0.0; 7];
-        let mut scratch = SplineScratch::new(1);
-        evaluate_bspline_basis_scalar(x, knots.view(), 1, &mut lower, &mut scratch)
-            .expect("values");
-        evaluate_bspline_derivative_scalar(x, knots.view(), 2, &mut slope).expect("slopes");
+    let points = [0.25, 0.5, 0.75, 1.0, 1.25];
+    let slopes = design(&points, &knots, 2, 1);
+    // The first and the last lower spline have no width, so the inner knots give all others.
+    let lower = design(&points, &knots.slice(s![1..-1]).to_owned(), 1, 0);
+    for (row, x) in points.iter().enumerate() {
         let part = |i: usize| {
             let width = knots[i + 2] - knots[i];
-            if width > 0.0 { 2.0 * lower[i] / width } else { 0.0 }
+            if width > 0.0 { 2.0 * lower[[row, i - 1]] / width } else { 0.0 }
         };
-        for (i, slope) in slope.iter().enumerate() {
+        for (i, slope) in slopes.row(row).iter().enumerate() {
             let expected = part(i) - part(i + 1);
             assert!((slope - expected).abs() < 1e-11, "spline {i} at {x}: {slope}, {expected}");
         }

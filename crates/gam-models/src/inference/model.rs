@@ -61,9 +61,12 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 /// has no exact spline scan any more. 44 records where the posterior of a
 /// curved-link fit is centred (`FitArtifacts::posterior_center`) and no longer
 /// stores `rho_posterior`. 45 stores a residual cascade as its basis, its
-/// coefficients and the sparse posterior precision. 46 no longer stores the
-/// width and the design of a survival influence block, which no fit builds.
-pub const MODEL_PAYLOAD_VERSION: u32 = 46;
+/// coefficients and the sparse posterior precision.
+/// 46 gives a multiscale measure-jet smooth its affine head, so its saved
+/// transform has rows for the head below those of the centers.
+/// 47 no longer stores the width and the design of a survival influence block,
+/// which no fit builds.
+pub const MODEL_PAYLOAD_VERSION: u32 = 47;
 
 /// Exact topology required to replay a saved survival location-scale fit.
 /// `None` for every other family; location-scale persistence requires `Some`.
@@ -4055,7 +4058,7 @@ impl FittedModel {
             };
             let n_levels = frozen.eps_band.len();
             // λ̂ per level from the replayed layout: per-scale candidates carry
-            // `PenaltySource::Other("measure_jet_scale_ℓ")`; fused
+            // `PenaltySource::MeasureJetScale`; fused
             // (pinned-order) mode carries one Primary charged once for the
             // whole band. The DoublePenaltyNullspace ridge is EXCLUDED — it shrinks
             // coefficients, it is not a scale amplitude, and counting it would
@@ -4080,19 +4083,8 @@ impl FittedModel {
                     continue;
                 }
                 match &info.penalty.source {
-                    PenaltySource::Other(label) => {
-                        if let Some(level_txt) = label.strip_prefix("measure_jet_scale_") {
-                            let level: usize = level_txt.parse().map_err(|_| {
-                                FittedModelError::SchemaMismatch {
-                                    reason: format!(
-                                        "measure-jet term '{}': unparseable penalty label \
-                                        '{label}'",
-                                        term.name
-                                    ),
-                                }
-                            })?;
-                            per_scale.push((level, read_lambda(info.global_index)?));
-                        }
+                    PenaltySource::MeasureJetScale { level } => {
+                        per_scale.push((*level, read_lambda(info.global_index)?));
                     }
                     PenaltySource::Primary => {
                         fused = Some(read_lambda(info.global_index)?);
@@ -4100,7 +4092,7 @@ impl FittedModel {
                     // Not a measure-jet scale amplitude. The nullspace ridge is
                     // excluded on purpose (see above); the operator/tensor
                     // sources belong to other basis kinds and never carry a
-                    // `measure_jet_scale_*` λ. Enumerated so a new penalty
+                    // scale's λ. Enumerated so a new penalty
                     // source has to be classified here rather than silently
                     // dropping out of the spectrum.
                     PenaltySource::DoublePenaltyNullspace
@@ -4111,7 +4103,8 @@ impl FittedModel {
                     | PenaltySource::OperatorRelevance { .. }
                     | PenaltySource::TensorMarginal { .. }
                     | PenaltySource::TensorSeparable { .. }
-                    | PenaltySource::TensorGlobalRidge => {}
+                    | PenaltySource::TensorGlobalRidge
+                    | PenaltySource::Other(_) => {}
                 }
             }
             let mut lambda_phys = Vec::with_capacity(n_levels);
@@ -4295,11 +4288,18 @@ impl FittedModel {
                         .sum();
                     let g0 = smooth_start + offset_in_smooth;
                     let beta_term = fit.beta.slice(ndarray::s![g0..g0 + term_cols]).to_owned();
-                    // Lift to raw representer+head coefficients z_full = Z·β̂_term.
-                    let z_full = transform.dot(&beta_term);
+                    let weights = gam_terms::basis::measure_jet_function_weights(
+                        centers.view(),
+                        frozen.masses.view(),
+                        mj.length_scale,
+                        transform.dot(&beta_term).view().insert_axis(ndarray::Axis(1)),
+                    )
+                    .map_err(|error| FittedModelError::PayloadCorrupt {
+                        reason: format!("measure-jet term '{}': {error}", term.name),
+                    })?;
                     let head_width = m_aug - m;
-                    let rep = z_full.slice(ndarray::s![..m]).to_owned();
-                    let head_coeffs = z_full.slice(ndarray::s![m..]).to_owned();
+                    let (representers, head_coeffs) =
+                        weights.column(0).split_at(ndarray::Axis(0), m);
                     // The AFFINE head lift (#2751): the head block spans the
                     // energy's whole null space, constant included, so the
                     // reconstruction has to rebuild the same object the design
@@ -4331,10 +4331,10 @@ impl FittedModel {
                         match gam_terms::basis::measure_jet_ambient_gradient(
                             queries.row(i),
                             centers.view(),
-                            rep.view(),
+                            representers,
                             mj.length_scale,
                             head_t.as_ref().map(|t| t.view()),
-                            head_coeffs.view(),
+                            head_coeffs,
                         ) {
                             Ok(grad) => {
                                 let norm_sq: f64 = grad.iter().map(|g| g * g).sum();
@@ -5245,29 +5245,6 @@ pub fn load_survival_time_basis_config_from_model(
     {
         "none" => Ok(SurvivalTimeBasisConfig::None),
         "linear" => Ok(SurvivalTimeBasisConfig::Linear),
-        "bspline" => {
-            let degree =
-                model
-                    .survival_time_degree
-                    .ok_or_else(|| FittedModelError::MissingField {
-                        reason: "saved survival bspline model missing survival_time_degree"
-                            .to_string(),
-                    })?;
-            let knots = model.survival_time_knots.clone().ok_or_else(|| {
-                FittedModelError::MissingField {
-                    reason: "saved survival bspline model missing survival_time_knots".to_string(),
-                }
-            })?;
-            if degree < 1 || knots.is_empty() {
-                return Err(FittedModelError::SchemaMismatch {
-                    reason: "saved survival bspline time basis metadata is invalid".to_string(),
-                });
-            }
-            Ok(SurvivalTimeBasisConfig::BSpline {
-                degree,
-                knots: Array1::from_vec(knots),
-            })
-        }
         "ispline" => {
             let degree =
                 model

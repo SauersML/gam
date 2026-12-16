@@ -6,7 +6,7 @@ use crate::common::{config, dataset, fit_standard, grid};
 use gam::StandardFitResult;
 use gam::basis::{
     CenterStrategy, MeasureJetBasisSpec, MeasureJetIdentifiability, measure_jet_affine_head_lift,
-    measure_jet_ambient_gradient, measure_jet_support_curve,
+    measure_jet_ambient_gradient, measure_jet_function_weights, measure_jet_support_curve,
 };
 use gam::data::EncodedDataset;
 use gam::families::survival::predict::fit_result_from_saved_model_for_prediction;
@@ -272,9 +272,16 @@ fn slopes(fit: &StandardFitResult, rows: &Array2<f64>) -> Array2<f64> {
     let MeasureJetIdentifiability::FrozenTransform { transform } = &spec.identifiability else {
         panic!("the transform is not frozen");
     };
-    let coefficients = transform.dot(&coefficients);
-    let (kernels, plane) = coefficients.view().split_at(Axis(0), centers.nrows());
     let masses = spec.frozen_quadrature.as_ref().expect("the frozen masses").masses.view();
+    let at_centers = transform.dot(&coefficients).insert_axis(Axis(1));
+    let weights = measure_jet_function_weights(
+        centers.view(),
+        masses,
+        spec.length_scale,
+        at_centers.view(),
+    )
+    .expect("the weights");
+    let (kernels, plane) = weights.column(0).split_at(Axis(0), centers.nrows());
     let lift = (!plane.is_empty()).then(|| measure_jet_affine_head_lift(centers.view(), masses));
     let step = 1e-5;
     let mut slopes = Array2::zeros((rows.nrows(), 8));

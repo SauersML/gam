@@ -360,6 +360,17 @@ impl SmoothBasisSpec {
             _ => false,
         }
     }
+
+    /// Whether the coefficients are the smooth's values at its centers. The curvature then
+    /// charges every direction but the affine functions, also where no row tells the value.
+    pub(crate) fn has_center_values(&self) -> bool {
+        match self {
+            Self::MeasureJet { .. } => true,
+            Self::ByVariable { inner, .. } => inner.has_center_values(),
+            Self::BySmooth { smooth, .. } => smooth.has_center_values(),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -5471,14 +5482,9 @@ pub fn matern_operator_penalty_triplet_at_length_scale(
         // matrix to build an energy factor from: the collocation builder emits
         // its energy as a closed-form Gram and `CollocationOperatorMatrices`
         // carries `d0`, `d1`, `d2` and `third_order_gram`, with no `d3`. So it
-        // goes through the dense bridge, whose cutoff is the SPECTRUM'S
-        // ROUNDING BAND `dim·ε·‖H‖₂` (`spectral_tolerance`), not a fixed
-        // relative cut. #1561 briefly replaced this with
-        // `unit_frobenius_from_gram_within_rounding_band` on the belief that
-        // the bridge still cut at `dim·1e-10·max|ev|`; that constant was
-        // removed by `0f72c1e70e` (#2901) and the replacement admitted every
-        // positive eigenvalue, including modes BELOW the band the
-        // decomposition can resolve them from zero by. Reverted.
+        // goes through the dense bridge, which keeps the eigenvalues above the
+        // spectrum's rounding band `dim·ε·‖H‖₂` (`spectral_tolerance`). Smaller
+        // positive ones cannot be told from zero.
         let sym = (gram + &gram.t()) * 0.5;
         let (matrix, normalization_scale) = normalize_penalty_in_constrained_space(&sym)?;
         candidates.push(PenaltyCandidate {
@@ -5511,6 +5517,99 @@ pub(crate) fn normalize_penalty_in_constrained_space(
         "constrained-space penalty normalization",
     )?;
     Ok(crate::basis::normalize_penalty(&matrix))
+}
+
+/// The place of each row's level in `levels`, `None` for a level not in it.
+fn level_indices(column: ArrayView1<'_, f64>, levels: &[u64]) -> Vec<Option<usize>> {
+    let canonical = |bits: u64| gam_data::canonical_level_bits(f64::from_bits(bits));
+    let places: BTreeMap<u64, usize> = levels
+        .iter()
+        .enumerate()
+        .map(|(place, &bits)| (canonical(bits), place))
+        .collect();
+    column
+        .iter()
+        .map(|&value| places.get(&gam_data::canonical_level_bits(value)).copied())
+        .collect()
+}
+
+/// The design of one curve per column of `contrasts`: a row of level `g` is
+/// `contrasts[g, ·] ⊗ base[row, ·]`, and zero for a row without a level.
+///
+/// A row reaches only the curves its level contributes to, so the matrix is
+/// stored sparse up to [`BLOCK_SPARSE_MAX_DENSITY`], the density below which a
+/// term collection assembles a sparse design.
+fn level_contrast_design(
+    base: ArrayView2<'_, f64>,
+    row_levels: &[Option<usize>],
+    contrasts: ArrayView2<'_, f64>,
+) -> DesignMatrix {
+    let (n, p) = base.dim();
+    let mut level_rows = vec![Vec::<usize>::new(); contrasts.nrows()];
+    for (row, level) in row_levels.iter().enumerate() {
+        if let Some(level) = level {
+            level_rows[*level].push(row);
+        }
+    }
+    // The rows each curve is seen at, with their contrast weights.
+    let curves: Vec<Vec<(usize, f64)>> = contrasts
+        .columns()
+        .into_iter()
+        .map(|contrast| {
+            let mut rows: Vec<(usize, f64)> = contrast
+                .iter()
+                .zip(&level_rows)
+                .filter(|(weight, _)| **weight != 0.0)
+                .flat_map(|(&weight, rows)| rows.iter().map(move |&row| (row, weight)))
+                .collect();
+            rows.sort_unstable_by_key(|&(row, _)| row);
+            rows
+        })
+        .collect();
+    let columns = p * curves.len();
+    let nnz = p * curves.iter().map(Vec::len).sum::<usize>();
+    if nnz as f64 > BLOCK_SPARSE_MAX_DENSITY * n as f64 * columns as f64 {
+        let mut dense = Array2::<f64>::zeros((n, columns));
+        for (curve, rows) in curves.iter().enumerate() {
+            let mut block = dense.slice_mut(s![.., curve * p..(curve + 1) * p]);
+            for &(row, weight) in rows {
+                block.row_mut(row).scaled_add(weight, &base.row(row));
+            }
+        }
+        return DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(dense));
+    }
+    let mut column_starts = Vec::with_capacity(columns + 1);
+    let mut row_indices = Vec::with_capacity(nnz);
+    let mut values = Vec::with_capacity(nnz);
+    column_starts.push(0);
+    for rows in &curves {
+        for column in base.columns() {
+            row_indices.extend(rows.iter().map(|&(row, _)| row));
+            values.extend(rows.iter().map(|&(row, weight)| weight * column[row]));
+            column_starts.push(row_indices.len());
+        }
+    }
+    sparse_columns(n, columns, column_starts, row_indices, values)
+}
+
+/// The sparse design with these compressed columns.
+pub(crate) fn sparse_columns(
+    nrows: usize,
+    ncols: usize,
+    column_starts: Vec<usize>,
+    row_indices: Vec<usize>,
+    values: Vec<f64>,
+) -> DesignMatrix {
+    let symbolic = faer::sparse::SymbolicSparseColMat::new_checked(
+        nrows,
+        ncols,
+        column_starts,
+        None,
+        row_indices,
+    );
+    DesignMatrix::Sparse(gam_linalg::matrix::SparseDesignMatrix::new(
+        SparseColMat::new(symbolic, values),
+    ))
 }
 
 pub(crate) fn tensor_product_design_from_sparse_marginals(
@@ -5616,24 +5715,6 @@ pub(crate) fn tensor_product_design_from_sparse_marginals(
     SparseColMat::try_new_from_triplets(n, total_cols, &triplets).map_err(|e| {
         BasisError::SparseCreation(format!(
             "failed to assemble sparse tensor product design: {e:?}"
-        ))
-    })
-}
-
-pub(crate) fn dense_local_margin_to_sparse(
-    dense: &Array2<f64>,
-) -> Result<SparseColMat<usize, f64>, BasisError> {
-    let expected_row_nnz = dense.ncols().min(4);
-    let mut triplets =
-        Vec::<Triplet<usize, usize, f64>>::with_capacity(dense.nrows() * expected_row_nnz);
-    for ((row, col), &value) in dense.indexed_iter() {
-        if value != 0.0 {
-            triplets.push(Triplet::new(row, col, value));
-        }
-    }
-    SparseColMat::try_new_from_triplets(dense.nrows(), dense.ncols(), &triplets).map_err(|e| {
-        BasisError::SparseCreation(format!(
-            "failed to convert tensor marginal design to sparse form: {e:?}"
         ))
     })
 }
@@ -6117,7 +6198,7 @@ pub(crate) fn build_tensor_bspline_basis(
     let mut marginalnum_basis = Vec::<usize>::with_capacity(feature_cols.len());
     let mut marginal_penalties = Vec::<Array2<f64>>::with_capacity(feature_cols.len());
     let mut marginal_function_grams = Vec::<Array2<f64>>::with_capacity(feature_cols.len());
-    let mut marginal_designs = Vec::<Array2<f64>>::with_capacity(feature_cols.len());
+    let mut marginal_designs = Vec::<DesignMatrix>::with_capacity(feature_cols.len());
     // Per-margin effective period: either user-set via `spec.periods` or
     // implied by a `PeriodicUniform` marginal knotspec (which the 1D B-spline
     // builder realizes as a cyclic B-spline basis).
@@ -6126,16 +6207,6 @@ pub(crate) fn build_tensor_bspline_basis(
     // margin specified without `spec.periods` would freeze as a plain
     // `Provided(knots)` open spline and lose its wrap-around at predict time.
     let mut marginal_effective_periods = Vec::<Option<f64>>::with_capacity(feature_cols.len());
-    // Per-marginal sparse representation, populated when the 1D builder returned
-    // a `DesignMatrix::Sparse`. Used to assemble the Khatri-Rao tensor product
-    // sparsely (only ∏(degree+1) nonzeros per row) instead of densifying to
-    // shape (n, ∏ q_j) up front. Periodic B-spline margins are local-support
-    // bases too; when the 1D builder returns them densely, we convert that
-    // marginal back to sparse form so cylinder/torus tensor products keep the
-    // same scale behavior as open tensor products.
-    let mut marginal_sparse =
-        Vec::<Option<SparseColMat<usize, f64>>>::with_capacity(feature_cols.len());
-
     // Reuse the robust 1D builder to ensure the same knot validation and
     // marginal derivative-penalty construction as standalone smooth terms.
     for (dim, (&col, marginalspec)) in feature_cols
@@ -6245,25 +6316,7 @@ pub(crate) fn build_tensor_bspline_basis(
         marginal_is_cr_flags.push(marginal_is_cr);
         marginal_degrees.push(effective_degree);
         marginalnum_basis.push(built.design.ncols());
-        // Capture the sparse representation of this marginal (when the
-        // 1D builder produced one) before densifying for the dense
-        // marginal cache used by `tensor_product_design_from_marginals`
-        // and `TensorProductDesignOperator`.
-        let dense_marginal = built.design.to_dense();
-        let sparse_view: Option<SparseColMat<usize, f64>> = match built.design.as_sparse() {
-            Some(sd) => {
-                let inner: &SparseColMat<usize, f64> = sd;
-                Some(inner.clone())
-            }
-            None => match (&marginalspec.knotspec, marginal_periodic) {
-                (BSplineKnotSpec::PeriodicUniform { .. }, _) | (_, Some(_)) => {
-                    Some(dense_local_margin_to_sparse(&dense_marginal)?)
-                }
-                _ => None,
-            },
-        };
-        marginal_sparse.push(sparse_view);
-        marginal_designs.push(dense_marginal);
+        marginal_designs.push(built.design);
         // A periodic margin carries the plain derivative roughness `∮(f^{(m)})²`,
         // not the harmonic roughness the 1-D builder ships for a cyclic smooth.
         // The harmonic seminorm's null space includes the fundamental harmonic
@@ -6318,9 +6371,25 @@ pub(crate) fn build_tensor_bspline_basis(
     }
 
     let total_cols: usize = marginalnum_basis.iter().product();
-    let mut dense_design = (!matches!(spec.identifiability, TensorBSplineIdentifiability::None))
-        .then(|| tensor_product_design_from_marginals(&marginal_designs))
-        .transpose()?;
+    let sparse_margins: Option<Vec<&SparseColMat<usize, f64>>> = marginal_designs
+        .iter()
+        .map(|margin| margin.as_sparse().map(|sparse| &**sparse))
+        .collect();
+    let raw_design = match sparse_margins {
+        Some(margins) => DesignMatrix::Sparse(gam_linalg::matrix::SparseDesignMatrix::new(
+            tensor_product_design_from_sparse_marginals(&margins)?,
+        )),
+        None => {
+            let margins = marginal_designs
+                .iter()
+                .map(|margin| Arc::new(margin.to_dense()))
+                .collect();
+            let operator = TensorProductDesignOperator::new(margins).map_err(|e| {
+                BasisError::InvalidInput(format!("TensorProductDesignOperator build failed: {e}"))
+            })?;
+            DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(operator)))
+        }
+    };
     let mut candidates = Vec::<PenaltyCandidate>::with_capacity(
         match spec.penalty_decomposition {
             TensorBSplinePenaltyDecomposition::MarginalKroneckerSum => {
@@ -6511,14 +6580,7 @@ pub(crate) fn build_tensor_bspline_basis(
                     "TensorBSpline requires at least 2 basis coefficients to enforce sum-to-zero identifiability"
                 );
             }
-            let dense_design_ref = dense_design.as_ref().ok_or_else(|| {
-                BasisError::InvalidInput(
-                    "tensor sum-to-zero identifiability requires a realized basis".to_string(),
-                )
-            })?;
-            let (_, z) = apply_sum_to_zero_constraint(dense_design_ref.view(), None)?;
-            let gauge = gam_problem::Gauge::sum_to_zero(z);
-            Some(gauge.block_transform(0))
+            Some(sum_to_zero_transform(&column_sums(&raw_design))?)
         }
         TensorBSplineIdentifiability::MarginalSumToZero => {
             // `ti(...)`: drop the marginal main effects by centering every
@@ -6544,10 +6606,7 @@ pub(crate) fn build_tensor_bspline_basis(
                          cannot remove its marginal main effect"
                     );
                 }
-                let (_, z_dim) = apply_sum_to_zero_constraint(marginal.view(), None)?;
-                let gauge_dim = gam_problem::Gauge::sum_to_zero(z_dim);
-                let z_dim = gauge_dim.block_transform(0);
-                z = kronecker_product(&z, &z_dim);
+                z = kronecker_product(&z, &sum_to_zero_transform(&column_sums(marginal))?);
             }
             Some(z)
         }
@@ -6565,13 +6624,6 @@ pub(crate) fn build_tensor_bspline_basis(
 
     if let Some(z) = z_opt.as_ref() {
         let gauge = gam_problem::Gauge::from_block_transforms(&[z.clone()]);
-        let dense = dense_design.as_mut().ok_or_else(|| {
-            BasisError::InvalidInput(
-                "tensor identifiability transform requires a realized basis".to_string(),
-            )
-        })?;
-        let restricted_design = gauge.restrict_design(dense);
-        *dense = restricted_design;
         candidates = candidates
             .into_iter()
             .map(|candidate| -> Result<PenaltyCandidate, BasisError> {
@@ -6627,39 +6679,9 @@ pub(crate) fn build_tensor_bspline_basis(
     }
 
     let filtered = filter_penalty_candidates(candidates)?;
-    let identifiability_is_none =
-        matches!(spec.identifiability, TensorBSplineIdentifiability::None);
-    // All marginals expose a sparse representation iff each `marginal_sparse`
-    // slot is `Some(...)`. Currently this is true when every marginal is a
-    // free-boundary, non-periodic 1D B-spline returned as
-    // `DesignMatrix::Sparse` from `build_bspline_basis_1d`. Periodic B-splines
-    // and other dense-only marginals leave a `None` and trigger the fall-back
-    // path. Identifiability transforms (`SumToZero`, `FrozenTransform`) make
-    // the tensor design dense in general, so we also gate on that.
-    let all_marginals_sparse = marginal_sparse.iter().all(Option::is_some);
-    let design = if let Some(dense_design) = dense_design {
-        DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(dense_design))
-    } else if identifiability_is_none && all_marginals_sparse {
-        // Sparse Khatri-Rao path: assemble the (n, ∏ q_j) tensor product
-        // directly as a SparseColMat, preserving the ∏(degree_j+1) nonzero
-        // structure per row instead of densifying to ∏ q_j columns. This is
-        // mathematically identical to `tensor_product_design_from_marginals`
-        // applied to the corresponding dense marginals.
-        let sparse_marginals: Vec<&SparseColMat<usize, f64>> = marginal_sparse
-            .iter()
-            .map(|m| m.as_ref().expect("all_marginals_sparse just verified"))
-            .collect();
-        let sparse_design = tensor_product_design_from_sparse_marginals(&sparse_marginals)?;
-        DesignMatrix::Sparse(gam_linalg::matrix::SparseDesignMatrix::new(sparse_design))
-    } else {
-        let marginals: Vec<Arc<Array2<f64>>> = marginal_designs
-            .iter()
-            .map(|m| Arc::new(m.clone()))
-            .collect();
-        let op = TensorProductDesignOperator::new(marginals).map_err(|e| {
-            BasisError::InvalidInput(format!("TensorProductDesignOperator build failed: {e}"))
-        })?;
-        DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(op)))
+    let design = match &z_opt {
+        Some(z) => charted_design(raw_design, z)?,
+        None => raw_design,
     };
 
     Ok(BasisBuildResult {
@@ -6686,77 +6708,9 @@ pub(crate) fn build_tensor_bspline_basis(
 }
 
 
-pub(crate) fn tensor_product_design_from_marginals(
-    marginal_designs: &[Array2<f64>],
-) -> Result<Array2<f64>, BasisError> {
-    if marginal_designs.is_empty() {
-        crate::bail_invalid_basis!("TensorBSpline requires at least one marginal basis");
-    }
-    let n = marginal_designs[0].nrows();
-    for (i, b) in marginal_designs.iter().enumerate().skip(1) {
-        if b.nrows() != n {
-            crate::bail_dim_basis!(
-                "tensor marginal row mismatch at dim {i}: expected {n}, got {}",
-                b.nrows()
-            );
-        }
-    }
-    let total_cols = marginal_designs.iter().try_fold(1usize, |acc, b| {
-        acc.checked_mul(b.ncols())
-            .ok_or_else(|| BasisError::DimensionMismatch("tensor basis too large".to_string()))
-    })?;
-    // Tensor-product Khatri-Rao: design[i, j] = Π_d marginal_d[i, j_d]
-    // where j is the multi-index (j_1, ..., j_D) flattened. Independent
-    // across rows; parallelize row chunks and fill the pre-allocated
-    // contiguous Array2 in place (no Vec-flatten-collect intermediate,
-    // which doubled the peak memory at large-scale N).
-    use ndarray::parallel::prelude::*;
-    use rayon::iter::{IntoParallelIterator, ParallelIterator};
-    let mut design = Array2::<f64>::zeros((n, total_cols));
-    design
-        .axis_chunks_iter_mut(ndarray::Axis(0), 1024)
-        .into_par_iter()
-        .enumerate()
-        .for_each(|(chunk_idx, mut block)| {
-            let row_offset = chunk_idx * 1024;
-            // Scratch buffers reused across rows in this chunk.
-            let mut cur = Vec::<f64>::with_capacity(total_cols);
-            let mut next = Vec::<f64>::with_capacity(total_cols);
-            for (local_i, mut out_row) in block.outer_iter_mut().enumerate() {
-                let i = row_offset + local_i;
-                cur.clear();
-                cur.push(1.0);
-                for b in marginal_designs {
-                    let q = b.ncols();
-                    next.clear();
-                    next.resize(cur.len() * q, 0.0);
-                    // Hoist the row view out of the inner `col` loop so the
-                    // q reads per `a_idx` reuse a single contiguous slice
-                    // instead of recomputing `b[[i, col]]` strides per cell.
-                    let b_row = b.row(i);
-                    let b_slice = b_row
-                        .as_slice()
-                        .expect("Array2 row from outer_iter is contiguous");
-                    for (a_idx, &aval) in cur.iter().enumerate() {
-                        let off = a_idx * q;
-                        let dst = &mut next[off..off + q];
-                        for col in 0..q {
-                            dst[col] = aval * b_slice[col];
-                        }
-                    }
-                    std::mem::swap(&mut cur, &mut next);
-                }
-                // `out_row` is a row of the contiguous C-major `design`
-                // Array2, so it is backed by a contiguous slice. Use a
-                // bulk slice copy instead of an element-by-element write
-                // loop.
-                let out_slice = out_row
-                    .as_slice_mut()
-                    .expect("design row is contiguous in C-major Array2");
-                out_slice.copy_from_slice(&cur);
-            }
-        });
-    Ok(design)
+/// `Xᵀ1`.
+fn column_sums(design: &DesignMatrix) -> Array1<f64> {
+    design.transpose_vector_multiply(&Array1::ones(design.nrows()))
 }
 
 /// Render a numeric factor level for an error message: an integer-valued code
@@ -6774,7 +6728,6 @@ pub fn build_random_effect_block(
     data: ArrayView2<'_, f64>,
     spec: &RandomEffectTermSpec,
 ) -> Result<RandomEffectBlock, BasisError> {
-    let n = data.nrows();
     let p = data.ncols();
     if spec.feature_col >= p {
         crate::bail_dim_basis!(
@@ -6823,14 +6776,11 @@ pub fn build_random_effect_block(
     };
 
     let q = kept_levels.len();
-    let mut level_to_col = BTreeMap::<u64, usize>::new();
-    for (idx, &bits) in kept_levels.iter().enumerate() {
-        if level_to_col.insert(bits, idx).is_some() {
-            crate::bail_invalid_basis!(
-                "random-effect term '{}' has duplicate frozen level bits {bits}",
-                spec.name
-            );
-        }
+    if kept_levels.iter().collect::<BTreeSet<_>>().len() != q {
+        crate::bail_invalid_basis!(
+            "random-effect term '{}' has duplicate frozen levels",
+            spec.name
+        );
     }
     // A FIXED categorical factor (`factor(g)` or a bare `+ g`; `lenient_unseen
     // == false`) must reject an out-of-vocabulary level rather than silently
@@ -6844,22 +6794,17 @@ pub fn build_random_effect_block(
     // `frozen_levels` presence marks the predict/frozen context; at fit the
     // vocabulary is derived from this very data, so no row is unseen.
     let strict_unseen = !spec.lenient_unseen && spec.frozen_levels.is_some();
-    let mut group_ids = Vec::with_capacity(n);
-    for (row, &v) in col.iter().enumerate() {
-        let bits = gam_data::canonical_level_bits(v);
-        let group_id = level_to_col.get(&bits).copied();
-        if strict_unseen && group_id.is_none() {
-            crate::bail_invalid_basis!(
-                "unseen level '{}' in fixed factor column '{}' at row {}; the factor's levels \
-                 were fixed at fit time and an out-of-vocabulary level cannot be predicted \
-                 (use group({}) for a random effect that tolerates held-out levels)",
-                fmt_level_value(v),
-                spec.name,
-                row,
-                spec.name
-            );
-        }
-        group_ids.push(group_id);
+    let group_ids = level_indices(col, &kept_levels);
+    if strict_unseen && let Some(row) = group_ids.iter().position(Option::is_none) {
+        crate::bail_invalid_basis!(
+            "unseen level '{}' in fixed factor column '{}' at row {}; the factor's levels \
+             were fixed at fit time and an out-of-vocabulary level cannot be predicted \
+             (use group({}) for a random effect that tolerates held-out levels)",
+            fmt_level_value(col[row]),
+            spec.name,
+            row,
+            spec.name
+        );
     }
 
     Ok(RandomEffectBlock {
@@ -7520,44 +7465,46 @@ pub(crate) fn apply_by_variable_to_local_build(
             data.ncols()
         );
     }
-    let weights = match by {
-        ByVariableSpec::Numeric => data.column(by_col).to_owned(),
-        ByVariableSpec::Level { value_bits, .. } => {
-            let value_bits = gam_data::canonical_level_bits(f64::from_bits(*value_bits));
-            data.column(by_col).mapv(|value| {
-                if gam_data::canonical_level_bits(value) == value_bits {
-                    1.0
-                } else {
-                    0.0
-                }
-            })
-        }
-    };
-    if weights.iter().any(|value| !value.is_finite()) {
-        crate::bail_invalid_basis!(
-            "by-variable smooth term '{term_name}' has non-finite by-column values"
-        );
-    }
-
+    let by_values = data.column(by_col);
     let mut dense = built
         .design
         .try_to_dense_by_chunks("by-variable smooth row gating")
         .map_err(BasisError::InvalidInput)?;
-    for (mut row, &weight) in dense.rows_mut().into_iter().zip(weights.iter()) {
-        row.mapv_inplace(|value| value * weight);
-    }
-    if let Some(offset) = built.affine_offset.as_mut() {
-        if offset.len() != weights.len() {
-            crate::bail_dim_basis!(
-                "by-variable smooth term '{term_name}' affine offset has {} rows but the by-variable has {}",
-                offset.len(),
-                weights.len()
-            );
+    match by {
+        ByVariableSpec::Numeric => {
+            if by_values.iter().any(|value| !value.is_finite()) {
+                crate::bail_invalid_basis!(
+                    "by-variable smooth term '{term_name}' has non-finite by-column values"
+                );
+            }
+            for (mut row, &weight) in dense.rows_mut().into_iter().zip(&by_values) {
+                row *= weight;
+            }
+            if let Some(offset) = built.affine_offset.as_mut() {
+                *offset *= &by_values;
+            }
+            built.design =
+                DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(dense));
         }
-        *offset *= &weights;
+        ByVariableSpec::Level { value_bits, .. } => {
+            let row_levels = level_indices(by_values, &[*value_bits]);
+            built.design =
+                level_contrast_design(dense.view(), &row_levels, Array2::eye(1).view());
+            gate_offset_to_levels(built.affine_offset.as_mut(), &row_levels);
+        }
     }
-    built.design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(dense));
     Ok(built)
+}
+
+/// A curve's fixed offset is present only at the rows the curve is.
+fn gate_offset_to_levels(offset: Option<&mut Array1<f64>>, row_levels: &[Option<usize>]) {
+    if let Some(offset) = offset {
+        for (value, level) in offset.iter_mut().zip(row_levels) {
+            if level.is_none() {
+                *value = 0.0;
+            }
+        }
+    }
 }
 
 /// Build the local smooth term for a `BySmooth` spec, which unifies numeric-by
@@ -7646,7 +7593,6 @@ pub(crate) fn build_by_smooth_local(
             }
             let p = inner.dim;
             let q = n_levels * p;
-            let n = data.nrows();
             let (level_lower_bounds, level_linear_constraints) =
                 replicate_shape_constraints_over_levels(
                     inner.shape_lower_bounds.as_ref(),
@@ -7660,18 +7606,14 @@ pub(crate) fn build_by_smooth_local(
                 .try_to_dense_by_chunks("by-factor smooth design gating")
                 .map_err(BasisError::InvalidInput)?;
 
-            // Gate each level into its own p-wide column block.
-            let mut combined = Array2::<f64>::zeros((n, q));
-            for (lvl_idx, &bits) in level_bits.iter().enumerate() {
-                let col_start = lvl_idx * p;
-                for row in 0..n {
-                    if gam_data::canonical_level_bits(data[[row, *feature_col]]) == bits {
-                        combined
-                            .slice_mut(s![row, col_start..col_start + p])
-                            .assign(&inner_dense.row(row));
-                    }
-                }
-            }
+            let row_levels = level_indices(data.column(*feature_col), &level_bits);
+            let design = level_contrast_design(
+                inner_dense.view(),
+                &row_levels,
+                Array2::eye(n_levels).view(),
+            );
+            let mut affine_offset = inner.affine_offset;
+            gate_offset_to_levels(affine_offset.as_mut(), &row_levels);
 
             // Build per-level INDEPENDENT penalties (#1427): one copy of each
             // inner penalty per level, but each confined to that single level's
@@ -7727,11 +7669,10 @@ pub(crate) fn build_by_smooth_local(
 
             Ok(LocalSmoothTermBuild {
                 dim: q,
-                design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(combined)),
-                // Exactly one factor block is active on every row. Each block
-                // represents the same anchored marginal, so its fixed lift is
-                // the inner lift once, not once per level.
-                affine_offset: inner.affine_offset,
+                design,
+                // At most one block is active on a row, so the inner lift
+                // enters once, not once per level.
+                affine_offset,
                 active_penalties: filtered.active,
                 joint_null_rotation,
                 dropped_penalties,
@@ -8086,40 +8027,27 @@ pub(crate) fn build_factor_smooth(
             .assign(&data.column(feature_col).mapv(|x| x - center));
         base = linear;
     }
-    let n = base.nrows();
     let p = base.ncols();
     let q = p * n_levels;
 
-    // Block-diagonal replicated design: row i contributes its marginal row to
-    // the column block owned by its grouping level, zeros elsewhere.
-    let mut dense = Array2::<f64>::zeros((n, q));
-    for i in 0..n {
-        let bits = gam_data::canonical_level_bits(data[[i, group_col]]);
-        let Some(level_idx) = levels.iter().position(|b| *b == bits) else {
-            // Held-out-group contract (#2365): `bs="re"` is a genuine random
-            // effect, so in the frozen (predict/replay) context a row whose
-            // group is outside the training vocabulary carries NO fitted
-            // deviation — its row stays all-zero across every group block and
-            // the prediction is the population component, mirroring
-            // `build_random_effect_block`'s lenient `group_id = None` rows.
-            // `fs`/`sz` estimate a per-level deviation FUNCTION (an unseen
-            // level has no zero-deviation fallback that means "population"),
-            // and the fit path derives `levels` from this very data, so both
-            // stay strict.
-            if matches!(spec.flavour, FactorSmoothFlavour::Re) && spec.group_frozen_levels.is_some()
-            {
-                continue;
-            }
-            return Err(BasisError::InvalidInput(format!(
-                "factor smooth term '{term_name}' saw an unseen grouping level at row {}",
-                i + 1
-            )));
-        };
-        let start = level_idx * p;
-        dense
-            .slice_mut(s![i, start..start + p])
-            .assign(&base.row(i));
+    // Held-out-group contract (#2365): `bs="re"` is a genuine random effect, so
+    // in the frozen (predict/replay) context a row whose group is outside the
+    // training vocabulary carries NO fitted deviation — its row stays all-zero
+    // and the prediction is the population component, mirroring
+    // `build_random_effect_block`'s lenient `group_id = None` rows. `fs`/`sz`
+    // estimate a per-level deviation FUNCTION (an unseen level has no
+    // zero-deviation fallback that means "population"), and the fit path derives
+    // `levels` from this very data, so both stay strict.
+    let row_levels = level_indices(data.column(group_col), &levels);
+    let lenient_unseen =
+        matches!(spec.flavour, FactorSmoothFlavour::Re) && spec.group_frozen_levels.is_some();
+    if !lenient_unseen && let Some(row) = row_levels.iter().position(Option::is_none) {
+        crate::bail_invalid_basis!(
+            "factor smooth term '{term_name}' saw an unseen grouping level at row {}",
+            row + 1
+        );
     }
+    let design = level_contrast_design(base.view(), &row_levels, Array2::eye(n_levels).view());
 
     // Penalties: replicate each marginal penalty into a block-diagonal
     // `I_L ⊗ S_j` so every level shares the same smoothing parameter λ_j (one
@@ -8293,7 +8221,7 @@ pub(crate) fn build_factor_smooth(
 
     Ok(LocalSmoothTermBuild {
         dim: q,
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(dense)),
+        design,
         // Exactly one group block is active on every row, so a common
         // marginal anchor contributes its lift once for that row.
         affine_offset: inner.affine_offset,
@@ -8365,21 +8293,18 @@ fn build_factor_level_slopes(
     let center = factor_smooth_marginal_center(&inner.metadata);
     let contrasts = orthonormal_helmert_contrasts(n_levels);
     let q = n_levels - 1;
-    let n = data.nrows();
-    let mut dense = Array2::<f64>::zeros((n, q));
-    for i in 0..n {
-        let bits = gam_data::canonical_level_bits(data[[i, group_col]]);
-        let Some(level_idx) = levels.iter().position(|b| *b == bits) else {
-            return Err(BasisError::InvalidInput(format!(
-                "level-slope term '{term_name}' saw an unseen grouping level at row {}",
-                i + 1
-            )));
-        };
-        let dx = data[[i, feature_col]] - center;
-        dense
-            .row_mut(i)
-            .assign(&(&contrasts.row(level_idx) * dx));
+    let row_levels = level_indices(data.column(group_col), &levels);
+    if let Some(row) = row_levels.iter().position(Option::is_none) {
+        crate::bail_invalid_basis!(
+            "level-slope term '{term_name}' saw an unseen grouping level at row {}",
+            row + 1
+        );
     }
+    let slope = data
+        .column(feature_col)
+        .mapv(|x| x - center)
+        .insert_axis(Axis(1));
+    let design = level_contrast_design(slope.view(), &row_levels, contrasts.view());
     let (penalty, scale) = normalize_penalty_in_constrained_space(&Array2::<f64>::eye(q))?;
     let filtered = crate::basis::filter_penalty_candidates(vec![PenaltyCandidate {
         matrix: ConstructiveQuadratic::try_from_dense_psd(penalty, "level-slope contrast penalty")?,
@@ -8411,7 +8336,7 @@ fn build_factor_level_slopes(
     // The marginal only fixes `c`; its own penalties are not this block's.
     Ok(LocalSmoothTermBuild {
         dim: q,
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(dense)),
+        design,
         affine_offset: None,
         active_penalties: filtered.active,
         joint_null_rotation,
@@ -8724,42 +8649,25 @@ pub(crate) fn build_single_local_smooth_term_for(
                 .design
                 .try_to_dense_by_chunks("sum-to-zero factor smooth")
                 .map_err(BasisError::InvalidInput)?;
-            let n = base.nrows();
             let p = base.ncols();
             let l_minus_one = levels.len() - 1;
-            // Canonicalize the stored level keys once so signed-zero / NaN codes
-            // match regardless of how the level set was interned (#2145/#2146).
-            let canon_levels: Vec<u64> = levels
-                .iter()
-                .map(|&b| gam_data::canonical_level_bits(f64::from_bits(b)))
-                .collect();
-            let mut dense = Array2::<f64>::zeros((n, p * l_minus_one));
-            for i in 0..n {
-                let bits = gam_data::canonical_level_bits(data[[i, *by_col]]);
-                let level_idx = canon_levels
-                    .iter()
-                    .position(|b| *b == bits)
-                    .ok_or_else(|| {
-                        BasisError::InvalidInput(format!(
-                            "sum-to-zero factor smooth term '{}' saw an unseen level at row {}",
-                            term.name,
-                            i + 1
-                        ))
-                    })?;
-                if level_idx < l_minus_one {
-                    let start = level_idx * p;
-                    dense
-                        .slice_mut(s![i, start..start + p])
-                        .assign(&base.row(i));
-                } else {
-                    for level in 0..l_minus_one {
-                        let start = level * p;
-                        dense
-                            .slice_mut(s![i, start..start + p])
-                            .assign(&base.row(i).mapv(|v| -v));
-                    }
-                }
+            let row_levels = level_indices(data.column(*by_col), levels);
+            if let Some(row) = row_levels.iter().position(Option::is_none) {
+                crate::bail_invalid_basis!(
+                    "sum-to-zero factor smooth term '{}' saw an unseen level at row {}",
+                    term.name,
+                    row + 1
+                );
             }
+            // The last level is minus the sum of the others.
+            let contrasts = Array2::from_shape_fn((levels.len(), l_minus_one), |(level, curve)| {
+                if level == l_minus_one {
+                    -1.0
+                } else {
+                    f64::from(level == curve)
+                }
+            });
+            let design = level_contrast_design(base.view(), &row_levels, contrasts.view());
             let mut candidates = Vec::<PenaltyCandidate>::with_capacity(
                 inner_built.active_penalties.len() * levels.len(),
             );
@@ -8894,8 +8802,7 @@ pub(crate) fn build_single_local_smooth_term_for(
             let mut dropped_penalties = std::mem::take(&mut inner_built.dropped_penalties);
             dropped_penalties.extend(filtered.dropped);
             inner_built.dim = p * l_minus_one;
-            inner_built.design =
-                DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(dense));
+            inner_built.design = design;
             inner_built.active_penalties = filtered.active;
             inner_built.dropped_penalties = dropped_penalties;
             inner_built.joint_null_rotation =
