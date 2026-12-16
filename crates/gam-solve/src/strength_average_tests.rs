@@ -171,6 +171,21 @@ fn the_average_does_not_depend_on_the_strength_it_starts_from() {
     }
 }
 
+/// A year instead of a decade in the unpenalized column changes nothing for the penalized ones.
+#[test]
+fn the_units_of_an_unpenalized_column_do_not_matter() {
+    let strengths = array![2.0, 0.6];
+    let [plain, scaled] = [1.0, 1e6].map(|units| {
+        let mut example = Example::new();
+        example.gram.row_mut(0).mapv_inplace(|entry| entry * units);
+        example.gram.column_mut(0).mapv_inplace(|entry| entry * units);
+        example.response[0] *= units;
+        let average = example.average(&strengths, 0, NoiseVariance::Known(0.4));
+        example.law(&strengths, &average).1.slice(s![1.., 1..]).to_owned()
+    });
+    assert_close(&scaled, &plain, 1e-6);
+}
+
 /// Coefficients that no row touches have no best strength and no average.
 #[test]
 fn a_penalty_without_data_has_no_average() {

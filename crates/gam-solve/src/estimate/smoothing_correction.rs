@@ -1635,7 +1635,8 @@ pub(crate) fn averaged_smoothing_correction(
                 gram.dot(&beta) + design.transpose_vector_multiply(&fit.likelihood_score());
             (gram, response)
         }
-        // The curvature of the Firth term is not in the row weights.
+        // The curvature of the Firth term is not in the row weights, so the difference stays, and
+        // with it the digits it loses at a limit.
         (None, pirls::FirthDiagnostics::Active { .. }) => {
             let mut gram = hessian.clone();
             for (penalty, &strength) in penalties.iter().zip(strengths) {

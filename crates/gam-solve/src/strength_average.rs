@@ -14,7 +14,7 @@
 //!
 //! - the coefficients are `b(0) + W(e∘γ)`,
 //! - `H(d)⁻¹ = H(0)⁻¹ + W·diag(e)·Wᵀ`,
-//! - the penalized deviance is `D(0) − Σ e_i γ_i²`,
+//! - the penalized deviance is `D(∞) + Σ γ_i²/(a_i(a_i d² + θ_i))`,
 //! - `ln|H(d)| − ln|S(d)|₊ = Σ ln(a_i d² + θ_i) − Σ ln(a'_i d² + θ'_i)` up to a constant, with `θ'`
 //!   and `a'` the same numbers of the penalties alone.
 //!
@@ -125,10 +125,11 @@ impl QuadraticFit<'_> {
         let pull = directions.t().dot(self.response);
 
         // `WᵀGW`, zero where it is only its own rounding.
-        let resolution = accumulation_growth(p) * self.gram.diag().sum();
+        let sizes = directions.mapv(f64::abs);
+        let terms = (self.gram.mapv(f64::abs).dot(&sizes) * &sizes).sum_axis(Axis(0));
         let mut seen = (self.gram.dot(&directions) * &directions).sum_axis(Axis(0));
-        seen.zip_mut_with(&column_squares(&directions), |seen, &size| {
-            if *seen <= resolution * size {
+        seen.zip_mut_with(&terms, |seen, &terms| {
+            if *seen <= accumulation_growth(p) * terms {
                 *seen = 0.0;
             }
         });
@@ -144,25 +145,33 @@ impl QuadraticFit<'_> {
         let own = Directions { held, free };
         let shared = self.shared_directions(index, reference)?;
 
-        let excess = |squared: f64| squared / (&own.held * &own.denominators(squared));
-        let fitted = excess(self.strengths[index].recip());
-        let explained = |excess: &Array1<f64>| -> f64 {
-            excess.iter().zip(&pull).map(|(excess, pull)| excess * pull * pull).sum()
+        // What the penalty adds to the deviance. As a sum of positive terms it falls with `d` in
+        // every digit, also where the fit leaves no noise.
+        let penalized = |denominators: &Array1<f64>| -> f64 {
+            let terms = pull.iter().zip(&own.free).zip(denominators);
+            terms
+                .filter(|&((_, &free), _)| free > 0.0)
+                .map(|((pull, free), under)| pull * pull / (free * under))
+                .sum()
         };
-        let at_fit = explained(&fitted);
+        let fit_squared = self.strengths[index].recip();
+        let fit_denominators = own.denominators(fit_squared);
+        let fitted = fit_squared / (&own.held * &fit_denominators);
+        let at_fit = penalized(&fit_denominators);
         let point = |d: f64| {
             let squared = d * d;
-            let excess = excess(squared);
-            let explained = explained(&excess);
+            let denominators = own.denominators(squared);
+            let excess = squared / (&own.held * &denominators);
+            let penalized = penalized(&denominators);
             let (misfit, noise) = match self.noise {
-                NoiseVariance::Known(noise) => (-explained / (2.0 * noise), noise),
+                NoiseVariance::Known(noise) => (penalized / (2.0 * noise), noise),
                 NoiseVariance::Profiled { estimate, deviance, degrees, floor } => {
-                    let here = smooth_floor_dp(deviance + at_fit - explained, floor).0;
-                    let there = smooth_floor_dp(deviance, floor).0;
+                    let unpenalized = (deviance - at_fit).max(0.0);
+                    let [here, there] = [penalized, at_fit]
+                        .map(|penalized| smooth_floor_dp(unpenalized + penalized, floor).0);
                     (0.5 * degrees * here.ln(), estimate * here / there)
                 }
             };
-            let denominators = own.denominators(squared);
             let density: f64 = seen
                 .iter()
                 .zip(&denominators)
@@ -190,12 +199,10 @@ impl QuadraticFit<'_> {
         for (entry, within) in spread.diag_mut().into_iter().zip(&within) {
             *entry += within;
         }
-        let squared = self.strengths[index].recip();
-        let under = own.denominators(squared);
         Ok(Some(StrengthAverage {
             shift: directions.dot(&(&average.mean - &(&fitted * &pull))),
             noise,
-            slope: -directions.dot(&(&pull * squared / (&under * &under))),
+            slope: -directions.dot(&(&pull * fit_squared / (&fit_denominators * &fit_denominators))),
             directions,
             spread,
         }))

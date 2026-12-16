@@ -83,7 +83,7 @@ fn interval(fit: &StandardFitResult, mode: InferenceCovarianceMode) -> [Array1<f
 }
 
 /// The share of the first `points` rows whose smoothing-corrected interval holds the truth, over
-/// 200 tables whose truth is drawn anew.
+/// 200 tables whose truth is drawn anew. The shares and mean widths of both intervals are printed.
 fn coverage(
     label: &str,
     formula: &str,
@@ -92,7 +92,7 @@ fn coverage(
     simulate: impl Fn(&mut CalibrationRng) -> Table,
 ) -> f64 {
     let mut rng = CalibrationRng::new(seed);
-    let tables: Vec<[f64; 2]> = (0..200)
+    let tables: Vec<[[f64; 2]; 2]> = (0..200)
         .map(|_| {
             let table = simulate(&mut rng);
             let fit = fitted(formula, &table.data);
@@ -102,20 +102,23 @@ fn coverage(
                     let held = (0..points)
                         .filter(|&row| (lower[row]..=upper[row]).contains(&table.truth[row]))
                         .count();
-                    held as f64 / points as f64
+                    let width: f64 = (0..points).map(|row| upper[row] - lower[row]).sum();
+                    [held as f64, width].map(|sum| sum / points as f64)
                 },
             )
         })
         .collect();
-    let [conditional, corrected] = [0, 1].map(|mode| {
-        let shares: Vec<f64> = tables.iter().map(|table| table[mode]).collect();
-        audit_replicate_coverage(&shares, LEVEL)
+    let [_, corrected] = [("conditional", 0), ("corrected", 1)].map(|(name, mode)| {
+        let shares: Vec<f64> = tables.iter().map(|table| table[mode][0]).collect();
+        let width = tables.iter().map(|table| table[mode][1]).sum::<f64>() / tables.len() as f64;
+        let share = audit_replicate_coverage(&shares, LEVEL);
+        eprintln!(
+            "[coverage] {label}, {name}: {:.4} (se {:.4}), mean width {width:.4}",
+            share.mean, share.se_mc,
+        );
+        share.mean
     });
-    eprintln!(
-        "[coverage] {label}: conditional {:.4} (se {:.4}), corrected {:.4} (se {:.4})",
-        conditional.mean, conditional.se_mc, corrected.mean, corrected.se_mc,
-    );
-    corrected.mean
+    corrected
 }
 
 /// The two searches for the smoothing strength may stop at slightly different points. With thirty
