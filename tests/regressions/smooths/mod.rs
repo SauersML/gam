@@ -28,7 +28,6 @@ mod quadrature_alo_smooth_test;
 mod regression_scale_basis_parsimony_501;
 mod smooth_extrapolation_axes_whole_class;
 mod smooth_fit_term_collection_bug_hunt_2_3;
-mod smooth_not_covariate_scale_invariant;
 mod summary_penalty_cursor_skips_unpenalized_re;
 mod sz_factor_smooth_fits_and_predicts;
 mod tensor_null_blocks_keep_a_supported_trend_1561;

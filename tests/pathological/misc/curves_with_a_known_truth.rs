@@ -18,7 +18,7 @@ struct Curve {
     terms: &'static [&'static str],
 }
 
-const CURVES: [Curve; 8] = [
+const CURVES: [Curve; 9] = [
     Curve {
         name: "a narrow bump",
         truth: |x| (-(x - 0.5).powi(2) / 0.005).exp(),
@@ -41,7 +41,17 @@ const CURVES: [Curve; 8] = [
         n: 240,
         sd: 0.1,
         bounds: [0.15, 0.5],
-        terms: &[],
+        terms: &["matern(x, nu=1/2, k=20)"],
+    },
+    // The search for the range once ended in a second optimum, which bends the ends of
+    // this curve to its mean (#1074).
+    Curve {
+        name: "a damped wave",
+        truth: |x| 0.5 + (1.5 * TAU * x).sin() * (-0.5 * x * x).exp(),
+        n: 160,
+        sd: 0.08,
+        bounds: [0.045, 0.15],
+        terms: &["matern(x, nu=3/2, k=18)"],
     },
     Curve {
         name: "a cubic",
@@ -127,6 +137,27 @@ fn a_smooth_of_repeated_values_recovers_the_truth() {
     for (x, value) in places.into_iter().zip(eta_at(&fit, 2, &[(0, &places)])) {
         assert!((value - truth(x)).abs() < 0.1, "{value} at {x}, not {}", truth(x));
     }
+}
+
+/// With fewer rows than twice the basis, a prior on the linear part once turned the line
+/// into its mean (#2355). Without a trend the linear part must still go.
+#[test]
+fn a_smooth_of_a_few_points_on_a_line_is_that_line() {
+    let fit = |x: &[f64], y: &[f64]| {
+        let fit = fit_standard("y ~ s(x)", &dataset(&[("x", x), ("y", y)]), &config("gaussian"));
+        (eta_at(&fit, 2, &[(0, x)]), fit.fit.edf_total().expect("an edf"))
+    };
+    for n in 5..16 {
+        let x: Vec<f64> = (0..n).map(|i| 0.5 * f64::from(i)).collect();
+        let (values, edf) = fit(&x, &x);
+        assert!((1.5..2.2).contains(&edf), "{n} rows: a line has {edf} degrees of freedom");
+        for (value, x) in values.iter().zip(&x) {
+            assert!((value - x).abs() < 1e-3, "{n} rows: {value} at {x}");
+        }
+    }
+    let x: Vec<f64> = (0..12).map(|i| 0.5 * f64::from(i)).collect();
+    let (_, edf) = fit(&x, &[1.0, -1.0].repeat(6));
+    assert!(edf < 1.4, "a zigzag has {edf} degrees of freedom");
 }
 
 #[test]

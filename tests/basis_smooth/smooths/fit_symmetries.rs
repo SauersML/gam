@@ -1,0 +1,276 @@
+//! A fit is a function of a set of rows. The order of the rows and of the terms may not
+//! change it, and neither may the units, the origin and the axes of the data.
+
+use crate::common::{config, dataset, eta_at, fit_standard, grid, noisy_curve, read_column};
+use gam::estimate::BlockRole;
+use gam::gamlss::GaussianLocationScaleFitResult;
+use gam::matrix::LinearOperator;
+use gam::smooth::build_term_collection_design;
+use gam::test_support::rng::TestRng;
+use gam::{FitConfig, FitResult, fit_from_formula};
+use std::f64::consts::{FRAC_PI_3, TAU};
+use std::path::Path;
+
+/// A fitted curve and, unless an exact solver made it, its degrees of freedom.
+struct Curve {
+    values: Vec<f64>,
+    edf: Option<f64>,
+}
+
+/// Fit `y ~ {terms}` to the covariates `x` and `z` and predict at `probes`.
+#[track_caller]
+fn curve(terms: &str, covariates: &[Vec<f64>], y: &[f64], probes: &[Vec<f64>]) -> Curve {
+    let mut columns: Vec<(&str, &[f64])> =
+        ["x", "z"].into_iter().zip(covariates.iter().map(Vec::as_slice)).collect();
+    columns.push(("y", y));
+    match fit_from_formula(&format!("y ~ {terms}"), &dataset(&columns), &config("gaussian")) {
+        Ok(FitResult::Standard(fit)) => {
+            let at: Vec<(usize, &[f64])> = probes.iter().map(Vec::as_slice).enumerate().collect();
+            Curve { values: eta_at(&fit, columns.len(), &at), edf: fit.fit.edf_total() }
+        }
+        Ok(FitResult::SplineScan(scan)) => {
+            let predict = |&x: &f64| scan.predict(x).expect("a prediction").0;
+            Curve { values: probes[0].iter().map(predict).collect(), edf: None }
+        }
+        Ok(_) => panic!("`{terms}` returned another kind of fit"),
+        Err(error) => panic!("`{terms}` failed: {error:?}"),
+    }
+}
+
+/// Require two curves that differ by at most `gap` and `edf` degrees of freedom.
+#[track_caller]
+fn assert_same(what: &str, one: &Curve, other: &Curve, [gap, edf]: [f64; 2]) {
+    let range = one.values.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), &v| {
+        (low.min(v), high.max(v))
+    });
+    assert!(range.1 - range.0 > 0.3, "{what}: a flat curve shows nothing");
+    let differences = one.values.iter().zip(&other.values).map(|(a, b)| (a - b).abs());
+    let found = [
+        differences.fold(0.0, f64::max),
+        one.edf.zip(other.edf).map_or(0.0, |(a, b)| (a - b).abs()),
+    ];
+    eprintln!("{what}: the curves differ by {:.1e}, the edf by {:.1e}", found[0], found[1]);
+    assert_eq!(one.edf.is_some(), other.edf.is_some(), "{what}: two kinds of fit");
+    assert!(found[0] <= gap && found[1] <= edf, "{what}: {found:?} is over {:?}", [gap, edf]);
+}
+
+fn each(values: &[f64], map: impl Fn(f64) -> f64) -> Vec<f64> {
+    values.iter().map(|&value| map(value)).collect()
+}
+
+/// The penalty or the smoothing parameter was once in units of the covariate (#1214,
+/// #1215, #1392), and the null space of a thin plate depended on its origin (#1269).
+#[test]
+fn a_smooth_does_not_depend_on_the_units_and_the_origin_of_its_covariate() {
+    let [x, y] = noisy_curve(400, 616, 0.2, |x| (TAU * x).sin());
+    let probes = each(&grid(15), |u| 0.05 + 0.9 * u);
+    let units: [(f64, f64); 4] = [(1e3, 0.0), (1e-3, 0.0), (1e6, 0.0), (1e-6, 0.0)];
+    let years = (46.0, 1952.0);
+    let cases: [(&str, f64, &[(f64, f64)]); 6] = [
+        ("s(x, bs=\"cr\")", 1e-6, &units),
+        ("s(x, double_penalty=false)", 1e-6, &units[..2]),
+        ("s(x, bs=\"tps\")", 1e-4, &[(10.0, 0.0), (1e3, 0.0), (1e-2, 0.0), (1e-3, 0.0)]),
+        ("s(x, bs=\"tps\")", 1e-5, &[(1.0, 1.0), (1.0, 10.0), (1.0, 50.0), (1.0, 100.0)]),
+        ("s(x, bs=\"ps\", k=10)", 1e-3, &[(100.0, 0.0), years]),
+        ("s(x, bs=\"ps\", k=10, double_penalty=false)", 1e-3, &[(100.0, 0.0), years]),
+    ];
+    for (terms, gap, maps) in cases {
+        let fit = |unit: f64, origin: f64| {
+            let [x, probes] = [&x, &probes].map(|values| each(values, |x| origin + unit * x));
+            curve(terms, &[x], &y, &[probes])
+        };
+        let base = fit(1.0, 0.0);
+        for &(unit, origin) in maps {
+            let what = format!("{terms} of {origin} + {unit} x");
+            assert_same(&what, &base, &fit(unit, origin), [gap, 1e-2]);
+        }
+    }
+}
+
+/// The two penalties of a P-spline leave a flat ridge in the criterion, and the search once
+/// ended on another side of it for the mirror image (#1548). The five samples are from the
+/// report; the third showed the error.
+#[test]
+fn a_smooth_of_the_mirror_image_is_the_mirror_image() {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("bench/datasets/refl1548");
+    let probes = each(&grid(60), |u| 3.6 * u - 1.8);
+    for sample in 0..5 {
+        let path = folder.join(format!("seed{sample}.csv"));
+        let [x, y] = ["x", "y"].map(|name| read_column(&path, name));
+        let fit = |sign: f64| {
+            let [x, probes] = [&x, &probes].map(|values| each(values, |x| sign * x));
+            curve("s(x, bs=\"ps\")", &[x], &y, &[probes])
+        };
+        assert_same(&format!("sample {sample}"), &fit(1.0), &fit(-1.0), [1e-3, 1e-2]);
+    }
+}
+
+/// These kernels read distances alone. The covariates were once scaled one by one (#1818),
+/// the range of the Matérn kernel started from the widths along the axes (#2252), and the
+/// null space of the Duchon spline depended on the origin (#1375).
+#[test]
+fn a_radial_smooth_does_not_depend_on_the_origin_and_the_axes() {
+    // Three times as long as wide: a round cloud would hide a scale for each axis.
+    let mut rng = TestRng::new(4242);
+    let cloud: [Vec<f64>; 2] = [3.0, 1.0].map(|side| (0..320).map(|_| side * rng.unit()).collect());
+    let y: Vec<f64> = (0..320)
+        .map(|i| (cloud[0][i] - 1.5).powi(2) + (cloud[1][i] - 0.5).powi(2))
+        .map(|square| 2.0 * (-square / 0.72).exp() + 0.1 * rng.normal())
+        .collect();
+    let u = grid(12);
+    let probes: [Vec<f64>; 2] = [
+        (0..144).map(|i| 1.15 + 0.7 * u[i / 12]).collect(),
+        (0..144).map(|i| 0.35 + 0.3 * u[i % 12]).collect(),
+    ];
+    let turned = |[x, z]: &[Vec<f64>; 2], angle: f64| {
+        let (sin, cos) = angle.sin_cos();
+        let turn = |a: f64, b: f64| {
+            x.iter().zip(z).map(|(x, z)| a * (x - 1.5) + b * (z - 0.5)).collect::<Vec<f64>>()
+        };
+        [turn(cos, -sin), turn(sin, cos)]
+    };
+    let moved = |points: &[Vec<f64>; 2], by: f64| [0, 1].map(|j| each(&points[j], |x| x + by));
+    for terms in ["duchon(x, z, k=49)", "duchon(x, z)", "thinplate(x, z)", "matern(x, z)"] {
+        let base = curve(terms, &cloud, &y, &probes);
+        for angle in [0.4, FRAC_PI_3, 2.2] {
+            let other = curve(terms, &turned(&cloud, angle), &y, &turned(&probes, angle));
+            assert_same(&format!("{terms} turned by {angle}"), &base, &other, [1e-4, 1e-3]);
+        }
+        if terms.starts_with("duchon") {
+            for by in [10.0, 100.0, 1000.0] {
+                let other = curve(terms, &moved(&cloud, by), &y, &moved(&probes, by));
+                assert_same(&format!("{terms} moved by {by}"), &base, &other, [1e-6, 1e-4]);
+            }
+        }
+    }
+}
+
+/// Equal distances between knots were once resolved by the row (#1378). In the sample of
+/// #2123 a loss of accuracy made the search stop early for one order of the rows only,
+/// with 52 degrees of freedom in place of 13.
+#[test]
+fn a_fit_does_not_depend_on_the_order_of_the_rows() {
+    let [x, y] = noisy_curve(300, 7, 0.2, |x| (8.0 * x).sin() + 1.2 * x);
+    let line = (vec![x], y, vec![grid(40)]);
+    let mut rng = TestRng::new(23);
+    let square: Vec<Vec<f64>> = (0..2).map(|_| (0..250).map(|_| rng.unit()).collect()).collect();
+    let bump = |x: f64, z: f64| 1.5 * (-((x - 0.5).powi(2) + (z - 0.5).powi(2)) / 0.125).exp();
+    let y: Vec<f64> =
+        (0..250).map(|i| bump(square[0][i], square[1][i]) + 0.1 * rng.normal()).collect();
+    let plane = (square.clone(), y, square);
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/te_2123_orig.csv");
+    let report: Vec<Vec<f64>> = ["x", "z"].map(|name| read_column(&path, name)).to_vec();
+    let report = (report.clone(), read_column(&path, "y"), report);
+    for (terms, (covariates, y, probes), bounds) in [
+        ("s(x, bs=\"tps\")", &line, [1e-4, 1e-2]),
+        ("s(x, bs=\"cr\")", &line, [1e-4, 1e-2]),
+        ("s(x, bs=\"ps\")", &line, [1e-4, 1e-2]),
+        ("duchon(x, z, k=49)", &plane, [1e-7, 1e-6]),
+        ("te(x, z)", &report, [1e-2, 0.5]),
+    ] {
+        let base = curve(terms, covariates, y, probes);
+        for shuffle in 0..4 {
+            let mut order: Vec<usize> = (0..y.len()).collect();
+            for i in (1..order.len()).rev() {
+                order.swap(i, rng.next_u64() as usize % (i + 1));
+            }
+            let shuffled = |values: &Vec<f64>| -> Vec<f64> {
+                order.iter().map(|&i| values[i]).collect()
+            };
+            let covariates: Vec<Vec<f64>> = covariates.iter().map(shuffled).collect();
+            let other = curve(terms, &covariates, &shuffled(y), probes);
+            assert_same(&format!("{terms}, shuffle {shuffle}"), &base, &other, bounds);
+        }
+    }
+}
+
+/// The search once ended at other smoothing parameters, and moved the fit by 2 to 10 % of
+/// its range (#1593).
+#[test]
+fn a_fit_does_not_depend_on_the_order_of_the_terms_and_the_margins() {
+    for (terms, swapped, product, gap) in [
+        ("s(x) + s(z)", "s(z) + s(x)", 0.0, 1e-2),
+        ("te(x, z, k=[8,8])", "te(z, x, k=[8,8])", 1.5, 1e-2),
+        ("s(x) + s(z) + ti(x, z, k=[6,6])", "s(z) + s(x) + ti(z, x, k=[6,6])", 1.5, 1e-3),
+    ] {
+        for seed in [1, 3, 5] {
+            let mut rng = TestRng::new(seed);
+            let points: [Vec<f64>; 2] = [0, 1].map(|_| (0..1000).map(|_| rng.unit()).collect());
+            let y: Vec<f64> = (0..1000)
+                .map(|i| (points[0][i], points[1][i]))
+                .map(|(x, z)| (3.0 * x).sin() + 0.8 * z * z + (2.0 * z).cos() + product * x * z)
+                .map(|mean| mean + 0.3 * rng.normal())
+                .collect();
+            let [one, other] = [terms, swapped].map(|terms| curve(terms, &points, &y, &points));
+            assert_same(&format!("{terms}, seed {seed}"), &one, &other, [gap, 0.5]);
+        }
+    }
+}
+
+/// A fixed floor under the deviance once changed the smoothing parameter of a small response
+/// (#1127), and the correction for that parameter once carried the dispersion twice (#582).
+#[test]
+fn a_gaussian_fit_moves_and_scales_with_its_response() {
+    let [x, y] = noisy_curve(400, 615, 0.3, |x| (TAU * x).sin());
+    let probes = each(&grid(25), |u| 0.02 + 0.96 * u);
+    let fit = |unit: f64, level: f64| {
+        let y = each(&y, |y| level + unit * y);
+        let fit = fit_standard("y ~ s(x)", &dataset(&[("x", &x), ("y", &y)]), &config("gaussian"));
+        let values = each(&eta_at(&fit, 2, &[(0, &probes)]), |value| (value - level) / unit);
+        (Curve { values, edf: fit.fit.edf_total() }, fit.fit)
+    };
+    let (base, reference) = fit(1.0, 0.0);
+    let variances = |fit: &gam::estimate::UnifiedFitResult| {
+        [fit.beta_covariance(), fit.beta_covariance_corrected()]
+            .map(|matrix| matrix.expect("a covariance").diag().to_vec())
+    };
+    let expected = variances(&reference);
+    let correction = expected[0].iter().zip(&expected[1]).map(|(a, b)| (b / a - 1.0).abs());
+    assert!(correction.fold(0.0, f64::max) > 1e-6, "there is no correction to check");
+    for unit in [1e8, 1e4, 1e2, 1e-2, 1e-4, 1e-5, 1e-6, 1e-8] {
+        let (scaled, result) = fit(unit, 0.0);
+        assert_same(&format!("{unit} y"), &base, &scaled, [1e-3, 1e-2]);
+        for (found, wanted) in result.lambdas.iter().zip(&reference.lambdas) {
+            assert!((found / wanted).ln().abs() < 5e-3, "{unit} y: λ = {found}, not {wanted}");
+        }
+        let scale = result.standard_deviation / (unit * reference.standard_deviation);
+        assert!((scale - 1.0).abs() < 1e-4, "{unit} y: the residual scale is off by {scale}");
+        for (found, wanted) in variances(&result).iter().flatten().zip(expected.iter().flatten()) {
+            let ratio = found / (unit * unit * wanted);
+            assert!((ratio - 1.0).abs() < 1e-2, "{unit} y: a variance is off by {ratio}");
+        }
+    }
+    assert_same("y + 1e4", &base, &fit(1.0, 1e4).0, [1e-6, 1e-4]);
+}
+
+/// The least sigma was once a fixed number in raw units (#884).
+#[test]
+fn a_location_scale_fit_scales_with_its_response() {
+    let wave = |x: f64| (TAU * x).sin();
+    let [x, noise] = noisy_curve(200, 42, 1.0, |_| 0.0);
+    let y: Vec<f64> =
+        x.iter().zip(&noise).map(|(&x, z)| wave(x) + (0.3 + 0.2 * wave(x)) * z).collect();
+    let noise_formula = Some("1 + s(x, bs='tps')".to_string());
+    let config = FitConfig { noise_formula, ..config("gaussian") };
+    let sigma = |unit: f64| -> Vec<f64> {
+        let data = dataset(&[("x", &x), ("y", &each(&y, |y| unit * y))]);
+        let fit = fit_from_formula("y ~ s(x, bs='tps')", &data, &config).expect("a fit");
+        let FitResult::GaussianLocationScale(fit) = fit else {
+            panic!("not a Gaussian location-scale fit");
+        };
+        let GaussianLocationScaleFitResult { fit, response_scale, sigma_floor, .. } = fit;
+        let floor = response_scale * sigma_floor;
+        assert!(floor > 0.0, "the least sigma is {floor}");
+        let design = build_term_collection_design(data.values.view(), &fit.noisespec_resolved);
+        let noise = &fit.fit.block_by_role(BlockRole::Scale).expect("a scale block").beta;
+        let eta = design.expect("the design of sigma").design.apply(noise);
+        let sigma = eta.iter().map(|eta| floor + eta.exp());
+        [floor].into_iter().chain(sigma).map(|sigma| sigma / unit).collect()
+    };
+    let base = sigma(1.0);
+    for unit in [1e-4, 0.05, 1e4] {
+        for (found, wanted) in sigma(unit).iter().zip(&base) {
+            assert!((found / wanted - 1.0).abs() < 1e-6, "{unit} y: {found}, not {wanted}");
+        }
+    }
+}

@@ -4,7 +4,6 @@ mod barrier_term_diverges_at_constraint_boundary;
 mod open_knot_derivative_sparse_scalar_consistency;
 pub(crate) mod penalized_complexity_prior;
 mod periodic_curve;
-pub(crate) mod te_k_consistency_easy_truth;
 mod wps_first_order_correction_basis_2672;
 mod boundary_conditions;
 mod periodic_smooths;

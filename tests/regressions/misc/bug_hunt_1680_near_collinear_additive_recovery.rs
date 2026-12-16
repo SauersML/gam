@@ -34,8 +34,7 @@
 //! still pin the #1680 recovery, now under a default that is no longer capped.
 //! This is the same defect class as the thin-plate over-sizing in #1074, and it
 //! is mechanistically adjacent to the double-penalty null-space pathologies
-//! (#1266 / #1371) and the additive term-order non-invariance
-//! (`bug_hunt_additive_smooth_fit_depends_on_term_order`).
+//! (#1266 / #1371) and the additive term-order non-invariance (#1593).
 //!
 //! The test fits the 4-smooth additive model on a small training sample, predicts
 //! on a large independent test sample, and asserts the truth-RMSE is within a

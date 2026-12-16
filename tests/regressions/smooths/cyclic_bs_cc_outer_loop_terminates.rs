@@ -11,8 +11,8 @@
 //!
 //! ## What is special about this repro vs the passing cyclic tests
 //!
-//! The existing cyclic coverage (`quality_vs_mgcv_cyclic_cubic.rs`,
-//! `periodic_formula_integration.rs`) always fits cyclic smooths with an
+//! The other cyclic tests (`quality_vs_mgcv_cyclic_cubic.rs`,
+//! `basis_smooth/misc/periodic_smooths.rs`) always fit cyclic smooths with an
 //! EXPLICIT period (`period_start=…, period_end=…`) and the production default
 //! outer-iteration budget. This repro exercises the previously-untested
 //! regime that hangs: `s(x, bs='cyclic')` with **no** period option, so the period

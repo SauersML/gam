@@ -87,7 +87,7 @@
 //! regression reports how far it moved rather than only that it moved.
 
 use crate::common::fit_standard;
-use crate::basis_smooth::smooths::owed_1378::ulp_distance;
+use crate::common::ulp_distance;
 use gam::inference::data::load_csvwith_inferred_schema;
 use gam::init_parallelism;
 use gam::solver::fit_orchestration::FitConfig;

@@ -146,7 +146,7 @@ fn duchon_fit_term_collection_gaussian_simulated_10d_p2_s1_rejects_infinite_diag
     // (power=1, Linear) → p=2, s=1 with 2·(p+s)=6 ≤ d=10 gives a radial kernel
     // that diverges at the origin ("pointwise kernel values"). The magic cubic
     // default (no explicit power) is valid in every dimension and is covered by
-    // `duchon_default_cubic_resolution`.
+    // `known_truths::a_duchon_spline_is_cubic_in_every_dimension`.
     assert_invalid_pure_duchon_simulated_10d(1, DuchonNullspaceOrder::Linear);
 }
 

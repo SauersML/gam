@@ -33,8 +33,7 @@
 //! quality. The deferred degeneracy was fixed but left UNGUARDED — a future
 //! regression in the constrained-chart penalty geometry would silently
 //! re-collapse the clamped fit with nothing red. This test now pins the
-//! quality so the fix cannot rot. (The sibling `bc_fit_quality_sanity.rs`
-//! pins the same contract on the `+0.3`-offset dataset.)
+//! quality so the fix cannot rot.
 
 use crate::common::{config, dataset, eta_at, fit_standard};
 use gam::{FitResult, fit_from_formula, init_parallelism};
@@ -43,8 +42,7 @@ use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Uniform};
 
 fn truth(x: f64) -> f64 {
-    // Zero vertical offset — the only difference from the passing
-    // `bc_fit_quality_sanity.rs` dataset, and the trigger for #500.
+    // No vertical offset: with one, #500 did not show.
     (2.0 * std::f64::consts::PI * x).sin()
 }
 

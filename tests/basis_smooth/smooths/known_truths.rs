@@ -1,0 +1,212 @@
+//! Every kind of smooth of one, two and three covariates recovers a known truth, whatever
+//! the size of its basis.
+
+use crate::common::recovery::{Truth, assert_recovery};
+use crate::common::{config, dataset, eta_at, fit_standard, grid, term_spec};
+use gam::basis::DuchonNullspaceOrder;
+use gam::smooth::{SmoothBasisSpec, build_term_collection_design};
+use gam::test_support::rng::TestRng;
+use gam::{ErrorCategory, fit_from_formula};
+use std::f64::consts::{PI, TAU};
+
+/// `n` random rows in the unit cube of `d` dimensions.
+fn cube(n: usize, d: usize) -> Vec<Vec<f64>> {
+    let mut rng = TestRng::new(41);
+    (0..n).map(|_| (0..d).map(|_| rng.unit()).collect()).collect()
+}
+
+/// A square grid of `n` by `n` points inside the unit square.
+fn lattice(n: usize) -> Vec<Vec<f64>> {
+    let at = |i: usize| 0.02 + 0.96 * i as f64 / (n - 1) as f64;
+    (0..n * n).map(|i| vec![at(i / n), at(i % n)]).collect()
+}
+
+/// A search for the range of a Matérn kernel that starts at 1 once gave a flat fit to the
+/// eight waves. A redundant penalty once had an infinite trace (#1379).
+#[test]
+fn smooths_of_one_covariate_recover_the_truth() {
+    let wave: Truth = |x| (TAU * x[0]).sin();
+    let two: Truth = |x| (2.0 * TAU * x[0]).sin();
+    let eight: Truth = |x| (8.0 * TAU * x[0]).sin();
+    let cubic: Truth = |x| x[0].powi(3);
+    let cases: [(&str, Truth); 24] = [
+        ("y ~ s(x, k=4)", wave),
+        ("y ~ s(x, k=6)", wave),
+        ("y ~ s(x, k=10)", wave),
+        ("y ~ s(x, k=20)", wave),
+        ("y ~ matern(x, nu=1/2)", two),
+        ("y ~ matern(x, nu=3/2)", two),
+        ("y ~ matern(x, nu=5/2)", two),
+        ("y ~ matern(x, nu=7/2)", two),
+        ("y ~ matern(x, nu=9/2)", two),
+        ("y ~ matern(x, nu=3/2)", eight),
+        ("y ~ matern(x, nu=5/2)", eight),
+        ("y ~ matern(x, nu=7/2)", eight),
+        ("y ~ matern(x, nu=9/2)", eight),
+        ("y ~ duchon(x, centers=50)", eight),
+        ("y ~ matern(x, nu=3/2, centers=5)", cubic),
+        ("y ~ matern(x, nu=3/2, centers=8)", cubic),
+        ("y ~ matern(x, nu=3/2, centers=12)", cubic),
+        // From nearly separate points to nearly a polynomial.
+        ("y ~ matern(x, length_scale=0.0001)", two),
+        ("y ~ matern(x, length_scale=0.001)", two),
+        ("y ~ matern(x, length_scale=0.01)", two),
+        ("y ~ matern(x, length_scale=0.2)", two),
+        ("y ~ matern(x, length_scale=10)", two),
+        ("y ~ matern(x, length_scale=100)", two),
+        ("y ~ matern(x, length_scale=1000)", two),
+    ];
+    let probes: Vec<Vec<f64>> = grid(60).iter().map(|u| vec![0.01 + 0.98 * u]).collect();
+    assert_recovery(&["x"], &cube(300, 1), &probes, 0.05, &cases);
+}
+
+/// The search for the range of a Matérn kernel once stopped early and gave the mean (#2122),
+/// a thin plate was off by three times the noise (#1074), and an interaction once lost its
+/// curvature unless the rows were on a grid (#1470).
+#[test]
+fn smooths_of_two_covariates_recover_the_truth() {
+    let sum: Truth = |x| 0.7 * (TAU * x[0]).sin() + 0.5 * (x[1] - 0.5).powi(2);
+    let waves: Truth = |x| (4.0 * TAU * x[0]).sin() * (4.0 * TAU * x[1]).cos();
+    let ridge: Truth = |x| (-(x[0] - x[1]).powi(2) / 0.01).exp();
+    let dome: Truth = |x| (PI * x[0]).sin() * (PI * x[1]).cos();
+    let slope: Truth = |x| (TAU * x[0]).sin() + 0.5 * x[1];
+    let parts: Truth = |x| {
+        let [a, b] = [TAU * x[0], TAU * x[1]];
+        a.sin() + b.cos() + a.sin() * b.sin()
+    };
+    let cases: [(&str, Truth); 11] = [
+        ("y ~ te(x, z, k=6)", sum),
+        ("y ~ te(x, z, k=10)", sum),
+        ("y ~ te(x, z, k=14)", sum),
+        ("y ~ te(x, z, k=12)", waves),
+        ("y ~ te(x, z, k=10)", ridge),
+        ("y ~ matern(x, z)", ridge),
+        ("y ~ duchon(x, z)", ridge),
+        ("y ~ thinplate(x, z)", ridge),
+        ("y ~ s(x, z, bs=\"tps\", k=10)", dome),
+        ("y ~ duchon(x, z, power=0.5)", dome),
+        ("y ~ s(x) + s(z) + ti(x, z)", parts),
+    ];
+    assert_recovery(&["x", "z"], &cube(500, 2), &lattice(12), 0.1, &cases);
+    let cases: [(&str, Truth); 2] = [("y ~ matern(x, z)", slope), ("y ~ thinplate(x, z)", slope)];
+    assert_recovery(&["x", "z"], &cube(400, 2), &lattice(12), 0.4, &cases);
+}
+
+#[test]
+fn tensor_products_of_three_covariates_recover_the_truth() {
+    let truth: Truth =
+        |x| x[0].cos() + 0.3 * x[1].sin() + 0.2 * x[2] + 0.1 * x[0].cos() * x[1].sin();
+    let cases: [(&str, Truth); 3] = [
+        ("y ~ te(u, v, w, k=4)", truth),
+        (
+            "y ~ te(u, v, w, bc=['periodic', 'natural', 'natural'], \
+             period=[2*pi, None, None], k=4)",
+            truth,
+        ),
+        (
+            "y ~ te(u, v, w, bc=['periodic', 'periodic', 'natural'], \
+             period=[2*pi, 2*pi, None], k=4)",
+            truth,
+        ),
+    ];
+    let rows = |n: usize| -> Vec<Vec<f64>> {
+        cube(n, 3).iter().map(|x| vec![TAU * x[0], TAU * x[1], 2.0 * x[2] - 1.0]).collect()
+    };
+    assert_recovery(&["u", "v", "w"], &rows(500), &rows(60), 0.05, &cases);
+}
+
+/// Ten knots need ten places. The number of knots is now at most the number of places, where
+/// it was once an error (#1541).
+#[test]
+fn a_cubic_spline_of_three_values_recovers_their_means() {
+    let truth: Truth = |x| [0.0, 2.0, -1.0][x[0] as usize] + (TAU * x[1]).sin();
+    let rows = |n: usize| -> Vec<Vec<f64>> {
+        cube(n, 2).iter().map(|x| vec![(3.0 * x[0]).floor(), x[1]]).collect()
+    };
+    let cases = [("y ~ s(x, bs=\"cr\", k=10) + s(z)", truth)];
+    assert_recovery(&["x", "z"], &rows(500), &rows(60), 0.3, &cases);
+}
+
+/// Each axis has a penalty of its own, which removes a covariate without effect.
+#[test]
+fn a_duchon_spline_with_scaled_axes_is_flat_along_an_irrelevant_axis() {
+    let rows = cube(400, 2);
+    let mut rng = TestRng::new(2024);
+    let [x, z] = [0, 1].map(|j| rows.iter().map(|row| row[j]).collect::<Vec<f64>>());
+    let y: Vec<f64> = x.iter().map(|x| (TAU * x).sin() + 0.05 * rng.normal()).collect();
+    let data = dataset(&[("x", &x), ("z", &z), ("y", &y)]);
+    let formula = "y ~ duchon(x, z, k=24, scale_dims=true)";
+    let fit = fit_standard(formula, &data, &config("gaussian"));
+    let along = |axis: usize| {
+        let values = eta_at(&fit, 3, &[(axis, &grid(101)), (1 - axis, &[0.5; 101])]);
+        let mean = values.iter().sum::<f64>() / 101.0;
+        (values.iter().map(|value| (value - mean).powi(2)).sum::<f64>() / 101.0).sqrt()
+    };
+    let [relevant, irrelevant] = [along(0), along(1)];
+    assert!((relevant - 0.707).abs() < 0.1, "the deviation along x is {relevant}");
+    assert!(irrelevant < 0.05, "the deviation along z is {irrelevant}");
+}
+
+/// The null space stays linear, and the kernel is the cube of the distance: 2 (2 + s) - d = 3.
+#[test]
+fn a_duchon_spline_is_cubic_in_every_dimension() {
+    let spec = |d: usize, options: &str| {
+        let rows = cube(64 + 24 * d, d);
+        let names: Vec<String> = (0..d).map(|j| format!("x{j}")).collect();
+        let columns: Vec<Vec<f64>> =
+            (0..d).map(|j| rows.iter().map(|row| row[j]).collect()).collect();
+        let mut table: Vec<(&str, &[f64])> =
+            names.iter().map(String::as_str).zip(columns.iter().map(Vec::as_slice)).collect();
+        table.push(("y", &columns[0]));
+        let formula = format!("y ~ duchon({}{options})", names.join(", "));
+        let spec = term_spec(&formula, &dataset(&table)).expect("a smooth");
+        match &spec.smooth_terms[0].basis {
+            SmoothBasisSpec::Duchon { spec, .. } => (spec.nullspace_order.clone(), spec.power),
+            other => panic!("`{formula}` is {other:?}"),
+        }
+    };
+    for d in [1, 2, 3, 8] {
+        assert_eq!(spec(d, ""), (DuchonNullspaceOrder::Linear, (d as f64 - 1.0) / 2.0), "{d}");
+    }
+    assert_eq!(spec(2, ", power=0.25"), (DuchonNullspaceOrder::Linear, 0.25));
+}
+
+/// A kernel wider than the distance between centers once lost the columns of dense centers:
+/// 54 were left of 75, and fewer of 150 (#1731).
+#[test]
+fn a_matern_smooth_has_as_many_columns_as_asked_for() {
+    let rows = cube(500, 2);
+    let [x, z] = [0, 1].map(|j| rows.iter().map(|row| 5.0 * row[j]).collect::<Vec<f64>>());
+    let data = dataset(&[("x", &x), ("z", &z), ("y", &x)]);
+    for k in [20, 50, 75, 100, 150] {
+        let spec = term_spec(&format!("y ~ matern(x, z, k={k})"), &data).expect("a smooth");
+        let design = build_term_collection_design(data.values.view(), &spec).expect("a design");
+        let columns = design.smooth.term_designs[0].ncols();
+        assert!(columns + 1 >= k && columns <= k, "k={k} gives {columns} columns");
+    }
+}
+
+#[test]
+fn matern_options_are_checked_and_have_one_meaning() {
+    let rows = cube(100, 2);
+    let [x, z] = [0, 1].map(|j| rows.iter().map(|row| row[j]).collect::<Vec<f64>>());
+    let data = dataset(&[("x", &x), ("z", &z), ("y", &x)]);
+    let basis = |nu: &str| {
+        let spec = term_spec(&format!("y ~ matern(x, nu={nu})"), &data).expect(nu);
+        serde_json::to_string(&spec.smooth_terms[0].basis).expect("the basis as JSON")
+    };
+    for (one, other) in [("1/2", ".5"), ("3/2", "1.5"), ("5/2", "2.5"), ("1/2", "half")] {
+        assert_eq!(basis(one), basis(other), "nu={one} is not nu={other}");
+    }
+    assert_ne!(basis("1/2"), basis("3/2"));
+    for (term, reason) in [
+        ("matern(x, length_scale=-1)", "positive"),
+        ("matern(x, length_scale=0)", "positive"),
+        ("matern(x, z, nu=.50)", "nu=1/2 is not supported for d>=2"),
+    ] {
+        let result = fit_from_formula(&format!("y ~ {term}"), &data, &config("gaussian"));
+        let error = result.err().expect(term);
+        assert_eq!(error.error_category(), ErrorCategory::Formula, "{term}: {error}");
+        assert!(error.to_string().contains(reason), "{term}: {error}");
+    }
+}
