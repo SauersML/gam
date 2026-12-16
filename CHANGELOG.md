@@ -8,6 +8,15 @@
   The low-level `gamfit._rust.debiased_functional` takes the penalty matrix `penalty` in place of
   `penalty_beta`.
 
+- **Posterior draws of a survival fit describe the fitted model.** `sample()` on a Royston-Parmar or
+  Weibull fit rebuilt a different likelihood from the one fitted: it dropped the prior weights and
+  the offset column, left the time basis uncentred, added a Weibull fit's saved baseline to the
+  coefficients that already carry it, and let time coefficients go negative, where the cumulative
+  hazard decreases. The draws now come from the fitted posterior inside the fitted cone, by
+  reflective Hamiltonian Monte Carlo (`method == "hmc"`). A survival fit saves its weight column.
+  Competing-risks fits, which `sample()` refused, and marginal-slope fits draw their Laplace
+  posterior.
+
 - **NUTS draws have the right spread again.** Under an adapted metric the sampler ended its
   trajectories by two turn tests that disagreed, and coordinates wider than the rest were drawn with
   too much variance. Draws for a given seed change.

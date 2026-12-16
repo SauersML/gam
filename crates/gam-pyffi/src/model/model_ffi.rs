@@ -308,7 +308,7 @@ struct SamplePayload {
     link_spec: String,
     /// The sampler that produced the draws, stamped by that sampler itself
     /// (`PosteriorSampler::label`): `"nuts"`, `"polya-gamma"`,
-    /// `"polya-gamma-jeffreys"`, `"laplace"`, `"truncated-laplace"`, or
+    /// `"polya-gamma-jeffreys"`, `"hmc"`, `"laplace"`, `"truncated-laplace"`, or
     /// `"conjugate-gaussian"`. Callers use it to badge the posterior or to warn
     /// when a class has fallen back to the approximate path.
     method: String,

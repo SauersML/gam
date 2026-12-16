@@ -33,7 +33,7 @@
 
 use gam::estimate::Dispersion;
 use gam::hmc::{
-    FamilyNutsInputs, GlmFlatInputs, NutsConfig, NutsResult, run_nuts_sampling_flattened_family,
+    GlmFlatInputs, NutsConfig, NutsResult, run_nuts_sampling_flattened_family,
 };
 use gam::smooth::{build_term_collection_design, weighted_blockwise_penalty_sum};
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
@@ -305,7 +305,7 @@ fn gam_penalized_binomial_posterior_matches_pymc_and_concentrates_with_lambda() 
 
         let res: NutsResult = run_nuts_sampling_flattened_family(
             likelihood.clone(),
-            FamilyNutsInputs::Glm(GlmFlatInputs {
+            GlmFlatInputs {
                 x: x_dense.view(),
                 y: y_arr.view(),
                 weights: weights.view(),
@@ -316,7 +316,7 @@ fn gam_penalized_binomial_posterior_matches_pymc_and_concentrates_with_lambda() 
                 dispersion: Dispersion::known(1.0).expect("unit known dispersion is valid"),
                 firth_bias_reduction: false,
                 offset: None,
-            }),
+            },
             &nuts_cfg,
         )
         .expect("gam binomial posterior sampling");

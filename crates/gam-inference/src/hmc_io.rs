@@ -33,7 +33,7 @@ use gam_linalg::roundoff::SymmetricAssembly;
 use gam_linalg::triangular::back_substitution_lower_transpose_guarded_into;
 use gam_problem::types::{
     GlmLikelihoodSpec, InverseLink, LikelihoodScaleMetadata, LikelihoodSpec,
-    ResolvedLikelihoodScale, ResponseFamily, StandardLink, is_valid_tweedie_power,
+    ResolvedLikelihoodScale, ResponseFamily, StandardLink,
 };
 use gam_solve::estimate::reml::{FirthDenseOperator, JeffreysHalfLogDet};
 use gam_solve::estimate::{UnifiedFitResult, validate_explicit_dense_hessian_for_whitening};
@@ -1203,7 +1203,6 @@ mod tests {
     };
     use crate::sample::PosteriorSampler;
     use gam_linalg::matrix::DesignMatrix;
-    use gam_models::survival::{PenaltyBlocks, SurvivalMonotonicityPenalty, SurvivalSpec};
     use gam_problem::types::{
         GlmLikelihoodSpec, InverseLink, LikelihoodScaleMetadata, LikelihoodSpec,
         LogLikelihoodNormalization, ResponseFamily, StandardLink,
@@ -4241,580 +4240,6 @@ mod tests {
             past_ceiling.err()
         );
     }
-
-    #[test]
-    fn survival_hmc_structural_monotonic_returns_finitevalues() {
-        let age_entry = array![1.0];
-        let age_exit = array![2.0];
-        let event_target = array![1u8];
-        let event_competing = array![0u8];
-        let sampleweight = array![1.0];
-        let x_entry = array![[1.0, 0.2]];
-        let x_exit = array![[1.0, 0.6]];
-        let x_derivative = array![[0.0, 1.0]];
-        let penalties = PenaltyBlocks::new(Vec::new());
-        let monotonicity = SurvivalMonotonicityPenalty { tolerance: 3.0 };
-        // The whitened origin is the mode. The event row's hazard density
-        // carries `log s` with `s = x_derivative · β = β[1]`, so a mode at
-        // `β[1] = 0` puts the origin on the density's `−∞` boundary: that is the
-        // exact value, not a representational failure. An interior mode keeps
-        // the structural derivative strictly positive.
-        let mode = array![0.0, 0.5];
-        let hessian = Array2::<f64>::eye(2);
-
-        let posterior = super::survival_hmc::SurvivalPosterior::new(
-            age_entry.view(),
-            age_exit.view(),
-            event_target.view(),
-            event_competing.view(),
-            sampleweight.view(),
-            x_entry.view(),
-            x_exit.view(),
-            x_derivative.view(),
-            None,
-            None,
-            None,
-            penalties,
-            monotonicity,
-            SurvivalSpec::Net,
-            true,
-            2,
-            mode.view(),
-            hessian.view(),
-        )
-        .expect("construct survival posterior");
-
-        let position = array![0.0, 0.0];
-        let mut grad = Array1::<f64>::zeros(2);
-        let logp = HamiltonianTarget::logp_and_grad(&posterior, &position, &mut grad);
-        assert!(logp.is_finite());
-        assert!(grad.iter().all(|v| v.is_finite()));
-    }
-
-    #[test]
-    fn survival_hmc_structural_monotonic_differs_from_linear_geometry() {
-        let age_entry = array![1.0];
-        let age_exit = array![2.0];
-        let event_target = array![1u8];
-        let event_competing = array![0u8];
-        let sampleweight = array![1.0];
-        let x_entry = array![[0.2, 0.1]];
-        let x_exit = array![[0.6, 0.3]];
-        let x_derivative = array![[1.0, 0.0]];
-        let monotonicity = SurvivalMonotonicityPenalty { tolerance: 3.0 };
-        let mode = array![0.0, 0.0];
-        let hessian = Array2::<f64>::eye(2);
-        let z = array![std::f64::consts::LN_2, 0.0];
-
-        let posterior_linear = super::survival_hmc::SurvivalPosterior::new(
-            age_entry.view(),
-            age_exit.view(),
-            event_target.view(),
-            event_competing.view(),
-            sampleweight.view(),
-            x_entry.view(),
-            x_exit.view(),
-            x_derivative.view(),
-            None,
-            None,
-            None,
-            PenaltyBlocks::new(Vec::new()),
-            monotonicity,
-            SurvivalSpec::Net,
-            false,
-            0,
-            mode.view(),
-            hessian.view(),
-        )
-        .expect("construct linear posterior");
-        let mut grad_linear = Array1::<f64>::zeros(2);
-        HamiltonianTarget::logp_and_grad(&posterior_linear, &z, &mut grad_linear);
-
-        let posterior_struct = super::survival_hmc::SurvivalPosterior::new(
-            age_entry.view(),
-            age_exit.view(),
-            event_target.view(),
-            event_competing.view(),
-            sampleweight.view(),
-            x_entry.view(),
-            x_exit.view(),
-            x_derivative.view(),
-            None,
-            None,
-            None,
-            PenaltyBlocks::new(Vec::new()),
-            monotonicity,
-            SurvivalSpec::Net,
-            true,
-            2,
-            mode.view(),
-            hessian.view(),
-        )
-        .expect("construct structural posterior");
-        let mut grad_struct = Array1::<f64>::zeros(2);
-        HamiltonianTarget::logp_and_grad(&posterior_struct, &z, &mut grad_struct);
-
-        assert!(
-            (grad_struct[0] - grad_linear[0]).abs() > 1e-6,
-            "expected structural and linear fallback gradients to differ"
-        );
-        assert!(grad_struct[0].is_finite());
-        assert!(grad_linear[0].is_finite());
-    }
-
-    #[test]
-    fn survival_hmc_log_posterior_is_the_potential_its_gradient_differentiates_2627() {
-        // NUTS integrates the returned gradient and scores the returned value, so the value
-        // must be the potential the gradient differentiates (#2627). The smoothing prior's
-        // share of the pair is the difference against the same target without the block: a
-        // value `V` and a gradient `g`. The prior `½βᵀS_λβ` is homogeneous of degree two in β,
-        // so Euler's theorem gives `V = ½ βᵀg` exactly, whatever the prior's strength. With a
-        // zero mode and an identity mode Hessian the whitened position is β itself.
-        let age_entry = array![1.0];
-        let age_exit = array![2.0];
-        let event_target = array![1u8];
-        let event_competing = array![0u8];
-        let sampleweight = array![1.0];
-        let x_entry = array![[1.0, 0.2]];
-        let x_exit = array![[1.0, 0.6]];
-        let x_derivative = array![[1.0, 0.0]];
-        let monotonicity = SurvivalMonotonicityPenalty { tolerance: 0.0 };
-        let mode = array![0.0, 0.0];
-        let hessian = Array2::<f64>::eye(2);
-        let block = || gam_models::survival::PenaltyBlock {
-            matrix: array![[1.0]],
-            lambda: 4.0,
-            range: 1..2,
-            nullspace_dim: 0,
-        };
-        let posterior = |blocks: Vec<gam_models::survival::PenaltyBlock>| {
-            super::survival_hmc::SurvivalPosterior::new(
-                age_entry.view(),
-                age_exit.view(),
-                event_target.view(),
-                event_competing.view(),
-                sampleweight.view(),
-                x_entry.view(),
-                x_exit.view(),
-                x_derivative.view(),
-                None,
-                None,
-                None,
-                PenaltyBlocks::new(blocks),
-                monotonicity,
-                SurvivalSpec::Net,
-                false,
-                0,
-                mode.view(),
-                hessian.view(),
-            )
-            .expect("construct survival posterior")
-        };
-        let penalized = posterior(vec![block()]);
-        let unpenalized = posterior(Vec::new());
-
-        let beta = array![1.1, 1.3];
-        let mut grad_penalized = Array1::<f64>::zeros(2);
-        let mut grad_unpenalized = Array1::<f64>::zeros(2);
-        let logp_penalized =
-            HamiltonianTarget::logp_and_grad(&penalized, &beta, &mut grad_penalized);
-        let logp_unpenalized =
-            HamiltonianTarget::logp_and_grad(&unpenalized, &beta, &mut grad_unpenalized);
-        assert!(
-            logp_penalized.is_finite() && logp_unpenalized.is_finite(),
-            "the fixture point must be inside the survival support: {logp_penalized} {logp_unpenalized}"
-        );
-
-        let prior_value = logp_unpenalized - logp_penalized;
-        let prior_gradient = &grad_unpenalized - &grad_penalized;
-        let euler_value = 0.5 * beta.dot(&prior_gradient);
-        // Both targets evaluate the same likelihood pieces at the same β, so the two sides
-        // differ only by the rounding of the operations separating them. The value side
-        // rounds the prior's three products, its subtraction from ℓ and the difference; the
-        // Euler side rounds the penalty gradient's two products, its sum with the score, the
-        // difference and the p-term dot product. The longer chain is p + 4 operations, over
-        // every operand either side touches.
-        let operand_magnitude = logp_penalized.abs()
-            + logp_unpenalized.abs()
-            + prior_value.abs()
-            + 0.5
-                * beta
-                    .iter()
-                    .zip(grad_penalized.iter().zip(grad_unpenalized.iter()))
-                    .map(|(b, (gp, gu))| b.abs() * (gp.abs() + gu.abs()))
-                    .sum::<f64>();
-        // `accumulation_growth(n)` is Wilkinson's `γ_n = n·u / (1 − n·u)`; it carries u itself.
-        let band = gam_linalg::roundoff::accumulation_growth(beta.len() + 4) * operand_magnitude;
-        assert!(
-            band < 0.5 * euler_value.abs(),
-            "the prior's share must dwarf the rounding band, or a factor-two error could hide in it: \
-             band {band:e}, prior {euler_value:e}"
-        );
-        assert!(
-            (prior_value - euler_value).abs() <= band,
-            "the returned value is not the potential the returned gradient differentiates: the \
-             prior contributes {prior_value:e} to the value and ½βᵀg = {euler_value:e} (band {band:e})"
-        );
-
-        // The gradient's prior is the fit's own penalty, `S_λβ` from the saved blocks. The sampled
-        // side rounds the penalty's two products, its sum with the score and the difference; the
-        // fitted side rounds the same two products.
-        let fitted_prior_gradient = PenaltyBlocks::new(vec![block()]).gradient(&beta);
-        let gradient_magnitude = grad_penalized
-            .iter()
-            .chain(grad_unpenalized.iter())
-            .fold(0.0_f64, |acc, v| acc.max(v.abs()));
-        for (sampled, fitted) in prior_gradient.iter().zip(fitted_prior_gradient.iter()) {
-            let gradient_band = gam_linalg::roundoff::accumulation_growth(4)
-                * (gradient_magnitude + fitted.abs());
-            assert!(
-                (sampled - fitted).abs() <= gradient_band,
-                "the sampler's prior gradient {sampled:e} is not the fit's penalty gradient {fitted:e}"
-            );
-        }
-    }
-
-    #[test]
-    fn survival_hmc_log_posterior_value_matches_its_gradient_along_random_directions_2627() {
-        // Along every whitened direction v the derivative of the returned value must be v·g, the
-        // returned gradient: NUTS integrates g and scores the value (#2627). Central differences D
-        // at h and h/2 give the Richardson value D_R = (4·D(h/2) − D(h))/3, whose remainder is
-        // O(h⁴), below the h² term |D(h) − D(h/2)|. Each value is rounded within γ_k times the
-        // absolute sum M of its pieces, so D_R carries at most 3·γ_k·M/h of rounding.
-        // h = u^{1/3}·max(1, ‖z0‖) balances that O(u/h) rounding against the O(h²) truncation.
-        use rand::SeedableRng;
-        let age_entry = array![1.0];
-        let age_exit = array![2.0];
-        let event_target = array![1u8];
-        let event_competing = array![0u8];
-        let sampleweight = array![1.0];
-        let x_entry = array![[1.0, 0.2]];
-        let x_exit = array![[1.0, 0.6]];
-        let x_derivative = array![[1.0, 0.0]];
-        let monotonicity = SurvivalMonotonicityPenalty { tolerance: 0.0 };
-        let mode = array![1.0, 1.0];
-        let hessian = array![[2.0, 0.3], [0.3, 1.5]];
-        let block = || gam_models::survival::PenaltyBlock {
-            matrix: array![[1.0]],
-            lambda: 4.0,
-            range: 1..2,
-            nullspace_dim: 0,
-        };
-        let posterior = super::survival_hmc::SurvivalPosterior::new(
-            age_entry.view(),
-            age_exit.view(),
-            event_target.view(),
-            event_competing.view(),
-            sampleweight.view(),
-            x_entry.view(),
-            x_exit.view(),
-            x_derivative.view(),
-            None,
-            None,
-            None,
-            PenaltyBlocks::new(vec![block()]),
-            monotonicity,
-            SurvivalSpec::Net,
-            false,
-            0,
-            mode.view(),
-            hessian.view(),
-        )
-        .expect("construct survival posterior");
-        // The same survival objective, read for the absolute sum of the value's pieces.
-        let objective = gam_models::survival::WorkingModelSurvival::from_engine_inputswith_offsets(
-            gam_models::survival::SurvivalEngineInputs {
-                age_entry: age_entry.view(),
-                age_exit: age_exit.view(),
-                event_target: event_target.view(),
-                event_competing: event_competing.view(),
-                sampleweight: sampleweight.view(),
-                x_entry: x_entry.view(),
-                x_exit: x_exit.view(),
-                x_derivative: x_derivative.view(),
-                monotonicity_constraint_rows: None,
-                monotonicity_constraint_offsets: None,
-            },
-            None,
-            PenaltyBlocks::new(vec![block()]),
-            monotonicity,
-            SurvivalSpec::Net,
-        )
-        .expect("construct survival objective");
-        let chol = posterior.chol().clone();
-        let value_at = |z: &Array1<f64>| -> (f64, f64) {
-            let mut scratch = Array1::<f64>::zeros(2);
-            let value = HamiltonianTarget::logp_and_grad(&posterior, z, &mut scratch);
-            let state = objective
-                .update_state(&(&mode + &chol.dot(z)))
-                .expect("the fixture point lies inside the survival support");
-            (value, 0.5 * state.deviance_magnitude + 0.5 * state.penalty_term)
-        };
-
-        let z0 = array![0.1, -0.05];
-        let mut grad0 = Array1::<f64>::zeros(2);
-        let logp0 = HamiltonianTarget::logp_and_grad(&posterior, &z0, &mut grad0);
-        assert!(
-            logp0.is_finite() && grad0.iter().all(|v| v.is_finite()),
-            "the fixture point must be inside the survival support: {logp0} {grad0}"
-        );
-        let beta0 = &mode + &chol.dot(&z0);
-        // A prior counted twice in the value makes its derivative exceed v·g by v·Lᵀ(S_λβ); the
-        // direction along Lᵀ(S_λβ) carries that gap undiluted, and seeded random directions follow.
-        let prior_gradient = chol.t().dot(&PenaltyBlocks::new(vec![block()]).gradient(&beta0));
-        let prior_gap = prior_gradient.dot(&prior_gradient).sqrt();
-        let mut directions = vec![&prior_gradient / prior_gap];
-        let mut rng = rand::rngs::StdRng::seed_from_u64(2627);
-        for _ in 0..3 {
-            let raw = Array1::from_shape_fn(2, |_| super::sample_standard_normal(&mut rng));
-            directions.push(&raw / raw.dot(&raw).sqrt());
-        }
-        // One evaluation rounds, per row, three predictor products of p terms and an offset, the
-        // interval's two exponentials and their difference, the event's logarithm and sum; then
-        // the whitening product, the prior's three products and the final subtraction.
-        let rows = age_exit.len();
-        let p = mode.len();
-        let growth = gam_linalg::roundoff::accumulation_growth(rows * (3 * (p + 1) + 5) + p + 4);
-        // u^{1/3} balances the rounding against the truncation at unit scale. The step scales with
-        // max(1, ‖z0‖) because z0 + h·v is itself rounded within u·‖z0‖, so a step of fixed absolute
-        // size stops resolving the position once ‖z0‖ is large.
-        let h = gam_linalg::roundoff::UNIT_ROUNDOFF.cbrt() * z0.dot(&z0).sqrt().max(1.0);
-
-        for (index, v) in directions.iter().enumerate() {
-            let at = |step: f64| value_at(&(&z0 + &(step * v)));
-            let (plus_h, magnitude_plus_h) = at(h);
-            let (minus_h, magnitude_minus_h) = at(-h);
-            let (plus_half, magnitude_plus_half) = at(0.5 * h);
-            let (minus_half, magnitude_minus_half) = at(-0.5 * h);
-            let coarse = (plus_h - minus_h) / (2.0 * h);
-            let fine = (plus_half - minus_half) / h;
-            let richardson = (4.0 * fine - coarse) / 3.0;
-            let magnitude = magnitude_plus_h
-                .max(magnitude_minus_h)
-                .max(magnitude_plus_half)
-                .max(magnitude_minus_half);
-            let band = (coarse - fine).abs() + 3.0 * growth * magnitude / h;
-            let directional = v.dot(&grad0);
-            if index == 0 {
-                assert!(
-                    band < 0.5 * prior_gap,
-                    "the band must stay below the doubled prior's gap along Lᵀ(S_λβ), or that \
-                     defect could hide in it: band {band:e}, gap {prior_gap:e}"
-                );
-            }
-            assert!(
-                (richardson - directional).abs() <= band,
-                "direction {index}: the returned value's derivative {richardson:e} is not the \
-                 returned gradient's v·g {directional:e} (band {band:e})"
-            );
-        }
-    }
-
-    #[test]
-    fn survival_hmc_fallback_barrier_rejects_offsets_below_monotonicity_threshold() {
-        let age_entry = array![1.0];
-        let age_exit = array![2.0];
-        let event_target = array![1u8];
-        let event_competing = array![0u8];
-        let sampleweight = array![1.0];
-        let x_entry = array![[1.0, 0.0]];
-        let x_exit = array![[1.0, 0.0]];
-        // Zero derivative design so derivative_offset_exit drives d_eta/dt.
-        let x_derivative = array![[0.0, 0.0]];
-        let penalties = PenaltyBlocks::new(Vec::new());
-        let monotonicity = SurvivalMonotonicityPenalty { tolerance: 3.0 };
-        let mode = array![0.0, 0.0];
-        let hessian = Array2::<f64>::eye(2);
-        let z = array![0.0, 0.0];
-
-        let posterior_no_offset = super::survival_hmc::SurvivalPosterior::new(
-            age_entry.view(),
-            age_exit.view(),
-            event_target.view(),
-            event_competing.view(),
-            sampleweight.view(),
-            x_entry.view(),
-            x_exit.view(),
-            x_derivative.view(),
-            None,
-            None,
-            Some(array![0.0].view()),
-            penalties.clone(),
-            monotonicity,
-            SurvivalSpec::Net,
-            false,
-            0,
-            mode.view(),
-            hessian.view(),
-        )
-        .expect("construct posterior without derivative offset");
-        let mut grad_no_offset = Array1::<f64>::zeros(2);
-        let logp_no_offset =
-            HamiltonianTarget::logp_and_grad(&posterior_no_offset, &z, &mut grad_no_offset);
-
-        let posteriorwith_offset = super::survival_hmc::SurvivalPosterior::new(
-            age_entry.view(),
-            age_exit.view(),
-            event_target.view(),
-            event_competing.view(),
-            sampleweight.view(),
-            x_entry.view(),
-            x_exit.view(),
-            x_derivative.view(),
-            None,
-            None,
-            Some(array![2.0].view()),
-            penalties,
-            monotonicity,
-            SurvivalSpec::Net,
-            false,
-            0,
-            mode.view(),
-            hessian.view(),
-        )
-        .expect("construct posterior with derivative offset");
-        let mut gradwith_offset = Array1::<f64>::zeros(2);
-        let logpwith_offset =
-            HamiltonianTarget::logp_and_grad(&posteriorwith_offset, &z, &mut gradwith_offset);
-
-        assert!(!logp_no_offset.is_finite());
-        assert!(!logpwith_offset.is_finite());
-        assert!(grad_no_offset.iter().all(|v| *v == 0.0));
-        assert!(gradwith_offset.iter().all(|v| *v == 0.0));
-    }
-
-    #[test]
-    fn survival_hmc_fallback_barrier_becomes_finite_once_offset_clears_guard() {
-        let age_entry = array![1.0];
-        let age_exit = array![2.0];
-        let event_target = array![1u8];
-        let event_competing = array![0u8];
-        let sampleweight = array![1.0];
-        let x_entry = array![[1.0, 0.0]];
-        let x_exit = array![[1.0, 0.0]];
-        let x_derivative = array![[0.0, 0.0]];
-        let penalties = PenaltyBlocks::new(Vec::new());
-        let monotonicity = SurvivalMonotonicityPenalty { tolerance: 3.0 };
-        let mode = array![0.0, 0.0];
-        let hessian = Array2::<f64>::eye(2);
-        let z = array![0.0, 0.0];
-
-        let posterior_below_guard = super::survival_hmc::SurvivalPosterior::new(
-            age_entry.view(),
-            age_exit.view(),
-            event_target.view(),
-            event_competing.view(),
-            sampleweight.view(),
-            x_entry.view(),
-            x_exit.view(),
-            x_derivative.view(),
-            None,
-            None,
-            Some(array![2.0].view()),
-            penalties.clone(),
-            monotonicity,
-            SurvivalSpec::Net,
-            false,
-            0,
-            mode.view(),
-            hessian.view(),
-        )
-        .expect("construct posterior below derivative guard");
-        let mut grad_below_guard = Array1::<f64>::zeros(2);
-        let logp_below_guard =
-            HamiltonianTarget::logp_and_grad(&posterior_below_guard, &z, &mut grad_below_guard);
-
-        let posterior_above_guard = super::survival_hmc::SurvivalPosterior::new(
-            age_entry.view(),
-            age_exit.view(),
-            event_target.view(),
-            event_competing.view(),
-            sampleweight.view(),
-            x_entry.view(),
-            x_exit.view(),
-            x_derivative.view(),
-            None,
-            None,
-            Some(array![3.1].view()),
-            penalties,
-            monotonicity,
-            SurvivalSpec::Net,
-            false,
-            0,
-            mode.view(),
-            hessian.view(),
-        )
-        .expect("construct posterior above derivative guard");
-        let mut grad_above_guard = Array1::<f64>::zeros(2);
-        let logp_above_guard =
-            HamiltonianTarget::logp_and_grad(&posterior_above_guard, &z, &mut grad_above_guard);
-
-        assert!(!logp_below_guard.is_finite());
-        assert!(logp_above_guard.is_finite());
-        assert!(grad_below_guard.iter().all(|v| *v == 0.0));
-        assert!(grad_above_guard.iter().all(|v| v.is_finite()));
-    }
-
-    #[test]
-    fn survival_hmc_structural_monotonic_handles_sparse_multirow_geometry() {
-        let age_entry = array![1.0, 1.2];
-        let age_exit = array![2.0, 2.4];
-        let event_target = array![1u8, 1u8];
-        let event_competing = array![0u8, 0u8];
-        let sampleweight = array![1.0, 1.0];
-        let x_entry = array![[0.1, 0.0, 0.2], [0.2, 0.1, 0.2]];
-        let x_exit = array![[0.4, 0.2, 0.3], [0.6, 0.1, 0.3]];
-        // First row constrains only column 0, second row constrains columns 0 and 1.
-        let x_derivative = array![[1.0, 0.0, 0.0], [0.5, 1.0, 0.0]];
-        let monotonicity = SurvivalMonotonicityPenalty { tolerance: 3.0 };
-        let mode = array![4.0, 2.0, 0.0];
-        let hessian = Array2::<f64>::eye(3);
-        let z = array![0.05, -0.1, 0.15];
-
-        let posterior = super::survival_hmc::SurvivalPosterior::new(
-            age_entry.view(),
-            age_exit.view(),
-            event_target.view(),
-            event_competing.view(),
-            sampleweight.view(),
-            x_entry.view(),
-            x_exit.view(),
-            x_derivative.view(),
-            None,
-            None,
-            None,
-            PenaltyBlocks::new(Vec::new()),
-            monotonicity,
-            SurvivalSpec::Net,
-            true,
-            2,
-            mode.view(),
-            hessian.view(),
-        )
-        .expect("construct structural posterior");
-
-        let mut grad = Array1::<f64>::zeros(3);
-        let logp = HamiltonianTarget::logp_and_grad(&posterior, &z, &mut grad);
-        assert!(logp.is_finite());
-        assert!(grad.iter().all(|v| v.is_finite()));
-        let h = 1e-6;
-        for axis in 0..z.len() {
-            let mut plus = z.clone();
-            let mut minus = z.clone();
-            plus[axis] += h;
-            minus[axis] -= h;
-            let mut plus_grad = Array1::<f64>::zeros(3);
-            let mut minus_grad = Array1::<f64>::zeros(3);
-            let plus_logp = HamiltonianTarget::logp_and_grad(&posterior, &plus, &mut plus_grad);
-            let minus_logp = HamiltonianTarget::logp_and_grad(&posterior, &minus, &mut minus_grad);
-            let finite_difference = (plus_logp - minus_logp) / (2.0 * h);
-            assert!(
-                (grad[axis] - finite_difference).abs() <= 2e-5 * finite_difference.abs().max(1.0),
-                "structural sparse HMC gradient[{axis}]: analytic={}, finite_difference={finite_difference}",
-                grad[axis]
-            );
-        }
-    }
 }
 
 /// Implement HamiltonianTarget for NUTS with analytical gradients.
@@ -5044,6 +4469,10 @@ pub enum PosteriorSampler {
     /// `min(1, |I(β')|^½ / |I(β)|^½)`. The counts are the draw phase's
     /// accepted proposals out of its proposals; `rhat` / `ess` are measured.
     PolyaGammaJeffreysMetropolis { accepted: usize, proposals: usize },
+    /// Reflective HMC around the Gaussian approximation, corrected by a
+    /// Metropolis test to the exact survival posterior. The counts are the kept
+    /// transitions' accepted proposals out of all; `rhat` / `ess` are measured.
+    ReflectiveHmc { accepted: usize, proposals: usize },
     /// Independent draws from the Gaussian (Laplace) posterior
     /// approximation, including its exact rejection-truncated and
     /// latent-chart forms; `rhat = 1.0` and `ess = n_draws` hold by
@@ -5067,6 +4496,7 @@ impl PosteriorSampler {
             Self::Nuts => "nuts",
             Self::PolyaGammaGibbs => "polya-gamma",
             Self::PolyaGammaJeffreysMetropolis { .. } => "polya-gamma-jeffreys",
+            Self::ReflectiveHmc { .. } => "hmc",
             Self::Laplace => "laplace",
             Self::TruncatedLaplaceHmc => "truncated-laplace",
             Self::ConjugateGaussian => "conjugate-gaussian",
@@ -5078,6 +4508,10 @@ impl PosteriorSampler {
     pub fn acceptance_rate(self) -> Option<f64> {
         match self {
             Self::PolyaGammaJeffreysMetropolis {
+                accepted,
+                proposals,
+            }
+            | Self::ReflectiveHmc {
                 accepted,
                 proposals,
             } => Some(accepted as f64 / proposals as f64),
@@ -5098,6 +4532,7 @@ impl PosteriorSampler {
             Self::Nuts
             | Self::PolyaGammaGibbs
             | Self::PolyaGammaJeffreysMetropolis { .. }
+            | Self::ReflectiveHmc { .. }
             | Self::ConjugateGaussian => true,
             Self::Laplace | Self::TruncatedLaplaceHmc => false,
         }
@@ -5147,8 +4582,8 @@ pub(crate) fn mixing_converged(rhat: f64, ess: f64) -> bool {
 }
 
 /// Runs `n_chains` Markov chains of dimension `p` until they mix, and returns the
-/// transitions each chain ran. `transition(chain, draw)` advances `chain` by one
-/// transition and writes its new state into `draw`.
+/// transitions each chain ran. `advance` fills a `(chain, draw, coefficient)`
+/// window with each chain's next states.
 ///
 /// Burn-in runs in windows that double from the fewest draws split R-hat needs,
 /// and ends at the first window whose chains meet [`NUTS_CONVERGENCE`]. When every
@@ -5159,18 +4594,14 @@ pub(crate) fn burn_in_until_mixed(
     p: usize,
     sampler: &str,
     transitions: &str,
-    mut transition: impl FnMut(usize, ndarray::ArrayViewMut1<'_, f64>) -> Result<(), String>,
+    mut advance: impl FnMut(ndarray::ArrayViewMut3<'_, f64>) -> Result<(), String>,
 ) -> Result<usize, String> {
     let mut window_len = MIN_NUTS_SAMPLES;
     let mut burn_in = 0usize;
     let mut disagreeing_windows = 0usize;
     loop {
         let mut window = Array3::<f64>::zeros((n_chains, window_len, p));
-        for chain in 0..n_chains {
-            for t in 0..window_len {
-                transition(chain, window.slice_mut(s![chain, t, ..]))?;
-            }
-        }
+        advance(window.view_mut())?;
         burn_in += window_len;
         let (rhat, ess) = compute_split_rhat_and_ess(&window);
         if mixing_converged(rhat, ess) {
@@ -5334,6 +4765,15 @@ where
 }
 
 impl NutsResult {
+    /// Replace the draws, with the mean and standard deviation they have.
+    pub(crate) fn set_samples(&mut self, samples: Array2<f64>) {
+        self.posterior_mean = samples
+            .mean_axis(Axis(0))
+            .unwrap_or_else(|| Array1::zeros(samples.ncols()));
+        self.posterior_std = samples.std_axis(Axis(0), 1.0);
+        self.samples = samples;
+    }
+
     /// Computes the posterior mean of a function applied to coefficients.
     /// Returns 0.0 if samples is empty to avoid divide-by-zero.
     pub fn posterior_mean_of<F>(&self, f: F) -> f64
@@ -5555,29 +4995,24 @@ pub(crate) fn run_logit_polya_gamma_gibbs(
         Ok(())
     };
 
-    let burn_in = burn_in_until_mixed(
-        NUTS_CHAINS,
-        p,
-        "Pólya-Gamma Gibbs",
-        "sweeps",
-        |chain, mut draw| {
-            let state = &mut chains[chain];
-            sweep(chain, state)?;
-            draw.assign(&state.beta);
-            Ok(())
-        },
-    )?;
-
-    let mut samples_array = Array3::<f64>::zeros((NUTS_CHAINS, config.n_samples, p));
-    for (chain, state) in chains.iter_mut().enumerate() {
-        state.accepted = 0;
-        for s in 0..config.n_samples {
-            sweep(chain, state)?;
-            samples_array
-                .slice_mut(ndarray::s![chain, s, ..])
-                .assign(&state.beta);
+    let mut fill = |mut draws: ndarray::ArrayViewMut3<'_, f64>| -> Result<(), String> {
+        for (chain, (state, mut chain_draws)) in chains
+            .iter_mut()
+            .zip(draws.axis_iter_mut(Axis(0)))
+            .enumerate()
+        {
+            state.accepted = 0;
+            for mut draw in chain_draws.axis_iter_mut(Axis(0)) {
+                sweep(chain, state)?;
+                draw.assign(&state.beta);
+            }
         }
-    }
+        Ok(())
+    };
+    let burn_in =
+        burn_in_until_mixed(NUTS_CHAINS, p, "Pólya-Gamma Gibbs", "sweeps", &mut fill)?;
+    let mut samples_array = Array3::<f64>::zeros((NUTS_CHAINS, config.n_samples, p));
+    fill(samples_array.view_mut())?;
     let sampler = if jeffreys_prior {
         let accepted = chains.iter().map(|state| state.accepted).sum::<usize>();
         let proposals = NUTS_CHAINS * config.n_samples;
@@ -6070,39 +5505,6 @@ pub struct GlmFlatInputs<'a> {
     pub offset: Option<ArrayView1<'a, f64>>,
 }
 
-/// Flat survival inputs for engine-facing HMC APIs.
-pub struct SurvivalFlatInputs<'a> {
-    pub age_entry: ArrayView1<'a, f64>,
-    pub age_exit: ArrayView1<'a, f64>,
-    pub event_target: ArrayView1<'a, u8>,
-    pub event_competing: ArrayView1<'a, u8>,
-    pub weights: ArrayView1<'a, f64>,
-    pub x_entry: ArrayView2<'a, f64>,
-    pub x_exit: ArrayView2<'a, f64>,
-    pub x_derivative: ArrayView2<'a, f64>,
-    pub eta_offset_entry: Option<ArrayView1<'a, f64>>,
-    pub eta_offset_exit: Option<ArrayView1<'a, f64>>,
-    pub derivative_offset_exit: Option<ArrayView1<'a, f64>>,
-}
-
-/// Flattened numeric inputs for Royston-Parmar NUTS sampling.
-pub struct SurvivalNutsInputs<'a> {
-    pub flat: SurvivalFlatInputs<'a>,
-    pub penalties: gam_models::survival::PenaltyBlocks,
-    pub monotonicity: gam_models::survival::SurvivalMonotonicityPenalty,
-    pub spec: gam_models::survival::SurvivalSpec,
-    pub structurally_monotonic: bool,
-    pub structural_time_columns: usize,
-    pub mode: ArrayView1<'a, f64>,
-    pub hessian: ArrayView2<'a, f64>,
-}
-
-/// Family-dispatched flattened NUTS inputs.
-pub enum FamilyNutsInputs<'a> {
-    Glm(GlmFlatInputs<'a>),
-    Survival(Box<SurvivalNutsInputs<'a>>),
-}
-
 /// Return the explicit fitted penalized Hessian used for HMC/NUTS whitening.
 ///
 /// This is the only supported upstream-to-HMC curvature handoff: callers must
@@ -6130,308 +5532,83 @@ pub fn explicit_fit_hessian_for_whitening<'a>(
     Ok(hessian)
 }
 
-/// Family-agnostic flattened posterior-sampling entrypoint across all supported
-/// likelihood families. A Gaussian-identity target is Gaussian in closed form,
-/// so it draws exactly from that conjugate posterior; a standard Bernoulli-logit
-/// target uses Pólya-Gamma Gibbs when its assumptions hold; every other family
-/// runs NUTS.
+/// Draws from the posterior of a GLM at fixed smoothing parameters. A
+/// Gaussian-identity target is Gaussian in closed form, so it draws exactly from
+/// that conjugate posterior. A Bernoulli-logit target without an offset uses
+/// Pólya-Gamma Gibbs, whose augmentation needs unit weights and `η = Xβ`. Every
+/// other supported family runs NUTS.
 pub fn run_nuts_sampling_flattened_family(
     likelihood: LikelihoodSpec,
-    inputs: FamilyNutsInputs<'_>,
+    glm: GlmFlatInputs<'_>,
     config: &NutsConfig,
 ) -> Result<NutsResult, String> {
-    let resolved_glm_likelihood = match &inputs {
-        FamilyNutsInputs::Glm(glm) => Some(GlmLikelihoodSpec {
-            spec: likelihood.clone(),
-            scale: glm.likelihood_scale,
-        }),
-        FamilyNutsInputs::Survival(_) => None,
+    let likelihood = GlmLikelihoodSpec {
+        spec: likelihood,
+        scale: glm.likelihood_scale,
     };
-    if let (Some(resolved), FamilyNutsInputs::Glm(glm)) =
-        (resolved_glm_likelihood.as_ref(), &inputs)
-    {
-        // Validate family/scale ownership before dispatch, including the PG
-        // branch that does not construct a NutsPosterior.
-        resolve_hmc_likelihood(resolved.clone(), glm.dispersion).map_err(String::from)?;
-    }
-    if let FamilyNutsInputs::Glm(glm) = &inputs
-        && glm.firth_bias_reduction
-        && !likelihood_spec_supports_firth(&likelihood)
-    {
-        return Err(HmcError::FirthUnsupported {
+    resolve_hmc_likelihood(likelihood.clone(), glm.dispersion).map_err(String::from)?;
+    validate_firth_likelihood_support(&likelihood.spec, glm.firth_bias_reduction)
+        .map_err(String::from)?;
+    match (&likelihood.spec.response, &likelihood.spec.link) {
+        (ResponseFamily::Gaussian, _) => run_conjugate_gaussian_sampling(
+            glm.x,
+            glm.y,
+            glm.weights,
+            glm.penalty_matrix,
+            glm.mode,
+            glm.hessian,
+            likelihood,
+            glm.dispersion,
+            glm.offset,
+            config,
+        ),
+        (ResponseFamily::Binomial, InverseLink::Standard(StandardLink::Logit))
+            if glm.offset.is_none() && glm.weights.iter().all(|w| *w == 1.0) =>
+        {
+            run_logit_polya_gamma_gibbs(
+                glm.x,
+                glm.y,
+                glm.weights,
+                glm.penalty_matrix,
+                glm.mode,
+                glm.firth_bias_reduction,
+                config,
+            )
+        }
+        (
+            ResponseFamily::Binomial,
+            InverseLink::Standard(
+                StandardLink::Logit | StandardLink::Probit | StandardLink::CLogLog,
+            )
+            | InverseLink::LatentCLogLog(_),
+        )
+        | (
+            ResponseFamily::Poisson
+            | ResponseFamily::Tweedie { .. }
+            | ResponseFamily::NegativeBinomial { .. }
+            | ResponseFamily::Gamma
+            | ResponseFamily::Beta { .. },
+            _,
+        ) => run_nuts_sampling(
+            glm.x,
+            glm.y,
+            glm.weights,
+            glm.penalty_matrix,
+            glm.mode,
+            glm.hessian,
+            likelihood,
+            glm.dispersion,
+            glm.firth_bias_reduction,
+            glm.offset,
+            config,
+        ),
+        _ => Err(HmcError::UnsupportedFamily {
             reason: format!(
-                "NUTS with Firth requires a Binomial inverse link with a Fisher-weight jet; {} does not support it",
-                likelihood.pretty_name()
+                "posterior sampling is not implemented for {}",
+                likelihood.spec.pretty_name()
             ),
         }
-        .into());
-    }
-
-    match (likelihood.response.clone(), likelihood.link.clone(), inputs) {
-        (
-            ResponseFamily::Gaussian,
-            InverseLink::Standard(StandardLink::Identity),
-            FamilyNutsInputs::Glm(glm),
-        ) => run_conjugate_gaussian_sampling(
-            glm.x,
-            glm.y,
-            glm.weights,
-            glm.penalty_matrix,
-            glm.mode,
-            glm.hessian,
-            resolved_glm_likelihood
-                .clone()
-                .expect("GLM match arm has resolved likelihood"),
-            glm.dispersion,
-            glm.offset,
-            config,
-        ),
-        (
-            ResponseFamily::Binomial,
-            InverseLink::Standard(StandardLink::Logit),
-            FamilyNutsInputs::Glm(glm),
-        ) => {
-            // Auto-select PG Gibbs when assumptions hold; otherwise fall back to NUTS.
-            // This gives gradient-free posterior draws for standard Bernoulli logit GAMs.
-            // The Pólya-Gamma augmentation here assumes η = Xβ (no offset); an
-            // offset model routes to NUTS, which carries the offset through
-            // `glm.offset` (#882). PG-with-offset is a valid but separate scheme
-            // we deliberately do not duplicate. A Firth/Jeffreys fit keeps the
-            // same Gibbs kernel with an exact Metropolis correction for
-            // `|I(β)|^½`.
-            if glm.offset.is_none() && glm.weights.iter().all(|w| *w == 1.0) {
-                run_logit_polya_gamma_gibbs(
-                    glm.x,
-                    glm.y,
-                    glm.weights,
-                    glm.penalty_matrix,
-                    glm.mode,
-                    glm.firth_bias_reduction,
-                    config,
-                )
-            } else {
-                run_nuts_sampling(
-                    glm.x,
-                    glm.y,
-                    glm.weights,
-                    glm.penalty_matrix,
-                    glm.mode,
-                    glm.hessian,
-                    resolved_glm_likelihood
-                        .clone()
-                        .expect("GLM match arm has resolved likelihood"),
-                    glm.dispersion,
-                    glm.firth_bias_reduction,
-                    glm.offset,
-                    config,
-                )
-            }
-        }
-        (
-            ResponseFamily::Binomial,
-            InverseLink::Standard(StandardLink::Probit),
-            FamilyNutsInputs::Glm(glm),
-        ) => run_nuts_sampling(
-            glm.x,
-            glm.y,
-            glm.weights,
-            glm.penalty_matrix,
-            glm.mode,
-            glm.hessian,
-            resolved_glm_likelihood
-                .clone()
-                .expect("GLM match arm has resolved likelihood"),
-            glm.dispersion,
-            glm.firth_bias_reduction,
-            glm.offset,
-            config,
-        ),
-        (
-            ResponseFamily::Binomial,
-            InverseLink::Standard(StandardLink::CLogLog),
-            FamilyNutsInputs::Glm(glm),
-        ) => run_nuts_sampling(
-            glm.x,
-            glm.y,
-            glm.weights,
-            glm.penalty_matrix,
-            glm.mode,
-            glm.hessian,
-            resolved_glm_likelihood
-                .clone()
-                .expect("GLM match arm has resolved likelihood"),
-            glm.dispersion,
-            glm.firth_bias_reduction,
-            glm.offset,
-            config,
-        ),
-        (
-            ResponseFamily::Binomial,
-            InverseLink::LatentCLogLog(_),
-            FamilyNutsInputs::Glm(glm),
-        ) => run_nuts_sampling(
-            glm.x,
-            glm.y,
-            glm.weights,
-            glm.penalty_matrix,
-            glm.mode,
-            glm.hessian,
-            resolved_glm_likelihood
-                .clone()
-                .expect("GLM match arm has resolved likelihood"),
-            glm.dispersion,
-            glm.firth_bias_reduction,
-            glm.offset,
-            config,
-        ),
-        (ResponseFamily::Binomial, InverseLink::Mixture(_), FamilyNutsInputs::Glm(_)) => Err(
-            "BinomialMixture NUTS is not implemented yet; use gam::fit_model and gam::predict::predict_gam for blended inverse-link models"
-                .to_string(),
-        ),
-        (ResponseFamily::Binomial, InverseLink::Sas(_), FamilyNutsInputs::Glm(_)) => Err(
-            "BinomialSas NUTS is not implemented yet; use gam::fit_model and gam::predict::predict_gam for SAS-link models"
-                .to_string(),
-        ),
-        (ResponseFamily::Binomial, InverseLink::BetaLogistic(_), FamilyNutsInputs::Glm(_)) => Err(
-            "BinomialBetaLogistic NUTS is not implemented yet; use gam::fit_model and gam::predict::predict_gam for beta-logistic-link models"
-                .to_string(),
-        ),
-        (ResponseFamily::Binomial, InverseLink::Standard(_), FamilyNutsInputs::Glm(_)) => Err(
-            "NUTS sampling is not implemented for this binomial inverse link".to_string(),
-        ),
-        (ResponseFamily::RoystonParmar, _, FamilyNutsInputs::Survival(survival)) => {
-            survival_hmc::run_survival_nuts_sampling(
-                survival.flat.age_entry,
-                survival.flat.age_exit,
-                survival.flat.event_target,
-                survival.flat.event_competing,
-                survival.flat.weights,
-                survival.flat.x_entry,
-                survival.flat.x_exit,
-                survival.flat.x_derivative,
-                survival.flat.eta_offset_entry,
-                survival.flat.eta_offset_exit,
-                survival.flat.derivative_offset_exit,
-                survival.penalties,
-                survival.monotonicity,
-                survival.spec,
-                survival.structurally_monotonic,
-                survival.structural_time_columns,
-                survival.mode,
-                survival.hessian,
-                config,
-            )
-        }
-        (ResponseFamily::RoystonParmar, _, FamilyNutsInputs::Glm(_)) => Err(
-            "RoystonParmar family requires FamilyNutsInputs::Survival flattened inputs".to_string(),
-        ),
-        (_, _, FamilyNutsInputs::Survival(_)) => Err(
-            "Survival flattened inputs are only valid for the Royston-Parmar response family"
-                .to_string(),
-        ),
-        (ResponseFamily::Poisson, _, FamilyNutsInputs::Glm(glm)) => run_nuts_sampling(
-            glm.x,
-            glm.y,
-            glm.weights,
-            glm.penalty_matrix,
-            glm.mode,
-            glm.hessian,
-            resolved_glm_likelihood
-                .clone()
-                .expect("GLM match arm has resolved likelihood"),
-            glm.dispersion,
-            glm.firth_bias_reduction,
-            glm.offset,
-            config,
-        ),
-        (ResponseFamily::Tweedie { p }, _, FamilyNutsInputs::Glm(glm)) => {
-            // Family mapping: Tweedie payload p is passed through the family-parameter slot.
-            // The Tweedie dispersion phi remains in glm.dispersion, matching REML.
-            if !is_valid_tweedie_power(p) {
-                return Err(format!(
-                    "Tweedie variance power must be finite and strictly between 1 and 2; got {p}"
-                ));
-            }
-            run_nuts_sampling(
-                glm.x,
-                glm.y,
-                glm.weights,
-                glm.penalty_matrix,
-                glm.mode,
-                glm.hessian,
-                resolved_glm_likelihood
-                    .clone()
-                    .expect("GLM match arm has resolved likelihood"),
-                glm.dispersion,
-                glm.firth_bias_reduction,
-                glm.offset,
-                config,
-            )
-        }
-        (ResponseFamily::NegativeBinomial { .. }, _, FamilyNutsInputs::Glm(glm)) => {
-            // Family mapping: NegativeBinomial payload theta is passed through the family slot.
-            // NB dispersion scale is unit; theta is not derived from fixed_phi.
-            run_nuts_sampling(
-                glm.x,
-                glm.y,
-                glm.weights,
-                glm.penalty_matrix,
-                glm.mode,
-                glm.hessian,
-                resolved_glm_likelihood
-                    .clone()
-                    .expect("GLM match arm has resolved likelihood"),
-                glm.dispersion,
-                glm.firth_bias_reduction,
-                glm.offset,
-                config,
-            )
-        }
-        (
-            ResponseFamily::Beta { .. },
-            InverseLink::Standard(StandardLink::Logit),
-            FamilyNutsInputs::Glm(glm),
-        ) => run_nuts_sampling(
-            glm.x,
-            glm.y,
-            glm.weights,
-            glm.penalty_matrix,
-            glm.mode,
-            glm.hessian,
-            resolved_glm_likelihood
-                .clone()
-                .expect("GLM match arm has resolved likelihood"),
-            glm.dispersion,
-            glm.firth_bias_reduction,
-            glm.offset,
-            config,
-        ),
-        (ResponseFamily::Beta { .. }, _, FamilyNutsInputs::Glm(_)) => {
-            Err("beta-regression NUTS requires the logit inverse link".to_string())
-        }
-        (ResponseFamily::Gamma, _, FamilyNutsInputs::Glm(glm)) => run_nuts_sampling(
-            glm.x,
-            glm.y,
-            glm.weights,
-            glm.penalty_matrix,
-            glm.mode,
-            glm.hessian,
-            resolved_glm_likelihood
-                .clone()
-                .expect("GLM match arm has resolved likelihood"),
-            glm.dispersion,
-            glm.firth_bias_reduction,
-            glm.offset,
-            config,
-        ),
-        (ResponseFamily::Gaussian, _, FamilyNutsInputs::Glm(_)) => Err(
-            "NUTS sampling is only implemented for Gaussian with identity link".to_string(),
-        ),        (ResponseFamily::StudentT { .. }, _, FamilyNutsInputs::Glm(_)) => Err(
-            "NUTS sampling is not implemented for the Student-t response family".to_string(),
-        ),
-        (ResponseFamily::InverseGaussian, _, FamilyNutsInputs::Glm(_)) => {
-            Err("NUTS sampling is not implemented for the inverse-Gaussian family".to_string())
-        }
+        .into()),
     }
 }
 
@@ -8260,271 +7437,4 @@ fn composite_axis_marginal_correction_in_chunks<T: BlockExcessTarget + ?Sized>(
         breakpoints,
         nodes,
     })
-}
-
-// ============================================================================
-// Survival Model HMC Support
-// ============================================================================
-
-mod survival_hmc {
-    use super::*;
-    use gam_models::survival::{
-        PenaltyBlocks, SurvivalEngineInputs, SurvivalMonotonicityPenalty, SurvivalSpec,
-        WorkingModelSurvival,
-    };
-
-    /// Shared data for survival NUTS posterior (wrapped in Arc to prevent cloning).
-    #[derive(Clone)]
-    struct SharedSurvivalData {
-        /// Exact survival model in original spline coordinates.
-        base_model: Arc<WorkingModelSurvival>,
-        /// MAP estimate in coefficient coordinates.
-        mode: Arc<Array1<f64>>,
-    }
-
-    /// Whitened log-posterior target for survival models with analytical gradients.
-    #[derive(Clone)]
-    pub struct SurvivalPosterior {
-        /// Shared read-only data (Arc prevents duplication)
-        data: SharedSurvivalData,
-        /// Transform: L where L L^T = H^{-1}
-        chol: Array2<f64>,
-        /// L^T for gradient chain rule: ∇z = L^T @ ∇_β
-        chol_t: Array2<f64>,
-    }
-
-    impl SurvivalPosterior {
-        /// Creates a new survival posterior target.
-        pub fn new(
-            age_entry: ArrayView1<'_, f64>,
-            age_exit: ArrayView1<'_, f64>,
-            event_target: ArrayView1<'_, u8>,
-            event_competing: ArrayView1<'_, u8>,
-            sampleweight: ArrayView1<'_, f64>,
-            x_entry: ArrayView2<'_, f64>,
-            x_exit: ArrayView2<'_, f64>,
-            x_derivative: ArrayView2<'_, f64>,
-            offset_eta_entry: Option<ArrayView1<'_, f64>>,
-            offset_eta_exit: Option<ArrayView1<'_, f64>>,
-            offset_derivative_exit: Option<ArrayView1<'_, f64>>,
-            penalties: PenaltyBlocks,
-            monotonicity: SurvivalMonotonicityPenalty,
-            spec: SurvivalSpec,
-            structurally_monotonic: bool,
-            structural_time_columns: usize,
-            mode: ArrayView1<f64>,
-            hessian: ArrayView2<f64>,
-        ) -> Result<Self, String> {
-            let n = age_entry.len();
-            let off_eta_entry = offset_eta_entry
-                .map(|v| v.to_owned())
-                .unwrap_or_else(|| Array1::zeros(n));
-            let off_eta_exit = offset_eta_exit
-                .map(|v| v.to_owned())
-                .unwrap_or_else(|| Array1::zeros(n));
-            let off_deriv_exit = offset_derivative_exit
-                .map(|v| v.to_owned())
-                .unwrap_or_else(|| Array1::zeros(n));
-
-            let mut base_model = WorkingModelSurvival::from_engine_inputswith_offsets(
-                SurvivalEngineInputs {
-                    age_entry,
-                    age_exit,
-                    event_target,
-                    event_competing,
-                    sampleweight,
-                    x_entry,
-                    x_exit,
-                    x_derivative,
-                    monotonicity_constraint_rows: None,
-                    monotonicity_constraint_offsets: None,
-                },
-                Some(gam_models::survival::SurvivalBaselineOffsets {
-                    eta_entry: off_eta_entry.view(),
-                    eta_exit: off_eta_exit.view(),
-                    derivative_exit: off_deriv_exit.view(),
-                }),
-                penalties,
-                monotonicity,
-                spec,
-            )
-            .map_err(|e| format!("Survival state construction failed: {:?}", e))?;
-            if structurally_monotonic {
-                base_model
-                    .set_structural_monotonicity(true, structural_time_columns)
-                    .map_err(|e| {
-                        format!("Failed to enable structural monotonicity in survival HMC: {e}")
-                    })?;
-            }
-
-            let sampler_mode = mode.to_owned();
-            let dim = sampler_mode.len();
-
-            // The fitted survival Hessian: entry, exit and derivative rows per
-            // observation, plus the penalty; its producer is not known to mirror.
-            let whitening = hessian_whitening_transform(
-                hessian,
-                SymmetricAssembly::penalized_gram(n.saturating_mul(3), dim),
-                dim,
-                1.0,
-                "Hessian Cholesky decomposition failed",
-            )?;
-            let chol = whitening.chol;
-            let chol_t = whitening.chol_t;
-
-            let data = SharedSurvivalData {
-                base_model: Arc::new(base_model),
-                mode: Arc::new(sampler_mode),
-            };
-
-            Ok(Self { data, chol, chol_t })
-        }
-
-        fn compute_logp_and_grad_into(
-            &self,
-            z: &Array1<f64>,
-            grad: &mut Array1<f64>,
-        ) -> Result<f64, String> {
-            let sampler_position = self.data.mode.as_ref() + &self.chol.dot(z);
-            let state = self
-                .data
-                .base_model
-                .update_state(&sampler_position)
-                .map_err(|e| format!("Survival state update failed: {:?}", e))?;
-            // `penalty_term` is the full quadratic form `βᵀS_λβ` (the WorkingState
-            // contract, #2301). The prior's potential is half of it, the energy whose
-            // gradient `S_λβ` enters `state.gradient`, so the value and the gradient
-            // NUTS integrates describe one Hamiltonian (#2627).
-            let logp = state.log_likelihood - 0.5 * state.penalty_term;
-            let grad_beta = state.gradient.mapv(|g| -g);
-            fast_av_into(&self.chol_t, &grad_beta, grad);
-            Ok(logp)
-        }
-
-        /// Get the Cholesky factor L for un-whitening samples
-        pub fn chol(&self) -> &Array2<f64> {
-            &self.chol
-        }
-
-        /// Get the mode
-        pub fn mode(&self) -> &Array1<f64> {
-            &self.data.mode
-        }
-    }
-
-    impl HamiltonianTarget<Array1<f64>> for SurvivalPosterior {
-        fn logp_and_grad(&self, position: &Array1<f64>, grad: &mut Array1<f64>) -> f64 {
-            match self.compute_logp_and_grad_into(position, grad) {
-                Ok(logp) => logp,
-                Err(e) => {
-                    log::debug!("Survival posterior evaluation failed: {}", e);
-                    grad.fill(0.0);
-                    f64::NEG_INFINITY
-                }
-            }
-        }
-    }
-
-    /// Runs NUTS sampling for survival models with whitened parameter space.
-    pub(crate) fn run_survival_nuts_sampling(
-        age_entry: ArrayView1<'_, f64>,
-        age_exit: ArrayView1<'_, f64>,
-        event_target: ArrayView1<'_, u8>,
-        event_competing: ArrayView1<'_, u8>,
-        sampleweight: ArrayView1<'_, f64>,
-        x_entry: ArrayView2<'_, f64>,
-        x_exit: ArrayView2<'_, f64>,
-        x_derivative: ArrayView2<'_, f64>,
-        eta_offset_entry: Option<ArrayView1<'_, f64>>,
-        eta_offset_exit: Option<ArrayView1<'_, f64>>,
-        derivative_offset_exit: Option<ArrayView1<'_, f64>>,
-        penalties: PenaltyBlocks,
-        monotonicity: SurvivalMonotonicityPenalty,
-        spec: SurvivalSpec,
-        structurally_monotonic: bool,
-        structural_time_columns: usize,
-        mode: ArrayView1<f64>,
-        hessian: ArrayView2<f64>,
-        config: &NutsConfig,
-    ) -> Result<NutsResult, String> {
-        validate_nuts_config(config).map_err(String::from)?;
-        // Create posterior target
-        let target = SurvivalPosterior::new(
-            age_entry,
-            age_exit,
-            event_target,
-            event_competing,
-            sampleweight,
-            x_entry,
-            x_exit,
-            x_derivative,
-            eta_offset_entry,
-            eta_offset_exit,
-            derivative_offset_exit,
-            penalties,
-            monotonicity,
-            spec,
-            structurally_monotonic,
-            structural_time_columns,
-            mode,
-            hessian,
-        )?;
-
-        // Get Cholesky factor for un-whitening samples later
-        let chol = target.chol().clone();
-        let mode_arr = target.mode().clone();
-        let dim = mode_arr.len();
-
-        let initial_positions =
-            jittered_initial_positions(config.seed, dim, 0.1, 0xEC2D_7A9B_4051_F638);
-
-        let mass_cfg = nuts_mass_matrix_config();
-        let (result, run_stats) = run_whitened_nuts_result(
-            target,
-            &mode_arr,
-            &chol,
-            initial_positions,
-            config,
-            dim,
-            mass_cfg,
-            0x731B_60D4_AE52_9C8F,
-            "NUTS sampling failed",
-            Array1::zeros(dim),
-        )?;
-
-        log::debug!("Survival NUTS sampling complete: {}", run_stats);
-
-        Ok(result)
-    }
-}
-
-/// Engine-facing flattened survival NUTS entrypoint.
-pub(crate) fn run_survival_nuts_sampling_flattened<'a>(
-    flat: SurvivalFlatInputs<'a>,
-    penalties: gam_models::survival::PenaltyBlocks,
-    monotonicity: gam_models::survival::SurvivalMonotonicityPenalty,
-    spec: gam_models::survival::SurvivalSpec,
-    structurally_monotonic: bool,
-    structural_time_columns: usize,
-    mode: ArrayView1<'a, f64>,
-    hessian: ArrayView2<'a, f64>,
-    config: &NutsConfig,
-) -> Result<NutsResult, String> {
-    run_nuts_sampling_flattened_family(
-        LikelihoodSpec {
-            response: ResponseFamily::RoystonParmar,
-            link: InverseLink::Standard(StandardLink::Identity),
-        },
-        FamilyNutsInputs::Survival(Box::new(SurvivalNutsInputs {
-            flat,
-            penalties,
-            monotonicity,
-            spec,
-            structurally_monotonic,
-            structural_time_columns,
-            mode,
-            hessian,
-        })),
-        config,
-    )
 }

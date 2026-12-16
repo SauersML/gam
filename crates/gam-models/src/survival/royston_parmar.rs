@@ -34,7 +34,7 @@ pub struct RoystonParmarInputs<'a> {
 /// exit.  The views are zero-copy borrows of caller-owned storage. The time
 /// designs are moved in and the covariate design is shared, so the working model
 /// holds them without a second row-scaled copy.
-pub(crate) struct RoystonParmarSharedTimeCovariateInputs<'a> {
+pub struct RoystonParmarSharedTimeCovariateInputs<'a> {
     pub age_entry: ArrayView1<'a, f64>,
     pub age_exit: ArrayView1<'a, f64>,
     pub event_target: ArrayView1<'a, u8>,
@@ -105,12 +105,12 @@ pub fn working_model_from_flattened(
 /// Build a Royston–Parmar `WorkingModelSurvival` from a shared time block
 /// and a row-aligned covariate block.  The composite design η = X β
 /// concatenates `[time_entry|covariates]` (and analogously for exit and
-/// derivative); penalties apply only to the time block, the covariate
-/// columns being unpenalized.  `monotonicity` records the dη/da ≥ 0
+/// derivative); each penalty block carries the joint coefficient range it acts
+/// on.  `monotonicity` records the dη/da ≥ 0
 /// linear-inequality penalty.  Returns the assembled working model that
 /// the engine drives during fitting; errors are `SurvivalError` cases
 /// (`DimensionMismatch` if the offset views are partially present).
-pub(crate) fn working_model_from_time_covariateshared(
+pub fn working_model_from_time_covariateshared(
     penalties: PenaltyBlocks,
     monotonicity: SurvivalMonotonicityPenalty,
     spec: SurvivalSpec,

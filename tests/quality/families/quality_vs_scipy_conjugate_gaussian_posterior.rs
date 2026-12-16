@@ -53,7 +53,7 @@
 //! 10k independent draws; scipy draws 10k i.i.d. samples from the exact Gaussian.
 
 use gam::hmc::{
-    FamilyNutsInputs, GlmFlatInputs, NutsConfig, explicit_fit_hessian_for_whitening,
+    GlmFlatInputs, NutsConfig, explicit_fit_hessian_for_whitening,
     run_nuts_sampling_flattened_family,
 };
 use gam::smooth::{build_term_collection_design, weighted_blockwise_penalty_sum};
@@ -137,7 +137,7 @@ fn gam_nuts_posterior_matches_scipy_exact_conjugate_gaussian() {
     };
     let nuts = run_nuts_sampling_flattened_family(
         likelihood,
-        FamilyNutsInputs::Glm(GlmFlatInputs {
+        GlmFlatInputs {
             x: x_dense.view(),
             y: y.view(),
             weights: weights.view(),
@@ -148,7 +148,7 @@ fn gam_nuts_posterior_matches_scipy_exact_conjugate_gaussian() {
             dispersion,
             firth_bias_reduction: false,
             offset: None,
-        }),
+        },
         &nuts_cfg,
     )
     .expect("gam NUTS sampling over Gaussian/identity posterior");
