@@ -354,9 +354,7 @@ pub(crate) fn default_inner_cycle_budget_covers_large_scale_joint_newton_tail() 
 
 #[test]
 pub(crate) fn joint_penalty_subspace_trace_matches_projected_logdet_derivative() {
-    let ranges = vec![(0, 3)];
-    let s_lambda = array![[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 0.0]];
-    let penalties = vec![s_lambda];
+    let penalty = array![[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 0.0]];
     let h = array![[4.0, 0.2, 7.0], [0.2, 9.0, -3.0], [7.0, -3.0, 30.0]];
     // `∂Sλ/∂ρ` is supported on range(Sλ) (here the leading 2×2 block, the
     // positive-eigenvalue subspace of `S`). Since #901 the kernel is the
@@ -367,17 +365,12 @@ pub(crate) fn joint_penalty_subspace_trace_matches_projected_logdet_derivative()
     // across the kernel generalization).
     let drift = array![[0.7, -0.4, 0.0], [-0.4, 1.3, 0.0], [0.0, 0.0, 0.0]];
 
-    let (logdet, kernel) = joint_penalty_subspace_trace_parts(
-        &JointHessianSource::Dense(h.clone()),
-        &ranges,
-        &penalties,
-        3,
-        None,
-        None,
-        None,
-    )
-    .expect("projection parts build");
-    let kernel = kernel.expect("rank-deficient penalty still has an identified subspace");
+    let determinant = |h: Array2<f64>| {
+        projected_log_determinant(h + &penalty, &penalty, None)
+            .expect("projection builds")
+            .expect("rank-deficient penalty still has an identified subspace")
+    };
+    let (logdet, kernel) = determinant(h.clone());
     // Kernel basis = kept eigenvectors of M = H + Sλ (full rank 3 here),
     // NOT the rank-2 range(Sλ) basis of the pre-#901 reduced kernel.
     assert_eq!(kernel.u_s.ncols(), 3);
@@ -391,28 +384,8 @@ pub(crate) fn joint_penalty_subspace_trace_matches_projected_logdet_derivative()
 
     let analytic = kernel.trace_projected_logdet(&drift);
     let eps = 1.0e-6;
-    let h_plus = &h + &(drift.mapv(|v| eps * v));
-    let h_minus = &h - &(drift.mapv(|v| eps * v));
-    let (logdet_plus, _) = joint_penalty_subspace_trace_parts(
-        &JointHessianSource::Dense(h_plus),
-        &ranges,
-        &penalties,
-        3,
-        None,
-        None,
-        None,
-    )
-    .expect("plus projection parts build");
-    let (logdet_minus, _) = joint_penalty_subspace_trace_parts(
-        &JointHessianSource::Dense(h_minus),
-        &ranges,
-        &penalties,
-        3,
-        None,
-        None,
-        None,
-    )
-    .expect("minus projection parts build");
+    let (logdet_plus, _) = determinant(&h + &(&drift * eps));
+    let (logdet_minus, _) = determinant(&h - &(&drift * eps));
     let finite_difference = (logdet_plus - logdet_minus) / (2.0 * eps);
 
     assert_relative_eq!(
@@ -432,29 +405,19 @@ pub(crate) fn joint_penalty_subspace_refuses_an_indefinite_laplace_precision_330
     // 3 and `M = diag(4, 3, −4.577, 0)`: two resolved positive eigenvalues, one
     // material negative one, one structural zero. No Laplace approximation exists
     // at this saddle, so the criterion refuses the trial point by name.
-    let ranges = vec![(0, 4)];
-    let penalties = vec![array![
+    let penalty = array![
         [1.0, 0.0, 0.0, 0.0],
         [0.0, 1.0, 0.0, 0.0],
         [0.0, 0.0, 1.0, 0.0],
         [0.0, 0.0, 0.0, 0.0]
-    ]];
+    ];
     let h = array![
         [3.0, 0.0, 0.0, 0.0],
         [0.0, 2.0, 0.0, 0.0],
         [0.0, 0.0, -5.577, 0.0],
         [0.0, 0.0, 0.0, 0.0]
     ];
-    let err = joint_penalty_subspace_trace_parts(
-        &JointHessianSource::Dense(h),
-        &ranges,
-        &penalties,
-        4,
-        None,
-        None,
-        None,
-    )
-    .expect_err("an indefinite Laplace precision has no Laplace criterion");
+    let err = projected_log_determinant(h + &penalty, &penalty, None).expect_err("an indefinite Laplace precision has no Laplace criterion");
     assert!(
         err.is_trial_point_infeasible(),
         "a saddle at one trial point is rho-local, got {err}"
@@ -482,25 +445,24 @@ pub(crate) fn joint_penalty_subspace_logdet_keeps_the_identified_rank_2901() {
     // `M`'s top three eigenvalues count: `0.5` is kept and `0.25` is not. The band
     // alone keeps two; the rules this replaced keep four (a Cholesky-certified
     // positive-definite `M`) or one (the cutoff `100·p·ε·max σ = 8.9e3`).
-    let ranges = vec![(0, 4)];
-    let penalties = vec![array![
+    let penalty = array![
         [1.0, 0.0, 0.0, 0.0],
         [0.0, 1.0, 0.0, 0.0],
         [0.0, 0.0, 0.5, 0.0],
         [0.0, 0.0, 0.0, 0.0]
-    ]];
+    ];
     let h = array![
         [1.0e17, 0.0, 0.0, 0.0],
         [0.0, 999.0, 0.0, 0.0],
         [0.0, 0.0, 0.0, 0.0],
         [0.0, 0.0, 0.0, 0.25]
     ];
-    let precision = &h + &penalties[0];
+    let precision = &h + &penalty;
     let (eigenvalues, _) = precision.eigh(faer::Side::Lower).expect("M eigendecomposition");
     let eigenvalues = eigenvalues.as_slice().expect("contiguous eigenvalues");
     assert_eq!(DenseSpectralOperator::identified_rank(eigenvalues, 0), 2);
     assert_eq!(
-        penalty_rank_at_rounding_band(&penalties[0]).expect("penalty rank"),
+        penalty_rank_at_rounding_band(&penalty).expect("penalty rank"),
         3
     );
     assert_eq!(
@@ -509,17 +471,9 @@ pub(crate) fn joint_penalty_subspace_logdet_keeps_the_identified_rank_2901() {
             .len(),
         3
     );
-    let (logdet, kernel) = joint_penalty_subspace_trace_parts(
-        &JointHessianSource::Dense(h.clone()),
-        &ranges,
-        &penalties,
-        4,
-        None,
-        None,
-        None,
-    )
-    .expect("projection parts build");
-    let kernel = kernel.expect("a penalized precision has a kernel");
+    let (logdet, kernel) = projected_log_determinant(precision.clone(), &penalty, None)
+        .expect("projection builds")
+        .expect("a penalized precision has a kernel");
     assert_eq!(kernel.u_s.ncols(), 3);
     let expected = 1.0e17_f64.ln() + 1.0e3_f64.ln() + 0.5_f64.ln();
     assert_relative_eq!(logdet, expected, epsilon = 1e-10);
@@ -534,27 +488,16 @@ pub(crate) fn joint_penalty_subspace_logdet_keeps_the_identified_rank_2901() {
 /// unchanged whenever no constraint row is active.
 #[test]
 pub(crate) fn identity_face_tangent_reproduces_the_full_space_kernel_bit_for_bit_2894() {
-    let ranges = vec![(0, 3)];
-    let penalties = vec![array![[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 0.0]]];
+    let penalty = array![[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 0.0]];
     let h = array![[4.0, 0.2, 7.0], [0.2, 9.0, -3.0], [7.0, -3.0, 30.0]];
     let hphi = array![[0.3, -0.1, 0.05], [-0.1, 0.2, 0.0], [0.05, 0.0, 0.4]];
     let parts = |tangent: Option<&Array2<f64>>| {
-        joint_penalty_subspace_trace_parts(
-            &JointHessianSource::Dense(h.clone()),
-            &ranges,
-            &penalties,
-            3,
-            Some(&hphi),
-            None,
-            tangent,
-        )
-        .expect("projection parts build")
+        projected_log_determinant(&h + &penalty + &hphi, &penalty, tangent)
+            .expect("projection builds")
+            .expect("a positive-definite precision has a kernel")
     };
     let (full_logdet, full_kernel) = parts(None);
-    let identity = Array2::<f64>::eye(3);
-    let (face_logdet, face_kernel) = parts(Some(&identity));
-    let full_kernel = full_kernel.expect("a positive-definite precision has a kernel");
-    let face_kernel = face_kernel.expect("a positive-definite precision has a kernel");
+    let (face_logdet, face_kernel) = parts(Some(&Array2::<f64>::eye(3)));
     let bits = |matrix: &Array2<f64>| matrix.iter().map(|value| value.to_bits()).collect::<Vec<_>>();
     assert_eq!(full_logdet.to_bits(), face_logdet.to_bits());
     assert_eq!(bits(&full_kernel.u_s), bits(&face_kernel.u_s));
@@ -569,8 +512,7 @@ pub(crate) fn identity_face_tangent_reproduces_the_full_space_kernel_bit_for_bit
 /// fixture discriminates the two geometries.
 #[test]
 pub(crate) fn face_tangent_kernel_prices_and_differentiates_the_face_determinant_2894() {
-    let ranges = vec![(0, 3)];
-    let penalties = vec![array![[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 0.5]]];
+    let penalty = array![[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 0.5]];
     let h = array![[4.0, 0.5, 0.0], [0.5, -1.0, 2.0], [0.0, 2.0, 0.5]];
     let active = array![[0.0, 0.0, 1.0]];
     let ActiveConstraintTangentGeometry::Tangent(z) =
@@ -579,21 +521,14 @@ pub(crate) fn face_tangent_kernel_prices_and_differentiates_the_face_determinant
         panic!("one active row cannot pin a three-coefficient face");
     };
     let try_parts = |h: &Array2<f64>, tangent: Option<&Array2<f64>>| {
-        joint_penalty_subspace_trace_parts(
-            &JointHessianSource::Dense(h.clone()),
-            &ranges,
-            &penalties,
-            3,
-            None,
-            None,
-            tangent,
-        )
+        projected_log_determinant(h + &penalty, &penalty, tangent)
     };
     let parts = |h: &Array2<f64>, tangent: Option<&Array2<f64>>| {
-        try_parts(h, tangent).expect("projection parts build")
+        try_parts(h, tangent)
+            .expect("projection builds")
+            .expect("a positive-definite face precision has a kernel")
     };
     let (logdet, kernel) = parts(&h, Some(&z));
-    let kernel = kernel.expect("a positive-definite face precision has a kernel");
     assert_eq!(kernel.u_s.ncols(), 2);
     // `M = H + S = [[5, 0.5, 0], [0.5, 1, 2], [0, 2, 1]]`; the face is `span(e₁, e₂)`, so
     // `Zᵀ M Z ≅ [[5, 0.5], [0.5, 1]]` with determinant `5 − 0.25`.
@@ -688,7 +623,6 @@ pub(crate) fn joint_outer_gradient_uses_projected_trace_for_rank_deficient_penal
         PseudoLogdetMode::Smooth,
         None,
         None,
-        None,
     )
     .expect("projected outer evaluation succeeds");
 
@@ -710,23 +644,13 @@ pub(crate) fn joint_outer_gradient_uses_projected_trace_for_rank_deficient_penal
         PseudoLogdetMode::Smooth,
         None,
         None,
-        None,
     )
     .expect("unprojected outer evaluation succeeds");
 
-    let (_, kernel) = joint_penalty_subspace_trace_parts(
-        &JointHessianSource::Dense(h.clone()),
-        &ranges,
-        std::slice::from_ref(&s_lambda),
-        3,
-        None,
-        None,
-        None,
-    )
-    .expect("projection kernel builds");
-    let projected_trace = kernel
-        .expect("rank-deficient penalty has positive subspace")
-        .trace_projected_logdet(&s_lambda);
+    let (_, kernel) = projected_log_determinant(&h + &s_lambda, &s_lambda, None)
+        .expect("projection builds")
+        .expect("rank-deficient penalty has positive subspace");
+    let projected_trace = kernel.trace_projected_logdet(&s_lambda);
     let expected_gradient =
         0.5 * beta.dot(&fast_av(&s_lambda, &beta)) + 0.5 * projected_trace - 0.5 * 2.0;
 
@@ -834,7 +758,6 @@ pub(crate) fn joint_outer_gradient_projected_trace_drops_joint_null() {
         &options,
         gam_problem::RhoPrior::Flat,
         PseudoLogdetMode::Smooth,
-        None,
         None,
         None,
     )
@@ -962,7 +885,6 @@ pub(crate) fn large_scale_rho_scan_joint_outer_evaluate_is_projection_invariant(
             PseudoLogdetMode::Smooth,
             None,
             None,
-            None,
         )
         .expect("projected eval ok");
 
@@ -983,7 +905,6 @@ pub(crate) fn large_scale_rho_scan_joint_outer_evaluate_is_projection_invariant(
             &options,
             gam_problem::RhoPrior::Flat,
             PseudoLogdetMode::Smooth,
-            None,
             None,
             None,
         )
@@ -1306,7 +1227,6 @@ pub(crate) fn large_scale_multiblock_outer_gradient_with_realistic_drift_is_boun
         &options,
         gam_problem::RhoPrior::Flat,
         PseudoLogdetMode::Smooth,
-        None,
         None,
         None,
     )

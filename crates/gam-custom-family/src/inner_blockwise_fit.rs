@@ -392,11 +392,10 @@ pub(crate) fn exact_joint_mode_curvature_certificate<
         },
         None => (hessian, metric),
     };
-    let spectrum = whitened_spectrum::WhitenedHessianSpectrum::decompose(
+    let spectrum = WhitenedHessianSpectrum::decompose(
         &certificate_matrix,
         &Array1::zeros(certificate_matrix.nrows()),
         &certificate_metric,
-        KKT_REFUSAL_RANK_TOL,
     )?;
     let minimum_whitened_eigenvalue = spectrum.gamma.iter().copied().fold(f64::INFINITY, f64::min);
     let maximum_whitened_eigenvalue = spectrum

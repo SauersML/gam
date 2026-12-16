@@ -1149,146 +1149,43 @@ pub(crate) fn install_reported_posterior_mean<F: CustomFamily + Clone + Send + S
     Ok(())
 }
 
-pub(crate) fn joint_penalty_subspace_trace_parts(
-    h_joint_unpen: &JointHessianSource,
-    ranges: &[(usize, usize)],
-    s_lambdas: &[Array2<f64>],
-    total: usize,
-    // Pre-scaled outer-REML Jeffreys curvature (already multiplied by
-    // `rho_curvature_scale` to live in the same scaled space as `s_lambdas`).
-    // Folded into `M = H + Sλ (+ H_Φ)` so the projected logdet AND its trace
-    // kernel `(H+Sλ+H_Φ)⁺` match the Jeffreys-augmented operator the LAML score
-    // runs on. `None` ⇒ byte-identical released projected logdet.
-    scaled_jeffreys_hphi: Option<&Array2<f64>>,
-    // gam#1587/#561: the full-width centered joint penalty `Σ_t λ_t (M⊗S_t)`,
-    // already scaled into the same space as `s_lambdas`. For the multinomial
-    // family ALL smoothing rides on this joint penalty (the per-block
-    // `s_lambdas` are empty), so without folding it into both the structural-
-    // null rank gate AND the materialized `M = H + Sλ` the projected logdet
-    // collapses to `(0.0, None)` — the cost then drops `½log|H_pen|` entirely
-    // (correction `= −hop.logdet()`) while the analytic gradient keeps its
-    // `½tr(H⁻¹∂H)` derivative, desyncing value and gradient. `None` ⇒ no joint
-    // penalty (every per-block-only family) keeps this byte-identical.
-    joint_penalty: Option<&Array2<f64>>,
-    // gam#2894: an orthonormal basis `Z` of the active constraint face's tangent
-    // `null(A_act)`. `Some` prices `log|Zᵀ M Z|₊` and builds the kernel on the face;
-    // `None` keeps the full coefficient space.
+/// `log|M|₊` of a penalized curvature `M` over its identified subspace `range(M)`, and the kernel
+/// that differentiates it; `None` where no penalty is active, whose criterion has no `log|S_λ|₊`
+/// to pair it with.
+///
+/// The determinant is taken over `range(M)`, not over `range(S_λ)`: the latter drops the
+/// likelihood curvature of the unpenalized trend, whose growth under shrinkage then drives λ to
+/// infinity (gh#752). The kernel is the pseudo-inverse `M⁺` from the same eigendecomposition.
+/// `tr(M⁺ Ṁ)` is the exact derivative for every drift on a constant-rank stratum, including the
+/// drifts of ψ coordinates and of the GLM curvature that leave `range(S_λ)` (#901).
+///
+/// `face_tangent` is an orthonormal basis `Z` of an active constraint face's tangent. The Laplace
+/// normalizer of a constrained mode integrates the face alone, so there value and kernel are those
+/// of `Zᵀ M Z` (gam#2894); with `Z = I` they are the full-space ones bit for bit. The kept rank is
+/// at least the penalty's rank on the same geometry, since `Zᵀ M Z ⪰ Zᵀ S_λ Z`.
+pub(crate) fn projected_log_determinant(
+    precision: Array2<f64>,
+    penalty: &Array2<f64>,
     face_tangent: Option<&Array2<f64>>,
-) -> Result<(f64, Option<PenaltySubspaceTrace>), CustomFamilyError> {
-    if total == 0 {
-        return Ok((0.0, None));
+) -> Result<Option<(f64, PenaltySubspaceTrace)>, CustomFamilyError> {
+    let penalty_rank = |penalty: &Array2<f64>| {
+        penalty_rank_at_rounding_band(penalty)
+            .map_err(|error| CustomFamilyError::trial_point(format!("projected penalty: {error}")))
+    };
+    if precision.is_empty() {
+        return Ok(None);
     }
-
-    // Structural-null gate: with no positive penalty eigenvalue there is no
-    // `log|Sλ|₊` term in the LAML ratio, hence no Hessian-side correction to
-    // pair with it — the caller keeps the operator's own logdet untouched.
-    // (The kernel itself no longer uses the Sλ eigenvectors: since #901 it is
-    // the full spectral `M⁺`, built from M's own eigendecomposition below.)
-    let mut s_lambda = Array2::<f64>::zeros((total, total));
-    add_joint_penalty_to_matrix(&mut s_lambda, ranges, s_lambdas, None);
-    if let Some(joint) = joint_penalty {
-        s_lambda += joint;
+    let full_rank = penalty_rank(penalty)?;
+    if full_rank == 0 {
+        return Ok(None);
     }
-    let rank = penalty_rank_at_rounding_band(&s_lambda)
-        .map_err(|e| CustomFamilyError::trial_point(format!("joint penalty subspace: {e}")))?;
-    if rank == 0 {
-        return Ok((0.0, None));
-    }
-
-    // ── REML log|H + Sλ|₊ and its trace kernel over the FULL identifiable
-    //    subspace range(H + Sλ) ──────────────────────────────────────────────
-    //
-    // The REML penalty-determinant term is `½ log|H + Sλ|₊`, and its ρ-gradient
-    // is the trace `½ tr((H + Sλ)⁻¹ ∂Sλ/∂ρ)`. BOTH must be taken over
-    // range(H + Sλ) — the full identifiable subspace — not over range(Sλ).
-    //
-    // The previous code projected onto range(Sλ): it computed
-    // `log|U_Sᵀ(H+Sλ)U_S| = log|M_rr|` and the kernel `M_rr⁻¹`. That DROPS the
-    // determinant of the penalty-null block `M_kk = U_kᵀ H U_k` (on ker(Sλ), Sλ
-    // vanishes, so this is pure likelihood curvature) and the Schur coupling
-    // between the two. `M_kk` is the unpenalized polynomial trend; on a
-    // near-collinear design (admixture-cline PCs at small n) its curvature is
-    // large and GROWS as the smooth part is shrunk. Omitting it from
-    // `log|H+Sλ|` while `½ log|Sλ|₊` is correctly taken over range(Sλ) makes
-    // the ρ-derivative of the REML criterion inconsistent in the marginal
-    // block: the outer optimizer drives that block's λ → ∞ chasing a
-    // flat-increasing profile (gh#752), the coupled inner joint-Newton can no
-    // longer certify stationarity on the now-ill-conditioned trend, and the
-    // envelope-theorem outer gradient — valid only at a stationary β̂ — diverges
-    // on the coupled (slope) block while the objective stalls, so ARC never
-    // reaches a KKT point.
-    //
-    // The correct generalized determinant (mgcv's treatment) takes both terms
-    // over range(H + Sλ): identical to the ordinary log-det / inverse when
-    // H + Sλ is non-singular (the well-posed case), and dropping only the truly
-    // unidentified directions ker(H) ∩ ker(Sλ) when it is singular — exactly the
-    // directions `½ log|Sλ|₊` also omits, keeping value and gradient consistent.
-    //
-    // To preserve value/gradient consistency the trace kernel must be the
-    // FULL pseudo-inverse `M⁺ = (H+Sλ)⁺` itself, carried in spectral form
-    // `(U_M, diag(1/σ_a))` over the kept eigenpairs (#901; supersedes the
-    // intermediate #752 realization that reduced `M⁺` to its range(Sλ)
-    // block). For penalty-supported drifts `∂Sλ/∂ρ` the two coincide:
-    //   tr(M⁺ ∂Sλ) = tr(U_Sᵀ M⁺ U_S · U_Sᵀ ∂Sλ U_S) = ∂_ρ log|H+Sλ|₊.
-    // But the joint adaptive/ψ hyper-coordinates trace drifts with
-    // null(Sλ) support (basis κ-derivatives, the GLM cubic correction
-    // `D_β H[v]` through the intercept column), for which the range(Sλ)
-    // reduction silently discards the leaked component while the FD of
-    // `log|M|₊` keeps it. `tr(M⁺ Ḣ)` is the exact pseudo-logdet derivative
-    // for EVERY drift on a constant-rank stratum (first-order eigenvector
-    // motion cancels), so one spectral object serves the whole θ-vector.
-    // Value and kernel come from the same eigendecomposition of the same
-    // materialized `M` so they cannot drift apart.
-    //
-    // The #752 fix requires the full identifiable-subspace determinant. There
-    // is no lower-dimensional fallback that preserves that objective: the old
-    // range(Sλ) reduction is exactly the bug, because it drops the penalty-null
-    // likelihood determinant. If the dense path is over budget, fail loudly so
-    // the caller can choose a different Hessian representation instead of
-    // optimizing a different REML surface.
-    ensure_exact_joint_hessian_dense_budget(total, "joint penalty subspace logdet")?;
-    let m_dense =
-        materialize_joint_hessian_source(h_joint_unpen, total, "joint penalty subspace logdet")?;
-    let mut m = m_dense;
-    add_joint_penalty_to_matrix(&mut m, ranges, s_lambdas, None);
-    if let Some(joint) = joint_penalty {
-        m += joint;
-    }
-    if let Some(hphi) = scaled_jeffreys_hphi {
-        m += hphi;
-    }
-    symmetrize_dense_in_place(&mut m);
-    // gam#2894 (option A): at a constrained mode the Laplace normalizer integrates the
-    // active face only. With `Z` an orthonormal basis of `null(A_act)`, the criterion
-    // prices `½·log|Zᵀ M Z|₊` and the trace kernel comes from the same eigendecomposition,
-    // `u_s = Z·V` and `h_proj_inverse = diag(1/σ)`. Value, gradient traces and Hessian
-    // cross-traces then describe one face determinant, and curvature normal to the face
-    // is neither integrated nor differentiated. This supersedes 4c3c7f960 ("keep
-    // active-set bookkeeping out of the criterion value") for constrained families: a
-    // full-space pseudo-determinant silently drops an eigenvalue that crosses zero off the
-    // face, and its gradient never vanishes there. With `Z = I` every object below is the
-    // full-space one bit for bit.
-    // The kept rank's penalty floor is `S_λ`'s rank on the same geometry: on a face,
-    // `Zᵀ M Z ⪰ Zᵀ S_λ Z` bounds the face precision's spectrum by the face penalty's.
     let (precision, penalty_rank) = match face_tangent {
         Some(z) => {
-            if z.nrows() != total {
-                return Err(CustomFamilyError::DimensionMismatch {
-                    reason: format!(
-                        "joint penalty subspace face tangent has {} rows, expected {total}",
-                        z.nrows()
-                    ),
-                });
-            }
-            let mut face = z.t().dot(&m).dot(z);
+            let mut face = z.t().dot(&precision).dot(z);
             symmetrize_dense_in_place(&mut face);
-            let face_penalty_rank = penalty_rank_at_rounding_band(&z.t().dot(&s_lambda).dot(z))
-                .map_err(|e| {
-                    CustomFamilyError::trial_point(format!("joint penalty subspace face: {e}"))
-                })?;
-            (face, face_penalty_rank)
+            (face, penalty_rank(&z.t().dot(penalty).dot(z))?)
         }
-        None => (m, rank),
+        None => (precision, full_rank),
     };
     let (m_evals, m_evecs) = precision.eigh(Side::Lower).map_err(|e| {
         format!("joint penalty subspace full Hessian eigendecomposition failed: {e}")
@@ -1300,14 +1197,8 @@ pub(crate) fn joint_penalty_subspace_trace_parts(
         CustomFamilyError::trial_point(format!("joint penalty subspace: {reason}"))
     })?;
     let logdet: f64 = kept.iter().map(|&eig_idx| m_evals[eig_idx].ln()).sum();
-    // Full Moore–Penrose pseudo-inverse `M⁺` (drop ker(H+Sλ)) in spectral
-    // form: kept eigenvectors as the kernel basis, diag(1/σ) as the reduced
-    // kernel. In this basis `h_proj_inverse = (U_Mᵀ M U_M)⁻¹ = diag(1/σ)`
-    // exactly, so every `PenaltySubspaceTrace` consumer evaluates the one
-    // true `tr(M⁺ ·)` / `M⁺`-bilinear — exact for penalty-supported AND
-    // null(Sλ)-leaking drifts alike (#901).
     if kept.is_empty() {
-        return Ok((0.0, None));
+        return Ok(None);
     }
     let r_kept = kept.len();
     let precision_dim = m_evecs.nrows();
@@ -1333,18 +1224,17 @@ pub(crate) fn joint_penalty_subspace_trace_parts(
         None => (kept_basis, dropped_basis),
     };
 
-    Ok((
+    Ok(Some((
         logdet,
-        Some(PenaltySubspaceTrace {
+        PenaltySubspaceTrace {
             u_s: u_m,
             h_proj_inverse,
             dropped_basis,
             dropped_eigenvalues,
-            // Filled by the caller, which is the only place that holds the
-            // operator's own `logdet()` this pseudo-determinant replaces.
+            // The caller holds the operator whose log-determinant this one replaces.
             logdet_correction: 0.0,
-        }),
-    ))
+        },
+    )))
 }
 
 /// Where a fit's hyperparameters sit in the outer coordinate `θ = [ρ | ψ]` its

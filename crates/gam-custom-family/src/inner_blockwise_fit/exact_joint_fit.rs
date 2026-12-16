@@ -183,25 +183,15 @@ fn with_jeffreys_score_band(
     Ok(bands)
 }
 
-/// The resolution a returned mode's Newton decrements settle within, read off
-/// `spectrum`, whose right-hand side is the full-width stationarity system
-/// `∇ℓ − Sβ + ∇Φ` at `states` (#2977). One owner for the two settling heads and
-/// the two decrement certificates that mark states for them.
+/// The resolution a mode's Newton decrements settle within, read off `spectrum`, whose right-hand
+/// side is the stationarity system `∇ℓ − Sβ + ∇Φ` at `states` (#2977).
 ///
-/// The right-hand side's rounding band per coefficient is its data term (the
-/// measured row-sum band where the workspace measures its summands, otherwise
-/// `γ_n · ‖∇ℓ‖∞`, the lower bound [`joint_stationarity_rounding_band`] reads), the
-/// penalty product's band, and the Jeffreys score's band at `states`
-/// (`jeffreys_score_band`, [`with_jeffreys_score_band`], #3345). `tangent` maps it
-/// onto a spectrum decomposed on an active face, `Zᵀ rhs`, as `|Z|ᵀ b`. Each
-/// decrement's band is then
-/// [`whitened_spectrum::WhitenedHessianSpectrum::decrement_rounding_bands`], raised
-/// to `objective_resolution`, the change one evaluation of the objective
-/// resolves there ([`joint_objective_roundoff_slack`]); the certificate that
-/// reports bands alone passes `0`.
-pub(super) fn spectrum_decrement_resolution(
-    spectrum: &whitened_spectrum::WhitenedHessianSpectrum,
-    tangent: Option<&Array2<f64>>,
+/// The right-hand side's band per coefficient is its data term (the row-sum band where the
+/// workspace measures its summands, otherwise `γ_n·‖∇ℓ‖∞`), the penalty product's band and the
+/// Jeffreys score's (#3345). Each decrement's band is raised to `objective_resolution`, the change
+/// one evaluation of the objective resolves: no trust region can referee a smaller one (#2695).
+fn spectrum_decrement_resolution(
+    spectrum: &WhitenedHessianSpectrum,
     workspace: Option<&Arc<dyn ExactNewtonJointHessianWorkspace>>,
     data_gradient_inf: f64,
     total_n: usize,
@@ -224,13 +214,12 @@ pub(super) fn spectrum_decrement_resolution(
         with_penalty_rounding_bands(data_bands, s_lambdas, &block_betas, joint_bundle)?,
         jeffreys_score_band,
     )?;
-    let chart_band = match tangent {
-        Some(z) => z.t().mapv(f64::abs).dot(&rhs_band),
-        None => rhs_band,
-    };
-    Ok(spectrum
-        .decrement_rounding_bands(&chart_band)?
-        .with_objective_resolution(objective_resolution))
+    let bands = spectrum.decrement_rounding_bands(&rhs_band)?;
+    let floor = if objective_resolution.is_finite() { objective_resolution.max(0.0) } else { 0.0 };
+    Ok(DecrementResolution {
+        identified: bands.identified.max(floor),
+        weakly_identified: bands.weakly_identified.max(floor),
+    })
 }
 
 /// The stationarity residual a returned mode settles on where the workspace
@@ -1148,7 +1137,6 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             let spectrum = &model.spectrum;
             let bands = spectrum_decrement_resolution(
                 spectrum,
-                None,
                 workspace.as_ref(),
                 gradient_inf,
                 total_n,

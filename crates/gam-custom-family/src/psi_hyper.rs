@@ -409,7 +409,6 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
         rho_prior,
         family.pseudo_logdet_mode(),
         ext_bundle,
-        None,
         jeffreys.map(|jeffreys| jeffreys.into_criterion(completion_priced)),
     )?;
     if let Some(gradient) = batched_gradient {
@@ -1156,7 +1155,6 @@ pub(crate) fn evaluate_custom_family_joint_hyper_efs_internal_shared<
         &inner,
         specs,
         &per_block,
-        rho_current,
         &mode.beta,
         mode.likelihood,
         drifts,
@@ -1170,16 +1168,7 @@ pub(crate) fn evaluate_custom_family_joint_hyper_efs_internal_shared<
         Some(ext_bundle),
     )?;
 
-    let warm = ConstrainedWarmStart {
-        rho: rho_current.clone(),
-        block_beta: inner
-            .block_states
-            .iter()
-            .map(|state| state.beta.clone())
-            .collect(),
-        active_sets: inner.active_sets.clone(),
-        cached_inner: Some(cached_inner_mode_from_result(&inner)),
-    };
+    let warm = constrained_warm_start_from_inner(rho_current, &inner);
 
     Ok((efs_eval, warm, inner.converged, inner, Some(psi_scores)))
 }

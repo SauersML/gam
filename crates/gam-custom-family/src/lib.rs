@@ -128,10 +128,6 @@ pub use gam_problem::{
     SharedCustomFamilyHyperLayout,
 };
 
-// `whitened_spectrum` is a submodule hosted inside `joint_newton`; re-export it
-// at the carrier scope so the trust-region tests reach it through `super::*`.
-pub(crate) use joint_newton::whitened_spectrum;
-
 // #1521 carve: the persistent (on-disk) warm-start cache descended into this
 // crate alongside the carrier (was crate-root `custom_family_persistent_warm_start`
 // in gam-solve). Its three entry points are re-imported into the prelude above
@@ -165,6 +161,7 @@ mod psi_design;
 mod psi_hyper;
 mod rho_domain;
 mod warm_start;
+mod whitened_spectrum;
 
 // `pub use ...::*` preserves each item's own visibility (pub stays pub,
 // pub(crate) stays pub(crate)) so the prior flat-namespace API is unchanged.
@@ -208,6 +205,7 @@ pub use psi_calculus::*;
 pub use psi_hyper::*;
 pub use rho_domain::*;
 pub use warm_start::*;
+pub(crate) use whitened_spectrum::*;
 
 #[cfg(test)]
 mod jeffreys_arming_979_tests;

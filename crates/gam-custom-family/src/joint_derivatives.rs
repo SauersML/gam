@@ -538,6 +538,7 @@ pub type PsiPairFn =
     Box<dyn Fn(usize, usize) -> Result<HyperCoordPair, CustomFamilyError> + Send + Sync>;
 
 /// The ψ coordinates of a gradient or Hessian evaluation, and for a Hessian their callbacks.
+#[derive(Default)]
 pub struct ExtCoordBundle {
     pub coords: Vec<HyperCoord>,
     pub ext_ext_fn: Option<PsiPairFn>,

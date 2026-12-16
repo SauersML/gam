@@ -18,7 +18,7 @@
 //! acceptable as the radius falls.
 
 use super::*;
-use crate::joint_newton::whitened_spectrum::WhitenedHessianSpectrum;
+use crate::joint_newton::WhitenedHessianSpectrum;
 use gam_solve::active_set::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL;
 
 pub(crate) struct FaceModel {
@@ -76,12 +76,7 @@ impl FaceModel {
             project_onto_tangent(&mut hessian, &mut tangent_rhs, &root, &normals)?;
             Some(full)
         };
-        let spectrum = WhitenedHessianSpectrum::decompose(
-            &hessian,
-            &tangent_rhs,
-            &metric,
-            KKT_REFUSAL_RANK_TOL,
-        )?;
+        let spectrum = WhitenedHessianSpectrum::decompose(&hessian, &tangent_rhs, &metric)?;
         Ok(Self {
             hessian,
             rhs,

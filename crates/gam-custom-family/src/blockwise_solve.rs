@@ -1366,7 +1366,7 @@ pub(crate) fn strict_exact_pseudo_logdet(
     // POSITIVE-eigenspace inclusion for the pseudo-logdet sum. This MUST be the
     // same kept set the analytic REML gradient's trace kernel uses
     // (`laplace_precision_kept_eigenpairs`, the `range(H+Sλ)` Moore–Penrose
-    // pinv drop in `joint_penalty_subspace_trace_parts`), or the LAML VALUE
+    // pinv drop in `projected_log_determinant`), or the LAML VALUE
     // `½ log|H+Sλ|₊` and its analytic GRADIENT `½ tr((H+Sλ)⁺ ∂Sλ)` are evaluated
     // over DIFFERENT subspaces and describe DIFFERENT objectives — the "mixing
     // an approximate determinant with exact traces gives ARC a Hessian for a
