@@ -183,9 +183,22 @@ fn count_tails(k: f64, trials: f64, law: SuccessLaw) -> (f64, f64) {
 
 /// `P(K ≤ k)` for a negative-binomial count with mean `mu` and dispersion `theta`:
 /// the probability that a `Beta(theta, k + 1)` variable is below
-/// `theta/(theta + mu)`.
+/// `x = theta/(theta + mu)`.
+///
+/// A dispersion under one is raised by one, as in [`count_tails`], and
+/// `x^θ (1 − x)^(k+1) / (θ·B(θ, k + 1))` added.
 pub(super) fn negative_binomial_cdf(k: f64, mu: f64, theta: f64) -> f64 {
-    sign_tails(&[k + 1.0], &[theta], ((k + 1.0) / mu).ln()).1
+    let c = k + 1.0;
+    if theta >= 1.0 {
+        return sign_tails(&[c], &[theta], (c / mu).ln()).1;
+    }
+    let lifted = (ln_gamma_shift_gap(c, theta)
+        - ln_gamma_shift_gap(1.0, theta)
+        - theta * (mu / theta).ln_1p()
+        - c * (theta / mu).ln_1p())
+    .exp();
+    let raised = theta + 1.0;
+    sign_tails(&[c], &[raised], (c / mu * (theta / raised)).ln()).1 + lifted
 }
 
 /// The smallest `k` with `P(K ≤ k) ≥ p_lo` and the smallest with
@@ -299,6 +312,24 @@ mod tests {
                 let got = negative_binomial_cdf(count - 1.0, mu, 2.0);
                 assert!((got - (1.0 - above)).abs() < 1.0e-13, "θ = 2, μ = {mu}: {got}");
             }
+        }
+    }
+
+    /// `P(K = 0) = (θ/(θ + μ))^θ` at every dispersion, and for `θ = ½` and a large
+    /// mean `K/μ` is the square of a normal variable, up to a relative `1/μ`.
+    #[test]
+    fn negative_binomial_tails_hold_at_every_dispersion() {
+        for theta in [1.0e-12_f64, 1.0e-3, 0.3, 0.999, 1.0, 7.0, 1.0e3, 1.0e7, 1.0e15] {
+            for mu in [1.0e-3_f64, 0.4, 3.0, 100.0, 1.0e6, 1.0e12] {
+                let want = (-theta * (mu / theta).ln_1p()).exp();
+                let got = negative_binomial_cdf(0.0, mu, theta);
+                assert!((got - want).abs() < 1.0e-14, "θ = {theta}, μ = {mu}: {got} vs {want}");
+            }
+        }
+        for share in [1.0e-3_f64, 0.1, 1.0, 5.0] {
+            let got = negative_binomial_cdf((share * 1.0e12).floor(), 1.0e12, 0.5);
+            let want = statrs::function::erf::erf((0.5 * share).sqrt());
+            assert!((got - want).abs() < 1.0e-10, "share {share}: {got} vs {want}");
         }
     }
 

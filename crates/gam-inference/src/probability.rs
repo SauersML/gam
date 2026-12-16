@@ -315,7 +315,8 @@ pub fn inverse_gaussian_moment_matched_interval(
 /// `P(Y ≤ k) = I_{θ/(θ+μ)}(θ, k+1)`, the regularized incomplete beta. Increasing
 /// in `k`; `P(Y ≤ 0) = (θ/(θ+μ))^θ` is the zero mass.
 fn negative_binomial_cdf_at(k: f64, mu: f64, theta: f64) -> f64 {
-    if theta.min(k + 1.0) > CONTINUED_FRACTION_SHAPES {
+    let (small, large) = (theta.min(k + 1.0), theta.max(k + 1.0));
+    if small > CONTINUED_FRACTION_SMALL_SHAPE || large > CONTINUED_FRACTION_LARGE_SHAPE {
         beta_binomial::negative_binomial_cdf(k, mu, theta)
     } else {
         beta_reg(theta, k + 1.0, theta / (theta + mu))
@@ -325,7 +326,12 @@ fn negative_binomial_cdf_at(k: f64, mu: f64, theta: f64) -> f64 {
 /// `beta_reg` ends its continued fraction after 140 steps. It needs about 80 when
 /// the smaller shape is this, and more than 500 at a million, where it is wrong by
 /// a percent.
-const CONTINUED_FRACTION_SHAPES: f64 = 1000.0;
+const CONTINUED_FRACTION_SMALL_SHAPE: f64 = 1.0e3;
+
+/// `beta_reg`'s front factor is the exponential of a difference of log-gammas, each
+/// about `x ln x` at the larger shape `x`. Their rounding is a relative `1e-9` at
+/// this shape, `1e-3` at `1e12` and several units at `1e15`.
+const CONTINUED_FRACTION_LARGE_SHAPE: f64 = 1.0e6;
 
 /// `2⁵³`, the magnitude below which every integer is representable as an `f64`.
 const EXACT_INTEGER_LIMIT: f64 = (1_u64 << f64::MANTISSA_DIGITS) as f64;
@@ -531,8 +537,7 @@ impl CountPredictive {
 
     /// Poisson-response predictive with mean `mu` and total variance
     /// `total_var ≥ μ`: the Gamma–Poisson NB carrying the excess, or the exact
-    /// Poisson once that excess is below what the NB can resolve (see
-    /// [`poisson_moment_matched_interval`]).
+    /// Poisson when there is none (see [`poisson_moment_matched_interval`]).
     fn poisson(mu: f64, total_var: f64) -> Option<Self> {
         if !(mu.is_finite() && mu > 0.0 && total_var.is_finite() && total_var > 0.0) {
             return None;
@@ -545,26 +550,11 @@ impl CountPredictive {
         if excess < 0.0 {
             return None;
         }
-        // The NB surrogate reaches the conditional Poisson only through
-        // `prob = θ/(θ+μ)`, and the incomplete beta `I_prob(θ, k+1)` behind
-        // `negative_binomial_quantile` forms its complement `μ/(θ+μ)` by rounding,
-        // so the NB CDF carries relative error ~`u·θ/μ` while the widening it adds
-        // is ~`μ/θ`. The two cross at `θ = μ/√u`: past it the exact Poisson
-        // quantile is the more accurate one, below it the NB widening is genuine
-        // (#2469).
-        let poisson_limit = mu / gam_linalg::roundoff::UNIT_ROUNDOFF.sqrt();
-        let theta_eff = if excess > 0.0 {
-            mu * mu / excess
+        let theta = mu * mu / excess;
+        Some(if theta.is_finite() {
+            Self::NegativeBinomial { mu, theta }
         } else {
-            f64::INFINITY
-        };
-        Some(if theta_eff > poisson_limit {
             Self::Poisson { mu }
-        } else {
-            Self::NegativeBinomial {
-                mu,
-                theta: theta_eff,
-            }
         })
     }
 
@@ -676,12 +666,9 @@ pub(crate) fn poisson_quantile(p: f64, mu: f64) -> f64 {
 /// uncertainty with mean `μ` and variance `SE(μ̂)² = total_var − μ`, the posterior
 /// predictive for a *new* Poisson draw is exactly a Negative-Binomial — the
 /// Gamma–Poisson mixture — with mean `μ` and dispersion `θ_eff = μ² / (total_var − μ)`
-/// (matching the inflated variance `μ + μ²/θ_eff = total_var`). As estimation
-/// uncertainty vanishes (`total_var → μ`, `θ_eff → ∞`) the NB collapses to the
-/// *exact* conditional Poisson, which is then used directly — both because it is
-/// the correct limit and because an NB with `θ → ∞` is numerically degenerate.
-/// The two regimes agree (both are integer quantiles that coincide once `θ_eff`
-/// is large), so the switch introduces no discontinuity in the emitted edge.
+/// (matching the inflated variance `μ + μ²/θ_eff = total_var`). Without estimation
+/// uncertainty (`total_var = μ`) `θ_eff` is infinite and the law is the exact
+/// conditional Poisson, which the NB approaches at a distance of about `μ/θ_eff`.
 ///
 /// Returns `None` for degenerate inputs (non-positive mean, non-finite, or a
 /// total variance below the Poisson floor `μ`), or a numerically mis-ordered
@@ -1941,6 +1928,24 @@ mod tests {
         }
     }
 
+    /// `|NB − Poisson|` is at most about `μ/θ`, so at a large dispersion both laws have
+    /// the same distribution function to that size.
+    #[test]
+    fn negative_binomial_reaches_the_poisson_law_at_large_dispersion() {
+        for theta in [1.0e8, 1.0e12, 1.0e15] {
+            for mu in [3.0, 100.0] {
+                for k in [0.0, 2.0, 7.0, 81.0, 100.0, 120.0] {
+                    let got = negative_binomial_cdf_at(k, mu, theta);
+                    let want = poisson_cdf_at(k, mu);
+                    assert!(
+                        (got - want).abs() < mu / theta + 1.0e-12,
+                        "θ = {theta}, μ = {mu}, k = {k}: {got} vs {want}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn negative_binomial_quantile_boundaries_and_degeneracy() {
         assert_eq!(negative_binomial_quantile(0.0, 2.0, 1.5), 0.0);
@@ -2096,8 +2101,7 @@ mod tests {
             lo1 <= lo0 && hi1 > hi0,
             "band did not widen: [{lo0},{hi0}] -> [{lo1},{hi1}]"
         );
-        // A negligible excess (θ_eff above the switch threshold) must coincide
-        // with the exact conditional Poisson — no discontinuity at the boundary.
+        // A negligible excess must give the band of the exact conditional Poisson.
         let (lo2, hi2) =
             poisson_moment_matched_interval(mu, mu + mu * mu * 1.0e-12, 0.025, 0.975).unwrap();
         assert_eq!((lo2, hi2), (lo0, hi0));

@@ -36,7 +36,9 @@
   its cost grew with the trials without limit. Above about a thousand trials the tails now come from
   a short sum. The edges are the same. The Tweedie band sums over the square root of the expected
   number of jumps where it summed over all of them. A negative-binomial band is right at counts of
-  a million and more, where its distribution function was off by a percent near the median.
+  a million and more, where its distribution function was off by a percent near the median, and at
+  dispersions of 1e14 and more, where rounding cut the band short (68 to 82 for 81 to 120 at a mean
+  of 100 and a dispersion of 1e15).
 
 - **Simultaneous bands keep the spread of a contrast that cancels.** With fewer curve points than
   coefficients the band was read off `C V C'`. Where the coefficients share a large variance that the
