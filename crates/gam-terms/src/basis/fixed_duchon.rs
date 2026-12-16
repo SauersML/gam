@@ -45,7 +45,8 @@ impl FixedDuchonBasis {
     /// axis `a` into a circle of that length; a closed axis adds only the constant to the free
     /// polynomials, and the kernel is then a sum of one kernel per axis. `length_scale` blends the
     /// kernel towards a Matérn one. `power` is the spectral power `s`; without it `s = (d − 1)/2`,
-    /// which makes the kernel `r^(2m − 1)`, rounded down for a blended kernel.
+    /// which makes the kernel `r^(2m − 1)`. A blended kernel needs a whole `s` with
+    /// `2(m + s) > d`, so there it is rounded down, and up for `m = 1`.
     pub fn new(
         centers: ArrayView2<'_, f64>,
         m: usize,
@@ -92,12 +93,16 @@ impl FixedDuchonBasis {
         }
 
         let requested = duchon_nullspace_order_from_m(m);
-        let power = power.unwrap_or_else(|| {
-            let cubic = duchon_cubic_default(dim).1;
-            if length_scale.is_some() { cubic.floor() } else { cubic }
-        });
         let effective = duchon_effective_nullspace_order(centers, requested);
         let order = duchon_p_from_nullspace_order(effective);
+        let power = power.unwrap_or_else(|| {
+            let odd = duchon_cubic_default(dim).1;
+            match length_scale {
+                None => odd,
+                Some(_) if order == 1 => odd.ceil(),
+                Some(_) => odd.floor(),
+            }
+        });
         validate_duchon_kernel_orders(length_scale, order, power, dim)?;
         let kernel = match length_scale {
             Some(length_scale) => {
@@ -445,6 +450,31 @@ mod tests {
                 (norm - integral).abs() < 1e-10 * integral,
                 "period {period:?}: penalty {norm}, integral {integral}"
             );
+        }
+    }
+
+    /// Without a `power` there is a basis in every dimension (#875): its design is finite, and
+    /// no function outside the polynomials is free.
+    #[test]
+    fn the_default_power_gives_a_basis_in_every_dimension() {
+        for dim in 1..=16 {
+            let centers = scattered(3 * dim + 4, dim, 0.1);
+            let points = scattered(5, dim, 0.7);
+            for (m, length_scale) in [(1, None), (2, None), (1, Some(0.8)), (2, Some(0.8))] {
+                let case = format!("d = {dim}, m = {m}, length_scale = {length_scale:?}");
+                let basis =
+                    FixedDuchonBasis::new(centers.view(), m, &vec![None; dim], length_scale, None)
+                        .expect(&case);
+                let design = basis.design(points.view()).expect(&case);
+                assert!(design.iter().all(|value| value.is_finite()), "{case}");
+                let penalty = basis.penalty().expect(&case);
+                for phase in 0..4 {
+                    let beta = Array1::from_shape_fn(basis.columns(), |j| {
+                        (1.3 * j as f64 + phase as f64).sin()
+                    });
+                    assert!(beta.dot(&penalty.dot(&beta)) > 0.0, "{case}");
+                }
+            }
         }
     }
 

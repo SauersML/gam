@@ -306,7 +306,7 @@ pub fn fit_response_geometry(
     let (geometry, curvature) = if request.geometry.trim().eq_ignore_ascii_case("constant_curvature") {
         let fit = fit_response_curvature(
             values.view(),
-            weights.as_ref().map(Array1::view),
+            weights.as_ref().map(|w| w.view()),
             CURVATURE_INTERVAL_LEVEL,
         )
         .map_err(|error| error.to_string())?;
@@ -318,7 +318,7 @@ pub fn fit_response_geometry(
     } else {
         (ResponseGeometry::parse(&request.geometry, columns)?, None)
     };
-    let base_point = geometry.base_point(values.view(), weights.as_ref().map(Array1::view))?;
+    let base_point = geometry.base_point(values.view(), weights.as_ref().map(|w| w.view()))?;
     let frame = geometry.tangent_frame(base_point.view())?;
     if frame.dimension() == 0 {
         return Err(ResponseGeometryError::Invalid(format!(
@@ -492,7 +492,6 @@ impl ResponseGeometryModel {
 mod tests {
     use super::*;
     use gam_geometry::manifold::RiemannianManifold;
-    use gam_geometry::response_geometry::response_frechet_mean;
     use rand::rngs::StdRng;
     use rand::SeedableRng;
     use rand_distr::{Distribution, StandardNormal};
@@ -654,12 +653,9 @@ mod tests {
         let model = fit_response_geometry(&dataset, "a ~ 1", &request("spd", &SPD), "{}")
             .expect("fit");
         assert!(model.penalties.is_empty());
-        let mean = response_frechet_mean(
-            ResponseManifold::Spd { n: 2 },
-            columns.slice(ndarray::s![.., 1..]),
-            None,
-        )
-        .expect("mean");
+        let mean = ResponseGeometry::parse("spd", 4)
+            .and_then(|spd| spd.base_point(columns.slice(ndarray::s![.., 1..]), None))
+            .expect("mean");
         for predicted in model.predict(dataset).expect("predict").0.outer_iter() {
             let gap = (&predicted - &mean).fold(0.0_f64, |worst, gap| worst.max(gap.abs()));
             assert!(gap < 1.0e-8, "the prediction is {gap:.1e} from the mean");

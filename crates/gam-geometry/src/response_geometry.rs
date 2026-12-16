@@ -2733,7 +2733,7 @@ mod tests {
     fn the_curvature_estimate_weighs_its_rows() {
         let values = synth_cloud(2, 0.8, 200, 0.2, 0x5EED);
         let fit = |weights: Option<Array1<f64>>| {
-            fit_response_curvature(values.view(), weights.as_ref().map(Array1::view), 0.95)
+            fit_response_curvature(values.view(), weights.as_ref().map(|w| w.view()), 0.95)
                 .expect("curvature fit")
         };
         let plain = fit(None);
