@@ -15,6 +15,7 @@
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, CowArray, Ix2};
 use serde::{Deserialize, Serialize};
 
+use super::bspline_size::scores_sizes_of;
 use super::{ByVariableSpec, SmoothBasisSpec};
 use crate::basis::{
     BSplineKnotSpec, CenterStrategy, DuchonNullspaceOrder, OneDimensionalBoundary,
@@ -473,6 +474,17 @@ fn tensor_margin_width(margin: &crate::basis::BSplineBasisSpec, intervals: usize
     }
 }
 
+/// The most internal knots an open B-spline starts with where the fit scores all of its sizes
+/// ([`super::needed_internal_knots`]).
+///
+/// One fit then says which size the curve needs, however far that is from the first: a wave that
+/// the small basis misses is in the rows it leaves. So the first fit need not be large enough for
+/// a rough curve, and its time grows with the cube of its columns. With 200,000 rows the
+/// `⌈n^{1/3}⌉` directions of the pilot are 57 knots, and 20 smooths have 1,201 columns; most
+/// curves need far fewer. Seven knots halve the range three times, which puts them on an even grid
+/// where the rows are even.
+const SCORED_SPLINE_START: usize = 7;
+
 /// The resolution the standard formula workflow starts a basis it grows at:
 /// the penalized-resolution pilot, the smallest basis whose penalized span
 /// holds every direction an optimally smoothed fit on the basis's rows keeps,
@@ -489,7 +501,8 @@ fn tensor_margin_width(margin: &crate::basis::BSplineBasisSpec, intervals: usize
 ///
 /// * open B-spline: the order-`m` null space plus the `⌈n^{1/3}⌉` directions
 ///   the roughest admissible truth keeps (the penalized resolution rank of the
-///   minimal embedding order, not of the penalty's own order; #3331);
+///   minimal embedding order, not of the penalty's own order; #3331), but at
+///   most seven knots where every size is scored from the rows of one fit;
 /// * cyclic basis: the constant plus the same rank, at least `degree + 1`;
 /// * factor-smooth marginal: the least-populated group's pilot, held below the
 ///   smallest group's covariate resolution;
@@ -550,11 +563,13 @@ pub fn starting_resolution(
             AdaptiveResolution::Centers(centers)
         }
         (AdaptiveResolution::InternalKnots(_), B::BSpline1D { spec, .. }) => {
-            AdaptiveResolution::InternalKnots(pilot_internal_knots(
-                n,
-                spec.degree,
-                spec.penalty_order.min(spec.degree).max(1),
-            ))
+            let order = spec.penalty_order.min(spec.degree).max(1);
+            let pilot = pilot_internal_knots(n, spec.degree, order);
+            AdaptiveResolution::InternalKnots(if scores_sizes_of(spec, pilot) {
+                pilot.min(SCORED_SPLINE_START)
+            } else {
+                pilot
+            })
         }
         (AdaptiveResolution::InternalKnots(_), B::FactorSmooth { spec }) => {
             AdaptiveResolution::InternalKnots(factor_smooth_pilot_internal_knots(

@@ -720,29 +720,31 @@ fn multidimensional_duchon_default_is_provisioned_and_the_loop_starts_it_at_its_
     );
 }
 
-/// #3149: the default `s(x)` is built at the provisioned default, adequate
-/// without growth, and only the standard workflow, whose loop grows it, starts
-/// it at its pilot: at n = 10 000 the provisioned default is 8 internal knots
-/// (12 cubic functions) and the pilot 20 (24, the order-2 null space plus
-/// `⌈n^{1/3}⌉`; #3331). At n = 1000 the two coincide at 12 functions.
+/// #3149: the default `s(x)` is built at the provisioned default, adequate without growth. Only the
+/// standard workflow, whose loop grows it, starts it elsewhere. Where the loop scores every size, 7
+/// knots are enough to start with, or the pilot of few rows. A penalty on the slope has no such
+/// score, so its smooth starts at the pilot, one free function and `⌈n^{1/3}⌉` more (#3331).
 #[test]
-fn default_bspline_is_provisioned_and_the_loop_starts_it_at_its_pilot_3149() {
-    let n = 10_000;
-    let ds = line(n);
-    let terms = build_formula("y ~ s(x)", &ds);
-    let basis = &terms.smooth_terms[0].basis;
-    let SmoothBasisSpec::BSpline1D { spec, .. } = basis else {
-        panic!("expected a 1-D B-spline");
-    };
-    assert_eq!(basis_size(spec), 12, "the provisioned default s(x) at n = 10 000");
-    assert_eq!(
-        crate::smooth::starting_resolution(basis, ds.values.view(), None),
-        Some(crate::smooth::AdaptiveResolution::InternalKnots(
-            pilot_internal_knots(n, DEFAULT_BSPLINE_DEGREE, DEFAULT_PENALTY_ORDER)
-        ))
-    );
-    assert_eq!(pilot_internal_knots(n, DEFAULT_BSPLINE_DEGREE, DEFAULT_PENALTY_ORDER) + DEFAULT_BSPLINE_DEGREE + 1, 24);
-    assert_eq!(pilot_internal_knots(1_000, DEFAULT_BSPLINE_DEGREE, DEFAULT_PENALTY_ORDER) + DEFAULT_BSPLINE_DEGREE + 1, 12);
+fn default_bspline_is_provisioned_and_the_loop_starts_it_small_3149() {
+    use crate::smooth::{AdaptiveResolution, starting_resolution};
+    for (formula, n, start) in [
+        ("y ~ s(x)", 100, 3),
+        ("y ~ s(x)", 10_000, 7),
+        ("y ~ s(x, penalty_order=1)", 10_000, 19),
+    ] {
+        let ds = line(n);
+        let terms = build_formula(formula, &ds);
+        let basis = &terms.smooth_terms[0].basis;
+        let SmoothBasisSpec::BSpline1D { spec, .. } = basis else {
+            panic!("expected a 1-D B-spline");
+        };
+        assert_eq!(basis_size(spec), 12, "the provisioned size of {formula} at n = {n}");
+        assert_eq!(
+            starting_resolution(basis, ds.values.view(), None),
+            Some(AdaptiveResolution::InternalKnots(start)),
+            "{formula}, {n} rows"
+        );
+    }
 }
 
 /// A row carrying `w` observations starts the loop where `w` replicated rows
@@ -1985,8 +1987,8 @@ fn a_by_smooth_is_sized_from_its_own_rows() {
     let spec = build_formula("y ~ s(x, by=g) + s(x, by=z) + s(x)", &ds);
     let bases: Vec<_> = spec.smooth_terms.iter().map(|term| &term.basis).collect();
     assert_eq!(bases.len(), 4);
-    for (basis, rows) in bases.iter().zip([600, 300, 800, 900]) {
-        let knots = pilot_internal_knots(rows, DEFAULT_BSPLINE_DEGREE, DEFAULT_PENALTY_ORDER);
+    // Two free functions and the cube root of the rows, at most 7 knots.
+    for (basis, (rows, knots)) in bases.iter().zip([(600, 7), (300, 5), (800, 7), (900, 7)]) {
         assert_eq!(
             starting_resolution(basis, ds.values.view(), None),
             Some(AdaptiveResolution::InternalKnots(knots)),
