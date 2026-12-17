@@ -12,12 +12,14 @@ where
     acc.value()
 }
 
-/// Unpenalized columns centred and scaled for the solve, and the way back. The intercept takes up
-/// the means; without one the columns are only scaled.
+/// Columns centred and scaled for the solve, and the way back. The intercept takes up the means;
+/// without one the columns are only scaled.
 #[derive(Clone, Debug)]
 pub struct ParametricColumnConditioning {
     pub(crate) intercept_idx: Option<usize>,
     pub(crate) columns: Vec<(usize, f64, f64)>,
+    /// Those of `columns` that have a penalty, which is scaled with them.
+    pub(crate) penalized: Vec<usize>,
 }
 
 impl ParametricColumnConditioning {
@@ -26,20 +28,32 @@ impl ParametricColumnConditioning {
     /// Reads only the specified columns from `x` (via `extract_column`) to
     /// compute per-column mean/variance — no full-design densification.
     pub fn from_column_indices(x: &DesignMatrix, unpenalized_cols: &[usize]) -> Self {
+        Self::from_free_and_penalized(x, unpenalized_cols, Vec::new())
+    }
+
+    /// As [`Self::from_column_indices`], and `penalized` columns too. None of those can be the
+    /// intercept: it takes up the means, and a penalty on it would change with them.
+    fn from_free_and_penalized(
+        x: &DesignMatrix,
+        unpenalized_cols: &[usize],
+        mut penalized: Vec<usize>,
+    ) -> Self {
         let n = x.nrows();
         if n == 0 {
             return Self {
                 intercept_idx: None,
                 columns: Vec::new(),
+                penalized: Vec::new(),
             };
         }
+        let measured = [unpenalized_cols, penalized.as_slice()].concat();
         let mut intercept_idx = None;
         let mut columns = Vec::new();
         // Batched extract avoids per-column unit-vector dispatch when `x` is a
         // lazy operator (e.g. ReparamOperator): one GEMM versus
-        // `unpenalized_cols.len()` separate matvecs.
-        let block = x.extract_columns(unpenalized_cols);
-        for (k, &j) in unpenalized_cols.iter().enumerate() {
+        // `measured.len()` separate matvecs.
+        let block = x.extract_columns(&measured);
+        for (k, &j) in measured.iter().enumerate() {
             let col = block.column(k);
             let first = col[0];
             // A column read through a lazily transformed design is a combination
@@ -50,7 +64,10 @@ impl ParametricColumnConditioning {
             let spread_band = column_resolution * magnitude;
             let is_constant = col.iter().all(|&v| (v - first).abs() <= spread_band);
             if is_constant {
-                if (first - 1.0).abs() <= column_resolution && intercept_idx.is_none() {
+                if (first - 1.0).abs() <= column_resolution
+                    && intercept_idx.is_none()
+                    && k < unpenalized_cols.len()
+                {
                     intercept_idx = Some(j);
                 }
                 continue;
@@ -74,9 +91,61 @@ impl ParametricColumnConditioning {
                 *mean = 0.0;
             }
         }
+        penalized.retain(|&column| columns.iter().any(|&(j, ..)| j == column));
         Self {
             intercept_idx,
             columns,
+            penalized,
+        }
+    }
+
+    /// The columns of a fit, with the penalties of `specs` put in their scale.
+    ///
+    /// The criterion of a fit under linear constraints factors one matrix over all coefficients,
+    /// in the units of their columns. A ridge on a covariate of size 1e8 made it singular to
+    /// rounding and the fit was refused. So there a column with penalties of its own is scaled
+    /// as well: `λ·s·β²` is `λ·(s/scale²)·(scale·β)²`, and the model, `λ` and the criterion stay
+    /// what they are. A column that shares a penalty with others is left as given. Without
+    /// constraints no matrix is factored in those units, and a sparse design keeps its storage.
+    pub(crate) fn for_fit(
+        x: &DesignMatrix,
+        specs: &mut [PenaltySpec],
+        constraints: Option<&crate::pirls::LinearInequalityConstraints>,
+    ) -> Self {
+        if constraints.is_none() {
+            return Self::infer_from_penalty_specs(x, specs);
+        }
+        let p = x.ncols();
+        let (mut shared, mut own) = (vec![false; p], vec![false; p]);
+        for spec in specs.iter() {
+            match spec {
+                PenaltySpec::Block { local, col_range, .. } if col_range.len() == 1 => {
+                    own[col_range.start] |= local[[0, 0]] != 0.0;
+                }
+                _ => shared[spec.col_range(p)].fill(true),
+            }
+        }
+        let (penalized, free): (Vec<usize>, Vec<usize>) =
+            (0..p).filter(|&j| !shared[j]).partition(|&j| own[j]);
+        let conditioning = Self::from_free_and_penalized(x, &free, penalized);
+        conditioning.scale_penalties(specs);
+        conditioning
+    }
+
+    /// Put the penalties of the penalized columns in the scale of [`Self::apply_to_design`].
+    pub(crate) fn scale_penalties(&self, specs: &mut [PenaltySpec]) {
+        for spec in specs {
+            if let PenaltySpec::Block {
+                local,
+                col_range,
+                structure_hint,
+            } = spec
+                && col_range.len() == 1
+                && self.penalized.contains(&col_range.start)
+            {
+                *local /= self.scale_of(col_range.start).powi(2);
+                *structure_hint = None;
+            }
         }
     }
 
@@ -101,9 +170,11 @@ impl ParametricColumnConditioning {
 
     /// What the criterion of the design as given has over the one on
     /// [`Self::apply_to_design`]'s. A criterion is minus the log of an integral
-    /// over the coefficients, and `β_orig = M·β_int` with `|M| = Π 1/scale_j`.
+    /// over the coefficients, and `β_orig = M·β_int` with `|M| = Π 1/scale_j`. The normal density
+    /// that is the penalty of a penalized column takes its factor up.
     pub(crate) fn criterion_shift(&self) -> f64 {
-        self.columns.iter().map(|&(_, _, scale)| scale.ln()).sum()
+        let free = self.columns.iter().filter(|(j, ..)| !self.penalized.contains(j));
+        free.map(|&(_, _, scale)| scale.ln()).sum()
     }
 
     pub(crate) fn is_active(&self) -> bool {
@@ -796,10 +867,12 @@ mod factorized_standard_errors_2960_tests {
         let unconditioned = ParametricColumnConditioning {
             intercept_idx: None,
             columns: Vec::new(),
+            penalized: Vec::new(),
         };
         let conditioned = ParametricColumnConditioning {
             intercept_idx: Some(0),
             columns: vec![(1, 2.5, 1.7), (3, -0.8, 0.6)],
+            penalized: Vec::new(),
         };
         let qs = householder(&array![0.3, -1.1, 0.7, 0.4, 0.9]);
         let b = array![

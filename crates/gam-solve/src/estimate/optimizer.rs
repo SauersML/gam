@@ -69,7 +69,7 @@ pub(crate) fn optimize_external_design_with_specs(
     w: ArrayView1<'_, f64>,
     x: DesignMatrix,
     offset: ArrayView1<'_, f64>,
-    s_list: Vec<PenaltySpec>,
+    mut s_list: Vec<PenaltySpec>,
     heuristic_log_lambdas: Option<&[f64]>,
     opts: &ExternalOptimOptions,
 ) -> Result<ExternalOptimResult, EstimationError> {
@@ -82,6 +82,11 @@ pub(crate) fn optimize_external_design_with_specs(
     }
     let p = x.ncols();
     validate_penalty_specs(&s_list, p, ROUTE)?;
+    let conditioning = ParametricColumnConditioning::for_fit(
+        &x,
+        &mut s_list,
+        opts.fit.linear_constraints.as_ref(),
+    );
     let (canonical, nullspace_dims) = gam_terms::construction::canonicalize_penalty_specs(
         &s_list,
         &opts.fit.nullspace_dims,
@@ -89,7 +94,6 @@ pub(crate) fn optimize_external_design_with_specs(
         ROUTE,
     )?;
     let k = canonical.len();
-    let conditioning = ParametricColumnConditioning::infer_from_penalty_specs(&x, &s_list);
     let x_fit = conditioning.apply_to_design(&x);
     let mut constraints =
         conditioning.transform_linear_constraints_to_internal(opts.fit.linear_constraints.clone());
