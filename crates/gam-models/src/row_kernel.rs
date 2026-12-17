@@ -1508,39 +1508,157 @@ pub(crate) fn row_kernel_contracted_trace_hessian<const K: usize>(
             let jacobian = Array2::from_shape_vec((K, p), jacobian)
                 .map_err(|error| format!("row_kernel_contracted_trace_hessian: {error}"))?;
             let row_weight = jacobian.dot(weight).dot(&jacobian.t());
-            let mut contracted = [[0.0_f64; K]; K];
-            let mut direction_a = [0.0_f64; K];
-            let mut direction_b = [0.0_f64; K];
-            for a in 0..K {
-                direction_a[a] = 1.0;
-                for b in a..K {
-                    // `T4ᵢ[e_a, e_b] = T4ᵢ[e_b, e_a]`, so the off-diagonal pair carries
-                    // both entries of `wᵢ`.
-                    let pair_weight = if a == b {
-                        row_weight[[a, a]]
-                    } else {
-                        row_weight[[a, b]] + row_weight[[b, a]]
-                    };
-                    if pair_weight == 0.0 {
-                        continue;
-                    }
-                    direction_b[b] = 1.0;
-                    let fourth = kern.row_fourth_contracted(row, &direction_a, &direction_b)?;
-                    direction_b[b] = 0.0;
-                    let scale = w * pair_weight;
-                    for x in 0..K {
-                        for y in 0..K {
-                            contracted[x][y] += scale * fourth[x][y];
-                        }
-                    }
-                }
-                direction_a[a] = 0.0;
-            }
+            let row_weight = std::array::from_fn(|a| std::array::from_fn(|b| w * row_weight[[a, b]]));
+            let contracted = row_fourth_trace(kern, row, &row_weight)?;
             kern.add_pullback_hessian(row, &contracted, &mut acc);
             Ok(acc)
         },
         |a, b| Ok(a + b),
     )
+}
+
+/// `T3ᵢ[W]`: the row's third derivative contracted with a K×K weight on two of its slots,
+/// `Σ_{a,b} W[a][b]·∂³ℓᵢ/(∂p_a ∂p_b ∂p_c)` for each primary `c`.
+fn row_third_trace<const K: usize>(
+    kern: &(impl RowKernel<K> + ?Sized),
+    row: usize,
+    weight: &[[f64; K]; K],
+) -> Result<[f64; K], String> {
+    let mut trace = [0.0_f64; K];
+    let mut unit = [0.0_f64; K];
+    for (c, value) in trace.iter_mut().enumerate() {
+        unit[c] = 1.0;
+        let third = kern.row_third_contracted(row, &unit)?;
+        unit[c] = 0.0;
+        for (weight, third) in weight.as_flattened().iter().zip(third.as_flattened()) {
+            *value += weight * third;
+        }
+    }
+    Ok(trace)
+}
+
+/// `T4ᵢ[W]`: the row's fourth derivative contracted with a K×K weight on two of its slots,
+/// `Σ_{a,b} W[a][b]·T4ᵢ[e_a, e_b]`, from one contraction per unordered pair of primaries.
+fn row_fourth_trace<const K: usize>(
+    kern: &(impl RowKernel<K> + ?Sized),
+    row: usize,
+    weight: &[[f64; K]; K],
+) -> Result<[[f64; K]; K], String> {
+    let mut contracted = [[0.0_f64; K]; K];
+    let mut direction_a = [0.0_f64; K];
+    let mut direction_b = [0.0_f64; K];
+    for a in 0..K {
+        direction_a[a] = 1.0;
+        for b in a..K {
+            // `T4ᵢ[e_a, e_b] = T4ᵢ[e_b, e_a]`, so the off-diagonal pair carries both
+            // entries of the weight.
+            let pair_weight = if a == b { weight[a][a] } else { weight[a][b] + weight[b][a] };
+            if pair_weight == 0.0 {
+                continue;
+            }
+            direction_b[b] = 1.0;
+            let fourth = kern.row_fourth_contracted(row, &direction_a, &direction_b)?;
+            direction_b[b] = 0.0;
+            for x in 0..K {
+                for y in 0..K {
+                    contracted[x][y] += pair_weight * fourth[x][y];
+                }
+            }
+        }
+        direction_a[a] = 0.0;
+    }
+    Ok(contracted)
+}
+
+/// `tr(Fᵀ·(D_β H[uᵢ] + D²_β H[d_a, d_b])·F)` for each `i`, with `uᵢ` the `i`-th column of
+/// `second_modes`, `(a, b) = pairs[i]` and `d_a` the `a`-th column of `directions`.
+///
+/// With `G_r = (J_r F)(J_r F)ᵀ` this is `Σ_r w_r·(T3_r[G_r]·J_r uᵢ + J_r d_a · T4_r[G_r] · J_r d_b)`.
+/// No contraction with `G_r` depends on the pair. One pass over the rows therefore leaves the
+/// coefficient vector `Σ_r w_r·J_rᵀ T3_r[G_r]` and one matrix over the directions, and every pair
+/// is read off those two; an operator for each pair takes a pass over the rows for each of them.
+/// The rows are summed by chunk in index order, so the result does not depend on the thread count.
+pub(crate) fn row_kernel_second_correction_traces<const K: usize>(
+    kern: &(impl RowKernel<K> + ?Sized),
+    rows: &RowSet,
+    factor: &Array2<f64>,
+    second_modes: &Array2<f64>,
+    directions: &Array2<f64>,
+    pairs: &[(usize, usize)],
+) -> Result<Array1<f64>, String> {
+    let p = kern.n_coefficients();
+    let (rank, width) = (factor.ncols(), directions.ncols());
+    if factor.nrows() != p || second_modes.nrows() != p || directions.nrows() != p {
+        return Err(format!(
+            "row-kernel second correction traces: factor, modes and directions have {}, {} and {} \
+             rows, expected {p}",
+            factor.nrows(),
+            second_modes.nrows(),
+            directions.nrows(),
+        ));
+    }
+    if second_modes.ncols() != pairs.len() || pairs.iter().any(|&(a, b)| a.max(b) >= width) {
+        return Err(format!(
+            "row-kernel second correction traces: {} modes and {width} directions do not match \
+             {} pairs",
+            second_modes.ncols(),
+            pairs.len(),
+        ));
+    }
+    kern.warm_up_directional_caches(EvalMode::ValueGradientHessian)?;
+    let walk = rows.walk_len(kern.n_rows());
+    let partials = (0..arrow_row_chunk_count(walk))
+        .into_par_iter()
+        .map(|chunk| {
+            let start = chunk * ARROW_ROW_CHUNK;
+            let end = (start + ARROW_ROW_CHUNK).min(walk);
+            gam_problem::with_nested_parallel(|| -> Result<_, String> {
+                let projected = row_set_jacobian_tile(kern, rows, factor.view(), start, end);
+                let moved = row_set_jacobian_tile(kern, rows, directions.view(), start, end);
+                let mut slope = vec![0.0_f64; p];
+                let mut curvature = Array2::<f64>::zeros((width, width));
+                for local in 0..end - start {
+                    let (row, w) = rows.row_at(start + local);
+                    let image = projected.row(local);
+                    let image = image.to_slice().expect("a J·F tile is row-major");
+                    let axes: [&[f64]; K] = std::array::from_fn(|a| &image[a * rank..][..rank]);
+                    let mut gram = [[0.0_f64; K]; K];
+                    for a in 0..K {
+                        for b in 0..=a {
+                            let sum: f64 = axes[a].iter().zip(axes[b]).map(|(x, y)| x * y).sum();
+                            gram[a][b] = w * sum;
+                            gram[b][a] = gram[a][b];
+                        }
+                    }
+                    let third = row_third_trace(kern, row, &gram)?;
+                    kern.jacobian_transpose_action(row, &third, &mut slope);
+                    let fourth = row_fourth_trace(kern, row, &gram)?;
+                    let step = moved.row(local);
+                    for b in 0..width {
+                        let applied: [f64; K] = std::array::from_fn(|x| {
+                            (0..K).map(|y| fourth[x][y] * step[y * width + b]).sum()
+                        });
+                        for a in 0..=b {
+                            curvature[[a, b]] +=
+                                (0..K).map(|x| step[x * width + a] * applied[x]).sum::<f64>();
+                        }
+                    }
+                }
+                Ok((Array1::from_vec(slope), curvature))
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let mut slope = Array1::<f64>::zeros(p);
+    let mut curvature = Array2::<f64>::zeros((width, width));
+    for (slope_part, curvature_part) in &partials {
+        slope += slope_part;
+        curvature += curvature_part;
+    }
+    Ok(pairs
+        .iter()
+        .zip(second_modes.columns())
+        .map(|(&(a, b), mode)| slope.dot(&mode) + curvature[[a.min(b), a.max(b)]])
+        .collect())
 }
 
 /// A row kernel whose row program lowers the fifth order.
@@ -2581,6 +2699,24 @@ impl<const K: usize, T: RowKernel<K> + 'static> ExactNewtonJointHessianWorkspace
             },
         )))
     }
+
+    fn projected_second_correction_traces(
+        &self,
+        factor: &Array2<f64>,
+        second_modes: &Array2<f64>,
+        directions: &Array2<f64>,
+        pairs: &[(usize, usize)],
+    ) -> Result<Option<Array1<f64>>, String> {
+        row_kernel_second_correction_traces(
+            &*self.kern,
+            &self.rows,
+            factor,
+            second_modes,
+            directions,
+            pairs,
+        )
+        .map(Some)
+    }
 }
 
 #[cfg(test)]
@@ -3040,6 +3176,63 @@ mod gram_inner_contraction_tests {
                     rel < 1e-10,
                     "{order}-derivative {path} subsample trace drifted from its dense form: \
                      rel={rel:.3e} got={got} dense={reference}",
+                );
+            }
+        }
+    }
+
+    /// One pass over the rows answers every pair as the operators of the pairs do, over all rows
+    /// and over a weighted subsample. The rows span two chunks.
+    #[test]
+    fn second_correction_traces_match_the_operators_of_each_pair_4580() {
+        let (n, p, rank, width) = (300, 9, 6, 3);
+        let kern = Arc::new(SyntheticKernel::new(n, p, 0x4580));
+        let mut s = 0x0FACE_u64;
+        let mut next = || -> f64 {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((s >> 33) as f64 / (u32::MAX as f64)) - 0.5
+        };
+        let factor = Array2::from_shape_fn((p, rank), |_| next());
+        let directions = Array2::from_shape_fn((p, width), |_| next());
+        let pairs = [(0, 0), (0, 1), (1, 1), (0, 2), (2, 1), (2, 2)];
+        let second_modes = Array2::from_shape_fn((p, pairs.len()), |_| next());
+        for rows in [RowSet::All, crate::test_support::row_set_overrides::weighted_subsample(n)] {
+            let traces = row_kernel_second_correction_traces(
+                &*kern,
+                &rows,
+                &factor,
+                &second_modes,
+                &directions,
+                &pairs,
+            )
+            .expect("one-pass traces");
+            for (index, &(a, b)) in pairs.iter().enumerate() {
+                let first = RowKernelDirectionalDerivativeOperator {
+                    kern: Arc::clone(&kern),
+                    direction: second_modes.column(index).to_vec(),
+                    p,
+                    rows: rows.clone(),
+                };
+                let second = RowKernelSecondDirectionalDerivativeOperator {
+                    kern: Arc::clone(&kern),
+                    direction_u: directions.column(a).to_vec(),
+                    direction_v: directions.column(b).to_vec(),
+                    p,
+                    rows: rows.clone(),
+                };
+                let parts = [
+                    HyperOperator::trace_projected_factor(&first, &factor),
+                    HyperOperator::trace_projected_factor(&second, &factor),
+                ];
+                let expected = parts[0] + parts[1];
+                let scale = parts[0].abs() + parts[1].abs();
+                assert!(parts.iter().all(|part| part.abs() > 1e-9), "an empty part checks nothing");
+                assert!(
+                    (traces[index] - expected).abs() <= 1e-10 * scale,
+                    "pair ({a}, {b}): one pass {} against the operators {expected}",
+                    traces[index],
                 );
             }
         }
