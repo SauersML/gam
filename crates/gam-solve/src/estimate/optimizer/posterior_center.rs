@@ -233,8 +233,9 @@ fn move_from_mode(
 /// One for a row that enters the averages, zero for one that is wider than `limit` at the mode. Such a
 /// row enters by its score at the centre itself, as it does at the mode. Its data say next to
 /// nothing about the coefficients it shares with the others, so their law stays what it is without it.
+/// Zero too for a row without a spread there: it has no weight, or nothing to average.
 fn told_rows(spread: &Array1<f64>, limit: f64) -> Result<Array1<f64>, String> {
-    let told = spread.mapv(|spread| if spread > limit { 0.0 } else { 1.0 });
+    let told = spread.mapv(|spread| if spread > 0.0 && spread <= limit { 1.0 } else { 0.0 });
     if spread.iter().any(|&spread| spread > limit) && (spread * &told).sum() == 0.0 {
         return Err(format!(
             "the linear predictor of every training row has a posterior standard deviation above {limit}"

@@ -2566,8 +2566,7 @@ fn strongly_log_concave_half_line_log_integral(
     let log_peak = loop {
         let (lh, d1, d2) = jet(t);
         if !(lh.is_finite() && d1.is_finite() && d2.is_finite()) {
-            // `mu ± sigma·t` rounds to `mu`: the lobe sits below the f64
-            // resolution of the linear predictor and carries no mass there.
+            // The integrand is below the smallest `f64`: the lobe carries no mass.
             return f64::NEG_INFINITY;
         }
         if d1 > 0.0 {
@@ -2657,24 +2656,21 @@ fn log_concave_link_posterior_variance(
 
 /// [`LinkGapJet`] of `Φ` about `mu`; `Φ′ = φ` and `φ′/φ = −x`.
 ///
-/// The difference of two probabilities is taken on whichever tail keeps both away from `1`. Close
-/// arguments would leave it nothing but rounding, of either sign. There it is `φ(m)|u|` times the
-/// mean of `φ(m + v)/φ(m) = Σ (−1)ⁿ Heₙ(m) vⁿ/n!` over `|v| ≤ h`, with `m` the midpoint and
-/// `h = |u|/2`. Up to `h(1 + |m|) = 1/20` the first term left out is `105·h⁸/9! ≈ 1e-14` at most, and
-/// beyond it the difference has lost no more than two digits.
+/// A wide gap is the difference of two probabilities on whichever tail keeps both away
+/// from `1`. A narrow one would be a difference of rounding errors, of either sign, so it
+/// comes from the offset itself: with `m` the middle and `h` half the width,
+/// `Φ(m + h) − Φ(m − h) = 2h·φ(m)·Σ_k He_{2k}(m)·h^{2k}/(2k + 1)!`.
 #[inline]
 fn probit_gap_jet(mu: f64, u: f64) -> LinkGapJet {
     use gam_math::probability::{normal_cdf, normal_logcdf};
-    let log_density = |x: f64| -0.5 * x * x - 0.5 * (2.0 * std::f64::consts::PI).ln();
     let x = mu + u;
-    let (middle, half) = (mu + 0.5 * u, 0.5 * u.abs());
     let (lo, hi) = if x < mu { (x, mu) } else { (mu, x) };
-    let log_gap = if half * (1.0 + middle.abs()) <= 0.05 {
-        let (m2, h2) = (middle * middle, half * half);
-        let sixth = ((m2 - 15.0) * m2 + 45.0) * m2 - 15.0;
-        let fourth = (m2 - 6.0) * m2 + 3.0;
-        let bend = h2 * ((m2 - 1.0) / 6.0 + h2 * (fourth / 120.0 + h2 * sixth / 5040.0));
-        log_density(middle) + u.abs().ln() + bend.ln_1p()
+    let (m, h) = (mu + 0.5 * u, 0.5 * u.abs());
+    let log_gap = if h * (1.0 + m.abs()) < 5e-3 {
+        // The first term left out is below `(h·(1 + |m|))⁶/5040 < 4e-18` of the sum.
+        let (h2, r2) = (h * h, (m * h) * (m * h));
+        let series = (r2 - h2) / 6.0 + (r2 * r2 - 6.0 * r2 * h2 + 3.0 * h2 * h2) / 120.0;
+        (2.0 * h).ln() - 0.5 * m * m - 0.5 * (2.0 * std::f64::consts::PI).ln() + series.ln_1p()
     } else if hi <= 0.0 {
         let l_hi = normal_logcdf(hi);
         l_hi + (-(normal_logcdf(lo) - l_hi).exp_m1()).ln()
@@ -2684,7 +2680,7 @@ fn probit_gap_jet(mu: f64, u: f64) -> LinkGapJet {
     } else {
         (-(normal_cdf(lo) + normal_cdf(-hi))).ln_1p()
     };
-    let log_rate = log_density(x) - log_gap;
+    let log_rate = -0.5 * x * x - 0.5 * (2.0 * std::f64::consts::PI).ln() - log_gap;
     (log_gap, log_rate, -u.signum() * x - log_rate.exp())
 }
 
@@ -2914,28 +2910,47 @@ mod tests {
         let (_, var) = probit_posterior_meanvariance(mu, sigma);
         let density = (-0.5 * mu * mu).exp() / (2.0 * std::f64::consts::PI).sqrt();
         assert_relative_eq!(var, (density * sigma).powi(2), max_relative = 1e-8);
+        // At `σ = 1e-6` the difference `p(x) − p(μ)` holds ten digits, and the rule may
+        // not wait for more.
         for mu in [-20.0_f64, -3.0, 0.7, 3.0, 12.0] {
             let slope = gam_math::probability::normal_pdf(mu);
             let (_, var) = probit_posterior_meanvariance(mu, 1e-6);
             assert_relative_eq!(var, (slope * 1e-6).powi(2), max_relative = 1e-8);
         }
-        // Every node of a lobe near its centre is a difference of two probabilities that agree in
-        // most digits. The first pair is a row of a fitted model whose variance was not a number.
-        let mut rows = vec![(-0.19616430924185363, 0.010214282087708516)];
-        for centre in -400..=400 {
-            rows.extend([1e-9, 1e-4, 0.01].map(|sigma| (f64::from(centre) / 97.0, sigma)));
-        }
-        for (mu, sigma) in rows {
-            let s2 = sigma * sigma;
-            let slope = gam_math::probability::normal_pdf(mu);
-            let expected = slope * slope * s2 * (1.0 + s2 * (1.5 * mu * mu - 1.0));
-            let (_, var) = probit_posterior_meanvariance(mu, sigma);
-            let left_out = 40.0 * (s2 * (1.0 + mu * mu)).powi(2);
-            assert_relative_eq!(var, expected, max_relative = 1e-8 + left_out);
-        }
         // Degenerate σ is a point mass.
         assert_eq!(logit_posterior_meanvariance(0.7, 0.0).expect("logit moments").1, 0.0);
         assert_eq!(probit_posterior_meanvariance(0.7, 0.0).1, 0.0);
+    }
+
+    /// With `r = σ²/(1 + σ²)` and `z = μ/√(1 + σ²)`, Mehler's expansion gives
+    /// `Var[Φ(η)] = φ(z)²·Σ_j r^{j+1}·He_j(z)²/(j! (j + 1))`, a sum without a subtraction.
+    /// Beside the centre of a law with a standard error near 0.01, the two probabilities
+    /// differ by their rounding alone.
+    #[test]
+    fn the_probit_variance_is_mehlers_sum_at_every_standard_error() {
+        let mehler = |mu: f64, sigma: f64| {
+            let r = sigma * sigma / (1.0 + sigma * sigma);
+            let z = mu / (1.0 + sigma * sigma).sqrt();
+            let (mut before, mut hermite, mut power, mut sum) = (0.0, 1.0, r, 0.0);
+            for j in 0..200 {
+                let order = j as f64;
+                sum += power * hermite * hermite / (order + 1.0);
+                (before, hermite) = (
+                    hermite,
+                    (z * hermite - order.sqrt() * before) / (order + 1.0).sqrt(),
+                );
+                power *= r;
+            }
+            sum * gam_math::probability::normal_pdf(z).powi(2)
+        };
+        let reported = (-1.9616430924185363e-1, 1.0214282087708516e-2);
+        let grid = (-30..=30).flat_map(|i| {
+            (0..=36).map(move |j| (0.1937 * f64::from(i), 10f64.powf(-0.25 * f64::from(j))))
+        });
+        for (mu, sigma) in std::iter::once(reported).chain(grid) {
+            let (_, variance) = probit_posterior_meanvariance(mu, sigma);
+            assert_relative_eq!(variance, mehler(mu, sigma), max_relative = 1e-9);
+        }
     }
 
     /// The series of close arguments and the difference of two probabilities are one function.
@@ -2943,7 +2958,7 @@ mod tests {
     fn a_probit_gap_is_the_same_on_both_sides_of_its_join() {
         for centre in -60..=60 {
             let middle = f64::from(centre) / 7.0;
-            let join = 0.1 / (1.0 + middle.abs());
+            let join = 0.01 / (1.0 + middle.abs());
             for side in [-1.0, 1.0] {
                 let [below, above] = [1.0 - 1e-9, 1.0 + 1e-9].map(|share| {
                     let u = side * share * join;
