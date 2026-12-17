@@ -2,6 +2,7 @@
 
 use crate::faer_ndarray::{FaerArrayView, array2_to_matmut, fast_ab, fast_av};
 use crate::utils::PcgSolveInfo;
+use super::block_design::BlockDesignOperator;
 use super::gram::certify_signed_weights;
 use super::materialize::{
     CHUNKED_DENSE_MATERIALIZATION_BYTES, dense_operator_to_dense_by_chunks,
@@ -289,6 +290,11 @@ pub trait DenseDesignOperator: LinearOperator + Send + Sync {
         let mut out = Array2::<f64>::zeros((rows.end - rows.start, self.ncols()));
         self.row_chunk_into(rows, out.view_mut())?;
         Ok(out)
+    }
+
+    /// The blocks side by side that this operator is, when it is that.
+    fn as_blocks(&self) -> Option<&BlockDesignOperator> {
+        None
     }
 
     /// Borrow dense storage when this operator already owns it.

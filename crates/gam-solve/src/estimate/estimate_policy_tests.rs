@@ -158,6 +158,7 @@ fn constraint_matrix_internal_transform_equals_backtransform_composition() {
     let conditioning = ParametricColumnConditioning {
         intercept_idx: Some(0),
         columns: vec![(1, 0.37, 2.5)],
+        charts: Vec::new(),
     };
 
     // Constraint matrix authored on the ORIGINAL (user-scale) coefficients.
@@ -219,6 +220,7 @@ fn backtransform_covariance_uses_correct_basis_congruence() {
     let conditioning = ParametricColumnConditioning {
         intercept_idx: Some(0),
         columns: vec![(1, 0.7, 2.5), (2, -1.3, 0.4)],
+        charts: Vec::new(),
     };
 
     // Build M explicitly so the congruence can be verified by direct
@@ -260,6 +262,7 @@ fn backtransform_covariance_uses_correct_basis_congruence() {
     let one_x_only = ParametricColumnConditioning {
         intercept_idx: Some(0),
         columns: vec![(1, 5.0, 2.0)], // x̄ = 5, sd(x) = 2
+        charts: Vec::new(),
     };
     let sigma_sq = 1.7;
     let n = 250.0;
@@ -294,6 +297,7 @@ fn backtransform_penalized_hessian_is_inverse_of_covariance_backtransform() {
     let conditioning = ParametricColumnConditioning {
         intercept_idx: Some(0),
         columns: vec![(1, 0.7, 2.5), (2, -1.3, 0.4)],
+        charts: Vec::new(),
     };
 
     // Build M and M⁻¹ explicitly.
@@ -1625,9 +1629,9 @@ fn sas_beta_epsilon_sensitivity_matchesfd_at_seed19() {
         x.ncols(),
         "sas_beta_epsilon_sensitivity_matchesfd_at_seed19",
     );
-    let conditioning = ParametricColumnConditioning::infer_from_penalty_specs(
+    let conditioning = ParametricColumnConditioning::for_fit(
         &DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x.clone())),
-        &penalty_specs,
+        &mut penalty_specs.clone(),
     );
     let x_fit = conditioning.apply_to_design(&DesignMatrix::Dense(
         gam_linalg::matrix::DenseDesignMatrix::from(x.clone()),
@@ -1859,9 +1863,9 @@ fn sas_true_score_beta_jacobian_matchesfd_at_seed19() {
         x.ncols(),
         "sas_true_score_beta_jacobian_matchesfd_at_seed19",
     );
-    let conditioning = ParametricColumnConditioning::infer_from_penalty_specs(
+    let conditioning = ParametricColumnConditioning::for_fit(
         &DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x.clone())),
-        &penalty_specs,
+        &mut penalty_specs.clone(),
     );
     let x_fit = conditioning.apply_to_design(&DesignMatrix::Dense(
         gam_linalg::matrix::DenseDesignMatrix::from(x.clone()),
@@ -2016,9 +2020,9 @@ fn sas_pirlshessian_matches_true_score_jacobian_at_seed19() {
         x.ncols(),
         "sas_pirlshessian_matches_true_score_jacobian_at_seed19",
     );
-    let conditioning = ParametricColumnConditioning::infer_from_penalty_specs(
+    let conditioning = ParametricColumnConditioning::for_fit(
         &DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x.clone())),
-        &penalty_specs,
+        &mut penalty_specs.clone(),
     );
     let x_fit = conditioning.apply_to_design(&DesignMatrix::Dense(
         gam_linalg::matrix::DenseDesignMatrix::from(x.clone()),

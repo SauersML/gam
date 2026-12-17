@@ -204,6 +204,17 @@ impl BlockDesignOperator {
         })
     }
 
+    /// The block that is exactly `columns`, if its rows are dense.
+    fn dense_block(&self, columns: &Range<usize>) -> Option<(usize, &DenseDesignMatrix)> {
+        let index = (0..self.blocks.len()).find(|&index| self.columns(index) == *columns)?;
+        match &self.blocks[index] {
+            DesignBlock::Dense(block) if !SparseFactor::is_worth_keeping(block) => {
+                Some((index, block))
+            }
+            _ => None,
+        }
+    }
+
     /// The columns of block `index`.
     fn columns(&self, index: usize) -> Range<usize> {
         self.col_offsets[index]..self.col_offsets[index + 1]
@@ -385,7 +396,52 @@ impl LinearOperator for BlockDesignOperator {
     }
 }
 
+impl DesignMatrix {
+    /// Whether [`Self::with_coordinates`] applies to `columns`: they are a block of this design
+    /// whose rows are dense and have no sparse factorization to lose.
+    pub fn holds_dense_block(&self, columns: &Range<usize>) -> bool {
+        match self {
+            Self::Sparse(_) => false,
+            Self::Dense(DenseDesignMatrix::Lazy(lazy)) => {
+                lazy.op.as_blocks().is_some_and(|design| design.dense_block(columns).is_some())
+            }
+            Self::Dense(values) => {
+                columns.end <= values.ncols() && !SparseFactor::is_worth_keeping(values)
+            }
+        }
+    }
+
+    /// This design with the block `columns` in the coordinates `γ` of its coefficients `T·γ`, or
+    /// `None` where [`Self::holds_dense_block`] is false.
+    ///
+    /// The block is squared only after the change, so nearly collinear columns that `transform`
+    /// makes less so lose no digits in a Gram matrix.
+    pub fn with_coordinates(
+        &self,
+        columns: &Range<usize>,
+        transform: &Array2<f64>,
+    ) -> Option<Self> {
+        if !self.holds_dense_block(columns) || transform.dim() != (columns.len(), columns.len()) {
+            return None;
+        }
+        let Self::Dense(DenseDesignMatrix::Lazy(lazy)) = self else {
+            let mut values = self.as_dense_ref()?.clone();
+            let block = fast_ab(&values.slice(s![.., columns.clone()]), transform);
+            values.slice_mut(s![.., columns.clone()]).assign(&block);
+            return Some(Self::from(values));
+        };
+        let mut design = lazy.op.as_blocks()?.clone();
+        let (index, block) = design.dense_block(columns)?;
+        design.blocks[index] = DesignBlock::Dense(block.in_coordinates(transform));
+        Some(Self::Dense(DenseDesignMatrix::from(Arc::new(design))))
+    }
+}
+
 impl DenseDesignOperator for BlockDesignOperator {
+    fn as_blocks(&self) -> Option<&BlockDesignOperator> {
+        Some(self)
+    }
+
     fn sparse_factor(&self) -> Option<SparseFactor> {
         let parts = self.blocks.iter().map(|block| match block {
             DesignBlock::Dense(design) => design.sparse_factor(),

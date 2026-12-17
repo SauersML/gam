@@ -12,12 +12,180 @@ where
     acc.value()
 }
 
+/// The coordinates `γ = R·β` that a block of columns is solved in, where `RᵀR = Σ AₖᵀAₖ` sums the
+/// penalties of the block that measure an energy, and is positive definite on it.
+///
+/// The basis of a smooth with a long length scale is nearly collinear: its coefficients are huge
+/// and cancel. `XᵀWX + S` squares the condition of `[W^½X; A]`, and once that exceeds `ε^-½` the
+/// determinants of the criterion have no digits left. An energy measures the function rather than
+/// its coefficients, so in `γ` the columns are functions that differ, of unit energy in all, and
+/// only the change to `γ` itself pays for the collinearity, once.
+///
+/// The model, the strengths and the criterion stay what they are: `ln|XᵀWX + S|` and `ln|S|₊` both
+/// lose `2·ln|R|`.
+#[derive(Clone, Debug)]
+pub(crate) struct BlockChart {
+    pub(crate) columns: std::ops::Range<usize>,
+    /// `R`.
+    to_internal: Array2<f64>,
+    /// `R⁻¹`.
+    to_original: Arc<Array2<f64>>,
+}
+
+impl BlockChart {
+    /// The chart of a block whose energies have the stacked `factor`, or `None` when its columns
+    /// are dependent to rounding: some factor within the error of the decomposition has a null
+    /// direction.
+    fn new(columns: std::ops::Range<usize>, factor: &Array2<f64>) -> Option<Self> {
+        use gam_linalg::decompose::{QrMode, qr, solve};
+        let p = columns.len();
+        if factor.nrows() < p {
+            return None;
+        }
+        let to_internal = qr(factor.view(), QrMode::R).ok()?.r;
+        let to_original = solve(to_internal.view(), Array2::eye(p).view()).ok()?;
+        let size = |matrix: &Array2<f64>| matrix.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let error = gam_linalg::roundoff::householder_qr_backward_band(
+            factor.nrows(),
+            p,
+            size(&to_internal),
+        );
+        (error * size(&to_original) < 1.0).then(|| Self {
+            columns,
+            to_internal,
+            to_original: Arc::new(to_original),
+        })
+    }
+
+    /// The charts of the dense blocks of `x`, with `specs` put in their coordinates.
+    ///
+    /// A block has one when every penalty that touches it is given on exactly its columns, and
+    /// those that come with a factor are together positive definite on it.
+    fn of_design(x: &DesignMatrix, specs: &mut [PenaltySpec]) -> Vec<Self> {
+        use gam_terms::smooth::PenaltyStructureHint::{EnergyFactor, Ridge};
+        let p = x.ncols();
+        let mut charts: Vec<Self> = Vec::new();
+        for index in 0..specs.len() {
+            let columns = specs[index].col_range(p);
+            let is_apart = |spec: &PenaltySpec| match spec {
+                PenaltySpec::Block { col_range: other, .. } => {
+                    *other == columns || other.end <= columns.start || columns.end <= other.start
+                }
+                PenaltySpec::Dense(_) => false,
+            };
+            if columns.len() < 2
+                || charts.iter().any(|chart| chart.columns == columns)
+                || !specs.iter().all(is_apart)
+                || !x.holds_dense_block(&columns)
+            {
+                continue;
+            }
+            let factors: Vec<_> = specs
+                .iter()
+                .filter_map(|spec| match spec {
+                    PenaltySpec::Block {
+                        col_range,
+                        structure_hint: Some(EnergyFactor(factor)),
+                        ..
+                    } if *col_range == columns => Some(factor.view()),
+                    _ => None,
+                })
+                .collect();
+            let Some(chart) = ndarray::concatenate(Axis(0), &factors)
+                .ok()
+                .and_then(|factor| Self::new(columns, &factor))
+            else {
+                continue;
+            };
+            for spec in specs.iter_mut() {
+                let PenaltySpec::Block { local, col_range, structure_hint } = spec else {
+                    continue;
+                };
+                if *col_range != chart.columns {
+                    continue;
+                }
+                let factor = match &*structure_hint {
+                    Some(EnergyFactor(factor)) => factor.dot(&*chart.to_original),
+                    Some(Ridge(scale)) => &*chart.to_original * scale.sqrt(),
+                    None => {
+                        *local = chart.congruence(local);
+                        continue;
+                    }
+                };
+                *local = gam_linalg::faer_ndarray::fast_atb(&factor, &factor);
+                *structure_hint = Some(EnergyFactor(factor));
+            }
+            charts.push(chart);
+        }
+        charts
+    }
+
+    /// `R⁻ᵀ·matrix·R⁻¹`.
+    fn congruence(&self, matrix: &Array2<f64>) -> Array2<f64> {
+        let mut out = self.to_original.t().dot(&matrix.dot(&*self.to_original));
+        gam_linalg::matrix::symmetrize_in_place(&mut out);
+        out
+    }
+
+    /// The columns of this block in `matrix`, times `transform`.
+    fn times(&self, matrix: &mut Array2<f64>, transform: &Array2<f64>) {
+        let mut block = matrix.slice_mut(s![.., self.columns.clone()]);
+        let product = gam_linalg::faer_ndarray::fast_ab(&block, transform);
+        block.assign(&product);
+    }
+
+    /// `transform` times the rows of this block in `matrix`.
+    fn left_times(&self, transform: ndarray::ArrayView2<'_, f64>, matrix: &mut Array2<f64>) {
+        let mut block = matrix.slice_mut(s![self.columns.clone(), ..]);
+        let product = gam_linalg::faer_ndarray::fast_ab(&transform, &block);
+        block.assign(&product);
+    }
+
+    /// The derivative of a penalty of this block, in its coordinates. `None` for one of other
+    /// columns.
+    pub(crate) fn penalty_derivative(
+        &self,
+        derivative: &crate::estimate::reml::HyperPenaltyDerivative,
+    ) -> Option<crate::estimate::reml::HyperPenaltyDerivative> {
+        let own = &self.columns;
+        let local = match derivative.embedded_block() {
+            Some((columns, local)) if columns == own => self.congruence(local),
+            Some((columns, _)) if columns.end <= own.start || own.end <= columns.start => {
+                return None;
+            }
+            _ => {
+                let whole = derivative.scaled_materialize(1.0);
+                let local = whole.slice(s![own.clone(), own.clone()]).to_owned();
+                if local.iter().all(|&value| value == 0.0) {
+                    return None;
+                }
+                self.congruence(&local)
+            }
+        };
+        Some(crate::estimate::reml::HyperPenaltyDerivative::from_embedded(
+            local,
+            own.clone(),
+            derivative.ncols(),
+        ))
+    }
+
+    /// The derivative of the columns of this block, in its coordinates.
+    pub(crate) fn design_derivative(
+        &self,
+        derivative: crate::estimate::reml::HyperDesignDerivative,
+    ) -> crate::estimate::reml::HyperDesignDerivative {
+        derivative.in_coordinates(self.columns.clone(), Arc::clone(&self.to_original))
+    }
+}
+
 /// Unpenalized columns centred and scaled for the solve, and the way back. The intercept takes up
 /// the means; without one the columns are only scaled.
 #[derive(Clone, Debug)]
 pub struct ParametricColumnConditioning {
     pub(crate) intercept_idx: Option<usize>,
     pub(crate) columns: Vec<(usize, f64, f64)>,
+    /// The blocks of other columns that are solved in coordinates of their own.
+    pub(crate) charts: Vec<BlockChart>,
 }
 
 impl ParametricColumnConditioning {
@@ -31,6 +199,7 @@ impl ParametricColumnConditioning {
             return Self {
                 intercept_idx: None,
                 columns: Vec::new(),
+                charts: Vec::new(),
             };
         }
         let mut intercept_idx = None;
@@ -77,21 +246,35 @@ impl ParametricColumnConditioning {
         Self {
             intercept_idx,
             columns,
+            charts: Vec::new(),
         }
     }
 
-    /// Infer unpenalized columns from `PenaltySpec` slices.
-    pub(crate) fn infer_from_penalty_specs(x: &DesignMatrix, specs: &[PenaltySpec]) -> Self {
+    /// The coordinates of a fit: its unpenalized columns centred and scaled, and a chart for every
+    /// block that has one, with the penalties of `specs` put in it.
+    pub(crate) fn for_fit(x: &DesignMatrix, specs: &mut [PenaltySpec]) -> Self {
         let p = x.ncols();
         let mut penalized = vec![false; p];
-        for spec in specs {
-            let range = spec.col_range(p);
-            for j in range {
-                penalized[j] = true;
-            }
+        for spec in specs.iter() {
+            penalized[spec.col_range(p)].fill(true);
         }
         let unpenalized: Vec<usize> = (0..p).filter(|&j| !penalized[j]).collect();
-        Self::from_column_indices(x, &unpenalized)
+        Self::from_column_indices(x, &unpenalized).at_design(x, specs)
+    }
+
+    /// The coordinates of the same columns at another trial design, with the penalties of `specs`
+    /// put in them. The centres and scales are those of the fit; a chart belongs to its design.
+    pub(crate) fn at_design(&self, x: &DesignMatrix, specs: &mut [PenaltySpec]) -> Self {
+        Self {
+            charts: BlockChart::of_design(x, specs),
+            ..self.clone()
+        }
+    }
+
+    /// Whether coefficients in these coordinates can start a solve in those of `other`.
+    pub(crate) fn has_blocks_of(&self, other: &Self) -> bool {
+        self.charts.len() == other.charts.len()
+            && self.charts.iter().zip(&other.charts).all(|(a, b)| a.columns == b.columns)
     }
 
     /// The divisor of `column`: 1 for a column that stays as it is.
@@ -107,31 +290,41 @@ impl ParametricColumnConditioning {
     }
 
     pub(crate) fn is_active(&self) -> bool {
-        !self.columns.is_empty()
+        !self.columns.is_empty() || !self.charts.is_empty()
     }
 
     /// Whether [`Self::transform_matrix_columnswith_a_inplace`] leaves unchanged
     /// every matrix whose nonzero columns lie in `support`. The transform
     /// rewrites a conditioned column `j` from column `j` and, when `mean_j` is
-    /// nonzero, the intercept column; both are zero outside `support`.
+    /// nonzero, the intercept column; both are zero outside `support`. A chart
+    /// rewrites the columns of its block.
     pub(crate) fn leaves_matrix_supported_on(&self, support: &std::ops::Range<usize>) -> bool {
         let intercept_in_support = self.intercept_idx.is_some_and(|idx| support.contains(&idx));
-        self.columns
-            .iter()
-            .all(|&(j, mean, _)| !support.contains(&j) && (mean == 0.0 || !intercept_in_support))
+        let is_apart = |chart: &BlockChart| {
+            chart.columns.end <= support.start || support.end <= chart.columns.start
+        };
+        self.charts.iter().all(is_apart)
+            && self.columns.iter().all(|&(j, mean, _)| {
+                !support.contains(&j) && (mean == 0.0 || !intercept_in_support)
+            })
     }
 
     /// Return a lazily-conditioned design matrix (no materialization).
     ///
     /// Wraps `x` in a `ConditionedDesign` operator that applies per-column
     /// centering and scaling through matvec algebra, avoiding densification.
+    /// A block with a chart holds its columns in the chart's coordinates.
     pub(crate) fn apply_to_design(&self, x: &DesignMatrix) -> DesignMatrix {
-        let conditioned = if self.is_active() {
-            DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(
-                gam_linalg::matrix::ConditionedDesign::new(x.clone(), self.columns.clone()),
-            )))
+        let x = self.charts.iter().fold(x.clone(), |x, chart| {
+            x.with_coordinates(&chart.columns, &chart.to_original)
+                .expect("a chart is made for a dense block of this design")
+        });
+        let conditioned = if self.columns.is_empty() {
+            x
         } else {
-            x.clone()
+            DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(
+                gam_linalg::matrix::ConditionedDesign::new(x, self.columns.clone()),
+            )))
         };
         // Every row pass of the solve reads this design, so it is held in the
         // form whose weighted Gram is cheapest.
@@ -191,6 +384,10 @@ impl ParametricColumnConditioning {
             }
             beta[j] = beta_internal[j] / scale;
         }
+        for chart in &self.charts {
+            let block = chart.to_original.dot(&beta_internal.slice(s![chart.columns.clone()]));
+            beta.slice_mut(s![chart.columns.clone()]).assign(&block);
+        }
         beta
     }
 
@@ -216,6 +413,9 @@ impl ParametricColumnConditioning {
                 target.mapv_inplace(|v| v / scale);
             }
         }
+        for chart in &self.charts {
+            chart.times(mat, &chart.to_original);
+        }
     }
 
     /// Left-multiply `mat_internal` by `M`, where `M` is the coefficient
@@ -228,8 +428,8 @@ impl ParametricColumnConditioning {
     ///   M[intercept, j]        = −mean_j / scale_j     (conditioned column j)
     ///   M[j, j]                = 1 / scale_j           (conditioned column j)
     /// ```
-    /// and is the identity elsewhere. Acts on each column of `mat_internal`
-    /// the same way `backtransform_beta` acts on a single vector.
+    /// with `R⁻¹` on the block of a [`BlockChart`], and is the identity elsewhere. Acts on each
+    /// column of `mat_internal` the same way `backtransform_beta` acts on a single vector.
     pub(crate) fn left_multiply_by_m(&self, mat_internal: &Array2<f64>) -> Array2<f64> {
         let mut out = mat_internal.clone();
         if !self.is_active() {
@@ -256,18 +456,27 @@ impl ParametricColumnConditioning {
                 out.row_mut(j).mapv_inplace(|v| v / scale);
             }
         }
+        for chart in &self.charts {
+            chart.left_times(chart.to_original.view(), &mut out);
+        }
         out
     }
 
     /// Row `index` of [`Self::left_multiply_by_m`]`(mat_internal)`, written
     /// into `out` without forming the product. `M` moves only the intercept
-    /// row and the conditioned rows, so every other row is `mat_internal`'s own.
+    /// row, the conditioned rows and those of a chart, so every other row is
+    /// `mat_internal`'s own.
     pub(crate) fn write_left_multiplied_row(
         &self,
         mat_internal: &Array2<f64>,
         index: usize,
         mut out: ndarray::ArrayViewMut1<'_, f64>,
     ) {
+        if let Some(chart) = self.charts.iter().find(|chart| chart.columns.contains(&index)) {
+            let row = chart.to_original.row(index - chart.columns.start);
+            out.assign(&row.dot(&mat_internal.slice(s![chart.columns.clone(), ..])));
+            return;
+        }
         out.assign(&mat_internal.row(index));
         if self.intercept_idx == Some(index) {
             for &(j, mean, scale) in &self.columns {
@@ -308,6 +517,9 @@ impl ParametricColumnConditioning {
                 out.column_mut(j).mapv_inplace(|v| v / scale);
             }
         }
+        for chart in &self.charts {
+            chart.times(&mut out, &chart.to_original.t().to_owned());
+        }
         out
     }
 
@@ -316,6 +528,7 @@ impl ParametricColumnConditioning {
     ///   M⁻¹[intercept, intercept] = 1
     ///   M⁻¹[intercept, j]         = mean_j     (conditioned column j)
     ///   M⁻¹[j, j]                 = scale_j    (conditioned column j)
+    ///   M⁻¹[block, block]         = R          (a `BlockChart`)
     /// ```
     /// so `(M⁻ᵀ · X)[j, :] = scale_j · X[j, :] + mean_j · X[intercept, :]`
     /// and `(M⁻ᵀ · X)[intercept, :] = X[intercept, :]`.
@@ -345,6 +558,9 @@ impl ParametricColumnConditioning {
                 }
             }
         }
+        for chart in &self.charts {
+            chart.left_times(chart.to_internal.t(), &mut out);
+        }
         out
     }
 
@@ -372,6 +588,9 @@ impl ParametricColumnConditioning {
                     out.column_mut(j).mapv_inplace(|v| v * scale);
                 }
             }
+        }
+        for chart in &self.charts {
+            chart.times(&mut out, &chart.to_internal);
         }
         out
     }
@@ -796,10 +1015,12 @@ mod factorized_standard_errors_2960_tests {
         let unconditioned = ParametricColumnConditioning {
             intercept_idx: None,
             columns: Vec::new(),
+            charts: Vec::new(),
         };
         let conditioned = ParametricColumnConditioning {
             intercept_idx: Some(0),
             columns: vec![(1, 2.5, 1.7), (3, -0.8, 0.6)],
+            charts: Vec::new(),
         };
         let qs = householder(&array![0.3, -1.1, 0.7, 0.4, 0.9]);
         let b = array![

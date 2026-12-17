@@ -3,12 +3,16 @@
 use crate::faer_ndarray::{
     fast_ab, fast_atv, fast_av, fast_xt_diag_x_with_parallelism, pool_parallelism,
 };
+use crate::pairwise_reduce::par_deterministic_try_block_fold_by_work;
+use crate::products::stream_weighted_crossprod_into;
 use super::dense_design::DenseDesignMatrix;
 use super::gram::certify_signed_weights;
 use super::operator::{
-    DenseDesignOperator, LinearOperator, compensated_matmul_into, sequential_matmul_into,
+    DenseDesignOperator, LinearOperator, OPERATOR_ROW_CHUNK_SIZE, compensated_matmul_into,
+    sequential_matmul_into,
 };
 use super::sparse_factor::SparseFactor;
+use faer::{Accum, Par};
 use gam_runtime::resource::{MaterializationPolicy, MatrixMaterializationError};
 use ndarray::{Array1, Array2, ArrayView2, ArrayViewMut2, s};
 use std::ops::Range;
@@ -93,6 +97,88 @@ impl CoefficientTransformOperator {
         self.materialized
             .get()
             .and_then(|opt| opt.as_ref().map(|a| a.as_ref()))
+    }
+}
+
+/// `X·T` for an `X` that computes its rows and has nearly collinear columns, where `T` makes them
+/// less so.
+///
+/// `Tᵀ(XᵀWX)T` has lost the digits that `T` is there to keep, so every product that squares the
+/// design is formed from the rows of `X·T`.
+struct StreamedCoordinates {
+    rows: DenseDesignMatrix,
+    transform: Array2<f64>,
+}
+
+impl DenseDesignMatrix {
+    /// This design in the coordinates `γ` of its coefficients `T·γ`, squared only after the change.
+    pub(super) fn in_coordinates(&self, transform: &Array2<f64>) -> Self {
+        match self.as_dense_ref() {
+            Some(values) => Self::from(fast_ab(values, transform)),
+            None => Self::from(Arc::new(StreamedCoordinates {
+                rows: self.clone(),
+                transform: transform.clone(),
+            })),
+        }
+    }
+}
+
+impl LinearOperator for StreamedCoordinates {
+    fn nrows(&self) -> usize {
+        self.rows.nrows()
+    }
+
+    fn ncols(&self) -> usize {
+        self.transform.ncols()
+    }
+
+    fn apply(&self, vector: &Array1<f64>) -> Array1<f64> {
+        self.rows.apply(&fast_av(&self.transform, vector))
+    }
+
+    fn apply_transpose(&self, vector: &Array1<f64>) -> Array1<f64> {
+        fast_atv(&self.transform, &self.rows.apply_transpose(vector))
+    }
+
+    fn diag_xtw_x(&self, weights: &Array1<f64>) -> Result<Array2<f64>, String> {
+        certify_signed_weights("StreamedCoordinates::diag_xtw_x", weights, self.nrows())?;
+        let (n, p) = (self.nrows(), self.ncols());
+        let gram = par_deterministic_try_block_fold_by_work(
+            n.div_ceil(OPERATOR_ROW_CHUNK_SIZE),
+            OPERATOR_ROW_CHUNK_SIZE,
+            |chunks: Range<usize>| {
+                let mut sum = Array2::<f64>::zeros((p, p));
+                for chunk in chunks {
+                    let start = chunk * OPERATOR_ROW_CHUNK_SIZE;
+                    let rows = start..(start + OPERATOR_ROW_CHUNK_SIZE).min(n);
+                    let values = self.try_row_chunk(rows.clone())?;
+                    let weights = weights.slice(s![rows]);
+                    stream_weighted_crossprod_into(&values, &weights, &mut sum, Accum::Add, Par::Seq);
+                }
+                Ok::<_, MatrixMaterializationError>(sum)
+            },
+            |left, right| Ok(left + right),
+        );
+        Ok(gram.map_err(|error| error.to_string())?.unwrap_or_else(|| Array2::zeros((p, p))))
+    }
+}
+
+impl DenseDesignOperator for StreamedCoordinates {
+    fn to_dense(&self) -> Array2<f64> {
+        fast_ab(&self.rows.to_dense(), &self.transform)
+    }
+
+    fn materialization_policy(&self) -> Option<MaterializationPolicy> {
+        self.rows.materialization_policy()
+    }
+
+    fn row_chunk_into(
+        &self,
+        rows: Range<usize>,
+        out: ArrayViewMut2<'_, f64>,
+    ) -> Result<(), MatrixMaterializationError> {
+        let values = self.rows.try_row_chunk(rows)?;
+        sequential_matmul_into(values.view(), self.transform.view(), out)
     }
 }
 
