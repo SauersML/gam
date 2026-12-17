@@ -324,11 +324,15 @@ impl QuadraticFit<'_> {
         let shared = self.shared_directions(index, reference).map_err(LineError::Point)?;
 
         // What the penalty adds to the deviance. As a sum of positive terms it falls with `d` in
-        // every digit, also where the fit leaves no noise.
+        // every digit, also where the fit leaves no noise. Along a direction that nothing else sees,
+        // the pull and `a` can both be rounding, and the square of the one over the other larger
+        // than the deviance. With so small an `a` a term is the same up to `d² = θ/a`, which is far
+        // beyond every place that counts, so it is left out.
+        let rounding = accumulation_growth(p);
         let penalized = |denominators: &Array1<f64>| -> f64 {
             let terms = pull.iter().zip(&own.free).zip(denominators);
             terms
-                .filter(|&((_, &free), _)| free > 0.0)
+                .filter(|&((_, &free), _)| free > rounding)
                 .map(|((pull, free), under)| pull * pull / (free * under))
                 .sum()
         };

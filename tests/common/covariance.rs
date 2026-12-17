@@ -24,9 +24,18 @@ pub(crate) fn assert_covariance(fit: &UnifiedFitResult) {
     }
 }
 
-/// The fit chose smoothing parameters, and its covariance is averaged over each of them.
+/// [`assert_averaged`], and the penalized coefficients move with their penalties.
 #[track_caller]
 pub(crate) fn assert_corrected(fit: &UnifiedFitResult) {
+    assert_averaged(fit);
+    let first_order = fit.smoothing_correction_first_order().expect("checked above");
+    assert!(first_order.iter().any(|v| *v != 0.0), "the first-order correction is zero");
+}
+
+/// The fit chose smoothing parameters, and its covariance is averaged over each of them. Its
+/// first-order correction is zero where the penalized coefficients are.
+#[track_caller]
+pub(crate) fn assert_averaged(fit: &UnifiedFitResult) {
     assert!(fit.outer_iterations > 0, "no smoothing parameter was chosen");
     let rho_dimension = fit.lambdas.len();
     let averaged = SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension };
@@ -44,8 +53,9 @@ pub(crate) fn assert_corrected(fit: &UnifiedFitResult) {
     let rounding = gam_linalg::roundoff::accumulation_growth(first_order.nrows()) * norm;
     let (least, _) = spectrum(first_order);
     assert!(least >= -rounding, "the first-order correction has the eigenvalue {least:e}");
-    for correction in [first_order, fit.smoothing_correction().expect("the correction")] {
-        assert_eq!(correction.dim(), (fit.beta.len(), fit.beta.len()));
-        assert!(correction.iter().any(|v| v.abs() > rounding), "a correction is zero");
+    let correction = fit.smoothing_correction().expect("the correction");
+    for matrix in [first_order, correction] {
+        assert_eq!(matrix.dim(), (fit.beta.len(), fit.beta.len()));
     }
+    assert!(correction.iter().any(|v| v.abs() > rounding), "the correction is zero");
 }

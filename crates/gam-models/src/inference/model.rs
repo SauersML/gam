@@ -79,7 +79,8 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 /// 47 stores every constraint row that a truncated law reaches: the rows beside
 /// the retained ones are walls `c·u ≥ t` on their coordinates. It has one kind of term for
 /// all effects of factor levels and their combinations, and the coefficients of a smooth in
-/// the coordinates its own chart gives them.
+/// the coordinates its own chart gives them. The working model of a Gaussian location-scale fit
+/// has the expected information.
 ///
 /// 48 keeps a root of each covariance beside it (`FitArtifacts::covariance_roots`).
 pub const MODEL_PAYLOAD_VERSION: u32 = 48;
