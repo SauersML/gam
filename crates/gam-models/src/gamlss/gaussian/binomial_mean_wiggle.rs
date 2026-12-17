@@ -884,6 +884,57 @@ mod learned_link_tests {
         }
     }
 
+    /// One walk over the rows gives each pair the trace that its two operators give, for the whole
+    /// rows, for those of the criterion, and with rows outside the sample.
+    #[test]
+    fn one_walk_over_the_rows_answers_the_traces_of_every_pair() {
+        use crate::gamlss::channel_rows::SharedChannels;
+        use gam_problem::HyperOperator;
+        let mut draw = random_rows();
+        for straight in [false, true] {
+            let rows: Vec<MeanWiggleRow> =
+                (0..60).map(|_| MeanWiggleRow { straight, ..draw().0 }).collect();
+            let row = |i: usize| Ok::<_, String>(rows[i]);
+            let mut matrix =
+                |lines: usize, columns: usize| Array2::from_shape_fn((lines, columns), |_| draw().1[0]);
+            let block = SharedDesign::new(matrix(60, 3));
+            let wiggle = (0..4).map(|_| matrix(60, 4)).collect();
+            let channels = SharedChannels::new(vec![block], wiggle);
+            let (factor, second_modes, directions) = (matrix(7, 5), matrix(7, 6), matrix(7, 3));
+            let sample = matrix(60, 1).column(0).mapv(|value| value.max(0.0));
+            let pairs = [(0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2)];
+            let traces = channels
+                .second_correction_traces::<5, MeanWiggleRow>(
+                    &factor,
+                    &second_modes,
+                    &directions,
+                    &pairs,
+                    Some(&sample),
+                    row,
+                )
+                .expect("the traces of all pairs");
+            for (index, &(a, b)) in pairs.iter().enumerate() {
+                let u = second_modes.column(index).to_owned();
+                let (a, b) = (directions.column(a).to_owned(), directions.column(b).to_owned());
+                let first = channels
+                    .hessian_along::<5, MeanWiggleRow>(&u, Some(&sample), row)
+                    .expect("the drift along the second mode");
+                let second = channels
+                    .hessian_along_both::<5, MeanWiggleRow>(&a, &b, Some(&sample), row)
+                    .expect("the drift along both directions");
+                let parts = [first, second].map(|part| part.trace_projected_factor(&factor));
+                let expected: f64 = parts.iter().sum();
+                let scale = parts[0].abs() + parts[1].abs();
+                assert!(scale > 0.0, "pair {index} compares nothing");
+                assert!(
+                    (traces[index] - expected).abs() <= 1e-10 * scale,
+                    "straight {straight}, pair {index}: {:e} for {expected:e}",
+                    traces[index]
+                );
+            }
+        }
+    }
+
     /// The row's third and fourth derivatives against the hand factorizations
     /// they replaced, in value and in speed (#932). The entries that
     /// `TAYLOR_ORDER` rules out are exactly zero.

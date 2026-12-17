@@ -260,4 +260,23 @@ impl<const K: usize, F: ChannelRowFamily<K>> ExactNewtonJointHessianWorkspace
         )?;
         Ok(Some(Arc::new(operator)))
     }
+
+    fn projected_second_correction_traces(
+        &self,
+        factor: &Array2<f64>,
+        second_modes: &Array2<f64>,
+        directions: &Array2<f64>,
+        pairs: &[(usize, usize)],
+    ) -> Result<Option<Array1<f64>>, String> {
+        let (channels, rows) = self.derivatives()?;
+        let traces = channels.second_correction_traces::<K, F::Row>(
+            factor,
+            second_modes,
+            directions,
+            pairs,
+            self.row_factor.as_ref(),
+            |i| Ok(rows[i]),
+        )?;
+        Ok(Some(traces))
+    }
 }
