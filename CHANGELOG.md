@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **P-values beside a bounded slope no longer depend on the unit of its covariate.** With `x` of size
+  1e6 or more, `summary()` could take the slope of `linear(x, min=0)` to be zero although the fit had
+  not. The slope then had no p-value, and those of the other terms were computed as if `x` were not in
+  the model. The coefficients, curves and intervals were right.
+
 - **The knots of `s(x)` without a size go where the rows are.** The first ones were spread evenly over
   the range, so a skewed variable had nearly all of them in its thin tail, and the fit had to try many
   larger sizes. Now each knot splits the interval that holds the most different values. Evenly spread
