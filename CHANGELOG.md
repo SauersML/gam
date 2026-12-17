@@ -6,6 +6,16 @@
   covariance as it stands. With late entry the likelihood need not be concave; where the
   smoothing parameters move the coefficients along negative curvature the score is absent, with that
   reason, and the rest of the summary stays.
+
+- **A survival fit whose rows all enter late no longer needs a single best fit.** The likelihood of
+  such rows has only differences of the cumulative hazard, and it often grows until the baseline
+  stops rising, at a level without limit. gam refused such tables. The posterior is an ordinary
+  one, and where the search finds no best fit, `survival_likelihood="transformation"` now averages
+  over the baseline's total rise and reports the mean and the covariance of that average. Of 240
+  simulated tables with 12 to 900 rows it refuses 60, where it refused 117. Fits that already
+  worked do not change.
+  Weibull fits and fits of several causes still need a best fit.
+
 - **`gam-geometry` no longer has a trust region.** Nothing in gam minimized over a manifold with it
   any more. `RiemannianTrustRegion`, `RiemannianObjective`, `TrustRegionTermination` and the
   methods of `RiemannianManifold` that served only them (`retract`, `retraction_is_second_order`,
