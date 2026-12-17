@@ -659,9 +659,7 @@ fn summary_convergence(fit: &gam_solve::estimate::UnifiedFitResult) -> SummaryCo
         // No outer coordinate was optimized in the `Fixed` arm, so there is no
         // outer equation that could fail: the converged inner mode is the
         // complete proof, and the fit's existence already attests to it.
-        certified: certificate.is_none_or(|certificate| {
-            certificate.certifies() && certificate.unsound_criterion_error().is_none()
-        }),
+        certified: evidence.certified(),
         inner_status: evidence.inner_status().label().to_string(),
         outer_iterations: evidence.outer_iterations(),
         inner_iterations: fit.inner_cycles,

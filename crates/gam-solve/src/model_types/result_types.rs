@@ -957,6 +957,14 @@ impl OuterCriterionCertificate {
         self.value_band.filter(|&error| error > LARGEST_SOUND_CRITERION_ERROR)
     }
 
+    /// Whether the smoothing parameters are certified: the one verdict that every result reads.
+    /// [`Self::certifies`] decides whether there is a fit at all, and it admits a point that is
+    /// stationary up to the criterion's own error. Here that error has to be small enough to
+    /// place the point.
+    pub fn certifies_smoothing(&self) -> bool {
+        self.certifies() && self.unsound_criterion_error().is_none()
+    }
+
     /// First-order (KKT) stationarity: the projected analytic gradient or
     /// root-equivalent fixed-point residual clears its declared bound.
     pub fn is_stationary(&self) -> bool {
@@ -1088,10 +1096,9 @@ impl OuterCriterionCertificate {
     /// curvature, no railed smoothing coordinate, a criterion resolved well
     /// enough to place them) — the report-level verdict.
     pub fn is_clean(&self) -> bool {
-        self.certifies()
+        self.certifies_smoothing()
             && self.curvature.psd() != Some(false)
             && self.lambdas_railed.is_empty()
-            && self.unsound_criterion_error().is_none()
     }
 
     /// One-line human-readable rendering for logs and reports.
@@ -1392,13 +1399,16 @@ impl FitConvergenceEvidence {
         self.outer_certificate().and_then(OuterCriterionCertificate::unsound_criterion_error)
     }
 
+    /// Whether the fit is certified. One that chose no smoothing parameter has nothing more to
+    /// show than its coefficients, and those had to converge.
+    pub fn certified(&self) -> bool {
+        self.outer_certificate().is_none_or(OuterCriterionCertificate::certifies_smoothing)
+    }
+
     /// How the fit ended, for one line of a report: the status of the coefficient fit, unless
-    /// the criterion's error leaves the smoothing parameters open.
+    /// the smoothing parameters are not certified.
     pub fn status(&self) -> &'static str {
-        match self.unsound_criterion_error() {
-            Some(_) => "NOT certified",
-            None => self.inner_status.label(),
-        }
+        if self.certified() { self.inner_status.label() } else { "NOT certified" }
     }
 
     /// What the reader of a fit has to know when its criterion is not resolved well enough to
