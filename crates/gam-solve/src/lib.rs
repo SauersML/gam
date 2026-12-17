@@ -1,8 +1,4 @@
 //! Penalized fits and the search for their smoothing parameters.
-//!
-//! Called directly, without the `gam` crate, a fit whose smoothing criterion should carry the
-//! block correction (#784) gets a correction of zero, unless one is registered through
-//! `gam_problem::laplace_sampler_contract::set_laplace_marginal_corrector`. `gam` registers it.
 
 pub mod active_set;
 pub mod constrained_gaussian_reml;
@@ -15,7 +11,6 @@ pub mod exact_jet_objective;
 pub mod gauge;
 pub mod gaussian_reml;
 pub mod gaussian_reml_multi_penalty;
-pub mod glm_sufficient_lane;
 pub mod inference;
 pub mod inner_status;
 pub mod line_average;
@@ -26,10 +21,8 @@ pub mod model_types;
 pub mod objective_base;
 pub mod parallel_strategy;
 pub mod penalty_invariance;
-pub mod persistent_warm_start;
 pub mod pirls;
 pub mod progress_log;
-pub mod psi_gram_tensor;
 pub mod psis;
 pub mod quadrature;
 pub mod rho_prior_eval;
@@ -41,13 +34,11 @@ pub mod seeding;
 pub mod segmented_gaussian_reml;
 pub mod sensitivity;
 pub(crate) mod startup_stats;
-pub mod warm_start_artifact;
-pub mod warm_start_transfer;
 
 pub use evidence::{
     StackingCertificate, StackingCheckpoint, StackingConfig, StackingError, StackingWeights,
     solve_stacking_weights,
 };
 
-/// Log-barrier settings for monotonicity-constrained coefficients.
+/// The simple coordinate bounds `rho_optimizer::OuterCapability` declares.
 pub use estimate::reml::reml_outer_engine::BarrierConfig;

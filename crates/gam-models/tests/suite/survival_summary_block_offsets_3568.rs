@@ -6,15 +6,11 @@
 //! time coefficients under the covariates' names.
 use csv::StringRecord;
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
-use gam_linalg::utils::splitmix64;
 use gam_models::fit_orchestration::FitConfig;
 use gam_models::inference::model::FittedModel;
 use gam_models::inference::model_payload_builders::fit_formula_to_payload;
 use gam_models::inference::saved_summary::{SummaryPayload, saved_model_summary};
-
-fn next_unit(state: &mut u64) -> f64 {
-    (splitmix64(state) >> 11) as f64 / (1u64 << 53) as f64
-}
+use gam_test_support::rng::TestRng;
 
 /// Shape of the Weibull event law below.
 const SHAPE: f64 = 1.5;
@@ -29,14 +25,14 @@ fn weibull_ph_data(seed: u64) -> EncodedDataset {
         .iter()
         .map(|s| s.to_string())
         .collect();
-    let mut state = seed;
+    let mut rng = TestRng::new(seed);
     let rows = (0..500)
         .map(|_| {
-            let age = 40.0 + 40.0 * next_unit(&mut state);
+            let age = 40.0 + 40.0 * rng.unit();
             let scale = (-(age - 60.0) / AGE_SCALE).exp() * 10.0;
-            let u = next_unit(&mut state).max(f64::MIN_POSITIVE);
+            let u = rng.unit();
             let latent = scale * (-u.ln()).powf(1.0 / SHAPE);
-            let censor = 20.0 * next_unit(&mut state);
+            let censor = 20.0 * rng.unit();
             StringRecord::from(vec![
                 "0".to_string(),
                 format!("{:.17e}", latent.min(censor)),

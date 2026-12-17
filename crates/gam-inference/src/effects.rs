@@ -65,8 +65,6 @@ pub enum CovarianceSource {
     Conditional,
     /// Bayesian covariance including smoothing-parameter uncertainty (`Vp`).
     SmoothingCorrected,
-    /// Frequentist sandwich covariance (`Ve`).
-    Frequentist,
 }
 
 impl fmt::Display for CovarianceSource {
@@ -74,7 +72,6 @@ impl fmt::Display for CovarianceSource {
         formatter.write_str(match self {
             Self::Conditional => "conditional",
             Self::SmoothingCorrected => "smoothing-corrected",
-            Self::Frequentist => "frequentist",
         })
     }
 }
@@ -124,7 +121,6 @@ fn covariance_by_source(fit: &UnifiedFitResult, source: CovarianceSource) -> Opt
     match source {
         CovarianceSource::Conditional => fit.beta_covariance(),
         CovarianceSource::SmoothingCorrected => fit.beta_covariance_corrected(),
-        CovarianceSource::Frequentist => fit.beta_covariance_ve(),
     }
 }
 
@@ -904,11 +900,6 @@ mod tests {
         .unwrap();
 
         // True two-sided 95% normal critical value z_{0.975} = 1.9599639845400545.
-        // The former golden 1.959963986120195 was the RAW Acklam-approximation
-        // output (absolute error ~1.6e-9); the quantile now carries a two-round
-        // Halley refinement against erfc and returns the true value, so the
-        // golden pins the mathematically correct quantile at a tightened
-        // tolerance.
         assert_abs_diff_eq!(report.critical, 1.959_963_984_540_054, epsilon = 1e-9);
     }
 

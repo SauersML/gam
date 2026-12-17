@@ -1,7 +1,7 @@
 name: Compile gate (native Linux + non-Linux cross)
 
-# The push gate on main: does this commit compile, with the repository's own
-# bans enforced (the root build.rs, which `cargo check -p <member>` never runs)?
+# The nightly gate on main: does this commit compile, with the repository's own
+# lints enforced?
 #
 # Native Linux checks every target of every crate, gam-pyffi included. The
 # windows-gnu check compiles the other side of every `cfg(target_os = "linux")`,
@@ -10,20 +10,13 @@ name: Compile gate (native Linux + non-Linux cross)
 # The rustdoc and doctest gates run nightly (rustdoc.yml).
 
 on:
-  push:
-    branches:
-      - main
-    # Results commits (bench/gha_results/**) are data, not code: they are
-    # pushed by the publish-gha-results action and must not re-trigger the
-    # compile gate, which is already starved for runners (#2582).
-    paths-ignore:
-      - 'bench/gha_results/**'
+  schedule:
+    - cron: "40 4 * * *"
   workflow_dispatch:
 
 concurrency:
   # A running gate is never cancelled, so every verdict that starts completes.
-  # Only the newest waiting push follows it, and covers the ones it superseded.
-  group: cross-check-${{ github.event_name == 'push' && github.ref || github.sha }}
+  group: cross-check-${{ github.sha }}
   cancel-in-progress: false
 
 jobs:
@@ -36,6 +29,10 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2 # the root build.rs compares SPEC.md with the parent commit
+      - name: Check the rules no compiler checks
+        run: pipx run pytest --noconftest tests/test_repository_rules.py
       - uses: ./.github/actions/warm-target
         with:
           kinds: check
@@ -45,6 +42,8 @@ jobs:
       # publish time.
       - name: Check workspace natively (deny warnings)
         run: cargo check --locked --workspace --all-targets
+      - name: Lint (`[workspace.lints]` and clippy.toml)
+        run: cargo clippy --locked --workspace --all-targets
       # What gha-run.yml and focused-rust-proof.yml start `cargo check` from.
       - uses: ./.github/actions/save-warm-target
         if: github.ref == 'refs/heads/main'

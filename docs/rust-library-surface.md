@@ -18,7 +18,7 @@ make this page stale.
 use csv::StringRecord;
 use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula,
-    predict::{PredictUncertaintyOptions, predict_gamwith_uncertainty},
+    predict::{BandRequest, InferenceCovarianceMode, RowTerms, predict_gam_posterior},
 };
 
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -43,23 +43,28 @@ else {
     unreachable!("a Gaussian formula produces a standard fit")
 };
 
-let block = fitted.fit.blocks.first().expect("standard fit has one block");
 let family = fitted
     .fit
     .likelihood_family
-    .clone()
+    .as_ref()
     .expect("built-in Gaussian fit records its likelihood");
-let prediction = predict_gamwith_uncertainty(
+let bands = BandRequest {
+    level: 0.95,
+    covariance: InferenceCovarianceMode::SmoothingCorrected,
+    observation: false,
+};
+let prediction = predict_gam_posterior(
     fitted.design.design.clone(),
-    block.beta.view(),
     fitted.design.affine_offset.view(),
     family,
     &fitted.fit,
-    &PredictUncertaintyOptions::default(),
+    Some(&bands),
+    RowTerms::default(),
 )?;
+let band = prediction.credible.expect("a credible band was asked for");
 
 assert_eq!(prediction.mean.len(), 32);
-assert!(prediction.mean_standard_error.iter().all(|se| se.is_finite()));
+assert!(band.standard_error.iter().all(|se| se.is_finite()));
 
 // REML/LAML diagnostics belong to the converged fit itself.
 let criterion = fitted
@@ -89,8 +94,8 @@ to the same prediction function.
   It returns `None` only at the exact-fit, zero-dispersion Gaussian boundary,
   where no finite restricted likelihood exists; callers must not substitute a
   sentinel value when comparing models.
-* `PredictUncertaintyResult::mean` is the posterior-mean response prediction,
-  while `mean_standard_error` contains coefficient-uncertainty standard errors.
+* `PosteriorPrediction::mean` is the posterior-mean response prediction, and
+  `credible` holds its standard error and band when a `BandRequest` was given.
   Prediction errors report incompatible matrix dimensions, missing covariance,
   or invalid interval options through `EstimationError`.
 

@@ -32,7 +32,7 @@ slow-timeout = { period = "600s", terminate-after = 3 }
 
 # The zz_* tests print diagnostics for open issues and can run for minutes. Two
 # at a time leaves runner slots for the tests that assert. The anchor keeps out
-# names such as fuzz_fit_invariants.
+# names that have zz inside a word.
 [test-groups]
 diagnostic-probes = { max-threads = 2 }
 

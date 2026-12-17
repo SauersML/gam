@@ -8,7 +8,7 @@
 use csv::StringRecord;
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
 use gam_models::fit_orchestration::{
-    FitConfig, WarmStartRefusal, WorkflowError, resolve_warm_start,
+    FitConfig, WarmStartRefusal, WorkflowError, fit_from_formula, resolve_warm_start,
 };
 use gam_models::inference::model::FittedModelPayload;
 use gam_models::inference::model_payload_builders::fit_formula_to_payload;
@@ -241,6 +241,44 @@ fn a_model_the_fit_cannot_resume_is_refused_by_name() {
             refusal: WarmStartRefusal::NoRecordedPoint
         }
     ));
+}
+
+/// A route whose search reads no warm start refuses one instead of fitting
+/// cold, for a library fit and for a saved fit.
+#[test]
+fn a_fit_that_reads_no_warm_start_refuses_one() {
+    let data = fixture(0x57A2_7F20);
+    let parent = fit(&data, &config("age0"));
+    let warm_start = resolve_warm_start(&parent, FORMULA, &data, &config("age0"))
+        .expect("a model of the same formula resolves");
+    let warm = |config: FitConfig| FitConfig {
+        warm_start: Some(warm_start.clone()),
+        ..config
+    };
+    let expectile = warm(FitConfig {
+        family: Some("expectile(0.3)".to_string()),
+        ..FitConfig::default()
+    });
+    let weibull = warm(FitConfig {
+        survival_likelihood: Some("weibull".to_string()),
+        ..FitConfig::default()
+    });
+    for (formula, config) in [("z ~ age0", expectile), ("Surv(age0, event) ~ z", weibull)] {
+        let library = fit_from_formula(formula, &data, &config).err();
+        let saved = fit_formula_to_payload(formula.to_string(), &data, &config).err();
+        for error in [library, saved] {
+            let error = error.unwrap_or_else(|| panic!("`{formula}` fitted cold"));
+            assert!(
+                matches!(
+                    error,
+                    WorkflowError::WarmStartRefused {
+                        refusal: WarmStartRefusal::NoSearchTakesIt { .. }
+                    }
+                ),
+                "`{formula}`: {error}"
+            );
+        }
+    }
 }
 
 /// A point of another outer dimension belongs to another search: the fit runs

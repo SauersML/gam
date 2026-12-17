@@ -1,61 +1,6 @@
 use super::*;
 use crate::smooth::center_aniso_log_scales;
 
-pub(crate) fn build_duchon_collocation_operator_matrices(
-    centers: ArrayView2<'_, f64>,
-    collocationweights: Option<ArrayView1<'_, f64>>,
-    length_scale: Option<f64>,
-    power: f64,
-    nullspace_order: DuchonNullspaceOrder,
-    aniso_log_scales: Option<&[f64]>,
-    identifiability_transform: Option<ArrayView2<'_, f64>>,
-    max_operator_derivative_order: usize,
-) -> Result<CollocationOperatorMatrices, BasisError> {
-    let mut workspace = BasisWorkspace::default();
-    build_duchon_collocation_operator_matriceswithworkspace(
-        centers,
-        centers,
-        collocationweights,
-        length_scale,
-        power,
-        nullspace_order,
-        aniso_log_scales,
-        identifiability_transform,
-        max_operator_derivative_order,
-        None,
-        &mut workspace,
-    )
-}
-
-pub fn build_duchon_operator_penalty_matrices(
-    centers: ArrayView2<'_, f64>,
-    collocationweights: Option<ArrayView1<'_, f64>>,
-    length_scale: Option<f64>,
-    power: f64,
-    nullspace_order: DuchonNullspaceOrder,
-    aniso_log_scales: Option<&[f64]>,
-    identifiability_transform: Option<ArrayView2<'_, f64>>,
-) -> Result<DuchonOperatorPenaltyMatrices, BasisError> {
-    let ops = build_duchon_collocation_operator_matrices(
-        centers,
-        collocationweights,
-        length_scale,
-        power,
-        nullspace_order,
-        aniso_log_scales,
-        identifiability_transform,
-        2,
-    )?;
-    let (mass, _) = normalize_penalty(&symmetrize(&fast_ata(&ops.d0)));
-    let (tension, _) = normalize_penalty(&symmetrize(&fast_ata(&ops.d1)));
-    let (stiffness, _) = normalize_penalty(&symmetrize(&fast_ata(&ops.d2)));
-    Ok(DuchonOperatorPenaltyMatrices {
-        mass,
-        tension,
-        stiffness,
-    })
-}
-
 pub(crate) fn build_duchon_collocation_operator_matriceswithworkspace(
     centers: ArrayView2<'_, f64>,
     collocation_points: ArrayView2<'_, f64>,
@@ -76,18 +21,6 @@ pub(crate) fn build_duchon_collocation_operator_matriceswithworkspace(
     // old `collocation_points == centers` special case — under-samples a
     // `k`-bump basis and is what made these penalties explode).
     let nullspace_order = duchon_effective_nullspace_order(centers, nullspace_order);
-    // Auto-raise the null-space order (p) so the pointwise kernel and every
-    // active derivative-collocation operator clear their well-posedness margin
-    // `2(p + s) > d + max_op` BEFORE the guard in
-    // `validate_duchon_collocation_orders` can fire. Mirrors the auto-degrade
-    // above; only `p` is lifted, so the spectral power and CPD condition are
-    // untouched. See `duchon_order_for_operator_margin`.
-    let nullspace_order = duchon_order_for_operator_margin(
-        centers.ncols(),
-        power,
-        nullspace_order,
-        max_operator_derivative_order,
-    );
     let p_order = duchon_p_from_nullspace_order(nullspace_order);
     let s_order: f64 = power;
     let p_colloc = collocation_points.nrows();
@@ -178,16 +111,16 @@ pub(crate) fn build_duchon_collocation_operator_matriceswithworkspace(
     // `Z·V` frame or their emitted penalties would penalize the wrong
     // coefficients (a design↔penalty basis desync). Fold the frozen `V` into `Z`
     // here so every operator block is assembled directly in the fit-time
-    // `K·Z·V` basis — exactly as the native `Primary` penalty already is. Guard
-    // on the column count: `V` was solved against the design's constrained
-    // kernel dimension (`Z.ncols()` at the design's null-space order); if the
-    // operator margin auto-raised the order the dims differ and `V` does not
-    // apply, so the block is left in the raw `Z` frame (the pre-reparam
-    // behavior, no regression for those configs).
+    // `K·Z·V` basis — exactly as the native `Primary` penalty already is.
     if let Some(v) = radial_reparam {
-        if v.nrows() == z.ncols() {
-            z = fast_ab(&z, &v);
+        if v.nrows() != z.ncols() {
+            crate::bail_dim_basis!(
+                "Duchon frozen radial reparam shape {:?} does not match constrained kernel dimension {}",
+                v.dim(),
+                z.ncols()
+            );
         }
+        z = fast_ab(&z, &v);
     }
     // D0/D1/D2 rows = collocation points (`p_colloc`), columns = basis centers
     // (`n_basis`). Gradients/Hessians are taken w.r.t. the EVALUATION point
@@ -372,7 +305,6 @@ pub(crate) fn build_duchon_collocation_operator_matriceswithworkspace(
         d1,
         d2,
         d3: None,
-        collocation_points: collocation_points.to_owned(),
         kernel_nullspace_transform: Some(z),
         polynomial_block_cols: poly_cols,
         kernel_amplification,
@@ -558,58 +490,13 @@ const SCALED_BESSEL_K1_CHEBYSHEV: [f64; 24] = [
     0.000565154088568589,
 ];
 
-/// `Σ_k c_k y^k` with `y = 2/x`: the large-argument series ALONE, without the
-/// `e^{−x}/√x` envelope. Split out because a caller that wants `ln K_ν` must
-/// never form the envelope — `e^{−x}` underflows for `x > 745` while `ln K_ν`
-/// stays perfectly representable there (#4291). Both the value branch and the
-/// log branch read this one Horner fold, so they cannot drift apart.
-#[inline(always)]
-fn scaled_bessel_k_series(x: f64, coefficients: &[f64; 24]) -> f64 {
-    let y = 2.0 / x;
-    coefficients.iter().rev().fold(0.0, |acc, &c| acc * y + c)
-}
-
-/// `e^{−x}/√x · Σ_k c_k y^k` with `y = 2/x`, the common envelope of both
-/// large-argument branches. Kept in one place so `K₀` and `K₁` cannot drift
-/// apart in how they form it.
+/// `e^{−x}/√x · Σ_k c_k y^k` with `y = 2/x`, for arguments above 2. `K₀` and `K₁` differ only in
+/// their coefficients.
 #[inline(always)]
 fn scaled_bessel_k_large(x: f64, coefficients: &[f64; 24]) -> f64 {
-    (-x).exp() / x.sqrt() * scaled_bessel_k_series(x, coefficients)
-}
-
-/// `(ln K₁(x), K₀(x)/K₁(x))` for `x > 0`, formed so that neither piece is
-/// computed through a value that overflows or underflows anywhere in the legal
-/// log-strength domain `x ∈ [ε·e^{−700}, ε·e^{+700}]` (#4291).
-///
-/// * `x > 2`: `K_ν(x) = e^{−x} x^{−1/2} S_ν(2/x)`, so
-///   `ln K₁ = −x − ½ln x + ln S₁` and `K₀/K₁ = S₀/S₁`. The envelope cancels in
-///   the ratio and never appears in the logarithm, which is why the pair is
-///   derived here rather than from [`bessel_k0_stable`] / [`bessel_k1_stable`]:
-///   past `x ≈ 745` both of those are exactly `0` and their logarithm and ratio
-///   carry no digits at all.
-/// * `x ≤ 2`: the ascending series already returns `K₀` and `K₁` with full
-///   relative accuracy (`K₁ ~ 1/x` and `K₀ ~ −ln(x/2) − γ` as `x → 0⁺`, both
-///   representable down to the smallest legal `x`), so the logarithm and the
-///   ratio are taken directly.
-///
-/// The two branches meet at `x = 2`, where the Chebyshev fit and the ascending
-/// series agree to the accuracy pinned by
-/// `bessel_k_branch_crossover_has_no_step`.
-pub(crate) fn log_bessel_k1_and_k0_over_k1(x: f64) -> (f64, f64) {
-    assert!(
-        x.is_finite() && x > 0.0,
-        "log_bessel_k1_and_k0_over_k1 requires a finite x > 0; got {x}"
-    );
-    if x <= 2.0 {
-        let (k0, k1) = bessel_k0_k1_small_series(x);
-        return (k1.ln(), k0 / k1);
-    }
-    let series_k0 = scaled_bessel_k_series(x, &SCALED_BESSEL_K0_CHEBYSHEV);
-    let series_k1 = scaled_bessel_k_series(x, &SCALED_BESSEL_K1_CHEBYSHEV);
-    (
-        -x - 0.5 * x.ln() + series_k1.ln(),
-        series_k0 / series_k1,
-    )
+    let y = 2.0 / x;
+    let series = coefficients.iter().rev().fold(0.0, |acc, &c| acc * y + c);
+    (-x).exp() / x.sqrt() * series
 }
 
 // The modified Bessel functions of the second kind have a pole at the origin:
@@ -796,68 +683,6 @@ pub fn duchon_effective_nullspace_order(
                 requested_cols,
                 effective,
                 effective_cols
-            );
-        }
-    }
-    effective
-}
-
-/// Auto-*raise* the Duchon null-space order so the polyharmonic kernel — and
-/// any active derivative-collocation operators — clear their pointwise
-/// well-posedness margin `2(p + s) > dimension + max_operator_derivative_order`
-/// *before* the hard guard in [`validate_duchon_collocation_orders`] can fire.
-///
-/// This is the escalating twin of [`duchon_effective_nullspace_order`], which
-/// auto-*degrades* the order when too few centers remain to leave any radial
-/// kernel columns. Here the failure mode is the opposite end: a low
-/// order/power pair in dimension `dim` (e.g. `d=2`, `Linear` ⇒ `p=2`, `s=0`
-/// with stiffness/D2 active) leaves the kernel value — or its `k`-th
-/// derivative collocation — divergent at the origin, so `2(p + s) ≤ d + k`
-/// trips the guard mid-fit. Lifting `p` (the null-space order) by the smallest
-/// amount that restores the strict margin makes the guard unreachable for
-/// otherwise valid-intent configs.
-///
-/// Only `p` is lifted; the spectral power `s` and the CPD condition `2s < d`
-/// (which involves `s` and `d` alone) are untouched, so raising `p` can never
-/// invalidate a config that the requested power already satisfied.
-///
-/// `max_operator_derivative_order` is the max derivative order among the
-/// *active* operators (0 = mass/pointwise, 1 = tension/D1, 2 = stiffness/D2),
-/// exactly the value threaded into [`validate_duchon_collocation_orders`].
-pub(crate) fn duchon_order_for_operator_margin(
-    dim: usize,
-    power: f64,
-    order: DuchonNullspaceOrder,
-    max_operator_derivative_order: usize,
-) -> DuchonNullspaceOrder {
-    let margin = dim as f64 + max_operator_derivative_order as f64;
-    let mut effective = order;
-    // 2(p + s) > margin  ⇔  p > margin/2 − s. Each escalation lifts `p` by 1, so
-    // `2(p + s)` grows by 2 per step and the loop is bounded by ⌈margin/2⌉.
-    while 2.0 * (duchon_p_from_nullspace_order(effective) as f64 + power) <= margin {
-        effective = duchon_next_nullspace_order(effective);
-    }
-    if effective != order {
-        // Dedup: warn only once per (dim, power, requested_order, max_op) per
-        // process — the escalation is hit from many rebuild callsites.
-        static SEEN: std::sync::OnceLock<
-            std::sync::Mutex<std::collections::HashSet<(usize, u64, DuchonNullspaceOrder, usize)>>,
-        > = std::sync::OnceLock::new();
-        let seen = SEEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
-        let key = (dim, power.to_bits(), order, max_operator_derivative_order);
-        let fresh = seen.lock().map(|mut s| s.insert(key)).unwrap_or(true);
-        if fresh {
-            log::debug!(
-                "Duchon nullspace order={:?} with power={} in dim={} leaves 2*(p+s)={} \
-                 below the pointwise/collocation margin dimension+{}={} required by the \
-                 active operators; auto-raising to {:?} so the kernel stays well-posed",
-                order,
-                power,
-                dim,
-                2.0 * (duchon_p_from_nullspace_order(order) as f64 + power),
-                max_operator_derivative_order,
-                margin,
-                effective,
             );
         }
     }
@@ -2705,25 +2530,9 @@ pub(crate) fn aniso_distance_and_components(
     (stable_euclidean_norm(scaled_components), s_vec)
 }
 
-/// Compute anisotropic distance without returning per-axis components.
-///
-/// This is the lightweight version of [`aniso_distance_and_components`] for
-/// call sites that only need the scalar distance `r`.
-#[inline]
-pub(crate) fn aniso_distance(data_row: &[f64], center: &[f64], eta: &[f64]) -> f64 {
-    assert_eq!(data_row.len(), center.len());
-    assert_eq!(data_row.len(), eta.len());
-    let eta_mean = centered_aniso_log_scale_mean(eta);
-    stable_euclidean_norm(
-        (0..data_row.len()).map(|a| aniso_axis_scale(eta[a], eta_mean) * (data_row[a] - center[a])),
-    )
-}
-
-/// [`aniso_distance`] with the per-axis scales precomputed once by
-/// [`aniso_axis_scales`]. The per-call form recomputes the log-scale mean and
-/// `d` exponentials for every `(row, center)` pair — `1.5e8` exponentials per
-/// design pass at `n = 50,000`, `k = 500`, `d = 6`, measured as 2.6–3.8 % of a
-/// Duchon fit (`expf32x`) before the hot loops moved here.
+/// The distance of [`aniso_distance_and_components`] alone, with the per-axis scales computed
+/// once by [`aniso_axis_scales`]. Computing them for every `(row, center)` pair took 2.6–3.8 %
+/// of a Duchon fit at `n = 50,000`, `k = 500`, `d = 6`.
 #[inline]
 pub(crate) fn aniso_distance_with_scales(data_row: &[f64], center: &[f64], scales: &[f64]) -> f64 {
     assert_eq!(data_row.len(), center.len());
@@ -2822,7 +2631,7 @@ where
 /// Return y-space points `y_{i,a} = exp(ψ_a) x_{i,a}` with
 /// `ψ_a = η_a - mean(η)` so Euclidean pairwise
 /// distances in y equal anisotropic kernel distances in x:
-///   |y_i - y_j|² = Σ_a exp(2 ψ_a) (x_{i,a} - x_{j,a})² = aniso_distance²(x_i, x_j, η).
+///   |y_i - y_j|² = Σ_a exp(2 ψ_a) (x_{i,a} - x_{j,a})² = r²(x_i, x_j, η).
 /// Use this before `pairwise_distance_bounds` whenever κ conditioning
 /// bounds must match the kernel's actual metric (anisotropic case). For
 /// isotropic terms, pass `None` and keep using the raw centers.
@@ -4228,72 +4037,6 @@ mod duchon_hybrid_psd_tests {
             assert!(
                 (got - reference).abs() <= 1e-10,
                 "low-d hybrid kernel value regressed at r={r}: got {got:.15e}, reference {reference:.15e}"
-            );
-        }
-    }
-
-    /// #1817: a low-order/low-power Duchon config with the stiffness (D2)
-    /// operator active — d=2, `Linear` null space (p=2), power s=0 — has
-    /// `2(p+s)=4`, which clears the pointwise margin (>d=2) and D1 (>d+1=3) but
-    /// NOT D2 (>d+2=4), so the collocation guard used to fire mid-fit. The order
-    /// must now auto-raise so the mass+tension+stiffness penalty matrices build
-    /// cleanly, and the effective order must satisfy the strict D2 margin.
-    #[test]
-    fn operator_penalties_auto_raise_order_issue_1817() {
-        // 4×3 grid on [0,1]² — 12 centers, comfortably above the 6 polynomial
-        // columns of the auto-raised Degree(2) null space, so the auto-DEGRADE
-        // path does not interfere with the auto-RAISE under test.
-        let mut centers = Array2::<f64>::zeros((12, 2));
-        let mut row = 0;
-        for i in 0..4 {
-            for j in 0..3 {
-                centers[[row, 0]] = i as f64 / 3.0;
-                centers[[row, 1]] = j as f64 / 2.0;
-                row += 1;
-            }
-        }
-
-        let dim = 2usize;
-        let power = 0.0_f64;
-        let requested = DuchonNullspaceOrder::Linear;
-
-        // The unraised config is exactly the one that trips the D2 guard.
-        let requested_p = duchon_p_from_nullspace_order(requested);
-        assert!(
-            2.0 * (requested_p as f64 + power) <= dim as f64 + 2.0,
-            "precondition: requested (p,s) must be on the failing side of the D2 margin"
-        );
-
-        // Auto-raise (max_op = 2 ⇒ stiffness/D2 active) must clear the strict D2
-        // margin 2(p+s) > d+2.
-        let effective = duchon_order_for_operator_margin(dim, power, requested, 2);
-        let effective_p = duchon_p_from_nullspace_order(effective);
-        assert!(
-            2.0 * (effective_p as f64 + power) > dim as f64 + 2.0,
-            "auto-raised order must satisfy 2(p+s) > d+2: got 2*({}+{})={} vs d+2={}",
-            effective_p,
-            power,
-            2.0 * (effective_p as f64 + power),
-            dim as f64 + 2.0
-        );
-
-        // End-to-end: the mass+tension+stiffness penalty matrices (max_op=2)
-        // must now build without an InvalidInput from the pointwise/collocation
-        // guard, because the order was raised before the guard could fire.
-        let penalties = build_duchon_operator_penalty_matrices(
-            centers.view(),
-            None,
-            None, // pure (scale-free) Duchon — the guarded branch
-            power,
-            requested,
-            None,
-            None,
-        )
-        .expect("Duchon mass+tension+stiffness penalties must build after auto-raise (#1817)");
-        for m in [&penalties.mass, &penalties.tension, &penalties.stiffness] {
-            assert!(
-                m.iter().all(|v| v.is_finite()),
-                "auto-raised operator penalty matrices must be finite"
             );
         }
     }

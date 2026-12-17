@@ -13,7 +13,7 @@ data["y"] = np.sin(data.x) + data.z**2 + (data.site == "B") + rng.normal(0, 0.3,
 model = gamfit.fit(data, "y ~ s(x) + s(z) + group(site)")
 
 print(model.summary())
-print(model.basis_check(data))
+print(model.summary().basis_checks)
 
 new = pd.DataFrame({"x": [2.5, 7.5], "z": [0.5, 0.5], "site": ["A", "B"]})
 print(model.predict(new, interval=0.95, observation_interval=True).T)

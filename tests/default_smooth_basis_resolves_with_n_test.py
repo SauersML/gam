@@ -42,7 +42,7 @@ def _fit(n: int, seed: int, truth):
         model = gamfit.fit(data, "y ~ s(x)")
     fitted = np.asarray(model.predict(data)).ravel()
     rmse = float(np.sqrt(np.mean((fitted - mean) ** 2)))
-    (row,) = model.basis_check(data)
+    (row,) = model.summary().basis_checks
     return rmse, row, [str(w.message) for w in caught] + list(model.notes)
 
 

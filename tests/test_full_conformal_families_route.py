@@ -86,14 +86,17 @@ def test_glm_full_conformal_set_is_a_set_in_the_support(family: str) -> None:
     hi = np.asarray(out["posterior_mean_upper"], dtype=float)
     comps = np.asarray(out["conformal_set_components"], dtype=float)
     certificate = np.asarray(out["conformal_certificate"], dtype=float)
-    # ``s(x)`` is double-penalized: a binomial fit selects two strengths.
-    refusal = -1.0 if family == "binomial" else -7.0
-    assert np.all(certificate == refusal), f"{family}: certificate {certificate}"
+    # Binomial and Poisson re-select both strengths of the double-penalized
+    # ``s(x)`` on the augmented rows (1, honest_refit). The negative-binomial theta
+    # and the Gamma dispersion are fitted too, so their penalty stays frozen
+    # (-7, glm_frozen_penalty).
+    expected = 1.0 if family in ("binomial", "poisson") else -7.0
+    assert np.all(certificate == expected), f"{family}: certificate {certificate}"
     assert np.all(comps >= 1), f"{family}: empty set at alpha={ALPHA}"
     assert np.all(lo <= hi)
+    assert np.all(np.isfinite(hi)), f"{family}: unbounded set"
     if family == "gamma":
         assert np.all(lo >= 0.0)
-        assert np.all(np.isfinite(hi))
     else:
         assert np.all(lo == np.round(lo)) and np.all(hi == np.round(hi))
         assert np.all(lo >= 0.0)
@@ -129,12 +132,12 @@ def test_glm_full_conformal_covers_at_the_nominal_level(family: str) -> None:
     The model that supplies the frozen penalty is fitted on an independent draw,
     so the penalty is independent of the labeled and test rows and the n + 1
     augmented rows are exchangeable: coverage is then exactly 1 - alpha, which
-    tests the set construction itself. With the penalty selected on the labeled
-    rows (the usual call) the smoothing step sees the labeled rows but not the
-    candidate, which costs O(1/n) coverage; ``conformal_certificate`` is
-    negative (-1 multi_penalty for the double-penalized binomial ``s(x)``, -7
-    glm_frozen_penalty for the others) for that reason, and bench/pygam_audit/conformal_coverage.md
-    reports that route's coverage.
+    tests the set construction itself. Binomial and Poisson take only the penalty's
+    shape from that model and re-select its strengths for every candidate. The other
+    families keep the penalty frozen; selecting it on the labeled rows (the usual
+    call) then costs O(1/n) coverage, which is why their ``conformal_certificate`` is
+    negative, and bench/pygam_audit/conformal_coverage.md reports that route's
+    coverage.
     """
 
     rng = np.random.default_rng(20260919)
