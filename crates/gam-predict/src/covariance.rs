@@ -343,7 +343,6 @@ mod tests {
                     reason: "a test".to_string(),
                 },
                 active_rows: Vec::new(),
-                boundary_approximation_refusal: None,
             },
         ));
         for mode in [Conditional, SmoothingCorrected] {

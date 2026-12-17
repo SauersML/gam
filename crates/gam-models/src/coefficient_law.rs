@@ -7,7 +7,6 @@
 //! |---|---|
 //! | `N(β̂, V)` | no inequality constraint is active |
 //! | `N(β_unc, Σ)` truncated to the fit's cone | an active cone (gam#3575, gam#3038); the smoothing-corrected law widens `Σ` and keeps the slope at the mode (gam#3229) |
-//! | exponential constraint normals beside a Gaussian face | the certified boundary-mode law (gam#979) |
 //!
 //! [`CoefficientLaw::of_fit`] selects it, and [`CoefficientLaw::integrate`] sums functionals over
 //! it. Every node of its rule is a coefficient vector the fit admits, so a functional defined only
@@ -17,10 +16,7 @@
 use std::sync::OnceLock;
 
 use gam_linalg::roundoff::accumulation_growth;
-use gam_math::probability::normal_logsf;
-use gam_solve::constrained_posterior::{
-    ConstrainedPosteriorJointRule, ConstrainedPosteriorMomentStatus,
-};
+use gam_solve::constrained_posterior::ConstrainedPosteriorJointRule;
 use gam_solve::model_types::{
     CovarianceDeclined, EstimationError, InferenceCovarianceMode, UnifiedFitResult,
 };
@@ -75,14 +71,6 @@ enum Shape {
         rule: ConstrainedPosteriorJointRule,
     },
     Truncated(TruncatedCoefficientDraws),
-    /// `mean + lift·(e − 1/rates) + factor·z` with independent `e_j ~ Exp(rates_j)`.
-    Boundary {
-        mean: Array1<f64>,
-        lift: Array2<f64>,
-        rates: Array1<f64>,
-        factor: Array2<f64>,
-        rule: ConstrainedPosteriorJointRule,
-    },
 }
 
 /// A rule of `dimension` independent standard normals.
@@ -105,7 +93,7 @@ impl Shape {
 
     fn rule(&self) -> &ConstrainedPosteriorJointRule {
         match self {
-            Self::Normal { rule, .. } | Self::Boundary { rule, .. } => rule,
+            Self::Normal { rule, .. } => rule,
             Self::Truncated(draws) => draws.rule(),
         }
     }
@@ -122,20 +110,6 @@ impl Shape {
             Self::Truncated(draws) => {
                 let coefficients = draws.coefficients(normal_coordinates, tangent)?;
                 Ok(draws.inside_cone(&coefficients).then_some(coefficients))
-            }
-            Self::Boundary {
-                mean,
-                lift,
-                rates,
-                factor,
-                ..
-            } => {
-                let (normals, face) = tangent_view.split_at(ndarray::Axis(0), rates.len());
-                // `−log Φ̄(z)` is a unit exponential for standard normal `z`.
-                let displacement = Array1::from_shape_fn(rates.len(), |j| {
-                    (-normal_logsf(normals[j]) - 1.0) / rates[j]
-                });
-                Ok(Some(mean + &lift.dot(&displacement) + &factor.dot(&face)))
             }
         }
     }
@@ -201,45 +175,17 @@ impl CoefficientLaw {
         let constrained = fit
             .geometry
             .as_ref()
-            .and_then(|geometry| Some((geometry, geometry.constrained_posterior.as_ref()?)));
+            .filter(|geometry| geometry.constrained_posterior.is_some());
         let shape = match constrained {
             None => Shape::normal(mean.clone(), &covariance).map_err(invalid)?,
-            Some((geometry, posterior)) => {
+            Some(geometry) => {
                 let gauge = &geometry.coefficient_gauge;
-                match (&posterior.moment_status, mode) {
-                    (
-                        ConstrainedPosteriorMomentStatus::BoundaryApproximation {
-                            approximation, ..
-                        },
-                        InferenceCovarianceMode::Conditional,
-                    ) => {
-                        let face = gauge
-                            .t_full
-                            .dot(&approximation.face_covariance)
-                            .dot(&gauge.t_full.t());
-                        let factor = leading_first(
-                            factorize_psd_covariance(&face, "boundary-mode face covariance")
-                                .map_err(invalid)?,
-                        );
-                        let rates = approximation.certificate.rates.clone();
-                        let rule = gaussian_rule(rates.len() + factor.ncols()).map_err(invalid)?;
-                        Shape::Boundary {
-                            mean: mean.clone(),
-                            lift: gauge.t_full.dot(&approximation.lift),
-                            rates,
-                            factor,
-                            rule,
-                        }
-                    }
-                    _ => {
-                        let (ambient, law) = fit.constrained_law(mode)?;
-                        let active = law.posterior_mean().map_err(invalid)?;
-                        mean = gauge.t_full.dot(&active) + &gauge.affine_shift;
-                        match build_law_coefficient_draws(fit, &ambient, &law).map_err(invalid)? {
-                            Some(draws) => Shape::Truncated(draws),
-                            None => Shape::normal(mean.clone(), &covariance).map_err(invalid)?,
-                        }
-                    }
+                let (ambient, law) = fit.constrained_law(mode)?;
+                let active = law.posterior_mean().map_err(invalid)?;
+                mean = gauge.t_full.dot(&active) + &gauge.affine_shift;
+                match build_law_coefficient_draws(fit, &ambient, &law).map_err(invalid)? {
+                    Some(draws) => Shape::Truncated(draws),
+                    None => Shape::normal(mean.clone(), &covariance).map_err(invalid)?,
                 }
             }
         };

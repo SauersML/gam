@@ -2,7 +2,7 @@
 //! draws read it.
 
 use super::{EstimationError, FitGeometry, InferenceCovarianceMode, UnifiedFitResult};
-use crate::constrained_posterior::{ConstrainedPosteriorGeometry, ConstrainedPosteriorMomentStatus};
+use crate::constrained_posterior::ConstrainedPosteriorGeometry;
 use faer::Side;
 use gam_linalg::faer_ndarray::FaerCholesky;
 use gam_linalg::matrix::{SymmetricMatrix, symmetrize_in_place};
@@ -108,12 +108,7 @@ impl UnifiedFitResult {
             return Ok(None);
         }
         let SolvedLaw { posterior, gaussian, scale, .. } = self.solved_law()?;
-        let covariance = match &posterior.moment_status {
-            ConstrainedPosteriorMomentStatus::BoundaryApproximation { approximation, .. } => {
-                approximation.covariance()
-            }
-            _ => posterior.covariance(&gaussian).map_err(EstimationError::InvalidInput)?,
-        };
+        let covariance = posterior.covariance(&gaussian).map_err(EstimationError::InvalidInput)?;
         Ok(Some(covariance / scale))
     }
 

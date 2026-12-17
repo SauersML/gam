@@ -1168,6 +1168,62 @@ mod tests {
              z = {z} beyond the {level} level"
         );
     }
+    /// Two bounds that hold a mode against an indefinite curvature (gam#4638). Before the cut the
+    /// Gaussian is some fifty times wider than what is left of it. The draws have the mean and the
+    /// spread of the law, integrated over the quadrant in units of `1/μ`, and keep the bounds.
+    #[test]
+    fn draws_of_a_mode_held_by_its_bounds_follow_its_law_4638() {
+        let multipliers = [2.0_f64, 3.0];
+        let own = [[-0.1_f64, 0.3], [0.3, 1.0]];
+        let c = constraints(Array2::eye(2), array![0.0, 0.0]);
+        let gradient = array![multipliers[0], multipliers[1]];
+        let precision = gam_solve::constrained_posterior::raised_precision(
+            &c.a,
+            &c.b,
+            &array![0.0, 0.0],
+            &gradient,
+            &Array2::from_shape_fn((2, 2), |(i, j)| own[i][j] * multipliers[i] * multipliers[j]),
+        )
+        .expect("the multipliers hold both bounds")
+        .expect("the curvature is indefinite")
+        .precision;
+        let determinant = precision[[0, 0]] * precision[[1, 1]] - precision[[0, 1]].powi(2);
+        let center = array![
+            -(precision[[1, 1]] * gradient[0] - precision[[0, 1]] * gradient[1]) / determinant,
+            -(precision[[0, 0]] * gradient[1] - precision[[0, 1]] * gradient[0]) / determinant
+        ];
+        let draws = sample_truncated_gaussian_posterior(&center, &array![0.5, 0.3], &precision, 1.0, &c, 4000, 7)
+            .expect("the sampler runs")
+            .into_stacked();
+        assert!(draws.iter().all(|&value| value >= 0.0), "a draw leaves the bounds");
+
+        let (steps, end) = (800_usize, 40.0);
+        let weight = |k: usize| if k == 0 || k == steps { 1.0 } else if k % 2 == 1 { 4.0 } else { 2.0 };
+        let x = |i: usize, j: usize| precision[[i, j]] / (multipliers[i] * multipliers[j]);
+        let (mut mass, mut first, mut second) = (0.0, [0.0; 2], [0.0; 2]);
+        for i in 0..=steps {
+            for j in 0..=steps {
+                let e = [end * i as f64 / steps as f64, end * j as f64 / steps as f64];
+                let quadratic = x(0, 0) * e[0] * e[0] + 2.0 * x(0, 1) * e[0] * e[1] + x(1, 1) * e[1] * e[1];
+                let density = weight(i) * weight(j) * (-e[0] - e[1] - 0.5 * quadratic).exp();
+                mass += density;
+                for k in 0..2 {
+                    first[k] += density * e[k];
+                    second[k] += density * e[k] * e[k];
+                }
+            }
+        }
+        for k in 0..2 {
+            let mean = first[k] / mass;
+            let spread = (second[k] / mass - mean * mean).sqrt();
+            let column = draws.column(k).mapv(|value| value * multipliers[k]);
+            let got = (column.mean().expect("draws"), column.std(1.0));
+            println!("bound {k}: draws {got:.4?}, law ({mean:.4}, {spread:.4})");
+            assert!((got.0 / mean - 1.0).abs() <= 0.05, "bound {k}: mean {} against {mean}", got.0);
+            assert!((got.1 / spread - 1.0).abs() <= 0.05, "bound {k}: spread {} against {spread}", got.1);
+        }
+    }
+
     /// `log G` for `G ~ Gamma(shape, 1)` has density `∝ exp(shape·u − eᵘ)`, mean
     /// `ψ(shape)` and variance `ψ′(shape)`. The coefficients are a correlated
     /// linear map of two of them, which the reference must whiten.

@@ -598,9 +598,18 @@ pub(crate) fn fit_standard_model(
         )
     })?;
     if solved.fit.beta_covariance().is_none() {
+        let reason = solved
+            .fit
+            .geometry
+            .as_ref()
+            .and_then(|geometry| geometry.constrained_posterior.as_ref()?.decline())
+            .map_or_else(|| "no reason was recorded".to_string(), |decline| decline.summary());
         return Err(FitFailure::raised(
             gam_problem::FailureCategory::Invariant,
-            "link-wiggle fit reached assembly without its joint [Mean, LinkWiggle] posterior covariance; no model was minted",
+            format!(
+                "link-wiggle fit reached assembly without its joint [Mean, LinkWiggle] posterior \
+                 covariance; no model was minted: {reason}"
+            ),
         ));
     }
     // The joint link-wiggle solver is a custom block family and therefore does
