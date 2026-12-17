@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **The posterior of a constrained fit keeps its covariance.** The integration rule behind it takes
+  the constraints one after another and used to subtract each from the covariance of the rest. With
+  more constraints than free directions one of them can have next to no variance left, and the rule
+  divided by it. In three interval-censored fits on 300 simulated rows the rule then worked with a
+  covariance that was wrong by 0.1 to 9 variances. gam refused those fits; a smaller error of this kind
+  would have gone unnoticed. The rule now turns the coordinates instead, which loses nothing.
 - **Latent survival models no longer condition on surviving the first instant.** A row without
   delayed entry enters at time 0. The latent and latent-binary models read that as an entry at 1e-9
   and conditioned on surviving until then, which costs nothing at ordinary shapes but most of the
