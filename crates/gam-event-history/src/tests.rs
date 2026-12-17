@@ -3605,6 +3605,113 @@ fn constant_rates_match_their_exact_posterior_with_a_mark_nobody_had() {
     assert!(sd > 0.5 * count && sd < 3.0 * count, "the unseen mark's count is {count} ± {sd}");
 }
 
+/// Forty people followed for one unit of time, with `counts[d]` of them having mark `d`
+/// once. The people of each mark are spread over those of the mark before.
+fn small_cohort(counts: &[usize]) -> EventHistoryCohort {
+    let subjects = 40;
+    let steps = [1, 7, 11];
+    EventHistoryCohort {
+        mark_names: (0..counts.len()).map(|d| format!("m{d}")).collect(),
+        mark_kinds: vec![MarkKind::Recurrent; counts.len()],
+        covariate_names: vec!["x".to_string()],
+        covariate_levels: vec![Vec::new()],
+        covariates: Array2::from_shape_fn((subjects, 1), |(s, _)| (s % 2) as f64),
+        subjects: (0..subjects)
+            .map(|s| SubjectHistory {
+                readings: Vec::new(),
+                id: format!("s{s}"),
+                entry: 0.0,
+                exit: 1.0,
+                events: (0..counts.len())
+                    .filter(|&mark| steps[mark] * s % subjects < counts[mark])
+                    .map(|mark| Event { time: (2 * s + 1 + mark) as f64 / (2 * subjects + 3) as f64, mark })
+                    .collect(),
+                segments: vec![CovariateSegment { start: 0.0, row: s }],
+            })
+            .collect(),
+    }
+}
+
+/// Small cohorts are fitted, whatever number of events each mark had, and at that number:
+/// with one mark or several, and at half an event where nobody had it.
+#[test]
+fn small_cohorts_are_fitted_at_their_event_counts() {
+    install_diagnostic_logger();
+    let cohorts: [&[usize]; 14] = [
+        &[0], &[1], &[3], &[20], &[0, 0], &[0, 1], &[0, 5], &[0, 30], &[1, 1], &[2, 2], &[8, 8], &[12, 12], &[30, 30], &[0, 2, 9],
+    ];
+    let mut wrong = Vec::new();
+    for counts in cohorts {
+        let mut cohort = small_cohort(counts);
+        let outcome = fit_event_history(&mut cohort, &EventHistorySpec::new(vec![intercept_only_spec()]));
+        let report = match &outcome {
+            Ok(fit) => {
+                let fitted: Vec<f64> = (0..counts.len()).map(|d| fit.mark_coefficients(d)[0].exp() * 40.0).collect();
+                let near = |(fitted, &count): (&f64, &usize)| (fitted / (count as f64).max(0.5) - 1.0).abs() < 1e-3;
+                if fit.rank() != 0 || !fitted.iter().zip(counts).all(near) {
+                    wrong.push(counts);
+                }
+                format!("rank {}, fitted at {fitted:.4?}", fit.rank())
+            }
+            Err(error) => {
+                wrong.push(counts);
+                format!("refused: {error}")
+            }
+        };
+        emit(&format!("[small cohort] {counts:?} events: {report}"));
+    }
+    assert!(wrong.is_empty(), "wrong or refused: {wrong:?}");
+}
+
+/// A model of one mark, at a covariate level nobody had it at: the fit with Jeffreys'
+/// prior has one block, whose curvature the engine has to find at the end.
+#[test]
+fn one_mark_with_a_level_nobody_had_it_at_is_fitted() {
+    install_diagnostic_logger();
+    let mut cohort = small_cohort(&[20]);
+    for (s, subject) in cohort.subjects.iter_mut().enumerate() {
+        subject.events.retain(|_| s % 2 == 0);
+    }
+    let events = cohort.subjects.iter().map(|subject| subject.events.len()).sum::<usize>() as f64;
+    let formula = "linear(x, double_penalty=false)";
+    let fit = fit_event_history_formulas(&mut cohort, &[formula], BlockwiseFitOptions::default(), None).expect("fit");
+    let beta = fit.mark_coefficients(0);
+    let fitted = [beta[0].exp() * 20.0, (beta[0] + beta[1]).exp() * 20.0];
+    emit(&format!("[one mark] rank {}, {events} and 0 events are fitted at {fitted:?}", fit.rank()));
+    assert!((fitted[0] / events - 1.0).abs() < 1e-3 && (fitted[1] / 0.5 - 1.0).abs() < 1e-3, "{fitted:?}");
+}
+
+/// A static factor's loading far beyond the data moves all of a mark's rate to people
+/// nobody saw, so a history without events has likelihood one. Between 37 and 39 the
+/// rate at the mode is a number too small for full precision.
+#[test]
+fn a_history_without_events_is_certain_under_a_loading_without_bound() {
+    let nodes = subject(&[0.0, 0.5, 1.0], &[0.3, 0.3, 0.4], &[vec![0.0], vec![0.0], vec![0.0]]);
+    let gh = GaussHermite::new(9).expect("rule");
+    let refused: Vec<String> = (120..=180)
+        .map(|k| f64::from(k) / 4.0)
+        .filter_map(|loading| {
+            let inputs = SubjectInputs {
+                log_noise: &[],
+                nodes: &nodes,
+                eta0: &[-4.0; 3],
+                loadings: &[loading],
+                rates: &[0.0],
+                time_scale: 1.0,
+                gh: &gh,
+                continuation_gap: 0.0,
+                log_normaliser: None,
+            };
+            match subject_marginal(&inputs, Evaluation::Value) {
+                Ok(output) if output.loglik.abs() < 1e-9 => None,
+                Ok(output) => Some(format!("{loading}: log-likelihood {}", output.loglik)),
+                Err(error) => Some(format!("{loading}: {error}")),
+            }
+        })
+        .collect();
+    assert!(refused.is_empty(), "{refused:#?}");
+}
+
 /// A covariate level at which nobody had an event, under a term no penalty reaches.
 ///
 /// The two levels share no coefficient but the intercept, so the likelihood sends the
