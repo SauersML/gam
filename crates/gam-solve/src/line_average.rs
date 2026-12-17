@@ -252,8 +252,11 @@ pub fn average_over_line<P, E>(
                     let height = stretch - point.cost;
                     points.insert(at, Priced { place, height, point });
                 }
-                let share = shares(&points, step)[points.range(..at).count()];
-                light = if share < negligible && !line.must_pass(place, side) { light + 1 } else { 0 };
+                // Two light places in a row end the walk, so before the last two up to `end` nothing
+                // has to be weighed.
+                let may_stop = at * side + 1 >= *end * side && !line.must_pass(place, side);
+                let is_light = || shares(&points, step)[points.range(..at).count()] < negligible;
+                light = if may_stop && is_light() { light + 1 } else { 0 };
                 at += side;
             }
             *end = at - side;

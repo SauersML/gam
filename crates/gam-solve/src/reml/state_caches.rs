@@ -867,19 +867,20 @@ impl BlockExcessTarget for Gam784BlockTarget<'_> {
         self.node_batch(draws, true, true)
     }
 
-    /// A one-axis block of a reciprocal-power link: the row surface is defined
-    /// only on `η > 0` ([`crate::pirls::linear_predictor_positive_domain`]), and
-    /// along the axis `η_i(t) = η̂_i + xv_i·t` with `xv = A = X_t·v`, so each row with
+    /// A one-axis block of a link whose row surface is defined only on `η > 0` (the
+    /// reciprocal powers) or only on `η < 0` (a binomial's log link):
+    /// [`crate::pirls::linear_predictor_domain`]. Along the axis
+    /// `η_i(t) = η̂_i + xv_i·t` with `xv = A = X_t·v`, so each row with
     /// likelihood mass and `xv_i ≠ 0` ends the domain at `t_i = −η̂_i/xv_i`. The
     /// feasible interval is the intersection of those half-lines, which contains
     /// `t = 0` because the mode is feasible.
     fn axis_truncation(
         &self,
     ) -> Option<Box<dyn gam_problem::laplace_sampler_contract::BlockAxisTruncation + '_>> {
+        use gam_problem::EtaFeasibility;
         use gam_problem::laplace_sampler_contract::BlockAxisCut;
-        if self.block_dim() != 1
-            || !crate::pirls::linear_predictor_positive_domain(&self.likelihood, &self.inverse_link)
-        {
+        let domain = crate::pirls::linear_predictor_domain(&self.likelihood, &self.inverse_link);
+        if self.block_dim() != 1 || domain == EtaFeasibility::Unrestricted {
             return None;
         }
         // The same `A` column the nodes displace the rows by, so each cut is
@@ -903,7 +904,8 @@ impl BlockExcessTarget for Gam784BlockTarget<'_> {
                 row,
                 row_slope: slope,
             };
-            if slope > 0.0 {
+            // A row that rises along `t` enters `η > 0` at its cut and leaves `η < 0` there.
+            if (slope > 0.0) == (domain == EtaFeasibility::Positive) {
                 if lower.is_none_or(|bound| cut.t > bound.t) {
                     lower = Some(cut);
                 }
@@ -911,7 +913,7 @@ impl BlockExcessTarget for Gam784BlockTarget<'_> {
                 upper = Some(cut);
             }
         }
-        Some(Box::new(PositiveDomainAxis {
+        Some(Box::new(BoundedDomainAxis {
             xv,
             curvature,
             base_neg_score: &self.base_neg_score_at_mode,
@@ -921,8 +923,8 @@ impl BlockExcessTarget for Gam784BlockTarget<'_> {
     }
 }
 
-/// The feasible interval of a one-axis [`Gam784BlockTarget`] on `η > 0`.
-struct PositiveDomainAxis<'a> {
+/// The feasible interval of a one-axis [`Gam784BlockTarget`] on one side of `η = 0`.
+struct BoundedDomainAxis<'a> {
     /// `X_t·v`, the per-row displacement per unit `t`.
     xv: Array1<f64>,
     /// `Σ_i W_i xv_i²`, the curvature the Taylor remainder subtracts.
@@ -932,7 +934,7 @@ struct PositiveDomainAxis<'a> {
     upper: Option<gam_problem::laplace_sampler_contract::BlockAxisCut>,
 }
 
-impl gam_problem::laplace_sampler_contract::BlockAxisTruncation for PositiveDomainAxis<'_> {
+impl gam_problem::laplace_sampler_contract::BlockAxisTruncation for BoundedDomainAxis<'_> {
     fn lower(&self) -> Option<gam_problem::laplace_sampler_contract::BlockAxisCut> {
         self.lower
     }

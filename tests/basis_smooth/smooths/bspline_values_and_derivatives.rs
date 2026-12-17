@@ -106,7 +106,7 @@ fn bspline_derivative_at_a_double_knot_is_the_difference_of_lower_splines() {
             let width = knots[i + 2] - knots[i];
             if width > 0.0 { 2.0 * lower[i - 1] / width } else { 0.0 }
         };
-        for (i, slope) in slopes.row(row).iter().enumerate() {
+        for (i, slope) in slope.iter().enumerate() {
             let expected = part(i) - part(i + 1);
             assert!((slope - expected).abs() < 1e-11, "spline {i} at {x}: {slope}, {expected}");
         }

@@ -25,6 +25,7 @@ use gam_linalg::utils::splitmix64;
 use gam_math::probability::{normal_cdf, standard_normal_quantile};
 use gam_models::fit_orchestration::{DeclaredLatentLaw, FitConfig, FitResult, fit_from_formula};
 use std::error::Error;
+use std::io::Write;
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -341,23 +342,25 @@ fn main() -> Result<(), Box<dyn Error>> {
     let wall = started.elapsed().as_secs_f64();
     let event = built.data.headers.iter().position(|name| name == "event").ok_or("no event column")?;
     let label = format!("{} events={}", args.join(" "), built.data.values.column(event).sum());
+    let mut out = std::io::stdout();
     match outcome {
         Ok(FitResult::SurvivalMarginalSlope(fit)) => {
-            println!(
+            writeln!(
+                out,
                 "FIT {label}: wall={wall:.3} s criterion={:?} log_likelihood={:.9}",
                 fit.fit.reml_score(),
                 fit.fit.log_likelihood
-            );
+            )?;
             for (index, block) in fit.fit.blocks.iter().enumerate() {
                 let values: Vec<String> =
                     block.beta.iter().map(|value| format!("{value:.12e}")).collect();
-                println!("beta {index}: {}", values.join(" "));
+                writeln!(out, "beta {index}: {}", values.join(" "))?;
             }
             Ok(())
         }
         Ok(_) => Err("not a survival marginal-slope fit".into()),
         Err(error) => {
-            println!("FIT {label}: wall={wall:.3} s REFUSED");
+            writeln!(out, "FIT {label}: wall={wall:.3} s REFUSED")?;
             Err(error.into())
         }
     }

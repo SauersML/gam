@@ -780,15 +780,14 @@ pub fn deviance_eta_row_with_log_measure_scale(
     )
 }
 
-/// Whether the family's rows are defined only on `η > 0`. A row of zero prior
-/// weight is outside this rule: the oracle returns zeros for it before any domain
-/// check.
-pub fn linear_predictor_positive_domain(
+/// The `η` the family's rows are defined on. A row of zero prior weight is
+/// outside this rule: the oracle returns zeros for it before any domain check.
+pub fn linear_predictor_domain(
     likelihood: &GlmLikelihoodSpec,
     inverse_link: &InverseLink,
-) -> bool {
+) -> gam_problem::EtaFeasibility {
     EdmCell::classify(&likelihood.spec.response, inverse_link)
-        .is_some_and(|cell| cell.feasibility == gam_problem::EtaFeasibility::Positive)
+        .map_or(gam_problem::EtaFeasibility::Unrestricted, |cell| cell.feasibility)
 }
 
 /// [`deviance_eta_row_with_log_measure_scale`] on a row measure formed once.

@@ -36,7 +36,7 @@ pub fn canonical_standard_fit_options(
         sas_link: inputs.sas_link,
         optimize_sas: inputs.optimize_sas,
         // Posterior covariance is always computed so `predict --uncertainty`
-        // works for every family (the `COV_MAX_P` diagonal fallback caps cost).
+        // works for every family.
         compute_inference: true,
         // The count for the loops that still take one: the negative-binomial
         // alternation, the expectile LAWS iterations and the bounded-effect

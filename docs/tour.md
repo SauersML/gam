@@ -204,3 +204,4 @@ when both coordinates share one scale.
 - [Predictions](predictions.md) lists every column `predict` can return.
 - [Checking a fit](diagnostics.md) covers `summary()`, basis checks and plots.
 - [Benchmarks](benchmarks.md) compares speed, memory and accuracy with mgcv and pyGAM, losses first.
+- [Accuracy](accuracy.md) compares the error with a well tuned mgcv on 34 kinds of simulated data.

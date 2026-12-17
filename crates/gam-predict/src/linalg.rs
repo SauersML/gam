@@ -481,24 +481,18 @@ mod tests {
         assert!(refused.is_err());
     }
 
-    /// Along a row in the null space of a covariance the variance is zero, whichever sign the
-    /// quadratic form rounds to.
+    /// Along a row in the null space of a covariance the variance is zero, also where an entry
+    /// rounded down makes the quadratic form negative.
     #[test]
     fn a_row_in_the_null_space_of_a_covariance_has_no_variance() {
-        let direction = array![[0.7], [-1.3], [0.4]];
-        let covariance = direction.dot(&direction.t());
-        let null = Array2::from_shape_fn((500, 3), |(row, column)| {
-            let (y, x) = (0.37 * row as f64).sin_cos();
-            [x, y, (1.3 * y - 0.7 * x) / 0.4][column]
-        });
-        let forms = (&null.dot(&covariance) * &null).sum_axis(ndarray::Axis(1));
-        assert!(forms.iter().any(|&form| form < 0.0), "no quadratic form rounds below zero");
+        let covariance = array![[1.0, 1.0], [1.0, 1.0 - 0.5 * f64::EPSILON]];
+        let null = array![[1.0, -1.0]];
+        // Every product and sum is exact, in any order.
+        assert_eq!(null.dot(&covariance).dot(&null.t())[[0, 0]], -0.5 * f64::EPSILON);
         let backend = PredictionCovarianceBackend::from_dense(&covariance);
-        let found = rowwise_covariances(&[&backend], null.nrows(), |rows| {
-            Ok([null.slice(s![rows, ..]).to_owned()])
-        })
-        .expect("a singular covariance is a covariance");
-        assert!(found[0][0][0].iter().all(|variance| (0.0..=1e-14).contains(variance)));
+        let found = rowwise_covariances(&[&backend], 1, |_| Ok([null.clone()]))
+            .expect("a singular covariance is a covariance");
+        assert!((0.0..=1e-14).contains(&found[0][0][0][0]), "{}", found[0][0][0][0]);
     }
 
     #[test]

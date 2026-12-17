@@ -7,13 +7,25 @@
   root of the matrix, which still resolves that direction. Default additive fits that were refused
   because their "identified rank ... is not certified constant" had the same cause.
 
-- **A multinomial smooth fit of completely separated classes returns a fit.** In 3 of 5 folds of the
-  penguin data the three species separate completely and the fit was refused with "no stationary
-  optimum". The smoothing criterion has no lower bound on such data, so the search ends without an
-  optimum, and the bias-reduced (Firth) fit that is meant for separation never started. It now starts
-  when the coefficients at the search's best point put every row on its own class's side, which
-  proves the separation. Any other refusal is unchanged.
+- **A prediction refuses a matrix that is no covariance.** A negative variance of a coefficient was set
+  to zero before the matrix was checked, so a row along that coefficient was predicted without any
+  uncertainty. The check now reads the matrix as it was saved.
+- **A binomial fit with a log link searches its smoothing parameters along the right slope.** Its
+  linear predictor cannot be positive. Where the criterion integrates over a skewed direction of the
+  coefficients, the end of that range moves with the smoothing parameters, and its slope left that
+  out: it was off by 4 % in a simulated fit with two smooths.
+- **A fit is no longer refused by a decrease its criterion does not deliver.** At the end of the search
+  gam asks how far the criterion could still fall by the quadratic model of its slope and curvature,
+  and takes that step. Where the criterion did not fall along it, gam meant to go back to the test of
+  the slope alone, but kept the bound of the model it had just set aside, which no such point can
+  meet. Fits with many smooths, some of them close to their fully smoothed limit, were refused as
+  "not stationary" with slopes around 1e-5. The test of the slope now decides, with its bound unchanged.
 
+- **A measure-jet smooth of two or more variables keeps its default size.** A fit starts most smooths
+  small and gives them more functions while the data ask for them. That needs every size to contain
+  the one before, which no size of `mjs()` does, because it moves its centers to the middle of the
+  rows nearest to them. So `mjs(x, z)` stayed at the small size: 9 centers for 484 rows, now 16. A
+  size given with `centers=` was never affected.
 - **`gam-geometry` no longer has a trust region.** Nothing in gam minimized over a manifold with it
   any more. `RiemannianTrustRegion`, `RiemannianObjective`, `TrustRegionTermination` and the
   methods of `RiemannianManifold` that served only them (`retract`, `retraction_is_second_order`,
@@ -230,10 +242,13 @@
 
 - **A survival marginal-slope fit on several scores needs less memory, and names a shape it does not
   follow** (gam#2949). The certificate that chooses the scores' law kept a covariance for every
-  person, arm and fold; it now forms each when it reads it: 89 MB instead of 1,879 MB at the peak
-  for 50,000 people and 12 scores, with the same laws. Where the third moment of a score still
-  changes with the covariates after its mean and variance are taken out, the fit is recorded
-  uncertified with that score's name, because no law of several scores follows a moving shape yet.
+  person, arm and fold; it now forms each when it reads it, and builds the folds in parallel. For
+  50,000 people and 12 scores on seven threads that is about 265 MB instead of 1,870 MB at the peak
+  and 24 s instead of 102 s, with the same laws. Where the third moment of a score still changes
+  with the covariates after its mean and variance are taken out, the fit is recorded uncertified
+  with that score's name, because no law of several scores follows a moving shape yet.
+  The same holds where a score's mean or variance moves in a way the marginal formula's terms do
+  not follow: every law compared misses it, so their comparison used to certify such a fit.
 
 - **An event-history fit no longer diverges at a high Gauss-Hermite order** (gam#4594). The filter
   carries the latent density between nodes as a polynomial in its logarithm, whose error grows like
@@ -242,6 +257,10 @@
   the interpolant from both sides between and beyond the nodes, and the filter now holds it there.
   The order ladder no longer stops at a rounding bound that this makes obsolete: it stops where the
   next order does not fit in memory, and reports the rank's growth as unresolved.
+
+- **An event-history fit takes a third less time.** The filter reads all grid points of a node in one
+  batch, from one table of basis values, instead of building a table for each. A fit of 120 people
+  with 704 events takes 80 s instead of 120 s on seven threads, and saves the same model to the byte.
 
 - **An event-history model with two latent factors on one mark gets the right likelihood**
   (gam#4594). Such a mark pins the factors through their weighted sum only, so their joint law is
@@ -360,7 +379,7 @@
   certificate resolves, whether it rises or falls further along. A search that landed or started
   there was certified there. `y ~ s(x)` on 100,000 rows stopped 396 above the minimum, and
   `duchon(x, k=30)` and `duchon(x, centers=50)` lost the linear trend in 13 of 16 simulated data
-  sets, and `y ~ x` lost a real slope in 8 of 30 simulated Poisson data sets (gam#4572). The
+  sets, and `y ~ x` lost a real slope in 8 of 30 simulated Poisson data sets. The
   certificate now follows the criterion both ways along every smoothing parameter whose
   slope and curvature show no minimum, all of them together, and a lower value starts the search
   again from there. A smoothing parameter whose optimum is infinite stays certified. Where the
@@ -370,6 +389,9 @@
   again; it found nothing lower there. A default basis is enlarged only from a fit whose
   certificate bounds its error, and more fits have that bound now: `y ~ s(x)` on 100,000 rows took
   4 and 45 s instead of 1 (one run each), with an RMSE of 0.013 and 0.009 instead of 0.073 and 0.071.
+  A simulated time-to-event fit of 2,000 people takes about 12 s instead of about 6, because it used
+  to stop short of its optimum. With 20,000 people it takes 351 s. An earlier version of this change
+  took 20 and 543 s; the certificate now stops following the criterion as soon as a slope shows.
 
 - **A fit whose smoothing search gets stuck says what stopped it.** When the criterion had no value
   at the points the search tried next, for example because the inner solve found no mode there, the
