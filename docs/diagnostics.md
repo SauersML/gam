@@ -90,7 +90,11 @@ slope or an increasing link: the score leaves out what the constraint rules out,
 it can't be compared with another model's. `compare_models` works for those fits.
 
 `summary().convergence` describes the optimizer. It says nothing about whether
-the family or the formula is right.
+the family or the formula is right. If `certified` is `False`, numerical error leaves
+the smoothing criterion known only to `outer["criterion_error"]`, which is above 0.5. The
+smoothing parameters may then be off, and with them the fitted effects, their effective
+degrees of freedom and their standard errors. The fit also raises a warning that says so.
+If `criterion_error` is `None`, the search states no such error, and nothing checked it.
 
 ## A report to share
 

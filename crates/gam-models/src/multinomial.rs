@@ -1630,6 +1630,7 @@ impl MultinomialSavedModel {
                 ),
             },
         ];
+        lines.extend(self.inference_notes.iter().map(|note| format!("  note: {note}")));
         // Coefficients are row-major `(P, K-1)`, so column `a` is every `m`-th
         // entry starting at `a`.
         let mut lambda_offset = 0;
@@ -3326,7 +3327,11 @@ pub fn fit_penalized_multinomial_formula(
 
     Ok(MultinomialSavedModel {
         formula: formula.to_string(),
-        inference_notes: automatic.notes,
+        inference_notes: automatic
+            .notes
+            .into_iter()
+            .chain(fit.convergence_evidence().unsound_criterion_note())
+            .collect(),
         class_levels: class_levels.clone(),
         reference_class_index: class_levels.len() - 1,
         resolved_termspec: spec,

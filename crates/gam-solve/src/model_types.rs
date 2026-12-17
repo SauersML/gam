@@ -158,7 +158,7 @@ pub use result_types::{
     FittedLinkState, IdentifiedCoefficientSubspace, IdentifiedRankConstancy,
     InferenceCovarianceMode, FaceProbe, FaceSearch, FaceValue,
     NewtonPolishRail, NewtonPolishRecord,
-    CriterionErrorBound, OuterCriterionCertificate,
+    CriterionErrorBound, LARGEST_SOUND_CRITERION_ERROR, OuterCriterionCertificate,
     FacePositivityRoute, RailFaceKind,
     OuterHessianAbsence, OuterStationarityCertificate, OuterWarmStartRecord, RailCoordinate,
     RailTailEvidence,

@@ -1,5 +1,12 @@
 ## Unreleased
 
+- **A fit says when its smoothing parameters are not certified.** Where numerical error leaves the
+  smoothing criterion known only roughly, a search that stops does not show that it found the
+  minimum. Such a fit was called certified, and only the log named the error. Above 0.5, `gam fit`
+  and the report now say "NOT certified", the fit prints a note (in Python, a warning), and
+  `summary().convergence["certified"]` is `False`. `convergence["outer"]["criterion_error"]` holds
+  the error. The fixed-point search and models saved before this was stored state none; their summary
+  and report say so. No fit is refused by this, and no number of a fit changes.
 - **Latent survival models no longer condition on surviving the first instant.** A row without
   delayed entry enters at time 0. The latent and latent-binary models read that as an entry at 1e-9
   and conditioned on surviving until then, which costs nothing at ordinary shapes but most of the

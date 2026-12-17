@@ -836,6 +836,11 @@ impl std::fmt::Display for CurvatureAdmissibility {
     }
 }
 
+/// The largest error of a criterion value at which its smoothing parameters still count as
+/// found. The criterion is a negative log density of them: one standard deviation of one of them
+/// away from the optimum it is higher by one half, so a value known no better places none of them.
+pub const LARGEST_SOUND_CRITERION_ERROR: f64 = 0.5;
+
 /// Analytic optimality certificate at the returned optimum (#934), from the analytic objective
 /// alone: whether the KKT-projected stationarity equation vanishes here
 /// ([`Self::is_stationary`]), whether the outer curvature is admissible for a minimum
@@ -945,6 +950,21 @@ pub struct NewtonPolishRail {
 }
 
 impl OuterCriterionCertificate {
+    /// The criterion's error at the returned point, where it is above
+    /// [`LARGEST_SOUND_CRITERION_ERROR`]. That the search stopped there does not show that this is
+    /// the minimum.
+    pub fn unsound_criterion_error(&self) -> Option<f64> {
+        self.value_band.filter(|&error| error > LARGEST_SOUND_CRITERION_ERROR)
+    }
+
+    /// Whether the smoothing parameters are certified: the one verdict that every result reads.
+    /// [`Self::certifies`] decides whether there is a fit at all, and it admits a point that is
+    /// stationary up to the criterion's own error. Here that error has to be small enough to
+    /// place the point.
+    pub fn certifies_smoothing(&self) -> bool {
+        self.certifies() && self.unsound_criterion_error().is_none()
+    }
+
     /// First-order (KKT) stationarity: the projected analytic gradient or
     /// root-equivalent fixed-point residual clears its declared bound.
     pub fn is_stationary(&self) -> bool {
@@ -1073,9 +1093,12 @@ impl OuterCriterionCertificate {
     }
 
     /// Whether every audited fact is clean (stationary, PSD-or-untracked
-    /// curvature, no railed smoothing coordinate) — the report-level verdict.
+    /// curvature, no railed smoothing coordinate, a criterion resolved well
+    /// enough to place them) — the report-level verdict.
     pub fn is_clean(&self) -> bool {
-        self.certifies() && self.curvature.psd() != Some(false) && self.lambdas_railed.is_empty()
+        self.certifies_smoothing()
+            && self.curvature.psd() != Some(false)
+            && self.lambdas_railed.is_empty()
     }
 
     /// One-line human-readable rendering for logs and reports.
@@ -1370,6 +1393,36 @@ impl FitConvergenceEvidence {
             FitOuterConvergenceEvidence::Fixed => None,
             FitOuterConvergenceEvidence::Analytic(certificate) => Some(certificate),
         }
+    }
+
+    fn unsound_criterion_error(&self) -> Option<f64> {
+        self.outer_certificate().and_then(OuterCriterionCertificate::unsound_criterion_error)
+    }
+
+    /// Whether the fit is certified. One that chose no smoothing parameter has nothing more to
+    /// show than its coefficients, and those had to converge.
+    pub fn certified(&self) -> bool {
+        self.outer_certificate().is_none_or(OuterCriterionCertificate::certifies_smoothing)
+    }
+
+    /// How the fit ended, for one line of a report: the status of the coefficient fit, unless
+    /// the smoothing parameters are not certified.
+    pub fn status(&self) -> &'static str {
+        if self.certified() { self.inner_status.label() } else { "NOT certified" }
+    }
+
+    /// What the reader of a fit has to know when its criterion is not resolved well enough to
+    /// place the smoothing parameters. `None` for every other fit.
+    pub fn unsound_criterion_note(&self) -> Option<String> {
+        self.unsound_criterion_error().map(|error| {
+            format!(
+                "The smoothing parameters of this fit are not certified: numerical error leaves \
+                 its smoothing criterion known only to ±{error:.3}, and above \
+                 {LARGEST_SOUND_CRITERION_ERROR} that is too coarse to place them. They may be \
+                 off, and with them the fitted effects, their effective degrees of freedom and \
+                 their standard errors. The fit is returned where its search stopped."
+            )
+        })
     }
 }
 

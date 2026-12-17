@@ -2715,6 +2715,8 @@ fn assemble(
     let centring = if family.reference.is_some() {
         Some(family.refresh_normaliser(&fit.block_states)?)
     } else { None };
+    let mut inference_notes = spec.inference_notes.clone();
+    inference_notes.advisories.extend(fit.convergence_evidence().unsound_criterion_note());
     Ok(EventHistoryFit {
         nodes,
         family,
@@ -2741,7 +2743,7 @@ fn assemble(
         reference_refinements: Vec::new(),
         centring,
         reference_certificate: None,
-        inference_notes: spec.inference_notes.clone(),
+        inference_notes,
     })
 }
 

@@ -9,8 +9,9 @@
 //! it; nothing prints a stand-in number.
 
 use crate::inference::saved_summary::{SummaryConvergence, SummaryPayload};
-use crate::report::{criterion_row, format_significant};
+use crate::report::{CRITERION_ERROR_NOT_STATED, criterion_row, format_significant};
 use gam_solve::estimate::ParametricTest;
+use gam_solve::model_types::LARGEST_SOUND_CRITERION_ERROR;
 use std::fmt::Write as _;
 
 /// The legend for the significance stars beside each p-value.
@@ -314,10 +315,14 @@ fn significance_stars(p: Option<f64>) -> &'static str {
 }
 
 fn convergence_text(convergence: &SummaryConvergence) -> String {
-    let verdict = if convergence.certified {
-        "certified"
-    } else {
-        "NOT certified"
+    let error = convergence.outer.as_ref().and_then(|outer| outer.criterion_error);
+    let verdict = match (convergence.certified, error) {
+        (true, _) => "certified".to_string(),
+        (false, Some(error)) if error > LARGEST_SOUND_CRITERION_ERROR => format!(
+            "NOT certified: the smoothing criterion is known only to ±{}",
+            format_significant(error)
+        ),
+        _ => "NOT certified".to_string(),
     };
     let mut text = format!(
         "{verdict}; inner P-IRLS: {} after {} iterations; {} outer iterations; \
@@ -339,6 +344,10 @@ fn convergence_text(convergence: &SummaryConvergence) -> String {
                 format_significant(outer.stationarity_bound),
             )
             .expect("writing to a String cannot fail");
+            if outer.criterion_error.is_none() {
+                write!(text, "; {CRITERION_ERROR_NOT_STATED}")
+                    .expect("writing to a String cannot fail");
+            }
             if let Some(psd) = outer.hessian_psd {
                 text.push_str(if psd {
                     "; Hessian positive semidefinite"
@@ -460,6 +469,7 @@ mod tests {
                     gradient_norm: 2e-9,
                     projected_gradient_norm: 1.5e-9,
                     stationarity_bound: 1e-6,
+                    criterion_error: Some(3e-7),
                     hessian_psd: Some(true),
                     lambdas_railed: Vec::new(),
                 }),
@@ -509,6 +519,14 @@ Coefficient covariance: smoothing-corrected
 Convergence: certified; inner P-IRLS: Converged after 5 iterations; 7 outer iterations; whole fit: 23 criterion evaluations, 19 inner solves; analytic_gradient stationarity: projected gradient 1.5e-09 <= bound 1e-06; Hessian positive semidefinite
 ";
         assert_eq!(render_summary_text(&fixed_small_model()), golden);
+    }
+
+    #[test]
+    fn a_small_error_of_the_criterion_is_not_blamed_for_a_missing_certificate() {
+        let mut summary = fixed_small_model();
+        summary.convergence.as_mut().expect("a search").certified = false;
+        let text = render_summary_text(&summary);
+        assert!(text.contains("Convergence: NOT certified; inner"), "{text}");
     }
 
     #[test]
