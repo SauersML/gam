@@ -1638,16 +1638,16 @@ fn royston_parmar_posterior_mean_integrates_the_cone_truncated_law_3575() {
     }
 }
 
-/// `count` scores `1 + 2g` whose standard scores `g` are the normal quantiles of a regular grid, in
-/// an order unrelated to the rows.
-fn regular_scores(count: usize) -> Vec<f64> {
+/// `count` scores `mean + sd·g` whose standard scores `g` are the normal quantiles of a regular grid,
+/// in an order unrelated to the rows.
+fn regular_scores(count: usize, mean: f64, sd: f64) -> Vec<f64> {
     (0..count)
         .map(|row| {
             let rank = (row * 89) % count;
             let quantile = gam_math::probability::standard_normal_quantile(
                 (rank as f64 + 0.5) / count as f64,
             );
-            1.0 + 2.0 * quantile.expect("a normal quantile")
+            mean + sd * quantile.expect("a normal quantile")
         })
         .collect()
 }
@@ -1663,12 +1663,14 @@ fn text_record(values: &[f64]) -> csv::StringRecord {
 #[test]
 fn marginal_slope_rows_and_predictions_read_the_fitted_index() {
     let mut rng = Lcg3038(0x3477);
-    let scores = regular_scores(300);
+    // Close enough to the standard normal for the fit to take that law, and off it by a factor.
+    let (mean, sd) = (0.05, 1.05);
+    let scores = regular_scores(300, mean, sd);
     let records = scores
         .iter()
         .map(|&z| {
             let (x, offset) = (rng.normal(), 0.2 * rng.normal());
-            let (slope, score) = (0.4 + 2.0 * offset, (z - 1.0) / 2.0);
+            let (slope, score) = (0.4 + sd * offset, (z - mean) / sd);
             // `Φ(−η(T))` is uniform at the event, with `q = log t − 0.3x`.
             let index = (rng.normal() - slope * score) / (1.0 + slope * slope).sqrt();
             let (event, censor) = ((index + 0.3 * x).exp(), (2.0 * rng.unit()).exp());
@@ -1715,7 +1717,7 @@ fn marginal_slope_rows_and_predictions_read_the_fitted_index() {
         panic!("a marginal-slope model has marginal-slope rows");
     };
     let scale = model.latent_z_normalization.expect("score normalization");
-    assert!((scale.sd - 2.0).abs() < 0.1 && (scale.mean - 1.0).abs() < 0.1, "{scale:?}");
+    assert!((scale.sd - sd).abs() < 0.01 && (scale.mean - mean).abs() < 1e-9, "{scale:?}");
     let baseline = model.baseline_slope.expect("slope baseline");
     let fit = saved_fit_result(&model).expect("saved fit");
     let predicted = predict_survival(request, InferenceCovarianceMode::Conditional)
@@ -1745,7 +1747,7 @@ fn marginal_slope_rows_and_predictions_read_the_fitted_index() {
 fn marginal_slope_posterior_mean_integrates_the_cone_truncated_law() {
     // Events early and late, with subjects censored across the gap between them.
     let mut rng = Lcg3038(0x2765);
-    let records = regular_scores(300)
+    let records = regular_scores(300, 1.0, 2.0)
         .into_iter()
         .map(|z| {
             let early = rng.normal() < -0.3 * (z - 1.0);

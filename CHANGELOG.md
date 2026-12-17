@@ -1,5 +1,14 @@
 ## Unreleased
 
+- **One row the data say little about no longer stops a prediction.** A curved-link model refused every
+  prediction as soon as the linear predictor of one training row had a posterior standard deviation
+  above 8, as in a group without events. Such a row now has no posterior mean and no band: they are
+  NaN, `mean_plugin` and the linear predictor stay, and every other row is predicted. Python warns
+  with `GamInferenceWarning` and keeps the reason in the table's `missing_mean_note`; `gam predict`
+  prints it as a note. Only a fit in which every row is like that is still refused.
+- **A complementary log-log model with few events predicts.** The search for the posterior's centre
+  ended with "saturated Bernoulli row inconsistent with response" where a row without an event could
+  have a probability that rounds to one. It now reads the slope of the log likelihood itself.
 - **A prediction refuses a matrix that is no covariance.** A negative variance of a coefficient was set
   to zero before the matrix was checked, so a row along that coefficient was predicted without any
   uncertainty. The check now reads the matrix as it was saved.
@@ -1451,10 +1460,10 @@
   - Single predictions do not come closer to the true risk. In the same fits the 95% bands cover it in
     90% of the rows, where they covered it in 93%, and the log loss rises by 0.003.
   - With one or two events the data may say too little for a mean: a linear predictor with a posterior
-    standard deviation above 8 would be known to no better than a factor of 3000 either way. The
-    prediction then refuses and names the events, as in "no posterior mean can be computed from 1
-    event in 50 rows". One such model had predicted 7e37 events. The fit itself and its summary are
-    still available.
+    standard deviation above 8 would be known to no better than a factor of 3000 either way. Where
+    every row is like that, the prediction refuses and names the events, as in "no posterior mean can
+    be computed from 1 event in 50 rows". One such model had predicted 7e37 events. The fit itself
+    and its summary are still available.
   - Fits with inequality constraints or with the Firth penalty still average around the fitted
     coefficients. Saved models have to be fitted again.
 

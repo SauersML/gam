@@ -24,8 +24,8 @@ use gam_models::survival::construction::SurvivalLikelihoodMode;
 use gam_models::survival::predict::{
     require_saved_survival_likelihood_mode, saved_fit_result,
 };
-use gam_problem::LinkFunction;
-use gam_solve::model_types::UnifiedFitResult;
+use gam_problem::{EtaFeasibility, LinkFunction};
+use gam_solve::model_types::{PosteriorCenter, UnifiedFitResult};
 use gam_solve::residual_cascade::ResidualCascadeFit;
 use ndarray::{Array1, s};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
@@ -95,6 +95,8 @@ pub struct Prediction {
     /// What the posterior-mean point is conditional on when the fit withheld its covariance
     /// (gam#2985).
     pub point_note: Option<String>,
+    /// How many rows have no posterior mean, and why. Their point and bands are not a number.
+    pub missing_mean_note: Option<String>,
     /// How a band that is not the posterior's was built.
     pub interval_method: Option<String>,
 }
@@ -105,6 +107,21 @@ impl Prediction {
             .iter()
             .find(|(key, _)| key == name)
             .map(|(_, values)| values.as_slice())
+    }
+
+    /// Notes the rows whose `point` is not a number.
+    fn with_missing_means_noted(mut self, point: &str) -> Self {
+        let values = self.column(point).unwrap_or_default();
+        let (missing, rows) = (values.iter().filter(|value| value.is_nan()).count(), values.len());
+        if missing > 0 {
+            self.missing_mean_note = Some(format!(
+                "{missing} of {rows} rows {} no posterior mean: the training data say so little about \
+                 them that the linear predictor has a posterior standard deviation above {}",
+                if missing == 1 { "has" } else { "have" },
+                PosteriorCenter::widest_averaged(EtaFeasibility::Unrestricted)
+            ));
+        }
+        self
     }
 
     /// Appends the rows of `next`, which publishes the same columns.
@@ -218,6 +235,7 @@ pub fn predict_table(
         in_row_chunks(rows, chunk, |rows| pass.predict(rows))
     })
     .map_err(|error| format!("prediction failed: {error}"))?
+    .map(|prediction| prediction.with_missing_means_noted(model.prediction_point_column()))
 }
 
 fn transformation_normal_rows(
@@ -467,7 +485,7 @@ impl RowPass<'_> {
             point_note: prediction
                 .point_covariance
                 .and_then(|_| point_covariance_note(self.fit)),
-            interval_method: None,
+            ..Prediction::default()
         })
     }
 }
@@ -543,15 +561,27 @@ fn residual_cascade_prediction(
             .collect(),
         point_covariance: None,
         uncertainty_covariance: options.level.map(|_| InferenceCovarianceMode::Conditional),
-        point_note: None,
-        interval_method: None,
+        ..Prediction::default()
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::chunk_rows;
+    use super::{Prediction, chunk_rows};
     use gam_runtime::resource::ResourcePolicy;
+
+    #[test]
+    fn a_missing_mean_is_noted_and_a_whole_column_is_not() {
+        let note = |mean: Vec<f64>| {
+            let columns = vec![("posterior_mean".to_string(), mean)];
+            Prediction { columns, ..Prediction::default() }
+                .with_missing_means_noted("posterior_mean")
+                .missing_mean_note
+        };
+        assert_eq!(note(vec![0.2, 0.3]), None);
+        let found = note(vec![0.2, f64::NAN, 0.3]).expect("a note");
+        assert!(found.starts_with("1 of 3 rows has no posterior mean"), "{found}");
+    }
 
     /// A dense chunk of a wide design is no larger than one of a narrow design.
     #[test]

@@ -2034,6 +2034,22 @@ pub enum PosteriorCenter {
     NotFound(String),
 }
 
+impl PosteriorCenter {
+    /// The largest posterior standard deviation of a linear predictor whose mean is averaged, in the
+    /// predictor's own units: a mean known to no better than a factor `e⁸ ≈ 3000` either way is not
+    /// known. The centre is not sought along such a predictor, so a row that is wider has no
+    /// posterior mean, whatever the others have. Beside a wall at zero the predictor is measured in
+    /// the response's units and its law ends at the wall, so there every width is averaged.
+    pub fn widest_averaged(feasibility: gam_problem::EtaFeasibility) -> f64 {
+        match feasibility {
+            gam_problem::EtaFeasibility::Unrestricted => 8.0,
+            gam_problem::EtaFeasibility::Positive | gam_problem::EtaFeasibility::Negative => {
+                f64::INFINITY
+            }
+        }
+    }
+}
+
 /// Post-fit artifacts needed by downstream diagnostics/inference without
 /// re-running PIRLS.
 #[derive(Clone, Default, Serialize, Deserialize)]

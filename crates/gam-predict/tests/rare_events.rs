@@ -1,9 +1,11 @@
 //! Under a canonical link the averaged predictions of the training rows add up to the events that were
 //! seen, as the plug-in ones do. Averaged over a normal at the mode of a skewed posterior they
-//! came to half as many again with five events, and to 1e37 with one. A posterior that has no
-//! centre for a normal to stand on is refused, and the refusal names the events.
+//! came to half as many again with five events, and to 1e37 with one. A row whose predictor is hardly
+//! known is refused alone; a fit in which every row is like that is refused, and the refusal names
+//! the events.
 
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
+use gam_linalg::matrix::DesignMatrix;
 use gam_models::fit_orchestration::{FitConfig, FitResult, StandardFitResult, fit_from_formula};
 use gam_predict::{
     BandRequest, InferenceCovarianceMode, PosteriorPrediction, RowTerms, predict_gam_posterior,
@@ -39,7 +41,13 @@ fn fitted(family: &str, rows: usize, events: &[usize]) -> Result<StandardFitResu
 }
 
 fn predicted(model: &StandardFitResult) -> Result<PosteriorPrediction, EstimationError> {
-    let design = model.design.design.clone();
+    predicted_at(model, model.design.design.clone())
+}
+
+fn predicted_at(
+    model: &StandardFitResult,
+    design: DesignMatrix,
+) -> Result<PosteriorPrediction, EstimationError> {
     let offset = Array1::zeros(design.nrows());
     let family = model.fit.likelihood_family.clone().expect("the fit names its family");
     let request = BandRequest {
@@ -85,8 +93,15 @@ fn a_fit_of_one_or_two_events_adds_up_or_is_refused() {
             let count = events.len();
             match predicted(&model) {
                 Ok(found) => {
-                    let total = found.mean.sum() / count as f64;
-                    assert!((total - 1.0).abs() < 1e-2, "{family}, {rows} rows, {count}: {total}");
+                    // A row without a mean entered the centre by its score at the coefficients.
+                    let total: f64 = found
+                        .mean
+                        .iter()
+                        .zip(&found.mean_plugin)
+                        .map(|(&mean, &plugin)| if mean.is_nan() { plugin } else { mean })
+                        .sum();
+                    let share = total / count as f64;
+                    assert!((share - 1.0).abs() < 1e-2, "{family}, {rows} rows, {count}: {share}");
                 }
                 Err(error) => {
                     let noun = if count == 1 { "event" } else { "events" };
@@ -99,6 +114,39 @@ fn a_fit_of_one_or_two_events_adds_up_or_is_refused() {
     }
     eprintln!("[rare events] of 8, {unfitted} not fitted and {refused} without a posterior mean");
     assert!(unfitted < 4, "no Poisson fit is left");
+}
+
+/// One row far outside the data has a predictor of standard deviation 40. It has no mean and no
+/// band, and every other row keeps its own.
+#[test]
+fn a_row_that_is_hardly_known_is_refused_alone() {
+    for family in ["binomial", "poisson"] {
+        let model = fitted(family, 300, &[40, 130, 170, 220, 285]).expect("a fit");
+        let known = predicted(&model).expect("every row has a mean");
+        assert!(known.mean.iter().all(|mean| mean.is_finite()), "{family}");
+        let known_band = known.credible.expect("its band");
+        let (far, spread) = (7, known_band.eta_standard_error[7]);
+        let mut design = model.design.design.to_dense();
+        design.row_mut(far).mapv_inplace(|value| value * 40.0 / spread);
+        let found = predicted_at(&model, design.into()).expect("the other rows have a mean");
+        let band = found.credible.expect("its band");
+        assert!((band.eta_standard_error[far] / 40.0 - 1.0).abs() < 1e-8, "{family}");
+        assert!(found.mean_plugin[far].is_finite(), "{family}");
+        for values in [&found.mean, &band.standard_error, &band.lower, &band.upper] {
+            assert!(values[far].is_nan(), "{family}: {}", values[far]);
+        }
+        for (values, wanted) in [
+            (&found.mean, &known.mean),
+            (&band.eta_standard_error, &known_band.eta_standard_error),
+            (&band.lower, &known_band.lower),
+            (&band.upper, &known_band.upper),
+        ] {
+            for row in (0..300).filter(|&row| row != far) {
+                let error = (values[row] - wanted[row]).abs();
+                assert!(error <= 1e-9 * wanted[row].abs(), "{family}, row {row}: {error:e}");
+            }
+        }
+    }
 }
 
 #[test]

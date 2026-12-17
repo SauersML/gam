@@ -23,10 +23,6 @@ use gam_problem::EtaFeasibility;
 /// A step this short against the posterior's own spread ends the iteration.
 const SETTLED: f64 = 1e-3;
 
-/// The widest linear predictor averaged over, in its own units: a mean known to no better than a
-/// factor `e⁸ ≈ 3000` either way is not known.
-const WIDEST: f64 = 8.0;
-
 /// Where the posterior of an unconstrained fit with a curved mean is centred, `conditional` its
 /// covariance where the fit formed one.
 pub(super) fn posterior_center(
@@ -38,16 +34,7 @@ pub(super) fn posterior_center(
     let state = fit.state;
     let found = row_spreads(fit, factors, conditional, covariance_scale)
         .map_err(|error| error.to_string())
-        .and_then(|spread| {
-            let widest = spread.iter().copied().fold(0.0, f64::max);
-            if !(widest <= WIDEST) {
-                return Err(format!(
-                    "the linear predictor of a training row has a posterior standard deviation of \
-                     {widest:.3}"
-                ));
-            }
-            shift_from_mode(fit, factors, spread, covariance_scale)
-        });
+        .and_then(|spread| shift_from_mode(fit, factors, spread, covariance_scale));
     match found {
         Ok(shift) => PosteriorCenter::Shifted(shift),
         Err(reason) => PosteriorCenter::NotFound(format!(
@@ -121,15 +108,24 @@ fn shift_from_mode(
     let (x, qs) = (state.x(), &pirls.reparam_result.qs);
     let root = &pirls.reparam_result.e_transformed;
     let link = state.runtime_inverse_link();
+    let phi = pirls::fixed_glm_dispersion(&pirls.likelihood).map_err(|error| error.to_string())?;
+    // The slope of the log likelihood itself: a working response divides by a variance that
+    // underflows in the tails, where a node of a wide row lies.
     let score = |eta: &Array1<f64>| {
-        let (weights, response) =
-            pirls::working_rows(state.y, eta, state.weights, &pirls.likelihood, &link)?;
-        Ok(weights * (response - eta))
+        let rows = pirls::deviance_eta_rows_with_log_measure_scale(
+            state.y,
+            eta,
+            &pirls.likelihood,
+            &link,
+            state.weights,
+            -phi.ln(),
+        )?;
+        Ok(rows.into_iter().map(|row| -row.eta_score).collect::<Array1<f64>>())
     };
     let mode = pirls.final_eta.to_owned();
     // The mode's own gradient is zero, so only the change of each score enters.
     let at_mode = score(&mode).map_err(|error: EstimationError| error.to_string())?;
-    let law = RowLaw::new(spread, pirls.likelihood.spec.eta_feasibility());
+    let law = RowLaw::new(spread, pirls.likelihood.spec.eta_feasibility())?;
     let shift = shift_to_center(
         qs.ncols(),
         |shift| {
@@ -217,22 +213,37 @@ struct RowLaw {
 impl RowLaw {
     /// The trapezoidal rule. Nodes a standard deviation apart give a smooth average eight digits.
     /// A mean bends over one or two units of `η`, which the nodes of a wide row must resolve, and
-    /// a wall cuts the law off within a standard deviation.
-    fn new(spread: Array1<f64>, feasibility: EtaFeasibility) -> Self {
-        let widest = spread.iter().copied().fold(0.0, f64::max);
-        let finest = match feasibility {
-            EtaFeasibility::Unrestricted => 1.0,
-            EtaFeasibility::Positive | EtaFeasibility::Negative => 0.25,
+    /// under `e^η` the mass moves out by the spread itself. A wall cuts the law off within a standard
+    /// deviation, the unit in which a mean bends beside it.
+    ///
+    /// A row wider than [`PosteriorCenter::widest_averaged`] enters by its score at the centre
+    /// itself, as it does at the mode. Its data say next to nothing about the coefficients it shares
+    /// with the others, so their centre stays where it is without it.
+    fn new(mut spread: Array1<f64>, feasibility: EtaFeasibility) -> Result<Self, String> {
+        let limit = PosteriorCenter::widest_averaged(feasibility);
+        let (mut widest, mut refused) = (0.0_f64, false);
+        for spread in &mut spread {
+            if *spread > limit {
+                (*spread, refused) = (0.0, true);
+            }
+            widest = widest.max(*spread);
+        }
+        if refused && widest == 0.0 {
+            return Err(format!(
+                "the linear predictor of every training row has a posterior standard deviation \
+                 above {limit}"
+            ));
+        }
+        let (step, reach) = match feasibility {
+            EtaFeasibility::Unrestricted => (f64::min(1.0, 1.5 / widest), 4.5 + widest),
+            EtaFeasibility::Positive | EtaFeasibility::Negative => (0.25, 5.5),
         };
-        let step = f64::min(finest, 1.5 / widest);
-        // Under `e^η` the mass moves out by the spread itself.
-        let side = ((4.5 + widest) / step).ceil() as i32;
-        Self {
+        Ok(Self {
             spread,
             feasibility,
             step,
-            side,
-        }
+            side: (reach / step).ceil() as i32,
+        })
     }
 
     /// `E[value(η)]` at every row.
@@ -302,7 +313,8 @@ mod tests {
             } else {
                 (f64::ln(mean), 1.0 / (rows * mean))
             };
-            let law = RowLaw::new(row(variance.sqrt()), EtaFeasibility::Unrestricted);
+            let law =
+                RowLaw::new(row(variance.sqrt()), EtaFeasibility::Unrestricted).expect("a law");
             let averaged = |shift: f64| {
                 law.average(&row(mode + shift), |eta| Ok(eta.mapv(inverse_link)))
                     .expect("an average")[0]
@@ -333,14 +345,11 @@ mod tests {
         assert!(reason.contains("no maximum"), "{reason}");
     }
 
-    /// Two levels around a free intercept, 2 events in 100 rows and none in 5, under a normal prior of
-    /// deviation 5 on each. At the mode the level without events averages 266, at the centre 0.039,
-    /// and its first step is thousands of spreads long.
-    #[test]
-    fn a_level_without_events_has_a_centre_beside_one_with_events() {
+    /// Poisson counts of two levels around a free intercept, `events` in `rows`, under a normal prior
+    /// of precision `prior` on each coefficient: the spreads at the mode, and the averaged means there
+    /// and at the centre.
+    fn level_means([rows, events, prior]: [Array1<f64>; 3]) -> [Array1<f64>; 3] {
         let x = array![[1.0, 1.0, 0.0], [1.0, 0.0, 1.0]];
-        let (rows, events) = (array![100.0, 5.0], array![2.0, 0.0]);
-        let prior = array![0.0, 0.04, 0.04];
         let slope = |at: &Array1<f64>, mean: &Array1<f64>| {
             x.t().dot(&(&events - &(&rows * mean))) - &prior * at
         };
@@ -356,7 +365,8 @@ mod tests {
                 .solve_mat(&Array2::eye(3));
             mode = &mode + &covariance.dot(&slope(&mode, &mean));
         }
-        let law = RowLaw::new(x.dot(&covariance).dot(&x.t()).diag().mapv(f64::sqrt), EtaFeasibility::Unrestricted);
+        let spread = x.dot(&covariance).dot(&x.t()).diag().mapv(f64::sqrt);
+        let law = RowLaw::new(spread.clone(), EtaFeasibility::Unrestricted).expect("a law");
         let averaged = |shift: &Array1<f64>| {
             law.average(&x.dot(&(&mode + shift)), |eta| Ok(eta.mapv(f64::exp)))
         };
@@ -366,12 +376,36 @@ mod tests {
             |gradient| Ok(covariance.dot(gradient)),
         )
         .expect("a centre");
-        let at_mode = averaged(&Array1::zeros(3)).expect("an average");
+        let [at_mode, found] =
+            [Array1::zeros(3), shift].map(|shift| averaged(&shift).expect("an average"));
+        [spread, at_mode, found]
+    }
+
+    /// 2 events in 100 rows and none in 5, under a prior of deviation 5 on each level. At the mode the
+    /// level without events averages 266, at the centre 0.039, and its first step is thousands of
+    /// spreads long.
+    #[test]
+    fn a_level_without_events_has_a_centre_beside_one_with_events() {
+        let [_, at_mode, found] =
+            level_means([array![100.0, 5.0], array![2.0, 0.0], array![0.0, 0.04, 0.04]]);
         assert!(at_mode[1] > 100.0, "{at_mode}");
-        let found = averaged(&shift).expect("an average");
         for (found, wanted) in found.iter().zip([0.01804, 0.0391]) {
             assert!((found / wanted - 1.0).abs() < 1e-2, "{found} against {wanted}");
         }
+    }
+
+    /// The same level under a prior of deviation 100 says nothing, and the other one keeps its mean.
+    /// A law in which every row is that wide is refused.
+    #[test]
+    fn a_level_that_says_nothing_leaves_the_others_their_centre() {
+        let [spread, _, found] =
+            level_means([array![100.0, 5.0], array![2.0, 0.0], array![0.0, 0.04, 1e-4]]);
+        assert!(spread[1] > 8.0 && spread[0] < 1.0, "{spread}");
+        assert!((found[0] / 0.02 - 1.0).abs() < 1e-2, "{found}");
+        let reason = RowLaw::new(array![0.0, 9.0], EtaFeasibility::Unrestricted)
+            .err()
+            .expect("no row is averaged");
+        assert!(reason.contains("every training row"), "{reason}");
     }
 
     /// Outside the domain a step is shortened, and it never ends there.
@@ -393,19 +427,21 @@ mod tests {
         let spread = array![0.0, 0.1, 1.0, 3.0];
         let center = array![0.4, -2.0, 0.3, 1.0];
         let found = RowLaw::new(spread.clone(), EtaFeasibility::Unrestricted)
+            .expect("a law")
             .average(&center, |eta| Ok(eta.mapv(f64::exp)))
             .expect("an average");
         for ((found, center), spread) in found.iter().zip(&center).zip(&spread) {
             let exact = (center + 0.5 * spread * spread).exp();
             assert!((found / exact - 1.0).abs() < 1e-5, "{found} against {exact}");
         }
-        // Beside a wall, on either side of it.
-        let spread = array![1.0, 1.0, 0.1, 0.0];
-        let center = array![0.5, 1.7, 0.9, 2.0];
+        // Beside a wall, on either side of it, and in small units.
+        let spread = array![1.0, 1.0, 0.1, 0.0, 200.0];
+        let center = array![0.5, 1.7, 0.9, 2.0, 340.0];
         for (feasibility, inward) in
             [(EtaFeasibility::Positive, 1.0), (EtaFeasibility::Negative, -1.0)]
         {
             let found = RowLaw::new(spread.clone(), feasibility)
+                .expect("a law")
                 .average(&(&center * inward), |eta| Ok(eta.mapv(|eta| inward / eta)))
                 .expect("an average");
             for ((found, &center), &spread) in found.iter().zip(&center).zip(&spread) {
