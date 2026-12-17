@@ -39,6 +39,10 @@
   covariance and says why. The conditional covariance is unaffected.
   A survival marginal-slope fit with one slope per score lacked a term in the same way. It now
   chooses its smoothing on the gradient alone.
+- **A convex smooth with many functions is no longer refused at the start.** `s(x, k=40,
+  shape=convex)` failed on 4 of 20 simulated samples of 400 rows with "EP stopped contracting after 3
+  sweeps". The iteration behind the evidence of a constrained fit had tried a shortcut, found no way
+  on from there and gave up. It now returns to where it was and goes on in smaller steps.
 - **The p-values in a fit with `noise_formula` are read from the expected information.** The test of a
   smooth read the observed curvature of the mean and the noise together. Without its penalties that
   need not be a covariance, and such a row had no p-value (`indefinite_curvature`). The mean and the

@@ -1180,6 +1180,7 @@ impl ConeLaplace {
         let mut part = gaussian_part(precision_m, gradient, &rows, &slack, &tau, &nu, 0)?;
         let mut previous_step = f64::INFINITY;
         let mut fraction = 1.0_f64;
+        let mut largest_fraction = 1.0_f64;
         let mut sweeps = 0;
         loop {
             sweeps += 1;
@@ -1198,28 +1199,38 @@ impl ConeLaplace {
             // first-order displacement to the fixed point, and `L(s + d) − L(s)` is `L`'s error at
             // `s` to second order ([`newton_probe`]). Where that is within the band `L` is computed
             // to, the sites are at the fixed point to `L`'s own resolution; otherwise the Newton step,
-            // shortened until the EP map's residual falls, carries EP toward it (gam#3257). From there
-            // only Newton steps follow: a sweep that does not contract throws back what the step
-            // gained, and the two can alternate forever.
+            // shortened until the EP map's residual falls, carries EP toward it (gam#3257), and only
+            // Newton steps follow it. Far from the fixed point they can end where no step lowers the
+            // residual. Then the sweeps go on from their own sites, since one that does not contract
+            // would throw back what the steps gained, and with a smaller largest share, so that the
+            // two cannot alternate forever.
             if !settled && !(step < previous_step) {
-                let mut stepped = false;
-                while !settled {
-                    match newton_probe(&mode_sites, &tau, &nu, &part, value, band)? {
+                let mut stepped: Option<(Array1<f64>, Array1<f64>, GaussianPart, f64, f64)> = None;
+                loop {
+                    let probe = match &stepped {
+                        Some((tau, nu, part, value, band)) => {
+                            newton_probe(&mode_sites, tau, nu, part, *value, *band)?
+                        }
+                        None => newton_probe(&mode_sites, &tau, &nu, &part, value, band)?,
+                    };
+                    match probe {
                         NewtonProbe::Settled { tau: next_tau, nu: next_nu, part: next_part, value_motion } => {
                             (tau, nu, part) = (next_tau, next_nu, next_part);
                             (value, band) = price(&part, &tau, &nu, sweeps)?;
                             band += value_motion;
                             settled = true;
+                            break;
                         }
-                        NewtonProbe::Stepped { tau: next_tau, nu: next_nu, part: next_part } => {
-                            (tau, nu, part) = (next_tau, next_nu, next_part);
-                            (value, band) = price(&part, &tau, &nu, sweeps)?;
-                            stepped = true;
+                        NewtonProbe::Stepped { tau, nu, part } => {
+                            let (value, band) = price(&part, &tau, &nu, sweeps)?;
+                            stepped = Some((tau, nu, part, value, band));
                         }
-                        NewtonProbe::Unavailable if stepped => {
-                            return Err(ConeLaplaceRefusal::NotContracting { sweeps, fraction, step });
+                        NewtonProbe::Unavailable => {
+                            if stepped.is_some() {
+                                largest_fraction = 0.5 * fraction;
+                            }
+                            break;
                         }
-                        NewtonProbe::Unavailable => break,
                     }
                 }
             }
@@ -1254,7 +1265,7 @@ impl ConeLaplace {
             // The change need not fall monotonically: on strongly correlated rows it can grow for
             // one sweep and then contract geometrically, so the share each later site takes of its
             // full update follows the sweeps ([`RecoveringDamping`]); no share moves a fixed point.
-            fraction = damping.next_fraction(fraction, step, previous_step);
+            fraction = damping.next_fraction(fraction, step, previous_step).min(largest_fraction);
             previous_step = step;
         }
     }
