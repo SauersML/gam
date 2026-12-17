@@ -1586,7 +1586,8 @@ fn cli_request_document_latent_measure_reaches_the_marginal_slope_fit_2926() {
 /// A request document's frailty must reach the survival routes, which once read the
 /// `--frailty-*` flags. The latent route refuses every frailty except
 /// HazardMultiplier before it fits, and its refusal names the kind it received. It
-/// refuses a linear baseline first, hence the Weibull one.
+/// refuses a linear baseline first, hence the Weibull one. An interval-censored
+/// response takes the same route.
 #[test]
 fn cli_request_document_frailty_reaches_the_latent_survival_route() {
     let work = Workspace::new(SURVIVAL_CSV);
@@ -1597,11 +1598,13 @@ fn cli_request_document_frailty_reaches_the_latent_survival_route() {
         let config = format!(
             r#"{{"survival_likelihood":"latent","baseline_target":"weibull","baseline_scale":15.0,"baseline_shape":1.3{frailty}}}"#
         );
-        let refusal = work
-            .fit_request("Surv(entry, exit, event) ~ x", &config)
-            .map(|_| ())
-            .expect_err("the latent route accepts only a HazardMultiplier frailty");
-        assert!(refusal.contains(expected), "{refusal}");
+        for response in ["Surv", "SurvInterval"] {
+            let refusal = work
+                .fit_request(&format!("{response}(entry, exit, event) ~ x"), &config)
+                .map(|_| ())
+                .expect_err("the latent route accepts only a HazardMultiplier frailty");
+            assert!(refusal.contains(expected), "{response}: {refusal}");
+        }
     }
 }
 
