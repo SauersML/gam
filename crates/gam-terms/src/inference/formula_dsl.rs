@@ -1677,11 +1677,6 @@ fn parse_term(raw: &str) -> Result<FormulaPart, String> {
                 }
             })
         }
-        "offset" => {
-            return Err(format!(
-                "`offset()` is not a term: an offset is an option of the fit that names a column: {raw}"
-            ));
-        }
         _ => {
             // As a column of the data, an offset would get a coefficient.
             let advice = if name == "offset" {
