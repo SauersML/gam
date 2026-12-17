@@ -12,7 +12,6 @@ const PC_DIM: usize = 5;
 const CENTERS: usize = 12;
 const DUCHON_ORDER: usize = 0;
 const DUCHON_POWER: usize = 8;
-const DUCHON_LENGTH: f64 = 1.0;
 const SIGNIFICANCE_ALPHA: f64 = 0.05;
 
 /// Writes the demo fixture CSV (response + 5 standardized PCs) and computes
@@ -99,11 +98,13 @@ fn assign_populations(pcs: &[[f64; PC_DIM]]) -> Vec<usize> {
     pop
 }
 
+/// The range is learned. With a fixed one there is nothing for `--scale-dimensions` to scale, and
+/// both arms fit the same model.
 fn formula() -> String {
     format!(
         "pgs_raw ~ duchon(pc1_std, pc2_std, pc3_std, pc4_std, pc5_std, \
          centers={CENTERS}, order={DUCHON_ORDER}, power={DUCHON_POWER}, \
-         length_scale={DUCHON_LENGTH})"
+         length_scale=auto)"
     )
 }
 
@@ -121,9 +122,11 @@ fn run_command(mut command: Command, label: &str) {
     }
 }
 
-fn run_fit_predict(workdir: &Path, tag: &str, scale_dimensions: bool, csv_in: &Path) -> Vec<f64> {
+/// Fits the model and returns the standard-normal score of each observed response. `gam predict`
+/// would return the mean of the response instead, which is on no fixed scale.
+fn run_fit_score(workdir: &Path, tag: &str, scale_dimensions: bool, csv_in: &Path) -> Vec<f64> {
     let model = workdir.join(format!("model_{tag}.json"));
-    let pred = workdir.join(format!("pred_{tag}.csv"));
+    let scores = workdir.join(format!("scores_{tag}.csv"));
     let mut fit = Command::new(gam::gam_binary!());
     fit.current_dir(env!("CARGO_MANIFEST_DIR"))
         .arg("fit")
@@ -134,33 +137,31 @@ fn run_fit_predict(workdir: &Path, tag: &str, scale_dimensions: bool, csv_in: &P
     fit.arg("--out").arg(&model).arg(csv_in).arg(formula());
     run_command(fit, &format!("fit {tag}"));
 
-    let mut predict = Command::new(gam::gam_binary!());
-    predict
+    let mut score = Command::new(gam::gam_binary!());
+    score
         .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .arg("predict")
+        .arg("transformation-score")
         .arg(&model)
         .arg(csv_in)
         .arg("--out")
-        .arg(&pred);
-    run_command(predict, &format!("predict {tag}"));
+        .arg(&scores);
+    run_command(score, &format!("transformation-score {tag}"));
 
-    read_prediction_z(&pred)
+    read_scores(&scores)
 }
 
-fn read_prediction_z(path: &Path) -> Vec<f64> {
-    let mut reader = csv::Reader::from_path(path).expect("open prediction csv");
-    let headers = reader.headers().expect("read prediction headers").clone();
-    let z_col = ["z", "z_score", "transformed", "eta", "mean"]
+fn read_scores(path: &Path) -> Vec<f64> {
+    let mut reader = csv::Reader::from_path(path).expect("open score csv");
+    let headers = reader.headers().expect("read score headers").clone();
+    let column = headers
         .iter()
-        .find_map(|name| headers.iter().position(|header| header == *name))
-        .unwrap_or_else(|| panic!("no z-like column in prediction headers: {headers:?}"));
+        .position(|header| header == "score")
+        .unwrap_or_else(|| panic!("no score column in {headers:?}"));
     reader
         .records()
         .map(|record| {
-            let record = record.expect("read prediction record");
-            record[z_col]
-                .parse::<f64>()
-                .expect("prediction value must be finite f64")
+            let record = record.expect("read score record");
+            record[column].parse::<f64>().expect("a score is a number")
         })
         .collect()
 }
@@ -303,8 +304,8 @@ fn aniso_demo_population_z_scores_are_equalized_for_iso_and_aniso() {
     let csv_path = dir.path().join("data.csv");
     let pop = write_demo_fixture(&csv_path);
 
-    let z_iso = run_fit_predict(dir.path(), "iso", false, &csv_path);
-    let z_aniso = run_fit_predict(dir.path(), "aniso", true, &csv_path);
+    let z_iso = run_fit_score(dir.path(), "iso", false, &csv_path);
+    let z_aniso = run_fit_score(dir.path(), "aniso", true, &csv_path);
 
     assert_populations_not_significantly_different("iso", &z_iso, &pop);
     assert_populations_not_significantly_different("aniso", &z_aniso, &pop);
