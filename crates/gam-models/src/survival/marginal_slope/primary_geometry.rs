@@ -34,7 +34,8 @@ pub(crate) enum CachedPartitionCells {
 
 pub(crate) struct CachedCellEntry {
     pub(crate) partition_cell: exact_kernel::DenestedPartitionCell,
-    pub(crate) state: exact_kernel::CellMomentState,
+    /// `∫ zᵏ·e^{−q} dz` over the cell. Its probability belongs to the intercept's solve.
+    pub(crate) state: exact_kernel::CellDerivativeMomentState,
     pub(crate) fixed: DenestedCellPrimaryFixedPartials,
 }
 

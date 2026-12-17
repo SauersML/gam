@@ -6,6 +6,7 @@
 //! survival_marginal_slope_speed weibull   <n> <frame>       # gam#2979
 //! survival_marginal_slope_speed intercept <n> <frame>       # gam#2928
 //! survival_marginal_slope_speed flex      <n> <frame>       # a score warp
+//! survival_marginal_slope_speed wiggles   <n> <frame>       # gam#979: score warp, link and time wiggle
 //! survival_marginal_slope_speed surface   <n> <frame> <K>   # gam#3005
 //! survival_marginal_slope_speed rare      <n> <frame> <K>   # gam#3209
 //! survival_marginal_slope_speed stall     <n> <frame> <centers> # gam#979
@@ -192,8 +193,9 @@ fn intercept(n: usize, frame: Frame) -> Result<Shape, Box<dyn Error>> {
 }
 
 /// A score warp over an effect of the score that flattens above zero: the
-/// flexible row kernel, without a time wiggle.
-fn flex(n: usize, frame: Frame) -> Result<Shape, Box<dyn Error>> {
+/// flexible row kernel, without a time wiggle. With `wiggles` a link and a time wiggle join it, the
+/// row of gam#979's survival fit at 320,000 rows.
+fn flex(n: usize, frame: Frame, wiggles: bool) -> Result<Shape, Box<dyn Error>> {
     let mut state = 0x3320_0000_5EED_0001_u64;
     let mut rows = Vec::with_capacity(n);
     for _ in 0..n {
@@ -204,10 +206,17 @@ fn flex(n: usize, frame: Frame) -> Result<Shape, Box<dyn Error>> {
         rows.push(vec![time.min(censor).clamp(1e-3, 1e3), f64::from(time <= censor), z, x]);
     }
     Ok(Shape {
-        formula: "Surv(time, event) ~ x".to_string(),
+        formula: if wiggles {
+            "Surv(time, event) ~ x + timewiggle(internal_knots=8) + linkwiggle(internal_knots=8)"
+        } else {
+            "Surv(time, event) ~ x"
+        }
+        .to_string(),
         data: encode(&names(&["time", "event", "z", "x"]), rows)?,
         config: FitConfig {
-            slope_formula: Some("1 + linkwiggle()".to_string()),
+            slope_formula: Some(
+                if wiggles { "1 + linkwiggle(internal_knots=8)" } else { "1 + linkwiggle()" }.to_string(),
+            ),
             frozen_score: true,
             time_num_internal_knots: 3,
             ..base_config(frame)
@@ -312,7 +321,7 @@ fn stall(n: usize, frame: Frame, centers: usize) -> Result<Shape, Box<dyn Error>
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let usage = "usage: survival_marginal_slope_speed \
-                 <weibull|intercept|flex|surface|rare|stall> <n> <closed|anchored|auto> [K|centers]";
+                 <weibull|intercept|flex|wiggles|surface|rare|stall> <n> <closed|anchored|auto> [K|centers]";
     let [shape, n, frame, rest @ ..] = args.as_slice() else {
         return Err(usage.into());
     };
@@ -327,7 +336,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let built = match (shape.as_str(), width) {
         ("weibull", None) => weibull(n, frame)?,
         ("intercept", None) => intercept(n, frame)?,
-        ("flex", None) => flex(n, frame)?,
+        ("flex", None) => flex(n, frame, false)?,
+        ("wiggles", None) => flex(n, frame, true)?,
         ("surface", Some(pcs)) if pcs >= 2 => surface(n, frame, pcs, COHORT)?,
         ("rare", Some(pcs)) if pcs >= 2 => surface(n, frame, pcs, RARE_EVENTS)?,
         ("stall", Some(centers)) => stall(n, frame, centers)?,

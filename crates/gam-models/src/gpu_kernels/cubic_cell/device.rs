@@ -98,7 +98,7 @@ impl CubicCellGpuBackend {
     /// Device-resident dispatcher: leaves the moments + status buffers on
     /// the GPU. Stage-4 strategy: route **both**
     /// branches through the single NVRTC kernel (NonAffineFinite on the
-    /// Gauss–Legendre ladder, AffineTail in closed form) so the
+    /// Gauss–Legendre rule, AffineTail in closed form) so the
     /// output is naturally `[n_cells, stride]` indexed by original cell
     /// index — no host-side scatter required.
     ///

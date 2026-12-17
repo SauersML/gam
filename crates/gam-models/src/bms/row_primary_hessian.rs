@@ -229,9 +229,6 @@ impl BernoulliMarginalSlopeFamily {
         let slices = block_slices(self);
         let primary = primary_slices(&slices);
         let n = self.y.len();
-        if self.effective_flex_active(block_states)? {
-            exact_kernel::reset_tail_cell_moment_cache();
-        }
         let row_contexts = (0..n)
             .into_par_iter()
             .map(|row| self.build_row_exact_context(row, block_states))

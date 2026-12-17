@@ -3648,7 +3648,7 @@ mod empirical_flex_jet_oracle_tests {
 
     /// gam#3216 (a), from PR #3374: the de-nested calibration tail charges its
     /// cell integrators' own error bounds (the bivariate-normal bound of an
-    /// affine cell, Wilkinson's γ over the terminal rule for a curved one),
+    /// affine cell, Wilkinson's γ over the cell's own rule for a curved one),
     /// and a finite law, whose terms are each a positive probability to its own
     /// relative accuracy, charges none. The kernel's bounds are pinned on one
     /// affine and one curved cell.
@@ -3672,10 +3672,8 @@ mod empirical_flex_jet_oracle_tests {
         let curved = DenestedCubicCell { left: -0.9, right: 0.8, c0: -2.5, c1: -0.35, c2: 0.2, c3: -0.05 };
         let state = evaluate_cell_moments(curved, 2).expect("curved cell");
         assert!(state.value > 0.0);
-        assert_eq!(
-            state.value_rounding,
-            accumulation_growth(TERMINAL_GL_ORDER + NON_AFFINE_VALUE_TERM_OPERATIONS) * state.value
-        );
+        let bound = |nodes: usize| accumulation_growth(nodes + NON_AFFINE_VALUE_TERM_OPERATIONS) * state.value;
+        assert!(bound(0) < state.value_rounding && state.value_rounding <= bound(TERMINAL_GL_ORDER));
 
         for is_score_warp in [true, false] {
             let fx = make_fixture(is_score_warp);

@@ -54,7 +54,7 @@ pub(crate) fn classify_cell_for_gpu(
     match branch_cell(cpu_cell) {
         // A finite affine cell takes the Gauss–Legendre branch like a curved one:
         // the affine `T_n` recurrence amplifies roundoff like `(n−1)!!` on a finite
-        // interval, and the host oracle evaluates such a cell on the ladder
+        // interval, and the host oracle evaluates such a cell by its own rule
         // (`cubic_cell_kernel::evaluate_affine_cell_state`).
         Ok(ExactCellBranch::Affine | ExactCellBranch::Quartic | ExactCellBranch::Sextic) => {
             Ok(GpuCellBranchTag::NonAffineFinite)
