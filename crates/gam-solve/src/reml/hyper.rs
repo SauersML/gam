@@ -63,7 +63,7 @@ impl TauObjects {
 /// One ψ direction's inputs at the converged mode.
 pub(super) struct TauDirection {
     x_tau: Arc<HyperDesignDerivative>,
-    pub(super) s_tau: Arc<Array2<f64>>,
+    pub(super) s_tau: Arc<PenaltyMotion>,
     /// `X_τ β̂`.
     pub(super) eta_tau: Array1<f64>,
     /// `c ⊙ X_τ β̂`, absent where the working weights do not move with `η`.
@@ -78,7 +78,7 @@ pub(super) struct TauDirection {
 /// `X_{τ_iτ_j}` and `S_{τ_iτ_j}`, each absent where it is zero.
 pub(super) struct TauSecondPartials {
     pub(super) x: Option<Arc<HyperDesignDerivative>>,
-    pub(super) s: Option<Arc<Array2<f64>>>,
+    pub(super) s: Option<Arc<PenaltyMotion>>,
 }
 
 /// What every ψ object of one evaluation reads, in the original basis.
@@ -153,8 +153,8 @@ impl TauGeometry {
         }
         g += &self.x.transpose_vector_multiply(&under_x);
         if let Some(s_ij) = second.s.as_ref() {
-            let s_beta = s_ij.dot(&self.beta);
-            a += 0.5 * self.beta.dot(&s_beta);
+            let (energy, s_beta) = s_ij.at(&self.beta);
+            a += energy;
             g += &s_beta;
         }
         if let (Some(op), Some(along_i), Some(along_j)) =
@@ -189,11 +189,13 @@ impl TauGeometry {
                 moved,
                 cross,
                 curvature: curvature.map(SignedWeightsArc::from_array),
-                dense: second.s.clone(),
+                penalty: second.s.clone(),
             })),
-            ld_s: self
-                .pld
-                .tau_hessian_component(&di.s_tau, &dj.s_tau, second.s.as_deref()),
+            ld_s: self.pld.tau_hessian_component(
+                &di.s_tau.total,
+                &dj.s_tau.total,
+                second.s.as_ref().map(|s| &s.total),
+            ),
         })
     }
 
@@ -228,7 +230,7 @@ impl TauGeometry {
                     )],
                     cross: None,
                     curvature: Some(SignedWeightsArc::from_array(under_x)),
-                    dense: None,
+                    penalty: None,
                 }))
             }))
     }
@@ -390,7 +392,6 @@ impl<'a> RemlState<'a> {
                     dir.x_tau_original.ncols()
                 );
             }
-            Self::validate_penalty_component_shapes(dir.penalty_first_components(), p, "S_tau")?;
         }
 
         let is_gaussian_identity = self.config.likelihood.spec.is_gaussian_identity();
@@ -412,7 +413,11 @@ impl<'a> RemlState<'a> {
                 let rows = firth.as_ref().map(|_| Arc::new(dir.x_tau_dense()));
                 Ok(TauDirection {
                     x_tau: Arc::new(dir.x_tau_original.clone()),
-                    s_tau: Arc::new(dir.penalty_total_at(rho, p)?),
+                    s_tau: Arc::new(PenaltyMotion::new(
+                        dir.penalty_first_components(),
+                        &lambdas,
+                        p,
+                    )?),
                     c_eta_tau: (!is_gaussian_identity).then(|| {
                         SignedWeightsArc::from_array(directional_curvature_weights(&c, &eta_tau))
                     }),
@@ -436,20 +441,9 @@ impl<'a> RemlState<'a> {
             for j in 0..hyper_dirs.len() {
                 for i in 0..=j {
                     let components = Self::get_pairwisesecond_penalty_components(hyper_dirs, i, j)?;
-                    Self::validate_penalty_component_shapes(&components, p, "S_tau_tau")?;
-                    let mut s = (!components.is_empty()).then(|| Array2::<f64>::zeros((p, p)));
-                    if let Some(s) = s.as_mut() {
-                        for component in &components {
-                            let Some(&lambda) = lambdas.get(component.penalty_index) else {
-                                crate::bail_invalid_estim!(
-                                    "penalty_index {} out of bounds for rho dimension {}",
-                                    component.penalty_index,
-                                    lambdas.len()
-                                );
-                            };
-                            component.matrix.scaled_add_to(s, lambda)?;
-                        }
-                    }
+                    let s = (!components.is_empty())
+                        .then(|| PenaltyMotion::new(&components, &lambdas, p))
+                        .transpose()?;
                     let x = hyper_dirs[i]
                         .x_tau_tau_entry_at(j)
                         .or_else(|| hyper_dirs[j].x_tau_tau_entry_at(i));
@@ -477,8 +471,8 @@ impl<'a> RemlState<'a> {
 
         let mut coords = Vec::with_capacity(hyper_dirs.len());
         for (dir, direction) in hyper_dirs.iter().zip(&geometry.directions) {
-            let s_tau_beta = direction.s_tau.dot(beta);
-            let mut a = 0.5 * beta.dot(&s_tau_beta) - geometry.score.dot(&direction.eta_tau);
+            let (energy, s_tau_beta) = direction.s_tau.at(beta);
+            let mut a = energy - geometry.score.dot(&direction.eta_tau);
             let mut g = geometry
                 .x
                 .transpose_vector_multiply(&(&*geometry.weights * &direction.eta_tau))
@@ -489,17 +483,11 @@ impl<'a> RemlState<'a> {
                 a -= op.value_slope(along);
                 g -= &op.score_slope(along);
             }
-            // `tr(S⁺S_τ)`, penalty by penalty: `W` with `WWᵀ = S⁺` is large where `S` is small.
-            let ld_s: f64 = if geometry.pld.rank() == 0 {
+            // `tr(S⁺S_τ)`: `W` with `WWᵀ = S⁺` is large where `S` is small.
+            let ld_s = if geometry.pld.rank() == 0 {
                 0.0
             } else {
-                dir.penalty_first_components()
-                    .iter()
-                    .map(|component| {
-                        lambdas[component.penalty_index]
-                            * component.matrix.trace_within(&geometry.pld.w_factor)
-                    })
-                    .sum()
+                direction.s_tau.trace_within(&geometry.pld.w_factor)
             };
             coords.push(HyperCoord {
                 a,
@@ -509,7 +497,7 @@ impl<'a> RemlState<'a> {
                     moved: vec![(Arc::clone(&direction.x_tau), Some(geometry.weights.clone()))],
                     cross: None,
                     curvature: direction.c_eta_tau.clone(),
-                    dense: Some(Arc::clone(&direction.s_tau)),
+                    penalty: Some(Arc::clone(&direction.s_tau)),
                 })),
                 ld_s,
                 b_depends_on_beta: !is_gaussian_identity,
@@ -552,7 +540,7 @@ impl<'a> RemlState<'a> {
                         ld_s: rho_geometry.pld.rho_tau_hessian_component(
                             &s_k[k],
                             lambdas[k],
-                            &rho_geometry.directions[j].s_tau,
+                            &rho_geometry.directions[j].s_tau.total,
                             partial,
                         ),
                     })

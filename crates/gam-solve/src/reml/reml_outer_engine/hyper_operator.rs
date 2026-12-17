@@ -436,7 +436,7 @@ pub(crate) struct DesignDriftOperator {
     /// `c`.
     pub(crate) curvature: Option<gam_linalg::matrix::SignedWeightsArc>,
     /// `S`.
-    pub(crate) dense: Option<Arc<Array2<f64>>>,
+    pub(crate) penalty: Option<Arc<super::super::PenaltyMotion>>,
 }
 
 impl HyperOperator for DesignDriftOperator {
@@ -477,8 +477,8 @@ impl HyperOperator for DesignDriftOperator {
                 .transpose_mul_original(under)
                 .expect("a design derivative has the design's rows");
         }
-        if let Some(dense) = self.dense.as_ref() {
-            out += &dense.dot(v);
+        if let Some(penalty) = self.penalty.as_ref() {
+            out += &penalty.times(v);
         }
         out
     }
@@ -489,9 +489,9 @@ impl HyperOperator for DesignDriftOperator {
         if !self.moved.is_empty() || matches!(&*self.x, DesignMatrix::Sparse(_)) {
             return gam_problem::mul_mat_by_columns(self, factor);
         }
-        let mut out = self.dense.as_ref().map_or_else(
+        let mut out = self.penalty.as_ref().map_or_else(
             || Array2::zeros(factor.raw_dim()),
-            |dense| dense.dot(factor),
+            |penalty| penalty.total.dot(factor),
         );
         if let Some(c) = self.curvature.as_ref() {
             for_each_projected_row_chunk(&self.x, factor, |rows, xf, start| {
@@ -515,8 +515,8 @@ impl HyperOperator for DesignDriftOperator {
             .unwrap_or_else(|error| {
                 reml_contract_panic(format!("Gram of a design drift failed: {error}"))
             });
-        match self.dense.as_ref() {
-            Some(dense) => gram + &**dense,
+        match self.penalty.as_ref() {
+            Some(penalty) => gram + &penalty.total,
             None => gram,
         }
     }
@@ -599,8 +599,7 @@ impl DesignDriftOperator {
                 None => Arc::new(form()),
             }
         };
-        let mut trace =
-            self.dense.as_ref().map_or(0.0, |dense| dense_trace_projected_factor(dense, factor));
+        let mut trace = self.penalty.as_ref().map_or(0.0, |penalty| penalty.trace_within(factor));
         if let Some(c) = self.curvature.as_ref() {
             let energies = kept(("row energies", 0), &|| self.row_energies(factor, shared));
             trace += c.dot(&energies.column(0));
@@ -679,8 +678,8 @@ impl DesignDriftOperator {
             });
             &half + &half.t()
         };
-        if let Some(dense) = self.dense.as_ref() {
-            out += &dense_projected_matrix(dense, factor);
+        if let Some(penalty) = self.penalty.as_ref() {
+            out += &dense_projected_matrix(&penalty.total, factor);
         }
         out
     }

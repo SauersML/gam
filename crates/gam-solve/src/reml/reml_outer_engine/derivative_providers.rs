@@ -320,7 +320,7 @@ impl HessianDerivativeProvider for SinglePredictorGlmDerivatives {
             moved: Vec::new(),
             cross: None,
             curvature: Some(gam_linalg::matrix::SignedWeightsArc::from_array(neg_c_xv)),
-            dense: None,
+            penalty: None,
         }))))
     }
 

@@ -321,7 +321,7 @@ impl FirthLaplace {
         let directions: Vec<Direction<'_>> = penalty_drifts
             .iter()
             .map(|penalty| (None, None, penalty))
-            .chain(moving.iter().map(|tau| (tau.rows.as_ref(), Some(&tau.eta_tau), &*tau.s_tau)))
+            .chain(moving.iter().map(|tau| (tau.rows.as_ref(), Some(&tau.eta_tau), &tau.s_tau.total)))
             .zip(modes)
             .map(|((rows, eta_fixed, penalty), mode)| {
                 let mut eta = fast_av(x, *mode) * -1.0;
@@ -400,7 +400,8 @@ impl FirthLaplace {
                                     });
                                 eta -= &geometry.forward(row, modes[j])?;
                                 eta -= &geometry.forward(col, modes[i])?;
-                                along(second_x.as_ref(), Some(&eta), second.s.as_deref())
+                                let penalty = second.s.as_ref().map(|s| &s.total);
+                                along(second_x.as_ref(), Some(&eta), penalty)
                             }
                             (None, Some(col), Some(geometry)) => {
                                 let eta = geometry.forward(col, modes[i])? * -1.0;

@@ -5736,6 +5736,46 @@ pub(crate) fn test_pseudoinverse_times_vec_singular() {
     assert!((result[1] - 0.5).abs() < 1e-10);
 }
 
+fn moving_penalty(
+    lambda: f64,
+    derivative: impl Into<crate::estimate::reml::HyperPenaltyDerivative>,
+) -> std::sync::Arc<crate::estimate::reml::PenaltyMotion> {
+    use crate::estimate::reml::{PenaltyDerivativeComponent, PenaltyMotion};
+    let matrix = derivative.into();
+    let p = matrix.nrows();
+    let components = [PenaltyDerivativeComponent { penalty_index: 0, matrix }];
+    let motion = PenaltyMotion::new(&components, &[lambda], p);
+    std::sync::Arc::new(motion.expect("one square derivative and its strength"))
+}
+
+/// `S = AᵀA` with `A = [[1, 1], [0, t]]` and `A' = A`, so `S' = 2S`. At `w = (1, −1)/t` the
+/// products are `Aw = (0, −1)` and `wᵀS'w = 2`, while `1 + t²` rounds to one and the matrix `S'`
+/// has a zero there.
+#[test]
+fn a_moving_penalty_is_read_off_its_factors_where_it_is_small() {
+    let t = 2.0_f64.powi(-30);
+    let factor = std::sync::Arc::new(array![[1.0, 1.0], [0.0, t]]);
+    let local = gam_terms::basis::PenaltyPsiDerivative {
+        matrix: factor.t().dot(&*factor) * 2.0,
+        factors: Some((factor.clone(), factor)),
+    };
+    let derivative = crate::estimate::reml::HyperPenaltyDerivative::from_embedded(local, 0..2, 2);
+    let penalty = moving_penalty(3.0, derivative);
+    let w = array![1.0 / t, -1.0 / t];
+    assert_eq!(w.dot(&penalty.total.dot(&w)), 0.0);
+    assert_eq!(penalty.at(&w), (3.0, array![0.0, -6.0 * t]));
+
+    let design = gam_linalg::matrix::DenseDesignMatrix::from(Array2::<f64>::zeros((1, 2)));
+    let drift = DesignDriftOperator {
+        x: std::sync::Arc::new(gam_linalg::matrix::DesignMatrix::Dense(design)),
+        moved: Vec::new(),
+        cross: None,
+        curvature: None,
+        penalty: Some(penalty),
+    };
+    assert_eq!(drift.trace_projected_factor(&w.insert_axis(ndarray::Axis(1))), 6.0);
+}
+
 /// `Fᵀ B_τ F` by row chunks, streamed and from the shared `XF`, against the
 /// column products `B_τ F`; and the cached trace against the matrix's.
 fn assert_design_drift_projections_agree(
@@ -5796,7 +5836,7 @@ pub(crate) fn design_drift_trace_projected_factor_matches_column_matvecs() {
         )],
         cross: None,
         curvature: Some(gam_linalg::matrix::SignedWeightsArc::from_array(c_x_tau_beta)),
-        dense: Some(Arc::new(s_tau - hphi)),
+        penalty: Some(moving_penalty(1.0, s_tau - hphi)),
     };
     let column_products = op.mul_mat(&factor);
     let want: f64 = factor
@@ -5901,7 +5941,7 @@ pub(crate) fn design_drift_through_implicit_rows_matches_the_written_out_matrix_
             moved,
             cross: cross.map(|(a, b)| (a, b, cross_weights.clone())),
             curvature: Some(curvature.clone()),
-            dense: Some(Arc::new(penalty.clone())),
+            penalty: Some(moving_penalty(1.0, penalty.clone())),
         };
         // Both sides accumulate a few hundred rounded products.
         let scale = want.iter().fold(1.0_f64, |acc, value| acc.max(value.abs()));
