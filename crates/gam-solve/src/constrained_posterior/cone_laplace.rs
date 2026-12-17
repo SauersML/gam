@@ -1,25 +1,41 @@
-//! The constrained Laplace term `½ ln|M| + C`, priced as one quantity in the natural parameters
-//! of its constraint sites (gam#2765).
+//! The normalizer of the constrained Laplace posterior, `L = ½ ln|M| + C`, as one quantity in
+//! the natural parameters of its constraint sites (gam#2765).
 //!
-//! # Why the covariance form is singular where the quantity is not
+//! # What it is
 //!
-//! [`super::ConeNormalizer`] prices `C = −½gᵀM⁻¹g − ln P(u ≥ 0)` beside the criterion's own
-//! `½ ln|M|`, both through the covariance form of the constraint-normal law, `u ~ N(m₀, W)` with
-//! `W = AM⁻¹Aᵀ`. Take a row active with multiplier `μ > 0`, and let `σ` be `M`'s curvature along
-//! the row's normal given the face (the Schur complement of `M` onto `t = aᵀδ`). Then `W ∝ 1/σ`.
-//! As `σ → 0⁺`, `½ln|M| → −∞` and `C → +∞`, while their sum tends to `ln μ + ½ln 2π`. At `σ < 0`
-//! the kept spectrum drops the direction from both pieces, and the sum loses `ln μ`. That is the
-//! jump of about 5 over Δρ ≈ 3e-3 on the #3006 link-wiggle fits. The quantity itself,
-//! `−ln ∫_{Aβ≥b} e^{−F}` to Laplace order, is not singular there. Its normal factor
-//! `∫₀^∞ e^{−μt − σt²/2} dt` is smooth in `σ` through zero
-//! ([`gam_math::gaussian_reciprocal::half_line_gaussian_log_jet`]). Only the representation
-//! `W = 1/σ` is singular.
+//! [`super`] defines the posterior of a shape- or box-constrained fit: to Laplace order
+//! `N(β_unc, M⁻¹)` truncated to `{β : Aβ ≥ b}`, with `β_unc = β̂ − M⁻¹g`, `g = ∇F(β̂)` the KKT
+//! gradient `A_actᵀμ` and `M` the precision the criterion prices. A REML/LAML criterion needs
+//! that law's normalizer:
+//!
+//! ```text
+//! −ln ∫_{Aβ≥b} e^{−F} ≈ F(β̂) + ½ln|M| − (p/2)ln 2π + C,
+//! C = −½gᵀM⁻¹g − ln P(u ≥ 0),   u ~ N(Aβ̂ − b − AM⁻¹g, AM⁻¹Aᵀ).
+//! ```
+//!
+//! No active set enters, so `L` is continuous where a row leaves or joins the face: its
+//! multiplier and its slack pass through zero together. `½ln|ZᵀMZ|` on the face
+//! `Z = null(A_act)` is an integral over a space whose dimension changes there, and jumps by the
+//! row's `½ln` of normal curvature.
+//!
+//! # Why not through `M⁻¹`
+//!
+//! Take a row active with multiplier `μ > 0`, and let `σ` be `M`'s curvature along the row's
+//! normal given the face (the Schur complement of `M` onto `t = aᵀδ`). As `σ → 0⁺`,
+//! `½ln|M| → −∞` and `C → +∞`, while their sum tends to `ln μ + ½ln 2π`. At `σ < 0` a
+//! pseudo-inverse drops the direction from both pieces, and the sum loses `ln μ`, a jump of
+//! about 5 over Δρ ≈ 3e-3 on the #3006 link-wiggle fits. The quantity itself is not singular
+//! there: its normal factor `∫₀^∞ e^{−μt − σt²/2} dt` is smooth in `σ` through zero
+//! ([`gam_math::gaussian_reciprocal::half_line_gaussian_log_jet`]).
 //!
 //! # What is priced
 //!
-//! EP runs on the rows' indicators with the Gaussian part in the coefficient space's natural
-//! parameters. The sites are `(τ̃, ν̃)` over `u = Aβ − b`, the posterior precision is
-//! `Λ = M + AᵀT̃A`, and `h = −g + Aᵀ(ν̃ − T̃d)` at the mode's slack `d = Aβ̂ − b`. With `δ̄ = Λ⁻¹h`,
+//! `P(u ≥ 0)` has no closed form beyond two rows. It is estimated by expectation propagation on
+//! the rows' indicators (Cunningham, Hennig and Lacoste-Julien, 2011): deterministic, smooth in
+//! its inputs, and exact for one row and for rows whose normals are `M⁻¹`-orthogonal. The Gaussian
+//! part is in the coefficient space's natural parameters. The sites are `(τ̃, ν̃)` over
+//! `u = Aβ − b`, the posterior precision is `Λ = M + AᵀT̃A`, and `h = −g + Aᵀ(ν̃ − T̃d)` at the
+//! mode's slack `d = Aβ̂ − b`. With `δ̄ = Λ⁻¹h`,
 //!
 //! ```text
 //! L = ½ln|M| + C = ½ln|Λ| − ½hᵀδ̄ − Σ_i (ν̃_i d_i − ½τ̃_i d_i²) − Σ_i ln c_i,
@@ -29,9 +45,6 @@
 //! - **No `M⁻¹`.** Nothing forms `M⁻¹`, `W` or `ln|M|`. An active site's precision is about `μ²`,
 //!   so `Λ` is positive definite where `M`'s curvature along the binding rows' normals stays above
 //!   `−μ²`.
-//! - **Same value where `M` is positive definite.** There the sites reach the covariance form's
-//!   EP fixed point, since EP's fixed point does not depend on how its Gaussian is parametrized.
-//!   So `L` equals `½ln|M| + C` to rounding.
 //! - **Curvature past the continuation.** A multiplier alone makes a strict minimum of a mode with
 //!   any curvature along its normals. Where that curvature is too negative for the half-line's
 //!   expansion to say anything, `M` is priced with the curvature's size
@@ -54,12 +67,13 @@
 //! # Which rows
 //!
 //! A row enters when the posterior puts more than `f64::EPSILON` of its mass outside the row's
-//! half-space, the horizon [`super::ConeNormalizer`] reads. A row beyond it moves `L` by at most `ε`.
+//! half-space. A row beyond that horizon moves `L` by at most `ε`.
 //! It is judged on the posterior, since `M` may be indefinite and has no prior marginal:
 //! - first on the posterior of the starting sites;
 //! - then again on the converged posterior, until no excluded row is inside the horizon.
 //!
-//! Rows repeated exactly enter once.
+//! Rows repeated exactly enter once: they are one half-space, and EP would count each copy's
+//! truncation. A family that declares its cone over the data rows repeats a row for every tie.
 //!
 //! # Derivatives
 //!
@@ -74,8 +88,7 @@
 //!   [`ConeLaplace::laplace_precision`] returns. [`ConeLaplace::first_order`] returns the rest,
 //!   the derivative of the share `L − ½ln|Λ|`.
 //! - **The Hessian** is not stationary in the sites. The sites move along the linearized fixed
-//!   point, a `2q × 2q` system in the posterior of `u`, `(Σ_u, ū) = (AΛ⁻¹Aᵀ, Aδ̄ + d)`, which is the
-//!   covariance form's own system.
+//!   point, a `2q × 2q` system in the posterior of `u`, `(Σ_u, ū) = (AΛ⁻¹Aᵀ, Aδ̄ + d)`.
 //! - **What [`ConeLaplace::second_order`] returns** is everything in `d²L` except the fixed-site
 //!   log-determinant Hessian `½tr(Λ⁻¹M̈) − ½tr(Λ⁻¹Ṁ_lΛ⁻¹Ṁ_k)`. That includes the sites' motion
 //!   through the trace term.
@@ -109,7 +122,12 @@ use gam_linalg::faer_ndarray::{FaerArrayView, FaerCholesky, FaerLu, array1_to_co
 use gam_math::gaussian_reciprocal::half_line_gaussian_log_jet;
 use gam_math::probability::standard_normal_quantile;
 use gam_math::roundoff::accumulation_growth;
+use ndarray::linalg::general_mat_mul;
 use ndarray::{Array1, Array2, Axis, s};
+
+/// Sites an EP sweep moves between two updates of `Λ⁻¹`. The sites of a block still read each
+/// other's moves; the block only turns the `O(p²)` work per site into matrix products.
+const SWEEP_BLOCK: usize = 32;
 
 /// The continued tilted variance changes sign at `τ_c = −CONTINUED_VARIANCE_ZERO·ν_c²`. With
 /// `z = |ν_c|/√(2|τ_c|)` the continued mass is `√(2/|τ_c|)` times Dawson's function of `z`, and the
@@ -324,7 +342,7 @@ struct GaussianPart {
     h: Array1<f64>,
     mean_offset: Array1<f64>,
     normal_solves: Array2<f64>,
-    sigma: Array2<f64>,
+    variance: Array1<f64>,
     posterior_mean: Array1<f64>,
     /// `(max L_ii / min L_ii)²` of `Λ`'s Cholesky: a lower bound on `κ₂(Λ)`.
     condition_floor: f64,
@@ -367,20 +385,10 @@ fn site_precision(
 ) -> Result<SitePrecision, ConeLaplaceRefusal> {
     let p = precision_m.nrows();
     let q = rows.nrows();
-    let mut precision = precision_m.clone();
-    for i in 0..q {
-        if tau[i] == 0.0 {
-            continue;
-        }
-        let row = rows.row(i);
-        for a in 0..p {
-            let scaled = tau[i] * row[a];
-            for b in 0..p {
-                precision[[a, b]] += scaled * row[b];
-            }
-        }
-    }
-    let precision = symmetrized(&precision);
+    let moved: Vec<usize> = (0..q).filter(|&i| tau[i] != 0.0).collect();
+    let moved_rows = rows.select(Axis(0), &moved);
+    let weighted = &moved_rows * &tau.select(Axis(0), &moved).insert_axis(Axis(1));
+    let precision = symmetrized(&(precision_m + &moved_rows.t().dot(&weighted)));
     let factor = precision
         .cholesky(Side::Lower)
         .map_err(|_| ConeLaplaceRefusal::NotPositiveDefinite { sweep })?;
@@ -438,9 +446,9 @@ fn gaussian_part(
     let SitePrecision { precision, inverse, log_det, h, mean_offset, condition_floor, value_forward_error } =
         site_precision(precision_m, gradient, rows, slack, tau, nu, sweep)?;
     let normal_solves = inverse.dot(&rows.t());
-    let sigma = symmetrized(&rows.dot(&normal_solves));
+    let variance = (rows * &normal_solves.t()).sum_axis(Axis(1));
     let posterior_mean = rows.dot(&mean_offset) + slack;
-    if !sigma.iter().all(|value| value.is_finite()) {
+    if !variance.iter().all(|value| value.is_finite()) {
         return Err(ConeLaplaceRefusal::NonFinite { what: "posterior of the sites" });
     }
     Ok(GaussianPart {
@@ -450,7 +458,7 @@ fn gaussian_part(
         h,
         mean_offset,
         normal_solves,
-        sigma,
+        variance,
         posterior_mean,
         condition_floor,
         value_forward_error,
@@ -479,7 +487,7 @@ fn share_and_magnitude(
         let slack_term = -(nu[i] * slack[i] - 0.5 * tau[i] * slack[i] * slack[i]);
         total += slack_term;
         magnitude += slack_term.abs();
-        let s_ii = part.sigma[[i, i]];
+        let s_ii = part.variance[i];
         let tau_p = 1.0 / s_ii;
         let nu_p = part.posterior_mean[i] / s_ii;
         let tau_c = tau_p - tau[i];
@@ -539,13 +547,12 @@ pub struct ConeLaplacePairMotion {
     pub constraint_rate: Option<ConeRowMotion>,
 }
 
-/// A coordinate's row motion on the retained rows at unit scale: `Ȧ`, with the solves the first
-/// and second orders contract it through, `Q = Λ⁻¹Ȧᵀ` (`p × q`) and `C = ȦR` (`q × q`).
+/// A coordinate's row motion on the retained rows at unit scale: `Ȧ`, with the solves
+/// `Q = Λ⁻¹Ȧᵀ` (`p × q`). The `q × q` products of the rows are never formed.
 #[derive(Clone, Debug)]
 struct RetainedRowRate {
     rows: Array2<f64>,
     solved: Array2<f64>,
-    coupling: Array2<f64>,
 }
 
 /// A coordinate's first derivative of `L` less the criterion's own trace `½tr(Λ⁻¹Ṁ)`, with the
@@ -590,14 +597,37 @@ struct SiteMotionSystem {
 /// `dū_j = Σ_kΣ_jk(dν̃_k − ū_kdτ̃_k) = w_jᵀAᵀ(dν̃ − ū∘dτ̃)`, so `V ds = [upper(Aᵀdiag(dτ̃)A);
 /// Aᵀ(dν̃ − ū∘dτ̃)]` and `R_d` reads `(−w_jᵀZw_j, w_jᵀz)` back off each site. The coupling has
 /// rank at most `m`, not `p`: the variance channel is the Hadamard square `Σ∘Σ`, whose rank is
-/// that of the symmetric `p × p` matrices, so no `p × p` system carries it.
+/// that of the symmetric `p × p` matrices, so no `p × p` system carries it. `Aᵀdiag(dτ̃)A` is zero
+/// at every coefficient pair no row reads together ([`coupled_pairs`]), so `m` counts only the
+/// pairs that occur.
 #[derive(Clone, Debug)]
 enum SiteMotionSolver {
     /// The partial-pivoting LU of the `2q × 2q` system.
     Direct(FaerLu),
     /// Woodbury through the `m` coordinates: `(I + D_j)⁻¹` per site, `P_j = (I + D_j)⁻¹D_jC_j`,
     /// and the partial-pivoting LU of the capacitance `I_m − VP R_d`.
-    Capacitance { site_inverse: Vec<[f64; 4]>, coupling: Vec<[f64; 4]>, factor: FaerLu },
+    Capacitance {
+        pairs: Vec<(usize, usize)>,
+        site_inverse: Vec<[f64; 4]>,
+        coupling: Vec<[f64; 4]>,
+        factor: FaerLu,
+    },
+}
+
+/// The coefficient pairs `a ≤ c` that some row reads together, in row-major order. Rows over
+/// separate blocks of coefficients couple only inside a block.
+fn coupled_pairs(rows: &Array2<f64>) -> Vec<(usize, usize)> {
+    let p = rows.ncols();
+    let mut coupled = Array2::from_elem((p, p), false);
+    for row in rows.rows() {
+        let support: Vec<usize> = (0..p).filter(|&a| row[a] != 0.0).collect();
+        for (i, &a) in support.iter().enumerate() {
+            for &c in &support[i..] {
+                coupled[[a, c]] = true;
+            }
+        }
+    }
+    coupled.indexed_iter().filter(|&(_, &read)| read).map(|(pair, _)| pair).collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -607,13 +637,13 @@ enum SiteMotionRoute {
 }
 
 impl SiteMotionRoute {
-    /// The route with the smaller leading flop count at `q` sites over `p` coefficients: the
+    /// The route with the smaller leading flop count at `q` sites over `m` coordinates: the
     /// direct LU costs `(2/3)(2q)³`, the capacitance `2q·m²` to form and `(2/3)m³` to factor. Both
     /// are exact, so the choice moves cost and rounding, not the quantity. The capacitance is also
     /// the one whose memory, `m²` against `(2q)²`, stays bounded as `q` grows to the full
     /// constraint count.
-    fn cheaper(q: usize, p: usize) -> Self {
-        let (q, m) = (q as f64, (p * (p + 1) / 2 + p) as f64);
+    fn cheaper(rows: &Array2<f64>) -> Self {
+        let (q, m) = (rows.nrows() as f64, (coupled_pairs(rows).len() + rows.ncols()) as f64);
         let direct = 2.0 / 3.0 * (2.0 * q).powi(3);
         let capacitance = 2.0 * q * m * m + 2.0 / 3.0 * m.powi(3);
         if capacitance < direct { Self::Capacitance } else { Self::Direct }
@@ -641,7 +671,7 @@ pub struct ConeLaplace {
     inverse: Array2<f64>,
     mean_offset: Array1<f64>,
     normal_solves: Array2<f64>,
-    sigma: Array2<f64>,
+    variance: Array1<f64>,
     posterior_mean: Array1<f64>,
     /// A lower bound on `κ₂(Λ)` at the returned sites, for the cavity band the derivative path's
     /// refusals are read against.
@@ -813,15 +843,85 @@ struct ModeSites<'a> {
     sweep: usize,
 }
 
+/// Move every site once by `fraction` of its full update, each reading the moves of those before
+/// it. Returns the largest move a full update makes to a site and whether any site moved.
+///
+/// `L` is stationary in the sites, so its change alone would stop EP while the sites, and so every
+/// derivative, are still off their fixed point by the square root of its band. EP therefore settles
+/// on the sites, and the move is in units of the rounding of the site's own formation, a difference
+/// of the tilted and cavity natural parameters.
+///
+/// The sweep carries `Λ⁻¹` and `δ̄` of `part` from site to site by the rank-one update a site's move
+/// makes to `Λ`, and leaves the rest of `part` behind. With `w = Λ⁻¹a_j`, `Σ_jj = a_jᵀw`,
+/// `ū_j = a_jᵀδ̄ + d_j` and `c = Δτ̃/(1 + Δτ̃ Σ_jj)`, `Λ⁻¹ ← Λ⁻¹ − c wwᵀ` and
+/// `δ̄ ← δ̄ + w(Δν̃ − Δτ̃ ū_j)/(1 + Δτ̃ Σ_jj)`. A site costs `O(p²)`, where carrying the `q × q`
+/// covariance of the rows would cost `O(q²)` and `q` is in the thousands on a
+/// transformation-normal monotonicity system. Within a block the later sites' `w` and `Σ_jk` take
+/// each move at once, and `Λ⁻¹` takes the block's moves together.
+fn sweep_sites(
+    mode: &ModeSites<'_>,
+    part: &mut GaussianPart,
+    tau: &mut Array1<f64>,
+    nu: &mut Array1<f64>,
+    fraction: f64,
+) -> Result<(f64, bool), ConeLaplaceRefusal> {
+    let (q, sweep) = (tau.len(), mode.sweep);
+    let relative = |delta: f64, rounding: f64| if delta == 0.0 { 0.0 } else { delta.abs() / rounding };
+    let (mut step, mut moved) = (0.0_f64, false);
+    for start in (0..q).step_by(SWEEP_BLOCK) {
+        let block = mode.rows.slice(s![start..(start + SWEEP_BLOCK).min(q), ..]);
+        let mut solves = block.dot(&part.inverse);
+        let mut covariance = solves.dot(&block.t());
+        let mut moves = Array2::<f64>::zeros(solves.dim());
+        for i in 0..block.nrows() {
+            let j = start + i;
+            let s_jj = covariance[[i, i]];
+            let mean_j = block.row(i).dot(&part.mean_offset) + mode.slack[j];
+            let tau_c = 1.0 / s_jj - tau[j];
+            let nu_c = mean_j / s_jj - nu[j];
+            let update = site_update(j, tau_c, nu_c, tau[j], s_jj, part.condition_floor, sweep)?;
+            let tau_rounding = mode.growth * (tau_c.abs() + (tau_c + update.tau).abs());
+            let nu_rounding = mode.growth * (nu_c.abs() + (nu_c + update.nu).abs());
+            step = step
+                .max(relative(update.tau - tau[j], tau_rounding))
+                .max(relative(update.nu - nu[j], nu_rounding));
+            let new_tau = (1.0 - fraction) * tau[j] + fraction * update.tau;
+            let new_nu = (1.0 - fraction) * nu[j] + fraction * update.nu;
+            moved |= new_tau != tau[j] || new_nu != nu[j];
+            let (d_tau, d_nu) = (new_tau - tau[j], new_nu - nu[j]);
+            tau[j] = new_tau;
+            nu[j] = new_nu;
+            let denominator = 1.0 + d_tau * s_jj;
+            if !(denominator > 0.0) {
+                return Err(ConeLaplaceRefusal::NotPositiveDefinite { sweep });
+            }
+            let (settled, mut later) = solves.view_mut().split_at(Axis(0), i + 1);
+            let solved = settled.row(i);
+            part.mean_offset.scaled_add((d_nu - d_tau * mean_j) / denominator, &solved);
+            let shrink = d_tau / denominator;
+            moves.row_mut(i).scaled_add(shrink, &solved);
+            let (settled, mut later_covariance) = covariance.view_mut().split_at(Axis(0), i + 1);
+            let coupling = settled.row(i);
+            for (k, mut later_solve) in later.rows_mut().into_iter().enumerate() {
+                let share = -shrink * coupling[i + 1 + k];
+                later_solve.scaled_add(share, &solved);
+                later_covariance.row_mut(k).scaled_add(share, &coupling);
+            }
+        }
+        general_mat_mul(-1.0, &solves.t(), &moves, 1.0, &mut part.inverse);
+    }
+    Ok((step, moved))
+}
+
 /// What EP's Newton step from a set of sites found (gam#3257, gam#4573).
 enum NewtonProbe {
     /// The full Newton step moves `L` by no more than the band it is computed to: the sites are at
     /// the EP fixed point to `L`'s resolution. The stepped sites, closer to it still, and that move.
     Settled { tau: Array1<f64>, nu: Array1<f64>, part: GaussianPart, value_motion: f64 },
-    /// A step along the Newton direction lowered the EP map's residual; EP continues from it.
+    /// A step along the Newton direction lowered the EP map's residual.
     Stepped { tau: Array1<f64>, nu: Array1<f64>, part: GaussianPart },
     /// No step along the Newton direction lowered the residual before its move fell under every
-    /// site's rounding, or the linearization is not available here; EP continues its sweeps.
+    /// site's rounding, or the linearization is not available here.
     Unavailable,
 }
 
@@ -839,7 +939,7 @@ fn full_update(
     let mut update = Array1::<f64>::zeros(2 * q);
     let mut units = Array1::<f64>::zeros(2 * q);
     for j in 0..q {
-        let s_jj = part.sigma[[j, j]];
+        let s_jj = part.variance[j];
         let tau_c = 1.0 / s_jj - tau[j];
         let nu_c = part.posterior_mean[j] / s_jj - nu[j];
         let site = site_update(j, tau_c, nu_c, tau[j], s_jj, part.condition_floor, sweep)?;
@@ -872,7 +972,9 @@ fn scaled_residual(update: &Array1<f64>, sites: &Array1<f64>, units: &Array1<f64
 /// stationary there, so `L(s + d) − L(s)` is `L(s)`'s own error to second order: once it is within
 /// the band `L` is computed to, nothing a further step resolves is left. Otherwise the step is
 /// taken, halved until the map's residual falls, and never below the sites' rounding, where no
-/// representable move is left to make.
+/// representable move is left to make. The linearization promises a share `t` of the step the fall
+/// of the residual `r` to `(1 − t)r`; half of that fall is asked for, so that a run of these steps
+/// ends.
 fn newton_probe(
     mode: &ModeSites<'_>,
     tau: &Array1<f64>,
@@ -881,7 +983,7 @@ fn newton_probe(
     value: f64,
     band: f64,
 ) -> Result<NewtonProbe, ConeLaplaceRefusal> {
-    let (q, p) = mode.rows.dim();
+    let q = mode.rows.nrows();
     let (growth, sweep) = (mode.growth, mode.sweep);
     let Ok((update, units)) = full_update(part, tau, nu, growth, sweep) else {
         return Ok(NewtonProbe::Unavailable);
@@ -892,7 +994,7 @@ fn newton_probe(
     let current = scaled_residual(&update, &sites, &units);
     let point = SiteFixedPoint {
         rows: mode.rows,
-        sigma: &part.sigma,
+        variance: &part.variance,
         posterior_mean: &part.posterior_mean,
         normal_solves: &part.normal_solves,
         tau,
@@ -900,7 +1002,7 @@ fn newton_probe(
         condition_floor: part.condition_floor,
         sweep,
     };
-    let Ok(system) = point.form(SiteMotionRoute::cheaper(q, p)) else {
+    let Ok(system) = point.form(SiteMotionRoute::cheaper(mode.rows)) else {
         return Ok(NewtonProbe::Unavailable);
     };
     let mut direction = &update - &sites;
@@ -930,7 +1032,7 @@ fn newton_probe(
                     });
                 }
             }
-            if scaled_residual(&trial_update, &trial, &trial_units) < current {
+            if scaled_residual(&trial_update, &trial, &trial_units) <= (1.0 - 0.5 * length) * current {
                 return Ok(NewtonProbe::Stepped { tau: trial_tau, nu: trial_nu, part: trial_part });
             }
         }
@@ -1091,74 +1193,30 @@ impl ConeLaplace {
         // `Λ⁻¹` and reads each cavity through two length-`p` products, which the `p²` already
         // counts.
         let growth = accumulation_growth(p * p + 4 * q * q + 8 * q);
-        let band_of = |magnitude: f64| growth * magnitude;
+        // `L` and the band it is computed to. It is formed from fixed sites to within its terms'
+        // accumulated rounding, and through `Λ`'s Cholesky to within that factorization's forward
+        // error, which `Λ`'s conditioning amplifies (gam#4573).
+        let price = |part: &GaussianPart, tau: &Array1<f64>, nu: &Array1<f64>, sweep: usize| {
+            let (share, magnitude) = share_and_magnitude(part, &slack, tau, nu, sweep)?;
+            Ok::<_, ConeLaplaceRefusal>((
+                0.5 * part.log_det + share,
+                growth * (magnitude + 0.5 * part.log_det.abs()) + part.value_forward_error,
+            ))
+        };
         let mut part = gaussian_part(precision_m, gradient, &rows, &slack, &tau, &nu, 0)?;
         let mut previous_step = f64::INFINITY;
         let mut fraction = 1.0_f64;
         let mut sweeps = 0;
         loop {
             sweeps += 1;
-            // `L` is stationary in the sites, so its change alone would stop EP while the sites, and
-            // so every derivative, are still off their fixed point by the square root of its band.
-            // EP therefore settles on the sites: `step` is the largest move the full update makes
-            // to a site, in units of the rounding of the site's own formation (a difference of the
-            // tilted and cavity natural parameters).
-            let (mut step, mut moved) = (0.0_f64, false);
-            let relative = |delta: f64, rounding: f64| if delta == 0.0 { 0.0 } else { delta.abs() / rounding };
-            // The sweep carries the posterior from site to site by the rank-one update a site's move
-            // makes to `Λ`, and forms it exactly again from `Λ` at the sweep's end. It carries it in
-            // coefficient space: with `w = Λ⁻¹a_j`, `Σ_jj = a_jᵀw`, `ū_j = a_jᵀδ̄ + d_j` and
-            // `c = Δτ̃/(1 + Δτ̃ Σ_jj)`, `Λ⁻¹ ← Λ⁻¹ − c wwᵀ` and `δ̄ ← δ̄ + w(Δν̃ − Δτ̃ ū_j)/(1 + Δτ̃ Σ_jj)`,
-            // which is `Σ ← Σ − c Σ_{:j}Σ_{j:}` and `ū ← ū + Σ_{:j}(Δν̃ − Δτ̃ ū_j)/(1 + Δτ̃ Σ_jj)` read
-            // through `Σ = AΛ⁻¹Aᵀ`. A site then costs `O(p²)` where the `q × q` carry cost `O(q²)`,
-            // and the rows inside the horizon of a transformation-normal monotonicity system
-            // number in the thousands at `p` in the low hundreds.
-            let mut inverse = part.inverse.clone();
-            let mut offset = part.mean_offset.clone();
-            for j in 0..q {
-                let row = rows.row(j);
-                let solved = inverse.dot(&row);
-                let s_jj = row.dot(&solved);
-                let mean_j = row.dot(&offset) + slack[j];
-                let tau_c = 1.0 / s_jj - tau[j];
-                let nu_c = mean_j / s_jj - nu[j];
-                let update =
-                    site_update(j, tau_c, nu_c, tau[j], s_jj, part.condition_floor, sweeps)?;
-                let tau_rounding = growth * (tau_c.abs() + (tau_c + update.tau).abs());
-                let nu_rounding = growth * (nu_c.abs() + (nu_c + update.nu).abs());
-                step = step
-                    .max(relative(update.tau - tau[j], tau_rounding))
-                    .max(relative(update.nu - nu[j], nu_rounding));
-                let new_tau = (1.0 - fraction) * tau[j] + fraction * update.tau;
-                let new_nu = (1.0 - fraction) * nu[j] + fraction * update.nu;
-                moved |= new_tau != tau[j] || new_nu != nu[j];
-                let (d_tau, d_nu) = (new_tau - tau[j], new_nu - nu[j]);
-                tau[j] = new_tau;
-                nu[j] = new_nu;
-                let denominator = 1.0 + d_tau * s_jj;
-                if !(denominator > 0.0) {
-                    return Err(ConeLaplaceRefusal::NotPositiveDefinite { sweep: sweeps });
-                }
-                let mean_step = (d_nu - d_tau * mean_j) / denominator;
-                offset.scaled_add(mean_step, &solved);
-                let shrink = d_tau / denominator;
-                for a in 0..p {
-                    let scaled = shrink * solved[a];
-                    for b in 0..p {
-                        inverse[[a, b]] -= scaled * solved[b];
-                    }
-                }
-            }
+            let mode_sites =
+                ModeSites { precision_m, gradient, rows: &rows, slack: &slack, growth, sweep: sweeps };
+            let (step, moved) = sweep_sites(&mode_sites, &mut part, &mut tau, &mut nu, fraction)?;
             part = gaussian_part(precision_m, gradient, &rows, &slack, &tau, &nu, sweeps)?;
             if !step.is_finite() {
                 return Err(ConeLaplaceRefusal::NonFinite { what: "EP site update" });
             }
-            let (share, share_magnitude) = share_and_magnitude(&part, &slack, &tau, &nu, sweeps)?;
-            let mut value = 0.5 * part.log_det + share;
-            // `L` is formed from fixed sites to within its terms' accumulated rounding, and through
-            // `Λ`'s Cholesky to within that factorization's forward error, which `Λ`'s conditioning
-            // amplifies (gam#4573).
-            let mut band = band_of(share_magnitude + 0.5 * part.log_det.abs()) + part.value_forward_error;
+            let (mut value, mut band) = price(&part, &tau, &nu, sweeps)?;
             let mut settled = step <= 1.0;
             // The sweeps stopped contracting. A damped sweep's change in `L` says nothing about how
             // far the sites are from their fixed point, since `L` is stationary there, so the
@@ -1166,31 +1224,29 @@ impl ConeLaplace {
             // first-order displacement to the fixed point, and `L(s + d) − L(s)` is `L`'s error at
             // `s` to second order ([`newton_probe`]). Where that is within the band `L` is computed
             // to, the sites are at the fixed point to `L`'s own resolution; otherwise the Newton step,
-            // shortened until the EP map's residual falls, carries EP toward it (gam#3257).
+            // shortened until the EP map's residual falls, carries EP toward it (gam#3257). From there
+            // only Newton steps follow: a sweep that does not contract throws back what the step
+            // gained, and the two can alternate forever.
             if !settled && !(step < previous_step) {
-                let mode_sites =
-                    ModeSites { precision_m, gradient, rows: &rows, slack: &slack, growth, sweep: sweeps };
-                match newton_probe(&mode_sites, &tau, &nu, &part, value, band)? {
-                    NewtonProbe::Settled { tau: next_tau, nu: next_nu, part: next_part, value_motion } => {
-                        let (next_share, next_magnitude) =
-                            share_and_magnitude(&next_part, &slack, &next_tau, &next_nu, sweeps)?;
-                        tau = next_tau;
-                        nu = next_nu;
-                        part = next_part;
-                        value = 0.5 * part.log_det + next_share;
-                        band = band_of(next_magnitude + 0.5 * part.log_det.abs())
-                            + part.value_forward_error
-                            + value_motion;
-                        settled = true;
+                let mut stepped = false;
+                while !settled {
+                    match newton_probe(&mode_sites, &tau, &nu, &part, value, band)? {
+                        NewtonProbe::Settled { tau: next_tau, nu: next_nu, part: next_part, value_motion } => {
+                            (tau, nu, part) = (next_tau, next_nu, next_part);
+                            (value, band) = price(&part, &tau, &nu, sweeps)?;
+                            band += value_motion;
+                            settled = true;
+                        }
+                        NewtonProbe::Stepped { tau: next_tau, nu: next_nu, part: next_part } => {
+                            (tau, nu, part) = (next_tau, next_nu, next_part);
+                            (value, band) = price(&part, &tau, &nu, sweeps)?;
+                            stepped = true;
+                        }
+                        NewtonProbe::Unavailable if stepped => {
+                            return Err(ConeLaplaceRefusal::NotContracting { sweeps, fraction, step });
+                        }
+                        NewtonProbe::Unavailable => break,
                     }
-                    NewtonProbe::Stepped { tau: next_tau, nu: next_nu, part: next_part } => {
-                        tau = next_tau;
-                        nu = next_nu;
-                        part = next_part;
-                        previous_step = f64::INFINITY;
-                        continue;
-                    }
-                    NewtonProbe::Unavailable => {}
                 }
             }
             if settled {
@@ -1209,7 +1265,7 @@ impl ConeLaplace {
                     inverse: part.inverse,
                     mean_offset: part.mean_offset,
                     normal_solves: part.normal_solves,
-                    sigma: part.sigma,
+                    variance: part.variance,
                     posterior_mean: part.posterior_mean,
                     condition_floor: part.condition_floor,
                     sweeps,
@@ -1317,6 +1373,11 @@ impl ConeLaplace {
         Ok((rows, bounds))
     }
 
+    /// `T̃A`.
+    fn site_weighted_rows(&self) -> Array2<f64> {
+        &self.rows * &self.tau.view().insert_axis(Axis(1))
+    }
+
     /// `Σ_i τ̃_i x_iᵀy_i` over the columns of two `p × q` matrices.
     fn site_weighted_column_dot(&self, x: &Array2<f64>, y: &Array2<f64>) -> f64 {
         (0..self.rows.nrows()).map(|i| self.tau[i] * x.column(i).dot(&y.column(i))).sum()
@@ -1334,8 +1395,7 @@ impl ConeLaplace {
                 let (rows, bounds) = self.retained_rate(constraint_rate)?;
                 slack_rate += &(rows.dot(&(&self.mode + &self.mean_offset)) - &bounds);
                 let solved = self.inverse.dot(&rows.t());
-                let coupling = rows.dot(&self.normal_solves);
-                Some(RetainedRowRate { rows, solved, coupling })
+                Some(RetainedRowRate { rows, solved })
             }
         };
         // What was added to `M` along the binding normals moves too, and the criterion's trace does
@@ -1373,15 +1433,17 @@ impl ConeLaplace {
         let mut nu_partial = self.normal_solves.t().dot(&motion.gradient_rate)
             + self.normal_solves.t().dot(&precision_rate_on_mean)
             - &slack_rate
-            + self.sigma.dot(&tau_slack_rate);
+            + self.rows.dot(&self.normal_solves.dot(&tau_slack_rate));
         if let Some(rate) = &row_rate {
-            let coupling = &rate.coupling;
-            derivative += (0..q).map(|i| self.tau[i] * coupling[[i, i]]).sum::<f64>();
+            // With `C = ȦR`, `Σ_i τ̃_iΣ_ijC_ij = r_jᵀ(AᵀT̃Ȧ)r_j`.
+            let weighted = self.site_weighted_rows().t().dot(&rate.rows).dot(&self.normal_solves);
             for j in 0..q {
-                let weighted: f64 = (0..q).map(|i| self.tau[i] * self.sigma[[i, j]] * coupling[[i, j]]).sum();
-                sigma_rate[j] += 2.0 * (coupling[[j, j]] - weighted);
+                let solve = self.normal_solves.column(j);
+                let own = rate.rows.row(j).dot(&solve);
+                derivative += self.tau[j] * own;
+                sigma_rate[j] += 2.0 * (own - solve.dot(&weighted.column(j)));
             }
-            nu_partial -= &coupling.t().dot(&site_residual);
+            nu_partial -= &self.normal_solves.t().dot(&rate.rows.t().dot(&site_residual));
         }
         let tau_partial = 0.5 * &sigma_rate - &(&self.posterior_mean * &nu_partial);
         let (tau_rate, nu_rate) = self.site_motion(&sigma_rate, &posterior_mean_rate)?;
@@ -1440,14 +1502,13 @@ impl ConeLaplace {
         if let (Some(rate_k), Some(rate_l)) = (&first_k.row_rate, &first_l.row_rate) {
             // The rest of the rate of `tr(T̃Ȧ_kR)`, `Ṙ = Λ⁻¹Ȧ_lᵀ − Λ⁻¹(Ȧ_lᵀT̃A + AᵀT̃Ȧ_l)R`:
             // `Σ_i τ̃_i (B − BT̃Σ_u − C_kT̃C_l)_ii` with `B = Ȧ_kΛ⁻¹Ȧ_lᵀ`.
-            let cross = rate_k.rows.dot(&rate_l.solved);
+            // `C_l = Ȧ_lR` and `Σ_u = AR`, so both products over sites read through `R`.
+            let weighted_solves = &self.normal_solves * &self.tau;
+            let through = rate_l.solved.dot(&self.site_weighted_rows()) + weighted_solves.dot(&rate_l.rows);
+            let sites = rate_k.rows.dot(&through);
             for i in 0..q {
-                let (mut through_sigma, mut through_coupling) = (0.0, 0.0);
-                for m in 0..q {
-                    through_sigma += cross[[i, m]] * self.tau[m] * self.sigma[[m, i]];
-                    through_coupling += rate_k.coupling[[i, m]] * self.tau[m] * rate_l.coupling[[m, i]];
-                }
-                trace += self.tau[i] * (cross[[i, i]] - through_sigma - through_coupling);
+                let own = rate_k.rows.row(i).dot(&rate_l.solved.column(i));
+                trace += self.tau[i] * (own - sites.row(i).dot(&self.normal_solves.column(i)));
             }
         }
         let fixed_sites = trace
@@ -1492,7 +1553,7 @@ impl ConeLaplace {
         let system = self.linearized_fixed_point()?;
         let mut rhs = Array1::<f64>::zeros(2 * q);
         for j in 0..q {
-            let s_jj = self.sigma[[j, j]];
+            let s_jj = self.variance[j];
             let s2 = s_jj * s_jj;
             let [dt_dtc, dt_dnc, dn_dtc, dn_dnc] = system.jacobians[j];
             let dtc = -sigma_rate[j] / s2;
@@ -1508,7 +1569,7 @@ impl ConeLaplace {
     fn fixed_point(&self) -> SiteFixedPoint<'_> {
         SiteFixedPoint {
             rows: &self.rows,
-            sigma: &self.sigma,
+            variance: &self.variance,
             posterior_mean: &self.posterior_mean,
             normal_solves: &self.normal_solves,
             tau: &self.tau,
@@ -1528,9 +1589,8 @@ impl ConeLaplace {
     /// by `dΣ/dτ̃_k = −Σ_{:k}Σ_{k:}`, `dū/dτ̃_k = −Σ_{:k}ū_k` and `dū/dν̃_k = Σ_{:k}`, and site `j`
     /// reads the cavity `(1/Σ_jj − τ̃_j, ū_j/Σ_jj − ν̃_j)`.
     fn linearized_fixed_point(&self) -> Result<&SiteMotionSystem, ConeLaplaceRefusal> {
-        let (q, p) = self.rows.dim();
         self.site_motion_system
-            .get_or_init(|| self.fixed_point().form(SiteMotionRoute::cheaper(q, p)))
+            .get_or_init(|| self.fixed_point().form(SiteMotionRoute::cheaper(&self.rows)))
             .as_ref()
             .map_err(|refusal| refusal.clone())
     }
@@ -1542,7 +1602,7 @@ impl ConeLaplace {
 /// ([`ConeLaplace::converge`]).
 struct SiteFixedPoint<'a> {
     rows: &'a Array2<f64>,
-    sigma: &'a Array2<f64>,
+    variance: &'a Array1<f64>,
     posterior_mean: &'a Array1<f64>,
     normal_solves: &'a Array2<f64>,
     tau: &'a Array1<f64>,
@@ -1557,8 +1617,8 @@ impl SiteFixedPoint<'_> {
         let (q, p) = self.rows.dim();
         match solver {
             SiteMotionSolver::Direct(factor) => factor.solve_in_place(array1_to_col_matmut(rhs)),
-            SiteMotionSolver::Capacitance { site_inverse, coupling, factor } => {
-                let quad = p * (p + 1) / 2;
+            SiteMotionSolver::Capacitance { pairs, site_inverse, coupling, factor } => {
+                let quad = pairs.len();
                 // x₀ = (I + D)⁻¹rhs.
                 let mut x_tau = Array1::<f64>::zeros(q);
                 let mut x_nu = Array1::<f64>::zeros(q);
@@ -1571,25 +1631,17 @@ impl SiteFixedPoint<'_> {
                 let weighted = Array2::from_shape_fn((q, p), |(j, a)| x_tau[j] * self.rows[[j, a]]);
                 let gram = self.rows.t().dot(&weighted);
                 let mut moved = Array1::<f64>::zeros(quad + p);
-                let mut index = 0;
-                for a in 0..p {
-                    for c in a..p {
-                        moved[index] = gram[[a, c]];
-                        index += 1;
-                    }
+                for (value, &pair) in moved.iter_mut().zip(pairs) {
+                    *value = gram[pair];
                 }
                 let linear = self.rows.t().dot(&(&x_nu - &(self.posterior_mean * &x_tau)));
                 moved.slice_mut(s![quad..]).assign(&linear);
                 factor.solve_in_place(array1_to_col_matmut(&mut moved));
                 // ds = x₀ + P R_d z, with R_d reading (−w_jᵀZw_j, w_jᵀz) off each site.
                 let mut z_matrix = Array2::<f64>::zeros((p, p));
-                let mut index = 0;
-                for a in 0..p {
-                    for c in a..p {
-                        z_matrix[[a, c]] = moved[index];
-                        z_matrix[[c, a]] = moved[index];
-                        index += 1;
-                    }
+                for (&value, &(a, c)) in moved.iter().zip(pairs) {
+                    z_matrix[[a, c]] = value;
+                    z_matrix[[c, a]] = value;
                 }
                 let z_linear = moved.slice(s![quad..]);
                 let quadratic = z_matrix.dot(self.normal_solves);
@@ -1607,10 +1659,10 @@ impl SiteFixedPoint<'_> {
 
     fn form(&self, route: SiteMotionRoute) -> Result<SiteMotionSystem, ConeLaplaceRefusal> {
         let (q, p) = self.rows.dim();
-        let (sigma, mean) = (self.sigma, self.posterior_mean);
+        let (variance, mean) = (self.variance, self.posterior_mean);
         let mut jacobians = Vec::with_capacity(q);
         for j in 0..q {
-            let s_jj = sigma[[j, j]];
+            let s_jj = variance[j];
             let tau_c = 1.0 / s_jj - self.tau[j];
             let nu_c = mean[j] / s_jj - self.nu[j];
             jacobians.push(
@@ -1619,10 +1671,11 @@ impl SiteFixedPoint<'_> {
         }
         let solver = match route {
             SiteMotionRoute::Direct => {
+                let sigma = symmetrized(&self.rows.dot(self.normal_solves));
                 let mut system = Array2::<f64>::eye(2 * q);
                 for j in 0..q {
                     let [dt_dtc, dt_dnc, dn_dtc, dn_dnc] = jacobians[j];
-                    let s_jj = sigma[[j, j]];
+                    let s_jj = variance[j];
                     let s2 = s_jj * s_jj;
                     let cavity_rate =
                         |d_sjj: f64, d_mean: f64| -> (f64, f64) { (-d_sjj / s2, d_mean / s_jj - mean[j] * d_sjj / s2) };
@@ -1649,7 +1702,8 @@ impl SiteFixedPoint<'_> {
                 })?)
             }
             SiteMotionRoute::Capacitance => {
-                let quad = p * (p + 1) / 2;
+                let pairs = coupled_pairs(self.rows);
+                let quad = pairs.len();
                 let m = quad + p;
                 let mut site_inverse = Vec::with_capacity(q);
                 let mut coupling = Vec::with_capacity(q);
@@ -1663,7 +1717,7 @@ impl SiteFixedPoint<'_> {
                         });
                     }
                     let inverse = [a11 / det, -a01 / det, -a10 / det, a00 / det];
-                    let s_jj = sigma[[j, j]];
+                    let s_jj = variance[j];
                     let s2 = s_jj * s_jj;
                     let (c00, c01, c10, c11) = (-1.0 / s2, 0.0, -mean[j] / s2, 1.0 / s_jj);
                     let dc = [
@@ -1696,16 +1750,12 @@ impl SiteFixedPoint<'_> {
                         let row = self.rows.row(j);
                         let w = self.normal_solves.column(j);
                         let [p00, p01, p10, p11] = coupling[j];
-                        let mut index = 0;
-                        for a in 0..p {
-                            for c in a..p {
-                                v[[index, 2 * i]] = row[a] * row[c];
-                                let weight = if a == c { 1.0 } else { 2.0 };
-                                let spread = weight * w[a] * w[c];
-                                read[[2 * i, index]] = -p00 * spread;
-                                read[[2 * i + 1, index]] = -p10 * spread;
-                                index += 1;
-                            }
+                        for (index, &(a, c)) in pairs.iter().enumerate() {
+                            v[[index, 2 * i]] = row[a] * row[c];
+                            let weight = if a == c { 1.0 } else { 2.0 };
+                            let spread = weight * w[a] * w[c];
+                            read[[2 * i, index]] = -p00 * spread;
+                            read[[2 * i + 1, index]] = -p10 * spread;
                         }
                         for a in 0..p {
                             v[[quad + a, 2 * i]] = -mean[j] * row[a];
@@ -1722,7 +1772,7 @@ impl SiteFixedPoint<'_> {
                         reason: format!("the EP site system's capacitance has no pivot in column {column} of {m}"),
                     }
                 })?;
-                SiteMotionSolver::Capacitance { site_inverse, coupling, factor }
+                SiteMotionSolver::Capacitance { pairs, site_inverse, coupling, factor }
             }
         };
         Ok(SiteMotionSystem { jacobians, solver })
@@ -1733,38 +1783,8 @@ impl SiteFixedPoint<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::constrained_posterior::ConeNormalizer;
+    use gam_math::probability::normal_logcdf;
     use ndarray::array;
-
-    fn log_det_spd(m: &Array2<f64>) -> f64 {
-        let factor = m.cholesky(Side::Lower).expect("the test precision is positive definite");
-        2.0 * factor.diag().iter().map(|pivot| pivot.ln()).sum::<f64>()
-    }
-
-    /// `½ln|M| + C` through the covariance form, [`ConeNormalizer`], at a positive definite `M`, with
-    /// the rounding band of its terms: `−½gᵀM⁻¹g` and `−ln P` cancel in it.
-    fn covariance_form(
-        rows: &Array2<f64>,
-        bounds: &Array1<f64>,
-        beta: &Array1<f64>,
-        gradient: &Array1<f64>,
-        m: &Array2<f64>,
-    ) -> (f64, f64) {
-        let inverse = m
-            .cholesky(Side::Lower)
-            .expect("the test precision is positive definite")
-            .solve_mat(&Array2::<f64>::eye(m.nrows()));
-        let solve = |rhs: &Array1<f64>| inverse.dot(rhs);
-        let normalizer = ConeNormalizer::evaluate(rows, bounds, beta, gradient, &solve)
-            .unwrap_or_else(|refusal| panic!("the covariance form converges: {refusal}"));
-        let half_log_det = 0.5 * log_det_spd(m);
-        let (p, q) = (m.nrows(), rows.nrows());
-        let magnitude = half_log_det.abs()
-            + normalizer.value().abs()
-            + 0.5 * gradient.dot(&inverse.dot(gradient)).abs()
-            + normalizer.log_mass().abs();
-        (half_log_det + normalizer.value(), accumulation_growth(p * p + 4 * q * q + 8 * q) * magnitude)
-    }
 
     /// Central differences of `f` at `h` and `h/2`, Richardson-combined, with an error bar: the gap
     /// between the two levels plus the noise `noise` of each evaluation, which a difference quotient
@@ -1793,24 +1813,20 @@ mod tests {
         }
     }
 
-    /// gam#3257, gam#4573: on the incident's own pricing EP reaches its fixed point, and `L` lands
-    /// within the band it reports of that fixed point's `L`, under either damping rule.
+    /// EP reaches its fixed point on a hard pricing, and `L` lands within the band it reports
+    /// of that point's `L`, under either damping rule (gam#3257, gam#4573).
     ///
-    /// The instance is the incident itself: the first cone-Laplace pricing whose EP reached 100 000
-    /// sweeps in the binomial `flexible(probit)` fit of the issue's (3014, 2000) sample, captured at
-    /// `7e3646325d`. Eleven rows `β_w ≥ 0` on a 13-coefficient mode, one at the wall, and a warp
-    /// block penalized at `λ ≈ 1.4·10⁷`. Its EP map has spectral radius 1.8 at the fixed point, so
-    /// undamped sweeps diverge and damped ones crawl (156 746 sweeps under the halve-only rule, and
-    /// past an hour inside one fit under the recovering one).
+    /// The instance is a cone-Laplace pricing of the binomial `flexible(probit)` fit: eleven
+    /// rows `β_w ≥ 0` on a 13-coefficient mode, one at the wall, and a warp block penalized at
+    /// `λ ≈ 1.4·10⁷`. Its EP map has spectral radius 1.8 at the fixed point, so undamped sweeps
+    /// diverge and damped ones crawl.
     ///
-    /// `EXACT` is the fixed point's `L` from the same `(M, g, β̂, A, b)`, computed independently of
-    /// this module in 40-digit arithmetic (Newton on the EP fixed point to a residual of 3e-33; `L`
-    /// is second-order flat in the sites there). Before this change the two rules priced `L` at
-    /// 78.0981974 and 78.0981932, 8e-6 and 4e-6 from it, against reported bands near 7e-12: the band
-    /// carried neither `Λ`'s conditioning nor the sites' distance from their fixed point. Each is
-    /// now carried, so each run's `L` must be within its own band of `EXACT`.
+    /// `EXACT` is the fixed point's `L` from the same `(M, g, β̂, A, b)` in 40-digit
+    /// arithmetic, by Newton on the EP fixed point to a residual of 3e-33. A band that carries
+    /// neither `Λ`'s conditioning nor the sites' distance from their fixed point is near 7e-12,
+    /// and the two rules' `L` were 8e-6 and 4e-6 off.
     ///
-    /// No sweep count is asserted: that number belongs to the EP map and the damping, not to the
+    /// No sweep count is asserted: it belongs to the EP map and the damping, not to the
     /// contract.
     #[test]
     fn ep_prices_the_3257_capture_within_its_band_of_the_exact_fixed_point_4573() {
@@ -1936,44 +1952,133 @@ mod tests {
         }
     }
 
-    /// Where `M` is positive definite the term is the covariance form's `½ln|M| + C`: the same EP
-    /// fixed point read through `Λ` instead of `W`. Three rows (two active with correlated normals,
-    /// one inactive), a fourth far beyond the horizon, which does not enter.
+    /// Correlated rows on which a Newton step and the sweeps after it undo each other: EP must end,
+    /// with a term or a refusal. The mode is zero, so the bounds are the slacks negated.
     #[test]
-    fn the_term_is_the_covariance_form_where_the_precision_is_positive_definite_2765() {
-        let m = array![
-            [2.0, 0.3, -0.2, 0.1],
-            [0.3, 1.5, 0.4, 0.0],
-            [-0.2, 0.4, 1.2, 0.3],
+    fn ep_ends_where_its_sweeps_undo_its_newton_steps() {
+        for (precision, gradient, rows, bounds) in [
+            (
+                array![[1.3415593776003112, 0.14829966000563122, 0.5350165395455658], [0.14829966000563122, 0.4149915544075056, -0.01875649684855588], [0.5350165395455658, -0.01875649684855588, -0.729467804374818]],
+                array![0.19017360732093982, 0.05698728710977458, 2.5440200529074968],
+                array![[0.07452660482951916, 0.022332589083032452, 0.9969689266157864], [0.05829169560302411, 0.03039349530516377, 0.9978368171534159]],
+                array![0.0, -0.001296490298842633],
+            ),
+            (
+                array![[1.8658341858224203, -6.9481133493279525, -1.461031315078989], [-6.9481133493279525, 4.2391341255789765, 2.7275347498968556], [-1.461031315078989, 2.7275347498968556, 0.8425704169925676]],
+                array![-3.232371567540496, -4.670767165769497, 0.5039204125128751],
+                array![[-0.5668365478659437, -0.8190771020006538, 0.08836871042190352], [-0.45022112068173825, -0.8929163613456989, 0.0011463565052229065], [-0.47124402753729916, -0.8786263326949156, 0.07710274966243888], [-0.48218215973027817, -0.8692073094967331, 0.10944870010783572], [-0.5602012283678981, -0.8265022942790221, 0.05539441566268909]],
+                array![0.0, -0.2117062693709335, -2.1935135718886287, -0.012511289445922393, -2.3961397056590283],
+            ),
+            (
+                array![[-4.856629773604722]],
+                array![5.5512998484338105],
+                array![[1.0], [1.0]],
+                array![0.0, -0.0021246788282424708],
+            ),
+        ] {
+            let beta = Array1::<f64>::zeros(gradient.len());
+            match ConeLaplace::evaluate(&rows, &bounds, &beta, &gradient, &precision) {
+                Ok(term) => assert!(term.value().is_finite() && term.value_band().is_finite()),
+                Err(refusal) => assert!(
+                    matches!(refusal, ConeLaplaceRefusal::NotContracting { .. }),
+                    "{refusal}"
+                ),
+            }
+        }
+    }
+
+    /// Rows with `M⁻¹`-orthogonal normals: `L = ½ln|M| + Σ_i (−½w_iμ_i² − ln Φ((d_i − w_iμ_i)/√w_i))`
+    /// exactly, `w_i = a_iᵀM⁻¹a_i`. The second row goes from active through its switch to
+    /// inactive, where `½ln|ZᵀMZ|` on the face jumps and `L` does not. The last row is far beyond
+    /// the horizon and does not enter, and a row given twice enters once.
+    #[test]
+    fn rows_with_independent_normals_have_the_exact_term_2765() {
+        let root: Array2<f64> = array![
+            [1.4, 0.0, 0.0, 0.0],
+            [0.3, 1.2, 0.0, 0.0],
+            [-0.2, 0.4, 1.1, 0.0],
             [0.1, 0.0, 0.3, 0.9]
         ];
-        let rows = array![
-            [1.0, 0.0, 0.0, 0.0],
-            [0.6, 0.8, 0.0, 0.0],
-            [0.0, 0.3, 1.0, 0.0],
-            [0.0, 0.0, 0.0, 1.0]
-        ];
+        let m = root.dot(&root.t());
+        let scales: Array1<f64> = array![1.3, 1.0, 0.5, 2.0];
+        let rows = Array2::from_shape_fn((4, 4), |(i, j)| scales[i] * root[[j, i]]);
         let beta = array![0.5, -0.2, 0.4, 0.1];
-        let bounds = rows.dot(&beta) - array![0.0, 0.0, 0.35, 1.0e3];
-        let gradient = rows.t().dot(&array![1.3, 0.7, 0.0, 0.0]);
-        let term = ConeLaplace::evaluate(&rows, &bounds, &beta, &gradient, &m)
-            .unwrap_or_else(|refusal| panic!("the term converges: {refusal}"));
-        let (covariance, covariance_band) = covariance_form(&rows, &bounds, &beta, &gradient, &m);
-        let bar = 8.0 * (term.value_band() + covariance_band);
-        eprintln!(
-            "[2765-CL] L {:.15e} covariance {covariance:.15e} gap {:e} bar {bar:e} rows {} sweeps {}",
-            term.value(),
-            (term.value() - covariance).abs(),
-            term.retained_rows(),
-            term.sweeps()
-        );
-        assert_eq!(term.retained_rows(), 3, "the row 1e3 beyond its bound does not enter");
-        assert!(
-            (term.value() - covariance).abs() <= bar,
-            "L {} against the covariance form {covariance}: gap {:e} above {bar:e}",
-            term.value(),
-            (term.value() - covariance).abs()
-        );
+        let half_log_det = root.diag().iter().map(|pivot| pivot.ln()).sum::<f64>();
+        for (multiplier, slack) in [(0.7, 0.0), (1e-7, 0.0), (0.0, 0.0), (0.0, 1e-7), (0.0, 0.4)] {
+            let multipliers: Array1<f64> = array![1.3, multiplier, 0.0, 0.0];
+            let slacks: Array1<f64> = array![0.0, slack, 0.35, 1.0e3];
+            let bounds = rows.dot(&beta) - &slacks;
+            let gradient = rows.t().dot(&multipliers);
+            let term = ConeLaplace::evaluate(&rows, &bounds, &beta, &gradient, &m)
+                .unwrap_or_else(|refusal| panic!("the term converges: {refusal}"));
+            let (mut exact, mut magnitude) = (half_log_det, half_log_det.abs());
+            for ((mu, d), scale) in multipliers.iter().zip(&slacks).zip(&scales) {
+                let drop = 0.5 * (scale * mu).powi(2);
+                let log_mass = normal_logcdf(d / scale - scale * mu);
+                exact -= drop + log_mass;
+                magnitude += drop + log_mass.abs();
+            }
+            let bar = 8.0 * (term.value_band() + accumulation_growth(64) * magnitude);
+            assert_eq!(term.retained_rows(), 3, "the row 1e3 beyond its bound does not enter");
+            let twice = [0, 1, 1, 2, 3];
+            let repeated = ConeLaplace::evaluate(
+                &rows.select(Axis(0), &twice),
+                &bounds.select(Axis(0), &twice),
+                &beta,
+                &gradient,
+                &m,
+            )
+            .unwrap_or_else(|refusal| panic!("the term with a repeated row converges: {refusal}"));
+            assert_eq!(repeated.retained_rows(), 3, "a repeated row is one half-space");
+            assert!((repeated.value() - exact).abs() <= bar, "{} against {exact}", repeated.value());
+            assert!(
+                (term.value() - exact).abs() <= bar,
+                "μ = {multiplier}, d = {slack}: L {} against {exact}, gap {:e} above {bar:e}",
+                term.value(),
+                (term.value() - exact).abs()
+            );
+        }
+    }
+
+    /// More rows than one block of a sweep holds: the posterior a sweep carries across its blocks is
+    /// the one its new sites give.
+    #[test]
+    fn a_sweep_over_several_blocks_carries_the_posterior_of_its_sites_4567() {
+        let (q, p) = (2 * SWEEP_BLOCK + 9, 6);
+        let raw = Array2::from_shape_fn((q, p), |(i, j)| (1.7 * (i * (j + 1)) as f64 + j as f64).cos());
+        let norms = raw.mapv(|value| value * value).sum_axis(Axis(1)).mapv(f64::sqrt);
+        let rows = &raw / &norms.insert_axis(Axis(1));
+        let m = Array2::from_shape_fn((p, p), |(i, j)| {
+            if i == j { 2.0 + 0.3 * i as f64 } else { 0.4 / (1.0 + i.abs_diff(j) as f64) }
+        });
+        // Two active rows, one in the first block and one in the last.
+        let multipliers =
+            Array1::from_shape_fn(q, |i| if i == 3 { 0.7 } else if i == q - 2 { 1.1 } else { 0.0 });
+        let slack =
+            Array1::from_shape_fn(q, |i| if multipliers[i] > 0.0 { 0.0 } else { 0.4 + 0.02 * i as f64 });
+        let gradient = rows.t().dot(&multipliers);
+        let (mut tau, mut nu) = (&multipliers * &multipliers, 2.0 * &multipliers);
+        let mode = ModeSites {
+            precision_m: &m,
+            gradient: &gradient,
+            rows: &rows,
+            slack: &slack,
+            growth: accumulation_growth(p * p + 4 * q * q),
+            sweep: 1,
+        };
+        let formed = |tau: &Array1<f64>, nu: &Array1<f64>| {
+            gaussian_part(&m, &gradient, &rows, &slack, tau, nu, 1)
+                .unwrap_or_else(|refusal| panic!("the sites have a posterior: {refusal}"))
+        };
+        let mut part = formed(&tau, &nu);
+        let (step, moved) = sweep_sites(&mode, &mut part, &mut tau, &mut nu, 1.0)
+            .unwrap_or_else(|refusal| panic!("the sweep runs: {refusal}"));
+        assert!(moved && step > 1.0 && tau.iter().all(|&site| site != 0.0));
+        let exact = formed(&tau, &nu);
+        let gap = |a: &Array2<f64>, b: &Array2<f64>| (a - b).iter().fold(0.0_f64, |m, d| m.max(d.abs()));
+        assert!(gap(&part.inverse, &exact.inverse) < 1e-12, "{:e}", gap(&part.inverse, &exact.inverse));
+        let offset = (&part.mean_offset - &exact.mean_offset).iter().fold(0.0_f64, |m, d| m.max(d.abs()));
+        assert!(offset < 1e-12, "{offset:e}");
     }
 
     /// One active row with multiplier `μ`, normal curvature `σ` given the face, and a unit face
@@ -2326,9 +2431,8 @@ mod tests {
     /// crossing, against the same finite differences.
     #[test]
     fn the_capacitance_route_carries_the_same_site_motion_2765() {
-        let retained = Family::new(0.3).term([0.0, 0.0]).retained_rows();
         assert_eq!(
-            SiteMotionRoute::cheaper(retained, 3),
+            SiteMotionRoute::cheaper(&Family::new(0.3).term([0.0, 0.0]).rows),
             SiteMotionRoute::Direct,
             "the family reaches the capacitance by cost, so fixing it here tests nothing new"
         );
@@ -2340,6 +2444,49 @@ mod tests {
                 .through(SiteMotionRoute::Capacitance)
                 .check_second_order(&format!("capacitance, moving rows, M11 {corner}"));
         }
+    }
+
+    /// Rows over separate blocks of coefficients, as a family gives them that bounds each block on
+    /// its own: only the pairs inside a block carry the variance channel, and both routes solve the
+    /// same system.
+    #[test]
+    fn rows_over_separate_blocks_have_the_same_motion_on_both_routes() {
+        let (blocks, width, per_block) = (3, 2, 8);
+        let (q, p) = (blocks * per_block, blocks * width);
+        let rows = Array2::from_shape_fn((q, p), |(j, a)| {
+            let angle = 0.1 + 0.15 * (j % per_block) as f64;
+            match (a / width == j / per_block, a % width) {
+                (false, _) => 0.0,
+                (true, 0) => angle.cos(),
+                (true, _) => angle.sin(),
+            }
+        });
+        assert_eq!(coupled_pairs(&rows).len(), blocks * width * (width + 1) / 2);
+        let m = Array2::from_shape_fn((p, p), |(i, j)| {
+            if i == j { 2.0 + 0.3 * i as f64 } else { 0.4 / (1.0 + i.abs_diff(j) as f64) }
+        });
+        let term = ConeLaplace::evaluate(
+            &rows,
+            &Array1::zeros(q),
+            &Array1::from_elem(p, 0.3),
+            &Array1::zeros(p),
+            &m,
+        )
+        .unwrap_or_else(|refusal| panic!("the term converges: {refusal}"));
+        assert_eq!(term.retained_rows(), q);
+        let solved = |route| {
+            let system = term
+                .fixed_point()
+                .form(route)
+                .unwrap_or_else(|refusal| panic!("{route:?} factors: {refusal}"));
+            let mut motion = Array1::from_shape_fn(2 * q, |i| (0.7 * i as f64).sin());
+            term.fixed_point().solve(&system.solver, &mut motion);
+            motion
+        };
+        let (direct, reduced) = (solved(SiteMotionRoute::Direct), solved(SiteMotionRoute::Capacitance));
+        let largest = |x: &Array1<f64>| x.iter().fold(0.0_f64, |m, value| m.max(value.abs()));
+        let gap = largest(&(&direct - &reduced));
+        assert!(gap <= 1e-10 * largest(&direct), "{gap:e} on {:e}", largest(&direct));
     }
 
     /// One active row whose curvature along its normal runs from inside the continuation to far past

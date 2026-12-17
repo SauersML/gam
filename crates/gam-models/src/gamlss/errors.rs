@@ -109,14 +109,6 @@ pub(crate) const EXACT_DENSE_BLOCK_BUDGET_BYTES: usize = 512 * 1024 * 1024;
 
 pub(crate) const EXACT_DENSE_TOTAL_BUDGET_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
-/// Row count from which `gamlss_rowwise_map` and `gamlss_rowwise_map_result` map
-/// rows on rayon workers.
-///
-/// Work bound (#2469): result-invariant. Both sides evaluate `f(i)` for every row
-/// and return the values in index order, so they are identical. When several rows
-/// fail, which row's error comes back can differ.
-pub(crate) const GAMLSS_ROWWISE_PAR_MIN_N: usize = 4096;
-
 pub(crate) const GAMLSS_PROJECTED_TRACE_TARGET_BYTES: usize = 32 * 1024 * 1024;
 
 pub(crate) const GAMLSS_PROJECTED_TRACE_MIN_CHUNK_ROWS: usize = 64;
@@ -138,33 +130,6 @@ pub(crate) fn gamlss_projected_trace_chunk_rows(
         GAMLSS_PROJECTED_TRACE_MIN_CHUNK_ROWS,
         GAMLSS_PROJECTED_TRACE_MAX_CHUNK_ROWS,
     )
-}
-
-pub(crate) fn gamlss_rowwise_map<F>(n: usize, f: F) -> Array1<f64>
-where
-    F: Fn(usize) -> f64 + Sync,
-{
-    if n >= GAMLSS_ROWWISE_PAR_MIN_N {
-        Array1::from((0..n).into_par_iter().map(&f).collect::<Vec<f64>>())
-    } else {
-        Array1::from_iter((0..n).map(f))
-    }
-}
-
-pub(crate) fn gamlss_rowwise_map_result<F>(n: usize, f: F) -> Result<Array1<f64>, String>
-where
-    F: Fn(usize) -> Result<f64, String> + Sync,
-{
-    if n >= GAMLSS_ROWWISE_PAR_MIN_N {
-        let values: Result<Vec<f64>, String> = (0..n).into_par_iter().map(&f).collect();
-        Ok(Array1::from(values?))
-    } else {
-        let mut out = Array1::<f64>::zeros(n);
-        for i in 0..n {
-            out[i] = f(i)?;
-        }
-        Ok(out)
-    }
 }
 
 pub(crate) enum DenseOrOperator<'a> {

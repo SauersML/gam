@@ -16,14 +16,7 @@ fn time_block_post_update_leaves_beta_unchanged() {
         name: "time_transform".to_string(),
         design: DesignMatrix::Dense(DenseDesignMatrix::from(Array2::<f64>::zeros((1, 1)))),
         offset: Array1::zeros(1),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
 
     let feasible = family
@@ -284,14 +277,7 @@ fn linkwiggle_block_post_update_leaves_beta_unchanged() {
         name: "linkwiggle".to_string(),
         design: DesignMatrix::Dense(DenseDesignMatrix::from(Array2::<f64>::zeros((1, 2)))),
         offset: Array1::zeros(1),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
     let returned = family
         .post_update_block_beta(
@@ -970,9 +956,6 @@ fn prepare_model_accepts_time_initializer_when_offset_completes_guard() {
         }),
         timewiggle_block: None,
         linkwiggle_block: None,
-        cache_session: None,
-        persistent_warm_start_store: None,
-        cache_mirror_sessions: Vec::new(),
         baseline_theta_tangents: None,
     };
 
@@ -1044,9 +1027,6 @@ fn prepare_model_seeds_structural_time_initializer_when_offset_equals_guard() {
         }),
         timewiggle_block: None,
         linkwiggle_block: None,
-        cache_session: None,
-        persistent_warm_start_store: None,
-        cache_mirror_sessions: Vec::new(),
         baseline_theta_tangents: None,
     };
 
@@ -1115,9 +1095,6 @@ fn prepare_model_assigns_distinct_descending_gauge_priorities() {
         }),
         timewiggle_block: None,
         linkwiggle_block: None,
-        cache_session: None,
-        persistent_warm_start_store: None,
-        cache_mirror_sessions: Vec::new(),
         baseline_theta_tangents: None,
     };
 
@@ -1199,9 +1176,6 @@ fn prepare_model_fixes_the_constant_log_sigma_the_threshold_scale_aliases() {
         }),
         timewiggle_block: None,
         linkwiggle_block: None,
-        cache_session: None,
-        persistent_warm_start_store: None,
-        cache_mirror_sessions: Vec::new(),
         baseline_theta_tangents: None,
     };
 

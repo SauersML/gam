@@ -64,8 +64,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           ref: ${{ inputs.base_sha || github.sha }}
-          # The root build.rs reads who last edited it, which a shallow clone hides.
-          fetch-depth: 0
+          fetch-depth: 2 # the root build.rs compares SPEC.md with the parent commit
           filter: blob:none
 
       - uses: SauersML/gam/.github/actions/setup-bench-r@main

@@ -2,9 +2,6 @@
 //! exact caches and rigid tensors, never another search's and never the
 //! process-wide store's, so its result does not depend on which searches ran
 //! beside it: a member's values are bit-identical at one lane and at six.
-//!
-//! Ban-scanner-safe: a bare `#[cfg(test)] mod multistart_member_2359_tests;` in
-//! `bms/mod.rs` with the allowed `*_tests` name.
 
 use super::family::*;
 use super::row_kernel::{

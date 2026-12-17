@@ -222,7 +222,7 @@ def test_scalar_bs_on_te_applies_to_every_margin():
     z = x[::-1] ** 2
     model = gamfit.fit({"y": y, "x": x, "z": z}, "y ~ te(x, z, bs=cr)", family="gaussian")
     assert np.all(np.isfinite(_predict(model, {"x": x, "z": z})))
-    with pytest.raises(gamfit.errors.FormulaError, match="not a supported penalized-spline margin"):
+    with pytest.raises(gamfit.errors.FormulaError, match="is not a penalized-spline margin"):
         gamfit.fit({"y": y, "x": x, "z": z}, "y ~ te(x, z, bs=re)", family="gaussian")
 
 

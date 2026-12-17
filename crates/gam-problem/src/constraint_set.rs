@@ -303,8 +303,6 @@ where
             limit = ContractFeasibleStep {
                 fraction,
                 blocking_row: Some(row),
-                blocking_scaled_slack: slack,
-                blocking_scaled_drift: drift,
             };
         }
     }
@@ -327,11 +325,6 @@ pub struct ContractFeasibleStep {
     pub fraction: f64,
     /// Row that limited `fraction`, if any.
     pub blocking_row: Option<usize>,
-    /// Scaled slack `(a·β − b)/‖a‖` of `blocking_row` at `β`.
-    pub blocking_scaled_slack: f64,
-    /// Scaled drift `(a·δ)/‖a‖` of `blocking_row` (strictly negative when a
-    /// row blocks).
-    pub blocking_scaled_drift: f64,
 }
 
 impl ContractFeasibleStep {
@@ -339,8 +332,6 @@ impl ContractFeasibleStep {
     pub(crate) const UNLIMITED: Self = Self {
         fraction: 1.0,
         blocking_row: None,
-        blocking_scaled_slack: f64::INFINITY,
-        blocking_scaled_drift: 0.0,
     };
 
 }
@@ -669,34 +660,6 @@ impl KhatriRaoConeConstraints {
     pub fn to_dense(&self) -> Result<LinearInequalityConstraints, String> {
         let all: Vec<usize> = (0..self.nrows()).collect();
         self.gather_rows(&all)
-    }
-}
-
-/// A row index in a [`ConstraintSet`]'s OWN constraint-row space — the space
-/// addressed by [`ConstraintSet::values`], [`ConstraintSet::bound`] and
-/// [`ConstraintSet::row_norm`], i.e. `0..nrows()`.
-///
-/// This is NOT a coefficient (β) index. The two spaces have different sizes
-/// (`nrows()` vs `ncols()`) and different meanings, and they coincide only in
-/// the special case of a square carrier whose row `r` is exactly the box
-/// `β_r ≥ 0`. A block-diagonal composition breaks that coincidence: its row ids
-/// are the CONCATENATION of the member row counts while its columns are the
-/// concatenation of the member column ranges, so as soon as one member has
-/// `nrows() < ncols()` (a monotone sub-basis alongside unconstrained intercept /
-/// covariate columns) row id `r` of a later block names a β coordinate owned by
-/// an EARLIER block. The newtype exists so that mistake cannot be made silently.
-/// `ConstraintSet` exposes no row-to-coefficient map; a Khatri-Rao cone row's
-/// coefficients come from `KhatriRaoConeConstraints::row_column_support`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ConstraintRowId(pub usize);
-
-impl ConstraintRowId {
-    /// The raw index, for addressing a `values()` / `bound()` / `row_norm()`
-    /// result. Deliberately explicit: reach for this only when indexing
-    /// something that really is in constraint-row space.
-    #[inline]
-    pub fn index(self) -> usize {
-        self.0
     }
 }
 
@@ -1042,29 +1005,19 @@ impl ConstraintSet {
     ///
     /// Like the contract rule, this one is TOTAL (gam#2721): a row that cannot
     /// be decided by comparison — a non-finite row norm, bound, `a·β` or `a·δ`
-    /// — and that was not explicitly skipped is refused, because every
+    /// — is refused, because every
     /// comparison it would otherwise feed is false for `NaN` and the answer
     /// would be an unlimited `t = 1`.
     pub fn max_feasible_step(
         &self,
         beta: ArrayView1<'_, f64>,
         delta: ArrayView1<'_, f64>,
-        skip_rows: &[usize],
     ) -> Result<(f64, Option<usize>), String> {
         let values = self.values(beta)?;
         let directional = self.values(delta)?;
-        let mut skip = vec![false; values.len()];
-        for &row in skip_rows {
-            if row < skip.len() {
-                skip[row] = true;
-            }
-        }
         let mut step = 1.0_f64;
         let mut blocking = None;
         for row in 0..values.len() {
-            if skip[row] {
-                continue;
-            }
             let norm = self.row_norm(row)?;
             let bound = self.bound(row)?;
             let value = values[row];
@@ -1285,16 +1238,16 @@ mod tests {
         // row 0 rate = ψ_0·(0,−1) = −0.5, slack 1.05 → t = 2.1).
         let delta = array![0.0_f64, 0.0, 0.0, -1.0, 0.0, 0.0];
         let (step, blocking) = set
-            .max_feasible_step(beta.view(), delta.view(), &[])
+            .max_feasible_step(beta.view(), delta.view())
             .expect("step");
         assert!((step - 0.1).abs() < 1e-14, "expected 0.1, got {step}");
         assert_eq!(blocking, Some(2));
-        // Skipping the blocking row exposes the next ratio (row 0, t = 2.1 → clamped to 1).
-        let (step_skipped, blocking_skipped) = set
-            .max_feasible_step(beta.view(), delta.view(), &[2])
-            .expect("step skipped");
-        assert!((step_skipped - 1.0).abs() < 1e-14);
-        assert_eq!(blocking_skipped, None);
+        // Along a twentieth of that direction every ratio is at least 2, so the whole step is feasible.
+        let short = delta.mapv(|d| 0.05 * d);
+        let whole = set
+            .max_feasible_step(beta.view(), short.view())
+            .expect("short step");
+        assert_eq!(whole, (1.0, None));
     }
 
     #[test]

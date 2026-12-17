@@ -22,10 +22,7 @@
 //! verdict's text.
 
 use csv::StringRecord;
-use gam::{
-    FailureCategory, FitConfig, encode_recordswith_inferred_schema, fit_from_formula,
-    init_parallelism,
-};
+use gam::{FailureCategory, FitConfig, encode_recordswith_inferred_schema, fit_from_formula};
 
 /// Every row has its event at `exp(x)`.
 fn rows_without_scatter(n: usize) -> gam::data::EncodedDataset {
@@ -41,7 +38,6 @@ fn rows_without_scatter(n: usize) -> gam::data::EncodedDataset {
 
 #[test]
 fn survival_transformation_search_failure_raises_its_category_2937() {
-    init_parallelism();
     let data = rows_without_scatter(80);
     let config = FitConfig {
         survival_likelihood: Some("transformation".to_string()),

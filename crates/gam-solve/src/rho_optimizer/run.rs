@@ -276,31 +276,13 @@ pub(crate) struct OuterConfig {
     pub(crate) inner_progress: Option<InnerProgressFeedback>,
     pub(crate) operator_initial_trust_radius: Option<f64>,
     pub(crate) arc_initial_regularization: Option<f64>,
-    /// Optional persistent-cache session. When `Some`, every finite objective
-    /// evaluation is written through to disk (rate-limited, atomic-rename)
-    /// and the best on-disk rho is prepended as a seed at the start of each
-    /// plan attempt. Defaulted off so test-only paths skip filesystem I/O.
-    pub(crate) cache_session: Option<Arc<CacheSession>>,
-    /// Optional mirror cache sessions. Checkpoints and successful finalize
-    /// writes are also written to each of these sessions (different keys,
-    /// shared store). Used for hierarchical broadcast: the current best ρ is
-    /// written to the exact-key (primary) AND the data-independent
-    /// seed-prefix key so the next fit with related structure can warm-start
-    /// from this one, even after an interrupted run.
-    pub(crate) cache_mirror_sessions: Vec<Arc<CacheSession>>,
     pub(crate) problem_size: OuterProblemSize,
-    /// Converged exact outer Hessian `H(θ̂)` transferred from a prior
-    /// structurally-matching fit via the persistent cache (a warm-start *hit*),
-    /// in the full θ layout. When present and SPD, the BFGS host path seeds its
-    /// iter-0 metric with `InitialMetric::DenseInverseHessian(H⁻¹)` so the first
-    /// outer step is quasi-Newton instead of unscaled steepest descent — the
-    /// dominant LOSO line-search-bracketing cost (each bracketing probe is a
-    /// full inner joint-Newton re-solve). Strictly stronger than the scalar
-    /// `1/‖g₀‖` metric: it carries the full anisotropic curvature, which across
-    /// folds (one held-out point) is nearly identical to this fold's. Never
-    /// changes the converged optimum — BFGS reaches `∇V=0` under any SPD initial
-    /// metric. `None` on every cold-start / no-cache / pre-Hessian-schema path,
-    /// which falls back to the scalar warm metric byte-for-byte.
+    /// Exact outer Hessian at `initial_rho` from the sampled pilot this search
+    /// polishes, in the full θ layout. When SPD, the BFGS host path seeds its
+    /// iter-0 metric with `InitialMetric::DenseInverseHessian(H⁻¹)`, so the first
+    /// outer step is quasi-Newton instead of unscaled steepest descent. It never
+    /// changes the converged optimum: BFGS reaches `∇V=0` under any SPD initial
+    /// metric. `None` falls back to the scalar warm metric.
     pub(crate) warm_start_outer_hessian: Option<Array2<f64>>,
     /// Per-ρ-coordinate structural keys, in the objective's NATIVE (formula)
     /// coordinate order, used to make the outer smoothing-parameter search
@@ -325,45 +307,6 @@ pub(crate) struct OuterConfig {
     /// caller's native order when the text is written, rather than patched after
     /// the run returns.
     pub(crate) native_coordinate_order: Option<Vec<usize>>,
-    /// A CALLER'S absolute requirement on the projected outer gradient norm,
-    /// honoured by the search and not merely checked at the end (#2568).
-    ///
-    /// The engine's own stationarity bound is a function of the FIT, not a
-    /// constant of the engine: it is a widening ladder anchored on the
-    /// criterion's magnitude and the optimizer's terminal state. That is right
-    /// for minting a model, and it means two fits on the same data in the same
-    /// call can be certified against bounds four orders apart -- measured on
-    /// #2568 at `2.0708e-4` for one and **exactly `1.000e0`** for its
-    /// companion, the latter being the saturated score-relative flat-valley
-    /// value -- a rung since deleted (#2458), because it was a constant
-    /// selected by an exit reason and it won precisely where the probe-noise
-    /// MEASUREMENT had declined to license any bound. A consumer
-    /// whose accuracy requirement is stricter than whatever the ladder happens
-    /// to compute had no supported way to impose it.
-    ///
-    /// Reading `|Pg|` off the summary and thresholding it afterwards is not the
-    /// same thing, and is the shape SPEC-20 exists to prevent: it mints a
-    /// replayable, diagnostics-clean fit the consumer must then reject. Nothing
-    /// made the optimizer *work harder* to reach the stricter standard.
-    ///
-    /// So this number enters in BOTH places that decide the outcome:
-    ///
-    /// * [`outer_gradient_tolerance`] floors the solver's convergence band at
-    ///   it, so the outer loop keeps going instead of stopping at a looser
-    ///   sealed bound -- the load-bearing half;
-    /// * the certificate's bound ladder is CAPPED by it, so a point the engine
-    ///   would have certified against a wider rung is refused, reporting
-    ///   [`StationarityBoundSource::CallerRequirement`] and naming the engine's
-    ///   own bound alongside it.
-    ///
-    /// The cap is applied to the ladder's TOP, after every widening rung, which
-    /// is why it cannot be defeated by a rung that fires later. It never
-    /// loosens: a requirement weaker than the engine's own bound leaves the
-    /// engine's in force, because a caller asking for less accuracy than the
-    /// engine already guarantees is not asking for anything.
-    ///
-    /// `None` reproduces today's behaviour byte-for-byte on every path.
-    pub(crate) required_projected_gradient_norm: Option<f64>,
     /// Require the terminal mint to carry a measured, raw PSD Hessian.
     ///
     /// The general certificate may admit a tiny assembled negative direction
@@ -422,7 +365,6 @@ impl Default for OuterConfig {
     fn default() -> Self {
         Self {
             tolerance: 1e-5,
-            required_projected_gradient_norm: None,
             require_measured_psd: false,
             preliminary: false,
             max_iter: UNBOUNDED_OUTER_ITERATIONS,
@@ -439,8 +381,6 @@ impl Default for OuterConfig {
             inner_progress: None,
             operator_initial_trust_radius: None,
             arc_initial_regularization: None,
-            cache_session: None,
-            cache_mirror_sessions: Vec::new(),
             problem_size: OuterProblemSize::default(),
             warm_start_outer_hessian: None,
             initial_curvature: None,
@@ -472,8 +412,6 @@ pub struct OuterProblem {
     psi_dim: usize,
     barrier_config: Option<BarrierConfig>,
     tolerance: f64,
-    /// See [`OuterConfig::required_projected_gradient_norm`] (#2568).
-    required_projected_gradient_norm: Option<f64>,
     require_measured_psd: bool,
     preliminary: bool,
     max_iter: usize,
@@ -486,8 +424,6 @@ pub struct OuterProblem {
     inner_progress: Option<InnerProgressFeedback>,
     operator_initial_trust_radius: Option<f64>,
     arc_initial_regularization: Option<f64>,
-    cache_session: Option<Arc<CacheSession>>,
-    cache_mirror_sessions: Vec<Arc<CacheSession>>,
     problem_size: OuterProblemSize,
     rho_canonical_keys: Option<Vec<u64>>,
     /// The inner mode at one joined multistart seed: installed only at that
@@ -520,7 +456,6 @@ impl OuterProblem {
             psi_dim: 0,
             barrier_config: None,
             tolerance: 1e-5,
-            required_projected_gradient_norm: None,
             require_measured_psd: false,
             preliminary: false,
             max_iter: UNBOUNDED_OUTER_ITERATIONS,
@@ -533,8 +468,6 @@ impl OuterProblem {
             inner_progress: None,
             operator_initial_trust_radius: None,
             arc_initial_regularization: None,
-            cache_session: None,
-            cache_mirror_sessions: Vec::new(),
             problem_size: OuterProblemSize::default(),
             rho_canonical_keys: None,
             warm_start: None,
@@ -601,10 +534,6 @@ impl OuterProblem {
     // NOT add measure-jet-specific branches to this engine.
     pub fn with_psi_dim(mut self, dim: usize) -> Self {
         self.psi_dim = dim;
-        self
-    }
-    pub(crate) fn with_barrier(mut self, cfg: Option<BarrierConfig>) -> Self {
-        self.barrier_config = cfg;
         self
     }
     pub fn with_tolerance(mut self, tol: f64) -> Self {
@@ -740,52 +669,6 @@ impl OuterProblem {
         })
     }
 
-    /// Require the returned fit's projected outer gradient norm to satisfy
-    /// `|Pg| <= requirement`, and make the SEARCH pursue it (#2568).
-    ///
-    /// This is the caller-side floor the engine's own stationarity bound could
-    /// not previously express. Without it the engine's data-scaled ladder is the
-    /// only standard applied, and because that ladder is a function of the fit,
-    /// a fit can be certified at `|Pg| = 5.564e-1` against a bound that
-    /// saturated to exactly `1.000e0` while its companion on the same data in
-    /// the same call was held to `2.0708e-4`.
-    ///
-    /// Two consequences, and the first is the point:
-    ///
-    /// 1. the outer loop's convergence band is floored at `requirement`, so it
-    ///    keeps optimizing rather than stopping at a looser sealed bound;
-    /// 2. the certificate cannot mint above `requirement` -- the bound ladder is
-    ///    capped at it, so an unmet requirement is a typed refusal naming both
-    ///    `requirement` and the engine's own bound.
-    ///
-    /// A refusal is the CORRECT outcome when the requirement is unreachable on
-    /// the design: `|Pg| = 5.564e-1` may be a genuine floor of the criterion
-    /// there, and saying so beats certifying against `1.0`. Callers who want the
-    /// engine's judgement unmodified pass `None`, which is the default and is
-    /// byte-for-byte today's behaviour.
-    ///
-    /// Non-finite and non-positive values are rejected rather than silently
-    /// clamped: a requirement of `0.0` or `NaN` is not a stricter standard, it
-    /// is an unsatisfiable one, and honouring it would grind the outer loop to
-    /// `max_iter` and then refuse every fit.
-    pub fn with_required_projected_gradient_norm(mut self, requirement: Option<f64>) -> Self {
-        self.required_projected_gradient_norm = requirement.filter(|v| v.is_finite() && *v > 0.0);
-        self
-    }
-
-    pub fn with_cache_session(mut self, session: Arc<CacheSession>) -> Self {
-        self.cache_session = Some(session);
-        self
-    }
-
-    /// Attach mirror cache sessions that receive a broadcast copy of
-    /// the final-result finalize write. See
-    /// `OuterConfig::cache_mirror_sessions`.
-    pub fn with_cache_mirror_sessions(mut self, sessions: Vec<Arc<CacheSession>>) -> Self {
-        self.cache_mirror_sessions = sessions;
-        self
-    }
-
     pub fn with_problem_size(mut self, n_obs: usize, p_coefficients: usize) -> Self {
         self.problem_size.n_obs = Some(n_obs);
         self.problem_size.p_coefficients = Some(p_coefficients);
@@ -853,7 +736,6 @@ impl OuterProblem {
     pub(crate) fn config(&self) -> OuterConfig {
         OuterConfig {
             tolerance: self.tolerance,
-            required_projected_gradient_norm: self.required_projected_gradient_norm,
             require_measured_psd: self.require_measured_psd,
             preliminary: self.preliminary,
             max_iter: self.max_iter,
@@ -873,11 +755,7 @@ impl OuterProblem {
             inner_progress: self.inner_progress.clone(),
             operator_initial_trust_radius: self.operator_initial_trust_radius,
             arc_initial_regularization: self.arc_initial_regularization,
-            cache_session: self.cache_session.clone(),
-            cache_mirror_sessions: self.cache_mirror_sessions.clone(),
             problem_size: self.problem_size,
-            // Populated only by the persistent-cache resume path in `run` after
-            // a warm-start hit decodes a converged outer Hessian.
             warm_start_outer_hessian: None,
             initial_curvature: self.initial_curvature.clone(),
             rho_canonical_keys: self.rho_canonical_keys.clone(),
@@ -1005,241 +883,40 @@ impl OuterProblem {
     fn run_configured(
         &self,
         obj: &mut dyn OuterObjective,
-        mut config: OuterConfig,
+        config: OuterConfig,
         context: &str,
     ) -> Result<OuterResult, EstimationError> {
         // A warm start (`with_warm_start`): on the parent's inputs the point is
         // offered as a prior certificate, and a decline leaves this search to run
         // exactly as it runs cold; on other inputs this search, which certifies
-        // from its one derived start, runs cold. One warm-start source per
-        // search, so the cold run takes no cache session either.
-        if self.warm_start_source.is_some() {
-            if let Some(warm_start) = self.warm_start_for_this_search() {
-                if warm_start.same_inputs {
-                    match run_outer(obj, &resume_config(&config, warm_start), context) {
-                        Ok(result) => {
-                            warm_start.record(gam_problem::custom_family::WarmStartOutcome::Resumed);
-                            return Ok(result);
-                        }
-                        Err(decline) if self.resume_only => return Err(decline),
-                        Err(decline) => {
-                            log::debug!(
-                                "[OUTER] {context}: the parent's certified point is not certified \
-                                 for this search's criterion ({decline}); running the cold search"
-                            );
-                            warm_start
-                                .record(gam_problem::custom_family::WarmStartOutcome::NotUsed(RESUME_DECLINED));
-                            obj.reset();
-                        }
+        // from its one derived start, runs cold.
+        if let Some(warm_start) = self.warm_start_for_this_search() {
+            if warm_start.same_inputs {
+                match run_outer(obj, &resume_config(&config, warm_start), context) {
+                    Ok(result) => {
+                        warm_start.record(gam_problem::custom_family::WarmStartOutcome::Resumed);
+                        return Ok(result);
                     }
-                } else {
-                    warm_start.record(gam_problem::custom_family::WarmStartOutcome::NotUsed(
-                        "the fit's inputs differ from the parent's, and this search certifies from \
-                         its one derived start, so a new start would change the point it reports",
-                    ));
-                }
-            }
-            return run_outer(obj, &config, context);
-        }
-        let Some(session) = config.cache_session.clone() else {
-            return run_outer(obj, &config, context);
-        };
-        let key_hex = session.key().to_hex();
-        let short_key = &key_hex[..8.min(key_hex.len())];
-        let mut had_hit = false;
-        let mut cached_inner_seed: Option<BoundInnerSeed> = None;
-        if let Some(entry) = session.load() {
-            match classify_cache_entry_for_outer(&entry, self.n_params) {
-                CacheSeedDecision::ExactFinal {
-                    rho,
-                    beta,
-                    iterations,
-                    prior_obj_display,
-                } => {
-                    log::debug!(
-                        "[CACHE] final-hit key={}.. context={} rho_dim={} prior_obj={:.6e} iter={} action=resume-and-recertify",
-                        short_key,
-                        context,
-                        rho.len(),
-                        prior_obj_display,
-                        iterations,
-                    );
-                    config.initial_rho = Some(rho.clone());
-                    config.initial_rho_is_prior_terminal_certificate = true;
-                    if !beta.is_empty() {
-                        cached_inner_seed = Some(BoundInnerSeed {
-                            theta: rho,
-                            beta: Array1::from_vec(beta),
-                        });
-                    }
-                    had_hit = true;
-                }
-                CacheSeedDecision::Seed {
-                    rho,
-                    beta,
-                    hessian,
-                    prior_obj_display,
-                    iteration,
-                } => {
-                    let beta_len = beta.len();
-                    let beta_arr = if beta.is_empty() {
-                        None
-                    } else {
-                        Some(Array1::from_vec(beta))
-                    };
-                    // Adopt the transferred converged outer Hessian only when it
-                    // matches this fit's full-θ dimension; a dimension drift
-                    // (structural change the cache key did not capture) falls
-                    // back to the scalar warm metric in run_plan.
-                    config.warm_start_outer_hessian = if self.hessian.is_analytic() {
-                        hessian.and_then(|(dim, flat)| {
-                            if dim == self.n_params && flat.len() == dim * dim {
-                                Array2::from_shape_vec((dim, dim), flat).ok()
-                            } else {
-                                None
-                            }
-                        })
-                    } else {
-                        None
-                    };
-                    if config
-                        .initial_rho
-                        .as_ref()
-                        .is_none_or(|initial| initial != rho)
-                    {
+                    Err(decline) if self.resume_only => return Err(decline),
+                    Err(decline) => {
                         log::debug!(
-                            "[CACHE] hit  key={}.. context={} rho_dim={} beta_dim={} prior_obj={:.6e} iter={}",
-                            short_key,
-                            context,
-                            rho.len(),
-                            beta_len,
-                            prior_obj_display,
-                            iteration,
+                            "[OUTER] {context}: the parent's certified point is not certified \
+                             for this search's criterion ({decline}); running the cold search"
                         );
-                        config.initial_rho = Some(rho.clone());
-                        had_hit = true;
-                    } else {
-                        log::debug!(
-                            "[CACHE] hit  key={}.. context={} rho_dim={} beta_dim={} already-aligned prior_obj={:.6e}",
-                            short_key,
-                            context,
-                            rho.len(),
-                            beta_len,
-                            prior_obj_display,
+                        warm_start.record(
+                            gam_problem::custom_family::WarmStartOutcome::NotUsed(RESUME_DECLINED),
                         );
-                        had_hit = true;
-                    }
-                    if let Some(beta) = beta_arr {
-                        cached_inner_seed = Some(BoundInnerSeed { theta: rho, beta });
+                        obj.reset();
                     }
                 }
-                CacheSeedDecision::Discard {
-                    reason: "payload-shape-mismatch",
-                    ..
-                } => {
-                    log::debug!(
-                        "[CACHE] skip key={}.. context={} reason=payload-shape-mismatch n_params={}",
-                        short_key,
-                        context,
-                        self.n_params,
-                    );
-                }
-                CacheSeedDecision::Discard {
-                    reason,
-                    prior_obj_display,
-                    all_rho_finite,
-                } => {
-                    log::debug!(
-                        "[CACHE] skip key={}.. context={} reason={} prior_obj={:.6e} all_rho_finite={}",
-                        short_key,
-                        context,
-                        reason,
-                        prior_obj_display,
-                        all_rho_finite.unwrap_or(false),
-                    );
-                }
-            }
-        } else {
-            log::debug!(
-                "[CACHE] miss key={}.. context={} reason=fresh-fingerprint n_params={}",
-                short_key,
-                context,
-                self.n_params,
-            );
-        }
-        // Preserve the ownership relation between a cached coefficient vector
-        // and the exact outer coordinate that produced it. The runner installs
-        // this seed only after resetting for that bitwise-matching candidate;
-        // it is never replayed at another generated seed.
-        config.initial_inner_seed = cached_inner_seed;
-        let mut checkpointing = CheckpointingObjective::new(
-            obj,
-            Arc::clone(&session),
-            config.cache_mirror_sessions.clone(),
-        );
-        let result = run_outer(&mut checkpointing, &config, context);
-        // Attach β only when a beta-bearing evaluation surfaced it at this
-        // exact final ρ. Scalar terminal audits carry no β and may follow an
-        // evaluation elsewhere; a bare "last β" would manufacture a false
-        // (ρ, β) pair and let machine history select the next fit's basin
-        // (#2486). A rho-only payload is slower to resume but remains honest.
-        let final_beta = result
-            .as_ref()
-            .ok()
-            .and_then(|result| checkpointing.inner_beta_for(&result.rho));
-        if let Ok(result) = result.as_ref()
-            && result.final_value.is_finite()
-            && result.converged()
-            && result
-                .criterion_certificate
-                .as_ref()
-                .is_some_and(OuterCriterionCertificate::certifies)
-            && let Some(bytes) = encode_iterate(
-                &result.rho,
-                final_beta.as_ref(),
-                result.final_hessian.as_ref(),
-                result.final_value,
-                result.iterations as u64,
-            )
-        {
-            let saved = session.finalize(
-                &bytes,
-                Some(result.final_value),
-                Some(result.iterations as u64),
-            );
-            if saved {
-                log::debug!(
-                    "[CACHE] save key={}.. context={} final_obj={:.6e} iter={} resumed={}",
-                    short_key,
-                    context,
-                    result.final_value,
-                    result.iterations,
-                    had_hit,
-                );
-            }
-            // Broadcast finalize to mirror keys. The seed-prefix mirror
-            // exists so future fits with related-but-not-identical
-            // structure can warm-start from this run via the dispatcher's
-            // prefix lookup.
-            for mirror in &config.cache_mirror_sessions {
-                let mirror_saved = mirror.finalize(
-                    &bytes,
-                    Some(result.final_value),
-                    Some(result.iterations as u64),
-                );
-                if mirror_saved {
-                    let mirror_hex = mirror.key().to_hex();
-                    log::debug!(
-                        "[CACHE] save key={}.. context={} mirror final_obj={:.6e} iter={}",
-                        &mirror_hex[..8.min(mirror_hex.len())],
-                        context,
-                        result.final_value,
-                        result.iterations,
-                    );
-                }
+            } else {
+                warm_start.record(gam_problem::custom_family::WarmStartOutcome::NotUsed(
+                    "the fit's inputs differ from the parent's, and this search certifies from \
+                     its one derived start, so a new start would change the point it reports",
+                ));
             }
         }
-        result
+        run_outer(obj, &config, context)
     }
 
     /// Run the outer optimization and return an unforgeable certified-result
@@ -1925,6 +1602,7 @@ mod certified_outer_result_tests;
 #[path = "multistart.rs"]
 mod multistart;
 pub use multistart::MultistartOutcome;
+pub(crate) use multistart::certified_optimum;
 pub use multistart::probe_face_for_a_lower_basin;
 
 /// Typed refusal from [`audit_stationary_point`]. The rejected point and every
@@ -2680,15 +2358,6 @@ pub(crate) enum StationarityBoundSource {
     /// Only the ONE refusal on that route which has actually formed the
     /// residual carries this. Its eight early exits formed none, and now say so.
     FixedPointResidual,
-    /// The CALLER's `|Pg|` requirement (#2568), capping every rung above.
-    ///
-    /// The only member of this enum that is not the engine's own judgement, and
-    /// the only one that ever TIGHTENS the bound. Reported when the caller's
-    /// requirement is stricter than the ladder the engine would have applied, so
-    /// a reader can tell "the engine refused this" from "the engine would have
-    /// certified this and the caller would not" -- a distinction that matters
-    /// because the second is not a defect in the fit.
-    CallerRequirement,
     /// `|Pg|·√((tol − band_λ²)/λ̂²)` (#2954): the Newton-decrement verdict,
     /// rendered as a gradient bound along the measured direction. It certifies
     /// iff `λ̂² + band_λ² ≤ tol = max(τ_stat − band_f, band_f)` with `τ_stat =
@@ -2722,7 +2391,6 @@ impl StationarityBoundSource {
             Self::ArithmeticLimited => "arithmetic-limited",
             Self::CurvatureResolvability => "curvature-resolvability",
             Self::FixedPointResidual => "fixed-point-residual",
-            Self::CallerRequirement => "caller-requirement",
             Self::NewtonDecrement => "newton-decrement",
             Self::NewtonDecrementUndecided => "newton-decrement-undecided",
             Self::RepresentabilityFace => "representability-face",
@@ -3455,18 +3123,6 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
                 "{context}: invalid outer certificate point: {err}"
             ))
         })?;
-    // Certification is an ownership boundary: reinstall the model-domain
-    // derivative face before either screening or mint evaluates the selected
-    // point. This makes the terminal audit independent of whichever
-    // canonicalized plan or prior fit last touched this thread's IFT state, and
-    // prevents an active-set search override from surviving as derivative
-    // geometry. Screening and mint can differ in derivative order, never in the
-    // model whose feasible directions they differentiate (#2514).
-    let model_domain_bounds_for_derivatives =
-        outer_model_domain_bounds_template(config, layout.n_params);
-    crate::estimate::reml::outer_eval::record_current_outer_rho_model_upper_bounds_for_ift(
-        &model_domain_bounds_for_derivatives.1,
-    );
     if result.rho.iter().any(|value| !value.is_finite()) {
         return Err(outer_nonconvergence_error(
             context,
@@ -3777,26 +3433,10 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
     // additive offset in V, neither of which the gradient's resolution depends
     // on.
     //
-    // #2688: the band and its rung arrive TOGETHER. This used to be followed by
-    // `let mut bound_source = SolverBand;`, so the engine's declared band, the
-    // point-anchored widening and the caller's cap -- three quantities, one of
-    // which is not a defect in the fit -- all reported one label.
+    // #2688: the band and its rung arrive together.
     let band_at_point = outer_certificate_band_at(config, &projected_gradient, &terminal_evidence);
     let solver_bound = band_at_point.bound;
     let mut bound_source = band_at_point.source;
-    if bound_source == StationarityBoundSource::CallerRequirement {
-        // #2568's audit line, which until #2688 could not print on this path:
-        // the cap it announces had already been applied silently in the band
-        // helper, so the guard below that emits it was false by construction.
-        log::debug!(
-            "[2568-REQUIREMENT] {context}: caller requires |Pg| <= {:.6e}; \
-             engine bound was {:.6e} (rung {}); measured |Pg| = \
-             {projected_grad_norm:.6e}",
-            solver_bound,
-            band_at_point.engine_bound,
-            band_at_point.engine_source.label(),
-        );
-    }
     // #2458: this used to open with a rung gated on
     // `operator_stop_reason == CostStallFlatValley` that installed the guard's
     // score-relative term — `1e-3·(1 + |score|)` capped at `1.0`, deleted with the
@@ -3822,15 +3462,10 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
     // through curvature resolvability instead.
     //
     // What remains in the ladder below is, in every rung: the configured band,
-    // a measurement (gradient reproducibility), a derivation (`|Pg|·√(τ/Δpred)`),
-    // or the caller's own requirement. No rung is a magic relative constant, and
-    // none is selected by how the search exited.
+    // a measurement (gradient reproducibility), or a derivation
+    // (`|Pg|·√(τ/Δpred)`). No rung is a magic relative constant, and none is
+    // selected by how the search exited.
     let mut stationarity_bound = solver_bound;
-    // #2568/#2688 -- the caller's requirement caps `outer_certificate_band_at`'s
-    // band (audited just above), and caps the ladder's top again once the
-    // widening rungs below have run: the Newton-decrement verdict, the
-    // curvature-resolvability rung and the reproducibility floor all replace
-    // this band, and a cap applied only before them was defeated by each (#3311).
     audit_outer_value_agreement(
         context,
         value_only,
@@ -4211,14 +3846,6 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         }
     }
 
-    // #2568 -- the caller's requirement caps the ladder's TOP, after every
-    // widening rung above (#3311: an exact block Gaussian REML fit that asked for
-    // |Pg| ≤ 1e-8 was minted at |Pg| = 9.8e-3 on the curvature-resolvability
-    // rung, and its envelope-theorem weight VJP was off by that gradient).
-    let capped = cap_at_caller_requirement(config, stationarity_bound, bound_source);
-    stationarity_bound = capped.bound;
-    bound_source = capped.source;
-
     // #2458/#2479 -- the bound's own provenance, emitted UNCONDITIONALLY rather
     // than only when a rung happens to widen. A certificate that does not carry
     // which of its five terms decided it can only be re-derived from source,
@@ -4558,9 +4185,8 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
                          |Pg|={certified_projected_grad_norm:.3e} (#2954)",
                         source.label(),
                     );
-                    let capped = cap_at_caller_requirement(config, bound, source);
-                    stationarity_bound = capped.bound;
-                    bound_source = capped.source;
+                    stationarity_bound = bound;
+                    bound_source = source;
                 }
             }
         }
@@ -5769,10 +5395,7 @@ struct RailProbe {
 /// coordinate's own box: past it the nearer rail is the OTHER one, so a probe
 /// there samples the opposite asymptote (or the interior optimum between
 /// them), not this rail's tail. Every probe is therefore strictly inside the
-/// box and at least one e-fold from the rail it steps away from: at (or
-/// within `1e-8` of) a recorded bound the ρ-gradient assembly freezes the axis
-/// to the #197 KKT projection, a literal `0.0` that is no evidence about the
-/// tail (#2388).
+/// box and at least one e-fold from the rail it steps away from (#2388).
 ///
 /// `None` when the box is not finite or does not contain `rho_k`: there is no
 /// rail to probe back from.
@@ -6863,8 +6486,8 @@ pub(crate) fn run_outer_uncertified(
             // this incumbent; the inner solve warm-starts from its own cache.
             attempt_config.initial_inner_seed = None;
             // A mid-run incumbent is not a terminal certificate imported from a
-            // prior fit, and a transferred Hessian is bound to that prior fit's
-            // rho, not to this state.
+            // prior fit, and a transferred Hessian is bound to the pilot's rho,
+            // not to this state.
             attempt_config.initial_rho_is_prior_terminal_certificate = false;
             attempt_config.warm_start_outer_hessian = None;
             log::debug!(
@@ -7184,9 +6807,6 @@ pub(crate) fn run_per_atom_efs_if_frontier(
     let rho_dim = cap.theta_layout().rho_dim();
 
     let model_domain_bounds = outer_model_domain_bounds_template(config, cap.n_params);
-    crate::estimate::reml::outer_eval::record_current_outer_rho_model_upper_bounds_for_ift(
-        &model_domain_bounds.1,
-    );
     let (lower, upper) = outer_search_bounds_template(config, cap.n_params);
 
     // The per-atom multiplicative fixed point is locally contractive, so it
@@ -7478,8 +7098,7 @@ fn certify_reseed_admitted(previous_certified_value: Option<f64>, certified_valu
 }
 
 /// The stationarity band handed to the SOLVER, and to the cost-stall guard's
-/// stationarity gate: the caller's absolute `tolerance`, capped by a caller
-/// requirement.
+/// stationarity gate: the caller's absolute `tolerance`.
 ///
 /// It is a function of the DECLARED problem and of nothing else. `opt` resolves
 /// a `GradientTolerance` exactly once, at run start, against the seed cost —
@@ -7531,50 +7150,16 @@ pub(crate) struct CertificateBandAt {
     pub(crate) bound: f64,
     /// Which input produced [`Self::bound`].
     pub(crate) source: StationarityBoundSource,
-    /// What the ENGINE would have applied with no caller requirement, reported
-    /// beside `bound` so a reader can judge whether the requirement was
-    /// reasonable. Equal to [`Self::bound`] unless the cap bound.
-    pub(crate) engine_bound: f64,
-    /// The rung that produced [`Self::engine_bound`]. Never `CallerRequirement`.
-    pub(crate) engine_source: StationarityBoundSource,
-}
-
-/// Apply the caller's `|Pg|` requirement (#2568) to an engine band.
-///
-/// `min`, never `max`: a requirement looser than the engine's own band is not
-/// a request for anything, and honouring it would let a caller *weaken* a
-/// standard the engine derived. Strict `<`, and the rung says so (#2688).
-fn cap_at_caller_requirement(
-    config: &OuterConfig,
-    engine_bound: f64,
-    engine_source: StationarityBoundSource,
-) -> CertificateBandAt {
-    match config.required_projected_gradient_norm {
-        Some(required) if required < engine_bound => CertificateBandAt {
-            bound: required,
-            source: StationarityBoundSource::CallerRequirement,
-            engine_bound,
-            engine_source,
-        },
-        _ => CertificateBandAt {
-            bound: engine_bound,
-            source: engine_source,
-            engine_bound,
-            engine_source,
-        },
-    }
 }
 
 /// The band a stationarity test applies where no evaluation's gradient parts
-/// are in hand: the caller's absolute `tolerance`, capped by a caller
-/// requirement. No criterion value enters, so the band is the same at every
-/// point and at every row count (#2954).
+/// are in hand: the caller's absolute `tolerance`. No criterion value enters, so
+/// the band is the same at every point and at every row count (#2954).
 pub(crate) fn outer_stationarity_band_and_rung(config: &OuterConfig) -> CertificateBandAt {
-    cap_at_caller_requirement(
-        config,
-        config.tolerance,
-        StationarityBoundSource::SolverBand,
-    )
+    CertificateBandAt {
+        bound: config.tolerance,
+        source: StationarityBoundSource::SolverBand,
+    }
 }
 
 /// One gradient coordinate's Theorem 9 band (#2954): the statistical
@@ -7711,9 +7296,15 @@ pub(crate) fn outer_certificate_band_at(
                 if b < smallest { (b, band) } else { (smallest, chosen) }
             },
         );
-        return cap_at_caller_requirement(config, smallest, source_of(band));
+        return CertificateBandAt {
+            bound: smallest,
+            source: source_of(band),
+        };
     };
-    cap_at_caller_requirement(config, norm / ratio, source_of(band))
+    CertificateBandAt {
+        bound: norm / ratio,
+        source: source_of(band),
+    }
 }
 
 pub(crate) fn outer_max_iterations(value: usize) -> Result<MaxIterations, EstimationError> {

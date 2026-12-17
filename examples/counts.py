@@ -14,7 +14,7 @@ data["log_years"] = np.log(data.years)
 
 for family in ["poisson", "negative-binomial"]:
     model = gamfit.fit(data, "visits ~ s(x, k=10)", family=family, offset="log_years")
-    check = model.basis_check(data)[0]
+    check = model.summary().basis_checks[0]
     print(f"{family}: edf={check['edf']:.1f}, basis check p={check['p_value']}")
 
 new = pd.DataFrame({"x": [0.25, 0.75], "log_years": [0.0, 0.0]})

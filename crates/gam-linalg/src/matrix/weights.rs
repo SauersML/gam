@@ -143,25 +143,6 @@ impl<'a> PsdWeightsView<'a> {
         Self::try_new(array.view())
     }
 
-    /// Construct a PSD view *without* re-scanning. The caller asserts (in
-    /// human review) that the weights are nonneg by construction — e.g. the
-    /// canonical-link Fisher weights `μ(1-μ)` for Binomial-logit, the squared
-    /// magnitude of a vector, or the result of a prior scan that the type
-    /// system cannot reproject through the call graph (e.g. across an FFI
-    /// boundary). Pair with a comment explaining *why* the scan is redundant.
-    #[inline]
-    pub fn from_view_unchecked(view: ArrayView1<'a, f64>) -> Self {
-        Self(view)
-    }
-
-    /// Forget the PSD guarantee and degrade to the sign-honest view. The
-    /// signed kernels accept this view directly; useful when the same buffer
-    /// is consumed by both a PSD-Gram path and a sign-honest accumulator.
-    #[inline]
-    pub fn as_signed(self) -> SignedWeightsView<'a> {
-        SignedWeightsView(self.0)
-    }
-
     /// Underlying `ArrayView1<'_, f64>` for kernel bodies.
     #[inline]
     pub fn view(&self) -> ArrayView1<'a, f64> {
@@ -189,19 +170,12 @@ impl<'a> PsdWeightsView<'a> {
 
 /// Owned, shareable counterpart to [`SignedWeightsView`].
 ///
-/// A handful of long-lived hyper-derivative operator structs in
-/// `solver/reml/{hyper,unified}.rs` (`TauTauPairHyperOperator`,
-/// `ImplicitHyperOperator`, `SparseDirectionalHyperOperator`) cache the
-/// observed-Hessian working weight diagonal as `Arc<Array1<f64>>` and consume
-/// it via several distinct signed kernels inside their `mul_vec` bodies
-/// (`Wᵀ X v`, `Wᵀ X_τ v`, ...). Encoding the sign character at the struct
-/// boundary closes the residual implicit-sign gap that a function-boundary
-/// borrowed view could not reach: those views are constructed at the call site, so
-/// the cached struct field is the only place the sign character could
-/// otherwise leak as untyped `Arc<Array1<f64>>`.
+/// The operators of the outer derivatives keep the observed-Hessian weights
+/// beyond the call that computed them, so the sign character is part of the
+/// field's type rather than of a view taken at each use.
 ///
 /// The newtype derefs to `Array1<f64>` so existing arithmetic like
-/// `&*self.w_diag * &x_v` is unchanged.
+/// `&*weights * &x_v` works.
 #[derive(Clone)]
 #[repr(transparent)]
 pub struct SignedWeightsArc(Arc<Array1<f64>>);
@@ -218,15 +192,6 @@ impl SignedWeightsArc {
     #[inline]
     pub fn from_array(array: Array1<f64>) -> Self {
         Self(Arc::new(array))
-    }
-
-    /// Inner `Arc<Array1<f64>>` for sites that genuinely need the shared
-    /// pointer (e.g. cloning into a sibling operator that holds its own
-    /// `SignedWeightsArc`). Prefer `Clone` on the newtype itself when the
-    /// destination accepts a `SignedWeightsArc`.
-    #[inline]
-    pub fn as_arc(&self) -> &Arc<Array1<f64>> {
-        &self.0
     }
 }
 
@@ -305,15 +270,6 @@ mod tests {
         let psd = PsdWeightsView::try_from_array(&a).unwrap();
         assert_eq!(psd.len(), 2);
         assert_eq!(psd.view()[0], 3.0);
-    }
-
-    #[test]
-    fn psd_as_signed_preserves_values() {
-        let a = array![7.0_f64, 8.0];
-        let psd = PsdWeightsView::try_from_array(&a).unwrap();
-        let signed = psd.as_signed();
-        assert_eq!(signed.len(), 2);
-        assert_eq!(signed.view()[1], 8.0);
     }
 
     // ── SignedWeightsArc ──────────────────────────────────────────────────────

@@ -8,13 +8,12 @@
 //! law — and `gam_models::survival::predict::predict_survival` under
 //! `SurvivalPredictEstimand::PosteriorMean` publishes the posterior-predictive
 //! law: `E_θ[S(t; θ)]`, and the hazard of that law, `E_θ[f(t; θ)]/E_θ[S(t; θ)]`.
-//! Both integrations it can run are measured here against Monte Carlo over the
-//! full coefficient posterior, every draw evaluated by the per-coefficient law
-//! both integrations sum (`predict_survival_coefficient_law`, anchor re-solved
-//! per draw): the `2·rank` sigma-point rule, exact
-//! for cubic functionals of `θ` only, and the exact integration over the
-//! bivariate Gaussian law of `(q(t), b(t))` (both affine in `θ`) with the anchor
-//! re-solved at every node, which is what the pass publishes. The event density
+//! It is measured here against Monte Carlo over the full coefficient posterior,
+//! every draw evaluated by the per-coefficient law it integrates
+//! (`predict_survival_coefficient_law`, anchor re-solved per draw), beside the
+//! `2·rank` sigma-point rule, exact for cubic functionals of `θ` only. What the
+//! pass publishes is the exact integral over the bivariate Gaussian law of
+//! `(q(t), b(t))` (both affine in `θ`), the anchor re-solved at every node. The event density
 //! `f(t) = S(t)·h(t)` and the predictive hazard are measured the same way,
 //! because the exact rule reaches them through the conditional law of the
 //! tangents `(q′(t), b′(t))` rather than by replaying draws. The Monte Carlo
@@ -38,9 +37,8 @@ use gam_models::fit_orchestration::FitConfig;
 use gam_models::inference::model::FittedModel;
 use gam_models::inference::model_payload_builders::fit_formula_to_payload;
 use gam_models::survival::predict::{
-    SurvivalPosteriorIntegration, SurvivalPredictEstimand, SurvivalPredictRequest,
-    SurvivalPredictionCovarianceMode, predict_survival, predict_survival_coefficient_law,
-    predict_survival_posterior_mean_with,
+    InferenceCovarianceMode, SurvivalPredictEstimand, SurvivalPredictRequest, predict_survival,
+    predict_survival_coefficient_law,
 };
 use ndarray::{Array1, Array2};
 use std::collections::HashMap;
@@ -173,8 +171,6 @@ enum Surface {
     CoefficientLaw,
     /// `predict_survival` under its default posterior-mean estimand.
     Published,
-    /// The posterior mean under a named integration.
-    Posterior(SurvivalPosteriorIntegration),
 }
 
 /// One prediction's survival `S(t)`, event density `f(t) = S(t)·h(t)` and
@@ -204,10 +200,10 @@ fn survival_surfaces(
         with_uncertainty: false,
         estimand: SurvivalPredictEstimand::Plugin,
     };
-    let mode = SurvivalPredictionCovarianceMode::Conditional;
+    let mode = InferenceCovarianceMode::Conditional;
     let result = match surface {
         Surface::PlugIn => predict_survival(request, mode),
-        Surface::CoefficientLaw => predict_survival_coefficient_law(request, mode),
+        Surface::CoefficientLaw => predict_survival_coefficient_law(request),
         Surface::Published => predict_survival(
             SurvivalPredictRequest {
                 estimand: SurvivalPredictEstimand::PosteriorMean,
@@ -215,9 +211,6 @@ fn survival_surfaces(
             },
             mode,
         ),
-        Surface::Posterior(integration) => {
-            predict_survival_posterior_mean_with(request, mode, integration)
-        }
     }
     .unwrap_or_else(|e| panic!("survival {surface:?} prediction: {e}"));
     Surfaces {
@@ -354,6 +347,38 @@ fn survival_monte_carlo_reference(
     }
 }
 
+/// The posterior mean under the symmetric sigma-point rule: the per-coefficient
+/// law averaged over `θ̂ ± √p·Lⱼ` for the columns of `L Lᵀ = V`.
+fn sigma_point_surfaces(
+    model: &FittedModel,
+    data: &Array2<f64>,
+    col_map: &HashMap<String, usize>,
+    times: &[f64],
+) -> Surfaces {
+    let fit = model.fit_result.as_ref().expect("fit result");
+    let covariance = fit.covariance_conditional.as_ref().expect("conditional covariance");
+    let factor = psd_factor(covariance);
+    let reach = (factor.ncols() as f64).sqrt();
+    let nodes = 2.0 * factor.ncols() as f64;
+    let mut draw_model = model.clone();
+    let mut survival = Array2::<f64>::zeros((data.nrows(), times.len()));
+    let mut density = survival.clone();
+    for column in factor.columns() {
+        for step in [reach, -reach] {
+            assign_survival_coefficients(&mut draw_model, &(&fit.beta + &(&column * step)));
+            let draw =
+                survival_surfaces(&draw_model, data, col_map, times, Surface::CoefficientLaw);
+            survival.scaled_add(1.0 / nodes, &draw.survival);
+            density.scaled_add(1.0 / nodes, &draw.density);
+        }
+    }
+    Surfaces {
+        hazard: &density / &survival,
+        survival,
+        density,
+    }
+}
+
 /// max |Δ| against the Monte Carlo reference over every cell, and the
 /// sigma-point rule's worst survival gap in Monte Carlo standard errors.
 #[derive(Clone, Copy)]
@@ -370,9 +395,9 @@ struct Measured {
 
 /// Measures the plug-in, sigma-point and exact survival surfaces (and the two
 /// posterior densities and predictive hazards) of `model` against Monte Carlo,
-/// prints the per-cell table, and requires the exact integration to sit inside
-/// the Monte Carlo resolution at every cell and to be what the posterior-mean
-/// pass publishes.
+/// prints the per-cell table, and requires the exact integration, which the
+/// posterior-mean pass publishes, to sit inside the Monte Carlo resolution at
+/// every cell.
 fn measure(
     label: &str,
     model: &FittedModel,
@@ -383,38 +408,9 @@ fn measure(
     draws: usize,
     seed: u64,
 ) -> Measured {
-    assert_eq!(
-        SurvivalPosteriorIntegration::default_for(
-            model,
-            SurvivalPredictionCovarianceMode::Conditional
-        )
-        .expect("default integration"),
-        SurvivalPosteriorIntegration::ExactAnchor,
-        "[{label}] a rigid survival marginal-slope model publishes the exact integration"
-    );
     let plugin = survival_surfaces(model, data, col_map, times, Surface::PlugIn);
-    let sigma_point = survival_surfaces(
-        model,
-        data,
-        col_map,
-        times,
-        Surface::Posterior(SurvivalPosteriorIntegration::SigmaPoint),
-    );
-    let exact = survival_surfaces(
-        model,
-        data,
-        col_map,
-        times,
-        Surface::Posterior(SurvivalPosteriorIntegration::ExactAnchor),
-    );
-    let published = survival_surfaces(model, data, col_map, times, Surface::Published);
-    for (cell, &value) in published.survival.indexed_iter() {
-        assert_eq!(
-            (value.to_bits(), published.hazard[cell].to_bits()),
-            (exact.survival[cell].to_bits(), exact.hazard[cell].to_bits()),
-            "[{label}] the posterior-mean pass publishes the exact integration at cell {cell:?}"
-        );
-    }
+    let sigma_point = sigma_point_surfaces(model, data, col_map, times);
+    let exact = survival_surfaces(model, data, col_map, times, Surface::Published);
     let reference = survival_monte_carlo_reference(model, data, col_map, times, draws, seed);
     eprintln!(
         "[{label}] {:>5} {:>5} | {:>9} {:>8} | {:>10} {:>10} {:>10} | {:>9} {:>8} | {:>10} {:>10} \
@@ -625,7 +621,7 @@ fn an_interval_never_moves_the_posterior_mean_survival_3421() {
     let (data, col_map, _) = survival_prediction_frame();
     let times = [0.75, 1.5, 3.0];
     let zero = Array1::<f64>::zeros(data.nrows());
-    let predict = |with_uncertainty: bool, mode: SurvivalPredictionCovarianceMode| {
+    let predict = |with_uncertainty: bool, mode: InferenceCovarianceMode| {
         predict_survival(
             SurvivalPredictRequest {
                 model: &model,
@@ -642,10 +638,10 @@ fn an_interval_never_moves_the_posterior_mean_survival_3421() {
         )
         .unwrap_or_else(|e| panic!("posterior-mean survival ({mode:?}, {with_uncertainty}): {e}"))
     };
-    let point = predict(false, SurvivalPredictionCovarianceMode::Conditional);
-    let point_corrected = predict(false, SurvivalPredictionCovarianceMode::SmoothingCorrected);
-    let conditional = predict(true, SurvivalPredictionCovarianceMode::Conditional);
-    let corrected = predict(true, SurvivalPredictionCovarianceMode::SmoothingCorrected);
+    let point = predict(false, InferenceCovarianceMode::Conditional);
+    let point_corrected = predict(false, InferenceCovarianceMode::SmoothingCorrected);
+    let conditional = predict(true, InferenceCovarianceMode::Conditional);
+    let corrected = predict(true, InferenceCovarianceMode::SmoothingCorrected);
     for (label, other) in [
         ("point-only, corrected mode", &point_corrected),
         ("conditional interval", &conditional),
@@ -661,11 +657,11 @@ fn an_interval_never_moves_the_posterior_mean_survival_3421() {
     assert!(point.survival_se.is_none() && point.covariance_source.is_none());
     assert_eq!(
         conditional.covariance_source,
-        Some(SurvivalPredictionCovarianceMode::Conditional)
+        Some(InferenceCovarianceMode::Conditional)
     );
     assert_eq!(
         corrected.covariance_source,
-        Some(SurvivalPredictionCovarianceMode::SmoothingCorrected)
+        Some(InferenceCovarianceMode::SmoothingCorrected)
     );
     let conditional_se = conditional.survival_se.expect("conditional survival SE");
     let corrected_se = corrected.survival_se.expect("corrected survival SE");

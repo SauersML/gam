@@ -1,8 +1,6 @@
 """#2781 regression, approached through spelling-equivalence rather than seams.
 
-``tests/bug_hunt_period_declaration_silently_inert_without_periodic_flag_test.py``
-pins the symptom: a period declared without the separate ``periodic=`` switch
-used to produce a fit bit-identical to the plain aperiodic one, seam gap and
+A period declared without the separate ``periodic=`` switch used to produce a fit bit-identical to the plain aperiodic one, seam gap and
 all.  Closing the seam is necessary but not sufficient -- an implementation
 could close it by, say, wrapping at the observed data range and still be wrong
 about the declared period.
@@ -11,14 +9,14 @@ So this file asserts the rule instead: **a declared period is the periodicity
 declaration**, therefore
 
 * the inferred spelling must be *bit-identical* to the explicit
-  ``periodic=``/``bc='periodic'`` one on the same period -- they are two
+  ``periodic=`` one on the same period -- they are two
   spellings of one model, not two models that happen to both wrap;
 * the fitted function must be genuinely 24-periodic far outside the training
   range, not merely continuous at one seam;
 * on a tensor, only the margin that was named wraps -- the other must keep its
   boundary;
 
-and that the four declarations which name no axis are refused with a message
+and that the declarations which name no axis are refused with a message
 that says which key and why, rather than being discarded.
 """
 
@@ -64,11 +62,8 @@ def _mean(model: Any, frame: dict[str, Any]) -> Any:
     )
 
 
-@pytest.mark.parametrize(
-    "inferred",
-    ["y ~ s(t, period=24)", "y ~ s(t, periods=24)"],
-)
-def test_inferred_and_explicit_spellings_are_the_same_model(inferred: str) -> None:
+def test_inferred_and_explicit_spellings_are_the_same_model() -> None:
+    inferred = "y ~ s(t, period=24)"
     data = _hourly()
     grid = {"t": np.linspace(0.0, _PERIOD, 97)}
     explicit = gamfit.fit(data, "y ~ s(t, periodic=true, period=24)", family="gaussian")
@@ -93,24 +88,9 @@ def test_declared_period_makes_the_function_periodic_beyond_the_data() -> None:
         )
 
 
-def test_endpoint_spelling_declares_the_domain_it_names() -> None:
-    """`period_start`/`period_end` pin the domain, not just the length."""
-    data = _hourly()
-    endpoints = gamfit.fit(
-        data, "y ~ s(t, period_start=0, period_end=24)", family="gaussian"
-    )
-    origin_and_length = gamfit.fit(
-        data, "y ~ s(t, origin=0, period=24)", family="gaussian"
-    )
-    grid = {"t": np.linspace(0.0, _PERIOD, 97)}
-    assert np.array_equal(_mean(endpoints, grid), _mean(origin_and_length, grid)), (
-        "[0, 24) declared by its endpoints and by origin+length is one domain"
-    )
-
-
 def test_tensor_period_wraps_only_the_margin_it_names() -> None:
     data = _cylinder()
-    implied = gamfit.fit(data, "y ~ te(theta, h, periods=[2*pi, None])", family="gaussian")
+    implied = gamfit.fit(data, "y ~ te(theta, h, period=[2*pi, None])", family="gaussian")
     explicit = gamfit.fit(
         data,
         "y ~ te(theta, h, periodic=[true,false], period=[2*pi,None])",
@@ -136,7 +116,7 @@ def test_tensor_period_wraps_only_the_margin_it_names() -> None:
     ("formula", "expected"),
     [
         ("y ~ s(t, origin=0)", "declares no period"),
-        ("y ~ s(t, periodic=false, period=24)", "denies the periodicity"),
+        ("y ~ s(t, periodic=false, period=24)", "drop one of the two"),
     ],
 )
 def test_one_dimensional_unconsumable_declarations_are_refused(
@@ -151,8 +131,8 @@ def test_one_dimensional_unconsumable_declarations_are_refused(
     ("formula", "expected"),
     [
         ("y ~ te(theta, h, period=2*pi)", "does not say which"),
-        ("y ~ te(theta, h, period_start=0, period_end=6.283185307179586)", "periods="),
-        ("y ~ te(theta, h, origins=[0, None])", "declares no period"),
+        ("y ~ te(theta, h, period_start=0, period_end=24)", "period=24, origin=0"),
+        ("y ~ te(theta, h, origin=[0, None])", "declares no period"),
     ],
 )
 def test_tensor_unconsumable_declarations_are_refused(

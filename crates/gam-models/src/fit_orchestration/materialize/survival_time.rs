@@ -23,6 +23,22 @@ pub struct PreparedSurvivalTimeStack {
 }
 
 impl PreparedSurvivalTimeStack {
+    /// The fit's time block on this stack, started from `initial_beta`.
+    pub(crate) fn time_block(&self, initial_beta: Option<Array1<f64>>) -> TimeBlockInput {
+        TimeBlockInput {
+            design_entry: self.time_design_entry.clone(),
+            design_exit: self.time_design_exit.clone(),
+            design_derivative_exit: self.time_design_derivative_exit.clone(),
+            offset_entry: self.eta_offset_entry.clone(),
+            offset_exit: self.eta_offset_exit.clone(),
+            derivative_offset_exit: self.derivative_offset_exit.clone(),
+            penalties: self.time_penalties.clone(),
+            nullspace_dims: self.time_nullspace_dims.clone(),
+            initial_log_lambdas: self.time_initial_log_lambdas.clone(),
+            initial_beta,
+        }
+    }
+
     /// The log loaded mass behind a latent row at its entry, given its time index `q_entry`
     /// there: `−∞` for a row that enters at the origin.
     pub fn latent_entry_log_mass(&self, row: usize, q_entry: f64) -> f64 {

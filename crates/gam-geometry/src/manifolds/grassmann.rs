@@ -2,7 +2,8 @@ use ndarray::{Array1, Array2, ArrayView1};
 
 use crate::manifold::{
     GeometryError, GeometryResult, RiemannianManifold, check_len, dot, flatten, from_flat,
-    identity, inverse, symmetric_eigen, projected_standard_basis_tangent, qr_thin, sym,
+    identity, inverse, projected_standard_basis_tangent, spectral_pullback,
+    spectral_reconstruct, sym, symmetric_eigen,
 };
 use crate::manifolds::sphere::SphereManifold;
 
@@ -27,11 +28,6 @@ impl GrassmannManifold {
             ));
         }
         Ok(Self { k, n })
-    }
-
-    fn orthonormalize(&self, y: &Array2<f64>) -> Array2<f64> {
-        let (q, _) = qr_thin(y);
-        q
     }
 
     /// For `k == 1` the Grassmannian `Gr(1, n)` is real projective space
@@ -220,44 +216,6 @@ impl RiemannianManifold for GrassmannManifold {
         Ok(flatten(&projected))
     }
 
-    /// The Grassmannian carries the canonical metric `⟨Δ₁,Δ₂⟩ = tr(Δ₁ᵀΔ₂)`,
-    /// which is the *embedded* Frobenius inner product restricted to the
-    /// horizontal tangent space. The Riemannian gradient is therefore the
-    /// horizontal (Frobenius-orthogonal) projection of the ambient gradient —
-    /// exactly [`Self::project_tangent`] — not the dense metric-raising default.
-    fn riemannian_gradient(
-        &self,
-        point: ArrayView1<'_, f64>,
-        euclidean_grad: ArrayView1<'_, f64>,
-    ) -> GeometryResult<Array1<f64>> {
-        self.project_tangent(point, euclidean_grad)
-    }
-
-    /// QR retraction `R_Y(Δ) = qf(Y + Δ)`. This is a first-order retraction,
-    /// distinct from the Riemannian [`exp_map`](Self::exp_map); the two agree
-    /// only to first order in `Δ`.
-    fn retract(
-        &self,
-        point: ArrayView1<'_, f64>,
-        tangent_vec: ArrayView1<'_, f64>,
-    ) -> GeometryResult<Array1<f64>> {
-        let y = from_flat(point, self.n, self.k)?;
-        let tangent = from_flat(
-            self.project_tangent(point, tangent_vec)?.view(),
-            self.n,
-            self.k,
-        )?;
-        Ok(flatten(&self.orthonormalize(&(y + tangent))))
-    }
-
-    /// The QR retraction `qf(Y + Δ)` is only a FIRST-ORDER retraction, so
-    /// `D²(f∘R_Y)(0) ≠ Hess f(Y)` in general. The trust region must therefore
-    /// not score the Riemannian-Hessian quadratic term against this retraction;
-    /// it falls back to the first-order-correct Cauchy model (issue #956).
-    fn retraction_is_second_order(&self) -> bool {
-        false
-    }
-
     fn exp_map_vjp(
         &self,
         point: ArrayView1<'_, f64>,
@@ -294,8 +252,8 @@ impl RiemannianManifold for GrassmannManifold {
         // so the pullback is invariant to the arbitrary eigenbasis of a
         // clustered eigenspace.
         let a_bar =
-            &symmetric_primary_pullback(&vecs, &evals, cos_sqrt_divided_difference, &sym(&c_bar))
-                + &symmetric_primary_pullback(
+            &spectral_pullback(&vecs, &evals, cos_sqrt_divided_difference, &sym(&c_bar))
+                + &spectral_pullback(
                     &vecs,
                     &evals,
                     sinc_sqrt_divided_difference,
@@ -327,42 +285,9 @@ fn grassmann_exp_factors(
     let gram = sym(&fast_atb(delta, delta));
     let (mut evals, vecs) = symmetric_eigen(&gram)?;
     evals.mapv_inplace(|value| value.max(0.0));
-    let cos_sqrt = symmetric_primary_reconstruct(&vecs, &evals, |lambda| lambda.sqrt().cos());
-    let sinc_sqrt = symmetric_primary_reconstruct(&vecs, &evals, |lambda| sinc(lambda.sqrt()));
+    let cos_sqrt = spectral_reconstruct(&vecs, &evals.mapv(|lambda| lambda.sqrt().cos()));
+    let sinc_sqrt = spectral_reconstruct(&vecs, &evals.mapv(|lambda| sinc(lambda.sqrt())));
     Ok((evals, vecs, cos_sqrt, sinc_sqrt))
-}
-
-fn symmetric_primary_reconstruct(
-    vecs: &Array2<f64>,
-    evals: &Array1<f64>,
-    f: impl Fn(f64) -> f64,
-) -> Array2<f64> {
-    use gam_linalg::faer_ndarray::{fast_ab, fast_abt};
-    let n = evals.len();
-    let mut diag = Array2::<f64>::zeros((n, n));
-    for i in 0..n {
-        diag[[i, i]] = f(evals[i]);
-    }
-    fast_abt(&fast_ab(vecs, &diag), vecs)
-}
-
-/// Apply the adjoint of a symmetric primary matrix function's Fréchet
-/// derivative. The Daleckii–Krein multiplier is symmetric, hence the derivative
-/// is self-adjoint in the Frobenius pairing.
-fn symmetric_primary_pullback(
-    vecs: &Array2<f64>,
-    evals: &Array1<f64>,
-    divided_difference: impl Fn(f64, f64) -> f64,
-    cotangent: &Array2<f64>,
-) -> Array2<f64> {
-    use gam_linalg::faer_ndarray::{fast_ab, fast_abt, fast_atb};
-    let mut inner = fast_ab(&fast_atb(vecs, cotangent), vecs);
-    for i in 0..evals.len() {
-        for j in 0..evals.len() {
-            inner[[i, j]] *= divided_difference(evals[i], evals[j]);
-        }
-    }
-    fast_abt(&fast_ab(vecs, &inner), vecs)
 }
 
 fn sinc(x: f64) -> f64 {
@@ -592,36 +517,6 @@ mod tests {
                     })
                     .sum();
                 assert!(yth_ab.abs() < 1e-12, "YᵀH[{a},{b}] = {yth_ab}");
-            }
-        }
-    }
-
-    #[test]
-    fn retract_stays_on_manifold() {
-        let gr = GrassmannManifold::new(2, 4).unwrap();
-        let y =
-            flat(&Array2::from_shape_vec((4, 2), vec![1., 0., 0., 1., 0., 0., 0., 0.]).unwrap());
-        let delta =
-            flat(&Array2::from_shape_vec((4, 2), vec![0., 0., 0., 0., 0.3, 0.1, 0., 0.2]).unwrap());
-        let q_flat = gr.retract(y.view(), delta.view()).unwrap();
-        let n = 4usize;
-        let k = 2usize;
-        let mut qtq = [[0.0_f64; 2]; 2];
-        for r in 0..n {
-            for a in 0..k {
-                for b in 0..k {
-                    qtq[a][b] += q_flat[r * k + a] * q_flat[r * k + b];
-                }
-            }
-        }
-        for i in 0..k {
-            for j in 0..k {
-                let want = if i == j { 1.0 } else { 0.0 };
-                assert!(
-                    (qtq[i][j] - want).abs() < 1e-12,
-                    "QᵀQ[{i},{j}] = {}",
-                    qtq[i][j]
-                );
             }
         }
     }

@@ -41,8 +41,8 @@ pub fn coefficient_layout(model: &FittedModel) -> Result<CoefficientLayout, Stri
 }
 
 /// A name for each coefficient of `fit`, the fit of `model`: `Intercept`, `x` for a linear term,
-/// `g[a]` for the level `a` of a group, `s(x)[0]` for a smooth, after `slope.` or `marginal.` in a
-/// model with two formulas. A coefficient that no formula owns has the name of its part of the
+/// `g[a]` for the level `a` of a group, `g:h[a:b]` for a cell, `s(x)[0]` for a smooth, after
+/// `slope.` or `marginal.` in a model with two formulas. A coefficient that no formula owns has the name of its part of the
 /// model, as in `time[0]`, or `time2[0]` when it is the second of its kind (competing risks).
 pub fn coefficient_names(model: &FittedModel, fit: &UnifiedFitResult) -> Vec<String> {
     layout_in_fit(model, fit)
@@ -145,16 +145,18 @@ fn labelled_terms(
         push(name, "linear", columns, labels);
     }
     for (term, (name, columns)) in spec.random_effect_terms.iter().zip(&layout.random_effect_ranges) {
-        let levels = schema
-            .and_then(|schema| schema.columns.get(term.feature_col))
-            .map_or(&[][..], |column| column.levels.as_slice());
-        let labels = term
-            .frozen_levels
-            .iter()
-            .flatten()
-            .map(|&bits| format!("{name}[{}]", level_name(levels, bits)))
-            .collect();
-        push(name, "random_effect", columns, labels);
+        let level = |(&column, &bits): (&usize, &u64)| {
+            let levels = schema
+                .and_then(|schema| schema.columns.get(column))
+                .map_or(&[][..], |column| column.levels.as_slice());
+            level_name(levels, bits)
+        };
+        let label = |cell: Vec<u64>| {
+            let levels: Vec<String> = term.factor_cols.iter().zip(&cell).map(level).collect();
+            format!("{name}[{}]", levels.join(":"))
+        };
+        let cells = term.coefficient_cells().unwrap_or_default();
+        push(name, "random_effect", columns, cells.into_iter().map(label).collect());
     }
     for (term, (name, columns)) in spec.smooth_terms.iter().zip(&layout.smooth_ranges) {
         push(name, smooth_basis_kind(&term.basis), columns, numbered(name, columns.len()));
@@ -185,9 +187,7 @@ fn smooth_basis_kind(basis: &SmoothBasisSpec) -> &'static str {
         S::Duchon { .. } => "duchon",
         S::Pca { .. } => "pca",
         S::FactorSmooth { .. } => "factor_smooth",
-        S::BySmooth { .. } => "by_smooth",
         S::ByVariable { .. } => "by_variable",
-        S::FactorSumToZero { .. } => "factor_sum_to_zero",
         S::MeasureJet { .. } => "measurejet",
     }
 }
@@ -202,9 +202,7 @@ mod tests {
         TermCollectionSpec {
             linear_terms: vec![LinearTermSpec {
                 name: "x".to_string(),
-                feature_col: 0,
                 feature_cols: vec![0],
-                categorical_levels: Vec::new(),
                 double_penalty: false,
                 coefficient_geometry: Default::default(),
                 coefficient_min: None,
@@ -212,14 +210,9 @@ mod tests {
                 frozen_function_mass: None,
             }],
             smooth_terms: Vec::new(),
-            random_effect_terms: vec![RandomEffectTermSpec {
-                name: "g".to_string(),
-                feature_col: 1,
-                frozen_levels: Some(
-                    (0..3).map(|code| gam_data::canonical_level_bits(code as f64)).collect(),
-                ),
-                lenient_unseen: true,
-            }],
+            random_effect_terms: vec![
+                RandomEffectTermSpec::of_factor("g", 1, true).with_levels(&[0.0, 1.0, 2.0]),
+            ],
             level,
         }
     }

@@ -299,10 +299,10 @@ impl<'a> GamWorkingModel<'a> {
             )
         };
         // The factor lives in the basis of the inner objective.
-        let factor = Arc::new(match &self.transform {
+        let factor = match &self.transform {
             Some(transform) => build(&fast_ab(x_original, &transform.0))?,
             None => build(x_original)?,
-        });
+        };
         self.firth_design_factor = Some(factor.clone());
         Ok(factor)
     }
@@ -317,19 +317,19 @@ impl<'a> GamWorkingModel<'a> {
         mut out: ndarray::ArrayViewMut2<'_, f64>,
     ) -> Result<(), EstimationError> {
         if let Some(factor) = self.firth_design_factor.as_ref() {
-            if rows.end > factor.x_dense.nrows()
-                || out.dim() != (rows.len(), factor.x_dense.ncols())
+            if rows.end > factor.x().nrows()
+                || out.dim() != (rows.len(), factor.x().ncols())
             {
                 crate::bail_invalid_estim!(
                     "PIRLS square-root Firth design rows {:?} do not fit design={}x{} into chunk={}x{}",
                     rows,
-                    factor.x_dense.nrows(),
-                    factor.x_dense.ncols(),
+                    factor.x().nrows(),
+                    factor.x().ncols(),
                     out.nrows(),
                     out.ncols()
                 );
             }
-            out.assign(&factor.x_dense.slice(ndarray::s![rows, ..]));
+            out.assign(&factor.x().slice(ndarray::s![rows, ..]));
             return Ok(());
         }
         match &self.transform {

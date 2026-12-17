@@ -1,1 +1,1 @@
-mod constant_curvature_smooth;
+pub(crate) mod constant_curvature_smooth;
