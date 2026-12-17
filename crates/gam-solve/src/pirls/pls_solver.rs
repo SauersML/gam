@@ -269,8 +269,9 @@ pub(super) fn solve_penalized_least_squares_implicit(
         // the penalty), so any asymmetry is pure floating-point accumulation
         // error; anything above that accumulation's band signals a genuine
         // assembly bug. The band is `n` row products and `p²` penalty products
-        // at the matrix's own scale, the objective band's accounting, not an absolute `1e-8` that a large-scale Hessian exceeds
-        // on arithmetic alone (#2469).
+        // at the matrix's own scale, the objective band's accounting, not an
+        // absolute `1e-8` that a large-scale Hessian exceeds on arithmetic
+        // alone (#2469).
         let asymmetry_band = gam_linalg::roundoff::accumulation_growth(
             x_original.nrows() + p_dim * p_dim,
         ) * penalized_hessian
