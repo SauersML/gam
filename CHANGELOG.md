@@ -14,6 +14,13 @@
   in leave-one-out diagnostics, as in the other survival models. Latent fits with delayed entry in
   every row do not change.
 
+- **A gamma fit that explains more scores better.** Gamma, inverse Gaussian and Tweedie fits, and
+  Gaussian ones with another link than the identity, estimate their own noise, and the REML score left
+  out how the noise changes the density. So the noisier of two fits had the better score. A default
+  smooth stayed too small: ten waves in 400 gamma rows with 10 % noise came out as a straight line.
+  The choice between topologies ranked its candidates by the same score. `compare_models` did not: it
+  ranks by AIC. The score now holds the whole density. Scores of these families differ from those of
+  earlier versions; the smoothing parameters of a model of given size do not.
 - **A prediction refuses a matrix that is no covariance.** A negative variance of a coefficient was set
   to zero before the matrix was checked, so a row along that coefficient was predicted without any
   uncertainty. The check now reads the matrix as it was saved.

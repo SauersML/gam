@@ -94,6 +94,22 @@ fn a_difference_of_comparable_scores_does_not_depend_on_units() {
     }
 }
 
+/// Each fit estimates its own scale, so the score must hold what the scale does to the density:
+/// without that the noisier fit ranks first. A density per unit is `n·ln c` further for a
+/// response in units of `1/c`.
+#[test]
+fn a_fit_that_explains_more_scores_better_where_the_scale_is_estimated() {
+    for family in ["gamma", "inverse-gaussian(log)", "tweedie(1.5)"] {
+        let scored = |formula: &str, unit: f64| {
+            score(&fit_family(family, formula, 1.0, |y| unit * y.exp()))
+        };
+        let (curve, line) = (scored(SMALL, 1.0), scored("y ~ linear(x)", 1.0));
+        assert!(curve < line, "{family}: {curve} with the signal, {line} without");
+        let (moved, expected) = (scored(SMALL, 1e3) - curve, ROWS as f64 * 1e3_f64.ln());
+        assert!((moved - expected).abs() < 1e-3, "{family}: {moved} instead of {expected}");
+    }
+}
+
 /// A smooth that estimates its length scale is searched and scored on another route.
 #[test]
 fn an_estimated_length_scale_keeps_the_score_in_the_units_of_the_response() {
