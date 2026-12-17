@@ -121,7 +121,7 @@ fn penalized_curvature(
 /// that declines the kernel cannot inherit a value it has no derivative for (#2765).
 fn projected_kernel(
     inner: &BlockwiseInnerResult,
-    precision: Array2<f64>,
+    precision: &PenalizedCurvature,
     penalty: &Array2<f64>,
     operator: &dyn HessianFactorization,
 ) -> Result<Option<Arc<PenaltySubspaceTrace>>, CustomFamilyError> {
@@ -266,7 +266,7 @@ pub(crate) fn joint_outer_evaluate(
             Some(jeffreys) if jeffreys.completion_priced => Some(&jeffreys.complete),
             _ => curvature,
         };
-        projected_kernel(inner, with(priced).sum(), &penalty, hessian_op.as_ref())?
+        projected_kernel(inner, &with(priced), &penalty, hessian_op.as_ref())?
     } else {
         None
     };
@@ -413,7 +413,7 @@ pub(crate) fn joint_outer_evaluate_efs(
     let hessian_op = factor_penalized_curvature(precision.clone(), pseudo_logdet_mode)
         .map_err(CustomFamilyError::trial_point)?;
     let kernel = if criterion_is_projected(inner, pseudo_logdet_mode) {
-        projected_kernel(inner, precision.sum(), &penalty, hessian_op.as_ref())?
+        projected_kernel(inner, &precision, &penalty, hessian_op.as_ref())?
     } else {
         None
     };

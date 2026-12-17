@@ -100,7 +100,7 @@ pub struct PenaltySubspaceTrace {
     /// pseudo-log-determinant THIS kernel is the derivative kernel of (#2765).
     ///
     /// Both producers compute the corrected value and the kernel from one
-    /// eigendecomposition of one matrix, and both used to hand them back as two
+    /// decomposition of one matrix, and both used to hand them back as two
     /// unrelated things: the scalar into `InnerSolution::hessian_logdet_
     /// correction` (whose documented meaning is a UNIFORM RESCALE `−p·log s`,
     /// nothing else) and the kernel into `penalty_subspace_trace`. Two fields
@@ -116,22 +116,19 @@ pub struct PenaltySubspaceTrace {
     /// Carrying the scalar HERE makes the pairing structural: a lane that drops
     /// the kernel drops the correction with it, because they are one object.
     pub logdet_correction: f64,
+    /// A bound on the error of that pseudo-log-determinant, where its producer has one.
+    pub logdet_error: Option<f64>,
 }
 
 impl PenaltySubspaceTrace {
     /// The forward error of the `log|H|` a criterion built on `operator_bound`'s
-    /// factor and this kernel carries (#2954). Where the kernel replaces the
-    /// operator's determinant (`logdet_correction ≠ 0`) the criterion's `log|H|`
-    /// is the kernel's pseudo-determinant, which carries no derived bound, so
-    /// there is none and a certificate takes no Newton-decrement verdict: the
-    /// operator's bound prices a determinant the criterion does not read.
-    /// Otherwise the operator's bound stands.
+    /// factor and this kernel carries (#2954): the kernel's own, where it has one.
+    /// Without it the operator's bound stands only where the kernel leaves the
+    /// operator's determinant in place (`logdet_correction = 0`). Elsewhere that
+    /// bound prices a determinant the criterion does not read, so there is none
+    /// and a certificate takes no Newton-decrement verdict.
     pub fn determinant_forward_error(&self, operator_bound: Option<f64>) -> Option<f64> {
-        if self.logdet_correction != 0.0 {
-            None
-        } else {
-            operator_bound
-        }
+        self.logdet_error.or(operator_bound.filter(|_| self.logdet_correction == 0.0))
     }
 
     /// `F_ij = 1/(σ_i(σ_i − σ_j))` for kept `i` and dropped `j`: the divided difference of
