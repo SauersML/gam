@@ -167,7 +167,6 @@ pub use psi_design_contract::{
     CustomFamilyHyperAxis,
     CustomFamilyHyperLayout,
     CustomFamilyPsiDerivativeOperator,
-    JointHessianSourcePreference,
     MaterializablePsiDerivativeOperator,
     SharedCustomFamilyHyperLayout,
 };

@@ -16,8 +16,8 @@ use std::sync::Arc;
 // carrier (`ExactNewtonJointHessianWorkspace`) stays local below.
 pub use crate::{
     CustomFamilyBlockPsiDerivative, CustomFamilyHyperAxis, CustomFamilyHyperLayout,
-    CustomFamilyPsiDerivativeOperator, JointHessianSourcePreference,
-    MaterializablePsiDerivativeOperator, SharedCustomFamilyHyperLayout,
+    CustomFamilyPsiDerivativeOperator, MaterializablePsiDerivativeOperator,
+    SharedCustomFamilyHyperLayout,
 };
 
 /// Family-owned exact coefficient-Hessian workspace for joint Newton fitting.
@@ -74,23 +74,6 @@ pub trait ExactNewtonJointHessianWorkspace: Send + Sync {
         Ok(None)
     }
 
-    /// The form in which the inner solve gets the Hessian. Consumers that factorize it
-    /// materialize it whatever this says.
-    fn hessian_source_preference(&self) -> JointHessianSourcePreference {
-        JointHessianSourcePreference::Dense
-    }
-
-    /// Forced dense materialization that bypasses any amortization gate the
-    /// workspace applies to `hessian_dense`. Callers that genuinely need a
-    /// dense matrix (logdet, factorize-based QP solves) use this so they pay
-    /// the workspace's structural direct-dense build cost rather than the
-    /// caller-side column-basis HVP fallback. Returning `None` means the
-    /// workspace has no preferred direct-dense path and the caller should
-    /// fall back to column-basis HVP via `hessian_matvec` / `apply`.
-    fn hessian_dense_forced(&self) -> Result<Option<Array2<f64>>, String> {
-        self.hessian_dense()
-    }
-
     /// Return the joint log likelihood cached at this workspace state.
     ///
     /// `Ok(None)` means it was not computed; `Err` reports evaluation failure.
@@ -118,9 +101,7 @@ pub trait ExactNewtonJointHessianWorkspace: Send + Sync {
     }
 
     /// Whether `hessian_matvec` / `hessian_matvec_into` will return `Some`.
-    /// A cheap synchronisation-free flag consulted by
-    /// `exact_newton_joint_hessian_source_from_workspace` to decide whether
-    /// to construct a matrix-free `JointHessianSource::Operator` variant.
+    /// The solve builds the Hessian from products where there is no dense build.
     /// Returning `false` is equivalent to returning `Ok(None)` from
     /// `hessian_matvec` but avoids allocating and running a full HVP sweep
     /// against a zero vector just to discover unavailability.

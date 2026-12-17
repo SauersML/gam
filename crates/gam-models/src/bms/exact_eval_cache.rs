@@ -416,11 +416,6 @@ impl RowPrimaryEvalCache {
     }
 
     #[inline]
-    pub(crate) fn is_tiled(&self) -> bool {
-        self.tiles().is_some()
-    }
-
-    #[inline]
     pub(crate) fn tiles(&self) -> Option<&RowPrimaryEvalTiles> {
         match self {
             Self::Tiled(tiles) => Some(tiles),

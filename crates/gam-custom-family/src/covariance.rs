@@ -6,8 +6,6 @@
 use super::*;
 use gam_terms::construction::CanonicalPenalty;
 
-pub(crate) const JOINT_PCG_MAX_ITER_MULTIPLIER: usize = 4;
-
 pub(crate) fn joint_observation_count(states: &[ParameterBlockState]) -> usize {
     states
         .iter()
@@ -23,42 +21,24 @@ pub(crate) fn joint_penalty_gradient(
     beta: &Array1<f64>,
     joint_full_width: Option<&gam_problem::JointPenaltyBundle>,
 ) -> Array1<f64> {
+    assert!(s_lambdas.len() <= ranges.len());
     let mut out = Array1::<f64>::zeros(beta.len());
-    apply_joint_penalty_curvature_into(ranges, s_lambdas, beta, &mut out, joint_full_width);
+    for (s_lambda, &(start, end)) in s_lambdas.iter().zip(ranges) {
+        gam_linalg::faer_ndarray::fast_av_view_into(
+            s_lambda,
+            &beta.slice(s![start..end]),
+            out.slice_mut(s![start..end]),
+        );
+    }
     if let Some(bundle) = joint_full_width {
+        bundle.add_curvature_into(beta.view(), &mut out);
         bundle.add_pull_into(&mut out);
     }
     out
 }
 
-/// The Hessian of the whole penalty times `vector`, into the caller's buffer.
-pub(crate) fn apply_joint_penalty_curvature_into(
-    ranges: &[(usize, usize)],
-    s_lambdas: &[Array2<f64>],
-    vector: &Array1<f64>,
-    out: &mut Array1<f64>,
-    joint_full_width: Option<&gam_problem::JointPenaltyBundle>,
-) {
-    assert_eq!(out.len(), vector.len());
-    assert!(s_lambdas.len() <= ranges.len());
-    out.fill(0.0);
-    for (s_lambda, &(start, end)) in s_lambdas.iter().zip(ranges) {
-        gam_linalg::faer_ndarray::fast_av_view_into(
-            s_lambda,
-            &vector.slice(s![start..end]),
-            out.slice_mut(s![start..end]),
-        );
-    }
-    if let Some(bundle) = joint_full_width
-        && !bundle.is_empty()
-    {
-        bundle.add_curvature_into(vector.view(), out);
-    }
-}
-
 /// The positive diagonal metric of the penalized Hessian: `|diag(H)|` plus the absolute
-/// row sums of the penalty blocks. It is the trust-region metric and the conjugate-gradient
-/// preconditioner.
+/// row sums of the penalty blocks. It is the trust-region metric.
 ///
 /// A symmetric decomposition resolves the metric only to `p·ε·‖D‖₂`, so an entry at or below
 /// that band is indistinguishable from zero and is raised to it. The band scales with the

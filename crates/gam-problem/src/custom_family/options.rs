@@ -263,48 +263,6 @@ impl OuterDerivativePolicy {
     }
 }
 
-/// Declared work of the two routes for solving with the joint coefficient
-/// Hessian, in flops.
-///
-/// The dense route assembles the `p × p` Hessian once (`build`) and factors it
-/// (`p³/3`). The matrix-free route runs preconditioned CG, one operator product
-/// (`apply`) per iteration.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct JointHessianWork {
-    /// Flops to assemble the dense joint Hessian once.
-    pub build: u64,
-    /// Flops of one operator Hessian-vector product.
-    pub apply: u64,
-}
-
-impl JointHessianWork {
-    /// Work of a row pullback `H = Σ_i J_iᵀ W_i J_i` over `n` rows and `p`
-    /// coefficients: assembly is `n·p²`, and one product streams the rows
-    /// forward and back, `2·n·p`.
-    pub fn row_pullback(n: u64, p: u64) -> Self {
-        Self {
-            build: n.saturating_mul(p.saturating_mul(p)),
-            apply: n.saturating_mul(p).saturating_mul(2),
-        }
-    }
-
-    /// How the inner Newton step may solve with preconditioned CG before the
-    /// dense route: the same attempt the penalized normal equations make
-    /// ([`gam_linalg::pcg::DenseRouteWork::pcg_attempt`]), priced by this work.
-    ///
-    /// CG may spend what the dense route costs, `(build + p³/3) / apply`
-    /// products, and the dense route takes over if CG has not converged by then,
-    /// so no CG iteration count has to be predicted. Past the memory governor's
-    /// single-materialization cap CG is the only solve.
-    pub fn pcg_attempt(&self, p: usize) -> gam_linalg::pcg::PcgAttempt {
-        gam_linalg::pcg::DenseRouteWork {
-            build: self.build,
-            apply: self.apply,
-        }
-        .pcg_attempt(p)
-    }
-}
-
 /// Compute β-block column ranges from a slice of `ParameterBlockSpec`s.
 ///
 /// Returns one `Range<usize>` per spec, covering the spec's columns in the

@@ -850,34 +850,16 @@ pub(crate) fn outerobjective_andgradient<F: CustomFamily + Clone + Send + Sync +
 #[derive(Clone)]
 pub(crate) struct OneBlockIdentityFamily;
 
-#[test]
-pub(crate) fn large_scale_shape_margslope_flex_cycle0_bounds_cg_by_the_dense_route_cost() {
-    // p = 51, n = 320k: the dense route builds n·p² and factors p³/3 while one
-    // product streams 2·n·p, so a step takes CG only when its iteration bound
-    // costs fewer than 25 products, not the historical 4·p = 204 (gam#3285).
-    let total_p = 51;
-    let total_n = 320_000;
-    assert_eq!(JOINT_PCG_MAX_ITER_MULTIPLIER * total_p, 204);
-    assert_eq!(
-        JointHessianWork::row_pullback(total_n, total_p as u64).pcg_attempt(total_p),
-        gam_linalg::pcg::PcgAttempt::Budgeted { products: 25 }
-    );
-}
-
 pub(crate) struct CountingHessianWorkspace {
     pub(crate) dense_calls: Arc<AtomicUsize>,
     pub(crate) matvec_calls: Arc<AtomicUsize>,
-    pub(crate) source_preference: JointHessianSourcePreference,
+    pub(crate) builds_dense: bool,
 }
 
 impl ExactNewtonJointHessianWorkspace for CountingHessianWorkspace {
     fn hessian_dense(&self) -> Result<Option<Array2<f64>>, String> {
         self.dense_calls.fetch_add(1, Ordering::Relaxed);
-        Ok(Some(Array2::eye(2)))
-    }
-
-    fn hessian_source_preference(&self) -> JointHessianSourcePreference {
-        self.source_preference
+        Ok(self.builds_dense.then(|| Array2::eye(2)))
     }
 
     fn hessian_matvec_available(&self) -> bool {
@@ -900,62 +882,23 @@ impl ExactNewtonJointHessianWorkspace for CountingHessianWorkspace {
 }
 
 #[test]
-pub(crate) fn workspace_hessian_source_prefers_dense_without_zero_matvec_probe() {
-    let dense_calls = Arc::new(AtomicUsize::new(0));
-    let matvec_calls = Arc::new(AtomicUsize::new(0));
-    let workspace: Arc<dyn ExactNewtonJointHessianWorkspace> = Arc::new(CountingHessianWorkspace {
-        dense_calls: Arc::clone(&dense_calls),
-        matvec_calls: Arc::clone(&matvec_calls),
-        source_preference: JointHessianSourcePreference::Dense,
-    });
-
-    let source = exact_newton_joint_hessian_source_from_workspace(
-        &workspace,
-        2,
-        "counting workspace",
-    )
-    .expect("hessian source should build")
-    .expect("hessian source should be present");
-
-    assert_eq!(dense_calls.load(Ordering::Relaxed), 1);
-    assert_eq!(matvec_calls.load(Ordering::Relaxed), 0);
-    match source {
-        JointHessianSource::Dense(hessian) => assert_eq!(hessian, Array2::<f64>::eye(2)),
-        JointHessianSource::Operator(_) => panic!("dense source was not preferred"),
-    }
-    assert_eq!(matvec_calls.load(Ordering::Relaxed), 0);
-}
-
-#[test]
-pub(crate) fn workspace_hessian_source_honors_operator_preference_before_dense_probe() {
-    let dense_calls = Arc::new(AtomicUsize::new(0));
-    let matvec_calls = Arc::new(AtomicUsize::new(0));
-    let workspace: Arc<dyn ExactNewtonJointHessianWorkspace> = Arc::new(CountingHessianWorkspace {
-        dense_calls: Arc::clone(&dense_calls),
-        matvec_calls: Arc::clone(&matvec_calls),
-        source_preference: JointHessianSourcePreference::Operator,
-    });
-
-    let source = exact_newton_joint_hessian_source_from_workspace(
-        &workspace,
-        2,
-        "operator-preferred counting workspace",
-    )
-    .expect("hessian source should build")
-    .expect("hessian source should be present");
-
-    assert_eq!(
-        dense_calls.load(Ordering::Relaxed),
-        0,
-        "operator-preferred source construction must not probe hessian_dense"
-    );
-    match source {
-        JointHessianSource::Operator(operator) => {
-            let v = array![3.0, -2.0];
-            assert_eq!(operator.apply(&v).expect("operator apply should succeed"), v);
-            assert_eq!(matvec_calls.load(Ordering::Relaxed), 1);
-        }
-        JointHessianSource::Dense(_) => panic!("operator source was not preferred"),
+pub(crate) fn a_workspace_hessian_is_its_dense_build_and_its_products_where_it_has_none() {
+    for (builds_dense, products) in [(true, 0), (false, 2)] {
+        let dense_calls = Arc::new(AtomicUsize::new(0));
+        let matvec_calls = Arc::new(AtomicUsize::new(0));
+        let workspace: Arc<dyn ExactNewtonJointHessianWorkspace> =
+            Arc::new(CountingHessianWorkspace {
+                dense_calls: Arc::clone(&dense_calls),
+                matvec_calls: Arc::clone(&matvec_calls),
+                builds_dense,
+            });
+        let hessian =
+            exact_newton_joint_hessian_from_workspace(&workspace, 2, "counting workspace")
+                .expect("the Hessian builds")
+                .expect("the workspace offers one");
+        assert_eq!(hessian, Array2::<f64>::eye(2));
+        assert_eq!(dense_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(matvec_calls.load(Ordering::Relaxed), products);
     }
 }
 
@@ -1359,14 +1302,11 @@ pub(crate) fn advertised_workspace_gradient_missing_fails_before_row_measure_fal
 
 /// The quartic's joint curvature served through an HVP workspace AND declared as a
 /// dense p×p, counting every materialization of the declaration (#979, gam#1088).
-/// `consumed_non_finite` puts a NaN in the source the inner solve consumes (the workspace's dense build,
-/// matvec and diagonal). `source_preference` picks which of the workspace's two
-/// representations the inner solve forms its source from.
+/// `consumed_non_finite` puts a NaN in the curvature the inner solve reads off the workspace.
 #[derive(Clone)]
 struct DeclaredDenseQuarticWorkspaceFamily {
     inner: OneBlockQuarticExactFamily,
     consumed_non_finite: bool,
-    source_preference: JointHessianSourcePreference,
     dense_declarations: Arc<AtomicUsize>,
     workspace_builds: Arc<AtomicUsize>,
 }
@@ -1375,7 +1315,6 @@ struct DeclaredDenseQuarticWorkspace {
     curvature: f64,
     drift_scale: f64,
     non_finite: bool,
-    source_preference: JointHessianSourcePreference,
 }
 
 impl DeclaredDenseQuarticWorkspace {
@@ -1387,10 +1326,6 @@ impl DeclaredDenseQuarticWorkspace {
 impl ExactNewtonJointHessianWorkspace for DeclaredDenseQuarticWorkspace {
     fn hessian_dense(&self) -> Result<Option<Array2<f64>>, String> {
         Ok(Some(array![[self.served_curvature()]]))
-    }
-
-    fn hessian_source_preference(&self) -> JointHessianSourcePreference {
-        self.source_preference
     }
 
     fn hessian_matvec_available(&self) -> bool {
@@ -1470,7 +1405,6 @@ impl CustomFamily for DeclaredDenseQuarticWorkspaceFamily {
             curvature: 1.0 + self.inner.curvature * beta * beta,
             drift_scale: 2.0 * self.inner.curvature * beta,
             non_finite: self.consumed_non_finite,
-            source_preference: self.source_preference,
         })))
     }
 
@@ -1480,10 +1414,7 @@ impl CustomFamily for DeclaredDenseQuarticWorkspaceFamily {
     }
 }
 
-fn declared_dense_quartic_family(
-    consumed_non_finite: bool,
-    source_preference: JointHessianSourcePreference,
-) -> DeclaredDenseQuarticWorkspaceFamily {
+fn declared_dense_quartic_family(consumed_non_finite: bool) -> DeclaredDenseQuarticWorkspaceFamily {
     DeclaredDenseQuarticWorkspaceFamily {
         inner: OneBlockQuarticExactFamily {
             linear: 3.0,
@@ -1491,7 +1422,6 @@ fn declared_dense_quartic_family(
             second_scale: 1.0,
         },
         consumed_non_finite,
-        source_preference,
         dense_declarations: Arc::new(AtomicUsize::new(0)),
         workspace_builds: Arc::new(AtomicUsize::new(0)),
     }
@@ -1518,7 +1448,7 @@ fn declared_dense_quartic_options() -> BlockwiseFitOptions {
 /// never materializes the dense one the family declares beside it.
 #[test]
 pub(crate) fn a_workspace_family_never_materializes_its_declared_curvature_979() {
-    let family = declared_dense_quartic_family(false, JointHessianSourcePreference::Dense);
+    let family = declared_dense_quartic_family(false);
     let specs = declared_dense_quartic_specs();
     let options = declared_dense_quartic_options();
     fit_custom_family_fixed_log_lambdas(&family, &specs, &options)
@@ -1536,56 +1466,45 @@ pub(crate) fn a_workspace_family_never_materializes_its_declared_curvature_979()
 /// as a `NumericalFailure` naming the inner-solve boundary, without materializing the
 /// declaration. The same boundary refuses it inside an owned joint-hyper evaluation, the
 /// one a spatial exact-joint search (BMS flex) runs, before that search reaches its
-/// owned-mode finish. Both representations are refused: the workspace's dense build, and
-/// the assembled diagonal of a workspace that prefers its operator.
+/// owned-mode finish.
 #[test]
 pub(crate) fn the_inner_prevalidation_refuses_a_non_finite_consumed_source_in_a_direct_and_an_owned_search_979() {
     let specs = declared_dense_quartic_specs();
     let options = declared_dense_quartic_options();
-    for (source_preference, refusal) in [
-        (
-            JointHessianSourcePreference::Dense,
-            "joint Newton Hessian source: matrix contains non-finite values",
-        ),
-        (
-            JointHessianSourcePreference::Operator,
-            "joint Newton Hessian source: operator diagonal contains non-finite values",
-        ),
-    ] {
-        let family = declared_dense_quartic_family(true, source_preference);
+    let refusal = "joint Newton Hessian source: matrix contains non-finite values";
+    let family = declared_dense_quartic_family(true);
 
-        let direct = inner_blockwise_fit(&family, &specs, &[array![0.0]], &options, None)
-            .expect_err("a non-finite consumed source must refuse the inner solve");
-        assert!(
-            matches!(&direct, CustomFamilyError::NumericalFailure { reason } if reason.as_str() == refusal),
-            "unexpected direct inner refusal of the {source_preference:?} source: {direct:?}",
-        );
+    let direct = inner_blockwise_fit(&family, &specs, &[array![0.0]], &options, None)
+        .expect_err("a non-finite consumed source must refuse the inner solve");
+    assert!(
+        matches!(&direct, CustomFamilyError::NumericalFailure { reason } if reason.as_str() == refusal),
+        "unexpected direct inner refusal: {direct:?}",
+    );
 
-        let owned = evaluate_custom_family_joint_hyper_owned(
-            &family,
-            &specs,
-            &options,
-            &array![0.0],
-            &test_design_hyper_layout(vec![vec![]]),
-            None,
-            EvalMode::ValueOnly,
-        )
-        .err()
-        .expect("a non-finite consumed source must refuse the owned joint-hyper evaluation");
-        assert!(
-            owned.to_string().contains(refusal),
-            "unexpected owned-search refusal of the {source_preference:?} source: {owned:?}",
-        );
-        assert_eq!(
-            family.dense_declarations.load(Ordering::Relaxed),
-            0,
-            "neither solve materializes the declaration; the prevalidation reads the consumed source",
-        );
-        assert!(
-            family.workspace_builds.load(Ordering::Relaxed) >= 2,
-            "both solves must reach the workspace, so each refusal is the consumed source's",
-        );
-    }
+    let owned = evaluate_custom_family_joint_hyper_owned(
+        &family,
+        &specs,
+        &options,
+        &array![0.0],
+        &test_design_hyper_layout(vec![vec![]]),
+        None,
+        EvalMode::ValueOnly,
+    )
+    .err()
+    .expect("a non-finite consumed source must refuse the owned joint-hyper evaluation");
+    assert!(
+        owned.to_string().contains(refusal),
+        "unexpected owned-search refusal: {owned:?}",
+    );
+    assert_eq!(
+        family.dense_declarations.load(Ordering::Relaxed),
+        0,
+        "neither solve materializes the declaration; the prevalidation reads the consumed source",
+    );
+    assert!(
+        family.workspace_builds.load(Ordering::Relaxed) >= 2,
+        "both solves must reach the workspace, so each refusal is the consumed source's",
+    );
 }
 
 #[test]
@@ -2918,7 +2837,7 @@ pub(crate) fn default_custom_family_exact_hessian_hooks_drive_profiled_outer_hes
 #[test]
 pub(crate) fn nonconverged_inner_refuses_profile_derivatives() {
     // One Newton step cannot reach the mode of a quartic.
-    let family = declared_dense_quartic_family(false, JointHessianSourcePreference::Dense);
+    let family = declared_dense_quartic_family(false);
     let hyper_layout = test_design_hyper_layout(vec![vec![]]);
     let result = evaluate_custom_family_joint_hyper(
         &family,

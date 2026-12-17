@@ -19,7 +19,6 @@
 
 use crate::custom_family::{
     ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, GradientAccumulation,
-    JointHessianSourcePreference,
 };
 use gam_runtime::loop_progress::LoopProgress;
 use gam_linalg::faer_ndarray::fast_ab;
@@ -2559,13 +2558,6 @@ impl<const K: usize, T: RowKernel<K> + 'static> ExactNewtonJointHessianWorkspace
             .map(Some)
     }
 
-    /// Serving products at every shape lets the inner step try conjugate gradients within the
-    /// cost of the dense build and fall back to the one-pass build above only when they have not
-    /// converged by then (`JointHessianWork::pcg_attempt`, gam#2900).
-    fn hessian_source_preference(&self) -> JointHessianSourcePreference {
-        JointHessianSourcePreference::Operator
-    }
-
     fn hessian_matvec_available(&self) -> bool {
         true
     }
@@ -2699,9 +2691,7 @@ impl<const K: usize, T: RowKernel<K> + 'static> ExactNewtonJointHessianWorkspace
 #[cfg(test)]
 mod gram_inner_contraction_tests {
     use super::*;
-    use crate::custom_family::{
-        JointHessianSource, exact_newton_joint_hessian_source_from_workspace,
-    };
+    use crate::custom_family::exact_newton_joint_hessian_from_workspace;
     use gam_problem::ProjectedFactorCache;
     use ndarray::Array2;
 
@@ -2929,31 +2919,20 @@ mod gram_inner_contraction_tests {
     }
 
     #[test]
-    fn row_kernel_workspace_routes_inner_solve_to_operator() {
-        // 64 rows over 8 coefficients is a tall shape the worst-case rule priced
-        // dense; the inner solve still gets the operator, so its PCG attempt can run.
+    fn the_inner_solve_reads_the_matrix_whose_products_the_row_kernel_serves() {
         let p = 8;
         let kernel = SyntheticKernel::new(64, p, 0x979);
         let workspace: Arc<dyn ExactNewtonJointHessianWorkspace> =
             Arc::new(RowKernelHessianWorkspace::new(kernel).expect("workspace"));
-
-        let source = exact_newton_joint_hessian_source_from_workspace(
-            &workspace,
-            p,
-            "row-kernel inner source",
-        )
-        .expect("source construction succeeds")
-        .expect("source is present");
-
-        let JointHessianSource::Operator(operator) = source else {
-            panic!("row-kernel inner solve must use operator source");
-        };
-        assert_eq!(operator.diagonal.len(), p);
-
+        let hessian =
+            exact_newton_joint_hessian_from_workspace(&workspace, p, "row-kernel inner Hessian")
+                .expect("the Hessian builds")
+                .expect("the workspace offers one");
         let v = Array1::from_shape_fn(p, |i| (i as f64 % 7.0 - 3.0) * 0.125);
-        let served = operator.apply(&v).expect("operator apply succeeds");
-        let own = workspace.hessian_matvec(&v).expect("matvec succeeds");
-        assert_eq!(Some(served), own);
+        let own = workspace.hessian_matvec(&v).expect("matvec succeeds").expect("served");
+        for (dense, streamed) in hessian.dot(&v).iter().zip(&own) {
+            assert!((dense - streamed).abs() <= 1e-12 * (1.0 + streamed.abs()), "{dense} {streamed}");
+        }
     }
 
     /// Independent reference: per-row, per-column bilinear-of-K-vector form,

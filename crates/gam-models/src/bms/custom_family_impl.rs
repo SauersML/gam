@@ -183,7 +183,7 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
 
     /// The dense joint Hessian at every coefficient width, built in one row pass.
     /// No width favours reconstructing it from canonical Hessian-vector products;
-    /// see `hessian_dense_forced` on the exact-Newton workspace.
+    /// see `hessian_dense` on the exact-Newton workspace.
     fn exact_newton_joint_hessian(
         &self,
         block_states: &[ParameterBlockState],
@@ -973,53 +973,10 @@ impl BernoulliMarginalSlopeExactNewtonJointHessianWorkspace {
             })
             .clone()
     }
-
-    /// Matrix-free inner-Newton/CG route for BMS flex.
-    ///
-    /// Auto-selected when the workspace's per-row primary Hessian cache is
-    /// tiled or could not be materialized (`decide_row_primary_hessian_cache`
-    /// declined it against the RAM budget). In that regime the dense joint-H
-    /// build streams all `n` rows and pays the full flex row-kernel cost per
-    /// chunk plus a BLAS-3 design-matrix gram on top; at large-scale shape
-    /// (n≈195k, p≈44) that pushes one dense build past 60s while each HVP
-    /// reuses the same row stream at ~gradient-pass cost (~3s). Serving an
-    /// operator lets the inner solve try PCG within the dense build's cost and
-    /// materialize only if CG has not converged by then
-    /// (`JointHessianWork::pcg_attempt`). Both costs scale with `n`, so the
-    /// cache plan, not a row count, chooses the representation (gam#2900).
-    pub(super) fn matrix_free_inner_route(&self) -> bool {
-        if self.cache.row_primary_hessians.is_tiled() {
-            return true;
-        }
-        if self.cache.row_primary_hessians.is_some() {
-            return false;
-        }
-        matches!(
-            self.family.effective_flex_active(&self.block_states),
-            Ok(true)
-        )
-    }
 }
 
 impl ExactNewtonJointHessianWorkspace for BernoulliMarginalSlopeExactNewtonJointHessianWorkspace {
     fn hessian_dense(&self) -> Result<Option<Array2<f64>>, String> {
-        if self.matrix_free_inner_route() {
-            return Ok(None);
-        }
-        self.hessian_dense_forced()
-    }
-
-    fn hessian_source_preference(&self) -> crate::custom_family::JointHessianSourcePreference {
-        if self.matrix_free_inner_route() {
-            crate::custom_family::JointHessianSourcePreference::Operator
-        } else {
-            crate::custom_family::JointHessianSourcePreference::Dense
-        }
-    }
-
-    /// One row pass, where a dense matrix rebuilt from products would take one pass
-    /// per coefficient.
-    fn hessian_dense_forced(&self) -> Result<Option<Array2<f64>>, String> {
         self.fused_gradient_dense()
             .map(|fused| Some(fused.hessian.clone()))
     }
@@ -1033,13 +990,7 @@ impl ExactNewtonJointHessianWorkspace for BernoulliMarginalSlopeExactNewtonJoint
     fn joint_gradient_evaluation(
         &self,
     ) -> Result<Option<ExactNewtonJointGradientEvaluation>, String> {
-        if self.matrix_free_inner_route() {
-            return self
-                .family
-                .flex_joint_gradient(&self.block_states, &self.cache)
-                .map(Some);
-        }
-        // The dense route asks for the Hessian at the same coefficients next.
+        // The solve asks for the Hessian at the same coefficients next.
         self.fused_gradient_dense().map(|fused| {
             Some(ExactNewtonJointGradientEvaluation {
                 log_likelihood: fused.gradient.log_likelihood,

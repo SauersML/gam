@@ -315,13 +315,3 @@ pub trait CustomFamilyPsiDerivativeOperator: Send + Sync + Any {
 pub trait MaterializablePsiDerivativeOperator: CustomFamilyPsiDerivativeOperator {
     fn materialize_first(&self, axis: usize) -> Result<Array2<f64>, BasisError>;
 }
-
-/// The form in which a workspace hands the inner solve its joint Hessian.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum JointHessianSourcePreference {
-    /// The assembled matrix, whose spectrum the trust-region step reads.
-    Dense,
-    /// Products `H · v` and the diagonal. Conjugate gradients try the step within the cost of
-    /// the dense build, which is made only when they have not converged by then.
-    Operator,
-}

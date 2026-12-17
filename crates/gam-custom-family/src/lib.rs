@@ -11,7 +11,7 @@
 //!   flat-namespace `crate::*` API is unchanged.
 //! - `psi_design`       — ψ design-derivative operators (now in `gam-problem`).
 //! - `blockwise_solve`  — per-block penalties, constraints and numeric kernels.
-//! - `joint_newton`     — joint (cross-block) Newton + trust region + PCG + KKT.
+//! - `joint_newton`     — joint (cross-block) Newton + trust region + KKT.
 //! - `outer_objective`  — the outer (ρ) objective and inner-fit driver.
 //! - `assembly`, `inner_blockwise_fit`, `joint_derivatives`, `warm_start`
 //!   — the #1145 split of `outer_objective`.
@@ -72,7 +72,6 @@ pub(crate) use gam_linalg::matrix::{
 };
 pub(crate) use ndarray::{Array1, Array2, ArrayView1, ArrayViewMut1, s};
 pub(crate) use std::any::Any;
-pub(crate) use std::cell::RefCell;
 pub(crate) use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 pub(crate) use std::sync::{Arc, Mutex, OnceLock};
 
@@ -178,7 +177,6 @@ pub use psi_calculus::*;
 pub use psi_hyper::*;
 pub use rho_domain::*;
 pub use warm_start::*;
-pub(crate) use whitened_spectrum::*;
 
 #[cfg(test)]
 mod jeffreys_arming_979_tests;
