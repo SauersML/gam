@@ -56,8 +56,8 @@ pub(crate) fn criterion_inner_solve_options<F: CustomFamily + ?Sized>(
     })
 }
 
-/// Evaluate the rho-only Laplace criterion in `eval_mode` from a coefficient mode this caller
-/// already owns.
+/// Evaluate the Laplace criterion in `eval_mode` at `rho_current` and the family's own parameters
+/// `parameters`, from a coefficient mode this caller already owns.
 ///
 /// A derivative-bearing evaluation also files the mode's IFT tangent, which a branch
 /// continuation's next sub-step predicts from (gam#2973).
@@ -69,14 +69,15 @@ pub(crate) fn evaluate_custom_family_hyper_from_coefficient_mode<
     options: &BlockwiseFitOptions,
     penalty_counts: &[usize],
     rho_current: &Array1<f64>,
+    parameters: Array1<f64>,
     rho_prior: gam_problem::RhoPrior,
     inner: BlockwiseInnerResult,
     eval_mode: EvalMode,
 ) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
     let hyper_layout = CustomFamilyHyperLayout::new(
         vec![Vec::<CustomFamilyBlockPsiDerivative>::new(); specs.len()],
-        Vec::new(),
-        Array1::zeros(0),
+        (0..parameters.len()).collect(),
+        parameters,
     )?;
     evaluate_custom_family_hyper_internal_shared(
         family,

@@ -3172,6 +3172,7 @@ fn the_domain_edges_are_where_the_term_is_unpenalized_or_switched_off_2812() {
         physical_to_outer: vec![Some(0)],
         fixed_log_lambdas: vec![None],
         initial_rho: array![0.0],
+        family_parameters: 0,
         joint_specs: std::sync::Arc::new(vec![]),
         joint_roots: std::sync::Arc::new(vec![]),
         joint_to_outer: vec![],

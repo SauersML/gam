@@ -3704,6 +3704,151 @@ impl CustomFamily for OneBlockGaussianFamily {
     }
 }
 
+/// A Gaussian whose log dispersion the outer search chooses.
+#[derive(Clone)]
+struct GaussianOfUnknownDispersion {
+    x: Array2<f64>,
+    y: Array1<f64>,
+    log_dispersion: f64,
+}
+
+impl GaussianOfUnknownDispersion {
+    /// `RSS / 2φ` with its gradient and Hessian.
+    fn misfit(&self, states: &[ParameterBlockState]) -> (f64, Array1<f64>, Array2<f64>) {
+        let precision = (-self.log_dispersion).exp();
+        let residual = self.x.dot(&states[0].beta) - &self.y;
+        (
+            0.5 * precision * residual.dot(&residual),
+            self.x.t().dot(&residual) * precision,
+            self.x.t().dot(&self.x) * precision,
+        )
+    }
+}
+
+impl OuterParameters<GaussianOfUnknownDispersion> for GaussianOfUnknownDispersion {
+    fn domain(&self) -> OuterParameterDomain {
+        OuterParameterDomain {
+            start: array![self.log_dispersion],
+            lower: array![self.log_dispersion - 20.0],
+            upper: array![self.log_dispersion + 20.0],
+            lower_is_limit: vec![false],
+            log_curvature: (-self.log_dispersion - 20.0, -self.log_dispersion + 20.0),
+        }
+    }
+
+    fn at(&self, values: ArrayView1<'_, f64>) -> Result<Self, String> {
+        Ok(Self { log_dispersion: values[0], ..self.clone() })
+    }
+}
+
+impl CustomFamily for GaussianOfUnknownDispersion {
+    fn evaluate(&self, states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
+        let (misfit, gradient, hessian) = self.misfit(states);
+        Ok(FamilyEvaluation {
+            log_likelihood: -misfit - 0.5 * self.y.len() as f64 * self.log_dispersion,
+            blockworking_sets: vec![BlockWorkingSet::ExactNewton {
+                gradient: -gradient,
+                hessian: SymmetricMatrix::Dense(hessian),
+            }],
+        })
+    }
+
+    fn exact_newton_joint_hessian(
+        &self,
+        states: &[ParameterBlockState],
+    ) -> Result<Option<Array2<f64>>, String> {
+        Ok(Some(self.misfit(states).2))
+    }
+
+    fn exact_newton_joint_hessian_directional_derivative(
+        &self,
+        states: &[ParameterBlockState],
+        direction: &Array1<f64>,
+    ) -> Result<Option<Array2<f64>>, String> {
+        assert_eq!(direction.len(), states[0].beta.len());
+        Ok(Some(Array2::zeros((direction.len(), direction.len()))))
+    }
+
+    fn outer_parameters(&self) -> Option<&(dyn OuterParameters<Self> + Sync)> {
+        Some(self)
+    }
+
+    fn exact_newton_joint_psi_terms(
+        &self,
+        states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        layout: &CustomFamilyHyperLayout,
+        psi: usize,
+    ) -> Result<Option<ExactNewtonJointPsiTerms>, String> {
+        assert_eq!((specs.len(), layout.len(), psi), (1, 1, 0));
+        let (misfit, gradient, hessian) = self.misfit(states);
+        Ok(Some(ExactNewtonJointPsiTerms {
+            objective_psi: 0.5 * self.y.len() as f64 - misfit,
+            score_psi: -gradient,
+            hessian_psi: -hessian,
+            hessian_psi_operator: None,
+        }))
+    }
+
+    fn exact_newton_joint_psisecond_order_terms(
+        &self,
+        states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        layout: &CustomFamilyHyperLayout,
+        psi_i: usize,
+        psi_j: usize,
+    ) -> Result<Option<ExactNewtonJointPsiSecondOrderTerms>, String> {
+        assert_eq!((specs.len(), layout.len(), psi_i, psi_j), (1, 1, 0, 0));
+        let (misfit, gradient, hessian) = self.misfit(states);
+        Ok(Some(ExactNewtonJointPsiSecondOrderTerms {
+            objective_psi_psi: misfit,
+            score_psi_psi: gradient,
+            hessian_psi_psi: hessian,
+            hessian_psi_psi_operator: None,
+        }))
+    }
+}
+
+/// With orthonormal columns the criterion is the exact marginal likelihood of the coefficients
+/// `c = Hᵀy` of a full orthonormal basis: `N(0, φ + 1/λ)` for the four penalized ones and
+/// `N(0, φ)` for the rest. So `φ` is the mean square of the rest and `φ + 1/λ` that of the four.
+#[test]
+fn a_family_s_own_parameter_is_chosen_with_the_strengths() {
+    let basis = Array2::from_shape_fn((8, 8), |(row, column): (usize, usize)| {
+        let sign = if (row & column).count_ones() % 2 == 0 { 1.0 } else { -1.0 };
+        sign / 8.0_f64.sqrt()
+    });
+    let coefficients = array![2.0, -1.5, 1.0, -2.5, 0.3, -0.2, 0.25, -0.1];
+    let x = basis.slice(s![.., ..4]).to_owned();
+    let mean_square = |range: std::ops::Range<usize>| {
+        let part = coefficients.slice(s![range]);
+        part.dot(&part) / 4.0
+    };
+    let dispersion = mean_square(4..8);
+    let expected = [-(mean_square(0..4) - dispersion).ln(), dispersion.ln()];
+
+    for unit in [1.0, 1.0e6] {
+        let family = GaussianOfUnknownDispersion {
+            x: x.clone(),
+            y: basis.dot(&coefficients) * unit,
+            log_dispersion: 2.0 * f64::ln(unit),
+        };
+        let spec = ParameterBlockSpec {
+            penalties: vec![PenaltyMatrix::Dense(Array2::<f64>::eye(4))],
+            nullspace_dims: vec![0],
+            initial_log_lambdas: array![-2.0 * f64::ln(unit)],
+            ..spec_from_dense("eta", x.clone())
+        };
+        let options = BlockwiseFitOptions { outer_tol: 1e-10, ..BlockwiseFitOptions::default() };
+        let fit = fit_custom_family(&family, &[spec], &options).expect("strength and dispersion");
+        let point = fit.artifacts.outer_warm_start.expect("the certified outer point").theta;
+        let square = 2.0 * f64::ln(unit);
+        for (found, expected) in point.iter().zip([expected[0] - square, expected[1] + square]) {
+            assert!((found - expected).abs() < 1e-6, "{point:?} at unit {unit}: {expected}");
+        }
+    }
+}
+
 /// One coefficient under `β ≥ lower`, whose likelihood `2 ln x − x` with
 /// `x = β − lower` exists only strictly inside that set. It refuses any β on or
 /// below the bound, as the latent survival family refuses a non-positive hazard

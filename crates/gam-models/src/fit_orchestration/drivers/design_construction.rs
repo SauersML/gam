@@ -311,6 +311,8 @@ struct BoundedLinearFamily {
     /// on the unarmed fit's own evidence, through
     /// `fit_custom_family_arming_on_evidence` (#979).
     jeffreys_armed: bool,
+    /// Where `ln φ` is searched, for a Gaussian whose dispersion is not given.
+    log_dispersion: Option<gam_problem::custom_family::OuterParameterDomain>,
 }
 
 #[derive(Clone, Debug)]
@@ -1204,16 +1206,17 @@ fn exact_standard_observation_row(
             );
         }
         ResponseFamily::Gaussian => {
-            let scaled_weight = match resolved_scale {
-                gam_problem::ResolvedLikelihoodScale::ProfiledGaussian => weight,
-                gam_problem::ResolvedLikelihoodScale::FixedGaussian { phi } => {
+            let (scaled_weight, log_dispersion) = match resolved_scale {
+                gam_problem::ResolvedLikelihoodScale::ProfiledGaussian => (weight, 0.0),
+                gam_problem::ResolvedLikelihoodScale::FixedGaussian { phi } => (
                     gam_math::special::scaled_positive_product_quotient(
                         weight,
                         1.0,
                         1.0,
                         phi.value(),
-                    )
-                }
+                    ),
+                    phi.value().ln(),
+                ),
                 _ => {
                     crate::bail_invalid_estim!(
                         "bounded Gaussian received a non-Gaussian resolved scale"
@@ -1250,7 +1253,7 @@ fn exact_standard_observation_row(
                     neghessian_eta_derivative: 0.0,
                     neghessian_eta_second_derivative: 0.0,
                     neghessian_eta_third_derivative: 0.0,
-                    log_likelihood: -loss,
+                    log_likelihood: -loss - 0.5 * log_dispersion,
                 },
             )
         }
@@ -2028,10 +2031,190 @@ impl JeffreysArming for BoundedLinearFamily {
     }
 }
 
+fn expect_single_spec(specs: &[ParameterBlockSpec]) -> Result<(), String> {
+    match specs {
+        [_] => Ok(()),
+        _ => Err(format!("the bounded linear family has one block, not {}", specs.len())),
+    }
+}
+
+/// The dispersion `φ` of a Gaussian bounded fit, searched as `ln φ`.
+impl gam_problem::custom_family::OuterParameters<BoundedLinearFamily> for BoundedLinearFamily {
+    fn domain(&self) -> gam_problem::custom_family::OuterParameterDomain {
+        self.log_dispersion.clone().expect("only a family that searches its dispersion is asked")
+    }
+
+    fn at(&self, values: ArrayView1<'_, f64>) -> Result<Self, String> {
+        let likelihood = gam_problem::GlmLikelihoodSpec::try_new(
+            self.likelihood.spec.clone(),
+            gam_problem::LikelihoodScaleMetadata::FixedDispersion { phi: values[0].exp() },
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(Self { likelihood, ..self.clone() })
+    }
+}
+
+impl BoundedLinearFamily {
+    /// This family without the prior of its bounded coefficients, if all of `axes` are the
+    /// dispersion. What is left scales with `1/φ`, so in `ln φ` the first derivative of all its
+    /// parts is minus the part and the second is the part itself.
+    fn rows_along_dispersion(
+        &self,
+        layout: &crate::custom_family::CustomFamilyHyperLayout,
+        axes: &[usize],
+    ) -> Option<Self> {
+        if axes.iter().any(|&psi| layout.family_axis(psi) != Some(0)) {
+            return None;
+        }
+        let mut rows = self.clone();
+        for term in &mut rows.bounded_terms {
+            term.prior = BoundedCoefficientPriorSpec::Shrinkage;
+        }
+        Some(rows)
+    }
+
+    /// `f` along every latent coefficient axis.
+    fn along_latent_axes(
+        latent: &Array1<f64>,
+        f: impl Fn(&Array1<f64>) -> Result<Option<Array2<f64>>, String>,
+    ) -> Result<Option<Vec<Array2<f64>>>, String> {
+        (0..latent.len())
+            .map(|axis| {
+                let mut direction = Array1::<f64>::zeros(latent.len());
+                direction[axis] = 1.0;
+                f(&direction)
+            })
+            .collect()
+    }
+
+    /// The rows' misfit `RSS/2φ`, and how many rows carry weight.
+    fn gaussian_misfit(observed: &StandardFamilyObservationState) -> (f64, f64) {
+        observed
+            .score
+            .iter()
+            .zip(&observed.fisherweight)
+            .filter(|(_, weight)| **weight > 0.0)
+            .fold((0.0, 0.0), |(misfit, rows), (score, weight)| {
+                (misfit + 0.5 * score * score / weight, rows + 1.0)
+            })
+    }
+}
+
 impl CustomFamily for BoundedLinearFamily {
     // The interval map bends every bounded column, whatever the likelihood.
     fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
         true
+    }
+
+    fn outer_parameters(
+        &self,
+    ) -> Option<&(dyn gam_problem::custom_family::OuterParameters<Self> + Sync)> {
+        match self.log_dispersion {
+            Some(_) => Some(self),
+            None => None,
+        }
+    }
+
+    fn exact_newton_joint_psi_terms(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
+        psi_index: usize,
+    ) -> Result<Option<gam_problem::ExactNewtonJointPsiTerms>, String> {
+        expect_single_spec(specs)?;
+        let Some(rows) = self.rows_along_dispersion(hyper_layout, &[psi_index]) else {
+            return Ok(None);
+        };
+        let latent = &expect_single_block_state(block_states, "bounded linear family")?.beta;
+        let (observed, hessian, gradient, _) = rows.evaluation_from_latent(latent)?;
+        let (misfit, rows) = Self::gaussian_misfit(&observed);
+        Ok(Some(gam_problem::ExactNewtonJointPsiTerms {
+            objective_psi: 0.5 * rows - misfit,
+            score_psi: gradient,
+            hessian_psi: -hessian,
+            hessian_psi_operator: None,
+        }))
+    }
+
+    fn exact_newton_joint_psisecond_order_terms(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
+        psi_index_i: usize,
+        psi_index_j: usize,
+    ) -> Result<Option<gam_problem::ExactNewtonJointPsiSecondOrderTerms>, String> {
+        expect_single_spec(specs)?;
+        let axes = [psi_index_i, psi_index_j];
+        let Some(rows) = self.rows_along_dispersion(hyper_layout, &axes) else {
+            return Ok(None);
+        };
+        let latent = &expect_single_block_state(block_states, "bounded linear family")?.beta;
+        let (observed, hessian, gradient, _) = rows.evaluation_from_latent(latent)?;
+        Ok(Some(gam_problem::ExactNewtonJointPsiSecondOrderTerms {
+            objective_psi_psi: Self::gaussian_misfit(&observed).0,
+            score_psi_psi: -gradient,
+            hessian_psi_psi: hessian,
+            hessian_psi_psi_operator: None,
+        }))
+    }
+
+    fn exact_newton_joint_psihessian_directional_derivative(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
+        psi_index: usize,
+        d_beta_flat: &Array1<f64>,
+    ) -> Result<Option<Array2<f64>>, String> {
+        expect_single_spec(specs)?;
+        let Some(rows) = self.rows_along_dispersion(hyper_layout, &[psi_index]) else {
+            return Ok(None);
+        };
+        let drift =
+            rows.exact_newton_joint_hessian_directional_derivative(block_states, d_beta_flat)?;
+        Ok(drift.map(|drift| -drift))
+    }
+
+    fn exact_newton_joint_psihessian_second_directional_derivative_all_beta_axes(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
+        psi_index: usize,
+        d_beta_flat: &Array1<f64>,
+    ) -> Result<Option<Vec<Array2<f64>>>, String> {
+        expect_single_spec(specs)?;
+        let Some(rows) = self.rows_along_dispersion(hyper_layout, &[psi_index]) else {
+            return Ok(None);
+        };
+        Self::along_latent_axes(d_beta_flat, |axis| {
+            let second = rows.exact_newton_joint_hessiansecond_directional_derivative(
+                block_states,
+                d_beta_flat,
+                axis,
+            )?;
+            Ok(second.map(|second| -second))
+        })
+    }
+
+    fn exact_newton_joint_psisecond_order_hessian_directional_derivative_all_beta_axes(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
+        psi_i: usize,
+        psi_j: usize,
+    ) -> Result<Option<Vec<Array2<f64>>>, String> {
+        expect_single_spec(specs)?;
+        let Some(rows) = self.rows_along_dispersion(hyper_layout, &[psi_i, psi_j]) else {
+            return Ok(None);
+        };
+        let latent = &expect_single_block_state(block_states, "bounded linear family")?.beta;
+        Self::along_latent_axes(latent, |axis| {
+            rows.exact_newton_joint_hessian_directional_derivative(block_states, axis)
+        })
     }
 
     // A bounded coefficient can run to its bound on separated data. The
@@ -2554,10 +2737,72 @@ fn certify_bounded_edf_interval(
     )
 }
 
-/// Tolerance for the profiled dispersion's root on `ln phi`: the residual
-/// `|ln g(phi) - ln phi|` it accepts, and the width of the bracket that certifies
-/// the root to that resolution.
-const BOUNDED_GAUSSIAN_SCALE_TOL: f64 = 1e-8;
+/// Where the `ln φ` of a bounded Gaussian fit is searched. `None` when the response is constant up
+/// to rounding, so that there is no dispersion to choose.
+///
+/// The model at its priors' centres, with the best intercept, pays for no prior and no penalty. So
+/// whatever `φ` is, the chosen coefficients leave at most the residual `rss` of that model. The
+/// criterion is stationary near `φ = RSS/(n − edf)`, which is at most `rss/(n − p)`. The lower
+/// bound is the rounding of the response, where the fit is exact.
+///
+/// No coefficients, bounded or not, leave less than the least squares on all columns do. So a
+/// search ends at no smaller dispersion than that residual over `n`, and with the upper bound this
+/// is the range in which a penalty has to reach both of its limit models. With wide bounds the
+/// centres lie far from the data, and measured there a penalty could not switch a smooth off.
+fn bounded_log_dispersion_domain(
+    y: ArrayView1<'_, f64>,
+    weights: ArrayView1<'_, f64>,
+    offset: ArrayView1<'_, f64>,
+    design: &Array2<f64>,
+    intercept: std::ops::Range<usize>,
+    terms: &[BoundedLinearTermMeta],
+) -> Result<Option<gam_problem::custom_family::OuterParameterDomain>, String> {
+    let mut residual = &y - &offset;
+    for term in terms {
+        let centre = match bounded_prior_shapes(&term.prior)? {
+            Some((a, b)) => (a / b).ln(),
+            None => term.logit(0.0),
+        };
+        let (beta, _, _) = bounded_latent_to_user(centre, term.min, term.max);
+        residual.scaled_add(-beta, &design.column(term.col_idx));
+    }
+    let rows = weights.iter().filter(|weight| **weight > 0.0).count() as f64;
+    if !intercept.is_empty() {
+        let mean = weights.dot(&residual) / weights.sum();
+        residual -= mean;
+    }
+    let squares = |values: &mut dyn Iterator<Item = f64>| -> f64 {
+        values.zip(weights).map(|(value, weight)| weight * value * value).sum()
+    };
+    let rss = squares(&mut residual.iter().copied());
+    let rounding = squares(&mut y.iter().zip(offset).map(|(y, offset)| {
+        gam_linalg::roundoff::accumulation_band(design.ncols() + 2, 2.0 * y.abs() + offset.abs())
+    }));
+    if rss.partial_cmp(&rounding) != Some(std::cmp::Ordering::Greater) {
+        return Ok(None);
+    }
+    let start = (rss / rows).ln();
+    // A fit keeps at least one residual degree of freedom.
+    let free = (rows - design.ncols() as f64).max(1.0);
+    let upper = (rss / free).ln();
+    let roots = weights.mapv(f64::sqrt);
+    let mut unexplained = &residual * &roots;
+    let columns = design * &roots.insert_axis(ndarray::Axis(1));
+    if let Some(basis) = gam_solve::penalty_invariance::orthonormalize_columns(&columns) {
+        // The second pass removes what rounding leaves of the first.
+        for _ in 0..2 {
+            unexplained -= &basis.dot(&basis.t().dot(&unexplained));
+        }
+    }
+    let least = unexplained.dot(&unexplained).max(rounding);
+    Ok(Some(gam_problem::custom_family::OuterParameterDomain {
+        start: array![start],
+        lower: array![(rounding / rows).ln()],
+        upper: array![upper],
+        lower_is_limit: vec![true],
+        log_curvature: (-upper, -(least / rows).ln()),
+    }))
+}
 
 /// `S_lambda = sum_k lambda_k S_k` over the bounded fit's penalties, as a dense
 /// `p x p` matrix.
@@ -2920,6 +3165,38 @@ fn fit_bounded_term_collection_with_design(
     let resolved_likelihood_scale = glm_likelihood
         .resolved_scale()
         .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
+    // The dispersion weighs the data against the priors and the penalties, so it is chosen with
+    // the strengths, on one criterion. At a dispersion of 1 the choice of λ would change with the
+    // units of y.
+    let log_dispersion = match resolved_likelihood_scale {
+        // The interval of the dispersion is measured on the residuals of an identity link.
+        gam_problem::ResolvedLikelihoodScale::ProfiledGaussian
+            if !matches!(
+                glm_likelihood.spec.link,
+                InverseLink::Standard(StandardLink::Identity)
+            ) =>
+        {
+            crate::bail_invalid_estim!(
+                "a Gaussian fit with bounded() terms needs the identity link, got {}",
+                glm_likelihood.spec.link.link_function().name()
+            );
+        }
+        gam_problem::ResolvedLikelihoodScale::ProfiledGaussian => bounded_log_dispersion_domain(
+            y,
+            weights,
+            offset,
+            &fit_design,
+            design.intercept_range.clone(),
+            &bounded_terms,
+        )
+        .map_err(EstimationError::InvalidInput)?,
+        _ => None,
+    };
+    // The heuristic strengths are those of a unit dispersion.
+    let initial_log_lambdas = match &log_dispersion {
+        Some(domain) => initial_log_lambdas - domain.start[0],
+        None => initial_log_lambdas,
+    };
     let is_beta_logistic = glm_likelihood.spec.is_binomial_beta_logistic();
     let family_adapter = BoundedLinearFamily {
         likelihood: glm_likelihood.clone(),
@@ -2949,6 +3226,7 @@ fn fit_bounded_term_collection_with_design(
         offset: offset.to_owned(),
         bounded_terms: bounded_terms.clone(),
         jeffreys_armed: true,
+        log_dispersion,
     };
     let blockspec =
         |initial_log_lambdas: Array1<f64>, initial_beta: Array1<f64>| ParameterBlockSpec {
@@ -3005,196 +3283,32 @@ fn fit_bounded_term_collection_with_design(
         compute_covariance: options.compute_inference && !fit_penalties.is_empty(),
         ..BlockwiseFitOptions::default()
     };
-    let run_fit = |adapter: &BoundedLinearFamily,
-                   initial_log_lambdas: Array1<f64>,
-                   initial_beta: Array1<f64>| {
-        fit_custom_family_arming_on_evidence(
-            adapter,
-            &[blockspec(initial_log_lambdas, initial_beta)],
-            &fit_options,
-        )
-        .map_err(EstimationError::CustomFamily)
-    };
-    let mut fit = run_fit(&family_adapter, initial_log_lambdas, initial_beta)?;
-
-    // Profiled Gaussian dispersion. The bounded family's profiled-Gaussian rows
-    // carry unit dispersion, which leaves the fit invariant to sigma only while
-    // nothing but the likelihood shapes the coefficients. Once a smoothing
-    // parameter is selected, or a bounded prior adds a log-density, the
-    // criterion weighs the data against the prior at the dispersion it is
-    // given: at sigma = 1 it chooses lambda as if the residual variance were 1
-    // in the response's units, so the choice changes with the units of y. The
-    // dispersion is therefore profiled jointly with lambda: the fit at the fixed
-    // dispersion `phi` must satisfy `phi = RSS / (n - edf)`, the stationarity
-    // condition of the Laplace criterion in `phi`, solved for below.
-    let p_fit = fit_design.ncols();
-    // A row of weight zero says nothing about the scale, so it doesn't count.
-    let n_obs = weights.iter().filter(|weight| **weight > 0.0).count() as f64;
-    let profiles_gaussian_scale = matches!(
-        resolved_likelihood_scale,
-        gam_problem::ResolvedLikelihoodScale::ProfiledGaussian
-    ) && (!fit_penalties.is_empty()
-        || bounded_terms
-            .iter()
-            .map(|term| bounded_prior_shapes(&term.prior))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(EstimationError::InvalidInput)?
-            .iter()
-            .any(Option::is_some));
-    // `fit_phi` is the dispersion the current fit ran at. Its lambdas weigh the
-    // penalty against a likelihood scaled by `1/phi`, so `phi * lambda` is the
+    let fit = fit_custom_family_arming_on_evidence(
+        &family_adapter,
+        &[blockspec(initial_log_lambdas, initial_beta)],
+        &fit_options,
+    )
+    .map_err(EstimationError::CustomFamily)?;
+    // The last coordinate of the certified point is the dispersion the fit ran at. Its lambdas
+    // weigh the penalty against a likelihood scaled by `1/phi`, so `phi * lambda` is the
     // unit-dispersion lambda every quantity below is reported on.
-    let mut fit_phi = 1.0_f64;
-    let mut fit_adapter = family_adapter.clone();
-    if profiles_gaussian_scale {
-        // The profiled dispersion is a root of `h(u) = ln g(e^u) - u` on
-        // `u = ln phi`, where `g(phi) = RSS / (n - edf)` is read off the fit run
-        // at the fixed dispersion `phi`. Along the profile the criterion's
-        // derivative is `(n - edf)/2 * (1 - e^h)`, so a root of `h` is a
-        // stationary point of the profiled criterion. `g` is bounded above (no
-        // fit leaves more residual than the one the prior shrinks fully, over at
-        // least `n - p` residual degrees of freedom), so `h -> -inf` as
-        // `u -> inf`; and unless the fit is exact, `g` stays positive as the
-        // prior's weight vanishes, so `h -> +inf` as `u -> -inf`. A sign change
-        // therefore exists on the side `h` points to. Iterating `phi <- g(phi)`
-        // is not a certified solve of that equation: `g` is read off a refit
-        // whose smoothing parameter is resolved only to the outer tolerance, so
-        // near a flat criterion `h` carries refit noise far above any fixed-point
-        // tolerance and the iteration never settles (gam#3450). The root is
-        // instead bracketed by forward steps that double, then
-        // narrowed by Illinois regula falsi until the bracket, which contains a
-        // sign change of `h`, is no wider than the tolerance on `ln phi`.
-        struct ScaleProbe {
-            phi: f64,
-            u: f64,
-            h: f64,
-            fit: UnifiedFitResult,
-            adapter: BoundedLinearFamily,
-        }
-        let measure = |phi: f64,
-                       fit: UnifiedFitResult,
-                       adapter: BoundedLinearFamily|
-         -> Result<ScaleProbe, EstimationError> {
-            let latent = &fit.block_states[0].beta;
-            let lambdas_unit = fit.lambdas.mapv(|lambda| lambda * phi);
-            let (unit_state, _, _, _) = family_adapter
-                .evaluation_from_latent(latent)
-                .map_err(EstimationError::InvalidInput)?;
-            let (_, h_fit, _, _) = adapter
-                .evaluation_from_latent(latent)
-                .map_err(EstimationError::InvalidInput)?;
-            let mut precision = h_fit * phi;
-            precision += &bounded_penalty_sum(&fit_penalties, &lambdas_unit, p_fit);
-            let cov = certified_bounded_posterior_covariance(
-                &precision,
-                "bounded Gaussian profiled-scale posterior precision",
-            )?;
-            let (_, _, edf) = exact_bounded_edf(&fit_penalties, &lambdas_unit, &cov)?;
-            let rss = -2.0 * unit_state.log_likelihood;
-            let sigma = certified_profiled_gaussian_scale(rss, n_obs - edf, "bounded Gaussian")?;
-            // A residual no larger than the rounding of `y - offset - X beta` is
-            // not resolved from zero: the fit is exact.
-            let (beta, _) = family_adapter
-                .user_beta_and_jacobian(latent)
-                .map_err(EstimationError::InvalidInput)?;
-            let terms = fit_design.mapv(f64::abs).dot(&beta.mapv(f64::abs));
-            let rounding_rss: f64 = (0..y.len())
-                .map(|i| {
-                    let band = gam_linalg::roundoff::accumulation_band(
-                        p_fit + 2,
-                        y[i].abs() + offset[i].abs() + terms[i],
-                    );
-                    weights[i] * band * band
-                })
-                .sum();
-            let u = phi.ln();
-            Ok(ScaleProbe {
-                phi,
-                u,
-                h: if rss <= rounding_rss {
-                    f64::NEG_INFINITY
-                } else {
-                    (sigma * sigma).ln() - u
-                },
-                fit,
-                adapter,
-            })
-        };
-        // An exact fit (`h = -inf`) leaves no residual variance to profile: the
-        // data outweigh any finite prior and that fit is the answer.
-        let settled = |probe: &ScaleProbe| {
-            probe.h.abs() <= BOUNDED_GAUSSIAN_SCALE_TOL || probe.h == f64::NEG_INFINITY
-        };
-        // Refit at `u`, warm-started from the probe `warm`: the unit-dispersion
-        // lambdas `phi * lambda` carry over, so `rho` shifts by the change in `u`.
-        let probe_at = |u: f64, warm: &ScaleProbe| -> Result<ScaleProbe, EstimationError> {
-            let phi = u.exp();
-            let mut adapter = family_adapter.clone();
-            adapter.likelihood = gam_problem::GlmLikelihoodSpec::try_new(
-                glm_likelihood.spec.clone(),
-                gam_problem::LikelihoodScaleMetadata::FixedDispersion { phi },
+    let p_fit = fit_design.ncols();
+    let certified = fit.artifacts.outer_warm_start.as_ref();
+    let (fit_phi, fit_adapter) = match (&family_adapter.log_dispersion, certified) {
+        (Some(_), Some(point)) => {
+            let log_phi = point.theta[point.theta.len() - 1];
+            let adapter = gam_problem::custom_family::OuterParameters::at(
+                &family_adapter,
+                ndarray::aview1(&[log_phi]),
             )
-            .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-            let warm_log_lambdas = warm.fit.log_lambdas.mapv(|rho| rho + warm.u - u);
-            let fit = run_fit(
-                &adapter,
-                warm_log_lambdas,
-                warm.fit.block_states[0].beta.clone(),
-            )?;
-            measure(phi, fit, adapter)
-        };
-        let mut near = measure(1.0, fit, family_adapter.clone())?;
-        let solved = if settled(&near) {
-            near
-        } else {
-            // Bracket. The first step is the substitution `u <- ln g`, and each
-            // later one doubles it. A secant step would be unbounded: `h` turns
-            // where rounding sets the residual, and two probes either side of the
-            // turn can agree in `h`.
-            let mut step = near.h;
-            let mut far = probe_at(near.u + step, &near)?;
-            while !settled(&far) && far.h.signum() == near.h.signum() {
-                step *= 2.0;
-                let next = probe_at(far.u + step, &far)?;
-                near = std::mem::replace(&mut far, next);
-            }
-            if settled(&far) {
-                far
-            } else {
-                // Illinois regula falsi on the bracket `[near, far]`, `far` the
-                // newest probe. `h_near` is halved each time the same end is
-                // retained, so both ends converge on the root.
-                let mut h_near = near.h;
-                let mut h_far = far.h;
-                while (far.u - near.u).abs() > BOUNDED_GAUSSIAN_SCALE_TOL {
-                    let u = (near.u * h_far - far.u * h_near) / (h_far - h_near);
-                    let next = probe_at(u, &far)?;
-                    if settled(&next) {
-                        far = next;
-                        break;
-                    }
-                    if next.h.signum() == h_far.signum() {
-                        h_near *= 0.5;
-                    } else {
-                        near = std::mem::replace(&mut far, next);
-                        h_near = h_far;
-                        h_far = far.h;
-                        continue;
-                    }
-                    h_far = next.h;
-                    far = next;
-                }
-                if settled(&far) || far.h.abs() <= near.h.abs() {
-                    far
-                } else {
-                    near
-                }
-            }
-        };
-        fit = solved.fit;
-        fit_phi = solved.phi;
-        fit_adapter = solved.adapter;
-    }
+            .map_err(EstimationError::InvalidInput)?;
+            (log_phi.exp(), adapter)
+        }
+        (Some(_), None) => {
+            crate::bail_invalid_estim!("the bounded fit searched its dispersion and kept no point")
+        }
+        (None, _) => (1.0, family_adapter.clone()),
+    };
     // The reported strengths are exactly `exp(log_lambdas)`, so the unit-dispersion
     // shift is taken on the log coordinate.
     let log_lambdas = fit.log_lambdas.mapv(|rho| rho + fit_phi.ln());
@@ -3274,8 +3388,8 @@ fn fit_bounded_term_collection_with_design(
     // so it needs the latent posterior covariance `(H_latent + S_λ)⁻¹`, not the
     // user-scale one. Invert the same latent precision that produced the
     // reported user precision so the two are an exact transform pair. The EDF
-    // sets the dispersion the fit was solved at, so it is formed whether or not
-    // the covariance is asked for.
+    // sets the residual variance of a fit that searched no dispersion, so it is
+    // formed whether or not the covariance is asked for.
     let latent_cov = certified_bounded_posterior_covariance(
         &latent_precision,
         "bounded latent posterior precision",
@@ -3300,13 +3414,17 @@ fn fit_bounded_term_collection_with_design(
     // the per-family scale is `GlmLikelihoodSpec::coefficient_covariance_scale`
     // / `dispersion_from_likelihood`, reused verbatim so the bounded path can
     // never drift from the standard contract (gam#1514).
-    let profiled_gaussian_standard_deviation = if matches!(
+    let profiled_gaussian_standard_deviation = if fit_adapter.log_dispersion.is_some() {
+        Some(fit_phi.sqrt())
+    } else if matches!(
         resolved_likelihood_scale,
         gam_problem::ResolvedLikelihoodScale::ProfiledGaussian
     ) {
+        // A row of weight zero says nothing about the scale, so it doesn't count.
+        let rows = weights.iter().filter(|weight| **weight > 0.0).count() as f64;
         Some(certified_profiled_gaussian_scale(
             deviance,
-            n_obs - edf_total,
+            rows - edf_total,
             "bounded Gaussian",
         )?)
     } else {

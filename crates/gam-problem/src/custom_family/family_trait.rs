@@ -27,7 +27,7 @@ use crate::{
 // The coordinate declaration `block_coefficient_coordinate` returns, re-exported
 // beside the constraint types it is derived from (#2748).
 pub use crate::CoefficientCoordinate;
-use ndarray::{Array1, Array2};
+use ndarray::{Array1, Array2, ArrayView1};
 use std::sync::Arc;
 
 /// `sym(Uᵀ A U)` for an information derivative `A` and a Jeffreys drift basis `U`:
@@ -244,6 +244,32 @@ pub trait ContractedTraceHessianAtSnapshot: Send + Sync {
     /// be PSD. `None` declares the contraction unavailable there, exactly as the per-weight entry
     /// point does.
     fn contract(&self, weight: &Array2<f64>) -> Result<Option<Array2<f64>>, String>;
+}
+
+/// Parameters of the likelihood itself that the outer search chooses together with the smoothing
+/// strengths, on the one criterion. Their derivatives come from the family's hooks for hyper axes,
+/// as its family axes in this order.
+pub trait OuterParameters<F> {
+    /// Where the search starts, and the values it stays between.
+    fn domain(&self) -> OuterParameterDomain;
+
+    /// The family at these values.
+    fn at(&self, values: ArrayView1<'_, f64>) -> Result<F, String>;
+}
+
+/// The search interval of each of a family's [`OuterParameters`].
+#[derive(Clone, Debug)]
+pub struct OuterParameterDomain {
+    pub start: Array1<f64>,
+    pub lower: Array1<f64>,
+    pub upper: Array1<f64>,
+    /// Whether a lower bound stands for a limit model, where a search may end.
+    pub lower_is_limit: Vec<bool>,
+    /// `ln` of the smallest and of the largest curvature that the likelihood has in the predictor at
+    /// a point where a search can end. A smoothing strength is resolvable against that curvature,
+    /// which the design alone does not show. Its range reaches from the unpenalized fit at the
+    /// smallest to the null-space fit at the largest.
+    pub log_curvature: (f64, f64),
 }
 
 /// A family whose outer searches run as independent members of a parallel
@@ -470,6 +496,14 @@ pub trait CustomFamily {
         OuterDerivativePolicy {
             capability: self.exact_outer_derivative_order(specs, options),
         }
+    }
+
+    /// The likelihood's own parameters that the outer search chooses, if it has any.
+    fn outer_parameters(&self) -> Option<&(dyn OuterParameters<Self> + Sync)>
+    where
+        Self: Sized,
+    {
+        None
     }
 
     /// The family's members for a parallel multistart, when it has them

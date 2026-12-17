@@ -100,7 +100,8 @@ pub(crate) fn evaluate_labeled_lowest_mode<F: CustomFamily + Clone + Send + Sync
     rho_prior: &gam_problem::RhoPrior,
     eval_mode: EvalMode,
 ) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
-    let criterion_options = criterion_inner_solve_options(family, options, 0);
+    let criterion_options =
+        criterion_inner_solve_options(family, options, layout.family_parameters);
     let solve_options = criterion_options.as_ref().unwrap_or(options);
     let labeled_options = labeled_options_for_rho(options, specs, layout, rho)?;
     let rho_dim = layout.penalty_counts.iter().sum::<usize>();
@@ -114,7 +115,7 @@ pub(crate) fn evaluate_labeled_lowest_mode<F: CustomFamily + Clone + Send + Sync
         |start| {
             let (inner, _) =
                 correct_labeled_mode(family, specs, solve_options, layout, rho, start)?;
-            certify_inner_mode(&labeled_options, &inner, rho_dim, 0)?;
+            certify_inner_mode(&labeled_options, &inner, rho_dim, layout.family_parameters)?;
             Ok(inner)
         },
         |inner, eval_mode| {
@@ -254,9 +255,10 @@ impl OuterCriterion<'_> {
             mode: CustomFamilyOwnedMode {
                 objective: eval.objective,
                 rho: rho.clone(),
+                // `rho` is the whole outer point here, the family's parameters included.
                 hyper_values: Array1::zeros(0),
                 inner: eval.inner,
-                psi_scores: None,
+                psi_scores: eval.psi_scores,
             },
         });
         Ok(OuterEval {

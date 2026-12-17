@@ -1068,6 +1068,107 @@ mod adaptive_bounded_duchon_tests {
         assert!(terms.3 < 0.0, "right-tail curvature must be decreasing");
     }
 
+    /// A bounded slope beside a smooth, with the response and the slope's bounds in two units. The
+    /// dispersion follows the square of the unit and the effective degrees of freedom stay. The
+    /// criterion changes by `(n − 1) ln(unit)`: `n` from the rows, less one for the intercept,
+    /// which has no penalty and so no prior that moves with it.
+    ///
+    /// Without a signal in `z` the smooth is switched off, whatever the bounds. At the middle of
+    /// the wide ones the mean square of the residual is some `4·10⁸` times that of the noise. A
+    /// range of the strengths measured there ends where the smooth still has most of its freedom.
+    #[test]
+    fn a_bounded_gaussian_fit_does_not_depend_on_units_or_on_the_width_of_its_bounds() {
+        let n = 120usize;
+        let step = 0.5 * (5.0_f64.sqrt() - 1.0);
+        let data = Array2::from_shape_fn((n, 2), |(i, j)| {
+            let along = (i as f64 + 0.5) / n as f64;
+            2.0 * if j == 0 { (i as f64 * step).fract() } else { along } - 1.0
+        });
+        let response = |signal: f64| {
+            Array1::from_shape_fn(n, |i| {
+                2.0 * data[[i, 0]]
+                    + signal * (4.0 * data[[i, 1]]).sin()
+                    + 0.2 * (37.0 * i as f64).sin()
+            })
+        };
+        for prior in [
+            BoundedCoefficientPriorSpec::Shrinkage,
+            BoundedCoefficientPriorSpec::Beta { a: 2.0, b: 2.0 },
+        ] {
+            let fit = |signal: f64, top: f64, unit: f64| {
+                let spec = TermCollectionSpec {
+                    linear_terms: vec![LinearTermSpec {
+                        name: "x".to_string(),
+                        feature_col: 0,
+                        feature_cols: vec![0],
+                        categorical_levels: vec![],
+                        double_penalty: false,
+                        coefficient_geometry: LinearCoefficientGeometry::Bounded {
+                            min: 0.0,
+                            max: top * unit,
+                            prior: prior.clone(),
+                        },
+                        coefficient_min: None,
+                        coefficient_max: None,
+                        frozen_function_mass: None,
+                    }],
+                    random_effect_terms: vec![],
+                    smooth_terms: vec![SmoothTermSpec {
+                        frozen_parametric_residualization: None,
+                        name: "z".to_string(),
+                        basis: SmoothBasisSpec::Matern {
+                            feature_cols: vec![1],
+                            spec: gam_terms::basis::MaternBasisSpec {
+                                periodic: None,
+                                center_strategy: CenterStrategy::FarthestPoint { num_centers: 12 },
+                                length_scale:
+                                    gam_terms::basis::MaternLengthScale::auto_resolved(1.0),
+                                nu: gam_terms::basis::MaternNu::FiveHalves,
+                                include_intercept: false,
+                                double_penalty: false,
+                                identifiability: MaternIdentifiability::CenterSumToZero,
+                                aniso_log_scales: None,
+                            },
+                            input_scale: None,
+                        },
+                        shape: ShapeConstraint::None.into(),
+                        joint_null_rotation: None,
+                    }],
+                    level: Default::default(),
+                };
+                fit_term_collection_forspec(
+                    data.view(),
+                    (response(signal) * unit).view(),
+                    Array1::ones(n).view(),
+                    Array1::zeros(n).view(),
+                    &spec,
+                    LikelihoodSpec::gaussian_identity(),
+                    &FitOptions::default(),
+                )
+                .expect("a bounded Gaussian fit")
+                .fit
+            };
+            let (plain, scaled) = (fit(1.0, 3.0, 1.0), fit(1.0, 3.0, 1.0e6));
+            let sigma = scaled.standard_deviation / plain.standard_deviation / 1.0e6;
+            assert!((sigma - 1.0).abs() < 1e-4, "the dispersion does not follow the unit: {sigma}");
+            assert!(
+                (plain.standard_deviation - 0.14).abs() < 0.02,
+                "the noise has a standard deviation of 0.14, found {}",
+                plain.standard_deviation
+            );
+            let edf = |fit: &UnifiedFitResult| fit.edf_total().expect("degrees of freedom");
+            assert!((edf(&plain) - edf(&scaled)).abs() < 1e-3, "{} {}", edf(&plain), edf(&scaled));
+            let expected = (n - 1) as f64 * 1.0e6_f64.ln();
+            let change = fit_score(&scaled) - fit_score(&plain) - expected;
+            assert!(change.abs() < 1e-3, "the criterion is off by {change}");
+            for top in [4.0, 1.0e4] {
+                // The intercept and the slope are what is left.
+                let edf = edf(&fit(0.0, top, 1.0));
+                assert!(edf < 2.1, "bounds of (0, {top}) leave {edf} degrees of freedom");
+            }
+        }
+    }
+
     #[test]
     fn exact_bounded_edf_matches_trace_formula_for_simple_penalty() {
         let penalties = vec![PenaltySpec::Dense(Array2::eye(1))];
@@ -1093,6 +1194,7 @@ mod adaptive_bounded_duchon_tests {
             mixture_link_state: None,
             sas_link_state: None,
             jeffreys_armed: true,
+            log_dispersion: None,
             y: y.clone(),
             weights: weights.clone(),
             design: x.clone(),
@@ -1189,6 +1291,7 @@ mod adaptive_bounded_duchon_tests {
                 mixture_link_state: None,
                 sas_link_state: None,
                 jeffreys_armed: true,
+                log_dispersion: None,
                 y: y.clone(),
                 weights: Array1::ones(y.len()),
                 design: x.clone(),
@@ -1245,6 +1348,151 @@ mod adaptive_bounded_duchon_tests {
         }
     }
 
+    /// The derivatives of the bounded Gaussian in `ln φ` are those of the family at neighbouring
+    /// dispersions. One row has no weight, so it does not count towards `(n/2) ln φ`, and the
+    /// prior does not move.
+    #[test]
+    fn bounded_gaussian_derivatives_in_the_log_dispersion_match_differences() {
+        let x = array![[0.2, -1.0], [0.8, 0.5], [1.1, 1.2], [1.7, -0.3]];
+        let y = array![0.4, 1.0, 1.7, 2.2];
+        let mut designzeroed = x.clone();
+        designzeroed.column_mut(0).fill(0.0);
+        let family = BoundedLinearFamily {
+            likelihood: gam_problem::GlmLikelihoodSpec::canonical(
+                LikelihoodSpec::gaussian_identity(),
+            ),
+            latent_cloglog_state: None,
+            mixture_link_state: None,
+            sas_link_state: None,
+            jeffreys_armed: true,
+            log_dispersion: None,
+            y: y.clone(),
+            weights: array![1.0, 2.0, 0.0, 1.0],
+            design: x.clone(),
+            designzeroed: designzeroed.clone(),
+            offset: Array1::zeros(y.len()),
+            bounded_terms: vec![BoundedLinearTermMeta {
+                col_idx: 0,
+                min: -1.0,
+                max: 2.0,
+                prior: BoundedCoefficientPriorSpec::Beta { a: 2.0, b: 3.0 },
+                latent_center: 0.0,
+            }],
+        };
+        let at = |log_dispersion: f64| {
+            gam_problem::custom_family::OuterParameters::at(
+                &family,
+                ndarray::aview1(&[log_dispersion]),
+            )
+            .expect("the family at a dispersion")
+        };
+        let specs = [ParameterBlockSpec {
+            name: "eta".to_string(),
+            design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(designzeroed)),
+            offset: Array1::zeros(y.len()),
+            penalties: vec![],
+            nullspace_dims: vec![],
+            initial_log_lambdas: Array1::zeros(0),
+            initial_beta: None,
+            gauge_priority: 100,
+            jacobian_callback: None,
+            stacked_design: None,
+            stacked_offset: None,
+        }];
+        let states = vec![ParameterBlockState {
+            beta: array![0.4, -0.2],
+            eta: Array1::zeros(y.len()),
+        }];
+        let direction = array![0.3, -0.4];
+        let axes = [array![1.0, 0.0], array![0.0, 1.0]];
+        // The objective, its gradient and Hessian, then the Hessian's first and second derivative.
+        let parts = |log_dispersion: f64| -> Vec<f64> {
+            let family = at(log_dispersion);
+            let evaluation = family.evaluate(&states).expect("evaluation");
+            let BlockWorkingSet::ExactNewton { gradient, hessian } =
+                &evaluation.blockworking_sets[0]
+            else {
+                panic!("the bounded family is an exact Newton block");
+            };
+            let mut parts = vec![-evaluation.log_likelihood];
+            parts.extend(gradient.iter().map(|value| -value));
+            parts.extend(hessian.to_dense().iter());
+            for axis in &axes {
+                let first =
+                    family.exact_newton_joint_hessian_directional_derivative(&states, axis);
+                parts.extend(first.expect("first drift").expect("first drift").iter());
+            }
+            for axis in &axes {
+                let second = family.exact_newton_joint_hessiansecond_directional_derivative(
+                    &states, &direction, axis,
+                );
+                parts.extend(second.expect("second drift").expect("second drift").iter());
+            }
+            parts
+        };
+
+        let (centre, h) = (-0.7, 1e-4);
+        let here = at(centre);
+        let layout = crate::custom_family::CustomFamilyHyperLayout::new(
+            vec![Vec::new()],
+            vec![0],
+            array![centre],
+        )
+        .expect("one family axis");
+        let first = here
+            .exact_newton_joint_psi_terms(&states, &specs, &layout, 0)
+            .expect("first-order terms")
+            .expect("first-order terms");
+        let mut analytic = vec![first.objective_psi];
+        analytic.extend(first.score_psi.iter());
+        analytic.extend(first.hessian_psi.iter());
+        for axis in &axes {
+            let drift = here.exact_newton_joint_psihessian_directional_derivative(
+                &states, &specs, &layout, 0, axis,
+            );
+            analytic.extend(drift.expect("drift").expect("drift").iter());
+        }
+        let seconds = here
+            .exact_newton_joint_psihessian_second_directional_derivative_all_beta_axes(
+                &states, &specs, &layout, 0, &direction,
+            )
+            .expect("second drifts")
+            .expect("second drifts");
+        analytic.extend(seconds.iter().flat_map(|matrix| matrix.iter()));
+
+        let pair = here
+            .exact_newton_joint_psisecond_order_terms(&states, &specs, &layout, 0, 0)
+            .expect("second-order terms")
+            .expect("second-order terms");
+        let mut analytic_pair = vec![pair.objective_psi_psi];
+        analytic_pair.extend(pair.score_psi_psi.iter());
+        analytic_pair.extend(pair.hessian_psi_psi.iter());
+        let drifts = here
+            .exact_newton_joint_psisecond_order_hessian_directional_derivative_all_beta_axes(
+                &states, &specs, &layout, 0, 0,
+            )
+            .expect("pair drifts")
+            .expect("pair drifts");
+        analytic_pair.extend(drifts.iter().flat_map(|matrix| matrix.iter()));
+
+        let (minus, middle, plus) = (parts(centre - h), parts(centre), parts(centre + h));
+        assert_eq!(analytic.len(), middle.len());
+        for (index, value) in analytic.iter().enumerate() {
+            let difference = (plus[index] - minus[index]) / (2.0 * h);
+            assert!(
+                (value - difference).abs() < 1e-6 * (1.0 + difference.abs()),
+                "first derivative of part {index}: {value}, by difference {difference}"
+            );
+        }
+        for (index, value) in analytic_pair.iter().enumerate() {
+            let difference = (plus[index] - 2.0 * middle[index] + minus[index]) / (h * h);
+            assert!(
+                (value - difference).abs() < 1e-5 * (1.0 + difference.abs()),
+                "second derivative of part {index}: {value}, by difference {difference}"
+            );
+        }
+    }
+
     /// #2903: `{D³H[u, v, e_a]}` must equal a five-point difference of the
     /// analytic `D²H[u, v]` along each coefficient axis, on the likelihoods whose
     /// observation kernel carries a closed-form `W'''`: Gaussian, where only the
@@ -1261,6 +1509,7 @@ mod adaptive_bounded_duchon_tests {
                     mixture_link_state: None,
                     sas_link_state: None,
                     jeffreys_armed: true,
+                    log_dispersion: None,
                     weights: Array1::ones(y.len()),
                     y,
                     design: x.clone(),
