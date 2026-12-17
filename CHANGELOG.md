@@ -12,6 +12,13 @@
   the one before, which no size of `mjs()` does, because it moves its centers to the middle of the
   rows nearest to them. So `mjs(x, z)` stayed at the small size: 9 centers for 484 rows, now 16. A
   size given with `centers=` was never affected.
+
+- **Survival fits have a corrected AIC and can be ranked.** `compare_models` and `gam compare` refused
+  every Weibull or flexible-baseline fit with a smooth term: the fit "has no engine-level likelihood
+  family", so its covariance had no scale. It has one: the inverse Hessian of a full likelihood is the
+  covariance as it stands. With late entry the likelihood need not be concave; where the
+  smoothing parameters move the coefficients along negative curvature the score is absent, with that
+  reason, and the rest of the summary stays.
 - **`gam-geometry` no longer has a trust region.** Nothing in gam minimized over a manifold with it
   any more. `RiemannianTrustRegion`, `RiemannianObjective`, `TrustRegionTermination` and the
   methods of `RiemannianManifold` that served only them (`retract`, `retraction_is_second_order`,
