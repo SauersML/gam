@@ -169,7 +169,7 @@
 //! of `K`.
 
 use faer::Side;
-use gam_linalg::faer_ndarray::{FaerEigh, strict_symmetric_eigh};
+use gam_linalg::faer_ndarray::{FaerEigh, FaerSvd, strict_symmetric_eigh};
 use gam_linalg::matrix::DesignMatrix;
 use ndarray::{Array1, Array2, ArrayView1};
 use serde::{Deserialize, Serialize};
@@ -335,20 +335,20 @@ impl PriorUncertainty {
         }
     }
 
-    /// `Var(log v̂)/2 − 1/ν` for the kernel root `K^½` and `A` on the coefficients outside `term`;
-    /// see the module docs. A strength of the tested term itself is part of the question.
+    /// `Var(log v̂)/2 − 1/ν` for the kernel root `K^½`, `A` on the coefficients outside `term` and
+    /// `judged = tr(K C)`; see the module docs. A strength of the tested term itself is part of the
+    /// question.
     fn added_inverse_df(
         &self,
         term: &Range<usize>,
         a: &Array2<f64>,
         root: &Array2<f64>,
-        score_cov: &Array2<f64>,
+        judged: f64,
     ) -> Option<f64> {
         let count = self.strengths.len();
         if self.covariance.dim() != (count, count) || self.with_scale.len() != count {
             return None;
         }
-        let judged = (root * &score_cov.dot(root)).sum();
         let slopes = self
             .strengths
             .iter()
@@ -662,20 +662,17 @@ pub fn smooth_score_test(
         return Err(SmoothScoreTestRefusal::NotIdentified);
     }
     let directions = score_cov_evecs.select(ndarray::Axis(1), &resolved);
-    let score = directions.dot(&directions.t().dot(&score));
-    let score_cov = {
-        let mut scaled = directions.clone();
-        for (mut column, &i) in scaled.columns_mut().into_iter().zip(resolved.iter()) {
-            column *= score_cov_evals[i];
-        }
-        symmetrized(&scaled.dot(&directions.t()))
-    };
+    let deviations: Array1<f64> = resolved.iter().map(|&i| score_cov_evals[i].sqrt()).collect();
+    // `C^½`, and `(C^½)⁺s`, which is `N(0, φI)` under the null.
+    let score_root = &directions * &deviations;
+    let white = directions.t().dot(&score) / &deviations;
 
     // K^½, so that K = K^½·K^½ᵀ.
     let root = match input.prior {
         EffectPrior::Independent => directions,
-        EffectPrior::Penalties(penalties) => kernel_root(penalties, &g_jj, &score_cov)?,
+        EffectPrior::Penalties(penalties) => kernel_root(penalties, &g_jj, &score_root)?,
     };
+    let image = score_root.t().dot(&root);
     let (dispersion, scale_inverse_df) = match input.scale {
         ScoreTestScale::Known { covariance_scale } => (covariance_scale, 0.0),
         ScoreTestScale::Estimated { deviance, df } => (deviance / df, 1.0 / df),
@@ -683,7 +680,7 @@ pub fn smooth_score_test(
     let inverse_df = scale_inverse_df
         + match input.prior_uncertainty {
             Some(prior) => prior
-                .added_inverse_df(&range, &a, &root, &score_cov)
+                .added_inverse_df(&range, &a, &root, squared_norm(&image))
                 .ok_or(SmoothScoreTestRefusal::InconsistentFit)?,
             None => 0.0,
         };
@@ -695,16 +692,19 @@ pub fn smooth_score_test(
     } else {
         Dispersion::Known
     };
-    let (kappa, axes) = symmetrized(&root.t().dot(&score_cov.dot(&root)))
-        .eigh(faer::Side::Lower)
-        .map_err(|_| SmoothScoreTestRefusal::InconsistentFit)?;
+    // `κ` are the squared singular values of `(C^½)ᵀK^½`, whose left vectors turn `(C^½)⁺s` into `u`.
+    let (Some(rotation), singular, _) =
+        image.svd(true, false).map_err(|_| SmoothScoreTestRefusal::InconsistentFit)?
+    else {
+        return Err(SmoothScoreTestRefusal::InconsistentFit);
+    };
+    let kappa = singular.mapv(|v| v * v);
     let kappa_tolerance = crate::basis::spectral_tolerance(&kappa);
-    let along = axes.t().dot(&root.t().dot(&score));
     let (kappa, squares): (Vec<f64>, Vec<f64>) = kappa
         .iter()
-        .zip(&along)
+        .zip(&rotation.t().dot(&white))
         .filter(|(k, _)| **k > kappa_tolerance)
-        .map(|(k, v)| (*k, v * v / (k * dispersion)))
+        .map(|(k, u)| (*k, u * u / dispersion))
         .unzip();
     if kappa.is_empty() {
         return Err(SmoothScoreTestRefusal::NotIdentified);
@@ -718,23 +718,23 @@ pub fn smooth_score_test(
     Ok(SmoothTestResult { statistic, ref_df: kappa.len() as f64, p_value, signed_root })
 }
 
-/// `K^½` for `K = Σ_l K_l / tr(K_l C)` over the penalties' components; see the
-/// module docs.
+/// `K^½` for `K = Σ_l K_l / tr(K_l C)` over the penalties' components; see the module docs.
 fn kernel_root(
     penalties: &[Array2<f64>],
     g_jj: &Array2<f64>,
-    score_cov: &Array2<f64>,
+    score_root: &Array2<f64>,
 ) -> Result<Array2<f64>, SmoothScoreTestRefusal> {
     let m = g_jj.nrows();
+    let data = SpectralRange::of(g_jj)?;
+    // `L_l` with `S_l = L_l·L_lᵀ`.
     let mut charges = Vec::with_capacity(penalties.len() + 1);
     let mut coverage = Array2::<f64>::zeros((m, m));
     for penalty in penalties {
-        let range = PenaltyRange::of(penalty)?;
-        if range.values.is_empty() {
-            continue;
-        }
+        let range = SpectralRange::of(penalty)?;
         coverage += &range.vectors.dot(&range.vectors.t());
-        charges.push(range.matrix);
+        if !range.values.is_empty() {
+            charges.push(range.scaled(f64::sqrt));
+        }
     }
     let (covered, directions) = coverage
         .eigh(faer::Side::Lower)
@@ -742,110 +742,119 @@ fn kernel_root(
     let coverage_tolerance = crate::basis::spectral_tolerance(&covered);
     let free: Vec<usize> = (0..m).filter(|&i| !(covered[i] > coverage_tolerance)).collect();
     if !free.is_empty() {
-        charges.push(charge_on(&directions.select(ndarray::Axis(1), &free), g_jj)?);
+        charges.push(charge_on(&directions.select(ndarray::Axis(1), &free), &data)?);
     }
-    let mut kernel = Array2::<f64>::zeros((m, m));
+    let data_root = data.scaled(f64::sqrt);
     // The sum runs over the components the other terms leave identified.
-    let mut identified = false;
-    for component in component_covariances(&charges, g_jj)? {
-        let null_mean = (&component * score_cov).sum();
-        let scale = (&component * g_jj).sum();
+    let mut identified = Vec::with_capacity(charges.len());
+    for root in component_roots(charges, &data)? {
+        let null_mean = squared_norm(&score_root.t().dot(&root));
+        let scale = squared_norm(&data_root.t().dot(&root));
         if null_mean > crate::basis::spectral_tolerance_for_dim(m, &Array1::from_elem(1, scale)) {
-            kernel.scaled_add(1.0 / null_mean, &component);
-            identified = true;
+            identified.push(root / null_mean.sqrt());
         }
     }
-    if !identified {
+    if identified.is_empty() {
         return Err(SmoothScoreTestRefusal::NotIdentified);
     }
-
-    let (kernel_evals, kernel_evecs) = symmetrized(&kernel)
-        .eigh(faer::Side::Lower)
-        .map_err(|_| SmoothScoreTestRefusal::InconsistentFit)?;
-    let kernel_tolerance = crate::basis::spectral_tolerance(&kernel_evals);
-    let kept: Vec<usize> = (0..m).filter(|&i| kernel_evals[i] > kernel_tolerance).collect();
-    let mut root = kernel_evecs.select(ndarray::Axis(1), &kept);
-    for (mut column, &i) in root.columns_mut().into_iter().zip(kept.iter()) {
-        column.mapv_inplace(|v| v * kernel_evals[i].sqrt());
-    }
-    Ok(root)
+    side_by_side(&identified)
 }
 
-/// The penalty `S_0 = G N (NᵀGN)⁻¹ NᵀG` on directions `N`; see the module docs.
+/// A root of the penalty `S_0 = G N (NᵀGN)⁻¹ NᵀG` on directions `N`; see the module docs. With `G^½`
+/// a root of `G`, it is `G^½` on the range of `(G^½)ᵀN`.
 fn charge_on(
     directions: &Array2<f64>,
-    g_jj: &Array2<f64>,
+    data: &SpectralRange,
 ) -> Result<Array2<f64>, SmoothScoreTestRefusal> {
-    let image = g_jj.dot(directions);
-    let gram = equilibrated_pseudo_inverse(&symmetrized(&directions.t().dot(&image)))
-        .ok_or(SmoothScoreTestRefusal::InconsistentFit)?;
-    // Neither a penalty nor the data say anything about such a direction.
-    if gram.rank < directions.ncols() {
-        return Err(SmoothScoreTestRefusal::NotIdentified);
-    }
-    Ok(symmetrized(&image.dot(&gram.inverse.dot(&image.t()))))
+    let data_root = data.scaled(f64::sqrt);
+    let (basis, _) = full_rank_svd(&directions.t().dot(&data_root))?;
+    Ok(data_root.dot(&basis.t()))
 }
 
-/// One structural penalty `S = V·diag(d)·Vᵀ` with `V` the orthonormal
-/// eigenvectors whose eigenvalues `d` clear the spectral tolerance.
-struct PenaltyRange {
-    matrix: Array2<f64>,
+/// The eigenvectors of a symmetric matrix whose eigenvalues clear the spectral tolerance, and those
+/// eigenvalues.
+struct SpectralRange {
     vectors: Array2<f64>,
-    values: Vec<f64>,
+    values: Array1<f64>,
 }
 
-impl PenaltyRange {
-    fn of(penalty: &Array2<f64>) -> Result<Self, SmoothScoreTestRefusal> {
-        let matrix = symmetrized(penalty);
-        let (evals, evecs) = matrix
+impl SpectralRange {
+    fn of(matrix: &Array2<f64>) -> Result<Self, SmoothScoreTestRefusal> {
+        let (evals, evecs) = symmetrized(matrix)
             .eigh(faer::Side::Lower)
             .map_err(|_| SmoothScoreTestRefusal::InconsistentFit)?;
         let tolerance = crate::basis::spectral_tolerance(&evals);
         let kept: Vec<usize> = (0..evals.len()).filter(|&i| evals[i] > tolerance).collect();
         Ok(Self {
             vectors: evecs.select(ndarray::Axis(1), &kept),
-            values: kept.iter().map(|&i| evals[i]).collect(),
-            matrix,
+            values: evals.select(ndarray::Axis(0), &kept),
         })
     }
 
-    fn pseudo_inverse(&self) -> Array2<f64> {
-        let mut scaled = self.vectors.clone();
-        for (mut column, &value) in scaled.columns_mut().into_iter().zip(self.values.iter()) {
-            column.mapv_inplace(|v| v / value);
-        }
-        scaled.dot(&self.vectors.t())
+    /// The eigenvectors, each times `factor` of its eigenvalue.
+    fn scaled(&self, factor: impl Fn(f64) -> f64) -> Array2<f64> {
+        &self.vectors * &self.values.mapv(factor)
     }
 }
 
-/// Each variance component's covariance direction `K_l = P⁻¹(a_l S_l)P⁻¹` at
-/// the base precision `P = Σ_l a_l S_l`, `a_l = 1/tr(G_jj⁺ S_l)`; see the
-/// module docs. `P` is positive definite because the charges cover the block.
-fn component_covariances(
-    charges: &[Array2<f64>],
-    g_jj: &Array2<f64>,
+/// A root `K_l^½ = P⁻¹(√a_l L_l)` of each variance component's covariance direction
+/// `K_l = P⁻¹(a_l S_l)P⁻¹`, at the base precision `P = Σ_l a_l S_l`, `a_l = 1/tr(G_jj⁺ S_l)`, from the
+/// roots `L_l` of the penalties; see the module docs.
+///
+/// With `M` the `√a_l L_l` side by side, `P = MMᵀ` and the roots side by side are `(M⁺)ᵀ`. `P` itself
+/// is never formed: it holds the squares of `M`'s singular values, and where one penalty sits on a
+/// far larger data scale than another, the other's directions are under the rounding of `P`.
+fn component_roots(
+    mut charges: Vec<Array2<f64>>,
+    data: &SpectralRange,
 ) -> Result<Vec<Array2<f64>>, SmoothScoreTestRefusal> {
-    let m = g_jj.nrows();
-    let data_covariance = PenaltyRange::of(g_jj)?.pseudo_inverse();
-    let mut scaled = Vec::with_capacity(charges.len());
-    let mut precision = Array2::<f64>::zeros((m, m));
-    for charge in charges {
+    let data_inverse_root = data.scaled(|value| value.sqrt().recip());
+    for charge in &mut charges {
         // A penalty whose range the term's own data never sees has no data
         // scale, and its component no score.
-        let data_scale = (&data_covariance * charge).sum();
+        let data_scale = squared_norm(&data_inverse_root.t().dot(charge));
         if !(data_scale.is_finite() && data_scale > 0.0) {
             return Err(SmoothScoreTestRefusal::NotIdentified);
         }
-        let component = charge / data_scale;
-        precision += &component;
-        scaled.push(component);
+        *charge /= data_scale.sqrt();
     }
-    let base = PenaltyRange::of(&precision)?;
-    if base.values.len() != m {
+    // `M` has full rank because the charges cover the block.
+    let (rows, inverse) = full_rank_svd(&side_by_side(&charges)?)?;
+    let roots = inverse.dot(&rows);
+    let mut start = 0;
+    Ok(charges
+        .iter()
+        .map(|charge| {
+            let columns = start..start + charge.ncols();
+            start = columns.end;
+            roots.slice(ndarray::s![.., columns]).to_owned()
+        })
+        .collect())
+}
+
+/// `Vᵀ` and `UΣ⁻¹` of `M = UΣVᵀ`, whose rows have to be independent.
+fn full_rank_svd(matrix: &Array2<f64>) -> Result<(Array2<f64>, Array2<f64>), SmoothScoreTestRefusal> {
+    let (Some(left), singular, Some(right)) =
+        matrix.svd(true, true).map_err(|_| SmoothScoreTestRefusal::InconsistentFit)?
+    else {
+        return Err(SmoothScoreTestRefusal::InconsistentFit);
+    };
+    let (rows, columns) = matrix.dim();
+    let largest = singular.iter().copied().fold(0.0, f64::max);
+    let band = gam_linalg::roundoff::factor_singular_band(rows, columns, largest);
+    if singular.iter().filter(|&&value| value > band).count() < rows {
         return Err(SmoothScoreTestRefusal::NotIdentified);
     }
-    let prior = base.pseudo_inverse();
-    Ok(scaled.iter().map(|component| symmetrized(&prior.dot(&component.dot(&prior)))).collect())
+    Ok((right, left / &singular))
+}
+
+fn side_by_side(blocks: &[Array2<f64>]) -> Result<Array2<f64>, SmoothScoreTestRefusal> {
+    let views: Vec<_> = blocks.iter().map(|block| block.view()).collect();
+    ndarray::concatenate(ndarray::Axis(1), &views).map_err(|_| SmoothScoreTestRefusal::InconsistentFit)
+}
+
+fn squared_norm(matrix: &Array2<f64>) -> f64 {
+    matrix.iter().map(|v| v * v).sum()
 }
 
 struct PseudoInverse {
@@ -1275,6 +1284,33 @@ mod tests {
         assert!((base.p_value - scaled.p_value).abs() <= 1e-10, "{base:?} vs {scaled:?}");
         assert!((base.statistic - scaled.statistic).abs() <= 1e-9 * base.statistic, "{base:?} vs {scaled:?}");
         assert!((base.ref_df - scaled.ref_df).abs() <= 1e-9 * base.ref_df, "{base:?} vs {scaled:?}");
+    }
+
+    /// A column with next to no data puts its penalty on a data scale ten decades under the other
+    /// penalty's. Each still governs directions of its own, so the test is that of the term without
+    /// the column. In the sum of the two, the smaller one's lightest direction is under the rounding
+    /// of the larger, and a test that inverts the sum is refused.
+    #[test]
+    fn a_penalty_on_a_far_smaller_data_scale_keeps_its_directions() {
+        let mut full = design(100);
+        full.x.column_mut(full.term.end - 1).mapv_inplace(|v| 1e-5 * v);
+        let mut short = design(100);
+        short.term.end -= 1;
+        let end = short.term.end;
+        short.x = full.x.slice(ndarray::s![.., ..end]).to_owned();
+        short.penalty = full.penalty.slice(ndarray::s![..end, ..end]).to_owned();
+        let mut rng = StdRng::seed_from_u64(0xda7a);
+        let y = null_response(&full, &mut rng) + &(&full.x.column(6) * 0.2);
+        let charges: [fn(usize) -> f64; 2] =
+            [|k| [0.0, 1e-7].get(k).copied().unwrap_or(1.0), |k| f64::from(k == 0)];
+        let [a, b] = [&full, &short].map(|design| {
+            let penalties =
+                charges.map(|charge| Array2::from_diag(&Array1::from_shape_fn(design.term.len(), charge)));
+            test_with(design, &fit(design, &y), Scale::Known, &penalties).expect("the score test is defined")
+        });
+        assert!((a.p_value - b.p_value).abs() <= 1e-9, "{a:?} vs {b:?}");
+        assert!((a.statistic - b.statistic).abs() <= 1e-8 * a.statistic, "{a:?} vs {b:?}");
+        assert_eq!(a.ref_df, b.ref_df);
     }
 
     /// Two centerings of one smooth are one model: `X₂ = X₁ + 1·cᵀ` on the term
