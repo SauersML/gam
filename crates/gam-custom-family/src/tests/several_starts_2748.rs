@@ -7,7 +7,7 @@ use gam_solve::rho_optimizer::{MultistartOutcome, OuterProblem};
 use ndarray::array;
 
 #[test]
-fn a_smoothed_block_starts_where_its_penalties_match_the_largest_eigenvalue() {
+fn a_smoothed_block_starts_at_n_times_its_largest_eigenvalue() {
     let layout = PenaltyLabelLayout {
         penalty_counts: vec![1, 2],
         // The block's first penalty is held fixed, so it has no coordinate in the search.
@@ -21,9 +21,10 @@ fn a_smoothed_block_starts_where_its_penalties_match_the_largest_eigenvalue() {
     let largest = 7.0;
     let upper = array![20.0, largest - gam_problem::log_gradient_resolution()];
     let declared = [OuterStart::SmoothedBlock(1), OuterStart::Level(2.0)];
-    let starts = declared_outer_starts(&declared, &layout.initial_rho, &upper, &layout);
+    let starts = declared_outer_starts(&declared, &layout.initial_rho, &upper, &layout, 100);
     assert_eq!(starts[0][0], 0.5, "the other block keeps the fit's own start");
-    assert!((starts[0][1] - largest).abs() < 1e-12, "the block starts at {}", starts[0][1]);
+    let expected = largest + 100.0_f64.ln();
+    assert!((starts[0][1] - expected).abs() < 1e-12, "the block starts at {}", starts[0][1]);
     assert_eq!(starts[1], array![2.0, 2.0]);
 }
 

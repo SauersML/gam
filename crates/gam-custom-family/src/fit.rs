@@ -2339,6 +2339,7 @@ pub(crate) fn declared_outer_starts(
     own: &Array1<f64>,
     upper: &Array1<f64>,
     layout: &PenaltyLabelLayout,
+    rows: usize,
 ) -> Vec<Array1<f64>> {
     use gam_problem::custom_family::OuterStart;
     starts
@@ -2352,7 +2353,8 @@ pub(crate) fn declared_outer_starts(
                 for &at in slots.iter().flatten() {
                     // The box ends where the penalty outweighs the largest eigenvalue by the
                     // gradient's resolution (`rho_domain::resolvability_interval`).
-                    point[at] = upper[at] + gam_problem::log_gradient_resolution();
+                    let largest = upper[at] + gam_problem::log_gradient_resolution();
+                    point[at] = largest + (rows as f64).ln();
                 }
                 point
             }
@@ -3489,8 +3491,13 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
         let serial_available =
             gam_runtime::resource::resample_memory_availability().available_bytes();
         let working_set = search.outer_search_working_set_bytes(specs, serial_available);
-        let starts =
-            declared_outer_starts(&search.additional_outer_starts(), &rho0, &rho_upper_bounds, &label_layout);
+        let starts = declared_outer_starts(
+            &search.additional_outer_starts(),
+            &rho0,
+            &rho_upper_bounds,
+            &label_layout,
+            n_obs,
+        );
         // The lowest point of a refused search, and which search it was.
         let refused_lowest = std::sync::Mutex::new(None::<(usize, (f64, Array1<f64>))>);
         let multistart = problem.run_certified_multistart(

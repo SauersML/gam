@@ -377,9 +377,10 @@ pub enum OuterStart {
     /// This log smoothing strength for every coordinate; `+∞` names the upper face
     /// of the search box.
     Level(f64),
-    /// The fit's own start with every penalty of this block at the largest eigenvalue
-    /// of the block's Gram against it. The data then decide no direction of the block
-    /// more than the penalty does.
+    /// The fit's own start with every penalty of this block at `n` times the largest
+    /// eigenvalue `γ` of the block's Gram against it, for `n` rows. A direction of the
+    /// block then adds at most `½ log(1 + γ/λ) ≤ 1/(2n)` to the criterion, which is what
+    /// the criterion resolves: the search starts at the fit without the block's effect.
     SmoothedBlock(usize),
 }
 
