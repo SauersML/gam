@@ -105,6 +105,7 @@ pub(crate) fn run_predict_response_geometry(args: &PredictArgs) -> CliResult<()>
     let dataset = load_datasetwith_model_schema_extra(&args.new_data, model.template(), &[])?;
     let rows = dataset.values.nrows();
     require_dataset_rows("predict", &args.new_data, rows)?;
+    let ids = IdColumn::read(&args.new_data, args.id_column.as_deref(), rows)?;
     let response = model.predict(dataset)?;
     let columns: Vec<(&str, Vec<f64>)> = model
         .response_columns
@@ -112,15 +113,7 @@ pub(crate) fn run_predict_response_geometry(args: &PredictArgs) -> CliResult<()>
         .zip(response.columns())
         .map(|(name, values)| (name.as_str(), values.to_vec()))
         .collect();
-    let columns: Vec<(&str, &[f64])> = columns
-        .iter()
-        .map(|(name, values)| (*name, values.as_slice()))
-        .collect();
-    write_prediction_csv_unified(&args.out, &columns)?;
-    if let Some(id_column) = args.id_column.as_ref() {
-        let values = load_prediction_id_values(&args.new_data, id_column, rows)?;
-        prepend_id_column_to_prediction_csv(&args.out, id_column, &values)?;
-    }
+    write_prediction_csv(&args.out, ids.as_ref(), &columns)?;
     cli_out!("wrote predictions: {} (rows={rows})", args.out.display());
     Ok(())
 }

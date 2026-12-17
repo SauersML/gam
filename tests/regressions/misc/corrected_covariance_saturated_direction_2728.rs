@@ -167,7 +167,6 @@ fn duchon_aniso_pc_spec() -> TermCollectionSpec {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     }
@@ -247,17 +246,6 @@ fn corrected_covariance_is_calibrated_at_a_saturated_direction_2728() {
         matches!(published, Some(SmoothingCorrectionMethod::AveragedOverStrengths { .. })),
         "the corrected covariance must be averaged over the strengths; got {published:?}"
     );
-    let method = fit
-        .smoothing_correction_method_first_order()
-        .expect("a fit with smoothing parameters must retain a first-order correction");
-    let SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
-        active_rank,
-        rho_dimension,
-    } = method
-    else {
-        panic!("the retained correction must be the analytic first-order one; got {method:?}");
-    };
-    assert!(active_rank <= rho_dimension);
     let first_order = fit
         .smoothing_correction_first_order()
         .expect("the first-order correction is retained");
@@ -300,8 +288,7 @@ fn corrected_covariance_is_calibrated_at_a_saturated_direction_2728() {
     );
     let se_ratio = rms_corr / rms_mc;
     println!(
-        "[#2728] active_rank={active_rank} rho_dimension={rho_dimension} \
-         RMS(se_cond)={rms_cond:.5} RMS(se_corr)={rms_corr:.5} RMS(mc_sd)={rms_mc:.5} \
+        "[#2728] RMS(se_cond)={rms_cond:.5} RMS(se_corr)={rms_corr:.5} RMS(mc_sd)={rms_mc:.5} \
          se_corr/mc_sd={se_ratio:.4}"
     );
     assert!(

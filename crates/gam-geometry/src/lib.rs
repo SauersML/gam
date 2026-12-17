@@ -1,7 +1,6 @@
 pub mod curvature_estimand;
 pub mod manifold;
 pub mod manifolds;
-mod optimizer;
 pub mod response_curvature;
 pub mod response_geometry;
 
@@ -23,7 +22,6 @@ pub use manifolds::{
     SpdManifold, SphereManifold, StiefelManifold, TorusManifold,
     distance_kappa_jet,
 };
-pub use optimizer::{RiemannianObjective, RiemannianTrustRegion, TrustRegionTermination};
 pub use response_curvature::{CurvatureEstimate, estimate_curvature};
 pub use response_geometry::{ResponseGeometry, ResponseManifold, TangentFrame};
 

@@ -5,9 +5,8 @@ The cr/sz data-support cap (``capped_cr_marginal_knotspec``,
 ``src/terms/term_builder.rs``) has two regimes:
 
 * ``n_distinct >= 3`` — build the cr basis with ``k = min(k_requested,
-  n_distinct)`` value-knots. Covered by the ternary tests in
-  ``bug_hunt_sz_factor_smooth_cr_marginal_low_cardinality_hard_fails_test.py``
-  and the univariate regression test for #1541.
+  n_distinct)`` value-knots. Covered by the Rust test
+  ``smooths_over_few_values_recover_the_mean_at_each``.
 * ``n_distinct < 3`` (a **binary** covariate) — too few distinct values for ANY
   natural cubic regression spline, so the marginal *degrades* to the linear
   B-spline marginal the default ``s(x, k=..)`` basis already builds. This is the

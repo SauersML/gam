@@ -35,9 +35,7 @@
 //! [`install`] marks the worker it runs on as a root. A kernel that fans out
 //! wraps its parallel operation in [`fan_out`], which clears the mark for the
 //! operation's duration: the pieces the root worker runs inline and the work
-//! it steals while it waits are nested work. [`as_root`] marks a task spawned
-//! into the pool as a root of its own, for callers that run independent whole
-//! computations (multistart seeds, topology candidates) as peers.
+//! it steals while it waits are nested work.
 //!
 //! A thread that is not a pool worker at all is at top level, as before, and a
 //! worker of some other rayon pool is nested, as before.
@@ -63,7 +61,7 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 /// `Tower4<16>` frames. gam#2967 bounds those frames at their cause: every
 /// split-level primitive calls its caller's closure only through an
 /// `#[inline(never)]` leaf owner, so each large row program is live at most
-/// once per stack, and the root `build.rs` refuses a regression. The worker
+/// once per stack. The worker
 /// therefore carries the 64 MiB stack rayon's global-pool workers had, not a
 /// wider one that would hide the next deep frame instead of exposing it: a
 /// path that overflows here is a frame defect under gam#2967's rule.
@@ -351,7 +349,7 @@ pub fn install<R: Send>(op: impl FnOnce() -> R + Send) -> R {
 /// operation handed out, so a kernel here may fan out over the pool.
 ///
 /// A thread outside every rayon pool is at top level. A pool worker is at top
-/// level while it runs a root computation ([`install`], [`as_root`]) outside
+/// level while it runs a root computation ([`install`]) outside
 /// every [`fan_out`] scope.
 #[inline]
 pub fn at_top_level() -> bool {
@@ -364,17 +362,6 @@ pub fn at_top_level() -> bool {
 #[inline]
 pub fn fan_out<R>(op: impl FnOnce() -> R) -> R {
     with_top_level(false, op)
-}
-
-/// Run `op` as a root computation of its own on the current pool worker:
-/// kernels inside it fan out exactly as they would under [`install`].
-///
-/// For independent whole computations spawned into the pool as peers (for
-/// example one task per multistart seed), each of which should parallelise
-/// internally the way a lone computation would.
-#[inline]
-pub fn as_root<R>(op: impl FnOnce() -> R) -> R {
-    with_top_level(true, op)
 }
 
 /// Run `op` on the current pool worker standing where its spawner stood:
@@ -430,17 +417,7 @@ mod tests {
     }
 
     #[test]
-    fn as_root_tasks_are_roots_and_a_foreign_pool_is_nested() {
-        let peers: Vec<bool> = install(|| {
-            fan_out(|| {
-                (0..8)
-                    .into_par_iter()
-                    .map(|_| as_root(at_top_level))
-                    .collect()
-            })
-        });
-        assert!(peers.iter().all(|&top| top));
-
+    fn a_worker_of_another_pool_is_nested() {
         let foreign = rayon::ThreadPoolBuilder::new()
             .num_threads(1)
             .build()

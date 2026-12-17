@@ -1,16 +1,13 @@
-//! Estimated-theta negative-binomial GAM (gam#3349): the joint (theta, rho)
-//! certificate judges the theta block against the resolution the rho block's
-//! own certificate leaves in the mode, not a literal outer tolerance. On a
-//! lognormal-overdispersed count fixture whose second smoothing coordinate is a
-//! flat, shrunk-out direction, the alternation reaches an accurate joint point
-//! and the fit certifies it.
+//! An estimated-theta negative-binomial GAM is certified in the smoothing
+//! parameters and `ln theta` together (gam#3349), also where a smoothing
+//! coordinate is flat or shrunk out.
 
 use csv::StringRecord;
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
 use gam_models::fit_orchestration::FitConfig;
 use gam_models::inference::model_payload_builders::fit_formula_to_payload;
 use rand::{SeedableRng, rngs::StdRng};
-use rand_distr::{Distribution, Normal, Poisson, Uniform};
+use rand_distr::{Distribution, Gamma, Normal, Poisson, Uniform};
 
 const ROWS: usize = 400;
 
@@ -33,9 +30,7 @@ fn count_fixture(seed: u64) -> EncodedDataset {
     encode_recordswith_inferred_schema(headers, records).expect("encode the fixture")
 }
 
-/// Seeds whose alternation reached an accurate joint point that the literal
-/// `1e-10` theta bound refused after 200 rounds (theta residuals 2.1e-10 to
-/// 7.9e-8, rho residuals a fifth of their bound), plus one it always accepted.
+/// Five seeds an absolute bound on the theta score refused, and one it accepted.
 const SEEDS: [u64; 6] = [
     0x3002_5001,
     0x3002_5002,
@@ -62,5 +57,39 @@ fn estimated_theta_negative_binomial_certifies_its_accurate_joint_point() {
             fit.reml_score().is_some_and(f64::is_finite),
             "seed {seed:#x}: the certified fit has a finite criterion"
         );
+    }
+}
+
+/// `te(x, z)` on 300 rows at `theta = 3`: about two in three such draws have a
+/// smoothing direction the counts hardly inform, and were refused while theta and
+/// the smoothing parameters were estimated in turns.
+#[test]
+fn estimated_theta_tensor_smooths_are_certified() {
+    let config = FitConfig {
+        family: Some("negative-binomial".to_string()),
+        ..FitConfig::default()
+    };
+    for seed in 1..=8_u64 {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let unit = Uniform::new(0.0, 1.0).expect("unit interval");
+        let records = (0..300)
+            .map(|_| {
+                let (x, z): (f64, f64) = (unit.sample(&mut rng), unit.sample(&mut rng));
+                let mean = (1.0 + (2.0 * std::f64::consts::PI * x).sin() * z).exp();
+                let rate: f64 = Gamma::new(3.0, mean / 3.0).expect("valid mixture").sample(&mut rng);
+                let y: f64 = Poisson::new(rate).expect("positive rate").sample(&mut rng);
+                StringRecord::from(vec![format!("{y}"), format!("{x:.17e}"), format!("{z:.17e}")])
+            })
+            .collect();
+        let headers = ["y", "x", "z"].map(String::from).to_vec();
+        let data = encode_recordswith_inferred_schema(headers, records).expect("encode the draw");
+        let payload = fit_formula_to_payload("y ~ te(x, z, k=7)".to_string(), &data, &config)
+            .unwrap_or_else(|error| panic!("seed {seed}: the fit must certify: {error}"));
+        let theta = payload
+            .fit_result
+            .as_ref()
+            .and_then(|fit| fit.likelihood_scale.negbin_theta())
+            .expect("the payload carries the fitted theta");
+        assert!((1.0..30.0).contains(&theta), "seed {seed}: theta_hat = {theta}");
     }
 }

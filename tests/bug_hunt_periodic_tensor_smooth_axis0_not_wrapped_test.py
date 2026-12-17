@@ -1,7 +1,7 @@
 """Bug hunt: a periodic tensor-product smooth must wrap on *every* axis it
 declares periodic — but the first tensor axis (axis 0) is not wrapped.
 
-``te(x, z, periodic=c(1,1), period=c(1,1))`` requests a tensor-product smooth
+``te(x, z, periodic=true, period=c(1,1))`` requests a tensor-product smooth
 that is periodic with period 1 on *both* margins. A function that is periodic
 on axis ``a`` with period ``T`` satisfies, by definition,
 
@@ -54,7 +54,7 @@ def _fit_periodic_tensor(seed: int):
     y = np.sin(2.0 * np.pi * x) * np.cos(2.0 * np.pi * z) + rng.normal(0.0, 0.05, n)
     df = pd.DataFrame({"x": x, "z": z, "y": y})
     return gamfit.fit(
-        df, "y ~ te(x, z, periodic=c(1,1), period=c(1,1))", family="gaussian"
+        df, "y ~ te(x, z, periodic=true, period=c(1,1))", family="gaussian"
     )
 
 

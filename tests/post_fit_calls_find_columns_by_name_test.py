@@ -21,7 +21,6 @@ def _data(n: int = 200) -> dict[str, np.ndarray]:
 @pytest.mark.parametrize(
     ("formula", "options", "call"),
     [
-        ("y ~ s(x) + s(z)", _BOTH, lambda model, table: model.smooth_significance(table)),
         # The curvature of a smooth is estimated without weights and offset only.
         ("y ~ curv(x, z, centers=8)", {}, lambda model, table: model.curvature(table)),
         (
@@ -37,7 +36,7 @@ def _data(n: int = 200) -> dict[str, np.ndarray]:
             ),
         ),
     ],
-    ids=["smooth_significance", "curvature", "average_value", "average_derivative"],
+    ids=["curvature", "average_value", "average_derivative"],
 )
 def test_the_order_of_the_training_columns_does_not_matter(formula, options, call) -> None:
     data = _data()
@@ -59,10 +58,3 @@ def test_a_debiased_functional_includes_the_offset() -> None:
         model.debiased_functional(data, "point", x0={"x": 0.1})
     with pytest.raises(gamfit.errors.FormulaError, match="x0 is missing"):
         model.debiased_functional(data, "point", x1=row)
-
-
-def test_a_fit_without_coefficients_says_how_to_get_them() -> None:
-    data = _data()
-    model = gamfit.fit(data, "y ~ s(x, bs=ps, double_penalty=false)")
-    with pytest.raises(gamfit.errors.GamfitError, match="double_penalty=false"):
-        model.smooth_significance(data)

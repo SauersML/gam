@@ -82,18 +82,6 @@ impl ImplicitDesignPsiDerivative {
         self
     }
 
-    fn logarithmic_axis(&self, axis: usize, components: &[f64]) -> (f64, f64) {
-        match self.axis_combinations.as_ref() {
-            Some(_) => self
-                .transformed_axis_combination(axis)
-                .iter()
-                .fold((0.0, 0.0), |(value, total), &(raw, weight)| {
-                    (value + weight * components[raw], total + weight)
-                }),
-            None => (components[axis], 1.0),
-        }
-    }
-
     fn add_logarithmic_correction(
         &self,
         key: ProjectedJetKey,
@@ -120,19 +108,13 @@ impl ImplicitDesignPsiDerivative {
                 }
                 let (value, radial) = correction.radial(r2);
                 let scalar = match key {
-                    ProjectedJetKey::FirstRaw(axis) => {
-                        let (_, total) = self.logarithmic_axis(axis, &components);
-                        value * total
-                    }
+                    ProjectedJetKey::FirstRaw(_) => value,
                     ProjectedJetKey::SecondDiagonal(axis) => {
-                        let (component, total) = self.logarithmic_axis(axis, &components);
-                        2.0 * total * (radial * component + self.effective_share(axis) * value)
+                        2.0 * (radial * components[axis] + self.effective_share(axis) * value)
                     }
                     ProjectedJetKey::SecondCross(a, b) => {
-                        let (sa, ca) = self.logarithmic_axis(a, &components);
-                        let (sb, cb) = self.logarithmic_axis(b, &components);
-                        radial * (sa * cb + sb * ca)
-                            + value * (self.effective_share(a) * cb + self.effective_share(b) * ca)
+                        radial * (components[a] + components[b])
+                            + value * (self.effective_share(a) + self.effective_share(b))
                     }
                 };
                 raw[[local, center]] = self.chart_scale * scalar / self.n_axes as f64;

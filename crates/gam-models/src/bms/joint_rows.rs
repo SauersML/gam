@@ -130,11 +130,6 @@ impl BernoulliMarginalSlopeFamily {
         need_hessian: bool,
     ) -> Result<FlexRowSums, String> {
         let (slices, primary) = (&cache.slices, &cache.primary);
-        let process_monitor_guard = gam_runtime::process_monitor::track_scope(format!(
-            "BMS joint score n={} p={} hessian={need_hessian}",
-            self.y.len(),
-            slices.total
-        ));
         let sums = fold_rows(
             self.y.len(),
             1,
@@ -173,7 +168,6 @@ impl BernoulliMarginalSlopeFamily {
                 }
             },
         )?;
-        drop(process_monitor_guard);
         Ok(sums)
     }
 
@@ -530,12 +524,6 @@ impl BernoulliMarginalSlopeFamily {
         directions: &[Array1<f64>],
         cache: &BernoulliMarginalSlopeExactEvalCache,
     ) -> Result<Vec<BernoulliBlockHessianAccumulator>, String> {
-        let process_monitor_guard = gam_runtime::process_monitor::track_scope(format!(
-            "BMS Hessian derivatives n={} p={} directions={}",
-            self.y.len(),
-            cache.slices.total,
-            directions.len()
-        ));
         self.prewarm_flex_cell_bundle(block_states, cache, 15)?;
         let derivatives = self.pull_back_row_matrices(
             directions.len(),
@@ -545,7 +533,6 @@ impl BernoulliMarginalSlopeFamily {
                 self.row_thirds(row, block_states, cache, &directions)
             },
         )?;
-        drop(process_monitor_guard);
         Ok(derivatives)
     }
 
@@ -568,12 +555,6 @@ impl BernoulliMarginalSlopeFamily {
             .iter()
             .map(|&(u, v)| (position(u), position(v)))
             .collect::<Vec<_>>();
-        let process_monitor_guard = gam_runtime::process_monitor::track_scope(format!(
-            "BMS Hessian second derivatives n={} p={} pairs={}",
-            self.y.len(),
-            cache.slices.total,
-            pairs.len()
-        ));
         self.prewarm_flex_cell_bundle(block_states, cache, 21)?;
         let derivatives = self.pull_back_row_matrices(
             pairs.len(),
@@ -587,7 +568,6 @@ impl BernoulliMarginalSlopeFamily {
                 self.row_fourths(row, block_states, cache, &pairs)
             },
         )?;
-        drop(process_monitor_guard);
         Ok(derivatives)
     }
 }

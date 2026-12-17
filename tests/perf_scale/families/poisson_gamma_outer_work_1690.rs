@@ -14,8 +14,8 @@
 //! trips if the count-family outer loop blows up. It does NOT depend on
 //! R / mgcv.
 
-use csv::StringRecord;
-use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
+use crate::common::{dataset, fit_standard};
+use gam::FitConfig;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Gamma, Poisson, Uniform};
@@ -53,23 +53,14 @@ fn poisson_gamma_single_smooth_outer_work_1690() {
 
     for family in ["poisson", "gamma"] {
         let (x, y) = build_data(family, 0);
-        let n = x.len();
-        let headers: Vec<String> = ["y", "x"].into_iter().map(String::from).collect();
-        let rows: Vec<StringRecord> = (0..n)
-            .map(|i| StringRecord::from(vec![y[i].to_string(), x[i].to_string()]))
-            .collect();
-        let ds = encode_recordswith_inferred_schema(headers, rows).expect("encode dataset");
+        let ds = dataset(&[("y", &y), ("x", &x)]);
 
         let cfg = FitConfig {
             family: Some(family.to_string()),
             ..FitConfig::default()
         };
         // k=12 P-spline, matching the mgcv arm `s(x, bs="ps", k=12)`.
-        let result = fit_from_formula("y ~ s(x, k=12)", &ds, &cfg)
-            .expect("single-smooth REML fit must succeed");
-        let FitResult::Standard(fit) = result else {
-            panic!("expected a standard GAM fit for {family}");
-        };
+        let fit = fit_standard("y ~ s(x, k=12)", &ds, &cfg);
         let fit = fit.fit;
 
         assert!(fit.reml_score().expect("the fit reports a REML/LAML criterion").is_finite(), "{family}: reml_score finite");

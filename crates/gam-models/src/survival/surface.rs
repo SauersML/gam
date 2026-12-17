@@ -35,7 +35,8 @@ pub enum SurvivalSurfaceKind {
 impl SurvivalSurfaceKind {
     pub fn parse(value: &str) -> Result<Self, String> {
         match value {
-            "survival" => Ok(Self::Survival),
+            // Each end of a survival band is itself a survival curve.
+            "survival" | "survival_lower" | "survival_upper" => Ok(Self::Survival),
             "cumulative_hazard" => Ok(Self::CumulativeHazard),
             "hazard" => Ok(Self::Hazard),
             "survival_se" => Ok(Self::StandardError),
@@ -249,75 +250,6 @@ impl<'a> SurvivalSurface<'a> {
         Array2::from_shape_vec((n_rows, n_query), rows?.into_iter().flatten().collect())
             .map_err(|error| format!("failed to assemble survival surface: {error}"))
     }
-
-    /// Pointwise hazard of a stored piecewise-linear cumulative-hazard
-    /// surface.
-    ///
-    /// The result is the slope of the knot interval containing each query.
-    /// It therefore depends only on the stored curve, never on which other
-    /// query times share the call.  `H(0) = 0` is a knot of that curve, so a
-    /// query before a positive first saved knot reads the slope from the origin.
-    /// Before the origin and after the last knot the stored cumulative hazard is
-    /// flat, so the hazard is zero.  The saved grid may
-    /// be in any order; [`Self::new`] has already established the authoritative
-    /// sorted column order used here and by [`Self::value_at`].
-    pub fn cumulative_hazard_slopes(
-        &self,
-        query: ArrayView1<'_, f64>,
-    ) -> Result<Array2<f64>, String> {
-        if self.kind != SurvivalSurfaceKind::CumulativeHazard {
-            return Err(
-                "cumulative_hazard_slopes requires a cumulative-hazard surface".to_string(),
-            );
-        }
-        let n_rows = self.values.nrows();
-        validate_dense_surface_shape(n_rows, query.len())?;
-        let first = self.order[0];
-        let last = self.order[self.order.len() - 1];
-        let mut output = Array2::<f64>::zeros((n_rows, query.len()));
-        for (query_index, &time) in query.iter().enumerate() {
-            if time.is_nan() {
-                return Err(format!(
-                    "cumulative-hazard slope query time at index {query_index} is NaN"
-                ));
-            }
-            if !(time > self.grid[first].min(0.0) && time <= self.grid[last]) {
-                continue;
-            }
-            if time <= self.grid[first] {
-                for row in 0..n_rows {
-                    let first_value = self.values[[row, first]];
-                    if first_value < 0.0 {
-                        return Err(format!(
-                            "cumulative hazard must be non-negative; row {row} is {first_value} at \
-                             its first knot"
-                        ));
-                    }
-                    output[[row, query_index]] = first_value / self.grid[first];
-                }
-                continue;
-            }
-            let upper_order = self
-                .order
-                .partition_point(|&column| self.grid[column] < time);
-            let lower_column = self.order[upper_order - 1];
-            let upper_column = self.order[upper_order];
-            let width = self.grid[upper_column] - self.grid[lower_column];
-            for row in 0..n_rows {
-                let increment = self.values[[row, upper_column]] - self.values[[row, lower_column]];
-                if increment < 0.0 {
-                    return Err(format!(
-                        "cumulative hazard must be non-decreasing in time; row {row} drops by {} between sorted knots {} and {}",
-                        -increment,
-                        upper_order - 1,
-                        upper_order,
-                    ));
-                }
-                output[[row, query_index]] = increment / width;
-            }
-        }
-        Ok(output)
-    }
 }
 
 #[cfg(test)]
@@ -391,36 +323,15 @@ mod tests {
                 assert_eq!(at(kind, [0.5, 0.75], query), origin, "{kind:?} at {query}");
             }
         }
-        let values = array![[2.0, 3.0]];
-        let slopes =
-            SurvivalSurface::new(SurvivalSurfaceKind::CumulativeHazard, grid.view(), values.view())
-                .unwrap()
-                .cumulative_hazard_slopes(array![0.0, 1.0, 4.0, 5.0, 9.0].view())
-                .unwrap();
-        assert_eq!(slopes.row(0).to_vec(), vec![0.0, 0.5, 0.5, 0.25, 0.0]);
     }
 
     #[test]
-    fn stored_and_derived_hazards_share_zero_extrapolation() {
+    fn a_stored_hazard_is_zero_outside_its_grid() {
         let grid = array![2.0, 1.0];
-        let cumulative_values = array![[3.0, 1.0]];
-        let hazard_values = array![[2.0, 2.0]];
-        let cumulative = SurvivalSurface::new(
-            SurvivalSurfaceKind::CumulativeHazard,
-            grid.view(),
-            cumulative_values.view(),
-        )
-        .unwrap();
-        let stored = SurvivalSurface::new(
-            SurvivalSurfaceKind::Hazard,
-            grid.view(),
-            hazard_values.view(),
-        )
-        .unwrap();
-        let query = array![-1.0, 1.5, 3.0, f64::INFINITY];
-        let derived = cumulative.cumulative_hazard_slopes(query.view()).unwrap();
-        assert_eq!(derived.row(0).to_vec(), vec![0.0, 2.0, 0.0, 0.0]);
-        for &time in &[-1.0, 3.0, f64::INFINITY] {
+        let values = array![[2.0, 2.0]];
+        let stored =
+            SurvivalSurface::new(SurvivalSurfaceKind::Hazard, grid.view(), values.view()).unwrap();
+        for time in [-1.0, 3.0, f64::INFINITY] {
             assert_eq!(stored.value_at(0, time).unwrap(), 0.0);
         }
     }

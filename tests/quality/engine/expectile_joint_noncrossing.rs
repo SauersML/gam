@@ -27,7 +27,7 @@ use gam::inference::model::{FittedEstimator, FittedModel};
 use gam::inference::model_payload_builders::fit_formula_to_payload;
 use gam::predict::input::build_predict_input_for_model;
 use gam::predict::{
-    FittedModelPredictExt, InferenceCovarianceMode, PosteriorMeanOptions, joint_expectile_curves,
+    FittedModelPredictExt, RowTerms, joint_expectile_curves, with_posterior,
 };
 use gam::{FitConfig, encode_recordswith_inferred_schema, init_parallelism};
 use ndarray::{Array1, Array2};
@@ -98,23 +98,15 @@ fn predict(
     )
     .expect("predict input");
     let predictor = model.predictor().expect("a saved expectile model predicts");
-    let mean = predictor
-        .predict_posterior_mean(
-            &input,
-            model
-                .unified()
-                .expect("a saved fit carries its unified fit"),
-            &PosteriorMeanOptions {
-                confidence_level: None,
-                covariance_mode: InferenceCovarianceMode::Conditional,
-                include_observation_interval: false,
-                extrapolation_variance: None,
-                observation_prior_weights: None,
-            },
-        )
-        .expect("posterior-mean prediction")
-        .mean;
-    let curves = joint_expectile_curves(model, &*predictor, &input, &mean).expect("joint curves");
+    let fit = model.unified().expect("a saved fit carries its unified fit");
+    let mean = with_posterior(&*predictor, fit, None, |posterior| {
+        posterior.predict(&input, RowTerms::default())
+    })
+    .and_then(|prediction| prediction)
+    .expect("posterior-mean prediction")
+    .mean;
+    let curves =
+        joint_expectile_curves(model, &*predictor, fit, &input, &mean).expect("joint curves");
     (mean, curves)
 }
 

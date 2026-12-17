@@ -792,17 +792,6 @@ impl GaussianLocationScaleHessianWorkspace {
 }
 
 impl ExactNewtonJointHessianWorkspace for GaussianLocationScaleHessianWorkspace {
-    fn warm_up_outer_caches_for_mode(
-        &self,
-        eval_mode: gam_problem::EvalMode,
-    ) -> Result<(), String> {
-        match eval_mode {
-            gam_problem::EvalMode::ValueOnly
-            | gam_problem::EvalMode::ValueAndGradient
-            | gam_problem::EvalMode::ValueGradientHessian => Ok(()),
-        }
-    }
-
     /// `Σᵢ |Xᵢⱼ·scoreᵢ|` for the gradient `g = [Xμᵀ(−scoreμ); X_lsᵀ(−score_ls)]`
     /// ([`GaussianLocationScaleFamily::exact_newton_joint_gradient_from_designs`]).
     ///

@@ -59,8 +59,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
         with:
-          # The root build.rs reads who last edited it, which a shallow clone hides.
-          fetch-depth: 0
+          fetch-depth: 0 # gamfit's version counts commits
 
       - name: Setup Rust CI
         uses: ./.github/actions/setup-rust-ci

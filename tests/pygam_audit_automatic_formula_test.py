@@ -15,8 +15,6 @@ from __future__ import annotations
 
 import csv
 import json
-import os
-import shutil
 import subprocess
 import warnings
 from pathlib import Path
@@ -63,21 +61,6 @@ def _mixed_frame(n: int = 240, seed: int = 6) -> tuple[pd.DataFrame, np.ndarray]
     return X, y
 
 
-def _gam_binary() -> str:
-    repo_root = Path(__file__).resolve().parents[1]
-    for candidate in (
-        os.environ.get("GAM_BIN"),
-        repo_root / "target" / "release" / "gam",
-        repo_root / "target" / "debug" / "gam",
-        shutil.which("gam"),
-    ):
-        if candidate and Path(candidate).exists():
-            return str(candidate)
-    raise AssertionError(
-        "no `gam` CLI binary found (GAM_BIN, target/release/gam, target/debug/gam, PATH)"
-    )
-
-
 def test_regressor_without_formula_builds_the_schema_formula_in_rust() -> None:
     X, y = _mixed_frame()
     with warnings.catch_warnings(record=True) as caught:
@@ -93,7 +76,9 @@ def test_regressor_without_formula_builds_the_schema_formula_in_rust() -> None:
     assert np.all(np.isfinite(reg.predict(X)))
 
 
-def test_dot_formula_is_identical_through_python_and_the_cli(tmp_path: Path) -> None:
+def test_dot_formula_is_identical_through_python_and_the_cli(
+    tmp_path: Path, gam_program: str
+) -> None:
     X, y = _mixed_frame()
     frame = X.assign(y=y)
     python_model = gamfit.fit(frame, "y ~ .")
@@ -105,7 +90,7 @@ def test_dot_formula_is_identical_through_python_and_the_cli(tmp_path: Path) -> 
     csv_frame.to_csv(data_path, index=False, quoting=csv.QUOTE_MINIMAL)
     model_path = tmp_path / "mixed.json"
     completed = subprocess.run(
-        [_gam_binary(), "fit", str(data_path), "y ~ .", "--out", str(model_path)],
+        [gam_program, "fit", str(data_path), "y ~ .", "--out", str(model_path)],
         capture_output=True,
         text=True,
         check=False,

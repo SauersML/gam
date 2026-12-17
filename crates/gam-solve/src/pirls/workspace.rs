@@ -31,4 +31,3 @@ pub struct WorkingModelPirlsOptions {
     /// step first.
     pub initial_lm_lambda: Option<f64>,
 }
-

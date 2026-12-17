@@ -40,14 +40,6 @@ impl<'a> DenseRightProductView<'a> {
         self
     }
 
-    #[must_use]
-    pub fn with_optional_factor(self, factor: Option<&'a Array2<f64>>) -> Self {
-        match factor {
-            Some(factor) => self.with_factor(factor),
-            None => self,
-        }
-    }
-
     pub fn materialize(&self) -> Array2<f64> {
         let mut out = self.base.clone();
         if let Some(factor) = self.first {

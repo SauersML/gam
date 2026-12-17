@@ -14,16 +14,15 @@
 //!                                 log-likelihood, the expected information and
 //!                                 the rows every family builds on.
 //! - [`location_scale`]          — the `BinomialLocationScaleFamily`: its inherent
-//!                                 math impl and the `CustomFamily` /
-//!                                 `CustomFamilyGenerative` implementations.
+//!                                 math impl and the `CustomFamily`
+//!                                 implementation.
 //! - [`location_scale_workspace`]— the `BinomialLocationScaleHessianWorkspace`
 //!                                 (direction keys/eta/coeff carriers and the
 //!                                 exact-Newton joint-Hessian workspace impl).
 //! - [`wiggle`]                  — the `BinomialLocationScaleWiggleFamily` variant:
 //!                                 the struct, its likelihood and information
 //!                                 rows, and its inherent impls.
-//! - [`wiggle_custom_family`]    — the wiggle family's `CustomFamily` and
-//!                                 `CustomFamilyGenerative` implementations.
+//! - [`wiggle_custom_family`]    — the wiggle family's `CustomFamily` implementation.
 
 // Forward the parent gamlss flat namespace down to every sub-concern so their
 // `use super::*;` resolves the cross-stack symbols, exactly as this module's

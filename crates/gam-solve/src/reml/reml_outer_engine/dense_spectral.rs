@@ -49,17 +49,34 @@ pub struct DenseSpectralOperator {
     pub(crate) raw_eigenvalues: Vec<f64>,
     /// The spectral regularization scale ε used to build every kernel.
     pub(crate) epsilon: f64,
-    /// For an operator priced from the root `B = [√W·X; √λ_k R_k]`: per penalty
-    /// coordinate `k`, the rows `U_k` of `B`'s left singular vectors that belong to
-    /// `√λ_k·R_k` (one column per mode, in eigenpair order), beside the `λ_k` they
-    /// were taken at. `None` for a penalty the root carries no rows for; empty for
-    /// an operator from an eigendecomposition (#2959 D2).
-    pub(crate) root_penalty_leverage: Vec<Option<(Array2<f64>, f64)>>,
+    /// The root this operator was priced from (#2959 D2). `None` for one from an
+    /// eigendecomposition, whose eigenvalues carry the band `p·ε·‖H‖₂` instead.
+    pub(crate) root: Option<HessianRoot>,
     /// `log|H|` and its componentwise forward-error bound from an LLT of the
     /// same matrix, installed by [`Self::with_cholesky_logdet`] only when that
     /// bound is tighter than the eigensolver's Weyl bound (#1561). `None` for
     /// every other operator.
     pub(crate) factored_logdet: Option<(f64, f64)>,
+    /// A proved lower bound on `H`'s smallest eigenvalue, positive, from the same LLT.
+    /// `None` where no LLT proved one.
+    pub(crate) softest_floor: Option<f64>,
+}
+
+/// What an operator priced from a root `B = UΣVᵀ` of `H = BᵀB` keeps of that root
+/// beside `Σ²` and `V`.
+pub(crate) struct HessianRoot {
+    /// The rounding band of the singular values, every one of which exceeds it.
+    pub(crate) band: f64,
+    /// `U`, one row per row of `B` and one column per mode, in eigenpair order.
+    pub(crate) left: Array2<f64>,
+    /// Per penalty, the rows of `B` that are its `√λ·R` and that `λ`; `None` for a
+    /// penalty at `λ = 0`, which has none.
+    pub(crate) penalties: Vec<Option<(std::ops::Range<usize>, f64)>>,
+}
+
+/// `‖column‖²` of each column.
+fn column_energies(matrix: ndarray::ArrayView2<'_, f64>) -> Array1<f64> {
+    matrix.mapv(|value| value * value).sum_axis(ndarray::Axis(0))
 }
 
 impl DenseSpectralOperator {
@@ -87,9 +104,8 @@ impl DenseSpectralOperator {
         Self::from_symmetric_with_rank_policy(h, mode, None)
     }
 
-    /// Exact pseudodeterminant on a structurally identified coefficient span.
-    /// Rank is supplied by the unscaled design and penalty roots, never by
-    /// comparing unrelated smoothing strengths in the penalized Hessian.
+    /// Exact pseudodeterminant on the top `rank` eigenpairs, for a caller that
+    /// has the rank from another matrix of the same span.
     pub(crate) fn from_symmetric_with_structural_rank(
         h: &Array2<f64>,
         rank: usize,
@@ -351,6 +367,21 @@ impl DenseSpectralOperator {
             let sqrt_a = sqrt_disc[a];
             for b in 0..n {
                 if !active[b] {
+                    // A kept eigenvalue moves at second order through every other
+                    // eigenvector, the discarded ones included:
+                    // `σ̈_a ∋ 2 Σ_b (u_aᵀḢu_b)²/(σ_a − σ_b)`. Between two kept pairs
+                    // the two shares combine into the divided difference below; a
+                    // discarded `b` prices no share of its own, so the kept one
+                    // stands alone. A discarded eigenvalue inside the rounding band
+                    // is an exact zero of `H`.
+                    let sigma_b = if eigenvalues[b].abs() <= rounding_band {
+                        0.0
+                    } else {
+                        eigenvalues[b]
+                    };
+                    let coupling = 1.0 / (sqrt_a * (sigma_a - sigma_b));
+                    logdet_hessian_kernel[[a, b]] = coupling;
+                    logdet_hessian_kernel[[b, a]] = coupling;
                     continue;
                 }
                 logdet_hessian_kernel[[a, b]] = if a == b {
@@ -383,8 +414,9 @@ impl DenseSpectralOperator {
             n_dim: n,
             raw_eigenvalues: eigenvalues.to_vec(),
             epsilon,
-            root_penalty_leverage: Vec::new(),
+            root: None,
             factored_logdet: None,
+            softest_floor: None,
         })
     }
 
@@ -417,6 +449,12 @@ impl DenseSpectralOperator {
     /// a binomial location-scale noise covariate recorded in units 1000× smaller
     /// grew it from 5.3e-11 to 6.1e-2 and the outer search stopped on a coarser
     /// rung at a different point (gam#3879).
+    ///
+    /// The LLT also bounds the softest eigenvalue from below. It is exact for
+    /// `LLᵀ = H + δH` with `‖L⁻¹ δH L⁻ᵀ‖₂` at most its log-determinant error `δ`, so
+    /// `H ⪰ (1 − δ)·LLᵀ`, whose smallest eigenvalue is at least
+    /// `(1 − δ)/‖L⁻¹‖_F²`. With `δ < 1` that proves `H` positive definite where the
+    /// eigensolver's band `p·ε·‖H‖₂` is above its smallest eigenvalue.
     pub fn with_cholesky_logdet(mut self, h: &Array2<f64>) -> Self {
         if !self.active_mask.iter().all(|&active| active) || h.nrows() != self.n_dim {
             return self;
@@ -429,6 +467,9 @@ impl DenseSpectralOperator {
         else {
             return self;
         };
+        let inverse_trace: f64 = factor.inverse_root.iter().map(|entry| entry * entry).sum();
+        self.softest_floor = Some((1.0 - cholesky_error) / inverse_trace)
+            .filter(|floor| floor.is_finite() && *floor > 0.0);
         let (smoothing, smoothing_error) = if self.epsilon == 0.0 {
             (0.0, 0.0)
         } else {
@@ -456,19 +497,26 @@ impl DenseSpectralOperator {
         self
     }
 
-    /// This operator with each penalty's left-singular rows attached; see
-    /// [`Self::root_penalty_mode_terms`] (#2959 D2).
-    pub(crate) fn with_root_penalty_leverage(
-        mut self,
-        leverage: Vec<Option<(Array2<f64>, f64)>>,
-    ) -> Self {
-        self.root_penalty_leverage = leverage;
+    /// This operator as priced from `root`.
+    pub(crate) fn with_root(mut self, root: HessianRoot) -> Self {
+        self.root = Some(root);
         self
     }
 
+    /// Penalty `penalty`'s rows `U_k` of the root's left factor, or `None` unless this
+    /// operator was priced from a root that carried it at exactly `λ = scale`.
+    pub(crate) fn root_penalty_rows(
+        &self,
+        penalty: usize,
+        scale: f64,
+    ) -> Option<ndarray::ArrayView2<'_, f64>> {
+        let root = self.root.as_ref()?;
+        let (rows, lambda) = root.penalties.get(penalty)?.as_ref()?;
+        (*lambda == scale).then(|| root.left.slice(ndarray::s![rows.clone(), ..]))
+    }
+
     /// Penalty `penalty`'s per-mode terms of `tr(H⁻¹·λ S)` at `λ = scale`, read off
-    /// the root's left singular vectors: `λ·v_jᵀ S v_j / σ_j = ‖U_k[:, j]‖²`. `None`
-    /// unless this operator was priced from the root at exactly that `λ`.
+    /// the root's left singular vectors: `λ·v_jᵀ S v_j / σ_j = ‖U_k[:, j]‖²`.
     ///
     /// The same terms formed from the eigenvectors, `λ·g_jᵀ S g_j`, carry `v_j`'s
     /// error through `√λ·R` and divide it by `σ_j`. On #2959 M4's fixture that put
@@ -476,42 +524,18 @@ impl DenseSpectralOperator {
     /// ρ₁ = 17.2 (lane probe job 1220428), with a penalty railed at λ = 2.95e7
     /// beside a mode at σ ≈ 3e-7.
     pub(crate) fn root_penalty_mode_terms(&self, penalty: usize, scale: f64) -> Option<Array1<f64>> {
-        let (rows, lambda) = self.root_penalty_leverage.get(penalty)?.as_ref()?;
-        if *lambda != scale || rows.ncols() != self.n_dim {
-            return None;
-        }
-        Some(Array1::from_shape_fn(self.n_dim, |mode| {
-            if self.active_mask[mode] {
-                rows.column(mode).iter().map(|value| value * value).sum()
-            } else {
-                0.0
-            }
-        }))
+        Some(column_energies(self.root_penalty_rows(penalty, scale)?))
     }
 
-    /// Per-mode terms `λ·g_jᵀ S g_j` of `tr(G_ε·λ S)` for a block-local penalty,
-    /// from the root's left singular vectors when this operator was priced from
-    /// the root at this `λ`, else from the eigenvectors.
-    fn penalty_mode_terms(
-        &self,
-        penalty: usize,
-        s_block: &Array2<f64>,
-        start: usize,
-        end: usize,
-        scale: f64,
-    ) -> Array1<f64> {
-        if let Some(terms) = self.root_penalty_mode_terms(penalty, scale) {
-            return terms;
-        }
-        let g_block = self.g_factor.slice(ndarray::s![start..end, ..]);
-        let sg = s_block.dot(&g_block);
-        Array1::from_shape_fn(self.n_dim, |mode| {
-            scale
-                * sg.column(mode)
-                    .iter()
-                    .zip(g_block.column(mode).iter())
-                    .map(|(&a, &b)| a * b)
-                    .sum::<f64>()
+    /// Per-mode terms `λ·g_jᵀSg_j = λ‖Rg_j‖²` of `tr(G_ε·λS)`, from the root's left singular
+    /// vectors when this operator was priced from the root at this `λ`, else from the
+    /// eigenvectors.
+    ///
+    /// The squared block `S = RᵀR` rounds at `ε‖S‖`, which a soft mode divides by its `σ_j`: with
+    /// `λ = 10⁶` beside a mode at `σ = 2` that put 1e-10 into a gradient of 1e-6.
+    fn penalty_mode_terms(&self, penalty: usize, drift: &BlockRootDrift<'_>) -> Array1<f64> {
+        self.root_penalty_mode_terms(penalty, drift.scale).unwrap_or_else(|| {
+            column_energies(Self::block_root_through(&self.g_factor, drift).view()) * drift.scale
         })
     }
 
@@ -529,160 +553,44 @@ impl DenseSpectralOperator {
         &self.g_factor
     }
 
-    /// Cancellation-free logdet-gradient reduction for a SQUARE FULL-RANK block
-    /// penalty: computes `tr(G_ε(H)·λ_k S_k) − rank(S_k)` with the `−rank`
-    /// subtraction distributed across eigenpairs.
+    /// `tr(G_ε(H)·λS) − rank(S)` for a penalty that is alone on its span, so that
+    /// `∂_ρ log|S_λ|₊` is its rank, reduced eigenpair by eigenpair.
     ///
-    /// The ρ_k-gradient of the LAML `½·log|H|` cost carries the term
-    /// `½·(tr(G_ε(H)·λ_k S_k) − ∂_{ρ_k} log|S(λ)|₊)`.  For a penalty coordinate
-    /// whose block is the SOLE penalty of its span the det derivative is the
-    /// exact integer `rank(S_k)`, and at the over-smoothing rail (λ_k → ∞,
-    /// H ≈ λ_k S_k) the trace `tr(G_ε(H)·λ_k S_k) → rank(S_k)` so the difference
-    /// of the two aggregate quantities catastrophically cancels — the surviving
-    /// O(1/λ_k) gradient is then set by the last few bits of a `rank`-sized sum,
-    /// which drift with the host's FMA/SIMD summation order.  Reforming the
-    /// subtraction eigenpair-by-eigenpair keeps every intermediate at the true
-    /// O(1/λ_k) scale, so the result is host-arithmetic-independent.
-    ///
-    /// Uses the identity, valid ONLY when the block is square and full rank
-    /// (`end − start == rank(S_k)`), so the range projection `P_k` of `S_k` is
-    /// the block-coordinate identity:
+    /// On an over-smoothed rail `H ≈ λS` the trace approaches the rank, and the difference of the
+    /// two sums keeps the rounding of either. With `P` the orthogonal projector onto `range(S)`,
+    /// `Σ_j u_jᵀPu_j = rank(S)` over the complete eigenbasis, so
     ///
     /// ```text
-    ///   tr(G_ε λ_k S_k) − rank = Σ_j [ λ_k · (g_jᵀ S_k g_j) − Σ_{i∈block} u_j[i]² ]
+    ///   Σ_j (λ‖Rg_j‖² − ‖Pu_j‖²)
     /// ```
     ///
-    /// where `g_j = g_factor[:, j] = √φ'(σ_j)·u_j` and `u_j = eigenvectors[:, j]`.
-    /// The aggregate `Σ_j Σ_{i∈block} u_j[i]² = Σ_{i∈block} ‖U[i,:]‖² = width =
-    /// rank` holds for ANY eigenbasis (the rows of the full orthogonal `U` are
-    /// unit-norm, mask or no mask), so this is valid under a masked numerical
-    /// null space too (`active_rank() < dim()`, `HardPseudo`): the `−rank`
-    /// distribution runs over the complete (unmasked) `eigenvectors`, while the
-    /// `+` trace reads `g_factor`, which is zeroed on the masked eigenpairs, so
-    /// the fused value is `trace_active − rank` — exactly the active-subspace
-    /// trace minus the integer rank the masked naive path pairs, and still
-    /// cancellation-free (the masked pairs add only the non-negative lump
-    /// `0 − Σ_{i∈block} u_j[i]²`). The `first ≈ rank` gate at the call site is
-    /// what certifies the block is a proportional singleton whose det derivative
-    /// is the integer rank.
-    pub(crate) fn fused_logdet_gradient_minus_rank_full_block(
+    /// is the same number with every term on the gradient's own `O(1/λ)` scale. It holds for a
+    /// spectrum with dropped modes: the trace reads the masked `g_j`, the projector every `u_j`.
+    pub(crate) fn fused_logdet_gradient_minus_rank(
         &self,
         penalty: usize,
-        s_block: &Array2<f64>,
-        start: usize,
-        end: usize,
-        scale: f64,
-    ) -> f64 {
-        let u_block = self.eigenvectors.slice(ndarray::s![start..end, ..]);
-        let trace_terms = self.penalty_mode_terms(penalty, s_block, start, end, scale);
-        let mut fused = 0.0;
-        for j in 0..self.n_dim {
-            let p_term: f64 = u_block.column(j).iter().map(|&u| u * u).sum();
-            fused += trace_terms[j] - p_term;
-        }
-        fused
-    }
-
-    /// Cancellation-free logdet-gradient reduction for a RANK-DEFICIENT singleton
-    /// penalty block: computes `tr(G_ε(H)·λ_k S_k) − rank(S_k)` for a block whose
-    /// penalty `S_k` has a structural null space (`rank(S_k) < end − start`, e.g.
-    /// a spline curvature / difference penalty).
-    ///
-    /// [`fused_logdet_gradient_minus_rank_full_block`] distributes the `−rank`
-    /// subtraction over the block-coordinate identity `P_block`, whose trace is
-    /// the block WIDTH.  That equals the det derivative `∂_{ρ_k} log|λ_k S_k|₊ =
-    /// rank(S_k)` ONLY when the block is full rank (`width = rank`).  For a
-    /// rank-deficient block the det derivative is still the integer `rank(S_k)`
-    /// (a proportional singleton `log|λ_k S_k|₊ = rank·ρ_k + const`) but
-    /// `tr(P_block) = width > rank`, so the full-block fusion over-subtracts.
-    ///
-    /// The correct per-eigenpair `−rank` distribution is the ORTHOGONAL
-    /// PROJECTOR `P_{S_k} = Q Qᵀ` onto `range(S_k)` (with `Q` the orthonormal
-    /// range basis, `QᵀQ = I_r`), because
-    /// `Σ_j (u_j^{blk})ᵀ P_{S_k} (u_j^{blk}) = tr(P_{S_k}·I_block) = rank(S_k)`
-    /// over the complete eigenbasis.  So per eigenpair
-    ///
-    /// ```text
-    ///   fused += λ_k·(g_jᵀ S_k g_j) − ‖Qᵀ u_j^{blk}‖²
-    /// ```
-    ///
-    /// is `tr(G_ε λ_k S_k) − rank(S_k)` reassociated with the subtraction matched
-    /// eigenpair-by-eigenpair.  At the over-smoothing rail the `+` term (mass of
-    /// `G_ε λ_k S_k` on eigendirection `j`) and the `−` term (mass of `u_j` in
-    /// `range(S_k)`) each approach the same per-pair value, so their difference
-    /// stays at the true O(1/λ_k) scale and never emerges from the last bits of a
-    /// rank-sized aggregate — exactly as in the full-rank fusion, of which this
-    /// is the strict generalization (`P_{S_k} = P_block` when `width = rank`).
-    ///
-    /// The `Σ_j ‖Qᵀ u_j^blk‖² = tr(P_{S_k}) = rank` identity holds for ANY
-    /// eigenbasis (`Σ_j u_j u_jᵀ = I` over the complete, unmasked `eigenvectors`),
-    /// so this is valid under a masked numerical null space too
-    /// (`active_rank() < dim()`, `HardPseudo`): the `+` trace reads the masked
-    /// `g_factor`, so the fused value is the active-subspace trace minus the
-    /// integer rank, matching the masked naive pairing and cancellation-free.
-    /// Callers gate only on the det derivative being the integer rank
-    /// (proportional singleton, so `−rank` is the exact det pairing).
-    pub(crate) fn fused_logdet_gradient_minus_rank_from_root_chart(
-        &self,
-        penalty: usize,
-        s_block: &Array2<f64>,
-        range_root: &Array2<f64>,
-        start: usize,
-        end: usize,
-        scale: f64,
+        drift: &BlockRootDrift<'_>,
     ) -> f64 {
         use gam_linalg::faer_ndarray::FaerQr;
-        let width = end - start;
-        assert_eq!(
-            range_root.ncols(),
-            width,
-            "penalty range root width must match its block chart"
-        );
-        let structural_rank = range_root.nrows();
-        let (range_q, _) = range_root
-            .t()
-            .to_owned()
-            .qr()
-            .expect("canonical penalty root QR");
-        assert_eq!(
-            range_q.ncols(),
-            structural_rank,
-            "canonical penalty root rows must be structurally independent"
-        );
-
-        let u_block = self.eigenvectors.slice(ndarray::s![start..end, ..]);
-        let trace_terms = self.penalty_mode_terms(penalty, s_block, start, end, scale);
-        // Range coordinates of every eigenvector's block restriction:
-        // `qt_u[:, j] = Qᵀ u_j^{blk}` (r × n), so `‖qt_u[:, j]‖²` is the mass of
-        // `u_j^{blk}` inside `range(S_k)` — the per-eigenpair `−rank` share.
-        let mut qt_u = Array2::<f64>::zeros((structural_rank, self.n_dim));
-        for out_row in 0..structural_rank {
-            for j in 0..self.n_dim {
-                let mut acc = 0.0;
-                for local in 0..width {
-                    acc += range_q[[local, out_row]] * u_block[[local, j]];
-                }
-                qt_u[[out_row, j]] = acc;
-            }
-        }
-
-        let mut fused = 0.0;
-        for j in 0..self.n_dim {
-            let p_term: f64 = qt_u.column(j).iter().map(|&v| v * v).sum();
-            fused += trace_terms[j] - p_term;
-        }
-        fused
+        let u_block = self.eigenvectors.slice(ndarray::s![drift.start..drift.end, ..]);
+        let within = if drift.root.nrows() == drift.root.ncols() {
+            u_block.to_owned()
+        } else {
+            let (range, _) =
+                drift.root.t().to_owned().qr().expect("canonical penalty root QR");
+            assert_eq!(
+                range.ncols(),
+                drift.root.nrows(),
+                "canonical penalty root rows must be structurally independent"
+            );
+            gam_linalg::faer_ndarray::fast_atb(&range, &u_block)
+        };
+        (self.penalty_mode_terms(penalty, drift) - column_energies(within.view())).sum()
     }
 
-    /// General cancellation-free logdet-gradient reduction for a SINGLETON penalty
-    /// coordinate whose det derivative `det1[k] = λ_k·tr(S_λ⁺ S_k)` is FRACTIONAL —
-    /// the joint-normalizer case (`log|Σ_l λ_l S_l|₊`) that arises when penalty
-    /// blocks overlap (a full-span stabilization ridge, coalesced same-span pairs,
-    /// or any post-reparam coupling). Neither the block-indicator fusion
-    /// ([`fused_logdet_gradient_minus_rank_full_block`]) nor the range-projector
-    /// fusion ([`fused_logdet_gradient_minus_rank_from_root_chart`]) applies there,
-    /// because both distribute an INTEGER `−rank`, whereas the joint det derivative
-    /// is not the integer rank of `S_k`.
+    /// [`Self::fused_logdet_gradient_minus_rank`] for a penalty that overlaps others (a full-span
+    /// stabilization ridge, coalesced same-span pairs), whose det derivative
+    /// `det1[k] = λ_k·tr(S_λ⁺ S_k)` is no integer.
     ///
     /// The correct per-H-eigenpair `−det1[k]` distribution uses the range chart of
     /// the JOINT penalty `S_λ = Σ_l λ_l S_l`, supplied as its whitening factor
@@ -698,9 +606,11 @@ impl DenseSpectralOperator {
     /// naive `trace − det1` path forms, reassociated with the subtraction matched
     /// eigenpair-by-eigenpair. At the over-smoothing rail `H → S_λ`, so
     /// `u_jᵀ[φ'(σ_j)I − S_λ⁺] → 0` per direction and each term stays at the true
-    /// O(1/λ_k) scale — cancellation-free, exactly as the two special-case fusions
-    /// (of which this is the strict generalization: `W_S W_Sᵀ = P_{S_k}/λ_k` when
-    /// `S_λ = λ_k S_k`).
+    /// O(1/λ_k) scale. For `S_λ = λ_k S_k`, `W_S W_Sᵀ` acts on `S_k` as `P_{S_k}/λ_k`.
+    ///
+    /// `S_k = R_kᵀR_k` enters through its root, `w_jk = λ_k·(R_k W_S W_Sᵀ u_j)·(R_k u_j)`,
+    /// so the sum is `λ_k·‖R_k W_S‖_F²` with an error of the order of `W_S`'s own.
+    /// `W_S` covers the coefficients from `whitening_start` on.
     ///
     /// Returns `(fused_k, Σ_j w_jk)`. The caller compares the returned weight sum
     /// against the cost's own `det1[k]` and only trusts the fused value when they
@@ -716,37 +626,18 @@ impl DenseSpectralOperator {
     pub(crate) fn fused_logdet_gradient_weighted_block(
         &self,
         penalty: usize,
-        s_block: &Array2<f64>,
-        start: usize,
-        end: usize,
-        scale: f64,
-        penalty_whitening: &Array2<f64>,
+        drift: &BlockRootDrift<'_>,
+        whitening: &Array2<f64>,
+        whitening_start: usize,
     ) -> (f64, f64) {
-        let u_block = self.eigenvectors.slice(ndarray::s![start..end, ..]);
-        let trace_terms = self.penalty_mode_terms(penalty, s_block, start, end, scale);
-        // s_k_u[:,j] = S_k u_j[block].
-        let s_k_u_block = s_block.dot(&u_block);
-        // W_Sᵀ u_j for every H-eigenvector (r × n), and W_Sᵀ (S_k u_j) using only
-        // the block rows of S_k u_j (nonzero only there).
-        let wt_u = gam_linalg::faer_ndarray::fast_atb(penalty_whitening, &self.eigenvectors);
-        let ws_block = penalty_whitening.slice(ndarray::s![start..end, ..]);
-        let wt_sk_u = gam_linalg::faer_ndarray::fast_atb(&ws_block.to_owned(), &s_k_u_block);
-
-        let mut fused = 0.0;
-        let mut weight_sum = 0.0;
-        for j in 0..self.n_dim {
-            let trace_term = trace_terms[j];
-            let w_jk: f64 = scale
-                * wt_u
-                    .column(j)
-                    .iter()
-                    .zip(wt_sk_u.column(j).iter())
-                    .map(|(&a, &b)| a * b)
-                    .sum::<f64>();
-            fused += trace_term - w_jk;
-            weight_sum += w_jk;
-        }
-        (fused, weight_sum)
+        let covered = whitening_start..whitening_start + whitening.nrows();
+        let whitened = whitening.t().dot(&self.eigenvectors.slice(ndarray::s![covered, ..]));
+        let local = drift.start - whitening_start..drift.end - whitening_start;
+        let through =
+            drift.root.dot(&whitening.slice(ndarray::s![local, ..])).dot(&whitened);
+        let direct = Self::block_root_through(&self.eigenvectors, drift);
+        let weights = (through * direct).sum_axis(ndarray::Axis(0)) * drift.scale;
+        ((self.penalty_mode_terms(penalty, drift) - &weights).sum(), weights.sum())
     }
 
     /// Cancellation-free logdet-HESSIAN diagonal reduction for a block-local
@@ -788,21 +679,34 @@ impl DenseSpectralOperator {
     /// `Γ_ab = O(1/λ²)`, so they are single products with no cancellation.
     ///
     /// Value-identical to `trace_logdet_block_local(S_k, λ_k, ..) +
-    /// trace_logdet_hessian_cross(A, A)`; callers gate on
-    /// `active_rank() == dim()` and on the coordinate having no drift
-    /// correction (`Ḣ_k = A_k`), mirroring the fused-gradient gating.
+    /// trace_logdet_hessian_cross(A, A)`, the kept–dropped share of a rank-deficient
+    /// spectrum included.
+    ///
+    /// `Ã` is read through the penalty's root. The squared block's rounding is linear in
+    /// `ε·λ_k‖S_k‖`, which a soft mode divides by its `σ²`: at `λ = 1.2e15` that gave
+    /// `-5.96e4` for a curvature of zero. An operator priced from a root that carries
+    /// this penalty reads the same number off the root's left factor as a sum of
+    /// squares, so it can neither cancel nor change sign.
     pub(crate) fn fused_logdet_hessian_diagonal_block(
         &self,
-        s_block: &Array2<f64>,
-        start: usize,
-        end: usize,
-        scale: f64,
+        penalty: usize,
+        drift: &BlockRootDrift<'_>,
     ) -> f64 {
-        let u_block = self.eigenvectors.slice(ndarray::s![start..end, ..]);
-        // Ã = scale · u_blkᵀ (S · u_blk): n × n, symmetric.
-        let su = s_block.dot(&u_block);
-        let mut a_tilde = u_block.t().dot(&su);
-        a_tilde.mapv_inplace(|v| v * scale);
+        if let (Some(root), Some(rows)) = (&self.root, self.root_penalty_rows(penalty, drift.scale))
+        {
+            // `tr L − tr L² = tr L(I − L)` with `L = U_kᵀU_k`, and `I − L` is the Gram
+            // of every other row of `U`.
+            let own = &root.penalties[penalty].as_ref().expect("its rows were read").0;
+            return rows
+                .dot(&root.left.t())
+                .indexed_iter()
+                .filter(|((_, row), _)| !own.contains(row))
+                .map(|(_, value)| value * value)
+                .sum();
+        }
+        let mut a_tilde =
+            gam_linalg::faer_ndarray::fast_ata(&Self::block_root_through(&self.eigenvectors, drift));
+        a_tilde *= drift.scale;
 
         let four_eps_sq = 4.0 * self.epsilon * self.epsilon;
         let mut fused = 0.0;
@@ -817,11 +721,13 @@ impl DenseSpectralOperator {
             let residual = sigma - t;
             fused += phi_prime * t * (sigma * residual + four_eps_sq) / disc;
             for b in 0..self.n_dim {
-                if b == a || !self.active_mask[b] {
+                if b == a {
                     continue;
                 }
+                // A pair of two active modes is met once from each side.
+                let sides = if self.active_mask[b] { 1.0 } else { 2.0 };
                 let cross = a_tilde[[a, b]];
-                fused += self.logdet_hessian_kernel[[a, b]] * cross * cross;
+                fused += sides * self.logdet_hessian_kernel[[a, b]] * cross * cross;
             }
         }
         fused
@@ -974,12 +880,13 @@ impl DenseSpectralOperator {
         out
     }
 
-    /// `Γ = −k kᵀ` with `k_a = 1/σ_a` on the active eigenpairs (0 elsewhere)
-    /// when the spectrum is exact and positive: at `ε = 0` the divided
-    /// difference `−(σ_a + σ_b) / (σ_a σ_b (σ_a + σ_b))` is `−1/(σ_a σ_b)`, and
-    /// `W = U·diag(√k)` is [`Self::w_factor`], so `H⁺ = W Wᵀ` and every logdet
-    /// cross trace is `−tr(Wᵀ Ḣ_i W · Wᵀ Ḣ_j W)`. `None` under a smoothed or
-    /// indefinite spectrum, whose `Γ` has no such factor.
+    /// `Γ = −k kᵀ` with `k_a = 1/σ_a` on the pairs of active eigenvectors when
+    /// the spectrum is exact and positive: at `ε = 0` the divided difference
+    /// `−(σ_a + σ_b) / (σ_a σ_b (σ_a + σ_b))` is `−1/(σ_a σ_b)`, and
+    /// `W = U·diag(√k)` is [`Self::w_factor`], so `H⁺ = W Wᵀ` and the active
+    /// share of every logdet cross trace is `−tr(Wᵀ Ḣ_i W · Wᵀ Ḣ_j W)`. The
+    /// active–discarded share is [`Self::discarded_coupling`]'s. `None` under a
+    /// smoothed or indefinite spectrum, whose `Γ` has no such factor.
     pub(crate) fn logdet_hessian_kernel_factor(&self) -> Option<&Array2<f64>> {
         let exact_positive = self.epsilon == 0.0
             && self
@@ -988,6 +895,33 @@ impl DenseSpectralOperator {
                 .zip(self.active_mask.iter())
                 .all(|(&sigma, &active)| !active || sigma > 0.0);
         exact_positive.then_some(&self.w_factor)
+    }
+
+    /// `√Γ_ab · u_aᵀ Ḣ u_b` over active `a` (rows) and discarded `b` (columns), so
+    /// the active–discarded share of a logdet cross trace is `2⟨C_i, C_j⟩_F`.
+    fn discarded_coupling(&self, discarded: &[usize], drift: &EigenbasisDrift<'_>) -> Array2<f64> {
+        let mut coupling = match drift {
+            EigenbasisDrift::Rotated(rotated) => rotated.select(ndarray::Axis(1), discarded),
+            EigenbasisDrift::Root { root, .. } => {
+                let b = Self::block_root_through(&self.eigenvectors, root);
+                let mut coupled = gam_linalg::faer_ndarray::fast_atb(
+                    &b,
+                    &b.select(ndarray::Axis(1), discarded),
+                );
+                coupled *= root.scale;
+                coupled
+            }
+        };
+        for (a, mut row) in coupling.rows_mut().into_iter().enumerate() {
+            for (value, &b) in row.iter_mut().zip(discarded) {
+                *value *= if self.active_mask[a] {
+                    self.logdet_hessian_kernel[[a, b]].sqrt()
+                } else {
+                    0.0
+                };
+            }
+        }
+        coupling
     }
 
     /// `B = root · F[start..end, :]` for a block-local drift `scale · rootᵀroot`
@@ -1015,7 +949,8 @@ impl DenseSpectralOperator {
     /// ```
     ///
     /// sums of squares of an `r_i × r_j` block instead of `p²`-term kernel
-    /// sweeps. Otherwise it is rotated through its root, `R_i = s_i (root_i
+    /// sweeps. A rank-deficient `H` adds `2⟨C_i, C_j⟩_F` to both
+    /// ([`Self::discarded_coupling`]). Otherwise it is rotated through its root, `R_i = s_i (root_i
     /// U_block)ᵀ(root_i U_block)`, and every pair takes the general kernel.
     pub(crate) fn trace_logdet_hessian_crosses(
         &self,
@@ -1028,7 +963,7 @@ impl DenseSpectralOperator {
                 .into_iter()
                 .map(|drift| match drift {
                     EigenbasisDrift::Rotated(rotated) => rotated,
-                    EigenbasisDrift::Root(root) => {
+                    EigenbasisDrift::Root { root, .. } => {
                         let b = Self::block_root_through(&self.eigenvectors, &root);
                         let mut rotated = gam_linalg::faer_ndarray::fast_ata(&b);
                         rotated *= root.scale;
@@ -1037,6 +972,16 @@ impl DenseSpectralOperator {
                 })
                 .collect();
             return self.trace_logdet_hessian_crosses_rotated(&rotated);
+        };
+
+        let discarded: Vec<usize> = (0..p).filter(|&b| !self.active_mask[b]).collect();
+        let couplings: Vec<Array2<f64>> = if discarded.is_empty() {
+            Vec::new()
+        } else {
+            drifts
+                .iter()
+                .map(|drift| self.discarded_coupling(&discarded, drift))
+                .collect()
         };
 
         let mut out = Array2::<f64>::zeros((m, m));
@@ -1051,11 +996,15 @@ impl DenseSpectralOperator {
                     rotated_at.push(idx);
                     rotated.push(r);
                 }
-                EigenbasisDrift::Root(root) => {
-                    let b = Self::block_root_through(w, &root);
+                EigenbasisDrift::Root { penalty, root } => {
+                    let carried = penalty.and_then(|k| self.root_penalty_rows(k, root.scale));
+                    let (b, scale) = match carried {
+                        Some(rows) => (rows.to_owned(), 1.0),
+                        None => (Self::block_root_through(w, &root), root.scale),
+                    };
                     let first = root_rows.last().map_or(0, |&(_, end)| end);
                     root_rows.push((first, first + b.nrows()));
-                    root_at.push((idx, root.scale));
+                    root_at.push((idx, scale));
                     roots.push(b);
                 }
             }
@@ -1115,6 +1064,22 @@ impl DenseSpectralOperator {
                 out[[j, i]] = value;
             }
         }
+        // The rotated–rotated block read the whole kernel already.
+        if !couplings.is_empty() {
+            for &(i, _) in &root_at {
+                for j in 0..m {
+                    let root_j = root_at.iter().any(|&(at, _)| at == j);
+                    if root_j && j < i {
+                        continue;
+                    }
+                    let share = 2.0 * (&couplings[i] * &couplings[j]).sum();
+                    out[[i, j]] += share;
+                    if i != j {
+                        out[[j, i]] += share;
+                    }
+                }
+            }
+        }
         out
     }
 }
@@ -1123,7 +1088,12 @@ impl DenseSpectralOperator {
 /// already rotated into the eigenbasis, or a block-local penalty by its root.
 pub(crate) enum EigenbasisDrift<'a> {
     Rotated(Array2<f64>),
-    Root(BlockRootDrift<'a>),
+    /// The penalty this root belongs to, when it is one the operator's own root may
+    /// carry.
+    Root {
+        penalty: Option<usize>,
+        root: BlockRootDrift<'a>,
+    },
 }
 
 /// Coalesce repeated identical `[STAGE]` log lines from `DenseSpectralOperator`
@@ -1204,33 +1174,6 @@ impl DenseSpectralOperator {
     /// them to bound its error before requesting a root-scale operator.
     pub(crate) fn raw_spectrum(&self) -> &[f64] {
         &self.raw_eigenvalues
-    }
-
-    /// How far `cached_logdet` is from the plain `Σ log σ_i(H)`, i.e. how much
-    /// the smooth spectral floor `r_ε` is actually changing the object.
-    ///
-    /// `None` when the two are not comparable at all: an eigenpair is masked
-    /// out (`HardPseudo` prices a pseudo-determinant over a SUBSPACE, which a
-    /// full log-determinant is not), or the raw spectrum is not strictly
-    /// positive (then `Σ log σ` does not exist).
-    ///
-    /// `Smooth` mode always sets a nonzero `ε`, but `r_ε(σ) → σ` for `σ ≫ ε`,
-    /// so on a Hessian whose smallest eigenvalue sits well above the floor the
-    /// lift is zero to machine precision and `cached_logdet` IS `log|H|`.
-    /// Testing `ε == 0` would have declined every real fit; testing the lift
-    /// asks the question that matters (#2644).
-    pub(crate) fn logdet_regularization_lift(&self) -> Option<f64> {
-        if !self.active_mask.iter().all(|&a| a) {
-            return None;
-        }
-        let mut plain = 0.0_f64;
-        for &sigma in &self.raw_eigenvalues {
-            if !(sigma.is_finite() && sigma > 0.0) {
-                return None;
-            }
-            plain += sigma.ln();
-        }
-        Some(self.cached_logdet - plain)
     }
 }
 
@@ -1505,32 +1448,15 @@ impl HessianFactorization for DenseSpectralOperator {
             }
         }
         self.trace_logdet_hessian_crosses(vec![
-            EigenbasisDrift::Root(reborrow(&a)),
-            EigenbasisDrift::Root(reborrow(&b)),
+            EigenbasisDrift::Root {
+                penalty: None,
+                root: reborrow(&a),
+            },
+            EigenbasisDrift::Root {
+                penalty: None,
+                root: reborrow(&b),
+            },
         ])[[0, 1]]
-    }
-
-    fn trace_logdet_hessian_cross_matrix_operator(
-        &self,
-        h_i: &Array2<f64>,
-        h_j: &dyn HyperOperator,
-    ) -> f64 {
-        let hp_i = self.rotate_to_eigenbasis(h_i);
-        let hp_j = self.projected_operator(&self.eigenvectors, h_j);
-        self.trace_logdet_hessian_cross_rotated(&hp_i, &hp_j)
-    }
-
-    fn trace_logdet_hessian_cross_operator(
-        &self,
-        h_i: &dyn HyperOperator,
-        h_j: &dyn HyperOperator,
-    ) -> f64 {
-        let hp_i = self.projected_operator(&self.eigenvectors, h_i);
-        if std::ptr::addr_eq(h_i, h_j) {
-            return self.trace_logdet_hessian_cross_rotated(&hp_i, &hp_i);
-        }
-        let hp_j = self.projected_operator(&self.eigenvectors, h_j);
-        self.trace_logdet_hessian_cross_rotated(&hp_i, &hp_j)
     }
 
     fn active_rank(&self) -> usize {
@@ -1549,31 +1475,42 @@ impl HessianFactorization for DenseSpectralOperator {
     /// no diagonal equilibration tightens it; where an LLT's componentwise bound
     /// is tighter, [`DenseSpectralOperator::with_cholesky_logdet`] prices the
     /// value and this reports that bound.
+    ///
+    /// The value of an operator priced from a root is more exact than either bound. It is
+    /// still charged the tighter of the two, because the coefficients, and with them the
+    /// data part of the criterion, are solved from the assembled matrix. The bound of its
+    /// LLT is `p·γ_(p+1)·Σ_i H_ii·(H⁻¹)_ii`, as on the sparse route. Without it the unit of
+    /// one covariate would decide how far the search goes.
     fn logdet_forward_error(&self) -> Option<f64> {
         if let Some((_, bound)) = self.factored_logdet {
             return Some(bound);
         }
-        let band = gam_linalg::roundoff::symmetric_spectrum_rounding_band(&self.raw_eigenvalues);
-        let inverse_sum: f64 = self
+        let active = self
             .reg_eigenvalues
             .iter()
             .zip(self.active_mask.iter())
-            .filter(|(_, active)| **active)
-            .map(|(value, _)| value.abs().recip())
-            .sum();
-        let bound = band * inverse_sum;
+            .filter(|(_, active)| **active);
+        let mut bound =
+            gam_linalg::roundoff::symmetric_spectrum_rounding_band(&self.raw_eigenvalues)
+                * active.map(|(value, _)| value.abs().recip()).sum::<f64>();
+        if self.root.is_some() {
+            let scaled_inverse_trace: f64 = self
+                .eigenvectors
+                .rows()
+                .into_iter()
+                .map(|row| {
+                    let modes = || row.iter().zip(&self.raw_eigenvalues);
+                    let diagonal: f64 = modes().map(|(u, sigma)| u * u * sigma).sum();
+                    diagonal * modes().map(|(u, sigma)| u * u / sigma).sum::<f64>()
+                })
+                .sum();
+            let growth = gam_linalg::roundoff::accumulation_growth(self.n_dim + 1);
+            bound = bound.min(self.n_dim as f64 * growth * scaled_inverse_trace);
+        }
         bound.is_finite().then_some(bound)
-    }
-
-    fn is_dense(&self) -> bool {
-        true
     }
 
     fn logdet_traces_match_hinv_kernel(&self) -> bool {
         false
-    }
-
-    fn as_dense_spectral(&self) -> Option<&DenseSpectralOperator> {
-        Some(self)
     }
 }

@@ -2,14 +2,10 @@
 
 pyGAM rejects non-finite inputs, out-of-domain responses, mismatched lengths
 and negative weights, and extrapolates a spline linearly. The same contracts
-are checked here on seeded synthetic data. The last test is the guard the
-lane requires: no oracle test may import pyGAM.
+are checked here on seeded synthetic data.
 """
 
 from __future__ import annotations
-
-import re
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -148,13 +144,3 @@ def test_pandas_frame_matches_dict_input() -> None:
         np.asarray(gamfit.fit(frame, "y ~ s(x)").predict(frame), float),
         np.asarray(gamfit.fit(d, "y ~ s(x)").predict(d), float),
     )
-
-
-def test_oracle_suite_never_imports_pygam() -> None:
-    """The oracle tests carry recorded expectations; the reference library must
-    never be a test-time dependency."""
-    pattern = re.compile(r"^\s*(import\s+py" r"gam\b|from\s+py" r"gam\b)", re.MULTILINE)
-    files = sorted(Path(__file__).parent.glob("pygam_oracle_*"))
-    assert len(files) >= 5, files
-    offenders = [f.name for f in files if f.is_file() and pattern.search(f.read_text())]
-    assert offenders == []

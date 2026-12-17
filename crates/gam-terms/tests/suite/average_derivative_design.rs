@@ -55,7 +55,6 @@ fn frozen_bspline_spec_and_data() -> (TermCollectionSpec, Array2<f64>) {
                 },
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -99,7 +98,6 @@ fn frozen_bspline_spec_and_data() -> (TermCollectionSpec, Array2<f64>) {
                 },
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -190,9 +188,7 @@ fn residualized_linear_plus_smooth_derivative_matches_central_difference() {
     let spec = TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "x".to_string(),
-            feature_col: 0,
             feature_cols: vec![0],
-            categorical_levels: Vec::new(),
             double_penalty: false,
             coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,
@@ -219,7 +215,6 @@ fn residualized_linear_plus_smooth_derivative_matches_central_difference() {
                 },
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -326,21 +321,19 @@ fn an_interaction_takes_only_its_own_product_from_a_smooth() {
         },
         input_scale: None,
     };
-    for (basis, product, taken) in [
-        (&line, vec![0], Some(&x)),
-        (&line, vec![0, 1], None),
-        (&line, vec![1, 0], None),
-        (&surface, vec![0], Some(&x)),
-        (&surface, vec![0, 1], Some(&xz)),
-        (&surface, vec![1, 0], Some(&xz)),
+    for (basis, variables, product, taken) in [
+        (&line, 1, vec![0], Some(&x)),
+        (&line, 1, vec![0, 1], None),
+        (&line, 1, vec![1, 0], None),
+        (&surface, 2, vec![0], Some(&x)),
+        (&surface, 2, vec![0, 1], Some(&xz)),
+        (&surface, 2, vec![1, 0], Some(&xz)),
     ] {
         let case = format!("product {product:?} beside {}", basis.structural_kind());
         let spec = TermCollectionSpec {
             linear_terms: vec![LinearTermSpec {
                 name: "product".to_string(),
-                feature_col: product[0],
                 feature_cols: product,
-                categorical_levels: Vec::new(),
                 double_penalty: false,
                 coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
                 coefficient_min: None,
@@ -353,7 +346,6 @@ fn an_interaction_takes_only_its_own_product_from_a_smooth() {
                 name: "smooth".to_string(),
                 basis: basis.clone(),
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             }],
             level: Default::default(),
         };
@@ -362,8 +354,12 @@ fn an_interaction_takes_only_its_own_product_from_a_smooth() {
         let smooth = design.smooth.term_designs[0]
             .try_to_dense_arc("smooth design")
             .expect("dense smooth");
-        let outside = share_outside_span(full.as_ref(), &x);
-        assert!(outside < 1e-7, "{case}: {outside:.1e} of x is in no term");
+        // A surface carries both variables, a curve its own.
+        let of_the_smooth = [("x", &x), ("z", &z)].into_iter().take(variables);
+        for (name, column) in of_the_smooth {
+            let outside = share_outside_span(full.as_ref(), column);
+            assert!(outside < 1e-7, "{case}: {outside:.1e} of {name} is in no term");
+        }
         for (name, column) in [("x", &x), ("xz", &xz)] {
             let cross = smooth.t().dot(column);
             let size = smooth.iter().map(|v| v * v).sum::<f64>().sqrt() * column.dot(column).sqrt();
@@ -404,7 +400,6 @@ fn nonzero_anchor_derivative_carries_exact_affine_slope() {
                 },
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };

@@ -173,14 +173,6 @@ impl MaternNu {
     }
 }
 
-/// Matérn radial basis and penalties.
-#[derive(Debug, Clone)]
-pub(crate) struct MaternSplineBasis {
-    pub basis: Array2<f64>,
-    pub penalty_kernel: Array2<f64>,
-    pub num_polynomial_basis: usize,
-}
-
 #[derive(Debug, Clone)]
 pub(crate) struct DuchonBasisDesign {
     pub(crate) basis: Array2<f64>,
@@ -991,7 +983,6 @@ pub struct MaternBasisSpec {
     pub nu: MaternNu,
     #[serde(default)]
     pub include_intercept: bool,
-    pub double_penalty: bool,
     #[serde(default)]
     pub identifiability: MaternIdentifiability,
     /// Per-axis anisotropy log-scales η_a (contrasts with Ση_a = 0).
@@ -1342,15 +1333,6 @@ impl DuchonOperatorPenaltySpec {
     }
 }
 
-#[inline]
-pub(crate) fn duchon_next_nullspace_order(order: DuchonNullspaceOrder) -> DuchonNullspaceOrder {
-    match order {
-        DuchonNullspaceOrder::Zero => DuchonNullspaceOrder::Linear,
-        DuchonNullspaceOrder::Linear => DuchonNullspaceOrder::Degree(2),
-        DuchonNullspaceOrder::Degree(k) => DuchonNullspaceOrder::Degree(k + 1),
-    }
-}
-
 pub(crate) fn duchon_previous_nullspace_order(order: DuchonNullspaceOrder) -> DuchonNullspaceOrder {
     match order {
         DuchonNullspaceOrder::Zero => DuchonNullspaceOrder::Zero,
@@ -1483,9 +1465,7 @@ pub enum BasisMetadata {
         /// `centers`, and the odd one out among the four Euclidean spatial
         /// families (ThinPlate/Matern/Duchon all store original units).  The
         /// asymmetry is deliberate: a frozen MeasureJet range replays
-        /// verbatim.  It used to live only in a private policy enum
-        /// (`InputFrameNormalization::AutoStandardizedFreshOriginalReplayRealized`)
-        /// that the value could not carry; the tag now carries it (#2636).
+        /// verbatim, and the type carries that (#2636).
         length_scale: crate::StandardizedUnits,
         eps_band: Vec<f64>,
         order_s: f64,
@@ -1553,8 +1533,6 @@ pub enum BasisMetadata {
         basis_matrix: Array2<f64>,
         centered: bool,
         center_mean: Option<Array1<f64>>,
-        pca_basis_path: Option<std::path::PathBuf>,
-        chunk_size: usize,
     },
     TensorBSpline {
         feature_cols: Vec<usize>,
@@ -1574,29 +1552,15 @@ pub enum BasisMetadata {
         is_cr: Vec<bool>,
         identifiability_transform: Option<Array2<f64>>,
     },
-    /// Wrap an inner basis metadata to record a multiplicative `by` (continuous or
-    /// factor) along a column of the dataset.
-    BySmooth {
-        inner: Box<BasisMetadata>,
-        by_col: usize,
-        levels: Option<Vec<u64>>,
-        ordered: bool,
-    },
-    /// Factor-by-smooth (mgcv-style `s(x, by=g, bs="fs"|"sz"|"re")`).
+    /// The marginal B-spline and the levels of a factor smooth
+    /// (`s(x, g, bs="fs"|"sz")`).
     FactorSmooth {
-        continuous_cols: Vec<usize>,
+        feature_col: usize,
         group_col: usize,
         knots: Array1<f64>,
         degree: usize,
         periodic: Option<(f64, f64, usize)>,
         group_levels: Vec<u64>,
-        flavour: String,
-        /// `true` when the per-level marginal is a cubic regression spline
-        /// (`NaturalCubicRegression` knotspec, mgcv's `bs="sz"` default marginal,
-        /// #1074). Predict-time freeze must then restore a cr knotspec from the
-        /// stored value-knots rather than treating them as a B-spline knot
-        /// vector. Defaults to `false` (B-spline marginal) for backward compat.
-        marginal_is_cr: bool,
     },
 }
 
@@ -1623,60 +1587,6 @@ pub struct BasisBuildResult {
     /// active matrices.
     pub dropped_penalties: Vec<DroppedPenaltyInfo>,
     pub metadata: BasisMetadata,
-    /// Joint-null absorption rotation for this basis, when the basis carries
-    /// any penalties with a non-trivial joint null space.
-    ///
-    /// `Some(rotation)` records `Q = [U_range | U_null]` where `U_null` spans
-    /// the joint null space `null(Σ_k S_k)` over this basis's active
-    /// penalties (unscaled — the structural joint null is independent of
-    /// `λ`). After the basis pipeline applies this rotation, the design
-    /// becomes `X · Q` and each penalty becomes `Qᵀ S_k Q`, block-diagonal
-    /// with a guaranteed-zero null tail. The same `Q` must be replayed at
-    /// prediction time, so it is persisted in the fitted model. `None`
-    /// indicates either no penalties on this basis, or a full-rank joint
-    /// penalty (joint nullity = 0). A `Some` value is never recorded with
-    /// `joint_nullity == 0` — the `None` discriminant is canonical for
-    /// "nothing to absorb".
-    ///
-    /// Stage-2 commit A: this field is plumbed into the struct but neither
-    /// computed nor applied yet. Stage-2 commit B populates it; Stage-2
-    /// commit D applies the rotation to `design` and `penalties`.
-    pub joint_null_rotation: Option<JointNullRotation>,
-}
-
-/// Joint-null absorption rotation, attached to a smooth's basis when the
-/// basis's joint penalty `Σ_k S_k` has a non-trivial null space.
-///
-/// The `rotation` field stores the orthonormal eigenvector matrix
-/// `Q = [U_range | U_null]` of the symmetric joint penalty: the first
-/// `range_dim = rotation.ncols() - joint_nullity` columns span
-/// `range(Σ_k S_k)`; the remaining `joint_nullity` columns span
-/// `null(Σ_k S_k)`. After the pipeline applies the rotation, the smooth's
-/// coefficient vector satisfies `β = Q · γ`, the design becomes `X · Q`,
-/// and each per-block penalty `S_k` becomes `Qᵀ S_k Q`, which is guaranteed
-/// block-diagonal with a zero `(joint_nullity × joint_nullity)` tail
-/// (because the joint null annihilates every active `S_k`).
-#[derive(Clone, Serialize, Deserialize)]
-pub struct JointNullRotation {
-    /// `(p_smooth × p_smooth)` orthonormal matrix; range columns first,
-    /// joint-null columns last.
-    pub rotation: Array2<f64>,
-    /// Number of columns at the tail of `rotation` that span the joint
-    /// null space. Always `> 0` when wrapped in `Some` — the value `0`
-    /// is encoded as `None`.
-    pub joint_nullity: usize,
-}
-
-impl std::fmt::Debug for JointNullRotation {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("JointNullRotation")
-            .field(
-                "rotation",
-                &format_args!("{}×{}", self.rotation.nrows(), self.rotation.ncols()),
-            )
-            .field("joint_nullity", &self.joint_nullity)
-            .finish()
-    }
 }
 
 impl std::fmt::Debug for BasisBuildResult {
@@ -1690,7 +1600,6 @@ impl std::fmt::Debug for BasisBuildResult {
             .field("active_penalties", &self.active_penalties)
             .field("dropped_penalties", &self.dropped_penalties)
             .field("metadata", &self.metadata)
-            .field("joint_null_rotation", &self.joint_null_rotation)
             .finish()
     }
 }
@@ -1769,10 +1678,6 @@ pub struct ActivePenaltyInfo {
     pub effective_rank: usize,
     #[serde(default = "default_normalization_scale")]
     pub normalization_scale: f64,
-    /// Kronecker factors preserved from tensor penalty construction.
-    /// When present, spectral decomposition can use per-factor eigendecomposition.
-    #[serde(skip)]
-    pub kronecker_factors: Option<Vec<Array2<f64>>>,
     /// Structural null frame carried from the candidate's
     /// [`ConstructiveQuadratic`] (see
     /// `ConstructiveQuadratic::with_structural_null_frame`): the declared
@@ -1781,8 +1686,8 @@ pub struct ActivePenaltyInfo {
     /// (`rebuild_metric_consistent_ridge` at the term-collection chokepoint)
     /// re-attach it so the double-penalty topology stays a carried theorem
     /// through every chart instead of a per-chart rank measurement (#2445).
-    /// Runtime-only, like `kronecker_factors`: a frozen replay rebuilds it
-    /// from the basis factory, which is the single source.
+    /// Runtime-only: a frozen replay rebuilds it from the basis factory, which is
+    /// the single source.
     #[serde(skip)]
     pub structural_null_frame: Option<Array2<f64>>,
     /// The candidate's energy factor `A` with `AᵀA = matrix`, when its factory
@@ -1797,14 +1702,13 @@ pub struct ActivePenaltyInfo {
     /// collocation Gram "loses genuine modes to its band" (gam#3236) and why a
     /// rank frozen at one κ cannot be realized at another (gam#2959, gam#1561).
     ///
-    /// `None` for a factory whose matrix is authoritative and not accumulated (a
-    /// closed-form analytic penalty, a ridge, a Kronecker product): reading its
-    /// Gram IS reading the object, and no factor is missing.
+    /// `None` for the ridge of a linear or random effect, whose matrix is
+    /// authoritative and not accumulated: reading its Gram IS reading the object.
     ///
-    /// Runtime-only, like `kronecker_factors` and `structural_null_frame`: a
-    /// frozen replay rebuilds it from the basis factory, the single source.
-    /// It travels with `matrix` through every congruence -- a rotation `Q`
-    /// sends `matrix ← QᵀSQ` and `A ← AQ`, since `(AQ)ᵀ(AQ) = QᵀAᵀAQ` -- so
+    /// Runtime-only, like `structural_null_frame`: a frozen replay rebuilds it from
+    /// the basis factory, the single source.
+    /// It travels with `matrix` through every congruence -- a chart `T`
+    /// sends `matrix ← TᵀST` and `A ← AT`, since `(AT)ᵀ(AT) = TᵀAᵀAT` -- so
     /// `AᵀA` equals `matrix` wherever the record goes, to the rounding of the
     /// symmetrization `matrix` carries and the congruence's own arithmetic. It
     /// is not a bitwise identity and no consumer may test it as one.
@@ -1828,14 +1732,43 @@ pub struct DroppedPenaltyInfo {
 ///
 /// Every field describes the same retained candidate. Consumers may reorder,
 /// transform, or remove a penalty only by moving the whole record, which makes
-/// matrix/role/nullity/operator skew unrepresentable.
+/// matrix/role/nullity skew unrepresentable.
 #[derive(Clone)]
 pub struct ActivePenalty {
     pub matrix: Array2<f64>,
     pub nullity: usize,
-    pub null_eigenvectors: Option<Array2<f64>>,
-    pub op: Option<std::sync::Arc<dyn crate::analytic_penalties::PenaltyOp>>,
     pub info: ActivePenaltyInfo,
+}
+
+impl ActivePenalty {
+    /// The penalty as the quadratic its builder made: its matrix, its energy factor and the
+    /// null space the builder declared.
+    pub(crate) fn quadratic(&self, context: &str) -> Result<ConstructiveQuadratic, BasisError> {
+        let mut quadratic = match &self.info.energy_factor {
+            Some(factor) => ConstructiveQuadratic {
+                factor: factor.clone(),
+                matrix: self.matrix.clone(),
+                structural_null_frame: None,
+            },
+            None => ConstructiveQuadratic::try_from_dense_psd(self.matrix.clone(), context)?,
+        };
+        quadratic.structural_null_frame = self.info.structural_null_frame.clone();
+        Ok(quadratic)
+    }
+
+    /// The penalty over its Frobenius norm, which moves into `normalization_scale`. Its rank,
+    /// its null space and its place in the numbering stay.
+    pub(crate) fn normalized(mut self) -> Self {
+        let norm = stable_euclidean_norm(self.matrix.iter().copied());
+        if norm > 0.0 {
+            self.matrix /= norm;
+            if let Some(factor) = &mut self.info.energy_factor {
+                *factor /= norm.sqrt();
+            }
+            self.info.normalization_scale *= norm;
+        }
+        self
+    }
 }
 
 impl std::fmt::Debug for ActivePenalty {
@@ -1846,14 +1779,6 @@ impl std::fmt::Debug for ActivePenalty {
                 &format_args!("{}×{}", self.matrix.nrows(), self.matrix.ncols()),
             )
             .field("nullity", &self.nullity)
-            .field(
-                "null_eigenvectors",
-                &self
-                    .null_eigenvectors
-                    .as_ref()
-                    .map(|basis| format!("{}×{}", basis.nrows(), basis.ncols())),
-            )
-            .field("op_dim", &self.op.as_ref().map(|op| op.dim()))
             .field("info", &self.info)
             .finish()
     }
@@ -2052,8 +1977,7 @@ impl ConstructiveQuadratic {
         if dense.nrows() == 0 {
             return Self::from_energy_factor(Array2::zeros((0, 0)), context);
         }
-        let sym = symmetrize_penalty(&dense);
-        let (evals, evecs) = FaerEigh::eigh(&sym, Side::Lower).map_err(BasisError::LinalgError)?;
+        let (_, evals, evecs) = spectral_summary(&dense)?;
         let tolerance = spectral_tolerance(&evals);
         if let Some(&negative) = evals.iter().find(|&&value| value < -tolerance) {
             return Err(BasisError::IndefinitePenalty {
@@ -2123,13 +2047,46 @@ impl ConstructiveQuadratic {
             );
         }
         let root = scale.sqrt();
-        let mut out = Self::from_energy_factor(self.factor.mapv(|value| value * root), context)?;
-        // A positive rescale does not move the null space; scaling to exactly
-        // zero collapses the seminorm and voids the declaration.
-        if scale > 0.0 {
-            out.structural_null_frame = self.structural_null_frame.clone();
+        let matrix = self.matrix.mapv(|value| value * scale);
+        if matrix.iter().any(|value| !value.is_finite()) {
+            crate::bail_invalid_basis!("{context}: constructive penalty Gram is not representable");
         }
-        Ok(out)
+        Ok(Self {
+            factor: self.factor.mapv(|value| value * root),
+            matrix,
+            // A positive rescale does not move the null space; scaling to exactly
+            // zero collapses the seminorm and voids the declaration.
+            structural_null_frame: (scale > 0.0).then(|| self.structural_null_frame.clone()).flatten(),
+        })
+    }
+
+    /// The quadratic over its Frobenius norm, and that norm. An exactly zero one has no scale:
+    /// it is returned as it is, with scale one.
+    pub(crate) fn normalized(self) -> (Self, f64) {
+        let norm = stable_euclidean_norm(self.matrix.iter().copied());
+        if norm == 0.0 {
+            return (self, 1.0);
+        }
+        let normalized = Self {
+            factor: self.factor / norm.sqrt(),
+            matrix: self.matrix / norm,
+            structural_null_frame: self.structural_null_frame,
+        };
+        (normalized, norm)
+    }
+
+    /// `S₁ ⊗ S₂` on the products of two charts' coefficients, with the factor `A₁ ⊗ A₂`.
+    ///
+    /// The matrix is the product of the two matrices and not the Gram of the new factor, so a
+    /// zero in either stays an exact zero: `I ⊗ S` is block diagonal, and its spectrum is that
+    /// of `S`.
+    pub(crate) fn kronecker(&self, right: &Self) -> Self {
+        use gam_problem::penalty_matrix::kronecker_product;
+        Self {
+            factor: kronecker_product(&self.factor, &right.factor),
+            matrix: kronecker_product(&self.matrix, &right.matrix),
+            structural_null_frame: None,
+        }
     }
 
     /// Sum PSD quadratics by vertically concatenating their energy factors.
@@ -2233,16 +2190,6 @@ pub struct PenaltyCandidate {
     pub matrix: ConstructiveQuadratic,
     pub source: PenaltySource,
     pub normalization_scale: f64,
-    /// Optional Kronecker factors whose product equals `matrix`.
-    /// When present, spectral decomposition can be done per-factor
-    /// (O(Σ q_j³) instead of O((Π q_j)³)).
-    pub kronecker_factors: Option<Vec<Array2<f64>>>,
-    /// Optional operator-form handle whose `as_dense()` matches `matrix`. When
-    /// populated by the closed-form factories, this is propagated through to
-    /// `CanonicalPenaltyBlock` so downstream consumers can use exact matvec
-    /// algebra without rebuilding the dense Gram. When `None`, only the dense
-    /// `matrix` path is available.
-    pub op: Option<std::sync::Arc<dyn crate::analytic_penalties::PenaltyOp>>,
 }
 
 impl std::fmt::Debug for PenaltyCandidate {
@@ -2254,11 +2201,6 @@ impl std::fmt::Debug for PenaltyCandidate {
             )
             .field("source", &self.source)
             .field("normalization_scale", &self.normalization_scale)
-            .field(
-                "kronecker_factors",
-                &self.kronecker_factors.as_ref().map(|v| v.len()),
-            )
-            .field("op", &self.op.as_ref().map(|o| o.dim()))
             .finish()
     }
 }
@@ -2274,15 +2216,11 @@ pub struct CanonicalPenaltyBlock {
     pub nullity: usize,
     /// Number of genuine negative-curvature eigendirections (`ev < -tol`).
     /// A non-PSD penalty has `negative_dim > 0`; these directions are
-    /// neither range nor null and are never absorbed as unpenalized (#1425).
+    /// neither range nor null (#1425).
     pub negative_dim: usize,
     pub rank_tol: f64,
     pub noise_tol: f64,
     pub iszero: bool,
-    /// Optional operator-form handle that is bit-equivalent to `sym_penalty`.
-    /// Propagated from `PenaltyCandidate.op` when present so downstream
-    /// consumers can use matvec without rebuilding the dense Gram.
-    pub op: Option<std::sync::Arc<dyn crate::analytic_penalties::PenaltyOp>>,
 }
 
 impl std::fmt::Debug for CanonicalPenaltyBlock {
@@ -2307,7 +2245,6 @@ impl std::fmt::Debug for CanonicalPenaltyBlock {
             .field("rank_tol", &self.rank_tol)
             .field("noise_tol", &self.noise_tol)
             .field("iszero", &self.iszero)
-            .field("op", &self.op.as_ref().map(|o| o.dim()))
             .finish()
     }
 }
@@ -2374,18 +2311,15 @@ impl BasisPsiDerivativeBundle {
 /// d diagonal second derivatives, and d*(d-1)/2 cross second derivatives.
 ///
 /// The cross second derivative d2 phi/(d psi_a d psi_b) = t * s_a * s_b (a != b)
-/// is rank-1, so we store the t_values and s_components vectors rather
-/// than materializing d^2 matrices.
+/// is rank-1, so `implicit_operator` stores the t_values and s_components
+/// vectors rather than d^2 matrices. A bundle without that operator has no
+/// mixed design derivative: at most one of its axes moves the design.
 #[derive(Clone)]
 pub struct AnisoBasisPsiDerivatives {
     /// d matrices, each (n x p_smooth): dX/d psi_a.
     pub design_first: Vec<Array2<f64>>,
     /// d matrices, each (n x p_smooth): d2X/d psi_a^2 (diagonal second derivatives).
     pub design_second_diag: Vec<Array2<f64>>,
-    /// Cross second derivatives d2X/(d psi_a d psi_b) for a < b.
-    pub design_second_cross: Vec<Array2<f64>>,
-    /// Axis-pair indices corresponding to `design_second_cross`.
-    pub design_second_cross_pairs: Vec<(usize, usize)>,
     /// d x num_penalties: dS_m/d psi_a for each axis a and penalty m.
     pub penalties_first: Vec<Vec<Array2<f64>>>,
     /// d x num_penalties: d2S_m/d psi_a^2 for each axis a and penalty m.
@@ -2422,98 +2356,6 @@ impl AnisoPenaltyCrossProvider {
 
     pub fn evaluate(&self, axis_a: usize, axis_b: usize) -> Result<Vec<Array2<f64>>, BasisError> {
         (self.0)(axis_a, axis_b)
-    }
-}
-
-/// `Qᵀ S Q` for one penalty-derivative block, or `None` when `S` is not square
-/// in `Q`'s dimension.
-fn rotate_psi_penalty_block(s_local: &Array2<f64>, q: &Array2<f64>) -> Option<Array2<f64>> {
-    if s_local.nrows() != q.nrows() || s_local.ncols() != q.nrows() {
-        return None;
-    }
-    Some(fast_ab(&fast_atb(q, s_local), q))
-}
-
-impl AnisoBasisPsiDerivatives {
-    /// Carry a per-axis ψ-derivative bundle through the stage-2 joint-null
-    /// absorption rotation `Q` the realized design was built in (gam#2760).
-    ///
-    /// `Q` acts on the smooth's COEFFICIENTS: the design becomes `X·Q` and each
-    /// penalty block `S_k` becomes `Qᵀ S_k Q`, so every ψ-derivative of either
-    /// object transforms the same way — differentiation and the (ψ-independent)
-    /// rotation commute. The isotropic arm of the spatial ψ route has always
-    /// done this; a per-axis bundle handed to a rotated design without it is an
-    /// unrotated derivative of a rotated model, which is why the enrollment
-    /// predicate used to exclude rotated terms from per-axis ψ altogether.
-    ///
-    /// Returns `Ok(None)` — an honest decline, matching the isotropic arm —
-    /// when a block's shape does not admit `Q`, so the caller can fall back
-    /// rather than assert on a mismatch it cannot repair.
-    ///
-    /// MUST be applied before any fixed row-space projector: `Q` acts on
-    /// coefficients and the projector on rows, and the implicit operator
-    /// refuses a coefficient transform once its projector is installed.
-    pub fn rotated_by_joint_null(
-        mut self,
-        rotation: &JointNullRotation,
-    ) -> Result<Option<Self>, BasisError> {
-        let q = &rotation.rotation;
-        if q.nrows() != q.ncols() {
-            return Ok(None);
-        }
-        for matrix in self
-            .design_first
-            .iter_mut()
-            .chain(self.design_second_diag.iter_mut())
-            .chain(self.design_second_cross.iter_mut())
-        {
-            if matrix.ncols() != q.nrows() {
-                return Ok(None);
-            }
-            *matrix = fast_ab(&*matrix, q);
-        }
-        for blocks in self
-            .penalties_first
-            .iter_mut()
-            .chain(self.penalties_second_diag.iter_mut())
-        {
-            for block in blocks.iter_mut() {
-                let Some(rotated) = rotate_psi_penalty_block(block, q) else {
-                    return Ok(None);
-                };
-                *block = rotated;
-            }
-        }
-        if let Some(provider) = self.penalties_cross_provider.take() {
-            let q_owned = q.clone();
-            self.penalties_cross_provider = Some(AnisoPenaltyCrossProvider::new(
-                move |axis_a, axis_b| {
-                    provider
-                        .evaluate(axis_a, axis_b)?
-                        .into_iter()
-                        .map(|block| {
-                            rotate_psi_penalty_block(&block, &q_owned).ok_or_else(|| {
-                                BasisError::InvalidInput(format!(
-                                    "anisotropic cross-penalty block for axes ({axis_a}, {axis_b}) \
-                                     is {}x{}, which the joint-null rotation's {} coefficients \
-                                     cannot rotate",
-                                    block.nrows(),
-                                    block.ncols(),
-                                    q_owned.nrows()
-                                ))
-                            })
-                        })
-                        .collect()
-                },
-            ));
-        }
-        if let Some(operator) = self.implicit_operator.take() {
-            if operator.p_out() != q.nrows() {
-                return Ok(None);
-            }
-            self.implicit_operator = Some(operator.append_full_transform(q)?);
-        }
-        Ok(Some(self))
     }
 }
 
@@ -2575,8 +2417,7 @@ pub(crate) fn assert_no_dense_derivative_materialization(n: usize, p: usize, d_p
     // materialization here. The default `MaterializeIfSmall` mode lets tiny
     // problems (and small-data/test usage) materialize as long as the combined
     // first- and second-order dense bytes fit under the single-materialization
-    // byte budget. `DiagnosticsOnly` is treated like `MaterializeIfSmall` for
-    // this guard: it permits dense materialization under the same byte cap.
+    // byte budget.
     let policy = gam_runtime::resource::ResourcePolicy::default_library();
     let budget = policy.max_single_materialization_bytes;
     let needed = first.saturating_add(second);
@@ -2595,8 +2436,7 @@ pub(crate) fn assert_no_dense_derivative_materialization(n: usize, p: usize, d_p
                 second as f64 / (1024.0 * 1024.0),
             );
         }
-        gam_runtime::resource::DerivativeStorageMode::MaterializeIfSmall
-        | gam_runtime::resource::DerivativeStorageMode::DiagnosticsOnly => {
+        gam_runtime::resource::DerivativeStorageMode::MaterializeIfSmall => {
             // SAFETY: exceeding the single-materialization budget here is a
             // contract violation by an upstream caller that must route through
             // the operator-backed path; failing loudly surfaces it rather than
@@ -2678,20 +2518,27 @@ pub(crate) fn wrap_dense_design_with_transform(
     }
 }
 
-/// Single-pass `(Bᵀ(W·C), BᵀB)` accumulation over the streamed design.
-///
-/// Materialises each row chunk of the design **once** and reuses it for both
-/// the constraint cross `Bᵀ(W·C)` and the Gram `BᵀB`. On the lazy chunked
-/// spatial path each `try_row_chunk` re-evaluates all kernel columns for the
-/// chunk, so accumulating both products in a single sweep halves the per-build
-/// kernel re-evaluation work (the dominant cost at large scale) versus two
-/// independent streaming passes — without changing the result beyond
-/// floating-point reassociation. The cross is masked off (`q == 0`) by the
-/// caller, which never invokes this when there is no constraint block.
+/// `BᵀC` of a design read in row chunks.
+pub(crate) fn design_constraint_cross(
+    design: &DesignMatrix,
+    constraint_matrix: ArrayView2<'_, f64>,
+) -> Result<Array2<f64>, BasisError> {
+    Ok(design_cross_and_optional_gram(design, constraint_matrix, false)?.0)
+}
+
+/// `(BᵀC, BᵀB)` of a design read in row chunks, each chunk once for both products: a lazy
+/// design evaluates all its kernel columns again for every chunk that is read.
 pub(crate) fn design_cross_and_gram(
     design: &DesignMatrix,
     constraint_matrix: ArrayView2<'_, f64>,
-    weights: Option<ArrayView1<'_, f64>>,
+) -> Result<(Array2<f64>, Array2<f64>), BasisError> {
+    design_cross_and_optional_gram(design, constraint_matrix, true)
+}
+
+fn design_cross_and_optional_gram(
+    design: &DesignMatrix,
+    constraint_matrix: ArrayView2<'_, f64>,
+    with_gram: bool,
 ) -> Result<(Array2<f64>, Array2<f64>), BasisError> {
     let n = design.nrows();
     let k = design.ncols();
@@ -2701,33 +2548,17 @@ pub(crate) fn design_cross_and_gram(
             constraintrows: constraint_matrix.nrows(),
         });
     }
-    if let Some(w) = weights
-        && w.len() != n
-    {
-        return Err(BasisError::WeightsDimensionMismatch {
-            expected: n,
-            found: w.len(),
-        });
-    }
-    let q = constraint_matrix.ncols();
-    let mut cross = Array2::<f64>::zeros((k, q));
+    let mut cross = Array2::<f64>::zeros((k, constraint_matrix.ncols()));
     let mut gram = Array2::<f64>::zeros((k, k));
     for start in (0..n).step_by(DESIGN_CROSS_CHUNK_SIZE) {
         let end = (start + DESIGN_CROSS_CHUNK_SIZE).min(n);
         let basis_chunk = design
             .try_row_chunk(start..end)
             .map_err(|e| BasisError::InvalidInput(e.to_string()))?;
-        let mut constraint_chunk = constraint_matrix.slice(s![start..end, ..]).to_owned();
-        if let Some(w) = weights {
-            for (mut row, &weight) in constraint_chunk
-                .axis_iter_mut(Axis(0))
-                .zip(w.slice(s![start..end]).iter())
-            {
-                row *= weight;
-            }
+        cross += &fast_atb(&basis_chunk, &constraint_matrix.slice(s![start..end, ..]));
+        if with_gram {
+            gram += &fast_ata(&basis_chunk);
         }
-        cross += &fast_atb(&basis_chunk, &constraint_chunk);
-        gram += &fast_atb(&basis_chunk, &basis_chunk);
     }
     Ok((cross, gram))
 }
@@ -2838,464 +2669,37 @@ pub(crate) fn orthogonality_transform_from_cross_and_gram(
     stabilized_orthogonality_transform_from_gram(gram, &transform_raw)
 }
 
-/// The part of `constraint_matrix` that `design`'s realized column span actually
-/// **CONTAINS**, as vectors in row space (an `n × r` block, `r ≤ q`).
+/// The orthonormal coefficient frame `Z` of a design's directions orthogonal to every column of
+/// `constraint_matrix`: `(B·Z)ᵀC = 0`.
 ///
-/// # Overlap is not containment, and only containment licenses a deletion
-///
-/// `orthogonality_transform_for_design` removes `rank(BᵀWC)` coefficient
-/// directions from the smooth — one for every parametric direction the design
-/// has any measurable overlap with. That is the wrong predicate. A direction may
-/// be deleted **without loss** only when it is contained in the design's span:
-/// then the deleted function IS the parametric column, the parametric block
-/// keeps it, and the model span is unchanged. When the design merely
-/// *correlates* with the parametric column, the deleted direction is a genuine
-/// function the model can no longer represent at all.
-///
-/// `smooth_requires_parametric_orthogonality` asserts containment for the whole
-/// kernel/radial class — *"their realized column span contains the constant …
-/// a structural rank-1 collision"* — and for the constant-curvature geodesic
-/// kernel that is false. Measured on the `kappa_one_...` fixture (400 rows, 30
-/// centers), the orthogonal projection of the planted truth onto the span — the
-/// best R² any fit could reach at any smoothing parameter — falls from **0.9984
-/// to 0.8957** when the constraint is applied, and the loss grows with the
-/// kernel range (0.9440 → 0.8915 from `ℓ = 0.2` to `ℓ = 3`) because the columns
-/// grow more collinear and the deleted mean-carrying direction carries more.
-/// The shipped pipeline's ceiling matches the hand-applied constraint to six
-/// decimals at every range, and the fitted R² sits AT that ceiling: the fit is
-/// not failing, a model dimension is missing.
-///
-/// # The test
-///
-/// Principal angles between `span(B)` and `span(C)`: with `G = BᵀWB`,
-/// `M = BᵀWC` and `N = CᵀWC`, the generalized problem `MᵀG⁻M v = cos²θ · N v`
-/// gives `cos θ_i` per direction, and `θ = 0` is containment. The decision is
-/// made on `sin²θ = 1 − cos²θ`, and its threshold is DERIVED from that
-/// expression's own resolution rather than chosen: it is a difference of two
-/// `O(1)` quantities accumulated over `k + q` terms, so anything below
-/// `(k + q)·ε` is indistinguishable from zero and anything above it is real.
-/// The two populations are nowhere near that boundary — a contained constant
-/// sits at `κ·ε`, a merely-correlated one at `10⁻¹`–`10⁰` — so the floor has six
-/// orders of margin on both sides and no fixture rides it.
-///
-/// When EVERY direction is contained the original `constraint_matrix` is
-/// returned unchanged rather than a rotation of it, so a basis whose span really
-/// does contain the constant keeps its transform bit-for-bit.
-pub fn contained_constraint_directions(
-    design: &DesignMatrix,
-    constraint_matrix: ArrayView2<'_, f64>,
-    weights: Option<ArrayView1<'_, f64>>,
-) -> Result<Array2<f64>, BasisError> {
-    let n = design.nrows();
-    let k = design.ncols();
-    let q = constraint_matrix.ncols();
-    if q == 0 || k == 0 {
-        return Ok(Array2::zeros((n, 0)));
-    }
-    let normalized = unit_normalize_constraint_columns(constraint_matrix, weights);
-    let (cross, gram) = design_cross_and_gram(design, normalized.view(), weights)?;
-    // `N = CᵀWC` on the unit-normalized block: unit diagonal, off-diagonal
-    // cosines between constraint columns.
-    let mut constraint_gram = Array2::<f64>::zeros((q, q));
-    for i in 0..q {
-        for j in i..q {
-            let mut acc = 0.0_f64;
-            for row in 0..n {
-                let w = weights.map_or(1.0, |ws| ws[row]);
-                acc += w * normalized[[row, i]] * normalized[[row, j]];
-            }
-            constraint_gram[[i, j]] = acc;
-            constraint_gram[[j, i]] = acc;
-        }
-    }
-    // `MᵀG⁻M`, with `G⁻` truncated at the design Gram's own spectral floor.
-    let (design_evals, design_evecs) =
-        FaerEigh::eigh(&gram, Side::Lower).map_err(BasisError::LinalgError)?;
-    let design_top = design_evals.iter().cloned().fold(0.0_f64, f64::max);
-    let mut whitened_cross = design_evecs.t().dot(&cross);
-    for i in 0..k {
-        let scale = if design_evals[i] > design_top * (k as f64) * f64::EPSILON {
-            1.0 / design_evals[i].sqrt()
-        } else {
-            0.0
-        };
-        for j in 0..q {
-            whitened_cross[[i, j]] *= scale;
-        }
-    }
-    let cos2 = whitened_cross.t().dot(&whitened_cross);
-    // Whiten the constraint side so the problem is an ordinary symmetric
-    // eigenproblem; a constraint block with dependent columns simply loses those
-    // directions, which cannot be contained in anything as separate directions.
-    let (constraint_evals, constraint_evecs) =
-        FaerEigh::eigh(&constraint_gram, Side::Lower).map_err(BasisError::LinalgError)?;
-    let constraint_top = constraint_evals.iter().cloned().fold(0.0_f64, f64::max);
-    let keep: Vec<usize> = (0..q)
-        .filter(|&i| constraint_evals[i] > constraint_top * (q as f64) * f64::EPSILON)
-        .collect();
-    if keep.is_empty() {
-        return Ok(Array2::zeros((n, 0)));
-    }
-    let mut inverse_root = Array2::<f64>::zeros((q, keep.len()));
-    for (slot, &i) in keep.iter().enumerate() {
-        let scale = 1.0 / constraint_evals[i].sqrt();
-        for row in 0..q {
-            inverse_root[[row, slot]] = constraint_evecs[[row, i]] * scale;
-        }
-    }
-    let reduced = inverse_root.t().dot(&cos2).dot(&inverse_root);
-    let (_, angle_evecs) =
-        FaerEigh::eigh(&reduced, Side::Lower).map_err(BasisError::LinalgError)?;
-    // The principal directions themselves, in row space. The DECISION is not
-    // taken on the eigenvalues: `sin²θ = 1 − cos²θ` is a difference of two O(1)
-    // quantities and cannot resolve a small angle at all. Forming the residual
-    // `c − B(BᵀWB)⁻BᵀWc` explicitly costs one `n × k` pass per direction and is
-    // accurate to `ε‖c‖` however small the angle is, which is what makes `√ε` a
-    // usable bar rather than a hopeful one.
-    let directions = normalized.dot(&inverse_root.dot(&angle_evecs));
-    let mut direction_cross = Array2::<f64>::zeros((k, directions.ncols()));
-    for start in (0..n).step_by(DESIGN_CROSS_CHUNK_SIZE) {
-        let end = (start + DESIGN_CROSS_CHUNK_SIZE).min(n);
-        let basis_chunk = design
-            .try_row_chunk(start..end)
-            .map_err(|e| BasisError::InvalidInput(e.to_string()))?;
-        let mut direction_chunk = directions.slice(s![start..end, ..]).to_owned();
-        if let Some(ws) = weights {
-            for (mut row, &weight) in direction_chunk
-                .axis_iter_mut(Axis(0))
-                .zip(ws.slice(s![start..end]).iter())
-            {
-                row *= weight;
-            }
-        }
-        direction_cross += &fast_atb(&basis_chunk, &direction_chunk);
-    }
-    let mut design_pinv_cross = design_evecs.t().dot(&direction_cross);
-    for i in 0..k {
-        let scale = if design_evals[i] > design_top * (k as f64) * f64::EPSILON {
-            1.0 / design_evals[i]
-        } else {
-            0.0
-        };
-        for j in 0..directions.ncols() {
-            design_pinv_cross[[i, j]] *= scale;
-        }
-    }
-    let coefficients = design_evecs.dot(&design_pinv_cross);
-    let mut residual_sq = vec![0.0_f64; directions.ncols()];
-    let mut direction_sq = vec![0.0_f64; directions.ncols()];
-    for start in (0..n).step_by(DESIGN_CROSS_CHUNK_SIZE) {
-        let end = (start + DESIGN_CROSS_CHUNK_SIZE).min(n);
-        let basis_chunk = design
-            .try_row_chunk(start..end)
-            .map_err(|e| BasisError::InvalidInput(e.to_string()))?;
-        let approximation = basis_chunk.dot(&coefficients);
-        for j in 0..directions.ncols() {
-            for row in start..end {
-                let w = weights.map_or(1.0, |ws| ws[row]);
-                let target = directions[[row, j]];
-                let gap = target - approximation[[row - start, j]];
-                residual_sq[j] += w * gap * gap;
-                direction_sq[j] += w * target * target;
-            }
-        }
-    }
-    // `√ε`: the direction is reproduced by the design to within the square root
-    // of machine precision, i.e. it IS in the span as far as this arithmetic can
-    // tell. The two populations sit seven orders either side of it — a contained
-    // constant reproduces at `κ·ε`, a merely-correlated one at `10⁻¹`–`10⁰`.
-    let containment_bar = f64::EPSILON.sqrt();
-    let contained: Vec<usize> = (0..directions.ncols())
-        .filter(|&i| {
-            direction_sq[i] > 0.0 && (residual_sq[i] / direction_sq[i]).sqrt() <= containment_bar
-        })
-        .collect();
-    if contained.is_empty() {
-        return Ok(Array2::zeros((n, 0)));
-    }
-    if contained.len() == keep.len() {
-        // Every resolvable parametric direction is inside the span: this is the
-        // case the shipped transform was written for, and it keeps it verbatim
-        // rather than a rotation of it, so those bases do not move at all.
-        return Ok(constraint_matrix.to_owned());
-    }
-    let mut out = Array2::<f64>::zeros((n, contained.len()));
-    for (slot, &i) in contained.iter().enumerate() {
-        for row in 0..n {
-            out[[row, slot]] = directions[[row, i]];
-        }
-    }
-    Ok(out)
-}
-
-/// The span-preserving orthogonalization of a smooth design against a
-/// constraint block: the realized block becomes `X·T − C·R`.
-///
-/// See `parametric_residualization_for_design` for the derivation. `T` is the
-/// ordinary coefficient-space transform every basis already carries (it goes
-/// into the basis metadata and restricts the penalties); `R` is the part that is
-/// new, and it is what makes the construction cost no model dimension.
-#[derive(Clone, Debug)]
-pub struct ParametricResidualization {
-    /// `T` — the coefficient-space transform, `p × k`.
-    pub coefficient_transform: Array2<f64>,
-    /// `R = B·T` in the RAW constraint block's own columns, `q × k`. The
-    /// realized block is `X·T − C·R`, so a predict-time rebuild needs `C` at the
-    /// new rows and this matrix, and nothing else.
-    pub row_space_correction: Array2<f64>,
-}
-
-/// Orthogonalize `design` against `constraint_matrix` **without deleting a model
-/// dimension**, by projecting in row space rather than restricting in
-/// coefficient space.
-///
-/// # Why this and not `orthogonality_transform_for_design`
-///
-/// That function returns a `Z` spanning `null((XᵀWC)ᵀ)`, so the realized block
-/// becomes `X·Z` with span `col(X) ∩ col(C)^⊥` — it drops one coefficient
-/// direction per parametric direction the cross resolves, whatever the geometry.
-/// `76a520c45` established that such a deletion is free only under CONTAINMENT
-/// (see [`contained_constraint_directions`]): when `C`'s direction is inside
-/// `col(X)`, the deleted function IS the parametric column and the parametric
-/// block keeps it. When it is not, the deleted direction is a genuine function
-/// nothing else carries. That fix withheld the deletion, and left nothing in its
-/// place — measured (gam#2747),
-/// the shipped smooth block then sits at `‖XᵀC‖/(‖X‖‖C‖) = 1.6e-1 … 4.9e-1`
-/// against the `1e-8` bar the same step asserts whenever a transform IS applied,
-/// and `analyze_smooth_ownership`'s hierarchy is inert for every dependent
-/// smooth, because an owner's realized columns are contained in no other basis's
-/// span.
-///
-/// Residualization is the operation that is licensed unconditionally:
-///
-/// ```text
-///     X̃ = X − C(CᵀWC)⁻CᵀWX          span([C | X̃]) = span([C | X])   ALWAYS
-/// ```
-///
-/// — column operations on a block whose partner is in the model — so it makes
-/// `X̃ᵀWC = 0` exactly while the joint span is untouched. The rank of `X̃` falls
-/// by `dim(col X ∩ col C)` and by nothing else, so the spectral frame below drops
-/// precisely the directions the deletion is entitled to drop and no others.
-///
-/// It is also CONTINUOUS in the containment residual, which the delete/don't
-/// dichotomy is not: the direction the classical constraint removes has
-/// residualized norm exactly `sin θ = ‖1 − P_X 1‖/‖1‖`, so as a basis approaches
-/// containment its extra direction shrinks to zero and the two constructions
-/// meet, instead of the model dimension stepping by one when a fit walks its own
-/// range across a threshold.
-///
-/// # Numerics
-///
-/// `G̃ = X̃ᵀWX̃` is formed from `X̃` STREAMED chunk by chunk, not as
-/// `G − M N⁻ Mᵀ`. The two are equal in exact arithmetic and the second is a
-/// difference of near-equal `O(‖G‖)` quantities precisely in the contained case
-/// this has to resolve — the same argument `contained_constraint_directions`
-/// makes for forming its residual explicitly rather than reading `sin²θ` off
-/// `1 − cos²θ`.
-///
-/// The constraint columns are unit-normalized internally, for the scale reason
-/// `orthogonality_transform_for_design` documents at length; the normalization
-/// is folded back into `row_space_correction` so the returned matrix is stated
-/// against the RAW block a predict-time rebuild will reconstruct.
-pub(crate) fn parametric_residualization_for_design(
-    design: &DesignMatrix,
-    constraint_matrix: ArrayView2<'_, f64>,
-    weights: Option<ArrayView1<'_, f64>>,
-) -> Result<ParametricResidualization, BasisError> {
-    let n = design.nrows();
-    let p = design.ncols();
-    let q = constraint_matrix.ncols();
-    if p == 0 {
-        return Err(BasisError::InsufficientColumnsForConstraint { found: 0 });
-    }
-    if q == 0 {
-        return Ok(ParametricResidualization {
-            coefficient_transform: Array2::eye(p),
-            row_space_correction: Array2::zeros((0, p)),
-        });
-    }
-    if constraint_matrix.nrows() != n {
-        return Err(BasisError::ConstraintMatrixRowMismatch {
-            basisrows: n,
-            constraintrows: constraint_matrix.nrows(),
-        });
-    }
-    // Column norms are needed twice: to condition the cross/Gram below, and to
-    // restate the correction against the raw block at the end.
-    let mut column_norms = vec![0.0_f64; q];
-    for (col, norm) in column_norms.iter_mut().enumerate() {
-        let mut norm_sq = 0.0_f64;
-        for row in 0..n {
-            let value = constraint_matrix[[row, col]];
-            let weight = weights.map_or(1.0, |ws| ws[row]);
-            norm_sq += weight * value * value;
-        }
-        *norm = norm_sq.sqrt();
-    }
-    let normalized = unit_normalize_constraint_columns(constraint_matrix, weights);
-
-    // `N = ĈᵀWĈ`, and its pseudo-inverse truncated at its own spectral floor so
-    // a constraint block with dependent columns simply loses those directions:
-    // a direction that is a combination of the others is already projected out
-    // by them.
-    let mut constraint_gram = Array2::<f64>::zeros((q, q));
-    for i in 0..q {
-        for j in i..q {
-            let mut acc = 0.0_f64;
-            for row in 0..n {
-                let weight = weights.map_or(1.0, |ws| ws[row]);
-                acc += weight * normalized[[row, i]] * normalized[[row, j]];
-            }
-            constraint_gram[[i, j]] = acc;
-            constraint_gram[[j, i]] = acc;
-        }
-    }
-    let (constraint_evals, constraint_evecs) =
-        FaerEigh::eigh(&constraint_gram, Side::Lower).map_err(BasisError::LinalgError)?;
-    let constraint_top = constraint_evals.iter().cloned().fold(0.0_f64, f64::max);
-    let constraint_floor = constraint_top * (q as f64) * f64::EPSILON;
-    let mut constraint_pinv = Array2::<f64>::zeros((q, q));
-    for slot in 0..q {
-        if constraint_evals[slot] <= constraint_floor {
-            continue;
-        }
-        let scale = 1.0 / constraint_evals[slot];
-        for i in 0..q {
-            for j in 0..q {
-                constraint_pinv[[i, j]] +=
-                    scale * constraint_evecs[[i, slot]] * constraint_evecs[[j, slot]];
-            }
-        }
-    }
-
-    // `B̂ = N⁻ ĈᵀWX` (q × p): the regression of the design on the normalized
-    // constraint block.
-    let (cross, _gram) = design_cross_and_gram(design, normalized.view(), weights)?;
-    let regression = constraint_pinv.dot(&cross.t());
-
-    // `G̃ = X̃ᵀWX̃`, streamed from the explicit residual.
-    let mut residual_gram = Array2::<f64>::zeros((p, p));
-    for start in (0..n).step_by(DESIGN_CROSS_CHUNK_SIZE) {
-        let end = (start + DESIGN_CROSS_CHUNK_SIZE).min(n);
-        let basis_chunk = design
-            .try_row_chunk(start..end)
-            .map_err(|e| BasisError::InvalidInput(e.to_string()))?;
-        let residual_chunk = &basis_chunk - &normalized.slice(s![start..end, ..]).dot(&regression);
-        let weighted = match weights {
-            Some(ws) => {
-                let mut scaled = residual_chunk.clone();
-                for (mut row, &weight) in scaled
-                    .axis_iter_mut(Axis(0))
-                    .zip(ws.slice(s![start..end]).iter())
-                {
-                    row *= weight;
-                }
-                scaled
-            }
-            None => residual_chunk.clone(),
-        };
-        residual_gram += &fast_atb(&residual_chunk, &weighted);
-    }
-    // The streamed accumulation is symmetric in exact arithmetic; make it so in
-    // floating point before the eigensolver is asked to assume it.
-    for i in 0..p {
-        for j in (i + 1)..p {
-            let averaged = 0.5 * (residual_gram[[i, j]] + residual_gram[[j, i]]);
-            residual_gram[[i, j]] = averaged;
-            residual_gram[[j, i]] = averaged;
-        }
-    }
-    let coefficient_transform = positive_spectral_frame_from_gram(&residual_gram)?;
-
-    // Restate the correction against the RAW constraint columns: with
-    // `Ĉ = C·diag(1/‖c_j‖)`, `Ĉ·B̂·T = C·(diag(1/‖c_j‖)·B̂·T)`.
-    let mut row_space_correction = regression.dot(&coefficient_transform);
-    for (row, norm) in column_norms.iter().enumerate() {
-        let scale = if *norm > 0.0 && norm.is_finite() {
-            1.0 / norm
-        } else {
-            0.0
-        };
-        for col in 0..row_space_correction.ncols() {
-            row_space_correction[[row, col]] *= scale;
-        }
-    }
-    Ok(ParametricResidualization {
-        coefficient_transform,
-        row_space_correction,
-    })
-}
-
+/// It costs the design one coefficient direction for each constraint direction it overlaps. That
+/// is free only where the design spans the constraint, see
+/// [`FixedRowSpaceProjector::is_spanned_by`].
 pub(crate) fn orthogonality_transform_for_design(
     design: &DesignMatrix,
     constraint_matrix: ArrayView2<'_, f64>,
-    weights: Option<ArrayView1<'_, f64>>,
 ) -> Result<Array2<f64>, BasisError> {
     let k = design.ncols();
     if k == 0 {
         return Err(BasisError::InsufficientColumnsForConstraint { found: 0 });
     }
-    let q = constraint_matrix.ncols();
-    if q == 0 {
+    if constraint_matrix.ncols() == 0 {
         return Ok(Array2::eye(k));
     }
-    // Scale every constraint column to unit (weighted) L2 norm before forming the
-    // design/constraint cross `M = Bᵀ W C`. The downstream rank detection
-    // (`rrqr_nullspace_basis`) decides HOW MANY parametric directions the smooth
-    // genuinely spans by testing the pivoted magnitudes of `M` against an
-    // essentially absolute floor `α·ε·max(k,q)` (the `max(|R₀₀|, 1)` reference
-    // clamps to 1 whenever the cross is sub-unit). With a RAW constraint column
-    // that floor is scale-wrong: the all-ones intercept has norm √n, so `M`
-    // carries a √n factor while the tolerance is referenced to 1. For a
-    // kernel/radial smooth whose realized design is already (numerically)
-    // orthogonal to the constant, `‖Bᵀ1‖` is pure floating-point roundoff
-    // (~ε·‖B‖·√n); the √n inflation lands it right at the floor, so a rigid
-    // rotation of the covariates — which only perturbs that roundoff — flips the
-    // detected rank between 0 and 1. A spurious rank 1 then removes an ARBITRARY
-    // real smooth direction (the pivot of a noise vector), and the fitted
-    // surface, its EDF, and the REML-selected λ all drift under rotation
-    // (gam#1818). Measuring the design's overlap with UNIT constraint directions
-    // turns the test into a genuine rotation-invariant cosine: a real overlap is
-    // O(1) and always detected, while roundoff-level overlap stays consistently
-    // below the floor (rank 0). Column scaling of `C` leaves `null(Mᵀ)` — hence
-    // the constrained-design span and the emitted transform — unchanged wherever
-    // the rank is unchanged; it only removes the roundoff-driven rank flip.
-    let normalized_constraint = unit_normalize_constraint_columns(constraint_matrix, weights);
-    let (constraint_cross, gram) =
-        design_cross_and_gram(design, normalized_constraint.view(), weights)?;
-    orthogonality_transform_from_cross_and_gram(&constraint_cross, &gram)
-}
-
-/// Scale each column of a constraint block to unit L2 norm under the inner
-/// product used to form the identifiability cross — the `weights`-weighted
-/// product when `Some`, the plain product otherwise. A column that is already
-/// numerically zero (norm 0 or non-finite) is left untouched: its cross entries
-/// are zero regardless, so it contributes no rank. The returned owned copy is
-/// used only to build the cross; the emitted transform and the realized
-/// constrained design are unaffected (column scaling of `C` preserves
-/// `null(Mᵀ)`).
-fn unit_normalize_constraint_columns(
-    constraint_matrix: ArrayView2<'_, f64>,
-    weights: Option<ArrayView1<'_, f64>>,
-) -> Array2<f64> {
-    let mut c = constraint_matrix.to_owned();
-    let (n, q) = c.dim();
-    for col in 0..q {
-        let mut norm_sq = 0.0_f64;
-        for row in 0..n {
-            let v = c[[row, col]];
-            let w = weights.map_or(1.0, |ws| ws[row]);
-            norm_sq += w * v * v;
-        }
-        let norm = norm_sq.sqrt();
+    // The number of directions that go is the rank of `BᵀC` against a floor that is absolute for
+    // a small cross product. With constraint columns of unit length that rank is a statement
+    // about cosines. A raw column of ones has length √n, which lifts the rounding of a design
+    // already orthogonal to it up to the floor, and a rotation of the covariates then deleted a
+    // direction or did not (#1818).
+    let mut constraint = constraint_matrix.to_owned();
+    for mut column in constraint.columns_mut() {
+        let norm = column.dot(&column).sqrt();
         if norm > 0.0 && norm.is_finite() {
-            let inv = 1.0 / norm;
-            for row in 0..n {
-                c[[row, col]] *= inv;
-            }
+            column /= norm;
         }
     }
-    c
+    let (constraint_cross, gram) = design_cross_and_gram(design, constraint.view())?;
+    orthogonality_transform_from_cross_and_gram(&constraint_cross, &gram)
 }
 
 #[cfg(test)]
@@ -3397,10 +2801,27 @@ mod containment_tests {
         DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(m))
     }
 
-    /// A design whose span CONTAINS the constant keeps its constraint block
-    /// verbatim — the shipped transform is right for it and must not move.
+    fn projector(constraint: &Array2<f64>) -> FixedRowSpaceProjector {
+        FixedRowSpaceProjector::from_constraint_block(constraint.view()).expect("projector")
+    }
+
+    fn spans(basis: &Array2<f64>, constraint: &Array2<f64>) -> bool {
+        projector(constraint).is_spanned_by(&dense(basis.clone())).expect("containment")
+    }
+
+    /// The frame `T` a smooth keeps when `constraint` is projected out of its rows, and its
+    /// block `X·T − C·R`.
+    fn residualized(basis: &Array2<f64>, constraint: &Array2<f64>) -> (Array2<f64>, Array2<f64>) {
+        let projector = projector(constraint);
+        let gram = projector.complement_gram(&dense(basis.clone())).expect("residual Gram");
+        let frame = positive_spectral_frame_from_gram(&gram).expect("frame");
+        let kept = basis.dot(&frame);
+        let correction = projector.row_space_correction(&dense(kept.clone())).expect("correction");
+        (frame, kept - constraint.dot(&correction))
+    }
+
     #[test]
-    fn a_span_that_contains_the_constant_keeps_the_whole_constraint_block() {
+    fn a_polynomial_basis_spans_the_constant() {
         let n = 40usize;
         let mut basis = Array2::<f64>::zeros((n, 3));
         for i in 0..n {
@@ -3410,24 +2831,14 @@ mod containment_tests {
             basis[[i, 2]] = x * x;
         }
         let intercept = Array2::<f64>::ones((n, 1));
-        let contained =
-            contained_constraint_directions(&dense(basis), intercept.view(), None).expect("test");
-        assert_eq!(
-            contained.dim(),
-            (n, 1),
-            "the constant IS in this span, so the whole block is contained"
-        );
-        assert!(
-            contained.iter().all(|&v| (v - 1.0).abs() < 1e-14),
-            "an all-contained block must come back verbatim, not rotated"
-        );
+        assert!(spans(&basis, &intercept), "the constant is the first column");
     }
 
     /// A design that merely CORRELATES with the constant contributes nothing to
     /// residualize against — deleting a coefficient direction there removes a
     /// function the parametric block does not carry.
     #[test]
-    fn a_span_that_only_correlates_with_the_constant_contains_nothing() {
+    fn a_basis_that_only_correlates_with_the_constant_does_not_span_it() {
         let n = 40usize;
         // Two strictly positive, non-constant columns: heavily correlated with
         // the constant (cosines ~0.99) and containing it in neither.
@@ -3438,12 +2849,8 @@ mod containment_tests {
             basis[[i, 1]] = (-0.9 * x).exp();
         }
         let intercept = Array2::<f64>::ones((n, 1));
-        let contained =
-            contained_constraint_directions(&dense(basis.clone()), intercept.view(), None)
-                .expect("test");
-        assert_eq!(
-            contained.ncols(),
-            0,
+        assert!(
+            !spans(&basis, &intercept),
             "a merely-correlated constant is not contained and licenses no deletion"
         );
         // And the correlation really is high, so this is not passing by the
@@ -3466,11 +2873,10 @@ mod containment_tests {
         );
     }
 
-    /// A block with one contained direction and one merely-correlated one keeps
-    /// exactly the contained one, and it comes back orthogonal to nothing in
-    /// particular — only its span matters downstream.
+    /// One direction of the block outside the span is enough: deleting for it would lose a
+    /// function no other term has.
     #[test]
-    fn a_mixed_block_keeps_exactly_the_contained_direction() {
+    fn a_block_with_one_direction_outside_the_span_is_not_spanned() {
         let n = 40usize;
         let mut basis = Array2::<f64>::zeros((n, 2));
         for i in 0..n {
@@ -3484,25 +2890,10 @@ mod containment_tests {
             block[[i, 0]] = 1.0;
             block[[i, 1]] = x;
         }
-        let contained =
-            contained_constraint_directions(&dense(basis), block.view(), None).expect("test");
-        assert_eq!(
-            contained.ncols(),
-            1,
-            "one of the two block directions is in the span and the other is not"
-        );
-        // The kept direction must BE the constant, up to scale and sign.
-        let column = contained.column(0).to_owned();
-        let first = column[0];
-        assert!(
-            first.abs() > 1e-8,
-            "the kept direction must be non-degenerate"
-        );
-        assert!(
-            column.iter().all(|&v| (v / first - 1.0).abs() < 1e-8),
-            "the kept direction must be the constant, got {column:?}"
-        );
+        assert!(spans(&basis, &block.slice(s![.., ..1]).to_owned()), "the constant is in the span");
+        assert!(!spans(&basis, &block), "the straight line is not");
     }
+
     /// The span-preserving construction, on the fixture that made the deletion
     /// wrong: two decaying exponentials that CORRELATE with the constant.
     ///
@@ -3524,17 +2915,12 @@ mod containment_tests {
             basis[[i, 1]] = (-0.9 * x).exp();
         }
         let intercept = Array2::<f64>::ones((n, 1));
-        let plan =
-            parametric_residualization_for_design(&dense(basis.clone()), intercept.view(), None)
-                .expect("test");
+        let (frame, realized) = residualized(&basis, &intercept);
         assert_eq!(
-            plan.coefficient_transform.ncols(),
+            frame.ncols(),
             2,
             "a non-contained constraint costs no coefficient direction"
         );
-        assert_eq!(plan.row_space_correction.dim(), (1, 2));
-        let realized =
-            basis.dot(&plan.coefficient_transform) - intercept.dot(&plan.row_space_correction);
         let cross = realized.t().dot(&intercept);
         let relative = cross.iter().map(|v| v * v).sum::<f64>().sqrt()
             / (realized.iter().map(|v| v * v).sum::<f64>().sqrt()
@@ -3597,7 +2983,7 @@ mod containment_tests {
         );
         // The negative control: the deletion this replaces LOSES span here.
         let deletion =
-            orthogonality_transform_for_design(&dense(basis.clone()), intercept.view(), None)
+            orthogonality_transform_for_design(&dense(basis.clone()), intercept.view())
                 .expect("test");
         assert_eq!(
             deletion.ncols(),
@@ -3632,18 +3018,14 @@ mod containment_tests {
             basis[[i, 2]] = x * x;
         }
         let intercept = Array2::<f64>::ones((n, 1));
-        let plan =
-            parametric_residualization_for_design(&dense(basis.clone()), intercept.view(), None)
-                .expect("test");
+        let (frame, realized) = residualized(&basis, &intercept);
         assert_eq!(
-            plan.coefficient_transform.ncols(),
+            frame.ncols(),
             2,
             "the constant IS in this span, so the rank test drops exactly one direction"
         );
-        let realized =
-            basis.dot(&plan.coefficient_transform) - intercept.dot(&plan.row_space_correction);
         let deletion =
-            orthogonality_transform_for_design(&dense(basis.clone()), intercept.view(), None)
+            orthogonality_transform_for_design(&dense(basis.clone()), intercept.view())
                 .expect("test");
         let deleted = basis.dot(&deletion);
         assert_eq!(deleted.ncols(), realized.ncols());
@@ -3678,8 +3060,6 @@ mod containment_tests {
             reproduces(&deleted, &realized) < 1.0e-12,
             "the residualization's span must be inside the deletion's"
         );
-        // And the correction is genuinely inert here: with the constant in the
-        // span, the spectral frame already produced a block orthogonal to it.
         let cross = realized.t().dot(&intercept);
         let relative = cross.iter().map(|v| v * v).sum::<f64>().sqrt()
             / (realized.iter().map(|v| v * v).sum::<f64>().sqrt()
@@ -3745,12 +3125,9 @@ mod containment_tests {
         let (penalty_evals, _) = FaerEigh::eigh(&penalty, Side::Lower).expect("penalty");
         let penalty_top = penalty_evals.iter().cloned().fold(0.0_f64, f64::max);
 
-        let residualized =
-            parametric_residualization_for_design(&dense(basis.clone()), intercept.view(), None)
-                .expect("residualize")
-                .coefficient_transform;
+        let (residualized, _) = residualized(&basis, &intercept);
         let deleted =
-            orthogonality_transform_for_design(&dense(basis.clone()), intercept.view(), None)
+            orthogonality_transform_for_design(&dense(basis.clone()), intercept.view())
                 .expect("delete");
         for (arm, transform) in [("residualize", &residualized), ("delete", &deleted)] {
             let m = transform.ncols();

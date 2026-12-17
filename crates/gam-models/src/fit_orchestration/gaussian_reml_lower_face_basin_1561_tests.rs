@@ -26,7 +26,7 @@
 //! `#[cfg(test)] mod ...;`, so this file is test-only.
 #![cfg(test)]
 
-use super::entry::fit_from_formula;
+use super::fit_from_formula;
 use super::request::{FitConfig, FitResult, StandardFitResult};
 use csv::StringRecord;
 use gam_data::encode_recordswith_inferred_schema;

@@ -142,4 +142,3 @@ pub fn init_logging_at(level: LevelFilter) {
     // dispatch site lazily checks for device support.
     gam_gpu::log_backend_inventory_once();
 }
-

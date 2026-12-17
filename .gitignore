@@ -16,7 +16,6 @@ __pycache__/
 .pytest_cache/
 .cache/
 .venv*/
-/.github/codebase-city-preview/node_modules/
 
 # Machine and agent state
 .DS_Store

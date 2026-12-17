@@ -87,15 +87,10 @@ PLANS: dict[str, Plan] = {
         Plan(
             name="quick",
             description=(
-                "every family x every null structure at n=200, except that the "
-                "ti null runs for Gaussian only; 100 reps, gamfit and pyGAM "
-                "(committed baseline behind docs/pvalues.md)"
+                "every family x every null structure at n=200; 100 reps, gamfit "
+                "and pyGAM (committed baseline behind docs/pvalues.md)"
             ),
-            # smooth_significance on an s + s + ti model takes minutes per fit,
-            # about ten times any other cell, so one ti cell stands in for the
-            # five here. The nightly plan runs all of them.
-            cells=tuple(c for c in _grid(FAMILIES, (200,), NULLS) if c.null != "ti")
-            + (Cell("gaussian", 200, "ti"),),
+            cells=_grid(FAMILIES, (200,), NULLS),
             reps=100,
             chunk=10,
             timeout_s=3_600.0,
