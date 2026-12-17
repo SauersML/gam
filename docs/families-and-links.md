@@ -208,7 +208,9 @@ location-scale or survival models have not been measured.
 
 `offset=` names a column added to the linear predictor. `weights=` names a column
 of non-negative row weights. For a binomial or Poisson response a weight of 2 means
-the row was seen twice; for a Gaussian response it means half the variance.
+the row was seen twice; for a Gaussian response it means half the variance. With
+`noise_formula=` it means the row was seen twice whatever the response, because the
+noise then has terms of its own.
 
 ```python
 exposure = rng.uniform(0.5, 2, n)

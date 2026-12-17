@@ -41,6 +41,11 @@ gam fit train.csv 'y ~ s(x)' --predict-noise 's(x)' --out model.gam
 A **binomial** response says little about scale, so its noise formula has to be
 linear and name at least one covariate, such as `noise_formula="x"`.
 
+A **weight** of 2 in `weights=` means the row was seen twice. It does not narrow the
+row's own interval. If you know that some rows are measured more precisely, say so in
+the noise: for a Gaussian response, `noise_offset=` names a column that holds
+`-0.5 * log(precision)`.
+
 For **survival** data:
 
 ```python
