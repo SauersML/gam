@@ -99,7 +99,7 @@ fn a_difference_of_comparable_scores_does_not_depend_on_units() {
 /// response in units of `1/c`.
 #[test]
 fn a_fit_that_explains_more_scores_better_where_the_scale_is_estimated() {
-    for family in ["gamma", "inverse-gaussian", "tweedie"] {
+    for family in ["gamma", "inverse-gaussian(log)", "tweedie(1.5)"] {
         let scored = |formula: &str, unit: f64| {
             score(&fit_family(family, formula, 1.0, |y| unit * y.exp()))
         };
