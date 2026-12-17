@@ -1892,7 +1892,7 @@ pub struct SpatialPsiDerivative {
     pub global_range: Range<usize>,
     pub total_p: usize,
     pub x_psi_local: Array2<f64>,
-    pub s_psi_components_local: Vec<Array2<f64>>,
+    pub s_psi_components_local: Vec<crate::basis::PenaltyPsiDerivative>,
     pub x_psi_psi_local: Array2<f64>,
     pub s_psi_psi_components_local: Vec<Array2<f64>>,
     pub aniso_group_id: Option<usize>,

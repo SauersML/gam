@@ -31,6 +31,11 @@ in `covariance_source`. For a band that covers a whole curve at once, see
 narrow where the curve is flat: see
 [Shape constraints](formulas.md#shape-constrained-smooths).
 
+`predict` refuses every row when the data hardly determine the mean of one training
+row, because no posterior mean can be computed then. This happens in nearly separated
+yes/no models, and in others when one row lies far out. The fit and its summary still
+work. In a nearly separated model, fewer columns or more events help.
+
 ## Conformal intervals
 
 A conformal band covers a new observation at the stated rate even if the model is

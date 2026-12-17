@@ -4798,18 +4798,14 @@ fn multinomial_family_names_are_one_predicate() {
         assert!(is_multinomial_family_name(name), "{name}");
     }
     for name in ["multinomial", "multinomial-logit", "categorical", "softmax"] {
-        assert!(
-            scalar_family_from_name(name, FamilyNuisanceOverrides::default()).is_err(),
-            "{name}"
-        );
+        assert!(scalar_family_from_name(name, None).is_err(), "{name}");
     }
     for name in ["binomial", "gaussian", "auto"] {
         assert!(!is_multinomial_family_name(name), "{name}");
     }
     for name in ["categorical", "softmax", "ordinal"] {
         assert!(!is_multinomial_family_name(name), "{name}");
-        let error = scalar_family_from_name(name, FamilyNuisanceOverrides::default())
-            .expect_err("no family of this name");
+        let error = scalar_family_from_name(name, None).expect_err("no family of this name");
         let expected = format!("unknown family '{name}'; expected auto, multinomial, or one of");
         assert!(error.contains(&expected), "{error}");
     }

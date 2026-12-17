@@ -1175,7 +1175,9 @@ pub(crate) fn materialize_owned_terminal_unpenalized_hessian<
     // Hessian workspace nor per-block working sets", even though the recompute
     // it needs consumes only states. Working sets remain required for the
     // uncoupled block-diagonal assembly below.
-    if specs.len() > 1 && !family.likelihood_blocks_uncoupled() {
+    // A single block behind an armed Jeffreys prior ends the same way, with neither.
+    let coupled = specs.len() > 1 && !family.likelihood_blocks_uncoupled();
+    if coupled || working_sets.is_none() {
         // A coupled likelihood's joint Hessian carries cross-block curvature that
         // the block-diagonal per-block working sets omit, so those working sets
         // are not an admissible source here. Exact-Newton families whose mode
@@ -1197,6 +1199,8 @@ pub(crate) fn materialize_owned_terminal_unpenalized_hessian<
         {
             return Ok(hessian);
         }
+    }
+    if coupled {
         return Err(CustomFamilyError::trial_point(format!(
             "{context}: a coupled {}-block likelihood cannot derive its joint Hessian from block working sets, and the family exposes no exact joint Hessian to recompute at the certified mode{}",
             specs.len(),
@@ -1363,6 +1367,9 @@ pub(crate) struct LikelihoodQuadratic {
     pub(crate) mode: Array1<f64>,
     pub(crate) gram: Array2<f64>,
     pub(crate) response: Array1<f64>,
+    /// The curvature the criterion reads, where the family has another for it
+    /// ([`CustomFamily::criterion_curvature_family`]).
+    pub(crate) criterion_gram: Option<Array2<f64>>,
 }
 
 /// Whether a certified unarmed mode's Laplace posterior is improper on the
@@ -1701,9 +1708,20 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
         .iter()
         .map(|spec| spec.design.ncols())
         .collect::<Vec<_>>();
+    let criterion_gram = match family.criterion_curvature_family() {
+        Some(criterion) => exact_newton_joint_hessian_symmetrized(
+            &criterion,
+            states,
+            specs,
+            p,
+            "the criterion's curvature at the mode",
+        )?,
+        None => None,
+    };
     let quadratic = |likelihood_score: &Array1<f64>| LikelihoodQuadratic {
         mode: mode.clone(),
         gram: gram.clone(),
+        criterion_gram: criterion_gram.clone(),
         response: gram.dot(&mode) + likelihood_score + &jeffreys_gradient,
     };
     let mut improper_posterior = None;
@@ -2203,6 +2221,8 @@ pub struct SmoothingCorrected {
     /// `J·V_θ·Jᵀ` with `J = ∂β̂/∂θ` beside an averaged `correction`, for the corrected degrees of
     /// freedom.
     pub first_order: Option<Array2<f64>>,
+    /// See [`gam_solve::model_types::FitArtifacts::criterion_correction_trace`].
+    pub criterion_trace: Option<f64>,
     /// `Σ + correction`, truncated to the constraints of a constrained fit.
     pub covariance: Array2<f64>,
 }
@@ -2287,8 +2307,8 @@ impl OuterOptimum<'_> {
 ///
 /// Every strength is averaged over, with the others and `ψ` at their optimum
 /// ([`gam_solve::strength_average`]). A strength without an average, and `ψ`, keep their part of
-/// the first-order correction `J·V_θ·Jᵀ`, `J = −Σ·∂_θ∇_βF` (#2346). So does every strength of a fit
-/// whose draws meet a constraint
+/// the first-order correction `J·V_θ·Jᵀ`, `J = −Σ·∂_θ∇_βF` (#2346). So do the strengths of
+/// constrained coefficients where a draw meets a constraint
 /// ([`gam_solve::constrained_posterior::ConstrainedPosteriorGeometry::averaged_correction`]).
 ///
 /// `Σ` is always the inverse of the penalized Hessian, which a constrained fit's reported
@@ -2304,7 +2324,7 @@ pub(crate) fn smoothing_corrected(
     CustomFamilyError,
 > {
     use gam_solve::model_types::{SmoothingCorrectionAbsence, SmoothingCorrectionMethod};
-    use gam_solve::strength_average::{NoiseVariance, QuadraticFit};
+    use gam_solve::strength_average::{NoiseVariance, QuadraticFit, Walls};
 
     let posterior = geometry.constrained_posterior.as_ref();
     let ambient = match posterior.map(|posterior| posterior.unconstrained_center()) {
@@ -2319,7 +2339,7 @@ pub(crate) fn smoothing_corrected(
             ));
         }
     };
-    let LikelihoodQuadratic { mode, gram, response } = likelihood.ok_or_else(|| {
+    let LikelihoodQuadratic { mode, gram, response, criterion_gram } = likelihood.ok_or_else(|| {
         CustomFamilyError::trial_point("a covariance came without the likelihood at its mode")
     })?;
     let (strengths, penalties) = outer.penalties()?;
@@ -2360,6 +2380,16 @@ pub(crate) fn smoothing_corrected(
     let slopes = -ambient.dot(&scores);
     let mut first_order = slopes.dot(&theta_covariance).dot(&slopes.t());
     symmetrize_dense_in_place(&mut first_order);
+    let criterion_trace = criterion_gram
+        .map(|gram| {
+            gam_solve::inference::information_criteria::wps_correction_term(
+                gram.view(),
+                first_order.view(),
+                1.0,
+            )
+        })
+        .transpose()
+        .map_err(|error| CustomFamilyError::trial_point(error.to_string()))?;
 
     // `V_θ = Var(ρ | ψ) + Var(ψ, with ρ following)`. The average takes the place of the first.
     let mut rho_covariance = theta_covariance.slice(s![..count, ..count]).to_owned();
@@ -2382,7 +2412,7 @@ pub(crate) fn smoothing_corrected(
         let shifts = slopes.dot(&deviations);
         own = shifts.dot(&shifts.t());
     }
-    let average = || {
+    let average = |walls: Option<&Walls>| {
         QuadraticFit {
             gram: &gram,
             response: &response,
@@ -2390,20 +2420,15 @@ pub(crate) fn smoothing_corrected(
             strengths: &strengths,
             noise: NoiseVariance::Known(1.0),
         }
-        .averaged_correction(&ambient, &rho_covariance)
-        .map(|averaged| averaged.map(|averaged| averaged.matrix))
+        .averaged_correction(&ambient, &rho_covariance, &slopes, walls)
     };
     let averaged = match posterior {
         Some(posterior) => posterior.averaged_correction(&ambient, average),
-        None => average(),
+        None => average(None),
     }
     .map_err(CustomFamilyError::trial_point)?;
     let (mut correction, method, first_order) = match averaged {
-        Some(averaged) if count > 0 => (
-            own + &averaged,
-            SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: count },
-            Some(first_order),
-        ),
+        Some(averaged) if count > 0 => (own + &averaged.matrix, averaged.method, Some(first_order)),
         _ => {
             let method = SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
                 active_rank: inverted.root.ncols(),
@@ -2426,6 +2451,7 @@ pub(crate) fn smoothing_corrected(
             correction,
             method,
             first_order,
+            criterion_trace,
             covariance,
         })
         .map_err(|detail| SmoothingCorrectionAbsence::ConstrainedTruncationRefused { detail }))

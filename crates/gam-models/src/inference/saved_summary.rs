@@ -840,13 +840,24 @@ pub fn saved_model_summary(model: &FittedModel) -> Result<SummaryPayload, Estima
     if constrained.is_some_and(|posterior| posterior.holds_the_mode()) {
         notes.push(HELD_BY_A_CONSTRAINT.to_string());
     }
-    let first_order = matches!(
-        fit.smoothing_correction_method(),
-        Some(gam_solve::model_types::SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace { .. })
-    );
+    use gam_solve::model_types::SmoothingCorrectionMethod;
+    let without_average = match fit.smoothing_correction_method() {
+        Some(SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace { .. }) => {
+            Some("the smoothing parameters".to_string())
+        }
+        Some(SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension, first_order })
+            if first_order > 0 =>
+        {
+            Some(format!("{first_order} of {rho_dimension} smoothing parameters"))
+        }
+        _ => None,
+    };
     // Without noise the intervals have no width.
-    if first_order && !fit.lambdas.is_empty() && scale != Some(0.0) {
-        notes.push(gam_solve::strength_average::FIRST_ORDER_ONLY.to_string());
+    if let Some(which) = without_average.filter(|_| !fit.lambdas.is_empty() && scale != Some(0.0)) {
+        notes.push(format!(
+            "The intervals have only the first-order correction for {which}. It leaves out every \
+             smoothing parameter at its limit, so they may be too narrow."
+        ));
     }
     Ok(SummaryPayload {
         formula: model.payload().formula.clone(),
