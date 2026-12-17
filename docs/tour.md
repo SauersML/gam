@@ -9,8 +9,8 @@ No block sets a smoothing parameter, a number of splines or a search
 grid. REML/LAML chooses every smoothing parameter in one optimization,
 and the printed effective degrees of freedom (edf) show what it chose.
 
-A default `s(x)` sizes its own basis, growing it until the fit's adequacy
-test passes; see
+A default `s(x)` chooses its own size: larger ones are compared on the fit in
+hand, and the model is fitted again at the one that wins; see
 [Choosing `k`](formulas.md#choosing-k).
 
 ## Wages: smooths, a factor and model comparison

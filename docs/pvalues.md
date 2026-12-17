@@ -27,10 +27,10 @@ for row in model.summary().basis_checks:
   likelihood ratio averaged over the possible sizes of the effect. It does not depend
   on how strongly the term itself was smoothed. A Wald test on the fitted curve does,
   and is badly calibrated when the curve has been shrunk to nothing.
-- **The other terms** do not matter either, neither their curves nor how strongly they
-  were smoothed. The price is some power: whatever the term shares with the others
-  counts for neither, so a real effect needs more rows when the other terms have many
-  coefficients.
+- **The other terms** hardly matter. Their smooth parts are taken out completely, however
+  strongly they were smoothed. Only the roughest bends of a smooth that has grown beyond
+  its starting size keep the strength the fit gave them, so that such a smooth does not
+  cost the test its power. Whatever the term shares with the others counts for neither.
 - **A covariate that is constant within groups** is judged against the variation
   between the groups. With few groups its p-value can be too small. In 3,000 simulated
   datasets of 100 rows without an effect, 7.7% of the p-values of such a smooth were
