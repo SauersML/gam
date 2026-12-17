@@ -1963,6 +1963,38 @@ mod tests {
         }
     }
 
+    /// One evaluation of `s(x, k = 40, shape = convex)` on 400 simulated rows. The full sweeps
+    /// grow once before they contract, and the Newton steps taken there end short of the fixed point.
+    /// EP goes on with its sweeps, and `L` is the same under either damping rule.
+    #[test]
+    fn ep_goes_on_where_its_newton_steps_end() {
+        #[derive(serde::Deserialize)]
+        struct Capture {
+            precision: Vec<Vec<f64>>,
+            gradient: Vec<f64>,
+            rows: Vec<Vec<f64>>,
+            slack: Vec<f64>,
+            beta: Vec<f64>,
+        }
+        let capture: Capture = serde_json::from_str(include_str!("../constrained_posterior_convex_start.json"))
+            .expect("the capture parses");
+        let beta = Array1::from(capture.beta);
+        let matrix = |rows: &[Vec<f64>]| Array2::from_shape_fn((rows.len(), beta.len()), |(i, j)| rows[i][j]);
+        let rows = matrix(&capture.rows);
+        let bounds = rows.dot(&beta) - Array1::from(capture.slack);
+        let gradient = Array1::from(capture.gradient);
+        let precision = matrix(&capture.precision);
+        let [recovering, halving] = [&RecoveringDamping as &dyn EpDampingRule, &HalveOnlyDamping].map(|rule| {
+            let term = ConeLaplace::evaluate_with_damping(&rows, &bounds, &beta, &gradient, &precision, rule)
+                .unwrap_or_else(|refusal| panic!("EP converges: {refusal}"));
+            (term.value(), term.value_band())
+        });
+        assert!(
+            (recovering.0 - halving.0).abs() <= recovering.1 + halving.1,
+            "L {recovering:?} against {halving:?}, each with its band"
+        );
+    }
+
     /// Correlated rows on which a Newton step and the sweeps after it undo each other: EP must end,
     /// with a term or a refusal. The mode is zero, so the bounds are the slacks negated.
     #[test]
