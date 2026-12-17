@@ -62,27 +62,32 @@ mod n_block_realization_refusal_2953_tests {
         )
         .expect("n-block cache");
         let theta0 = joint_setup.theta0();
-        cache.ensure_theta(&theta0).expect("the seed realizes");
+        let moved = |by: f64| {
+            let mut theta = theta0.clone();
+            for axis in 0..joint_setup.log_kappa_dims_per_term()[0] {
+                theta[joint_setup.rho_dim() + axis] += by;
+            }
+            theta
+        };
+        // The first rebuild leaves the realizer its own copy of the term, with the centers in it.
+        cache.ensure_theta(&moved(0.25)).expect("another length scale realizes");
 
         // The first derivatives of a radial kernel are zero at its center. With every
         // center of the mean term on one point the rebuild has no tension block, the
         // cached one has no matrix at the trial, and the realizer refuses it.
-        let SmoothBasisSpec::Matern { spec: frozen, .. } =
-            &mut cache.realizers[0].spec.smooth_terms[0].basis
+        let kept = cache.realizers[0].spatial_realization_geometry[0].as_mut();
+        let Some(SmoothBasisSpec::Matern { spec: kept, .. }) = kept.map(|term| &mut term.basis)
         else {
-            panic!("the mean term is a Matérn smooth");
+            panic!("the realizer keeps a copy of the Matérn term");
         };
-        let CenterStrategy::UserProvided(centers) = &mut frozen.center_strategy else {
-            panic!("a frozen term keeps its centers");
+        let CenterStrategy::UserProvided(centers) = &mut kept.center_strategy else {
+            panic!("the copy has its centers");
         };
         let point = centers.row(0).to_owned();
         for mut center in centers.rows_mut() {
             center.assign(&point);
         }
-        let mut trial = theta0.clone();
-        for axis in 0..joint_setup.log_kappa_dims_per_term()[0] {
-            trial[joint_setup.rho_dim() + axis] += 0.5;
-        }
+        let trial = moved(0.5);
         let error = cache.ensure_theta(&trial).expect_err("the trial must not realize");
         assert!(
             matches!(

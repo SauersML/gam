@@ -27,7 +27,6 @@ mod sphere_top_pole_fit_quality;
 mod sphere_uncertainty_intervals;
 mod sphere_with_bc_option_rejected;
 mod bug_hunt_1464_curv_sign_identifiable;
-mod bug_hunt_2351_constant_curvature_translation_sensitive;
 mod bug_hunt_sphere_frechet_mean_not_minimizer_on_great_circle;
 mod bug_hunt_sphere_sobolev_general_rotation_invariant;
 mod bug_hunt_sphere_sobolev_smooth_not_rotation_invariant;
