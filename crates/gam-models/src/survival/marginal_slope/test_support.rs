@@ -65,8 +65,8 @@ impl SurvivalMarginalSlopeFamily {
         beta_w: Option<&Array1<f64>>,
     ) -> Result<f64, String> {
         let law = CalibrationLaw::declared(self.flex_law_grid(Some(row))?);
-        let (_, tail_a, _) = self.flex_index(b, beta_h, beta_w)?.tail(law, a, -1.0)?;
-        Ok(tail_a.abs())
+        let [log_tail, by_a, ..] = self.flex_index(b, beta_h, beta_w)?.log_tail(law, a, -1.0)?;
+        Ok(by_a.abs() * log_tail.exp())
     }
 
     /// The derivatives of a flexible row through order `ORDER` at the block states.

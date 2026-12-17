@@ -8,6 +8,9 @@
 
 use super::*;
 use crate::bms::deviation_runtime::LocalPolynomial;
+use crate::latent_anchor::{
+    LogTailResidual, anchor_residual_rounding, smaller_tail_log_target, solve_log_tail_root,
+};
 
 /// The coefficients of a deviation's polynomial, whose degree is five at most.
 const TERMS: usize = 6;
@@ -75,6 +78,30 @@ impl SurvivalMarginalSlopeFamily {
     }
 }
 
+/// `exp(log_unit)·sums`, a sum of terms in the unit of its largest one, so that nothing underflows
+/// with the sum.
+#[derive(Clone, Copy)]
+struct ScaledSum {
+    log_unit: f64,
+    sums: [f64; 4],
+}
+
+impl ScaledSum {
+    const ZERO: Self = Self { log_unit: f64::NEG_INFINITY, sums: [0.0; 4] };
+
+    fn add(&mut self, mut other: Self) {
+        if other.log_unit > self.log_unit {
+            std::mem::swap(self, &mut other);
+        }
+        if other.log_unit != f64::NEG_INFINITY {
+            let scale = (other.log_unit - self.log_unit).exp();
+            for (sum, term) in self.sums.iter_mut().zip(other.sums) {
+                *sum += scale * term;
+            }
+        }
+    }
+}
+
 impl FlexIndex<'_> {
     /// Both deviations' polynomials at the score `z`.
     fn spans(&self, a: f64, z: f64) -> Result<(Span, Span), String> {
@@ -85,22 +112,24 @@ impl FlexIndex<'_> {
         Ok((span(self.warp, z)?, span(self.link, a + self.slope * z)?))
     }
 
-    /// `[η, χ, ∂χ/∂a]` at the score `z`.
-    fn on_spans(&self, a: f64, z: f64, warp: &Span, link: &Span) -> [f64; 3] {
+    /// `[η, η_a, η_b, η_aa]` at the score `z`.
+    fn on_spans(&self, a: f64, z: f64, warp: &Span, link: &Span) -> [f64; 4] {
         let u = a + self.slope * z;
-        let w = about(link, u);
+        let (h, w) = (about(warp, z)[0], about(link, u));
+        let chi = self.scale * (1.0 + w[1]);
         [
-            self.scale * (u + self.slope * about(warp, z)[0] + w[0]),
-            self.scale * (1.0 + w[1]),
+            self.scale * (u + self.slope * h + w[0]),
+            chi,
+            z * chi + self.scale * h,
             self.scale * 2.0 * w[2],
         ]
     }
 
-    /// `(η, χ)` at the score `z`.
-    pub(crate) fn at(&self, a: f64, z: f64) -> Result<(f64, f64), String> {
+    /// `[η, η_a, η_b]` at the score `z`.
+    pub(crate) fn at(&self, a: f64, z: f64) -> Result<[f64; 3], String> {
         let (warp, link) = self.spans(a, z)?;
-        let [eta, chi, _] = self.on_spans(a, z, &warp, &link);
-        Ok((eta, chi))
+        let [eta, eta_a, eta_b, _] = self.on_spans(a, z, &warp, &link);
+        Ok([eta, eta_a, eta_b])
     }
 
     /// `η` as a polynomial in `t`, `z = mean + sd·t`, on the spans `warp` and `link`.
@@ -179,31 +208,79 @@ impl FlexIndex<'_> {
         }
     }
 
-    /// `T = E[Φ(sign·η(Z))]` at the intercept `a` with `T′` and `T″`: the marginal failure for
-    /// `sign = 1` and the marginal survival for `sign = −1`. Every term is a positive probability,
-    /// so nothing subtracts probabilities near one, and nothing subtracts the calibration's target.
-    pub(crate) fn tail(
+    /// `[ln T, T_a/T, T_aa/T, T_b/T]` of `T = E[Φ(sign·η(Z))]` at the intercept `a`: the marginal
+    /// failure for `sign = 1` and the marginal survival for `sign = −1`. Every term is a positive
+    /// probability, so nothing subtracts probabilities near one.
+    pub(crate) fn log_tail(
         &self,
         law: CalibrationLaw<'_>,
         a: f64,
         sign: f64,
-    ) -> Result<(f64, f64, f64), String> {
-        let mut total = [0.0; 3];
+    ) -> Result<[f64; 4], String> {
+        let mut total = ScaledSum::ZERO;
         self.for_each_piece(law, a, sign, |piece| {
-            let mut sums = [0.0; 3];
+            let mut sum = ScaledSum::ZERO;
             for &(z, log_weight) in piece.nodes {
-                let [eta, chi, bend] = self.on_spans(a, z, &piece.warp, &piece.link);
+                let [eta, eta_a, eta_b, eta_aa] = self.on_spans(a, z, &piece.warp, &piece.link);
                 let (log_probability, mills) = signed_probit_logcdf_and_mills_ratio(sign * eta);
-                let mass = (log_weight + log_probability).exp();
-                let density = sign * mass * mills;
-                sums[0] += mass;
-                sums[1] += density * chi;
-                sums[2] += density * (bend - eta * chi * chi);
+                let density = sign * mills;
+                let curvature = eta_aa - eta * eta_a * eta_a;
+                sum.add(ScaledSum {
+                    log_unit: log_weight + log_probability,
+                    sums: [1.0, density * eta_a, density * curvature, density * eta_b],
+                });
             }
-            for (total, sum) in total.iter_mut().zip(sums) {
-                *total += sum;
-            }
+            total.add(sum);
         })?;
-        Ok(total.into())
+        let [tail, slopes @ ..] = total.sums;
+        let log_tail = total.log_unit + tail.ln();
+        if log_tail.is_nan() {
+            return Err(format!(
+                "a flexible row's calibration is not a number at intercept {a:.6e} and slope {:.6e}",
+                self.slope
+            ));
+        }
+        let [by_a, by_aa, by_b] = slopes.map(|slope| slope / tail);
+        Ok([log_tail, by_a, by_aa, by_b])
+    }
+
+    /// The intercept `a` at which `E[Φ(η(Z))] = Φ(q)`, searched from `start`, and `T_a/T` there,
+    /// `T` the smaller of the two tails: `E[Φ(−η)] = Φ(−q)` where `q ≥ 0`, `E[Φ(η)] = Φ(q)`
+    /// otherwise. The residual is `ln T − ln Φ(−|q|)`, so the root is held to the relative accuracy
+    /// of a probability of any size, whatever `start` is.
+    pub(crate) fn solve(
+        &self,
+        law: CalibrationLaw<'_>,
+        q: f64,
+        start: f64,
+    ) -> Result<(f64, f64), String> {
+        let survival_side = q >= 0.0;
+        let sign = if survival_side { -1.0 } else { 1.0 };
+        let log_target = smaller_tail_log_target(q);
+        let rounding = anchor_residual_rounding(log_target, self.summed_terms(law));
+        // The last evaluation: the root is at most one step from it, short enough for the slope to
+        // follow to rounding.
+        let (mut last, mut slope, mut curvature) = (start, 0.0, 0.0);
+        let (a, _) = solve_log_tail_root(
+            start,
+            survival_side,
+            |a| {
+                let [log_tail, by_a, by_aa, _] = self.log_tail(law, a, sign)?;
+                (last, slope, curvature) = (a, by_a, by_aa - by_a * by_a);
+                let value = log_tail - log_target;
+                Ok(LogTailResidual { value, first: slope, second: curvature, rounding })
+            },
+            "a flexible row's intercept",
+            || format!("q={q}, slope={}", self.slope),
+        )?;
+        let rate = slope + curvature * (a - last);
+        if !(rate.is_finite() && rate * sign > 0.0) {
+            return Err(format!(
+                "a flexible row's calibration does not rise with its intercept: d ln T/da={rate:.3e} \
+                 at intercept {a:.6e} (q={q:.6e}, slope={:.6e})",
+                self.slope
+            ));
+        }
+        Ok((a, rate))
     }
 }

@@ -7110,7 +7110,7 @@ fn survival_intercept_root_does_not_follow_its_warm_seed_2971() {
     let beta_w = Array1::from_iter((0..w_dim).map(|k| 0.035 * (k as f64 + 0.7).cos()));
 
     let cold = make_family(None);
-    let (a_cold, density_cold) = cold
+    let (a_cold, rate_cold) = cold
         .solve_row_survival_intercept_with_slot(q1v, gv, Some(&beta_h), Some(&beta_w), None)
         .expect("cold survival intercept solve");
 
@@ -7130,7 +7130,7 @@ fn survival_intercept_root_does_not_follow_its_warm_seed_2971() {
     let cache = new_intercept_warm_start_cache(1);
     cache.store(0, SurvivalInterceptSlotKind::Exit, a_cold + 0.5, exit_key);
     let warm = make_family(Some(Arc::clone(&cache)));
-    let (a_warm, density_warm) = warm
+    let (a_warm, rate_warm) = warm
         .solve_row_survival_intercept_with_slot(
             q1v,
             gv,
@@ -7140,10 +7140,9 @@ fn survival_intercept_root_does_not_follow_its_warm_seed_2971() {
         )
         .expect("warm-seeded survival intercept solve");
 
-    // The log slope at the root is `|T′|/T`, from the returned density and the
-    // target tail `Φ(q₁)`; the resolution is the production certificate's.
+    // The resolution is the solve's own.
     let log_target = crate::probability::normal_logcdf(q1v);
-    let log_slope = density_cold / log_target.exp();
+    let log_slope = rate_cold.abs();
     let terms = score_runtime.breakpoints().len() + link_runtime.breakpoints().len() + 1;
     let rounding = crate::latent_anchor::anchor_residual_rounding(log_target, terms);
     let resolution = crate::latent_anchor::anchor_residual_resolution(a_cold, log_slope, rounding);
@@ -7151,8 +7150,7 @@ fn survival_intercept_root_does_not_follow_its_warm_seed_2971() {
     let gap = (a_warm - a_cold).abs();
     eprintln!(
         "survival intercept 2971: a_cold={a_cold:.15e} a_warm={a_warm:.15e} gap={gap:.3e} \
-         bound={bound:.3e} density_cold={density_cold:.6e} density_warm={density_warm:.6e} \
-         log_slope={log_slope:.6e}"
+         bound={bound:.3e} rate_cold={rate_cold:.6e} rate_warm={rate_warm:.6e}"
     );
     assert!(
         log_slope.is_finite() && log_slope > 0.0,

@@ -84,7 +84,7 @@ impl SurvivalMarginalSlopeFamily {
         let index = self.flex_index(slope, beta_h, beta_w)?;
         let mut probabilities = Vec::with_capacity(law.nodes.len());
         for &u in &law.nodes {
-            let (eta, _) = index.at(a, u)?;
+            let [eta, ..] = index.at(a, u)?;
             probabilities.push(crate::bms::estimated_latent_law::survival_tail_probability(q, eta));
         }
         let (residual, law_sd, scale) =
@@ -126,17 +126,17 @@ impl SurvivalMarginalSlopeFamily {
         let index = self.flex_index(slope, beta_h, beta_w).map_err(program)?;
         match *law {
             MovingLawRowLaw::Finite(ref law) => log_grid_anchor_probabilities(law, |u| {
-                index.at(a, u).map(|(eta, _)| -eta).map_err(program)
+                index.at(a, u).map(|[eta, ..]| -eta).map_err(program)
             }),
             MovingLawRowLaw::Gaussian { mean, sd } => {
                 let gaussian = CalibrationLaw::Gaussian { mean, sd };
-                let tail = |sign: f64| index.tail(gaussian, a, sign).map(|(tail, _, _)| tail);
+                let tail = |sign: f64| index.log_tail(gaussian, a, sign).map(|[tail, ..]| tail);
                 let (survival, failure) =
                     (tail(-1.0).map_err(program)?, tail(1.0).map_err(program)?);
                 Ok(if survival <= failure {
-                    (survival.ln(), (-survival).ln_1p())
+                    (survival, (-survival.exp()).ln_1p())
                 } else {
-                    ((-failure).ln_1p(), failure.ln())
+                    ((-failure.exp()).ln_1p(), failure)
                 })
             }
         }

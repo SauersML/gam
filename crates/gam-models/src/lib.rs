@@ -46,7 +46,6 @@ pub(crate) mod latent_anchor;
 pub(crate) mod latent_law_compression;
 pub(crate) mod location_scale_engine;
 pub mod marginal_slope_shared;
-pub mod monotone_root;
 pub mod multinomial;
 pub mod multinomial_predictive;
 pub(crate) mod multinomial_reml;

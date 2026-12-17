@@ -236,26 +236,17 @@ impl SurvivalMarginalSlopeFamily {
             beta_w,
             Some((row, SurvivalInterceptSlotKind::Entry)),
         )?;
-        let (a1, d1) = self.solve_row_survival_intercept_with_slot(
+        let (a1, rate1) = self.solve_row_survival_intercept_with_slot(
             q1,
             g,
             beta_h,
             beta_w,
             Some((row, SurvivalInterceptSlotKind::Exit)),
         )?;
-        if !d1.is_finite() || d1 <= 0.0 {
-            return Err(SurvivalMarginalSlopeError::NumericalFailure {
-                reason: format!(
-                    "survival marginal-slope row {row} produced non-positive density normalization D1={d1:.3e} (calibration derivative {:.3e})",
-                    d1
-                ),
-            }
-            .into());
-        }
         let index = self.flex_index(g, beta_h, beta_w)?;
         let z = self.observed_score_projection(row);
-        let (eta0, _) = index.at(a0, z)?;
-        let (eta1, chi1) = index.at(a1, z)?;
+        let [eta0, ..] = index.at(a0, z)?;
+        let [eta1, chi1, _] = index.at(a1, z)?;
         if !chi1.is_finite() || chi1 <= 0.0 {
             return Err(SurvivalMarginalSlopeError::NumericalFailure {
                 reason: format!(
@@ -271,13 +262,15 @@ impl SurvivalMarginalSlopeFamily {
         let (log_surv1, _) = signed_probit_logcdf_and_mills_ratio(-eta1);
         let log_phi_eta1 = -0.5 * (eta1 * eta1 + std::f64::consts::TAU.ln());
         let log_phi_q1 = -0.5 * (q1 * q1 + std::f64::consts::TAU.ln());
+        // The calibration's slope in the intercept, `|T_a| = |T_a/T|·T` with `T = Φ(−|q₁|)`.
+        let log_density1 = rate1.abs().ln() + crate::latent_anchor::smaller_tail_log_target(q1);
         Ok(wi_entry * log_surv0
             + wi
             * (-(1.0 - di) * log_surv1
                 - di * log_phi_eta1
                 - di * chi1.ln()
                 - di * log_phi_q1
-                + di * d1.ln()
+                + di * log_density1
                 - di * qd1.ln()))
     }
 }
