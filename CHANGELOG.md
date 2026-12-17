@@ -1,5 +1,12 @@
 ## Unreleased
 
+- **A smooth keeps its straight line where its rows leave a gap.** In `s(x, by=g)`, a level whose rows
+  cover only part of `x` lost the functions that none of its rows reach, and with them the straight
+  line. Beyond its rows its curve then ran flat. In 12 simulated fits of a line that rises by 2, with
+  noise 0.1 and one level seen only up to x = 0.4, the default smooth was off by 0.94 (root mean
+  square) over the rest of the range, and is now off by 0.03. Where the level has rows the curves
+  change little. `x + s(x)` with a gap in `x` had the same fault. A function is now left out only when
+  neither the rows nor a penalty say anything about it.
 - **A smooth's basis no longer grows for a gain that cannot be seen.** A fit with default bases was
   fitted again with larger ones for any gain of evidence above the least its criterion resolves. The
   smooths of a fit may now give up log evidence of a hundredth of its degrees of freedom together:
