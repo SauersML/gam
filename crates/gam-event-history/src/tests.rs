@@ -2567,7 +2567,7 @@ fn the_weighted_interpolation_norm_stays_small_as_the_order_grows() {
 /// A start that carries the given atoms, no mark coefficients and no new atom.
 fn atoms_start(loadings: Vec<f64>, log_rates: Vec<f64>, log_lambdas: Vec<f64>, rate_held: Vec<bool>) -> RankStart {
     RankStart {
-        mark_betas: Vec::new(), log_noise: None, loadings, log_rates, log_lambdas, rate_held, jeffreys: None, atom: None,
+        mark_betas: Vec::new(), log_noise: None, loadings, log_rates, log_lambdas, rate_held, atom: None,
     }
 }
 
@@ -3603,6 +3603,51 @@ fn constant_rates_match_their_exact_posterior_with_a_mark_nobody_had() {
     let (count, sd) = (f.expected_counts[[0, 2]], f.expected_count_sds[[0, 2]]);
     assert!(count > 0.0 && count < rates[[0, 2]], "the unseen mark is expected {count} times");
     assert!(sd > 0.5 * count && sd < 3.0 * count, "the unseen mark's count is {count} ± {sd}");
+}
+
+/// A mark with `y` events is fitted at `y + 1/2`, for every `y`, and whatever the other
+/// mark of the model had: one objective, with no step between a mark nobody had and one
+/// that somebody did.
+#[test]
+fn every_mark_is_fitted_at_half_an_event_more_than_it_had() {
+    install_diagnostic_logger();
+    let subjects = 40;
+    let fitted = |counts: [usize; 2]| -> [f64; 2] {
+        let histories = (0..subjects).map(|s| SubjectHistory {
+            readings: Vec::new(),
+            id: format!("s{s}"),
+            entry: 0.0,
+            exit: 1.0,
+            events: (0..2)
+                // The second mark's people are spread over the first one's.
+                .filter(|&mark| [s, 7 * s % subjects][mark] < counts[mark])
+                .map(|mark| Event { time: (2 * s + 1 + mark) as f64 / (2 * subjects + 2) as f64, mark })
+                .collect(),
+            segments: vec![CovariateSegment { start: 0.0, row: s }],
+        });
+        let mut cohort = EventHistoryCohort {
+            mark_names: vec!["a".to_string(), "b".to_string()],
+            mark_kinds: vec![MarkKind::Recurrent; 2],
+            covariate_names: vec!["x".to_string()],
+            covariate_levels: vec![Vec::new()],
+            covariates: Array2::zeros((subjects, 1)),
+            subjects: histories.collect(),
+        };
+        let fit = fit_event_history(&mut cohort, &EventHistorySpec::new(vec![intercept_only_spec()])).expect("fit");
+        assert_eq!(fit.rank(), 0, "{counts:?} events: {:?}", fit.rank_path);
+        [0, 1].map(|d| fit.mark_coefficients(d)[0].exp() * subjects as f64)
+    };
+    let pairs = [[0, 0], [0, 1], [0, 5], [0, 30], [1, 1], [2, 2], [4, 4], [8, 8], [12, 12], [16, 16], [30, 30]];
+    let measured = pairs.map(|counts| (counts, fitted(counts)));
+    for (counts, events) in &measured {
+        emit(&format!("[half an event] {counts:?} events are fitted at {:.4} and {:.4}", events[0], events[1]));
+    }
+    for (counts, events) in &measured {
+        for (count, fitted) in counts.iter().zip(events) {
+            let expected = *count as f64 + 0.5;
+            assert!((fitted / expected - 1.0).abs() < 1e-3, "{counts:?} events: {count} are fitted at {fitted}");
+        }
+    }
 }
 
 /// A covariate level at which nobody had an event, under a term no penalty reaches.

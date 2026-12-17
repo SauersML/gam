@@ -1,21 +1,18 @@
-//! Jeffreys' prior on what no event bounds.
+//! Jeffreys' prior on what no penalty reaches.
 //!
 //! The likelihood of a mark nobody had only rises as the mark's log-intensity
 //! falls, and so does that of a covariate level without an event. There is no
 //! finite fit then, and no smoothing penalty reaches the coefficient. Jeffreys'
 //! prior bounds it: it counts half an event for the coefficient, so a mark with
-//! no event is fitted at `1/(2E)` for an exposure `E`.
+//! `y` events over an exposure `E` is fitted at `(y + 1/2)/E`.
 //!
-//! The prior is armed only where the fit without it proves that it has no
-//! finite mode ([`JeffreysArming`]); every other fit is the penalised
-//! likelihood's own. It acts on the directions of a mark's block that no penalty
-//! reaches and along which the log-intensity of none of the mark's own events
-//! moves ([`EventHistoryFamily::with_penalties`]). What a mark's own events reach is
-//! therefore fitted as it would be alone, whatever the other marks lack. A mark with
-//! fewer events than unpenalised coefficients leaves directions open that its exposure
-//! alone may bound; the prior acts on those too, once another direction needs it. A
-//! penalised direction has its smoothing prior, the loadings have the prior that
-//! decides the number of factors, and neither may be counted again here.
+//! The prior is part of every fit's objective, whether or not a mark had events.
+//! Its pull stays half an event while the information grows with the events, so it
+//! fades by itself, and two cohorts that differ by one event have fits that differ by
+//! about one event. It acts on the directions of a mark's block that no penalty
+//! reaches ([`EventHistoryFamily::with_penalties`]), which the model's form decides and not
+//! its data. A penalised direction has its smoothing prior, the loadings have the
+//! prior that decides the number of factors, and neither may be counted again here.
 //!
 //! The information it is read from is the marks' at the population intensity,
 //! `Σ_n Δ_dn e^{η_dn} x_dn x_dnᵀ` in the block of mark `d`. It does not depend
@@ -24,39 +21,35 @@
 
 use super::EventHistoryFamily;
 use crate::cohort::SubjectNodes;
-use gam_custom_family::JeffreysArming;
 use gam_linalg::faer_ndarray::fast_xt_diag_x;
 use gam_problem::custom_family::{JeffreysCompletionOuterDerivatives, JeffreysThirdInformationDerivative};
-use gam_problem::jeffreys_arming::JeffreysArmingEvidence;
 use gam_problem::{ParameterBlockSpec, ParameterBlockState};
 use ndarray::{Array1, Array2, Axis, Zip, s};
 use std::sync::Arc;
 
 impl EventHistoryFamily {
-    /// Record what bounds the coefficients without Jeffreys' prior: a matrix whose
-    /// kernel is what neither a penalty of a mark's block nor an event of the mark
-    /// reaches. Every other block, and that of a measured mark, is held out of the
-    /// kernel whole.
+    /// Record what the penalties reach: a matrix whose kernel is what no penalty of a
+    /// mark's block does. Every other block, and that of a measured mark, is held out
+    /// of the kernel whole.
     pub(super) fn with_penalties(mut self, specs: &[ParameterBlockSpec]) -> Self {
         let offsets = self.block_offsets();
-        let mut bounded = Array2::eye(self.total_width());
+        let mut penalised = Array2::eye(self.total_width());
         let measured: Vec<usize> = self.measured_marks().collect();
-        for (d, (design, spec)) in self.designs.iter().zip(specs).enumerate() {
+        for (d, spec) in specs[..self.marks()].iter().enumerate() {
             if measured.contains(&d) {
                 continue;
             }
             let block = offsets[d]..offsets[d + 1];
             let mut sum = Array2::zeros((block.len(), block.len()));
-            let events = fast_xt_diag_x(&**design, &self.at_nodes(|subject| subject.counts.column(d).to_vec()));
-            for part in spec.penalties.iter().map(|penalty| penalty.to_dense()).chain([events]) {
+            for part in spec.penalties.iter().map(|penalty| penalty.to_dense()) {
                 let size = part.iter().map(|x| x * x).sum::<f64>().sqrt();
                 if size > 0.0 {
                     sum.scaled_add(1.0 / size, &part);
                 }
             }
-            bounded.slice_mut(s![block.clone(), block]).assign(&sum);
+            penalised.slice_mut(s![block.clone(), block]).assign(&sum);
         }
-        self.bounded = Some(Arc::new(bounded));
+        self.penalised = Some(Arc::new(penalised));
         self
     }
 
@@ -119,12 +112,6 @@ impl EventHistoryFamily {
             along[block[0] + j] = 1.0;
         }
         Ok(-self.mark_information(states, states.len(), None, &[&along])?)
-    }
-}
-
-impl JeffreysArming for EventHistoryFamily {
-    fn with_jeffreys_armed(&self, evidence: Option<&JeffreysArmingEvidence>) -> Self {
-        Self { jeffreys_armed: evidence.is_some(), ..self.clone() }
     }
 }
 
