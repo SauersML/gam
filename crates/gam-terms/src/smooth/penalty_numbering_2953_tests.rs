@@ -2,7 +2,7 @@
 //! numbering when its renormalization chokepoint re-filters the active blocks.
 //!
 //! The incremental realizer aligns a trial's rebuilt blocks to the cached
-//! topology by `(original_index, source)`. MSI job 1219335 printed README.md:201's
+//! topology by `(original_index, source)`. The README's Matérn example once met a
 //! fatal trial: at ψ = 21.09 (ℓ = 6.9e-10) its ν = 5/2 Matérn term had cached
 //! [Mass 0, Tension 1, Stiffness 2, ThirdOrder 3], and the rebuild returned
 //! active [Mass 0, Stiffness 1] beside dropped [Tension 1, ThirdOrder 3].
