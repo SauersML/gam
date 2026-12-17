@@ -134,14 +134,6 @@ fn add_weighted_rows_body(rows: &[f64], v: &[f64], out: &mut [f64]) {
     }
 }
 
-#[inline(always)]
-fn fma_axpy_into_body(alpha: f64, x: &[f64], y: &mut [f64]) {
-    assert_eq!(x.len(), y.len(), "fma_axpy_into: operand length mismatch");
-    for (entry, &x) in y.iter_mut().zip(x) {
-        *entry = alpha.mul_add(x, *entry);
-    }
-}
-
 // The dot product stays a call, one per row: inlined into a loop over rows, the
 // eight lanes are no longer packed into vectors, and a product that fits in the
 // cache takes two to three times as long.
@@ -155,10 +147,6 @@ compiled_for_fma!(
 compiled_for_fma!(
     /// `out += Σ_i v[i]·rows[i]`.
     pub(crate) add_weighted_rows, add_weighted_rows_fma_avx2 = add_weighted_rows_body(rows: &[f64], v: &[f64], out: &mut [f64])
-);
-compiled_for_fma!(
-    /// `y += alpha·x`.
-    pub(crate) fma_axpy_into, fma_axpy_into_fma_avx2 = fma_axpy_into_body(alpha: f64, x: &[f64], y: &mut [f64])
 );
 
 // ── Matrix times vector ─────────────────────────────────────────────────────

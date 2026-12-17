@@ -32,7 +32,6 @@ mod error;
 pub mod faer_ndarray;
 pub mod gpu_hook;
 pub mod gram_schmidt;
-pub mod lanczos;
 pub mod matrix;
 pub mod packed_symmetric_spectrum;
 pub mod pairwise_reduce;

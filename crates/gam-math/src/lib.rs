@@ -18,7 +18,6 @@ pub mod probability;
 pub mod quadrature;
 pub mod quantile;
 pub mod roundoff;
-pub mod score_opt;
 pub mod sparse_grid;
 pub mod special;
 
