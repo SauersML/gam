@@ -336,6 +336,7 @@ pub(crate) fn drop_leading_penalty_columns(
         let reduced = match penalty {
             PenaltyMatrix::Blockwise {
                 local,
+                factor,
                 col_range,
                 total_dim,
             } => {
@@ -355,6 +356,9 @@ pub(crate) fn drop_leading_penalty_columns(
                         local: local
                             .slice(s![local_start..local_end, local_start..local_end])
                             .to_owned(),
+                        factor: factor.as_ref().map(|factor| {
+                            Arc::new(factor.slice(s![.., local_start..local_end]).to_owned())
+                        }),
                         col_range: (active_start - fixed_cols)..(active_end - fixed_cols),
                         total_dim: active_dim,
                     })
@@ -472,19 +476,7 @@ pub(crate) fn prepare_cov_block_kind(
             offset: b.offset.clone(),
             penalties: {
                 let p = b.design.ncols();
-                b.penalties
-                    .iter()
-                    .map(|spec| match spec {
-                        gam_terms::penalty_spec::PenaltySpec::Block {
-                            local, col_range, ..
-                        } => PenaltyMatrix::Blockwise {
-                            local: local.clone(),
-                            col_range: col_range.clone(),
-                            total_dim: p,
-                        },
-                        gam_terms::penalty_spec::PenaltySpec::Dense(m) => PenaltyMatrix::Dense(m.clone()),
-                    })
-                    .collect()
+                b.penalties.iter().map(|spec| spec.to_penalty_matrix(p)).collect()
             },
             nullspace_dims: b.nullspace_dims.clone(),
             initial_log_lambdas: b.initial_log_lambdas.clone(),
@@ -709,8 +701,11 @@ impl crate::spatial_psi_bridge::SpatialPsiBlockTransform for SurvivalTimeVarying
         .map_err(|error| error.to_string())
     }
 
-    fn transform_penalty(&self, base: Array2<f64>) -> Array2<f64> {
-        self.metric.covariate_penalty(&base)
+    fn transform_penalty(
+        &self,
+        penalty: gam_problem::PenaltyPsiDerivative,
+    ) -> gam_problem::PenaltyPsiDerivative {
+        self.metric.covariate_penalty(&penalty.matrix).into()
     }
 
     fn owned_penalty_psi_components(

@@ -820,18 +820,12 @@ fn block_penalty_roots(
     let mut s_lambda = Array2::<f64>::zeros((p, p));
     let mut terms = Vec::with_capacity(spec.penalties.len());
     for (k, penalty) in spec.penalties.iter().enumerate() {
-        // A block-local penalty declares the nullity of its own local matrix, so it is
-        // rooted on those columns alone.
-        let (matrix, columns) = penalty_structure(penalty, p);
-        let root = gam_problem::structural_penalty_root(
-            &matrix,
-            declared.then(|| spec.nullspace_dims[k]),
-            0.0,
-        )
-        .map_err(|error| CustomFamilyError::InvalidInput {
-            context: "custom-family penalty root",
-            reason: format!("block {b} ({}) penalty {k}: {error}", spec.name),
-        })?;
+        let nullity = declared.then(|| spec.nullspace_dims[k]);
+        let (root, columns) =
+            penalty_root(penalty, nullity, p).map_err(|error| CustomFamilyError::InvalidInput {
+                context: "custom-family penalty root",
+                reason: format!("block {b} ({}) penalty {k}: {error}", spec.name),
+            })?;
         s_lambda
             .slice_mut(ndarray::s![columns.clone(), columns.clone()])
             .scaled_add(lambdas[k], &root.t().dot(&root));
@@ -845,24 +839,36 @@ fn block_penalty_roots(
     Ok((s_lambda, terms))
 }
 
-/// The matrix a penalty's declared nullity describes and the block columns it
-/// acts on: a block-local penalty's own local matrix at its column range, and the
-/// block-wide dense form of every other kind. Precision labels and fixed
-/// strengths wrap the matrix without changing it.
-fn penalty_structure(
+/// The root `R` of a penalty, `RᵀR = S`, and the block columns it acts on. With a factor it has
+/// the modes that the factor resolves. Otherwise it has those of the matrix, less the declared null
+/// space, which a block-local penalty declares for its own local matrix. Precision labels and
+/// fixed strengths wrap a penalty without changing it.
+fn penalty_root(
     penalty: &PenaltyMatrix,
+    declared_nullity: Option<usize>,
     width: usize,
-) -> (Array2<f64>, std::ops::Range<usize>) {
+) -> Result<(Array2<f64>, std::ops::Range<usize>), String> {
+    let of_matrix = |matrix: &Array2<f64>| {
+        gam_problem::structural_penalty_root(matrix, declared_nullity, 0.0)
+            .map_err(|error| error.to_string())
+    };
     match penalty {
-        PenaltyMatrix::Blockwise {
-            local, col_range, ..
-        } => (local.clone(), col_range.clone()),
+        PenaltyMatrix::Blockwise { factor: Some(factor), col_range, .. } => {
+            let modes = gam_linalg::roundoff::factor_rank_partition(factor, 0.0)
+                .map_err(|error| error.to_string())?;
+            Ok((modes.root_rows(modes.rank), col_range.clone()))
+        }
+        PenaltyMatrix::Blockwise { factor: None, local, col_range, .. } => {
+            Ok((of_matrix(local)?, col_range.clone()))
+        }
         PenaltyMatrix::Labeled { inner, .. } | PenaltyMatrix::Fixed { inner, .. } => {
-            penalty_structure(inner, width)
+            penalty_root(inner, declared_nullity, width)
         }
         PenaltyMatrix::Dense(_)
         | PenaltyMatrix::Diagonal(_)
-        | PenaltyMatrix::KroneckerFactored { .. } => (penalty.to_dense(), 0..width),
+        | PenaltyMatrix::KroneckerFactored { .. } => {
+            Ok((of_matrix(&penalty.to_dense())?, 0..width))
+        }
     }
 }
 
@@ -1052,6 +1058,38 @@ mod block_penalty_roots_tests {
             ..gam_problem::test_support::spec_from_dense("reweighted_difference", Array2::<f64>::eye(p))
         };
         (vec![spec], vec![array![log_lambda]])
+    }
+
+    /// The singular values of a factor fall to 1e-9, so the last two eigenvalues of its Gram matrix
+    /// are rounding, and a builder that measures them finds a nullity of two. With the factor the
+    /// log-determinant has every mode.
+    #[test]
+    fn a_penalty_with_its_factor_keeps_the_modes_that_its_matrix_loses() {
+        let width = 8;
+        let sizes = Array1::from_shape_fn(width, |i| 10.0_f64.powf(-9.0 * i as f64 / 7.0));
+        let factor = Array2::from_shape_fn((width, width), |(i, j)| {
+            sizes[i] * (f64::from(u8::from(i == j)) - 2.0 / width as f64)
+        });
+        let logdet = |own: Option<Arc<Array2<f64>>>| {
+            let specs = [ParameterBlockSpec {
+                penalties: vec![PenaltyMatrix::Blockwise {
+                    local: factor.t().dot(&factor),
+                    factor: own,
+                    col_range: 1..width + 1,
+                    total_dim: width + 1,
+                }],
+                nullspace_dims: vec![2],
+                initial_log_lambdas: array![0.0],
+                ..gam_problem::test_support::spec_from_dense("graded", Array2::eye(width + 1))
+            }];
+            let roots = BlockPenaltyRoots::new(&specs, &[array![0.0]], None).expect("roots");
+            roots.pseudologdets().expect("block log-determinant")[0].0.value()
+        };
+        let exact = 2.0 * sizes.mapv(f64::ln).sum();
+        let found = logdet(Some(Arc::new(factor.clone())));
+        assert!((found - exact).abs() < 1e-5, "{found} with the factor, not {exact}");
+        let found = logdet(None);
+        assert!(found - exact > 70.0, "{found} without it: the matrix resolves all modes");
     }
 
     /// Two penalties with the disjoint ranges of 18 and 2 rotated directions, moving as `1 + 4ψ`

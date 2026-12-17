@@ -9,7 +9,7 @@
 //! in the neutral `gam-problem` crate and are re-exported upward, keeping a
 //! single definition shared across crates.
 
-use crate::{BasisError, PenaltyMatrix};
+use crate::{BasisError, PenaltyMatrix, PenaltyPsiDerivative};
 use ndarray::{Array1, Array2, ArrayView1, ArrayViewMut1};
 use std::any::Any;
 use std::ops::Range;
@@ -20,11 +20,11 @@ pub struct CustomFamilyBlockPsiDerivative {
     pub penalty_index: Option<usize>,
     pub x_psi: Array2<f64>,
     pub s_psi: Array2<f64>,
-    pub s_psi_components: Option<Vec<(usize, Array2<f64>)>>,
+    pub s_psi_components: Option<Vec<(usize, PenaltyPsiDerivative)>>,
     pub s_psi_penalty_components: Option<Vec<(usize, PenaltyMatrix)>>,
     pub x_psi_psi: Option<Vec<Array2<f64>>>,
     pub s_psi_psi: Option<Vec<Array2<f64>>>,
-    pub s_psi_psi_components: Option<Vec<Vec<(usize, Array2<f64>)>>>,
+    pub s_psi_psi_components: Option<Vec<Vec<(usize, PenaltyPsiDerivative)>>>,
     pub s_psi_psi_penalty_components: Option<Vec<Vec<(usize, PenaltyMatrix)>>>,
     pub implicit_operator: Option<Arc<dyn CustomFamilyPsiDerivativeOperator>>,
     pub implicit_axis: usize,
@@ -222,15 +222,19 @@ impl CustomFamilyBlockPsiDerivative {
         s_psi_psi: Option<Vec<Array2<f64>>>,
         s_psi_psi_components: Option<Vec<Vec<(usize, Array2<f64>)>>>,
     ) -> Self {
+        let derivatives = |parts: Vec<(usize, Array2<f64>)>| -> Vec<(usize, PenaltyPsiDerivative)> {
+            parts.into_iter().map(|(penalty, matrix)| (penalty, matrix.into())).collect()
+        };
         Self {
             penalty_index,
             x_psi,
             s_psi,
-            s_psi_components,
+            s_psi_components: s_psi_components.map(derivatives),
             s_psi_penalty_components: None,
             x_psi_psi,
             s_psi_psi,
-            s_psi_psi_components,
+            s_psi_psi_components: s_psi_psi_components
+                .map(|rows| rows.into_iter().map(derivatives).collect()),
             s_psi_psi_penalty_components: None,
             implicit_operator: None,
             implicit_axis: 0,

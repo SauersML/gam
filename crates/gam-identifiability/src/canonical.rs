@@ -249,8 +249,16 @@ fn pulled_back_nullspace_dims(
 }
 
 fn pull_back_penalty(penalty: &PenaltyMatrix, kept: &[usize]) -> PenaltyMatrix {
-    let dense = penalty.as_dense_cow();
-    let mut reduced = PenaltyMatrix::Dense(dense.select(Axis(0), kept).select(Axis(1), kept));
+    let local = penalty.as_dense_cow().select(Axis(0), kept).select(Axis(1), kept);
+    let mut reduced = match penalty.full_width_factor() {
+        Some(factor) => PenaltyMatrix::Blockwise {
+            local,
+            factor: Some(Arc::new(factor.select(Axis(1), kept))),
+            col_range: 0..kept.len(),
+            total_dim: kept.len(),
+        },
+        None => PenaltyMatrix::Dense(local),
+    };
     if let Some(label) = penalty.precision_label() {
         reduced = reduced.with_precision_label(label);
     }
@@ -340,6 +348,25 @@ mod tests {
             .gauge
             .lift_block_betas(&[Array1::ones(3), ndarray::array![5.0, 6.0, 7.0]]);
         assert_eq!(lifted[1], ndarray::array![0.0, 5.0, 6.0, 7.0]);
+    }
+
+    #[test]
+    fn a_reduced_penalty_keeps_its_factor() {
+        let factor = ndarray::array![[1.0, 2.0, 0.5], [0.0, 1.0, -1.0]];
+        let penalty = PenaltyMatrix::Blockwise {
+            local: factor.t().dot(&factor),
+            factor: Some(Arc::new(factor)),
+            col_range: 1..4,
+            total_dim: 4,
+        }
+        .with_precision_label("smooth");
+        let kept = [0, 1, 3];
+        let reduced = pull_back_penalty(&penalty, &kept);
+        let dense = penalty.to_dense().select(Axis(0), &kept).select(Axis(1), &kept);
+        assert_eq!(reduced.to_dense(), dense);
+        assert_eq!(reduced.precision_label(), Some("smooth"));
+        let factor = reduced.full_width_factor().expect("a factor");
+        assert_eq!(factor.t().dot(&factor), dense);
     }
 
     /// A smooth and a grouping factor both reproduce the constant. A family may

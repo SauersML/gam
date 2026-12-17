@@ -1389,10 +1389,22 @@ pub enum PenaltyStructureHint {
     /// rank read off the Gram therefore moves with κ on a Matérn collocation
     /// penalty and cannot be frozen (gam#3236, gam#2959, gam#1561).
     ///
-    /// `penalty_spec_has_structure_hint` deliberately does NOT count this one:
-    /// that predicate asks "does this block have a closed-form root", and the
-    /// answer here is no. The frozen-rank path checks for the factor itself.
-    EnergyFactor(Array2<f64>),
+    /// `declared_nullity` is the dimension of the null space the builder declares, zero where
+    /// it declares none.
+    EnergyFactor { factor: Array2<f64>, declared_nullity: usize },
+}
+
+impl PenaltyStructureHint {
+    /// The factor for a custom family, which takes the penalty's rank and root from it. None
+    /// where the builder declares a null space: there the formed factor has only rounding.
+    pub(crate) fn undeclared_factor(&self) -> Option<std::sync::Arc<Array2<f64>>> {
+        match self {
+            Self::EnergyFactor { factor, declared_nullity: 0 } => {
+                Some(std::sync::Arc::new(factor.clone()))
+            }
+            Self::EnergyFactor { .. } | Self::Ridge(_) => None,
+        }
+    }
 }
 
 /// A penalty matrix stored at its natural block size together with the
@@ -1444,9 +1456,12 @@ impl BlockwisePenalty {
     /// the rank and the root of a penalty from its factor, so a factor left over from another
     /// length scale would be priced in place of the new matrix.
     pub fn from_active(col_range: Range<usize>, active: &ActivePenalty) -> Self {
+        let frame = active.info.structural_null_frame.as_ref();
+        let declared_nullity = frame.map_or(0, |frame| frame.ncols());
         let factor = active.info.energy_factor.clone();
         Self {
-            structure_hint: factor.map(PenaltyStructureHint::EnergyFactor),
+            structure_hint: factor
+                .map(|factor| PenaltyStructureHint::EnergyFactor { factor, declared_nullity }),
             ..Self::new(col_range, active.matrix.clone())
         }
     }
@@ -1488,8 +1503,10 @@ impl BlockwisePenalty {
     /// Convert into a blockwise [`gam_problem::PenaltyMatrix`] without
     /// expanding to full dimensions.
     pub fn to_penalty_matrix(&self, total_dim: usize) -> gam_problem::PenaltyMatrix {
+        let hint = self.structure_hint.as_ref();
         gam_problem::PenaltyMatrix::Blockwise {
             local: self.local.clone(),
+            factor: hint.and_then(PenaltyStructureHint::undeclared_factor),
             col_range: self.col_range.clone(),
             total_dim,
         }

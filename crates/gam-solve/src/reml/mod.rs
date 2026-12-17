@@ -3941,10 +3941,16 @@ impl HyperPenaltyDerivative {
     }
 }
 
+impl From<gam_terms::basis::PenaltyPsiDerivative> for HyperPenaltyDerivative {
+    fn from(value: gam_terms::basis::PenaltyPsiDerivative) -> Self {
+        let total_dim = value.matrix.nrows();
+        Self::from_embedded(value, 0..total_dim, total_dim)
+    }
+}
+
 impl From<Array2<f64>> for HyperPenaltyDerivative {
     fn from(value: Array2<f64>) -> Self {
-        let total_dim = value.nrows();
-        Self::from_embedded(value, 0..total_dim, total_dim)
+        gam_terms::basis::PenaltyPsiDerivative::from(value).into()
     }
 }
 

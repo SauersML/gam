@@ -153,8 +153,11 @@ impl TimeMarginPenaltyMetric {
 }
 
 impl SpatialPsiBlockTransform for TimeMarginPenaltyMetric {
-    fn transform_penalty(&self, penalty: Array2<f64>) -> Array2<f64> {
-        self.covariate_penalty(&penalty)
+    fn transform_penalty(
+        &self,
+        penalty: gam_problem::PenaltyPsiDerivative,
+    ) -> gam_problem::PenaltyPsiDerivative {
+        self.covariate_penalty(&penalty.matrix).into()
     }
 
     fn owned_penalty_psi_components(

@@ -1441,7 +1441,7 @@ fn duchon_psi_component_report(label: &str, n: usize, axis: usize) -> DuchonPsiC
         .as_ref()
         .expect("dense penalty psi components from the spatial bridge")
         .iter()
-        .map(|(idx, component)| (*idx, component.clone()))
+        .map(|(idx, component)| (*idx, component.matrix.clone()))
         .collect();
     assert!(!penalty_components.is_empty(), "{label}: at least one penalty ψ block");
 

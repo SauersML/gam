@@ -2,6 +2,7 @@
 //! custom-family block, plus its constructors and the `Array2` conversion.
 
 use gam_linalg::faer_ndarray::{fast_ab, fast_atb};
+use gam_linalg::matrix::{EmbeddedColumnBlock, EmbeddedSquareBlock};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis};
 use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
 use std::sync::Arc;
@@ -31,6 +32,10 @@ pub enum PenaltyMatrix {
     /// Avoids materializing the full `total_dim × total_dim` matrix.
     Blockwise {
         local: Array2<f64>,
+        /// `A` with `AᵀA = local`, where the builder has it and declares no null space. The rank
+        /// and the root of the penalty come from it: a small singular value has all its digits
+        /// in `A`, and its square in `local` has the rounding of the largest one.
+        factor: Option<Arc<Array2<f64>>>,
         col_range: std::ops::Range<usize>,
         total_dim: usize,
     },
@@ -133,9 +138,19 @@ impl PenaltyMatrix {
             }
             Self::Blockwise {
                 local,
+                factor,
                 col_range,
                 total_dim,
             } => {
+                if let Some(factor) = factor
+                    && factor.ncols() != local.ncols()
+                {
+                    return Err(format!(
+                        "blockwise penalty of {} columns has a factor of {}",
+                        local.ncols(),
+                        factor.ncols()
+                    ));
+                }
                 if col_range.end > *total_dim || col_range.len() != local.nrows() {
                     return Err(format!(
                         "blockwise penalty embedding is inconsistent: local {}x{} at columns \
@@ -168,16 +183,20 @@ impl PenaltyMatrix {
                 local,
                 col_range,
                 total_dim,
-            } => {
-                let mut g = Array2::zeros((*total_dim, *total_dim));
-                g.slice_mut(ndarray::s![
-                    col_range.start..col_range.end,
-                    col_range.start..col_range.end
-                ])
-                .assign(local);
-                g
-            }
+                ..
+            } => EmbeddedSquareBlock::new(local, col_range.clone(), *total_dim).materialize(),
             Self::Labeled { inner, .. } | Self::Fixed { inner, .. } => inner.to_dense(),
+        }
+    }
+
+    /// The factor of a block-local penalty, where it has one, over all coefficients.
+    pub fn full_width_factor(&self) -> Option<Array2<f64>> {
+        match self {
+            Self::Blockwise { factor, col_range, total_dim, .. } => factor.as_ref().map(|factor| {
+                EmbeddedColumnBlock::new(factor, col_range.clone(), *total_dim).materialize()
+            }),
+            Self::Labeled { inner, .. } | Self::Fixed { inner, .. } => inner.full_width_factor(),
+            Self::Dense(_) | Self::Diagonal(_) | Self::KroneckerFactored { .. } => None,
         }
     }
 
@@ -260,6 +279,7 @@ impl PenaltyMatrix {
                 local,
                 col_range,
                 total_dim,
+                ..
             } => {
                 let mut out = Array1::zeros(*total_dim);
                 let v_block = v.slice(ndarray::s![col_range.clone()]);
@@ -347,7 +367,7 @@ impl From<Array1<f64>> for PenaltyMatrix {
 /// keeps its digits. In `matrix` every entry has the rounding of the largest one, and a column of a
 /// root of `S⁺` multiplies that by its square. `factors` is empty where the builder has only the
 /// matrix.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PenaltyPsiDerivative {
     pub matrix: Array2<f64>,
     pub factors: Vec<(Arc<Array2<f64>>, Arc<Array2<f64>>)>,
@@ -360,6 +380,30 @@ impl From<Array2<f64>> for PenaltyPsiDerivative {
 }
 
 impl PenaltyPsiDerivative {
+    fn mapped(
+        &self,
+        matrix: Array2<f64>,
+        factor: impl Fn(&Array2<f64>) -> Array2<f64>,
+    ) -> Self {
+        let moved = |factors: &Arc<Array2<f64>>| Arc::new(factor(factors));
+        let factors = self.factors.iter().map(|(p, q)| (moved(p), moved(q))).collect();
+        Self { matrix, factors }
+    }
+
+    /// The derivative over `total` coefficients, of which the penalty acts on `columns`.
+    pub fn embedded(&self, columns: std::ops::Range<usize>, total: usize) -> Self {
+        let matrix = EmbeddedSquareBlock::new(&self.matrix, columns.clone(), total).materialize();
+        self.mapped(matrix, |factor| {
+            EmbeddedColumnBlock::new(factor, columns.clone(), total).materialize()
+        })
+    }
+
+    /// The derivative in coefficients `θ` with `β = chart·θ`.
+    pub fn in_chart(&self, chart: &Array2<f64>) -> Self {
+        let matrix = fast_atb(chart, &fast_ab(&self.matrix, chart));
+        self.mapped(matrix, |factor| fast_ab(factor, chart))
+    }
+
     /// `M` with `LᵀS'R = M + Nᵀ`, where `N` is the same with `L` and `R` exchanged.
     fn half_between(&self, left: ArrayView2<'_, f64>, right: ArrayView2<'_, f64>) -> Array2<f64> {
         if self.factors.is_empty() {
@@ -588,6 +632,7 @@ mod tests {
             PenaltyMatrix::Dense(within.clone()),
             PenaltyMatrix::Blockwise {
                 local: within.clone(),
+                factor: None,
                 col_range: 0..2,
                 total_dim: 2,
             },
@@ -673,6 +718,7 @@ mod tests {
         let local = array![[1.0, 0.0], [0.0, 1.0]];
         let p = PenaltyMatrix::Blockwise {
             local,
+            factor: None,
             col_range: 1..3,
             total_dim: 5,
         };
@@ -685,6 +731,7 @@ mod tests {
         let local = array![[2.0, 1.0], [1.0, 3.0]];
         let p = PenaltyMatrix::Blockwise {
             local,
+            factor: None,
             col_range: 1..3,
             total_dim: 3,
         };
@@ -701,6 +748,7 @@ mod tests {
         let local = array![[2.0, 0.0], [0.0, 3.0]];
         let p = PenaltyMatrix::Blockwise {
             local,
+            factor: None,
             col_range: 1..3,
             total_dim: 4,
         };
@@ -756,6 +804,7 @@ mod tests {
 
         let blockwise = PenaltyMatrix::Blockwise {
             local: array![[1.0, 0.0], [0.0, 1.0]],
+            factor: None,
             col_range: 1..3,
             total_dim: 4,
         };
@@ -830,6 +879,7 @@ mod tests {
         // local width disagrees with the embedded column range.
         let p = PenaltyMatrix::Blockwise {
             local: ndarray::Array2::<f64>::eye(3),
+            factor: None,
             col_range: 1..3,
             total_dim: 4,
         };
@@ -837,6 +887,7 @@ mod tests {
         // range runs past total_dim.
         let q = PenaltyMatrix::Blockwise {
             local: ndarray::Array2::<f64>::eye(2),
+            factor: None,
             col_range: 3..5,
             total_dim: 4,
         };

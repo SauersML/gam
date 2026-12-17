@@ -330,7 +330,7 @@ pub fn build_tensor_psi_derivatives(
                     (None, Some(rates)) => Some(
                         rates
                             .iter()
-                            .map(|(index, rate)| on_covariate(*index, rate.clone()))
+                            .map(|(index, rate)| on_covariate(*index, rate.matrix.clone()))
                             .collect(),
                     ),
                     (None, None) => None,
@@ -356,7 +356,7 @@ pub fn build_tensor_psi_derivatives(
                         .map(|rates| {
                             rates
                                 .iter()
-                                .map(|(index, rate)| on_covariate(*index, rate.clone()))
+                                .map(|(index, rate)| on_covariate(*index, rate.matrix.clone()))
                                 .collect()
                         })
                         .collect(),

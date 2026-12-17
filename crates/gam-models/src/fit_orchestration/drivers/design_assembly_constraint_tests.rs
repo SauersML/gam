@@ -4150,7 +4150,7 @@ fn a_block_carries_the_factor_of_its_own_matrix_at_every_length_scale() {
     };
     let factor_matches_matrix = |design: &TermCollectionDesign, at: &str| {
         for (index, block) in design.penalties.iter().enumerate() {
-            let Some(gam_terms::smooth::PenaltyStructureHint::EnergyFactor(factor)) =
+            let Some(gam_terms::smooth::PenaltyStructureHint::EnergyFactor { factor, .. }) =
                 &block.structure_hint
             else {
                 panic!("{at}: penalty {index} came without its energy factor");

@@ -610,22 +610,7 @@ pub(crate) fn wiggle_block_penalty_matrices(
     wiggle_block: &ParameterBlockInput,
 ) -> Vec<PenaltyMatrix> {
     let p_wiggle = wiggle_block.design.ncols();
-    wiggle_block
-        .penalties
-        .iter()
-        .map(|spec| match spec {
-            crate::model_types::PenaltySpec::Block {
-                local, col_range, ..
-            } => PenaltyMatrix::Blockwise {
-                local: local.clone(),
-                col_range: col_range.clone(),
-                total_dim: p_wiggle,
-            },
-            crate::model_types::PenaltySpec::Dense(m) => {
-                PenaltyMatrix::Dense(m.clone())
-            }
-        })
-        .collect()
+    wiggle_block.penalties.iter().map(|spec| spec.to_penalty_matrix(p_wiggle)).collect()
 }
 
 /// The unit-scale threshold `eta_t` whose fitted probability is `probability`.

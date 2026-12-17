@@ -3183,6 +3183,7 @@ fn fit_cause_specific_hazards(
             .map(|(idx, block)| {
                 PenaltyMatrix::Blockwise {
                     local: block.matrix.clone(),
+                    factor: None,
                     col_range: block.range.clone(),
                     total_dim: p,
                 }

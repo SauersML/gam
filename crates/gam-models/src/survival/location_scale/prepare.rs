@@ -647,19 +647,7 @@ pub(crate) fn prepare_survival_location_scale_model(
             offset: Array1::zeros(n),
             penalties: {
                 let p_wiggle = w.design.ncols();
-                w.penalties
-                    .iter()
-                    .map(|spec| match spec {
-                        gam_terms::penalty_spec::PenaltySpec::Block {
-                            local, col_range, ..
-                        } => PenaltyMatrix::Blockwise {
-                            local: local.clone(),
-                            col_range: col_range.clone(),
-                            total_dim: p_wiggle,
-                        },
-                        gam_terms::penalty_spec::PenaltySpec::Dense(m) => PenaltyMatrix::Dense(m.clone()),
-                    })
-                    .collect()
+                w.penalties.iter().map(|spec| spec.to_penalty_matrix(p_wiggle)).collect()
             },
             nullspace_dims: w.nullspace_dims.clone(),
             initial_log_lambdas: initial_log_lambdas(&w.penalties, w.initial_log_lambdas.clone())?,
