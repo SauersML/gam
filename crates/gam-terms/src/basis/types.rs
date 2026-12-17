@@ -1333,15 +1333,6 @@ impl DuchonOperatorPenaltySpec {
     }
 }
 
-#[inline]
-pub(crate) fn duchon_next_nullspace_order(order: DuchonNullspaceOrder) -> DuchonNullspaceOrder {
-    match order {
-        DuchonNullspaceOrder::Zero => DuchonNullspaceOrder::Linear,
-        DuchonNullspaceOrder::Linear => DuchonNullspaceOrder::Degree(2),
-        DuchonNullspaceOrder::Degree(k) => DuchonNullspaceOrder::Degree(k + 1),
-    }
-}
-
 pub(crate) fn duchon_previous_nullspace_order(order: DuchonNullspaceOrder) -> DuchonNullspaceOrder {
     match order {
         DuchonNullspaceOrder::Zero => DuchonNullspaceOrder::Zero,
