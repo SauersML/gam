@@ -935,7 +935,7 @@ impl DenseSpectralOperator {
     /// `B = root · F[start..end, :]` for a block-local drift `scale · rootᵀroot`
     /// and a coefficient-space factor `F`, so `Fᵀ Ḣ F = scale · BᵀB` costs
     /// `rank · width · p` instead of the two `p³` products of a dense rotation.
-    fn block_root_through(factor: &Array2<f64>, drift: &BlockRootDrift<'_>) -> Array2<f64> {
+    pub(crate) fn block_root_through(factor: &Array2<f64>, drift: &BlockRootDrift<'_>) -> Array2<f64> {
         gam_linalg::faer_ndarray::fast_ab(
             &drift.root,
             &factor.slice(ndarray::s![drift.start..drift.end, ..]),
