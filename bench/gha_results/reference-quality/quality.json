@@ -1,7 +1,7 @@
 {
  "complete": true,
- "engine": "0cae00b54088ff6080e884442f57f5cdfed6d21c",
- "seconds": 986.4,
+ "engine": "29fc751702132f141a4b1e09328334b978ad8b90",
+ "seconds": 919.7,
  "unfinished": [],
  "cases": [
   {
@@ -10,8 +10,8 @@
    "finished": true,
    "ended": false,
    "gam_failed": true,
-   "seconds": 34.15,
-   "message": "         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/site-packages/gamfit/_api.py:491: in fit\n    rust_module().fit_table(rows, formula, json.dumps(payload), warm_start_bytes)\nE   gamfit._rust.ConvergenceError: Custom-family fit failed: custom-family optimization error in fit_custom_family outer smoothing: outer smoothing optimization failed certified-fit validation after exhausting strategy fallbacks: Outer smoothing-parameter optimization did not certify a stationary optimum (custom family): gradient |g|=2.751e0 |Pg|=2.751e0 bound=2.298e-7 (rung=coordinate-band derived_standard=true) hessian_psd=NO (cleared=false \u03bb_min(H)=-4.340985e-2 \u03bb_min(H+diag|g|)=-1.462262e-3 max_k|g_k|=1.947823e0 measured_resolution=0.000000e0 decided_at=4.752789e-8) curvature_source=terminal-analytic railed=[23] [#23 theta=-1.472938e1 box=[-1.472938e1, 2.223056e1] margin=5.000e-1] \u2192 NOT STATIONARY (|Pg|=2.751e0 > bound=2.298e-7); |Pg| carriers: [#11 theta=-9.4497e0 Pg=1.948e0, #9 theta=-9.4890e0 Pg=1.872e0, #3 theta=-1.1649e1 Pg=3.690e-1, #4 theta=-1.1704e1 Pg=3.490e-1, #14 theta=1.4535e0 Pg=-7.814e-2, #22 theta=-1.1471e1 Pg=6.143e-2, #12 theta=1.6079e-1 Pg=-2.462e-2, #7 theta=7.0425e-2 Pg=-1.394e-2, #13 theta=4.8651e0 Pg=-1.181e-2, #6 theta=2.6951e-2 Pg=-6.103e-3, #10 theta=-5.0370e-2 Pg=-5.296e-3, #16 theta=6.1128e0 Pg=-9.290e-4, #17 theta=6.5132e0 Pg=-1.817e-4, #8 theta=-7.0277e-2 Pg=1.052e-4, #0 theta=8.8469e-1 Pg=9.707e-5, #21 theta=4.3761e-1 Pg=-8.846e-5, #1 theta=9.9754e-1 Pg=-4.670e-5, #20 theta=4.0140e0 Pg=-1.220e-5, #19 theta=5.4015e0 Pg=-1.034e-5, #15 theta=1.1144e-1 Pg=-4.269e-6, #2 theta=-8.1164e-1 Pg=2.099e-6, #18 theta=9.4713e-1 Pg=-1.220e-6, #5 theta=2.0434e0 Pg=-2.861e-7]; this objective requires a positive-semidefinite analytic Hessian at the selected local minimum, and the Hessian measured HERE is indefinite (`hessian_psd=no`) \u2014 a curvature verdict about this point, not a missing measurement; rail tests: [#23 theta=-1.472938e1 box=[-1.472938e1, 2.223056e1] margin=5.000e-1 railed_at=(<=-1.422938e1 or >=2.173056e1)]; asymptote-rail declined: interior not stationary: active-face |Pg|=2.751e0, caller bound 2.298e-7 from coordinate-band; the active-face Hessian and residual yield no positive finite PD Newton decrement; solver provenance: origin=Solver, plan=solver=Arc, search_hessian_source=Analytic, claimed_converged=false, termination=trust_region_reject_floor(radius=1.000000e-12 at floor 1.000000e-12 after 41 consecutive rejections) [made no stationarity claim], stop_reason=RejectFloor after 182 outer iteration(s); final objective -7.431576e0, projected gradient norm 2.751e0 against stationarity bound 2.298e-7 (rung=coordinate-band derived_standard=true). A fit is only minted from a converged optimization; the best iterate is carried as a checkpoint \u2014 resume by seeding the outer search at rho_checkpoint = [0.8846938482898737, 0.9975423651861639, -0.8116366753906228, -11.649213462038833, -11.70364855473688, 2.043439683564327, 0.02695137368026206, 0.07042468631759823, -0.07027716616939958, -9.488963851060259, -0.05036978126256071, -9.449650448474582, 0.16078537559980335, 4.865092139537205, 1.4535467119205716, 0.11143747377669601, 6.112807688906576, 6.513153851056433, 0.9471347068655478, 5.401527932269104, 4.0140259872792825, 0.43761196133903424, -11.471254583231023, -14.729379391776739].; last_evaluated_rho=[0.8846938482898737, 0.9975423651861639, -0.8116366753906228, -11.649213462038833, -11.70364855473688, 2.043439683564327, 0.02695137368026206, 0.07042468631759823, -0.07027716616939958, -9.488963851060259, -0.05036978126256071, -9.449650448474582, 0.16078537559980335, 4.865092139537205, 1.4535467119205716, 0.11143747377669601, 6.112807688906576, 6.513153851056433, 0.9471347068655478, 5.401527932269104, 4.0140259872792825, 0.43761196133903424, -11.471254583231023, -14.729379391776739]; no fit was assembled.\nE   variant: EstimationError::RemlDidNotConverge\nE   category: convergence",
+   "seconds": 55.94,
+   "message": "optimization error in fit_custom_family outer smoothing: outer smoothing optimization failed certified-fit validation after exhausting strategy fallbacks: Outer smoothing-parameter optimization did not certify a stationary optimum (custom family): gradient |g|=2.751e0 |Pg|=2.751e0 bound=2.298e-7 (rung=coordinate-band derived_standard=true) hessian_psd=NO (cleared=false \u03bb_min(H)=-4.340985e-2 \u03bb_min(H+diag|g|)=-1.462262e-3 max_k|g_k|=1.947823e0 measured_resolution=0.000000e0 decided_at=4.752789e-8) curvature_source=terminal-analytic railed=[23] [#23 theta=-1.472938e1 box=[-1.472938e1, 2.223056e1] margin=5.000e-1] \u2192 NOT STATIONARY (|Pg|=2.751e0 > bound=2.298e-7); |Pg| carriers: [#11 theta=-9.4497e0 Pg=1.948e0, #9 theta=-9.4890e0 Pg=1.872e0, #3 theta=-1.1649e1 Pg=3.690e-1, #4 theta=-1.1704e1 Pg=3.490e-1, #14 theta=1.4535e0 Pg=-7.814e-2, #22 theta=-1.1471e1 Pg=6.143e-2, #12 theta=1.6079e-1 Pg=-2.462e-2, #7 theta=7.0425e-2 Pg=-1.394e-2, #13 theta=4.8651e0 Pg=-1.181e-2, #6 theta=2.6951e-2 Pg=-6.103e-3, #10 theta=-5.0370e-2 Pg=-5.296e-3, #16 theta=6.1128e0 Pg=-9.290e-4, #17 theta=6.5132e0 Pg=-1.817e-4, #8 theta=-7.0277e-2 Pg=1.052e-4, #0 theta=8.8469e-1 Pg=9.707e-5, #21 theta=4.3761e-1 Pg=-8.846e-5, #1 theta=9.9754e-1 Pg=-4.670e-5, #20 theta=4.0140e0 Pg=-1.220e-5, #19 theta=5.4015e0 Pg=-1.034e-5, #15 theta=1.1144e-1 Pg=-4.269e-6, #2 theta=-8.1164e-1 Pg=2.099e-6, #18 theta=9.4713e-1 Pg=-1.220e-6, #5 theta=2.0434e0 Pg=-2.861e-7]; this objective requires a positive-semidefinite analytic Hessian at the selected local minimum, and the Hessian measured HERE is indefinite (`hessian_psd=no`) \u2014 a curvature verdict about this point, not a missing measurement; rail tests: [#23 theta=-1.472938e1 box=[-1.472938e1, 2.223056e1] margin=5.000e-1 railed_at=(<=-1.422938e1 or >=2.173056e1)]; asymptote-rail declined: interior not stationary: active-face |Pg|=2.751e0, caller bound 2.298e-7 from coordinate-band; the active-face Hessian and residual yield no positive finite PD Newton decrement; solver provenance: origin=Solver, plan=solver=Arc, search_hessian_source=Analytic, claimed_converged=false, termination=trust_region_reject_floor(radius=1.000000e-12 at floor 1.000000e-12 after 41 consecutive rejections) [made no stationarity claim], stop_reason=RejectFloor after 182 outer iteration(s); final objective -7.431576e0, projected gradient norm 2.751e0 against stationarity bound 2.298e-7 (rung=coordinate-band derived_standard=true). A fit is only minted from a converged optimization; the best iterate is carried as a checkpoint \u2014 resume by seeding the outer search at rho_checkpoint = [0.8846938482898737, 0.9975423651861639, -0.8116366753906228, -11.649213462038833, -11.70364855473688, 2.043439683564327, 0.02695137368026206, 0.07042468631759823, -0.07027716616939958, -9.488963851060259, -0.05036978126256071, -9.449650448474582, 0.16078537559980335, 4.865092139537205, 1.4535467119205716, 0.11143747377669601, 6.112807688906576, 6.513153851056433, 0.9471347068655478, 5.401527932269104, 4.0140259872792825, 0.43761196133903424, -11.471254583231023, -14.729379391776739].; last_evaluated_rho=[0.8846938482898737, 0.9975423651861639, -0.8116366753906228, -11.649213462038833, -11.70364855473688, 2.043439683564327, 0.02695137368026206, 0.07042468631759823, -0.07027716616939958, -9.488963851060259, -0.05036978126256071, -9.449650448474582, 0.16078537559980335, 4.865092139537205, 1.4535467119205716, 0.11143747377669601, 6.112807688906576, 6.513153851056433, 0.9471347068655478, 5.401527932269104, 4.0140259872792825, 0.43761196133903424, -11.471254583231023, -14.729379391776739]; no fit was assembled.\nE   variant: EstimationError::RemlDidNotConverge\nE   category: convergence\nE   help: There is no model, because the fit stopped before it reached an optimum. Try fewer terms or a smaller k, and look for a separated outcome, extreme values, or two columns that carry the same information. If that does not help, please report this message at https://github.com/SauersML/gam/issues.",
    "records": []
   },
   {
@@ -20,7 +20,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 2.04,
+   "seconds": 2.39,
    "message": "",
    "records": [
     {
@@ -28,7 +28,7 @@
      "metric": "eta_rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.21467061794309455,
+     "gam": 0.21467061794309394,
      "most": 0.25,
      "least": null
     },
@@ -39,13 +39,13 @@
      "ok": true,
      "gam": [
       0.20784247549337703,
-      0.18357400665066181,
-      0.23841857619459364,
+      0.18357400665065957,
+      0.2384185761945936,
       0.2804581239008346,
-      0.25281319497632326,
-      0.17304866438499633,
-      0.17976181500492178,
-      0.20144808693904803
+      0.2528131949763229,
+      0.173048664384998,
+      0.17976181500491956,
+      0.20144808693904617
      ],
      "reference": [
       0.21757181914671517,
@@ -58,8 +58,8 @@
       0.22191785168709693
      ],
      "scale": "loss",
-     "log_ratio": -0.02205877117524705,
-     "sem": 0.026780179528115886,
+     "log_ratio": -0.022058771175250312,
+     "sem": 0.026780179528114813,
      "gam_wins": 5,
      "splits": 8
     }
@@ -71,7 +71,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 3.6,
+   "seconds": 5.0,
    "message": "",
    "records": [
     {
@@ -116,7 +116,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 9.82,
+   "seconds": 16.9,
    "message": "",
    "records": [
     {
@@ -161,7 +161,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 15.17,
+   "seconds": 25.0,
    "message": "",
    "records": [
     {
@@ -206,7 +206,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 31.1,
+   "seconds": 51.54,
    "message": "",
    "records": [
     {
@@ -251,7 +251,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 4.14,
+   "seconds": 5.77,
    "message": "",
    "records": [
     {
@@ -269,11 +269,11 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.6253060979883235,
-      0.6205185703298964,
-      0.6156466091518796,
-      0.6106488247102377,
-      0.6041392122766861
+      0.6253060979883267,
+      0.6205185703299136,
+      0.6156466091519252,
+      0.6106488247102356,
+      0.6041392122760121
      ],
      "reference": [
       0.6253642522500318,
@@ -283,8 +283,8 @@
       0.605780718042359
      ],
      "scale": "difference",
-     "log_ratio": 0.00012552152059337464,
-     "sem": 0.0005767413123925388,
+     "log_ratio": 0.0001255215204713389,
+     "sem": 0.0005767413124950654,
      "gam_wins": 3,
      "splits": 5
     },
@@ -319,22 +319,22 @@
      "tool": "pygam",
      "ok": true,
      "gam": [
-      0.6253060979883235,
-      0.6205185703298964,
-      0.6156466091518796,
-      0.6106488247102377,
-      0.6041392122766861
+      0.6253060979883267,
+      0.6205185703299136,
+      0.6156466091519252,
+      0.6106488247102356,
+      0.6041392122760121
      ],
      "reference": [
       0.6253418781254727,
       0.6200562348939495,
       0.6160474631408415,
       0.6090083219124985,
-      0.6060523390031051
+      0.6060523390031057
      ],
      "scale": "difference",
-     "log_ratio": -4.938452376876956e-05,
-     "sem": 0.000579431934691326,
+     "log_ratio": -4.9384523890938504e-05,
+     "sem": 0.0005794319347989073,
      "gam_wins": 3,
      "splits": 5
     },
@@ -369,11 +369,11 @@
      "tool": "ebm",
      "ok": true,
      "gam": [
-      0.6253060979883235,
-      0.6205185703298964,
-      0.6156466091518796,
-      0.6106488247102377,
-      0.6041392122766861
+      0.6253060979883267,
+      0.6205185703299136,
+      0.6156466091519252,
+      0.6106488247102356,
+      0.6041392122760121
      ],
      "reference": [
       0.6274153959144338,
@@ -383,8 +383,8 @@
       0.6213301854586407
      ],
      "scale": "difference",
-     "log_ratio": -0.006541121318228149,
-     "sem": 0.0027051649945631106,
+     "log_ratio": -0.006541121318350185,
+     "sem": 0.0027051649946980313,
      "gam_wins": 5,
      "splits": 5
     },
@@ -419,11 +419,11 @@
      "tool": "sklearn",
      "ok": true,
      "gam": [
-      0.6253060979883235,
-      0.6205185703298964,
-      0.6156466091518796,
-      0.6106488247102377,
-      0.6041392122766861
+      0.6253060979883267,
+      0.6205185703299136,
+      0.6156466091519252,
+      0.6106488247102356,
+      0.6041392122760121
      ],
      "reference": [
       0.6253506467620862,
@@ -433,8 +433,8 @@
       0.6061587045759421
      ],
      "scale": "difference",
-     "log_ratio": 5.033611756941614e-05,
-     "sem": 0.000633848937482775,
+     "log_ratio": 5.033611744738042e-05,
+     "sem": 0.000633848937592555,
      "gam_wins": 3,
      "splits": 5
     },
@@ -471,7 +471,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 13.47,
+   "seconds": 20.64,
    "message": "",
    "records": [
     {
@@ -479,7 +479,7 @@
      "metric": "deviance_share_of_constant",
      "tool": "",
      "ok": true,
-     "gam": 0.5902180573912534,
+     "gam": 0.5926305819940639,
      "most": 0.97,
      "least": null
     },
@@ -489,31 +489,31 @@
      "tool": "ebm",
      "ok": true,
      "gam": [
-      0.026215465999074528,
-      0.04145132353748624,
-      0.05416002185577655,
-      0.026548350391156352,
-      0.05215446964661991,
-      0.03106245578896359,
-      0.04220326238017749,
-      0.012557905768524539,
-      0.02997578625041875,
-      0.021170478864644654,
-      0.03388840170641222,
-      0.04324024769874239,
-      0.057577230390156275,
-      0.02970824515216953,
-      0.049067885725501095,
-      0.033943116124895624,
-      0.05995857005754735,
-      0.02878910343083111,
-      0.01761239444058558,
-      0.0271735851804405,
-      0.017570556894995964,
-      0.030280478094726674,
-      0.04288688722592317,
-      0.008822642117157765,
-      0.01951689089732395
+      0.026195095822688485,
+      0.043249061842884885,
+      0.05408604670461528,
+      0.025515864344250207,
+      0.05303084743756353,
+      0.032646367989067934,
+      0.042215561764566506,
+      0.012709321187767483,
+      0.03182107953283619,
+      0.021492112208898472,
+      0.03379246391585477,
+      0.042237081459565125,
+      0.05804562555655589,
+      0.029911874890025985,
+      0.04781262246936599,
+      0.0324869923685356,
+      0.056215341099644246,
+      0.03105773477655159,
+      0.016705157610234746,
+      0.02729600812914514,
+      0.018423423093698953,
+      0.03081148940412022,
+      0.04365771648400417,
+      0.01007251465230537,
+      0.019471790044916823
      ],
      "reference": [
       0.031451524554895006,
@@ -543,8 +543,8 @@
       0.023942900401859726
      ],
      "scale": "loss",
-     "log_ratio": -0.07280456591569125,
-     "sem": 0.08258368819111157,
+     "log_ratio": -0.06285384231819979,
+     "sem": 0.07860942261969811,
      "gam_wins": 15,
      "splits": 25
     }
@@ -556,7 +556,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 1.61,
+   "seconds": 2.92,
    "message": "",
    "records": [
     {
@@ -564,7 +564,7 @@
      "metric": "deviance_share_of_constant",
      "tool": "",
      "ok": true,
-     "gam": 0.8637342392777294,
+     "gam": 0.863748403304672,
      "most": 0.97,
      "least": null
     },
@@ -574,11 +574,11 @@
      "tool": "ebm",
      "ok": true,
      "gam": [
-      3.421788832853355,
-      3.1670883221335075,
-      3.128788199907641,
-      2.945406047563736,
-      2.764792435042155
+      3.421397489442719,
+      3.16731684737961,
+      3.13007489185437,
+      2.9453148474357542,
+      2.7640127566602373
      ],
      "reference": [
       3.4270161049969916,
@@ -588,8 +588,8 @@
       2.7787342262294703
      ],
      "scale": "loss",
-     "log_ratio": -0.005787328094465683,
-     "sem": 0.002935246705380475,
+     "log_ratio": -0.005776141866800569,
+     "sem": 0.002928523851414371,
      "gam_wins": 4,
      "splits": 5
     }
@@ -601,7 +601,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 4.37,
+   "seconds": 4.42,
    "message": "",
    "records": [
     {
@@ -609,7 +609,7 @@
      "metric": "eta_rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.038000058850420695,
+     "gam": 0.03800005885041964,
      "most": 0.12,
      "least": null
     },
@@ -619,14 +619,14 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.024476539030187244,
-      0.04543337487165769,
-      0.030911295477170895,
-      0.030907771480634443,
-      0.03910821940081582,
-      0.039377052476680705,
-      0.04679792138452034,
-      0.04698829668169844
+      0.02447653903018647,
+      0.045433374871658626,
+      0.030911295477172297,
+      0.0309077714806258,
+      0.03910821940081618,
+      0.039377052476680455,
+      0.046797921384520096,
+      0.046988296681697225
      ],
      "reference": [
       0.02714203228684309,
@@ -639,8 +639,8 @@
       0.04676178794236308
      ],
      "scale": "loss",
-     "log_ratio": -0.03740220232919393,
-     "sem": 0.01757545940863379,
+     "log_ratio": -0.037402202329228085,
+     "sem": 0.017575459408614404,
      "gam_wins": 5,
      "splits": 8
     }
@@ -652,7 +652,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 4.2,
+   "seconds": 4.32,
    "message": "",
    "records": [
     {
@@ -660,7 +660,7 @@
      "metric": "eta_rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.08939239356005765,
+     "gam": 0.08939239356005957,
      "most": 0.12,
      "least": null
     },
@@ -670,14 +670,14 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.1213443534450642,
+      0.12134435344508036,
       0.09579868590481128,
-      0.1131005261271711,
-      0.04717944861152749,
+      0.11310052612716862,
+      0.04717944861152966,
       0.1268855223548386,
-      0.09106484319706062,
-      0.03654515689518675,
-      0.08322061194480115
+      0.09106484319706085,
+      0.0365451568951863,
+      0.08322061194480088
      ],
      "reference": [
       0.12253522401785524,
@@ -690,8 +690,8 @@
       0.08734656744188972
      ],
      "scale": "loss",
-     "log_ratio": -0.05800771601288439,
-     "sem": 0.024887950956932046,
+     "log_ratio": -0.05800771601286638,
+     "sem": 0.02488795095693069,
      "gam_wins": 7,
      "splits": 8
     }
@@ -703,7 +703,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 2.22,
+   "seconds": 1.61,
    "message": "",
    "records": [
     {
@@ -711,7 +711,7 @@
      "metric": "eta_rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.138250306607602,
+     "gam": 0.138250306607601,
      "most": 0.2,
      "least": null
     },
@@ -721,14 +721,14 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.12224054547186888,
-      0.10374188887953965,
-      0.1702533802972053,
-      0.17513280667668935,
-      0.11750112200300471,
-      0.11166622679520895,
-      0.1969639566755338,
-      0.10850252606176557
+      0.12224054547186847,
+      0.1037418888795396,
+      0.17025338029720546,
+      0.1751328066766805,
+      0.11750112200300429,
+      0.11166622679521113,
+      0.19696395667553365,
+      0.10850252606176483
      ],
      "reference": [
       0.1227152721803495,
@@ -741,8 +741,8 @@
       0.1182161851373097
      ],
      "scale": "loss",
-     "log_ratio": -0.03785851535120388,
-     "sem": 0.01403593198758087,
+     "log_ratio": -0.03785851535120952,
+     "sem": 0.01403593198757648,
      "gam_wins": 7,
      "splits": 8
     }
@@ -754,7 +754,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 2.41,
+   "seconds": 3.34,
    "message": "",
    "records": [
     {
@@ -762,7 +762,7 @@
      "metric": "deviance_share_of_null",
      "tool": "",
      "ok": true,
-     "gam": 0.05208369130363551,
+     "gam": 0.05208357761828876,
      "most": 0.5,
      "least": null
     },
@@ -772,11 +772,11 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.003011803994956058,
-      0.002455230705808071,
-      0.0031445866737915967,
-      0.0029005095088040327,
-      0.0017135903239465483
+      0.003011804028866476,
+      0.0024552306987601783,
+      0.0031445861599920764,
+      0.0029005094910180863,
+      0.0017135619603104364
      ],
      "reference": [
       0.0030782529048645917,
@@ -786,8 +786,8 @@
       0.0017202701336165049
      ],
      "scale": "loss",
-     "log_ratio": 0.009841207515343143,
-     "sem": 0.010947409511002901,
+     "log_ratio": 0.009837864827174464,
+     "sem": 0.010948446078607137,
      "gam_wins": 2,
      "splits": 5
     }
@@ -799,7 +799,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 2.45,
+   "seconds": 2.3,
    "message": "",
    "records": [
     {
@@ -807,7 +807,7 @@
      "metric": "deviance_share_of_null",
      "tool": "",
      "ok": true,
-     "gam": 0.8654192092437658,
+     "gam": 0.8654192092437653,
      "most": 0.97,
      "least": null
     },
@@ -817,11 +817,11 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      3.6032527060359736,
-      2.940589679040599,
-      3.4131079159257993,
-      3.027719523502873,
-      2.473349920584274
+      3.6032527060359714,
+      2.9405896790406056,
+      3.4131079159257984,
+      3.027719523502861,
+      2.4733499205842726
      ],
      "reference": [
       3.5920488170661913,
@@ -831,8 +831,8 @@
       2.47854443378557
      ],
      "scale": "loss",
-     "log_ratio": 1.6165363242031436e-05,
-     "sem": 0.001672458713488421,
+     "log_ratio": 1.6165363241426536e-05,
+     "sem": 0.0016724587134892448,
      "gam_wins": 2,
      "splits": 5
     }
@@ -844,7 +844,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 3.33,
+   "seconds": 4.94,
    "message": "",
    "records": [
     {
@@ -852,7 +852,7 @@
      "metric": "deviance_share_of_null",
      "tool": "",
      "ok": true,
-     "gam": 0.8912028371569106,
+     "gam": 0.8912028371567967,
      "most": 0.97,
      "least": null
     },
@@ -862,11 +862,11 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      3.8631704958238564,
-      2.928662615974725,
-      3.421093946548511,
-      3.2206791104992045,
-      2.4849578132144714
+      3.863170495823794,
+      2.9286626159747495,
+      3.4210939465485515,
+      3.2206791104993147,
+      2.484957813212325
      ],
      "reference": [
       3.6519853944454086,
@@ -876,8 +876,8 @@
       2.4874349162021065
      ],
      "scale": "loss",
-     "log_ratio": 0.023757252334004032,
-     "sem": 0.014633885699429102,
+     "log_ratio": 0.023757252333838894,
+     "sem": 0.01463388569950329,
      "gam_wins": 1,
      "splits": 5
     }
@@ -889,7 +889,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 2.77,
+   "seconds": 3.85,
    "message": "",
    "records": [
     {
@@ -897,7 +897,7 @@
      "metric": "deviance_share_of_null",
      "tool": "",
      "ok": true,
-     "gam": 0.8983247560616854,
+     "gam": 0.8983247560616842,
      "most": 0.97,
      "least": null
     },
@@ -907,11 +907,11 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      3.926500882764087,
-      2.834271305365711,
+      3.9265008827640915,
+      2.8342713053657005,
       3.347478162396477,
-      3.279392807644117,
-      2.658131731479472
+      3.279392807644113,
+      2.658131731479459
      ],
      "reference": [
       3.9297178018244785,
@@ -921,8 +921,8 @@
       2.5693612279205
      ],
      "scale": "loss",
-     "log_ratio": 0.021528861763515393,
-     "sem": 0.016525443942170523,
+     "log_ratio": 0.021528861763513624,
+     "sem": 0.016525443942170356,
      "gam_wins": 3,
      "splits": 5
     }
@@ -934,7 +934,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 2.24,
+   "seconds": 2.28,
    "message": "",
    "records": [
     {
@@ -942,7 +942,7 @@
      "metric": "deviance_share_of_null",
      "tool": "",
      "ok": true,
-     "gam": 0.8657893032251738,
+     "gam": 0.8658082576445195,
      "most": 0.97,
      "least": null
     },
@@ -952,11 +952,11 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      3.624003172293222,
-      2.9600579911712175,
-      3.4106170088266734,
+      3.6240031722932233,
+      2.960057991171217,
+      3.4106170088266725,
       2.998405867306778,
-      2.471546282205244
+      2.4718848438934673
      ],
      "reference": [
       3.606628407585554,
@@ -966,8 +966,8 @@
       2.4759223031718616
      ],
      "scale": "loss",
-     "log_ratio": 0.0011451059318658549,
-     "sem": 0.0020279792518968455,
+     "log_ratio": 0.0011725008064067085,
+     "sem": 0.002018299932813907,
      "gam_wins": 2,
      "splits": 5
     }
@@ -979,7 +979,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 5.94,
+   "seconds": 5.67,
    "message": "",
    "records": [
     {
@@ -987,7 +987,7 @@
      "metric": "eta_rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.07060733357262297,
+     "gam": 0.07060733357279106,
      "most": 0.15,
      "least": null
     },
@@ -997,14 +997,14 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.06435765689055498,
-      0.10518527550878466,
-      0.06688117819547797,
-      0.06905543007789895,
-      0.06299846981617062,
-      0.06780686834656319,
-      0.07989878149373347,
-      0.048675008251799975
+      0.0643576568903591,
+      0.10518527550883043,
+      0.06688117819547894,
+      0.0690554300789373,
+      0.06299846981616085,
+      0.0678068683469882,
+      0.07989878149370361,
+      0.04867500825186998
      ],
      "reference": [
       0.07351893408725939,
@@ -1017,8 +1017,8 @@
       0.05144909462454036
      ],
      "scale": "loss",
-     "log_ratio": -0.07924494007702912,
-     "sem": 0.014982082536007047,
+     "log_ratio": -0.07924494007457664,
+     "sem": 0.014982082535982832,
      "gam_wins": 8,
      "splits": 8
     }
@@ -1026,21 +1026,11 @@
   },
   {
    "case": "tests/quality/quality_families.py::test_recovers_linear_predictor[beta-tensor]",
-   "outcome": "failed",
-   "finished": true,
-   "ended": false,
-   "gam_failed": true,
-   "seconds": 3.5,
-   "message": "../gam/gam/tests/quality/quality_families.py:158: in test_recovers_linear_predictor\n    gam = [rmse(predict(fit(s, f\"y ~ {terms}\", **family.options), grid)[\"eta\"], target) for s in splits]\n                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n../gam/gam/tests/quality/quality_harness.py:95: in fit\n    return gamfit.fit(split.train, formula, **options)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/site-packages/gamfit/_api.py:491: in fit\n    rust_module().fit_table(rows, formula, json.dumps(payload), warm_start_bytes)\nE   gamfit._rust.DataError: Invalid input: exact smoothing-corrected covariance unavailable: OuterHessianInverse { error: \"rho Hessian has negative curvature -3.052e-7 below the outer certificate's own bar 3.030e-7 on that direction -- the sum of the EXACT chain-rule term 1.787e-17 of `H_rho = diag(lambda) H_lambda diag(lambda) + diag(g_rho)` (not a resolution: one of the two exact terms) and the curvature resolution of an analytically-formed eigenvalue, which is Weyl's ||dH||_2, measured here as 3.030446e-7 [analytic (Weyl, ||dH||_2); set by criterion-contradicted negative curvature |lambda_min| of the certificate's judged rho-Hessian (the objective did not fall along its eigenvector)] from [eigensolver backward error=3.677149e-15, rho-Hessian symmetrization defect |(H - H')/2|_2=0.000000e0, outer-vs-correction rho-Hessian re-assembly defect |H_correction - H_outer|_2=2.307221e-9, outer-gradient re-evaluation defect max_k |g_fresh - g_outer|=0.000000e0, criterion-contradicted negative curvature |lambda_min| of the certificate's judged rho-Hessian (the objective did not fall along its eigenvector)=3.030446e-7] -- #2690, #2748); the penalty map certified 0 null direction(s) and 0 were deflated and 0 railed axis/axes excluded before judging, so the direction above was judged; the outer loop certified this point as a minimum, and the curvature is larger than everything this assembly's own exactly-zero identities say it could have got wrong, so this is a genuine contradiction rather than an unresolvable direction\" }\nE   variant: EstimationError::InvalidInput\nE   category: input",
-   "records": []
-  },
-  {
-   "case": "tests/quality/quality_families.py::test_recovers_linear_predictor[binomial_cloglog-additive]",
    "outcome": "passed",
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 2.95,
+   "seconds": 21.71,
    "message": "",
    "records": [
     {
@@ -1048,7 +1038,58 @@
      "metric": "eta_rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.1391128352443515,
+     "gam": 0.09599014050676266,
+     "most": 0.2,
+     "least": null
+    },
+    {
+     "kind": "versus",
+     "metric": "eta_rmse_to_truth",
+     "tool": "mgcv",
+     "ok": true,
+     "gam": [
+      0.09847768600947093,
+      0.10971734561387995,
+      0.09156271295809416,
+      0.07677716144527433,
+      0.1055783320118098,
+      0.10352954897136328,
+      0.09664480079623168,
+      0.08563353624797705
+     ],
+     "reference": [
+      0.1057685076225729,
+      0.11517851961053381,
+      0.09321902411606912,
+      0.09303779960040692,
+      0.08440387125003497,
+      0.07404317228389529,
+      0.09790809764903392,
+      0.0925398554737734
+     ],
+     "scale": "loss",
+     "log_ratio": 0.01730929752427534,
+     "sem": 0.061374292044883184,
+     "gam_wins": 6,
+     "splits": 8
+    }
+   ]
+  },
+  {
+   "case": "tests/quality/quality_families.py::test_recovers_linear_predictor[binomial_cloglog-additive]",
+   "outcome": "passed",
+   "finished": true,
+   "ended": true,
+   "gam_failed": false,
+   "seconds": 6.31,
+   "message": "",
+   "records": [
+    {
+     "kind": "bar",
+     "metric": "eta_rmse_to_truth",
+     "tool": "",
+     "ok": true,
+     "gam": 0.13911283524247728,
      "most": 0.3,
      "least": null
     },
@@ -1058,14 +1099,14 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.20178670407299612,
-      0.10303387909292062,
-      0.12399429945284014,
-      0.14040187635121748,
-      0.13865906342832213,
-      0.18652530556993718,
-      0.0870445153142817,
-      0.1314570386722966
+      0.20178670407299865,
+      0.10303387909300037,
+      0.1239942994426472,
+      0.1404018763518364,
+      0.13865906342373213,
+      0.1865253055699569,
+      0.08704451531335414,
+      0.13145703867229241
      ],
      "reference": [
       0.19691733492590244,
@@ -1078,8 +1119,8 @@
       0.13086540586839793
      ],
      "scale": "loss",
-     "log_ratio": -0.05796018110879661,
-     "sem": 0.02275427589204771,
+     "log_ratio": -0.05796018112388352,
+     "sem": 0.022754275899774478,
      "gam_wins": 6,
      "splits": 8
     }
@@ -1091,7 +1132,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 5.3,
+   "seconds": 8.0,
    "message": "",
    "records": [
     {
@@ -1099,7 +1140,7 @@
      "metric": "eta_rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.1592659978631722,
+     "gam": 0.1592659960887831,
      "most": 0.4,
      "least": null
     },
@@ -1109,14 +1150,14 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.11408420562703715,
-      0.1468252189643536,
-      0.1844673574216535,
-      0.18881774166959958,
-      0.14823518496667884,
-      0.2064009654630322,
-      0.11988805021580808,
-      0.16540925857721453
+      0.11408420562729932,
+      0.14682521894555595,
+      0.18446735742165038,
+      0.1888177416705955,
+      0.1482351849682892,
+      0.20640096546303308,
+      0.1198880502155998,
+      0.16540924439824156
      ],
      "reference": [
       0.128298169700712,
@@ -1129,8 +1170,8 @@
       0.17381602711897712
      ],
      "scale": "loss",
-     "log_ratio": -0.05713605047277251,
-     "sem": 0.02803376455348975,
+     "log_ratio": -0.057136061201759625,
+     "sem": 0.02803376414599307,
      "gam_wins": 6,
      "splits": 8
     }
@@ -1142,7 +1183,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 2.73,
+   "seconds": 3.4,
    "message": "",
    "records": [
     {
@@ -1150,7 +1191,7 @@
      "metric": "eta_rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.2138273130991764,
+     "gam": 0.2138273130995097,
      "most": 0.4,
      "least": null
     },
@@ -1160,14 +1201,14 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.21399890890034998,
-      0.1452531761996447,
-      0.23635178914575186,
-      0.22890497768805249,
-      0.2848354089862319,
-      0.21704992802874076,
-      0.14465825564032328,
-      0.23956606020431628
+      0.21399890890034928,
+      0.14525317619964134,
+      0.236351789145818,
+      0.22890497768719498,
+      0.2848354089862365,
+      0.21704992802853917,
+      0.1446582556439813,
+      0.239566060204317
      ],
      "reference": [
       0.2409140735895666,
@@ -1180,8 +1221,8 @@
       0.25895182191425303
      ],
      "scale": "loss",
-     "log_ratio": 0.045371334379336326,
-     "sem": 0.0629435695204583,
+     "log_ratio": 0.04537133438194699,
+     "sem": 0.06294356952001327,
      "gam_wins": 5,
      "splits": 8
     }
@@ -1193,7 +1234,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 5.62,
+   "seconds": 7.13,
    "message": "",
    "records": [
     {
@@ -1201,7 +1242,7 @@
      "metric": "eta_rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.20917728998142623,
+     "gam": 0.209177289980738,
      "most": 0.5,
      "least": null
     },
@@ -1211,14 +1252,14 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.23287776216640366,
-      0.17984833529172756,
-      0.2308249602307788,
-      0.19105090748189701,
-      0.19481111041788912,
-      0.23112383484911975,
-      0.20620706730602842,
-      0.2066743421075657
+      0.23287776215731684,
+      0.17984833528969568,
+      0.2308249602307898,
+      0.19105090748199777,
+      0.19481111042005458,
+      0.23112383484905485,
+      0.20620706730943117,
+      0.20667434210756344
      ],
      "reference": [
       0.20413834161772368,
@@ -1231,8 +1272,8 @@
       0.2078697304472906
      ],
      "scale": "loss",
-     "log_ratio": -0.040131965893560426,
-     "sem": 0.03420530680549011,
+     "log_ratio": -0.040131965896362504,
+     "sem": 0.034205306801898774,
      "gam_wins": 6,
      "splits": 8
     }
@@ -1244,7 +1285,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 2.82,
+   "seconds": 3.58,
    "message": "",
    "records": [
     {
@@ -1252,7 +1293,7 @@
      "metric": "eta_rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.14185444821645465,
+     "gam": 0.1418544482163821,
      "most": 0.3,
      "least": null
     },
@@ -1262,14 +1303,14 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.17044442632086912,
-      0.09296713705682948,
-      0.10056857292145477,
-      0.14043352897023295,
-      0.23341651736525088,
-      0.15100899526631492,
-      0.08819532581564629,
-      0.15780108201503884
+      0.1704444263208804,
+      0.09296713705682519,
+      0.10056857292145456,
+      0.14043352896949138,
+      0.2334165173652495,
+      0.15100899526631636,
+      0.08819532581580096,
+      0.15780108201503834
      ],
      "reference": [
       0.1829945179025684,
@@ -1282,8 +1323,8 @@
       0.162977022328091
      ],
      "scale": "loss",
-     "log_ratio": -0.016362263215626564,
-     "sem": 0.02684937578306055,
+     "log_ratio": -0.01636226321606516,
+     "sem": 0.026849375782980366,
      "gam_wins": 5,
      "splits": 8
     }
@@ -1295,7 +1336,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 4.34,
+   "seconds": 6.87,
    "message": "",
    "records": [
     {
@@ -1303,7 +1344,7 @@
      "metric": "eta_rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.15040758200567453,
+     "gam": 0.15040758199565313,
      "most": 0.4,
      "least": null
     },
@@ -1313,14 +1354,14 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.11013116855615157,
-      0.18760838335783692,
-      0.18832862604523373,
-      0.15623901248275793,
-      0.13652218742531527,
-      0.18662496091096772,
-      0.10558127542647416,
-      0.13222504184065895
+      0.11013116855572547,
+      0.1876083833579579,
+      0.18832862604523615,
+      0.15623901248275607,
+      0.13652218742662725,
+      0.1866249609107465,
+      0.1055812753129231,
+      0.13222504187325246
      ],
      "reference": [
       0.11886750205435333,
@@ -1333,8 +1374,8 @@
       0.12575577276126268
      ],
      "scale": "loss",
-     "log_ratio": -0.03834026974206768,
-     "sem": 0.02751086999566736,
+     "log_ratio": -0.03834026984504057,
+     "sem": 0.027510870081675128,
      "gam_wins": 5,
      "splits": 8
     }
@@ -1346,7 +1387,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 1.87,
+   "seconds": 2.72,
    "message": "",
    "records": [
     {
@@ -1354,7 +1395,7 @@
      "metric": "eta_rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.08056549720420213,
+     "gam": 0.08056549720414222,
      "most": 0.2,
      "least": null
     },
@@ -1364,14 +1405,14 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.06498360187745571,
-      0.08095876668626992,
-      0.11122920559083864,
-      0.07670596182399288,
-      0.060779777434138205,
-      0.10615618694877427,
-      0.07438474031415393,
-      0.06932573695799348
+      0.06498360187761577,
+      0.08095876668596563,
+      0.11122920559078925,
+      0.07670596182396189,
+      0.06077977743413489,
+      0.10615618694861567,
+      0.07438474031415751,
+      0.06932573695789712
      ],
      "reference": [
       0.07379948750144191,
@@ -1384,8 +1425,8 @@
       0.07009262391905903
      ],
      "scale": "loss",
-     "log_ratio": -0.0948785131075775,
-     "sem": 0.024351542180737182,
+     "log_ratio": -0.09487851310820668,
+     "sem": 0.0243515421809307,
      "gam_wins": 8,
      "splits": 8
     }
@@ -1397,7 +1438,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 2.73,
+   "seconds": 3.94,
    "message": "",
    "records": [
     {
@@ -1405,7 +1446,7 @@
      "metric": "eta_rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.1011738207054642,
+     "gam": 0.10117383560999131,
      "most": 0.3,
      "least": null
     },
@@ -1415,14 +1456,14 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.08879169730920716,
-      0.11869095149773191,
-      0.10670290349514604,
-      0.09431555069821065,
-      0.09018098435451617,
-      0.1377068414255238,
-      0.08380224051528143,
-      0.08919939634809644
+      0.08879182038876389,
+      0.11869095149767223,
+      0.10670290349513764,
+      0.09431555069889498,
+      0.09018098159849287,
+      0.13770684142561246,
+      0.08380223942661921,
+      0.08919939634873723
      ],
      "reference": [
       0.09524021119634564,
@@ -1435,8 +1476,8 @@
       0.08539846418934426
      ],
      "scale": "loss",
-     "log_ratio": -0.036558764970950015,
-     "sem": 0.037530577951953,
+     "log_ratio": -0.036558597143160565,
+     "sem": 0.037530558440189564,
      "gam_wins": 4,
      "splits": 8
     }
@@ -1444,322 +1485,6 @@
   },
   {
    "case": "tests/quality/quality_families.py::test_recovers_linear_predictor[negbin-additive]",
-   "outcome": "passed",
-   "finished": true,
-   "ended": true,
-   "gam_failed": false,
-   "seconds": 2.19,
-   "message": "",
-   "records": [
-    {
-     "kind": "bar",
-     "metric": "eta_rmse_to_truth",
-     "tool": "",
-     "ok": true,
-     "gam": 0.11408712547514575,
-     "most": 0.25,
-     "least": null
-    },
-    {
-     "kind": "versus",
-     "metric": "eta_rmse_to_truth",
-     "tool": "mgcv",
-     "ok": true,
-     "gam": [
-      0.15033236364855923,
-      0.0984875478864477,
-      0.10070340689862416,
-      0.13780119800660315,
-      0.08287708368341762,
-      0.14014496326409984,
-      0.09931017963232298,
-      0.10304026078109135
-     ],
-     "reference": [
-      0.15346791838837856,
-      0.12292520296061851,
-      0.11217793779626639,
-      0.13963914337581554,
-      0.08721515676591271,
-      0.15729140165184424,
-      0.09736734732477659,
-      0.10581381181162569
-     ],
-     "scale": "loss",
-     "log_ratio": -0.06708644189151773,
-     "sem": 0.027512659669120285,
-     "gam_wins": 7,
-     "splits": 8
-    }
-   ]
-  },
-  {
-   "case": "tests/quality/quality_families.py::test_recovers_linear_predictor[negbin-tensor]",
-   "outcome": "failed",
-   "finished": true,
-   "ended": false,
-   "gam_failed": true,
-   "seconds": 4.47,
-   "message": "../gam/gam/tests/quality/quality_families.py:158: in test_recovers_linear_predictor\n    gam = [rmse(predict(fit(s, f\"y ~ {terms}\", **family.options), grid)[\"eta\"], target) for s in splits]\n                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n../gam/gam/tests/quality/quality_harness.py:95: in fit\n    return gamfit.fit(split.train, formula, **options)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/site-packages/gamfit/_api.py:491: in fit\n    rust_module().fit_table(rows, formula, json.dumps(payload), warm_start_bytes)\nE   gamfit._rust.ConvergenceError: Negative-binomial (theta, rho) optimization did not certify a joint optimum within 200 round(s): projected rho-gradient 8.595e-5 against 3.356e-3, theta-score Newton residual 7.710e-9 against the score's own rounding band 2.756e-12 plus a root displacement of none, because the judged rho curvature is not positive definite. A fit is only minted when both analytic partials are stationary at one identical point; resume from theta=3.696553e0 and rho=[6.219918912524568, -4.299422570231667, 17.457789162275777, 18.120176741975566, 11.708193202508337, -2.3950008090336348, 10.048070748039773].\nE   variant: EstimationError::NegativeBinomialAlternationDidNotConverge\nE   category: convergence",
-   "records": []
-  },
-  {
-   "case": "tests/quality/quality_families.py::test_recovers_linear_predictor[poisson-additive]",
-   "outcome": "passed",
-   "finished": true,
-   "ended": true,
-   "gam_failed": false,
-   "seconds": 1.91,
-   "message": "",
-   "records": [
-    {
-     "kind": "bar",
-     "metric": "eta_rmse_to_truth",
-     "tool": "",
-     "ok": true,
-     "gam": 0.11348505329277661,
-     "most": 0.2,
-     "least": null
-    },
-    {
-     "kind": "versus",
-     "metric": "eta_rmse_to_truth",
-     "tool": "mgcv",
-     "ok": true,
-     "gam": [
-      0.07866456459852811,
-      0.09315150998696228,
-      0.08222376185319821,
-      0.1317699465306349,
-      0.1493754968373085,
-      0.18569113454319897,
-      0.0811040398353085,
-      0.1058999721570735
-     ],
-     "reference": [
-      0.07482884216497487,
-      0.09478432618814472,
-      0.08581759162085373,
-      0.09745416831616548,
-      0.1547782871715093,
-      0.1958139973561589,
-      0.09786967825513575,
-      0.11832125703791076
-     ],
-     "scale": "loss",
-     "log_ratio": -0.011989381880696447,
-     "sem": 0.05109123707702308,
-     "gam_wins": 6,
-     "splits": 8
-    }
-   ]
-  },
-  {
-   "case": "tests/quality/quality_families.py::test_recovers_linear_predictor[poisson-tensor]",
-   "outcome": "passed",
-   "finished": true,
-   "ended": true,
-   "gam_failed": false,
-   "seconds": 3.24,
-   "message": "",
-   "records": [
-    {
-     "kind": "bar",
-     "metric": "eta_rmse_to_truth",
-     "tool": "",
-     "ok": true,
-     "gam": 0.11552121125485319,
-     "most": 0.3,
-     "least": null
-    },
-    {
-     "kind": "versus",
-     "metric": "eta_rmse_to_truth",
-     "tool": "mgcv",
-     "ok": true,
-     "gam": [
-      0.1256173153644202,
-      0.14798086384188425,
-      0.1152091555840088,
-      0.11207727951564443,
-      0.06720057672914467,
-      0.1290296314632721,
-      0.11710828908418758,
-      0.10994657845626342
-     ],
-     "reference": [
-      0.12679517989151592,
-      0.16544990576196128,
-      0.10518747709962697,
-      0.11508470162165325,
-      0.07085802957142062,
-      0.13335445522439773,
-      0.1258202306444393,
-      0.1147839135421448
-     ],
-     "scale": "loss",
-     "log_ratio": -0.03214626296707311,
-     "sem": 0.020767711975648032,
-     "gam_wins": 7,
-     "splits": 8
-    }
-   ]
-  },
-  {
-   "case": "tests/quality/quality_families.py::test_recovers_linear_predictor[student_t-additive]",
-   "outcome": "passed",
-   "finished": true,
-   "ended": true,
-   "gam_failed": false,
-   "seconds": 3.49,
-   "message": "",
-   "records": [
-    {
-     "kind": "bar",
-     "metric": "eta_rmse_to_truth",
-     "tool": "",
-     "ok": true,
-     "gam": 0.06012340682306852,
-     "most": 0.12,
-     "least": null
-    },
-    {
-     "kind": "versus",
-     "metric": "eta_rmse_to_truth",
-     "tool": "mgcv",
-     "ok": true,
-     "gam": [
-      0.05150300084337124,
-      0.06620397199924702,
-      0.058460164591345745,
-      0.07663223967628693,
-      0.05167268516099241,
-      0.05764560807766681,
-      0.047386085000414274,
-      0.07148349923522372
-     ],
-     "reference": [
-      0.04755707298783477,
-      0.07338991282313147,
-      0.06767059487690957,
-      0.06023858860253568,
-      0.04915422575314098,
-      0.045326593006951486,
-      0.0416174521390746,
-      0.06824749086950838
-     ],
-     "scale": "loss",
-     "log_ratio": 0.06719796284149332,
-     "sem": 0.04990827366299137,
-     "gam_wins": 2,
-     "splits": 8
-    }
-   ]
-  },
-  {
-   "case": "tests/quality/quality_families.py::test_recovers_linear_predictor[student_t-tensor]",
-   "outcome": "passed",
-   "finished": true,
-   "ended": true,
-   "gam_failed": false,
-   "seconds": 8.96,
-   "message": "",
-   "records": [
-    {
-     "kind": "bar",
-     "metric": "eta_rmse_to_truth",
-     "tool": "",
-     "ok": true,
-     "gam": 0.08046757595151541,
-     "most": 0.15,
-     "least": null
-    },
-    {
-     "kind": "versus",
-     "metric": "eta_rmse_to_truth",
-     "tool": "mgcv",
-     "ok": true,
-     "gam": [
-      0.07645375462093616,
-      0.0881473198581278,
-      0.07672737769849133,
-      0.08105345106671684,
-      0.07391776705793034,
-      0.06736229998440427,
-      0.07417405665799903,
-      0.1059045806675175
-     ],
-     "reference": [
-      0.07598871870388947,
-      0.0957009248086444,
-      0.07348345777780556,
-      0.08073484683148033,
-      0.07729925713962979,
-      0.05509663030734846,
-      0.0624983873431417,
-      0.09618571677838016
-     ],
-     "scale": "loss",
-     "log_ratio": 0.049352082857718374,
-     "sem": 0.0354044330956548,
-     "gam_wins": 2,
-     "splits": 8
-    }
-   ]
-  },
-  {
-   "case": "tests/quality/quality_families.py::test_recovers_linear_predictor[tweedie-additive]",
-   "outcome": "passed",
-   "finished": true,
-   "ended": true,
-   "gam_failed": false,
-   "seconds": 2.69,
-   "message": "",
-   "records": [
-    {
-     "kind": "bar",
-     "metric": "eta_rmse_to_truth",
-     "tool": "",
-     "ok": true,
-     "gam": 0.12362597449162288,
-     "most": 0.3,
-     "least": null
-    },
-    {
-     "kind": "versus",
-     "metric": "eta_rmse_to_truth",
-     "tool": "mgcv",
-     "ok": true,
-     "gam": [
-      0.13012966361868086,
-      0.09651524586063384,
-      0.1516340355622072,
-      0.15727447248542706,
-      0.12950644404482317,
-      0.15297931195324965,
-      0.0895178524477325,
-      0.08145076996022872
-     ],
-     "reference": [
-      0.13283979880438856,
-      0.12401330859010423,
-      0.14719426989980985,
-      0.16954956679135944,
-      0.1377789333735816,
-      0.1617420236944546,
-      0.10894086442846385,
-      0.08971016060407587
-     ],
-     "scale": "loss",
-     "log_ratio": -0.09091358426801774,
-     "sem": 0.03232187291472776,
-     "gam_wins": 7,
-     "splits": 8
-    }
-   ]
-  },
-  {
-   "case": "tests/quality/quality_families.py::test_recovers_linear_predictor[tweedie-tensor]",
    "outcome": "passed",
    "finished": true,
    "ended": true,
@@ -1772,7 +1497,323 @@
      "metric": "eta_rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.1915026680031196,
+     "gam": 0.11408712547484415,
+     "most": 0.25,
+     "least": null
+    },
+    {
+     "kind": "versus",
+     "metric": "eta_rmse_to_truth",
+     "tool": "mgcv",
+     "ok": true,
+     "gam": [
+      0.15033236364869954,
+      0.09848754788624454,
+      0.10070340689862411,
+      0.13780119800660268,
+      0.08287708368091279,
+      0.1401449632636926,
+      0.09931017963260404,
+      0.10304026078137285
+     ],
+     "reference": [
+      0.15346791838837856,
+      0.12292520296061851,
+      0.11217793779626639,
+      0.13963914337581554,
+      0.08721515676591271,
+      0.15729140165184424,
+      0.09736734732477659,
+      0.10581381181162569
+     ],
+     "scale": "loss",
+     "log_ratio": -0.06708644189510535,
+     "sem": 0.027512659669362616,
+     "gam_wins": 7,
+     "splits": 8
+    }
+   ]
+  },
+  {
+   "case": "tests/quality/quality_families.py::test_recovers_linear_predictor[negbin-tensor]",
+   "outcome": "failed",
+   "finished": true,
+   "ended": false,
+   "gam_failed": true,
+   "seconds": 8.71,
+   "message": "../gam/gam/tests/quality/quality_families.py:158: in test_recovers_linear_predictor\n    gam = [rmse(predict(fit(s, f\"y ~ {terms}\", **family.options), grid)[\"eta\"], target) for s in splits]\n                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n../gam/gam/tests/quality/quality_harness.py:95: in fit\n    return gamfit.fit(split.train, formula, **options)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/site-packages/gamfit/_api.py:343: in fit\n    rust_module().fit_table(\nE   gamfit._rust.ConvergenceError: Negative-binomial (theta, rho) optimization did not certify a joint optimum within 200 round(s): projected rho-gradient 8.595e-5 against 3.356e-3, theta-score Newton residual 7.711e-9 against the score's own rounding band 2.756e-12 plus a root displacement of none, because the judged rho curvature is not positive definite. A fit is only minted when both analytic partials are stationary at one identical point; resume from theta=3.696553e0 and rho=[6.2199189125337515, -4.2994225028010336, 17.457783523015877, 18.12019736236005, 11.708191922567678, -2.3950008226960025, 10.04807137028164].\nE   variant: EstimationError::NegativeBinomialAlternationDidNotConverge\nE   category: convergence\nE   help: There is no model, because the fit stopped before it reached an optimum. Try fewer terms or a smaller k, and look for a separated outcome, extreme values, or two columns that carry the same information. If that does not help, please report this message at https://github.com/SauersML/gam/issues.",
+   "records": []
+  },
+  {
+   "case": "tests/quality/quality_families.py::test_recovers_linear_predictor[poisson-additive]",
+   "outcome": "passed",
+   "finished": true,
+   "ended": true,
+   "gam_failed": false,
+   "seconds": 2.19,
+   "message": "",
+   "records": [
+    {
+     "kind": "bar",
+     "metric": "eta_rmse_to_truth",
+     "tool": "",
+     "ok": true,
+     "gam": 0.11348505329292159,
+     "most": 0.2,
+     "least": null
+    },
+    {
+     "kind": "versus",
+     "metric": "eta_rmse_to_truth",
+     "tool": "mgcv",
+     "ok": true,
+     "gam": [
+      0.07866456459818916,
+      0.09315150998853139,
+      0.08222376185319846,
+      0.13176994653063576,
+      0.14937549683730914,
+      0.18569113454312708,
+      0.0811040398353084,
+      0.1058999721570733
+     ],
+     "reference": [
+      0.07482884216497487,
+      0.09478432618814472,
+      0.08581759162085373,
+      0.09745416831616548,
+      0.1547782871715093,
+      0.1958139973561589,
+      0.09786967825513575,
+      0.11832125703791076
+     ],
+     "scale": "loss",
+     "log_ratio": -0.011989381879176544,
+     "sem": 0.05109123707690439,
+     "gam_wins": 6,
+     "splits": 8
+    }
+   ]
+  },
+  {
+   "case": "tests/quality/quality_families.py::test_recovers_linear_predictor[poisson-tensor]",
+   "outcome": "passed",
+   "finished": true,
+   "ended": true,
+   "gam_failed": false,
+   "seconds": 5.02,
+   "message": "",
+   "records": [
+    {
+     "kind": "bar",
+     "metric": "eta_rmse_to_truth",
+     "tool": "",
+     "ok": true,
+     "gam": 0.11552130231094145,
+     "most": 0.3,
+     "least": null
+    },
+    {
+     "kind": "versus",
+     "metric": "eta_rmse_to_truth",
+     "tool": "mgcv",
+     "ok": true,
+     "gam": [
+      0.12561731536439993,
+      0.14798086384190692,
+      0.11520915558400907,
+      0.11207730928812831,
+      0.06720128149283724,
+      0.12902963138553752,
+      0.1171082890847668,
+      0.1099465724459458
+     ],
+     "reference": [
+      0.12679517989151592,
+      0.16544990576196128,
+      0.10518747709962697,
+      0.11508470162165325,
+      0.07085802957142062,
+      0.13335445522439773,
+      0.1258202306444393,
+      0.1147839135421448
+     ],
+     "scale": "loss",
+     "log_ratio": -0.032144925743441216,
+     "sem": 0.020767525804354776,
+     "gam_wins": 7,
+     "splits": 8
+    }
+   ]
+  },
+  {
+   "case": "tests/quality/quality_families.py::test_recovers_linear_predictor[student_t-additive]",
+   "outcome": "passed",
+   "finished": true,
+   "ended": true,
+   "gam_failed": false,
+   "seconds": 3.74,
+   "message": "",
+   "records": [
+    {
+     "kind": "bar",
+     "metric": "eta_rmse_to_truth",
+     "tool": "",
+     "ok": true,
+     "gam": 0.06012340681194665,
+     "most": 0.12,
+     "least": null
+    },
+    {
+     "kind": "versus",
+     "metric": "eta_rmse_to_truth",
+     "tool": "mgcv",
+     "ok": true,
+     "gam": [
+      0.051503000843417926,
+      0.06620397199917659,
+      0.058460164591345926,
+      0.07663223967628693,
+      0.051672685071482274,
+      0.0576456080776656,
+      0.047386085000415835,
+      0.07148349923578218
+     ],
+     "reference": [
+      0.04755707298783477,
+      0.07338991282313147,
+      0.06767059487690957,
+      0.06023858860253568,
+      0.04915422575314098,
+      0.045326593006951486,
+      0.0416174521390746,
+      0.06824749086950838
+     ],
+     "scale": "loss",
+     "log_ratio": 0.0671979626259205,
+     "sem": 0.04990827367368113,
+     "gam_wins": 2,
+     "splits": 8
+    }
+   ]
+  },
+  {
+   "case": "tests/quality/quality_families.py::test_recovers_linear_predictor[student_t-tensor]",
+   "outcome": "passed",
+   "finished": true,
+   "ended": true,
+   "gam_failed": false,
+   "seconds": 12.03,
+   "message": "",
+   "records": [
+    {
+     "kind": "bar",
+     "metric": "eta_rmse_to_truth",
+     "tool": "",
+     "ok": true,
+     "gam": 0.08046757598758003,
+     "most": 0.15,
+     "least": null
+    },
+    {
+     "kind": "versus",
+     "metric": "eta_rmse_to_truth",
+     "tool": "mgcv",
+     "ok": true,
+     "gam": [
+      0.07645375461749121,
+      0.0881473198668307,
+      0.07672737774437587,
+      0.08105345106671734,
+      0.07391776739145035,
+      0.06736229998510665,
+      0.0741740565611654,
+      0.10590458066750263
+     ],
+     "reference": [
+      0.07598871870388947,
+      0.0957009248086444,
+      0.07348345777780556,
+      0.08073484683148033,
+      0.07729925713962979,
+      0.05509663030734846,
+      0.0624983873431417,
+      0.09618571677838016
+     ],
+     "scale": "loss",
+     "log_ratio": 0.04935208334128519,
+     "sem": 0.03540443279463214,
+     "gam_wins": 2,
+     "splits": 8
+    }
+   ]
+  },
+  {
+   "case": "tests/quality/quality_families.py::test_recovers_linear_predictor[tweedie-additive]",
+   "outcome": "passed",
+   "finished": true,
+   "ended": true,
+   "gam_failed": false,
+   "seconds": 3.95,
+   "message": "",
+   "records": [
+    {
+     "kind": "bar",
+     "metric": "eta_rmse_to_truth",
+     "tool": "",
+     "ok": true,
+     "gam": 0.12362597449175282,
+     "most": 0.3,
+     "least": null
+    },
+    {
+     "kind": "versus",
+     "metric": "eta_rmse_to_truth",
+     "tool": "mgcv",
+     "ok": true,
+     "gam": [
+      0.13012966361932804,
+      0.09651524586072417,
+      0.15163403556233765,
+      0.15727447248558366,
+      0.1295064440448213,
+      0.15297931195325198,
+      0.08951785244774828,
+      0.08145076996022751
+     ],
+     "reference": [
+      0.13283979880438856,
+      0.12401330859010423,
+      0.14719426989980985,
+      0.16954956679135944,
+      0.1377789333735816,
+      0.1617420236944546,
+      0.10894086442846385,
+      0.08971016060407587
+     ],
+     "scale": "loss",
+     "log_ratio": -0.0909135842670268,
+     "sem": 0.03232187291489415,
+     "gam_wins": 7,
+     "splits": 8
+    }
+   ]
+  },
+  {
+   "case": "tests/quality/quality_families.py::test_recovers_linear_predictor[tweedie-tensor]",
+   "outcome": "passed",
+   "finished": true,
+   "ended": true,
+   "gam_failed": false,
+   "seconds": 6.18,
+   "message": "",
+   "records": [
+    {
+     "kind": "bar",
+     "metric": "eta_rmse_to_truth",
+     "tool": "",
+     "ok": true,
+     "gam": 0.1915026680127007,
      "most": 0.4,
      "least": null
     },
@@ -1782,14 +1823,14 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.13109518642984663,
-      0.1879907585863803,
-      0.21919183051734098,
-      0.26692814168281126,
-      0.1744516701810898,
-      0.21703326873304865,
-      0.15874024661524547,
-      0.17659024127919368
+      0.13109518643011417,
+      0.18799075858640027,
+      0.21919183051733826,
+      0.2669281416828073,
+      0.17445167017162364,
+      0.21703326873307244,
+      0.15874024670105624,
+      0.17659024127919318
      ],
      "reference": [
       0.12406421506159701,
@@ -1802,8 +1843,8 @@
       0.19855250397173774
      ],
      "scale": "loss",
-     "log_ratio": 0.03026800993301576,
-     "sem": 0.059022203067067826,
+     "log_ratio": 0.03026800999408296,
+     "sem": 0.059022203017931985,
      "gam_wins": 3,
      "splits": 8
     }
@@ -1815,7 +1856,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 8.95,
+   "seconds": 11.4,
    "message": "",
    "records": [
     {
@@ -1823,7 +1864,7 @@
      "metric": "rmse_share_of_range",
      "tool": "",
      "ok": true,
-     "gam": 0.09996178565346568,
+     "gam": 0.10057999683458498,
      "most": 0.25,
      "least": null
     },
@@ -1832,7 +1873,7 @@
      "metric": "coverage",
      "tool": "",
      "ok": true,
-     "gam": 0.9330718954248367,
+     "gam": 0.93281045751634,
      "most": null,
      "least": 0.8
     },
@@ -1841,8 +1882,8 @@
      "metric": "lean_beyond_mgcv",
      "tool": "",
      "ok": true,
-     "gam": 0.009019607843137257,
-     "most": 0.026033713858935305,
+     "gam": 0.009281045751633988,
+     "most": 0.02625611420607145,
      "least": null
     },
     {
@@ -1851,31 +1892,31 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.038468278198956166,
-      0.04155489928690876,
-      0.02505129889108577,
-      0.04342164926771519,
-      0.07263915415469971,
-      0.06263736489316751,
-      0.05858690829422539,
-      0.046531917463374026,
-      0.041994766202739196,
-      0.024969494354366812,
-      0.11053733184046065,
-      0.034988836727492596,
-      0.014269923800211755,
-      0.06460637483003415,
-      0.03652585018678457,
-      0.013329080880913466,
-      0.055695199650196925,
-      0.05506903201769792,
-      0.06250839603301592,
-      0.09703567165266447,
-      0.03863006196585416,
-      0.03279305136892871,
-      0.05906149275462682,
-      0.04192668118320305,
-      0.09133585027550155
+      0.03944527421432462,
+      0.04185671870458336,
+      0.025086792269780993,
+      0.04454595290022441,
+      0.07324041089883125,
+      0.06236126334928172,
+      0.06068078213716862,
+      0.046806514174105,
+      0.04136026862372162,
+      0.023854526806469895,
+      0.11053495608529573,
+      0.03509564047791952,
+      0.01568078694538232,
+      0.06493334423326409,
+      0.03580949328536723,
+      0.014109801995668353,
+      0.05545289955054009,
+      0.05455363455753333,
+      0.06211021954029811,
+      0.09701538781123706,
+      0.03802082994241769,
+      0.03207516387346448,
+      0.061353473271504984,
+      0.04284272117466038,
+      0.09315992845741031
      ],
      "reference": [
       0.034908043193166316,
@@ -1905,9 +1946,9 @@
       0.09583507858932748
      ],
      "scale": "loss",
-     "log_ratio": 0.04443496769596875,
-     "sem": 0.03450675518442471,
-     "gam_wins": 11,
+     "log_ratio": 0.05258512040358829,
+     "sem": 0.03127536020387332,
+     "gam_wins": 9,
      "splits": 25
     }
    ]
@@ -1918,7 +1959,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 5.53,
+   "seconds": 2.42,
    "message": "",
    "records": [
     {
@@ -1926,7 +1967,7 @@
      "metric": "largest_mean_shift_in_sds",
      "tool": "",
      "ok": true,
-     "gam": 0.013742616118042582,
+     "gam": 0.016156391004094668,
      "most": 0.05,
      "least": null
     },
@@ -1935,7 +1976,7 @@
      "metric": "largest_variance_error",
      "tool": "",
      "ok": true,
-     "gam": 0.030684431600526918,
+     "gam": 0.07152571066456015,
      "most": 0.12,
      "least": null
     }
@@ -1947,7 +1988,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 5.32,
+   "seconds": 7.56,
    "message": "",
    "records": [
     {
@@ -1955,7 +1996,7 @@
      "metric": "worst_rhat",
      "tool": "",
      "ok": true,
-     "gam": 1.0047592323384065,
+     "gam": 1.001725513371396,
      "most": 1.05,
      "least": null
     },
@@ -1964,7 +2005,7 @@
      "metric": "drawn_minus_reported_mean",
      "tool": "",
      "ok": true,
-     "gam": 0.0024570345249389186,
+     "gam": 0.000770828119494156,
      "most": 0.01,
      "least": null
     },
@@ -1973,7 +2014,7 @@
      "metric": "drawn_over_reported_width",
      "tool": "",
      "ok": true,
-     "gam": 0.045731979825659685,
+     "gam": 0.034148233913331216,
      "most": 0.05,
      "least": null
     },
@@ -1983,20 +2024,20 @@
      "tool": "mgcv_gam.mh",
      "ok": true,
      "gam": [
-      0.20105203443093345,
-      0.1802696927919421,
-      0.18969016709241132,
-      0.3444751531531828
+      0.19883402917578485,
+      0.17786607623225703,
+      0.19818276286038922,
+      0.37377293643313686
      ],
      "reference": [
-      0.23323700851723767,
-      0.18437057258375528,
-      0.1852112662687216,
-      0.47654699246218357
+      0.22809809910568773,
+      0.18426031129028653,
+      0.18581139641604977,
+      0.48050831096642826
      ],
      "scale": "loss",
-     "log_ratio": -0.11790864139502522,
-     "sem": 0.07791335173412396,
+     "log_ratio": -0.08984062380401905,
+     "sem": 0.06774278901034445,
      "gam_wins": 3,
      "splits": 4
     },
@@ -2006,21 +2047,21 @@
      "tool": "mgcv_gam.mh",
      "ok": true,
      "gam": [
-      0.05324714803543585,
-      0.033297056375407086,
-      0.05825453735958651,
-      0.07971348671637798
+      0.05437533792069104,
+      0.032748260655674384,
+      0.05815892311885815,
+      0.07945522403190745
      ],
      "reference": [
-      0.06152926436444359,
-      0.032689062989679135,
-      0.055411620617702405,
-      0.08418255458097582
+      0.06217908899643658,
+      0.033596697577723725,
+      0.056908903604690725,
+      0.08335835227325691
      ],
      "scale": "loss",
-     "log_ratio": -0.032664121604677895,
-     "sem": 0.043253878900304174,
-     "gam_wins": 2,
+     "log_ratio": -0.046478408051491865,
+     "sem": 0.03262158328586237,
+     "gam_wins": 3,
      "splits": 4
     }
    ]
@@ -2031,7 +2072,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 6.22,
+   "seconds": 8.97,
    "message": "",
    "records": [
     {
@@ -2057,8 +2098,8 @@
      "metric": "mean_coverage_error",
      "tool": "",
      "ok": true,
-     "gam": 0.000773195876288546,
-     "most": 0.05563446974636049,
+     "gam": 0.0010309278350515427,
+     "most": 0.05483332969843979,
      "least": null
     },
     {
@@ -2066,8 +2107,8 @@
      "metric": "mean_lean_beyond_mgcv",
      "tool": "",
      "ok": true,
-     "gam": 0.0028350515463917538,
-     "most": 0.013426806668504335,
+     "gam": 0.0030927835051546408,
+     "most": 0.014166558054564637,
      "least": null
     },
     {
@@ -2076,46 +2117,46 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.832486625961047,
-      0.888952083295084,
-      0.8232501977283899,
-      1.1205316976527744,
-      0.9200999890427677,
+      0.8324866259609833,
+      0.888952083295099,
+      0.8232501977284145,
+      1.1205316976528221,
+      0.9200999890427659,
       0.9552897902881003,
-      0.9108592218581413,
-      1.1767372482249767,
-      0.9401670929323898,
-      0.9256399476860759,
+      0.9108592218581247,
+      1.1767372482250293,
+      0.9401670929324082,
+      0.9256399476860464,
       0.9829008511868771,
-      0.9323441985944659,
-      2.27899577022638,
-      0.8313622484001779,
-      0.8661732373235558,
-      0.7964024110902667,
-      0.936239803055294,
-      1.2356946617166071,
-      1.1929192491924308,
-      1.6842849364794201,
-      0.8493370041802308,
-      1.7706847017227334,
-      0.8400294419292101,
-      0.8821439235205711,
+      0.9323441985944926,
+      2.2789957702263783,
+      0.8313622484002197,
+      0.8661732373235705,
+      0.7964024110902691,
+      0.9362398030552711,
+      1.2356946617166231,
+      1.1929192491924252,
+      1.684284936479429,
+      0.8493370041802228,
+      1.7706847017227256,
+      0.8400294419292271,
+      0.8821439235206323,
       0.8479555224108359,
-      0.9109497535666367,
-      0.8698738458758084,
-      0.8959496310016428,
-      1.3139212635980704,
-      0.85628566854338,
-      0.9387052525735785,
-      1.3756620815042386,
-      0.8822654827853075,
-      0.8623257027638569,
-      0.9062739452407497,
-      1.0052721631753578,
-      0.9498649532999236,
-      1.6245144122907162,
+      0.9109497535666591,
+      0.8698738458758167,
+      0.8959496310016265,
+      1.3139212635980777,
+      0.8562856685433874,
+      0.938705252573586,
+      1.3756620815041254,
+      0.8822654827853171,
+      0.8623257027638603,
+      0.906273945240755,
+      1.0052721631753176,
+      0.9498649532999333,
+      1.6245144122907562,
       0.8738708151352492,
-      0.9322953244460109
+      0.9322953244460176
      ],
      "reference": [
       0.8648980922521421,
@@ -2160,8 +2201,8 @@
       0.9424965499494369
      ],
      "scale": "loss",
-     "log_ratio": -0.03864590938790189,
-     "sem": 0.007878207312677112,
+     "log_ratio": -0.03864590938789773,
+     "sem": 0.007878207312677004,
      "gam_wins": 33,
      "splits": 40
     }
@@ -2173,7 +2214,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 3.67,
+   "seconds": 5.33,
    "message": "",
    "records": [
     {
@@ -2218,46 +2259,46 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.21029566343383985,
-      0.19846609091946418,
-      0.21816243435597904,
-      0.20708169738833854,
-      0.2326673982501639,
-      0.19588348855783225,
-      0.22691321282981589,
-      0.20670585674540123,
-      0.21728924629032545,
-      0.21437882592762672,
-      0.2112398378289788,
-      0.20514891512206027,
-      0.443855989630367,
-      0.26226511916900286,
-      0.20071150959031855,
-      0.24515449110726345,
-      0.3078152740906506,
-      0.21863875094277074,
-      0.1970549117214533,
-      0.3805643316428645,
-      0.2398331936349104,
-      0.23827670633420253,
-      0.23094052418927313,
-      0.24547416505486575,
-      0.31787267430901806,
-      0.29951205614044485,
-      0.20679983409848052,
-      0.2456206314739923,
-      0.21548564934930137,
-      0.299490247082509,
-      0.24843970314530037,
-      0.30420600143126153,
-      0.19740889120701136,
-      0.2250649028930793,
-      0.25058919174018285,
-      0.21793446805034844,
-      0.2459903659673386,
-      0.1957787817925455,
-      0.21065762029159849,
-      0.194669953748887
+      0.21029566343378112,
+      0.19846609091954762,
+      0.21816243435596894,
+      0.2070816973883875,
+      0.23266739825017,
+      0.19588348855783372,
+      0.22691321282981303,
+      0.20670585674541953,
+      0.21728924629033922,
+      0.21437882592778773,
+      0.21123983782897782,
+      0.20514891512206873,
+      0.44385598963045086,
+      0.26226511916899997,
+      0.20071150959027284,
+      0.24515449110725465,
+      0.307815274090657,
+      0.21863875094277718,
+      0.1970549117213476,
+      0.380564331642852,
+      0.2398331936349169,
+      0.23827670633413708,
+      0.23094052418927194,
+      0.2454741650548472,
+      0.3178726743090098,
+      0.29951205614037846,
+      0.2067998340984773,
+      0.24562063147399443,
+      0.21548564934930595,
+      0.29949024708253175,
+      0.24843970314530012,
+      0.3042060014297469,
+      0.1974088912070372,
+      0.2250649028930498,
+      0.25058919174025895,
+      0.21793446805036368,
+      0.24599036596733945,
+      0.19577878179255737,
+      0.210657620291753,
+      0.1946699537488822
      ],
      "reference": [
       0.2067889955629272,
@@ -2302,8 +2343,8 @@
       0.2002120040107954
      ],
      "scale": "loss",
-     "log_ratio": -0.01457418357367228,
-     "sem": 0.005222781881483072,
+     "log_ratio": -0.01457418357376307,
+     "sem": 0.005222781881509025,
      "gam_wins": 28,
      "splits": 40
     }
@@ -2315,7 +2356,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 2.16,
+   "seconds": 2.56,
    "message": "",
    "records": [
     {
@@ -2362,44 +2403,44 @@
      "gam": [
       0.22008383768427087,
       0.26145704524540664,
-      0.4231686919580033,
-      0.21355888228972303,
+      0.42316869195800333,
+      0.213558882289723,
       0.2552890411995691,
-      0.22703037866223683,
-      0.24075838152088658,
+      0.22703037866223688,
+      0.2407583815208882,
       0.22307555762720624,
       0.23010985653103647,
       0.2926895861432379,
-      0.40227062741620184,
+      0.4022706274162004,
       0.24211476018144124,
-      0.23428443289395717,
-      0.5277473312815196,
-      0.22178853078705602,
+      0.2342844328939575,
+      0.5277473312815191,
+      0.22178853078705596,
       0.24129431113666178,
       0.24156491061305205,
-      0.489487893115742,
-      0.22076680582224306,
+      0.4894878931157282,
+      0.220766805822243,
       0.22150038475566902,
       0.23090738477884004,
-      0.2127190845612011,
+      0.21271908456120103,
       0.2183788783834113,
-      0.3074420416976867,
+      0.3074420416976866,
       0.22660645486527067,
-      0.22296981340959177,
+      0.22296981340959182,
       0.24576803251669244,
-      0.2256068381270414,
-      0.22224916774325834,
+      0.22560683812704146,
+      0.22224916774325842,
       0.23230008971368096,
       0.28311813095384564,
-      0.2472834322517287,
+      0.2472834322517286,
       0.3334052783049623,
-      0.24839293847150368,
-      0.21871168614282713,
-      0.23792314539047216,
+      0.24839293847150393,
+      0.21871168614282796,
+      0.23792314539047227,
       0.6098507471849459,
-      0.23729882406078492,
-      0.23127675877593562,
-      0.2178623834753387
+      0.23729882406078504,
+      0.23127675877593584,
+      0.21786238347533868
      ],
      "reference": [
       0.22847135112036027,
@@ -2444,8 +2485,8 @@
       0.2255650652235682
      ],
      "scale": "loss",
-     "log_ratio": -0.01941643943800876,
-     "sem": 0.0125476816548765,
+     "log_ratio": -0.019416439438009213,
+     "sem": 0.012547681654876177,
      "gam_wins": 32,
      "splits": 40
     }
@@ -2457,7 +2498,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 2.9,
+   "seconds": 3.66,
    "message": "",
    "records": [
     {
@@ -2483,8 +2524,8 @@
      "metric": "mean_coverage_error",
      "tool": "",
      "ok": true,
-     "gam": 0.00902061855670111,
-     "most": 0.043724230807424116,
+     "gam": 0.009278350515463885,
+     "most": 0.044334974545979386,
      "least": null
     },
     {
@@ -2492,8 +2533,8 @@
      "metric": "mean_lean_beyond_mgcv",
      "tool": "",
      "ok": true,
-     "gam": 0.0,
-     "most": 0.01494093004590414,
+     "gam": 0.004896907216494847,
+     "most": 0.01578301491186713,
      "least": null
     },
     {
@@ -2502,46 +2543,46 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.3918233171958069,
-      0.3843477437733779,
+      0.3918233171957968,
+      0.38434774377338493,
       0.37273359998238453,
-      0.37017242176062676,
-      0.38458341634348253,
-      0.44071818627224135,
-      0.5851857124239872,
+      0.3701724217606295,
+      0.3845834163434901,
+      0.44071818627223336,
+      0.5851857124240016,
       0.36710801089124645,
-      0.3625109290447056,
-      0.37508880747096224,
+      0.36251092904471033,
+      0.37508880747095513,
       0.39965399636384275,
-      0.3689030168820878,
-      0.3919587002158456,
-      0.46226362420792527,
-      0.3774273870528048,
-      0.35870857455095556,
-      0.4061294787312777,
-      0.43110805229692833,
-      0.37660177424359365,
-      0.4821027982518467,
-      0.4208402779005492,
-      0.37328333185640233,
-      0.42461095333068793,
-      0.37341844102743266,
-      0.45971767068321134,
-      0.39328421903883487,
-      0.3758239591325069,
-      0.3678765275425794,
-      0.41058269057731495,
-      0.39906525771823587,
-      0.38960576468646724,
-      0.363435961593265,
-      0.3751741732653864,
-      0.3757187287856531,
-      0.6181662821909246,
-      0.43850397544681496,
-      0.3761523620494253,
-      0.4827306201405708,
-      0.4680820180890009,
-      1.630771459839442
+      0.3689030168820802,
+      0.3919587002158432,
+      0.4622636242079332,
+      0.3774273870527989,
+      0.3587085745509535,
+      0.4061294787312828,
+      0.4311080522969449,
+      0.37660177424356994,
+      0.48210279825184826,
+      0.42084027790059736,
+      0.37328333185640294,
+      0.4246109533306863,
+      0.37341844102742705,
+      0.4597176706831992,
+      0.39328421903884564,
+      0.37582395913251104,
+      0.36787652754257366,
+      0.4105826905773163,
+      0.3990652577183326,
+      0.38960576468646757,
+      0.36343596159327146,
+      0.37517417326540975,
+      0.37571872878565044,
+      0.6181662821909387,
+      0.4385039754468044,
+      0.3761523620494279,
+      0.4827306201404797,
+      0.4680820180889776,
+      1.6307714598394079
      ],
      "reference": [
       0.41176013428300057,
@@ -2586,8 +2627,8 @@
       1.5924733777218434
      ],
      "scale": "loss",
-     "log_ratio": -0.03160953804445751,
-     "sem": 0.012163936337107632,
+     "log_ratio": -0.03160953804445399,
+     "sem": 0.012163936337113166,
      "gam_wins": 28,
      "splits": 40
     }
@@ -2599,7 +2640,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 1.0,
+   "seconds": 1.19,
    "message": "",
    "records": [
     {
@@ -2628,7 +2669,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 1.04,
+   "seconds": 1.2,
    "message": "",
    "records": [
     {
@@ -2657,7 +2698,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 1.08,
+   "seconds": 1.24,
    "message": "",
    "records": [
     {
@@ -2686,7 +2727,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 1.05,
+   "seconds": 1.25,
    "message": "",
    "records": [
     {
@@ -2715,7 +2756,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 1.02,
+   "seconds": 1.15,
    "message": "",
    "records": [
     {
@@ -2744,7 +2785,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": true,
-   "seconds": 7.43,
+   "seconds": 7.63,
    "message": "../gam/gam/tests/quality/conftest.py:48: in pytest_pyfunc_call\n    measured.finish()\n../gam/gam/tests/quality/quality_harness.py:292: in finish\n    assert not self.failures, \"\\n\".join(self.failures)\n           ^^^^^^^^^^^^^^^^^\nE   AssertionError: held_out_nll: gam 2.87642 against gamlss 2.78037, log ratio +0.0960 over 5 splits (above the ceiling 0.0198)",
    "records": [
     {
@@ -2757,18 +2798,18 @@
       3.5048759544110313,
       2.7070076121233706,
       2.9523416431350737,
-      2.686441639288546
+      2.6864448872605746
      ],
      "reference": [
       2.9075207546247426,
       4.411068753061843,
-      2.691146178336101,
+      2.6911461783361004,
       2.7582660693974725,
-      2.902293089577543
+      2.9022921652275273
      ],
      "scale": "difference",
-     "log_ratio": -0.25763670918476933,
-     "sem": 0.18910898544716376,
+     "log_ratio": -0.25763587472036037,
+     "sem": 0.18910903154452358,
      "gam_wins": 3,
      "splits": 5
     },
@@ -2777,7 +2818,7 @@
      "metric": "pit_mean",
      "tool": "",
      "ok": true,
-     "gam": 0.019262110606078575,
+     "gam": 0.019262210180000183,
      "most": 0.05,
      "least": null
     },
@@ -2786,7 +2827,7 @@
      "metric": "pit_spread",
      "tool": "",
      "ok": true,
-     "gam": 0.05583639131669438,
+     "gam": 0.05583611730470239,
      "most": 0.15,
      "least": null
     },
@@ -2800,7 +2841,7 @@
       3.5048759544110313,
       2.7070076121233706,
       2.9523416431350737,
-      2.686441639288546
+      2.6864448872605746
      ],
      "reference": [
       2.5370969134479835,
@@ -2810,8 +2851,8 @@
       2.5616342167748924
      ],
      "scale": "difference",
-     "log_ratio": 0.09604831023285376,
-     "sem": 0.044187186443529786,
+     "log_ratio": 0.0960489598272595,
+     "sem": 0.044187292144874185,
      "gam_wins": 1,
      "splits": 5
     },
@@ -2822,10 +2863,10 @@
      "ok": true,
      "gam": [
       1.99918452829932,
-      3.4179274371847423,
-      1.8029301802519189,
+      3.417927437184743,
+      1.802930180251919,
       1.8040114602473492,
-      2.0367534982714193
+      2.036753843289566
      ],
      "reference": [
       1.9908408266900615,
@@ -2835,8 +2876,8 @@
       1.9972927569859331
      ],
      "scale": "loss",
-     "log_ratio": 0.0030659979147790893,
-     "sem": 0.0044281381542181746,
+     "log_ratio": 0.0030660317940009686,
+     "sem": 0.004428169711267247,
      "gam_wins": 2,
      "splits": 5
     },
@@ -2850,7 +2891,7 @@
       3.5048759544110313,
       2.7070076121233706,
       2.9523416431350737,
-      2.686441639288546
+      2.6864448872605746
      ],
      "reference": [
       2.5278984498674557,
@@ -2860,8 +2901,8 @@
       2.67991219668712
      ],
      "scale": "difference",
-     "log_ratio": -0.03466617856256118,
-     "sem": 0.049832879376401684,
+     "log_ratio": -0.034665528968155446,
+     "sem": 0.04983301363140201,
      "gam_wins": 2,
      "splits": 5
     },
@@ -2872,10 +2913,10 @@
      "ok": true,
      "gam": [
       1.99918452829932,
-      3.4179274371847423,
-      1.8029301802519189,
+      3.417927437184743,
+      1.802930180251919,
       1.8040114602473492,
-      2.0367534982714193
+      2.036753843289566
      ],
      "reference": [
       1.9917057221545684,
@@ -2885,8 +2926,8 @@
       2.0333499880625405
      ],
      "scale": "loss",
-     "log_ratio": 0.001614701815759171,
-     "sem": 0.0006813776695334434,
+     "log_ratio": 0.001614735694981058,
+     "sem": 0.0006813783881401238,
      "gam_wins": 1,
      "splits": 5
     }
@@ -2898,7 +2939,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 3.84,
+   "seconds": 5.6,
    "message": "",
    "records": [
     {
@@ -2907,22 +2948,22 @@
      "tool": "constant_noise",
      "ok": true,
      "gam": [
-      -1.4827550699805423,
-      -1.3609234193307629,
-      -1.3912428209719023,
+      -1.4827550699804368,
+      -1.3609234259216876,
+      -1.3912428209714347,
       -1.512135664753561,
-      -1.525063767022641
+      -1.5250637670229856
      ],
      "reference": [
-      -1.0719852841890332,
-      -1.0063266851612638,
-      -1.2250354463080744,
+      -1.0719852841890032,
+      -1.0063266807196651,
+      -1.2250354463080584,
       -1.1763733419635527,
-      -1.069378663764939
+      -1.069378663764974
      ],
      "scale": "difference",
-     "log_ratio": -0.34460426413450934,
-     "sem": 0.04935600704747589,
+     "log_ratio": -0.34460426634097047,
+     "sem": 0.049356007159267926,
      "gam_wins": 5,
      "splits": 5
     },
@@ -2931,7 +2972,7 @@
      "metric": "pit_mean",
      "tool": "",
      "ok": true,
-     "gam": 0.004887369547947107,
+     "gam": 0.004887370409958347,
      "most": 0.05,
      "least": null
     },
@@ -2940,7 +2981,7 @@
      "metric": "pit_spread",
      "tool": "",
      "ok": true,
-     "gam": 0.044105463850866,
+     "gam": 0.04410546435519991,
      "most": 0.15,
      "least": null
     },
@@ -2950,11 +2991,11 @@
      "tool": "gamlss",
      "ok": true,
      "gam": [
-      -1.4827550699805423,
-      -1.3609234193307629,
-      -1.3912428209719023,
+      -1.4827550699804368,
+      -1.3609234259216876,
+      -1.3912428209714347,
       -1.512135664753561,
-      -1.525063767022641
+      -1.5250637670229856
      ],
      "reference": [
       -1.4911175843014024,
@@ -2964,8 +3005,8 @@
       -1.5242052007107347
      ],
      "scale": "difference",
-     "log_ratio": -0.0011923298561927532,
-     "sem": 0.002520677342653055,
+     "log_ratio": -0.0011923311743319953,
+     "sem": 0.0025206777396334875,
      "gam_wins": 4,
      "splits": 5
     },
@@ -2975,11 +3016,11 @@
      "tool": "gamlss",
      "ok": true,
      "gam": [
-      0.04028572107892648,
-      0.043482638215587906,
-      0.03572645216433845,
+      0.04028572107893094,
+      0.043482638029632266,
+      0.03572645216434058,
       0.037453183909923575,
-      0.03687741236643797
+      0.03687741236643676
      ],
      "reference": [
       0.0401114034426946,
@@ -2989,8 +3030,8 @@
       0.03693934612518493
      ],
      "scale": "loss",
-     "log_ratio": -0.003064819687162683,
-     "sem": 0.0022709406756061435,
+     "log_ratio": -0.003064820542445007,
+     "sem": 0.002270940860040678,
      "gam_wins": 4,
      "splits": 5
     },
@@ -3000,11 +3041,11 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      -1.4827550699805423,
-      -1.3609234193307629,
-      -1.3912428209719023,
+      -1.4827550699804368,
+      -1.3609234259216876,
+      -1.3912428209714347,
       -1.512135664753561,
-      -1.525063767022641
+      -1.5250637670229856
      ],
      "reference": [
       -1.4857131114309599,
@@ -3014,8 +3055,8 @@
       -1.5150508449816096
      ],
      "scale": "difference",
-     "log_ratio": -0.0053234740330803994,
-     "sem": 0.003970987500037966,
+     "log_ratio": -0.005323475351219642,
+     "sem": 0.003970987068061966,
      "gam_wins": 4,
      "splits": 5
     },
@@ -3025,11 +3066,11 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.04028572107892648,
-      0.043482638215587906,
-      0.03572645216433845,
+      0.04028572107893094,
+      0.043482638029632266,
+      0.03572645216434058,
       0.037453183909923575,
-      0.03687741236643797
+      0.03687741236643676
      ],
      "reference": [
       0.04009362048864671,
@@ -3039,8 +3080,8 @@
       0.037090382731674074
      ],
      "scale": "loss",
-     "log_ratio": -0.0028753228692505973,
-     "sem": 0.003184184738393765,
+     "log_ratio": -0.0028753237245329267,
+     "sem": 0.0031841847839569363,
      "gam_wins": 3,
      "splits": 5
     }
@@ -3052,7 +3093,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 2.6,
+   "seconds": 3.36,
    "message": "",
    "records": [
     {
@@ -3062,21 +3103,21 @@
      "ok": true,
      "gam": [
       2.279221498810248,
-      2.395509152131115,
-      2.2584110803390307,
+      2.395509152131114,
+      2.2584110803390303,
       2.2735367519391265,
       2.205631948705142
      ],
      "reference": [
       2.229283303509375,
-      2.3730354874326873,
-      2.2673668968349987,
-      2.28649877593283,
-      2.203870617402576
+      2.373035487432689,
+      2.2673668968349983,
+      2.2864987759328304,
+      2.2038706174025755
      ],
      "scale": "difference",
-     "log_ratio": 0.010451070162439003,
-     "sem": 0.011627741870768695,
+     "log_ratio": 0.010451070162438469,
+     "sem": 0.011627741870768583,
      "gam_wins": 2,
      "splits": 5
     },
@@ -3105,8 +3146,8 @@
      "ok": true,
      "gam": [
       2.279221498810248,
-      2.395509152131115,
-      2.2584110803390307,
+      2.395509152131114,
+      2.2584110803390303,
       2.2735367519391265,
       2.205631948705142
      ],
@@ -3118,8 +3159,8 @@
       2.198883170482086
      ],
      "scale": "difference",
-     "log_ratio": 0.004056117331457276,
-     "sem": 0.0245944795883613,
+     "log_ratio": 0.00405611733145701,
+     "sem": 0.024594479588361147,
      "gam_wins": 2,
      "splits": 5
     },
@@ -3130,9 +3171,9 @@
      "ok": true,
      "gam": [
       1.2671925543310518,
-      1.4435253776934742,
-      1.2690606903641906,
-      1.309124091615133,
+      1.443525377693474,
+      1.2690606903641903,
+      1.3091240916151332,
       1.2440141276328944
      ],
      "reference": [
@@ -3143,8 +3184,8 @@
       1.2397363716334553
      ],
      "scale": "loss",
-     "log_ratio": 0.002024448963391475,
-     "sem": 0.014601643372244118,
+     "log_ratio": 0.002024448963391479,
+     "sem": 0.01460164337224405,
      "gam_wins": 1,
      "splits": 5
     }
@@ -3156,7 +3197,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": true,
-   "seconds": 7.86,
+   "seconds": 12.03,
    "message": "../gam/gam/tests/quality/conftest.py:48: in pytest_pyfunc_call\n    measured.finish()\n../gam/gam/tests/quality/quality_harness.py:292: in finish\n    assert not self.failures, \"\\n\".join(self.failures)\n           ^^^^^^^^^^^^^^^^^\nE   AssertionError: log_sd_rmse_to_truth: gam 0.0371744 against gamlss 0.0341882, log ratio +0.1028 over 8 splits (above the ceiling 0.0953)",
    "records": [
     {
@@ -3247,7 +3288,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 5.36,
+   "seconds": 7.72,
    "message": "",
    "records": [
     {
@@ -3338,7 +3379,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 5.5,
+   "seconds": 8.69,
    "message": "",
    "records": [
     {
@@ -3429,7 +3470,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 6.91,
+   "seconds": 8.05,
    "message": "",
    "records": [
     {
@@ -3437,7 +3478,7 @@
      "metric": "mu_rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.05947264934260697,
+     "gam": 0.05947264934270008,
      "most": 0.1,
      "least": null
     },
@@ -3447,14 +3488,14 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.039946605374222545,
-      0.05886711405048004,
-      0.05569766854798276,
-      0.07142090807352595,
-      0.07018001708820529,
-      0.06168857370141773,
-      0.0605624828125536,
-      0.057417825092467914
+      0.03994660537421178,
+      0.05886711405047627,
+      0.05569766854798014,
+      0.07142090807354226,
+      0.070180017088949,
+      0.06168857370142261,
+      0.06056248281255394,
+      0.057417825092464604
      ],
      "reference": [
       0.03555465142517196,
@@ -3467,8 +3508,8 @@
       0.0643493365131369
      ],
      "scale": "loss",
-     "log_ratio": -0.03856730092705588,
-     "sem": 0.03406459050106539,
+     "log_ratio": -0.03856730092574691,
+     "sem": 0.034064590500877075,
      "gam_wins": 5,
      "splits": 8
     },
@@ -3477,7 +3518,7 @@
      "metric": "log_sigma_rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.14600987412951183,
+     "gam": 0.1460098741289808,
      "most": 0.3,
      "least": null
     },
@@ -3487,14 +3528,14 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.11737698322339507,
-      0.11203825887769672,
-      0.1521499494689258,
-      0.19729005159986376,
-      0.1766722933779703,
-      0.14322320257946589,
-      0.1478177405431839,
-      0.1215105133655933
+      0.11737698322340374,
+      0.11203825887771016,
+      0.15214994946892108,
+      0.19729005159890073,
+      0.17667229337466686,
+      0.14322320257946283,
+      0.14781774054318672,
+      0.12151051336559417
      ],
      "reference": [
       0.10150797039540402,
@@ -3507,8 +3548,8 @@
       0.12159103939719229
      ],
      "scale": "loss",
-     "log_ratio": 0.022763414864836004,
-     "sem": 0.051881028569613054,
+     "log_ratio": 0.022763414861909533,
+     "sem": 0.05188102856989774,
      "gam_wins": 5,
      "splits": 8
     }
@@ -3520,7 +3561,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 8.08,
+   "seconds": 10.4,
    "message": "",
    "records": [
     {
@@ -3528,7 +3569,7 @@
      "metric": "mu_rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.04371135889149513,
+     "gam": 0.04371135889149627,
      "most": 0.07,
      "least": null
     },
@@ -3538,13 +3579,13 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.035047554040220356,
-      0.04050100162933372,
-      0.04806044234965053,
-      0.03328206505871376,
-      0.05472473411384539,
-      0.04617251345006338,
-      0.04549070177550473,
+      0.035047554040220245,
+      0.04050100162933387,
+      0.048060442349650845,
+      0.033282065058713846,
+      0.05472473411384514,
+      0.046172513450064345,
+      0.04549070177551273,
       0.046411858714629176
      ],
      "reference": [
@@ -3558,8 +3599,8 @@
       0.04902374425807839
      ],
      "scale": "loss",
-     "log_ratio": -0.023985270338388362,
-     "sem": 0.022943855895981104,
+     "log_ratio": -0.02398527033836313,
+     "sem": 0.022943855895986038,
      "gam_wins": 7,
      "splits": 8
     },
@@ -3568,7 +3609,7 @@
      "metric": "log_sigma_rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.1815761223414032,
+     "gam": 0.18157612234145576,
      "most": 0.25,
      "least": null
     },
@@ -3578,14 +3619,14 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.16602620940047005,
-      0.1716955350189423,
-      0.20883862031276443,
-      0.20582859432830497,
-      0.1715390616810856,
-      0.1612793712004232,
-      0.2026054091416439,
-      0.1647961776475912
+      0.16602620940079293,
+      0.17169553501894488,
+      0.208838620312764,
+      0.20582859432830514,
+      0.17153906168108118,
+      0.16127937120055033,
+      0.20260540914161584,
+      0.16479617764759172
      ],
      "reference": [
       0.1694474895863006,
@@ -3598,8 +3639,8 @@
       0.1705912119445527
      ],
      "scale": "loss",
-     "log_ratio": -0.036436527163437676,
-     "sem": 0.01642372212198825,
+     "log_ratio": -0.03643652716311445,
+     "sem": 0.016423722122033146,
      "gam_wins": 7,
      "splits": 8
     }
@@ -3611,7 +3652,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 5.08,
+   "seconds": 6.27,
    "message": "",
    "records": [
     {
@@ -3619,7 +3660,7 @@
      "metric": "mu_rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.03410916329469833,
+     "gam": 0.034106642699021944,
      "most": 0.06,
      "least": null
     },
@@ -3629,14 +3670,14 @@
      "tool": "gamlss",
      "ok": true,
      "gam": [
-      0.030985446343819494,
-      0.02819887775105446,
-      0.04385162200395712,
-      0.02715655395230549,
-      0.03532756023813057,
-      0.03451110324963266,
-      0.03386759389472214,
-      0.03897454892396473
+      0.030985446343819497,
+      0.02814878438581667,
+      0.0438590047813359,
+      0.027156553952305477,
+      0.03532756023813064,
+      0.034511103249632656,
+      0.033890139717169955,
+      0.03897454892396476
      ],
      "reference": [
       0.03647929707359604,
@@ -3649,8 +3690,8 @@
       0.0404390845626091
      ],
      "scale": "loss",
-     "log_ratio": -0.1844740850680793,
-     "sem": 0.08254751637898362,
+     "log_ratio": -0.18459210800917353,
+     "sem": 0.08255195946045979,
      "gam_wins": 7,
      "splits": 8
     },
@@ -3659,7 +3700,7 @@
      "metric": "log_sigma_rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.13400207730677507,
+     "gam": 0.13400166702195462,
      "most": 0.3,
      "least": null
     },
@@ -3669,14 +3710,14 @@
      "tool": "gamlss",
      "ok": true,
      "gam": [
-      0.10908626642148327,
-      0.08640711425329713,
-      0.0873985463813162,
-      0.19529149431923506,
-      0.12746649711599842,
-      0.17070656872641124,
-      0.180127511629958,
-      0.11553261960650132
+      0.10908626642148325,
+      0.08638973761081888,
+      0.0874024811472008,
+      0.19529149431923504,
+      0.12746649711599847,
+      0.17070656872641116,
+      0.18013767122798802,
+      0.11553261960650134
      ],
      "reference": [
       0.11315441968920734,
@@ -3689,8 +3730,8 @@
       0.11665451864051551
      ],
      "scale": "loss",
-     "log_ratio": -0.05249626800350797,
-     "sem": 0.04325348877984487,
+     "log_ratio": -0.052508730704322576,
+     "sem": 0.04325798405279812,
      "gam_wins": 7,
      "splits": 8
     }
@@ -3702,7 +3743,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 2.9,
+   "seconds": 4.19,
    "message": "",
    "records": [
     {
@@ -3710,7 +3751,7 @@
      "metric": "mu_rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.05563340017188337,
+     "gam": 0.055636088362557026,
      "most": 0.1,
      "least": null
     },
@@ -3720,14 +3761,14 @@
      "tool": "gamlss",
      "ok": true,
      "gam": [
-      0.0386297905741911,
-      0.0517476642770712,
+      0.03862979057419117,
+      0.051747664277071156,
       0.07921370665257253,
-      0.038197984193021284,
-      0.05899696600160922,
-      0.06668592221227804,
-      0.063059253760975,
-      0.04853591370334856
+      0.03819798419302129,
+      0.058996966001612465,
+      0.06668592221227954,
+      0.06305925376097715,
+      0.048557419228730865
      ],
      "reference": [
       0.04831194178203175,
@@ -3740,8 +3781,8 @@
       0.04958141672769397
      ],
      "scale": "loss",
-     "log_ratio": 0.0006226303269087768,
-     "sem": 0.04620759564520419,
+     "log_ratio": 0.0006780036596856776,
+     "sem": 0.04620387357553678,
      "gam_wins": 4,
      "splits": 8
     },
@@ -3750,7 +3791,7 @@
      "metric": "log_sigma_rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.12694348863475102,
+     "gam": 0.12692311366110176,
      "most": 0.25,
      "least": null
     },
@@ -3760,14 +3801,14 @@
      "tool": "gamlss",
      "ok": true,
      "gam": [
-      0.11333323332219404,
-      0.1086812877349646,
-      0.05717417060972133,
-      0.18016413917788088,
-      0.11433848146819495,
-      0.1459838031060817,
-      0.19203556311860664,
-      0.10383723054036405
+      0.11333323332219397,
+      0.10868128773496452,
+      0.05717417060972162,
+      0.18016413917788107,
+      0.1143384814681949,
+      0.14598380310608114,
+      0.19203556311860606,
+      0.1036742307511709
      ],
      "reference": [
       0.1209226838947514,
@@ -3780,8 +3821,8 @@
       0.11859979354672699
      ],
      "scale": "loss",
-     "log_ratio": -0.105452486194118,
-     "sem": 0.062237458681197774,
+     "log_ratio": -0.10564886067592119,
+     "sem": 0.06225015273826677,
      "gam_wins": 5,
      "splits": 8
     }
@@ -3793,7 +3834,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 25.67,
+   "seconds": 32.41,
    "message": "",
    "records": [
     {
@@ -3801,7 +3842,7 @@
      "metric": "mu_rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.15139528084716275,
+     "gam": 0.15139528084721535,
      "most": 0.3,
      "least": null
     },
@@ -3811,18 +3852,18 @@
      "tool": "gamboostLSS",
      "ok": true,
      "gam": [
-      0.1063031665532622,
-      0.11025426248098058,
-      0.23762841350724545
+      0.10630316655326229,
+      0.11025426248098091,
+      0.2376284135074029
      ],
      "reference": [
-      0.1450945450942014,
-      0.11357487979531646,
-      0.24997176313569971
+      0.14081400160603771,
+      0.1135256666013118,
+      0.252764826390873
      ],
      "scale": "loss",
-     "log_ratio": -0.13046782242763652,
-     "sem": 0.0905139237627348,
+     "log_ratio": -0.124045310737055,
+     "sem": 0.07910844826086066,
      "gam_wins": 3,
      "splits": 3
     },
@@ -3831,7 +3872,7 @@
      "metric": "log_sigma_rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.05948678774411562,
+     "gam": 0.05948678774354732,
      "most": 0.25,
      "least": null
     },
@@ -3841,9 +3882,9 @@
      "tool": "gamboostLSS",
      "ok": true,
      "gam": [
-      0.07278221940715197,
-      0.07449219239182713,
-      0.03118595143336777
+      0.07278221940715159,
+      0.07449219239182597,
+      0.031185951431664426
      ],
      "reference": [
       0.12408166097297732,
@@ -3851,8 +3892,8 @@
       0.0767651041104003
      ],
      "scale": "loss",
-     "log_ratio": -0.5962098785851574,
-     "sem": 0.1608224439507271,
+     "log_ratio": -0.5962098786033707,
+     "sem": 0.16082244396796283,
      "gam_wins": 3,
      "splits": 3
     }
@@ -3864,15 +3905,15 @@
    "finished": true,
    "ended": true,
    "gam_failed": true,
-   "seconds": 15.55,
-   "message": "../gam/gam/tests/quality/conftest.py:48: in pytest_pyfunc_call\n    measured.finish()\n../gam/gam/tests/quality/quality_harness.py:292: in finish\n    assert not self.failures, \"\\n\".join(self.failures)\n           ^^^^^^^^^^^^^^^^^\nE   AssertionError: log_sigma_rmse_to_truth: gam 0.197232 against mgcv 0.162547, log ratio +0.1263 over 8 splits (above the ceiling 0.0953)",
+   "seconds": 19.89,
+   "message": "../gam/gam/tests/quality/conftest.py:48: in pytest_pyfunc_call\n    measured.finish()\n../gam/gam/tests/quality/quality_harness.py:292: in finish\n    assert not self.failures, \"\\n\".join(self.failures)\n           ^^^^^^^^^^^^^^^^^\nE   AssertionError: log_sigma_rmse_to_truth: gam 0.197231 against mgcv 0.162547, log ratio +0.1263 over 8 splits (above the ceiling 0.0953)",
    "records": [
     {
      "kind": "bar",
      "metric": "mu_rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.0689077928216506,
+     "gam": 0.06890769562008223,
      "most": 0.15,
      "least": null
     },
@@ -3882,14 +3923,14 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.08013508971764903,
-      0.08046957307110145,
-      0.05342741870366818,
-      0.057148632207229384,
-      0.09034686936739449,
-      0.09172320872283608,
-      0.0393194067070449,
-      0.058692144076281386
+      0.08013508971712863,
+      0.08046957307115865,
+      0.053427418402332075,
+      0.05714785489532886,
+      0.09034686936775208,
+      0.09172320872352378,
+      0.03931940670716466,
+      0.058692144076269014
      ],
      "reference": [
       0.06625907822219988,
@@ -3902,8 +3943,8 @@
       0.0654952251037219
      ],
      "scale": "loss",
-     "log_ratio": -0.07863315563522336,
-     "sem": 0.06431851088074797,
+     "log_ratio": -0.07863485654868975,
+     "sem": 0.06431804803759658,
      "gam_wins": 5,
      "splits": 8
     },
@@ -3912,7 +3953,7 @@
      "metric": "log_sigma_rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.1972319961589353,
+     "gam": 0.19723146848146259,
      "most": 0.3,
      "least": null
     },
@@ -3922,14 +3963,14 @@
      "tool": "mgcv",
      "ok": false,
      "gam": [
-      0.22531096746442672,
-      0.08453891852641238,
-      0.13081422697233375,
-      0.15001698918500736,
-      0.19112101007888357,
-      0.2125432822016897,
-      0.1460140866831657,
-      0.4374964881595632
+      0.22531096746145116,
+      0.08453891852718011,
+      0.1308142239077502,
+      0.1500127708316421,
+      0.19112101007854204,
+      0.21254328220149218,
+      0.14601408668471733,
+      0.4374964881589256
      ],
      "reference": [
       0.22350312682619608,
@@ -3942,8 +3983,8 @@
       0.10152106651641236
      ],
      "scale": "loss",
-     "log_ratio": 0.1262816002923382,
-     "sem": 0.19878426885073883,
+     "log_ratio": 0.1262780824184669,
+     "sem": 0.1987846353770199,
      "gam_wins": 4,
      "splits": 8
     }
@@ -3955,7 +3996,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 3.01,
+   "seconds": 4.45,
    "message": "",
    "records": [
     {
@@ -3963,7 +4004,7 @@
      "metric": "mu_rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.030087914628741986,
+     "gam": 0.030087914628741948,
      "most": 0.05,
      "least": null
     },
@@ -3973,14 +4014,14 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.029339535737506587,
-      0.024036346883559524,
-      0.042829490213895025,
-      0.02345246057589579,
-      0.02883202787085453,
-      0.02570163800428114,
-      0.025899626255140914,
-      0.040612191488802366
+      0.029339535737506584,
+      0.024036346883559528,
+      0.0428294902138952,
+      0.023452460575895784,
+      0.02883202787085455,
+      0.02570163800428088,
+      0.02589962625514092,
+      0.04061219148880211
      ],
      "reference": [
       0.028241133425929914,
@@ -3993,8 +4034,8 @@
       0.04164172321873246
      ],
      "scale": "loss",
-     "log_ratio": 0.024847110625327896,
-     "sem": 0.014776305674407655,
+     "log_ratio": 0.024847110625326446,
+     "sem": 0.014776305674408602,
      "gam_wins": 3,
      "splits": 8
     },
@@ -4003,7 +4044,7 @@
      "metric": "log_sigma_rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.09577625461552654,
+     "gam": 0.09577625461552652,
      "most": 0.25,
      "least": null
     },
@@ -4013,14 +4054,14 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.056732417382617174,
-      0.07922766439689956,
-      0.048879064066483915,
-      0.13373731361150695,
-      0.0914536577178834,
-      0.11746450176142052,
+      0.05673241738261728,
+      0.07922766439689945,
+      0.048879064066483895,
+      0.13373731361150687,
+      0.09145365771788343,
+      0.11746450176142066,
       0.14298452184599542,
-      0.09573089614140534
+      0.09573089614140522
      ],
      "reference": [
       0.06333144295568684,
@@ -4033,8 +4074,8 @@
       0.09720715190088493
      ],
      "scale": "loss",
-     "log_ratio": 0.05841631146728084,
-     "sem": 0.05608429139704895,
+     "log_ratio": 0.05841631146728082,
+     "sem": 0.056084291397048826,
      "gam_wins": 4,
      "splits": 8
     }
@@ -4046,7 +4087,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 9.3,
+   "seconds": 70.56,
    "message": "",
    "records": [
     {
@@ -4135,7 +4176,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 0.14,
+   "seconds": 0.19,
    "message": "",
    "records": [
     {
@@ -4152,7 +4193,7 @@
      "metric": "open_gap_axis1",
      "tool": "",
      "ok": true,
-     "gam": 1.0260737939510525,
+     "gam": 1.0260737935151538,
      "most": null,
      "least": 0.5
     }
@@ -4164,7 +4205,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 0.14,
+   "seconds": 0.23,
    "message": "",
    "records": [
     {
@@ -4193,7 +4234,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 1.23,
+   "seconds": 1.31,
    "message": "",
    "records": [
     {
@@ -4211,11 +4252,11 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.07180023216126974,
-      0.08675247001708734,
-      0.07649413735132955,
-      0.09717866795698314,
-      0.07923145587462976
+      0.07180023216126978,
+      0.08675247001708733,
+      0.07649413735132958,
+      0.09717866795698299,
+      0.07923145587462972
      ],
      "reference": [
       0.0716885267279988,
@@ -4225,8 +4266,8 @@
       0.07903053744453437
      ],
      "scale": "loss",
-     "log_ratio": 0.0005212523624695115,
-     "sem": 0.0008765459372070345,
+     "log_ratio": 0.0005212523624692235,
+     "sem": 0.0008765459372069091,
      "gam_wins": 2,
      "splits": 5
     }
@@ -4238,7 +4279,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 1.21,
+   "seconds": 1.2,
    "message": "",
    "records": [
     {
@@ -4246,7 +4287,7 @@
      "metric": "held_out_r2",
      "tool": "",
      "ok": true,
-     "gam": 0.9266065407192812,
+     "gam": 0.9266065407192898,
      "most": null,
      "least": 0.85
     },
@@ -4256,11 +4297,11 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      2.4190566415912667,
-      2.435963662769084,
-      2.1559612177510883,
-      2.3556028080093525,
-      2.207113562887049
+      2.4190566415915615,
+      2.4359636627689736,
+      2.1559612177508662,
+      2.3556028080086753,
+      2.207113562887061
      ],
      "reference": [
       2.4128778880586093,
@@ -4270,8 +4311,8 @@
       2.208135886667651
      ],
      "scale": "loss",
-     "log_ratio": 0.0017817079610335147,
-     "sem": 0.0016951017178679613,
+     "log_ratio": 0.0017817079609718227,
+     "sem": 0.0016951017179017002,
      "gam_wins": 2,
      "splits": 5
     }
@@ -4283,7 +4324,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 16.44,
+   "seconds": 27.29,
    "message": "",
    "records": [
     {
@@ -4328,7 +4369,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 2.35,
+   "seconds": 2.56,
    "message": "",
    "records": [
     {
@@ -4336,7 +4377,7 @@
      "metric": "held_out_r2",
      "tool": "",
      "ok": true,
-     "gam": 0.10540400079792522,
+     "gam": 0.10540400079788315,
      "most": null,
      "least": 0.0
     },
@@ -4346,11 +4387,11 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.3475407742153409,
+      0.3475407742153904,
       0.3815937732346535,
       0.3965380785209709,
       0.4082303437861175,
-      0.3668997895585823
+      0.36689978955858193
      ],
      "reference": [
       0.34738113731957826,
@@ -4360,8 +4401,8 @@
       0.3665347519669803
      ],
      "scale": "loss",
-     "log_ratio": 0.0005719299406207792,
-     "sem": 0.00016343770891258055,
+     "log_ratio": 0.0005719299406490992,
+     "sem": 0.00016343770890756202,
      "gam_wins": 0,
      "splits": 5
     }
@@ -4373,7 +4414,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 5.19,
+   "seconds": 7.15,
    "message": "",
    "records": [
     {
@@ -4418,7 +4459,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": true,
-   "seconds": 1.97,
+   "seconds": 2.77,
    "message": "../gam/gam/tests/quality/conftest.py:48: in pytest_pyfunc_call\n    measured.finish()\n../gam/gam/tests/quality/quality_harness.py:292: in finish\n    assert not self.failures, \"\\n\".join(self.failures)\n           ^^^^^^^^^^^^^^^^^\nE   AssertionError: held_out_r2 = 0.956611, required at least 0.97\nE   held_out_rmse: gam 2.52405 against mgcv 0.770978, log ratio +0.1543 over 5 splits (above the ceiling 0.0953)",
    "records": [
     {
@@ -4426,7 +4467,7 @@
      "metric": "held_out_r2",
      "tool": "",
      "ok": false,
-     "gam": 0.9566114933250868,
+     "gam": 0.9566114933258255,
      "most": null,
      "least": 0.97
     },
@@ -4436,11 +4477,11 @@
      "tool": "mgcv",
      "ok": false,
      "gam": [
-      10.686425770983465,
-      0.4478249027644764,
-      0.45746846523426177,
-      0.35983900459740825,
-      0.6686773337126545
+      10.686425770835276,
+      0.4478249042857548,
+      0.4574684652342398,
+      0.35983900459753565,
+      0.6686773335955926
      ],
      "reference": [
       0.7652207452119733,
@@ -4450,8 +4491,8 @@
       1.0699301999563904
      ],
      "scale": "loss",
-     "log_ratio": 0.1543217657882185,
-     "sem": 0.6208455935434456,
+     "log_ratio": 0.15432176642990098,
+     "sem": 0.6208455933937842,
      "gam_wins": 4,
      "splits": 5
     }
@@ -4463,7 +4504,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 1.63,
+   "seconds": 1.71,
    "message": "",
    "records": [
     {
@@ -4471,7 +4512,7 @@
      "metric": "rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.08947952292683295,
+     "gam": 0.08947952292683359,
      "most": 0.15,
      "least": null
     },
@@ -4481,14 +4522,14 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.1744958862858818,
-      0.10856435748973081,
-      0.06990097578691533,
+      0.1744958862858788,
+      0.10856435748974104,
+      0.06990097578691003,
       0.12279784108625343,
-      0.053105648710162996,
-      0.05348312372688676,
-      0.06784595821068734,
-      0.06564239211814517
+      0.053105648710163336,
+      0.05348312372688578,
+      0.06784595821068871,
+      0.06564239211814757
      ],
      "reference": [
       0.19656842705436087,
@@ -4501,8 +4542,8 @@
       0.0693768445172425
      ],
      "scale": "loss",
-     "log_ratio": -0.10451089596989807,
-     "sem": 0.06030546435919818,
+     "log_ratio": -0.10451089596989227,
+     "sem": 0.0603054643591953,
      "gam_wins": 7,
      "splits": 8
     }
@@ -4514,7 +4555,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 2.12,
+   "seconds": 2.02,
    "message": "",
    "records": [
     {
@@ -4522,7 +4563,7 @@
      "metric": "rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.08768643772750626,
+     "gam": 0.08775920395791284,
      "most": 0.15,
      "least": null
     },
@@ -4533,13 +4574,13 @@
      "ok": true,
      "gam": [
       0.15881888312476194,
-      0.12002837519581903,
-      0.07585127288199486,
-      0.11789795117644274,
-      0.04473055417157589,
-      0.05421681245455395,
-      0.06934059397643803,
-      0.06060705883846363
+      0.1200283751958241,
+      0.07585127288199776,
+      0.11848008101968194,
+      0.044730554171583295,
+      0.054216812454545786,
+      0.0693405939764457,
+      0.06060705883846217
      ],
      "reference": [
       0.1946468062060025,
@@ -4552,8 +4593,8 @@
       0.069474388191414
      ],
      "scale": "loss",
-     "log_ratio": -0.13556537799198776,
-     "sem": 0.041822739274931395,
+     "log_ratio": -0.13494969998807738,
+     "sem": 0.04166366126091763,
      "gam_wins": 7,
      "splits": 8
     }
@@ -4565,7 +4606,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 1.25,
+   "seconds": 1.56,
    "message": "",
    "records": [
     {
@@ -4573,7 +4614,7 @@
      "metric": "rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.018013560082073374,
+     "gam": 0.01801356008207953,
      "most": 0.05,
      "least": null
     },
@@ -4583,14 +4624,14 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.015531437044219523,
-      0.021574100989276663,
-      0.018874450340289062,
-      0.020114985450482018,
-      0.022044196055912405,
-      0.03115582665201164,
-      0.009690004696438277,
-      0.0051234794279574085
+      0.015531437044225736,
+      0.02157410098927577,
+      0.018874450340281866,
+      0.020114985450466655,
+      0.022044196055914955,
+      0.03115582665201201,
+      0.009690004696497178,
+      0.005123479427962032
      ],
      "reference": [
       0.026672056796078026,
@@ -4603,8 +4644,8 @@
       0.018764823132096178
      ],
      "scale": "loss",
-     "log_ratio": -0.6186123312931233,
-     "sem": 0.11359773991959014,
+     "log_ratio": -0.6186123312923331,
+     "sem": 0.11359773991930362,
      "gam_wins": 8,
      "splits": 8
     }
@@ -4616,7 +4657,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 2.89,
+   "seconds": 3.68,
    "message": "",
    "records": [
     {
@@ -4624,7 +4665,7 @@
      "metric": "rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.026799083004080952,
+     "gam": 0.026799083003265434,
      "most": 0.1,
      "least": null
     },
@@ -4634,14 +4675,14 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.02913889775488304,
-      0.024040359430575527,
-      0.02719316999445832,
-      0.02251635429601572,
-      0.03321855865478271,
-      0.031380334982706,
-      0.022401111637545813,
-      0.024503877281680485
+      0.029138897758312656,
+      0.024040359428791715,
+      0.02719316998845369,
+      0.022516354298671937,
+      0.033218558619523435,
+      0.031380334994263515,
+      0.02240111166205061,
+      0.0245038772760559
      ],
      "reference": [
       0.039345440196510054,
@@ -4654,8 +4695,8 @@
       0.044513052601377286
      ],
      "scale": "loss",
-     "log_ratio": -0.5186799340866877,
-     "sem": 0.10630404304386294,
+     "log_ratio": -0.5186799340727009,
+     "sem": 0.1063040429365403,
      "gam_wins": 8,
      "splits": 8
     }
@@ -4667,7 +4708,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 5.86,
+   "seconds": 7.81,
    "message": "",
    "records": [
     {
@@ -4675,7 +4716,7 @@
      "metric": "rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.05301534806910501,
+     "gam": 0.05301534812840283,
      "most": 0.08,
      "least": null
     },
@@ -4685,10 +4726,10 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.054518645128345845,
-      0.054773419349156666,
-      0.050019362014218534,
-      0.05274996578469902
+      0.054518645129617356,
+      0.05477341962229212,
+      0.05001936198718301,
+      0.05274996577451883
      ],
      "reference": [
       0.07386235948539092,
@@ -4697,8 +4738,8 @@
       0.10577871950315168
      ],
      "scale": "loss",
-     "log_ratio": -0.44610520119679875,
-     "sem": 0.09838865312736293,
+     "log_ratio": -0.44610520012768023,
+     "sem": 0.09838865392466321,
      "gam_wins": 4,
      "splits": 4
     }
@@ -4710,7 +4751,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 37.26,
+   "seconds": 59.09,
    "message": "",
    "records": [
     {
@@ -4718,7 +4759,7 @@
      "metric": "rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.0644273965187956,
+     "gam": 0.06442739346185106,
      "most": 0.08,
      "least": null
     },
@@ -4728,16 +4769,16 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.0563132267575687,
-      0.0725415662800225
+      0.056313220642573145,
+      0.07254156628112896
      ],
      "reference": [
       0.14931042162261654,
       0.1416404394538444
      ],
      "scale": "loss",
-     "log_ratio": -0.8221150342701479,
-     "sem": 0.15298302999133293,
+     "log_ratio": -0.8221150885570118,
+     "sem": 0.15298308429344964,
      "gam_wins": 2,
      "splits": 2
     }
@@ -4749,7 +4790,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 7.22,
+   "seconds": 8.83,
    "message": "",
    "records": [
     {
@@ -4757,7 +4798,7 @@
      "metric": "rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.008014366295451023,
+     "gam": 0.008014366295450244,
      "most": 0.12,
      "least": null
     },
@@ -4769,12 +4810,12 @@
      "gam": [
       0.009416783597279934,
       0.008978380808158992,
-      0.008342948458889391,
-      0.007456251455019818,
+      0.008342948458889393,
+      0.007456251455019824,
       0.007565001241780509,
-      0.00737745237883956,
-      0.007094659685653598,
-      0.007883452737986392
+      0.007377452378833329,
+      0.007094659685653599,
+      0.007883452737986385
      ],
      "reference": [
       0.008758645716281273,
@@ -4787,8 +4828,8 @@
       0.009791825892021976
      ],
      "scale": "loss",
-     "log_ratio": -0.11106156541839549,
-     "sem": 0.04595231824776211,
+     "log_ratio": -0.11106156541850104,
+     "sem": 0.045952318247756314,
      "gam_wins": 6,
      "splits": 8
     }
@@ -4800,7 +4841,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 1.63,
+   "seconds": 2.13,
    "message": "",
    "records": [
     {
@@ -4808,7 +4849,7 @@
      "metric": "rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.015404453160769792,
+     "gam": 0.015404453160769747,
      "most": 0.12,
      "least": null
     },
@@ -4818,14 +4859,14 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.01510299154207818,
+      0.015102991542077721,
       0.01913743356553654,
-      0.010011059467167367,
+      0.010011059467167372,
       0.015590475180473986,
-      0.013956913964212692,
-      0.018701442820620865,
+      0.013956913964212815,
+      0.01870144282062086,
       0.01674887213688307,
-      0.01398643660918563
+      0.013986436609185606
      ],
      "reference": [
       0.01936891046422759,
@@ -4838,8 +4879,8 @@
       0.017239943574037804
      ],
      "scale": "loss",
-     "log_ratio": -0.2234058604863191,
-     "sem": 0.05041586226240209,
+     "log_ratio": -0.223405860486322,
+     "sem": 0.0504158622624014,
      "gam_wins": 8,
      "splits": 8
     }
@@ -4851,7 +4892,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 1.86,
+   "seconds": 2.18,
    "message": "",
    "records": [
     {
@@ -4859,7 +4900,7 @@
      "metric": "rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.693520786229368,
+     "gam": 0.6935207862293679,
      "most": 0.75,
      "least": null
     },
@@ -4873,8 +4914,8 @@
       0.6967408377426392,
       0.7017123349072879,
       0.6822029330863121,
-      0.70239992747917,
-      0.686843150522221,
+      0.7023999274791694,
+      0.6868431505222208,
       0.683319594009519,
       0.688848423807718
      ],
@@ -4889,8 +4930,8 @@
       0.6896002319562089
      ],
      "scale": "loss",
-     "log_ratio": 0.00546046461022818,
-     "sem": 0.0028988216318163104,
+     "log_ratio": 0.00546046461022799,
+     "sem": 0.0028988216318162007,
      "gam_wins": 2,
      "splits": 8
     }
@@ -4902,7 +4943,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": true,
-   "seconds": 2.29,
+   "seconds": 3.05,
    "message": "../gam/gam/tests/quality/conftest.py:48: in pytest_pyfunc_call\n    measured.finish()\n../gam/gam/tests/quality/quality_harness.py:292: in finish\n    assert not self.failures, \"\\n\".join(self.failures)\n           ^^^^^^^^^^^^^^^^^\nE   AssertionError: rmse_to_truth: gam 0.192168 against mgcv 0.0830574, log ratio +0.8901 over 8 splits (above the ceiling 0.0953)",
    "records": [
     {
@@ -4910,7 +4951,7 @@
      "metric": "rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.19216842077689722,
+     "gam": 0.19216841931297768,
      "most": 0.75,
      "least": null
     },
@@ -4920,14 +4961,14 @@
      "tool": "mgcv",
      "ok": false,
      "gam": [
-      0.18946103926132915,
-      0.19563028573099325,
-      0.20603748353618176,
-      0.18688230948345888,
-      0.18605846163330836,
-      0.189808826747228,
-      0.18533327629403637,
-      0.198135683528642
+      0.18946103924989227,
+      0.1956302744969103,
+      0.20603748353619192,
+      0.186882309483438,
+      0.18605846162036713,
+      0.18980882634212787,
+      0.18533327629406493,
+      0.1981356834808289
      ],
      "reference": [
       0.0774570087628837,
@@ -4940,8 +4981,8 @@
       0.10579611487369725
      ],
      "scale": "loss",
-     "log_ratio": 0.8900819932803183,
-     "sem": 0.11613980299679712,
+     "log_ratio": 0.8900819857890098,
+     "sem": 0.11613980665027936,
      "gam_wins": 0,
      "splits": 8
     }
@@ -4953,7 +4994,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": true,
-   "seconds": 2.95,
+   "seconds": 4.05,
    "message": "../gam/gam/tests/quality/conftest.py:48: in pytest_pyfunc_call\n    measured.finish()\n../gam/gam/tests/quality/quality_harness.py:292: in finish\n    assert not self.failures, \"\\n\".join(self.failures)\n           ^^^^^^^^^^^^^^^^^\nE   AssertionError: rmse_to_truth: gam 0.0729119 against mgcv 0.0347949, log ratio +0.6776 over 8 splits (above the ceiling 0.0953)",
    "records": [
     {
@@ -4961,7 +5002,7 @@
      "metric": "rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.07291188061816775,
+     "gam": 0.07291188061766948,
      "most": 0.08,
      "least": null
     },
@@ -4971,14 +5012,14 @@
      "tool": "mgcv",
      "ok": false,
      "gam": [
-      0.08227051803723004,
-      0.09098826825468338,
-      0.09513155688089439,
-      0.035629212122531825,
-      0.07587456271575914,
-      0.03449593280864876,
-      0.07564119676116038,
-      0.09326379736443405
+      0.0822705180370503,
+      0.09098826825465788,
+      0.09513155688096786,
+      0.035629212119777334,
+      0.07587456271582899,
+      0.034495932807570275,
+      0.07564119676119678,
+      0.09326379736430652
      ],
      "reference": [
       0.0375456903982262,
@@ -4991,8 +5032,8 @@
       0.04204218400081973
      ],
      "scale": "loss",
-     "log_ratio": 0.6775792108369747,
-     "sem": 0.14557835671264266,
+     "log_ratio": 0.6775792108231957,
+     "sem": 0.14557835672123534,
      "gam_wins": 0,
      "splits": 8
     }
@@ -5004,7 +5045,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": true,
-   "seconds": 1.64,
+   "seconds": 2.12,
    "message": "../gam/gam/tests/quality/conftest.py:48: in pytest_pyfunc_call\n    measured.finish()\n../gam/gam/tests/quality/quality_harness.py:292: in finish\n    assert not self.failures, \"\\n\".join(self.failures)\n           ^^^^^^^^^^^^^^^^^\nE   AssertionError: rmse_to_truth: gam 0.0394518 against mgcv 0.0199941, log ratio +0.6435 over 8 splits (above the ceiling 0.0953)",
    "records": [
     {
@@ -5012,7 +5053,7 @@
      "metric": "rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.039451750355224996,
+     "gam": 0.03945175035474319,
      "most": 0.12,
      "least": null
     },
@@ -5022,14 +5063,14 @@
      "tool": "mgcv",
      "ok": false,
      "gam": [
-      0.048111505033723134,
-      0.04073172481444235,
-      0.044023964506114024,
-      0.014338725165277393,
-      0.04286100998276313,
-      0.04126335931978476,
-      0.04154023705655051,
-      0.042743476963144664
+      0.04811150503372218,
+      0.04073172481444049,
+      0.04402396450611213,
+      0.014338725161396317,
+      0.04286100998276291,
+      0.04126335931978102,
+      0.04154023705658445,
+      0.042743476963145996
      ],
      "reference": [
       0.020239736550444174,
@@ -5042,8 +5083,8 @@
       0.017464383383387492
      ],
      "scale": "loss",
-     "log_ratio": 0.6434553920024451,
-     "sem": 0.10790995074256665,
+     "log_ratio": 0.6434553919686918,
+     "sem": 0.10790995077199805,
      "gam_wins": 1,
      "splits": 8
     }
@@ -5055,7 +5096,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 1.46,
+   "seconds": 1.83,
    "message": "",
    "records": [
     {
@@ -5106,7 +5147,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 8.12,
+   "seconds": 9.03,
    "message": "",
    "records": [
     {
@@ -5114,7 +5155,7 @@
      "metric": "rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.019177132733370426,
+     "gam": 0.019177132733575398,
      "most": 0.15,
      "least": null
     },
@@ -5124,10 +5165,10 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.020067913921787927,
-      0.018545630212564227,
-      0.018588021136856234,
-      0.019506965662273324
+      0.02006791392165155,
+      0.01854563021255755,
+      0.018588021136858993,
+      0.0195069656632335
      ],
      "reference": [
       0.018474170637214442,
@@ -5136,8 +5177,8 @@
       0.017774297678773233
      ],
      "scale": "loss",
-     "log_ratio": 0.0563706261581878,
-     "sem": 0.025125128836719156,
+     "log_ratio": 0.05637062616874157,
+     "sem": 0.025125128842058652,
      "gam_wins": 1,
      "splits": 4
     }
@@ -5149,7 +5190,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": true,
-   "seconds": 3.58,
+   "seconds": 4.83,
    "message": "../gam/gam/tests/quality/conftest.py:48: in pytest_pyfunc_call\n    measured.finish()\n../gam/gam/tests/quality/quality_harness.py:292: in finish\n    assert not self.failures, \"\\n\".join(self.failures)\n           ^^^^^^^^^^^^^^^^^\nE   AssertionError: rmse_to_truth: gam 0.0360477 against mgcv 0.0345362, log ratio +0.0423 over 8 splits (a resolved loss)",
    "records": [
     {
@@ -5157,7 +5198,7 @@
      "metric": "rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.036047727041742125,
+     "gam": 0.036047727041742667,
      "most": 0.15,
      "least": null
     },
@@ -5167,14 +5208,14 @@
      "tool": "mgcv",
      "ok": false,
      "gam": [
-      0.04846652688520054,
-      0.03750380041603353,
-      0.03375434018675097,
-      0.038457345121726126,
-      0.03335440252640281,
+      0.04846652688520076,
+      0.03750380041603365,
+      0.033754340186750796,
+      0.03845734512172584,
+      0.033354402526402836,
       0.028649174793945457,
       0.0336938036455149,
-      0.03450242275836267
+      0.034502422758367096
      ],
      "reference": [
       0.046056738557809715,
@@ -5187,8 +5228,8 @@
       0.0328683229710046
      ],
      "scale": "loss",
-     "log_ratio": 0.04231254500657953,
-     "sem": 0.005280429013101208,
+     "log_ratio": 0.04231254500659509,
+     "sem": 0.005280429013104099,
      "gam_wins": 0,
      "splits": 8
     }
@@ -5200,7 +5241,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 2.28,
+   "seconds": 3.12,
    "message": "",
    "records": [
     {
@@ -5208,7 +5249,7 @@
      "metric": "rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.035889731313779524,
+     "gam": 0.03588973131376216,
      "most": 0.15,
      "least": null
     },
@@ -5218,14 +5259,14 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.04929717068183034,
-      0.03821090047694347,
-      0.03357313393480867,
+      0.04929717068169491,
+      0.038210900476941145,
+      0.03357313393480859,
       0.03817582751515004,
-      0.03359797258394559,
-      0.028834648094313416,
-      0.03119759540049511,
-      0.03423060182274954
+      0.03359797258394477,
+      0.02883464809431304,
+      0.031197595400494455,
+      0.03423060182275034
      ],
      "reference": [
       0.046056738557809715,
@@ -5238,8 +5279,8 @@
       0.0328683229710046
      ],
      "scale": "loss",
-     "log_ratio": 0.03628609733851326,
-     "sem": 0.0102581083761402,
+     "log_ratio": 0.03628609733815754,
+     "sem": 0.010258108375987824,
      "gam_wins": 1,
      "splits": 8
     }
@@ -5251,7 +5292,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 2.37,
+   "seconds": 3.25,
    "message": "",
    "records": [
     {
@@ -5259,7 +5300,7 @@
      "metric": "rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.03591878224428016,
+     "gam": 0.035918782244279565,
      "most": 0.15,
      "least": null
     },
@@ -5269,14 +5310,14 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.044304698671472104,
-      0.038178103370449225,
-      0.03362837699734446,
-      0.03795884254063996,
-      0.03409034945319487,
-      0.03003723798907785,
+      0.04430469867146721,
+      0.03817810337044958,
+      0.033628376997344445,
+      0.03795884254063998,
+      0.03409034945319469,
+      0.030037237989077804,
       0.03287004093259826,
-      0.036282607999464575
+      0.036282607999464506
      ],
      "reference": [
       0.046056738557809715,
@@ -5289,8 +5330,8 @@
       0.0328683229710046
      ],
      "scale": "loss",
-     "log_ratio": 0.04305575591430587,
-     "sem": 0.01504502904499678,
+     "log_ratio": 0.04305575591429217,
+     "sem": 0.015045029045007631,
      "gam_wins": 1,
      "splits": 8
     }
@@ -5302,7 +5343,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 1.47,
+   "seconds": 1.4,
    "message": "",
    "records": [
     {
@@ -5310,7 +5351,7 @@
      "metric": "rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.03169932411039915,
+     "gam": 0.031699324110401425,
      "most": 0.1,
      "least": null
     },
@@ -5320,14 +5361,14 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.037550308666410466,
-      0.039735754634546726,
-      0.046662596269313315,
-      0.05062176627968671,
-      0.013971604511240732,
-      0.023568709329055887,
-      0.008907085875062892,
-      0.032576767317876495
+      0.03755030866641051,
+      0.03973575463454673,
+      0.046662596269313274,
+      0.05062176627970321,
+      0.013971604511240755,
+      0.023568709329057563,
+      0.008907085875062837,
+      0.0325767673178765
      ],
      "reference": [
       0.0426438254796476,
@@ -5340,8 +5381,8 @@
       0.0336377330077681
      ],
      "scale": "loss",
-     "log_ratio": -0.12337907511740583,
-     "sem": 0.05827514291885496,
+     "log_ratio": -0.12337907511735671,
+     "sem": 0.0582751429188664,
      "gam_wins": 5,
      "splits": 8
     }
@@ -5353,7 +5394,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 2.21,
+   "seconds": 3.23,
    "message": "",
    "records": [
     {
@@ -5404,7 +5445,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 2.13,
+   "seconds": 3.21,
    "message": "",
    "records": [
     {
@@ -5412,7 +5453,7 @@
      "metric": "rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.021759268420576905,
+     "gam": 0.021759268420721584,
      "most": 0.045,
      "least": null
     },
@@ -5422,14 +5463,14 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.014815557176092524,
-      0.02716647109719151,
-      0.02564029373409363,
-      0.019806807498948222,
-      0.020197453638431596,
-      0.028035279835179047,
-      0.017279238435579047,
-      0.021133045949099646
+      0.01481555717571191,
+      0.02716647109708481,
+      0.02564029373413054,
+      0.0198068074986078,
+      0.020197453637897916,
+      0.02803527983505542,
+      0.01727923843792283,
+      0.021133045949361464
      ],
      "reference": [
       0.016211466471223963,
@@ -5442,8 +5483,8 @@
       0.01732662921121155
      ],
      "scale": "loss",
-     "log_ratio": 0.07442133589772297,
-     "sem": 0.03866685847239529,
+     "log_ratio": 0.07442133590670204,
+     "sem": 0.03866685848478566,
      "gam_wins": 2,
      "splits": 8
     }
@@ -5455,7 +5496,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 2.16,
+   "seconds": 2.91,
    "message": "",
    "records": [
     {
@@ -5463,7 +5504,7 @@
      "metric": "rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.021282401529376202,
+     "gam": 0.021282401531857932,
      "most": 0.045,
      "least": null
     },
@@ -5473,14 +5514,14 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.014806426744747732,
-      0.026800695974632055,
-      0.02573028737175476,
-      0.01961176848063787,
-      0.01959932222751258,
-      0.02769057966104965,
-      0.015942126605509577,
-      0.02007800516916537
+      0.01480642674259092,
+      0.026800695973829194,
+      0.02573028737283677,
+      0.019611768480844838,
+      0.01959932224530766,
+      0.02769057966276539,
+      0.015942126605169037,
+      0.020078005171519656
      ],
      "reference": [
       0.01905012812802667,
@@ -5493,8 +5534,8 @@
       0.01826486073941774
      ],
      "scale": "loss",
-     "log_ratio": 0.04097696281266806,
-     "sem": 0.04685945828346709,
+     "log_ratio": 0.04097696293051577,
+     "sem": 0.04685945833621347,
      "gam_wins": 2,
      "splits": 8
     }
@@ -5506,7 +5547,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 1.37,
+   "seconds": 1.67,
    "message": "",
    "records": [
     {
@@ -5514,7 +5555,7 @@
      "metric": "rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.029718387528042293,
+     "gam": 0.029718387528043677,
      "most": 0.06,
      "least": null
     },
@@ -5524,14 +5565,14 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.025522015109924173,
-      0.033730027320642585,
-      0.027176673243506585,
-      0.021202499435112522,
-      0.026666693528352735,
-      0.031855197472667275,
-      0.032369397664059656,
-      0.03922459645007283
+      0.025522015109925175,
+      0.03373002732063978,
+      0.02717667324350672,
+      0.021202499435112133,
+      0.026666693528353116,
+      0.03185519747266733,
+      0.03236939766405973,
+      0.03922459645008542
      ],
      "reference": [
       0.024512036980573627,
@@ -5544,8 +5585,8 @@
       0.036909367889462044
      ],
      "scale": "loss",
-     "log_ratio": 0.027289265566541713,
-     "sem": 0.011975093054576117,
+     "log_ratio": 0.02728926556657693,
+     "sem": 0.011975093054588326,
      "gam_wins": 2,
      "splits": 8
     }
@@ -5557,7 +5598,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 1.58,
+   "seconds": 1.71,
    "message": "",
    "records": [
     {
@@ -5608,7 +5649,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 2.39,
+   "seconds": 2.43,
    "message": "",
    "records": [
     {
@@ -5616,7 +5657,7 @@
      "metric": "rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.03348808675932545,
+     "gam": 0.03348808675931709,
      "most": 0.08,
      "least": null
     },
@@ -5626,10 +5667,10 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.0313238059652762,
-      0.03369971434055379,
-      0.036345975651794586,
-      0.0325828510796772
+      0.03132380596525271,
+      0.03369971434051917,
+      0.03634597565180839,
+      0.03258285107968809
      ],
      "reference": [
       0.03232575134783745,
@@ -5638,8 +5679,8 @@
       0.03616026421882354
      ],
      "scale": "loss",
-     "log_ratio": -0.05675772545260768,
-     "sem": 0.03379786738171374,
+     "log_ratio": -0.056757725452873546,
+     "sem": 0.03379786738186254,
      "gam_wins": 3,
      "splits": 4
     }
@@ -5651,7 +5692,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 2.19,
+   "seconds": 2.59,
    "message": "",
    "records": [
     {
@@ -5659,7 +5700,7 @@
      "metric": "rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.033323852483318456,
+     "gam": 0.03332385226107501,
      "most": 0.1,
      "least": null
     },
@@ -5669,14 +5710,14 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.04068809702164899,
-      0.03716863291741697,
-      0.041910261855480926,
-      0.020506070293416067,
-      0.034275379830577796,
-      0.036504073961042674,
-      0.02709902045595557,
-      0.028439283531008677
+      0.040688097021333185,
+      0.03716863096107684,
+      0.04191026195573104,
+      0.02050607040288721,
+      0.034275379830580405,
+      0.036504073962485006,
+      0.02709902042172102,
+      0.02843928353278535
      ],
      "reference": [
       0.035666694747731806,
@@ -5689,8 +5730,8 @@
       0.03148223885510833
      ],
      "scale": "loss",
-     "log_ratio": 0.020448835995819176,
-     "sem": 0.07529003200732445,
+     "log_ratio": 0.020448830236732628,
+     "sem": 0.07529002717109422,
      "gam_wins": 5,
      "splits": 8
     }
@@ -5702,7 +5743,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 10.72,
+   "seconds": 14.46,
    "message": "",
    "records": [
     {
@@ -5710,7 +5751,7 @@
      "metric": "rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.04914387460106846,
+     "gam": 0.0491430540005034,
      "most": 0.1,
      "least": null
     },
@@ -5720,10 +5761,10 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.050131043458875944,
-      0.04385443547219029,
-      0.052993299422251734,
-      0.04959672005095588
+      0.05012890312333059,
+      0.043854435472324246,
+      0.05299215845985258,
+      0.04959671894650619
      ],
      "reference": [
       0.06676600898763954,
@@ -5732,8 +5773,8 @@
       0.055062798021506425
      ],
      "scale": "loss",
-     "log_ratio": -0.1497749030713642,
-     "sem": 0.06106711626565385,
+     "log_ratio": -0.14979096520551274,
+     "sem": 0.0610708160827571,
      "gam_wins": 4,
      "splits": 4
     }
@@ -5745,7 +5786,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 1.78,
+   "seconds": 2.06,
    "message": "",
    "records": [
     {
@@ -5753,7 +5794,7 @@
      "metric": "rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.049118344361420305,
+     "gam": 0.04911834436142134,
      "most": 0.1,
      "least": null
     },
@@ -5763,14 +5804,14 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.053116708480094706,
-      0.04439410657532636,
-      0.05849625662141881,
-      0.057764132782394756,
-      0.0377534291800649,
-      0.05505559505072975,
-      0.04231576750480659,
-      0.04405075869652659
+      0.05311670848010153,
+      0.044394106575318025,
+      0.058496256621418656,
+      0.057764132782394714,
+      0.037753429180078346,
+      0.055055595050729794,
+      0.04231576750480312,
+      0.04405075869652651
      ],
      "reference": [
       0.056745333387411806,
@@ -5783,8 +5824,8 @@
       0.048812339928014634
      ],
      "scale": "loss",
-     "log_ratio": -0.2706800344036997,
-     "sem": 0.26637977657177847,
+     "log_ratio": -0.27068003440367333,
+     "sem": 0.2663797765717883,
      "gam_wins": 6,
      "splits": 8
     }
@@ -5796,7 +5837,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 1.41,
+   "seconds": 1.76,
    "message": "",
    "records": [
     {
@@ -5847,7 +5888,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 1.65,
+   "seconds": 1.94,
    "message": "",
    "records": [
     {
@@ -5855,7 +5896,7 @@
      "metric": "rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.02152797958629373,
+     "gam": 0.021527979586293735,
      "most": 0.05,
      "least": null
     },
@@ -5865,14 +5906,14 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.024781441370717205,
+      0.024781441370717215,
       0.02414202152169961,
-      0.020995175197454665,
-      0.022170327259638377,
-      0.022929197350160187,
+      0.02099517519745466,
+      0.02217032725963838,
+      0.022929197350160194,
       0.01725929472610776,
-      0.01857296272028801,
-      0.021373416544284044
+      0.018572962720288015,
+      0.02137341654428405
      ],
      "reference": [
       0.023586287967825168,
@@ -5885,8 +5926,8 @@
       0.02510510277678599
      ],
      "scale": "loss",
-     "log_ratio": -0.061346603571173774,
-     "sem": 0.0317977009837903,
+     "log_ratio": -0.061346603571173636,
+     "sem": 0.031797700983790304,
      "gam_wins": 5,
      "splits": 8
     }
@@ -5898,7 +5939,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 1.51,
+   "seconds": 1.69,
    "message": "",
    "records": [
     {
@@ -5949,7 +5990,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 2.7,
+   "seconds": 3.63,
    "message": "",
    "records": [
     {
@@ -5957,7 +5998,7 @@
      "metric": "rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.05722073802228326,
+     "gam": 0.0572207380222506,
      "most": 0.12,
      "least": null
     },
@@ -5967,14 +6008,14 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.057346586499312534,
-      0.05797763107389428,
-      0.06001699216883095,
-      0.05730814478831662,
-      0.04862081197682562,
+      0.05734658649931958,
+      0.05797763107378652,
+      0.060016992168799424,
+      0.05730814478837789,
+      0.04862081197683558,
       0.058747533957295456,
-      0.05869746040261234,
-      0.05905074331117824
+      0.058697460402286725,
+      0.05905074331130362
      ],
      "reference": [
       0.06306609660409747,
@@ -5987,8 +6028,8 @@
       0.08512182106378138
      ],
      "scale": "loss",
-     "log_ratio": -0.4402846012569319,
-     "sem": 0.0938933578407673,
+     "log_ratio": -0.44028460125748325,
+     "sem": 0.09389335784102822,
      "gam_wins": 8,
      "splits": 8
     }
@@ -6020,7 +6061,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 0.01,
+   "seconds": 0.0,
    "message": "",
    "records": [
     {
@@ -6049,7 +6090,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 2.37,
+   "seconds": 3.54,
    "message": "",
    "records": [
     {
@@ -6057,7 +6098,7 @@
      "metric": "standardized_error",
      "tool": "",
      "ok": true,
-     "gam": 0.935350001932636,
+     "gam": 0.9353500019336075,
      "most": 1.4,
      "least": null
     },
@@ -6066,7 +6107,7 @@
      "metric": "error_share_of_signal",
      "tool": "",
      "ok": true,
-     "gam": 0.07911850994223459,
+     "gam": 0.0791185099420828,
      "most": 0.25,
      "least": null
     }
@@ -6078,7 +6119,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 1.84,
+   "seconds": 2.51,
    "message": "",
    "records": [
     {
@@ -6086,7 +6127,7 @@
      "metric": "standardized_error",
      "tool": "",
      "ok": true,
-     "gam": 0.808634130659388,
+     "gam": 0.8086341274223446,
      "most": 1.4,
      "least": null
     },
@@ -6095,7 +6136,7 @@
      "metric": "error_share_of_signal",
      "tool": "",
      "ok": true,
-     "gam": 0.049092774110324276,
+     "gam": 0.049092774096997915,
      "most": 0.25,
      "least": null
     }
@@ -6107,7 +6148,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 1.3,
+   "seconds": 1.75,
    "message": "",
    "records": [
     {
@@ -6115,7 +6156,7 @@
      "metric": "standardized_error",
      "tool": "",
      "ok": true,
-     "gam": 0.8408111847133872,
+     "gam": 0.8408112459946805,
      "most": 1.4,
      "least": null
     },
@@ -6124,7 +6165,7 @@
      "metric": "error_share_of_signal",
      "tool": "",
      "ok": true,
-     "gam": 0.04749211393179851,
+     "gam": 0.047492115652255355,
      "most": 0.25,
      "least": null
     }
@@ -6136,7 +6177,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 0.22,
+   "seconds": 0.34,
    "message": "",
    "records": [
     {
@@ -6144,7 +6185,7 @@
      "metric": "standardized_error",
      "tool": "",
      "ok": true,
-     "gam": 0.7583593154902392,
+     "gam": 0.7583593154902436,
      "most": 1.4,
      "least": null
     },
@@ -6153,7 +6194,7 @@
      "metric": "error_share_of_signal",
      "tool": "",
      "ok": true,
-     "gam": 0.05022375011688554,
+     "gam": 0.05022375011688611,
      "most": 0.25,
      "least": null
     }
@@ -6165,7 +6206,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 0.07,
+   "seconds": 0.09,
    "message": "",
    "records": [
     {
@@ -6173,7 +6214,7 @@
      "metric": "standardized_error",
      "tool": "",
      "ok": true,
-     "gam": 0.9598713243939312,
+     "gam": 0.9598713243939303,
      "most": 1.4,
      "least": null
     },
@@ -6182,7 +6223,7 @@
      "metric": "error_share_of_signal",
      "tool": "",
      "ok": true,
-     "gam": 0.04740325479020326,
+     "gam": 0.04740325479020323,
      "most": 0.25,
      "least": null
     }
@@ -6194,7 +6235,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 0.23,
+   "seconds": 0.27,
    "message": "",
    "records": [
     {
@@ -6202,7 +6243,7 @@
      "metric": "standardized_error",
      "tool": "",
      "ok": true,
-     "gam": 0.8199231096360945,
+     "gam": 0.8199231096342791,
      "most": 1.4,
      "least": null
     },
@@ -6211,7 +6252,7 @@
      "metric": "error_share_of_signal",
      "tool": "",
      "ok": true,
-     "gam": 0.04958789225204104,
+     "gam": 0.04958789225189657,
      "most": 0.25,
      "least": null
     }
@@ -6223,7 +6264,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 20.64,
+   "seconds": 1.08,
    "message": "",
    "records": [
     {
@@ -6231,7 +6272,7 @@
      "metric": "standardized_error",
      "tool": "",
      "ok": true,
-     "gam": 0.9280799084724479,
+     "gam": 0.9458712742516849,
      "most": 1.4,
      "least": null
     },
@@ -6240,7 +6281,7 @@
      "metric": "error_share_of_signal",
      "tool": "",
      "ok": true,
-     "gam": 0.08124414374207428,
+     "gam": 0.07668952632282995,
      "most": 0.25,
      "least": null
     }
@@ -6281,7 +6322,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 0.12,
+   "seconds": 0.1,
    "message": "",
    "records": [
     {
@@ -6310,7 +6351,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 0.2,
+   "seconds": 0.23,
    "message": "",
    "records": [
     {
@@ -6339,7 +6380,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 0.08,
+   "seconds": 0.09,
    "message": "",
    "records": [
     {
@@ -6368,7 +6409,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 0.33,
+   "seconds": 0.4,
    "message": "",
    "records": [
     {
@@ -6376,7 +6417,7 @@
      "metric": "standardized_error",
      "tool": "",
      "ok": true,
-     "gam": 0.9854857699455468,
+     "gam": 0.9854857699455594,
      "most": 1.4,
      "least": null
     },
@@ -6385,7 +6426,7 @@
      "metric": "error_share_of_signal",
      "tool": "",
      "ok": true,
-     "gam": 0.06213207936193793,
+     "gam": 0.062132079361939485,
      "most": 0.25,
      "least": null
     }
@@ -6397,7 +6438,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 0.21,
+   "seconds": 0.34,
    "message": "",
    "records": [
     {
@@ -6414,7 +6455,7 @@
      "metric": "error_share_of_signal",
      "tool": "",
      "ok": true,
-     "gam": 0.07964410716864037,
+     "gam": 0.07964410716864036,
      "most": 0.25,
      "least": null
     }
@@ -6426,7 +6467,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 0.21,
+   "seconds": 0.3,
    "message": "",
    "records": [
     {
@@ -6443,7 +6484,7 @@
      "metric": "error_share_of_signal",
      "tool": "",
      "ok": true,
-     "gam": 0.07964410716864037,
+     "gam": 0.07964410716864036,
      "most": 0.25,
      "least": null
     }
@@ -6455,7 +6496,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 0.11,
+   "seconds": 0.18,
    "message": "",
    "records": [
     {
@@ -6484,7 +6525,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 0.3,
+   "seconds": 0.41,
    "message": "",
    "records": [
     {
@@ -6492,7 +6533,7 @@
      "metric": "standardized_error",
      "tool": "",
      "ok": true,
-     "gam": 0.8587122540385236,
+     "gam": 0.8587122378228998,
      "most": 1.4,
      "least": null
     },
@@ -6501,7 +6542,7 @@
      "metric": "error_share_of_signal",
      "tool": "",
      "ok": true,
-     "gam": 0.06266272102089644,
+     "gam": 0.06266272090856632,
      "most": 0.25,
      "least": null
     }
@@ -6509,19 +6550,19 @@
   },
   {
    "case": "tests/quality/quality_recovery.py::test_error_matches_reported_uncertainty[te(x,z)]",
-   "outcome": "failed",
+   "outcome": "passed",
    "finished": true,
    "ended": true,
-   "gam_failed": true,
-   "seconds": 53.54,
-   "message": "../gam/gam/tests/quality/conftest.py:48: in pytest_pyfunc_call\n    measured.finish()\n../gam/gam/tests/quality/quality_harness.py:292: in finish\n    assert not self.failures, \"\\n\".join(self.failures)\n           ^^^^^^^^^^^^^^^^^\nE   AssertionError: standardized_error = 1.62267, required at most 1.4",
+   "gam_failed": false,
+   "seconds": 5.79,
+   "message": "",
    "records": [
     {
      "kind": "bar",
      "metric": "standardized_error",
      "tool": "",
-     "ok": false,
-     "gam": 1.6226667134018526,
+     "ok": true,
+     "gam": 1.1228214247483175,
      "most": 1.4,
      "least": null
     },
@@ -6530,7 +6571,7 @@
      "metric": "error_share_of_signal",
      "tool": "",
      "ok": true,
-     "gam": 0.092202468848337,
+     "gam": 0.041210608528229345,
      "most": 0.25,
      "least": null
     }
@@ -6542,7 +6583,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 0.08,
+   "seconds": 0.1,
    "message": "",
    "records": [
     {
@@ -6562,7 +6603,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 0.22,
+   "seconds": 0.3,
    "message": "",
    "records": [
     {
@@ -6570,7 +6611,7 @@
      "metric": "mean_edf",
      "tool": "",
      "ok": true,
-     "gam": 1.4201271520805725,
+     "gam": 1.4201271520786964,
      "most": 3.0,
      "least": null
     }
@@ -6582,7 +6623,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 0.05,
+   "seconds": 0.09,
    "message": "",
    "records": [
     {
@@ -6599,7 +6640,7 @@
      "metric": "sobolev_seam_gap",
      "tool": "",
      "ok": true,
-     "gam": 8.881784197001252e-16,
+     "gam": 6.661338147750939e-16,
      "most": 1e-06,
      "least": null
     },
@@ -6630,24 +6671,24 @@
    "ended": false,
    "gam_failed": true,
    "seconds": 0.1,
-   "message": "../gam/gam/tests/quality/quality_recovery.py:112: in test_one_distant_point_leaves_the_rest_resolved\n    judge(quality, \"s(x)\", replicates(simulate, 6, seed=41), np.sin(6 * grid.x.to_numpy()))\n../gam/gam/tests/quality/quality_recovery.py:82: in judge\n    fits = [predict(fit(s, f\"y ~ {terms}\"), s.test, interval=0.95) for s in splits]\n                    ^^^^^^^^^^^^^^^^^^^^^^\n../gam/gam/tests/quality/quality_harness.py:95: in fit\n    return gamfit.fit(split.train, formula, **options)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/site-packages/gamfit/_api.py:491: in fit\n    rust_module().fit_table(rows, formula, json.dumps(payload), warm_start_bytes)\nE   gamfit._rust.ConvergenceError: Outer smoothing-parameter optimization did not certify a stationary optimum (standard REML): gradient |g|=3.583e0 |Pg|=3.583e0 bound=2.222e0 (rung=curvature-resolvability derived_standard=true) hessian_psd=yes curvature_source=terminal-analytic railed=[] \u2192 NOT STATIONARY (|Pg|=3.583e0 > bound=2.222e0); |Pg| carriers: [#0 theta=-2.3382e1 Pg=3.571e0, #1 theta=-8.1653e-1 Pg=-2.903e-1]; solver provenance: origin=Solver, plan=solver=Arc, search_hessian_source=Analytic, claimed_converged=false, termination=trust_region_reject_floor(radius=1.000000e-12 at floor 1.000000e-12 after 10 consecutive rejections) [made no stationarity claim], stop_reason=RejectFloor after 102 outer iteration(s); final objective -1.650001e1, projected gradient norm 3.583e0 against stationarity bound 2.222e0 (rung=curvature-resolvability derived_standard=true). A fit is only minted from a converged optimization; the best iterate is carried as a checkpoint \u2014 resume by seeding the outer search at rho_checkpoint = [-23.382306784995844, -0.8165292553368444].\nE   variant: EstimationError::RemlDidNotConverge\nE   category: convergence",
+   "message": "../gam/gam/tests/quality/quality_recovery.py:112: in test_one_distant_point_leaves_the_rest_resolved\n    judge(quality, \"s(x)\", replicates(simulate, 6, seed=41), np.sin(6 * grid.x.to_numpy()))\n../gam/gam/tests/quality/quality_recovery.py:82: in judge\n    fits = [predict(fit(s, f\"y ~ {terms}\"), s.test, interval=0.95) for s in splits]\n                    ^^^^^^^^^^^^^^^^^^^^^^\n../gam/gam/tests/quality/quality_harness.py:95: in fit\n    return gamfit.fit(split.train, formula, **options)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/site-packages/gamfit/_api.py:343: in fit\n    rust_module().fit_table(\nE   gamfit._rust.ConvergenceError: Outer smoothing-parameter optimization did not certify a stationary optimum (standard REML): gradient |g|=3.582e0 |Pg|=3.582e0 bound=2.222e0 (rung=curvature-resolvability derived_standard=true) hessian_psd=yes curvature_source=terminal-analytic railed=[] \u2192 NOT STATIONARY (|Pg|=3.582e0 > bound=2.222e0); |Pg| carriers: [#0 theta=-2.3382e1 Pg=3.571e0, #1 theta=-8.1653e-1 Pg=-2.903e-1]; solver provenance: origin=Solver, plan=solver=Arc, search_hessian_source=Analytic, claimed_converged=false, termination=trust_region_reject_floor(radius=1.000000e-12 at floor 1.000000e-12 after 10 consecutive rejections) [made no stationarity claim], stop_reason=RejectFloor after 102 outer iteration(s); final objective -1.650000e1, projected gradient norm 3.582e0 against stationarity bound 2.222e0 (rung=curvature-resolvability derived_standard=true). A fit is only minted from a converged optimization; the best iterate is carried as a checkpoint \u2014 resume by seeding the outer search at rho_checkpoint = [-23.38230664668153, -0.8165292508593776].\nE   variant: EstimationError::RemlDidNotConverge\nE   category: convergence\nE   help: There is no model, because the fit stopped before it reached an optimum. Try fewer terms or a smaller k, and look for a separated outcome, extreme values, or two columns that carry the same information. If that does not help, please report this message at https://github.com/SauersML/gam/issues.",
    "records": []
   },
   {
    "case": "tests/quality/quality_recovery.py::test_one_distant_point_leaves_the_rest_resolved[at_1e6]",
-   "outcome": "passed",
+   "outcome": "failed",
    "finished": true,
    "ended": true,
-   "gam_failed": false,
-   "seconds": 3.46,
-   "message": "",
+   "gam_failed": true,
+   "seconds": 0.17,
+   "message": "../gam/gam/tests/quality/conftest.py:48: in pytest_pyfunc_call\n    measured.finish()\n../gam/gam/tests/quality/quality_harness.py:292: in finish\n    assert not self.failures, \"\\n\".join(self.failures)\n           ^^^^^^^^^^^^^^^^^\nE   AssertionError: standardized_error = 3.28105, required at most 1.4",
    "records": [
     {
      "kind": "bar",
      "metric": "standardized_error",
      "tool": "",
-     "ok": true,
-     "gam": 0.9898473565530491,
+     "ok": false,
+     "gam": 3.2810478428606027,
      "most": 1.4,
      "least": null
     },
@@ -6656,7 +6697,7 @@
      "metric": "error_share_of_signal",
      "tool": "",
      "ok": true,
-     "gam": 0.048828892366728195,
+     "gam": 0.11102244466401268,
      "most": 0.25,
      "least": null
     }
@@ -6668,7 +6709,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 0.05,
+   "seconds": 0.09,
    "message": "",
    "records": [
     {
@@ -6685,7 +6726,7 @@
      "metric": "error_at_pi",
      "tool": "",
      "ok": true,
-     "gam": 0.001590381640502292,
+     "gam": 0.0015903816415685501,
      "most": 0.1,
      "least": null
     }
@@ -6697,7 +6738,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 0.07,
+   "seconds": 0.09,
    "message": "",
    "records": [
     {
@@ -6714,7 +6755,7 @@
      "metric": "error_at_pi",
      "tool": "",
      "ok": true,
-     "gam": 0.001590381640502292,
+     "gam": 0.0015903816415685501,
      "most": 0.1,
      "least": null
     }
@@ -6786,7 +6827,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 0.0,
+   "seconds": 0.01,
    "message": "",
    "records": [
     {
@@ -6826,7 +6867,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 131.97,
+   "seconds": 168.09,
    "message": "",
    "records": [
     {
@@ -6834,7 +6875,7 @@
      "metric": "depends_on_other_times",
      "tool": "",
      "ok": true,
-     "gam": 1.0234051908142305e-06,
+     "gam": 1.0234051909252528e-06,
      "most": 0.0001,
      "least": null
     },
@@ -6843,7 +6884,7 @@
      "metric": "cif_rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.017471688810390497,
+     "gam": 0.017471688729745305,
      "most": 0.06,
      "least": null
     },
@@ -6853,12 +6894,12 @@
      "tool": "aalen_johansen",
      "ok": true,
      "gam": [
-      0.00964862214051606,
+      0.009648622140519305,
       0.03129759183307171,
       0.016514374324855793,
       0.016417601967573425,
       0.013752949322173294,
-      0.017198993274152714
+      0.017198992790278318
      ],
      "reference": [
       0.013016173372422682,
@@ -6869,8 +6910,8 @@
       0.0217814362308452
      ],
      "scale": "loss",
-     "log_ratio": -0.1785660825497051,
-     "sem": 0.07473966905312314,
+     "log_ratio": -0.17856608723862896,
+     "sem": 0.07473966977635714,
      "gam_wins": 5,
      "splits": 6
     }
@@ -6892,7 +6933,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 1.45,
+   "seconds": 1.62,
    "message": "",
    "records": [
     {
@@ -6950,7 +6991,7 @@
    "ended": false,
    "gam_failed": true,
    "seconds": 0.0,
-   "message": "worker 'gw9' crashed while running 'tests/quality/quality_survival.py::test_learned_frailty'\n(a case over --timeout ends its worker the same way)",
+   "message": "worker 'gw6' crashed while running 'tests/quality/quality_survival.py::test_learned_frailty'\n(a case over --timeout ends its worker the same way)",
    "records": []
   },
   {
@@ -6959,7 +7000,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 68.65,
+   "seconds": 85.98,
    "message": "",
    "records": [
     {
@@ -7005,7 +7046,7 @@
    "ended": false,
    "gam_failed": true,
    "seconds": 0.0,
-   "message": "worker 'gw6' crashed while running 'tests/quality/quality_survival.py::test_noise_covariate_stays_flat'\n(a case over --timeout ends its worker the same way)",
+   "message": "worker 'gw8' crashed while running 'tests/quality/quality_survival.py::test_noise_covariate_stays_flat'\n(a case over --timeout ends its worker the same way)",
    "records": []
   },
   {
@@ -7015,7 +7056,7 @@
    "ended": false,
    "gam_failed": true,
    "seconds": 0.0,
-   "message": "worker 'gw5' crashed while running 'tests/quality/quality_survival.py::test_predicts_held_out_patients[cirrhosis_flexible]'\n(a case over --timeout ends its worker the same way)",
+   "message": "worker 'gw9' crashed while running 'tests/quality/quality_survival.py::test_predicts_held_out_patients[cirrhosis_flexible]'\n(a case over --timeout ends its worker the same way)",
    "records": []
   },
   {
@@ -7025,7 +7066,7 @@
    "ended": false,
    "gam_failed": true,
    "seconds": 0.0,
-   "message": "worker 'gw12' crashed while running 'tests/quality/quality_survival.py::test_predicts_held_out_patients[heart_flexible]'\n(a case over --timeout ends its worker the same way)",
+   "message": "worker 'gw10' crashed while running 'tests/quality/quality_survival.py::test_predicts_held_out_patients[heart_flexible]'\n(a case over --timeout ends its worker the same way)",
    "records": []
   },
   {
@@ -7044,7 +7085,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 1.72,
+   "seconds": 2.38,
    "message": "",
    "records": [
     {
@@ -7062,11 +7103,11 @@
      "tool": "survreg",
      "ok": true,
      "gam": [
-      0.1398865341301737,
-      0.17711939779895478,
-      0.1852775335371616,
-      0.15077184573250588,
-      0.1451827123195223
+      0.13988653413017077,
+      0.1771193977989563,
+      0.18527753353716034,
+      0.15077184573250152,
+      0.1451827123195208
      ],
      "reference": [
       0.14124139347214795,
@@ -7076,8 +7117,8 @@
       0.14428792971497448
      ],
      "scale": "loss",
-     "log_ratio": -0.003307227496353299,
-     "sem": 0.0059280713543004415,
+     "log_ratio": -0.0033072274963649806,
+     "sem": 0.005928071354302692,
      "gam_wins": 3,
      "splits": 5
     },
@@ -7114,7 +7155,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 0.93,
+   "seconds": 1.6,
    "message": "",
    "records": [
     {
@@ -7185,7 +7226,7 @@
    "ended": false,
    "gam_failed": true,
    "seconds": 0.0,
-   "message": "worker 'gw2' crashed while running 'tests/quality/quality_survival.py::test_recovers_survival_curves[flexible_baseline]'\n(a case over --timeout ends its worker the same way)",
+   "message": "worker 'gw0' crashed while running 'tests/quality/quality_survival.py::test_recovers_survival_curves[flexible_baseline]'\n(a case over --timeout ends its worker the same way)",
    "records": []
   },
   {
@@ -7195,7 +7236,7 @@
    "ended": false,
    "gam_failed": true,
    "seconds": 0.0,
-   "message": "worker 'gw8' crashed while running 'tests/quality/quality_survival.py::test_recovers_survival_curves[flexible_baseline_smooth]'\n(a case over --timeout ends its worker the same way)",
+   "message": "worker 'gw5' crashed while running 'tests/quality/quality_survival.py::test_recovers_survival_curves[flexible_baseline_smooth]'\n(a case over --timeout ends its worker the same way)",
    "records": []
   },
   {
@@ -7204,7 +7245,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 1.2,
+   "seconds": 1.42,
    "message": "",
    "records": [
     {
@@ -7227,7 +7268,7 @@
       0.043442986598040405,
       0.026974044768356926,
       0.044794515183222486,
-      0.018537584948790323
+      0.01853758494879033
      ],
      "reference": [
       0.0275430103853831,
@@ -7238,8 +7279,8 @@
       0.01876693517463886
      ],
      "scale": "loss",
-     "log_ratio": -0.010225459021920043,
-     "sem": 0.003802495000572827,
+     "log_ratio": -0.010225459021919986,
+     "sem": 0.003802495000572821,
      "gam_wins": 5,
      "splits": 6
     }
@@ -7251,7 +7292,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 2.92,
+   "seconds": 3.4,
    "message": "",
    "records": [
     {
@@ -7259,7 +7300,7 @@
      "metric": "survival_rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.03692691164267351,
+     "gam": 0.03691770171019599,
      "most": 0.07,
      "least": null
     },
@@ -7269,12 +7310,12 @@
      "tool": "survreg",
      "ok": true,
      "gam": [
-      0.03146355686995112,
-      0.03102951389769442,
-      0.04601907699208749,
-      0.04171181842412166,
+      0.03146355686995085,
+      0.03102951389769429,
+      0.04601907699208763,
+      0.04165655882925676,
       0.051082114172212714,
-      0.020255389499973648
+      0.02025538949997365
      ],
      "reference": [
       0.03674377245170328,
@@ -7285,8 +7326,8 @@
       0.023342815325352238
      ],
      "scale": "loss",
-     "log_ratio": -0.1725761595052173,
-     "sem": 0.06844306812040128,
+     "log_ratio": -0.17279710500349318,
+     "sem": 0.06838883020286186,
      "gam_wins": 6,
      "splits": 6
     }
@@ -7298,7 +7339,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 1.38,
+   "seconds": 1.51,
    "message": "",
    "records": [
     {
@@ -7345,7 +7386,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 3.35,
+   "seconds": 4.5,
    "message": "",
    "records": [
     {
@@ -7353,7 +7394,7 @@
      "metric": "survival_rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.05216893568353422,
+     "gam": 0.05216893568375794,
      "most": 0.1,
      "least": null
     },
@@ -7363,12 +7404,12 @@
      "tool": "survreg",
      "ok": true,
      "gam": [
-      0.05225937166977692,
-      0.039993247122804915,
-      0.06503063754576154,
-      0.054340053179031,
-      0.056179246090808904,
-      0.04521105849302201
+      0.05225937166985349,
+      0.03999324712301414,
+      0.06503063754576308,
+      0.05434005317907532,
+      0.05617924609078061,
+      0.04521105849406097
      ],
      "reference": [
       0.08905176940413062,
@@ -7379,8 +7420,8 @@
       0.04392732946732964
      ],
      "scale": "loss",
-     "log_ratio": -0.20910370881416737,
-     "sem": 0.0944916918248922,
+     "log_ratio": -0.20910370880916526,
+     "sem": 0.0944916918266365,
      "gam_wins": 4,
      "splits": 6
     }
@@ -7393,7 +7434,7 @@
    "ended": false,
    "gam_failed": true,
    "seconds": 0.0,
-   "message": "worker 'gw0' crashed while running 'tests/quality/quality_survival.py::test_recovers_varying_scale'\n(a case over --timeout ends its worker the same way)",
+   "message": "worker 'gw2' crashed while running 'tests/quality/quality_survival.py::test_recovers_varying_scale'\n(a case over --timeout ends its worker the same way)",
    "records": []
   },
   {
@@ -7402,7 +7443,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 52.91,
+   "seconds": 6.68,
    "message": "",
    "records": [
     {
@@ -7410,7 +7451,7 @@
      "metric": "rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.07440271930431604,
+     "gam": 0.07439671983521308,
      "most": 0.12,
      "least": null
     }
@@ -7422,7 +7463,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 3.72,
+   "seconds": 1.23,
    "message": "",
    "records": [
     {
@@ -7430,7 +7471,7 @@
      "metric": "rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.055495078430352084,
+     "gam": 0.05549507842911163,
      "most": 0.12,
      "least": null
     }
@@ -7442,7 +7483,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 0.96,
+   "seconds": 0.87,
    "message": "",
    "records": [
     {
@@ -7450,7 +7491,7 @@
      "metric": "rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.065339357789126,
+     "gam": 0.06533935778912797,
      "most": 0.12,
      "least": null
     }
@@ -7462,7 +7503,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 3.54,
+   "seconds": 5.79,
    "message": "",
    "records": [
     {
@@ -7470,7 +7511,7 @@
      "metric": "rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.13317854379275007,
+     "gam": 0.13317854378684313,
      "most": 0.25,
      "least": null
     },
@@ -7480,14 +7521,14 @@
      "tool": "sklearn_gp",
      "ok": true,
      "gam": [
-      0.10936004628119525,
+      0.10936004628050447,
       0.1703590324868572,
-      0.13148798212205196,
-      0.11990821362628297,
-      0.15829550503590098,
-      0.12225188283861851,
-      0.12040232556440372,
-      0.13336336238669008
+      0.1314879821104261,
+      0.11990821361610812,
+      0.15829550502594408,
+      0.12225188280809196,
+      0.12040232558012301,
+      0.13336336238669005
      ],
      "reference": [
       0.10480707923764739,
@@ -7500,8 +7541,8 @@
       0.1319905099065615
      ],
      "scale": "loss",
-     "log_ratio": -0.025201685503335996,
-     "sem": 0.02001041168519713,
+     "log_ratio": -0.025201685548540558,
+     "sem": 0.0200104117149681,
      "gam_wins": 6,
      "splits": 8
     }
@@ -7513,7 +7554,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 0.24,
+   "seconds": 0.29,
    "message": "",
    "records": [
     {
@@ -7521,7 +7562,7 @@
      "metric": "spread_of_group_mean",
      "tool": "",
      "ok": true,
-     "gam": 2.3592239273284576e-16,
+     "gam": 1.5265566588595902e-16,
      "most": 1e-06,
      "least": null
     }
@@ -7533,7 +7574,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 3.22,
+   "seconds": 4.65,
    "message": "",
    "records": [
     {
@@ -7541,7 +7582,7 @@
      "metric": "rmse_share_of_null",
      "tool": "",
      "ok": true,
-     "gam": 0.16932237841950984,
+     "gam": 0.16932237841940967,
      "most": 0.9,
      "least": null
     },
@@ -7551,11 +7592,11 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.21670000076356158,
-      0.21624090212315844,
-      0.21562854943178741,
-      0.20232517192907562,
-      0.22782108243327873
+      0.21670000076372528,
+      0.21624090212289968,
+      0.2156285494312538,
+      0.20232517192915647,
+      0.22782108243318863
      ],
      "reference": [
       0.22432107249537606,
@@ -7565,8 +7606,8 @@
       0.2369069953655391
      ],
      "scale": "loss",
-     "log_ratio": -0.04678204352015473,
-     "sem": 0.007104572736751616,
+     "log_ratio": -0.046782043520737046,
+     "sem": 0.007104572737185141,
      "gam_wins": 5,
      "splits": 5
     }
@@ -7578,7 +7619,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 1.49,
+   "seconds": 2.07,
    "message": "",
    "records": [
     {
@@ -7623,7 +7664,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 1.53,
+   "seconds": 2.01,
    "message": "",
    "records": [
     {
@@ -7666,7 +7707,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": true,
-   "seconds": 64.64,
+   "seconds": 92.2,
    "message": "../gam/gam/tests/quality/conftest.py:48: in pytest_pyfunc_call\n    measured.finish()\n../gam/gam/tests/quality/quality_harness.py:292: in finish\n    assert not self.failures, \"\\n\".join(self.failures)\n           ^^^^^^^^^^^^^^^^^\nE   AssertionError: rmse_to_truth: gam 0.0210356 against scam 0.0192211, log ratio +0.0956 over 8 splits (above the ceiling 0.0953)",
    "records": [
     {
@@ -7726,7 +7767,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 3.13,
+   "seconds": 4.54,
    "message": "",
    "records": [
     {
@@ -7734,7 +7775,7 @@
      "metric": "rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.06393255241210562,
+     "gam": 0.06393255241210866,
      "most": 0.12,
      "least": null
     },
@@ -7744,14 +7785,14 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.07054210144434882,
-      0.07059268158578288,
-      0.0666475607367568,
-      0.05357967373765872,
-      0.060822248745461716,
-      0.05996876806330416,
-      0.06645507112876263,
-      0.0628523138547692
+      0.07054210144434896,
+      0.0705926815857827,
+      0.06664756073675686,
+      0.05357967373768416,
+      0.060822248745461514,
+      0.05996876806330399,
+      0.06645507112876177,
+      0.06285231385476929
      ],
      "reference": [
       0.07781508027237671,
@@ -7764,8 +7805,8 @@
       0.06534643672036357
      ],
      "scale": "loss",
-     "log_ratio": -0.08554308598244073,
-     "sem": 0.01783764928007156,
+     "log_ratio": -0.08554308598238358,
+     "sem": 0.017837649280048128,
      "gam_wins": 8,
      "splits": 8
     }
@@ -7777,7 +7818,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 12.11,
+   "seconds": 12.99,
    "message": "",
    "records": [
     {
@@ -7785,7 +7826,7 @@
      "metric": "rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.06280782235062984,
+     "gam": 0.0625726180376523,
      "most": 0.12,
      "least": null
     },
@@ -7795,14 +7836,14 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.06196981378862201,
-      0.06297169226446982,
-      0.06797452527890083,
-      0.053359506037604115,
-      0.06536179424213462,
-      0.0633736947279443,
-      0.06448696756034832,
-      0.06296458490501472
+      0.061969813788620015,
+      0.06297169224926934,
+      0.06797452527884686,
+      0.05335950603759127,
+      0.06536179424212586,
+      0.06149206023822355,
+      0.06448696756152131,
+      0.06296458490502016
      ],
      "reference": [
       0.06677876900655275,
@@ -7815,8 +7856,8 @@
       0.06482451657680885
      ],
      "scale": "loss",
-     "log_ratio": -0.032356320840295286,
-     "sem": 0.007337720960647327,
+     "log_ratio": -0.03612392099706738,
+     "sem": 0.008641639128083816,
      "gam_wins": 8,
      "splits": 8
     }
@@ -7828,7 +7869,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 13.28,
+   "seconds": 23.69,
    "message": "",
    "records": [
     {
@@ -7836,7 +7877,7 @@
      "metric": "rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.07857866777123149,
+     "gam": 0.07857866776892876,
      "most": 0.12,
      "least": null
     },
@@ -7850,7 +7891,7 @@
       0.07989356360233946,
       0.07026413688174658,
       0.07655264090430941,
-      0.07807276055520011,
+      0.0780727605367783,
       0.08641140332191126,
       0.08583957749150725,
       0.08597358011079599
@@ -7866,8 +7907,8 @@
       0.08863915324529696
      ],
      "scale": "loss",
-     "log_ratio": -0.05055570256733673,
-     "sem": 0.016687850708801483,
+     "log_ratio": -0.050555702596831356,
+     "sem": 0.01668785070707501,
      "gam_wins": 7,
      "splits": 8
     }
@@ -7879,7 +7920,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": true,
-   "seconds": 80.17,
+   "seconds": 111.16,
    "message": "../gam/gam/tests/quality/conftest.py:48: in pytest_pyfunc_call\n    measured.finish()\n../gam/gam/tests/quality/quality_harness.py:292: in finish\n    assert not self.failures, \"\\n\".join(self.failures)\n           ^^^^^^^^^^^^^^^^^\nE   AssertionError: rmse_to_truth: gam 0.0278567 against scam 0.0236301, log ratio +0.1664 over 8 splits (above the ceiling 0.0953)",
    "records": [
     {
@@ -7887,7 +7928,7 @@
      "metric": "rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.027856651142821678,
+     "gam": 0.02785665114282167,
      "most": 0.07,
      "least": null
     },
@@ -7897,14 +7938,14 @@
      "tool": "scam",
      "ok": false,
      "gam": [
-      0.04705522640109214,
-      0.021875072530409993,
-      0.030238926868707872,
-      0.02477911577188717,
-      0.02557706680079683,
-      0.026904024836260972,
-      0.02666587289539305,
-      0.0197579030380254
+      0.0470552264010922,
+      0.02187507253041,
+      0.03023892686870784,
+      0.02477911577188719,
+      0.025577066800796827,
+      0.02690402483626092,
+      0.026665872895392975,
+      0.019757903038025427
      ],
      "reference": [
       0.04118542039189062,
@@ -7917,8 +7958,8 @@
       0.017369892135821192
      ],
      "scale": "loss",
-     "log_ratio": 0.1663855399133138,
-     "sem": 0.01418140957793756,
+     "log_ratio": 0.1663855399133136,
+     "sem": 0.014181409577937246,
      "gam_wins": 0,
      "splits": 8
     },
@@ -7927,7 +7968,7 @@
      "metric": "least_shape_difference",
      "tool": "",
      "ok": true,
-     "gam": 0.0007888451408379349,
+     "gam": 0.0007888451408379904,
      "most": null,
      "least": -1e-06
     }
@@ -7939,7 +7980,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 1.15,
+   "seconds": 1.98,
    "message": "",
    "records": [
     {
@@ -7947,7 +7988,7 @@
      "metric": "rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.05947705032172715,
+     "gam": 0.059477050321726954,
      "most": 0.12,
      "least": null
     },
@@ -7957,14 +7998,14 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.060393576826666184,
-      0.08164480905724468,
-      0.05342935678890556,
-      0.05920367151074761,
-      0.06154708315819785,
-      0.05600606393735455,
-      0.0513568717884805,
-      0.05223496950622027
+      0.060393576826666746,
+      0.08164480905724306,
+      0.053429356788904425,
+      0.05920367151074754,
+      0.061547083158198075,
+      0.05600606393735453,
+      0.051356871788480675,
+      0.05223496950622061
      ],
      "reference": [
       0.06597059497366778,
@@ -7977,8 +8018,8 @@
       0.05202341640823825
      ],
      "scale": "loss",
-     "log_ratio": -0.023360468021978487,
-     "sem": 0.013354717838502188,
+     "log_ratio": -0.023360468021980954,
+     "sem": 0.013354717838499449,
      "gam_wins": 6,
      "splits": 8
     }
@@ -7990,7 +8031,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 1.83,
+   "seconds": 2.08,
    "message": "",
    "records": [
     {
@@ -8041,7 +8082,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 2.07,
+   "seconds": 2.7,
    "message": "",
    "records": [
     {
@@ -8049,7 +8090,7 @@
      "metric": "rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.03967401239793799,
+     "gam": 0.03967401239793958,
      "most": 0.1,
      "least": null
     },
@@ -8059,14 +8100,14 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.034131671078067825,
-      0.025222443920372817,
-      0.03479893374778357,
-      0.04536106309350429,
-      0.04688466865323683,
-      0.04426343327043964,
-      0.0466540727882309,
-      0.04007581263186803
+      0.034131671078066375,
+      0.025222443920370152,
+      0.03479893374778335,
+      0.045361063093507833,
+      0.04688466865323431,
+      0.04426343327045196,
+      0.046654072788234,
+      0.040075812631868615
      ],
      "reference": [
       0.03902160571818555,
@@ -8079,8 +8120,8 @@
       0.04321999891262759
      ],
      "scale": "loss",
-     "log_ratio": -0.06539061494405532,
-     "sem": 0.021701592543923898,
+     "log_ratio": -0.06539061494402668,
+     "sem": 0.02170159254394663,
      "gam_wins": 7,
      "splits": 8
     }
@@ -8092,7 +8133,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 8.38,
+   "seconds": 9.38,
    "message": "",
    "records": [
     {
@@ -8100,7 +8141,7 @@
      "metric": "rmse_to_truth",
      "tool": "",
      "ok": true,
-     "gam": 0.0471674292874091,
+     "gam": 0.047167429282197665,
      "most": 0.1,
      "least": null
     },
@@ -8110,14 +8151,14 @@
      "tool": "mgcv",
      "ok": true,
      "gam": [
-      0.047376904547510604,
-      0.04917144831017631,
-      0.03301825622113286,
-      0.03733507007817787,
-      0.0575023684225549,
-      0.053208807868049185,
-      0.06894888106286534,
-      0.030777697788805694
+      0.04737690454748343,
+      0.04917144831020129,
+      0.03301825622080124,
+      0.037335070078463616,
+      0.05750236842263507,
+      0.05320880786670559,
+      0.06894888102214124,
+      0.030777697789149835
      ],
      "reference": [
       0.051788846317770684,
@@ -8130,8 +8171,8 @@
       0.0414153259536792
      ],
      "scale": "loss",
-     "log_ratio": -0.17824582472420542,
-     "sem": 0.039207113386874055,
+     "log_ratio": -0.17824582479992704,
+     "sem": 0.039207113358714275,
      "gam_wins": 8,
      "splits": 8
     }
@@ -8143,7 +8184,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 2.8,
+   "seconds": 3.77,
    "message": "",
    "records": [
     {
@@ -8194,7 +8235,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 0.05,
+   "seconds": 0.08,
    "message": "",
    "records": [
     {
@@ -8224,7 +8265,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 57.88,
+   "seconds": 82.59,
    "message": "",
    "records": [
     {
@@ -8232,7 +8273,7 @@
      "metric": "ks_distance",
      "tool": "",
      "ok": true,
-     "gam": 0.06204887043669698,
+     "gam": 0.062048870475305516,
      "most": 0.11525840533340724,
      "least": null
     },
@@ -8242,12 +8283,12 @@
      "tool": "scipy_yeojohnson",
      "ok": true,
      "gam": [
-      0.05417194463284347,
-      0.08429448760771152,
-      0.06748892994608185,
-      0.062079664745141594,
-      0.033092966466007845,
-      0.0711652292223956
+      0.0541719446879706,
+      0.08429448766545489,
+      0.06748892992132816,
+      0.06207966480304783,
+      0.03309296647568266,
+      0.07116522929834895
      ],
      "reference": [
       0.05569226979327124,
@@ -8258,8 +8299,8 @@
       0.08850271874587712
      ],
      "scale": "loss",
-     "log_ratio": -0.11034197390076624,
-     "sem": 0.02803389330269664,
+     "log_ratio": -0.11034197329605332,
+     "sem": 0.028033893221298095,
      "gam_wins": 6,
      "splits": 6
     }
@@ -8271,7 +8312,7 @@
    "finished": true,
    "ended": true,
    "gam_failed": false,
-   "seconds": 0.8,
+   "seconds": 1.12,
    "message": "",
    "records": [
     {
@@ -8279,7 +8320,7 @@
      "metric": "ks_distance",
      "tool": "",
      "ok": true,
-     "gam": 0.36522241190226384,
+     "gam": 0.36522240971305225,
      "most": 0.4520806599235617,
      "least": null
     },
@@ -8289,9 +8330,9 @@
      "tool": "scipy_yeojohnson",
      "ok": true,
      "gam": [
-      0.38651522399573496,
-      0.4178200192112045,
-      0.291331992499852
+      0.3865152197431799,
+      0.4178200207115008,
+      0.29133198868447596
      ],
      "reference": [
       0.33908637061834923,
@@ -8299,8 +8340,8 @@
       0.24858912542779765
      ],
      "scale": "loss",
-     "log_ratio": 0.08869300610546234,
-     "sem": 0.056665135416041915,
+     "log_ratio": 0.08869299926951525,
+     "sem": 0.05666513016958103,
      "gam_wins": 1,
      "splits": 3
     }
