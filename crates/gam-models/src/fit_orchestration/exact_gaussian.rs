@@ -816,10 +816,51 @@ fn a_row_refutes_an_exact_fit(
     false
 }
 
+/// [`a_row_refutes_an_exact_fit`] for a few rows per column, spread over the data, at a cost that
+/// does not grow with the rows. An exact fit of all rows is one of any of them, so what refutes it
+/// here refutes it for all.
+fn a_few_rows_refute_an_exact_fit(
+    design: &gam_linalg::matrix::DesignMatrix,
+    adjusted_response: &Array1<f64>,
+    weights: &Array1<f64>,
+) -> bool {
+    let (n, few) = (design.nrows(), 4 * design.ncols());
+    if n <= few {
+        return false;
+    }
+    let picked: Vec<usize> = (0..few).map(|k| k * n / few).collect();
+    let Ok(rows) = design.try_row_gather(&picked) else {
+        return false;
+    };
+    let of_them = |values: &Array1<f64>| Array1::from_iter(picked.iter().map(|&row| values[row]));
+    a_row_refutes_an_exact_fit(&rows.into(), &of_them(adjusted_response), &of_them(weights))
+}
+
 #[cfg(test)]
 mod exact_gaussian_boundary_tests {
-    use super::exact_gaussian_coefficients;
-    use ndarray::array;
+    use super::{a_few_rows_refute_an_exact_fit, exact_gaussian_coefficients};
+    use ndarray::{Array1, Array2, array};
+
+    /// Noise far below the response shows in a few of the rows, and an exact response is never
+    /// refuted by them. With no more rows than that, they decide nothing.
+    #[test]
+    fn a_few_rows_refute_noise_and_no_exact_response() {
+        let n = 400;
+        let x = Array2::from_shape_fn((n, 3), |(i, j)| (i as f64 / n as f64).powi(j as i32));
+        let exact = x.dot(&array![1.5, -2.0, 0.25]);
+        let noisy = &exact + &Array1::from_shape_fn(n, |i| 1e-3 * (12.9898 * i as f64).sin());
+        let weights = Array1::ones(n);
+        let refuted = |rows: usize, response: &Array1<f64>| {
+            a_few_rows_refute_an_exact_fit(
+                &x.slice(ndarray::s![..rows, ..]).to_owned().into(),
+                &response.slice(ndarray::s![..rows]).to_owned(),
+                &weights.slice(ndarray::s![..rows]).to_owned(),
+            )
+        };
+        assert!(refuted(n, &noisy));
+        assert!(!refuted(n, &exact));
+        assert!(!refuted(12, &noisy));
+    }
 
     #[test]
     fn underdetermined_exact_interpolator_is_not_a_deterministic_boundary() {
@@ -1129,9 +1170,15 @@ fn exact_gaussian_boundary(
     {
         return Ok(ExactGaussianVerdict::Interior(design));
     }
-    // The design keeps a dense copy once it has one, as long as the fit itself.
-    if design.design.as_dense().is_none()
-        && a_row_refutes_an_exact_fit(&design.design, &adjusted_response, request.weights.as_ref())
+    // Noise shows in a few rows, and most responses are noisy. The design keeps a dense copy once
+    // it has one, as long as the fit itself.
+    if a_few_rows_refute_an_exact_fit(&design.design, &adjusted_response, request.weights.as_ref())
+        || (design.design.as_dense().is_none()
+            && a_row_refutes_an_exact_fit(
+                &design.design,
+                &adjusted_response,
+                request.weights.as_ref(),
+            ))
     {
         return Ok(ExactGaussianVerdict::Interior(design));
     }
