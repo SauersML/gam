@@ -2517,9 +2517,9 @@ fn survival_conditional_covariance_from_penalized_hessian(
 /// computes — the same construction the custom-family and standard-GAM fits
 /// publish. Each finite bound is one row `e_jᵀβ ≥ lb_j`.
 ///
-/// `None` when nothing is bounded or when no bound is within reach of the
-/// ambient law at f64 resolution, where the truncation is invisible and the
-/// Gaussian IS the posterior.
+/// `None` when nothing is bounded. Where no bound is within the ambient law's
+/// reach the moments are the Gaussian's and nothing is corrected, but the bounds
+/// stay with the fit: a functional can weight that law towards them.
 fn survival_bound_truncated_posterior(
     ambient: &Array2<f64>,
     mode: &Array1<f64>,
@@ -2549,20 +2549,17 @@ fn survival_bound_truncated_posterior(
     }
     let constraints = gam_problem::LinearInequalityConstraints::new(a, b)?;
     let center = mode - &ambient.dot(penalized_gradient);
-    let Some(correction) =
+    let correction =
         gam_solve::constrained_posterior::constrained_posterior_correction_from_covariance(
             ambient,
             &center,
             &constraints,
-        )?
-    else {
-        return Ok(None);
-    };
+        )?;
     let mut geometry = gam_solve::constrained_posterior::ConstrainedPosteriorGeometry::with_moments(
         constraints,
         mode.clone(),
         center,
-        Some(correction),
+        correction,
     );
     geometry.mode_log_likelihood = Some(mode_log_likelihood);
     geometry.validate_for_dimension(p)?;

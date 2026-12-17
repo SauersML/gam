@@ -1493,6 +1493,15 @@ fn negligible_probability() -> f64 {
     step(step(ORTHANT_MOMENT_RELATIVE_TOLERANCE.powi(2)))
 }
 
+/// Whether a law leaves all of some constraints out of its reach, from the `distances` of its mean
+/// to them in standard deviations of its Gaussian: it violates any of them with no more than the
+/// [`negligible_probability`].
+pub fn out_of_reach(distances: impl IntoIterator<Item = f64>) -> bool {
+    let violated: f64 =
+        distances.into_iter().map(|distance| (-0.5 * distance.max(0.0).powi(2)).exp()).sum();
+    violated <= negligible_probability()
+}
+
 /// How many of `rows`, the nearest first, a law reaches: it violates any of the others
 /// with no more than the [`negligible_probability`].
 fn reached(rows: &[RowNearFace]) -> usize {
