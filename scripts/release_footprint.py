@@ -52,12 +52,12 @@ MIB = 2**20
 PYPI_DEFAULT_PROJECT_LIMIT = 10 * GIB
 PYPI_FILE_LIMIT = 100 * MIB
 
-# A release is refused once it would leave less than a twentieth of the limit
-# free, 537 MB of the default 10 GiB. At the current release size (seven wheels and
+# A release is refused once it would leave less than 3 % of the limit free,
+# 322 MB of the default 10 GiB. At the current release size (seven wheels and
 # the sdist, ~260 MB) that is room for at least one more release, so the refusal
 # arrives while pruning old pre-releases or asking PyPI for more space is still a
 # routine chore rather than a half-published release.
-HEADROOM = 0.95
+HEADROOM = 0.97
 
 SIMPLE_JSON = "application/vnd.pypi.simple.v1+json"
 PYPI_SIMPLE = "https://pypi.org/simple/"

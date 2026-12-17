@@ -174,10 +174,10 @@ class StorageVerdictTests(unittest.TestCase):
         self.assertIn("of 10.00 GiB", usage)
 
     def test_a_release_past_the_threshold_is_refused(self):
-        published = {"gamfit-1.0.0.tar.gz": int(10e9)}
+        published = {"gamfit-1.0.0.tar.gz": int(10.3e9)}
         problems, _ = release_footprint.storage_verdict(published, FULL_RELEASE, LIMIT)
         self.assertEqual(len(problems), 1)
-        self.assertIn("past the 95% release threshold", problems[0])
+        self.assertIn("past the 97% release threshold", problems[0])
 
     def test_the_threshold_leaves_room_for_one_more_release(self):
         self.assertGreater((1 - release_footprint.HEADROOM) * LIMIT, sum(FULL_RELEASE.values()))
@@ -272,10 +272,10 @@ class ReleaseWorkflowDryRunTests(unittest.TestCase):
                 ["bash", "-c", release_guard_step()], cwd=work, env=env, capture_output=True, text=True
             )
 
-    def test_a_project_at_10_gb_stops_the_release_before_any_upload(self):
-        result = self.dry_run(int(10e9))
+    def test_a_nearly_full_project_stops_the_release_before_any_upload(self):
+        result = self.dry_run(int(10.3e9))
         self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn("past the 95% release threshold", result.stderr)
+        self.assertIn("past the 97% release threshold", result.stderr)
 
     def test_the_project_as_it_stands_today_releases(self):
         result = self.dry_run(PUBLISHED_TODAY)
