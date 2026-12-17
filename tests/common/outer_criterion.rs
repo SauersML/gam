@@ -121,6 +121,7 @@ impl Problem {
                 &self.x,
                 &self.penalties,
                 &self.options.fit.nullspace_dims,
+                self.options.fit.linear_constraints.as_ref(),
                 &Array1::from(rho.to_vec()),
                 self.penalties.len(),
                 None,

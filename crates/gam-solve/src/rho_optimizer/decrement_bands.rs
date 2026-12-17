@@ -11,11 +11,11 @@ use ndarray::{Array1, Array2};
 /// ([`OuterConfig::native_coordinate_order`]) names coordinates by their slot.
 pub(crate) fn coordinate_parts<'e>(
     config: &OuterConfig,
-    evidence: &'e CertificateEvidence,
+    parts: &'e [RhoGradientParts],
     k: usize,
 ) -> Option<&'e RhoGradientParts> {
     let native = native_coordinate(config.native_coordinate_order.as_deref(), k);
-    evidence.parts.iter().find(|part| part.index == native)
+    parts.iter().find(|part| part.index == native)
 }
 
 /// The error bands of a Newton-decrement stationarity certificate at a point
@@ -47,8 +47,7 @@ pub(crate) fn coordinate_parts<'e>(
 ///     `½·log|H_β|` channel ([`InnerFactorCondition`]), with the `O(‖δH‖²)`
 ///     remainder dropped. The factor in hand derives it for its own kernel: for
 ///     the symmetric eigensolver (Weyl, a normwise backward error `‖E‖₂ ≤
-///     p·ε·‖H‖₂`) `δ_logdet = p·ε·‖H‖₂·Σ_active 1/σ_i`; for the SVD of a root
-///     whose singular values have band `b`, `δ_logdet = 2b·Σ 1/√σ_i`; for Cholesky (Higham
+///     p·ε·‖H‖₂`) `δ_logdet = p·ε·‖H‖₂·Σ_active 1/σ_i`; for Cholesky (Higham
 ///     Thm 10.3, componentwise `|δH| ≤ γ_(p+1)·|L||Lᵀ|`) `δ_logdet =
 ///     p·γ_(p+1)·‖H̃⁻¹‖_F` with `H̃ = D⁻¹HD⁻¹`, `D = diag(H)^(1/2)`, the
 ///     equilibrated condition van der Sluis makes the right one there. No
@@ -101,7 +100,7 @@ pub(crate) fn outer_decrement_bands(
     let growth = gam_linalg::roundoff::accumulation_growth(n_obs + p_coefficients * p_coefficients);
     let mut gradient_band = Array1::<f64>::zeros(coordinates);
     for (k, band) in gradient_band.iter_mut().enumerate() {
-        let Some(part) = coordinate_parts(config, evidence, k) else {
+        let Some(part) = coordinate_parts(config, &evidence.parts, k) else {
             return Err(DecrementVerdictNotTaken::NoGradientParts { coordinate: k });
         };
         let envelope = part.fixed_beta + part.logdet_h + part.logdet_s;

@@ -985,8 +985,9 @@ fn realize_latent_chart_point<F: LatentBaselineChartFamily>(
 /// together on the exact criterion. A θ moves the additive time offsets, the
 /// derivative-guard constraints built from the moved `o_D` and, for a
 /// loaded/unloaded split, the background components; no design, knot or penalty
-/// moves. Working precision is the chart's only domain: a θ whose offsets
-/// leave the likelihood's domain is refused at evaluation.
+/// moves. θ is searched on the baseline's own domain, whose face for a Weibull shape
+/// near 0 lies where the scale is still a normal number, so a criterion that falls
+/// all the way there has its optimum on the face.
 fn fit_latent_baseline_axes<F: LatentBaselineChartFamily + crate::custom_family::JeffreysArming>(
     data: ArrayView2<'_, f64>,
     seed_family: &F,
@@ -1009,7 +1010,7 @@ fn fit_latent_baseline_axes<F: LatentBaselineChartFamily + crate::custom_family:
     );
     let theta0 = chart.initial_theta().clone();
     let axis_count = theta0.len();
-    let (precision_lower, precision_upper) = gam_solve::estimate::rho_domain::precision_box();
+    let (theta_lower, theta_upper) = chart.theta_domain().map_err(FitFailure::input)?;
     let no_kappa =
         || gam_terms::smooth::SpatialLogKappaCoords::new_with_dims(Array1::zeros(0), Vec::new());
     // ρ is searched on the #2812 domain `fit_custom_family` gives these same seed
@@ -1024,11 +1025,7 @@ fn fit_latent_baseline_axes<F: LatentBaselineChartFamily + crate::custom_family:
         no_kappa(),
         no_kappa(),
     )
-    .with_auxiliary(
-            theta0,
-            Array1::from_elem(axis_count, precision_lower),
-            Array1::from_elem(axis_count, precision_upper),
-        );
+    .with_auxiliary(theta0, theta_lower, theta_upper);
 
     let realize = |theta: &Array1<f64>| {
         realize_latent_chart_point(seed_family, seed_blocks, guard_design, derivative_guard, chart, theta)

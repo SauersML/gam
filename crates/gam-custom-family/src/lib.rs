@@ -41,6 +41,7 @@ pub(crate) use gam_solve::estimate::reml::reml_outer_engine::{
     HessianDerivativeProvider,
     HessianFactorization,
     InnerModeFold,
+    ModeResponseRhsCorrectionFn,
     PenaltySubspaceTrace,
     active_constraint_face_geometry,
     active_constraint_tangent_geometry,

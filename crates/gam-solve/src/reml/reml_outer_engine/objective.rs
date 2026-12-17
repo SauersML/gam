@@ -137,8 +137,8 @@ pub(crate) fn reml_laml_evaluate(
     let total = first.scores.len();
     let logdet_rates = first.logdet_rates();
     let mut gradient = Array1::from_shape_fn(total, |idx| {
-        let (logdet_h, logdet_s) = logdet_rates[idx];
-        first.data_fit_rate(idx) + 0.5 * logdet_h - 0.5 * logdet_s
+        let rates = &logdet_rates[idx];
+        first.data_fit_rate(idx) + 0.5 * rates.curvature - 0.5 * rates.penalty
     });
     let firth_laplace = solution
         .firth

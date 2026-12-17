@@ -6,15 +6,15 @@ use gam_linalg::matrix::LinearOperator;
 use gam_problem::FailureCategory;
 use gam_runtime::resource::ResourcePolicy;
 use gam_solve::rho_optimizer::{OuterCriterionCertificate, OuterStationarityCertificate};
-use gam_terms::smooth::AdaptiveResolution;
+use gam_terms::smooth::{AdaptiveResolution, NeededSizes, ScoredSize};
 
 /// Grow every formula-default smooth basis while the converged fits' own
 /// evidence certifies that the larger basis is better (#1689, #3078, #3331).
 ///
 /// Every open adaptive term proposes a level of its NESTED refinement chain: a
 /// one-dimensional B-spline the size that the working model of the current fit
-/// needs, chosen over every size ([`needed_resolution`]), and
-/// any other basis the next one
+/// needs, chosen over every size ([`needed_sizes`]) but for what all of them may
+/// give up together ([`LOSS_PER_DEGREE_OF_FREEDOM`]), and any other basis the next one
 /// ([`gam_terms::smooth::refined_adaptive_resolution`]). A tensor smooth
 /// proposes the splits whose columns the residuals follow ([`residuals_want`]):
 /// a refit takes longer than the fit in hand, and most surfaces need none. The
@@ -346,24 +346,49 @@ fn working_data<'a>(
     })
 }
 
-/// The size a smooth with this `basis` needs by the evidence of its working model, the strength
-/// of that evidence, and whether the size is certified
-/// ([`gam_terms::smooth::needed_internal_knots`]). `None` for a basis that score does not cover.
-fn needed_resolution(
+/// The log evidence that the smooths of a fit may give up together before one of them grows, for
+/// each degree of freedom of the fit.
+///
+/// A fit with `e` degrees of freedom misses the truth by about `e/2` in log likelihood over all
+/// rows, because it estimates them. What a size gives up counts in the same unit. An error that is
+/// 1 % larger is 2 % more of that, `e/100`, and a refit takes longer than the fit in hand. Without
+/// a limit a gain of any size asks for one, down to the `1/2n` that the criterion resolves. The
+/// allowance is one for the whole fit, so small gains of many smooths still count together.
+const LOSS_PER_DEGREE_OF_FREEDOM: f64 = 0.01;
+
+/// Which of its sizes each smooth gets: the smallest ones that together give up no more than
+/// `allowance`, found by the cheapest step down first. The losses of a smooth fall along its
+/// `choices` to zero. Another order of the steps can save more columns, but none gives up more.
+fn sizes_within(choices: &[Vec<ScoredSize>], allowance: f64) -> Vec<usize> {
+    let mut chosen: Vec<usize> = choices.iter().map(|sizes| sizes.len() - 1).collect();
+    let mut left = allowance;
+    loop {
+        let steps = choices.iter().zip(&chosen).enumerate().filter_map(|(smooth, (sizes, &at))| {
+            let below = at.checked_sub(1)?;
+            Some((smooth, sizes[below].loss - sizes[at].loss))
+        });
+        let cheapest = steps.min_by(|a, b| a.1.total_cmp(&b.1));
+        let Some((smooth, loss)) = cheapest.filter(|&(_, loss)| loss <= left) else {
+            return chosen;
+        };
+        chosen[smooth] -= 1;
+        left -= loss;
+    }
+}
+
+/// The sizes of a smooth with this `basis` up to the one it needs by the evidence of its working
+/// model ([`gam_terms::smooth::needed_internal_knots`]). `None` for a basis that score does not
+/// cover.
+fn needed_sizes(
     basis: &gam_terms::smooth::SmoothBasisSpec,
     data: &Dataset,
     limit: &AdaptiveResolution,
     working: &gam_terms::smooth::WorkingData<'_>,
-) -> Result<Option<(AdaptiveResolution, f64, bool)>, gam_terms::basis::BasisError> {
+) -> Result<Option<NeededSizes>, gam_terms::basis::BasisError> {
     let AdaptiveResolution::InternalKnots(limit) = limit else {
         return Ok(None);
     };
-    let values = data.values.view();
-    let needed = gam_terms::smooth::needed_internal_knots(basis, values, *limit, working)?;
-    Ok(needed.map(|needed| {
-        let size = AdaptiveResolution::InternalKnots(needed.internal_knots);
-        (size, needed.log_strength, needed.certified)
-    }))
+    gam_terms::smooth::needed_internal_knots(basis, data.values.view(), *limit, working)
 }
 
 /// Where the minimum of a fit's comparable REML/LAML criterion lies (lower is
@@ -715,7 +740,8 @@ fn widest_dense_hessian() -> usize {
 /// The next nested chain level of every `open` adaptive term of the converged
 /// `result`, in formula order, in each of its [`growth_directions`] that the fit
 /// gives a reason for. A term with no identifiable next level is closed; one that
-/// needs none stays open. `notes` says where this machine's memory
+/// needs none stays open. The B-splines that are sized by their evidence share one allowance
+/// ([`LOSS_PER_DEGREE_OF_FREEDOM`]). `notes` says where this machine's memory
 /// ends the sizes compared, and where a size is not certified.
 fn adaptive_refinements(
     result: &StandardFitResult,
@@ -741,7 +767,11 @@ fn adaptive_refinements(
     }
     let values = data.values.view();
     let spare_rank = spare_design_rank(result, data);
-    let mut refinements = Vec::new();
+    let mut refinements: Vec<AdaptiveRefinement> = Vec::new();
+    // The sizes to choose from, each with its place in `refinements`.
+    let (mut places, mut choices) = (Vec::new(), Vec::new());
+    // Every smooth has the constant among its own degrees of freedom.
+    let mut degrees_of_freedom = 1.0;
     for (term_index, basis) in result.adaptive_bases.iter().enumerate() {
         let Some(basis) = basis.as_ref().filter(|_| open[term_index] > 0) else {
             continue;
@@ -793,14 +823,21 @@ fn adaptive_refinements(
         let mut levels: Vec<(AdaptiveResolution, usize)> = Vec::new();
         let compared = working
             .as_ref()
-            .map_or(Ok(None), |working| needed_resolution(basis, data, &limit, working));
+            .map_or(Ok(None), |working| needed_sizes(basis, data, &limit, working));
         let (needed, doubt) = match compared {
-            Ok(Some((proposed, _, false))) => {
+            Ok(Some(NeededSizes { mut sizes, certified: false, .. })) => {
                 let reason = "too few rows carry weight, and rounding hides how well it fits";
-                (Some((proposed, f64::NAN)), Some(reason.to_string()))
+                // It hides what the smaller sizes give up as well.
+                sizes.drain(..sizes.len() - 1);
+                sizes.iter_mut().for_each(|size| size.log_strength = f64::NAN);
+                (Some(sizes), Some(reason.to_string()))
             }
-            Ok(needed) => (needed.map(|(proposed, strength, _)| (proposed, strength)), None),
-            Err(error) => (Some((current.clone(), f64::NAN)), Some(error.to_string())),
+            Ok(Some(NeededSizes { sizes, edf, .. })) => {
+                degrees_of_freedom += edf - 1.0;
+                (Some(sizes), None)
+            }
+            Ok(None) => (None, None),
+            Err(error) => (Some(Vec::new()), Some(error.to_string())),
         };
         if let Some(reason) = doubt {
             let note = format!(
@@ -810,13 +847,18 @@ fn adaptive_refinements(
                 notes.push(note);
             }
         }
-        let log_strength = needed.as_ref().map(|(_, strength)| *strength);
-        if let Some((proposed, _)) = needed {
+        let most = needed.as_ref().and_then(|sizes| sizes.last().copied());
+        let log_strength = most.map(|size| size.log_strength);
+        if let Some(sizes) = needed {
             // The term stays open where it needs no more: another term's
             // growth can uncover what this one is short of.
             let added = |to: &AdaptiveResolution| width(to).saturating_sub(width(&current));
             let next = gam_terms::smooth::refined_adaptive_resolution(&current, &support);
-            if proposed.exceeds(&current) {
+            let most = most.map(|size| AdaptiveResolution::InternalKnots(size.internal_knots));
+            if let Some(proposed) = most.filter(|most| most.exceeds(&current)) {
+                log::debug!("[growth] '{term_name}' {current}, evidence given up: {sizes:?}");
+                places.push(refinements.len());
+                choices.push(sizes);
                 let added_width = added(&proposed);
                 levels.push((proposed, added_width));
             } else if next.exceeds(&current)
@@ -854,6 +896,21 @@ fn adaptive_refinements(
             last: i + 1 == count,
         }));
     }
+    let chosen = sizes_within(&choices, LOSS_PER_DEGREE_OF_FREEDOM * degrees_of_freedom);
+    for ((place, sizes), at) in places.into_iter().zip(&choices).zip(chosen) {
+        let refinement = &mut refinements[place];
+        let width = |resolution: &AdaptiveResolution| {
+            result.adaptive_bases[refinement.term_index].as_ref().map_or(0, |basis| {
+                gam_terms::smooth::adaptive_resolution_width(basis, values, resolution)
+            })
+        };
+        let proposed = AdaptiveResolution::InternalKnots(sizes[at].internal_knots);
+        let added_width = width(&proposed).saturating_sub(width(&refinement.current));
+        refinement.proposed = proposed;
+        refinement.added_width = added_width;
+        refinement.log_strength = Some(sizes[at].log_strength);
+    }
+    refinements.retain(|refinement| refinement.proposed.exceeds(&refinement.current));
     Ok(refinements)
 }
 
@@ -861,8 +918,9 @@ fn adaptive_refinements(
 mod adaptive_spatial_resolution_tests {
     use super::{
         AdaptiveRefinement, AdaptiveResolution, FitConfig, OuterCriterionCertificate,
-        OuterStationarityCertificate, adaptive_refinements, chain_proposal, criterion_bounds,
-        fit_once, growth_directions, joint_refinement_prefix, standard_result,
+        OuterStationarityCertificate, ScoredSize, StandardFitResult, adaptive_refinements,
+        chain_proposal, complete_fit, criterion_bounds, fit_once, growth_directions,
+        joint_refinement_prefix, sizes_within, standard_result,
     };
     use csv::StringRecord;
     use gam_solve::rho_optimizer::{CriterionErrorBound, CurvatureEvidence};
@@ -927,6 +985,67 @@ mod adaptive_spatial_resolution_tests {
             below.is_none_or(|below| current < below && below < declined),
             "{current} -> {declined} declined, then {below:?}"
         );
+    }
+
+    /// Small gains of many smooths count together: the allowance covers the smallest of them only.
+    /// A smooth that gains a lot grows whatever the others do.
+    #[test]
+    fn the_smooths_of_a_fit_share_one_allowance() {
+        let sizes = |losses: &[f64]| -> Vec<ScoredSize> {
+            let knots = [20, 41, 83].into_iter().zip(losses);
+            let size = |(internal_knots, &loss)| {
+                ScoredSize { internal_knots, log_strength: 0.0, loss }
+            };
+            knots.map(size).collect()
+        };
+        let grown = |choices: &[Vec<ScoredSize>]| {
+            sizes_within(choices, 1.0).into_iter().filter(|&at| at > 0).count()
+        };
+        assert_eq!(grown(&vec![sizes(&[0.04, 0.0]); 20]), 0);
+        assert_eq!(grown(&vec![sizes(&[0.24, 0.0]); 20]), 16);
+        let one_signal = [sizes(&[0.3, 0.0]), sizes(&[9.0, 0.5, 0.0]), sizes(&[0.0])];
+        assert_eq!(sizes_within(&one_signal, 1.0), [0, 1, 0]);
+    }
+
+    /// A trial size under constraints is judged by its evidence and forms no moments, whatever
+    /// the units of the response. The complete fit at that size has the same evidence and forms
+    /// them.
+    #[test]
+    fn a_constrained_trial_forms_no_moments() {
+        let headers = vec!["y".to_string(), "x".to_string()];
+        let formula = "y ~ s(x, shape=monotone_increasing)";
+        for unit in [1.0, 1.0e6] {
+            let rows = (0..300).map(|i| {
+                let x = (f64::from(i) + 0.5) / 300.0;
+                let turn = (0.618_033_988_749_895 * f64::from(i * i)).fract();
+                let noise = 0.1 * (std::f64::consts::TAU * turn).sin();
+                let y = unit * ((20.0 * (x - 0.3)).tanh() + noise);
+                StringRecord::from(vec![y.to_string(), x.to_string()])
+            });
+            let data = gam_data::encode_recordswith_inferred_schema(headers.clone(), rows.collect())
+                .expect("encode the step");
+            let config = FitConfig {
+                family: Some("gaussian".to_string()),
+                adaptive_resolution: Some(Vec::new()),
+                evidence_only: true,
+                ..FitConfig::default()
+            };
+            let trial = fit_once(formula, &data, &config).expect("the trial size fits");
+            let standard = standard_result(&trial).expect("a standard fit");
+            assert!(standard.evidence_only);
+            let posterior = |fit: &StandardFitResult| {
+                let geometry = fit.fit.geometry.as_ref().expect("a constrained fit keeps it");
+                geometry.constrained_posterior.is_some()
+            };
+            assert!(!posterior(standard));
+            assert!(standard.fit.beta_covariance().is_none());
+            let evidence = standard.fit.reml_score().expect("the trial states its evidence");
+            let complete = complete_fit(formula, &data, &config, trial).expect("the size completes");
+            let complete = standard_result(&complete).expect("a standard fit");
+            assert!(posterior(complete) && complete.fit.beta_covariance().is_some());
+            let again = complete.fit.reml_score().expect("the complete fit states its evidence");
+            assert!((again - evidence).abs() < 1e-3, "{evidence} and then {again}");
+        }
     }
 
     /// The sizes that a fit of 1,500 rows of `surface` with `noise` at the size `start` gives a

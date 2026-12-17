@@ -169,7 +169,7 @@ where
         &cfg,
         Some(active_nullspace_dims),
         None,
-        None,
+        conditioning.transform_linear_constraints_to_internal(opts.fit.linear_constraints.clone()),
     )?;
     reml_state.set_rho_prior(opts.fit.rho_prior.clone());
     reml_state.set_link_states(

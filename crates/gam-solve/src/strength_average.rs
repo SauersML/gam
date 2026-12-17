@@ -161,7 +161,8 @@ impl QuadraticFit<'_> {
         let mut shift = Array1::<f64>::zeros(p);
         let searched = rho_covariance.nrows();
         let mut slopes = Array2::<f64>::zeros((p, searched));
-        // `HV` for the narrowed directions `V`, scaled so that the Hessian grows by `HV·VᵀH`.
+        // The narrowed directions `V`, scaled so that the Hessian grows by `HV·VᵀH`, and `HV`.
+        let mut narrowed = Array2::<f64>::zeros((p, 0));
         let mut images = Array2::<f64>::zeros((p, 0));
         for (index, penalty) in self.penalties.iter().enumerate().take(searched) {
             let columns = penalty.col_range.clone();
@@ -179,10 +180,12 @@ impl QuadraticFit<'_> {
                 // The part of the variance that is lost, over the part that is left.
                 let loss = -change / average.within[direction];
                 let scale = (loss * average.fitted[direction]).sqrt();
+                let column = &average.directions.column(direction) * scale;
                 let mut image = Array1::<f64>::zeros(p);
                 image
                     .slice_mut(s![columns.clone()])
                     .scaled_add(scale, &average.images.column(direction));
+                narrowed.push_column(column.view()).map_err(refused)?;
                 images.push_column(image.view()).map_err(refused)?;
             }
             noise *= average.noise / at_fit;
@@ -191,11 +194,7 @@ impl QuadraticFit<'_> {
         }
         correction += &slopes.dot(rho_covariance).dot(&slopes.t());
         correction.scaled_add(noise - at_fit, inverse);
-        if images.ncols() > 0 {
-            // `V` from the inverse that it narrows. The averages' own directions come from another
-            // factor, and where the data hardly see a direction, `H⁻¹` is so large that the
-            // difference of the two passes zero.
-            let narrowed = inverse.dot(&images);
+        if narrowed.ncols() > 0 {
             let mut grown = narrowed.t().dot(&images);
             gam_linalg::matrix::symmetrize_in_place(&mut grown);
             grown.diag_mut().mapv_inplace(|entry| entry + 1.0);

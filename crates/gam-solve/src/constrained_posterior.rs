@@ -914,6 +914,30 @@ impl ConstrainedPosteriorGeometry {
         Ok((ambient, law))
     }
 
+    /// What averaging over the smoothing parameters ([`crate::strength_average`]) adds to
+    /// `conditional`, the covariance of this conditional law's Gaussian. `None` where a draw, of this
+    /// law or of the widened one, meets a constraint.
+    ///
+    /// `average` is over fits without constraints. Where draws meet one, a weaker penalty would let
+    /// the free fit run further across it, and the average would take that distance for an uncertainty
+    /// of the constrained fit: its intervals could then miss their own estimate. The first-order
+    /// correction reads only how the coefficients move at `ρ̂`, so it holds there.
+    pub fn averaged_correction<E>(
+        &self,
+        conditional: &Array2<f64>,
+        average: impl FnOnce() -> Result<Option<Array2<f64>>, E>,
+    ) -> Result<Option<Array2<f64>>, E> {
+        let out_of_reach = |law: &Self| matches!(law.correction(), Ok(None));
+        if !out_of_reach(self) {
+            return Ok(None);
+        }
+        let unmoved = Array1::zeros(conditional.nrows());
+        Ok(average()?.filter(|added| {
+            self.smoothing_corrected(conditional, added, &unmoved)
+                .is_ok_and(|(_, widened)| out_of_reach(&widened))
+        }))
+    }
+
     /// The covariance of this posterior, `ambient` being that of its Gaussian. It is a sum of
     /// Grams, so the variance of a coordinate the constraints pin is a sum of squares and not a
     /// cancellation (#2705).

@@ -5,6 +5,7 @@ use crate::common::covariance::{assert_corrected, assert_covariance};
 use crate::common::{config, dataset, fit_standard, grid, numbers, table};
 use gam::data::EncodedDataset;
 use gam::estimate::{FitOptions, UnifiedFitResult, fit_gamwith_heuristic_log_lambdas};
+use gam::model_types::SmoothingCorrectionMethod;
 use gam::smooth::BlockwisePenalty;
 use gam::test_support::rng::{Distributions, TestRng};
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
@@ -84,7 +85,8 @@ fn group_intercepts_have_a_corrected_covariance_below_and_above_the_sparse_thres
 
 /// All groups have the same mean, so their precision grows without a limit. No interval could be
 /// had from such a fit. What the unknown precision adds to the error of a group stays below that
-/// of the group's own mean, which has 50 of the 300 rows.
+/// of the group's own mean, which has 50 of the 300 rows. The estimated effects are zero at every
+/// precision, so the first-order correction, which follows their change, is zero here.
 #[test]
 fn groups_without_an_effect_have_a_corrected_covariance() {
     let mut rng = TestRng::new(6);
@@ -96,7 +98,15 @@ fn groups_without_an_effect_have_a_corrected_covariance() {
     let group = (0..300).map(|i| format!("g{}", i % 6)).collect();
     let data = table(&[("g", group), ("y", numbers(&y))]);
     let fit = fit_standard("y ~ group(g)", &data, &config("gaussian")).fit;
-    assert_corrected(&fit);
+    assert_covariance(&fit);
+    let averaged = SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: 1 };
+    assert_eq!(fit.smoothing_correction_method(), Some(averaged));
+    let size = |correction: Option<&Array2<f64>>| {
+        correction.expect("a correction").iter().fold(0.0_f64, |most, v| most.max(v.abs()))
+    };
+    let first_order = size(fit.smoothing_correction_first_order());
+    let average = size(fit.smoothing_correction());
+    assert!(first_order < 1e-12 && average > 1e-6, "{first_order:e} and {average:e}");
     let [conditional, corrected] = [fit.beta_covariance(), fit.beta_covariance_corrected()]
         .map(|matrix| matrix.expect("checked above"));
     for i in 1..7 {
@@ -175,7 +185,9 @@ fn competing_risks_fit_carries_smoothing_corrected_covariance_2346() {
     assert_corrected(&survival("Surv(time, event) ~ s(x, bs='tps')", &data, &config));
 }
 
-/// A Gompertz hazard. A Weibull one is straight in log time and leaves nothing to smooth.
+/// A Gompertz hazard. A Weibull one is straight in log time and leaves nothing to smooth. Draws of
+/// this fit meet the bound of a hazard at zero. The average over its strengths would not know that
+/// bound, so the fit keeps the first-order correction.
 #[test]
 fn survival_transformation_fit_publishes_smoothing_corrected_covariance_2912() {
     let mut rng = TestRng::new(2912);
@@ -196,5 +208,16 @@ fn survival_transformation_fit_publishes_smoothing_corrected_covariance_2912() {
         time_num_internal_knots: 6,
         ..FitConfig::default()
     };
-    assert_corrected(&survival("Surv(t, event) ~ x + survmodel(spec=net)", &data, &config));
+    let fit = survival("Surv(t, event) ~ x + survmodel(spec=net)", &data, &config);
+    assert!(fit.outer_iterations > 0, "no smoothing parameter was chosen");
+    let method = fit.smoothing_correction_method();
+    let first_order = SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
+        active_rank: fit.lambdas.len(),
+        rho_dimension: fit.lambdas.len(),
+    };
+    assert_eq!(method, Some(first_order), "{:?}", fit.smoothing_correction_absence());
+    assert!(fit.beta_covariance_corrected().is_some(), "no corrected covariance");
+    assert_covariance(&fit);
+    let correction = fit.smoothing_correction().expect("the correction");
+    assert!(correction.diag().iter().any(|&added| added > 0.0), "the correction is zero");
 }
