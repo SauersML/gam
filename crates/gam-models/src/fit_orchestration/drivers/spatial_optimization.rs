@@ -87,6 +87,49 @@ fn joint_rho_domain_around(
     Ok((lower, upper))
 }
 
+/// `(lower, upper)`, a strengths' domain at one set of length scales, widened by the domains at
+/// both `ends` of the window that these length scales are searched in.
+///
+/// The edges move with the length scale, so the ones taken where the search starts hold a strength
+/// back at another length scale. A longer one makes the columns of a kernel more alike and lowers
+/// the edges, a shorter one raises them, so the ends have room for what lies between. Where the
+/// model cannot be realized at an end, the search cannot get there either.
+fn widened_to_the_length_window(
+    (mut lower, mut upper): (Array1<f64>, Array1<f64>),
+    data: ArrayView2<'_, f64>,
+    spec: &TermCollectionSpec,
+    design: &TermCollectionDesign,
+    spatial_terms: &[usize],
+    ends: [&SpatialLogKappaCoords; 2],
+) -> Result<(Array1<f64>, Array1<f64>), EstimationError> {
+    let mut realizer =
+        FrozenTermCollectionIncrementalRealizer::new(data, spec.clone(), design.clone())
+            .map_err(EstimationError::InvalidInput)?;
+    for end in ends {
+        match realizer.apply_log_kappa(end, spatial_terms) {
+            Ok(()) => {}
+            Err(EstimationError::TrialPointRefused { reason }) => {
+                log::debug!(
+                    "[spatial-kappa] no room is made for the strengths at {:?}: {reason}",
+                    end.as_array().to_vec()
+                );
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+        let there = realizer.design();
+        let (low, high) =
+            joint_rho_resolvability_domain(&there.design, &there.penalties, lower.len());
+        log::debug!(
+            "[spatial-kappa] strengths' domain at {:?}: lower={low:.3} upper={high:.3}",
+            end.as_array().to_vec()
+        );
+        lower.zip_mut_with(&low, |edge, &other| *edge = edge.min(other));
+        upper.zip_mut_with(&high, |edge, &other| *edge = edge.max(other));
+    }
+    Ok((lower, upper))
+}
+
 /// The ρ domain of an exact-joint search over a custom family's blocks realized
 /// at the seed: the #2812 law `fit_custom_family` applies to those same blocks
 /// ([`per_block_resolvability_rho_domain`](crate::custom_family::per_block_resolvability_rho_domain)),
@@ -145,9 +188,8 @@ pub(crate) fn penalized_block_rho_domain<'a>(
 ///
 /// An edge says where the data stop deciding a strength. Beyond it the criterion only approaches
 /// a limit, exponentially in the log strength, so its slope there is what is left to gain and has
-/// to be nothing. But the box is that of the design the search started from, and the edges move
-/// with the length scale. The certificate leaves out a slope that points out of the box, so a
-/// search that went far can end, certified, on an edge that is none at its own length scale.
+/// to be nothing. The certificate leaves out every slope that points out of the box, and cannot
+/// tell such an edge from one that is in the way.
 fn strengths_held_by_the_box(
     result: &gam_solve::rho_optimizer::OuterResult,
     lower: &Array1<f64>,
@@ -173,8 +215,6 @@ fn strengths_held_by_the_box(
 
 /// Search the length scales jointly with the smoothing strengths and return the better of two
 /// fits by the criterion each ships with: the one at the length scales found, and the incumbent.
-/// Also returns whether the search has to go on from that fit: whether one of the
-/// [`strengths_held_by_the_box`] went past the edge once it had the box of its own length scale.
 fn try_exact_joint_spatial_length_scale_optimization(
     data: ArrayView2<'_, f64>,
     y: ArrayView1<'_, f64>,
@@ -186,7 +226,7 @@ fn try_exact_joint_spatial_length_scale_optimization(
     options: &FitOptions,
     kappa_options: &SpatialLengthScaleOptimizationOptions,
     spatial_terms: &[usize],
-) -> Result<(FittedTermCollectionWithSpec, bool), EstimationError> {
+) -> Result<FittedTermCollectionWithSpec, EstimationError> {
     // Fail loud on nonsensical κ options rather than letting them propagate
     // silent NaNs (e.g. inverted min/max inverts the BFGS window, negative
     // scales produce NaN logs). This is the first function on every outer-κ
@@ -325,7 +365,7 @@ fn try_exact_joint_spatial_length_scale_optimization(
     // construction rather than checked after the fact. The regression is still
     // a solver defect and must stay visible, so it is logged with both values
     // and the rejected checkpoint rather than silently absorbed.
-    let (theta_star, held) = if joint_final_value > joint_seed_value {
+    let theta_star = if joint_final_value > joint_seed_value {
         log::debug!(
             "[spatial-kappa] the exact joint search terminated ABOVE its own seed \
              (seed={joint_seed_value:.12e}, final={joint_final_value:.12e}, \
@@ -337,9 +377,18 @@ fn try_exact_joint_spatial_length_scale_optimization(
             joint_final_value - joint_seed_value,
             theta_star.to_vec(),
         );
-        (theta0.clone(), Vec::new())
+        theta0.clone()
+    } else if held.is_empty() {
+        theta_star
     } else {
-        (theta_star, held)
+        return Err(EstimationError::RemlOptimizationFailed(format!(
+            "the joint search of length scales and smoothing strengths ended with the strengths \
+             {held:?} on an edge of their range past which the criterion still falls \
+             (criterion {joint_final_value:.6} at {:.3?}, range {:.3?} to {:.3?})",
+            theta_star.to_vec(),
+            lower.to_vec(),
+            upper.to_vec(),
+        )));
     };
 
     // The refit reads its warm start in log λ (#1340); a physical λ there starts
@@ -414,17 +463,11 @@ fn try_exact_joint_spatial_length_scale_optimization(
             family,
             options,
         )?;
-        let incumbent =
-            FittedTermCollectionWithSpec { kappa_timing: Some(kappa_timing), ..incumbent };
-        return Ok((incumbent, false));
+        return Ok(FittedTermCollectionWithSpec {
+            kappa_timing: Some(kappa_timing),
+            ..incumbent
+        });
     }
-    let strengths = optimized.fit.search_seed_log_lambdas();
-    let goes_on = held.iter().any(|&k| strengths[k] < lower[k] || strengths[k] > upper[k]);
-    log::debug!(
-        "[spatial-kappa] the search left strengths {held:?} on edges the criterion falls past; the \
-         fit at the length scales found has criterion {optimized_score:.6} and log strengths \
-         {strengths:.3}, goes on: {goes_on}"
-    );
 
     // The spec the fit ships is frozen from the design it was fitted on. Moving a
     // length scale marks each moved term's parametric residualization chart stale
@@ -435,13 +478,12 @@ fn try_exact_joint_spatial_length_scale_optimization(
     // 0.098, and the same fit rebuilt on half its own rows moved by 0.61. The
     // freeze replaces a stale chart with the correction the fitted design applied.
     let resolvedspec = freeze_term_collection_from_design(&optimized_spec, &optimized.design)?;
-    let optimized = FittedTermCollectionWithSpec {
+    Ok(FittedTermCollectionWithSpec {
         fit: optimized.fit,
         design: optimized.design,
         resolvedspec,
         kappa_timing: Some(kappa_timing),
-    };
-    Ok((optimized, goes_on))
+    })
 }
 
 /// The joint [ρ, ψ] route's seed and search box, derived from the scalar-ρ
@@ -627,8 +669,14 @@ fn exact_joint_spatial_seed(
     // A coordinate the incumbent's certificate carried onto a face seeds from
     // where its search stopped (#2954).
     let rho_seed = best.fit.search_seed_log_lambdas();
-    let (rho_lower, rho_upper) =
-        joint_rho_domain_around(&best.fit, &best.design.design, &best.design.penalties, rho_dim)?;
+    let (rho_lower, rho_upper) = widened_to_the_length_window(
+        joint_rho_domain_around(&best.fit, &best.design.design, &best.design.penalties, rho_dim)?,
+        data,
+        resolvedspec,
+        &best.design,
+        spatial_terms,
+        [&log_kappa_lower, &log_kappa_upper],
+    )?;
     let setup = ExactJointHyperSetup::new(
         rho_seed,
         rho_lower,
@@ -3808,7 +3856,7 @@ pub(crate) fn fit_term_collectionwith_spatial_length_scale_optimization_on_desig
     // Any eligible spatial smooth participates in this outer solve. If an
     // eligible spatial basis does not expose derivative information, that is
     // now a hard error.
-    let (mut resolvedspec, mut best, spatial_terms) = match spatial_kappa_incumbent(
+    let (resolvedspec, best, spatial_terms) = match spatial_kappa_incumbent(
         data,
         y.view(),
         weights.view(),
@@ -3826,32 +3874,18 @@ pub(crate) fn fit_term_collectionwith_spatial_length_scale_optimization_on_desig
             spatial_terms,
         } => (resolvedspec, best, spatial_terms),
     };
-    // Each search has the box of the fit it starts from.
-    for _ in 0..kappa_options.max_outer_iter {
-        let (found, goes_on) = try_exact_joint_spatial_length_scale_optimization(
-            data,
-            y.view(),
-            weights.view(),
-            offset.view(),
-            &resolvedspec,
-            &best,
-            family.clone(),
-            options,
-            kappa_options,
-            &spatial_terms,
-        )?;
-        if !goes_on {
-            return Ok(found);
-        }
-        resolvedspec = found.resolvedspec;
-        best = FittedTermCollection { fit: found.fit, design: found.design };
-    }
-    Err(EstimationError::RemlOptimizationFailed(format!(
-        "the joint search of length scales and smoothing strengths moved the box of its \
-         strengths {} times and has not ended (criterion {:.6})",
-        kappa_options.max_outer_iter,
-        fit_score(&best.fit)
-    )))
+    try_exact_joint_spatial_length_scale_optimization(
+        data,
+        y.view(),
+        weights.view(),
+        offset.view(),
+        &resolvedspec,
+        &best,
+        family,
+        options,
+        kappa_options,
+        &spatial_terms,
+    )
 }
 
 /// What the spatial length-scale pipeline hands the joint κ route: a fit that

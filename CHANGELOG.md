@@ -1,9 +1,9 @@
 ## Unreleased
 
-- **The search for a length scale goes on past the limits it started with.** The smoothing strengths
-  were searched between limits taken at the starting length. Where the best length lay far from it, the
-  search could end on such a limit and report a length that is no optimum. It now takes the limits
-  again at the length it found, and goes on.
+- **A learned length scale is no longer held by the limits of the length it started from.** The
+  smoothing strengths were searched between limits taken at the starting length. Where the best length
+  lay far from it, the search could end on such a limit and call that certified. The limits now
+  hold at every length the search can visit, and a search that still ends on one is refused.
 - **The p-values of terms in the mean of a fit with `noise_formula` are read from the mean alone.** The
   test of a smooth read the observed curvature of the mean and the noise together. Without its
   penalties that need not be a covariance, and such a row had no p-value (`indefinite_curvature`). The
