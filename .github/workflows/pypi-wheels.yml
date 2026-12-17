@@ -47,8 +47,6 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       smoke_matrix: ${{ steps.smoke-matrix.outputs.matrix }}
-      interpreters: ${{ steps.interpreters.outputs.versions }}
-      linux_interpreters: ${{ steps.interpreters.outputs.linux }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -84,6 +82,9 @@ jobs:
       - name: Verify release-cache policy
         run: python3 -m unittest discover -s scripts/tests -p test_release_cache.py -v
 
+      - name: Verify the version rules
+        run: python3 -m unittest discover -s scripts/tests -p test_gamfit_version.py -v
+
       # The families this scope builds, each on the Python versions the trove
       # classifiers advertise (see scripts/wheel_smoke.py).
       - name: Plan the installed-wheel smoke matrix
@@ -96,21 +97,6 @@ jobs:
           matrix=$(python3 scripts/wheel_smoke.py matrix --scope "$SCOPE")
           echo "$matrix"
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
-
-      # One abi3 wheel on the requires-python floor plus one wheel per
-      # free-threaded version, from the same classifiers. The manylinux and
-      # musllinux images name their interpreters python3.X[t]; maturin builds
-      # one they lack from its bundled sysconfig, which is all a Linux
-      # extension needs (it does not link libpython).
-      - name: Plan the build interpreters
-        id: interpreters
-        shell: bash
-        run: |
-          set -euo pipefail
-          versions=$(python3 scripts/wheel_smoke.py interpreters)
-          echo "$versions"
-          echo "versions=$versions" >> "$GITHUB_OUTPUT"
-          echo "linux=$(printf 'python%s ' $versions)" >> "$GITHUB_OUTPUT"
 
       # Without --locked on purpose: cargo then shows how the lockfile would change, and
       # the gate refuses to publish if it would.
@@ -170,7 +156,6 @@ jobs:
             --strip
             --out dist
             --manifest-path crates/gam-pyffi/Cargo.toml
-            -i ${{ needs.gate.outputs.linux_interpreters }}
           manylinux: 2014
           # The container mounts the workspace under another uid, so git refuses to
           # name the commit being built unless the tree is marked safe.
@@ -235,7 +220,6 @@ jobs:
             --strip
             --out dist
             --manifest-path crates/gam-pyffi/Cargo.toml
-            -i ${{ needs.gate.outputs.linux_interpreters }}
           manylinux: musllinux_1_2
           # As in the manylinux job.
           before-script-linux: |
@@ -288,25 +272,6 @@ jobs:
           source .github/scripts/release-cache.sh
           release_cache_start
           echo "RUSTC_WRAPPER=$RUSTC_WRAPPER" >> "$GITHUB_ENV"
-      # macOS and Windows extensions link against the interpreter, so each
-      # build interpreter must exist on the runner: uv's managed CPython
-      # builds include the free-threaded ones.
-      - name: Install the build interpreters
-        id: interpreters
-        shell: bash
-        env:
-          INTERPRETERS: ${{ needs.gate.outputs.interpreters }}
-          UV_PYTHON_PREFERENCE: only-managed
-        run: |
-          set -euo pipefail
-          python -m pip install uv
-          python -m uv python install $INTERPRETERS
-          paths=()
-          for version in $INTERPRETERS; do
-            path=$(python -m uv python find "$version")
-            paths+=("$path")
-          done
-          echo "paths=${paths[*]}" >> "$GITHUB_OUTPUT"
       - name: Build macOS wheels
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
@@ -320,7 +285,6 @@ jobs:
             --strip
             --out dist
             --manifest-path crates/gam-pyffi/Cargo.toml
-            -i ${{ steps.interpreters.outputs.paths }}
       - name: Require measured compiler-cache health
         shell: bash
         run: |
@@ -367,27 +331,6 @@ jobs:
           release_cache_start
           # Cargo is a native Windows executable, so use its native path.
           echo "RUSTC_WRAPPER=$(cygpath -w "$RUSTC_WRAPPER")" >> "$GITHUB_ENV"
-      # macOS and Windows extensions link against the interpreter, so each
-      # build interpreter must exist on the runner: uv's managed CPython
-      # builds include the free-threaded ones.
-      - name: Install the build interpreters
-        id: interpreters
-        shell: bash
-        env:
-          INTERPRETERS: ${{ needs.gate.outputs.interpreters }}
-          UV_PYTHON_PREFERENCE: only-managed
-        run: |
-          set -euo pipefail
-          python -m pip install uv
-          python -m uv python install $INTERPRETERS
-          paths=()
-          for version in $INTERPRETERS; do
-            path=$(python -m uv python find "$version")
-            # maturin splits -i on spaces: forward slashes, no backslashes.
-            path=$(cygpath -m "$path")
-            paths+=("$path")
-          done
-          echo "paths=${paths[*]}" >> "$GITHUB_OUTPUT"
       - name: Build Windows wheels
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
@@ -401,7 +344,6 @@ jobs:
             --strip
             --out dist
             --manifest-path crates/gam-pyffi/Cargo.toml
-            -i ${{ steps.interpreters.outputs.paths }}
       - name: Require measured compiler-cache health
         shell: bash
         run: |
@@ -497,12 +439,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # No Alpine image ships a free-threaded CPython: the 3.14t lane runs
-          # uv's managed musl build of it on the python:3.14-alpine image.
-          docker run --rm -e RESOLUTION -e PYTHON_VERSION -v "$GITHUB_WORKSPACE:/w" -w /w "python:${PYTHON_VERSION%t}-alpine" sh -euc '
+          docker run --rm -e RESOLUTION -v "$GITHUB_WORKSPACE:/w" -w /w "python:${PYTHON_VERSION}-alpine" sh -euc '
             python -m pip install --root-user-action=ignore uv
-            case "$PYTHON_VERSION" in *t) python -m uv python install "$PYTHON_VERSION" ;; esac
-            python smoke-src/scripts/wheel_smoke.py run --wheel-dir wheelhouse --resolution "$RESOLUTION" --python "$PYTHON_VERSION"
+            python smoke-src/scripts/wheel_smoke.py run --wheel-dir wheelhouse --resolution "$RESOLUTION"
           '
 
   release:
@@ -554,6 +493,7 @@ jobs:
           path: release-src
           sparse-checkout: |
             scripts/release_footprint.py
+            scripts/wheel_smoke.py
           sparse-checkout-cone-mode: false
       - uses: actions/setup-python@v5
         with:
@@ -565,6 +505,12 @@ jobs:
           merge-multiple: true
       - name: Show what will be uploaded
         run: ls -la dist
+      # A build job that GitHub never gives a machine ends without failing the jobs
+      # that need it, so the job results above don't prove that every wheel is here.
+      - name: Refuse an incomplete set
+        env:
+          SCOPE: ${{ inputs.scope }}
+        run: python release-src/scripts/wheel_smoke.py complete dist --scope "$SCOPE"
       - name: Install twine
         run: python -m pip install --upgrade twine
       # PyPI renders the long description and validates the metadata only at
