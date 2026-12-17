@@ -117,6 +117,35 @@ fn gaussian_mean_band_covers_truth_under_both_covariance_modes() {
     }
 }
 
+/// Uncertainty that is counted twice shows in the width of a band, not in its coverage: any honest
+/// band covers a clear, smooth wave too often. An exact average over all six smoothing parameters
+/// of this model together makes the variance of the mean 1.5 times what it is at known ones.
+/// Adding the part of every parameter twice would give 2. The limit lies halfway.
+#[test]
+fn a_corrected_band_counts_each_smoothing_parameter_once() {
+    let mut rng = CalibrationRng::new(0x4631_0CE);
+    let [mut corrected, mut conditional] = [0.0; 2];
+    for _ in 0..40 {
+        let mut column = || -> Vec<f64> { (0..200).map(|_| rng.unit()).collect() };
+        let (x1, x2, x3) = (column(), column(), column());
+        let mean = |(&a, &c): (&f64, &f64)| (TAU * a).sin() + 0.3 * (TAU * c).cos();
+        let y: Vec<f64> = x1.iter().zip(&x3).map(|at| mean(at) + rng.normal()).collect();
+        let data = dataset(&[("x1", &x1), ("x2", &x2), ("x3", &x3), ("y", &y)]);
+        let fit = fit_standard("y ~ s(x1) + s(x2) + s(x3)", &data, &config("gaussian"));
+        let squares = |covariance: InferenceCovarianceMode| -> f64 {
+            let band = predict(&fit, BandRequest { level: 0.95, covariance, observation: false })
+                .credible
+                .expect("credible band");
+            (&band.upper - &band.lower).mapv(|width| width * width).sum()
+        };
+        corrected += squares(InferenceCovarianceMode::SmoothingCorrected);
+        conditional += squares(InferenceCovarianceMode::Conditional);
+    }
+    let ratio = corrected / conditional;
+    eprintln!("variance of the mean, corrected over conditional: {ratio:.3}");
+    assert!((1.0..=1.75).contains(&ratio), "{ratio}");
+}
+
 #[test]
 fn gaussian_predictive_interval_covers_new_observation_at_nominal() {
     let mode = InferenceCovarianceMode::SmoothingCorrected;
