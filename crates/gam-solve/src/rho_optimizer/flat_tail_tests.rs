@@ -2,11 +2,13 @@
 #![cfg(test)]
 
 use super::super::run::own_certified_point_again;
-use super::{FlatTail, walk_tails};
+use super::{FlatTail, nothing_ahead, slope_size, walk_tails};
 use crate::estimate::EstimationError;
 use crate::estimate::outer_eval_capture::{
-    InnerResidualCharge, InnerResidualSource, record_certificate_inner_residual,
+    InnerResidualCharge, InnerResidualSource, RhoGradientParts, record_certificate_inner_residual,
+    record_certificate_parts,
 };
+use crate::rho_optimizer::bridges::evaluate_with_certificate_evidence;
 use crate::rho_optimizer::{
     CertifiedOuterResult, DeclaredHessianForm, Derivative, EfsEval, HessianValue, OuterEval,
     OuterEvalOrder, OuterObjective, OuterProblem, OuterResult, plan,
@@ -110,12 +112,14 @@ fn one_look_counted(
     refuses: Option<fn(&Array1<f64>) -> bool>,
 ) -> (Option<(Array1<f64>, f64)>, usize) {
     on_contrasts(contrasts, 100_000, start.clone(), refuses, |problem, obj| {
-        let at_start = obj
-            .eval_with_order(&start, OuterEvalOrder::ValueGradientHessian)
-            .expect("the start evaluates");
+        let (at_start, evidence) = evaluate_with_certificate_evidence(true, || {
+            obj.eval_with_order(&start, OuterEvalOrder::ValueGradientHessian)
+        });
+        let at_start = at_start.expect("the start evaluates");
         let plan = plan(&obj.capability());
         let mut point = OuterResult::new(start.clone(), at_start.cost, 0, true, plan);
         point.final_hessian = at_start.hessian.materialize_dense().expect("a dense Hessian");
+        point.final_parts = evidence.parts;
         point.record_measurement_at_rho(at_start.cost, at_start.gradient);
         match walk_tails(obj, &problem.config(), "tails", &point, None) {
             FlatTail::Falls { rho, value } => Some((rho, at_start.cost - value)),
@@ -304,6 +308,76 @@ fn the_halves_of_a_refused_group_go_on_from_where_it_got_to() {
     let slope = contrast(rho[1], 4.0e5, 100.0).1;
     assert!(slope > 4.0e-5 && rho[0] == 15.3, "ended at rho={rho:?}, second slope {slope:e}");
     assert_eq!(evaluations, 5);
+}
+
+/// The terms of a slope on a penalty of rank one that holds `share` of it.
+fn terms(index: usize, share: f64, energy: f64, determinants: f64) -> RhoGradientParts {
+    RhoGradientParts {
+        index,
+        lambda: 1.0,
+        block_quadratic: 0.0,
+        rank: 1,
+        penalty_share: Some(share),
+        dim: 1,
+        fixed_beta: energy,
+        logdet_h: determinants,
+        frozen_logdet_h: 0.0,
+        mode_response_logdet_h: 0.0,
+        logdet_s: 0.0,
+        total: energy + determinants,
+    }
+}
+
+/// Near the heavy end an evaluation that publishes the terms of its slope shows how far inwards no
+/// slope can show, and that nothing is left outwards. Within its noise a contrast then takes one
+/// trial, where the slope and the rounding of the criterion alone take one each way. A
+/// contradicted one takes one trial instead of three to where it falls.
+#[test]
+fn the_terms_of_a_slope_spare_the_trials_that_cannot_show_one() {
+    const WITHIN: (f64, f64) = (5.0e-4, 1.0e-3);
+    const FALLS: (f64, f64) = (4.0e5, 100.0);
+    fn publish((estimate_sq, variance): (f64, f64), rho: f64) -> bool {
+        let (prior, total) = ((-rho).exp(), variance + (-rho).exp());
+        let energy = 0.5 * estimate_sq * prior / (total * total);
+        record_certificate_parts(&[terms(0, 1.0, energy, -0.5 * prior / total)]);
+        false
+    }
+    let look = |case, publishes| one_look_counted(vec![case], array![28.0], publishes);
+    let (within, published) = look(WITHIN, Some(|rho| publish(WITHIN, rho[0])));
+    let (within_silent, silent) = look(WITHIN, None);
+    assert!(within.is_none() && within_silent.is_none(), "{within:?} {within_silent:?}");
+    assert_eq!((published, silent), (2, 3), "evaluations, the start included");
+
+    let (falls, published) = look(FALLS, Some(|rho| publish(FALLS, rho[0])));
+    let (falls_silent, silent) = look(FALLS, None);
+    for found in [falls, falls_silent] {
+        let (rho, _) = found.expect("a fall");
+        assert!(contrast(rho[0], FALLS.0, FALLS.1).1 > 4.0e-5, "no slope at {rho:?}");
+    }
+    assert_eq!((published, silent), (2, 4), "evaluations, the start included");
+}
+
+/// Only what cannot show anything is left out: the way out of an end whose terms are small, and
+/// neither way where another penalty holds half of the rank, where terms of 0.1 cancel to a slope
+/// of zero, also inside the log determinant, or where the criterion falls outwards by more than
+/// the band.
+#[test]
+fn a_way_is_left_out_only_where_nothing_can_show() {
+    let (level, room) = (1.0e-4, 20.0);
+    let left_out = |part: RhoGradientParts| {
+        [-1.0, 1.0].map(|way| nothing_ahead(&part, part.total, way, room, level))
+    };
+    assert_eq!(left_out(terms(0, 1.0, 1.0e-6, -2.0e-6)), [false, true]);
+    assert_eq!(left_out(terms(0, 0.0, 1.0e-6, -2.0e-6)), [true, false]);
+    assert_eq!(left_out(terms(0, 0.5, 1.0e-6, -2.0e-6)), [false, false]);
+    assert_eq!(left_out(terms(0, 1.0, 1.0e-3, -3.0e-3)), [false, false]);
+    let cancelling = terms(0, 1.0, 0.1, -0.1);
+    assert_eq!(left_out(cancelling), [false, false]);
+    assert_eq!(slope_size(&cancelling, 0.0), 0.2);
+    let moving = RhoGradientParts { mode_response_logdet_h: 0.1, ..terms(0, 1.0, 0.0, 0.0) };
+    assert_eq!(left_out(moving), [false, false]);
+    assert_eq!(slope_size(&moving, 0.0), 0.2);
+    assert_eq!(left_out(terms(0, 0.5, 1.0e-14, -2.0e-14)), [true, true]);
 }
 
 /// Every value on the way states an error. The criterion falls by 2000: a fall as soon as it is

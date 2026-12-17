@@ -39,6 +39,16 @@
   covariance and says why. The conditional covariance is unaffected.
   A survival marginal-slope fit with one slope per score lacked a term in the same way. It now
   chooses its smoothing on the gradient alone.
+- **A latent survival fit whose events do not depend on time ends.** Its Weibull shape goes to 0,
+  and the scale leaves the range of a double long before that. The latent models searched past that
+  point, where every step is refused, and the fit was refused after many of them. They now search
+  the range that the other survival models use, which ends where the scale can still be saved.
+
+- **The check for level stretches of the criterion takes fewer trials.** Before a fit is certified,
+  gam follows the criterion along every smoothing parameter that shows no minimum. It now reads from
+  the terms each slope is the sum of how far no slope can show, and leaves out the way beyond a limit
+  the parameter has practically reached. With an earlier form of this change a binary fit with two
+  flexible blocks on 6,000 rows took 248 s instead of 1,284, with the same predictions (one run each).
 - **A smooth keeps its straight line where its rows leave a gap.** In `s(x, by=g)`, a level whose rows
   cover only part of `x` lost the functions that none of its rows reach, and with them the straight
   line. Beyond its rows its curve then ran flat. In 12 simulated fits of a line that rises by 2, with

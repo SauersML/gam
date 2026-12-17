@@ -1293,6 +1293,9 @@ pub struct OuterResult {
     pub final_measurement: Option<OuterFirstOrderMeasurement>,
     /// Final Hessian when the solver tracks one.
     pub final_hessian: Option<Array2<f64>>,
+    /// What each smoothing parameter's slope at `rho` was summed from, as the certificate's
+    /// evaluation published it. Empty where it published none.
+    pub(crate) final_parts: Vec<crate::estimate::outer_eval_capture::RhoGradientParts>,
     /// Single authoritative termination lifecycle. Private so downstream
     /// callers cannot manufacture convergence without the optimizer transition.
     termination: OuterTermination,
@@ -1478,6 +1481,7 @@ impl OuterResult {
             final_grad_norm: None,
             final_measurement: None,
             final_hessian: None,
+            final_parts: Vec::new(),
             termination: OuterTermination::from_solver_claim(solver_claimed_convergence),
             plan_used,
             operator_trust_radius: None,
@@ -3389,6 +3393,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
             StationarityStandard::NoComparison,
         )
     })?;
+    result.final_parts.clone_from(&terminal_evidence.parts);
     // The criterion's resolution at the certified value (#3286): its statistical
     // resolution less the value's own band, or on a route that declares no size, that
     // band itself. Every rung below that compares a decrease with the criterion's
@@ -7312,7 +7317,7 @@ pub(crate) fn outer_coordinate_bands(
     Some(
         (0..coordinates)
             .map(|k| {
-                let part = super::decrement_bands::coordinate_parts(config, evidence, k)?;
+                let part = super::decrement_bands::coordinate_parts(config, &evidence.parts, k)?;
                 let kkt = part.total - (part.fixed_beta + part.logdet_h + part.logdet_s);
                 let scale = 0.5 * part.rank as f64 + part.fixed_beta.abs();
                 let band = CoordinateBand {

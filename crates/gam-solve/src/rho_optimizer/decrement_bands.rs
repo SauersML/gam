@@ -12,11 +12,11 @@ use ndarray::{Array1, Array2};
 /// ([`OuterConfig::native_coordinate_order`]) names coordinates by their slot.
 pub(crate) fn coordinate_parts<'e>(
     config: &OuterConfig,
-    evidence: &'e CertificateEvidence,
+    parts: &'e [RhoGradientParts],
     k: usize,
 ) -> Option<&'e RhoGradientParts> {
     let native = native_coordinate(config.native_coordinate_order.as_deref(), k);
-    evidence.parts.iter().find(|part| part.index == native)
+    parts.iter().find(|part| part.index == native)
 }
 
 /// The error bands of a Newton-decrement stationarity certificate at a point
@@ -101,7 +101,7 @@ pub(crate) fn outer_decrement_bands(
     let growth = gam_linalg::roundoff::accumulation_growth(n_obs + p_coefficients * p_coefficients);
     let mut gradient_band = Array1::<f64>::zeros(coordinates);
     for (k, band) in gradient_band.iter_mut().enumerate() {
-        let Some(part) = coordinate_parts(config, evidence, k) else {
+        let Some(part) = coordinate_parts(config, &evidence.parts, k) else {
             return Err(DecrementVerdictNotTaken::NoGradientParts { coordinate: k });
         };
         let envelope = part.fixed_beta + part.logdet_h + part.logdet_s;
