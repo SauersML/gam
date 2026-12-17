@@ -502,11 +502,9 @@ fn gaussian_runtime_expectation(
     }
     let p = runtime.basis_dim();
     let (support_left, support_right) = runtime.support_interval()?;
+    let [c0, c1, c2, c3] = runtime.cubic_tables()?;
     let mut out = Array1::<f64>::zeros(p);
-    out.scaled_add(
-        normal_cdf((support_left - mean) / sd),
-        &runtime.span_c0().row(0),
-    );
+    out.scaled_add(normal_cdf((support_left - mean) / sd), &c0.row(0));
     out.scaled_add(
         normal_cdf((mean - support_right) / sd),
         &runtime.right_boundary_value_row,
@@ -514,12 +512,6 @@ fn gaussian_runtime_expectation(
     // `v^k·φ(v)` is 0 wherever the density has underflowed, including a
     // standardised endpoint that overflowed.
     let tail_moment = |v: f64, density: f64| if density == 0.0 { 0.0 } else { v * density };
-    let (c0, c1, c2, c3) = (
-        runtime.span_c0(),
-        runtime.span_c1(),
-        runtime.span_c2(),
-        runtime.span_c3(),
-    );
     for span in 0..runtime.span_count() {
         let (left, right) = runtime.span_interval(span)?;
         let alpha = (left - mean) / sd;

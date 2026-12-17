@@ -93,30 +93,13 @@ pub(crate) fn exact_runtime_from_saved(
         .validate_exact_replay_contract()
         .map_err(|error| format!("{label}: {error}"))?;
     let n_spans = saved.breakpoints.len() - 1;
-    let c0 = dense_saved_table(
-        &saved.span_c0,
-        n_spans,
-        saved.basis_dim,
-        &format!("{label} c0"),
-    )?;
-    let c1 = dense_saved_table(
-        &saved.span_c1,
-        n_spans,
-        saved.basis_dim,
-        &format!("{label} c1"),
-    )?;
-    let c2 = dense_saved_table(
-        &saved.span_c2,
-        n_spans,
-        saved.basis_dim,
-        &format!("{label} c2"),
-    )?;
-    let c3 = dense_saved_table(
-        &saved.span_c3,
-        n_spans,
-        saved.basis_dim,
-        &format!("{label} c3"),
-    )?;
+    let tables = [&saved.span_c0, &saved.span_c1, &saved.span_c2, &saved.span_c3]
+        .into_iter()
+        .enumerate()
+        .map(|(power, table)| {
+            dense_saved_table(table, n_spans, saved.basis_dim, &format!("{label} c{power}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let installed = match saved.anchor_correction.as_ref() {
         Some(correction) => {
             let anchor_rows = anchor_rows.ok_or_else(|| {
@@ -169,12 +152,9 @@ pub(crate) fn exact_runtime_from_saved(
             None
         }
     };
-    DeviationRuntime::from_exact_cubic_tables(
+    DeviationRuntime::from_saved_tables(
         Array1::from_vec(saved.breakpoints.clone()),
-        c0,
-        c1,
-        c2,
-        c3,
+        tables,
         installed,
         anchor_rows.cloned(),
     )

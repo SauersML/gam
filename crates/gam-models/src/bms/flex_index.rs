@@ -30,8 +30,7 @@ impl<'a> Curve<'a> {
             .as_slice()
             .ok_or("deviation breakpoints are not contiguous")?;
         let mut spans = vec![[0.0; 4]; runtime.span_count()];
-        let tables = [runtime.span_c0(), runtime.span_c1(), runtime.span_c2(), runtime.span_c3()];
-        for (power, table) in tables.into_iter().enumerate() {
+        for (power, table) in runtime.cubic_tables()?.into_iter().enumerate() {
             for (span, columns) in spans.iter_mut().zip(table.rows()) {
                 span[power] = columns.iter().zip(beta).map(|(column, beta)| column * beta).sum();
             }

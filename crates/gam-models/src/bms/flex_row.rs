@@ -336,10 +336,11 @@ impl<'a> Span<'a> {
             });
         };
         let contiguous = || "deviation span tables are not contiguous".to_string();
+        let [c0, c1, c2, c3] = runtime.cubic_tables()?;
         let (left_end, right_end) = runtime.support_interval()?;
         if value < left_end || value > right_end {
             let (left, inside, saturated) = if value < left_end {
-                let row = runtime.span_c0().row(0).to_slice();
+                let row = c0.row(0).to_slice();
                 (left_end, [f64::NEG_INFINITY, left_end], row)
             } else {
                 let row = runtime.right_boundary_value_row.as_slice();
@@ -358,12 +359,7 @@ impl<'a> Span<'a> {
         Ok(Self {
             left,
             inside: [left, right],
-            columns: [
-                row(runtime.span_c0())?,
-                row(runtime.span_c1())?,
-                row(runtime.span_c2())?,
-                row(runtime.span_c3())?,
-            ],
+            columns: [row(c0)?, row(c1)?, row(c2)?, row(c3)?],
             flat: false,
         })
     }

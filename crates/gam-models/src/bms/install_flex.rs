@@ -183,45 +183,8 @@ pub(crate) fn project_monotone_feasible_beta(
     let alpha = max_linear_constraint_segment_alpha(current, proposed, &constraints, label)?;
     let direction = proposed - current;
     let candidate = current + &direction.mapv(|value| value * alpha);
-    validate_monotone_structural_feasible(runtime, &candidate, &format!("{label} projected beta"))?;
+    runtime.monotonicity_feasible(&candidate, &format!("{label} projected beta"))?;
     Ok(candidate)
-}
-
-pub(crate) fn validate_monotone_structural_feasible(
-    runtime: &DeviationRuntime,
-    beta: &Array1<f64>,
-    label: &str,
-) -> Result<(), String> {
-    let constraints = runtime.structural_monotonicity_constraints();
-    if beta.len() != constraints.a.ncols() {
-        return Err(format!(
-            "{label} structural monotonicity length mismatch: beta={}, expected={}",
-            beta.len(),
-            constraints.a.ncols()
-        ));
-    }
-    if beta.iter().any(|value| !value.is_finite()) {
-        let bad = beta
-            .iter()
-            .enumerate()
-            .find(|(_, value)| !value.is_finite())
-            .map(|(idx, value)| format!("{label} coefficient {idx} is non-finite ({value})"))
-            .unwrap_or_else(|| format!("{label} coefficient is non-finite"));
-        return Err(bad);
-    }
-    // The carrier's own feasibility verdict: the largest scaled violation
-    // `(b − a·β)/‖a‖`, feasible at or below the QP's primal feasibility contract.
-    let (violation, worst_row) = gam_solve::pirls::ConstraintSet::from(constraints)
-        .max_scaled_violation(beta.view())
-        .map_err(|error| format!("{label} structural monotonicity: {error}"))?;
-    if violation > gam_solve::pirls::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL {
-        let row = worst_row.map_or_else(|| "none".to_string(), |row| row.to_string());
-        return Err(format!(
-            "{label} violates structural monotonicity row {row}: scaled violation={violation:.3e}; \
-             deviation monotonicity must be enforced by analytic linear constraints, not post-update projection"
-        ));
-    }
-    runtime.monotonicity_feasible(beta, label)
 }
 
 pub(crate) fn max_linear_constraint_segment_alpha(

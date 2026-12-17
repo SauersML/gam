@@ -140,7 +140,7 @@ fn mruntime() -> DeviationRuntime {
     let knots = Array1::from_iter(
         (0..n_knots).map(|i| -2.45_f64 + 5.0_f64 * (i as f64) / ((n_knots - 1) as f64)),
     );
-    DeviationRuntime::try_new(knots, 0.0, 3).expect("deviation runtime")
+    DeviationRuntime::try_new(knots, 3, 0.0, 3).expect("deviation runtime")
 }
 
 fn mfixture(is_score_warp: bool) -> MFixture {

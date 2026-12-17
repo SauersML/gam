@@ -2840,7 +2840,7 @@ mod empirical_flex_jet_oracle_tests {
         let knots = Array1::from_iter(
             (0..n_knots).map(|i| -2.45_f64 + 5.0_f64 * (i as f64) / ((n_knots - 1) as f64)),
         );
-        DeviationRuntime::try_new(knots, 0.0, 3).expect("deviation runtime")
+        DeviationRuntime::try_new(knots, 3, 0.0, 3).expect("deviation runtime")
     }
 
     fn make_fixture(is_score_warp: bool) -> FlexFixture {
@@ -3296,7 +3296,7 @@ mod empirical_flex_jet_oracle_tests {
         let seed = Array1::from_vec(vec![-2.45_f64, 2.55]);
         let knots = gam_terms::basis::initializewiggle_knots_from_seed(seed.view(), 3, wanted - 1)
             .expect("clamped deviation knots");
-        let runtime = DeviationRuntime::try_new(knots, 0.0, 3).expect("deviation runtime");
+        let runtime = DeviationRuntime::try_new(knots, 3, 0.0, 3).expect("deviation runtime");
         assert_eq!(
             runtime.basis_dim(),
             wanted,
