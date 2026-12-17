@@ -2758,15 +2758,6 @@ mod tests {
             .fold(0.0, |acc, &coeff| acc * z + coeff)
     }
 
-    fn assert_close_rel(label: &str, actual: f64, expected: f64, tol: f64) {
-        let denom = expected.abs().max(1.0);
-        let rel = (actual - expected).abs() / denom;
-        assert!(
-            rel <= tol,
-            "{label}: actual={actual:.17e} expected={expected:.17e} rel={rel:.3e} tol={tol:.3e}"
-        );
-    }
-
     // The link-basis cell coefficient `transformed_link_cubic(span, a, b)` is, in
     // each of its four output components, a polynomial of TOTAL degree exactly 3 in
     // (a, b):
