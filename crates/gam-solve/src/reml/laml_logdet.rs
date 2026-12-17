@@ -488,6 +488,7 @@ fn root_scale_hessian_operator_inner(
     //    divided by `σ_j`, so a railed `λ_k` beside a small `σ_j` amplifies it by
     //    `√λ_k·‖R_k‖/σ_j`, and by the square of that through the block `R_kᵀR_k`.
     Ok(DenseSpectralOperator::from_eigenpairs(
+        h_assembled,
         singular.mapv(|sigma| sigma * sigma),
         vectors_t
             .ok_or_else(|| "root SVD omitted requested right vectors".to_string())?
