@@ -158,7 +158,7 @@ fn tensor_error(n: usize, seed: u64, surface: fn(f64, f64) -> f64) -> (f64, usiz
 
 /// A resolved surface estimates the mean far more precisely than one observation's noise; a
 /// saturated basis leaves bias of the signal's order. The surface is a line in `x0`, so only
-/// `x1` gets a finer basis: both margins at 16 intervals would take 289 coefficients.
+/// `x1` has to get a finer basis: both margins at 16 intervals would take 289 coefficients.
 #[test]
 fn default_tensor_grows_until_it_resolves_the_interaction() {
     let (rmse, width, ended_on) = tensor_error(3000, 0, line_times_sine);
@@ -183,8 +183,8 @@ fn a_default_tensor_grows_past_a_penalty_at_its_limit() {
     assert!(coarse.is_empty(), "{}", coarse.join("\n"));
 }
 
-/// A wave across both covariates is flat along neither, but a finer basis along one of them alone
-/// carries none of it. So both are refined together first.
+/// A wave across both covariates is flat along neither, and a finer basis along one of them alone
+/// carries none of it.
 #[test]
 fn a_default_tensor_resolves_a_ridge_across_both_covariates() {
     let (rmse, _, ended_on) = tensor_error(800, 0, |x0, x1| (1.5 * (x0 + x1)).sin());

@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::inference::model_payload_builders::standard_fit_comparable_reml_score;
-use gam_linalg::matrix::LinearOperator;
+use gam_linalg::matrix::{DesignMatrix, LinearOperator};
 use gam_problem::FailureCategory;
 use gam_runtime::resource::ResourcePolicy;
 use gam_solve::rho_optimizer::{OuterCriterionCertificate, OuterStationarityCertificate};
@@ -39,13 +39,11 @@ use rayon::prelude::*;
 /// The refinements are tried jointly for the terms that fit the residual rank
 /// together, then smooth by smooth in formula order. The levels of a factor
 /// `by=` are one smooth: a factor with twenty levels is one refit and not
-/// twenty. A tensor smooth has several refinements ([`growth_directions`]) and
-/// joins no other term: all its margins are split together, and where that is
-/// certified better, a split of one of them alone takes its place unless the
-/// larger basis is worth its columns. A smooth none of whose refinements is
-/// certified better or converges, or one of whose realized refinements is not
-/// nested, is closed and never proposed again; the levels of a `by=` factor
-/// that do nest are proposed again without the one that doesn't. A number of
+/// twenty. A tensor smooth splits the margins that its residuals ask for
+/// ([`margins_asked_for`]). A smooth whose refinement is not
+/// certified better, does not converge or is not nested
+/// is closed and never proposed again; the levels of a `by=` factor that do
+/// nest are proposed again without the one that doesn't. A number of
 /// knots declined that way closes only itself and what lies above it: the
 /// working model may have asked for more than one level, and the best size
 /// below is still open. No size of a smooth is refitted after it was declined,
@@ -170,31 +168,23 @@ fn certified_refinement(
         notes.advisories.push(format!(
             "Adaptive resolution: kept {}, because this fit states no error for its criterion \
              and so cannot be compared with a larger basis. Choose a size with k= to check.",
-            refinements.iter().filter(|level| level.first).map(kept).collect::<Vec<_>>().join(", ")
+            refinements.iter().map(kept).collect::<Vec<_>>().join(", ")
         ));
         return Ok(None);
     };
     let term_count = current_standard.adaptive_bases.len();
     let spare_rank = spare_design_rank(current_standard, data);
-    let allowance =
-        LOSS_PER_DEGREE_OF_FREEDOM * current_standard.fit.edf_total().unwrap_or_default();
 
     while !refinements.is_empty() {
         let smooths = refined_smooths(&refinements, spare_rank, |term_index| {
             &current_standard.resolvedspec.smooth_terms[term_index].basis
         });
-        let single_direction = refinements.iter().filter(|refinement| refinement.only);
-        let joint = joint_refinement_prefix(single_direction, spare_rank);
-        let first = smooths.iter().find(|smooth| smooth[0].only).map_or(0, Vec::len);
+        let joint = joint_refinement_prefix(&refinements, spare_rank);
+        let first = smooths.first().map_or(0, Vec::len);
         let joint = (joint.len() > first).then_some((joint, false));
         let smooths = smooths.into_iter().map(|smooth| (smooth, true));
 
-        let mut best: Option<Larger> = None;
         for (attempt, one_smooth) in joint.into_iter().chain(smooths) {
-            // Only the other splits of the same tensor compete with a gain in hand.
-            if best.as_ref().is_some_and(|best| !best.competes_with(&attempt)) {
-                break;
-            }
             if attempt
                 .iter()
                 .any(|refinement| open[refinement.term_index] == 0)
@@ -257,50 +247,19 @@ fn certified_refinement(
                 if improves { "certified better" } else { "not better" },
             );
             log_refinements(&attempt, &verdict);
-            if let Some(ceiling) = ceiling.filter(|_| improves) {
-                // The split of all margins has the most columns, so it has to be worth them.
-                let to_beat = best.as_ref().map(|best| {
-                    best.ceiling + if best.splits_several_margins { allowance } else { 0.0 }
-                });
-                if to_beat.is_none_or(|to_beat| ceiling < to_beat) {
-                    let tensor = match attempt.as_slice() {
-                        [single] if !single.only => Some(single.term_index),
-                        _ => None,
-                    };
-                    let splits_several_margins =
-                        attempt.iter().any(|level| level.splits_several_margins());
-                    let fit = (candidate_config, candidate);
-                    best = Some(Larger { ceiling, tensor, splits_several_margins, fit });
-                }
-            } else if one_smooth {
+            if improves {
+                return Ok(Some((candidate_config, candidate)));
+            }
+            if one_smooth {
                 attempt.iter().for_each(|level| open[level.term_index] = level.sizes_left());
             }
-        }
-        if let Some(best) = best {
-            return Ok(Some(best.fit));
         }
         refinements = adaptive_refinements(current_standard, data, open, &mut notes.advisories)?;
     }
     Ok(None)
 }
 
-/// A refinement certified better than the current fit.
-struct Larger {
-    ceiling: f64,
-    /// The tensor term it splits, where that term proposes more than one split.
-    tensor: Option<usize>,
-    splits_several_margins: bool,
-    fit: (FitConfig, FormulaFitResult),
-}
-
-impl Larger {
-    /// Whether `attempt` is another split of the same tensor.
-    fn competes_with(&self, attempt: &[&AdaptiveRefinement]) -> bool {
-        matches!(attempt, [single] if self.tensor == Some(single.term_index))
-    }
-}
-
-/// The p-value of a tensor's lack-of-fit test below which it is refitted at the larger size.
+/// The p-value of a tensor's lack-of-fit test below which its residuals ask for more columns.
 ///
 /// The refit's evidence decides about the size, and this test only spares refits that would seldom
 /// be kept. So it is far above the level at which a note tells the user that a basis is too small:
@@ -333,30 +292,49 @@ fn smooth_alone(
     gam_terms::smooth::build_term_collection_design(values, &alone).ok()
 }
 
-/// Whether the converged `result` gives a reason to refit smooth `term` at `proposed`: for a
-/// tensor smooth its residuals have to follow the columns that `proposed` adds, or leave no
-/// test. No such question is asked for a smooth of another kind that has no score
-/// ([`needed_sizes`]), nor of a basis that cannot be built: the refit then says why and `result`
-/// stands.
-fn residuals_want(
+/// The margins of tensor smooth `term` to split, out of those that `all` splits: `None` where the
+/// residuals of the converged `result` do not follow the columns that `all` adds.
+///
+/// Every split margin multiplies the coefficients by two, and a surface is often rough along one
+/// covariate only. So a margin is split only if the residuals also follow what its split adds to
+/// the splits of the others. Where that holds for no margin the residuals cannot tell them apart,
+/// and all are split. A design that cannot be built and residuals that leave no test count as a
+/// reason to split: the refit then decides.
+fn margins_asked_for(
     result: &StandardFitResult,
     basis: &gam_terms::smooth::SmoothBasisSpec,
     term: usize,
     data: &Dataset,
-    proposed: &AdaptiveResolution,
-) -> bool {
-    let AdaptiveResolution::TensorIntervals(_) = proposed else {
-        return true;
+    current: &[usize],
+    all: &[usize],
+) -> Option<Vec<usize>> {
+    let design = |margins: &[usize]| {
+        let size = AdaptiveResolution::TensorIntervals(margins.to_vec());
+        smooth_alone(result, basis, term, data, &size)
     };
-    let Some(finer) = smooth_alone(result, basis, term, data, proposed) else {
-        return true;
+    let Some(finest) = design(all) else {
+        return Some(all.to_vec());
     };
-    let p_value = crate::fit_orchestration::drivers::refinement_lack_of_fit(
-        &result.design.design,
-        &finer.design,
-        &result.fit,
-    );
-    p_value.is_none_or(|p_value| p_value < REFIT_LEVEL)
+    let asked = |given: Option<&DesignMatrix>| {
+        let p_value = crate::fit_orchestration::drivers::refinement_lack_of_fit(
+            &result.design.design,
+            given,
+            &finest.design,
+            &result.fit,
+        );
+        p_value.is_none_or(|p_value| p_value < REFIT_LEVEL)
+    };
+    if !asked(None) {
+        return None;
+    }
+    let margins = (0..all.len()).map(|margin| {
+        let mut others = all.to_vec();
+        others[margin] = current[margin];
+        let needed = design(&others).is_none_or(|others| asked(Some(&others.design)));
+        if needed { all[margin] } else { current[margin] }
+    });
+    let margins: Vec<usize> = margins.collect();
+    Some(if margins == current { all.to_vec() } else { margins })
 }
 
 fn log_refinements(attempt: &[&AdaptiveRefinement], verdict: &str) {
@@ -606,8 +584,7 @@ fn joint_refinement_prefix<'a>(
 }
 
 /// `refinements` cut into the attempts for one smooth: the levels of a factor `by=`
-/// together, unless the design's residual rank does not hold them all at once, and each
-/// of several refinements of a term alone.
+/// together, unless the design's residual rank does not hold them all at once.
 fn refined_smooths<'a>(
     refinements: &'a [AdaptiveRefinement],
     spare_rank: usize,
@@ -615,9 +592,7 @@ fn refined_smooths<'a>(
 ) -> Vec<Vec<&'a AdaptiveRefinement>> {
     refinements
         .chunk_by(|a, b| {
-            a.only
-                && b.only
-                && gam_terms::smooth::levels_of_one_smooth(basis(a.term_index), basis(b.term_index))
+            gam_terms::smooth::levels_of_one_smooth(basis(a.term_index), basis(b.term_index))
         })
         .flat_map(|levels| {
             let whole = joint_refinement_prefix(levels, spare_rank).len() == levels.len();
@@ -728,53 +703,13 @@ struct AdaptiveRefinement {
     log_strength: Option<f64>,
     /// Raw coefficients the refinement adds to the design.
     added_width: usize,
-    /// Whether the term proposes no other refinement of `current`.
-    only: bool,
-    /// Whether it comes before the term's other refinements of `current`, which then only stand in
-    /// for it.
-    first: bool,
 }
 
 impl AdaptiveRefinement {
     /// What its term stays open to once a refit of its smooth declined it.
     fn sizes_left(&self) -> usize {
-        match self.proposed.scalar() {
-            Some(size) => size,
-            None if self.first => 0,
-            None => usize::MAX,
-        }
+        self.proposed.scalar().unwrap_or(0)
     }
-
-    fn splits_several_margins(&self) -> bool {
-        use AdaptiveResolution::TensorIntervals;
-        let (TensorIntervals(from), TensorIntervals(to)) = (&self.current, &self.proposed) else {
-            return false;
-        };
-        from.iter().zip(to).filter(|(from, to)| to > from).count() > 1
-    }
-}
-
-/// The supports the next level of a term is looked for in, in their order.
-///
-/// A tensor smooth splits the intervals of all its margins together first. That multiplies its
-/// coefficients by two for each margin, and a surface is often rough along one covariate only, so
-/// each margin alone comes next, as a smaller basis in its place. Alone margins do not start
-/// growth: a few hundred rows often rank a lopsided basis above the one in hand where the surface
-/// is rough along both covariates, and the lopsided basis is then farther from it.
-fn growth_directions(
-    current: &AdaptiveResolution,
-    support: AdaptiveResolution,
-) -> Vec<AdaptiveResolution> {
-    use AdaptiveResolution::TensorIntervals;
-    let (TensorIntervals(now), TensorIntervals(most)) = (current, &support) else {
-        return vec![support];
-    };
-    let alone = (0..now.len()).map(|margin| {
-        let mut bounds = now.clone();
-        bounds[margin] = most[margin];
-        TensorIntervals(bounds)
-    });
-    [support.clone()].into_iter().chain(alone).collect()
 }
 
 /// The furthest point of `current`'s nested refinement chain one proposal
@@ -908,8 +843,8 @@ fn open_term(
 }
 
 /// The next nested chain level of every `open` adaptive term of the converged
-/// `result`, in formula order, in each of its [`growth_directions`] that the fit
-/// gives a reason for. A term with no identifiable next level is closed; one that
+/// `result`, in formula order, where the fit gives a reason for
+/// it. A term with no identifiable next level is closed; one that
 /// needs none stays open. The B-splines that are sized by their evidence share one allowance
 /// ([`LOSS_PER_DEGREE_OF_FREEDOM`]). `notes` says where this machine's memory
 /// ends the sizes compared, and where a size is not certified.
@@ -971,7 +906,7 @@ fn adaptive_refinements(
         let width = |resolution: &AdaptiveResolution| {
             gam_terms::smooth::adaptive_resolution_width(basis, values, resolution)
         };
-        let mut levels: Vec<(AdaptiveResolution, usize)> = Vec::new();
+        let mut level: Option<(AdaptiveResolution, usize)> = None;
         let (needed, doubt) = match compared {
             Ok(Some(NeededSizes { mut sizes, certified: false, .. })) => {
                 let reason = "too few rows carry weight, and rounding hides how well it fits";
@@ -1008,7 +943,7 @@ fn adaptive_refinements(
                 places.push(refinements.len());
                 choices.push(sizes);
                 let added_width = added(&proposed);
-                levels.push((proposed, added_width));
+                level = Some((proposed, added_width));
             } else if next.exceeds(&current)
                 && added(&next) > spare_rank
                 && result.design.design.ncols() + added(&next) < data.values.nrows()
@@ -1022,36 +957,26 @@ fn adaptive_refinements(
                 }
             }
         } else {
-            let wanted = |level: &AdaptiveResolution| {
-                residuals_want(result, basis, term_index, data, level)
-            };
-            let mut proposals = growth_directions(&current, support).into_iter().map(|support| {
-                chain_proposal(&current, &support, directions, spare_rank, width)
-            });
-            match proposals.next().flatten() {
-                None => open[term_index] = 0,
-                Some(first) if wanted(&first.0) => {
-                    levels.push(first);
-                    for level in proposals.flatten() {
-                        if !levels.contains(&level) && wanted(&level.0) {
-                            levels.push(level);
-                        }
-                    }
-                }
-                Some(_) => {}
+            use AdaptiveResolution::TensorIntervals;
+            level = chain_proposal(&current, &support, directions, spare_rank, width);
+            if level.is_none() {
+                open[term_index] = 0;
+            }
+            if let (TensorIntervals(now), Some((TensorIntervals(all), _))) = (&current, &level) {
+                level = margins_asked_for(result, basis, term_index, data, now, all).map(|asked| {
+                    let proposed = TensorIntervals(asked);
+                    let added_width = width(&proposed).saturating_sub(width(&current));
+                    (proposed, added_width)
+                });
             }
         }
-        let count = levels.len();
-        let numbered = levels.into_iter().enumerate();
-        refinements.extend(numbered.map(|(i, (proposed, added_width))| AdaptiveRefinement {
+        refinements.extend(level.map(|(proposed, added_width)| AdaptiveRefinement {
             term_index,
             term_name: term_name.clone(),
-            current: current.clone(),
+            current,
             proposed,
             log_strength,
             added_width,
-            only: count == 1,
-            first: i == 0,
         }));
     }
     let chosen = sizes_within(&choices, LOSS_PER_DEGREE_OF_FREEDOM * degrees_of_freedom);
@@ -1078,8 +1003,8 @@ mod adaptive_spatial_resolution_tests {
         AdaptiveRefinement, AdaptiveResolution, Dataset, FitConfig, FormulaFitResult,
         OuterCriterionCertificate, OuterStationarityCertificate, ScoredSize, StandardFitResult,
         adaptive_refinements, chain_proposal, complete_fit, criterion_bounds, fit_once,
-        growth_directions, joint_refinement_prefix, partial_response, refit_start, sizes_within,
-        smooth_alone, standard_result, working_data,
+        joint_refinement_prefix, partial_response, refit_start, sizes_within, smooth_alone,
+        standard_result, working_data,
     };
     use csv::StringRecord;
     use gam_solve::rho_optimizer::{CriterionErrorBound, CurvatureEvidence};
@@ -1101,8 +1026,6 @@ mod adaptive_spatial_resolution_tests {
             proposed: AdaptiveResolution::InternalKnots(17),
             log_strength: None,
             added_width,
-            only: true,
-            first: true,
         }
     }
 
@@ -1232,7 +1155,7 @@ mod adaptive_spatial_resolution_tests {
         (data, outcome)
     }
 
-    /// The sizes that such a fit gives a reason for, in the order they would be tried.
+    /// The size that such a fit gives a reason for.
     fn wanted(
         formula: &str,
         start: Option<AdaptiveResolution>,
@@ -1365,8 +1288,9 @@ mod adaptive_spatial_resolution_tests {
     }
 
     /// The same for a tensor smooth: one whose basis already carries its
-    /// surface must not ask for one. A wave along `z` asks for finer margins together and for one of
-    /// `z` alone, but not of `x`. The question has an answer for a wide basis too, where a refit
+    /// surface must not ask for one. A wave along `z` asks for finer intervals of `z` alone, and a
+    /// wave across both covariates for finer ones of
+    /// both. The question has an answer for a wide basis too, where a refit
     /// takes longest.
     #[test]
     fn only_a_surface_the_tensor_cannot_follow_asks_for_a_refit() {
@@ -1379,17 +1303,15 @@ mod adaptive_spatial_resolution_tests {
             assert!(plane.is_empty(), "{plane:?}");
         }
         let along_z = wanted("y ~ te(x, z)", None, noise, |x, z| x * (40.0 * z).sin());
-        let along_z_only = |level: &AdaptiveResolution| match level {
-            AdaptiveResolution::TensorIntervals(m) => m[1] > m[0],
-            _ => false,
+        let across = wanted("y ~ te(x, z)", None, noise, |x, z| (12.0 * (x + z)).sin());
+        let split = |levels: &[AdaptiveResolution]| match levels {
+            [AdaptiveResolution::TensorIntervals(margins)] => margins.clone(),
+            _ => panic!("one size of a tensor: {levels:?}"),
         };
-        assert!(along_z.iter().any(along_z_only), "{along_z:?}");
-        assert!(!along_z_only(&along_z[0]), "both margins come first: {along_z:?}");
-        let along_x_only = |level: &AdaptiveResolution| match level {
-            AdaptiveResolution::TensorIntervals(m) => m[0] > m[1],
-            _ => false,
-        };
-        assert!(!along_z.iter().any(along_x_only), "{along_z:?}");
+        let (along_z, across) = (split(&along_z), split(&across));
+        assert_eq!(across[0], across[1]);
+        assert_eq!(along_z[1], across[1]);
+        assert!(along_z[0] < across[0], "{along_z:?} and {across:?}");
     }
 
     #[test]
@@ -1450,21 +1372,6 @@ mod adaptive_spatial_resolution_tests {
             ),
             None
         );
-    }
-
-    #[test]
-    fn a_tensor_splits_all_margins_together_and_then_each_alone() {
-        use AdaptiveResolution::{InternalKnots, TensorIntervals};
-        let current = TensorIntervals(vec![4, 8]);
-        let supports = growth_directions(&current, TensorIntervals(vec![99, 99]));
-        let levels: Vec<_> = supports
-            .iter()
-            .filter_map(|support| chain_proposal(&current, support, 0, 1000, width))
-            .map(|(level, _)| level)
-            .collect();
-        assert_eq!(levels, [vec![8, 16], vec![8, 8], vec![4, 16]].map(TensorIntervals));
-        let one = growth_directions(&InternalKnots(8), InternalKnots(99));
-        assert_eq!(one, [InternalKnots(99)]);
     }
 
     #[test]

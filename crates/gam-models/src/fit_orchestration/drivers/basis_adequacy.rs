@@ -496,14 +496,15 @@ fn canonical_model(
 }
 
 /// The fitted model on `rows` at the penalized fit, for a score that is Gaussian or nearly so.
+/// `gathered` holds those rows of its design, which has `n` rows in all.
 fn model_at_fit(
-    design: &DesignMatrix,
+    gathered: Array2<f64>,
+    n: usize,
     fit: &UnifiedFitResult,
     rows: &[usize],
 ) -> Result<NullModel, BasisAdequacyProvenance> {
     let state = fit.artifacts.pirls.as_ref().ok_or(BasisAdequacyProvenance::NoIrlsRowState)?;
-    let on_rows =
-        |values: ArrayView1<'_, f64>| on_report_rows(values, design.nrows(), rows);
+    let on_rows = |values: ArrayView1<'_, f64>| on_report_rows(values, n, rows);
     let dispersion = if fit.likelihood_scale.wald_scale_is_estimated() {
         None
     } else {
@@ -517,15 +518,14 @@ fn model_at_fit(
     let variance = on_rows(state.solveweights.view())?;
     // The likelihood's score. The working response of a Firth fit also carries the prior's.
     let score = on_rows(state.likelihood_score().view())?;
-    let gathered = gather_design_rows(design, rows)
-        .ok_or(BasisAdequacyProvenance::StatisticUnavailable)?;
     NullModel::at_fit(gathered, curvature, variance, score, dispersion)
         .ok_or(BasisAdequacyProvenance::StatisticUnavailable)
 }
 
 /// The lack-of-fit p-value of one refinement of a smooth: do the residuals of `fit` on
 /// `design` follow the columns that `finer`, the smooth's design at a larger size, adds to it?
-/// `None` where the rows leave no test.
+/// With `given`, the design of another size, only what `finer` adds to both counts. `None` where
+/// the rows leave no test.
 ///
 /// The report asks for any structure at all, with an alternative of at most
 /// [`ENRICHMENT_WIDTH_MAX`] directions, so it has no answer for a wider smooth. This asks about
@@ -533,14 +533,20 @@ fn model_at_fit(
 /// [`CONDITIONAL_REFERENCE_FLOP_BUDGET`] and leaves three rows for the scale per column tested.
 pub(crate) fn refinement_lack_of_fit(
     design: &DesignMatrix,
+    given: Option<&DesignMatrix>,
     finer: &DesignMatrix,
     fit: &UnifiedFitResult,
 ) -> Option<f64> {
-    let width = design.ncols() + finer.ncols();
+    let width = design.ncols() + given.map_or(0, |given| given.ncols()) + finer.ncols();
     let affordable = CONDITIONAL_REFERENCE_FLOP_BUDGET / (width as f64).powi(2);
     let rows = report_rows(design.nrows(), width, (affordable as usize).max(4 * width));
     let finer = gather_design_rows(finer, &rows)?;
-    let tested = model_at_fit(design, fit, &rows).ok()?.test(finer).ok()?;
+    let mut fitted = gather_design_rows(design, &rows)?;
+    if let Some(given) = given {
+        let given = gather_design_rows(given, &rows)?;
+        fitted = ndarray::concatenate(Axis(1), &[fitted.view(), given.view()]).ok()?;
+    }
+    let tested = model_at_fit(fitted, design.nrows(), fit, &rows).ok()?.test(finer).ok()?;
     Some(tested.p_value)
 }
 
@@ -582,7 +588,9 @@ pub fn basis_adequacy_report(
     // Read once for all terms: a lazy design is computed as it is read.
     let model = match response.canonical_family {
         Some(family) => canonical_model(&design.design, fit, response, family, &rows),
-        None => model_at_fit(&design.design, fit, &rows),
+        None => gather_design_rows(&design.design, &rows)
+            .ok_or(BasisAdequacyProvenance::StatisticUnavailable)
+            .and_then(|gathered| model_at_fit(gathered, n_rows, fit, &rows)),
     };
     let test = |idx: usize| -> Result<(usize, BasisAdequacyResult), BasisAdequacyProvenance> {
         let model = model.as_ref().map_err(|reason| *reason)?;
