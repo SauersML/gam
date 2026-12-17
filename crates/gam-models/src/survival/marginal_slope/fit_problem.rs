@@ -653,7 +653,7 @@ impl SurvivalFitProblem {
 
         // ── Outer coordinates: [ρ | log κ | baseline chart | log σ] ──
         let [rho0, rho_lower, rho_upper] =
-            rho_seed_and_domain(&spec, &marginal_design, &tensored_slope, &extra)?;
+            rho_start_and_domain(&spec, &marginal_design, &tensored_slope, &extra)?;
         let [mut family0, mut family_lower, mut family_upper] = match &spec.baseline_hyper {
             SurvivalMarginalSlopeBaselineHyperSpec::Linear { .. } => Default::default(),
             SurvivalMarginalSlopeBaselineHyperSpec::Nonlinear { chart } => {
@@ -1076,12 +1076,17 @@ fn require_identified_frailty(
     Err(SurvivalMarginalSlopeError::UnsupportedConfiguration { reason }.into())
 }
 
-/// The seed, lower and upper bound of every smoothing parameter, in block order.
+/// The start, lower and upper bound of every smoothing parameter, in block order.
+///
+/// Each search starts in the middle of its range: there the penalty balances the design in the
+/// geometric middle of the directions it acts on, however the block's columns are scaled or mixed.
+/// A ratio of mean diagonals depends on both, and it starts a ridge on few directions several
+/// e-folds too strong, because it averages the ridge over every column of its block (gam#979).
 ///
 /// The time penalties act on the design's base columns and, with a time wiggle, on
 /// the warp's Jacobian at the baseline predictor, not on the zero placeholder tail,
-/// so both are read against that acting design (gam#3061).
-fn rho_seed_and_domain(
+/// so they are read against that acting design (gam#3061).
+fn rho_start_and_domain(
     spec: &SurvivalMarginalSlopeTermSpec,
     marginal_design: &TermCollectionDesign,
     slope_design: &TermCollectionDesign,
@@ -1093,22 +1098,9 @@ fn rho_seed_and_domain(
         spec.timewiggle_block.as_ref(),
     )
     .map_err(FitFailure::input)?;
-    let mut seed = time_block_log_lambda_seeds(
-        &acting_exit,
-        &spec.time_block.penalties,
-        spec.timewiggle_block.as_ref().map_or(0, |wiggle| wiggle.ncols),
-    )
-    .map_err(FitFailure::input)?;
     let (mut lower, mut upper) =
         penalized_block_rho_domain(&acting_exit, spec.time_block.penalties.iter());
     for surface in [marginal_design, slope_design] {
-        seed.extend(
-            block_log_lambda_seeds(
-                &surface.design,
-                surface.penalties.iter().map(|penalty| &penalty.local),
-            )
-            .map_err(FitFailure::input)?,
-        );
         let (lo, hi) = joint_rho_resolvability_domain(
             &surface.design,
             &surface.penalties,
@@ -1121,7 +1113,7 @@ fn rho_seed_and_domain(
         let (lo, hi) = penalized_block_rho_domain(design, penalties.iter());
         lower.extend(lo);
         upper.extend(hi);
-        seed.extend(penalties.iter().map(|_| 0.0));
     }
-    Ok([seed, lower, upper].map(Array1::from_vec))
+    let start = lower.iter().zip(&upper).map(|(lo, hi)| 0.5 * (lo + hi)).collect();
+    Ok([start, lower, upper].map(Array1::from_vec))
 }
