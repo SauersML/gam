@@ -75,7 +75,7 @@ pub(super) struct AcceptedFit<'a, 'data> {
     pub(super) lambdas: &'a Array1<f64>,
     /// The fit whose score and Hessian give the reported Gaussian.
     pub(super) pirls: &'a PirlsResult,
-    /// The fit without inequality constraints, whose criterion `ρ̂` minimizes.
+    /// The fit at `ρ̂` without the inequality constraints. Its coefficients follow `ρ` smoothly.
     pub(super) free: &'a PirlsResult,
     /// Where the constraints move the centre of that Gaussian, if there are any.
     pub(super) nearest: Option<&'a NearestFeasible>,
@@ -90,7 +90,7 @@ pub(super) struct AcceptedFit<'a, 'data> {
 /// the constraints.
 pub(super) struct NearestFeasible {
     /// In the conditioned original basis.
-    mode: Array1<f64>,
+    pub(super) mode: Array1<f64>,
     /// The constraint rows that hold it, each of norm one, in the transformed basis.
     active: Array2<f64>,
 }
@@ -432,7 +432,7 @@ impl CoefficientCovariance {
                 covariance.form_conditional(fit, factors, factor, dispersion, posterior)?;
             let correction = covariance.smoothing_correction(fit)?;
             covariance.correction = correction.as_ref().map(smoothing_correction_gram);
-            covariance.average_over_strengths(fit, dispersion, untruncated.as_ref())?;
+            covariance.average_over_strengths(fit, dispersion, posterior.zip(untruncated.as_ref()))?;
             let slope = posterior
                 .map(|law| law.slope_at_mode(fit.hessian, dispersion.covariance_scale))
                 .transpose()
@@ -594,17 +594,27 @@ impl CoefficientCovariance {
     }
 
     /// Exchanges each smoothing parameter's own part of the correction for the average over it
-    /// ([`crate::strength_average`]). `untruncated` is `s·H⁻¹` where constraints truncate `Vb`.
-    /// A fit without noise has no density to average with and keeps the first-order correction, and
-    /// so does one whose average misses its precision.
+    /// ([`crate::strength_average`]). A fit without noise has no density to average with and keeps
+    /// the first-order correction, and so does one whose average misses its precision.
+    ///
+    /// The average is over fits without constraints. `constrained` is the conditional posterior and
+    /// the `s·H⁻¹` it truncates. Where its draws meet a constraint, a weaker penalty would let the
+    /// free fit run further across it, and the average would take that distance for an uncertainty
+    /// of the constrained fit: its intervals could then miss their own estimate. The first-order
+    /// correction reads only how the coefficients move at `ρ̂`, and stays. A constraint out of reach
+    /// changes nothing.
     fn average_over_strengths(
         &mut self,
         fit: &AcceptedFit<'_, '_>,
         dispersion: &FittedDispersion,
-        untruncated: Option<&Array2<f64>>,
+        constrained: Option<(&ConstrainedPosteriorGeometry, &Array2<f64>)>,
     ) -> Result<(), EstimationError> {
+        let out_of_reach = |law: &ConstrainedPosteriorGeometry| matches!(law.correction(), Ok(None));
+        if constrained.is_some_and(|(posterior, _)| !out_of_reach(posterior)) {
+            return Ok(());
+        }
         let (Some(ambient), Some(rho_covariance), false) = (
-            untruncated.or(self.conditional.as_ref()),
+            constrained.map(|(_, untruncated)| untruncated).or(self.conditional.as_ref()),
             &self.rho_covariance,
             dispersion.is_zero,
         ) else {
@@ -619,7 +629,12 @@ impl CoefficientCovariance {
             &(ambient / dispersion.covariance_scale),
             rho_covariance,
         )?;
-        if averaged.is_some() {
+        let unmoved = Array1::zeros(ambient.nrows());
+        let reached = averaged.as_ref().zip(constrained).is_some_and(|(averaged, (posterior, _))| {
+            let widened = posterior.smoothing_corrected(ambient, averaged, &unmoved);
+            !widened.is_ok_and(|(_, law)| out_of_reach(&law))
+        });
+        if averaged.is_some() && !reached {
             self.first_order_correction = std::mem::replace(&mut self.correction, averaged);
             self.correction_method = Some(SmoothingCorrectionMethod::AveragedOverStrengths {
                 rho_dimension: fit.rho.len(),

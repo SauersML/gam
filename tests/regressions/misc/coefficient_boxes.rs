@@ -37,8 +37,9 @@ fn truncated(low: f64, high: f64) -> (f64, f64) {
 }
 
 /// The coefficient has the law of the fit without limits, restricted to them, and the fit
-/// reports its mean (#2705). Draws follow the same law and stay inside (#1507). What the limits
-/// take out of the fit is not counted as noise.
+/// reports its mean (#2705). Draws follow the same law and stay inside (#1507). What a limit
+/// keeps the slope from stays in the residuals, so it counts as noise, and the slope it holds is
+/// no degree of freedom.
 #[test]
 fn limits_truncate_the_law_of_the_free_fit_2705() {
     // An even grid, so the intercept does not move with the slope.
@@ -59,13 +60,17 @@ fn limits_truncate_the_law_of_the_free_fit_2705() {
         let model = fit_formula_to_payload(formula, &data, &config("gaussian")).expect("a fit");
         let model = FittedModel::from_payload(model);
         let fit = model.unified().expect("a standard fit");
-        let (mean, variance) = truncated(low, high);
+        let held = 0.0_f64.clamp(low, high);
+        let slopes = if held == 0.0 { 1.0 } else { 0.0 };
+        let wider = ((39.0 + held * held) / (40.0 - slopes)).sqrt();
+        let (mean, variance) = truncated(low / wider, high / wider);
+        let (mean, variance) = (mean * wider, variance * wider * wider);
         let reported = (fit.beta[1] - center) / error;
         assert!((reported - mean).abs() < 5e-3, "[{low}, {high}]: mean {reported}, not {mean}");
         let spread = fit.beta_covariance().expect("a covariance")[[1, 1]] / (error * error);
         assert!((spread - variance).abs() < 1e-2, "[{low}, {high}]: {spread}, not {variance}");
         let noise = fit.standard_deviation / free.standard_deviation;
-        assert!((noise - 1.0).abs() < 1e-9, "[{low}, {high}]: {noise} times the noise");
+        assert!((noise / wider - 1.0).abs() < 1e-9, "[{low}, {high}]: {noise} times, not {wider}");
         let deviance = free.deviance + (fit.beta[1] - center).powi(2) * square;
         let ratio = fit.deviance / deviance;
         assert!((ratio - 1.0).abs() < 1e-9, "[{low}, {high}]: {ratio} times the deviance");
