@@ -2782,7 +2782,7 @@ const PREDICTED_TERMS: [&str; 48] = [
     "s(x, identifiability=none)",
     "s(x, knot_placement=quantile)",
     "s(x, degree=2, penalty_order=1)",
-    "te(x, z, bs=['cc','ps'])",
+    "te(x, z, bs=['cyclic','ps'])",
     "te(x, z, by=g)",
     "s(x, bs=curv)",
     "mjs(x)",

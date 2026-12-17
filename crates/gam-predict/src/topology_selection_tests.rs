@@ -1,7 +1,9 @@
 //! #2899 P10 — the topology race fits every candidate and ranks the evidence each fitted
 //! model publishes, in one Rust owner.
 
-use crate::topology_selection::{TopologySelection, auto_topology_formula, select_topology};
+use crate::topology_selection::{
+    TopologySelection, auto_topology_formula, comparable_score, select_topology,
+};
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
 use gam_models::fit_orchestration::FitConfig;
 use gam_models::inference::saved_summary::saved_model_summary;
@@ -103,17 +105,19 @@ fn candidates_rank_on_their_own_summaries() {
     assert_eq!(raced, ["circle", "euclidean"].into());
 }
 
-/// A smoothing spline fitted by the scan publishes a criterion without the null-space term that
-/// makes scores comparable, so it does not rank beside a model that has one.
+/// Without the null-space term a criterion is on a scale of its own, so such a model gets no score to
+/// rank on, although it has a criterion. A race lists it as a failure with this reason.
 #[test]
 fn a_model_without_a_comparable_score_does_not_rank() {
-    let formula = "y ~ s(theta, bs=auto, double_penalty=false)";
-    let candidates = json!([["circle", "circle"], ["scan", {"BSpline": {}}]]);
-    let found = race(&angle_dataset(60), formula, candidates).expect("the race runs");
-    assert_eq!(found.ranked.len(), 1);
-    assert_eq!(found.ranked[0].name, "circle");
-    assert_eq!(found.failures[0].name, "scan");
-    assert_eq!(found.failures[0].stage.as_str(), "evidence");
+    let found = race(&angle_dataset(60), FORMULA, json!(null)).expect("the race runs");
+    let winner = &found.ranked[0];
+    assert_eq!(comparable_score(&winner.model), Ok(winner.score));
+    let mut model = winner.model.clone();
+    let fit = model.fit_result.as_mut().expect("a saved fit");
+    fit.artifacts.null_space_logdet = None;
+    assert!(fit.reml_score().is_some());
+    let reason = comparable_score(&model).expect_err("a score on another scale");
+    assert!(reason.contains("penalty null-space dimension and log-determinant"), "{reason}");
 }
 
 #[test]

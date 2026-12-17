@@ -36,13 +36,16 @@
 
 use crate::estimate::reml::reml_outer_engine::positive_eigenvalue_threshold;
 use crate::estimate::smooth_floor_dp;
-use crate::line_average::{Line, LinePoint, average_over_line};
+use crate::line_average::{Line, LineError, LinePoint, average_over_line};
 use faer::Side;
 use gam_linalg::faer_ndarray::{FaerCholesky, FaerEigh, FaerSvd};
 use gam_linalg::roundoff::accumulation_growth;
 use gam_terms::construction::CanonicalPenalty;
 use ndarray::{Array1, Array2, Axis, s};
-use std::convert::Infallible;
+
+/// What intervals lack without an average.
+pub const FIRST_ORDER_ONLY: &str = "The intervals have only the first-order correction for the \
+    smoothing parameters. It leaves out every smoothing parameter at its limit, so they may be too narrow.";
 
 /// The largest error of an averaged mean, in its standard deviations, and of a variance, relative.
 const RESOLUTION: f64 = 1e-4;
@@ -126,11 +129,30 @@ impl QuadraticFit<'_> {
     /// A strength without an average keeps its part of the first-order correction `J·V_ρ·Jᵀ`. The
     /// coefficients are reported at their mode, so the average's distance from it belongs to their
     /// variance.
-    pub fn smoothing_correction(
+    ///
+    /// `None` where an average misses its precision. A fit is not lost over that: it publishes the
+    /// first-order correction and names that method.
+    pub fn averaged_correction(
         &self,
         inverse: &Array2<f64>,
         rho_covariance: &Array2<f64>,
-    ) -> Result<Array2<f64>, String> {
+    ) -> Result<Option<Array2<f64>>, String> {
+        match self.smoothing_correction(inverse, rho_covariance) {
+            Ok(correction) => Ok(Some(correction)),
+            Err(missed @ LineError::Unresolved { .. }) => {
+                log::warn!("{FIRST_ORDER_ONLY} The reason: {missed}");
+                Ok(None)
+            }
+            Err(failed) => Err(failed.to_string()),
+        }
+    }
+
+    fn smoothing_correction(
+        &self,
+        inverse: &Array2<f64>,
+        rho_covariance: &Array2<f64>,
+    ) -> Result<Array2<f64>, LineError<String>> {
+        let refused = |error: ndarray::ShapeError| LineError::Point(error.to_string());
         let p = inverse.nrows();
         let at_fit = self.noise.at_the_fit();
         let mode = inverse.dot(self.response);
@@ -163,8 +185,8 @@ impl QuadraticFit<'_> {
                 image
                     .slice_mut(s![columns.clone()])
                     .scaled_add(scale, &average.images.column(direction));
-                narrowed.push_column(column.view()).map_err(|error| error.to_string())?;
-                images.push_column(image.view()).map_err(|error| error.to_string())?;
+                narrowed.push_column(column.view()).map_err(refused)?;
+                images.push_column(image.view()).map_err(refused)?;
             }
             noise *= average.noise / at_fit;
             correction += &average.directions.dot(&average.between).dot(&average.directions.t());
@@ -179,7 +201,9 @@ impl QuadraticFit<'_> {
             let mut lost = narrowed.t().to_owned();
             grown
                 .cholesky(Side::Lower)
-                .map_err(|error| format!("the narrowed directions have no factor: {error}"))?
+                .map_err(|error| {
+                    LineError::Point(format!("the narrowed directions have no factor: {error}"))
+                })?
                 .solve_mat_in_place(&mut lost);
             correction.scaled_add(-noise, &narrowed.dot(&lost));
         }
@@ -193,7 +217,7 @@ impl QuadraticFit<'_> {
     /// The average over the strength of penalty `index`. `None` where it doesn't exist: the data
     /// say nothing about the coefficients that it restrains, or the likelihood is curved the wrong
     /// way along one of them, and without the penalty the quadratic has no mode.
-    fn averaged_over(&self, index: usize) -> Result<Option<StrengthAverage>, String> {
+    fn averaged_over(&self, index: usize) -> Result<Option<StrengthAverage>, LineError<String>> {
         let penalty = &self.penalties[index];
         let block = penalty.col_range.clone();
         let data: f64 = block.clone().map(|column| self.gram[[column, column]]).sum();
@@ -220,7 +244,9 @@ impl QuadraticFit<'_> {
         gam_linalg::matrix::symmetrize_in_place(&mut held);
         let (held, rotation) = held
             .eigh(Side::Lower)
-            .map_err(|error| format!("the penalized directions have no spectrum: {error}"))?;
+            .map_err(|error| {
+                LineError::Point(format!("the penalized directions have no spectrum: {error}"))
+            })?;
         if held.iter().any(|&held| !(held > 0.0)) {
             return Ok(None);
         }
@@ -247,7 +273,7 @@ impl QuadraticFit<'_> {
         }
         free /= &held;
         let own = Directions { held, free };
-        let shared = self.shared_directions(index, reference)?;
+        let shared = self.shared_directions(index, reference).map_err(LineError::Point)?;
 
         // What the penalty adds to the deviance. As a sum of positive terms it falls with `d` in
         // every digit, also where the fit leaves no noise.
@@ -266,6 +292,9 @@ impl QuadraticFit<'_> {
             let squared = d * d;
             let denominators = own.denominators(squared);
             let excess = squared / (&own.held * &denominators);
+            // The distance from the fit. In a fit without noise the coefficients are so many
+            // standard deviations from zero that the difference of two of them is all rounding.
+            let moved = (squared - fit_squared) / (&denominators * &fit_denominators);
             let penalized = penalized(&denominators);
             let (misfit, noise) = match self.noise {
                 NoiseVariance::Known(noise) => (penalized / (2.0 * noise), noise),
@@ -285,14 +314,13 @@ impl QuadraticFit<'_> {
                 - shared.denominators(squared).mapv(f64::ln).sum();
             LinePoint {
                 cost: misfit + 0.5 * volume - density.ln(),
-                mean: &excess * &pull,
+                mean: moved * &pull,
                 variance: excess * noise,
                 carried: noise,
             }
         };
         let line = Line::Half { scale: reference.sqrt().recip() };
-        let average = average_over_line(line, RESOLUTION, |d, _| Ok::<_, Infallible>(point(d)))
-            .map_err(|error| error.to_string())?;
+        let average = average_over_line(line, RESOLUTION, |d, _| Ok(point(d)))?;
 
         let noise: f64 = average.nodes.iter().map(|node| node.weight * node.point.carried).sum();
         let mut within = Array1::<f64>::zeros(fitted.len());
@@ -300,7 +328,7 @@ impl QuadraticFit<'_> {
             within.scaled_add(node.weight, &node.point.variance);
         }
         Ok(Some(StrengthAverage {
-            shift: directions.dot(&(&average.mean - &(&fitted * &pull))),
+            shift: directions.dot(&average.mean),
             noise,
             directions,
             images: forces / (&own.held * &fitted),

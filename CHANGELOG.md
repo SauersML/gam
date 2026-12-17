@@ -1,13 +1,11 @@
 ## Unreleased
 
-- **A survival fit whose rows all enter late no longer needs a single best fit.** The likelihood of
-  such rows has only differences of the cumulative hazard, and it often grows until the baseline
-  stops rising, at a level without limit. gam refused these tables: about half of 240 simulated
-  ones with 12 to 900 rows. The posterior is an ordinary one, and where the search finds no best
-  fit, `survival_likelihood="transformation"` now averages over the baseline's total rise and
-  reports the mean and the covariance of that average. Fits that already worked do not change.
-  Weibull fits and fits of several causes still need a best fit.
-
+- **Survival fits have a corrected AIC and can be ranked.** `compare_models` and `gam compare` refused
+  every Weibull or flexible-baseline fit with a smooth term: the fit "has no engine-level likelihood
+  family", so its covariance had no scale. It has one: the inverse Hessian of a full likelihood is the
+  covariance as it stands. With late entry the likelihood need not be concave; where the
+  smoothing parameters move the coefficients along negative curvature the score is absent, with that
+  reason, and the rest of the summary stays.
 - **`gam-geometry` no longer has a trust region.** Nothing in gam minimized over a manifold with it
   any more. `RiemannianTrustRegion`, `RiemannianObjective`, `TrustRegionTermination` and the
   methods of `RiemannianManifold` that served only them (`retract`, `retraction_is_second_order`,
@@ -400,7 +398,8 @@
 
   **Not covered:** fits too large for a dense covariance keep the first-order correction, and so
   does what a fit learns besides its smoothing parameters, such as a length scale or the shape of
-  a link.
+  a link. A fit whose average misses its precision keeps it too instead of being refused. Where the
+  intervals have only the first-order correction, the notes of the summary say so.
 
   What the 95 % band covers now, in simulations of 150 rows with Gaussian noise at three levels,
   each 1.4 times the one before:

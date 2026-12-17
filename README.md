@@ -24,8 +24,8 @@ Docs: <https://gamfit.readthedocs.io/>
 pip install "gamfit[pandas,plot]"
 ```
 
-Wheels cover Linux, macOS and Windows, so no Rust toolchain is needed. For the
-command line:
+Wheels cover Linux, macOS and Windows, so no Rust toolchain is needed, except on
+free-threaded Python, where `pip` builds from source. For the command line:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/SauersML/gam/main/install.sh | bash
