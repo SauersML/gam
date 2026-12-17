@@ -1554,6 +1554,9 @@ mod rail_face_limit_tests {
         let offset = Array1::<f64>::zeros(y.len());
         let config = binomial_config(false);
         let state = binomial_state(&y, &weights, &x, &offset, &config);
+        // The closed form is the limit of the Laplace criterion, which a search prices until
+        // it decides on the block correction at its optimum.
+        state.defer_block_correction_admission();
 
         let rho_0 = 9.0_f64;
         let rho = Array1::from(vec![rho_0]);

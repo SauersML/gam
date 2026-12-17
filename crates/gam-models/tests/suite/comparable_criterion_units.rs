@@ -203,7 +203,8 @@ fn a_constrained_fit_has_no_comparable_score_and_its_summary_says_why() {
 }
 
 /// Curved the way its shape forbids, a fit lies on the constraint; curved the way it asks for,
-/// it never meets it.
+/// it never meets it. The noise is a wave of eight periods over `z`. Six columns can't follow it;
+/// a basis that can bends back between its crests, and the constraint then holds it as well.
 #[test]
 fn the_summary_warns_of_narrow_intervals_only_where_a_constraint_holds_the_fit() {
     for (bend, held) in [(3.0, true), (-3.0, false)] {
@@ -212,7 +213,7 @@ fn the_summary_warns_of_narrow_intervals_only_where_a_constraint_holds_the_fit()
             let y = bend * (2.0 * z - 1.0).powi(2) + 0.02 * (12.9898 * i as f64).sin();
             [x, z, y, 1.0]
         });
-        let formula = "y ~ s(z, shape=concave)".to_string();
+        let formula = "y ~ s(z, k=6, shape=concave)".to_string();
         let payload = fit_formula_to_payload(formula, &encode(rows), &config("gaussian"))
             .expect("the constrained fit certifies");
         let summary = saved_model_summary(&FittedModel::from_payload(payload)).expect("summary");

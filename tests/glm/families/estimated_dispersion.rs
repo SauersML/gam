@@ -133,7 +133,10 @@ fn assert_errors_and_intervals(
     let prediction =
         predict_gam_posterior(at.clone(), offset.view(), &family, &fit.fit, Some(&bands), terms);
     let prediction = prediction.expect("a prediction");
-    let eta_error = prediction.credible.expect("a band").eta_standard_error;
+    let credible = prediction.credible.expect("a band");
+    // The averages are taken around the centre of the posterior, which its skewness moves off the mode.
+    let center = 0.5 * (&credible.eta_lower + &credible.eta_upper);
+    let eta_error = credible.eta_standard_error;
     let errors = informations.map(|matrix| inverse_form(&matrix, at).mapv(f64::sqrt));
     for (i, &error) in eta_error.iter().enumerate() {
         let [a, b] = [errors[0][i], errors[1][i]];
@@ -149,7 +152,7 @@ fn assert_errors_and_intervals(
     let [low, high] = [-z, z].map(|z| reference.cdf(z));
     let band = prediction.observation.expect("a band of new observations");
     let (lower, upper) = (band.lower, band.upper);
-    for (i, (eta, error)) in prediction.eta.iter().zip(&eta_error).enumerate() {
+    for (i, (eta, error)) in center.iter().zip(&eta_error).enumerate() {
         let (mean, variance) = moments(*eta, *error, inverse_link);
         let [zero, below, up_to] =
             [0.0, lower[i], upper[i]].map(|y| distribution(y, mean, variance));

@@ -158,10 +158,8 @@ mod tests {
     use super::*;
     use crate::linalg::PredictionCovarianceBackend;
     use crate::test_support::{input_of, mean_fit};
-    use gam_models::wiggle::monotone_wiggle_basis_with_derivative_order;
     use gam_problem::{ResponseFamily, StandardLink};
     use gam_solve::mixture_link::sas_link_state_from_raw;
-    use ndarray::s;
 
     #[test]
     fn the_plugin_mean_is_the_inverse_link_of_the_linear_predictor() {

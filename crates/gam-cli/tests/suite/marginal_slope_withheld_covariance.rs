@@ -66,10 +66,10 @@ fn a_marginal_slope_fit_without_its_covariance_is_saved_and_predicts() {
     assert!(error.contains("rows are tied"), "{error}");
     assert!(error.contains("no coefficient covariance"), "{error}");
 
-    // The posterior mean integrates over the lifted precision.
+    // The posterior mean integrates over the lifted precision. This class calls it `mean`.
     scratch.gam(&predict);
     let [mean, plugin] =
-        ["posterior_mean", "mean_plugin"].map(|name| scratch.column("predicted.csv", name));
+        ["mean", "mean_plugin"].map(|name| scratch.column("predicted.csv", name));
     assert_eq!(mean.len(), rows);
     assert!(mean.iter().chain(&plugin).all(|value| (0.0..=1.0).contains(value)));
     assert!(

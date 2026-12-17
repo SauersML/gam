@@ -790,20 +790,6 @@ impl OuterObjective for ReleasableSeed<'_> {
         self.inner.rollback_reactive_domain_waypoint()
     }
 
-    fn curvature_homotopy_entry(
-        &mut self,
-        rho: &Array1<f64>,
-    ) -> Option<Result<bool, EstimationError>> {
-        self.inner.curvature_homotopy_entry(rho)
-    }
-
-    fn accept_seed_without_outer_iterations(
-        &mut self,
-        rho: &Array1<f64>,
-    ) -> Result<Option<f64>, EstimationError> {
-        self.inner.accept_seed_without_outer_iterations(rho)
-    }
-
     fn terminal_eval_order(&self) -> Option<OuterEvalOrder> {
         self.inner.terminal_eval_order()
     }

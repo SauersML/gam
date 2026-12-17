@@ -33,7 +33,7 @@ fn a_fit_asked_of_the_solver_itself_is_the_formula_fit_784() {
     let headers = ["x", "g", "y"].map(str::to_string).to_vec();
     let data = encode_recordswith_inferred_schema(headers, rows).expect("encode the rows");
     let config = FitConfig {
-        family: Some("binomial-logit".to_string()),
+        family: Some("binomial(logit)".to_string()),
         ..FitConfig::default()
     };
     let FitResult::Standard(formula_fit) =

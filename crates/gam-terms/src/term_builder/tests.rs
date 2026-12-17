@@ -779,7 +779,8 @@ fn weighted_rows_start_the_loop_where_their_replication_does() {
 
 /// The growth loop compares a fit with one on the next level of its basis only if that contains
 /// the basis it has. Where it doesn't, the smooth keeps the small size it started with. Grids are
-/// the hard case, because many points are equally far from the centers chosen so far.
+/// the hard case, because many points are equally far from the centers chosen so far. Matérn and
+/// measure-jet smooths are not here: the loop leaves them at their default size.
 #[test]
 fn every_default_basis_is_contained_in_its_next_level() {
     use crate::smooth::{
@@ -828,7 +829,6 @@ fn every_default_basis_is_contained_in_its_next_level() {
             "s(x, z)",
             "s(x, z, by=g)",
             "duchon(x, z)",
-            "mjs(x, z)",
             "curv(x, z)",
             "sphere(lat, lon)",
             "sphere(lat, lon, method=harmonic)",
