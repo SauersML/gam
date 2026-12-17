@@ -1,14 +1,5 @@
 ## Unreleased
 
-- **A survival fit whose rows all enter late is an average over the baseline's total rise.** The
-  likelihood of such rows has only differences of the cumulative hazard, and it often grows until the
-  baseline stops rising, at a level without limit. gam refused such tables, although the posterior is
-  an ordinary one: 118 of 240 simulated tables with 12 to 900 rows, now 8. Every such one-cause fit
-  with `survival_likelihood="transformation"` now averages over the total rise and reports the mean
-  and the covariance of that average, so fits that already worked change a little too. They take 3.4
-  times as long in the median (never over 7 s in these tables), and the median error of their survival
-  curve is 0.0211, before 0.0206. Weibull fits and fits of several causes still need a best fit (#4593).
-
 <!--
 One line per change that a user can notice: what is different, not how it was done.
 Put it under Changed, Added or Fixed. Commit messages hold the rest.
@@ -71,6 +62,7 @@ posterior diagnostic.
 - Under log, log-log and complementary log-log links, a row that the data hardly determine has no posterior mean. `predict` gives NaN for it and warns; `mean_plugin` is still there ([#4648](https://github.com/SauersML/gam/issues/4648)).
 - Transformation-normal models predict the posterior mean, and place their knots at quantiles of the response.
 - A learned link never falls. It is fitted together with the coefficients.
+- Survival, marginal-slope, location-scale and multinomial fits have one solver instead of two. Where the coefficients have several optima it takes the lowest one, so coefficients and smoothing can differ from 0.1.277.
 - The smoothing of a binomial fit with a learned link is chosen by a corrected criterion, so these fits change.
 - `summary()` has one p-value for each smooth, and it does not depend on how the other smooths were shrunk. Interactions have one, and so do smooths without a second penalty.
 - Event-history fits take a third less time: 80 s instead of 120 s for 120 people with 704 events, on seven threads. The saved model is the same.
@@ -83,6 +75,8 @@ posterior diagnostic.
 - Don't compare `reml_score` or `raw_reml_score` with values from 0.1.277: fit the models you want to compare with the same version. `reml_score` now charges the coefficients that no penalty shrinks, such as the intercept or `linear(x, double_penalty=false)`, once; they were charged twice. The size of a default smooth is chosen by this score, so it can change too. Both scores of a Gaussian fit are now in the units of the response. The difference in `reml_score` between two models no longer changes with the units of the response or of an unpenalized covariate. The difference in `raw_reml_score` still does if the models leave a different number of coefficients unpenalized.
 - For a single-hazard survival fit, `raw_reml_score` in `model.summary()` is now the marginal likelihood criterion that the smoothing search minimizes. Until 0.1.277 it was the penalized negative log-likelihood, so values can't be compared across these versions. `reml_score` stays `None` for survival fits, and `reml_score_unavailable` gives the reason.
 - Fits with a `shape=` or a bound have no `reml_score`.
+- A fit at given smoothing strengths reports the complete criterion.
+- A default survival fit in which every row enters after time 0 is now averaged over the total rise of its baseline, so it changes a little. It takes about 3 times as long in the median, and never took over 7 s in 240 simulated tables with 12 to 900 rows.
 - A survival fit without smoothing is refused when it ends at a point whose Hessian is not positive definite. A column that repeats another does not cause that.
 - When a survival marginal-slope fit is refused because a limit without a time trend fits better, the message now says that the search found no optimum. It used to say that the data do not identify the time trend, which can be wrong.
 - Smooths with `bs="cr"`, cyclic smooths and `mjs(x, multiscale=true)` have a corrected second penalty, so their fits change.
@@ -108,6 +102,7 @@ posterior diagnostic.
 - `summary()` of a survival location-scale fit has p-values for its smooth terms.
 - `s(x, by=g)` grows its basis as `s(x)` does.
 - `bounded()` works without an intercept.
+- `linear(x, min=, max=)`, `nonnegative()`, `nonpositive()` and `s(x, shape=)` work in location-scale fits, in the mean and in the noise formula. `bounded()` and binomial fits with a noise formula still refuse them.
 - Rust: `gam::Model` fits, saves and loads every model that a formula describes.
 - `matern(x1, x2, x3)` fits past about 20,000 rows.
 
@@ -157,9 +152,11 @@ posterior diagnostic.
 - Additive models with many smooths, refused as "not stationary". A reported table with 921 rows is refused by 0.1.277 and now fits in 2.5 to 3.9 s.
 - Of 1,206 simulated additive models, 0.1.277 refused 38 and had not finished one after 1,069 s; now all are fitted. The longest fit takes 6 s; the longest that 0.1.277 finished took 491 s.
 - Negative-binomial smooths, refused with "did not certify a joint optimum". Of 300 simulated tables 0.1.277 refused 103 (89 of 150 with a surface `te(x, z)`, 14 of 150 with four smooths), now none is refused. Where both versions fit, the error is the same or slightly lower. `theta` is now estimated together with the smoothing, so its value can change.
+- Default survival fits in which every row enters after time 0. Of 240 simulated tables with 12 to 900 rows 0.1.277 refused 239; now 8 are refused.
 - Many survival models with delayed entry. Of 90 simulated tables in which all rows but one enter late, 0.1.277 fitted 32; now more are fitted. Small ones are still often refused.
 - Many survival marginal-slope models. The known problems name those that can still be refused.
 - Logit, Poisson, Tweedie, gamma and expectile fits that failed late in the search although they had a solution.
+- A fit whose coefficients left one basin for another was refused a few steps before the optimum ([#4592](https://github.com/SauersML/gam/issues/4592)).
 - `y ~ x + s(z)` with `x` of size 1e8, such as a position in base pairs. The slope of a plain `x` or `linear(x)` beside a smooth is the same in units from 1 to 1e8.
 - Slopes with a bound or a penalty on a covariate of any size: `linear(x, min=0)` with `x` of size 1e8, and `x + s(z)` with `x` of size 1e-8. Such a column is now scaled for the solve. The model stays the same.
 - `summary()` of a fit with a learned link, which could stop with "WPS PSD trace is negative beyond roundoff". The corrected AIC of these fits changes.
@@ -184,8 +181,9 @@ Refused, or no answer:
 - A binomial fit with a learned link can stop with the internal error "link-wiggle fit reached assembly without its joint [Mean, LinkWiggle] posterior covariance". We saw it with one `tps()` of 16 covariates on 4,800 rows, which 0.1.277 fits. A fixed link, such as `link="probit"`, avoids it ([#4638](https://github.com/SauersML/gam/issues/4638)).
 - A fit with a learned link can be refused when the best smoothing lies exactly where a monotonicity bound of the link starts to hold. We saw it on 1 of 29 tables, which 0.1.277 fits. A fixed link avoids it ([#2748](https://github.com/SauersML/gam/issues/2748)).
 - A fit with smooths or groups in `noise_formula` can be refused where 0.1.277 fits it. We saw it in one of 400 simulated tables of 200 rows. No way around it is known ([#4646](https://github.com/SauersML/gam/issues/4646)).
-- A default survival fit in which every row enters after time 0 is still often refused on small tables. Of 240 simulated tables with 12 to 900 rows 118 are refused, before 239; with 900 rows it is 5 of 48 ([#4593](https://github.com/SauersML/gam/issues/4593)).
+- A Weibull fit, or a fit of several causes, in which every row enters after time 0 can be refused ([#4593](https://github.com/SauersML/gam/issues/4593)).
 - A survival marginal-slope fit can be refused or run very long, also on ordinary data. On the code of the day before this release, of 11 simulated tables of 1,200 people 3 ended without a model, and one of 5,000 people did after 25 minutes ([#4644](https://github.com/SauersML/gam/issues/4644)). It also happens with few events ([#3209](https://github.com/SauersML/gam/issues/3209)), on one table with 195,780 rows and on one with 160 rows and two smooths.
+- A survival marginal-slope fit with the same smooth in both formulas can be refused although the data have a time trend. We saw it on 3 of 14 simulated tables that the solver before this one fits.
 - A smooth of a Poisson fit can come without a p-value, less often than in 0.1.277: in 400 simulated tables of 150 rows 8 to 30 times, before 11 to 56. The row in `summary()` gives the reason. `compare_models` can still compare the models with and without the smooth ([#4645](https://github.com/SauersML/gam/issues/4645)).
 
 Slow:
