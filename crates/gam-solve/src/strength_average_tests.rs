@@ -56,19 +56,23 @@ impl Example {
         Self::of(design, array![0.3, -0.9, 0.4, 0.1, 1.3, 0.2, 1.9, 0.8], penalties)
     }
 
-    /// Four groups of five rows beside a slope. The level takes up what the groups have in common,
-    /// so neither the data nor the slope's penalty sees that direction of theirs.
-    fn groups_beside_a_slope() -> Self {
+    /// Groups of five rows beside a slope. The level takes up what the groups have in common, so
+    /// neither the data nor the slope's penalty sees that direction of theirs.
+    fn groups_beside_a_slope(groups: usize) -> Self {
         let x = |row: usize| (1.7 * (row * row) as f64).sin();
-        let design = Array2::from_shape_fn((20, 6), |(row, column)| match column {
+        let design = Array2::from_shape_fn((5 * groups, 2 + groups), |(row, column)| match column {
             0 => 1.0,
             1 => x(row),
             _ => f64::from(u8::from(row / 5 == column - 2)),
         });
-        let y = Array1::from_shape_fn(20, |row| {
-            1.3 * x(row) + [0.4, -0.3, 0.2, -0.1][row / 5] + 0.5 * (2.3 * row as f64).cos()
+        let y = Array1::from_shape_fn(5 * groups, |row| {
+            let effect = 0.4 * (2.9 * (row / 5) as f64).cos();
+            1.3 * x(row) + effect + 0.5 * (2.3 * row as f64).cos()
         });
-        Self::of(design, y, vec![penalty(array![[1.0]], 1, 6), penalty(Array2::eye(4), 2, 6)])
+        Self::of(design, y, vec![
+            penalty(array![[1.0]], 1, 2 + groups),
+            penalty(Array2::eye(groups), 2, 2 + groups),
+        ])
     }
 
     /// The coefficients, `H⁻¹`, the penalized deviance, `ln|H| − ln|S|₊` and the degrees of
@@ -126,11 +130,15 @@ fn assert_close(actual: &Array2<f64>, expected: &Array2<f64>, tolerance: f64) {
 
 /// The average is the ratio of integrals it stands for. Here they are sums over a fine grid of
 /// `ln λ`, with every fit solved anew and the prior read as the slope of its degrees of freedom.
+/// Along the direction that the groups have in common, pull and curvature are rounding. Three sizes
+/// of groups are there because one alone can have a pull of exactly zero.
 #[test]
 fn the_average_is_the_integral_over_refits() {
     let examples = [
         (Example::new(), array![2.0, 0.6]),
-        (Example::groups_beside_a_slope(), array![0.3, 8.0]),
+        (Example::groups_beside_a_slope(3), array![0.3, 8.0]),
+        (Example::groups_beside_a_slope(4), array![0.3, 8.0]),
+        (Example::groups_beside_a_slope(5), array![0.3, 8.0]),
     ];
     for ((example, strengths), index) in examples.iter().flat_map(|case| [(case, 0), (case, 1)]) {
         let size = example.gram.nrows();
