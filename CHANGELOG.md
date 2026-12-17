@@ -195,10 +195,8 @@
 
 - **The standard fit was reviewed for wrong answers.** These results change:
   - *Shape constraints.* A constrained fit counts its degrees of freedom on the face where its
-    constraints bind. Its smoothing parameters, its dispersion and its `raw_reml_score` are those
-    of the fit without the constraints. `reml_score`, which compares models, is now `None` for
-    every fit under inequality constraints, and the summary says why. A Gamma, Beta or
-    Tweedie fit counted what a bound took out of it as noise. Smoothing-corrected predictions
+    constraints bind. `reml_score`, which compares models, is now `None` for
+    every fit under inequality constraints, and the summary says why. Smoothing-corrected predictions
     beside a parametric covariate used the solver's internal columns, and an improper posterior
     could be certified as proper when the curvature was above about 1e6. A Gaussian response of
     size 1e-7 lost its shape, and one of size 1e9 was refused: the fit now runs in the response's
@@ -443,7 +441,9 @@
 
   **Not covered:** fits too large for a dense covariance keep the first-order correction, and so
   does what a fit learns besides its smoothing parameters, such as a length scale or the shape of
-  a link. A fit whose average misses its precision keeps it too instead of being refused. Where the
+  a link. A fit whose average misses its precision keeps it too instead of being refused. So does a
+  fit with one predictor whose posterior draws meet a `shape=`, a `min=` or a `max=`: the average is
+  over fits without that constraint, and with it an interval could miss its own estimate. Where the
   intervals have only the first-order correction, the notes of the summary say so.
 
   What the 95 % band covers now, in simulations of 150 rows with Gaussian noise at three levels,
