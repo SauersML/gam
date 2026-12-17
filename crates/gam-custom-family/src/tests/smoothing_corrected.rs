@@ -67,6 +67,7 @@ impl Fixture {
             mode,
             gram: self.gram.clone(),
             response: self.response.clone(),
+            criterion_gram: None,
         };
         let outer = OuterOptimum {
             specs: &self.specs,
@@ -460,8 +461,12 @@ fn a_free_strength_beside_a_constraint_keeps_its_average() {
 /// `V_ψ = 1/2`: beside the reported covariance, the pair the fit publishes.
 fn constrained(center: f64) -> (Array2<f64>, SmoothingCorrected) {
     let (mode, geometry, reported) = nonnegative(&array![[2.0]], &array![center]);
-    let likelihood =
-        LikelihoodQuadratic { mode, gram: array![[2.0]], response: array![2.0 * center] };
+    let likelihood = LikelihoodQuadratic {
+        mode,
+        gram: array![[2.0]],
+        response: array![2.0 * center],
+        criterion_gram: None,
+    };
     let psi_scores = array![[1.0]];
     let outer = OuterOptimum {
         specs: &[],

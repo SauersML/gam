@@ -2248,6 +2248,26 @@ mod standard_payload_penalty_topology_tests {
                 .is_some_and(f64::is_finite),
             "the null-space Hessian log-determinant must be finite",
         );
+
+        // The corrected degrees of freedom take the curvature the criterion reads. The saved
+        // `H − S(λ)` also has the bending of the link in it, which can turn their sign.
+        let trace = fit
+            .artifacts
+            .criterion_correction_trace
+            .expect("a learned link records the trace of its criterion's curvature");
+        assert!(trace > 0.0, "a log-concave link has no negative curvature there: {trace}");
+        let gram = fit.saved_frame_weighted_gram().expect("the gauge of a learned link is square");
+        let observed = (gram.expect("the likelihood's curvature").as_ref()
+            * fit.smoothing_correction_first_order().expect("the smoothing correction"))
+        .sum();
+        assert!(
+            (observed - trace).abs() > 1e-6 * trace,
+            "the fixture's link bends, so the two curvatures differ: {observed} and {trace}",
+        );
+        let edf = gam_solve::inference::information_criteria::information_criteria(&fit, -1.0)
+            .expect("the criteria of a learned link")
+            .edf;
+        assert_eq!(edf.corrected, Some(edf.conditional + trace));
     }
 
     #[test]

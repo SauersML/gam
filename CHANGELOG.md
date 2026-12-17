@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **A learned length scale can grow as long as the data want it.** The search for the length of a
+  `matern()` smooth began at one of two short lengths and kept the limits that the smoothing
+  strengths have there. At long lengths these limits are wrong, and the search stopped at them: on
+  smooth surfaces with 400 rows it ended at a length near 3.5 where 8 to 32 is better. The limits now
+  hold for every length that is searched, and the start is chosen among three lengths, the third one
+  close to the limit of a long kernel (#2668).
 - **A convex smooth with many functions is no longer refused at the start.** `s(x, k=40,
   shape=convex)` failed on 4 of 20 simulated samples of 400 rows with "EP stopped contracting after 3
   sweeps". The iteration behind the evidence of a constrained fit had tried a shortcut, found no way
@@ -77,6 +83,15 @@
   Whether that happened could depend on the processor. The penalty is now summed in twice the
   precision; no tolerance changes.
 
+- **`summary()` works for every fit with a learned link.** Its corrected degrees of freedom need a
+  likelihood curvature that is never negative. They took the full one, with the part that comes from
+  the link's bending, and `summary()` stopped with "WPS PSD trace is negative beyond roundoff" where
+  that part won. They now take the curvature the criterion reads. The corrected AIC of these fits
+  changes; coefficients, standard errors and p-values do not.
+- **Intervals of a constrained fit with a curved link no longer stop at some rows.** The posterior of
+  such a row is a mixture of normals. Where the first of them had a weight that rounds to zero, the
+  variance of the mean was divided by it, and the prediction ended with "the posterior variance of
+  the mean at row … is not a number". Means were right, and no other interval changes beyond rounding.
 - **Latent survival models no longer condition on surviving the first instant.** A row without
   delayed entry enters at time 0. The latent and latent-binary models read that as an entry at 1e-9
   and conditioned on surviving until then, which costs nothing at ordinary shapes but most of the
