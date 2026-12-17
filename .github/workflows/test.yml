@@ -1,13 +1,11 @@
 name: Rust CI
 
-# Every Rust test of the workspace, once a day when the code changed. One job
-# builds a nextest archive, the shards run it without compiling, and `aggregate`
-# lists every compile and test failure in MASTER_FAILURES.md. Two more jobs cover
-# the Python tests python-contracts.yml does not run.
+# Every Rust test of the workspace, started by hand. One job builds a nextest
+# archive, the shards run it without compiling, and `aggregate` lists every
+# compile and test failure in MASTER_FAILURES.md. Two more jobs cover the Python
+# tests python-contracts.yml does not run.
 
 on:
-  schedule:
-    - cron: "0 1 * * *"
   workflow_dispatch:
     inputs:
       shards:
@@ -33,15 +31,7 @@ env:
   NEXTEST_SHARD_FILTERSET: "not test(python_rust_ffi_parity_gaussian)"
 
 jobs:
-  changed:
-    uses: ./.github/workflows/changed-code-gate.yml
-    permissions:
-      actions: read
-      contents: read
-
   setup:
-    needs: changed
-    if: needs.changed.outputs.run == 'true'
     name: Plan run shards
     runs-on: ubuntu-latest
     outputs:
@@ -59,8 +49,6 @@ jobs:
           echo "Planned ${N} parallel run shards."
 
   build:
-    needs: changed
-    if: needs.changed.outputs.run == 'true'
     name: Build & archive workspace tests
     runs-on: ubuntu-latest
     timeout-minutes: 330
@@ -267,8 +255,8 @@ jobs:
 
   pyffi-test:
     name: gam-pyffi unit tests
-    needs: [changed, build]
-    if: ${{ always() && needs.changed.outputs.run == 'true' }}
+    needs: build
+    if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -338,8 +326,8 @@ jobs:
       contents: write
       actions: read
     name: Aggregate failures (MASTER_FAILURES.md)
-    needs: [changed, setup, build, rust-test, pyffi-test, python-tests, python-populations]
-    if: ${{ always() && needs.changed.outputs.run == 'true' }}
+    needs: [setup, build, rust-test, pyffi-test, python-tests, python-populations]
+    if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout publisher
@@ -774,8 +762,6 @@ jobs:
             MASTER_FAILURES.md
 
   python-tests:
-    needs: changed
-    if: needs.changed.outputs.run == 'true'
     name: Python parity and CLI checks
     runs-on: ubuntu-latest
     steps:
@@ -838,7 +824,7 @@ jobs:
 
       # python-contracts.yml stops a test at 300 s and runs four at a time, which
       # ends tests in these files that finish on their own.
-      - name: Run the files the daily Python suite cuts short
+      - name: Run the files python-contracts.yml cuts short
         if: ${{ !cancelled() }}
         run: |
           python -m pytest \
@@ -862,8 +848,6 @@ jobs:
 
   # The tests python-contracts.yml deselects.
   python-populations:
-    needs: changed
-    if: needs.changed.outputs.run == 'true'
     name: Python slow tests
     runs-on: ubuntu-latest
     timeout-minutes: 300
