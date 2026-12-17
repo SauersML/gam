@@ -386,11 +386,16 @@ fn sizes_within(choices: &[Vec<ScoredSize>], allowance: f64) -> Vec<usize> {
     }
 }
 
+/// How many sizes in a row may be no better before a smooth's scores end. A wave can need a
+/// basis two steps up while the one between carries none of it.
+const SIZES_LOOKED_AHEAD: usize = 2;
+
 /// The sizes of a smooth with this `basis` up to the one it needs by the evidence of its working
 /// model. An open B-spline has every size up to `limit` scored
 /// ([`gam_terms::smooth::needed_internal_knots`]). For any other smooth with one shape penalty
-/// `larger` gives the next size, and the first one that is no better ends the chain. That is the
-/// comparison a refit would make, without the refit. `None` for a smooth that has no score.
+/// `larger` gives the next size, until [`SIZES_LOOKED_AHEAD`] in a row are no better than the best
+/// one before them. Only sizes better than all smaller ones are choices. `None` for a smooth that
+/// has no score.
 fn needed_sizes(
     basis: &gam_terms::smooth::SmoothBasisSpec,
     data: &Dataset,
@@ -411,23 +416,27 @@ fn needed_sizes(
     };
     let mut scored: Vec<(AdaptiveResolution, gam_terms::smooth::SmoothScore)> = Vec::new();
     let mut next = Some(current).filter(|size| size.scalar().is_some());
-    while let Some(size) = next {
+    let mut no_better = 0;
+    while let Some(size) = next.filter(|_| no_better < SIZES_LOOKED_AHEAD) {
         let score = match alone(&size) {
             Some(design) => gam_terms::smooth::smooth_score(&design, working)?,
             None => None,
         };
         let Some(score) = score else {
             // Nothing is known of the next size yet, so a refit has to say.
-            if scored.len() == 1 {
+            if scored.len() == 1 && no_better == 0 {
                 scored.clear();
             }
             break;
         };
-        if scored.last().is_some_and(|(_, last)| score.value >= last.value - score.resolution) {
-            break;
-        }
         next = if score.met { None } else { larger(&size) };
-        scored.push((size, score));
+        let best = scored.last().map(|(_, best)| best.value - score.resolution);
+        if best.is_none_or(|best| score.value < best) {
+            scored.push((size, score));
+            no_better = 0;
+        } else {
+            no_better += 1;
+        }
     }
     let Some((needed, edf)) = scored.last().map(|(_, last)| (last.value, scored[0].1.edf)) else {
         return Ok(None);
