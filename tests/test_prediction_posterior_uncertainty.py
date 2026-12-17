@@ -259,7 +259,7 @@ def test_eta_and_mean_bands_cover_the_truth_at_the_nominal_rate(family: str) -> 
     mu_true = _INVERSE_LINK[family](eta_true)
     eta_hits = []
     mu_hits = []
-    for seed in range(40):
+    for seed in range(200):
         model = gamfit.fit(_simulate(family, seed=1000 + seed), "y ~ s(x, k=10)", family=family)
         out = _predict(model, {"x": grid_x})
         eta = out["linear_predictor_plugin"].astype(float)
@@ -271,8 +271,8 @@ def test_eta_and_mean_bands_cover_the_truth_at_the_nominal_rate(family: str) -> 
     eta_coverage = float(np.mean(eta_hits))
     mu_coverage = float(np.mean(mu_hits))
     # Across-the-function Bayesian coverage (Nychka 1988) averages to the
-    # nominal level; 40 fits × 40 correlated grid points resolve it to a few
-    # percent.
+    # nominal level. The points of one fit are correlated: binomial coverage
+    # varies by 0.14 to 0.17 from fit to fit, so 200 fits resolve it to about 0.01.
     assert abs(eta_coverage - _LEVEL) <= 0.04, eta_coverage
     assert abs(mu_coverage - _LEVEL) <= 0.04, mu_coverage
 
