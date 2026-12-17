@@ -124,6 +124,8 @@ use orthant_rule::{OrthantRule, holding_walls, truncated_moments};
 mod projection;
 pub use projection::ConstrainedProjectionLaw;
 mod cone_laplace;
+#[cfg(test)]
+mod nearest_curve;
 mod normal_lift;
 pub use cone_laplace::{
     ConeLaplace, ConeLaplaceFirstOrder, ConeLaplaceMotion, ConeLaplacePairMotion, ConeLaplaceRefusal,
