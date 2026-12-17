@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **The check for level stretches of the criterion takes fewer trials.** Before a fit is certified,
+  gam follows the criterion along every smoothing parameter that shows no minimum. It now reads from
+  the terms each slope is the sum of how far no slope can show, and leaves out the way beyond a limit
+  the parameter has practically reached. With an earlier form of this change a binary fit with two
+  flexible blocks on 6,000 rows took 248 s instead of 1,284, with the same predictions (one run each).
 - **A smooth keeps its straight line where its rows leave a gap.** In `s(x, by=g)`, a level whose rows
   cover only part of `x` lost the functions that none of its rows reach, and with them the straight
   line. Beyond its rows its curve then ran flat. In 12 simulated fits of a line that rises by 2, with
@@ -162,7 +167,8 @@
 
 - **A split-conformal band is centred on the point it is published with.** Under a curved link it was
   built around the plug-in mean while the table reported the posterior mean. Its scale now reads each
-  row's prior weight, and it also applies to residual-cascade models. A full-conformal set outside the
+  row's prior weight, so a weighted model needs its weight column in the calibration rows and in the
+  new ones. It also applies to residual-cascade models. A full-conformal set outside the
   training range is built on the same clipped covariates as its point.
 
 - **Full-conformal sets of Poisson fits end, and binomial fits with several strengths certify.** A
