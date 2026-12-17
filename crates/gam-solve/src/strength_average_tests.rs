@@ -90,7 +90,7 @@ impl Example {
 
     fn law(&self, strengths: &Array1<f64>, average: &StrengthAverage) -> (Array1<f64>, Array2<f64>) {
         let (beta, inverse, ..) = self.at(strengths);
-        let spread = &average.between + &Array2::from_diag(&average.change());
+        let spread = average.between.dot(&average.between.t()) + Array2::from_diag(&average.change());
         let change = average.directions.dot(&spread).dot(&average.directions.t());
         (beta + &average.shift, inverse * average.noise + change)
     }
@@ -255,7 +255,7 @@ fn one_strength_gets_its_average() {
             let gap = (image - average.images[[row, column]]).abs();
             assert!(gap <= 1e-9 * images.column(column).mapv(f64::abs).sum(), "{images}");
         }
-        let spread = &average.between + &Array2::from_diag(&average.change());
+        let spread = average.between.dot(&average.between.t()) + Array2::from_diag(&average.change());
         let shift = average.shift.view().insert_axis(Axis(1));
         let law = &inverse * average.noise
             + average.directions.dot(&spread).dot(&average.directions.t())
@@ -269,7 +269,10 @@ fn one_strength_gets_its_average() {
         }
         .smoothing_correction(&inverse, &array![[0.5]])
         .expect("a correction");
-        assert_close(&(inverse * 0.4 + correction), &law, 1e-8);
+        assert_close(&(&inverse * 0.4 + &correction.matrix), &law, 1e-8);
+        let (values, vectors) = inverse.eigh(Side::Lower).expect("a symmetric matrix");
+        let root = correction.covariance_root(&(vectors * &values.mapv(f64::sqrt)));
+        assert_close(&root.dot(&root.t()), &law, 1e-8);
     }
     assert!(narrowed > 0, "no strength narrowed a direction");
 }
@@ -294,12 +297,14 @@ fn many_strengths_on_the_same_directions_leave_a_positive_variance() {
     let mut added = inverse.clone();
     for index in 0..6 {
         let average = fit.averaged_over(index).expect("no failure").expect("an average");
-        let spread = &average.between + &Array2::from_diag(&average.change());
+        let spread = average.between.dot(&average.between.t()) + Array2::from_diag(&average.change());
         added += &average.directions.dot(&spread).dot(&average.directions.t());
     }
     assert!(added[[1, 1]] < 0.0, "a plain sum is positive too: {added}");
     let correction = fit.smoothing_correction(&inverse, &Array2::eye(6)).expect("a correction");
-    let covariance = inverse + correction;
+    let root = correction.covariance_root(&inverse.mapv(f64::sqrt));
+    let covariance = inverse + correction.matrix;
+    assert_close(&root.dot(&root.t()), &covariance, 1e-12);
     let (variances, _) = covariance.eigh(Side::Lower).expect("a symmetric matrix");
     assert!(variances[0] > 0.01, "{covariance}");
 }
@@ -321,7 +326,7 @@ fn the_covariance_of_averaged_parameters_does_not_matter() {
     };
     let trade = array![[1e4, -9999.0], [-9999.0, 1e4]];
     let [without, with] = [Array2::zeros((2, 2)), trade]
-        .map(|rho_covariance| fit.smoothing_correction(&inverse, &rho_covariance).expect("a correction"));
+        .map(|rho_covariance| fit.smoothing_correction(&inverse, &rho_covariance).expect("a correction").matrix);
     assert_eq!(without, with);
 }
 
@@ -350,7 +355,8 @@ fn data_without_noise_leave_nothing_to_average() {
         noise: NoiseVariance::Known(1.0),
     }
     .smoothing_correction(&inverse, &Array2::zeros((2, 2)))
-    .expect("the lines have an average");
+    .expect("the lines have an average")
+    .matrix;
     assert_close(&(&inverse + &correction), &inverse, 1e-9);
 }
 
@@ -372,6 +378,7 @@ fn a_penalty_that_restrains_nothing_changes_nothing() {
         }
         .smoothing_correction(&inverse, &rho_covariance.slice(s![..count, ..count]).to_owned())
         .expect("a correction")
+        .matrix
             + &inverse * 0.4
     };
     let without = corrected(&example);
@@ -415,7 +422,7 @@ fn a_likelihood_without_a_mode_of_its_own_keeps_the_first_order_part() {
     };
     assert!(fit.averaged_over(0).expect("no failure").is_none());
     let inverse = Array2::from_diag(&array![1.0 / 3.0, 1.0 / 7.0, 1.0 / 1.8]);
-    let correction = fit.smoothing_correction(&inverse, &array![[0.7]]).expect("a correction");
+    let correction = fit.smoothing_correction(&inverse, &array![[0.7]]).expect("a correction").matrix;
     let gap = 1e-5;
     let slope = (mode(strength.ln() + gap) - mode(strength.ln() - gap)) / (2.0 * gap);
     for ((row, column), actual) in correction.indexed_iter() {

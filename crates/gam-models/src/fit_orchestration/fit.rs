@@ -2762,6 +2762,7 @@ fn survival_unified_fit_result(
                                 noise: gam_solve::strength_average::NoiseVariance::Known(1.0),
                             }
                             .averaged_correction(&ambient_conditional, &inverted.inverse())
+                            .map(|averaged| averaged.map(|averaged| averaged.matrix))
                         };
                         let averaged = match constrained_posterior.as_ref() {
                             Some(law) => law.averaged_correction(&ambient_conditional, average),
