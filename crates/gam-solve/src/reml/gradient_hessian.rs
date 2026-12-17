@@ -2105,13 +2105,8 @@ impl<'a> RemlState<'a> {
         };
         let xtwy = self.x.transpose_vector_multiply(&wz);
         let reference = self.gaussian_reference_fit(&xtwx, &xtwy)?;
-        let cache = Arc::new(crate::pirls::GaussianFixedCache {
-            xtwx_orig: xtwx,
-            xtwy_orig: xtwy,
-            reference,
-            row_root: std::sync::OnceLock::new(),
-            xtwx_sparse_orig,
-        });
+        let cache =
+            Arc::new(crate::pirls::GaussianFixedCache::new(xtwx, xtwy, reference, xtwx_sparse_orig));
         log::debug!(
             "[gaussian-fixed-cache] built p={} n={} in {:.3} ms",
             self.p,
