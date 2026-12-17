@@ -658,6 +658,9 @@ pub struct ConstrainedPosteriorGeometry {
     pub constraints: LinearInequalityConstraints,
     /// Feasible optimizer solution; never a substitute for a declined posterior mean.
     pub mode: Array1<f64>,
+    /// The rows of `constraints` that hold `mode`, found in the units of the solve, whose
+    /// tolerance decides it. In the units of a covariate a free coefficient can be below it.
+    binding_rows: Vec<usize>,
     unconstrained_center: Option<Array1<f64>>,
     /// Present only when `moment_status` is `Available`; `None` then means the
     /// constraint is invisible at f64 resolution.
@@ -688,6 +691,27 @@ impl ConstrainedPosteriorGeometry {
         self.coefficient_unit
     }
 
+    /// The rows that `mode` binds. One of another length is left to
+    /// [`Self::validate_for_dimension`].
+    fn rows_binding(constraints: &LinearInequalityConstraints, mode: &Array1<f64>) -> Vec<usize> {
+        crate::active_set::active_face(mode, constraints)
+            .map_or_else(Vec::new, |face| face.active_idx)
+    }
+
+    /// The constraints that hold the mode, each row of norm one, and their bounds.
+    pub(crate) fn binding(&self) -> (Array2<f64>, Array1<f64>) {
+        let mut rows = self.constraints.a.select(Axis(0), &self.binding_rows);
+        let mut bounds = self.constraints.b.select(Axis(0), &self.binding_rows);
+        for (mut row, bound) in rows.outer_iter_mut().zip(&mut bounds) {
+            let norm = row.dot(&row).sqrt();
+            if norm > 0.0 {
+                row /= norm;
+                *bound /= norm;
+            }
+        }
+        (rows, bounds)
+    }
+
     /// The violation of a unit-norm constraint row the solver accepts as feasible.
     pub fn feasibility_tolerance(&self) -> f64 {
         crate::active_set::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL * self.coefficient_unit
@@ -700,6 +724,7 @@ impl ConstrainedPosteriorGeometry {
         correction: Option<ConstrainedPosteriorCorrection>,
     ) -> Self {
         Self {
+            binding_rows: Self::rows_binding(&constraints, &mode),
             constraints,
             mode,
             unconstrained_center: Some(unconstrained_center),
@@ -716,6 +741,7 @@ impl ConstrainedPosteriorGeometry {
         decline: ConePosteriorMomentDecline,
     ) -> Self {
         Self {
+            binding_rows: Self::rows_binding(&constraints, &mode),
             constraints,
             mode,
             unconstrained_center: None,
@@ -736,6 +762,7 @@ impl ConstrainedPosteriorGeometry {
         approximation: BoundaryModeApproximation,
     ) -> Self {
         Self {
+            binding_rows: Self::rows_binding(&constraints, &mode),
             constraints,
             mode,
             unconstrained_center: None,
@@ -943,9 +970,8 @@ impl ConstrainedPosteriorGeometry {
             self.constraints.a.columns().into_iter().map(acts_on).collect();
         let (touched, others): (Vec<usize>, Vec<usize>) =
             (0..constrained.len()).partition(|&column| constrained[column]);
-        let face = crate::active_set::active_face(&self.mode, &self.constraints)
-            .ok_or("the constraints and their mode have different lengths")?;
-        let along = crate::active_set::free_basis_of_rows(&face.a_active.select(Axis(1), &touched))
+        let (binding, _) = self.binding();
+        let along = crate::active_set::free_basis_of_rows(&binding.select(Axis(1), &touched))
             .map_err(|error| error.to_string())?
             .unwrap_or_else(|| Array2::eye(touched.len()));
         let moving = along.ncols();
@@ -986,6 +1012,13 @@ impl ConstrainedPosteriorGeometry {
             return Err(format!(
                 "constrained posterior mode has length {}, expected {dimension}",
                 self.mode.len(),
+            ));
+        }
+        if self.binding_rows.iter().any(|&row| row >= self.constraints.a.nrows()) {
+            return Err(format!(
+                "constrained posterior names binding rows {:?} of {} inequalities",
+                self.binding_rows,
+                self.constraints.a.nrows()
             ));
         }
         if self
@@ -1874,15 +1907,12 @@ mod tests {
             constrained_posterior_correction_from_covariance(&covariance, &center, &constraints)
                 .expect("correction")
                 .expect("active half-space");
-        let geometry = ConstrainedPosteriorGeometry {
+        let geometry = ConstrainedPosteriorGeometry::with_moments(
             constraints,
-            mode: array![0.0],
-            unconstrained_center: Some(center),
-            correction: Some(correction),
-            moment_status: ConstrainedPosteriorMomentStatus::Available,
-            mode_log_likelihood: None,
-            coefficient_unit: 1.0,
-        };
+            array![0.0],
+            center,
+            Some(correction),
+        );
         let (lower, upper) = equal_tailed_interval(
             &covariance,
             &geometry,
@@ -1938,15 +1968,12 @@ mod tests {
             assert!(tolerance <= negligible_probability(), "centre {center_value}");
             let posterior_variance = 1.0
                 - correction.as_ref().map_or(0.0, |cut| cut.removed_variance_diagonal()[0]);
-            let geometry = ConstrainedPosteriorGeometry {
-                constraints: constraints.clone(),
-                mode: array![center_value.max(0.0)],
-                unconstrained_center: Some(center),
+            let geometry = ConstrainedPosteriorGeometry::with_moments(
+                constraints.clone(),
+                array![center_value.max(0.0)],
+                center,
                 correction,
-                moment_status: ConstrainedPosteriorMomentStatus::Available,
-                mode_log_likelihood: None,
-                coefficient_unit: 1.0,
-            };
+            );
             let (lower, upper) = equal_tailed_interval(
                 &covariance,
                 &geometry,
@@ -2027,15 +2054,12 @@ mod tests {
             2,
             "both walls must be retained for a two-dimensional face"
         );
-        let geometry = ConstrainedPosteriorGeometry {
-            constraints: constraints.clone(),
-            mode: array![-0.05, -0.05, 0.1],
-            unconstrained_center: Some(center.clone()),
-            correction: Some(correction),
-            moment_status: ConstrainedPosteriorMomentStatus::Available,
-            mode_log_likelihood: None,
-            coefficient_unit: 1.0,
-        };
+        let geometry = ConstrainedPosteriorGeometry::with_moments(
+            constraints.clone(),
+            array![-0.05, -0.05, 0.1],
+            center.clone(),
+            Some(correction),
+        );
         let contrasts = array![
             [1.0, 0.0, 0.0],
             [0.0, 1.0, 0.0],
@@ -3258,15 +3282,12 @@ mod tests {
         )
         .expect("correction")
         .expect("active");
-        let geometry = ConstrainedPosteriorGeometry {
+        let geometry = ConstrainedPosteriorGeometry::with_moments(
             constraints,
-            mode: array![0.6, 0.0],
-            unconstrained_center: Some(centre),
-            correction: Some(correction),
-            moment_status: ConstrainedPosteriorMomentStatus::Available,
-            mode_log_likelihood: None,
-            coefficient_unit: 1.0,
-        };
+            array![0.6, 0.0],
+            centre,
+            Some(correction),
+        );
         let (low, high) = equal_tailed_interval(
             &covariance,
             &geometry,

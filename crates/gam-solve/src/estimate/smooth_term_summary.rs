@@ -14,7 +14,6 @@
 //! quantity comes from the fit, also whether the scale was estimated and the residual it is then
 //! tested against (`FitArtifacts::working_model`, #3832).
 
-use crate::active_set::active_face;
 use crate::constrained_posterior::ConstrainedPosteriorGeometry;
 use crate::estimate::summary::{
     PValueUnavailable, SmoothTermSummary, compute_continuous_smoothness_order,
@@ -219,13 +218,10 @@ struct Face {
 impl Face {
     /// `None` where the mode binds no constraint.
     fn of(posterior: &ConstrainedPosteriorGeometry) -> Result<Option<Self>, PValueUnavailable> {
-        let face = active_face(&posterior.mode, &posterior.constraints).ok_or(UNAVAILABLE)?;
-        let active = face.active_idx;
-        if active.is_empty() {
+        let (rows, bounds) = posterior.binding();
+        if bounds.is_empty() {
             return Ok(None);
         }
-        let rows = posterior.constraints.a.select(Axis(0), &active);
-        let bounds = posterior.constraints.b.select(Axis(0), &active);
         let (directions, _) = rrqr_nullspace_basis(&rows.t()).map_err(|_| UNAVAILABLE)?;
         let origin = bounds
             .iter()
