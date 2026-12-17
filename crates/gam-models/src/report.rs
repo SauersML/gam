@@ -190,10 +190,15 @@ impl CriterionStationarityRow {
     }
 }
 
+/// What a summary or report adds to a certificate that states no error of its criterion, so that
+/// nobody reads the error as checked.
+pub const CRITERION_ERROR_NOT_STATED: &str =
+    "the error of the smoothing criterion is not stated";
+
 /// Optimality certificate row (#934, post-FD-purge): the fit's analytic KKT
 /// self-audit at the returned optimum, plus curvature-definiteness and λ-rail
-/// facts. `stationary` / `clean` are precomputed verdicts so the renderer never
-/// re-derives policy.
+/// facts. `stationary` / `unsound` / `clean` are precomputed verdicts so the
+/// renderer never re-derives policy.
 pub struct CriterionCertificateRow {
     pub stationarity: CriterionStationarityRow,
     pub hessian_psd: Option<bool>,
@@ -205,8 +210,10 @@ pub struct CriterionCertificateRow {
     /// box it met, and since #2462 the margin is per-coordinate.
     pub railed_facts: Vec<(usize, f64, f64, f64, f64)>,
     pub stationary: bool,
-    /// The criterion's error, where it is too large to place the smoothing parameters.
-    pub unsound_criterion_error: Option<f64>,
+    /// How far rounding can have moved the criterion's value, where the search states it.
+    pub criterion_error: Option<f64>,
+    /// Whether that error is too large to place the smoothing parameters.
+    pub unsound: bool,
     pub clean: bool,
 }
 
@@ -541,15 +548,12 @@ pub fn render_html(input: &ReportInput) -> Result<String, String> {
         },
     ));
     summary_pairs.push(("Outer Iterations", format!("{}", input.iterations)));
-    let unsound = input
-        .criterion_certificate
-        .as_ref()
-        .and_then(|cert| cert.unsound_criterion_error);
+    let unsound = input.criterion_certificate.as_ref().is_some_and(|cert| cert.unsound);
     summary_pairs.push((
         "Convergence",
         format!(
             "<span class=\"{}\">{}</span>",
-            if unsound.is_some() { "conv-warn" } else { "conv-ok" },
+            if unsound { "conv-warn" } else { "conv-ok" },
             esc(&input.convergence_status)
         ),
     ));
@@ -560,7 +564,7 @@ pub fn render_html(input: &ReportInput) -> Result<String, String> {
     // optimum. A stationarity flag here names the broken criterion the moment
     // it is introduced, so surface it loudly.
     if let Some(cert) = &input.criterion_certificate {
-        let cert_value = if cert.clean {
+        let mut cert_value = if cert.clean {
             format!(
                 "<span class=\"conv-ok\">stationary</span> ({})",
                 cert.stationarity.rendered_metrics(true)
@@ -573,7 +577,7 @@ pub fn render_html(input: &ReportInput) -> Result<String, String> {
                     cert.stationarity.rendered_metrics(false)
                 ));
             }
-            if let Some(error) = unsound {
+            if let (true, Some(error)) = (cert.unsound, cert.criterion_error) {
                 flags.push(format!(
                     "smoothing criterion known only to \u{B1}{}",
                     format_significant(error)
@@ -608,6 +612,10 @@ pub fn render_html(input: &ReportInput) -> Result<String, String> {
                 esc(&flags.join("; "))
             )
         };
+        if cert.criterion_error.is_none() {
+            cert_value.push_str("; ");
+            cert_value.push_str(CRITERION_ERROR_NOT_STATED);
+        }
         summary_pairs.push(("Optimality Certificate", cert_value));
     }
 
@@ -1570,7 +1578,8 @@ mod tests {
             lambdas_railed: vec![3],
             railed_facts: vec![(3, 29.994, -30.0, 30.0, 0.5)],
             stationary: true,
-            unsound_criterion_error: None,
+            criterion_error: Some(1.0e-9),
+            unsound: false,
             clean: false,
         });
         let html = render_html(&input).unwrap();
@@ -1600,7 +1609,8 @@ mod tests {
             lambdas_railed: Vec::new(),
             railed_facts: Vec::new(),
             stationary: true,
-            unsound_criterion_error: None,
+            criterion_error: Some(1.0e-9),
+            unsound: false,
             clean: true,
         });
         let html = render_html(&input).unwrap();
@@ -1623,7 +1633,8 @@ mod tests {
             lambdas_railed: Vec::new(),
             railed_facts: Vec::new(),
             stationary: true,
-            unsound_criterion_error: None,
+            criterion_error: Some(1.0e-9),
+            unsound: false,
             clean: true,
         });
         let html = render_html(&input).unwrap();

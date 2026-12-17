@@ -94,14 +94,15 @@ class Summary:
     convergence : dict or None
         How the fit ended. ``certified`` says that the optimizer reached a stationary point
         and that rounding leaves the smoothing criterion known to 0.5 or better there. If it is
-        ``False``, the smoothing parameters may be off, and the fit raised a warning. It says
-        nothing about the basis, the family or confounding. ``inner_status``,
+        ``False``, the smoothing parameters may be off, and the fit raised a warning. Where
+        ``criterion_error`` is ``None``, that error was not checked. ``certified`` says nothing
+        about the basis, the family or confounding. ``inner_status``,
         ``outer_iterations``, ``inner_iterations``, ``outer_cost_evals`` and
         ``inner_pirls_solves`` describe the work done. ``outer`` is ``None`` when there was no
         smoothing parameter to choose. Otherwise it has ``kind``, ``gradient_norm``,
         ``projected_gradient_norm``, the ``stationarity_bound`` that this norm was compared
         with, the ``criterion_error`` that rounding leaves in the smoothing criterion (``None``
-        if it was not measured), ``hessian_psd`` and ``lambdas_railed``.
+        if the search states none), ``hessian_psd`` and ``lambdas_railed``.
     group_metadata : dict or None
         The mapping given to the fit in ``config={"group_metadata": ...}``.
     deployment_extensions : list of dict

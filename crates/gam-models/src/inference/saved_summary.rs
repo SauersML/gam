@@ -1360,7 +1360,8 @@ pub struct SummaryConvergence {
     /// Whether the smoothing parameters are certified. A returned fit always passed
     /// the mint gate, but the gate admits a point at the criterion's own error.
     /// Where that error ([`SummaryOuterCertificate::criterion_error`]) is above one
-    /// half, the fit is returned and this is `false`.
+    /// half, the fit is returned and this is `false`. Where none is stated, this
+    /// rests on the stationarity equation alone.
     pub certified: bool,
     /// Terminal status of the certified inner P-IRLS solve.
     pub inner_status: String,
@@ -1454,7 +1455,7 @@ pub struct SummaryOuterCertificate {
     /// Bound the projected residual had to clear.
     pub stationarity_bound: f64,
     /// How far rounding can have moved the criterion's value at the optimum. `None`
-    /// when the solver measured no such error.
+    /// when the search states no such error, as the fixed-point search does not.
     pub criterion_error: Option<f64>,
     /// Whether the final outer Hessian was positive semidefinite. `None` when
     /// the solver tracked no final Hessian.
@@ -1529,7 +1530,7 @@ pub fn saved_model_report_input(
         ),
     ];
     notes.extend(fit.convergence_evidence().unsound_criterion_note());
-    let criterion_certificate = fit.artifacts.criterion_certificate.as_ref().map(|cert| {
+    let criterion_certificate = fit.convergence_evidence().outer_certificate().map(|cert| {
         use gam_solve::model_types::OuterStationarityCertificate;
         let stationarity = match &cert.stationarity {
             OuterStationarityCertificate::AnalyticGradient {
@@ -1588,7 +1589,8 @@ pub fn saved_model_report_input(
                 .map(|fact| (fact.index, fact.theta, fact.lower, fact.upper, fact.margin))
                 .collect(),
             stationary: cert.is_stationary(),
-            unsound_criterion_error: cert.unsound_criterion_error(),
+            criterion_error: cert.value_band,
+            unsound: cert.unsound_criterion_error().is_some(),
             clean: cert.is_clean(),
         }
     });
