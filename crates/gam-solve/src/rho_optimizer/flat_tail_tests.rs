@@ -359,7 +359,8 @@ fn the_terms_of_a_slope_spare_the_trials_that_cannot_show_one() {
 
 /// Only what cannot show anything is left out: the way out of an end whose terms are small, and
 /// neither way where another penalty holds half of the rank, where terms of 0.1 cancel to a slope
-/// of zero, or where the criterion falls outwards by more than the band.
+/// of zero, also inside the log determinant, or where the criterion falls outwards by more than
+/// the band.
 #[test]
 fn a_way_is_left_out_only_where_nothing_can_show() {
     let (level, room) = (1.0e-4, 20.0);
@@ -373,6 +374,9 @@ fn a_way_is_left_out_only_where_nothing_can_show() {
     let cancelling = terms(0, 1.0, 0.1, -0.1);
     assert_eq!(left_out(cancelling), [false, false]);
     assert_eq!(slope_size(&cancelling, 0.0), 0.2);
+    let moving = RhoGradientParts { mode_response_logdet_h: 0.1, ..terms(0, 1.0, 0.0, 0.0) };
+    assert_eq!(left_out(moving), [false, false]);
+    assert_eq!(slope_size(&moving, 0.0), 0.2);
     assert_eq!(left_out(terms(0, 0.5, 1.0e-14, -2.0e-14)), [true, true]);
 }
 

@@ -1318,8 +1318,9 @@ pub(crate) fn reml_laml_evaluate(
             (None, DriftDerivResult::Dense(matrix)) => hop.trace_logdet_h_k(matrix, None),
             (None, DriftDerivResult::Operator(op)) => hop.trace_logdet_operator(op.as_ref()),
         };
-    // The drift split is audit-only. The parts themselves are also published to
-    // an armed certificate capture (#2954). Both flags are read HERE, on the
+    // The frozen half of the drift is audit-only. The parts themselves, with the
+    // mode's half, are also published to an armed certificate capture (#2954), which
+    // takes that half from the batch above where it was formed. Both flags are read HERE, on the
     // calling thread: the map below runs on pool threads, where a thread-local
     // reads disarmed.
     let capture_drift_split = crate::estimate::outer_eval_capture::rho_outer_audit_enabled();
@@ -1471,16 +1472,19 @@ pub(crate) fn reml_laml_evaluate(
             // half owns it. The frozen half is additionally a SIGN CHECK that
             // needs no oracle: `tr(K · λ_k S_k)` with `K` and `S_k` both PSD
             // cannot be negative.
-            let (part_frozen_logdet_h, part_mode_response_logdet_h) =
-                if capture_drift_split && incl_logdet_h {
-                    let frozen = penalty_total_drift_result(coord, curvature_lambdas[idx], None);
-                    let mode_response = rho_corrections[idx]
-                        .as_ref()
-                        .map_or(0.0, |drift| trace_logdet_drift(drift));
-                    (0.5 * trace_logdet_drift(&frozen), 0.5 * mode_response)
-                } else {
-                    (0.0, 0.0)
-                };
+            let part_frozen_logdet_h = if capture_drift_split && incl_logdet_h {
+                let frozen = penalty_total_drift_result(coord, curvature_lambdas[idx], None);
+                0.5 * trace_logdet_drift(&frozen)
+            } else {
+                0.0
+            };
+            let part_mode_response_logdet_h = if capture_rho_parts && incl_logdet_h {
+                let batched = rho_operator_correction_traces.as_ref().and_then(|traces| traces[idx]);
+                let alone = || rho_corrections[idx].as_ref().map(|drift| trace_logdet_drift(drift));
+                0.5 * batched.or_else(alone).unwrap_or(0.0)
+            } else {
+                0.0
+            };
             let block_quadratic = if capture_rho_parts && idx < penalty_quad_atom.lambdas.len() {
                 penalty_quad_atom.block_quadratics[idx]
             } else {

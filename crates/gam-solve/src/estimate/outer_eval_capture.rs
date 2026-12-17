@@ -300,9 +300,9 @@ pub struct RhoGradientParts {
     pub logdet_h: f64,
     /// `logdet_h` split at the drift: `½ tr(K · λ_k S_k)`, the half that does
     /// not read the coefficient mode response. Both `K` and `S_k` are PSD, so a
-    /// NEGATIVE value here is a defect with no oracle required.
+    /// NEGATIVE value here is a defect with no oracle required. Formed only under the audit.
     pub frozen_logdet_h: f64,
-    /// The other half, `½ tr(K · D_β H[v_k])`.
+    /// The other half, `½ tr(K · D_β H[v_k])`, of either sign.
     pub mode_response_logdet_h: f64,
     pub logdet_s: f64,
     pub total: f64,

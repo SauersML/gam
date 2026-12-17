@@ -26,7 +26,8 @@ use ndarray::Array1;
 
 /// What [`walk_tails`] found.
 pub(super) enum FlatTail {
-    /// The point's own model shows a minimum in every coordinate, so nothing was evaluated.
+    /// In every coordinate the point's own model shows a minimum, or nothing can show further
+    /// along ([`nothing_ahead`]), so nothing was evaluated.
     Settled,
     /// The criterion does not fall along the coordinates that walked, or by no more than its
     /// values can be trusted to.
@@ -38,15 +39,17 @@ pub(super) enum FlatTail {
 }
 
 /// The sizes of the terms a smoothing parameter's slope is the sum of, added up: the penalty's
-/// energy, the two log determinants together (each is about `rank/2` where the penalty is heavy, and
-/// what is left of them is what the data hold against it), and everything else in the slope.
+/// energy, the two log determinants together (each is about `rank/2` where the penalty is heavy,
+/// and what is left of them is what the data hold against it), the change of the curvature with
+/// the coefficients, which can have either sign, and everything else in the slope.
 fn slope_size(part: &RhoGradientParts, slope: f64) -> f64 {
-    let determinants = part.logdet_h + part.logdet_s;
-    part.fixed_beta.abs() + determinants.abs() + (slope - part.fixed_beta - determinants).abs()
+    let determinants = part.logdet_h - part.mode_response_logdet_h + part.logdet_s;
+    let known = [part.fixed_beta, determinants, part.mode_response_logdet_h];
+    known.map(f64::abs).iter().sum::<f64>() + (slope - known.iter().sum::<f64>()).abs()
 }
 
-/// Whether the rest of the way `way` from here, `room` e-folds long, can lower the criterion by no
-/// more than about the band `b = level`, so that it needs no trial. Two cases:
+/// Whether the rest of the way `way` from here, `room` e-folds long, can lower the criterion by
+/// no more than about the band `b = level`, so that it needs no trial. Two cases:
 ///
 /// * The terms stay so small that their growth by `e^room` keeps them below `b`.
 /// * The way leads out of an end. The terms add up to less than `√b`, and either the penalty holds
@@ -81,10 +84,10 @@ fn nothing_ahead(part: &RhoGradientParts, slope: f64, way: f64, room: f64, level
 /// Every term of the criterion is a transition in `ρ_k` whose slope grows at most like `e^s`
 /// over `s` e-folds. A slope is the difference of such terms ([`slope_size`]), and it can be small
 /// because they cancel, so their sizes are added up: the largest sum `g` among the walking
-/// coordinates bounds every slope by `√b` until `ln(√b/g)` further on. That is the stride, and it
-/// cannot step over the place where a slope first shows. A way is not walked at all where nothing can
-/// show on the rest of it ([`nothing_ahead`]). An evaluation that publishes no terms leaves `g` the
-/// slope itself, or the rounding of the criterion where that is larger.
+/// coordinates bounds every slope by `√b` until `ln(√b/g)` further on. That is the stride, and
+/// it cannot step over the place where a slope first shows. A way is not walked at all where
+/// nothing can show on the rest of it ([`nothing_ahead`]). An evaluation that publishes no terms
+/// leaves `g` the slope itself, or the rounding of the criterion where that is larger.
 ///
 /// A trial the criterion refuses says nothing about the point. Where several coordinates
 /// moved, each half of them then walks by itself, and so on, so one that leads to a refusal
