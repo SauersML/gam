@@ -980,6 +980,7 @@ mod adaptive_spatial_resolution_tests {
         chain_proposal, criterion_bounds, fit_once, growth_directions, joint_refinement_prefix,
         partial_response, sizes_within, smooth_alone, standard_result, working_data,
     };
+    use super::{StandardFitResult, complete_fit};
     use csv::StringRecord;
     use gam_solve::rho_optimizer::{CriterionErrorBound, CurvatureEvidence};
 
