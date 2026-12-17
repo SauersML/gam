@@ -295,7 +295,19 @@ impl QuadraticFit<'_> {
         };
         let line = Line::Half { scale: reference.sqrt().recip() };
         let average = average_over_line(line, RESOLUTION, |d, _| Ok::<_, Infallible>(point(d)))
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| {
+                let mut told = format!(
+                    "{error}\nLINE index {index} reference {reference:e} strengths {:?}\nLINE held {:?}\nLINE free {:?}\nLINE seen {:?}\nLINE pull {:?}\nLINE shared held {:?} free {:?}\nLINE noise {:?} at fit {at_fit:e}\n",
+                    self.strengths, own.held, own.free, seen, pull, shared.held, shared.free, self.noise,
+                );
+                for k in -16..100 {
+                    let t = 0.25 * f64::from(k);
+                    let at = point(reference.sqrt().recip() * (t - (-t).exp()).exp());
+                    let height = t - (-t).exp() + (-t).exp().ln_1p() - at.cost;
+                    told += &format!("LINE t {t} height {height:.6} mean {:.4e} variance {:.4e} carried {:.4e}\n", at.mean, at.variance, at.carried);
+                }
+                told
+            })?;
 
         let noise: f64 = average.nodes.iter().map(|node| node.weight * node.point.carried).sum();
         let mut within = Array1::<f64>::zeros(fitted.len());
