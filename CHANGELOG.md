@@ -95,6 +95,9 @@
   stationary". Of 16 simulated steps with 300 rows, `y ~ matern(x)` was refused for 7. The
   coefficients, the degrees of freedom and the residual sum of squares now come from a QR
   factorization of the rows. Designs that are stored sparse are solved as before.
+- **The check for too small a basis runs on the final fit only** (gam#4595). It also ran on every
+  size a growing smooth only tried, where nobody reads it. For yes/no and count fits it now works
+  over pairs of rows where that takes less arithmetic than working over pairs of columns.
 - **A prediction refuses a matrix that is no covariance.** A negative variance of a coefficient was set
   to zero before the matrix was checked, so a row along that coefficient was predicted without any
   uncertainty. The check now reads the matrix as it was saved.

@@ -121,6 +121,47 @@ impl SearchProblem<'_> {
         )
     }
 
+    /// Whether the certified optimum `outer` of the Laplace criterion is also that of the
+    /// criterion with the correction admitted there, whose gradient there is `gradient`.
+    ///
+    /// It is where a Newton step can no longer lower the corrected criterion by what the data
+    /// resolve, the standard `outer` was certified by. The correction is a small term whose
+    /// curvature is left out of that step, so the curvature is the one the certificate read.
+    /// The bound on the decrease left is then that of the corrected criterion, whose value
+    /// carries the error of the quadrature on top, at most one more band.
+    pub(super) fn stays_optimal(&self, outer: &mut OuterResult, gradient: &Array1<f64>) -> bool {
+        let k = self.domain.lower.len();
+        let bounds = (self.domain.lower.clone(), self.domain.upper.clone());
+        let gradient = crate::rho_optimizer::project_gradient_vector(
+            &outer.rho.slice(s![..k]).to_owned(),
+            gradient,
+            Some(&crate::rho_optimizer::rail_relaxed_bounds(&bounds)),
+        );
+        let resolution = 0.5 / outer_information_count(self.scale, self.weights);
+        let error = outer
+            .criterion_certificate
+            .as_mut()
+            .and_then(|certificate| certificate.criterion_error.as_mut());
+        let (Some(hessian), Some(error)) = (outer.final_hessian.as_ref(), error) else {
+            return false;
+        };
+        let value_band = 2.0 * error.value_band;
+        let left = newton_decrement(hessian, &gradient);
+        let stays = left.is_some_and(|left| left <= resolution - value_band);
+        log::debug!(
+            "[#784] the corrected criterion can still fall by {left:?} at the Laplace optimum, \
+             against a resolution of {resolution:.3e}: {}",
+            if stays { "it stays the optimum" } else { "the search goes on" },
+        );
+        if let Some(left) = left.filter(|_| stays) {
+            *error = crate::model_types::CriterionErrorBound {
+                decrease_left: left,
+                value_band,
+            };
+        }
+        stays
+    }
+
     /// Where a lower basin than that of the optimum `rho` is looked for. The energy of a ridge
     /// that ended below the least-penalized point would hide every gain of the others there.
     fn least_penalized_face(&self, rho: ArrayView1<'_, f64>) -> Array1<f64> {
@@ -595,6 +636,40 @@ pub(crate) fn freeze_lambda_search_nuisance_at_canonical_anchor(
         );
     }
     Ok(())
+}
+
+/// `gᵀH⁻¹g` over the coordinates with a gradient, twice what a Newton step gains. A
+/// coordinate at a bound its gradient points out of has none. `None` where the curvature is
+/// not positive, so that no step bounds the gain.
+fn newton_decrement(hessian: &Array2<f64>, gradient: &Array1<f64>) -> Option<f64> {
+    let free: Vec<usize> = (0..gradient.len()).filter(|&i| gradient[i] != 0.0).collect();
+    if free.is_empty() {
+        return Some(0.0);
+    }
+    let gradient = gradient.select(Axis(0), &free);
+    let hessian = hessian.select(Axis(0), &free).select(Axis(1), &free);
+    let factor = hessian.cholesky(faer::Side::Lower).ok()?;
+    let decrement = gradient.dot(&factor.solvevec(&gradient));
+    decrement.is_finite().then_some(decrement)
+}
+
+#[cfg(test)]
+mod newton_decrement_4595_tests {
+    use super::newton_decrement;
+    use ndarray::array;
+
+    /// A Newton step gains `½gᵀH⁻¹g` over the coordinates that can move, and nothing bounds
+    /// the gain where the criterion curves down.
+    #[test]
+    fn the_decrement_is_what_the_coordinates_that_can_move_leave() {
+        let hessian = array![[2.0, 1.0, 0.0], [1.0, 3.0, 0.0], [0.0, 0.0, -1.0]];
+        let left = newton_decrement(&hessian, &array![1e-2, 0.0, 0.0]);
+        assert!(left.is_some_and(|left| (left - 5e-5).abs() < 1e-15), "{left:?}");
+        let both = newton_decrement(&hessian, &array![1e-2, 1e-2, 0.0]);
+        assert!(both.is_some_and(|both| (both - 6e-5).abs() < 1e-15), "{both:?}");
+        assert_eq!(newton_decrement(&hessian, &array![0.0, 0.0, 0.0]), Some(0.0));
+        assert_eq!(newton_decrement(&hessian, &array![0.0, 0.0, 1e-9]), None);
+    }
 }
 
 /// The Fisher-information count `n_eff` the outer criterion is summed over.

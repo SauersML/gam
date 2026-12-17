@@ -221,16 +221,17 @@ impl<'a> RemlState<'a> {
     /// into that same `band_f`. `None` where the search certified no value bound,
     /// and the correction then declines rather than choosing a target itself.
     ///
-    /// Returns whether the correction was admitted. If it was, `rho` was
-    /// certified under a criterion that is no longer the model's, and the caller
-    /// continues the corrected search from it. A correction refused at `rho` is
+    /// Returns the corrected criterion's value and gradient at `rho` if the
+    /// correction was admitted. `rho` was then certified under a criterion that
+    /// is no longer the model's, and the caller judges it under the corrected
+    /// one or searches on from it. A correction refused at `rho` is
     /// the fit's error: the verdict requires the correction at the point the fit
     /// would publish, and it cannot be evaluated there.
     pub(crate) fn decide_block_correction_admission(
         &self,
         rho: &Array1<f64>,
         certified_value_band: Option<f64>,
-    ) -> Result<bool, EstimationError> {
+    ) -> Result<Option<(f64, Array1<f64>)>, EstimationError> {
         // A family the correction never applies to has its decision without an
         // evaluation: the verdict below would only reach the same decline, after
         // a reset that discards the certified optimum's inner solve and a fresh
@@ -238,7 +239,7 @@ impl<'a> RemlState<'a> {
         if let Some(reason) = self.block_correction_family_decline() {
             log::trace!("[#784] block-local correction declined at the optimum: {reason}");
             *self.block_correction_decision_guard() = BlockCorrectionDecision::DeclinedAtOptimum;
-            return Ok(false);
+            return Ok(None);
         }
         *self
             .block_correction_value_band
@@ -249,14 +250,14 @@ impl<'a> RemlState<'a> {
         // Every cached evaluation priced the Laplace criterion, and the decision
         // is taken at the terminal inner mode, not a capped screening one.
         self.reset_outer_seed_state();
-        self.compute_cost(rho)?;
+        let measured = self.compute_cost_and_gradient(rho)?;
         let mut decision = self.block_correction_decision_guard();
         // An unconditional decline (the family or the hyper-layout) returns
         // before the verdict, so the decision is still open here.
         if *decision == BlockCorrectionDecision::DecidingAtOptimum {
             *decision = BlockCorrectionDecision::DeclinedAtOptimum;
         }
-        Ok(*decision == BlockCorrectionDecision::AdmittedAtOptimum)
+        Ok((*decision == BlockCorrectionDecision::AdmittedAtOptimum).then_some(measured))
     }
 
     /// Why the correction never applies to this fit's likelihood, if it never
