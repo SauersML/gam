@@ -11,6 +11,7 @@
 use crate::inference::saved_summary::{SummaryConvergence, SummaryPayload};
 use crate::report::{CRITERION_ERROR_NOT_STATED, criterion_row, format_significant};
 use gam_solve::estimate::ParametricTest;
+use gam_solve::model_types::LARGEST_SOUND_CRITERION_ERROR;
 use std::fmt::Write as _;
 
 /// The legend for the significance stars beside each p-value.
@@ -317,11 +318,11 @@ fn convergence_text(convergence: &SummaryConvergence) -> String {
     let error = convergence.outer.as_ref().and_then(|outer| outer.criterion_error);
     let verdict = match (convergence.certified, error) {
         (true, _) => "certified".to_string(),
-        (false, Some(error)) => format!(
+        (false, Some(error)) if error > LARGEST_SOUND_CRITERION_ERROR => format!(
             "NOT certified: the smoothing criterion is known only to ±{}",
             format_significant(error)
         ),
-        (false, None) => "NOT certified".to_string(),
+        _ => "NOT certified".to_string(),
     };
     let mut text = format!(
         "{verdict}; inner P-IRLS: {} after {} iterations; {} outer iterations; \
@@ -518,6 +519,14 @@ Coefficient covariance: smoothing-corrected
 Convergence: certified; inner P-IRLS: Converged after 5 iterations; 7 outer iterations; whole fit: 23 criterion evaluations, 19 inner solves; analytic_gradient stationarity: projected gradient 1.5e-09 <= bound 1e-06; Hessian positive semidefinite
 ";
         assert_eq!(render_summary_text(&fixed_small_model()), golden);
+    }
+
+    #[test]
+    fn a_small_error_of_the_criterion_is_not_blamed_for_a_missing_certificate() {
+        let mut summary = fixed_small_model();
+        summary.convergence.as_mut().expect("a search").certified = false;
+        let text = render_summary_text(&summary);
+        assert!(text.contains("Convergence: NOT certified; inner"), "{text}");
     }
 
     #[test]

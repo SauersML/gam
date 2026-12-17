@@ -951,8 +951,8 @@ pub struct NewtonPolishRail {
 
 impl OuterCriterionCertificate {
     /// The criterion's error at the returned point, where it is above
-    /// [`LARGEST_SOUND_CRITERION_ERROR`]. The search then stopped because it could not tell one
-    /// value from another any more, not because it had found the minimum.
+    /// [`LARGEST_SOUND_CRITERION_ERROR`]. That the search stopped there does not show that this is
+    /// the minimum.
     pub fn unsound_criterion_error(&self) -> Option<f64> {
         self.value_band.filter(|&error| error > LARGEST_SOUND_CRITERION_ERROR)
     }
@@ -1406,11 +1406,11 @@ impl FitConvergenceEvidence {
     pub fn unsound_criterion_note(&self) -> Option<String> {
         self.unsound_criterion_error().map(|error| {
             format!(
-                "The smoothing parameters of this fit are not certified: rounding leaves its \
-                 smoothing criterion known only to ±{error:.3}, and above \
+                "The smoothing parameters of this fit are not certified: numerical error leaves \
+                 its smoothing criterion known only to ±{error:.3}, and above \
                  {LARGEST_SOUND_CRITERION_ERROR} that is too coarse to place them. They may be \
-                 off, and with them the effective degrees of freedom and the standard errors. The \
-                 fit is returned where its search stopped."
+                 off, and with them the fitted effects, their effective degrees of freedom and \
+                 their standard errors. The fit is returned where its search stopped."
             )
         })
     }

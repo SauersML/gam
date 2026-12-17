@@ -210,7 +210,7 @@ pub struct CriterionCertificateRow {
     /// box it met, and since #2462 the margin is per-coordinate.
     pub railed_facts: Vec<(usize, f64, f64, f64, f64)>,
     pub stationary: bool,
-    /// How far rounding can have moved the criterion's value, where the search states it.
+    /// How far numerical error can have moved the criterion's value, where the search states it.
     pub criterion_error: Option<f64>,
     /// Whether that error is too large to place the smoothing parameters.
     pub unsound: bool,

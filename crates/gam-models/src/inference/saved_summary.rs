@@ -1454,8 +1454,8 @@ pub struct SummaryOuterCertificate {
     pub projected_gradient_norm: f64,
     /// Bound the projected residual had to clear.
     pub stationarity_bound: f64,
-    /// How far rounding can have moved the criterion's value at the optimum. `None`
-    /// when the search states no such error, as the fixed-point search does not.
+    /// How far numerical error can have moved the criterion's value at the optimum.
+    /// `None` when the search states none, as the fixed-point search does not.
     pub criterion_error: Option<f64>,
     /// Whether the final outer Hessian was positive semidefinite. `None` when
     /// the solver tracked no final Hessian.
