@@ -4850,7 +4850,9 @@ mod tests {
     #[test]
     fn penaltygradient_matches_deviance_finite_difference() {
         let penalties = toy_penalties();
-        let beta = array![10.0, -0.3, 1.2, 7.0];
+        // No penalized slope is zero here: the difference quotient of a zero slope
+        // has the sign of its rounding.
+        let beta = array![10.0, -0.3, 1.4, 7.0];
         let grad = penalties.gradient(&beta);
         let eps = 1e-7;
 
