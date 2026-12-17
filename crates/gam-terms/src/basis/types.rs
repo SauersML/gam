@@ -265,27 +265,21 @@ pub enum BSplineKnotSpec {
 pub enum BSplineKnotPlacement {
     Uniform,
     Quantile,
-    /// The nested refinement chain of the adaptive formula default (#3993).
+    /// The formula default, where nobody chose the number of knots (#3993). Each
+    /// knot splits the interval that holds the most distinct observed values
+    /// (ties left to right), at the coarsest dyadic point of the interval that
+    /// separates them. So the knots at `K` are among those at `K + 1`.
     ///
-    /// Up to `root` internal knots it is the uniform grid on the covariate's
-    /// range: `root` is the starting resolution the adaptive loop began at,
-    /// so the pilot basis is exactly the uniform one. Beyond `root`, every
-    /// knot of the previous level is kept and each knot interval that holds
-    /// at least two distinct observed values gains one knot: the coarsest
-    /// dyadic point of the interval that separates its observations. An
-    /// interval holding one value or none gains nothing, because a knot there
-    /// cannot separate two observations and adds no identifiable direction.
-    /// A partial level splits the intervals holding the most distinct values
-    /// first (ties left to right), so every count `K` is a prefix of `K + 1`.
-    ///
-    /// When every interval has data on both sides of its midpoint, a level is
-    /// exactly the uniform `2K + 1` grid. A covariate stretched by an outlier
-    /// has empty intervals, and the uniform grid would spend every level on
-    /// them while the bulk of the data never gains a knot; this chain spends
-    /// each level only where the data can resolve it, and it reaches the
-    /// support bound `K = u − degree − 1` because `K + 1` intervals over `u`
-    /// distinct values always leave one that holds two.
-    UniformRefined { root: usize },
+    /// Where the data cover the range evenly, `2^j − 1` knots are the uniform
+    /// grid. Most of the range of a skewed covariate is a tail with few rows, and
+    /// one outlier makes nearly all of it empty: a uniform grid spends its knots
+    /// there while the bulk stays coarse. This chain resolves the bulk with few
+    /// columns, and the tail once its intervals are the fullest. An interval that
+    /// holds one value gains nothing, because a knot there separates no two
+    /// observations. The chain reaches the support bound `K = u − degree − 1`,
+    /// because `K + 1` intervals over `u` distinct values always leave one that
+    /// holds two.
+    Fullest,
 }
 
 /// 1D B-spline basis configuration.
@@ -660,7 +654,7 @@ pub fn starting_num_centers(n: usize, d: usize, nullspace_dim: usize) -> usize {
 /// refinement that reaches every interval — one split per interval is the
 /// smallest integer ratio above one. Where each split lands, and which
 /// intervals the data can resolve at all, is the knot chain's business
-/// ([`BSplineKnotPlacement::UniformRefined`]): this is only the count.
+/// ([`BSplineKnotPlacement::Fullest`]): this is only the count.
 pub const fn refined_internal_knots(internal_knots: usize) -> usize {
     internal_knots.saturating_mul(2).saturating_add(1)
 }

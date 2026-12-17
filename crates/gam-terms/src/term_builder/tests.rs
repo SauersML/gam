@@ -841,7 +841,7 @@ fn every_default_basis_is_contained_in_its_next_level() {
             let mut level = start.clone();
             let mut smaller: Option<(SmoothBasisSpec, usize, usize)> = None;
             loop {
-                apply_adaptive_resolution(&mut spec.smooth_terms[0].basis, data, &start, &level)
+                apply_adaptive_resolution(&mut spec.smooth_terms[0].basis, data, &level)
                     .unwrap_or_else(|error| panic!("{term} at {level}: {error}"));
                 let built = build_term_collection_design(data, &spec)
                     .map_err(|error| error.to_string())

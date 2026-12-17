@@ -126,11 +126,7 @@ pub fn needed_internal_knots(
         && !spec.boundary_conditions.has_nonzero_anchor();
     let ends = Ends::new(spec.boundary_conditions);
     let enough = num_internal_knots >= ends.lost[0] + ends.lost[1];
-    let nested = match placement {
-        BSplineKnotPlacement::UniformRefined { root } => root <= num_internal_knots,
-        BSplineKnotPlacement::Uniform | BSplineKnotPlacement::Quantile => true,
-    };
-    if spec.penalty_order != 2 || spec.degree < 2 || !open || !enough || !nested {
+    if spec.penalty_order != 2 || spec.degree < 2 || !open || !enough {
         return Ok(None);
     }
     let group = |row: usize| {
@@ -1020,7 +1016,7 @@ mod tests {
         for placement in [
             BSplineKnotPlacement::Uniform,
             BSplineKnotPlacement::Quantile,
-            BSplineKnotPlacement::UniformRefined { root: 9 },
+            BSplineKnotPlacement::Fullest,
         ] {
             let lay = |size| {
                 automatic_knot_vector(x.view(), size, placement, DEGREE).expect("valid knots")

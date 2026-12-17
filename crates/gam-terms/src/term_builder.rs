@@ -1833,7 +1833,8 @@ fn explicit_knot_placement(
 /// starting resolution that the standard formula workflow refines from the
 /// converged fit's own adequacy evidence. A declared `domain=` pins the knot
 /// span the adaptive spec cannot carry, so it keeps the count fixed. Undeclared
-/// placement is uniform either way.
+/// placement follows the rows where the count is the data's too, and is uniform
+/// where the count or the span is given.
 fn resolve_nonperiodic_bspline_knotspec(
     options: &BTreeMap<String, String>,
     data: ArrayView1<'_, f64>,
@@ -1857,8 +1858,9 @@ fn resolve_nonperiodic_bspline_knotspec(
             .map_err(|e| e.to_string())?;
         return Ok(BSplineKnotSpec::Provided(knots));
     }
-    let placement = explicit_knot_placement(options)?.unwrap_or(BSplineKnotPlacement::Uniform);
+    let declared = explicit_knot_placement(options)?;
     if adaptive && domain.is_none() {
+        let placement = declared.unwrap_or(BSplineKnotPlacement::Fullest);
         if placement == BSplineKnotPlacement::Quantile {
             // Validate the column up-front so an unfittable request surfaces a
             // user-correctable error at parse time rather than deep in basis
@@ -1872,7 +1874,7 @@ fn resolve_nonperiodic_bspline_knotspec(
             adaptive: true,
         });
     }
-    if placement == BSplineKnotPlacement::Quantile {
+    if declared == Some(BSplineKnotPlacement::Quantile) {
         // Building the quantile vector up-front also validates the column, so
         // an unfittable request surfaces a user-correctable error at parse
         // time rather than deep in basis construction.

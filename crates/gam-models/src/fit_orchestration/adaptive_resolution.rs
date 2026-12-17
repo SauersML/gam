@@ -319,7 +319,7 @@ fn smooth_alone(
 ) -> Option<gam_terms::smooth::TermCollectionDesign> {
     let values = data.values.view();
     let mut basis = basis.clone();
-    gam_terms::smooth::apply_adaptive_resolution(&mut basis, values, size, size).ok()?;
+    gam_terms::smooth::apply_adaptive_resolution(&mut basis, values, size).ok()?;
     let alone = TermCollectionSpec {
         linear_terms: Vec::new(),
         random_effect_terms: Vec::new(),

@@ -47,9 +47,7 @@ pub(crate) fn build_termspec_with_geometry_and_overrides(
 /// can grow it, meaning its refinement nests
 /// ([`gam_terms::smooth::adaptive_refinement_can_nest`], #3331). A basis whose
 /// refinement does not nest is never grown, so it keeps its provisioned
-/// default; started at the pilot, it would stay there (#3149). The pilot is
-/// also the root every refinement is nested over, so it is written with the
-/// target.
+/// default; started at the pilot, it would stay there (#3149).
 fn apply_adaptive_resolution_plan(
     spec: &mut TermCollectionSpec,
     data: &Dataset,
@@ -66,30 +64,25 @@ fn apply_adaptive_resolution_plan(
         if adaptive_resolution_of(&term.basis).is_none() {
             continue;
         }
-        let requested = plan.resolutions.get(term_index).cloned().flatten();
-        // A basis whose refinement does not nest is never grown by the loop
-        // (#3331), so it keeps its provisioned default: started at the pilot it
-        // could never leave, it would only lose resolution (#3149).
-        if requested.is_none() && !adaptive_refinement_can_nest(&term.basis) {
-            continue;
-        }
-        let start = starting_resolution(
-            &term.basis,
-            data.values.view(),
-            Some(plan.observations),
-        )
-        .ok_or_else(|| {
-            WorkflowError::InvalidConfig {
+        let target = match plan.resolutions.get(term_index).cloned().flatten() {
+            Some(requested) => requested,
+            // A basis whose refinement does not nest is never grown by the loop
+            // (#3331), so it keeps its provisioned default: started at the pilot it
+            // could never leave, it would only lose resolution (#3149).
+            None if !adaptive_refinement_can_nest(&term.basis) => continue,
+            None => starting_resolution(
+                &term.basis,
+                data.values.view(),
+                Some(plan.observations),
+            )
+            .ok_or_else(|| WorkflowError::InvalidConfig {
                 reason: format!(
                     "adaptive smooth term '{}' has no starting resolution on these data",
                     term.name
                 ),
-            }
-        })?;
-        let target = requested.unwrap_or_else(|| start.clone());
-        // Applied even when the count already equals the target: the start is
-        // the root the refinement chain grows from, and the spec records it.
-        apply_adaptive_resolution(&mut term.basis, data.values.view(), &start, &target).map_err(
+            })?,
+        };
+        apply_adaptive_resolution(&mut term.basis, data.values.view(), &target).map_err(
             |error| WorkflowError::InvalidConfig {
                 reason: format!(
                     "failed to set the adaptive resolution of smooth term '{}': {error}",
