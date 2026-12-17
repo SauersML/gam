@@ -163,6 +163,7 @@ posterior diagnostic.
 - `summary()` of a fit with a learned link, which could stop with "WPS PSD trace is negative beyond roundoff". The corrected AIC of these fits changes.
 - `predict(interval=...)` of a constrained fit with a curved link, which could stop with "the posterior variance of the mean ... is not a number".
 - Learned links that are much steeper than their base link: the posterior is cut off at the bounds that hold such a link, and `summary()` says so.
+- A survival fit with `linkwiggle(...)` could settle in the less likely of two fits. The search now starts elsewhere, so these fits can change.
 - Event histories with very few events, and those of one kind of event that nobody had at one level of a covariate.
 - `y ~ 0 + year` for counts and yes/no data, `y ~ g*h` with an empty combination of levels, and `s(x, by=g)` with a level that has one row.
 - Full-conformal sets of Poisson fits had no upper end.

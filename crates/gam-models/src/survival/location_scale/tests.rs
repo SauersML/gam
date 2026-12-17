@@ -7111,3 +7111,6 @@ mod absolute_newton_3090;
 
 /// #3185: the direct parametric-AFT backtracking floor and stall.
 mod line_search_3185;
+
+/// gam#2695: where the search for a link warp's strengths starts.
+mod warp_start_2695;

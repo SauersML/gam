@@ -429,8 +429,7 @@ pub(crate) fn fit_survival_location_scale_terms(
     // block's penalty list, never the presence of a seed: a selected wiggle
     // basis carries no seed, and counting the seed left the wiggle strength
     // off the outer search (its penalty sat at the block's default seed).
-    // The seed default is the block's own (`initial_log_lambdas` in
-    // `prepare`), so the outer seed and the realized block agree.
+    // A block without a seed gets its start below, once its curvature is known.
     let wiggle_rho0 = match spec.linkwiggle_block.as_ref() {
         None => Array1::zeros(0),
         Some(wiggle) => match wiggle.initial_log_lambdas.clone() {
@@ -847,6 +846,19 @@ pub(crate) fn fit_survival_location_scale_terms(
         )
         .map_err(|reason| FitFailure::raised(gam_problem::FailureCategory::Invariant, reason))?;
         let prepared = prepare_survival_location_scale_model(&seed_spec)?;
+        // A warp whose basis was read off a pilot brings no strengths. From log strengths of zero
+        // the search can settle in an optimum less likely than the one it reaches from where the
+        // warp's penalties weigh as much as the data (#2695).
+        if spec.linkwiggle_block.as_ref().is_some_and(|warp| warp.initial_log_lambdas.is_none()) {
+            let balanced = gam_custom_family::balanced_block_start(
+                &prepared.family,
+                &prepared.blockspecs,
+                SurvivalLocationScaleFamily::BLOCK_LINK_WIGGLE,
+            )?;
+            for (at, start) in layout.wiggle_range().zip(balanced) {
+                rho0[at] = start.unwrap_or(rho0[at]);
+            }
+        }
         let (rho_lower, rho_upper) = crate::fit_orchestration::drivers::realized_blocks_rho_domain(
             &prepared.blockspecs,
             &survival_blockwise_fit_options(),

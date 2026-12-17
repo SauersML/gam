@@ -16,7 +16,7 @@ use ndarray::ArrayView1;
 /// than on either rail. Returns `None` when either trace is not strictly
 /// positive and finite (no data support, or an empty penalty); the caller then
 /// keeps its own anchor for that coordinate.
-pub(crate) fn commensurate_curvature_rho(
+pub fn commensurate_curvature_rho(
     gram_diag: ArrayView1<'_, f64>,
     support: impl IntoIterator<Item = usize>,
     penalty_trace: f64,
