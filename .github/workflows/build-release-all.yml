@@ -1,17 +1,19 @@
 name: Build and Release All
 
+# Once a week, and by hand on main the day before a release is planned: only this build
+# shows a break that appears on a Mac alone, and it should show a day early.
 on:
   schedule:
-    - cron: "41 9 * * *"
+    - cron: "41 9 * * 1"
   workflow_dispatch:
     inputs:
       publish:
-        # Off, and on the daily schedule: every platform is built, nothing is released.
+        # Off, and on the weekly schedule: every platform is built, nothing is released.
         description: 'Create a GitHub release, which install.sh then serves'
         type: boolean
         default: false
 
-# #2443/#2437: the daily schedule is the release-artifact record for the
+# #2443/#2437: the weekly schedule is the release-artifact record for the
 # commit it ran on, so it is keyed on `github.sha` and never cancelled. Keyed on
 # `github.ref` with cancellation, any lane `workflow_dispatch` from `main` shares
 # the group and kills the scheduled build. Dispatches still supersede each other.
