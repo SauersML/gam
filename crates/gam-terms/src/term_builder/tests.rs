@@ -2747,7 +2747,7 @@ fn prediction_design_matches_full_build_without_realizing_penalties() {
     }
 }
 
-const PREDICTED_TERMS: [&str; 48] = [
+const PREDICTED_TERMS: [&str; 51] = [
     "s(x) + g",
     "x + s(x) + s(z)",
     "s(x, double_penalty=true)",
@@ -2780,6 +2780,9 @@ const PREDICTED_TERMS: [&str; 48] = [
     "s(x, bc=clamped)",
     "s(x, bc_left=anchored)",
     "s(x, identifiability=none)",
+    "s(z) + te(x, z, identifiability=none)",
+    "s(x, z, identifiability=none)",
+    "duchon(x, z, identifiability=none)",
     "s(x, knot_placement=quantile)",
     "s(x, degree=2, penalty_order=1)",
     "te(x, z, bs=['cyclic','ps'])",
