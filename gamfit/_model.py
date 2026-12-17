@@ -142,7 +142,8 @@ class Model:
             Coverage of the conformal interval. It holds on average over new rows that come from
             the same population as the labelled ones, not at each value of the predictors.
         calibration : table-like, optional
-            Labelled rows that were not used in the fit, for a split-conformal interval.
+            Labelled rows that were not used in the fit, for a split-conformal interval. A
+            weighted model needs its weight column here and in ``data``.
         training_data : table-like, optional
             The labelled training rows, for a full-conformal interval. ``interval="conformal"``
             needs this or ``calibration``. A model with prior weights needs ``calibration``.
