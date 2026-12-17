@@ -107,7 +107,7 @@ impl Example {
             strengths,
             noise,
         }
-        .averaged_over(index)
+        .averaged_over(index, None)
         .expect("the line has an average")
         .expect("the data see the penalized directions")
     }
@@ -222,7 +222,7 @@ fn a_steep_slope_keeps_its_strength_far_below_the_data() {
             floor: rows * slope * slope,
         },
     }
-    .averaged_over(0)
+    .averaged_over(0, None)
     .expect("the line has an average")
     .expect("the data see the slope");
     let direction = average.directions[[0, 0]];
@@ -301,7 +301,7 @@ fn one_strength_gets_its_average() {
             strengths: &strengths,
             noise,
         }
-        .smoothing_correction(&inverse, &array![[0.5]])
+        .smoothing_correction(&inverse, &array![[0.5]], &Array2::ones((4, 1)), None)
         .expect("a correction");
         assert_close(&(inverse * 0.4 + correction), &law, 1e-8);
     }
@@ -327,12 +327,14 @@ fn many_strengths_on_the_same_directions_leave_a_positive_variance() {
     let inverse = Array2::<f64>::eye(2) * (3.0 / 16.0);
     let mut added = inverse.clone();
     for index in 0..6 {
-        let average = fit.averaged_over(index).expect("no failure").expect("an average");
+        let average = fit.averaged_over(index, None).expect("no failure").expect("an average");
         let spread = &average.between + &Array2::from_diag(&average.change());
         added += &average.directions.dot(&spread).dot(&average.directions.t());
     }
     assert!(added[[1, 1]] < 0.0, "a plain sum is positive too: {added}");
-    let correction = fit.smoothing_correction(&inverse, &Array2::eye(6)).expect("a correction");
+    let correction = fit
+        .smoothing_correction(&inverse, &Array2::eye(6), &Array2::ones((2, 6)), None)
+        .expect("a correction");
     let covariance = inverse + correction;
     let (variances, _) = covariance.eigh(Side::Lower).expect("a symmetric matrix");
     assert!(variances[0] > 0.01, "{covariance}");
@@ -355,7 +357,10 @@ fn the_covariance_of_averaged_parameters_does_not_matter() {
     };
     let trade = array![[1e4, -9999.0], [-9999.0, 1e4]];
     let [without, with] = [Array2::zeros((2, 2)), trade]
-        .map(|rho_covariance| fit.smoothing_correction(&inverse, &rho_covariance).expect("a correction"));
+        .map(|rho_covariance| {
+            fit.smoothing_correction(&inverse, &rho_covariance, &Array2::ones((4, 2)), None)
+                .expect("a correction")
+        });
     assert_eq!(without, with);
 }
 
@@ -383,7 +388,7 @@ fn data_without_noise_leave_nothing_to_average() {
         strengths: &array![1.0, 1.0],
         noise: NoiseVariance::Known(1.0),
     }
-    .smoothing_correction(&inverse, &Array2::zeros((2, 2)))
+    .smoothing_correction(&inverse, &Array2::zeros((2, 2)), &Array2::ones((4, 2)), None)
     .expect("the lines have an average");
     assert_close(&(&inverse + &correction), &inverse, 1e-9);
 }
@@ -404,7 +409,12 @@ fn a_penalty_that_restrains_nothing_changes_nothing() {
             strengths: &strengths.slice(s![..count]).to_owned(),
             noise: NoiseVariance::Known(0.4),
         }
-        .smoothing_correction(&inverse, &rho_covariance.slice(s![..count, ..count]).to_owned())
+        .smoothing_correction(
+            &inverse,
+            &rho_covariance.slice(s![..count, ..count]).to_owned(),
+            &Array2::zeros((4, count)),
+            None,
+        )
         .expect("a correction")
             + &inverse * 0.4
     };
@@ -424,36 +434,112 @@ fn a_penalty_without_data_has_no_average() {
         strengths: &array![1.0],
         noise: NoiseVariance::Known(1.0),
     }
-    .averaged_over(0)
+    .averaged_over(0, None)
     .expect("no failure");
     assert!(averaged.is_none());
 }
 
 /// The likelihood is curved the wrong way along the last coefficient, and only the penalty gives it
-/// a mode. The strength keeps the first-order part, which is `J·V·Jᵀ` with `J = ∂β̂/∂ln λ`.
+/// a mode. The strength keeps the first-order part `J·V·Jᵀ`.
 #[test]
 fn a_likelihood_without_a_mode_of_its_own_keeps_the_first_order_part() {
     let gram = Array2::from_diag(&array![3.0, 5.0, -0.2]);
     let response = array![1.0, 2.0, 0.5];
-    let mode = |log_strength: f64| {
-        let strength = log_strength.exp();
-        array![1.0 / 3.0, 2.0 / (5.0 + strength), 0.5 / (strength - 0.2)]
-    };
-    let strength: f64 = 2.0;
     let fit = QuadraticFit {
         gram: &gram,
         response: &response,
         penalties: &[penalty(Array2::eye(2), 1, 3)],
-        strengths: &array![strength],
+        strengths: &array![2.0],
         noise: NoiseVariance::Known(1.0),
     };
-    assert!(fit.averaged_over(0).expect("no failure").is_none());
+    assert!(fit.averaged_over(0, None).expect("no failure").is_none());
     let inverse = Array2::from_diag(&array![1.0 / 3.0, 1.0 / 7.0, 1.0 / 1.8]);
-    let correction = fit.smoothing_correction(&inverse, &array![[0.7]]).expect("a correction");
-    let gap = 1e-5;
-    let slope = (mode(strength.ln() + gap) - mode(strength.ln() - gap)) / (2.0 * gap);
-    for ((row, column), actual) in correction.indexed_iter() {
-        let want = 0.7 * slope[row] * slope[column];
-        assert!((actual - want).abs() <= 1e-8, "{correction} against the slope {slope}");
+    let slopes = array![[0.0], [-0.4], [-0.6]];
+    let correction = fit
+        .smoothing_correction(&inverse, &array![[0.7]], &slopes, None)
+        .expect("a correction");
+    assert_close(&(&correction + &inverse), &(slopes.dot(&slopes.t()) * 0.7 + &inverse), 1e-14);
+}
+
+/// The strength of a constrained coefficient keeps its first-order correction, here
+/// `J²·V_ρ = 0.12²/2`, and the strength beside it keeps its average.
+#[test]
+fn a_strength_of_a_constrained_coefficient_has_no_average() {
+    let gram = array![[4.0, 0.0], [0.0, 9.0]];
+    let response = array![3.0, -2.0];
+    let penalties = [penalty(array![[1.0]], 0, 2), penalty(array![[1.0]], 1, 2)];
+    let strengths = array![1.0, 2.0];
+    let fit = QuadraticFit {
+        gram: &gram,
+        response: &response,
+        penalties: &penalties,
+        strengths: &strengths,
+        noise: NoiseVariance::Known(1.0),
+    };
+    let inverse = array![[1.0 / 5.0, 0.0], [0.0, 1.0 / 11.0]];
+    let rho_covariance = array![[0.5, 0.0], [0.0, 0.5]];
+    let slopes = array![[-0.12, 0.0], [0.0, 5.0]];
+    let walls = |constrained: [bool; 2]| Walls {
+        mode: inverse.dot(&response),
+        constrained: constrained.to_vec(),
+        free: Array2::eye(2),
+    };
+    let [free, held] = [None, Some(&walls([true, false]))].map(|walls| {
+        fit.smoothing_correction(&inverse, &rho_covariance, &slopes, walls).expect("a correction")
+    });
+    assert!((held[[0, 0]] - 0.0072).abs() <= 1e-15, "{held}");
+    assert!((free[[0, 0]] - 0.0072).abs() > 1e-3, "{free}");
+    assert!((held[[1, 1]] - free[[1, 1]]).abs() <= 1e-15, "{held} beside {free}");
+    let all = fit
+        .averaged_correction(&inverse, &rho_covariance, &slopes, Some(&walls([true, true])))
+        .expect("no failure");
+    assert!(all.is_none(), "no strength is left to average over");
+}
+
+/// A row that holds a coefficient makes an offset of it. The others then have the average of the fit
+/// without that coefficient, and it doesn't move.
+#[test]
+fn a_held_coefficient_is_an_offset_of_the_others() {
+    let gram = array![[8.0, 1.5, 2.0], [1.5, 6.0, 2.5], [2.0, 2.5, 7.0]];
+    let response = array![3.0, -4.0, 5.0];
+    let (own, strengths) = (array![0.8], array![0.8, 1.7]);
+    let kept = [0, 2];
+    let rest = gram.select(Axis(0), &kept).select(Axis(1), &kept);
+    for wall in [0.0, 0.7] {
+        let offset = response.select(Axis(0), &kept) - &(gram.column(1).select(Axis(0), &kept) * wall);
+        let whole = QuadraticFit {
+            gram: &gram,
+            response: &response,
+            penalties: &[penalty(array![[1.0]], 2, 3), penalty(array![[1.0]], 1, 3)],
+            strengths: &strengths,
+            noise: NoiseVariance::Known(1.0),
+        };
+        let without = QuadraticFit {
+            gram: &rest,
+            response: &offset,
+            penalties: &[penalty(array![[1.0]], 1, 2)],
+            strengths: &own,
+            noise: NoiseVariance::Known(1.0),
+        };
+        // The lines read the mode only along the row.
+        let walls = Walls {
+            mode: array![0.0, wall, 0.0],
+            constrained: vec![false, true, false],
+            free: array![[1.0, 0.0], [0.0, 0.0], [0.0, 1.0]],
+        };
+        let [held, expected] = [(&whole, Some(&walls)), (&without, None)].map(|(fit, walls)| {
+            let average = fit.averaged_over(0, walls).expect("no failure").expect("an average");
+            let spread = &average.between + &Array2::from_diag(&average.change());
+            let added = average.directions.dot(&spread).dot(&average.directions.t());
+            (average.shift, added)
+        });
+        assert!(held.0[1].abs() + held.1.row(1).mapv(f64::abs).sum() <= 1e-15, "{} {}", held.0, held.1);
+        for (row, &at) in kept.iter().enumerate() {
+            assert!((held.0[at] - expected.0[row]).abs() <= 1e-10, "{} {}", held.0, expected.0);
+            for (column, &beside) in kept.iter().enumerate() {
+                let gap = (held.1[[at, beside]] - expected.1[[row, column]]).abs();
+                assert!(gap <= 1e-10, "wall {wall}: {} against {}", held.1, expected.1);
+            }
+        }
     }
 }

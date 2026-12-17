@@ -417,6 +417,8 @@ pub(super) struct CoefficientCovariance {
     pub(super) factorized_correction: Option<FactorizedSmoothingCorrection>,
     pub(super) correction_absence: Option<SmoothingCorrectionAbsence>,
     pub(super) rho_covariance: Option<Array2<f64>>,
+    /// How the coefficients follow the smoothing parameters, up to the sign.
+    slopes: Option<Array2<f64>>,
 }
 
 impl CoefficientCovariance {
@@ -586,6 +588,7 @@ impl CoefficientCovariance {
             ))
         })?;
         self.rho_covariance = Some(correction.rho_covariance);
+        self.slopes = Some(correction.slopes);
         self.correction_method = Some(SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
             active_rank: correction.factor.ncols(),
             rho_dimension: fit.rho.len(),
@@ -598,7 +601,7 @@ impl CoefficientCovariance {
     /// the first-order correction, and so does one whose average misses its precision.
     ///
     /// `constrained` is the conditional posterior and the `s·H⁻¹` it truncates. Where its draws meet
-    /// a constraint the first-order correction stays
+    /// a constraint, the parameters of the constrained coefficients keep their part
     /// ([`ConstrainedPosteriorGeometry::averaged_correction`]).
     fn average_over_strengths(
         &mut self,
@@ -606,14 +609,15 @@ impl CoefficientCovariance {
         dispersion: &FittedDispersion,
         constrained: Option<(&ConstrainedPosteriorGeometry, &Array2<f64>)>,
     ) -> Result<(), EstimationError> {
-        let (Some(ambient), Some(rho_covariance), false) = (
+        let (Some(ambient), Some(rho_covariance), Some(slopes), false) = (
             constrained.map(|(_, untruncated)| untruncated).or(self.conditional.as_ref()),
             &self.rho_covariance,
+            &self.slopes,
             dispersion.is_zero,
         ) else {
             return Ok(());
         };
-        let average = || {
+        let average = |walls: Option<&crate::strength_average::Walls>| {
             averaged_smoothing_correction(
                 fit.state,
                 fit.pirls,
@@ -622,12 +626,16 @@ impl CoefficientCovariance {
                 fit.hessian,
                 &(ambient / dispersion.covariance_scale),
                 rho_covariance,
+                slopes,
+                walls,
             )
+            .map_err(|error| error.to_string())
         };
         let averaged = match constrained {
-            Some((posterior, _)) => posterior.averaged_correction(ambient, average)?,
-            None => average()?,
-        };
+            Some((posterior, _)) => posterior.averaged_correction(ambient, average),
+            None => average(None),
+        }
+        .map_err(failed)?;
         if averaged.is_some() {
             self.first_order_correction = std::mem::replace(&mut self.correction, averaged);
             self.correction_method = Some(SmoothingCorrectionMethod::AveragedOverStrengths {
