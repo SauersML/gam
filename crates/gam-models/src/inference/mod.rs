@@ -16,4 +16,6 @@ pub mod summary_text;
 pub mod ctn;
 
 #[cfg(test)]
+mod flexible_prediction_tests;
+#[cfg(test)]
 mod marginal_slope_predict_tests;
