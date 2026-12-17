@@ -164,6 +164,10 @@ impl LinearOperator for StreamedCoordinates {
 }
 
 impl DenseDesignOperator for StreamedCoordinates {
+    fn to_dense(&self) -> Array2<f64> {
+        fast_ab(&self.rows.to_dense(), &self.transform)
+    }
+
     fn materialization_policy(&self) -> Option<MaterializationPolicy> {
         self.rows.materialization_policy()
     }

@@ -12,14 +12,14 @@ where
     acc.value()
 }
 
-/// The coordinates `γ = R·β` that a block of columns is solved in, where `AᵀA = RᵀR` is a penalty
-/// of the block, positive definite on it.
+/// The coordinates `γ = R·β` that a block of columns is solved in, where `RᵀR = Σ AₖᵀAₖ` sums the
+/// penalties of the block that measure an energy, and is positive definite on it.
 ///
 /// The basis of a smooth with a long length scale is nearly collinear: its coefficients are huge
 /// and cancel. `XᵀWX + S` squares the condition of `[W^½X; A]`, and once that exceeds `ε^-½` the
-/// determinants of the criterion have no digits left. That penalty measures the function rather
-/// than its coefficients, so in `γ` it is the identity, the columns are functions of unit size
-/// that differ, and only the change to `γ` itself pays for the collinearity, once.
+/// determinants of the criterion have no digits left. An energy measures the function rather than
+/// its coefficients, so in `γ` the columns are functions that differ, of unit energy in all, and
+/// only the change to `γ` itself pays for the collinearity, once.
 ///
 /// The model, the strengths and the criterion stay what they are: `ln|XᵀWX + S|` and `ln|S|₊` both
 /// lose `2·ln|R|`.
@@ -33,8 +33,9 @@ pub(crate) struct BlockChart {
 }
 
 impl BlockChart {
-    /// The chart of a block that `factor` penalizes, or `None` when its columns are dependent to
-    /// rounding: some factor within the error of the decomposition has a null direction.
+    /// The chart of a block whose energies have the stacked `factor`, or `None` when its columns
+    /// are dependent to rounding: some factor within the error of the decomposition has a null
+    /// direction.
     fn new(columns: std::ops::Range<usize>, factor: &Array2<f64>) -> Option<Self> {
         use gam_linalg::decompose::{QrMode, qr, solve};
         let p = columns.len();
@@ -58,36 +59,45 @@ impl BlockChart {
 
     /// The charts of the dense blocks of `x`, with `specs` put in their coordinates.
     ///
-    /// A block has one when every penalty that touches it covers exactly it, and one of them comes
-    /// with a factor that is positive definite on it.
+    /// A block has one when every penalty that touches it is given on exactly its columns, and
+    /// those that come with a factor are together positive definite on it.
     fn of_design(x: &DesignMatrix, specs: &mut [PenaltySpec]) -> Vec<Self> {
         use gam_terms::smooth::PenaltyStructureHint::{EnergyFactor, Ridge};
         let p = x.ncols();
         let mut charts: Vec<Self> = Vec::new();
         for index in 0..specs.len() {
-            let PenaltySpec::Block {
-                col_range,
-                structure_hint: Some(EnergyFactor(factor)),
-                ..
-            } = &specs[index]
-            else {
-                continue;
-            };
-            let columns = col_range.clone();
-            let is_apart = |other: &std::ops::Range<usize>| {
-                *other == columns || other.end <= columns.start || columns.end <= other.start
+            let columns = specs[index].col_range(p);
+            let is_apart = |spec: &PenaltySpec| match spec {
+                PenaltySpec::Block { col_range: other, .. } => {
+                    *other == columns || other.end <= columns.start || columns.end <= other.start
+                }
+                PenaltySpec::Dense(_) => false,
             };
             if columns.len() < 2
                 || charts.iter().any(|chart| chart.columns == columns)
-                || !specs.iter().all(|spec| is_apart(&spec.col_range(p)))
+                || !specs.iter().all(is_apart)
                 || !x.holds_dense_block(&columns)
             {
                 continue;
             }
-            let Some(chart) = Self::new(columns, factor) else {
+            let factors: Vec<_> = specs
+                .iter()
+                .filter_map(|spec| match spec {
+                    PenaltySpec::Block {
+                        col_range,
+                        structure_hint: Some(EnergyFactor(factor)),
+                        ..
+                    } if *col_range == columns => Some(factor.view()),
+                    _ => None,
+                })
+                .collect();
+            let Some(chart) = ndarray::concatenate(Axis(0), &factors)
+                .ok()
+                .and_then(|factor| Self::new(columns, &factor))
+            else {
                 continue;
             };
-            for (other, spec) in specs.iter_mut().enumerate() {
+            for spec in specs.iter_mut() {
                 let PenaltySpec::Block { local, col_range, structure_hint } = spec else {
                     continue;
                 };
@@ -95,12 +105,6 @@ impl BlockChart {
                     continue;
                 }
                 let factor = match &*structure_hint {
-                    // `R⁻ᵀ(RᵀR)R⁻¹`.
-                    _ if other == index => {
-                        *local = Array2::eye(col_range.len());
-                        *structure_hint = Some(Ridge(1.0));
-                        continue;
-                    }
                     Some(EnergyFactor(factor)) => factor.dot(&*chart.to_original),
                     Some(Ridge(scale)) => &*chart.to_original * scale.sqrt(),
                     None => {
@@ -143,15 +147,26 @@ impl BlockChart {
         &self,
         derivative: &crate::estimate::reml::HyperPenaltyDerivative,
     ) -> Option<crate::estimate::reml::HyperPenaltyDerivative> {
-        let p = derivative.ncols();
-        let (columns, local) = derivative.embedded_block()?;
-        (*columns == self.columns).then(|| {
-            crate::estimate::reml::HyperPenaltyDerivative::from_embedded(
-                self.congruence(local),
-                columns.clone(),
-                p,
-            )
-        })
+        let own = &self.columns;
+        let local = match derivative.embedded_block() {
+            Some((columns, local)) if columns == own => self.congruence(local),
+            Some((columns, _)) if columns.end <= own.start || own.end <= columns.start => {
+                return None;
+            }
+            _ => {
+                let whole = derivative.scaled_materialize(1.0);
+                let local = whole.slice(s![own.clone(), own.clone()]).to_owned();
+                if local.iter().all(|&value| value == 0.0) {
+                    return None;
+                }
+                self.congruence(&local)
+            }
+        };
+        Some(crate::estimate::reml::HyperPenaltyDerivative::from_embedded(
+            local,
+            own.clone(),
+            derivative.ncols(),
+        ))
     }
 
     /// The derivative of the columns of this block, in its coordinates.
