@@ -184,7 +184,7 @@ pub(crate) fn assemble_fit_at_mode<F: CustomFamily + Clone + Send + Sync + 'stat
         specs,
         &inner.block_states,
         inner.log_likelihood,
-        inner.penalty_value,
+        inner.penalties.block_values(&inner.block_states).as_deref(),
         inner.penalties.s_lambdas(),
     )?;
     if let Some(CoefficientModeRefusal::NotIdentified { reason }) = not_identified {

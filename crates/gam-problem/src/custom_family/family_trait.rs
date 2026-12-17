@@ -401,15 +401,17 @@ pub trait CustomFamily {
     /// of the kind about the modes it passes.
     ///
     /// `states` are the mode's coefficient states, `log_likelihood` and
-    /// `penalty_value` the two terms of the objective it minimised, and
-    /// `s_lambdas` each block's `S_λ` at the selected smoothing parameters. The
-    /// default refuses nothing.
+    /// `block_penalties` the terms of the objective it minimised, and
+    /// `s_lambdas` each block's `S_λ` at the selected smoothing parameters. A block's
+    /// penalty is the solve's own value: `½βᵀS_λβ` formed again from `S_λ` loses it in
+    /// rounding under heavy smoothing. It is `None` where a penalty acts on all blocks
+    /// together. The default refuses nothing.
     fn coefficient_mode_refusal(
         &self,
         specs: &[ParameterBlockSpec],
         states: &[ParameterBlockState],
         log_likelihood: f64,
-        penalty_value: f64,
+        block_penalties: Option<&[f64]>,
         s_lambdas: &[Array2<f64>],
     ) -> Result<Option<CoefficientModeRefusal>, String> {
         // "Nothing refutes this mode" is a statement about one coefficient point
@@ -421,7 +423,10 @@ pub trait CustomFamily {
             "coefficient mode refusal: one S_λ per block"
         );
         assert!(
-            log_likelihood.is_finite() && penalty_value.is_finite(),
+            log_likelihood.is_finite()
+                && block_penalties.is_none_or(|shares| {
+                    shares.len() == specs.len() && shares.iter().all(|share| share.is_finite())
+                }),
             "coefficient mode refusal: a converged mode has a finite objective"
         );
         Ok(None)

@@ -35,7 +35,7 @@ use gam_solve::estimate::outer_eval_capture::{
 ///
 /// The steps between two checks double, from one, so a search of `n` accepted steps makes about
 /// `log₂ n` of them, and an evaluation at the followed mode's own θ, as a certificate asks for,
-/// is one more. In between, a θ where another start would reach a lower mode prices the followed
+/// is one more. That one lengthens the next stretch only by the steps it covered. In between, a θ where another start would reach a lower mode prices the followed
 /// one. A check where the starts part ends the following, and so do a refused solve and a lower
 /// mode past the saddle: every later evaluation solves from every start until they agree again.
 ///
@@ -62,7 +62,7 @@ impl StartAgreement {
 
     /// The agreement after a check that found one mode, `last` being the one before it.
     fn renewed(last: Option<Self>) -> Self {
-        Self { followed: 0, span: last.map_or(1, |last| 2 * last.span) }
+        Self { followed: 0, span: last.map_or(1, |last| last.span + last.followed) }
     }
 }
 

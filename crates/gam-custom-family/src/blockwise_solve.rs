@@ -736,6 +736,19 @@ impl BlockPenaltyRoots {
             magnitude,
         }
     }
+
+    /// Each block's share of [`Self::value`], or `None` where a term acts on all blocks together.
+    pub(crate) fn block_values(&self, states: &[ParameterBlockState]) -> Option<Vec<f64>> {
+        let share = |(b, state): (usize, &ParameterBlockState)| {
+            self.block_terms(b)
+                .map(|term| {
+                    let coefficients = state.beta.slice(ndarray::s![term.columns.clone()]);
+                    root_term_value(term.root.view(), term.lambda, 0.0, coefficients).value
+                })
+                .sum()
+        };
+        (!self.has_joint).then(|| states.iter().enumerate().map(share).collect())
+    }
 }
 
 /// Block `b`'s roots at `log_lambdas` and its curvature `S_λ = Σ_k λ_k R_kᵀR_k`
@@ -1095,6 +1108,35 @@ mod block_penalty_roots_tests {
         let increment = value(&moved) - value(&beta);
         let mean_slope = 0.5 * (&gradient(&beta) + &gradient(&moved)).dot(&delta);
         assert!((increment - mean_slope).abs() <= 1e-12 * value(&beta));
+    }
+
+    /// A block's share is the value of its own terms, and a term of all blocks belongs to none.
+    #[test]
+    fn a_blocks_share_of_the_penalty_is_the_value_of_its_own_terms_3003() {
+        let beta = near_null_beta();
+        let alone = |log_lambda: f64| {
+            let (specs, log_lambdas) = reweighted_difference_block(log_lambda);
+            let roots = BlockPenaltyRoots::new(&specs, &log_lambdas, None).expect("roots");
+            roots.value(&at(&beta)).value
+        };
+        let (mut specs, mut log_lambdas) = reweighted_difference_block(2.0);
+        let (stiff_specs, stiff_log_lambdas) = reweighted_difference_block(30.0);
+        specs.extend(stiff_specs);
+        log_lambdas.extend(stiff_log_lambdas);
+        let states = [at(&beta), at(&beta)].concat();
+        let roots = BlockPenaltyRoots::new(&specs, &log_lambdas, None).expect("roots");
+        assert_eq!(roots.block_values(&states), Some(vec![alone(2.0), alone(30.0)]));
+
+        let held = gam_problem::HeldDirection {
+            direction: Array1::ones(14),
+            strength: 40.0,
+            place: 3.0,
+        };
+        let bundle = gam_problem::JointPenaltyBundle::new(Arc::new(Vec::new()), Vec::new(), 14)
+            .and_then(|bundle| bundle.holding(held))
+            .expect("a held direction");
+        let roots = BlockPenaltyRoots::new(&specs, &log_lambdas, Some(&bundle)).expect("roots");
+        assert_eq!(roots.block_values(&states), None);
     }
 
     /// #2954 (supersedes gam#2959's `block_quadratic_penalty_accumulation_matches_

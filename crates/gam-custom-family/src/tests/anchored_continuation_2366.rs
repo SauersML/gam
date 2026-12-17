@@ -1269,6 +1269,13 @@ fn a_search_follows_the_mode_its_starts_agree_on_3173() {
     assert!(mode.was_followed());
     assert_eq!(step(&mut mode, 2.4), 2, "a followed mode is checked at its own θ");
     assert!(!mode.was_followed());
+    // A search that evaluates each point twice checks at every step. The stretch then grows with
+    // the steps made and not with the number of checks.
+    for k in 1..=70 {
+        let rho = 2.4 - 1e-3 * f64::from(k);
+        assert_eq!([step(&mut mode, rho), step(&mut mode, rho)], [1, 2]);
+    }
+    assert_eq!(mode.agreement, Some(StartAgreement { followed: 0, span: 4 + 1 + 70 }));
 
     incumbent_refuses.set(true);
     assert_eq!(step(&mut mode, 2.3), 2, "a refused solve brings the other start back");

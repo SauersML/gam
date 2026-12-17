@@ -197,7 +197,7 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         specs: &[ParameterBlockSpec],
         states: &[ParameterBlockState],
         log_likelihood: f64,
-        penalty_value: f64,
+        block_penalties: Option<&[f64]>,
         s_lambdas: &[Array2<f64>],
     ) -> Result<Option<CoefficientModeRefusal>, String> {
         let geometry = FrozenTimeGeometry::new(self)?;
@@ -208,7 +208,7 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
             states,
             s_lambdas,
             log_likelihood,
-            penalty_value,
+            block_penalties,
         )?;
         log::debug!("[survival-marginal-slope] frozen-time certificate {verdict:?}");
         Ok(verdict
