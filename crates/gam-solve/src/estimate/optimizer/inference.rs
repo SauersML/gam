@@ -417,6 +417,8 @@ pub(super) struct CoefficientCovariance {
     pub(super) factorized_correction: Option<FactorizedSmoothingCorrection>,
     pub(super) correction_absence: Option<SmoothingCorrectionAbsence>,
     pub(super) rho_covariance: Option<Array2<f64>>,
+    /// How the coefficients follow the smoothing parameters, up to the sign.
+    slopes: Option<Array2<f64>>,
 }
 
 impl CoefficientCovariance {
@@ -586,6 +588,7 @@ impl CoefficientCovariance {
             ))
         })?;
         self.rho_covariance = Some(correction.rho_covariance);
+        self.slopes = Some(correction.slopes);
         self.correction_method = Some(SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
             active_rank: correction.factor.ncols(),
             rho_dimension: fit.rho.len(),
@@ -606,9 +609,10 @@ impl CoefficientCovariance {
         dispersion: &FittedDispersion,
         constrained: Option<(&ConstrainedPosteriorGeometry, &Array2<f64>)>,
     ) -> Result<(), EstimationError> {
-        let (Some(ambient), Some(rho_covariance), false) = (
+        let (Some(ambient), Some(rho_covariance), Some(slopes), false) = (
             constrained.map(|(_, untruncated)| untruncated).or(self.conditional.as_ref()),
             &self.rho_covariance,
+            &self.slopes,
             dispersion.is_zero,
         ) else {
             return Ok(());
@@ -622,6 +626,7 @@ impl CoefficientCovariance {
                 fit.hessian,
                 &(ambient / dispersion.covariance_scale),
                 rho_covariance,
+                slopes,
                 walls,
             )
             .map_err(|error| error.to_string())

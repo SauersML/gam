@@ -2749,7 +2749,8 @@ fn survival_unified_fit_result(
                     &[],
                 ) {
                     Ok(inverted) => {
-                        let factor = ambient_conditional.dot(&u_mat).dot(&inverted.root);
+                        let slopes = ambient_conditional.dot(&u_mat);
+                        let factor = slopes.dot(&inverted.root);
                         let mut first_order = factor.dot(&factor.t());
                         gam_linalg::matrix::symmetrize_in_place(&mut first_order);
                         let average = |walls: Option<&gam_solve::strength_average::Walls>| {
@@ -2761,7 +2762,12 @@ fn survival_unified_fit_result(
                                 strengths: &lambdas,
                                 noise: gam_solve::strength_average::NoiseVariance::Known(1.0),
                             }
-                            .averaged_correction(&ambient_conditional, &inverted.inverse(), walls)
+                            .averaged_correction(
+                                &ambient_conditional,
+                                &inverted.inverse(),
+                                &slopes,
+                                walls,
+                            )
                         };
                         let averaged = match constrained_posterior.as_ref() {
                             Some(law) => law.averaged_correction(&ambient_conditional, average),

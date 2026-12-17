@@ -150,9 +150,9 @@ impl QuadraticFit<'_> {
     /// `H⁻¹`, and `V_ρ = rho_covariance` is the covariance of `ln λ`, zero for a strength at its
     /// limit. A strength behind its last row is fixed and has no average.
     ///
-    /// A strength without an average keeps its part of the first-order correction `J·V_ρ·Jᵀ`. The
-    /// coefficients are reported at their mode, so the average's distance from it belongs to their
-    /// variance.
+    /// A strength without an average keeps its part of the first-order correction `J·V_ρ·Jᵀ`, where
+    /// `slopes` is the `J = ∂β̂/∂ln λ` of that correction, with either sign. The coefficients are
+    /// reported at their mode, so the average's distance from it belongs to their variance.
     ///
     /// `None` where the `walls` leave no strength to average over, and where an average misses its
     /// precision. A fit is not lost over that: it publishes the first-order correction and names
@@ -161,13 +161,14 @@ impl QuadraticFit<'_> {
         &self,
         inverse: &Array2<f64>,
         rho_covariance: &Array2<f64>,
+        slopes: &Array2<f64>,
         walls: Option<&Walls>,
     ) -> Result<Option<Array2<f64>>, String> {
         let mut searched = self.penalties.iter().take(rho_covariance.nrows());
         if walls.is_some_and(|walls| searched.all(|penalty| walls.act_on(penalty))) {
             return Ok(None);
         }
-        match self.smoothing_correction(inverse, rho_covariance, walls) {
+        match self.smoothing_correction(inverse, rho_covariance, slopes, walls) {
             Ok(correction) => Ok(Some(correction)),
             Err(missed @ LineError::Unresolved { .. }) => {
                 log::warn!("{FIRST_ORDER_ONLY} The reason: {missed}");
@@ -181,17 +182,17 @@ impl QuadraticFit<'_> {
         &self,
         inverse: &Array2<f64>,
         rho_covariance: &Array2<f64>,
+        slopes: &Array2<f64>,
         walls: Option<&Walls>,
     ) -> Result<Array2<f64>, LineError<String>> {
         let refused = |error: ndarray::ShapeError| LineError::Point(error.to_string());
         let p = inverse.nrows();
         let at_fit = self.noise.at_the_fit();
-        let mode = walls.map_or_else(|| inverse.dot(self.response), |walls| walls.mode.clone());
         let mut noise = at_fit;
         let mut correction = Array2::<f64>::zeros((p, p));
         let mut shift = Array1::<f64>::zeros(p);
         let searched = rho_covariance.nrows();
-        let mut slopes = Array2::<f64>::zeros((p, searched));
+        let mut slopes = slopes.slice(s![.., ..searched]).to_owned();
         // The narrowed directions `V`, scaled so that the Hessian grows by `HV·VᵀH`, and `HV`.
         let mut narrowed = Array2::<f64>::zeros((p, 0));
         let mut images = Array2::<f64>::zeros((p, 0));
@@ -203,11 +204,9 @@ impl QuadraticFit<'_> {
                 self.averaged_over(index, walls)?
             };
             let Some(mut average) = average else {
-                let force = penalty.local.dot(&mode.slice(s![columns.clone()]));
-                let slope = inverse.slice(s![.., columns]).dot(&force) * -self.strengths[index];
-                slopes.column_mut(index).assign(&slope);
                 continue;
             };
+            slopes.column_mut(index).fill(0.0);
             for (direction, change) in average.change().into_iter().enumerate() {
                 if change >= 0.0 {
                     average.between[[direction, direction]] += change;

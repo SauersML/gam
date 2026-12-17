@@ -91,6 +91,8 @@ pub(crate) struct FirstOrderCorrection {
     /// fit that can't hold a `p × p` matrix keeps the correction in this form (#3283).
     pub factor: Array2<f64>,
     pub rho_covariance: Array2<f64>,
+    /// `−J`.
+    pub slopes: Array2<f64>,
 }
 
 /// The inverse `V_ρ = R·Rᵀ` of the outer Hessian on the directions whose curvature it resolves.
@@ -397,9 +399,11 @@ pub(crate) fn first_order_correction(
     let response = sensitivity
         .mode_response(slopes.view())
         .ok_or("the response of the mode to the smoothing parameters has no finite solution")?;
+    let slopes = fit.reparam_result.qs.dot(&response);
     Ok(FirstOrderCorrection {
-        factor: fit.reparam_result.qs.dot(&response.dot(&inverted.root)),
+        factor: slopes.dot(&inverted.root),
         rho_covariance: inverted.inverse(),
+        slopes,
     })
 }
 
@@ -414,6 +418,7 @@ pub(crate) fn averaged_smoothing_correction(
     hessian: &Array2<f64>,
     inverse: &Array2<f64>,
     rho_covariance: &Array2<f64>,
+    slopes: &Array2<f64>,
     walls: Option<&crate::strength_average::Walls>,
 ) -> Result<Option<Array2<f64>>, EstimationError> {
     use crate::strength_average::{NoiseVariance, QuadraticFit};
@@ -481,7 +486,7 @@ pub(crate) fn averaged_smoothing_correction(
         strengths,
         noise,
     }
-    .averaged_correction(inverse, rho_covariance, walls)
+    .averaged_correction(inverse, rho_covariance, slopes, walls)
     .map_err(failed)
 }
 

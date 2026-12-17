@@ -2390,7 +2390,7 @@ pub(crate) fn smoothing_corrected(
             strengths: &strengths,
             noise: NoiseVariance::Known(1.0),
         }
-        .averaged_correction(&ambient, &rho_covariance, walls)
+        .averaged_correction(&ambient, &rho_covariance, &slopes, walls)
     };
     let averaged = match posterior {
         Some(posterior) => posterior.averaged_correction(&ambient, average),
