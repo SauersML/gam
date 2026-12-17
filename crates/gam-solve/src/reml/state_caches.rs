@@ -1,4 +1,4 @@
-use super::canonical_rows::CanonicalRows;
+use super::closed_rows::ClosedRows;
 use super::*;
 use gam_math::branch_free::{Row, RowKernel, sweep_rows};
 use gam_problem::laplace_sampler_contract::BlockNodeEvaluation;
@@ -271,8 +271,8 @@ pub(crate) fn reml_fixed_glm_dispersion(
 /// penalty-score form instead left out `∇J·δ`, a first-order term, and
 /// measured `Δ_b ≈ 9.3` on the same fold's Firth retry.
 ///
-/// A canonical one-parameter family's rows are read in closed form
-/// ([`CanonicalRows`]). Every other family's `D/2` and η-score come from one
+/// The rows of a canonical one-parameter family and of a probit are read in closed
+/// form ([`ClosedRows`]). Every other family's `D/2` and η-score come from one
 /// fallible row oracle, as do the rows of a node that leaves the closed form's
 /// range; `φ = 1` for families whose reported deviance already carries the likelihood scale
 /// (including fixed-scale Gaussian and Beta), and is the EDM dispersion for
@@ -304,7 +304,7 @@ pub(crate) struct Gam784BlockTarget<'t> {
     /// The prior weights on the likelihood scale `-ln φ`, formed once for the
     /// node sweeps that evaluate every row at every quadrature node.
     pub(crate) row_measures: Vec<crate::pirls::DevianceRowMeasure>,
-    pub(crate) canonical_rows: Option<Arc<CanonicalRows>>,
+    pub(crate) closed_rows: Option<Arc<ClosedRows>>,
     /// Family/link spec for the deviance and the inverse link.
     pub(crate) likelihood: GlmLikelihoodSpec,
     pub(crate) inverse_link: InverseLink,
@@ -462,7 +462,7 @@ impl Gam784BlockTarget<'_> {
         let rows = 0..scratch.displacement.len();
         self.displacement(rows, t, &mut scratch.displacement);
         let evaluated = self
-            .canonical_node(t, scratch, with_band)
+            .closed_node(t, scratch, with_band)
             .or_else(|| self.oracle_node(t, scratch, with_band).ok())
             .filter(|(excess, _)| excess.is_finite());
         match evaluated {
@@ -481,13 +481,13 @@ impl Gam784BlockTarget<'_> {
 
     /// [`Self::node`]'s excess and band from the closed form, with the displaced
     /// score left in the scratch.
-    fn canonical_node(
+    fn closed_node(
         &self,
         t: ArrayView1<'_, f64>,
         scratch: &mut NodeScratch,
         with_band: bool,
     ) -> Option<(f64, f64)> {
-        let rows = self.canonical_rows.as_ref()?;
+        let rows = self.closed_rows.as_ref()?;
         let NodeScratch { displacement: s, score, rows: moved } = scratch;
         let weights = contiguous(&self.weights_obs);
         let excess = rows.excess(s, weights, contiguous(&self.base_neg_score_at_mode), score);
@@ -507,7 +507,7 @@ impl Gam784BlockTarget<'_> {
         gam_linalg::roundoff::accumulation_growth(self.block_vecs.nrows() + self.block_vecs.ncols())
     }
 
-    /// [`Self::canonical_node`] from the family's row oracle.
+    /// [`Self::closed_node`] from the family's row oracle.
     fn oracle_node(
         &self,
         t: ArrayView1<'_, f64>,
@@ -786,7 +786,7 @@ impl BlockExcessTarget for Gam784BlockTarget<'_> {
         self.single_node(t, false, false).excess
     }
 
-    /// What the row surface rounds ([`CanonicalRows::excess_band`],
+    /// What the row surface rounds ([`ClosedRows::excess_band`],
     /// `Gam784BlockTarget::oracle_band`), and what the displacement
     /// `s = (X_t V_b) t` does: its entries round within `γ_{p+m}·(|X_t|·|V_b|·|t|)_i`
     /// (Higham, *ASNA* 2nd ed., §3.5, for the two products in turn). The same
@@ -996,7 +996,7 @@ mod exact_deviance_state_cache_tests {
             block_vecs,
             weights_obs,
             weights_obs_log_abs,
-            canonical_rows: CanonicalRows::new(&likelihood, &inverse_link, eta_hat.view(), prior_weights.view(), 1.0)
+            closed_rows: ClosedRows::new(&likelihood, &inverse_link, eta_hat.view(), y.view(), prior_weights.view(), 1.0)
                 .map(Arc::new),
             row_measures: crate::pirls::DevianceRowMeasure::rows(prior_weights.view(), 0.0),
             y,
@@ -1063,19 +1063,25 @@ mod exact_deviance_state_cache_tests {
     /// reads within the two routes' own bands of the other.
     #[test]
     fn closed_form_rows_match_the_row_oracle() {
-        for response in [ResponseFamily::Binomial, ResponseFamily::Poisson] {
+        for (response, link) in [
+            (ResponseFamily::Binomial, StandardLink::Logit),
+            (ResponseFamily::Binomial, StandardLink::Probit),
+            (ResponseFamily::Poisson, StandardLink::Log),
+        ] {
             let (x, eta_hat, logit_weights, y) = replicated_logit_rows(3);
-            let (link, weights_obs) = match response {
-                ResponseFamily::Binomial => (StandardLink::Logit, logit_weights),
-                _ => (StandardLink::Log, eta_hat.mapv(f64::exp)),
+            let weights_obs = match response {
+                ResponseFamily::Binomial => logit_weights,
+                _ => eta_hat.mapv(f64::exp),
             };
+            // A canonical row cancels less than the oracle's; a probit's as much.
+            let canonical = !matches!(link, StandardLink::Probit);
             let likelihood =
                 GlmLikelihoodSpec::canonical(LikelihoodSpec::new(response, InverseLink::Standard(link)));
             let block_vecs = array![[0.6, 0.0], [0.8, 0.0], [0.0, 1.0]];
             let mut target = target(&x, block_vecs, eta_hat, weights_obs, y, likelihood);
             let nodes = array![[0.0, 0.4, -1.1, 2.0, 1e-4], [0.0, -0.7, 0.3, 1.5, -3e-4]];
             let closed = target.excess_band_and_displaced_neg_score_batch(&nodes);
-            assert!(target.canonical_rows.take().is_some());
+            assert!(target.closed_rows.take().is_some());
             let oracle = target.excess_band_and_displaced_neg_score_batch(&nodes);
             for (closed, oracle) in closed.iter().zip(&oracle) {
                 assert!(
@@ -1085,7 +1091,7 @@ mod exact_deviance_state_cache_tests {
                     oracle.excess,
                     oracle.rounding_band
                 );
-                assert!(closed.rounding_band <= oracle.rounding_band);
+                assert!(!canonical || closed.rounding_band <= oracle.rounding_band);
                 let scores = |node: &BlockNodeEvaluation| node.displaced_neg_score.clone().expect("a score");
                 for (closed, oracle) in scores(closed).iter().zip(&scores(oracle)) {
                     approx::assert_abs_diff_eq!(closed, oracle, epsilon = 1e-13 * oracle.abs().max(1.0));
@@ -1353,7 +1359,7 @@ mod exact_deviance_state_cache_tests {
             weights_obs,
             weights_obs_log_abs,
             y: y.clone(),
-            canonical_rows: CanonicalRows::new(&likelihood, &inverse_link, eta_hat.view(), prior_weights.view(), 1.0)
+            closed_rows: ClosedRows::new(&likelihood, &inverse_link, eta_hat.view(), y.view(), prior_weights.view(), 1.0)
                 .map(Arc::new),
             row_measures: crate::pirls::DevianceRowMeasure::rows(prior_weights.view(), 0.0),
             prior_weights,

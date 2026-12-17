@@ -41,6 +41,8 @@ mod block_quadrature;
 mod block_quadrature_correction;
 #[path = "canonical_rows.rs"]
 mod canonical_rows;
+#[path = "closed_rows.rs"]
+mod closed_rows;
 #[path = "gradient_hessian.rs"]
 mod gradient_hessian;
 #[path = "objective.rs"]
