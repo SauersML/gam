@@ -25,9 +25,6 @@
   of its own as it was given. `linear(x, min=...)` on a covariate of size 1e8, such as a position in
   base pairs, was refused, and so was a penalized slope beside a smooth on one of size 1e-8. The column
   and its penalty are now scaled for the solve, by a power of two.
-- **A smooth beside a penalized slope gets the same basis in any unit of the slope's covariate.** On a
-  covariate of size 1e8, such as a position in base pairs, the smooth's own penalties were taken for
-  zero when the size of its basis was chosen, so the size could be wrong.
 - **The posterior of a constrained fit keeps its covariance.** The integration rule behind it takes
   the constraints one after another and used to subtract each from the covariance of the rest. With
   more constraints than free directions one of them can have next to no variance left, and the rule
