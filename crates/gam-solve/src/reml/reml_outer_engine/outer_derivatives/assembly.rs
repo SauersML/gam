@@ -30,17 +30,6 @@ struct OuterCoordinate<'a> {
     ext: Option<usize>,
 }
 
-impl OuterCoordinate<'_> {
-    /// `Ḣ·v`.
-    fn apply_drift(&self, v: &Array1<f64>) -> Array1<f64> {
-        let mut image = self.frozen_drift.mul_vec(v);
-        if let Some(correction) = self.correction {
-            image += &correction.apply(v);
-        }
-        image
-    }
-}
-
 /// The parts of one pair that need no second mode response.
 struct OuterPair {
     a: f64,
@@ -431,15 +420,7 @@ fn factored_cross_traces(
             .map(|&(_, wide, _)| wide)
             .collect::<BTreeSet<_>>()
             .into_iter()
-            .map(|wide| {
-                let image = match &drifts[wide] {
-                    DriftDerivResult::Dense(matrix) => {
-                        gam_linalg::faer_ndarray::fast_ab(matrix, &inverse)
-                    }
-                    DriftDerivResult::Operator(operator) => operator.mul_mat(&inverse),
-                };
-                (wide, image)
-            })
+            .map(|wide| (wide, drifts[wide].apply_to_columns(&inverse)))
             .collect();
         let solved: BTreeMap<usize, Array2<f64>> = active
             .iter()
@@ -496,12 +477,30 @@ fn second_response_traces(
     let subspace = solution.penalty_subspace_trace.as_deref();
     let modes: Vec<&Array1<f64>> = coords.iter().map(|coord| coord.v).collect();
     let rhs_correction = deriv.mode_response_rhs_correction();
+    // `∂ⱼH·vᵢ` for every `i` and `DᵦH[β̇ⱼ]·vᵢ` for `i ≤ j`, one matrix product per coordinate: a
+    // drift that lives in the rows walks them once for all the modes it meets, not once per pair.
+    let mut stacked = Array2::<f64>::zeros((modes.first().map_or(0, |v| v.len()), modes.len()));
+    for (mut column, mode) in stacked.columns_mut().into_iter().zip(&modes) {
+        column.assign(*mode);
+    }
+    let images: Vec<(Array2<f64>, Option<Array2<f64>>)> = coords
+        .par_iter()
+        .enumerate()
+        .map(|(j, coord)| {
+            let met = stacked.slice(ndarray::s![.., ..=j]).to_owned();
+            let correction = coord.correction.map(|correction| correction.apply_to_columns(&met));
+            (coord.frozen_drift.mul_mat(&stacked), correction)
+        })
+        .collect();
     let right_hand_sides: Vec<Array1<f64>> = indices
         .par_iter()
         .zip(pairs)
         .map(|(&(i, j), pair)| {
-            let mut rhs = coords[j].apply_drift(coords[i].v);
-            rhs += &coords[i].frozen_drift.mul_vec(coords[j].v);
+            let (frozen, correction) = &images[j];
+            let mut rhs = &frozen.column(i) + &images[i].0.column(j);
+            if let Some(correction) = correction {
+                rhs += &correction.column(i);
+            }
             if let Some(g) = &pair.g {
                 rhs -= g;
             }
