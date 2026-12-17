@@ -27,9 +27,10 @@
 //! passed for noise. So the roughest bends of another smooth keep the prior of the fit
 //! ([`KeptPrior`]), and a larger basis costs the test nothing. Rough is told by the smooth's one
 //! penalty on shape and not by its fitted strength. Projected out are, from the smoothest on, the
-//! functions it leaves free, as many bends as a basis of the starting size has, and every bend up
-//! to the last that the data determine more than the prior does. What is left of a real curve in
-//! the others is below their noise. A smooth with several such penalties is projected out whole.
+//! functions it leaves free, as many bends as an optimal fit to these rows can keep
+//! ([`crate::basis::penalized_resolution_rank`]), and every bend up to the last that the data
+//! determine more than the prior does. What is left of a real curve in the others is below their
+//! noise. A smooth with several such penalties is projected out whole.
 //!
 //! The other exception is a genuine random effect (`group(g)`). Its levels are
 //! draws from the fitted prior, not fixed unknowns, so `β̃_o` keeps that prior

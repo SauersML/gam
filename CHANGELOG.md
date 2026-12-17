@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **A default `s(x)` starts with at most 11 functions, however many rows there are.** Its first size
+  grew with the cube root of the rows, to 61 functions at 200,000, and a model with 20 smooths was
+  fitted with 1,201 columns although most curves need far fewer. Every larger size is still compared
+  on the rows of the first fit, and a smooth that needs one gets it in the next.
 - **The p-value of a slope or smooth no longer loses its power beside a smooth with many knots.** The
   test removed every column of the other smooths from the data. A smooth that had grown to 27 columns
   on 40 rows left almost nothing to test with, and a slope of three standard errors came out at

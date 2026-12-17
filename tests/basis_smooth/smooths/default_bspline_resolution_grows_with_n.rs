@@ -31,16 +31,16 @@ fn fit(n: usize, seed: u64, truth: fn(f64) -> f64) -> (f64, usize, f64) {
 #[test]
 fn the_error_of_the_default_smooth_falls_with_the_number_of_rows() {
     let fits = [1_000, 4_000, 16_000].map(|n| fit(n, 919, |x| (4.0 * TAU * x).sin()));
-    assert!(fits.iter().all(|fit| fit.1 > 11), "a basis did not grow: {fits:?}");
+    assert!(fits.iter().all(|fit| fit.1 > 10), "a basis did not grow: {fits:?}");
     assert!(fits[0].0 > fits[1].0 && fits[1].0 > fits[2].0, "the errors are {fits:?}");
     assert!(fits[2].0 < 0.03, "the error at 16,000 rows is {}", fits[2].0);
 }
 
 /// One sample can keep a little curvature and even earn a larger basis, so this looks at the
-/// medians of five. The basis keeps its first size: two functions of the null space and the
-/// cube root of n more, less one for the intercept (#3331). On noise each of the two penalties
-/// leaves nothing in about two samples of three, so both do in fewer than half of them. The rest
-/// keep the line or a bend, which is one or two degrees of freedom.
+/// medians of five. The basis keeps its first size: the 11 functions of seven knots, less one for
+/// the intercept. On noise each of the two penalties leaves nothing in about two samples of three,
+/// so both do in fewer than half of them. The rest keep the line or a bend, which is one or two
+/// degrees of freedom.
 #[test]
 fn the_default_smooth_of_a_line_or_of_noise_stays_small() {
     let truths: [(f64, f64, fn(f64) -> f64); 2] =
@@ -50,7 +50,7 @@ fn the_default_smooth_of_a_line_or_of_noise_stays_small() {
         let (mut columns, mut edf) = (fits.map(|fit| fit.1), fits.map(|fit| fit.2));
         columns.sort();
         edf.sort_by(f64::total_cmp);
-        assert_eq!(columns[2], 17, "the bases have {columns:?} functions");
+        assert_eq!(columns[2], 10, "the bases have {columns:?} functions");
         let gap = (edf[2] - expected).abs();
         assert!(gap < limit, "the degrees of freedom are {edf:?}, not {expected}");
     }

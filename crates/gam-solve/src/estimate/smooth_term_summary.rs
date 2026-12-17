@@ -71,8 +71,8 @@ impl SummaryBlockOffset {
     }
 
     /// The smooths of this block that keep a prior beside a tested term, for a fit to `rows` rows:
-    /// those with one penalty on shape and more bends than a basis of the starting size. A curve
-    /// held to a shape is projected out whole.
+    /// those with one penalty on shape and more bends than an optimal fit to these rows can keep
+    /// ([`penalized_resolution_rank`]). A curve held to a shape is projected out whole.
     fn neighbours(self, design: &TermCollectionDesign, rows: usize) -> Vec<NeighbourSmooth> {
         let first = self.first_smooth(design);
         let neighbour = |term: &SmoothTerm| {

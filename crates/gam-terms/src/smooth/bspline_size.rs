@@ -19,9 +19,9 @@
 use super::size_score::{Evidence, LANES, Lanes, Noise, Scale, SizeScore};
 use super::{AdaptiveResolution, FactorSmoothFlavour, SmoothBasisSpec};
 use crate::basis::{
-    BSplineBoundaryConditions, BSplineEndpointBoundaryCondition, BSplineKnotPlacement,
-    BSplineKnotSpec, BandedRows, BasisError, BsplineRows, OneDimensionalBoundary,
-    automatic_knot_vector, refined_internal_knots,
+    BSplineBasisSpec, BSplineBoundaryConditions, BSplineEndpointBoundaryCondition,
+    BSplineKnotPlacement, BSplineKnotSpec, BandedRows, BasisError, BsplineRows,
+    OneDimensionalBoundary, automatic_knot_vector, refined_internal_knots,
 };
 use gam_math::roundoff::accumulation_growth;
 use gam_math::special::gauss_legendre;
@@ -73,6 +73,17 @@ pub struct NeededSizes {
     pub certified: bool,
 }
 
+/// Whether [`needed_internal_knots`] can score the sizes of an open B-spline with this `spec`
+/// from `internal_knots` on.
+pub(super) fn scores_sizes_of(spec: &BSplineBasisSpec, internal_knots: usize) -> bool {
+    let lost = Ends::new(spec.boundary_conditions).lost;
+    spec.penalty_order == 2
+        && spec.degree >= 2
+        && matches!(spec.boundary, OneDimensionalBoundary::Open)
+        && !spec.boundary_conditions.has_nonzero_anchor()
+        && internal_knots >= lost[0] + lost[1]
+}
+
 /// The sizes of `basis` for `data`, from the one it has to the one it needs: the
 /// smallest size of its nested chain, up to `limit`, that meets the data
 /// ([`WorkingData::is_met_by`]) or whose evidence no other size betters by more
@@ -121,13 +132,10 @@ pub fn needed_internal_knots(
         }
         _ => return Ok(None),
     };
-    let open = matches!(spec.boundary, OneDimensionalBoundary::Open)
-        && !spec.boundary_conditions.has_nonzero_anchor();
-    let ends = Ends::new(spec.boundary_conditions);
-    let enough = num_internal_knots >= ends.lost[0] + ends.lost[1];
-    if spec.penalty_order != 2 || spec.degree < 2 || !open || !enough {
+    if !scores_sizes_of(spec, num_internal_knots) {
         return Ok(None);
     }
+    let ends = Ends::new(spec.boundary_conditions);
     let group = |row: usize| {
         group_col.map_or(0, |column| gam_data::canonical_level_bits(values[[row, column]]))
     };
