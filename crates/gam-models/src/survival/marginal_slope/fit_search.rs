@@ -258,9 +258,6 @@ impl<'a> SurvivalFitSearch<'a> {
         let outer_policy = seed_family.outer_derivative_policy(&seed_blocks, self.options);
         let walk_signals = OuterWalkSignals::default();
         let mode_branch = RefCell::new(ExactCoefficientModeBranch::new(walk_signals.clone()));
-        // The driver hands over a cached flat β before any evaluation; the block widths
-        // that split it are known at the first one.
-        let pending_beta_seed = RefCell::new(None::<Array1<f64>>);
         let last_layout =
             RefCell::new(None::<(Array1<f64>, crate::custom_family::SharedCustomFamilyHyperLayout)>);
         optimize_spatial_length_scale_exact_joint_typed(
@@ -314,21 +311,6 @@ impl<'a> SurvivalFitSearch<'a> {
                 let started = std::time::Instant::now();
                 let rho = theta.slice(s![..setup.rho_dim()]).to_owned();
                 let (mut blocks, family) = self.blocks_and_family(theta, [&designs[0], &designs[1]], armed)?;
-                if let Some(beta_seed) = pending_beta_seed.borrow_mut().take() {
-                    let widths: Vec<usize> = blocks.iter().map(|b| b.design.ncols()).collect();
-                    match CustomFamilyWarmStart::from_cached_beta(&widths, &beta_seed) {
-                        Ok(seed) => {
-                            if !mode_branch.borrow_mut().install_seed(seed) {
-                                log::trace!(
-                                    "[survival-marginal-slope/outer] an accepted iterate already anchors the coefficient mode; the cached β is not used"
-                                );
-                            }
-                        }
-                        Err(e) => log::debug!(
-                            "[survival-marginal-slope/outer] cached β rejected: {e}; starting cold"
-                        ),
-                    }
-                }
                 family.retreat_seed_into_follow_up_domain(&mut blocks)?;
                 let mode = match requested_mode {
                     EvalMode::ValueGradientHessian if !derivatives.hessian => {
@@ -423,7 +405,6 @@ impl<'a> SurvivalFitSearch<'a> {
                     mode: selection,
                 })
             },
-            crate::marginal_slope_shared::make_beta_seed_validator(&pending_beta_seed),
         )
     }
 }

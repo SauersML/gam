@@ -2839,13 +2839,6 @@ fn fit_bernoulli_marginal_slope_terms_under(
     let walk_signals = crate::exact_mode_branch::OuterWalkSignals::default();
     let exact_mode_branch = RefCell::new(ExactCoefficientModeBranch::new(walk_signals.clone()));
     let runaway_error = RefCell::new(None::<String>);
-    // Outer ρ-cache β-seed staging slot. On a cache hit the spatial-joint
-    // optimizer invokes `seed_inner_beta_fn` before the first eval at the
-    // restored ρ: per-block column widths aren't known until the first
-    // `build_blocks(rho, …)` runs, so we stash the flat β here and the eval
-    // closures promote it into the deterministic coefficient-mode branch on
-    // their first invocation.
-    let pending_beta_seed = RefCell::new(None::<Array1<f64>>);
     // A re-solve on the estimated law starts from the closed-form coefficients.
     let hints = RefCell::new(fallback_hints.unwrap_or_default());
     let score_warp_runtime = score_warp_prepared.as_ref().map(|p| p.runtime.clone());
@@ -3235,26 +3228,6 @@ fn fit_bernoulli_marginal_slope_terms_under(
             });
             let rho = theta.slice(s![..setup.rho_dim()]).to_owned();
             let blocks = build_blocks(&rho, &designs[0], &designs[1])?;
-            // Promote a staged β seed (deposited by the outer ρ-cache hit
-            // before any eval ran) into the deterministic mode branch now that
-            // we know the per-block widths from the freshly built blocks.
-            if let Some(beta_seed) = pending_beta_seed.borrow_mut().take() {
-                let widths: Vec<usize> = blocks.iter().map(|b| b.design.ncols()).collect();
-                match CustomFamilyWarmStart::from_cached_beta(&widths, &beta_seed) {
-                    Ok(ws) => {
-                        if !exact_mode_branch.borrow_mut().install_seed(ws) {
-                            log::trace!(
-                                "[BMS] ignored a late outer-cache coefficient seed: an accepted outer iterate already owns the coefficient-mode anchor"
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        log::debug!(
-                            "[BMS] outer ρ-cache β-warm-start rejected: {e}; falling back to cold β"
-                        );
-                    }
-                }
-            }
             let sigma = sigma_from_theta(theta);
             final_sigma_cell.set(sigma);
             let family = make_family(&designs[0], &designs[1], sigma);
@@ -3345,7 +3318,6 @@ fn fit_bernoulli_marginal_slope_terms_under(
                 mode: selection,
             })
         },
-        crate::marginal_slope_shared::make_beta_seed_validator(&pending_beta_seed),
     )?;
 
     let mut resolved_specs = solved.resolved_specs;

@@ -1061,29 +1061,6 @@ fn fit_latent_baseline_axes<F: LatentBaselineChartFamily + crate::custom_family:
     let exact_mode_branch = std::cell::RefCell::new(
         crate::exact_mode_branch::ExactCoefficientModeBranch::new(walk_signals.clone()),
     );
-    // Outer ρ-cache β-seed staging slot: promoted once the per-block widths of the
-    // realized blocks are known (the survival location-scale contract).
-    let pending_beta_seed = std::cell::RefCell::new(None::<Array1<f64>>);
-    let promote_pending_seed = |blocks: &[ParameterBlockSpec]| {
-        if let Some(beta_seed) = pending_beta_seed.borrow_mut().take() {
-            let widths: Vec<usize> = blocks.iter().map(|block| block.design.ncols()).collect();
-            match crate::custom_family::CustomFamilyWarmStart::from_cached_beta(&widths, &beta_seed)
-            {
-                Ok(warm_start) => {
-                    if !exact_mode_branch.borrow_mut().install_seed(warm_start) {
-                        log::trace!(
-                            "[latent] ignored a late outer ρ-cache β seed: an accepted outer iterate already owns the coefficient-mode anchor"
-                        );
-                    }
-                }
-                Err(error) => {
-                    log::debug!(
-                        "[latent] outer ρ-cache β warm start rejected: {error}; the next solve starts cold"
-                    );
-                }
-            }
-        }
-    };
     let outer_policy = seed_family.outer_derivative_policy(seed_blocks, options);
     // The chart axes are family-owned hyper axes whose exact fixed-β first- and
     // second-order terms and coefficient drift `D_β H_θ[u]` the latent families
@@ -1142,7 +1119,6 @@ fn fit_latent_baseline_axes<F: LatentBaselineChartFamily + crate::custom_family:
          _| {
             check_designs(specs, designs)?;
             let (family, blocks) = realize(theta)?;
-            promote_pending_seed(&blocks);
             let rho = theta.slice(s![..rho_dim]).to_owned();
             let hyper_layout = Arc::new(family_hyper_layout(&blocks, theta)?);
             // The requested order is served as asked: the chart axes carry the exact
@@ -1194,7 +1170,6 @@ fn fit_latent_baseline_axes<F: LatentBaselineChartFamily + crate::custom_family:
                 mode: selection,
             })
         },
-        crate::marginal_slope_shared::make_beta_seed_validator(&pending_beta_seed),
     )?;
     let (fit, family) = solved.fit;
     let baseline_config = family

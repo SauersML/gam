@@ -667,7 +667,6 @@ pub(crate) fn fit_transformation_normal(
                 mode: selection,
             })
         },
-        |_: &Array1<f64>| Ok(gam_solve::rho_optimizer::SeedOutcome::NoSlot),
     )?;
 
     let mut fit = solved.fit;

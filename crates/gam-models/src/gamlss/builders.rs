@@ -1498,7 +1498,6 @@ pub(crate) fn fit_location_scale_terms<B: LocationScaleFamilyBuilder>(
                 mode: owned.mode,
             })
         },
-        |_: &Array1<f64>| Ok(gam_solve::rho_optimizer::SeedOutcome::NoSlot),
     )
     .map_err(|failure| failure.context("exact two-block spatial optimization failed"))?;
 

@@ -223,18 +223,6 @@ impl ExactCoefficientModeBranch {
         (first_iterate_evaluation, vec![warm])
     }
 
-    /// Install a seed mode from outside the walk (an outer ρ-cache coefficient
-    /// seed). Refused once an accepted iterate owns the anchor: a cached seed
-    /// from another walk must not displace the mode this walk certified.
-    pub(crate) fn install_seed(&mut self, warm_start: CustomFamilyWarmStart) -> bool {
-        if self.anchored_at_iterate {
-            false
-        } else {
-            self.anchor = Some(warm_start);
-            true
-        }
-    }
-
     /// Record the mode an evaluation at `theta` converged to. A
     /// derivative-bearing evaluation that starts a walk anchors at once; any
     /// later one is held pending until the optimizer accepts its step, and the

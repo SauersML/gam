@@ -104,7 +104,6 @@ mod n_block_realization_refusal_2953_tests {
                     mode: followed,
                 })
             },
-            |_: &Array1<f64>| Ok(gam_solve::rho_optimizer::SeedOutcome::NoSlot),
         )
         .unwrap_or_else(|error| panic!("the quadratic has a minimum: {error:?}"));
         assert!(!solved.fit, "the fit is built from a mode the walk only followed");

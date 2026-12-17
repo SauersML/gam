@@ -9,47 +9,6 @@ use gam_math::nested_dual::JetField;
 use ndarray::{Array1, Array2};
 use std::sync::Arc;
 
-/// Canonical inner-cache `beta_seed` validator passed to the generic
-/// outer-engine (`optimize_spatial_length_scale_exact_joint_typed`).
-///
-/// The outer solver hands back the converged inner `beta` at each accepted
-/// ρ-step so the next inner solve can warm-start from it. This guards that
-/// cached vector for non-finite entries (which would poison the warm start)
-/// and, when clean, stashes it into the caller's `pending` cell.
-///
-/// This is the single source of truth for the seed callback: every family
-/// that wires up the exact-joint outer engine (survival location-scale,
-/// bernoulli marginal-slope, survival marginal-slope) routes through here
-/// instead of re-deriving the identical closure, which previously drifted in
-/// error construction (`EstimationError::InvalidInput(...)` vs
-/// `bail_invalid_estim!`).
-pub(crate) fn make_beta_seed_validator(
-    pending: &std::cell::RefCell<Option<Array1<f64>>>,
-) -> impl FnMut(
-    &Array1<f64>,
-) -> Result<gam_solve::rho_optimizer::SeedOutcome, crate::model_types::EstimationError>
-+ '_ {
-    move |beta: &Array1<f64>| {
-        bail_if_cached_beta_non_finite(beta)?;
-        // Stage the seed for promotion at the next eval, where the freshly
-        // built per-block widths are known. A width mismatch is reconciled
-        // there (the eval's `from_cached_beta` logs and falls back to a cold
-        // β for that step) — never an error that aborts the fit. Staging a
-        // finite β always succeeds, so the contract reply is `Installed`.
-        pending.replace(Some(beta.clone()));
-        Ok(gam_solve::rho_optimizer::SeedOutcome::Installed)
-    }
-}
-
-/// Canonical non-finite guard on a cached inner `beta`.
-///
-/// Single source of truth for the `"cached inner beta contains non-finite
-/// entries"` check + error: the full seed closure
-/// (`make_beta_seed_validator`) and the bare warm-start length-then-finite
-/// guards in `custom_family` all route through this so the predicate and the
-/// error construction (`EstimationError::InvalidInput`) never drift apart.
-pub use gam_problem::bail_if_cached_beta_non_finite;
-
 #[inline]
 pub(crate) const fn eval_coeff4_at(coefficients: &[f64; 4], z: f64) -> f64 {
     ((coefficients[3] * z + coefficients[2]) * z + coefficients[1]) * z + coefficients[0]

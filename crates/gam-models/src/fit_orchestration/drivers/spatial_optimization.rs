@@ -3148,7 +3148,6 @@ pub fn optimize_spatial_length_scale_exact_joint_typed<
     Mode,
     FitFn,
     ExactFn,
-    SeedFn,
 >(
     data: ArrayView2<'_, f64>,
     block_specs: &[TermCollectionSpec],
@@ -3161,7 +3160,6 @@ pub fn optimize_spatial_length_scale_exact_joint_typed<
     outer_derivative_policy: gam_problem::custom_family::OuterDerivativePolicy,
     mut fit_fn: FitFn,
     mut exact_fn: ExactFn,
-    mut seed_inner_beta_fn: SeedFn,
 ) -> Result<SpatialLengthScaleOptimizationResult<FitOut>, FitFailure>
 where
     FitFn: FnMut(
@@ -3177,7 +3175,6 @@ where
         gam_solve::estimate::reml::reml_outer_engine::EvalMode,
         Option<Mode>,
     ) -> Result<ExactJointEvaluation<Mode>, ExactJointRefusal>,
-    SeedFn: FnMut(&Array1<f64>) -> Result<gam_solve::rho_optimizer::SeedOutcome, EstimationError>,
 {
     let n_blocks = block_specs.len();
     if block_term_indices.len() != n_blocks {
@@ -3515,11 +3512,6 @@ where
             >,
         );
         let mut obj = obj
-            .with_seed_inner_state(
-                move |_: &mut &mut NBlockExactJointState<'_, Mode>, beta: &Array1<f64>| {
-                    (seed_inner_beta_fn)(beta)
-                },
-            )
             // Declare the terminal evaluation order, which is what makes this
             // objective OWN its terminal coefficient mode.
             //

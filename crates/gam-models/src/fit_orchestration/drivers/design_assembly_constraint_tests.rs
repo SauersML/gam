@@ -2131,7 +2131,6 @@ pub(super) fn run_two_block_exact_joint_optimize(
                 mode: (),
             })
         },
-        |_: &Array1<f64>| Ok(gam_solve::rho_optimizer::SeedOutcome::NoSlot),
     )
     .unwrap_or_else(|e| panic!("{} failed: {:?}", expect_msg, e))
 }

@@ -665,10 +665,6 @@ pub(crate) fn fit_survival_location_scale_terms(
     let exact_mode_branch = std::cell::RefCell::new(
         crate::exact_mode_branch::ExactCoefficientModeBranch::new(walk_signals.clone()),
     );
-    // Outer ρ-cache β-seed staging slot. See BMS/SMS for the contract: stash
-    // the flat β here on cache hit, promote to a real `CustomFamilyWarmStart`
-    // once per-block widths are known from `prepare_survival_location_scale_model`.
-    let pending_beta_seed = std::cell::RefCell::new(None::<Array1<f64>>);
     // The inverse link and baseline of the most recent final fit: the point the
     // outer optimizer certified. The fit's own result is finalized, so the
     // outer coordinates it was built from are kept beside it here.
@@ -984,27 +980,6 @@ pub(crate) fn fit_survival_location_scale_terms(
                 &designs[1],
             )?;
             let prepared = prepare_survival_location_scale_model(&assembled)?;
-            if let Some(beta_seed) = pending_beta_seed.borrow_mut().take() {
-                let widths: Vec<usize> = prepared
-                    .blockspecs
-                    .iter()
-                    .map(|b| b.design.ncols())
-                    .collect();
-                match CustomFamilyWarmStart::from_cached_beta(&widths, &beta_seed) {
-                    Ok(ws) => {
-                        if !exact_mode_branch.borrow_mut().install_seed(ws) {
-                            log::trace!(
-                                "[survival-LS] ignored a late outer ρ-cache β seed: an accepted iterate owns the start"
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        log::debug!(
-                            "[survival-LS] outer ρ-cache β-warm-start rejected: {e}; falling back to cold β"
-                        );
-                    }
-                }
-            }
             let threshold_derivs = build_survival_covariate_block_psi_derivatives(
                 data,
                 &specs[0],
@@ -1071,7 +1046,6 @@ pub(crate) fn fit_survival_location_scale_terms(
                 mode: owned.mode,
             })
         },
-        crate::marginal_slope_shared::make_beta_seed_validator(&pending_beta_seed),
     )?;
 
     let mut resolved_specs = solved.resolved_specs;

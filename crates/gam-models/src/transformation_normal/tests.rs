@@ -82,10 +82,6 @@ pub(crate) fn exact_ctn_mode_branch_anchors_on_the_accepted_iterate_2765() {
         3.0,
         "a value-only probe must not replace the accepted iterate's mode"
     );
-    assert!(
-        !state.install_seed(warm(6.0)),
-        "an outer-cache seed must not displace the mode this walk certified"
-    );
 
     // The next accepted iterate moves the anchor with the walk once the
     // optimizer reports its step accepted; a derivative-bearing evaluation that
