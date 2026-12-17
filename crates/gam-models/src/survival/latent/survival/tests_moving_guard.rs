@@ -162,6 +162,7 @@ fn assert_derivatives_match<F: LatentBaselineChartFamily>(family: &F, problem: &
 
 fn binary_family(problem: &Problem, event_target: Array1<u8>, weight: f64) -> LatentBinaryFamily {
     LatentBinaryFamily {
+        entry_at_origin: Array1::from_elem(ROWS, false),
         event_target,
         weights: Array1::from_elem(ROWS, weight),
         latent_sd: 0.5,
@@ -181,6 +182,7 @@ fn binary_family(problem: &Problem, event_target: Array1<u8>, weight: f64) -> La
 fn survival_family(problem: &Problem, event_target: Array1<u8>, weight: f64) -> LatentSurvivalFamily {
     let zeros = Array1::<f64>::zeros(ROWS);
     LatentSurvivalFamily {
+        entry_at_origin: Array1::from_elem(ROWS, false),
         event_target,
         weights: Array1::from_elem(ROWS, weight),
         latent_sd_fixed: Some(0.5),
