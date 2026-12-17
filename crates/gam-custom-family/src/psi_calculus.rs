@@ -292,6 +292,13 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> PsiCalculus<F> {
             self.workspace.as_ref(),
             total,
         )?;
+        if let Some(jeffreys) = self.jeffreys.as_ref() {
+            let penalties = self.penalties.iter().flatten();
+            jeffreys.refuse_a_moving_span(
+                &self.layout,
+                penalties.map(|penalty| (penalty.block, &penalty.derivative)),
+            )?;
+        }
         let mut jeffreys = match self.jeffreys.as_ref() {
             Some(jeffreys) => jeffreys.psi_motion(
                 &self.layout,

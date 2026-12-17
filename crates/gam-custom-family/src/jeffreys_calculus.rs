@@ -73,8 +73,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> OuterJeffreys<F> {
         if !family.joint_jeffreys_term_required() {
             return Ok(None);
         }
-        let total_p = specs.iter().map(|spec| spec.design.ncols()).sum();
-        let Some(basis) = build_joint_jeffreys_subspace(family, total_p)? else {
+        let Some(basis) = build_joint_jeffreys_subspace(family, specs)? else {
             return Ok(None);
         };
         let Some(information) = JeffreysInformation::at(family, states, specs, &basis)? else {
@@ -562,6 +561,69 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
             )));
         }
         Ok(axes)
+    }
+
+    /// Refuse a ψ axis that moves the prior's span, which every derivative of `Φ` holds fixed.
+    ///
+    /// The span is measured on the blocks' designs and penalties ([`unpenalized_directions`]). An
+    /// axis that changes neither on a direction no penalty reaches, such as the length scale of a
+    /// smooth whose kernel is a set of polynomials, leaves it where it is. `penalties` are the
+    /// axes' `S_ψ` with their blocks.
+    pub(crate) fn refuse_a_moving_span<'a>(
+        &self,
+        layout: &CustomFamilyHyperLayout,
+        penalties: impl Iterator<Item = (usize, &'a Array2<f64>)>,
+    ) -> Result<(), CustomFamilyError> {
+        if self.family.jeffreys_span_basis()?.is_some()
+            || self.family.jeffreys_span_aggregate_penalty()?.is_some()
+        {
+            return Ok(());
+        }
+        // A unit direction moves its predictor by one in root mean square.
+        let still = f64::EPSILON.sqrt();
+        let ranges = block_param_ranges(&self.specs);
+        let refuse = |block: usize, what: &str| CustomFamilyError::UnsupportedConfiguration {
+            reason: format!(
+                "block '{}': a hyperparameter moves the {what} on directions that no penalty \
+                 reaches, and the Jeffreys prior on them has no derivative along it",
+                self.specs[block].name
+            ),
+        };
+        let policy = gam_runtime::resource::ResourcePolicy::default_library();
+        for (block, axes) in layout.design_derivative_blocks().iter().enumerate() {
+            let (start, end) = ranges[block];
+            let rows = self.specs[block].design.nrows();
+            let directions = self.base.ambient_eigenbasis();
+            let directions = directions.slice(s![start..end, ..]);
+            for axis in axes {
+                let label = "Jeffreys span";
+                let design = crate::psi_design::resolve_custom_family_x_psi_map(
+                    axis,
+                    rows,
+                    end - start,
+                    0..rows,
+                    label,
+                    &policy,
+                )?;
+                for direction in directions.columns() {
+                    let moved = design.forward_mul(direction)?;
+                    if moved.dot(&moved) > still * still * rows as f64 {
+                        return Err(refuse(block, "design"));
+                    }
+                }
+            }
+        }
+        for (block, motion) in penalties {
+            let (start, end) = ranges[block];
+            let directions = self.base.ambient_eigenbasis();
+            let directions = directions.slice(s![start..end, ..]);
+            let norm = |matrix: &Array2<f64>| matrix.iter().map(|v| v * v).sum::<f64>().sqrt();
+            let moved = norm(&motion.dot(&directions));
+            if moved > still * norm(motion) * norm(&directions.to_owned()) {
+                return Err(refuse(block, "penalty"));
+            }
+        }
+        Ok(())
     }
 
     /// Give the calculus the information's ψ motion, and return the first-order motion of the

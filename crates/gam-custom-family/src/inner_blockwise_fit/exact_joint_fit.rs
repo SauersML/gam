@@ -1119,7 +1119,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         total_n,
         use_workspace: family.inner_coefficient_hessian_hvp_available(specs),
         jeffreys_basis: if family.joint_jeffreys_term_required() {
-            build_joint_jeffreys_subspace(family, total_p)?
+            build_joint_jeffreys_subspace(family, specs)?
         } else {
             None
         },
