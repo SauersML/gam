@@ -263,28 +263,36 @@ impl<'a> ScoreTestFit<'a> {
         offset: SummaryBlockOffset,
     ) -> Result<Self, PValueUnavailable> {
         let random_effects = offset.random_effects(design);
-        let Some((working, first)) = fit
+        let Some((working, expected)) = fit
             .artifacts
             .working_model
             .as_ref()
-            .and_then(|working| Some((working, working.first_predictor.as_ref()?)))
-            .filter(|_| offset.coefficients == 0)
+            .and_then(|working| Some((working, working.expected.as_ref()?)))
         else {
             return Self::of(fit, random_effects);
         };
-        if working.moment.len() != design.design.ncols() {
+        if working.moment.len() != fit.beta.len() {
             return Err(UNAVAILABLE);
         }
+        let scale = if offset.coefficients < expected.mean {
+            let mean = ..expected.mean;
+            working.unpenalized_residual(
+                &working.gradient.slice(s![mean]).to_owned(),
+                &expected.gram.slice(s![mean, mean]).to_owned(),
+            )?
+        } else {
+            ScoreTestScale::Known { covariance_scale: 1.0 }
+        };
         Ok(Self {
             working_moment: working.moment.clone(),
-            penalized_hessian: Cow::Borrowed(&first.penalized),
-            weighted_gram: Cow::Borrowed(&first.gram),
+            penalized_hessian: Cow::Borrowed(&expected.penalized),
+            weighted_gram: Cow::Borrowed(&expected.gram),
             score_gram: None,
             lift: None,
             origin: None,
             random_effects,
             prior_uncertainty: working.prior_uncertainty.as_ref().map(Cow::Borrowed),
-            scale: working.unpenalized_residual(&working.gradient, &first.gram)?,
+            scale,
         })
     }
 
@@ -299,7 +307,7 @@ impl<'a> ScoreTestFit<'a> {
         };
         let weighted_gram = inference.weighted_gram.as_ref().ok_or(UNAVAILABLE)?;
         let working =
-            fit.artifacts.working_model.as_ref().filter(|working| working.first_predictor.is_none());
+            fit.artifacts.working_model.as_ref().filter(|working| working.expected.is_none());
         if working.is_some_and(|working| working.moment.len() != fit.beta.len()) {
             return Err(UNAVAILABLE);
         }

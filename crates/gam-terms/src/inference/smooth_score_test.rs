@@ -76,9 +76,10 @@
 //!
 //! A Gaussian location-scale fit has two predictors, and its observed curvature couples them: in a
 //! row with residual `r` the block of the mean and log σ has determinant `−2r²w²/σ⁴`, so `G` is no
-//! covariance once the penalties are off. The expected information has no such entry. The mean is then a
-//! weighted regression `y ~ N(Xβ, φσ̂²/w)` of its own ([`FirstPredictor`]), and the other predictor
-//! needs no projection. `φ` is estimated there, because `σ̂` is fitted to the residuals of `s`.
+//! covariance once the penalties are off, and near that point its smallest directions make any score
+//! look large. The expected information has no such entry ([`ExpectedInformation`]): neither predictor
+//! is projected out of the other's score. The mean is a weighted regression `y ~ N(Xβ, φσ̂²/w)` of its
+//! own, with `φ` estimated because `σ̂` is fitted to the residuals of `s`. In log σ the level is known.
 //!
 //! An expectile fit has a loss and no likelihood: its weights are the loss's
 //! asymmetry, not inverse variances, so `Var(s)` is not `φC`. There the row
@@ -313,19 +314,21 @@ pub struct WorkingModel {
     /// `None` without a random effect, or where the fit has no covariance of its strengths.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prior_uncertainty: Option<PriorUncertainty>,
-    /// Set where the model is only of the fit's first predictor. Every array above then has the
-    /// length of that one, and `G` is not the curvature of the fit.
+    /// Set for a location-scale fit, whose tests read it in place of the fit's own curvature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub first_predictor: Option<FirstPredictor>,
+    pub expected: Option<ExpectedInformation>,
 }
 
-/// The curvatures of a [`WorkingModel`] for the first predictor of a location-scale fit.
+/// The expected information of a location-scale fit, which is zero between its two predictors.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct FirstPredictor {
+pub struct ExpectedInformation {
     /// `G = XᵀW_F X`.
     pub gram: Array2<f64>,
-    /// `G` and the penalties of the predictor.
+    /// `G` and the penalties.
     pub penalized: Array2<f64>,
+    /// The number of coefficients of the mean, which come first. `weighted_norm` and `rows` are
+    /// those of the mean alone.
+    pub mean: usize,
 }
 
 impl WorkingModel {
@@ -380,7 +383,7 @@ impl WorkingModel {
                 rows,
                 score_gram: None,
                 prior_uncertainty: None,
-                first_predictor: None,
+                expected: None,
             })
     }
 

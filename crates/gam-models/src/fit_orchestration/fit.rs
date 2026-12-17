@@ -2,7 +2,7 @@ use super::*;
 use gam_problem::LikelihoodScaleMetadata;
 use gam_solve::estimate::reml::reml_outer_engine::penalty_matrix_root;
 use gam_terms::inference::smooth_score_test::{
-    FirstPredictor, PriorPrecision, PriorStrength, PriorUncertainty, WorkingModel,
+    ExpectedInformation, PriorPrecision, PriorStrength, PriorUncertainty, WorkingModel,
 };
 use gam_terms::smooth::PenaltyStructureHint;
 
@@ -1527,15 +1527,15 @@ pub(crate) fn fit_gaussian_location_scale_model(
     // refusals are shape disagreements inside that result (#2937).
     rescale_gaussian_location_scale_to_raw(&mut result, response_scale, &raw_offsets)
         .map_err(crate::gamlss::assembly_failure)?;
-    let working = mean_working_model(&result, &raw_y, &prior_weights);
+    let working = location_scale_working_model(&result, &raw_y, &prior_weights);
     result.fit.fit.artifacts.working_model = working;
     Ok(result)
 }
 
-/// The working linear model of the mean in a Gaussian location-scale fit, for the score tests of
-/// its terms, in the units of the response. `None` with a link wiggle: the mean is then not linear
-/// in the coefficients of its terms.
-fn mean_working_model(
+/// The working linear model of a Gaussian location-scale fit with its expected information, for the
+/// score tests of its terms, in the units of the response. `None` with a link wiggle: the mean is
+/// then not linear in the coefficients of its terms.
+fn location_scale_working_model(
     result: &GaussianLocationScaleFitResult,
     y: &Array1<f64>,
     prior_weights: &Array1<f64>,
@@ -1544,39 +1544,61 @@ fn mean_working_model(
     use gam_problem::BlockRole;
 
     let fit = &result.fit.fit;
-    let design = &result.fit.mean_design;
+    let designs = [&result.fit.mean_design, &result.fit.noise_design];
     let ([location, scale], [mean, log_sigma]) = (fit.blocks.as_slice(), fit.block_states.as_slice())
     else {
         return None;
     };
     if !matches!(location.role, BlockRole::Location | BlockRole::Mean)
         || scale.role != BlockRole::Scale
-        || location.lambdas.len() != design.penalties.len()
     {
         return None;
     }
     let floor = result.response_scale * result.sigma_floor;
     let sigma = log_sigma.eta.mapv(|eta| crate::sigma_link::logb_sigma_from_eta_scalar(floor, eta));
     let precision = prior_weights / &(&sigma * &sigma);
-    let scores = &precision * &(y - &mean.eta);
-    let mut working = WorkingModel::new(
-        &design.design,
-        design.design.dot(&location.beta).view(),
-        precision.view(),
-        precision.view(),
-        scores.view(),
-    )?;
-    let gram = design.design.diag_xtw_x(&precision).ok()?;
-    // The smoothing parameters are those of the standardized response.
-    let unit = result.response_scale.powi(-2);
+    let residual = y - &mean.eta;
+    // `κ = d log σ/dη`; a row's score in log σ is `w(r²/σ² − 1)`, with variance `2w`.
+    let kappa = sigma.mapv(|sigma| 1.0 - floor / sigma);
+    let information = &kappa * &kappa * prior_weights * 2.0;
+    let excess = (&precision * &residual * &residual - prior_weights) * &kappa;
+    // The smoothing parameters are those of the standardized response, which log σ only shifts.
+    let units = [result.response_scale.powi(-2), 1.0];
+    let predictors = [(location, &precision, &precision * &residual), (scale, &information, excess)];
+
+    let mean = designs[0].design.ncols();
+    let columns = mean + designs[1].design.ncols();
+    let mut gram = Array2::<f64>::zeros((columns, columns));
     let mut penalized = gram.clone();
-    for (penalty, lambda) in design.penalties.iter().zip(&location.lambdas) {
-        let columns = penalty.col_range.clone();
-        penalized
-            .slice_mut(s![columns.clone(), columns])
-            .scaled_add(lambda * unit, &penalty.local);
+    let mut models = Vec::with_capacity(2);
+    for (((design, (block, weights, scores)), unit), start) in
+        designs.into_iter().zip(predictors).zip(units).zip([0, mean])
+    {
+        if block.lambdas.len() != design.penalties.len() {
+            return None;
+        }
+        models.push(WorkingModel::new(
+            &design.design,
+            design.design.dot(&block.beta).view(),
+            weights.view(),
+            weights.view(),
+            scores.view(),
+        )?);
+        let own = start..start + design.design.ncols();
+        gram.slice_mut(s![own.clone(), own]).assign(&design.design.diag_xtw_x(weights).ok()?);
+        for (penalty, lambda) in design.penalties.iter().zip(&block.lambdas) {
+            let charged = start + penalty.col_range.start..start + penalty.col_range.end;
+            penalized
+                .slice_mut(s![charged.clone(), charged])
+                .scaled_add(lambda * unit, &penalty.local);
+        }
     }
-    working.first_predictor = Some(FirstPredictor { gram, penalized });
+    penalized += &gram;
+    let log_sigma = models.pop()?;
+    let mut working = models.pop()?;
+    working.moment.append(Axis(0), log_sigma.moment.view()).ok()?;
+    working.gradient.append(Axis(0), log_sigma.gradient.view()).ok()?;
+    working.expected = Some(ExpectedInformation { gram, penalized, mean });
     Some(working)
 }
 
