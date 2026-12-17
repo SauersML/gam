@@ -751,15 +751,13 @@ impl SizeModel {
         let lines = if ends.lines == 2 { 2.0 * last_step.ln() } else { 0.0 };
         let observations: f64 = curves.iter().map(|rows| rows.count).sum();
         let free_lines = (seen.len() * ends.lines) as f64 + at_one_place;
+        let bounds = curves.first().map_or(Scale::PROFILED, |rows| rows.scale);
         Ok(Self {
             seen,
             at_one_place,
             apart,
             observations,
-            noise: Noise {
-                bounds: curves.first().map_or(Scale::PROFILED, |rows| rows.scale),
-                freedom: observations - free_lines,
-            },
+            noise: Noise { bounds, freedom: bounds.counted(observations) - free_lines },
             lines: ends.lines,
             domain: (
                 ((least_seen / stiffest).ln() + log_gradient_resolution()).max(hidden),

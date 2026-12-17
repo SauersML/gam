@@ -401,19 +401,41 @@ fn record_binomial_trial_counts(
             && y.iter().any(|&value| value > 0.0 && value < 1.0);
 }
 
-/// [`StandardFitResult::most_trials`] of a `fit` that has its trial counts recorded.
-fn most_trials(
+/// [`StandardFitResult::row_scale`] of a `fit` that has its trial counts recorded. The weight of a
+/// Poisson row counts how often it was seen
+/// ([`LikelihoodSpec::prior_weights_are_frequencies`]). That of a share is its number of trials,
+/// which vary together.
+fn row_scale(
     fit: &UnifiedFitResult,
     family: &LikelihoodSpec,
     weights: ArrayView1<'_, f64>,
-) -> f64 {
+) -> gam_terms::smooth::Scale {
+    use gam_terms::smooth::Scale;
     match family.response {
-        ResponseFamily::Poisson => f64::INFINITY,
-        ResponseFamily::Binomial if fit.artifacts.binomial_trial_counts => {
-            weights.iter().copied().fold(1.0, f64::max)
+        ResponseFamily::Poisson => {
+            let rows = gam_solve::model_types::weighted_row_count(weights);
+            Scale::at_least(1.0).repeated(weights.sum() / rows as f64)
         }
-        _ => 1.0,
+        ResponseFamily::Binomial if fit.artifacts.binomial_trial_counts => {
+            Scale::between(1.0, weights.iter().copied().fold(1.0, f64::max))
+        }
+        _ => Scale::known(1.0),
     }
+}
+
+/// The working rows of a `fit` that keeps them with its geometry and not in a P-IRLS state.
+fn geometry_rows(
+    fit: &UnifiedFitResult,
+    design: &TermCollectionDesign,
+    offset: ArrayView1<'_, f64>,
+) -> Option<crate::gamlss::WorkingRows> {
+    let geometry = fit.geometry.as_ref().filter(|_| fit.artifacts.pirls.is_none())?;
+    let working = geometry.working.as_ref()?;
+    let eta = design.design.apply(&fit.beta) + &design.affine_offset + &offset;
+    Some(crate::gamlss::WorkingRows {
+        missed: &working.response - &eta,
+        weights: working.weights.clone(),
+    })
 }
 
 /// Record the working linear model the summary's score tests read, on the fit's
@@ -554,7 +576,8 @@ pub(crate) fn fit_standard_model(
         }
     }
     let mut result = StandardFitResult {
-        most_trials: most_trials(&fitted.fit, &request.family, request.weights.view()),
+        row_scale: row_scale(&fitted.fit, &request.family, request.weights.view()),
+        working_rows: geometry_rows(&fitted.fit, &fitted.design, request.offset.view()),
         saved_link_state: fitted.fit.fitted_link.clone(),
         fit: fitted.fit,
         design: fitted.design,
@@ -566,7 +589,6 @@ pub(crate) fn fit_standard_model(
         wiggle_knots: None,
         wiggle_degree: None,
         wiggle_penalty_metadata: None,
-        learned_link_rows: None,
     };
 
     let Some(wiggle) = request.wiggle else {
@@ -656,7 +678,7 @@ pub(crate) fn fit_standard_model(
     result.wiggle_knots = Some(solved.wiggle_knots);
     result.wiggle_degree = Some(solved.wiggle_degree);
     result.wiggle_penalty_metadata = Some(wiggle_penalty_metadata);
-    result.learned_link_rows = Some(solved.index_rows);
+    result.working_rows = Some(solved.index_rows);
     Ok(result)
 }
 

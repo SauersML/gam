@@ -361,29 +361,27 @@ fn partial_response(result: &StandardFitResult, term: usize) -> Option<(Array1<f
 /// their law says, up to once for each trial. Held at one, larger sizes would follow that excess
 /// as if it were the curve.
 fn working_scale(result: &StandardFitResult) -> gam_terms::smooth::Scale {
-    use gam_terms::smooth::Scale;
     if result.fit.likelihood_scale.wald_scale_is_estimated() {
-        Scale::PROFILED
+        gam_terms::smooth::Scale::PROFILED
     } else {
-        Scale::between(1.0, result.most_trials)
+        result.row_scale
     }
 }
 
 /// The scale that the rows of `result` show around its fit and that its criterion leaves out.
-fn excess_scale(result: &StandardFitResult) -> Result<f64, WorkflowError> {
-    if result.fit.likelihood_scale.wald_scale_is_estimated() {
-        return Ok(1.0);
+/// `None` where the fit keeps no rows to read it from.
+fn excess_scale(result: &StandardFitResult) -> Option<f64> {
+    let scale = working_scale(result);
+    let own = result.fit.likelihood_scale.wald_scale_is_estimated();
+    if own || scale == gam_terms::smooth::Scale::known(1.0) {
+        return Some(1.0);
     }
     let mode = result.fit.artifacts.pirls.as_ref();
-    let edf = result.fit.edf_total().or(mode.map(|mode| mode.edf));
-    let rows = result.working_misses().zip(result.working_weights());
-    let Some(((missed, weights), edf)) = rows.zip(edf) else {
-        let reason = "a fit reached the choice of its basis without its working rows";
-        return Err(raised_fit_failure(FailureCategory::Invariant, reason));
-    };
-    let squares = (&missed * &missed).dot(&weights);
-    let freedom = result.fit.training_sample_size() as f64 - edf;
-    Ok(working_scale(result).hold(squares / freedom))
+    let edf = result.fit.edf_total().or(mode.map(|mode| mode.edf))?;
+    let missed = result.working_misses()?;
+    let squares = (&missed * &missed).dot(&result.working_weights()?);
+    let rows = scale.counted(result.fit.training_sample_size() as f64);
+    Some(scale.hold(squares / (rows - edf)))
 }
 
 fn working_data<'a>(
@@ -556,7 +554,7 @@ fn fit_criterion_bounds(
 }
 
 /// How far the criterion of `candidate` lies below that of `current` at least, at the scale that
-/// the rows show. `None` where the bounds of the candidate are unknown.
+/// the rows show. `None` where the bounds of the candidate or that scale are unknown.
 ///
 /// Rows that vary `φ` times as much as their law says carry `1/φ` of its evidence, and a penalty
 /// counts beside them in the same unit. Without that a larger basis is better for following the
@@ -567,13 +565,14 @@ fn certified_gain(
     current_bounds: CriterionBounds,
     candidate: &StandardFitResult,
 ) -> Result<Option<f64>, WorkflowError> {
-    let Some(bounds) = fit_criterion_bounds(candidate)? else {
+    let bounds = fit_criterion_bounds(candidate)?;
+    let Some((bounds, scale)) = bounds.zip(excess_scale(candidate)) else {
         return Ok(None);
     };
     let misfit = |fit: &UnifiedFitResult| {
         0.5 * fit.stable_penalty_term - fit.log_likelihood_at_mode()
     };
-    let excess = 1.0 - excess_scale(candidate)?.recip();
+    let excess = 1.0 - scale.recip();
     let followed = excess * (misfit(&current.fit) - misfit(&candidate.fit));
     Ok(Some(current_bounds.floor - bounds.ceiling - followed))
 }
@@ -1391,26 +1390,97 @@ mod adaptive_spatial_resolution_tests {
     /// 1,500 rows of `drawn` around `waves` periods, those of a binomial law with weight ten,
     /// and their fit with `knots`.
     fn scattered(drawn: Drawn, waves: f64, knots: Option<usize>) -> (Dataset, FormulaFitResult) {
-        let (family, response) = drawn;
-        let weight = if family == "binomial" { 10.0 } else { 1.0 };
-        let rows = (0..1500).map(|i| {
+        let weight = if drawn.0 == "binomial" { 10.0 } else { 1.0 };
+        let rows = drawn_rows(drawn, waves, 0.0).map(|[y, x, z]| [y, x, z, weight]);
+        fit_rows("y ~ s(x)", drawn.0, rows, knots)
+    }
+
+    /// `y`, `x` and `z` of those rows, with this slope along `z`.
+    fn drawn_rows(drawn: Drawn, waves: f64, slope: f64) -> impl Iterator<Item = [f64; 3]> {
+        (0..1500).map(move |i| {
             let x = (f64::from(i) + 0.5) / 1500.0;
+            let z = (0.754_877_666_246_693 * f64::from(i)).fract();
             let turn = (0.618_033_988_749_895 * f64::from(i * i)).fract();
-            let y = response((std::f64::consts::TAU * waves * x).sin(), turn);
-            StringRecord::from([y, x, weight].map(|value| value.to_string()).to_vec())
-        });
-        let headers = ["y", "x", "trials"].map(String::from).to_vec();
+            let eta = (std::f64::consts::TAU * waves * x).sin() + slope * z;
+            [(drawn.1)(eta, turn), x, z]
+        })
+    }
+
+    fn fit_rows(
+        formula: &str,
+        family: &str,
+        rows: impl Iterator<Item = [f64; 4]>,
+        knots: Option<usize>,
+    ) -> (Dataset, FormulaFitResult) {
+        let rows = rows.map(|row| StringRecord::from(row.map(|v| v.to_string()).to_vec()));
+        let headers = ["y", "x", "z", "weight"].map(String::from).to_vec();
         let data = gam_data::encode_recordswith_inferred_schema(headers, rows.collect())
             .expect("encode the rows");
         let config = FitConfig {
             family: Some(family.to_string()),
-            weight_column: Some("trials".to_string()),
+            weight_column: Some("weight".to_string()),
             adaptive_resolution: Some(vec![knots.map(AdaptiveResolution::InternalKnots)]),
             evidence_only: true,
             ..FitConfig::default()
         };
-        let outcome = fit_once("y ~ s(x)", &data, &config).expect("the rows fit");
+        let outcome = fit_once(formula, &data, &config).expect("the rows fit");
         (data, outcome)
+    }
+
+    /// The size that a fit of one smooth asks for.
+    fn asked_size(data: &Dataset, outcome: &FormulaFitResult) -> Option<usize> {
+        let fit = standard_result(outcome).expect("a standard fit");
+        let found = adaptive_refinements(fit, data, &mut [usize::MAX], &mut Vec::new());
+        let found = found.expect("a matching term list");
+        found.first().and_then(|refinement| refinement.proposed.scalar())
+    }
+
+    /// A fit with a bounded slope keeps its rows elsewhere. Its smooth is sized by them as any
+    /// other is, and its refit is compared.
+    #[test]
+    fn a_smooth_beside_a_bounded_slope_is_sized_by_its_rows() {
+        let formula = "y ~ bounded(z, min=0, max=1) + s(x)";
+        let fit = |waves: f64| {
+            let rows = drawn_rows(SCATTERED_COUNTS, waves, 0.5).map(|[y, x, z]| [y, x, z, 1.0]);
+            fit_rows(formula, "poisson", rows, None)
+        };
+        let (data, calm) = fit(1.0);
+        assert_eq!(asked_size(&data, &calm), None);
+        let (data, wave) = fit(12.0);
+        let size = asked_size(&data, &wave);
+        assert!(size.is_some_and(|size| (20..=140).contains(&size)), "{size:?}");
+        let scale = excess_scale(standard_result(&wave).expect("a standard fit"));
+        assert!(scale.is_some_and(|scale| scale > 3.0), "{scale:?}");
+    }
+
+    /// The weight of a count says how often its row was seen, so a table with weights and the
+    /// same rows written out show one scale and give up the same evidence at every size.
+    #[test]
+    fn counts_with_weights_are_their_rows_written_out() {
+        let weighted = || {
+            let rows = drawn_rows(SCATTERED_COUNTS, 12.0, 0.0);
+            rows.enumerate().map(|(i, [y, x, z])| [y, x, z, (1 + i % 3) as f64])
+        };
+        let written_out = weighted()
+            .flat_map(|[y, x, z, weight]| std::iter::repeat_n([y, x, z, 1.0], weight as usize));
+        let seen = |(data, outcome): (Dataset, FormulaFitResult)| {
+            let fit = standard_result(&outcome).expect("a standard fit");
+            let (response, _) = partial_response(fit, 0).expect("a working response");
+            let working = working_data(fit, &response).expect("working data");
+            let basis = fit.adaptive_bases[0].as_ref().expect("a smooth of its own size");
+            let needed =
+                gam_terms::smooth::needed_internal_knots(basis, data.values.view(), 79, &working);
+            let sizes = needed.expect("a valid basis").expect("an open B-spline").sizes;
+            (excess_scale(fit).expect("working rows"), sizes)
+        };
+        let (scale, sizes) = seen(fit_rows("y ~ s(x)", "poisson", weighted(), Some(9)));
+        let (again, copies) = seen(fit_rows("y ~ s(x)", "poisson", written_out, Some(9)));
+        assert!((scale / again - 1.0).abs() < 1e-3, "{scale} and {again}");
+        assert_eq!(sizes.len(), copies.len(), "{sizes:?} and {copies:?}");
+        for (size, copy) in sizes.iter().zip(&copies) {
+            assert_eq!(size.resolution, copy.resolution);
+            assert!((size.loss - copy.loss).abs() < 0.01 * (1.0 + copy.loss), "{size:?} {copy:?}");
+        }
     }
 
     /// Rows that vary more than their law says ask for no larger basis, and a wave that the first
@@ -1419,10 +1489,7 @@ mod adaptive_spatial_resolution_tests {
     fn extra_variance_of_counts_asks_for_no_refit() {
         let asked = |drawn: Drawn, waves: f64| {
             let (data, outcome) = scattered(drawn, waves, None);
-            let fit = standard_result(&outcome).expect("a standard fit");
-            let found = adaptive_refinements(fit, &data, &mut [usize::MAX], &mut Vec::new());
-            let found = found.expect("a matching term list");
-            found.first().and_then(|refinement| refinement.proposed.scalar())
+            asked_size(&data, &outcome)
         };
         for drawn in [SCATTERED_COUNTS, SCATTERED_SHARES] {
             assert_eq!(asked(drawn, 1.0), None, "{}", drawn.0);
@@ -1460,7 +1527,7 @@ mod adaptive_spatial_resolution_tests {
         let (_, outcome) = scattered(answers, 1.0, None);
         let fit = standard_result(&outcome).expect("a standard fit");
         assert_eq!(working_scale(fit), gam_terms::smooth::Scale::known(1.0));
-        assert_eq!(excess_scale(fit).expect("working rows"), 1.0);
+        assert_eq!(excess_scale(fit), Some(1.0));
     }
 
     /// The ridge of a harmonic sphere holds every coefficient, so it shapes the curve. The score

@@ -161,18 +161,19 @@ pub struct StandardFitResult {
     /// Exact canonical function-penalty semantics and smoothing-parameter
     /// order used by the fitted link-wiggle block.
     pub wiggle_penalty_metadata: Option<WigglePenaltyMetadata>,
-    /// The rows of a learned link's fit in its index.
-    pub learned_link_rows: Option<crate::gamlss::WorkingRows>,
-    /// The most trials behind one row of the response: one for a yes/no row, and no limit for a
-    /// Poisson count, the limit of ever more trials. A row varies at most so many times as much
-    /// as its law says, and does where all its trials agree.
-    pub most_trials: f64,
+    /// The working rows of a fit that keeps no P-IRLS state: those of a learned link in its
+    /// index, and those beside a bounded slope.
+    pub working_rows: Option<crate::gamlss::WorkingRows>,
+    /// How much more the rows can vary than the law of the response says, where that law has no
+    /// scale of its own. A row of several trials varies at most once more for each of them, and
+    /// does where all agree. A yes/no row is one trial, and a Poisson count the limit of ever more.
+    pub row_scale: gam_terms::smooth::Scale,
 }
 
 impl StandardFitResult {
     /// What each row's working response lies above the linear predictor by.
     pub(super) fn working_misses(&self) -> Option<Array1<f64>> {
-        if let Some(rows) = &self.learned_link_rows {
+        if let Some(rows) = &self.working_rows {
             return Some(rows.missed.clone());
         }
         let mode = self.fit.artifacts.pirls.as_ref()?;
@@ -181,7 +182,7 @@ impl StandardFitResult {
 
     /// The weight of each row beside [`Self::working_misses`].
     pub(super) fn working_weights(&self) -> Option<ArrayView1<'_, f64>> {
-        if let Some(rows) = &self.learned_link_rows {
+        if let Some(rows) = &self.working_rows {
             return Some(rows.weights.view());
         }
         Some(self.fit.artifacts.pirls.as_ref()?.solveweights.view())
