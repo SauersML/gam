@@ -179,8 +179,9 @@ fn predicts_own_window(model: &FittedModel) -> bool {
 /// Runs the standard model-based predictor on `rows`, then replaces
 /// the response-scale `mean_lower` / `mean_upper` with the split-conformal
 /// interval `μ̂(x) ± q̂·s(x)` calibrated at `conformal_level` from the held-out
-/// `calibration_rows` fold — which must contain the
-/// response column. The returned interval carries finite-sample marginal
+/// `calibration_rows` fold. `s(x)` holds the noise of a fresh response, which depends on
+/// its prior weight, so a weighted model needs its weight column in both tables; the fold
+/// also needs the response. The returned interval carries finite-sample marginal
 /// coverage `≥ conformal_level` regardless of model misspecification.
 #[pyfunction(signature = (model, rows, calibration_rows, conformal_level, covariance_mode=None))]
 fn predict_table_conformal(
@@ -194,7 +195,7 @@ fn predict_table_conformal(
     let covariance_mode = parse_covariance_mode(covariance_mode).map_err(py_value_error)?;
     let model = Arc::clone(&model.model);
     let dataset = rows.for_model(py, &model)?;
-    let calibration = calibration_rows.labelled_rows(py, &model)?;
+    let calibration = calibration_rows.training_rows(py, &model)?;
     let predicting = Arc::clone(&model);
     let prediction = detach_py_result(py, "predict_table_conformal", move || {
         gam_predict::conformal_routes::split_conformal_prediction(

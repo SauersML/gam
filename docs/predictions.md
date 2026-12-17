@@ -42,7 +42,8 @@ full = model.predict(new, interval="conformal", training_data=train, conformal_l
 ```
 
 - `calibration` takes labelled rows that were not used in the fit. It works for
-  every standard family.
+  every standard family. If the model has weights, these rows and the new ones
+  both need the weight column, because a row with a larger weight has less noise.
 - `training_data` takes the training rows and needs no held-out data. It
   supports fewer models, and says so when it does not support yours. The column
   `conformal_certificate` is 0, 1 or 2 where the guarantee holds and negative

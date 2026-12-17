@@ -54,7 +54,7 @@ def frame() -> dict[str, Any]:
             "mjs(x, z)", ("x", "z"), MeasureJet(centers=12, length_scale=0.4),
             "mjs(x, z, centers=12, length_scale=0.4)",
         ),
-        ("sphere(lat, lon)", ("lat", "lon"), Sphere(degree=4), "sphere(lat, lon, degree=4)"),
+        ("sphere(lat, lon)", ("lat", "lon"), Sphere(degree=4), "sphere(lat, lon, max_degree=4)"),
     ],
 )
 def test_a_smooth_writes_the_options_of_its_term(
