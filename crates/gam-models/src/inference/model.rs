@@ -12,6 +12,7 @@ use crate::survival::lognormal_kernel::{FrailtyScale, FrailtySpec};
 use crate::transformation_normal::CtnResponseChart;
 use crate::wiggle::{
     CentredWarp, WigglePenaltyMetadata, monotone_wiggle_basis_with_derivative_order,
+    monotone_wiggle_nonnegative_system,
     validate_monotone_wiggle_beta_nonnegative,
 };
 use gam_linalg::faer_ndarray::FaerCholesky;
@@ -1674,6 +1675,21 @@ impl SavedLinkWiggleRuntime {
             });
         }
         Ok(constrained)
+    }
+
+    /// The rows `A·β ≥ b` that keep this link from falling. The coefficients of a centred link may be
+    /// negative; those of a location-scale one may not.
+    pub fn never_falling(
+        &self,
+    ) -> Result<gam_problem::LinearInequalityConstraints, FittedModelError> {
+        if self.centred {
+            CentredWarp::new(&Array1::from_vec(self.knots.clone()), self.degree)
+                .map(|warp| warp.never_falling())
+        } else {
+            monotone_wiggle_nonnegative_system(self.beta.len())
+                .ok_or_else(|| "the saved link has no coefficients".to_string())
+        }
+        .map_err(|reason| FittedModelError::PayloadCorrupt { reason })
     }
 
     pub fn design(&self, q0: &Array1<f64>) -> Result<Array2<f64>, FittedModelError> {
