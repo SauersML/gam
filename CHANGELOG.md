@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **The p-values of terms in the mean of a fit with `noise_formula` are read from the mean alone.** The
+  test of a smooth read the observed curvature of the mean and the noise together. Without its
+  penalties that need not be a covariance, and such a row had no p-value (`indefinite_curvature`). The
+  mean now has its own expected information, as the test of a group had before, and its error level is
+  estimated. With a link wiggle nothing changes.
 - **A prediction refuses a matrix that is no covariance.** A negative variance of a coefficient was set
   to zero before the matrix was checked, so a row along that coefficient was predicted without any
   uncertainty. The check now reads the matrix as it was saved.

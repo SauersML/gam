@@ -18,7 +18,8 @@ use gam::{
 use gam_math::probability::student_t_two_sided_probability;
 use gam_math::special::logistic;
 use gam_solve::estimate::{
-    ParametricTest, SummaryBlockOffset, parametric_term_summary_rows, smooth_term_summary_rows,
+    ParametricTest, SmoothTermSummary, SummaryBlockOffset, parametric_term_summary_rows,
+    smooth_term_summary_rows,
 };
 use ndarray::{Array1, Array2, Axis};
 use rand::SeedableRng;
@@ -262,6 +263,43 @@ fn beta_null_smooth_wald_size_is_within_monte_carlo_error() {
     });
 }
 
+/// The rows of the mean's terms in a fit of either kind.
+fn mean_rows(what: &str, fit: &FitResult) -> Vec<SmoothTermSummary> {
+    let (design, fit) = match fit {
+        FitResult::GaussianLocationScale(fit) => (&fit.fit.mean_design, &fit.fit.fit),
+        FitResult::Standard(fit) => (&fit.design, &fit.fit),
+        _ => panic!("{what}: unexpected kind of fit"),
+    };
+    smooth_term_summary_rows(design, fit, SummaryBlockOffset::default())
+}
+
+/// `s(x2)` in the mean of a location-scale fit. The observed curvature of mean and log σ need not
+/// be a covariance without its penalties; the expected information of the mean always is one.
+#[test]
+fn gaussian_location_scale_null_smooth_size_is_within_monte_carlo_error() {
+    let p_value = |rep: u64| {
+        let what = format!("gaussian with noise formula, {rep}");
+        let mut rng = StdRng::seed_from_u64(0x5A17_3051_0000 + 7_000_000 + rep);
+        let rows: Vec<[f64; 3]> = (0..200)
+            .map(|_| {
+                let (x1, x2) = (unit(&mut rng), unit(&mut rng));
+                [x1, x2, (TAU * x1).sin() + normal(0.3 * x1.exp(), &mut rng)]
+            })
+            .collect();
+        let config = FitConfig { noise_formula: Some("s(x1)".to_string()), ..config("gaussian") };
+        let data = columns(["x1", "x2", "y"], &rows);
+        let fit = fit_from_formula("y ~ s(x1) + s(x2)", &data, &config)
+            .unwrap_or_else(|error| panic!("{what}: {error:?}"));
+        assert!(matches!(fit, FitResult::GaussianLocationScale(_)), "{what}");
+        let rows = mean_rows(&what, &fit);
+        let row = rows.iter().find(|row| row.name.contains("x2")).expect("row of the null term");
+        let reason = row.pvalue_unavailable.map(|reason| reason.label());
+        let p = row.pvalue.unwrap_or_else(|| panic!("{what}: no p-value, {reason:?}"));
+        assert_probability(&what, p)
+    };
+    assert_uniform("gaussian with noise formula", &replicate(400, p_value), 0.001);
+}
+
 /// A group effect in `y ~ s(x1) + group(g)`. No effect puts its variance on the
 /// boundary of its range, where a Wald or likelihood-ratio test is not
 /// calibrated; the row has the score test of that variance.
@@ -323,16 +361,9 @@ impl GroupCase {
         let data = columns(["x1", "g", "y"], &rows);
         let fit = fit_from_formula("y ~ s(x1) + group(g)", &data, &config)
             .unwrap_or_else(|error| panic!("{what}: {error:?}"));
-        let offset = SummaryBlockOffset::default();
-        let rows = match (self.noise_formula, &fit) {
-            (Some(_), FitResult::GaussianLocationScale(fit)) => {
-                smooth_term_summary_rows(&fit.fit.mean_design, &fit.fit.fit, offset)
-            }
-            (None, FitResult::Standard(fit)) => {
-                smooth_term_summary_rows(&fit.design, &fit.fit, offset)
-            }
-            _ => panic!("{what}: unexpected kind of fit"),
-        };
+        let location_scale = matches!(fit, FitResult::GaussianLocationScale(_));
+        assert_eq!(location_scale, self.noise_formula.is_some(), "{what}");
+        let rows = mean_rows(&what, &fit);
         let row = rows.iter().find(|row| row.name == "g").expect("row of the group term");
         let ref_df = row.ref_df;
         assert!(ref_df > 0.0 && ref_df <= GROUPS as f64, "{what}: {ref_df} df");

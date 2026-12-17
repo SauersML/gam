@@ -1,7 +1,9 @@
 use super::*;
 use gam_problem::LikelihoodScaleMetadata;
 use gam_solve::estimate::reml::reml_outer_engine::penalty_matrix_root;
-use gam_terms::inference::smooth_score_test::{PriorPrecision, PriorStrength, PriorUncertainty};
+use gam_terms::inference::smooth_score_test::{
+    FirstPredictor, PriorPrecision, PriorStrength, PriorUncertainty, WorkingModel,
+};
 use gam_terms::smooth::PenaltyStructureHint;
 
 /// Inner-PIRLS controls shared by the survival-transformation baseline and
@@ -409,7 +411,7 @@ fn record_working_model(
         }
         let scores = pirls.likelihood_score();
         let eta = &pirls.final_eta - &offset - &design.affine_offset;
-        let mut working = gam_terms::inference::smooth_score_test::WorkingModel::new(
+        let mut working = WorkingModel::new(
             &design.design,
             eta.view(),
             pirls.finalweights.view(),
@@ -1489,8 +1491,10 @@ pub(crate) fn fit_gaussian_location_scale_model(
     // the raw offsets) are the raw ones.
     let noise_has_intercept =
         gam_terms::smooth::term_collection_has_global_intercept(&request.spec.log_sigmaspec);
-    // The random-effect score test reads the raw response against the raw
-    // fitted mean and σ the remap below publishes.
+    // The score tests read the raw response against the raw fitted mean and σ
+    // the remap below publishes.
+    let raw_y = request.spec.y.clone();
+    let prior_weights = request.spec.weights.clone();
     if response_scale != 1.0 {
         request.spec.y.mapv_inplace(|v| v / response_scale);
         // The mean (identity-link) offset rides in the same units as y.
@@ -1523,7 +1527,57 @@ pub(crate) fn fit_gaussian_location_scale_model(
     // refusals are shape disagreements inside that result (#2937).
     rescale_gaussian_location_scale_to_raw(&mut result, response_scale, &raw_offsets)
         .map_err(crate::gamlss::assembly_failure)?;
+    let working = mean_working_model(&result, &raw_y, &prior_weights);
+    result.fit.fit.artifacts.working_model = working;
     Ok(result)
+}
+
+/// The working linear model of the mean in a Gaussian location-scale fit, for the score tests of
+/// its terms, in the units of the response. `None` with a link wiggle: the mean is then not linear
+/// in the coefficients of its terms.
+fn mean_working_model(
+    result: &GaussianLocationScaleFitResult,
+    y: &Array1<f64>,
+    prior_weights: &Array1<f64>,
+) -> Option<WorkingModel> {
+    use gam_linalg::matrix::LinearOperator;
+    use gam_problem::BlockRole;
+
+    let fit = &result.fit.fit;
+    let design = &result.fit.mean_design;
+    let ([location, scale], [mean, log_sigma]) = (fit.blocks.as_slice(), fit.block_states.as_slice())
+    else {
+        return None;
+    };
+    if !matches!(location.role, BlockRole::Location | BlockRole::Mean)
+        || scale.role != BlockRole::Scale
+        || location.lambdas.len() != design.penalties.len()
+    {
+        return None;
+    }
+    let floor = result.response_scale * result.sigma_floor;
+    let sigma = log_sigma.eta.mapv(|eta| crate::sigma_link::logb_sigma_from_eta_scalar(floor, eta));
+    let precision = prior_weights / &(&sigma * &sigma);
+    let scores = &precision * &(y - &mean.eta);
+    let mut working = WorkingModel::new(
+        &design.design,
+        design.design.dot(&location.beta).view(),
+        precision.view(),
+        precision.view(),
+        scores.view(),
+    )?;
+    let gram = design.design.diag_xtw_x(&precision).ok()?;
+    // The smoothing parameters are those of the standardized response.
+    let unit = result.response_scale.powi(-2);
+    let mut penalized = gram.clone();
+    for (penalty, lambda) in design.penalties.iter().zip(&location.lambdas) {
+        let columns = penalty.col_range.clone();
+        penalized
+            .slice_mut(s![columns.clone(), columns])
+            .scaled_add(lambda * unit, &penalty.local);
+    }
+    working.first_predictor = Some(FirstPredictor { gram, penalized });
+    Some(working)
 }
 
 pub(crate) fn fit_dispersion_location_scale_model(
