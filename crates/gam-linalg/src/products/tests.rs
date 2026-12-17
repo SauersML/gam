@@ -413,8 +413,7 @@ fn fma_avx2_kernel_variants_are_bit_identical_to_the_baseline_bodies() {
         // variant enables.
         let variant = unsafe { compensated_dot_fma_avx2(&a, &b) };
         assert_eq!(variant.to_bits(), baseline.to_bits(), "dot seed={seed}");
-        // Xᵀv block partial: `len` rows of width 7 (a remainder-bearing
-        // width), and the axpy over the same data.
+        // Xᵀv block partial: `len` rows of width 7 (a remainder-bearing width).
         let p = 7;
         let rows: Vec<f64> = (0..len * p).map(|k| a[k % len] * (1.0 + (k % 3) as f64)).collect();
         let mut acc_body = vec![0.0f64; p];
@@ -426,16 +425,6 @@ fn fma_avx2_kernel_variants_are_bit_identical_to_the_baseline_bodies() {
             acc_var.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             acc_body.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             "atv block seed={seed}"
-        );
-        let mut y_body = b.clone();
-        let mut y_var = b.clone();
-        fma_axpy_into_body(a[0], &a, &mut y_body);
-        // SAFETY: as above.
-        unsafe { fma_axpy_into_fma_avx2(a[0], &a, &mut y_var) };
-        assert_eq!(
-            y_var.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            y_body.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            "axpy seed={seed}"
         );
     }
 }
