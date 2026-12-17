@@ -480,8 +480,7 @@ class GAMClassifier(ClassifierMixin, _BaseGAMEstimator):
         -------
         numpy.ndarray
             ``(n, K)`` float array of posterior-mean class probabilities;
-            column ``j`` is ``P(y = classes_[j])`` and every row sums to 1. A row
-            the training data say too little about has no posterior mean and is NaN.
+            column ``j`` is ``P(y = classes_[j])`` and every row sums to 1.
 
         Examples
         --------
@@ -510,23 +509,12 @@ class GAMClassifier(ClassifierMixin, _BaseGAMEstimator):
             dtype matches ``classes_`` — strings, ``{-1, +1}`` ints, or
             ``{0, 1}`` ints all round-trip.
 
-        Raises
-        ------
-        ValueError
-            If a row has no posterior mean, because a label cannot say so.
-
         Examples
         --------
         >>> clf.predict(X_test)[:5]
         array([1, 0, 1, 1, 0])
         """
         probabilities = self.predict_proba(X)
-        missing = np.flatnonzero(np.isnan(probabilities).any(axis=1))
-        if missing.size:
-            raise ValueError(
-                f"{missing.size} of {len(probabilities)} rows have no posterior mean and so no "
-                f"class, the first of them row {missing[0]}; predict_proba gives NaN there"
-            )
         labels: np.ndarray = self.classes_.take(np.argmax(probabilities, axis=1))
         return labels
 

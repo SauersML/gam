@@ -65,6 +65,17 @@ pub(super) fn posterior_center(
     }
 }
 
+/// Whether the score of a row grows as fast as `e^η`. Beside a wall at zero it doesn't.
+fn grows_steeply(family: &gam_problem::LikelihoodSpec) -> bool {
+    use gam_problem::{InverseLink, StandardLink};
+    let exponential = matches!(
+        family.link,
+        InverseLink::Standard(StandardLink::Log | StandardLink::CLogLog | StandardLink::LogLog)
+            | InverseLink::LatentCLogLog(_)
+    );
+    exponential && family.eta_feasibility() == EtaFeasibility::Unrestricted
+}
+
 /// What the data of a fit amount to, in the unit that limits it.
 fn evidence(response: &ResponseFamily, y: ArrayView1<'_, f64>, w: ArrayView1<'_, f64>) -> String {
     let rows = w.iter().filter(|&&weight| weight > 0.0).count();
@@ -151,7 +162,7 @@ fn move_from_mode(
     let score_at_mode = score(&mode).map_err(said)?;
     let weights_at_mode = pirls.finalweights.to_owned();
     let family = &pirls.likelihood.spec;
-    let steeply = PosteriorCenter::widest_predicted(family).is_finite();
+    let steeply = grows_steeply(family);
     // At a covariance, by its products: its centre, and every row's averaged curvature there.
     let centre = |spread: Array1<f64>,
                   from: Array1<f64>,
