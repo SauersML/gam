@@ -248,6 +248,7 @@ impl MovingRows {
             mode_response_op: None,
             penalty_coords: vec![PenaltyCoordinate::from_dense_root(root)],
             penalty_logdet: PenaltyLogdetDerivs {
+                value_error: 0.0,
                 value: 2.0 * theta[0],
                 first: array![2.0],
                 second: Some(Array2::zeros((1, 1))),

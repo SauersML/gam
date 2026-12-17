@@ -1456,6 +1456,7 @@ impl PenaltyPseudologdet {
             u_null_local: Array2<f64>,
             inv_evals_sq: Vec<f64>,
             value: f64,
+            value_error: f64,
             rank: usize,
             nullity: usize,
             diagonal_rows: Option<Vec<usize>>,

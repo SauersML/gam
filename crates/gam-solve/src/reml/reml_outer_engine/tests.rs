@@ -6818,6 +6818,7 @@ pub(crate) fn build_scaled_curvature_solution(rho: &[f64], s: f64) -> InnerSolut
         beta: array![0.0_f64, 0.0],
         penalty_coords: vec![penalty_coord],
         penalty_logdet: PenaltyLogdetDerivs {
+            value_error: 0.0,
             // S = I has log|S|_+ = 0 with ρ-derivative `rank(S) = p = 2`,
             // independent of ρ.  We disable the log|S| term via
             // `include_logdet_s = false` below so neither value nor
