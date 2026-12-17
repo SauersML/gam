@@ -154,6 +154,13 @@ const CHARTS_PER_UNIT: f64 = 16.0;
 const INDEX_CHARTS: usize = 256;
 const SLOPE_CHARTS: usize = 128;
 
+/// Far charts per unit of `q` and of `b`, and the entries of their table: powers of
+/// two. With `h` the spacing, a point is within `|δq| + |δb| ≤ h` of its far chart,
+/// whose order-five series misses a root with sixth derivatives of order one by at most
+/// `h⁶/6! = 5e-9`: Halley's step from it ends the solve.
+const FAR_CHARTS_PER_UNIT: f64 = 8.0;
+const FAR_CHART_SLOTS: usize = 4096;
+
 /// Coefficients per axis of a chart's series, which has order fifteen.
 const CHART_SLOTS: usize = 16;
 
@@ -429,6 +436,9 @@ impl AnchorChart {
 /// A global law's charts at the lattice points of `|q| < 8`, `|b| < 4`, each formed when
 /// a row first asks for a point in it (gam#2928).
 ///
+/// A search also tries points far outside the lattice, millions of them in a fit of
+/// 2,000 rows. Their charts have order five and only start the solve.
+///
 /// Which chart answers, and whether one does, depends on the law and `(q, b)` alone,
 /// so the anchor is a function of its equation however many rows and threads ask, in
 /// whatever order (gam#2983).
@@ -436,11 +446,41 @@ impl AnchorChart {
 struct AnchorCharts {
     /// The chart about `((i − 128)/16, (j − 64)/16)` at `i·SLOPE_CHARTS + j`.
     charts: Vec<OnceLock<Option<Box<AnchorChart>>>>,
+    /// The far charts, by the hash of their centre.
+    far: Vec<RootSlot>,
 }
 
 impl AnchorCharts {
     fn new() -> Self {
-        Self { charts: (0..INDEX_CHARTS * SLOPE_CHARTS).map(|_| OnceLock::new()).collect() }
+        Self {
+            charts: (0..INDEX_CHARTS * SLOPE_CHARTS).map(|_| OnceLock::new()).collect(),
+            far: empty_slots(FAR_CHART_SLOTS),
+        }
+    }
+
+    /// The nearest far chart's series at `(q, slope)`; `None` where its centre has no
+    /// table and where the series outruns itself.
+    fn far_seed(
+        &self,
+        q: f64,
+        slope: f64,
+        grid: AnchorGrid<'_>,
+        index: fn(u64, u64) -> u64,
+    ) -> Option<f64> {
+        // `+ 0.0` gives both zeros one chart.
+        let centre = |x: f64| (x * FAR_CHARTS_PER_UNIT).round() / FAR_CHARTS_PER_UNIT + 0.0;
+        let (q0, slope0) = (centre(q), centre(slope));
+        let inputs = (q0.to_bits(), slope0.to_bits());
+        let entry = &self.far[index(inputs.0, inputs.1) as usize & (FAR_CHART_SLOTS - 1)];
+        let mut table = AnchorTaylor::constant(f64::NAN);
+        let held = entry
+            .read_root()
+            .is_some_and(|stored| stored.inputs == inputs && entry.read_table(&stored, &mut table));
+        if !held {
+            table = AnchorTaylor::solve(q0, slope0, grid).ok()?;
+            entry.write(inputs, table.root(), &table);
+        }
+        table.series(q - q0, slope - slope0)
     }
 
     /// The chart nearest `(q, slope)`, and the point's distance from its centre along
@@ -550,10 +590,13 @@ impl AnchorRootCache {
     /// Where the solve of `(q, slope)` starts (gam#2928): the series of the nearest
     /// chart on a global law, and the Gaussian closed form elsewhere.
     fn seed(&self, q: f64, slope: f64, grid: AnchorGrid<'_>) -> f64 {
-        self.chart(q, slope, grid).map_or_else(
-            || gaussian_anchor(q, slope),
-            |(chart, delta_q, delta_b)| chart.table::<1>(delta_q, delta_b).coefficients[0][0],
-        )
+        if let Some((chart, delta_q, delta_b)) = self.chart(q, slope, grid) {
+            return chart.table::<1>(delta_q, delta_b).coefficients[0][0];
+        }
+        self.charts
+            .as_ref()
+            .and_then(|charts| charts.far_seed(q, slope, grid, self.shared_index))
+            .unwrap_or_else(|| gaussian_anchor(q, slope))
     }
 
     /// Row `row`'s slot `slot`; `None` for a slot the cache does not keep.
@@ -2356,6 +2399,18 @@ impl<const SLOTS: usize> AnchorTable<SLOTS> {
 }
 
 impl AnchorTaylor {
+    /// `α(q + δq, b + δb)` by the table's series, or `None` where its last part
+    /// exceeds its first: the series has outrun itself and bounds nothing.
+    fn series(&self, delta_q: f64, delta_b: f64) -> Option<f64> {
+        let mut parts = [0.0_f64; TAYLOR_SLOTS];
+        parts[0] = self.coefficients[0][0];
+        for (i, j) in stored_entries(TAYLOR_SLOTS) {
+            parts[i + j] +=
+                self.coefficients[i][j] * delta_q.powi(i as i32) * delta_b.powi(j as i32);
+        }
+        (parts[ANCHOR_TAYLOR_ORDER].abs() <= parts[1].abs()).then(|| parts.iter().rev().sum())
+    }
+
     /// `∂_q^i ∂_b^j α = i!·j!·c[i][j]` for any `i + j ≤ 5`. The table is
     /// solved in density-normalized units, so every partial it holds stays
     /// finite where each node's density underflows; a consumer that reads the
@@ -3723,7 +3778,8 @@ mod anchor_tests {
     /// solve: the root to its own resolution and the table to the bits a solved one
     /// keeps, a lower order's the leading part of a higher one's. The answer is the
     /// same bits whatever order the equations came in, and in a search that starts
-    /// over. Past the charts the equation is solved (gam#2928, gam#2983).
+    /// over. Outside the lattice the equation is solved, from a start that a step or two
+    /// of the solve ends (gam#2928, gam#2983).
     #[test]
     fn charts_answer_a_global_law_and_the_anchor_is_a_function_of_its_equation_2928() {
         let (nodes, weights) = gauss_hermite_probabilists(41).expect("grid");
@@ -3769,10 +3825,23 @@ mod anchor_tests {
                 assert_eq!(table(&again, at), *charted, "a search that starts over, at {at:?}");
                 assert_eq!(table(&reversed, at), *charted, "the reverse order, at {at:?}");
             }
-            for at in [(8.5, 0.3), (0.3, -4.2)] {
-                assert_eq!(table(&cache, at), AnchorTaylor::solve(at.0, at.1, grid.view()).expect("solve"));
+            let far: Vec<_> = (0..400)
+                .map(|n| (8.5 + 0.011 * f64::from(n), -4.2 - 0.007 * f64::from(n)))
+                .collect();
+            for &at in &far {
+                let root = table(&cache, at).root();
+                let exact = solve_anchor_root(at.0, at.1, grid.view()).expect("solve");
+                assert!(
+                    (root.alpha - exact.alpha).abs() <= 1e-12 * (1.0 + exact.alpha.abs()),
+                    "{at:?}: {root:?} against {exact:?}"
+                );
             }
-            assert_eq!(cache.counts().cold_solves, 2);
+            let counts = cache.counts();
+            assert_eq!(counts.cold_solves, 400);
+            assert!(counts.cold_evaluations <= 2 * counts.cold_solves, "{counts}");
+            for &at in far.iter().rev() {
+                assert_eq!(table(&reversed, at), table(&cache, at), "the reverse order, at {at:?}");
+            }
         }
     }
 
