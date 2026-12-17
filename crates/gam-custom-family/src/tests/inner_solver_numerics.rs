@@ -3305,9 +3305,9 @@ pub(crate) fn a_refused_step_is_excluded_from_the_next_radius() {
     );
 }
 
-/// `−ℓ(β) = w·s²·(√(1 + (β/s)²) − 1) − c·β` with an armed Jeffreys term. The information
-/// `w·(1 + (β/s)²)^(−3/2)` is 40 at zero, where the conditioning gate is shut, and falls
-/// below one within a few `s`, where it is open.
+/// `−ℓ(β) = w·s²·(√(1 + (β/s)²) − 1) − c·β` under the Jeffreys prior. The information
+/// `w·(1 + (β/s)²)^(−3/2)` is 40 observations at zero, where the prior is nearly silent, and
+/// falls below one within a few `s`.
 #[derive(Clone)]
 struct FadingInformationFamily;
 
@@ -3324,6 +3324,11 @@ impl FadingInformationFamily {
 }
 
 impl CustomFamily for FadingInformationFamily {
+    /// The coefficient is penalized, and the prior is what the test reads.
+    fn jeffreys_span_basis(&self) -> Result<Option<Array2<f64>>, String> {
+        Ok(Some(array![[1.0]]))
+    }
+
     fn joint_jeffreys_term_required(&self) -> bool {
         true
     }
@@ -3376,13 +3381,14 @@ impl CustomFamily for FadingInformationFamily {
 }
 
 /// From `β = 0` the Newton step lands at 0.122, where the information is 0.17. Without the
-/// Jeffreys term the objective falls there by 0.52, with it the objective rises by 0.37. The
-/// solver must judge the step by the objective it minimizes, although the term is zero where the
+/// prior the objective falls there by 0.52, with it the objective rises by 1.07. The solver must
+/// judge the step by the objective it minimizes, although the prior is nearly silent where the
 /// step begins. A solve with a budget of `k` returns the `k`-th iterate.
 #[test]
-fn a_step_into_the_jeffreys_gate_is_judged_with_the_term() {
+fn a_step_to_where_the_prior_acts_is_judged_with_the_prior() {
     let spec = penalized_coefficient("fading");
-    let mut objective = 0.0;
+    // The prior costs 2.3e-5 at `β = 0`, and nothing else costs anything there.
+    let mut objective = 1e-4;
     let mut converged = false;
     for budget in 1..=12 {
         let options = BlockwiseFitOptions { inner_max_cycles: budget, ..Default::default() };

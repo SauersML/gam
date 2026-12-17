@@ -764,8 +764,7 @@ fn face_point(
         .joint_jeffreys_information_with_specs(&moved, &specs)
         .expect("an interior point has a joint information")
         .expect("the family serves its joint information");
-    // This family states neither a span basis nor an aggregate penalty, so
-    // `build_joint_jeffreys_subspace` gives the Jeffreys term the whole coefficient space.
+    // The widest span a prior can have. The family's own is the part that no penalty reaches.
     let span = Array2::<f64>::eye(information.nrows());
     let plan = gam_solve::estimate::reml::jeffreys_subspace::JointJeffreysPlan::prepare(
         information.view(),
@@ -830,18 +829,6 @@ fn the_jeffreys_objective_keeps_the_follow_up_barrier_2765() {
     const DECADES: usize = 10;
     const GRID: usize = 4096;
     let family = family(true);
-    assert!(
-        family
-            .jeffreys_span_basis()
-            .expect("the span basis hook answers")
-            .is_none()
-            && family
-                .jeffreys_span_aggregate_penalty()
-                .expect("the aggregate penalty hook answers")
-                .is_none(),
-        "the walk scores the whole coefficient space, which is this family's Jeffreys span only \
-         while it states neither a span basis nor an aggregate penalty"
-    );
     let base = states(&family, interior_slope_beta());
     let direction = exiting_direction();
     let base_margin = margin_along(&family, &base, &direction, 0.0);

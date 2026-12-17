@@ -1813,8 +1813,8 @@ fn mixed_axis_tensor(psi: usize, axis: usize) -> Array2<f64> {
     seeded_symmetric(20.0 + 3.0 * psi as f64 + 1.7 * axis as f64)
 }
 
-/// A family whose information has its smallest eigenvalue inside the absolute conditioning-gate
-/// band, so that both explicit-psi Jeffreys terms are active.
+/// A family whose smallest information is half an observation, where both explicit-psi Jeffreys
+/// terms are active.
 fn soft_information_family(
     full_data_psi: Option<Arc<dyn ExactNewtonJointPsiWorkspace>>,
 ) -> LinearInformationFamily {
@@ -3155,7 +3155,7 @@ impl CustomFamily for OuterJeffreysModeCountingFamily {
     ) -> Result<Option<Array2<f64>>, String> {
         assert_hook_inputs(block_states, specs, "outer-Jeffreys information");
         self.information_calls.fetch_add(1, Ordering::Relaxed);
-        // Below the absolute conditioning threshold, so the exact gate is active.
+        // Half an observation, where the prior acts.
         Ok(Some(array![[0.5]]))
     }
 

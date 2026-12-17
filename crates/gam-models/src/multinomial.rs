@@ -3893,7 +3893,7 @@ mod formula_fit_tests {
         assert!(
             evidence.contains("under-identified")
                 && evidence.contains("lambda_min")
-                && evidence.contains("Jeffreys gate weight"),
+                && evidence.contains("likelihood alone in ["),
             "the certificate must report its authoritative spectrum, got {evidence}"
         );
 
