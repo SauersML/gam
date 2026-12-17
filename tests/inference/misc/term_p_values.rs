@@ -8,6 +8,7 @@ use gam::data::EncodedDataset;
 use gam::families::multinomial::{
     MultinomialFitRequest, MultinomialSmoothContrast, fit_penalized_multinomial_formula,
 };
+use gam::parallel::install;
 use gam::terms::inference::smooth_score_test::SmoothTestResult;
 use gam::test_support::calibration::CalibrationRng;
 use gam::test_support::rng::Distributions;
@@ -72,10 +73,12 @@ fn assert_uniform(what: &str, p_values: &[f64], level: f64) {
     assert!(failures.is_empty(), "{what}:\n{}", failures.join("\n"));
 }
 
-/// `value` for each replication, on the wide stacks the fits need.
+/// `value` for each replication, on gam's own workers. A fit runs on the thread that asks for it when
+/// that is a worker, and a worker that waits takes up the next fit: the 2 MiB of rayon's own workers
+/// overflowed.
 fn replicate<T: Send>(n: u64, value: impl Fn(u64) -> T + Send + Sync) -> Vec<T> {
     init_parallelism();
-    (0..n).into_par_iter().map(value).collect()
+    install(|| (0..n).into_par_iter().map(value).collect())
 }
 
 /// The effect must be found in more than a null test's 40 fits could.
