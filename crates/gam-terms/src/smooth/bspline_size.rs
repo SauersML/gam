@@ -26,7 +26,7 @@ use crate::basis::{
 use gam_math::roundoff::accumulation_growth;
 use gam_math::special::gauss_legendre;
 use gam_problem::log_gradient_resolution;
-use ndarray::{Array1, ArrayView1, ArrayView2, Axis, Zip, s};
+use ndarray::{Array1, ArrayView1, ArrayView2, Zip, s};
 use rayon::prelude::*;
 
 /// The working data of one smooth.
@@ -123,12 +123,12 @@ pub fn needed_internal_knots(
         _ => return Ok(None),
     };
     let x = values.column(feature_col);
-    let (num_internal_knots, placement, laid_over) = match &spec.knotspec {
+    let (num_internal_knots, placement, range) = match &spec.knotspec {
         BSplineKnotSpec::Automatic { num_internal_knots, placement, .. } => {
-            (*num_internal_knots, *placement, x.to_owned())
+            (*num_internal_knots, *placement, None)
         }
         BSplineKnotSpec::Generate { num_internal_knots, data_range: (low, high) } => {
-            (*num_internal_knots, BSplineKnotPlacement::Uniform, Array1::from(vec![*low, *high]))
+            (*num_internal_knots, BSplineKnotPlacement::Uniform, Some(vec![*low, *high]))
         }
         _ => return Ok(None),
     };
@@ -139,12 +139,21 @@ pub fn needed_internal_knots(
     let group = |row: usize| {
         group_col.map_or(0, |column| gam_data::canonical_level_bits(values[[row, column]]))
     };
-    let mut order: Vec<usize> = (0..x.len()).collect();
-    order.sort_by(|&a, &b| group(a).cmp(&group(b)).then(x[a].total_cmp(&x[b])));
-    let same = |a: &usize, b: &usize| group(*a) == group(*b);
-    let curves: Vec<usize> = order.chunk_by(same).map(<[usize]>::len).collect();
-    let sorted = |column: ArrayView1<'_, f64>| column.select(Axis(0), &order);
+    // What a row is sorted by stands beside it, so the sort doesn't look it up in the table.
+    let mut order: Vec<(u64, f64, usize)> =
+        x.iter().enumerate().map(|(row, &x)| (group(row), x, row)).collect();
+    order.sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)).then_with(|| a.2.cmp(&b.2))
+    });
+    let curves: Vec<usize> = order.chunk_by(|a, b| a.0 == b.0).map(<[_]>::len).collect();
+    let sorted = |column: ArrayView1<'_, f64>| -> Array1<f64> {
+        order.iter().map(|&(.., row)| column[row]).collect()
+    };
     let (x, response, weights) = (sorted(x), sorted(data.response), sorted(data.weights));
+    // Every size lays its knots over the same values. In order, no size has to sort them again.
+    let mut laid_over = range.unwrap_or_else(|| x.to_vec());
+    laid_over.sort_by(f64::total_cmp);
+    let laid_over = Array1::from(laid_over);
     let data =
         WorkingData { response: response.view(), weights: weights.view(), scale: data.scale };
     let next = |&size: &usize| Some(refined_internal_knots(size)).filter(|&next| next <= limit);
@@ -840,11 +849,11 @@ impl SizeScore for SizeModel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::basis::{BSplineBasisSpec, BSplineIdentifiability};
+    use crate::basis::BSplineIdentifiability;
     use crate::smooth::{ByVariableSpec, FactorSmoothSpec};
     use faer::Side;
     use gam_linalg::faer_ndarray::FaerEigh;
-    use ndarray::{Array2, concatenate};
+    use ndarray::{Array2, Axis, concatenate};
 
     const DEGREE: usize = 3;
 
