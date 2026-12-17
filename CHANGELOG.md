@@ -208,10 +208,8 @@
 
 - **The standard fit was reviewed for wrong answers.** These results change:
   - *Shape constraints.* A constrained fit counts its degrees of freedom on the face where its
-    constraints bind. Its smoothing parameters, its dispersion and its `raw_reml_score` are those
-    of the fit without the constraints. `reml_score`, which compares models, is now `None` for
-    every fit under inequality constraints, and the summary says why. A Gamma, Beta or
-    Tweedie fit counted what a bound took out of it as noise. Smoothing-corrected predictions
+    constraints bind. `reml_score`, which compares models, is now `None` for
+    every fit under inequality constraints, and the summary says why. Smoothing-corrected predictions
     beside a parametric covariate used the solver's internal columns, and an improper posterior
     could be certified as proper when the curvature was above about 1e6. A Gaussian response of
     size 1e-7 lost its shape, and one of size 1e9 was refused: the fit now runs in the response's
@@ -456,8 +454,12 @@
 
   **Not covered:** fits too large for a dense covariance keep the first-order correction, and so
   does what a fit learns besides its smoothing parameters, such as a length scale or the shape of
-  a link. A fit whose average misses its precision keeps it too instead of being refused. Where the
-  intervals have only the first-order correction, the notes of the summary say so.
+  a link. A fit whose average misses its precision keeps it too instead of being refused. So does a
+  fit whose posterior draws meet a constraint: a `shape=`, a `min=`, a `max=`, or the hazard of a
+  survival model, which cannot be negative. The average is over fits without that constraint, and with
+  it an interval could miss its own estimate. In a simulated fit with two competing risks 19 of 384
+  hazards lay above their own upper limit. Where the intervals have only the first-order correction,
+  the notes of the summary say so.
 
   What the 95 % band covers now, in simulations of 150 rows with Gaussian noise at three levels,
   each 1.4 times the one before:

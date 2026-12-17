@@ -2262,17 +2262,21 @@ mod standard_payload_penalty_topology_tests {
 
     /// A link much steeper in its middle than the probit: `Φ⁻¹(p) = −1.5 + 3/(1 + e^{−8η})`. The
     /// fitted link presses on its monotonicity bounds with negative curvature across them (gam#4638).
-    fn steep_link_fixture() -> EncodedDataset {
+    fn steep_link_fixture(seed: u64) -> EncodedDataset {
         const N: usize = 2000;
+        let mut state = seed;
+        let mut uniform = move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
         let headers = ["y", "x1", "x2"].into_iter().map(String::from).collect();
-        let rows = (1..=N)
-            .map(|row| {
-                let at = |rate: f64| (row as f64 * rate).fract();
-                let x1 = 3.0 * at(0.819_172_513_396_164_4) - 1.5;
-                let x2 = 3.0 * at(0.671_043_606_703_789_2) - 1.5;
+        let rows = (0..N)
+            .map(|_| {
+                let x1 = 3.0 * uniform() - 1.5;
+                let x2 = 3.0 * uniform() - 1.5;
                 let eta = 0.9 * x1 - 0.6 * x2;
                 let q = -1.5 + 3.0 / (1.0 + (-8.0 * eta).exp());
-                let y = usize::from(at(0.549_700_477_901_970_2) < gam_math::probability::normal_cdf(q));
+                let y = usize::from(uniform() < gam_math::probability::normal_cdf(q));
                 StringRecord::from(vec![y.to_string(), x1.to_string(), x2.to_string()])
             })
             .collect();
@@ -2284,7 +2288,7 @@ mod standard_payload_penalty_topology_tests {
     /// and a saved precision that is positive definite, and it says that curvature was added.
     #[test]
     fn a_link_held_by_its_monotonicity_bounds_has_a_posterior_4638() {
-        let dataset = steep_link_fixture();
+        let dataset = steep_link_fixture(1);
         let formula = "y ~ x1 + x2 + link(type=flexible(probit))";
         let config = FitConfig { family: Some("binomial".to_string()), ..FitConfig::default() };
         let FitResult::Standard(result) =
