@@ -2749,7 +2749,8 @@ fn survival_unified_fit_result(
                             strengths: &lambdas,
                             noise: gam_solve::strength_average::NoiseVariance::Known(1.0),
                         }
-                        .averaged_correction(&ambient_conditional, &inverted.inverse());
+                        .averaged_correction(&ambient_conditional, &inverted.inverse())
+                        .map_err(failed)?;
                         use gam_solve::model_types::SmoothingCorrectionMethod;
                         let corrected = match averaged {
                             Some(averaged) => {
