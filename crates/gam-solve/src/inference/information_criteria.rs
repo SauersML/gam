@@ -28,6 +28,7 @@
 use crate::estimate::{EstimationError, UnifiedFitResult};
 use crate::model_types::reduced_covariance;
 use gam_problem::types::{LikelihoodScaleMetadata, LikelihoodSpec, ResponseFamily};
+use gam_problem::{InverseLink, StandardLink};
 use ndarray::ArrayView2;
 
 /// Effective-degrees-of-freedom pair: the conditional `tr(F)` and the
@@ -112,16 +113,19 @@ pub struct InformationCriteria {
 ///
 /// The curvature of a likelihood that is not log-concave, such as a survival
 /// likelihood with late entry, can be indefinite. A negative trace is then no
-/// number of degrees of freedom.
+/// number of degrees of freedom. Where the likelihood is `always_concave`, only
+/// a wrong Gram gives one.
 ///
-/// Missing artifacts and a negative trace produce `corrected=None` with a
-/// typed reason; malformed present inputs are errors.
+/// Missing artifacts and a negative trace of a likelihood that need not be
+/// concave produce `corrected=None` with a typed reason; malformed present
+/// inputs are errors.
 pub fn corrected_edf(
     edf_conditional: f64,
     weighted_gram: Option<ArrayView2<'_, f64>>,
     smoothing_correction: Option<ArrayView2<'_, f64>>,
     covariance_scale: f64,
     smoothing_dimension: usize,
+    always_concave: bool,
 ) -> Result<CorrectedEdf, EstimationError> {
     if !edf_conditional.is_finite() || edf_conditional < 0.0 {
         return Err(EstimationError::InvalidInput(format!(
@@ -148,9 +152,16 @@ pub fn corrected_edf(
     let Some(correction) = smoothing_correction else {
         return unavailable(CorrectedEdfUnavailable::MissingSmoothingCorrection);
     };
-    let Some(extra) = wps_correction_term(xwx, correction, covariance_scale)? else {
+    let extra = wps_correction_term(xwx, correction, covariance_scale)?;
+    if extra < 0.0 {
+        if always_concave {
+            return Err(EstimationError::InvalidInput(format!(
+                "the WPS correction of a concave likelihood is negative ({extra}), so its weighted \
+                 Gram is not X'WX"
+            )));
+        }
         return unavailable(CorrectedEdfUnavailable::LikelihoodNotConcave);
-    };
+    }
     let corrected = edf_conditional + extra;
     if !corrected.is_finite() {
         return Err(EstimationError::InvalidInput(
@@ -165,12 +176,12 @@ pub fn corrected_edf(
 }
 
 /// `tr(X'WX · C) / s` with `C` PSD and `s` the explicit coefficient-covariance
-/// scale, or `None` if it is negative, which takes an indefinite `X'WX`.
+/// scale. It is negative only for an indefinite `X'WX`.
 fn wps_correction_term(
     xwx: ArrayView2<'_, f64>,
     corr: ArrayView2<'_, f64>,
     covariance_scale: f64,
-) -> Result<Option<f64>, EstimationError> {
+) -> Result<f64, EstimationError> {
     let k = xwx.nrows();
     if k == 0 || xwx.ncols() != k || corr.nrows() != k || corr.ncols() != k {
         return Err(EstimationError::InvalidInput(format!(
@@ -192,7 +203,7 @@ fn wps_correction_term(
         ));
     }
     if max_x == 0.0 || max_c == 0.0 {
-        return Ok(Some(0.0));
+        return Ok(0.0);
     }
     let mut normalized_terms = Vec::with_capacity(k * k);
     for i in 0..k {
@@ -212,22 +223,18 @@ fn wps_correction_term(
     // Widening does not make a valid input safer: where `X'WX` and `C` are PSD,
     // `tr(X'WX·C) ≥ 0` exactly, and the computed value therefore cannot fall
     // below `-roundoff`. All the extra width did was to return a zero
-    // correction where `X'WX` is genuinely indefinite and there is none.
+    // correction where `X'WX` is genuinely indefinite.
     let roundoff = gam_linalg::roundoff::compensated_band(3, absolute_sum);
-    if normalized < 0.0 {
-        if normalized >= -roundoff {
-            normalized = 0.0;
-        } else {
-            return Ok(None);
-        }
+    if normalized < 0.0 && normalized >= -roundoff {
+        normalized = 0.0;
     }
     if normalized == 0.0 {
-        return Ok(Some(0.0));
+        return Ok(0.0);
     }
-    let log_value = normalized.ln() + max_x.ln() + max_c.ln() - covariance_scale.ln();
-    let value = log_value.exp();
+    let log_size = normalized.abs().ln() + max_x.ln() + max_c.ln() - covariance_scale.ln();
+    let value = log_size.exp().copysign(normalized);
     if value.is_finite() {
-        Ok(Some(value))
+        Ok(value)
     } else {
         Err(EstimationError::InvalidInput(
             "WPS correction is outside f64 range".into(),
@@ -339,6 +346,12 @@ pub fn information_criteria(
         correction.as_ref().map(|correction| correction.view()),
         fit.coefficient_covariance_scale()?,
         fit.log_lambdas.len(),
+        matches!(
+            (&spec.response, &spec.link),
+            (ResponseFamily::Gaussian, InverseLink::Standard(StandardLink::Identity))
+                | (ResponseFamily::Binomial, InverseLink::Standard(StandardLink::Logit))
+                | (ResponseFamily::Poisson, InverseLink::Standard(StandardLink::Log))
+        ),
     )?;
     let scale_dof = scale_parameter_count(spec, &fit.likelihood_scale);
     information_criteria_from_parts(log_likelihood, edf, scale_dof)
@@ -354,7 +367,7 @@ mod tests {
         // X'WX = I, s = 2 → correction is tr(corr)/s.
         let xwx = Array2::<f64>::eye(3);
         let corr = array![[2.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 6.0]];
-        let edf = corrected_edf(3.0, Some(xwx.view()), Some(corr.view()), 2.0, 1)
+        let edf = corrected_edf(3.0, Some(xwx.view()), Some(corr.view()), 2.0, 1, true)
             .expect("corrected EDF");
         // tr(corr)/s = (2+4+6)/2 = 6, so corrected = 3 + 6 = 9, ρ-df = 6.
         assert_eq!(edf.corrected, Some(9.0));
@@ -364,7 +377,7 @@ mod tests {
 
     #[test]
     fn corrected_edf_reports_unavailable_without_inputs() {
-        let edf = corrected_edf(5.5, None, None, 1.0, 1).expect("availability result");
+        let edf = corrected_edf(5.5, None, None, 1.0, 1, true).expect("availability result");
         assert_eq!(edf.conditional, 5.5);
         assert_eq!(edf.corrected, None);
         assert_eq!(edf.rho_uncertainty_df(), None);
@@ -375,18 +388,20 @@ mod tests {
     }
 
     /// The correction exists where the smoothing parameters move the coefficients along
-    /// positive curvature, and not where they move them along negative curvature.
+    /// positive curvature, and not where they move them along negative curvature. A concave
+    /// likelihood has no negative curvature, so there its Gram is wrong.
     #[test]
     fn an_indefinite_curvature_has_a_correction_only_where_the_trace_is_one() {
         let curvature = array![[3.0, 0.0], [0.0, -1.0]];
-        let moved = |first: f64, second: f64| {
+        let moved = |first: f64, second: f64, concave: bool| {
             let correction = array![[first, 0.0], [0.0, second]];
-            corrected_edf(2.0, Some(curvature.view()), Some(correction.view()), 1.0, 1)
-                .expect("an answer")
+            corrected_edf(2.0, Some(curvature.view()), Some(correction.view()), 1.0, 1, concave)
         };
-        let edf = moved(0.5, 0.25);
-        assert!((edf.corrected.expect("a positive trace") - 3.25).abs() < 1e-14);
-        let edf = moved(0.0, 0.5);
+        let edf = moved(0.5, 0.25, false).expect("a positive trace");
+        assert!((edf.corrected.expect("a correction") - 3.25).abs() < 1e-14);
+        let error = moved(0.0, 0.5, true).expect_err("a wrong Gram");
+        assert!(error.to_string().contains("Gram is not X'WX"), "{error}");
+        let edf = moved(0.0, 0.5, false).expect("no correction, and no error");
         assert_eq!(edf.corrected, None);
         assert_eq!(edf.unavailable_reason, Some(CorrectedEdfUnavailable::LikelihoodNotConcave));
     }
