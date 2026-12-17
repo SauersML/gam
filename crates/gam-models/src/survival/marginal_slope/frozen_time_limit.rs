@@ -871,7 +871,6 @@ mod tests {
             time_wiggle_degree: None,
             time_wiggle_ncols: 0,
             intercept_warm_starts: None,
-            taylor_layout: SharedTaylorLayout::default(),
         }
     }
 

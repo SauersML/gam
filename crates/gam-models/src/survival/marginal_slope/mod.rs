@@ -48,12 +48,9 @@ pub(crate) use crate::survival::lognormal_kernel::{FrailtyScale, FrailtySpec};
 pub use crate::survival::location_scale::SurvivalCovariateTermBlockTemplate;
 
 pub(crate) use crate::marginal_slope_shared::{
-    ObservedDenestedCellPartials,
-    build_denested_partition_cells as shared_denested_partition_cells,
     chunked_row_reduction, first_parameter_directional_order2_terms,
-    observed_denested_cell_partials as shared_observed_denested_cell_partials,
     outer_weighted_rows, parameter_block_specs_match_rows,
-    probit_frailty_scale, psi_derivative_location, scale_coeff4,
+    probit_frailty_scale, psi_derivative_location,
 };
 
 pub(crate) use crate::parameter_block::ParameterBlockInput;
@@ -181,6 +178,7 @@ pub use row_math::*;
 pub(crate) use slope_geometry::*;
 pub use spec::*;
 pub(crate) use timepoint_exact::flex_index::CalibrationLaw;
+pub(crate) use timepoint_exact::flex_row::{FlexRow, LINK_DEGREE};
 
 #[cfg(test)]
 mod test_support;

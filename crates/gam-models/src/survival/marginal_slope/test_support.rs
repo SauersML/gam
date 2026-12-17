@@ -41,7 +41,7 @@ impl SurvivalMarginalSlopeFamily {
         states: &[ParameterBlockState],
         u: &Array1<f64>,
     ) -> Result<Array2<f64>, String> {
-        Ok(self.flex_row_at_states::<3>(row, states)?.third(u))
+        Ok(self.flex_row_at_states(row, states)?.third(u))
     }
 
     /// `∇⁴ℓ[u, v]` of a flexible row at its primaries.
@@ -52,31 +52,17 @@ impl SurvivalMarginalSlopeFamily {
         u: &Array1<f64>,
         v: &Array1<f64>,
     ) -> Result<Array2<f64>, String> {
-        Ok(self.flex_row_at_states::<4>(row, states)?.fourth(u, v))
+        Ok(self.flex_row_at_states(row, states)?.fourth(u, v))
     }
 
-    /// The density normalization `|∂F/∂a|` of row `row`'s calibration at the intercept `a`.
-    pub(crate) fn evaluate_survival_denom_d(
-        &self,
-        row: usize,
-        a: f64,
-        b: f64,
-        beta_h: Option<&Array1<f64>>,
-        beta_w: Option<&Array1<f64>>,
-    ) -> Result<f64, String> {
-        let law = CalibrationLaw::declared(self.flex_law_grid(Some(row))?);
-        let (_, tail_a, _) = self.flex_index(b, beta_h, beta_w)?.tail(law, a, -1.0)?;
-        Ok(tail_a.abs())
-    }
-
-    /// The derivatives of a flexible row through order `ORDER` at the block states.
-    pub(crate) fn flex_row_at_states<const ORDER: usize>(
+    /// A flexible row at the block states.
+    pub(crate) fn flex_row_at_states(
         &self,
         row: usize,
         states: &[ParameterBlockState],
-    ) -> Result<FlexRowDerivatives, String> {
+    ) -> Result<FlexRow, String> {
         let q = self.row_dynamic_q_values(row, states)?;
         let primary = flex_primary_slices(self);
-        self.flex_row_derivatives::<ORDER>(row, states, &primary, [q.q0, q.q1, q.qd1])
+        self.flex_row(row, states, &primary, [q.q0, q.q1, q.qd1])
     }
 }
