@@ -1007,6 +1007,7 @@ impl DeviationRuntime {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn local_cubic_on_span(
         &self,
         beta: ArrayView1<'_, f64>,

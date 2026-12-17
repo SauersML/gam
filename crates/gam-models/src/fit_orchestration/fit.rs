@@ -1,5 +1,4 @@
 use super::*;
-use gam_linalg::matrix::LinearOperator;
 use gam_problem::LikelihoodScaleMetadata;
 use gam_solve::estimate::reml::reml_outer_engine::penalty_matrix_root;
 use gam_terms::inference::smooth_score_test::{
