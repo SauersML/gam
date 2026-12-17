@@ -1184,11 +1184,16 @@ pub fn col_piv_qr_solve_lstsq(a: MatRef<'_, f64>, rhs: MatRef<'_, f64>) -> Mat<f
     out
 }
 
-/// The shortest `x` among those that minimize `‖A x − b‖`, and what `A` spans.
+/// The shortest `x` among those that minimize `‖A x − b‖`, and the factors of `A` it came from:
+/// column `order[j]` of `A`, divided by its size, is `range · factor[.., j]`.
 pub struct ShortestLeastSquares {
     pub solution: Array1<f64>,
     /// Orthonormal columns that span the range of `A`, one for each unit of its rank.
     pub range: Array2<f64>,
+    /// Upper trapezoidal, one row for each unit of the rank.
+    pub factor: Array2<f64>,
+    /// The columns of `A` in the order of the pivots.
+    pub order: Vec<usize>,
 }
 
 /// [`ShortestLeastSquares`] by column-pivoted Householder QR of `A` itself. `size` is the length
@@ -1217,6 +1222,8 @@ pub fn shortest_least_squares(
         return Ok(ShortestLeastSquares {
             solution: Array1::zeros(n),
             range: Array2::zeros((m, 0)),
+            factor: Array2::zeros((0, n)),
+            order: (0..n).collect(),
         });
     }
     let scaled = a / size;
@@ -1275,7 +1282,8 @@ pub fn shortest_least_squares(
             range[[row, j]] = span[(i, j)];
         }
     }
-    Ok(ShortestLeastSquares { solution, range })
+    let factor = Array2::from_shape_fn((rank, n), |(i, j)| r[(i, j)]);
+    Ok(ShortestLeastSquares { solution, range, factor, order: qr.forward })
 }
 
 pub enum FaerSymmetricFactor {
@@ -2517,6 +2525,11 @@ mod tests {
             let gram = fit.range.t().dot(&fit.range);
             for ((i, j), value) in gram.indexed_iter() {
                 assert!((value - f64::from(u8::from(i == j))).abs() < 1e-14, "{gram}");
+            }
+            for ((row, j), value) in fit.range.dot(&fit.factor).indexed_iter() {
+                let wanted = a[[row, fit.order[j]]];
+                let size = if row == tie { 1e13 } else { 1.0 };
+                assert!((value - wanted).abs() < 1e-13 * size, "{value} for {wanted} in row {row}");
             }
         }
     }
