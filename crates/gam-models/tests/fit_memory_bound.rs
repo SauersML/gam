@@ -10,6 +10,7 @@
 
 use gam_test_support::rng::TestRng;
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use csv::StringRecord;
@@ -21,6 +22,17 @@ struct PeakCountingAllocator;
 static LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
 static PEAK_BYTES: AtomicUsize = AtomicUsize::new(0);
 
+/// An allocation beyond this many live bytes fails and ends the process.
+static LIMIT_BYTES: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// The counters belong to the process, so its tests run one after the other.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+fn within_limit(bytes: usize) -> bool {
+    let live = LIVE_BYTES.load(Ordering::Relaxed);
+    live.saturating_add(bytes) <= LIMIT_BYTES.load(Ordering::Relaxed)
+}
+
 fn note_allocated(bytes: usize) {
     let live = LIVE_BYTES.fetch_add(bytes, Ordering::Relaxed) + bytes;
     PEAK_BYTES.fetch_max(live, Ordering::Relaxed);
@@ -31,13 +43,17 @@ fn note_released(bytes: usize) {
 }
 
 // SAFETY: `PeakCountingAllocator` delegates every allocation operation to
-// `System` with the original pointer/layout contract unchanged. Its only side
-// effect is updating atomic byte counters, which allocates nothing and cannot
-// affect ownership.
+// `System` with the original pointer/layout contract unchanged, or refuses it
+// with a null pointer, which the contract allows. Its only side effect is
+// updating atomic byte counters, which allocates nothing and cannot affect
+// ownership.
 unsafe impl GlobalAlloc for PeakCountingAllocator {
     // SAFETY: callers supply the `GlobalAlloc`-required valid layout;
     // forwarding it unchanged to `System` preserves that contract.
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if !within_limit(layout.size()) {
+            return std::ptr::null_mut();
+        }
         // SAFETY: `layout` is valid by this method's `GlobalAlloc` contract.
         let ptr = unsafe { System.alloc(layout) };
         if !ptr.is_null() {
@@ -49,6 +65,9 @@ unsafe impl GlobalAlloc for PeakCountingAllocator {
     // SAFETY: callers supply the `GlobalAlloc`-required valid layout;
     // forwarding it unchanged to `System` preserves that contract.
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        if !within_limit(layout.size()) {
+            return std::ptr::null_mut();
+        }
         // SAFETY: `layout` is valid by this method's `GlobalAlloc` contract.
         let ptr = unsafe { System.alloc_zeroed(layout) };
         if !ptr.is_null() {
@@ -68,6 +87,9 @@ unsafe impl GlobalAlloc for PeakCountingAllocator {
     // SAFETY: `ptr` and `layout` must denote a live `System` allocation and
     // `new_size` is forwarded unchanged, exactly as required by `GlobalAlloc`.
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if !within_limit(new_size.saturating_sub(layout.size())) {
+            return std::ptr::null_mut();
+        }
         // SAFETY: the caller guarantees the matching live allocation contract.
         let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
         if !new_ptr.is_null() {
@@ -179,8 +201,41 @@ const SMALL_N: usize = LARGE_N / 10;
 /// runs the same code paths as the measured ones.
 const WARM_UP_N: usize = 2_000;
 
+/// With one or two events most rows weigh almost nothing. The search for the smooth's size
+/// then met bounds that were rounding, never ended, and filled the memory. The limit makes
+/// that end the process at once.
+#[test]
+fn a_smooth_of_one_or_two_events_takes_little_memory() {
+    let serial = ONE_AT_A_TIME.lock().expect("no other test failed");
+    const ROOM: usize = 256 << 20;
+    for family in ["binomial", "poisson"] {
+        for (rows, events) in [(50, vec![25]), (50, vec![10, 30]), (200, vec![90, 140])] {
+            let records = (0..rows)
+                .map(|row| {
+                    let x = (row as f64 + 0.5) / rows as f64;
+                    let y = if events.contains(&row) { "1" } else { "0" };
+                    StringRecord::from(vec![x.to_string(), y.to_string()])
+                })
+                .collect();
+            let headers = ["x", "y"].into_iter().map(str::to_string).collect();
+            let data = encode_recordswith_inferred_schema(headers, records).expect("encode");
+            let config = FitConfig { family: Some(family.to_string()), ..FitConfig::default() };
+            LIMIT_BYTES.store(LIVE_BYTES.load(Ordering::Relaxed) + ROOM, Ordering::Relaxed);
+            let (fitted, peak) = peak_added_bytes(|| fit_from_formula("y ~ s(x)", &data, &config));
+            LIMIT_BYTES.store(usize::MAX, Ordering::Relaxed);
+            eprintln!("{family}, {rows} rows, {} events: {} KiB", events.len(), peak >> 10);
+            // A Poisson fit may refuse its own smoothing parameter here, and says so.
+            if let Err(error) = fitted {
+                assert_eq!(family, "poisson", "{rows} rows, events at {events:?}: {error}");
+            }
+        }
+    }
+    drop(serial);
+}
+
 #[test]
 fn fit_heap_peak_is_bounded_by_the_dense_design() {
+    let serial = ONE_AT_A_TIME.lock().expect("no other test failed");
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(1)
         .build()
@@ -240,4 +295,5 @@ fn fit_heap_peak_is_bounded_by_the_dense_design() {
             large_poisson.design_bytes,
         );
     });
+    drop(serial);
 }

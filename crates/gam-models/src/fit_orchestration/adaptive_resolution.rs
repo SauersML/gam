@@ -355,21 +355,23 @@ fn working_data<'a>(
     })
 }
 
-/// The size a smooth with this `basis` needs by the evidence of its working model
-/// ([`gam_terms::smooth::needed_internal_knots`]), or `None` for a basis that score does not
-/// cover or cannot build at a larger size: the refit then says why.
+/// The size a smooth with this `basis` needs by the evidence of its working model, and whether
+/// that is certified ([`gam_terms::smooth::needed_internal_knots`]). `None` for a basis that
+/// score does not cover.
 fn needed_resolution(
     basis: &gam_terms::smooth::SmoothBasisSpec,
     data: &Dataset,
     limit: &AdaptiveResolution,
     working: &gam_terms::smooth::WorkingData<'_>,
-) -> Option<AdaptiveResolution> {
+) -> Result<Option<(AdaptiveResolution, bool)>, gam_terms::basis::BasisError> {
     let AdaptiveResolution::InternalKnots(limit) = limit else {
-        return None;
+        return Ok(None);
     };
     let values = data.values.view();
-    let needed = gam_terms::smooth::needed_internal_knots(basis, values, *limit, working);
-    needed.ok().flatten().map(AdaptiveResolution::InternalKnots)
+    let needed = gam_terms::smooth::needed_internal_knots(basis, values, *limit, working)?;
+    Ok(needed.map(|needed| {
+        (AdaptiveResolution::InternalKnots(needed.internal_knots), needed.certified)
+    }))
 }
 
 /// Where the minimum of a fit's comparable REML/LAML criterion lies (lower is
@@ -688,7 +690,7 @@ fn widest_dense_hessian() -> usize {
 /// `result`, in formula order, in each of its [`growth_directions`] that the fit
 /// gives a reason for. A term with no identifiable next level is closed; one that
 /// needs none stays open. `notes` says where this machine's memory
-/// ends the sizes compared.
+/// ends the sizes compared, and where a size is not certified.
 fn adaptive_refinements(
     result: &StandardFitResult,
     data: &Dataset,
@@ -763,8 +765,25 @@ fn adaptive_refinements(
             _ => support.clone(),
         };
         let mut levels: Vec<(AdaptiveResolution, usize)> = Vec::new();
-        let needed =
-            working.as_ref().and_then(|working| needed_resolution(basis, data, &limit, working));
+        let compared = working
+            .as_ref()
+            .map_or(Ok(None), |working| needed_resolution(basis, data, &limit, working));
+        let (needed, doubt) = match compared {
+            Ok(Some((proposed, false))) => {
+                let reason = "too few rows carry weight, and rounding hides how well it fits";
+                (Some(proposed), Some(reason.to_string()))
+            }
+            Ok(needed) => (needed.map(|(proposed, _)| proposed), None),
+            Err(error) => (Some(current.clone()), Some(error.to_string())),
+        };
+        if let Some(reason) = doubt {
+            let note = format!(
+                "Adaptive resolution: the size of '{term_name}' is not certified: {reason}."
+            );
+            if !notes.contains(&note) {
+                notes.push(note);
+            }
+        }
         if let Some(proposed) = needed {
             // The term stays open where it needs no more: another term's
             // growth can uncover what this one is short of.
