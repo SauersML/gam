@@ -11,12 +11,12 @@ use crate::transformation_normal::{
     CTN_LOCATION_COLUMNS, CtnPredictiveQuadrature, CtnResponseChart, CtnRowGeometry, CtnTransformTable,
     ctn_row_geometry, ctn_scores,
 };
-use gam_linalg::faer_ndarray::fast_abt;
+use gam_linalg::faer_ndarray::{fast_ab, fast_abt};
 use gam_linalg::matrix::DesignMatrix;
 use gam_problem::PRIMAL_FEASIBILITY_TOL;
 use gam_runtime::resource::{LIBRARY_ROW_CHUNK_TARGET_BYTES, rows_for_target_bytes};
 use gam_terms::smooth::TermCollectionPredictionDesign;
-use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, s};
+use ndarray::{Array1, Array2, Array3, ArrayView1, ArrayView2, Axis, s};
 use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
 use std::collections::HashMap;
 use std::ops::Range;
@@ -186,6 +186,8 @@ impl<'a> CtnRows<'a> {
         let nodes = self.bases_at(quadrature.nodes().to_owned())?;
         let (lower, upper) = self.chart.support().map_err(invalid)?;
         let ends = self.bases_at(Array1::from_vec(vec![lower, upper]))?;
+        let alpha_covariances =
+            alpha_covariances(covariance, &self.covariate_rows, self.chart.p_resp());
         let z_nodes = transformation_normal_band_z_nodes();
         let mut correction = Array1::<f64>::zeros(self.n());
         let mut ladder = Array2::<f64>::zeros((self.n(), 2 * z_nodes.len()));
@@ -195,11 +197,7 @@ impl<'a> CtnRows<'a> {
             .zip(correction.axis_iter_mut(Axis(0)))
             .enumerate()
             .try_for_each(|(i, (ladder_row, mut correction_row))| {
-                let alpha_covariance = ctn_alpha_covariance(
-                    covariance,
-                    self.covariate_rows.row(i),
-                    self.chart.p_resp(),
-                );
+                let alpha_covariance = alpha_covariances.index_axis(Axis(0), i).to_owned();
                 correction_row.fill(self.mean_correction(
                     i,
                     &alpha_covariance,
@@ -332,34 +330,33 @@ fn predictive_level(z: f64, variance: f64, half_rate: f64) -> (f64, f64) {
     (z * scale, (1.0 + variance + z * half_rate) / scale)
 }
 
-/// `Σ_α = (I ⊗ ψᵀ) V (I ⊗ ψ)`: the posterior covariance of one row's
-/// covariate-side coordinates `α = ψ(x)ᵀA` under `vec(A) ~ N(Â, V)`, in the
-/// row-major layout of `vec(A)`.
-fn ctn_alpha_covariance(
+/// `Σ_α = (I ⊗ ψᵀ) V (I ⊗ ψ)` for every row `ψ` of `covariate_rows`: the posterior
+/// covariance of the row's covariate-side coordinates `α = ψᵀA` under
+/// `vec(A) ~ N(Â, V)`, in the row-major layout of `vec(A)` (`n × p_resp × p_resp`).
+fn alpha_covariances(
     covariance: &Array2<f64>,
-    covariate_row: ndarray::ArrayView1<'_, f64>,
+    covariate_rows: &Array2<f64>,
     p_resp: usize,
-) -> Array2<f64> {
-    let p_cov = covariate_row.len();
-    let mut alpha_covariance = Array2::<f64>::zeros((p_resp, p_resp));
+) -> Array3<f64> {
+    let (n, p_cov) = covariate_rows.dim();
+    let mut out = Array3::<f64>::zeros((n, p_resp, p_resp));
     for k in 0..p_resp {
-        for l in k..p_resp {
-            let mut acc = 0.0_f64;
-            for c in 0..p_cov {
-                let psi_c = covariate_row[c];
-                if psi_c == 0.0 {
-                    continue;
+        // The covariances of coordinate `k` with the coefficients from its own on.
+        let block = covariance.slice(s![k * p_cov..(k + 1) * p_cov, k * p_cov..]);
+        let part = fast_ab(covariate_rows, &block);
+        out.axis_iter_mut(Axis(0))
+            .into_par_iter()
+            .zip(part.axis_iter(Axis(0)))
+            .zip(covariate_rows.axis_iter(Axis(0)))
+            .for_each(|((mut out, part), psi)| {
+                for l in k..p_resp {
+                    let value = part.slice(s![(l - k) * p_cov..(l - k + 1) * p_cov]).dot(&psi);
+                    out[[k, l]] = value;
+                    out[[l, k]] = value;
                 }
-                let row_index = k * p_cov + c;
-                for d in 0..p_cov {
-                    acc += psi_c * covariance[[row_index, l * p_cov + d]] * covariate_row[d];
-                }
-            }
-            alpha_covariance[[k, l]] = acc;
-            alpha_covariance[[l, k]] = acc;
-        }
+            });
     }
-    alpha_covariance
+    out
 }
 
 /// The plug-in conditional mean `E[Y|x] = ∫ y dΦ(h(y|x))` of each row.
@@ -401,8 +398,9 @@ pub(super) fn predict_input(
     let mut correction = Array1::<f64>::zeros(n);
     let mut ladder = Array2::<f64>::zeros((n, 2 * TRANSFORMATION_NORMAL_BAND_Z_NODES));
     let chart = response_chart(model)?;
-    // A row of the covariate basis, and at most `degree + 1` control steps per column.
-    let per_row = design.design.ncols() + chart.p_resp() * (chart.degree() + 1);
+    // Per response column: covariances with a row of coefficients and with the other
+    // columns, and at most `degree + 1` control steps.
+    let per_row = chart.p_resp() * (design.design.ncols() + chart.p_resp() + chart.degree() + 1);
     let chunk = rows_for_target_bytes(LIBRARY_ROW_CHUNK_TARGET_BYTES, per_row);
     for start in (0..n).step_by(chunk) {
         let range = start..(start + chunk).min(n);
@@ -511,6 +509,25 @@ mod tests {
         // The location is free, the third coordinate is outside the band.
         assert_eq!((alpha[[0, 1]], alpha[[0, 3]]), (0.0, 3.0 * 0.1));
         assert!((alpha[[0, 0]] + 3.0e-8).abs() < 1e-20 && (alpha[[0, 2]] + 6.0e-8).abs() < 1e-20);
+    }
+
+    #[test]
+    fn the_covariance_of_the_coordinates_is_that_of_their_combinations() {
+        let (p_resp, p_cov) = (3, 2);
+        let root = Array2::from_shape_fn((6, 6), |(i, j)| ((3 * i + 5 * j) as f64).sin());
+        let covariance = root.dot(&root.t());
+        let rows = array![[1.0, -0.4], [0.3, 2.0]];
+        let found = alpha_covariances(&covariance, &rows, p_resp);
+        for ((i, k, l), &value) in found.indexed_iter() {
+            // `α_k = Σ_c ψ_c A[k, c]`.
+            let combination = |k: usize| {
+                let mut weights = Array1::<f64>::zeros(p_resp * p_cov);
+                weights.slice_mut(s![k * p_cov..(k + 1) * p_cov]).assign(&rows.row(i));
+                weights
+            };
+            let expected = combination(k).dot(&covariance.dot(&combination(l)));
+            assert!((value - expected).abs() < 1e-13, "row {i}, ({k}, {l}): {value} for {expected}");
+        }
     }
 
     /// On an affine transformation `ĥ(t) = b + γt` with `s²(t) = ε(v₀ + 2ct + vt²)`.
