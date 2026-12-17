@@ -404,17 +404,6 @@ pub struct RowPrimaryEvalRace {
 }
 
 impl RowPrimaryEvalCache {
-    /// Returns `true` when the cache is materialized (host or device).
-    #[inline]
-    pub(crate) fn is_some(&self) -> bool {
-        match self {
-            Self::Empty => false,
-            #[cfg(target_os = "linux")]
-            Self::Racing(race) => race.cpu.is_some(),
-            _ => true,
-        }
-    }
-
     #[inline]
     pub(crate) fn tiles(&self) -> Option<&RowPrimaryEvalTiles> {
         match self {
