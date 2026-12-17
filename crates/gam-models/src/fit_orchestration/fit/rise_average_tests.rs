@@ -61,7 +61,7 @@ fn six_rows(copies: u32) -> WorkingModelSurvival {
         SurvivalSpec::Net,
     )
     .expect("the six rows are a valid model");
-    model.set_structural_monotonicity(true, 2).expect("both curves rise");
+    model.set_structural_monotonicity(2).expect("both curves rise");
     model
 }
 
@@ -238,6 +238,6 @@ fn no_average_with_a_row_from_the_origin_4593() {
         SurvivalSpec::Net,
     )
     .expect("two rows are a valid model");
-    model.set_structural_monotonicity(true, 2).expect("both curves rise");
+    model.set_structural_monotonicity(2).expect("both curves rise");
     assert!(RiseAverage::of(&model, &[difference()], Some(2)).expect("no failure").is_none());
 }
