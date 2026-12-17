@@ -15,7 +15,7 @@
 //! row, so their evidences add up. The spreads of the groups' levels and slopes are left
 //! out: they say nothing of the bends that a size adds.
 
-use super::size_score::{Evidence, SizeScore};
+use super::size_score::{Evidence, Scale, SizeScore};
 use super::{AdaptiveResolution, FactorSmoothFlavour, SmoothBasisSpec};
 use crate::basis::{
     BSplineBoundaryConditions, BSplineEndpointBoundaryCondition, BSplineKnotPlacement,
@@ -32,8 +32,7 @@ use rayon::prelude::*;
 pub struct WorkingData<'a> {
     pub response: ArrayView1<'a, f64>,
     pub weights: ArrayView1<'a, f64>,
-    /// The scale the weights leave out, or `None` where it is profiled.
-    pub scale: Option<f64>,
+    pub scale: Scale,
 }
 
 impl WorkingData<'_> {
@@ -368,7 +367,7 @@ struct SizeModel {
     apart: f64,
     /// The rows that carry weight.
     observations: f64,
-    fixed_scale: Option<f64>,
+    bounds: Scale,
     /// The dimension of the straight lines, which no penalty holds, of one curve.
     lines: usize,
     /// The range of `ρ` outside which the penalty is nothing or everything. It does
@@ -484,7 +483,7 @@ impl SizeModel {
         Ok(Self {
             seen,
             observations: data.weights.iter().filter(|weight| **weight > 0.0).count() as f64,
-            fixed_scale: data.scale,
+            bounds: data.scale,
             at_one_place,
             apart,
             lines: ends.lines,
@@ -547,14 +546,11 @@ impl SizeScore for SizeModel {
         }
         let curves = self.seen.len() as f64;
         let freedom = self.observations - curves * self.lines as f64 - self.at_one_place;
-        let scale = self.fixed_scale.unwrap_or(misfit / freedom);
+        let scale = self.bounds.hold(misfit / freedom);
         if !(scale > 0.0) {
             return None;
         }
-        let misfit_term = match self.fixed_scale {
-            Some(scale) => misfit / scale,
-            None => freedom * (scale.ln() + 1.0),
-        };
+        let misfit_term = freedom * scale.ln() + misfit / scale;
         let prior = curves * (self.normalizer - bent as f64 * rho);
         let value = 0.5 * (misfit_term + log_det + prior);
         if !value.is_finite() {
@@ -632,7 +628,7 @@ mod tests {
         let x = covariate(400);
         let response = x.mapv(|x| 1.0 + 2.0 * x + (40.0 * x).sin());
         let weights = x.mapv(|x| 1.0 + x);
-        for scale in [None, Some(1.0)] {
+        for scale in [Scale::PROFILED, Scale::known(1.0)] {
             let data = WorkingData { response: response.view(), weights: weights.view(), scale };
             for ends in all_ends() {
                 let at_the_line = |size: usize| {
@@ -657,7 +653,11 @@ mod tests {
         let x = covariate(400);
         let response = x.mapv(|x| (9.0 * x).sin() + 0.1 * (7919.0 * x).cos());
         let weights = x.mapv(|x| 1.0 + x);
-        let data = WorkingData { response: response.view(), weights: weights.view(), scale: None };
+        let data = WorkingData {
+            response: response.view(),
+            weights: weights.view(),
+            scale: Scale::PROFILED,
+        };
         let (knots, rho) = (knots(&x, 8), -3.0_f64);
         let rows = |order| BsplineRows::new(knots.view(), DEGREE, order).expect("valid knots");
         let (basis, curvature) = (rows(0), rows(2));
@@ -725,6 +725,28 @@ mod tests {
         }
     }
 
+    /// Rows that vary more than their weights say ask for no larger size if the scale may
+    /// exceed the known one, and a wave below that noise still gets its size.
+    #[test]
+    fn extra_variance_asks_for_no_larger_size() {
+        let x = covariate(400);
+        let weights = Array1::ones(x.len());
+        let values = x.view().insert_axis(Axis(1));
+        let needs = |frequency: f64, spread: f64, scale: Scale| {
+            let response =
+                Array1::from_shape_fn(400, |i| 2.0 * (frequency * x[i]).sin() + spread * noise(i));
+            let data = WorkingData { response: response.view(), weights: weights.view(), scale };
+            needed_size(&uniform_basis(), values, 159, &data).expect("a basis it covers")
+        };
+        let (known, counts) = (Scale::known(1.0), Scale::at_least(1.0));
+        let deviation = Array1::from_shape_fn(400, noise).std(1.0);
+        let (wide, narrow) = (3.0 / deviation, 0.3 / deviation);
+        assert!(needs(3.0, wide, known) > needs(3.0, wide, counts));
+        assert_eq!(needs(3.0, wide, counts), needs(3.0, wide, Scale::PROFILED));
+        assert!(needs(60.0, wide, counts) > needs(3.0, wide, counts));
+        assert_eq!(needs(60.0, narrow, counts), needs(60.0, narrow, known));
+    }
+
     /// With a known scale the evidences of several curves add up. Rows at one place add only
     /// what they miss of their mean, and rows without weight nothing.
     #[test]
@@ -737,23 +759,24 @@ mod tests {
         let response = Array1::from_shape_fn(x.len(), |i| (9.0 * x[i]).sin() + noise(i));
         let weights = Array1::from_shape_fn(x.len(), |i| if i < 325 { 1.0 + x[i] } else { 0.0 });
         let (ends, knots, rho) = (Ends::new(Default::default()), knots(&x, 17), -4.0);
-        let model = |rows: std::ops::Range<usize>, curves: &[usize], scale: Option<f64>| {
+        let model = |rows: std::ops::Range<usize>, curves: &[usize], scale: Scale| {
             let own = s![rows];
             let (response, weights) = (response.slice(own), weights.slice(own));
             let data = WorkingData { response, weights, scale };
             SizeModel::new(&x.slice(own).to_owned(), &data, curves, &knots, DEGREE, &ends)
                 .expect("valid knots")
         };
-        let together = model(0..329, &curves, Some(1.0)).evidence(rho).expect("an evidence");
+        let together = model(0..329, &curves, Scale::known(1.0));
+        let together = together.evidence(rho).expect("an evidence");
         let each = [0..200, 200..290, 290..320].map(|rows| {
             let count = rows.len();
-            model(rows, &[count], Some(1.0)).evidence(rho).expect("an evidence")
+            model(rows, &[count], Scale::known(1.0)).evidence(rho).expect("an evidence")
         });
         let sum = |part: fn(&Evidence) -> f64| each.iter().map(part).sum::<f64>();
         let there = response.slice(s![320..325]);
         let apart = 1.3 * (&there - there.sum() / 5.0).mapv(|missed| missed * missed).sum();
         let misfit = sum(|one| one.misfit) + apart;
-        let profiled = model(0..329, &curves, None).evidence(rho).expect("an evidence");
+        let profiled = model(0..329, &curves, Scale::PROFILED).evidence(rho).expect("an evidence");
         for (name, found, expected) in [
             ("value", together.value, sum(|one| one.value) + 0.5 * apart),
             ("penalized", together.penalized, sum(|one| one.penalized)),
@@ -774,7 +797,11 @@ mod tests {
         let weights = Array1::ones(x.len());
         for frequency in [0.0, 3.0, 60.0] {
             let response = x.mapv(|x| (frequency * x).sin() + 0.3 * (7919.0 * x).cos());
-            let data = WorkingData { response: response.view(), weights: weights.view(), scale: None };
+            let data = WorkingData {
+                response: response.view(),
+                weights: weights.view(),
+                scale: Scale::PROFILED,
+            };
             let model = model(&x, &data, 35);
             let (low, high) = model.domain;
             let scanned = (0..=4000)
@@ -799,8 +826,11 @@ mod tests {
             let weights = mean.mapv(|mean| mean * (1.0 - mean));
             let events = Array1::from_shape_fn(50, |i| f64::from(i == 25));
             let response = &eta + &((&events - &mean) / &weights);
-            let data =
-                WorkingData { response: response.view(), weights: weights.view(), scale: Some(1.0) };
+            let data = WorkingData {
+                response: response.view(),
+                weights: weights.view(),
+                scale: Scale::known(1.0),
+            };
             for size in [9, 19, 39] {
                 let model = model(&x, &data, size);
                 let (low, high) = model.domain;
@@ -835,8 +865,11 @@ mod tests {
             x[rows - 1] = 10.0;
             let response = Array1::from_shape_fn(rows, |i| tone(20.0 * x[i]) + noise(i));
             let weights = Array1::ones(rows);
-            let data =
-                WorkingData { response: response.view(), weights: weights.view(), scale: None };
+            let data = WorkingData {
+                response: response.view(),
+                weights: weights.view(),
+                scale: Scale::PROFILED,
+            };
             for size in [79, 639] {
                 let (points, _) = model(&x, &data, size).search().expect("an evidence");
                 eprintln!("{rows} rows, {size} knots: {} places", points.len());
@@ -853,8 +886,11 @@ mod tests {
         let response = x.mapv(|x| 1.0 + x);
         let certified = |heavy: &[usize]| {
             let weights = Array1::from_shape_fn(50, |i| f64::from(heavy.contains(&i)));
-            let data =
-                WorkingData { response: response.view(), weights: weights.view(), scale: Some(1.0) };
+            let data = WorkingData {
+                response: response.view(),
+                weights: weights.view(),
+                scale: Scale::known(1.0),
+            };
             let values = x.view().insert_axis(Axis(1));
             let needed = needed_internal_knots(&uniform_basis(), values, 40, &data);
             needed.expect("a valid basis").expect("a basis it covers").certified
@@ -889,7 +925,11 @@ mod tests {
     fn a_curve_without_noise_stops_at_a_thousandth_of_its_spread() {
         let x = covariate(400);
         let (response, weights) = (x.mapv(|x| (40.0 * x).sin()), Array1::ones(x.len()));
-        let data = WorkingData { response: response.view(), weights: weights.view(), scale: None };
+        let data = WorkingData {
+            response: response.view(),
+            weights: weights.view(),
+            scale: Scale::PROFILED,
+        };
         let values = x.view().insert_axis(Axis(1));
         let needed = needed_size(&uniform_basis(), values, 350, &data);
         assert!(needed.is_some_and(|needed| [39, 79].contains(&needed)), "{needed:?}");
@@ -907,8 +947,11 @@ mod tests {
             let response =
                 Array1::from_shape_fn(x.len(), |i| tone(200.0 * x[i] / range) + noise(i));
             let weights = Array1::ones(x.len());
-            let data =
-                WorkingData { response: response.view(), weights: weights.view(), scale: None };
+            let data = WorkingData {
+                response: response.view(),
+                weights: weights.view(),
+                scale: Scale::PROFILED,
+            };
             let values = x.view().insert_axis(Axis(1));
             let needed = needed_size(&uniform_basis(), values, 700, &data);
             assert!(needed.is_some_and(|needed| needed >= 400), "range {range}: {needed:?}");
@@ -937,8 +980,11 @@ mod tests {
         let needed = |by_col: usize, by: ByVariableSpec, truth: &dyn Fn(usize) -> f64| {
             let basis = SmoothBasisSpec::ByVariable { inner: Box::new(uniform_basis()), by_col, by };
             let response = Array1::from_shape_fn(x.len(), |i| truth(i) + noise(i));
-            let data =
-                WorkingData { response: response.view(), weights: weights.view(), scale: None };
+            let data = WorkingData {
+                response: response.view(),
+                weights: weights.view(),
+                scale: Scale::PROFILED,
+            };
             needed_size(&basis, values.view(), 700, &data)
         };
         let level = |value: f64| ByVariableSpec::Level {
@@ -982,8 +1028,11 @@ mod tests {
             };
             let basis = SmoothBasisSpec::FactorSmooth { spec };
             let response = Array1::from_shape_fn(x.len(), |i| truth(i) + noise(i));
-            let data =
-                WorkingData { response: response.view(), weights: weights.view(), scale: None };
+            let data = WorkingData {
+                response: response.view(),
+                weights: weights.view(),
+                scale: Scale::PROFILED,
+            };
             needed_size(&basis, values.view(), 700, &data)
         };
         let lines = |i: usize| if i % 2 == 0 { 3.0 - x[i] } else { 2.0 * x[i] };

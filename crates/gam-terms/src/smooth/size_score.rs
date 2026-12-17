@@ -20,6 +20,30 @@ use gam_problem::log_gradient_resolution;
 use ndarray::{Array2, s};
 use rayon::prelude::*;
 
+/// The bounds of the scale that the weights of working data leave out. Between them it is
+/// profiled from the squares that a curve leaves.
+#[derive(Clone, Copy, Debug)]
+pub struct Scale {
+    least: f64,
+    most: f64,
+}
+
+impl Scale {
+    pub const PROFILED: Self = Self::at_least(0.0);
+
+    pub const fn known(scale: f64) -> Self {
+        Self { least: scale, most: scale }
+    }
+
+    pub const fn at_least(least: f64) -> Self {
+        Self { least, most: f64::INFINITY }
+    }
+
+    pub(super) fn hold(&self, profiled: f64) -> f64 {
+        profiled.max(self.least).min(self.most)
+    }
+}
+
 /// The evidence of one size at one `ρ = ln λ`, with the quantities whose
 /// monotonicity in `ρ` bounds its slope between two points.
 #[derive(Clone, Copy)]
@@ -34,7 +58,7 @@ pub(super) struct Evidence {
     pub(super) free: f64,
     /// `β̂ᵀSβ̂`, decreasing in `ρ`.
     pub(super) roughness: f64,
-    /// `φ`: fixed, or profiled and then increasing in `ρ`.
+    /// `φ`, which does not fall with `ρ`.
     pub(super) scale: f64,
     /// The weighted squares the curve leaves, with those of its penalty.
     pub(super) misfit: f64,
@@ -163,7 +187,7 @@ struct SpectralModel {
     /// The weighted squares of the response that those functions leave.
     spread: f64,
     observations: f64,
-    fixed_scale: Option<f64>,
+    bounds: Scale,
     range: (f64, f64),
     /// The rounding of every `g` and of every `s`.
     errors: [f64; 2],
@@ -235,7 +259,7 @@ impl SpectralModel {
             lines,
             spread,
             observations: weights.iter().filter(|weight| **weight > 0.0).count() as f64,
-            fixed_scale: data.scale,
+            bounds: data.scale,
             range: (least + log_gradient_resolution(), most - log_gradient_resolution()),
             errors: [error / see, error / bend],
         };
@@ -268,14 +292,11 @@ impl SizeScore for SpectralModel {
             roughness += bent * moment / (whole * whole);
         }
         let freedom = self.observations - self.lines as f64;
-        let scale = self.fixed_scale.unwrap_or(misfit / freedom);
+        let scale = self.bounds.hold(misfit / freedom);
         if !(scale > 0.0) {
             return None;
         }
-        let misfit_term = match self.fixed_scale {
-            Some(scale) => misfit / scale,
-            None => freedom * (scale.ln() + 1.0),
-        };
+        let misfit_term = freedom * scale.ln() + misfit / scale;
         let value = 0.5 * (misfit_term + log_det);
         value.is_finite().then(|| Evidence {
             rho,
