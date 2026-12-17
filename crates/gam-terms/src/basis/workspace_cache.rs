@@ -483,8 +483,6 @@ pub(crate) fn build_matern_operator_penalty_candidates(
     .collect()
 }
 
-}
-
 #[inline]
 pub(crate) fn validate_lat_lon_matrix(
     data: ArrayView2<'_, f64>,

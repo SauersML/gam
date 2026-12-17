@@ -134,8 +134,8 @@ fn a_flexible_link_corrects_a_wrong_base() {
     }
 }
 
-/// The joint fit of a link with knots of its own once stopped (#872). The second truth is the
-/// base link, so the flexible part has nothing to do.
+/// The joint fit of a link with knots of its own once stopped (#872). The plain link is the limit
+/// of a flexible one at large smoothing, so it fits no better (#2668). It is the second truth.
 #[test]
 fn a_flexible_link_can_have_knots_of_its_own_872() {
     let cases: [(&str, u64, usize, f64, fn(f64) -> f64); 2] = [
@@ -150,13 +150,15 @@ fn a_flexible_link_can_have_knots_of_its_own_872() {
         let y: Vec<f64> =
             x.iter().map(|&x| f64::from(unit.sample(&mut rng) < truth(x))).collect();
         let data = dataset(&[("y", &y), ("x", &x)]);
-        let [plain, knots] = ["", " + linkwiggle(internal_knots=4)"].map(|term| {
-            let formula = format!("y ~ {mean} + link(type=flexible(probit)){term}");
-            let fit = fit_standard(&formula, &data, &config("binomial"));
-            assert!(fit.wiggle_knots.is_some(), "`{formula}` has no flexible part");
-            fit.fit.deviance
-        });
-        assert!(knots <= plain + 1e-3 * (1.0 + plain), "{mean}: {knots} with knots, {plain}");
+        let fit = |formula: &str| fit_standard(formula, &data, &config("binomial"));
+        let plain = fit(&format!("y ~ {mean} + link(type=probit)")).fit.deviance;
+        for knots in ["", " + linkwiggle(internal_knots=4)"] {
+            let formula = format!("y ~ {mean} + link(type=flexible(probit)){knots}");
+            let flexible = fit(&formula);
+            assert!(flexible.wiggle_knots.is_some(), "`{formula}` has no flexible part");
+            let deviance = flexible.fit.deviance;
+            assert!(deviance <= plain + 1e-3 * (1.0 + plain), "`{formula}`: {deviance}, {plain}");
+        }
     }
 }
 

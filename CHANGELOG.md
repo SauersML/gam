@@ -291,6 +291,12 @@
   link. `coefficient_start`, `coefficient_stop` and `coefficient_slice` of that class are gone: they
   always covered all coefficients. Saved models have to be fitted again.
 
+- **The learned link of a Gaussian or binomial location-scale fit has no corner any more** (gam#2921).
+  The slope of its correction jumped at both ends of the range that the linear predictor covered in
+  the first fit. The linear predictor moves during the search, and whenever a row crossed an end the
+  smoothing criterion had a corner there. The correction now runs on smoothly past both ends and has
+  at least degree 4, as in survival location-scale fits. Results of these fits change.
+
 - **`compare_models` and `gam compare` give a tie to the smaller model.** A smooth that the data
   switch off leaves two models with the same fit. Their AICs then differed only by where the
   searches for the smoothing parameters had stopped, and that difference, often below 0.002, chose
