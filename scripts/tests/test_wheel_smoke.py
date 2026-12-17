@@ -30,27 +30,34 @@ class CompleteSetTests(unittest.TestCase):
         "gamfit-0.1.277-cp310-abi3-win_amd64.whl",
     ]
 
-    def test_the_whole_set_of_each_scope_passes(self):
-        self.assertEqual(wheel_smoke.incomplete_set(self.FULL, "full"), [])
-        self.assertEqual(wheel_smoke.incomplete_set(self.FULL[:5], "linux"), [])
-        self.assertEqual(wheel_smoke.incomplete_set(self.FULL[:2], "x86"), [])
+    ALL = ["source", *wheel_smoke.FAMILIES]
+
+    def problems(self, names, families=ALL):
+        return wheel_smoke.incomplete_set(names, families, "0.1.277")
+
+    def test_each_file_is_the_whole_upload_of_its_own_family(self):
+        self.assertEqual(self.problems(self.FULL), [])
+        for name, family in zip(self.FULL, self.ALL, strict=True):
+            self.assertEqual(self.problems([name], [family]), [])
 
     def test_each_missing_file_is_named(self):
         for missing in self.FULL:
             names = [name for name in self.FULL if name != missing]
-            self.assertEqual(len(wheel_smoke.incomplete_set(names, "full")), 1, missing)
-        without_mac = [name for name in self.FULL if "arm64" not in name]
-        self.assertEqual(wheel_smoke.incomplete_set(without_mac, "full"), ["expected one macos-aarch64 wheel, found 0"])
+            self.assertEqual(len(self.problems(names)), 1, missing)
+        self.assertEqual(self.problems([], ["macos-aarch64"]), ["expected one macos-aarch64 wheel of 0.1.277, found 0"])
 
-    def test_a_second_wheel_a_stray_file_and_a_second_version_are_refused(self):
+    def test_a_second_wheel_a_stray_file_and_another_version_are_refused(self):
         second = "gamfit-0.1.277-cp314-cp314t-win_amd64.whl"
-        self.assertIn("expected one windows-x64 wheel, found 2", wheel_smoke.incomplete_set([*self.FULL, second], "full"))
-        self.assertEqual(wheel_smoke.incomplete_set([*self.FULL, "notes.txt"], "full"), ["unexpected file notes.txt"])
-        mixed = [name.replace("277-cp310-abi3-win", "276-cp310-abi3-win") for name in self.FULL]
-        self.assertEqual(wheel_smoke.incomplete_set(mixed, "full"), ["files of several versions: ['0.1.276', '0.1.277']"])
+        self.assertIn("expected one windows-x64 wheel of 0.1.277, found 2", self.problems([*self.FULL, second]))
+        self.assertEqual(self.problems([*self.FULL, "notes.txt"]), ["unexpected file notes.txt"])
+        old = "gamfit-0.1.276-cp310-abi3-win_amd64.whl"
+        self.assertEqual(
+            self.problems([old], ["windows-x64"]),
+            ["expected one windows-x64 wheel of 0.1.277, found 0", f"unexpected file {old}"],
+        )
 
     def test_the_upload_runs_it_before_twine_uploads(self):
-        workflow = (ROOT / ".github/workflows/pypi-wheels.yml").read_text()
+        workflow = (ROOT / ".github/workflows/pypi-upload.yml").read_text()
         self.assertLess(workflow.index("wheel_smoke.py complete dist"), workflow.index("twine upload"))
 
 
@@ -74,13 +81,13 @@ class PyprojectMatrixTests(unittest.TestCase):
         # The workflows run the CLI, not build_matrix: it must read the
         # [project] table itself.
         script = ROOT / "scripts/wheel_smoke.py"
-        for args in (["matrix", "--scope", "full"], ["matrix", "--families", "linux-x86_64"]):
-            done = subprocess.run([sys.executable, str(script), *args], capture_output=True, text=True)
-            self.assertEqual(done.returncode, 0, done.stderr)
+        args = ["matrix", "--families", "linux-x86_64"]
+        done = subprocess.run([sys.executable, str(script), *args], capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
 
     def test_every_family_brackets_the_range_with_the_floor_on_lowest_requirements(self):
         versions = wheel_smoke.classifier_python_versions(self.project)
-        matrix = wheel_smoke.build_matrix(list(wheel_smoke.SCOPES["full"]), self.project)["include"]
+        matrix = wheel_smoke.build_matrix(list(wheel_smoke.FAMILIES), self.project)["include"]
         for family in wheel_smoke.FAMILIES:
             lanes = {lane["python"]: lane["resolution"] for lane in matrix if lane["family"] == family}
             self.assertEqual(lanes[versions[0]], "lowest", family)
@@ -91,23 +98,20 @@ class PyprojectMatrixTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "disagrees with requires-python"):
             wheel_smoke.build_matrix(["linux-x86_64"], project)
 
-    def test_scopes_name_only_known_families(self):
-        for scope, families in wheel_smoke.SCOPES.items():
-            self.assertTrue(set(families) <= set(wheel_smoke.FAMILIES), scope)
-        self.assertEqual(set(wheel_smoke.SCOPES["full"]), set(wheel_smoke.FAMILIES))
-
-    def test_every_family_is_an_artifact_pypi_wheels_uploads(self):
+    def test_every_family_is_built_and_uploaded(self):
         workflow = (ROOT / ".github/workflows/pypi-wheels.yml").read_text()
-        uploaded = set()
-        for prefix, targets in (
-            ("linux", ("x86_64", "aarch64")),
-            ("musllinux", ("x86_64", "aarch64")),
-            ("macos", ("x86_64", "aarch64")),
-            ("windows", ("x64",)),
+        built = set()
+        for prefix, context, targets in (
+            ("linux", "matrix", ("x86_64", "aarch64")),
+            ("musllinux", "matrix", ("x86_64", "aarch64")),
+            ("macos", "env", ("x86_64", "aarch64")),
+            ("windows", "matrix", ("x64",)),
         ):
-            self.assertRegex(workflow, rf"name: wheels-{prefix}-\$\{{\{{ matrix\.")
-            uploaded |= {f"{prefix}-{target}" for target in targets}
-        self.assertEqual(uploaded, set(wheel_smoke.FAMILIES))
+            self.assertRegex(workflow, rf"name: wheels-{prefix}-\$\{{\{{ {context}\.")
+            built |= {f"{prefix}-{target}" for target in targets}
+        self.assertEqual(built, set(wheel_smoke.FAMILIES))
+        asked = [name for line in re.findall(r"\n      families: (.*)", workflow) for name in re.findall(r"[a-z]+-\w+", line)]
+        self.assertEqual(set(asked), set(wheel_smoke.FAMILIES))
 
 
 class RequirementTests(unittest.TestCase):
@@ -164,15 +168,24 @@ class WheelContentTests(unittest.TestCase):
 
 class WorkflowWiringTests(unittest.TestCase):
     def test_pypi_upload_waits_for_the_installed_wheel_smoke_test(self):
+        workflow = (ROOT / ".github/workflows/pypi-upload.yml").read_text()
+        upload = workflow[workflow.index("\n  upload:") :]
+        needs = upload[: upload.index("runs-on:")]
+        self.assertIn("needs: smoke", needs)
+        self.assertIn("(needs.smoke.result == 'success' || inputs.families == 'source')", needs)
+        self.assertRegex(upload, r"twine check --strict dist/\*")
+
+    def test_the_source_package_is_uploaded_after_every_wheel(self):
+        # With the sdist on PyPI, pip compiles the release wherever its wheel is missing.
         workflow = (ROOT / ".github/workflows/pypi-wheels.yml").read_text()
-        release = workflow[workflow.index("\n  release:") :]
-        needs = release[: release.index("runs-on:")]
-        self.assertIn("- smoke", needs)
-        self.assertIn("needs.smoke.result == 'success'", needs)
-        self.assertRegex(release, r"twine check --strict dist/\*")
+        self.assertNotIn("twine", workflow)
+        uploads = set(re.findall(r"\n  (upload-[a-z-]+):", workflow)) - {"upload-sdist"}
+        last = workflow[workflow.index("\n  upload-sdist:") :]
+        self.assertEqual(set(re.findall(r"needs\.(upload-[a-z-]+)\.result == 'success'", last)), uploads)
+        self.assertEqual(set(re.findall(r"upload-[a-z-]+", last[: last.index("if:")])) - {"upload-sdist"}, uploads)
 
     def test_smoke_jobs_run_the_shared_script_without_the_package_checkout(self):
-        for name in ("pypi-wheels.yml", "wheel-nightly.yml"):
+        for name in ("pypi-upload.yml", "wheel-nightly.yml"):
             workflow = (ROOT / ".github/workflows" / name).read_text()
             smoke = workflow[workflow.index("\n  smoke:") :]
             self.assertIn("sparse-checkout: |\n            scripts/wheel_smoke.py", smoke, name)

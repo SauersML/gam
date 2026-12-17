@@ -2,9 +2,9 @@
 """Keep every gamfit release small enough that PyPI can go on holding all of them.
 
 PyPI keeps every file of every release, yanked ones included, and refuses an
-upload once the project's total would pass its size limit. twine uploads one
-file at a time, so hitting the limit mid-upload publishes a release that has
-some wheels and not others. This script guards both ends:
+upload once the project's total would pass its size limit. Each platform's wheel
+is uploaded as soon as it is checked, so hitting the limit on the way publishes a
+release that has some wheels and not others. This script guards both ends:
 
 ``sdist SDIST``
     Unpack the source distribution, compile it exactly as shipped with
@@ -20,12 +20,15 @@ some wheels and not others. This script guards both ends:
     A module declared under a target ``cfg`` (gam-gpu's Linux-only ``calibration``)
     is compiled on that target only, so its files count as read here.
 
+``room PROJECT``
+    Before anything is built: ask the index what the project holds, and refuse
+    the release if another one as large as the largest of the last three would
+    take the project past ``HEADROOM`` of its size limit.
+
 ``storage DIST_DIR``
-    Before any upload: ask the index what the project already holds, add every
-    file in DIST_DIR it does not have yet (the upload runs with
-    ``--skip-existing``), and refuse the release if that would take the project
-    past ``HEADROOM`` of its size limit, or if any single file is over PyPI's
-    per-file limit.
+    Before each upload: refuse a file over PyPI's per-file limit, and files that
+    would take the project past the size limit itself. Files the index already has
+    count once (the upload runs with ``--skip-existing``).
 """
 
 from __future__ import annotations
@@ -54,9 +57,8 @@ PYPI_FILE_LIMIT = 100 * MIB
 
 # A release is refused once it would leave less than a twentieth of the limit
 # free, 537 MB of the default 10 GiB. At the current release size (seven wheels and
-# the sdist, ~260 MB) that is room for at least one more release, so the refusal
-# arrives while pruning old pre-releases or asking PyPI for more space is still a
-# routine chore rather than a half-published release.
+# the sdist, ~260 MB) that is room for at least one more release, so a release that
+# was allowed to begin also fits when its files are larger than expected.
 HEADROOM = 0.95
 
 SIMPLE_JSON = "application/vnd.pypi.simple.v1+json"
@@ -198,6 +200,16 @@ def published_files(index_url: str, project: str) -> dict[str, int]:
     return {entry["filename"]: entry["size"] for entry in page["files"]}
 
 
+def next_release_size(published: dict[str, int]) -> int:
+    """The size to expect of the next release: the largest of the last three."""
+    sizes: dict[str, int] = {}
+    for name, size in published.items():
+        version = name.removesuffix(".tar.gz").split("-")[1]
+        sizes[version] = sizes.get(version, 0) + size
+    newest = sorted(sizes, key=lambda version: [int(part) for part in re.findall(r"\d+", version)])[-3:]
+    return max((sizes[version] for version in newest), default=0)
+
+
 def storage_verdict(
     published: dict[str, int], new: dict[str, int], limit: int
 ) -> tuple[list[str], str]:
@@ -211,15 +223,24 @@ def storage_verdict(
     adding = sum(size for name, size in new.items() if name not in published)
     after = used + adding
     usage = (
-        f"PyPI holds {used / GIB:.2f} GiB in {len(published)} files; this release adds "
+        f"PyPI holds {used / GIB:.2f} GiB in {len(published)} files; this upload adds "
         f"{adding / GIB:.3f} GiB, reaching {after / GIB:.2f} GiB of {limit / GIB:.2f} GiB ({after / limit:.1%})"
     )
-    if after > HEADROOM * limit:
-        problems.append(
-            f"{usage}, past the {HEADROOM:.0%} release threshold; prune old pre-releases or "
-            "raise the limit first"
-        )
+    if after > limit:
+        problems.append(f"{usage}, past the limit")
     return problems, usage
+
+
+def check_room(project: str, index_url: str, limit_gib: float) -> None:
+    published = published_files(index_url, project)
+    after = sum(published.values()) + next_release_size(published)
+    limit = limit_gib * GIB
+    usage = f"PyPI would hold {after / GIB:.2f} GiB of {limit / GIB:.2f} GiB ({after / limit:.1%}) after this release"
+    if after > HEADROOM * limit:
+        raise SystemExit(
+            f"{usage}, past the {HEADROOM:.0%} release threshold; prune old pre-releases or raise the limit first"
+        )
+    print(usage)
 
 
 def check_storage(dist_dir: pathlib.Path, index_url: str, limit_gib: float) -> None:
@@ -237,14 +258,19 @@ def main(argv: list[str] | None = None) -> None:
     sdist = sub.add_parser("sdist", help="compile the sdist as shipped and refuse files the build never reads")
     sdist.add_argument("sdist", type=pathlib.Path)
     sdist.add_argument("--target-dir", type=pathlib.Path, required=True)
-    storage = sub.add_parser("storage", help="refuse an upload that would fill the PyPI project")
+    room = sub.add_parser("room", help="refuse to begin a release that would nearly fill the PyPI project")
+    room.add_argument("project")
+    storage = sub.add_parser("storage", help="refuse an upload that PyPI would refuse for its size")
     storage.add_argument("dist_dir", type=pathlib.Path)
-    storage.add_argument("--index-url", default=PYPI_SIMPLE)
-    storage.add_argument("--project-limit-gib", type=float, default=PYPI_DEFAULT_PROJECT_LIMIT / GIB)
+    for command in (room, storage):
+        command.add_argument("--index-url", default=PYPI_SIMPLE)
+        command.add_argument("--project-limit-gib", type=float, default=PYPI_DEFAULT_PROJECT_LIMIT / GIB)
     args = parser.parse_args(argv)
 
     if args.command == "sdist":
         check_sdist(args.sdist, args.target_dir.resolve())
+    elif args.command == "room":
+        check_room(args.project, args.index_url, args.project_limit_gib)
     else:
         check_storage(args.dist_dir, args.index_url, args.project_limit_gib)
 

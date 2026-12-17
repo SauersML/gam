@@ -32,9 +32,10 @@ pyGAM audit):
     CI installs it on cannot drift apart.
 
 ``complete``
-    Refuse a directory that is not one source package plus one wheel for each
-    family of the scope, all of one version. The upload runs it last: a build
-    job that never got a machine leaves no file and need not fail its workflow.
+    Refuse a directory that does not hold exactly one file for each family it
+    names, all of the version being released (``source`` is the source package).
+    Every upload runs it first: a build job that never got a machine leaves no
+    file and need not fail its workflow.
 """
 
 from __future__ import annotations
@@ -64,13 +65,6 @@ FAMILIES: dict[str, dict[str, object]] = {
     "macos-x86_64": {"runner": "macos-15-intel", "musl": False, "tag": r"macosx_.*_x86_64"},
     "macos-aarch64": {"runner": "macos-15", "musl": False, "tag": r"macosx_.*_arm64"},
     "windows-x64": {"runner": "windows-latest", "musl": False, "tag": r"win_amd64"},
-}
-
-# The pypi-wheels.yml `scope` input names which families a run builds.
-SCOPES: dict[str, tuple[str, ...]] = {
-    "x86": ("linux-x86_64",),
-    "linux": ("linux-x86_64", "linux-aarch64", "musllinux-x86_64", "musllinux-aarch64"),
-    "full": tuple(FAMILIES),
 }
 
 # Every advertised minor version runs on this family; the others run the
@@ -139,21 +133,17 @@ def build_matrix(families: list[str], project: dict) -> dict[str, list[dict[str,
 
 
 # -------------------------------------------------------------------- complete
-def incomplete_set(names: list[str], scope: str) -> list[str]:
-    """What keeps these file names from being the whole upload of a scope."""
+def incomplete_set(names: list[str], families: list[str], version: str) -> list[str]:
+    """What keeps these file names from being the whole upload of these families."""
     problems = []
-    expected = {"source package": r"gamfit-([^-]+)\.tar\.gz"}
-    for family in SCOPES[scope]:
-        expected[f"{family} wheel"] = rf"gamfit-([^-]+)-[^-]+-[^-]+-{FAMILIES[family]['tag']}\.whl"
-    versions, unexpected = set(), set(names)
-    for what, pattern in expected.items():
-        found = [match for name in names if (match := re.fullmatch(pattern, name))]
+    unexpected = set(names)
+    for family in families:
+        what = "source package" if family == "source" else f"{family} wheel"
+        rest = r"\.tar\.gz" if family == "source" else rf"-[^-]+-[^-]+-{FAMILIES[family]['tag']}\.whl"
+        found = {name for name in names if re.fullmatch(rf"gamfit-{re.escape(version)}{rest}", name)}
         if len(found) != 1:
-            problems.append(f"expected one {what}, found {len(found)}")
-        versions |= {match[1] for match in found}
-        unexpected -= {match[0] for match in found}
-    if len(versions) > 1:
-        problems.append(f"files of several versions: {sorted(versions)}")
+            problems.append(f"expected one {what} of {version}, found {len(found)}")
+        unexpected -= found
     return problems + [f"unexpected file {name}" for name in sorted(unexpected)]
 
 
@@ -348,26 +338,24 @@ def main(argv: list[str] | None = None) -> None:
     run_parser.add_argument("--resolution", choices=("lowest", "highest"), required=True)
     sub.add_parser("check", help="(inside the fresh venv) verify the installed wheel")
     matrix_parser = sub.add_parser("matrix", help="print the smoke-test job matrix as JSON")
-    selector = matrix_parser.add_mutually_exclusive_group(required=True)
-    selector.add_argument("--scope", choices=sorted(SCOPES))
-    selector.add_argument("--families", nargs="+", choices=sorted(FAMILIES))
-    complete_parser = sub.add_parser("complete", help="refuse a directory that is not the whole upload of a scope")
+    matrix_parser.add_argument("--families", nargs="+", choices=sorted(FAMILIES), required=True)
+    complete_parser = sub.add_parser("complete", help="refuse a directory that is not the whole upload of some families")
     complete_parser.add_argument("dist", type=pathlib.Path)
-    complete_parser.add_argument("--scope", choices=sorted(SCOPES), required=True)
+    complete_parser.add_argument("--families", nargs="+", choices=[*sorted(FAMILIES), "source"], required=True)
+    complete_parser.add_argument("--version", required=True)
     args = parser.parse_args(argv)
 
     if args.command == "run":
         run(args.wheel_dir, args.resolution)
     elif args.command == "complete":
-        problems = incomplete_set([path.name for path in args.dist.iterdir()], args.scope)
+        problems = incomplete_set([path.name for path in args.dist.iterdir()], args.families, args.version)
         if problems:
-            raise SystemExit("\n".join([f"{args.dist} is not a complete {args.scope} release:", *problems]))
-        print(f"{args.dist} holds the source package and {len(SCOPES[args.scope])} wheels")
+            raise SystemExit("\n".join([f"{args.dist} is not the upload of {' '.join(args.families)}:", *problems]))
+        print(f"{args.dist} holds {' '.join(args.families)} of {args.version}")
     elif args.command == "check":
         check()
     else:
-        families = list(SCOPES[args.scope]) if args.scope else args.families
-        print(json.dumps(build_matrix(families, _pyproject()["project"]), separators=(",", ":")))
+        print(json.dumps(build_matrix(args.families, _pyproject()["project"]), separators=(",", ":")))
 
 
 if __name__ == "__main__":

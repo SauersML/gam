@@ -167,29 +167,34 @@ class SdistExcludeTests(unittest.TestCase):
 
 
 class StorageVerdictTests(unittest.TestCase):
-    def test_a_release_that_fits_under_the_threshold_proceeds(self):
+    def test_an_upload_that_fits_proceeds(self):
         published = {"gamfit-1.0.0.tar.gz": PUBLISHED_TODAY}
         problems, usage = release_footprint.storage_verdict(published, FULL_RELEASE, LIMIT)
         self.assertEqual(problems, [])
         self.assertIn("of 10.00 GiB", usage)
 
-    def test_a_release_past_the_threshold_is_refused(self):
-        published = {"gamfit-1.0.0.tar.gz": int(10e9)}
-        problems, _ = release_footprint.storage_verdict(published, FULL_RELEASE, LIMIT)
+    def test_an_upload_past_the_limit_is_refused(self):
+        problems, _ = release_footprint.storage_verdict({"gamfit-1.0.0.tar.gz": LIMIT - MIB}, FULL_RELEASE, LIMIT)
         self.assertEqual(len(problems), 1)
-        self.assertIn("past the 95% release threshold", problems[0])
+        self.assertIn("past the limit", problems[0])
+
+    def test_the_next_release_is_expected_as_large_as_the_largest_of_the_last_three(self):
+        sizes = {"0.1.9": 900, "0.1.10": 10, "0.1.11": 30, "0.1.12": 20}
+        published = {f"gamfit-{v}-cp310-abi3-win_amd64.whl": s for v, s in sizes.items()} | {"gamfit-0.1.11.tar.gz": 5}
+        self.assertEqual(release_footprint.next_release_size(published), 35)
+        self.assertEqual(release_footprint.next_release_size({}), 0)
 
     def test_the_threshold_leaves_room_for_one_more_release(self):
         self.assertGreater((1 - release_footprint.HEADROOM) * LIMIT, sum(FULL_RELEASE.values()))
 
     def test_files_already_on_the_index_are_not_counted_twice(self):
         # The upload runs with --skip-existing, so a re-run adds nothing.
-        published = {"gamfit-1.0.0.tar.gz": int(8.9e9), **FULL_RELEASE}
+        published = {"gamfit-1.0.0.tar.gz": LIMIT - sum(FULL_RELEASE.values()), **FULL_RELEASE}
         problems, _ = release_footprint.storage_verdict(published, FULL_RELEASE, LIMIT)
         self.assertEqual(problems, [])
 
     def test_a_raised_limit_is_honoured(self):
-        published = {"gamfit-1.0.0.tar.gz": int(9.5e9)}
+        published = {"gamfit-1.0.0.tar.gz": LIMIT}
         problems, _ = release_footprint.storage_verdict(published, FULL_RELEASE, 20 * GIB)
         self.assertEqual(problems, [])
 
@@ -201,7 +206,7 @@ class StorageVerdictTests(unittest.TestCase):
 
 @contextlib.contextmanager
 def simple_index(total_bytes):
-    """A PEP 691 JSON simple index whose gamfit project holds ``total_bytes``."""
+    """A PEP 691 JSON simple index whose gamfit project holds ``total_bytes``, one release of it the size of today's."""
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
@@ -213,8 +218,9 @@ def simple_index(total_bytes):
                     "meta": {"api-version": "1.1"},
                     "name": "gamfit",
                     "files": [
-                        {"filename": "gamfit-1.0.0.tar.gz", "size": total_bytes - total_bytes // 2, "yanked": True},
-                        {"filename": "gamfit-1.0.1.tar.gz", "size": total_bytes // 2},
+                        {"filename": "gamfit-0.9.0.tar.gz", "size": total_bytes - sum(FULL_RELEASE.values()), "yanked": True},
+                        *({"filename": f"gamfit-1.0.{i}.tar.gz", "size": 0} for i in range(2)),
+                        *({"filename": name.replace("0.2.0", "1.0.2"), "size": size} for name, size in FULL_RELEASE.items()),
                     ],
                 }
             ).encode()
@@ -237,25 +243,27 @@ def simple_index(total_bytes):
         server.server_close()
 
 
-def release_guard_step() -> str:
-    """The `run:` script of the release job's storage guard, as the runner gets it."""
-    workflow = (ROOT / ".github/workflows/pypi-wheels.yml").read_text()
-    match = re.search(
-        r"- name: Refuse an upload that would fill the PyPI project\n(?:(?!      - ).*\n)*?        run: \|\n((?:          .*\n|\n)+)",
-        workflow,
-    )
+def step(workflow: str, name: str) -> str:
+    """The `run:` script of a workflow's step, as the runner gets it."""
+    text = (ROOT / ".github/workflows" / workflow).read_text()
+    match = re.search(rf"- name: {name}\n(?:(?!      - ).*\n)*?        run: \|\n((?:          .*\n|\n)+)", text)
     if match is None:
-        raise AssertionError("pypi-wheels.yml has no storage guard step before the upload")
+        raise AssertionError(f"{workflow} has no step {name}")
     return "\n".join(line[10:] for line in match.group(1).splitlines())
 
 
-class ReleaseWorkflowDryRunTests(unittest.TestCase):
-    """Run the release job's guard step as written, against a mocked index."""
+BEFORE_BUILDING = ("pypi-wheels.yml", "Refuse a release that would nearly fill the PyPI project")
+BEFORE_UPLOADING = ("pypi-upload.yml", "Refuse files that PyPI would refuse for their size")
 
-    def dry_run(self, published_bytes, limit_gib=""):
+
+class ReleaseWorkflowDryRunTests(unittest.TestCase):
+    """Run the workflows' guard steps as written, against a mocked index."""
+
+    def dry_run(self, guard, published_bytes, limit_gib=""):
         with tempfile.TemporaryDirectory() as scratch, simple_index(published_bytes) as index:
             work = pathlib.Path(scratch)
             (work / "release-src").symlink_to(ROOT)
+            (work / "scripts").symlink_to(ROOT / "scripts")
             dist = work / "dist"
             dist.mkdir()
             # Sparse files: the guard reads sizes, never contents.
@@ -269,45 +277,53 @@ class ReleaseWorkflowDryRunTests(unittest.TestCase):
                 "PATH": f"{pathlib.Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}",
             }
             return subprocess.run(
-                ["bash", "-c", release_guard_step()], cwd=work, env=env, capture_output=True, text=True
+                ["bash", "-c", step(*guard)], cwd=work, env=env, capture_output=True, text=True
             )
 
-    def test_a_project_at_10_gb_stops_the_release_before_any_upload(self):
-        result = self.dry_run(int(10e9))
+    def test_a_project_at_10_gb_stops_the_release_before_anything_is_built(self):
+        result = self.dry_run(BEFORE_BUILDING, int(10e9))
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("past the 95% release threshold", result.stderr)
 
+    def test_a_release_that_was_allowed_to_begin_is_finished(self):
+        almost = int(release_footprint.HEADROOM * LIMIT) - sum(FULL_RELEASE.values())
+        self.assertEqual(self.dry_run(BEFORE_BUILDING, almost).returncode, 0)
+        begun = self.dry_run(BEFORE_UPLOADING, almost + 200 * MIB)
+        self.assertEqual(begun.returncode, 0, begun.stderr)
+        full = self.dry_run(BEFORE_UPLOADING, LIMIT - MIB)
+        self.assertNotEqual(full.returncode, 0, full.stdout)
+
     def test_the_project_as_it_stands_today_releases(self):
-        result = self.dry_run(PUBLISHED_TODAY)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("PyPI holds 7.72 GiB in 2 files", result.stdout)
+        for guard, said in ((BEFORE_BUILDING, "PyPI would hold 7.95 GiB"), (BEFORE_UPLOADING, "PyPI holds 7.72 GiB")):
+            result = self.dry_run(guard, PUBLISHED_TODAY)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(said, result.stdout)
 
     def test_a_limit_recorded_in_the_repository_variable_is_used(self):
-        result = self.dry_run(int(9.5e9), limit_gib="20")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("of 20.00 GiB", result.stdout)
+        for guard in (BEFORE_BUILDING, BEFORE_UPLOADING):
+            result = self.dry_run(guard, LIMIT, limit_gib="20")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("of 20.00 GiB", result.stdout)
 
 
 class WorkflowWiringTests(unittest.TestCase):
-    def setUp(self):
-        self.workflow = (ROOT / ".github/workflows/pypi-wheels.yml").read_text()
-
-    def job(self, name):
-        body = self.workflow[self.workflow.index(f"\n  {name}:\n") + 1 :]
+    def job(self, workflow, name):
+        text = (ROOT / ".github/workflows" / workflow).read_text()
+        body = text[text.index(f"\n  {name}:\n") + 1 :]
         end = re.search(r"\n  [a-z]", body)
         return body[: end.start()] if end else body
 
     def test_the_guard_runs_after_the_metadata_check_and_before_the_upload(self):
-        release = self.job("release")
-        check = release.index("twine check --strict")
-        guard = release.index("Refuse an upload that would fill the PyPI project")
-        upload = release.index("-m twine upload")
+        job = self.job("pypi-upload.yml", "upload")
+        check = job.index("twine check --strict")
+        guard = job.index(BEFORE_UPLOADING[1])
+        upload = job.index("-m twine upload")
         self.assertLess(check, guard)
         self.assertLess(guard, upload)
-        self.assertIn("scripts/release_footprint.py", release[: release.index("download-artifact")])
+        self.assertIn("scripts/release_footprint.py", job[: job.index("download-artifact")])
 
     def test_the_published_sdist_is_footprint_checked_before_it_is_uploaded(self):
-        sdist = self.job("sdist")
+        sdist = self.job("pypi-wheels.yml", "sdist")
         self.assertLess(sdist.index("release_footprint.py sdist"), sdist.index("upload-artifact"))
 
     def test_every_pull_request_that_can_change_the_sdist_checks_it(self):

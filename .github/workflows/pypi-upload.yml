@@ -1,0 +1,157 @@
+name: Check and upload to PyPI
+
+# Called by pypi-wheels.yml once for each platform, and once for the source package:
+# installs the platform's wheels, uses them as a user would, and uploads them when
+# every check has passed. The only workflow that uploads.
+on:
+  workflow_call:
+    inputs:
+      source_sha:
+        description: 'Commit the files were built from'
+        type: string
+        required: true
+      version:
+        description: 'Version every file must carry'
+        type: string
+        required: true
+      families:
+        description: 'Wheel families of scripts/wheel_smoke.py, separated by spaces, or source'
+        type: string
+        required: true
+      artifacts:
+        description: 'Name pattern of the artifacts that hold them'
+        type: string
+        required: true
+      publish:
+        description: 'Upload to PyPI (off = only the checks)'
+        type: boolean
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    if: inputs.families != 'source'
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_sha }}
+          sparse-checkout: |
+            scripts/wheel_smoke.py
+            pyproject.toml
+          sparse-checkout-cone-mode: false
+      # Each family on the Python versions the trove classifiers advertise.
+      - name: Plan the installed-wheel smoke matrix
+        id: matrix
+        shell: bash
+        env:
+          FAMILIES: ${{ inputs.families }}
+        run: |
+          set -euo pipefail
+          matrix=$(python3 scripts/wheel_smoke.py matrix --families $FAMILIES)
+          echo "$matrix"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  # Installs every built wheel into an empty virtualenv with only the requirements it
+  # declares, away from any checkout, then fits, predicts, saves and loads. The floor
+  # Python lane uses the lowest declared requirement versions.
+  smoke:
+    name: Smoke ${{ matrix.family }} py${{ matrix.python }} (${{ matrix.resolution }})
+    needs: plan
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      PYTHON_VERSION: ${{ matrix.python }}
+      RESOLUTION: ${{ matrix.resolution }}
+    steps:
+      # Only the smoke script: the package sources are never on disk, let
+      # alone importable, so only the installed wheel can satisfy `import`.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_sha }}
+          path: smoke-src
+          sparse-checkout: |
+            scripts/wheel_smoke.py
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheels-${{ matrix.family }}
+          path: wheelhouse
+      - uses: actions/setup-python@v5
+        if: ${{ !matrix.musl }}
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install the wheel into a fresh venv and exercise it
+        if: ${{ !matrix.musl }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install uv
+          python smoke-src/scripts/wheel_smoke.py run --wheel-dir wheelhouse --resolution "$RESOLUTION"
+      # A glibc runner cannot load a musllinux extension: run under Alpine.
+      - name: Install the wheel into a fresh venv and exercise it (Alpine)
+        if: ${{ matrix.musl }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm -e RESOLUTION -v "$GITHUB_WORKSPACE:/w" -w /w "python:${PYTHON_VERSION}-alpine" sh -euc '
+            python -m pip install --root-user-action=ignore uv
+            python smoke-src/scripts/wheel_smoke.py run --wheel-dir wheelhouse --resolution "$RESOLUTION"
+          '
+
+  upload:
+    needs: smoke
+    # The source package has no wheel to install: its own job compiled it as shipped.
+    if: ${{ !cancelled() && inputs.publish && (needs.smoke.result == 'success' || inputs.families == 'source') }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_sha }}
+          path: release-src
+          sparse-checkout: |
+            scripts/release_footprint.py
+            scripts/wheel_smoke.py
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ${{ inputs.artifacts }}
+          path: dist
+          merge-multiple: true
+      - name: Show what will be uploaded
+        run: ls -la dist
+      # A build job that GitHub never gives a machine ends without failing the jobs
+      # that need it, so their results don't prove that every file is here.
+      - name: Refuse an incomplete set
+        env:
+          FAMILIES: ${{ inputs.families }}
+          VERSION: ${{ inputs.version }}
+        run: python release-src/scripts/wheel_smoke.py complete dist --families $FAMILIES --version "$VERSION"
+      - name: Install twine
+        run: python -m pip install --upgrade twine
+      # PyPI renders the long description and validates the metadata only at
+      # upload time; refuse here, before any file is uploaded.
+      - name: Check distribution metadata
+        run: python -m twine check --strict dist/*
+      - name: Refuse files that PyPI would refuse for their size
+        shell: bash
+        env:
+          PYPI_INDEX_URL: https://pypi.org/simple/
+          PYPI_PROJECT_SIZE_LIMIT_GIB: ${{ vars.PYPI_PROJECT_SIZE_LIMIT_GIB }}
+        run: |
+          set -euo pipefail
+          python release-src/scripts/release_footprint.py storage dist --index-url "$PYPI_INDEX_URL" ${PYPI_PROJECT_SIZE_LIMIT_GIB:+--project-limit-gib "$PYPI_PROJECT_SIZE_LIMIT_GIB"}
+      - name: Upload to PyPI via twine
+        env:
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
+        run: python -m twine upload --verbose --skip-existing --non-interactive dist/*
