@@ -25,17 +25,6 @@ struct PrefitLinearSeparationDiagnostic {
     column_indices: Vec<usize>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum PrefitRegularityDiagnostic {
-    RankDeficient {
-        rank: usize,
-        num_unpenalized_columns: usize,
-        min_eigenvalue: f64,
-        tolerance: f64,
-        column_indices: Vec<usize>,
-    },
-}
-
 fn prefit_binary_response_classes(
     y: ArrayView1<'_, f64>,
     w: ArrayView1<'_, f64>,
@@ -108,22 +97,23 @@ fn unpenalized_column_indices(unpenalized_columns: &[bool]) -> Vec<usize> {
         .collect()
 }
 
-pub(crate) fn detect_prefit_unpenalized_rank_deficiency_in_design(
+/// Refuse a design whose unpenalized columns are linearly dependent, from one pass
+/// over its rows.
+pub(crate) fn reject_rank_deficient_columns(
     w: ArrayView1<'_, f64>,
     x: &DesignMatrix,
     unpenalized_columns: &[bool],
-) -> Result<Option<PrefitRegularityDiagnostic>, EstimationError> {
+) -> Result<(), EstimationError> {
     if x.nrows() != w.len() || x.ncols() != unpenalized_columns.len() {
-        return Ok(None);
+        return Ok(());
     }
 
     let column_indices = unpenalized_column_indices(unpenalized_columns);
     let q = column_indices.len();
     if q <= 1 {
-        return Ok(None);
+        return Ok(());
     }
 
-    let mut active_rows = 0usize;
     let mut gram = Array2::<f64>::zeros((q, q));
     let p = x.ncols();
     let chunk_rows = gam_runtime::resource::byte_balanced_row_chunk(p, x.nrows());
@@ -140,43 +130,52 @@ pub(crate) fn detect_prefit_unpenalized_rank_deficiency_in_design(
         for local_row in 0..rows {
             let weight = w[start + local_row];
             if !weight.is_finite() {
-                return Ok(None);
+                return Ok(());
             }
             if weight <= 0.0 {
                 continue;
             }
-            active_rows += 1;
             for (local_col_a, &global_col_a) in column_indices.iter().enumerate() {
                 let value_a = chunk[[local_row, global_col_a]];
                 if !value_a.is_finite() {
-                    return Ok(None);
+                    return Ok(());
                 }
                 for (local_col_b, &global_col_b) in
                     column_indices[..=local_col_a].iter().enumerate()
                 {
                     let value_b = chunk[[local_row, global_col_b]];
                     if !value_b.is_finite() {
-                        return Ok(None);
+                        return Ok(());
                     }
                     gram[[local_col_a, local_col_b]] += weight * value_a * value_b;
                 }
             }
         }
     }
-    if active_rows == 0 {
-        return Ok(None);
-    }
     for row in 0..q {
         for col in 0..row {
             gram[[col, row]] = gram[[row, col]];
         }
     }
+    reject_rank_deficient_gram(w, &gram, column_indices)
+}
 
+/// `gram` is `XᵀWX` over the unpenalized columns `column_indices`.
+fn reject_rank_deficient_gram(
+    w: ArrayView1<'_, f64>,
+    gram: &Array2<f64>,
+    column_indices: Vec<usize>,
+) -> Result<(), EstimationError> {
+    let q = column_indices.len();
+    let active_rows = crate::model_types::weighted_row_count(w);
+    if active_rows == 0 || gram.iter().any(|value| !value.is_finite()) {
+        return Ok(());
+    }
     let (eigenvalues, _) = gram
         .eigh(Side::Lower)
         .map_err(EstimationError::EigendecompositionFailed)?;
     if eigenvalues.iter().any(|value| !value.is_finite()) {
-        return Ok(None);
+        return Ok(());
     }
     let spectral_scale = eigenvalues
         .iter()
@@ -195,13 +194,13 @@ pub(crate) fn detect_prefit_unpenalized_rank_deficiency_in_design(
         .count();
     let min_eigenvalue = eigenvalues.iter().copied().fold(f64::INFINITY, f64::min);
     if rank < q {
-        return Ok(Some(PrefitRegularityDiagnostic::RankDeficient {
+        return Err(EstimationError::PrefitRankDeficientDesignDetected {
             rank,
             num_unpenalized_columns: q,
             min_eigenvalue,
             tolerance,
             column_indices,
-        }));
+        });
     }
 
     // Every eigenvalue clears the noise floor, so the Gram resolves every
@@ -212,7 +211,7 @@ pub(crate) fn detect_prefit_unpenalized_rank_deficiency_in_design(
     // that is equally large. A poorly identified direction gets wide
     // intervals, not a refusal. Whether the fit converges is certified by the
     // solver that runs it, never by a guessed condition-number cutoff here.
-    Ok(None)
+    Ok(())
 }
 
 /// Sample-size identifiability of a penalized fit.
@@ -251,7 +250,7 @@ pub(crate) fn reject_prefit_unidentifiable_unpenalized_space(
     p: usize,
     penalties: &[CanonicalPenalty],
 ) -> Result<(), EstimationError> {
-    let n_observations = w.iter().filter(|&&weight| weight > 0.0).count();
+    let n_observations = crate::model_types::weighted_row_count(w);
     let penalty_rank = gam_terms::construction::balanced_penalty_structural_rank(
         penalties
             .iter()
@@ -269,28 +268,24 @@ pub(crate) fn reject_prefit_unidentifiable_unpenalized_space(
     })
 }
 
+/// `xtwx` is the whole design's `XᵀWX` where the fit already holds it; the rows are
+/// read only without it.
 pub(crate) fn reject_prefit_unpenalized_rank_deficiency(
     w: ArrayView1<'_, f64>,
     x_fit: &DesignMatrix,
+    xtwx: Option<&Array2<f64>>,
     penalties: &[CanonicalPenalty],
 ) -> Result<(), EstimationError> {
     let unpenalized_columns = canonical_unpenalized_column_mask(penalties, x_fit.ncols());
-    match detect_prefit_unpenalized_rank_deficiency_in_design(w, x_fit, &unpenalized_columns)? {
-        Some(PrefitRegularityDiagnostic::RankDeficient {
-            rank,
-            num_unpenalized_columns,
-            min_eigenvalue,
-            tolerance,
-            column_indices,
-        }) => Err(EstimationError::PrefitRankDeficientDesignDetected {
-            rank,
-            num_unpenalized_columns,
-            min_eigenvalue,
-            tolerance,
-            column_indices,
-        }),
-        None => Ok(()),
+    let Some(xtwx) = xtwx else {
+        return reject_rank_deficient_columns(w, x_fit, &unpenalized_columns);
+    };
+    let columns = unpenalized_column_indices(&unpenalized_columns);
+    if columns.len() <= 1 {
+        return Ok(());
     }
+    let gram = xtwx.select(Axis(0), &columns).select(Axis(1), &columns);
+    reject_rank_deficient_gram(w, &gram, columns)
 }
 
 fn separator_from_column_extrema(
@@ -649,7 +644,7 @@ pub(crate) fn arm_jeffreys_on_prefit_binomial_separation(
     let Some(evidence) = refusal.separation_arming_evidence() else {
         return Err(refusal);
     };
-    if !opts.family.supports_firth() || opts.optimize_sas || opts.optimize_mixture {
+    if !opts.family.supports_firth() || opts.fit.optimize_sas || opts.fit.optimize_mixture {
         return Err(refusal);
     }
     cfg.firth_bias_reduction = true;

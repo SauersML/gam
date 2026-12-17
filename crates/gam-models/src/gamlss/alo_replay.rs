@@ -1,18 +1,5 @@
 use super::*;
-
-/// Exact row-local saved-model geometry in affine likelihood coordinates.
-///
-/// Coordinates are `[primary predictor, log-scale predictor, wiggle
-/// coefficients...]`. The first two entries use their fitted design rows;
-/// every optional wiggle entry is the scalar coefficient itself and therefore
-/// has a one-column constant design. This augmented coordinate system retains
-/// every second derivative of `B(q0) beta_w` while remaining affine in the
-/// saved coefficient vector.
-#[derive(Clone, Debug, PartialEq)]
-pub struct LocationScaleAloRowGeometry {
-    pub nll_score: Array1<f64>,
-    pub observed_hessian: Array2<f64>,
-}
+use gam_solve::inference::alo::AloRowGeometry;
 
 /// Complete saved-row state for exact Gaussian location-scale ALO replay.
 pub struct GaussianLocationScaleAloRowInput<'a> {
@@ -98,7 +85,9 @@ fn row_geometry(
     row: &impl ChannelRow<6>,
     basis: &[f64],
     basis_d1: &[f64],
-) -> LocationScaleAloRowGeometry {
+    indices: [f64; 2],
+    wiggle_beta: &[f64],
+) -> AloRowGeometry {
     let (gradient, hessian) = row.gradient_hessian();
     let mut channels = Array2::<f64>::zeros((4, 2 + basis.len()));
     channels[[0, 0]] = 1.0;
@@ -109,9 +98,10 @@ fn row_geometry(
     }
     let weights = Array2::from_shape_fn((4, 4), |(c, d)| hessian[c][d]);
     let product = channels.t().dot(&weights).dot(&channels);
-    LocationScaleAloRowGeometry {
+    AloRowGeometry {
         nll_score: channels.t().dot(&ndarray::aview1(&gradient[..4])),
         observed_hessian: (&product + &product.t()) * 0.5,
+        coordinate_values: indices.iter().chain(wiggle_beta).copied().collect(),
     }
 }
 
@@ -123,7 +113,7 @@ fn row_geometry(
 /// precision persisted after response rescaling.
 pub fn gaussian_location_scale_alo_row_geometry(
     input: GaussianLocationScaleAloRowInput<'_>,
-) -> Result<LocationScaleAloRowGeometry, String> {
+) -> Result<AloRowGeometry, String> {
     let GaussianLocationScaleAloRowInput {
         row,
         y,
@@ -173,7 +163,8 @@ pub fn gaussian_location_scale_alo_row_geometry(
         kappa: internal.kappa,
         obs_weight: prior_weight,
     };
-    Ok(row_geometry(&row, wiggle_basis, wiggle_basis_d1))
+    let indices = [base_mean, eta_log_sigma];
+    Ok(row_geometry(&row, wiggle_basis, wiggle_basis_d1, indices, wiggle_beta))
 }
 
 /// Replay one binomial threshold-scale row in affine saved coordinates.
@@ -181,7 +172,7 @@ pub fn gaussian_location_scale_alo_row_geometry(
 /// The row and its q-space NLL derivatives are the ones used by fitting.
 pub fn binomial_location_scale_alo_row_geometry(
     input: BinomialLocationScaleAloRowInput<'_>,
-) -> Result<LocationScaleAloRowGeometry, String> {
+) -> Result<AloRowGeometry, String> {
     let BinomialLocationScaleAloRowInput {
         y,
         threshold_eta,
@@ -245,7 +236,8 @@ pub fn binomial_location_scale_alo_row_geometry(
         warp: warp_derivatives(wiggle_basis_d1, wiggle_basis_d2, wiggle_beta),
         loss: [m1, m2, 0.0, 0.0],
     };
-    Ok(row_geometry(&row, wiggle_basis, wiggle_basis_d1))
+    let indices = [threshold_eta, eta_log_sigma];
+    Ok(row_geometry(&row, wiggle_basis, wiggle_basis_d1, indices, wiggle_beta))
 }
 
 #[cfg(test)]

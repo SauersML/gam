@@ -75,11 +75,11 @@ fn shared_ladder_matern_jets_match_per_order_reference() {
                     let ladder = BesselKLadder::build(kappa * r, half_integer, max_steps);
                     let mut out = [0.0_f64; 5];
                     duchon_matern_family_jets_with_ladder(r, kappa, 1.37, mu, 4, &ladder, &mut out)
-                        .unwrap_or_else(|e| panic!("{} failed: {:?}", "ladder jets", e));
+                        .expect("ladder jets");
                     for (j, &ladder_value) in out.iter().enumerate() {
                         let reference =
                             duchon_matern_family_radial_derivative_reference(r, kappa, 1.37, mu, j)
-                                .unwrap_or_else(|e| panic!("{} failed: {:?}", "reference jets", e));
+                                .expect("reference jets");
                         let scale = reference.abs().max(ladder_value.abs()).max(1e-280);
                         assert!(
                             (ladder_value - reference).abs() <= 1e-11 * scale,
@@ -103,7 +103,7 @@ fn spherical_harmonic_penalty_keeps_laplace_beltrami_scale() {
     };
 
     let built = build_spherical_harmonic_basis(data.view(), &spec)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "build harmonic spherical basis", e));
+        .expect("build harmonic spherical basis");
     assert_eq!(built.active_penalties.len(), 1);
     assert_eq!(
         built.active_penalties[0].info.source,
@@ -181,10 +181,10 @@ fn duchon_sae_atom_basis_matches_build_duchon_design() {
             ],
         };
         let built = build_duchon_basis(t.view(), &spec)
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "build_duchon_basis", e));
+            .expect("build_duchon_basis");
         let reference = built.design.to_dense();
         let (phi, jet) = duchon_sae_atom_basis_with_jet(t.view(), centers.view(), order)
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "duchon_sae_atom_basis_with_jet", e));
+            .expect("duchon_sae_atom_basis_with_jet");
 
         assert_eq!(
             phi.ncols(),
@@ -294,111 +294,72 @@ fn evaluate_splines_at_point(x: f64, degree: usize, knots: ArrayView1<f64>) -> A
     rows.dense(ndarray::aview1(&[x])).row(0).to_owned()
 }
 
-/// Cubic periodic B-spline basis spec for tests, with the standard
-/// `period = TAU`, `origin = 0.0`, `penalty_order = 2` shape.
-fn periodic_test_spec(num_basis: usize) -> PeriodicBSplineBasisSpec {
-    PeriodicBSplineBasisSpec::new(3, num_basis, std::f64::consts::TAU, 0.0, 2)
-}
-
 #[test]
-fn periodic_bspline_basis_partitions_unity_and_closes_seam() {
-    let spec = periodic_test_spec(17);
-    let u = array![
-        0.0,
-        1.0e-9,
-        0.25 * std::f64::consts::TAU,
-        std::f64::consts::TAU - 1.0e-9,
-        std::f64::consts::TAU,
-        3.0 * std::f64::consts::TAU,
-        -std::f64::consts::TAU,
-    ];
-
-    let basis = build_periodic_bspline_basis_1d(u.view(), &spec)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "periodic basis", e));
-    assert_eq!(basis.dim(), (u.len(), spec.num_basis));
-    for i in 0..basis.nrows() {
-        let rowsum = basis.row(i).sum();
-        assert_abs_diff_eq!(rowsum, 1.0, epsilon = 2e-14);
-    }
-
-    let seam = build_periodic_bspline_basis_1d(array![0.0, std::f64::consts::TAU].view(), &spec)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "seam basis", e));
-    for j in 0..spec.num_basis {
-        assert_abs_diff_eq!(seam[[0, j]], seam[[1, j]], epsilon = 1e-14);
-    }
-}
-
-#[test]
-fn periodic_bspline_derivative_matches_normalized_basis_finite_difference() {
-    let spec = PeriodicBSplineBasisSpec::new(3, 11, 4.7, -0.35, 2);
-    let u = array![
-        spec.origin + 1.0e-4,
-        spec.origin + 0.37,
-        spec.origin + 1.41,
-        spec.origin + spec.period - 2.0e-4,
-    ];
-    let t = u.clone().insert_axis(Axis(1));
-    let analytic = periodic_bspline_derivative_nd(
-        t.view(),
-        (spec.origin, spec.origin + spec.period),
-        spec.degree,
-        spec.num_basis,
-        1,
-    )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "periodic derivative", e))
-    .index_axis(Axis(2), 0)
-    .to_owned();
-
-    let step = 1.0e-6;
-    let plus = u.mapv(|v| v + step);
-    let minus = u.mapv(|v| v - step);
-    let basis_plus = build_periodic_bspline_basis_1d(plus.view(), &spec)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "plus periodic basis", e));
-    let basis_minus = build_periodic_bspline_basis_1d(minus.view(), &spec)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "minus periodic basis", e));
-    let finite_difference = (&basis_plus - &basis_minus).mapv(|v| v / (2.0 * step));
-
-    for row in 0..u.len() {
-        assert_abs_diff_eq!(analytic.row(row).sum(), 0.0, epsilon = 5.0e-12);
-        for col in 0..spec.num_basis {
-            assert_abs_diff_eq!(
-                analytic[[row, col]],
-                finite_difference[[row, col]],
-                epsilon = 3.0e-7
-            );
+fn duchon_sae_atom_higher_jets_and_penalty_match_the_design() {
+    let scattered = |rows: usize, dim: usize, shift: f64| {
+        Array2::from_shape_fn((rows, dim), |(row, axis)| {
+            let step = [0.618_034, 0.754_878, 0.569_840][axis];
+            2.0 * ((row as f64 + 1.0) * step + shift).fract() - 1.0
+        })
+    };
+    for (dim, order) in [
+        (1, DuchonNullspaceOrder::Linear),
+        (1, DuchonNullspaceOrder::Degree(3)),
+        (2, DuchonNullspaceOrder::Linear),
+        (2, DuchonNullspaceOrder::Degree(3)),
+        (3, DuchonNullspaceOrder::Degree(2)),
+    ] {
+        let centers = scattered(14, dim, 0.0);
+        let mut t = scattered(5, dim, 0.29);
+        if matches!(order, DuchonNullspaceOrder::Degree(3)) {
+            // These kernels are smooth enough for differences at a center.
+            t.row_mut(0).assign(&centers.row(3));
         }
-    }
-}
+        let first = |t: &Array2<f64>| {
+            duchon_sae_atom_basis_with_jet(t.view(), centers.view(), order)
+                .unwrap()
+                .1
+        };
+        let second =
+            |t: &Array2<f64>| duchon_sae_atom_second_jet(t.view(), centers.view(), order).unwrap();
+        let second_jet = second(&t);
+        let third_jet = duchon_sae_atom_third_jet(t.view(), centers.view(), order).unwrap();
+        assert_eq!(second_jet.shape()[1], first(&t).shape()[1]);
+        let largest = |values: &mut dyn Iterator<Item = &f64>| {
+            values.fold(0.0_f64, |most, value| most.max(value.abs()))
+        };
+        let second_scale = largest(&mut second_jet.iter());
+        let third_scale = largest(&mut third_jet.iter());
+        assert!(second_scale > 0.0 && third_scale > 0.0);
+        let step = 1e-5;
+        for axis in 0..dim {
+            let (mut above, mut below) = (t.clone(), t.clone());
+            above.column_mut(axis).mapv_inplace(|x| x + step);
+            below.column_mut(axis).mapv_inplace(|x| x - step);
+            let slope = (first(&above) - first(&below)) / (2.0 * step);
+            for ((n, i, a), &want) in slope.indexed_iter() {
+                let got = second_jet[[n, i, a, axis]];
+                assert_abs_diff_eq!(got, want, epsilon = 1e-5 * second_scale);
+            }
+            let slope = (second(&above) - second(&below)) / (2.0 * step);
+            for ((n, i, a, c), &want) in slope.indexed_iter() {
+                let got = third_jet[[n, i, a, c, axis]];
+                assert_abs_diff_eq!(got, want, epsilon = 1e-5 * third_scale);
+            }
+        }
 
-#[test]
-fn periodic_bspline_basis_wraps_and_forms_partition_of_unity() {
-    let spec = PeriodicBSplineBasisSpec::new(3, 12, std::f64::consts::TAU, -0.25, 2);
-    let u = array![
-        -0.25,
-        0.0,
-        0.7,
-        std::f64::consts::TAU - 0.25,
-        std::f64::consts::TAU + 0.7,
-        4.0 * std::f64::consts::TAU + 1.2,
-    ];
-    let basis = build_periodic_bspline_basis_1d(u.view(), &spec).unwrap();
-    assert_eq!(basis.nrows(), u.len());
-    assert_eq!(basis.ncols(), spec.num_basis);
-    for row in basis.rows() {
-        assert_abs_diff_eq!(row.sum(), 1.0, epsilon = 1e-13);
-        assert!(row.iter().all(|v| *v >= -1e-14));
-    }
-
-    let shifted = array![
-        u[1] + spec.period,
-        u[2] - 3.0 * spec.period,
-        u[5] + spec.period
-    ];
-    let shifted_basis = build_periodic_bspline_basis_1d(shifted.view(), &spec).unwrap();
-    for col in 0..spec.num_basis {
-        assert_abs_diff_eq!(basis[[1, col]], shifted_basis[[0, col]], epsilon = 1e-13);
-        assert_abs_diff_eq!(basis[[2, col]], shifted_basis[[1, col]], epsilon = 1e-13);
-        assert_abs_diff_eq!(basis[[5, col]], shifted_basis[[2, col]], epsilon = 1e-13);
+        let penalty = duchon_sae_atom_penalty(centers.view(), order).unwrap();
+        assert_eq!(penalty.nrows(), second_jet.shape()[1]);
+        assert_eq!(penalty, penalty.t());
+        let n_poly = duchon_polynomial_first_derivative_nd(t.view(), order).shape()[1];
+        let n_kernel = penalty.nrows() - n_poly;
+        assert!(penalty.slice(s![n_kernel.., ..]).iter().all(|&x| x == 0.0));
+        let kernel_block = penalty.slice(s![..n_kernel, ..n_kernel]).to_owned();
+        let (values, _) = kernel_block.eigh(Side::Lower).unwrap();
+        assert!(
+            values.iter().all(|&value| value > 0.0),
+            "dim={dim}, {order:?}: {values}"
+        );
     }
 }
 
@@ -442,7 +403,7 @@ fn scaling_test_lap<D: DualNum<f64> + Copy>(psi: D, r: f64, eta: f64, d: f64) ->
 fn evaluate_bspline(x: f64, knots: &Array1<f64>, i: usize, degree: usize) -> f64 {
     let last_knot = *knots
         .last()
-        .unwrap_or_else(|| panic!("{} failed", "knot vector should be non-empty"));
+        .expect("knot vector should be non-empty");
     // Snap to partition-of-unity convention only at the exact right
     // endpoint. The fuzzy 1e-12 tolerance previously here swallowed
     // queries at `right.next_down()` (~2.22e-16 below the endpoint),
@@ -488,7 +449,7 @@ fn evaluate_bspline(x: f64, knots: &Array1<f64>, i: usize, degree: usize) -> f64
 #[test]
 fn shared_owned_data_matrix_reuses_cached_arc_for_same_view() {
     let data = Array2::from_shape_vec((3, 2), vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "data", e));
+        .expect("data");
     let cache = BasisCacheContext::default();
 
     let first = shared_owned_data_matrix(data.view(), &cache);
@@ -508,11 +469,11 @@ fn owned_data_cache_respects_byte_budget() {
     let cache = BasisCacheContext::with_policy(&policy);
 
     let first = Array2::from_shape_vec((2, 2), vec![1.0, 2.0, 3.0, 4.0])
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "first data", e));
+        .expect("first data");
     let second = Array2::from_shape_vec((2, 2), vec![5.0, 6.0, 7.0, 8.0])
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "second data", e));
+        .expect("second data");
     let third = Array2::from_shape_vec((2, 2), vec![9.0, 10.0, 11.0, 12.0])
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "third data", e));
+        .expect("third data");
 
     {
         let first_cached = shared_owned_data_matrix(first.view(), &cache);
@@ -536,11 +497,11 @@ fn owned_data_cache_respects_entry_cap() {
     let cache = BasisCacheContext::default();
 
     let first = Array2::from_shape_vec((2, 2), vec![1.0, 2.0, 3.0, 4.0])
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "first data", e));
+        .expect("first data");
     let second = Array2::from_shape_vec((2, 2), vec![5.0, 6.0, 7.0, 8.0])
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "second data", e));
+        .expect("second data");
     let third = Array2::from_shape_vec((2, 2), vec![9.0, 10.0, 11.0, 12.0])
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "third data", e));
+        .expect("third data");
 
     let first_cached = shared_owned_data_matrix(first.view(), &cache);
     let second_cached = shared_owned_data_matrix(second.view(), &cache);
@@ -603,33 +564,33 @@ fn test_knot_generation_uniform() {
 #[test]
 fn test_thin_plate_kernel_matches_dimensionspecific_forms() {
     let dist2 = 4.0;
-    assert_abs_diff_eq!(thin_plate_kernel_from_dist2(dist2, 1).unwrap(), 8.0);
+    assert_abs_diff_eq!(ThinPlateKernel::new(1).eval(dist2).unwrap(), 8.0);
     assert_abs_diff_eq!(
-        thin_plate_kernel_from_dist2(dist2, 2).unwrap(),
+        ThinPlateKernel::new(2).eval(dist2).unwrap(),
         0.5 * dist2 * dist2.ln(),
         epsilon = 1e-12
     );
-    assert_abs_diff_eq!(thin_plate_kernel_from_dist2(dist2, 3).unwrap(), -2.0);
-    assert_abs_diff_eq!(thin_plate_kernel_from_dist2(0.0, 3).unwrap(), 0.0);
+    assert_abs_diff_eq!(ThinPlateKernel::new(3).eval(dist2).unwrap(), -2.0);
+    assert_abs_diff_eq!(ThinPlateKernel::new(3).eval(0.0).unwrap(), 0.0);
 
     // d=4: general kernel with m=3, power = 2*3-4 = 2, d even & m>=d/2
-    let val4 = thin_plate_kernel_from_dist2(dist2, 4).unwrap();
+    let val4 = ThinPlateKernel::new(4).eval(dist2).unwrap();
     assert!(val4.is_finite(), "d=4 kernel should be finite, got {val4}");
     assert_ne!(val4, 0.0, "d=4 kernel at dist2=4 should be nonzero");
 
     // d=5: m=3, power = 2*3-5 = 1 (odd) → c * r^1
-    let val5 = thin_plate_kernel_from_dist2(dist2, 5).unwrap();
+    let val5 = ThinPlateKernel::new(5).eval(dist2).unwrap();
     assert!(val5.is_finite(), "d=5 kernel should be finite, got {val5}");
 
     // d=19: m=10, power = 1 → c * r
-    let val19 = thin_plate_kernel_from_dist2(dist2, 19).unwrap();
+    let val19 = ThinPlateKernel::new(19).eval(dist2).unwrap();
     assert!(
         val19.is_finite(),
         "d=19 kernel should be finite, got {val19}"
     );
 
     // Zero distance always returns zero
-    assert_abs_diff_eq!(thin_plate_kernel_from_dist2(0.0, 7).unwrap(), 0.0);
+    assert_abs_diff_eq!(ThinPlateKernel::new(7).eval(0.0).unwrap(), 0.0);
 }
 
 #[test]
@@ -832,7 +793,7 @@ fn test_build_thin_plate_basis_switches_to_lazy_design_for_large_blocks() {
     };
     let mut workspace = BasisWorkspace::with_policy(policy);
     let result = build_thin_plate_basiswithworkspace(data.view(), &spec, &mut workspace)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "large thin-plate basis", e));
+        .expect("large thin-plate basis");
     assert!(matches!(
         result.design,
         DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::Lazy(_))
@@ -1105,7 +1066,7 @@ fn test_build_bspline_basis_1d_double_penalty() {
     // (never inflate) the null space (#1266), and with rank(S_c)+rank(P) = 8+1 = 9
     // every direction is penalized once.
     let summed = s_c + p_null;
-    let joint_rank = analyze_penalty_block_with_op(&summed, None)
+    let joint_rank = analyze_penalty_block(&summed)
         .unwrap_or_else(|e| panic!("assembled double penalty analyzes failed: {e:?}"))
         .rank;
     assert_eq!(joint_rank, p_constrained);
@@ -1253,9 +1214,9 @@ fn assert_double_penalty_projector_contract(
     let p_null = &result.active_penalties[1].matrix;
     let p_constrained = result.design.ncols();
 
-    let s_c_block = analyze_penalty_block_with_op(s_c, None)
+    let s_c_block = analyze_penalty_block(s_c)
         .unwrap_or_else(|e| panic!("{label}: S_c analyzes failed: {e:?}"));
-    let p_block = analyze_penalty_block_with_op(p_null, None)
+    let p_block = analyze_penalty_block(p_null)
         .unwrap_or_else(|e| panic!("{label}: P analyzes failed: {e:?}"));
 
     assert_eq!(
@@ -1284,7 +1245,7 @@ fn assert_double_penalty_projector_contract(
     // The two blocks together leave NO unpenalized direction: rank(S_c)+rank(P)
     // = p_constrained, the clean partition that lets REML shrink (#1266).
     let summed = s_c + p_null;
-    let joint_rank = analyze_penalty_block_with_op(&summed, None)
+    let joint_rank = analyze_penalty_block(&summed)
         .unwrap_or_else(|e| panic!("{label}: summed penalty analyzes failed: {e:?}"))
         .rank;
     assert_eq!(
@@ -1767,7 +1728,7 @@ fn test_build_bspline_basis_1d_none_identifiability_prefers_sparse_design() {
     };
 
     let built = build_bspline_basis_1d(x.view(), &spec)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "build sparse bspline", e));
+        .expect("build sparse bspline");
     assert!(matches!(built.design, DesignMatrix::Sparse(_)));
 }
 
@@ -1797,7 +1758,7 @@ fn test_build_bspline_basis_1d_default_identifiability_densifies_via_orthonormal
     };
 
     let built = build_bspline_basis_1d(x.view(), &spec)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "build centered bspline", e));
+        .expect("build centered bspline");
     assert!(matches!(built.design, DesignMatrix::Dense(_)));
 }
 
@@ -1831,12 +1792,7 @@ fn test_quantile_knot_generation_excludes_boundary_point_masses() {
     let mut x = vec![1e-9; 16];
     x.extend([4.0, 7.0, 10.0, 20.0, 40.0, 80.0, 160.0, 285.0]);
     let x = Array1::from_vec(x).mapv(f64::ln);
-    let knots = internal::generate_full_knot_vector_quantile(x.view(), 6, 3).unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "quantile knots should be inferred from strict interior support", e
-        )
-    });
+    let knots = internal::generate_full_knot_vector_quantile(x.view(), 6, 3).expect("quantile knots should be inferred from strict interior support");
 
     let lower = knots[0];
     let upper = knots[knots.len() - 1];
@@ -1852,7 +1808,7 @@ fn test_quantile_knot_generation_excludes_boundary_point_masses() {
     }
 
     let g = compute_greville_abscissae(&knots, 3)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "Greville abscissae should be valid", e));
+        .expect("Greville abscissae should be valid");
     for i in 1..g.len() {
         assert!(
             g[i] > g[i - 1],
@@ -2412,76 +2368,6 @@ fn test_basis_boundaryvalues() {
 }
 
 #[test]
-fn test_create_basis_uses_linear_extension_outside_domain() {
-    let knots = array![0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0, 4.0, 4.0];
-    let degree = 3usize;
-    let x = array![-0.5, 4.5];
-    let x_c = array![0.0, 4.0];
-    let (b_raw, _) = create_basis::<Dense>(
-        x.view(),
-        KnotSource::Provided(knots.view()),
-        degree,
-        BasisOptions::value(),
-    )
-    .unwrap();
-    let (b_c, _) = create_basis::<Dense>(
-        x_c.view(),
-        KnotSource::Provided(knots.view()),
-        degree,
-        BasisOptions::value(),
-    )
-    .unwrap();
-    let (db_c, _) = create_basis::<Dense>(
-        x_c.view(),
-        KnotSource::Provided(knots.view()),
-        degree,
-        BasisOptions::first_derivative(),
-    )
-    .unwrap();
-
-    let b_raw = b_raw.as_ref();
-    let b_c = b_c.as_ref();
-    let db_c = db_c.as_ref();
-    for i in 0..x.len() {
-        let dz = x[i] - x_c[i];
-        for j in 0..b_raw.ncols() {
-            let expected = b_c[[i, j]] + dz * db_c[[i, j]];
-            assert_abs_diff_eq!(b_raw[[i, j]], expected, epsilon = 1e-10);
-        }
-    }
-}
-
-#[test]
-fn test_create_basis_first_derivative_uses_boundary_slope_outside_domain() {
-    let knots = array![0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0, 4.0, 4.0];
-    let degree = 3usize;
-    let x = array![-0.25, 4.25];
-    let x_c = array![0.0, 4.0];
-    let (db_raw, _) = create_basis::<Dense>(
-        x.view(),
-        KnotSource::Provided(knots.view()),
-        degree,
-        BasisOptions::first_derivative(),
-    )
-    .unwrap();
-    let (db_c, _) = create_basis::<Dense>(
-        x_c.view(),
-        KnotSource::Provided(knots.view()),
-        degree,
-        BasisOptions::first_derivative(),
-    )
-    .unwrap();
-    let db_raw = db_raw.as_ref();
-    let db_c = db_c.as_ref();
-    assert_eq!(db_raw.dim(), db_c.dim());
-    for i in 0..db_raw.nrows() {
-        for j in 0..db_raw.ncols() {
-            assert_abs_diff_eq!(db_raw[[i, j]], db_c[[i, j]], epsilon = 1e-10);
-        }
-    }
-}
-
-#[test]
 fn test_first_derivative_uses_one_sided_endpoint_limits() {
     let knots = array![0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0, 4.0, 4.0];
     let degree = 3usize;
@@ -2521,7 +2407,7 @@ fn test_create_basis_ispline_boundaryrows() {
         degree,
         BasisOptions::i_spline(),
     )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "create ispline basis", e));
+    .expect("create ispline basis");
     let i_basis = i_basis.as_ref();
     assert!(i_basis.row(0).iter().all(|v| v.abs() <= 1e-12));
     for j in 0..i_basis.ncols() {
@@ -2543,7 +2429,7 @@ fn test_ispline_basis_drops_identicallyzero_leading_column() {
         degree,
         BasisOptions::i_spline(),
     )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "create ispline basis", e));
+    .expect("create ispline basis");
     let i_basis = i_basis.as_ref();
     assert_eq!(i_basis.ncols(), knots.len() - (degree + 1) - 2);
     for j in 0..i_basis.ncols() {
@@ -2594,34 +2480,6 @@ fn testvalidate_knots_for_degree_rejectszero_support_boundary_basis() {
         }
         other => panic!("unexpected error: {other:?}"),
     }
-}
-
-#[test]
-fn test_densesecond_derivativezeroes_outside_domain_even_on_sparse_heuristic_path() {
-    let degree = 3usize;
-    let knots = array![0.0, 0.0, 0.0, 0.0, 0.3, 0.6, 1.0, 1.0, 1.0, 1.0];
-    let mut xs = Vec::with_capacity(128);
-    xs.push(-0.2);
-    for i in 0..126 {
-        xs.push(i as f64 / 125.0);
-    }
-    xs.push(1.2);
-    let x = Array1::from_vec(xs);
-    let (basis, _) = create_basis::<Dense>(
-        x.view(),
-        KnotSource::Provided(knots.view()),
-        degree,
-        BasisOptions::second_derivative(),
-    )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "dense second derivative", e));
-    let basis = basis.as_ref();
-    assert!(basis.row(0).iter().all(|v| v.abs() <= 1e-12));
-    assert!(
-        basis
-            .row(basis.nrows() - 1)
-            .iter()
-            .all(|v| v.abs() <= 1e-12)
-    );
 }
 
 #[test]
@@ -3007,7 +2865,7 @@ fn test_greville_abscissae_cubic() {
     let degree = 3;
 
     let g = compute_greville_abscissae(&knots, degree)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "should compute Greville abscissae", e));
+        .expect("should compute Greville abscissae");
 
     // For degree 3: G_j = (t_{j+1} + t_{j+2} + t_{j+3}) / 3
     // G_0 = (0 + 0 + 0) / 3 = 0
@@ -3031,10 +2889,10 @@ fn test_geometric_constraint_transform_orthogonality() {
     let degree = 3;
 
     let z = compute_geometric_constraint_transform(&knots, degree, None)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "should compute transform", e));
+        .expect("should compute transform");
 
     let g = compute_greville_abscissae(&knots, degree)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "should compute Greville", e));
+        .expect("should compute Greville");
     let k = g.len();
     let ones = Array1::<f64>::ones(k);
 
@@ -3086,12 +2944,7 @@ fn test_orthogonality_transform_handles_heavily_collinear_design() {
     let c = Array2::<f64>::ones((n, 1));
     let gram = basis.t().dot(&basis);
     let z = orthogonality_transform_from_cross_and_gram(&basis.t().dot(&c), &gram)
-        .unwrap_or_else(|e| {
-            panic!(
-                "{} failed: {:?}",
-                "constraint nullspace must exist when k > q, regardless of design conditioning", e
-            )
-        });
+        .expect("constraint nullspace must exist when k > q, regardless of design conditioning");
 
     let cross = basis.dot(&z).t().dot(&c);
     let max_violation = cross.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
@@ -3121,7 +2974,7 @@ fn test_geometric_constraint_transform_dimensions() {
         }
 
         let z = compute_geometric_constraint_transform(&knots, degree, None)
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "should compute transform", e));
+            .expect("should compute transform");
 
         let n_basis = n_knots - degree - 1;
         let n_constrained = n_basis - 2;
@@ -3249,7 +3102,7 @@ fn test_build_scale_free_duchon_basis_centered_spring_triplet() {
         boundary: OneDimensionalBoundary::Open,
     };
     let out = build_duchon_basis(data.view(), &spec)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "Duchon basis should build", e));
+        .expect("Duchon basis should build");
     assert_eq!(out.active_penalties.len(), 4);
     assert!(out.dropped_penalties.is_empty());
     assert!(matches!(
@@ -3805,7 +3658,7 @@ fn test_build_duchon_basis_linear_nullspace_uses_full_hilbert_scale() {
         boundary: OneDimensionalBoundary::Open,
     };
     let out = build_duchon_basis(data.view(), &spec)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "Duchon basis should build", e));
+        .expect("Duchon basis should build");
     assert_eq!(out.active_penalties.len(), 4);
     assert!(out.dropped_penalties.is_empty());
     assert!(matches!(
@@ -3853,12 +3706,7 @@ fn test_duchon_zero_nullspace_uses_closed_form() {
         operator_penalties: DuchonOperatorPenaltySpec::default(),
         boundary: OneDimensionalBoundary::Open,
     };
-    let out = build_duchon_basis(data.view(), &spec).unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "Zero-nullspace Duchon basis should build", e
-        )
-    });
+    let out = build_duchon_basis(data.view(), &spec).expect("Zero-nullspace Duchon basis should build");
     assert_eq!(out.active_penalties.len(), 3);
     assert!(out.dropped_penalties.is_empty());
 }
@@ -3883,12 +3731,7 @@ fn test_duchon_linear_nullspace_uses_collocation() {
         operator_penalties: DuchonOperatorPenaltySpec::default(),
         boundary: OneDimensionalBoundary::Open,
     };
-    let out = build_duchon_basis(data.view(), &spec).unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "Linear-nullspace Duchon basis should build via collocation fallback", e
-        )
-    });
+    let out = build_duchon_basis(data.view(), &spec).expect("Linear-nullspace Duchon basis should build via collocation fallback");
     assert_eq!(out.active_penalties.len(), 4);
     assert!(out.dropped_penalties.is_empty());
 }
@@ -3944,77 +3787,10 @@ fn hybrid_duchon_fractional_power_is_refused_in_every_dimension_3541() {
 }
 
 #[test]
-fn filter_penalty_candidates_preserves_matching_kronecker_factors() {
-    let s = array![[1.0, -1.0], [-1.0, 1.0]];
-    let identity = Array2::<f64>::eye(2);
-    let kron = gam_problem::penalty_matrix::kronecker_product(&s, &identity);
-    let filtered = filter_penalty_candidates(vec![PenaltyCandidate {
-        matrix: ConstructiveQuadratic::try_from_dense_psd(kron, "matching Kronecker test penalty")
-            .expect("PSD Kronecker penalty"),
-        source: PenaltySource::TensorMarginal {
-            dim: 0,
-            range_margins: vec![],
-        },
-        normalization_scale: 1.0,
-        kronecker_factors: Some(vec![s.clone(), identity.clone()]),
-        op: None,
-    }])
-    .unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "matching Kronecker factors should be retained", e
-        )
-    });
-
-    assert_eq!(filtered.active.len(), 1);
-    assert!(filtered.dropped.is_empty());
-    assert!(filtered.active[0].info.kronecker_factors.is_some());
-}
-
-#[test]
-fn filter_penalty_candidates_drops_stale_kronecker_factors_after_projection() {
-    let s = array![[1.0, -1.0], [-1.0, 1.0]];
-    let identity = Array2::<f64>::eye(2);
-    let kron = gam_problem::penalty_matrix::kronecker_product(&s, &identity);
-    let z = array![
-        [1.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0],
-        [0.0, 0.0, 1.0],
-        [1.0, 1.0, 1.0]
-    ];
-    let raw = ConstructiveQuadratic::try_from_dense_psd(kron, "raw Kronecker test penalty")
-        .expect("PSD Kronecker penalty");
-    let gauge = gam_problem::Gauge::from_block_transforms(&[z]);
-    let projected = raw
-        .restricted(&gauge, "projected Kronecker test penalty")
-        .expect("constructive projection");
-    let filtered = filter_penalty_candidates(vec![PenaltyCandidate {
-        matrix: projected,
-        source: PenaltySource::TensorMarginal {
-            dim: 0,
-            range_margins: vec![],
-        },
-        normalization_scale: 1.0,
-        kronecker_factors: Some(vec![s, identity]),
-        op: None,
-    }])
-    .unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "projected penalty should still analyze", e
-        )
-    });
-
-    assert_eq!(filtered.active.len(), 1);
-    assert!(filtered.dropped.is_empty());
-    assert!(filtered.active[0].info.kronecker_factors.is_none());
-}
-
-#[test]
 fn test_pairwise_distance_bounds_helper() {
     let pts = array![[0.0, 0.0], [3.0, 4.0], [6.0, 8.0]];
     let (r_min, r_max) = pairwise_distance_bounds(pts.view())
-        .unwrap_or_else(|| panic!("{} failed", "bounds should exist"));
+        .expect("bounds should exist");
     assert!((r_min - 5.0).abs() < 1e-12);
     assert!((r_max - 10.0).abs() < 1e-12);
 }
@@ -4023,7 +3799,7 @@ fn test_pairwise_distance_bounds_helper() {
 fn test_pairwise_distance_bounds_handles_large_finite_coordinates() {
     let pts = array![[0.0], [3.0e200], [6.0e200]];
     let (r_min, r_max) = pairwise_distance_bounds(pts.view())
-        .unwrap_or_else(|| panic!("{} failed", "large finite bounds should exist"));
+        .expect("large finite bounds should exist");
     assert!((r_min - 3.0e200).abs() / 3.0e200 < 1e-12);
     assert!((r_max - 6.0e200).abs() / 6.0e200 < 1e-12);
 }
@@ -4073,166 +3849,52 @@ fn test_pairwise_distance_bounds_sampled_conservative_on_large() {
 }
 
 #[test]
-fn test_pure_duchon_auto_raises_order_for_undefined_gradient_collocation() {
-    // CURRENT CONTRACT (#1817): a low-order/low-power config whose gradient
-    // collocation would be undefined at the origin is AUTO-REPAIRED — the
-    // null-space order p is raised (leaving the spectral power s and the CPD
-    // condition untouched) until the pointwise/collocation margin
-    // `2(p+s) > d + max_op` holds, rather than hard-erroring. This supersedes
-    // the pre-#1817 strict-reject policy this test used to pin.
-    //
-    // d=3, requested Zero (p=1), s=1, D2 operators (max_op=2): unraised
-    // `2(p+s)=2(1+1)=4 <= d+1=4`, so the D1 gradient collocation was undefined.
-    // The margin auto-raise lifts Zero -> Linear (p=2), giving `2(p+s)=6`, which
-    // clears both the D1 (`>d+1=4`) and D2 (`>d+2=5`) collocation floors.
-    let raw_err = validate_duchon_collocation_orders(None, 1, 1.0, 3, 2)
-        .expect_err("the requested p=1, s=1 configuration has undefined D1 collocation");
-    assert!(
-        raw_err.to_string().contains("D1 collocation"),
-        "the raw inadmissibility must be diagnosed as D1 collocation, got: {raw_err}"
-    );
-    let effective = duchon_order_for_operator_margin(3, 1.0, DuchonNullspaceOrder::Zero, 2);
-    assert_eq!(
-        effective,
-        DuchonNullspaceOrder::Linear,
-        "d=3, Zero(p=1), s=1, max_op=2 must auto-raise to Linear so 2(p+s)=6 > d+2"
-    );
-    validate_duchon_collocation_orders(None, duchon_p_from_nullspace_order(effective), 1.0, 3, 2)
-        .expect("the raised p=2, s=1 configuration must satisfy the D2 margin");
-    // The eight unit-cube corners span the raised affine null space
-    // `{1, x, y, z}` (rank 4) and leave 8-4=4 constrained radial degrees of
-    // freedom, so the collocation operators build on a non-degenerate basis.
-    let centers = array![
-        [0.0, 0.0, 0.0],
-        [1.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0],
-        [0.0, 0.0, 1.0],
-        [1.0, 1.0, 0.0],
-        [1.0, 0.0, 1.0],
-        [0.0, 1.0, 1.0],
-        [1.0, 1.0, 1.0]
-    ];
-    let ops = build_duchon_collocation_operator_matrices(
-        centers.view(),
-        None,
-        None,
-        1.0,
-        DuchonNullspaceOrder::Zero,
-        None,
-        None,
-        2,
-    )
-    .expect("gradient/Laplacian collocation must build after the #1817 order auto-raise");
-    assert_eq!(
-        ops.polynomial_block_cols, 4,
-        "the realized polynomial block must be the raised affine {{1,x,y,z}} block"
-    );
-    let z = ops
-        .kernel_nullspace_transform
-        .as_ref()
-        .expect("pure Duchon collocation must expose its kernel constraint transform");
-    assert_eq!(
-        z.dim(),
-        (8, 4),
-        "raised affine constraints leave four radial modes"
-    );
-    for m in [&ops.d0, &ops.d1, &ops.d2] {
-        assert!(
-            m.iter().all(|v| v.is_finite()),
-            "auto-raised collocation operator matrices must be finite"
-        );
-        assert!(
-            m.iter().any(|v| *v != 0.0),
-            "auto-raised collocation operator matrices must be nonzero"
-        );
-    }
-}
-
-#[test]
-fn test_pure_duchon_auto_raises_order_for_divergent_laplacian_collocation() {
-    // CURRENT CONTRACT (#1817): the 2-D thin-plate config whose collision
-    // Laplacian used to diverge (D2 collocation of `r^2 log r`) is auto-repaired
-    // by raising the null-space order rather than rejected.
-    //
-    // d=2, requested Linear (p=2), s=0, D2 operators (max_op=2): unraised
-    // `2(p+s)=2(2+0)=4 <= d+2=4`, so the D2 Laplacian collocation was divergent.
-    // The margin auto-raise lifts Linear -> Degree(2) (p=3), giving `2(p+s)=6`,
-    // which clears the strict D2 floor `>d+2=4`.
-    let raw_err = validate_duchon_collocation_orders(None, 2, 0.0, 2, 2)
-        .expect_err("the requested p=2, s=0 configuration has divergent D2 collocation");
-    assert!(
-        raw_err.to_string().contains("D2 collocation"),
-        "the raw inadmissibility must be diagnosed as D2 collocation, got: {raw_err}"
-    );
-    let effective = duchon_order_for_operator_margin(2, 0.0, DuchonNullspaceOrder::Linear, 2);
-    assert_eq!(
-        effective,
-        DuchonNullspaceOrder::Degree(2),
-        "d=2, Linear(p=2), s=0, max_op=2 must auto-raise to Degree(2) so 2(p+s)=6 > d+2"
-    );
-    validate_duchon_collocation_orders(None, duchon_p_from_nullspace_order(effective), 0.0, 2, 2)
-        .expect("the raised p=3, s=0 configuration must satisfy the D2 margin");
-    // The raised quadratic null space `{1, x, y, x^2, xy, y^2}` has 6 columns, so
-    // the centers must span it: a 3x3 grid (9 points) has full rank-6 polynomial
-    // block, so the collocation operators build at the auto-raised order.
-    let mut centers = Array2::<f64>::zeros((9, 2));
-    for (idx, (i, j)) in (0..3).flat_map(|i| (0..3).map(move |j| (i, j))).enumerate() {
-        centers[[idx, 0]] = i as f64;
-        centers[[idx, 1]] = j as f64;
-    }
-    let ops = build_duchon_collocation_operator_matrices(
-        centers.view(),
-        None,
-        None,
-        0.0,
-        DuchonNullspaceOrder::Linear,
-        None,
-        None,
-        2,
-    )
-    .expect("Laplacian collocation must build after the #1817 order auto-raise");
-    assert_eq!(
-        ops.polynomial_block_cols, 6,
-        "the realized polynomial block must be the raised quadratic block"
-    );
-    let z = ops
-        .kernel_nullspace_transform
-        .as_ref()
-        .expect("pure Duchon collocation must expose its kernel constraint transform");
-    assert_eq!(
-        z.dim(),
-        (9, 3),
-        "raised quadratic constraints leave three radial modes"
-    );
-    for m in [&ops.d0, &ops.d1, &ops.d2] {
-        assert!(
-            m.iter().all(|v| v.is_finite()),
-            "auto-raised collocation operator matrices must be finite"
-        );
-        assert!(
-            m.iter().any(|v| *v != 0.0),
-            "auto-raised collocation operator matrices must be nonzero"
-        );
+/// A derivative the kernel does not have at a centre has no collocation, and the builder
+/// says so. It must not answer in a null space of another order: that penalty would belong
+/// to a different basis than the design.
+fn duchon_collocation_refuses_a_derivative_the_kernel_does_not_have() {
+    let grid = Array2::from_shape_fn((27, 3), |(i, axis)| (i / 3usize.pow(axis as u32) % 3) as f64);
+    for (dim, order, power, missing) in [
+        (3usize, DuchonNullspaceOrder::Zero, 1.0, "D1 collocation"),
+        (2, DuchonNullspaceOrder::Linear, 0.0, "D2 collocation"),
+    ] {
+        let centers = grid.slice(s![..3usize.pow(dim as u32), ..dim]);
+        let refusal = build_duchon_collocation_operator_matriceswithworkspace(
+            centers,
+            centers,
+            None,
+            None,
+            power,
+            order,
+            None,
+            None,
+            2,
+            None,
+            &mut BasisWorkspace::default(),
+        )
+        .err()
+        .expect("the kernel has no such derivative");
+        assert!(refusal.to_string().contains(missing), "d={dim}: {refusal}");
     }
 }
 
 #[test]
 fn test_pure_polyharmonic_origin_jets_preserve_derivative_singularities() {
     let (_, _, tps_phi_rr) = polyharmonic_kernel_triplet(0.0, 2.0, 2)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "thin-plate jet", e));
+        .expect("thin-plate jet");
     assert!(
         tps_phi_rr.is_infinite() && tps_phi_rr.is_sign_negative(),
         "2D thin-plate phi_rr(0) should diverge to -inf, got {tps_phi_rr}"
     );
     let (q, _, _, _) = duchon_polyharmonic_operator_block_jets(0.0, 2, 2)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "thin-plate operator jet", e));
+        .expect("thin-plate operator jet");
     assert!(
         q.is_infinite() && q.is_sign_negative(),
         "2D thin-plate phi_r/r at collision should diverge to -inf, got {q}"
     );
 
     let (_, gradient_first, gradient_second) = polyharmonic_kernel_triplet(0.0, 2.0, 3)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "3D first-derivative jet", e));
+        .expect("3D first-derivative jet");
     assert_abs_diff_eq!(
         gradient_first,
         -1.0 / (8.0 * std::f64::consts::PI),
@@ -4256,7 +3918,7 @@ fn test_duchon_hybrid_collision_uses_combined_partial_fraction_limit() {
         dim,
         Some(&coeffs),
     )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "finite hybrid diagonal", e));
+    .expect("finite hybrid diagonal");
     // The hybrid kernel is evaluated origin-reduced, `φ(r) − φ(0)` (gam#2735,
     // gam#4588): the constant `φ(0)` is a degree-zero polynomial every Duchon
     // constraint annihilates, so the collision value is exactly zero, and the
@@ -4264,11 +3926,11 @@ fn test_duchon_hybrid_collision_uses_combined_partial_fraction_limit() {
     // limit gives, `1/(4π)` at p = s = 1, d = 3, κ = 1.
     assert_eq!(got, 0.0, "the origin-reduced kernel vanishes at collision");
     let profile = duchon_radial_profile(p_order, s_order, dim)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "radial profile", e));
+        .expect("radial profile");
     let removed = profile.kappa_scale(1.0 / length_scale)
         * profile
             .origin_value()
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "origin value", e));
+            .expect("origin value");
     let expected = 1.0 / (4.0 * std::f64::consts::PI);
     assert_abs_diff_eq!(removed, expected, epsilon = 1e-12);
 }
@@ -4277,7 +3939,7 @@ fn test_duchon_hybrid_collision_uses_combined_partial_fraction_limit() {
 fn test_duchon_matern_block_origin_includes_kappa_power() {
     let kappa = 4.0;
     let value = duchon_matern_block(0.0, kappa, 1, 1)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "block value", e));
+        .expect("block value");
     assert_abs_diff_eq!(value, 1.0 / 8.0, epsilon = 1e-14);
 }
 
@@ -4285,7 +3947,8 @@ fn test_duchon_matern_block_origin_includes_kappa_power() {
 fn test_duchon_aniso_collocation_uses_metric_weights() {
     let centers = array![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
     let eta = vec![2.0_f64.ln(), -2.0_f64.ln()];
-    let ops = build_duchon_collocation_operator_matrices(
+    let ops = build_duchon_collocation_operator_matriceswithworkspace(
+        centers.view(),
         centers.view(),
         None,
         Some(1.0),
@@ -4294,8 +3957,10 @@ fn test_duchon_aniso_collocation_uses_metric_weights() {
         Some(&eta),
         None,
         2,
+        None,
+        &mut BasisWorkspace::default(),
     )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "anisotropic Duchon collocation", e));
+    .expect("anisotropic Duchon collocation");
 
     let mut workspace = BasisWorkspace::default();
     let z = kernel_constraint_nullspace(
@@ -4303,7 +3968,7 @@ fn test_duchon_aniso_collocation_uses_metric_weights() {
         DuchonNullspaceOrder::Linear,
         &mut workspace.cache,
     )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "kernel constraint nullspace", e));
+    .expect("kernel constraint nullspace");
     let p_order = duchon_p_from_nullspace_order(DuchonNullspaceOrder::Linear);
     let s_order = 2usize;
     let dim = 2usize;
@@ -4342,7 +4007,7 @@ fn test_duchon_aniso_collocation_uses_metric_weights() {
                     dim,
                     Some(&coeffs),
                 )
-                .unwrap_or_else(|e| panic!("{} failed: {:?}", "radial triplet", e));
+                .expect("radial triplet");
                 let lap = if r > 1e-10 {
                     let q = phi_r / r;
                     let t = (phi_rr - q) / (r * r);
@@ -4388,12 +4053,11 @@ fn test_matern_center_sum_tozero_produces_kernel_transform() {
         length_scale: MaternLengthScale::fixed(0.7),
         nu: MaternNu::FiveHalves,
         include_intercept: false,
-        double_penalty: false,
         identifiability: MaternIdentifiability::CenterSumToZero,
         aniso_log_scales: None,
     };
     let out = build_matern_basis(data.view(), &spec)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "Matérn basis should build", e));
+        .expect("Matérn basis should build");
     assert_eq!(out.design.nrows(), data.nrows());
     assert_eq!(out.design.ncols(), centers.nrows() - 1);
     assert_eq!(out.active_penalties[0].matrix.nrows(), out.design.ncols());
@@ -4406,7 +4070,7 @@ fn test_matern_center_sum_tozero_produces_kernel_transform() {
         panic!("expected Matérn metadata");
     };
     let z = identifiability_transform
-        .unwrap_or_else(|| panic!("{} failed", "sum-to-zero should store transform"));
+        .expect("sum-to-zero should store transform");
     assert_eq!(z.nrows(), centers.nrows());
     assert_eq!(z.ncols(), centers.nrows() - 1);
     let ones = Array1::<f64>::ones(centers.nrows());
@@ -4425,12 +4089,11 @@ fn test_matern_operator_penalties_follow_rkhs_smoothness() {
             length_scale: MaternLengthScale::fixed(0.4),
             nu,
             include_intercept: false,
-            double_penalty: false,
             identifiability: MaternIdentifiability::None,
             aniso_log_scales: None,
         };
         build_matern_basis(data.view(), &spec)
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "Matérn basis should build", e))
+            .expect("Matérn basis should build")
             .active_penalties
             .into_iter()
             .map(|active| active.info.source)
@@ -4490,20 +4153,14 @@ fn test_matern_overspecified_centers_yield_full_rank_basis() {
         length_scale: MaternLengthScale::fixed(3.0),
         nu: MaternNu::FiveHalves,
         include_intercept: false,
-        double_penalty: false,
         identifiability: MaternIdentifiability::None,
         aniso_log_scales: None,
     };
     let out = build_matern_basis(data.view(), &spec)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "Matérn basis should build", e));
+        .expect("Matérn basis should build");
     let dense = out.design.to_dense();
     let realized_cols = dense.ncols();
-    let rrqr = rrqr_with_permutation(&dense).unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "RRQR on the realized design should succeed", e
-        )
-    });
+    let rrqr = rrqr_with_permutation(&dense).expect("RRQR on the realized design should succeed");
     // The realized basis must be full column rank: no leftover collinear
     // columns for the identifiability audit to FATAL on.
     assert_eq!(
@@ -4530,67 +4187,14 @@ fn test_matern_include_intercept_keeps_single_unpenalized_dimension() {
         length_scale: MaternLengthScale::fixed(1.1),
         nu: MaternNu::ThreeHalves,
         include_intercept: true,
-        double_penalty: false,
         identifiability: MaternIdentifiability::CenterSumToZero,
         aniso_log_scales: None,
     };
     let out = build_matern_basis(data.view(), &spec)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "Matérn basis should build", e));
+        .expect("Matérn basis should build");
     // (k-1) constrained kernel cols + explicit intercept.
     assert_eq!(out.design.ncols(), centers.nrows());
     assert_eq!(out.active_penalties.len(), 3);
-}
-
-#[test]
-fn test_matern_double_penalty_omits_structurally_absent_nullspace_block_without_intercept() {
-    let data = array![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [0.4, 0.7]];
-    let centers = array![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
-    let spec = MaternBasisSpec {
-        periodic: None,
-        center_strategy: CenterStrategy::UserProvided(centers),
-        length_scale: MaternLengthScale::fixed(1.1),
-        nu: MaternNu::ThreeHalves,
-        include_intercept: false,
-        double_penalty: true,
-        identifiability: MaternIdentifiability::CenterSumToZero,
-        aniso_log_scales: None,
-    };
-    let out = build_matern_basis(data.view(), &spec)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "Matérn basis should build", e));
-    assert_eq!(out.active_penalties.len(), 1);
-    assert!(out.dropped_penalties.is_empty());
-    assert!(matches!(
-        out.active_penalties[0].info.source,
-        PenaltySource::Primary
-    ));
-}
-
-#[test]
-fn test_matern_double_penalty_keeps_intercept_shrinkage_block() {
-    let data = array![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [0.4, 0.7]];
-    let centers = array![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
-    let spec = MaternBasisSpec {
-        periodic: None,
-        center_strategy: CenterStrategy::UserProvided(centers),
-        length_scale: MaternLengthScale::fixed(1.1),
-        nu: MaternNu::ThreeHalves,
-        include_intercept: true,
-        double_penalty: true,
-        identifiability: MaternIdentifiability::CenterSumToZero,
-        aniso_log_scales: None,
-    };
-    let out = build_matern_basis(data.view(), &spec)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "Matérn basis should build", e));
-    assert_eq!(out.active_penalties.len(), 2);
-    assert!(out.dropped_penalties.is_empty());
-    assert!(matches!(
-        out.active_penalties[0].info.source,
-        PenaltySource::Primary
-    ));
-    assert!(matches!(
-        out.active_penalties[1].info.source,
-        PenaltySource::DoublePenaltyNullspace
-    ));
 }
 
 /// #1090: a FrozenTransform Matérn build replays a fit whose centers and
@@ -4607,7 +4211,7 @@ fn matern_frozen_transform_skips_rank_reduction_on_degenerate_cloud() {
     let centers = array![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
     let z =
         matern_identifiability_transform(centers.view(), &MaternIdentifiability::CenterSumToZero)
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "transform builds", e))
+            .expect("transform builds")
             .expect("center sum-to-zero yields a transform");
     let transform_rows = z.nrows();
     assert_eq!(
@@ -4621,7 +4225,6 @@ fn matern_frozen_transform_skips_rank_reduction_on_degenerate_cloud() {
         length_scale: MaternLengthScale::fixed(1.1),
         nu: MaternNu::ThreeHalves,
         include_intercept: false,
-        double_penalty: false,
         identifiability: MaternIdentifiability::FrozenTransform {
             transform: z.clone(),
         },
@@ -4639,12 +4242,7 @@ fn matern_frozen_transform_skips_rank_reduction_on_degenerate_cloud() {
         data[[i, 0]] = 0.5 + 1e-6 * t;
         data[[i, 1]] = 0.5 + 1e-6 * t;
     }
-    let out = build_matern_basis(data.view(), &spec).unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "frozen Matérn must replay on a degenerate cloud without re-reducing centers", e
-        )
-    });
+    let out = build_matern_basis(data.view(), &spec).expect("frozen Matérn must replay on a degenerate cloud without re-reducing centers");
     // The realized design width matches the frozen transform's column space,
     // not some re-reduced count.
     assert_eq!(
@@ -4687,7 +4285,6 @@ fn matern_cold_zero_rank_cloud_fails_loudly() {
         length_scale: MaternLengthScale::fixed(1.0e-3),
         nu: MaternNu::FiveHalves,
         include_intercept: false,
-        double_penalty: false,
         identifiability: MaternIdentifiability::None,
         aniso_log_scales: None,
     };
@@ -4729,7 +4326,7 @@ fn test_duchon_operator_psi_derivatives_fd_dim1() {
         None,
         &mut workspace,
     )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "plus ops", e));
+    .expect("plus ops");
     let ops_minus = build_duchon_collocation_operator_matriceswithworkspace(
         centers.view(),
         centers.view(),
@@ -4743,7 +4340,7 @@ fn test_duchon_operator_psi_derivatives_fd_dim1() {
         None,
         &mut workspace,
     )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "minus ops", e));
+    .expect("minus ops");
     let fd_d0 = (&ops_plus.d0 - &ops_minus.d0) / (2.0 * eps);
     let fd_d1 = (&ops_plus.d1 - &ops_minus.d1) / (2.0 * eps);
     let fd_d2 = (&ops_plus.d2 - &ops_minus.d2) / (2.0 * eps);
@@ -4778,7 +4375,7 @@ fn test_duchon_operator_psi_derivatives_fd_dim1() {
     let coeffs = duchon_partial_fraction_coeffs(p_order, s_order, 1.0 / length_scale);
     let z_kernel =
         kernel_constraint_nullspace(centers.view(), nullspace_order, &mut workspace.cache)
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "z kernel", e));
+            .expect("z kernel");
     let p = centers.nrows();
     let kernel_cols = z_kernel.ncols();
     let value_and_psi = |r: f64| {
@@ -4901,7 +4498,7 @@ fn test_duchon_raw_gram_psi_derivative_fd_dim1() {
         None,
         &mut workspace,
     )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "base ops", e));
+    .expect("base ops");
     let eps: f64 = 1e-5;
     let ls_plus = 1.0 / (1.0 * eps.exp());
     let ls_minus = 1.0 / (1.0 * (-eps).exp());
@@ -4918,7 +4515,7 @@ fn test_duchon_raw_gram_psi_derivative_fd_dim1() {
         None,
         &mut workspace,
     )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "plus ops", e));
+    .expect("plus ops");
     let ops_minus = build_duchon_collocation_operator_matriceswithworkspace(
         centers.view(),
         centers.view(),
@@ -4932,7 +4529,7 @@ fn test_duchon_raw_gram_psi_derivative_fd_dim1() {
         None,
         &mut workspace,
     )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "minus ops", e));
+    .expect("minus ops");
 
     let s0_raw_base = symmetrize(&fast_ata(&ops_base.d0));
     let s1_raw_base = symmetrize(&fast_ata(&ops_base.d1));
@@ -5201,7 +4798,7 @@ fn test_duchonspectral_scaling_matches_implementation() {
         k_dim,
         Some(&coeffs_1),
     )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "scaled phi_1", e));
+    .expect("scaled phi_1");
     let phi_2 = duchon_matern_kernel_general_from_distance(
         r,
         Some(length_scale_2),
@@ -5210,11 +4807,11 @@ fn test_duchonspectral_scaling_matches_implementation() {
         k_dim,
         Some(&coeffs_2),
     )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "phi_2", e));
+    .expect("phi_2");
     let jets_1 = duchon_radial_jets(scaled_r, length_scale_1, p_order, s_order, k_dim, &coeffs_1)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "jets_1", e));
+        .expect("jets_1");
     let jets_2 = duchon_radial_jets(r, length_scale_2, p_order, s_order, k_dim, &coeffs_2)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "jets_2", e));
+        .expect("jets_2");
 
     let phi_scale = scale.powf(delta);
     let op_scale = scale.powf(delta + 2.0);
@@ -5243,7 +4840,7 @@ fn test_duchonspectral_scaling_matches_implementation() {
     assert!((jets_2.lap - op_scale * jets_1.lap).abs() < 1e-8);
 
     let core = duchon_radial_core_value_jet(r, length_scale_2, p_order, s_order, k_dim, &coeffs_2)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "radial core", e));
+        .expect("radial core");
     let (phi_psi, phi_psi_psi) = duchon_direction_derivatives(
         DuchonPsiDirection::Global,
         core.value,
@@ -5270,7 +4867,7 @@ fn test_duchon_collision_operator_limits_matchphi_rr_identities() {
 
     let (phi_rr, phi_rr_psi, phi_rr_psi_psi) =
         duchonphi_rr_collision_psi_triplet(length_scale, p_order, s_order, k_dim, &coeffs)
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "collision phi_rr", e));
+            .expect("collision phi_rr");
 
     let eps = 2e-5_f64;
     let ls_plus = 1.0 / (kappa * eps.exp());
@@ -5279,10 +4876,10 @@ fn test_duchon_collision_operator_limits_matchphi_rr_identities() {
     let coeffs_minus = duchon_partial_fraction_coeffs(p_order, s_order, 1.0 / ls_minus);
     let (phi_rr_plus, _, _) =
         duchonphi_rr_collision_psi_triplet(ls_plus, p_order, s_order, k_dim, &coeffs_plus)
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "plus collision phi_rr", e));
+            .expect("plus collision phi_rr");
     let (phi_rr_minus, _, _) =
         duchonphi_rr_collision_psi_triplet(ls_minus, p_order, s_order, k_dim, &coeffs_minus)
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "minus collision phi_rr", e));
+            .expect("minus collision phi_rr");
     let phi_rr_psi_fd = (phi_rr_plus - phi_rr_minus) / (2.0 * eps);
     let phi_rr_psi_psi_fd = (phi_rr_plus - 2.0 * phi_rr + phi_rr_minus) / (eps * eps);
     assert!((phi_rr_psi - phi_rr_psi_fd).abs() < 1e-6);
@@ -5304,14 +4901,14 @@ fn test_duchon_collision_phi_rr_log_kappa_derivatives_even_log_branch_matchfd() 
     let coeffs = duchon_partial_fraction_coeffs(p_order, s_order, kappa);
     let (phi_rr, phi_rr_psi, phi_rr_psi_psi) =
         duchonphi_rr_collision_psi_triplet(length_scale, p_order, s_order, k_dim, &coeffs)
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "collision phi_rr triplet", e));
+            .expect("collision phi_rr triplet");
 
     let eps = 2.0e-5_f64;
     let at = |psi_step: f64| -> f64 {
         let ls = 1.0 / (kappa * psi_step.exp());
         let coeffs_step = duchon_partial_fraction_coeffs(p_order, s_order, 1.0 / ls);
         duchonphi_rr_collision_psi_triplet(ls, p_order, s_order, k_dim, &coeffs_step)
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "collision phi_rr at perturbed kappa", e))
+            .expect("collision phi_rr at perturbed kappa")
             .0
     };
     let plus = at(eps);
@@ -5339,12 +4936,12 @@ fn test_duchon_radial_jets_use_collision_limits_at_origin() {
     let length_scale = 0.85;
     let coeffs = duchon_partial_fraction_coeffs(p_order, s_order, 1.0 / length_scale);
     let jets = duchon_radial_jets(0.0, length_scale, p_order, s_order, k_dim, &coeffs)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "jets at origin", e));
+        .expect("jets at origin");
     let (phi_rr, _, _) =
         duchonphi_rr_collision_psi_triplet(length_scale, p_order, s_order, k_dim, &coeffs)
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "collision phi_rr", e));
+            .expect("collision phi_rr");
     let t_collision = duchon_phi_rrrr_collision(length_scale, p_order, s_order, k_dim, &coeffs)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "collision phi''''", e))
+        .expect("collision phi''''")
         / 3.0;
 
     assert!(jets.phi_r.abs() < 1e-12);
@@ -5367,10 +4964,10 @@ fn test_duchon_radial_jets_use_lower_order_collision_limits_at_origin() {
     let length_scale = 0.85;
     let coeffs = duchon_partial_fraction_coeffs(p_order, s_order, 1.0 / length_scale);
     let jets = duchon_radial_jets(0.0, length_scale, p_order, s_order, k_dim, &coeffs)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "jets at origin", e));
+        .expect("jets at origin");
     let (phi_rr, _, _) =
         duchonphi_rr_collision_psi_triplet(length_scale, p_order, s_order, k_dim, &coeffs)
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "collision phi_rr", e));
+            .expect("collision phi_rr");
 
     assert!(jets.phi_r.abs() < 1e-12);
     assert!((jets.q - phi_rr).abs() < 1e-12);
@@ -5390,7 +4987,7 @@ fn test_duchon_radial_jets_t_equals_phi_rr_minus_q_over_r2() {
 
     for &r in &[0.01, 0.1, 0.5, 1.0, 2.0] {
         let jets = duchon_radial_jets(r, length_scale, p_order, s_order, k_dim, &coeffs)
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "jets", e));
+            .expect("jets");
         let t_expected = (jets.phi_rr - jets.q) / (r * r);
         let rel = if t_expected.abs() > 1e-15 {
             ((jets.t - t_expected) / t_expected).abs()

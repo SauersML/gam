@@ -3,19 +3,14 @@
 //! Shape constraints are admitted only for open, untransformed B-spline
 //! control coefficients.  In that chart, non-negative first control-point
 //! differences certify monotonicity on every knot span, while non-decreasing
-//! Greville-scaled control-polygon slopes certify convexity.  The smooth
-//! builder realizes those cones with an invertible coefficient transform and
-//! coordinate lower bounds; no sampled evaluation grid is involved.
+//! Greville-scaled control-polygon slopes certify convexity. A shaped smooth is
+//! the same basis with the same penalties as the free one, held to those rows
+//! `A β ≥ 0`; no sampled evaluation grid is involved.
 //!
 //! A term's request is a [`ShapeSpec`]: either one conjunction of atomic
 //! shapes for a 1-D smooth (`shape=[monotone_increasing, concave]`), or one
 //! conjunction per margin of a `te()` tensor product
-//! (`shape=[monotone_increasing, none]`). A single 1-D atom keeps the exact
-//! box reparameterization; every other request is realized as the exact
-//! linear cone `A β ≥ 0` through the general inequality path. This module is
-//! the single source of truth for the shape grammar: the formula DSL, the
-//! `smooths={...}` override descriptors and the Python `constraints=` rewrite
-//! all parse through [`parse_shape_expr`] / [`resolve_shape_spec`].
+//! (`shape=[monotone_increasing, none]`). [`parse_shape_spec`] reads both.
 
 use super::{
     ShapeConstraint, SmoothBasisSpec, SmoothTermSpec, TensorBSplineIdentifiability,
@@ -24,6 +19,7 @@ use super::{
 use crate::basis::{
     BSplineBasisSpec, BSplineIdentifiability, BSplineKnotSpec, BasisError, BasisMetadata, OneDimensionalBoundary,
 };
+use crate::inference::formula_dsl::{option_entries, option_list};
 use gam_problem::LinearInequalityConstraints;
 use ndarray::{Array1, Array2, ArrayView1, s};
 use serde::{Deserialize, Serialize};
@@ -34,8 +30,10 @@ use std::fmt;
 /// At most one monotone direction and one curvature direction can be held, so
 /// the contradictory pairs (increasing with decreasing, convex with concave)
 /// are unrepresentable: [`ShapeSet::insert`] rejects them with an explanation
-/// of the degenerate function class they would force.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// of the degenerate function class they would force. It is saved as its list of
+/// atoms, so a saved model cannot hold them either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(try_from = "Vec<ShapeConstraint>", into = "Vec<ShapeConstraint>")]
 pub struct ShapeSet {
     monotone: Option<ShapeConstraint>,
     curvature: Option<ShapeConstraint>,
@@ -104,21 +102,23 @@ impl ShapeSet {
             _ => None,
         }
     }
+}
 
-    pub fn monotone(&self) -> Option<ShapeConstraint> {
-        self.monotone
-    }
+impl TryFrom<Vec<ShapeConstraint>> for ShapeSet {
+    type Error = String;
 
-    pub fn curvature(&self) -> Option<ShapeConstraint> {
-        self.curvature
-    }
-
-    fn from_atoms(atoms: &[ShapeConstraint]) -> Result<Self, String> {
+    fn try_from(atoms: Vec<ShapeConstraint>) -> Result<Self, String> {
         let mut set = Self::default();
-        for &atom in atoms {
+        for atom in atoms {
             set.insert(atom)?;
         }
         Ok(set)
+    }
+}
+
+impl From<ShapeSet> for Vec<ShapeConstraint> {
+    fn from(set: ShapeSet) -> Self {
+        set.atoms().collect()
     }
 }
 
@@ -140,12 +140,7 @@ impl fmt::Display for ShapeSet {
 ///   wrapper) by a conjunction of atoms.
 /// * [`ShapeSpec::PerMargin`] constrains a `te()` tensor product along each
 ///   margin in margin order; an empty entry leaves that margin free.
-///
-/// Persisted payloads written before per-margin and multi-atom shapes existed
-/// store a bare [`ShapeConstraint`] variant name, and a spec with at most one
-/// atom still serializes that way.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(try_from = "ShapeSpecRepr", into = "ShapeSpecRepr")]
 pub enum ShapeSpec {
     #[default]
     None,
@@ -178,8 +173,7 @@ impl ShapeSpec {
         }
     }
 
-    /// The atom of a 1-D spec holding exactly one; this is the only request
-    /// realized by the box reparameterization.
+    /// The atom of a 1-D spec holding exactly one.
     pub fn single_atom(&self) -> Option<ShapeConstraint> {
         match self {
             Self::Joint(set) => set.single_atom(),
@@ -220,304 +214,66 @@ impl fmt::Display for ShapeSpec {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(untagged)]
-enum ShapeSpecRepr {
-    Atom(ShapeConstraint),
-    Joint {
-        joint: Vec<ShapeConstraint>,
-    },
-    PerMargin {
-        per_margin: Vec<Vec<ShapeConstraint>>,
-    },
-}
-
-impl TryFrom<ShapeSpecRepr> for ShapeSpec {
-    type Error = String;
-
-    fn try_from(repr: ShapeSpecRepr) -> Result<Self, String> {
-        Ok(match repr {
-            ShapeSpecRepr::Atom(atom) => atom.into(),
-            ShapeSpecRepr::Joint { joint } => Self::from_joint(ShapeSet::from_atoms(&joint)?),
-            ShapeSpecRepr::PerMargin { per_margin } => Self::from_margins(
-                per_margin
-                    .iter()
-                    .map(|atoms| ShapeSet::from_atoms(atoms))
-                    .collect::<Result<_, _>>()?,
-            ),
-        })
-    }
-}
-
-impl From<ShapeSpec> for ShapeSpecRepr {
-    fn from(spec: ShapeSpec) -> Self {
-        match spec {
-            ShapeSpec::None => Self::Atom(ShapeConstraint::None),
-            ShapeSpec::Joint(set) => match set.single_atom() {
-                Some(atom) => Self::Atom(atom),
-                None if set.is_empty() => Self::Atom(ShapeConstraint::None),
-                None => Self::Joint {
-                    joint: set.atoms().collect(),
-                },
-            },
-            ShapeSpec::PerMargin(margins) => Self::PerMargin {
-                per_margin: margins.iter().map(|set| set.atoms().collect()).collect(),
-            },
-        }
-    }
-}
-
-/// Context-free syntax tree of a `shape=` value: an atom or a (possibly
-/// nested) list. Its meaning depends on the term it is attached to and is
-/// assigned by [`resolve_shape_spec`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ShapeExpr {
-    Atom(ShapeConstraint),
-    List(Vec<ShapeExpr>),
-}
-
-impl fmt::Display for ShapeExpr {
-    /// Canonical DSL text, round-tripping through [`parse_shape_expr`].
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Atom(atom) => f.write_str(atom.dsl_str()),
-            Self::List(items) => {
-                let parts: Vec<String> = items.iter().map(ToString::to_string).collect();
-                write!(f, "[{}]", parts.join(", "))
-            }
-        }
-    }
-}
-
-impl ShapeExpr {
-    /// True when the expression requests nothing anywhere.
-    pub fn is_none(&self) -> bool {
-        match self {
-            Self::Atom(atom) => *atom == ShapeConstraint::None,
-            Self::List(items) => items.iter().all(Self::is_none),
-        }
-    }
-}
-
-/// Parse the text of a `shape=` value into its syntax tree.
-///
-/// Lists may be written `[a, b]`, `c(a, b)` or `(a, b)` and nest (one entry
-/// per `te()` margin, each entry itself a conjunction). Atoms are the
-/// spellings accepted by [`super::parse_shape_constraint`], optionally quoted.
-pub fn parse_shape_expr(raw: &str) -> Result<ShapeExpr, String> {
-    let chars: Vec<char> = raw.chars().collect();
-    let mut pos = 0usize;
-    let expr = parse_shape_expr_at(&chars, &mut pos, raw)?;
-    skip_shape_whitespace(&chars, &mut pos);
-    if pos != chars.len() {
-        return Err(format!(
-            "invalid shape constraint {raw:?}: unexpected {:?} after the shape value",
-            chars[pos..].iter().collect::<String>()
-        ));
-    }
-    Ok(expr)
-}
-
-fn skip_shape_whitespace(chars: &[char], pos: &mut usize) {
-    while *pos < chars.len() && chars[*pos].is_whitespace() {
-        *pos += 1;
-    }
-}
-
-fn closing_shape_bracket(open: char) -> char {
-    if open == '[' { ']' } else { ')' }
-}
-
-fn parse_shape_expr_at(chars: &[char], pos: &mut usize, raw: &str) -> Result<ShapeExpr, String> {
-    skip_shape_whitespace(chars, pos);
-    let Some(&first) = chars.get(*pos) else {
-        return Ok(ShapeExpr::Atom(ShapeConstraint::None));
-    };
-    // `c(` opens an R-style vector exactly like `(`.
-    let list_open = match first {
-        '[' | '(' => Some(first),
-        'c' if {
-            let mut q = *pos + 1;
-            skip_shape_whitespace(chars, &mut q);
-            chars.get(q) == Some(&'(')
-        } =>
-        {
-            *pos += 1;
-            skip_shape_whitespace(chars, pos);
-            Some('(')
-        }
-        _ => None,
-    };
-    if let Some(open) = list_open {
-        *pos += 1;
-        let close = closing_shape_bracket(open);
-        let mut items = Vec::new();
-        skip_shape_whitespace(chars, pos);
-        if chars.get(*pos) == Some(&close) {
-            *pos += 1;
-            return Ok(ShapeExpr::List(items));
-        }
-        loop {
-            items.push(parse_shape_expr_at(chars, pos, raw)?);
-            skip_shape_whitespace(chars, pos);
-            match chars.get(*pos) {
-                Some(',') => *pos += 1,
-                Some(&c) if c == close => {
-                    *pos += 1;
-                    return Ok(ShapeExpr::List(items));
-                }
-                Some(&c) => {
-                    return Err(format!(
-                        "invalid shape constraint {raw:?}: expected ',' or '{close}' but found '{c}'"
-                    ));
-                }
-                None => {
-                    return Err(format!(
-                        "invalid shape constraint {raw:?}: unclosed '{open}'"
-                    ));
-                }
-            }
-        }
-    }
-    let token = if first == '"' || first == '\'' {
-        *pos += 1;
-        let start = *pos;
-        while *pos < chars.len() && chars[*pos] != first {
-            *pos += 1;
-        }
-        if *pos == chars.len() {
-            return Err(format!(
-                "invalid shape constraint {raw:?}: unterminated quote"
-            ));
-        }
-        let token: String = chars[start..*pos].iter().collect();
-        *pos += 1;
-        token
-    } else {
-        let start = *pos;
-        while *pos < chars.len()
-            && (chars[*pos].is_ascii_alphanumeric() || chars[*pos] == '_' || chars[*pos] == '-')
-        {
-            *pos += 1;
-        }
-        if start == *pos {
-            return Err(format!(
-                "invalid shape constraint {raw:?}: unexpected '{first}'"
-            ));
-        }
-        chars[start..*pos].iter().collect()
-    };
-    super::parse_shape_constraint(&token).map(ShapeExpr::Atom)
-}
-
-/// Syntax tree of a JSON `shape_constraint` descriptor value: a string (in
-/// the DSL grammar), `null`, or a (nested) array of those.
-pub fn shape_expr_from_json(value: &serde_json::Value) -> Result<ShapeExpr, String> {
-    match value {
-        serde_json::Value::Null => Ok(ShapeExpr::Atom(ShapeConstraint::None)),
-        serde_json::Value::String(raw) => parse_shape_expr(raw),
-        serde_json::Value::Array(items) => items
-            .iter()
-            .map(shape_expr_from_json)
-            .collect::<Result<_, _>>()
-            .map(ShapeExpr::List),
-        other => Err(format!(
-            "shape constraint must be a string, null or a list of those, got {other}"
-        )),
-    }
-}
-
 /// Number of tensor margins a `shape=` list addresses for `basis`, looking
 /// through `by=` wrappers; `None` for a 1-D (or non-tensor) smooth.
 pub fn shape_tensor_margin_count(basis: &SmoothBasisSpec) -> Option<usize> {
     match basis {
         SmoothBasisSpec::TensorBSpline { spec, .. } => Some(spec.marginalspecs.len()),
         SmoothBasisSpec::ByVariable { inner, .. } => shape_tensor_margin_count(inner),
-        SmoothBasisSpec::BySmooth { smooth, .. } => shape_tensor_margin_count(smooth),
         _ => None,
     }
 }
 
-fn conjunction_from_expr(expr: &ShapeExpr, set: &mut ShapeSet, where_: &str) -> Result<(), String> {
-    match expr {
-        ShapeExpr::Atom(atom) => set.insert(*atom).map_err(|e| format!("{where_}: {e}")),
-        ShapeExpr::List(items) => {
-            for item in items {
-                match item {
-                    ShapeExpr::Atom(atom) => {
-                        set.insert(*atom).map_err(|e| format!("{where_}: {e}"))?;
-                    }
-                    ShapeExpr::List(_) => {
-                        return Err(format!(
-                            "{where_}: shape list {expr} nests too deeply; a conjunction is a flat \
-                             list of shapes such as [monotone_increasing, concave], and nested \
-                             lists (one entry per margin) are only meaningful on te() tensor \
-                             smooths"
-                        ));
-                    }
-                }
-            }
-            Ok(())
+/// The shapes of one curve: a name, or a list of names that hold together.
+fn parse_shape_set(raw: &str) -> Result<ShapeSet, String> {
+    let mut set = ShapeSet::default();
+    for name in option_entries(raw) {
+        if option_list(name).is_some() {
+            return Err(format!(
+                "shape {raw} is a list of lists, which only te() takes, with one entry per margin; \
+                 several shapes of one curve are a flat list such as \
+                 [monotone_increasing, concave]"
+            ));
         }
+        set.insert(super::parse_shape_constraint(name)?)?;
     }
+    Ok(set)
 }
 
-/// Assign meaning to a parsed `shape=` value in the context of its term.
-///
-/// For a 1-D smooth (`tensor_margins == None`) the value is one conjunction:
-/// an atom or a flat list of atoms. For a `te()` product over `d` margins it
-/// must be `none` or a list of exactly `d` entries, entry `j` being an atom or
-/// flat conjunction constraining the surface along margin `j`.
-pub fn resolve_shape_spec(
-    expr: &ShapeExpr,
-    tensor_margins: Option<usize>,
-) -> Result<ShapeSpec, String> {
-    if expr.is_none() {
-        return Ok(ShapeSpec::None);
-    }
-    let Some(margins) = tensor_margins else {
-        let mut set = ShapeSet::default();
-        conjunction_from_expr(expr, &mut set, "shape")?;
-        return Ok(ShapeSpec::from_joint(set));
-    };
-    match expr {
-        ShapeExpr::Atom(atom) => {
-            let example: Vec<&str> = std::iter::once(atom.dsl_str())
-                .chain(std::iter::repeat_n("none", margins.saturating_sub(1)))
-                .collect();
-            Err(format!(
-                "shape={} on a te() tensor smooth over {margins} margins does not say which margin \
-                 it constrains; give one entry per margin in margin order, e.g. shape=[{}]",
-                atom.dsl_str(),
-                example.join(", ")
-            ))
-        }
-        ShapeExpr::List(items) => {
-            if items.len() != margins {
-                return Err(format!(
-                    "shape={expr} on a te() tensor smooth has {} entries but the tensor has \
-                     {margins} margins; give exactly one entry (a shape, a [..] conjunction, or \
-                     none) per margin in margin order",
-                    items.len()
-                ));
-            }
-            let sets = items
-                .iter()
-                .enumerate()
-                .map(|(j, item)| {
-                    let mut set = ShapeSet::default();
-                    conjunction_from_expr(item, &mut set, &format!("shape margin {j}"))?;
-                    Ok(set)
-                })
-                .collect::<Result<Vec<_>, String>>()?;
-            Ok(ShapeSpec::from_margins(sets))
-        }
-    }
-}
-
-/// [`parse_shape_expr`] followed by [`resolve_shape_spec`].
+/// Read a `shape=` value for a smooth of one variable, or for a `te()` over
+/// `tensor_margins` margins, which takes one entry per margin.
 pub fn parse_shape_spec(raw: &str, tensor_margins: Option<usize>) -> Result<ShapeSpec, String> {
-    resolve_shape_spec(&parse_shape_expr(raw)?, tensor_margins)
+    let Some(margins) = tensor_margins else {
+        return Ok(ShapeSpec::from_joint(parse_shape_set(raw)?));
+    };
+    let Some(entries) = option_list(raw) else {
+        let set = parse_shape_set(raw)?;
+        if set.is_empty() {
+            return Ok(ShapeSpec::None);
+        }
+        let mut example = vec!["none".to_string(); margins];
+        example[0] = set.to_string();
+        return Err(format!(
+            "shape={set} does not say which of the {margins} margins it constrains; give one entry per \
+             margin, in their order, such as shape=[{}]",
+            example.join(", ")
+        ));
+    };
+    if entries.len() != margins {
+        return Err(format!(
+            "shape={raw} has {} entries for {margins} margins; give a shape, a list of shapes or none \
+             for each margin, in their order",
+            entries.len()
+        ));
+    }
+    let sets = entries
+        .iter()
+        .enumerate()
+        .map(|(margin, entry)| {
+            parse_shape_set(entry).map_err(|error| format!("shape of margin {margin}: {error}"))
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(ShapeSpec::from_margins(sets))
 }
 
 /// Why a raw B-spline marginal chart cannot carry the exact coefficient cone,
@@ -582,7 +338,7 @@ pub(super) fn validate_shape_request(term: &SmoothTermSpec) -> Result<(), BasisE
         )))
     };
     match (&term.basis, shape) {
-        (SmoothBasisSpec::ByVariable { .. } | SmoothBasisSpec::BySmooth { .. }, _) => Ok(()),
+        (SmoothBasisSpec::ByVariable { .. }, _) => Ok(()),
         (SmoothBasisSpec::BSpline1D { spec, .. }, ShapeSpec::Joint(_)) => {
             match open_bspline_chart_obstruction(spec) {
                 Some(why) => fail(why.to_string()),
@@ -671,17 +427,6 @@ fn validate_tensor_shape_request(
     Ok(())
 }
 
-/// How a validated shape request is realized on a built local term.
-pub(super) enum ShapeRealization {
-    Unconstrained,
-    /// Single 1-D atom, built directly in its cone chart
-    /// ([`bspline_shape_cone_chart`]): coordinate lower bounds in the term's
-    /// local coefficients.
-    Box(Array1<f64>),
-    /// Exact cone `A β ≥ 0` in the term's local coefficient chart.
-    Linear(LinearInequalityConstraints),
-}
-
 /// Map raw-coefficient cone rows through a realized identifiability chart
 /// `β_raw = Z γ` and row-normalize them.
 ///
@@ -708,37 +453,19 @@ fn cone_rows_in_chart(
     normalize_constraint_rows(raw.a.dot(z), raw.b).map_err(|err| err.to_string())
 }
 
-pub(super) fn plan_shape_realization(
+/// The rows `A β ≥ 0` that hold `term` to its shape, in the coefficient chart it was built in.
+/// `None` for a term without a shape, or one whose basis satisfies it anyway (an affine basis is
+/// both convex and concave).
+pub(super) fn shape_constraint_rows(
     term: &SmoothTermSpec,
     metadata: &BasisMetadata,
     p_local: usize,
-) -> Result<ShapeRealization, BasisError> {
-    let fail = |why: &str| -> Result<ShapeRealization, BasisError> {
-        Err(BasisError::InvalidInput(format!(
-            "shape={} on term '{}' {why}",
-            term.shape, term.name
-        )))
+) -> Result<Option<LinearInequalityConstraints>, BasisError> {
+    let fail = |why: &str| {
+        BasisError::InvalidInput(format!("shape={} on term '{}' {why}", term.shape, term.name))
     };
-    if term.shape.is_none() {
-        return Ok(ShapeRealization::Unconstrained);
-    }
-    if let Some(atom) = term.shape.single_atom() {
-        let chart = match metadata {
-            BasisMetadata::BSpline1D {
-                identifiability_transform: Some(chart),
-                ..
-            } if chart.ncols() == p_local => chart,
-            _ => return fail(&format!("did not realize its {p_local}-column cone chart")),
-        };
-        return Ok(
-            match shape_lower_bounds_local(atom, p_local, shape_chart_keeps_level(chart)) {
-                Some(bounds) => ShapeRealization::Box(bounds),
-                // An affine chart satisfies any curvature request vacuously.
-                None => ShapeRealization::Unconstrained,
-            },
-        );
-    }
-    let constraints = match (&term.shape, metadata) {
+    let (raw, chart) = match (&term.shape, metadata) {
+        (ShapeSpec::None, _) => return Ok(None),
         (
             ShapeSpec::Joint(set),
             BasisMetadata::BSpline1D {
@@ -748,15 +475,12 @@ pub(super) fn plan_shape_realization(
                 identifiability_transform,
                 ..
             },
-        ) => match bspline_shape_set_linear_constraints(knots.view(), *degree, *set)? {
-            Some(raw) => match cone_rows_in_chart(raw, identifiability_transform.as_ref()) {
-                Ok(rows) => Some(rows),
-                Err(why) => return fail(&why),
-            },
-            None => None,
-        },
+        ) => (
+            bspline_shape_set_linear_constraints(knots.view(), *degree, *set)?,
+            identifiability_transform,
+        ),
         (ShapeSpec::Joint(_), _) => {
-            return fail("requires realized open B-spline knot and degree metadata");
+            return Err(fail("requires realized open B-spline knot and degree metadata"));
         }
         (
             ShapeSpec::PerMargin(margins),
@@ -769,38 +493,29 @@ pub(super) fn plan_shape_realization(
                 ..
             },
         ) => {
-            if knots.len() != margins.len() || degrees.len() != margins.len() {
-                return fail("does not match the realized tensor margin count");
-            }
             let knot_valued: Vec<bool> = (0..margins.len())
                 .map(|j| {
                     is_cr.get(j).copied().unwrap_or(false)
                         || periods.get(j).copied().flatten().is_some()
                 })
                 .collect();
-            match tensor_bspline_shape_linear_constraints(knots, degrees, &knot_valued, margins)? {
-                Some(raw) => match cone_rows_in_chart(raw, identifiability_transform.as_ref()) {
-                    Ok(rows) => Some(rows),
-                    Err(why) => return fail(&why),
-                },
-                None => None,
-            }
+            (
+                tensor_bspline_shape_linear_constraints(knots, degrees, &knot_valued, margins)?,
+                identifiability_transform,
+            )
         }
         (ShapeSpec::PerMargin(_), _) => {
-            return fail("requires realized tensor B-spline metadata");
+            return Err(fail("requires realized tensor B-spline metadata"));
         }
-        (ShapeSpec::None, _) => return Ok(ShapeRealization::Unconstrained),
     };
-    match constraints {
-        Some(c) if c.a.nrows() > 0 => {
-            if c.a.ncols() != p_local {
-                return fail("produced a cone whose width does not match the term's coefficients");
-            }
-            Ok(ShapeRealization::Linear(c))
-        }
-        // An affine chart satisfies any curvature request vacuously.
-        _ => Ok(ShapeRealization::Unconstrained),
+    let Some(raw) = raw.filter(|rows| rows.a.nrows() > 0) else {
+        return Ok(None);
+    };
+    let rows = cone_rows_in_chart(raw, chart.as_ref()).map_err(|why| fail(&why))?;
+    if rows.a.ncols() != p_local {
+        return Err(fail("produced a cone whose width does not match the term's coefficients"));
     }
+    Ok(Some(rows))
 }
 
 fn normalize_constraint_rows(
@@ -811,7 +526,7 @@ fn normalize_constraint_rows(
         let norm = row.iter().map(|value| value * value).sum::<f64>().sqrt();
         if !norm.is_finite() || norm <= 0.0 || *rhs != 0.0 {
             return Err(BasisError::InvalidInput(
-                "shape-constraint row has no finite direction in the identified tensor chart"
+                "shape-constraint row has no finite direction in the term's coefficient chart"
                     .to_string(),
             ));
         }
@@ -834,37 +549,28 @@ pub fn bspline_shape_set_linear_constraints(
     degree: usize,
     set: ShapeSet,
 ) -> Result<Option<LinearInequalityConstraints>, BasisError> {
-    let monotone = match set.monotone() {
-        Some(atom) => bspline_shape_linear_constraints(knots, degree, atom)?,
-        None => None,
+    let rows = |atom: Option<ShapeConstraint>| match atom {
+        Some(atom) => bspline_shape_linear_constraints(knots, degree, atom),
+        None => Ok(None),
     };
-    let curvature = match set.curvature() {
-        Some(atom) => bspline_shape_linear_constraints(knots, degree, atom)?,
-        None => None,
+    let (monotone, curvature) = match (rows(set.monotone)?, rows(set.curvature)?) {
+        (Some(monotone), Some(curvature)) => (monotone, curvature),
+        (monotone, curvature) => return Ok(monotone.or(curvature)),
     };
-    let (Some(monotone), Some(curvature), Some((_, monotone_sign)), Some((_, curvature_sign))) = (
-        monotone.clone(),
-        curvature.clone(),
-        set.monotone().and_then(shape_order_and_sign),
-        set.curvature().and_then(shape_order_and_sign),
-    ) else {
-        return Ok(monotone.or(curvature));
-    };
-    if curvature.a.nrows() == 0 || monotone.a.nrows() == 0 {
-        return merge_linear_constraints_global(Some(monotone), Some(curvature));
-    }
-    // Increasing+convex and decreasing+concave are pinned by the first
-    // control; the mixed pairs by the last.
-    let binding = if monotone_sign == curvature_sign {
-        0
-    } else {
-        monotone.a.nrows() - 1
+    // The first control binds when the slopes move away from zero, the last when they move to it.
+    let binding = match (set.monotone, set.curvature) {
+        (Some(ShapeConstraint::MonotoneIncreasing), Some(ShapeConstraint::Convex))
+        | (Some(ShapeConstraint::MonotoneDecreasing), Some(ShapeConstraint::Concave)) => 0,
+        _ => monotone.a.nrows() - 1,
     };
     let extreme = LinearInequalityConstraints {
         a: monotone.a.slice(s![binding..binding + 1, ..]).to_owned(),
         b: monotone.b.slice(s![binding..binding + 1]).to_owned(),
     };
-    merge_linear_constraints_global(Some(extreme), Some(curvature))
+    Ok(LinearInequalityConstraints::embed_blocks(
+        curvature.a.ncols(),
+        [(0, &extreme), (0, &curvature)],
+    ))
 }
 
 /// Exact per-margin cone of a tensor-product B-spline in raw (unidentified)
@@ -919,7 +625,7 @@ pub fn tensor_bspline_shape_linear_constraints(
         })
         .collect::<Result<Vec<usize>, _>>()?;
     let total: usize = widths.iter().product();
-    let mut blocks = Vec::<Array2<f64>>::new();
+    let mut blocks = Vec::<LinearInequalityConstraints>::new();
     for (j, set) in margins.iter().enumerate() {
         if set.is_empty() {
             continue;
@@ -958,61 +664,12 @@ pub fn tensor_bspline_shape_linear_constraints(
                 }
             }
         }
-        blocks.push(block);
+        blocks.push(LinearInequalityConstraints { b: Array1::zeros(block.nrows()), a: block });
     }
-    if blocks.is_empty() {
-        return Ok(None);
-    }
-    let rows: usize = blocks.iter().map(Array2::nrows).sum();
-    let mut a = Array2::<f64>::zeros((rows, total));
-    let mut offset = 0usize;
-    for block in blocks {
-        let m = block.nrows();
-        a.slice_mut(s![offset..offset + m, ..]).assign(&block);
-        offset += m;
-    }
-    Ok(Some(LinearInequalityConstraints {
-        a,
-        b: Array1::zeros(rows),
-    }))
+    Ok(LinearInequalityConstraints::embed_blocks(total, blocks.iter().map(|block| (0, block))))
 }
 
-/// Replicate a term-local shape realization over the level blocks of a
-/// factor `by=` smooth: coordinate bounds tile, cone rows go block-diagonal,
-/// so every level's curve carries the full constraint independently.
-pub(super) fn replicate_shape_constraints_over_levels(
-    lower_bounds: Option<&Array1<f64>>,
-    linear: Option<&LinearInequalityConstraints>,
-    block_width: usize,
-    levels: usize,
-) -> (Option<Array1<f64>>, Option<LinearInequalityConstraints>) {
-    let bounds = lower_bounds.map(|lb| {
-        let mut tiled = Array1::<f64>::from_elem(block_width * levels, f64::NEG_INFINITY);
-        for level in 0..levels {
-            tiled
-                .slice_mut(s![level * block_width..(level + 1) * block_width])
-                .assign(lb);
-        }
-        tiled
-    });
-    let rows = linear.map(|c| {
-        let m = c.a.nrows();
-        let mut a = Array2::<f64>::zeros((m * levels, block_width * levels));
-        let mut b = Array1::<f64>::zeros(m * levels);
-        for level in 0..levels {
-            a.slice_mut(s![
-                level * m..(level + 1) * m,
-                level * block_width..(level + 1) * block_width
-            ])
-            .assign(&c.a);
-            b.slice_mut(s![level * m..(level + 1) * m]).assign(&c.b);
-        }
-        LinearInequalityConstraints { a, b }
-    });
-    (bounds, rows)
-}
-
-pub(super) fn shape_order_and_sign(shape: ShapeConstraint) -> Option<(usize, f64)> {
+fn shape_order_and_sign(shape: ShapeConstraint) -> Option<(usize, f64)> {
     match shape {
         ShapeConstraint::None => None,
         ShapeConstraint::MonotoneIncreasing => Some((1, 1.0)),
@@ -1020,83 +677,6 @@ pub(super) fn shape_order_and_sign(shape: ShapeConstraint) -> Option<(usize, f64
         ShapeConstraint::Convex => Some((2, 1.0)),
         ShapeConstraint::Concave => Some((2, -1.0)),
     }
-}
-
-/// Coordinate lower bounds of the shape chart built by
-/// `bspline_shape_cone_chart`. The chart's leading coordinates are the free
-/// affine ones — level then (for curvature) slope — and every later coordinate
-/// is a cone coordinate `δ_j ≥ 0`. A centred chart has no level coordinate, so
-/// one fewer leading coordinate is free.
-pub fn shape_lower_bounds_local(
-    shape: ShapeConstraint,
-    dim: usize,
-    level_in_chart: bool,
-) -> Option<Array1<f64>> {
-    let (order, _) = shape_order_and_sign(shape)?;
-    let free = if level_in_chart { order } else { order - 1 };
-    if dim <= free {
-        return None;
-    }
-    let mut lb = Array1::<f64>::from_elem(dim, f64::NEG_INFINITY);
-    for j in free..dim {
-        lb[j] = 0.0;
-    }
-    Some(lb)
-}
-
-/// Whether a realized raw→shape chart kept the level coordinate. The centred
-/// chart drops exactly that one column; every other chart is square.
-pub fn shape_chart_keeps_level(chart: &Array2<f64>) -> bool {
-    chart.ncols() == chart.nrows()
-}
-
-/// Raw-coefficient chart `β = C δ` realizing the exact shape cone of an open
-/// B-spline as coordinate bounds on `δ` (see [`shape_lower_bounds_local`]).
-///
-/// The square box transform `T` (cumulative sums for monotone, knot-scaled
-/// derivative controls for convex/concave) has the constant `T[:, 0] = ±1` as
-/// its first column. A clamped B-spline basis is a partition of unity, so that
-/// column reproduces the model intercept exactly. When the smooth is centred
-/// (`raw_column_means = Some(B̄)`, the weighted column means of the raw basis
-/// on the fitting rows) the level column is dropped and every remaining column
-/// is centred, `C = T₁ − 1 (T₁ᵀ B̄)ᵀ`, so `Σ_i w_i f(x_i) = 0` for every `δ`.
-/// Subtracting a constant from every control point leaves all control-point
-/// differences unchanged, so the cone `δ ≥ 0` still certifies the shape
-/// exactly; centring is a linear chart, not a penalty or an affine offset.
-/// `raw_column_means = None` keeps the level column (square `C = T`).
-pub(super) fn bspline_shape_cone_chart(
-    shape: ShapeConstraint,
-    knots: ArrayView1<'_, f64>,
-    degree: usize,
-    raw_column_means: Option<ArrayView1<'_, f64>>,
-) -> Result<Array2<f64>, BasisError> {
-    let Some((order, sign)) = shape_order_and_sign(shape) else {
-        return Err(BasisError::InvalidInput(
-            "shape cone chart requires a non-None shape constraint".to_string(),
-        ));
-    };
-    let spans = bspline_first_derivative_control_spans(knots, degree)?;
-    let p = spans.len() + 1;
-    let t = if order == 2 {
-        super::coefficient_transforms::convex_derivative_control_transform_matrix(&spans, sign)?
-    } else {
-        super::coefficient_transforms::cumulative_sum_transform_matrix(p, order, sign)
-    };
-    let Some(means) = raw_column_means else {
-        return Ok(t);
-    };
-    if means.len() != p {
-        return Err(BasisError::DimensionMismatch(format!(
-            "shape cone chart received {} raw column means for a {p}-column basis",
-            means.len()
-        )));
-    }
-    let mut chart = t.slice(s![.., 1..]).to_owned();
-    let centre = chart.t().dot(&means);
-    for mut row in chart.rows_mut() {
-        row -= &centre;
-    }
-    Ok(chart)
 }
 
 /// First-derivative control denominators for an open B-spline basis.
@@ -1211,75 +791,7 @@ pub fn bspline_shape_linear_constraints(
         }
     }
 
-    for mut row in a.rows_mut() {
-        let norm = row.iter().map(|value| value * value).sum::<f64>().sqrt();
-        if !norm.is_finite() || norm <= 0.0 {
-            return Err(BasisError::InvalidInput(
-                "shape-constraint row has no finite direction".to_string(),
-            ));
-        }
-        row.mapv_inplace(|value| value / norm);
-    }
-
-    Ok(Some(LinearInequalityConstraints {
-        b: Array1::zeros(row_count),
-        a,
-    }))
-}
-
-pub fn linear_constraints_from_lower_bounds_global(
-    lower_bounds: &Array1<f64>,
-) -> Option<LinearInequalityConstraints> {
-    LinearInequalityConstraints::from_per_coordinate_lower_bounds(lower_bounds)
-}
-
-pub fn merge_linear_constraints_global(
-    first: Option<LinearInequalityConstraints>,
-    second: Option<LinearInequalityConstraints>,
-) -> Result<Option<LinearInequalityConstraints>, BasisError> {
-    match (first, second) {
-        (None, None) => Ok(None),
-        (Some(c), None) | (None, Some(c)) => {
-            if c.a.nrows() != c.b.len() {
-                return Err(BasisError::DimensionMismatch(format!(
-                    "linear constraint has {} rows but {} right-hand-side values",
-                    c.a.nrows(),
-                    c.b.len()
-                )));
-            }
-            Ok(Some(c))
-        }
-        (Some(a), Some(b)) => {
-            if a.a.ncols() != b.a.ncols() {
-                return Err(BasisError::DimensionMismatch(format!(
-                    "cannot merge linear constraints with {} and {} columns",
-                    a.a.ncols(),
-                    b.a.ncols()
-                )));
-            }
-            if a.a.nrows() != a.b.len() || b.a.nrows() != b.b.len() {
-                return Err(BasisError::DimensionMismatch(format!(
-                    "cannot merge linear constraints with row/RHS shapes {}x{}/{} and {}x{}/{}",
-                    a.a.nrows(),
-                    a.a.ncols(),
-                    a.b.len(),
-                    b.a.nrows(),
-                    b.a.ncols(),
-                    b.b.len()
-                )));
-            }
-            let m1 = a.a.nrows();
-            let m2 = b.a.nrows();
-            let p = a.a.ncols();
-            let mut mat = Array2::<f64>::zeros((m1 + m2, p));
-            mat.slice_mut(s![0..m1, ..]).assign(&a.a);
-            mat.slice_mut(s![m1..(m1 + m2), ..]).assign(&b.a);
-            let mut rhs = Array1::<f64>::zeros(m1 + m2);
-            rhs.slice_mut(s![0..m1]).assign(&a.b);
-            rhs.slice_mut(s![m1..(m1 + m2)]).assign(&b.b);
-            Ok(Some(LinearInequalityConstraints { a: mat, b: rhs }))
-        }
-    }
+    normalize_constraint_rows(a, Array1::zeros(row_count)).map(Some)
 }
 
 #[cfg(test)]
@@ -1350,55 +862,27 @@ mod exact_bspline_shape_tests {
         }
     }
 
+    /// Centring moves every control point by one amount, which no row sees: the rows mapped
+    /// through a sum-to-zero chart hold exactly the centred functions of the shape.
     #[test]
-    fn centred_cone_chart_drops_level_keeps_cone_and_sums_to_zero() {
-        let knots = array![0.0, 0.0, 0.0, 0.0, 0.08, 0.37, 0.62, 1.0, 1.0, 1.0, 1.0];
+    fn rows_in_a_centred_chart_hold_the_same_functions() {
+        let knots = irregular_cubic_knots();
         let p = knots.len() - 4;
-        // Positive, non-uniform column means that sum to one, like the weighted
-        // means of a partition-of-unity basis.
-        let raw_means = Array1::from_iter((0..p).map(|j| 1.0 + j as f64 * 0.3));
-        let raw_means = &raw_means / raw_means.sum();
-        for shape in [
-            ShapeConstraint::MonotoneIncreasing,
-            ShapeConstraint::MonotoneDecreasing,
-            ShapeConstraint::Convex,
-            ShapeConstraint::Concave,
-        ] {
-            let (order, _) = shape_order_and_sign(shape).unwrap();
-            let square = bspline_shape_cone_chart(shape, knots.view(), 3, None).unwrap();
-            let centred =
-                bspline_shape_cone_chart(shape, knots.view(), 3, Some(raw_means.view())).unwrap();
-            assert_eq!(square.dim(), (p, p));
-            assert_eq!(centred.dim(), (p, p - 1));
-            assert!(shape_chart_keeps_level(&square));
-            assert!(!shape_chart_keeps_level(&centred));
-            // The square chart's level column is the constant the intercept carries.
-            let level = square.column(0);
-            assert!(level.iter().all(|v| (v.abs() - 1.0).abs() == 0.0));
-            // Every centred column integrates to zero against the column means.
-            let centre = centred.t().dot(&raw_means);
-            assert!(centre.iter().all(|v| v.abs() <= 64.0 * f64::EPSILON));
-            // Centring shifts every control point equally, so the exact cone
-            // rows see the centred chart exactly as the square chart without
-            // its level column: `δ ≥ 0` still certifies the shape.
-            let cone = bspline_shape_linear_constraints(knots.view(), 3, shape)
-                .unwrap()
-                .unwrap();
-            let on_centred = cone.a.dot(&centred);
-            let on_square = cone.a.dot(&square.slice(s![.., 1..]));
-            for (a, b) in on_centred.iter().zip(on_square.iter()) {
-                assert!((a - b).abs() <= 64.0 * f64::EPSILON);
+        let means = Array1::from_iter((0..p).map(|j| 1.0 + j as f64 * 0.3));
+        let means = &means / means.sum();
+        // `e_j − mean_j·1` for all but the last coefficient: a basis of the centred functions.
+        let chart = Array2::from_shape_fn((p, p - 1), |(i, j)| f64::from(i == j) - means[j]);
+        assert!(means.dot(&chart).iter().all(|v| v.abs() <= 8.0 * f64::EPSILON));
+        for shape in [ShapeConstraint::MonotoneIncreasing, ShapeConstraint::Concave] {
+            let raw = bspline_shape_linear_constraints(knots.view(), 3, shape).unwrap().unwrap();
+            let rows = cone_rows_in_chart(raw.clone(), Some(&chart)).unwrap();
+            for seed in 0..20 {
+                let gamma = Array1::from_iter((0..p - 1).map(|j| ((seed * 7 + j * j) as f64).sin()));
+                let (local, direct) = (rows.a.dot(&gamma), raw.a.dot(&chart.dot(&gamma)));
+                for (local, direct) in local.iter().zip(&direct) {
+                    assert_eq!(*local > 1e-12, *direct > 1e-12, "{shape:?}: {local} vs {direct}");
+                }
             }
-            // The free coordinates lose the level; the rest stay in the cone.
-            let lb = shape_lower_bounds_local(shape, p - 1, false).unwrap();
-            let free = lb.iter().take_while(|v| v.is_infinite()).count();
-            assert_eq!(free, order - 1);
-            assert!(lb.iter().skip(free).all(|&v| v == 0.0));
-            let lb_square = shape_lower_bounds_local(shape, p, true).unwrap();
-            assert_eq!(
-                lb_square.iter().take_while(|v| v.is_infinite()).count(),
-                order
-            );
         }
     }
 
@@ -1411,7 +895,6 @@ mod exact_bspline_shape_tests {
                 .unwrap();
             assert_eq!(constraints.a.dim(), (0, 2));
             assert!(constraints.b.is_empty());
-            assert!(shape_lower_bounds_local(shape, 2, true).is_none());
         }
     }
 
@@ -1424,19 +907,6 @@ mod exact_bspline_shape_tests {
         assert!(err.to_string().contains("must be finite and positive"));
     }
 
-    #[test]
-    fn incompatible_constraint_blocks_are_errors_not_dropped_cones() {
-        let left = LinearInequalityConstraints {
-            a: Array2::eye(2),
-            b: Array1::zeros(2),
-        };
-        let right = LinearInequalityConstraints {
-            a: Array2::eye(3),
-            b: Array1::zeros(3),
-        };
-        let err = merge_linear_constraints_global(Some(left), Some(right)).unwrap_err();
-        assert!(err.to_string().contains("cannot merge linear constraints"));
-    }
 }
 
 #[cfg(test)]
@@ -1449,7 +919,7 @@ mod shape_spec_tests {
     }
 
     fn set(atoms: &[ShapeConstraint]) -> ShapeSet {
-        ShapeSet::from_atoms(atoms).unwrap()
+        ShapeSet::try_from(atoms.to_vec()).unwrap()
     }
 
     /// `kron(left, right)` with `left` outermost, the row-major tensor layout.
@@ -1467,41 +937,35 @@ mod shape_spec_tests {
     }
 
     #[test]
-    fn dsl_lists_parse_in_every_spelling_and_round_trip() {
+    fn shape_lists_parse_and_round_trip() {
         use ShapeConstraint::{Concave, Convex, MonotoneIncreasing};
-        let expected = ShapeExpr::List(vec![
-            ShapeExpr::Atom(MonotoneIncreasing),
-            ShapeExpr::Atom(Concave),
-        ]);
+        let both = ShapeSpec::Joint(set(&[MonotoneIncreasing, Concave]));
         for raw in [
             "[monotone_increasing, concave]",
-            "c('increasing', \"concave\")",
-            "(mono_inc,ccv)",
-            " [ Monotone-Increasing , concave ] ",
+            "c('monotone_increasing', \"concave\")",
+            "(monotone_increasing,concave)",
+            " [ Monotone_Increasing , concave ] ",
         ] {
-            assert_eq!(parse_shape_expr(raw).unwrap(), expected, "{raw}");
+            assert_eq!(parse_shape_spec(raw, None).unwrap(), both, "{raw}");
         }
-        let nested = parse_shape_expr("[[increasing, concave], none]").unwrap();
-        assert_eq!(
-            parse_shape_expr(&nested.to_string()).unwrap(),
-            nested,
-            "canonical text must re-parse to the same tree"
-        );
-        assert_eq!(parse_shape_expr("convex").unwrap(), ShapeExpr::Atom(Convex));
+        assert_eq!(parse_shape_spec("convex", None).unwrap(), Convex);
+        let nested = parse_shape_spec("[[monotone_increasing, concave], none]", Some(2)).unwrap();
+        assert_eq!(parse_shape_spec(&nested.to_string(), Some(2)).unwrap(), nested);
         for bad in [
-            "[increasing",
-            "[increasing concave]",
-            "increasing]",
+            "",
+            "[monotone_increasing",
+            "[monotone_increasing concave]",
+            "monotone_increasing]",
             "'convex",
             "[,]",
+            "[convex,]",
         ] {
-            assert!(parse_shape_expr(bad).is_err(), "{bad} must be rejected");
+            assert!(parse_shape_spec(bad, None).is_err(), "{bad} must be rejected");
         }
-        let json = serde_json::json!([["monotone_increasing", "concave"], null]);
-        assert_eq!(
-            shape_expr_from_json(&json).unwrap().to_string(),
-            nested.to_string()
-        );
+        for (removed, canonical) in crate::removed_spellings::SHAPES {
+            let error = parse_shape_spec(removed, None).unwrap_err();
+            assert!(error.contains(&format!("use `{canonical}`")), "{removed}: {error}");
+        }
     }
 
     #[test]
@@ -1520,7 +984,7 @@ mod shape_spec_tests {
             ShapeSpec::None
         );
 
-        let err = parse_shape_spec("[increasing, decreasing]", None).unwrap_err();
+        let err = parse_shape_spec("[monotone_increasing, monotone_decreasing]", None).unwrap_err();
         assert!(
             err.contains("contradictory") && err.contains("constant"),
             "{err}"
@@ -1530,15 +994,15 @@ mod shape_spec_tests {
             err.contains("contradictory") && err.contains("affine"),
             "{err}"
         );
-        let err = parse_shape_spec("[[increasing], none]", None).unwrap_err();
-        assert!(err.contains("te() tensor"), "{err}");
+        let err = parse_shape_spec("[[monotone_increasing], none]", None).unwrap_err();
+        assert!(err.contains("only te()"), "{err}");
     }
 
     #[test]
     fn tensor_shapes_need_one_entry_per_margin() {
         use ShapeConstraint::{Convex, MonotoneDecreasing, MonotoneIncreasing};
         let spec =
-            parse_shape_spec("[monotone_increasing, [decreasing, convex]]", Some(2)).unwrap();
+            parse_shape_spec("[monotone_increasing, [monotone_decreasing, convex]]", Some(2)).unwrap();
         assert_eq!(
             spec,
             ShapeSpec::PerMargin(vec![
@@ -1549,7 +1013,7 @@ mod shape_spec_tests {
         assert_eq!(parse_shape_spec("none", Some(2)).unwrap(), ShapeSpec::None);
         let err = parse_shape_spec("monotone_increasing", Some(2)).unwrap_err();
         assert!(err.contains("shape=[monotone_increasing, none]"), "{err}");
-        let err = parse_shape_spec("[increasing, none, none]", Some(2)).unwrap_err();
+        let err = parse_shape_spec("[monotone_increasing, none, none]", Some(2)).unwrap_err();
         assert!(
             err.contains("3 entries") && err.contains("2 margins"),
             "{err}"
@@ -1559,25 +1023,18 @@ mod shape_spec_tests {
     }
 
     #[test]
-    fn persisted_shape_keeps_the_legacy_atom_encoding() {
-        use ShapeConstraint::{Concave, Convex, MonotoneDecreasing, MonotoneIncreasing};
-        let legacy: ShapeSpec = serde_json::from_str("\"MonotoneIncreasing\"").unwrap();
-        assert_eq!(legacy, MonotoneIncreasing);
-        assert_eq!(
-            serde_json::to_string(&legacy).unwrap(),
-            "\"MonotoneIncreasing\""
-        );
-        assert_eq!(serde_json::to_string(&ShapeSpec::None).unwrap(), "\"None\"");
+    fn a_saved_shape_reads_back_and_cannot_contradict_itself() {
+        use ShapeConstraint::{Concave, Convex, MonotoneDecreasing};
         for spec in [
+            ShapeSpec::None,
             ShapeSpec::Joint(set(&[MonotoneDecreasing, Convex])),
             ShapeSpec::PerMargin(vec![set(&[]), set(&[Concave])]),
         ] {
             let text = serde_json::to_string(&spec).unwrap();
-            let back: ShapeSpec = serde_json::from_str(&text).unwrap();
-            assert_eq!(back, spec, "{text}");
+            assert_eq!(serde_json::from_str::<ShapeSpec>(&text).unwrap(), spec, "{text}");
         }
-        let err = serde_json::from_str::<ShapeSpec>("{\"joint\":[\"Convex\",\"Concave\"]}");
-        assert!(err.is_err(), "a contradictory payload must not deserialize");
+        let error = serde_json::from_str::<ShapeSpec>("{\"Joint\":[\"Convex\",\"Concave\"]}");
+        assert!(error.unwrap_err().to_string().contains("contradictory"));
     }
 
     /// Controls `d_i` of the first derivative, rebuilt into coefficients
@@ -1607,11 +1064,12 @@ mod shape_spec_tests {
                     .unwrap()
                     .unwrap();
             assert_eq!(reduced.a.dim(), (p - 1, p), "{monotone:?}+{curvature:?}");
-            let full = merge_linear_constraints_global(
-                bspline_shape_linear_constraints(knots.view(), 3, monotone).unwrap(),
-                bspline_shape_linear_constraints(knots.view(), 3, curvature).unwrap(),
+            let [monotone_rows, curvature_rows] = [monotone, curvature]
+                .map(|atom| bspline_shape_linear_constraints(knots.view(), 3, atom).unwrap().unwrap());
+            let full = LinearInequalityConstraints::embed_blocks(
+                p,
+                [(0, &monotone_rows), (0, &curvature_rows)],
             )
-            .unwrap()
             .unwrap();
             // Every reduced row is a row of the full stack, so full ⊆ reduced.
             for row in reduced.a.rows() {
@@ -1657,10 +1115,7 @@ mod shape_spec_tests {
                 })
                 .collect();
             let beta = coefficients_from_derivative_controls(&spans, &wrong);
-            let curvature_cone = bspline_shape_linear_constraints(knots.view(), 3, curvature)
-                .unwrap()
-                .unwrap();
-            assert!(curvature_cone.a.dot(&beta).iter().all(|&v| v >= -1e-12));
+            assert!(curvature_rows.a.dot(&beta).iter().all(|&v| v >= -1e-12));
             assert!(reduced.a.dot(&beta).iter().any(|&v| v < 0.0));
         }
     }
@@ -1750,21 +1205,5 @@ mod shape_spec_tests {
             )
             .is_err()
         );
-    }
-
-    #[test]
-    fn factor_level_replication_is_block_diagonal() {
-        let cone = LinearInequalityConstraints {
-            a: array![[-1.0, 1.0, 0.0], [0.0, -1.0, 1.0]],
-            b: Array1::zeros(2),
-        };
-        let lb = array![f64::NEG_INFINITY, 0.0, 0.0];
-        let (bounds, rows) = replicate_shape_constraints_over_levels(Some(&lb), Some(&cone), 3, 2);
-        let bounds = bounds.unwrap();
-        assert_eq!(bounds.slice(s![..3]), lb);
-        assert_eq!(bounds.slice(s![3..]), lb);
-        let rows = rows.unwrap();
-        assert_eq!(rows.a, kron(&Array2::eye(2), &cone.a));
-        assert_eq!(rows.b, Array1::<f64>::zeros(4));
     }
 }

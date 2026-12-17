@@ -1,6 +1,7 @@
 //! The observed-information weights of the Laplace Hessian.
 
 use super::*;
+use crate::mixture_link::{BernoulliSide, bernoulli_log_jet6_for_inverse_link};
 use ndarray::Zip;
 
 /// Certify and return the exact statistical `(W, dW/deta, d2W/deta2)` surface.
@@ -189,6 +190,26 @@ pub(crate) fn compute_observed_hessian_curvature_arrays_into(
     Ok(())
 }
 
+/// Each row's negative log-likelihood at the linear predictor `eta`, up to the scale the penalized
+/// Hessian leaves out: its derivative, the curvature that Hessian is assembled from, and the
+/// expected curvature.
+pub fn row_likelihood_derivatives(
+    y: ArrayView1<'_, f64>,
+    eta: &Array1<f64>,
+    priorweights: ArrayView1<'_, f64>,
+    likelihood: &GlmLikelihoodSpec,
+) -> Result<[Array1<f64>; 3], EstimationError> {
+    let link = &likelihood.spec.link;
+    let (expected, response) = super::working_rows(y, eta, priorweights, likelihood, link)?;
+    let score = &expected * &(eta - &response);
+    let curvature = if supports_observed_hessian_curvature_for_likelihood(likelihood, link) {
+        compute_observed_hessian_curvature_arrays(likelihood, link, eta, y, priorweights)?.0
+    } else {
+        expected.clone()
+    };
+    Ok([score, curvature, expected])
+}
+
 pub(crate) fn compute_observed_hessian_curvature_arrays(
     likelihood: &GlmLikelihoodSpec,
     inverse_link: &InverseLink,
@@ -229,14 +250,14 @@ pub(crate) fn bernoulli_observed_information_jet(
     phi: f64,
     prior_weight: f64,
 ) -> Result<[f64; 5], EstimationError> {
-    let jet = crate::mixture_link::bernoulli_log_jet6_for_inverse_link(inverse_link, eta)?;
     let mut information = [0.0_f64; 5];
-    for (coefficient, side) in [(y, jet.log_mu), (1.0 - y, jet.log_complement)] {
+    for (coefficient, side) in [(y, BernoulliSide::Success), (1.0 - y, BernoulliSide::Failure)] {
         if coefficient == 0.0 {
             continue;
         }
-        for k in 0..5 {
-            information[k] -= coefficient * side[k + 1];
+        let [_, jet @ ..] = bernoulli_log_jet6_for_inverse_link(inverse_link, eta, side)?;
+        for (total, derivative) in information.iter_mut().zip(jet) {
+            *total -= coefficient * derivative;
         }
     }
     let scale = prior_weight / phi;

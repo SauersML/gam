@@ -83,5 +83,4 @@ shapes only.
 ## How much each term matters
 
 `model.variance_share(data)` splits the variance of the fitted predictor among the
-terms. `model.smooth_significance(data)` tests each smooth; see
-[p-values](pvalues.md).
+terms. `model.summary()` tests each of them; see [p-values](pvalues.md).

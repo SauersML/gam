@@ -77,10 +77,7 @@ fn gaussian_face_fixture() -> (OneBlockGaussianFamily, Vec<ParameterBlockSpec>) 
         nullspace_dims: vec![1],
         initial_log_lambdas: Array1::zeros(1),
         initial_beta: Some(Array1::zeros(P)),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     }];
     (OneBlockGaussianFamily { y }, specs)
 }

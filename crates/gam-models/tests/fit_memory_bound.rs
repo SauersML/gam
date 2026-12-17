@@ -8,12 +8,12 @@
 //! so process-lifetime lazies (the GEMM thread-local workspace, the rayon
 //! registry) sit in the baseline instead of in the first measured fit.
 
+use gam_test_support::rng::TestRng;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use csv::StringRecord;
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
-use gam_linalg::utils::splitmix64;
 use gam_models::fit_orchestration::{FitConfig, FitResult, fit_from_formula};
 
 struct PeakCountingAllocator;
@@ -89,23 +89,13 @@ fn peak_added_bytes<T>(work: impl FnOnce() -> T) -> (T, usize) {
     (output, peak.saturating_sub(baseline))
 }
 
-fn next_unit(state: &mut u64) -> f64 {
-    (splitmix64(state) >> 11) as f64 / (1u64 << 53) as f64
-}
-
-fn next_gauss(state: &mut u64) -> f64 {
-    let u1 = next_unit(state).max(f64::MIN_POSITIVE);
-    let u2 = next_unit(state);
-    (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-}
-
-fn next_poisson(state: &mut u64, mean: f64) -> u64 {
+fn next_poisson(rng: &mut TestRng, mean: f64) -> u64 {
     let threshold = (-mean).exp();
     let mut count = 0;
-    let mut product = next_unit(state);
+    let mut product = rng.unit();
     while product > threshold {
         count += 1;
-        product *= next_unit(state);
+        product *= rng.unit();
     }
     count
 }
@@ -120,14 +110,14 @@ fn dataset(family: &str, n: usize) -> EncodedDataset {
         "poisson" => 0xF11_0000_0000_0002,
         _ => 0xF11_0000_0000_0001,
     };
-    let mut state: u64 = family_seed ^ n as u64;
+    let mut rng = TestRng::new(family_seed ^ n as u64);
     let rows = (0..n)
         .map(|_| {
-            let x = next_unit(&mut state);
+            let x = rng.unit();
             let signal = (std::f64::consts::TAU * x).sin();
             let y = match family {
-                "poisson" => next_poisson(&mut state, (1.0 + signal).exp()) as f64,
-                _ => signal + 0.5 * next_gauss(&mut state),
+                "poisson" => next_poisson(&mut rng, (1.0 + signal).exp()) as f64,
+                _ => signal + 0.5 * rng.normal(),
             };
             StringRecord::from(vec![x.to_string(), y.to_string()])
         })

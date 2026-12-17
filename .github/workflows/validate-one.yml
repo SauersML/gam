@@ -36,8 +36,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           ref: ${{ inputs.evidence_sha || github.sha }}
-          # The root build.rs reads who last edited it, and the package version
-          # counts commits since the release: both need the history.
+          # The package version counts commits since the release.
           fetch-depth: 0
           filter: blob:none
       - uses: actions/setup-python@v5

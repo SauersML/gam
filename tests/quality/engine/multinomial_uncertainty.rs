@@ -5,7 +5,7 @@ use csv::StringRecord;
 use gam::data::EncodedDataset;
 use gam::families::multinomial::{
     MultinomialFitRequest, MultinomialSavedModel, fit_penalized_multinomial_formula,
-    predict_multinomial_formula_with_se,
+    predict_multinomial_formula_with_intervals,
 };
 use gam::{FitConfig, encode_recordswith_inferred_schema, init_parallelism};
 use ndarray::Array2;
@@ -115,19 +115,18 @@ fn multinomial_probability_errors_are_as_large_as_stated() {
     let covered: Vec<f64> = (0..REFITS)
         .map(|_| {
             let model = fit(&draw(&mut rng, 1200), "y ~ x1 + x2");
-            let (fitted, errors) =
-                predict_multinomial_formula_with_se(&model, &at_points).expect("the predictions");
+            let found = predict_multinomial_formula_with_intervals(&model, &at_points, 0.95)
+                .expect("the predictions");
+            assert!(found.declined.iter().all(Option::is_none), "{:?}", found.declined);
             let mut hits = 0;
-            for (point, errors) in errors.into_iter().enumerate() {
-                let errors = errors
-                    .unwrap_or_else(|reason| panic!("no standard error at {point}: {reason}"));
-                for class in 0..3 {
-                    let miss = fitted[[point, class]] - truth[point][class];
-                    hits += usize::from(miss.abs() <= 1.959_964 * errors[class]);
-                    stated += errors[class].powi(2);
-                    made += miss.powi(2);
-                    lean[point][class] += miss / errors[class] / REFITS as f64;
-                }
+            for ((point, class), &error) in found.standard_error.indexed_iter() {
+                let truth = truth[point][class];
+                let band = found.mean_lower[[point, class]]..=found.mean_upper[[point, class]];
+                let miss = found.mean[[point, class]] - truth;
+                hits += usize::from(band.contains(&truth));
+                stated += error.powi(2);
+                made += miss.powi(2);
+                lean[point][class] += miss / error / REFITS as f64;
             }
             hits as f64 / 12.0
         })

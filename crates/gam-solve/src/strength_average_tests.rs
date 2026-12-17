@@ -12,7 +12,6 @@ fn penalty(root: Array2<f64>, first: usize, total_dim: usize) -> CanonicalPenalt
         local: local.into_shared(),
         col_range: first..first + columns,
         total_dim,
-        op: None,
     }
 }
 

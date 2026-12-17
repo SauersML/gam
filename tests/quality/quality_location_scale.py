@@ -80,7 +80,7 @@ def by_group(a: Callable[[np.ndarray], np.ndarray], b: Callable[[np.ndarray], np
 
 CIRCLE = {"x": (0.0, 2 * PI)}
 SQUARE = {"x": (0.0, 1.0), "z": (0.0, 1.0)}
-WRAP = f"s(x, bs='cyclic', period_start=0, period_end={2 * PI!r})"
+WRAP = f"s(x, bs='cyclic', origin=0, period={2 * PI!r})"
 
 CASES = [
     Case(
@@ -174,7 +174,7 @@ REAL = [
     Real("lidar", "lidar.csv", "logratio", "logratio ~ s(range)", "s(range)", ("logratio ~ pb(range)", "~ pb(range)"), ("logratio ~ s(range)", "~ s(range)")),
     Real(
         "nottem", "nottem_monthly_temp.csv", "temp",
-        "temp ~ s(month, bs='cyclic', period_start=0.5, period_end=12.5)", "s(month, bs='cyclic', period_start=0.5, period_end=12.5)",
+        "temp ~ s(month, bs='cyclic', origin=0.5, period=12)", "s(month, bs='cyclic', origin=0.5, period=12)",
         ("temp ~ pbc(month)", "~ pbc(month)"), None,
     ),
 ]

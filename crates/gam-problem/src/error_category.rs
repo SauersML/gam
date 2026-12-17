@@ -62,7 +62,7 @@ impl ErrorCategory {
     /// malformed invocations, so every "fix the request" failure shares one
     /// code. `70` is `EX_SOFTWARE` from `sysexits.h` ("internal software
     /// error"). The remaining categories take the next free small codes.
-    pub const fn exit_code(self) -> i32 {
+    pub const fn exit_code(self) -> u8 {
         match self {
             Self::Formula => 2,
             Self::Data => 3,

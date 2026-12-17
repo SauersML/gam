@@ -63,7 +63,7 @@ CASES: list[tuple[str, dict[str, tuple[float, float]], Truth]] = [
     ("sphere(lat, lon, k=30)", GLOBE, globe),
     ("sphere(lat, lon, k=30, penalty_order=2)", GLOBE, globe),
     ("sphere(lat, lon, method=harmonic, max_degree=4)", GLOBE, globe),
-    ("te(t, x, bc=['periodic', 'natural'], period=[2*pi, None], k=6)", CYLINDER, tube),
+    ("te(t, x, period=[2*pi, None], k=6)", CYLINDER, tube),
     # The default margins cannot follow this surface; the fit has to refine them.
     ("te(x, z)", {"x": (-5.0, 5.0), "z": (-5.0, 5.0)}, lambda d: np.asarray(d.x * np.sin(d.z))),
     ("s(x) + s(z) + ti(x, z)", {"x": (0.0, 1.0), "z": (0.0, 1.0)}, lambda d: np.asarray(np.sin(2 * PI * d.x) + d.z**2 + np.sin(PI * d.x) * np.cos(PI * d.z))),
@@ -174,12 +174,12 @@ def test_anchored_ends_share_a_value(quality: Quality) -> None:
     quality.bar("end_gap", abs(float(ends[0] - ends[1])), most=0.1)
 
 
-@pytest.mark.parametrize("period", ["[2*pi, None]", "[2*pi]"])
-def test_periodic_margin_wraps_data_beyond_one_period(quality: Quality, period: str) -> None:
+@pytest.mark.parametrize("wrap", ["period=[2*pi, None]", "periodic=[0], period=2*pi"])
+def test_periodic_margin_wraps_data_beyond_one_period(quality: Quality, wrap: str) -> None:
     rng = np.random.default_rng(40)
     t, x = rng.uniform(0, 4 * PI, 300), rng.uniform(-1, 1, 300)
     data = pd.DataFrame({"t": t, "x": x, "y": np.cos(t) + 0.3 * x + rng.normal(0, 0.05, 300)})
-    model = gamfit.fit(data, f"y ~ te(t, x, bc=['periodic', 'natural'], period={period}, k=6)")
+    model = gamfit.fit(data, f"y ~ te(t, x, {wrap}, k=6)")
     fitted = predict(model, pd.DataFrame({"t": [PI, 3 * PI], "x": 0.0}))["mean"]
     quality.bar("wrap_gap", abs(float(fitted[0] - fitted[1])), most=1e-4)
     quality.bar("error_at_pi", abs(float(fitted[0]) + 1), most=0.1)

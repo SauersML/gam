@@ -18,9 +18,10 @@
 //! inliner does.
 //!
 //! gam's own test profile keeps that closure out of line, so this fit completes there with or
-//! without the fix; it is the consumer contract, not the discriminating pin. The pin is the
-//! root build.rs rule `scan_for_marginal_slope_tower_seeds`, which refuses a primary tower seeded
-//! anywhere in the module's production code except the out-of-line writer.
+//! without the fix. In the release profile it tells them apart, so a change to
+//! `SurvivalMarginalSlopeFamily::write_primary_tower` or to the `#[inline(never)]` leaf owners
+//! in `marginal_slope_shared.rs` and `pairwise_reduce.rs` is judged there, by the
+//! `Speed Gates` workflow.
 
 use csv::StringRecord;
 use gam_data::encode_recordswith_inferred_schema;
@@ -105,11 +106,6 @@ fn dataset(law: &DeclaredLatentLaw) -> (gam_data::EncodedDataset, usize) {
 
 #[test]
 fn anchored_survival_marginal_slope_fit_runs_on_default_worker_stacks_2967() {
-    drop(
-        gam_problem::laplace_sampler_contract::set_laplace_marginal_corrector(Box::new(
-            gam_inference::hmc_io::HmcIoLaplaceMarginalCorrector,
-        )),
-    );
     #[cfg(target_os = "macos")]
     gam_gpu::configure_global_policy(gam_gpu::GpuPolicy::Off);
 

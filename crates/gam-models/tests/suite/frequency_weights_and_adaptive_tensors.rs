@@ -112,8 +112,8 @@ fn line_times_sine(x0: f64, x1: f64) -> f64 {
 /// `surface`, with a line that says what the fit ended on.
 fn tensor_error(n: usize, seed: u64, surface: fn(f64, f64) -> f64) -> (f64, usize, String) {
     let mut rng = StdRng::seed_from_u64(seed);
-    let ux = Uniform::new(-5.0, 5.0).unwrap();
-    let noise = Normal::new(0.0, TENSOR_NOISE_SD).unwrap();
+    let ux = Uniform::new(-5.0, 5.0).expect("a range");
+    let noise = Normal::new(0.0, TENSOR_NOISE_SD).expect("a noise scale");
     let mut rows = Vec::with_capacity(n);
     let mut truth = Vec::with_capacity(n);
     for _ in 0..n {
@@ -152,7 +152,7 @@ fn tensor_error(n: usize, seed: u64, surface: fn(f64, f64) -> f64) -> (f64, usiz
         "{n} rows, seed {seed}: RMSE {rmse:.4}, width {width}, {:?}, {:?}, advisories {:?}",
         certificate.criterion_error, certificate.stationarity, outcome.inference_notes.advisories
     );
-    println!("{ended_on}");
+    eprintln!("{ended_on}");
     (rmse, width, ended_on)
 }
 

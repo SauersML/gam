@@ -199,7 +199,7 @@ mod linux {
         // #1551: pin the NVRTC virtual arch to the selected device's compute
         // capability. Without it NVRTC defaults below sm_60, where the
         // `atomicAdd(double*, double)` overload is absent — so kernels using
-        // double atomics (the SAE arrow/Schur PCG kernels) fail to compile and
+        // double atomics fail to compile and
         // the device path silently falls back to the CPU (SAE ran at 0% GPU).
         // `arch` is `Option<&'static str>`; `nvrtc_arch()` returns a static
         // `compute_NN` for the device's real capability.

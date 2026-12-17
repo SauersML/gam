@@ -97,7 +97,7 @@ def test_ctm_generate_conditional_mean_increases_with_covariate() -> None:
         _write_csv(train, {"y": y, "x": x})
 
         # `s(x, k=6)` (a modest rank-6 marginal) keeps the CTM transformation
-        # basis well-conditioned for n=1500; the default `smooth(x)` auto-knots
+        # basis well-conditioned for n=1500; the default `s(x)` auto-knots
         # to a rank that blows the joint transformation basis up to ~168 params,
         # which is over-parameterised for this sample and the inner monotone
         # solve correctly refuses to certify a non-converged fit. The generate

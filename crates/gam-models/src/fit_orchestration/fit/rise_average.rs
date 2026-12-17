@@ -308,26 +308,13 @@ impl RiseAverage {
         next: Option<&Array1<f64>>,
     ) -> Result<(WorkingModelSurvival, WorkingModelPirlsResult), EstimationError> {
         let mut held = model.with_rise_held(place.exp(), self.stiffness);
-        let options = gam_solve::pirls::WorkingModelPirlsOptions {
-            max_iterations: SURVIVAL_TRANSFORMATION_PIRLS_MAX_ITERATIONS,
-            convergence_tolerance: SURVIVAL_TRANSFORMATION_PIRLS_CONVERGENCE_TOL,
-            max_step_halving: SURVIVAL_TRANSFORMATION_PIRLS_MAX_STEP_HALVING,
-            firth_bias_reduction: false,
-            coefficient_lower_bounds: Some(self.lower_bounds.clone()),
-            linear_constraints: None,
-            initial_lm_lambda: None,
-        };
+        let options = survival_pirls_options(Some(&self.lower_bounds));
         let mut failure = String::new();
         for from in next.into_iter().chain([&self.start]) {
             let mut start = from.clone();
             start[self.intercept] = 0.0;
             start[self.intercept] = held.stationary_level(&start).unwrap_or(from[self.intercept]);
-            match gam_solve::pirls::runworking_model_pirls(
-                &mut held,
-                gam_problem::Coefficients::new(start),
-                &options,
-                None,
-            ) {
+            match run_survival_pirls(&mut held, start, &options, "survival fit with its total rise held") {
                 Ok(summary) if survival_pirls_status_is_certified(summary.status) => {
                     return Ok((held, summary));
                 }

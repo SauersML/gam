@@ -39,7 +39,9 @@ def _expit(eta: Any) -> Any:
     return 0.5 * (1.0 + np.tanh(0.5 * eta))
 
 
-_INVERSE_LINK = {"gaussian": lambda eta: eta, "poisson": np.exp, "binomial": _expit}
+_INVERSE_LINK = {
+    "gaussian": lambda eta: eta, "poisson": np.exp, "gamma": np.exp, "binomial": _expit
+}
 
 
 def _truth(x: Any) -> Any:
@@ -54,6 +56,8 @@ def _simulate(family: str, seed: int, n: int = 300) -> dict[str, Any]:
         y = eta + 0.5 * rng.standard_normal(n)
     elif family == "poisson":
         y = rng.poisson(np.exp(eta)).astype(float)
+    elif family == "gamma":
+        y = rng.gamma(4.0, np.exp(eta) / 4.0)
     else:
         y = rng.binomial(1, _expit(eta)).astype(float)
     return {"x": x, "y": y}
@@ -115,6 +119,49 @@ def test_eta_standard_error_is_the_covariance_quadratic_form(family: str) -> Non
         )
 
 
+@pytest.mark.parametrize("family", ["gaussian", "poisson", "gamma", "binomial"])
+def test_the_columns_name_what_they_estimate(family: str) -> None:
+    """The predictor at the estimate once stood beside a mean of another estimand (#2785)."""
+    model = gamfit.fit(_simulate(family, seed=10), "y ~ s(x, k=10)", family=family)
+    grid = {"x": np.linspace(0.02, 0.98, 25)}
+    out = _predict(model, grid)
+    unclear = {"linear_predictor", "mean", "std_error", "mean_lower", "mean_upper"}
+    assert unclear.isdisjoint(out)
+    plugin = out["mean_plugin"].astype(float)
+    np.testing.assert_allclose(
+        plugin, _INVERSE_LINK[family](out["linear_predictor_plugin"].astype(float)), rtol=1e-12
+    )
+    # The default prediction is the posterior mean, and only a straight link makes them equal.
+    np.testing.assert_array_equal(model.predict(grid), out["posterior_mean"])
+    gap = np.max(np.abs(out["posterior_mean"].astype(float) - plugin))
+    assert gap == 0.0 if family == "gaussian" else gap > 1e-6
+
+
+def test_an_estimated_scale_gives_an_interval_of_student_t() -> None:
+    model = gamfit.fit(_simulate("gaussian", seed=7, n=60), "y ~ s(x, k=10)", family="gaussian")
+    out = _predict(model, {"x": np.linspace(0.02, 0.98, 25)})
+    half_width = (out["posterior_mean_upper"] - out["posterior_mean"]).astype(float)
+    multiplier = half_width / out["posterior_mean_standard_error"].astype(float)
+    np.testing.assert_allclose(multiplier, multiplier[0], rtol=1e-10)
+    assert 3.0 < model.summary().edf_total < 10.0
+    # The quantiles for 57 and for 50 degrees of freedom. The normal one is 1.959964.
+    assert 2.002465 < multiplier[0] < 2.008559
+
+
+def test_a_conformal_interval_has_the_level_that_was_asked_for() -> None:
+    """Half of the error was once spent, which gave 0.75 for a level of 0.5."""
+    train, new = (_simulate("gaussian", seed=seed, n=n) for seed, n in ((3, 250), (4, 3000)))
+    model = gamfit.fit(train, "y ~ s(x)", family="gaussian")
+    out = model.predict(
+        {"x": new["x"]}, interval="conformal", training_data=train, conformal_level=0.5
+    )
+    lower, upper = (np.asarray(out[f"posterior_mean_{side}"]) for side in ("lower", "upper"))
+    assert np.all(lower <= upper)
+    # Over samples of 250 rows this share has a standard deviation of 0.03.
+    covered = np.mean((lower <= new["y"]) & (new["y"] <= upper))
+    assert abs(covered - 0.5) < 0.1, covered
+
+
 @pytest.mark.parametrize("family", ["poisson", "binomial"])
 def test_response_band_is_the_inverse_link_of_the_eta_quantiles(family: str) -> None:
     model = gamfit.fit(_simulate(family, seed=12), "y ~ s(x, k=10)", family=family)
@@ -127,7 +174,26 @@ def test_response_band_is_the_inverse_link_of_the_eta_quantiles(family: str) -> 
     np.testing.assert_allclose(out["posterior_mean_upper"], link(eta + _Z * sd), rtol=1e-9)
 
 
+# A binomial prediction once ignored the mode (#812).
 @pytest.mark.parametrize("family", ["poisson", "binomial"])
+def test_the_smoothing_correction_widens_the_band_and_leaves_the_point(family: str) -> None:
+    model = gamfit.fit(_simulate(family, seed=14, n=2000), "y ~ s(x)", family=family)
+    grid = {"x": np.linspace(0.05, 0.95, 12)}
+    plain = model.predict(grid, return_type="dict")
+    conditional, corrected = (
+        _predict(model, grid, covariance_mode=mode, observation_interval=mode == "smoothing")
+        for mode in ("conditional", "smoothing")
+    )
+    for out in (conditional, corrected):
+        for name in ("posterior_mean", "linear_predictor_plugin"):
+            np.testing.assert_allclose(out[name], plain[name], rtol=0.0, atol=1e-9)
+    name = "posterior_mean_standard_error"
+    # It is an average over the smoothing parameters, so a single error may shrink.
+    assert np.mean(corrected[name] ** 2) > np.mean(conditional[name] ** 2)
+
+
+# The error was once that of η, which differs by the slope of the link (#1536).
+@pytest.mark.parametrize("family", ["poisson", "gamma", "binomial"])
 def test_posterior_sd_of_mean_is_the_same_integral_as_the_mean(family: str) -> None:
     model = gamfit.fit(_simulate(family, seed=13), "y ~ s(x, k=10)", family=family)
     # Conditional mode: the band and the posterior-mean point integrate one

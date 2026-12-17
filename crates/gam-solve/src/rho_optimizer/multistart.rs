@@ -922,8 +922,7 @@ impl OuterProblem {
     /// pick the winner among the certified runs.
     ///
     /// `run_seed(index, problem, lane)` receives this problem started at that one
-    /// seed (`with_initial_rho`) and without a cache session, which belongs to
-    /// one search, and the memory lane the search runs on. It builds its own
+    /// seed (`with_initial_rho`) and the memory lane the search runs on. It builds its own
     /// objective, runs it (normally through [`OuterProblem::run_certified`]) and
     /// returns the outcome with whatever state the caller needs from the winner.
     /// Only the winner's state is published, or the first seed's when no seed
@@ -999,8 +998,6 @@ impl OuterProblem {
             .filter(|warm_start| warm_start.same_inputs)
         {
             let mut resume = self.clone().with_initial_rho(warm_start.theta.clone());
-            resume.cache_session = None;
-            resume.cache_mirror_sessions.clear();
             resume.resume_only = true;
             let attempt = Self::run_seed_problems(
                 governor,
@@ -1033,14 +1030,12 @@ impl OuterProblem {
         if let Some(warm_start) = joined {
             warm_start.record(gam_problem::custom_family::WarmStartOutcome::JoinedMultistart);
         }
-        // One problem per seed, started there, without the cache session, which belongs
-        // to one search. The joined point's inner mode seeds only its own run.
+        // One problem per seed, started there. The joined point's inner mode seeds
+        // only its own run.
         let problems = seeds
             .iter()
             .map(|seed| {
                 let mut problem = cold.clone().with_initial_rho(seed.clone());
-                problem.cache_session = None;
-                problem.cache_mirror_sessions.clear();
                 problem.warm_start =
                     joined
                         .filter(|warm_start| &warm_start.theta == seed)
@@ -1227,7 +1222,7 @@ fn displaces(incumbent: f64, value: f64) -> bool {
 
 /// Whether an outer search ended at a certified optimum: converged, with a terminal
 /// certificate that certifies.
-fn certified_optimum(result: &OuterResult) -> bool {
+pub(crate) fn certified_optimum(result: &OuterResult) -> bool {
     result.converged()
         && result
             .criterion_certificate

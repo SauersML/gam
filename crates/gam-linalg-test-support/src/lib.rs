@@ -60,7 +60,7 @@ macro_rules! assert_central_difference_array {
     };
 }
 
-use faer::sparse::{SparseColMat, SymbolicSparseColMat};
+use faer::sparse::{SparseColMat, Triplet};
 use gam_linalg::matrix::{DenseDesignMatrix, DenseDesignOperator, DesignMatrix, LinearOperator};
 use gam_runtime::resource::MatrixMaterializationError;
 use ndarray::{Array1, Array2, Axis, s};
@@ -137,30 +137,16 @@ pub fn no_densify_design(dense: Array2<f64>) -> DesignMatrix {
     })))
 }
 
-/// Upper-triangle CSC storage of a dense symmetric matrix, the input shape the
-/// `gam_linalg::sparse_exact` SPD routines read. Every entry `a[r, c]` with
-/// `r ≤ c` and `|a[r, c]| > 0` is kept, rows ascending within each column: the
-/// same storage gam-linalg's crate-private dense→sparse conversion builds at a
-/// zero tolerance.
+/// The upper triangle of a symmetric matrix without its zeros, as the factorizations of
+/// `gam_linalg::sparse_exact` read it.
 pub fn dense_to_upper_csc(matrix: &Array2<f64>) -> SparseColMat<usize, f64> {
-    let (nrows, ncols) = matrix.dim();
-    let row_limit = nrows.min(ncols);
-    let mut col_ptr = Vec::with_capacity(ncols + 1);
-    let mut row_idx = Vec::new();
-    let mut values = Vec::new();
-    col_ptr.push(0);
-    for col in 0..ncols {
-        for row in 0..(col + 1).min(row_limit) {
-            let value = matrix[[row, col]];
-            if value.abs() > 0.0 {
-                row_idx.push(row);
-                values.push(value);
-            }
-        }
-        col_ptr.push(row_idx.len());
-    }
-    let symbolic = SymbolicSparseColMat::<usize>::new_checked(nrows, ncols, col_ptr, None, row_idx);
-    SparseColMat::<usize, f64>::new(symbolic, values)
+    let entries: Vec<_> = matrix
+        .indexed_iter()
+        .filter(|&((row, column), &value)| row <= column && value != 0.0)
+        .map(|((row, column), &value)| Triplet::new(row, column, value))
+        .collect();
+    SparseColMat::try_new_from_triplets(matrix.nrows(), matrix.ncols(), &entries)
+        .expect("a sparse matrix")
 }
 
 /// Integer-grid coefficient-difference Gram `DᵀD`, with `D` the `order`-th

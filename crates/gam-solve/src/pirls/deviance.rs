@@ -544,8 +544,8 @@ fn beta_log_normalizer_from_log_shapes(log_a: f64, log_b: f64, log_phi: f64) -> 
 /// then measured its 1e-12 non-increase guard against that noise, refused
 /// steps that cut the gradient 500-fold, and every beta fit whose precision
 /// refresh reached a large φ was refused at assembly as
-/// `StalledAtValidMinimum` (measured on both `beta_regression_reml_nonfinite`
-/// fixtures at φ ≈ 2.8e5 and 1.5e5).
+/// `StalledAtValidMinimum` (measured at φ ≈ 2.8e5 and 1.5e5 on the two samples of
+/// `a_rising_proportion_is_not_two_separated_classes_499`).
 ///
 /// Writing `δ = a − a_s` (so `b − b_s = −δ`), `lnΓ(a) − lnΓ(a_s)` in Stirling
 /// form is `δ·ln a_s + (a − ½)·ln1p(δ/a_s) − δ + C(a) − C(a_s)`; the same for

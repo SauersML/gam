@@ -54,6 +54,29 @@ fn the_auto_formula_smooths_every_column_the_fit_does_not_use() {
     assert_eq!(formula, "`y value` ~ s(theta, `x, 2`, bs=auto)");
 }
 
+/// A name that is no plain identifier stays one column of the smooth.
+#[test]
+fn a_quoted_column_name_is_one_covariate_of_the_auto_formula() {
+    let headers = ["y value", "theta", "x, 2", "w", "o"].map(str::to_string).to_vec();
+    let records = (0..6)
+        .map(|row| {
+            csv::StringRecord::from(
+                (0..5).map(|column| format!("{}.5", row * (column + 1))).collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    let dataset = encode_recordswith_inferred_schema(headers, records).expect("encode");
+    let config = FitConfig {
+        weight_column: Some("w".to_string()),
+        offset_column: Some("o".to_string()),
+        ..FitConfig::default()
+    };
+    assert_eq!(
+        auto_topology_formula(&dataset, "y value", &config).expect("formula"),
+        "`y value` ~ s(theta, `x, 2`, bs=auto)"
+    );
+}
+
 /// Every ranked candidate's score is the comparable one of its own model's summary. A
 /// candidate that cannot take the term's columns failed when the caller named it, and is
 /// no candidate at all by default.
