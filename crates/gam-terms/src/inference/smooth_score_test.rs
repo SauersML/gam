@@ -22,7 +22,16 @@
 //! neighbour, `λ_o` runs to its rail, and the score then rejects with certainty
 //! (at latent correlation 0.9 the size at the 5% level was about 15%).
 //!
-//! The one exception is a genuine random effect (`group(g)`). Its levels are
+//! Projecting out a direction costs a degree of freedom, and a basis can have nearly as many as
+//! there are rows: 27 columns for one curve left 11 of 40, and a slope of three standard errors
+//! passed for noise. So the roughest bends of another smooth keep the prior of the fit
+//! ([`KeptPrior`]), and a larger basis costs the test nothing. Rough is told by the smooth's one
+//! penalty on shape and not by its fitted strength. Projected out are, from the smoothest on, the
+//! functions it leaves free, as many bends as a basis of the starting size has, and every bend up
+//! to the last that the data determine more than the prior does. What is left of a real curve in
+//! the others is below their noise. A smooth with several such penalties is projected out whole.
+//!
+//! The other exception is a genuine random effect (`group(g)`). Its levels are
 //! draws from the fitted prior, not fixed unknowns, so `β̃_o` keeps that prior
 //! `P` on them and `C` below carries their variance. Projecting them out would
 //! leave no score for any covariate that is constant within a group.
@@ -58,7 +67,8 @@
 //! (`variance_component_lr`).
 //!
 //! When `φ` is estimated, it is judged by the residual of the full model fit
-//! unpenalized, `D′ = min_β ‖z − Xβ‖²_W` on `ν = n⁺ − rank(G)`. That residual is
+//! unpenalized, `D′ = min_β ‖z − Xβ‖²_W` on `ν = n⁺ − rank(G)`. Bends that keep their prior `P` add
+//! `βᵀPβ` to it and their number to `ν`: they are noise of a known covariance. That residual is
 //! `W`-orthogonal to `span(X)`, which holds the score, so `s` and `D′` are
 //! independent and `D′/φ ~ χ²_ν`. The penalized fit's residual has neither
 //! property and makes the test anti-conservative (gam#3832).
@@ -162,6 +172,7 @@ use gam_linalg::faer_ndarray::{FaerEigh, FaerSvd, strict_symmetric_eigh};
 use gam_linalg::matrix::DesignMatrix;
 use ndarray::{Array1, Array2, ArrayView1};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::ops::Range;
 
 use crate::inference::variance_component_lr::{Dispersion, variance_component_p_value};
@@ -195,9 +206,100 @@ pub struct SmoothScoreTestInput<'a> {
     pub coeff_range: Range<usize>,
     pub prior: EffectPrior<'a>,
     pub random_effects: &'a [Range<usize>],
+    /// What the other smooths keep of theirs.
+    pub kept_prior: Option<&'a KeptPrior>,
     /// How precisely the fit knows those priors; `None` takes them as known.
     pub prior_uncertainty: Option<&'a PriorUncertainty>,
     pub scale: ScoreTestScale,
+}
+
+/// Another smooth of the model, whose roughest bends keep their prior; see the module docs.
+#[derive(Debug, Clone)]
+pub struct NeighbourSmooth {
+    pub columns: Range<usize>,
+    /// Its one penalty on shape, at any scale.
+    pub shape: Array2<f64>,
+    /// How many of the bends are projected out in any case.
+    pub projected: usize,
+}
+
+impl NeighbourSmooth {
+    /// A root `R` of the precision `RᵀR` that the bends keep, with a row for each, from the blocks of
+    /// `H` and `G` on the columns.
+    fn kept(&self, h: &Array2<f64>, g: &Array2<f64>) -> Result<Array2<f64>, SmoothScoreTestRefusal> {
+        let spectrum = |matrix: &Array2<f64>| {
+            symmetrized(matrix)
+                .eigh(Side::Lower)
+                .map_err(|_| SmoothScoreTestRefusal::InconsistentFit)
+        };
+        let (values, vectors) = spectrum(h)?;
+        let tolerance = crate::basis::spectral_tolerance(&values);
+        let known: Vec<usize> = (0..values.len()).filter(|&i| values[i] > tolerance).collect();
+        if known.len() <= self.projected {
+            return Ok(Array2::zeros((0, h.nrows())));
+        }
+        // The directions with `VᵀHV = I`, from the smoothest to the roughest. `VᵀGV` is then what the
+        // data hold of each, and the prior holds the rest.
+        let units = values.select(ndarray::Axis(0), &known).mapv(f64::sqrt);
+        let directions = vectors.select(ndarray::Axis(1), &known) / &units;
+        let (bends, turn) = spectrum(&directions.t().dot(&self.shape.dot(&directions)))?;
+        let directions = directions.dot(&turn);
+        let prior = Array2::<f64>::eye(known.len()) - directions.t().dot(&g.dot(&directions));
+        let free = crate::basis::spectral_tolerance(&bends);
+        let free = bends.iter().filter(|&&bend| bend <= free).count();
+        let determined = (0..known.len()).rev().find(|&i| prior[[i, i]] < 0.5).map_or(0, |i| i + 1);
+        let first = determined.max(free + self.projected);
+        if first >= known.len() {
+            return Ok(Array2::zeros((0, h.nrows())));
+        }
+        let (strengths, turn) = spectrum(&prior.slice(ndarray::s![first.., first..]).to_owned())?;
+        let root = turn * &strengths.mapv(|strength| strength.max(0.0).sqrt());
+        Ok(root.t().dot(&directions.slice(ndarray::s![.., first..]).t()).dot(h))
+    }
+}
+
+/// The prior that the smooths beside a tested term keep; see the module docs.
+#[derive(Debug, Clone)]
+pub struct KeptPrior {
+    /// Its precision, over all coefficients of the fit.
+    precision: Array2<f64>,
+    /// The number of bends that have it.
+    bends: usize,
+}
+
+impl KeptPrior {
+    /// `None` where all of them are projected out whole.
+    pub fn beside(
+        term: &Range<usize>,
+        neighbours: &[NeighbourSmooth],
+        penalized_hessian: &Array2<f64>,
+        weighted_gram: &Array2<f64>,
+    ) -> Result<Option<Self>, SmoothScoreTestRefusal> {
+        let size = weighted_gram.nrows();
+        let mut kept = Self { precision: Array2::zeros((size, size)), bends: 0 };
+        for smooth in neighbours {
+            let Range { start, end } = smooth.columns;
+            if start < term.end && term.start < end {
+                continue;
+            }
+            if start > end
+                || end > size
+                || weighted_gram.ncols() != size
+                || penalized_hessian.dim() != (size, size)
+                || smooth.shape.dim() != (end - start, end - start)
+            {
+                return Err(SmoothScoreTestRefusal::InconsistentFit);
+            }
+            let block = ndarray::s![start..end, start..end];
+            let root = smooth.kept(
+                &penalized_hessian.slice(block).to_owned(),
+                &weighted_gram.slice(block).to_owned(),
+            )?;
+            kept.precision.slice_mut(block).assign(&root.t().dot(&root));
+            kept.bends += root.nrows();
+        }
+        Ok((kept.bends > 0).then_some(kept))
+    }
 }
 
 /// How precisely a fit knows the priors of its random effects.
@@ -395,23 +497,52 @@ impl WorkingModel {
         gradient: &Array1<f64>,
         gram: &Array2<f64>,
     ) -> Result<ScoreTestScale, SmoothScoreTestRefusal> {
-        if gram.nrows() != gradient.len() {
+        self.residual_beside(gradient, gram, None)
+    }
+
+    /// The same residual where the neighbours of the tested term keep a prior, with the coefficients
+    /// that `gradient` was taken at. `gram` may be the leading block of the fit's.
+    pub fn residual_beside(
+        &self,
+        gradient: &Array1<f64>,
+        gram: &Array2<f64>,
+        kept: Option<(&KeptPrior, &Array1<f64>)>,
+    ) -> Result<ScoreTestScale, SmoothScoreTestRefusal> {
+        let size = gradient.len();
+        if gram.nrows() != size
+            || kept.is_some_and(|(kept, at)| kept.precision.nrows() < size || at.len() < size)
+        {
             return Err(SmoothScoreTestRefusal::InconsistentFit);
+        }
+        // An exact fit has no noise to estimate, whatever the prior says of its bends.
+        if !(self.weighted_norm > 0.0) {
+            return Err(SmoothScoreTestRefusal::ResidualDfUnavailable);
+        }
+        let (mut squares, mut terms) = (self.weighted_norm, self.rows);
+        let (mut gradient, mut gram) = (Cow::Borrowed(gradient), Cow::Borrowed(gram));
+        if let Some((kept, at)) = kept {
+            let precision = kept.precision.slice(ndarray::s![..size, ..size]);
+            let at = at.slice(ndarray::s![..size]);
+            let pull = precision.dot(&at);
+            squares += at.dot(&pull);
+            terms += kept.bends;
+            *gradient.to_mut() -= &pull;
+            *gram.to_mut() += &precision;
         }
         // `rank(G)` is the column rank of `X`, which no column's units change, so
         // it is decided on the Jacobi-equilibrated Gram: judged against the raw
         // `λ_max(G)`, a calendar-year column beside a spline basis sent the basis's
         // real small directions to the null space (gam#4415). `d` lies in
         // `range(G)`, so `dᵀG⁻d` is the same for every generalized inverse.
-        let inverse = equilibrated_pseudo_inverse(gram).ok_or(SmoothScoreTestRefusal::InconsistentFit)?;
-        let explained = gradient.dot(&inverse.inverse.dot(gradient));
-        let df = self.rows as f64 - inverse.rank as f64;
-        let deviance = self.weighted_norm - explained;
+        let inverse = equilibrated_pseudo_inverse(&gram).ok_or(SmoothScoreTestRefusal::InconsistentFit)?;
+        let explained = gradient.dot(&inverse.inverse.dot(&*gradient));
+        let df = terms as f64 - inverse.rank as f64;
+        let deviance = squares - explained;
         // `‖z − Xβ̂‖²_W` sums `n⁺` terms and `dᵀG⁻d` sums `rank` more; a difference
         // inside their accumulation band is not resolved from zero.
         let band = gam_linalg::roundoff::accumulation_band(
-            self.rows + inverse.rank,
-            self.weighted_norm + explained,
+            terms + inverse.rank,
+            squares + explained,
         );
         if !(df > 0.0) || !(deviance > band) {
             return Err(SmoothScoreTestRefusal::ResidualDfUnavailable);
@@ -461,6 +592,7 @@ pub fn smooth_score_test(
         || h.dim() != (p, p)
         || g.dim() != (p, p)
         || v.dim() != (p, p)
+        || input.kept_prior.is_some_and(|kept| kept.precision.dim() != (p, p))
         || penalties.iter().any(|penalty| penalty.dim() != (m, m))
         || matches!(input.scale, ScoreTestScale::Known { covariance_scale }
             if !(covariance_scale.is_finite() && covariance_scale > 0.0))
@@ -487,10 +619,13 @@ pub fn smooth_score_test(
         (b_j, v_jj, Array2::zeros((0, m)), trace)
     } else {
         let random = |i: usize| input.random_effects.iter().position(|range| range.contains(&i));
-        let nuisance = Array2::from_shape_fn((other.len(), other.len()), |(r, c)| {
+        let mut nuisance = Array2::from_shape_fn((other.len(), other.len()), |(r, c)| {
             let (i, k) = (other[r], other[c]);
             if random(i).is_some() && random(i) == random(k) { h[[i, k]] } else { g[[i, k]] }
         });
+        if let Some(kept) = input.kept_prior {
+            nuisance += &select(&kept.precision, &other, &other);
+        }
         let g_oj = select(g, &other, &term);
         let inverse = equilibrated_pseudo_inverse(&nuisance)
             .ok_or(SmoothScoreTestRefusal::InconsistentFit)?;
@@ -960,6 +1095,7 @@ mod tests {
             coeff_range: design.term.clone(),
             prior: EffectPrior::Penalties(structural_penalties),
             random_effects: &design.random_effects,
+            kept_prior: None,
             prior_uncertainty: None,
             scale,
         })
@@ -1451,6 +1587,7 @@ mod tests {
             coeff_range: term,
             prior: EffectPrior::Independent,
             random_effects: &[],
+            kept_prior: None,
             prior_uncertainty: None,
             scale: working.unpenalized_residual(&working.gradient, &gram).expect("the residual is resolved"),
         })
@@ -1572,6 +1709,7 @@ mod tests {
                 coeff_range: groups + 1..groups + 2,
                 prior: EffectPrior::Independent,
                 random_effects: &[1..groups + 1],
+                kept_prior: None,
                 prior_uncertainty,
                 scale: working.unpenalized_residual(&working.gradient, &gram).expect("the residual is resolved"),
             })
@@ -1746,5 +1884,120 @@ mod tests {
         let p_with = test(&padded, &with_row, Scale::Estimated).p_value;
         let p_without = test(&trimmed, &without_row, Scale::Estimated).p_value;
         assert!((p_with - p_without).abs() <= 1e-10, "p {p_with} with the row, {p_without} without");
+    }
+
+    /// Forty rows with an intercept, a slope and a smooth of 26 cosines. The first cosine is free, and
+    /// the others are penalized by the fourth power of their frequency.
+    struct BesideALargeSmooth {
+        x: Array2<f64>,
+        gram: Array2<f64>,
+        hessian: Array2<f64>,
+        smooth: NeighbourSmooth,
+    }
+
+    impl BesideALargeSmooth {
+        fn new() -> Self {
+            let (n, waves) = (40, 26);
+            let mut rng = StdRng::seed_from_u64(19);
+            let mut x = Array2::ones((n, 2 + waves));
+            for i in 0..n {
+                x[[i, 1]] = 2.0 * rng.random::<f64>() - 1.0;
+                for wave in 1..=waves {
+                    let turns = std::f64::consts::PI * (i as f64 + 0.5) / n as f64;
+                    x[[i, 1 + wave]] = (wave as f64 * turns).cos();
+                }
+            }
+            let gram = x.t().dot(&x);
+            let charge = |wave: usize| if wave == 1 { 0.0 } else { (wave as f64).powi(4) };
+            let shape = Array2::from_diag(&Array1::from_shape_fn(waves, |k| charge(k + 1)));
+            let mut hessian = gram.clone();
+            hessian.slice_mut(ndarray::s![2.., 2..]).scaled_add(1.0, &shape);
+            // At this strength the data determine the second cosine more than the prior does, and it
+            // alone. A basis of the starting size on forty rows bends in four ways.
+            let smooth = NeighbourSmooth { columns: 2..2 + waves, shape, projected: 4 };
+            Self { x, gram, hessian, smooth }
+        }
+
+        /// The p-value of the slope with the smooth projected out whole, and with its prior kept, for a
+        /// response whose bends are drawn from that prior.
+        fn p_values(&self, slope: f64, rng: &mut StdRng) -> [f64; 2] {
+            let ones = Array1::ones(self.x.nrows());
+            let truth = Array1::from_shape_fn(self.x.ncols(), |j| match j {
+                1 => slope,
+                0 | 2 => 2.0,
+                _ => standard_normal(rng) / ((j - 1) as f64).powi(2),
+            });
+            let y = self.x.dot(&truth) + Array1::from_shape_fn(ones.len(), |_| standard_normal(rng));
+            let factor = self.hessian.cholesky(Side::Lower).expect("H is positive definite");
+            let beta = factor.solvevec(&self.x.t().dot(&y));
+            let eta = self.x.dot(&beta);
+            let design = DesignMatrix::Dense(DenseDesignMatrix::from(self.x.clone()));
+            let scores = &y - &eta;
+            let working = WorkingModel::new(&design, eta.view(), ones.view(), ones.view(), scores.view())
+                .expect("the model is finite");
+            let smooth = std::slice::from_ref(&self.smooth);
+            let kept = KeptPrior::beside(&(1..2), smooth, &self.hessian, &self.gram)
+                .expect("the fit is consistent");
+            assert_eq!(kept.as_ref().map(|kept| kept.bends), Some(26 - 1 - 4));
+            [None, kept.as_ref()].map(|kept| {
+                let prior = kept.map(|kept| (kept, &beta));
+                let scale = working.residual_beside(&working.gradient, &self.gram, prior);
+                smooth_score_test(SmoothScoreTestInput {
+                    working_moment: working.moment.view(),
+                    penalized_hessian: &self.hessian,
+                    weighted_gram: &self.gram,
+                    score_gram: &self.gram,
+                    coeff_range: 1..2,
+                    prior: EffectPrior::Independent,
+                    random_effects: &[],
+                    kept_prior: kept,
+                    prior_uncertainty: None,
+                    scale: scale.expect("the residual is resolved"),
+                })
+                .expect("the slope is testable")
+                .p_value
+            })
+        }
+    }
+
+    /// The bends that keep their prior are noise of a known covariance, so the law stays exact.
+    #[test]
+    fn a_large_smooth_beside_a_slope_leaves_its_p_value_uniform() {
+        let fit = BesideALargeSmooth::new();
+        let mut rng = StdRng::seed_from_u64(0x13);
+        let p_values: Vec<f64> = (0..2000).map(|_| fit.p_values(0.0, &mut rng)[1]).collect();
+        assert_uniform("a slope beside a large smooth", p_values);
+    }
+
+    /// Projected out whole, 26 cosines take most of what forty rows say about a slope.
+    #[test]
+    fn a_large_smooth_does_not_hide_a_slope() {
+        let fit = BesideALargeSmooth::new();
+        let mut rng = StdRng::seed_from_u64(0x14);
+        let mut found = [0, 0];
+        for _ in 0..400 {
+            let p_values = fit.p_values(1.2, &mut rng);
+            found.iter_mut().zip(p_values).for_each(|(found, p)| *found += usize::from(p < 0.05));
+        }
+        assert!(found[1] >= 340 && found[1] > found[0], "found {found:?} of 400, whole and kept");
+    }
+
+    /// A basis of the starting size is projected out whole, whatever its strength.
+    #[test]
+    fn a_smooth_of_the_starting_size_keeps_no_prior() {
+        let fit = BesideALargeSmooth::new();
+        let small = NeighbourSmooth {
+            columns: 2..7,
+            shape: fit.smooth.shape.slice(ndarray::s![..5, ..5]).to_owned(),
+            projected: 4,
+        };
+        let first = ndarray::s![..7, ..7];
+        let gram = fit.gram.slice(first).to_owned();
+        for strength in [1.0, 1e6] {
+            let mut hessian = gram.clone();
+            hessian.slice_mut(ndarray::s![2.., 2..]).scaled_add(strength, &small.shape);
+            let kept = KeptPrior::beside(&(1..2), std::slice::from_ref(&small), &hessian, &gram);
+            assert!(kept.expect("the fit is consistent").is_none(), "strength {strength}");
+        }
     }
 }
