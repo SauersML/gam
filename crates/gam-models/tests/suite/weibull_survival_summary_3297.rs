@@ -49,15 +49,19 @@ fn weibull_survival_summary_reports_no_scalar_dispersion_3297() {
     );
     assert!(summary.deviance.is_finite());
     assert!(!summary.coefficients.is_empty());
-    // A full likelihood with no dispersion: the conditional AIC is defined and
-    // spends no scale degree of freedom; the WPS correction needs a
-    // coefficient-covariance scale this family does not have.
+    // A full likelihood with no dispersion: both AICs are defined and spend no
+    // scale degree of freedom. The inverse Hessian is the coefficients'
+    // covariance as it stands, so the correction for the smoothing parameters
+    // has a scale, and not knowing them only adds degrees of freedom.
     let criteria = &summary.information_criteria;
     assert_eq!(criteria.scale_dof, Some(0.0));
     let log_likelihood = summary.log_likelihood.expect("log-likelihood");
     let edf = summary.edf_total.expect("conditional EDF");
     let aic = criteria.aic_conditional.expect("conditional AIC");
     assert!((aic - (-2.0 * log_likelihood + 2.0 * edf)).abs() <= 1e-9 * aic.abs().max(1.0));
-    assert_eq!(criteria.aic_corrected, None);
-    assert!(criteria.aic_corrected_unavailable.is_some());
+    assert_eq!(criteria.aic_corrected_unavailable, None);
+    let edf = criteria.edf_corrected.expect("corrected EDF");
+    assert!(edf >= summary.edf_total.expect("conditional EDF"));
+    let aic = criteria.aic_corrected.expect("corrected AIC");
+    assert!((aic - (-2.0 * log_likelihood + 2.0 * edf)).abs() <= 1e-9 * aic.abs().max(1.0));
 }
