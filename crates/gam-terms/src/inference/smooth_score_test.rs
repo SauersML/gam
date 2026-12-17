@@ -35,7 +35,9 @@
 //! The other exception is a genuine random effect (`group(g)`). Its levels are
 //! draws from the fitted prior, not fixed unknowns, so `β̃_o` keeps that prior
 //! `P` on them and `C` below carries their variance. Projecting them out would
-//! leave no score for any covariate that is constant within a group.
+//! leave no score for any covariate that is constant within a group. The curves of `fs(x, g)` are
+//! such draws too, or `s(x)` beside them would have no score. A curve that the levels share is not
+//! one: with no `s(x)` for it, a covariate that follows `x` takes it over and passes for an effect.
 //!
 //! The fit estimates that prior, and `φ`, from the data. Of the ten group means behind a
 //! covariate that is constant within ten groups, a slope leaves eight degrees of freedom for the
