@@ -648,7 +648,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
 
         // eta = offset + X Qs beta (composed, no materialization). A pure-rho
         // criterion evaluation skips it: the Gaussian objective and gradient are
-        // fully determined by (G, r, y'Wy).
+        // fully determined by what the cache holds of the rows.
         let qbeta = transform_active
             .as_ref()
             .map(|transform| transform.apply(beta_transformed.as_ref()))
@@ -691,7 +691,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
                 .unwrap_or(v)
         };
         let rows = if let Some((cache, bundle)) = sufficient_statistics {
-            // The criterion, gradient and inner solve are served from the Gram
+            // The criterion, gradient and inner solve are served from the cache's
             // sufficient statistics; the row arrays are trial-invariant
             // placeholders shared from the once-built bundle.
             let (grad_orig, weighted_rss) = cache.score_and_weighted_rss(&qbeta);
