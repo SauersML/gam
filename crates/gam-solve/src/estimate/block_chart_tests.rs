@@ -1,7 +1,7 @@
 //! A block of nearly collinear columns is solved in the coordinates of its own penalty (#2668).
 //!
 //! One model is given twice: in a basis whose columns differ, and in the basis `β` with
-//! `γ = R·β`, where `R` has a condition of about 1e8, as the kernels of a long length scale have.
+//! `γ = R·β`, where `R` has a condition of up to 1e8, as the kernels of a long length scale have.
 //! The fits, their criterion and its derivatives are the same function of the data.
 #![cfg(test)]
 
@@ -39,10 +39,11 @@ impl Model {
         }
     }
 
-    /// The same functions in nearly equal columns.
-    fn collinear() -> Self {
+    /// The same functions in nearly equal columns, of about this condition.
+    fn collinear(condition: f64) -> Self {
         let nearly_equal = |i: usize, j: usize| {
-            10.0_f64.powi(-(i as i32)) * (1.0 + 0.3 * ((3 * i + 5 * j) as f64).sin())
+            let share = i as f64 / (FUNCTIONS - 1) as f64;
+            condition.powf(-share) * (1.0 + 0.3 * ((3 * i + 5 * j) as f64).sin())
         };
         let to_apart = Array2::from_shape_fn((FUNCTIONS, FUNCTIONS), |(i, j)| {
             if j < i { 0.0 } else { nearly_equal(i, j) }
@@ -113,7 +114,7 @@ fn families() -> [LikelihoodSpec; 2] {
 /// Without a chart the criterion of the collinear basis is off by .01 to 10 at these strengths.
 #[test]
 fn the_criterion_and_its_slope_do_not_depend_on_the_basis_of_a_block_2668() {
-    let (apart, collinear) = (Model::apart(), Model::collinear());
+    let (apart, collinear) = (Model::apart(), Model::collinear(1e8));
     let (weights, offset) = (Array1::ones(ROWS), Array1::zeros(ROWS));
     for family in families() {
         let (y, opts) = (response(&family), options(family));
@@ -146,10 +147,12 @@ fn the_criterion_and_its_slope_do_not_depend_on_the_basis_of_a_block_2668() {
     }
 }
 
-/// What a fit publishes is in the coefficients it was given.
+/// What a fit publishes is in the coefficients it was given. A covariance written in those has
+/// entries of the size of the condition squared that cancel in a prediction, so at 1e8 the matrix
+/// itself holds no digit of the spread, however it was formed.
 #[test]
 fn a_fit_comes_back_in_the_basis_it_was_given_2668() {
-    let (apart, collinear) = (Model::apart(), Model::collinear());
+    let (apart, collinear) = (Model::apart(), Model::collinear(1e5));
     let (weights, offset) = (Array1::ones(ROWS), Array1::zeros(ROWS));
     for family in families() {
         let (y, opts) = (response(&family), options(family));
