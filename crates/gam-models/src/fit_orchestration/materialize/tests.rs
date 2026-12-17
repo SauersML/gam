@@ -1522,6 +1522,28 @@ fn matern_is_excluded_from_generic_adaptive_center_growth() {
     );
 }
 
+/// A measure-jet moves its centers to the middle of the rows nearest to them, so no size of it
+/// contains a smaller one. Started at the small size the growth loop gives other smooths, it
+/// could never leave it, so it keeps its default size.
+#[test]
+fn a_measure_jet_keeps_its_default_size_in_the_growth_loop() {
+    let data = duchon_workflow_dataset();
+    let config = FitConfig {
+        adaptive_resolution: Some(Vec::new()),
+        ..FitConfig::default()
+    };
+    let materialized = materialize("y ~ mjs(ct, st)", &data, &config).expect("a request");
+    let FitRequest::Standard(request) = materialized.request else {
+        panic!("expected a standard request");
+    };
+    let SmoothBasisSpec::MeasureJet { spec, .. } = &request.spec.smooth_terms[0].basis else {
+        panic!("expected a measure-jet smooth");
+    };
+    let n = data.values.nrows();
+    assert!(starting_num_centers(n, 2, 1) < default_num_centers(n, 2), "the two sizes differ");
+    assert_eq!(spec.center_strategy.planned_num_centers(2), default_num_centers(n, 2));
+}
+
 #[test]
 fn adaptive_spatial_start_is_activated_only_by_its_orchestrator() {
     let data = duchon_workflow_dataset();

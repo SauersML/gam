@@ -1572,9 +1572,8 @@ fn compose_affine_offset(
 pub(crate) enum SmoothPenaltyDemand {
     /// Build the design and the full penalty set (fitting, rebuilds, summaries).
     Realize,
-    /// Build the design and affine offset only. A term whose design still
-    /// depends on its penalties (an unfrozen spec, whose place in the collection
-    /// is chosen with them) realizes them regardless.
+    /// Build the design and affine offset only, of a saved spec. A new smooth chooses its
+    /// place in the collection with its penalties, so one without a saved chart is refused.
     DesignOnly,
 }
 
@@ -5701,9 +5700,8 @@ fn standardized_length(scale: crate::IsotropicScale, length: f64) -> f64 {
 }
 
 /// [`build_single_local_smooth_term`] for a caller that states which parts it
-/// consumes. Under [`SmoothPenaltyDemand::DesignOnly`] a term whose coefficient
-/// chart is already frozen returns no penalties; a numeric or level `by=`
-/// passes the demand to its inner term.
+/// consumes. Under [`SmoothPenaltyDemand::DesignOnly`] the term returns no
+/// penalties; a numeric or level `by=` passes the demand to its inner term.
 pub(crate) fn build_single_local_smooth_term_for(
     data: ArrayView2<'_, f64>,
     term: &SmoothTermSpec,
@@ -5729,8 +5727,7 @@ pub(crate) fn build_single_local_smooth_term_for(
             defer_inner_model_centering_to_factor_level_wrapper(&mut inner_basis);
         }
         // Row gating only rescales the inner design, so the inner term needs
-        // exactly the penalties the caller needs, and the frozen chart says
-        // which those are.
+        // exactly the penalties the caller needs.
         let inner_term = SmoothTermSpec {
             frozen_parametric_residualization: term.frozen_parametric_residualization.clone(),
             name: term.name.clone(),
@@ -5741,11 +5738,7 @@ pub(crate) fn build_single_local_smooth_term_for(
         return apply_by_variable_to_local_build(built, data, *by_col, by, &term.name);
     }
 
-    // A frozen term has its chart and needs no penalty for its design. The chart
-    // of a new one is chosen with its penalties (`penalty_balanced_collection_chart`).
-    let realize_penalties = demand == SmoothPenaltyDemand::Realize
-        || (!smooth_has_frozen_identifiability(term)
-            && term.frozen_parametric_residualization.is_none());
+    let realize_penalties = demand == SmoothPenaltyDemand::Realize;
     let mut built: BasisBuildResult = match &term.basis {
         SmoothBasisSpec::BSpline1D { feature_col, spec } => {
             if *feature_col >= data.ncols() {
