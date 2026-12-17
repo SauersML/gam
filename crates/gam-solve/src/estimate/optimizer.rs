@@ -3892,7 +3892,7 @@ where
                         if let Some(rho_covariance) =
                             rho_covariance.as_ref().filter(|_| !zero_covariance_boundary)
                         {
-                            smoothing_correction = Some(
+                            let averaged =
                                 crate::estimate::smoothing_correction::averaged_smoothing_correction(
                                     &reml_state,
                                     &pirls_res,
@@ -3902,13 +3902,15 @@ where
                                     &penalized_hessian,
                                     inverse,
                                     rho_covariance,
-                                )?,
-                            );
-                            smoothing_correction_method = Some(
-                                crate::model_types::SmoothingCorrectionMethod::AveragedOverStrengths {
-                                    rho_dimension: final_rho.len(),
-                                },
-                            );
+                                )?;
+                            if averaged.is_some() {
+                                smoothing_correction = averaged;
+                                smoothing_correction_method = Some(
+                                    crate::model_types::SmoothingCorrectionMethod::AveragedOverStrengths {
+                                        rho_dimension: final_rho.len(),
+                                    },
+                                );
+                            }
                         }
                     } else {
                         smoothing_correction_factor = factor;
