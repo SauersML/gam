@@ -2749,9 +2749,25 @@ fn survival_unified_fit_result(
                             strengths: &lambdas,
                             noise: gam_solve::strength_average::NoiseVariance::Known(1.0),
                         }
-                        .smoothing_correction(&ambient_conditional, &inverted.inverse())
+                        .averaged_correction(&ambient_conditional, &inverted.inverse())
                         .map_err(failed)?;
-                        (Some((averaged, first_order)), None)
+                        use gam_solve::model_types::SmoothingCorrectionMethod;
+                        let corrected = match averaged {
+                            Some(averaged) => {
+                                let method = SmoothingCorrectionMethod::AveragedOverStrengths {
+                                    rho_dimension: lambdas.len(),
+                                };
+                                (averaged, (method, Some(first_order)))
+                            }
+                            None => {
+                                let method = SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
+                                    active_rank: inverted.root.ncols(),
+                                    rho_dimension: lambdas.len(),
+                                };
+                                (first_order, (method, None))
+                            }
+                        };
+                        (Some(corrected), None)
                     }
                     Err(refusal) => (
                         None,
@@ -2814,20 +2830,17 @@ fn survival_unified_fit_result(
         .map_err(|reason| {
             format!("survival transformation corrected standard errors are invalid: {reason}")
         })?;
-    let (smoothing_correction, smoothing_correction_first_order) = smoothing_corrected.unzip();
+    let (smoothing_correction, provenance) = smoothing_corrected.unzip();
+    let (smoothing_correction_method, smoothing_correction_first_order) = provenance.unzip();
 
     let inference = gam_solve::estimate::FitInference {
         edf_by_block: edf_by_block.clone(),
         penalty_block_trace,
         edf_rank_bound,
         edf_total,
-        smoothing_correction_method: smoothing_correction.as_ref().map(|_| {
-            gam_solve::model_types::SmoothingCorrectionMethod::AveragedOverStrengths {
-                rho_dimension: lambdas.len(),
-            }
-        }),
+        smoothing_correction_method,
         smoothing_correction,
-        smoothing_correction_first_order,
+        smoothing_correction_first_order: smoothing_correction_first_order.flatten(),
         smoothing_correction_absence,
         penalized_hessian: penalized_hessian.clone(),
         dispersion: gam_solve::estimate::Dispersion::UNIT,
