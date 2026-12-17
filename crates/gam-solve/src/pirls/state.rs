@@ -556,6 +556,13 @@ impl PirlsResult {
             .map_err(EstimationError::InvalidInput)
     }
 
+    /// How many directions of the coefficients the likelihood integrates over: those that the rows
+    /// or a penalty see, where the fit was solved through their root. A column that repeats others
+    /// adds none, so it takes no degree of freedom from the residuals.
+    pub(crate) fn seen_dim(&self) -> usize {
+        self.penalized_root.as_ref().map_or(self.beta_transformed.0.len(), |root| root.rank())
+    }
+
     #[inline]
     pub fn jeffreys_logdet(&self) -> Option<f64> {
         self.firth.jeffreys_logdet()

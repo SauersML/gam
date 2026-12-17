@@ -100,6 +100,34 @@ impl Fixture {
     }
 }
 
+/// A second intercept of twice the size adds no direction. It moves the criterion by the constant
+/// `½ln(1 + 2²)` of the redundant coordinates, and neither its slope nor the strengths it picks.
+#[test]
+fn a_column_that_repeats_another_moves_the_criterion_by_a_constant() {
+    let fixture = Fixture::new(400);
+    let mut repeated = Fixture::new(400);
+    let p = fixture.x.ncols();
+    let twice = 2.0 * &fixture.x.slice(s![.., ..1]);
+    repeated.x = ndarray::concatenate![ndarray::Axis(1), fixture.x, twice];
+    repeated.penalties = fixture
+        .penalties
+        .iter()
+        .map(|own| CanonicalPenalty::from_root_on(own.root.clone(), own.col_range.clone(), p + 1))
+        .collect();
+    for rho in rho_points() {
+        let [plain, more] = [&fixture, &repeated].map(|fixture| {
+            fixture
+                .state()
+                .compute_outer_eval_with_order(&rho, OuterEvalOrder::ValueAndGradient)
+                .expect("outer eval")
+        });
+        assert_close("REML value", more.cost - 0.5 * 5.0_f64.ln(), plain.cost);
+        for k in 0..rho.len() {
+            assert_close(&format!("dV/drho_{k}"), more.gradient[k], plain.gradient[k]);
+        }
+    }
+}
+
 fn rho_points() -> Vec<Array1<f64>> {
     vec![
         Array1::from(vec![-1.0, 2.0]),

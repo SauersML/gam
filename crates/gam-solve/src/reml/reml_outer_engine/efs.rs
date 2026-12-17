@@ -235,6 +235,17 @@ fn psi_trace_gram<'a>(
             dense::trace_product(&projected[d], &projected[e])
         });
     }
+    if let Some(root) = hop.inverse_root() {
+        let projected: Vec<Array2<f64>> = drifts
+            .map(|drift| match hyper_coord_drift_operator_arc(drift, hop.dim()) {
+                Some(op) => op.projected_matrix_cached(&root.factor, &root.products),
+                None => root.projected(&drift.materialize()),
+            })
+            .collect();
+        return symmetric_from_pairs(projected.len(), |d, e| {
+            gam_linalg::dense::trace_product(&projected[d], &projected[e])
+        });
+    }
     let drifts: Vec<(Option<Arc<dyn HyperOperator>>, Option<Array2<f64>>)> = drifts
         .map(|drift| {
             let op = hyper_coord_drift_operator_arc(drift, hop.dim());
