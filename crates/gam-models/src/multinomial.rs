@@ -8,7 +8,7 @@
 
 use crate::custom_family::{
     BlockwiseFitOptions, CustomFamily, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix,
-    fit_custom_family_fixed_log_lambdas, fit_custom_family_with_rho_prior,
+    fit_custom_family_with_rho_prior,
 };
 use crate::fit_orchestration::drivers::freeze_term_collection_from_design;
 use crate::fit_orchestration::{
@@ -22,7 +22,7 @@ use gam_data::{
     project_encoded_to_schema,
 };
 use gam_problem::saved_model::{SavedModelError, read_saved_model_bytes, saved_model_text};
-use gam_problem::{CustomFamilyError, ResponseColumnKind};
+use gam_problem::ResponseColumnKind;
 use gam_solve::estimate::PValueUnavailable;
 /// The covariance-definition axis, re-exported so a caller of this module's
 /// predict surface names the same enum `gam-predict` and the CLI do rather than
@@ -135,49 +135,6 @@ fn multinomial_formula_separation_evidence(block_states: &[ParameterBlockState])
         }
     }
     None
-}
-
-/// The smallest logit margin of a mode that puts every weighted row on its own class's side,
-/// or the number of weighted rows it does not put there by more than rounding.
-///
-/// Such a mode proves that the classes are completely separated in the model's span: along its
-/// own coefficients every row's likelihood rises to one. That is a fact about the data, whatever
-/// strengths the mode was fitted at. The unbiased criterion is then unbounded below, though it
-/// can still have a local minimum. As every `λ` falls together the likelihood and penalty terms
-/// vanish, `H + S_λ` shrinks at least like `λ ln(1/λ)` in every direction, and
-/// `½ log|H + S_λ| − ½ log|S_λ|₊` keeps one `½ ln λ` for each direction no penalty reaches.
-///
-/// A count proves nothing: a heavily smoothed mode can misplace rows that the span separates.
-fn complete_separation_margin(
-    family: &MultinomialFamily,
-    mode: &[ParameterBlockState],
-) -> Result<f64, usize> {
-    let design = family.design.as_ref();
-    let magnitudes = design.mapv(f64::abs);
-    let (logits, sizes): (Vec<Array1<f64>>, Vec<Array1<f64>>) = mode
-        .iter()
-        .map(|state| (design.dot(&state.beta), magnitudes.dot(&state.beta.mapv(f64::abs))))
-        .unzip();
-    let at = |columns: &[Array1<f64>], class: usize, row: usize| {
-        columns.get(class).map_or(0.0, |column| column[row])
-    };
-    let growth = gam_linalg::roundoff::accumulation_growth(design.ncols() + 1);
-    let (mut smallest, mut misplaced) = (f64::INFINITY, 0);
-    for (row, shares) in family.y_one_hot.rows().into_iter().enumerate() {
-        if !(family.weights[row] > 0.0) {
-            continue;
-        }
-        let mut placed = true;
-        for (class, _) in shares.iter().enumerate().filter(|&(_, &share)| share > 0.0) {
-            for other in (0..family.total_classes).filter(|&other| other != class) {
-                let margin = at(&logits, class, row) - at(&logits, other, row);
-                placed &= margin > growth * (at(&sizes, class, row) + at(&sizes, other, row));
-                smallest = smallest.min(margin);
-            }
-        }
-        misplaced += usize::from(!placed);
-    }
-    if misplaced == 0 && smallest.is_finite() { Ok(smallest) } else { Err(misplaced) }
 }
 
 /// Certify (quasi-)separation at a converged multinomial mode from the curvature
@@ -2708,42 +2665,6 @@ pub fn fit_penalized_multinomial_formula(
             })
         };
 
-    // Separation can take the curvature below what the criterion resolves, and the search then
-    // refuses with no typed evidence. The mode at the best point it accepted can still prove that
-    // the classes are completely separated.
-    let separated_checkpoint = |refusal: &CustomFamilyError| -> Option<String> {
-        let CustomFamilyError::OuterSmoothingFailed { outer_error, .. } = refusal else {
-            return None;
-        };
-        let EstimationError::RemlDidNotConverge { rho_checkpoint, .. } = outer_error.as_ref() else {
-            return None;
-        };
-        let fixed = family.clone().with_joint_initial_log_lambdas(rho_checkpoint.clone());
-        let mode_options = BlockwiseFitOptions { compute_covariance: false, ..options.clone() };
-        match fit_custom_family_fixed_log_lambdas(&fixed, &blocks, &mode_options, None) {
-            Ok(mode) => match complete_separation_margin(&family, &mode.block_states) {
-                Ok(margin) => Some(format!(
-                    "the classes are completely separated: a mode of the unbiased objective puts \
-                     every row on its own class's side by a logit margin of at least {margin:.3e}, \
-                     so the unbiased criterion is unbounded below: {refusal}"
-                )),
-                Err(misplaced) => {
-                    log::debug!(
-                        "multinomial REML: the mode at the refused search's checkpoint leaves \
-                         {misplaced} row(s) off their own class's side"
-                    );
-                    None
-                }
-            },
-            Err(error) => {
-                log::debug!(
-                    "multinomial REML: no mode at the refused search's checkpoint: {error}"
-                );
-                None
-            }
-        }
-    };
-
     // The separation scans walk the full P×M logit block, so they are evaluated
     // ONCE into a binding and branched on, rather than recomputed in both a match
     // guard and its arm (three to four full logit walks per fit on the hot
@@ -2837,16 +2758,13 @@ pub fn fit_penalized_multinomial_formula(
             // with positive-definite information on the identified span. A search that
             // ended on its budget, or on any other refusal, proves nothing about
             // separation, and arming on it would ship the Firth-biased estimand for a
-            // solver outcome (#1082 #29). Complete separation of the data is such evidence.
-            let evidence = match err.jeffreys_arming_evidence() {
-                Some(typed) => format!(
-                    "the unbiased criterion refused with typed arming evidence {typed:?}: {err}"
-                ),
-                None => match separated_checkpoint(&err) {
-                    Some(evidence) => evidence,
-                    None => return Err(EstimationError::CustomFamily(err)),
-                },
+            // solver outcome (#1082 #29).
+            let Some(typed) = err.jeffreys_arming_evidence() else {
+                return Err(EstimationError::CustomFamily(err));
             };
+            let evidence = format!(
+                "the unbiased criterion refused with typed arming evidence {typed:?}: {err}"
+            );
             // No certified mode, so no measured span: the derived
             // `ker(S_lambda)` route stands.
             let refit = run_firth_refit(evidence.clone(), None, None)?;
@@ -3811,60 +3729,6 @@ fn log_odds_interval(mean: f64, standard_error: f64, z: f64) -> (f64, f64) {
 #[cfg(test)]
 mod formula_fit_tests {
     use super::*;
-
-    /// Labels drawn from overlapping classes are not completely separated, however little the fit
-    /// is smoothed: its mode leaves rows on the wrong side. The same covariates with a gap between
-    /// the classes are, and the mode is the proof. The basis has 34 columns on 230 rows.
-    #[test]
-    fn only_a_mode_that_places_every_row_proves_complete_separation() {
-        use rand::{RngExt, SeedableRng};
-        let config = FitConfig::default();
-        for seed in 0..5_u64 {
-            let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-            let x: Vec<[f64; 4]> = (0..230)
-                .map(|_| std::array::from_fn(|_| rng.random_range(-2.0..2.0)))
-                .collect();
-            let drawn: Vec<usize> = x
-                .iter()
-                .map(|x| {
-                    let odds = [(0.5 + 0.8 * x[0]).exp(), (-0.3 - 0.5 * x[0]).exp(), 1.0];
-                    let draw = rng.random_range(0.0..odds.iter().sum::<f64>());
-                    usize::from(draw > odds[0]) + usize::from(draw > odds[0] + odds[1])
-                })
-                .collect();
-            let cut: Vec<usize> =
-                x.iter().map(|x| usize::from(x[0] > -0.7) + usize::from(x[0] > 0.7)).collect();
-            for (classes, gap, separated) in [(&drawn, 0.0, false), (&cut, 0.5, true)] {
-                let rows = x
-                    .iter()
-                    .zip(classes)
-                    .map(|(x, &class)| {
-                        let a = x[0] + gap * class as f64;
-                        let mut row = [a, x[1], x[2], x[3]].map(|v| v.to_string()).to_vec();
-                        row.push(format!("k{class}"));
-                        csv::StringRecord::from(row)
-                    })
-                    .collect();
-                let headers = ["a", "b", "c", "d", "y"].map(String::from).to_vec();
-                let data = gam_data::encode_recordswith_inferred_schema(headers, rows)
-                    .expect("training data");
-                let formula = "y ~ s(a, k=5) + s(b, k=5) + s(c, k=5) + s(d, k=5)";
-                let request = MultinomialFitRequest::new(&data, formula, &config);
-                let parts = penalized_multinomial_formula_parts(&request).expect("formula parts");
-                let specs = parts.family.equivariant_class_penalty_specs().expect("specs");
-                let fixed =
-                    parts.family.clone().with_joint_initial_log_lambdas(vec![-10.0; specs.len()]);
-                let options =
-                    BlockwiseFitOptions { compute_covariance: false, ..parts.options.clone() };
-                let blocks = &parts.blocks;
-                let mode = fit_custom_family_fixed_log_lambdas(&fixed, blocks, &options, None)
-                    .expect("mode at fixed strengths");
-                let margin = complete_separation_margin(&parts.family, &mode.block_states);
-                println!("separated {separated}, seed {seed}: {margin:?}");
-                assert_eq!(margin.is_ok(), separated, "seed {seed}: {margin:?}");
-            }
-        }
-    }
 
     #[test]
     fn formula_penalty_scale_tracks_softmax_fisher_curvature() {
