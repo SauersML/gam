@@ -454,21 +454,6 @@ pub fn try_fast_ab_broadcast_b_batched(
     linalg_dispatch::try_fast_ab_broadcast_b_batched(a, b)
 }
 #[inline]
-pub fn try_fast_abt_strided_batched(
-    a: ndarray::ArrayView3<'_, f64>,
-    b: ndarray::ArrayView3<'_, f64>,
-) -> Option<ndarray::Array3<f64>> {
-    linalg_dispatch::try_fast_abt_strided_batched(a, b)
-}
-#[inline]
-pub fn try_fast_abt_strided_batched_with_policy(
-    a: ndarray::ArrayView3<'_, f64>,
-    b: ndarray::ArrayView3<'_, f64>,
-    policy: GpuPolicy,
-) -> Option<ndarray::Array3<f64>> {
-    linalg_dispatch::try_fast_abt_strided_batched_with_policy(a, b, policy)
-}
-#[inline]
 pub fn try_solve_lower_triangular_matrix(
     lower: ndarray::ArrayView2<'_, f64>,
     rhs: ndarray::ArrayView2<'_, f64>,

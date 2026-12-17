@@ -399,102 +399,6 @@ fn scatter_broadcast_b_batched(
     stitch_batched("batched A·B scatter", items, m, n)
 }
 
-#[inline]
-#[must_use]
-pub fn try_fast_abt_strided_batched(
-    a: ArrayView3<'_, f64>,
-    b: ArrayView3<'_, f64>,
-) -> Option<Array3<f64>> {
-    try_fast_abt_strided_batched_with_policy(a, b, super::global_policy())
-}
-
-#[inline]
-#[must_use]
-pub fn try_fast_abt_strided_batched_with_policy(
-    a: ArrayView3<'_, f64>,
-    b: ArrayView3<'_, f64>,
-    gpu_policy: GpuPolicy,
-) -> Option<Array3<f64>> {
-    let (batch, m, k) = a.dim();
-    let (batch_b, n, k_b) = b.dim();
-    if batch != batch_b || k != k_b {
-        invalid_gpu_request("batched A·Bᵀ", "the batch or reduction dimensions differ");
-    }
-    if batch == 0 || m == 0 || n == 0 || k == 0 {
-        return decline_gpu(
-            "batched A·Bᵀ",
-            "the workload has an empty dimension",
-        );
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        return decline_gpu_with_policy(
-            "batched A·Bᵀ",
-            "the CUDA backend is not compiled on this platform",
-            gpu_policy,
-        );
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let runtime =
-            route_through_gpu_with_policy(DispatchOp::BatchedGemm { batch, m, n, k }, gpu_policy)?;
-        if should_split_batch(batch) {
-            return Some(scatter_abt_strided_batched(runtime, a, b, m, n));
-        }
-        Some(complete_gpu_attempt(
-            "batched A·Bᵀ",
-            cuda_backend::gemm_abt_strided_batched(runtime.device.ordinal, a, b),
-        ))
-    }
-}
-
-/// Multi-GPU A·Bᵀ strided-batched GEMM: split the batch dimension across all
-/// devices, running one strided-batched GEMM per device tile. Both `a` and `b`
-/// are batched (one matrix per batch item), so each slot carries its own
-/// `(a_i, b_i)` pair. A tile failure is a post-admission execution fault and
-/// panics.
-#[cfg(target_os = "linux")]
-fn scatter_abt_strided_batched(
-    runtime: &GpuRuntime,
-    a: ArrayView3<'_, f64>,
-    b: ArrayView3<'_, f64>,
-    m: usize,
-    n: usize,
-) -> Array3<f64> {
-    let batch = a.dim().0;
-    let mut items: Vec<(Array2<f64>, Array2<f64>, Option<Array2<f64>>)> = (0..batch)
-        .map(|i| {
-            (
-                a.index_axis(ndarray::Axis(0), i).to_owned(),
-                b.index_axis(ndarray::Axis(0), i).to_owned(),
-                None,
-            )
-        })
-        .collect();
-    let scattered = super::pool::scatter_batched(runtime, &mut items, |ordinal, tile| {
-        let tile_batch = tile.len();
-        if tile_batch == 0 {
-            return Some(());
-        }
-        let k = tile[0].0.dim().1;
-        let mut a_tile = Array3::<f64>::zeros((tile_batch, m, k));
-        let mut b_tile = Array3::<f64>::zeros((tile_batch, n, k));
-        for (idx, (a_i, b_i, _)) in tile.iter().enumerate() {
-            a_tile.index_axis_mut(ndarray::Axis(0), idx).assign(a_i);
-            b_tile.index_axis_mut(ndarray::Axis(0), idx).assign(b_i);
-        }
-        let out = cuda_backend::gemm_abt_strided_batched(ordinal, a_tile.view(), b_tile.view())?;
-        for (idx, (_, _, slot)) in tile.iter_mut().enumerate() {
-            *slot = Some(out.index_axis(ndarray::Axis(0), idx).to_owned());
-        }
-        Some(())
-    });
-    complete_gpu_attempt("batched A·Bᵀ scatter", scattered);
-    let slots: Vec<((), Option<Array2<f64>>)> =
-        items.into_iter().map(|(_, _, slot)| ((), slot)).collect();
-    stitch_batched("batched A·Bᵀ scatter", slots, m, n)
-}
-
 /// Reassemble per-batch output slots (filled by the device tiles) into a single
 /// `batch × m × n` array. An empty slot (a tile skipped its item) or a
 /// wrong-shaped block is malformed device output and panics.
@@ -1173,15 +1077,6 @@ mod cuda_backend {
         b: ArrayView2<'_, f64>,
     ) -> Option<Array3<f64>> {
         super::super::blas::gemm_broadcast_b_batched_cuda(ordinal, a, b)
-    }
-
-    #[inline]
-    pub(super) fn gemm_abt_strided_batched(
-        ordinal: usize,
-        a: ArrayView3<'_, f64>,
-        b: ArrayView3<'_, f64>,
-    ) -> Option<Array3<f64>> {
-        super::super::blas::gemm_abt_strided_batched_cuda(ordinal, a, b)
     }
 
     #[inline]
