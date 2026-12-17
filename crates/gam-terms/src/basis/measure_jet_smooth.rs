@@ -119,8 +119,8 @@ use gam_linalg::faer_ndarray::{
 
 use super::{
     AnisoBasisPsiDerivatives, AnisoPenaltyCrossProvider, BasisBuildResult, BasisError,
-    BasisMetadata, CenterStrategy, ConstructiveQuadratic, PenaltyCandidate, PenaltySource,
-    filter_penalty_candidates, normalize_penalty, normalize_penalty_cross_psi_derivative,
+    BasisMetadata, CenterStrategy, ConstructiveQuadratic, PenaltyCandidate, PenaltyPsiDerivative,
+    PenaltySource, filter_penalty_candidates, normalize_penalty, normalize_penalty_cross_psi_derivative,
     normalize_penaltywith_psi_derivatives, select_centers_by_strategy, stable_euclidean_norm,
 };
 
