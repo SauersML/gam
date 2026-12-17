@@ -184,7 +184,7 @@ pub(crate) fn optimize_external_design_with_specs(
     let mut restart: Option<Restart> = None;
     let mut lower_face_probe = None;
     let mut outer = loop {
-        let outer = match &shape {
+        let mut outer = match &shape {
             Some(shape) if restart.is_none() => {
                 let (mut outer, probe) = search.over_rho_and_shape(&mut state, shape)?;
                 lower_face_probe = probe;
