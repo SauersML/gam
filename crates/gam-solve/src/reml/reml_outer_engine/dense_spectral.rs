@@ -12,6 +12,9 @@ use gam_linalg::matrix::DenseDesignOperator;
 /// are handled via smooth spectral regularization `r_ε(σ)` rather than hard
 /// clamping, ensuring that logdet and inverse use the same smooth mapping.
 pub struct DenseSpectralOperator {
+    /// The symmetric matrix `H` this operator decomposed. `V·diag(σ)·Vᵀ` reproduces it only to
+    /// `p·ε·‖H‖₂`, which on a graded `H` is far above the rounding of its small entries.
+    pub(crate) matrix: Array2<f64>,
     /// Regularized eigenvalues: `r_ε(σ_i)` for each raw eigenvalue `σ_i`.
     pub(crate) reg_eigenvalues: Vec<f64>,
     /// Per-eigenvalue mask: `true` if the eigenpair participates in all
@@ -162,6 +165,7 @@ impl DenseSpectralOperator {
             penalty_rank,
         );
         Self::from_eigenpairs(
+            h,
             eigenvalues,
             eigenvectors,
             PseudoLogdetMode::PositiveDefinite,
@@ -192,17 +196,18 @@ impl DenseSpectralOperator {
             .eigh(Side::Lower)
             .map_err(|e| format!("Eigendecomposition failed: {e}"))?;
 
-        Self::from_eigenpairs(eigenvalues, eigenvectors, mode, structural_rank)
+        Self::from_eigenpairs(h, eigenvalues, eigenvectors, mode, structural_rank)
     }
 
     pub(crate) fn from_eigenpairs(
+        h: &Array2<f64>,
         eigenvalues: Array1<f64>,
         eigenvectors: Array2<f64>,
         mode: PseudoLogdetMode,
         structural_rank: Option<usize>,
     ) -> Result<Self, String> {
         let n = eigenvalues.len();
-        if eigenvectors.dim() != (n, n) {
+        if eigenvectors.dim() != (n, n) || h.dim() != (n, n) {
             return Err("spectral Hessian eigenpair dimensions disagree".to_string());
         }
 
@@ -402,6 +407,7 @@ impl DenseSpectralOperator {
             .sum();
 
         Ok(Self {
+            matrix: h.clone(),
             reg_eigenvalues,
             active_mask: active,
             eigenvectors,
@@ -1190,7 +1196,7 @@ impl HessianFactorization for DenseSpectralOperator {
     }
 
     fn assemble_h_dense_for_tangent_projection(&self) -> Result<Array2<f64>, String> {
-        Ok(assemble_h_raw_dense(self))
+        Ok(self.matrix.clone())
     }
 
     fn trace_hinv_product(&self, a: &Array2<f64>) -> f64 {
