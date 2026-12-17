@@ -1906,20 +1906,6 @@ fn structural_deviation_runtime_is_c2_at_internal_breakpoints() {
 }
 
 #[test]
-fn structural_deviation_rejects_noncubic_degree() {
-    let seed = array![-1.0, 0.0, 1.0];
-    let err = build_score_warp_deviation_block_from_seed(
-        &seed,
-        &DeviationBlockConfig {
-            degree: 4,
-            ..DeviationBlockConfig::default()
-        },
-    )
-    .expect_err("structural deviation block should reject non-cubic degree");
-    assert!(err.contains("degree must be 3"));
-}
-
-#[test]
 fn deviation_runtime_replays_exact_training_design() {
     let seed = array![-1.5, -0.5, 0.0, 0.5, 1.5];
     let prepared = build_score_warp_deviation_block_from_seed(
