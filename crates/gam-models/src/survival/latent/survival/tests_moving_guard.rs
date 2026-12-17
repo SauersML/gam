@@ -1,0 +1,209 @@
+#![cfg(test)]
+//! The outer criterion of a latent fit with a baseline chart prices the mass its
+//! Laplace law puts inside the derivative guard, so it moves with the guard's
+//! bounds even where no guard row is active. A chart axis moves those bounds.
+
+use super::*;
+use crate::custom_family::{
+    BlockwiseFitOptions, CustomFamilyHyperLayout, evaluate_custom_family_joint_hyper_best_mode_shared,
+};
+use crate::survival::construction::{
+    LatentSurvivalFrozenOffsetChart, SurvivalBaselineTarget, build_survival_baseline_offsets,
+};
+use gam_problem::{EvalMode, PenaltyMatrix};
+
+const ROWS: usize = 12;
+const GUARD: f64 = 1e-6;
+/// log λ of the time block and of the mean block, then the Weibull chart.
+const POINT: [f64; 4] = [0.4, 0.9, 0.2, -0.3];
+
+struct Problem {
+    time: TimeBlockInput,
+    prepared: PreparedLatentTimeBlock,
+    blocks: Vec<ParameterBlockSpec>,
+    chart: LatentSurvivalFrozenOffsetChart,
+}
+
+fn problem() -> Problem {
+    let entry = Array1::from_shape_fn(ROWS, |i| 0.10 + 0.05 * (i % 5) as f64);
+    let exit = Array1::from_shape_fn(ROWS, |i| 0.6 + 0.45 * ((7 * i) % ROWS) as f64);
+    // Two functions of `x = ln t`, and their derivatives in `t`. The second one
+    // bends only past the first exit, so a rate that is positive at every exit is
+    // positive at every age: the guard then keeps each row's `q_exit ≥ q_entry`,
+    // without which its likelihood does not exist.
+    let bend = |age: f64| (age.ln() - exit[0].ln()).max(0.0);
+    let basis = |ages: &Array1<f64>| {
+        Array2::from_shape_fn((ROWS, 2), |(i, j)| {
+            if j == 0 { ages[i].ln() } else { 0.25 * bend(ages[i]).powi(2) }
+        })
+    };
+    let rate = Array2::from_shape_fn((ROWS, 2), |(i, j)| {
+        if j == 0 { 1.0 / exit[i] } else { 0.5 * bend(exit[i]) / exit[i] }
+    });
+    let seed = SurvivalBaselineConfig {
+        target: SurvivalBaselineTarget::Weibull,
+        scale: Some(2.0),
+        shape: Some(1.0),
+        rate: None,
+        makeham: None,
+    };
+    let (offset_entry, offset_exit, derivative_offset_exit) =
+        build_survival_baseline_offsets(&entry, &exit, &seed).expect("seed offsets");
+    let chart = LatentSurvivalFrozenOffsetChart::new(
+        &entry,
+        &exit,
+        None,
+        &seed,
+        HazardLoading::Full,
+        &offset_entry,
+        &offset_exit,
+        &derivative_offset_exit,
+        &Array1::zeros(ROWS),
+    )
+    .expect("chart construction")
+    .expect("a Weibull baseline has chart coordinates");
+    let dense = |matrix: Array2<f64>| DesignMatrix::Dense(DenseDesignMatrix::from(matrix));
+    let time = TimeBlockInput {
+        design_entry: dense(basis(&entry)),
+        design_exit: dense(basis(&exit)),
+        design_derivative_exit: dense(rate),
+        offset_entry,
+        offset_exit,
+        derivative_offset_exit,
+        penalties: vec![Array2::eye(2)],
+        nullspace_dims: vec![0],
+        initial_log_lambdas: None,
+        initial_beta: None,
+    };
+    let prepared = prepare_latent_time_block(&time, None, GUARD).expect("time block");
+    let mean = ParameterBlockSpec {
+        name: "mean".to_string(),
+        design: dense(mean_design()),
+        offset: Array1::zeros(ROWS),
+        penalties: vec![PenaltyMatrix::Dense(Array2::from_diag(&ndarray::array![0.0, 1.0]))],
+        nullspace_dims: vec![1],
+        initial_log_lambdas: Array1::zeros(1),
+        initial_beta: None,
+        gauge_priority: 150,
+        jacobian_callback: None,
+        stacked_design: None,
+        stacked_offset: None,
+    };
+    let blocks = vec![build_time_blockspec(&prepared, &time), mean];
+    Problem { time, prepared, blocks, chart }
+}
+
+fn mean_design() -> Array2<f64> {
+    Array2::from_shape_fn((ROWS, 2), |(i, j)| {
+        if j == 0 { 1.0 } else { ((5 * i) % ROWS) as f64 / 6.0 - 0.9 }
+    })
+}
+
+/// The criterion's slope and curvature at [`POINT`] against central differences
+/// of its value and slope, along every outer axis.
+fn assert_derivatives_match<F: LatentBaselineChartFamily>(family: &F, problem: &Problem) {
+    let theta = Array1::from_iter(POINT);
+    let options = BlockwiseFitOptions { inner_tol: 1e-11, ..BlockwiseFitOptions::default() };
+    let evaluate = |theta: &Array1<f64>, mode: EvalMode| {
+        let (family, blocks) =
+            realize_latent_chart_point(family, &problem.blocks, &problem.time, GUARD, &problem.chart, theta)
+                .expect("chart point");
+        let layout = CustomFamilyHyperLayout::new(
+            vec![Vec::new(); blocks.len()],
+            vec![0, 1],
+            theta.slice(s![2..]).to_owned(),
+        )
+        .expect("layout");
+        let rho = theta.slice(s![..2]).to_owned();
+        let found = evaluate_custom_family_joint_hyper_best_mode_shared(
+            &family, &blocks, &options, &rho, Arc::new(layout), &[None], mode,
+        )
+        .expect("outer evaluation");
+        assert!(found.result.inner_converged);
+        let beta = found.result.warm_start.block_beta_view(F::TIME_BLOCK).expect("time block").to_owned();
+        let guard = &blocks[F::TIME_BLOCK];
+        let rate = problem.prepared.design_derivative_exit.dot(&beta)
+            + guard.stacked_offset.as_ref().expect("stacked offsets").slice(s![2 * ROWS..]);
+        assert!(rate.iter().all(|&rate| rate > 10.0 * GUARD), "no guard row is active: {rate}");
+        found.result
+    };
+    let base = evaluate(&theta, EvalMode::ValueGradientHessian);
+    let hessian = base
+        .outer_hessian
+        .materialize_dense()
+        .expect("dense outer Hessian")
+        .expect("the chart axes carry an exact outer Hessian");
+    let h = 1e-3;
+    for axis in 0..theta.len() {
+        let at = |step: f64| {
+            let mut moved = theta.clone();
+            moved[axis] += step;
+            evaluate(&moved, EvalMode::ValueAndGradient)
+        };
+        let (plus, minus) = (at(h), at(-h));
+        let slope = (plus.objective - minus.objective) / (2.0 * h);
+        assert!(
+            (base.gradient[axis] - slope).abs() <= 1e-5 * slope.abs().max(1.0),
+            "axis {axis}: slope {} against central difference {slope}",
+            base.gradient[axis]
+        );
+        let curvature = (&plus.gradient - &minus.gradient) / (2.0 * h);
+        for (other, &central) in curvature.iter().enumerate() {
+            assert!(
+                (hessian[[axis, other]] - central).abs() <= 1e-5 * central.abs().max(1.0),
+                "axes {axis}, {other}: curvature {} against central difference {central}",
+                hessian[[axis, other]]
+            );
+        }
+    }
+}
+
+#[test]
+fn latent_binary_criterion_differentiates_the_moving_guard() {
+    let problem = problem();
+    let family = LatentBinaryFamily {
+        // Events spread over all exit ages, which keeps the rate off its guard.
+        event_target: Array1::from_shape_fn(ROWS, |i| u8::from(i % 3 != 0)),
+        weights: Array1::ones(ROWS),
+        latent_sd: 0.5,
+        hazard_loading: HazardLoading::Full,
+        unloaded_mass_entry: Array1::zeros(ROWS),
+        unloaded_mass_exit: Array1::zeros(ROWS),
+        x_time_entry: problem.prepared.design_entry.clone(),
+        x_time_exit: problem.prepared.design_exit.clone(),
+        x_mean: problem.blocks[1].design.clone(),
+        time_derivative_guard_rows: problem.prepared.derivative_guard_rows.clone(),
+        kernels: Arc::new(KernelStore::new(ROWS)),
+        baseline_theta_rows: None,
+        jeffreys_armed: false,
+    };
+    assert_derivatives_match(&family, &problem);
+}
+
+#[test]
+fn latent_survival_criterion_differentiates_the_moving_guard() {
+    let problem = problem();
+    let zeros = Array1::<f64>::zeros(ROWS);
+    let family = LatentSurvivalFamily {
+        // The first and the last exit are events, whose `ln q̇` keeps the rate off its guard.
+        event_target: Array1::from_shape_fn(ROWS, |i| u8::from(i % 3 != 1)),
+        weights: Array1::ones(ROWS),
+        latent_sd_fixed: Some(0.5),
+        hazard_loading: HazardLoading::Full,
+        unloaded_mass_entry: zeros.clone(),
+        unloaded_mass_exit: zeros.clone(),
+        unloaded_hazard_exit: zeros.clone(),
+        x_time_entry: problem.prepared.design_entry.clone(),
+        x_time_exit: problem.prepared.design_exit.clone(),
+        x_time_derivative_exit: problem.prepared.design_derivative_exit.clone(),
+        x_time_right: problem.prepared.design_right.clone(),
+        time_offset_right: zeros.clone(),
+        unloaded_mass_right: zeros,
+        x_mean: problem.blocks[1].design.clone(),
+        time_derivative_guard_rows: problem.prepared.derivative_guard_rows.clone(),
+        kernels: Arc::new(KernelStore::new(ROWS)),
+        baseline_theta_rows: None,
+        jeffreys_armed: false,
+    };
+    assert_derivatives_match(&family, &problem);
+}

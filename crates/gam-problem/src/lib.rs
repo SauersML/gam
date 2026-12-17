@@ -27,7 +27,6 @@ pub mod dispersion;
 pub mod dispersion_cov;
 mod error_category;
 pub mod estimation_error;
-pub mod execution_path;
 pub mod failure_category;
 pub mod family_options;
 pub mod finite_validation;
@@ -79,7 +78,6 @@ pub use block_spec::{
     BlockGeometryDirectionalDerivative,
     BlockWorkingSet,
     CoefficientCoordinate,
-    FamilyChannelHessian,
     FamilyLinearizationState,
     GaugeComposedJacobian,
     ParameterBlockSpec,
@@ -128,7 +126,6 @@ pub use estimation_error::{
     StationarityStandard,
 };
 pub use estimation_error::FitStationarityEvidence;
-pub use execution_path::ExecutionPath;
 pub use failure_category::FailureCategory;
 pub use error_category::ErrorCategory;
 pub use family_options::{ExactNewtonOuterObjective, ExactOuterDerivativeOrder};
@@ -147,12 +144,9 @@ use gam_linalg::dense;
 pub use gam_linalg::faer_ndarray::{in_nested_parallel_region, with_nested_parallel};
 pub use gauge::Gauge;
 pub use identifiability_audit::{
-    AliasedPair,
     BlockIdentity,
     DroppedColumn,
     IdentifiabilityAudit,
-    JointRankCertificate,
-    MapUniquenessError,
 };
 pub use indexed_response::{IndexedResponseError, SeparableCellMeasure};
 pub use joint_penalty::{

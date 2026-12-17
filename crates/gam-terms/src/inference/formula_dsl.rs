@@ -766,7 +766,7 @@ fn unquote_column(raw: &str) -> String {
 
 /// The reference a formula names the column `name` by: the bare name where it is
 /// an identifier, the backtick-quoted name otherwise. The inverse of
-/// [`unquote_column`]; a name no reference can denote (empty, or holding a
+/// `unquote_column`; a name no reference can denote (empty, or holding a
 /// backtick) is an error.
 pub fn column_reference(name: &str) -> Result<String, String> {
     if is_exact_ident(name) {
@@ -2914,12 +2914,19 @@ pub(crate) fn formula_rhs_terms(formula: &str) -> Result<(String, Vec<String>), 
     Ok((parsed.response_expr, parsed.rhs_terms))
 }
 
+/// Whether a formula's response gives event times: a `Surv(...)` or a `SurvInterval(...)` call.
+pub fn response_gives_event_times(response: &str) -> Result<bool, FormulaDslError> {
+    Ok(parse_surv_response(response)?.is_some() || parse_surv_interval_response(response)?.is_some())
+}
+
 /// The formula that [`parse_formula`] reads as `response` and the text `terms`. The response is
 /// a column's name, or a `Surv(...)` or `SurvInterval(...)` call.
 pub fn formula_text(response: &str, terms: &str) -> Result<String, String> {
-    let names_several = parse_surv_response(response)?.is_some()
-        || parse_surv_interval_response(response)?.is_some();
-    let left = if names_several { response.to_string() } else { column_reference(response)? };
+    let left = if response_gives_event_times(response)? {
+        response.to_string()
+    } else {
+        column_reference(response)?
+    };
     Ok(format!("{left} ~ {terms}"))
 }
 

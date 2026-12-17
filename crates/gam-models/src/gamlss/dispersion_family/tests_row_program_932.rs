@@ -4,19 +4,94 @@
 //! The `retired_*` functions are the closed forms production ran from `bf64d52d8`
 //! and `de14c2367` until the row programs replaced them, copied verbatim: the
 //! η-space score and observed Hessian, the third-derivative tensor, and the row
-//! kernel's working sets. The one departure is the Tweedie positive-row arm:
+//! kernel's working sets, and the plain row log-likelihoods. The one departure is the Tweedie positive-row arm:
 //! production moved from the saddlepoint density to the exact series density
 //! (#3511), so that arm carries the same closed forms with the series `ln W`'s
 //! `η_d`-derivatives from `tweedie_series` in place of the saddlepoint's
 //! `0.5 − κ·dev/2`. The first test holds every production surface to them on
-//! randomized rows of every member, shows the band resolves a one-part-per-million
-//! change in the supplied stacks, and pins each declaration's value channel to the
-//! row log-likelihood. The second races production's entry points against them.
+//! randomized rows of every member and shows the band resolves a
+//! one-part-per-million change in the supplied stacks. The second races production's entry points against them.
 #![cfg(test)]
 
 use super::*;
 use gam_math::paired_timing::{SpeedGate, paired_interleaved};
+use gam_math::special::stirling_gap;
 use statrs::function::gamma::ln_gamma;
+
+#[inline]
+fn retired_nb_loglik(yi: f64, mu: f64, theta: f64, wi: f64) -> f64 {
+    let log_theta_share = log_positive_share(theta, mu);
+    let log_mu_share = log_positive_share(mu, theta);
+    let s = gam_math::special::ln_gamma_shift_gap(theta, yi) - ln_gamma(yi + 1.0)
+        + theta * log_theta_share
+        + yi * log_mu_share;
+    -(s * -wi)
+}
+
+#[inline]
+fn retired_gamma_loglik(yi: f64, mu: f64, nu: f64, wi: f64) -> f64 {
+    let (_, excess) = gamma_response_ratio(yi, mu);
+    let s = stirling_gap(nu) + nu * log1p_minus_x(excess) - yi.ln();
+    -(s * -wi)
+}
+
+#[inline]
+fn retired_beta_divergence(yi: f64, mu: f64, one_minus_mu: f64) -> f64 {
+    let (t, s) = beta_divergence_ratios(yi, mu, one_minus_mu);
+    -mu * log1p_minus_x(t) - one_minus_mu * log1p_minus_x(s)
+}
+
+#[inline]
+fn retired_beta_loglik(yi: f64, mu: f64, phi: f64, wi: f64) -> f64 {
+    let one_minus_mu = 1.0 - mu;
+    let a = mu * phi;
+    let b = one_minus_mu * phi;
+    let s = stirling_gap(a) + stirling_gap(b) - stirling_gap(phi)
+        - phi * retired_beta_divergence(yi, mu, one_minus_mu)
+        - (yi.ln() + (-yi).ln_1p());
+    -(s * -wi)
+}
+
+#[inline]
+fn retired_tweedie_loglik_with_series(
+    yi: f64,
+    eta_mu: f64,
+    eta_d: f64,
+    p: f64,
+    wi: f64,
+    series: Option<TweedieSeries>,
+) -> f64 {
+    let two_minus_p = 2.0 - p;
+    let mu = eta_mu.exp();
+    let kappa = eta_d.exp();
+    let mean_term = mu.powf(two_minus_p) * (1.0 / two_minus_p);
+    let s = match series {
+        Some(series) if yi > 0.0 => {
+            let one_minus_p = 1.0 - p;
+            let response_term = mu.powf(one_minus_p) * (yi / one_minus_p);
+            -(kappa * (mean_term - response_term)) + series.log_series - yi.ln()
+        }
+        _ => -(mean_term * kappa),
+    };
+    -(s * -wi)
+}
+
+#[inline]
+fn retired_row_loglik(kind: DispersionFamilyKind, yi: f64, em: f64, ed: f64, wi: f64) -> f64 {
+    if wi <= 0.0 {
+        return 0.0;
+    }
+    match kind {
+        DispersionFamilyKind::NegativeBinomial => retired_nb_loglik(yi, em.exp(), ed.exp(), wi),
+        DispersionFamilyKind::Gamma => retired_gamma_loglik(yi, em.exp(), ed.exp(), wi),
+        DispersionFamilyKind::Beta => {
+            retired_beta_loglik(yi, gam_math::special::logistic(em), ed.exp(), wi)
+        }
+        DispersionFamilyKind::Tweedie { p } => {
+            retired_tweedie_loglik_with_series(yi, em, ed, p, wi, tweedie_row_series(yi, p, ed))
+        }
+    }
+}
 
 fn retired_eta_loglik_second(
     kind: DispersionFamilyKind,
@@ -289,7 +364,7 @@ fn retired_row_kernel(
         DispersionFamilyKind::NegativeBinomial => {
             let mu = em.exp();
             let theta = ed.exp();
-            let loglik = dispersion_nb_loglik(yi, mu, theta, wi);
+            let loglik = retired_nb_loglik(yi, mu, theta, wi);
             let mean_eta_information = if mu >= theta {
                 theta / (1.0 + theta / mu)
             } else {
@@ -323,7 +398,7 @@ fn retired_row_kernel(
         DispersionFamilyKind::Gamma => {
             let mu = em.exp();
             let nu = ed.exp();
-            let loglik = dispersion_gamma_loglik(yi, mu, nu, wi);
+            let loglik = retired_gamma_loglik(yi, mu, nu, wi);
             let s_nu = nu.ln() + 1.0 - mu.ln() - gam_math::special::digamma(nu) + yi.ln()
                 - (1.0 / mu) * yi;
             let info_nu = gam_math::special::trigamma(nu) - nu.recip();
@@ -344,7 +419,7 @@ fn retired_row_kernel(
             let mu = logit.mu;
             let phi = ed.exp();
             let q = logit.d1;
-            let loglik = dispersion_beta_loglik(yi, mu, phi, wi);
+            let loglik = retired_beta_loglik(yi, mu, phi, wi);
             let one_minus_mu = 1.0 - mu;
             let a = mu * phi;
             let b = one_minus_mu * phi;
@@ -380,7 +455,7 @@ fn retired_row_kernel(
             let mean_weight = wi * mu.powf(two_minus_p) / phi;
             let mean_response = em + (yi - mu) / mu;
             let series = tweedie_row_series(yi, p, ed);
-            let loglik = dispersion_tweedie_loglik_with_series(yi, em, ed, p, wi, series);
+            let loglik = retired_tweedie_loglik_with_series(yi, em, ed, p, wi, series);
             let one_minus_p = 1.0 - p;
             let (s_eta, curvature_eta) = if let Some(series) = series {
                 let kernel = mu.powf(two_minus_p) * (1.0 / two_minus_p)
@@ -543,177 +618,39 @@ fn retired_surfaces(row: Row) -> [f64; 9] {
     ]
 }
 
-/// The row's stacks with every supplied derivative entry and every jet-multiplying
-/// value moved by one part per million: the smallest stack error the agreement
-/// band has to resolve.
+/// The row's stacks with every entry the surfaces read moved by one part per
+/// million: the smallest stack error the agreement band has to resolve. The Beta
+/// mean and second-shape gap stay, so its two shapes don't move alike.
 fn corrupted(mut stacks: DispersionRowStacks) -> DispersionRowStacks {
-    let bump = 1.0 + 1e-6;
+    let bump = |stack: &mut [f64]| stack.iter_mut().for_each(|entry| *entry *= 1.0 + 1e-6);
     match &mut stacks {
-        DispersionRowStacks::NegativeBinomial {
-            digamma_gap,
-            trigamma_gap,
-            tetragamma_gap,
-            neg_log_theta_share,
-            mu_share,
-            theta_share,
-            ..
-        } => {
-            *digamma_gap *= bump;
-            *trigamma_gap *= bump;
-            *tetragamma_gap *= bump;
-            *neg_log_theta_share *= bump;
-            *mu_share *= bump;
-            *theta_share *= bump;
+        DispersionRowStacks::NegativeBinomial { ln_gamma_gap, theta_gap, mu_gap, .. } => {
+            for stack in [ln_gamma_gap, theta_gap, mu_gap] {
+                bump(stack);
+            }
         }
-        DispersionRowStacks::Gamma {
-            response_fit,
-            response_excess,
-            response_ratio,
-            shape_gap_first,
-            shape_gap_second,
-            shape_gap_third,
-            ..
-        } => {
-            *response_fit *= bump;
-            *response_excess *= bump;
-            *response_ratio *= bump;
-            *shape_gap_first *= bump;
-            *shape_gap_second *= bump;
-            *shape_gap_third *= bump;
+        DispersionRowStacks::Gamma { response_fit, shape_gap, .. } => {
+            for stack in [response_fit, shape_gap] {
+                bump(stack);
+            }
         }
-        DispersionRowStacks::Beta {
-            mean_first,
-            mean_second,
-            mean_third,
-            divergence,
-            divergence_first,
-            divergence_second,
-            divergence_third,
-            precision_gap_first,
-            precision_gap_second,
-            precision_gap_third,
-            first_shape_gap_first,
-            first_shape_gap_second,
-            first_shape_gap_third,
-            ..
-        } => {
-            *mean_first *= bump;
-            *mean_second *= bump;
-            *mean_third *= bump;
-            *divergence *= bump;
-            *divergence_first *= bump;
-            *divergence_second *= bump;
-            *divergence_third *= bump;
-            *precision_gap_first *= bump;
-            *precision_gap_second *= bump;
-            *precision_gap_third *= bump;
-            *first_shape_gap_first *= bump;
-            *first_shape_gap_second *= bump;
-            *first_shape_gap_third *= bump;
+        DispersionRowStacks::Beta { mean, divergence, gaps: [precision, first, _], .. } => {
+            bump(&mut mean[1..]);
+            for stack in [divergence, precision, first] {
+                bump(stack);
+            }
         }
-        DispersionRowStacks::TweediePositive {
-            mean_term,
-            mean_first,
-            mean_second,
-            mean_third,
-            response_term,
-            response_first,
-            response_second,
-            response_third,
-            series_first,
-            series_second,
-            series_third,
-            ..
-        } => {
-            *mean_term *= bump;
-            *mean_first *= bump;
-            *mean_second *= bump;
-            *mean_third *= bump;
-            *response_term *= bump;
-            *response_first *= bump;
-            *response_second *= bump;
-            *response_third *= bump;
-            *series_first *= bump;
-            *series_second *= bump;
-            *series_third *= bump;
+        DispersionRowStacks::TweediePositive { mean_term, response_term, log_series, .. } => {
+            for stack in [mean_term, response_term, log_series] {
+                bump(stack);
+            }
         }
-        DispersionRowStacks::TweedieZero {
-            mean_term,
-            mean_first,
-            mean_second,
-            mean_third,
-            ..
-        } => {
-            *mean_term *= bump;
-            *mean_first *= bump;
-            *mean_second *= bump;
-            *mean_third *= bump;
-        }
+        DispersionRowStacks::TweedieZero { mean_term, .. } => bump(mean_term),
     }
     stacks
 }
 
-/// The row's stacks with the value entries production leaves at zero filled in,
-/// so the order-2 surface's value is the row log-likelihood.
-fn with_values(mut stacks: DispersionRowStacks, row: Row) -> DispersionRowStacks {
-    match &mut stacks {
-        DispersionRowStacks::NegativeBinomial {
-            theta,
-            count,
-            ln_gamma_count,
-            ln_gamma_gap,
-            neg_log_mu_share,
-            ..
-        } => {
-            *ln_gamma_count = ln_gamma(*count + 1.0);
-            *ln_gamma_gap = gam_math::special::ln_gamma_shift_gap(*theta, *count);
-            *neg_log_mu_share = -log_positive_share(row.eta_mu.exp(), *theta);
-        }
-        DispersionRowStacks::Gamma {
-            shape,
-            log_response,
-            shape_gap,
-            ..
-        } => {
-            *log_response = row.y.ln();
-            *shape_gap = stirling_gap(*shape);
-        }
-        DispersionRowStacks::Beta {
-            precision,
-            mean,
-            log_response,
-            log_complement,
-            precision_gap,
-            first_shape_gap,
-            second_shape_gap,
-            ..
-        } => {
-            *log_response = row.y.ln();
-            *log_complement = (-row.y).ln_1p();
-            *precision_gap = stirling_gap(*precision);
-            *first_shape_gap = stirling_gap(*mean * *precision);
-            *second_shape_gap = stirling_gap((1.0 - *mean) * *precision);
-        }
-        DispersionRowStacks::TweediePositive {
-            series_value,
-            log_normalizer,
-            ..
-        } => {
-            // A Tweedie stack comes only from a Tweedie row; any other kind poisons
-            // the value channel instead of passing silently.
-            let power = match row.kind {
-                DispersionFamilyKind::Tweedie { p } => p,
-                _ => f64::NAN,
-            };
-            *series_value = tweedie_series(row.y, power, row.eta_d).log_series;
-            *log_normalizer = -row.y.ln();
-        }
-        DispersionRowStacks::TweedieZero { .. } => {}
-    }
-    stacks
-}
-
-const ENTRY_CHANNELS: [&str; 16] = [
+const ENTRY_CHANNELS: [&str; 17] = [
     "weights_mm",
     "weights_md",
     "weights_dd",
@@ -730,12 +667,13 @@ const ENTRY_CHANNELS: [&str; 16] = [
     "kernel_mean_response",
     "kernel_disp_weight",
     "kernel_disp_response",
+    "row_loglik",
 ];
 
 /// Worst disagreement, in bands, between production's entry points and the
 /// retired hand ones over `rows`, per entry channel.
-fn entry_point_worst(rows: &[Row]) -> [f64; 16] {
-    let mut worst = [0.0_f64; 16];
+fn entry_point_worst(rows: &[Row]) -> [f64; 17] {
+    let mut worst = [0.0_f64; 17];
     for row in rows {
         let Row {
             kind,
@@ -773,6 +711,10 @@ fn entry_point_worst(rows: &[Row]) -> [f64; 16] {
             (kernel.mean_response, retired_kernel.mean_response),
             (kernel.disp_weight, retired_kernel.disp_weight),
             (kernel.disp_response, retired_kernel.disp_response),
+            (
+                dispersion_row_loglik(row.kind, row.y, row.eta_mu, row.eta_d, row.weight),
+                retired_row_loglik(row.kind, row.y, row.eta_mu, row.eta_d, row.weight),
+            ),
         ];
         for (channel, (production, retired)) in pairs.into_iter().enumerate() {
             worst[channel] = worst[channel].max(in_bands(production, retired));
@@ -782,8 +724,8 @@ fn entry_point_worst(rows: &[Row]) -> [f64; 16] {
 }
 
 /// Every production surface of every member reproduces the retired hand
-/// derivatives to roundoff, the band that says so resolves a one-part-per-million
-/// stack error, and each declaration's value channel is the row log-likelihood.
+/// derivatives and log-likelihood to roundoff, and the band that says so resolves
+/// a one-part-per-million stack error.
 #[test]
 fn dispersion_row_programs_match_the_retired_hand_derivatives_932() {
     let mut failures = Vec::new();
@@ -792,7 +734,6 @@ fn dispersion_row_programs_match_the_retired_hand_derivatives_932() {
         let name = member.label();
         let mut agreement = [0.0_f64; 9];
         let mut corruption = [0.0_f64; 9];
-        let mut value = 0.0_f64;
         for row in &rows {
             let stacks = DispersionRowStacks::at(row.kind, row.y, row.eta_mu, row.eta_d, 3);
             let retired = retired_surfaces(*row);
@@ -803,9 +744,6 @@ fn dispersion_row_programs_match_the_retired_hand_derivatives_932() {
                 corruption[channel] =
                     corruption[channel].max(in_bands(corrupt[channel], retired[channel]));
             }
-            let (program_value, _, _) = with_values(stacks, *row).order2();
-            let loglik = dispersion_row_loglik(row.kind, row.y, row.eta_mu, row.eta_d, 1.0);
-            value = value.max(in_bands(program_value, loglik));
         }
         let entry = entry_point_worst(&rows);
         for (channel, label) in STACK_CHANNELS.into_iter().enumerate() {
@@ -833,12 +771,6 @@ fn dispersion_row_programs_match_the_retired_hand_derivatives_932() {
             if !(entry[channel] <= 1.0) {
                 failures.push(format!("{name} {label}: {:.3e} bands", entry[channel]));
             }
-        }
-        eprintln!(
-            "DISPERSION-ROW-PROGRAM-932 member={name} value_vs_row_loglik_in_bands={value:.3e}"
-        );
-        if !(value <= 1.0) {
-            failures.push(format!("{name} value channel: {value:.3e} bands"));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
@@ -928,6 +860,16 @@ where
         fold += mm + md + dd;
     }
     fold
+}
+
+#[inline(never)]
+fn loglik_pass<F>(rows: &[Row], nudge: f64, entry: F) -> f64
+where
+    F: Fn(DispersionFamilyKind, f64, f64, f64, f64) -> f64,
+{
+    rows.iter()
+        .map(|row| entry(row.kind, row.y, row.eta_mu + nudge, row.eta_d, row.weight))
+        .sum()
 }
 
 #[inline(never)]
@@ -1038,6 +980,16 @@ fn dispersion_row_programs_are_not_slower_than_the_retired_hand_932() {
                     seed + 2,
                     |nudge| kernel_pass(rows, nudge, dispersion_row_kernel),
                     |nudge| kernel_pass(rows, nudge, retired_row_kernel),
+                ),
+            ),
+            (
+                "row_loglik",
+                paired_interleaved(
+                    reps,
+                    passes,
+                    seed + 3,
+                    |nudge| loglik_pass(rows, nudge, dispersion_row_loglik),
+                    |nudge| loglik_pass(rows, nudge, retired_row_loglik),
                 ),
             ),
         ] {

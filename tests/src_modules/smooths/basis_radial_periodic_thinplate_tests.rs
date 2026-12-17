@@ -3944,48 +3944,6 @@ fn hybrid_duchon_fractional_power_is_refused_in_every_dimension_3541() {
 }
 
 #[test]
-fn resolve_duchon_orders_yields_existing_kernel_for_all_dims_issue_875() {
-    // Issue #875: the latent Duchon design hard-coded s = 0 and the m-derived
-    // null space, so the pure polyharmonic kernel `r^{2(p+s)-d}` failed to
-    // *exist* (`2(p+s) > d`) at latent_dim >= 4 with m = 2. The fix routes
-    // through `resolve_duchon_orders`, which must lift `s` (and, if pure-mode
-    // CPD requires it, the null-space order) until the kernel exists — for
-    // EVERY ambient dimension, including the even-d `2(p+s)=d` log boundary.
-    let requested = duchon_nullspace_from_test_m(2); // == DuchonNullspaceOrder::Linear
-    for dim in 1..=8usize {
-        let (nullspace, power) = resolve_duchon_orders(dim, requested, 0, None);
-        let p = duchon_p_from_nullspace_order(nullspace);
-        // Kernel-existence: 2(p+s) > d strictly.
-        assert!(
-            2 * (p + power) > dim,
-            "dim={dim}: resolved p={p}, s={power} violates 2(p+s) > d"
-        );
-        // Pure-mode CPD vs polynomial null space P_p: 2s < d.
-        assert!(
-            2 * power < dim,
-            "dim={dim}: resolved s={power} violates pure-mode CPD 2s < d"
-        );
-        // The resolver never weakens the requested null-space order.
-        assert!(
-            duchon_p_from_nullspace_order(nullspace) >= duchon_p_from_nullspace_order(requested),
-            "dim={dim}: resolver decreased the requested null-space order"
-        );
-        // And the concrete kernel-order validator accepts the resolved pair.
-        validate_duchon_kernel_orders(None, p, power as f64, dim).unwrap_or_else(|e| {
-            panic!("dim={dim}: resolved (p={p}, s={power}) rejected by validator: {e}")
-        });
-    }
-}
-
-fn duchon_nullspace_from_test_m(m: usize) -> DuchonNullspaceOrder {
-    match m {
-        1 => DuchonNullspaceOrder::Zero,
-        2 => DuchonNullspaceOrder::Linear,
-        other => DuchonNullspaceOrder::Degree(other - 1),
-    }
-}
-
-#[test]
 fn filter_penalty_candidates_preserves_matching_kronecker_factors() {
     let s = array![[1.0, -1.0], [-1.0, 1.0]];
     let identity = Array2::<f64>::eye(2);

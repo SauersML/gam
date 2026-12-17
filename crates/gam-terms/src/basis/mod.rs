@@ -61,7 +61,7 @@ pub mod radial_profile;
 
 // ---- Flat re-exports: preserve the external `basis::X` path surface ----
 
-pub use internal::{generate_full_knot_vector, quantile_knot_support};
+pub use internal::{generate_full_knot_vector, quantile_knot_support, quantile_knots};
 
 pub use constant_curvature_smooth::{
     ConstantCurvatureBasisSpec, ConstantCurvatureIdentifiability, ConstantCurvatureKernelPsiJets,
@@ -87,14 +87,13 @@ pub use measure_jet_smooth::{
     MeasureJetIdentifiability, MeasureJetRangeBracket, affine_function_nullspace_form,
     build_measure_jet_basis, build_measure_jet_basis_psi_derivatives, measure_jet_affine_head_lift,
     measure_jet_band,
-    measure_jet_energy_form, measure_jet_function_weights, measure_jet_ln_range_window,
-    measure_jet_multiscale_mode,
+    measure_jet_energy_form, measure_jet_ln_range_window, measure_jet_multiscale_mode,
     measure_jet_quadrature_nodes, measure_jet_range_bracket,
     measure_jet_range_feasibility_ceiling, measure_jet_support_curve,
     realized_measure_jet_length_scale,
 };
 
-pub(crate) use measure_jet_smooth::measure_jet_alpha_window;
+pub(crate) use measure_jet_smooth::{measure_jet_alpha_window, measure_jet_chart_at_length_scale};
 
 pub use sphere_spec::{
     SphereMethod, SphereWahbaKernel, SphericalSplineBasisSpec, SphericalSplineIdentifiability,

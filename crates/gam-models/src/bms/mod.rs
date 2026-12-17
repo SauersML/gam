@@ -16,17 +16,13 @@ use crate::fit_orchestration::drivers::{
 };
 use crate::inference::predict_io::FittedLatentScoreMap;
 use crate::marginal_slope_shared::{
-    CoeffSupport, ObservedDenestedCellPartials, SparsePrimaryCoeffJetView, add_optional_matrix,
-    add_optional_vector, add_two_surface_psi_outer,
-    build_denested_partition_cells as shared_denested_partition_cells, chunked_row_reduction,
+    build_denested_partition_cells as shared_denested_partition_cells,
     eval_coeff4_at, first_parameter_directional_order2_terms, first_parameter_order2_terms,
-    observed_denested_calibration_newton_coefficients as shared_observed_denested_calibration_newton_coefficients,
-    observed_denested_cell_partials as shared_observed_denested_cell_partials, outer_row_indices,
-    outer_weighted_rows, parameter_block_specs_match_rows, probit_frailty_scale,
+    observed_denested_cell_partials as shared_observed_denested_cell_partials,
+    parameter_block_specs_match_rows, probit_frailty_scale,
     psi_derivative_location, scale_coeff4, second_parameter_order2_terms,
 };
 use crate::model_types::UnifiedFitResult;
-use crate::outer_subsample::WeightedOuterRow;
 use crate::parameter_block::ParameterBlockInput;
 use crate::probability::{
     chi_square_sf, normal_cdf, normal_logcdf, normal_pdf, normal_two_sided_probability,
@@ -55,7 +51,7 @@ use ndarray::{Array1, Array2, ArrayView1, ArrayView2, ArrayViewMut1, s};
 use rayon::iter::{IntoParallelIterator, IntoParallelRefIterator, ParallelIterator};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 mod alo_replay;
@@ -137,15 +133,6 @@ pub struct BernoulliMarginalSlopeTermSpec {
     pub score_warp: Option<DeviationBlockConfig>,
     pub link_dev: Option<DeviationBlockConfig>,
     pub latent_z_policy: LatentZPolicy,
-    /// Out-of-fold Stage-1 score-influence Jacobian `J = ∂z/∂θ₁` (n × p₁)
-    /// from cross-fitting a CTN transformation-normal Stage-1 model (#461).
-    /// When `Some`, the realized leakage directions `Z_infl = diag(s_f·β̂₀)·J`
-    /// are absorbed as a null-penalized block so the joint solve makes the
-    /// β estimating equation orthogonal to `span(Z_infl)` — the x-dependent
-    /// realization of `ψ − Π_η[ψ]`. `None` ⇒ raw `--z-column` with no CTN
-    /// Stage-1, in which case the free 1-D `score_warp` spline is the
-    /// fallback basis (it spans only the x-free leakage column).
-    pub score_influence_jacobian: Option<Array2<f64>>,
     /// Residual genetic repair block (gam#2924): `K` conditionally centred
     /// features entering the genetic drive with constant, ridge-shrunk
     /// coefficients, the anchor integrating the joint `(z, r)` law. `None` is
@@ -304,9 +291,8 @@ impl Default for LatentMeasureSpec {
 /// standardised moment against the span's non-constant directions, each at
 /// level `AUTO_Z_CONDITIONAL_RAO_ALPHA`.
 ///
-/// A `None` p-value means the test could not be formed — no span was supplied
-/// (a CTN influence absorber owns the conditional leakage), or the span has no
-/// usable direction — which is not evidence of structure.
+/// A `None` p-value means the test could not be formed — no span was supplied,
+/// or the span has no usable direction — which is not evidence of structure.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ConditionalLawEvidence {
     pub mean_p_value: Option<f64>,
@@ -326,10 +312,15 @@ impl ConditionalLawEvidence {
         Self::fires(self.mean_p_value, self.alpha) || Self::fires(self.variance_p_value, self.alpha)
     }
 
+    /// The third standardised moment of the score moves on the span.
+    pub fn shape_moves(&self) -> bool {
+        Self::fires(self.skewness_p_value, self.alpha)
+    }
+
     /// Any tested moment of the conditional law moves on the span: one pooled
     /// law then misstates the law in context.
     pub fn law_moves(&self) -> bool {
-        self.mean_or_variance_moves() || Self::fires(self.skewness_p_value, self.alpha)
+        self.mean_or_variance_moves() || self.shape_moves()
     }
 
     pub(crate) fn summary(&self) -> String {
@@ -395,18 +386,14 @@ pub struct ClosedFormAnchorResidual {
     /// Nodes of the estimated law.
     pub nodes: usize,
     /// `P(Σ_k λ_k χ²_1 > residual_energy)`: the residual energy's upper tail under
-    /// an exactly Gaussian score, `0` below the subnormal range. `None` in a payload
-    /// written before it was recorded, whose decision was the sign of `excess_kl`.
-    #[serde(default)]
-    pub null_p_value: Option<f64>,
+    /// an exactly Gaussian score, `0` below the subnormal range.
+    pub null_p_value: f64,
     /// The relative error bound on `null_p_value`
-    /// ([`crate::probability::TailProbability::relative_error`]); `1` or more where
-    /// the tail is not resolved, as below the subnormal range.
-    #[serde(default)]
-    pub null_p_value_relative_error: Option<f64>,
+    /// ([`crate::probability::TailProbability::relative_error`]); `1` where the tail
+    /// is not resolved, as below the subnormal range.
+    pub null_p_value_relative_error: f64,
     /// `(Σλ)²/Σλ²`, the null law's effective number of modes.
-    #[serde(default)]
-    pub null_modes: Option<f64>,
+    pub null_modes: f64,
     /// The decision, `closed_form_kept_by_null_tail`: the closed form was kept.
     pub closed_form_chosen: bool,
 }
@@ -831,7 +818,7 @@ impl ClosedFormAnchorResidual {
                     weights.len()
                 )
             })?;
-            (tail.probability, tail.relative_error, kept)
+            (tail.probability, tail.relative_error.min(1.0), kept)
         };
         Ok(Self {
             excess_kl,
@@ -840,9 +827,9 @@ impl ClosedFormAnchorResidual {
             effective_n,
             anchors,
             nodes,
-            null_p_value: Some(null_p_value),
-            null_p_value_relative_error: Some(relative_error),
-            null_modes: Some(if sum_sq > 0.0 { sum * sum / sum_sq } else { 0.0 }),
+            null_p_value,
+            null_p_value_relative_error: relative_error,
+            null_modes: if sum_sq > 0.0 { sum * sum / sum_sq } else { 0.0 },
             closed_form_chosen,
         })
     }
@@ -851,20 +838,17 @@ impl ClosedFormAnchorResidual {
         format!(
             "D̂ = Σ w (r² − 2·se²)/π(1−π) = {:.4e} (Σ w r²/π(1−π) = {:.4e}, Σ w se²/π(1−π) = \
              {:.4e}) over {} anchors, n_eff = {:.1}, estimated law of {} nodes; P(Σ w r²/π(1−π) \
-             beyond an exactly Gaussian score's) = {} (relative error {}) over {} null modes, \
-             against {}: {}",
+             beyond an exactly Gaussian score's) = {:.3e} (relative error {:.1e}) over {:.2} null \
+             modes, against {}: {}",
             self.excess_kl,
             self.residual_energy,
             self.noise_energy,
             self.anchors,
             self.effective_n,
             self.nodes,
-            self.null_p_value
-                .map_or_else(|| "not recorded".to_string(), |p| format!("{p:.3e}")),
-            self.null_p_value_relative_error
-                .map_or_else(|| "not recorded".to_string(), |e| format!("{e:.1e}")),
-            self.null_modes
-                .map_or_else(|| "unrecorded".to_string(), |m| format!("{m:.2}")),
+            self.null_p_value,
+            self.null_p_value_relative_error,
+            self.null_modes,
             CLOSED_FORM_CERTIFICATE_ALPHA,
             if self.closed_form_chosen {
                 "the closed form is kept"
@@ -985,9 +969,9 @@ pub enum LatentLawConsumed {
         /// certificate can be taken, which `uncertified` then names; a model is
         /// never persisted with neither.
         certificate: Option<MovingLawCertificate>,
-        /// Why no certificate was taken: the anchor is one the certificate does
-        /// not evaluate. `arm` is then the arm the default fits first.
-        #[serde(default)]
+        /// What no certificate covers. Without one, the anchor is one the
+        /// certificate does not evaluate, and `arm` is the arm the default fits
+        /// first; beside one, a score still moves in a way no arm follows.
         uncertified: Option<String>,
     },
     /// `latent_measure = "global-empirical"`: the pooled law of the score,
@@ -1021,7 +1005,6 @@ pub enum LatentLawConsumed {
         /// with neither.
         residual: Option<ClosedFormAnchorResidual>,
         /// Why the excess anchoring loss of a failing declaration was not measured.
-        #[serde(default)]
         uncertified: Option<String>,
     },
 }
@@ -1048,9 +1031,9 @@ impl LatentLawConsumed {
         }
     }
 
-    /// The reason no certificate was taken, when the fit recorded one instead: a
-    /// default whose anchor the certificate cannot evaluate. `None` for every
-    /// certified or declared law, and for a provisional record.
+    /// Why the law is not certified, when the fit recorded a reason: a default whose
+    /// anchor the certificate cannot evaluate, or a moving shape no arm follows.
+    /// `None` for every certified or declared law, and for a provisional record.
     pub fn uncertified_reason(&self) -> Option<&str> {
         match self {
             Self::GaussianUncertified { missing, .. } => Some(missing),
@@ -1073,7 +1056,7 @@ impl LatentLawConsumed {
         self.require_recorded(context)?;
         match self.uncertified_reason() {
             Some(reason) => Err(format!(
-                "{context}: the {} law carries no certificate: {reason}",
+                "{context}: the {} law is not certified: {reason}",
                 self.label()
             )),
             None => Ok(()),
@@ -1194,8 +1177,8 @@ impl std::fmt::Display for LatentLawRefusal {
             Self::LocationScaleSpanUnavailable { context } => write!(
                 f,
                 "{context}: latent_measure=\"conditional-location-scale\" fits m(a) and v(a) on \
-                 the marginal-index span, and no span is available here (a CTN influence absorber \
-                 owns the conditional leakage). Use the default latent measure"
+                 the marginal-index span, and no span is available here. Use the default latent \
+                 measure"
             ),
             Self::MovingLawFoldUnfittable {
                 context,
@@ -1272,48 +1255,18 @@ pub enum LatentMeasureKind {
     },
     LocalEmpirical {
         feature_cols: Vec<usize>,
-        #[serde(default)]
-        input_scales: Option<Vec<f64>>,
+        input_scales: Vec<f64>,
         centers: Vec<Vec<f64>>,
+        /// One law per centre, then the pooled law.
         grids: Vec<EmpiricalZGrid>,
         top_k: usize,
+        /// The kernel width and the pooled law's weight of
+        /// `estimated_latent_law::LocalLawResolution`.
         bandwidth: f64,
-        /// How a row's mixture weights are formed from its centre distances.
-        /// Absent on laws saved before gam#2926, which keep the meaning they
-        /// were fitted under.
-        #[serde(default)]
-        mixture: LocalLawMixture,
+        floor: f64,
         #[serde(skip)]
         train_row_mixtures: Arc<Vec<Vec<(usize, f64)>>>,
     },
-}
-
-/// How a row's local-law mixture weights are formed from its distances to the
-/// context centres (gam#2926). Every row's weights come from one function,
-/// `estimated_latent_law::local_empirical_mixture_for_point`, at fit and at
-/// prediction alike.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum LocalLawMixture {
-    /// The `top_k` nearest centres with Gaussian kernel weights, renormalised:
-    /// the meaning a saved local law has always had (the fit-time builder that
-    /// once minted one, removed after bd1c5ac5c5, used `top_k = 4` and
-    /// `bandwidth = 1.0`). A row's law jumps where the ranking at rank `top_k`
-    /// swaps, because a centre enters or leaves the mixture with a nonzero
-    /// weight.
-    #[default]
-    NearestNormalized,
-    /// Kernel weights `K(d) = exp(−d²/2h²)` of the `top_k` nearest centres less
-    /// the `(top_k + 1)`-th centre's value, so a centre's weight reaches zero
-    /// exactly where it leaves the top `top_k`, plus the pooled law — the grid
-    /// after the context grids — at the weight `floor` in units of `K(0) = 1`,
-    /// renormalised. The floor keeps the normaliser positive where the
-    /// `top_k + 1` nearest centres tie, so the law is continuous in the
-    /// covariates everywhere. New fits mint it with `top_k = 4`, and with the
-    /// bandwidth in the scaled covariates and the floor that minimise the
-    /// cross-fitted CRPS of the score
-    /// (`local_law_resolution::select_local_law_resolution`, gam#3610).
-    VanishingAtTruncation { floor: f64 },
 }
 
 /// How the flexible row algebra integrates a row over its latent law — the one
@@ -1363,7 +1316,7 @@ impl LatentMeasureKind {
                 grids,
                 top_k,
                 bandwidth,
-                mixture,
+                floor,
                 ..
             } => {
                 if feature_cols.is_empty() {
@@ -1376,21 +1329,15 @@ impl LatentMeasureKind {
                         "{context} local empirical latent measure needs centers"
                     ));
                 }
-                let pooled_grids =
-                    usize::from(matches!(mixture, LocalLawMixture::VanishingAtTruncation { .. }));
-                if grids.len() != centers.len() + pooled_grids {
+                if grids.len() != centers.len() + 1 {
                     return Err(format!(
-                        "{context} local empirical latent measure center/grid length mismatch: \
-                         centers={}, grids={}, expected {} (a floored mixture carries the pooled \
-                         law after the context grids)",
+                        "{context} local empirical latent measure needs one grid per center and \
+                         the pooled grid after them: centers={}, grids={}",
                         centers.len(),
-                        grids.len(),
-                        centers.len() + pooled_grids
+                        grids.len()
                     ));
                 }
-                if let LocalLawMixture::VanishingAtTruncation { floor } = mixture
-                    && !(floor.is_finite() && *floor > 0.0)
-                {
+                if !(floor.is_finite() && *floor > 0.0) {
                     return Err(format!(
                         "{context} local empirical latent measure pooled floor must be finite \
                          and positive, got {floor}"
@@ -1407,20 +1354,18 @@ impl LatentMeasureKind {
                         "{context} local empirical latent measure bandwidth must be finite and positive, got {bandwidth}"
                     ));
                 }
-                if let Some(scales) = input_scales.as_ref() {
-                    if scales.len() != feature_cols.len() {
+                if input_scales.len() != feature_cols.len() {
+                    return Err(format!(
+                        "{context} local empirical latent measure input scale dimension mismatch: scales={}, features={}",
+                        input_scales.len(),
+                        feature_cols.len()
+                    ));
+                }
+                for (scale_idx, scale) in input_scales.iter().enumerate() {
+                    if !(scale.is_finite() && *scale > 0.0) {
                         return Err(format!(
-                            "{context} local empirical latent measure input scale dimension mismatch: scales={}, features={}",
-                            scales.len(),
-                            feature_cols.len()
+                            "{context} local empirical latent measure input scale {scale_idx} must be finite and positive, got {scale}"
                         ));
-                    }
-                    for (scale_idx, scale) in scales.iter().enumerate() {
-                        if !(scale.is_finite() && *scale > 0.0) {
-                            return Err(format!(
-                                "{context} local empirical latent measure input scale {scale_idx} must be finite and positive, got {scale}"
-                            ));
-                        }
                     }
                 }
                 for (center_idx, center) in centers.iter().enumerate() {
@@ -1508,7 +1453,7 @@ impl LatentMeasureKind {
             grids,
             top_k,
             bandwidth,
-            mixture,
+            floor,
             ..
         } = self
         else {
@@ -1522,13 +1467,17 @@ impl LatentMeasureKind {
                 conditioning.ncols()
             ));
         }
+        let resolution = estimated_latent_law::LocalLawResolution {
+            bandwidth: *bandwidth,
+            floor: *floor,
+        };
         let train_row_mixtures = conditioning
             .rows()
             .into_iter()
             .map(|row| {
                 let point = row.to_vec();
                 estimated_latent_law::local_empirical_mixture_for_point(
-                    &point, centers, *top_k, *bandwidth, *mixture,
+                    &point, centers, *top_k, resolution,
                 )
             })
             .collect::<Result<Vec<_>, String>>()?;
@@ -1539,7 +1488,7 @@ impl LatentMeasureKind {
             grids: grids.clone(),
             top_k: *top_k,
             bandwidth: *bandwidth,
-            mixture: *mixture,
+            floor: *floor,
             train_row_mixtures: Arc::new(train_row_mixtures),
         })
     }
@@ -1912,14 +1861,6 @@ pub struct LatentZConditionalCalibration {
     /// and never reads their uncertainty. Verified rather than assumed -- the
     /// only production consumer of this matrix is the Murphy-Topel assembly in
     /// `block_specs.rs`, which runs at fit.
-    ///
-    /// `#[serde(default)]` so a model saved before gam#2484 -- carrying the two
-    /// retired per-stage blocks and no joint -- still deserializes on the
-    /// predict path. An empty default is NOT a silent zero: it is refused at the
-    /// single point of consumption (see
-    /// [`Self::generated_regressor_correction`]), because a covariance that
-    /// quietly vanishes is exactly the failure this issue exists to prevent.
-    #[serde(default)]
     pub theta1_cov: Array2<f64>,
 }
 
@@ -2289,20 +2230,14 @@ impl LatentZConditionalCalibration {
                 vb.ncols()
             ));
         }
-        // gam#2484: refuse an absent or ill-shaped first-stage covariance rather
-        // than multiplying by it. This fires for a payload written before the
-        // joint covariance existed (`theta1_cov` defaults to `0×0` there); such
-        // a model cannot supply the term, and silently contributing nothing
-        // would understate the interval by exactly the amount the correction
-        // exists to add.
+        // gam#2484: an ill-shaped first-stage covariance is refused, because leaving
+        // the term out would understate the interval by exactly the amount the
+        // correction exists to add.
         let dim_theta1 = self.theta1_dim();
         if self.theta1_cov.nrows() != dim_theta1 || self.theta1_cov.ncols() != dim_theta1 {
             return Err(format!(
                 "generated_regressor_correction: the first-stage covariance is {}×{} but \
-                 theta1 has dimension {dim_theta1}. A calibration deserialized from a payload \
-                 written before gam#2484 carries no joint first-stage covariance, and one \
-                 written before gam#3030 omits the constant variance stage; refit rather \
-                 than publishing an uncorrected interval.",
+                 theta1 has dimension {dim_theta1}",
                 self.theta1_cov.nrows(),
                 self.theta1_cov.ncols()
             ));
@@ -3468,14 +3403,6 @@ pub(crate) fn build_latent_measure_decision(
 /// The standard-normal adequacy verdict on a latent-z sample: every statistic
 /// the gate forms, beside the bound it was judged against.
 ///
-/// The gate used to return a bare `bool`, and all three of its call sites threw
-/// the evidence away. That is why "how far is the calibrated residual from
-/// standard normal when the gate trips?" could not be answered from a fit --
-/// the failing clause and its margin existed only inside the conjunction and
-/// were discarded at the `&&`. The conjunction now lives in `Self::passes`
-/// and the evidence survives it, which is what lets the conditional
-/// location-scale branch say what the data did (gam#2484).
-///
 /// Every field is in the units of its own clause; no field is a ratio, so a
 /// consumer can report either the raw statistic or its margin.
 ///
@@ -3873,82 +3800,16 @@ pub(crate) fn weighted_tail_mass(
 // Cross-module constants — declared here so all submodules can reach them
 // via `use super::*` without promoting implementation details to pub(crate).
 // ---------------------------------------------------------------------------
-/// Upper bound (and large-`n` default) for rows-per-chunk in the parallel
-/// row-accumulation phases.
-///
-/// This is also a hard *ceiling* the [`bms_row_chunk_size`] chunk sizing must
-/// respect: several per-chunk fast paths (block-Hessian / block-gradient
-/// assembly) allocate fixed `[0.0f64; ROW_CHUNK_SIZE]` stack buffers and index
-/// them by the chunk's local row position, so a chunk may never carry more than
-/// `ROW_CHUNK_SIZE` rows.
-pub(super) const ROW_CHUNK_SIZE: usize = 1024;
-/// Floor for rows-per-chunk: below it the per-chunk scratch allocation +
-/// scheduler hand-off cost dominates the row arithmetic. Small enough that a
-/// moderate `n` on a many-core box still carves several chunks per worker.
-pub(super) const ROW_CHUNK_MIN: usize = 64;
-/// Target number of row-chunks per rayon worker for the BMS exact-Newton
-/// row-fan-out phases (gradient / HVP / diagonal directional-derivative sweeps).
-///
-/// Several chunks per worker keeps the pool load-balanced across the uneven
-/// per-row cost tail (work-stealing moves whole chunks, never partial sums) so
-/// the heavy coord-corrections / row-stream phases saturate the cores instead
-/// of stranding the tail on one worker.
-pub(super) const ROW_CHUNKS_PER_WORKER: usize = 4;
-
-/// Pool-aware rows-per-chunk for the BMS exact-Newton row fan-outs.
-///
-/// A *fixed* `ROW_CHUNK_SIZE` divisor makes the chunk **count** scale with `n`,
-/// so at moderate `n` (e.g. `n = 10·ROW_CHUNK_SIZE` on a 64-core box) the
-/// `into_par_iter` over `⌈n/ROW_CHUNK_SIZE⌉` chunks has far fewer tasks than
-/// workers and most cores idle — the measured ~30-90% core utilization on the
-/// biobank coord-corrections / row-stream phases. This sizes the chunk so the
-/// chunk count targets `ROW_CHUNKS_PER_WORKER × worker_count` (the same policy
-/// `chunked_row_reduction` uses), clamped to `[ROW_CHUNK_MIN, ROW_CHUNK_SIZE]`:
-///
-/// * the `ROW_CHUNK_SIZE` ceiling is mandatory — the block-assembly fast paths
-///   index fixed `[…; ROW_CHUNK_SIZE]` stack buffers by local row, so a chunk
-///   can never exceed it. At large `n` the per-1024-row count already exceeds
-///   the worker count, so the clamp costs nothing there;
-/// * the `ROW_CHUNK_MIN` floor stops sub-floor fan-out at tiny `n`.
-///
-/// Reproducibility contract (#1045): the worker count used here is the
-/// process-stable machine parallelism (`reproducible_chunk_parallelism`), NOT
-/// the live `rayon::current_num_threads()` of the executing (possibly scoped,
-/// possibly shrunk) pool. Keying the chunk *count* — and hence the chunk
-/// boundaries `chunk_idx·chunk → (chunk_idx+1)·chunk` — to the transient pool
-/// size made the per-chunk row sums regroup when the pool was narrowed, so a
-/// fit reduced over these chunks and fed into the iterative REML optimizer moved
-/// its `(ρ, λ)` selection with the pool size. Anchoring to a process constant
-/// makes the boundaries — and therefore the `try_fold`/`try_reduce` reduction
-/// tree that round-trips through them — invariant to how many workers run the
-/// fit, while rayon still fans the chunks across whatever workers exist. For a
-/// given `n` the returned chunk size is stable across calls and pool sizes.
-#[inline]
-pub(super) fn bms_row_chunk_size(n: usize) -> usize {
-    if n == 0 {
-        return ROW_CHUNK_SIZE;
-    }
-    let workers = crate::marginal_slope_shared::reproducible_chunk_parallelism();
-    let target_chunks = workers.saturating_mul(ROW_CHUNKS_PER_WORKER).max(1);
-    // Rows per chunk that yields ≈ `target_chunks` chunks, clamped into
-    // `[ROW_CHUNK_MIN, ROW_CHUNK_SIZE]`.
-    n.div_ceil(target_chunks)
-        .clamp(ROW_CHUNK_MIN, ROW_CHUNK_SIZE)
-}
-/// Row count from which `log_exact_work` turns on the BMS exact-path stage logs.
-///
-/// Work bound (#2469): result-invariant. Every `log_exact_work` gate encloses
-/// only `log` macros, the elapsed times and sizes they print, and progress
-/// counters that feed nothing but those lines.
-pub(super) const EXACT_WORK_LOG_MIN_ROWS: usize = 50_000;
-pub(super) const BMS_ROW_PRIMARY_HESSIAN_EXPECTED_REUSE_PASSES: usize = 3;
-pub(super) const BMS_ROW_PRIMARY_HESSIAN_MIN_REUSE_PASSES: usize = 2;
 pub(super) const BMS_ROW_PRIMARY_HESSIAN_TILE_ROWS: usize = 8192;
+/// One row-primary Hessian cache takes at most this fraction of the stable
+/// capacity, which leaves room for fragmentation, the workspace's other
+/// allocations and the parallel build's scratch.
 pub(super) const BMS_ROW_PRIMARY_HESSIAN_SINGLE_FRACTION_NUM: u64 = 1;
 pub(super) const BMS_ROW_PRIMARY_HESSIAN_SINGLE_FRACTION_DEN: u64 = 4;
+/// All live ones together take at most this fraction of the available memory, so
+/// that two co-resident workspaces cannot consume it all.
 pub(super) const BMS_ROW_PRIMARY_HESSIAN_GLOBAL_FRACTION_NUM: u64 = 1;
 pub(super) const BMS_ROW_PRIMARY_HESSIAN_GLOBAL_FRACTION_DEN: u64 = 2;
-pub(super) const BERNOULLI_MARGSLOPE_LINE_SEARCH_EARLY_EXIT_CHUNK_ROWS: usize = 10_000;
 
 // ---------------------------------------------------------------------------
 // Submodule declarations
@@ -3956,13 +3817,13 @@ pub(super) const BERNOULLI_MARGSLOPE_LINE_SEARCH_EARLY_EXIT_CHUNK_ROWS: usize = 
 pub(crate) mod block_specs;
 pub mod conditional_score_covariance;
 pub(crate) mod estimated_latent_law;
+mod axis_rows;
 pub(crate) mod exact_eval_cache;
 mod expected_information;
 pub(crate) mod family;
 pub(crate) mod flex_row_program;
 pub(crate) mod gradient_paths;
 pub(crate) mod hessian_paths;
-mod information_third;
 pub(crate) mod install_flex;
 pub(crate) mod pilot_total_jacobian;
 pub(crate) mod local_law_resolution;
@@ -4313,81 +4174,58 @@ mod stacked_first_stage_sandwich_2484_tests {
     }
 }
 
+pub(crate) mod cell_moment_assembly;
+pub(crate) mod custom_family_impl;
+pub(crate) mod empirical_measure_sensitivity;
+mod flex_index;
+mod flex_row;
+mod joint_rows;
+pub(crate) mod psi_rows;
+pub(crate) mod row_primary_hessian;
+mod second_correction_traces;
+
 #[cfg(test)]
 mod anchor_law_2926_tests;
-pub(crate) mod axis_direction_search;
-pub(crate) mod cell_moment_assembly;
 #[cfg(test)]
 mod closed_form_certificate_2926_tests;
 #[cfg(test)]
 mod conditional_law_gate_tests;
 #[cfg(test)]
-mod first_stage_variance_stage_tests;
+mod empirical_grid_fit_3452_tests;
+#[cfg(test)]
+mod empirical_grid_sampling_3452_tests;
 #[cfg(test)]
 mod empirical_intercept_solve_tests;
 #[cfg(test)]
 mod empirical_measure_2484_tests;
-mod empirical_flex_row;
-pub(crate) mod empirical_measure_sensitivity;
 #[cfg(test)]
-mod empirical_grid_sampling_3452_tests;
-#[cfg(test)]
-mod empirical_grid_fit_3452_tests;
-#[cfg(test)]
-mod local_law_replay_2929_tests;
-#[cfg(test)]
-mod residual_score_zeta_2985_tests;
-#[cfg(test)]
-mod normal_screen_2926_tests;
-mod standard_normal_flex_fifth;
-// #932 BMS flex single-source jet substrate (runtime-dimension `Jet2` + IFT
-// lift + cell base-moment jets). A bare `#[cfg(test)] mod` with an allowed name
-// so the build.rs ban-scanner exempts it; shared by its own FD gates and the
-// `cell_moment_assembly` flex-fixture oracle gate as a private child of `bms`.
-#[cfg(test)]
-mod test_support;
-// #932 INDEPENDENT adversarial verifier (bms-flex-verify): a high-order
-// finite-difference oracle on the production compiled lowering
-// `lower_bms_flex_row_order2_from_parts` of the canonical BMS FLEX program,
-// plus a moving-edge Leibniz
-// cross-check + a planted-corruption tripwire. Bare `#[cfg(test)] mod` with the
-// allowed `*_tests` name so the build.rs ban-scanner exempts it; owned solely by
-// the verifier (never edits the implementer's row_primary_hessian /
-// gradient_paths / cell_moment_assembly).
-pub(crate) mod custom_family_impl;
-#[cfg(test)]
-mod flex_verify_932_tests;
-// #932 direct production-path measurement: forced 65-node empirical grid,
-// warmed/cold row-op allocation counting + ns/row diagnostics for the MSI
-// A/B ledger. The asserted gate is per-row allocation calls (deterministic);
-// timing is eprintln-only per the SPEC ban on wall-clock correctness budgets.
-#[cfg(test)]
-mod flex_measure_932_tests;
-#[cfg(test)]
-mod third_trace_2998_tests;
+mod factored_link_block_3290_tests;
 #[cfg(test)]
 mod thread_count_sums_tests;
 #[cfg(test)]
-mod factored_link_block_3290_tests;
-// gam#2768 unit gates on the shared latent-measure decision and the conditional
-// location-scale calibration it escalates to. Bare `#[cfg(test)] mod` with the
-// allowed `*_tests` name so the build.rs ban-scanner exempts it.
+mod first_stage_variance_stage_tests;
+#[cfg(test)]
+mod flex_measure_932_tests;
+#[cfg(test)]
+mod flex_verify_932_tests;
 #[cfg(test)]
 mod latent_measure_2768_tests;
-// gam#979: the rigid ψ axis contractions against the materialized all-beta-axes
-// tensors. Bare `#[cfg(test)] mod` with the allowed `*_tests` name.
 #[cfg(test)]
-mod psi_axis_contractions_979_tests;
-// gnomon#2359: a multistart member reuses only its own same-β stores. Bare
-// `#[cfg(test)] mod` with the allowed `*_tests` name.
+mod local_law_replay_2929_tests;
 #[cfg(test)]
 mod multistart_member_2359_tests;
-// gam#3022: the rigid row kernel's per-row tensor tables. Bare
-// `#[cfg(test)] mod` with the allowed `*_tests` name.
+#[cfg(test)]
+mod normal_screen_2926_tests;
+#[cfg(test)]
+mod psi_axis_contractions_979_tests;
+#[cfg(test)]
+mod residual_score_zeta_2985_tests;
 #[cfg(test)]
 mod rigid_row_tensors_3022_tests;
-pub(crate) mod row_primary_hessian;
-mod second_correction_traces;
+#[cfg(test)]
+mod test_support;
+#[cfg(test)]
+mod third_trace_2998_tests;
 
 pub(crate) use block_specs::finite_law_in_standard_units;
 pub(crate) use block_specs::fit_bernoulli_marginal_slope_terms;

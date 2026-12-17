@@ -13,6 +13,7 @@ pub mod nested_dual;
 /// library because the integration tests of other crates measure with it, and
 /// a `#[cfg(test)]` item cannot cross a crate boundary.
 pub mod paired_timing;
+mod polygamma;
 pub mod probability;
 pub mod quadrature;
 pub mod quantile;

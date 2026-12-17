@@ -146,7 +146,6 @@ fn build_confounded_cohort(n: usize) -> (Array2<f64>, BernoulliMarginalSlopeTerm
         score_warp: None,
         link_dev: None,
         latent_z_policy: gam_test_support::synthetic::exploratory_fit_weighted_latent_z_policy(),
-        score_influence_jacobian: None,
         residual: None,
         outer_start_levels: None,
         declared_latent_law: None,

@@ -7,9 +7,9 @@
 //! The fit-side chain under test (gam-models `fit_orchestration/fit.rs`): the
 //! selector declares the analytic survival LAML ρ-Hessian, the terminal mint
 //! evaluates it once, and `survival_unified_fit_result` publishes
-//! `beta_covariance_corrected = V_cond + C`, `C = A·V_ρ·Aᵀ`, `A = V_cond·U`,
-//! `U[:, k] = λ_k S_k β̂` over block k, through the same
-//! `first_order_smoothing_correction` the custom-family mint uses.
+//! `beta_covariance_corrected = V_cond + C`, with `C` averaged over every λ
+//! (`gam_solve::strength_average`). The first-order `C₁ = A·V_ρ·Aᵀ`, `A = V_cond·U`,
+//! `U[:, k] = λ_k S_k β̂` over block k, is retained beside it.
 //!
 //! DGP: deterministic right-censored Gompertz hazard `h(t) = a·exp(b·t + η)`.
 //! Its log cumulative hazard `log(a/b) + log(exp(b·t) − 1) + η` is curved in
@@ -18,10 +18,9 @@
 //!
 //! Assertions:
 //! 1. the fit selected λ, and the corrected covariance and its typed method
-//!    are on the fit with an interior rank of at least one;
+//!    are on the fit, the first-order one with an interior rank of at least one;
 //! 2. corrected matches the conditional covariance dimensions;
-//! 3. `C = V_c − V_cond` never shrinks a variance, and strictly widens at least
-//!    one;
+//! 3. `C₁` never shrinks a variance, and `C` strictly widens at least one;
 //! 4. symmetry and finiteness of the corrected matrix.
 
 use csv::StringRecord;
@@ -144,9 +143,20 @@ fn survival_transformation_fit_publishes_smoothing_corrected_covariance_2912() {
         "#2912: a lambda-selecting single-cause fit must carry the smoothing-corrected \
          covariance so default-mode interval requests are served",
     );
-    match fit
+    let method = fit
         .smoothing_correction_method()
-        .expect("#2912: the corrected covariance must carry its typed method provenance")
+        .expect("#2912: the corrected covariance must carry its typed method provenance");
+    assert!(
+        matches!(
+            method,
+            SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension }
+                if rho_dimension == fit.lambdas.len()
+        ),
+        "#2912: the correction must average over every selected lambda, got {method:?}"
+    );
+    match fit
+        .smoothing_correction_method_first_order()
+        .expect("#2912: the first-order correction must carry its typed method provenance")
     {
         SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
             active_rank,
@@ -173,16 +183,21 @@ fn survival_transformation_fit_publishes_smoothing_corrected_covariance_2912() {
         "#2912: corrected covariance must match the conditional dimensions"
     );
 
-    // (3) The ρ-uncertainty term `C = A·V_ρ·Aᵀ` is PSD, and REML smoothing
-    // parameters on finite data carry genuine uncertainty, so `C` is not zero.
-    // The theorem is about `C` on the ambient Gaussian `N(β̂, V_cond)`: both
+    // (3) The first-order term `C₁ = A·V_ρ·Aᵀ` is PSD, and REML smoothing
+    // parameters on finite data carry genuine uncertainty, so neither it nor the
+    // average is zero. An average over λ is no Gram: at a stronger λ the
+    // conditional variance is smaller. The theorem is about `C₁` on the ambient
+    // Gaussian `N(β̂, V_cond)`: both
     // published covariances are that law and `N(β̂, V_cond + C)` truncated to the
     // baseline cone (gam#3575), and truncation does not preserve the per-coordinate
     // order of two Gaussians' variances, so their diagonals are not compared.
-    let correction = fit
+    let averaged = fit
         .smoothing_correction()
         .expect("#2912: the corrected covariance must carry its ρ-uncertainty term");
-    assert_eq!(correction.dim(), conditional.dim(), "#2912: correction shape");
+    let correction = fit
+        .smoothing_correction_first_order()
+        .expect("#2912: the first-order ρ-uncertainty term is retained");
+    assert_eq!(averaged.dim(), conditional.dim(), "#2912: correction shape");
     let p = corrected.nrows();
     let frobenius = correction.iter().map(|v| v * v).sum::<f64>().sqrt();
     // The symmetric eigensolver's backward error on an `p × p` matrix.
@@ -197,7 +212,9 @@ fn survival_transformation_fit_publishes_smoothing_corrected_covariance_2912() {
          -{resolution:.3e}"
     );
     assert!(
-        (0..p).any(|i| correction[[i, i]] > resolution),
+        [averaged, correction]
+            .iter()
+            .all(|term| (0..p).any(|i| term[[i, i]] > resolution)),
         "#2912: the ρ-uncertainty inflation must strictly widen at least one ambient \
          coefficient variance (a zero correction means the channel is dead)"
     );

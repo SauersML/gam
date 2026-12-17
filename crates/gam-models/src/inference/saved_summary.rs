@@ -700,6 +700,10 @@ fn summary_basis_checks(model: &FittedModel) -> Vec<SummaryBasisCheckRow> {
         .collect()
 }
 
+/// Why a fit at the exact zero-dispersion boundary has no log-likelihood.
+const NO_LIKELIHOOD_AT_EXACT_FIT: &str =
+    "exact fit: the profiled scale is zero, so no normalized density exists";
+
 /// Why a fit at the exact zero-dispersion boundary reports no AIC at all.
 pub const NO_AIC_AT_EXACT_FIT: &str =
     "the fit interpolates the response exactly (zero dispersion), so it has no \
@@ -806,6 +810,9 @@ fn summary_information_criteria(
 /// and a fit whose recorded evidence contradicts itself is a fit-result
 /// invariant. Front ends classify the failure from that category (gam#4471).
 pub fn saved_model_summary(model: &FittedModel) -> Result<SummaryPayload, EstimationError> {
+    if let Some((feature_columns, fit)) = model.saved_residual_cascade()? {
+        return Ok(residual_cascade_summary(model, feature_columns, &fit));
+    }
     let fit = fit_result_from_saved_model_for_prediction(model)
         .map_err(|reason| FittedModelError::MissingField { reason })?;
     let tables = summary_term_tables(model, &fit);
@@ -876,6 +883,7 @@ pub fn saved_model_summary(model: &FittedModel) -> Result<SummaryPayload, Estima
         // stored `0.0` is the `UserProvided` tag saying so. Emitting it as a
         // number lets `compare_models` rank an exact fit on `−2·0 + 2·edf`.
         log_likelihood,
+        log_likelihood_unavailable: log_likelihood.is_none().then_some(NO_LIKELIHOOD_AT_EXACT_FIT),
         n_obs: fit.training_sample_size(),
         response_fingerprint: fit.training_response_fingerprint(),
         reml_score,
@@ -901,9 +909,87 @@ pub fn saved_model_summary(model: &FittedModel) -> Result<SummaryPayload, Estima
         covariance_kind: covariance.as_ref().map(|(kind, _)| kind.clone()),
         covariance: covariance.map(|(_, matrix)| matrix.to_owned()),
         coefficient_se_source: display_uncertainty.map(|view| view.definition.as_str().to_string()),
-        convergence: summary_convergence(&fit),
+        convergence: Some(summary_convergence(&fit)),
         notes: summary_notes(model),
     })
+}
+
+/// The summary of a residual-cascade model. It keeps the smoother's basis, coefficients and
+/// sparse posterior precision, and no design, Gram or penalized fit.
+fn residual_cascade_summary(
+    model: &FittedModel,
+    feature_columns: &[String],
+    fit: &gam_solve::residual_cascade::ResidualCascadeFit,
+) -> SummaryPayload {
+    let mut notes = vec![residual_cascade_note(feature_columns, fit)];
+    notes.extend(summary_notes(model));
+    SummaryPayload {
+        formula: model.payload().formula.clone(),
+        family_name: model.display_family_name(),
+        link: model.likelihood().link.name().to_string(),
+        model_class: prediction_model_class_label(model),
+        group_metadata: model.payload().group_metadata.clone(),
+        deployment_extensions: model.payload().deployment_extensions.clone(),
+        deviance: fit.deviance,
+        null_deviance: None,
+        deviance_explained: None,
+        adjusted_r_squared: None,
+        deviance_explained_unavailable: Some("a residual cascade records no null deviance"),
+        scale: Some(fit.sigma2),
+        log_likelihood: None,
+        log_likelihood_unavailable: Some("a residual cascade records no normalized likelihood"),
+        n_obs: fit.training_sample_size(),
+        response_fingerprint: None,
+        reml_score: None,
+        raw_reml_score: Some(-fit.restricted_loglik),
+        reml_score_unavailable: Some(
+            gam_solve::estimate::NO_COMPARABLE_CRITERION_WITHOUT_NULL_SPACE,
+        ),
+        null_space_logdet: None,
+        null_dim: None,
+        edf_total: None,
+        information_criteria: SummaryInformationCriteria::unavailable(
+            NO_AIC_WITHOUT_A_RETAINED_EDF,
+        ),
+        lambdas: vec![fit.lambda()],
+        coefficients: Vec::new(),
+        parametric_statistic: None,
+        parametric_terms: Vec::new(),
+        parametric_terms_unavailable: Some(
+            "the coefficients of a residual cascade have no reading one by one".to_string(),
+        ),
+        smooth_terms: Vec::new(),
+        smooth_terms_unavailable: Some(
+            "a residual cascade has no test of its smooth".to_string(),
+        ),
+        curvature_estimands: Vec::new(),
+        basis_checks: summary_basis_checks(model),
+        covariance_kind: None,
+        covariance: None,
+        coefficient_se_source: None,
+        convergence: None,
+        notes,
+    }
+}
+
+/// The size and the smoothing of a residual cascade, in words.
+fn residual_cascade_note(
+    feature_columns: &[String],
+    fit: &gam_solve::residual_cascade::ResidualCascadeFit,
+) -> String {
+    format!(
+        "Multiresolution residual cascade for s({features}): λ={lambda:.4e}, \
+         σ²={sigma2:.4e}, levels={levels}, centers={centers}, coeffs={coeffs}. \
+         Coefficients, log-determinant and posterior variance come from one exact \
+         sparse Cholesky factor. The coefficients weight nested bumps and have no \
+         reading one by one, so no coefficient table is shown.",
+        features = feature_columns.join(", "),
+        lambda = fit.lambda(),
+        sigma2 = fit.sigma2,
+        levels = fit.num_levels(),
+        centers = fit.num_centers(),
+        coeffs = fit.num_coeffs(),
+    )
 }
 
 /// How much of the intercept-only deviance the fit explains.
@@ -1030,6 +1116,7 @@ fn comparison_candidate(
         aic_conditional,
         edf_corrected,
         edf_conditional,
+        coefficients: summary.coefficients.len(),
         reml_score: summary.reml_score,
     })
 }
@@ -1081,9 +1168,7 @@ pub struct SummarySmoothTermRow {
     pub predictor: Option<&'static str>,
     pub edf: f64,
     pub ref_df: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub chi_sq: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub p_value: Option<f64>,
     /// The fitted smoothing parameters of the penalty blocks this term owns.
     pub lambdas: Vec<f64>,
@@ -1168,20 +1253,15 @@ pub struct SummaryBasisCheckRow {
     /// `basis_dim − nullspace_dim`; the natural summary-table reading of `edf`
     /// against `basis_dim` counts the always-full null space as evidence of
     /// saturation.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub edf: Option<f64>,
     /// Width of the higher-resolution alternative the residuals were tested
     /// against.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub enrichment_dim: Option<usize>,
     /// Estimable alternative directions after the fitted design was projected
     /// out — the test's reference d.f., and a direct measure of how much NEW
     /// resolution the alternative carried.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub enrichment_rank: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub statistic: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub p_value: Option<f64>,
     pub provenance: &'static str,
 }
@@ -1217,9 +1297,10 @@ pub struct SummaryPayload {
     pub scale: Option<f64>,
     /// Reported log-likelihood at the converged mode. Carried so
     /// `compare_models` can form the Occam-penalised conditional AIC it ranks on
-    /// (issue #1362). `None` means the fit has no normalized likelihood at the
-    /// exact zero-dispersion boundary; it never means "not recorded".
+    /// (issue #1362).
     pub log_likelihood: Option<f64>,
+    /// Why `log_likelihood` is `None`. Present iff it is.
+    pub log_likelihood_unavailable: Option<&'static str>,
     /// Number of rows the fit was trained on. `compare_models` refuses to rank
     /// fits with different numbers of rows: `−2·loglik` and REML evidence grow
     /// with `n`, so the gap between two such fits is not a Bayes factor (#1384).
@@ -1309,8 +1390,9 @@ pub struct SummaryPayload {
     /// definition-consistent pair the summary actually consumed. `None` when
     /// the fit carries no coefficient standard errors.
     pub coefficient_se_source: Option<String>,
-    /// The convergence certificate the fit itself carries (#2411).
-    pub convergence: SummaryConvergence,
+    /// The convergence certificate the fit itself carries (#2411). `None` for a
+    /// residual cascade, whose one smoothing parameter is a certified global maximum.
+    pub convergence: Option<SummaryConvergence>,
     /// The notes the fit recorded, advisories (`inference_notes`: the model
     /// differs from the literal request) first, then informational notes
     /// (`informational_notes`: defaults chosen on the user's behalf), then
@@ -1323,8 +1405,8 @@ pub struct SummaryPayload {
 /// `flexible(base)` in `docs/families-and-links.md`.
 const FLEXIBLE_LINK_INTERVALS: &str = "The link of this fit is learned from the data, and its \
      intervals are less certain than stated in the tails. In simulations where the true link was \
-     not the base link, 95% intervals covered the truth 71% to 88% of the time for a true linear \
-     predictor beyond 1.5 in size, and 84% to 95% in between.";
+     not the base link, 95% intervals covered the truth 76% to 87% of the time for a true linear \
+     predictor beyond 1.5 in size, and 88% to 96% in between.";
 
 /// Every note the fit recorded, advisories first, then what is known about its intervals.
 fn summary_notes(model: &FittedModel) -> Vec<String> {
@@ -1446,7 +1528,6 @@ pub struct SummaryOuterCertificate {
     pub stationarity_bound: f64,
     /// Whether the final outer Hessian was positive semidefinite. `None` when
     /// the solver tracked no final Hessian.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub hessian_psd: Option<bool>,
     /// Smoothing coordinates pinned at a box bound at the optimum.
     pub lambdas_railed: Vec<usize>,
@@ -1699,35 +1780,13 @@ fn residual_cascade_report_input(
     feature_columns: &[String],
     fit: &gam_solve::residual_cascade::ResidualCascadeFit,
 ) -> ReportInput {
-    let lambda = fit.lambda();
-    let mut notes = vec![format!(
-        "Multiresolution residual cascade for s({features}): λ={lambda:.4e}, \
-         σ²={sigma2:.4e}, levels={levels}, centers={centers}, coeffs={coeffs}. \
-         Coefficients, log-determinant and posterior variance come from one exact \
-         sparse Cholesky factor. The coefficients weight nested bumps and have no \
-         reading one by one, so no coefficient table is shown.",
-        features = feature_columns.join(", "),
-        sigma2 = fit.sigma2,
-        levels = fit.num_levels(),
-        centers = fit.num_centers(),
-        coeffs = fit.num_coeffs(),
-    )];
-    if let Some(refinement) = fit.refinement.as_ref() {
-        notes.push(format!(
-            "Refinement stopped because one more level would improve the penalized objective by \
-             only {:.2e}, and it has to earn {:.2e}.",
-            refinement.gain, refinement.tolerance,
-        ));
-    }
     ReportInput {
         model_path,
         family_name: model.display_family_name(),
         model_class: prediction_model_class_label(model),
         formula: model.payload().formula.clone(),
         n_obs: Some(fit.training_sample_size()),
-        // Gaussian-identity deviance ≡ the penalized residual quadratic
-        // `y'Wy − ĉ'X'Wy` the fit profiles σ² from.
-        deviance: fit.rss_pen,
+        deviance: fit.deviance,
         // The cascade has no penalty null-space metadata, so it has no comparable
         // criterion; its raw criterion is shown as raw (#2627).
         reml_score: None,
@@ -1748,7 +1807,7 @@ fn residual_cascade_report_input(
         smooth_plots: Vec::new(),
         alo: None,
         basis_checks: report_basis_checks(model),
-        notes,
+        notes: vec![residual_cascade_note(feature_columns, fit)],
     }
 }
 

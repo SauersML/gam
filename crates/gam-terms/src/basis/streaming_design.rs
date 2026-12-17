@@ -112,7 +112,7 @@ impl RadialScalarKind {
         match self {
             RadialScalarKind::Matern { length_scale, nu } => {
                 let (phi, q, t, _, _) =
-                    matern_aniso_extended_radial_scalars(r, *length_scale, *nu)?;
+                    matern_aniso_extended_radial_scalars(r, *length_scale, *nu, 0.0)?;
                 Ok((phi, q, t))
             }
             RadialScalarKind::Duchon {
@@ -379,6 +379,17 @@ impl RadialScalarKind {
         matches!(
             self,
             RadialScalarKind::Duchon { .. } | RadialScalarKind::PureDuchon { .. }
+        )
+    }
+
+    /// Whether an exact `(φ, q, t)` is one exponential or logarithm and a short
+    /// polynomial, and so costs less than the three Clenshaw sums of a
+    /// [`radial_profile::RadialProfile`].
+    #[inline]
+    pub(crate) fn has_elementary_triplet(&self) -> bool {
+        matches!(
+            self,
+            RadialScalarKind::Matern { .. } | RadialScalarKind::ThinPlate { .. }
         )
     }
 
@@ -1266,40 +1277,24 @@ impl StreamingRadialState {
             }
             r2.sqrt()
         };
-        let profile = if total >= RADIAL_PROFILE_MIN_PAIRS {
-            let mut r_lo = f64::INFINITY;
-            let mut r_hi = 0.0_f64;
-            for i in 0..n {
-                for j in 0..n_knots {
-                    let r = pair_radius(i, j);
-                    if r > 0.0 {
-                        r_lo = r_lo.min(r);
-                        r_hi = r_hi.max(r);
-                    }
-                }
-            }
-            if r_lo.is_finite() && r_hi > r_lo {
-                radial_profile::RadialProfile::build(&self.radial_kind, r_lo, r_hi)
-            } else {
-                None
-            }
-        } else {
+        // The low-dimensional hybrid Duchon carriers are exact per pair, so a
+        // scalar sweep over them would not read a profile.
+        let exact_scalar_carrier =
+            matches!(self.axis_mode, StreamingAxisMode::ScalarTotal { .. })
+                && self
+                    .radial_kind
+                    .uses_algebraic_per_axis_collision_carrier();
+        let profile = if exact_scalar_carrier {
             None
+        } else {
+            radial_profile::RadialProfile::for_sweep(&self.radial_kind, total, || {
+                radial_profile::radius_range(0..n, n_knots, &pair_radius)
+            })
         };
         for i in 0..n {
             let row_off = i * n_knots;
             for j in 0..n_knots {
                 let r = pair_radius(i, j);
-                let exact_scalar_carrier = matches!(self.axis_mode, StreamingAxisMode::ScalarTotal { .. })
-                    && matches!(
-                        self.radial_kind,
-                        RadialScalarKind::Duchon {
-                            p_order,
-                            s_order,
-                            dim,
-                            ..
-                        } if !duchon_hybrid_stable_integral_applies(p_order, s_order, dim)
-                );
                 let exact_axis_collision = matches!(
                     self.axis_mode,
                     StreamingAxisMode::PerAxis { .. }

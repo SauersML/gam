@@ -515,11 +515,8 @@ impl CustomFamily for GaussianLocationScaleFamily {
     }
 
     /// Two independent linear predictors: block 0 → μ channel, block 1 → log σ
-    /// channel. Declaring the channel topology lets `fit_custom_family` route
-    /// the identifiability audit channel-aware even when a caller builds the
-    /// blocks by hand (without `build_location_scale_block`'s callbacks), so a
-    /// shared μ/log-σ covariate basis is recognised as block-diagonal rather
-    /// than mistaken for cross-block intercept aliases (#558).
+    /// channel. Declaring the channels keeps a covariate basis shared by μ and
+    /// log σ from reading as an alias when a caller builds the blocks by hand (#558).
     fn output_channel_assignment(&self, specs: &[ParameterBlockSpec]) -> Option<Vec<usize>> {
         // Two-channel families: `[mu, log_sigma]`. The optional trailing
         // zero-channel wiggle block (when present) also drives channel 0.

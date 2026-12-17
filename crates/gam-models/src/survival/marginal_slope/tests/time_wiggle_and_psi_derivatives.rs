@@ -30,13 +30,12 @@ fn timewiggle_scorewarp_family_supports_second_order_exact_outer_path() {
         slope_layout: (DesignMatrix::from(Array2::zeros((1, 0)))).into(),
         score_warp: Some(score_runtime.clone()),
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: Some(time_wiggle_knots),
         time_wiggle_degree: Some(time_wiggle_degree),
         time_wiggle_ncols,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let specs = vec![
         dummy_blockspec(5),
@@ -86,7 +85,6 @@ fn timewiggle_time_jacobian_nonzero_at_zero_beta_linearization() {
     let state = crate::custom_family::FamilyLinearizationState {
         beta: &empty,
         family_scalars: None,
-        channel_hessian: None,
         probit_frailty_scale: 1.0,
     };
     let jac = crate::custom_family::BlockEffectiveJacobian::effective_jacobian_at(&jac_cb, &state)
@@ -192,13 +190,12 @@ fn exact_outer_row_work_gate_keeps_large_timewiggle_link_models_under_linear_fle
         slope_layout: (DesignMatrix::from(Array2::zeros((1, 20)))).into(),
         score_warp: None,
         link_dev: Some(link_runtime.clone()),
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: Some(time_wiggle_knots),
         time_wiggle_degree: Some(time_wiggle_degree),
         time_wiggle_ncols,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let specs = vec![
         dummy_penalized_blockspec(12, 2),
@@ -239,13 +236,12 @@ fn timewiggle_scorewarp_beta_hessian_directional_derivative_returns_finite_matri
         slope_layout: (DesignMatrix::from(array![[1.0]])).into(),
         score_warp: Some(score_runtime.clone()),
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: Some(time_wiggle_knots),
         time_wiggle_degree: Some(time_wiggle_degree),
         time_wiggle_ncols,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let block_states = vec![
         ParameterBlockState {
@@ -312,13 +308,12 @@ fn timewiggle_scorewarp_beta_hessian_second_directional_derivative_returns_finit
         slope_layout: (DesignMatrix::from(array![[1.0]])).into(),
         score_warp: Some(score_runtime.clone()),
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: Some(time_wiggle_knots),
         time_wiggle_degree: Some(time_wiggle_degree),
         time_wiggle_ncols,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let block_states = vec![
         ParameterBlockState {
@@ -391,13 +386,12 @@ fn timewiggle_marginal_slope_family(score_warp: Option<DeviationRuntime>) -> Sur
         slope_layout: (DesignMatrix::from(array![[1.0]])).into(),
         score_warp,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: Some(time_wiggle_knots),
         time_wiggle_degree: Some(time_wiggle_degree),
         time_wiggle_ncols,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     }
 }
 
@@ -433,13 +427,12 @@ fn composition_states(
     states
 }
 
-/// The widths of the score-warp, link-deviation and influence blocks the family carries.
+/// The widths of the score-warp and link-deviation blocks the family carries.
 fn flex_block_widths(family: &SurvivalMarginalSlopeFamily) -> impl Iterator<Item = usize> + '_ {
     let deviation = |runtime: &DeviationRuntime| runtime.basis_dim();
     [
         family.score_warp.as_ref().map(deviation),
         family.link_dev.as_ref().map(deviation),
-        family.influence_absorber.as_ref().map(|z_tilde| z_tilde.ncols()),
     ]
     .into_iter()
     .flatten()
@@ -561,7 +554,7 @@ fn every_frame_beta_calculus_matches_finite_differences_2893() {
 /// sweep `{D²H[v, e_a]}` along `u` on every coefficient axis, and it is symmetric under swapping its
 /// third axis with a free axis. Every ζ frame is graded: the rigid program's closed-form fifth derivatives beside a
 /// time-constant and a follow-up-varying slope, and the FLEX base with a score warp, alone and beside
-/// an influence absorber.
+/// a link deviation.
 #[test]
 fn timewiggle_joint_third_information_matches_differenced_second_directional_2893() {
     for frame in CompositionFrame::ALL {
@@ -617,8 +610,8 @@ fn timewiggle_joint_third_information_matches_differenced_second_directional_289
 
 /// The frames the row composition serves, one row each: the rigid program beside a time wiggle,
 /// with a time-constant slope, a follow-up-varying slope and a declared latent law, and without a
-/// wiggle; and the flexible program with a score warp, and with a score warp, a link deviation and
-/// an influence absorber, beside a time wiggle and without one.
+/// wiggle; and the flexible program with a score warp, and with a score warp and a link deviation,
+/// beside a time wiggle and without one.
 #[derive(Clone, Copy, Debug)]
 enum CompositionFrame {
     Rigid,
@@ -657,7 +650,6 @@ impl CompositionFrame {
             Self::RigidAnchored => family.latent_law = Some(skewed_latent_law(family.n)),
             Self::EveryFlexBlock | Self::EveryFlexBlockWithoutWiggle => {
                 family.link_dev = Some(test_deviation_runtime());
-                family.influence_absorber = Some(array![[0.6, -0.3]]);
             }
         }
         if matches!(self, Self::RigidWithoutWiggle | Self::EveryFlexBlockWithoutWiggle) {

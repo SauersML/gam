@@ -2574,7 +2574,7 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
             dropped_penalties,
             linear_constraints_local,
             joint_null_rotation,
-            regauged_residualization,
+            regauged,
         ) = match collection_gauge {
             Some(gauge) => {
                 let placed = gam_terms::smooth::place_term_in_collection_gauge(
@@ -2609,7 +2609,10 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
                     // Folded into `metadata` above, exactly as a collection-built
                     // term reports it.
                     None,
-                    Some(placed.parametric_residualization),
+                    Some((
+                        placed.parametric_residualization,
+                        placed.local_identifiability_transform,
+                    )),
                 )
             }
             None => (
@@ -2942,8 +2945,13 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
         // `R` moves with the design it was derived from, or the freeze ships a
         // pair that describes two different models (#2747). `None` on the
         // `Delete` arm is the right answer there, not a missing one.
-        if let Some(chart) = regauged_residualization {
-            target_term.parametric_residualization = chart;
+        if let Some((residualization, local_chart)) = regauged {
+            target_term.parametric_residualization = residualization;
+            // The freeze reads the local chart off the gauge, and a measure-jet chart belongs
+            // to the range it was realized at.
+            if let Some(gauge) = target_term.collection_gauge.as_mut() {
+                gauge.local_identifiability_transform = local_chart;
+            }
         }
         self.dropped_penaltyinfo_by_term[term_idx] = dropped_penaltyinfo;
         log::debug!(
@@ -5075,6 +5083,9 @@ fn spatial_kappa_incumbent(
         }
     }
 
+    // The fits up to the joint route only choose where it starts. Each of them that is
+    // published after all is refitted with the caller's own options.
+    let preliminary = FitOptions { preliminary: true, ..options.clone() };
     let best = fit_term_collection_forspec(
         data,
         y.view(),
@@ -5082,7 +5093,7 @@ fn spatial_kappa_incumbent(
         offset.view(),
         &resolvedspec,
         family.clone(),
-        options,
+        &preliminary,
     )?;
     resolvedspec = freeze_term_collection_from_design(&resolvedspec, &best.design)?;
     // The freeze step can rewrite a term's basis variant — most notably when
@@ -5114,7 +5125,7 @@ fn spatial_kappa_incumbent(
         resolvedspec,
         best,
         &family,
-        options,
+        &preliminary,
         &spatial_terms,
     )?;
     resolvedspec = next_spec;

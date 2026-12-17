@@ -142,13 +142,12 @@ fn fixture(time_storage: Storage, covariate_storage: Storage) -> Fixture {
         slope_layout: design(&slope, covariate_storage).into(),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let beta_marginal = Array1::from_shape_fn(MARGINAL_COLS, |j| 0.03 * (j as f64) - 0.08);
     let beta_slope = Array1::from_shape_fn(SLOPE_COLS, |j| 0.05 - 0.04 * (j as f64));
@@ -189,7 +188,15 @@ fn fixture(time_storage: Storage, covariate_storage: Storage) -> Fixture {
 /// The former whole-projection build: each channel over all rows, then packed.
 fn former_jf(fixture: &Fixture) -> Array2<f64> {
     fixture.kernel.assemble_jf(fixture.factor.view(), N_ROWS, |design, block| {
-        crate::row_kernel::row_kernel_design_jf(design, block, N_ROWS)
+        let block = block.as_standard_layout().into_owned();
+        if let Some(dense) = design.as_dense_ref() {
+            return gam_linalg::faer_ndarray::fast_ab(dense, &block);
+        }
+        let mut product = Array2::zeros((N_ROWS, block.ncols()));
+        for (mut product, column) in product.columns_mut().into_iter().zip(block.columns()) {
+            product.assign(&design.dot(&column.to_owned()));
+        }
+        product
     })
 }
 

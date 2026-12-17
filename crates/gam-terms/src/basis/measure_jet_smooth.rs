@@ -82,12 +82,12 @@
 //!   design (`∂X/∂{s,α} ≡ 0`), so those channels are penalty-only
 //!   (`is_penalty_like` auto-derives true in the outer engine's
 //!   `DirectionalHyperParam`).
-//! - **The representer range ℓ moves the design and nothing else** (matérn's
-//!   `log_kappa` analog, #1116). The representer coefficients are target values
-//!   at the centers ([`CenterValueChart`]), and every penalty is a form on
-//!   those values, so neither the penalties nor the number of columns depend on
-//!   ℓ. The columns `K(data, centers; ℓ)·(K_cc(ℓ) + φI)⁻¹·z` and their two
-//!   derivatives are realized again at every trial range. FD-gated by
+//! - **The representer range ℓ is a design-and-pullback-moving dial** (matérn's
+//!   `log_kappa` analog, #1116): `X = K(data, centers; ℓ)·z` and the center
+//!   evaluation map `E = K(centers, centers; ℓ)·z` both depend on ℓ. The
+//!   center-value forms `Q` and `H₀` are ℓ-invariant, but their coefficient
+//!   pullbacks `EᵀQE` and `EᵀH₀E` are not; exact product-rule jets are shipped
+//!   alongside the design jets. ℓ rebuilds the design per outer trial; it does
 //!   not change the frozen basis rank. FD-gated by
 //!   `psi_producer_matches_fd_length_scale`. Frozen only where a design-moving
 //!   kernel scale on covariates SHARED by two coupled blocks is an
@@ -114,14 +114,14 @@ use serde::{Deserialize, Serialize};
 use faer::Side;
 
 use gam_linalg::faer_ndarray::{
-    FaerCholesky, FaerCholeskyFactor, FaerEigh, FaerSvd, fast_ab, rrqr_nullspace_basis,
+    FaerEigh, FaerSvd, rrqr_nullspace_basis,
 };
 
 use super::{
     AnisoBasisPsiDerivatives, AnisoPenaltyCrossProvider, BasisBuildResult, BasisError,
     BasisMetadata, CenterStrategy, ConstructiveQuadratic, PenaltyCandidate, PenaltySource,
-    filter_penalty_candidates, normalize_penalty, normalize_penaltywith_psi_derivatives,
-    select_centers_by_strategy, stable_euclidean_norm,
+    filter_penalty_candidates, normalize_penalty, normalize_penalty_cross_psi_derivative,
+    normalize_penaltywith_psi_derivatives, select_centers_by_strategy, stable_euclidean_norm,
 };
 
 /// Truncation radius of the Gaussian profile in units of the scale ε: weights
@@ -183,18 +183,19 @@ pub(crate) const MEASURE_JET_PARALLEL_FORM_BUDGET_DOUBLES: usize = 1 << 26;
 /// Realized-design identifiability policy for the measure-jet smooth.
 /// Mirrors [`super::ConstantCurvatureIdentifiability`] (#532): the fit-time
 /// section gets the parametric orthogonalization composed onto it by the global
-/// identifiability pipeline, and the composed transform is frozen so
-/// predict-time (and per-ψ-trial) rebuilds replay it verbatim.
+/// identifiability pipeline, and the transform is frozen so predict-time rebuilds
+/// replay it verbatim. A search over the range moves it with
+/// [`measure_jet_chart_at_length_scale`].
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub enum MeasureJetIdentifiability {
-    /// Fit-time default. The target values at the centers are mass-orthogonal to
-    /// the affine functions, which the affine head carries exactly. Global
-    /// parametric residualization follows.
+    /// Fit-time default. With the single-scale affine head, the RBF center
+    /// values are mass-orthogonalized against the affine value space and the
+    /// head passes through exactly; without a head, the representer coefficient
+    /// sum-to-zero section is used. Global parametric residualization follows.
     #[default]
     CenterSumToZero,
-    /// Predict-time replay: the composed transform captured at fit time, from the
-    /// coefficients to target values at the centers and affine-head weights.
-    /// `transform.nrows()` equals center count plus affine-head width.
+    /// Predict-time replay: the frozen composed transform captured at fit
+    /// time. `transform.nrows()` equals representer count plus affine-head width.
     FrozenTransform { transform: Array2<f64> },
 }
 
@@ -257,7 +258,7 @@ pub struct MeasureJetBasisSpec {
     pub order_s: f64,
     /// Density-normalization exponent α (outer weight `q^{1−2α}`).
     pub alpha: f64,
-    /// Number of scale nodes; `0` sentinel = auto dyadic band, `1` = the widest scale alone.
+    /// Number of scale nodes; `0` sentinel = auto dyadic band.
     pub num_scales: usize,
     /// Representer (Gaussian RBF) range ℓ; `0.0` sentinel = auto
     /// (median nearest-center spacing × `MEASURE_JET_AUTO_LENGTH_SCALE_FACTOR`).
@@ -530,9 +531,31 @@ fn psd_energy_factor(form: &Array2<f64>, context: &str) -> Result<Array2<f64>, B
 /// Pull a PSD center-value form back through an evaluation map CONSTRUCTIVELY:
 /// `EᵀHE = (F E)ᵀ (F E)` for `FᵀF = H`.
 ///
-/// Going through the factor makes PSD-ness structural. A dense triple product
-/// loses the digits that keep the smallest eigenvalue non-negative when the
-/// evaluation map is ill-conditioned (#2761), as a composed chart can be.
+/// The dense route (`pullback_center_form` + `try_from_dense_psd`) is a false
+/// refusal waiting to happen and #2761 measured it firing: the Gaussian
+/// representers go collinear as the range ℓ grows, `E`'s condition number blows
+/// up, and the triple product loses exactly the digits that keep the smallest
+/// eigenvalue non-negative. On `measure_jet_perf_parity` the whole design then
+/// refuses to build for every `ℓ ≳ 2.8` —
+///
+/// ```text
+///   ell   2.15059  builds        reml -1279.00091366   (still descending)
+///   ell   2.79577  REFUSED  min eigenvalue -9.266e-9
+///   ell   7.98500  REFUSED  min eigenvalue -2.864e-5
+/// ```
+///
+/// — while the criterion is still descending at the last `ℓ` that builds, which
+/// is what the outer search reports as `StepSizeTooSmall after 50 attempt(s)`:
+/// its descent direction points into a region where the objective cannot be
+/// EVALUATED. `-4e-5` relative on a Frobenius-normalized matrix is cancellation,
+/// not negative curvature, and the refusal's own guidance says so ("supply the
+/// native energy factor for a PSD function penalty").
+///
+/// Going through the factor makes PSD-ness structural instead of a numerical
+/// accident, and never squares `E`'s condition number in the middle product.
+/// The module's null-component penalty already worked this way
+/// ([`affine_function_nullspace_quadratic`]); the energy Primary was the
+/// sibling that did not.
 fn constructive_pullback_center_form(
     evaluation: &Array2<f64>,
     form: &Array2<f64>,
@@ -542,12 +565,59 @@ fn constructive_pullback_center_form(
     ConstructiveQuadratic::from_energy_factor(factor.dot(evaluation), context)
 }
 
+/// Congruence of a jet onto a frame: `F (Fᵀ J F) Fᵀ`.
+///
+/// This is the exact derivative of `R(ψ) = N M(ψ) Nᵀ`, `M = Nᵀ S(ψ) N`, for a
+/// ψ-FIXED frame `N` — which is what a declared structural null frame is. An
+/// empty frame gives an exact zero, matching a rebuild that declined.
+fn restrict_jet_to_frame(jet: &Array2<f64>, frame: &Array2<f64>) -> Array2<f64> {
+    if frame.ncols() == 0 {
+        return Array2::<f64>::zeros(jet.dim());
+    }
+    let inner = frame.t().dot(jet).dot(frame);
+    let restricted = frame.dot(&inner).dot(&frame.t());
+    (&restricted + &restricted.t()) * 0.5
+}
+
 /// Frobenius scale of a constructive quadratic, with the degenerate convention
 /// `normalize_penalty` uses: an exactly zero quadratic has no scale and reports
 /// `1`.
 fn constructive_frobenius_scale(quadratic: &ConstructiveQuadratic) -> f64 {
     let norm = stable_euclidean_norm(quadratic.dense().iter().copied());
     if norm == 0.0 { 1.0 } else { norm }
+}
+
+/// First and diagonal-second `u = ln ℓ` derivatives of `E(u)ᵀ H E(u)` for a
+/// `u`-invariant center-value form `H`.
+fn pullback_center_form_log_length_jets(
+    evaluation: &Array2<f64>,
+    evaluation_first: &Array2<f64>,
+    evaluation_second: &Array2<f64>,
+    form: &Array2<f64>,
+) -> (Array2<f64>, Array2<f64>) {
+    let h_e = form.dot(evaluation);
+    let h_e_first = form.dot(evaluation_first);
+    let h_e_second = form.dot(evaluation_second);
+    let first_raw = evaluation_first.t().dot(&h_e) + evaluation.t().dot(&h_e_first);
+    let second_raw = evaluation_second.t().dot(&h_e)
+        + evaluation.t().dot(&h_e_second)
+        + evaluation_first.t().dot(&h_e_first) * 2.0;
+    (
+        (&first_raw + &first_raw.t()) * 0.5,
+        (&second_raw + &second_raw.t()) * 0.5,
+    )
+}
+
+/// Mixed derivative `∂²(EᵀH(ψ)E)/(∂lnℓ ∂ψ)` when only `E` depends on `ℓ`.
+fn pullback_center_form_log_length_cross(
+    evaluation: &Array2<f64>,
+    evaluation_first: &Array2<f64>,
+    form_first: &Array2<f64>,
+) -> Array2<f64> {
+    let h_e = form_first.dot(evaluation);
+    let h_e_first = form_first.dot(evaluation_first);
+    let cross_raw = evaluation_first.t().dot(&h_e) + evaluation.t().dot(&h_e_first);
+    (&cross_raw + &cross_raw.t()) * 0.5
 }
 
 /// The Primary energy's structural null frame in whatever coefficient chart
@@ -561,10 +631,10 @@ fn constructive_frobenius_scale(quadratic: &ConstructiveQuadratic) -> f64 {
 /// * the energy annihilates ambient-affine center values EXACTLY (the module's
 ///   no-mass / exact-affine-projection contract), so a coefficient whose center
 ///   values are `head_cc·b_head` — pure affine — is annihilated for EVERY `ℓ`;
-/// * the representers' target values are mass-orthogonal to the affine space, and
-///   the map from coefficients to them has full column rank. A nonzero representer
-///   part therefore cannot land in the energy's null space:
-///   `z_rbf b_rbf ∈ A ∩ A^⊥ = {0}` forces `b_rbf = 0`.
+/// * the gauge restricts the representer block to `null(AᵀW K_cc)`,
+///   so its center values are mass-orthogonal to the affine space. A nonzero
+///   representer part therefore cannot land in the energy's null space:
+///   `K_cc z_rbf b_rbf ∈ A ∩ A^⊥ = {0}` forces `z_rbf b_rbf = 0`.
 ///
 /// So the null space of the energy is `{ b : (z·b)|representer rows = 0 }`, in the
 /// fit-time chart AND in any composed frozen chart, because both statements are
@@ -574,6 +644,13 @@ fn constructive_frobenius_scale(quadratic: &ConstructiveQuadratic) -> f64 {
 /// whose neighborhoods do not reach across a gap between the centers lets the curve be a
 /// different straight line on each side. [`filter_penalty_candidates`] then keeps the larger
 /// space it measures. The widest scale ties all centers together.
+///
+/// Without the declaration the topology is decided by a rank test on the
+/// pullback `kzᵀ Q kz`, whose numerical rank falls as the range grows and the
+/// representers go collinear (measured on a 1-D 50-center term: rank 47 of 48 at
+/// the auto seed, 14 of 48 at 8x it). A design-moving `ℓ` then adds or removes
+/// the double-penalty ridge between outer trials — the `incremental realizer
+/// topology changed` abort, and the `#860` penalty-count desync class.
 ///
 /// An empty frame says that the chart has absorbed every affine direction. That is the answer in
 /// a composed frozen chart where the parametric columns have taken the whole head, and it is the
@@ -696,160 +773,597 @@ pub(crate) fn median_nearest_center_spacing(dist2: &Array2<f64>) -> Result<f64, 
     Ok(median)
 }
 
-/// Turns target values at the `m` centers into kernel and affine-head weights.
+/// Make the representer coefficient section a BASIS of its span at the realized
+/// range, not merely a spanning set (gam#2750).
 ///
-/// With target values `v`, mass-orthogonal to the affine functions, the representer part of
-/// the smooth is
+/// ## What goes wrong without this
+///
+/// A Gaussian kernel's spectrum decays super-exponentially in `ℓ/spacing`, so
+/// the center evaluation map `E = K_cc · Z_rbf` — through which BOTH the design
+/// and every penalty pullback pass — loses conditioning fast as the representer
+/// range grows. The raw section is chosen for head-orthogonality alone and
+/// keeps every direction, so the shipped chart carries directions the criterion
+/// cannot resolve, and the criterion's own Occam term is the first casualty:
 ///
 /// ```text
-///   f(x) = k(x)ᵀg + a(x)ᵀ·φMg,     g = (K_cc + φI)⁻¹v,     φ = √ε·m,
+///   ell     cond(S)     d log|S|+/d ln ell:  analytic       FD        gap
+///   1.21    1.2e10                          -109.843    -109.829    -0.014
+///   1.57    3.0e11                          -107.924    -107.919    -0.005
+///   2.04    3.7e13                           -97.252     -96.331    -0.922
+///   2.65    3.8e13                           -51.836     -64.765   +12.930
+///   3.45    6.5e12  (rank 14 -> 13)          -26.621     -40.633   +14.012
 /// ```
 ///
-/// where `a(x)` is the affine head and `M` the mass-weighted affine fit at the centers. The
-/// kernel part is the function closest to `v` at the centers when its own kernel norm is
-/// charged `φ`. Its values there are `v − φg`, whose affine part is `−φMg`; the second term
-/// takes that out, so the head alone carries affine functions.
+/// (16 centers on the `measure_jet_perf_parity` geometry, chart frozen so the
+/// finite difference and the analytic jet differentiate the same object; the
+/// jet itself agrees with a central difference of the shipped penalty to
+/// `1e-8` throughout, so the producer is exact and it is `log|S|₊` that stops
+/// being a function.) Once `cond(S)` reaches the rank-classification floor the
+/// kept spectrum bottoms out in roundoff: `log|S|₊` is then a sum over
+/// directions whose logs are noise, `tr(S⁺Ṡ)` divides by them, and the outer
+/// search is handed a direction that is not a descent direction of its own
+/// objective. That is the wall the `ln ℓ` coordinate has been hitting.
 ///
-/// Along an eigenvector of `K_cc` with eigenvalue `σ` the function takes the share
-/// `σ/(σ + φ)` of its target. The share is one to working precision for every direction the
-/// kernel resolves, so there the coefficients are the smooth's values at the centers.
+/// ## The section
 ///
-/// A Gaussian kernel's eigenvalues fall super-exponentially as the range `ℓ` grows, and
-/// `1/σ` is also the factor by which a direction amplifies the rounding of the design. The
-/// criterion squares the design, so a direction survives with significant digits only while
-/// `ε·(‖K_cc‖/σ)² < 1`. A kernel value is at most one, so `‖K_cc‖₂ ≤ m`, and `φ` is that bar
-/// at a value that does not move with `ℓ`.
+/// Whiten against the section's own center evaluation map,
+/// `E = K_cc Z = U Σ Vᵀ`: take `Z ← Z · V · diag(1/max(σ, √ε·‖K_cc‖))`, so the
+/// realized section satisfies `EᵀE = I` wherever `E` is resolvable and is
+/// *damped rather than deleted* below that. Two questions, two bars, and they
+/// are not the same question — but they share one anchor, and the anchor is
+/// `‖K_cc‖₂`, the norm of the operator whose product formed `E`, never `E`'s
+/// own largest singular value (which collapses; see the table at the bars):
 ///
-/// Below the bar a direction fades out of the design while the penalty, which reads the
-/// target values, keeps its price. The map from target values to functions is one to one, so
-/// the penalty is still a quadratic form of the fitted function, only heavier on what the
-/// kernel barely resolves. The direction's share of the criterion, `½ log(1 + xᵀx/(λs))`, goes
-/// to zero smoothly. Dropping it instead makes the criterion jump by that share, which was 2.1
-/// on a sine sampled at 200 points: the search for `ℓ` came to rest on the jump, where no
-/// slope vanishes, and the fit was refused.
-struct CenterValueChart {
-    factor: FaerCholeskyFactor,
-    floor: f64,
-    /// `M`, head width × `m`.
-    affine_fit: Array2<f64>,
-}
-
-impl CenterValueChart {
-    fn new(
-        k_cc: &Array2<f64>,
-        head_cc: &Array2<f64>,
-        masses: ArrayView1<'_, f64>,
-    ) -> Result<Self, BasisError> {
-        let floor = k_cc.nrows() as f64 * f64::EPSILON.sqrt();
-        let mut damped = k_cc.clone();
-        damped.diag_mut().mapv_inplace(|value| value + floor);
-        let factor = damped.cholesky(Side::Lower).map_err(BasisError::LinalgError)?;
-        let root = masses.mapv(f64::sqrt).insert_axis(Axis(1));
-        let (left, singular, right) =
-            (head_cc * &root).svd(true, true).map_err(BasisError::LinalgError)?;
-        let (Some(left), Some(right)) = (left, right) else {
-            return Err(BasisError::LinalgError(
-                gam_linalg::faer_ndarray::FaerLinalgError::SvdNoConvergence {
-                    context: "measure-jet affine fit at the centers",
-                },
-            ));
-        };
-        let affine_fit =
-            (right.t().to_owned() / &singular).dot(&(left * &root).t());
-        Ok(Self { factor, floor, affine_fit })
-    }
-
-    /// `[g; φMg]` for `(K_cc + φI)g = values`, column by column.
-    fn weights(&self, values: &Array2<f64>) -> Array2<f64> {
-        let kernel = self.factor.solve_mat(values);
-        let head = fast_ab(&self.affine_fit, &kernel) * self.floor;
-        ndarray::concatenate![Axis(0), kernel, head]
-    }
-}
-
-/// Weights of the `m` Gaussian representers (the first `m` rows) and of the affine head (the
-/// rest) for coefficients that hold target values at the centers and head weights, in the same
-/// layout.
-pub fn measure_jet_function_weights(
-    centers: ArrayView2<'_, f64>,
-    masses: ArrayView1<'_, f64>,
-    length_scale: f64,
-    coefficients: ArrayView2<'_, f64>,
+/// * **Does the direction exist?** `σ > ε·‖K_cc‖·max(dim)` — the backward-error
+///   bar of forming `E = K_cc·Z`. Below it there is no direction, only the
+///   roundoff of that product.
+/// * **How far may it be amplified?** `1/σ` is also the factor by which
+///   direction `i` amplifies the design's own roundoff, and the criterion
+///   squares the design into `XᵀWX`, so the amplification survives that Gram
+///   with significant digits exactly when `ε·(‖K_cc‖/σ_i)² < 1`. Hence the
+///   scaling — not the membership — is floored at `√ε·‖K_cc‖`.
+///
+/// **Damping instead of deleting is what makes the width `ℓ`-invariant.** A
+/// span is invariant under ANY invertible diagonal rescaling, so a damped
+/// direction contributes exactly the same column space as an undamped one; it
+/// simply enters the design with a small norm instead of an amplified one, and
+/// carries its own roundoff in at that same small norm. The realized chart
+/// therefore keeps every direction `E` has, at every `ℓ`, while
+/// `cond(E·W) ≤ √ε·cond(E)` is bounded by construction.
+///
+/// * The rescaling is a pure change of coefficient chart. The profiled
+///   criterion is invariant under an invertible reparameterization (`X → XT`,
+///   `S → TᵀST` moves `log|XᵀWX + λS|` and `log|λS|₊` by the same
+///   `2 ln|det T|`), so it changes no estimate — only the arithmetic.
+/// * **The whitening removes the squaring from the PENALTY, exactly.** With
+///   `EᵀE = I` the energy pullback is `S = UᵀQU` with `U` orthonormal, whose
+///   spectrum is bounded by `Q`'s; and `Q` is `ℓ`-INVARIANT (a form on center
+///   VALUES), so `cond(S)` stops being a function of the range at all.
+///   Measured, re-realizing the chart at each `ℓ` on the #2761 fixture:
+///   `cond(E) = 1.0`, `cond(S₊) = 21.1`, `log|S|₊ = 0.800` from `1×` to `16×`
+///   the seed range. So "the energy pullback squares `E`" — the reason the
+///   previous cut gave for being where it was — does not survive its own
+///   remedy.
+/// * **What the whitening does NOT remove is the squaring in `XᵀWX`.** The
+///   chart lives at the CENTERS; the design lives at the DATA, and `1/σ_i` is
+///   also the factor by which direction `i` amplifies the design's own
+///   roundoff. The criterion squares the design, so a retained direction
+///   survives with significant digits exactly when `ε·(σ_max/σ_i)² < 1`. That
+///   is where the half-mantissa belongs, and it is one half-mantissa, not two.
+/// * **The previous cut spent the half-mantissa twice, on an already-squared
+///   quantity — and spent it by DELETING.** It whitened against `G = EᵀE` and
+///   cut at `√ε·λ_max(G)`; since `λ = σ²` that is `σ > ε^{1/4}·σ_max`, i.e.
+///   `cond(E) ≤ ε^{-1/4} ≈ 8·10³`. Measured on the #2761 fixture at 16 centers,
+///   that deleted most of the span at the ranges REML actively selects:
+///
+/// ```text
+///   ℓ/ℓ_seed  cond(E)   ε^{1/4} DELETE: p  span floor    √ε DAMP: p  span floor
+///      1      3.0e+01         12            6.11e-2          12       6.11e-2
+///      2      2.8e+04         11            2.43e-2          12       1.94e-2
+///      4      4.2e+07          8            1.50e-2          12       2.10e-3
+///      8      9.1e+09          6            1.67e-2          12       1.81e-4   <- 92x
+///     16      2.7e+11          4            8.92e-2          12       3.54e-5
+/// ```
+///
+///   `span floor` is the least-squares residual RMSE of the NOISELESS truth on
+///   the realized design's own column span — the bound no `λ` can beat, since
+///   `λ` shrinks inside a span and never moves one. Note the `ε^{1/4}` floor
+///   going UP past `4×`: that chart is worse than the seed range it was meant
+///   to improve on. The damped column keeps the whole span (`1.81e-4` at `8×`
+///   reproduces an 80-digit projection of the same span to every digit) at a
+///   width that does not move with the dial, which a DELETING bar cannot do at
+///   any threshold — `12,11,8,6,4` for `ε^{1/4}` and `12,12,12,11,10` even for
+///   `√ε`.
+///
+/// Realized per cold build from `K_cc(ℓ)`, so the chart tracks the dial it is a
+/// chart for; a frozen-quadrature replay reuses the composed transform verbatim.
+fn condition_representer_section(
+    k_cc: &Array2<f64>,
+    z_rbf: &Array2<f64>,
 ) -> Result<Array2<f64>, BasisError> {
+    Ok(match representer_section_chart(k_cc, z_rbf, None)?.transform {
+        Some(transform) => z_rbf.dot(&transform),
+        None => z_rbf.clone(),
+    })
+}
+
+/// The frozen chart of a term whose range moves to `length_scale`: the section that a build at
+/// that range realizes, with as many representer columns as the frozen one has.
+///
+/// The section solves `AᵀW K_cc(ℓ) Z = 0` and conditions `K_cc(ℓ) Z`, so it belongs to one
+/// range. Beside another one the frozen columns turn into each other. At a long range a column
+/// that carries polynomials of degree `k` is what is left after the lower degrees cancel, and a
+/// change `δ` of `ln ℓ` brings degree `k − 2` back `ℓ²δ` times as large. On a curve in three
+/// dimensions, 16 centers, at `ℓ = 63`, the criterion of the frozen chart rose by 7 to 8 within
+/// `δ = 0.02` on both sides of the starting range, where the criterion of the model itself is
+/// flat to 1e-6. Whether a search could certify the tip of such a peak was up to rounding.
+///
+/// The number of columns stays, so the model has one dimension over the whole search and its
+/// criterion is smooth. `None` where the weakest of them is below the rounding of
+/// `K_cc` itself: the term does not have that many directions at this range. A build asks for
+/// more, the bound on the error of the whole product, before it takes a direction in.
+pub(crate) fn measure_jet_chart_at_length_scale(
+    spec: &MeasureJetBasisSpec,
+    length_scale: f64,
+) -> Result<Option<MeasureJetIdentifiability>, BasisError> {
+    let MeasureJetIdentifiability::FrozenTransform { transform } = &spec.identifiability else {
+        // Not frozen: every build realizes the section at its own range.
+        return Ok(Some(spec.identifiability.clone()));
+    };
+    let (CenterStrategy::UserProvided(centers), Some(frozen)) =
+        (&spec.center_strategy, &spec.frozen_quadrature)
+    else {
+        crate::bail_invalid_basis!(
+            "a frozen measure-jet chart can only move with its range when the centers and their \
+             masses are frozen too"
+        );
+    };
     let m = centers.nrows();
-    let head_lift = measure_jet_affine_head_lift(centers, masses);
-    if coefficients.nrows() != m + head_lift.ncols() {
-        crate::bail_dim_basis!(
-            "measure-jet coefficients have {} rows for {m} centers and {} head columns",
-            coefficients.nrows(),
-            head_lift.ncols()
+    let head_lift = measure_jet_affine_head_lift(centers.view(), frozen.masses.view());
+    let head_width = head_lift.ncols();
+    let own_chart = transform.nrows() == m + head_width
+        && transform.ncols() > head_width
+        && transform.indexed_iter().all(|((row, column), &value)| {
+            let head_column = column + head_width >= transform.ncols();
+            if row < m {
+                !head_column || value == 0.0
+            } else {
+                value == f64::from(u8::from(column + m + head_width == row + transform.ncols()))
+            }
+        });
+    if !own_chart {
+        crate::bail_invalid_basis!(
+            "the frozen {}x{} measure-jet chart is not one that a build of {m} representers and \
+             {head_width} affine columns realizes, so it cannot move with the range",
+            transform.nrows(),
+            transform.ncols()
         );
     }
-    let k_cc = measure_jet_design_matrix(centers, centers, length_scale)?;
-    let head_cc = measure_jet_affine_head_block(centers, head_lift.view());
-    let chart = CenterValueChart::new(&k_cc, &head_cc, masses)?;
-    let mut weights = chart.weights(&coefficients.slice(ndarray::s![..m, ..]).to_owned());
-    let mut head = weights.slice_mut(ndarray::s![m.., ..]);
-    head += &coefficients.slice(ndarray::s![m.., ..]);
-    Ok(weights)
-}
-
-/// First and second `u = ln ℓ` derivatives of the design at fixed coefficients.
-///
-/// Differentiating `(K_cc + φI)·g = v` twice gives `(K_cc + φI)g′ = −K_cc′g` and
-/// `(K_cc + φI)g″ = −(K_cc″g + 2K_cc′g′)`; the head's weights follow as `φMg′` and `φMg″`.
-fn representer_design_log_length_jets(
-    data: ArrayView2<'_, f64>,
-    geometry: &RealizedMeasureJetGeometry,
-) -> Result<(Array2<f64>, Array2<f64>), BasisError> {
-    let (centers, length_scale) = (geometry.centers.view(), geometry.length_scale);
-    let m = centers.nrows();
-    let k_cc = measure_jet_design_matrix(centers, centers, length_scale)?;
-    let (k_cc_first, k_cc_second) =
-        measure_jet_design_log_length_jets(centers, centers, length_scale)?;
-    let head_cc = measure_jet_affine_head_block(centers, geometry.head_lift.view());
-    let chart = CenterValueChart::new(&k_cc, &head_cc, geometry.masses.view())?;
-    let kernel_rows = |weights: &Array2<f64>| weights.slice(ndarray::s![..m, ..]).to_owned();
-    let weights = kernel_rows(&chart.weights(&kernel_rows(&geometry.z)));
-    let first = chart.weights(&-fast_ab(&k_cc_first, &weights));
-    let second = chart.weights(
-        &-(fast_ab(&k_cc_second, &weights)
-            + fast_ab(&k_cc_first, &kernel_rows(&first)) * 2.0),
-    );
-    let raw = measure_jet_raw_design(data, geometry)?;
-    let (kernel_first, kernel_second) =
-        measure_jet_design_log_length_jets(data, centers, length_scale)?;
-    Ok((
-        fast_ab(&kernel_first, &weights) + fast_ab(&raw, &first),
-        fast_ab(&kernel_second, &weights)
-            + fast_ab(&kernel_first, &kernel_rows(&first)) * 2.0
-            + fast_ab(&raw, &second),
-    ))
-}
-
-/// `[K(data, centers) | [1 | data]·T_aff]`. The head columns are the AFFINE extrapolation
-/// basis, which is the energy's whole null space (#1845, #2751).
-fn measure_jet_raw_design(
-    data: ArrayView2<'_, f64>,
-    geometry: &RealizedMeasureJetGeometry,
-) -> Result<Array2<f64>, BasisError> {
-    let kernel = measure_jet_design_matrix(data, geometry.centers.view(), geometry.length_scale)?;
-    let head = measure_jet_affine_head_block(data, geometry.head_lift.view());
-    Ok(ndarray::concatenate![Axis(1), kernel, head])
-}
-
-/// The quadrature nodes that carry mass. A cell that no row falls in has none: nothing in the
-/// energy would charge the smooth's value there and no row would tell it.
-fn occupied_quadrature_nodes(
-    data: ArrayView2<'_, f64>,
-    seed_centers: ArrayView2<'_, f64>,
-) -> Result<(Array2<f64>, Array1<f64>), BasisError> {
-    let (nodes, masses) = measure_jet_quadrature_nodes(data, seed_centers)?;
-    let occupied: Vec<usize> = (0..masses.len()).filter(|&index| masses[index] > 0.0).collect();
-    if occupied.len() < 3 {
-        return Err(BasisError::InsufficientColumnsForConstraint { found: occupied.len() });
+    let kept = transform.ncols() - head_width;
+    let k_cc = measure_jet_design_matrix(centers.view(), centers.view(), length_scale)?;
+    let head_cc = measure_jet_affine_head_block(centers.view(), head_lift.view());
+    let section = representer_null_section(&k_cc, &head_cc, frozen.masses.view())?.1;
+    if section.ncols() < kept {
+        return Ok(None);
     }
-    Ok((nodes.select(Axis(0), &occupied), masses.select(Axis(0), &occupied)))
+    let chart = representer_section_chart(&k_cc, &section, Some(kept))?;
+    let resolution = m as f64 * f64::EPSILON;
+    // One column alone stays: it is what a build keeps when it resolves none.
+    if kept > 1 && chart.kept.iter().any(|&(index, _)| chart.singular[index] <= resolution) {
+        return Ok(None);
+    }
+    let columns = match &chart.transform {
+        Some(conditioning) => section.dot(conditioning),
+        None => section,
+    };
+    let mut moved = transform.clone();
+    moved.slice_mut(ndarray::s![..m, ..kept]).assign(&columns);
+    Ok(Some(MeasureJetIdentifiability::FrozenTransform { transform: moved }))
+}
+
+/// The chart [`condition_representer_section`] realizes, with the decomposition
+/// it is read off. [`representer_section_log_length_jets`] differentiates the
+/// same decision, so both read it here.
+struct RepresenterSectionChart {
+    /// `z_rbf` coordinates to realized columns, `q × r`. `None` when the section
+    /// passes through unchanged.
+    transform: Option<Array2<f64>>,
+    /// Every singular value of `E = K_cc·z_rbf`.
+    singular: Array1<f64>,
+    /// The right singular vectors of `E` as COLUMNS, `q × q`.
+    right: Array2<f64>,
+    /// The directions the retention bar keeps, in the transform's column order, with the
+    /// sign each column carries.
+    kept: Vec<(usize, f64)>,
+    /// The spectral weight `g(σ²)` of every direction: `1/σ` above the damping floor,
+    /// `1/floor` below it, zero for a dropped direction.
+    weights: Vec<f64>,
+    /// The damping floor, infinite when the section passes through.
+    floor: f64,
+}
+
+impl RepresenterSectionChart {
+    /// Whether two directions lie on different branches of the weight: undamped, damped,
+    /// dropped. Their singular values then differ.
+    fn apart(&self, i: usize, j: usize) -> bool {
+        let undamped = |index: usize| self.singular[index] > self.floor;
+        undamped(i) != undamped(j) || (!undamped(i) && self.weights[i] != self.weights[j])
+    }
+
+    /// `g[λ_i, λ_j]`, the first divided difference of the weight over `λ = σ²`.
+    fn first_difference(&self, i: usize, j: usize) -> f64 {
+        let (a, b) = (self.singular[i], self.singular[j]);
+        if self.apart(i, j) {
+            (self.weights[i] - self.weights[j]) / ((a - b) * (a + b))
+        } else if a > self.floor {
+            -1.0 / (a * b * (a + b))
+        } else {
+            0.0
+        }
+    }
+
+    /// `g[λ_i, λ_l, λ_j]`. It is symmetric in its arguments, so when they span two branches
+    /// it is formed across a pair that is apart.
+    fn second_difference(&self, i: usize, l: usize, j: usize) -> f64 {
+        let across = |x: usize, y: usize, z: usize| {
+            let (high, low) = (self.singular[x], self.singular[z]);
+            (self.first_difference(x, y) - self.first_difference(y, z))
+                / ((high - low) * (high + low))
+        };
+        let (a, b, c) = (self.singular[i], self.singular[l], self.singular[j]);
+        if self.apart(i, j) {
+            across(i, l, j)
+        } else if self.apart(i, l) {
+            across(i, j, l)
+        } else if a > self.floor {
+            (a + b + c) / (a * b * c * (a + b) * (b + c) * (c + a))
+        } else {
+            0.0
+        }
+    }
+}
+
+/// `held` keeps that many directions, the strongest ones, instead of those above the retention
+/// bar: a search over the range holds the number its starting range had.
+fn representer_section_chart(
+    k_cc: &Array2<f64>,
+    z_rbf: &Array2<f64>,
+    held: Option<usize>,
+) -> Result<RepresenterSectionChart, BasisError> {
+    let width = z_rbf.ncols();
+    let pass_through = |singular: Array1<f64>| RepresenterSectionChart {
+        transform: None,
+        singular,
+        right: Array2::<f64>::eye(width),
+        kept: (0..width).map(|index| (index, 1.0)).collect(),
+        weights: vec![1.0; width],
+        floor: f64::INFINITY,
+    };
+    if width == 0 {
+        return Ok(pass_through(Array1::<f64>::zeros(0)));
+    }
+    let evaluation = k_cc.dot(z_rbf);
+    let (_, singular, right) = evaluation.svd(false, true).map_err(BasisError::LinalgError)?;
+    let leading = singular.iter().copied().fold(0.0_f64, f64::max);
+    if !(leading.is_finite() && leading > 0.0) {
+        return Ok(pass_through(singular));
+    }
+    // `right` is `Vᵀ`: row `i` is `σ_i`'s right singular vector, in the
+    // coefficient coordinates of `z_rbf`.
+    let right = right.ok_or_else(|| {
+        BasisError::LinalgError(gam_linalg::faer_ndarray::FaerLinalgError::SvdNoConvergence {
+            context: "measure-jet representer section: right singular vectors were not returned",
+        })
+    })?;
+    // Both bars are anchored on `‖K_cc‖₂`, NOT on `σ_max(E)`. `E = K_cc·Z` with
+    // orthonormal `Z`, so the computed `E` carries a backward error
+    // `O(ε·‖K_cc‖₂)` whatever `E`'s own size turns out to be — and `σ_max(E)`
+    // is not a fixed fraction of `‖K_cc‖₂`: it COLLAPSES as `ℓ` grows, because
+    // the constraint that makes `Z` head-orthogonal is exactly what annihilates
+    // the flat limit `K_cc → 𝟙𝟙ᵀ`. Measured on the 1-D sweep fixture (50
+    // centers, standardized `x`):
+    //
+    // ```text
+    //   ℓ      ‖K_cc‖₂  σ_max(E)  σ_max/‖K‖  σ_min(E)
+    //   0.05     2.4     2.29e+0   9.6e-1     5.5e-2
+    //   0.55    17.2     8.79e+0   5.1e-1     3.2e-16   <- σ_min is the roundoff
+    //   6.09    48.4     1.49e-2   3.1e-4     4.5e-17      floor, and it is FLAT
+    //  49.73    50.0     3.48e-6   7.0e-8     3.5e-17
+    // ```
+    //
+    // A bar relative to `σ_max(E)` therefore falls BELOW that flat roundoff
+    // floor once the range is long, and admits the floor itself as signal: at
+    // `ℓ = 11` a `ε·σ_max·dim` bar is `1.5e-17` against entries of `1.7e-17`,
+    // so all 48 directions "pass" and the chart hands the fit 48 columns of
+    // pure rounding noise. Those columns fit anything, so the criterion has a
+    // spurious minimum out there — measured at `V = −447.8` on this fixture's
+    // sweep case 1 against `≈ −44` in the honest region, which is precisely
+    // where its outer search was terminating.
+    //
+    // A Gaussian kernel value is at most one, so `‖K_cc‖₂` is at most the center count and
+    // reaches it as `ℓ` grows. That bound is the anchor: it does not move with `ℓ`.
+    let dimension_factor = evaluation.nrows().max(evaluation.ncols()) as f64;
+    let anchor = k_cc.nrows() as f64;
+    // Membership: the backward-error bar of the product that formed `E`. Below
+    // it there is no direction, only the roundoff of `K_cc·Z`.
+    let existence = anchor * f64::EPSILON * dimension_factor;
+    // Amplification: ONE half-mantissa, spent ONCE. `1/σ_i` is the factor by
+    // which direction `i` lifts the design's own roundoff — which is set by
+    // `‖K_xc‖ ∼ ‖K_cc‖`, not by `σ_max(E)` — and the criterion squares the
+    // design into `XᵀWX`, so the lift survives that Gram with significant
+    // digits exactly when `ε·(‖K_cc‖/σ_i)² < 1`. Below `√ε·‖K_cc‖` the
+    // direction is DAMPED to that scaling rather than dropped: the span is
+    // unchanged (any invertible rescaling spans the same columns) and the
+    // roundoff comes in at the damped norm instead of an amplified one.
+    //
+    // This also reproduces the range bracket's own physics for free. As `ℓ`
+    // passes the node diameter, `σ_max(E)` falls under the floor and the WHOLE
+    // representer block damps smoothly toward zero, leaving the affine head —
+    // which is exactly `MeasureJetRangeBracket::ceiling`'s statement that past
+    // there "the block is numerically one function plus the affine head and
+    // there is no distinct model past it", now realized by the arithmetic
+    // rather than asserted next to it.
+    let amplification_floor = anchor * f64::EPSILON.sqrt();
+    // Visibility: a damped direction enters the energy pullback
+    // `S = (E·W)ᵀQ(E·W)` with squared weight `(σ_i/floor)²`, so if that weight
+    // drops below the canonical penalty-spectrum rank cutoff the direction is
+    // classified UNPENALIZED — an accidentally free design direction, which is
+    // the opposite of conservative. It also makes `log|S|₊` a step function of
+    // `ℓ`: measured on the 1-D sweep fixture, the primary's nullity flapping by
+    // one moved the profiled criterion by `8.5` at fixed `λ`, which is what a
+    // `ln ℓ` line search cannot cross.
+    //
+    // So the chart's retention bar is at least as strict as the penalty's own:
+    // keep direction `i` only while `(σ_i/floor)² > tol`, with `tol` the same
+    // `spectral_tolerance` convention (#1425's single classifier) every other
+    // penalty-spectrum consumer reads. No second constant, and the two
+    // decisions can no longer disagree about which directions are penalized.
+    //
+    // The bar is dimensionless — it scores `(σ_i/floor)²`, a ratio — so it is
+    // taken at a unit spectrum, which is the convention's relative width at
+    // this chart's dimension. Restating the constant's arithmetic here instead
+    // would leave this decision behind when the rank cutoff moves, which is the
+    // one thing the constant's own doc forbids (gam#4057).
+    let rank_tolerance = super::bspline_build::spectral_tolerance_for_dim(
+        z_rbf.ncols().max(1),
+        &Array1::from_elem(1, 1.0),
+    );
+    let visibility = amplification_floor * rank_tolerance.sqrt();
+    let retention = existence.max(visibility);
+    let kept: Vec<usize> = match held {
+        // The singular values come in decreasing order.
+        Some(count) => (0..count.min(singular.len())).collect(),
+        None => (0..singular.len()).filter(|&i| singular[i] > retention).collect(),
+    };
+    let kept = if kept.is_empty() {
+        // Every representer direction is below the resolvable floor. Keep the
+        // single strongest one rather than emitting an empty block: a term with
+        // no representer columns is a different model, and that decision
+        // belongs to the range screen, not to a conditioning step.
+        vec![(0..singular.len()).fold(0usize, |best, i| {
+            if singular[i] > singular[best] { i } else { best }
+        })]
+    } else {
+        kept
+    };
+    let mut transform = Array2::<f64>::zeros((z_rbf.ncols(), kept.len()));
+    let mut weights = vec![0.0; singular.len()];
+    let mut signs = Vec::with_capacity(kept.len());
+    for (column, &index) in kept.iter().enumerate() {
+        let inverse = singular[index]
+            .max(amplification_floor)
+            .max(f64::MIN_POSITIVE)
+            .recip();
+        // Sign gauge: a singular vector is defined up to sign, and the sign a
+        // decomposition happens to return is not a property of the geometry.
+        // Pin it on the entry of largest magnitude so the realized chart is
+        // reproducible across faer revisions and platforms.
+        let sign = gam_linalg::decompose::canonical_sign((0..z_rbf.ncols()).map(|row| right[(index, row)]));
+        for row in 0..z_rbf.ncols() {
+            transform[(row, column)] = sign * right[(index, row)] * inverse;
+        }
+        weights[index] = inverse;
+        signs.push(sign);
+    }
+    Ok(RepresenterSectionChart {
+        transform: Some(transform),
+        singular,
+        right: right.t().to_owned(),
+        kept: kept.into_iter().zip(signs).collect(),
+        weights,
+        floor: amplification_floor,
+    })
+}
+
+/// `(W·A, null(AᵀW·K_cc))`: the mass-weighted affine value basis at the centers
+/// and the orthonormal representer coefficient section it leaves, before
+/// conditioning.
+///
+/// `head_cc` IS the affine value basis `A` at the centers, by construction (both
+/// come from `measure_jet_affine_head_lift`), so the gauge constrains the
+/// representers against exactly the span the head carries.
+fn representer_null_section(
+    k_cc: &Array2<f64>,
+    head_cc: &Array2<f64>,
+    masses: ArrayView1<'_, f64>,
+) -> Result<(Array2<f64>, Array2<f64>), BasisError> {
+    let mut weighted_affine = head_cc.clone();
+    for (i, mut row) in weighted_affine.outer_iter_mut().enumerate() {
+        row.mapv_inplace(|v| v * masses[i]);
+    }
+    // `rrqr_nullspace_basis(B)` returns null(B^T). Here `B = K_cc^T W A = C^T`,
+    // hence the returned columns span null(C), exactly the required RBF
+    // coefficient section.
+    let constraint_cross = k_cc.t().dot(&weighted_affine);
+    let (section, _) = rrqr_nullspace_basis(&constraint_cross)
+        .map_err(BasisError::LinalgError)?;
+    Ok((weighted_affine, section))
+}
+
+/// First and second `u = ln ℓ` derivatives `(∂Z, ∂²Z)` of the representer section
+/// a `CenterSumToZero` build realizes, on its representer rows and columns
+/// (`m × r`).
+///
+/// A `CenterSumToZero` build realizes the section at every range, and a frozen chart moves
+/// with it ([`measure_jet_chart_at_length_scale`]), so
+/// `Z(ℓ) = N(ℓ)·V(ℓ)·D(ℓ)`, and the design and penalty jets have to carry that
+/// motion or they differentiate a function the builder never evaluates. On the
+/// range-screen fixture the frozen-`Z` jet put `V′` 1.5e-3 relative off central
+/// differences of the rebuilt criterion, while freezing the gauge on both sides
+/// agreed to 5e-7 (#2902 row 5). Two factors move:
+///
+/// * `N(ℓ)`, an orthonormal basis of `null(C(ℓ))`, `C = AᵀW K_cc(ℓ)`, of constant
+///   rank. Along `N(u) = P(u)N₀(N₀ᵀP(u)N₀)^{-1/2}` with `P = I − C⁺C` and
+///   `CN₀ = 0`: `N′ = −C⁺C′N₀` and `N″ = −2(C⁺)′C′N₀ − C⁺C″N₀ + N₀N′ᵀN′`, where
+///   `(C⁺)′ = −C⁺C′C⁺ + C⁺C⁺ᵀC′ᵀ(I − CC⁺) + (I − C⁺C)C′ᵀC⁺ᵀC⁺`.
+/// * the conditioning `g(F)` of `F = EᵀE`, `E = K_cc·N`: the realized columns are
+///   `N·V_K·g(Λ_K) = N·g(F)·V_K`, with `V_K` the kept eigenvectors of `F`. In `E`'s singular
+///   basis the function's derivatives are its divided differences (Daleckii–Krein),
+///   `(g(F))′_ik = g[λ_i, λ_k]·F′_ik` and
+///   `(g(F))″_ik = g[λ_i, λ_k]·F″_ik + 2·Σ_l g[λ_i, λ_l, λ_k]·F′_il·F′_lk`,
+///   which cover the turning against the dropped directions, the mixing of the kept ones and
+///   their damping at once, and stay finite where two kept singular values meet.
+///
+/// `V_K` is held at this range. It is a rotation of the columns, which neither the profiled
+/// criterion nor the range screen's own cut on the design's Gram sees. A change of scale is
+/// not free in that way: the cut reads the columns' sizes, so it turns with them (#4586).
+/// The jets hold on any stretch of ranges where the constraint rank and the retained count
+/// hold. Where either changes the realized design jumps, and no derivative describes a jump.
+fn representer_section_log_length_jets(
+    centers: ArrayView2<'_, f64>,
+    masses: ArrayView1<'_, f64>,
+    head_lift: ArrayView2<'_, f64>,
+    kernel: [&Array2<f64>; 3],
+    kept: usize,
+) -> Result<(Array2<f64>, Array2<f64>), BasisError> {
+    let [k_cc, dk_cc, d2k_cc] = kernel;
+    let m = centers.nrows();
+    let head_cc = measure_jet_affine_head_block(centers, head_lift);
+    let (weighted_affine, section) = representer_null_section(k_cc, &head_cc, masses)?;
+    let width = section.ncols();
+    let constraint = weighted_affine.t().dot(k_cc);
+    let constraint_first = weighted_affine.t().dot(dk_cc);
+    let constraint_second = weighted_affine.t().dot(d2k_cc);
+    // The pseudo-inverse on the rank the section was cut at.
+    let constraint_rank = m - width;
+    let (left, singular, right) = constraint
+        .svd(true, true)
+        .map_err(BasisError::LinalgError)?;
+    let (Some(left), Some(right)) = (left, right) else {
+        crate::bail_invalid_basis!(
+            "measure-jet representer constraint decomposition returned no singular vectors"
+        );
+    };
+    let mut order: Vec<usize> = (0..singular.len()).collect();
+    order.sort_by(|&a, &b| singular[b].total_cmp(&singular[a]));
+    if constraint_rank > order.len() {
+        crate::bail_invalid_basis!(
+            "measure-jet representer section of width {width} implies constraint rank \
+             {constraint_rank}, but the constraint has {} singular values",
+            order.len()
+        );
+    }
+    let retained = &order[..constraint_rank];
+    let range_left = left.select(Axis(1), retained);
+    let range_right = right.select(Axis(0), retained).t().to_owned();
+    let mut inverse_singular = Array1::<f64>::zeros(constraint_rank);
+    for (slot, &index) in retained.iter().enumerate() {
+        let value = singular[index];
+        if !(value.is_finite() && value > 0.0) {
+            crate::bail_invalid_basis!(
+                "measure-jet representer constraint retains a singular value {value:e}"
+            );
+        }
+        inverse_singular[slot] = value.recip();
+    }
+    let pseudo_inverse =
+        (&range_right * &inverse_singular.view().insert_axis(Axis(0))).dot(&range_left.t());
+    let moved = constraint_first.dot(&section);
+    let pulled = pseudo_inverse.dot(&moved);
+    let off_range_left = &moved - &range_left.dot(&range_left.t().dot(&moved));
+    let back = constraint_first.t().dot(&pseudo_inverse.t().dot(&pulled));
+    let off_range_right = &back - &range_right.dot(&range_right.t().dot(&back));
+    let pseudo_inverse_moved = -pseudo_inverse.dot(&constraint_first.dot(&pulled))
+        + pseudo_inverse.dot(
+            &pseudo_inverse
+                .t()
+                .dot(&constraint_first.t().dot(&off_range_left)),
+        )
+        + off_range_right;
+    let null_first = -pulled;
+    let null_second = pseudo_inverse_moved * -2.0
+        - pseudo_inverse.dot(&constraint_second.dot(&section))
+        + section.dot(&null_first.t().dot(&null_first));
+
+    let chart = representer_section_chart(k_cc, &section, Some(kept))?;
+    let basis = &chart.right;
+    // The jets of `F` as products of the images `E·v`, `E′·v`, `E″·v`: an entry's rounding
+    // is then relative to the two directions it pairs. Rotating a formed `E′ᵀE` instead
+    // leaves `ε‖E′‖‖E‖` on every entry, and next to the retention bar the spectral gap that
+    // divides it is far smaller than that (#4586).
+    let image = k_cc.dot(&section).dot(basis);
+    let image_first = (dk_cc.dot(&section) + k_cc.dot(&null_first)).dot(basis);
+    let image_second = (d2k_cc.dot(&section)
+        + dk_cc.dot(&null_first) * 2.0
+        + k_cc.dot(&null_second))
+    .dot(basis);
+    let symmetric_product = |left: &Array2<f64>, right: &Array2<f64>| -> Array2<f64> {
+        let half = left.t().dot(right);
+        &half + &half.t()
+    };
+    let gram_first = symmetric_product(&image_first, &image);
+    let gram_second =
+        symmetric_product(&image_second, &image) + image_first.t().dot(&image_first) * 2.0;
+    let mut motion_first = Array2::<f64>::zeros((width, chart.kept.len()));
+    let mut motion_second = Array2::<f64>::zeros((width, chart.kept.len()));
+    // `width² · kept` divided differences, the slowest step at many centers. Two matrix
+    // products could replace them, but only by dividing by `λ_i − λ_k` afterwards, which
+    // loses the digits of close directions.
+    let columns: Vec<Vec<(f64, f64)>> = chart
+        .kept
+        .par_iter()
+        .map(|&(k, sign)| {
+            let towards = gram_first.row(k);
+            (0..width)
+                .map(|i| {
+                    let slope = chart.first_difference(i, k);
+                    let bend = gram_first
+                        .row(i)
+                        .iter()
+                        .zip(towards)
+                        .enumerate()
+                        .map(|(l, (&from, &to))| chart.second_difference(i, l, k) * from * to)
+                        .sum::<f64>();
+                    (
+                        sign * slope * towards[i],
+                        sign * (slope * gram_second[(i, k)] + 2.0 * bend),
+                    )
+                })
+                .collect()
+        })
+        .collect();
+    for (column, values) in columns.into_iter().enumerate() {
+        for (i, (first, second)) in values.into_iter().enumerate() {
+            motion_first[(i, column)] = first;
+            motion_second[(i, column)] = second;
+        }
+    }
+    let motion_first = basis.dot(&motion_first);
+    let motion_second = basis.dot(&motion_second);
+    let transform = chart
+        .transform
+        .unwrap_or_else(|| Array2::<f64>::eye(width));
+    let first = null_first.dot(&transform) + section.dot(&motion_first);
+    let second = null_second.dot(&transform)
+        + null_first.dot(&motion_first) * 2.0
+        + section.dot(&motion_second);
+    if !first.iter().chain(second.iter()).all(|value| value.is_finite()) {
+        crate::bail_invalid_basis!(
+            "measure-jet representer section has no spectral gap between a kept and a dropped \
+             direction, so its range jet is undefined there"
+        );
+    }
+    Ok((first, second))
 }
 
 /// Axis-aligned bounding-box diagonal of a point set — the deterministic
@@ -882,17 +1396,17 @@ pub(crate) fn bounding_box_diagonal(points: ArrayView2<'_, f64>) -> f64 {
 /// `ℓ` is a design-moving coordinate: it decides WHICH span the representers
 /// occupy, and the outer search reaches it by local descent from the seed. The
 /// profiled criterion in `ln ℓ` is not unimodal — as `ℓ` grows past a few
-/// center spacings the Gaussian columns become collinear and their directions
-/// leave the design one after another. Measured on
+/// center spacings the Gaussian columns become collinear, the rank-revealing
+/// identifiability section drops columns, and the criterion steps. Measured on
 /// `measure_jet_formula_fit_robustness_sweep` seed 1 (n = 200, one sine cycle):
 /// a local minimum at the auto range `ℓ = 0.020` (`V = −234.5`), a barrier at
 /// `ℓ = 0.035` (`V = −231.1`), and the GLOBAL minimum at `ℓ = 0.80`
 /// (`V = −256.3`) — 21.7 log units deeper, with held-out RMSE `0.0084` against
 /// `0.0175`, i.e. the same basis fitting 2.1× better and beating `tp` on both
 /// the criterion and the truth instead of losing on both. A local descent
-/// seeded inside the first basin cannot cross that barrier. The λ that comes back
-/// is then a faithful readout of a range nothing could move, which is the "1-D
-/// fits select a too-large λ" this screen exists to end.
+/// seeded inside the first basin cannot cross that barrier. The λ that
+/// comes back is then a faithful readout of a range nothing could move — which
+/// is the "1-D fits select a too-large λ" this screen exists to end.
 ///
 /// ## Why THESE nodes
 ///
@@ -929,8 +1443,7 @@ pub(crate) fn bounding_box_diagonal(points: ArrayView2<'_, f64>) -> f64 {
 /// screen stop tighter than the model becomes the model's wall.
 #[derive(Clone, Debug)]
 pub struct MeasureJetRangeBracket {
-    /// The automatic scale band of the centers, ascending: where the screen's searches
-    /// start, however many scales the penalty has. The first is the median spacing.
+    /// The realized scale band, ascending: where the screen's searches start.
     pub nodes: Vec<f64>,
 }
 
@@ -941,7 +1454,7 @@ pub struct MeasureJetRangeBracket {
 /// `ℓ = spacing/√(2√ε)`; past it `K_cc` is the all-ones matrix to working
 /// precision and the gauge annihilates exactly that (the affine span, constant
 /// included), so no distinct model survives. `√ε` is the chart's own bar — the
-/// same half-mantissa [`CenterValueChart`] spends, and for the same
+/// same half-mantissa `condition_representer_section` spends, and for the same
 /// reason: it is the point past which a direction cannot survive being squared
 /// into a Gram and inverted back out.
 ///
@@ -977,8 +1490,8 @@ pub fn measure_jet_range_bracket(
             found: seed_centers.nrows(),
         });
     }
-    let (nodes, _masses) = occupied_quadrature_nodes(data, seed_centers.view())?;
-    let band = measure_jet_band(nodes.view(), 0)?;
+    let (nodes, _masses) = measure_jet_quadrature_nodes(data, seed_centers.view())?;
+    let band = measure_jet_band(nodes.view(), spec.num_scales)?;
     Ok(MeasureJetRangeBracket {
         nodes: band.eps,
     })
@@ -1006,7 +1519,7 @@ pub fn measure_jet_range_bracket(
 ///   in. Past it `K_cc` is the all-ones matrix to working precision, and the
 ///   gauge annihilates exactly that (the affine span, constant included), so
 ///   there is no distinct model left. `√ε` is the chart's own bar — the same
-///   half-mantissa [`CenterValueChart`] spends, and for the same
+///   half-mantissa `condition_representer_section` spends, and for the same
 ///   reason: it is the point past which a direction cannot survive being
 ///   squared into a Gram and inverted back out.
 ///
@@ -1033,8 +1546,8 @@ pub fn measure_jet_ln_range_window(
     spec: &MeasureJetBasisSpec,
 ) -> Result<(f64, f64), BasisError> {
     let spacing = match (&spec.center_strategy, &spec.frozen_quadrature) {
-        (CenterStrategy::UserProvided(nodes), Some(_)) => {
-            median_nearest_center_spacing(&pairwise_sq_dists(nodes.view(), nodes.view()))?
+        (CenterStrategy::UserProvided(_), Some(frozen)) if !frozen.eps_band.is_empty() => {
+            frozen.eps_band[0]
         }
         _ => measure_jet_range_bracket(data, spec)?.nodes[0],
     };
@@ -1125,10 +1638,8 @@ pub(crate) fn measure_jet_alpha_window(
 /// ceiling at half the bounding-box diagonal (a deterministic diameter-scale
 /// cap; local fits remain center-weighted and distinct there).
 /// `num_scales == 0` requests the auto count `clamp(⌈log2(ε_max/ε_min)⌉ + 1,
-/// 3, 8)`. The widest scale is always there: groups of centers further apart than
-/// the other scales reach are tied to each other by nothing else, and a straight
-/// line on each of them would cost nothing. So a single scale is the widest one, with
-/// `log_step = ln 2`, and so is the only scale of a degenerate band (ceiling ≤ floor).
+/// 3, 8)`; a degenerate band (ceiling ≤ floor) collapses to the single floor
+/// scale with `log_step = ln 2`.
 pub fn measure_jet_band(
     centers: ArrayView2<'_, f64>,
     num_scales: usize,
@@ -1138,15 +1649,21 @@ pub fn measure_jet_band(
     let eps_min = median_nearest_center_spacing(&dist2)?;
     // Half the bounding-box diagonal: a cheap, deterministic diameter proxy.
     let eps_max = 0.5 * bounding_box_diagonal(centers);
-    if num_scales == 1 || !(eps_max.is_finite() && eps_max > eps_min) {
+    if !(eps_max.is_finite() && eps_max > eps_min) {
         return Ok(MeasureJetBand {
-            eps: vec![eps_min.max(eps_max)],
+            eps: vec![eps_min],
             log_step: std::f64::consts::LN_2,
         });
     }
     let auto = ((eps_max / eps_min).log2().ceil() as usize + 1)
         .clamp(MEASURE_JET_MIN_AUTO_SCALES, MEASURE_JET_MAX_AUTO_SCALES);
     let count = if num_scales == 0 { auto } else { num_scales };
+    if count == 1 {
+        return Ok(MeasureJetBand {
+            eps: vec![eps_min],
+            log_step: std::f64::consts::LN_2,
+        });
+    }
     let ratio = (eps_max / eps_min).powf(1.0 / (count as f64 - 1.0));
     let mut eps = Vec::with_capacity(count);
     let mut e = eps_min;
@@ -1922,12 +2439,9 @@ pub(crate) struct RealizedMeasureJetGeometry {
     pub(crate) order_s_eval: f64,
     /// Spectral-split mode marker (`order_s == 0.0` sentinel).
     pub(crate) per_level: bool,
-    /// Coefficients to target values at the centers (the first `m` rows) and weights of
-    /// the affine head (the rest).
     pub(crate) z: Array2<f64>,
-    /// Coefficients to the center values every penalty is a form on: the target values plus
-    /// the affine head's values. It does not depend on ℓ.
-    pub(crate) center_values: Array2<f64>,
+    pub(crate) coefficient_gauge: gam_problem::Gauge,
+    pub(crate) kz: Array2<f64>,
     /// Affine head lift `T_aff` ((d+1) × head_width): the energy's null space
     /// appended to the representer design (#1845), constant included (#2751).
     /// The head columns evaluate as `[1 | points] · T_aff`. Deterministic
@@ -1985,12 +2499,11 @@ pub(crate) fn realize_measure_jet_geometry(
             )
         }
         None => {
-            let (nodes, masses) = occupied_quadrature_nodes(data, seed_centers.view())?;
+            let (nodes, masses) = measure_jet_quadrature_nodes(data, seed_centers.view())?;
             let band = measure_jet_band(nodes.view(), spec.num_scales)?;
             (nodes, masses, band.eps, band.log_step)
         }
     };
-    let m = centers.nrows();
     let length_scale = realized_measure_jet_length_scale(centers.view(), spec.length_scale)?;
     // Affine extrapolation head (#1845): the raw center space becomes
     // `[ m Gaussian representers | head_width affine columns ]`. The head
@@ -2002,13 +2515,21 @@ pub(crate) fn realize_measure_jet_geometry(
     let head_lift = measure_jet_affine_head_lift(centers.view(), masses.view());
     let head_width = head_lift.ncols();
     let m_aug = m + head_width;
+    let k_cc = measure_jet_design_matrix(centers.view(), centers.view(), length_scale)?;
     let head_cc = measure_jet_affine_head_block(centers.view(), head_lift.view());
-    // The affine head and the representers could both carry affine CENTER values.
-    // At fit time that redundancy is removed exactly: the target values `v` of the
-    // representers satisfy `AᵀW v = 0`, `A` the affine value basis at the centers
-    // and `W` the masses. The head then passes through as an identity block. The
-    // composed `z · z_parametric` is replayed verbatim at prediction/ψ trials (#532).
-    let z = match &spec.identifiability {
+    // Realized-design constraint transform. The explicit affine head and the
+    // Gaussian representers can otherwise carry the same affine
+    // CENTER values in two different ways. That is a genuine gauge redundancy,
+    // not a reason to ridge either coefficient block. At fit time remove it
+    // exactly by restricting the RBF center values to the mass-orthogonal
+    // complement of the supported affine space:
+    //
+    //   C = A^T W K_cc,       Z_rbf = null(C).
+    //
+    // The head then passes through as an identity block. The frozen composed
+    // `z · z_parametric` is replayed verbatim at prediction/ψ trials (#532), so
+    // the rank-revealed section never changes after fit-time realization.
+    let (z, coefficient_gauge) = match &spec.identifiability {
         MeasureJetIdentifiability::FrozenTransform { transform } => {
             if transform.nrows() != m_aug {
                 crate::bail_dim_basis!(
@@ -2018,16 +2539,14 @@ pub(crate) fn realize_measure_jet_geometry(
                     transform.nrows()
                 );
             }
-            transform.clone()
+            (
+                transform.clone(),
+                gam_problem::Gauge::from_block_transforms(&[transform.clone()]),
+            )
         }
         MeasureJetIdentifiability::CenterSumToZero => {
-            let mut weighted_affine = head_cc.clone();
-            for (mut row, &mass) in weighted_affine.outer_iter_mut().zip(&masses) {
-                row *= mass;
-            }
-            // `rrqr_nullspace_basis(B)` returns `null(Bᵀ)`.
-            let (z_rbf, _) =
-                rrqr_nullspace_basis(&weighted_affine).map_err(BasisError::LinalgError)?;
+            let z_rbf = representer_null_section(&k_cc, &head_cc, masses.view())?.1;
+            let z_rbf = condition_representer_section(&k_cc, &z_rbf)?;
             let rbf_rank = z_rbf.ncols();
             let mut z_block = Array2::<f64>::zeros((m_aug, rbf_rank + head_width));
             z_block
@@ -2036,11 +2555,20 @@ pub(crate) fn realize_measure_jet_geometry(
             for r in 0..head_width {
                 z_block[(m + r, rbf_rank + r)] = 1.0;
             }
-            z_block
+            (
+                z_block.clone(),
+                gam_problem::Gauge::from_block_transforms(&[z_block]),
+            )
         }
     };
-    let center_values =
-        &z.slice(ndarray::s![..m, ..]) + &fast_ab(&head_cc, &z.slice(ndarray::s![m.., ..]));
+    // Augmented raw center matrix `[K(centers, centers) | A]`, so the
+    // restricted `kz` maps constrained coefficients to center nodal values for
+    // BOTH the representers and the head; the energy annihilates the head block
+    // (affine) to machine precision, so it stays the unpenalized null space.
+    let mut k_aug = Array2::<f64>::zeros((m, m_aug));
+    k_aug.slice_mut(ndarray::s![.., ..m]).assign(&k_cc);
+    k_aug.slice_mut(ndarray::s![.., m..]).assign(&head_cc);
+    let kz = coefficient_gauge.restrict_design(&k_aug);
     Ok(RealizedMeasureJetGeometry {
         centers,
         masses,
@@ -2054,7 +2582,8 @@ pub(crate) fn realize_measure_jet_geometry(
         // to this mode decision. No center-count auto-gate.
         per_level: spec.multiscale,
         z,
-        center_values,
+        coefficient_gauge,
+        kz,
         head_lift,
     })
 }
@@ -2192,30 +2721,17 @@ pub fn measure_jet_multiscale_mode(spec: &MeasureJetBasisSpec) -> bool {
     spec.multiscale
 }
 
-/// Build the measure-jet smooth: Gaussian representer design whose coefficients are
-/// target values at the centers ([`CenterValueChart`]), multiscale jet-residual
-/// penalty (one candidate per scale in spectral mode, one Primary in pinned-order
-/// mode), an optional separate function-space null-component candidate, and the
-/// replayable [`BasisMetadata::MeasureJet`]. The geometry comes from the empirical
-/// measure (centers + masses + band) through the shared realization helper — the
-/// same source the ψ-derivative producer uses.
+/// Build the measure-jet smooth: Gaussian representer design `K(data,
+/// centers)·z`, multiscale jet-residual penalty (one candidate per scale in
+/// spectral mode, one Primary in pinned-order mode), an optional separate
+/// function-space null-component candidate, and the replayable
+/// [`BasisMetadata::MeasureJet`]. The geometry comes from the
+/// empirical measure (centers + masses + band) through the shared
+/// realization helper — the same source the ψ-derivative producer uses.
 pub fn build_measure_jet_basis(
     data: ArrayView2<'_, f64>,
     spec: &MeasureJetBasisSpec,
 ) -> Result<BasisBuildResult, BasisError> {
-    let geometry = realize_measure_jet_geometry(data, spec)?;
-    let weights = measure_jet_function_weights(
-        geometry.centers.view(),
-        geometry.masses.view(),
-        geometry.length_scale,
-        geometry.z.view(),
-    )?;
-    let design = gam_linalg::matrix::DesignMatrix::Dense(
-        gam_linalg::matrix::DenseDesignMatrix::from(fast_ab(
-            &measure_jet_raw_design(data, &geometry)?,
-            &weights,
-        )),
-    );
     let RealizedMeasureJetGeometry {
         centers,
         masses,
@@ -2225,14 +2741,33 @@ pub fn build_measure_jet_basis(
         order_s_eval: order_s,
         per_level,
         z,
-        center_values,
-        ..
-    } = geometry;
+        coefficient_gauge,
+        kz,
+        head_lift,
+    } = realize_measure_jet_geometry(data, spec)?;
     let band = MeasureJetBand {
         eps: eps_band.clone(),
         log_step,
     };
     let m = centers.nrows();
+    let head_width = head_lift.ncols();
+    let m_aug = m + head_width;
+    // Augmented raw design `[K(data, centers) | [1 | data]·T_aff]` (#1845): the
+    // head columns are the AFFINE extrapolation basis, which is the energy's
+    // whole null space (#2751). The gauge restricts BOTH blocks together, so
+    // the frozen composed transform replays the head verbatim at predict time.
+    let kernel_design = measure_jet_design_matrix(data, centers.view(), length_scale)?;
+    let mut raw_design = Array2::<f64>::zeros((data.nrows(), m_aug));
+    raw_design
+        .slice_mut(ndarray::s![.., ..m])
+        .assign(&kernel_design);
+    raw_design
+        .slice_mut(ndarray::s![.., m..])
+        .assign(&measure_jet_affine_head_block(data, head_lift.view()));
+    let constrained_design = coefficient_gauge.restrict_design(&raw_design);
+    let design = gam_linalg::matrix::DesignMatrix::Dense(
+        gam_linalg::matrix::DenseDesignMatrix::from(constrained_design),
+    );
     let support_means = measure_jet_support_means(centers.view(), masses.view(), &eps_band)?;
     // Spectral/geometric split. With the auto order sentinel (order_s == 0.0)
     // the term emits one candidate PER scale: the multi-penalty REML engine
@@ -2247,8 +2782,9 @@ pub fn build_measure_jet_basis(
     // marker: a replay MUST re-enter the same mode or the penalty count
     // desyncs (the gam#860 trap class).
     let mut candidates = Vec::new();
-    // The affine head is null by theorem, so its frame is declared and not measured by a rank
-    // test (#2445, #2761).
+    // The affine head is null by theorem, and the numerical rank of a pullback falls as the
+    // representer range grows, so a rank test would let a design-moving ℓ decide which
+    // penalties the smooth has (#2445, #2761).
     let null_frame = measure_jet_structural_null_frame(&z, m)?;
     let mut penalty_normalization_scales = Vec::new();
     let mut raw_penalty_normalization_scales = Vec::new();
@@ -2265,7 +2801,7 @@ pub fn build_measure_jet_basis(
             // Constructive pullback, not a dense triple product: the per-scale
             // form is PSD by construction and so is its pullback, and only the
             // arithmetic can lose that (#2761).
-            let s_l = constructive_pullback_center_form(&center_values, &q_l, "measure-jet scale penalty")?;
+            let s_l = constructive_pullback_center_form(&kz, &q_l, "measure-jet scale penalty")?;
             let c_l = constructive_frobenius_scale(&s_l);
             let intrinsic_dim = centers.ncols() as f64;
             let eta = 2.0 * order_s + intrinsic_dim * (2.0 - 2.0 * spec.alpha);
@@ -2295,7 +2831,7 @@ pub fn build_measure_jet_basis(
         // statistical selection is a distinct REML component below, never a
         // fixed coefficient toll fused into this estimand.
         let penalty =
-            constructive_pullback_center_form(&center_values, &q_form, "measure-jet primary penalty")?;
+            constructive_pullback_center_form(&kz, &q_form, "measure-jet primary penalty")?;
         let c_primary = constructive_frobenius_scale(&penalty);
         fused_penalty_normalization_scale = Some(c_primary);
         candidates.push(PenaltyCandidate {
@@ -2314,8 +2850,7 @@ pub fn build_measure_jet_basis(
     // standard double-penalty decomposition (roughness + null component); no
     // coefficient identity and no hard-coded mixture changes the Primary.
     if spec.double_penalty {
-        let null_penalty =
-            affine_function_nullspace_quadratic(&center_values, centers.view(), masses.view())?;
+        let null_penalty = affine_function_nullspace_quadratic(&kz, centers.view(), masses.view())?;
         let (_, c_null) = normalize_penalty(null_penalty.dense());
         candidates.push(PenaltyCandidate {
             matrix: null_penalty
@@ -2377,54 +2912,200 @@ pub fn build_measure_jet_basis(
 ///   REML-learned scale amplitudes;
 /// - single-scale mode: `[ln ℓ?]`, because its energy dials are fixed.
 ///
-/// `ln ℓ` moves only the design and `α` only the per-scale energies, because every
-/// penalty is a form on the target values at the centers ([`CenterValueChart`]).
-/// The other blocks, the mixed ones included, are exact zeros.
+/// Only `ln ℓ` moves the design. It also moves every coefficient-space penalty
+/// pullback through the center evaluation map `E(ℓ)`; `α` moves only the
+/// per-scale center-value forms. Exact diagonal and mixed product-rule jets are
+/// emitted before Frobenius normalization.
 /// Penalty derivatives are routed through the SAME constrained Frobenius
 /// normalization as the fit-time candidates
-/// (`normalize_penaltywith_psi_derivatives`), so criterion
+/// (`normalize_penaltywith_psi_derivatives` + the cross rule), so criterion
 /// value and criterion derivative share one normalization — the #901 lesson
-/// made structural. The per-candidate layout follows the builder's
+/// made structural. The function-space null candidate has nonzero `ln ℓ` jets
+/// and zero `α` jets. The per-candidate layout follows the builder's
 /// ORIGINAL order (scale candidates or Primary, then null component); consumers
 /// align to the FITTED penalty list via
 /// `ActivePenaltyInfo.original_index` when the candidate filter dropped
 /// any.
+///
+/// `collection_chart` is the fixed map from the term's own columns to those of the collection it
+/// is fitted in. The jets come in the collection's columns, `Z(ℓ)·T₀` and its motion `∂Z(ℓ)·T₀`.
 pub fn build_measure_jet_basis_psi_derivatives(
     data: ArrayView2<'_, f64>,
     spec: &MeasureJetBasisSpec,
+    collection_chart: Option<&Array2<f64>>,
 ) -> Result<AnisoBasisPsiDerivatives, BasisError> {
-    let geom = realize_measure_jet_geometry(data, spec)?;
-    let (n, p) = (data.nrows(), geom.z.ncols());
-    let levels = geom.eps_band.len();
-    let energies = if geom.per_level { levels } else { 1 };
-    let candidates = energies + usize::from(spec.double_penalty);
-    let still = vec![Array2::<f64>::zeros((p, p)); candidates];
-    let mut design_first = Vec::new();
-    let mut design_second_diag = Vec::new();
-    let mut penalties_first = Vec::new();
-    let mut penalties_second_diag = Vec::new();
-    if spec.learn_length_scale {
-        let (first, second) = representer_design_log_length_jets(data, &geom)?;
-        design_first.push(first);
-        design_second_diag.push(second);
-        penalties_first.push(still.clone());
-        penalties_second_diag.push(still.clone());
+    let own = realize_measure_jet_geometry(data, spec)?;
+    let own_columns = own.z.ncols();
+    let geom = match collection_chart {
+        Some(chart) if chart.nrows() != own_columns => crate::bail_dim_basis!(
+            "the collection's chart takes {} columns, the measure-jet term has {own_columns}",
+            chart.nrows()
+        ),
+        Some(chart) => {
+            let mut placed = spec.clone();
+            placed.identifiability = MeasureJetIdentifiability::FrozenTransform {
+                transform: own.z.dot(chart),
+            };
+            realize_measure_jet_geometry(data, &placed)?
+        }
+        None => own,
+    };
+    let band = MeasureJetBand {
+        eps: geom.eps_band.clone(),
+        log_step: geom.log_step,
+    };
+    let n = data.nrows();
+    let p = geom.kz.ncols();
+    let m = geom.centers.nrows();
+    let m_aug = m + geom.head_lift.ncols();
+
+    struct LengthScaleJets {
+        evaluation_first: Array2<f64>,
+        evaluation_second: Array2<f64>,
+        design_first: Array2<f64>,
+        design_second: Array2<f64>,
     }
-    if geom.per_level {
+
+    // The Gaussian representer range moves both the FIT design and the center
+    // evaluation map `E = [K_cc | A_head] Z`. The affine head is ℓ-invariant,
+    // so its raw derivative columns are exactly zero before applying the Gauge
+    // section. The section moves with the range, in a `CenterSumToZero` build
+    // (#2902 row 5) and in a trial of the range search alike, so the jets carry
+    // its motion as well.
+    let length_scale_jets = if spec.learn_length_scale {
+        let (dk_data, d2k_data) =
+            measure_jet_design_log_length_jets(data, geom.centers.view(), geom.length_scale)?;
+        let mut dk_data_aug = Array2::<f64>::zeros((n, m_aug));
+        let mut d2k_data_aug = Array2::<f64>::zeros((n, m_aug));
+        dk_data_aug.slice_mut(ndarray::s![.., ..m]).assign(&dk_data);
+        d2k_data_aug
+            .slice_mut(ndarray::s![.., ..m])
+            .assign(&d2k_data);
+
+        let (dk_centers, d2k_centers) = measure_jet_design_log_length_jets(
+            geom.centers.view(),
+            geom.centers.view(),
+            geom.length_scale,
+        )?;
+        let mut dk_centers_aug = Array2::<f64>::zeros((m, m_aug));
+        let mut d2k_centers_aug = Array2::<f64>::zeros((m, m_aug));
+        dk_centers_aug
+            .slice_mut(ndarray::s![.., ..m])
+            .assign(&dk_centers);
+        d2k_centers_aug
+            .slice_mut(ndarray::s![.., ..m])
+            .assign(&d2k_centers);
+
+        let mut jets = LengthScaleJets {
+            evaluation_first: geom.coefficient_gauge.restrict_design(&dk_centers_aug),
+            evaluation_second: geom.coefficient_gauge.restrict_design(&d2k_centers_aug),
+            design_first: geom.coefficient_gauge.restrict_design(&dk_data_aug),
+            design_second: geom.coefficient_gauge.restrict_design(&d2k_data_aug),
+        };
+        let kernel_centers = measure_jet_design_matrix(
+            geom.centers.view(),
+            geom.centers.view(),
+            geom.length_scale,
+        )?;
+        let Some(representer_columns) = own_columns.checked_sub(geom.head_lift.ncols()) else {
+            crate::bail_dim_basis!(
+                "a measure-jet chart of {own_columns} columns has no room for {} affine ones",
+                geom.head_lift.ncols()
+            );
+        };
+        let (section_first, section_second) = representer_section_log_length_jets(
+            geom.centers.view(),
+            geom.masses.view(),
+            geom.head_lift.view(),
+            [&kernel_centers, &dk_centers, &d2k_centers],
+            representer_columns,
+        )?;
+        if section_first.dim() != (m, representer_columns) {
+            crate::bail_dim_basis!(
+                "measure-jet representer section motion is {:?}, expected ({m}, {representer_columns})",
+                section_first.dim()
+            );
+        }
+        // The head columns do not move.
+        let in_fitted_columns = |motion: Array2<f64>| -> Array2<f64> {
+            let mut own_motion = Array2::<f64>::zeros((m, own_columns));
+            own_motion
+                .slice_mut(ndarray::s![.., ..representer_columns])
+                .assign(&motion);
+            match collection_chart {
+                Some(chart) => own_motion.dot(chart),
+                None => own_motion,
+            }
+        };
+        let section_first = in_fitted_columns(section_first);
+        let section_second = in_fitted_columns(section_second);
+        let kernel_data = measure_jet_design_matrix(data, geom.centers.view(), geom.length_scale)?;
+        // `∂(KZ) = ∂K·Z + K·∂Z` and `∂²(KZ) = ∂²K·Z + 2∂K·∂Z + K·∂²Z`. The first term of
+        // each is already in place.
+        jets.design_first += &kernel_data.dot(&section_first);
+        jets.design_second +=
+            &(dk_data.dot(&section_first) * 2.0 + kernel_data.dot(&section_second));
+        jets.evaluation_first += &kernel_centers.dot(&section_first);
+        jets.evaluation_second +=
+            &(dk_centers.dot(&section_first) * 2.0 + kernel_centers.dot(&section_second));
+        Some(jets)
+    } else {
+        None
+    };
+
+    let coord_offset = usize::from(length_scale_jets.is_some());
+    let n_coords = coord_offset + usize::from(geom.per_level);
+    let pairs: Vec<(usize, usize)> = (0..n_coords)
+        .flat_map(|a| ((a + 1)..n_coords).map(move |b| (a, b)))
+        .collect();
+    let zero_p = || Array2::<f64>::zeros((p, p));
+
+    struct RawPenaltyJets {
+        value: Array2<f64>,
+        first: Vec<Array2<f64>>,
+        second_diag: Vec<Array2<f64>>,
+        cross: Vec<Array2<f64>>,
+    }
+
+    let sandwich = |form: &Array2<f64>| pullback_center_form(&geom.kz, form);
+    let length_diag = |form: &Array2<f64>| {
+        let jets = length_scale_jets
+            .as_ref()
+            .expect("length-scale form jets require an enrolled length coordinate");
+        pullback_center_form_log_length_jets(
+            &geom.kz,
+            &jets.evaluation_first,
+            &jets.evaluation_second,
+            form,
+        )
+    };
+    let length_cross = |form_first: &Array2<f64>| {
+        let jets = length_scale_jets
+            .as_ref()
+            .expect("length-scale cross jets require an enrolled length coordinate");
+        pullback_center_form_log_length_cross(&geom.kz, &jets.evaluation_first, form_first)
+    };
+
+    // Raw (pre-normalization) value + exact jet stacks per ORIGINAL candidate.
+    // Coordinate order is `[lnℓ?, α]` in multiscale mode and `[lnℓ?]`
+    // in single-scale mode. Candidate order exactly mirrors the value builder:
+    // scale candidates or Primary first, then the optional null-component
+    // candidate. Active filtering aligns through `ActivePenaltyInfo::original_index`.
+    let mut raw: Vec<RawPenaltyJets> = if geom.per_level {
+        let l_count = band.eps.len();
         // Three forms per scale: value, ∂α, ∂α² — same blocks, one walk
         // (single-source rule).
         let forms = assemble_weighted_forms(
             geom.centers.view(),
             geom.masses.view(),
-            &MeasureJetBand {
-                eps: geom.eps_band.clone(),
-                log_step: geom.log_step,
-            },
+            &band,
             geom.order_s_eval,
             spec.alpha,
-            3 * levels,
+            3 * l_count,
             &|scale_idx, eps: f64, q: f64, base: f64, out: &mut [f64]| {
-                out.fill(0.0);
+                for slot in out.iter_mut() {
+                    *slot = 0.0;
+                }
                 let intrinsic_dim = geom.centers.ncols() as f64;
                 let ga = 2.0 * intrinsic_dim * eps.ln() - 2.0 * q.max(f64::MIN_POSITIVE).ln();
                 let k0 = 3 * scale_idx;
@@ -2433,32 +3114,155 @@ pub fn build_measure_jet_basis_psi_derivatives(
                 out[k0 + 2] = ga * ga * base;
             },
         )?;
-        let mut first = still.clone();
-        let mut second = still.clone();
-        let pulled = |form: &Array2<f64>| pullback_center_form(&geom.center_values, form);
-        for (level, jet) in forms.chunks_exact(3).enumerate() {
-            (_, first[level], second[level], _) = normalize_penaltywith_psi_derivatives(
-                &pulled(&jet[0]),
-                &pulled(&jet[1]),
-                &pulled(&jet[2]),
-            );
+        let alpha_coord = coord_offset;
+        let mut raw = Vec::with_capacity(l_count + usize::from(spec.double_penalty));
+        for level in 0..l_count {
+            let chunk = &forms[3 * level..3 * level + 3];
+            let mut first: Vec<Array2<f64>> = (0..n_coords).map(|_| zero_p()).collect();
+            let mut second_diag: Vec<Array2<f64>> = (0..n_coords).map(|_| zero_p()).collect();
+            first[alpha_coord] = sandwich(&chunk[1]);
+            second_diag[alpha_coord] = sandwich(&chunk[2]);
+            if coord_offset == 1 {
+                let (ell_first, ell_second) = length_diag(&chunk[0]);
+                first[0] = ell_first;
+                second_diag[0] = ell_second;
+            }
+            let mut cross: Vec<Array2<f64>> = (0..pairs.len()).map(|_| zero_p()).collect();
+            for (pair_idx, &(a, b)) in pairs.iter().enumerate() {
+                cross[pair_idx] = if coord_offset == 1 && a == 0 && b == alpha_coord {
+                    length_cross(&chunk[1])
+                } else {
+                    zero_p()
+                };
+            }
+            raw.push(RawPenaltyJets {
+                value: sandwich(&chunk[0]),
+                first,
+                second_diag,
+                cross,
+            });
         }
-        design_first.push(Array2::<f64>::zeros((n, p)));
-        design_second_diag.push(Array2::<f64>::zeros((n, p)));
-        penalties_first.push(first);
-        penalties_second_diag.push(second);
-    }
-    let pairs = if design_first.len() == 2 { vec![(0, 1)] } else { Vec::new() };
-    let known = pairs.clone();
-    let provider = AnisoPenaltyCrossProvider::new(move |a, b| {
-        if known.contains(&(a.min(b), a.max(b))) {
-            Ok(still.clone())
+        raw
+    } else {
+        // Single-scale mode enrolls no `(s, α)` penalty dials. It still
+        // emits the pure Primary and, when requested, a separate REML null
+        // component; an opt-in `lnℓ` coordinate differentiates both pullbacks.
+        let q_form = measure_jet_energy_form(
+            geom.centers.view(),
+            geom.masses.view(),
+            &band,
+            geom.order_s_eval,
+            spec.alpha,
+        )?;
+        let mut first: Vec<Array2<f64>> = (0..n_coords).map(|_| zero_p()).collect();
+        let mut second_diag: Vec<Array2<f64>> = (0..n_coords).map(|_| zero_p()).collect();
+        if coord_offset == 1 {
+            let (ell_first, ell_second) = length_diag(&q_form);
+            first[0] = ell_first;
+            second_diag[0] = ell_second;
+        }
+        vec![RawPenaltyJets {
+            value: sandwich(&q_form),
+            first,
+            second_diag,
+            cross: Vec::new(),
+        }]
+    };
+
+    if spec.double_penalty {
+        let null_center =
+            affine_function_nullspace_center_quadratic(geom.centers.view(), geom.masses.view())?;
+        let null_form = null_center.dense();
+        let mut first: Vec<Array2<f64>> = (0..n_coords).map(|_| zero_p()).collect();
+        let mut second_diag: Vec<Array2<f64>> = (0..n_coords).map(|_| zero_p()).collect();
+        if coord_offset == 1 {
+            let (ell_first, ell_second) = length_diag(null_form);
+            first[0] = ell_first;
+            second_diag[0] = ell_second;
+        }
+        // The builder ships the ridge `N (Nᵀ EᵀH₀E N) Nᵀ` on the energy's null frame `N`
+        // (`rebuild_null_ridges`), not the raw pullback `EᵀH₀E`. `N` does not depend on ψ, so
+        // the jets of the ridge are `N (Nᵀ ∂(EᵀH₀E) N) Nᵀ` (#2761). An empty frame leaves an
+        // exact zero, which the builder drops.
+        let frame = measure_jet_structural_null_frame(&geom.z, m)?;
+        for jet in first.iter_mut().chain(&mut second_diag) {
+            *jet = restrict_jet_to_frame(jet, &frame);
+        }
+        let value = if frame.ncols() == 0 {
+            zero_p()
         } else {
-            Err(BasisError::InvalidInput(format!(
-                "measure-jet ψ cross derivative requested for unknown pair ({a}, {b})"
-            )))
+            super::constructive_ridge_from_null_metric_factor(
+                &frame,
+                &null_center.factor().dot(&geom.kz),
+                "measure-jet null component",
+            )?
+            .dense()
+            .clone()
+        };
+        raw.push(RawPenaltyJets {
+            value,
+            first,
+            second_diag,
+            // H₀ is independent of α; its only moving object is E(ℓ),
+            // so every mixed coordinate derivative is zero.
+            cross: (0..pairs.len()).map(|_| zero_p()).collect(),
+        });
+    }
+
+    let n_cands = raw.len();
+    let mut penalties_first: Vec<Vec<Array2<f64>>> =
+        (0..n_coords).map(|_| Vec::with_capacity(n_cands)).collect();
+    let mut penalties_second_diag: Vec<Vec<Array2<f64>>> =
+        (0..n_coords).map(|_| Vec::with_capacity(n_cands)).collect();
+    // Cross matrices per pair per candidate, precomputed eagerly (the
+    // candidate count is the band length, not the data size) and served
+    // through the on-demand provider.
+    let mut crosses: Vec<Vec<Array2<f64>>> = (0..pairs.len()).map(|_| Vec::new()).collect();
+    for candidate in &raw {
+        let s_raw = &candidate.value;
+        for coord in 0..n_coords {
+            let (_, s_first, s_second, _) = normalize_penaltywith_psi_derivatives(
+                s_raw,
+                &candidate.first[coord],
+                &candidate.second_diag[coord],
+            );
+            penalties_first[coord].push(s_first);
+            penalties_second_diag[coord].push(s_second);
         }
+        for (pair_idx, &(a, b)) in pairs.iter().enumerate() {
+            let cross_raw_mat = normalize_penalty_cross_psi_derivative(
+                s_raw,
+                &candidate.first[a],
+                &candidate.first[b],
+                &candidate.cross[pair_idx],
+            );
+            crosses[pair_idx].push(cross_raw_mat);
+        }
+    }
+
+    let pair_index: Vec<((usize, usize), Vec<Array2<f64>>)> =
+        pairs.iter().copied().zip(crosses.into_iter()).collect();
+    let provider = AnisoPenaltyCrossProvider::new(move |a, b| {
+        pair_index
+            .iter()
+            .find(|((pa, pb), _)| (*pa, *pb) == (a, b) || (*pa, *pb) == (b, a))
+            .map(|(_, mats)| mats.clone())
+            .ok_or_else(|| {
+                BasisError::InvalidInput(format!(
+                    "measure-jet ψ cross derivative requested for unknown pair ({a}, {b})"
+                ))
+            })
     });
+    let mut design_first: Vec<Array2<f64>> = (0..n_coords)
+        .map(|_| Array2::<f64>::zeros((n, p)))
+        .collect();
+    let mut design_second_diag: Vec<Array2<f64>> = (0..n_coords)
+        .map(|_| Array2::<f64>::zeros((n, p)))
+        .collect();
+    if let Some(jets) = &length_scale_jets {
+        design_first[0] = jets.design_first.clone();
+        design_second_diag[0] = jets.design_second.clone();
+    }
     Ok(AnisoBasisPsiDerivatives {
         design_first,
         design_second_diag,
@@ -2861,7 +3665,7 @@ mod tests {
     }
 
     /// The single-scale affine head is a gauge-fixed decomposition, not a
-    /// coefficient ridge: the target values are exactly mass-orthogonal to the
+    /// coefficient ridge: RBF center values are exactly mass-orthogonal to the
     /// supported affine space, and replacing those directions with the head
     /// keeps the RAW chart exactly `m` wide. The collection's parametric
     /// orthogonalization then removes the head's constant, landing the FIT
@@ -2893,23 +3697,32 @@ mod tests {
             geom.z.ncols(),
             m,
             "the affine head replaces the RBF block's affine directions one for one: the RAW \
-             chart is exactly m wide (m - head_width target values + head_width head columns). \
+             chart is exactly m wide (m - head_width representers + head_width head columns). \
              The collection's parametric orthogonalization then removes the constant, landing \
              the FIT chart at m - 1 (#2751)"
         );
         let rbf_rank = m - head_width;
         let z_rbf = geom.z.slice(ndarray::s![..m, ..rbf_rank]).to_owned();
+        let k_cc =
+            measure_jet_design_matrix(geom.centers.view(), geom.centers.view(), geom.length_scale)
+                .expect("center kernel");
         let affine = measure_jet_affine_value_basis(geom.centers.view(), geom.masses.view());
         assert_eq!(affine.ncols(), head_width);
         let mut weighted_affine = affine.clone();
         for (i, mut row) in weighted_affine.outer_iter_mut().enumerate() {
             row.mapv_inplace(|v| v * geom.masses[i]);
         }
-        let residual = weighted_affine.t().dot(&z_rbf);
-        let scale = weighted_affine.iter().fold(0.0_f64, |acc, value| acc.max(value.abs()));
+        let constraint_cross = k_cc.t().dot(&weighted_affine);
+        let residual = constraint_cross.t().dot(&z_rbf);
+        let scale = constraint_cross
+            .iter()
+            .fold(1.0_f64, |acc, value| acc.max(value.abs()));
         assert!(
-            residual.iter().all(|value| value.abs() <= 1e-12 * scale),
-            "A^T W Z_rbf must vanish: {residual:?}"
+            residual.iter().all(|value| value.abs() <= 1e-10 * scale),
+            "A^T W Kcc Z_rbf must vanish; max residual {:.3e}",
+            residual
+                .iter()
+                .fold(0.0_f64, |acc, value| acc.max(value.abs()))
         );
     }
 
@@ -3043,7 +3856,7 @@ mod tests {
     pub(crate) fn psi_producer_matches_fd_per_level_mode() {
         let (data, frozen) = frozen_spec_fixture(0.0, true);
         let derivs =
-            build_measure_jet_basis_psi_derivatives(data.view(), &frozen).expect("psi derivatives");
+            build_measure_jet_basis_psi_derivatives(data.view(), &frozen, None).expect("psi derivatives");
         let l_count = frozen
             .frozen_quadrature
             .as_ref()
@@ -3163,45 +3976,6 @@ mod tests {
         assert!(values.iter().all(|value| *value > 1e-10), "{values:?}");
     }
 
-    /// One scale alone has to tie the groups as well, and the search window of the range does
-    /// not depend on how many scales there are, neither before nor after the smooth is frozen.
-    #[test]
-    fn a_single_scale_ties_two_groups_of_centers() {
-        let data = Array2::<f64>::from_shape_fn((120, 1), |(i, _)| {
-            (i % 60) as f64 / 59.0 + if i < 60 { 0.0 } else { 9.0 }
-        });
-        let windows = [0, 1].map(|num_scales| {
-            let mut spec = MeasureJetBasisSpec {
-                center_strategy: CenterStrategy::FarthestPoint { num_centers: 20 },
-                num_scales,
-                ..MeasureJetBasisSpec::default()
-            };
-            let built = build_measure_jet_basis(data.view(), &spec).expect("two groups");
-            let energy = &built.active_penalties[0];
-            assert_eq!(energy.nullity, 2, "{num_scales} scales: one line over both groups");
-            let (values, _) = energy.matrix.eigh(Side::Lower).expect("symmetric penalty");
-            assert!(values[2] > 1e-9 * values[values.len() - 1], "{num_scales}: {values:?}");
-            let fresh = measure_jet_ln_range_window(data.view(), &spec).expect("window");
-            let BasisMetadata::MeasureJet { centers, masses, eps_band, .. } = built.metadata else {
-                panic!("a measure-jet smooth");
-            };
-            spec.center_strategy = CenterStrategy::UserProvided(centers);
-            spec.frozen_quadrature = Some(MeasureJetFrozenQuadrature {
-                masses,
-                eps_band,
-                support_means: Vec::new(),
-                penalty_normalization_scales: Vec::new(),
-                raw_penalty_normalization_scales: Vec::new(),
-                fused_penalty_normalization_scale: None,
-                sigma_coord: None,
-            });
-            let frozen = measure_jet_ln_range_window(data.view(), &spec).expect("window");
-            assert_eq!(fresh, frozen);
-            fresh
-        });
-        assert_eq!(windows[0], windows[1]);
-    }
-
     /// #2902: the α window is measured off the node cloud. It is centred on the
     /// flat weighting `α = ½`, and an isotropic rescale of the data, which leaves
     /// every kernel mass unchanged, leaves the window unchanged.
@@ -3237,21 +4011,48 @@ mod tests {
         );
     }
 
-    /// Design-moving ℓ dial (#1116): the producer's design jets match central differences of
-    /// the REBUILT design under frozen geometry, and every penalty stays what it is.
+    /// Design-moving ℓ dial (#1116): the producer's jets of the design and of every
+    /// normalized penalty against central differences of the REBUILT objects, whose chart
+    /// moves with the range as in a search over it.
     #[test]
     pub(crate) fn psi_producer_matches_fd_length_scale() {
         check_length_scale_jets(false);
     }
 
-    /// The same with one penalty per scale.
+    /// The same with one penalty per scale, whose null component is a ridge on the affine
+    /// directions that all scales leave free.
     #[test]
     fn length_scale_jets_match_differences_with_one_penalty_per_scale() {
         check_length_scale_jets(true);
     }
 
+    /// `X (XᵀX + Σ S_c)⁻¹ Xᵀ` and its first two derivatives from the jets of `X` and `S = Σ S_c`.
+    fn smoother_jets(design: [&Array2<f64>; 3], penalty: [&Array2<f64>; 3]) -> [Array2<f64>; 3] {
+        let [x, x1, x2] = design;
+        let [s, s1, s2] = penalty;
+        let symmetric = |full: Array2<f64>| -> Array2<f64> { (&full + &full.t()) * 0.5 };
+        let h = symmetric(x.t().dot(x) + s);
+        let h1 = symmetric(x1.t().dot(x) * 2.0 + s1);
+        let h2 = symmetric(x2.t().dot(x) * 2.0 + x1.t().dot(x1) * 2.0 + s2);
+        let (values, vectors) = h.eigh(Side::Lower).expect("penalized Gram");
+        assert!(values.iter().all(|&value| value > 0.0), "{values:?}");
+        let g = (&vectors / &values.view().insert_axis(Axis(0))).dot(&vectors.t());
+        let g1 = -g.dot(&h1).dot(&g);
+        let g2 = g.dot(&h1).dot(&g).dot(&h1).dot(&g) * 2.0 - g.dot(&h2).dot(&g);
+        let first = x1.dot(&g).dot(&x.t());
+        let second = x2.dot(&g).dot(&x.t()) + x1.dot(&g1).dot(&x.t()) * 2.0;
+        [
+            x.dot(&g).dot(&x.t()),
+            &first + &first.t() + x.dot(&g1).dot(&x.t()),
+            &second + &second.t() + x.dot(&g2).dot(&x.t()) + x1.dot(&g).dot(&x1.t()) * 2.0,
+        ]
+    }
+
+    /// The jets hold the rotation of the kept columns at the middle range, while a rebuild
+    /// realizes it at its own. The smoother matrix does not see it. All penalties enter it, each
+    /// with its own weight. With a collection chart the constant is taken out of the columns, as
+    /// the collection does it: the chart gives a column its share of the constant by its place.
     fn check_length_scale_jets(multiscale: bool) {
-        // Frozen geometry, so that only ℓ moves across the trials.
         let (data, mut frozen) = frozen_spec_fixture(0.0, multiscale);
         frozen.learn_length_scale = true;
         let energies = if multiscale {
@@ -3259,181 +4060,259 @@ mod tests {
         } else {
             1
         };
-        let derivs =
-            build_measure_jet_basis_psi_derivatives(data.view(), &frozen).expect("psi derivatives");
+        let MeasureJetIdentifiability::FrozenTransform { transform } = &frozen.identifiability
+        else {
+            panic!("the fixture freezes its chart");
+        };
+        // The last three columns are the constant and the two slopes.
+        let own = transform.ncols();
+        let chart = Array2::<f64>::from_shape_fn((own, own - 1), |(row, column)| {
+            let representer = column < own - 3;
+            if row == own - 3 {
+                if representer { 0.3 } else { 0.0 }
+            } else {
+                f64::from(u8::from(row == if representer { column } else { column + 1 }))
+            }
+        });
+        for chart in [None, Some(&chart)] {
+            let centered = |mut design: Array2<f64>| {
+                if chart.is_some() {
+                    let means = design.mean_axis(Axis(0)).expect("rows");
+                    design -= &means;
+                }
+                design
+            };
+            let sum = |penalties: &[Array2<f64>]| {
+                assert_eq!(penalties.len(), energies + 1, "every penalty stays active");
+                let mut total = Array2::<f64>::zeros(penalties[0].dim());
+                for (index, penalty) in penalties.iter().enumerate() {
+                    total.scaled_add(1.0 / (1.0 + index as f64), penalty);
+                }
+                total
+            };
+            let build_at = |ell: f64| {
+                let mut trial = frozen.clone();
+                trial.length_scale = ell;
+                trial.identifiability = measure_jet_chart_at_length_scale(&frozen, ell)
+                    .expect("the moved chart")
+                    .expect("every direction is resolved here");
+                let MeasureJetIdentifiability::FrozenTransform { transform } =
+                    &mut trial.identifiability
+                else {
+                    panic!("a moved chart stays frozen");
+                };
+                if let Some(chart) = chart {
+                    *transform = transform.dot(chart);
+                }
+                let built = build_measure_jet_basis(data.view(), &trial).expect("trial build");
+                let penalties: Vec<_> =
+                    built.active_penalties.into_iter().map(|penalty| penalty.matrix).collect();
+                (centered(built.design.to_dense()), sum(&penalties))
+            };
+            let zero = |like: &Array2<f64>| Array2::<f64>::zeros(like.dim());
+            let smoother_at = |ell: f64| {
+                let (x, s) = build_at(ell);
+                let [value, ..] = smoother_jets([&x, &zero(&x), &zero(&x)], [&s, &zero(&s), &zero(&s)]);
+                value
+            };
+
+            let derivs = build_measure_jet_basis_psi_derivatives(data.view(), &frozen, chart)
+                .expect("psi derivatives");
+            assert_eq!(
+                derivs.design_first.len(),
+                1 + usize::from(multiscale),
+                "ℓ is the first coordinate, α the second with one penalty per scale"
+            );
+            let ell = frozen.length_scale;
+            let (x, s) = build_at(ell);
+            let [value, first, second] = smoother_jets(
+                [
+                    &x,
+                    &centered(derivs.design_first[0].clone()),
+                    &centered(derivs.design_second_diag[0].clone()),
+                ],
+                [&s, &sum(&derivs.penalties_first[0]), &sum(&derivs.penalties_second_diag[0])],
+            );
+            let h: f64 = 1e-3;
+            let (plus, minus) = (smoother_at(ell * h.exp()), smoother_at(ell * (-h).exp()));
+            for (name, jet, difference, tolerance) in [
+                ("first", &first, (&plus - &minus) / (2.0 * h), 5e-5),
+                ("second", &second, (&plus - &(&value * 2.0) + &minus) / (h * h), 1e-3),
+            ] {
+                let scale = difference.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
+                let gap = (jet - &difference).iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
+                eprintln!("{name}: gap {gap:.2e} of {scale:.2e}, chart {}", chart.is_some());
+                assert!(gap <= tolerance * scale, "{name} derivative: gap {gap:e} of {scale:e}");
+            }
+        }
+    }
+
+    /// A trial of the range search is the model a build at that range makes. It is refused where
+    /// the term has fewer directions than the search started with, and so is a chart that is not
+    /// the term's own.
+    #[test]
+    fn a_frozen_chart_moves_with_its_range() {
+        let (data, frozen) = frozen_spec_fixture(0.0, false);
+        let start = frozen.length_scale;
+        for shift in [-0.3_f64, 0.0, 0.02, 0.3] {
+            let ell = start * shift.exp();
+            let mut fresh = frozen.clone();
+            fresh.length_scale = ell;
+            fresh.identifiability = MeasureJetIdentifiability::CenterSumToZero;
+            let mut moved = frozen.clone();
+            moved.length_scale = ell;
+            moved.identifiability = measure_jet_chart_at_length_scale(&frozen, ell)
+                .expect("the moved chart")
+                .expect("every direction is resolved here");
+            let design = |spec: &MeasureJetBasisSpec| {
+                build_measure_jet_basis(data.view(), spec).expect("build").design.to_dense()
+            };
+            let (fresh, moved) = (design(&fresh), design(&moved));
+            assert_eq!(fresh.dim(), moved.dim(), "at {shift}");
+            let gap = (&fresh - &moved).iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
+            assert!(gap <= 1e-12, "the moved chart differs from the build by {gap:e} at {shift}");
+        }
+        let far = measure_jet_chart_at_length_scale(&frozen, start * 1e6).expect("a far range");
+        assert!(far.is_none(), "70 centers have a few directions at such a range");
+
+        let MeasureJetIdentifiability::FrozenTransform { transform } = &frozen.identifiability
+        else {
+            panic!("the fixture freezes its chart");
+        };
+        let mut placed = frozen.clone();
+        placed.identifiability =
+            MeasureJetIdentifiability::FrozenTransform { transform: transform * 2.0 };
+        assert!(measure_jet_chart_at_length_scale(&placed, start).is_err());
+    }
+
+    /// The `CenterSumToZero` arm's `ln ℓ` design jet against central differences
+    /// of the rebuilt design (#2902 rows 5 and 37, #2959).
+    ///
+    /// # Why this exists beside `psi_producer_matches_fd_length_scale`
+    ///
+    /// That test starts from a frozen chart, as the joint search does. The range
+    /// screen builds with `MeasureJetIdentifiability::CenterSumToZero`, and this
+    /// checks the jets it gets, column space by column space, without a penalty.
+    ///
+    /// # The bar
+    ///
+    /// Two steps, `h` and `2h`. A central difference carries `g′ + C·h² + O(h⁴)`,
+    /// so the gap between the two differences IS `3C·h²` and the truncation of the
+    /// `h` difference is a third of a quantity this test MEASURES rather than
+    /// names. The bar is that whole gap — three times the truncation, the factor
+    /// being the `(2h)²/h²` scaling of the differencing error itself — plus the
+    /// rounding the differencing amplifies by `1/(2h)`. This is the same rule the
+    /// landed range-screen pin uses (`a606cd1754`), so both read one bar.
+    #[test]
+    fn center_sum_to_zero_design_jet_matches_central_differences_2902() {
+        let n = 96usize;
+        let data = Array2::<f64>::from_shape_fn((n, 1), |(i, _)| {
+            let t = i as f64 / (n as f64 - 1.0);
+            t + 0.04 * (7.0 * t).sin()
+        });
+        let auto_spec = MeasureJetBasisSpec {
+            center_strategy: CenterStrategy::FarthestPoint { num_centers: 24 },
+            learn_length_scale: true,
+            ..MeasureJetBasisSpec::default()
+        };
+        assert!(
+            matches!(
+                auto_spec.identifiability,
+                MeasureJetIdentifiability::CenterSumToZero
+            ),
+            "this test exists to cover the CenterSumToZero arm; the default moved"
+        );
+        // The default range is the `0.0` auto sentinel, so `0.0·e^{±h}` rebuilds the
+        // SAME auto range and its central difference is identically zero whatever the
+        // jet says. Pin the range the auto build realizes and differentiate at it; a
+        // rebuild at that explicit range must be the auto design itself, which checks
+        // the pinned value is read in the spec's own frame.
+        let auto = build_measure_jet_basis(data.view(), &auto_spec).expect("auto build");
+        let BasisMetadata::MeasureJet { length_scale, .. } = &auto.metadata else {
+            panic!("a measure-jet build publishes measure-jet metadata");
+        };
+        let spec = MeasureJetBasisSpec {
+            length_scale: length_scale.standardized_value(),
+            ..auto_spec
+        };
+        let pinned = build_measure_jet_basis(data.view(), &spec).expect("pinned build");
+        assert_eq!(
+            pinned.design.to_dense(),
+            auto.design.to_dense(),
+            "the explicit realized range must rebuild the auto design"
+        );
+
+        let derivs = build_measure_jet_basis_psi_derivatives(data.view(), &spec, None)
+            .expect("psi derivatives on the CenterSumToZero arm");
         assert_eq!(
             derivs.design_first.len(),
-            1 + usize::from(multiscale),
-            "ℓ is the first coordinate, α the second with one penalty per scale"
+            1,
+            "learn_length_scale enrolls exactly the ln ℓ coordinate"
         );
-        assert_eq!(derivs.penalties_first[0].len(), energies + 1);
-        // Rebuild design and normalized penalties at ℓ·e^{±h}; the explicit
-        // positive length_scale is honored verbatim while the frozen transform
-        // keeps the coefficient chart fixed.
-        let ell0 = frozen.length_scale;
+
+        let ell0 = spec.length_scale;
         let build_at = |ell: f64| {
             let trial = MeasureJetBasisSpec {
                 length_scale: ell,
-                ..frozen.clone()
+                ..spec.clone()
             };
-            build_measure_jet_basis(data.view(), &trial).expect("trial build")
+            build_measure_jet_basis(data.view(), &trial)
+                .expect("trial build")
+                .design
+                .to_dense()
         };
         let h: f64 = 1e-4;
+        let near = (build_at(ell0 * h.exp()) - build_at(ell0 * (-h).exp())) / (2.0 * h);
+        let far =
+            (build_at(ell0 * (2.0 * h).exp()) - build_at(ell0 * (-2.0 * h).exp())) / (4.0 * h);
         let plus = build_at(ell0 * h.exp());
         let minus = build_at(ell0 * (-h).exp());
-        let at = build_at(ell0);
-        for built in [&plus, &minus, &at] {
-            assert_eq!(built.active_penalties.len(), energies + 1, "every penalty stays active");
-        }
 
-        let x_plus = plus.design.to_dense();
-        let x_minus = minus.design.to_dense();
-        let x_0 = at.design.to_dense();
-        let fd_first = (&x_plus - &x_minus) / (2.0 * h);
-        let fd_second = (&x_plus - &(&x_0 * 2.0) + &x_minus) / (h * h);
-        let scale1 = fd_first.iter().fold(1e-30_f64, |acc, v| acc.max(v.abs()));
-        for (x, y) in derivs.design_first[0].iter().zip(fd_first.iter()) {
-            assert!(
-                (x - y).abs() <= 5e-5 * scale1,
-                "∂X/∂lnℓ: analytic {x:.6e} vs FD {y:.6e}"
-            );
+        let analytic = &derivs.design_first[0];
+        assert_eq!(
+            analytic.dim(),
+            near.dim(),
+            "the analytic jet and the rebuilt difference must be the same block"
+        );
+        // The jet holds the rotation of the kept singular directions at this range
+        // (`representer_section_log_length_jets`), and a rebuilt design realizes it at every `ℓ`.
+        // So the two differ by `X·A` for the rotation's own motion `A`, inside the design's
+        // column space, and must agree off it. The gap between them is projected off `col(X)`,
+        // and what remains must sit inside the difference's own error: the projection is a
+        // contraction, so the remainder of an error `E` is at most `‖E‖_F`, with `E` bounded
+        // entrywise by the truncation `|D_{2h} − D_h|` plus the rounding the differencing
+        // amplifies by `1/(2h)`.
+        let rows = data.nrows();
+        let columns = analytic.ncols();
+        let design = pinned.design.to_dense();
+        let gap = &near - analytic;
+        let (u, singular, _) = design.svd(true, false).expect("design SVD");
+        let u = u.expect("left singular vectors");
+        let rank_band =
+            singular.iter().fold(0.0_f64, |acc, value| acc.max(*value)) * f64::EPSILON * rows.max(columns) as f64;
+        let kept: Vec<usize> = (0..singular.len()).filter(|&k| singular[k] > rank_band).collect();
+        let basis = u.select(Axis(1), &kept);
+        let remainder = &gap - &basis.dot(&basis.t().dot(&gap));
+        let mut error_sq = 0.0_f64;
+        for (index, difference) in near.indexed_iter() {
+            let truncation = (far[index] - difference).abs();
+            let rounding = gam_linalg::roundoff::accumulation_growth(rows + columns)
+                * (plus[index].abs() + minus[index].abs())
+                / (2.0 * h);
+            error_sq += (truncation + rounding).powi(2);
         }
-        let scale2 = fd_second.iter().fold(1e-30_f64, |acc, v| acc.max(v.abs()));
-        for (x, y) in derivs.design_second_diag[0].iter().zip(fd_second.iter()) {
-            assert!(
-                (x - y).abs() <= 1e-3 * scale2,
-                "∂²X/∂lnℓ²: analytic {x:.6e} vs FD {y:.6e}"
-            );
-        }
-
-        for candidate in 0..=energies {
-            for moved in [&plus, &minus] {
-                assert_eq!(
-                    moved.active_penalties[candidate].matrix, at.active_penalties[candidate].matrix,
-                    "penalty {candidate} moved with the range"
-                );
-            }
-            for jet in [
-                &derivs.penalties_first[0][candidate],
-                &derivs.penalties_second_diag[0][candidate],
-            ] {
-                assert!(jet.iter().all(|value| *value == 0.0), "penalty {candidate}: {jet:?}");
-            }
-        }
-    }
-
-    /// From the shortest range the search may visit to the longest, where the kernel resolves
-    /// only a few directions, a fit-time build keeps its columns and penalties, and the design's
-    /// two derivatives match central differences (#2902, #2959).
-    ///
-    /// A difference over `h` misses by `C·h²` and the one over `2h` by four times that, so their
-    /// gap bounds the first one's error. The damped kernel solve can lift the design's rounding
-    /// to `√ε` of its size, and a difference divides that by `h`.
-    #[test]
-    fn design_jets_match_differences_over_the_whole_range_window() {
-        let data = Array2::<f64>::from_shape_fn((96, 1), |(i, _)| {
-            let t = i as f64 / 95.0;
-            t + 0.04 * (7.0 * t).sin()
-        });
-        let spec = MeasureJetBasisSpec {
-            center_strategy: CenterStrategy::FarthestPoint { num_centers: 24 },
-            ..MeasureJetBasisSpec::default()
-        };
-        let at = |ln_ell: f64| {
-            let trial = MeasureJetBasisSpec { length_scale: ln_ell.exp(), ..spec.clone() };
-            let built = build_measure_jet_basis(data.view(), &trial).expect("trial build");
-            let mut jets =
-                build_measure_jet_basis_psi_derivatives(data.view(), &trial).expect("trial jets");
-            let penalties: Vec<_> =
-                built.active_penalties.iter().map(|penalty| penalty.matrix.clone()).collect();
-            let second = jets.design_second_diag.remove(0);
-            (built.design.to_dense(), jets.design_first.remove(0), second, penalties)
-        };
-        let norm = |matrix: &Array2<f64>| matrix.iter().map(|v| v * v).sum::<f64>().sqrt();
-        let (lower, upper) = measure_jet_ln_range_window(data.view(), &spec).expect("window");
-        let (_, _, _, penalties) = at(lower);
-        let h: f64 = 1e-3;
-        for step in 0..=8 {
-            let ln_ell = lower + (upper - lower) * f64::from(step) / 8.0;
-            let (design, first, second, here) = at(ln_ell);
-            assert_eq!(design.ncols(), 24, "one column per center at ln ℓ = {ln_ell}");
-            assert_eq!(here, penalties, "a penalty moved at ln ℓ = {ln_ell}");
-            let [plus, minus, far_plus, far_minus] =
-                [h, -h, 2.0 * h, -2.0 * h].map(|offset| at(ln_ell + offset));
-            for (name, jet, near, far, size) in [
-                (
-                    "first",
-                    &first,
-                    (&plus.0 - &minus.0) / (2.0 * h),
-                    (&far_plus.0 - &far_minus.0) / (4.0 * h),
-                    norm(&design),
-                ),
-                (
-                    "second",
-                    &second,
-                    (&plus.1 - &minus.1) / (2.0 * h),
-                    (&far_plus.1 - &far_minus.1) / (4.0 * h),
-                    norm(&first),
-                ),
-            ] {
-                let (gap, error) = (norm(&(&near - jet)), norm(&(&far - &near)));
-                eprintln!("ln ℓ {ln_ell:.3} {name}: off by {gap:.1e}, differences by {error:.1e}");
-                assert!(
-                    gap <= error + f64::EPSILON.sqrt() * size / h,
-                    "the {name} design jet is off by {gap:e} at ln ℓ = {ln_ell}, more than the \
-                     differences' own error {error:e}"
-                );
-            }
-        }
-    }
-
-    /// Where the kernel resolves every direction, the coefficients are the smooth's values at
-    /// the centers. At any range, with unequal masses too, the representers' part of the smooth
-    /// carries no affine function, and at a very long one nothing at all.
-    #[test]
-    fn coefficients_are_the_values_at_the_centers() {
-        let centers = Array2::<f64>::from_shape_fn((12, 1), |(i, _)| i as f64);
-        let masses = Array1::from_shape_fn(12, |i| (1 + i * i) as f64 / 518.0);
-        let lift = measure_jet_affine_head_lift(centers.view(), masses.view());
-        let head = measure_jet_affine_head_block(centers.view(), lift.view());
-        let weighted = &head * &masses.view().insert_axis(Axis(1));
-        let (targets, _) = rrqr_nullspace_basis(&weighted).expect("affine constraint");
-        let still = Array2::<f64>::zeros((head.ncols(), targets.ncols()));
-        let coefficients = ndarray::concatenate![Axis(0), targets, still];
-        let values_at = |range: f64| {
-            let weights = measure_jet_function_weights(
-                centers.view(),
-                masses.view(),
-                range,
-                coefficients.view(),
-            )
-            .expect("weights");
-            let kernel =
-                measure_jet_design_matrix(centers.view(), centers.view(), range).expect("kernel");
-            ndarray::concatenate![Axis(1), kernel, head].dot(&weights)
-        };
-        let largest = |matrix: &Array2<f64>| matrix.iter().fold(0.0_f64, |a, v| a.max(v.abs()));
-        assert!(largest(&(values_at(1.0) - &targets)) < 1e-4);
-        for range in [1.0, 4.0, 30.0, 1e3, 1e5] {
-            let affine = largest(&weighted.t().dot(&values_at(range)));
-            assert!(affine < 1e-7, "affine part {affine:e} at range {range}");
-        }
-        assert!(largest(&values_at(1e5)) < 1e-6);
-    }
-
-    /// A center that no row is nearest to is not a node of the smooth.
-    #[test]
-    fn a_center_without_rows_is_left_out() {
-        let data = Array2::<f64>::from_shape_fn((40, 1), |(i, _)| i as f64 / 39.0);
-        let spec = |centers: Array2<f64>| MeasureJetBasisSpec {
-            center_strategy: CenterStrategy::UserProvided(centers),
-            ..MeasureJetBasisSpec::default()
-        };
-        let near = array![[0.0], [0.25], [0.5], [0.75], [1.0]];
-        let far = array![[0.0], [0.25], [0.5], [0.75], [1.0], [50.0]];
-        let [near, far] = [near, far]
-            .map(|centers| build_measure_jet_basis(data.view(), &spec(centers)).expect("build"));
-        assert_eq!(near.design.to_dense(), far.design.to_dense());
+        let remainder_norm = remainder.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let gap_norm = gap.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let error_norm = error_sq.sqrt();
+        eprintln!(
+            "[2902] gap ‖D − J‖_F {gap_norm:.3e}; off col(X) {remainder_norm:.3e}; difference error {error_norm:.3e}"
+        );
+        assert!(
+            remainder_norm <= error_norm,
+            "the CenterSumToZero design jet differs from its central differences by {remainder_norm:.3e} \
+             off the design's column space, beyond the differences' own error {error_norm:.3e} \
+             (total gap {gap_norm:.3e})"
+        );
     }
 
     /// Quadrature nodes must be the mass-weighted cell barycenters

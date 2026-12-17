@@ -77,6 +77,17 @@ fn stopped_run_checkpoint(
     }
 }
 
+/// Let a trust-region run's result carry the refusals after its last accepted step.
+fn with_refused_trials(
+    outcome: Result<OuterResult, EstimationError>,
+    ledger: &AcceptedStepLedger,
+) -> Result<OuterResult, EstimationError> {
+    outcome.map(|mut result| {
+        result.refused_trials = ledger.refused_since_accepted();
+        result
+    })
+}
+
 /// The domain-wall evidence the cost-stall guard published with its incumbent
 /// (#3400) when that incumbent is the point `at` a run stopped on, else zero: the
 /// evidence says the domain ends within an unresolvable step of the incumbent, and
@@ -593,9 +604,8 @@ pub(crate) fn run_outer_with_plan(
             // simply have been searched. Arming the instrument changed the
             // outcome it was measuring. So a refusal is warned about, the
             // objective is reset to its pristine baseline, and the real path
-            // below (including any curvature homotopy) is bit-identical to a
-            // run with no observer, on the refusal path as well as the success
-            // path.
+            // below is bit-identical to a run with no observer, on the refusal
+            // path as well as the success path.
             let mut runner_probe = RunnerSeedProbe {
                 obj: &mut *obj,
                 config,
@@ -618,48 +628,6 @@ pub(crate) fn run_outer_with_plan(
             }
             obj.reset();
         }
-        // Certified curvature-homotopy entry leg (#1007). When the objective
-        // has a certified anchor (the SAE-manifold `η = 0` Eckart-Young
-        // relaxation), run the predictor-corrector `η`-walk from it: a single
-        // walk along the unique optimal branch reaches the real (`η = 1`)
-        // objective, leaving the inner state warm there. The min-pivot
-        // invariant + step-halving make the walk certified; a degenerate
-        // anchor or a detected bifurcation returns `false` (the term is left at
-        // the full basis) and the direct search below takes over — the outcome
-        // is recorded on the fit payload either way, never a silent fallback.
-        // The walk runs right after `reset`, so state hygiene is unchanged
-        // (#1003): `reset` restores the pristine `η = 1` baseline first.
-        let curvature_entry_refused = match obj.curvature_homotopy_entry(seed) {
-            Some(Ok(arrived)) => {
-                log::debug!("[OUTER] {context}: curvature-homotopy entry arrived={arrived}");
-                !arrived
-            }
-            Some(Err(err)) => {
-                // A hard anchor-construction failure is not a feasibility gate:
-                // fall through to the direct search.
-                log::debug!(
-                    "[OUTER] {context}: curvature-homotopy entry errored ({err}); searching \
-                     directly from the start"
-                );
-                obj.reset();
-                false
-            }
-            None => false,
-        };
-        if curvature_entry_refused {
-            // A refused walk is NEVER a feasibility gate. By contract the walk
-            // leaves the term at the full `η = 1` basis (a degenerate anchor or
-            // a detected branch bifurcation), so the direct search below —
-            // `accept_seed_without_outer_iterations` and the solve at `seed` —
-            // takes over from the pristine cold state (#1095: a periodic K=1
-            // circle whose walk refuses on a small-N pivot bifurcation and which
-            // does not advertise reactive domain entry).
-            log::debug!(
-                "[OUTER] {context}: curvature-homotopy entry refused; searching directly from \
-                 the pristine baseline"
-            );
-            obj.reset();
-        }
         install_matching_initial_inner_seed(obj, config, seed, context)?;
         // Zero-iteration acceptance, decided HERE rather than in the objective.
         //
@@ -677,18 +645,14 @@ pub(crate) fn run_outer_with_plan(
         // runs the ordinary search from the same start, so an over-eager
         // claim costs nothing; and it fires only for a rho a previous outer
         // run already certified as terminal.
-        let zero_iteration_cost = match obj.accept_seed_without_outer_iterations(seed)? {
-            Some(cost) => Some(cost),
-            None => claim_prior_terminal_certificate(
-                obj,
-                config,
-                seed,
-                &bounds_template,
-                seed_idx,
-                context,
-            ),
-        };
-        if let Some(seed_cost) = zero_iteration_cost {
+        if let Some(seed_cost) = claim_prior_terminal_certificate(
+            obj,
+            config,
+            seed,
+            &bounds_template,
+            seed_idx,
+            context,
+        ) {
             let mut candidate = OuterResult::new(seed.clone(), seed_cost, 0, true, *the_plan);
             candidate.origin = OuterResultOrigin::SeedAcceptedWithoutIteration;
             match CertifiedOuterCandidate::from_solver_claim(obj, config, context, candidate) {
@@ -1166,7 +1130,7 @@ pub(crate) fn run_outer_with_plan(
                     // resumes from the geometry the previous attempt
                     // already learned instead of redoing the trust-radius
                     // adaptation from the configured initial radius.
-                    match report.status {
+                    let outcome = match report.status {
                         OptimizationStatus::Converged
                         | OptimizationStatus::NumericallyConverged => {
                             let mut result =
@@ -1276,7 +1240,8 @@ pub(crate) fn run_outer_with_plan(
                                 "matrix-free TR solver failed with status={:?}", report.status
                             )))
                         }
-                    }
+                    };
+                    with_refused_trials(outcome, &accepted_steps)
                 } else {
                     let hessian_source = the_plan.hessian_source;
                     let (lo, hi) = &bounds_template;
@@ -1434,7 +1399,7 @@ pub(crate) fn run_outer_with_plan(
                     if matches!(hessian_source, HessianSource::Analytic) {
                         optimizer = optimizer.with_fallback_policy(OptFallbackPolicy::Never);
                     }
-                    match optimizer.run() {
+                    let outcome = match optimizer.run() {
                         Ok(sol) => {
                             // #3279 — opt's ARC ends on a trial whose projected gradient
                             // clears its tolerance before that trial meets the ratio test,
@@ -1641,7 +1606,8 @@ pub(crate) fn run_outer_with_plan(
                         Err(e) => Err(EstimationError::RemlOptimizationFailed(format!(
                             "Arc solver failed: {e:?}"
                         ))),
-                    }
+                    };
+                    with_refused_trials(outcome, &accepted_steps)
                 }
             }
             Solver::Bfgs => {

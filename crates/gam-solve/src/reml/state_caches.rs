@@ -670,8 +670,13 @@ pub(crate) struct Gam784BlockDesign {
 
 /// `s = A t` for a column-major `A`, the moved axes in order. Every path (one
 /// node, the node batch, the rounding band, the second-order pass) forms `s`
-/// here, so the same `t` gives the bit-identical `s` on each.
-fn displacement_into(design: &Array2<f64>, t: ArrayView1<'_, f64>, s: &mut [f64]) {
+/// here, so the same `t` gives the bit-identical `s` on each, over any `rows`.
+fn displacement_into(
+    design: &Array2<f64>,
+    rows: std::ops::Range<usize>,
+    t: ArrayView1<'_, f64>,
+    s: &mut [f64],
+) {
     assert_eq!(
         t.len(),
         design.ncols(),
@@ -681,7 +686,7 @@ fn displacement_into(design: &Array2<f64>, t: ArrayView1<'_, f64>, s: &mut [f64]
     for (column, &step) in design.columns().into_iter().zip(t) {
         if step != 0.0 {
             let column = column.to_slice().expect("the block design is column-major");
-            sweep_rows::<AddScaled, 1, 1, 1, 0>([step], [column], [&mut *s]);
+            sweep_rows::<AddScaled, 1, 1, 1, 0>([step], [&column[rows.clone()]], [&mut *s]);
         }
     }
 }
@@ -749,12 +754,15 @@ impl NodeScratch {
 }
 
 impl Gam784BlockTarget<'_> {
-    /// The per-row displacement `s = X_t V_b t = A t` of a whitened block
-    /// displacement `t`.
-    pub(crate) fn displacement(&self, t: ArrayView1<'_, f64>) -> Vec<f64> {
-        let mut s = vec![0.0; self.eta_hat.len()];
-        displacement_into(&self.block_design.product, t, &mut s);
-        s
+    /// The displacement `s = X_t V_b t = A t` of the rows `rows` under a whitened
+    /// block displacement `t`.
+    pub(crate) fn displacement(
+        &self,
+        rows: std::ops::Range<usize>,
+        t: ArrayView1<'_, f64>,
+        s: &mut [f64],
+    ) {
+        displacement_into(&self.block_design.product, rows, t, s);
     }
 
     /// The excess, the displaced score and the rounding band at `t`. A row that
@@ -766,7 +774,8 @@ impl Gam784BlockTarget<'_> {
         keep_score: bool,
         with_band: bool,
     ) -> BlockNodeEvaluation {
-        displacement_into(&self.block_design.product, t, &mut scratch.displacement);
+        let rows = 0..scratch.displacement.len();
+        self.displacement(rows, t, &mut scratch.displacement);
         let evaluated = self
             .canonical_node(t, scratch, with_band)
             .or_else(|| self.oracle_node(t, scratch, with_band).ok())
@@ -803,7 +812,8 @@ impl Gam784BlockTarget<'_> {
         if !with_band {
             return Some((excess, 0.0));
         }
-        displacement_into(&self.block_design.absolute, t.mapv(f64::abs).view(), moved);
+        let t = t.mapv(f64::abs);
+        displacement_into(&self.block_design.absolute, 0..moved.len(), t.view(), moved);
         Some((excess, rows.excess_band(s, weights, moved, self.displacement_growth())))
     }
 

@@ -13,15 +13,21 @@
 //! 3. the finite joint law of the calibrated scores, transported by their `Σ(a)`
 //!    ([`JointLatentLawRuntime`]).
 //!
-//! A joint law whose shape moves with the context is not among them.
+//! A joint law whose shape moves with the context is not among them, and they share one
+//! calibration, linear in the marginal formula's terms: their comparison is silent about
+//! a mean or variance those terms do not follow. The fit's record names every score of
+//! either kind.
 
 use super::*;
 use crate::bms::moving_law_rule::{
     MovingLawAnchor, MovingLawArm, MovingLawCandidates, MovingLawCertificate, MovingLawError,
     MovingLawFolds, MovingLawRowLaw, location_at, moving_law_row_losses,
 };
+use crate::bms::estimated_latent_law::{
+    build_empirical_law_on_own_axis, conditional_law_evidence, context_indicators,
+};
 use crate::bms::{
-    ConditionalLawEvidence, EmpiricalZGrid, LatentLawConsumed, LatentLawRefusal,
+    ConditionalLawEvidence, ConditionalScoreCovariance, EmpiricalZGrid, LatentLawConsumed, LatentLawRefusal,
     LatentMeasureCalibration, LatentMeasureKind, LatentNormalAdequacy,
     LatentZConditionalCalibration, LatentZPolicy,
     empirical_measure_sensitivity::EmpiricalZGridBuild, fit_conditional_latent_calibration,
@@ -142,21 +148,28 @@ fn dot(left: &[f64], right: &[f64]) -> f64 {
     left.iter().zip(right).map(|(a, b)| a * b).sum()
 }
 
-/// The joint arms built without one fold's rows.
+/// `Σ̄` of a score vector, and the model of `Σ(a)` where it moves.
+type ScoreCovarianceFit = (MarginalSlopeCovariance, Option<ConditionalScoreCovariance>);
+
+/// The joint arms built without one fold's rows. They hold no row's `Σ(a)`: it is
+/// formed when the row's loss is taken, because `K × K` numbers for every row, arm
+/// and fold outgrow the data they are fitted to.
 struct HeldOutJointLaws {
     /// `Σ(a)` of the scores as given; `None` where no score is calibrated, and
     /// [`Self::calibrated`] is that covariance.
-    given: Option<ScoreCovarianceField>,
+    given: Option<ScoreCovarianceFit>,
     /// `Σ(a)` of the calibrated scores.
-    calibrated: ScoreCovarianceField,
+    calibrated: ScoreCovarianceFit,
     /// The finite joint law of the calibrated scores.
-    finite: JointLatentLawRuntime,
+    finite: SurvivalJointLatentLaw,
 }
 
 /// The arms of a `K ≥ 2` score vector (gam#2949). Fit-time only; the certificate is
 /// what persists.
 pub(crate) struct JointMovingLawCandidates {
     evidence: ConditionalLawEvidence,
+    /// What still moves with the covariates in the calibrated scores, which no arm follows.
+    unfollowed: Option<String>,
     /// The arms, simplest first, each with the adequacy screen of its Gaussian
     /// residual: the first score that fails it, or the first score.
     arms: Vec<(MovingLawArm, Option<LatentNormalAdequacy>)>,
@@ -172,6 +185,8 @@ pub(crate) struct JointMovingLawCandidates {
     fold_location: Vec<(f64, f64)>,
     folds: MovingLawFolds,
     fold_laws: Vec<HeldOutJointLaws>,
+    /// The span the calibrations and covariances are read on.
+    conditioning: Arc<Array2<f64>>,
 }
 
 impl JointMovingLawCandidates {
@@ -185,13 +200,14 @@ impl JointMovingLawCandidates {
         calibrations: &[LatentMeasureCalibration],
         finite: bool,
         weights: &Array1<f64>,
-        conditioning: ArrayView2<'_, f64>,
+        span: &Arc<Array2<f64>>,
         features: ArrayView2<'_, f64>,
         grid_size: usize,
         policy: &LatentZPolicy,
         evidence: ConditionalLawEvidence,
     ) -> Result<Self, MovingLawError> {
         let (n, k) = scores.dim();
+        let conditioning = span.view();
         let law = |what: &'static str| move |reason: String| MovingLawError::Law { what, reason };
         let maps: Vec<Option<&LatentZConditionalCalibration>> = calibrations
             .iter()
@@ -222,7 +238,7 @@ impl JointMovingLawCandidates {
             .columns()
             .into_iter()
             .map(|score| {
-                crate::bms::estimated_latent_law::build_empirical_law_on_own_axis(
+                build_empirical_law_on_own_axis(
                     score,
                     weights.view(),
                     grid_size,
@@ -231,6 +247,44 @@ impl JointMovingLawCandidates {
             })
             .collect::<Result<Vec<_>, _>>()
             .map_err(law("residual law"))?;
+        // Groups of rows with like covariates show a mean or variance beyond the terms. The
+        // level is shared by the two moments of every score.
+        let groups = context_indicators(weights, features, grid_size);
+        let mut unfollowed = Vec::new();
+        if let Err(reason) = &groups {
+            unfollowed.push(format!("means and variances beyond the terms not tested, {reason}"));
+        }
+        for (col, score) in calibrated.columns().into_iter().enumerate() {
+            let score = score.to_owned();
+            let test = |columns: ArrayView2<'_, f64>| {
+                conditional_law_evidence(&score, weights, Some(columns))
+                    .map_err(law("calibrated score's structure test"))
+            };
+            let evidence = test(conditioning)?;
+            if evidence.shape_moves() {
+                unfollowed.push(format!("the shape of score {col}, {}", evidence.summary()));
+            }
+            let Ok(groups) = &groups else { continue };
+            let evidence = test(groups.view())?;
+            for (moment, p_value) in
+                [("mean", evidence.mean_p_value), ("variance", evidence.variance_p_value)]
+            {
+                if let Some(p_value) = p_value.filter(|&p| p < evidence.alpha / (2 * k) as f64) {
+                    unfollowed.push(format!("the {moment} of score {col} (p = {p_value:.1e})"));
+                }
+            }
+        }
+        let unfollowed = (!unfollowed.is_empty()).then(|| {
+            format!(
+                "calibrated linearly in the marginal formula's terms, the scores still move with \
+                 the covariates, and no law of several scores follows that (gam#2949): {}. A mean \
+                 or variance needs a term that follows it, such as a smooth",
+                unfollowed.join("; ")
+            )
+        });
+        if let Some(reason) = &unfollowed {
+            log::warn!("[survival-marginal-slope latent-z] {reason}");
+        }
         let mut location = vec![(0.0, 1.0); n * k];
         for (col, map) in maps.iter().enumerate() {
             if let Some(map) = map {
@@ -241,9 +295,8 @@ impl JointMovingLawCandidates {
         }
 
         let folds = MovingLawFolds::from_data(scores.view(), weights, features)?;
-        let mut fold_location = vec![(0.0, 1.0); n * k];
-        let mut fold_laws = Vec::with_capacity(folds.count());
-        for held_out in 0..folds.count() {
+        // A fold's laws, and its own rows' locations on the calibrations made without them.
+        let without = |held_out: usize| -> Result<_, MovingLawError> {
             let refused = |arm: MovingLawArm| {
                 move |reason: String| {
                     MovingLawError::Refused(LatentLawRefusal::MovingLawFoldUnfittable {
@@ -256,6 +309,7 @@ impl JointMovingLawCandidates {
             };
             let training = folds.training_weights(held_out, weights);
             let mut calibrated = scores.clone();
+            let mut located = Vec::new();
             for (col, full) in maps.iter().enumerate() {
                 let Some(full) = full else { continue };
                 let raw = scores.column(col).to_owned();
@@ -268,16 +322,15 @@ impl JointMovingLawCandidates {
                     !full.log_var_coeffs.is_empty(),
                 )
                 .map_err(refused(MovingLawArm::LocationScaleGaussian))?;
-                for row in (0..n).filter(|&row| folds.fold_of(row) == held_out) {
-                    fold_location[row * k + col] = location_at(&map, conditioning, row);
-                }
+                let own = (0..n).filter(|&row| folds.fold_of(row) == held_out);
+                located.extend(own.map(|row| (row * k + col, location_at(&map, conditioning, row))));
                 let score = FittedLatentScoreMap::conditional_only(&map)
                     .calibrate(raw.view(), Some(conditioning))
                     .map_err(refused(MovingLawArm::LocationScaleGaussian))?;
                 calibrated.column_mut(col).assign(&score);
             }
             let covariance = |scores: &Array2<f64>, arm: MovingLawArm| {
-                resolve_score_covariance_field(scores.view(), training.view(), Some(conditioning))
+                fit_score_covariance(scores.view(), training.view(), Some(conditioning))
                     .map_err(refused(arm))
             };
             let given = if maps.iter().any(Option::is_some) {
@@ -286,20 +339,32 @@ impl JointMovingLawCandidates {
                 None
             };
             let calibrated_covariance = covariance(&calibrated, arms[arms.len() - 2].0)?;
-            let (_, finite) = build_joint_latent_law(
+            let finite = build_joint_latent_law(
                 calibrated.view(),
                 training.view(),
-                &calibrated_covariance,
+                &calibrated_covariance.0,
+                calibrated_covariance.1.as_ref(),
                 Some(conditioning),
                 &vec![LatentZNormalization { mean: 0.0, sd: 1.0 }; k],
                 &vec![LatentMeasureCalibration::None; k],
                 DEFAULT_JOINT_LATENT_NODES,
             )
             .map_err(refused(arms[arms.len() - 1].0))?;
-            fold_laws.push(HeldOutJointLaws { given, calibrated: calibrated_covariance, finite });
+            Ok((located, HeldOutJointLaws { given, calibrated: calibrated_covariance, finite }))
+        };
+        let built =
+            (0..folds.count()).into_par_iter().map(without).collect::<Result<Vec<_>, MovingLawError>>()?;
+        let mut fold_location = vec![(0.0, 1.0); n * k];
+        let mut fold_laws = Vec::with_capacity(built.len());
+        for (located, laws) in built {
+            for (cell, location) in located {
+                fold_location[cell] = location;
+            }
+            fold_laws.push(laws);
         }
         Ok(Self {
             evidence,
+            unfollowed,
             arms,
             fitted,
             calibrations: calibrations.to_vec(),
@@ -309,6 +374,7 @@ impl JointMovingLawCandidates {
             fold_location,
             folds,
             fold_laws,
+            conditioning: span.clone(),
         })
     }
 
@@ -358,6 +424,9 @@ impl JointMovingLawCandidates {
                     .collect(),
             ),
         };
+        // Without its certificate the record is provisional and states no reason, so a
+        // fit whose certificate pass never ran is not saved.
+        let uncertified = certificate.as_ref().and_then(|_| self.unfollowed.clone());
         LatentLawChoice {
             calibrations,
             measures,
@@ -367,7 +436,7 @@ impl JointMovingLawCandidates {
                 arm,
                 contexts: 0,
                 certificate,
-                uncertified: None,
+                uncertified,
             },
         }
     }
@@ -390,19 +459,25 @@ impl JointMovingLawCandidates {
             calibrated[j] = given[j] * fold_s;
             calibrated_shift += given[j] * (fold_m - m);
         }
-        let gaussian = |covariance: &ScoreCovarianceField, slopes: &[f64], mean: f64| {
-            let variance = covariance.at_row(row).quadratic_form_unchecked(slopes);
-            MovingLawRowLaw::Gaussian { mean, sd: variance.max(0.0).sqrt() }
+        let span = self.conditioning.slice(s![row..=row, ..]);
+        let gaussian = |(pooled, model): &ScoreCovarianceFit, slopes: &[f64], mean: f64| -> Result<_, String> {
+            let variance = match model {
+                Some(model) => model.row_covariances(span)?[0].quadratic_form_unchecked(slopes),
+                None => pooled.quadratic_form_unchecked(slopes),
+            };
+            Ok(MovingLawRowLaw::Gaussian { mean, sd: variance.max(0.0).sqrt() })
         };
         let finite = laws
             .finite
-            .drive_law(row, &calibrated, calibrated_shift)
-            .map_err(|reason| MovingLawError::Law { what: "held-out joint law", reason })?;
-        let mut arms = Vec::with_capacity(self.arms.len());
-        arms.extend(laws.given.as_ref().map(|covariance| gaussian(covariance, &given, given_shift)));
-        arms.push(gaussian(&laws.calibrated, &calibrated, calibrated_shift));
-        arms.push(MovingLawRowLaw::Finite(finite));
-        Ok(arms)
+            .runtime(Some(span), 1)
+            .and_then(|law| law.drive_law(0, &calibrated, calibrated_shift))
+            .map(MovingLawRowLaw::Finite);
+        let given = laws.given.as_ref().map(|covariance| gaussian(covariance, &given, given_shift));
+        given
+            .into_iter()
+            .chain([gaussian(&laws.calibrated, &calibrated, calibrated_shift), finite])
+            .collect::<Result<Vec<_>, String>>()
+            .map_err(|reason| MovingLawError::Law { what: "held-out joint law", reason })
     }
 
     fn row_losses(
@@ -464,22 +539,25 @@ mod tests {
     }
 
     /// Two scores on a span `(1, x)`, `z_0 = 0.8x + 0.6ε_0` and
-    /// `z_1 = 0.5ε_0 + √0.75·ε_1`, with `ε` through `residual`: the first score's mean
-    /// moves. Returns the candidates, the scores on the fitted axes and `x`.
+    /// `z_1 = 0.5ε_0 + √0.75·ε_1`, with `ε` a Gaussian through `residual` at its row's
+    /// `x`: the first score's mean moves. Returns the candidates, the scores on the fitted axes and `x`.
     fn two_scores(
         n: usize,
-        residual: impl Fn(f64) -> f64,
+        residual: impl Fn(f64, f64) -> f64,
         finite: bool,
     ) -> (JointMovingLawCandidates, Array2<f64>, Vec<f64>) {
         let x = gaussians(n, 0x2949_01);
-        let first: Vec<f64> = gaussians(n, 0x2949_02).into_iter().map(&residual).collect();
-        let second: Vec<f64> = gaussians(n, 0x2949_03).into_iter().map(&residual).collect();
+        let draws = |seed| -> Vec<f64> {
+            gaussians(n, seed).into_iter().zip(&x).map(|(g, &x)| residual(g, x)).collect()
+        };
+        let (first, second) = (draws(0x2949_02), draws(0x2949_03));
         let scores = Array2::from_shape_fn((n, 2), |(row, col)| match col {
             0 => 0.8 * x[row] + 0.6 * first[row],
             _ => 0.5 * first[row] + 0.75_f64.sqrt() * second[row],
         });
         let weights = Array1::<f64>::ones(n);
-        let span = Array2::from_shape_fn((n, 2), |(row, col)| if col == 0 { 1.0 } else { x[row] });
+        let span =
+            Arc::new(Array2::from_shape_fn((n, 2), |(row, col)| if col == 0 { 1.0 } else { x[row] }));
         let features = span.slice(ndarray::s![.., 1..]).to_owned();
         let raw = scores.column(0).to_owned();
         let map = fit_conditional_latent_calibration(&raw, &weights, span.view(), false)
@@ -499,7 +577,7 @@ mod tests {
             ],
             finite,
             &weights,
-            span.view(),
+            &span,
             features.view(),
             crate::bms::DEFAULT_EMPIRICAL_LATENT_GRID_SIZE,
             &LatentZPolicy::frozen_transformation_normal(),
@@ -521,7 +599,7 @@ mod tests {
     /// the mean `−c_0·0.8x/0.6` it does not divide out.
     #[test]
     fn each_joint_arm_reads_its_law_of_the_scores_along_the_drive_2949() {
-        let (candidates, _, x) = two_scores(6000, |g| g, false);
+        let (candidates, _, x) = two_scores(6000, |g, _| g, false);
         assert_eq!(candidates.fitted_arm(), MovingLawArm::LocationScaleGaussian);
         let slopes = [0.9_f64, -0.4];
         let sd = ((slopes[0] + 0.5 * slopes[1]).powi(2) + 0.75 * slopes[1] * slopes[1]).sqrt();
@@ -552,6 +630,60 @@ mod tests {
         }
     }
 
+    /// The arm the certificate chooses, and the reason recorded beside it.
+    fn certified(
+        residual: impl Fn(f64, f64) -> f64,
+        finite: bool,
+    ) -> Result<(MovingLawArm, Option<String>), MovingLawError> {
+        let n = 6000;
+        let (candidates, fitted, x) = two_scores(n, residual, finite);
+        let losses = (0..n)
+            .map(|row| {
+                let anchor = |alpha: f64| (alpha + 0.3 * x[row], vec![1.2, 0.8]);
+                candidates.anchor_losses(row, &fitted.row(row).to_vec(), &[anchor(1.0), anchor(2.0)])
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let arms = MovingLawArms::Joint(Box::new(candidates));
+        let record = arms.choice(arms.certify(&Array1::ones(n), &losses)?)?.consumed;
+        record.require_recorded("save").expect("a certified fit is saved");
+        let reason = record.uncertified_reason().map(str::to_string);
+        match record {
+            LatentLawConsumed::EstimatedMovingLaw { arm, .. } => Ok((arm, reason)),
+            other => panic!("a joint arm is recorded as a moving law; got {other:?}"),
+        }
+    }
+
+    /// An exponential residual in standard units.
+    fn skewed(g: f64) -> f64 {
+        -gam_math::probability::normal_cdf(-g).ln() - 1.0
+    }
+
+    /// Means that jump at `x = 0` beside a term linear in `x`: every arm misses them, so
+    /// the arms' comparison is quiet and the record says which scores still move.
+    #[test]
+    fn a_mean_the_terms_do_not_follow_is_named_beside_the_certificate_2949() {
+        let (_, reason) = certified(|g, x| g + 0.5 * x.signum(), true).expect("certificate");
+        let reason = reason.expect("both means jump");
+        assert!(
+            reason.contains("the mean of score 0 (") && reason.contains("the mean of score 1 ("),
+            "{reason}"
+        );
+    }
+
+    /// No arm follows a shape that moves with the context: the record names the scores
+    /// beside the certificate, and names none where the shape stays.
+    #[test]
+    fn a_moving_shape_is_named_beside_the_certificate_2949() {
+        let (_, reason) = certified(|g, x| if x > 0.0 { skewed(g) } else { -skewed(g) }, true)
+            .expect("certificate");
+        let reason = reason.expect("both shapes turn with the sign of x");
+        assert!(
+            reason.contains("the shape of score 0,") && reason.contains("the shape of score 1,"),
+            "{reason}"
+        );
+        assert_eq!(certified(|g, _| skewed(g), true).expect("certificate").1, None);
+    }
+
     /// The certificate follows the residual's shape: where the moving mean leaves a
     /// Gaussian residual it keeps the closed form on the calibrated scores, and
     /// where the residual is skewed it chooses the finite joint law. A fit that
@@ -559,36 +691,17 @@ mod tests {
     /// own screen rejects the arm it was fitted on.
     #[test]
     fn the_joint_certificate_chooses_the_law_the_scores_follow_2949() {
-        // An exponential residual in standard units.
-        let skewed = |g: f64| -gam_math::probability::normal_cdf(-g).ln() - 1.0;
-        let gaussian = |g: f64| g;
-        let chosen = |residual: &dyn Fn(f64) -> f64, finite: bool| {
-            let n = 6000;
-            let (candidates, fitted, x) = two_scores(n, residual, finite);
-            let losses = (0..n)
-                .map(|row| {
-                    let anchor = |alpha: f64| (alpha, vec![1.2, 0.8]);
-                    candidates
-                        .anchor_losses(
-                            row,
-                            &fitted.row(row).to_vec(),
-                            &[anchor(1.0 + 0.3 * x[row]), anchor(2.0 + 0.3 * x[row])],
-                        )
-                        .expect("losses")
-                })
-                .collect::<Vec<_>>();
-            MovingLawArms::Joint(Box::new(candidates))
-                .certify(&Array1::ones(n), &losses)
-                .map(|certificate| certificate.chosen)
-        };
         for finite in [false, true] {
             assert_eq!(
-                chosen(&gaussian, finite).expect("certificate"),
-                MovingLawArm::LocationScaleGaussian
+                certified(|g, _| g, finite).expect("certificate"),
+                (MovingLawArm::LocationScaleGaussian, None)
             );
         }
-        assert_eq!(chosen(&skewed, true).expect("certificate"), MovingLawArm::LocationScaleEmpirical);
-        let refused = chosen(&skewed, false);
+        assert_eq!(
+            certified(|g, _| skewed(g), true).expect("certificate").0,
+            MovingLawArm::LocationScaleEmpirical
+        );
+        let refused = certified(|g, _| skewed(g), false);
         assert!(
             matches!(
                 refused,

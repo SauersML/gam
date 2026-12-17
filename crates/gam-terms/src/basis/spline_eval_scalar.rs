@@ -228,23 +228,29 @@ pub(crate) fn create_ispline_dense(
             continue;
         }
         let start = bsplines.row(x, &mut local);
-        let total = local.iter().copied().sum::<f64>();
-        // A column wholly left of the support block has accumulated the full
-        // active mass, `R_j(x) = total`, and is anchored like every other column.
-        for j in 1..start {
-            let value = total - left_offsets[j];
-            let band = offset_growth * (total + left_offsets[j]);
+        // A column up to the start of the support block has accumulated all of the
+        // local B-splines, and those sum to 1. The computed sum misses 1 by a
+        // rounding that changes with `x`, so a constant column would rise and fall.
+        for j in 1..=start {
+            let value = 1.0 - left_offsets[j];
+            let band = offset_growth * (1.0 + left_offsets[j]);
             out[[row_i, j - 1]] = if value.abs() <= band { 0.0 } else { value };
         }
-        let mut running = 0.0f64;
-        for offset in (0..support).rev() {
+        // The others split the block. The mass below a column is its complement, and
+        // the smaller of the two is the one summed: a column near 1 would otherwise
+        // carry the rounding of a sum of large terms.
+        let mut below = 0.0_f64;
+        for offset in 1..support {
             let j = start + offset;
-            running += local[offset];
-            if j > 0 {
-                let value = running - left_offsets[j];
-                let band = offset_growth * (running + left_offsets[j]);
-                out[[row_i, j - 1]] = if value.abs() <= band { 0.0 } else { value };
-            }
+            below += local[offset - 1];
+            let mass = if below < 0.5 {
+                1.0 - below
+            } else {
+                local[offset..].iter().rev().sum()
+            };
+            let value = mass - left_offsets[j];
+            let band = offset_growth * (mass + left_offsets[j]);
+            out[[row_i, j - 1]] = if value.abs() <= band { 0.0 } else { value };
         }
     }
     Ok(out)

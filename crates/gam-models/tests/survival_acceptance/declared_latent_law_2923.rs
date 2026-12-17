@@ -931,9 +931,7 @@ fn records_certificate_decision<E: std::fmt::Display>(
         } => {
             assert!(
                 certificate.closed_form_chosen
-                    && certificate
-                        .null_p_value
-                        .is_some_and(|p| p >= gam_models::bms::CLOSED_FORM_CERTIFICATE_ALPHA),
+                    && certificate.null_p_value >= gam_models::bms::CLOSED_FORM_CERTIFICATE_ALPHA,
                 "a kept closed form's recorded decision must be its null tail at or above the design \
                  rate: {certificate:?}"
             );
@@ -958,9 +956,7 @@ fn records_certificate_decision<E: std::fmt::Display>(
             );
             assert!(
                 !certificate.closed_form_chosen
-                    && certificate
-                        .null_p_value
-                        .is_some_and(|p| p < gam_models::bms::CLOSED_FORM_CERTIFICATE_ALPHA),
+                    && certificate.null_p_value < gam_models::bms::CLOSED_FORM_CERTIFICATE_ALPHA,
                 "an uncertified closed form must carry the certificate that preferred the \
                  estimated law, its null tail below the design rate: {certificate:?}"
             );

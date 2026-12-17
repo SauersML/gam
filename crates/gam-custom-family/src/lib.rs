@@ -84,7 +84,6 @@ pub(crate) use gam_linalg::matrix::{
 pub(crate) use ndarray::{Array1, Array2, ArrayView1, ArrayViewMut1, s};
 pub(crate) use std::any::Any;
 pub(crate) use std::cell::RefCell;
-pub(crate) use std::collections::BTreeMap;
 pub(crate) use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 pub(crate) use std::sync::{Arc, Mutex, OnceLock};
 
@@ -175,11 +174,11 @@ pub(crate) use branch_continuation::*;
 pub(crate) use covariance::*;
 // Covariance helpers that are part of the public flat-namespace API: one consumed
 // by the relocated families (`crate::projected_linear_constraint_stationarity_vector`),
-// the first-order smoothing correction the single-cause survival fit mints
-// through (#2912), and the constrained smoothing mixture it attaches (#3229). Surface them publicly (the `pub(crate) use covariance::*` glob
-// above keeps them crate-internal).
+// the covariance of the outer coordinates that the single-cause survival fit reads (#2912), and
+// the corrected law a fit's parts carry. Surface them publicly (the `pub(crate) use covariance::*`
+// glob above keeps them crate-internal).
 pub use covariance::{
-    attach_smoothing_mixture, first_order_smoothing_correction,
+    SmoothingCorrected, identified_theta_covariance,
     projected_linear_constraint_stationarity_vector,
 };
 pub use fit::*;

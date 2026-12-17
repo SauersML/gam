@@ -31,12 +31,15 @@ def compare_models(
 
     * ``criterion`` -- ``"aic_corrected"``;
     * ``ranking`` -- one dict per fit, best first, with ``name``,
-      ``aic_corrected``, ``delta_aic`` (gap to the winner),
+      ``aic_corrected``, ``delta_aic`` (gap to the lowest one),
       ``evidence_ratio`` (``exp(delta_aic / 2)``, the Akaike evidence ratio of
-      the winner over the row; not a Bayes factor; ``None`` past float
+      the lowest AIC over the row; not a Bayes factor; ``None`` past float
       range), ``aic_conditional``,
       ``edf_corrected`` and ``edf_conditional``;
     * ``winner`` and ``evidence_summary``;
+    * ``aic_resolution`` -- ``2 / n``. The smoothing searches do not resolve a
+      smaller gap in ``aic_corrected``: such fits are tied, and the one with
+      fewer coefficients is ranked first;
     * ``score_table`` -- each fit's REML/LAML score. Differences in that score
       compare models only when they share the family, the data and the
       unpenalized fixed-effect space (for example nested smooths added to a

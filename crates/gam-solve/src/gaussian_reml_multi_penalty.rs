@@ -440,7 +440,7 @@ impl GaussianRemlMultiPenaltyProblem {
                 penalties.len(),
             );
 
-        let problem = Self {
+        let mut problem = Self {
             observations: n,
             responses: m,
             coefficients: p,
@@ -478,6 +478,16 @@ impl GaussianRemlMultiPenaltyProblem {
                 design_columns: p,
                 observations: n,
             });
+        }
+        let (coefficients, _) = problem.coefficients(problem.rho_lower.view())?;
+        let left = &problem.rotated_head - &problem.design_upper.dot(&coefficients);
+        let left = left.iter().map(|v| v * v).sum::<f64>() + problem.unpenalized_residual;
+        if left > residual_roundoff {
+            let variance = left / (m * (n - nullity)) as f64;
+            for (edge, penalty) in problem.rho_lower.iter_mut().zip(&problem.penalties) {
+                let energy = (&penalty.dot(&coefficients) * &coefficients).sum();
+                *edge = crate::estimate::rho_domain::lower_past_energy(*edge, variance, energy);
+            }
         }
         Ok(problem)
     }

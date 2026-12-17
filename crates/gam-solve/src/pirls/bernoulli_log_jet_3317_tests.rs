@@ -311,6 +311,52 @@ fn observed_information_matches_the_ratio_tower_3317() {
     assert!(failures.is_empty(), "#3317:\n  {}", failures.join("\n  "));
 }
 
+/// Far out in a tail the flexible links' own probability underflows, and a
+/// quotient by it is `0/0`, while the derivatives of its logarithm stay of
+/// ordinary size. The beta-logistic side behaves as `C·e^{−b·x}`, so its log has
+/// slope `−b·s`; the SAS side is `Φ(−z)`, `z = sinh(δ·asinh(η) + ε)`, whose log has
+/// slope `−z′·(z + 1/z − 2/z³ + …)`.
+#[test]
+fn flexible_links_have_information_where_their_tail_underflows() {
+    use gam_problem::SasLinkState;
+
+    let state = |epsilon: f64, log_delta: f64| SasLinkState { epsilon, log_delta, delta: log_delta.exp() };
+    let relative = |got: f64, want: f64| (got / want - 1.0).abs();
+    let log_jet = |link: &InverseLink, eta: f64| {
+        crate::mixture_link::bernoulli_log_jet6_for_inverse_link(link, eta).expect("log jets")
+    };
+
+    let (epsilon, log_shape) = (0.35_f64, 0.6_f64);
+    let (a, b) = ((log_shape - epsilon).exp(), (log_shape + epsilon).exp());
+    let trigamma = gam_math::special::trigamma;
+    let scale = ((trigamma(a) + trigamma(b)) / (2.0 * trigamma(1.0))).sqrt();
+    let beta_logistic = InverseLink::BetaLogistic(state(epsilon, log_shape));
+    let upper = log_jet(&beta_logistic, 763.9829375030872).log_complement;
+    let lower = log_jet(&beta_logistic, -763.9829375030872).log_mu;
+    assert!(relative(upper[0], -b * scale) < 1e-11, "upper slope {}", upper[0]);
+    assert!(relative(lower[0], a * scale) < 1e-11, "lower slope {}", lower[0]);
+    for bend in upper[1..].iter().chain(&lower[1..]) {
+        assert!(bend.abs() < 1e-9, "a linear log-probability has no bend, got {bend}");
+    }
+
+    let sas = InverseLink::Sas(state(0.2, 0.3));
+    let eta = 60.0_f64;
+    let latent = 0.3_f64.exp() * eta.asinh() + 0.2;
+    let z = latent.sinh();
+    let slope = latent.cosh() * 0.3_f64.exp() / eta.hypot(1.0);
+    let complement = log_jet(&sas, eta).log_complement;
+    assert_eq!(gam_math::probability::normal_cdf(-z), 0.0, "z = {z} is past the underflow");
+    let mills = z + 1.0 / z - 2.0 / z.powi(3);
+    assert!(relative(complement[0], -slope * mills) < 1e-9, "SAS slope {}", complement[0]);
+
+    for (link, eta) in [(&beta_logistic, 763.9829375030872), (&sas, eta)] {
+        for y in [0.0, 0.4, 1.0] {
+            let information = bernoulli_observed_information_jet(link, eta, y, 1.0, 2.0).expect("information");
+            assert!(information.iter().all(|value| value.is_finite()), "y={y}: {information:?}");
+        }
+    }
+}
+
 #[test]
 fn latent_cloglog_binomial_takes_the_observed_information_3802() {
     use gam_problem::{GlmLikelihoodSpec, LatentCLogLogState, LikelihoodSpec, ResponseFamily};

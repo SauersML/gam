@@ -2476,7 +2476,8 @@ impl MultinomialSavedModel {
     ///     Var_ρ( E[p_c|ρ] ) = gᵀ (J V_ρ Jᵀ) g = gᵀ C g
     /// ```
     ///
-    /// with `C` exactly the matrix [`Self::smoothing_correction`] carries. That
+    /// with `C` to first order the matrix [`Self::smoothing_correction`] carries,
+    /// which is averaged over `ρ`. That
     /// is the response-scale statement of `V_c = V_cond + C`: the same
     /// correction, contracted through the same delta-method Jacobian the rest of
     /// the library uses on the response scale, with no new constant and no new

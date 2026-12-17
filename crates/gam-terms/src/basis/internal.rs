@@ -66,6 +66,21 @@ pub fn quantile_knot_support(sorted: &[f64]) -> Vec<f64> {
     support
 }
 
+/// `count` knots at evenly spaced quantiles of the ascending values `support`,
+/// interpolated between neighbours.
+pub fn quantile_knots(support: &[f64], count: usize) -> impl Iterator<Item = f64> + '_ {
+    let last = support.len().saturating_sub(1) as f64;
+    (1..=count).map(move |j| {
+        let pos = j as f64 / (count + 1) as f64 * last;
+        let (lo, hi) = (pos.floor() as usize, pos.ceil() as usize);
+        if lo == hi {
+            return support[lo];
+        }
+        let frac = pos - lo as f64;
+        support[lo] * (1.0 - frac) + support[hi] * frac
+    })
+}
+
 /// Generates a clamped full knot vector with internal knots placed at empirical quantiles.
 pub(super) fn generate_full_knot_vector_quantile(
     data: ArrayView1<'_, f64>,
@@ -128,25 +143,12 @@ pub(super) fn generate_full_knot_vector_quantile(
                 maxval
             );
         }
-        let n = support.len();
         let mut prev_q = minval;
-        for j in 1..=num_internal_knots {
-            let p = j as f64 / (num_internal_knots + 1) as f64;
-            let pos = p * (n.saturating_sub(1) as f64);
-            let lo = pos.floor() as usize;
-            let hi = pos.ceil() as usize;
-            let frac = pos - lo as f64;
-            let q = if lo == hi {
-                support[lo]
-            } else {
-                support[lo] * (1.0 - frac) + support[hi] * frac
-            };
+        for (j, q) in quantile_knots(&support, num_internal_knots).enumerate() {
             let q = q.clamp(minval, maxval);
             if q <= prev_q || q >= maxval {
                 crate::bail_invalid_basis!(
-                    "quantile knot placement produced a non-interior knot at index {}: {:.6e}",
-                    j - 1,
-                    q
+                    "quantile knot placement produced a non-interior knot at index {j}: {q:.6e}"
                 );
             }
             knots.push(q);

@@ -71,22 +71,20 @@ gam_linalg::impl_reason_error_boilerplate! {
     }
 }
 
-/// Installed cross-block flex block on the runtime.
+/// The anchor correction a saved model carries.
 ///
-/// Direct on-runtime image of `identifiability::families::compiler::CompiledBlock`:
-/// `anchor_correction` = `compiled.anchor_correction` (the d × k matrix M),
+/// `anchor_correction` is a d × k matrix M, and
 /// `anchor_components` = the per-anchor predict-time tags (the parent
 /// predictor uses them to rebuild `n_row` at predict-time rows). The
 /// post-residualisation row evaluator is
 ///
 ///   design_row(x) = pure_span_row(x) − n_row · M
 ///
-/// The compiler bakes the orthonormalising rotation into M, so no
+/// M already contains the orthonormalising rotation, so no
 /// separate rotation matrix is stored on the install state.
 #[derive(Clone, Debug)]
 pub(crate) struct InstalledFlexBlock {
-    /// Anchor correction matrix `M ∈ R^{d × k}` from
-    /// `CompiledBlock::anchor_correction`. The design evaluator subtracts
+    /// Anchor correction matrix `M ∈ R^{d × k}`. The design evaluator subtracts
     /// `n_row · M` per row.
     pub anchor_correction: Array2<f64>,
     /// Per-anchor predict-time tags, in the order the anchors were stacked
@@ -870,11 +868,6 @@ impl DeviationRuntime {
     /// The anchor correction a saved model carries, if any.
     pub(crate) fn installed_flex_block(&self) -> Option<&InstalledFlexBlock> {
         self.installed_flex_block.as_ref()
-    }
-
-    /// The anchor rows of a replayed model, aligned with its training rows.
-    pub(crate) fn anchor_rows_at_training(&self) -> Option<&Array2<f64>> {
-        self.anchor_rows_at_training.as_ref()
     }
 
     /// Evaluate `design(values) - anchor_rows · M` where `anchor_rows` is

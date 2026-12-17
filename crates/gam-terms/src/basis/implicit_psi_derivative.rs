@@ -2340,7 +2340,7 @@ impl ImplicitDesignPsiDerivative {
         deriv_fn: G,
     ) -> Result<Array2<f64>, BasisError>
     where
-        G: Fn(f64, f64, f64, &[f64], usize) -> f64,
+        G: Fn(f64, f64, f64, &[f64], usize) -> f64 + Sync,
     {
         let raw = self.row_chunk_with_kernel_raw(rows, deriv_fn)?;
         Ok(self.project_matrix_rows(raw))
@@ -2357,44 +2357,46 @@ impl ImplicitDesignPsiDerivative {
         deriv_fn: G,
     ) -> Result<Array2<f64>, BasisError>
     where
-        G: Fn(f64, f64, f64, &[f64], usize) -> f64,
+        G: Fn(f64, f64, f64, &[f64], usize) -> f64 + Sync,
     {
-        let mut raw = Array2::<f64>::zeros((rows.end - rows.start, self.n_knots));
-        if let Some(st) = self.streaming.as_ref() {
-            let mut sb = vec![0.0; self.n_axes];
-            if let Some(cache) = st.ensure_triplet_cache() {
-                for (local, i) in rows.enumerate() {
-                    let base = i * self.n_knots;
-                    for j in 0..self.n_knots {
-                        let idx = base + j;
-                        st.fill_s_buf(i, j, &mut sb);
-                        raw[[local, j]] =
-                            deriv_fn(cache.phi[idx], cache.q[idx], cache.t[idx], &sb, idx);
+        let k = self.n_knots;
+        let mut raw = Array2::<f64>::zeros((rows.len(), k));
+        // Taken before the rows go parallel: the cache fills inside a `OnceLock`.
+        let streaming = self
+            .streaming
+            .as_ref()
+            .map(|state| (state, state.ensure_triplet_cache()));
+        raw.as_slice_mut()
+            .expect("a freshly allocated matrix is contiguous")
+            .par_chunks_mut(k.max(1))
+            .enumerate()
+            .try_for_each_init(
+                || vec![0.0; self.n_axes],
+                |components, (local, row)| -> Result<(), BasisError> {
+                    let i = rows.start + local;
+                    for (j, value) in row.iter_mut().enumerate() {
+                        let idx = i * k + j;
+                        *value = match streaming {
+                            None => deriv_fn(
+                                self.phi_values[idx],
+                                self.q_values[idx],
+                                self.t_values[idx],
+                                &[],
+                                idx,
+                            ),
+                            Some((state, Some(cache))) => {
+                                state.fill_s_buf(i, j, components);
+                                deriv_fn(cache.phi[idx], cache.q[idx], cache.t[idx], components, idx)
+                            }
+                            Some((state, None)) => {
+                                let (phi, q, t) = state.compute_pair(i, j, components)?;
+                                deriv_fn(phi, q, t, components, idx)
+                            }
+                        };
                     }
-                }
-            } else {
-                for (local, i) in rows.enumerate() {
-                    for j in 0..self.n_knots {
-                        let (phi, q, t) = st.compute_pair(i, j, &mut sb)?;
-                        raw[[local, j]] = deriv_fn(phi, q, t, &sb, i * self.n_knots + j);
-                    }
-                }
-            }
-        } else {
-            for (local, i) in rows.enumerate() {
-                let base = i * self.n_knots;
-                for j in 0..self.n_knots {
-                    let idx = base + j;
-                    raw[[local, j]] = deriv_fn(
-                        self.phi_values[idx],
-                        self.q_values[idx],
-                        self.t_values[idx],
-                        &[],
-                        idx,
-                    );
-                }
-            }
-        }
+                    Ok(())
+                },
+            )?;
         Ok(raw)
     }
 
@@ -2968,34 +2970,11 @@ pub(crate) fn build_aniso_design_psi_derivatives_shared(
     // One set of per-axis scales for the whole sweep (the per-pair form
     // recomputed `d` exponentials and allocated per pair).
     let aniso_scales = aniso_axis_scales(eta);
-    let profile = if nk >= RADIAL_PROFILE_MIN_PAIRS {
-        let mut r_lo = f64::INFINITY;
-        let mut r_hi = 0.0_f64;
-        let mut drb = vec![0.0; dim];
-        let mut cb = vec![0.0; dim];
-        for i in 0..n {
-            for a in 0..dim {
-                drb[a] = data[[i, a]];
-            }
-            for j in 0..k {
-                for a in 0..dim {
-                    cb[a] = centers[[j, a]];
-                }
-                let r = aniso_distance_with_scales(&drb, &cb, &aniso_scales);
-                if r > 0.0 {
-                    r_lo = r_lo.min(r);
-                    r_hi = r_hi.max(r);
-                }
-            }
-        }
-        if r_lo.is_finite() && r_hi > r_lo {
-            radial_profile::RadialProfile::build(&radial_kind, r_lo, r_hi)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let profile = radial_profile::RadialProfile::for_sweep(&radial_kind, nk, || {
+        radial_profile::par_radius_range(n, k, |i, j| {
+            aniso_distance_rows_with_scales(data, i, centers, j, &aniso_scales)
+        })
+    });
     {
         let pp = SendPtr(phi_values.as_mut_ptr());
         let qp = SendPtr(q_values.as_mut_ptr());
@@ -3135,25 +3114,20 @@ pub(crate) fn build_aniso_design_psi_derivatives_shared(
     })
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct ScalarDesignPsiDerivatives {
-    pub(crate) design_first: Array2<f64>,
-    pub(crate) design_second_diag: Array2<f64>,
-    pub(crate) implicit_operator: Option<ImplicitDesignPsiDerivative>,
-}
-
+/// The design derivatives along one scalar `ψ = log κ`, as an operator that keeps
+/// `(φ, q, t)` of every pair in memory, or recomputes them when they do not fit.
+/// Whoever wants the `n × p` matrices asks it for them.
 pub(crate) fn build_scalar_design_psi_derivatives_shared(
     data: ArrayView2<'_, f64>,
     centers: ArrayView2<'_, f64>,
     fixed_eta: Option<&[f64]>,
-    p_final: usize,
     ident_transform: Option<Array2<f64>>,
     full_ident_transform: Option<Array2<f64>>,
     n_poly: usize,
     radial_kind: RadialScalarKind,
     psi_scale_share: f64,
     chart: DesignKernelChart,
-) -> Result<ScalarDesignPsiDerivatives, BasisError> {
+) -> Result<ImplicitDesignPsiDerivative, BasisError> {
     let n = data.nrows();
     let k = centers.nrows();
     let dim = data.ncols();
@@ -3175,12 +3149,7 @@ pub(crate) fn build_scalar_design_psi_derivatives_shared(
     )?;
 
     let policy = gam_runtime::resource::ResourcePolicy::default_library();
-    let force_operator = radial_kind.is_duchon_family();
-    let dense_derivatives_exceed_budget =
-        should_use_implicit_operators_with_policy(n, p_final, 1, &policy);
-    let operator_only = force_operator || dense_derivatives_exceed_budget;
-    let cache_radial_components = should_cache_implicit_radial_components(n, k, 1, &policy);
-    if operator_only && !cache_radial_components {
+    if !should_cache_implicit_radial_components(n, k, 1, &policy) {
         let metric_eta = fixed_eta
             .map(|eta| eta.to_vec())
             .unwrap_or_else(|| vec![0.0; dim]);
@@ -3194,12 +3163,7 @@ pub(crate) fn build_scalar_design_psi_derivatives_shared(
             n_poly,
         )
         .with_psi_scale_share(psi_scale_share);
-        let op = install_design_chart(op, &chart_jets);
-        return Ok(ScalarDesignPsiDerivatives {
-            design_first: Array2::<f64>::zeros((0, 0)),
-            design_second_diag: Array2::<f64>::zeros((0, 0)),
-            implicit_operator: Some(op),
-        });
+        return Ok(install_design_chart(op, &chart_jets));
     }
 
     let nk = n.checked_mul(k).ok_or_else(|| {
@@ -3213,42 +3177,19 @@ pub(crate) fn build_scalar_design_psi_derivatives_shared(
     let cs = IMPLICIT_MATVEC_CHUNK_SIZE;
     let nc = n.div_ceil(cs);
     let first_err: std::sync::Mutex<Option<BasisError>> = std::sync::Mutex::new(None);
-    // Same certified radial-profile amortization as the per-axis sweep
-    // above: one distance-only pre-pass for the radius range, one profile
-    // build, Clenshaw per pair, exact fallback out of range (#979).
     let fixed_scales: Option<Vec<f64>> = fixed_eta.map(aniso_axis_scales);
-    let pair_r = |i: usize, j: usize, drb: &mut [f64], cb: &mut [f64]| -> f64 {
-        if let Some(scales) = fixed_scales.as_deref() {
-            for a in 0..dim {
-                drb[a] = data[[i, a]];
-                cb[a] = centers[[j, a]];
-            }
-            aniso_distance_with_scales(drb, cb, scales)
-        } else {
-            stable_euclidean_norm((0..dim).map(|a| data[[i, a]] - centers[[j, a]]))
-        }
-    };
-    let profile = if nk >= RADIAL_PROFILE_MIN_PAIRS {
-        let mut r_lo = f64::INFINITY;
-        let mut r_hi = 0.0_f64;
-        let mut drb = vec![0.0; dim];
-        let mut cb = vec![0.0; dim];
-        for i in 0..n {
-            for j in 0..k {
-                let r = pair_r(i, j, &mut drb, &mut cb);
-                if r > 0.0 {
-                    r_lo = r_lo.min(r);
-                    r_hi = r_hi.max(r);
-                }
-            }
-        }
-        if r_lo.is_finite() && r_hi > r_lo {
-            radial_profile::RadialProfile::build(&radial_kind, r_lo, r_hi)
-        } else {
-            None
-        }
-    } else {
+    // The low-dimensional hybrid Duchon carriers are exact per pair, so the sweep
+    // below would not read a profile.
+    let exact_scalar_carrier = radial_kind.uses_algebraic_per_axis_collision_carrier();
+    let profile = if exact_scalar_carrier {
         None
+    } else {
+        radial_profile::RadialProfile::for_sweep(&radial_kind, nk, || {
+            radial_profile::par_radius_range(n, k, |i, j| match fixed_scales.as_deref() {
+                Some(scales) => aniso_distance_rows_with_scales(data, i, centers, j, scales),
+                None => euclidean_distance_rows(data, i, centers, j),
+            })
+        })
     };
     {
         let pp = SendPtr(phi_values.as_mut_ptr());
@@ -3257,15 +3198,6 @@ pub(crate) fn build_scalar_design_psi_derivatives_shared(
         let ap = SendPtr(axis_components.as_mut_ptr());
         let ferr = &first_err;
         let profile_ref = profile.as_ref();
-        let exact_scalar_carrier = matches!(
-            radial_kind,
-            RadialScalarKind::Duchon {
-                p_order,
-                s_order,
-                dim,
-                ..
-            } if !duchon_hybrid_stable_integral_applies(p_order, s_order, dim)
-        );
         (0..nc).into_par_iter().for_each(move |ci| {
             let start = ci * cs;
             let end = start.saturating_add(cs).min(n);
@@ -3345,21 +3277,7 @@ pub(crate) fn build_scalar_design_psi_derivatives_shared(
         1,
     )
     .with_psi_scale_share(psi_scale_share);
-    let op = install_design_chart(op, &chart_jets);
-
-    if operator_only {
-        return Ok(ScalarDesignPsiDerivatives {
-            design_first: Array2::<f64>::zeros((0, 0)),
-            design_second_diag: Array2::<f64>::zeros((0, 0)),
-            implicit_operator: Some(op),
-        });
-    }
-
-    Ok(ScalarDesignPsiDerivatives {
-        design_first: op.materialize_first(0)?,
-        design_second_diag: op.materialize_second_diag(0)?,
-        implicit_operator: Some(op),
-    })
+    Ok(install_design_chart(op, &chart_jets))
 }
 
 #[cfg(test)]

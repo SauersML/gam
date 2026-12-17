@@ -8,20 +8,18 @@ use super::{PredictInputError, prediction_design};
 use crate::inference::model::{FittedModel, PredictModelClass};
 use crate::inference::predict_io::PredictInput;
 use crate::transformation_normal::{
-    CtnPredictiveQuadrature, CtnResponseChart, CtnRowGeometry, CtnTransformTable,
+    CTN_LOCATION_COLUMNS, CtnPredictiveQuadrature, CtnResponseChart, CtnRowGeometry, CtnTransformTable,
     ctn_laplace_quantile_correction, ctn_row_geometry, ctn_scores,
 };
 use gam_linalg::faer_ndarray::fast_abt;
 use gam_linalg::matrix::DesignMatrix;
+use gam_problem::PRIMAL_FEASIBILITY_TOL;
 use gam_runtime::resource::{LIBRARY_ROW_CHUNK_TARGET_BYTES, rows_for_target_bytes};
 use gam_terms::smooth::TermCollectionPredictionDesign;
-use ndarray::{Array1, Array2, ArrayView1, Axis, s};
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, s};
 use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
 use std::collections::HashMap;
 use std::ops::Range;
-
-/// Nodes of the response grid a transformation is tabulated on.
-const GRID: usize = 257;
 
 /// Number of latent-z nodes on which the CTM predict input tabulates the
 /// response-scale predictive quantile ladder `h⁻¹(z_j | x_i)`. Each ladder row
@@ -69,6 +67,31 @@ fn mismatch(reason: impl std::fmt::Display) -> PredictInputError {
     }
 }
 
+fn response_chart(model: &FittedModel) -> Result<&CtnResponseChart, PredictInputError> {
+    model
+        .transformation_chart
+        .as_ref()
+        .ok_or_else(|| missing("response chart"))
+}
+
+/// `α_k(x_i) = ψ_iᵀA[k, :]` (`n × p_resp`).
+///
+/// The fit holds a shape coordinate at zero to the solver's tolerance, relative to
+/// `‖ψ_i‖`. A coordinate inside that band is zero here: the monotonicity floor would
+/// not outweigh it between two close knots.
+fn coordinates(covariate_rows: &Array2<f64>, coefficients: &ArrayView2<'_, f64>) -> Array2<f64> {
+    let mut alpha = fast_abt(covariate_rows, coefficients);
+    for (mut row, psi) in alpha.rows_mut().into_iter().zip(covariate_rows.rows()) {
+        let band = PRIMAL_FEASIBILITY_TOL * psi.dot(&psi).sqrt();
+        for value in row.iter_mut().skip(CTN_LOCATION_COLUMNS) {
+            if *value < 0.0 && *value >= -band {
+                *value = 0.0;
+            }
+        }
+    }
+    alpha
+}
+
 /// The response bases at a set of responses.
 struct ResponseRows {
     y: Array1<f64>,
@@ -93,10 +116,7 @@ impl<'a> CtnRows<'a> {
         offset: &'a Array1<f64>,
         rows: Range<usize>,
     ) -> Result<Self, PredictInputError> {
-        let chart = model
-            .transformation_chart
-            .as_ref()
-            .ok_or_else(|| missing("response chart"))?;
+        let chart = response_chart(model)?;
         let fit = model.unified().ok_or_else(|| missing("fit"))?;
         fit.require_posterior_mean("transformation-normal prediction")
             .map_err(invalid)?;
@@ -115,7 +135,7 @@ impl<'a> CtnRows<'a> {
         let covariate_rows = design.design.try_row_chunk(rows).map_err(invalid)?;
         Ok(Self {
             chart,
-            alpha: fast_abt(&covariate_rows, &coefficients),
+            alpha: coordinates(&covariate_rows, &coefficients),
             covariate_rows,
             offset,
         })
@@ -145,22 +165,15 @@ impl<'a> CtnRows<'a> {
     /// nodes are the support's own ends, where the affine tails start. The table
     /// holds `h`, not the clipped score: a clipped curve has no inverse.
     fn transform_table(&self) -> Result<CtnTransformTable, PredictInputError> {
-        let (y_lo, y_hi) = self.chart.support().map_err(invalid)?;
-        let grid = self.bases_at(Array1::from_shape_fn(GRID, |k| {
-            if k == GRID - 1 {
-                y_hi
-            } else {
-                y_lo + (y_hi - y_lo) * (k as f64) / ((GRID - 1) as f64)
-            }
-        }))?;
-        let mut h = Array2::<f64>::zeros((self.n(), GRID));
-        let mut h_prime = Array2::<f64>::zeros((self.n(), GRID));
+        let grid = self.bases_at(self.chart.grid().map_err(invalid)?)?;
+        let mut h = Array2::<f64>::zeros((self.n(), grid.y.len()));
+        let mut h_prime = Array2::<f64>::zeros(h.dim());
         h.axis_iter_mut(Axis(0))
             .into_par_iter()
             .zip(h_prime.axis_iter_mut(Axis(0)))
             .enumerate()
             .for_each(|(i, (mut h_row, mut slope_row))| {
-                for k in 0..GRID {
+                for k in 0..grid.y.len() {
                     let row = self.geometry(i, &grid, k);
                     h_row[k] = row.h;
                     slope_row[k] = row.h_prime;
@@ -435,7 +448,8 @@ pub(super) fn predict_input(
     let mut mean = Array1::<f64>::zeros(n);
     let mut correction = Array1::<f64>::zeros(n);
     let mut ladder = Array2::<f64>::zeros((n, 2 * TRANSFORMATION_NORMAL_BAND_Z_NODES));
-    let chunk = rows_for_target_bytes(LIBRARY_ROW_CHUNK_TARGET_BYTES, 2 * GRID);
+    let grid = response_chart(model)?.grid().map_err(invalid)?;
+    let chunk = rows_for_target_bytes(LIBRARY_ROW_CHUNK_TARGET_BYTES, 2 * grid.len());
     for start in (0..n).step_by(chunk) {
         let range = start..(start + chunk).min(n);
         let rows = CtnRows::new(model, design, &offset, range.clone())?;
@@ -532,6 +546,18 @@ pub fn build_transformation_normal_observed_scores(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ndarray::array;
+
+    #[test]
+    fn a_shape_coordinate_on_the_cone_to_the_solvers_tolerance_is_zero() {
+        // `‖ψ‖ = 5`, so the band is 5e-8.
+        let psi = array![[3.0, 4.0]];
+        let coefficients = array![[-1.0e-8, 0.0], [-1.0e-8, 0.0], [-2.0e-8, 0.0], [0.1, 0.0]];
+        let alpha = coordinates(&psi, &coefficients.view());
+        // The location is free, the third coordinate is outside the band.
+        assert_eq!((alpha[[0, 1]], alpha[[0, 3]]), (0.0, 3.0 * 0.1));
+        assert!((alpha[[0, 0]] + 3.0e-8).abs() < 1e-20 && (alpha[[0, 2]] + 6.0e-8).abs() < 1e-20);
+    }
 
     /// On an affine transformation `ĥ(t) = b + γt` with `s²(t) = ε(v₀ + 2ct + vt²)`.
     #[test]

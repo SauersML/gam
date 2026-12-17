@@ -1,9 +1,9 @@
 //! Survival marginal-slope family.
 //!
 //! A row's negative log-likelihood is a function of a few primaries: the closed or anchored rigid
-//! row program ([`slope_geometry`], [`row_derivatives`]) or the flexible one ([`timepoint_exact`]).
-//! [`row_composition`] composes it with the coefficients through the time wiggle's basis and the
-//! designs, and serves every derivative of the joint objective the solver reads; [`row_kernel`] is
+//! row program (`slope_geometry`, `row_derivatives`) or the flexible one (`timepoint_exact`).
+//! `row_composition` composes it with the coefficients through the time wiggle's basis and the
+//! designs, and serves every derivative of the joint objective the solver reads; `row_kernel` is
 //! the batched form of that map for the rigid frames without a wiggle. The other modules hold the
 //! term specification, the coefficient layout, the anchor of a declared latent law, feasibility, and
 //! the fit.
@@ -129,7 +129,6 @@ mod fit_problem;
 mod fit_search;
 mod frozen_time_limit;
 mod fit_setup;
-mod flex_sensitivity;
 #[cfg(test)]
 mod follow_up_domain_tests;
 mod generated_regressor;

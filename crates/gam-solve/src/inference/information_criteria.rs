@@ -322,13 +322,9 @@ pub fn information_criteria_from_parts(
 /// normalized log-likelihood.
 ///
 /// The correction is read from the RETAINED first-order pair
-/// ([`UnifiedFitResult::smoothing_correction_first_order`]), not the fit's
-/// primary `smoothing_correction()`: the optimizer's auto-selector escalates the
-/// primary pair to a cubature upgrade exactly when smoothing-parameter
-/// uncertainty is large enough to matter, and a cubature correction is a named
-/// approximation outside the exact channel. The first-order IFT correction on
-/// the identified outer-Hessian subspace is always computed before that decision
-/// and retained alongside any upgrade (#946).
+/// ([`UnifiedFitResult::smoothing_correction_first_order`]), the one the
+/// corrected degrees of freedom are derived for, and not from an average over
+/// the smoothing parameters (#946).
 pub fn information_criteria(
     fit: &UnifiedFitResult,
     log_likelihood: f64,

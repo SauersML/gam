@@ -1428,64 +1428,16 @@ pub struct RealizedCollectionGauge {
 /// inside it are then balanced against the term's own penalties by
 /// [`penalty_balanced_collection_chart`], because those coordinates are what
 /// every later penalty-rank decision is measured in.
-///
-/// With `has_center_values` ([`SmoothBasisSpec::has_center_values`]) the span is that of
-/// [`center_value_span_frame`].
 fn derive_smooth_collection_coefficient_transform(
     design_local: &DesignMatrix,
     arm: SmoothCollectionGaugeArm,
     block: ArrayView2<'_, f64>,
     block_is_owned: bool,
-    has_center_values: bool,
     active_penalties: &[ActivePenalty],
     termname: &str,
 ) -> Result<Array2<f64>, BasisError> {
-    let derived = if has_center_values {
-        center_value_span_frame(design_local, arm, block, active_penalties, termname)
-    } else {
-        derive_smooth_collection_span_frame(design_local, arm, block)
-    };
-    let frame = match derived {
-        Ok(frame) => frame,
-        // The design lies wholly inside a constraint block that other terms of
-        // the model carry, so it adds no function they do not already fit: every
-        // one of its coefficient directions is unidentified, and the realized
-        // block keeps none of them. This is the spectral frame's drop-the-null-
-        // directions rule at its extreme.
-        Err(BasisError::ConstraintNullspaceCollapsed { .. }) if block_is_owned => {
-            Array2::zeros((design_local.ncols(), 0))
-        }
-        Err(error) => return Err(error),
-    };
+    let frame = derive_smooth_collection_span_frame(design_local, arm, block, block_is_owned)?;
     penalty_balanced_collection_chart(design_local, block, frame, active_penalties, termname)
-}
-
-/// The orthonormal coefficient frame of a smooth whose coefficients are its values at the
-/// centers: all of them but the directions that neither the rows nor the curvature determine.
-///
-/// To leave a direction out because the rows do not see it would set the smooth to zero at those
-/// centers instead of continuing it as smoothly as it can. It would also fix the span at what the
-/// first range resolves, and take a share of the free affine functions along.
-fn center_value_span_frame(
-    design_local: &DesignMatrix,
-    arm: SmoothCollectionGaugeArm,
-    block: ArrayView2<'_, f64>,
-    active_penalties: &[ActivePenalty],
-    termname: &str,
-) -> Result<Array2<f64>, BasisError> {
-    use gam_linalg::faer_ndarray::fast_ab;
-    let start = match arm {
-        SmoothCollectionGaugeArm::Delete => {
-            crate::basis::constraint_nullspace_for_design(design_local, block)?
-        }
-        SmoothCollectionGaugeArm::Residualize | SmoothCollectionGaugeArm::Replayed => {
-            Array2::eye(design_local.ncols())
-        }
-    };
-    let curvature = active_penalties.iter().filter(|penalty| penalty.info.source.is_curvature());
-    let metric = balanced_collection_metric(design_local, block, &start, curvature, termname)?;
-    let kept = crate::basis::positive_spectral_frame_from_gram(&metric)?;
-    Ok(fast_ab(&start, &kept))
 }
 
 /// The orthonormal coefficient frame of the span a collection arm keeps.
@@ -1493,8 +1445,9 @@ fn derive_smooth_collection_span_frame(
     design_local: &DesignMatrix,
     arm: SmoothCollectionGaugeArm,
     block: ArrayView2<'_, f64>,
+    block_is_owned: bool,
 ) -> Result<Array2<f64>, BasisError> {
-    match arm {
+    let derived = match arm {
         SmoothCollectionGaugeArm::Delete => {
             orthogonality_transform_for_design(design_local, block, None)
         }
@@ -1517,6 +1470,18 @@ fn derive_smooth_collection_span_frame(
                  deriving a span frame for it would re-decide the construction the fit froze"
             )
         }
+    };
+    match derived {
+        Ok(transform) => Ok(transform),
+        // The design lies wholly inside a constraint block that other terms of
+        // the model carry, so it adds no function they do not already fit: every
+        // one of its coefficient directions is unidentified, and the realized
+        // block keeps none of them. This is the spectral frame's drop-the-null-
+        // directions rule at its extreme.
+        Err(BasisError::ConstraintNullspaceCollapsed { .. }) if block_is_owned => {
+            Ok(Array2::zeros((design_local.ncols(), 0)))
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -1564,39 +1529,11 @@ fn penalty_balanced_collection_chart(
     active_penalties: &[ActivePenalty],
     termname: &str,
 ) -> Result<Array2<f64>, BasisError> {
-    use gam_linalg::faer_ndarray::{FaerEigh, fast_ab};
+    use gam_linalg::faer_ndarray::{FaerEigh, fast_ab, fast_atb};
+    let p = design_local.ncols();
     if frame.ncols() == 0 || active_penalties.is_empty() {
         return Ok(frame);
     }
-    let metric =
-        balanced_collection_metric(design_local, block, &frame, active_penalties, termname)?;
-    let (eigenvalues, eigenvectors) =
-        FaerEigh::eigh(&metric, faer::Side::Lower).map_err(BasisError::LinalgError)?;
-    // The arm kept a direction only where `FᵀGF` or a penalty in `M` is above the rank
-    // tolerance, so a non-positive eigenvalue here means the inputs are not what they claim.
-    if let Some(bad) = eigenvalues.iter().find(|value| !(value.is_finite() && **value > 0.0)) {
-        crate::bail_invalid_basis!(
-            "collection chart for term '{termname}': the balanced metric on the kept span has eigenvalue {bad:e}"
-        );
-    }
-    let mut balance = eigenvectors;
-    for (mut column, &value) in balance.columns_mut().into_iter().zip(eigenvalues.iter()) {
-        column /= value.sqrt();
-    }
-    Ok(fast_ab(&frame, &balance))
-}
-
-/// `M` of [`penalty_balanced_collection_chart`]: the design's energy on `frame`, orthogonal to
-/// `block`, plus each penalty at the same size.
-fn balanced_collection_metric<'a>(
-    design_local: &DesignMatrix,
-    block: ArrayView2<'_, f64>,
-    frame: &Array2<f64>,
-    penalties: impl IntoIterator<Item = &'a ActivePenalty>,
-    termname: &str,
-) -> Result<Array2<f64>, BasisError> {
-    use gam_linalg::faer_ndarray::{FaerEigh, fast_ab, fast_atb};
-    let p = design_local.ncols();
     let top_eigenvalue = |matrix: &Array2<f64>| -> Result<f64, BasisError> {
         let (eigenvalues, _) =
             FaerEigh::eigh(matrix, faer::Side::Lower).map_err(BasisError::LinalgError)?;
@@ -1604,7 +1541,7 @@ fn balanced_collection_metric<'a>(
     };
     let symmetrized = |matrix: Array2<f64>| (&matrix + &matrix.t()) * 0.5;
     let mut penalty_sum = Array2::<f64>::zeros((frame.ncols(), frame.ncols()));
-    for penalty in penalties {
+    for penalty in active_penalties {
         if penalty.matrix.dim() != (p, p) {
             gam_problem::bail_dim_basis!(
                 "collection chart for term '{termname}': a penalty is {}x{} but the design has {p} columns",
@@ -1612,7 +1549,7 @@ fn balanced_collection_metric<'a>(
                 penalty.matrix.ncols()
             );
         }
-        let restricted = symmetrized(fast_atb(frame, &fast_ab(&penalty.matrix, frame)));
+        let restricted = symmetrized(fast_atb(&frame, &fast_ab(&penalty.matrix, &frame)));
         let norm = top_eigenvalue(&restricted)?;
         if !norm.is_finite() {
             crate::bail_invalid_basis!(
@@ -1632,7 +1569,7 @@ fn balanced_collection_metric<'a>(
             penalty_sum.scaled_add(1.0 / norm, &restricted);
         }
     }
-    let realized = apply_smooth_transform_to_design(design_local.clone(), frame, termname)?;
+    let realized = apply_smooth_transform_to_design(design_local.clone(), &frame, termname)?;
     let projector = crate::basis::FixedRowSpaceProjector::from_constraint_block(block)?;
     let row_space_correction = projector.row_space_correction(&realized, termname)?;
     let realized =
@@ -1647,7 +1584,21 @@ fn balanced_collection_metric<'a>(
     }
     let gram = symmetrized(gram);
     let design_scale = top_eigenvalue(&gram)?;
-    Ok(gram + &(penalty_sum * design_scale))
+    let metric = &gram + &(penalty_sum * design_scale);
+    let (eigenvalues, eigenvectors) =
+        FaerEigh::eigh(&metric, faer::Side::Lower).map_err(BasisError::LinalgError)?;
+    // `M ⪰ FᵀGF`, which the arm kept strictly above its rank tolerance, so a
+    // non-positive eigenvalue here means the inputs are not what they claim.
+    if let Some(bad) = eigenvalues.iter().find(|value| !(value.is_finite() && **value > 0.0)) {
+        crate::bail_invalid_basis!(
+            "collection chart for term '{termname}': the balanced metric on the kept span has eigenvalue {bad:e}"
+        );
+    }
+    let mut balance = eigenvectors;
+    for (mut column, &value) in balance.columns_mut().into_iter().zip(eigenvalues.iter()) {
+        column /= value.sqrt();
+    }
+    Ok(fast_ab(&frame, &balance))
 }
 
 /// Put a freshly built TERM-LOCAL design into a collection's FROZEN gauge.
@@ -1752,6 +1703,10 @@ pub struct CollectionGaugedTerm {
     pub dropped_penalties: Vec<DroppedPenaltyInfo>,
     pub linear_constraints_local: Option<gam_problem::LinearInequalityConstraints>,
     pub parametric_residualization: Option<ParametricResidualizationChart>,
+    /// The chart of the local build itself, for the gauge's
+    /// [`SmoothCollectionGauge::local_identifiability_transform`]: a measure-jet chart moves
+    /// with the range.
+    pub local_identifiability_transform: Option<Array2<f64>>,
 }
 
 /// Put a TERM-LOCAL rebuild back into the gauge its collection decided (#2747).
@@ -1797,6 +1752,7 @@ pub fn place_term_in_collection_gauge(
         }
         None => realized.coefficient_transform.clone(),
     };
+    let local_identifiability_transform = basis_local_identifiability_transform(metadata);
     let metadata = with_identifiability_transform(metadata, Some(&realized_transform))?;
     let (active_penalties, dropped_penalties) = penalties_in_collection_chart(
         active_penalties,
@@ -1826,6 +1782,7 @@ pub fn place_term_in_collection_gauge(
         dropped_penalties,
         linear_constraints_local,
         parametric_residualization,
+        local_identifiability_transform,
     })
 }
 
@@ -2410,7 +2367,6 @@ fn apply_global_smooth_identifiability(
                     SmoothCollectionGaugeArm::Delete,
                     block.view(),
                     delete_block_is_owned,
-                    termspec.basis.has_center_values(),
                     &term.active_penalties,
                     &term.name,
                 )?,
@@ -2421,7 +2377,6 @@ fn apply_global_smooth_identifiability(
                     SmoothCollectionGaugeArm::Residualize,
                     block.view(),
                     factor_by_level,
-                    termspec.basis.has_center_values(),
                     &term.active_penalties,
                     &term.name,
                 )?,

@@ -53,6 +53,7 @@ Terms and links are in the [formula](formulas.md). For a link, add
 | `--baseline-target NAME` | Parametric baseline hazard. |
 | `--slope-formula TERMS`, `--z-column COLUMN` | A [marginal-slope model](marginal-slope.md). |
 | `--frailty-kind NAME`, `--frailty-sd VALUE` | Unobserved differences between people. |
+| `--response-geometry NAME`, `--response-columns A,B,C` | A [response on a manifold](response-geometry.md). |
 
 ```bash
 gam fit train.csv 'case ~ s(age) + link(type=probit)' --family binomial --out case.gam
