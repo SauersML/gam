@@ -5,7 +5,6 @@ use gam_linalg::faer_ndarray::{
 };
 use gam_linalg::gram_schmidt::ReorthogonalizedRowBasis;
 use gam_linalg::decompose::pseudo_inverse_solve;
-use gam_linalg::matrix::symmetrize_in_place;
 use gam_linalg::roundoff::resolved_singular_count;
 use gam_linalg::utils::array_is_finite;
 use gam_math::sparse_grid::CompensatedSum;
@@ -1020,107 +1019,73 @@ fn compensated_active_residual(
     })
 }
 
-/// `A⁺ rhs = V_r Σ_r⁻¹ U_rᵀ rhs` for `A = U Σ Vᵀ`.
-fn minimum_norm_from_svd(
-    u: ArrayView2<'_, f64>,
-    singular: &Array1<f64>,
-    vt: ArrayView2<'_, f64>,
-    rank: usize,
-    rhs: &Array1<f64>,
-) -> Array1<f64> {
-    let mut solution = Array1::<f64>::zeros(vt.ncols());
-    for index in 0..rank {
-        let coefficient = u.column(index).dot(rhs) / singular[index];
-        solution.scaled_add(coefficient, &vt.row(index));
-    }
-    solution
-}
-
-/// Solve the equality-constrained strictly-convex quadratic
+/// The minimizer of `½βᵀHβ − rhsᵀβ` on the face `Aβ = b`, for `H = LLᵀ`, and the multipliers of
+/// `Hβ − rhs = Aᵀμ`.
 ///
-/// `min_d 1/2 d' H d + g' d  subject to A d = r`
+/// In `y = Lᵀβ` it is the point of the face nearest to `f = L⁻¹rhs`. With the whitened rows
+/// `L⁻¹Aᵀ = QR` this is `y = QR⁻ᵀb + (I − QQᵀ)f`, and `μ = R⁻¹(R⁻ᵀb − Qᵀf)`. A row that depends on
+/// the rows before it adds nothing to the face and has the multiplier 0.
 ///
-/// in an orthonormal null-space coordinate system, and return `d` with the multipliers of
-/// `H d + g + A' λ = 0`.
-///
-/// The bordered matrix `[H A'; A 0]` would mix the scale of a stiff metric with unit active
-/// rows in one indefinite factor. Here one thin SVD of the unit rows gives the minimum-norm
-/// point on the face, the rank, and the row space whose orthonormal complement `Z` carries the
-/// positive-definite problem `(Z' H Z) z = -Z' (g + H d_p)`. Dependent rows are one face at the
-/// SVD's rank, and an inconsistent right-hand side fails the equality certificate.
-fn solve_kkt_direction(
-    hessian: &Array2<f64>,
-    gradient: &Array1<f64>,
-    active_a: &Array2<f64>,
-    active_residual: &Array1<f64>,
+/// The dual walk works with the same factor, so its last face gives its own end point again.
+/// `ZᵀHZ` on the null space of `A` would round at `ε‖H‖`, which on a stiff `H` reaches the
+/// softest curvature (#4567).
+fn solve_on_face(
+    lower: ArrayView2<'_, f64>,
+    whitened_rhs: &Array1<f64>,
+    face: &LinearInequalityConstraints,
 ) -> Result<(Array1<f64>, Array1<f64>), EstimationError> {
-    let p = hessian.nrows();
-    let m = active_a.nrows();
-    if hessian.ncols() != p
-        || gradient.len() != p
-        || active_a.ncols() != p
-        || active_residual.len() != m
-    {
-        crate::bail_invalid_estim!("null-space constrained solve dimension mismatch");
-    }
-    let row_norms = Array1::from(row_norms(active_a));
-    if let Some(row) = row_norms.iter().position(|norm| !(norm.is_finite() && *norm > 0.0)) {
-        crate::bail_invalid_estim!("active equality row {row} has invalid norm {}", row_norms[row]);
-    }
-    let scaled_a = active_a / &row_norms.view().insert_axis(Axis(1));
-    let scaled_rhs = active_residual / &row_norms;
-
-    let Ok((Some(u), singular, Some(vt))) = scaled_a.svd(true, true) else {
-        crate::bail_invalid_estim!("null-space constrained quadratic active-equation SVD failed");
-    };
-    let rank = resolved_singular_count(&singular, m, p, 0.0);
-    let Some(null_basis) = null_space_complement(&vt, rank) else {
-        crate::bail_invalid_estim!("null-space constrained quadratic has no orthonormal null basis");
-    };
-    let onto_face = |affine_residual: &Array1<f64>| {
-        minimum_norm_from_svd(u.view(), &singular, vt.view(), rank, affine_residual)
+    use gam_linalg::triangular::{
+        back_substitution_lower_transpose, forward_substitution_lower_vector,
     };
 
-    let mut direction = onto_face(&scaled_rhs);
-    direction += &onto_face(&compensated_active_residual(&scaled_a, &scaled_rhs, &direction));
-    if null_basis.ncols() > 0 {
-        let mut reduced_hessian = null_basis.t().dot(hessian).dot(&null_basis);
-        symmetrize_in_place(&mut reduced_hessian);
-        let reduced_rhs = -null_basis.t().dot(&(gradient + &hessian.dot(&direction)));
-        let factor = reduced_hessian
-            .cholesky(Side::Lower)
-            .map_err(EstimationError::LinearSystemSolveFailed)?;
-        let mut reduced_solution = factor.solvevec(&reduced_rhs);
-        // One step of iterative refinement: this solve alone makes the endpoint
-        // stationary along its face, which an ill-conditioned `Z' H Z` spoils (#2592).
-        reduced_solution +=
-            &factor.solvevec(&(&reduced_rhs - &reduced_hessian.dot(&reduced_solution)));
-        direction += &null_basis.dot(&reduced_solution);
+    let mut basis = ReorthogonalizedRowBasis::new();
+    let held: Vec<usize> = (0..face.a.nrows())
+        .filter(|&row| {
+            basis.admit(forward_substitution_lower_vector(lower, face.a.row(row)).view())
+        })
+        .collect();
+    let r = basis.triangular_factor();
+    // `R⁻ᵀ` of the held entries: the coordinates in `Q` of the shortest `y` with these row values.
+    let coordinates = |values: &Array1<f64>| {
+        forward_substitution_lower_vector(r.t(), &values.select(Axis(0), &held))
+    };
+    let add = |y: &mut Array1<f64>, coordinates: &Array1<f64>| {
+        for (direction, &coordinate) in basis.directions().iter().zip(coordinates) {
+            y.scaled_add(coordinate, direction);
+        }
+    };
+
+    let target = coordinates(&face.b);
+    let mut free = whitened_rhs.clone();
+    let mut along = Array1::<f64>::zeros(held.len());
+    for _ in 0..2 {
+        for (direction, along) in basis.directions().iter().zip(along.iter_mut()) {
+            let part = direction.dot(&free);
+            free.scaled_add(-part, direction);
+            *along += part;
+        }
+    }
+    add(&mut free, &target);
+    let mut beta = back_substitution_lower_transpose(lower, &free);
+    // `L⁻ᵀ` carries its own rounding into the rows. What is missing on them is small, and so is
+    // the error of adding it.
+    for _ in 0..2 {
+        let mut missing = Array1::<f64>::zeros(beta.len());
+        add(&mut missing, &coordinates(&compensated_active_residual(&face.a, &face.b, &beta)));
+        beta += &back_substitution_lower_transpose(lower, &missing);
     }
 
-    let mut certificate = certify_active_equalities(&scaled_a, &scaled_rhs, &direction);
-    if !certificate.is_certified() {
-        direction += &onto_face(&compensated_active_residual(&scaled_a, &scaled_rhs, &direction));
-        certificate = certify_active_equalities(&scaled_a, &scaled_rhs, &direction);
+    let mut multipliers = Array1::<f64>::zeros(face.a.nrows());
+    let Some(solved) = upper_triangular_back_substitution(&r, &(target - along)) else {
+        crate::bail_invalid_estim!("the multipliers of a {}-row face are not finite", held.len());
+    };
+    for (&row, &value) in held.iter().zip(&solved) {
+        multipliers[row] = value;
     }
-    if !certificate.is_certified() {
-        return Err(EstimationError::ParameterConstraintViolation(format!(
-            "null-space active equality is unresolved after affine correction \
-             (active_row={}, residual={:.3e}, roundoff_bound={:.3e})",
-            certificate.worst_row, certificate.residual, certificate.allowed,
-        )));
+    if !(array_is_finite(&beta) && array_is_finite(&multipliers)) {
+        crate::bail_invalid_estim!("the minimizer on a {}-row face is not finite", held.len());
     }
-
-    // `Aᵀ = V Σ Uᵀ`, so the multipliers are the same solve with the factors swapped.
-    let stationarity_rhs = -(gradient + &hessian.dot(&direction));
-    let multiplier =
-        minimum_norm_from_svd(vt.t(), &singular, u.t(), rank, &stationarity_rhs) / &row_norms;
-    if !array_is_finite(&multiplier) {
-        crate::bail_invalid_estim!(
-            "null-space constrained quadratic multiplier recovery is non-finite"
-        );
-    }
-    Ok((direction, multiplier))
+    Ok((beta, multipliers))
 }
 
 /// Positions of the rows that each add a direction to the rows before them.
@@ -1604,7 +1569,7 @@ pub fn project_point_onto_constraint_set_in_metric(
     solve_quadratic_with_constraint_set(&hessian, &rhs, point, set, warm_active_set)
 }
 
-/// Re-derive the face's minimizer in the original metric, releasing rows whose
+/// Re-derive the face's minimizer without the drift of the walk's steps, releasing rows whose
 /// multiplier comes out negative.
 ///
 /// The dual walk hands over nonnegative multipliers, so a negative one is the
@@ -1613,8 +1578,8 @@ pub fn project_point_onto_constraint_set_in_metric(
 /// without end: a row in `released` is therefore kept, and the caller's
 /// certificate judges its multiplier at the gradient's scale.
 fn refine_operator_metric_face(
-    hessian: &Array2<f64>,
-    rhs: &Array1<f64>,
+    lower: ArrayView2<'_, f64>,
+    whitened_rhs: &Array1<f64>,
     unconstrained: &Array1<f64>,
     ops: &ConstraintSetOps<'_>,
     active: &mut Vec<usize>,
@@ -1626,18 +1591,8 @@ fn refine_operator_metric_face(
         if active.is_empty() {
             return Ok((unconstrained.clone(), Array1::zeros(0)));
         }
-        let rows = ops.gather_unit_rows(active)?;
-        // Solve for the absolute endpoint, not a correction to the free point: the correction
-        // is often the negation of an O(1) free point while the endpoint is O(eps), and forming
-        // the sum would lose the endpoint's digits to cancellation. The quadratic is
-        //
-        //     1/2 beta' H beta - rhs' beta,
-        //
-        // solved directly with `A beta = b`.
-        let objective_gradient = -rhs;
-        let (candidate, system_multipliers) =
-            solve_kkt_direction(hessian, &objective_gradient, &rows.a, &rows.b)?;
-        let refined_multipliers = -system_multipliers;
+        let (candidate, refined_multipliers) =
+            solve_on_face(lower, whitened_rhs, &ops.gather_unit_rows(active)?)?;
         let leaving_position = refined_multipliers
             .iter()
             .enumerate()
@@ -1951,6 +1906,7 @@ fn solve_operator_metric_projection_dual_active_set(
     let p = unconstrained.len();
     let m = ops.nrows();
     let lower = factor.lower_triangular();
+    let whitened_rhs = forward_substitution_lower_vector(lower.view(), rhs);
 
     let mut beta = unconstrained.clone();
     let mut active = Vec::<usize>::new();
@@ -2180,16 +2136,15 @@ fn solve_operator_metric_projection_dual_active_set(
         }
 
         // Terminal conditioning. Every dual step preserved `Nβ = b_N` in exact
-        // arithmetic, so re-deriving the endpoint from the face's KKT system in
-        // the ORIGINAL metric changes nothing mathematically — it removes only
-        // the drift accumulated along the step path, which is exactly what an
-        // absolute feasibility certificate stated in un-whitened row units
+        // arithmetic, so solving the face once more changes nothing mathematically —
+        // it removes only the drift accumulated along the step path, which is exactly
+        // what an absolute feasibility certificate stated in un-whitened row units
         // measures. The refinement also releases any multiplier that
         // conditioning pushed materially negative; a release re-enters the dual
         // iteration from the conditioned face rather than being certified.
         let refined = refine_operator_metric_face(
-            hessian,
-            rhs,
+            lower.view(),
+            &whitened_rhs,
             unconstrained,
             ops,
             &mut active,
@@ -2200,7 +2155,7 @@ fn solve_operator_metric_projection_dual_active_set(
         if transitions > max_transitions {
             return Err(EstimationError::ParameterConstraintViolation(format!(
                 "operator metric projection reached its bounded-work limit of \
-                 {max_transitions} active-set transitions during original-metric face \
+                 {max_transitions} active-set transitions during face \
                  conditioning with {} active rows",
                 active.len(),
             )));
@@ -3083,7 +3038,7 @@ mod tests {
         project_stationarity_residual_on_constraint_cone,
         project_stationarity_residual_on_constraint_set,
         scaled_constraint_slack,
-        scan_operator_violations, solve_kkt_direction,
+        scan_operator_violations, solve_on_face,
         solve_newton_direction_with_linear_constraints, solve_quadratic_with_constraint_set,
         solve_quadratic_with_linear_constraints,
     };
@@ -3232,19 +3187,32 @@ mod tests {
         assert_eq!(certificate.worst_row, 0);
     }
 
+    fn on_face(
+        hessian: &Array2<f64>,
+        rhs: &Array1<f64>,
+        a: &Array2<f64>,
+        b: &Array1<f64>,
+    ) -> (Array1<f64>, Array1<f64>) {
+        let lower = hessian
+            .cholesky(faer::Side::Lower)
+            .expect("a definite metric")
+            .lower_triangular();
+        let whitened_rhs = gam_linalg::triangular::forward_substitution_lower_vector(&lower, rhs);
+        let face = LinearInequalityConstraints::new(a.clone(), b.clone()).expect("a face");
+        solve_on_face(lower.view(), &whitened_rhs, &face).expect("the minimizer on the face")
+    }
+
     #[test]
-    fn stiff_null_space_solve_returns_roundoff_resolved_active_equality() {
+    fn stiff_face_solve_returns_roundoff_resolved_active_equality() {
         // A strongly anisotropic SPD metric coupled to an oblique equality.
         // Normwise backward stability against the 1e16 Hessian entry alone is
         // insufficient: the active equality itself must resolve to its
         // length-p dot-product floor.
         let hessian = array![[1.0e16, 1.0e8], [1.0e8, 2.0]];
-        let gradient = array![1.0e8, -3.0];
+        let rhs = array![-1.0e8, 3.0];
         let active_a = array![[0.6, 0.8]];
         let active_residual = array![1.0e-4];
-        let (direction, multiplier) =
-            solve_kkt_direction(&hessian, &gradient, &active_a, &active_residual)
-                .expect("stiff null-space constrained solve");
+        let (direction, multiplier) = on_face(&hessian, &rhs, &active_a, &active_residual);
 
         let certificate = certify_active_equalities(&active_a, &active_residual, &direction);
         assert!(
@@ -3256,18 +3224,38 @@ mod tests {
         assert!(multiplier.iter().all(|value| value.is_finite()));
     }
 
+    /// `½(10¹⁴x² + y² + z²) + y + 3z` on `x + y + z ≥ 0` has its minimum at `y = 1`, `z = −1` and
+    /// `x = 2·10⁻¹⁴`, each up to `10⁻¹⁴`. An orthonormal basis of the face mixes `x` into `y` and
+    /// `z`, and `10¹⁴` rounds away their digits (#4567).
     #[test]
-    fn dependent_active_equalities_share_one_null_space() {
-        // Two scaled copies of one equality describe one geometric face. The
-        // SVD must retain that rank-one row space, optimize in its orthogonal
-        // complement, and return a direction satisfying both original rows.
+    fn stiff_projection_keeps_the_soft_directions_4567() {
+        let hessian = array![[1.0e14, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let rhs = array![0.0, -1.0, -3.0];
+        let half_space = LinearInequalityConstraints::new(array![[1.0, 1.0, 1.0]], array![0.0])
+            .expect("one half-space");
+        let (point, face) = solve_quadratic_with_linear_constraints(
+            &hessian,
+            &rhs,
+            &Array1::zeros(3),
+            &half_space,
+            None,
+        )
+        .expect("the projection onto one half-space");
+        assert_eq!(face, vec![0]);
+        assert_relative_eq!(point[1], 1.0, epsilon = 1e-12);
+        assert_relative_eq!(point[2], -1.0, epsilon = 1e-12);
+        assert!(point.sum().abs() <= 1e-14, "the end point left its face: {point:?}");
+    }
+
+    #[test]
+    fn dependent_active_equalities_are_one_face() {
+        // Two scaled copies of one equality describe one geometric face, and its
+        // minimizer satisfies both rows.
         let hessian = array![[1.0e12, 0.0, 0.0], [0.0, 3.0, 0.5], [0.0, 0.5, 2.0],];
-        let gradient = array![2.0e5, -4.0, 1.0];
+        let rhs = array![-2.0e5, 4.0, -1.0];
         let active_a = array![[1.0, 2.0, 0.0], [2.0, 4.0, 0.0]];
         let active_residual = array![1.0e-4, 2.0e-4];
-        let (direction, multiplier) =
-            solve_kkt_direction(&hessian, &gradient, &active_a, &active_residual)
-                .expect("rank-deficient active face must have one certified null space");
+        let (direction, multiplier) = on_face(&hessian, &rhs, &active_a, &active_residual);
 
         let residual = &active_a.dot(&direction) - &active_residual;
         assert!(
@@ -4331,10 +4319,7 @@ mod tests {
             constraints.b.select(ndarray::Axis(0), &[1, 2]),
         )
         .expect("true active face");
-        let (_, system_multipliers) =
-            solve_kkt_direction(&hessian, &gradient, &active_rows.a, &Array1::zeros(2))
-                .expect("true-face multiplier reconstruction");
-        let multipliers = -system_multipliers;
+        let (_, multipliers) = on_face(&hessian, &rhs, &active_rows.a, &active_rows.b);
         assert_relative_eq!(multipliers[0], 2.0, epsilon = 1e-13);
         assert_relative_eq!(multipliers[1], 3.0, epsilon = 1e-13);
         assert!(
