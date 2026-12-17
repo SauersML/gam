@@ -8,9 +8,8 @@
 //! What lives here is exactly the **family ↔ solver contract**: the matrix-free
 //! [`HessianOperator`] trait that families implement, the [`OuterEval`] result
 //! they return, the [`EfsEval`] step bundle, and the capability enums
-//! ([`Derivative`], [`DeclaredHessianForm`], [`HessianMaterialization`]) plus
-//! GAM-specific outer-strategy errors ([`OuterStrategyError`]). The generic
-//! Hessian contract and payload are owned by `opt` and re-exported here.
+//! ([`Derivative`], [`DeclaredHessianForm`], [`HessianMaterialization`]). The
+//! generic Hessian contract and payload are owned by `opt` and re-exported here.
 //!
 //! What does *not* live here is the solver's *use* of the contract — the outer
 //! runner, ARC/trust-region planning, seeding, caching, barrier configuration,
@@ -30,23 +29,6 @@ pub enum OuterEvalOrder {
     ValueAndGradient,
     /// Compute value, gradient, and analytic Hessian when available.
     ValueGradientHessian,
-}
-
-/// Typed error for the outer-strategy Hessian-operator surface.
-///
-/// All construction sites inside `outer_strategy` build one of these variants
-/// instead of an ad-hoc `String`; the historical `Result<_, String>` boundary
-/// at the family/solver boundary.
-#[derive(Debug, Clone)]
-pub enum OuterStrategyError {
-    /// Shape / dimension violation of a rho-block additive Hessian update.
-    RhoBlockShape { reason: String },
-}
-
-gam_linalg::impl_reason_error_boilerplate! {
-    OuterStrategyError {
-        RhoBlockShape,
-    }
 }
 
 /// Whether an analytic derivative is available for a given order.
