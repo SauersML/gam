@@ -276,31 +276,53 @@ fn mean_rows(what: &str, fit: &FitResult) -> Vec<SmoothTermSummary> {
     smooth_term_summary_rows(design, fit, SummaryBlockOffset::default())
 }
 
-/// `s(x2)` in the mean of a location-scale fit. The observed curvature of mean and log σ need not
-/// be a covariance without its penalties; the expected information of the mean always is one.
+/// The p-value of `s(x2)`, which has no effect, in the mean or in the noise of a location-scale fit.
+fn location_scale_null_p_value(in_noise: bool, rep: u64) -> f64 {
+    let what = format!("gaussian with noise formula, {rep}");
+    let mut rng = StdRng::seed_from_u64(0x5A17_3051_0000 + 7_000_000 + rep);
+    let rows: Vec<[f64; 3]> = (0..200)
+        .map(|_| {
+            let (x1, x2) = (unit(&mut rng), unit(&mut rng));
+            [x1, x2, (TAU * x1).sin() + normal(0.3 * x1.exp(), &mut rng)]
+        })
+        .collect();
+    let (mean, noise) =
+        if in_noise { ("y ~ s(x1)", "s(x1) + s(x2)") } else { ("y ~ s(x1) + s(x2)", "s(x1)") };
+    let config = FitConfig { noise_formula: Some(noise.to_string()), ..config("gaussian") };
+    let data = columns(["x1", "x2", "y"], &rows);
+    let fit = match fit_from_formula(mean, &data, &config) {
+        Ok(FitResult::GaussianLocationScale(fit)) => fit.fit,
+        Ok(_) => panic!("{what}: not the location-scale fit"),
+        Err(error) => panic!("{what}: {error:?}"),
+    };
+    let (design, offset) = if in_noise {
+        let offset = SummaryBlockOffset {
+            coefficients: fit.mean_design.design.ncols(),
+            penalties: fit.mean_design.penalties.len(),
+        };
+        (&fit.noise_design, offset)
+    } else {
+        (&fit.mean_design, SummaryBlockOffset::default())
+    };
+    let rows = smooth_term_summary_rows(design, &fit.fit, offset);
+    let row = rows.iter().find(|row| row.name.contains("x2")).expect("row of the null term");
+    let reason = row.pvalue_unavailable.map(|reason| reason.label());
+    let p = row.pvalue.unwrap_or_else(|| panic!("{what}: no p-value, {reason:?}"));
+    assert_probability(&what, p)
+}
+
+/// The observed curvature of mean and log σ need not be a covariance without its penalties; the
+/// expected information of the mean always is one.
 #[test]
 fn gaussian_location_scale_null_smooth_size_is_within_monte_carlo_error() {
-    let p_value = |rep: u64| {
-        let what = format!("gaussian with noise formula, {rep}");
-        let mut rng = StdRng::seed_from_u64(0x5A17_3051_0000 + 7_000_000 + rep);
-        let rows: Vec<[f64; 3]> = (0..200)
-            .map(|_| {
-                let (x1, x2) = (unit(&mut rng), unit(&mut rng));
-                [x1, x2, (TAU * x1).sin() + normal(0.3 * x1.exp(), &mut rng)]
-            })
-            .collect();
-        let config = FitConfig { noise_formula: Some("s(x1)".to_string()), ..config("gaussian") };
-        let data = columns(["x1", "x2", "y"], &rows);
-        let fit = fit_from_formula("y ~ s(x1) + s(x2)", &data, &config)
-            .unwrap_or_else(|error| panic!("{what}: {error:?}"));
-        assert!(matches!(fit, FitResult::GaussianLocationScale(_)), "{what}");
-        let rows = mean_rows(&what, &fit);
-        let row = rows.iter().find(|row| row.name.contains("x2")).expect("row of the null term");
-        let reason = row.pvalue_unavailable.map(|reason| reason.label());
-        let p = row.pvalue.unwrap_or_else(|| panic!("{what}: no p-value, {reason:?}"));
-        assert_probability(&what, p)
-    };
-    assert_uniform("gaussian with noise formula", &replicate(400, p_value), 0.001);
+    let p_values = replicate(400, |rep| location_scale_null_p_value(false, rep));
+    assert_uniform("gaussian with noise formula", &p_values, 0.001);
+}
+
+#[test]
+fn gaussian_null_smooth_of_the_noise_size_is_within_monte_carlo_error() {
+    let p_values = replicate(400, |rep| location_scale_null_p_value(true, rep));
+    assert_uniform("noise formula", &p_values, 0.001);
 }
 
 /// A group effect in `y ~ s(x1) + group(g)`. No effect puts its variance on the
