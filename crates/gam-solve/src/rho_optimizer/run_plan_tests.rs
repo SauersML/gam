@@ -906,10 +906,13 @@ fn wrong_rail_pullback_recovers_gradient_only_objective_2392() {
         .result
         .wrong_rail_reseed
         .expect("first-order clean-tail evidence must publish an inward pull-back");
-    // The reseed is the lowest state of the walk inward, which may lie past the minimum.
+    // The reseed is the first state of the walk inward that is lower and has a slope a search
+    // can follow. The recovery below goes on from there to the minimum.
     assert!(
-        reseed[0] < 29.9 && cost(&reseed) < 0.1 * cost(&array![RHO_STAR]),
-        "the reseed must leave the rail for a state near the minimum: {reseed:?}",
+        reseed[0] < 29.9
+            && cost(&reseed) < cost(&array![29.9])
+            && eval(&reseed).gradient[0] > 1.0e-3,
+        "the reseed must leave the rail for a lower state with a slope: {reseed:?}",
     );
 
     // Exercise the actual outer optimizer from the published checkpoint. This

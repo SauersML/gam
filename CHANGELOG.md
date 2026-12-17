@@ -736,6 +736,8 @@
   again; it found nothing lower there. A default basis is enlarged only from a fit whose
   certificate bounds its error, and more fits have that bound now: `y ~ s(x)` on 100,000 rows took
   4 and 45 s instead of 1 (one run each), with an RMSE of 0.013 and 0.009 instead of 0.073 and 0.071.
+  Simulated time-to-event fits took up to 2.4 times as long with an earlier version. The certificate
+  now stops following the criterion as soon as a slope shows, which saves 8 to 39 % of that time.
 
 - **A default smooth grows also when a smoothing parameter runs to its limit.** The basis of a
   default smooth grows while the criterion certifies that a larger one is better. A fit whose

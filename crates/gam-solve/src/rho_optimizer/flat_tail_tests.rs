@@ -93,13 +93,22 @@ fn search(
     })
 }
 
-/// One look at the tails of `start`, on 100,000 rows: the lowest state of the walk and how far
-/// it lies below `start`, or `None` where the walk finds no lower one.
+/// One look at the tails of `start`, on 100,000 rows: the lower state the walk ends at and how
+/// far it lies below `start`, or `None` where the walk finds no lower one.
 fn one_look(
     contrasts: Vec<(f64, f64)>,
     start: Array1<f64>,
     refuses: Option<fn(&Array1<f64>) -> bool>,
 ) -> Option<(Array1<f64>, f64)> {
+    one_look_counted(contrasts, start, refuses).0
+}
+
+/// [`one_look`] with the number of its evaluations, the one at `start` included.
+fn one_look_counted(
+    contrasts: Vec<(f64, f64)>,
+    start: Array1<f64>,
+    refuses: Option<fn(&Array1<f64>) -> bool>,
+) -> (Option<(Array1<f64>, f64)>, usize) {
     on_contrasts(contrasts, 100_000, start.clone(), refuses, |problem, obj| {
         let at_start = obj
             .eval_with_order(&start, OuterEvalOrder::ValueGradientHessian)
@@ -113,7 +122,6 @@ fn one_look(
             FlatTail::Settled | FlatTail::Minimum => None,
         }
     })
-    .0
 }
 
 /// From a reset state this criterion prices no derivatives before its value, like an inner solve
@@ -246,15 +254,22 @@ fn a_level_tail_the_criterion_rises_from_stays_an_optimum() {
 /// Two coordinates on their tails at once. The first gains `6·10⁻⁵` by going on outwards (its
 /// contrast is within its noise), more than the criterion resolves (`4·10⁻⁵`), and all of it
 /// in the first trial. The second falls by 2000, but shows nothing for the first fifteen
-/// e-folds. One look has to find the large fall: the small gain must not end it.
+/// e-folds. One look has to go on to where the second one's slope shows, and the search from
+/// there has to reach its minimum: the small gain must end neither.
 #[test]
 fn a_small_gain_on_one_tail_does_not_hide_a_large_one_on_another() {
     let contrasts = vec![(5.0e-4, 1.0e-3), (4.0e5, 100.0)];
-    let (rho, fall) = one_look(contrasts, array![15.3, 28.0], None).expect("a fall");
+    let start = array![15.3, 28.0];
+    let (rho, _) = one_look(contrasts.clone(), start.clone(), None).expect("a fall");
+    let slope = contrast(rho[1], 4.0e5, 100.0).1;
+    assert!(slope > 4.0e-5, "the walk ended at rho={rho:?}, where the second slope is {slope:e}");
+    let (outcome, _) = search(contrasts, 100_000, start);
+    let found = outcome.expect("the search certifies");
     let minimum = -(4.0e5_f64 - 100.0).ln();
     assert!(
-        fall > 1900.0 && (rho[1] - minimum).abs() < 6.0,
-        "lowest state rho={rho:?}, {fall} below the start; the second minimum is at {minimum}"
+        (found.rho()[1] - minimum).abs() < 1.0e-2,
+        "found rho={:?}, the second minimum is at {minimum}",
+        found.rho()
     );
 }
 
@@ -269,12 +284,31 @@ fn a_refused_trial_does_not_hide_the_fall_along_another_coordinate() {
     let second = one_look(vec![falls, within], start, Some(|rho| rho[1] != 28.0));
     for (stays, look) in [(0, first), (1, second)] {
         let (rho, fall) = look.expect("a fall");
-        assert!(fall > 1900.0 && rho[stays] == 28.0, "rho={rho:?}, {fall} below the start");
+        let slope = contrast(rho[1 - stays], 4.0, 1.0e-3).1;
+        assert!(slope > 1.0e-4 && rho[stays] == 28.0, "rho={rho:?}, {fall} below the start");
     }
 }
 
-/// Every value on the way states an error. The criterion falls by 2000: a fall when the values
-/// are known to 10 each, and nothing the walk may act on when they are known to 5000.
+/// The criterion refuses every point where both coordinates have gone more than eleven e-folds,
+/// before the slope of the second shows. Both got through two trials together, so each goes on
+/// alone from there: the start, the two trials, the refused one and the one that shows the
+/// slope are five evaluations, and walking from the start again would add two.
+#[test]
+fn the_halves_of_a_refused_group_go_on_from_where_it_got_to() {
+    let (look, evaluations) = one_look_counted(
+        vec![(5.0e-4, 1.0e-3), (4.0e5, 100.0)],
+        array![15.3, 28.0],
+        Some(|rho| rho[0] > 26.3 && rho[1] < 17.0),
+    );
+    let (rho, _) = look.expect("a fall");
+    let slope = contrast(rho[1], 4.0e5, 100.0).1;
+    assert!(slope > 4.0e-5 && rho[0] == 15.3, "ended at rho={rho:?}, second slope {slope:e}");
+    assert_eq!(evaluations, 5);
+}
+
+/// Every value on the way states an error. The criterion falls by 2000: a fall as soon as it is
+/// larger than both errors when the values are known to 10 each, and nothing the walk may act
+/// on when they are known to 5000.
 #[test]
 fn a_fall_within_the_error_of_its_values_is_not_a_fall() {
     fn known_to(energy: f64) {
@@ -292,7 +326,7 @@ fn a_fall_within_the_error_of_its_values_is_not_a_fall() {
         known_to(5.0e3);
         false
     });
-    assert!(sharp.is_some_and(|(_, fall)| fall > 1900.0), "a fall of 2000 was lost");
+    assert!(sharp.is_some_and(|(_, fall)| fall > 20.0), "a fall of 2000 was lost");
     assert!(blurred.is_none(), "followed a fall inside the error: {blurred:?}");
 }
 
