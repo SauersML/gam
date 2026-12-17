@@ -606,7 +606,7 @@ fn columns_that_are_almost_the_same_have_an_average() {
     let roots = [by_degree, Array2::eye(powers)];
     let example = Example::of(design.clone(), y, roots.iter().map(|root| penalty(root.clone(), 0, powers)).collect());
     for strengths in [[1e-3, 1e-3], [1e-6, 1e-9], [1e-9, 1e-6], [1e-12, 1e-12]] {
-        let strengths = Array1::from_iter(strengths);
+        let strengths: Array1<f64> = Array1::from_iter(strengths);
         let penalized = stacked(
             (&roots[0] * strengths[0].sqrt()).view(),
             (&roots[1] * strengths[1].sqrt()).view(),
