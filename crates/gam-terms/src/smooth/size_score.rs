@@ -26,17 +26,29 @@ use rayon::prelude::*;
 pub struct Scale {
     least: f64,
     most: f64,
+    /// The rows that each row stands for in the mean.
+    copies: f64,
 }
 
 impl Scale {
     pub const PROFILED: Self = Self::at_least(0.0);
 
     pub const fn known(scale: f64) -> Self {
-        Self { least: scale, most: scale }
+        Self { least: scale, most: scale, copies: 1.0 }
     }
 
     pub const fn at_least(least: f64) -> Self {
-        Self { least, most: f64::INFINITY }
+        Self { least, most: f64::INFINITY, copies: 1.0 }
+    }
+
+    /// The same bounds for rows of which each stands for `copies` in the mean.
+    pub const fn repeated(self, copies: f64) -> Self {
+        Self { copies, ..self }
+    }
+
+    /// The rows that `rows` stand for.
+    pub(super) fn counted(&self, rows: f64) -> f64 {
+        rows * self.copies
     }
 
     pub(super) fn hold(&self, profiled: f64) -> f64 {
@@ -291,7 +303,7 @@ impl SizeScore for SpectralModel {
             penalized += held / whole;
             roughness += bent * moment / (whole * whole);
         }
-        let freedom = self.observations - self.lines as f64;
+        let freedom = self.bounds.counted(self.observations) - self.lines as f64;
         let scale = self.bounds.hold(misfit / freedom);
         if !(scale > 0.0) {
             return None;
