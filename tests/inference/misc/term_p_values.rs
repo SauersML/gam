@@ -276,12 +276,12 @@ fn mean_rows(what: &str, fit: &FitResult) -> Vec<SmoothTermSummary> {
     smooth_term_summary_rows(design, fit, SummaryBlockOffset::default())
 }
 
-/// `s(x2)` in the noise formula of a fit whose noise follows `x1`. The observed curvature of mean and
-/// log σ need not be a covariance without its penalties; the expected information always is one.
-#[test]
-fn gaussian_null_smooth_of_the_noise_size_is_within_monte_carlo_error() {
+/// `s(x2)`, which has no effect, in one formula of a fit whose mean and noise follow `x1`. The observed
+/// curvature of mean and log σ need not be a covariance without its penalties; the expected
+/// information always is one.
+fn assert_null_smooth_of_a_location_scale_fit_is_uniform(mean: &str, noise: &str, tested: usize) {
     let p_value = |rep: u64| {
-        let what = format!("noise formula, {rep}");
+        let what = format!("{mean}, noise {noise}, {rep}");
         let mut rng = StdRng::seed_from_u64(0x5A17_3051_0000 + 7_000_000 + rep);
         let rows: Vec<[f64; 3]> = (0..200)
             .map(|_| {
@@ -289,25 +289,36 @@ fn gaussian_null_smooth_of_the_noise_size_is_within_monte_carlo_error() {
                 [x1, x2, (TAU * x1).sin() + normal(0.3 * x1.exp(), &mut rng)]
             })
             .collect();
-        let noise_formula = Some("s(x1) + s(x2)".to_string());
-        let config = FitConfig { noise_formula, ..config("gaussian") };
+        let config = FitConfig { noise_formula: Some(noise.to_string()), ..config("gaussian") };
         let data = columns(["x1", "x2", "y"], &rows);
-        let fit = match fit_from_formula("y ~ s(x1)", &data, &config) {
+        let fit = match fit_from_formula(mean, &data, &config) {
             Ok(FitResult::GaussianLocationScale(fit)) => fit.fit,
             Ok(_) => panic!("{what}: not the location-scale fit"),
             Err(error) => panic!("{what}: {error:?}"),
         };
-        let offset = SummaryBlockOffset {
+        let in_noise = SummaryBlockOffset {
             coefficients: fit.mean_design.design.ncols(),
             penalties: fit.mean_design.penalties.len(),
         };
-        let rows = smooth_term_summary_rows(&fit.noise_design, &fit.fit, offset);
+        let blocks = [(&fit.mean_design, SummaryBlockOffset::default()), (&fit.noise_design, in_noise)];
+        let (design, offset) = blocks[tested];
+        let rows = smooth_term_summary_rows(design, &fit.fit, offset);
         let row = rows.iter().find(|row| row.name.contains("x2")).expect("row of the null term");
         let reason = row.pvalue_unavailable.map(|reason| reason.label());
         let p = row.pvalue.unwrap_or_else(|| panic!("{what}: no p-value, {reason:?}"));
         assert_probability(&what, p)
     };
-    assert_uniform("noise formula", &replicate(400, p_value), 0.001);
+    assert_uniform(&format!("{mean}, noise {noise}"), &replicate(400, p_value), 0.001);
+}
+
+#[test]
+fn gaussian_location_scale_null_smooth_size_is_within_monte_carlo_error() {
+    assert_null_smooth_of_a_location_scale_fit_is_uniform("y ~ s(x1) + s(x2)", "s(x1)", 0);
+}
+
+#[test]
+fn gaussian_null_smooth_of_the_noise_size_is_within_monte_carlo_error() {
+    assert_null_smooth_of_a_location_scale_fit_is_uniform("y ~ s(x1)", "s(x1) + s(x2)", 1);
 }
 
 /// A group effect in `y ~ s(x1) + group(g)`. No effect puts its variance on the
