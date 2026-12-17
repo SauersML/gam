@@ -3925,29 +3925,19 @@ impl HyperPenaltyDerivative {
         Ok(())
     }
 
-    /// `tr(WᵀS'W)`, from the factors of the penalty where its basis has them.
-    pub(crate) fn trace_within(
+    /// The rows of `w` that belong to the penalty's coefficients.
+    fn on_block<'w>(
         &self,
-        w: &ndarray::ArrayBase<impl ndarray::Data<Elem = f64>, ndarray::Ix2>,
-    ) -> f64 {
-        use gam_linalg::faer_ndarray::fast_ab;
-        let w = w.slice(s![self.global_range.clone(), ..]);
-        match &self.local.factors {
-            Some((factor, moved)) => 2.0 * (fast_ab(&**factor, &w) * fast_ab(&**moved, &w)).sum(),
-            None => (&fast_ab(&self.local.matrix, &w) * &w).sum(),
-        }
+        w: &'w ndarray::ArrayBase<impl ndarray::Data<Elem = f64>, ndarray::Ix2>,
+    ) -> ndarray::ArrayView2<'w, f64> {
+        w.slice(s![self.global_range.clone(), ..])
     }
 
-    /// Add `scale · S'v`, from the factors of the penalty where its basis has them.
+    /// Add `scale · S'v`.
     fn scaled_add_product(&self, target: &mut Array1<f64>, scale: f64, v: &Array1<f64>) {
-        let v = v.slice(s![self.global_range.clone()]);
-        let product = match &self.local.factors {
-            Some((factor, moved)) => {
-                moved.t().dot(&factor.dot(&v)) + factor.t().dot(&moved.dot(&v))
-            }
-            None => self.local.matrix.dot(&v),
-        };
-        target.slice_mut(s![self.global_range.clone()]).scaled_add(scale, &product);
+        let range = self.global_range.clone();
+        let product = self.local.times(v.slice(s![range.clone()]));
+        target.slice_mut(s![range]).scaled_add(scale, &product);
     }
 }
 
@@ -3966,21 +3956,33 @@ pub struct PenaltyDerivativeComponent {
 
 /// `S' = Σ_k λ_k S_k'`, a derivative of the whole penalty along the length scale.
 ///
-/// Traces and products with a vector go penalty by penalty, through the factors of each. In
-/// `total` every entry has the rounding of the largest ones, and columns that are large where the
-/// penalty is small, as those of a root of `H⁻¹` are, multiply it by their square.
-pub(crate) struct PenaltyMotion {
-    pub(crate) total: Array2<f64>,
+/// Traces and products go penalty by penalty, through the factors of each. In `total` every entry
+/// has the rounding of the largest ones, and columns that are large where the penalty is small, as
+/// those of a root of `H⁻¹` are, multiply it by their square.
+pub struct PenaltyMotion {
+    pub total: Array2<f64>,
     parts: Vec<(f64, HyperPenaltyDerivative)>,
 }
 
 impl PenaltyMotion {
-    pub(crate) fn new(
+    /// The sum of `λ·S'` over `parts`, on `p` coefficients.
+    pub fn new(
+        parts: impl IntoIterator<Item = (f64, HyperPenaltyDerivative)>,
+        p: usize,
+    ) -> Result<Self, EstimationError> {
+        let mut total = Array2::<f64>::zeros((p, p));
+        let parts: Vec<_> = parts.into_iter().filter(|(lambda, _)| *lambda != 0.0).collect();
+        for (lambda, part) in &parts {
+            part.scaled_add_to(&mut total, *lambda)?;
+        }
+        Ok(Self { total, parts })
+    }
+
+    pub(crate) fn of_components(
         components: &[PenaltyDerivativeComponent],
         lambdas: &[f64],
         p: usize,
     ) -> Result<Self, EstimationError> {
-        let mut total = Array2::<f64>::zeros((p, p));
         let mut parts = Vec::with_capacity(components.len());
         for PenaltyDerivativeComponent { penalty_index, matrix } in components {
             let Some(&lambda) = lambdas.get(*penalty_index) else {
@@ -3989,18 +3991,37 @@ impl PenaltyMotion {
                     lambdas.len()
                 );
             };
-            matrix.scaled_add_to(&mut total, lambda)?;
             parts.push((lambda, matrix.clone()));
         }
-        Ok(Self { total, parts })
+        Self::new(parts, p)
     }
 
     /// `tr(WᵀS'W)`.
-    pub(crate) fn trace_within(
+    pub fn trace_within(
         &self,
         w: &ndarray::ArrayBase<impl ndarray::Data<Elem = f64>, ndarray::Ix2>,
     ) -> f64 {
-        self.parts.iter().map(|(lambda, part)| lambda * part.trace_within(w)).sum()
+        let trace = |part: &HyperPenaltyDerivative| part.local.trace_within(part.on_block(w));
+        self.parts.iter().map(|(lambda, part)| lambda * trace(part)).sum()
+    }
+
+    /// `WᵀS'W`.
+    pub(crate) fn within(&self, w: &Array2<f64>) -> Array2<f64> {
+        let mut out = Array2::zeros((w.ncols(), w.ncols()));
+        for (lambda, part) in &self.parts {
+            out.scaled_add(*lambda, &part.local.within(part.on_block(w)));
+        }
+        out
+    }
+
+    /// `LᵀS'R`.
+    pub(crate) fn between(&self, left: &Array2<f64>, right: &Array2<f64>) -> Array2<f64> {
+        let mut out = Array2::zeros((left.ncols(), right.ncols()));
+        for (lambda, part) in &self.parts {
+            let product = part.local.between(part.on_block(left), part.on_block(right));
+            out.scaled_add(*lambda, &product);
+        }
+        out
     }
 
     /// `S'v`.
@@ -4013,7 +4034,7 @@ impl PenaltyMotion {
     }
 
     /// `½βᵀS'β` and `S'β`.
-    pub(crate) fn at(&self, beta: &Array1<f64>) -> (f64, Array1<f64>) {
+    pub fn at(&self, beta: &Array1<f64>) -> (f64, Array1<f64>) {
         let column = beta.view().insert_axis(ndarray::Axis(1));
         (0.5 * self.trace_within(&column), self.times(beta))
     }

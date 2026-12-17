@@ -5740,11 +5740,9 @@ fn moving_penalty(
     lambda: f64,
     derivative: impl Into<crate::estimate::reml::HyperPenaltyDerivative>,
 ) -> std::sync::Arc<crate::estimate::reml::PenaltyMotion> {
-    use crate::estimate::reml::{PenaltyDerivativeComponent, PenaltyMotion};
-    let matrix = derivative.into();
-    let p = matrix.nrows();
-    let components = [PenaltyDerivativeComponent { penalty_index: 0, matrix }];
-    let motion = PenaltyMotion::new(&components, &[lambda], p);
+    let derivative = derivative.into();
+    let p = derivative.nrows();
+    let motion = crate::estimate::reml::PenaltyMotion::new([(lambda, derivative)], p);
     std::sync::Arc::new(motion.expect("one square derivative and its strength"))
 }
 
@@ -5757,7 +5755,7 @@ fn a_moving_penalty_is_read_off_its_factors_where_it_is_small() {
     let factor = std::sync::Arc::new(array![[1.0, 1.0], [0.0, t]]);
     let local = gam_terms::basis::PenaltyPsiDerivative {
         matrix: factor.t().dot(&*factor) * 2.0,
-        factors: Some((factor.clone(), factor)),
+        factors: vec![(factor.clone(), factor)],
     };
     let derivative = crate::estimate::reml::HyperPenaltyDerivative::from_embedded(local, 0..2, 2);
     let penalty = moving_penalty(3.0, derivative);
@@ -5773,7 +5771,9 @@ fn a_moving_penalty_is_read_off_its_factors_where_it_is_small() {
         curvature: None,
         penalty: Some(penalty),
     };
-    assert_eq!(drift.trace_projected_factor(&w.insert_axis(ndarray::Axis(1))), 6.0);
+    let w = w.insert_axis(ndarray::Axis(1));
+    assert_eq!(drift.trace_projected_factor(&w), 6.0);
+    assert_eq!(drift.projected_matrix(&w), array![[6.0]]);
 }
 
 /// `Fᵀ B_τ F` by row chunks, streamed and from the shared `XF`, against the

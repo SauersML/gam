@@ -1894,7 +1894,7 @@ pub struct SpatialPsiDerivative {
     pub x_psi_local: Array2<f64>,
     pub s_psi_components_local: Vec<crate::basis::PenaltyPsiDerivative>,
     pub x_psi_psi_local: Array2<f64>,
-    pub s_psi_psi_components_local: Vec<Array2<f64>>,
+    pub s_psi_psi_components_local: Vec<crate::basis::PenaltyPsiDerivative>,
     pub aniso_group_id: Option<usize>,
     /// Pre-computed cross-derivative design matrices for other axes
     /// in the same aniso group: Vec of (axis_offset_in_group, matrix).
@@ -1904,7 +1904,10 @@ pub struct SpatialPsiDerivative {
     /// group, and the output is one local penalty matrix per active penalty.
     pub aniso_cross_penalty_provider: Option<
         std::sync::Arc<
-            dyn Fn(usize) -> Result<Vec<Array2<f64>>, EstimationError> + Send + Sync + 'static,
+            dyn Fn(usize) -> Result<Vec<crate::basis::PenaltyPsiDerivative>, EstimationError>
+                + Send
+                + Sync
+                + 'static,
         >,
     >,
     /// Optional implicit design-derivative operator (shared across all axes

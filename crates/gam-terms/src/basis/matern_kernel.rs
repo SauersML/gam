@@ -1373,7 +1373,7 @@ impl NormalizedOperator {
     pub(crate) fn derivative(&self, slope: &OperatorSlope) -> PenaltyPsiDerivative {
         PenaltyPsiDerivative {
             matrix: slope.penalty.clone(),
-            factors: Some((self.factor.clone(), slope.factor.clone())),
+            factors: vec![(self.factor.clone(), slope.factor.clone())],
         }
     }
 
@@ -1386,7 +1386,7 @@ impl NormalizedOperator {
         a: &OperatorSlope,
         b: &OperatorSlope,
         operator: Array2<f64>,
-    ) -> Array2<f64> {
+    ) -> PenaltyPsiDerivative {
         let mut factor = self.scaled(operator);
         factor.scaled_add(-0.5 * a.along, &b.factor);
         factor.scaled_add(-0.5 * b.along, &a.factor);
@@ -1394,7 +1394,14 @@ impl NormalizedOperator {
         let mut penalty = &half + &half.t();
         let along = (&self.penalty * &penalty).sum() + (&a.penalty * &b.penalty).sum();
         penalty.scaled_add(-along, &self.penalty);
-        penalty
+        factor.scaled_add(-0.5 * along, &self.factor);
+        PenaltyPsiDerivative {
+            matrix: penalty,
+            factors: vec![
+                (self.factor.clone(), std::sync::Arc::new(factor)),
+                (a.factor.clone(), b.factor.clone()),
+            ],
+        }
     }
 }
 
@@ -1415,7 +1422,7 @@ impl MaternCrossPenaltyContext {
         &self,
         axis_a: usize,
         axis_b: usize,
-    ) -> Result<Vec<Array2<f64>>, BasisError> {
+    ) -> Result<Vec<PenaltyPsiDerivative>, BasisError> {
         let p = self.centers.nrows();
         let d = self.centers.ncols();
         let mut d0_cross_raw = Array2::<f64>::zeros((p, p));
@@ -1512,7 +1519,7 @@ impl MaternCrossPenaltyContext {
                     Some((operator, slopes)) => {
                         operator.second(&slopes[axis_a], &slopes[axis_b], cross)
                     }
-                    None => Array2::zeros((cross.ncols(), cross.ncols())),
+                    None => Array2::zeros((cross.ncols(), cross.ncols())).into(),
                 }
             })
             .collect())
@@ -1528,7 +1535,7 @@ pub(crate) fn build_matern_operator_penalty_aniso_derivatives(
     eta: &[f64],
 ) -> Result<
     (
-        Vec<(Vec<PenaltyPsiDerivative>, Vec<Array2<f64>>)>,
+        Vec<(Vec<PenaltyPsiDerivative>, Vec<PenaltyPsiDerivative>)>,
         Vec<(usize, usize)>,
         AnisoPenaltyCrossProvider,
     ),
@@ -1813,8 +1820,9 @@ pub(crate) fn build_matern_operator_penalty_aniso_derivatives(
         let columns = operator.ncols();
         let Some(operator) = NormalizedOperator::new(&operator) else {
             for (first, second) in &mut per_axis_results {
-                first.push(PenaltyPsiDerivative::from(Array2::<f64>::zeros((columns, columns))));
-                second.push(Array2::zeros((columns, columns)));
+                let zero = PenaltyPsiDerivative::from(Array2::<f64>::zeros((columns, columns)));
+                first.push(zero.clone());
+                second.push(zero);
             }
             operators.push(None);
             continue;
@@ -1878,7 +1886,7 @@ pub(crate) fn duchon_kernel_radial_triplet(
     // The Duchon spectral kernel is F(ρ) = 1 / [ρ^(2p)·(κ²+ρ²)^s]. The pure
     // case (κ=0) is the κ→0 limit and collapses to a single polyharmonic of
     // order m = p+s — value and both radial derivatives all come from one
-    // normalization in `polyharmonic_block_jet4`. The hybrid case (κ>0) is the
+    // normalization in `PolyharmonicBlockCoeff`. The hybrid case (κ>0) is the
     // partial-fraction sum; we route it through `duchon_radial_jets` so the
     // public triplet shares the same Taylor / collision tiering used by the
     // operator scalars (q, lap, t) in the penalty code.
@@ -1886,7 +1894,7 @@ pub(crate) fn duchon_kernel_radial_triplet(
         None => {
             // Keep the block order in `f64`: fractional `s_order` rides
             // through `pure_duchon_block_order` → `polyharmonic_kernel_triplet`
-            // → `polyharmonic_block_jet4` end-to-end. Truncating to
+            // → `PolyharmonicBlockCoeff` end-to-end. Truncating to
             // `usize` here was the bug — for `s=1.5, p=2, d=4` it
             // collapsed `m=3.5` to `m=3` and tripped the integer-only
             // log-case branch at `m=d/2`, producing NaN at `r=0`.
@@ -3012,7 +3020,7 @@ mod third_order_operator_tests {
                 gap / scale
             };
             let first_gap = relative(&first[3].matrix, &fd_first);
-            let second_gap = relative(&second[3], &fd_second);
+            let second_gap = relative(&second[3].matrix, &fd_second);
             assert!(first_gap < 1e-5, "{aniso:?} ∂S₃/∂ψ mismatch: relative gap {first_gap:.3e}");
             assert!(second_gap < 1e-3, "{aniso:?} ∂²S₃/∂ψ² mismatch: relative gap {second_gap:.3e}");
         }
@@ -3228,11 +3236,12 @@ mod third_order_operator_tests {
                 assert_eq!([first.len(), per_axis[0].0.len(), cross.len()], [4; 3]);
                 for block in 0..4 {
                     let first_sum = &per_axis[0].0[block].matrix + &per_axis[1].0[block].matrix;
-                    let second_sum =
-                        &per_axis[0].1[block] + &per_axis[1].1[block] + &cross[block] * 2.0;
+                    let second_sum = &per_axis[0].1[block].matrix
+                        + &per_axis[1].1[block].matrix
+                        + &cross[block].matrix * 2.0;
                     // Each derivative brings the exponent down once, and its rounding with it.
                     for (order, sum, whole) in
-                        [(1, first_sum, &first[block].matrix), (2, second_sum, &second[block])]
+                        [(1, first_sum, &first[block].matrix), (2, second_sum, &second[block].matrix)]
                     {
                         let gap = (&sum - whole).iter().fold(0.0_f64, |held, v| held.max(v.abs()));
                         assert!(
@@ -3330,7 +3339,7 @@ mod third_order_operator_tests {
                     let fd_second = (&plus[block] - &(&center[block] * 2.0) + &minus[block])
                         / (step * step);
                     let first_gap = relative(&first[block].matrix, &fd_first);
-                    let second_gap = relative(&second[block], &fd_second);
+                    let second_gap = relative(&second[block].matrix, &fd_second);
                     assert!(
                         first_gap < 1e-5,
                         "nu={nu:?} ∂{name}/∂η_{axis} mismatch: relative gap {first_gap:.3e}"
@@ -3353,7 +3362,7 @@ mod third_order_operator_tests {
                 let fd_cross = (&corners[0][block] - &corners[1][block] - &corners[2][block]
                     + &corners[3][block])
                     / (4.0 * step * step);
-                let cross_gap = relative(&analytic_cross[block], &fd_cross);
+                let cross_gap = relative(&analytic_cross[block].matrix, &fd_cross);
                 assert!(
                     cross_gap < 1e-3,
                     "nu={nu:?} ∂²{name}/∂η₀∂η₁ mismatch: relative gap {cross_gap:.3e}"
@@ -3657,7 +3666,7 @@ mod operator_chart_tests {
                     ("first", &first[block].matrix, (&high[block] - &low[block]) / (2.0 * step)),
                     (
                         "second",
-                        &second[block],
+                        &second[block].matrix,
                         (&first_high[block].matrix - &first_low[block].matrix) / (2.0 * step),
                     ),
                 ] {
@@ -3674,16 +3683,19 @@ mod operator_chart_tests {
                 decay < 100.0 || [1, 3].iter().all(|&block| norm(&first[block].matrix) > 1e-3),
                 "decay {decay}"
             );
-            for (block, slope) in first.iter().enumerate() {
-                let (factor, moved) = slope.factors.as_ref().expect("a Matérn penalty has factors");
-                let half = factor.t().dot(&**moved);
+            for (block, (slope, bend)) in first.iter().zip(&second).enumerate() {
+                let (factor, _) = &slope.factors[0];
+                let whole = Array2::<f64>::eye(factor.ncols());
                 let gaps = [
                     norm(&(&factor.t().dot(&**factor) - &middle[block])),
-                    norm(&(&half + &half.t() - &slope.matrix)),
+                    norm(&(&slope.within(whole.view()) - &slope.matrix)),
+                    norm(&(&bend.within(whole.view()) - &bend.matrix)) / (1.0 + decay),
                 ];
+                assert_eq!((slope.factors.len(), bend.factors.len()), (1, 2));
                 assert!(
                     gaps.iter().all(|&gap| gap < 1e-12 * (1.0 + decay)),
-                    "decay {decay}, block {block}: the factors give another penalty or slope: {gaps:?}"
+                    "decay {decay}, block {block}: the factors give another penalty or derivative: \
+                     {gaps:?}"
                 );
             }
         }
@@ -3714,8 +3726,10 @@ mod operator_chart_tests {
                 let sum = &per_axis[0].0[block].matrix + &per_axis[1].0[block].matrix;
                 let gap = norm(&(&sum - &first[block].matrix));
                 assert!(gap < 1e-8, "decay {decay}, block {block}: first derivatives differ by {gap:.3e}");
-                let sum = &per_axis[0].1[block] + &per_axis[1].1[block] + 2.0 * &cross[block];
-                let gap = norm(&(&sum - &second[block]));
+                let sum = &per_axis[0].1[block].matrix
+                    + &per_axis[1].1[block].matrix
+                    + 2.0 * &cross[block].matrix;
+                let gap = norm(&(&sum - &second[block].matrix));
                 assert!(gap < 1e-5, "decay {decay}, block {block}: second derivatives differ by {gap:.3e}");
             }
         }

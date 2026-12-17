@@ -678,13 +678,19 @@ impl BlockPenaltyRoots {
         Ok((logdet, penalties, lambdas))
     }
 
-    /// `log|S_λ|₊` of each block, which the ψ derivatives of the criterion read.
-    pub(crate) fn pseudologdets(&self) -> Result<Vec<PenaltyPseudologdet>, CustomFamilyError> {
+    /// `log|S_λ|₊` of each block with the penalties it is made of, which the ψ derivatives of the
+    /// criterion read.
+    pub(crate) fn pseudologdets(
+        &self,
+    ) -> Result<Vec<(PenaltyPseudologdet, Vec<CanonicalPenalty>)>, CustomFamilyError> {
         use rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
         self.s_lambdas
             .par_iter()
             .enumerate()
-            .map(|(b, s_lambda)| Ok(self.pseudologdet(Some(b), s_lambda.nrows())?.0))
+            .map(|(b, s_lambda)| {
+                let (logdet, penalties, _) = self.pseudologdet(Some(b), s_lambda.nrows())?;
+                Ok((logdet, penalties))
+            })
             .collect()
     }
 
@@ -1071,9 +1077,11 @@ mod block_penalty_roots_tests {
                 ..gam_problem::test_support::spec_from_dense("rotated", Array2::eye(width))
             }];
             let roots = BlockPenaltyRoots::new(&specs, &[strengths], None).expect("roots");
-            let logdet = &roots.pseudologdets().expect("block log-determinant")[0];
+            let (logdet, _) = &roots.pseudologdets().expect("block log-determinant")[0];
             let moved = &penalties[0] * (4.0 * f64::exp(bend))
                 + &penalties[1] * (2.0 * f64::exp(shrink));
+            let moved = PenaltyMotion::new([(1.0, moved.into())], width).expect("one derivative");
+            let along = logdet.reduced_motion(&moved);
             let ratio = f64::abs(bend - shrink).exp();
             let band = 1e-10 + 100.0 * f64::EPSILON * ratio;
             let root_band = 1e-9 + 1000.0 * f64::EPSILON * ratio.sqrt();
@@ -1085,7 +1093,7 @@ mod block_penalty_roots_tests {
                 ("first derivative", logdet.tau_gradient_component(&moved), 76.0, band),
                 (
                     "second derivative",
-                    logdet.tau_hessian_component(&moved, &moved, None),
+                    logdet.tau_hessian_component(&along, &along, None),
                     -296.0,
                     8.0 * band,
                 ),
@@ -1118,7 +1126,7 @@ mod block_penalty_roots_tests {
         let whole = roots.log_strength_derivatives().expect("log-determinant");
         // The weak mode is 1e-7 in the root, so its share of the slope rounds by about ε/1e-7.
         assert!((whole.first[0] - 3.0).abs() < 1e-7, "{} of 3 modes", whole.first[0]);
-        assert_eq!(whole.value, roots.pseudologdets().expect("blocks")[0].value());
+        assert_eq!(whole.value, roots.pseudologdets().expect("blocks")[0].0.value());
     }
 
     /// `log|S_λ|₊` over two blocks, the first with two penalties on the same columns, and two joint

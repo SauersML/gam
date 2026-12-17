@@ -34,6 +34,7 @@ pub(crate) use gam_problem::{bail_dim_custom, bail_invalid_estim};
 
 // --- crate-internal (gam-solve) imports ---------------------------------
 pub(crate) use gam_solve::estimate::reml::penalty_logdet::PenaltyPseudologdet;
+pub(crate) use gam_solve::estimate::reml::{HyperPenaltyDerivative, PenaltyMotion};
 pub(crate) use gam_solve::estimate::reml::reml_outer_engine::{
     ActiveConstraintTangentGeometry,
     CompositeHyperOperator,

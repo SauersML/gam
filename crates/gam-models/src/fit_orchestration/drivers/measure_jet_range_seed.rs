@@ -113,7 +113,8 @@ fn measure_jet_range_screen_jet(
             .map(|penalty| &penalty.matrix),
         jets.penalties_second_diag
             .first()
-            .and_then(|blocks| blocks.get(candidate)),
+            .and_then(|blocks| blocks.get(candidate))
+            .map(|penalty| &penalty.matrix),
     ) else {
         crate::bail_invalid_estim!(
             "measure-jet range screen: the ψ jets carry no ln ℓ coordinate for the primary penalty"
