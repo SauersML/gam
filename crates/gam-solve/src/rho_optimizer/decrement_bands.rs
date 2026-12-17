@@ -411,6 +411,18 @@ pub(crate) fn outer_resolution(tau_stat: f64, band: f64) -> f64 {
     .value()
 }
 
+/// The largest error of a criterion value a certificate may rest on. The criterion is a negative
+/// log density of the smoothing parameters, and one standard deviation of one of them away from
+/// the optimum it is higher by `½`: values known no better than that place none of them.
+pub(crate) const LARGEST_CERTIFIED_BAND: f64 = 0.5;
+
+/// The resolution a certificate may claim at a value that carries the error `band`:
+/// [`outer_resolution`], with no more of the error than [`LARGEST_CERTIFIED_BAND`]. A larger one
+/// would let any slope through as unresolved.
+pub(crate) fn certificate_resolution(tau_stat: f64, band: f64) -> f64 {
+    outer_resolution(tau_stat, band.min(LARGEST_CERTIFIED_BAND))
+}
+
 /// The evaluation band `b` of a computed criterion value (#3286): the objective
 /// band `band_f` its evaluation's evidence forms ([`outer_objective_band`]), or,
 /// where that evidence forms none, the value's own representation error
