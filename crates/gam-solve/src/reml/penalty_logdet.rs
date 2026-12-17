@@ -82,8 +82,8 @@ enum SpectrumScale {
     /// `evals[i] = σ_i(A)²` for the stacked scaled roots
     /// `A = [√λ₁C₁; …; √λ_K C_K; √r I]`, `S_λ + rI = AᵀA`
     /// (see [`PenaltyPseudologdet::eigensystem_from_scaled_roots`]).
-    /// Absolute error on `Σ log σ²` is `O(ε·√κ(S_λ))`.
-    Root,
+    /// Absolute error on `Σ log σ²` is `O(ε·√κ(S_λ))`. `rows` is the height of the stack.
+    Root { rows: usize },
     /// Eigenvalues of the ASSEMBLED `Σ_k λ_k S_k + rI`. Absolute error on
     /// `Σ log σ` is `O(ε·κ(S_λ))` whichever factorization is used; reachable
     /// only by callers that never held the per-component roots.
@@ -109,6 +109,48 @@ fn psd_component_root(s: ndarray::ArrayView2<'_, f64>) -> Result<Array2<f64>, St
     Ok(Array2::from_shape_fn((evals.len(), s.nrows()), |(mode, column)| {
         evals[mode].sqrt() * evecs[[column, mode]]
     }))
+}
+
+/// The spectrum of a penalty sum, from the SVD of its stacked scaled roots.
+struct StackedSpectrum {
+    /// `σ_i²`, ascending.
+    values: Array1<f64>,
+    vectors: Array2<f64>,
+    /// The height of the stack.
+    rows: usize,
+    /// The components that were given without a root: `λ`, the root from the component's own
+    /// eigensystem, and its columns.
+    own_roots: Vec<(f64, Array2<f64>, std::ops::Range<usize>)>,
+}
+
+/// How far `log|S|₊` can move because the root of one component `S_k`, in rows `√σ_i·u_iᵀ`, came
+/// from `S_k`'s eigensystem, whose error is `δ = m·ε·‖S_k‖`. With `S⁺ = WWᵀ` and `U` the `u_i`:
+///
+/// - its eigenvalues move by `δ` each. That is at most `δ·Σ_i 1/σ_i`, since `C·S⁺·Cᵀ ≤ I` for the
+///   scaled root `C` of a summand;
+/// - its eigenvectors tilt out of its range, which moves `S_k` by `δ` between the range and the
+///   rest. That counts as far as `S⁺` couples the two: `2λ_k·δ·‖U·S⁺·(I − UᵀU)‖_F`.
+pub(crate) fn own_root_error(
+    root: ndarray::ArrayView2<'_, f64>,
+    lambda: f64,
+    w_factor: &Array2<f64>,
+    columns: std::ops::Range<usize>,
+) -> f64 {
+    let modes: Vec<f64> = root.rows().into_iter().map(|row| row.dot(&row)).collect();
+    let largest = modes.iter().copied().fold(0.0_f64, f64::max);
+    let mut unit = root.to_owned();
+    for (mut row, mode) in unit.rows_mut().into_iter().zip(&modes) {
+        row /= mode.sqrt();
+    }
+    let through = unit.dot(&w_factor.slice(s![columns.clone(), ..]));
+    let mut outside = through.dot(&w_factor.t());
+    let inside = outside.slice(s![.., columns.clone()]).dot(&unit.t()).dot(&unit);
+    outside.slice_mut(s![.., columns.clone()]).scaled_add(-1.0, &inside);
+    let coupling = outside.iter().map(|value| value * value).sum::<f64>().sqrt();
+    columns.len() as f64
+        * f64::EPSILON
+        * largest
+        * (modes.iter().map(|mode| mode.recip()).sum::<f64>() + 2.0 * lambda * coupling)
 }
 
 /// Check whether penalty ranges decompose into independent exact blocks.
@@ -928,16 +970,15 @@ impl PenaltyPseudologdet {
     /// plugs into the same [`Self::from_eigensystem`] tail.
     ///
     /// A component's rows are those of its root, placed at `col_range`. One given without a root
-    /// has it from its own eigensystem. What that moves `log|S|₊` by is the third result: at most
-    /// `m·ε·Σ_i σ_max/σ_i` over the component's own spectrum, since `C·S⁺·Cᵀ ≤ I` for each root.
+    /// has it from its own eigensystem, and [`own_root_error`] says what that costs.
     fn eigensystem_from_scaled_roots(
         components: &[ScaledComponent<'_>],
         ridge: Option<f64>,
         p_dim: usize,
-    ) -> Result<(Array1<f64>, Array2<f64>, f64), String> {
+    ) -> Result<StackedSpectrum, String> {
         // Collect scaled root rows.
         let mut rows: Vec<Array1<f64>> = Vec::new();
-        let mut component_error = 0.0;
+        let mut own_roots = Vec::new();
         for ScaledComponent { lambda, local, root, col_range } in components {
             if !(lambda.is_finite() && *lambda >= 0.0) {
                 return Err(format!(
@@ -952,11 +993,7 @@ impl PenaltyPseudologdet {
                 Some(root) => *root,
                 None => {
                     own = psd_component_root(*local)?;
-                    let modes: Vec<f64> = own.rows().into_iter().map(|row| row.dot(&row)).collect();
-                    let largest = modes.iter().copied().fold(0.0_f64, f64::max);
-                    component_error += local.nrows() as f64
-                        * f64::EPSILON
-                        * modes.iter().map(|mode| largest / mode).sum::<f64>();
+                    own_roots.push((*lambda, own.clone(), col_range.clone()));
                     own.view()
                 }
             };
@@ -1020,7 +1057,7 @@ impl PenaltyPseudologdet {
                 evecs[[row, j]] = vt[[src, row]];
             }
         }
-        Ok((evals, evecs, component_error))
+        Ok(StackedSpectrum { values: evals, vectors: evecs, rows: stacked.nrows(), own_roots })
     }
 
     /// Build with a structural rank hint from the weighted components
@@ -1051,11 +1088,13 @@ impl PenaltyPseudologdet {
         if components.iter().all(|part| gam_terms::construction::is_diagonal(part.local)) {
             return Self::from_diagonal_components(components, ridge, rank_hint, p_dim);
         }
-        let (evals, evecs, component_error) =
+        let StackedSpectrum { values, vectors, rows, own_roots } =
             Self::eigensystem_from_scaled_roots(components, ridge, p_dim)?;
-        let mut pld =
-            Self::from_eigensystem(s_total, evals, evecs, ridge, rank_hint, SpectrumScale::Root)?;
-        pld.value_error += component_error;
+        let scale = SpectrumScale::Root { rows };
+        let mut pld = Self::from_eigensystem(s_total, values, vectors, ridge, rank_hint, scale)?;
+        for (lambda, root, columns) in own_roots {
+            pld.value_error += own_root_error(root.view(), lambda, &pld.w_factor, columns);
+        }
         Ok(pld)
     }
 
@@ -1274,7 +1313,7 @@ impl PenaltyPseudologdet {
         // above the ridge (gam `test_components_with_stale_nullity_*`).
         let eigen_sum = || -> f64 { positive_indices.iter().map(|&idx| evals[idx].ln()).sum() };
         let value: f64 = match scale {
-            SpectrumScale::Root => eigen_sum(),
+            SpectrumScale::Root { .. } => eigen_sum(),
             SpectrumScale::Assembled => {
                 if nullity == 0
                     && matches!(ridge, Some(r) if r > 0.0)
@@ -1287,17 +1326,19 @@ impl PenaltyPseudologdet {
             }
         };
 
-        // A singular value `√σ_i` of the stacked roots moves by at most `p·ε·√σ_max`, an
+        // A singular value `√σ_i` of `m` stacked rows moves by at most `max(m, p)·ε·√σ_max`, an
         // eigenvalue `σ_i` of the assembled sum by at most `p·ε·σ_max`.
         let largest = evals.iter().fold(0.0_f64, |largest, &value| largest.max(value));
         let relative = |idx: &usize| largest / evals[*idx];
-        let value_error = p_dim as f64
-            * f64::EPSILON
+        let value_error = f64::EPSILON
             * match scale {
-                SpectrumScale::Root => {
-                    2.0 * positive_indices.iter().map(|idx| relative(idx).sqrt()).sum::<f64>()
+                SpectrumScale::Root { rows } => {
+                    2.0 * rows.max(p_dim) as f64
+                        * positive_indices.iter().map(|idx| relative(idx).sqrt()).sum::<f64>()
                 }
-                SpectrumScale::Assembled => positive_indices.iter().map(relative).sum::<f64>(),
+                SpectrumScale::Assembled => {
+                    p_dim as f64 * positive_indices.iter().map(relative).sum::<f64>()
+                }
             };
 
         // W factor: p × rank, W_{:,j} = u_j / √σ_j for positive eigenvalues.
@@ -2547,7 +2588,7 @@ mod tests {
             })
             .collect();
         let rank = structural_rank_from_canonical_penalties(&penalties, &lambdas, p_total).unwrap();
-        let (evals, evecs, _) =
+        let StackedSpectrum { values: evals, vectors: evecs, rows, .. } =
             PenaltyPseudologdet::eigensystem_from_scaled_roots(&components, None, p_total)
                 .unwrap();
         let generic = PenaltyPseudologdet::from_eigensystem(
@@ -2556,7 +2597,7 @@ mod tests {
             evecs,
             None,
             Some(rank),
-            SpectrumScale::Root,
+            SpectrumScale::Root { rows },
         )
         .unwrap();
         assert!(generic.block_spans.is_empty());
@@ -2982,6 +3023,21 @@ mod tests {
                 lambdas[1],
             );
         }
+    }
+
+    /// A component's range can tilt by its eigensystem's rounding. `log|S|₊` sees that only where
+    /// `S⁺ = WWᵀ` couples the range, here the first two axes, with the rest.
+    #[test]
+    fn the_tilt_of_a_components_range_counts_only_where_another_component_couples_it() {
+        let root = array![[1.0, 0.0, 0.0], [0.0, 1.0e-3, 0.0]];
+        let spectrum_alone = 3.0 * f64::EPSILON * (1.0 + 1.0e6);
+        let apart = Array2::from_diag(&array![1.0e-6, 1.0e-3, 1.0]);
+        let error = own_root_error(root.view(), 1.0e12, &apart, 0..3);
+        assert!((error / spectrum_alone - 1.0).abs() < 1.0e-12, "{error:.3e}");
+        let coupled = array![[1.0e-6, 0.0, 0.0], [0.0, 1.0e-3, 1.0], [0.0, 0.0, 1.0]];
+        let tilt = 2.0 * 1.0e12 * 3.0 * f64::EPSILON;
+        let error = own_root_error(root.view(), 1.0e12, &coupled, 0..3);
+        assert!((error / (spectrum_alone + tilt) - 1.0).abs() < 1.0e-12, "{error:.3e}");
     }
 
     /// A penalty known by its root is priced from that root. This one has a mode at
