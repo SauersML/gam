@@ -558,25 +558,31 @@ pub(crate) fn outerobjectiveefs<F: CustomFamily + Clone + Send + Sync + 'static>
 // A `ρ` coordinate moves `S` alone. A `ψ` coordinate moves `S` where a penalty depends on it,
 // and the likelihood through the family's own derivatives.
 
+/// `Σ_k λ_k S_k'` over the block's own coefficients, from each penalty's derivative.
+fn block_penalty_motion(
+    parts: impl IntoIterator<Item = (usize, HyperPenaltyDerivative)>,
+    lambdas: &Array1<f64>,
+    width: usize,
+) -> Result<PenaltyMotion, CustomFamilyError> {
+    PenaltyMotion::new(parts.into_iter().map(|(penalty, part)| (lambdas[penalty], part)), width)
+        .map_err(|error| CustomFamilyError::DimensionMismatch { reason: error.to_string() })
+}
+
 /// `S_ψ = Σ_k λ_k ∂S_k/∂ψ` in the block's own coefficients.
 pub(crate) fn assemble_block_local_s_psi(
     deriv: &CustomFamilyBlockPsiDerivative,
     per_block_lambdas: &Array1<f64>,
     p_block: usize,
-) -> Array2<f64> {
-    let mut s = Array2::<f64>::zeros((p_block, p_block));
-    if let Some(parts) = &deriv.s_psi_penalty_components {
-        for (penalty, part) in parts {
-            part.add_scaled_to(per_block_lambdas[*penalty], &mut s);
-        }
-    } else if let Some(parts) = &deriv.s_psi_components {
-        for (penalty, part) in parts {
-            s.scaled_add(per_block_lambdas[*penalty], part);
-        }
-    } else if let Some(penalty) = deriv.penalty_index {
-        s.scaled_add(per_block_lambdas[penalty], &deriv.s_psi);
-    }
-    s
+) -> Result<PenaltyMotion, CustomFamilyError> {
+    let parts: Vec<(usize, HyperPenaltyDerivative)> =
+        if let Some(parts) = &deriv.s_psi_penalty_components {
+            parts.iter().map(|(k, part)| (*k, part.to_dense().into())).collect()
+        } else if let Some(parts) = &deriv.s_psi_components {
+            parts.iter().map(|(k, part)| (*k, part.clone().into())).collect()
+        } else {
+            deriv.penalty_index.map(|k| (k, deriv.s_psi.clone().into())).into_iter().collect()
+        };
+    block_penalty_motion(parts, per_block_lambdas, p_block)
 }
 
 /// `S_{ψ_i ψ_j} = Σ_k λ_k ∂²S_k/∂ψ_i∂ψ_j` in the block's own coefficients.
@@ -585,22 +591,20 @@ pub(crate) fn assemble_block_local_s_psi_psi(
     local_j: usize,
     per_block_lambdas: &Array1<f64>,
     p_block: usize,
-) -> Array2<f64> {
-    let mut s = Array2::<f64>::zeros((p_block, p_block));
-    if let Some(rows) = &deriv_i.s_psi_psi_penalty_components {
-        for (penalty, part) in rows.get(local_j).into_iter().flatten() {
-            part.add_scaled_to(per_block_lambdas[*penalty], &mut s);
-        }
-    } else if let Some(rows) = &deriv_i.s_psi_psi_components {
-        for (penalty, part) in rows.get(local_j).into_iter().flatten() {
-            s.scaled_add(per_block_lambdas[*penalty], part);
-        }
-    } else if let Some(part) = deriv_i.s_psi_psi.as_ref().and_then(|parts| parts.get(local_j))
-        && let Some(penalty) = deriv_i.penalty_index
-    {
-        s.scaled_add(per_block_lambdas[penalty], part);
-    }
-    s
+) -> Result<PenaltyMotion, CustomFamilyError> {
+    let parts: Vec<(usize, HyperPenaltyDerivative)> =
+        if let Some(rows) = &deriv_i.s_psi_psi_penalty_components {
+            let row = rows.get(local_j).into_iter().flatten();
+            row.map(|(k, part)| (*k, part.to_dense().into())).collect()
+        } else if let Some(rows) = &deriv_i.s_psi_psi_components {
+            let row = rows.get(local_j).into_iter().flatten();
+            row.map(|(k, part)| (*k, part.clone().into())).collect()
+        } else {
+            let part = deriv_i.s_psi_psi.as_ref().and_then(|parts| parts.get(local_j));
+            let part = part.zip(deriv_i.penalty_index);
+            part.map(|(part, k)| (k, part.clone().into())).into_iter().collect()
+        };
+    block_penalty_motion(parts, per_block_lambdas, p_block)
 }
 
 /// Refuse an EFS update at a mode whose family declares linear constraints (gam#2765).

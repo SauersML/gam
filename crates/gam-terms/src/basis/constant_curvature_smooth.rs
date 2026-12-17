@@ -1060,7 +1060,7 @@ pub fn build_constant_curvature_basis_kappa_derivatives(
         },
         second: BasisPsiSecondDerivativeResult {
             designsecond_derivative: jets.design_kappa2,
-            penaltiessecond_derivative: vec![jets.penalty_kappa2],
+            penaltiessecond_derivative: vec![jets.penalty_kappa2.into()],
             implicit_operator: None,
         },
         implicit_operator: None,
@@ -1694,7 +1694,7 @@ mod tests {
                 for ((&plus, &minus), &exact) in block_plus
                     .iter()
                     .zip(block_minus.iter())
-                    .zip(block_exact.iter())
+                    .zip(block_exact.matrix.iter())
                 {
                     let fd = (plus - minus) / (2.0 * h);
                     penalty_error = penalty_error.max((fd - exact).abs());

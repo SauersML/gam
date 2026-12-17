@@ -10,7 +10,7 @@ fn try_build_spatial_term_log_kappa_derivative(
         Array2<f64>,
         Array2<f64>,
         Vec<gam_terms::basis::PenaltyPsiDerivative>,
-        Vec<Array2<f64>>,
+        Vec<gam_terms::basis::PenaltyPsiDerivative>,
         Option<std::sync::Arc<gam_terms::basis::ImplicitDesignPsiDerivative>>,
     )>,
     EstimationError,
@@ -237,9 +237,8 @@ fn try_build_spatial_term_log_kappa_derivative(
         || local_s_psi.len() != local_s_psi_psi.len()
         || local_s_psi
             .iter()
-            .map(|penalty| &penalty.matrix)
             .chain(&local_s_psi_psi)
-            .any(|penalty| penalty.dim() != (width, width))
+            .any(|penalty| penalty.matrix.dim() != (width, width))
     {
         return Ok(None);
     }

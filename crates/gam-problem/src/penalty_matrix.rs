@@ -1,8 +1,10 @@
 //! The `PenaltyMatrix` carrier (dense / Kronecker / scaled) used by every
 //! custom-family block, plus its constructors and the `Array2` conversion.
 
-use ndarray::{Array1, Array2, Axis};
+use gam_linalg::faer_ndarray::{fast_ab, fast_atb};
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis};
 use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
+use std::sync::Arc;
 
 /// A penalty matrix that may be stored in Kronecker-factored form.
 ///
@@ -334,6 +336,73 @@ impl From<Array2<f64>> for PenaltyMatrix {
 impl From<Array1<f64>> for PenaltyMatrix {
     fn from(diagonal: Array1<f64>) -> Self {
         Self::Diagonal(diagonal)
+    }
+}
+
+/// A derivative `S'` of a penalty along the length scale, the first or a second one.
+///
+/// It is the sum of `PᵀQ + QᵀP` over `factors`. A builder that has the penalty as `S = AᵀA` gives
+/// `(A, A')` for a first derivative, and `(A, A_ab)` and `(A_a, A_b)` for the second one along two
+/// axes. Where the penalty is small in a direction `w`, so are `Aw` and `A'w`, and `2⟨Aw, A'w⟩`
+/// keeps its digits. In `matrix` every entry has the rounding of the largest one, and a column of a
+/// root of `S⁺` multiplies that by its square. `factors` is empty where the builder has only the
+/// matrix.
+#[derive(Clone, Debug)]
+pub struct PenaltyPsiDerivative {
+    pub matrix: Array2<f64>,
+    pub factors: Vec<(Arc<Array2<f64>>, Arc<Array2<f64>>)>,
+}
+
+impl From<Array2<f64>> for PenaltyPsiDerivative {
+    fn from(matrix: Array2<f64>) -> Self {
+        Self { matrix, factors: Vec::new() }
+    }
+}
+
+impl PenaltyPsiDerivative {
+    /// `M` with `LᵀS'R = M + Nᵀ`, where `N` is the same with `L` and `R` exchanged.
+    fn half_between(&self, left: ArrayView2<'_, f64>, right: ArrayView2<'_, f64>) -> Array2<f64> {
+        if self.factors.is_empty() {
+            return fast_atb(&left, &fast_ab(&self.matrix, &right)) * 0.5;
+        }
+        let mut half = Array2::zeros((left.ncols(), right.ncols()));
+        for (p, q) in &self.factors {
+            half += &fast_atb(&fast_ab(&**p, &left), &fast_ab(&**q, &right));
+        }
+        half
+    }
+
+    /// `LᵀS'R`.
+    pub fn between(&self, left: ArrayView2<'_, f64>, right: ArrayView2<'_, f64>) -> Array2<f64> {
+        self.half_between(left, right) + self.half_between(right, left).t()
+    }
+
+    /// `WᵀS'W`.
+    pub fn within(&self, w: ArrayView2<'_, f64>) -> Array2<f64> {
+        let half = self.half_between(w, w);
+        &half + &half.t()
+    }
+
+    /// `tr(WᵀS'W)`.
+    pub fn trace_within(&self, w: ArrayView2<'_, f64>) -> f64 {
+        if self.factors.is_empty() {
+            return (&fast_ab(&self.matrix, &w) * &w).sum();
+        }
+        let pair = |p: &Array2<f64>, q: &Array2<f64>| (fast_ab(p, &w) * fast_ab(q, &w)).sum();
+        self.factors.iter().map(|(p, q)| 2.0 * pair(p, q)).sum()
+    }
+
+    /// `S'v`.
+    pub fn times(&self, v: ArrayView1<'_, f64>) -> Array1<f64> {
+        if self.factors.is_empty() {
+            return self.matrix.dot(&v);
+        }
+        let mut out = Array1::zeros(v.len());
+        for (p, q) in &self.factors {
+            out += &q.t().dot(&p.dot(&v));
+            out += &p.t().dot(&q.dot(&v));
+        }
+        out
     }
 }
 

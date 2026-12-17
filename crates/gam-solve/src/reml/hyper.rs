@@ -97,8 +97,10 @@ pub(super) struct TauGeometry {
     pub(super) directions: Vec<TauDirection>,
     /// The upper triangle by columns; empty on a first-order request.
     second: Vec<TauSecondPartials>,
-    /// `∂S_k/∂τ_j`, by direction and then by penalty; empty on a first-order request.
-    pub(super) penalty_partials: Vec<Vec<Option<Array2<f64>>>>,
+    /// Each direction's `S_τ` on the eigenspaces of `S`; empty on a first-order request.
+    reduced: Vec<super::penalty_logdet::ReducedMotion>,
+    /// `λ_k ∂S_k/∂τ_j`, by direction and then by penalty; empty on a first-order request.
+    pub(super) penalty_partials: Vec<Vec<Option<Arc<PenaltyMotion>>>>,
 }
 
 impl TauGeometry {
@@ -192,9 +194,9 @@ impl TauGeometry {
                 penalty: second.s.clone(),
             })),
             ld_s: self.pld.tau_hessian_component(
-                &di.s_tau.total,
-                &dj.s_tau.total,
-                second.s.as_ref().map(|s| &s.total),
+                &self.reduced[i],
+                &self.reduced[j],
+                second.s.as_deref(),
             ),
         })
     }
@@ -277,18 +279,6 @@ impl<'a> RemlState<'a> {
             }
         }
         Ok(())
-    }
-
-    pub(crate) fn canonical_penalty_matrices(
-        penalties: &[gam_terms::construction::CanonicalPenalty],
-    ) -> Vec<Array2<f64>> {
-        penalties
-            .iter()
-            .map(|cp| {
-                let r = cp.full_width_root();
-                r.t().dot(&r)
-            })
-            .collect()
     }
 
     pub(in crate::estimate) fn compute_joint_hyper_eval_with_order(
@@ -413,7 +403,7 @@ impl<'a> RemlState<'a> {
                 let rows = firth.as_ref().map(|_| Arc::new(dir.x_tau_dense()));
                 Ok(TauDirection {
                     x_tau: Arc::new(dir.x_tau_original.clone()),
-                    s_tau: Arc::new(PenaltyMotion::new(
+                    s_tau: Arc::new(PenaltyMotion::of_components(
                         dir.penalty_first_components(),
                         &lambdas,
                         p,
@@ -428,13 +418,17 @@ impl<'a> RemlState<'a> {
             })
             .collect::<Result<Vec<_>, EstimationError>>()?;
         let mut second = Vec::new();
+        let mut reduced = Vec::new();
         let mut penalty_partials = Vec::new();
         if second_order {
+            let motions = directions.iter().map(|along: &TauDirection| &*along.s_tau);
+            reduced.extend(motions.map(|moved| pld.reduced_motion(moved)));
             for dir in hyper_dirs {
                 let mut partials = vec![None; lambdas.len()];
                 for component in dir.penalty_first_components() {
-                    partials[component.penalty_index] =
-                        Some(component.matrix.scaled_materialize(1.0));
+                    let k = component.penalty_index;
+                    let moved = PenaltyMotion::new([(lambdas[k], component.matrix.clone())], p)?;
+                    partials[k] = Some(Arc::new(moved));
                 }
                 penalty_partials.push(partials);
             }
@@ -442,7 +436,7 @@ impl<'a> RemlState<'a> {
                 for i in 0..=j {
                     let components = Self::get_pairwisesecond_penalty_components(hyper_dirs, i, j)?;
                     let s = (!components.is_empty())
-                        .then(|| PenaltyMotion::new(&components, &lambdas, p))
+                        .then(|| PenaltyMotion::of_components(&components, &lambdas, p))
                         .transpose()?;
                     let x = hyper_dirs[i]
                         .x_tau_tau_entry_at(j)
@@ -465,6 +459,7 @@ impl<'a> RemlState<'a> {
             pld,
             directions,
             second,
+            reduced,
             penalty_partials,
         });
         let beta = &geometry.beta;
@@ -483,12 +478,6 @@ impl<'a> RemlState<'a> {
                 a -= op.value_slope(along);
                 g -= &op.score_slope(along);
             }
-            // `tr(S⁺S_τ)`: `W` with `WWᵀ = S⁺` is large where `S` is small.
-            let ld_s = if geometry.pld.rank() == 0 {
-                0.0
-            } else {
-                direction.s_tau.trace_within(&geometry.pld.w_factor)
-            };
             coords.push(HyperCoord {
                 a,
                 g,
@@ -499,7 +488,7 @@ impl<'a> RemlState<'a> {
                     curvature: direction.c_eta_tau.clone(),
                     penalty: Some(Arc::clone(&direction.s_tau)),
                 })),
-                ld_s,
+                ld_s: geometry.pld.tau_gradient_component(&direction.s_tau),
                 b_depends_on_beta: !is_gaussian_identity,
                 is_penalty_like: dir.is_penalty_like,
             });
@@ -515,9 +504,7 @@ impl<'a> RemlState<'a> {
 
         // `ld_s` contracts the components the factorization was built from: the
         // split-projected `S̃_k`, not the term layer's raw blocks (#2454).
-        let s_k = Self::canonical_penalty_matrices(
-            &bundle.applied_canonical_penalties(&self.canonical_penalties)?,
-        );
+        let penalties = bundle.applied_canonical_penalties(&self.canonical_penalties)?;
         let ext_geometry = Arc::clone(&geometry);
         let rho_geometry = Arc::clone(&geometry);
         Ok(TauObjects {
@@ -526,22 +513,29 @@ impl<'a> RemlState<'a> {
             second_order: Some(TauSecondOrder {
                 ext_pair: Box::new(move |i: usize, j: usize| ext_geometry.tau_tau_pair(i, j)),
                 rho_ext_pair: Box::new(move |k: usize, j: usize| {
-                    let partial = rho_geometry.penalty_partials[j][k].as_ref();
-                    let b_mat = partial.map_or_else(
-                        || Array2::zeros((p, p)),
-                        |matrix| matrix * lambdas[k],
+                    let moved = rho_geometry.penalty_partials[j][k].as_ref();
+                    let (a, g) = moved.map_or_else(
+                        || (0.0, Array1::zeros(p)),
+                        |moved| moved.at(&rho_geometry.beta),
                     );
-                    let g = b_mat.dot(&rho_geometry.beta);
                     Ok(HyperCoordPair {
-                        a: 0.5 * rho_geometry.beta.dot(&g),
+                        a,
                         g,
-                        b_mat,
-                        b_operator: None,
+                        b_mat: Array2::zeros(if moved.is_some() { (0, 0) } else { (p, p) }),
+                        b_operator: moved.map(|moved| {
+                            Arc::new(DesignDriftOperator {
+                                x: Arc::clone(&rho_geometry.x),
+                                moved: Vec::new(),
+                                cross: None,
+                                curvature: None,
+                                penalty: Some(Arc::clone(moved)),
+                            }) as Arc<dyn super::reml_outer_engine::HyperOperator>
+                        }),
                         ld_s: rho_geometry.pld.rho_tau_hessian_component(
-                            &s_k[k],
+                            &penalties[k],
                             lambdas[k],
-                            &rho_geometry.directions[j].s_tau.total,
-                            partial,
+                            &rho_geometry.reduced[j],
+                            moved.map(|moved| &**moved),
                         ),
                     })
                 }),

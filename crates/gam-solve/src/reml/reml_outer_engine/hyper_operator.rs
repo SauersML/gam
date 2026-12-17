@@ -679,7 +679,7 @@ impl DesignDriftOperator {
             &half + &half.t()
         };
         if let Some(penalty) = self.penalty.as_ref() {
-            out += &dense_projected_matrix(&penalty.total, factor);
+            out += &penalty.within(factor);
         }
         out
     }

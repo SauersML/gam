@@ -381,7 +381,7 @@ fn matern_penalties_have_mixed_derivatives_for_two_axes() {
     assert_eq!(derivatives.penalties_cross_pairs, vec![(0, 1)]);
     let mixed = derivatives.penalties_cross_provider.as_ref().expect("a source").evaluate(0, 1);
     let mixed = mixed.expect("the mixed derivatives");
-    assert!(!mixed.is_empty() && mixed.iter().all(|penalty| penalty.dim() == (width, width)));
+    assert!(!mixed.is_empty() && mixed.iter().all(|penalty| penalty.matrix.dim() == (width, width)));
 }
 
 /// With this power and only the constants free, some weights on three centers have a negative

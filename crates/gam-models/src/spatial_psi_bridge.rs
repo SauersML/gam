@@ -447,7 +447,8 @@ pub(crate) fn build_block_spatial_psi_derivatives_with_transform(
                 .map(|op| transform.transform_operator(op))
                 .transpose()?;
             let penalty_indices = info.penalty_indices.clone();
-            let embed_penalty = |local: &Array2<f64>| -> Array2<f64> {
+            let embed_penalty = |local: &gam_terms::basis::PenaltyPsiDerivative| -> Array2<f64> {
+                let local = &local.matrix;
                 let embedded = if local.nrows() == 0 || local.ncols() == 0 {
                     Array2::<f64>::zeros((info.total_p, info.total_p))
                 } else {
@@ -462,7 +463,7 @@ pub(crate) fn build_block_spatial_psi_derivatives_with_transform(
                 .zip(
                     info.s_psi_components_local
                         .into_iter()
-                        .map(|local| embed_penalty(&local.matrix)),
+                        .map(|local| embed_penalty(&local)),
                 )
                 .collect();
             s_components.extend(std::mem::take(&mut owned.first[psi_idx]));

@@ -1502,7 +1502,7 @@ pub fn build_duchon_basis_log_kappa_aniso_derivativeswith_collocationwithworkspa
             );
         }
         penalties_first.push(first.into_iter().map(PenaltyPsiDerivative::from).collect());
-        penalties_second_diag.push(second);
+        penalties_second_diag.push(second.into_iter().map(PenaltyPsiDerivative::from).collect());
     }
     result.penalties_first = penalties_first;
     result.penalties_second_diag = penalties_second_diag;
@@ -1573,7 +1573,7 @@ pub fn build_duchon_basis_log_kappa_derivativeswith_collocationwithworkspace(
     Ok(BasisPsiDerivativeBundle::operator_backed(
         design_operator,
         penalties_derivative.into_iter().map(PenaltyPsiDerivative::from).collect(),
-        penaltiessecond_derivative,
+        penaltiessecond_derivative.into_iter().map(PenaltyPsiDerivative::from).collect(),
     ))
 }
 

@@ -4,12 +4,16 @@
 //! Each is the likelihood's share, which the family supplies, plus the penalty's and the
 //! Jeffreys term's, which are assembled here and nowhere else.
 use super::*;
+use gam_solve::estimate::reml::penalty_logdet::ReducedMotion;
+use gam_terms::construction::CanonicalPenalty;
 
 /// `∂S_λ/∂ψ` of an axis that moves its block's penalties.
 struct AxisPenalty {
     block: usize,
     local: usize,
-    derivative: Array2<f64>,
+    derivative: PenaltyMotion,
+    /// The derivative on the eigenspaces of the block's penalty.
+    reduced: ReducedMotion,
 }
 
 /// One row of a ψψ block: the pair of an axis with another axis, or with a direction.
@@ -28,7 +32,8 @@ pub struct PsiCalculus<F> {
     beta: Array1<f64>,
     ranges: Vec<(usize, usize)>,
     lambdas: Vec<Array1<f64>>,
-    logdet_s: Vec<PenaltyPseudologdet>,
+    /// `log|S_λ|₊` of each block with the penalties it was built from.
+    logdet_s: Vec<(PenaltyPseudologdet, Vec<CanonicalPenalty>)>,
     penalties: Vec<Option<AxisPenalty>>,
     workspace: Option<Arc<dyn ExactNewtonJointPsiWorkspace>>,
     jeffreys_rows: JeffreysPsiWorkspace,
@@ -205,19 +210,18 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> PsiCalculus<F> {
             .map(|block| roots.block_terms(block).map(|term| term.lambda).collect())
             .collect();
         let ranges = block_param_ranges(specs);
+        let logdet_s = roots.pseudologdets()?;
         let penalties = (0..layout.len())
             .map(|psi| {
-                layout.design_derivative(psi).map(|(block, local, derivative)| AxisPenalty {
-                    block,
-                    local,
-                    derivative: assemble_block_local_s_psi(
-                        derivative,
-                        &lambdas[block],
-                        ranges[block].1 - ranges[block].0,
-                    ),
-                })
+                let Some((block, local, derivative)) = layout.design_derivative(psi) else {
+                    return Ok(None);
+                };
+                let width = ranges[block].1 - ranges[block].0;
+                let derivative = assemble_block_local_s_psi(derivative, &lambdas[block], width)?;
+                let reduced = logdet_s[block].0.reduced_motion(&derivative);
+                Ok(Some(AxisPenalty { block, local, derivative, reduced }))
             })
-            .collect();
+            .collect::<Result<Vec<_>, CustomFamilyError>>()?;
         let calculus = Self {
             family: family.clone(),
             states: states.to_vec(),
@@ -226,7 +230,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> PsiCalculus<F> {
             beta: flatten_state_betas(states, specs),
             ranges,
             lambdas,
-            logdet_s: roots.pseudologdets()?,
+            logdet_s,
             penalties,
             workspace,
             jeffreys_rows,
@@ -296,7 +300,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> PsiCalculus<F> {
             let penalties = self.penalties.iter().flatten();
             jeffreys.refuse_a_moving_span(
                 &self.layout,
-                penalties.map(|penalty| (penalty.block, &penalty.derivative)),
+                penalties.map(|penalty| (penalty.block, &penalty.derivative.total)),
             )?;
         }
         let mut jeffreys = match self.jeffreys.as_ref() {
@@ -325,25 +329,24 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> PsiCalculus<F> {
                 let mut ld_s = 0.0;
                 if let Some(penalty) = penalty {
                     let (start, end) = self.ranges[penalty.block];
-                    let beta = self.beta.slice(s![start..end]);
-                    let s_beta = penalty.derivative.dot(&beta);
-                    a += 0.5 * beta.dot(&s_beta);
+                    let (energy, s_beta) =
+                        penalty.derivative.at(&self.beta.slice(s![start..end]).to_owned());
+                    a += energy;
                     g.slice_mut(s![start..end]).scaled_add(1.0, &s_beta);
                     match drift.dense.as_mut() {
                         Some(dense) => dense
                             .slice_mut(s![start..end, start..end])
-                            .scaled_add(1.0, &penalty.derivative),
+                            .scaled_add(1.0, &penalty.derivative.total),
                         None => {
                             drift.block_local = Some(BlockLocalDrift {
-                                local: penalty.derivative.clone(),
+                                local: penalty.derivative.total.clone(),
                                 start,
                                 end,
                                 total_dim: total,
                             })
                         }
                     }
-                    ld_s =
-                        self.logdet_s[penalty.block].tau_gradient_component(&penalty.derivative);
+                    ld_s = penalty.reduced.trace();
                 }
                 // The criterion subtracts `Φ` and its curvature adds the Jeffreys curvature.
                 if let Some(motion) = jeffreys.next() {
@@ -394,40 +397,37 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> PsiCalculus<F> {
         let Some(own) = self.penalties[i].as_ref() else {
             return Ok(row);
         };
-        let moved: Vec<(f64, &AxisPenalty)> = alpha
-            .iter()
-            .zip(&self.penalties)
-            .filter(|(weight, _)| **weight != 0.0)
-            .filter_map(|(weight, other)| Some((*weight, other.as_ref()?)))
-            .filter(|(_, other)| other.block == own.block)
-            .collect();
-        if moved.is_empty() {
+        let (start, end) = self.ranges[own.block];
+        let beta = self.beta.slice(s![start..end]).to_owned();
+        let mut second = Array2::<f64>::zeros((0, 0));
+        for (&weight, other) in alpha.iter().zip(&self.penalties) {
+            let Some(other) = other.as_ref().filter(|other| other.block == own.block) else {
+                continue;
+            };
+            if weight == 0.0 {
+                continue;
+            }
+            let moved = assemble_block_local_s_psi_psi(
+                &self.layout.design_derivative_blocks()[own.block][own.local],
+                other.local,
+                &self.lambdas[own.block],
+                end - start,
+            )?;
+            let (energy, s_beta) = moved.at(&beta);
+            row.objective += weight * energy;
+            row.score.slice_mut(s![start..end]).scaled_add(weight, &s_beta);
+            let logdet = &self.logdet_s[own.block].0;
+            row.ld_s +=
+                weight * logdet.tau_hessian_component(&own.reduced, &other.reduced, Some(&moved));
+            if second.is_empty() {
+                second = moved.total * weight;
+            } else {
+                second.scaled_add(weight, &moved.total);
+            }
+        }
+        if second.is_empty() {
             return Ok(row);
         }
-        let (start, end) = self.ranges[own.block];
-        let mut first = Array2::<f64>::zeros((end - start, end - start));
-        let mut second = first.clone();
-        for (weight, other) in moved {
-            first.scaled_add(weight, &other.derivative);
-            second.scaled_add(
-                weight,
-                &assemble_block_local_s_psi_psi(
-                    &self.layout.design_derivative_blocks()[own.block][own.local],
-                    other.local,
-                    &self.lambdas[own.block],
-                    end - start,
-                ),
-            );
-        }
-        let beta = self.beta.slice(s![start..end]);
-        let s_beta = second.dot(&beta);
-        row.objective += 0.5 * beta.dot(&s_beta);
-        row.score.slice_mut(s![start..end]).scaled_add(1.0, &s_beta);
-        row.ld_s = self.logdet_s[own.block].tau_hessian_component(
-            &own.derivative,
-            &first,
-            Some(&second),
-        );
         row.hessian = match row.hessian {
             DriftDerivResult::Dense(mut matrix) => {
                 matrix
@@ -684,25 +684,23 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> PsiCalculus<F> {
         let (start, end) = self.ranges[block];
         let lambda = self.lambdas[block][before];
         let mut only = Array1::zeros(self.lambdas[block].len());
-        only[before] = 1.0;
+        only[before] = lambda;
         let moved = assemble_block_local_s_psi(
             &self.layout.design_derivative_blocks()[axis.block][axis.local],
             &only,
             end - start,
-        );
-        pair.ld_s = self.logdet_s[block].rho_tau_hessian_component(
-            &self.specs[block].penalties[before].to_dense(),
+        )?;
+        let (logdet, penalties) = &self.logdet_s[block];
+        pair.ld_s = logdet.rho_tau_hessian_component(
+            &penalties[before],
             lambda,
-            &axis.derivative,
+            &axis.reduced,
             Some(&moved),
         );
-        let beta = self.beta.slice(s![start..end]);
-        let s_beta = moved.dot(&beta) * lambda;
-        pair.a = 0.5 * beta.dot(&s_beta);
+        let (energy, s_beta) = moved.at(&self.beta.slice(s![start..end]).to_owned());
+        pair.a = energy;
         pair.g.slice_mut(s![start..end]).assign(&s_beta);
-        pair.b_mat
-            .slice_mut(s![start..end, start..end])
-            .scaled_add(lambda, &moved);
+        pair.b_mat.slice_mut(s![start..end, start..end]).assign(&moved.total);
         Ok(pair)
     }
 

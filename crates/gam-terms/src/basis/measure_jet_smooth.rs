@@ -3115,12 +3115,12 @@ pub fn build_measure_jet_basis_psi_derivatives(
     let n_cands = raw.len();
     let mut penalties_first: Vec<Vec<PenaltyPsiDerivative>> =
         (0..n_coords).map(|_| Vec::with_capacity(n_cands)).collect();
-    let mut penalties_second_diag: Vec<Vec<Array2<f64>>> =
+    let mut penalties_second_diag: Vec<Vec<PenaltyPsiDerivative>> =
         (0..n_coords).map(|_| Vec::with_capacity(n_cands)).collect();
     // Cross matrices per pair per candidate, precomputed eagerly (the
     // candidate count is the band length, not the data size) and served
     // through the on-demand provider.
-    let mut crosses: Vec<Vec<Array2<f64>>> = (0..pairs.len()).map(|_| Vec::new()).collect();
+    let mut crosses: Vec<Vec<PenaltyPsiDerivative>> = (0..pairs.len()).map(|_| Vec::new()).collect();
     for candidate in &raw {
         let s_raw = &candidate.value;
         for coord in 0..n_coords {
@@ -3130,7 +3130,7 @@ pub fn build_measure_jet_basis_psi_derivatives(
                 &candidate.second_diag[coord],
             );
             penalties_first[coord].push(s_first.into());
-            penalties_second_diag[coord].push(s_second);
+            penalties_second_diag[coord].push(s_second.into());
         }
         for (pair_idx, &(a, b)) in pairs.iter().enumerate() {
             let cross_raw_mat = normalize_penalty_cross_psi_derivative(
@@ -3139,11 +3139,11 @@ pub fn build_measure_jet_basis_psi_derivatives(
                 &candidate.first[b],
                 &candidate.cross[pair_idx],
             );
-            crosses[pair_idx].push(cross_raw_mat);
+            crosses[pair_idx].push(cross_raw_mat.into());
         }
     }
 
-    let pair_index: Vec<((usize, usize), Vec<Array2<f64>>)> =
+    let pair_index: Vec<((usize, usize), Vec<PenaltyPsiDerivative>)> =
         pairs.iter().copied().zip(crosses.into_iter()).collect();
     let provider = AnisoPenaltyCrossProvider::new(move |a, b| {
         pair_index
@@ -4031,6 +4031,7 @@ mod tests {
                 );
             }
             for (analytic, finite_difference) in derivs.penalties_second_diag[0][candidate]
+                .matrix
                 .iter()
                 .zip(fd_penalty_second.iter())
             {

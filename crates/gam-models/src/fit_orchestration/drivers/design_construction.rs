@@ -4412,7 +4412,10 @@ fn try_build_spatial_term_log_kappa_aniso_derivativeinfos(
             let penalties_cross_provider = penalties_cross_provider.clone();
             let keep_cross = keep.clone();
             Some(std::sync::Arc::new(
-                move |b_axis: usize| -> Result<Vec<Array2<f64>>, EstimationError> {
+                move |b_axis: usize| -> Result<
+                    Vec<gam_terms::basis::PenaltyPsiDerivative>,
+                    EstimationError,
+                > {
                     if b_axis == a {
                         return Ok(Vec::new());
                     }
@@ -4434,7 +4437,10 @@ fn try_build_spatial_term_log_kappa_aniso_derivativeinfos(
                 },
             )
                 as std::sync::Arc<
-                    dyn Fn(usize) -> Result<Vec<Array2<f64>>, EstimationError>
+                    dyn Fn(
+                            usize,
+                        )
+                            -> Result<Vec<gam_terms::basis::PenaltyPsiDerivative>, EstimationError>
                         + Send
                         + Sync
                         + 'static,

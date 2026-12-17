@@ -7,6 +7,7 @@
 use gam_terms::inference::basis_adequacy::{
     BasisAdequacyResult, CanonicalExponentialFamily, NullModel, Refusal, gather_design_rows,
 };
+use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
 /// Why a term's adequacy check produced (or failed to produce) a verdict.
 ///
@@ -560,6 +561,9 @@ pub fn basis_adequacy_report(
     if terms.is_empty() || terms.len() != spec.smooth_terms.len() || data.nrows() != n_rows {
         return Vec::new();
     }
+    let widths: Vec<usize> = terms.iter().map(|term| term.coeff_range.len()).collect();
+    let widest = widths.iter().map(|&width| enrichment_target(width)).max();
+    let widest = widest.unwrap_or(ENRICHMENT_WIDTH_MIN);
     let smooth_start = design.design.ncols().saturating_sub(design.smooth.total_smooth_cols());
     let per_term_edf = |idx: usize| -> Option<f64> {
         let penalties = design.smooth_term_penalty_range(idx).ok().flatten()?;
@@ -571,13 +575,7 @@ pub fn basis_adequacy_report(
     // The conditional law costs more the wider the design is, so it has a row budget of its
     // own, at the widest enrichment any term can ask for.
     let reference_cap = match response.canonical_family {
-        Some(_) => {
-            let widest = terms.iter().map(|term| enrichment_target(term.coeff_range.len())).max();
-            conditional_reference_row_cap(
-                design.design.ncols(),
-                widest.unwrap_or(ENRICHMENT_WIDTH_MIN),
-            )
-        }
+        Some(_) => conditional_reference_row_cap(design.design.ncols(), widest),
         None => usize::MAX,
     };
     let rows = report_rows(n_rows, design.design.ncols(), reference_cap);
@@ -588,8 +586,8 @@ pub fn basis_adequacy_report(
     };
     let test = |idx: usize| -> Result<(usize, BasisAdequacyResult), BasisAdequacyProvenance> {
         let model = model.as_ref().map_err(|reason| *reason)?;
-        let width = terms[idx].coeff_range.len();
-        let enrichment = term_enrichment(&spec.smooth_terms[idx].basis, data, &rows, width)?;
+        let basis = &spec.smooth_terms[idx].basis;
+        let enrichment = term_enrichment(basis, data, &rows, widths[idx])?;
         let columns = enrichment.ncols();
         let result = model.test(enrichment).map_err(|refusal| match refusal {
             Refusal::NoTest => BasisAdequacyProvenance::StatisticUnavailable,
@@ -597,16 +595,26 @@ pub fn basis_adequacy_report(
         })?;
         Ok((columns, result))
     };
+    // Side by side, as many as have their finer bases in the memory that one may use.
+    let bytes = 8.0 * (rows.len() * widest) as f64;
+    let together = ((ENRICHMENT_BYTE_BUDGET / bytes) as usize).clamp(1, terms.len());
     (0..terms.len())
-        .map(|idx| {
-            let (measured, provenance) = match test(idx) {
+        .step_by(together)
+        .flat_map(|first| {
+            let group = first..(first + together).min(terms.len());
+            gam_runtime::parallel::fan_out(|| {
+                group.into_par_iter().map(|idx| (idx, test(idx))).collect::<Vec<_>>()
+            })
+        })
+        .map(|(idx, tested)| {
+            let (measured, provenance) = match tested {
                 Ok(measured) => (Some(measured), BasisAdequacyProvenance::RadialEnrichment),
                 Err(reason) => (None, reason),
             };
             BasisAdequacyRow {
                 name: terms[idx].name.clone(),
                 term_idx: idx,
-                basis_dim: terms[idx].coeff_range.len(),
+                basis_dim: widths[idx],
                 nullspace_dim: terms[idx].wald_unpenalized_dim(),
                 edf: per_term_edf(idx),
                 enrichment_dim: measured.as_ref().map(|(columns, _)| *columns),

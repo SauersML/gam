@@ -405,9 +405,8 @@ impl FirthLaplace {
                             }
                             (None, Some(col), Some(geometry)) => {
                                 let eta = geometry.forward(col, modes[i])? * -1.0;
-                                let penalty = geometry.penalty_partials[col][i].as_ref();
-                                along(None, Some(&eta), None)
-                                    + lambdas[i] * along(None, None, penalty)
+                                let moved = geometry.penalty_partials[col][i].as_ref();
+                                along(None, Some(&eta), moved.map(|moved| &moved.total))
                             }
                             _ if i == j => along(None, None, Some(&penalty_drifts[i])),
                             _ => 0.0,

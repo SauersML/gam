@@ -1623,15 +1623,6 @@ impl PenaltyPseudologdet {
 
     // ── Reduced-space representations ──────────────────────────────────────
 
-    /// Compute Y = W^T M W for an arbitrary symmetric matrix M.
-    ///
-    /// This gives the reduced (rank × rank) representation of S⁺ M:
-    /// tr(Y) = tr(S⁺ M), and tr(Y_a Y_b^T) = tr(S⁺ M_a S⁺ M_b).
-    pub(crate) fn reduced(&self, m: &Array2<f64>) -> Array2<f64> {
-        let wt_m = self.w_factor.t().dot(m);
-        wt_m.dot(&self.w_factor)
-    }
-
     /// The reduced penalty projection `Y = WᵀSW` for a PSD `S = RᵀR`, built as
     /// the GRAM of `M = R·W` instead of by contracting `S`.
     ///
@@ -1654,19 +1645,15 @@ impl PenaltyPseudologdet {
         m.t().dot(m)
     }
 
-    /// Compute the leakage matrix L = U₊^T M U₀ for the moving-nullspace correction.
-    ///
-    /// Returns `None` if the nullspace is empty (no correction needed).
-    /// Compute W^T M U₀ for the moving-nullspace correction.
-    ///
-    /// Returns the rank × nullity matrix whose row j is (w_j^T M U₀).
-    /// The downstream `moving_nullspace_correction` weights each row by
-    /// σ_j^{-1} = √(inv_evals_sq[j]) to form the trace without ever
-    /// materializing L = U₊^T M U₀ explicitly.
-    pub(crate) fn leakage(&self, m: &Array2<f64>) -> Option<Array2<f64>> {
-        let u_null = self.u_null.as_ref()?;
-        let wt_m = self.w_factor.t().dot(m);
-        Some(wt_m.dot(u_null))
+    /// `S'` on the two eigenspaces of `S`, which every pair of the coordinate reads.
+    pub fn reduced_motion(&self, moved: &super::PenaltyMotion) -> ReducedMotion {
+        if self.rank == 0 {
+            return ReducedMotion { kept: Array2::zeros((0, 0)), leaked: None };
+        }
+        ReducedMotion {
+            kept: moved.within(&self.w_factor),
+            leaked: self.u_null.as_ref().map(|u_null| moved.between(&self.w_factor, u_null)),
+        }
     }
 
     /// Compute the moving-nullspace correction: 2 tr(Σ₊⁻² L_i L_j^T)
@@ -1676,9 +1663,8 @@ impl PenaltyPseudologdet {
     /// the nullspace of S. For ρ-only parameters (which just scale fixed S_k),
     /// the nullspace is fixed and this correction is zero.
     ///
-    /// Takes the W^T S_{τ_i} U₀ matrices (from `leakage()`) rather than
-    /// the full L_i, to avoid recomputing.
-    pub(crate) fn moving_nullspace_correction(
+    /// Takes the W^T S_{τ_i} U₀ matrices of [`ReducedMotion`] rather than the full L_i.
+    fn moving_nullspace_correction(
         &self,
         wt_si_u0: &Array2<f64>,
         wt_sj_u0: &Array2<f64>,
@@ -1895,125 +1881,72 @@ impl PenaltyPseudologdet {
 
     // ── τ/ψ-parameter derivatives (design-moving) ─────────────────────────
 
-    /// First derivative of log|S|₊ w.r.t. a design-moving parameter τ_i.
-    ///
-    /// Given S_{τ_i} = ∂S/∂τ_i, returns tr(S⁺ S_{τ_i}).
-    pub fn tau_gradient_component(&self, s_tau_i: &Array2<f64>) -> f64 {
-        if self.rank == 0 {
-            return 0.0;
-        }
-        let y = self.reduced(s_tau_i);
-        (0..self.rank).map(|i| y[[i, i]]).sum()
+    /// `tr(S⁺S')`, the derivative of `log|S|₊` along a coordinate of the length scale. For a
+    /// second derivative of `S` it is the linear part of [`Self::tau_hessian_component`].
+    pub fn tau_gradient_component(&self, moved: &super::PenaltyMotion) -> f64 {
+        // `W` with `WWᵀ = S⁺` is large where `S` is small.
+        if self.rank == 0 { 0.0 } else { moved.trace_within(&self.w_factor) }
     }
 
-    /// Second derivative of log|S|₊ w.r.t. design-moving parameters τ_i, τ_j.
+    /// The second derivative of `log|S|₊` along two coordinates of the length scale,
     ///
     /// ```text
-    /// ∂²_τi τj L = tr(S⁺ S_{τ_i τ_j}) − tr(S⁺ S_{τ_i} S⁺ S_{τ_j})
-    ///              + 2 tr(Σ₊⁻² L_i L_j^T)
+    /// tr(S⁺ S_ij) − tr(S⁺ S_i S⁺ S_j) + 2 tr(Σ₊⁻² L_i L_jᵀ)
     /// ```
     ///
-    /// where L_i = U₊^T S_{τ_i} U₀ is the leakage into the null eigenspace.
-    ///
-    /// `s_tau_ij` is ∂²S/∂τ_i∂τ_j (may be `None` if zero, e.g. for pure first-order
-    /// interactions).
+    /// where `L_i = U₊ᵀ S_i U₀` leaks into the null eigenspace. `second` is `S_ij`, `None` where
+    /// it is zero.
     pub fn tau_hessian_component(
         &self,
-        s_tau_i: &Array2<f64>,
-        s_tau_j: &Array2<f64>,
-        s_tau_ij: Option<&Array2<f64>>,
+        i: &ReducedMotion,
+        j: &ReducedMotion,
+        second: Option<&super::PenaltyMotion>,
     ) -> f64 {
-        if self.rank == 0 {
-            return 0.0;
-        }
-
-        // Reduced-space Y_i = W^T S_{τ_i} W (rank × rank); avoids materializing
-        // the dense p×p pseudo-inverse and the p×p×p×p×p chain
-        // `S⁺ · S_{τ_i} · S⁺`.  Identities used:
-        //   tr(S⁺ M)              = tr(W^T M W) = tr(Y_M)
-        //   tr(S⁺ S_τi S⁺ S_τj)   = tr((W^T S_τi W)(W^T S_τj W))  [cyclic on S⁺=WW^T]
-        // Both Y_τi and Y_τj are symmetric (S_τi, S_τj symmetric), so
-        // tr(Y_i Y_j) = tr(Y_i Y_j^T) = `trace_dense_product`.
-        let y_i = self.reduced(s_tau_i);
-        let y_j = self.reduced(s_tau_j);
-
-        // tr(S⁺ S_{τ_i τ_j}) = tr(W^T S_{ij} W).
-        let linear = if let Some(s_ij) = s_tau_ij {
-            let y_ij = self.reduced(s_ij);
-            (0..self.rank).map(|r| y_ij[[r, r]]).sum::<f64>()
-        } else {
-            0.0
+        let linear = second.map_or(0.0, |second| self.tau_gradient_component(second));
+        // `tr(S⁺S_iS⁺S_j) = tr((WᵀS_iW)(WᵀS_jW))`, and both factors are symmetric.
+        let quad = Self::trace_dense_product(&i.kept, &j.kept);
+        let leaked = match (&i.leaked, &j.leaked) {
+            (Some(i), Some(j)) => self.moving_nullspace_correction(i, j),
+            _ => 0.0,
         };
-
-        // tr(S⁺ S_{τ_i} S⁺ S_{τ_j}) = tr(Y_i Y_j).
-        let quad = Self::trace_dense_product(&y_i, &y_j);
-
-        // Moving-nullspace correction: 2 tr(Σ₊⁻² L_i L_j^T).
-        let nullspace_correction = if self.u_null.is_some() {
-            let li = self.leakage(s_tau_i);
-            let lj = self.leakage(s_tau_j);
-            match (li, lj) {
-                (Some(ref wt_i_u0), Some(ref wt_j_u0)) => {
-                    self.moving_nullspace_correction(wt_i_u0, wt_j_u0)
-                }
-                _ => 0.0,
-            }
-        } else {
-            0.0
-        };
-
-        linear - quad + nullspace_correction
+        linear - quad + leaked
     }
 
     // ── Mixed ρ×τ derivatives ──────────────────────────────────────────────
 
-    /// Mixed second derivative ∂²/(∂ρ_k ∂τ_i) log|S|₊.
+    /// The second derivative of `log|S|₊` along the log strength of one penalty `S_k = RᵀR` and a
+    /// coordinate of the length scale, `tr(S⁺ λ_kS_k') − λ_k tr(S⁺ S_k S⁺ S')`.
     ///
-    /// For S(ρ, τ) = Σ_k λ_k S_k(τ):
-    ///
-    /// ```text
-    /// ∂²_ρk τi L = λ_k [tr(S⁺ ∂_{τ_i} S_k) − tr(S⁺ S_k S⁺ S_{τ_i})]
-    /// ```
-    ///
-    /// If S_k does NOT depend on τ_i (the common case for pure ρ-scaling),
-    /// then ∂_{τ_i} S_k = 0, and this simplifies to:
-    ///
-    /// ```text
-    /// ∂²_ρk τi L = −λ_k tr(S⁺ S_k S⁺ S_{τ_i})
-    /// ```
-    ///
-    /// `ds_k_dtau_i` is ∂S_k/∂τ_i; pass `None` if S_k does not depend on τ_i.
+    /// `along` is `S'`, the derivative of the whole penalty, and `moved` is `λ_kS_k'`, `None` where
+    /// the coordinate does not move this penalty.
     pub fn rho_tau_hessian_component(
         &self,
-        s_k: &Array2<f64>,
+        penalty: &gam_terms::construction::CanonicalPenalty,
         lambda_k: f64,
-        s_tau_i: &Array2<f64>,
-        ds_k_dtau_i: Option<&Array2<f64>>,
+        along: &ReducedMotion,
+        moved: Option<&super::PenaltyMotion>,
     ) -> f64 {
         if self.rank == 0 {
             return 0.0;
         }
+        let root = penalty.root.dot(&self.w_factor.slice(s![penalty.col_range.clone(), ..]));
+        let quad = (&root.dot(&along.kept) * &root).sum();
+        moved.map_or(0.0, |moved| self.tau_gradient_component(moved)) - lambda_k * quad
+    }
+}
 
-        // Reduced-space form (see `tau_hessian_component`):
-        //   tr(S⁺ M)            = tr(W^T M W)
-        //   tr(S⁺ S_k S⁺ S_τi)  = tr((W^T S_k W)(W^T S_τi W))
-        // This avoids materializing the p×p pseudo-inverse and the
-        // cubic `S⁺ · S_k · S⁺` chain.
-        let y_k = self.reduced(s_k);
-        let y_tau_i = self.reduced(s_tau_i);
+/// A derivative `S'` of the penalty along the length scale on the eigenspaces of `S`.
+pub struct ReducedMotion {
+    /// `WᵀS'W` for `WWᵀ = S⁺`.
+    kept: Array2<f64>,
+    /// `WᵀS'U₀`, where `S` has a null space.
+    leaked: Option<Array2<f64>>,
+}
 
-        // tr(S⁺ S_k S⁺ S_{τ_i}) = tr(Y_k Y_τi).  Both Y_k and Y_τi are
-        // symmetric, so the product trace matches `trace_dense_product`.
-        let quad = Self::trace_dense_product(&y_k, &y_tau_i);
-
-        let linear = if let Some(dsk) = ds_k_dtau_i {
-            let y_dsk = self.reduced(dsk);
-            (0..self.rank).map(|r| y_dsk[[r, r]]).sum::<f64>()
-        } else {
-            0.0
-        };
-
-        lambda_k * (linear - quad)
+impl ReducedMotion {
+    /// `tr(S⁺S')`.
+    pub fn trace(&self) -> f64 {
+        self.kept.diag().sum()
     }
 }
 
@@ -2057,7 +1990,21 @@ mod tests {
     }
 
     use super::*;
+    use crate::estimate::reml::{HyperPenaltyDerivative, PenaltyMotion};
     use ndarray::array;
+
+    fn motion(derivative: impl Into<gam_terms::basis::PenaltyPsiDerivative>) -> PenaltyMotion {
+        let derivative = derivative.into();
+        let p = derivative.matrix.nrows();
+        let part = HyperPenaltyDerivative::from_embedded(derivative, 0..p, p);
+        PenaltyMotion::new([(1.0, part)], p).expect("one square derivative")
+    }
+
+    /// The second derivative along one coordinate from `S'` and `S''`.
+    fn second_along(pld: &PenaltyPseudologdet, first: &Array2<f64>, second: &Array2<f64>) -> f64 {
+        let along = pld.reduced_motion(&motion(first.clone()));
+        pld.tau_hessian_component(&along, &along, Some(&motion(second.clone())))
+    }
 
     #[test]
     fn dense_product_trace_accepts_nonstandard_owned_layouts() {
@@ -2148,7 +2095,7 @@ mod tests {
 
         // Gradient: exact = 2 / det.
         let exact_grad = 2.0 / det;
-        let grad = pld.tau_gradient_component(&s_tau);
+        let grad = pld.tau_gradient_component(&motion(s_tau.clone()));
         assert!(
             (grad - exact_grad).abs() < 1e-12,
             "τ gradient: analytic={grad}, exact={exact_grad}"
@@ -2156,7 +2103,7 @@ mod tests {
 
         // Hessian: exact = -4 / det².
         let exact_hess = -4.0 / (det * det);
-        let hess = pld.tau_hessian_component(&s_tau, &s_tau, Some(&s_tau_tau));
+        let hess = second_along(&pld, &s_tau, &s_tau_tau);
         assert!(
             (hess - exact_hess).abs() < 1e-12,
             "τ hessian: analytic={hess}, exact={exact_hess}"
@@ -2390,7 +2337,7 @@ mod tests {
         let pld = PenaltyPseudologdet::from_assembled(s_mat, None).unwrap();
         assert_eq!(pld.rank(), 2);
 
-        let grad = pld.tau_gradient_component(&s_psi);
+        let grad = pld.tau_gradient_component(&motion(s_psi));
 
         // The gradient of log(s₁) + log(s₂) w.r.t. a rotation is zero.
         assert!(
@@ -2399,25 +2346,47 @@ mod tests {
         );
     }
 
-    /// `S = AᵀA` moves as `e^{2ψ}` in both of its directions, so `log|S|` has the slope 4. One
-    /// direction has 1e-12 of the other's strength: the rounding of `S'` counts 1e12 times there.
+    /// `A = diag(e^ψ, 1e-6·e^{3ψ})·Q` and `S = AᵀA`, so `log|S|` is `8ψ` and a constant: its slope
+    /// is 8 and its second derivatives are zero, also with the log strength. The terms of each are
+    /// about 40. One direction has 1e-12 of the other's penalty, and the rounding of the matrices
+    /// `S'` and `S''` counts 1e12 times there.
     #[test]
-    pub(crate) fn the_slope_along_a_length_scale_reads_the_penaltys_factors() {
+    pub(crate) fn the_derivatives_along_a_length_scale_read_the_penaltys_factors() {
         let turn = array![[0.6, 0.8], [-0.8, 0.6]];
-        let factor = array![[1.0, 0.0], [0.0, 1e-6]].dot(&turn);
-        let penalty = gam_terms::construction::CanonicalPenalty::from_dense_root(factor.clone(), 2);
-        let pld = PenaltyPseudologdet::from_penalties(&[penalty], &[1.0], 2).unwrap();
+        let side = |order: i32| {
+            let weak = 1e-6 * 3.0_f64.powi(order);
+            std::sync::Arc::new(array![[1.0, 0.0], [0.0, weak]].dot(&turn))
+        };
+        let (factor, slope, bend) = (side(0), side(1), side(2));
+        let penalty =
+            gam_terms::construction::CanonicalPenalty::from_dense_root(factor.as_ref().clone(), 2);
+        let pld =
+            PenaltyPseudologdet::from_penalties(std::slice::from_ref(&penalty), &[1.0], 2).unwrap();
         assert_eq!(pld.rank(), 2);
 
-        let matrix = factor.t().dot(&factor) * 2.0;
-        let factor = std::sync::Arc::new(factor);
-        let slope = gam_terms::basis::PenaltyPsiDerivative {
-            matrix,
-            factors: Some((factor.clone(), factor)),
+        type Side = std::sync::Arc<Array2<f64>>;
+        let derivative = |factors: Vec<(Side, Side)>| {
+            let matrix = factors.iter().fold(Array2::<f64>::zeros((2, 2)), |sum, (p, q)| {
+                let half: Array2<f64> = p.t().dot(&**q);
+                sum + &half + &half.t()
+            });
+            motion(gam_terms::basis::PenaltyPsiDerivative { matrix, factors })
         };
-        let slope = super::super::HyperPenaltyDerivative::from_embedded(slope, 0..2, 2)
-            .trace_within(&pld.w_factor);
-        assert!((slope - 4.0).abs() < 1e-8, "the slope of log|S| is {slope}, not 4");
+        let first = derivative(vec![(factor.clone(), slope.clone())]);
+        let second = derivative(vec![(factor, bend), (slope.clone(), slope)]);
+        let along = pld.reduced_motion(&first);
+        for (name, found, exact) in [
+            ("slope", pld.tau_gradient_component(&first), 8.0),
+            ("trace of the reduced slope", along.trace(), 8.0),
+            ("second derivative", pld.tau_hessian_component(&along, &along, Some(&second)), 0.0),
+            (
+                "derivative along the length and the strength",
+                pld.rho_tau_hessian_component(&penalty, 1.0, &along, Some(&first)),
+                0.0,
+            ),
+        ] {
+            assert!((found - exact).abs() < 1e-8, "the {name} of log|S| is {found}, not {exact}");
+        }
     }
 
     #[test]
@@ -2447,8 +2416,8 @@ mod tests {
         let assembled =
             PenaltyPseudologdet::from_assembled(s_mat, None).expect("assembled pseudo-logdet");
 
-        let block_hess = block_factored.tau_hessian_component(&s_psi, &s_psi, Some(&s_psi_psi));
-        let assembled_hess = assembled.tau_hessian_component(&s_psi, &s_psi, Some(&s_psi_psi));
+        let block_hess = second_along(&block_factored, &s_psi, &s_psi_psi);
+        let assembled_hess = second_along(&assembled, &s_psi, &s_psi_psi);
 
         assert!(
             assembled_hess.abs() < 1e-10,

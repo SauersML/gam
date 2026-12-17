@@ -932,6 +932,31 @@ impl PolyharmonicBlockCoeff {
         )
     }
 
+    /// The kernel and its first `N − 1` derivatives at `r`.
+    #[inline]
+    pub(crate) fn derivatives<const N: usize>(&self, r: f64) -> Result<[f64; N], BasisError> {
+        if !r.is_finite() || r < 0.0 {
+            crate::bail_invalid_basis!("polyharmonic distance must be finite and non-negative");
+        }
+        let log_r = if self.is_log_case && r > 0.0 { r.ln() } else { 0.0 };
+        Ok(std::array::from_fn(|order| {
+            let exponent = self.power - order as f64;
+            let falling = falling_factorial(self.power, order);
+            let (log_coeff, pure_coeff) = if self.is_log_case {
+                (falling, falling_factorial_derivative(self.power, order))
+            } else {
+                (0.0, falling)
+            };
+            if r <= 0.0 {
+                return log_power_origin_limit(self.c, exponent, log_coeff, pure_coeff);
+            }
+            let radial_power = self
+                .power_i32
+                .map_or_else(|| r.powf(exponent), |power| r.powi(power - order as i32));
+            self.c * radial_power * (log_coeff * log_r + pure_coeff)
+        }))
+    }
+
     #[inline(always)]
     pub(crate) fn origin_limit(&self) -> f64 {
         if self.is_log_case {
@@ -1018,7 +1043,7 @@ pub(crate) fn polyharmonic_kernel_triplet(
     m: f64,
     k_dim: usize,
 ) -> Result<(f64, f64, f64), BasisError> {
-    let (value, first, second, _, _) = polyharmonic_block_jet4(r, m, k_dim)?;
+    let [value, first, second] = PolyharmonicBlockCoeff::new(m, k_dim).derivatives(r)?;
     Ok((value, first, second))
 }
 
@@ -1043,47 +1068,6 @@ pub(crate) fn falling_factorial_derivative(alpha: f64, order: usize) -> f64 {
         total += term;
     }
     total
-}
-
-/// Unified radial jet for one polyharmonic partial-fraction block.
-///
-/// Returns (φ, φ', φ'', φ''', φ'''') from a single consistent evaluation,
-/// sharing normalization constant, r_safe, and log_r. This eliminates the
-/// possibility of numerical drift between the triplet and higher-order
-/// derivative paths.
-pub(crate) fn polyharmonic_block_jet4(
-    r: f64,
-    m: f64,
-    k_dim: usize,
-) -> Result<(f64, f64, f64, f64, f64), BasisError> {
-    if !r.is_finite() || r < 0.0 {
-        crate::bail_invalid_basis!("polyharmonic distance must be finite and non-negative");
-    }
-    let PolyharmonicBlockCoeff {
-        c,
-        power: alpha,
-        power_i32,
-        is_log_case,
-    } = PolyharmonicBlockCoeff::new(m, k_dim);
-    let log_r = if is_log_case && r > 0.0 { r.ln() } else { 0.0 };
-    let mut out = [0.0; 5];
-    for (d, value) in out.iter_mut().enumerate() {
-        let e = alpha - d as f64;
-        let ff = falling_factorial(alpha, d);
-        let (log_coeff, pure_coeff) = if is_log_case {
-            (ff, falling_factorial_derivative(alpha, d))
-        } else {
-            (0.0, ff)
-        };
-        *value = if r <= 0.0 {
-            log_power_origin_limit(c, e, log_coeff, pure_coeff)
-        } else {
-            let radial_power =
-                power_i32.map_or_else(|| r.powf(e), |integral| r.powi(integral - d as i32));
-            c * radial_power * (log_coeff * log_r + pure_coeff)
-        };
-    }
-    Ok((out[0], out[1], out[2], out[3], out[4]))
 }
 
 #[inline(always)]
@@ -3128,9 +3112,10 @@ mod duchon_hybrid_psd_tests {
                 let m = 0.5 * twice_m as f64;
                 let (_, log) = polyharmonic_constant(m, d);
                 let exponent = 2.0 * m - 2.0 - d as f64;
+                let kernel = PolyharmonicBlockCoeff::new(m, d);
                 let residue = |r: f64| {
-                    let (_, first, second, _, _) =
-                        polyharmonic_block_jet4(r, m, d).expect("jet at a positive radius");
+                    let [_, first, second] =
+                        kernel.derivatives(r).expect("derivatives at a positive radius");
                     let slope = (d as f64 - 1.0) * first / r;
                     let lower = polyharmonic_kernel(r, m - 1.0, d);
                     let scale = second.abs() + slope.abs() + lower.abs();
@@ -3204,9 +3189,9 @@ mod duchon_hybrid_psd_tests {
                 };
                 assert_pow_parity("block value", block.eval(r), reference_value);
 
-                let got = polyharmonic_block_jet4(r, m as f64, d)
-                    .expect("the polyharmonic block jet is defined at this fixture radius");
-                let got = [got.0, got.1, got.2, got.3, got.4];
+                let got: [f64; 5] = block
+                    .derivatives(r)
+                    .expect("the block has derivatives at this fixture radius");
                 for derivative in 0..5 {
                     let exponent = alpha - derivative as f64;
                     let falling = falling_factorial(alpha, derivative);

@@ -2249,23 +2249,7 @@ impl std::fmt::Debug for CanonicalPenaltyBlock {
     }
 }
 
-/// The first derivative `S'` of a penalty along a coordinate of the length scale.
-///
-/// `factors` is `(A, A')` where the builder has the penalty as `S = AᵀA`, so `S' = A'ᵀA + AᵀA'`.
-/// Columns `W` that are large where `S` is small, as those of a root of `S⁺` are, have
-/// `tr(WᵀS'W) = 2⟨AW, A'W⟩`. From `S'` alone the rounding of each of its entries counts times the
-/// square of `W`.
-#[derive(Clone, Debug)]
-pub struct PenaltyPsiDerivative {
-    pub matrix: Array2<f64>,
-    pub factors: Option<(std::sync::Arc<Array2<f64>>, std::sync::Arc<Array2<f64>>)>,
-}
-
-impl From<Array2<f64>> for PenaltyPsiDerivative {
-    fn from(matrix: Array2<f64>) -> Self {
-        Self { matrix, factors: None }
-    }
-}
+pub use gam_problem::PenaltyPsiDerivative;
 
 #[derive(Debug)]
 pub struct BasisPsiDerivativeResult {
@@ -2280,7 +2264,7 @@ pub struct BasisPsiDerivativeResult {
 #[derive(Debug)]
 pub struct BasisPsiSecondDerivativeResult {
     pub designsecond_derivative: Array2<f64>,
-    pub penaltiessecond_derivative: Vec<Array2<f64>>,
+    pub penaltiessecond_derivative: Vec<PenaltyPsiDerivative>,
     /// Operator-backed design derivative for standalone second-derivative
     /// callers. Bundled first+second callers receive the shared operator on
     /// `BasisPsiDerivativeBundle` instead.
@@ -2303,7 +2287,7 @@ impl BasisPsiDerivativeBundle {
     pub(crate) fn operator_backed(
         design_operator: ImplicitDesignPsiDerivative,
         penalties_derivative: Vec<PenaltyPsiDerivative>,
-        penaltiessecond_derivative: Vec<Array2<f64>>,
+        penaltiessecond_derivative: Vec<PenaltyPsiDerivative>,
     ) -> Self {
         Self {
             first: BasisPsiDerivativeResult {
@@ -2341,7 +2325,7 @@ pub struct AnisoBasisPsiDerivatives {
     /// d x num_penalties: dS_m/d psi_a for each axis a and penalty m.
     pub penalties_first: Vec<Vec<PenaltyPsiDerivative>>,
     /// d x num_penalties: d2S_m/d psi_a^2 for each axis a and penalty m.
-    pub penalties_second_diag: Vec<Vec<Array2<f64>>>,
+    pub penalties_second_diag: Vec<Vec<PenaltyPsiDerivative>>,
     /// The (a, b) axis pairs supported by the on-demand cross-penalty
     /// provider. Only the upper triangle (a < b) is stored.
     pub penalties_cross_pairs: Vec<(usize, usize)>,
@@ -2360,19 +2344,29 @@ pub struct AnisoBasisPsiDerivatives {
 #[derive(Clone)]
 pub struct AnisoPenaltyCrossProvider(
     std::sync::Arc<
-        dyn Fn(usize, usize) -> Result<Vec<Array2<f64>>, BasisError> + Send + Sync + 'static,
+        dyn Fn(usize, usize) -> Result<Vec<PenaltyPsiDerivative>, BasisError>
+            + Send
+            + Sync
+            + 'static,
     >,
 );
 
 impl AnisoPenaltyCrossProvider {
     pub(crate) fn new<F>(f: F) -> Self
     where
-        F: Fn(usize, usize) -> Result<Vec<Array2<f64>>, BasisError> + Send + Sync + 'static,
+        F: Fn(usize, usize) -> Result<Vec<PenaltyPsiDerivative>, BasisError>
+            + Send
+            + Sync
+            + 'static,
     {
         Self(std::sync::Arc::new(f))
     }
 
-    pub fn evaluate(&self, axis_a: usize, axis_b: usize) -> Result<Vec<Array2<f64>>, BasisError> {
+    pub fn evaluate(
+        &self,
+        axis_a: usize,
+        axis_b: usize,
+    ) -> Result<Vec<PenaltyPsiDerivative>, BasisError> {
         (self.0)(axis_a, axis_b)
     }
 }
