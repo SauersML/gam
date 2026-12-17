@@ -232,8 +232,7 @@ impl ConformalGlmFamily {
 
     /// What this arm's set guarantees for a fit that selected `penalty_count`
     /// smoothing parameters (`None` for a payload that did not record it), with
-    /// `component_count` the per-penalty blocks the payload carries (zero for a
-    /// v39 or older payload).
+    /// `component_count` the per-penalty blocks the payload carries.
     ///
     /// With no smoothing parameter the frozen-penalty fitting map selects
     /// nothing from the responses (the Gamma dispersion does not enter an
@@ -748,7 +747,7 @@ impl GlmFullConformalSubstrate {
 
     /// Carry the penalty's components in the fit's own basis, one `p × p` block
     /// per selected strength, aligned with the strengths the fit selected
-    /// (gam#4103). An empty list (a v39 or older payload) changes nothing.
+    /// (gam#4103). An empty list changes nothing.
     ///
     /// Several strengths are re-selected against these blocks
     /// (`Self::select_strengths`), and only here does such a fit's certificate

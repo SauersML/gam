@@ -23,7 +23,8 @@ def test_standalone_ctn_schema_uses_fit_request(tmp_path):
     geometry = fit["geometry"]["constrained_posterior"]
     geometry["moment_status"] = {"Declined": {
         "ambient_precision_failure": "regression fixture",
-        "properness": {"CertificationFailed": {"reason": "regression fixture"}}}}
+        "properness": {"CertificationFailed": {"reason": "regression fixture"}},
+        "active_rows": []}}
     geometry["unconstrained_center"] = None
     geometry["correction"] = None
     fit["covariance_conditional"] = None

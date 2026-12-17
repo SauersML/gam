@@ -226,19 +226,8 @@ pub struct MeasureJetFrozenQuadrature {
     /// so the predict-time errors-in-variables variance term
     /// `Var_input = σ_coord²·‖∇f̂‖²` uses the same input-noise scale the fit
     /// saw. `None` when it could not be estimated (no cell spanned a tangent),
-    /// leaving `Var_input` disabled. Defaults to `None` for models persisted
-    /// before the term existed.
-    #[serde(default)]
+    /// leaving `Var_input` disabled.
     pub sigma_coord: Option<f64>,
-}
-
-/// Serde default for [`MeasureJetBasisSpec::learn_length_scale`]: REML-select
-/// ℓ, the same standing the Matérn κ has. A function (not a literal) because
-/// `#[serde(default)]` on a `bool` deserializes a missing field as `false`,
-/// which would silently freeze ℓ on every spec that predates the field — the
-/// opposite of the default. See the field's own docs for the measurement.
-fn measure_jet_learn_length_scale_default() -> bool {
-    true
 }
 
 /// Measure-jet smooth configuration (`mjs(x0, …, xd)`).
@@ -315,7 +304,6 @@ pub struct MeasureJetBasisSpec {
     /// pins `length_scale=` — an explicit range is a request, not a seed —
     /// mirroring how `spatial_term_supports_hyper_optimization` declines an
     /// explicitly-scaled Matérn or Duchon term (gam#3020).
-    #[serde(default = "measure_jet_learn_length_scale_default")]
     pub learn_length_scale: bool,
     /// Explicit opt-in for multiscale mode: the per-scale spectral penalty
     /// split plus the `α` outer ψ dial. `false` (default) keeps the
@@ -324,14 +312,11 @@ pub struct MeasureJetBasisSpec {
     /// center-count auto-gate; the user opts in via
     /// `mjs(…, multiscale=true)`. Persisted on the spec so freeze→replay enters
     /// the same mode.
-    #[serde(default)]
     pub multiscale: bool,
     /// Realized-design identifiability policy (see type docs).
-    #[serde(default)]
     pub identifiability: MeasureJetIdentifiability,
     /// Fit-time quadrature replay (see type docs). `None` at fit time;
     /// `Some` on the frozen predict/ψ-trial path.
-    #[serde(default)]
     pub frozen_quadrature: Option<MeasureJetFrozenQuadrature>,
 }
 
@@ -3369,22 +3354,6 @@ mod tests {
             e_affine.abs() <= 1e-12 * e_rough,
             "default affine energy {e_affine:.3e} vs rough {e_rough:.3e}"
         );
-    }
-
-    /// Frozen specs written before the τ field was deleted carry `"tau0"`.
-    /// The spec does not deny unknown fields, so they still load and the
-    /// stale key is dropped.
-    #[test]
-    pub(crate) fn frozen_spec_with_removed_tau0_still_deserializes() {
-        let current = serde_json::to_value(MeasureJetBasisSpec::default()).expect("serialize");
-        let mut legacy = current.clone();
-        legacy
-            .as_object_mut()
-            .expect("the spec serializes as an object")
-            .insert("tau0".to_string(), serde_json::json!(1e-3));
-        let loaded: MeasureJetBasisSpec =
-            serde_json::from_value(legacy).expect("a spec carrying tau0 loads");
-        assert_eq!(serde_json::to_value(&loaded).expect("serialize"), current);
     }
 
     /// PSD: the energy is a sum of weighted least-squares residuals.

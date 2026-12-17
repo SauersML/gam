@@ -199,8 +199,8 @@ pub struct CriterionCertificateRow {
     pub hessian_psd: Option<bool>,
     pub lambdas_railed: Vec<usize>,
     /// Per railed coordinate, the interval and margin it was judged against
-    /// (#2530): `(index, theta, lower, upper, margin)`. Empty when the fit
-    /// predates the field or nothing is railed. Rendered beside the indices so
+    /// (#2530): `(index, theta, lower, upper, margin)`. Empty when
+    /// nothing is railed. Rendered beside the indices so
     /// the warning a user reads is checkable — an index alone cannot say which
     /// box it met, and since #2462 the margin is per-coordinate.
     pub railed_facts: Vec<(usize, f64, f64, f64, f64)>,

@@ -594,7 +594,6 @@ pub struct MultinomialSavedModel {
     /// The string is the certificate itself, not a flag: a verdict that carries
     /// the spectrum it was taken on can be checked, and one that carries only a
     /// boolean cannot.
-    #[serde(default)]
     pub separation_evidence: Option<String>,
     /// Penalized negative log-likelihood at the returned `β̂`.
     pub penalized_neg_log_likelihood: f64,
@@ -603,7 +602,6 @@ pub struct MultinomialSavedModel {
     /// Per-active-class effective degrees of freedom (hat-matrix trace),
     /// length `K - 1`. Populated when the REML driver reports an
     /// inference block; falls back to `None` for the legacy fixed-λ path.
-    #[serde(default)]
     pub edf_per_class: Option<Vec<f64>>,
     /// Per-PENALTY effective degrees of freedom, one entry per smoothing
     /// parameter (length `== lambdas.len()`), aligned block-major with the flat
@@ -618,7 +616,6 @@ pub struct MultinomialSavedModel {
     /// channel is mis-shaped. Unlike `edf_per_class`, the entries do NOT sum to
     /// the model EDF when several penalties share one coefficient range (a
     /// double-penalty smooth has `Σ_k rank(S_k) > p_per_class`).
-    #[serde(default)]
     pub edf_per_penalty: Option<Vec<f64>>,
     /// Joint posterior coefficient covariance `H⁻¹` (#1101), block-ordered to
     /// match the stacked active-class coefficient vector `β = [β_0; …; β_{K-2}]`
@@ -653,7 +650,6 @@ pub struct MultinomialSavedModel {
     /// `None` is a TYPED ABSENCE, never a silent substitution: the outer solve
     /// retained no ρ curvature, or every ρ coordinate is railed and so has no
     /// finite variance to propagate (#2337 Thm 2.3).
-    #[serde(default)]
     pub smoothing_correction_flat: Option<Vec<f64>>,
     /// The terminal posterior precision the fit certified at `β̂`, in the same raw
     /// units and block order as [`Self::coefficient_covariance_flat`], flattened
@@ -668,7 +664,6 @@ pub struct MultinomialSavedModel {
     /// inversion's error grows with the covariance's condition number, which the
     /// selected λ sets (up to 4.9e10 on the penguins real-data fit, cluster
     /// run), and the predictive subtracts the likelihood curvature `XᵀWX` from it.
-    #[serde(default)]
     pub terminal_precision_flat: Option<Vec<f64>>,
     /// Joint coefficient-space influence matrix `F = H⁻¹ X'WX` (#1101),
     /// block-ordered identically to [`Self::coefficient_covariance_flat`].
@@ -676,7 +671,6 @@ pub struct MultinomialSavedModel {
     /// freedom and its `tr(F_jj)²/tr(F_jj²)` the Wood reference d.f., feeding
     /// the rank-truncated Wald smooth-term test in `summary()`. Flattened
     /// row-major over the `(P·M)×(P·M)` matrix. `None` when unavailable.
-    #[serde(default)]
     pub coefficient_influence_flat: Option<Vec<f64>>,
     /// Per-smooth-term coefficient column range within the `P`-wide class
     /// block and the term's structural penalties (#1101, #3569). Parallel to
@@ -684,7 +678,6 @@ pub struct MultinomialSavedModel {
     /// shared-design architecture. Drives the score-test smooth-term table of
     /// [`Self::smooth_significance`]. Empty for a wholly parametric (no-smooth)
     /// model.
-    #[serde(default)]
     pub smooth_term_spans: Vec<MultinomialSmoothTermSpan>,
     /// Training design in the RAW basis, flattened row-major over `(n, P)`.
     ///

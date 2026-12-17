@@ -65,8 +65,6 @@ pub struct ConeProperness {
     /// The simplex point attaining [`Self::copositive_minimum`]. Where that minimum
     /// is non-positive, its support names the constraint rows whose normal
     /// coordinates carry the feasible direction of non-positive curvature (#979).
-    /// Absent from certificates persisted before it existed.
-    #[serde(default)]
     pub copositive_minimizer: Option<Array1<f64>>,
 }
 

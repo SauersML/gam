@@ -82,7 +82,6 @@ pub struct SurvivalJointLatentLaw {
     /// The conditional covariance `Σ(a)` the transport reads in place of `L̄`,
     /// when the gam#2766 pair gate escalated to one. Its factor is evaluated on
     /// the marginal-index span, so prediction must rebuild that span.
-    #[serde(default)]
     pub conditional: Option<ConditionalScoreCovariance>,
     /// Per-coordinate unit maps (gam#4331): the law, its nodes, its mean and its
     /// factors all live on the axes `z̃_j = (z_j − score_location[j]) /
@@ -100,7 +99,6 @@ pub struct SurvivalJointLatentLaw {
     ///
     /// Empty means no coordinate was calibrated. Otherwise it holds exactly `K`
     /// entries, `None` for an uncalibrated coordinate.
-    #[serde(default)]
     pub score_calibrations: Vec<Option<crate::bms::LatentZConditionalCalibration>>,
 }
 

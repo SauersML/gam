@@ -221,7 +221,6 @@ pub enum SmoothBasisSpec {
         feature_cols: Vec<usize>,
         basis_matrix: Array2<f64>,
         centered: bool,
-        #[serde(default)]
         center_mean: Option<Array1<f64>>,
     },
     /// Tensor-product smooth built from 1D B-spline marginals.
@@ -360,7 +359,6 @@ pub struct FactorSmoothSpec {
     /// default's starting resolution, which the standard formula workflow
     /// refines from the converged fit's own evidence. An explicit `k=` is
     /// `false` and honoured verbatim.
-    #[serde(default)]
     pub adaptive: bool,
 }
 
@@ -374,18 +372,13 @@ pub enum FactorSmoothFlavour {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TensorBSplineSpec {
     pub marginalspecs: Vec<BSplineBasisSpec>,
-    #[serde(default)]
     pub periods: Vec<Option<f64>>,
-    #[serde(default = "default_tensor_double_penalty")]
     pub double_penalty: bool,
-    #[serde(default)]
     pub identifiability: TensorBSplineIdentifiability,
-    #[serde(default)]
     pub penalty_decomposition: TensorBSplinePenaltyDecomposition,
     /// Whether nobody chose the margin sizes, so the standard workflow's
     /// resolution loop may refine them
     /// ([`crate::smooth::AdaptiveResolution::TensorIntervals`]).
-    #[serde(default)]
     pub adaptive: bool,
 }
 
@@ -446,7 +439,6 @@ pub struct SmoothTermSpec {
     /// The span-preserving parametric orthogonalization this term carries
     /// (#2747), when it takes that arm. Persisted so `save → load → predict`
     /// rebuilds the design the fitted coefficients belong to.
-    #[serde(default)]
     pub frozen_parametric_residualization: Option<ParametricResidualizationChart>,
 }
 
@@ -690,11 +682,8 @@ pub struct LinearTermSpec {
     /// recoverable (SPEC rules 12, 14); `linear(x, double_penalty=false)` opts
     /// out.
     pub double_penalty: bool,
-    #[serde(default)]
     pub coefficient_geometry: LinearCoefficientGeometry,
-    #[serde(default)]
     pub coefficient_min: Option<f64>,
-    #[serde(default)]
     pub coefficient_max: Option<f64>,
     /// The term's empirical function mass (`n⁻¹bᵀb` on the TRAINING design
     /// column), captured once at fit time by
@@ -710,7 +699,6 @@ pub struct LinearTermSpec {
     /// be constant across a tiny evaluation subset by chance, and recomputing
     /// there would misfire the fit-time "identically zero" identifiability
     /// guard on a perfectly good term (#1561 REF_ERROR/METRIC_OFF triage).
-    #[serde(default)]
     pub frozen_function_mass: Option<f64>,
 }
 
@@ -773,7 +761,6 @@ pub struct TermCollectionSpec {
     pub smooth_terms: Vec<SmoothTermSpec>,
     /// Which part of the design carries the model's constant level. Saved
     /// before this field existed means the global intercept.
-    #[serde(default)]
     pub level: ModelLevel,
 }
 

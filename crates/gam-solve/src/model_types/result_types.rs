@@ -1868,7 +1868,6 @@ pub enum CovarianceDeclined {
         latent_measure: String,
         /// Which channel this fit's shape or data could not supply. Not named
         /// `reason`: that is this enum's serde tag.
-        #[serde(default)]
         unavailable_channel: String,
     },
     /// Survival marginal-slope, conditional latent-z calibration active, and a
@@ -2098,17 +2097,13 @@ pub struct FitArtifacts {
     /// Read through [`UnifiedFitResult::beta_covariance_root`] and
     /// [`UnifiedFitResult::beta_covariance_corrected_root`].
     pub covariance_roots: CovarianceRoots,
-    #[serde(default)]
     pub null_space_logdet: Option<f64>,
-    #[serde(default)]
     pub null_space_dim: Option<usize>,
     /// Deviance `D₀` of the intercept-only model on the training rows, weights
     /// and family, the denominator of the reported deviance explained
     /// `1 − D/D₀`. Recorded at fit time because a saved model keeps no response.
     /// `None` when the fit has no single intercept or carries an offset (the
-    /// intercept-only reference would then not be nested in the fitted model),
-    /// or on a saved model that predates the field.
-    #[serde(default)]
+    /// intercept-only reference would then not be nested in the fitted model).
     pub null_deviance: Option<f64>,
     /// Whether this binomial fit read its prior weights as trial counts: the
     /// response carried a proportion strictly inside `(0, 1)`, so a row with
@@ -2117,23 +2112,18 @@ pub struct FitArtifacts {
     /// weights are case weights on a Bernoulli row. Recorded at fit time because
     /// a saved model keeps no response; the observation band and generative
     /// draws read it to pick the predictive law.
-    #[serde(default)]
     pub binomial_trial_counts: bool,
-    #[serde(default)]
     pub survival_link_wiggle_knots: Option<Array1<f64>>,
-    #[serde(default)]
     pub survival_link_wiggle_degree: Option<usize>,
     /// First-order optimality certificate from the outer smoothing-parameter
     /// optimization (#934): gradient-vs-objective FD audit at the returned
     /// optimum, Hessian-PD probe, λ-rail flags. `None` when the outer ran
     /// gradient-free or an audit probe could not evaluate.
-    #[serde(default)]
     pub criterion_certificate: Option<OuterCriterionCertificate>,
     /// What the standard REML path's lower-face probe found after its first
     /// certified search (#1561): the criterion at the least-penalized face of the
     /// ρ domain, and whether a second search ran from there and which optimum was
     /// published. `None` on every other route, and on a model that predates it.
-    #[serde(default)]
     pub lower_face_probe: Option<FaceProbe>,
     /// Regularized inverse REML/LAML outer Hessian over `rho = log(lambda)`,
     /// aligned with [`UnifiedFitResult::lambdas`]. This is the narrow #740
@@ -2157,14 +2147,12 @@ pub struct FitArtifacts {
     /// the SAME target the fit optimized — dropping the Jeffreys term Φ(β)
     /// from the sampled log-posterior silently samples a different model
     /// (#2245 finding 16). `false` for fits that never engaged Firth.
-    #[serde(default)]
     pub firth_bias_reduction: bool,
     /// The typed evidence on which the custom-family arming lifecycle armed this
     /// fit's Jeffreys/Firth prior (#979). `None` when the lifecycle did not arm
     /// it, either because the unarmed objective certified or because the fit
     /// did not run through the lifecycle. Serialized, so a saved model says
     /// which objective its coefficients are the mode of, and why.
-    #[serde(default)]
     pub jeffreys_arming_evidence: Option<gam_problem::jeffreys_arming::JeffreysArmingEvidence>,
     /// Set when this fit certified an unarmed, unconstrained mode whose
     /// penalized information is singular on the directions no smoothing
@@ -2293,7 +2281,6 @@ pub struct FitArtifacts {
     /// threaded and `a_saved_fit_says_why_it_has_no_covariance` extended to cover
     /// that route.** The round-trip test there pins the wire, not the routing,
     /// so it will not catch a new producer on its own.
-    #[serde(default)]
     pub covariance_declined: Option<CovarianceDeclined>,
     /// The certified outer point of the published search, in the outer
     /// optimizer's own coordinates, when the route that fitted the model records
@@ -2304,9 +2291,7 @@ pub struct FitArtifacts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outer_warm_start: Option<OuterWarmStartRecord>,
     /// Which rule selected the coefficient mode this fit reports (#2366,
-    /// #2661). A payload written before the record existed carries
-    /// [`CoefficientModeSelection::NotRecorded`], which claims nothing.
-    #[serde(default)]
+    /// #2661).
     pub coefficient_mode_selection: CoefficientModeSelection,
     /// `tr(G·C)`, with `C` the first-order smoothing correction, where the criterion reads another
     /// likelihood curvature `G` than `H − S(λ)`
@@ -2398,10 +2383,10 @@ impl CoefficientModeSelection {
 mod coefficient_mode_selection_wire_2661_tests {
     use super::{CoefficientModeSelection, FitArtifacts};
 
-    /// Every variant survives the payload wire, and an artifacts record saved
-    /// before the field existed reads as `NotRecorded`, which claims nothing.
+    /// Every variant survives the payload wire, and an artifacts record without the
+    /// field is refused rather than read as one that recorded nothing.
     #[test]
-    fn the_mode_selection_record_round_trips_and_defaults_to_not_recorded() {
+    fn the_mode_selection_record_round_trips_and_is_never_made_up() {
         for selection in [
             CoefficientModeSelection::NotRecorded,
             CoefficientModeSelection::UniqueMode,
@@ -2424,11 +2409,8 @@ mod coefficient_mode_selection_wire_2661_tests {
             .expect("artifacts serialize as an object")
             .remove("coefficient_mode_selection")
             .expect("the record is on the wire");
-        let read: FitArtifacts = serde_json::from_value(saved).expect("an older record reads");
-        assert_eq!(
-            read.coefficient_mode_selection,
-            CoefficientModeSelection::NotRecorded
-        );
+        let error = serde_json::from_value::<FitArtifacts>(saved).expect_err("the record is missing");
+        assert!(error.to_string().contains("coefficient_mode_selection"), "{error}");
     }
 }
 

@@ -500,9 +500,7 @@ impl ConePropernessEvidence {
 pub struct ConePosteriorMomentDecline {
     pub ambient_precision_failure: String,
     pub properness: ConePropernessEvidence,
-    /// Constraint rows the converged mode binds (#979). Absent from declines
-    /// persisted before it existed.
-    #[serde(default)]
+    /// Constraint rows the converged mode binds (#979).
     pub active_rows: Vec<usize>,
 }
 
@@ -643,20 +641,13 @@ pub struct ConstrainedPosteriorGeometry {
     /// `log_likelihood` is evaluated at the published coefficients, so the
     /// returned model reproduces it; a statistic that belongs to the mode, such
     /// as a profile cost paired with the mode's envelope gradient, reads this.
-    /// `None` when no mean was published and on geometry saved before it existed.
-    #[serde(default)]
+    /// `None` when no mean was published.
     pub mode_log_likelihood: Option<f64>,
     /// One coefficient unit of the solve, in the units of `mode`.
-    #[serde(default = "unscaled")]
     coefficient_unit: f64,
     /// Set where the fit's own curvature is negative across its binding constraints and these
     /// moments are those of the raised precision ([`RaisedPrecision`]).
-    #[serde(default)]
     pub added_curvature: Option<AddedCurvature>,
-}
-
-fn unscaled() -> f64 {
-    1.0
 }
 
 /// The curvature a constrained posterior was given along its binding normals (gam#4638).

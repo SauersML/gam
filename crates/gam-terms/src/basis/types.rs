@@ -224,7 +224,6 @@ pub enum BSplineKnotSpec {
         /// from the converged fit's own evidence (see
         /// [`BSplineKnotSpec::Automatic`]'s `adaptive`). An explicit `k=` is
         /// `false` and honoured verbatim.
-        #[serde(default)]
         adaptive: bool,
     },
     Automatic {
@@ -241,7 +240,6 @@ pub enum BSplineKnotSpec {
         /// explicit `k=`/`knots=` count is `false` and is honoured verbatim.
         /// Freezing replaces the whole variant with `Provided`, so a fitted
         /// model never re-reads it.
-        #[serde(default)]
         adaptive: bool,
     },
     Provided(Array1<f64>),
@@ -290,12 +288,10 @@ pub struct BSplineBasisSpec {
     pub knotspec: BSplineKnotSpec,
     pub double_penalty: bool,
     pub identifiability: BSplineIdentifiability,
-    #[serde(default)]
     pub boundary: OneDimensionalBoundary,
     /// Optional endpoint boundary constraints (Hermite-style pin of value and/or
     /// derivative at the left/right knot extents). Default = `Free` on both
     /// sides which is a no-op.
-    #[serde(default)]
     pub boundary_conditions: BSplineBoundaryConditions,
 }
 
@@ -315,9 +311,7 @@ pub enum BSplineEndpointBoundaryCondition {
 /// Left/right pair of B-spline endpoint constraints.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
 pub struct BSplineBoundaryConditions {
-    #[serde(default)]
     pub left: BSplineEndpointBoundaryCondition,
-    #[serde(default)]
     pub right: BSplineEndpointBoundaryCondition,
 }
 
@@ -857,18 +851,15 @@ pub fn center_strategy_with_num_centers(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ThinPlateBasisSpec {
     pub center_strategy: CenterStrategy,
-    #[serde(default)]
     pub periodic: Option<Vec<Option<f64>>>,
     pub length_scale: f64,
     pub double_penalty: bool,
-    #[serde(default)]
     pub identifiability: SpatialIdentifiability,
     /// Frozen Wood-TPRS radial reparameterization. When `Some`, the builder
     /// reuses this `(raw_radial_cols) × (kept_radial_cols)` matrix instead of
     /// recomputing it from the constrained kernel penalty eigensystem. The
     /// rectangular case is the truncated regression-spline path; carrying it
     /// into prediction guarantees identical radial modes to fit-time.
-    #[serde(default)]
     pub radial_reparam: Option<Array2<f64>>,
 }
 
@@ -971,13 +962,10 @@ impl MaternLengthScale {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MaternBasisSpec {
     pub center_strategy: CenterStrategy,
-    #[serde(default)]
     pub periodic: Option<Vec<Option<f64>>>,
     pub length_scale: MaternLengthScale,
     pub nu: MaternNu,
-    #[serde(default)]
     pub include_intercept: bool,
-    #[serde(default)]
     pub identifiability: MaternIdentifiability,
     /// Per-axis anisotropy log-scales η_a (contrasts with Ση_a = 0).
     ///
@@ -991,7 +979,6 @@ pub struct MaternBasisSpec {
     ///
     /// When Some, the distance is r = √(Σ_a exp(2η_a) · (x_a - c_a)²).
     /// When None, isotropic distance r = ‖x - c‖ is used.
-    #[serde(default)]
     pub aniso_log_scales: Option<Vec<f64>>,
 }
 
@@ -1115,7 +1102,6 @@ impl DuchonSpectralBasis {
 #[serde(deny_unknown_fields)]
 pub struct DuchonBasisSpec {
     pub center_strategy: CenterStrategy,
-    #[serde(default)]
     pub periodic: Option<Vec<Option<f64>>>,
     /// Optional hybrid Matérn width, with its provenance (#3020).
     ///
@@ -1143,7 +1129,6 @@ pub struct DuchonBasisSpec {
     /// `s` and refuses a fractional one (`DuchonBasisSpec::hybrid_s_order`).
     pub power: f64,
     pub nullspace_order: DuchonNullspaceOrder,
-    #[serde(default)]
     pub identifiability: SpatialIdentifiability,
     /// Per-axis anisotropy log-scales η_a.
     ///
@@ -1155,11 +1140,8 @@ pub struct DuchonBasisSpec {
     ///
     /// When Some, the distance is r = √(Σ_a exp(2η_a) · (x_a - c_a)²).
     /// When None, isotropic distance r = ‖x - c‖ is used.
-    #[serde(default)]
     pub aniso_log_scales: Option<Vec<f64>>,
-    #[serde(default)]
     pub operator_penalties: DuchonOperatorPenaltySpec,
-    #[serde(default)]
     pub boundary: OneDimensionalBoundary,
     /// Data-metric radial reparameterization `V` (#1355), mirroring the
     /// thin-plate Wood-TPRS reparam. When `Some`, the constrained kernel
@@ -1171,7 +1153,6 @@ pub struct DuchonBasisSpec {
     /// predict / κ-trial / ψ-derivative paths so they stay bit-consistent with
     /// the fit-time design. `None` on the lazy/streaming path (huge `n`), which
     /// retains the original constrained basis.
-    #[serde(default)]
     pub radial_reparam: Option<Array2<f64>>,
 }
 
@@ -1655,10 +1636,6 @@ pub enum PenaltyDropReason {
     DeclaredNullOnWholeChart,
 }
 
-fn default_normalization_scale() -> f64 {
-    1.0
-}
-
 /// Metadata for one retained penalty coordinate.
 ///
 /// This type is active-only by construction. In particular it has no
@@ -1670,7 +1647,6 @@ pub struct ActivePenaltyInfo {
     pub source: PenaltySource,
     pub original_index: usize,
     pub effective_rank: usize,
-    #[serde(default = "default_normalization_scale")]
     pub normalization_scale: f64,
     /// Structural null frame carried from the candidate's
     /// [`ConstructiveQuadratic`] (see
@@ -1718,7 +1694,6 @@ pub struct DroppedPenaltyInfo {
     pub source: PenaltySource,
     pub original_index: usize,
     pub reason: PenaltyDropReason,
-    #[serde(default = "default_normalization_scale")]
     pub normalization_scale: f64,
 }
 

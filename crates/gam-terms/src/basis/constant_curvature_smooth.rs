@@ -155,7 +155,6 @@ pub struct ConstantCurvatureBasisSpec {
     /// smooth (gam#2152), while the estimation path is the whole point of the
     /// κ-inference subsystem. Defaults to `false` (estimate) so the estimand
     /// machinery and every serialized pre-#2152 model keep their behaviour.
-    #[serde(default)]
     pub kappa_fixed: bool,
     /// Geodesic kernel range ℓ in `K_κ = exp(−d_κ/ℓ)`. The `0.0` sentinel
     /// requests the κ-independent auto initialization
@@ -177,10 +176,8 @@ pub struct ConstantCurvatureBasisSpec {
     /// seeded at the auto rule. Defaults to `false` (estimate), so a spec that
     /// merely had its realized ℓ frozen back into it after a fit is not
     /// mistaken for a user pin on the next fit.
-    #[serde(default)]
     pub length_scale_fixed: bool,
     /// Realized-design identifiability policy (see type docs).
-    #[serde(default)]
     pub identifiability: ConstantCurvatureIdentifiability,
 }
 

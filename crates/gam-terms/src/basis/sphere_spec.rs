@@ -78,16 +78,13 @@ pub struct SphericalSplineBasisSpec {
     pub double_penalty: bool,
     /// Interpret latitude/longitude in radians instead of degrees. Default is
     /// degrees (Earth/data-frame convention); set true for radians.
-    #[serde(default)]
     pub radians: bool,
     /// Construction method. Default Wahba (reproducing kernel); Harmonic uses
     /// real spherical harmonics with a Laplace-Beltrami eigenvalue penalty
     /// (Wood §5.6.2).
-    #[serde(default)]
     pub method: SphereMethod,
     /// Maximum spherical-harmonic degree L when `method == Harmonic`. Basis
     /// dimension is `L * (L + 2)`. Ignored for Wahba.
-    #[serde(default)]
     pub max_degree: Option<usize>,
     /// When `method == Wahba`, how the `H^m(S²)` reproducing kernel is
     /// evaluated. See `SphereWahbaKernel` docs.
@@ -95,7 +92,6 @@ pub struct SphericalSplineBasisSpec {
     /// Deserialised specs that omit this field fall back to the standard
     /// `Default` (Sobolev). Saved models that pre-date this field are not
     /// supported — they must be re-fit with the current encoding.
-    #[serde(default)]
     pub wahba_kernel: SphereWahbaKernel,
     /// Realized-design identifiability policy for the Wahba sphere (#532).
     ///
@@ -109,13 +105,11 @@ pub struct SphericalSplineBasisSpec {
     /// and freeze the composed transform here, so the predict-time rebuild
     /// reuses the exact fit-time realized transform instead of silently dropping
     /// the orthogonalization.
-    #[serde(default)]
     pub identifiability: SphericalSplineIdentifiability,
     /// `true` when nobody chose the harmonic `max_degree`: it is the formula
     /// default's starting resolution, which the standard formula workflow
     /// refines from the converged fit's own evidence. An explicit degree or
     /// `k=` is `false` and honoured verbatim.
-    #[serde(default)]
     pub adaptive_degree: bool,
 }
 
