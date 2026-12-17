@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Does the newest main compile, and does it keep the lints and the repository's rules?
-# Starts at the checked-out commit and goes on to the newest main until main has not
-# moved, so a run that waited for a runner still answers for the present. Each verdict
-# is a check run on the commit it is about, with the errors in it. The exit code is
-# that of the last commit.
+# After a push it goes on to the newest main each time main has moved, and gives its
+# runner back when nothing was pushed for an hour: waiting for a new runner takes longer
+# than a check. By hand and at night it looks at one commit. Each verdict is a check run
+# on the commit it is about, with the errors in it. The exit code is that of the last
+# commit.
 set -uo pipefail
 
 mark() { # NAME COMMIT EXIT-CODE LOG
@@ -32,6 +33,11 @@ run() { # NAME COMMAND...
 }
 
 sha=$(git rev-parse HEAD)
+if [ "$GITHUB_EVENT_NAME" = push ] &&
+  [ "$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha/check-runs?check_name=compiles" --jq .total_count)" != 0 ]; then
+  echo "$sha has its verdict already"
+  exit 0
+fi
 while :; do
   bad=0
   # `--locked` refuses a Cargo.lock the manifests have drifted from; a plain check
@@ -42,10 +48,16 @@ while :; do
     bad=1
   fi
   run rules pipx run pytest -q --noconftest tests/test_repository_rules.py || bad=1
-  # Another run takes over after five hours; a job may take six.
-  if [ "$SECONDS" -gt 18000 ] || ! git fetch --quiet --depth=2 origin main; then exit "$bad"; fi
-  newest=$(git rev-parse FETCH_HEAD)
-  if [ "$newest" = "$sha" ]; then exit "$bad"; fi
+  [ "$GITHUB_EVENT_NAME" = push ] || exit "$bad"
+  still=$SECONDS
+  while :; do
+    # Another run takes over after five hours; a job may take six.
+    if [ "$SECONDS" -gt 18000 ] || [ $((SECONDS - still)) -gt 3600 ]; then exit "$bad"; fi
+    newest=$(git ls-remote origin refs/heads/main | cut -f1)
+    if [ -n "$newest" ] && [ "$newest" != "$sha" ]; then break; fi
+    sleep 30
+  done
+  git fetch --quiet --depth=2 origin "$newest" || exit 1
   git checkout --quiet --force --detach "$newest"
   sha=$newest
 done

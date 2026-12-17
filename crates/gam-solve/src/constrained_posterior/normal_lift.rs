@@ -104,6 +104,109 @@ pub(super) struct BindingFace<'a> {
     pub multipliers: &'a Array1<f64>,
 }
 
+/// `X` at one face of a precision that is not positive definite, read through `G = BΛ_c⁻¹Bᵀ`.
+struct FaceCurvature {
+    /// `c`, and the diagonal of `Λ_c`'s Cholesky factor.
+    shift: f64,
+    factor: Array1<f64>,
+    /// `Λ_c⁻¹`, `B`, `V = Λ_c⁻¹Bᵀ` and `G = BV`.
+    inverse: Array2<f64>,
+    weighted: Array2<f64>,
+    solved: Array2<f64>,
+    coupled: Array2<f64>,
+    /// `G`'s largest eigenvalue, its eigenvectors, and `1/γ = x + c` (infinite in a direction no
+    /// step reaches).
+    largest: f64,
+    basis: Array2<f64>,
+    reciprocal: Vec<f64>,
+}
+
+impl FaceCurvature {
+    /// `None` where `M` is positive definite: `X` has a negative eigenvalue only where `M` has one.
+    fn at(precision: &Array2<f64>, face: &BindingFace<'_>) -> Result<Option<Self>, ConeLaplaceRefusal> {
+        if precision.cholesky(Side::Lower).is_ok() {
+            return Ok(None);
+        }
+        let (n, p) = face.rows.dim();
+        let binding = face.multipliers.mapv(|value| value.max(0.0));
+        let weighted = scaled_rows(&binding, &face.rows);
+        let weight = weighted.t().dot(&weighted);
+        let largest = |matrix: &Array2<f64>| matrix.diag().iter().fold(0.0_f64, |top, value| top.max(value.abs()));
+        let (weight_scale, precision_scale) = (largest(&weight), largest(precision));
+        let refused = ConeLaplaceRefusal::NotPositiveDefinite { sweep: 0 };
+        if weight_scale == 0.0 {
+            return Err(refused);
+        }
+        // Doubled until `Λ_c` is positive definite, then once more, which keeps every `x + c` above
+        // `c/2`. Once `M` is lost in the rounding of `cBᵀB`, the face itself is not positive definite.
+        let mut shift = 1.0_f64;
+        while symmetric(&(precision + &(shift * &weight))).cholesky(Side::Lower).is_err() {
+            shift *= 2.0;
+            if !(shift * weight_scale * f64::EPSILON < precision_scale) {
+                return Err(refused);
+            }
+        }
+        shift *= 2.0;
+        let factor = symmetric(&(precision + &(shift * &weight))).cholesky(Side::Lower).map_err(|_| refused)?;
+        let inverse = symmetric(&factor.solve_mat(&Array2::<f64>::eye(p)));
+        let solved = inverse.dot(&weighted.t());
+        let coupled = symmetric(&weighted.dot(&solved));
+        let (values, basis) = coupled.eigh(Side::Lower).map_err(|error| ConeLaplaceRefusal::Singular {
+            reason: format!("binding normals: {error:?}"),
+        })?;
+        let band = gam_linalg::roundoff::symmetric_spectrum_rounding_band(&values.to_vec());
+        let reciprocal =
+            values.iter().map(|&value| if value > band { 1.0 / value } else { f64::INFINITY }).collect();
+        Ok(Some(Self {
+            shift,
+            factor: factor.diag().to_owned(),
+            inverse,
+            weighted,
+            solved,
+            coupled,
+            largest: values[n - 1],
+            basis,
+            reciprocal,
+        }))
+    }
+}
+
+/// The precision of the normal law that stands, cut off at the constraints, for the posterior at a
+/// constrained mode whose own precision `M` is not positive definite (gam#4638).
+///
+/// It is `M + Bᵀ(max(X, x₀) − X)B`, with the eigenvectors of `X`: along the binding normals a
+/// curvature below `x₀` becomes `x₀`, and nothing else moves. It is positive definite wherever `M`
+/// is so on the face. There the multipliers hold the mode, and the law is theirs: exponential in the
+/// distance from the bound.
+///
+/// In units of `1/μ` a curvature `x` moves the mean of that distance by `−2x` and its spread by
+/// `−3x`. So `|x|` in place of `x` would be off by twice as much, and too narrow the more the
+/// curvature is negative. `x₀` moves the spread by the accuracy the moments are computed to.
+#[derive(Clone, Debug)]
+pub struct RaisedPrecision {
+    pub precision: Array2<f64>,
+    /// The lowest `x`, in units of the squared multipliers.
+    pub lowest: f64,
+}
+
+impl RaisedPrecision {
+    pub(super) fn at(precision: &Array2<f64>, face: &BindingFace<'_>) -> Result<Option<Self>, ConeLaplaceRefusal> {
+        let Some(FaceCurvature { shift, weighted, basis, reciprocal, .. }) = FaceCurvature::at(precision, face)?
+        else {
+            return Ok(None);
+        };
+        let lowest = reciprocal.iter().fold(f64::INFINITY, |low, &s| low.min(s - shift));
+        if !(lowest < 0.0) {
+            return Ok(None);
+        }
+        let floor = super::ORTHANT_MOMENT_RELATIVE_TOLERANCE / 3.0;
+        let heights = Array1::from_iter(reciprocal.iter().map(|&s| (floor + shift - s).max(0.0)));
+        let on_normals = basis.t().dot(&weighted);
+        let added = on_normals.t().dot(&scaled_rows(&heights, &on_normals));
+        Ok(Some(Self { precision: symmetric(&(precision + &added)), lowest }))
+    }
+}
+
 /// `Bᵀh(X)B` at one mode where it is not zero, with what its derivatives read.
 #[derive(Clone, Debug)]
 pub(super) struct NormalLift {
@@ -199,41 +302,14 @@ impl NormalLift {
         face: BindingFace<'_>,
         gradient: &Array1<f64>,
     ) -> Result<Option<Self>, ConeLaplaceRefusal> {
-        // `X` has a negative eigenvalue only where `M` has one.
-        if precision.cholesky(Side::Lower).is_ok() {
+        let Some(FaceCurvature { shift, factor, inverse, weighted, solved, coupled, largest, basis, reciprocal }) =
+            FaceCurvature::at(precision, &face)?
+        else {
             return Ok(None);
-        }
+        };
         let BindingFace { rows, sources, norms, multipliers } = face;
         let (n, p) = rows.dim();
-        let binding = multipliers.mapv(|value| value.max(0.0));
-        let weighted = scaled_rows(&binding, &rows);
-        let weight = weighted.t().dot(&weighted);
-        let largest = |matrix: &Array2<f64>| matrix.diag().iter().fold(0.0_f64, |top, value| top.max(value.abs()));
-        let (weight_scale, precision_scale) = (largest(&weight), largest(precision));
-        let refused = ConeLaplaceRefusal::NotPositiveDefinite { sweep: 0 };
-        if weight_scale == 0.0 {
-            return Err(refused);
-        }
-        // Doubled until `Λ_c` is positive definite, then once more, which keeps every `x + c` above
-        // `c/2`. Once `M` is lost in the rounding of `cBᵀB`, the face itself is not positive definite.
-        let mut shift = 1.0_f64;
-        while symmetric(&(precision + &(shift * &weight))).cholesky(Side::Lower).is_err() {
-            shift *= 2.0;
-            if !(shift * weight_scale * f64::EPSILON < precision_scale) {
-                return Err(refused);
-            }
-        }
-        shift *= 2.0;
-        let factor = symmetric(&(precision + &(shift * &weight))).cholesky(Side::Lower).map_err(|_| refused)?;
-        let inverse = symmetric(&factor.solve_mat(&Array2::<f64>::eye(p)));
-        let solved = inverse.dot(&weighted.t());
-        let coupled = symmetric(&weighted.dot(&solved));
         let singular = |what: &str, reason: String| ConeLaplaceRefusal::Singular { reason: format!("{what}: {reason}") };
-        let (values, basis) =
-            coupled.eigh(Side::Lower).map_err(|error| singular("binding normals", format!("{error:?}")))?;
-        let band = gam_linalg::roundoff::symmetric_spectrum_rounding_band(&values.to_vec());
-        let reciprocal: Vec<f64> =
-            values.iter().map(|&value| if value > band { 1.0 / value } else { f64::INFINITY }).collect();
         let kappa = resolved_curvature();
         let excess: Vec<f64> = reciprocal.iter().map(|&s| shift - s - kappa).collect();
         if !excess.iter().any(|&w| w > 0.0) {
@@ -248,12 +324,11 @@ impl NormalLift {
         let reciprocals = normal_values.mapv(|value| if value > band { 1.0 / value } else { 0.0 });
         let normal_inverse = normal_vectors.dot(&scaled_rows(&reciprocals, &normal_vectors.t().to_owned()));
         let (widest, narrowest) = factor
-            .diag()
             .iter()
             .fold((0.0_f64, f64::INFINITY), |(widest, narrowest), &pivot| (widest.max(pivot), narrowest.min(pivot)));
         Ok(Some(Self {
             potential: normal_inverse.dot(gradient),
-            coupled_error: accumulation_growth(3 * p + n + 1) * (widest / narrowest).powi(2) * values[n - 1],
+            coupled_error: accumulation_growth(3 * p + n + 1) * (widest / narrowest).powi(2) * largest,
             rows,
             sources,
             norms,

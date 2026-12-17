@@ -3304,33 +3304,6 @@ pub(crate) fn a_refused_step_is_excluded_from_the_next_radius() {
     );
 }
 
-/// The dogleg is Newton's step inside the ball, the scaled Cauchy step in a small
-/// one, and sits on the boundary with a decreasing model in between.
-#[test]
-pub(crate) fn the_dogleg_follows_the_radius_from_newton_to_steepest_descent() {
-    let hessian = array![[4.0, 1.0], [1.0, 9.0]];
-    let rhs = array![1.0, -20.0];
-    let metric = hessian.diag().to_owned();
-    let newton = array![
-        (9.0 * rhs[0] - rhs[1]) / 35.0,
-        (4.0 * rhs[1] - rhs[0]) / 35.0
-    ];
-    let descent = &rhs / &metric;
-    let cauchy = joint_cauchy_step(&rhs, &descent, &hessian.dot(&descent));
-    let norm = |step: &Array1<f64>| joint_trust_region_metric_step_norm(step, &metric);
-    let gain = |step: &Array1<f64>| rhs.dot(step) - 0.5 * step.dot(&hessian.dot(step));
-    assert!(norm(&cauchy) < norm(&newton), "the fixture has a second leg");
-
-    assert_eq!(joint_dogleg_step(&newton, &cauchy, &metric, norm(&newton)), newton);
-    let middle = 0.5 * (norm(&cauchy) + norm(&newton));
-    let bent = joint_dogleg_step(&newton, &cauchy, &metric, middle);
-    assert!((norm(&bent) - middle).abs() <= 1e-13 * middle);
-    assert!(gain(&bent) > gain(&cauchy) && gain(&bent) < gain(&newton));
-    let short = joint_dogleg_step(&newton, &cauchy, &metric, 1e-3);
-    assert!((norm(&short) - 1e-3).abs() <= 1e-16);
-    assert!((short[0] * descent[1] - short[1] * descent[0]).abs() <= 1e-15);
-}
-
 /// `−ℓ(β) = w·s²·(√(1 + (β/s)²) − 1) − c·β` with an armed Jeffreys term. The information
 /// `w·(1 + (β/s)²)^(−3/2)` is 40 at zero, where the conditioning gate is shut, and falls
 /// below one within a few `s`, where it is open.

@@ -96,19 +96,22 @@ impl PenalizedObjective {
         }
     }
 
-    /// Whether this value is below `incumbent` by more than comparing the two can round by
-    /// ([`ObjectiveAccumulation::between_endpoints`]). Two starts that certify one mode differ in
-    /// `f` only by rounding, and inside that band a comparison would choose on noise.
-    pub(crate) fn resolvably_below(&self, incumbent: &Self) -> bool {
-        let ceiling = ObjectiveAccumulation::between_endpoints(
-            self.likelihood_rows.max(incumbent.likelihood_rows),
-            self.penalty_entries.max(incumbent.penalty_entries),
-            [self.value, incumbent.value],
-            [self.penalty_accumulation, incumbent.penalty_accumulation],
-            [self.jeffreys_roundoff, incumbent.jeffreys_roundoff],
+    /// What comparing this value with `other` accumulates.
+    pub(crate) fn accumulation_with(&self, other: &Self) -> ObjectiveAccumulation {
+        ObjectiveAccumulation::between_endpoints(
+            self.likelihood_rows.max(other.likelihood_rows),
+            self.penalty_entries.max(other.penalty_entries),
+            [self.value, other.value],
+            [self.penalty_accumulation, other.penalty_accumulation],
+            [self.jeffreys_roundoff, other.jeffreys_roundoff],
         )
-        .roundoff_ceiling();
-        self.value < incumbent.value - ceiling
+    }
+
+    /// Whether this value is below `incumbent` by more than comparing the two can round by.
+    /// Two starts that certify one mode differ in `f` only by rounding, and inside that band a
+    /// comparison would choose on noise.
+    pub(crate) fn resolvably_below(&self, incumbent: &Self) -> bool {
+        self.value < incumbent.value - self.accumulation_with(incumbent).roundoff_ceiling()
     }
 }
 

@@ -64,8 +64,8 @@ use crate::block_layout::block_count::validate_block_count;
 use crate::custom_family::{
     AdditiveBlockJacobian, BlockEffectiveJacobian, BlockWorkingSet, CustomFamily,
     ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, FamilyEvaluation,
-    FamilyLinearizationState, GradientAccumulation, JointHessianSourcePreference,
-    ParameterBlockSpec, ParameterBlockState, PenaltyMatrix,
+    FamilyLinearizationState, GradientAccumulation, ParameterBlockSpec, ParameterBlockState,
+    PenaltyMatrix,
 };
 use crate::vector_response::{
     MultinomialLogitLikelihood, validate_multinomial_simplex,
@@ -3491,16 +3491,6 @@ impl ExactNewtonJointHessianWorkspace for MultinomialHessianWorkspace {
         self.family.exact_newton_joint_hessian(&self.block_states)
     }
 
-    fn hessian_source_preference(&self) -> JointHessianSourcePreference {
-        // The dense joint Hessian is `(K−1)P × (K−1)P` and the per-row Fisher
-        // block is rank-M with a closed-form `H·v` contraction, so the
-        // operator/PCG source is strictly cheaper than assembling and
-        // factorizing the dense matrix every inner cycle. Prefer it so the
-        // workspace-routed inner Newton never materializes the dense Hessian
-        // (#714 / #722 inner cost).
-        JointHessianSourcePreference::Operator
-    }
-
     fn joint_log_likelihood_evaluation(&self) -> Result<Option<f64>, String> {
         Ok(Some(self.gradient_pass()?.log_likelihood))
     }
@@ -6655,14 +6645,10 @@ mod tests {
     }
 
     #[test]
-    fn workspace_gradient_and_loglik_match_family_evaluation_and_prefer_operator() {
+    fn workspace_gradient_and_loglik_match_family_evaluation() {
         // The frozen-β workspace must serve the joint log-likelihood and the
         // stacked −logL gradient from its cached probabilities, bit-consistent
-        // with the family's `exact_newton_joint_gradient_evaluation`, and it
-        // must declare the Operator source preference so the inner joint-Newton
-        // routes through the matrix-free H·v contraction instead of assembling
-        // and factorizing the dense (K−1)P×(K−1)P Hessian every cycle
-        // (#714 / #722 inner cost).
+        // with the family's `exact_newton_joint_gradient_evaluation`.
         let n = 11;
         let p = 4;
         let k = 3;
@@ -6680,12 +6666,6 @@ mod tests {
             .exact_newton_joint_hessian_workspace(&states, &specs)
             .expect("workspace build")
             .expect("workspace present");
-
-        assert_eq!(
-            ws.hessian_source_preference(),
-            JointHessianSourcePreference::Operator,
-            "multinomial workspace must prefer the operator (matrix-free) source"
-        );
 
         let ws_loglik = ws
             .joint_log_likelihood_evaluation()

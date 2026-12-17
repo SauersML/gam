@@ -6,8 +6,6 @@
 use super::*;
 use gam_terms::construction::CanonicalPenalty;
 
-pub(crate) const JOINT_PCG_MAX_ITER_MULTIPLIER: usize = 4;
-
 pub(crate) fn joint_observation_count(states: &[ParameterBlockState]) -> usize {
     states
         .iter()
@@ -23,42 +21,24 @@ pub(crate) fn joint_penalty_gradient(
     beta: &Array1<f64>,
     joint_full_width: Option<&gam_problem::JointPenaltyBundle>,
 ) -> Array1<f64> {
+    assert!(s_lambdas.len() <= ranges.len());
     let mut out = Array1::<f64>::zeros(beta.len());
-    apply_joint_penalty_curvature_into(ranges, s_lambdas, beta, &mut out, joint_full_width);
+    for (s_lambda, &(start, end)) in s_lambdas.iter().zip(ranges) {
+        gam_linalg::faer_ndarray::fast_av_view_into(
+            s_lambda,
+            &beta.slice(s![start..end]),
+            out.slice_mut(s![start..end]),
+        );
+    }
     if let Some(bundle) = joint_full_width {
+        bundle.add_curvature_into(beta.view(), &mut out);
         bundle.add_pull_into(&mut out);
     }
     out
 }
 
-/// The Hessian of the whole penalty times `vector`, into the caller's buffer.
-pub(crate) fn apply_joint_penalty_curvature_into(
-    ranges: &[(usize, usize)],
-    s_lambdas: &[Array2<f64>],
-    vector: &Array1<f64>,
-    out: &mut Array1<f64>,
-    joint_full_width: Option<&gam_problem::JointPenaltyBundle>,
-) {
-    assert_eq!(out.len(), vector.len());
-    assert!(s_lambdas.len() <= ranges.len());
-    out.fill(0.0);
-    for (s_lambda, &(start, end)) in s_lambdas.iter().zip(ranges) {
-        gam_linalg::faer_ndarray::fast_av_view_into(
-            s_lambda,
-            &vector.slice(s![start..end]),
-            out.slice_mut(s![start..end]),
-        );
-    }
-    if let Some(bundle) = joint_full_width
-        && !bundle.is_empty()
-    {
-        bundle.add_curvature_into(vector.view(), out);
-    }
-}
-
 /// The positive diagonal metric of the penalized Hessian: `|diag(H)|` plus the absolute
-/// row sums of the penalty blocks. It is the trust-region metric and the conjugate-gradient
-/// preconditioner.
+/// row sums of the penalty blocks. It is the trust-region metric.
 ///
 /// A symmetric decomposition resolves the metric only to `p·ε·‖D‖₂`, so an entry at or below
 /// that band is indistinguishable from zero and is raised to it. The band scales with the
@@ -396,84 +376,27 @@ fn truncated_posterior(
     Ok((covariance, geometry, mean))
 }
 
-/// What a constrained mode still publishes when its precision is not positive definite, for
-/// `reason`, so that no ambient Gaussian exists to truncate.
-///
-/// Optimality under constraints asks for positive curvature only on the feasible cone, so such
-/// a mode is honest and is kept. Where the quadratic is proved improper on the cone but the KKT
-/// multipliers hold the bound coordinates, the certified boundary-mode law supplies the moments
-/// (#979). Otherwise the posterior carries the typed decline and no covariance. The active face
-/// is no substitute: it reports zero variance along every constraint normal (#748).
-fn posterior_without_ambient_moments(
+/// What the quadratic at a constrained mode is on the feasible cone, where its precision is not
+/// positive definite for `reason`: proper, improper or undecided, and which rows hold the mode.
+fn cone_evidence(
     precision: &Array2<f64>,
-    mode: Array1<f64>,
-    gradient: &Array1<f64>,
-    constraints: LinearInequalityConstraints,
+    constraints: &LinearInequalityConstraints,
+    mode: &Array1<f64>,
     reason: String,
-) -> Result<
-    (
-        Option<Array2<f64>>,
-        gam_solve::constrained_posterior::ConstrainedPosteriorGeometry,
-        Option<Array1<f64>>,
-    ),
-    CustomFamilyError,
-> {
-    use gam_solve::constrained_posterior::{
-        BoundaryModeApproximation, BoundaryModeRefusal, ConePosteriorMomentDecline,
-        ConstrainedPosteriorGeometry,
-    };
-    let mut decline = ConePosteriorMomentDecline::at_converged_mode(
+) -> Result<gam_solve::constrained_posterior::ConePosteriorMomentDecline, CustomFamilyError> {
+    let evidence = gam_solve::constrained_posterior::ConePosteriorMomentDecline::at_converged_mode(
         precision.view(),
-        &constraints,
-        &mode,
+        constraints,
+        mode,
         reason,
     )
     .map_err(CustomFamilyError::trial_point)?;
-    // A cone posterior that is proper, or not proved improper, is a truncated Gaussian with
-    // moments of its own (#2635), which the boundary law would misstate.
-    let approximation = if decline.properness.is_proper() == Some(false) {
-        BoundaryModeApproximation::at_converged_mode(
-            precision.view(),
-            &constraints,
-            &mode,
-            gradient,
-        )
-    } else {
-        Err(BoundaryModeRefusal::from(
-            "the cone-truncated posterior is not proved improper, so its truncated Gaussian is \
-             the estimand"
-                .to_string(),
-        ))
-    };
-    match approximation {
-        Ok(approximation) => {
-            log::debug!(
-                "[custom-family covariance] the quadratic posterior is improper on its cone \
-                 ({}); publishing the certified {} (#979)",
-                decline.summary(),
-                approximation.summary()
-            );
-            let covariance = approximation.covariance();
-            let mean = approximation.mean.clone();
-            let geometry = ConstrainedPosteriorGeometry::with_boundary_approximation(
-                constraints,
-                mode,
-                decline,
-                approximation,
-            );
-            Ok((Some(covariance), geometry, Some(mean)))
-        }
-        Err(refusal) => {
-            log::debug!(
-                "[custom-family covariance] the constrained mode has no ambient posterior and \
-                 keeps a typed decline (#2635, #979): {}; no boundary-mode approximation: \
-                 {refusal}",
-                decline.summary()
-            );
-            decline.boundary_approximation_refusal = Some(refusal);
-            Ok((None, ConstrainedPosteriorGeometry::with_decline(constraints, mode, decline), None))
-        }
-    }
+    log::debug!(
+        "[custom-family covariance] the precision of a constrained mode is not positive definite \
+         (#2635, #979): {}",
+        evidence.summary()
+    );
+    Ok(evidence)
 }
 
 /// The posterior of a certified mode, which reporting, prediction, sampling, EDF and saved
@@ -520,7 +443,7 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
             exact_newton_joint_hessian_symmetrized(&criterion, states, specs, p, context)
         })
         .transpose()?;
-    let likelihood = LikelihoodQuadratic {
+    let mut likelihood = LikelihoodQuadratic {
         response: gram.dot(&mode) + penalty_gradient - &inner.gradient,
         mode: mode.clone(),
         gram,
@@ -549,22 +472,66 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
         }
         Some(constraints) => {
             let constraints = constraints.to_dense()?;
+            // A constrained mode is only bound to have positive curvature on the face of its binding
+            // rows: across them the multipliers hold it. There a negative curvature is left out,
+            // which leaves the law of the multipliers, and the posterior is cut off at the
+            // constraints like every other (#979, #4638). The active face alone is no substitute: it
+            // has zero variance along every constraint normal (#748).
+            let mut added = None;
+            let mut not_raised = String::new();
+            match gam_solve::constrained_posterior::raised_precision(
+                &constraints.a,
+                &constraints.b,
+                &mode,
+                &inner.gradient,
+                &precision,
+            ) {
+                Ok(None) => {}
+                Ok(Some(raised)) => {
+                    let evidence = cone_evidence(
+                        &precision,
+                        &constraints,
+                        &mode,
+                        format!(
+                            "its curvature across the binding constraints is negative, down to \
+                             {:.3e} of the squared multipliers",
+                            raised.lowest
+                        ),
+                    )?;
+                    let shift = &raised.precision - &precision;
+                    likelihood.response += &shift.dot(&mode);
+                    likelihood.gram += &shift;
+                    precision = raised.precision;
+                    added = Some(gam_solve::constrained_posterior::AddedCurvature {
+                        lowest: raised.lowest,
+                        evidence,
+                    });
+                }
+                Err(refusal) => {
+                    not_raised = format!("; its curvature could not be raised: {refusal}");
+                }
+            }
             let (covariance, geometry, mean) = match spd_covariance_from_precision(
                 &precision,
                 "ambient constrained-posterior precision H + S_λ + H_Φ + H_completion",
             ) {
                 Ok(ambient) => {
-                    truncated_posterior(ambient, mode, &inner.gradient, constraints).map(
-                        |(covariance, geometry, mean)| (Some(covariance), geometry, Some(mean)),
-                    )?
+                    let (covariance, geometry, mean) =
+                        truncated_posterior(ambient, mode, &inner.gradient, constraints)?;
+                    (Some(covariance), geometry.with_added_curvature(added), Some(mean))
                 }
-                Err(reason) => posterior_without_ambient_moments(
-                    &precision,
-                    mode,
-                    &inner.gradient,
-                    constraints,
-                    reason.to_string(),
-                )?,
+                // The mode is honest and is kept, without a covariance.
+                Err(reason) => {
+                    let decline =
+                        cone_evidence(&precision, &constraints, &mode, format!("{reason}{not_raised}"))?;
+                    let geometry =
+                        gam_solve::constrained_posterior::ConstrainedPosteriorGeometry::with_decline(
+                            constraints,
+                            mode,
+                            decline,
+                        );
+                    (None, geometry, None)
+                }
             };
             geometry.validate_for_dimension(p)?;
             (covariance.filter(|_| options.compute_covariance), Some(geometry), mean)
@@ -1400,13 +1367,13 @@ mod required_covariance_tests {
         }
     }
 
-    /// #979 ruling (c): where the quadratic is proved improper but the multiplier holds
-    /// the bound coordinate (`M = diag(−1, 2)` under `β₀ ≥ 0` at `(0, 0.5)`, score
-    /// `(−100, 0)` so `μ = 100`), the certified boundary-mode law is published. Its mean
-    /// and covariance must be what the assembly reports, so the fit saves a mean and
-    /// never the mode relabelled as one.
+    /// Where the quadratic is proved improper but the multiplier holds the bound coordinate
+    /// (`M = diag(−1, 2)` under `β₀ ≥ 0` at `(0, 0.5)`, score `(−100, 0)` so `μ = 100`), the law
+    /// is that of the multiplier: it leaves the negative curvature out and is cut off at the bound
+    /// (#979, #4638). Its mean and covariance are what the assembly reports, the saved precision is
+    /// the law's own, and the evidence that arms the Jeffreys refit stays with it.
     #[test]
-    fn a_certified_boundary_mode_reports_its_mean_and_covariance_not_the_mode() {
+    fn a_mode_held_by_its_multiplier_reports_a_mean_and_covariance_not_the_mode() {
         let (specs, states, per_block, unpenalized_indefinite_on_the_face) =
             cone_improper_constrained_fixture();
         assert_eq!(
@@ -1424,41 +1391,47 @@ mod required_covariance_tests {
             array![100.0, 0.0],
             true,
         )
-        .expect("a multiplier of 100 against a normal curvature of -1 certifies the boundary-mode law");
+        .expect("a multiplier of 100 holds the bound coordinate against a curvature of -1");
         let constrained = assembly
             .geometry
             .constrained_posterior
             .as_ref()
             .expect("the fitted cone identity must survive");
+        assert!(constrained.decline().is_none(), "the law is a reportable posterior");
+        let added = constrained
+            .added_curvature
+            .as_ref()
+            .expect("the posterior says that its curvature was raised");
+        assert!((added.lowest + 1e-4).abs() <= 1e-15, "-1 against 100², got {}", added.lowest);
+        assert_eq!(added.evidence.properness.is_proper(), Some(false));
+        assert!(constrained.moment_evidence().is_some(), "the Jeffreys refit reads the evidence here");
+        let precision = assembly.geometry.penalized_hessian.as_array();
+        assert!(precision[[0, 0]] > 0.0 && precision[[0, 1]] == 0.0 && precision[[1, 1]] == 2.0, "{precision:?}");
+
+        // `t ≥ 0` with density `e^{−100t − ht²/2}`. In units of `1/√h`, with `a = 100/√h`, the mean is
+        // `1/(a + 2/(a + 3/(a + …)))` and the variance `1 − a·mean − mean²`.
+        let unit = precision[[0, 0]].sqrt().recip();
+        let rate = 100.0 * unit;
+        let tail = (2..40).rev().fold(rate, |inner, k| rate + f64::from(k) / inner);
+        let mean = unit / tail;
+        let variance = unit * unit * (1.0 - rate / tail - tail.powi(-2));
+        let reported = assembly.reported_beta.as_ref().expect("the law has a mean");
+        assert_eq!(Some(reported), constrained.posterior_mean().ok().as_ref());
         assert!(
-            constrained.decline().is_none(),
-            "a certified boundary-mode law is a reportable posterior"
+            (reported[0] - mean).abs() <= 1e-9 && (reported[1] - 0.5).abs() <= 1e-14,
+            "E[β] = ({mean}, 0.5), got {reported:?}"
         );
-        let mean = constrained
-            .posterior_mean()
-            .expect("the boundary-mode law has a mean");
-        assert_eq!(
-            assembly.reported_beta.as_ref(),
-            Some(&mean),
-            "the reported coefficients must be the approximation's mean, not the mode"
-        );
-        assert!(
-            (mean[0] - 0.01).abs() <= 1e-14 && (mean[1] - 0.5).abs() <= 1e-14,
-            "E[β] = β̂ + P/μ = (0.01, 0.5), got {mean:?}"
-        );
+        // The multiplier alone: an exponential of mean and spread 1/100.
+        assert!((mean - 0.01).abs() <= 1e-5 && (variance.sqrt() - 0.01).abs() <= 1.1e-5, "{mean}, {variance:e}");
         let covariance = assembly
             .covariance_conditional
             .as_ref()
-            .expect("compute_covariance publishes the boundary-mode covariance");
+            .expect("compute_covariance publishes the law's covariance");
         assert!(
-            (covariance[[0, 0]] - 1e-4).abs() <= 1e-16
+            (covariance[[0, 0]] - variance).abs() <= 1e-8
                 && (covariance[[1, 1]] - 0.5).abs() <= 1e-14
-                && covariance[[0, 1]].abs() <= 1e-16,
-            "Cov[β] = diag(1/μ², 1/2), got {covariance:?}"
-        );
-        assert!(
-            constrained.unconstrained_center().is_err() && constrained.correction().is_err(),
-            "the boundary-mode law has no cone-truncated ambient centre or correction"
+                && covariance[[0, 1]].abs() <= 1e-14,
+            "Cov[β] = diag({variance:e}, 1/2), got {covariance:?}"
         );
     }
 
