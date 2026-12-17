@@ -79,6 +79,10 @@
   The order ladder no longer stops at a rounding bound that this makes obsolete: it stops where the
   next order does not fit in memory, and reports the rank's growth as unresolved.
 
+- **An event-history fit takes a third less time.** The filter reads all grid points of a node in one
+  batch, from one table of basis values, instead of building a table for each. A fit of 120 people
+  with 704 events takes 80 s instead of 120 s on seven threads, and saves the same model to the byte.
+
 - **An event-history model with two latent factors on one mark gets the right likelihood**
   (gam#4594). Such a mark pins the factors through their weighted sum only, so their joint law is
   a narrow ridge, and the filter's grid, laid along each factor by itself, stepped over it. The
