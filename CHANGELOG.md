@@ -521,12 +521,6 @@
   stayed at its first, coarse one. `te(x, z)` on data of `x * sin(z)` could miss most of the
   surface, and one row far from all others could leave a whole curve nearly straight.
 
-- **Fits of yes/no and count data no longer search twice for the same curve** (gam#784, gam#4595).
-  Where few rows make the posterior skewed, the smoothing search used to be repeated under a
-  corrected criterion. That second search now runs only if the correction moves the curve by more
-  than 2 % of its posterior variance. Otherwise the correction is added once to the reported
-  criterion.
-
 - **A yes/no fit no longer stops at a row whose fitted probability is nearly zero.** With `link=log`
   a row at a linear predictor of -326 has a probability of 1e-142, and its derivatives were formed
   through the cube of its inverse variance, which overflows. The beta-logistic and sinh-arcsinh
