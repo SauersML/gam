@@ -511,9 +511,9 @@ fn refined_smooths<'a>(
 
 /// Where the search of a refit starts. A smooth of a new size starts at the strength that size was
 /// chosen for: the strength of a basis that missed a signal flattens the signal at every size, and
-/// the flat curve can be an optimum of the larger basis as well. The other strengths carry over.
-/// One that ran to a face of its domain is not known, because the larger basis may resolve what
-/// this one could not.
+/// the flat curve can be an optimum of the larger basis as well. Where the size came without a
+/// strength, none of that smooth's is known. The other strengths carry over. One that ran to a face
+/// of its domain is not known, because the larger basis may resolve what this one could not.
 fn refit_start(
     current: &StandardFitResult,
     refinements: &[&AdaptiveRefinement],
@@ -524,13 +524,18 @@ fn refit_start(
         start[railed] = f64::NAN;
     }
     for refinement in refinements {
-        let bends = |block: &gam_terms::smooth::PenaltyBlockInfo| {
-            block.termname.as_deref() == Some(refinement.term_name.as_str())
-                && matches!(block.penalty.source, gam_terms::basis::PenaltySource::Primary)
-        };
-        let own = current.design.penaltyinfo.iter().position(bends);
-        if let (Some(own), Some(strength)) = (own, refinement.log_strength) {
-            start[own] = strength;
+        for (start, block) in start.iter_mut().zip(&current.design.penaltyinfo) {
+            if block.termname.as_deref() != Some(refinement.term_name.as_str()) {
+                continue;
+            }
+            match refinement.log_strength {
+                Some(strength) => {
+                    if matches!(block.penalty.source, gam_terms::basis::PenaltySource::Primary) {
+                        *start = strength;
+                    }
+                }
+                None => *start = f64::NAN,
+            }
         }
     }
     Some(start)
