@@ -266,6 +266,9 @@ impl QuadraticFit<'_> {
             let squared = d * d;
             let denominators = own.denominators(squared);
             let excess = squared / (&own.held * &denominators);
+            // The distance from the fit. In a fit without noise the coefficients are so many
+            // standard deviations from zero that the difference of two of them is all rounding.
+            let moved = (squared - fit_squared) / (&denominators * &fit_denominators);
             let penalized = penalized(&denominators);
             let (misfit, noise) = match self.noise {
                 NoiseVariance::Known(noise) => (penalized / (2.0 * noise), noise),
@@ -285,7 +288,7 @@ impl QuadraticFit<'_> {
                 - shared.denominators(squared).mapv(f64::ln).sum();
             LinePoint {
                 cost: misfit + 0.5 * volume - density.ln(),
-                mean: &excess * &pull,
+                mean: moved * &pull,
                 variance: excess * noise,
                 carried: noise,
             }
@@ -300,7 +303,7 @@ impl QuadraticFit<'_> {
             within.scaled_add(node.weight, &node.point.variance);
         }
         Ok(Some(StrengthAverage {
-            shift: directions.dot(&(&average.mean - &(&fitted * &pull))),
+            shift: directions.dot(&average.mean),
             noise,
             directions,
             images: forces / (&own.held * &fitted),
