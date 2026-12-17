@@ -821,24 +821,18 @@ pub(crate) fn measured_penalty_nullspace(s: &Array2<f64>) -> Result<Array2<f64>,
     // The Jeffreys geometry owns this classification, because the same subspace
     // is what the term's own `Z_J` is built from; asking there keeps one rule
     // for "which directions does this penalty reach" across both crates.
-    Ok(
-        gam_solve::estimate::reml::jeffreys_subspace::jeffreys_subspace_from_penalty(s.view())?
-            .columns,
-    )
+    gam_solve::estimate::reml::jeffreys_subspace::jeffreys_subspace_from_penalty(s.view())
 }
 
 /// The directions a symmetric PSD curvature `A` fails to bound: an orthonormal
 /// basis of the span of `A`'s eigenvectors whose eigenvalue is below ONE
 /// observation-equivalent of curvature (gam#2612).
 ///
-/// The threshold is `CONDITIONING_GATE_ABSOLUTE`, not a fresh constant. That
-/// value is already the codebase's answer to "how much curvature does one
-/// observation contribute to a unit-scale direction" — a binomial Fisher weight
-/// `p(1−p) ≤ ¼`, a Gaussian unit weight `1` — and it is already what decides
-/// whether the Jeffreys term FIRES. Using it to decide the term's SUPPORT as
-/// well is the same statement asked once instead of twice: a direction holding
-/// less than a single observation's worth of curvature is not determined by the
-/// model, whether the missing curvature is the likelihood's or the penalty's.
+/// One observation contributes at most `O(1)` curvature to a unit-scale
+/// direction: a binomial Fisher weight `p(1−p) ≤ ¼`, a Gaussian unit weight `1`.
+/// A direction holding less than that is not determined by the model, whether
+/// the missing curvature is the likelihood's or the penalty's. The separation
+/// certificate asks the same question of the directions no penalty reaches.
 ///
 /// `A` is expected in the reduced (identifiable) coordinates, so the returned
 /// columns are too; the caller lifts them through the same identifiable span it
@@ -870,7 +864,7 @@ pub(crate) fn centered_class_coefficient_metric(m: usize, k: usize, p: usize) ->
     // Any positive multiple of `M` is equally gauge-covariant, and the multiple
     // moves every generalized eigenvalue — so it decides what the threshold
     // MEANS, and picking it by what makes a fixture pass would be choosing an
-    // estimand on a curve. `CONDITIONING_GATE_ABSOLUTE`'s own derivation names
+    // estimand on a curve. The derivation of one observation-equivalent names
     // the multiple: "one observation contributes at most `O(1)` curvature to a
     // unit-scale direction (a binomial Fisher weight `p(1−p) ≤ ¼`, a Gaussian
     // unit weight `1`)". The softmax's version of that quantity is exact. One
@@ -1031,7 +1025,7 @@ pub struct MultinomialFamily {
     /// Memo for the FULL set of canonical-axis joint-Hessian directional
     /// derivatives `{ Hdot[e_k] }_{k=0..(K-1)·P}` at one frozen `β`.
     ///
-    /// The Tier-B Jeffreys/Firth term (`joint_jeffreys_term`) drives the inner
+    /// The Tier-B Jeffreys/Firth term drives the inner
     /// loop `for k in 0..p { hessian_dir(e_k) }`, calling
     /// [`Self::exact_newton_joint_hessian_directional_derivative`] once PER
     /// canonical axis at the SAME `block_states`. Each call independently
@@ -7263,24 +7257,21 @@ mod tests {
     /// analytic directional derivative:
     ///   1. build the full-span basis `Z_J = I` (one identity per block,
     ///      stacked) via `jeffreys_subspace_from_penalty`, and
-    ///   2. evaluate `joint_jeffreys_term(H, Z_J, ∂_β H[·])`.
+    ///   2. evaluate the term from `H`, `Z_J` and `∂_β H[·]`.
     ///
     /// On a CLEANLY SEPARATED, UNPENALIZED multinomial geometry the joint
     /// information `H` is near-singular along the separating direction (its
     /// smallest eigenvalue collapses toward 0 as the iterate drifts out), the
     /// exact MLE-at-infinity pathology #753 is about. The assertions pin that:
-    ///   * the conditioning gate FIRES (the term is non-trivial — `Φ`, `∇Φ`,
-    ///     `H_Φ` are not all zero), i.e. the multinomial family is NOT silently
-    ///     excluded from the universal robustness, and
-    ///   * the Gauss-Newton curvature `H_Φ` is FINITE and supplies strictly
-    ///     positive curvature on the separating direction the bare `H` does not —
-    ///     the `O(1)`-bounding term that makes the penalized Newton iterate
-    ///     finite (acceptance option (a)).
+    ///   * the term acts, with finite `Φ`, `∇Φ` and `H_Φ`, and `H_Φ` has strictly
+    ///     positive curvature on the separating direction, and
+    ///   * scaling the coefficients up along the separation raises the likelihood
+    ///     and lowers `ℓ + Φ`, so the mode with the prior is finite.
     #[test]
     fn separating_multinomial_arms_universal_jeffreys_firth_term() {
         use gam_linalg::faer_ndarray::FaerEigh;
         use gam_solve::estimate::reml::jeffreys_subspace::{
-            jeffreys_subspace_from_penalty, joint_jeffreys_term,
+            JointJeffreysPlan, jeffreys_subspace_from_penalty,
         };
 
         // K = 3 classes, single covariate that PERFECTLY separates the classes
@@ -7324,13 +7315,16 @@ mod tests {
         let m = family.active_classes();
         let total = m * p;
 
-        // Drive the iterate well out along the separating slope, the regime the
-        // screening floor would otherwise leave un-bounded. Large per-class
+        // Drive the iterate well out along the separating slope. Large per-class
         // slopes ⇒ near-saturated softmax ⇒ near-singular joint information.
-        let betas: Vec<Array1<f64>> = (0..m)
-            .map(|a| Array1::from_vec(vec![-300.0, 600.0 * ((a as f64) - 0.5)]))
-            .collect();
-        let states = states_at_betas(&family, &betas);
+        let states_at_scale = |scale: f64| {
+            let betas: Vec<Array1<f64>> = (0..m)
+                .map(|a| Array1::from_vec(vec![-scale, 2.0 * scale * ((a as f64) - 0.5)]))
+                .collect();
+            states_at_betas(&family, &betas)
+        };
+        let scale = 30.0;
+        let states = states_at_scale(scale);
 
         // Family's EXACT coupled joint Hessian at the separating iterate — the
         // information the solve's Jeffreys term reads.
@@ -7341,25 +7335,23 @@ mod tests {
         assert_eq!(h_joint.dim(), (total, total));
 
         // Confirm the separation pathology: the joint information is genuinely
-        // near-singular (smallest eigenvalue ≪ largest), the MLE-at-infinity
-        // direction the Jeffreys term exists to bound.
+        // near-singular, with less than a hundredth of an observation along the
+        // MLE-at-infinity direction the Jeffreys term exists to bound.
         let (evals, _) = h_joint
             .eigh(faer::Side::Lower)
             .expect("information eigendecomposition");
         let lambda_max = evals.iter().cloned().fold(0.0_f64, f64::max);
         let lambda_min = evals.iter().cloned().fold(f64::INFINITY, f64::min);
         assert!(
-            lambda_max > 0.0 && lambda_min / lambda_max < 1.0e-6,
-            "fixture must be near-separating: λ_min/λ_max = {} (λ_min={lambda_min}, λ_max={lambda_max})",
-            lambda_min / lambda_max
+            lambda_max > 0.0 && lambda_min < 1.0e-2,
+            "fixture must be near-separating: λ_min={lambda_min}, λ_max={lambda_max}"
         );
 
         // Full-span basis Z_J = I, block-diagonally stacked exactly as
         // `build_joint_jeffreys_subspace` does (each block's span is I_p).
         let aggregate = Array2::<f64>::zeros((p, p));
         let block_span = jeffreys_subspace_from_penalty(aggregate.view())
-            .expect("block Jeffreys span")
-            .columns;
+            .expect("block Jeffreys span");
         assert_eq!(block_span.dim(), (p, p));
         let mut z_joint = Array2::<f64>::zeros((total, total));
         for b in 0..m {
@@ -7372,20 +7364,28 @@ mod tests {
 
         // Evaluate the universal Jeffreys term against the family's analytic
         // directional derivative.
-        let (phi, grad_phi, hphi) =
-            joint_jeffreys_term(h_joint.view(), z_joint.view(), |direction: &Array1<f64>| {
-                family.exact_newton_joint_hessian_directional_derivative(&states, direction)
+        let plan = JointJeffreysPlan::prepare(h_joint.view(), z_joint.view())
+            .expect("the information's spectrum");
+        assert!(plan.is_active(), "the prior must act on a separating multinomial fit");
+        let axes: Vec<Array2<f64>> = (0..total)
+            .map(|axis| {
+                let mut unit = Array1::<f64>::zeros(total);
+                unit[axis] = 1.0;
+                family
+                    .exact_newton_joint_hessian_directional_derivative(&states, &unit)
+                    .expect("information derivative")
+                    .expect("the multinomial differentiates its information")
             })
+            .collect();
+        let rows = gam_problem::custom_family::jeffreys_rotated_axis_rows(
+            &axes,
+            plan.ambient_eigenbasis().view(),
+        )
+        .expect("rotated information derivatives");
+        let term = plan
+            .term_from_rotated_rows(&rows)
             .expect("multinomial joint Jeffreys term must evaluate");
-
-        // The conditioning gate must FIRE on this separating geometry: the
-        // multinomial family is armed by the universal robustness, not excluded.
-        let term_active =
-            phi != 0.0 || grad_phi.iter().any(|v| *v != 0.0) || hphi.iter().any(|v| *v != 0.0);
-        assert!(
-            term_active,
-            "Jeffreys/Firth term must fire on a separating multinomial fit (φ={phi})"
-        );
+        let (phi, grad_phi, hphi) = (term.value, term.gradient, term.curvature);
 
         // `H_Φ` must be finite everywhere (no inf/NaN leaking from the near-
         // singular information).
@@ -7397,10 +7397,8 @@ mod tests {
             assert!(v.is_finite(), "H_Φ entry must be finite, got {v}");
         }
 
-        // The Gauss-Newton curvature `H_Φ` is PSD by construction; on the
-        // separating direction (the smallest-eigenvalue eigenvector of `H`) it
-        // must add STRICTLY POSITIVE curvature the bare information lacks — the
-        // O(1) bound that makes `H + S_λ + H_Φ` SPD and the iterate finite.
+        // On the separating direction (the smallest-eigenvalue eigenvector of
+        // `H`) `H_Φ` must add strictly positive curvature.
         let (_, evecs) = h_joint
             .eigh(faer::Side::Lower)
             .expect("eig for separating direction");
@@ -7411,9 +7409,25 @@ mod tests {
             curv_hphi > 0.0,
             "H_Φ must supply positive curvature on the separating direction (got {curv_hphi}; bare H curvature there is {curv_h})"
         );
+
+        // Further out the likelihood still rises, and the objective with the
+        // prior falls: that is what makes the mode finite.
+        let further = states_at_scale(2.0 * scale);
+        let further_information = family
+            .exact_newton_joint_hessian(&further)
+            .expect("joint Hessian eval")
+            .expect("multinomial exposes an explicit joint Hessian");
+        let further_phi =
+            JointJeffreysPlan::prepare(further_information.view(), z_joint.view())
+                .expect("the information's spectrum")
+                .value();
+        let gained = family.log_likelihood_only(&further).expect("likelihood")
+            - family.log_likelihood_only(&states).expect("likelihood");
+        let lost = phi - further_phi;
         assert!(
-            curv_hphi.is_finite() && curv_hphi >= curv_h,
-            "augmented curvature {curv_hphi} must dominate the near-zero bare curvature {curv_h}"
+            gained > 0.0 && lost > gained,
+            "doubling the slope must cost more prior than it gains likelihood: gained {gained}, \
+             lost {lost}"
         );
     }
 

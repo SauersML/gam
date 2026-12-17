@@ -48,7 +48,7 @@ pub(crate) trait JeffreysDrifts: Send + Sync {
     fn completion_action_is_supplied(&self) -> bool;
 }
 
-/// The Jeffreys term of the outer criterion at one mode, while its conditioning gate lets it act.
+/// The Jeffreys term of the outer criterion at one mode whose data leave it something to do.
 ///
 /// `H_Φ` depends on ρ only through the mode, so the gradient of `½ log|H + S_λ + H_Φ|` carries
 /// `½ tr[(·)⁻¹ D H_Φ[β̇]]` beside the likelihood's drift. `H + S_λ + H_Φ + C` is the Hessian of
@@ -64,7 +64,7 @@ pub struct OuterJeffreys<F> {
 }
 
 impl<F: CustomFamily + Clone + Send + Sync + 'static> OuterJeffreys<F> {
-    /// `None` where the family has no Jeffreys term, or its gate holds it at zero.
+    /// `None` where the family has no Jeffreys term, or it is zero to rounding.
     pub fn at(
         family: &F,
         states: &[ParameterBlockState],
@@ -81,7 +81,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> OuterJeffreys<F> {
             return Ok(None);
         };
         information
-            .term(family, states, specs, &basis, None)?
+            .term(family, states, specs, None)?
             .map(|term| Self::new(family, states, specs, term))
             .transpose()
     }
@@ -94,8 +94,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> OuterJeffreys<F> {
         term: JeffreysTerm,
     ) -> Result<Self, CustomFamilyError> {
         let JeffreysTerm { plan, strength, rows, term, completion } = term;
-        let base = JeffreysHphiDriftBase::prepare_with_plan_rotated_rows(plan.clone(), rows)?
-            .ok_or_else(|| missing("first information derivatives"))?;
+        let base = JeffreysHphiDriftBase::new(&plan, rows)?;
         Ok(Self {
             value: term.value,
             curvature: term.curvature,
@@ -353,7 +352,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
         let mut frames: Vec<Option<JeffreysDirectionFrame>> = Vec::new();
         frames.resize_with(directions.len(), || None);
         self.each_rotated(directions, &mut |index, axes| {
-            frames[index] = Some(self.base.direction_frame_from_rotated(&informations[index], axes)?);
+            frames[index] = Some(self.base.direction_frame(&informations[index], axes)?);
             Ok(())
         })?;
         informations
@@ -622,12 +621,11 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
             .iter()
             .map(|information| self.plan.explicit_param_mixed_trace_weights(information))
             .collect::<Result<Vec<_>, String>>()?;
-        let completion_reads_axes = completion && base.hessian_motion_active();
         // gam#979: one row pass that contracts `{∂_ψ D I[e_a]}` on the two weights a gradient
         // reads replaces forming them.
         let contracted = match workspace
             .as_ref()
-            .filter(|_| !second_order && !completion_reads_axes)
+            .filter(|_| !second_order)
             .and_then(|workspace| workspace.all_beta_axes_contractions())
         {
             Some(contractor) => {
@@ -672,7 +670,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
                     let (kernel, mixed) = &contracted[psi];
                     (
                         base.explicit_score(information, None)? + mixed,
-                        base.perturbation_derivative_from_axis_contractions(information, kernel)?,
+                        base.curvature_drift_from_contractions(information, kernel)?,
                         None,
                     )
                 }
@@ -681,20 +679,18 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
                     let rotated = base.rotate_axes(&axes)?;
                     (
                         base.explicit_score(information, Some(&rotated))?,
-                        base.perturbation_derivative_from_rotated_axes(information, &rotated)?,
+                        base.curvature_drift(information, &rotated)?,
                         Some((axes, rotated)),
                     )
                 }
             };
             if completion {
-                let rotated = axes.as_ref().map(|(_, rotated)| rotated);
-                let rotated = rotated.filter(|_| completion_reads_axes);
-                curvature += &self.completion_psi(psi, information, rotated)?;
+                curvature += &self.completion_psi(psi, information)?;
             }
             if let Some((axes, rotated)) = axes.filter(|_| second_order) {
                 let along = Arc::new(Along {
                     information: information.clone(),
-                    frame: base.direction_frame_from_rotated(information, rotated)?,
+                    frame: base.direction_frame(information, rotated)?,
                 });
                 kept.push(PsiSecond { axes, along });
             }
@@ -737,7 +733,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
                 let information = combination(alpha.iter().copied(), &self.psi()?.first, self.total);
                 let frame = self
                     .base
-                    .direction_frame_from_rotated(&information, self.base.rotate_axes(&axes)?)?;
+                    .direction_frame(&information, self.base.rotate_axes(&axes)?)?;
                 (None, Arc::new(Along { information, frame }))
             }
         };
@@ -773,14 +769,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
         };
         self.scaled(PsiMotion {
             value: self.psi()?.weights[i].contract(&along.along.information, mixed)?,
-            score: self.base.explicit_score_pair(
-                &own.information,
-                &along.along.information,
-                mixed,
-                own.frame.axes(),
-                along.along.frame.axes(),
-                &third,
-            )?,
+            score: self.base.explicit_score_pair(&own.frame, &along.along.frame, mixed, &third)?,
             curvature: self.along_both(own, &along.along, mixed, &third, completed)?,
         })
     }
@@ -811,17 +800,10 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
         completed: Option<(Direction<'_>, Direction<'_>)>,
     ) -> Result<Array2<f64>, CustomFamilyError> {
         let base = &self.base;
-        let mut drift =
-            base.mixed_perturbation_derivative_from_frames(&d.frame, &e.frame, mixed, third)?;
+        let mut drift = base.curvature_second_drift(&d.frame, &e.frame, mixed, third)?;
         if let Some((along_d, along_e)) = completed {
-            let moving = base.hessian_motion_active();
-            drift += &base.completion_second_drift_matrix(
-                &d.information,
-                &e.information,
-                mixed,
-                moving.then(|| d.frame.axes()),
-                moving.then(|| e.frame.axes()),
-                moving.then_some(third),
+            drift += &base.completion_second_drift(
+                [&d.information, &e.information, mixed],
                 &|weight| self.trace_hessian(weight),
                 &|weight| self.trace_along(along_d, weight),
                 &|weight| self.trace_along(along_e, weight),
@@ -908,16 +890,14 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
             .ok_or_else(|| missing("psi-moved contracted trace Hessian").to_string())
     }
 
-    /// `D C[d]` before the strength; `axes` is `{D²I[d, e_a]}` where the gate or the floor moves.
+    /// `D C[d]` before the strength.
     fn completion_drift(
         &self,
         d: Direction<'_>,
         information: &Array2<f64>,
-        axes: Option<&JeffreysRotatedAxes>,
     ) -> Result<Array2<f64>, String> {
-        self.base.completion_drift_matrix(
+        self.base.completion_drift(
             information,
-            axes,
             &|weight| self.trace_hessian(weight),
             &|weight| self.trace_along(d, weight),
         )
@@ -930,11 +910,10 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
         &self,
         psi: usize,
         information: &Array2<f64>,
-        axes: Option<&JeffreysRotatedAxes>,
     ) -> Result<Array2<f64>, CustomFamilyError> {
         let along = Direction::Psi(psi);
         if self.psi()?.traced.contains(&psi) {
-            return Ok(self.completion_drift(along, information, axes)?);
+            return Ok(self.completion_drift(along, information)?);
         }
         let mut columns = Array2::<f64>::zeros((self.total, self.total));
         let mut unit = Array1::<f64>::zeros(self.total);
@@ -942,15 +921,8 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
             unit[axis] = 1.0;
             let third = self.third(along, &unit)?;
             self.each_rotated(std::slice::from_ref(&unit), &mut |_, axes_unit| {
-                columns
-                    .column_mut(axis)
-                    .assign(&self.base.completion_drift_action_from_rotated(
-                        &unit,
-                        information,
-                        &axes_unit,
-                        axes,
-                        &third,
-                    )?);
+                let action = self.base.completion_drift_action(information, &axes_unit, &third)?;
+                columns.column_mut(axis).assign(&action);
                 Ok(())
             })?;
             unit[axis] = 0.0;
@@ -980,27 +952,16 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysDrifts for Jeffrey
             .iter()
             .map(|delta| self.information(delta))
             .collect::<Result<Vec<_>, _>>()?;
-        let completion_reads_axes = completion && base.hessian_motion_active();
         let mut drifts: Vec<Option<Array2<f64>>> = vec![None; deltas.len()];
-        let mut close = |index: usize,
-                         mut drift: Array2<f64>,
-                         axes: Option<&JeffreysRotatedAxes>|
-         -> Result<(), String> {
+        let mut close = |index: usize, mut drift: Array2<f64>| -> Result<(), String> {
             if completion {
-                drift += &self.completion_drift(
-                    Direction::Beta(&deltas[index]),
-                    &informations[index],
-                    axes.filter(|_| completion_reads_axes),
-                )?;
+                drift += &self
+                    .completion_drift(Direction::Beta(&deltas[index]), &informations[index])?;
             }
             drifts[index] = Some(drift * self.strength);
             Ok(())
         };
-        match self
-            .family
-            .jeffreys_axis_contractions()
-            .filter(|_| !completion_reads_axes)
-        {
+        match self.family.jeffreys_axis_contractions() {
             // The contractions `⟨D²I[δ, e_a], K_b⟩` close the drift without forming any
             // direction's axes (#2668).
             Some(contractor) => contractor.second_directional_axis_contractions_each(
@@ -1009,17 +970,13 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysDrifts for Jeffrey
                 deltas,
                 &|| base.ambient_axis_kernels(),
                 &mut |index, kernel| {
-                    let drift = base.perturbation_derivative_from_axis_contractions(
-                        &informations[index],
-                        &kernel,
-                    )?;
-                    close(index, drift, None)
+                    let drift =
+                        base.curvature_drift_from_contractions(&informations[index], &kernel)?;
+                    close(index, drift)
                 },
             )?,
             None => self.each_rotated(deltas, &mut |index, axes| {
-                let drift =
-                    base.perturbation_derivative_from_rotated_axes(&informations[index], &axes)?;
-                close(index, drift, Some(&axes))
+                close(index, base.curvature_drift(&informations[index], &axes)?)
             })?,
         }
         drifts
@@ -1079,13 +1036,9 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysDrifts for Jeffrey
             Direction::Beta(u) => self.kept_along(u)?,
             Direction::Psi(psi) => Arc::clone(&self.psi_second(psi)?.along),
         };
-        Ok(self.base.completion_drift_action_from_rotated(
-            v,
+        Ok(self.base.completion_drift_action(
             &moved.information,
             self.kept_along(v)?.frame.axes(),
-            self.base
-                .hessian_motion_active()
-                .then(|| moved.frame.axes()),
             &self.third(along, v)?,
         )? * self.strength)
     }

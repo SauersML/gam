@@ -10,10 +10,9 @@
 //! whole re-solve on a biased objective and a certificate that cannot be as
 //! strong.
 //!
-//! The decision is taken from the reduced conditioning gate at the certified
-//! mode, whose absolute arm fires when the worst-determined direction holds less
-//! than **one observation-equivalent** of curvature. Until #2612 that gate was
-//! handed the bare Fisher information `H`. A `k`-dimensional spline basis has
+//! The decision is taken from the reduced information at the certified mode: it
+//! asks whether the worst-determined direction holds less than **one
+//! observation-equivalent** of curvature. Until #2612 it was handed the bare Fisher information `H`. A `k`-dimensional spline basis has
 //! high-frequency directions the data barely resolve BY CONSTRUCTION — that is
 //! precisely why they are penalized — so on labels DRAWN from a smooth softmax
 //! truth, with every class keeping appreciable probability everywhere and
@@ -21,12 +20,10 @@
 //!
 //! ```text
 //!   lambda_min = 4.051e-1   lambda_max = 1.575e2   ratio = 2.572e-3
-//!   Jeffreys gate weight = 1   =>  "separation evidence"  =>  Firth/Jeffreys refit
+//!   =>  "separation evidence"  =>  Firth/Jeffreys refit
 //! ```
 //!
-//! The relative arm was nowhere near firing (`2.6e-3` against a `1e-6` clear
-//! knot); the verdict was the absolute arm reading a *penalized* direction as if
-//! nothing were holding it. "Arm only on separation evidence" was therefore
+//! The verdict read a *penalized* direction as if nothing were holding it. "Arm only on separation evidence" was therefore
 //! unconditional in practice on any multinomial GAM carrying a smooth.
 //!
 //! The distinction #715 derives is exactly the one that was missing: a direction
@@ -50,9 +47,8 @@
 //! Arm 3 exists because arms 1 and 2 assert a VERDICT and the estimand is a
 //! PROBABILITY. On a quasi-separated fit carrying a smooth the certificate was
 //! right — a direction really is undetermined — and the term it armed then
-//! acted on the whole basis anyway, because `jeffreys_antiderivative` acts
-//! wherever a reduced eigenvalue is under `CONDITIONING_GATE_ABSOLUTE_CLEAR =
-//! 16` observation-equivalents and a quasi-separated softmax puts `W =
+//! acted on the whole basis anyway, because the prior acts wherever a reduced
+//! eigenvalue is a few observation-equivalents and a quasi-separated softmax puts `W =
 //! diag(p) − ppᵀ ≈ 0.005` on every row, so NO direction reaches that scale.
 //! `#2612`'s repair is therefore about the SUBSPACE the verdict is taken over —
 //! `ker(S_λ)`, the directions no `λ` reaches — and the calibration gap is what
@@ -457,8 +453,7 @@ fn banded_frame(indices: &[usize]) -> (gam_data::EncodedDataset, Vec<usize>) {
 /// published probabilities still wrong, and on this geometry that is exactly
 /// what happened: the certificate correctly identified a direction the data do
 /// not determine, and the term it armed then acted on the WHOLE basis, because
-/// `jeffreys_antiderivative` acts wherever a reduced eigenvalue is under
-/// `CONDITIONING_GATE_ABSOLUTE_CLEAR = 16` observation-equivalents and a
+/// the prior acts wherever a reduced eigenvalue is a few observation-equivalents and a
 /// quasi-separated softmax has `W = diag(p) − ppᵀ ≈ 0.005` per row, so NO
 /// direction reaches that scale. Measured on this fixture before #2612's
 /// subspace repair: held-out accuracy `0.9833` against a mean argmax

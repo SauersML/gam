@@ -670,7 +670,7 @@ struct Iterate {
     /// The likelihood curvature, where judging the iterate already took it.
     hessian: Option<Array2<f64>>,
     penalty: PenaltyValue,
-    /// The Jeffreys information, where the conditioning gate lets the term act.
+    /// The Jeffreys information, where the data leave some direction to the prior.
     information: Option<JeffreysInformation>,
     objective: PenalizedObjective,
 }
@@ -734,28 +734,18 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
         })
     }
 
-    /// `at` with its Hessian, which decides where the Jeffreys term acts. Where the information
-    /// is that Hessian, one factorization of it often shows that the gate is shut.
+    /// `at` with its Hessian, which decides whether the Jeffreys term acts.
     fn with_curvature(
         &self,
         mut at: Iterate,
         hessian: Array2<f64>,
     ) -> Result<Iterate, CustomFamilyError> {
         if let Some(basis) = self.jeffreys_basis.as_ref() {
-            let gate_is_shut = || {
-                gam_solve::estimate::reml::jeffreys_subspace::jeffreys_term_skippable(
-                    self.total_p,
-                    || Ok(Some(hessian.clone())),
-                )
-                .unwrap_or(false)
-            };
             let (family, states, specs) = (self.family, &at.states, self.specs);
-            let information = if !self.shares_hessian {
-                JeffreysInformation::at(family, states, specs, basis)?
-            } else if gate_is_shut() {
-                None
-            } else {
+            let information = if self.shares_hessian {
                 Some(JeffreysInformation::of(hessian.clone(), family, states, specs, basis)?)
+            } else {
+                JeffreysInformation::at(family, states, specs, basis)?
             };
             at.information = information.filter(JeffreysInformation::is_active);
             at.objective =
@@ -820,12 +810,12 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
     }
 
     fn jeffreys_term(&self, at: &Iterate) -> Result<Option<JeffreysTerm>, CustomFamilyError> {
-        let (Some(basis), Some(information)) = (&self.jeffreys_basis, &at.information) else {
+        let Some(information) = at.information.as_ref() else {
             return Ok(None);
         };
         let full_data = self.options.outer_score_subsample.is_none();
         let workspace = at.workspace.as_ref().filter(|_| full_data);
-        information.term(self.family, &at.states, self.specs, basis, workspace)
+        information.term(self.family, &at.states, self.specs, workspace)
     }
 
     /// Try the step `delta` from `at`, which a family barrier may shorten in place. The `first`
@@ -931,8 +921,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
             };
         }
 
-        // Where the gate holds the term at zero at the iterate, it can still act at the
-        // trial. The Hessian there decides, and an accepted step needs it next anyway.
+        // Where the term is zero at the iterate, it can still act at the trial. The Hessian there decides, and an accepted step needs it next anyway.
         if -log_likelihood + penalty.value > highest {
             return Ok(Err(Refusal::Objective));
         }

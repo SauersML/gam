@@ -1869,7 +1869,7 @@ pub(crate) fn jeffreys_psi_mixed_geometry_preserves_workspace_authority() {
     }
 
     let workspace_mixed_calls = Arc::new(AtomicUsize::new(0));
-    // Inside the absolute conditioning-gate band, so both the mixed value derivative and the
+    // A few observations' information, so both the mixed value derivative and the
     // explicit H_phi derivative are active.
     let family = LinearInformationFamily {
         information: array![[0.5]],
@@ -3329,11 +3329,11 @@ pub(crate) fn joint_jeffreys_information_defaults_delegate_to_observed_hessian()
         "default contracted trace hook must be None"
     );
 
-    // Observed-default families keep the Jeffreys skip pre-check armed.
+    // One matrix serves both the likelihood curvature and the prior.
     assert!(family.joint_jeffreys_information_matches_observed_hessian());
 }
 
-/// The completion at one information matrix, over the full span and under a settled gate.
+/// The completion at one information matrix, over the full span.
 fn completion_of<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
     states: &[ParameterBlockState],
@@ -3346,9 +3346,8 @@ fn completion_of<F: CustomFamily + Clone + Send + Sync + 'static>(
         basis.view(),
     )
     .expect("the information's spectrum");
-    assert!(plan.is_active() && !plan.hessian_motion_active());
-    jeffreys_completion_on_plan(family, states, specs, information, &basis, &plan, None)
-        .expect("completion")
+    assert!(plan.is_active());
+    jeffreys_completion(family, states, specs, &plan).expect("completion")
 }
 
 /// gam#1020: family supplying the contracted trace Hessian. The pairwise
@@ -3398,14 +3397,13 @@ impl CustomFamily for ContractedJeffreysSeamFamily {
 
 /// gam#1020 acceptance: the second-order completion takes the contracted
 /// trace hook when the family provides one (the wide-p route), scaling it
-/// by `−½·gate`; the pairwise H2dot path is not consulted.
+/// by `−½`; the pairwise H2dot path is not consulted.
 #[test]
 pub(crate) fn jeffreys_second_order_completion_prefers_contracted_hook() {
     let family = ContractedJeffreysSeamFamily { strength: 1.0 };
     let specs = vec![jeffreys_seam_spec(2)];
     let states = vec![jeffreys_seam_state(Array1::zeros(2))];
-    // λ_min = 1e-4 is far below the absolute conditioning gate, so the
-    // gate weight is exactly 1 and the completion is −½ · contracted.
+    // The completion is −½ · contracted.
     let h_joint = array![[1.0e-4, 0.0], [0.0, 1.0]];
     let completion = completion_of(&family, &states, &specs, &h_joint);
     let expected = -3.5 * Array2::<f64>::eye(2);
@@ -3475,15 +3473,16 @@ pub(crate) fn jeffreys_second_order_completion_exact_pairwise_when_hook_absent()
 
     let completion = completion_of(&family, &states, &specs, &h_joint);
     let direct =
-        gam_solve::estimate::reml::jeffreys_subspace::joint_jeffreys_second_order_completion(
+        gam_solve::estimate::reml::jeffreys_subspace::JointJeffreysPlan::prepare(
             h_joint.view(),
             z_joint.view(),
-            |u: &Array1<f64>, v: &Array1<f64>| {
-                family.joint_jeffreys_information_second_directional_derivative_with_specs(
-                    &states, &specs, u, v,
-                )
-            },
         )
+        .expect("the information's spectrum")
+        .pairwise_completion(|u, v| {
+            family.joint_jeffreys_information_second_directional_derivative_with_specs(
+                &states, &specs, u, v,
+            )
+        })
         .expect("direct pairwise completion")
         .expect("direct pairwise completion present");
     assert_eq!(
@@ -3589,15 +3588,16 @@ pub(crate) fn jeffreys_second_order_completion_exact_contracts_span_directions_2
 
     let completion = completion_of(&family, &states, &specs, &h_joint);
     let pairwise =
-        gam_solve::estimate::reml::jeffreys_subspace::joint_jeffreys_second_order_completion(
+        gam_solve::estimate::reml::jeffreys_subspace::JointJeffreysPlan::prepare(
             h_joint.view(),
             z_joint.view(),
-            |u: &Array1<f64>, v: &Array1<f64>| {
-                family.joint_jeffreys_information_second_directional_derivative_with_specs(
-                    &states, &specs, u, v,
-                )
-            },
         )
+        .expect("the information's spectrum")
+        .pairwise_completion(|u, v| {
+            family.joint_jeffreys_information_second_directional_derivative_with_specs(
+                &states, &specs, u, v,
+            )
+        })
         .expect("direct pairwise completion")
         .expect("direct pairwise completion present");
     let scale = pairwise.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
@@ -6128,9 +6128,9 @@ mod completion_psi_partials_2945;
 ///           [   e·β₀β₁,   b + c·β₁²    ]]
 /// ```
 ///
-/// `a` and `b` are small so the conditioning gate leaves the term ACTIVE (the
-/// same reason `OuterJeffreysModeCountingFamily` uses `0.5`); a well-conditioned
-/// information would be skipped and the gate would compare two zeros.
+/// `a` and `b` are small so the term acts (the same reason
+/// `OuterJeffreysModeCountingFamily` uses `0.5`); under a large information the
+/// comparison would be between two zeros.
 #[derive(Clone)]
 struct BetaDependentJeffreysInformationFamily;
 
@@ -6361,7 +6361,7 @@ fn outer_jeffreys_hphi_drift_matches_a_central_difference_of_hphi_2765() {
         // The drift is `D_β H_Φ`; the mode-response completion does not enter it.
         OuterJeffreys::at(&family, &states, &specs)
             .expect("Jeffreys term")
-            .expect("the small information keeps the conditioning gate active")
+            .expect("the prior acts under a small information")
             .curvature
     };
 
@@ -6510,24 +6510,23 @@ fn shared_dense_arc_refuses_a_stale_clone_at_a_reused_address() {
     drop(stale_arc);
 }
 
-// ── gam#2905: the complete Jeffreys completion in the outer Hessian, gate in motion ─────────
+// ── gam#2905: the complete Jeffreys completion in the outer Hessian ─────────────────────────
 
 /// `DefaultDiagonalExactHookFamily` with its observed Hessian armed as the Jeffreys information
 /// and priced in the criterion. `H(β) = Xᵀ·diag(2 + η²)·X`, so `H''[u, v] =
 /// Xᵀ·diag(2·(Xu)⊙(Xv))·X` is constant in `β`: every third information derivative and every
-/// directional contracted trace vanishes. Near `β = 0` the smallest eigenvalue sits between the
-/// absolute conditioning knots `1` and `16`, so the gate is inside its transition band and the
-/// completion carries gate motion.
+/// directional contracted trace vanishes. Near `β = 0` the smallest eigenvalue is a few
+/// observations' information, where the prior fades fastest.
 #[derive(Clone)]
-struct GateBandCompletionFamily;
+struct MovingCompletionFamily;
 
-impl GateBandCompletionFamily {
+impl MovingCompletionFamily {
     fn design() -> Array2<f64> {
         array![[1.0, 0.5], [0.0, 1.0], [2.0, -1.0]]
     }
 }
 
-impl JeffreysThirdInformationDerivative for GateBandCompletionFamily {
+impl JeffreysThirdInformationDerivative for MovingCompletionFamily {
     fn third_directional_all_axes(
         &self,
         block_states: &[ParameterBlockState],
@@ -6535,17 +6534,17 @@ impl JeffreysThirdInformationDerivative for GateBandCompletionFamily {
         d_beta_u_flat: &Array1<f64>,
         d_beta_v_flat: &Array1<f64>,
     ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        assert_hook_inputs(block_states, specs, "gate-band completion third drift");
+        assert_hook_inputs(block_states, specs, "moving completion third drift");
         assert!(
             d_beta_u_flat.iter().chain(d_beta_v_flat.iter()).all(|value| value.is_finite()),
-            "gate-band completion third drift: directions must be finite"
+            "moving completion third drift: directions must be finite"
         );
         // The working weight `2 + η²` has no third derivative.
         Ok(Some(vec![Array2::zeros((2, 2)); 2]))
     }
 }
 
-impl JeffreysCompletionOuterDerivatives for GateBandCompletionFamily {
+impl JeffreysCompletionOuterDerivatives for MovingCompletionFamily {
     fn contracted_trace_hessian_directional(
         &self,
         block_states: &[ParameterBlockState],
@@ -6553,10 +6552,10 @@ impl JeffreysCompletionOuterDerivatives for GateBandCompletionFamily {
         weight: &Array2<f64>,
         d_beta_u_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        assert_hook_inputs(block_states, specs, "gate-band completion directional contracted trace");
+        assert_hook_inputs(block_states, specs, "moving completion directional contracted trace");
         assert!(
             weight.iter().chain(d_beta_u_flat.iter()).all(|value| value.is_finite()),
-            "gate-band completion directional contracted trace: inputs must be finite"
+            "moving completion directional contracted trace: inputs must be finite"
         );
         Ok(Some(Array2::zeros((2, 2))))
     }
@@ -6569,20 +6568,20 @@ impl JeffreysCompletionOuterDerivatives for GateBandCompletionFamily {
         d_beta_u_flat: &Array1<f64>,
         d_beta_w_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        assert_hook_inputs(block_states, specs, "gate-band completion second contracted trace");
+        assert_hook_inputs(block_states, specs, "moving completion second contracted trace");
         assert!(
             weight
                 .iter()
                 .chain(d_beta_u_flat.iter())
                 .chain(d_beta_w_flat.iter())
                 .all(|value| value.is_finite()),
-            "gate-band completion second contracted trace: inputs must be finite"
+            "moving completion second contracted trace: inputs must be finite"
         );
         Ok(Some(Array2::zeros((2, 2))))
     }
 }
 
-impl CustomFamily for GateBandCompletionFamily {
+impl CustomFamily for MovingCompletionFamily {
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
         DefaultDiagonalExactHookFamily.evaluate(block_states)
     }
@@ -6624,7 +6623,7 @@ impl CustomFamily for GateBandCompletionFamily {
         specs: &[ParameterBlockSpec],
         weight: &Array2<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        assert_hook_inputs(block_states, specs, "gate-band completion contracted trace");
+        assert_hook_inputs(block_states, specs, "moving completion contracted trace");
         // `⟨W, H''[e_a, e_b]⟩ = Σ_r 2·x_ra·x_rb·(x_rᵀ W x_r)`.
         let design = Self::design();
         let mut out = Array2::<f64>::zeros((2, 2));
@@ -6652,19 +6651,17 @@ impl CustomFamily for GateBandCompletionFamily {
     }
 }
 
-/// gam#2905 criterion pin. With the conditioning gate inside its transition band, the outer
-/// criterion priced on the complete Jeffreys curvature has an analytic outer Hessian that matches
-/// central differences of its analytic gradient, and a gradient that matches central differences
-/// of its value. The mode's reduced information must arm the Jeffreys term and its Hessian
-/// motion, so the Hessian exercises the motion half of `D² completion`.
+/// gam#2905 criterion pin. The outer criterion priced on the complete Jeffreys curvature has an
+/// analytic outer Hessian that matches central differences of its analytic gradient, and a
+/// gradient that matches central differences of its value.
 #[test]
-pub(crate) fn completion_priced_outer_hessian_matches_central_differences_with_gate_motion_2905() {
+pub(crate) fn completion_priced_outer_hessian_matches_central_differences_2905() {
     let mut spec = default_diagonal_exact_hook_spec();
     spec.initial_beta = Some(Array1::zeros(2));
     let specs = [spec];
     let options = BlockwiseFitOptions::default();
     let hyper_layout = test_design_hyper_layout(vec![vec![]]);
-    let family = GateBandCompletionFamily;
+    let family = MovingCompletionFamily;
     let evaluate = |rho: f64, mode: EvalMode| {
         evaluate_custom_family_joint_hyper(
             &family,
@@ -6696,11 +6693,7 @@ pub(crate) fn completion_priced_outer_hessian_matches_central_differences_with_g
         Array2::<f64>::eye(2).view(),
     )
     .expect("Jeffreys plan at the mode");
-    assert!(plan.is_active(), "the Jeffreys term must be armed at the mode");
-    assert!(
-        plan.hessian_motion_active(),
-        "the conditioning gate must move with β at the mode"
-    );
+    assert!(plan.is_active(), "the Jeffreys term must act at the mode");
     let analytic_hessian = match &at.outer_hessian {
         gam_problem::HessianValue::Dense(hessian) => {
             assert_eq!(hessian.dim(), (1, 1));
@@ -6827,12 +6820,12 @@ pub(crate) fn fold_third_derivative_prices_a_moving_curvature_drift_2765() {
     );
 }
 
-/// [`GateBandCompletionFamily`] with its contracted-trace completion and no declared third
+/// [`MovingCompletionFamily`] with its contracted-trace completion and no declared third
 /// information derivative.
 #[derive(Clone)]
-struct GateBandWithoutThirdDerivativeFamily;
+struct MovingCompletionWithoutThirdFamily;
 
-impl JeffreysCompletionOuterDerivatives for GateBandWithoutThirdDerivativeFamily {
+impl JeffreysCompletionOuterDerivatives for MovingCompletionWithoutThirdFamily {
     fn contracted_trace_hessian_directional(
         &self,
         block_states: &[ParameterBlockState],
@@ -6840,7 +6833,7 @@ impl JeffreysCompletionOuterDerivatives for GateBandWithoutThirdDerivativeFamily
         weight: &Array2<f64>,
         d_beta_u_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        GateBandCompletionFamily.contracted_trace_hessian_directional(
+        MovingCompletionFamily.contracted_trace_hessian_directional(
             block_states,
             specs,
             weight,
@@ -6856,7 +6849,7 @@ impl JeffreysCompletionOuterDerivatives for GateBandWithoutThirdDerivativeFamily
         d_beta_u_flat: &Array1<f64>,
         d_beta_w_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        GateBandCompletionFamily.contracted_trace_hessian_second_directional(
+        MovingCompletionFamily.contracted_trace_hessian_second_directional(
             block_states,
             specs,
             weight,
@@ -6866,9 +6859,9 @@ impl JeffreysCompletionOuterDerivatives for GateBandWithoutThirdDerivativeFamily
     }
 }
 
-impl CustomFamily for GateBandWithoutThirdDerivativeFamily {
+impl CustomFamily for MovingCompletionWithoutThirdFamily {
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        GateBandCompletionFamily.evaluate(block_states)
+        MovingCompletionFamily.evaluate(block_states)
     }
 
     fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
@@ -6881,7 +6874,7 @@ impl CustomFamily for GateBandWithoutThirdDerivativeFamily {
         block_idx: usize,
         d_eta: &Array1<f64>,
     ) -> Result<Option<Array1<f64>>, String> {
-        GateBandCompletionFamily.diagonalworking_weights_directional_derivative(
+        MovingCompletionFamily.diagonalworking_weights_directional_derivative(
             block_states,
             block_idx,
             d_eta,
@@ -6894,7 +6887,7 @@ impl CustomFamily for GateBandWithoutThirdDerivativeFamily {
         u: &Array1<f64>,
         v: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        GateBandCompletionFamily
+        MovingCompletionFamily
             .exact_newton_joint_hessiansecond_directional_derivative(block_states, u, v)
     }
 
@@ -6908,7 +6901,7 @@ impl CustomFamily for GateBandWithoutThirdDerivativeFamily {
         specs: &[ParameterBlockSpec],
         weight: &Array2<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        GateBandCompletionFamily
+        MovingCompletionFamily
             .joint_jeffreys_information_contracted_trace_hessian_with_specs(block_states, specs, weight)
     }
 
@@ -6920,8 +6913,8 @@ impl CustomFamily for GateBandWithoutThirdDerivativeFamily {
 }
 
 /// gam#2765 / gam#979: the fold record's `t₃` on a live, moving Jeffreys completion. The
-/// `GateBandCompletionFamily` mode sits at `β = 0`, where nothing moves along `v`, so the pin searches
-/// coefficient states for one where the conditioning gate is armed and moving and `vᵀ M(β + t·v) v`,
+/// `MovingCompletionFamily` mode sits at `β = 0`, where nothing moves along `v`, so the pin searches
+/// coefficient states for one where the prior acts and `vᵀ M(β + t·v) v`,
 /// `M = H + H_Φ + completion`, is resolved by its central difference along the softest eigenvector.
 /// There the production third derivative through the Jeffreys-aware provider matches the difference
 /// with the completion priced in the log-determinant drift, and with it carried by the
@@ -6934,7 +6927,7 @@ pub(crate) fn fold_third_derivative_prices_the_moving_jeffreys_completion_2765()
     let mut spec = default_diagonal_exact_hook_spec();
     spec.initial_beta = Some(Array1::zeros(2));
     let specs = [spec];
-    let family = GateBandCompletionFamily;
+    let family = MovingCompletionFamily;
     let states_at = |beta: &Array1<f64>| {
         let eta = specs[0].design.apply(beta);
         vec![ParameterBlockState {
@@ -6966,7 +6959,7 @@ pub(crate) fn fold_third_derivative_prices_the_moving_jeffreys_completion_2765()
             Array2::<f64>::eye(2).view(),
         )
         .ok()?;
-        if !(plan.is_active() && plan.hessian_motion_active()) {
+        if !plan.is_active() {
             return None;
         }
         let (values, vectors) = curvature(&states)?.eigh(faer::Side::Lower).ok()?;
@@ -6981,14 +6974,14 @@ pub(crate) fn fold_third_derivative_prices_the_moving_jeffreys_completion_2765()
         (reference.abs() > bar).then(|| (beta.clone(), direction, reference, bar))
     });
     let Some((beta, direction, reference, bar)) = found else {
-        panic!("no searched state arms a moving gate with a resolved t3, so the pin decides nothing");
+        panic!("no searched state has a resolved t3 under the prior, so the pin decides nothing");
     };
 
     let states = states_at(&beta);
     let total = 2;
     let synced = Arc::new(states.clone());
     let supplied = active_jeffreys_calculus(&family, &states, &specs);
-    let declined = active_jeffreys_calculus(&GateBandWithoutThirdDerivativeFamily, &states, &specs);
+    let declined = active_jeffreys_calculus(&MovingCompletionWithoutThirdFamily, &states, &specs);
     let arms: [(&str, Arc<dyn JeffreysDrifts>, bool); 3] = [
         ("priced in the drift", supplied.clone(), true),
         ("carried by the right-hand side", supplied, false),
