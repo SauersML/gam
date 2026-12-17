@@ -1535,9 +1535,6 @@ pub(crate) fn fit_gaussian_location_scale_model(
     if let Some(rows) = result.fit.mean_design.linear_constraints.as_mut() {
         rows.b *= response_scale;
     }
-    if let Some(bounds) = result.fit.mean_design.coefficient_lower_bounds.as_mut() {
-        *bounds *= response_scale;
-    }
 
     // The raw-unit remap rewrites a fitted result the engine assembled, so its
     // refusals are shape disagreements inside that result (#2937).
