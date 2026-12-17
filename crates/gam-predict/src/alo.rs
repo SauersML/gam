@@ -217,6 +217,7 @@ pub struct SavedLocationScaleSurvivalAloInput {
 /// sentinel instead of inventing a right-bound design.
 struct SavedLatentWindowAloRows {
     event: Array1<u8>,
+    entry_at_origin: Array1<bool>,
     time: SavedSurvivalAffineBlockAloInput,
     mean_design: DesignMatrix,
     mean_offset: Array1<f64>,
@@ -239,6 +240,7 @@ impl SavedLatentWindowAloRows {
     fn new(
         context: &str,
         event: Array1<u8>,
+        entry_at_origin: Array1<bool>,
         time: SavedSurvivalAffineBlockAloInput,
         mean_design: DesignMatrix,
         mean_offset: Array1<f64>,
@@ -249,6 +251,7 @@ impl SavedLatentWindowAloRows {
         let n = event.len();
         let hazard_len = unloaded_hazard_exit.as_ref().map_or(n, Array1::len);
         if n == 0
+            || entry_at_origin.len() != n
             || time.design_exit.nrows() != n
             || mean_design.nrows() != n
             || mean_offset.len() != n
@@ -257,7 +260,8 @@ impl SavedLatentWindowAloRows {
             || hazard_len != n
         {
             return Err(format!(
-                "saved {context} ALO row mismatch: event={n}, time={}, mean={}/{}, unloaded={}/{}, hazard={hazard_len}",
+                "saved {context} ALO row mismatch: event={n}, entry={}, time={}, mean={}/{}, unloaded={}/{}, hazard={hazard_len}",
+                entry_at_origin.len(),
                 time.design_exit.nrows(),
                 mean_design.nrows(),
                 mean_offset.len(),
@@ -294,6 +298,7 @@ impl SavedLatentWindowAloRows {
         }
         Ok(Self {
             event,
+            entry_at_origin,
             time,
             mean_design,
             mean_offset,
@@ -307,6 +312,7 @@ impl SavedLatentWindowAloRows {
 impl SavedLatentSurvivalAloInput {
     pub fn new(
         event: Array1<u8>,
+        entry_at_origin: Array1<bool>,
         time: SavedSurvivalAffineBlockAloInput,
         mean_design: DesignMatrix,
         mean_offset: Array1<f64>,
@@ -318,6 +324,7 @@ impl SavedLatentSurvivalAloInput {
             rows: SavedLatentWindowAloRows::new(
                 "latent-survival",
                 event,
+                entry_at_origin,
                 time,
                 mean_design,
                 mean_offset,
@@ -332,6 +339,7 @@ impl SavedLatentSurvivalAloInput {
 impl SavedLatentBinaryAloInput {
     pub fn new(
         event: Array1<u8>,
+        entry_at_origin: Array1<bool>,
         time: SavedSurvivalAffineBlockAloInput,
         mean_design: DesignMatrix,
         mean_offset: Array1<f64>,
@@ -342,6 +350,7 @@ impl SavedLatentBinaryAloInput {
             rows: SavedLatentWindowAloRows::new(
                 "latent-binary",
                 event,
+                entry_at_origin,
                 time,
                 mean_design,
                 mean_offset,
@@ -2068,6 +2077,7 @@ fn compute_saved_latent_survival_alo(
             hazard_loading: loading,
             event_code: input.rows.event[row],
             prior_weight: observations.prior_weights[row],
+            entry_at_origin: input.rows.entry_at_origin[row],
             q_entry: q_entry[row],
             q_exit: q_exit[row],
             qdot_exit: qdot_exit[row],
@@ -2185,6 +2195,7 @@ fn compute_saved_latent_binary_alo(
             hazard_loading: loading,
             event: input.rows.event[row],
             prior_weight: observations.prior_weights[row],
+            entry_at_origin: input.rows.entry_at_origin[row],
             q_entry: q_entry[row],
             q_exit: q_exit[row],
             mu: mu[row],

@@ -1,17 +1,12 @@
 ## Unreleased
 
-- **A survival fit with a link warp finds the likelier of two fits.** The search for the strengths of
-  `linkwiggle(...)` started from one fixed value and could settle in a less likely optimum. It now
-  starts where the warp's penalties weigh as much as the data (gam#2695).
-
-- **A binomial fit with a learned link is searched from two starts.** On some data the search ran to a place
-  where one mode of the coefficients vanishes and the criterion falls without limit, and the fit was
-  refused although it has a good optimum. A second search now starts from the fit with the plain
-  link, and the lower certified optimum is published. If the other search came lower without a
-  certificate, the fit is still refused, so a fit that misses the link's shape is not published
-  silently. The lower of the two ends need not be the lowest there is. Fits that also search a
-  length scale, such as `matern(...)`, and fits resumed from a saved search still have one start
-  (gam#2748).
+- **Latent survival models no longer condition on surviving the first instant.** A row without
+  delayed entry enters at time 0. The latent and latent-binary models read that as an entry at 1e-9
+  and conditioned on surviving until then, which costs nothing at ordinary shapes but most of the
+  likelihood where the fitted Weibull shape is small: at shape 0.012 four fifths of the hazard up to
+  time 1 lies before 1e-9. Such a row is now followed from the start, in the fit, in predictions and
+  in leave-one-out diagnostics, as in the other survival models. Latent fits with delayed entry in
+  every row do not change.
 
 - **A fit is no longer refused by a decrease its criterion does not deliver.** At the end of the search
   gam asks how far the criterion could still fall by the quadratic model of its slope and curvature,

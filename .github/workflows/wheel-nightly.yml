@@ -1,7 +1,7 @@
 name: Rolling wheel (warm-start artifact)
 run-name: Runtime ${{ github.event.inputs.build_sha || github.sha }}
 
-# Keeps the newest main as an x86_64 manylinux wheel plus CLI on the rolling
+# Four times a day, puts main as an x86_64 manylinux wheel plus CLI on the rolling
 # `wheel-latest` prerelease, and as a run artifact named by commit:
 #
 #   gh release download wheel-latest --repo SauersML/gam -p 'gamfit-*.whl' -D dist/
@@ -11,16 +11,11 @@ run-name: Runtime ${{ github.event.inputs.build_sha || github.sha }}
 # faster and about 10% slower code, so do not take timings with it.
 
 on:
-  push:
-    branches: [main]
-    # None of these is in the wheel.
-    paths-ignore:
-      - '.github/**'
-      - 'bench/**'
-      - 'docs/**'
-      - 'tests/**'
   schedule:
+    # Always built, and smoke-tested on every Python.
     - cron: '19 4 * * *'
+    # Built when the code changed since the last scheduled build.
+    - cron: '19 10,16,22 * * *'
   workflow_dispatch:
     inputs:
       build_sha:
@@ -29,12 +24,10 @@ on:
         default: ""
         required: false
 
-# Pushes share one group: one build runs, and only the newest push waits. A build
-# of a named commit and the scheduled one have groups of their own.
+# Scheduled builds share one group. A build of a named commit has a group of its own.
 concurrency:
   group: >-
-    runtime-${{ github.event_name == 'push' && 'main'
-      || github.event_name == 'schedule' && 'scheduled-main'
+    runtime-${{ github.event_name == 'schedule' && 'scheduled-main'
       || github.event.inputs.build_sha
       || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.build_sha == '' }}
@@ -43,7 +36,15 @@ permissions:
   contents: write
 
 jobs:
+  changed:
+    uses: ./.github/workflows/changed-code-gate.yml
+    permissions:
+      actions: read
+      contents: read
+
   wheel:
+    needs: changed
+    if: needs.changed.outputs.run == 'true' || github.event.schedule == '19 4 * * *'
     runs-on: ubuntu-latest
     outputs:
       sha: ${{ steps.target.outputs.sha }}
@@ -125,7 +126,7 @@ jobs:
           } > dist/RUNTIME_PROVENANCE.txt
 
       - name: Pin newest main runtime to rolling release
-        if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event.inputs.build_sha == '') }}
+        if: ${{ github.ref == 'refs/heads/main' && github.event.inputs.build_sha == '' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -153,7 +154,7 @@ jobs:
   smoke:
     name: Smoke py${{ matrix.python }} (${{ matrix.resolution }})
     needs: wheel
-    if: github.event_name != 'push'
+    if: github.event_name != 'schedule' || github.event.schedule == '19 4 * * *'
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false

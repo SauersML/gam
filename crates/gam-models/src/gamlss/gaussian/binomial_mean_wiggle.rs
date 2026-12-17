@@ -182,53 +182,7 @@ impl BinomialMeanWiggleFamily {
     }
 }
 
-/// With a free warp the coefficients can have two modes, and at some smoothing strengths one of
-/// them vanishes. The criterion falls without limit there and a search that comes near ends
-/// without a certificate (#2748). A second search starts where the warp is held close to zero,
-/// which is the fit with the plain link.
-impl gam_problem::custom_family::IndependentOuterSearch<BinomialMeanWiggleFamily>
-    for BinomialMeanWiggleFamily
-{
-    /// The designs, the five orders of the warp's basis at the index, and one joint curvature for
-    /// each smoothing strength; at most what a search running alone has.
-    fn outer_search_working_set_bytes(
-        &self,
-        specs: &[ParameterBlockSpec],
-        serial_available_bytes: u64,
-    ) -> u64 {
-        let columns: usize = specs.iter().map(|spec| spec.design.ncols()).sum();
-        let warp = specs.last().map_or(0, |spec| spec.design.ncols());
-        let strengths: usize = specs.iter().map(|spec| spec.penalties.len()).sum();
-        let numbers = self.y.len() * (columns + 5 * warp) + (strengths + 2) * columns * columns;
-        ((numbers * std::mem::size_of::<f64>()) as u64).min(serial_available_bytes)
-    }
-
-    /// A search shares nothing with another: the family holds data and the basis alone, and
-    /// chooses nothing by the memory a lane has.
-    fn outer_search_member(
-        &self,
-        lane: std::sync::Arc<gam_runtime::resource::SearchLaneBudget>,
-    ) -> Self {
-        drop(lane);
-        self.clone()
-    }
-
-    fn additional_outer_starts(&self) -> Vec<gam_problem::custom_family::OuterStart> {
-        vec![gam_problem::custom_family::OuterStart::SmoothedBlock(Self::BLOCK_WIGGLE)]
-    }
-
-    fn searches_price_one_criterion(&self) -> bool {
-        true
-    }
-}
-
 impl CustomFamily for BinomialMeanWiggleFamily {
-    fn independent_outer_search(
-        &self,
-    ) -> Option<&(dyn gam_problem::custom_family::IndependentOuterSearch<Self> + Sync)> {
-        Some(self)
-    }
-
     fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
         true
     }

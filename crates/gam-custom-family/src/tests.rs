@@ -5617,7 +5617,8 @@ impl CustomFamily for OneBlockGaussianFamily {
 /// One coefficient under `β ≥ lower`, whose likelihood `2 ln x − x` with
 /// `x = β − lower` exists only strictly inside that set. It refuses any β on or
 /// below the bound, as the latent survival family refuses a non-positive hazard
-/// derivative. Every β the solver evaluates is recorded.
+/// derivative, and its update hook refuses one below it, as the survival
+/// marginal-slope family's does. Every β the solver evaluates is recorded.
 #[derive(Clone)]
 struct OneBlockBarrierDomainFamily {
     lower: f64,
@@ -5648,6 +5649,20 @@ impl CustomFamily for OneBlockBarrierDomainFamily {
                 hessian: SymmetricMatrix::Dense(array![[2.0 / (x * x)]]),
             }],
         })
+    }
+
+    fn post_update_block_beta(
+        &self,
+        block_states: &[ParameterBlockState],
+        block_idx: usize,
+        block_spec: &ParameterBlockSpec,
+        beta: Array1<f64>,
+    ) -> Result<Array1<f64>, String> {
+        assert_eq!(beta.len(), block_states[block_idx].beta.len(), "{}", block_spec.name);
+        if beta[0] < self.lower {
+            return Err(format!("proposed beta {} is below {}", beta[0], self.lower));
+        }
+        Ok(beta)
     }
 
     fn block_linear_constraints(
@@ -7617,7 +7632,6 @@ pub(crate) fn terminal_mode_binding_rejects_gradient_substitution() {
     let substituted = CustomFamilyTerminalMode {
         theta,
         objective,
-        criterion_shortfall: 0.0,
         // The certified fixture owns an exact zero terminal gradient. Keeping
         // theta/objective/mode identical while substituting only this vector
         // must still fail closed.
@@ -7699,7 +7713,7 @@ pub(crate) fn labeled_terminal_mode_keeps_one_outer_rho_for_two_physical_penalti
         psi_scores: None,
     };
     let mut state = CustomOuterState::new(None);
-    state.install_terminal_mode(&theta, objective, &gradient, 0.0, mode);
+    state.install_terminal_mode(&theta, objective, &gradient, mode);
     let terminal = state
         .terminal_mode
         .take()
@@ -8141,7 +8155,6 @@ pub(crate) fn owned_mode_finalizer_preserves_prior_and_active_jeffreys_without_r
     let terminal = CustomFamilyTerminalMode {
         theta: rho.clone(),
         objective,
-        criterion_shortfall: 0.0,
         gradient: profiled.gradient,
         mode: CustomFamilyOwnedMode {
             objective,
@@ -8212,7 +8225,7 @@ pub(crate) fn failed_terminal_probe_clears_stale_owned_mode() {
         psi_scores: None,
     };
     let mut state = CustomOuterState::new(None);
-    state.install_terminal_mode(&theta, objective, &array![0.0], 0.0, mode);
+    state.install_terminal_mode(&theta, objective, &array![0.0], mode);
     assert!(state.terminal_mode.is_some());
 
     // This is the transaction boundary used immediately before every
@@ -8400,7 +8413,6 @@ pub(crate) fn returned_mode_finalizer_rejects_different_certified_objective() {
 mod inner_solver_numerics;
 
 mod resolvability_rho_domain_2812;
-mod several_starts_2748;
 
 mod anchored_continuation_2366;
 

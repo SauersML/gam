@@ -137,25 +137,3 @@ fn every_graded_record_carries_the_direction_it_was_measured_along_3173() {
         "a priced, non-zero t3 on a resolved curvature names its crossing: {priced}"
     );
 }
-
-/// gam#2748: with its shortfall added, `½ log σ` stops falling where the cubic share reaches one.
-#[test]
-fn a_folding_mode_is_priced_no_lower_than_where_the_laplace_series_holds_2748() {
-    let third = 0.8_f64;
-    let edge = (5.0 * third * third / 24.0).cbrt();
-    let priced = |sigma: f64| {
-        let share = 5.0 * third * third / (24.0 * sigma.powi(3));
-        0.5 * sigma.ln() + record(sigma, Some(third), Some(share)).criterion_shortfall()
-    };
-    for halvings in 1..40 {
-        let sigma = edge * 0.5_f64.powi(halvings);
-        assert!(
-            (priced(sigma) - 0.5 * edge.ln()).abs() < 1e-12,
-            "at curvature {sigma:e} the term is {} instead of {}",
-            priced(sigma),
-            0.5 * edge.ln()
-        );
-    }
-    assert_eq!(priced(2.0 * edge), 0.5 * (2.0 * edge).ln(), "a resolved mode keeps its own term");
-    assert_eq!(record(1.0, None, None).criterion_shortfall(), 0.0, "nothing is added unpriced");
-}

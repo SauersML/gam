@@ -488,40 +488,6 @@ pub fn penalized_term_switch_off_rho(design: &DesignMatrix, penalty: &Array2<f64
     resolvability_interval(&gammas).map(|(_, upper)| upper.min(gam_problem::LOG_STRENGTH_MAX))
 }
 
-/// For each penalty of block `block`, the log strength at which it weighs as much as the data do over
-/// the columns it acts on, read at the coefficients the blocks start from. `None` for a penalty whose
-/// columns carry no curvature there.
-pub fn balanced_block_start<F: CustomFamily + Clone + Send + Sync + 'static>(
-    family: &F,
-    specs: &[ParameterBlockSpec],
-    block: usize,
-) -> Result<Vec<Option<f64>>, CustomFamilyError> {
-    let mut states = crate::blockwise_solve::buildblock_states(family, specs)?;
-    crate::blockwise_solve::refresh_all_block_etas(family, specs, &mut states)?;
-    let evaluation = family.evaluate(&states).map_err(CustomFamilyError::trial_point)?;
-    let spec = &specs[block];
-    let curvature = match &evaluation.blockworking_sets[block] {
-        BlockWorkingSet::Diagonal { working_weights: weights, .. }
-        | BlockWorkingSet::NaturalDiagonal { observed_curvature: weights, .. } => {
-            spec.design.diag_gram(weights).map_err(CustomFamilyError::trial_point)?
-        }
-        BlockWorkingSet::ExactNewton { hessian, .. } => hessian.to_dense().diag().to_owned(),
-    };
-    Ok(spec
-        .penalties
-        .iter()
-        .map(|penalty| {
-            let penalty = penalty.to_dense();
-            let trace = penalty.diag();
-            gam_solve::seeding::commensurate_curvature_rho(
-                curvature.view(),
-                (0..trace.len()).filter(|&column| trace[column] > 0.0),
-                trace.sum(),
-            )
-        })
-        .collect())
-}
-
 fn include_interval(slot: &mut (f64, f64), seen: &mut bool, interval: (f64, f64)) {
     if *seen {
         slot.0 = slot.0.min(interval.0);
@@ -2367,77 +2333,6 @@ pub(crate) fn bind_certified_custom_family_terminal_mode(
     Ok(terminal.mode)
 }
 
-/// The starting points a family declares beside `own`, on the coordinates of its search.
-pub(crate) fn declared_outer_starts(
-    starts: &[gam_problem::custom_family::OuterStart],
-    own: &Array1<f64>,
-    upper: &Array1<f64>,
-    layout: &PenaltyLabelLayout,
-    rows: usize,
-) -> Vec<Array1<f64>> {
-    use gam_problem::custom_family::OuterStart;
-    starts
-        .iter()
-        .map(|&start| match start {
-            OuterStart::Level(level) => Array1::from_elem(own.len(), level),
-            OuterStart::SmoothedBlock(block) => {
-                let first: usize = layout.penalty_counts[..block].iter().sum();
-                let slots = &layout.physical_to_outer[first..first + layout.penalty_counts[block]];
-                let mut point = own.clone();
-                for &at in slots.iter().flatten() {
-                    // The box ends where the penalty outweighs the largest eigenvalue by the
-                    // gradient's resolution (`rho_domain::resolvability_interval`).
-                    let largest = upper[at] + gam_problem::log_gradient_resolution();
-                    point[at] = largest + (rows as f64).ln();
-                }
-                point
-            }
-        })
-        .collect()
-}
-
-/// The refusal of a certified optimum that a refused search came below, or `None` when the
-/// optimum may be published (gam#2748).
-///
-/// A certificate says that a point is a local minimum. Where a penalty has flattened a block, that
-/// is true of a fit without the block's effect, whatever the data say. A search that ended without
-/// a certificate but clearly lower shows that the certified point is not the minimum. Both values
-/// are priced with what the Laplace term lacks at a fold.
-pub(crate) fn refused_search_came_lower(
-    outcome: &mut gam_solve::rho_optimizer::MultistartOutcome<CustomOuterState>,
-    problem: &gam_solve::rho_optimizer::OuterProblem,
-    (search, (lower, lower_rho)): (usize, (f64, Array1<f64>)),
-) -> Option<EstimationError> {
-    let certified = outcome.outcomes[outcome.winner?].as_ref().ok()?;
-    let shortfall = outcome.payload.terminal_mode.as_ref().map_or(0.0, |mode| mode.criterion_shortfall);
-    let (plateau_rho, plateau_value) = (certified.rho().to_vec(), certified.final_value() + shortfall);
-    let (gap, band) = (plateau_value - lower, problem.dominance_band(plateau_value, lower));
-    let searches = outcome.seeds.len();
-    log::debug!(
-        "[OUTER] custom family: the certified optimum has criterion {plateau_value:.6}; search {} of \
-         {searches} did not certify and came down to {lower:.6} (dominance band {band:.2e})",
-        search + 1
-    );
-    if gap <= band {
-        return None;
-    }
-    Some(EstimationError::DominatedCertifiedPlateau {
-        context: "custom family: the data make another solution likelier than the one that could be \
-                  certified"
-            .to_string(),
-        kind: gam_problem::DominanceRefusalKind::DominanceUnresolved,
-        plateau_rho,
-        plateau_value,
-        incumbent_rho: lower_rho.to_vec(),
-        incumbent_value: lower,
-        incumbent_projected_grad_norm: None,
-        gap,
-        band,
-        continuation: format!("was search {} of {searches}, which did not certify", search + 1),
-        terminal_refusal: Box::new(outcome.outcomes.swap_remove(search).err()?),
-    })
-}
-
 pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
     specs: &[ParameterBlockSpec],
@@ -3112,7 +3007,6 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
                     }
                     outer.last_criterion_rank = eval.criterion_rank;
                     outer.last_incumbent_mode_excess = eval.incumbent_mode_excess;
-                    outer.record_lowest(rho, &eval);
                     let inner_beta_hint = Some(Array1::from_iter(
                         eval.warm_start
                             .block_beta
@@ -3238,7 +3132,6 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
                 outer.last_error = None;
                 outer.last_criterion_rank = eval.criterion_rank;
                 outer.last_incumbent_mode_excess = eval.incumbent_mode_excess;
-                outer.record_lowest(rho, &eval);
                 eval
             }
             Ok(eval) => {
@@ -3284,7 +3177,6 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
                 .iter()
                 .flat_map(|beta| beta.iter().copied()),
         ));
-        let criterion_shortfall = eval_result.criterion_shortfall();
         let objective = eval_result.objective;
         let gradient = eval_result.gradient;
         let outer_hessian = eval_result.outer_hessian;
@@ -3306,7 +3198,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
             outer.warm_cache.is_some(),
             rho[0],
         );
-        outer.install_terminal_mode(rho, objective, &gradient, criterion_shortfall, mode);
+        outer.install_terminal_mode(rho, objective, &gradient, mode);
         Ok(OuterEval {
             cost: objective,
             gradient,
@@ -3515,7 +3407,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
     // each search on its own member. A warm start or a cached outer session already
     // names the search's start, so those fits run the one search from it.
     let independent_search = family.independent_outer_search().filter(|search| {
-        !search.additional_outer_starts().is_empty()
+        !search.additional_outer_start_levels().is_empty()
             && !warm_start_present
             && !outer_cache_attached
     });
@@ -3525,21 +3417,12 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
         let serial_available =
             gam_runtime::resource::resample_memory_availability().available_bytes();
         let working_set = search.outer_search_working_set_bytes(specs, serial_available);
-        let starts = declared_outer_starts(
-            &search.additional_outer_starts(),
-            &rho0,
-            &rho_upper_bounds,
-            &label_layout,
-            n_obs,
-        );
-        // The lowest point of a refused search, and which search it was.
-        let refused_lowest = std::sync::Mutex::new(None::<(usize, (f64, Array1<f64>))>);
         let multistart = problem.run_certified_multistart(
-            &starts,
+            &search.additional_outer_start_levels(),
             "custom family",
             serial_available,
             usize::try_from(working_set).unwrap_or(usize::MAX),
-            |index, seed_problem, lane| {
+            |_, seed_problem, lane| {
                 // Each seed searches on its own member of the family: its
                 // per-fit state fresh and its memory choices read from its lane.
                 let member = search.outer_search_member(lane);
@@ -3549,31 +3432,12 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
                     Arc::clone(&force_cold),
                     Arc::clone(&accepted_steps),
                 );
-                let (outcome, state) = run_outer(&member, &seed_problem, force_cold, accepted_steps);
-                if outcome.is_err()
-                    && search.searches_price_one_criterion()
-                    && let Some(end) = state.lowest.clone()
-                {
-                    let mut lowest =
-                        refused_lowest.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if lowest.as_ref().is_none_or(|(_, (value, _))| end.0 < *value) {
-                        *lowest = Some((index, end));
-                    }
-                }
-                (outcome, state)
+                run_outer(&member, &seed_problem, force_cold, accepted_steps)
             },
         );
-        let refused_lowest =
-            refused_lowest.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
         match multistart {
             Ok(mut outcome) => match outcome.winner {
-                Some(winner) => (
-                    match refused_lowest.and_then(|end| refused_search_came_lower(&mut outcome, &problem, end)) {
-                        Some(refusal) => Err(refusal),
-                        None => outcome.outcomes.swap_remove(winner),
-                    },
-                    outcome.payload,
-                ),
+                Some(winner) => (outcome.outcomes.swap_remove(winner), outcome.payload),
                 // No seed certified: refuse with every seed's outcome. The
                 // first seed (the fit's own initial rho) lends its state for
                 // the refusal's last-evaluation evidence.

@@ -1752,6 +1752,7 @@ fn build_saved_latent_window_alo_input(
         SurvivalLikelihoodMode::Latent => gam_predict::SavedSurvivalAloInput::Latent(
             gam_predict::SavedLatentSurvivalAloInput::new(
                 event,
+                prepared.entry_at_origin,
                 time,
                 mean_build.design,
                 mean_offset,
@@ -1763,6 +1764,7 @@ fn build_saved_latent_window_alo_input(
         SurvivalLikelihoodMode::LatentBinary => gam_predict::SavedSurvivalAloInput::LatentBinary(
             gam_predict::SavedLatentBinaryAloInput::new(
                 event,
+                prepared.entry_at_origin,
                 time,
                 mean_build.design,
                 mean_offset,
@@ -2053,7 +2055,7 @@ pub(crate) fn run_predict_saved_latent_window_impl(
         .map(|i| {
             latent_window_plugin_survival(
                 &quadctx,
-                state.q_entry[i],
+                prepared.latent_entry_log_mass(i, state.q_entry[i]),
                 state.q_exit[i],
                 prepared.unloaded_mass_entry[i],
                 prepared.unloaded_mass_exit[i],
@@ -2150,7 +2152,7 @@ pub(crate) fn run_predict_saved_latent_window_impl(
             // the plug-in point this never arose; the posterior mean integrates
             // the approximation's tails and has to say what they mean.
             let response = |x: [f64; 3]| -> Result<f64, String> {
-                let q_entry = x[1];
+                let q_entry = prepared.latent_entry_log_mass(i, x[1]);
                 let q_exit = x[2].max(q_entry);
                 latent_window_plugin_survival(
                     &quadctx,
