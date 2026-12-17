@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **A smooth with a large basis no longer loses its p-value to rounding (`not_identified`).** The test
+  of a smooth inverted the sum of its penalties, each on the scale of the data it charges. In a Poisson
+  fit on 150 rows whose basis had grown to 98 coefficients these scales lay eight decades apart, and
+  the smaller penalty's lightest directions vanished in the rounding of the larger. The test now reads
+  the penalties' roots side by side and never forms the sum.
 - **A smooth's basis no longer grows for a gain that cannot be seen.** A fit with default bases was
   fitted again with larger ones for any gain of evidence above the least its criterion resolves. The
   smooths of a fit may now give up log evidence of a hundredth of its degrees of freedom together:
