@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **The check for level stretches of the criterion takes fewer trials.** Before a fit is certified,
+  gam follows the criterion along every smoothing parameter that shows no minimum. It now reads from
+  the terms each slope is the sum of how far no slope can show, and leaves out the way beyond a limit
+  the parameter has practically reached. With an earlier form of this change a binary fit with two
+  flexible blocks on 6,000 rows took 248 s instead of 1,284, with the same predictions (one run each).
 - **A smooth's basis no longer grows for a gain that cannot be seen.** A fit with default bases was
   fitted again with larger ones for any gain of evidence above the least its criterion resolves. The
   smooths of a fit may now give up log evidence of a hundredth of its degrees of freedom together:
