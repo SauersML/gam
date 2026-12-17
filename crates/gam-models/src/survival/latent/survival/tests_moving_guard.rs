@@ -162,8 +162,8 @@ fn assert_derivatives_match<F: LatentBaselineChartFamily>(family: &F, problem: &
 fn latent_binary_criterion_differentiates_the_moving_guard() {
     let problem = problem();
     let family = LatentBinaryFamily {
-        // Events grow more frequent with the exit age, which keeps the rate off its guard.
-        event_target: Array1::from_shape_fn(ROWS, |i| u8::from(![0, 1, 3, 6].contains(&((7 * i) % ROWS)))),
+        // Events spread over all exit ages, which keeps the rate off its guard.
+        event_target: Array1::from_shape_fn(ROWS, |i| u8::from(i % 3 != 0)),
         weights: Array1::ones(ROWS),
         latent_sd: 0.5,
         hazard_loading: HazardLoading::Full,
