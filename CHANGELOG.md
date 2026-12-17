@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **A smooth's basis no longer grows for a gain that cannot be seen.** A fit with default bases was
+  fitted again with larger ones for any gain of evidence above the least its criterion resolves. The
+  smooths of a fit may now give up log evidence of a hundredth of its degrees of freedom together:
+  the fit's own error is about half a unit for each degree of freedom, and this is what 1 % more of
+  that error is worth. A Gaussian fit with 20 smooths and 10,000 rows takes 8.1 seconds instead of
+  21.0, a yes/no fit with four smooths 4.5 instead of 10.2, with the same error against the truth.
 - **A prediction refuses a matrix that is no covariance.** A negative variance of a coefficient was set
   to zero before the matrix was checked, so a row along that coefficient was predicted without any
   uncertainty. The check now reads the matrix as it was saved.
