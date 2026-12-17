@@ -29,7 +29,6 @@ pub mod rho_prior_eval;
 pub mod residual_cascade;
 pub mod rho_optimizer;
 pub(crate) use gam_problem::bail_invalid_estim;
-pub mod row_measure;
 pub mod seeding;
 pub mod segmented_gaussian_reml;
 pub mod sensitivity;
