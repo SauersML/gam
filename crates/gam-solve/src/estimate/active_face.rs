@@ -189,12 +189,17 @@ mod tests {
         &geometry.constrained_posterior.as_ref().expect("a bounded fit has its posterior").mode
     }
 
-    /// A covariate in base pairs has coefficients of about 1e-9. Three standard errors above its
-    /// bound such a coefficient is free, and one that the data put five below it is on it, as in
-    /// any other unit.
-    #[test]
-    fn the_units_of_a_covariate_do_not_decide_whether_its_bound_holds() {
+    /// The fit of a line to 40 rows around one with this `slope`, whose error is 0.05. The slope
+    /// has a ridge and may not be negative, and its covariate is `unit` times larger.
+    fn slope_fit(slope: f64, unit: f64) -> Result<UnifiedFitResult, String> {
         let n = 40;
+        let covariate = |i: usize| (3.0 * i as f64).sin();
+        let x = Array2::from_shape_fn((n, 2), |(i, j)| {
+            if j == 0 { 1.0 } else { unit * covariate(i) }
+        });
+        let y = Array1::from_shape_fn(n, |i| {
+            1.0 + slope * covariate(i) + 0.3 * (1.7 * (i * i) as f64).sin()
+        });
         let bound =
             gam_problem::LinearInequalityConstraints::new(array![[0.0, 1.0]], array![0.0])
                 .expect("one bound on one coefficient");
@@ -205,31 +210,30 @@ mod tests {
             linear_constraints: Some(bound),
             ..FitOptions::default()
         };
-        let fit = |slope: f64, unit: f64| {
-            let covariate = |i: usize| (3.0 * i as f64).sin();
-            let x = Array2::from_shape_fn((n, 2), |(i, j)| {
-                if j == 0 { 1.0 } else { unit * covariate(i) }
-            });
-            let y = Array1::from_shape_fn(n, |i| {
-                1.0 + slope * covariate(i) + 0.3 * (1.7 * (i * i) as f64).sin()
-            });
-            fit_gamwith_heuristic_log_lambdas(
-                x,
-                y.view(),
-                Array1::ones(n).view(),
-                Array1::zeros(n).view(),
-                &[BlockwisePenalty::new(1..2, array![[1.0]])],
-                None,
-                LikelihoodSpec::new(
-                    ResponseFamily::Gaussian,
-                    InverseLink::Standard(StandardLink::Identity),
-                ),
-                &options,
-            )
-            .expect("a bounded fit")
-        };
+        fit_gamwith_heuristic_log_lambdas(
+            x,
+            y.view(),
+            Array1::ones(n).view(),
+            Array1::zeros(n).view(),
+            &[BlockwisePenalty::new(1..2, array![[1.0]])],
+            None,
+            LikelihoodSpec::new(
+                ResponseFamily::Gaussian,
+                InverseLink::Standard(StandardLink::Identity),
+            ),
+            &options,
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    /// A covariate in base pairs has coefficients of about 1e-9. Three standard errors above its
+    /// bound such a coefficient is free, and one that the data put five below it is on it, as in
+    /// any other unit.
+    #[test]
+    fn the_units_of_a_covariate_do_not_decide_whether_its_bound_holds() {
         for (slope, free) in [(0.25, true), (-0.15, false)] {
-            let (plain, large) = (fit(slope, 1.0), fit(slope, 1e8));
+            let fit = |unit: f64| slope_fit(slope, unit).expect("a bounded fit");
+            let (plain, large) = (fit(1.0), fit(1e8));
             let edf = |fit: &UnifiedFitResult| fit.edf_total().expect("the fit publishes its EDF");
             assert_eq!(edf(&plain) > 1.5, free, "slope {slope}: EDF {}", edf(&plain));
             assert!(
@@ -258,6 +262,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Near its bound a slope's ridge has a criterion that is nearly level towards an infinite
+    /// strength. The units of the covariate do not decide where the search for the strength ends,
+    /// from two errors of the slope below the bound to three above it.
+    #[test]
+    fn the_units_of_a_covariate_do_not_decide_the_ridge_of_a_slope_near_its_bound() {
+        let fit = |slope: f64, unit: f64| {
+            let fit = slope_fit(slope, unit)?;
+            let edf = fit.edf_total().expect("the fit publishes its EDF");
+            Ok::<_, String>((edf, unit * fit.beta_flat()[1]))
+        };
+        let mut apart = Vec::new();
+        for slope in (-2..=10).map(|step| 0.02 * step as f64) {
+            let plain = fit(slope, 1.0).expect("a bounded fit");
+            for unit in [1e-8, 1e4, 1e6, 1e8] {
+                let other = fit(slope, unit);
+                let same = other.as_ref().is_ok_and(|other| {
+                    (other.0 - plain.0).abs() < 1e-3 && (other.1 / plain.1 - 1.0).abs() < 1e-3
+                });
+                if !same {
+                    apart.push(format!("slope {slope:.2}: {plain:?} and {other:?} at {unit:e}"));
+                }
+            }
+        }
+        assert!(apart.is_empty(), "EDF and coefficient by unit:\n{}", apart.join("\n"));
     }
 
     /// A slope that may not rise under counts that do is zero, and what is left of the model
