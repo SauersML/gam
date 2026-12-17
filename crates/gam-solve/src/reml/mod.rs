@@ -5489,8 +5489,7 @@ pub(crate) struct RemlState<'a> {
     /// operator, kept for the weights it was formed at. Keyed to `x`, so
     /// `reset_surface` clears it.
     pub(crate) data_root_cache: laml_logdet::DataRootCache,
-    /// The λ-free half of every evaluation's `log|Sλ|₊` factorization — each
-    /// penalty's unit root and each block's structural rank — for the penalty
-    /// list in `canonical_penalties`. See [`Self::penalty_unit_spectra`].
+    /// Each penalty block's structural rank, which every evaluation's `log|Sλ|₊`
+    /// reads, for the list in `canonical_penalties`. See [`Self::penalty_unit_spectra`].
     pub(crate) penalty_unit_spectra: RwLock<Option<Arc<penalty_logdet::PenaltyUnitSpectra>>>,
 }
