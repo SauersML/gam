@@ -532,6 +532,7 @@ impl CoefficientCovariance {
         }
         self.conditional = Some(conditional);
 
+        let qs = &fit.pirls.reparam_result.qs;
         let mut gram = fit.hessian - &applied_penalty(fit)?;
         gam_linalg::matrix::symmetrize_in_place(&mut gram);
         // `F = H⁻¹XᵀWX` is not symmetric and must stay so: `Ve = φ·H⁻¹Fᵀ` and the

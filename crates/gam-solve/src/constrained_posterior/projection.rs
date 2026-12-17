@@ -98,7 +98,7 @@ impl NormalRule {
     ) -> Result<(), String> {
         match self {
             Self::Orthant(rule) => rule.for_each_block(replicate, 0, count, |block| {
-                visit(&block.log_weight().to_vec(), block.point().view());
+                visit(block.log_weight(), block.point().view());
                 Ok(())
             }),
             Self::Nearest(rule) => {
