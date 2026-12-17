@@ -16,7 +16,8 @@
 //! Under a normal coefficient posterior `(w, w')` is exactly bivariate normal at each cell, and the
 //! single-cause surfaces have closed forms ([`IndexLaw`]). Everything else, which is a truncated
 //! posterior and every functional of the whole curve, integrates over [`CoefficientLaw`]'s nodes
-//! (gam#3575, gam#3560).
+//! (gam#3575, gam#3560). At each of them a single-cause cell whose survival is in its tail is
+//! integrated exactly along its own `w` ([`HazardLine`]).
 
 use std::ops::Range;
 
@@ -26,9 +27,10 @@ use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use super::surface::*;
 use super::*;
 use crate::coefficient_law::{
-    CoefficientLaw, FarConstraints, FunctionalScale, Functionals, IntegratedRow,
+    CoefficientLaw, FarConstraints, FunctionalScale, Functionals, HazardLine, IntegratedRow,
     NODE_CHUNK_FUNCTIONALS,
 };
+use gam_solve::pirls::LinearInequalityConstraints;
 use gam_solve::quadrature::{
     QuadratureContext, lognormal_laplace_unit_log_term_shared, normal_expectation_nd_adaptive_result,
 };
@@ -475,36 +477,112 @@ impl<'a> LogHazardModel<'a> {
         Ok((moments, reaching))
     }
 
-    /// The single-cause posterior moments over the nodes of `law`, all of which the fit admits.
+    /// The single-cause posterior moments over the nodes of `law`, all of which the fit admits: of
+    /// every cell, or of those in `reached` alone. The cells of `reached`, and of every cell those
+    /// whose survival is in its tail, take their exact moments along their own `w` at each node.
     fn node_moments(
         &self,
         law: &CoefficientLaw,
         plugin: &SurvivalPredictResult,
         band_level: Option<f64>,
+        reached: Option<&Array2<bool>>,
     ) -> Result<SurvivalPosteriorMoments, SurvivalPredictError> {
-        integrate_family(
+        integrate_family_along(
             law,
             plugin,
             band_level,
             false,
-            |rows| self.chunk(rows),
-            |chunk, nodes| {
-                Ok(self.node_tables(0, nodes, self.reported.rows(&chunk.exit), chunk))
+            |rows| {
+                let chunk = self.chunk(rows)?;
+                let lines = self.cell_lines(law, &chunk, reached);
+                Ok((chunk, lines))
             },
-            |chunk, tables: &NodeTables, node, row, values| {
-                let cells = self.reported.cells(chunk.rows.start + row);
-                for (column, cell) in cells.iter().enumerate() {
-                    let (cumulative, hazard) = match cell.map(|cell| cell.of(row)) {
+            |(chunk, lines), nodes| {
+                let time = self.reported.rows(&chunk.exit);
+                Ok((self.node_tables(0, nodes, time, chunk), lines.at(nodes)))
+            },
+            |(chunk, lines), (tables, at): &(NodeTables, LineTables), node, row, values, laws| {
+                let first = chunk.rows.start;
+                for (column, cell) in self.reported.cells(first + row).iter().enumerate() {
+                    let wanted = reached.is_none_or(|reached| reached[[first + row, column]]);
+                    let time_row = cell.filter(|_| wanted).map(|cell| cell.of(row));
+                    let (cumulative, hazard) = match time_row {
                         None => (0.0, 0.0),
                         Some(t) => tables.hazards(node, t, row),
                     };
                     let survival = (-cumulative).exp();
-                    values[2 * column] = survival;
-                    values[2 * column + 1] =
-                        if survival == 0.0 { 0.0 } else { survival * hazard };
+                    let places = [2 * column, 2 * column + 1];
+                    values[places[0]] = survival;
+                    values[places[1]] = if survival == 0.0 { 0.0 } else { survival * hazard };
+                    if let Some(line) = lines.of_cell[[row, column]]
+                        && places.iter().any(|&place| laws.wants(place))
+                        && let Some(moments) = lines.moments(line, at, node)
+                    {
+                        for (place, moment) in places.into_iter().zip(moments) {
+                            laws.give(place, moment);
+                        }
+                    }
                 }
             },
         )
+    }
+
+    /// The lines of the cells of `chunk` that [`Self::node_moments`] integrates along their own `w`.
+    fn cell_lines(
+        &self,
+        law: &CoefficientLaw,
+        chunk: &Chunk,
+        reached: Option<&Array2<bool>>,
+    ) -> CellLines {
+        let mut out = CellLines {
+            of_cell: Array2::from_elem((chunk.rows.len(), self.reported.columns()), None),
+            lines: Vec::new(),
+            constraints: None,
+        };
+        let Some(gaussian) = law.cut_gaussian() else {
+            return out;
+        };
+        let laws = self.index_laws(0, law, chunk);
+        let time = self.reported.rows(&chunk.exit);
+        let block = &self.blocks[0];
+        let split = block.start + self.time.width;
+        for row in 0..chunk.rows.len() {
+            let cells = self.reported.cells(chunk.rows.start + row);
+            for (column, cell) in cells.iter().enumerate() {
+                let Some(cell) = cell else { continue };
+                let index_law = &laws[[row, cell.column()]];
+                let wanted = reached.map_or_else(
+                    || index_law.survival_in_tail(),
+                    |reached| reached[[chunk.rows.start + row, column]],
+                );
+                if !wanted {
+                    continue;
+                }
+                let t = cell.of(row);
+                let mut index = Array1::zeros(law.mean().len());
+                let mut rate = index.clone();
+                index.slice_mut(s![block.start..split]).assign(&time.level.row(t));
+                index.slice_mut(s![split..block.end]).assign(&chunk.covariates.row(row));
+                rate.slice_mut(s![block.start..split]).assign(&time.rate.row(t));
+                let offset = time.level_offset[t] + chunk.offset[row];
+                let early = index_law.survival_is_early();
+                let line = HazardLine::new(gaussian, index.view(), offset, rate.view(), early);
+                if let Some(line) = line {
+                    out.of_cell[[row, column]] = Some(out.lines.len());
+                    out.lines.push(CellLine {
+                        line,
+                        index,
+                        offset,
+                        rate,
+                        rate_offset: time.rate_offset[t],
+                    });
+                }
+            }
+        }
+        if !out.lines.is_empty() {
+            out.constraints = Some(gaussian.constraints.clone());
+        }
+        out
     }
 
     /// `f` over groups of rows that share one incidence rule: `size` rows of a time grid at a
@@ -787,7 +865,11 @@ impl SurvivalFamily for LogHazardModel<'_> {
         let mut moments = if law.is_normal() {
             let (mut moments, reaching) = self.closed_form_moments(law, plugin, band_level)?;
             if !reaching.is_empty() {
-                let inside = self.node_moments(law, plugin, band_level)?;
+                let mut reached = Array2::from_elem(plugin.survival.dim(), false);
+                for &cell in &reaching {
+                    reached[cell] = true;
+                }
+                let inside = self.node_moments(law, plugin, band_level, Some(&reached))?;
                 for cell in reaching {
                     moments.survival[cell] = inside.survival[cell];
                     moments.density_mean[cell] = inside.density_mean[cell];
@@ -800,7 +882,7 @@ impl SurvivalFamily for LogHazardModel<'_> {
             }
             moments
         } else {
-            self.node_moments(law, plugin, band_level)?
+            self.node_moments(law, plugin, band_level, None)?
         };
         moments.eta = self.exit_moments(0, law)?;
         Ok(moments)
@@ -835,6 +917,57 @@ impl NodeTables {
         let cumulative = self.level[[node, time]] * self.row[[node, row]];
         let rate = self.rate[[node, time]];
         (cumulative, if rate == 0.0 { 0.0 } else { cumulative * rate })
+    }
+}
+
+/// One cell that is integrated along its own `w = index·β + offset`, with `w' = rate·β + rate_offset`.
+struct CellLine {
+    line: HazardLine,
+    index: Array1<f64>,
+    offset: f64,
+    rate: Array1<f64>,
+    rate_offset: f64,
+}
+
+/// The cells of a chunk that are integrated along their own `w`.
+struct CellLines {
+    /// Each cell's place in `lines`, data row × reported time.
+    of_cell: Array2<Option<usize>>,
+    lines: Vec<CellLine>,
+    /// The fit's constraints, where there is a line for them to end.
+    constraints: Option<LinearInequalityConstraints>,
+}
+
+/// [`CellLines`] at a block of coefficient nodes.
+struct LineTables {
+    /// `(w, w')` of each line at every node.
+    index: Vec<[Array1<f64>; 2]>,
+    /// Each constraint's slack, node × constraint.
+    slack: Array2<f64>,
+}
+
+impl CellLines {
+    fn at(&self, nodes: ArrayView2<'_, f64>) -> LineTables {
+        let at_nodes = |contrast: &Array1<f64>, offset: f64| nodes.dot(contrast) + offset;
+        LineTables {
+            index: self
+                .lines
+                .iter()
+                .map(|cell| {
+                    [at_nodes(&cell.index, cell.offset), at_nodes(&cell.rate, cell.rate_offset)]
+                })
+                .collect(),
+            slack: match &self.constraints {
+                Some(constraints) => nodes.dot(&constraints.a.t()) - &constraints.b,
+                None => Array2::zeros((nodes.nrows(), 0)),
+            },
+        }
+    }
+
+    /// The moments of the survival and the event density along line `line` through node `node`.
+    fn moments(&self, line: usize, at: &LineTables, node: usize) -> Option<[PosteriorMoment; 2]> {
+        let [index, rate] = &at.index[line];
+        self.lines[line].line.moments(index[node], rate[node], at.slack.row(node))
     }
 }
 
@@ -889,6 +1022,25 @@ impl IndexLaw {
                 self.covariance * (first.exp() - second.exp())
             };
         (density, 1.0 - (second - first).exp())
+    }
+
+    /// Whether the survival at the mean of `w` is nearer to one than to zero.
+    fn survival_is_early(&self) -> bool {
+        self.mean.exp() < std::f64::consts::LN_2
+    }
+
+    /// Whether the survival is in its tail: between one deviation of `w` below its mean and one above
+    /// it changes by more than twice its distance from zero or one. Rare coefficients can then carry
+    /// most of its spread.
+    fn survival_in_tail(&self) -> bool {
+        let early = self.survival_is_early();
+        let distance = |w: f64| {
+            let hazard = w.exp();
+            if early { -(-hazard).exp_m1() } else { (-hazard).exp() }
+        };
+        let sd = self.variance.sqrt();
+        let change = distance(self.mean + sd) - distance(self.mean - sd);
+        change.abs() > 2.0 * distance(self.mean)
     }
 
     /// `H = e^w` is lognormal.
