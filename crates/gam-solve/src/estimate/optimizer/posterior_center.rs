@@ -15,12 +15,11 @@
 
 use super::inference::{AcceptedFit, CoefficientCovariance, ModeFactors};
 use super::*;
+use crate::estimate::reml::reml_outer_engine::positive_eigenvalue_threshold;
 use crate::model_types::{CovarianceRoots, PosteriorCenter};
-use crate::reml::reml_outer_engine::positive_eigenvalue_threshold;
 use crate::strength_average::root_of_the_sum;
-use gam_linalg::faer_ndarray::{FaerEigh, FaerSvd};
+use gam_linalg::faer_ndarray::{FaerEigh, FaerSvd, fast_ab, fast_abt, fast_atb};
 use gam_linalg::matrix::{DenseDesignOperator, FiniteSignedWeightsView, xt_diag_x_signed};
-use gam_linalg::products::{fast_ab, fast_abt, fast_atb};
 use gam_linalg::roundoff::accumulation_growth;
 use gam_math::probability::normal_pdf;
 use gam_problem::EtaFeasibility;
