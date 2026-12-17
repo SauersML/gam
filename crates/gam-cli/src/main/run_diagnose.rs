@@ -22,7 +22,7 @@ fn print_multicoordinate_alo(alo: &gam_predict::SavedModelAloDiagnostics) {
         .set_content_arrangement(ContentArrangement::Dynamic)
         .set_header(vec!["row", "leverage", "alo_coordinates", "alo_se", "cook"]);
     for row in rows.into_iter().take(12) {
-        let standard_errors = diagnostics.alo_variance[row].mapv(|variance| variance.sqrt());
+        let standard_errors = diagnostics.predictive_variance[row].mapv(f64::sqrt);
         table.add_row(Row::from(vec![
             Cell::new(row),
             Cell::new(format!("{:.4}", diagnostics.leverage[row])),
@@ -41,53 +41,14 @@ fn print_multicoordinate_alo(alo: &gam_predict::SavedModelAloDiagnostics) {
 }
 
 pub(crate) fn run_diagnose(args: DiagnoseArgs) -> CliResult<()> {
-    // `diagnose` currently has exactly one diagnostic, ALO, so it is always
-    // run.  Do not expose a boolean that cannot alter this behavior: the old
-    // `--alo` flag was a silent no-op.
-
-    refuse_multi_output_model(&args.model, "diagnose")?;
-    let model = SavedModel::load_from_path(&args.model)?;
-    let parsed = parse_formula(&model.formula)?;
-    // In a residual-cascade model (#1032) the scattered low-d smooth is routed through the multilevel Wendland
-    // posterior past the dense-kernel cliff, so it retains no dense
-    // design/Gram (only the nested ε-net geometry + factored precision). ALO
-    // leverage is undefined off that — surface the precise error rather than
-    // the downstream missing-resolved_termspec one.
-    if model.residual_cascade.is_some() {
-        return Err(
-            "diagnose cannot replay this residual-cascade model because \
-             its saved state has no coefficient-space penalized Hessian"
-                .into(),
-        );
-    }
+    let model = load_formula_model(&args.model, "diagnose")?;
     let ds = load_datasetwith_model_schema_for_diagnostics(&args.data, &model)?;
     require_dataset_rows("diagnose", &args.data, ds.values.nrows())?;
-    let col_map = ds.column_map();
-    let y_col = resolve_saved_alo_response_col(&model, &parsed, &col_map)?;
-    let y = ds.values.column(y_col).to_owned();
-    let weights =
-        resolve_weight_column(&ds, &col_map, model.weight_column.as_deref()).map_err(|error| {
-            CliError::from(error).context("failed to resolve saved diagnose weights")
-        })?;
-    let (offset, noise_offset) = report_offset_for(&model, &ds, &col_map)?;
-    let input = build_saved_alo_predict_input(
-        &model,
-        ds.values.view(),
-        &col_map,
-        model.training_headers.as_ref(),
-        &offset,
-        &noise_offset,
-        model.payload().noise_offset_column.is_some(),
-    )?;
-    let alo = gam_predict::compute_saved_model_alo(
-        &model,
-        &input,
-        gam_predict::SavedAloObservations {
-            response: &y,
-            prior_weights: &weights,
-        },
-    )
-    .map_err(|error| CliError::from(error).context("saved-model ALO failed"))?;
+    let observed = gam_predict::SavedAloObservations::read(&model, &ds)?;
+    let input = gam_predict::saved_alo_input(&model, &ds)
+        .map_err(|error| CliError::from(error).context("diagnose cannot replay this model"))?;
+    let alo = gam_predict::compute_saved_model_alo(&model, &input, &observed)
+        .map_err(|error| CliError::from(error).context("saved-model ALO failed"))?;
     print_multicoordinate_alo(&alo);
 
     // Model-comparison corroboration channels (#946): exact smoothing-corrected
@@ -112,9 +73,9 @@ pub(crate) fn run_diagnose(args: DiagnoseArgs) -> CliResult<()> {
         );
         let comparison = gam::model_comparison::model_comparison_from_unified(
             unified,
-            y.view(),
+            observed.response.view(),
             eta_hat.view(),
-            weights.view(),
+            observed.prior_weights.view(),
             Some(eta_loo.view()),
         )
         .map_err(|err| CliError::from(err).context("cannot resolve model-comparison dispersion"))?;

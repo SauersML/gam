@@ -209,7 +209,7 @@ impl PsiModel {
         let h = self.hessian_at(psi);
         let hop = DenseSpectralOperator::from_symmetric(&h).expect("synthetic H factorizes");
         let drift = self.hessian_dot_at(psi);
-        0.5 * hop.trace_logdet_h_k(&drift, None)
+        0.5 * hop.trace_logdet_gradient(&drift)
     }
 
     /// The same model, pinned onto an active inequality face, with the
@@ -253,11 +253,9 @@ impl PsiModel {
         // unconverged inner solve.
         let g_psi = -h.dot(&self.beta_dot_at(psi));
         InnerSolution {
-            cone_normalizer: None,
             log_likelihood: -2.3,
             penalty_quadratic: 0.6,
             hessian_op: hop,
-            mode_response_op: None,
             beta: self.beta_at(psi),
             penalty_coords: vec![PenaltyCoordinate::from_dense_root(self.s_root.clone())],
             penalty_logdet: PenaltyLogdetDerivs {
@@ -268,15 +266,7 @@ impl PsiModel {
             deriv_provider: Box::new(LinearBetaCurvature {
                 axes: self.axes.clone(),
             }),
-            firth: None,
-            hessian_logdet_correction: 0.0,
-            penalty_subspace_trace: None,
-            rho_curvature_scale: 1.0,
-            rho_prior: gam_problem::RhoPrior::Flat,
             n_observations: 64,
-            nullspace_dim: 0.0,
-            gaussian_weight_log_sum_half: 0.0,
-            dp_floor_scale: 1.0,
             dispersion: DispersionHandling::Fixed {
                 phi: 1.0,
                 include_logdet_h: true,
@@ -292,17 +282,9 @@ impl PsiModel {
                 ld_s: 0.0,
                 b_depends_on_beta: false,
                 is_penalty_like: false,
-                firth_g: None,
-                tk_eta_fixed: None,
-                tk_x_fixed: None,
             }],
-            ext_coord_pair_fn: None,
-            rho_ext_pair_fn: None,
-            fixed_drift_deriv: None,
-            contracted_psi_second_order: None,
-            barrier_config: None,
-            kkt_residual: None,
             active_constraints: self.active_constraints(),
+            ..super::tests::plain_solution()
         }
     }
 

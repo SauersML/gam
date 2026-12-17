@@ -305,7 +305,6 @@ pub(crate) fn build_duchon_collocation_operator_matriceswithworkspace(
         d1,
         d2,
         d3: None,
-        collocation_points: collocation_points.to_owned(),
         kernel_nullspace_transform: Some(z),
         polynomial_block_cols: poly_cols,
         kernel_amplification,
@@ -491,58 +490,13 @@ const SCALED_BESSEL_K1_CHEBYSHEV: [f64; 24] = [
     0.000565154088568589,
 ];
 
-/// `Σ_k c_k y^k` with `y = 2/x`: the large-argument series ALONE, without the
-/// `e^{−x}/√x` envelope. Split out because a caller that wants `ln K_ν` must
-/// never form the envelope — `e^{−x}` underflows for `x > 745` while `ln K_ν`
-/// stays perfectly representable there (#4291). Both the value branch and the
-/// log branch read this one Horner fold, so they cannot drift apart.
-#[inline(always)]
-fn scaled_bessel_k_series(x: f64, coefficients: &[f64; 24]) -> f64 {
-    let y = 2.0 / x;
-    coefficients.iter().rev().fold(0.0, |acc, &c| acc * y + c)
-}
-
-/// `e^{−x}/√x · Σ_k c_k y^k` with `y = 2/x`, the common envelope of both
-/// large-argument branches. Kept in one place so `K₀` and `K₁` cannot drift
-/// apart in how they form it.
+/// `e^{−x}/√x · Σ_k c_k y^k` with `y = 2/x`, for arguments above 2. `K₀` and `K₁` differ only in
+/// their coefficients.
 #[inline(always)]
 fn scaled_bessel_k_large(x: f64, coefficients: &[f64; 24]) -> f64 {
-    (-x).exp() / x.sqrt() * scaled_bessel_k_series(x, coefficients)
-}
-
-/// `(ln K₁(x), K₀(x)/K₁(x))` for `x > 0`, formed so that neither piece is
-/// computed through a value that overflows or underflows anywhere in the legal
-/// log-strength domain `x ∈ [ε·e^{−700}, ε·e^{+700}]` (#4291).
-///
-/// * `x > 2`: `K_ν(x) = e^{−x} x^{−1/2} S_ν(2/x)`, so
-///   `ln K₁ = −x − ½ln x + ln S₁` and `K₀/K₁ = S₀/S₁`. The envelope cancels in
-///   the ratio and never appears in the logarithm, which is why the pair is
-///   derived here rather than from [`bessel_k0_stable`] / [`bessel_k1_stable`]:
-///   past `x ≈ 745` both of those are exactly `0` and their logarithm and ratio
-///   carry no digits at all.
-/// * `x ≤ 2`: the ascending series already returns `K₀` and `K₁` with full
-///   relative accuracy (`K₁ ~ 1/x` and `K₀ ~ −ln(x/2) − γ` as `x → 0⁺`, both
-///   representable down to the smallest legal `x`), so the logarithm and the
-///   ratio are taken directly.
-///
-/// The two branches meet at `x = 2`, where the Chebyshev fit and the ascending
-/// series agree to the accuracy pinned by
-/// `bessel_k_branch_crossover_has_no_step`.
-pub(crate) fn log_bessel_k1_and_k0_over_k1(x: f64) -> (f64, f64) {
-    assert!(
-        x.is_finite() && x > 0.0,
-        "log_bessel_k1_and_k0_over_k1 requires a finite x > 0; got {x}"
-    );
-    if x <= 2.0 {
-        let (k0, k1) = bessel_k0_k1_small_series(x);
-        return (k1.ln(), k0 / k1);
-    }
-    let series_k0 = scaled_bessel_k_series(x, &SCALED_BESSEL_K0_CHEBYSHEV);
-    let series_k1 = scaled_bessel_k_series(x, &SCALED_BESSEL_K1_CHEBYSHEV);
-    (
-        -x - 0.5 * x.ln() + series_k1.ln(),
-        series_k0 / series_k1,
-    )
+    let y = 2.0 / x;
+    let series = coefficients.iter().rev().fold(0.0, |acc, &c| acc * y + c);
+    (-x).exp() / x.sqrt() * series
 }
 
 // The modified Bessel functions of the second kind have a pole at the origin:
@@ -2576,25 +2530,9 @@ pub(crate) fn aniso_distance_and_components(
     (stable_euclidean_norm(scaled_components), s_vec)
 }
 
-/// Compute anisotropic distance without returning per-axis components.
-///
-/// This is the lightweight version of [`aniso_distance_and_components`] for
-/// call sites that only need the scalar distance `r`.
-#[inline]
-pub(crate) fn aniso_distance(data_row: &[f64], center: &[f64], eta: &[f64]) -> f64 {
-    assert_eq!(data_row.len(), center.len());
-    assert_eq!(data_row.len(), eta.len());
-    let eta_mean = centered_aniso_log_scale_mean(eta);
-    stable_euclidean_norm(
-        (0..data_row.len()).map(|a| aniso_axis_scale(eta[a], eta_mean) * (data_row[a] - center[a])),
-    )
-}
-
-/// [`aniso_distance`] with the per-axis scales precomputed once by
-/// [`aniso_axis_scales`]. The per-call form recomputes the log-scale mean and
-/// `d` exponentials for every `(row, center)` pair — `1.5e8` exponentials per
-/// design pass at `n = 50,000`, `k = 500`, `d = 6`, measured as 2.6–3.8 % of a
-/// Duchon fit (`expf32x`) before the hot loops moved here.
+/// The distance of [`aniso_distance_and_components`] alone, with the per-axis scales computed
+/// once by [`aniso_axis_scales`]. Computing them for every `(row, center)` pair took 2.6–3.8 %
+/// of a Duchon fit at `n = 50,000`, `k = 500`, `d = 6`.
 #[inline]
 pub(crate) fn aniso_distance_with_scales(data_row: &[f64], center: &[f64], scales: &[f64]) -> f64 {
     assert_eq!(data_row.len(), center.len());
@@ -2693,7 +2631,7 @@ where
 /// Return y-space points `y_{i,a} = exp(ψ_a) x_{i,a}` with
 /// `ψ_a = η_a - mean(η)` so Euclidean pairwise
 /// distances in y equal anisotropic kernel distances in x:
-///   |y_i - y_j|² = Σ_a exp(2 ψ_a) (x_{i,a} - x_{j,a})² = aniso_distance²(x_i, x_j, η).
+///   |y_i - y_j|² = Σ_a exp(2 ψ_a) (x_{i,a} - x_{j,a})² = r²(x_i, x_j, η).
 /// Use this before `pairwise_distance_bounds` whenever κ conditioning
 /// bounds must match the kernel's actual metric (anisotropic case). For
 /// isotropic terms, pass `None` and keep using the raw centers.

@@ -426,9 +426,9 @@ pub struct PirlsResult {
     // `exported_laplace_curvature`, which also carries the inertia certificate of
     // the observed Hessian at β̂.
     // #1868: the length-`n` row fields are `ArcArray1` (reference-counted
-    // ndarray, O(1) clone) so the n-free κ-trial skip path can SHARE the
-    // once-built frozen row bundle across every trial instead of
-    // re-materialising these placeholders per callback. On the exact path they
+    // ndarray, O(1) clone) so the criterion-only ρ path can share the
+    // once-built row bundle across trials instead of re-materialising these
+    // placeholders per callback. On the exact path they
     // are built owned and moved into the shared representation via
     // `.into_shared()` (O(1) — no element copy). `ArcArray1` is an `ArrayBase`,
     // so reads (indexing, iteration, `.dot`, `&a - &b`, `.len`, `.view`) work
@@ -466,9 +466,6 @@ pub struct PirlsResult {
     /// This carries 4th-order likelihood information used in exact d²H/dρ²
     /// terms for the outer LAML Hessian.
     pub solve_d_array: ArcArray1<f64>,
-    /// True when `solve_c_array` / `solve_d_array` are placeholders rather
-    /// than supported likelihood derivatives.
-    pub derivatives_unsupported: bool,
 
     // Keep all other fields as they are
     pub status: PirlsStatus,
@@ -619,7 +616,6 @@ impl PirlsResult {
             solve_c_array: self.solve_c_array.clone(),
             solve_c_nontrivial: self.solve_c_nontrivial,
             solve_d_array: self.solve_d_array.clone(),
-            derivatives_unsupported: self.derivatives_unsupported,
             status: self.status,
             iteration: self.iteration,
             max_abs_eta: self.max_abs_eta,
@@ -716,7 +712,6 @@ impl PirlsResult {
             solve_c_array,
             solve_c_nontrivial: self.solve_c_nontrivial,
             solve_d_array,
-            derivatives_unsupported: self.derivatives_unsupported,
             status: self.status,
             iteration: self.iteration,
             max_abs_eta: self.max_abs_eta,

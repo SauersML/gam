@@ -48,7 +48,7 @@ where
         opts,
         rho,
         "evaluate_externalgradient",
-        |state| state.compute_gradient(rho),
+        |state, _| state.compute_gradient(rho),
     )
 }
 
@@ -74,14 +74,13 @@ where
         opts,
         rho,
         "evaluate_externalcost",
-        |state| state.compute_cost(rho),
+        |state, conditioning| Ok(state.compute_cost(rho)? + conditioning.criterion_shift()),
     )
 }
 
 /// Evaluate the exact analytic outer ρ-Hessian of the external REML/LAML
 /// criterion at `rho`, the Hessian the outer search and the smoothing-corrected
-/// covariance consume. A criterion that declares no analytic Hessian is a typed
-/// error naming why.
+/// covariance consume.
 pub fn evaluate_externalhessian<X>(
     y: ArrayView1<'_, f64>,
     w: ArrayView1<'_, f64>,
@@ -103,13 +102,13 @@ where
         opts,
         rho,
         "evaluate_externalhessian",
-        |state| state.compute_lamlhessian_consistent(rho),
+        |state, _| state.compute_lamlhessian(rho),
     )
 }
 
 /// Build the external REML state exactly as the fitting entry does and run
 /// `evaluate` on it at `rho`.
-fn with_external_reml_state<X, R>(
+pub(super) fn with_external_reml_state<X, R>(
     y: ArrayView1<'_, f64>,
     w: ArrayView1<'_, f64>,
     x: X,
@@ -118,7 +117,10 @@ fn with_external_reml_state<X, R>(
     opts: &ExternalOptimOptions,
     rho: &Array1<f64>,
     context: &str,
-    evaluate: impl FnOnce(&RemlState<'_>) -> Result<R, EstimationError>,
+    evaluate: impl FnOnce(
+        &RemlState<'_>,
+        &ParametricColumnConditioning,
+    ) -> Result<R, EstimationError>,
 ) -> Result<R, EstimationError>
 where
     X: Into<DesignMatrix>,
@@ -133,7 +135,7 @@ where
     validate_penalty_specs(&specs, p, context)?;
     let (canonical, active_nullspace_dims) = gam_terms::construction::canonicalize_penalty_specs(
         &specs,
-        &opts.nullspace_dims,
+        &opts.fit.nullspace_dims,
         p,
         context,
     )?;
@@ -147,13 +149,8 @@ where
 
     let (mut cfg, _) = resolved_external_config(opts)?;
 
-    let y_o = y.to_owned();
-    let w_o = w.to_owned();
-    let offset_o = offset.to_owned();
     let conditioning = ParametricColumnConditioning::infer_from_penalty_specs(&x, &specs);
     let x_fit = conditioning.apply_to_design(&x);
-    let fit_linear_constraints =
-        conditioning.transform_linear_constraints_to_internal(opts.linear_constraints.clone());
 
     // Decide the binomial prior before any inner solve, as the fitting entry
     // does: a separated unpenalized design has no finite flat-prior mode
@@ -163,22 +160,22 @@ where
         &mut cfg, opts, y, w, &x_fit, &canonical,
     )?;
     let mut reml_state = RemlState::newwith_offset(
-        y_o.view(),
+        y,
         x_fit,
-        w_o.view(),
-        offset_o.view(),
+        w,
+        offset,
         canonical,
         p,
         &cfg,
         Some(active_nullspace_dims),
         None,
-        fit_linear_constraints,
+        None,
     )?;
-    reml_state.set_rho_prior(opts.rho_prior.clone());
+    reml_state.set_rho_prior(opts.fit.rho_prior.clone());
     reml_state.set_link_states(
         cfg.link_kind.mixture_state().cloned(),
         cfg.link_kind.sas_state().copied(),
     );
 
-    evaluate(&reml_state)
+    evaluate(&reml_state, &conditioning)
 }

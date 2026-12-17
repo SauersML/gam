@@ -18,12 +18,8 @@ use crate::cgroup_memory::detect_cgroup_memory;
 /// Consumers should size chunks with [`rows_for_target_bytes`], which performs
 /// the `target / (cols * 8)` division and floors the result at one row.
 ///
-/// Re-declaring this value — as a module-local `const`, an inline literal, or
-/// any other spelling of 8 MiB — is caught by the workspace guard
-/// `tests/row_chunk_target_bytes_single_source_2704.rs`, which fails on any
-/// transcription of this value outside the exemption table it carries for the
-/// three sites that are a genuinely DIFFERENT quantity coinciding at 8 MiB.
-/// Import this constant instead, or derive from it under a name.
+/// `tests/test_source_rules.py` finds other spellings of 8 MiB. Import this
+/// constant instead, or derive from it under a name.
 pub const LIBRARY_ROW_CHUNK_TARGET_BYTES: usize = 8 * 1024 * 1024;
 
 /// Row-block size that keeps each streamed `rows × cols` `f64` chunk near the
@@ -148,16 +144,17 @@ impl std::fmt::Display for MemoryAvailability {
 /// doing (SPEC-20: a fit object must only ever come from a converged
 /// optimization, and reproducibly so).
 pub fn resample_memory_availability() -> MemoryAvailability {
+    let (available, total) = host_memory_now();
+    MemoryAvailability::from_observation(available, total, detect_cgroup_memory())
+}
+
+/// The host's available and total bytes, read now.
+pub(crate) fn host_memory_now() -> (u64, u64) {
     static SYSTEM: OnceLock<Mutex<sysinfo::System>> = OnceLock::new();
     let system = SYSTEM.get_or_init(|| Mutex::new(sysinfo::System::new()));
     let mut system = system.lock().expect("sysinfo system mutex poisoned");
     system.refresh_memory();
-    let cgroup = detect_cgroup_memory();
-    MemoryAvailability::from_observation(
-        system.available_memory(),
-        system.total_memory(),
-        cgroup,
-    )
+    (system.available_memory(), system.total_memory())
 }
 
 /// The process's memory availability: **one** observation, taken once, shared
@@ -725,8 +722,6 @@ pub enum DerivativeStorageMode {
     AnalyticOperatorRequired,
     /// Allow dense materialization if under the single-materialization budget.
     MaterializeIfSmall,
-    /// Dense materialization only permitted for diagnostic code paths.
-    DiagnosticsOnly,
 }
 
 #[derive(Clone, Debug)]

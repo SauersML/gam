@@ -7,8 +7,8 @@ license = "AGPL-3.0-or-later"
 repository = "https://github.com/SauersML/gam"
 rust-version = "1.97"
 
-[lints.rust]
-warnings = "deny"
+[lints]
+workspace = true
 
 [dependencies]
 faer = "0.24.4"
@@ -45,7 +45,6 @@ cudarc.workspace = true
 gam-workspace-hack = { path = "../gam-workspace-hack" }
 approx = "0.5.1"
 csv = "1.4.0"
-gam-inference = { path = "../gam-inference" }
 gam-linalg-test-support = { path = "../gam-linalg-test-support" }
 gam-predict = { path = "../gam-predict" }
 gam-test-support = { path = "../gam-test-support" }

@@ -7,7 +7,7 @@ block. A sum of non-negative per-term contributions can never be smaller than
 any one of them, so the invariant `edf_total >= max(per-term EDF)` must always
 hold — for a one-smooth model `edf_total ~= 1 (intercept) + smooth_term_edf`.
 
-Observed on seeds 2 and 10 of `y ~ thinplate(x1, x2)`: the fit is fine
+Observed on seeds 2 and 10 of `y ~ tps(x1, x2)`: the fit is fine
 (R^2 ~ 0.995) and the single smooth term legitimately reports ~70.9 EDF, but
 `edf_total` collapses onto its null/intercept floor of exactly 1.0 — the total
 dropped the entire smooth contribution.
@@ -39,7 +39,7 @@ def _fit_summary(seed, n=300):
     truth = np.sin(2 * x1) + np.cos(1.5 * x2) + 0.5 * x1 * x2
     y = truth + rng.normal(0, 0.1, n)
     df = pd.DataFrame({"x1": x1, "x2": x2, "y": y})
-    m = gamfit.fit(df, "y ~ thinplate(x1,x2)")
+    m = gamfit.fit(df, "y ~ tps(x1,x2)")
     s = m.summary()
     pred = np.asarray(m.predict(df[["x1", "x2"]])).reshape(-1)
     denom = np.sum((truth - truth.mean()) ** 2)

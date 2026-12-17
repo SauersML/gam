@@ -40,18 +40,6 @@ pub enum EventHistoryError {
     InvalidInput { reason: String },
     #[error("{reason}")]
     NumericalFailure { reason: String },
-    /// A finite coefficient point needs a different integration bank or
-    /// resolution. It is not outside the probability model's parameter space.
-    #[error("{reason}")]
-    IntegrationResolution { reason: String },
-    #[error(
-        "coefficient integration requires refinement before optimization can continue: {source}"
-    )]
-    CoefficientIntegration {
-        coefficients: Vec<f64>,
-        #[source]
-        source: Box<EventHistoryError>,
-    },
     /// The implicit-midpoint killing step of the reference evolution does not
     /// contract on one reference interval: successive changes of the midpoint
     /// shift stopped shrinking while they still exceeded the map's rounding

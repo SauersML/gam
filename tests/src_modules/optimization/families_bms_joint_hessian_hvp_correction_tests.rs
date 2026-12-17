@@ -64,7 +64,7 @@ fn rigid_psi_all_beta_axes_matches_directional_and_finite_difference_979() {
                     .unwrap()
                     .unwrap()
                     .to_dense(&cache.slices);
-                let rel = rel_diff_array2(&batch[axis], &old);
+                let rel = rel_diff(&batch[axis], &old);
                 assert!(
                     rel < 2e-12,
                     "empirical={empirical} psi={psi} axis={axis} directional error={rel}"
@@ -92,7 +92,7 @@ fn rigid_psi_all_beta_axes_matches_directional_and_finite_difference_979() {
                     }
                 };
                 let fd = (evaluate(h) - evaluate(-h)) / (2.0 * h);
-                let rel = rel_diff_array2(&batch[axis], &fd);
+                let rel = rel_diff(&batch[axis], &fd);
                 assert!(
                     rel < 2e-7,
                     "empirical={empirical} psi={psi} axis={axis} FD error={rel}"
@@ -103,7 +103,7 @@ fn rigid_psi_all_beta_axes_matches_directional_and_finite_difference_979() {
 }
 
 #[test]
-fn rigid_psi_all_beta_axes_wide_timing_979() {
+fn rigid_psi_all_beta_axes_match_the_directional_operator_when_wide_979() {
     let n = 1500;
     let width = 12;
     let mut family = make_block_psi_test_family(n);
@@ -133,13 +133,10 @@ fn rigid_psi_all_beta_axes_wide_timing_979() {
         Vec::new(),
     ];
     let cache = family.build_exact_eval_cache(&states).unwrap();
-    let start = std::time::Instant::now();
     let batch = family
         .rigid_psi_hessian_all_beta_axes(&states, &blocks, 0, &cache)
         .unwrap()
         .unwrap();
-    let batched = start.elapsed();
-    let start = std::time::Instant::now();
     for axis in 0..2 * width {
         let mut direction = Array1::zeros(2 * width);
         direction[axis] = 1.0;
@@ -148,28 +145,8 @@ fn rigid_psi_all_beta_axes_wide_timing_979() {
             .unwrap()
             .unwrap()
             .to_dense(&cache.slices);
-        assert!(rel_diff_array2(&batch[axis], &old) < 2e-12);
+        assert!(rel_diff(&batch[axis], &old) < 2e-12);
     }
-    eprintln!(
-        "979 mixed psi-beta n={n} p={} batched={batched:?} per_axis={:?}",
-        2 * width,
-        start.elapsed()
-    );
-    let layout = bms_test_design_hyper_layout(blocks, array![0.0]);
-    let direction = Array1::from_elem(2 * width, 0.03);
-    let start = std::time::Instant::now();
-    let third_axes = family
-        .rigid_hyper_information_third_axes(
-            &states, &layout, 0, None, Some(&direction),
-        )
-        .unwrap()
-        .unwrap();
-    assert!(third_axes.iter().flat_map(|axis| axis.iter()).all(|x| x.is_finite()));
-    eprintln!(
-        "979 third information n={n} p={} elapsed={:?}",
-        2 * width,
-        start.elapsed()
-    );
 }
 
 /// #979: the weighted Grams of the derivatives along every coefficient equal the explicit
@@ -252,7 +229,7 @@ fn rigid_axis_derivatives_match_the_triple_sum_979() {
             }
         }
         for (axis, (assembled, expected)) in assembled.iter().zip(&expected).enumerate() {
-            let rel = rel_diff_array2(assembled, expected);
+            let rel = rel_diff(assembled, expected);
             assert!(rel < 1e-12, "motions {chosen:?} axis {axis}: Grams differ from the triple sum by {rel}");
         }
     }
@@ -328,7 +305,7 @@ fn rigid_third_information_axes_match_mixed_drift_finite_difference_979() {
             let minus = evaluate(-h);
             for axis in 0..3 {
                 let fd = (&plus[axis] - &minus[axis]) / (2.0 * h);
-                let rel = rel_diff_array2(&analytic[axis], &fd);
+                let rel = rel_diff(&analytic[axis], &fd);
                 assert!(
                     rel < 2e-7,
                     "empirical={empirical} psi={psi} beta axis={axis} third information FD error={rel}"
@@ -357,7 +334,7 @@ fn rigid_third_information_axes_match_mixed_drift_finite_difference_979() {
         let minus = evaluate(-h);
         for axis in 0..3 {
             let fd = (&plus[axis] - &minus[axis]) / (2.0 * h);
-            let rel = rel_diff_array2(&analytic[axis], &fd);
+            let rel = rel_diff(&analytic[axis], &fd);
             assert!(
                 rel < 2e-7,
                 "empirical={empirical} psi pair beta axis={axis} third information FD error={rel}"
@@ -411,7 +388,7 @@ fn bernoulli_jointhessian_batched_derivatives_match_single_directions() {
 
     for (idx, direction) in directions.iter().enumerate() {
         let single = dense_hessian_derivative(&family, &states, direction, &cache);
-        let rel = rel_diff_array2(&batched[idx].to_dense(slices), &single);
+        let rel = rel_diff(&batched[idx].to_dense(slices), &single);
         assert!(rel < 1e-12, "batched derivative {idx} drift rel {rel}");
     }
 }
@@ -738,7 +715,7 @@ fn bernoulli_flex_hvp_cache_matches_uncached_path_small_case() {
     let hv_uncached = family
         .joint_hessian_product(&direction, &states, &uncached)
         .expect("uncached Hv");
-    let rel = rel_diff_array1(&hv_cached, &hv_uncached);
+    let rel = rel_diff(&hv_cached, &hv_uncached);
     assert!(rel < 5e-11, "cached Hv drift rel {rel}");
 
     let dense_cached = family
@@ -749,7 +726,7 @@ fn bernoulli_flex_hvp_cache_matches_uncached_path_small_case() {
         .flex_joint_gradient_hessian(&states, &uncached)
         .expect("uncached dense Hessian")
         .hessian;
-    let rel_dense = rel_diff_array2(&dense_cached, &dense_uncached);
+    let rel_dense = rel_diff(&dense_cached, &dense_uncached);
     assert!(
         rel_dense < 5e-11,
         "cached dense Hessian drift rel {rel_dense}"
@@ -761,7 +738,7 @@ fn bernoulli_flex_hvp_cache_matches_uncached_path_small_case() {
     let diag_uncached = family
         .joint_hessian_diagonal(&states, &uncached)
         .expect("uncached diag");
-    let rel_diag = rel_diff_array1(&diag_cached, &diag_uncached);
+    let rel_diag = rel_diff(&diag_cached, &diag_uncached);
     assert!(rel_diag < 5e-11, "cached diag drift rel {rel_diag}");
 }
 
@@ -813,7 +790,7 @@ fn bernoulli_flex_tiled_hvp_cache_matches_host_cache_small_case() {
     let hv_tiled = family
         .joint_hessian_product(&direction, &states, &tiled_cache)
         .expect("tiled Hv");
-    let rel_hv = rel_diff_array1(&hv_host, &hv_tiled);
+    let rel_hv = rel_diff(&hv_host, &hv_tiled);
     assert!(rel_hv < 5e-11, "tiled Hv drift rel {rel_hv}");
 
     let diag_host = family
@@ -822,14 +799,14 @@ fn bernoulli_flex_tiled_hvp_cache_matches_host_cache_small_case() {
     let diag_tiled = family
         .joint_hessian_diagonal(&states, &tiled_cache)
         .expect("tiled diag");
-    let rel_diag = rel_diff_array1(&diag_host, &diag_tiled);
+    let rel_diag = rel_diff(&diag_host, &diag_tiled);
     assert!(rel_diag < 5e-11, "tiled diag drift rel {rel_diag}");
 
     let dense_tiled = family
         .flex_joint_gradient_hessian(&states, &tiled_cache)
         .expect("tiled dense Hessian")
         .hessian;
-    let rel_dense = rel_diff_array1(&dense_tiled.dot(&direction), &hv_tiled);
+    let rel_dense = rel_diff(&dense_tiled.dot(&direction), &hv_tiled);
     assert!(rel_dense < 5e-11, "tiled Hv against the dense Hessian, rel {rel_dense}");
 }
 
@@ -903,7 +880,7 @@ fn bernoulli_jointhessian_second_directional_operator_matches_dense_small_case()
     let dense = derivative.to_dense(slices);
     let operator = derivative.into_operator(slices);
 
-    let rel = rel_diff_array2(&operator.to_dense(), &dense);
+    let rel = rel_diff(&operator.to_dense(), &dense);
     assert!(rel < 1e-12, "operator d2H rel {}", rel);
 }
 
@@ -1071,7 +1048,7 @@ fn bernoulli_contracted_psi_second_order_matches_per_pair_contraction() {
             ref_obj
         );
 
-        let score_err = rel_diff_array1(&contracted.score.row(i).to_owned(), &ref_score);
+        let score_err = rel_diff(&contracted.score.row(i).to_owned(), &ref_score);
         assert!(
             score_err < 1e-9,
             "row {i}: contracted score diverged from Σ_j α_j g_ij (rel {score_err:.3e})"
@@ -1081,7 +1058,7 @@ fn bernoulli_contracted_psi_second_order_matches_per_pair_contraction() {
             gam_problem::DriftDerivResult::Operator(op) => op.to_dense(),
             gam_problem::DriftDerivResult::Dense(m) => m.clone(),
         };
-        let hess_err = rel_diff_array2(&hess_dense, &ref_hess);
+        let hess_err = rel_diff(&hess_dense, &ref_hess);
         assert!(
             hess_err < 1e-9,
             "row {i}: contracted Hessian diverged from Σ_j α_j D²_ψ H_L[ψ_i, ψ_j] (rel {hess_err:.3e})"
@@ -1312,7 +1289,7 @@ fn bernoulli_contracted_psi_hook_matches_per_pair_with_penalty() {
             contracted.ld_s[i],
             ref_ld
         );
-        let g_err = rel_diff_array1(&contracted.score.row(i).to_owned(), &ref_g);
+        let g_err = rel_diff(&contracted.score.row(i).to_owned(), &ref_g);
         assert!(
             g_err < 1e-9,
             "row {i}: hook score diverged from Σ_j α_j ext_ext.g (rel {g_err:.3e})"
@@ -1322,7 +1299,7 @@ fn bernoulli_contracted_psi_hook_matches_per_pair_with_penalty() {
             DriftDerivResult::Operator(op) => op.to_dense(),
             DriftDerivResult::Dense(m) => m.clone(),
         };
-        let b_err = rel_diff_array2(&hess_dense, &ref_b);
+        let b_err = rel_diff(&hess_dense, &ref_b);
         assert!(
             b_err < 1e-9,
             "row {i}: hook Hessian (likelihood + S_ψψ) diverged from Σ_j α_j ext_ext drift (rel {b_err:.3e})"
@@ -1452,7 +1429,6 @@ fn bernoulli_isotropic_matern_psi_psi_joint_hessian_matches_fd_of_first() {
                 length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(length_scale),
                 nu: MaternNu::ThreeHalves,
                 include_intercept: false,
-                double_penalty: false,
                 identifiability: Default::default(),
                 // Isotropic (single length-scale, no aniso group) — the exact
                 // configuration whose `∂²X/∂ψ²` diagonal was gated to zero.
@@ -1461,7 +1437,6 @@ fn bernoulli_isotropic_matern_psi_psi_joint_hessian_matches_fd_of_first() {
             input_scale: None,
         },
         shape: ShapeConstraint::None.into(),
-        joint_null_rotation: None,
     };
     let base_spec = TermCollectionSpec {
         level: Default::default(),
@@ -1802,14 +1777,12 @@ fn profiled_theta_hvp_outer_hessian_matches_fd_of_gradient_psi_and_mixed() {
                     length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(length_scale),
                     nu: MaternNu::ThreeHalves,
                     include_intercept: false,
-                    double_penalty: false,
                     identifiability: Default::default(),
                     aniso_log_scales: None,
                 },
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
     };
     let base_spec = make_spec(base_length_scale);
@@ -2038,223 +2011,70 @@ fn profiled_theta_hvp_outer_hessian_matches_fd_of_gradient_psi_and_mixed() {
     assert!(all_match.get(), "outer Hessian must match the gradient derivative in every direction and representation; component errors printed above");
 }
 
-/// The rigid BLAS-3 batched all-axes second-directional override
-/// (`second_directional_derivative_all_axes_dense_override`, the #979 biobank
-/// `coord_corrections` perf lever) must reproduce, for EVERY canonical axis
-/// `e_a`, the generic per-axis scatter
-/// `row_kernel_second_directional_derivative(All, δ, e_a)` — the object the
-/// Jeffreys `H_Φ` drift consumed before the batched hook existed.
-///
-/// Two assertions:
-///   1. Batched axis `a` matches the BLAS-3 single-axis path bit-for-bit
-///      (`==`): the BATCHING itself introduces no reduction-order change
-///      (same chunked `Xᵀ diag(w) X` machinery, same per-row
-///      `contract_fourth_full` args, hoisted `δ`-projection).
-///   2. Batched axis `a` matches the generic per-row BLAS-1 scatter to tight
-///      tolerance — the only difference is the documented BLAS-3-vs-syr in-row
-///      Gram reduction order (same contract as `hessian_dense_blas3`).
+/// The batched first and second directional derivatives of the rigid Hessian
+/// (#979) against one row-by-row scatter per coefficient axis.
 #[test]
-fn bernoulli_rigid_batched_all_axes_second_directional_matches_per_axis_scatter() {
+fn bernoulli_rigid_batched_all_axes_derivatives_match_the_per_axis_scatter() {
     use crate::row_kernel::{
-        RowSet, row_kernel_second_directional_derivative,
+        RowSet, row_kernel_directional_derivative, row_kernel_directional_derivative_all_axes,
+        row_kernel_second_directional_derivative,
         row_kernel_second_directional_derivative_all_axes,
     };
 
+    // Several columns in both blocks and predictors that differ between rows.
     let n = 40usize;
-    // Multi-column designs so the per-axis sweep is nontrivial in BOTH blocks
-    // (p_m = 3 marginal axes, p_g = 2 slope axes ⇒ p = 5).
-    let y: Array1<f64> =
-        Array1::from_iter((0..n).map(|i| if (i * 31 + 7) % 5 >= 3 { 1.0 } else { 0.0 }));
-    let weights: Array1<f64> =
-        Array1::from_iter((0..n).map(|i| 0.5 + ((i * 13 + 4) % 7) as f64 * 0.1));
-    let z: Array1<f64> =
-        Array1::from_iter((0..n).map(|i| -1.5 + 3.0 * ((i * 17 + 5) % n) as f64 / n as f64));
     let marginal_design = Array2::from_shape_fn((n, 3), |(i, j)| {
         1.0 + 0.37 * (((i * 7 + j * 11) % 9) as f64 - 4.0)
     });
     let slope_design = Array2::from_shape_fn((n, 2), |(i, j)| {
         0.5 + 0.21 * (((i * 5 + j * 3) % 7) as f64 - 3.0)
     });
-    let p_m = marginal_design.ncols();
-    let p_g = slope_design.ncols();
-    let p = p_m + p_g;
-
+    let p = 5;
+    let states = vec![
+        ParameterBlockState {
+            beta: array![0.1, 0.2, 0.3],
+            eta: Array1::from_shape_fn(n, |i| -0.8 + 0.05 * i as f64),
+        },
+        ParameterBlockState {
+            beta: array![-0.05, -0.1],
+            eta: Array1::from_shape_fn(n, |i| 0.4 - 0.02 * i as f64),
+        },
+    ];
+    let delta: Vec<f64> = (0..p).map(|a| 0.3 - 0.13 * a as f64).collect();
     for frailty in [None, Some(0.7_f64)] {
         let family = BernoulliMarginalSlopeFamily {
-            jeffreys_armed: true,
             gaussian_frailty_sd: frailty,
-            ..test_family_with_dense_designs(
-                y.clone(),
-                weights.clone(),
-                z.clone(),
-                marginal_design.clone(),
-                slope_design.clone(),
-            )
+            marginal_design: dense_design(marginal_design.clone()),
+            slope_design: dense_design(slope_design.clone()),
+            ..make_rigid_test_family(n)
         };
-        // Per-row varying primaries (the cached fourth tensor must vary by row).
-        let eta_m = Array1::from_iter((0..n).map(|i| -0.8 + 0.05 * i as f64));
-        let g_eta = Array1::from_iter((0..n).map(|i| 0.4 - 0.02 * i as f64));
-        let block_states = vec![
-            ParameterBlockState {
-                beta: Array1::from_iter((0..p_m).map(|j| 0.1 * (j as f64 + 1.0))),
-                eta: eta_m,
-            },
-            ParameterBlockState {
-                beta: Array1::from_iter((0..p_g).map(|j| -0.05 * (j as f64 + 1.0))),
-                eta: g_eta,
-            },
-        ];
-        let kernel =
-            super::row_kernel::BernoulliRigidRowKernel::new(family.clone(), block_states.clone());
-
-        // Fixed direction δ with nontrivial projection onto both blocks.
-        let delta: Vec<f64> = (0..p).map(|a| 0.3 - 0.13 * a as f64).collect();
-
-        let batched =
+        let kernel = super::row_kernel::BernoulliRigidRowKernel::new(family, states.clone());
+        let first = row_kernel_directional_derivative_all_axes(&kernel, &RowSet::All)
+            .expect("batched first derivatives");
+        let second =
             row_kernel_second_directional_derivative_all_axes(&kernel, &RowSet::All, &delta)
-                .expect("batched all-axes BLAS-3 second directional");
-        assert_eq!(batched.len(), p, "one matrix per canonical axis");
-
+                .expect("batched second derivatives");
+        assert_eq!((first.len(), second.len()), (p, p));
         for a in 0..p {
             let mut axis = vec![0.0_f64; p];
             axis[a] = 1.0;
-
-            // (2) Generic per-row BLAS-1 scatter reference.
-            let scatter =
+            let first_scatter = row_kernel_directional_derivative(&kernel, &RowSet::All, &axis)
+                .expect("first derivative along one axis");
+            let second_scatter =
                 row_kernel_second_directional_derivative(&kernel, &RowSet::All, &delta, &axis)
-                    .expect("generic per-axis scatter second directional");
-
-            let mut max_abs = 0.0_f64;
-            let mut max_rel = 0.0_f64;
-            for ((i, j), &got) in batched[a].indexed_iter() {
-                let want = scatter[[i, j]];
-                let abs = (got - want).abs();
-                max_abs = max_abs.max(abs);
-                max_rel = max_rel.max(abs / want.abs().max(1.0));
-            }
-            assert!(
-                max_rel < 1e-10,
-                "frailty {frailty:?} axis {a}: batched BLAS-3 all-axes H²dot[δ,e_a] \
-                 disagrees with generic per-row scatter: max_abs={max_abs:e} max_rel={max_rel:e}"
-            );
-
-            // Symmetric p×p output (the joint Hessian second directional is symmetric).
-            for i in 0..p {
-                for j in 0..p {
-                    assert!(
-                        (batched[a][[i, j]] - batched[a][[j, i]]).abs() < 1e-12,
-                        "axis {a}: batched output must be symmetric at ({i},{j})"
-                    );
-                }
-            }
-        }
-    }
-}
-
-/// The rigid BLAS-3 batched all-axes FIRST-directional override
-/// (`directional_derivative_all_axes_dense_override`, the #979 inner-Newton
-/// Jeffreys/Firth per-cycle perf lever) must reproduce, for EVERY canonical
-/// axis `e_a`, the generic per-axis scatter
-/// `row_kernel_directional_derivative(All, e_a)` — the object the inner-Newton
-/// Jeffreys `grad`/`H_Φ` loop consumed `p` times per cycle (rebuilding a fresh
-/// kernel and its O(n) third-tensor cache on each call) before the batched hook
-/// existed.
-///
-/// Two assertions:
-///   1. Batched axis `a` matches the BLAS-3 single-axis path bit-for-bit
-///      (`directional_derivative_dense_blas3(e_a)`): batching introduces no
-///      reduction-order change (same chunked `Xᵀ diag(w) X` machinery, same
-///      per-row `contract_third_full` weights, hoisted unit-axis contractions).
-///   2. Batched axis `a` matches the generic per-row BLAS-1 scatter to tight
-///      tolerance — the only difference is the documented BLAS-3-vs-syr in-row
-///      Gram reduction order (same contract as `hessian_dense_blas3`).
-#[test]
-fn bernoulli_rigid_batched_all_axes_first_directional_matches_per_axis_scatter() {
-    use crate::row_kernel::{
-        RowSet, row_kernel_directional_derivative, row_kernel_directional_derivative_all_axes,
-    };
-
-    let n = 40usize;
-    // Multi-column designs so the per-axis sweep is nontrivial in BOTH blocks
-    // (p_m = 3 marginal axes, p_g = 2 slope axes ⇒ p = 5).
-    let y: Array1<f64> =
-        Array1::from_iter((0..n).map(|i| if (i * 31 + 7) % 5 >= 3 { 1.0 } else { 0.0 }));
-    let weights: Array1<f64> =
-        Array1::from_iter((0..n).map(|i| 0.5 + ((i * 13 + 4) % 7) as f64 * 0.1));
-    let z: Array1<f64> =
-        Array1::from_iter((0..n).map(|i| -1.5 + 3.0 * ((i * 17 + 5) % n) as f64 / n as f64));
-    let marginal_design = Array2::from_shape_fn((n, 3), |(i, j)| {
-        1.0 + 0.37 * (((i * 7 + j * 11) % 9) as f64 - 4.0)
-    });
-    let slope_design = Array2::from_shape_fn((n, 2), |(i, j)| {
-        0.5 + 0.21 * (((i * 5 + j * 3) % 7) as f64 - 3.0)
-    });
-    let p_m = marginal_design.ncols();
-    let p_g = slope_design.ncols();
-    let p = p_m + p_g;
-
-    for frailty in [None, Some(0.7_f64)] {
-        let family = BernoulliMarginalSlopeFamily {
-            jeffreys_armed: true,
-            gaussian_frailty_sd: frailty,
-            ..test_family_with_dense_designs(
-                y.clone(),
-                weights.clone(),
-                z.clone(),
-                marginal_design.clone(),
-                slope_design.clone(),
-            )
-        };
-        // Per-row varying primaries (the cached third tensor must vary by row).
-        let eta_m = Array1::from_iter((0..n).map(|i| -0.8 + 0.05 * i as f64));
-        let g_eta = Array1::from_iter((0..n).map(|i| 0.4 - 0.02 * i as f64));
-        let block_states = vec![
-            ParameterBlockState {
-                beta: Array1::from_iter((0..p_m).map(|j| 0.1 * (j as f64 + 1.0))),
-                eta: eta_m,
-            },
-            ParameterBlockState {
-                beta: Array1::from_iter((0..p_g).map(|j| -0.05 * (j as f64 + 1.0))),
-                eta: g_eta,
-            },
-        ];
-        let kernel =
-            super::row_kernel::BernoulliRigidRowKernel::new(family.clone(), block_states.clone());
-
-        let batched = row_kernel_directional_derivative_all_axes(&kernel, &RowSet::All)
-            .expect("batched all-axes BLAS-3 first directional");
-        assert_eq!(batched.len(), p, "one matrix per canonical axis");
-
-        for a in 0..p {
-            let mut axis = vec![0.0_f64; p];
-            axis[a] = 1.0;
-
-            // Generic per-row BLAS-1 scatter reference for Hdot[e_a].
-            let scatter = row_kernel_directional_derivative(&kernel, &RowSet::All, &axis)
-                .expect("generic per-axis scatter first directional");
-
-            let mut max_abs = 0.0_f64;
-            let mut max_rel = 0.0_f64;
-            for ((i, j), &got) in batched[a].indexed_iter() {
-                let want = scatter[[i, j]];
-                let abs = (got - want).abs();
-                max_abs = max_abs.max(abs);
-                max_rel = max_rel.max(abs / want.abs().max(1.0));
-            }
-            assert!(
-                max_rel < 1e-10,
-                "frailty {frailty:?} axis {a}: batched BLAS-3 all-axes Hdot[e_a] \
-                 disagrees with generic per-row scatter: max_abs={max_abs:e} max_rel={max_rel:e}"
-            );
-
-            // Symmetric p×p output (the joint Hessian directional derivative is symmetric).
-            for i in 0..p {
-                for j in 0..p {
-                    assert!(
-                        (batched[a][[i, j]] - batched[a][[j, i]]).abs() < 1e-12,
-                        "axis {a}: batched output must be symmetric at ({i},{j})"
-                    );
-                }
+                    .expect("second derivative along one axis");
+            for (order, batched, scatter) in [
+                ("first", &first[a], &first_scatter),
+                ("second", &second[a], &second_scatter),
+            ] {
+                let gap = rel_diff(batched, scatter);
+                assert!(gap < 1e-10, "frailty {frailty:?}, {order}, axis {a}: gap {gap:e}");
+                assert!(
+                    batched
+                        .indexed_iter()
+                        .all(|((i, j), value)| (value - batched[[j, i]]).abs() < 1e-12),
+                    "frailty {frailty:?}, {order}, axis {a} should be symmetric: {batched}"
+                );
             }
         }
     }
@@ -3083,11 +2903,6 @@ fn bernoulli_jeffreys_contracted_trace_hessian_matches_fd_of_trace() {
 /// `[979-TRUE-HESSIAN]` line (component, M_DD, and M_true spectra plus
 /// current-vs-true contraction), the returned-mode tangent spectrum, and the
 /// terminal completion-call/cycle ledger.
-///
-/// It carries no `#[ignore]`. `build.rs`'s ignored-test ban is a build-stopping
-/// rule whose stated remedy is "either deleted or restored to the running suite",
-/// and a probe the MSI harness depends on is not a candidate for deletion — so it
-/// runs with everything else and is bounded by the ordinary per-test cap.
 #[test]
 fn bms_true_hessian_fixed_theta_c12_probe() {
     const N: usize = 2_500;
@@ -3203,10 +3018,7 @@ fn bms_true_hessian_fixed_theta_c12_probe() {
             nullspace_dims: vec![first_penalized],
             initial_log_lambdas: array![-4.0],
             initial_beta: Some(Array1::zeros(p)),
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         }
     };
     let specs = vec![

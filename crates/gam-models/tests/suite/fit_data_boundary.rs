@@ -5,7 +5,7 @@ use ndarray::Array2;
 fn dataset(values: Vec<f64>, kind: ColumnKindTag, levels: Vec<&str>) -> EncodedDataset {
     EncodedDataset {
         headers: vec!["offender".into()],
-        values: Array2::from_shape_vec((values.len(), 1), values).unwrap(),
+        values: Array2::from_shape_vec((values.len(), 1), values).expect("one value per entry"),
         schema: DataSchema {
             columns: vec![SchemaColumn {
                 name: "offender".into(),

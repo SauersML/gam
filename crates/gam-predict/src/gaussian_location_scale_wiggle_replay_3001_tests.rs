@@ -14,17 +14,17 @@
 //! share, μ and σ.
 //!
 //! The same model then predicts from the design its frozen spec REBUILDS on these rows,
-//! which must be the fit's design bit for bit: the replay applies the term-local chart,
-//! the joint-null rotation `Q` and the collection chart `T` as the three products the
-//! fit applied, in the fit's order, and subtracts the row-space correction through the
-//! one function the fit forms it with. Composing `Q·T` into one frozen chart moved μ by
-//! up to 2 ulp in 11 of the 48 rows, which is the other half of #3001.
+//! which must be the fit's design bit for bit: the replay applies the term-local chart
+//! and the collection chart `T` as the two products the fit applied, in the fit's order,
+//! and subtracts the row-space correction through the one function the fit forms it with.
+//! Saving a product of the charts instead moved μ by up to 2 ulp in 11 of the 48 rows,
+//! which is the other half of #3001.
 
 use crate::FittedModelPredictExt;
 use crate::test_support::init_parallelism;
 use gam_data::encode_recordswith_inferred_schema;
 use gam_models::fit_orchestration::{
-    FitConfig, FitRequest, FitResult, LinkWiggleConfig, fit_model, materialize,
+    FitConfig, FitRequest, FitResult, LinkWiggleFormulaSpec, fit_model, materialize,
 };
 use gam_models::inference::model::FittedModel;
 use gam_models::inference::model_payload_builders::payload_for_gaussian_location_scale;
@@ -105,9 +105,8 @@ fn entries_differing(label: &str, rebuilt: &Array2<f64>, fitted: &Array2<f64>) -
 
 /// The design half of #3001 without the fit: each channel's term collection is built on
 /// the 48 rows, frozen, and rebuilt from the frozen spec on the same rows, and the rebuild
-/// must be the built design bit for bit. The control rebuilds from the chart the freeze
-/// used to write, `Q·T` composed into one product, and must NOT be, or this test could not
-/// tell the two replays apart.
+/// must be the built design bit for bit. The control moves the largest entry of a saved
+/// chart by one ulp, and the comparison must see it.
 #[test]
 fn the_frozen_term_collection_rebuilds_its_design_bit_for_bit_3001() {
     init_parallelism();
@@ -122,18 +121,14 @@ fn the_frozen_term_collection_rebuilds_its_design_bit_for_bit_3001() {
     let FitRequest::GaussianLocationScale(request) = materialized.request else {
         panic!("expected a Gaussian location-scale request");
     };
-    let mut composed_differing = 0usize;
     for (channel, spec) in [
         ("location", &request.spec.meanspec),
         ("log-σ", &request.spec.log_sigmaspec),
     ] {
         let built = build_term_collection_design(request.data, spec).expect("build the design");
         assert!(
-            built.smooth.terms.iter().any(|term| term
-                .collection_gauge
-                .as_ref()
-                .is_some_and(|gauge| gauge.joint_null_rotation.is_some())),
-            "premise: a {channel} smooth takes a collection gauge on a joint-null rotation"
+            built.smooth.terms.iter().any(|term| term.collection_gauge.is_some()),
+            "premise: a {channel} smooth takes a collection gauge"
         );
         let frozen = freeze_term_collection_from_design(spec, &built).expect("freeze the spec");
         let rebuilt =
@@ -149,28 +144,27 @@ fn the_frozen_term_collection_rebuilds_its_design_bit_for_bit_3001() {
             "the {channel} design the frozen spec rebuilds must be the built design, bit for bit"
         );
 
-        let mut composed = frozen.clone();
-        for term in &mut composed.smooth_terms {
-            if let (Some(rotation), Some(chart)) = (
-                term.joint_null_rotation.take(),
-                term.frozen_parametric_residualization.as_mut(),
-            ) {
-                chart.coefficient_transform = rotation.rotation.dot(&chart.coefficient_transform);
-            }
-        }
-        let composed_rebuilt =
-            build_term_collection_design(request.data, &composed).expect("rebuild composed");
-        composed_differing += entries_differing(
-            &format!("{channel} (composed Q·T control)"),
-            &composed_rebuilt.design.to_dense(),
-            &fitted_dense,
+        let mut nudged = frozen.clone();
+        let largest = nudged
+            .smooth_terms
+            .iter_mut()
+            .filter_map(|term| term.frozen_parametric_residualization.as_mut())
+            .flat_map(|chart| chart.coefficient_transform.iter_mut())
+            .max_by(|a, b| a.abs().total_cmp(&b.abs()))
+            .expect("a frozen collection chart");
+        *largest = f64::from_bits(largest.to_bits() + 1);
+        let nudged_rebuilt =
+            build_term_collection_design(request.data, &nudged).expect("rebuild the control");
+        assert!(
+            entries_differing(
+                &format!("{channel} (control, one ulp off)"),
+                &nudged_rebuilt.design.to_dense(),
+                &fitted_dense,
+            ) > 0,
+            "a {channel} chart that is one ulp off must not rebuild the fit's design, or this \
+             test cannot tell two charts apart"
         );
     }
-    assert!(
-        composed_differing > 0,
-        "the control replay `B·(Q·T)` must differ from the fit's `(B·Q)·T` somewhere, or \
-         this test cannot tell the two apart"
-    );
 }
 
 #[test]
@@ -188,7 +182,7 @@ fn a_saved_gaussian_location_scale_wiggle_model_predicts_its_own_fitted_mean_and
         panic!("expected a Gaussian location-scale request");
     };
     let wiggle = gam_problem::WigglePenaltyConfig::cubic_triple_operator_default();
-    request.wiggle = Some(LinkWiggleConfig {
+    request.wiggle = Some(LinkWiggleFormulaSpec {
         degree: wiggle.degree,
         num_internal_knots: wiggle.num_internal_knots,
         penalty_orders: wiggle.penalty_orders,
@@ -257,9 +251,10 @@ fn a_saved_gaussian_location_scale_wiggle_model_predicts_its_own_fitted_mean_and
         .expect("predict μ")
         .mean;
     let sigma = predictor
-        .predict_noise_scale(&fit_input)
-        .expect("predict σ")
-        .expect("a location-scale model has a scale");
+        .fitted_scale()
+        .expect("a location-scale model has a scale")
+        .standard_deviation(&fit_input)
+        .expect("predict σ");
     let wiggle_share = model
         .saved_link_wiggle()
         .expect("read the saved link wiggle")
@@ -292,9 +287,10 @@ fn a_saved_gaussian_location_scale_wiggle_model_predicts_its_own_fitted_mean_and
         .expect("predict μ on the rebuilt design")
         .mean;
     let rebuilt_sigma = predictor
-        .predict_noise_scale(&rebuilt_input)
-        .expect("predict σ on the rebuilt design")
-        .expect("a location-scale model has a scale");
+        .fitted_scale()
+        .expect("a location-scale model has a scale")
+        .standard_deviation(&rebuilt_input)
+        .expect("predict σ on the rebuilt design");
     let rebuilt_mean_differing = agreement("μ (rebuilt design)", &rebuilt_mean, &fitted_mean);
     let rebuilt_sigma_differing =
         agreement("σ (rebuilt design)", &rebuilt_sigma, &fitted_sigma);

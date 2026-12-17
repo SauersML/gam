@@ -12,30 +12,13 @@
 //! false for the first case. The words now come from one owner,
 //! `gam::report::criterion_row` / `criterion_display`, shared with the HTML report.
 
+use crate::support::Scratch;
 use std::fmt::Write as _;
-use std::process::Command;
 
 fn fit_line(csv: &str, formula: &str) -> String {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let data = dir.path().join("data.csv");
-    std::fs::write(&data, csv).expect("write fixture");
-    let out = dir.path().join("model.gam");
-    let output = Command::new(gam_test_support::gam_binary!())
-        .arg("fit")
-        .arg(&data)
-        .arg(formula)
-        .arg("--out")
-        .arg(&out)
-        .output()
-        .expect("spawn gam fit");
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success(),
-        "gam fit {formula:?} failed (exit {:?}).\nstderr tail: {}",
-        output.status.code(),
-        stderr.lines().rev().take(6).collect::<Vec<_>>().join("\n")
-    );
+    let scratch = Scratch::new();
+    scratch.write("data.csv", csv);
+    let stdout = scratch.gam(&["fit", "data.csv", formula, "--out", "model.gam"]).stdout;
     stdout
         .lines()
         .find(|line| line.contains(" fit | ") && line.contains("reml_score="))
@@ -55,7 +38,7 @@ fn a_fit_without_null_space_metadata_prints_none_comparable_and_its_raw_criterio
     }
     let line = fit_line(&csv, "Surv(entry, exit, event) ~ s(x)");
     assert!(
-        line.contains("reml_score=none comparable (no null-space metadata); raw criterion "),
+        line.contains("reml_score=none comparable; raw criterion "),
         "a survival fit has its raw criterion but no null-space metadata: {line}"
     );
     assert!(

@@ -1113,13 +1113,6 @@ impl CustomFamily for EventHistoryFamily {
         Ok(Some(self.joint_evaluation(block_states)?.hessian.clone()))
     }
 
-    fn exact_newton_joint_loglik_gradient(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<Option<Array1<f64>>, String> {
-        Ok(Some(self.joint_evaluation(block_states)?.gradient.clone()))
-    }
-
     fn exact_newton_joint_gradient_evaluation(
         &self,
         block_states: &[ParameterBlockState],

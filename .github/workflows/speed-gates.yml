@@ -122,8 +122,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
         with:
-          # build.rs's human-author gate needs real history.
-          fetch-depth: 0
+          fetch-depth: 2 # the root build.rs compares SPEC.md with the parent commit
 
       - name: Set up warm Rust toolchain
         uses: ./.github/actions/setup-rust-ci
@@ -149,6 +148,13 @@ jobs:
           python3 scripts/speed_gates.py --run --package "${{ matrix.package }}" \
             --summary "$GITHUB_STEP_SUMMARY" 2>&1 | tee "speed-gate-logs/${{ matrix.package }}.log"
           exit "${PIPESTATUS[0]}"
+
+      # The unoptimized profile overflows a small worker stack whatever the code
+      # does, so only this profile shows a kernel that outgrew it (#2967).
+      - name: Fit on default worker stacks in the release profile
+        if: ${{ matrix.package == 'gam-models' }}
+        shell: bash
+        run: cargo test --locked --release -p gam-models --test default_worker_stack_2967
 
       - name: Disassemble the requested symbols on this runner
         if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.disassemble != '' }}

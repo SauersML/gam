@@ -18,14 +18,13 @@ pub use crate::{ExactNewtonOuterObjective, ExactOuterDerivativeOrder};
 pub use crate::validate_blockspec_consistency;
 
 /// Precondition check for the family capability / operator hooks (e.g.
-/// `batched_outer_hessian_terms`, `outer_hyper_hessian_operator`).
+/// `batched_outer_gradient_terms`, `outer_hyper_hessian_hvp_available`).
 ///
 /// These hooks operate on whatever block geometry the caller has assembled and
 /// must validate the *consistency* of the specs they are handed — never the
 /// fit-level "at least one block" precondition, which belongs to the fit entry
 /// points (`validate_blockspecs`). An empty, self-consistent argument set is a
-/// valid no-op probe of the operator path (the operator may ignore the specs
-/// entirely), so it must not panic here.
+/// valid no-op probe, so it must not panic here.
 pub(crate) fn assert_valid_blockspecs(specs: &[ParameterBlockSpec], context: &str) {
     assert!(
         validate_blockspec_consistency(specs).is_ok(),
@@ -84,7 +83,7 @@ pub(crate) fn assert_states_match_specs(
 
 /// Precondition check for the hooks that receive block states *without* the
 /// matching specs (`exact_newton_outer_curvature`,
-/// `exact_newton_joint_loglik_gradient`, ...).
+/// `exact_newton_joint_hessian`, ...).
 ///
 /// Those hooks are asked for curvature/score *at the supplied point*, so the
 /// point has to be one: a NaN beta or eta is not an iterate, and a family that
@@ -347,14 +346,6 @@ impl JointHessianWork {
 /// spec.design.ncols()`). The ranges are non-overlapping, sorted, and their
 /// union covers `0..Σ p_block`.
 ///
-/// This is the canonical source of `block_offsets` for every
-/// `crate::solver::arrow_schur::ArrowSchurSystem` built for a custom family
-/// (survival, GAMLSS, transformation-normal, latent-survival, marginal-slope,
-/// …). Pass the result to
-/// `crate::solver::arrow_schur::ArrowSchurSystem::set_block_offsets` before
-/// calling `solve` or `solve_with_options` whenever the system will use
-/// `crate::solver::arrow_schur::ArrowSolverMode::InexactPCG`.
-///
 /// Specs with zero columns produce a zero-width range; callers that want to
 /// skip trivial blocks may filter on `r.start < r.end` after calling this
 /// function.
@@ -515,35 +506,10 @@ pub struct BlockwiseFitOptions {
     /// When `outer_score_subsample` is already `Some(...)` the auto
     /// path is bypassed entirely (caller-provided masks always win).
     pub auto_outer_subsample: bool,
-    /// Optional persistent warm-start cache session. When `Some`, the
-    /// outer smoothing optimizer consults the on-disk cache before
-    /// starting (to seed θ from the last accepted iterate) and writes
-    /// checkpoints + a final entry on completion. When `None`, the fit
-    /// runs cold and writes nothing — the default for unit tests and
-    /// any caller that pinned a deterministic optimum.
-    ///
-    /// Callers that need cross-process reuse must supply the session
-    /// explicitly; ordinary workflow fits leave this empty so refit-heavy
-    /// loops do not touch the shared on-disk store.
-    pub cache_session: Option<Arc<gam_runtime::warm_start::Session>>,
     /// A prior fit's certified outer point to start from (`warm_start_from`,
     /// gam#3002). Every outer driver that reads options takes it through
     /// `OuterProblem::with_warm_start`; see [`WarmStart`].
     pub warm_start: Option<WarmStart>,
-    /// Explicit fit-owned cross-process store. Unlike `cache_session`, which is
-    /// one caller-keyed outer-iterate stream, this capability owns the shared
-    /// response-keyed record and descriptor-keyed artifact namespaces too.
-    ///
-    /// `None` is disk-silent. The high-level configuration constructs this
-    /// lazily from an explicit root; no custom-family fit discovers ambient
-    /// temp/cache state.
-    pub persistent_warm_start_store: Option<gam_runtime::warm_start::ConfiguredWarmStartStore>,
-    /// Optional mirror sessions that receive a copy of the final-result
-    /// finalize() write. Callers can use this to broadcast a converged ρ to
-    /// additional keyspace(s) so future fits with related structure can
-    /// warm-start from this run. Writes still pass through the session rate
-    /// limiter, so mirroring checkpoints does not add unbounded I/O.
-    pub cache_mirror_sessions: Vec<Arc<gam_runtime::warm_start::Session>>,
     /// Optional bundle of cross-block (full-width) penalties, paired with
     /// their current `log λ` values from the outer ρ vector. When `Some`,
     /// the inner joint-Newton primitives add the contributions
@@ -635,10 +601,7 @@ impl Default for BlockwiseFitOptions {
             early_exit_threshold: None,
             outer_score_subsample: None,
             auto_outer_subsample: true,
-            cache_session: None,
             warm_start: None,
-            persistent_warm_start_store: None,
-            cache_mirror_sessions: Vec::new(),
             joint_penalties: None,
         }
     }

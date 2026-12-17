@@ -14,30 +14,22 @@ use super::*;
 /// design Gram/eigenspace remains cached in `factor` (#1575).
 ///
 /// The second output is the per-row linear-predictor score of the Jeffreys term,
-/// `∂Φ/∂η_i = ½ w'_i h_diag_i`, so `∂Φ/∂β = Xᵀ(∂Φ/∂η)`. With fixed prior
-/// weights `a_i` the operator's `h_diag_i = a_i x_iᵀ I⁻¹ x_i` already carries
-/// `a_i` (its reduced design is `A^{1/2} X Q`), so this score carries each prior
-/// weight exactly once. It is returned as a score rather than as a
+/// `∂Φ/∂η_i = ½ w'_i m_i`, so `∂Φ/∂β = Xᵀ(∂Φ/∂η)`. With fixed prior weights
+/// `a_i` the operator's `m_i = a_i x_iᵀ I⁻¹ x_i` already carries `a_i`, so this
+/// score carries each prior weight exactly once. It is returned as a score rather than as a
 /// working-response shift because the shift that reproduces it depends on the
 /// caller's score weights (see the Firth block of the PIRLS working update).
 pub(super) fn jeffreys_pirls_diagnostics_and_hessian_from_factor(
-    factor: &FirthDesignFactor,
+    factor: &Arc<FirthDesignFactor>,
     link: &InverseLink,
     eta: ArrayView1<f64>,
 ) -> Result<(f64, Array1<f64>, Array2<f64>), EstimationError> {
     let op = FirthDenseOperator::build_from_design_factor(factor, link, &eta.to_owned())?;
-    let eta_score = 0.5 * (&op.w1 * &op.h_diag);
-    let diag_term = gam_linalg::faer_ndarray::fast_xt_diag_x(
-        &op.x_dense,
-        &(&op.w2 * &op.h_diag),
-    );
-    let bpb = gam_linalg::faer_ndarray::fast_atb(&op.b_base, &op.p_b_base);
-    let mut hphi = 0.5 * (diag_term - bpb);
-    gam_linalg::matrix::symmetrize_in_place(&mut hphi);
-    if !hphi.iter().all(|value| value.is_finite()) {
-        crate::bail_invalid_estim!("Firth/Jeffreys coefficient Hessian is non-finite");
-    }
-    Ok((op.jeffreys_logdet(), eta_score, hphi))
+    Ok((
+        op.jeffreys_logdet(),
+        op.pirls_jeffreys_eta_score(),
+        op.hphi_at_mode()?,
+    ))
 }
 
 pub(crate) fn certify_positive_semidefinite_hessian(

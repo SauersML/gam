@@ -84,7 +84,6 @@ fn build_problem(n: usize, flex: bool) -> (Array2<f64>, BernoulliMarginalSlopeTe
             },
         },
         shape: ShapeConstraint::None.into(),
-        joint_null_rotation: None,
     };
     let marginalspec = TermCollectionSpec {
         linear_terms: vec![],
@@ -132,7 +131,6 @@ fn run_one(flex: bool, label: &str, budget_s: f64) {
     // budget assertion below can only report THAT the fit was slow, never
     // which of the two loops it was.
     gam::test_support::install_diagnostic_logger();
-    gam::init_parallelism();
     let (data, spec) = build_problem(2000, flex);
     let options = BlockwiseFitOptions::default();
     let kappa_options = SpatialLengthScaleOptimizationOptions::default();

@@ -385,10 +385,6 @@ impl CustomFamily for LatentSurvivalFamily {
             .map(Some)
     }
 
-    fn joint_jeffreys_information_contracted_trace_hessian_available(&self) -> bool {
-        true
-    }
-
     /// Fixed-β first-order terms of a baseline-chart hyper axis (#2714).
     fn exact_newton_joint_psi_terms(
         &self,

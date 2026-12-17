@@ -74,7 +74,6 @@ fn spec_1d(aniso: bool) -> TermCollectionSpec {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     }
@@ -112,7 +111,6 @@ fn certified_fit(n: usize, aniso: bool) -> Result<String, String> {
             ..Default::default()
         },
         wiggle: None,
-        coefficient_groups: Vec::new(),
         penalty_block_gamma_priors: Vec::new(),
     }))
     .map_err(|e| format!("{e:?}"))?;

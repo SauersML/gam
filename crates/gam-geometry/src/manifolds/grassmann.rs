@@ -2,7 +2,8 @@ use ndarray::{Array1, Array2, ArrayView1};
 
 use crate::manifold::{
     GeometryError, GeometryResult, RiemannianManifold, check_len, dot, flatten, from_flat,
-    identity, inverse, symmetric_eigen, projected_standard_basis_tangent, sym,
+    identity, inverse, projected_standard_basis_tangent, spectral_pullback,
+    spectral_reconstruct, sym, symmetric_eigen,
 };
 use crate::manifolds::sphere::SphereManifold;
 
@@ -251,8 +252,8 @@ impl RiemannianManifold for GrassmannManifold {
         // so the pullback is invariant to the arbitrary eigenbasis of a
         // clustered eigenspace.
         let a_bar =
-            &symmetric_primary_pullback(&vecs, &evals, cos_sqrt_divided_difference, &sym(&c_bar))
-                + &symmetric_primary_pullback(
+            &spectral_pullback(&vecs, &evals, cos_sqrt_divided_difference, &sym(&c_bar))
+                + &spectral_pullback(
                     &vecs,
                     &evals,
                     sinc_sqrt_divided_difference,
@@ -284,42 +285,9 @@ fn grassmann_exp_factors(
     let gram = sym(&fast_atb(delta, delta));
     let (mut evals, vecs) = symmetric_eigen(&gram)?;
     evals.mapv_inplace(|value| value.max(0.0));
-    let cos_sqrt = symmetric_primary_reconstruct(&vecs, &evals, |lambda| lambda.sqrt().cos());
-    let sinc_sqrt = symmetric_primary_reconstruct(&vecs, &evals, |lambda| sinc(lambda.sqrt()));
+    let cos_sqrt = spectral_reconstruct(&vecs, &evals.mapv(|lambda| lambda.sqrt().cos()));
+    let sinc_sqrt = spectral_reconstruct(&vecs, &evals.mapv(|lambda| sinc(lambda.sqrt())));
     Ok((evals, vecs, cos_sqrt, sinc_sqrt))
-}
-
-fn symmetric_primary_reconstruct(
-    vecs: &Array2<f64>,
-    evals: &Array1<f64>,
-    f: impl Fn(f64) -> f64,
-) -> Array2<f64> {
-    use gam_linalg::faer_ndarray::{fast_ab, fast_abt};
-    let n = evals.len();
-    let mut diag = Array2::<f64>::zeros((n, n));
-    for i in 0..n {
-        diag[[i, i]] = f(evals[i]);
-    }
-    fast_abt(&fast_ab(vecs, &diag), vecs)
-}
-
-/// Apply the adjoint of a symmetric primary matrix function's Fréchet
-/// derivative. The Daleckii–Krein multiplier is symmetric, hence the derivative
-/// is self-adjoint in the Frobenius pairing.
-fn symmetric_primary_pullback(
-    vecs: &Array2<f64>,
-    evals: &Array1<f64>,
-    divided_difference: impl Fn(f64, f64) -> f64,
-    cotangent: &Array2<f64>,
-) -> Array2<f64> {
-    use gam_linalg::faer_ndarray::{fast_ab, fast_abt, fast_atb};
-    let mut inner = fast_ab(&fast_atb(vecs, cotangent), vecs);
-    for i in 0..evals.len() {
-        for j in 0..evals.len() {
-            inner[[i, j]] *= divided_difference(evals[i], evals[j]);
-        }
-    }
-    fast_abt(&fast_ab(vecs, &inner), vecs)
 }
 
 fn sinc(x: f64) -> f64 {

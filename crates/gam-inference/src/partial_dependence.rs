@@ -12,7 +12,7 @@
 
 use gam_data::{ColumnKindTag, DataSchema, EncodedDataset, SchemaColumn};
 use gam_terms::smooth::{
-    ByVarKind, ByVariableSpec, SmoothBasisSpec, TermCollectionSpec, smooth_term_feature_cols,
+    ByVariableSpec, SmoothBasisSpec, TermCollectionSpec, smooth_term_feature_cols,
 };
 use ndarray::Array2;
 use std::collections::HashMap;
@@ -393,19 +393,10 @@ fn levels_from_bits(bits: &[u64]) -> Vec<f64> {
 
 fn resolve_term(spec: &TermCollectionSpec, term: &str) -> Result<ResolvedTerm, String> {
     if let Some(linear) = spec.linear_terms.iter().find(|linear| linear.name == term) {
-        let axis_cols = if linear.feature_cols.is_empty() {
-            vec![linear.feature_col]
-        } else {
-            linear.feature_cols.clone()
-        };
         return Ok(ResolvedTerm {
-            axis_cols,
+            axis_cols: linear.feature_cols.clone(),
             axis_level_sets: Vec::new(),
-            pins: linear
-                .categorical_levels
-                .iter()
-                .map(|&(column, level_bits)| (column, f64::from_bits(level_bits)))
-                .collect(),
+            pins: Vec::new(),
             numeric_by: None,
         });
     }
@@ -414,13 +405,16 @@ fn resolve_term(spec: &TermCollectionSpec, term: &str) -> Result<ResolvedTerm, S
         .iter()
         .find(|effect| effect.name == term)
     {
-        // One coefficient per level: the effect is a function of the level alone.
-        let levels = effect.frozen_levels.as_deref().ok_or_else(|| {
+        // A function of the levels, and of the numeric columns that they have slopes in.
+        let frozen = effect.frozen.as_ref().ok_or_else(|| {
             format!("partial_dependence: factor term {term:?} has no saved level set")
         })?;
+        let levels = effect.factor_cols.iter().enumerate();
         return Ok(ResolvedTerm {
-            axis_cols: vec![effect.feature_col],
-            axis_level_sets: vec![(effect.feature_col, levels_from_bits(levels))],
+            axis_cols: [&effect.numeric_cols[..], &effect.factor_cols].concat(),
+            axis_level_sets: levels
+                .map(|(place, &column)| (column, levels_from_bits(&frozen.levels(place))))
+                .collect(),
             pins: Vec::new(),
             numeric_by: None,
         });
@@ -431,62 +425,27 @@ fn resolve_term(spec: &TermCollectionSpec, term: &str) -> Result<ResolvedTerm, S
         // smooth, and holding it at one reports the coefficient function itself.
         // A block that carries every level of its factor reads the factor as an
         // axis over the levels it records.
-        let pin = match &smooth.basis {
-            SmoothBasisSpec::ByVariable { by_col, by, .. } => Some((
-                *by_col,
-                match by {
-                    ByVariableSpec::Level { value_bits, .. } => f64::from_bits(*value_bits),
-                    ByVariableSpec::Numeric => 1.0,
-                },
-            )),
-            SmoothBasisSpec::BySmooth {
-                by_kind: ByVarKind::Numeric { feature_col },
-                ..
-            } => Some((*feature_col, 1.0)),
-            _ => None,
-        };
-        let factor_axis = match &smooth.basis {
-            SmoothBasisSpec::BySmooth {
-                by_kind:
-                    ByVarKind::Factor {
-                        feature_col,
-                        frozen_levels,
-                        ..
-                    },
-                ..
-            } => Some((*feature_col, frozen_levels.as_deref())),
-            SmoothBasisSpec::FactorSumToZero { by_col, levels, .. } => {
-                Some((*by_col, Some(levels.as_slice())))
-            }
-            SmoothBasisSpec::FactorSmooth { spec } => {
-                Some((spec.group_col, spec.group_frozen_levels.as_deref()))
-            }
-            _ => None,
-        };
-        let numeric_by = match &smooth.basis {
-            SmoothBasisSpec::ByVariable {
-                by_col,
-                by: ByVariableSpec::Numeric,
-                ..
-            } => Some(*by_col),
-            SmoothBasisSpec::BySmooth {
-                by_kind: ByVarKind::Numeric { feature_col },
-                ..
-            } => Some(*feature_col),
-            _ => None,
-        };
         let mut axis_cols = smooth_term_feature_cols(smooth);
-        if let Some((by_col, _)) = pin {
-            axis_cols.retain(|&column| column != by_col);
-        }
         let mut axis_level_sets = Vec::new();
-        if let Some((factor_col, levels)) = factor_axis {
-            if !axis_cols.contains(&factor_col) {
-                axis_cols.push(factor_col);
-            }
-            if let Some(levels) = levels {
-                axis_level_sets.push((factor_col, levels_from_bits(levels)));
-            }
+        let mut pin = None;
+        let mut numeric_by = None;
+        let mut basis = &smooth.basis;
+        if let SmoothBasisSpec::ByVariable { inner, by_col, by } = basis {
+            let held = match by {
+                ByVariableSpec::Level { value_bits, .. } => f64::from_bits(*value_bits),
+                ByVariableSpec::Numeric => {
+                    numeric_by = Some(*by_col);
+                    1.0
+                }
+            };
+            pin = Some((*by_col, held));
+            axis_cols.retain(|column| column != by_col);
+            basis = inner;
+        }
+        if let SmoothBasisSpec::FactorSmooth { spec } = basis
+            && let Some(levels) = &spec.group_frozen_levels
+        {
+            axis_level_sets.push((spec.group_col, levels_from_bits(levels)));
         }
         return Ok(ResolvedTerm {
             axis_cols,
@@ -515,7 +474,7 @@ mod tests {
         OneDimensionalBoundary,
     };
     use gam_terms::smooth::{
-        BySmoothKind, LinearCoefficientGeometry, LinearTermSpec, RandomEffectTermSpec,
+        FactorSmoothFlavour, FactorSmoothSpec, LinearCoefficientGeometry, LinearTermSpec, RandomEffectTermSpec,
         ShapeConstraint, SmoothTermSpec,
     };
     use ndarray::array;
@@ -545,21 +504,25 @@ mod tests {
         }
     }
 
+    fn marginal() -> BSplineBasisSpec {
+        BSplineBasisSpec {
+            degree: 2,
+            penalty_order: 1,
+            knotspec: BSplineKnotSpec::Generate {
+                data_range: (0.0, 1.0),
+                num_internal_knots: 2,
+            },
+            double_penalty: false,
+            identifiability: BSplineIdentifiability::None,
+            boundary: OneDimensionalBoundary::Open,
+            boundary_conditions: BSplineBoundaryConditions::default(),
+        }
+    }
+
     fn bspline(feature_col: usize) -> SmoothBasisSpec {
         SmoothBasisSpec::BSpline1D {
             feature_col,
-            spec: BSplineBasisSpec {
-                degree: 2,
-                penalty_order: 1,
-                knotspec: BSplineKnotSpec::Generate {
-                    data_range: (0.0, 1.0),
-                    num_internal_knots: 2,
-                },
-                double_penalty: false,
-                identifiability: BSplineIdentifiability::None,
-                boundary: OneDimensionalBoundary::Open,
-                boundary_conditions: BSplineBoundaryConditions::default(),
-            },
+            spec: marginal(),
         }
     }
 
@@ -568,17 +531,14 @@ mod tests {
             name: name.to_string(),
             basis,
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
             frozen_parametric_residualization: None,
         }
     }
 
-    fn linear(name: &str, feature_cols: Vec<usize>, categorical_levels: Vec<(usize, u64)>) -> LinearTermSpec {
+    fn linear(name: &str, feature_cols: Vec<usize>) -> LinearTermSpec {
         LinearTermSpec {
             name: name.to_string(),
-            feature_col: feature_cols[0],
             feature_cols,
-            categorical_levels,
             double_penalty: false,
             coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,
@@ -617,7 +577,6 @@ mod tests {
                 SmoothBasisSpec::ByVariable {
                     inner: Box::new(bspline(0)),
                     by_col: 1,
-                    kind: BySmoothKind::Level { level_bits: level_b },
                     by: ByVariableSpec::Level {
                         value_bits: level_b,
                         label: "b".to_string(),
@@ -655,7 +614,6 @@ mod tests {
                 SmoothBasisSpec::ByVariable {
                     inner: Box::new(bspline(0)),
                     by_col: 2,
-                    kind: BySmoothKind::Numeric,
                     by: ByVariableSpec::Numeric,
                 },
             )],
@@ -678,19 +636,22 @@ mod tests {
     }
 
     #[test]
-    fn a_linear_interaction_holds_its_gate_and_a_two_axis_term_sweeps_a_product_grid() {
+    fn an_interaction_sweeps_the_product_of_its_axes() {
         let spec = TermCollectionSpec {
-            linear_terms: vec![
-                linear("x:g[b]", vec![0], vec![(1, 1.0_f64.to_bits())]),
-                linear("x:z", vec![0, 2], Vec::new()),
-            ],
-            random_effect_terms: Vec::new(),
+            linear_terms: vec![linear("x:z", vec![0, 2])],
+            random_effect_terms: vec![RandomEffectTermSpec {
+                numeric_cols: vec![0],
+                ..factor_term("x:g", 1, &[0.0, 1.0])
+            }],
             smooth_terms: Vec::new(),
             level: Default::default(),
         };
-        let gated = table(&spec, "x:g[b]", PartialDependenceGrid::TrainingRange { n_points: 2 })
-            .expect("gated linear table");
-        assert!(gated.table.values.column(1).iter().all(|code| *code == 1.0));
+        let slopes = table(&spec, "x:g", PartialDependenceGrid::TrainingRange { n_points: 2 })
+            .expect("a slope for every level");
+        assert_eq!(slopes.axes, vec!["x".to_string(), "g".to_string()]);
+        assert_eq!(slopes.table.values.column(0).to_vec(), vec![0.0, 0.0, 2.0, 2.0]);
+        assert_eq!(slopes.table.values.column(1).to_vec(), vec![0.0, 1.0, 0.0, 1.0]);
+        assert!(slopes.held.is_empty(), "a factor that runs over its levels is not held at one");
 
         let product = table(&spec, "x:z", PartialDependenceGrid::TrainingRange { n_points: 3 })
             .expect("a two-axis term sweeps the product of its training ranges");
@@ -721,12 +682,7 @@ mod tests {
     }
 
     fn factor_term(name: &str, feature_col: usize, levels: &[f64]) -> RandomEffectTermSpec {
-        RandomEffectTermSpec {
-            name: name.to_string(),
-            feature_col,
-            frozen_levels: Some(levels.iter().map(|level| level.to_bits()).collect()),
-            lenient_unseen: false,
-        }
+        RandomEffectTermSpec::of_factor(name, feature_col, false).with_levels(levels)
     }
 
     #[test]
@@ -780,15 +736,19 @@ mod tests {
     #[test]
     fn a_block_spanning_every_level_sweeps_the_factor_as_an_axis() {
         let spec = TermCollectionSpec {
-            linear_terms: vec![linear("z", vec![2], Vec::new())],
+            linear_terms: vec![linear("z", vec![2])],
             random_effect_terms: Vec::new(),
             smooth_terms: vec![smooth(
                 "s(x, g, bs=sz)",
-                SmoothBasisSpec::FactorSumToZero {
-                    inner: Box::new(bspline(0)),
-                    by_col: 1,
-                    levels: vec![0.0_f64.to_bits(), 1.0_f64.to_bits()],
-                    frozen_global_orthogonality: None,
+                SmoothBasisSpec::FactorSmooth {
+                    spec: FactorSmoothSpec {
+                        feature_col: 0,
+                        group_col: 1,
+                        marginal: marginal(),
+                        flavour: FactorSmoothFlavour::Sz,
+                        group_frozen_levels: Some(vec![0.0_f64.to_bits(), 1.0_f64.to_bits()]),
+                        adaptive: false,
+                    },
                 },
             )],
             level: Default::default(),

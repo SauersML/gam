@@ -179,8 +179,8 @@ impl DenseDesignMatrix {
     ///
     /// Returns the address of the inner shared `Arc`, which `Clone` shares by
     /// reference. Two `DenseDesignMatrix` values produced by cloning the same
-    /// origin (e.g. the `k` per-coordinate `GlmCurvatureCorrectionOperator`s all
-    /// built from one converged design) report the same identity, so a `X·F`
+    /// origin (e.g. the drift operators of all outer coordinates, built from one
+    /// converged design) report the same identity, so a `X·F`
     /// projection memoized under this id is reused across them within a single
     /// outer REML evaluation instead of being re-streamed once per coordinate.
     pub fn cache_identity(&self) -> usize {

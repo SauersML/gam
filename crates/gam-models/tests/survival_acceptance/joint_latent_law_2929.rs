@@ -21,19 +21,16 @@
 //!    context — recomputed here by bisection from the payload alone — and a JSON
 //!    round trip of the payload predicts bit for bit what the payload did.
 
+use super::{install, predict_at_training_rows};
 use csv::StringRecord;
 use gam_data::encode_recordswith_inferred_schema;
-use gam_linalg::utils::splitmix64;
 use gam_math::probability::normal_cdf;
 use gam_models::fit_orchestration::{FitConfig, FitResult, fit_from_formula};
 use gam_models::inference::model::FittedModel;
 use gam_models::inference::model_payload_builders::fit_formula_to_payload;
-use gam_models::survival::{
-    SurvivalPredictEstimand, SurvivalPredictRequest, SurvivalPredictionCovarianceMode,
-    predict_survival,
-};
-use ndarray::{Array1, Array2};
-use std::collections::HashMap;
+use gam_test_support::calibration::standard_normal_quantile as normal_quantile;
+use gam_test_support::rng::TestRng;
+use ndarray::Array2;
 
 const N: usize = 3_000;
 /// Planted per-score slopes on the probit survival index.
@@ -43,24 +40,6 @@ const LOCATION_LEVEL: f64 = -1.15;
 const LOCATION_TREND: f64 = 0.95;
 /// `Corr(z₀, z₁ | x) = 0.8·x` for `x ∈ [−1, 1]`.
 const CORRELATION_AMPLITUDE: f64 = 0.8;
-
-fn next_unit(state: &mut u64) -> f64 {
-    ((splitmix64(state) >> 11) as f64 + 0.5) / (1u64 << 53) as f64
-}
-
-/// Standard-normal quantile by bisection on `Φ`, independent of the crate.
-fn normal_quantile(p: f64) -> f64 {
-    let (mut low, mut high) = (-12.0_f64, 12.0_f64);
-    for _ in 0..200 {
-        let mid = 0.5 * (low + high);
-        if normal_cdf(mid) < p {
-            low = mid;
-        } else {
-            high = mid;
-        }
-    }
-    0.5 * (low + high)
-}
 
 fn planted_index(time: f64) -> f64 {
     LOCATION_LEVEL + LOCATION_TREND * time.ln()
@@ -111,25 +90,25 @@ fn build_fixture_with(seed: u64, plant: impl Fn(f64, f64) -> f64) -> Fixture {
         .iter()
         .map(|name| name.to_string())
         .collect::<Vec<_>>();
-    let mut state = seed;
+    let mut rng = TestRng::new(seed);
     let mut rows = Vec::with_capacity(N);
     let mut times = Vec::with_capacity(N);
     let mut xs = Vec::with_capacity(N);
     let mut scores = Vec::with_capacity(N);
     let mut survival = Vec::with_capacity(N);
     for _ in 0..N {
-        let x = 2.0 * next_unit(&mut state) - 1.0;
-        let radius = (-2.0 * next_unit(&mut state).ln()).sqrt();
-        let angle = std::f64::consts::TAU * next_unit(&mut state);
+        let x = 2.0 * rng.unit() - 1.0;
+        let radius = (-2.0 * rng.unit().ln()).sqrt();
+        let angle = std::f64::consts::TAU * rng.unit();
         let (e0, e1) = (plant(radius * angle.cos(), x), radius * angle.sin());
         let rho = CORRELATION_AMPLITUDE * x;
         let z = [e0, rho * e0 + (1.0 - rho * rho).sqrt() * e1];
         let drive = SLOPES[0] * z[0] + SLOPES[1] * z[1];
-        let u = next_unit(&mut state).clamp(1e-6, 1.0 - 1e-6);
+        let u = rng.unit().clamp(1e-6, 1.0 - 1e-6);
         // Φ(−η(T)) = u  ⇔  α(T, x) + bᵀz = −Φ⁻¹(u).
         let q = -normal_quantile(marginal_survival(-normal_quantile(u) - drive, x, &plant));
         let event_time = ((q - LOCATION_LEVEL) / LOCATION_TREND).exp();
-        let censor = 0.35 + 5.0 * next_unit(&mut state);
+        let censor = 0.35 + 5.0 * rng.unit();
         let (time, event) = if event_time <= censor {
             (event_time, 1u8)
         } else {
@@ -232,41 +211,6 @@ fn fit(data: &gam_data::EncodedDataset, formula: &str, config: &FitConfig) -> Fi
         joint_law_present: fit.joint_latent_law.is_some(),
         latent_law_consumed: fit.latent_law_consumed.clone(),
     }
-}
-
-fn install() {
-    super::initialize_cpu_fitting();
-    gam_runtime::test_support::install_diagnostic_logger();
-    #[cfg(target_os = "macos")]
-    gam_gpu::configure_global_policy(gam_gpu::GpuPolicy::Off);
-}
-
-fn predict_at_training_rows(
-    model: &FittedModel,
-    data: &gam_data::EncodedDataset,
-) -> gam_models::survival::SurvivalPredictResult {
-    let col_map: HashMap<String, usize> = data
-        .headers
-        .iter()
-        .enumerate()
-        .map(|(index, name)| (name.clone(), index))
-        .collect();
-    let zeros = Array1::<f64>::zeros(data.values.nrows());
-    predict_survival(
-        SurvivalPredictRequest {
-            model,
-            data: data.values.view(),
-            col_map: &col_map,
-            training_headers: Some(&data.headers),
-            primary_offset: &zeros,
-            noise_offset: &zeros,
-            time_grid: None,
-            with_uncertainty: false,
-            estimand: SurvivalPredictEstimand::Plugin,
-        },
-        SurvivalPredictionCovarianceMode::Conditional,
-    )
-    .expect("saved survival marginal-slope prediction at the training rows")
 }
 
 #[test]

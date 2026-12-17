@@ -1,19 +1,8 @@
-//! Shared, source-agnostic builders for saved-model payloads.
+//! The saved-model payload of each fitted family.
 //!
-//! The CLI (`src/main.rs`) and the Python FFI (`crates/gam-pyffi/src/lib.rs`)
-//! both persist fitted models, and both used to assemble the serialized
-//! [`FittedModelPayload`] independently. That meant the on-disk contract for a
-//! given model kind could silently drift depending on whether the model was
-//! created through the CLI or through Python — exactly the failure mode that
-//! repeatedly bit the marginal-slope save→load path.
-//!
-//! This module assembles the *semantic* payload exactly once. Each caller is
-//! responsible only for the source-specific work of producing the resolved
-//! semantic inputs (the CLI threads them through from its argument parsing and
-//! fit pipeline; the FFI freezes term collections from designs and re-derives
-//! metadata from the [`FitConfig`]). Once both sides hand the same semantic
-//! content to the same assembler, payload drift becomes impossible by
-//! construction.
+//! Each `payload_for_*` adapter turns one family's fit result into the resolved
+//! inputs of its `assemble_*` function, which decides what that model kind
+//! stores. [`fit_formula_to_payload`] calls them for every front end.
 
 use crate::bms::deviation_runtime::AnchorComponentTag;
 use crate::bms::{
@@ -21,15 +10,12 @@ use crate::bms::{
 };
 use crate::cubic_cell_kernel::ANCHORED_DEVIATION_KERNEL;
 use crate::fit_orchestration::drivers::freeze_term_collection_from_design;
+pub use crate::fit_orchestration::fit_formula_to_payload;
 use crate::fit_orchestration::{
-    DispersionLocationScaleFitResult, ExpectileLocationScaleFitResult, FitConfig, FitNoteSink,
-    FitNotes, FitRequest, FitResult, StandardFitResult, WorkflowError,
-    expectile_levels_for_config, fit_formula_through_adaptive_resolution,
-    fit_materialized_standard_with_notes, fit_model, materialize,
+    DispersionLocationScaleFitResult, ExpectileLocationScaleFitResult, FitConfig, FitNotes,
+    StandardFitResult, expectile_levels_for_config,
 };
-use crate::gamlss::{
-    BinomialLocationScaleFitResult, DispersionFamilyKind, GaussianLocationScaleFitResult,
-};
+use crate::gamlss::{BinomialLocationScaleFitResult, GaussianLocationScaleFitResult};
 use crate::inference::model::{
     FittedEstimator, FittedFamily, FittedModelPayload, JOINT_EXPECTILE_FAMILY_TAG,
     SavedAnchorComponent, SavedAnchorKind, SavedCompiledFlexBlock, SavedLatentZNormalization,
@@ -60,7 +46,6 @@ use gam_terms::inference::formula_dsl::{
 };
 use gam_terms::smooth::{BlockwisePenalty, TermCollectionDesign, TermCollectionSpec};
 use ndarray::{Array1, Array2};
-use std::collections::HashMap;
 
 /// Family tag persisted for Bernoulli marginal-slope saved models.
 const FAMILY_BERNOULLI_MARGINAL_SLOPE: &str = "bernoulli-marginal-slope";
@@ -288,12 +273,7 @@ fn standard_conformal_penalty(
     });
     // The conformal refits minimize the plain penalized likelihood: an
     // inequality-constrained coefficient space is a different fitting map.
-    let constrained = design.linear_constraints.is_some()
-        || design
-            .coefficient_lower_bounds
-            .as_ref()
-            .is_some_and(|bounds| bounds.iter().any(|bound| bound.is_finite()));
-    if expectile || fit_config.weight_column.is_some() || constrained {
+    if expectile || fit_config.weight_column.is_some() || design.linear_constraints.is_some() {
         return None;
     }
     let normal_matrix = fit.penalized_hessian()?;
@@ -407,16 +387,18 @@ fn glm_conformal_penalty(
 }
 
 /// The comparable REML/LAML criterion of a standard fit: its raw criterion
-/// plus the Tierney-Kadane normalizer over its realized penalty null space,
+/// plus the normalizer over its realized penalty null space,
 /// formed exactly as the saved payload forms it, so two fits of the same data
 /// at different basis resolutions are ranked on one scale (lower is better).
+/// Under constraints both criteria are those of the fits without them, and both
+/// fits have the same constraints, so they still rank each other.
 /// `Ok(None)` when the fit has no finite criterion.
 pub(crate) fn standard_fit_comparable_reml_score(
     result: &StandardFitResult,
 ) -> Result<Option<f64>, String> {
-    let Some(raw_reml_score) = result.fit.reml_score() else {
+    if result.fit.reml_score().is_none() {
         return Ok(None);
-    };
+    }
     let topology = RealizedRawPenaltyTopology::from_standard_fit(
         &result.design,
         result.wiggle_knots.as_ref(),
@@ -428,11 +410,9 @@ pub(crate) fn standard_fit_comparable_reml_score(
         &topology.penalties,
         &result.fit,
     )?;
-    gam_solve::estimate::comparable_reml_score(
-        raw_reml_score,
-        Some(null_space_dim),
-        Some(null_space_logdet),
-    )
+    result
+        .fit
+        .comparable_reml_score_over(null_space_dim, null_space_logdet)
 }
 
 /// Assemble the one canonical saved payload for a standard formula fit.
@@ -1228,481 +1208,7 @@ pub fn apply_request_metadata(
     }
 }
 
-/// Record, on every certified outer point the payload carries, the fingerprint of
-/// the inputs it is certified for, so a later warm start can tell a resume from a
-/// new fit (gam#3002). `None` leaves the point able only to join a later search.
-fn record_input_fingerprint(payload: &mut FittedModelPayload, input_fingerprint: Option<String>) {
-    if let Some(record) = payload
-        .fit_result
-        .as_mut()
-        .and_then(|fit| fit.artifacts.outer_warm_start.as_mut())
-    {
-        record.input_fingerprint = input_fingerprint;
-    }
-}
-
-/// One authoritative "formula fit → saved payload" service: materialize once,
-/// dispatch on the request variant, fit, and assemble the persistence payload.
-/// Both front ends (CLI, Python FFI) must route through this function so a fit
-/// requested through any surface produces an identical saved model. (#2470)
-///
-/// An automatic `.` term is expanded against `dataset` first, so the payload
-/// stores (and `model.formula` shows) the formula that was actually fitted, and
-/// the expansion's notes lead the payload's inference notes.
-///
-/// The fit runs on a worker of the process pool
-/// ([`gam_runtime::parallel::install`]), so its parallel loops start where they
-/// run: on a one-thread pool they run in place and never hand work across
-/// threads.
-pub fn fit_formula_to_payload(
-    formula: String,
-    dataset: &EncodedDataset,
-    fit_config: &FitConfig,
-) -> Result<FittedModelPayload, WorkflowError> {
-    gam_runtime::parallel::install(|| fit_formula_to_payload_here(formula, dataset, fit_config))
-}
-
-fn fit_formula_to_payload_here(
-    formula: String,
-    dataset: &EncodedDataset,
-    fit_config: &FitConfig,
-) -> Result<FittedModelPayload, WorkflowError> {
-    let dataset = &*crate::fit_orchestration::drop_zero_weight_rows(dataset, fit_config)?;
-    let automatic = crate::fit_orchestration::expand_automatic_fit_formula(
-        &formula, dataset, fit_config,
-    )?;
-    let mut payload = fit_expanded_formula_to_payload(automatic.formula, dataset, fit_config)?;
-    if !automatic.notes.is_empty() {
-        let mut notes = automatic.notes;
-        notes.append(&mut payload.inference_notes);
-        payload.inference_notes = notes;
-    }
-    Ok(payload)
-}
-
-/// Fit a standard formula on its provisioned default bases, with the realized design its
-/// saved model predicts through.
-///
-/// For a caller that fits its own coefficients on a scalar model's design. No resolution
-/// loop grows a basis from this fit's response, and no scan or cascade route replaces the
-/// finite design. The rows of `dataset` are fitted as given
-/// ([`crate::fit_orchestration::drop_zero_weight_rows`] is the caller's).
-pub fn fit_provisioned_standard_formula(
-    formula: String,
-    dataset: &EncodedDataset,
-    fit_config: &FitConfig,
-) -> Result<(TermCollectionDesign, FittedModelPayload), WorkflowError> {
-    let not_standard = || WorkflowError::SchemaMismatch {
-        reason: "expected a standard formula model".to_string(),
-    };
-    gam_runtime::parallel::install(|| {
-        let materialized = materialize(&formula, dataset, fit_config)?;
-        let FitRequest::Standard(request) = materialized.request else {
-            return Err(not_standard());
-        };
-        // This fit would hold the constraint, the caller's own would not.
-        TermCollectionSpec::refuse_constrained_terms("a response-geometry fit", [&request.spec])
-            .map_err(|reason| WorkflowError::InvalidConfig { reason })?;
-        let FitResult::Standard(result) = fit_model(FitRequest::Standard(request))? else {
-            return Err(not_standard());
-        };
-        let design = result.design.clone();
-        let mut payload = assemble_standard_payload(StandardPayloadInputs {
-            formula,
-            dataset,
-            fit_config,
-            result,
-        })?;
-        payload.unidentified_scalar_terms = materialized.unidentified_scalar_terms;
-        apply_request_metadata(&mut payload, fit_config, materialized.inference_notes);
-        Ok((design, payload))
-    })
-}
-
-fn fit_expanded_formula_to_payload(
-    formula: String,
-    dataset: &EncodedDataset,
-    fit_config: &FitConfig,
-) -> Result<FittedModelPayload, WorkflowError> {
-    let warm_start_route_refused = |route: &'static str| WorkflowError::WarmStartRefused {
-        refusal: crate::fit_orchestration::WarmStartRefusal::NoSearchTakesIt { route },
-    };
-    if fit_config.warm_start.is_some()
-        && crate::fit_orchestration::expectile_levels_for_config(fit_config)?.is_some()
-    {
-        return Err(warm_start_route_refused("an expectile fit"));
-    }
-    // A CTN chain's certified point is its outcome fit's, and that fit is a
-    // function of the chain's own inputs (the stage-1 transform is fitted or
-    // frozen from them), so the point is recorded against the chain's inputs.
-    // The outcome fit takes the warm start through its configuration and says
-    // what its searches did with it; the stage-1 fits never receive it.
-    if fit_config.ctn_stage1.is_some() || fit_config.frozen_ctn.is_some() {
-        let mut payload = crate::inference::ctn::fit_chain(formula.clone(), dataset, fit_config)?;
-        record_input_fingerprint(
-            &mut payload,
-            crate::fit_orchestration::fit_input_fingerprint(&formula, dataset, fit_config),
-        );
-        return Ok(payload);
-    }
-    // Expectile (Newey–Powell LAWS) family (#1777): the expectile estimator is an
-    // OUTER driver that wraps the standard Gaussian-identity GAM with iterative
-    // asymmetric reweighting, so it is selected *before* `materialize` (which has
-    // no expectile arm). It runs through the same resolve → structural start →
-    // resolution-loop owner the library call uses, so a one-level fit reaches the
-    // same basis on every front end (#4062), and the inner materialization's notes
-    // are carried like any other fit's (#4027). One level returns an ordinary
-    // `StandardFitResult`, assembled by the shared `assemble_standard_payload`.
-    if expectile_levels_for_config(fit_config)?.is_some() {
-        let outcome = fit_formula_through_adaptive_resolution(&formula, dataset, fit_config)?;
-        let mut payload = match outcome.result {
-            FitResult::Standard(result) => assemble_standard_payload(StandardPayloadInputs {
-                formula,
-                dataset,
-                fit_config,
-                result,
-            })?,
-            FitResult::ExpectileLocationScale(joint) => {
-                payload_for_joint_expectile(formula, dataset, fit_config, joint)?
-            }
-            _ => {
-                return Err(WorkflowError::SchemaMismatch {
-                    reason: "an expectile request returned a non-expectile fit result".to_string(),
-                });
-            }
-        };
-        apply_request_metadata(&mut payload, fit_config, outcome.inference_notes);
-        payload.unidentified_scalar_terms = outcome.unidentified_scalar_terms;
-        return Ok(payload);
-    }
-    // Standard-fit dispatch must materialize at the adaptive structural start:
-    // this request becomes the first fitted design below. Other estimator
-    // materializers do not consume this standard-only orchestration field.
-    let mut dispatch_config = fit_config.clone();
-    dispatch_config.adaptive_resolution = Some(Vec::new());
-    let formula_for_fingerprint = formula.clone();
-    let materialized = materialize(&formula, dataset, &dispatch_config)?;
-    let request = materialized.request;
-    // The time basis THIS materialization built, carried to the save path so a
-    // survival payload records the basis its own fit used instead of a second,
-    // independently re-derived one (#2470).
-    let survival_time_basis = materialized.survival_time_basis;
-    // Advisories produced while materializing (e.g. the mgcv-style "k reduced to
-    // the data support" / basis-degradation notes from the cr/cs/sz cap, #1541
-    // #1542). The CLI prints these via `print_inference_summary`; the Python
-    // path used to drop them on the floor, so a gamfit user whose basis was
-    // silently capped got no signal at all (#1543). Carry them into the
-    // serialized payload so gamfit can surface them as `GamInferenceWarning`s
-    // and via `model.notes`.
-    let mut inference_notes = materialized.inference_notes;
-    // The typed record of scalar terms materialization removed as unidentified,
-    // published beside the notes (#2627).
-    let unidentified_scalar_terms = materialized.unidentified_scalar_terms;
-
-    let mut payload = match request {
-        FitRequest::Standard(standard_request) => {
-            // Fit the request that selected this arm, then hand its converged
-            // result to the same loop owner the CLI uses. Re-entering the
-            // formula entry point here used to materialize the spatial design a
-            // second time; before the adaptive loop landed, the first discarded
-            // design was also the old fully provisioned rank (#1689).
-            let standard_spec = standard_request.spec.clone();
-            let initial_notes = std::mem::take(&mut inference_notes);
-            let outcome = fit_materialized_standard_with_notes(
-                &formula,
-                dataset,
-                fit_config,
-                standard_request,
-                initial_notes,
-            )?;
-            inference_notes = outcome.inference_notes;
-            match outcome.result {
-                FitResult::Standard(standard_result) => {
-                    assemble_standard_payload(StandardPayloadInputs {
-                        formula,
-                        dataset,
-                        fit_config,
-                        result: standard_result,
-                    })?
-                }
-                FitResult::ResidualCascade(cascade) => {
-                    // The cascade fires only for a single scattered radial
-                    // smooth; recover its feature columns from the dispatch
-                    // request the same way the CLI does from its parsed
-                    // formula.
-                    let feature_cols = standard_spec
-                        .smooth_terms
-                        .iter()
-                        .find_map(|term| match &term.basis {
-                            gam_terms::smooth::SmoothBasisSpec::ThinPlate {
-                                feature_cols, ..
-                            }
-                            | gam_terms::smooth::SmoothBasisSpec::Duchon {
-                                feature_cols, ..
-                            }
-                            | gam_terms::smooth::SmoothBasisSpec::Matern {
-                                feature_cols, ..
-                            } => Some(feature_cols.clone()),
-                            _ => None,
-                        })
-                        .ok_or_else(|| WorkflowError::SchemaMismatch {
-                            reason: "residual-cascade result has no radial smooth in the \
-                                     materialized request"
-                                .to_string(),
-                        })?;
-                    let feature_columns = feature_cols
-                        .into_iter()
-                        .map(|col| {
-                            dataset.headers.get(col).cloned().ok_or_else(|| {
-                                WorkflowError::SchemaMismatch {
-                                    reason: format!(
-                                        "residual-cascade feature column {col} has no header"
-                                    ),
-                                }
-                            })
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let mut cascade_payload = assemble_residual_cascade_payload(
-                        formula,
-                        feature_columns,
-                        &cascade,
-                        dataset.schema.clone(),
-                        dataset.headers.clone(),
-                        dataset.feature_ranges(),
-                    );
-                    apply_request_metadata(&mut cascade_payload, fit_config, inference_notes);
-                    return Ok(cascade_payload);
-                }
-                _ => {
-                    return Err(WorkflowError::SchemaMismatch {
-                        reason: "python binding expected the standard workflow to return a standard fit result"
-                            .to_string(),
-                    });
-                }
-            }
-        }
-        FitRequest::TransformationNormal(tn_request) => {
-            let fit_result = fit_model(FitRequest::TransformationNormal(tn_request))?;
-            let tn_result = match fit_result {
-                FitResult::TransformationNormal(result) => result,
-                _ => {
-                    return Err(WorkflowError::SchemaMismatch {
-                        reason: "python binding expected the transformation-normal workflow to return a transformation-normal fit result"
-                            .to_string(),
-                    });
-                }
-            };
-            payload_for_transformation_normal(formula, dataset, fit_config, tn_result)?
-        }
-        FitRequest::BernoulliMarginalSlope(ms_request) => {
-            let base_link = ms_request.spec.base_link.clone();
-            let frailty = ms_request.spec.frailty.clone();
-            let fit_result = fit_model(FitRequest::BernoulliMarginalSlope(ms_request))?;
-            inference_notes.advisories.extend(fit_result.advisories());
-            let ms_result = match fit_result {
-                FitResult::BernoulliMarginalSlope(result) => result,
-                _ => {
-                    return Err(WorkflowError::SchemaMismatch {
-                        reason: "python binding expected the bernoulli marginal-slope workflow to return a marginal-slope fit result"
-                            .to_string(),
-                    });
-                }
-            };
-            payload_for_bernoulli_marginal_slope(
-                formula,
-                dataset,
-                fit_config,
-                base_link,
-                frailty,
-                ms_result,
-            )?
-        }
-        FitRequest::SurvivalMarginalSlope(ms_request) => {
-            let frailty = ms_request.spec.frailty.clone();
-            let fit_result = fit_model(FitRequest::SurvivalMarginalSlope(ms_request))?;
-            inference_notes.advisories.extend(fit_result.advisories());
-            let ms_result = match fit_result {
-                FitResult::SurvivalMarginalSlope(result) => result,
-                _ => {
-                    return Err(WorkflowError::SchemaMismatch {
-                        reason: "python binding expected the survival marginal-slope workflow to return a survival marginal-slope fit result"
-                            .to_string(),
-                    });
-                }
-            };
-            payload_for_survival_marginal_slope(formula, dataset, fit_config, frailty, ms_result)?
-        }
-        FitRequest::GaussianLocationScale(ls_request) => {
-            let fit_result = fit_model(FitRequest::GaussianLocationScale(ls_request))?;
-            let ls_result = match fit_result {
-                FitResult::GaussianLocationScale(result) => result,
-                _ => {
-                    return Err(WorkflowError::SchemaMismatch {
-                        reason: "python binding expected the gaussian location-scale workflow to return a gaussian location-scale fit result"
-                            .to_string(),
-                    });
-                }
-            };
-            // Persist the response standardization factor and the σ floor the
-            // fit applied so prediction reconstructs the raw floor at
-            // `response_scale·sigma_floor`, keeping predictive σ
-            // response-scale-equivariant (#884). The fit already mapped the
-            // log-σ `exp(η)` term to raw units via the `+ln(response_scale)`
-            // intercept shift; only the additive floor still needs the factor at
-            // reconstruction time.
-            payload_for_gaussian_location_scale(formula, dataset, fit_config, ls_result)?
-        }
-        FitRequest::BinomialLocationScale(ls_request) => {
-            let link_kind = ls_request.spec.link_kind.clone();
-            let fit_result = fit_model(FitRequest::BinomialLocationScale(ls_request))?;
-            let ls_result = match fit_result {
-                FitResult::BinomialLocationScale(result) => result,
-                _ => {
-                    return Err(WorkflowError::SchemaMismatch {
-                        reason: "python binding expected the binomial location-scale workflow to return a binomial location-scale fit result"
-                            .to_string(),
-                    });
-                }
-            };
-            payload_for_binomial_location_scale(
-                formula,
-                dataset,
-                fit_config,
-                link_kind,
-                ls_result,
-            )?
-        }
-        FitRequest::SurvivalLocationScale(ls_request) => {
-            let fit_result = fit_model(FitRequest::SurvivalLocationScale(ls_request))?;
-            let ls_result = match fit_result {
-                FitResult::SurvivalLocationScale(result) => result,
-                _ => {
-                    return Err(WorkflowError::SchemaMismatch {
-                        reason: "python binding expected the survival location-scale workflow to return a survival location-scale fit result"
-                            .to_string(),
-                    });
-                }
-            };
-            payload_for_survival_location_scale(
-                formula,
-                dataset,
-                fit_config,
-                ls_result,
-                survival_time_basis,
-            )?
-        }
-        FitRequest::SurvivalTransformation(rp_request) => {
-            let fit_result = fit_model(FitRequest::SurvivalTransformation(rp_request))?;
-            let rp_result = match fit_result {
-                FitResult::SurvivalTransformation(result) => result,
-                _ => {
-                    return Err(WorkflowError::SchemaMismatch {
-                        reason: "python binding expected the survival transformation workflow to return a survival transformation fit result"
-                            .to_string(),
-                    });
-                }
-            };
-            payload_for_survival_transformation(formula, dataset, fit_config, rp_result)?
-        }
-        FitRequest::LatentSurvival(lat_request) => {
-            let frailty = lat_request.frailty.clone();
-            let fit_result = fit_model(FitRequest::LatentSurvival(lat_request))?;
-            let lat_result = match fit_result {
-                FitResult::LatentSurvival(result) => result,
-                _ => {
-                    return Err(WorkflowError::SchemaMismatch {
-                        reason: "python binding expected the latent survival workflow to return a latent survival fit result"
-                            .to_string(),
-                    });
-                }
-            };
-            payload_for_latent_survival(
-                formula,
-                dataset,
-                fit_config,
-                frailty,
-                lat_result,
-                survival_time_basis,
-            )?
-        }
-        FitRequest::LatentBinary(lat_request) => {
-            let frailty = lat_request.frailty.clone();
-            let fit_result = fit_model(FitRequest::LatentBinary(lat_request))?;
-            let lat_result = match fit_result {
-                FitResult::LatentBinary(result) => result,
-                _ => {
-                    return Err(WorkflowError::SchemaMismatch {
-                        reason: "python binding expected the latent binary workflow to return a latent binary fit result"
-                            .to_string(),
-                    });
-                }
-            };
-            payload_for_latent_binary(
-                formula,
-                dataset,
-                fit_config,
-                frailty,
-                lat_result,
-                survival_time_basis,
-            )?
-        }
-        FitRequest::DispersionLocationScale(ls_request) => {
-            // Genuine-dispersion location-scale family (#913): NB / Gamma / Beta
-            // / Tweedie mean families whose `noise_formula` models the
-            // overdispersion channel. Magic-detected upstream from a
-            // `noise_formula` on one of those families; the FFI freezes the mean
-            // and log-precision specs and persists them via the same shared
-            // location-scale assembler the CLI uses.
-            let kind = ls_request.spec.kind;
-            let fit_result = fit_model(FitRequest::DispersionLocationScale(ls_request))?;
-            let ls_result = match fit_result {
-                FitResult::DispersionLocationScale(result) => result,
-                _ => {
-                    return Err(WorkflowError::SchemaMismatch {
-                        reason: "python binding expected the dispersion location-scale workflow to return a dispersion location-scale fit result"
-                            .to_string(),
-                    });
-                }
-            };
-            payload_for_dispersion_location_scale(formula, dataset, fit_config, kind, ls_result)?
-        }
-    };
-    // A route whose outer driver never received the model's point fitted cold;
-    // that is not the warm start the caller asked for. One that received it says
-    // what it did in the model's notes, so a point it did not use is never silent.
-    if let Some(warm_start) = fit_config.warm_start.as_ref() {
-        match warm_start.recorded() {
-            None => return Err(warm_start_route_refused("this fit's route")),
-            // A point that was used is what the caller asked for; one that was
-            // not is a fit that differs from the request.
-            Some(gam_problem::custom_family::WarmStartOutcome::Resumed) => inference_notes.inform(
-                "warm_start_from: resumed from the model's certified point (same inputs)"
-                    .to_string(),
-            ),
-            Some(gam_problem::custom_family::WarmStartOutcome::JoinedMultistart) => inference_notes.inform(
-                "warm_start_from: the model's certified point joined the multistart as one \
-                 more seed (other inputs)"
-                    .to_string(),
-            ),
-            Some(gam_problem::custom_family::WarmStartOutcome::NotUsed(reason)) => inference_notes.advise(
-                format!("warm_start_from: the model's certified point was not used: {reason}"),
-            ),
-        }
-    }
-    record_input_fingerprint(
-        &mut payload,
-        crate::fit_orchestration::fit_input_fingerprint(
-            &formula_for_fingerprint,
-            dataset,
-            fit_config,
-        ),
-    );
-    payload.unidentified_scalar_terms = unidentified_scalar_terms;
-    apply_request_metadata(&mut payload, fit_config, inference_notes);
-    Ok(payload)
-}
-
-fn payload_for_transformation_normal(
+pub(crate) fn payload_for_transformation_normal(
     formula: String,
     dataset: &EncodedDataset,
     fit_config: &FitConfig,
@@ -1734,7 +1240,7 @@ fn payload_for_transformation_normal(
     )
 }
 
-fn payload_for_bernoulli_marginal_slope(
+pub(crate) fn payload_for_bernoulli_marginal_slope(
     formula: String,
     dataset: &EncodedDataset,
     fit_config: &FitConfig,
@@ -1805,19 +1311,15 @@ fn payload_for_bernoulli_marginal_slope(
     )
 }
 
-fn payload_for_survival_marginal_slope(
+pub(crate) fn payload_for_survival_marginal_slope(
     formula: String,
     dataset: &EncodedDataset,
     fit_config: &FitConfig,
     frailty: crate::survival::lognormal_kernel::FrailtySpec,
     ms_result: SurvivalMarginalSlopeFitResult,
+    time_basis: SavedSurvivalTimeBasis,
 ) -> Result<FittedModelPayload, String> {
-    use crate::survival::construction::{
-        build_survival_time_basis, parse_survival_likelihood_mode,
-        parse_survival_time_basis_config, resolve_survival_time_anchor_for_mode,
-        survival_likelihood_modename,
-    };
-    use ndarray::s;
+    use crate::survival::construction::{SurvivalLikelihoodMode, survival_likelihood_modename};
 
     let frozen_marginal = freeze_term_collection_from_design(
         &ms_result.marginalspec_resolved,
@@ -1842,65 +1344,10 @@ fn payload_for_survival_marginal_slope(
         .map_err(|err| format!("failed to re-parse survival marginal formula: {err}"))?;
     let (entryname, exitname, eventname) = parse_surv_response(&parsed.response)?
         .ok_or_else(|| "survival marginal-slope FFI requires Surv(...) response".to_string())?;
-    let col_map: HashMap<String, usize> = dataset
-        .headers
-        .iter()
-        .enumerate()
-        .map(|(i, h)| (h.clone(), i))
-        .collect();
-    // `entryname == None` is the right-censored shorthand `Surv(time, event)`:
-    // entry times are synthesized as zero, no column lookup required.
-    let entry_idx: Option<usize> = entryname
-        .as_deref()
-        .map(|name| {
-            col_map
-                .get(name)
-                .copied()
-                .ok_or_else(|| format!("entry column '{name}' not found"))
-        })
-        .transpose()?;
-    let exit_idx = *col_map
-        .get(&exitname)
-        .ok_or_else(|| format!("exit column '{exitname}' not found"))?;
-    let n = dataset.values.nrows();
-    let mut age_entry = Array1::<f64>::zeros(n);
-    let mut age_exit = Array1::<f64>::zeros(n);
-    for i in 0..n {
-        let entry_val = entry_idx.map_or(0.0, |idx| dataset.values[[i, idx]]);
-        let (t0, t1) = crate::survival::construction::normalize_survival_time_pair(
-            entry_val,
-            dataset.values[[i, exit_idx]],
-            i,
-        )?;
-        age_entry[i] = t0;
-        age_exit[i] = t1;
-    }
     // The request may leave baseline parameters to estimation. Replaying its
     // initial values here would save a different time chart from the one the
     // returned coefficients use; persist the certified fitted chart instead.
     let baseline_cfg = ms_result.baseline_config.clone();
-    let likelihood_mode = parse_survival_likelihood_mode(fit_config.resolved_survival_likelihood())?;
-    let time_cfg = if parsed.timewiggle.is_some() {
-        crate::survival::construction::SurvivalTimeBasisConfig::None
-    } else {
-        parse_survival_time_basis_config(
-            &fit_config.time_basis,
-            fit_config.time_degree,
-            fit_config.time_num_internal_knots,
-        )?
-    };
-    // Re-derivation, so it must ask the same question the fit asked (#2631).
-    let time_anchor = resolve_survival_time_anchor_for_mode(
-        likelihood_mode,
-        &age_entry,
-        &age_exit,
-    )?;
-    let time_build = build_survival_time_basis(
-        &age_entry,
-        &age_exit,
-        time_cfg,
-        Some(fit_config.time_num_internal_knots),
-    )?;
     let timewiggle = match (
         ms_result.time_wiggle_knots.as_ref(),
         ms_result.time_wiggle_degree,
@@ -1916,10 +1363,10 @@ fn payload_for_survival_marginal_slope(
                     "survival marginal-slope FFI fit is missing its time block".to_string()
                 })?
                 .beta;
-            let p_base = time_build.x_exit_time.ncols();
-            if beta_time.len() != p_base + ncols {
+            // A timewiggle replaces the base time basis, so it is the whole block.
+            if beta_time.len() != ncols {
                 return Err(format!(
-                    "survival marginal-slope FFI timewiggle width mismatch: time beta={}, base={p_base}, wiggle={ncols}",
+                    "survival marginal-slope timewiggle width mismatch: time beta={}, wiggle={ncols}",
                     beta_time.len(),
                 ));
             }
@@ -1934,7 +1381,7 @@ fn payload_for_survival_marginal_slope(
                     .timewiggle
                     .as_ref()
                     .map(|config| config.double_penalty),
-                beta: beta_time.slice(s![p_base..]).to_vec(),
+                beta: beta_time.to_vec(),
             })
         }
         _ => {
@@ -2005,11 +1452,6 @@ fn payload_for_survival_marginal_slope(
         }
     };
 
-    // Thin adapter over the shared core assembler. The FFI's source-specific
-    // work is re-deriving the survival response columns, baseline config, and
-    // time basis from the formula + FitConfig and freezing its term collections
-    // from their designs; the semantic payload is assembled by the same core
-    // path the CLI uses, so the two save routes produce identical contracts.
     let mut payload = assemble_survival_marginal_slope_payload(
         SurvivalMarginalSlopeInputs {
             formula,
@@ -2021,8 +1463,11 @@ fn payload_for_survival_marginal_slope(
             survival_event: eventname,
             survivalspec: "net".to_string(),
             baseline_cfg,
-            time_basis: SavedSurvivalTimeBasis::from_build(&time_build, time_anchor),
-            survival_likelihood_label: survival_likelihood_modename(likelihood_mode).to_string(),
+            time_basis,
+            survival_likelihood_label: survival_likelihood_modename(
+                SurvivalLikelihoodMode::MarginalSlope,
+            )
+            .to_string(),
             resolved_marginalspec: frozen_marginal,
             resolved_slopespec: frozen_slope,
             slope_time_basis: ms_result.slope_time_basis.clone(),
@@ -2115,7 +1560,7 @@ fn joint_latent_law_calibration_save_refusal(
     None
 }
 
-fn payload_for_survival_transformation(
+pub(crate) fn payload_for_survival_transformation(
     formula: String,
     dataset: &EncodedDataset,
     fit_config: &FitConfig,
@@ -2223,7 +1668,7 @@ pub fn payload_for_gaussian_location_scale(
 /// Saved payload of a joint multi-level expectile fit: the Gaussian
 /// location-scale payload of its `μ`/`σ` surfaces, tagged with the joint
 /// estimator that turns them into one non-crossing curve per level.
-fn payload_for_joint_expectile(
+pub(crate) fn payload_for_joint_expectile(
     formula: String,
     dataset: &EncodedDataset,
     fit_config: &FitConfig,
@@ -2266,7 +1711,7 @@ fn location_scale_wiggle_from_parts(
     }
 }
 
-fn payload_for_binomial_location_scale(
+pub(crate) fn payload_for_binomial_location_scale(
     formula: String,
     dataset: &EncodedDataset,
     fit_config: &FitConfig,
@@ -2320,16 +1765,16 @@ fn payload_for_binomial_location_scale(
 /// the overdispersion channel. Mirrors the CLI dispersion save path
 /// (`assemble_location_scale_payload` + `LocationScaleResponse::Dispersion`),
 /// deriving the persisted likelihood and mean base-link from the single
-/// source of truth on [`DispersionFamilyKind`]. The log-precision block
+/// source of truth on [`DispersionFamilyKind`](crate::gamlss::DispersionFamilyKind). The log-precision block
 /// coefficients are the fit's `BlockRole::Scale` block; there is no
 /// link-wiggle and no response standardization for these families.
-fn payload_for_dispersion_location_scale(
+pub(crate) fn payload_for_dispersion_location_scale(
     formula: String,
     dataset: &EncodedDataset,
     fit_config: &FitConfig,
-    kind: DispersionFamilyKind,
     ls_result: DispersionLocationScaleFitResult,
 ) -> Result<FittedModelPayload, String> {
+    let kind = ls_result.kind;
     let frozen_meanspec = freeze_term_collection_from_design(
         &ls_result.fit.meanspec_resolved,
         &ls_result.fit.mean_design,
@@ -2372,7 +1817,7 @@ fn payload_for_dispersion_location_scale(
     )
 }
 
-fn payload_for_survival_location_scale(
+pub(crate) fn payload_for_survival_location_scale(
     formula: String,
     dataset: &EncodedDataset,
     fit_config: &FitConfig,
@@ -2473,7 +1918,7 @@ fn payload_for_survival_location_scale(
     )
 }
 
-fn payload_for_latent_survival(
+pub(crate) fn payload_for_latent_survival(
     formula: String,
     dataset: &EncodedDataset,
     fit_config: &FitConfig,
@@ -2496,7 +1941,7 @@ fn payload_for_latent_survival(
     )
 }
 
-fn payload_for_latent_binary(
+pub(crate) fn payload_for_latent_binary(
     formula: String,
     dataset: &EncodedDataset,
     fit_config: &FitConfig,
@@ -2693,7 +2138,7 @@ mod joint_latent_law_save_tests {
 #[cfg(test)]
 mod standard_payload_penalty_topology_tests {
     use super::*;
-    use crate::fit_orchestration::fit_from_formula;
+    use crate::fit_orchestration::{FitResult, fit_from_formula};
     use csv::StringRecord;
     use gam_data::encode_recordswith_inferred_schema;
 
@@ -2883,6 +2328,7 @@ mod standard_payload_penalty_topology_tests {
 #[cfg(test)]
 mod latent_saved_baseline_tests {
     use super::*;
+    use crate::fit_orchestration::{FitRequest, FitResult, fit_model, materialize};
     use crate::inference::model::FittedModel;
     use crate::survival::lognormal_kernel::{
         FrailtyScale, FrailtySpec, HazardLoading,

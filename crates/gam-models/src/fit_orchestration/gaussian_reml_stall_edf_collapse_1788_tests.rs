@@ -26,17 +26,13 @@
 //! this crate fits (SPEC: "do not paper over solver issues"), not a case to
 //! step over.
 //!
-//! The top-level `gam` crate cannot build in this environment (a `build.rs`
-//! author tripwire), so the issue's `fit_from_formula` path is exercised here in
-//! `gam-models`, which builds standalone.
-//!
 //! The single declaration of this module in `fit_orchestration.rs` is
 //! `#[cfg(test)] mod ...;`, so this file is test-only. Declaring that
 //! scope here with an inner attribute makes it a claim the compiler
 //! enforces rather than a claim in a filename.
 #![cfg(test)]
 
-use super::entry::fit_from_formula;
+use super::fit_from_formula;
 use super::request::{FitConfig, FitResult, StandardFitResult};
 use csv::StringRecord;
 use gam_data::encode_recordswith_inferred_schema;
@@ -125,7 +121,7 @@ fn fit_three_smooth(n: usize, seed: u64, noise_sd: f64) -> Result<StallProbe, St
         family: Some("gaussian".to_string()),
         ..FitConfig::default()
     };
-    let result = fit_from_formula("y ~ smooth(x1) + smooth(x2) + smooth(x3)", &ds, &cfg)
+    let result = fit_from_formula("y ~ s(x1) + s(x2) + s(x3)", &ds, &cfg)
         .map_err(|e| e.to_string())?;
     let StandardFitResult {
         fit, resolvedspec, ..

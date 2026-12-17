@@ -48,7 +48,7 @@ fn sparse_gaussian_bundle_matches_diagonal_and_dense_references() {
     with_sparse_fixture(|state, y| {
         let rho = array![0.0];
         let sparse = state
-            .prepare_eval_bundlewithkey(&rho, None)
+            .prepare_eval_bundlewithkey(&rho, None, BundleRows::Observed)
             .expect("sparse bundle");
         assert!(matches!(
             sparse.geometry.geometry,
@@ -83,7 +83,7 @@ fn sparse_hessian_refusal_is_not_replaced_by_dense_bundle() {
     with_sparse_fixture(|state, _| {
         let rho = array![0.0];
         let good = state
-            .prepare_eval_bundlewithkey(&rho, None)
+            .prepare_eval_bundlewithkey(&rho, None, BundleRows::Observed)
             .expect("valid sparse mode");
         let mut corrupt = good.pirls_result.as_ref().clone();
         // Inject a concrete row-geometry failure after a certified inner solve.
@@ -98,7 +98,7 @@ fn sparse_hessian_refusal_is_not_replaced_by_dense_bundle() {
             .write()
             .expect("cache")
             .insert_with_provenance(key, Arc::new(corrupt), None);
-        match state.prepare_eval_bundlewithkey(&rho, None) {
+        match state.prepare_eval_bundlewithkey(&rho, None, BundleRows::Observed) {
             Err(EstimationError::PirlsRowGeometryUnrepresentable {
                 row,
                 quantity,
@@ -167,7 +167,7 @@ fn transformed_pirls_frame_reroutes_without_a_second_inner_solve() {
     with_sparse_fixture(|state, _| {
         let rho = array![0.0];
         let good = state
-            .prepare_eval_bundlewithkey(&rho, None)
+            .prepare_eval_bundlewithkey(&rho, None, BundleRows::Observed)
             .expect("valid sparse mode");
         let mut transformed = good.pirls_result.as_ref().clone();
         // This ridge fixture's transformation is identity, so its coefficient
@@ -183,7 +183,7 @@ fn transformed_pirls_frame_reroutes_without_a_second_inner_solve() {
             .insert_with_provenance(key, Arc::new(transformed), None);
         state.last_inner_iters.store(usize::MAX, Ordering::Relaxed);
         let rerouted = state
-            .prepare_eval_bundlewithkey(&rho, None)
+            .prepare_eval_bundlewithkey(&rho, None, BundleRows::Observed)
             .expect("coordinate rerouting");
         assert!(matches!(
             rerouted.geometry.geometry,

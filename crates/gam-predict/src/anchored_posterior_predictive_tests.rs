@@ -12,16 +12,15 @@
 //!
 //! The reference here is Monte Carlo over the FULL coefficient posterior:
 //! 10⁵ draws of `θ`, each mapped through the production `final_eta_from_theta`
-//! (which re-solves the anchor per draw). Every named integration is measured
-//! against it on a fitted synthetic model at several contexts and latent
-//! scores; only the exact one is required to agree within the Monte Carlo
-//! resolution, the others are reported.
+//! (which re-solves the anchor per draw). The published point must agree with it
+//! within the Monte Carlo resolution on a fitted synthetic model at several
+//! contexts and latent scores, where the linearised shortcut does not.
 
-use crate::bernoulli_marginal_slope::{
-    AnchoredPosteriorIntegration, bernoulli_marginal_slope_posterior_mean,
-};
 use crate::test_support::init_parallelism;
-use crate::{FittedModelPredictExt, PosteriorMeanOptions, PredictInput, PredictableModel};
+use crate::{
+    BandRequest, FittedModelPredictExt, InferenceCovarianceMode, PosteriorPrediction, PredictInput,
+    RowTerms, with_posterior,
+};
 use gam_data::encode_recordswith_inferred_schema;
 use gam_linalg::faer_ndarray::FaerEigh;
 use gam_linalg::utils::splitmix64;
@@ -278,23 +277,27 @@ fn kernels_agree_with_the_production_kernel(
     }
 }
 
-const METHODS: [(AnchoredPosteriorIntegration, &str); 4] = [
-    (AnchoredPosteriorIntegration::PlugIn, "plug-in"),
-    (
-        AnchoredPosteriorIntegration::FrozenAnchorGaussian,
-        "frozen-anchor",
-    ),
-    (
-        AnchoredPosteriorIntegration::LinearisedAnchorGaussian,
-        "linearised",
-    ),
-    (AnchoredPosteriorIntegration::ExactAnchor, "exact"),
-];
+/// The largest distance from the Monte Carlo reference over the rows.
+struct Distance {
+    linearised: f64,
+    published: f64,
+}
 
-/// Runs every named integration on `(predictor, fit)` against the Monte Carlo
-/// reference, prints the per-row table and the max |Δp| per method, and
-/// requires the exact integration to sit inside the Monte Carlo resolution at
-/// every row. Returns the max |Δp| per method in `METHODS` order.
+fn published(
+    predictor: &BernoulliMarginalSlopePredictor,
+    input: &PredictInput,
+    fit: &UnifiedFitResult,
+    bands: Option<&BandRequest>,
+) -> PosteriorPrediction {
+    with_posterior(predictor, fit, bands, |posterior| {
+        posterior.predict(input, RowTerms::default())
+    })
+    .and_then(|prediction| prediction)
+    .expect("a posterior prediction")
+}
+
+/// Requires the published point to sit inside the Monte Carlo resolution at every row, and measures
+/// how far the shortcut `Φ(η̂/√(1 + gᵀVg))` sits from the same reference.
 fn measure(
     label: &str,
     predictor: &BernoulliMarginalSlopePredictor,
@@ -303,60 +306,40 @@ fn measure(
     cells: &[(f64, f64)],
     seed: u64,
     draw_kernel: DrawKernel,
-) -> [f64; 4] {
+) -> Distance {
     let covariance = fit
         .beta_covariance()
         .expect("marginal-slope fit carries a conditional covariance");
     kernels_agree_with_the_production_kernel(label, predictor, input);
     let reference =
         monte_carlo_reference(predictor, input, covariance, MC_DRAWS, seed, draw_kernel);
-    let estimates: Vec<Array1<f64>> = METHODS
-        .iter()
-        .map(|(integration, name)| {
-            bernoulli_marginal_slope_posterior_mean(predictor, input, fit, *integration)
-                .unwrap_or_else(|e| panic!("[{label}] {name} integration: {e}"))
-        })
-        .collect();
-    eprintln!(
-        "[{label}] {:>6} {:>5} | {:>9} {:>8} | {:>10} {:>10} {:>10} {:>10}",
-        "x", "z", "mc", "mc_se", "plug-in", "frozen", "linear", "exact"
-    );
-    let mut max_abs = [0.0_f64; 4];
-    let mut max_se = 0.0_f64;
+    let bands = BandRequest {
+        level: 0.95,
+        covariance: InferenceCovarianceMode::Conditional,
+        observation: false,
+    };
+    let published = published(predictor, input, fit, Some(&bands));
+    let eta_error = &published.credible.as_ref().expect("a band").eta_standard_error;
+    let mut distance = Distance {
+        linearised: 0.0,
+        published: 0.0,
+    };
     for (row, &(x, z)) in cells.iter().enumerate() {
-        let deltas: Vec<f64> = estimates
-            .iter()
-            .map(|estimate| estimate[row] - reference.mean[row])
-            .collect();
-        eprintln!(
-            "[{label}] {x:>6.2} {z:>5.1} | {:>9.5} {:>8.1e} | {:>+10.2e} {:>+10.2e} {:>+10.2e} {:>+10.2e}",
-            reference.mean[row],
-            reference.standard_error[row],
-            deltas[0],
-            deltas[1],
-            deltas[2],
-            deltas[3],
-        );
-        for (slot, delta) in deltas.iter().enumerate() {
-            max_abs[slot] = max_abs[slot].max(delta.abs());
-        }
-        max_se = max_se.max(reference.standard_error[row]);
-        // The exact integration and the Monte Carlo reference estimate the same
-        // integral; 4 standard errors is the widest gap sampling alone explains.
+        let (eta, eta_se) = (published.eta[row], eta_error[row]);
+        let linearised = normal_cdf(eta / (1.0 + eta_se * eta_se).sqrt());
+        let gap = (published.mean[row] - reference.mean[row]).abs();
+        distance.linearised = distance.linearised.max((linearised - reference.mean[row]).abs());
+        distance.published = distance.published.max(gap);
+        // Both estimate the same integral; 4 standard errors is the widest gap
+        // sampling alone explains.
         let tolerance = 4.0 * reference.standard_error[row] + 1e-6;
         assert!(
-            deltas[3].abs() <= tolerance,
-            "[{label}] exact anchored integration at x={x}, z={z} is {:+.3e} from the Monte Carlo \
-             reference (tolerance {tolerance:.2e})",
-            deltas[3]
+            gap <= tolerance,
+            "[{label}] the published point at x={x}, z={z} is {gap:.3e} from the Monte Carlo \
+             reference (tolerance {tolerance:.2e})"
         );
     }
-    eprintln!(
-        "[{label}] max|Δp| vs MC ({MC_DRAWS} draws, max MC se {max_se:.1e}): plug-in {:.2e}, \
-         frozen-anchor {:.2e}, linearised {:.2e}, exact {:.2e}",
-        max_abs[0], max_abs[1], max_abs[2], max_abs[3]
-    );
-    max_abs
+    distance
 }
 
 /// A declared empirical latent law that is NOT standard normal: a 41-node
@@ -393,7 +376,7 @@ fn anchored_posterior_predictive_matches_monte_carlo_over_the_coefficient_poster
     let input = predict_input_for(&model, &data, &col_map);
 
     // 1. Fitted covariance, rigid law: the production configuration.
-    let fitted = measure(
+    measure(
         "rigid/fitted-V",
         &predictor,
         &input,
@@ -408,14 +391,10 @@ fn anchored_posterior_predictive_matches_monte_carlo_over_the_coefficient_poster
     //    is where a linearised anchor separates from the exact one.
     let mut wide_fit = fit.clone();
     let wide_cov = fit.beta_covariance().expect("covariance").mapv(|v| 9.0 * v);
-    wide_fit.covariance_conditional = Some(wide_cov.clone());
-    let mut wide_predictor = model
-        .bernoulli_marginal_slope_predictor()
-        .expect("fitted marginal-slope predictor");
-    wide_predictor.covariance = Some(wide_cov);
+    wide_fit.covariance_conditional = Some(wide_cov);
     let wide = measure(
         "rigid/9×V",
-        &wide_predictor,
+        &predictor,
         &input,
         &wide_fit,
         &cells,
@@ -431,7 +410,6 @@ fn anchored_posterior_predictive_matches_monte_carlo_over_the_coefficient_poster
     empirical_predictor.latent_measure = LatentMeasureKind::GlobalEmpirical {
         grid: heavy_tailed_grid(),
     };
-    empirical_predictor.covariance = wide_fit.covariance_conditional.clone();
     let empirical = measure(
         "empirical/9×V",
         &empirical_predictor,
@@ -442,45 +420,18 @@ fn anchored_posterior_predictive_matches_monte_carlo_over_the_coefficient_poster
         DrawKernel::AnchoredKernels,
     );
 
-    // The pass the surfaces publish is the exact integration.
-    let published = predictor
-        .predict_posterior_mean(&input, &fit, &PosteriorMeanOptions::point_only())
-        .expect("posterior-mean pass");
-    let exact = bernoulli_marginal_slope_posterior_mean(
-        &predictor,
-        &input,
-        &fit,
-        AnchoredPosteriorIntegration::ExactAnchor,
-    )
-    .expect("exact integration");
-    for row in 0..cells.len() {
-        assert_eq!(
-            published.mean[row].to_bits(),
-            exact[row].to_bits(),
-            "the posterior-mean pass publishes the exact anchored integration at row {row}"
-        );
-    }
-    assert_eq!(
-        AnchoredPosteriorIntegration::default_for(&predictor),
-        AnchoredPosteriorIntegration::ExactAnchor
-    );
-
     // Under the inflated covariance the linearised anchor must be visibly
-    // wrong where the exact one is not: otherwise this test would not
+    // wrong where the published point is not: otherwise this test would not
     // distinguish the two and could not catch a regression to the shortcut.
-    for (label, max_abs) in [("rigid/9×V", wide), ("empirical/9×V", empirical)] {
+    for (label, distance) in [("rigid/9×V", wide), ("empirical/9×V", empirical)] {
         assert!(
-            max_abs[2] > 4.0 * max_abs[3] && max_abs[2] > 2e-3,
+            distance.linearised > 4.0 * distance.published && distance.linearised > 2e-3,
             "[{label}] the linearised-anchor shortcut (max|Δp| {:.2e}) is not separated from \
-             the exact integration (max|Δp| {:.2e}) at this posterior spread",
-            max_abs[2],
-            max_abs[3]
+             the published point (max|Δp| {:.2e}) at this posterior spread",
+            distance.linearised,
+            distance.published
         );
     }
-    eprintln!(
-        "[rigid/fitted-V] linearised max|Δp| {:.2e} vs exact {:.2e}",
-        fitted[2], fitted[3]
-    );
 }
 
 /// The published posterior mean at every prediction row, the score column
@@ -493,14 +444,7 @@ fn published_mean_at(
 ) -> Array1<f64> {
     let (mut data, col_map, _) = prediction_frame();
     data.column_mut(col_map["z"]).mapv_inplace(|z| z + shift);
-    predictor
-        .predict_posterior_mean(
-            &predict_input_for(model, &data, &col_map),
-            fit,
-            &PosteriorMeanOptions::point_only(),
-        )
-        .expect("posterior-mean pass")
-        .mean
+    published(predictor, &predict_input_for(model, &data, &col_map), fit, None).mean
 }
 
 /// Five-point central difference of the published posterior mean in the score
@@ -529,7 +473,7 @@ fn the_posterior_mean_pass_reports_its_own_score_derivative() {
         .expect("fitted model carries its fit result");
     let mut wide_fit = fit.clone();
     let wide_cov = fit.beta_covariance().expect("covariance").mapv(|v| 9.0 * v);
-    wide_fit.covariance_conditional = Some(wide_cov.clone());
+    wide_fit.covariance_conditional = Some(wide_cov);
     let rigid = model
         .bernoulli_marginal_slope_predictor()
         .expect("fitted marginal-slope predictor");
@@ -539,7 +483,6 @@ fn the_posterior_mean_pass_reports_its_own_score_derivative() {
     empirical.latent_measure = LatentMeasureKind::GlobalEmpirical {
         grid: heavy_tailed_grid(),
     };
-    empirical.covariance = Some(wide_cov);
 
     let (data, col_map, cells) = prediction_frame();
     let input = predict_input_for(&model, &data, &col_map);
@@ -550,9 +493,7 @@ fn the_posterior_mean_pass_reports_its_own_score_derivative() {
         ("rigid/fitted-V", &rigid, &fit),
         ("empirical/9×V", &empirical, &wide_fit),
     ] {
-        let published = predictor
-            .predict_posterior_mean(&input, fit, &PosteriorMeanOptions::point_only())
-            .expect("posterior-mean pass");
+        let published = published(predictor, &input, fit, None);
         let derivative = published
             .score_derivative
             .expect("an untransformed score is differentiable");

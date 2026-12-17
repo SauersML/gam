@@ -506,10 +506,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
     let link_function = config.link_function();
 
-    use gam_terms::construction::{
-        EngineDims, stable_reparameterization_engine_canonical,
-        stable_reparameterization_original_frame,
-    };
+    use gam_terms::construction::{PenaltyFrame, stable_reparameterization};
 
     let x_original: DesignMatrix = x.into();
     // Auto-detect sparse structure in dense designs so the sparse-native path
@@ -568,16 +565,17 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
     // result, so `H = XᵀWX + S` and the penalty's log-determinant belong to one penalty. The
     // sparse solve stays in the design's coordinates (`qs = I`), and its penalty is decomposed
     // block by block: a random effect with thousands of levels never meets a p×p factorization.
-    let reparameterize = if use_sparse_native {
-        stable_reparameterization_original_frame
+    let frame = if use_sparse_native {
+        PenaltyFrame::Original
     } else {
-        stable_reparameterization_engine_canonical
+        PenaltyFrame::Transformed
     };
-    let reparam = reparameterize(
+    let reparam = stable_reparameterization(
         penalty.canonical_penalties,
         lambdas_slice,
-        EngineDims::new(penalty.p, penalty.canonical_penalties.len()),
+        penalty.p,
         penalty.reparam_invariant,
+        frame,
     )?;
     let transform_active =
         (!use_sparse_native).then(|| WorkingReparamTransform(Arc::new(reparam.qs.clone())));
@@ -648,24 +646,18 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         let penalized_hessian = pls_result.penalized_hessian;
         let edf = pls_result.edf;
 
-        // eta = offset + X Qs beta (composed, no materialization) unless a
-        // design-moving ψ tensor cache explicitly says the surface rows are a
-        // stale reference. In that lane the Gaussian objective and gradient are
-        // fully determined by (G, r, y'Wy), so applying `x_original` would both
-        // reintroduce per-trial row work and evaluate the wrong ψ.
+        // eta = offset + X Qs beta (composed, no materialization). A pure-rho
+        // criterion evaluation skips it: the Gaussian objective and gradient are
+        // fully determined by (G, r, y'Wy).
         let qbeta = transform_active
             .as_ref()
             .map(|transform| transform.apply(beta_transformed.as_ref()))
             .unwrap_or_else(|| beta_transformed.as_ref().clone());
-        let sufficient_only_row_cache = cache_for_solve.filter(|cache| {
-            cache.row_prediction_is_stale || cost_only_gaussian_rows.is_some()
-        });
+        let sufficient_statistics = cache_for_solve.zip(cost_only_gaussian_rows);
 
-        // #1868: all length-`n` row arrays of the zero-iteration synthesis,
-        // collected in one place so the skip path can SHARE them O(1) from the
-        // once-built frozen bundle (zero row touches) while the exact path builds
-        // them owned and moves them into the shared `ArcArray1` representation
-        // via `.into_shared()` (O(1), no element copy).
+        // The length-`n` row arrays of the zero-iteration synthesis, in one
+        // place so the criterion-only path can share them O(1) while the exact
+        // path builds them owned and moves them into the shared representation.
         struct ZeroIterRows {
             final_offset: ArcArray1<f64>,
             final_eta: ArcArray1<f64>,
@@ -677,10 +669,8 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             solve_d3mu_deta3: ArcArray1<f64>,
             solve_c_array: ArcArray1<f64>,
             solve_d_array: ArcArray1<f64>,
-            /// Working-state η. Empty on the skip path (the stale rows are never
-            /// read on the n-free κ criterion path, so it is not materialised —
-            /// keeping the callback O(1)); the freshly-realised η on the exact
-            /// path.
+            /// Working-state η. Empty on the criterion-only path, which never
+            /// reads it; the freshly realised η on the exact path.
             working_eta: LinearPredictor,
             gradient_data: Array1<f64>,
             /// The data score's operands `XᵀWη` and `XᵀWz` in the active basis,
@@ -700,14 +690,10 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
                 .map(|transform| transform.apply_transpose(&v))
                 .unwrap_or(v)
         };
-        let rows = if let Some(cache) = sufficient_only_row_cache {
-            // #1868 FAST PATH: the criterion, gradient and inner solve are served
-            // entirely from k-space Gram sufficient statistics; the length-`n`
-            // row arrays are trial-invariant placeholders (η≡μ≡offset, z≡y,
-            // w≡priorweights, constant Gaussian working-weight derivatives). When
-            // the producer attached the once-built frozen bundle we clone its
-            // `ArcArray1` handles (O(1), zero element touches) instead of
-            // re-materialising ~16·n elements per κ callback — the #1868 fix.
+        let rows = if let Some((cache, bundle)) = sufficient_statistics {
+            // The criterion, gradient and inner solve are served from the Gram
+            // sufficient statistics; the row arrays are trial-invariant
+            // placeholders shared from the once-built bundle.
             let (grad_orig, weighted_rss) = cache.score_and_weighted_rss(&qbeta);
             let score_operands = [
                 to_active_basis(&grad_orig + &cache.xtwy_orig),
@@ -729,74 +715,26 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             // statistic.
             let deviance = weighted_rss;
 
-            if let Some(bundle) = cost_only_gaussian_rows.or(cache.frozen_rows.as_ref()) {
-                // Zero length-`n` touches: every row array is an O(1) Arc clone
-                // of the shared frozen bundle (η≡μ≡offset via `bundle.eta`).
-                ZeroIterRows {
-                    final_offset: bundle.eta.clone(),
-                    final_eta: bundle.eta.clone(),
-                    finalmu: bundle.eta.clone(),
-                    finalz: bundle.z.clone(),
-                    finalweights: bundle.weights.clone(),
-                    solve_dmu_deta: bundle.solve_dmu_deta.clone(),
-                    solve_d2mu_deta2: bundle.solve_d2mu_deta2.clone(),
-                    solve_d3mu_deta3: bundle.solve_d3mu_deta3.clone(),
-                    solve_c_array: bundle.solve_c_array.clone(),
-                    solve_d_array: bundle.solve_d_array.clone(),
-                    working_eta: LinearPredictor::new(Array1::zeros(0)),
-                    gradient_data,
-                    score_operands,
-                    deviance,
-                    log_likelihood: bundle.log_likelihood,
-                    max_abs_eta: bundle.max_abs_eta,
-                }
-            } else {
-                // No bundle attached (producer could not build it): fall back to
-                // the correct-but-O(n) re-materialisation so the fit is never
-                // wrong.
-                let final_eta = offset.to_owned();
-                let priorweights_owned = priorweights.to_owned();
-                let (c, d, dmu_deta, d2mu_deta2, d3mu_deta3) =
-                    computeworkingweight_derivatives_from_eta(
-                        &config.likelihood,
-                        &config.link_kind,
-                        y,
-                        &final_eta,
-                        priorweights_owned.view(),
-                    )?;
-                let log_likelihood = pirls_data_log_kernel_from_eta(
-                    y,
-                    &final_eta,
-                    likelihood,
-                    &config.link_kind,
-                    priorweights,
-                    deviance,
-                )?;
-                let max_abs_eta = inf_norm(final_eta.iter().copied());
-                let final_eta = final_eta.into_shared();
-                ZeroIterRows {
-                    final_offset: final_eta.clone(),
-                    finalmu: final_eta.clone(),
-                    final_eta,
-                    finalz: y.to_owned().into_shared(),
-                    finalweights: priorweights_owned.into_shared(),
-                    solve_dmu_deta: dmu_deta.into_shared(),
-                    solve_d2mu_deta2: d2mu_deta2.into_shared(),
-                    solve_d3mu_deta3: d3mu_deta3.into_shared(),
-                    solve_c_array: c.into_shared(),
-                    solve_d_array: d.into_shared(),
-                    working_eta: LinearPredictor::new(Array1::zeros(0)),
-                    gradient_data,
-                    score_operands,
-                    deviance,
-                    log_likelihood,
-                    max_abs_eta,
-                }
+            ZeroIterRows {
+                final_offset: bundle.eta.clone(),
+                final_eta: bundle.eta.clone(),
+                finalmu: bundle.eta.clone(),
+                finalz: bundle.z.clone(),
+                finalweights: bundle.weights.clone(),
+                solve_dmu_deta: bundle.solve_dmu_deta.clone(),
+                solve_d2mu_deta2: bundle.solve_d2mu_deta2.clone(),
+                solve_d3mu_deta3: bundle.solve_d3mu_deta3.clone(),
+                solve_c_array: bundle.solve_c_array.clone(),
+                solve_d_array: bundle.solve_d_array.clone(),
+                working_eta: LinearPredictor::new(Array1::zeros(0)),
+                gradient_data,
+                score_operands,
+                deviance,
+                log_likelihood: bundle.log_likelihood,
+                max_abs_eta: bundle.max_abs_eta,
             }
         } else {
-            // EXACT path: rows are freshly realised from the (non-stale) design.
-            // Legitimately O(n) — this is the one-off final assembly / a
-            // non-tensor trial, not a per-callback n-free skip.
+            // Exact path: rows are freshly realised from the design.
             let priorweights_owned = priorweights.to_owned();
             let mut final_eta = x_original.apply(&qbeta);
             final_eta += &offset;
@@ -965,7 +903,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             solve_c_array,
             solve_c_nontrivial: false,
             solve_d_array,
-            derivatives_unsupported: false,
             status: PirlsStatus::Converged,
             iteration: 1,
             max_abs_eta,
@@ -1030,7 +967,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         .map(|beta| beta.to_owned())
         .unwrap_or_else(|| {
             Coefficients::new(start_coefficients(
-                penalty.p,
+                &x_original,
                 &config.likelihood.spec.response,
                 &config.link_kind,
                 y,
@@ -1247,7 +1184,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         solve_c_nontrivial: final_c.iter().any(|&value| value != 0.0),
         solve_c_array: final_c.into_shared(),
         solve_d_array: final_d.into_shared(),
-        derivatives_unsupported: false,
         status: working_summary.status,
         iteration: working_summary.iterations,
         max_abs_eta: working_summary.max_abs_eta,

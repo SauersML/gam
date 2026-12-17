@@ -7,25 +7,13 @@ use super::{
     AUTO_Z_NORMAL_SCREEN_ALPHA, LatentNormalAdequacy, LatentZPolicy, latent_z_normal_adequacy,
 };
 use crate::probability::normal_two_sided_probability;
+use gam_test_support::rng::TestRng;
 use ndarray::Array1;
 
-fn next_unit(state: &mut u64) -> f64 {
-    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    let mut x = *state;
-    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    x ^= x >> 31;
-    ((x >> 11) as f64 + 0.5) / (1u64 << 53) as f64
-}
-
-/// `n` exact standard-normal draws (Box-Muller), mapped through `plant`.
+/// `n` exact standard-normal draws, mapped through `plant`.
 fn scores(n: usize, seed: u64, plant: impl Fn(f64) -> f64) -> Array1<f64> {
-    let mut state = seed;
-    Array1::from_iter((0..n).map(|_| {
-        let radius = (-2.0 * next_unit(&mut state).ln()).sqrt();
-        let angle = std::f64::consts::TAU * next_unit(&mut state);
-        plant(radius * angle.cos())
-    }))
+    let mut rng = TestRng::new(seed);
+    Array1::from_iter((0..n).map(|_| plant(rng.normal())))
 }
 
 fn screen(z: &Array1<f64>) -> LatentNormalAdequacy {

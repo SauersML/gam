@@ -1,7 +1,7 @@
 //! gam#2747: the span-preserving parametric orthogonalization, end to end
 //! through `build_term_collection_design`.
 //!
-//! `apply_global_smooth_identifiability` exists to enforce one invariant — the
+//! `place_smooth_terms` exists to enforce one invariant — the
 //! realized smooth block is orthogonal to `[intercept | owned linear axes |
 //! owner smooths]` — and it enforced it by DELETING one coefficient direction
 //! per constraint direction. `76a520c45` established that the deletion is
@@ -78,12 +78,10 @@ fn curvature_term(name: &str) -> SmoothTermSpec {
                 kappa_fixed: true,
                 length_scale: 1.0,
                 length_scale_fixed: true,
-                double_penalty: false,
                 identifiability: ConstantCurvatureIdentifiability::CenterSumToZero,
             },
         },
         shape: ShapeConstraint::None.into(),
-        joint_null_rotation: None,
         frozen_parametric_residualization: None,
     }
 }
@@ -107,7 +105,6 @@ fn owner_spline_term(name: &str) -> SmoothTermSpec {
             },
         },
         shape: ShapeConstraint::None.into(),
-        joint_null_rotation: None,
         frozen_parametric_residualization: None,
     }
 }
@@ -115,9 +112,7 @@ fn owner_spline_term(name: &str) -> SmoothTermSpec {
 fn linear_term(name: &str, col: usize) -> LinearTermSpec {
     LinearTermSpec {
         name: name.to_string(),
-        feature_col: col,
         feature_cols: vec![col],
-        categorical_levels: Vec::new(),
         double_penalty: false,
         coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
         coefficient_min: None,
@@ -201,15 +196,13 @@ fn a_kernel_smooth_is_orthogonal_to_the_intercept_and_keeps_its_width_2747() {
 
     // The premise: this basis really does NOT contain the constant, so the test
     // is about the configuration it was written for and not a vacuous one.
-    let contained = gam_terms::basis::contained_constraint_directions(
-        &gam_linalg::matrix::DesignMatrix::from(block.clone()),
-        intercept.view(),
-        None,
-    )
-    .expect("containment test runs");
-    assert_eq!(
-        contained.ncols(),
-        0,
+    let contained =
+        gam_terms::basis::FixedRowSpaceProjector::from_constraint_block(intercept.view())
+            .expect("projector")
+            .is_spanned_by(&gam_linalg::matrix::DesignMatrix::from(block.clone()))
+            .expect("containment test runs");
+    assert!(
+        !contained,
         "premise: the realized kernel span must NOT contain the constant, or the \
          deletion would be free here and this test would be measuring nothing"
     );
@@ -490,14 +483,12 @@ fn an_unfrozen_matern_smooth_is_orthogonalized_at_no_cost_2747() {
                 length_scale: MaternLengthScale::fixed(1.0),
                 nu: MaternNu::ThreeHalves,
                 include_intercept: false,
-                double_penalty: false,
                 identifiability: MaternIdentifiability::CenterSumToZero,
                 aniso_log_scales: None,
             },
             input_scale: None,
         },
         shape: ShapeConstraint::None.into(),
-        joint_null_rotation: None,
         frozen_parametric_residualization: None,
     };
     let spec = TermCollectionSpec {
@@ -510,15 +501,13 @@ fn an_unfrozen_matern_smooth_is_orthogonalized_at_no_cost_2747() {
     let block = block_of(&design, "matern");
     let intercept = Array2::<f64>::ones((data.nrows(), 1));
 
-    let contained = gam_terms::basis::contained_constraint_directions(
-        &gam_linalg::matrix::DesignMatrix::from(block.clone()),
-        intercept.view(),
-        None,
-    )
-    .expect("containment test runs");
-    assert_eq!(
-        contained.ncols(),
-        0,
+    let contained =
+        gam_terms::basis::FixedRowSpaceProjector::from_constraint_block(intercept.view())
+            .expect("projector")
+            .is_spanned_by(&gam_linalg::matrix::DesignMatrix::from(block.clone()))
+            .expect("containment test runs");
+    assert!(
+        !contained,
         "premise: the realized Matern span must NOT contain the constant"
     );
     let cross = relative_cross(&block, &intercept);

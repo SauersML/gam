@@ -15,7 +15,7 @@ use gam_models::fit_orchestration::FitConfig;
 use gam_models::inference::model::FittedModel;
 use gam_models::inference::model_payload_builders::fit_formula_to_payload;
 use gam_models::survival::{
-    SurvivalPredictEstimand, SurvivalPredictRequest, SurvivalPredictionCovarianceMode,
+    SurvivalPredictEstimand, SurvivalPredictRequest, InferenceCovarianceMode,
     predict_survival,
 };
 use ndarray::Array1;
@@ -84,7 +84,7 @@ fn predicted_log_likelihood(model: &FittedModel, data: &EncodedDataset) -> f64 {
             with_uncertainty: false,
             estimand: SurvivalPredictEstimand::Plugin,
         },
-        SurvivalPredictionCovarianceMode::Conditional,
+        InferenceCovarianceMode::Conditional,
     )
     .expect("predict the training rows");
     let event = data.values.column(col_map["event"]);

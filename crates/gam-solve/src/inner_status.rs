@@ -58,8 +58,7 @@ pub(crate) enum InnerFailure {
     LikelihoodFailure(String),
     /// Pre-fit cross-block identifiability audit refused the fit. The
     /// joint design across `ParameterBlockSpec`s carries a rank
-    /// deficiency that post-`joint_null_rotation` absorption did not
-    /// resolve. Held as a structured failure (not `Other`) so the
+    /// deficiency. Held as a structured failure (not `Other`) so the
     /// continuation driver and `StartupStats` can distinguish "the
     /// solver couldn't classify this" from "the design is provably
     /// unfittable in its current shape". No rho-anneal recovers this;

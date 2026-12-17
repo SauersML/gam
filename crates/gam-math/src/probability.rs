@@ -1,6 +1,6 @@
 use crate::double_double::SMALLEST_SUBNORMAL;
 use crate::roundoff::{UNIT_ROUNDOFF, accumulation_growth, inflated};
-use libm::{erf, erfc};
+use libm::erfc;
 
 mod normal_table;
 mod weighted_chi_square;
@@ -2163,124 +2163,110 @@ fn signed_exp_sum(log_magnitudes: &[f64], signs: &[f64]) -> f64 {
     }
 }
 
-#[inline]
-fn acklam_lower_tail_quantile_from_log_probability(log_p: f64) -> f64 {
-    const C: [f64; 6] = [
-        -7.784_894_002_430_293e-3,
-        -3.223_964_580_411_365e-1,
-        -2.400_758_277_161_838,
-        -2.549_732_539_343_734,
-        4.374_664_141_464_968,
-        2.938_163_982_698_783,
-    ];
-    const D: [f64; 4] = [
-        7.784_695_709_041_462e-3,
-        3.224_671_290_700_398e-1,
-        2.445_134_137_142_996,
-        3.754_408_661_907_416,
-    ];
-    let q = (-2.0 * log_p).sqrt();
-    (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
-        / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
-}
-
-/// Standard normal quantile Φ⁻¹(p) using Acklam's rational approximation.
+/// Standard normal quantile `Φ⁻¹(p)`.
 #[inline]
 pub fn standard_normal_quantile(p: f64) -> Result<f64, String> {
     if !(p.is_finite() && p > 0.0 && p < 1.0) {
         return Err(format!("normal quantile requires p in (0,1), got {p}"));
     }
+    Ok(standard_normal_quantile_from_tails(p, 1.0 - p))
+}
 
-    const A: [f64; 6] = [
-        -3.969_683_028_665_376e1,
-        2.209_460_984_245_205e2,
-        -2.759_285_104_469_687e2,
-        1.383_577_518_672_69e2,
-        -3.066_479_806_614_716e1,
-        2.506_628_277_459_239,
-    ];
-    const B: [f64; 5] = [
-        -5.447_609_879_822_406e1,
-        1.615_858_368_580_409e2,
-        -1.556_989_798_598_866e2,
-        6.680_131_188_771_972e1,
-        -1.328_068_155_288_572e1,
-    ];
-    const P_LOW: f64 = 0.02425;
-    const P_HIGH: f64 = 1.0 - P_LOW;
-
-    let mut x = if p < P_LOW {
-        acklam_lower_tail_quantile_from_log_probability(p.ln())
-    } else if p <= P_HIGH {
-        let q = p - 0.5;
-        let r = q * q;
-        (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
-            / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
-    } else {
-        -acklam_lower_tail_quantile_from_log_probability((1.0 - p).ln())
-    };
-    for _ in 0..2 {
-        let density = normal_pdf(x);
-        if !(density.is_finite() && density > 0.0) {
-            break;
-        }
-        // Residual F(x) − p, formed without catastrophic cancellation in
-        // either tail. For an upper-tail iterate `x > 0`, `normal_cdf(x)`
-        // saturates to ~1, so the direct `normal_cdf(x) − p` annihilates the
-        // tiny residual the polish must act on; instead use the upper-tail
-        // complement `F(x) − p = (1 − p) − 0.5·erfc(x/√2)`, where both terms
-        // are the small upper-tail quantities (`1 − p` is exact by Sterbenz
-        // for `p ∈ [½,1)`). For `x ≤ 0`, `normal_cdf(x) = 0.5·erfc(|x|/√2)` is
-        // itself the faithfully carried small lower-tail value, so the direct
-        // form is already cancellation-free.
-        let residual = if (0.25..=0.75).contains(&p) {
-            // Central band. Both tail forms below subtract two quantities of
-            // size ~½, so their difference carries an absolute error of one ulp
-            // of ½ (1.1e-16) NO MATTER how small the true residual is. Since
-            // `Δx ≈ residual_error / φ(x)`, the returned quantile then carries a
-            // FIXED absolute error ~1.2e-16 and a relative error ~1.2e-16/|x|
-            // that diverges as `p → ½`: measured 4.1e-14 at `p = 0.50125` and
-            // 1.2e-03 at `p = ½ + 2.75e-14`, against ~2e-16 everywhere else in
-            // this module. The polish cannot repair the seed there — the
-            // residual it is handed is quantized to multiples of one ulp of ½
-            // and is usually exactly 0, so the answer that ships is the raw
-            // Acklam seed at its own 1.15e-9.
-            //
-            // Subtracting the ½ ANALYTICALLY removes it: `F(x) − p` is
-            // `(F(x) − ½) − (p − ½)` = `½·erf(x/√2) − δ`, and both terms are now
-            // of size |δ| with full RELATIVE accuracy — `erf` near 0 is `z·R(z²)`,
-            // no cancellation — so the residual error is `ε·|δ|` and the relative
-            // error in `x` is `ε` uniformly, including in the limit `x → 0`.
-            //
-            // The band is the exactness domain of `δ`, not a tuning choice:
-            // Sterbenz's lemma makes `p − ½` exact for `p ∈ [¼, 1]`, and the
-            // reflection `p ↦ 1 − p` maps that onto `[0, ¾]`, so `[¼, ¾]` is
-            // where δ is exact on both sides. It is also where the centered form
-            // is the better one: outside it `|x| > 0.6745` and the tail forms
-            // carry relative accuracy in their own small quantity, which is what
-            // the deep tails need. At the shared boundary the two agree to
-            // within a factor of two, so nothing steps across the seam.
-            0.5 * erf(x / std::f64::consts::SQRT_2) - (p - 0.5)
-        } else if x > 0.0 {
-            (1.0 - p) - 0.5 * erfc(x / std::f64::consts::SQRT_2)
-        } else {
-            normal_cdf(x) - p
-        };
-        let correction = residual / density;
-        let denominator = 1.0 + 0.5 * x * correction;
-        if !(correction.is_finite() && denominator.is_finite() && denominator != 0.0) {
-            break;
-        }
-        let step = correction / denominator;
-        if !step.is_finite() {
-            break;
-        }
-        x -= step;
-        if step.abs() <= 2.0 * f64::EPSILON * x.abs().max(1.0) {
-            break;
-        }
+/// `z` with `Φ(z) = lower` and `1 − Φ(z) = upper`, for a caller that holds both
+/// tails: neither is recovered from the other, so a point far in either tail
+/// keeps every digit its own tail probability carries. Both must be positive and
+/// sum to one up to rounding.
+///
+/// Wichura's rational approximations PPND16 (Applied Statistics 37(3), 1988,
+/// algorithm AS241), each accurate to about `10⁻¹⁶` relative on its own, so no
+/// refinement follows: a centred ratio in `p − ½` for `|p − ½| ≤ 0.425`, and two
+/// ratios in `√(−ln tail)` beyond it.
+#[inline]
+pub fn standard_normal_quantile_from_tails(lower: f64, upper: f64) -> f64 {
+    #[inline(always)]
+    fn ratio(x: f64, numerator: &[f64; 8], denominator: &[f64; 8]) -> f64 {
+        let horner = |c: &[f64; 8]| c.iter().fold(0.0, |value, &next| value * x + next);
+        horner(numerator) / horner(denominator)
     }
-    Ok(x)
+    // `p − ½`, from the smaller tail: a number below one half is held with one bit more.
+    let centred = if lower < upper { lower - 0.5 } else { 0.5 - upper };
+    if centred.abs() <= 0.425 {
+        return centred
+            * ratio(
+                0.180625 - centred * centred,
+                &[
+                    2.509_080_928_730_122_672_7e3,
+                    3.343_057_558_358_812_810_5e4,
+                    6.726_577_092_700_870_085_3e4,
+                    4.592_195_393_154_987_145_7e4,
+                    1.373_169_376_550_946_112_5e4,
+                    1.971_590_950_306_551_442_7e3,
+                    1.331_416_678_917_843_774_5e2,
+                    3.387_132_872_796_366_608_0,
+                ],
+                &[
+                    5.226_495_278_852_854_561_0e3,
+                    2.872_908_573_572_194_267_4e4,
+                    3.930_789_580_009_271_061_0e4,
+                    2.121_379_430_158_659_586_7e4,
+                    5.394_196_021_424_751_107_7e3,
+                    6.871_870_074_920_579_083_0e2,
+                    4.231_333_070_160_091_125_2e1,
+                    1.0,
+                ],
+            );
+    }
+    let depth = (-lower.min(upper).ln()).sqrt();
+    let magnitude = if depth <= 5.0 {
+        ratio(
+            depth - 1.6,
+            &[
+                7.745_450_142_783_414_076_40e-4,
+                2.272_384_498_926_918_458_33e-2,
+                2.417_807_251_774_506_117_70e-1,
+                1.270_458_252_452_368_382_58,
+                3.647_848_324_763_204_605_04,
+                5.769_497_221_460_691_405_50,
+                4.630_337_846_156_545_295_90,
+                1.423_437_110_749_683_577_34,
+            ],
+            &[
+                1.050_750_071_644_416_843_24e-9,
+                5.475_938_084_995_344_946_00e-4,
+                1.519_866_656_361_645_719_66e-2,
+                1.481_039_764_274_800_745_90e-1,
+                6.897_673_349_851_000_045_50e-1,
+                1.676_384_830_183_803_849_40,
+                2.053_191_626_637_758_821_87,
+                1.0,
+            ],
+        )
+    } else {
+        ratio(
+            depth - 5.0,
+            &[
+                2.010_334_399_292_288_132_65e-7,
+                2.711_555_568_743_487_578_15e-5,
+                1.242_660_947_388_078_438_60e-3,
+                2.653_218_952_657_612_309_30e-2,
+                2.965_605_718_285_048_912_30e-1,
+                1.784_826_539_917_291_335_80,
+                5.463_784_911_164_114_369_90,
+                6.657_904_643_501_103_777_20,
+            ],
+            &[
+                2.044_263_103_389_939_785_64e-15,
+                1.421_511_758_316_445_888_70e-7,
+                1.846_318_317_510_054_681_80e-5,
+                7.868_691_311_456_132_591_00e-4,
+                1.487_536_129_085_061_485_25e-2,
+                1.369_298_809_227_358_053_10e-1,
+                5.998_322_065_558_879_376_90e-1,
+                1.0,
+            ],
+        )
+    };
+    if centred < 0.0 { -magnitude } else { magnitude }
 }
 
 /// Standard normal quantile from `log_p = ln Φ(x)`.
@@ -2313,8 +2299,7 @@ pub fn standard_normal_quantile_from_log_cdf(log_p: f64) -> Result<f64, String> 
         // ln Phi(-t) = -t^2/2 - ln(t) - ln(2*pi)/2 + O(t^-2).
         // Start with t0 = sqrt(-2*log_p), then apply the leading logarithmic
         // correction. Take the square root before scaling so even a log_p
-        // near -f64::MAX has a finite seed. Acklam's polynomial ratio would
-        // overflow here, both in -2*log_p and in the powers of its argument.
+        // near -f64::MAX has a finite seed.
         let t = (-log_p).sqrt() * std::f64::consts::SQRT_2;
         -t + (t.ln() + 0.5 * (2.0 * std::f64::consts::PI).ln()) / t
     };
@@ -4342,55 +4327,19 @@ mod tests {
         assert!((q - 1.959_963_984_540_054).abs() < 1e-14, "q={q}");
     }
 
-    /// `standard_normal_quantile` and its log-CDF sibling, against a 120-digit
-    /// root of `Φ(x) = p` (respectively `ln Φ(x) = log_p`).
-    ///
-    /// The seed is Acklam's rational approximation, whose accuracy is `1.15e-9`
-    /// relative; the two Halley steps after it are what make the result
-    /// ulp-accurate. Deleting the polish loop entirely leaves EVERY other
-    /// quantile test in this module green except `quantile_roundtrip_cdf`, and
-    /// that one only by a factor of 1.9 — so the polish had no real gate. This
-    /// table is that gate: it fails by six orders if the seed ships unpolished.
-    ///
-    /// The grid straddles Acklam's own `P_LOW = 0.02425` branch on both sides,
-    /// runs out to `p = 1e-300` where the seed is far from the root, and covers
-    /// the reflected upper tail where the residual must be formed from
-    /// `(1 − p) − ½erfc(x/√2)` rather than `Φ(x) − p`.
-    /// The CENTRAL band, where the residual `F(x) − p` must never be formed
-    /// against `½`.
-    ///
-    /// The sibling table above straddles Acklam's `P_LOW` branch and runs into
-    /// both tails, but its tightest central point is `p = 0.5000000001`. That
-    /// is not where the old residual failed. Forming `F(x) − p` as
-    /// `(1 − p) − ½erfc(x/√2)` (or `F(x) − p` directly) subtracts two numbers
-    /// of size ~½, so the residual carries a FIXED absolute error of one ulp of
-    /// ½ however small the true residual is; `Δx ≈ residual_error / φ(x)` then
-    /// pins the quantile's ABSOLUTE error at ~1.2e-16 and lets its RELATIVE
-    /// error grow like `1.2e-16 / |x|` without bound as `p → ½`.
-    ///
-    /// Measured against a 50-digit `erfinv` reference at the exact `f64`
-    /// abscissae below, before the centered residual and after:
-    ///
-    /// | `p`             | before   | after   |
-    /// |-----------------|----------|---------|
-    /// | `½ + 2⁻⁴⁵`      | 1.13e-09 | 2.3e-16 |
-    /// | `0.5012506…`    | 7.31e-15 | 2.3e-16 |
-    /// | `0.4987493…`    | 7.33e-15 | 2.3e-16 |
-    ///
-    /// The `1.13e-09` is not a coincidence: it is `|A[5] − √(2π)| / √(2π)`,
-    /// Acklam's own advertised accuracy. As `p → ½` the seed reduces to
-    /// `A[5]·(p − ½)` and the polish is handed a residual quantized to
-    /// multiples of one ulp of ½ — usually exactly `0` — so the raw seed is
-    /// what shipped.
+    /// The central band against a 50-digit `erfinv` reference at the exact `f64`
+    /// abscissae: the quantile keeps its RELATIVE accuracy as `p → ½`, where any
+    /// route through `Φ(x) − p` would carry a fixed absolute error of one ulp of ½.
     ///
     /// The bar is `4·f64::EPSILON` relative: half an ulp for the correctly
-    /// rounded reference literal, the rest for the evaluator. Worst measured
-    /// margin over this table is 1.0 ulp.
+    /// rounded reference literal, the rest for the evaluator.
     #[test]
     fn normal_quantile_is_ulp_accurate_through_the_median() {
         // `[p, Φ⁻¹(p)]`, the second entry correctly rounded from a 50-digit
         // `sqrt(2)·erfinv(2p − 1)` evaluated at the EXACT binary `p`.
-        const CENTRAL_REFERENCE: [[f64; 2]; 19] = [
+        const CENTRAL_REFERENCE: [[f64; 2]; 21] = [
+            [0.49999999999999994, -1.3914582123358836e-16],
+            [0.4999999999999944, -1.4053727944592423e-14],
             [0.5000000000000284, 7.124266047159724e-14],
             [0.4999999999999716, -7.124266047159724e-14],
             [0.5000000009313226, 2.3344794983332983e-09],
@@ -4429,6 +4378,9 @@ mod tests {
         println!("central quantile worst relative {worst:e} at p = {worst_at}");
     }
 
+    /// `standard_normal_quantile` and its log-CDF sibling, against a 120-digit
+    /// root of `Φ(x) = p` (respectively `ln Φ(x) = log_p`), on both sides of the
+    /// approximation's branches at `|p − ½| = 0.425` and out to `p = 1e-300`.
     #[test]
     fn normal_quantiles_match_independent_high_precision_reference() {
         const QUANTILE_REFERENCE: [[f64; 2]; 22] = [
@@ -4517,8 +4469,7 @@ mod tests {
             let p_back = normal_cdf(q);
             // RELATIVE, and sized by what the round trip can cost: a few ulp of
             // `q` propagated through `φ(q)`, plus a couple of ulp from `erfc`
-            // itself. The former absolute `1e-10` bar was two orders looser than
-            // an unpolished Acklam seed at its worst point.
+            // itself.
             assert!(
                 (p_back - p).abs() <= 1e-14 * p,
                 "roundtrip failed at p={p}: q={q} p_back={p_back}"

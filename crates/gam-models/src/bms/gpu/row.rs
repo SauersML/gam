@@ -768,7 +768,7 @@ impl RowKernelBackend {
             // virtual arch with no includes. The row kernel's 64-bit
             // `atomic_add_f64` (atomicCAS emulation) compiles best against
             // the real device arch, and this keeps every BMS-flex compile
-            // site consistent with the SAE arrow/Schur kernels that do
+            // site consistent with kernels that do
             // require the sm_60 pin for native `atomicAdd(double*,double)`.
             let ptx =
                 gam_gpu::device_cache::compile_ptx_arch(&row_kernel_source).map_err(|err| {

@@ -5,9 +5,9 @@
 
 use gam::families::multinomial::{MultinomialPredictionIntervals, MultinomialSmoothSignificance};
 use gam::families::survival::predict::SurvivalPredictResult;
-use gam::terms::inference::smooth_test::SmoothTestResult;
-use gam_predict::{InferenceCovarianceMode, PredictPosteriorMeanResult, PredictUncertaintyResult};
-use gam_solve::inference::alo::AloDiagnostics;
+use gam::terms::inference::smooth_score_test::SmoothTestResult;
+use gam_predict::{CredibleBand, InferenceCovarianceMode, ObservationBand, PosteriorPrediction};
+use gam_solve::inference::alo::MultiBlockAloDiagnostics;
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -40,7 +40,7 @@ const CLASS_PROBABILITY: Tests = &[
     "multinomial_conditional_band_is_narrower_than_the_corrected_band",
     "multinomial_probability_errors_are_as_large_as_stated",
 ];
-const LEAVE_ONE_OUT: Tests = &["gaussian_leave_one_out_and_both_standard_errors_equal_refits"];
+const LEAVE_ONE_OUT: Tests = &["gaussian_leave_one_out_and_its_variance_equal_refits"];
 const SMOOTH_P_VALUE: Tests = &[
     "gaussian_null_smooth_wald_size_is_within_monte_carlo_error",
     "poisson_null_smooth_wald_size_is_within_monte_carlo_error",
@@ -74,33 +74,28 @@ macro_rules! measured {
 
 fn reported() -> Vec<(&'static str, Tests)> {
     let mut fields = vec![("no struct", ELSEWHERE)];
-    fields.extend(measured!(PredictUncertaintyResult {
+    fields.extend(measured!(PosteriorPrediction {
         eta: NO_CLAIM,
-        mean: NO_CLAIM,
-        eta_standard_error: MEAN,
-        mean_standard_error: MEAN,
-        eta_lower: MEAN,
-        eta_upper: MEAN,
-        mean_lower: MEAN,
-        mean_upper: MEAN,
-        observation_lower: OBSERVATION,
-        observation_upper: OBSERVATION,
-        observation_content: OBSERVATION,
-        covariance_source: NO_CLAIM,
-    }));
-    fields.extend(measured!(PredictPosteriorMeanResult {
-        eta: NO_CLAIM,
-        eta_standard_error: MEAN,
+        mean_plugin: NO_CLAIM,
         mean: NO_CLAIM,
         score_derivative: NO_CLAIM,
-        mean_standard_error: MEAN,
-        mean_lower: MEAN,
-        mean_upper: MEAN,
-        observation_lower: OBSERVATION,
-        observation_upper: OBSERVATION,
-        point_covariance_source: NO_CLAIM,
-        uncertainty_covariance_source: NO_CLAIM,
-        point_covariance_provenance: NO_CLAIM,
+        point_covariance: NO_CLAIM,
+        credible: MEAN,
+        observation: OBSERVATION,
+    }));
+    fields.extend(measured!(CredibleBand {
+        covariance: NO_CLAIM,
+        eta_standard_error: MEAN,
+        eta_lower: MEAN,
+        eta_upper: MEAN,
+        standard_error: MEAN,
+        lower: MEAN,
+        upper: MEAN,
+    }));
+    fields.extend(measured!(ObservationBand {
+        lower: OBSERVATION,
+        upper: OBSERVATION,
+        content: OBSERVATION,
     }));
     fields.extend(measured!(MultinomialPredictionIntervals {
         mean: NO_CLAIM,
@@ -126,16 +121,17 @@ fn reported() -> Vec<(&'static str, Tests)> {
         survival_lower: SURVIVAL,
         survival_upper: SURVIVAL,
     }));
-    fields.extend(measured!(AloDiagnostics {
+    fields.extend(measured!(MultiBlockAloDiagnostics {
         eta_tilde: LEAVE_ONE_OUT,
-        se_bayes: LEAVE_ONE_OUT,
-        se_sandwich: LEAVE_ONE_OUT,
+        predictive_variance: LEAVE_ONE_OUT,
         leverage: NO_CLAIM,
+        cook_distance: NO_CLAIM,
     }));
     fields.extend(measured!(SmoothTestResult {
         statistic: NO_CLAIM,
         ref_df: NO_CLAIM,
         p_value: SMOOTH_P_VALUE,
+        signed_root: NO_CLAIM,
     }));
     fields.extend(measured!(MultinomialSmoothSignificance {
         contrast: NO_CLAIM,

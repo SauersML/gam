@@ -7,13 +7,10 @@ use crate::errors::{
 };
 use crate::saved_model::{PyFittedModel, open_saved_model};
 use crate::table::PyEncodedTable;
-use crate::{PyObject, multinomial};
-use gam::data::EncodedDataset;
+use crate::PyObject;
 use gam::families::fit_orchestration::{
     self, FitConfig, FitFailure, WorkflowError, resolve_warm_start,
 };
-use gam::inference::model::FittedModel;
-use gam::inference::model_payload_builders::fit_formula_to_payload;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use std::sync::Arc;
@@ -61,8 +58,7 @@ fn validate_formula(
     json_to_py(py, &validation)
 }
 
-/// Fits a table. The multinomial family has a vector response, and with it a driver and a kind
-/// of model of its own.
+/// Fits a table and opens the model.
 #[pyfunction(signature = (rows, formula, config_json, warm_start = None))]
 fn fit_table<'py>(
     py: Python<'py>,
@@ -71,7 +67,7 @@ fn fit_table<'py>(
     config_json: &str,
     warm_start: Option<PyRef<'py, PyFittedModel>>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let config = fit_config(config_json)?;
+    let mut config = fit_config(config_json)?;
     let has_classes = config
         .family
         .as_deref()
@@ -87,34 +83,20 @@ fn fit_table<'py>(
         py,
         "fit",
         move || {
-            if has_classes {
-                multinomial::fit(dataset, &formula, &config)
-            } else {
-                fit_gam(dataset, formula, config, warm_start.as_deref())
+            if let Some(model) = warm_start {
+                let start = resolve_warm_start(model.payload(), &formula, dataset, &config)?;
+                config.warm_start = Some(start);
             }
+            gam::Model::fit(&formula, dataset, &config)?.to_bytes().map_err(unsaved)
         },
         workflow_error_to_pyerr,
     )?;
     open_saved_model(PyBytes::new(py, &saved))
 }
 
-fn fit_gam(
-    dataset: &EncodedDataset,
-    formula: String,
-    mut config: FitConfig,
-    warm_start: Option<&FittedModel>,
-) -> Result<Vec<u8>, WorkflowError> {
-    if let Some(model) = warm_start {
-        let start = resolve_warm_start(model.payload(), &formula, dataset, &config)?;
-        config.warm_start = Some(start);
-    }
-    let payload = fit_formula_to_payload(formula, dataset, &config)?;
-    FittedModel::from_payload(payload).to_saved_bytes().map_err(unsaved)
-}
-
 /// The error of a fit that ended with a model the engine cannot save: a fault of the engine, not
 /// of the fit.
-pub(crate) fn unsaved(error: impl std::fmt::Display) -> WorkflowError {
+fn unsaved(error: impl std::fmt::Display) -> WorkflowError {
     FitFailure::raised(
         gam::FailureCategory::Invariant,
         format!("failed to serialize model: {error}"),

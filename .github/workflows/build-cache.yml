@@ -88,8 +88,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           path: gam-src
-          # build.rs's SPEC HEAD-diff check needs a parent commit.
-          fetch-depth: 2
+          fetch-depth: 2 # the root build.rs compares SPEC.md with the parent commit
           persist-credentials: false
 
       - name: Mirror the session layout (/home/user/gam, /root/.cargo)

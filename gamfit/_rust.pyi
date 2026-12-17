@@ -32,7 +32,6 @@ __all__ = [
     "__doc__",
     "__version__",
     "affine_design_table",
-    "basis_adequacy_json",
     "build_info",
     "classification_metrics",
     "clr",
@@ -74,7 +73,6 @@ __all__ = [
     "select_topology_table",
     "simplex_frechet_mean",
     "sklearn_fit_metadata",
-    "smooth_significance",
     "sphere_frechet_mean",
     "survival_concordance",
     "survival_curve_at",
@@ -274,8 +272,6 @@ class _ResponseGeometryModel:
 
 def affine_design_table(model: _FittedModel, rows: _EncodedTable) -> dict[Any, Any]: ...
 
-def basis_adequacy_json(model: _FittedModel, rows: _EncodedTable) -> str: ...
-
 def build_info() -> dict[Any, Any]: ...
 
 def classification_metrics(observed: Sequence[float], predicted_mean: Sequence[float], null_mean: float | None = ...) -> dict[Any, Any]: ...
@@ -346,7 +342,7 @@ def predict_table_conformal(model: _FittedModel, rows: _EncodedTable, calibratio
 
 def predict_table_full_conformal(model: _FittedModel, rows: _EncodedTable, training_rows: _EncodedTable, conformal_level: float = ...) -> Any: ...
 
-def report_html(model: _FittedModel) -> str: ...
+def report_html(model: _FittedModel, table: _EncodedTable | None) -> str: ...
 
 def residuals_table(model: _FittedModel, rows: _EncodedTable, kind: str) -> NDArray[np.float64]: ...
 
@@ -358,7 +354,6 @@ def simplex_frechet_mean(values: ArrayLike, weights: ArrayLike | None = ...) -> 
 
 def sklearn_fit_metadata(columns: Sequence[str], formula: str | None, target: str | None, external: bool) -> tuple[str, list[str], str, str]: ...
 
-def smooth_significance(model: _FittedModel, rows: _EncodedTable) -> Any: ...
 
 def sphere_frechet_mean(values: ArrayLike, weights: ArrayLike | None = ...) -> NDArray[np.float64]: ...
 

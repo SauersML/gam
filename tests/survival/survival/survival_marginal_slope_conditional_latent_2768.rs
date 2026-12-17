@@ -59,10 +59,11 @@
 //!      survival path ever stops anchoring on the conditional law.
 
 use csv::StringRecord;
+use gam::test_support::calibration::standard_normal_quantile;
 use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
 };
-use gam::utils::splitmix64;
+use gam::test_support::rng::TestRng;
 use ndarray::Array1;
 
 const N: usize = 3_000;
@@ -76,33 +77,6 @@ const TRUE_BETA_X: f64 = 0.5;
 const TRUE_INTERCEPT: f64 = -1.0;
 const TRUE_LOG_TIME: f64 = 0.8;
 
-fn next_unit(state: &mut u64) -> f64 {
-    (splitmix64(state) >> 11) as f64 / (1u64 << 53) as f64
-}
-
-fn next_gauss(state: &mut u64) -> f64 {
-    let u1 = next_unit(state).max(1e-12);
-    let u2 = next_unit(state);
-    (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-}
-
-/// `Φ⁻¹` by bisection on the shared `normal_cdf`. Deterministic, and accurate
-/// well past what the fixture needs; the fit is what is under test, not the
-/// quantile.
-fn standard_normal_quantile(p: f64) -> f64 {
-    let p = p.clamp(1e-9, 1.0 - 1e-9);
-    let (mut lo, mut hi) = (-8.0_f64, 8.0_f64);
-    for _ in 0..200 {
-        let mid = 0.5 * (lo + hi);
-        if gam::probability::normal_cdf(mid) < p {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    0.5 * (lo + hi)
-}
-
 struct Fixture {
     dataset: gam::inference::data::EncodedDataset,
     x: Array1<f64>,
@@ -115,19 +89,19 @@ fn build_fixture() -> Fixture {
         .iter()
         .map(|s| s.to_string())
         .collect::<Vec<_>>();
-    let mut state: u64 = 0x2768_5EED_C0FF_EE01;
+    let mut rng = TestRng::new(0x2768_5EED_C0FF_EE01);
     let c_true = (1.0 + TRUE_SLOPE * TRUE_SLOPE).sqrt();
     let residual_sd = (1.0 - M_SHIFT * M_SHIFT).sqrt();
 
     let mut rows: Vec<StringRecord> = Vec::with_capacity(N);
     let mut x_values = Array1::<f64>::zeros(N);
     for row in 0..N {
-        let x = next_gauss(&mut state);
-        let zeta = next_gauss(&mut state);
+        let x = rng.normal();
+        let zeta = rng.normal();
         let z = M_SHIFT * x + residual_sd * zeta;
         // Invert `Φ(η) = u` for the event time: the model is a probit
         // transformation model, `Φ⁻¹(F(t | x, ζ)) = q(t, x)·c + b·ζ`.
-        let eta_target = standard_normal_quantile(next_unit(&mut state));
+        let eta_target = standard_normal_quantile(rng.unit());
         let log_t = ((eta_target - TRUE_SLOPE * zeta) / c_true
             - TRUE_INTERCEPT
             - TRUE_BETA_X * x)
@@ -135,7 +109,7 @@ fn build_fixture() -> Fixture {
         let event_time = log_t.exp();
         // Independent administrative-style censoring, spread so no single exit
         // time carries a large tie mass.
-        let censor_time = 1.5 + 3.0 * next_unit(&mut state);
+        let censor_time = 1.5 + 3.0 * rng.unit();
         let (time, event) = if event_time <= censor_time {
             (event_time, 1u8)
         } else {
@@ -197,8 +171,8 @@ fn slope_on_x(values: &Array1<f64>, x: &Array1<f64>) -> f64 {
 /// fixture before the shape was changed). The truth is linear in `x` and so lies
 /// inside both smooths' spans, which is what lets the projection below read it
 /// back without assuming a coefficient index.
-const MARGINAL_FORMULA: &str = "Surv(time, event) ~ smooth(x)";
-const SLOPE_FORMULA: &str = "smooth(x)";
+const MARGINAL_FORMULA: &str = "Surv(time, event) ~ s(x)";
+const SLOPE_FORMULA: &str = "s(x)";
 
 fn fit_arm(fixture: &Fixture, z_column: &str, latent_measure: Option<&str>) -> ArmSummary {
     let cfg = FitConfig {
@@ -275,8 +249,8 @@ fn survival_marginal_slope_removes_the_conditional_latent_shift() {
     eprintln!(
         "[2768] default z: law={} beta_x={:.4} slope={:.4} | default zeta: law={} beta_x={:.4} \
          slope={:.4} | location-scale z: law={} beta_x={:.4} slope={:.4} | truth \
-         beta_x={TRUE_BETA_X:.4} slope(zeta axis)={TRUE_SLOPE:.4} slope(z axis)={raw_axis_slope:.4} \
-         | gaussian on raw z beta_x={uncalibrated:.4}",
+         beta_x={TRUE_BETA_X:.4} slope(zeta axis)={TRUE_SLOPE:.4} \
+         slope(z axis)={raw_axis_slope:.4} | gaussian on raw z beta_x={uncalibrated:.4}",
         shifted.law,
         shifted.marginal_x_slope,
         shifted.mean_slope,
@@ -307,19 +281,20 @@ fn survival_marginal_slope_removes_the_conditional_latent_shift() {
     // trigger-happy span test would make every clean fit local instead.
     let Some((clean_excess_kl, clean_null_p_value)) = clean.certificate else {
         panic!(
-            "a conditionally standard score must pass the adequacy screen and carry the closed-form \
-             certificate; got law={}",
+            "a conditionally standard score must pass the adequacy screen and carry the \
+             closed-form certificate; got law={}",
             clean.law
         )
     };
+    let level = gam::families::bms::CLOSED_FORM_CERTIFICATE_ALPHA;
     assert_eq!(
         clean.law,
-        if clean_null_p_value >= gam::families::bms::CLOSED_FORM_CERTIFICATE_ALPHA {
+        if clean_null_p_value >= level {
             "estimated-gaussian-adequate"
         } else {
             "estimated-global-by-residual"
         },
-        "the clean arm's law must follow its recorded null tail {clean_null_p_value:?} \
+        "the clean arm's law must follow its recorded null tail {clean_null_p_value} \
          against the design rate (D̂ = {clean_excess_kl:.4e})"
     );
     assert_eq!(location_scale.law, "conditional-location-scale");

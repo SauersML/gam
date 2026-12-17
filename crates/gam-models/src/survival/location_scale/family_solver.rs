@@ -1284,12 +1284,6 @@ impl CustomFamily for SurvivalLocationScaleFamily {
         .map(Some)
     }
 
-    /// The fused contraction exists exactly where the fixed-width row kernel
-    /// supplies the second directional derivative it contracts.
-    fn joint_jeffreys_information_contracted_trace_hessian_available(&self) -> bool {
-        self.row_kernel_directional_supported()
-    }
-
     /// The fifth likelihood derivative lowers through `sls_row_program`'s
     /// three-seed directional surface wherever every residual-distribution
     /// stack has a closed-form fifth derivative. The link-wiggle runtime
@@ -2020,17 +2014,6 @@ impl SurvivalLocationScaleExactNewtonJointHessianWorkspace {
 }
 
 impl ExactNewtonJointHessianWorkspace for SurvivalLocationScaleExactNewtonJointHessianWorkspace {
-    fn warm_up_outer_caches_for_mode(
-        &self,
-        eval_mode: gam_problem::EvalMode,
-    ) -> Result<(), String> {
-        match eval_mode {
-            gam_problem::EvalMode::ValueOnly
-            | gam_problem::EvalMode::ValueAndGradient
-            | gam_problem::EvalMode::ValueGradientHessian => Ok(()),
-        }
-    }
-
     fn directional_derivative(
         &self,
         d_beta_flat: &Array1<f64>,
@@ -2198,14 +2181,7 @@ mod post_update_roundoff_floor_symmetry_2722_tests {
                 Array2::<f64>::zeros((3, 1)),
             )),
             offset: Array1::zeros(3),
-            penalties: Vec::new(),
-            nullspace_dims: Vec::new(),
-            initial_log_lambdas: Array1::zeros(0),
-            initial_beta: None,
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         }
     }
 

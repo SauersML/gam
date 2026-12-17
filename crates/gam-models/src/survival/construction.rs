@@ -4991,54 +4991,6 @@ pub fn replay_slope_follow_up_designs(
     })
 }
 
-/// The slope block's fitted design, rebuilt from the covariate factor and
-/// the fit's own resolved time margin (gam#2765, gam#2767).
-///
-/// A follow-up-varying slope block does not own the covariate design its
-/// term spec describes; it owns the row-wise Kronecker product
-/// `X_cov ⊗ᵣ B(log t)`, evaluated at the time each row's slope is being read
-/// at. At fit time that is the row's EXIT time, which is the convention the
-/// block's `ParameterBlockSpec` eta already uses; at prediction time it is
-/// whichever time the survival curve is being evaluated at, because `b(t)` moves
-/// along the curve exactly as `q(t)` does.
-///
-/// Rebuilding it from the term spec alone — `p_cov` columns against a
-/// `p_cov · p_time` coefficient vector — is the failure this function exists to
-/// make impossible.
-pub struct SlopeTimeMarginReplayDesign {
-    pub value: DesignMatrix,
-    pub derivative: DesignMatrix,
-}
-
-pub fn replay_slope_time_margin_value_tangent_design(
-    times: ndarray::ArrayView1<'_, f64>,
-    time_basis: &SurvivalCovariateTimeBasis,
-    covariate_design: &DesignMatrix,
-) -> Result<SlopeTimeMarginReplayDesign, String> {
-    if covariate_design.nrows() != times.len() {
-        return Err(format!(
-            "slope time-margin replay has {} covariate rows against {} times",
-            covariate_design.nrows(),
-            times.len(),
-        ));
-    }
-    let time_rows = slope_time_margin_rows(time_basis, times, TimeMarginAbscissa::Exit)?;
-    if covariate_design.ncols() == 0 || time_rows.value.ncols() == 0 {
-        return Err(format!(
-            "a follow-up-varying slope needs a non-empty tensor product, got {}x{}",
-            covariate_design.ncols(),
-            time_rows.value.ncols(),
-        ));
-    }
-    let tensor = |basis: &Array2<f64>| {
-        crate::survival::location_scale::rowwise_kronecker(covariate_design, basis)
-    };
-    Ok(SlopeTimeMarginReplayDesign {
-        value: tensor(&time_rows.value),
-        derivative: tensor(&time_rows.derivative),
-    })
-}
-
 fn finish_time_varying_survival_covariate_template(
     age_entry: &Array1<f64>,
     age_exit: &Array1<f64>,
@@ -5129,7 +5081,7 @@ mod tests {
     use super::{
         DesignMatrix, SurvivalCovariateTermBlockTemplate, SurvivalCovariateTimeBasis,
         build_time_varying_survival_covariate_template, slope_time_margin_rows,
-        replay_slope_follow_up_designs, replay_slope_time_margin_value_tangent_design,
+        replay_slope_follow_up_designs,
     };
     use crate::probability::{normal_cdf, normal_logcdf, normal_pdf};
     use crate::survival::base::ENTRY_AT_ORIGIN_THRESHOLD;
@@ -5425,7 +5377,7 @@ mod tests {
         assert_eq!(knots, knots_1e4, "every entry time must share the exit-inferred knots");
         assert_eq!(knots, knots_1e6, "every entry time must share the exit-inferred knots");
         assert_eq!(knots, knots_origin, "every entry time must share the exit-inferred knots");
-        assert!(1e-6 > ENTRY_AT_ORIGIN_THRESHOLD, "1e-6 must be a delayed entry");
+        const { assert!(1e-6 > ENTRY_AT_ORIGIN_THRESHOLD, "1e-6 must be a delayed entry") };
 
         // Linear in log ε on the lower tail: equal log-spacing, equal steps.
         let (step_high, step_low) = (at_1e2 - at_1e4, at_1e4 - at_1e6);
@@ -7899,79 +7851,6 @@ mod tests {
                         );
                     }
                 }
-            }
-        }
-    }
-
-    /// The exit design a batch replay produces is the same one a single-row
-    /// replay produces at that row's time. The survival-curve path replays one
-    /// `(row, t)` cell at a time, so if these disagreed a predicted curve would
-    /// not pass through the batch-predicted point.
-    #[test]
-    fn slope_time_margin_row_replay_matches_the_batch_replay_2765() {
-        let age_exit = Array1::from_iter((1..=12).map(|i| 0.4 + 0.6 * f64::from(i)));
-        let age_entry = age_exit.mapv(|t| (t - 0.15).max(1e-3));
-        let fitted =
-            build_time_varying_survival_covariate_template(&age_entry, &age_exit, 6, 2, "slope")
-                .expect("fit-time slope margin");
-        let time_basis = fitted
-            .resolved_time_basis()
-            .expect("a time-varying template resolves a basis")
-            .clone();
-        let covariate = DesignMatrix::from(Array2::<f64>::from_shape_fn(
-            (age_exit.len(), 2),
-            |(row, col)| if col == 0 { 1.0 } else { 0.3 * (row as f64) },
-        ));
-        let batch = replay_slope_time_margin_value_tangent_design(
-            age_exit.view(),
-            &time_basis,
-            &covariate,
-        )
-        .expect("batch replay");
-        let batch_value = batch
-            .value
-            .try_to_dense_arc("batch value replay")
-            .expect("dense batch");
-        let batch_derivative = batch
-            .derivative
-            .try_to_dense_arc("batch tangent replay")
-            .expect("dense batch tangent");
-        let covariate_dense = covariate
-            .try_to_dense_arc("covariate")
-            .expect("dense covariate");
-        for row in 0..age_exit.len() {
-            let single_covariate = DesignMatrix::from(
-                covariate_dense
-                    .row(row)
-                    .to_owned()
-                    .into_shape_with_order((1, 2))
-                    .expect("single covariate row"),
-            );
-            let single = replay_slope_time_margin_value_tangent_design(
-                Array1::from_elem(1, age_exit[row]).view(),
-                &time_basis,
-                &single_covariate,
-            )
-            .expect("single-row replay");
-            let single_value = single
-                .value
-                .try_to_dense_arc("single-row value replay")
-                .expect("dense single value row");
-            let single_derivative = single
-                .derivative
-                .try_to_dense_arc("single-row tangent replay")
-                .expect("dense single tangent row");
-            for col in 0..batch_value.ncols() {
-                assert_eq!(
-                    batch_value[[row, col]].to_bits(),
-                    single_value[[0, col]].to_bits(),
-                    "single-row replay disagrees with the batch at ({row}, {col})"
-                );
-                assert_eq!(
-                    batch_derivative[[row, col]].to_bits(),
-                    single_derivative[[0, col]].to_bits(),
-                    "single-row tangent replay disagrees with the batch at ({row}, {col})"
-                );
             }
         }
     }

@@ -1,7 +1,7 @@
 //! Per-term diagnostics of a standard GAM's additive predictor, evaluated on a
 //! design built at caller-supplied rows.
 
-use ndarray::{ArrayView1, ArrayView2};
+use ndarray::{ArrayView1, ArrayView2, s};
 use std::ops::Range;
 
 /// Per-term variance share `cov(X_t β_t, X β) / var(X β)` for each named block.
@@ -34,17 +34,11 @@ pub fn term_variance_shares(
             "term variance shares: block {block:?} of term {name:?} lies outside the {p} coefficients"
         ));
     }
-    let n = design.nrows();
-    let mut eta = vec![0.0_f64; n];
-    for i in 0..n {
-        let xi = design.row(i);
-        let mut s = 0.0_f64;
-        for c in 0..p {
-            s += xi[c] * beta[c];
-        }
-        eta[i] = s;
-    }
-    let total_var = population_variance(&eta);
+    let n = design.nrows() as f64;
+    let mut centered = design.slice(s![.., ..p]).dot(&beta);
+    let mean = centered.sum() / n;
+    centered -= mean;
+    let total_var = centered.dot(&centered) / n;
     // A share is `cov(f_t, η) / var(η)`; with a constant predictor over the
     // supplied rows every share is 0/0, and reporting zeros would contradict
     // the decomposition's sum-to-one identity.
@@ -54,56 +48,27 @@ pub fn term_variance_shares(
              {total_var:e} over the {n} supplied rows; supply rows on which the predictor varies"
         ));
     }
-    let mut out: Vec<(String, f64)> = Vec::with_capacity(blocks.len());
-    for (name, block) in blocks {
-        let mut contrib = vec![0.0_f64; n];
-        for i in 0..n {
-            let xi = design.row(i);
-            let mut s = 0.0_f64;
-            for c in block.clone() {
-                s += xi[c] * beta[c];
-            }
-            contrib[i] = s;
-        }
-        let share = population_covariance(&contrib, &eta) / total_var;
-        out.push((name.clone(), share));
-    }
-    Ok(out)
-}
-
-/// Population variance (divide by `n`, matching numpy `np.var`'s default).
-fn population_variance(values: &[f64]) -> f64 {
-    if values.is_empty() {
-        return 0.0;
-    }
-    let mean = values.iter().sum::<f64>() / values.len() as f64;
-    values
-        .iter()
-        .map(|value| (value - mean) * (value - mean))
-        .sum::<f64>()
-        / values.len() as f64
-}
-
-/// Population covariance of two equal-length slices (divide by `n`, matching
-/// `population_variance`).
-fn population_covariance(a: &[f64], b: &[f64]) -> f64 {
-    let n = a.len();
-    if n == 0 {
-        return 0.0;
-    }
-    let mean_a = a.iter().sum::<f64>() / n as f64;
-    let mean_b = b.iter().sum::<f64>() / n as f64;
-    a.iter()
-        .zip(b.iter())
-        .map(|(&va, &vb)| (va - mean_a) * (vb - mean_b))
-        .sum::<f64>()
-        / n as f64
+    let share = |block: &Range<usize>| {
+        let term = design.slice(s![.., block.clone()]).dot(&beta.slice(s![block.clone()]));
+        term.dot(&centered) / n / total_var
+    };
+    Ok(blocks.iter().map(|(name, block)| (name.clone(), share(block))).collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use ndarray::array;
+
+    #[test]
+    fn variance_shares_split_the_cross_terms_and_sum_to_one() {
+        let design = array![[1.0, 0.0, 0.0], [1.0, 1.0, 1.0], [1.0, 2.0, 2.0]];
+        let beta = array![5.0, 1.0, -0.75];
+        let blocks = vec![("a".to_string(), 1..2), ("b".to_string(), 2..3)];
+        let shares = term_variance_shares(design.view(), beta.view(), &blocks)
+            .expect("the predictor varies over the rows");
+        assert_eq!(shares, vec![("a".to_string(), 4.0), ("b".to_string(), -3.0)]);
+    }
 
     #[test]
     fn variance_shares_reject_a_constant_predictor() {

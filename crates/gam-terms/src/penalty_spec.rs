@@ -1,9 +1,4 @@
-//! Penalty specification for the public estimate API.
-//!
-//! `PenaltySpec` is a *penalty spec* keyed entirely on `gam-terms` penalty
-//! types (`PenaltyStructureHint`, `PenaltyOp`, `BlockwisePenalty`). It therefore lives in
-//! `gam-terms` (the layer that owns those penalty primitives); the solver
-//! consumes it from above via `gam_terms::PenaltySpec`.
+//! A penalty as the solver takes it: a block of the coefficients, or a full matrix.
 
 use std::ops::Range;
 
@@ -33,8 +28,6 @@ pub enum PenaltySpec {
         col_range: Range<usize>,
         /// Optional structural hint for fast-path spectral decomposition.
         structure_hint: Option<PenaltyStructureHint>,
-        /// Optional operator-form handle bit-equivalent to `local`.
-        op: Option<std::sync::Arc<dyn crate::analytic_penalties::PenaltyOp>>,
     },
     /// Full dense penalty matrix (`p x p`).
     Dense(Array2<f64>),
@@ -47,7 +40,6 @@ impl std::fmt::Debug for PenaltySpec {
                 local,
                 col_range,
                 structure_hint,
-                op,
             } => f
                 .debug_struct("Block")
                 .field(
@@ -56,7 +48,6 @@ impl std::fmt::Debug for PenaltySpec {
                 )
                 .field("col_range", col_range)
                 .field("structure_hint", structure_hint)
-                .field("op", &op.as_ref().map(|o| o.dim()))
                 .finish(),
             PenaltySpec::Dense(m) => f
                 .debug_tuple("Dense")
@@ -79,21 +70,12 @@ impl PenaltySpec {
         }
     }
 
-    /// Op-form handle when present (only for `Block`; `Dense` always returns `None`).
-    pub fn op(&self) -> Option<&std::sync::Arc<dyn crate::analytic_penalties::PenaltyOp>> {
-        match self {
-            PenaltySpec::Block { op, .. } => op.as_ref(),
-            PenaltySpec::Dense(_) => None,
-        }
-    }
-
-    /// Convert from a `BlockwisePenalty`, preserving the structure hint and op.
+    /// Convert from a `BlockwisePenalty`, with its structure hint.
     pub fn from_blockwise(bp: BlockwisePenalty) -> Self {
         PenaltySpec::Block {
             local: bp.local,
             col_range: bp.col_range,
             structure_hint: bp.structure_hint,
-            op: bp.op,
         }
     }
 
@@ -102,7 +84,6 @@ impl PenaltySpec {
             local: bp.local.clone(),
             col_range: bp.col_range.clone(),
             structure_hint: bp.structure_hint.clone(),
-            op: bp.op.clone(),
         }
     }
 
@@ -147,13 +128,7 @@ impl PenaltySpec {
     }
 }
 
-/// Pure shape validation for a [`PenaltySpec`] against a coefficient dimension.
-///
-/// Neutral term-side check (no solver state): it only inspects block/dense
-/// dimensions and returns [`EstimationError`]. Moved byte-identically from the
-/// solver's `estimate::external_options` during the `#1521` carve so it can be
-/// single-sourced alongside the type it validates; the solver re-exports it via
-/// `gam_terms::validate_penalty_spec_shape`.
+/// Whether a [`PenaltySpec`] fits `p` coefficients.
 pub fn validate_penalty_spec_shape(
     idx: usize,
     spec: &PenaltySpec,

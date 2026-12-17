@@ -12,7 +12,7 @@
 //!   `τ = tr(F) + tr(X'WX · Σ_ρ)`, where `Σ_ρ` is the smoothing-parameter
 //!   uncertainty covariance in coefficient space. gam carries `Σ_ρ` *exactly*
 //!   (assembled from the IFT `dβ̂/dρ` and the exact outer Hessian at the fit
-//!   optimum, retained on the fit as [`UnifiedFitResult::smoothing_correction`]),
+//!   optimum, retained on the fit as [`UnifiedFitResult::smoothing_correction_first_order`]),
 //!   so the correction is the first exact instance of this estimator — not the
 //!   approximation mgcv must use, and not the omission most software ships.
 //!

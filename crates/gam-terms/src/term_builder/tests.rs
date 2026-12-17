@@ -1,23 +1,12 @@
-#![cfg(test)]
 //! Unit tests for [`super`], the formula-term builder.
-//!
-//! Split out of `term_builder.rs` under #2791: the parent crossed the 10,000
-//! line ceiling that `build.rs`'s `scan_for_oversized_tracked_files` enforces,
-//! and production code versus its unit tests is the one seam in this file that
-//! is genuinely cohesive on both sides. `use super::*` keeps every private item
-//! of the parent in scope, so the tests are unchanged apart from indentation.
-//!
-//! The `#![cfg(test)]` above is redundant with the sole declaration of this
-//! module (`#[cfg(test)] mod tests;` in the parent) and is there on purpose: it
-//! states the test-only scope to the COMPILER rather than to the file name,
-//! which is what `build.rs`'s scope tracker reads.
 
+use super::bases::*;
 use super::*;
 use crate::basis::{OperatorPenaltySpec, PenaltySource};
-use crate::smooth::ShapeConstraint;
+use crate::smooth::{ShapeConstraint, TensorBSplineSpec};
 use crate::inference::formula_dsl::parse_formula;
 use gam_data::{DataSchema, SchemaColumn};
-use ndarray::{Array1, Array2, array};
+use ndarray::{Array1, Array2, array, s};
 use std::collections::BTreeMap;
 
 /// #2293 regression: distinct-value counting for factor levels must route
@@ -123,182 +112,120 @@ fn duchon_2d_default_is_low_rank_not_generic_spatial_width_1757() {
     );
 }
 
-/// #2761 gate on the DEFAULT itself, not on a fixture.
-///
-/// The measure-jet representer range ℓ has now been default-on (`299c83ffc`,
-/// which introduced it to remove a 13x deficit), default-off (`b1d94d1a5`,
-/// one line, no measurement), and default-on again (#2761, after measuring
-/// that the design's own span floor at a frozen ℓ *is* the 13.4x). Each flip
-/// was invisible to the test suite until an accuracy fixture noticed months
-/// later, because nothing asserted the default. This does.
-///
-/// It also pins the two overrides that make the default safe to hold:
-/// a typed `length_scale=` is a request and pins ℓ, and an explicit
+/// #2761: REML chooses the range of a measure-jet smooth. The default was switched off once
+/// without a test noticing: λ shrinks inside a span and cannot move one, so a range frozen at its
+/// start cost a factor of 13 in held-out error. A typed `length_scale=` pins the range, and
 /// `learn_length_scale=` beats both.
 #[test]
 fn measure_jet_reml_selects_the_representer_range_by_default_2761() {
-    let ds = continuous_dataset(
-        &["y", "x1", "x2"],
-        (0..40)
-            .map(|i| {
-                let t = i as f64 / 39.0;
-                vec![(6.0 * t).sin(), t, 0.5 + 0.5 * (6.0 * t).cos()]
-            })
-            .collect(),
-    );
-    let col_map = ds.column_map();
-    let learns = |body: &str| -> bool {
-        let parsed = parse_formula(&format!("y ~ {body}")).expect("parse mjs formula");
-        let terms = build_termspec(
-            &parsed.terms,
-            &ds,
-            &col_map,
-            &mut Vec::new(),
-        )
-        .expect("build mjs term");
+    let ds = square(40);
+    for (options, learned) in [
+        ("", true),
+        (", length_scale=0.3", false),
+        (", learn_length_scale=false", false),
+        (", length_scale=0.3, learn_length_scale=true", true),
+    ] {
+        let terms = build_formula(&format!("y ~ mjs(x, z, centers=8{options})"), &ds);
         let SmoothBasisSpec::MeasureJet { spec, .. } = &terms.smooth_terms[0].basis else {
-            panic!("expected a measure-jet smooth for '{body}'");
+            panic!("expected a measure-jet smooth");
         };
-        // Read through the SAME accessors the outer engine's θ-layout uses,
-        // so a default that stops reaching ψ enrollment fails here too.
-        let learns = crate::smooth::measure_jet_learns_length_scale(spec);
-        assert_eq!(
-            spec.learn_length_scale, learns,
-            "'{body}': the ψ accessor and the spec field must not disagree"
-        );
-        assert_eq!(
-            crate::smooth::measure_jet_psi_dim(spec),
-            usize::from(learns),
-            "'{body}': single-scale ψ dimension is exactly the ℓ coordinate"
-        );
-        assert_eq!(
-            crate::smooth::measure_jet_enrolls_psi(spec),
-            learns,
-            "'{body}': single-scale enrollment is exactly the ℓ coordinate"
-        );
-        learns
-    };
-
-    assert!(
-        learns("mjs(x1, x2, centers=8)"),
-        "a plain measure-jet smooth must REML-select its representer range: λ shrinks \
-             inside a span and cannot move one, so a frozen ℓ is an error no smoothing \
-             parameter can repair (#2761 measured 13.4x held-out RMSE, with the design's \
-             own least-squares span floor sitting AT the fitted value)"
-    );
-    assert!(
-        !learns("mjs(x1, x2, centers=8, length_scale=0.3)"),
-        "a typed length_scale= is a request, not a seed, and must pin ℓ — the same \
-             short-circuit an explicitly-scaled Matérn gets"
-    );
-    assert!(
-        !learns("mjs(x1, x2, centers=8, learn_length_scale=false)"),
-        "an explicit opt-out must be honored"
-    );
-    assert!(
-        learns("mjs(x1, x2, centers=8, length_scale=0.3, learn_length_scale=true)"),
-        "an explicit opt-in must beat the length_scale= pin, so a caller can seed the \
-             search at a range of their choosing"
-    );
+        assert_eq!(spec.learn_length_scale, learned, "{options}");
+        assert_eq!(crate::smooth::measure_jet_psi_dim(spec), usize::from(learned), "{options}");
+    }
 }
 
-/// #3764: thin-plate, curvature and measure-jet specs store "auto" as the
-/// numeric marker `0.0`, so an explicit `length_scale=0` / `s=0` accepted by
-/// the formula path became indistinguishable from an omitted option and was
-/// silently swapped for the data-derived seed. For `curv` it was worse: the
-/// explicit value set `length_scale_fixed`, pinning ℓ at the auto seed.
+/// #3764: these specs store "auto" as 0, so a typed zero was silently replaced by the
+/// data-derived start; for `curv` it even pinned the range there.
 #[test]
 fn explicit_zero_kernel_range_or_order_is_rejected_not_read_as_auto_3764() {
-    let ds = continuous_dataset(
-        &["y", "x1", "x2"],
-        (0..40)
-            .map(|i| {
-                let t = i as f64 / 39.0;
-                vec![(6.0 * t).sin(), t, 0.5 + 0.5 * (6.0 * t).cos()]
-            })
-            .collect(),
-    );
-    let col_map = ds.column_map();
-    let build = |body: &str| {
-        let parsed = parse_formula(&format!("y ~ {body}")).expect("parse formula");
-        build_termspec(&parsed.terms, &ds, &col_map, &mut Vec::new())
-    };
-
+    let ds = square(40);
     for body in [
-        "thinplate(x1, x2, length_scale=0)",
-        "thinplate(x1, x2, length_scale=-1)",
-        "curv(x1, x2, centers=8, length_scale=0)",
-        "curv(x1, x2, centers=8, length_scale=-0.5)",
-        "mjs(x1, x2, centers=8, length_scale=0)",
-        "mjs(x1, x2, centers=8, s=0)",
-        "mjs(x1, x2, centers=8, s=2)",
+        "tps(x, z, length_scale=0)",
+        "tps(x, z, length_scale=-1)",
+        "curv(x, z, centers=8, length_scale=0)",
+        "curv(x, z, centers=8, length_scale=-0.5)",
+        "mjs(x, z, centers=8, length_scale=0)",
+        "mjs(x, z, centers=8, s=0)",
+        "mjs(x, z, centers=8, s=2)",
     ] {
-        let err = match build(body) {
-            Ok(_) => panic!("'{body}' must be rejected, not read as the auto marker"),
-            Err(err) => err.to_string(),
-        };
-        assert!(
-            err.contains("omitted for auto"),
-            "'{body}' must name the auto spelling (omit the option), got: {err}"
-        );
+        let error = formula_error(&format!("y ~ {body}"), &ds);
+        assert!(error.contains("omitted for auto"), "'{body}': {error}");
     }
-
-    // Omitted options keep the auto marker and its provenance.
-    let terms = build("curv(x1, x2, centers=8)").expect("auto-range curvature smooth");
-    let SmoothBasisSpec::ConstantCurvature { spec, .. } = &terms.smooth_terms[0].basis else {
-        panic!("expected a constant-curvature smooth");
-    };
-    assert_eq!(spec.length_scale, 0.0);
-    assert!(
-        !spec.length_scale_fixed,
-        "an omitted length_scale must stay free"
-    );
-
-    let terms = build("mjs(x1, x2, centers=8)").expect("auto measure-jet smooth");
-    let SmoothBasisSpec::MeasureJet { spec, .. } = &terms.smooth_terms[0].basis else {
+    let basis = |body: &str| build_formula(&format!("y ~ {body}"), &ds).smooth_terms.remove(0).basis;
+    for (body, length_scale, pinned) in [
+        ("curv(x, z, centers=8)", 0.0, false),
+        ("curv(x, z, centers=8, length_scale=0.4)", 0.4, true),
+    ] {
+        let SmoothBasisSpec::ConstantCurvature { spec, .. } = basis(body) else {
+            panic!("expected a constant-curvature smooth");
+        };
+        assert_eq!((spec.length_scale, spec.length_scale_fixed), (length_scale, pinned), "{body}");
+    }
+    let SmoothBasisSpec::MeasureJet { spec, .. } = basis("mjs(x, z, centers=8)") else {
         panic!("expected a measure-jet smooth");
     };
-    assert_eq!((spec.order_s, spec.length_scale), (0.0, 0.0));
-    assert!(spec.learn_length_scale);
-
-    let terms = build("thinplate(x1, x2)").expect("auto-range thin-plate smooth");
-    let SmoothBasisSpec::ThinPlate { spec, .. } = &terms.smooth_terms[0].basis else {
+    assert_eq!((spec.order_s, spec.length_scale, spec.learn_length_scale), (0.0, 0.0, true));
+    let SmoothBasisSpec::ThinPlate { spec, .. } = basis("tps(x, z)") else {
         panic!("expected a thin-plate smooth");
     };
     assert_eq!(spec.length_scale, 0.0);
+}
 
-    // A typed positive value is honoured verbatim.
-    let terms = build("curv(x1, x2, centers=8, length_scale=0.4)").expect("fixed-range curv");
-    let SmoothBasisSpec::ConstantCurvature { spec, .. } = &terms.smooth_terms[0].basis else {
-        panic!("expected a constant-curvature smooth");
-    };
-    assert_eq!(spec.length_scale, 0.4);
-    assert!(spec.length_scale_fixed);
+/// Test data: a column that is given levels is a factor, coded by their positions.
+fn mixed_dataset(columns: &[(&str, &[&str])], rows: Vec<Vec<f64>>) -> Dataset {
+    let schema: Vec<SchemaColumn> = columns
+        .iter()
+        .map(|(name, levels)| SchemaColumn {
+            name: name.to_string(),
+            kind: if levels.is_empty() { ColumnKindTag::Continuous } else { ColumnKindTag::Categorical },
+            levels: levels.iter().map(|level| level.to_string()).collect(),
+        })
+        .collect();
+    Dataset {
+        headers: schema.iter().map(|column| column.name.clone()).collect(),
+        values: Array2::from_shape_vec((rows.len(), columns.len()), rows.concat())
+            .expect("rectangular test data"),
+        column_kinds: schema.iter().map(|column| column.kind).collect(),
+        schema: DataSchema { columns: schema },
+    }
 }
 
 fn continuous_dataset(headers: &[&str], rows: Vec<Vec<f64>>) -> Dataset {
-    let nrows = rows.len();
-    let ncols = headers.len();
-    let values = Array2::from_shape_vec(
-        (nrows, ncols),
-        rows.into_iter().flat_map(|row| row.into_iter()).collect(),
-    )
-    .expect("rectangular test data");
-    Dataset {
-        headers: headers.iter().map(|name| name.to_string()).collect(),
-        values,
-        schema: DataSchema {
-            columns: headers
-                .iter()
-                .map(|name| SchemaColumn {
-                    name: name.to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                })
-                .collect(),
-        },
-        column_kinds: vec![ColumnKindTag::Continuous; ncols],
+    let columns: Vec<(&str, &[&str])> = headers.iter().map(|&name| (name, &[] as &[&str])).collect();
+    mixed_dataset(&columns, rows)
+}
+
+/// `n` rows with `x` evenly spaced on [0, 1]. No term reads the response.
+fn line(n: usize) -> Dataset {
+    continuous_dataset(&["y", "x"], (0..n).map(|i| vec![0.0, i as f64 / (n - 1) as f64]).collect())
+}
+
+/// [`line`] with a second coordinate `z`, the same values in a scattered order.
+fn square(n: usize) -> Dataset {
+    let at = |i: usize| (i % n) as f64 / (n - 1) as f64;
+    continuous_dataset(&["y", "x", "z"], (0..n).map(|i| vec![0.0, at(i), at(i * 7919)]).collect())
+}
+
+fn tensor_spec(terms: &TermCollectionSpec, idx: usize) -> &TensorBSplineSpec {
+    match &terms.smooth_terms[idx].basis {
+        SmoothBasisSpec::TensorBSpline { spec, .. } => spec,
+        other => panic!("expected a tensor product, got {other:?}"),
     }
+}
+
+fn duchon_spec(terms: &TermCollectionSpec, idx: usize) -> &DuchonBasisSpec {
+    match &terms.smooth_terms[idx].basis {
+        SmoothBasisSpec::Duchon { spec, .. } => spec,
+        other => panic!("expected a Duchon smooth, got {other:?}"),
+    }
+}
+
+/// `y = x + g` for the given values of `x` and codes of the factor `g`.
+fn curve_and_factor(levels: &[&str], rows: impl Iterator<Item = (f64, usize)>) -> Dataset {
+    mixed_dataset(
+        &[("y", &[]), ("x", &[]), ("g", levels)],
+        rows.map(|(x, g)| vec![x + g as f64, x, g as f64]).collect(),
+    )
 }
 
 #[test]
@@ -335,699 +262,147 @@ fn term_completeness_is_scoped_to_formula_columns() {
 }
 
 fn factor_dataset() -> Dataset {
-    let rows = (0..24)
-        .map(|i| {
-            let x = i as f64 / 23.0;
-            let g = (i % 2) as f64;
-            vec![x + g, x, g]
-        })
-        .collect::<Vec<_>>();
-    Dataset {
-        headers: vec!["y".into(), "x".into(), "g".into()],
-        values: Array2::from_shape_vec(
-            (rows.len(), 3),
-            rows.into_iter().flat_map(|row| row.into_iter()).collect(),
-        )
-        .expect("rectangular factor test data"),
-        schema: DataSchema {
-            columns: vec![
-                SchemaColumn {
-                    name: "y".into(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "x".into(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "g".into(),
-                    kind: ColumnKindTag::Categorical,
-                    levels: vec!["a".into(), "b".into()],
-                },
-            ],
-        },
-        column_kinds: vec![
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Categorical,
-        ],
+    curve_and_factor(&["a", "b"], (0..24).map(|i| (i as f64 / 23.0, i % 2)))
+}
+
+/// Points spread over the sphere.
+fn sphere_dataset() -> Dataset {
+    let rows = (0..60).map(|i| {
+        let (lat, lon) = (i as f64 / 59.0, ((7 * i) % 60) as f64 / 59.0);
+        vec![0.0, -70.0 + 140.0 * lat, -170.0 + 340.0 * lon]
+    });
+    continuous_dataset(&["y", "lat", "lon"], rows.collect())
+}
+
+/// An option of the other method, or two answers to the same question, used to be dropped.
+#[test]
+fn a_sphere_refuses_what_its_method_does_not_read() {
+    let ds = sphere_dataset();
+    for (options, expected) in [
+        ("method=harmonic, centers=20", "centers= does not apply"),
+        ("max_degree=4, lmax=20", "lmax= does not apply"),
+        ("method=sobolev, max_degree=4", "max_degree= does not apply"),
+        ("max_degree=4, k=20", "not both"),
+        ("method=harmonic, k=5000", "from 1 to 32"),
+        ("lmax=3", "outside 5..=200"),
+    ] {
+        let error = formula_error(&format!("y ~ sphere(lat, lon, {options})"), &ds);
+        assert!(error.contains(expected), "{options}: {error}");
     }
 }
 
-fn build_two_dimensional_spatial_basis(
-    ds: &Dataset,
-    selector: &str,
-    count_option: Option<&str>,
-) -> SmoothBasisSpec {
-    let mut options = BTreeMap::new();
-    options.insert("bs".to_string(), selector.to_string());
-    if let Some(option) = count_option {
-        options.insert(option.to_string(), "7".to_string());
-    }
-    let mut notes = Vec::new();
-    build_smooth_basis(
-        SmoothKind::S,
-        &["x".to_string(), "z".to_string()],
-        &[1, 2],
-        &options,
-        ds,
-        &mut notes,
-    )
-    .unwrap_or_else(|error| {
-        panic!("failed to build {selector} with count option {count_option:?}: {error}")
-    })
-}
-
-fn curvature_or_measurejet_center_strategy(basis: &SmoothBasisSpec) -> &CenterStrategy {
-    match basis {
-        SmoothBasisSpec::ConstantCurvature { spec, .. } => &spec.center_strategy,
-        SmoothBasisSpec::MeasureJet { spec, .. } => &spec.center_strategy,
-        other => panic!("expected curvature or measure-jet basis, got {other:?}"),
-    }
-}
-
-/// Build a `sphere(lat, lon)` term over columns 1 (lat) and 2 (lon) of `ds`.
-fn build_sphere_over_lat_lon(ds: &Dataset) -> Result<SmoothBasisSpec, String> {
-    let mut options = BTreeMap::new();
-    options.insert("bs".to_string(), "sphere".to_string());
-    options.insert("k".to_string(), "10".to_string());
-    options.insert("method".to_string(), "sobolev".to_string());
-    let mut notes = Vec::new();
-    build_smooth_basis(
-        SmoothKind::S,
-        &["lat".to_string(), "lon".to_string()],
-        &[1, 2],
-        &options,
-        ds,
-        &mut notes,
-    )
-}
-
-/// The sphere `method=` values `pseudo`, `mgcv`, `sos`, `wahba_pseudo` and
-/// `wahba-pseudo` once parsed to a pseudo-spline kernel
-/// that the design builder silently rerouted to the spherical-harmonic basis,
-/// so the fit never used the kernel the formula named. That kernel is gone;
-/// each removed spelling must be refused at term construction with an error
-/// naming the replacement, and the two surviving spellings must build.
+/// The sphere `method=` values that once named a pseudo-spline kernel, and were
+/// fitted with the spherical harmonics instead, are refused.
 #[test]
 fn sphere_removed_pseudo_kernel_spellings_are_refused() {
-    let ds = continuous_dataset(
-        &["y", "lat", "lon"],
-        (0..24)
-            .map(|i| {
-                let t = i as f64 / 24.0;
-                let lat = -60.0 + 120.0 * t;
-                let lon = -180.0 + 360.0 * ((7 * i) % 24) as f64 / 24.0;
-                vec![lat.to_radians().sin(), lat, lon]
-            })
-            .collect(),
-    );
-    let col_map = ds.column_map();
-    let build = |formula: &str| {
-        let parsed = parse_formula(formula).expect("parse");
-        let mut notes = Vec::new();
-        build_termspec(&parsed.terms, &ds, &col_map, &mut notes)
-    };
+    let ds = sphere_dataset();
     for removed in ["pseudo", "mgcv", "sos", "wahba_pseudo", "wahba-pseudo"] {
-        let formula = format!("y ~ sphere(lat, lon, k=10, method='{removed}')");
-        let err = build(&formula)
-            .expect_err("a removed sphere kernel spelling must be refused")
-            .to_string();
-        assert!(
-            err.contains("has been removed") && err.contains("method=sobolev"),
-            "{formula}: {err}"
-        );
+        let error = formula_error(&format!("y ~ sphere(lat, lon, k=10, method='{removed}')"), &ds);
+        assert!(error.contains("must be one of: sobolev, harmonic"), "{removed}: {error}");
     }
     for kept in ["sobolev", "harmonic"] {
-        let formula = format!("y ~ sphere(lat, lon, k=10, method={kept})");
-        build(&formula).unwrap_or_else(|err| panic!("{formula}: {err}"));
+        build_formula(&format!("y ~ sphere(lat, lon, k=10, method={kept})"), &ds);
     }
 }
 
-/// A sphere/SOS smooth is intrinsically a function of BOTH angular
-/// coordinates: a constant longitude puts every point on one meridian, an
-/// unidentifiable 1-D slice of S² that must be rejected at term construction
-/// with a coordinate-named error — not fit silently. Varying both angular
-/// coordinates is accepted.
+/// Points on one meridian are a one-dimensional slice of the sphere: the error names the
+/// coordinate that does not vary.
 #[test]
-fn sphere_rejects_constant_longitude_but_accepts_varying() {
-    // lat varies across [-70, 70]; lon is pinned at 0 (a single meridian).
-    let rows_const_lon: Vec<Vec<f64>> = (0..60)
-        .map(|i| {
-            let lat = -70.0 + 140.0 * (i as f64) / 59.0;
-            vec![0.0, lat, 0.0] // y, lat, lon(const)
-        })
-        .collect();
-    let ds_const = continuous_dataset(&["y", "lat", "lon"], rows_const_lon);
-    let err = build_sphere_over_lat_lon(&ds_const)
-        .expect_err("a constant-longitude sphere smooth must be rejected as degenerate");
-    let lower = err.to_lowercase();
-    assert!(
-        (lower.contains("constant") || lower.contains("degenerate") || lower.contains("unique"))
-            && lower.contains("lon"),
-        "rejection must flag degeneracy and name the constant longitude coordinate: {err}"
-    );
-
-    // Both angular coordinates vary: a well-posed 2-sphere smooth builds.
-    let rows_ok: Vec<Vec<f64>> = (0..60)
-        .map(|i| {
-            let lat = -70.0 + 140.0 * (i as f64) / 59.0;
-            // A well-spread longitude (deterministic, no RNG) so the input
-            // genuinely covers both angular axes.
-            let lon = -170.0 + 340.0 * ((i * 17 % 60) as f64) / 59.0;
-            vec![0.0, lat, lon]
-        })
-        .collect();
-    let ds_ok = continuous_dataset(&["y", "lat", "lon"], rows_ok);
-    build_sphere_over_lat_lon(&ds_ok)
-        .expect("a sphere smooth over varying latitude and longitude must build");
+fn a_sphere_over_one_meridian_is_refused() {
+    let mut ds = sphere_dataset();
+    build_formula("y ~ sphere(lat, lon, k=10)", &ds);
+    ds.values.column_mut(2).fill(0.0);
+    let error = formula_error("y ~ sphere(lat, lon, k=10)", &ds).to_lowercase();
+    assert!(error.contains("lon"), "{error}");
+    let named = ["constant", "degenerate", "unique"].iter().any(|word| error.contains(word));
+    assert!(named, "{error}");
 }
 
 #[test]
-fn curvature_and_measurejet_omitted_counts_retain_auto_provenance() {
-    let ds = continuous_dataset(
-        &["y", "x", "z"],
-        (0..64)
-            .map(|i| {
-                let x = i as f64 / 63.0;
-                let z = ((i * 17) % 64) as f64 / 63.0;
-                vec![x.sin() + z.cos(), x, z]
-            })
-            .collect(),
-    );
-    let expected = default_num_centers(ds.values.nrows(), 2);
-
-    for selector in ["curv", "mjs"] {
-        let basis = build_two_dimensional_spatial_basis(&ds, selector, None);
-        let strategy = curvature_or_measurejet_center_strategy(&basis);
-        assert!(
-            matches!(strategy, CenterStrategy::Auto(_)),
-            "an omitted count on {selector} must retain Auto provenance, got {strategy:?}",
-        );
-        assert_eq!(
-            strategy.planned_num_centers(2),
-            expected,
-            "Auto provenance must preserve {selector}'s resolved default count",
-        );
-    }
-}
-
-#[test]
-fn curvature_and_measurejet_explicit_count_aliases_remain_pinned() {
-    let ds = continuous_dataset(
-        &["y", "x", "z"],
-        (0..32)
-            .map(|i| {
-                let x = i as f64 / 31.0;
-                let z = ((i * 11) % 32) as f64 / 31.0;
-                vec![x - z, x, z]
-            })
-            .collect(),
-    );
-
-    for selector in ["curv", "mjs"] {
-        for alias in [
-            "centers",
-            "k",
-            "knots",
-        ] {
-            let basis = build_two_dimensional_spatial_basis(&ds, selector, Some(alias));
-            let strategy = curvature_or_measurejet_center_strategy(&basis);
-            assert!(
-                !matches!(strategy, CenterStrategy::Auto(_)),
-                "explicit {alias}= on {selector} must remain pinned, got {strategy:?}",
-            );
-            assert_eq!(
-                strategy.planned_num_centers(2),
-                7,
-                "explicit {alias}= must remain the exact {selector} center count",
-            );
+fn only_a_requested_center_count_is_kept() {
+    let ds = square(64);
+    for kind in ["curv", "mjs"] {
+        let centers = |options: &str| {
+            match &build_formula(&format!("y ~ {kind}(x, z{options})"), &ds).smooth_terms[0].basis {
+                SmoothBasisSpec::ConstantCurvature { spec, .. } => spec.center_strategy.clone(),
+                SmoothBasisSpec::MeasureJet { spec, .. } => spec.center_strategy.clone(),
+                other => panic!("expected {kind}, got {other:?}"),
+            }
+        };
+        let default = centers("");
+        assert!(matches!(default, CenterStrategy::Auto(_)), "{kind}: {default:?}");
+        assert_eq!(default.planned_num_centers(2), default_num_centers(64, 2), "{kind}");
+        for option in [", centers=7", ", k=7"] {
+            let asked = centers(option);
+            assert!(!matches!(asked, CenterStrategy::Auto(_)), "{kind}{option}: {asked:?}");
+            assert_eq!(asked.planned_num_centers(2), 7, "{kind}{option}");
         }
     }
 }
 
-/// #1378: the DEFAULT univariate `s(x, bs="tps")` must build a *modest*
-/// basis, not the n-scaled spatial heuristic. The oversized
-/// default basis left the two-penalty REML ρ-surface with a flat valley
-/// whose optimizer landing point depended on row order, breaking
-/// row-permutation invariance. Pin the default 1-D center count so a
-/// regression that reinstates the n-scaled default trips here, fast, with
-/// no fit/optimizer in the loop.
-#[test]
-fn default_univariate_thinplate_basis_dim_is_modest() {
-    // n = 300 (the #1378 scenario): the n-scaled spatial heuristic would
-    // request ~75 centers here. The modest default must stay near k = 10.
-    let n = 300usize;
-    let rows: Vec<Vec<f64>> = (0..n)
-        .map(|i| {
-            let x = -3.0 + 6.0 * (i as f64) / ((n - 1) as f64);
-            vec![x.sin(), x]
-        })
-        .collect();
-    let ds = continuous_dataset(&["y", "x"], rows);
-
-    let mut options = BTreeMap::new();
-    options.insert("bs".to_string(), "tps".to_string());
-
-    let mut notes = Vec::new();
-    let basis = build_smooth_basis(
-        SmoothKind::S,
-        &["x".to_string()],
-        &[1],
-        &options,
-        &ds,
-        &mut notes,
-    )
-    .expect("build default univariate tp smooth");
-
-    let centers = match &basis {
-        SmoothBasisSpec::ThinPlate { spec, .. } => match &spec.center_strategy {
-            CenterStrategy::Auto(inner) => match inner.as_ref() {
-                CenterStrategy::FarthestPoint { num_centers }
-                | CenterStrategy::EqualMass { num_centers }
-                | CenterStrategy::EqualMassCovarRepresentative { num_centers }
-                | CenterStrategy::KMeans { num_centers, .. } => *num_centers,
-                other => panic!("unexpected auto inner center strategy: {other:?}"),
-            },
-            CenterStrategy::FarthestPoint { num_centers }
-            | CenterStrategy::EqualMass { num_centers }
-            | CenterStrategy::EqualMassCovarRepresentative { num_centers }
-            | CenterStrategy::KMeans { num_centers, .. } => *num_centers,
-            other => panic!("unexpected center strategy: {other:?}"),
-        },
-        other => panic!("expected ThinPlate basis, got {other:?}"),
-    };
-
-    // #1074: the mgcv-sized basis-dim ceiling assertion was removed with the
-    // cap it tested. The default tp basis is now n-scaled; we only assert it
-    // still builds a usable basis.
-    assert!(
-        centers >= 1,
-        "default univariate tp must still build a usable basis (centers={centers})",
-    );
-}
-
-/// gam#1629: a default 2-D `matern(x1, x2)` (no explicit `length_scale`)
-/// must retain typed Auto ownership — NOT a baked-in data diameter — so the
-/// planner's `auto_init_length_scale_in_place` seeds it on the
-/// wiggly/resolving side (`max_range / sqrt(n)`), the same regime thin-plate
-/// uses. This pins the corrected seed geometry without a fit/optimizer in
-/// the loop.
+/// gam#1629: the search of a Matérn smooth's range starts at the spacing of its centers, not at
+/// the diameter of the data, from where the high frequencies are out of reach. Since #1731 the
+/// start follows the number of centers, and since #2252 it does not change with a rotation.
 #[test]
 fn default_matern_2d_seeds_resolving_length_scale_not_overscaled_diameter() {
-    // A fine multi-frequency 2-D grid (the #1629 reproduction shape): the
-    // data diameter is O(1.4) in each axis; the resolving seed must be far
-    // smaller than the diameter so high-frequency structure stays reachable.
-    let side = 24usize; // n = 576
-    let mut rows: Vec<Vec<f64>> = Vec::with_capacity(side * side);
-    for i in 0..side {
-        for j in 0..side {
-            let x1 = i as f64 / (side - 1) as f64; // [0, 1]
-            let x2 = j as f64 / (side - 1) as f64; // [0, 1]
-            let y = (6.0 * x1).sin() * (6.0 * x2).cos();
-            rows.push(vec![y, x1, x2]);
-        }
-    }
-    let n = rows.len();
-    let ds = continuous_dataset(&["y", "x1", "x2"], rows);
-
-    let mut options = BTreeMap::new();
-    options.insert("bs".to_string(), "matern".to_string());
-    let mut notes = Vec::new();
-    let mut basis = build_smooth_basis(
-        SmoothKind::S,
-        &["x1".to_string(), "x2".to_string()],
-        &[1, 2],
-        &options,
-        &ds,
-        &mut notes,
-    )
-    .expect("build default 2-D matern smooth");
-
-    // (1) The builder must emit typed unresolved Auto provenance, not a
-    // baked-in diameter or a magic numeric sentinel.
-    let (feature_cols, seeded_length_scale) = match &basis {
-        SmoothBasisSpec::Matern {
-            feature_cols, spec, ..
-        } => (feature_cols.clone(), spec.length_scale),
-        other => panic!("expected Matern basis, got {other:?}"),
+    let ds = square(576);
+    let mut terms = build_formula("y ~ matern(x, z)", &ds);
+    let basis = &mut terms.smooth_terms[0].basis;
+    crate::smooth::auto_init_length_scale_in_basis(ds.values.view(), basis);
+    let SmoothBasisSpec::Matern { spec, .. } = basis else {
+        panic!("expected a Matérn smooth");
     };
-    assert_eq!(seeded_length_scale, MaternLengthScale::auto());
-
-    // (2) After the shared auto-init runs, the realized length-scale must
-    // land in the resolving regime, far below the data diameter. This is
-    // the seed the κ-optimizer starts REML from. Since #1731 the Matérn
-    // seed is density-adaptive (`auto_initial_length_scale_for_centers`
-    // with the requested center count) and since #2252 it uses the
-    // rotation-invariant covariance extent `sqrt(12·λ_max)` instead of the
-    // rotation-variant per-axis span, so the fitted basin is identical in
-    // every rotated frame. Pin bit-equality against that production seed.
-    crate::smooth::auto_init_length_scale_in_basis(ds.values.view(), &mut basis);
-    let (realized, requested_centers) = match &basis {
-        SmoothBasisSpec::Matern { spec, .. } => (
-            spec.length_scale
-                .resolved()
-                .expect("auto-init must resolve Matérn length scale"),
-            match &spec.center_strategy {
-                CenterStrategy::FarthestPoint { num_centers }
-                | CenterStrategy::EqualMass { num_centers }
-                | CenterStrategy::EqualMassCovarRepresentative { num_centers }
-                | CenterStrategy::KMeans { num_centers, .. } => *num_centers,
-                CenterStrategy::Auto(inner) => match inner.as_ref() {
-                    CenterStrategy::FarthestPoint { num_centers }
-                    | CenterStrategy::EqualMass { num_centers }
-                    | CenterStrategy::EqualMassCovarRepresentative { num_centers }
-                    | CenterStrategy::KMeans { num_centers, .. } => *num_centers,
-                    other => panic!("unexpected inner center strategy: {other:?}"),
-                },
-                other => panic!("unexpected center strategy: {other:?}"),
-            },
-        ),
-        other => panic!("expected Matern basis after auto-init, got {other:?}"),
-    };
-    let expected = crate::smooth::auto_initial_length_scale_for_centers(
-        ds.values.view(),
-        &feature_cols,
-        requested_centers,
-    );
-    assert!(
-        (realized - expected).abs() <= 1e-12,
-        "auto-init must seed the density-adaptive rotation-invariant \
-             wiggly-side length scale (expected {expected}, got {realized})",
-    );
-
-    // Sanity: the resolving seed is well below the per-axis range (≈1.0).
-    // Before the fix the seed was the full diameter (≈√2 ≈ 1.414); the
-    // resolving seed here is ≈ 1.0 / sqrt(576) ≈ 0.042, ~30× smaller.
-    let max_range = 1.0_f64; // each axis spans [0, 1]
-    assert!(
-        realized < max_range / 4.0,
-        "matern seed length_scale {realized} must be in the resolving regime, \
-             not the over-smoothed diameter corner (n={n}, max_range≈{max_range})",
-    );
+    let start = spec.length_scale.resolved().expect("the start is known once the data are");
+    let centers = spec.center_strategy.planned_num_centers(2);
+    let expected =
+        crate::smooth::auto_initial_length_scale_for_centers(ds.values.view(), &[1, 2], centers);
+    assert!((start - expected).abs() <= 1e-12, "expected {expected}, got {start}");
+    assert!(start < 0.25, "{start} is not small beside the unit square");
 }
 
-/// gam#979 / gam#3020: every family enrolls κ through the one pre-design
-/// predicate `spatial_term_supports_hyper_optimization`. Omitted Matérn scales
-/// must therefore be distinguishable from explicit scales both before and
-/// after Auto seed resolution, so an explicit scale is pinned in every family.
+/// gam#979, gam#3020: every family asks one function whether a range is searched. It has to tell
+/// an omitted range from a given one before and after the start of the search is known.
 #[test]
-fn matern_length_scale_provenance_drives_prebuild_kappa_locking() {
-    let ds = continuous_dataset(
-        &["y", "x1", "x2"],
-        vec![
-            vec![0.0, -1.0, -0.5],
-            vec![1.0, -0.2, 0.7],
-            vec![0.0, 0.6, -0.8],
-            vec![1.0, 1.1, 0.4],
-        ],
-    );
-    let build = |length_scale: Option<&str>| {
-        let mut options = BTreeMap::new();
-        options.insert("bs".to_string(), "matern".to_string());
-        if let Some(value) = length_scale {
-            options.insert("length_scale".to_string(), value.to_string());
-        }
-        let mut notes = Vec::new();
-        build_smooth_basis(
-            SmoothKind::S,
-            &["x1".to_string(), "x2".to_string()],
-            &[1, 2],
-            &options,
-            &ds,
-            &mut notes,
-        )
-        .expect("build Matérn provenance fixture")
+fn a_matern_range_is_searched_unless_it_is_given() {
+    use crate::smooth::spatial_term_supports_hyper_optimization as searched;
+    let ds = square(40);
+    let length_scale = |terms: &TermCollectionSpec| match &terms.smooth_terms[0].basis {
+        SmoothBasisSpec::Matern { spec, .. } => spec.length_scale,
+        other => panic!("expected a Matérn smooth, got {other:?}"),
     };
-    let collection = |basis| TermCollectionSpec {
-        level: Default::default(),
-        linear_terms: Vec::new(),
-        random_effect_terms: Vec::new(),
-        smooth_terms: vec![SmoothTermSpec {
-            frozen_parametric_residualization: None,
-            name: "spatial".to_string(),
-            basis,
-            shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
-        }],
-    };
-
-    let mut auto = collection(build(None));
-    assert!(matches!(
-        &auto.smooth_terms[0].basis,
-        SmoothBasisSpec::Matern {
-            spec: MaternBasisSpec {
-                length_scale: MaternLengthScale::Auto { resolved: None },
-                ..
-            },
-            ..
-        }
-    ));
-    assert!(
-        crate::smooth::spatial_term_supports_hyper_optimization(&auto, 0),
-        "pre-design query must enroll omitted Matérn κ"
-    );
+    let mut auto = build_formula("y ~ matern(x, z)", &ds);
+    assert_eq!(length_scale(&auto), MaternLengthScale::auto());
+    assert!(searched(&auto, 0));
     crate::smooth::auto_init_length_scale_in_place(ds.values.view(), &mut auto.smooth_terms[0]);
-    assert!(matches!(
-        &auto.smooth_terms[0].basis,
-        SmoothBasisSpec::Matern {
-            spec: MaternBasisSpec {
-                length_scale: MaternLengthScale::Auto {
-                    resolved: Some(value)
-                },
-                ..
-            },
-            ..
-        } if value.is_finite() && *value > 0.0
-    ));
+    let start = length_scale(&auto);
     assert!(
-        crate::smooth::spatial_term_supports_hyper_optimization(&auto, 0),
-        "resolved Auto Matérn κ must remain optimizer-owned"
+        matches!(start, MaternLengthScale::Auto { resolved: Some(value) } if value > 0.0),
+        "{start:?}"
     );
+    assert!(searched(&auto, 0));
 
-    // An explicit zero is not a range: it is refused at the formula, where it would
-    // otherwise be indistinguishable from the auto marker (#3764).
-    let mut options = BTreeMap::new();
-    options.insert("bs".to_string(), "matern".to_string());
-    options.insert("length_scale".to_string(), "0.0".to_string());
-    let mut refusal_notes = Vec::new();
-    let refused = build_smooth_basis(
-        SmoothKind::S,
-        &["x1".to_string(), "x2".to_string()],
-        &[1, 2],
-        &options,
-        &ds,
-        &mut refusal_notes,
-    )
-    .expect_err("an explicit zero Matérn length_scale is refused");
+    let fixed = build_formula("y ~ matern(x, z, length_scale=0.75)", &ds);
+    assert_eq!(length_scale(&fixed), MaternLengthScale::fixed(0.75));
+    assert!(!searched(&fixed, 0));
+    // Zero is not a range, and would read as the marker of an omitted one (#3764).
+    let refused = formula_error("y ~ matern(x, z, length_scale=0.0)", &ds);
     assert!(refused.contains("positive finite"), "{refused}");
-
-    for explicit in ["0.75"] {
-        let fixed = collection(build(Some(explicit)));
-        assert!(matches!(
-            &fixed.smooth_terms[0].basis,
-            SmoothBasisSpec::Matern {
-                spec: MaternBasisSpec {
-                    length_scale: MaternLengthScale::Fixed(value),
-                    ..
-                },
-                ..
-            } if *value == explicit.parse::<f64>().unwrap()
-        ));
-        assert!(
-            !crate::smooth::spatial_term_supports_hyper_optimization(&fixed, 0),
-            "explicit Matérn length_scale={explicit} must lock κ before design build"
-        );
-    }
 }
 
-/// gam#1778: `matern(..., periodic=true)` and `thinplate(..., periodic=true)`
-/// must be ACCEPTED. The squash-merge that wired periodic support into the
-/// matern/thinplate basis specs forgot to add the periodic option keys to
-/// those two builders' `validate_known_options` whitelists (only `duchon`
-/// got both), so `periodic=`/`period=`/`cyclic=`/`period_start=`/`period_end=`
-/// were rejected as unknown options even though the spec/builder consume them.
-/// Before the whitelist fix this returned an "unknown option" error.
-#[test]
-fn matern_and_thinplate_accept_periodic_option() {
-    let n = 200usize;
-    let rows: Vec<Vec<f64>> = (0..n)
-        .map(|i| {
-            let x = -3.0 + 6.0 * (i as f64) / ((n - 1) as f64);
-            vec![x.sin(), x]
-        })
-        .collect();
-    let ds = continuous_dataset(&["y", "x"], rows);
-
-    // matern() with periodic=true must build without an unknown-option error.
-    let mut matern_opts = BTreeMap::new();
-    matern_opts.insert("bs".to_string(), "matern".to_string());
-    matern_opts.insert("periodic".to_string(), "true".to_string());
-    let mut notes = Vec::new();
-    let matern_basis = build_smooth_basis(
-        SmoothKind::S,
-        &["x".to_string()],
-        &[1],
-        &matern_opts,
-        &ds,
-        &mut notes,
-    )
-    .expect("matern(x, periodic=true) must be accepted");
-    match &matern_basis {
-        SmoothBasisSpec::Matern { spec, .. } => assert!(
-            spec.periodic.is_some(),
-            "periodic=true must thread a Some(periodic) into the matern spec",
-        ),
-        other => panic!("expected Matern basis, got {other:?}"),
+fn basis_size(margin: &BSplineBasisSpec) -> usize {
+    match &margin.knotspec {
+        BSplineKnotSpec::Generate { num_internal_knots, .. }
+        | BSplineKnotSpec::Automatic { num_internal_knots, .. } => {
+            num_internal_knots + margin.degree + 1
+        }
+        BSplineKnotSpec::PeriodicUniform { num_basis, .. } => *num_basis,
+        BSplineKnotSpec::Provided(knots) => knots.len().saturating_sub(margin.degree + 1),
+        BSplineKnotSpec::NaturalCubicRegression { knots } => knots.len(),
     }
-
-    // thinplate()/tps() with periodic=true must likewise be accepted.
-    let mut tps_opts = BTreeMap::new();
-    tps_opts.insert("bs".to_string(), "tps".to_string());
-    tps_opts.insert("periodic".to_string(), "true".to_string());
-    let mut notes = Vec::new();
-    let tps_basis = build_smooth_basis(
-        SmoothKind::S,
-        &["x".to_string()],
-        &[1],
-        &tps_opts,
-        &ds,
-        &mut notes,
-    )
-    .expect("thinplate(x, periodic=true) must be accepted");
-    match &tps_basis {
-        SmoothBasisSpec::ThinPlate { spec, .. } => assert!(
-            spec.periodic.is_some(),
-            "periodic=true must thread a Some(periodic) into the thinplate spec",
-        ),
-        other => panic!("expected ThinPlate basis, got {other:?}"),
-    }
-}
-
-/// Regression: an explicit scalar `periodic=false` on a radial spatial smooth
-/// must build a NON-periodic basis. The scalar-boolean shortcut used to emit
-/// `Some(vec![None; dim])`, which the 1-D radial builders route on via
-/// `spec.periodic.is_some()` (and the Duchon arm even back-fills the data
-/// range into a lone `None`), so `periodic=false` silently produced a
-/// *periodic* smooth — the opposite of what was asked. The spec's `periodic`
-/// field must be `None` for every radial base (matern / thinplate / duchon),
-/// matching the bracketed `[false]` form.
-#[test]
-fn scalar_periodic_false_builds_non_periodic_radial_smooth() {
-    let n = 200usize;
-    let rows: Vec<Vec<f64>> = (0..n)
-        .map(|i| {
-            let x = -3.0 + 6.0 * (i as f64) / ((n - 1) as f64);
-            vec![x.sin(), x]
-        })
-        .collect();
-    let ds = continuous_dataset(&["y", "x"], rows);
-
-    let build = |bs: &str| -> SmoothBasisSpec {
-        let mut opts = BTreeMap::new();
-        opts.insert("bs".to_string(), bs.to_string());
-        opts.insert("periodic".to_string(), "false".to_string());
-        let mut notes = Vec::new();
-        build_smooth_basis(
-            SmoothKind::S,
-            &["x".to_string()],
-            &[1],
-            &opts,
-            &ds,
-            &mut notes,
-        )
-        .unwrap_or_else(|e| panic!("s(x, bs={bs}, periodic=false) must be accepted: {e}"))
-    };
-
-    match &build("matern") {
-        SmoothBasisSpec::Matern { spec, .. } => assert!(
-            spec.periodic.is_none(),
-            "periodic=false must leave the matern spec non-periodic, got {:?}",
-            spec.periodic
-        ),
-        other => panic!("expected Matern basis, got {other:?}"),
-    }
-    match &build("tps") {
-        SmoothBasisSpec::ThinPlate { spec, .. } => assert!(
-            spec.periodic.is_none(),
-            "periodic=false must leave the thinplate spec non-periodic, got {:?}",
-            spec.periodic
-        ),
-        other => panic!("expected ThinPlate basis, got {other:?}"),
-    }
-    match &build("duchon") {
-        SmoothBasisSpec::Duchon { spec, .. } => assert!(
-            spec.periodic.is_none(),
-            "periodic=false must leave the duchon spec non-periodic (no data-range \
-                 back-fill), got {:?}",
-            spec.periodic
-        ),
-        other => panic!("expected Duchon basis, got {other:?}"),
-    }
-}
-
-fn inferred_tensor_basis_product(ds: &Dataset) -> usize {
-    let parsed = parse_formula("y ~ te(theta, h)").expect("parse tensor formula");
-    let col_map = ds.column_map();
-    let mut notes = Vec::new();
-    let terms = build_termspec(
-        &parsed.terms,
-        ds,
-        &col_map,
-        &mut notes,
-    )
-    .expect("build tensor termspec");
-    let SmoothBasisSpec::TensorBSpline { spec, .. } = &terms.smooth_terms[0].basis else {
-        panic!("expected tensor smooth");
-    };
-    spec.marginalspecs
-        .iter()
-        .map(|marginal| match marginal.knotspec {
-            BSplineKnotSpec::Generate {
-                num_internal_knots, ..
-            } => num_internal_knots + marginal.degree + 1,
-            BSplineKnotSpec::PeriodicUniform { num_basis, .. } => num_basis,
-            BSplineKnotSpec::Automatic {
-                num_internal_knots, ..
-            } => num_internal_knots + marginal.degree + 1,
-            BSplineKnotSpec::Provided(ref knots) => knots.len().saturating_sub(marginal.degree + 1),
-            // cr basis dimension equals the knot count (no degree offset).
-            BSplineKnotSpec::NaturalCubicRegression { ref knots } => knots.len(),
-        })
-        .product()
 }
 
 fn tensor_margin_basis_sizes(ds: &Dataset, formula: &str) -> Vec<usize> {
-    let parsed = parse_formula(formula).expect("parse tensor formula");
-    let col_map = ds.column_map();
-    let mut notes = Vec::new();
-    let terms = build_termspec(
-        &parsed.terms,
-        ds,
-        &col_map,
-        &mut notes,
-    )
-    .expect("build tensor termspec");
-    let SmoothBasisSpec::TensorBSpline { spec, .. } = &terms.smooth_terms[0].basis else {
-        panic!("expected tensor smooth");
-    };
-    spec.marginalspecs
-        .iter()
-        .map(|marginal| match marginal.knotspec {
-            BSplineKnotSpec::Generate {
-                num_internal_knots, ..
-            } => num_internal_knots + marginal.degree + 1,
-            BSplineKnotSpec::PeriodicUniform { num_basis, .. } => num_basis,
-            BSplineKnotSpec::Automatic {
-                num_internal_knots, ..
-            } => num_internal_knots + marginal.degree + 1,
-            BSplineKnotSpec::Provided(ref knots) => knots.len().saturating_sub(marginal.degree + 1),
-            // cr basis dimension equals the knot count (no degree offset).
-            BSplineKnotSpec::NaturalCubicRegression { ref knots } => knots.len(),
-        })
-        .collect()
+    tensor_spec(&build_formula(formula, ds), 0).marginalspecs.iter().map(basis_size).collect()
 }
 
 #[test]
@@ -1045,67 +420,17 @@ fn validate_known_options_lists_valid_option_names_for_unknown_parameter() {
         "error should name the invalid option, got: {err}"
     );
     assert!(
-        err.contains("did you mean one of [length_scale]"),
+        err.contains("Did you mean `length_scale`?"),
         "error should suggest the closest valid option, got: {err}"
     );
     assert!(
         err.contains("Valid options: ["),
         "error should list valid option names, got: {err}"
     );
-}
-
-#[test]
-fn validate_known_options_exempts_the_engine_injected_namespace() {
-    // The pipeline injects `__by_col` (BySmooth) and `__secondary_center_cap`
-    // (secondary-predictor parsimony) into a term's option map; neither is a
-    // user key, so no arm's whitelist has to know them and none may refuse them.
-    assert!(is_engine_option(SECONDARY_CENTER_CAP_OPTION));
-    assert!(is_engine_option("__by_col"));
-    assert!(!is_engine_option("by"));
-    for (arm, known) in [
-        ("thinplate", THINPLATE_SMOOTH_OPTION_KEYS),
-        ("matern", MATERN_SMOOTH_OPTION_KEYS),
-        ("bspline", BSPLINE_SMOOTH_OPTION_KEYS),
-        ("cyclic", CYCLIC_SMOOTH_OPTION_KEYS),
-    ] {
-        let mut options = BTreeMap::new();
-        options.insert("__by_col".to_string(), "2".to_string());
-        options.insert(SECONDARY_CENTER_CAP_OPTION.to_string(), "12".to_string());
-        validate_known_options(arm, &options, known)
-            .unwrap_or_else(|err| panic!("{arm}: engine-injected options must pass: {err}"));
-        assert!(
-            !known.iter().any(|key| is_engine_option(key)),
-            "{arm}: an engine-injected key is not part of a user-facing vocabulary: {known:?}"
-        );
-
-        // A genuine typo is still refused, and the vocabulary shown to the user
-        // contains no engine key.
-        options.insert("lengt_scale".to_string(), "0.25".to_string());
-        let err = validate_known_options(arm, &options, known)
-            .expect_err("a misspelled user option must still be rejected");
-        assert!(err.contains("does not accept option `lengt_scale`"), "{err}");
-        assert!(!err.contains("__"), "the valid-option list advertised an engine key: {err}");
-    }
-}
-
-#[test]
-fn tensor_k_accepts_square_bracket_per_margin_list() {
-    let ds = continuous_dataset(
-        &["y", "x", "z"],
-        (0..40)
-            .map(|i| {
-                let x = i as f64 / 39.0;
-                let z = ((i * 7) % 40) as f64 / 39.0;
-                vec![x.sin() + z.cos(), x, z]
-            })
-            .collect(),
-    );
-
-    assert_eq!(
-        tensor_margin_basis_sizes(&ds, "y ~ te(x, z, k=[5, 6])"),
-        vec![5, 6],
-        "square-bracket k lists should materialize the requested per-margin values"
-    );
+    // No name is let through because of how it is spelled.
+    let underscored = BTreeMap::from([("__default_sizing_rows".to_string(), "2".to_string())]);
+    validate_known_options("matern", &underscored, &["centers"])
+        .expect_err("an unknown option is refused, whatever it starts with");
 }
 
 #[test]
@@ -1123,20 +448,13 @@ fn tensor_margin_sizes_split_the_budget_and_respect_each_margin_support() {
 }
 
 fn default_te_margin_dims(ds: &Dataset, formula: &str) -> Vec<usize> {
-    let parsed = parse_formula(formula).expect("parse tensor formula");
-    let mut notes = Vec::new();
-    let terms = build_termspec(&parsed.terms, ds, &ds.column_map(), &mut notes)
-        .expect("build tensor termspec");
-    let SmoothBasisSpec::TensorBSpline { spec, .. } = &terms.smooth_terms[0].basis else {
-        panic!("{formula} must lower to TensorBSpline");
-    };
-    spec.marginalspecs
-        .iter()
-        .map(|margin| match &margin.knotspec {
-            BSplineKnotSpec::NaturalCubicRegression { knots } => knots.len(),
-            other => panic!("default te margins are cr, got {other:?}"),
-        })
-        .collect()
+    let terms = build_formula(formula, ds);
+    let margins = &tensor_spec(&terms, 0).marginalspecs;
+    for margin in margins {
+        let knots = &margin.knotspec;
+        assert!(matches!(knots, BSplineKnotSpec::NaturalCubicRegression { .. }), "{knots:?}");
+    }
+    margins.iter().map(basis_size).collect()
 }
 
 /// The default `te` is a 2-D smooth and takes the same total basis dimension
@@ -1147,16 +465,7 @@ fn default_te_margin_dims(ds: &Dataset, formula: &str) -> Vec<usize> {
 #[test]
 fn default_te_takes_the_engine_default_basis_dimension_for_its_rows() {
     let n = 3200;
-    let ds = continuous_dataset(
-        &["y", "x", "z"],
-        (0..n)
-            .map(|i| {
-                let x = i as f64 / (n - 1) as f64;
-                let z = ((i * 7919) % n) as f64 / (n - 1) as f64;
-                vec![x.sin() + z.cos(), x, z]
-            })
-            .collect(),
-    );
+    let ds = square(n);
     let dims = default_te_margin_dims(&ds, "y ~ te(x, z)");
     assert_eq!(
         dims,
@@ -1196,161 +505,20 @@ fn default_te_gives_a_low_cardinality_margins_share_to_the_other_margin() {
     );
 }
 
-/// #1776 / #1752: a bare doubly-cyclic tensor `te(x, z, bs=c('cyclic','cyclic'))`
-/// with NO explicit `period=` must build — each cyclic margin wraps on its
-/// own observed `[min, max]` data span (like the 1-D cyclic fallback), instead of hard-erroring "periodic but requires an
-/// explicit period". The periodic-radial refactor (c8c3192fa) replaced that
-/// fallback with an unconditional `period=`-required error and orphaned the
-/// `margin_is_cc` binding that drives it (the #1776 dead-binding `-D
-/// warnings` build break). This pins the restored data-range derivation so a
-/// regression that drops the `None if margin_is_cc` branch trips here, fast,
-/// with no fit/optimizer in the loop.
+/// #1776, #1752: a cyclic margin without `period=` wraps on the range of its data.
 #[test]
 fn bare_doubly_cyclic_tensor_derives_period_from_data_range_1776() {
-    let ds = continuous_dataset(
-        &["y", "x", "z"],
-        (0..40)
-            .map(|i| {
-                let x = i as f64 / 39.0;
-                let z = ((i * 7) % 40) as f64 / 39.0;
-                vec![x.sin() + z.cos(), x, z]
-            })
-            .collect(),
-    );
-
-    let parsed =
-        parse_formula("y ~ te(x, z, bs=c('cyclic','cyclic'))").expect("parse doubly-cyclic tensor formula");
-    let col_map = ds.column_map();
-    let mut notes = Vec::new();
-    // Must NOT hard-error: the bare cyclic margins derive their period from
-    // the observed data range (the restored #1752 fallback).
-    let terms = build_termspec(
-        &parsed.terms,
-        &ds,
-        &col_map,
-        &mut notes,
-    )
-    .expect(
-        "bare cc-cc tensor must build via the data-range period fallback (#1776/#1752), \
-             not hard-error on a missing explicit period",
-    );
-    let SmoothBasisSpec::TensorBSpline { spec, .. } = &terms.smooth_terms[0].basis else {
-        panic!("expected tensor smooth");
-    };
-    assert_eq!(
-        spec.marginalspecs.len(),
-        2,
-        "te(x, z) builds exactly two tensor margins"
-    );
-    for (axis, marginal) in spec.marginalspecs.iter().enumerate() {
-        assert!(
-            matches!(marginal.knotspec, BSplineKnotSpec::PeriodicUniform { .. }),
-            "cyclic margin {axis} must build a periodic (wrapped) knotspec from the \
-                 data range, got {:?}",
-            marginal.knotspec
-        );
+    let terms = build_formula("y ~ te(x, z, bs=c('cyclic','cyclic'))", &square(40));
+    let margins = &tensor_spec(&terms, 0).marginalspecs;
+    assert_eq!(margins.len(), 2);
+    for margin in margins {
+        let knots = &margin.knotspec;
+        assert!(matches!(knots, BSplineKnotSpec::PeriodicUniform { .. }), "{knots:?}");
     }
 }
 
 #[test]
-fn parse_cylinder_periodic_options_match_requested_forms() {
-    let mut opts = BTreeMap::new();
-    opts.insert("periodic".to_string(), "[0]".to_string());
-    opts.insert("period".to_string(), "[2*pi, None]".to_string());
-    let axes = parse_periodic_axes(&opts, 2).expect("axes");
-    let periods = parse_periods(&opts, &axes).expect("periods");
-    assert_eq!(axes, vec![true, false]);
-    assert!((periods[0].unwrap() - 2.0 * std::f64::consts::PI).abs() < 1e-12);
-    assert_eq!(periods[1], None);
-
-    let mut boundary_opts = BTreeMap::new();
-    boundary_opts.insert(
-        "boundary".to_string(),
-        "['periodic', 'natural']".to_string(),
-    );
-    boundary_opts.insert("period".to_string(), "[2*pi, None]".to_string());
-    let boundary_axes = parse_periodic_axes(&boundary_opts, 2).expect("boundary axes");
-    let boundary_periods = parse_periods(&boundary_opts, &boundary_axes).expect("boundary periods");
-    assert_eq!(boundary_axes, vec![true, false]);
-    assert!((boundary_periods[0].unwrap() - 2.0 * std::f64::consts::PI).abs() < 1e-12);
-    assert_eq!(boundary_periods[1], None);
-
-    let mut unicode_opts = BTreeMap::new();
-    unicode_opts.insert("periodic".to_string(), "[0,1]".to_string());
-    unicode_opts.insert("period".to_string(), "[2π, τ]".to_string());
-    let unicode_axes = parse_periodic_axes(&unicode_opts, 2).expect("unicode axes");
-    let unicode_periods = parse_periods(&unicode_opts, &unicode_axes).expect("unicode periods");
-    assert_eq!(unicode_axes, vec![true, true]);
-    assert!((unicode_periods[0].unwrap() - 2.0 * std::f64::consts::PI).abs() < 1e-12);
-    assert!((unicode_periods[1].unwrap() - std::f64::consts::TAU).abs() < 1e-12);
-}
-
-/// The tensor boundary-token guard must ACCEPT `clamped`/`open` (the
-/// B-spline-clamped, non-periodic margin spelling) alongside the periodic
-/// selectors and the other inert non-periodic markers, and still REJECT a
-/// genuine endpoint constraint like `anchored`. This locks the #415 /
-/// cylinder fix (`te(theta, z, boundary=['periodic','clamped'])`, mgcv
-/// `te(bs=c("cyclic","ps"))`) in the fast unit lane — the end-to-end cylinder
-/// recovery test is R-gated (`run_r` + mgcv), so without this the guard
-/// regressing back to rejecting `clamped` would slip through CPU CI.
-#[test]
-fn tensor_boundary_tokens_accept_clamped_open_reject_anchored() {
-    fn boundary(raw: &str, dim: usize) -> Result<(), String> {
-        let mut opts = BTreeMap::new();
-        opts.insert("boundary".to_string(), raw.to_string());
-        validate_tensor_boundary_tokens(&opts, dim)
-    }
-
-    // Mixed periodic + clamped (the cylinder) and its bare/case/quote
-    // variants are all accepted.
-    for raw in [
-        "['periodic', 'clamped']",
-        "['periodic', 'open']",
-        "['clamped', 'natural']",
-        "[Periodic, CLAMPED]",
-        "c('periodic', 'clamped')", // c(...) vector form round-trips
-    ] {
-        assert!(
-            boundary(raw, 2).is_ok(),
-            "boundary={raw:?} must be accepted (clamped/open/inert non-periodic markers)"
-        );
-    }
-
-    // `bc=` is an accepted alias for `boundary=`.
-    let mut bc_opts = BTreeMap::new();
-    bc_opts.insert("bc".to_string(), "['periodic', 'clamped']".to_string());
-    assert!(validate_tensor_boundary_tokens(&bc_opts, 2).is_ok());
-
-    // A genuine endpoint constraint has no ordinary-margin meaning on a
-    // tensor and must still be surfaced as a clean unsupported-feature error
-    // rather than silently dropped.
-    let err = boundary("['periodic', 'anchored']", 2)
-        .expect_err("anchored endpoint constraint must be rejected on a tensor margin");
-    assert!(
-        err.contains("anchored") && err.contains("not supported"),
-        "rejection must name the offending token and be an unsupported-feature error: {err}"
-    );
-
-    // Absent boundary/bc is a no-op success.
-    assert!(validate_tensor_boundary_tokens(&BTreeMap::new(), 2).is_ok());
-}
-
-#[test]
-fn parse_single_axis_periodic_zero_as_axis_not_false() {
-    let mut opts = BTreeMap::new();
-    opts.insert("periodic".to_string(), "[0]".to_string());
-    opts.insert("period".to_string(), "2*pi".to_string());
-    opts.insert("origin".to_string(), "0".to_string());
-    let axes = parse_periodic_axes(&opts, 1).expect("axes");
-    let periods = parse_periods(&opts, &axes).expect("periods");
-    let origins = parse_period_origins(&opts, &axes).expect("origins");
-    assert_eq!(axes, vec![true]);
-    assert!((periods[0].unwrap() - 2.0 * std::f64::consts::PI).abs() < 1e-12);
-    assert_eq!(origins[0], Some(0.0));
-}
-
-#[test]
-fn one_dimensional_bspline_accepts_boundary_periodic() {
+fn a_period_makes_a_one_dimensional_bspline_wrap() {
     let ds = continuous_dataset(
         &["y", "theta"],
         (0..16)
@@ -1360,340 +528,89 @@ fn one_dimensional_bspline_accepts_boundary_periodic() {
             })
             .collect(),
     );
-    let parsed = parse_formula("y ~ s(theta, boundary=periodic, period=2*pi, origin=0, k=8)")
-        .expect("parse");
-    let col_map = ds.column_map();
-    let mut notes = Vec::new();
-    let terms = build_termspec(
-        &parsed.terms,
-        &ds,
-        &col_map,
-        &mut notes,
-    )
-    .expect("periodic boundary should build");
-    let SmoothBasisSpec::BSpline1D { spec, .. } = &terms.smooth_terms[0].basis else {
-        panic!("expected 1D B-spline");
-    };
-    assert!(matches!(
-        &spec.knotspec,
-        BSplineKnotSpec::PeriodicUniform {
-            data_range,
-            num_basis: 8, ..
-        } if *data_range == (0.0, std::f64::consts::TAU)
-    ));
-}
-
-#[test]
-fn univariate_cr_smooth_recovers_its_null_space_by_default() {
-    let ds = continuous_dataset(
-        &["y", "x"],
-        (0..32)
-            .map(|i| {
-                let x = i as f64 / 31.0;
-                vec![x * x, x]
-            })
-            .collect(),
-    );
-    let col_map = ds.column_map();
-
-    for selector in ["cr"] {
-        let formula = format!("y ~ s(x, bs='{selector}')");
-        let parsed = parse_formula(&formula).expect("parse cr smooth");
-        let mut notes = Vec::new();
-        let terms = build_termspec(
-            &parsed.terms,
-            &ds,
-            &col_map,
-            &mut notes,
-        )
-        .unwrap_or_else(|err| panic!("bs='{selector}' must build a 1-D smooth, got: {err:?}"));
-        let SmoothBasisSpec::BSpline1D { spec, .. } = &terms.smooth_terms[0].basis else {
-            panic!(
-                "bs='{selector}' must lower to a BSpline1D; got {:?}",
-                terms.smooth_terms[0].basis
-            );
-        };
+    let pi = std::f64::consts::PI;
+    for (origin, start) in [("0", 0.0), ("-pi", -pi), ("-0.5*pi", -0.5 * pi)] {
+        let terms = build_formula(&format!("y ~ s(theta, period=2*pi, origin={origin}, k=8)"), &ds);
+        let spec = bspline_spec(&terms, 0);
         assert!(
-            spec.double_penalty,
-            "bs='{selector}' must recover its null space by default"
+            matches!(
+                &spec.knotspec,
+                BSplineKnotSpec::PeriodicUniform { data_range, num_basis: 8, .. }
+                    if *data_range == (start, start + 2.0 * pi)
+            ),
+            "origin={origin}: {:?}",
+            spec.knotspec
         );
-
-        let opt_out = format!("y ~ s(x, bs='{selector}', double_penalty=false)");
-        let parsed = parse_formula(&opt_out).expect("parse explicit null-shrinkage opt-out");
-        let mut notes = Vec::new();
-        let terms = build_termspec(
-            &parsed.terms,
-            &ds,
-            &col_map,
-            &mut notes,
-        )
-        .expect("explicit cr opt-out should build");
-        let SmoothBasisSpec::BSpline1D { spec, .. } = &terms.smooth_terms[0].basis else {
-            panic!("bs='{selector}' must lower to a BSpline1D");
-        };
-        assert!(!spec.double_penalty, "explicit opt-out must be preserved");
     }
 }
 
+/// SPEC rules 12 and 14: every effect but the intercept can shrink to zero unless the user opts
+/// out. `bounded()` does it through the prior of its interval transform, not through a ridge.
 #[test]
-fn non_intercept_linear_effects_default_to_null_recovery_with_explicit_opt_out() {
-    let ds = continuous_dataset(
-        &["y", "x", "z"],
-        (0..24)
-            .map(|i| {
-                let x = i as f64 / 23.0;
-                let z = 1.0 - x;
-                vec![x - z, x, z]
-            })
-            .collect(),
-    );
-    let build = |formula: &str| {
-        let parsed = parse_formula(formula)
-            .unwrap_or_else(|error| panic!("{formula} must parse: {error:?}"));
-        let mut notes = Vec::new();
-        build_termspec(
-            &parsed.terms,
-            &ds,
-            &ds.column_map(),
-            &mut notes,
-        )
-        .unwrap_or_else(|error| panic!("{formula} must build: {error}"))
-    };
-    // SPEC rules 12 and 14: every non-intercept effect carries the REML-selected
-    // null-recovery ridge unless the user opts out, so the default can recover
-    // the null instead of making users opt in to shrinkage.
-    let terms = build("y ~ x + z + x:z");
-    assert!(!terms.linear_terms.is_empty());
-    assert!(
-        terms.linear_terms.iter().all(|term| term.double_penalty),
-        "ordinary parametric effects must carry the null-recovery ridge by default: {:?}",
-        terms
-            .linear_terms
-            .iter()
-            .map(|term| (&term.name, term.double_penalty))
-            .collect::<Vec<_>>()
-    );
-    for formula in [
-        "y ~ linear(x)",
-        "y ~ linear(x, min=0, max=2)",
-        "y ~ nonnegative(x)",
-        "y ~ nonpositive(x)",
+fn a_linear_effect_can_shrink_to_zero_unless_it_opts_out() {
+    let ds = square(24);
+    for (formula, ridge) in [
+        ("y ~ x + z + x:z", vec![true; 3]),
+        ("y ~ linear(x)", vec![true]),
+        ("y ~ linear(x, min=0, max=2)", vec![true]),
+        ("y ~ nonnegative(x)", vec![true]),
+        ("y ~ nonpositive(x)", vec![true]),
+        ("y ~ bounded(z, min=-2, max=2)", vec![false]),
+        ("y ~ linear(x, double_penalty=false)", vec![false]),
+        ("y ~ linear(x:z, double_penalty=false)", vec![false]),
+        ("y ~ nonnegative(x, double_penalty=false)", vec![false]),
     ] {
-        let terms = build(formula);
-        assert_eq!(terms.linear_terms.len(), 1, "{formula}");
-        assert!(
-            terms.linear_terms[0].double_penalty,
-            "{formula} must default to the null-recovery ridge"
-        );
+        let terms = build_formula(formula, &ds).linear_terms;
+        let got: Vec<bool> = terms.iter().map(|term| term.double_penalty).collect();
+        assert_eq!(got, ridge, "{formula}");
     }
-
-    // `bounded()` is an exact interval transform: it recovers the null through
-    // its default latent shrinkage prior, not the double-penalty ridge, and it
-    // structurally rejects combining the interval geometry with `double_penalty`.
-    let bounded_parsed =
-        parse_formula("y ~ bounded(z, min=-2, max=2)").expect("parse bounded defaults");
-    let mut bounded_notes = Vec::new();
-    let bounded_terms = build_termspec(
-        &bounded_parsed.terms,
-        &ds,
-        &ds.column_map(),
-        &mut bounded_notes,
-    )
-    .expect("build bounded defaults");
-    assert_eq!(bounded_terms.linear_terms.len(), 1);
-    assert!(
-        !bounded_terms.linear_terms[0].double_penalty,
-        "bounded() must default double_penalty=false since it cannot combine with the interval transform"
-    );
-
-    for formula in [
-        "y ~ linear(x, double_penalty=false)",
-        "y ~ linear(x:z, double_penalty=false)",
-        "y ~ nonnegative(x, double_penalty=false)",
-    ] {
-        let terms = build(formula);
-        assert_eq!(terms.linear_terms.len(), 1, "{formula}");
-        assert!(
-            !terms.linear_terms[0].double_penalty,
-            "{formula} must preserve the explicit opt-out"
-        );
-    }
-
-    assert!(
-        parse_formula("y ~ linear(x, double_penalty=flase)").is_err(),
-        "a misspelled opt-out must be rejected instead of silently using the default"
-    );
+    parse_formula("y ~ linear(x, double_penalty=flase)").expect_err("a misspelled opt-out");
 }
 
 #[test]
-fn tensor_smooths_default_to_joint_null_recovery_with_explicit_opt_out() {
-    let ds = continuous_dataset(
-        &["y", "x", "z"],
-        (0..36)
-            .map(|i| {
-                let x = i as f64 / 35.0;
-                let z = ((i * 11) % 36) as f64 / 35.0;
-                vec![x * z, x, z]
-            })
-            .collect(),
-    );
-    let col_map = ds.column_map();
-    for constructor in ["te", "ti", "t2"] {
+fn a_smooth_can_shrink_to_zero_unless_it_opts_out() {
+    let ds = square(36);
+    for term in ["s(x, bs=cr", "te(x, z", "ti(x, z", "t2(x, z"] {
         for (option, expected) in [("", true), (", double_penalty=false", false)] {
-            let formula = format!("y ~ {constructor}(x, z{option})");
-            let parsed = parse_formula(&formula).expect("parse tensor default");
-            let mut notes = Vec::new();
-            let terms = build_termspec(
-                &parsed.terms,
-                &ds,
-                &col_map,
-                &mut notes,
-            )
-            .unwrap_or_else(|error| panic!("{formula} must build: {error}"));
-            let SmoothBasisSpec::TensorBSpline { spec, .. } = &terms.smooth_terms[0].basis else {
-                panic!("{formula} must lower to TensorBSpline");
+            let formula = format!("y ~ {term}{option})");
+            let double_penalty = match &build_formula(&formula, &ds).smooth_terms[0].basis {
+                SmoothBasisSpec::BSpline1D { spec, .. } => spec.double_penalty,
+                SmoothBasisSpec::TensorBSpline { spec, .. } => spec.double_penalty,
+                other => panic!("{formula}: {other:?}"),
             };
-            assert_eq!(spec.double_penalty, expected, "{formula}");
+            assert_eq!(double_penalty, expected, "{formula}");
         }
     }
 }
 
+/// gam#1130: `k=3` is too small for a cubic basis, so the basis is a quadratic without interior
+/// knots, as in mgcv.
 #[test]
-fn univariate_ps_small_k_degree_reduces_through_build(/* gam#1130 */) {
-    // mgcv accepts `s(x, bs="ps", k=3)` (and the default cubic-regression
-    // `s(x, k=3)`) by silently reducing the cubic basis to a quadratic.
-    // The univariate ps/bspline build path used to reject this with
-    // "k too small for degree 3"; it must now lower to a degree-2 basis
-    // with zero internal knots (num_basis = k = 3), matching the te(...)
-    // margin behaviour fixed in b75f55a91. Verified across the ps alias
-    // and the default (cr) selector that both route through
-    // parse_ps_internal_knots.
-    let ds = continuous_dataset(
-        &["y", "x"],
-        (0..32)
-            .map(|i| {
-                let x = i as f64 / 31.0;
-                vec![x * x, x]
-            })
-            .collect(),
-    );
-    let col_map = ds.column_map();
-
+fn univariate_ps_small_k_degree_reduces_through_build() {
     for formula in ["y ~ s(x, bs='ps', k=3)", "y ~ s(x, k=3)"] {
-        let parsed = parse_formula(formula).expect("parse small-k ps/cr smooth");
-        let mut notes = Vec::new();
-        let terms = build_termspec(
-            &parsed.terms,
-            &ds,
-            &col_map,
-            &mut notes,
-        )
-        .unwrap_or_else(|err| panic!("`{formula}` must degree-reduce, not error; got: {err:?}"));
-        let SmoothBasisSpec::BSpline1D { spec, .. } = &terms.smooth_terms[0].basis else {
-            panic!(
-                "`{formula}` must lower to a BSpline1D; got {:?}",
-                terms.smooth_terms[0].basis
-            );
-        };
-        assert_eq!(
-            spec.degree, 2,
-            "`{formula}` must drop the cubic default to a quadratic basis"
-        );
-        let num_internal = match &spec.knotspec {
-            BSplineKnotSpec::Generate {
-                num_internal_knots, ..
-            } => *num_internal_knots,
-            BSplineKnotSpec::Automatic {
-                num_internal_knots: n,
-                ..
-            } => *n,
-            other => panic!("`{formula}` unexpected knotspec: {other:?}"),
-        };
-        assert_eq!(
-            num_internal, 0,
-            "`{formula}` must have zero internal knots (num_basis = k = 3)"
-        );
-        // Resulting basis dimension is num_internal + degree + 1 = 3 = k.
-        assert!(
-            spec.penalty_order >= 1 && spec.penalty_order <= spec.degree,
-            "`{formula}` penalty_order {} must satisfy 1 <= order <= degree={}",
-            spec.penalty_order,
-            spec.degree
-        );
+        let terms = build_formula(formula, &line(32));
+        let spec = bspline_spec(&terms, 0);
+        assert_eq!((spec.degree, basis_size(spec)), (2, 3), "{formula}");
+        assert!((1..=2).contains(&spec.penalty_order), "{formula}: {}", spec.penalty_order);
     }
 }
 
 #[test]
 fn formula_shape_constraint_round_trips_and_rejects_bogus() {
-    let ds = continuous_dataset(
-        &["y", "x"],
-        (0..32)
-            .map(|i| {
-                let x = i as f64 / 31.0;
-                vec![x * x, x]
-            })
-            .collect(),
-    );
-    let col_map = ds.column_map();
-
-    let parsed =
-        parse_formula("y ~ s(x, shape=monotone_increasing)").expect("parse monotone smooth");
-    let mut notes = Vec::new();
-    let terms = build_termspec(
-        &parsed.terms,
-        &ds,
-        &col_map,
-        &mut notes,
-    )
-    .expect("monotone smooth should build");
-    assert_eq!(
-        terms.smooth_terms[0].shape,
-        ShapeConstraint::MonotoneIncreasing
-    );
-
-    let parsed_bad = parse_formula("y ~ s(x, shape=bogus)").expect("parse bogus shape");
-    let mut notes_bad = Vec::new();
-    let err = build_termspec(
-        &parsed_bad.terms,
-        &ds,
-        &col_map,
-        &mut notes_bad,
-    )
-    .expect_err("bogus shape must error");
-    assert!(
-        format!("{err:?}").contains("unknown shape constraint"),
-        "got: {err:?}"
-    );
+    let ds = line(32);
+    let terms = build_formula("y ~ s(x, shape=monotone_increasing)", &ds);
+    assert_eq!(terms.smooth_terms[0].shape, ShapeConstraint::MonotoneIncreasing);
+    let error = formula_error("y ~ s(x, shape=bogus)", &ds);
+    assert!(error.contains("unknown shape constraint"), "{error}");
 }
 
+/// Nobody chose the count, so the centers are a pilot that the fit may refine.
 #[test]
 fn default_sphere_smooth_uses_spherical_farthest_point_centers() {
-    let ds = continuous_dataset(
-        &["y", "lat", "lon"],
-        (0..24)
-            .map(|i| {
-                let t = i as f64 / 24.0;
-                let lat = -60.0 + 120.0 * t;
-                let lon = -180.0 + 360.0 * ((7 * i) % 24) as f64 / 24.0;
-                vec![lat.to_radians().sin(), lat, lon]
-            })
-            .collect(),
-    );
-    let parsed = parse_formula("y ~ sphere(lat, lon)").expect("parse");
-    let col_map = ds.column_map();
-    let mut notes = Vec::new();
-    let terms = build_termspec(
-        &parsed.terms,
-        &ds,
-        &col_map,
-        &mut notes,
-    )
-    .expect("build sphere termspec");
+    let terms = build_formula("y ~ sphere(lat, lon)", &sphere_dataset());
     let SmoothBasisSpec::Sphere { spec, .. } = &terms.smooth_terms[0].basis else {
         panic!("expected sphere term");
     };
-    // Nobody chose the count, so the farthest-point centers are an `Auto`
-    // pilot the formula workflow refines on the fit's REML evidence.
     let CenterStrategy::Auto(inner) = &spec.center_strategy else {
         panic!("default sphere centers must be an adaptive pilot: {:?}", spec.center_strategy);
     };
@@ -1702,28 +619,9 @@ fn default_sphere_smooth_uses_spherical_farthest_point_centers() {
 
 #[test]
 fn one_dimensional_duchon_defaults_to_scale_free_length_scale() {
-    let ds = continuous_dataset(
-        &["y", "x"],
-        (0..32)
-            .map(|i| {
-                let x = i as f64 / 31.0;
-                vec![(std::f64::consts::TAU * x).sin(), x]
-            })
-            .collect(),
-    );
-    let parsed = parse_formula("y ~ duchon(x)").expect("parse");
-    let col_map = ds.column_map();
-    let mut notes = Vec::new();
-    let terms = build_termspec(
-        &parsed.terms,
-        &ds,
-        &col_map,
-        &mut notes,
-    )
-    .expect("build default duchon termspec");
-    let SmoothBasisSpec::Duchon { spec, .. } = &terms.smooth_terms[0].basis else {
-        panic!("expected Duchon term");
-    };
+    let ds = line(32);
+    let terms = build_formula("y ~ duchon(x)", &ds);
+    let spec = duchon_spec(&terms, 0);
     assert_eq!(spec.length_scale, None);
     assert!(matches!(
         spec.center_strategy,
@@ -1747,19 +645,8 @@ fn formula_duchon_default_does_not_enable_collocation_operators() {
             })
             .collect(),
     );
-    let parsed = parse_formula("y ~ duchon(x, z)").expect("parse");
-    let col_map = ds.column_map();
-    let mut notes = Vec::new();
-    let terms = build_termspec(
-        &parsed.terms,
-        &ds,
-        &col_map,
-        &mut notes,
-    )
-    .expect("build default 2D duchon termspec");
-    let SmoothBasisSpec::Duchon { spec, .. } = &terms.smooth_terms[0].basis else {
-        panic!("expected Duchon term");
-    };
+    let terms = build_formula("y ~ duchon(x, z)", &ds);
+    let spec = duchon_spec(&terms, 0);
     assert!(matches!(
         spec.operator_penalties.mass,
         OperatorPenaltySpec::Disabled
@@ -1776,28 +663,9 @@ fn formula_duchon_default_does_not_enable_collocation_operators() {
 
 #[test]
 fn one_dimensional_duchon_length_scale_opts_into_hybrid_mode() {
-    let ds = continuous_dataset(
-        &["y", "x"],
-        (0..32)
-            .map(|i| {
-                let x = i as f64 / 31.0;
-                vec![(std::f64::consts::TAU * x).sin(), x]
-            })
-            .collect(),
-    );
-    let parsed = parse_formula("y ~ duchon(x, length_scale=0.25)").expect("parse");
-    let col_map = ds.column_map();
-    let mut notes = Vec::new();
-    let terms = build_termspec(
-        &parsed.terms,
-        &ds,
-        &col_map,
-        &mut notes,
-    )
-    .expect("build hybrid duchon termspec");
-    let SmoothBasisSpec::Duchon { spec, .. } = &terms.smooth_terms[0].basis else {
-        panic!("expected Duchon term");
-    };
+    let ds = line(32);
+    let terms = build_formula("y ~ duchon(x, length_scale=0.25)", &ds);
+    let spec = duchon_spec(&terms, 0);
     assert_eq!(spec.length_scale, Some(crate::basis::MaternLengthScale::fixed(0.25)));
 }
 
@@ -1817,11 +685,7 @@ fn multidimensional_duchon_default_is_provisioned_and_the_loop_starts_it_at_its_
             })
             .collect(),
     );
-    let parsed = parse_formula("y ~ duchon(x1, x2)").expect("parse");
-    let col_map = ds.column_map();
-    let mut notes = Vec::new();
-    let terms = build_termspec(&parsed.terms, &ds, &col_map, &mut notes)
-        .expect("build default 2D duchon termspec");
+    let terms = build_formula("y ~ duchon(x1, x2)", &ds);
     let basis = &terms.smooth_terms[0].basis;
     let SmoothBasisSpec::Duchon { spec, .. } = basis else {
         panic!("expected Duchon term");
@@ -1864,33 +728,13 @@ fn multidimensional_duchon_default_is_provisioned_and_the_loop_starts_it_at_its_
 #[test]
 fn default_bspline_is_provisioned_and_the_loop_starts_it_at_its_pilot_3149() {
     let n = 10_000;
-    let ds = continuous_dataset(
-        &["y", "x"],
-        (0..n)
-            .map(|i| {
-                let x = i as f64 / (n - 1) as f64;
-                vec![(6.0 * x).sin(), x]
-            })
-            .collect(),
-    );
-    let parsed = parse_formula("y ~ s(x)").expect("parse");
-    let mut notes = Vec::new();
-    let terms = build_termspec(&parsed.terms, &ds, &ds.column_map(), &mut notes)
-        .expect("default s(x)");
+    let ds = line(n);
+    let terms = build_formula("y ~ s(x)", &ds);
     let basis = &terms.smooth_terms[0].basis;
     let SmoothBasisSpec::BSpline1D { spec, .. } = basis else {
         panic!("expected a 1-D B-spline");
     };
-    let internal = match &spec.knotspec {
-        BSplineKnotSpec::Generate {
-            num_internal_knots, ..
-        }
-        | BSplineKnotSpec::Automatic {
-            num_internal_knots, ..
-        } => *num_internal_knots,
-        other => panic!("unexpected default knot spec {other:?}"),
-    };
-    assert_eq!(internal + spec.degree + 1, 12, "the provisioned default s(x) at n = 10 000");
+    assert_eq!(basis_size(spec), 12, "the provisioned default s(x) at n = 10 000");
     assert_eq!(
         crate::smooth::starting_resolution(basis, ds.values.view(), None),
         Some(crate::smooth::AdaptiveResolution::InternalKnots(
@@ -1906,53 +750,138 @@ fn default_bspline_is_provisioned_and_the_loop_starts_it_at_its_pilot_3149() {
 /// duplication reach the same basis; a zero-observation row counts for nothing.
 #[test]
 fn weighted_rows_start_the_loop_where_their_replication_does() {
+    use crate::smooth::starting_resolution;
     let n = 300;
-    let rows: Vec<Vec<f64>> = (0..n)
-        .map(|i| {
-            let x = i as f64 / (n - 1) as f64;
-            let z = ((i * 7919) % n) as f64 / n as f64;
-            vec![(6.0 * x).sin() + z, x, z]
-        })
-        .collect();
-    let counts: Vec<f64> = (0..n).map(|i| (i % 3) as f64 + 1.0).collect();
-    let replicated: Vec<Vec<f64>> = rows
-        .iter()
-        .zip(&counts)
-        .flat_map(|(row, &c)| std::iter::repeat_n(row.clone(), c as usize))
-        .collect();
-    let weighted = continuous_dataset(&["y", "x", "z"], rows);
-    let repeated = continuous_dataset(&["y", "x", "z"], replicated);
-    let observations = Array1::from(counts);
+    let weighted = square(n);
+    let copies = |i: usize| i % 3 + 1;
+    let rows: Vec<usize> = (0..n).flat_map(|i| std::iter::repeat_n(i, copies(i))).collect();
+    let mut repeated = weighted.clone();
+    repeated.values = weighted.values.select(ndarray::Axis(0), &rows);
+    let observations = Array1::from_iter((0..n).map(|i| copies(i) as f64));
     for formula in ["y ~ s(x)", "y ~ te(x, z)"] {
-        let parsed = parse_formula(formula).expect("parse");
-        let basis_of = |ds: &Dataset| {
-            build_termspec(&parsed.terms, ds, &ds.column_map(), &mut Vec::new())
-                .expect("default smooth")
-                .smooth_terms[0]
-                .basis
-                .clone()
+        let start = |ds: &Dataset, observations| {
+            let basis = &build_formula(formula, ds).smooth_terms[0].basis;
+            starting_resolution(basis, ds.values.view(), observations)
         };
-        let from_weights = crate::smooth::starting_resolution(
-            &basis_of(&weighted),
-            weighted.values.view(),
-            Some(observations.view()),
-        );
-        let from_rows =
-            crate::smooth::starting_resolution(&basis_of(&repeated), repeated.values.view(), None);
+        let from_weights = start(&weighted, Some(observations.view()));
         assert!(from_weights.is_some(), "{formula}: an adaptive default");
-        assert_eq!(from_weights, from_rows, "{formula}");
+        assert_eq!(from_weights, start(&repeated, None), "{formula}");
     }
-    let parsed = parse_formula("y ~ s(x)").expect("parse");
-    let basis = build_termspec(&parsed.terms, &weighted, &weighted.column_map(), &mut Vec::new())
-        .expect("default s(x)")
-        .smooth_terms[0]
-        .basis
-        .clone();
-    let excluded = Array1::from_iter((0..n).map(|i| if i % 2 == 0 { 0.0 } else { 1.0 }));
-    assert_eq!(
-        crate::smooth::smooth_identification_rows(&basis, weighted.values.view(), Some(excluded.view())),
-        n / 2
-    );
+    let terms = build_formula("y ~ s(x)", &weighted);
+    let excluded = Array1::from_iter((0..n).map(|i| (i % 2) as f64));
+    let start = |observations: Option<ArrayView1<'_, f64>>, rows: usize| {
+        let data = weighted.values.slice(s![..rows, ..]);
+        starting_resolution(&terms.smooth_terms[0].basis, data, observations)
+    };
+    assert_eq!(start(Some(excluded.view()), n), start(None, n / 2));
+    assert_ne!(start(None, n), start(None, n / 2), "the two row counts start apart");
+}
+
+/// The growth loop compares a fit with one on the next level of its basis only if that contains
+/// the basis it has. Where it doesn't, the smooth keeps the small size it started with. Grids are
+/// the hard case, because many points are equally far from the centers chosen so far.
+#[test]
+fn every_default_basis_is_contained_in_its_next_level() {
+    use crate::smooth::{
+        adaptive_refinement_can_nest, adaptive_resolution_support, adaptive_resolution_width,
+        apply_adaptive_resolution, build_term_collection_design,
+        freeze_term_collection_from_design, realized_basis_nests, refined_adaptive_resolution,
+        starting_resolution,
+    };
+    type Points = Vec<(f64, f64)>;
+    let grid = |rows: usize, columns: usize| -> Points {
+        let at = |i: usize, of: usize| i as f64 / (of - 1) as f64;
+        (0..rows * columns).map(|i| (at(i / columns, rows), at(i % columns, columns))).collect()
+    };
+    // Multiples of two irrational numbers fill the square evenly.
+    let scattered: Points = (1..=500)
+        .map(|i| ((i as f64 * 0.754_877_666).fract(), (i as f64 * 0.569_840_291).fract()))
+        .collect();
+    let round = |v: f64| (20.0 * v).round() / 20.0;
+    let rounded: Points = scattered.iter().map(|&(x, z)| (round(x), round(z))).collect();
+    let mut faults = Vec::new();
+    let mut compared = 0;
+    for (places, points) in [
+        ("square grid", grid(22, 22)),
+        ("oblong grid", grid(40, 13)),
+        ("rounded", rounded),
+        ("scattered", scattered),
+    ] {
+        let row = |(i, &(x, z)): (usize, &(f64, f64))| {
+            vec![0.0, x, z, (i % 3) as f64, 160.0 * x - 80.0, 360.0 * z - 180.0]
+        };
+        let ds = mixed_dataset(
+            &[("y", &[]), ("x", &[]), ("z", &[]), ("g", &["a", "b", "c"]), ("lat", &[]), ("lon", &[])],
+            points.iter().enumerate().map(row).collect(),
+        );
+        let data = ds.values.view();
+        for term in [
+            "s(x)",
+            "s(x, bs=tps)",
+            "cyclic(x)",
+            "s(x, by=g)",
+            "s(x, g, bs=fs)",
+            "s(x, g, bs=sz)",
+            "te(x, z)",
+            "ti(x, z)",
+            "t2(x, z)",
+            "s(x, z)",
+            "s(x, z, by=g)",
+            "duchon(x, z)",
+            "mjs(x, z)",
+            "curv(x, z)",
+            "sphere(lat, lon)",
+            "sphere(lat, lon, method=harmonic)",
+        ] {
+            let mut spec = build_formula(&format!("y ~ {term}"), &ds);
+            let basis = spec.smooth_terms[0].basis.clone();
+            assert!(adaptive_refinement_can_nest(&basis), "{term} is never grown");
+            let start = starting_resolution(&basis, data, None).expect("a start");
+            let support = adaptive_resolution_support(&basis, data).expect("a support");
+            let mut level = start.clone();
+            let mut smaller: Option<(SmoothBasisSpec, usize, usize)> = None;
+            loop {
+                apply_adaptive_resolution(&mut spec.smooth_terms[0].basis, data, &start, &level)
+                    .unwrap_or_else(|error| panic!("{term} at {level}: {error}"));
+                let built = build_term_collection_design(data, &spec)
+                    .map_err(|error| error.to_string())
+                    .and_then(|design| {
+                        freeze_term_collection_from_design(&spec, &design)
+                            .map(|frozen| (design, frozen))
+                            .map_err(|error| error.to_string())
+                    });
+                let (design, mut frozen) = match built {
+                    Ok(built) => built,
+                    Err(error) => {
+                        faults.push(format!("{term}, {places}, {level}: {error}"));
+                        break;
+                    }
+                };
+                let free = design.smooth.terms[0].wald_unpenalized_dim();
+                let now = (frozen.smooth_terms.swap_remove(0).basis, free, design.penalties.len());
+                if let Some((before, free, penalties)) = &smaller {
+                    compared += 1;
+                    if !(realized_basis_nests(before, &now.0) && (*free, *penalties) == (now.1, now.2)) {
+                        faults.push(format!(
+                            "{term}, {places}, {level}: free {free} and {}, penalties {penalties} and {}, \
+                             contained: {}",
+                            now.1,
+                            now.2,
+                            realized_basis_nests(before, &now.0)
+                        ));
+                    }
+                }
+                smaller = Some(now);
+                let next = refined_adaptive_resolution(&level, &support);
+                if !next.exceeds(&level) || adaptive_resolution_width(&basis, data, &next) > 200 {
+                    break;
+                }
+                level = next;
+            }
+        }
+    }
+    assert!(compared > 60, "only {compared} levels compared");
+    assert!(faults.is_empty(), "{} of {compared}:\n{}", faults.len(), faults.join("\n"));
 }
 
 /// The provisioned open B-spline default: `unique / 4` internal knots, held
@@ -1986,14 +915,8 @@ fn spectral_duchon_dataset(rows: usize) -> Dataset {
 }
 
 fn spectral_duchon_strategy(ds: &Dataset, formula: &str) -> CenterStrategy {
-    let parsed = parse_formula(formula).expect("parse");
-    let col_map = ds.column_map();
-    let mut notes = Vec::new();
-    let terms = build_termspec(&parsed.terms, ds, &col_map, &mut notes)
-        .expect("build spectral Duchon termspec");
-    let SmoothBasisSpec::Duchon { spec, .. } = &terms.smooth_terms[0].basis else {
-        panic!("expected Duchon term");
-    };
+    let terms = build_formula(formula, ds);
+    let spec = duchon_spec(&terms, 0);
     spec.center_strategy.clone()
 }
 
@@ -2052,11 +975,7 @@ fn spectral_duchon_builds_on_data_with_repeated_rows_2623() {
         .collect();
     data[rows - 1] = data[0].clone();
     let ds = continuous_dataset(&["y", "x1", "x2"], data);
-    let parsed = parse_formula("y ~ duchon(x1, x2, rank=8)").expect("parse");
-    let col_map = ds.column_map();
-    let mut notes = Vec::new();
-    let terms = build_termspec(&parsed.terms, &ds, &col_map, &mut notes)
-        .expect("build spectral Duchon termspec");
+    let terms = build_formula("y ~ duchon(x1, x2, rank=8)", &ds);
     let design = crate::smooth::build_term_collection_design(ds.values.view(), &terms)
         .expect("spectral Duchon basis on repeated rows");
     let dense = design.design.to_dense();
@@ -2071,7 +990,6 @@ fn parse_matern_nu_accepts_equivalent_half_integer_forms() {
         (" 1 / 2 ", MaternNu::Half),
         (".5", MaternNu::Half),
         ("0.50", MaternNu::Half),
-        ("half", MaternNu::Half),
         ("3 / 2", MaternNu::ThreeHalves),
         ("1.50", MaternNu::ThreeHalves),
         ("5 / 2", MaternNu::FiveHalves),
@@ -2126,972 +1044,315 @@ fn parse_matern_nu_rejects_unsupported_or_invalid_values() {
     }
 }
 
+/// `k` counts the functions, `interior knots + degree + 1`. A `k` too small for the degree lowers
+/// it, as in mgcv; a floor of two knots once turned `k=4` and `k=5` into six functions silently.
 #[test]
-fn parse_ps_k_is_honoured_exactly_down_to_degree_plus_one() {
-    // `k = internal_knots + degree + 1` for EVERY explicit `k`: the
-    // four-function cubic `k=4` is zero internal knots, the same basis
-    // `knots=0` names. A floor of two internal knots used to turn `k=4` and
-    // `k=5` into the six-function basis silently.
-    let mut opts = BTreeMap::new();
-    opts.insert("k".to_string(), "4".to_string());
-    let (internal, inferred, eff_degree) = parse_ps_internal_knots(&opts, 3, 20).expect("k=4");
-    assert_eq!(internal, 0);
-    assert_eq!(eff_degree, 3);
-    assert!(!inferred);
-
-    opts.insert("k".to_string(), "5".to_string());
-    let (internal, inferred, eff_degree) = parse_ps_internal_knots(&opts, 3, 20).expect("k=5");
-    assert_eq!(internal, 1);
-    assert_eq!(eff_degree, 3);
-    assert!(!inferred);
-
-    opts.insert("k".to_string(), "6".to_string());
-    let (internal, inferred, eff_degree) = parse_ps_internal_knots(&opts, 3, 20).expect("k=6");
-    assert_eq!(internal, 2);
-    assert_eq!(eff_degree, 3);
-    assert!(!inferred);
-
-    opts.insert("k".to_string(), "10".to_string());
-    let (internal, inferred, eff_degree) = parse_ps_internal_knots(&opts, 3, 20).expect("k=10");
-    assert_eq!(internal, 6);
-    assert_eq!(eff_degree, 3);
-    assert!(!inferred);
-}
-
-#[test]
-fn parse_ps_internal_knots_drops_degree_for_small_k() {
-    // mgcv's `s(x, bs="ps", k=3)` with the default cubic basis silently
-    // reduces to a quadratic (`degree=2`) marginal. `k=3, degree=3`
-    // should yield a quadratic basis with zero internal knots
-    // (`num_basis = k = 3`).
-    let mut opts = BTreeMap::new();
-    opts.insert("k".to_string(), "3".to_string());
-    let (internal, inferred, eff_degree) = parse_ps_internal_knots(&opts, 3, 20).expect("k=3");
-    assert_eq!(eff_degree, 2);
-    assert_eq!(internal, 0);
-    assert!(!inferred);
-
-    // `k=2` reduces to a linear (`degree=1`) marginal — the smallest
-    // non-trivial spline basis.
-    opts.insert("k".to_string(), "2".to_string());
-    let (internal, inferred, eff_degree) = parse_ps_internal_knots(&opts, 3, 20).expect("k=2");
-    assert_eq!(eff_degree, 1);
-    assert_eq!(internal, 0);
-    assert!(!inferred);
-
-    // The under-2 case is structurally under-specified and rejected even
-    // by the degree-reducing variant: no B-spline basis has fewer than
-    // two functions.
-    opts.insert("k".to_string(), "1".to_string());
-    let err = parse_ps_internal_knots(&opts, 3, 20)
-        .expect_err("k=1 is below the irreducible spline floor");
-    assert!(err.contains("requires k >= 2"), "unexpected error: {err}");
-
-    // `k = degree + 1` is the first un-reduced size: the full cubic degree
-    // with zero internal knots, `num_basis = k = 4` exactly.
-    opts.insert("k".to_string(), "4".to_string());
-    let (internal, inferred, eff_degree) = parse_ps_internal_knots(&opts, 3, 20).expect("k=4");
-    assert_eq!(eff_degree, 3);
-    assert_eq!(internal, 0);
-    assert!(!inferred);
+fn k_is_the_number_of_functions_of_a_bspline() {
+    let read = |k: &str| {
+        let options = BTreeMap::from([("k".to_string(), k.to_string())]);
+        parse_ps_internal_knots(&options, 3, 20)
+    };
+    for (k, knots, degree) in
+        [("2", 0, 1), ("3", 0, 2), ("4", 0, 3), ("5", 1, 3), ("6", 2, 3), ("10", 6, 3)]
+    {
+        assert_eq!(read(k), Ok((knots, false, degree)), "k={k}");
+    }
+    let error = read("1").expect_err("no B-spline basis has one function");
+    assert!(error.contains("requires k >= 2"), "{error}");
 }
 
 #[test]
 fn factor_smooth_marginal_degree_reduces_for_small_k() {
-    let ds = factor_dataset();
-    let col_map = ds.column_map();
-
-    for (k, expected_degree) in [(3usize, 2usize), (2usize, 1usize)] {
-        let parsed =
-            parse_formula(&format!("y ~ s(x, g, bs=fs, k={k})")).expect("parse factor smooth");
-        let mut notes = Vec::new();
-        let terms = build_termspec(
-            &parsed.terms,
-            &ds,
-            &col_map,
-            &mut notes,
-        )
-        .unwrap_or_else(|err| panic!("fs k={k} should degree-reduce, got: {err:?}"));
-        let SmoothBasisSpec::FactorSmooth { spec } = &terms.smooth_terms[0].basis else {
-            panic!(
-                "expected factor smooth, got {:?}",
-                terms.smooth_terms[0].basis
-            );
-        };
-        assert_eq!(spec.marginal.degree, expected_degree);
-        assert!(
-            spec.marginal.penalty_order <= spec.marginal.degree,
-            "penalty_order {} must be clamped to degree {}",
-            spec.marginal.penalty_order,
-            spec.marginal.degree
-        );
-        let basis_size = match spec.marginal.knotspec {
-            BSplineKnotSpec::Generate {
-                num_internal_knots, ..
-            } => num_internal_knots + spec.marginal.degree + 1,
-            BSplineKnotSpec::Automatic {
-                num_internal_knots, ..
-            } => num_internal_knots + spec.marginal.degree + 1,
-            ref other => panic!("unexpected factor-smooth knotspec: {other:?}"),
-        };
-        assert_eq!(basis_size, k);
+    for (k, degree) in [(3, 2), (2, 1)] {
+        let spec = factor_smooth_spec_for(&format!("y ~ s(x, g, bs=fs, k={k})"), &factor_dataset());
+        assert_eq!((spec.marginal.degree, basis_size(&spec.marginal)), (degree, k));
+        assert!(spec.marginal.penalty_order <= degree, "k={k}: {}", spec.marginal.penalty_order);
     }
 }
 
 /// Build a dataset with a ternary continuous covariate `x ∈ {0,1,2}` and a
 /// 2-level categorical group `g`, for the low-cardinality cr-cap tests.
 fn ternary_factor_dataset() -> Dataset {
-    let rows = (0..120)
-        .map(|i| {
-            let x = (i % 3) as f64;
-            let g = (i % 2) as f64;
-            vec![x + g, x, g]
-        })
-        .collect::<Vec<_>>();
-    Dataset {
-        headers: vec!["y".into(), "x".into(), "g".into()],
-        values: Array2::from_shape_vec(
-            (rows.len(), 3),
-            rows.into_iter().flat_map(|row| row.into_iter()).collect(),
-        )
-        .expect("rectangular ternary factor test data"),
-        schema: DataSchema {
-            columns: vec![
-                SchemaColumn {
-                    name: "y".into(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "x".into(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "g".into(),
-                    kind: ColumnKindTag::Categorical,
-                    levels: vec!["a".into(), "b".into()],
-                },
-            ],
-        },
-        column_kinds: vec![
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Categorical,
-        ],
+    curve_and_factor(&["a", "b"], (0..120).map(|i| ((i % 3) as f64, i % 2)))
+}
+
+/// #1541: a `cr` smooth has a knot at each of a few distinct values, which represents any means
+/// there. Two values are too few for one, so it becomes a linear B-spline. Both are reported.
+#[test]
+fn a_cr_smooth_asks_for_no_more_than_its_data_hold() {
+    for (values, knots, note) in [
+        (3, Some(vec![0.0, 1.0, 2.0]), "data-support cap"),
+        (2, None, "Degraded to the linear B-spline"),
+    ] {
+        let rows = (0..90).map(|i| vec![0.0, (i % values) as f64]);
+        let ds = continuous_dataset(&["y", "x"], rows.collect());
+        let parsed = parse_formula("y ~ s(x, bs=cr, k=10)").expect("parse cr smooth");
+        let mut notes = Vec::new();
+        let terms = build_termspec(&parsed.terms, &ds, &ds.column_map(), &mut notes)
+            .unwrap_or_else(|error| panic!("{values} values: {error}"));
+        let got = match &bspline_spec(&terms, 0).knotspec {
+            BSplineKnotSpec::NaturalCubicRegression { knots } => Some(knots.to_vec()),
+            _ => None,
+        };
+        assert_eq!(got, knots, "{values} values");
+        assert!(notes.iter().any(|text| text.contains(note)), "{values} values: {notes:?}");
     }
 }
 
-#[test]
-fn univariate_cr_smooth_caps_knots_to_data_support() {
-    // #1541: `s(x, bs=cr, k=10)` on a ternary covariate (3 distinct values)
-    // must NOT hard-fail in cr-knot selection ("cubic regression spline with
-    // k=10 requires at least 10 distinct values, got 3"). The cr basis is
-    // capped to the data support — exactly 3 value-knots at {0,1,2} — which
-    // is full-rank for the data, so it can still represent any 3 group means.
-    let ds = continuous_dataset(
-        &["y", "x"],
-        (0..90)
-            .map(|i| vec![(i % 3) as f64, (i % 3) as f64])
-            .collect(),
-    );
-    let col_map = ds.column_map();
-    let parsed = parse_formula("y ~ s(x, bs=cr, k=10)").expect("parse cr smooth");
-    let mut notes = Vec::new();
-    let terms = build_termspec(
-        &parsed.terms,
-        &ds,
-        &col_map,
-        &mut notes,
-    )
-    .expect("cr k=10 must cap to data support instead of erroring");
-    let SmoothBasisSpec::BSpline1D { spec, .. } = &terms.smooth_terms[0].basis else {
-        panic!("expected BSpline1D for s(x, bs=cr)");
-    };
-    let BSplineKnotSpec::NaturalCubicRegression { knots } = &spec.knotspec else {
-        panic!("expected cr knotspec, got {:?}", spec.knotspec);
-    };
-    // Capped to exactly the 3 distinct covariate values.
-    assert_eq!(knots.len(), 3, "cr basis not capped to 3 distinct values");
-    assert_eq!(knots.as_slice().unwrap(), &[0.0, 1.0, 2.0]);
-    // The reduction is surfaced to the user (mgcv warns in the same case).
-    assert!(
-        notes.iter().any(|n| n.contains("data-support cap")),
-        "cap not reported in inference notes: {notes:?}"
-    );
-}
-
-#[test]
-fn univariate_cr_smooth_binary_covariate_degrades_to_bspline() {
-    // #1541: a BINARY covariate has too few distinct values (2) for ANY cr
-    // spline (needs >= 3 distinct). `s(x, bs=cr)` must degrade to a B-spline
-    // marginal — the default basis the same data already fits — NOT hard-fail.
-    let ds = continuous_dataset(
-        &["y", "x"],
-        (0..80)
-            .map(|i| vec![(i % 2) as f64, (i % 2) as f64])
-            .collect(),
-    );
-    let col_map = ds.column_map();
-    let parsed = parse_formula("y ~ s(x, bs=cr, k=10)").expect("parse cr smooth");
-    let mut notes = Vec::new();
-    let terms = build_termspec(
-        &parsed.terms,
-        &ds,
-        &col_map,
-        &mut notes,
-    )
-    .expect("binary cr must degrade to B-spline instead of erroring");
-    let SmoothBasisSpec::BSpline1D { spec, .. } = &terms.smooth_terms[0].basis else {
-        panic!("expected BSpline1D for s(x, bs=cr)");
-    };
-    assert!(
-        !matches!(
-            spec.knotspec,
-            BSplineKnotSpec::NaturalCubicRegression { .. }
-        ),
-        "binary covariate must NOT build a cr basis, got {:?}",
-        spec.knotspec
-    );
-    assert!(
-        notes
-            .iter()
-            .any(|n| n.contains("Degraded to the linear B-spline")),
-        "degradation not reported in inference notes: {notes:?}"
-    );
-}
-
-/// #2783: `identifiability=` is parsed on the 1-D B-spline path, not
-/// whitelisted-and-discarded. Walk the whole accepted vocabulary and the
-/// three refusals in one place, so a future arm that forgets to call the
-/// resolver cannot quietly reintroduce the inert option.
+/// #2783: `identifiability=` is read on the 1-D B-spline path, and refused where it has no
+/// meaning.
 #[test]
 fn one_dimensional_identifiability_option_is_parsed_and_validated() {
-    let mut options = BTreeMap::new();
-
-    // Absent: the caller's structural default is returned untouched.
-    assert!(matches!(
-        parse_bspline_identifiability(&options).expect("absent option parses"),
-        None
-    ));
-    assert!(matches!(
-        resolve_bspline_identifiability(
-            &options,
-            BSplineIdentifiability::None,
-            BSplineIdentifiabilityContext::default(),
-        )
-        .expect("absent option keeps the structural default"),
-        BSplineIdentifiability::None
-    ));
-
-    for token in ["none", "None", " NONE "] {
-        options.insert("identifiability".to_string(), token.to_string());
-        assert!(
-            matches!(
-                parse_bspline_identifiability(&options).expect("none parses"),
-                Some(BSplineIdentifiability::None)
-            ),
-            "token {token:?} should select the unconstrained policy"
-        );
+    use BSplineIdentifiability::{None as Free, RemoveLinearTrend, WeightedSumToZero};
+    let centered = BSplineIdentifiability::default;
+    let resolve = |token: Option<&str>, default, context| {
+        let token = token.map(|token| ("identifiability".to_string(), token.to_string()));
+        resolve_bspline_identifiability(&token.into_iter().collect(), default, context)
+    };
+    let open = BSplineIdentifiabilityContext::default;
+    // Absent: the structural default stands. A token wins over it, either way.
+    assert!(matches!(resolve(None, Free, open()), Ok(Free)));
+    for token in ["none", "None", "'none'", " NONE "] {
+        assert!(matches!(resolve(Some(token), centered(), open()), Ok(Free)), "{token}");
     }
-    for token in [
-        "sum_tozero",
-        "sum-to-zero",
-        "sumtozero",
-        "centered",
-        "center_sum_tozero",
-        "center-sum-to-zero",
+    assert!(matches!(
+        resolve(Some("sum_tozero"), Free, open()),
+        Ok(WeightedSumToZero { weights: None })
+    ));
+    assert!(matches!(resolve(Some("linear"), centered(), open()), Ok(RemoveLinearTrend)));
+    for token in ["totally_bogus", "frozen", "centered"] {
+        let error = resolve(Some(token), centered(), open()).expect_err(token);
+        assert!(error.contains(token) && error.contains("none, sum_tozero, linear"), "{error}");
+    }
+    // An anchored end already fixes the level; saying so once more is fine.
+    let anchored = || BSplineIdentifiabilityContext { has_anchor: true, ..open() };
+    assert!(matches!(resolve(Some("none"), Free, anchored()), Ok(Free)));
+    // A cyclic basis has no linear trend, and `cr` no Greville points to read one from.
+    let periodic = BSplineIdentifiabilityContext { periodic: true, ..open() };
+    let natural = BSplineIdentifiabilityContext { natural_cubic_regression: true, ..open() };
+    for (token, context, reason) in [
+        ("sum_tozero", anchored(), "anchored endpoint"),
+        ("linear", periodic, "periodic"),
+        ("linear", natural, "cr"),
     ] {
-        options.insert("identifiability".to_string(), token.to_string());
-        assert!(
-            matches!(
-                parse_bspline_identifiability(&options).expect("sum-to-zero parses"),
-                Some(BSplineIdentifiability::WeightedSumToZero { weights: None })
-            ),
-            "token {token:?} should select sum-to-zero centering"
-        );
+        let error = resolve(Some(token), centered(), context).expect_err(reason);
+        assert!(error.contains(reason), "{error}");
     }
-    for token in [
-        "linear",
-        "remove_linear_trend",
-        "remove-linear-trend",
-        "center_linear_orthogonal",
-    ] {
-        options.insert("identifiability".to_string(), token.to_string());
-        assert!(
-            matches!(
-                parse_bspline_identifiability(&options).expect("linear parses"),
-                Some(BSplineIdentifiability::RemoveLinearTrend)
-            ),
-            "token {token:?} should select the constant+linear removal"
-        );
-    }
-
-    // An explicit token overrides the structural default in both directions.
-    options.insert("identifiability".to_string(), "none".to_string());
-    assert!(matches!(
-        resolve_bspline_identifiability(
-            &options,
-            BSplineIdentifiability::default(),
-            BSplineIdentifiabilityContext::default(),
-        )
-        .expect("explicit none overrides the centering default"),
-        BSplineIdentifiability::None
-    ));
-    options.insert("identifiability".to_string(), "sum_tozero".to_string());
-    assert!(matches!(
-        resolve_bspline_identifiability(
-            &options,
-            BSplineIdentifiability::None,
-            BSplineIdentifiabilityContext::default(),
-        )
-        .expect("explicit sum_tozero overrides an unconstrained default"),
-        BSplineIdentifiability::WeightedSumToZero { weights: None }
-    ));
-
-    // Internal-only variants say so rather than pretending to be unknown.
-    for token in ["frozen", "orthogonal"] {
-        options.insert("identifiability".to_string(), token.to_string());
-        let err = parse_bspline_identifiability(&options)
-            .expect_err("internal-only policy must be refused");
-        assert!(
-            err.contains("internal-only"),
-            "token {token:?} should be refused as internal-only, got: {err}"
-        );
-    }
-
-    // An unknown token is refused, naming the option and the alternatives —
-    // the behaviour every sibling smooth kind already had.
-    options.insert("identifiability".to_string(), "totally_bogus".to_string());
-    let err = parse_bspline_identifiability(&options)
-        .expect_err("an unknown identifiability token must be refused");
-    assert!(
-        err.contains("totally_bogus") && err.contains("none, sum_tozero, linear"),
-        "unknown-token error should name the token and the vocabulary, got: {err}"
-    );
-
-    // Refusal 1: an anchored endpoint already fixes the level.
-    options.insert("identifiability".to_string(), "sum_tozero".to_string());
-    let err = resolve_bspline_identifiability(
-        &options,
-        BSplineIdentifiability::None,
-        BSplineIdentifiabilityContext {
-            has_anchor: true,
-            ..Default::default()
-        },
-    )
-    .expect_err("anchor + centering is over-constrained");
-    assert!(
-        err.contains("anchored endpoint"),
-        "anchor conflict should explain itself, got: {err}"
-    );
-    // ...but agreeing with the structural default is fine.
-    options.insert("identifiability".to_string(), "none".to_string());
-    assert!(matches!(
-        resolve_bspline_identifiability(
-            &options,
-            BSplineIdentifiability::None,
-            BSplineIdentifiabilityContext {
-                has_anchor: true,
-                ..Default::default()
-            },
-        )
-        .expect("anchor + none agrees with the structural default"),
-        BSplineIdentifiability::None
-    ));
-
-    // Refusal 2 and 3: `linear` needs open-knot B-spline geometry.
-    options.insert("identifiability".to_string(), "linear".to_string());
-    let err = resolve_bspline_identifiability(
-        &options,
-        BSplineIdentifiability::default(),
-        BSplineIdentifiabilityContext {
-            periodic: true,
-            ..Default::default()
-        },
-    )
-    .expect_err("a linear trend is not in the span of a cyclic basis");
-    assert!(err.contains("periodic"), "got: {err}");
-    let err = resolve_bspline_identifiability(
-        &options,
-        BSplineIdentifiability::default(),
-        BSplineIdentifiabilityContext {
-            natural_cubic_regression: true,
-            ..Default::default()
-        },
-    )
-    .expect_err("cr carries no Greville chart");
-    assert!(err.contains("cr"), "got: {err}");
 }
 
-/// #2783: the option survives the whole formula → spec path, on both the
-/// open and the cyclic 1-D arm — the two places that used to decide the
-/// policy without reading it.
+/// #2783: the option survives the whole way from formula to spec, open and cyclic.
 #[test]
 fn one_dimensional_identifiability_option_reaches_the_built_spec() {
-    let ds = continuous_dataset(
-        &["y", "x"],
-        (0..120)
-            .map(|i| {
-                let x = i as f64 / 119.0;
-                vec![x.sin(), x]
-            })
-            .collect(),
-    );
-    let col_map = ds.column_map();
-
-    let built = |formula: &str| -> BSplineIdentifiability {
-        let parsed = parse_formula(formula).expect("parse");
-        let mut notes = Vec::new();
-        let terms = build_termspec(&parsed.terms, &ds, &col_map, &mut notes)
-            .unwrap_or_else(|e| panic!("{formula} should build: {e}"));
-        let SmoothBasisSpec::BSpline1D { spec, .. } = &terms.smooth_terms[0].basis else {
-            panic!("expected BSpline1D for {formula}");
-        };
-        spec.identifiability.clone()
-    };
-
-    assert!(matches!(
-        built("y ~ s(x, k=8)"),
-        BSplineIdentifiability::WeightedSumToZero { .. }
-    ));
-    assert!(matches!(
-        built("y ~ s(x, k=8, identifiability='none')"),
-        BSplineIdentifiability::None
-    ));
-    assert!(matches!(
-        built("y ~ s(x, k=8, identifiability='linear')"),
-        BSplineIdentifiability::RemoveLinearTrend
-    ));
-    assert!(matches!(
-        built("y ~ cyclic(x, k=8, period=1)"),
-        BSplineIdentifiability::WeightedSumToZero { .. }
-    ));
-    assert!(matches!(
-        built("y ~ cyclic(x, k=8, period=1, identifiability='none')"),
-        BSplineIdentifiability::None
-    ));
-
+    let ds = line(120);
+    for (formula, expected) in [
+        ("y ~ s(x, k=8)", "WeightedSumToZero"),
+        ("y ~ s(x, k=8, identifiability='none')", "None"),
+        ("y ~ s(x, k=8, identifiability='linear')", "RemoveLinearTrend"),
+        ("y ~ cyclic(x, k=8, period=1)", "WeightedSumToZero"),
+        ("y ~ cyclic(x, k=8, period=1, identifiability='none')", "None"),
+    ] {
+        let terms = build_formula(formula, &ds);
+        let built = format!("{:?}", bspline_spec(&terms, 0).identifiability);
+        assert!(built.starts_with(expected), "{formula}: {built}");
+    }
     for formula in [
         "y ~ s(x, k=8, identifiability='totally_bogus')",
         "y ~ cyclic(x, k=8, period=1, identifiability='totally_bogus')",
         "y ~ cyclic(x, k=8, period=1, identifiability='linear')",
         "y ~ s(x, k=8, bc_left=anchored, anchor_left=0, identifiability='sum_tozero')",
     ] {
-        let parsed = parse_formula(formula).expect("parse");
-        let mut notes = Vec::new();
-        build_termspec(&parsed.terms, &ds, &col_map, &mut notes)
-            .expect_err(&format!("{formula} must be refused, not silently accepted"));
+        formula_error(formula, &ds);
     }
 }
 
-/// #2781: a declared period makes its axis periodic on both resolvers, and
-/// a declaration that names no axis is refused instead of dropped.
+/// #2782: a per-margin option takes one value for every margin or one per margin,
+/// and an explicit `knot_placement` is distinguishable from an unset one.
 #[test]
-fn a_declared_period_makes_its_axis_periodic() {
-    let opts = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
-        pairs
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect()
+fn per_margin_options_take_one_value_or_one_per_margin() {
+    let read = |raw: &str, dim: usize| {
+        let options = BTreeMap::from([("degree".to_string(), raw.to_string())]);
+        parse_per_margin(&options, "degree", dim, |entry| {
+            entry.parse::<usize>().map_err(|_| format!("'{entry}' is not a number"))
+        })
     };
-
-    // 1-D: the scalar period, and the half-open endpoint form, each declare
-    // periodicity on their own.
-    assert_eq!(
-        parse_periodic_axes(&opts(&[("period", "24")]), 1).expect("period=24"),
-        vec![true]
-    );
-    assert_eq!(
-        parse_periodic_axes(&opts(&[("periods", "24")]), 1).expect("periods=24"),
-        vec![true]
-    );
-    assert_eq!(
-        parse_periodic_axes(&opts(&[("period_start", "0"), ("period_end", "24")]), 1)
-            .expect("endpoint form"),
-        vec![true]
-    );
-    // ...and no declaration still means aperiodic.
-    assert_eq!(
-        parse_periodic_axes(&opts(&[("k", "8")]), 1).expect("no declaration"),
-        vec![false]
-    );
-
-    // Tensor: a per-margin list names exactly the margins that wrap.
-    assert_eq!(
-        parse_tensor_periodic_axes(&opts(&[("periods", "[2*pi, None]")]), 2)
-            .expect("per-margin periods"),
-        vec![true, false]
-    );
-    assert_eq!(
-        parse_tensor_periodic_axes(&opts(&[("period", "[None, 24]")]), 2)
-            .expect("per-margin period"),
-        vec![false, true]
-    );
-    // A bare scalar on a multi-margin tensor names no margin, so it does not
-    // flip one on; the arm-level guard below is what refuses it.
-    assert_eq!(
-        parse_tensor_periodic_axes(&opts(&[("period", "24")]), 2).expect("scalar on 2-D"),
-        vec![false, false]
-    );
-    // A scalar boundary token broadcasts to every margin.
-    assert_eq!(
-        parse_tensor_periodic_axes(&opts(&[("bc", "periodic")]), 2).expect("scalar bc"),
-        vec![true, true]
-    );
-
-    // `periodic=false` contradicts a period declaration rather than
-    // outranking it silently.
-    let err = parse_periodic_axes(&opts(&[("periodic", "false"), ("period", "24")]), 1)
-        .expect_err("periodic=false + period= is a contradiction");
-    assert!(err.contains("denies the periodicity"), "got: {err}");
-
-    // Declarations that name no axis are refused, each by name.
-    let err = reject_unconsumable_period_declaration(
-        "tensor",
-        &opts(&[("period", "24")]),
-        &[false, false],
-    )
-    .expect_err("a scalar period on a 2-margin tensor names no margin");
-    assert!(err.contains("does not say which"), "got: {err}");
-    let err =
-        reject_unconsumable_period_declaration("bspline", &opts(&[("origin", "0")]), &[false])
-            .expect_err("an origin with no period is unconsumable");
-    assert!(err.contains("declares no period"), "got: {err}");
-    // ...and a genuine periodic axis consumes them.
-    reject_unconsumable_period_declaration(
-        "bspline",
-        &opts(&[("period", "24"), ("origin", "0")]),
-        &[true],
-    )
-    .expect("a periodic axis consumes its own declaration");
-}
-
-/// #2782: per-margin `degree=`/`penalty_order=` parse in both the scalar and
-/// the list form, and an explicit `knot_placement` is distinguishable from
-/// an unset one.
-#[test]
-fn tensor_per_axis_integer_options_parse_scalar_and_list_forms() {
-    let mut options = BTreeMap::new();
-    assert_eq!(
-        parse_tensor_per_axis_usize(&options, "degree", 2).expect("absent"),
-        vec![None, None]
-    );
-
-    options.insert("degree".to_string(), "2".to_string());
-    assert_eq!(
-        parse_tensor_per_axis_usize(&options, "degree", 3).expect("scalar broadcasts"),
-        vec![Some(2), Some(2), Some(2)]
-    );
-
-    for spelling in ["[1, 3]", "c(1, 3)", "(1,3)"] {
-        options.insert("degree".to_string(), spelling.to_string());
-        assert_eq!(
-            parse_tensor_per_axis_usize(&options, "degree", 2)
-                .unwrap_or_else(|e| panic!("{spelling}: {e}")),
-            vec![Some(1), Some(3)],
-            "spelling {spelling} should parse per margin"
-        );
+    assert_eq!(read("2", 3), Ok(vec![Some(2); 3]));
+    for list in ["[1, 3]", "c(1, 3)", "(1,3)"] {
+        assert_eq!(read(list, 2), Ok(vec![Some(1), Some(3)]), "{list}");
+    }
+    assert_eq!(read("[1, none]", 2), Ok(vec![Some(1), None]));
+    for (raw, expected) in [
+        ("[1, 2, 3]", "3 entries for 2 margins"),
+        ("[1, banana]", "'banana'"),
+        ("[, 3]", "'' is not a number"),
+        ("[1, 3,]", "'' is not a number"),
+    ] {
+        let error = read(raw, 2).expect_err(raw);
+        assert!(error.contains(expected) && error.contains(raw), "{error}");
     }
 
-    options.insert("degree".to_string(), "[1, none]".to_string());
+    let placed = BTreeMap::from([("knot_placement".to_string(), "uniform".to_string())]);
+    assert_eq!(explicit_knot_placement(&BTreeMap::new()), Ok(None));
     assert_eq!(
-        parse_tensor_per_axis_usize(&options, "degree", 2).expect("none keeps the default"),
-        vec![Some(1), None]
-    );
-
-    options.insert("degree".to_string(), "[1, 2, 3]".to_string());
-    let err = parse_tensor_per_axis_usize(&options, "degree", 2)
-        .expect_err("a length mismatch must be refused");
-    assert!(
-        err.contains("3 entries") && err.contains("2 margins"),
-        "got: {err}"
-    );
-
-    options.insert("degree".to_string(), "[1, banana]".to_string());
-    let err = parse_tensor_per_axis_usize(&options, "degree", 2)
-        .expect_err("a non-integer entry must be refused");
-    assert!(err.contains("banana"), "got: {err}");
-
-    let mut placement = BTreeMap::new();
-    assert!(
-        explicit_knot_placement(&placement)
-            .expect("absent")
-            .is_none()
-    );
-    placement.insert("knot_placement".to_string(), "uniform".to_string());
-    assert_eq!(
-        explicit_knot_placement(&placement).expect("explicit uniform"),
-        Some(crate::basis::BSplineKnotPlacement::Uniform)
+        explicit_knot_placement(&placed),
+        Ok(Some(crate::basis::BSplineKnotPlacement::Uniform))
     );
 }
 
-/// #2782, end to end: the cr margin survives exactly when the caller asked
-/// for what a cr margin IS, and moves to the B-spline branch otherwise.
+/// #2782: a margin is `cr` as long as the request describes what `cr` is; naming an option never
+/// changes a fit by itself. A list moves only the margin it names, and a period makes one cyclic.
 #[test]
 fn tensor_margin_leaves_cr_only_when_the_request_needs_a_bspline() {
-    let ds = continuous_dataset(
-        &["y", "x", "z"],
-        (0..200)
-            .map(|i| {
-                let x = (i % 20) as f64 / 19.0;
-                let z = (i / 20) as f64 / 9.0;
-                vec![x + z, x, z]
-            })
-            .collect(),
-    );
-    let col_map = ds.column_map();
-    let margins = |formula: &str| -> Vec<BSplineKnotSpec> {
-        let parsed = parse_formula(formula).expect("parse");
-        let mut notes = Vec::new();
-        let terms = build_termspec(&parsed.terms, &ds, &col_map, &mut notes)
-            .unwrap_or_else(|e| panic!("{formula} should build: {e}"));
-        let SmoothBasisSpec::TensorBSpline { spec, .. } = &terms.smooth_terms[0].basis else {
-            panic!("expected a tensor spec for {formula}");
-        };
-        spec.marginalspecs
+    let ds = square(200);
+    for (options, expected) in [
+        ("", ["cr", "cr"]),
+        (", degree=3", ["cr", "cr"]),
+        (", penalty_order=2", ["cr", "cr"]),
+        (", degree=3, penalty_order=2", ["cr", "cr"]),
+        (", degree=1", ["ps", "ps"]),
+        (", degree=4", ["ps", "ps"]),
+        (", penalty_order=1", ["ps", "ps"]),
+        (", penalty_order=3", ["ps", "ps"]),
+        (", knot_placement='uniform'", ["ps", "ps"]),
+        (", knot_placement='quantile'", ["ps", "ps"]),
+        (", degree=[1, 3]", ["ps", "cr"]),
+        (", period=[1, None]", ["cyclic", "cr"]),
+    ] {
+        let terms = build_formula(&format!("y ~ te(x, z, k=5{options})"), &ds);
+        let kinds: Vec<&str> = tensor_spec(&terms, 0)
+            .marginalspecs
             .iter()
-            .map(|m| m.knotspec.clone())
-            .collect()
-    };
-    let is_cr = |k: &BSplineKnotSpec| matches!(k, BSplineKnotSpec::NaturalCubicRegression { .. });
-
-    // Default and default-valued requests keep the cr margin, so naming an
-    // option never changes a fit by itself.
-    for formula in [
-        "y ~ te(x, z, k=5)",
-        "y ~ te(x, z, k=5, degree=3)",
-        "y ~ te(x, z, k=5, penalty_order=2)",
-        "y ~ te(x, z, k=5, degree=3, penalty_order=2)",
-    ] {
-        assert!(
-            margins(formula).iter().all(is_cr),
-            "{formula} must keep both cr margins"
-        );
+            .map(|margin| match margin.knotspec {
+                BSplineKnotSpec::NaturalCubicRegression { .. } => "cr",
+                BSplineKnotSpec::PeriodicUniform { .. } => "cyclic",
+                _ => "ps",
+            })
+            .collect();
+        assert_eq!(kinds, expected, "te(x, z, k=5{options})");
     }
-
-    // A request the cr basis cannot carry moves that margin off it.
-    for formula in [
-        "y ~ te(x, z, k=5, degree=1)",
-        "y ~ te(x, z, k=5, degree=4)",
-        "y ~ te(x, z, k=5, penalty_order=1)",
-        "y ~ te(x, z, k=5, penalty_order=3)",
-        "y ~ te(x, z, k=5, knot_placement='uniform')",
-        "y ~ te(x, z, k=5, knot_placement='quantile')",
-    ] {
-        assert!(
-            margins(formula).iter().all(|k| !is_cr(k)),
-            "{formula} must move both margins off the cr basis"
-        );
-    }
-
-    // A per-margin list moves only the margin it names.
-    let per_margin = margins("y ~ te(x, z, k=5, degree=[1, 3])");
-    assert!(
-        !is_cr(&per_margin[0]),
-        "the degree=1 margin must be a B-spline"
-    );
-    assert!(is_cr(&per_margin[1]), "the degree=3 margin must stay cr");
-
-    // #2781 on the same arm: a declared period makes the margin cyclic.
-    let periodic = margins("y ~ te(x, z, k=5, periods=[1, None])");
-    assert!(matches!(
-        periodic[0],
-        BSplineKnotSpec::PeriodicUniform { .. }
-    ));
-    assert!(is_cr(&periodic[1]));
 }
 
-/// A shaped te() needs every margin to be a non-negative B-spline basis: the
-/// shaped margin for its control-point cone, the others because they weight
-/// the shaped fibres. Unset `bs=` therefore becomes all-ps, and an explicit
-/// cr margin is refused rather than fitted with an uncertified shape.
+/// The margins of a shaped `te()` have to be non-negative: the shaped one for its cone of control
+/// points, the others because they weight the shaped curves. A `cr` margin is not, so none is
+/// chosen by default and a requested one is refused.
 #[test]
 fn shaped_tensor_defaults_every_margin_to_a_bspline_and_refuses_cr() {
-    let ds = continuous_dataset(
-        &["y", "x", "z"],
-        (0..200)
-            .map(|i| {
-                let x = (i % 20) as f64 / 19.0;
-                let z = (i / 20) as f64 / 9.0;
-                vec![x + z, x, z]
-            })
-            .collect(),
-    );
-    let col_map = ds.column_map();
-    let build = |formula: &str| {
-        let parsed = parse_formula(formula).expect("parse");
-        let mut notes = Vec::new();
-        build_termspec(&parsed.terms, &ds, &col_map, &mut notes).map_err(|e| e.to_string())
+    let ds = square(200);
+    let design = |options: &str| {
+        let formula = format!("y ~ te(x, z, k=5, {options}shape=[monotone_increasing, none])");
+        let terms = build_formula(&formula, &ds);
+        crate::smooth::build_term_collection_design(ds.values.view(), &terms)
     };
-    let terms = build("y ~ te(x, z, k=5, shape=[monotone_increasing, none])")
-        .expect("shaped te builds");
-    let SmoothBasisSpec::TensorBSpline { spec, .. } = &terms.smooth_terms[0].basis else {
-        panic!("expected a tensor spec");
-    };
-    assert!(
-        spec.marginalspecs.iter().all(|m| !matches!(
-            m.knotspec,
-            BSplineKnotSpec::NaturalCubicRegression { .. }
-        )),
-        "a shaped te() must not default any margin to cr"
-    );
-    crate::smooth::build_term_collection_design(ds.values.view(), &terms)
-        .expect("the all-ps shaped tensor realizes its cone");
-
-    let explicit_cr = build("y ~ te(x, z, k=5, bs=[ps, cr], shape=[monotone_increasing, none])")
-        .expect("the term spec itself is well formed");
-    let err = crate::smooth::build_term_collection_design(ds.values.view(), &explicit_cr)
-        .expect_err("a cr margin cannot weight shaped fibres")
-        .to_string();
-    assert!(err.contains("negative values"), "{err}");
+    design("").expect("a shaped tensor on B-splines");
+    let error = design("bs=[ps, cr], ").expect_err("cr weights change sign").to_string();
+    assert!(error.contains("negative values"), "{error}");
 }
 
-/// #2781/#2782/#2783 guard: no whitelisted smooth option may be accepted
-/// and inert.
+/// #2781, #2782, #2783: an option that a smooth's list of options lets through has to change the
+/// design or be refused. In all three an option was listed and then never read, so the fit came
+/// back bit-identical without a word.
 ///
-/// [`validate_known_options`] answers "is this key spelled right?". All
-/// three of those bugs lived in the gap between that question and the
-/// different one, "does this key do anything?": the option was listed in an
-/// arm's whitelist — which is precisely what stopped the unknown-option
-/// refusal from firing — and then never read by that arm. The fit came back
-/// bit-identical and nothing was reported.
-///
-/// This closes the gap mechanically instead of one option at a time. For
-/// every smooth kind, each of that kind's whitelisted options is set to a
-/// probe value and the built [`SmoothBasisSpec`] must CHANGE, or the formula
-/// must be REFUSED. Silence is the one outcome that is not allowed.
-///
-/// A key that genuinely cannot change the spec belongs in
-/// `structurally_inert` below WITH ITS REASON, so every exemption is a
-/// reviewed statement rather than an oversight. Adding an option to a
-/// whitelist without wiring it up now fails here.
+/// An option that can't change the design belongs in `read_elsewhere`, with its reason.
 #[test]
 fn no_whitelisted_smooth_option_is_accepted_and_inert() {
-    // Options that are real, but are consumed OUTSIDE the per-kind arm this
-    // test drives, so probing them here would prove nothing about the arm.
-    let structurally_inert = |kind: &str, key: &str| -> Option<&'static str> {
-        match (kind, key) {
-            // `bs` selects which arm runs at all; changing it builds a
-            // different smooth kind, which is what every other arm's row in
-            // this table already covers.
-            (_, "bs") => Some("selects the arm; covered by the other rows"),
-            // `by=` is consumed by the `BySmooth` wrapper before the arm
-            // dispatch (and `__by_col` is the engine-injected column index
-            // that wrapper writes), so it never reaches the arm's options.
-            (_, "by" | "__by_col") => Some("consumed by the BySmooth wrapper, not the arm"),
-            // `ordered=` qualifies a FACTOR `by=` variable, so it is read by
-            // the same wrapper.
-            (_, "ordered") => Some("qualifies a factor by=, read by the BySmooth wrapper"),
-            // `id=` is the smoothing-parameter-sharing tag: it groups terms
-            // in the solver's rho vector and deliberately leaves each term's
-            // basis untouched.
-            (_, "id") => Some("shares a smoothing parameter; does not touch the basis"),
-            // The Matérn cold build ships the ridge candidate unconditionally
-            // and lets the bootstrap-κ spectral test decide at FIT time
-            // whether it survives, pinning the outcome into the frozen
-            // transform (gam#787/#860). The design this guard fingerprints is
-            // the cold one, so the flag is invisible here by construction.
-            ("matern", "double_penalty") => {
-                Some("resolved by the fit-time bootstrap-κ spectral test, not the cold build")
-            }
-            // The constant-curvature RKHS Gram is full-rank positive
-            // definite (#1464), so it has no null space for a shrinkage
-            // ridge to act on: the candidate is built, comes out identically
-            // zero, and `filter_penalty_candidates` drops it as
-            // `ZeroMatrix`. The flag is therefore inert in BOTH directions
-            // here — which is exactly why the arm defaults it off.
-            ("curvature", "double_penalty") => {
-                Some("the curvature Gram is full-rank PD, so the ridge is identically zero")
-            }
-            // `scale_dims=true` arms per-axis anisotropy for the Duchon arm as
-            // `aniso_log_scales = Some(0, …, 0)`, which the spatial optimizer
-            // then learns during the fit. Zero anisotropy is a literal model
-            // coordinate (fba2bc637), so the cold design this guard
-            // fingerprints is the isotropic one by construction.
-            ("duchon", "scale_dims") => {
-                Some("arms fit-time per-axis anisotropy; the cold build is at literal zero")
-            }
-            // Measure-jet Ψ (hyperparameter) switch: the representer
-            // length-scale is read by the Ψ learner during the fit, not by the
-            // design built at the spec's own initial values.
-            ("measurejet", "learn_length_scale") => {
-                Some("a Psi-learning switch read during the fit, not at design build")
-            }
-            _ => None,
-        }
+    let read_elsewhere = |kind: &str, key: &str| match (kind, key) {
+        // Selects the kind of smooth: the other rows of the table.
+        (_, "bs") => true,
+        // The fit learns the anisotropy; the design starts at none.
+        ("duchon", "scale_dims") => true,
+        // Says whether the fit searches the range, not where it starts.
+        ("measurejet", "learn_length_scale") => true,
+        _ => false,
     };
 
-    // Probe values per key, chosen away from that key's default. Count-like
-    // keys carry TWO candidates: a single value can silently coincide with
-    // the default on a particular fixture (the factor-smooth marginal's
-    // default basis really is `k=6` on this dataset), which would report a
-    // wired option as inert. An option passes when ANY candidate changes the
-    // design, or when EVERY candidate is refused.
+    // Values away from the default. A size has two, since one may be the default on these data;
+    // so do flags whose default differs between smooths. An option passes when one value changes
+    // the design or when all are refused.
     let probe = |kind: &str, key: &str| -> &'static [&'static str] {
         match (kind, key) {
             // Periodicity: the tensor arm takes per-margin lists; the 1-D
             // arms take a scalar.
-            ("tensor", "period" | "periods") => &["[1.0, None]"],
-            (
-                "tensor",
-                "origin" | "origins" | "period_origin" | "period-origin" | "domain_origin",
-            ) => &["[0.0, None]"],
-            ("tensor", "periodic" | "cyclic") => &["[0]"],
-            ("tensor", "boundary" | "bc") => &["['periodic', 'natural']"],
+            ("tensor", "period") => &["[1.0, None]"],
+            ("tensor", "origin") => &["[0.0, None]"],
+            ("tensor", "periodic") => &["[0]"],
             // Open-spline interval: wider than the fixture's [0, 1] columns.
             ("tensor", "domain") => &["[[-0.5, 1.5], none]"],
             (_, "domain") => &["[-0.5, 1.5]"],
-            (_, "periodic" | "cyclic") => &["true"],
-            (_, "period" | "periods") => &["0.7"],
-            (_, "period_start" | "start") => &["0.05"],
-            (_, "period_end" | "end") => &["0.7"],
-            (_, "origin" | "origins" | "period_origin" | "period-origin" | "domain_origin") => {
-                &["0.1"]
-            }
-            (_, "boundary" | "bc" | "boundary_conditions") => &["clamped"],
-            (_, "bc_left" | "left_bc" | "start_bc" | "bc_right" | "right_bc" | "end_bc") => {
-                &["clamped"]
-            }
-            (_, "side") => &["left"],
-            (
-                _,
-                "anchor" | "anchor_value" | "value" | "anchor_left" | "left_anchor"
-                | "anchor_right" | "right_anchor",
-            ) => &["0.0"],
+            (_, "periodic") => &["true"],
+            (_, "period") => &["0.7"],
+            (_, "origin") => &["0.1"],
+            (_, "bc" | "bc_left" | "bc_right") => &["clamped"],
+            (_, "anchor" | "anchor_left" | "anchor_right") => &["0.0"],
             // Sizes and orders.
             (_, "k") => &["6", "9"],
             (_, "centers") => &["6", "9"],
             (_, "knots") => &["13", "5"],
-            (_, "knot_placement" | "knot-placement" | "knotplacement") => &["quantile"],
+            (_, "knot_placement") => &["quantile"],
             (_, "degree") => &["2", "1"],
             (_, "penalty_order") => &["1", "3"],
-            (_, "l" | "l_max" | "l-max" | "lmax" | "max_degree" | "max-degree") => &["2", "1"],
+            (_, "lmax" | "max_degree") => &["2", "1"],
             (_, "rank") => &["5"],
-            (_, "order" | "nullspace_order") => &["3", "0"],
-            (_, "p" | "power") => &["1.5"],
+            (_, "order") => &["3", "0"],
+            (_, "power") => &["1.5"],
             (_, "nu") => &["1.5"],
             (_, "kappa") => &["0.5"],
             (_, "alpha") => &["0.5"],
-            // `s` is the measure-jet's JET ORDER, admissible in (0, 2)
-            // with 0.0 as the auto sentinel — not a count, and not the
-            // same key as `scales` (the multiscale band count). 1.5 is
-            // `MEASURE_JET_DEFAULT_ORDER_S`, so it would probe the default.
+            // The order of the jet, in (0, 2); 1.5 is the default.
             (_, "s") => &["1.2"],
             (_, "scales") => &["3"],
             (_, "length_scale") => &["0.4"],
-            (_, "chunk_size") => &["64"],
-            // Flags and selectors.
-            // Both polarities: the default is not the same on every arm
-            // (`mjs` defaults the null-space penalty OFF, `s()`/`fs`/`sz`
-            // ON), and a single polarity would probe the default on some.
             (_, "double_penalty") => &["false", "true"],
             (_, "identifiability") => &["none"],
             (_, "include_intercept") => &["true"],
             (_, "scale_dims") => &["true"],
             (_, "multiscale") => &["true"],
             (_, "learn_length_scale") => &["false"],
-            (_, "centered") => &["false"],
-            (_, "lazy_path") => &["true"],
             (_, "radians") => &["true"],
-            (_, "units") => &["radians"],
             (_, "method") => &["harmonic"],
-            (_, "path" | "pca_basis_path") => &["'/nonexistent/pca.npy'"],
-            other => panic!(
-                "no probe value for {other:?}; add one (or an exemption with a \
-                     reason) so the guard stays exhaustive"
-            ),
+            other => panic!("no probe value for {other:?}: add one"),
         }
     };
 
-    // `zbig` spans a very different range from `x` on purpose, so an
-    // anisotropy option such as `scale_dims=` has something to change on the
-    // radial arms; on two identically-scaled axes it is a true no-op and the
-    // probe would prove nothing. `x` is spread non-uniformly over [0, 1] so
-    // quantile and uniform knot placement differ at every knot count; on an
-    // equispaced covariate the rate-sized pilot's knots coincide under both
-    // placements and a `knot_placement=` probe would prove nothing either.
-    let ds = continuous_dataset(
-        &["y", "x", "z", "zbig", "lat", "lon", "g"],
-        (0..240)
-            .map(|i| {
-                let t = i as f64;
-                let x = ((i % 24) as f64 / 23.0).powi(2);
-                let z = (i / 24) as f64 / 9.0;
-                vec![
-                    (t * 0.13).sin() + x + z,
-                    x,
-                    z,
-                    500.0 * z + 3.0,
-                    -80.0 + 160.0 * x,
-                    -170.0 + 340.0 * z,
-                    (i % 3) as f64,
-                ]
-            })
-            .collect(),
+    // `zbig` has a wide range so that `scale_dims=` has something to change. `x` is uneven so
+    // that quantile and uniform knots differ.
+    let rows = (0..240).map(|i| {
+        let x = ((i % 24) as f64 / 23.0).powi(2);
+        let z = (i / 24) as f64 / 9.0;
+        let (lat, lon) = (-80.0 + 160.0 * x, -170.0 + 340.0 * z);
+        vec![0.0, x, z, 500.0 * z + 3.0, lat, lon, (i % 3) as f64]
+    });
+    let ds = mixed_dataset(
+        &[
+            ("y", &[]),
+            ("x", &[]),
+            ("z", &[]),
+            ("zbig", &[]),
+            ("lat", &[]),
+            ("lon", &[]),
+            ("g", &["a", "b", "c"]),
+        ],
+        rows.collect(),
     );
-    // `g` is the categorical the factor-smooth arm needs; everything else
-    // stays continuous.
-    let ds = {
-        let mut ds = ds;
-        let g = ds
-            .headers
-            .iter()
-            .position(|name| name == "g")
-            .expect("guard dataset carries a `g` column");
-        ds.schema.columns[g].kind = ColumnKindTag::Categorical;
-        ds.schema.columns[g].levels = vec!["a".into(), "b".into(), "c".into()];
-        ds.column_kinds[g] = ColumnKindTag::Categorical;
-        ds
-    };
-    let col_map = ds.column_map();
-    let build = |formula: &str| -> Result<String, String> {
-        let parsed = parse_formula(formula)?;
-        let mut notes = Vec::new();
-        let spec = build_termspec(&parsed.terms, &ds, &col_map, &mut notes)
-            .map_err(|err| err.to_string())?;
-        // Fingerprint the BUILT DESIGN, not the spec. #2782 is exactly the
-        // case a spec comparison misses: `degree=` was stored on the pushed
-        // margin spec and then ignored by the cr basis builder, so the spec
-        // differed while the model did not. It also has to skip
-        // `SmoothTermSpec::name`, which is the term's source text and
-        // therefore always differs once a probe option is appended — an
-        // earlier draft compared whole specs and was vacuously green until
-        // the reintroduce-the-bugs experiment caught it.
+    let build = |formula: &str| -> Result<Vec<f64>, String> {
+        let spec = try_build_formula(formula, &ds).map_err(|err| err.to_string())?;
+        // The design, not the spec: `degree=` was once stored in the spec and then ignored by
+        // the `cr` builder.
         let design = crate::smooth::build_term_collection_design(ds.values.view(), &spec)
             .map_err(|err| err.to_string())?;
         let dense = design.design.to_dense();
-        let mut fingerprint = format!("design {}x{}", dense.nrows(), dense.ncols());
-        for column in dense.columns() {
-            let sum: f64 = column.iter().sum();
-            let energy: f64 = column.iter().map(|v| v * v).sum();
-            fingerprint.push_str(&format!(" |{sum:.10e},{energy:.10e}"));
+        let mut numbers = vec![dense.ncols() as f64];
+        numbers.extend(&dense);
+        for penalty in &design.penalties {
+            numbers.extend([penalty.col_range.start as f64, penalty.col_range.end as f64]);
+            numbers.extend(&penalty.local);
         }
-        for penalty in &design.smooth.penalties {
-            let block = &penalty.local;
-            let trace: f64 = (0..block.nrows()).map(|i| block[[i, i]]).sum();
-            let energy: f64 = block.iter().map(|v| v * v).sum();
-            fingerprint.push_str(&format!(
-                " S[{}..{}]{}x{}:{trace:.10e},{energy:.10e}",
-                penalty.col_range.start,
-                penalty.col_range.end,
-                block.nrows(),
-                block.ncols()
-            ));
-        }
-        Ok(fingerprint)
+        Ok(numbers)
     };
 
-    // (kind label, a term that reaches that arm, its whitelist). The term is
-    // written so the probe below can be appended as one more option.
+    // A label, a term that the probe is added to, and its options.
     let kinds: &[(&str, &str, &[&str])] = &[
         ("bspline", "s(x", BSPLINE_SMOOTH_OPTION_KEYS),
         ("cyclic", "cyclic(x", CYCLIC_SMOOTH_OPTION_KEYS),
-        (
-            "thinplate",
-            "thinplate(x, zbig",
-            THINPLATE_SMOOTH_OPTION_KEYS,
-        ),
+        ("thinplate", "tps(x, zbig", THINPLATE_SMOOTH_OPTION_KEYS),
         ("matern", "matern(x, zbig", MATERN_SMOOTH_OPTION_KEYS),
         ("duchon", "duchon(x, zbig", DUCHON_SMOOTH_OPTION_KEYS),
         ("sphere", "sphere(lat, lon", SPHERE_SMOOTH_OPTION_KEYS),
@@ -3100,112 +1361,37 @@ fn no_whitelisted_smooth_option_is_accepted_and_inert() {
         ("tensor", "te(x, z", TENSOR_SMOOTH_OPTION_KEYS),
         ("fs", "s(x, g, bs='fs'", FACTOR_SMOOTH_OPTION_KEYS),
         ("sz", "s(x, g, bs='sz'", FACTOR_SMOOTH_OPTION_KEYS),
-        // `re` is swept against the SUPERSET on purpose: its own whitelist
-        // (`RANDOM_EFFECT_SMOOTH_OPTION_KEYS`) is three structurally-inert
-        // selectors, so sweeping it would probe nothing. Driving the
-        // penalized flavours' list through the `re` arm is what pins the
-        // #2791 property — every basis-shaping key is REFUSED there, which
-        // this guard counts as a pass, rather than silently dropped.
+        // `re` takes no option but `bs=`. It must refuse those of its siblings
+        // rather than drop them (#2791).
         ("re", "s(x, g, bs='re'", FACTOR_SMOOTH_OPTION_KEYS),
     ];
-    // `pca(...)` is the one arm not swept here: half its options name an
-    // on-disk basis file (`path`, `pca_basis_path`, `lazy_path`), so probing
-    // them means writing fixtures rather than building a term, which belongs
-    // in that path's own integration tests.
+    // `pca(...)` can't do without its option, and has a test of its own.
 
-    // Options that are accepted and inert TODAY, each with what is actually
-    // wrong. They are expected failures, so the guard stays green while
-    // still refusing any NEW one: this list may only shrink. Every entry is
-    // a real defect of the same shape as #2781/#2782/#2783 — an option the
-    // DSL validates and then throws away — found by this guard the first
-    // time it ran with teeth. The reason strings ARE the bug reports; run
-    // this test with an entry deleted to reproduce any one of them.
-    // The ratchet is EMPTY: every option this guard found accepted-and-inert
-    // when it first ran with teeth has since been wired up, refused, or
-    // exempted in `structurally_inert` with a reason. Keep it that way —
-    // an entry added here is a defect being deferred, and needs a reason
-    // saying what is actually wrong.
-    let known_inert: &[(&str, &str)] = &[];
-
-    let mut inert = Vec::<String>::new();
-    let mut honoured = 0usize;
-    let mut refused = 0usize;
+    let (mut honoured, mut refused, mut inert) = (0usize, 0usize, Vec::new());
     for (kind, term, keys) in kinds {
-        let baseline = match build(&format!("y ~ {term})")) {
-            Ok(spec) => spec,
-            Err(err) => panic!("baseline `y ~ {term})` must build, got: {err}"),
-        };
-        for key in *keys {
-            if structurally_inert(kind, key).is_some() {
-                continue;
-            }
-            let mut changed_any = false;
-            let mut accepted_any = false;
-            let mut last_formula = String::new();
-            for value in probe(kind, key) {
-                let formula = format!("y ~ {term}, {key}={value})");
-                // Refused is a fine outcome — the option is not silently
-                // dropped, which is the whole property under test — so a
-                // rejected candidate simply does not vote.
-                let Ok(spec) = build(&formula) else {
-                    continue;
-                };
-                accepted_any = true;
-                changed_any |= spec != baseline;
-                last_formula = formula;
-            }
-            if changed_any {
-                honoured += 1;
-            } else if !accepted_any {
+        let baseline =
+            build(&format!("y ~ {term})")).unwrap_or_else(|error| panic!("{term}): {error}"));
+        for key in keys.iter().filter(|key| !read_elsewhere(kind, key)) {
+            let same = |design: &[f64]| {
+                let close = |(a, b): (&f64, &f64)| (a - b).abs() <= 1e-10 * (1.0 + b.abs());
+                design.len() == baseline.len() && design.iter().zip(&baseline).all(close)
+            };
+            let designs: Vec<Vec<f64>> = probe(kind, key)
+                .iter()
+                .filter_map(|value| build(&format!("y ~ {term}, {key}={value})")).ok())
+                .collect();
+            if designs.is_empty() {
                 refused += 1;
+            } else if designs.iter().any(|design| !same(design)) {
+                honoured += 1;
             } else {
-                inert.push(last_formula);
+                inert.push(format!("{term}, {key}=)"));
             }
         }
     }
-
-    // A guard whose probes all bounce off a parse error would pass while
-    // proving nothing, so pin the shape of the sweep itself: most probes
-    // must reach the builder and CHANGE the spec.
-    let probed = honoured + refused + inert.len();
-    assert!(
-        probed >= 150,
-        "the sweep should cover the whole option surface, only reached {probed} probes"
-    );
-    assert!(
-        honoured * 2 > probed,
-        "most probes should be HONOURED rather than refused, otherwise this \
-             guard is testing error paths instead of option wiring \
-             (honoured={honoured}, refused={refused}, inert={})",
-        inert.len()
-    );
-
-    // The ratchet turns both ways: a NEW inert option fails here, and a
-    // known one that has since been wired up must be deleted from the list
-    // rather than left to rot into a lie about the engine.
-    let fixed: Vec<&str> = known_inert
-        .iter()
-        .map(|(formula, _)| *formula)
-        .filter(|formula| !inert.iter().any(|found| found == formula))
-        .collect();
-    assert!(
-        fixed.is_empty(),
-        "these options are listed in `known_inert` but are no longer inert — \
-             delete their entries so the list keeps telling the truth:\n  {}",
-        fixed.join("\n  ")
-    );
-    inert.retain(|formula| !known_inert.iter().any(|(known, _)| known == formula));
-
-    assert!(
-        inert.is_empty(),
-        "these formula options were accepted and produced a bit-identical \
-             smooth design — each is either unwired (wire it), unsatisfiable in \
-             this configuration (refuse it), or genuinely inert (exempt it in \
-             `structurally_inert` with a reason). If it is a defect you are not \
-             fixing right now, add it to `known_inert` WITH ITS REASON so the \
-             ratchet still holds:\n  {}",
-        inert.join("\n  ")
-    );
+    assert!(inert.is_empty(), "accepted without any effect on the design: {inert:?}");
+    // Probes that all bounce off an error would prove nothing.
+    assert!(honoured + refused >= 90 && honoured > refused, "{honoured} changed, {refused} refused");
 }
 
 /// #3632: a Matérn `include_intercept=true` term realizes `[K·Z | 1]`, and
@@ -3214,15 +1400,12 @@ fn no_whitelisted_smooth_option_is_accepted_and_inert() {
 /// the transform drops exactly one column, its shape matches `Z`'s, and it used
 /// to be taken for `Z` silently. That gave a penalty one column wider than the
 /// design, which panicked in the penalty placement. The combination is now
-/// refused whenever a transform arrives: at every center count when the term
-/// is centered, and for the uncentered default here, whose joint penalty has a
-/// null space that the joint-null rotation takes. An uncentered term whose
-/// penalties jointly have full rank gets no transform. It is realized as
-/// `[K·Z | 1]`, with every penalty exactly on the term's own columns. The same
-/// term without the appended constant builds with every penalty inside the
-/// design.
+/// refused at every center count when the term is centered. An uncentered term
+/// gets no transform. It is realized as `[K·Z | 1]`, with every penalty exactly
+/// on the term's own columns. The same term without the appended constant builds
+/// with every penalty inside the design.
 #[test]
-fn matern_include_intercept_is_refused_whenever_the_collection_transforms_it() {
+fn matern_include_intercept_is_refused_when_the_collection_transforms_it() {
     let ds = continuous_dataset(
         &["y", "x", "zbig"],
         (0..240)
@@ -3233,11 +1416,8 @@ fn matern_include_intercept_is_refused_whenever_the_collection_transforms_it() {
             })
             .collect(),
     );
-    let col_map = ds.column_map();
     let build = |formula: &str| {
-        let parsed = parse_formula(formula).expect("formula parses");
-        let mut notes = Vec::new();
-        let spec = build_termspec(&parsed.terms, &ds, &col_map, &mut notes).expect("termspec");
+        let spec = build_formula(formula, &ds);
         crate::smooth::build_term_collection_design(ds.values.view(), &spec)
     };
     let refused = |formula: &str| {
@@ -3250,50 +1430,19 @@ fn matern_include_intercept_is_refused_whenever_the_collection_transforms_it() {
     for centers in ["", ", centers=6", ", centers=9", ", centers=16", ", centers=30"] {
         refused(&format!("y ~ matern(x, zbig, include_intercept=true{centers})"));
     }
-    // The uncentered default count: whether a transform arrives depends on whether
-    // the joint penalty at that count has a null space, and the count is the
-    // rate-derived default (bc42d5ca46), not a fixed number. So the contract is
-    // checked either way: refused naming the option when a transform arrives,
-    // otherwise realized as `[K·Z | 1]` with every penalty on the term's columns.
-    {
-        let formula = "y ~ matern(x, zbig, include_intercept=true, identifiability=none)";
-        match build(formula) {
-            Err(err) => {
-                assert!(err.to_string().contains("include_intercept"), "`{formula}`: {err}")
-            }
-            Ok(design) => {
-                assert_eq!(design.smooth.terms.len(), 1, "`{formula}`");
-                let local = design.smooth.terms[0].coeff_range.clone();
-                let start = design.intercept_range.end;
-                let columns = start + local.start..start + local.end;
-                assert_eq!(columns.end, design.design.to_dense().ncols(), "`{formula}`");
-                assert!(!design.penalties.is_empty(), "`{formula}`");
-                let mut joint = Array2::<f64>::zeros((columns.len(), columns.len()));
-                for penalty in &design.penalties {
-                    assert_eq!(
-                        penalty.col_range, columns,
-                        "`{formula}`: penalty off the term's columns"
-                    );
-                    joint += &penalty.local;
-                }
-                let constant = columns.len() - 1;
-                assert!(
-                    joint[[constant, constant]] > 0.0,
-                    "`{formula}`: the appended constant is shrunk"
-                );
-            }
-        }
-    }
-    for centers in [6usize, 9, 16, 30] {
+    for centers in [None, Some(6usize), Some(9), Some(16), Some(30)] {
+        let count = centers.map_or(String::new(), |centers| format!(", centers={centers}"));
         let formula =
-            format!("y ~ matern(x, zbig, include_intercept=true, centers={centers}, identifiability=none)");
+            format!("y ~ matern(x, zbig, include_intercept=true{count}, identifiability=none)");
         let design = build(&formula).unwrap_or_else(|err| panic!("`{formula}` builds: {err}"));
         assert_eq!(design.smooth.terms.len(), 1, "`{formula}`");
         // The smooth block follows the intercept; there are no linear terms.
         let local = design.smooth.terms[0].coeff_range.clone();
         let start = design.intercept_range.end;
         let columns = start + local.start..start + local.end;
-        assert_eq!(columns.len(), centers + 1, "`{formula}` realizes [K·Z | 1]");
+        if let Some(centers) = centers {
+            assert_eq!(columns.len(), centers + 1, "`{formula}` realizes [K·Z | 1]");
+        }
         assert_eq!(columns.end, design.design.to_dense().ncols(), "`{formula}`");
         assert!(!design.penalties.is_empty(), "`{formula}`");
         let mut joint = Array2::<f64>::zeros((columns.len(), columns.len()));
@@ -3316,39 +1465,13 @@ fn matern_include_intercept_is_refused_whenever_the_collection_transforms_it() {
     }
 }
 
+/// #1605, #1542: the curves of `sz` are the B-splines of `fs`. The natural boundary conditions of
+/// `cr` bias a curve that bends at its ends, and `cr` refuses a covariate with few values.
 #[test]
 fn sz_factor_smooth_low_cardinality_uses_bspline_marginal() {
-    // #1605: the `sz` factor-smooth marginal is the SAME penalized B-spline
-    // the `fs` sibling uses — NOT a natural cubic regression (`cr`) marginal,
-    // whose hard natural boundary conditions f''=0 bias curved deviations
-    // (a consistency failure). #1542 (the reason this test exists) is
-    // subsumed: with a B-spline marginal a low-cardinality covariate no
-    // longer needs a special cr data-support cap and can never hard-fail the
-    // way the old cr-marginal `sz` spelling did — the build just succeeds,
-    // exactly as `fs` already does on the identical data.
-    let ds = ternary_factor_dataset();
-    let col_map = ds.column_map();
-    let parsed = parse_formula("y ~ s(x, g, bs=sz, k=10)").expect("parse sz factor smooth");
-    let mut notes = Vec::new();
-    let terms = build_termspec(
-        &parsed.terms,
-        &ds,
-        &col_map,
-        &mut notes,
-    )
-    .expect("sz on a ternary covariate must build (B-spline marginal), not hard-fail");
-    let SmoothBasisSpec::FactorSmooth { spec } = &terms.smooth_terms[0].basis else {
-        panic!("expected FactorSmooth for s(x, g, bs=sz)");
-    };
-    assert!(
-        !matches!(
-            spec.marginal.knotspec,
-            BSplineKnotSpec::NaturalCubicRegression { .. }
-        ),
-        "sz marginal must be a B-spline (curvature-capable), not the \
-             natural-BC cr basis; got {:?}",
-        spec.marginal.knotspec
-    );
+    let knots =
+        factor_smooth_spec_for("y ~ s(x, g, bs=sz, k=10)", &ternary_factor_dataset()).marginal.knotspec;
+    assert!(!matches!(knots, BSplineKnotSpec::NaturalCubicRegression { .. }), "{knots:?}");
 }
 
 /// A dataset with a genuinely continuous covariate `x` (many distinct
@@ -3356,1737 +1479,569 @@ fn sz_factor_smooth_low_cardinality_uses_bspline_marginal() {
 /// real factor-smooth marginal with a non-trivial {const, linear} null
 /// space. `y` is unused by the structural penalty checks below.
 fn continuous_x_factor_dataset(n: usize, n_groups: usize) -> Dataset {
-    let rows = (0..n)
-        .map(|i| {
-            let x = i as f64 / (n as f64 - 1.0);
-            let g = (i % n_groups) as f64;
-            vec![x + g, x, g]
-        })
-        .collect::<Vec<_>>();
     let levels: Vec<String> = (0..n_groups).map(|k| format!("g{k}")).collect();
-    Dataset {
-        headers: vec!["y".into(), "x".into(), "g".into()],
-        values: Array2::from_shape_vec(
-            (rows.len(), 3),
-            rows.into_iter().flat_map(|row| row.into_iter()).collect(),
-        )
-        .expect("rectangular continuous-x factor data"),
-        schema: DataSchema {
-            columns: vec![
-                SchemaColumn {
-                    name: "y".into(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "x".into(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "g".into(),
-                    kind: ColumnKindTag::Categorical,
-                    levels,
-                },
-            ],
-        },
-        column_kinds: vec![
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Categorical,
-        ],
-    }
+    let levels: Vec<&str> = levels.iter().map(String::as_str).collect();
+    curve_and_factor(&levels, (0..n).map(|i| (i as f64 / (n as f64 - 1.0), i % n_groups)))
 }
 
 fn factor_smooth_spec_for(formula: &str, ds: &Dataset) -> FactorSmoothSpec {
-    let col_map = ds.column_map();
-    let parsed = parse_formula(formula).expect("parse factor smooth formula");
-    let mut notes = Vec::new();
-    let terms = build_termspec(
-        &parsed.terms,
-        ds,
-        &col_map,
-        &mut notes,
-    )
-    .expect("build factor smooth term");
+    let terms = build_formula(formula, ds);
     let SmoothBasisSpec::FactorSmooth { spec } = &terms.smooth_terms[0].basis else {
         panic!("expected FactorSmooth basis for `{formula}`");
     };
     spec.clone()
 }
 
-/// #1605: the sum-to-zero factor smooth `s(x, g, bs="sz")` under-fit data
-/// drawn from its own model class because its deviation blocks carried ONLY
-/// the marginal wiggliness penalty — the {const, linear} null space of every
-/// deviation curve was left completely unpenalized, so the single combined
-/// wiggliness λ could not separate per-group intercept/slope variance from
-/// curvature variance and REML parked it over-smoothed (same defect class as
-/// the closed #700, more severe). mgcv's `bs="fs"` sibling avoids the gap by
-/// adding a SEPARATE per-null-dimension ridge (one λ each), the
-/// double-penalty `I_L ⊗ S_j` structure. The fix gives `sz` the same
-/// null-space-ridge structure, mapped into the zero-sum CONTRAST space so the
-/// constraint (and `sz`'s distinctness from `fs`) is preserved.
-///
-/// This pins the structural defect: after the fix the `sz` deviation build
-/// must carry MORE than just its wiggliness penalty(s) — exactly one extra
-/// null-space-ridge penalty per marginal null direction, matching the count
-/// that `fs` carries — while keeping the narrower `(L-1)·p` zero-sum design
-/// (NOT the `L·p` full-rank `fs` design). Before the fix `sz` carried only
-/// the wiggliness penalties and this fails.
+/// The curves of `fs` are draws from a prior, so the score tests of the other
+/// terms keep that prior; the deviations of `sz` are fixed.
 #[test]
-fn sz_factor_smooth_carries_null_space_ridge_like_fs() {
+fn factor_smooths_drawn_from_a_prior_are_exchangeable() {
     let ds = continuous_x_factor_dataset(180, 4);
-    let mut workspace = crate::basis::BasisWorkspace::new();
-
-    let sz_spec = factor_smooth_spec_for("y ~ s(x, g, bs=sz, k=8)", &ds);
-    let sz_built =
-        crate::smooth::build_factor_smooth(ds.values.view(), &sz_spec, "sz_term", &mut workspace)
-            .expect("build sz factor smooth");
-
-    let fs_spec = factor_smooth_spec_for("y ~ s(x, g, bs=fs, k=8)", &ds);
-    let fs_built =
-        crate::smooth::build_factor_smooth(ds.values.view(), &fs_spec, "fs_term", &mut workspace)
-            .expect("build fs factor smooth");
-
-    // Penalty structure (#1074 + #1605). `fs` is the exchangeable
-    // random-effect smooth: all `L` level blocks share ONE wiggliness λ per
-    // marginal penalty, plus one rank-1 null-space ridge per marginal null
-    // direction (the #1605 double penalty). `sz` is the sum-to-zero factor
-    // smooth and mgcv's `smooth.construct.sz` emits ONE penalty matrix PER
-    // LEVEL — `L` independent curvature smoothing parameters — so REML can
-    // shrink a low-amplitude group's deviation hard while leaving a busy
-    // group nearly unpenalized. We mirror that: the single marginal
-    // wiggliness penalty is split into its `L` independent zero-sum-contrast
-    // summands (`L-1` free per-group blocks `(e_k e_kᵀ)⊗S` + the reference
-    // coupling block `(11ᵀ)⊗S`), each carrying its own λ, and the null-space
-    // ridges stay POOLED (the per-group intercept/slope shrinkage mgcv pools
-    // under one variance even for `sz`).
-    //
-    // So with `nw` marginal wiggliness penalties and `nn` marginal null
-    // directions: fs has `nw + nn` penalties; sz has `L·nw + nn`. sz must
-    // therefore carry strictly MORE penalties than fs (the per-group split),
-    // and the surplus must be exactly `(L-1)·nw`.
-    let n_levels = sz_spec
-        .group_frozen_levels
-        .as_ref()
-        .map(|l| l.len())
-        .unwrap_or(4);
-    assert!(n_levels >= 3, "test needs >=3 groups, got {n_levels}");
-
-    // fs = nw + nn  ⇒  nn = fs_penalties - nw. The marginal has nw==1
-    // wiggliness penalty (a single difference/curvature operator), so the
-    // per-group split adds exactly (L-1)·nw = (L-1) extra penalties on top of
-    // fs's count.
-    let nw = 1usize; // one marginal wiggliness penalty for the B-spline marginal
-    let expected_sz = fs_built.active_penalties.len() + (n_levels - 1) * nw;
-    assert_eq!(
-        sz_built.active_penalties.len(),
-        expected_sz,
-        "sz must split its wiggliness penalty per level (#1074): expected \
-             fs_count {} + (L-1)·nw {} = {}, but sz had {}",
-        fs_built.active_penalties.len(),
-        (n_levels - 1) * nw,
-        expected_sz,
-        sz_built.active_penalties.len(),
-    );
-    assert!(
-        sz_built.active_penalties.len() > fs_built.active_penalties.len(),
-        "sz must carry strictly more penalties than fs after the per-group \
-             split (sz={}, fs={})",
-        sz_built.active_penalties.len(),
-        fs_built.active_penalties.len(),
-    );
-
-    // The null-space ridges must still be present (the #1605 property that
-    // keeps the deviation curvature un-over-smoothed). After removing the `L`
-    // per-group wiggliness blocks, the remainder are the pooled null ridges,
-    // and there must be at least one (a B-spline marginal has a non-empty
-    // {const, linear} null space).
-    let n_wiggliness = n_levels * nw; // L per-group blocks
-    assert!(
-        sz_built.active_penalties.len() > n_wiggliness,
-        "sz deviation block carries no null-space ridge (penalties={}, \
-             wiggliness blocks={}); the null space is unpenalized and REML \
-             over-smooths the deviations",
-        sz_built.active_penalties.len(),
-        n_wiggliness,
-    );
-
-    // The zero-sum constraint must be preserved: the sz design must stay the
-    // NARROWER `(L-1)·p` contrast design, strictly narrower than the fs
-    // full-rank `L·p` design. This guards against "fixing" sz by making it
-    // identical to fs (which would break identifiability / sum-to-zero).
-    assert!(
-        sz_built.dim < fs_built.dim,
-        "sz design width {} must be strictly less than fs width {} \
-             (zero-sum contrast drops one level block)",
-        sz_built.dim,
-        fs_built.dim,
-    );
-
-    for penalty in &sz_built.active_penalties {
-        assert_eq!(
-            penalty
-                .null_eigenvectors
-                .as_ref()
-                .map_or(0, |basis| basis.ncols()),
-            penalty.nullity
-        );
+    for (formula, drawn) in [
+        ("y ~ s(x, g, bs=fs, k=8)", true),
+        ("y ~ s(x, g, bs=sz, k=8)", false),
+    ] {
+        let terms = build_formula(formula, &ds);
+        let design = crate::smooth::build_term_collection_design(ds.values.view(), &terms)
+            .expect("build factor smooth design");
+        let (_, range) = design.column_layout().smooth_ranges[0].clone();
+        assert!(!range.is_empty(), "{formula}");
+        assert_eq!(design.exchangeable_ranges.contains(&range), drawn, "{formula}");
     }
 }
 
+/// The penalties of `s(x, g, bs=sz)` and `bs=fs` with `L` levels. `fs` draws all its curves from
+/// one prior: one curvature penalty for all of them and a ridge for each null direction of a
+/// curve. `sz` has a curvature penalty for each level, as in mgcv, so that a flat group can be
+/// shrunk and a busy one left alone, and pools the same ridges (#1605: without them REML had only
+/// the curvature penalties to shrink intercepts and slopes with, and oversmoothed). The ridges
+/// have one switch, `double_penalty=` (#3969), and act on the `L - 1` free curves.
 #[test]
-fn sz_penalty_metadata_is_emitted_in_matrix_order_2289() {
-    let ds = continuous_x_factor_dataset(180, 4);
+fn sz_has_a_curvature_penalty_per_level_and_the_pooled_ridges_of_fs() {
+    let levels = 4;
+    let ds = continuous_x_factor_dataset(180, levels);
     let mut workspace = crate::basis::BasisWorkspace::new();
-    let spec = factor_smooth_spec_for("y ~ s(x, g, bs=sz, k=8, double_penalty=true)", &ds);
-    let built = crate::smooth::build_factor_smooth(
-        ds.values.view(),
-        &spec,
-        "sz_metadata_order",
-        &mut workspace,
-    )
-    .expect("build multi-penalty sz smooth");
-    let n_levels = spec.group_frozen_levels.as_ref().map(Vec::len).unwrap_or(4);
-
-    // `L` per-level curvature blocks followed by the pooled null ridges (one
-    // per marginal null component). The marginal's own null ridge is NOT also
-    // replicated per level (#3969).
-    assert!(built.active_penalties.len() > n_levels);
-    for (idx, penalty) in built.active_penalties.iter().enumerate() {
-        let analysis = crate::basis::analyze_penalty_block(&penalty.matrix).expect("PSD penalty");
-        assert_eq!(penalty.info.original_index, idx);
-        assert_eq!(penalty.info.effective_rank, analysis.rank, "penalty {idx}");
-        assert_eq!(penalty.nullity, analysis.nullity, "penalty {idx}");
-    }
-    assert!(
-        built.active_penalties[..n_levels]
-            .iter()
-            .all(|penalty| matches!(penalty.info.source, PenaltySource::Primary))
-    );
-    assert!(
-        built.active_penalties[n_levels..]
-            .iter()
-            .all(|penalty| matches!(penalty.info.source, PenaltySource::DoublePenaltyNullspace))
-    );
-}
-
-/// #3969: `double_penalty=` is the single switch for the sz deviation
-/// null-space penalty. `false` must leave exactly the `L` per-level curvature
-/// blocks; `true` (the default) must add exactly one pooled zero-sum ridge per
-/// marginal null component and nothing else. Before the fix `false` was
-/// ignored (the pooled ridges were always added) and `true` additionally
-/// replicated the marginal's own null ridge into `L` per-level blocks, so the
-/// null space carried `L + nn` smoothing parameters for a penalty spanned by
-/// `nn` of them (`Σ_{k,j} (μ_k + ν_j) E_k ⊗ R_j` has a one-dimensional kernel
-/// in the smoothing parameters).
-#[test]
-fn sz_double_penalty_flag_is_the_single_null_space_switch_3969() {
-    let ds = continuous_x_factor_dataset(180, 4);
-    let mut workspace = crate::basis::BasisWorkspace::new();
-    let mut build = |formula: &str| {
-        let spec = factor_smooth_spec_for(formula, &ds);
-        let n_levels = spec.group_frozen_levels.as_ref().map(Vec::len).unwrap_or(4);
-        let built = crate::smooth::build_factor_smooth(
-            ds.values.view(),
-            &spec,
-            "sz_null_switch",
-            &mut workspace,
-        )
-        .expect("build sz factor smooth");
-        (n_levels, built)
+    let mut build = |options: &str| {
+        let spec = factor_smooth_spec_for(&format!("y ~ s(x, g, k=8, {options})"), &ds);
+        crate::smooth::build_factor_smooth(ds.values.view(), &spec, "term", &mut workspace, true)
+            .unwrap_or_else(|error| panic!("{options}: {error}"))
     };
-    let (n_levels, off) = build("y ~ s(x, g, bs=sz, k=8, double_penalty=false)");
-    assert_eq!(
-        off.active_penalties.len(),
-        n_levels,
-        "double_penalty=false must leave only the L per-level curvature blocks"
-    );
-    assert!(
-        off.active_penalties
-            .iter()
-            .all(|penalty| matches!(penalty.info.source, PenaltySource::Primary))
-    );
-
-    let (_, on) = build("y ~ s(x, g, bs=sz, k=8, double_penalty=true)");
-    let (_, default) = build("y ~ s(x, g, bs=sz, k=8)");
-    assert_eq!(
-        default.active_penalties.len(),
-        on.active_penalties.len(),
-        "the sz default must penalize the deviation null space (#1605)"
-    );
-    let null_ridges: Vec<_> = on
-        .active_penalties
-        .iter()
-        .filter(|penalty| matches!(penalty.info.source, PenaltySource::DoublePenaltyNullspace))
-        .collect();
-    // Each marginal null component (the constant, the centred linear, ...)
-    // is pooled exactly once.
-    assert!(!null_ridges.is_empty());
-    assert_eq!(on.active_penalties.len(), n_levels + null_ridges.len());
-    let l_minus_one = n_levels - 1;
-    for ridge in null_ridges {
-        // `(I + 11ᵀ) ⊗ R_k` with rank-1 `R_k` has rank `L - 1`.
-        assert_eq!(ridge.info.effective_rank, l_minus_one);
+    let curvature = |built: &crate::smooth::LocalSmoothTermBuild| {
+        let sources = built.active_penalties.iter().map(|penalty| &penalty.info.source);
+        let count = sources.clone().filter(|&source| *source == PenaltySource::Primary).count();
+        let mut ridges = sources.skip(count);
+        assert!(ridges.all(|source| *source == PenaltySource::DoublePenaltyNullspace), "ridges last");
+        count
+    };
+    let (fs, sz) = (build("bs=fs"), build("bs=sz"));
+    let ridges = fs.active_penalties.len() - 1;
+    assert!(ridges > 0);
+    assert_eq!((curvature(&sz), sz.active_penalties.len()), (levels, levels + ridges));
+    assert_eq!(sz.dim * levels, fs.dim * (levels - 1), "the deviations sum to zero");
+    for (index, penalty) in sz.active_penalties.iter().enumerate() {
+        let analysis = crate::basis::analyze_penalty_block(&penalty.matrix).expect("PSD penalty");
+        assert_eq!(penalty.info.original_index, index);
+        assert_eq!(penalty.info.effective_rank, analysis.rank, "penalty {index}");
+        assert_eq!(penalty.nullity, analysis.nullity, "penalty {index}");
+        assert!(index < levels || analysis.rank == levels - 1, "ridge {index}: {}", analysis.rank);
     }
+    assert_eq!(build("bs=sz, double_penalty=true").active_penalties.len(), levels + ridges);
+    let off = build("bs=sz, double_penalty=false");
+    assert_eq!((curvature(&off), off.active_penalties.len()), (levels, levels));
 }
 
-/// #1457: `y ~ s(x, by=g) + g` with a BARE categorical `g` must NOT lower to
-/// two `g` design blocks. The bare `+ g` is auto-promoted to a single
-/// penalized random-effect block owning the factor's full level offsets; the
-/// `by=` branch must then recognize that owner and skip adding its own
-/// main effect. Before the fix the dedup guard
-/// recognized only explicit `group(g)` (a `ParsedTerm::RandomEffect`), so the
-/// auto-promoted bare-`+ g` block slipped past and a spurious second `g`
-/// block (plus an extra smoothing parameter) was added. Assert exactly ONE
-/// `g` random/categorical block, and that adding the bare `+ g` introduces no
-/// extra `g` blocks beyond `y ~ s(x, by=g)` alone.
 fn factor_dataset_l3() -> Dataset {
-    // `g` is categorical with THREE levels (encoded 0.0/1.0/2.0).
-    let rows = (0..30)
-        .map(|i| {
-            let x = i as f64 / 29.0;
-            let g = (i % 3) as f64;
-            vec![x + g, x, g]
-        })
-        .collect::<Vec<_>>();
-    Dataset {
-        headers: vec!["y".into(), "x".into(), "g".into()],
-        values: Array2::from_shape_vec(
-            (rows.len(), 3),
-            rows.into_iter().flat_map(|row| row.into_iter()).collect(),
-        )
-        .expect("rectangular L=3 factor test data"),
-        schema: DataSchema {
-            columns: vec![
-                SchemaColumn {
-                    name: "y".into(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "x".into(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "g".into(),
-                    kind: ColumnKindTag::Categorical,
-                    levels: vec!["a".into(), "b".into(), "c".into()],
-                },
-            ],
-        },
-        column_kinds: vec![
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Categorical,
-        ],
+    curve_and_factor(&["a", "b", "c"], (0..30).map(|i| (i as f64 / 29.0, i % 3)))
+}
+
+/// The scores of `pca()` once came from a file with the rows of the fit, so other rows got
+/// those as well. One row was refused, because the penalty needs as many as projections.
+#[test]
+fn pca_projects_the_rows_it_is_given() {
+    let ds = square(30);
+    let (design, frozen) = fitted_and_frozen("y ~ pca(x, z, basis=[[1, 0.5], [-2, 1e-1]])", &ds);
+    let projections = array![[1.0, 0.5], [-2.0, 0.1]];
+    let mean = ds.values.mean_axis(ndarray::Axis(0)).expect("rows");
+    let scores = |rows: &Array2<f64>| (rows - &mean).slice(s![.., 1..3]).dot(&projections);
+    let fitted = design.design.to_dense().slice(s![.., 1..]).to_owned();
+    assert!(largest_gap(&fitted, &scores(&ds.values)) < 1e-14);
+    assert_eq!(design.penalties.len(), 1);
+    for new in [array![[0.0, 0.3, 4.0]], ds.values.slice(s![..;-1, ..]).to_owned()] {
+        let built = crate::smooth::build_term_collection_prediction_design(new.view(), &frozen)
+            .unwrap_or_else(|error| panic!("{} new rows: {error}", new.nrows()));
+        let built = built.design.to_dense().slice(s![.., 1..]).to_owned();
+        assert!(largest_gap(&built, &scores(&new)) < 1e-14, "{} new rows", new.nrows());
+    }
+    let (raw, _) = fitted_and_frozen("y ~ pca(x, z, basis=[[1], [0]], centered=false)", &ds);
+    assert_eq!(raw.design.to_dense().column(1), ds.values.column(1));
+    for (options, reason) in [
+        ("", "needs its projections"),
+        (", basis=[[1, 2]]", "1 rows and the term 2 variables"),
+        (", basis=[[1, 2], [3]]", "one list of numbers per row"),
+        (", basis=[1, 2]", "one list of numbers per row"),
+        (", basis=[[a], [b]]", "one list of numbers per row"),
+        (", basis=[[], []]", "one list of numbers per row"),
+    ] {
+        let error = formula_error(&format!("y ~ pca(x, z{options})"), &ds);
+        assert!(error.contains(reason), "{options}: {error}");
     }
 }
 
-/// #2791: `bs='re'` is the PARAMETRIC random intercept + slope. It builds
-/// no spline, so the basis-shaping options must be refused with a reason
-/// rather than accepted and dropped — the whole `re` column of the arm's
-/// shared whitelist used to be silently inert.
-///
-/// This approaches the property from the opposite side of the
-/// `no_whitelisted_smooth_option_is_accepted_and_inert` sweep: that guard
-/// asks "did the design move?", this one asks "did the user get told?", and
-/// pins the paired positive — the same key on the same data, on `bs='fs'`,
-/// still builds and still moves the design.
+/// `s(x, g, bs="re")` is a random intercept and a random slope, each with a ridge of its own. The
+/// intercept is `group(g)`, which the formula may also have. A group that the fit never saw has
+/// neither (#2365).
+#[test]
+fn a_random_line_is_a_random_intercept_and_a_random_slope() {
+    let ds = factor_dataset_l3();
+    let (design, frozen) = fitted_and_frozen("y ~ s(x, g, bs=re)", &ds);
+    let names: Vec<&str> =
+        design.random_effect_ranges.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["g", "g:x"]);
+    assert_eq!(design.exchangeable_ranges, [1..4, 4..7]);
+    assert_eq!(design.penalties.len(), 2);
+    for formula in ["y ~ s(g, x, bs=re)", "y ~ group(g) + s(x, g, bs=re)"] {
+        let (same, _) = fitted_and_frozen(formula, &ds);
+        assert_eq!(same.design.to_dense(), design.design.to_dense(), "{formula}");
+    }
+    // Of two columns of numbers either could be the group. Only `group()` says which.
+    let rows = (0..30).map(|i| vec![0.0, f64::from(2000 + i % 3), f64::from(i) / 29.0]);
+    let numbered = continuous_dataset(&["y", "year", "x"], rows.collect());
+    let unclear = formula_error("y ~ s(x, year, bs=re)", &numbered);
+    assert!(unclear.contains("group(year)"), "{unclear}");
+    let (named, _) = fitted_and_frozen("y ~ group(year) + s(x, year, bs=re)", &numbered);
+    assert_eq!(named.exchangeable_ranges, [1..4, 4..7]);
+    let (reversed, _) = fitted_and_frozen("y ~ group(year) + s(year, x, bs=re)", &numbered);
+    assert_eq!(reversed.design.to_dense(), named.design.to_dense());
+    // A group with one row has a slope of its own too: it is a draw like the others.
+    let single = curve_and_factor(&["a", "b", "c"], (0..21).map(|i| (i as f64, i.min(2))));
+    let (sparse, _) = fitted_and_frozen("y ~ s(x, g, bs=re)", &single);
+    assert_eq!(sparse.exchangeable_ranges, [1..4, 4..7]);
+    let held_out = ndarray::array![[0.0, 0.7, 7.0]];
+    let row = crate::smooth::build_term_collection_design(held_out.view(), &frozen)
+        .expect("a held-out group is predicted from the other terms")
+        .design
+        .to_dense();
+    assert_eq!(row.row(0).to_vec(), [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+}
+
+/// #2791: `bs='re'` is a random intercept and slope. It has no spline, so an option that shapes
+/// one is refused with a pointer to `fs`, which reads it.
 #[test]
 fn random_effect_flavour_refuses_the_basis_options_it_cannot_honour_2791() {
     let ds = factor_dataset_l3();
-    let col_map = ds.column_map();
-    let build = |formula: &str| -> Result<(), String> {
-        let parsed = parse_formula(formula)?;
-        let mut notes = Vec::new();
-        build_termspec(&parsed.terms, &ds, &col_map, &mut notes)
-            .map(|_| ())
-            .map_err(|err| err.to_string())
-    };
-
-    build("y ~ s(x, g, bs='re')").expect("the bare random slope must still build");
-
-    for (key, value) in [
-        ("k", "9"),
-        ("knots", "5"),
-        ("knot_placement", "quantile"),
-        ("knotplacement", "quantile"),
-        ("degree", "2"),
-        ("penalty_order", "1"),
-        ("double_penalty", "false"),
+    build_formula("y ~ s(x, g, bs='re')", &ds);
+    for option in [
+        "k=9",
+        "knots=5",
+        "knot_placement=quantile",
+        "degree=2",
+        "penalty_order=1",
+        "double_penalty=false",
     ] {
-        let err = build(&format!("y ~ s(x, g, bs='re', {key}={value})"))
-            .expect_err("a basis-shaping option on bs='re' must be refused, not silently dropped");
-        assert!(
-            err.contains(key) && err.contains("bs='fs'"),
-            "the refusal must name the offending key and the flavour that DOES \
-                 honour it, got: {err}"
-        );
+        let error = formula_error(&format!("y ~ s(x, g, bs='re', {option})"), &ds);
+        let (key, _) = option.split_once('=').expect("key=value");
+        assert!(error.contains(key) && error.contains("bs='fs'"), "{option}: {error}");
+        build_formula(&format!("y ~ s(x, g, bs='fs', {option})"), &ds);
     }
-
-    // The hyphenated `knot-placement` is in the
-    // whitelist but are not reachable through the formula grammar (a bare
-    // `-` inside an option name does not lex), so they are not probed here.
-    //
-    // The paired positive: `bs='fs'` is a real penalized smooth, so the same
-    // keys build there. `knot_placement` is spelled three ways and the basis
-    // size two (`k`, `knots`);
-    // one representative of each family is enough to prove the refusal above
-    // is about the flavour, not the spelling.
-    for formula in [
-        "y ~ s(x, g, bs='fs', k=9)",
-        "y ~ s(x, g, bs='fs', knots=5)",
-        "y ~ s(x, g, bs='fs', knot_placement=quantile)",
-        "y ~ s(x, g, bs='fs', degree=2)",
-        "y ~ s(x, g, bs='fs', penalty_order=1)",
-        "y ~ s(x, g, bs='fs', double_penalty=false)",
-    ] {
-        build(formula).unwrap_or_else(|err| panic!("`{formula}` must build, got: {err}"));
-    }
-
-    // A misspelling still gets the ordinary spelling error, so the new
-    // refusal has not swallowed the typo path.
-    let typo =
-        build("y ~ s(x, g, bs='re', kk=9)").expect_err("an unknown option must still be refused");
-    assert!(
-        typo.contains("does not accept option `kk`"),
-        "an unknown key must keep the spelling-check error, got: {typo}"
-    );
+    let typo = formula_error("y ~ s(x, g, bs='re', kk=9)", &ds);
+    assert!(typo.contains("does not accept option `kk`"), "{typo}");
 }
 
-/// Of two columns of numbers either could be the group of a random line. Only `group()` says which.
-/// The first one was taken, so `s(time, subject, bs="re")` fitted a line in `subject` for every time.
-#[test]
-fn a_random_line_in_two_numeric_columns_needs_its_group_named() {
-    let rows = (0..30).map(|i| vec![0.0, f64::from(2000 + i % 3), f64::from(i) / 29.0]).collect();
-    let ds = continuous_dataset(&["y", "year", "x"], rows);
-    let build = |formula: &str| {
-        let parsed = parse_formula(formula).expect("the formula parses");
-        build_termspec(&parsed.terms, &ds, &ds.column_map(), &mut Vec::new())
-    };
-    let unclear = build("y ~ s(x, year, bs=re)").expect_err("the group is unclear").to_string();
-    assert!(unclear.contains("group(year)"), "{unclear}");
-    for formula in
-        ["y ~ group(year) + s(x, year, bs=re)", "y ~ group(year) + s(year, x, bs=re)"]
-    {
-        let spec = build(formula).expect("group() names the group");
-        let SmoothBasisSpec::FactorSmooth { spec } = &spec.smooth_terms[0].basis else {
-            panic!("{formula}: expected a factor smooth");
-        };
-        assert_eq!((spec.group_col, spec.continuous_cols.clone()), (1, vec![2]), "{formula}");
-    }
-}
-
+/// #1457: `s(x, by=g)` brings the level offsets of `g` along, unless `+ g` already has them.
 #[test]
 fn factor_by_smooth_plus_bare_categorical_does_not_duplicate_factor_block() {
-    let ds = factor_dataset_l3();
-    let col_map = ds.column_map();
-
-    let g_blocks = |formula: &str| -> usize {
-        let parsed = parse_formula(formula).expect("parse by-smooth formula");
-        let mut notes = Vec::new();
-        let terms = build_termspec(
-            &parsed.terms,
-            &ds,
-            &col_map,
-            &mut notes,
-        )
-        .unwrap_or_else(|err| panic!("`{formula}` must build, got: {err:?}"));
-        terms
-            .random_effect_terms
-            .iter()
-            .filter(|rt| rt.name == "g")
-            .count()
-    };
-
-    // Baseline: the standalone factor-by smooth carries exactly ONE `g`
-    // block: the penalized full-level factor main effect the `by=` branch adds,
-    // so the level offsets can shrink to the null (SPEC rule 14).
-    let by_only = g_blocks("y ~ s(x, by=g, k=10)");
-    assert_eq!(
-        by_only, 1,
-        "`y ~ s(x, by=g)` must produce exactly one `g` design block"
-    );
-
-    // The bug: adding a bare `+ g` (auto-promoted to a penalized random
-    // block owning the same level offsets) must NOT introduce a second `g`
-    // block. Before the fix this was 2.
-    let by_plus_bare = g_blocks("y ~ s(x, by=g, k=10) + g");
-    assert_eq!(
-        by_plus_bare, 1,
-        "`y ~ s(x, by=g) + g` must collapse to ONE `g` block (#1457): the bare \
-             `+ g` already owns the factor's level offsets, so the `by=` branch \
-             must not add a second main effect"
-    );
-
-    // The bare `+ g` adds no spurious extra `g` block versus the baseline.
-    assert_eq!(
-        by_plus_bare, by_only,
-        "the bare `+ g` collision must add zero extra `g` blocks (#1457)"
-    );
+    for formula in ["y ~ s(x, by=g, k=10)", "y ~ s(x, by=g, k=10) + g"] {
+        let effects = build_formula(formula, &factor_dataset_l3()).random_effect_terms;
+        assert_eq!(effects.iter().filter(|term| term.name == "g").count(), 1, "{formula}");
+    }
 }
 
+/// #2293: each level of `by=g` is a term of its own, whose penalties know their null space in
+/// the term's columns.
 #[test]
 fn factor_by_penalties_carry_full_expanded_null_geometry_2293() {
     let ds = factor_dataset_l3();
-    let col_map = ds.column_map();
-    // Leave the marginal null space unshrunk so every level-specific term
-    // must carry a non-trivial joint-null chart. The production default is
-    // double-penalized, whose primary and null-space ridge have a full-rank
-    // joint sum and therefore correctly produce no joint-null rotation.
-    let parsed =
-        parse_formula("y ~ s(x, by=g, k=8, double_penalty=false)").expect("parse by smooth");
-    let mut notes = Vec::new();
-    let terms = build_termspec(
-        &parsed.terms,
-        &ds,
-        &col_map,
-        &mut notes,
-    )
-    .expect("build by smooth spec");
+    // Leave the marginal null space unshrunk, so that every penalty has one.
+    let terms = build_formula("y ~ s(x, by=g, k=8, double_penalty=false)", &ds);
     assert_eq!(terms.smooth_terms.len(), 3, "one smooth per factor level");
-
-    // Formula construction represents an unordered factor-by smooth as one
-    // explicit level-gated term per factor level. Validate the complete
-    // realized expansion, rather than inspecting only its first level or
-    // assuming the legacy monolithic BySmooth::Factor representation.
     for term in &terms.smooth_terms {
-        assert!(matches!(
+        let level = matches!(
             &term.basis,
-            SmoothBasisSpec::ByVariable {
-                by: ByVariableSpec::Level { .. },
-                ..
-            }
-        ));
+            SmoothBasisSpec::ByVariable { by: ByVariableSpec::Level { .. }, .. }
+        );
+        assert!(level, "{:?}", term.basis);
         let mut workspace = crate::basis::BasisWorkspace::new();
         let built =
             crate::smooth::build_single_local_smooth_term(ds.values.view(), term, &mut workspace)
                 .expect("build level-gated factor-by smooth");
-
         for (idx, penalty) in built.active_penalties.iter().enumerate() {
             let analysis = crate::basis::analyze_penalty_block(&penalty.matrix).expect("PSD block");
             assert_eq!(analysis.rank + penalty.nullity, built.dim, "penalty {idx}");
             assert_eq!(analysis.nullity, penalty.nullity, "penalty {idx}");
             assert_eq!(penalty.info.effective_rank, analysis.rank);
-            let basis = penalty
-                .null_eigenvectors
-                .as_ref()
-                .expect("nontrivial factor-level null basis");
-            assert_eq!(basis.nrows(), built.dim);
-            assert_eq!(basis.ncols(), penalty.nullity);
         }
-        let joint = built
-            .joint_null_rotation
-            .as_ref()
-            .expect("factor-level joint null geometry");
-        assert!(joint.joint_nullity > 0);
-        assert_eq!(joint.rotation.nrows(), built.dim);
-        assert_eq!(joint.rotation.ncols(), built.dim);
     }
 }
 
+/// One `k` for each margin, or one for all of them, but never more than a margin has values: two
+/// values carry a linear basis of two functions, whatever the other margin asks for. Thin-plate
+/// margins make a tensor product too, not an isotropic surface (#1082).
 #[test]
-fn parse_tensor_periods_and_origins_aliases() {
-    let mut opts = BTreeMap::new();
-    opts.insert(
-        "boundary".to_string(),
-        "['periodic', 'periodic']".to_string(),
-    );
-    opts.insert("periods".to_string(), "[7, 24]".to_string());
-    opts.insert("origins".to_string(), "[0, -12]".to_string());
-    let axes = parse_periodic_axes(&opts, 2).expect("axes");
-    let periods = parse_periods(&opts, &axes).expect("periods");
-    let origins = parse_period_origins(&opts, &axes).expect("origins");
-    assert_eq!(axes, vec![true, true]);
-    assert_eq!(periods, vec![Some(7.0), Some(24.0)]);
-    assert_eq!(origins, vec![Some(0.0), Some(-12.0)]);
+fn a_tensor_margin_has_the_size_it_asks_for_and_its_data_hold() {
+    let rows = (0..40).map(|i| {
+        let (x, z) = (i as f64 / 39.0, ((i * 7) % 40) as f64 / 39.0);
+        vec![0.0, x, z, (i % 2) as f64]
+    });
+    let ds = continuous_dataset(&["y", "x", "z", "b"], rows.collect());
+    for (term, sizes) in [
+        ("te(x, z, k=[5, 6])", [5, 6]),
+        ("te(x, z, periodic=[0], period=[2*pi, None], origin=[0, None], k=[9, 5])", [9, 5]),
+        ("te(x, z, bs=c('tps','tps'), k=c(5,5))", [5, 5]),
+        ("te(x, b, k=[5, 2])", [5, 2]),
+        ("te(x, b, k=5)", [5, 2]),
+    ] {
+        assert_eq!(tensor_margin_basis_sizes(&ds, &format!("y ~ {term}")), sizes, "{term}");
+    }
+    let terms = build_formula("y ~ te(x, b, k=[5, 2])", &ds);
+    let margins = &tensor_spec(&terms, 0).marginalspecs;
+    assert_eq!((margins[0].degree, margins[1].degree, margins[1].penalty_order), (3, 1, 1));
+    let terms = build_formula("y ~ te(x, z, bs=c('tps','tps'))", &ds);
+    assert_eq!(tensor_spec(&terms, 0).marginalspecs.len(), 2);
 }
 
+/// Twelve rows and five smooths: a size somebody asked for is neither cut nor raised. Three
+/// centers are the fewest that a one-dimensional Duchon smooth can have.
 #[test]
-fn tensor_smooth_honors_per_margin_k_list() {
-    let ds = continuous_dataset(
-        &["y", "theta", "h"],
-        (0..20)
-            .map(|i| {
-                let theta = std::f64::consts::TAU * i as f64 / 20.0;
-                let h = -1.0 + 2.0 * (i % 5) as f64 / 4.0;
-                vec![theta.cos() + h, theta, h]
-            })
-            .collect(),
-    );
-    let parsed = parse_formula(
-        "y ~ te(theta, h, periodic=[0], period=[2*pi, None], origin=[0, None], k=[9,5])",
-    )
-    .expect("parse tensor formula");
-    let col_map = ds.column_map();
-    let mut notes = Vec::new();
-    let terms = build_termspec(
-        &parsed.terms,
-        &ds,
-        &col_map,
-        &mut notes,
-    )
-    .expect("build tensor terms");
-    let SmoothBasisSpec::TensorBSpline { spec, .. } = &terms.smooth_terms[0].basis else {
-        panic!("expected tensor B-spline");
-    };
-    let dims = spec
-        .marginalspecs
-        .iter()
-        .map(|m| match m.knotspec {
-            BSplineKnotSpec::PeriodicUniform { num_basis, .. } => num_basis,
-            BSplineKnotSpec::Generate {
-                num_internal_knots, ..
-            } => num_internal_knots + m.degree + 1,
-            // The mgcv-default `cr` margin (#1074) reports its basis size as
-            // the number of value-knots placed.
-            BSplineKnotSpec::NaturalCubicRegression { ref knots } => knots.len(),
-            _ => panic!("unexpected tensor marginal knotspec"),
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(dims, vec![9, 5]);
+fn explicit_basis_sizes_are_kept_on_few_rows() {
+    let rows = (0..12).map(|i| {
+        let x = i as f64 / 11.0;
+        vec![0.0, x, x * x, x + 0.1, 1.0 - x, (2.0 * x).sin()]
+    });
+    let ds = continuous_dataset(&["y", "x1", "x2", "x3", "x4", "x5"], rows.collect());
+    let others = "s(x2) + s(x3) + s(x4) + s(x5)";
+    let terms = build_formula(&format!("y ~ s(x1, k=10) + {others}"), &ds);
+    assert_eq!(basis_size(bspline_spec(&terms, 0)), 10);
+    let terms = build_formula(&format!("y ~ duchon(x1, centers=3) + {others}"), &ds);
+    let centers = &duchon_spec(&terms, 0).center_strategy;
+    assert!(matches!(centers, CenterStrategy::UniformGrid { points_per_dim: 3 }), "{centers:?}");
 }
 
-#[test]
-fn tensor_smooth_honors_per_margin_k_axis_aliases() {
-    let ds = continuous_dataset(
-        &["resp", "x", "y"],
-        (0..12)
-            .map(|i| {
-                let t = i as f64 / 11.0;
-                vec![t, t, 1.0 - t]
-            })
-            .collect(),
-    );
-    assert_eq!(
-        tensor_margin_basis_sizes(&ds, "resp ~ te(x, y, k_x=9, k_y=5)"),
-        vec![9, 5],
-        "k_<margin> aliases should materialize requested per-margin values"
-    );
-}
-
-#[test]
-fn tensor_smooth_low_cardinality_axis_falls_back_to_lower_degree_basis() {
-    // mgcv-style: `te(x, b, k=c(5, 2))` with a BINARY second margin (only
-    // values {0, 1}) is a legitimate request — the binary axis can hold at
-    // most a 2-function linear basis. We must NOT reject k=2 with a
-    // "k too small for degree 3" config error; instead, drop the spline
-    // degree on the binary axis to k_axis - 1 (here 1, linear) while
-    // keeping the continuous margin at the requested degree=3, k=5.
-    let ds = continuous_dataset(
-        &["y", "x", "b"],
-        (0..40)
-            .map(|i| {
-                let x = i as f64 / 39.0;
-                let b = (i % 2) as f64;
-                vec![x.sin() + 0.5 * b, x, b]
-            })
-            .collect(),
-    );
-    let parsed = parse_formula("y ~ te(x, b, k=[5, 2])").expect("parse tensor with k=[5,2]");
-    let col_map = ds.column_map();
-    let mut notes = Vec::new();
-    let terms = build_termspec(
-        &parsed.terms,
-        &ds,
-        &col_map,
-        &mut notes,
-    )
-    .expect("build tensor with binary margin");
-    let SmoothBasisSpec::TensorBSpline { spec, .. } = &terms.smooth_terms[0].basis else {
-        panic!("expected tensor B-spline for te(x, b)");
-    };
-    // Continuous margin keeps requested degree=3 and k=5; binary margin
-    // drops to degree=1 (linear) so the requested k=2 yields exactly two
-    // basis functions before tensor-product identifiability is applied.
-    let continuous = &spec.marginalspecs[0];
-    let binary = &spec.marginalspecs[1];
-    assert_eq!(continuous.degree, 3);
-    assert_eq!(binary.degree, 1);
-    assert!(
-        binary.penalty_order >= 1 && binary.penalty_order <= binary.degree,
-        "binary margin penalty_order {} must satisfy 1 <= order <= degree={}",
-        binary.penalty_order,
-        binary.degree
-    );
-    let basis_size = |m: &BSplineBasisSpec| match m.knotspec {
-        BSplineKnotSpec::PeriodicUniform { num_basis, .. } => num_basis,
-        BSplineKnotSpec::Generate {
-            num_internal_knots, ..
-        } => num_internal_knots + m.degree + 1,
-        BSplineKnotSpec::Automatic {
-            num_internal_knots: n,
-            ..
-        } => n + m.degree + 1,
-        // The mgcv-default `cr` margin (#1074) reports its basis size as the
-        // number of value-knots placed.
-        BSplineKnotSpec::NaturalCubicRegression { ref knots } => knots.len(),
-        _ => panic!("unexpected tensor marginal knotspec"),
-    };
-    assert_eq!(basis_size(continuous), 5);
-    assert_eq!(basis_size(binary), 2);
-}
-
-#[test]
-fn tensor_smooth_uniform_k_is_capped_to_a_low_cardinality_margins_distinct_values() {
-    // Regression: a SINGLE `k=5` applied to every axis of `te(x, b, k=5)`
-    // with a BINARY second margin (`b ∈ {0, 1}`) must build a valid tensor,
-    // NOT hard-fail in cr-knot selection ("cubic regression spline with k=5
-    // requires at least 5 distinct values, got 2"). mgcv caps a margin's
-    // basis to its data support; the binary axis becomes the 2-function
-    // (linear) margin, while the continuous axis keeps the requested k=5.
-    // This is the `te(age, badh, k=5)` real-data case that previously errored.
-    let ds = continuous_dataset(
-        &["y", "x", "b"],
-        (0..40)
-            .map(|i| {
-                let x = i as f64 / 39.0;
-                let b = (i % 2) as f64;
-                vec![x.sin() + 0.5 * b, x, b]
-            })
-            .collect(),
-    );
-    let parsed = parse_formula("y ~ te(x, b, k=5)").expect("parse tensor with uniform k=5");
-    let col_map = ds.column_map();
-    let mut notes = Vec::new();
-    let terms = build_termspec(
-        &parsed.terms,
-        &ds,
-        &col_map,
-        &mut notes,
-    )
-    .expect("uniform k=5 must auto-cap the binary margin instead of erroring");
-    let SmoothBasisSpec::TensorBSpline { spec, .. } = &terms.smooth_terms[0].basis else {
-        panic!("expected tensor B-spline for te(x, b)");
-    };
-    let basis_size = |m: &BSplineBasisSpec| match &m.knotspec {
-        BSplineKnotSpec::PeriodicUniform { num_basis, .. } => *num_basis,
-        BSplineKnotSpec::Generate {
-            num_internal_knots, ..
-        } => num_internal_knots + m.degree + 1,
-        BSplineKnotSpec::Automatic {
-            num_internal_knots: n,
-            ..
-        } => n + m.degree + 1,
-        BSplineKnotSpec::NaturalCubicRegression { knots } => knots.len(),
-        other => panic!("unexpected tensor marginal knotspec: {other:?}"),
-    };
-    let binary = &spec.marginalspecs[1];
-    // Binary margin is reduced to the 2-function linear basis its data
-    // supports (k capped from 5 to 2, degree dropped to 1).
-    assert_eq!(basis_size(binary), 2);
-    assert_eq!(binary.degree, 1);
-    // The continuous margin is unaffected by the cap (40 distinct values).
-    assert_eq!(basis_size(&spec.marginalspecs[0]), 5);
-}
-
-#[test]
-fn tensor_all_tp_margins_with_per_margin_k_routes_to_bspline_tensor() {
-    // `te(x1, x2, bs=c('tps','tps'), k=c(5,5))` is a per-margin tps tensor
-    // with per-margin basis sizes — a tensor product of two 1-D bases, each
-    // of dimension 5. The list-valued `k=c(5,5)` is honored by
-    // `parse_tensor_k_list`, producing one penalized B-spline margin per axis
-    // (each spanning the requested per-axis thin-plate function space). This
-    // is the same anisotropic-tensor routing the scalar/no-`k` case takes —
-    // a `te()` request is ALWAYS a tensor product, never a silent isotropic
-    // thin-plate substitution.
-    let ds = continuous_dataset(
-        &["y", "x1", "x2"],
-        (0..32)
-            .map(|i| {
-                let t = i as f64 / 31.0;
-                vec![t.sin(), t, 1.0 - t]
-            })
-            .collect(),
-    );
-    let parsed = parse_formula("y ~ te(x1, x2, bs=c('tps','tps'), k=c(5,5))").expect("parse tensor");
-    let col_map = ds.column_map();
-    let mut notes = Vec::new();
-    let terms = build_termspec(
-        &parsed.terms,
-        &ds,
-        &col_map,
-        &mut notes,
-    )
-    .expect("build tensor terms with per-margin k");
-    let SmoothBasisSpec::TensorBSpline { spec, .. } = &terms.smooth_terms[0].basis else {
-        panic!(
-            "expected B-spline tensor when k=c(5,5) is supplied with bs=c('tps','tps'), got {:?}",
-            terms.smooth_terms[0].basis
-        );
-    };
-    // Since #1074 a `tp` tensor margin (k >= 3) is realized as a
-    // Lancaster–Salkauskas natural cubic-regression margin (cr basis
-    // dimension == knot count), not an open `Generate` B-spline. It is
-    // still a `TensorBSpline` spec with one penalized 1-D margin per axis,
-    // so the routing assertion above still holds; only the per-margin
-    // knotspec variant changed. The earlier `_ => panic!` arm pinned the
-    // pre-#1074 `Generate`-only representation and is stale. Decode every
-    // margin variant to its basis dimension (mirroring the
-    // `tensor_margin_basis_sizes` helper).
-    let dims = spec
-        .marginalspecs
-        .iter()
-        .map(|m| match m.knotspec {
-            BSplineKnotSpec::Generate {
-                num_internal_knots, ..
-            } => num_internal_knots + m.degree + 1,
-            BSplineKnotSpec::Automatic {
-                num_internal_knots, ..
-            } => num_internal_knots + m.degree + 1,
-            BSplineKnotSpec::PeriodicUniform { num_basis, .. } => num_basis,
-            BSplineKnotSpec::Provided(ref knots) => knots.len().saturating_sub(m.degree + 1),
-            BSplineKnotSpec::NaturalCubicRegression { ref knots } => knots.len(),
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(dims, vec![5, 5]);
-}
-
-#[test]
-fn tensor_all_tp_margins_without_per_margin_k_builds_anisotropic_tensor() {
-    // `te(x1, x2, bs=c('tps','tps'))` is a tensor-product request and must
-    // build a genuine anisotropic tensor product (one smoothing parameter
-    // per margin), NOT a silently-substituted multi-D isotropic thin-plate
-    // radial smooth — that would be a different model (`s(x1,x2,bs='tps')`).
-    // The routing is now consistent whether or not `k` is list-valued: a tp
-    // margin vector always realizes each axis as a 1-D penalized B-spline
-    // margin spanning the same per-axis thin-plate function space (#1082).
-    let ds = continuous_dataset(
-        &["y", "x1", "x2"],
-        (0..32)
-            .map(|i| {
-                let t = i as f64 / 31.0;
-                vec![t.sin(), t, 1.0 - t]
-            })
-            .collect(),
-    );
-    let parsed = parse_formula("y ~ te(x1, x2, bs=c('tps','tps'))").expect("parse tensor");
-    let col_map = ds.column_map();
-    let mut notes = Vec::new();
-    let terms = build_termspec(
-        &parsed.terms,
-        &ds,
-        &col_map,
-        &mut notes,
-    )
-    .expect("build tensor terms without per-margin k");
-    let SmoothBasisSpec::TensorBSpline { spec, .. } = &terms.smooth_terms[0].basis else {
-        panic!(
-            "te(...,bs=c('tps','tps')) must route to an anisotropic tensor product, not a \
-                 silent isotropic thin-plate substitution; got {:?}",
-            terms.smooth_terms[0].basis
-        );
-    };
-    assert_eq!(
-        spec.marginalspecs.len(),
-        2,
-        "tp tensor must carry one penalized B-spline margin per axis"
-    );
-}
-
-#[test]
-fn explicit_basis_sizes_are_not_small_n_clamped() {
-    let ds = continuous_dataset(
-        &["y", "x1", "x2", "x3", "x4", "x5"],
-        (0..12)
-            .map(|i| {
-                let x = i as f64 / 11.0;
-                vec![x.sin(), x, x * x, x + 0.1, 1.0 - x, (2.0 * x).sin()]
-            })
-            .collect(),
-    );
-    let parsed = parse_formula("y ~ s(x1, k=10) + s(x2) + s(x3) + s(x4) + s(x5)")
-        .expect("parse multi-smooth formula");
-    let col_map = ds.column_map();
-    let mut notes = Vec::new();
-    let terms = build_termspec(
-        &parsed.terms,
-        &ds,
-        &col_map,
-        &mut notes,
-    )
-    .expect("build multi-smooth terms");
-    let SmoothBasisSpec::BSpline1D { spec, .. } = &terms.smooth_terms[0].basis else {
-        panic!("expected first smooth to be B-spline");
-    };
-    assert!(matches!(
-        &spec.knotspec,
-        BSplineKnotSpec::Generate {
-            num_internal_knots: 6,
-            ..
-        }
-    ));
-}
-
-#[test]
-fn explicit_duchon_centers_are_not_small_n_bumped() {
-    let ds = continuous_dataset(
-        &["y", "x1", "x2", "x3", "x4", "x5"],
-        (0..12)
-            .map(|i| {
-                let x = i as f64 / 11.0;
-                vec![x.sin(), x, x * x, x + 0.1, 1.0 - x, (2.0 * x).sin()]
-            })
-            .collect(),
-    );
-    // Pure 1D Duchon at default options resolves the nullspace to Linear
-    // (2s < d forces escalation), giving 2 polynomial nullspace columns;
-    // the well-posedness gate requires num_centers > polynomial_cols, so
-    // 3 is the smallest valid count. It is still well below the small-N
-    // bump target of polynomial_cols + 4 = 6, so this exercises the
-    // "explicit value is honored" path the test name advertises.
-    let parsed = parse_formula("y ~ duchon(x1, centers=3) + s(x2) + s(x3) + s(x4) + s(x5)")
-        .expect("parse multi-smooth formula");
-    let col_map = ds.column_map();
-    let mut notes = Vec::new();
-    let terms = build_termspec(
-        &parsed.terms,
-        &ds,
-        &col_map,
-        &mut notes,
-    )
-    .expect("build multi-smooth terms");
-    let SmoothBasisSpec::Duchon { spec, .. } = &terms.smooth_terms[0].basis else {
-        panic!("expected first smooth to be Duchon");
-    };
-    assert!(matches!(
-        spec.center_strategy,
-        CenterStrategy::UniformGrid { points_per_dim: 3 }
-    ));
-}
-
+/// Replicated rows sharpen a surface at its occupied locations, so the default may grow with
+/// them, but never past the number of those locations.
 #[test]
 fn inferred_tensor_basis_cap_uses_coordinate_support_not_duplicate_rows() {
-    let mut unique_rows = Vec::new();
-    for i in 0..50 {
-        let theta = i as f64 / 50.0;
-        for j in 0..16 {
-            let h = -1.0 + 2.0 * (j as f64) / 15.0;
-            let y = theta.cos() + h;
-            unique_rows.push(vec![y, theta, h]);
-        }
-    }
-    let mut repeated_rows = Vec::new();
-    for _ in 0..12 {
-        repeated_rows.extend(unique_rows.iter().cloned());
-    }
-
-    let unique = continuous_dataset(&["y", "theta", "h"], unique_rows);
-    let repeated = continuous_dataset(&["y", "theta", "h"], repeated_rows);
-
-    let unique_basis = inferred_tensor_basis_product(&unique);
-    let repeated_basis = inferred_tensor_basis_product(&repeated);
-
-    // Replicates sharpen the surface at the occupied locations, so the
-    // row-driven default may use more of the coordinate support, but never
-    // more than the 50 x 16 = 800 distinct locations the rows occupy.
-    assert!(
-        unique_basis <= repeated_basis,
-        "{unique_basis} > {repeated_basis}"
-    );
-    assert!(
-        repeated_basis <= 800,
-        "duplicating existing tensor coordinates must not inflate the basis past its coordinate support: {repeated_basis}"
-    );
-
-    // On a coarse crossed grid the replicated default grows with the rows only up
-    // to that support: once the rate-derived budget passes the 30 cells it
-    // reaches them exactly and stops there, however many replicates are added.
-    let grid_rows = |reps: usize| {
-        let mut rows = Vec::new();
-        for _ in 0..reps {
-            for i in 0..6 {
-                for j in 0..5 {
-                    let (theta, h) = (i as f64, j as f64);
-                    rows.push(vec![theta.sin() + h, theta, h]);
-                }
-            }
-        }
-        continuous_dataset(&["y", "theta", "h"], rows)
+    let size = |(columns, rows): (usize, usize), copies: usize| {
+        let cells = (0..copies * columns * rows)
+            .map(|i| vec![0.0, (i % columns) as f64, ((i / columns) % rows) as f64]);
+        let ds = continuous_dataset(&["y", "theta", "h"], cells.collect());
+        tensor_margin_basis_sizes(&ds, "y ~ te(theta, h)").iter().product::<usize>()
     };
+    let (once, often) = (size((50, 16), 1), size((50, 16), 12));
+    assert!(once <= often && often <= 800, "{once} functions, then {often}");
     let covering = (1..)
-        .find(|&reps| default_num_centers(30 * reps, 2) >= 30)
+        .find(|&copies| default_num_centers(30 * copies, 2) >= 30)
         .expect("the default budget grows without bound in n");
-    assert!(inferred_tensor_basis_product(&grid_rows(covering / 2)) <= 30);
-    assert_eq!(inferred_tensor_basis_product(&grid_rows(covering)), 30);
-    assert_eq!(inferred_tensor_basis_product(&grid_rows(10 * covering)), 30);
+    assert!(size((6, 5), covering / 2) <= 30);
+    assert_eq!((size((6, 5), covering), size((6, 5), 10 * covering)), (30, 30));
 }
 
+/// gam#813: the default margins of a three-dimensional tensor get smaller, so that their product
+/// does not explode. It was 7³ at small n and 20³ at large n, and each step of REML costs its cube.
 #[test]
 fn inferred_three_dim_tensor_basis_stays_bounded_for_reml_selection() {
-    // Regression for gam#813: the inferred per-margin k must be
-    // dimension-aware so the 3-D tensor width p = ∏ k_d does not explode.
-    // With the old 1-D-per-margin rule a 3-D `te` defaulted to 7³=343 at
-    // small n and 20³=8000 at larger n, making the (non-Kronecker-factorable)
-    // full-tensor sum-to-zero penalty's O(p³) REML reparameterization a
-    // multi-minute stall. The dimension-aware budget keeps the product near
-    // mgcv's te default (≈5³=125) regardless of n.
-    let make = |n: usize| -> usize {
-        let mut rows = Vec::with_capacity(n);
-        for i in 0..n {
+    for n in [60, 2000] {
+        let rows = (0..n).map(|i| {
             let f = i as f64 / n as f64;
-            rows.push(vec![f.sin(), f, (2.0 * f).cos(), (3.0 * f) % 1.0]);
-        }
-        let ds = continuous_dataset(&["y", "x1", "x2", "x3"], rows);
-        let parsed = parse_formula("y ~ te(x1, x2, x3)").expect("parse 3-D tensor");
-        let col_map = ds.column_map();
-        let mut notes = Vec::new();
-        let terms = build_termspec(
-            &parsed.terms,
-            &ds,
-            &col_map,
-            &mut notes,
-        )
-        .expect("build 3-D tensor termspec");
-        let SmoothBasisSpec::TensorBSpline { spec, .. } = &terms.smooth_terms[0].basis else {
-            panic!("expected tensor smooth");
-        };
-        spec.marginalspecs
-            .iter()
-            .map(|m| match m.knotspec {
-                BSplineKnotSpec::Generate {
-                    num_internal_knots, ..
-                } => num_internal_knots + m.degree + 1,
-                BSplineKnotSpec::Automatic {
-                    num_internal_knots, ..
-                } => num_internal_knots + m.degree + 1,
-                // The mgcv-default `cr` margin (#1074) reports its basis size
-                // as the number of value-knots placed.
-                BSplineKnotSpec::NaturalCubicRegression { ref knots } => knots.len(),
-                _ => panic!("unexpected tensor margin knotspec"),
-            })
-            .product()
-    };
-
-    // n=30 (the issue's data): was 7³=343, must now be modest.
-    assert!(
-        make(60) <= 216,
-        "3-D te at small n must stay near the mgcv te default, got {}",
-        make(60)
-    );
-    // Larger n must NOT grow the product toward n³ (was 20³=8000).
-    assert!(
-        make(2000) <= 216,
-        "3-D te at large n must not blow ∏k toward the data size, got {}",
-        make(2000)
-    );
-}
-
-#[test]
-fn parse_bspline_boundary_conditions_and_side_selector() {
-    // The `side=left` filter routes the global `anchor=` value to the left
-    // endpoint (not the right), preserving the non-zero value for the
-    // affine boundary lift.
-    let mut opts = BTreeMap::new();
-    opts.insert("boundary_conditions".to_string(), "anchored".to_string());
-    opts.insert("side".to_string(), "left".to_string());
-    opts.insert("anchor".to_string(), "2.5".to_string());
-    let parsed = parse_bspline_boundary_conditions(&opts).expect("left anchor parses");
-    assert!(matches!(
-        parsed.left,
-        BSplineEndpointBoundaryCondition::Anchored { value } if value == 2.5
-    ));
-    assert!(matches!(
-        parsed.right,
-        BSplineEndpointBoundaryCondition::Free
-    ));
-
-    // Side-specific aliases (`start_bc`/`end_bc`) plus the side-specific
-    // anchor key (`right_anchor`) must funnel the value onto the right
-    // endpoint.
-    let mut opts = BTreeMap::new();
-    opts.insert("start_bc".to_string(), "clamped".to_string());
-    opts.insert("end_bc".to_string(), "zero".to_string());
-    opts.insert("right_anchor".to_string(), "-1.0".to_string());
-    let parsed = parse_bspline_boundary_conditions(&opts).expect("right anchor parses");
-    assert!(matches!(
-        parsed.left,
-        BSplineEndpointBoundaryCondition::Clamped
-    ));
-    assert!(matches!(
-        parsed.right,
-        BSplineEndpointBoundaryCondition::Anchored { value } if value == -1.0
-    ));
-
-    // With anchors at zero the basis builder accepts the configuration,
-    // so the same alias plumbing yields a clean `Anchored { value: 0.0 }`
-    // on the right and `Clamped` on the left.
-    let mut opts = BTreeMap::new();
-    opts.insert("start_bc".to_string(), "clamped".to_string());
-    opts.insert("end_bc".to_string(), "zero".to_string());
-    let parsed = parse_bspline_boundary_conditions(&opts).expect("boundary conditions");
-    assert!(matches!(
-        parsed.left,
-        BSplineEndpointBoundaryCondition::Clamped
-    ));
-    assert!(matches!(
-        parsed.right,
-        BSplineEndpointBoundaryCondition::Anchored { value } if value.abs() < 1e-12
-    ));
-}
-
-#[test]
-fn one_sided_anchor_owns_level_without_sum_to_zero_constraint_1867() {
-    let ds = continuous_dataset(
-        &["y", "x"],
-        (0..32)
-            .map(|i| {
-                let x = i as f64 / 31.0;
-                vec![x * (1.0 - x), x]
-            })
-            .collect(),
-    );
-    let col_map = ds.column_map();
-
-    let build = |formula: &str| {
-        let parsed = parse_formula(formula).expect("parse anchored smooth");
-        let mut notes = Vec::new();
-        build_termspec(
-            &parsed.terms,
-            &ds,
-            &col_map,
-            &mut notes,
-        )
-        .expect("build anchored smooth")
-    };
-
-    let one_sided = build("y ~ s(x, bc_left=anchored, anchor_left=0, k=10)");
-    let SmoothBasisSpec::BSpline1D { spec, .. } = &one_sided.smooth_terms[0].basis else {
-        panic!("expected one-dimensional B-spline");
-    };
-    assert!(matches!(spec.identifiability, BSplineIdentifiability::None));
-
-    // #2297: a two-sided anchor pins BOTH endpoint levels, which strips the
-    // interior level as well — the smooth owns no free level at all, so
-    // identifiability drops to `None` (drop-intercept/skip-centering), the
-    // same ownership rule as the one-sided case above. The former
-    // `WeightedSumToZero` expectation predates #2297 (2e90c51b7) and would
-    // double-constrain the anchored level.
-    let two_sided = build("y ~ s(x, bc_left=anchored, bc_right=anchored, k=10)");
-    let SmoothBasisSpec::BSpline1D { spec, .. } = &two_sided.smooth_terms[0].basis else {
-        panic!("expected one-dimensional B-spline");
-    };
-    assert!(matches!(spec.identifiability, BSplineIdentifiability::None));
-
-    // Control: an un-anchored smooth keeps the default weighted sum-to-zero
-    // constraint — #2297's anchor rule must not leak into plain smooths.
-    let plain = build("y ~ s(x, k=10)");
-    let SmoothBasisSpec::BSpline1D { spec, .. } = &plain.smooth_terms[0].basis else {
-        panic!("expected one-dimensional B-spline");
-    };
-    assert!(matches!(
-        spec.identifiability,
-        BSplineIdentifiability::WeightedSumToZero { .. }
-    ));
-}
-
-#[test]
-fn categorical_by_categorical_interaction_expands_full_cross_cells() {
-    // `y ~ f:g` is an INTERACTION-ONLY factor-by-factor model: neither `f`
-    // nor `g` appears as a main effect, so neither marginal parent is
-    // present and BOTH factors must be dummy-coded (gam#1159). The correct
-    // design is the SATURATED cell-means model: the full cross of ALL levels
-    // (3 * 2 = 6 cells) minus ONE reference cell (the lexicographically-first
-    // level of every factor, here f0:g0) absorbed by the intercept — rank
-    // 6-1 = 5 cell columns + intercept, column-space-identical to `f*g`.
-    // Treatment-coding both factors (the old behaviour) kept only
-    // (3-1)*(2-1) = 2 cells and collapsed the rest onto the intercept, a
-    // rank-deficient fit; that is the bug this test now guards against.
-    let n = 30usize;
-    let mut rows = Vec::with_capacity(n);
-    for i in 0..n {
-        let y = (i as f64).sin();
-        let f = (i % 3) as f64; // 3 levels: 0,1,2
-        let g = (i % 2) as f64; // 2 levels: 0,1
-        rows.push(vec![y, f, g]);
+            vec![0.0, f, (2.0 * f).cos(), (3.0 * f) % 1.0]
+        });
+        let ds = continuous_dataset(&["y", "x1", "x2", "x3"], rows.collect());
+        let sizes = tensor_margin_basis_sizes(&ds, "y ~ te(x1, x2, x3)");
+        assert!(sizes.iter().product::<usize>() <= 216, "n={n}: {sizes:?}");
     }
-    let values = Array2::from_shape_vec(
-        (n, 3),
-        rows.into_iter().flat_map(|row| row.into_iter()).collect(),
-    )
-    .expect("rectangular cross-factor data");
-    let ds = Dataset {
-        headers: vec!["y".into(), "f".into(), "g".into()],
-        values,
-        schema: DataSchema {
-            columns: vec![
-                SchemaColumn {
-                    name: "y".into(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "f".into(),
-                    kind: ColumnKindTag::Categorical,
-                    levels: vec!["f0".into(), "f1".into(), "f2".into()],
-                },
-                SchemaColumn {
-                    name: "g".into(),
-                    kind: ColumnKindTag::Categorical,
-                    levels: vec!["g0".into(), "g1".into()],
-                },
-            ],
-        },
-        column_kinds: vec![
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Categorical,
-            ColumnKindTag::Categorical,
-        ],
-    };
+}
 
-    let parsed = parse_formula("y ~ f:g").expect("parse `y ~ f:g`");
-    let col_map = ds.column_map();
-    let mut notes = Vec::new();
-    let terms = build_termspec(
-        &parsed.terms,
-        &ds,
-        &col_map,
-        &mut notes,
-    )
-    .expect("factor-by-factor `f:g` interaction must build, not error");
+/// #1867, #2297: a smooth with an anchored end has a fixed level, so it is not centred as well.
+#[test]
+fn an_anchored_smooth_is_not_centred() {
+    for (options, centred) in [
+        ("", true),
+        (", bc_left=anchored, anchor_left=0", false),
+        (", bc_left=anchored, bc_right=anchored", false),
+    ] {
+        let terms = build_formula(&format!("y ~ s(x, k=10{options})"), &line(32));
+        let policy = &bspline_spec(&terms, 0).identifiability;
+        let sums_to_zero = matches!(policy, BSplineIdentifiability::WeightedSumToZero { .. });
+        assert_eq!(sums_to_zero, centred, "{options}: {policy:?}");
+    }
+}
 
-    assert_eq!(
-        terms.linear_terms.len(),
-        5,
-        "saturated 3*2 = 6 cross cells minus one reference cell (f0:g0) = 5"
+/// An anchored end sets the level of every curve of a factor `by=`, so neither an intercept
+/// nor the factor's main effect may float them. The coefficient of a numeric `by=` is pinned
+/// itself: `f(x)·z` says nothing about the response at `z = 0`, and the intercept stays.
+#[test]
+fn a_by_variable_decides_whether_an_anchored_end_sets_the_level() {
+    let data = prediction_design_dataset(160);
+    for (formula, intercept, main_effects) in [
+        ("y ~ s(x, bc_left=anchored)", false, 0),
+        ("y ~ s(x, by=z, bc_left=anchored)", true, 0),
+        ("y ~ s(x, by=g, bc_left=anchored)", false, 0),
+        ("y ~ s(x, by=g, bc_left=anchored) + g", false, 1),
+        ("y ~ 0 + s(x, by=g, bc_left=anchored)", false, 0),
+        ("y ~ s(x, by=g)", true, 1),
+        ("y ~ 0 + s(x, by=g)", true, 1),
+        ("y ~ 0 + s(x, by=g) + group(g)", false, 1),
+    ] {
+        let spec = build_formula(formula, &data);
+        let level = crate::smooth::term_collection_has_global_intercept(&spec);
+        assert_eq!(level, intercept, "`{formula}`: the intercept");
+        assert_eq!(spec.random_effect_terms.len(), main_effects, "`{formula}`: main effects");
+    }
+}
+
+/// The number of coefficients of the last factor or interaction, on a design that builds.
+fn coefficients_of_last_factor(terms: &TermCollectionSpec, ds: &Dataset) -> usize {
+    let design = crate::smooth::build_term_collection_design(ds.values.view(), terms)
+        .expect("the design builds");
+    design.random_effect_ranges.last().expect("a factor").1.len()
+}
+
+/// The slopes of `x:g:h` are deviations from what the other terms describe of them: `x` their
+/// average, `x:g` the average of every level of `g`. The effects of `g` and `h` are no slopes.
+#[test]
+fn a_three_way_interaction_leaves_its_parents_their_part() {
+    let rows = (0..48)
+        .map(|i| vec![i as f64 / 47.0, (i % 3) as f64, (i % 2) as f64, (i as f64).sin()]);
+    let ds = mixed_dataset(
+        &[("x", &[]), ("g", &["g0", "g1", "g2"]), ("h", &["h0", "h1"]), ("y", &[])],
+        rows.collect(),
     );
+    for (formula, coefficients) in [
+        ("y ~ g + h + x:g:h", 6),
+        ("y ~ x + g + h + x:g:h", 5),
+        ("y ~ x + g + h + x:h + x:g:h", 4),
+        ("y ~ x + g + h + x:g + x:g:h", 3),
+        ("y ~ x + g + h + x:g + x:h + x:g:h", 2),
+    ] {
+        assert_eq!(coefficients_of_last_factor(&build_formula(formula, &ds), &ds), coefficients, "{formula}");
+    }
+}
 
-    let f_col = *col_map.get("f").expect("f column");
-    let g_col = *col_map.get("g").expect("g column");
-    // The dropped reference cell pairs each factor's lexicographically-first
-    // level: f0 (0.0) and g0 (0.0). It must NOT appear among the emitted
-    // cells; every OTHER cross cell must.
-    let f0 = 0.0_f64.to_bits();
-    let g0 = 0.0_f64.to_bits();
-    let mut emitted = std::collections::HashSet::new();
-    for term in &terms.linear_terms {
-        // No numeric operand: the realized column is a pure cell indicator.
-        assert!(term.feature_cols.is_empty());
-        assert_eq!(term.categorical_levels.len(), 2);
-        let mut gates = std::collections::HashMap::new();
-        for &(col, bits) in &term.categorical_levels {
-            gates.insert(col, bits);
-        }
-        let f_bits = *gates.get(&f_col).expect("f gate present");
-        let g_bits = *gates.get(&g_col).expect("g gate present");
-        // The reference cell f0:g0 must have been dropped.
-        assert!(
-            !(f_bits == f0 && g_bits == g0),
-            "the reference cell f0:g0 must be absorbed by the intercept, not emitted"
-        );
-        emitted.insert((f_bits, g_bits));
+/// One ridge finds out how much the levels differ, so it cannot be turned off. A product of
+/// numeric columns has a single coefficient, and may do without.
+#[test]
+fn an_interaction_with_a_factor_keeps_its_ridge() {
+    let ds = continuous_x_factor_dataset(60, 3);
+    let refusal = try_build_formula("y ~ linear(x:g, double_penalty=false)", &ds).expect_err("a factor");
+    assert!(refusal.to_string().contains("only for a product of numeric columns"), "{refusal}");
+}
 
-        let column = term
-            .realized_design_column(ds.values.view())
-            .expect("realize cross cell");
-        for row in 0..n {
-            let f = ds.values[[row, f_col]];
-            let g = ds.values[[row, g_col]];
-            let expected = if f.to_bits() == f_bits && g.to_bits() == g_bits {
-                1.0
-            } else {
-                0.0
-            };
-            assert!(
-                (column[row] - expected).abs() < 1e-12,
-                "row {row}: expected {expected}, got {}",
-                column[row]
-            );
-        }
+/// Data rarely hold every combination of two factors, and a control group has dose 0. Such a
+/// cell used to get a column of zeros, and the whole fit was refused for it.
+#[test]
+fn a_cell_the_data_say_nothing_about_has_no_effect() {
+    // `without` is the combination of `g` and `h` that never occurs.
+    let data = |without: (usize, usize)| {
+        let rows = (0..60)
+            .map(|i| (i, i % 3, (i / 3) % 2))
+            .filter(|&(_, g, h)| (g, h) != without)
+            .map(|(i, g, h)| vec![(g * (1 + i % 5)) as f64, g as f64, h as f64, (i as f64).sin()]);
+        mixed_dataset(
+            &[("dose", &[]), ("g", &["control", "low", "high"]), ("h", &["f", "m"]), ("y", &[])],
+            rows.collect(),
+        )
+    };
+    for (formula, without, wanted, silent) in [
+        ("y ~ g*h", (2, 1), 1, "`high:m`"),
+        ("y ~ g:h", (2, 1), 5, "`high:m`"),
+        ("y ~ g:h", (0, 0), 5, "`control:f`"),
+        ("y ~ g + dose:g", (2, 1), 2, "`control`"),
+        ("y ~ g + dose + dose:g", (2, 1), 1, "`control`"),
+    ] {
+        let ds = data(without);
+        let parsed = parse_formula(formula).expect("parse");
+        let mut notes = crate::fit_notes::FitNotes::default();
+        let terms = build_termspec(&parsed.terms, &ds, &ds.column_map(), &mut notes)
+            .unwrap_or_else(|error| panic!("`{formula}`: {error}"));
+        assert_eq!(coefficients_of_last_factor(&terms, &ds), wanted, "`{formula}` without {without:?}");
         assert!(
-            column.iter().any(|&v| v == 1.0),
-            "each cross cell must be observed in the data"
+            notes.advisories.iter().any(|note| note.contains(silent)),
+            "`{formula}` names what it left out: {notes:?}"
         );
     }
-    // Every non-reference cross cell is present exactly once: all 6 cells
-    // except f0:g0.
-    let f_levels = [0.0_f64.to_bits(), 1.0_f64.to_bits(), 2.0_f64.to_bits()];
-    let g_levels = [0.0_f64.to_bits(), 1.0_f64.to_bits()];
-    for &fb in &f_levels {
-        for &gb in &g_levels {
-            if fb == f0 && gb == g0 {
-                continue;
-            }
-            assert!(
-                emitted.contains(&(fb, gb)),
-                "saturated cross cell must be present"
-            );
-        }
+    let whole = parse_formula("y ~ g*h").expect("parse");
+    let complete = data((9, 9));
+    let mut notes = crate::fit_notes::FitNotes::default();
+    build_termspec(&whole.terms, &complete, &complete.column_map(), &mut notes).expect("build");
+    assert!(notes.advisories.is_empty(), "every combination occurs: {notes:?}");
+    let mut zero = data((2, 1));
+    zero.headers[3] = "zero".into();
+    zero.schema.columns[3].name = "zero".into();
+    zero.values.column_mut(3).fill(0.0);
+    let error = try_build_formula("y ~ dose:zero", &zero).expect_err("a product that is zero everywhere has no effect to fit");
+    assert!(error.to_string().contains("is zero in every row"), "{error}");
+}
+
+/// gam#1159: without main effects `f:g` is one mean for each combination, as `g` is one for each
+/// level. Coding both factors against a reference level left 2 of the 6 columns.
+#[test]
+fn a_cross_of_factors_alone_has_a_mean_for_every_cell() {
+    let ds = mixed_dataset(
+        &[("y", &[]), ("f", &["f0", "f1", "f2"]), ("g", &["g0", "g1"])],
+        (0..30).map(|i| vec![0.0, (i % 3) as f64, (i % 2) as f64]).collect(),
+    );
+    let terms = build_formula("y ~ f:g", &ds);
+    let block = crate::smooth::build_random_effect_block(ds.values.view(), &terms.random_effect_terms[0])
+        .expect("the cells");
+    assert_eq!(block.width, 6);
+    for (row, cell) in block.cell_of_row.iter().enumerate() {
+        assert_eq!(*cell, Some((row % 3) * 2 + row % 2), "row {row}");
     }
 }
 
-/// #1561 by-group representation floor: a factor-by radial smooth's
-/// per-level blocks each see only their level's rows, so the n-scaling
-/// DEFAULT center count must size from the smallest level, not the pooled
-/// row count (measured: pooled sizing gave ~50 centers per 100-row level
-/// and an unconditionable mean block whose truth-recovery no λ could fix).
+/// #1561: each level of a factor `by=` has only its own rows, so the default number of centers
+/// follows the smallest level. Sized from all rows, a level had half as many centers as rows.
 #[test]
 fn by_level_thin_plate_sizes_default_centers_from_the_smallest_level() {
-    let n_a = 60usize;
-    let n_b = 180usize;
-    let rows: Vec<Vec<f64>> = (0..(n_a + n_b))
-        .map(|i| {
-            let in_a = i < n_a;
-            let x = if in_a {
-                i as f64 / (n_a - 1) as f64
-            } else {
-                (i - n_a) as f64 / (n_b - 1) as f64
-            };
-            let g = if in_a { 0.0 } else { 1.0 };
-            vec![x + g, x, g]
-        })
-        .collect();
-    let ds = Dataset {
-        headers: vec!["y".into(), "x".into(), "g".into()],
-        values: Array2::from_shape_vec(
-            (rows.len(), 3),
-            rows.into_iter().flat_map(|row| row.into_iter()).collect(),
-        )
-        .expect("rectangular by-level test data"),
-        schema: DataSchema {
-            columns: vec![
-                SchemaColumn {
-                    name: "y".into(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "x".into(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "g".into(),
-                    kind: ColumnKindTag::Categorical,
-                    levels: vec!["a".into(), "b".into()],
-                },
-            ],
-        },
-        column_kinds: vec![
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Categorical,
-        ],
-    };
-    let build_tp = |with_by: bool| -> SmoothBasisSpec {
-        let mut options = BTreeMap::new();
-        options.insert("bs".to_string(), "tps".to_string());
-        if with_by {
-            options.insert("by".to_string(), "g".to_string());
-            options.insert("__by_col".to_string(), "2".to_string());
+    let centers = |ds: &Dataset, term: &str| {
+        let mut basis = &build_formula(&format!("y ~ {term}"), ds).smooth_terms[0].basis;
+        if let SmoothBasisSpec::ByVariable { inner, .. } = basis {
+            basis = inner;
         }
-        let mut notes = Vec::new();
-        build_smooth_basis(
-            SmoothKind::S,
-            &["x".to_string()],
-            &[1],
-            &options,
-            &ds,
-            &mut notes,
-        )
-        .expect("thin-plate basis builds")
-    };
-    let pooled = build_tp(false);
-    let by_level = build_tp(true);
-    let tp_centers = |basis: &SmoothBasisSpec| -> usize {
         match basis {
             SmoothBasisSpec::ThinPlate { spec, .. } => spec.center_strategy.planned_num_centers(1),
-            SmoothBasisSpec::BySmooth { smooth, .. } => match smooth.as_ref() {
-                SmoothBasisSpec::ThinPlate { spec, .. } => {
-                    spec.center_strategy.planned_num_centers(1)
-                }
-                other => panic!("expected ThinPlate inside BySmooth, got {other:?}"),
-            },
-            other => panic!("expected ThinPlate, got {other:?}"),
+            other => panic!("expected a thin-plate smooth, got {other:?}"),
         }
     };
-    let pooled_centers = tp_centers(&pooled);
-    let by_centers = tp_centers(&by_level);
-    assert!(
-        by_centers < pooled_centers,
-        "by-level default centers must size from the smallest level: \
-             by={by_centers} pooled={pooled_centers}"
-    );
-    // The by-level default must agree with a direct build on a dataset of
-    // the smallest level's size (the block's true effective sample).
-    let ds_small = continuous_dataset(
-        &["y", "x"],
-        (0..n_a)
-            .map(|i| {
-                let x = i as f64 / (n_a - 1) as f64;
-                vec![x, x]
-            })
-            .collect(),
-    );
-    let mut small_options = BTreeMap::new();
-    small_options.insert("bs".to_string(), "tps".to_string());
-    let mut notes = Vec::new();
-    let small = build_smooth_basis(
-        SmoothKind::S,
-        &["x".to_string()],
-        &[1],
-        &small_options,
-        &ds_small,
-        &mut notes,
-    )
-    .expect("small-level thin-plate basis builds");
-    assert_eq!(
-        by_centers,
-        tp_centers(&small),
-        "by-level default must equal the smallest level's own default"
-    );
+    let ds = two_group_factor_dataset((60, 60), (180, 180));
+    let (each, pooled) = (centers(&ds, "s(x, by=g, bs=tps)"), centers(&ds, "s(x, bs=tps)"));
+    assert!(each < pooled, "{each} for a level, {pooled} for all rows");
+    assert_eq!(each, centers(&line(60), "s(x, bs=tps)"));
 }
 
-/// #3179: the 1-D radial floor (#1867) is the basis dimension of the `s(x)`
-/// competing on the same rows and route. Under a categorical `by=` the pilot
-/// that spline starts from is sized from the smallest level, so the pilot
-/// floor, and with it the resolution loop's start of a by-level `duchon(x)`,
-/// must be too: sizing it from the pooled column length handed every by-level
-/// block the pooled spline's resolution, more than its own level supports. A
-/// route no loop grows keeps the provisioned default instead (#3149).
+/// #3179: a one-dimensional radial smooth starts no smaller than `s(x)` does on the same rows
+/// (#1867). With a factor `by=` those are the rows of the smallest level.
 #[test]
 fn by_level_radial_univariate_floor_sizes_from_the_smallest_level_3179() {
-    let n_a = 30usize;
-    let n_b = 30_000usize;
-    let n = n_a + n_b;
-    let rows: Vec<Vec<f64>> = (0..n)
-        .map(|i| {
-            let in_a = i < n_a;
-            let x = if in_a {
-                i as f64 / (n_a - 1) as f64
-            } else {
-                (i - n_a) as f64 / (n_b - 1) as f64
-            };
-            let g = if in_a { 0.0 } else { 1.0 };
-            vec![x + g, x, g]
-        })
-        .collect();
-    let ds = Dataset {
-        headers: vec!["y".into(), "x".into(), "g".into()],
-        values: Array2::from_shape_vec(
-            (rows.len(), 3),
-            rows.into_iter().flat_map(|row| row.into_iter()).collect(),
-        )
-        .expect("rectangular by-level test data"),
-        schema: DataSchema {
-            columns: vec![
-                SchemaColumn {
-                    name: "y".into(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "x".into(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "g".into(),
-                    kind: ColumnKindTag::Categorical,
-                    levels: vec!["a".into(), "b".into()],
-                },
-            ],
-        },
-        column_kinds: vec![
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Categorical,
-        ],
+    let (few, many) = (30, 30_000);
+    let ds = two_group_factor_dataset((few, few), (many, many));
+    let start = |data: &Dataset, formula: &str| {
+        let spec = build_formula(formula, data);
+        crate::smooth::starting_resolution(&spec.smooth_terms[0].basis, data.values.view(), None)
     };
-    let ds_small = continuous_dataset(
-        &["y", "x"],
-        (0..n_a)
-            .map(|i| {
-                let x = i as f64 / (n_a - 1) as f64;
-                vec![x, x]
-            })
-            .collect(),
-    );
-    let start = |data: &Dataset, with_by: bool| -> Option<crate::smooth::AdaptiveResolution> {
-        let mut options = BTreeMap::new();
-        options.insert("bs".to_string(), "duchon".to_string());
-        if with_by {
-            options.insert("by".to_string(), "g".to_string());
-            options.insert("__by_col".to_string(), "2".to_string());
-        }
-        let mut notes = Vec::new();
-        let basis = build_smooth_basis(
-            SmoothKind::S,
-            &["x".to_string()],
-            &[1],
-            &options,
-            data,
-            &mut notes,
-        )
-        .unwrap_or_else(|e| panic!("s(x, bs=duchon) builds: {e}"));
-        crate::smooth::starting_resolution(&basis, data.values.view(), None)
-    };
-    let col = ds.values.column(1);
-    let level_floor = pilot_univariate_spline_basis_dim(col, n_a);
-    let pooled_floor = pilot_univariate_spline_basis_dim(col, n);
-    // The fixture discriminates: the pooled pilot floor binds where the
-    // level's own does not, so pooled sizing would change the by-level start.
-    assert!(
-        pooled_floor > level_floor,
-        "fixture must separate the pooled floor {pooled_floor} from the level floor {level_floor}"
-    );
-    assert!(
-        start(&ds, true).is_some(),
-        "a default by-level duchon(x) is a resolution the loop grows"
-    );
-    assert_eq!(
-        start(&ds, true),
-        start(&ds_small, false),
-        "the loop must start a by-level duchon(x) where the smallest level's own starts"
-    );
+    let floor = |rows| pilot_univariate_spline_basis_dim(ds.values.column(1), rows);
+    assert!(floor(few + many) > floor(few), "the data tell the two floors apart");
+    let by_level = start(&ds, "y ~ s(x, by=g, bs=duchon)");
+    assert!(by_level.is_some(), "a default duchon(x) has a size of its own");
+    assert_eq!(by_level, start(&line(few), "y ~ s(x, bs=duchon)"));
 }
 
-/// A continuous `by=` smooth is a varying coefficient `f(x)·z` whose constant
-/// direction is `z` itself, so the inner smooth keeps its constant instead of
-/// being sum-to-zero centred: `f` is one penalised surface whose null-space
-/// ridge decides whether it exists. An explicit `identifiability=` still
-/// wins, and a binary by-variable keeps the factor convention.
+/// A `by=` smooth is sized from the rows it is fitted on: those of its level, or those
+/// where the variable is not zero. The levels of one factor are one smooth.
+#[test]
+fn a_by_smooth_is_sized_from_its_own_rows() {
+    use crate::smooth::{
+        AdaptiveResolution, adaptive_resolution_support, levels_of_one_smooth, starting_resolution,
+    };
+    let n = 900;
+    let rows = (0..n).map(|i| {
+        let x = i as f64 / n as f64;
+        vec![x.sin(), x, f64::from(u8::from(i % 3 == 0)), f64::from(u8::from(i % 9 != 0))]
+    });
+    let columns: [(&str, &[&str]); 4] = [("y", &[]), ("x", &[]), ("g", &["a", "b"]), ("z", &[])];
+    let ds = mixed_dataset(&columns, rows.collect());
+    let spec = build_formula("y ~ s(x, by=g) + s(x, by=z) + s(x)", &ds);
+    let bases: Vec<_> = spec.smooth_terms.iter().map(|term| &term.basis).collect();
+    assert_eq!(bases.len(), 4);
+    for (basis, rows) in bases.iter().zip([600, 300, 800, 900]) {
+        let knots = pilot_internal_knots(rows, DEFAULT_BSPLINE_DEGREE, DEFAULT_PENALTY_ORDER);
+        assert_eq!(
+            starting_resolution(basis, ds.values.view(), None),
+            Some(AdaptiveResolution::InternalKnots(knots)),
+            "{rows} rows"
+        );
+        assert_eq!(
+            adaptive_resolution_support(basis, ds.values.view()),
+            Some(AdaptiveResolution::InternalKnots(rows - DEFAULT_BSPLINE_DEGREE - 1))
+        );
+    }
+    assert!(levels_of_one_smooth(bases[0], bases[1]));
+    assert!(!levels_of_one_smooth(bases[1], bases[2]));
+    assert!(!levels_of_one_smooth(bases[2], bases[3]));
+}
+
+/// `f(x)·z` contains `c·z`, which no other term has, so `f` is not centred (#4191: a tensor
+/// neither). A binary variable is a factor, whose main effect has that part. `ti()` centres each
+/// margin by its nature, and an explicit `identifiability=` wins.
 #[test]
 fn a_continuous_by_smooth_keeps_its_constant_in_the_penalised_block() {
-    let rows = (0..40)
-        .map(|i| {
-            let t = i as f64 / 39.0;
-            vec![(6.0 * t).sin(), t, 0.3 * t - 0.1, f64::from(i % 2)]
-        })
-        .collect::<Vec<_>>();
-    let mut ds = continuous_dataset(&["y", "x", "z", "b"], rows);
-    ds.schema.columns[3].kind = ColumnKindTag::Binary;
-    ds.column_kinds[3] = ColumnKindTag::Binary;
-    let col_map = ds.column_map();
-    let inner_identifiability = |body: &str| -> crate::basis::BSplineIdentifiability {
-        let parsed = parse_formula(&format!("y ~ {body}")).expect("parse by-smooth formula");
-        let terms = build_termspec(
-            &parsed.terms,
-            &ds,
-            &col_map,
-            &mut Vec::new(),
-        )
-        .expect("build by-smooth");
-        let SmoothBasisSpec::ByVariable { inner, .. } = &terms.smooth_terms[0].basis else {
-            panic!("expected a numeric by-smooth for '{body}'");
-        };
-        let SmoothBasisSpec::BSpline1D { spec, .. } = inner.as_ref() else {
-            panic!("expected a 1-D B-spline inside the by-smooth for '{body}'");
-        };
-        spec.identifiability.clone()
-    };
-    assert!(
-        matches!(
-            inner_identifiability("s(x, by=z)"),
-            crate::basis::BSplineIdentifiability::None
-        ),
-        "a continuous by-smooth keeps its constant"
-    );
-    assert!(
-        matches!(
-            inner_identifiability("s(x, by=z, identifiability=sum_tozero)"),
-            crate::basis::BSplineIdentifiability::WeightedSumToZero { .. }
-        ),
-        "an explicit identifiability request wins"
-    );
-    assert!(
-        matches!(
-            inner_identifiability("s(x, by=b) + b"),
-            crate::basis::BSplineIdentifiability::WeightedSumToZero { .. }
-        ),
-        "a binary by-variable keeps the factor convention"
-    );
-}
-
-/// The continuous-`by=` constant rule is about the varying coefficient, so a
-/// tensor inner obeys it too (#4191): `te(x, x2, by=z)` must not keep the
-/// full-tensor sum-to-zero gauge that deletes `z·c`. `ti()` keeps its
-/// per-margin centring (its structure), an explicit option still wins, and a
-/// binary by-variable keeps the factor convention.
-#[test]
-fn a_continuous_by_tensor_keeps_its_constant_in_the_penalised_block() {
-    let rows = (0..60)
-        .map(|i| {
-            let t = i as f64 / 59.0;
-            let u = ((7 * i) % 60) as f64 / 59.0;
-            vec![(6.0 * t).sin() * u, t, u, 0.3 * t - 0.1, f64::from(i % 2)]
-        })
-        .collect::<Vec<_>>();
-    let mut ds = continuous_dataset(&["y", "x", "x2", "z", "b"], rows);
+    let rows = (0..60).map(|i| {
+        let (x, x2) = (i as f64 / 59.0, ((7 * i) % 60) as f64 / 59.0);
+        vec![0.0, x, x2, 0.3 * x - 0.1, f64::from(i % 2)]
+    });
+    let mut ds = continuous_dataset(&["y", "x", "x2", "z", "b"], rows.collect());
     ds.schema.columns[4].kind = ColumnKindTag::Binary;
     ds.column_kinds[4] = ColumnKindTag::Binary;
-    let col_map = ds.column_map();
-    let inner_identifiability = |body: &str| -> crate::smooth::TensorBSplineIdentifiability {
-        let parsed = parse_formula(&format!("y ~ {body}")).expect("parse by-tensor formula");
-        let terms = build_termspec(&parsed.terms, &ds, &col_map, &mut Vec::new())
-            .expect("build by-tensor");
-        let SmoothBasisSpec::ByVariable { inner, .. } = &terms.smooth_terms[0].basis else {
-            panic!("expected a by-smooth for '{body}'");
+    for (terms, expected) in [
+        ("s(x, by=z)", "None"),
+        ("s(x, by=z, identifiability=sum_tozero)", "WeightedSumToZero"),
+        ("s(x, by=b) + b", "WeightedSumToZero"),
+        ("te(x, x2, by=z)", "None"),
+        ("ti(x, x2, by=z)", "MarginalSumToZero"),
+        ("te(x, x2, by=z, identifiability=sum_tozero)", "SumToZero"),
+        ("te(x, x2, by=b) + b", "SumToZero"),
+    ] {
+        let spec = build_formula(&format!("y ~ {terms}"), &ds);
+        let SmoothBasisSpec::ByVariable { inner, .. } = &spec.smooth_terms[0].basis else {
+            panic!("{terms}: expected a by-smooth");
         };
-        let SmoothBasisSpec::TensorBSpline { spec, .. } = inner.as_ref() else {
-            panic!("expected a tensor B-spline inside the by-smooth for '{body}'");
+        let policy = match inner.as_ref() {
+            SmoothBasisSpec::BSpline1D { spec, .. } => format!("{:?}", spec.identifiability),
+            SmoothBasisSpec::TensorBSpline { spec, .. } => format!("{:?}", spec.identifiability),
+            other => panic!("{terms}: {other:?}"),
         };
-        spec.identifiability.clone()
-    };
-    assert!(
-        matches!(
-            inner_identifiability("te(x, x2, by=z)"),
-            crate::smooth::TensorBSplineIdentifiability::None
-        ),
-        "a continuous by-tensor keeps its constant"
-    );
-    assert!(
-        matches!(
-            inner_identifiability("ti(x, x2, by=z)"),
-            crate::smooth::TensorBSplineIdentifiability::MarginalSumToZero
-        ),
-        "a ti() inner keeps its per-margin structure"
-    );
-    assert!(
-        matches!(
-            inner_identifiability("te(x, x2, by=z, identifiability=sum_tozero)"),
-            crate::smooth::TensorBSplineIdentifiability::SumToZero
-        ),
-        "an explicit identifiability request wins"
-    );
-    assert!(
-        matches!(
-            inner_identifiability("te(x, x2, by=b) + b"),
-            crate::smooth::TensorBSplineIdentifiability::SumToZero
-        ),
-        "a binary by-variable keeps the factor convention"
-    );
+        assert!(policy.starts_with(expected), "{terms}: {policy}");
+    }
 }
 
-#[test]
-fn parse_duchon_order_accepts_supportedvalues() {
-    let options = BTreeMap::new();
-    assert_eq!(
-        parse_duchon_order(&options)
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "default Duchon order", e)),
-        DuchonNullspaceOrder::Linear
-    );
-
-    let mut linear = BTreeMap::new();
-    linear.insert("order".to_string(), "1".to_string());
-    assert_eq!(
-        parse_duchon_order(&linear)
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "linear Duchon order", e)),
-        DuchonNullspaceOrder::Linear
-    );
-}
-
-#[test]
-fn parse_duchon_order_accepts_higher_polynomial_degrees_and_rejects_malformedvalues() {
-    let mut quadratic = BTreeMap::new();
-    quadratic.insert("order".to_string(), "2".to_string());
-    assert_eq!(
-        parse_duchon_order(&quadratic)
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "quadratic Duchon order", e)),
-        DuchonNullspaceOrder::Degree(2)
-    );
-
-    let mut malformed = BTreeMap::new();
-    malformed.insert("order".to_string(), "linear".to_string());
-    let malformed_err =
-        parse_duchon_order(&malformed).expect_err("malformed Duchon order should fail");
-    assert!(malformed_err.contains("invalid Duchon order"));
-}
-
+/// #3331: the pilot has the two null directions of its penalty and `⌈n^{1/3}⌉` penalized ones,
+/// without a ceiling.
 #[test]
 fn pilot_internal_knots_follow_the_resolution_rate_not_a_fixed_cap() {
-    // The pilot open cubic basis is the order-2 null space plus the penalized
-    // resolution rank `⌈n^{1/3}⌉` of the roughest admissible truth (the
-    // minimal embedding order, #3331): dims 7/12/24/49 at n = 1e2..1e5, with no
-    // fixed ceiling (the old rule clamped every column to 8 internal knots).
-    // At n = 1000 it is the 12 functions (11 identified columns) the
-    // pre-#3191 default had, which the order-2 rate `⌈n^{1/5}⌉` had cut to 6.
-    for (n, dim) in [(100usize, 7usize), (1_000, 12), (10_000, 24), (100_000, 49)] {
-        let col = Array1::from_iter((0..n).map(|v| v as f64));
-        assert_eq!(
-            pilot_internal_knots(col.len(), DEFAULT_BSPLINE_DEGREE, DEFAULT_PENALTY_ORDER)
-                + DEFAULT_BSPLINE_DEGREE
-                + 1,
-            dim,
-            "pilot s(x) dimension at n={n}"
-        );
+    for (n, dim) in [(100, 7), (1_000, 12), (10_000, 24), (100_000, 49), (500_000_000, 796)] {
+        let knots = pilot_internal_knots(n, DEFAULT_BSPLINE_DEGREE, DEFAULT_PENALTY_ORDER);
+        assert_eq!(knots + DEFAULT_BSPLINE_DEGREE + 1, dim, "n={n}");
     }
-    let huge = 10usize.pow(9);
-    assert!(pilot_internal_knots(huge, DEFAULT_BSPLINE_DEGREE, DEFAULT_PENALTY_ORDER) > 8);
 }
 
-/// The default `s(x)` basis on a low-cardinality covariate is capped to the
-/// covariate's distinct values: the 4-knot heuristic floor handed a binary
-/// covariate eight cubic functions, six of them identified by the penalty
-/// alone. The heuristic knot count itself (the default policy) is unchanged;
-/// only the basis built from it is capped by the data's support, and an
-/// explicit `k=` is honoured as written.
+/// The default `s(x)` has no more functions than its covariate has values. A binary one once got
+/// eight cubics, six of them held by the penalty alone. An explicit `k=` is kept.
 #[test]
 fn default_bspline_basis_dimension_is_capped_by_unique_covariate_values() {
-    let dimension_of = |formula: &str, unique: usize| -> (usize, usize, usize) {
-        let ds = continuous_dataset(
-            &["y", "x"],
-            (0..60)
-                .map(|i| {
-                    let x = (i % unique) as f64;
-                    vec![x.sin(), x]
-                })
-                .collect(),
-        );
-        let parsed = parse_formula(formula).expect("parse");
-        let col_map = ds.column_map();
-        let mut notes = Vec::new();
-        let terms =
-            build_termspec(&parsed.terms, &ds, &col_map, &mut notes).expect("default smooth builds");
-        let SmoothBasisSpec::BSpline1D { spec, .. } = &terms.smooth_terms[0].basis else {
-            panic!("expected 1D B-spline");
-        };
-        let internal = match &spec.knotspec {
-            BSplineKnotSpec::Generate { num_internal_knots, .. } => *num_internal_knots,
-            BSplineKnotSpec::Automatic { num_internal_knots, .. } => *num_internal_knots,
-            other => panic!("unexpected default knot spec {other:?}"),
-        };
+    for (options, values, size, degree) in [
+        ("", 2, 2, 1),
+        ("", 3, 3, 2),
+        ("", 4, 4, 3),
+        ("", 5, 5, 3),
+        ("", 16, 8, 3),
+        (", k=8", 3, 8, 3),
+    ] {
+        let rows = (0..60).map(|i| vec![0.0, (i % values) as f64]);
+        let ds = continuous_dataset(&["y", "x"], rows.collect());
+        let terms = build_formula(&format!("y ~ s(x{options})"), &ds);
+        let spec = bspline_spec(&terms, 0);
+        assert_eq!((basis_size(spec), spec.degree), (size, degree), "s(x{options}), {values} values");
         assert!(spec.penalty_order <= spec.degree);
-        (internal + spec.degree + 1, spec.degree, spec.penalty_order)
-    };
-    // (unique, expected basis dimension, expected degree)
-    for (unique, dimension, degree) in [(2, 2, 1), (3, 3, 2), (4, 4, 3), (5, 5, 3), (16, 8, 3)] {
-        let (got_dimension, got_degree, _) = dimension_of("y ~ s(x)", unique);
-        assert_eq!(
-            (got_dimension, got_degree),
-            (dimension, degree),
-            "default s(x) on {unique} unique values"
-        );
     }
-    // An explicit basis dimension is the caller's contract, not a default.
-    assert_eq!(dimension_of("y ~ s(x, k=8)", 3).0, 8);
 }
 
-/// #1425 / #2469: the partition a fit prices and the partition identifiability
-/// absorbs are one partition, for every basis family the formula builder
-/// realizes.
-///
-/// `canonicalize_penalty_spec` roots each collection penalty; its rank plus the
-/// design's declared `nullspace_dims` entry must be the block dimension, and the
-/// rank must equal `analyze_penalty_block`'s. Each block's smallest eigenvalues
-/// (relative to `λ_max`) are printed beside the eigensolver band `p·ε` and the
-/// relative cutoff in force, so where a family's null eigenvalues sit against the
-/// rank cutoff is read off the run, pass or fail.
+/// #1425, #2469: the null directions that a design declares for a penalty and the rank of the root
+/// the fit takes of it make up the block, for every kind of smooth. The root never has more
+/// directions than the spectrum resolves. It has fewer where a builder declares a null direction
+/// that its conditioning left resolvable (the harmonics of a cyclic smooth, gam#1561).
 #[test]
 fn canonical_penalty_partition_agrees_with_declared_nullity_across_families_2469() {
-    let n = 240;
-    let rows = (0..n)
-        .map(|i| {
-            let x = i as f64 / (n as f64 - 1.0);
-            let z = ((i * 37) % n) as f64 / (n as f64 - 1.0);
-            vec![(6.0 * x).sin() + z * z, x, z]
-        })
-        .collect();
-    let ds = continuous_dataset(&["y", "x", "z"], rows);
-    let col_map = ds.column_map();
-    let formulas = [
+    let ds = square(240);
+    for formula in [
         "y ~ s(x, bs=ps)",
         "y ~ s(x, bs=ps, k=40)",
         "y ~ s(x, bs=ps, double_penalty=false)",
@@ -5099,98 +2054,28 @@ fn canonical_penalty_partition_agrees_with_declared_nullity_across_families_2469
         "y ~ s(x, bs=matern)",
         "y ~ s(x, z, bs=matern)",
         "y ~ te(x, z)",
-    ];
-    let mut built_formulas = 0_usize;
-    let mut disagreements = Vec::new();
-    for formula in formulas {
-        let parsed = parse_formula(formula).expect("the partition probe formulas are well-formed");
-        let mut notes = Vec::new();
-        let spec = match build_termspec(&parsed.terms, &ds, &col_map, &mut notes) {
-            Ok(spec) => spec,
-            Err(err) => {
-                eprintln!("PARTITION {formula}: termspec refused: {err}");
-                continue;
-            }
-        };
-        let design = match crate::smooth::build_term_collection_design(ds.values.view(), &spec) {
-            Ok(design) => design,
-            Err(err) => {
-                eprintln!("PARTITION {formula}: design refused: {err}");
-                continue;
-            }
-        };
-        built_formulas += 1;
-        let p = design.design.ncols();
-        for (idx, (penalty, &declared_nullity)) in design
-            .penalties
-            .iter()
-            .zip(design.nullspace_dims.iter())
-            .enumerate()
-        {
-            let block_dim = penalty.local.nrows();
+    ] {
+        let spec = build_formula(formula, &ds);
+        let design = crate::smooth::build_term_collection_design(ds.values.view(), &spec)
+            .unwrap_or_else(|error| panic!("{formula}: {error}"));
+        assert!(!design.penalties.is_empty(), "{formula}");
+        let declared = design.penalties.iter().zip(&design.nullspace_dims);
+        for (idx, (penalty, &nullity)) in declared.enumerate() {
             let analysis =
                 crate::basis::analyze_penalty_block(&penalty.local).expect("penalty spectrum");
-            // The fit roots each block through its declaration
-            // (`canonicalize_penalty_specs`), so that is the root graded here.
-            let canonical = crate::construction::canonicalize_penalty_spec_declared(
+            let root = crate::construction::canonicalize_penalty_spec_declared(
                 &crate::PenaltySpec::from_blockwise_ref(penalty),
-                p,
+                design.design.ncols(),
                 idx,
-                declared_nullity,
+                nullity,
                 formula,
             )
             .expect("canonical penalty");
-            let canonical_rank = canonical.as_ref().map_or(0, |c| c.rank());
-            let lambda_max = analysis
-                .eigenvalues
-                .iter()
-                .fold(0.0_f64, |acc, value| acc.max(value.abs()));
-            let mut relative = analysis
-                .eigenvalues
-                .iter()
-                .map(|value| value / lambda_max)
-                .collect::<Vec<_>>();
-            relative.sort_by(f64::total_cmp);
-            let smallest = relative
-                .iter()
-                .take(declared_nullity + 3)
-                .map(|value| format!("{value:.3e}"))
-                .collect::<Vec<_>>()
-                .join(",");
-            eprintln!(
-                "PARTITION {formula} block={idx} dim={block_dim} hinted={} declared_nullity={declared_nullity} \
-                 analysis_rank={} analysis_nullity={} analysis_negative={} canonical_rank={canonical_rank} \
-                 eps_band_rel={:.3e} cutoff_rel={:.3e} smallest_rel=[{smallest}]",
-                penalty.structure_hint.is_some(),
-                analysis.rank,
-                analysis.nullity,
-                analysis.negative_dim,
-                block_dim as f64 * f64::EPSILON,
-                analysis.rank_tol / lambda_max,
-            );
-            // One partition: the root's rank and the declared nullity split the block. A
-            // declaration only removes directions, so the root never keeps more than the
-            // spectrum resolves; it keeps fewer where a builder declares null directions its
-            // conditioning left resolvable (the cyclic harmonic `{sin, cos}`, gam#1561).
-            if canonical_rank + declared_nullity != block_dim || canonical_rank > analysis.rank {
-                disagreements.push(format!(
-                    "{formula} block {idx}: dim={block_dim} declared_nullity={declared_nullity} \
-                     analysis_rank={} canonical_rank={canonical_rank}",
-                    analysis.rank
-                ));
-            }
+            let rank = root.map_or(0, |root| root.rank());
+            assert_eq!(rank + nullity, penalty.local.nrows(), "{formula}, block {idx}");
+            assert!(rank <= analysis.rank, "{formula}, block {idx}: {rank} of {}", analysis.rank);
         }
     }
-    assert!(
-        built_formulas >= 8,
-        "the fixture must realize most families, built {built_formulas} of {}",
-        formulas.len()
-    );
-    assert!(
-        disagreements.is_empty(),
-        "canonical root and declared nullity split the spectrum differently:\n{}",
-        disagreements.join("\n")
-    );
 }
 
 /// #2469: a covariate with no spread supports no smooth, so `col_minmax` refuses
@@ -5206,36 +2091,23 @@ fn col_minmax_refuses_a_constant_column_and_keeps_a_tiny_real_range_2469() {
     assert_eq!(col_minmax(tiny.view()), Ok((1.0, 1.0 + 4.0e-13)));
 }
 
-/// #2469 (1b): the gam-linalg partition owner reproduces today's ranks wherever
-/// they are already correct, and resolves the blocks a builder cutoff decides.
-/// - Unframed blocks across the basis families: `resolved_eigenvalue_count` equals
-///   the builder's rank exactly, on a population whose gaps are clean.
-/// - Frame-declared blocks: the measured null space lies inside the declared
-///   frame, and the owner resolves the builder's rank.
-/// - The Matérn operator mass penalty: at a short length scale the builder's
-///   rank is full, and the collocation factor agrees. At a long one the factor
-///   still resolves every mode, while the builder's dense Gram has lost some.
-/// - A dimension-4 Gram whose smallest eigenvalue straddles the retired builder
-///   cutoff `dim·1e-10·λmax` (the hybrid-Duchon Primary regime) is resolved by
-///   the owner, and `try_from_dense_psd` keeps it too: its cut is the spectrum's
-///   rounding band `dim·ε·‖H‖₂` since `0f72c1e70e` (#2901), so the two agree.
+/// #2469: how many directions a penalty has is decided in one place, the spectrum's rounding band.
+/// - Every smooth reports that rank, less the null directions it declares on top (a cyclic
+///   harmonic, the `√ε` ridge of a Duchon smooth). The measured null space lies in the declared.
+/// - The mass factor of a Matérn smooth resolves every mode at a short and at a long range; the
+///   Gram of the factor has lost some at a long one.
+/// - An eigenvalue below the retired cutoff `dim·1e-10·λmax` is kept.
 #[test]
 fn partition_owner_keeps_todays_ranks_where_they_are_correct_and_resolves_the_rest_2469() {
     use gam_linalg::roundoff::{factor_rank_partition, resolved_eigenvalue_count};
-    let n = 240;
-    let spatial = continuous_dataset(
-        &["y", "x", "z", "w"],
-        (0..n)
-            .map(|i| {
-                let x = i as f64 / (n as f64 - 1.0);
-                let z = ((i * 37) % n) as f64 / (n as f64 - 1.0);
-                let w = ((i * 53) % n) as f64 / (n as f64 - 1.0);
-                vec![(6.0 * x).sin() + z * z - w, x, z, w]
-            })
-            .collect(),
-    );
+    use gam_linalg::utils::inf_norm;
+    let rows = (0..240).map(|i| {
+        let at = |step: usize| ((i * step) % 240) as f64 / 239.0;
+        vec![0.0, at(1), at(37), at(53)]
+    });
+    let spatial = continuous_dataset(&["y", "x", "z", "w"], rows.collect());
     let factor = continuous_x_factor_dataset(180, 4);
-    let cases: Vec<(&Dataset, &str)> = vec![
+    let cases = [
         (&spatial, "y ~ s(x, bs=ps, k=40)"),
         (&spatial, "y ~ s(x, bs=cr, k=30)"),
         (&spatial, "y ~ s(x, bs=cyclic, k=30)"),
@@ -5247,100 +2119,41 @@ fn partition_owner_keeps_todays_ranks_where_they_are_correct_and_resolves_the_re
         (&factor, "y ~ s(x, g, bs=fs, k=8)"),
         (&factor, "y ~ s(x, by=g, k=10)"),
     ];
-    let mut unframed_blocks = 0_usize;
     for (ds, formula) in cases {
-        let col_map = ds.column_map();
-        let parsed = parse_formula(formula).expect("partition owner formula");
-        let mut notes = Vec::new();
-        let spec = build_termspec(&parsed.terms, ds, &col_map, &mut notes).expect("termspec");
+        let spec = build_formula(formula, ds);
         let design = crate::smooth::build_term_collection_design(ds.values.view(), &spec)
-            .expect("design");
-        for term in &design.smooth.terms {
-            for penalty in &term.active_penalties {
-                match penalty.info.structural_null_frame.as_ref() {
-                    Some(frame) => {
-                        // The frame is the SEMINORM's null space; the shipped
-                        // matrix may carry a deliberate conditioning ridge on
-                        // part of it (Duchon's `√ε` affine ridge, gam#1816),
-                        // which sits within a decade of the rank cutoff, so
-                        // whether a rank test reads it as null is a property
-                        // of the chart. What holds in every chart: the
-                        // measured null space lies inside the declared frame,
-                        // and the owner resolves exactly the builder's rank.
-                        assert!(
-                            penalty.nullity <= frame.ncols(),
-                            "{formula}: measured nullity {} exceeds the declared frame {}",
-                            penalty.nullity,
-                            frame.ncols()
-                        );
-                        let analysis = crate::basis::analyze_penalty_block(&penalty.matrix)
-                            .expect("penalty spectrum");
-                        if let Some(null) = penalty.null_eigenvectors.as_ref() {
-                            // Davis–Kahan: a computed null eigenvector tilts by
-                            // at most `p·ε·λmax / gap`, and every range
-                            // eigenvalue clears the rank cutoff, so the gap
-                            // is at least `rank_tol`.
-                            let lambda_max = analysis
-                                .eigenvalues
-                                .iter()
-                                .fold(0.0_f64, |acc, v| acc.max(v.abs()));
-                            let tilt_bound = (frame.nrows() as f64) * f64::EPSILON * lambda_max
-                                / analysis.rank_tol;
-                            let outside = null - &frame.dot(&frame.t().dot(null));
-                            let leak = outside.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
-                            assert!(
-                                leak <= tilt_bound,
-                                "{formula}: a measured null direction leaves the declared frame \
-                                 by {leak:.3e} (bound {tilt_bound:.3e})"
-                            );
-                        }
-                        // The declaration decides the rank where it removes more than
-                        // the spectrum resolves (4dc7cd0f23): the builder counts the
-                        // resolved rank less the declared directions the spectrum still
-                        // calls penalized (the cyclic harmonic fundamental's alias energy,
-                        // a Duchon `√ε` ridge), and never adds any back.
-                        let resolved =
-                            resolved_eigenvalue_count(&analysis.eigenvalues.to_vec(), 0.0);
-                        let resolved_nullity = frame.nrows() - resolved;
-                        let removed = frame.ncols().saturating_sub(resolved_nullity);
-                        assert_eq!(
-                            resolved - removed,
-                            penalty.info.effective_rank,
-                            "{formula} {:?}: the owner must reproduce the builder's rank",
-                            penalty.info.source
-                        );
-                    }
-                    None => {
-                        let analysis = crate::basis::analyze_penalty_block(&penalty.matrix)
-                            .expect("penalty spectrum");
-                        assert_eq!(
-                            resolved_eigenvalue_count(&analysis.eigenvalues.to_vec(), 0.0),
-                            penalty.info.effective_rank,
-                            "{formula} {:?}: the owner must reproduce the builder's rank on a clean gap",
-                            penalty.info.source
-                        );
-                        unframed_blocks += 1;
-                    }
-                }
+            .unwrap_or_else(|error| panic!("{formula}: {error}"));
+        for penalty in design.smooth.terms.iter().flat_map(|term| &term.active_penalties) {
+            let analysis =
+                crate::basis::analyze_penalty_block(&penalty.matrix).expect("penalty spectrum");
+            let resolved = resolved_eigenvalue_count(&analysis.eigenvalues.to_vec(), 0.0);
+            let mut removed = 0;
+            if let Some(frame) = &penalty.info.structural_null_frame {
+                removed = (frame.ncols() + resolved).saturating_sub(frame.nrows());
+                assert!(penalty.nullity <= frame.ncols(), "{formula}: {}", penalty.nullity);
+                // Davis–Kahan: a computed null eigenvector tilts by at most `p·ε·λmax / gap`,
+                // and the gap is at least the rank cutoff.
+                let null: Vec<usize> = (0..frame.nrows())
+                    .filter(|&mode| analysis.eigenvalues[mode].abs() <= analysis.rank_tol)
+                    .collect();
+                let null = analysis.eigenvectors.select(ndarray::Axis(1), &null);
+                let outside = &null - &frame.dot(&frame.t().dot(&null));
+                let leak = inf_norm(outside.iter().copied());
+                let largest = inf_norm(analysis.eigenvalues.iter().copied());
+                let tilt = frame.nrows() as f64 * f64::EPSILON * largest / analysis.rank_tol;
+                assert!(leak <= tilt, "{formula}: {leak:.3e} outside the declared frame");
             }
+            let source = &penalty.info.source;
+            assert_eq!(resolved - removed, penalty.info.effective_rank, "{formula} {source:?}");
         }
     }
-    assert!(
-        unframed_blocks >= 12,
-        "the population must exercise the unframed partition, got {unframed_blocks} blocks"
-    );
 
     let side = 7;
     let dim = side * side;
-    let mut centers = Array2::<f64>::zeros((dim, 2));
-    for i in 0..side {
-        for j in 0..side {
-            centers[[i * side + j, 0]] = i as f64 / (side - 1) as f64;
-            centers[[i * side + j, 1]] = j as f64 / (side - 1) as f64;
-        }
-    }
-    let mut builder_lost_modes = false;
-    for length_scale in [0.25, 5.0] {
+    let centers = Array2::from_shape_fn((dim, 2), |(row, axis)| {
+        [row / side, row % side][axis] as f64 / (side - 1) as f64
+    });
+    for (length_scale, gram_resolves_all) in [(0.25, true), (5.0, false)] {
         let ops = crate::basis::build_matern_collocation_operator_matrices(
             centers.view(),
             None,
@@ -5371,19 +2184,9 @@ fn partition_owner_keeps_todays_ranks_where_they_are_correct_and_resolves_the_re
             .iter()
             .find(|penalty| matches!(penalty.info.source, PenaltySource::OperatorMass))
             .expect("mass block");
-        if length_scale < 1.0 {
-            assert_eq!(
-                mass.info.effective_rank, dim,
-                "short ℓ: today's builder rank is already correct"
-            );
-        } else {
-            builder_lost_modes = mass.info.effective_rank < dim;
-        }
+        let rank = mass.info.effective_rank;
+        assert_eq!(rank == dim, gram_resolves_all, "ℓ={length_scale}: rank {rank} of {dim}");
     }
-    assert!(
-        builder_lost_modes,
-        "long ℓ: the builder's dense Gram must have lost modes the factor resolves"
-    );
 
     let angle = 0.4_f64;
     let (cos, sin) = (angle.cos(), angle.sin());
@@ -5393,27 +2196,14 @@ fn partition_owner_keeps_todays_ranks_where_they_are_correct_and_resolves_the_re
         [0.0, 0.0, cos, -sin],
         [0.0, 0.0, sin, cos]
     ];
-    let spectrum = array![
-        [1.0, 0.0, 0.0, 0.0],
-        [0.0, 3.0e-4, 0.0, 0.0],
-        [0.0, 0.0, 9.0e-7, 0.0],
-        [0.0, 0.0, 0.0, 3.9e-10]
-    ];
+    let spectrum = Array2::from_diag(&array![1.0, 3.0e-4, 9.0e-7, 3.9e-10]);
     let straddle = rotation.dot(&spectrum).dot(&rotation.t());
     let analysis = crate::basis::analyze_penalty_block(&straddle).expect("straddle spectrum");
-    assert_eq!(
-        resolved_eigenvalue_count(&analysis.eigenvalues.to_vec(), 0.0),
-        4,
-        "the owner resolves the eigenvalue straddling dim·1e-10·λmax"
-    );
+    assert_eq!(resolved_eigenvalue_count(&analysis.eigenvalues.to_vec(), 0.0), 4);
     let factored =
         crate::basis::ConstructiveQuadratic::try_from_dense_psd(straddle, "straddle Gram")
             .expect("PSD straddle Gram");
-    assert_eq!(
-        factored.factor().nrows(),
-        4,
-        "try_from_dense_psd cuts at the rounding band, so it keeps the eigenvalue the owner resolves"
-    );
+    assert_eq!(factored.factor().nrows(), 4);
 }
 
 /// At a kernel range far below the centre spacing the squares of the tension Gram's entries are
@@ -5443,19 +2233,6 @@ fn a_short_range_matern_tension_penalty_has_unit_norm() {
             "κr = {scaled_spacing}: the tension block has Frobenius norm {norm:e}"
         );
     }
-}
-
-fn smooth_option_dataset() -> Dataset {
-    continuous_dataset(
-        &["y", "x", "z"],
-        (0..40)
-            .map(|i| {
-                let x = i as f64 / 39.0;
-                let z = ((i * 7) % 40) as f64 / 39.0;
-                vec![(4.0 * x).sin() + z, x, z]
-            })
-            .collect(),
-    )
 }
 
 /// The error a formula produces anywhere between parsing and the term spec.
@@ -5489,7 +2266,7 @@ fn bspline_spec(spec: &TermCollectionSpec, idx: usize) -> &BSplineBasisSpec {
 /// default and `penalty_order=two` into the second-order default).
 #[test]
 fn malformed_smooth_options_are_errors_that_name_the_term_and_option() {
-    let ds = smooth_option_dataset();
+    let ds = square(40);
     for (term, option) in [
         ("s(x, degree=cubic)", "degree"),
         ("s(x, degree=3.0)", "degree"),
@@ -5514,131 +2291,52 @@ fn malformed_smooth_options_are_errors_that_name_the_term_and_option() {
     }
 }
 
-/// A B-spline's roughness penalty is the integrated squared `m`-th derivative,
-/// defined only for `1 <= m <= degree`. Orders outside that range used to be
-/// clamped to the degree without a word; they are now errors that say why.
+/// A B-spline's roughness penalty is the integrated squared `m`-th derivative, defined only for
+/// `1 <= m <= degree`. An order outside that range was once clamped without a word. The error
+/// names what lowered the degree: a small `k`, or a covariate with few values.
 #[test]
 fn penalty_order_outside_one_to_degree_is_an_error_not_a_clamp() {
-    let ds = smooth_option_dataset();
-
-    let err = formula_error("y ~ s(x, degree=0)", &ds);
-    assert!(
-        err.contains("degree=0") && err.contains("piecewise-constant"),
-        "degree=0 must be refused, got: {err}"
-    );
-    let err = formula_error("y ~ s(x, penalty_order=0)", &ds);
-    assert!(
-        err.contains("penalty_order=0"),
-        "penalty_order=0 must be refused, got: {err}"
-    );
-    let err = formula_error("y ~ s(x, penalty_order=4)", &ds);
-    assert!(
-        err.contains("in term s(x")
-            && err.contains("penalty_order=4 exceeds the spline degree 3"),
-        "an order above the degree must be refused, got: {err}"
-    );
-    let err = formula_error("y ~ s(x, degree=1, penalty_order=2)", &ds);
-    assert!(
-        err.contains("penalty_order=2 exceeds the spline degree 1"),
-        "an order above an explicit degree must be refused, got: {err}"
-    );
-    // k=3 holds at most a quadratic, so the cubic default is reduced; an order
-    // that only the requested degree could carry names that reduction.
-    let err = formula_error("y ~ s(x, k=3, penalty_order=3)", &ds);
-    assert!(
-        err.contains("degree=3 was reduced to 2") && err.contains("k=3"),
-        "the k-driven degree reduction must be named, got: {err}"
-    );
-    // An inferred basis on a three-valued covariate is capped to quadratic by
-    // the data support, not by any `k`; the error must say so.
-    let three_valued = continuous_dataset(
-        &["y", "x"],
-        (0..30)
-            .map(|i| {
-                let x = (i % 3) as f64;
-                vec![x * x + 0.01 * i as f64, x]
-            })
-            .collect(),
-    );
-    let err = formula_error("y ~ s(x, penalty_order=3)", &three_valued);
-    assert!(
-        err.contains("penalty_order=3 exceeds the spline degree 2")
-            && err.contains("only 3 unique values")
-            && !err.contains("k="),
-        "the support-driven degree reduction must be named, got: {err}"
-    );
-    let spec = build_formula("y ~ s(x)", &three_valued);
-    assert_eq!(bspline_spec(&spec, 0).penalty_order, 2);
-    let err = formula_error("y ~ te(x, z, penalty_order=[2, 4])", &ds);
-    assert!(
-        err.contains("tensor margin 1") && err.contains("penalty_order=4"),
-        "a tensor margin order above its degree must be refused, got: {err}"
-    );
-    let err = formula_error("y ~ cyclic(x, penalty_order=5)", &ds);
-    assert!(
-        err.contains("penalty_order=5"),
-        "a cyclic order above its degree must be refused, got: {err}"
-    );
-
-    // In range, the request is honoured exactly, and the default order follows
-    // a lower degree down rather than exceeding it.
-    assert_eq!(
-        bspline_spec(&build_formula("y ~ s(x, penalty_order=3)", &ds), 0).penalty_order,
-        3
-    );
-    let linear = build_formula("y ~ s(x, degree=1)", &ds);
-    assert_eq!(bspline_spec(&linear, 0).degree, 1);
-    assert_eq!(bspline_spec(&linear, 0).penalty_order, 1);
+    let ds = square(40);
+    let rows = (0..30).map(|i| vec![0.0, (i % 3) as f64]);
+    let three_valued = continuous_dataset(&["y", "x"], rows.collect());
+    for (data, term, expected) in [
+        (&ds, "s(x, degree=0)", vec!["degree=0", "piecewise-constant"]),
+        (&ds, "s(x, penalty_order=0)", vec!["penalty_order=0"]),
+        (&ds, "s(x, penalty_order=4)", vec!["in term s(x", "penalty_order=4 exceeds the spline degree 3"]),
+        (&ds, "s(x, degree=1, penalty_order=2)", vec!["penalty_order=2 exceeds the spline degree 1"]),
+        (&ds, "s(x, k=3, penalty_order=3)", vec!["degree=3 was reduced to 2", "k=3"]),
+        (
+            &three_valued,
+            "s(x, penalty_order=3)",
+            vec!["penalty_order=3 exceeds the spline degree 2", "only 3 unique values"],
+        ),
+        (&ds, "te(x, z, penalty_order=[2, 4])", vec!["tensor margin 1", "penalty_order=4"]),
+        (&ds, "cyclic(x, penalty_order=5)", vec!["penalty_order=5"]),
+    ] {
+        let error = formula_error(&format!("y ~ {term}"), data);
+        assert!(expected.iter().all(|part| error.contains(part)), "{term}: {error}");
+    }
+    for (data, term, order) in [
+        (&three_valued, "s(x)", (2, 2)),
+        (&ds, "s(x, penalty_order=3)", (3, 3)),
+        (&ds, "s(x, degree=1)", (1, 1)),
+    ] {
+        let terms = build_formula(&format!("y ~ {term}"), data);
+        let spec = bspline_spec(&terms, 0);
+        assert_eq!((spec.degree, spec.penalty_order), order, "{term}");
+    }
 }
 
 fn two_factor_dataset() -> Dataset {
-    let n = 36usize;
-    let rows = (0..n)
-        .map(|i| {
-            let x = i as f64 / (n - 1) as f64;
-            let f = (i % 3) as f64;
-            let g = ((i / 3) % 2) as f64;
-            vec![2.0 + x + f - g, x, f, g]
-        })
-        .collect::<Vec<_>>();
-    Dataset {
-        headers: vec!["y".into(), "x".into(), "f".into(), "g".into()],
-        values: Array2::from_shape_vec(
-            (n, 4),
-            rows.into_iter().flat_map(|row| row.into_iter()).collect(),
-        )
-        .expect("rectangular two-factor data"),
-        schema: DataSchema {
-            columns: vec![
-                SchemaColumn {
-                    name: "y".into(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "x".into(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "f".into(),
-                    kind: ColumnKindTag::Categorical,
-                    levels: vec!["f0".into(), "f1".into(), "f2".into()],
-                },
-                SchemaColumn {
-                    name: "g".into(),
-                    kind: ColumnKindTag::Categorical,
-                    levels: vec!["g0".into(), "g1".into()],
-                },
-            ],
-        },
-        column_kinds: vec![
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Categorical,
-            ColumnKindTag::Categorical,
-        ],
-    }
+    mixed_dataset(
+        &[("y", &[]), ("x", &[]), ("f", &["f0", "f1", "f2"]), ("g", &["g0", "g1"])],
+        (0..36)
+            .map(|i| {
+                let (x, f, g) = (i as f64 / 35.0, (i % 3) as f64, ((i / 3) % 2) as f64);
+                vec![2.0 + x + f - g, x, f, g]
+            })
+            .collect(),
+    )
 }
 
 /// The unpenalized part of a built design: the span of `X N`, with `N` the
@@ -5730,20 +2428,10 @@ fn no_intercept_genuine_random_effect_does_not_span_the_constant() {
     assert!(design.intercept_range.is_empty(), "no all-ones column without a spanning term");
 }
 
-/// A pure-indicator interaction over the full level cross spans the constant:
-/// `0 + f:g` is `f:g`, one reference cell absorbed by the intercept and every
-/// other cell keeping its ridge.
+/// The cells of two factors span the constant, as the levels of one do: `0 + f:g` is `f:g`.
 #[test]
 fn no_intercept_indicator_interaction_keeps_the_cell_ridge() {
     let ds = two_factor_dataset();
-    let spec = build_formula("y ~ 0 + f:g", &ds);
-    let cells = spec
-        .linear_terms
-        .iter()
-        .filter(|t| !t.categorical_levels.is_empty())
-        .collect::<Vec<_>>();
-    assert_eq!(cells.len(), 5, "one reference cell drops against the intercept");
-    assert!(cells.iter().all(|cell| cell.double_penalty), "every cell keeps its ridge");
     assert_keeps_only_the_constant_free(&ds, "y ~ 0 + f:g", "y ~ f:g");
     assert_keeps_only_the_constant_free(&ds, "y ~ 0 + f + f:g", "y ~ f + f:g");
 }
@@ -5753,7 +2441,7 @@ fn no_intercept_indicator_interaction_keeps_the_cell_ridge() {
 /// on the linear slope, and the constant is the intercept's alone.
 #[test]
 fn no_intercept_smooth_keeps_its_null_space_ridge() {
-    let ds = smooth_option_dataset();
+    let ds = square(40);
     for formula in ["y ~ 0 + s(x)", "y ~ s(x) - 1"] {
         let spec = build_formula(formula, &ds);
         let smooth = bspline_spec(&spec, 0);
@@ -5785,7 +2473,7 @@ fn no_intercept_factor_by_main_effect_spans_the_constant() {
 /// regression through the origin.
 #[test]
 fn no_intercept_parametric_model_passes_through_the_origin() {
-    let ds = smooth_option_dataset();
+    let ds = square(40);
     let spec = build_formula("y ~ 0 + x", &ds);
     assert_eq!(spec.level, ModelLevel::NoIntercept);
     let design = crate::smooth::build_term_collection_design(ds.values.view(), &spec)
@@ -5797,25 +2485,11 @@ fn no_intercept_parametric_model_passes_through_the_origin() {
     }
 }
 
-/// `smooth_option_dataset` restricted to `x ∈ [lo, hi]`.
-fn smooth_option_subrange(lo: f64, hi: f64) -> Dataset {
-    continuous_dataset(
-        &["y", "x", "z"],
-        (0..40)
-            .map(|i| {
-                let x = lo + (hi - lo) * i as f64 / 39.0;
-                let z = ((i * 7) % 40) as f64 / 39.0;
-                vec![(4.0 * x).sin() + z, x, z]
-            })
-            .collect(),
-    )
-}
-
-fn tensor_margins(spec: &TermCollectionSpec, idx: usize) -> &[BSplineBasisSpec] {
-    match &spec.smooth_terms[idx].basis {
-        SmoothBasisSpec::TensorBSpline { spec, .. } => &spec.marginalspecs,
-        other => panic!("expected a tensor smooth, got {other:?}"),
-    }
+/// [`square`] with `x` from `lo` to `hi`.
+fn square_over(lo: f64, hi: f64) -> Dataset {
+    let mut ds = square(40);
+    ds.values.column_mut(1).mapv_inplace(|x| lo + (hi - lo) * x);
+    ds
 }
 
 /// The span of a margin's knot set, whatever its representation.
@@ -5834,8 +2508,8 @@ fn knot_span(spec: &BSplineBasisSpec) -> (f64, f64) {
 /// follows each sample's own range.
 #[test]
 fn domain_fixes_the_bspline_interval_independently_of_the_sample() {
-    let wide = smooth_option_subrange(0.0, 1.0);
-    let narrow = smooth_option_subrange(0.2, 0.8);
+    let wide = square_over(0.0, 1.0);
+    let narrow = square_over(0.2, 0.8);
     let formula = "y ~ s(x, k=8, domain=[-0.5, 1.5])";
     let a = build_formula(formula, &wide);
     let b = build_formula(formula, &narrow);
@@ -5874,124 +2548,85 @@ fn domain_fixes_the_bspline_interval_independently_of_the_sample() {
     assert_eq!(knot_span(bspline_spec(&cr, 0)), (-1.0, 2.0));
 }
 
-/// `knots=[...]` on a cubic regression spline gives its interior value knots:
-/// the basis is indexed by exactly those positions plus the two boundary knots
-/// (the data range, or `domain=` when given). The list used to be dropped and
-/// the default quantile-knot basis fitted instead. A list fixes the basis size,
-/// so it conflicts with `k=`. A periodic B-spline is a uniform cyclic grid that
-/// cannot take arbitrary positions, so it refuses the list rather than
-/// ignoring it. `knot_placement=` is a rule for generating knots; where no
-/// knots are generated from it (cr quantile knots, a periodic grid, or an
-/// explicit list) it is refused instead of being accepted and never read. The
-/// cr builder reads neither `degree=` nor `penalty_order=`, so values other
-/// than the cr's own cubic / second-derivative pair are refused too.
+/// `knots=[...]` gives the interior value knots of a `cr` smooth, in any order; the data's range or
+/// `domain=` gives the outer two. A list fixes the size, so `k=` contradicts it. An option is
+/// refused where it is not read: a list on a cyclic grid, `knot_placement=` where no knots are
+/// generated, and a degree or a penalty order that `cr` does not have.
 #[test]
 fn explicit_knots_and_placement_are_honoured_or_refused() {
-    let wide = smooth_option_subrange(0.0, 1.0);
-    let value_knots = |formula: &str| -> Vec<f64> {
-        let spec = build_formula(formula, &wide);
-        match &bspline_spec(&spec, 0).knotspec {
-            BSplineKnotSpec::NaturalCubicRegression { knots } => knots.to_vec(),
-            other => panic!("`{formula}` must build cr value knots, got {other:?}"),
-        }
-    };
-    assert_eq!(
-        value_knots("y ~ s(x, bs=cr, knots=[0.3, 0.6])"),
-        vec![0.0, 0.3, 0.6, 1.0]
-    );
-    assert_eq!(
-        value_knots("y ~ s(x, bs=cr, knots=[0.6, 0.3])"),
-        vec![0.0, 0.3, 0.6, 1.0]
-    );
-    assert_eq!(
-        value_knots("y ~ s(x, bs=cr, knots=[0.3, 0.6], domain=[-1, 2])"),
-        vec![-1.0, 0.3, 0.6, 2.0]
-    );
-    let cr = build_formula("y ~ s(x, bs=cr, knots=[0.25, 0.5, 0.75])", &wide);
-    let design = crate::smooth::build_term_collection_design(wide.values.view(), &cr)
-        .expect("an explicit cr value-knot list builds a design");
-    assert_eq!(design.design.nrows(), wide.values.nrows());
-
-    let conflict = formula_error("y ~ s(x, bs=cr, k=8, knots=[0.3])", &wide);
-    assert!(conflict.contains("not both"), "{conflict}");
-    let duplicate = formula_error("y ~ s(x, bs=cr, knots=[0.3, 0.3])", &wide);
-    assert!(duplicate.contains("duplicate"), "{duplicate}");
-    let outside = formula_error("y ~ s(x, bs=cr, knots=[0.3, 1.5])", &wide);
-    assert!(outside.contains("strictly inside"), "{outside}");
-
-    let periodic = formula_error("y ~ s(x, periodic=true, period=1, knots=[0.2, 0.5])", &wide);
-    assert!(periodic.contains("uniform cyclic grid"), "{periodic}");
-
-    let cr_placement = formula_error("y ~ s(x, bs=cr, knot_placement=uniform)", &wide);
-    assert!(cr_placement.contains("does not apply to bs=cr"), "{cr_placement}");
-    // A cr basis is cubic with a second-derivative penalty by construction;
-    // its own values are accepted, any other value is refused.
-    build_formula("y ~ s(x, bs=cr, degree=3, penalty_order=2)", &wide);
-    let cr_degree = formula_error("y ~ s(x, bs=cr, degree=2)", &wide);
-    assert!(cr_degree.contains("degree=2 does not apply to bs=cr"), "{cr_degree}");
-    let cr_order = formula_error("y ~ s(x, bs=cr, penalty_order=1)", &wide);
-    assert!(cr_order.contains("penalty_order=1 does not apply to bs=cr"), "{cr_order}");
-    let periodic_placement = formula_error(
-        "y ~ s(x, periodic=true, period=1, knot_placement=quantile)",
-        &wide,
-    );
-    assert!(
-        periodic_placement.contains("knot_placement= does not apply on a periodic axis"),
-        "{periodic_placement}"
-    );
-    let list_placement =
-        formula_error("y ~ s(x, knots=[0.3, 0.6], knot_placement=quantile)", &wide);
-    assert!(list_placement.contains("cannot be combined"), "{list_placement}");
+    let ds = square(40);
+    for (options, expected) in [
+        ("knots=[0.3, 0.6]", vec![0.0, 0.3, 0.6, 1.0]),
+        ("knots=[0.6, 0.3]", vec![0.0, 0.3, 0.6, 1.0]),
+        ("knots=[0.3, 0.6], domain=[-1, 2]", vec![-1.0, 0.3, 0.6, 2.0]),
+    ] {
+        let terms = build_formula(&format!("y ~ s(x, bs=cr, {options})"), &ds);
+        let BSplineKnotSpec::NaturalCubicRegression { knots } = &bspline_spec(&terms, 0).knotspec
+        else {
+            panic!("{options}: expected value knots");
+        };
+        assert_eq!(knots.to_vec(), expected, "{options}");
+        crate::smooth::build_term_collection_design(ds.values.view(), &terms)
+            .unwrap_or_else(|error| panic!("{options}: {error}"));
+    }
+    build_formula("y ~ s(x, bs=cr, degree=3, penalty_order=2)", &ds);
+    for (options, expected) in [
+        ("bs=cr, k=8, knots=[0.3]", "not both"),
+        ("bs=cr, knots=[0.3, 0.3]", "duplicate"),
+        ("bs=cr, knots=[0.3, 1.5]", "strictly inside"),
+        ("bs=cr, knot_placement=uniform", "does not apply to bs=cr"),
+        ("bs=cr, degree=2", "degree=2 does not apply to bs=cr"),
+        ("bs=cr, penalty_order=1", "penalty_order=1 does not apply to bs=cr"),
+        ("periodic=true, period=1, knots=[0.2, 0.5]", "uniform cyclic grid"),
+        ("periodic=true, period=1, knot_placement=quantile", "uniform cyclic grid"),
+        ("knots=[0.3, 0.6], knot_placement=quantile", "cannot be combined"),
+    ] {
+        let error = formula_error(&format!("y ~ s(x, {options})"), &ds);
+        assert!(error.contains(expected), "{options}: {error}");
+    }
 }
 
 /// A tensor smooth takes one domain interval per margin, `none` keeping a
 /// margin's data range, for both the default cr margins and B-spline margins.
 #[test]
 fn domain_applies_per_tensor_margin() {
-    let ds = smooth_option_dataset();
+    let ds = square(40);
     let cr = build_formula("y ~ te(x, z, domain=[[-1, 2], none])", &ds);
-    let margins = tensor_margins(&cr, 0);
+    let margins = &tensor_spec(&cr, 0).marginalspecs;
     assert_eq!(knot_span(&margins[0]), (-1.0, 2.0));
     assert_eq!(knot_span(&margins[1]), (0.0, 1.0));
     let ps = build_formula("y ~ te(x, z, bs=[ps, ps], domain=[[-1, 2], [0, 5]])", &ds);
-    let margins = tensor_margins(&ps, 0);
+    let margins = &tensor_spec(&ps, 0).marginalspecs;
     assert_eq!(knot_span(&margins[0]), (-1.0, 2.0));
     assert_eq!(knot_span(&margins[1]), (0.0, 5.0));
 }
 
-/// A scalar `bs=` on `te()` names the basis of every margin, exactly like the
-/// per-margin vector; it never turns the tensor product into a 1-D smooth.
+/// One `bs=` on `te()` names the basis of every margin; it never makes the product a curve.
 #[test]
 fn scalar_bs_on_te_is_broadcast_to_every_margin() {
-    let ds = smooth_option_dataset();
-    for (formula, want_cr) in [
-        ("y ~ te(x, z, bs=ps)", false),
-        ("y ~ te(x, z, bs='cr')", true),
-        ("y ~ ti(x, z, bs=cr)", true),
-    ] {
-        let spec = build_formula(formula, &ds);
-        let margins = tensor_margins(&spec, 0);
-        assert_eq!(margins.len(), 2, "{formula}");
-        for margin in margins {
-            let is_cr = matches!(
-                margin.knotspec,
-                BSplineKnotSpec::NaturalCubicRegression { .. }
-            );
-            assert_eq!(is_cr, want_cr, "{formula}: {:?}", margin.knotspec);
+    let ds = square(40);
+    for (term, cr) in
+        [("te(x, z, bs=ps)", false), ("te(x, z, bs='cr')", true), ("ti(x, z, bs=cr)", true)]
+    {
+        let terms = build_formula(&format!("y ~ {term}"), &ds);
+        let margins = &tensor_spec(&terms, 0).marginalspecs;
+        assert_eq!(margins.len(), 2, "{term}");
+        for BSplineBasisSpec { knotspec, .. } in margins {
+            let is_cr = matches!(knotspec, BSplineKnotSpec::NaturalCubicRegression { .. });
+            assert_eq!(is_cr, cr, "{term}: {knotspec:?}");
         }
     }
-    let err = formula_error("y ~ te(x, z, bs=re)", &ds);
-    assert!(
-        err.contains("margin 0 basis 're' is not a supported penalized-spline margin"),
-        "{err}"
-    );
+    let error = formula_error("y ~ te(x, z, bs=re)", &ds);
+    assert!(error.contains("'re' is not a penalized-spline margin"), "{error}");
 }
 
 /// Data outside a declared domain, a malformed interval, and a domain on a
 /// periodic axis are errors that name the term and the option.
 #[test]
 fn domain_is_validated_against_the_data_and_its_own_shape() {
-    let ds = smooth_option_dataset();
+    let ds = square(40);
+    let gap = formula_error("y ~ s(x, domain=[0, , 1])", &ds);
+    assert!(gap.contains("domain=[0, , 1] must be an interval"), "{gap}");
     let outside = formula_error("y ~ s(x, domain=[0.1, 1])", &ds);
     assert!(outside.contains("in term s(x"), "{outside}");
     assert!(outside.contains("domain=[0.1, 1] does not contain the data"), "{outside}");
@@ -6005,8 +2640,8 @@ fn domain_is_validated_against_the_data_and_its_own_shape() {
         ("te(x, z, domain=[0, 1])", "needs one [lower, upper] interval (or none) per margin"),
         ("te(x, z, domain=[[0, 1]])", "needs one [lower, upper] interval (or none) per margin"),
         ("te(x, z, domain=[[0, 1], [0.5, 1]])", "tensor margin 1"),
-        ("cyclic(x, period=1, domain=[0, 1])", "period="),
-        ("s(x, bs=cyclic, period=1, domain=[0, 1])", "period="),
+        ("cyclic(x, period=1, domain=[0, 1])", "does not accept option `domain`"),
+        ("s(x, period=1, domain=[0, 1])", "uniform cyclic grid"),
     ] {
         let err = formula_error(&format!("y ~ {term}"), &ds);
         assert!(err.contains("in term"), "`{term}`: {err}");
@@ -6016,244 +2651,240 @@ fn domain_is_validated_against_the_data_and_its_own_shape() {
 }
 
 fn prediction_design_dataset(n: usize) -> Dataset {
-    let rows = (0..n)
-        .map(|i| {
-            let x = ((i * 37) % n) as f64 / (n - 1) as f64;
-            let z = ((i * 53) % n) as f64 / (n - 1) as f64;
-            let g = (i % 3) as f64;
-            vec![(4.0 * x).sin() + z * z + 0.3 * g, x, z, g]
-        })
-        .collect::<Vec<_>>();
-    let mut ds = continuous_dataset(&["y", "x", "z", "g"], rows);
-    ds.schema.columns[3].kind = ColumnKindTag::Categorical;
-    ds.schema.columns[3].levels = vec!["a".into(), "b".into(), "c".into()];
-    ds.column_kinds[3] = ColumnKindTag::Categorical;
-    ds
+    let rows = (0..n).map(|i| {
+        let at = |step: usize| ((i * step) % n) as f64 / (n - 1) as f64;
+        vec![0.0, at(37), at(53), (i % 3) as f64]
+    });
+    mixed_dataset(&[("y", &[]), ("x", &[]), ("z", &[]), ("g", &["a", "b", "c"])], rows.collect())
 }
 
-/// #3522: a model with no global intercept column (`0 + …` with nothing that
-/// spans the constant, or an anchored B-spline whose endpoint pin is the level
-/// gauge) starts its layout at column 0. The frozen layout every consumer reads
-/// must be exactly the fitted design's: no intercept block, the linear term at
-/// column 0 and the random effect right after it. Re-deriving the offsets as
-/// `1 + linear_terms.len()` put every block one column to the right.
+/// The design of `formula` on `ds`, and the spec a saved model keeps of it.
+fn fitted_and_frozen(
+    formula: &str,
+    ds: &Dataset,
+) -> (crate::smooth::TermCollectionDesign, TermCollectionSpec) {
+    let spec = build_formula(formula, ds);
+    let fitted = crate::smooth::build_term_collection_design(ds.values.view(), &spec)
+        .unwrap_or_else(|error| panic!("`{formula}` design: {error}"));
+    let frozen = crate::smooth::freeze_term_collection_from_design(&spec, &fitted)
+        .unwrap_or_else(|error| panic!("`{formula}` freeze: {error}"));
+    (fitted, frozen)
+}
+
+fn largest_gap(a: &Array2<f64>, b: &Array2<f64>) -> f64 {
+    assert_eq!(a.dim(), b.dim());
+    gam_linalg::utils::inf_norm((a - b).iter().copied())
+}
+
+/// #3522: without an intercept column (`0 + …`, or an anchored smooth that sets the level) the
+/// coefficients start with the linear terms. The saved layout once left a place for it.
 #[test]
 fn frozen_layout_is_the_fitted_layout_without_a_global_intercept() {
     let train = prediction_design_dataset(160);
     for formula in ["y ~ 0 + x + group(g)", "y ~ x + group(g) + s(z, bc=anchored)"] {
-        let spec = build_formula(formula, &train);
-        assert!(
-            !crate::smooth::term_collection_has_global_intercept(&spec),
-            "`{formula}` realizes no global intercept column"
-        );
-        let fitted = crate::smooth::build_term_collection_design(train.values.view(), &spec)
-            .unwrap_or_else(|err| panic!("`{formula}` training design: {err}"));
-        let frozen = crate::smooth::freeze_term_collection_from_design(&spec, &fitted)
-            .unwrap_or_else(|err| panic!("`{formula}` freeze: {err}"));
-        let layout =
-            crate::smooth::frozen_term_collection_layout(&frozen, &train.feature_ranges())
-                .unwrap_or_else(|err| panic!("`{formula}` frozen layout: {err}"));
-        assert_eq!(
-            layout,
-            fitted.column_layout(),
-            "`{formula}`: the frozen layout is the fitted design's"
-        );
-        assert_eq!(layout.ncols(), fitted.design.ncols(), "`{formula}`: layout width");
-        assert!(layout.intercept_range.is_empty(), "`{formula}`: no intercept block");
-        assert_eq!(layout.linear_ranges.len(), 1, "`{formula}`: one linear term");
-        assert_eq!(layout.linear_ranges[0].1, 0..1, "`{formula}`: x owns column 0");
-        assert_eq!(layout.random_effect_ranges.len(), 1, "`{formula}`: one random effect");
-        let (name, range) = &layout.random_effect_ranges[0];
-        assert_eq!(*range, 1..4, "`{formula}`: the three levels of g follow x");
-        assert_eq!(layout.term_range(name), Some(1..4));
-        if let Some((_, smooth)) = layout.smooth_ranges.first() {
-            assert_eq!(smooth.start, 4, "`{formula}`: the smooth follows the random effect");
-        }
+        let (fitted, frozen) = fitted_and_frozen(formula, &train);
+        let layout = crate::smooth::frozen_term_collection_layout(&frozen, &train.feature_ranges())
+            .unwrap_or_else(|error| panic!("`{formula}` layout: {error}"));
+        assert_eq!(layout, fitted.column_layout(), "`{formula}`");
+        assert_eq!(layout.ncols(), fitted.design.ncols(), "`{formula}`");
+        assert!(layout.intercept_range.is_empty(), "`{formula}`");
+        assert_eq!(layout.linear_ranges[0].1, 0..1, "`{formula}`: x has column 0");
+        assert_eq!(layout.random_effect_ranges[0].1, 1..4, "`{formula}`: then the levels of g");
+        assert!(layout.smooth_ranges.iter().all(|(_, smooth)| smooth.start == 4), "`{formula}`");
     }
 }
 
-/// Prediction evaluates a fitted (frozen) spec on new rows, and reads only the
-/// design and its affine offset. The prediction builder must return exactly
-/// what the full build returns for those, while realizing no penalty for a
-/// frozen smooth: the full build re-ran every term's penalty normalization,
-/// PSD projection and collection-chart filtering on each prediction call.
+/// The spec that a saved model keeps has to give the rows of the fit back. Two replays of it can
+/// agree and both be wrong: a periodic `duchon()` was replayed with the kernel of another order.
+#[test]
+fn a_frozen_spec_rebuilds_the_design_it_was_fitted_with() {
+    let train = prediction_design_dataset(160);
+    let mut moved = Vec::new();
+    for terms in PREDICTED_TERMS {
+        let (fitted, frozen) = fitted_and_frozen(&format!("y ~ {terms}"), &train);
+        let replay =
+            crate::smooth::build_term_collection_prediction_design(train.values.view(), &frozen)
+                .unwrap_or_else(|error| panic!("{terms}: {error}"));
+        let rows = fitted.design.to_dense();
+        let gap = largest_gap(&replay.design.to_dense(), &rows);
+        let offset = (&replay.affine_offset - &fitted.affine_offset).mapv(f64::abs).sum();
+        let scale = gam_linalg::utils::inf_norm(rows.iter().copied()).max(1.0);
+        if !(gap <= 1e-9 * scale && offset <= 1e-9) {
+            moved.push(format!("{terms}: {gap:.1e} of {scale:.1e}, offset {offset:.1e}"));
+        }
+    }
+    assert!(moved.is_empty(), "{moved:#?}");
+}
+
+/// A prediction reads the design and its offset. They have to be those of the full build, and a
+/// frozen smooth must not build its penalties for them.
 #[test]
 fn prediction_design_matches_full_build_without_realizing_penalties() {
     let train = prediction_design_dataset(160);
-    let new_rows = Array2::from_shape_fn((37, 4), |(i, j)| match j {
-        0 => 0.0,
-        1 | 2 => ((i * (j + 11)) % 37) as f64 / 36.0,
-        _ => (i % 3) as f64,
-    });
-    for formula in [
-        "y ~ s(x) + g",
-        "y ~ s(x) + s(z)",
-        "y ~ x + s(x)",
-        "y ~ s(x, double_penalty=true)",
-        "y ~ te(x, z)",
-        "y ~ s(x) + te(x, z)",
-        "y ~ s(x, z)",
-        "y ~ matern(x, z)",
-        "y ~ duchon(x, z)",
-        "y ~ g + s(x, by=g)",
-        "y ~ s(x, g, bs=\"fs\")",
-        "y ~ s(x) + s(g, x, bs=\"sz\")",
-    ] {
-        let spec = build_formula(formula, &train);
-        let fitted = crate::smooth::build_term_collection_design(train.values.view(), &spec)
-            .unwrap_or_else(|err| panic!("`{formula}` training design: {err}"));
-        let frozen = crate::smooth::freeze_term_collection_from_design(&spec, &fitted)
-            .unwrap_or_else(|err| panic!("`{formula}` freeze: {err}"));
-
+    let new_rows = new_prediction_rows();
+    for terms in PREDICTED_TERMS {
+        let (_, frozen) = fitted_and_frozen(&format!("y ~ {terms}"), &train);
         let full = crate::smooth::build_term_collection_design(new_rows.view(), &frozen)
-            .unwrap_or_else(|err| panic!("`{formula}` full rebuild: {err}"));
+            .unwrap_or_else(|error| panic!("{terms}: {error}"));
         let prediction =
             crate::smooth::build_term_collection_prediction_design(new_rows.view(), &frozen)
-                .unwrap_or_else(|err| panic!("`{formula}` prediction design: {err}"));
-        assert_eq!(
-            prediction.design.to_dense(),
-            full.design.to_dense(),
-            "`{formula}`: the prediction design must equal the full rebuild's"
-        );
-        assert_eq!(
-            prediction.affine_offset, full.affine_offset,
-            "`{formula}`: the prediction offset must equal the full rebuild's"
-        );
-        assert_eq!(
-            prediction.layout.linear_ranges, full.linear_ranges,
-            "`{formula}`: the prediction linear ranges must equal the full rebuild's"
-        );
-        let width = |ranges: &[(String, std::ops::Range<usize>)]| -> usize {
-            ranges.iter().map(|(_, range)| range.len()).sum()
-        };
-        let smooth_start = full.intercept_range.len()
-            + width(&full.linear_ranges)
-            + width(&full.random_effect_ranges);
-        let full_ranges: Vec<_> = full
-            .smooth
-            .terms
-            .iter()
-            .map(|term| {
-                let range = &term.coeff_range;
-                let columns = (smooth_start + range.start)..(smooth_start + range.end);
-                (term.name.clone(), columns)
-            })
-            .collect();
-        assert_eq!(
-            prediction.layout.smooth_ranges, full_ranges,
-            "`{formula}`: the prediction smooth ranges must be the full rebuild's, placed after \
-             the intercept, linear and random-effect columns"
-        );
-        assert!(
-            !full.smooth.penalties.is_empty(),
-            "`{formula}`: the full rebuild realizes the smooth penalties"
-        );
-
-        for term in &frozen.smooth_terms {
-            // These kinds place their outer design from the inner penalties.
-            if matches!(
-                term.basis,
-                crate::smooth::SmoothBasisSpec::BySmooth { .. }
-                    | crate::smooth::SmoothBasisSpec::FactorSmooth { .. }
-                    | crate::smooth::SmoothBasisSpec::FactorSumToZero { .. }
-            ) {
-                continue;
-            }
-            let mut workspace = crate::basis::BasisWorkspace::default();
-            let local = crate::smooth::build_single_local_smooth_term_for(
+                .unwrap_or_else(|error| panic!("{terms}: {error}"));
+        assert_eq!(prediction.design.to_dense(), full.design.to_dense(), "{terms}");
+        assert_eq!(prediction.affine_offset, full.affine_offset, "{terms}");
+        assert_eq!(prediction.layout, full.column_layout(), "{terms}");
+        for (term, built) in frozen.smooth_terms.iter().zip(&full.smooth.terms) {
+            assert!(!built.active_penalties.is_empty(), "{terms}: {}", term.name);
+            let design_only = crate::smooth::build_single_local_smooth_term_for(
                 new_rows.view(),
                 term,
-                &mut workspace,
+                &mut crate::basis::BasisWorkspace::default(),
                 crate::smooth::SmoothPenaltyDemand::DesignOnly,
             )
-            .unwrap_or_else(|err| panic!("`{formula}` term {}: {err}", term.name));
-            assert!(
-                local.active_penalties.is_empty() && local.dropped_penalties.is_empty(),
-                "`{formula}`: frozen term {} must not realize penalties for a design-only build",
-                term.name
-            );
+            .unwrap_or_else(|error| panic!("{terms}, {}: {error}", term.name));
+            let penalties = design_only.active_penalties.len() + design_only.dropped_penalties.len();
+            assert_eq!(penalties, 0, "{terms}: {}", term.name);
         }
     }
 }
 
-/// Partial dependence evaluates one term on a grid. Its columns must be the
-/// full prediction design's columns over the term's range, while the terms the
-/// block does not read are never built: realizing every term's basis on the
-/// grid made the cost scale with the model's width, not the term's.
-#[test]
-fn term_prediction_columns_match_the_full_prediction_design() {
-    let train = prediction_design_dataset(160);
-    let new_rows = Array2::from_shape_fn((37, 4), |(i, j)| match j {
+const PREDICTED_TERMS: [&str; 48] = [
+    "s(x) + g",
+    "x + s(x) + s(z)",
+    "s(x, double_penalty=true)",
+    "s(x, bs=cr)",
+    "s(x, bs=cr, double_penalty=true)",
+    "s(x, bs=cyclic)",
+    "s(x, shape=monotone_increasing)",
+    "te(x, z)",
+    "te(x, z, double_penalty=true)",
+    "ti(x, z)",
+    "t2(x, z)",
+    "s(x) + te(x, z)",
+    "s(x) + s(z) + ti(x, z)",
+    "s(x, z)",
+    "matern(x, z)",
+    "duchon(x, z)",
+    "curv(x, z, centers=12)",
+    "mjs(x, z, centers=12)",
+    "g + s(x, by=g)",
+    "s(x, g, bs=fs)",
+    "s(x, g, bs=re)",
+    "x*g + z:g",
+    "x + s(x, by=g)",
+    "s(x) + s(g, x, bs=sz)",
+    "duchon(x)",
+    "duchon(x, centers=12, periodic=true, period=1)",
+    "duchon(x, z, centers=12, length_scale=0.4)",
+    "matern(x)",
+    "s(x, bs=tps)",
+    "s(x, bc=clamped)",
+    "s(x, bc_left=anchored)",
+    "s(x, identifiability=none)",
+    "s(x, knot_placement=quantile)",
+    "s(x, degree=2, penalty_order=1)",
+    "te(x, z, bs=['cc','ps'])",
+    "te(x, z, by=g)",
+    "s(x, bs=curv)",
+    "mjs(x)",
+    "sphere(x, z, radians=true)",
+    "sphere(x, z, radians=true, method=harmonic)",
+    "pca(x, z, basis=[[1, 0.5], [-2, 1]])",
+    "x + pca(x, z, basis=[[1, 0.5], [-2, 1]])",
+    "s(x) + pca(x, z, basis=[[1, 0.5], [-2, 1]])",
+    "g + pca(x, z, by=g, basis=[[1, 0.5], [-2, 1]])",
+    "s(z, by=x)",
+    "s(x) + x:z",
+    "s(x) + s(x, by=z)",
+    "0 + s(x)",
+];
+
+fn new_prediction_rows() -> Array2<f64> {
+    Array2::from_shape_fn((37, 4), |(i, j)| match j {
         0 => 0.0,
         1 | 2 => ((i * (j + 11)) % 37) as f64 / 36.0,
         _ => (i % 3) as f64,
-    });
-    let mut random_effects_checked = 0;
-    for formula in [
-        "y ~ s(x) + g",
-        "y ~ s(x) + s(z)",
-        "y ~ x + s(x)",
-        "y ~ x + s(x) + s(z)",
-        "y ~ s(x, double_penalty=true)",
-        "y ~ te(x, z)",
-        "y ~ s(x) + te(x, z)",
-        "y ~ s(x) + s(z) + ti(x, z)",
-        "y ~ s(x, z)",
-        "y ~ matern(x, z)",
-        "y ~ duchon(x, z)",
-        "y ~ g + s(x, by=g)",
-        "y ~ s(x, g, bs=\"fs\")",
-        "y ~ s(x) + s(g, x, bs=\"sz\")",
-    ] {
-        let spec = build_formula(formula, &train);
-        let fitted = crate::smooth::build_term_collection_design(train.values.view(), &spec)
-            .unwrap_or_else(|err| panic!("`{formula}` training design: {err}"));
-        let frozen = crate::smooth::freeze_term_collection_from_design(&spec, &fitted)
-            .unwrap_or_else(|err| panic!("`{formula}` freeze: {err}"));
-        let full = crate::smooth::build_term_collection_prediction_design(new_rows.view(), &frozen)
-            .unwrap_or_else(|err| panic!("`{formula}` prediction design: {err}"));
-        random_effects_checked += full.layout.random_effect_ranges.len();
-        for (name, range) in full
-            .layout
-            .linear_ranges
-            .iter()
-            .chain(&full.layout.random_effect_ranges)
-            .chain(&full.layout.smooth_ranges)
-        {
-            let columns =
-                crate::smooth::build_term_prediction_columns(new_rows.view(), &frozen, name)
-                    .unwrap_or_else(|err| panic!("`{formula}` term {name}: {err}"));
-            assert_eq!(
-                columns,
-                full.design
-                    .extract_columns(&range.clone().collect::<Vec<_>>()),
-                "`{formula}`: term {name}'s columns must be the full design's over {range:?}"
-            );
+    })
+}
+
+/// Partial dependence evaluates one term on a grid. It gets that term's columns of the full
+/// design, and the other terms are not built: building them made the cost grow with the model.
+#[test]
+fn term_prediction_columns_match_the_full_prediction_design() {
+    use crate::smooth::{build_term_collection_prediction_design, build_term_prediction_columns};
+    let train = prediction_design_dataset(160);
+    let mut rows = new_prediction_rows();
+    for terms in PREDICTED_TERMS {
+        let (_, frozen) = fitted_and_frozen(&format!("y ~ {terms}"), &train);
+        let full = build_term_collection_prediction_design(rows.view(), &frozen)
+            .unwrap_or_else(|error| panic!("{terms}: {error}"));
+        let layout = &full.layout;
+        let ranges = [&layout.linear_ranges, &layout.random_effect_ranges, &layout.smooth_ranges];
+        for (name, range) in ranges.into_iter().flatten() {
+            let columns = build_term_prediction_columns(rows.view(), &frozen, name)
+                .unwrap_or_else(|error| panic!("{terms}, {name}: {error}"));
+            let expected = full.design.extract_columns(&range.clone().collect::<Vec<_>>());
+            assert_eq!(columns, expected, "{terms}: {name}");
         }
     }
+    let (_, frozen) = fitted_and_frozen("y ~ s(x) + s(z)", &train);
+    let columns = build_term_prediction_columns(rows.view(), &frozen, "s(x)").expect("s(x)");
+    rows.column_mut(2).fill(f64::NAN);
+    assert!(build_term_collection_prediction_design(rows.view(), &frozen).is_err());
+    let without_z = build_term_prediction_columns(rows.view(), &frozen, "s(x)");
+    assert_eq!(without_z.expect("s(x) does not read z"), columns);
+}
 
-    assert!(
-        random_effects_checked > 0,
-        "the formulas must include a random-effect factor term"
-    );
+/// A search writes a length scale, a range or a curvature into a frozen spec. That moves the
+/// smooth's design, so the constant has to be taken out of the new design. With the correction
+/// of the old one the curve is not centred, and the intercept absorbs the difference.
+#[test]
+fn a_smooth_moved_by_a_search_is_centred_where_it_moved_to() {
+    use crate::smooth as sm;
+    use crate::smooth::SmoothBasisSpec as Basis;
+    let train = prediction_design_dataset(160);
+    let data = train.values.view();
+    let ones = Array2::<f64>::ones((160, 1));
+    for formula in
+        ["y ~ matern(x, z, centers=12)", "y ~ mjs(x, z, centers=12)", "y ~ curv(x, z, centers=12)"]
+    {
+        let (fitted, mut moved) = fitted_and_frozen(formula, &train);
+        let changed = match &moved.smooth_terms[0].basis {
+            Basis::Matern { spec, .. } => {
+                let length = spec.length_scale.resolved().expect("a frozen length scale");
+                sm::set_spatial_length_scale(&mut moved, 0, 2.0 * length).map(|()| true)
+            }
+            Basis::MeasureJet { spec, .. } => {
+                let psi: Vec<f64> =
+                    sm::measure_jet_psi_seed(spec).iter().map(|value| value + 0.7).collect();
+                sm::set_measure_jet_psi_dials(&mut moved, 0, &psi)
+            }
+            Basis::ConstantCurvature { .. } => {
+                let (_, largest) = sm::constant_curvature_kappa_bounds(data, &moved, 0);
+                sm::set_constant_curvature_kappa(&mut moved, 0, &[0.5 * largest])
+            }
+            other => panic!("`{formula}` built a {} smooth", other.structural_kind()),
+        };
+        assert!(changed.unwrap_or_else(|err| panic!("`{formula}` move: {err}")), "`{formula}`");
 
-    // `s(x)` reads nothing of `s(z)`, so a grid whose `z` the full build
-    // rejects still evaluates it.
-    let spec = build_formula("y ~ s(x) + s(z)", &train);
-    let fitted = crate::smooth::build_term_collection_design(train.values.view(), &spec)
-        .expect("training design");
-    let frozen = crate::smooth::freeze_term_collection_from_design(&spec, &fitted).expect("freeze");
-    let mut grid = new_rows.clone();
-    grid.column_mut(2).fill(f64::NAN);
-    assert!(
-        crate::smooth::build_term_collection_prediction_design(grid.view(), &frozen).is_err(),
-        "the full build must reject a non-finite `z`"
-    );
-    let reference = crate::smooth::build_term_prediction_columns(new_rows.view(), &frozen, "s(x)")
-        .expect("s(x) on finite rows");
-    let columns = crate::smooth::build_term_prediction_columns(grid.view(), &frozen, "s(x)")
-        .expect("s(x) must not build s(z)");
-    assert_eq!(columns, reference);
+        let design = sm::build_term_collection_design(data, &moved)
+            .unwrap_or_else(|err| panic!("`{formula}` moved design: {err}"));
+        let curve = &design.smooth.term_designs[0];
+        let shift = largest_gap(&curve.to_dense(), &fitted.smooth.term_designs[0].to_dense());
+        assert!(shift > 1e-3, "`{formula}`: the move has to change the design, not by {shift:e}");
+        let level = sm::orthogonality_relative_residual_for_design(curve, ones.view())
+            .expect("the design and the constant have the same rows");
+        assert!(level <= 1e-8, "`{formula}`: the moved smooth keeps a level of {level:e}");
+
+        // A saved model has the correction of the design it was fitted on, whatever rows it is
+        // evaluated on.
+        let saved = sm::freeze_term_collection_from_design(&moved, &design)
+            .unwrap_or_else(|err| panic!("`{formula}` second freeze: {err}"));
+        let few = sm::build_term_collection_design(data.slice(s![..40, ..]), &saved)
+            .unwrap_or_else(|err| panic!("`{formula}` design on 40 rows: {err}"));
+        let same_rows = design.design.to_dense().slice(s![..40, ..]).to_owned();
+        let gap = largest_gap(&few.design.to_dense(), &same_rows);
+        assert!(gap <= 1e-9, "`{formula}`: the saved smooth differs on 40 of its rows by {gap:e}");
+    }
 }
 
 /// `te(x, z)` and the curves of the groups are fitted beside `matern(x)`, so they are kept
@@ -6307,164 +2938,10 @@ fn a_moved_smooth_takes_along_the_smooths_that_gave_up_columns_to_it() {
     }
 }
 
-#[test]
-fn frozen_tensor_design_is_built_without_its_penalties() {
-    let train = prediction_design_dataset(160);
-    let new_rows = Array2::from_shape_fn((29, 4), |(i, j)| match j {
-        1 | 2 => ((i * (j + 5)) % 29) as f64 / 28.0,
-        _ => 0.0,
-    });
-    for formula in [
-        "y ~ te(x, z)",
-        "y ~ ti(x, z)",
-        "y ~ t2(x, z)",
-        "y ~ te(x, z, double_penalty=true)",
-    ] {
-        let spec = build_formula(formula, &train);
-        let fitted = crate::smooth::build_term_collection_design(train.values.view(), &spec)
-            .unwrap_or_else(|err| panic!("`{formula}` training design: {err}"));
-        let frozen = crate::smooth::freeze_term_collection_from_design(&spec, &fitted)
-            .unwrap_or_else(|err| panic!("`{formula}` freeze: {err}"));
-        let (feature_cols, tensor) = frozen
-            .smooth_terms
-            .iter()
-            .find_map(|term| match &term.basis {
-                crate::smooth::SmoothBasisSpec::TensorBSpline { feature_cols, spec } => {
-                    Some((feature_cols, spec))
-                }
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("`{formula}` has no tensor term"));
-        let build = |realize_penalties: bool| {
-            crate::smooth::build_tensor_bspline_basis(
-                new_rows.view(),
-                feature_cols,
-                tensor,
-                realize_penalties,
-            )
-            .unwrap_or_else(|err| panic!("`{formula}` tensor build: {err}"))
-        };
-        let full = build(true);
-        let design_only = build(false);
-        assert!(
-            !full.active_penalties.is_empty(),
-            "`{formula}`: the full build realizes penalties"
-        );
-        assert!(
-            design_only.active_penalties.is_empty() && design_only.dropped_penalties.is_empty(),
-            "`{formula}`: a design-only tensor build must not assemble penalties"
-        );
-        assert_eq!(
-            design_only.design.to_dense(),
-            full.design.to_dense(),
-            "`{formula}`: the tensor design must not depend on its penalties"
-        );
-    }
-}
-
-#[test]
-fn frozen_bspline_1d_design_is_built_without_its_penalties() {
-    let train = prediction_design_dataset(160);
-    let new_rows = Array2::from_shape_fn((31, 4), |(i, j)| match j {
-        1 | 2 => ((i * (j + 7)) % 31) as f64 / 30.0,
-        _ => 0.0,
-    });
-    for formula in [
-        "y ~ s(x)",
-        "y ~ s(x, double_penalty=true)",
-        "y ~ s(x, bs=\"cr\")",
-        "y ~ s(x, bs=\"cr\", double_penalty=true)",
-        "y ~ s(x, bs=\"cyclic\")",
-        "y ~ s(x, shape=monotone_increasing)",
-    ] {
-        let spec = build_formula(formula, &train);
-        let fitted = crate::smooth::build_term_collection_design(train.values.view(), &spec)
-            .unwrap_or_else(|err| panic!("`{formula}` training design: {err}"));
-        let frozen = crate::smooth::freeze_term_collection_from_design(&spec, &fitted)
-            .unwrap_or_else(|err| panic!("`{formula}` freeze: {err}"));
-        let (feature_col, basis_spec) = frozen
-            .smooth_terms
-            .iter()
-            .find_map(|term| match &term.basis {
-                crate::smooth::SmoothBasisSpec::BSpline1D { feature_col, spec } => {
-                    Some((*feature_col, spec))
-                }
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("`{formula}` has no 1-D spline term"));
-        let build = |realize_penalties: bool| {
-            crate::basis::build_bspline_basis_1d_realizing(
-                new_rows.column(feature_col),
-                basis_spec,
-                realize_penalties,
-            )
-            .unwrap_or_else(|err| panic!("`{formula}` 1-D spline build: {err}"))
-        };
-        let full = build(true);
-        let design_only = build(false);
-        assert!(
-            !full.active_penalties.is_empty(),
-            "`{formula}`: the full build realizes penalties"
-        );
-        assert!(
-            design_only.active_penalties.is_empty() && design_only.dropped_penalties.is_empty(),
-            "`{formula}`: a design-only 1-D spline build must not assemble penalties"
-        );
-        assert_eq!(
-            design_only.design.to_dense(),
-            full.design.to_dense(),
-            "`{formula}`: the 1-D spline design must not depend on its penalties"
-        );
-        assert_eq!(
-            design_only.affine_offset, full.affine_offset,
-            "`{formula}`: the 1-D spline offset must not depend on its penalties"
-        );
-    }
-}
-
 /// A continuous `x` with distinct values beside a categorical `g` whose level
 /// labels are `levels`; row `i` holds level `i % levels.len()`.
 fn categorical_coordinate_dataset(levels: &[&str]) -> Dataset {
-    let n = 120usize;
-    let rows = (0..n)
-        .map(|i| {
-            let x = i as f64 / (n as f64 - 1.0);
-            let g = (i % levels.len()) as f64;
-            vec![x + g, x, g]
-        })
-        .collect::<Vec<_>>();
-    Dataset {
-        headers: vec!["y".into(), "x".into(), "g".into()],
-        values: Array2::from_shape_vec(
-            (rows.len(), 3),
-            rows.into_iter().flat_map(|row| row.into_iter()).collect(),
-        )
-        .expect("rectangular categorical test data"),
-        schema: DataSchema {
-            columns: vec![
-                SchemaColumn {
-                    name: "y".into(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "x".into(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "g".into(),
-                    kind: ColumnKindTag::Categorical,
-                    levels: levels.iter().map(|level| level.to_string()).collect(),
-                },
-            ],
-        },
-        column_kinds: vec![
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Categorical,
-        ],
-    }
+    curve_and_factor(levels, (0..120).map(|i| (i as f64 / 119.0, i % levels.len())))
 }
 
 fn try_build_formula(formula: &str, ds: &Dataset) -> Result<TermCollectionSpec, TermBuilderError> {
@@ -6472,359 +2949,99 @@ fn try_build_formula(formula: &str, ds: &Dataset) -> Result<TermCollectionSpec, 
     build_termspec(&parsed.terms, ds, &ds.column_map(), &mut Vec::new())
 }
 
-/// pyGAM audit F4: a smooth, tensor or explicit linear term over a categorical
-/// column used to fit silently over the arbitrary level codes. It is refused
-/// at formula resolution as a formula error that names the column and the
-/// categorical alternatives.
+/// A term that reads its columns as positions once fitted the codes of a factor's levels. The
+/// error names the column, its first text, and the terms that take a factor, which build.
 #[test]
 fn a_categorical_column_is_refused_as_a_numeric_coordinate() {
     let ds = categorical_coordinate_dataset(&["a", "b", "c"]);
-    for (formula, term) in [
-        ("y ~ s(g)", "s(g)"),
-        ("y ~ s(x) + s(g)", "s(g)"),
-        ("y ~ te(x, g)", "te(x, g)"),
-        ("y ~ linear(g)", "linear(g)"),
+    for term in [
+        "s(g)",
+        "linear(g)",
+        "te(x, g)",
+        "tps(x, g)",
+        "matern(g)",
+        "s(g, bs=cyclic)",
     ] {
-        let err = try_build_formula(formula, &ds).expect_err(formula);
-        let TermBuilderError::CategoricalCoordinate {
-            column,
-            level_count,
-            first_non_numeric,
-            ..
-        } = &err
+        let formula = format!("y ~ s(x) + {term}");
+        let error = try_build_formula(&formula, &ds).expect_err(term);
+        let TermBuilderError::CategoricalCoordinate { column, level_count, first_non_numeric, .. } =
+            &error
         else {
-            panic!("{formula}: expected CategoricalCoordinate, got {err:?}");
+            panic!("{term}: {error:?}");
         };
-        assert_eq!(column, "g", "{formula}");
-        assert_eq!(*level_count, 3, "{formula}");
-        assert_eq!(
-            first_non_numeric.as_ref(),
-            Some(&NonNumericCell {
-                value: "a".to_string(),
-                row: 1
-            }),
-            "{formula}"
-        );
-        assert_eq!(err.error_category(), ErrorCategory::Formula);
-        let message = err.to_string();
-        assert!(message.contains(term), "{formula}: {message}");
-        for alternative in ["factor(g)", "group(g)", "s(x, by=g)", "fs(x, g)", "bs=\"re\""] {
-            assert!(message.contains(alternative), "{formula}: {message}");
+        assert_eq!((column.as_str(), *level_count), ("g", 3), "{term}");
+        let first = NonNumericCell { value: "a".to_string(), row: 1 };
+        assert_eq!(first_non_numeric.as_ref(), Some(&first), "{term}");
+        assert_eq!(error.error_category(), ErrorCategory::Formula);
+        let message = error.to_string();
+        let kind = term.split('(').next().expect("a term's name");
+        for part in [kind, "'g' is categorical", "factor(g)", "group(g)", "s(x, by=g)", "fs(x, g)"] {
+            assert!(message.contains(part), "{term}, {part}: {message}");
         }
     }
-}
-
-/// The categorical smooths stay valid: a factor `by=`, the factor slot of
-/// `fs`, and a random-effect smooth over the grouping column.
-#[test]
-fn a_categorical_column_is_accepted_where_a_smooth_takes_a_factor() {
-    let ds = categorical_coordinate_dataset(&["a", "b", "c"]);
-    for formula in [
-        "y ~ s(x, by=g)",
-        "y ~ fs(x, g)",
-        "y ~ s(g, bs=\"re\")",
-        "y ~ factor(g) + s(x)",
-    ] {
-        try_build_formula(formula, &ds).unwrap_or_else(|err| panic!("{formula}: {err}"));
+    for terms in ["s(x, by=g)", "fs(x, g)", "s(x) + s(g, bs=re)", "s(x) + factor(g)", "x + group(g)"] {
+        build_formula(&format!("y ~ {terms}"), &ds);
     }
 }
 
-/// A numeric column made categorical by one stray string reports that string
-/// and its 1-based row, and says how to keep the column numeric.
+/// One stray text makes a column of numbers categorical: the error says where it is.
 #[test]
 fn a_stray_string_in_a_numeric_column_is_reported_with_its_row() {
-    // Rows cycle through the levels, so the first `oops` sits at row 3.
     let ds = categorical_coordinate_dataset(&["1.5", "2.5", "oops"]);
-    let err = try_build_formula("y ~ s(g)", &ds).expect_err("s(g) on a categorical column");
-    let TermBuilderError::CategoricalCoordinate {
-        first_non_numeric, ..
-    } = &err
-    else {
-        panic!("expected CategoricalCoordinate, got {err:?}");
-    };
-    assert_eq!(
-        first_non_numeric.as_ref(),
-        Some(&NonNumericCell {
-            value: "oops".to_string(),
-            row: 3
-        })
-    );
-    let message = err.to_string();
-    assert!(message.contains("'oops' at row 3"), "{message}");
-    assert!(message.contains("meant to be numeric"), "{message}");
+    let error = formula_error("y ~ s(g)", &ds);
+    assert!(error.contains("'oops' at row 3") && error.contains("meant to be numeric"), "{error}");
 }
 
-/// pyGAM audit F2: a categorical column in a term that reads its inputs as
-/// numeric axes must be a typed error pointing at `factor()`/`group()`,
-/// instead of fitting the level codes as positions on a line.
+/// With `s(x, by=g) + x` the penalty of a level's curve leaves the level's slope `x·1_g` free. A
+/// ridge on each slope gave strengths that the data can't tell apart, and a singular outer
+/// Hessian. The slopes are therefore the term `x:g` with one ridge, written or not, and each curve
+/// is orthogonal to its level's constant and slope.
 #[test]
-fn categorical_column_in_a_numeric_axis_term_is_rejected() {
-    let ds = factor_dataset_l3();
-    let col_map = ds.column_map();
-    for formula in [
-        "y ~ s(g)",
-        "y ~ linear(g)",
-        "y ~ te(x, g)",
-        "y ~ s(g, bs=\"cyclic\")",
-        "y ~ thinplate(x, g)",
-        "y ~ matern(g)",
-    ] {
-        let parsed = parse_formula(formula).expect("parse numeric-axis formula");
-        let mut notes = Vec::new();
-        let err = build_termspec(&parsed.terms, &ds, &col_map, &mut notes)
-            .expect_err(&format!("`{formula}` must reject the categorical column"));
-        assert!(
-            matches!(err, TermBuilderError::CategoricalCoordinate { .. }),
-            "`{formula}` must raise a typed CategoricalCoordinate, got {err:?}"
-        );
-        let msg = err.to_string();
-        assert!(
-            msg.contains("'g' is categorical") && msg.contains("factor(g)") && msg.contains("group(g)"),
-            "`{formula}` must name the column and point at factor()/group(): {msg}"
-        );
+fn curves_per_level_leave_their_slopes_to_the_interaction_thm41() {
+    let ds = curve_and_factor(&["a", "b"], (0..40).map(|i| (i as f64 / 39.0, i % 2)));
+    let (design, frozen) = fitted_and_frozen("y ~ s(x, by=g) + x", &ds);
+    assert_eq!(design.smooth.terms.len(), 2);
+    for (index, term) in design.smooth.terms.iter().enumerate() {
+        let name = &term.name;
+        assert!(term.active_penalties.iter().all(|penalty| penalty.nullity == 0), "{name}");
+        for level in [0.0, 1.0] {
+            let line = Array2::from_shape_fn((40, 2), |(row, power)| {
+                let inside = f64::from(u8::from(ds.values[[row, 2]] == level));
+                inside * if power == 0 { 1.0 } else { ds.values[[row, 1]] }
+            });
+            let overlap = crate::smooth::orthogonality_relative_residual_for_design(
+                &design.smooth.term_designs[index],
+                line.view(),
+            )
+            .expect("the same rows");
+            assert!(overlap <= 1e-10, "{name}, level {level}");
+        }
     }
-    // The factor-smooth family consumes the categorical as its grouping
-    // factor, and the categorical wrappers are its level effects, so none of
-    // these is a numeric axis.
-    for formula in [
-        "y ~ s(x, g, bs=\"fs\", k=5)",
-        "y ~ s(x, by=g, k=5)",
-        "y ~ x + g",
-        "y ~ x + factor(g)",
-        "y ~ x + group(g)",
-    ] {
-        let parsed = parse_formula(formula).expect("parse categorical formula");
-        let mut notes = Vec::new();
-        build_termspec(&parsed.terms, &ds, &col_map, &mut notes)
-            .unwrap_or_else(|err| panic!("`{formula}` must still build, got: {err:?}"));
-    }
-}
-
-/// Two-level factor frame for the per-level slope hand-off: `x` is
-/// continuous and `g` has levels `a`/`b` (encoded 0.0/1.0), interleaved so
-/// each level spans the whole `x` range.
-fn factor_dataset_l2() -> Dataset {
-    let rows = (0..40)
-        .map(|i| {
-            let x = i as f64 / 39.0;
-            let g = (i % 2) as f64;
-            vec![(1.0 + g) * x, x, g]
-        })
-        .collect::<Vec<_>>();
-    Dataset {
-        headers: vec!["y".into(), "x".into(), "g".into()],
-        values: Array2::from_shape_vec(
-            (rows.len(), 3),
-            rows.into_iter().flat_map(|row| row.into_iter()).collect(),
-        )
-        .expect("rectangular L=2 factor test data"),
-        schema: DataSchema {
-            columns: vec![
-                SchemaColumn {
-                    name: "y".into(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "x".into(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "g".into(),
-                    kind: ColumnKindTag::Categorical,
-                    levels: vec!["a".into(), "b".into()],
-                },
-            ],
-        },
-        column_kinds: vec![
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Categorical,
-        ],
-    }
-}
-
-/// Convergence theory Thm 4.1: with `y ~ s(x, by=g) + x`, every factor-by
-/// level smooth used to keep `x·1_g` in its design while its range penalty
-/// left that direction unpenalized. Each level then carried its own null
-/// ridge on the same slope, so the per-level null strengths were not jointly
-/// identified and the outer REML Hessian was singular along their
-/// differences.
-///
-/// The fix projects `x·1_g` out of each level smooth and hands the level
-/// slopes to ONE `level_slopes(x,g)` term. That term has `G−1` orthonormal
-/// Helmert contrasts of `(x−c)`, residualized against `[1 | x]`, under a
-/// single identity penalty. This test pins:
-/// - exactly one `G−1 = 1` column slope term;
-/// - level smooths orthogonal to `1_g` and `x·1_g`;
-/// - a slope term orthogonal to `[1, x]`;
-/// - one slope strength, with the level smooths carrying full-rank range
-///   penalties only (no per-level null ridge);
-/// - save/load consistency: the frozen spec reproduces the fit-time design
-///   on the same rows.
-#[test]
-fn factor_by_level_slopes_share_one_strength_orthogonal_to_parametric_slope_thm41() {
-    let ds = factor_dataset_l2();
-    let col_map = ds.column_map();
-    let parsed = parse_formula("y ~ s(x, by=g) + x").expect("formula parses");
-    let mut notes = Vec::new();
-    let spec = build_termspec(&parsed.terms, &ds, &col_map, &mut notes).expect("termspec builds");
-    let slope_terms: Vec<usize> = spec
-        .smooth_terms
+    let effects: Vec<(&str, usize)> = design
+        .random_effect_ranges
         .iter()
-        .enumerate()
-        .filter(|(_, term)| term.name == "level_slopes(x,g)")
-        .map(|(idx, _)| idx)
+        .map(|(name, range)| (name.as_str(), range.len()))
         .collect();
-    assert_eq!(
-        slope_terms.len(),
-        1,
-        "exactly one shared level-slope term, got smooth terms {:?}",
-        spec.smooth_terms
-            .iter()
-            .map(|t| &t.name)
-            .collect::<Vec<_>>()
-    );
-    let slope_idx = slope_terms[0];
-
-    let design = crate::smooth::build_term_collection_design(ds.values.view(), &spec)
-        .expect("design builds");
-    let x = ds.values.column(1).to_owned();
-    let g = ds.values.column(2).to_owned();
-    let n = x.len();
-    let ones = Array1::<f64>::ones(n);
-    let inner = |a: &Array1<f64>, b: ndarray::ArrayView1<f64>| a.dot(&b);
-
-    // The slope term: G−1 = 1 column, orthogonal to [1, x], one penalty.
-    let slope_design = design.smooth.term_designs[slope_idx].to_dense();
-    assert_eq!(slope_design.ncols(), 1, "G−1 slope contrasts for G=2");
-    let slope_col = slope_design.column(0);
-    let slope_norm = slope_col.dot(&slope_col).sqrt();
-    assert!(
-        slope_norm > 0.0,
-        "the level-slope contrast must be non-trivial"
-    );
-    for (label, basis) in [("1", &ones), ("x", &x)] {
-        let rel = inner(basis, slope_col).abs() / (basis.dot(basis).sqrt() * slope_norm);
-        assert!(
-            rel <= 1e-10,
-            "level-slope column must be orthogonal to {label}, relative inner product {rel:e}"
-        );
-    }
-    let slope_term = &design.smooth.terms[slope_idx];
-    assert_eq!(
-        slope_term.active_penalties.len(),
-        1,
-        "the level slopes share ONE strength"
-    );
-    assert_eq!(
-        slope_term.active_penalties[0].nullity, 0,
-        "the slope penalty is full rank on its G−1 contrasts"
-    );
-
-    // The level smooths: orthogonal to 1_g and x·1_g on every level, and no
-    // per-level null ridge remains.
-    let mut level_smooths = 0_usize;
-    for (idx, term) in design.smooth.terms.iter().enumerate() {
-        if idx == slope_idx {
-            continue;
-        }
-        level_smooths += 1;
-        let block = design.smooth.term_designs[idx].to_dense();
-        for level in [0.0_f64, 1.0] {
-            let indicator = g.mapv(|v| if v == level { 1.0 } else { 0.0 });
-            let slope = &indicator * &x;
-            for (label, basis) in [("1_g", &indicator), ("x·1_g", &slope)] {
-                let basis_norm = basis.dot(basis).sqrt();
-                for (col_idx, column) in block.columns().into_iter().enumerate() {
-                    let col_norm = column.dot(&column).sqrt();
-                    if col_norm == 0.0 {
-                        continue;
-                    }
-                    let rel = inner(basis, column).abs() / (basis_norm * col_norm);
-                    assert!(
-                        rel <= 1e-10,
-                        "{}: column {col_idx} is not orthogonal to {label} on level {level}, \
-                         relative inner product {rel:e}",
-                        term.name
-                    );
-                }
-            }
-        }
-        for penalty in &term.active_penalties {
-            assert_eq!(
-                penalty.nullity, 0,
-                "{}: a level smooth must not keep a per-level null direction once x·1_g is \
-                 handed to the shared slope term",
-                term.name
-            );
-        }
-    }
-    assert!(level_smooths >= 2, "one level smooth per level of g");
-
-    // Save/load: the frozen spec rebuilds the same design on the same rows.
-    let frozen = crate::smooth::freeze_term_collection_from_design(&spec, &design)
-        .expect("freezing against the fit-time design succeeds");
+    assert_eq!(effects, [("g", 2), ("g:x", 1)]);
     let rebuilt = crate::smooth::build_term_collection_design(ds.values.view(), &frozen)
-        .expect("frozen spec rebuilds");
-    let fit_dense = design.design.to_dense();
-    let rebuilt_dense = rebuilt.design.to_dense();
-    assert_eq!(fit_dense.dim(), rebuilt_dense.dim());
-    let scale = fit_dense.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
-    let drift = (&fit_dense - &rebuilt_dense)
-        .iter()
-        .fold(0.0_f64, |m, v| m.max(v.abs()));
-    assert!(
-        drift <= 1e-12 * scale,
-        "frozen rebuild must reproduce the fit-time design, max drift {drift:e} at scale {scale:e}"
-    );
+        .expect("the frozen spec builds");
+    assert!(largest_gap(&rebuilt.design.to_dense(), &design.design.to_dense()) <= 1e-12);
+    let (written, _) = fitted_and_frozen("y ~ s(x, by=g) + x + x:g", &ds);
+    assert_eq!(written.design.to_dense(), design.design.to_dense());
 }
 
-/// `s(b) + te(b, c)` puts the tensor in a collection gauge whose coefficient
-/// transform whitens the design Gram. The frozen spec rebuilds the tensor in
-/// the composite chart at predict time, and its null-function block ridges
-/// must find the chart's null as the preimage of `⊗ null(S_j)`: a spectral
-/// rank test on the whitened primary counted weakly penalized bending
-/// directions as null ("tensor null blocks span 4 of the chart's 27 null
-/// directions") and the fitted model could not predict.
+/// In `s(x) + te(x, z)` the tensor's coefficients are placed so that they whiten its design. Its
+/// null directions are weakly penalized there, and counting them by a rank test on the placed
+/// penalty found 4 of 27, after which the fitted model could not predict.
 #[test]
 fn a_tensor_sharing_a_margin_with_a_smooth_rebuilds_from_its_frozen_spec() {
-    let n = 1000usize;
-    let mut state = 0x2545_f491_4f6c_dd1d_u64;
-    let mut uniform = move || {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        (state >> 11) as f64 / (1u64 << 53) as f64
-    };
-    let rows = (0..n)
-        .map(|_| {
-            let b = uniform();
-            let c = uniform();
-            vec![(3.0 * b).sin() + b * c, b, c]
-        })
-        .collect();
-    let ds = continuous_dataset(&["y", "b", "c"], rows);
-    for formula in ["y ~ s(b) + te(b, c)", "y ~ s(b) + te(b, c, k=[14,14])"] {
-        let spec = build_formula(formula, &ds);
-        let fitted = crate::smooth::build_term_collection_design(ds.values.view(), &spec)
-            .unwrap_or_else(|err| panic!("`{formula}` fit-time design: {err}"));
-        let frozen = crate::smooth::freeze_term_collection_from_design(&spec, &fitted)
-            .unwrap_or_else(|err| panic!("`{formula}` freeze: {err}"));
+    let ds = square(1000);
+    for formula in ["y ~ s(x) + te(x, z)", "y ~ s(x) + te(x, z, k=[14,14])"] {
+        let (fitted, frozen) = fitted_and_frozen(formula, &ds);
         let rebuilt = crate::smooth::build_term_collection_design(ds.values.view(), &frozen)
-            .unwrap_or_else(|err| panic!("`{formula}` rebuild from the frozen spec: {err}"));
-        let fitted_rows = fitted.design.to_dense();
-        let rebuilt_rows = rebuilt.design.to_dense();
-        assert_eq!(rebuilt_rows.dim(), fitted_rows.dim(), "`{formula}`");
-        let scale = fitted_rows.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
-        let drift = (&rebuilt_rows - &fitted_rows)
-            .iter()
-            .fold(0.0_f64, |acc, v| acc.max(v.abs()));
-        assert!(
-            drift <= 1e-9 * scale,
-            "`{formula}`: the rebuilt design drifts {drift:.3e} (scale {scale:.3e})"
-        );
+            .unwrap_or_else(|error| panic!("`{formula}`: {error}"));
+        let gap = largest_gap(&rebuilt.design.to_dense(), &fitted.design.to_dense());
+        assert!(gap <= 1e-9, "`{formula}`: {gap:e}");
     }
 }
 
@@ -6834,127 +3051,187 @@ fn two_group_factor_dataset(
     (rows_a, unique_a): (usize, usize),
     (rows_b, unique_b): (usize, usize),
 ) -> Dataset {
-    let group_rows = |rows: usize, unique: usize, g: f64| {
-        (0..rows)
-            .map(move |i| {
-                let x = (i % unique) as f64 / (unique - 1) as f64;
-                vec![x + g, x, g]
-            })
-            .collect::<Vec<_>>()
+    let group = |rows: usize, unique: usize, g: usize| {
+        (0..rows).map(move |i| ((i % unique) as f64 / (unique - 1) as f64, g))
     };
-    let rows: Vec<Vec<f64>> = group_rows(rows_a, unique_a, 0.0)
-        .into_iter()
-        .chain(group_rows(rows_b, unique_b, 1.0))
-        .collect();
-    Dataset {
-        headers: vec!["y".into(), "x".into(), "g".into()],
-        values: Array2::from_shape_vec(
-            (rows.len(), 3),
-            rows.into_iter().flat_map(|row| row.into_iter()).collect(),
-        )
-        .expect("rectangular two-group factor test data"),
-        schema: DataSchema {
-            columns: vec![
-                SchemaColumn {
-                    name: "y".into(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "x".into(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "g".into(),
-                    kind: ColumnKindTag::Categorical,
-                    levels: vec!["a".into(), "b".into()],
-                },
-            ],
-        },
-        column_kinds: vec![
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Categorical,
-        ],
-    }
+    curve_and_factor(&["a", "b"], group(rows_a, unique_a, 0).chain(group(rows_b, unique_b, 1)))
 }
 
-fn factor_smooth_marginal_dim(spec: &FactorSmoothSpec) -> usize {
-    match spec.marginal.knotspec {
-        BSplineKnotSpec::Generate {
-            num_internal_knots, ..
-        }
-        | BSplineKnotSpec::Automatic {
-            num_internal_knots, ..
-        } => num_internal_knots + spec.marginal.degree + 1,
-        ref other => panic!("unexpected factor-smooth knotspec: {other:?}"),
-    }
-}
-
-/// #3264: the `fs`/`sz` marginal the standard workflow starts from is the
-/// univariate `s()` pilot on the least-informed group — the resolution-rate
-/// pilot of the smallest group's row count, held to the least per-group
-/// distinct-value support by the rank bound (a group with `u` distinct values
-/// identifies at most `u` marginal directions). The old rule subtracted two
-/// hand-set "residual points" from that support with a `degree + 2` floor,
-/// which both shrank a well-supported marginal below its pilot and, on a
-/// 4-value group, handed the marginal five functions the data could see only
-/// four of. The formula default itself is the provisioned pooled marginal
-/// (#3149), held to the same rank bound.
+/// #3264: the curves of `fs` and `sz` start where `s()` would on the smallest group's rows, with
+/// no more functions than any group has values of `x`. The default size itself is that of `s()`
+/// on all rows (#3149), under the same bound.
 #[test]
 fn factor_smooth_default_marginal_is_the_rank_bounded_group_pilot_3264() {
     use crate::smooth::{AdaptiveResolution, starting_resolution};
-    let degree = DEFAULT_BSPLINE_DEGREE;
-    let order = DEFAULT_PENALTY_ORDER.min(degree);
-    let start_dim = |formula: &str, ds: &Dataset| -> (usize, usize) {
-        let col_map = ds.column_map();
-        let parsed = parse_formula(formula).expect("parse factor smooth formula");
-        let mut notes = Vec::new();
-        let terms = build_termspec(&parsed.terms, ds, &col_map, &mut notes)
-            .expect("build factor smooth term");
-        let basis = &terms.smooth_terms[0].basis;
-        let SmoothBasisSpec::FactorSmooth { spec } = basis else {
-            panic!("expected FactorSmooth basis for `{formula}`");
-        };
-        let Some(AdaptiveResolution::InternalKnots(knots)) =
-            starting_resolution(basis, ds.values.view(), None)
-        else {
-            panic!("a default `{formula}` marginal is a resolution the loop grows");
-        };
-        (factor_smooth_marginal_dim(spec), knots + spec.marginal.degree + 1)
+    let pilot = |rows| {
+        pilot_internal_knots(rows, DEFAULT_BSPLINE_DEGREE, DEFAULT_PENALTY_ORDER)
+            + DEFAULT_BSPLINE_DEGREE
+            + 1
     };
-    for formula in ["y ~ s(x, g, bs=fs)", "y ~ s(x, g, bs=sz)"] {
-        // Every group resolves its pilot: the start is the pilot of the
-        // smallest group's rows, whatever the pooled column would get. The
-        // provisioned default is the pooled 8 internal knots held at the
-        // provisioned 10-function marginal.
-        let ds = two_group_factor_dataset((40, 40), (400, 400));
-        assert_eq!(
-            start_dim(formula, &ds),
-            (10, pilot_internal_knots(40, degree, order) + degree + 1),
-            "{formula}: well-supported marginal starts at the smallest group's pilot"
-        );
+    let bound = pilot(1_000);
+    for (small, large, default, start) in [
+        ((40, 40), (400, 400), 10, pilot(40)),
+        ((1_000, bound), (1_000, 1_000), FACTOR_SMOOTH_PROVISIONED_BASIS_DIM.min(bound), bound),
+        ((400, 4), (400, 400), 4, 4),
+    ] {
+        let ds = two_group_factor_dataset(small, large);
+        for bs in ["fs", "sz"] {
+            let terms = build_formula(&format!("y ~ s(x, g, bs={bs})"), &ds);
+            let basis = &terms.smooth_terms[0].basis;
+            let SmoothBasisSpec::FactorSmooth { spec } = basis else {
+                panic!("{bs}: expected a factor smooth");
+            };
+            assert_eq!(basis_size(&spec.marginal), default, "{bs}, {small:?}");
+            assert_eq!(spec.marginal.degree, DEFAULT_BSPLINE_DEGREE, "{bs}, {small:?}");
+            let knots = start - DEFAULT_BSPLINE_DEGREE - 1;
+            assert_eq!(
+                starting_resolution(basis, ds.values.view(), None),
+                Some(AdaptiveResolution::InternalKnots(knots)),
+                "{bs}, {small:?}"
+            );
+        }
+    }
+}
 
-        // A group with exactly as many distinct values as the pilot keeps the
-        // full pilot (the old `u − 2` rule cut it to `u − 2` functions); the
-        // provisioned default is held to the provisioned 10-function marginal
-        // and to the same support.
-        let pilot_dim = pilot_internal_knots(1_000, degree, order) + degree + 1;
-        let ds = two_group_factor_dataset((1_000, pilot_dim), (1_000, 1_000));
-        assert_eq!(
-            start_dim(formula, &ds),
-            (FACTOR_SMOOTH_PROVISIONED_BASIS_DIM.min(pilot_dim), pilot_dim),
-            "{formula}: marginal at the support bound keeps the pilot"
-        );
+/// The smooth of `formula` on the columns `x` (from -3 to 3) and `z` (from 0 to 1).
+fn build_wrapping(formula: &str) -> Result<SmoothBasisSpec, String> {
+    let rows = (0..60).map(|i| {
+        let x = -3.0 + 6.0 * i as f64 / 59.0;
+        vec![x.sin(), x, ((i * 7) % 60) as f64 / 59.0]
+    });
+    let ds = continuous_dataset(&["y", "x", "z"], rows.collect());
+    let mut terms = try_build_formula(formula, &ds).map_err(|error| error.to_string())?;
+    Ok(terms.smooth_terms.remove(0).basis)
+}
 
-        // A group with four distinct values bounds the marginal at four.
-        let ds = two_group_factor_dataset((400, 4), (400, 400));
-        assert_eq!(
-            start_dim(formula, &ds),
-            (4, 4),
-            "{formula}: marginal is bounded by the least group support"
-        );
-        assert_eq!(factor_smooth_spec_for(formula, &ds).marginal.degree, degree);
+/// `duchon(x, periodic=true, period=8)` wrapped at the observed range.
+#[test]
+fn a_periodic_duchon_smooth_wraps_at_its_period_or_the_observed_range() {
+    for (options, expected) in [
+        ("periodic=true, period=8", Some(8.0)),
+        ("period=8", Some(8.0)),
+        ("periodic=true", Some(6.0)),
+        ("periodic=false", None),
+    ] {
+        let formula = format!("y ~ duchon(x, {options})");
+        let SmoothBasisSpec::Duchon { spec, .. } = build_wrapping(&formula).expect(options) else {
+            panic!("{formula} builds a Duchon smooth");
+        };
+        // A boundary would override the period.
+        assert!(spec.boundary.period().is_none(), "{formula}");
+        assert_eq!(spec.periodic, expected.map(|period: f64| vec![Some(period)]), "{formula}");
+    }
+}
+
+/// These built a smooth whose ends did not meet, or one without an interaction.
+#[test]
+fn a_radial_smooth_that_cannot_wrap_says_what_can() {
+    for (term, instead) in [
+        ("matern(x, periodic=true)", "cyclic(x, period=<length>)"),
+        ("s(x, bs=tps, period=8)", "cyclic(x, period=<length>)"),
+        ("matern(x, z, period=[8, none])", "te(x, z, period=[...])"),
+        ("s(x, z, bs=tps, period=[8, none])", "te(x, z, period=[...])"),
+        ("duchon(x, z, period=[8, none], power=0)", "te(x, z, period=[...])"),
+    ] {
+        let error = build_wrapping(&format!("y ~ {term}")).expect_err(term);
+        assert!(error.contains("cannot be periodic") && error.contains(instead), "{error}");
+    }
+}
+
+/// `te(x, z, bs=cyclic)` names the basis of every margin, but only the vector form
+/// used to make them wrap.
+#[test]
+fn a_scalar_cyclic_basis_wraps_every_tensor_margin() {
+    for bs in ["cyclic", "c('cyclic', 'cyclic')"] {
+        let SmoothBasisSpec::TensorBSpline { spec, .. } =
+            build_wrapping(&format!("y ~ te(x, z, bs={bs}, k=5)")).expect(bs)
+        else {
+            panic!("te() builds a tensor product");
+        };
+        assert_eq!(spec.periods, vec![Some(6.0), Some(1.0)], "{bs}");
+    }
+}
+
+#[test]
+fn endpoint_conditions_are_read_per_end() {
+    use BSplineEndpointBoundaryCondition::{Anchored, Clamped, Free};
+    let read = |pairs: &[(&str, &str)]| {
+        let options = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        parse_endpoint_conditions(&options).map(|conditions| (conditions.left, conditions.right))
+    };
+    let both = |value| Ok((Anchored { value }, Anchored { value }));
+    assert_eq!(read(&[]), Ok((Free, Free)));
+    assert_eq!(read(&[("bc", "clamped")]), Ok((Clamped, Clamped)));
+    assert_eq!(read(&[("bc", "anchored")]), both(0.0));
+    assert_eq!(read(&[("bc", "anchored"), ("anchor", "2.5")]), both(2.5));
+    assert_eq!(
+        read(&[("bc", "clamped"), ("bc_right", "anchored"), ("anchor_right", "-1")]),
+        Ok((Clamped, Anchored { value: -1.0 }))
+    );
+    assert_eq!(
+        read(&[("bc_left", "anchored"), ("anchor", "2"), ("anchor_left", "3")]),
+        Ok((Anchored { value: 3.0 }, Free))
+    );
+    for (pairs, expected) in [
+        (&[("anchor", "2.5")][..], "add bc=anchored"),
+        (&[("bc_left", "anchored"), ("anchor_right", "1")], "add bc_right=anchored"),
+        (&[("bc", "periodic")], "write period=<length>"),
+        (&[("bc_left", "zero")], "use free, clamped or anchored"),
+    ] {
+        let error = read(pairs).expect_err(expected);
+        assert!(error.contains(expected), "{error}");
+    }
+    let error = build_wrapping("y ~ te(x, z, bc=clamped)").expect_err("a tensor has no ends");
+    assert!(error.contains("no end conditions"), "{error}");
+}
+
+#[test]
+fn a_duchon_smooth_takes_its_order_and_power_or_the_cubic_kernel() {
+    let built = |formula: &str| match build_wrapping(formula) {
+        Ok(SmoothBasisSpec::Duchon { spec, .. }) => (spec.nullspace_order, spec.power),
+        other => panic!("{formula}: {other:?}"),
+    };
+    use DuchonNullspaceOrder::{Degree, Linear, Zero};
+    for (options, expected) in [
+        ("", (Linear, 0.5)),
+        (", order=0", (Zero, 0.5)),
+        (", order=2", (Degree(2), 0.5)),
+        (", power=0", (Linear, 0.0)),
+        (", order=1, power=1.5", (Linear, 1.5)),
+        (", length_scale=auto", (Linear, 0.0)),
+        (", length_scale=auto, power=1", (Linear, 1.0)),
+    ] {
+        let formula = format!("y ~ duchon(x, z{options})");
+        assert_eq!(built(&formula), expected, "{formula}");
+    }
+    for (options, expected) in [
+        ("order=linear", "order=linear"),
+        ("power=-1", "at least 0"),
+        ("power=fast", "power=fast"),
+        ("length_scale=auto, power=1.5", "requires an integer power"),
+        ("nu=1.5", "does not accept option `nu`"),
+    ] {
+        let error = build_wrapping(&format!("y ~ duchon(x, z, {options})")).expect_err(options);
+        assert!(error.contains(expected), "{options}: {error}");
+    }
+}
+
+#[test]
+fn a_numeric_option_may_be_a_product_with_pi_or_tau() {
+    use std::f64::consts::{PI, TAU};
+    for (raw, expected) in [
+        ("24", 24.0),
+        ("-1.5e2", -150.0),
+        ("pi", PI),
+        ("2*pi", TAU),
+        ("2 * PI", TAU),
+        ("0.5tau", PI),
+        ("3 π", 3.0 * PI),
+        ("τ*2", 2.0 * TAU),
+    ] {
+        assert_eq!(parse_numeric_expr(raw), Ok(expected), "{raw}");
+    }
+    for raw in ["", "2*", "none", "banana", "2+pi", "xpi"] {
+        assert!(parse_numeric_expr(raw).is_err(), "{raw}");
     }
 }

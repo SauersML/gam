@@ -9,19 +9,16 @@ use gam::data::EncodedDataset;
 use gam::families::inference::coefficient_layout::coefficient_layout;
 use gam::inference::model::FittedModel;
 use gam::inference::shared_precision::{SharedPrecisionGroup, shared_precision_updates};
-use gam::inference::training_request::standard_training_request;
 use numpy::{PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(term_blocks_for_model, module)?)?;
     module.add_function(wrap_pyfunction!(term_curvatures, module)?)?;
-    module.add_function(wrap_pyfunction!(smooth_significance, module)?)?;
-    module.add_function(wrap_pyfunction!(basis_adequacy_json, module)?)?;
     module.add_function(wrap_pyfunction!(model_debiased_functional, module)?)?;
     module.add_function(wrap_pyfunction!(model_partial_effect, module)?)?;
     module.add_function(wrap_pyfunction!(model_variance_share, module)?)?;
@@ -60,140 +57,6 @@ fn term_curvatures(
     detach_to_py(py, "term_curvatures", move || {
         gam::inference::term_reports::term_curvatures(&model, &training, level)
     })
-}
-
-/// [`gam::inference::term_reports::smooth_significance`] with the training data `rows`.
-#[pyfunction]
-fn smooth_significance(
-    py: Python<'_>,
-    model: PyRef<'_, PyFittedModel>,
-    rows: PyRef<'_, PyEncodedTable>,
-) -> PyResult<PyObject> {
-    let model = Arc::clone(&model.model);
-    let training = rows.training_rows(py, &model)?;
-    detach_to_py(py, "smooth_significance", move || {
-        gam::inference::term_reports::smooth_significance(&model, &training)
-    })
-}
-
-/// Whether the basis of each smooth is large enough, measured on the training rows.
-///
-/// Unlike `summary_json` (a pure read of what the FIT measured and persisted),
-/// this recomputes the report, which means refitting at the model's frozen spec
-/// — the residual lack-of-fit score is a function of converged IRLS row state a
-/// saved model does not carry. Same data requirement, and for the same reason,
-/// as `smooth_significance`.
-#[pyfunction]
-fn basis_adequacy_json(
-    py: Python<'_>,
-    model: PyRef<'_, PyFittedModel>,
-    rows: PyRef<'_, PyEncodedTable>,
-) -> PyResult<String> {
-    let model = Arc::clone(&model.model);
-    let training = rows.training_rows(py, &model)?;
-    detach_py_result(py, "basis_adequacy_json", move || {
-        basis_adequacy_dataset_json_impl(&model, &training)
-    })
-}
-
-/// One term's basis-adequacy row, JSON-serialized for the on-demand
-/// (data-carrying) report.
-#[derive(Serialize)]
-struct BasisAdequacyRowPayload {
-    name: String,
-    term_idx: usize,
-    basis_dim: usize,
-    nullspace_dim: usize,
-    edf: Option<f64>,
-    enrichment_dim: Option<usize>,
-    enrichment_rank: Option<usize>,
-    statistic: Option<f64>,
-    p_value: Option<f64>,
-    provenance: &'static str,
-}
-
-#[derive(Serialize)]
-struct BasisAdequacyPayload {
-    /// Per-term family-wise level the `inadequate` flags below were taken at:
-    /// the engine's own fit-time note level, Bonferroni-corrected over the terms
-    /// that produced a verdict. Published so a caller reading `p_value` can see
-    /// which threshold the flag used instead of guessing.
-    level: f64,
-    basis_checks: Vec<BasisAdequacyRowPayload>,
-}
-
-/// The basis-adequacy report for a saved model, recomputed from the
-/// training rows.
-///
-/// `summary()` reports what the fit MEASURED and persisted; this entry
-/// recomputes it. The two differ in exactly one way, and it is not cosmetic: the
-/// residual lack-of-fit score is a function of the converged IRLS row state
-/// (weights, working response, linear predictor), which a saved model does not
-/// carry, so recomputing means REFITTING at the model's frozen spec first —
-/// the same constrained-refit shape as `smooth_significance`. Callers
-/// who only want to read the verdict should read `summary().basis_checks`; this
-/// entry exists for models saved before the check existed, and for a caller who
-/// wants the check against rows other than the ones a summary happens to carry.
-fn basis_adequacy_dataset_json_impl(
-    model: &FittedModel,
-    training: &EncodedDataset,
-) -> Result<String, String> {
-    if model.resolved_termspec.as_ref().is_some_and(|spec| spec.smooth_terms.is_empty()) {
-        return serde_json::to_string(&BasisAdequacyPayload {
-            level: gam::families::fit_orchestration::drivers::BASIS_ADEQUACY_NOTE_LEVEL,
-            basis_checks: Vec::new(),
-        })
-        .map_err(|err| format!("failed to serialize basis adequacy: {err}"));
-    }
-    let standard = standard_training_request(model, training, "basis_adequacy")?;
-    // The refit below is a plain standard fit at the frozen spec, with no link
-    // wiggle, so its row law is the canonical family's whenever the likelihood is.
-    let canonical_family =
-        gam::families::fit_orchestration::drivers::basis_adequacy_canonical_family(
-            &standard.family, false,
-        );
-    let fitted = gam::families::fit_orchestration::drivers::fit_term_collection_forspec(
-        standard.data.view(),
-        standard.y.view(),
-        standard.weights.view(),
-        standard.offset.view(),
-        &standard.spec,
-        standard.family.clone(),
-        &standard.options,
-    )
-    .map_err(|err| format!("basis_adequacy refit at the frozen spec: {err}"))?;
-
-    let rows = gam::families::fit_orchestration::drivers::basis_adequacy_report(
-        standard.data.view(),
-        &fitted.design,
-        &standard.spec,
-        &fitted.fit,
-        &gam::families::fit_orchestration::drivers::BasisAdequacyResponse {
-            y: standard.y.view(),
-            prior_weights: standard.weights.view(),
-            canonical_family,
-        },
-    );
-    let payload = BasisAdequacyPayload {
-        level: gam::families::fit_orchestration::drivers::BASIS_ADEQUACY_NOTE_LEVEL,
-        basis_checks: rows
-            .into_iter()
-            .map(|row| BasisAdequacyRowPayload {
-                name: row.name,
-                term_idx: row.term_idx,
-                basis_dim: row.basis_dim,
-                nullspace_dim: row.nullspace_dim,
-                edf: row.edf,
-                enrichment_dim: row.enrichment_dim,
-                enrichment_rank: row.enrichment_rank,
-                statistic: row.statistic,
-                p_value: row.p_value,
-                provenance: row.provenance.label(),
-            })
-            .collect(),
-    };
-    serde_json::to_string(&payload)
-        .map_err(|err| format!("failed to serialize basis adequacy: {err}"))
 }
 
 /// [`gam::inference::debiased_functional::debiased_functional`] with the training data `rows`.

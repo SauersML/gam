@@ -173,16 +173,8 @@ pub(crate) fn pullback_labeled_outer_eval(
             result.gradient.iter().map(|g| g * g).sum::<f64>().sqrt(),
         );
     }
-    if eval_mode == EvalMode::ValueGradientHessian {
-        result.outer_hessian = match result.outer_hessian {
-            gam_problem::HessianValue::Dense(hessian) => {
-                gam_problem::HessianValue::Dense(aggregate_labeled_hessian(&hessian, layout)?)
-            }
-            gam_problem::HessianValue::Operator(operator) => gam_problem::HessianValue::Operator(
-                Arc::new(LabeledHessianOperator::new(operator, layout)),
-            ),
-            gam_problem::HessianValue::Unavailable => gam_problem::HessianValue::Unavailable,
-        };
+    if let gam_problem::HessianValue::Dense(hessian) = &mut result.outer_hessian {
+        *hessian = aggregate_labeled_hessian(hessian, layout)?;
     }
     result.warm_start.rho = rho.clone();
     add_labeled_rho_prior_to_outer_eval(result, rho, rho_prior, eval_mode)
@@ -2066,14 +2058,6 @@ impl PenaltyValue {
     }
 }
 
-/// `value(β + δ) − value(β)`, formed without differencing two values, beside
-/// the bound on its rounding (#2954, for #2977's trust-region acceptance).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PenaltyIncrement {
-    pub increment: f64,
-    pub band: f64,
-}
-
 /// The custom-family penalty as one function (#2954): every value, increment,
 /// gradient and curvature of `½Σ_k λ_k β_kᵀS_kβ_k` (plus the joint bundle's
 /// full-width terms) is formed from the same structural roots `S_k = R_kᵀR_k`.
@@ -2273,58 +2257,6 @@ impl BlockPenaltyRoots {
         }
     }
 
-    /// `value(β + δ) − value(β) = Σ_k λ_k[(R_kδ)ᵀ(R_kβ) + ½‖R_kδ‖²]`, formed
-    /// directly (#2954, for #2977), over the block and joint terms in the order
-    /// [`Self::value`] sums them.
-    ///
-    /// With `a = R_kβ`, `d = R_kδ` formed with errors `e_a = γ_q|R_k||β|` and
-    /// `e_d = γ_q|R_k||δ|`, the formation moves the term by at most
-    /// `λ_k[|d̂|ᵀe_a + e_dᵀ|â| + e_dᵀe_a + |d̂|ᵀe_d + ½‖e_d‖²]`, and the `r`-term
-    /// sums with the scaling round by `γ_(r+2)·λ_k(|d̂|ᵀ|â| + ½‖d̂‖²)`; the sum
-    /// over terms adds `γ_T` of the total's magnitude.
-    pub fn penalty_increment(
-        &self,
-        betas: &[Array1<f64>],
-        deltas: &[Array1<f64>],
-    ) -> PenaltyIncrement {
-        let joint_betas = self.joint_coefficients(&|block| betas[block].view());
-        let joint_deltas = self.joint_coefficients(&|block| deltas[block].view());
-        let mut increment = 0.0_f64;
-        let mut magnitude = 0.0_f64;
-        let mut band = 0.0_f64;
-        for term in &self.terms {
-            let (beta, delta) = match term.block {
-                Some(block) => (betas[block].view(), deltas[block].view()),
-                None => (joint_betas.view(), joint_deltas.view()),
-            };
-            let beta = beta.slice(ndarray::s![term.columns.clone()]);
-            let delta = delta.slice(ndarray::s![term.columns.clone()]);
-            let root = term.root.as_ref();
-            let growth_q = gam_linalg::roundoff::accumulation_growth(term.row_terms());
-            let abs_root = root.mapv(f64::abs);
-            let a = root.dot(&beta) - term.target;
-            let d = root.dot(&delta);
-            let e_a = (abs_root.dot(&beta.mapv(f64::abs)) + term.target.abs()) * growth_q;
-            let e_d = abs_root.dot(&delta.mapv(f64::abs)) * growth_q;
-            let abs_a = a.mapv(f64::abs);
-            let abs_d = d.mapv(f64::abs);
-            let own = 0.5 * d.dot(&d);
-            increment += term.lambda * (d.dot(&a) + own);
-            let term_magnitude = term.lambda * (abs_d.dot(&abs_a) + own);
-            magnitude += term_magnitude;
-            band += term.lambda
-                * (abs_d.dot(&e_a)
-                    + e_d.dot(&abs_a)
-                    + e_d.dot(&e_a)
-                    + abs_d.dot(&e_d)
-                    + 0.5 * e_d.dot(&e_d))
-                + gam_linalg::roundoff::accumulation_growth(root.nrows() + 2) * term_magnitude;
-        }
-        PenaltyIncrement {
-            increment,
-            band: band + gam_linalg::roundoff::accumulation_growth(self.terms.len()) * magnitude,
-        }
-    }
 }
 
 /// Block `b`'s roots at `log_lambdas` and its curvature `S_λ = Σ_k λ_k R_kᵀR_k`
@@ -3305,11 +3237,7 @@ mod block_penalty_roots_tests {
             penalties: vec![PenaltyMatrix::Dense(penalty)],
             nullspace_dims: vec![1],
             initial_log_lambdas: array![log_lambda],
-            initial_beta: None,
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         };
         (vec![spec], vec![array![log_lambda]])
     }
@@ -3367,48 +3295,8 @@ mod block_penalty_roots_tests {
         }
     }
 
-    /// #2954 for #2977: `penalty_increment(β, δ)` is `value(β + δ) − value(β)`
-    /// against a double-double reference of `λ[(Rδ)ᵀ(Rβ) + ½‖Rδ‖²]`, which is that
-    /// difference exactly, within the band it states; and it is formed without
-    /// differencing two values, so its band is far below the values' own.
-    #[test]
-    fn the_penalty_increment_is_the_value_difference_within_its_band_2954() {
-        let (specs, log_lambdas) = reweighted_difference_block(30.0);
-        let roots = BlockPenaltyRoots::new(&specs, &log_lambdas, None).expect("roots");
-        let beta = near_null_beta();
-        let delta = Array1::from_iter((0..7).map(|j| 1.0e-4 * ((j * j) as f64 - 5.0)));
-        let increment =
-            roots.penalty_increment(std::slice::from_ref(&beta), std::slice::from_ref(&delta));
-        let term = &roots.terms()[0];
-        let a = dd_rows(&term.root, &beta);
-        let d = dd_rows(&term.root, &delta);
-        let reference = a
-            .iter()
-            .zip(d.iter())
-            .fold(DoubleDouble::ZERO, |acc, (&a_i, &d_i)| {
-                acc.add(d_i.mul(a_i)).add(d_i.mul(d_i).scale(0.5))
-            })
-            .scale(term.lambda)
-            .value();
-        let gap = (increment.increment - reference).abs();
-        assert!(
-            gap <= increment.band,
-            "increment {:e} against double-double {reference:e}: gap {gap:.3e} exceeds its band \
-             {:.3e}",
-            increment.increment,
-            increment.band
-        );
-        let value = roots.value(std::slice::from_ref(&beta));
-        assert!(
-            increment.band < value.band(),
-            "the direct increment's band {:.3e} must be below the value's own band {:.3e}",
-            increment.band,
-            value.band()
-        );
-    }
-
-    /// A direction held at a place is one more term: value, increment and gradient over the joint
-    /// coefficients are those of `½λ‖Rβ‖² + ½τ(vᵀβ − c)²`.
+    /// A direction held at a place is one more term: value and gradient over the joint coefficients
+    /// are those of `½λ‖Rβ‖² + ½τ(vᵀβ − c)²`.
     #[test]
     fn a_held_direction_is_one_more_term_of_the_penalty() {
         let (specs, log_lambdas) = reweighted_difference_block(2.0);
@@ -3433,47 +3321,12 @@ mod block_penalty_roots_tests {
         };
         let delta = Array1::from_iter((0..7).map(|j| 0.01 * ((j * j) as f64 - 5.0)));
         let (here, there) = (at(&beta), at(&(&beta + &delta)));
-        let increment =
-            roots.penalty_increment(std::slice::from_ref(&beta), std::slice::from_ref(&delta));
-        let bands = increment.band + here.band() + there.band();
-        assert!((increment.increment - (there.value - here.value)).abs() <= bands);
         let gradient = |beta: &Array1<f64>| {
             crate::covariance::joint_penalty_gradient(&[(0, 7)], roots.s_lambdas(), beta, Some(&bundle))
         };
         let mean_slope = 0.5 * (&gradient(&beta) + &gradient(&(&beta + &delta))).dot(&delta);
-        assert!((increment.increment - mean_slope).abs() <= 1e-12 * here.value);
-    }
-
-    /// #2954: value, gradient and curvature are one function. For a quadratic,
-    /// `value(β + δ) − value(β) = gᵀδ + ½δᵀHδ` exactly, with `g = S_λβ` and `H =
-    /// S_λ` from [`BlockPenaltyRoots::s_lambdas`]. At `λ = e³⁰` the two sides agree
-    /// within the increment's band plus the matrix products' own rounding,
-    /// `γ_(r+p+1)·λ(|δ|ᵀ|R|ᵀ|R||β| + ½|δ|ᵀ|R|ᵀ|R||δ|)`.
-    #[test]
-    fn the_curvature_is_the_hessian_of_the_root_value_at_large_lambda_2954() {
-        let (specs, log_lambdas) = reweighted_difference_block(30.0);
-        let roots = BlockPenaltyRoots::new(&specs, &log_lambdas, None).expect("roots");
-        let beta = near_null_beta();
-        let delta = Array1::from_iter((0..7).map(|j| 1.0e-4 * ((j * j) as f64 - 5.0)));
-        let increment =
-            roots.penalty_increment(std::slice::from_ref(&beta), std::slice::from_ref(&delta));
-        let s_lambda = &roots.s_lambdas()[0];
-        let model = delta.dot(&s_lambda.dot(&beta)) + 0.5 * delta.dot(&s_lambda.dot(&delta));
-        let term = &roots.terms()[0];
-        let abs_gram = term.root.mapv(f64::abs).t().dot(&term.root.mapv(f64::abs));
-        let abs_delta = delta.mapv(f64::abs);
-        let product_band =
-            gam_linalg::roundoff::accumulation_growth(term.root.nrows() + term.root.ncols() + 1)
-                * term.lambda
-                * (abs_delta.dot(&abs_gram.dot(&beta.mapv(f64::abs)))
-                    + 0.5 * abs_delta.dot(&abs_gram.dot(&abs_delta)));
-        let gap = (increment.increment - model).abs();
-        assert!(
-            gap <= increment.band + product_band,
-            "increment {:e} against gᵀδ + ½δᵀHδ = {model:e}: gap {gap:.3e} exceeds {:.3e}",
-            increment.increment,
-            increment.band + product_band
-        );
+        let bands = here.band() + there.band();
+        assert!((there.value - here.value - mean_slope).abs() <= bands + 1e-12 * here.value);
     }
 }
 

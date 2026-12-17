@@ -915,21 +915,3 @@ impl CustomFamily for GaussianLocationScaleFamily {
             )
     }
 }
-
-impl CustomFamilyGenerative for GaussianLocationScaleFamily {
-    fn generativespec(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<GenerativeSpec, String> {
-        validate_block_count::<GamlssError>("GaussianLocationScaleFamily", 2, block_states.len())?;
-        let mu = block_states[Self::BLOCK_MU].eta.clone();
-        let eta_log_sigma = &block_states[Self::BLOCK_LOG_SIGMA].eta;
-        let sigma = gamlss_rowwise_map(eta_log_sigma.len(), |i| {
-            logb_sigma_from_eta_scalar(self.sigma_floor, eta_log_sigma[i])
-        });
-        Ok(GenerativeSpec {
-            mean: mu,
-            noise: NoiseModel::Gaussian { sigma },
-        })
-    }
-}

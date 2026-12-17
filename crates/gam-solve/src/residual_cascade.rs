@@ -1,5 +1,4 @@
 //! Multiresolution residual cascade for scattered 2-3D smooths at large n (#1032).
-//! Sibling: the 2-D grid in [`gam_terms::grid_spline_2d`].
 //!
 //! Model. In metric-scaled coordinates `z = diag(metric)·x` the smooth is
 //!   `f(z) = P(z)'γ + Σ_l Σ_j c_{l,j} · φ(|z − ξ_{l,j}|/δ_l)`:
@@ -24,11 +23,10 @@
 //! Eliminating the polynomial layer and whitening by `D` leaves the Schur complement
 //! `B = VΘV'`. In its eigenbasis the determinant is `Σ log(1+θ_i/λ)` and the residual is
 //! `anchor − Σ p_i²/(θ_i+λ)`, with the polynomial layer's own residual as the anchor, so
-//! the score is a sum over modes at every λ. Interval arithmetic on that sum
-//! ([`AffineRemlProfile`]) encloses the score and its derivatives over whole λ cells, and
-//! the search certifies the global maximum. The eigenvalues are computed once per design;
-//! their memory bounds the widest design that λ can be selected for
-//! (`CERTIFIED_SPECTRUM_MAX`).
+//! the score is a sum over modes at every λ: the closed form of a Gaussian fit with one
+//! penalty, whose search isolates every stationary point and compares them all. The
+//! eigenvalues are computed once per design; their memory bounds the widest design that λ
+//! can be selected for (`CERTIFIED_SPECTRUM_MAX`).
 //!
 //! Refinement. One more level is warranted when the restricted likelihood of the design
 //! with every candidate center appended, at the same λ, is higher (#2759). Appending
@@ -51,16 +49,14 @@ use faer::sparse::{SparseColMat, SymbolicSparseColMat};
 use gam_linalg::packed_symmetric_spectrum::{
     packed_symmetric_spectrum_with_probe, packed_upper_len, packed_upper_row_offset,
 };
+use gam_linalg::roundoff::accumulation_growth;
 use gam_linalg::sparse_exact::{
     SparseExactFactor, SparseFactorPlan, factorize_sparse_spd_strict, logdet_from_factor,
     solve_sparse_spd,
 };
-use gam_math::score_opt::{
-    AffineRemlProfile, ClosedInterval, ScoreOptimumLocation, ScoreSearchError,
-    certified_ln_positive,
-};
-use gam_terms::grid_spline_2d::{chol_solve, cholesky_logdet};
 use ndarray::{Array1, ArrayView1};
+
+use crate::gaussian_reml::reml_log_lambda_of_spectrum;
 
 /// Bump support radius as a multiple of the level's covering radius. Centers of one
 /// level are at least one covering radius apart, which bounds the bumps over a point.
@@ -326,9 +322,8 @@ pub struct ResidualCascadeDesign {
     row_ptr: Vec<usize>,
     col_idx: Vec<u32>,
     vals: Vec<f64>,
-    /// Cholesky factor and log-determinant of the polynomial block of `X'WX`.
+    /// Cholesky factor of the polynomial block of `X'WX`.
     null_chol: Vec<f64>,
-    null_logdet: f64,
     /// Coefficients of the least-squares fit of the polynomial layer alone.
     trend: Vec<f64>,
     /// `X'W(y − trend)`.
@@ -454,30 +449,6 @@ pub enum ResidualCascadeError {
         columns: usize,
         certified_spectrum_max: usize,
     },
-    /// The score is flat at its own rounding around the maximum.
-    RemlOptimumResolutionFlat {
-        lo: f64,
-        hi: f64,
-        max_score_gap: f64,
-        score_resolution: f64,
-    },
-    /// The certified search spent its subdivision budget without selecting a λ. Carries
-    /// the penalized columns and the directions the sample identifies, because a score is
-    /// flat over stretches of λ where the former exceed the latter (#2546).
-    RemlScoreSearchUndecomposable {
-        columns: usize,
-        rank: usize,
-        identifiable: usize,
-        subdivisions: usize,
-        budget: usize,
-        log_lambda_lo: f64,
-        log_lambda_hi: f64,
-    },
-    /// Two candidates for the maximum are closer than their rounding.
-    RemlValueOrderingUnresolved {
-        maximum_excess: f64,
-        comparison_resolution: f64,
-    },
     /// A capacity was reached while one more level still raised the likelihood.
     Underresolved {
         levels: usize,
@@ -508,42 +479,6 @@ impl std::fmt::Display for ResidualCascadeError {
                  Schur eigendecomposition does not fit its memory budget ({columns} columns \
                  exceed {certified_spectrum_max}); fix log lambda explicitly"
             ),
-            Self::RemlOptimumResolutionFlat {
-                lo,
-                hi,
-                max_score_gap,
-                score_resolution,
-            } => write!(
-                f,
-                "residual cascade: REML optimum is value-resolved but not stationary on \
-                 [{lo}, {hi}] (maximum score gap {max_score_gap}, score resolution \
-                 {score_resolution})"
-            ),
-            Self::RemlScoreSearchUndecomposable {
-                columns,
-                rank,
-                identifiable,
-                subdivisions,
-                budget,
-                log_lambda_lo,
-                log_lambda_hi,
-            } => write!(
-                f,
-                "residual cascade: the certified REML score search spent {subdivisions} cell \
-                 subdivisions on log lambda in [{log_lambda_lo}, {log_lambda_hi}] without \
-                 decomposing it, exceeding the budget {budget}; the design has {rank} \
-                 penalized modes ({columns} columns) against {identifiable} identifiable \
-                 directions"
-            ),
-            Self::RemlValueOrderingUnresolved {
-                maximum_excess,
-                comparison_resolution,
-            } => write!(
-                f,
-                "residual cascade: selected REML representative can trail another exact \
-                 candidate by {maximum_excess}, beyond comparison resolution \
-                 {comparison_resolution}"
-            ),
             Self::Underresolved {
                 levels,
                 centers,
@@ -568,62 +503,53 @@ impl std::fmt::Display for ResidualCascadeError {
 
 impl std::error::Error for ResidualCascadeError {}
 
+/// Cholesky factor `L` of a row-major `p × p` matrix, in its lower triangle.
+fn cholesky_in_place(a: &mut [f64], p: usize) -> Result<(), String> {
+    for j in 0..p {
+        let diagonal = a[j * p + j];
+        let subtracted: f64 = (0..j).map(|t| a[j * p + t].powi(2)).sum();
+        let pivot = diagonal - subtracted;
+        // One product and one subtraction per term: a pivot within their rounding is not told
+        // from zero (#2469). Points on a line in the plane end here.
+        let band = accumulation_growth(2 * j + 1) * (diagonal.abs() + subtracted);
+        if !(pivot.is_finite() && pivot > band) {
+            return Err(format!(
+                "residual cascade: the points do not span every direction, so the polynomial layer \
+                 is not determined (pivot {pivot} of column {j})"
+            ));
+        }
+        let root = pivot.sqrt();
+        a[j * p + j] = root;
+        for i in j + 1..p {
+            let product: f64 = (0..j).map(|t| a[i * p + t] * a[j * p + t]).sum();
+            a[i * p + j] = (a[i * p + j] - product) / root;
+        }
+    }
+    Ok(())
+}
+
+/// Solve `LL'x = b` with the factor of [`cholesky_in_place`].
+fn cholesky_solve(l: &[f64], p: usize, b: &[f64]) -> Vec<f64> {
+    let mut x = b.to_vec();
+    for i in 0..p {
+        let known: f64 = (0..i).map(|t| l[i * p + t] * x[t]).sum();
+        x[i] = (x[i] - known) / l[i * p + i];
+    }
+    for i in (0..p).rev() {
+        let known: f64 = (i + 1..p).map(|t| l[t * p + i] * x[t]).sum();
+        x[i] = (x[i] - known) / l[i * p + i];
+    }
+    x
+}
+
 /// The profiled REML score of a design as a function of λ alone: the positive
 /// eigenvalues `θ_i` of the whitened Schur complement and the response's squared
 /// coordinates `p_i²` in its eigenbasis.
 struct CascadeRemlProfile {
     eigenvalue: Vec<f64>,
-    /// Penalty scale of each mode: 1 after whitening. [`AffineRemlProfile`] reads the
-    /// pencil `θ_i + λ·1` as two slices.
-    penalty: Vec<f64>,
     projected_square: Vec<f64>,
     /// Residual of the polynomial layer alone, the limit for large λ.
-    anchor_energy: [f64; 1],
-    null_logdet: f64,
-    dof: f64,
-}
-
-impl CascadeRemlProfile {
-    /// The interval of log λ that holds every transition `λ ~ θ_i`: outside it each mode
-    /// is within `√ε` of its limit for small or large λ.
-    fn log_lambda_domain(&self) -> Result<(f64, f64), String> {
-        let smallest = self.eigenvalue.iter().copied().fold(f64::INFINITY, f64::min);
-        let largest = self.eigenvalue.iter().copied().fold(0.0, f64::max);
-        if !(smallest.is_finite() && largest.is_finite()) {
-            return Err(
-                "residual cascade: the data identify no positive penalized Schur mode; log lambda \
-                 is not estimable"
-                    .into(),
-            );
-        }
-        let ln = |value: f64| {
-            certified_ln_positive(value).ok_or_else(|| {
-                format!("residual cascade: could not enclose the logarithm of {value}")
-            })
-        };
-        let resolution = ln(f64::EPSILON.sqrt())?;
-        let lo = ln(smallest)?.add(resolution).lo.max(ln(f64::MIN_POSITIVE)?.lo);
-        let hi = ln(largest)?.sub(resolution).hi.min(ln(f64::MAX)?.lo);
-        if !(lo.is_finite() && hi.is_finite() && lo < hi) {
-            return Err(format!(
-                "residual cascade: invalid spectrum-derived log-lambda domain [{lo}, {hi}]"
-            ));
-        }
-        Ok((lo, hi))
-    }
-
-    fn score(&self) -> Result<AffineRemlProfile<'_>, String> {
-        AffineRemlProfile::new(
-            &self.eigenvalue,
-            &self.penalty,
-            &self.projected_square,
-            &self.anchor_energy,
-            self.dof,
-            self.eigenvalue.len(),
-            self.null_logdet,
-        )
-        .map_err(|error| format!("residual cascade: affine spectral profile rejected: {error}"))
-    }
+    anchor_energy: f64,
 }
 
 impl ResidualCascadeDesign {
@@ -744,9 +670,7 @@ impl ResidualCascadeDesign {
             }
             row_ptr.push(col_idx.len());
         }
-        let null_logdet = cholesky_logdet(&mut gram, m).map_err(|error| {
-            format!("residual cascade: polynomial null-space factorization failed: {error}")
-        })?;
+        cholesky_in_place(&mut gram, m)?;
         let widest = geometry.z_range[..dim].iter().copied().fold(0.0, f64::max);
         let mut design = ResidualCascadeDesign {
             geometry: Arc::new(geometry),
@@ -758,7 +682,6 @@ impl ResidualCascadeDesign {
             col_idx,
             vals,
             null_chol: gram,
-            null_logdet,
             trend: vec![0.0; m],
             rhs: Vec::new(),
             pen_diag: vec![0.0; m],
@@ -768,7 +691,7 @@ impl ResidualCascadeDesign {
         // of the response from zero.
         for _ in 0..2 {
             let moments = design.moments(&design.residuals(&design.trend));
-            let correction = chol_solve(&design.null_chol, m, &moments);
+            let correction = cholesky_solve(&design.null_chol, m, &moments);
             for (coefficient, correction) in design.trend.iter_mut().zip(correction) {
                 *coefficient += correction;
             }
@@ -870,7 +793,6 @@ impl ResidualCascadeDesign {
             col_idx,
             vals,
             null_chol: self.null_chol.clone(),
-            null_logdet: self.null_logdet,
             trend: self.trend.clone(),
             rhs: Vec::new(),
             pen_diag,
@@ -1021,7 +943,7 @@ impl ResidualCascadeDesign {
         let mut eliminated = vec![0.0_f64; q * rank];
         for j in 0..rank {
             let column: Vec<f64> = (0..q).map(|k| cross[k * rank + j]).collect();
-            for (k, value) in chol_solve(&self.null_chol, q, &column).into_iter().enumerate() {
+            for (k, value) in cholesky_solve(&self.null_chol, q, &column).into_iter().enumerate() {
                 eliminated[k * rank + j] = value;
             }
         }
@@ -1071,12 +993,9 @@ impl ResidualCascadeDesign {
             .map(|(&value, &coordinate)| (value, coordinate * coordinate))
             .unzip();
         Ok(CascadeRemlProfile {
-            penalty: vec![1.0; eigenvalue.len()],
             eigenvalue,
             projected_square,
-            anchor_energy: [self.misfit(&self.trend)],
-            null_logdet: self.null_logdet,
-            dof: self.residual_degrees_of_freedom(),
+            anchor_energy: self.misfit(&self.trend),
         })
     }
 
@@ -1181,9 +1100,8 @@ impl ResidualCascadeDesign {
         }))
     }
 
-    /// Fit with `log λ` at the certified global maximum of the REML score: every
-    /// stationary interval of the domain is isolated from enclosures of the derivative,
-    /// refined, and compared with both ends.
+    /// Fit with `log λ` at the global maximum of the REML score: every stationary point of
+    /// the domain is isolated by enclosures of the derivatives and compared with both ends.
     pub fn fit_reml(&self) -> Result<ResidualCascadeFit, ResidualCascadeError> {
         if self.m > CERTIFIED_SPECTRUM_MAX {
             return Err(ResidualCascadeError::RemlScoreProofUnavailable {
@@ -1192,67 +1110,32 @@ impl ResidualCascadeDesign {
             });
         }
         let profile = self.reml_profile()?;
-        let score = profile.score()?;
-        let (lo, hi) = profile.log_lambda_domain()?;
-        let failed = |error: &dyn std::fmt::Display| {
-            format!("residual cascade: REML stationary isolation failed: {error}")
-        };
-        let search = match score.maximize_value_ordered(lo, hi, f64::EPSILON.sqrt()) {
-            Ok(search) => search,
-            Err(ScoreSearchError::SubdivisionBudget {
-                subdivisions,
-                budget,
-                ..
-            }) => {
-                return Err(ResidualCascadeError::RemlScoreSearchUndecomposable {
-                    columns: self.m,
-                    rank: self.num_centers(),
-                    identifiable: self.identifiable_directions(),
-                    subdivisions,
-                    budget,
-                    log_lambda_lo: lo,
-                    log_lambda_hi: hi,
-                });
-            }
-            Err(error) => return Err(failed(&error).into()),
-        };
-        let ordering = &search.value_certificate;
-        if ordering.maximum_excess > ordering.comparison_resolution {
-            return Err(ResidualCascadeError::RemlValueOrderingUnresolved {
-                maximum_excess: ordering.maximum_excess,
-                comparison_resolution: ordering.comparison_resolution,
-            });
+        if profile.eigenvalue.is_empty() {
+            return Err(ResidualCascadeError::Computation(
+                "residual cascade: the data identify no positive penalized Schur mode; log lambda \
+                 is not estimable"
+                    .into(),
+            ));
         }
-        let bracket = match search.location {
-            ScoreOptimumLocation::LowerBoundary => ClosedInterval::point(search.lower_boundary.x),
-            ScoreOptimumLocation::UpperBoundary => ClosedInterval::point(search.upper_boundary.x),
-            ScoreOptimumLocation::Stationary(index) => search.stationary_points[index].bracket,
-            ScoreOptimumLocation::ResolutionFlat(index) => {
-                let flat = &search.resolution_flat_regions[index];
-                return Err(ResidualCascadeError::RemlOptimumResolutionFlat {
-                    lo: flat.bracket.lo,
-                    hi: flat.bracket.hi,
-                    max_score_gap: flat.max_score_gap,
-                    score_resolution: flat.score_resolution,
-                });
-            }
-        };
-        let kkt = score
-            .enclose(bracket.lo, bracket.hi)
-            .map_err(|error| failed(&error))?;
-        let kkt_holds = match search.location {
-            ScoreOptimumLocation::LowerBoundary => kkt.derivative.hi <= 0.0,
-            ScoreOptimumLocation::UpperBoundary => kkt.derivative.lo >= 0.0,
-            ScoreOptimumLocation::Stationary(_) | ScoreOptimumLocation::ResolutionFlat(_) => {
-                kkt.derivative.contains_zero() && kkt.curvature.hi < 0.0
-            }
-        };
-        if !kkt_holds {
-            return Err(ResidualCascadeError::Computation(format!(
-                "residual cascade: exact-real REML KKT certificate failed on {bracket:?}: {kkt:?}"
-            )));
-        }
-        Ok(self.fit_at(search.optimum.x)?)
+        // `θ + λ = θ(1 + λδ)` with `δ = 1/θ`, and `p²/θ` is what a mode explains at λ = 0.
+        let modes: Vec<(f64, f64)> = profile
+            .eigenvalue
+            .iter()
+            .zip(&profile.projected_square)
+            .rev()
+            .map(|(&theta, &square)| (theta.recip(), square / theta))
+            .collect();
+        let explained: f64 = modes.iter().map(|mode| mode.1).sum();
+        // No fit gets below the scatter around the site means; only rounding does.
+        let residual = (profile.anchor_energy - explained).max(self.data.scatter);
+        let log_lambda = reml_log_lambda_of_spectrum(
+            &modes,
+            residual,
+            profile.anchor_energy,
+            self.data.rows - self.geometry.nullity(),
+        )
+        .map_err(|error| format!("residual cascade: {error}"))?;
+        Ok(self.fit_at(log_lambda)?)
     }
 
     /// Restricted degrees of freedom of the training rows.
@@ -2203,39 +2086,33 @@ mod tests {
         }
     }
 
-    /// The spectral score λ is selected on is the restricted likelihood of the factorized
-    /// fit up to a constant, and its derivative is the slope of that likelihood.
+    /// The λ selected from the spectrum maximizes the restricted likelihood of the factorized
+    /// fits: its slope vanishes there, and no other λ has a higher one.
     ///
-    /// The slope comes from the factorized likelihood. That carries noise near 1e-12, so
-    /// the step is `(3·noise/|S'''|)^{1/3} ≈ 1e-4` and Richardson extrapolation removes the
-    /// `h²` term.
+    /// The likelihood carries noise near 1e-12, so the step of the slope is
+    /// `(3·noise/|S'''|)^{1/3} ≈ 1e-4`, and Richardson extrapolation removes the `h²` term.
     #[test]
-    fn the_spectral_score_is_the_factorized_likelihood() {
-        let sample = Sample::lattice(6);
-        let design = sample.design(2.0, 2);
-        let profile = design.reml_profile().expect("profile");
-        let score = profile.score().expect("score");
-        let direct = |log_lambda: f64| {
-            let fit = design.fit_at(log_lambda).expect("fit");
-            fit.restricted_loglik + 0.5 * fit.residual_degrees_of_freedom()
+    fn the_selected_lambda_maximizes_the_factorized_likelihood() {
+        let design = Sample::lattice(6).design(2.0, 2);
+        let fit = design.fit_reml().expect("REML fit");
+        let best = fit.restricted_loglik;
+        let direct =
+            |log_lambda: f64| design.fit_at(log_lambda).expect("fit").restricted_loglik;
+        let central = |h: f64| {
+            (direct(fit.log_lambda() + h) - direct(fit.log_lambda() - h)) / (2.0 * h)
         };
-        for log_lambda in [-4.0, 0.0, 3.0] {
-            let jet = score.evaluate(log_lambda).expect("score");
+        let slope = (4.0 * central(0.5e-4) - central(1.0e-4)) / 3.0;
+        assert!(slope.abs() <= 4.0 * f64::EPSILON.sqrt(), "slope {slope} at the optimum");
+        for step in -40..=40 {
+            let log_lambda = 0.5 * f64::from(step);
             let value = direct(log_lambda);
             assert!(
-                (jet.value - value).abs() <= f64::EPSILON.sqrt() * (1.0 + value.abs()),
-                "score {} against likelihood {value} at {log_lambda}",
-                jet.value
-            );
-            let central =
-                |h: f64| (direct(log_lambda + h) - direct(log_lambda - h)) / (2.0 * h);
-            let slope = (4.0 * central(0.5e-4) - central(1.0e-4)) / 3.0;
-            assert!(
-                (jet.derivative - slope).abs() <= f64::EPSILON.sqrt() * (1.0 + slope.abs()),
-                "derivative {} against slope {slope} at {log_lambda}",
-                jet.derivative
+                value <= best + f64::EPSILON.sqrt() * (1.0 + best.abs()),
+                "likelihood {value} at {log_lambda} is above {best} at {}",
+                fit.log_lambda()
             );
         }
+        assert!(direct(fit.log_lambda() - 0.5) < best && direct(fit.log_lambda() + 0.5) < best);
     }
 
     /// #2759: the Occam term read off two restricted likelihoods is `log det(S/(λd))` of the
@@ -2277,7 +2154,8 @@ mod tests {
                 }
                 schur[a * width + a] += 1.0;
             }
-            let occam = cholesky_logdet(&mut schur, width).expect("Schur log-determinant");
+            cholesky_in_place(&mut schur, width).expect("Schur complement");
+            let occam: f64 = (0..width).map(|a| 2.0 * schur[a * width + a].ln()).sum();
             let wider_fit = wider.fit_at(log_lambda).expect("wider fit");
             let comparison = level_evidence(&fit, &wider_fit).expect("comparison");
             assert!(

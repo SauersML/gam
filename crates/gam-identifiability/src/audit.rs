@@ -4,8 +4,8 @@
 //! resolve it, or a penalty does where they do not. The rows are read through
 //! their QR factor and not through `JᵀJ`: the Gram squares the singular values,
 //! so a calendar year beside its square would count as redundant although every
-//! row tells the two apart. [`Information`] holds that factor and the
-//! penalties, and every verdict is read off its [`Relations`]: the rank, the
+//! row tells the two apart. `Information` holds that factor and the
+//! penalties, and every verdict is read off its `Relations`: the rank, the
 //! columns that yield, and whether to refuse.
 //!
 //! For a null vector `v`, `β` and `β + t·v` give every row the same predictor

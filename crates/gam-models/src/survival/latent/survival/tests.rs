@@ -334,14 +334,7 @@
                 name: (*name).to_string(),
                 design: DesignMatrix::Dense(DenseDesignMatrix::from(Array2::zeros((n, *p)))),
                 offset: Array1::zeros(n),
-                penalties: Vec::new(),
-                nullspace_dims: Vec::new(),
-                initial_log_lambdas: Array1::zeros(0),
-                initial_beta: None,
-                gauge_priority: 100,
-                jacobian_callback: None,
-                stacked_design: None,
-                stacked_offset: None,
+                ..ParameterBlockSpec::defaults()
             })
             .collect()
     }
@@ -1593,7 +1586,6 @@
         let beta = survival_stress_test_joint_beta();
         let states = latent_survival_states_from_joint_beta(&family, &beta);
         let total = family.joint_slices().total;
-        assert!(family.joint_jeffreys_information_contracted_trace_hessian_available());
         // Signed and indefinite: callers fold gate and floor motion into W, so a
         // weight that happened to be PSD would not exercise the contract.
         let weight = Array2::from_shape_fn((total, total), |(i, j)| {

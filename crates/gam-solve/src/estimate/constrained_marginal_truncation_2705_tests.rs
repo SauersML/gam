@@ -22,6 +22,7 @@
 //! quantity written as `(P L)(P L)ᵀ + (G L_C)(G L_C)ᵀ` has a sum-of-squares
 //! diagonal and cannot.
 
+use super::*;
 use crate::constrained_posterior::{
     ConePosteriorMomentDecline, ConePropernessEvidence, ConstrainedPosteriorCorrection,
     ConstrainedPosteriorGeometry, constrained_posterior_correction_from_covariance,
@@ -53,7 +54,7 @@ fn fully_pinned_correction(covariance: &Array2<f64>, overshoot_ulps: f64) -> Con
         removed_normal_variance: array![[w * (1.0 + overshoot_ulps * f64::EPSILON)]],
         normal_mean_shift: array![0.0_f64],
         rows: vec![0],
-        normal_upper_limits: vec![f64::INFINITY],
+        walls: gam_problem::LinearInequalityConstraints { a: Array2::zeros((0, 1)), b: Array1::zeros(0) },
     }
 }
 
@@ -347,4 +348,62 @@ fn the_corrected_law_is_the_average_over_log_lambda_beside_an_active_bound() {
     // The same width about the centre of the conditional law is a sixth too wide.
     let (_, kept) = corrected(&Array1::zeros(2));
     assert!(kept > 1.15, "the slope must matter here for the two bounds to test it: {kept}");
+}
+
+/// The published correction and Hessian give back the published covariance: a parametric
+/// covariate far from zero is centred and scaled for the solve, and the corrected law moves back
+/// with its columns.
+#[test]
+fn a_fit_publishes_the_corrected_law_of_its_own_columns() {
+    let n = 60;
+    let x = Array2::from_shape_fn((n, 4), |(i, j)| {
+        let t = (i as f64 + 0.5) / n as f64;
+        [1.0, 40.0 + 5.0 * (11.0 * t).sin(), t - 0.5, (6.0 * t).cos()][j]
+    });
+    let y = Array1::from_shape_fn(n, |i| {
+        0.3 * x[[i, 1]] + 0.1 * x[[i, 2]] + 0.7 * x[[i, 3]] + 0.5 * ((i * i) as f64).sin()
+    });
+    let options = FitOptions {
+        max_iter: 200,
+        tol: 1e-10,
+        nullspace_dims: vec![0],
+        linear_constraints: Some(
+            LinearInequalityConstraints::new(array![[0.0, 0.0, 1.0, 0.0]], array![0.0])
+                .expect("one bound on one coefficient"),
+        ),
+        ..FitOptions::default()
+    };
+    let fit = fit_gamwith_heuristic_log_lambdas(
+        x,
+        y.view(),
+        Array1::ones(n).view(),
+        Array1::zeros(n).view(),
+        &[BlockwisePenalty::new(2..4, Array2::eye(2))],
+        None,
+        LikelihoodSpec::gaussian_identity(),
+        &options,
+    )
+    .expect("a bounded Gaussian fit");
+    let geometry = fit.geometry.as_ref().expect("a constrained fit keeps its geometry");
+    let posterior = geometry.constrained_posterior.as_ref().expect("a truncated posterior");
+    let hessian = geometry.penalized_hessian.as_array();
+    let scale = fit.coefficient_covariance_scale().expect("a profiled scale");
+    let conditional = hessian
+        .cholesky(faer::Side::Lower)
+        .expect("a positive definite Hessian")
+        .solve_mat(&Array2::eye(4))
+        * scale;
+    let (ambient, law) = posterior
+        .smoothing_corrected(
+            &conditional,
+            fit.smoothing_correction().expect("one smoothing parameter was searched"),
+            &posterior.slope_at_mode(hessian, scale).expect("available moments"),
+        )
+        .expect("the corrected law");
+    let rebuilt = law.covariance(&ambient).expect("a covariance");
+    let published = fit.covariance_corrected.as_ref().expect("a corrected covariance");
+    for ((i, j), &value) in published.indexed_iter() {
+        let unit = (published[[i, i]] * published[[j, j]]).sqrt();
+        assert!((value - rebuilt[[i, j]]).abs() <= 1e-6 * unit, "({i}, {j}): {rebuilt} for {published}");
+    }
 }

@@ -2,7 +2,7 @@
 ``observation_interval``, the split-conformal band and ``diagnose(data)`` at their
 DEFAULTS -- and ``diagnose`` has no switch to ask for anything else.
 
-    m = gamfit.fit(d, "y ~ s(x, shape='monotone-increasing')")
+    m = gamfit.fit(d, "y ~ s(x, shape='monotone_increasing')")
     m.summary().covariance_kind          # 'smoothing-corrected'
     m.predict(grid, interval=0.95)
     # GamfitError: prediction failed: Invalid input: inequality-truncated credible
@@ -79,7 +79,7 @@ pytest.importorskip("gamfit._rust")
 import gamfit
 
 _GRID = {"x": np.linspace(0.05, 0.95, 7)}
-_SHAPES = ["monotone-increasing", "monotone-decreasing"]
+_SHAPES = ["monotone_increasing", "monotone_decreasing"]
 
 
 def _data() -> dict[str, Any]:

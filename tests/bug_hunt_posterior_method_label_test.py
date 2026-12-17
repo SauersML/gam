@@ -22,7 +22,7 @@ def _sample(family: str) -> Any:
     eta = 1.5 * np.sin(2.0 * np.pi * x)
     response = {
         "gaussian": eta + 0.3 * rng.standard_normal(n),
-        "binomial-logit": (rng.random(n) < 1.0 / (1.0 + np.exp(-eta))).astype(float),
+        "binomial": (rng.random(n) < 1.0 / (1.0 + np.exp(-eta))).astype(float),
         "poisson": rng.poisson(np.exp(0.8 + eta)).astype(float),
     }[family]
     data = {"x": x, "y": response}
@@ -32,7 +32,7 @@ def _sample(family: str) -> Any:
 
 @pytest.mark.parametrize(
     ("family", "method", "exact"),
-    [("gaussian", "laplace", False), ("binomial-logit", "hmc", True), ("poisson", "hmc", True)],
+    [("gaussian", "laplace", False), ("binomial", "hmc", True), ("poisson", "hmc", True)],
 )
 def test_method_names_the_sampler_that_ran(family: str, method: str, exact: bool) -> None:
     posterior = _sample(family)

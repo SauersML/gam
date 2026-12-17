@@ -9,7 +9,7 @@ use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily};
 use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
 };
-use gam_predict::{PredictUncertaintyOptions, predict_gamwith_uncertainty};
+use gam_predict::{RowTerms, predict_gam_posterior};
 use gam_solve::model_types::FittedLinkState;
 use ndarray::Array1;
 use rand::{RngExt, SeedableRng, rngs::StdRng};
@@ -70,13 +70,13 @@ fn beta_logistic_link_recovers_probabilities() {
     let design = build_term_collection_design(ds.values.view(), &fit.resolvedspec)
         .expect("frozen prediction design");
     let offset = Array1::zeros(N);
-    let prediction = predict_gamwith_uncertainty(
+    let prediction = predict_gam_posterior(
         design.design,
-        fit.fit.beta.view(),
         offset.view(),
-        fitted_family,
+        &fitted_family,
         &fit.fit,
-        &PredictUncertaintyOptions::default(),
+        None,
+        RowTerms::default(),
     )
     .expect("posterior-mean beta-logistic predictions");
     let probabilities = prediction.mean.to_vec();

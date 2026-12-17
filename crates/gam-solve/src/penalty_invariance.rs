@@ -95,9 +95,7 @@
 //! # What it does NOT claim
 //!
 //! Nothing here says the deflated directions are minima. It says they are not
-//! MEASUREMENTS — the sibling distinction `gam_math::score_opt` already draws
-//! when it reports that a request is unsatisfiable rather than that a bound was
-//! violated (#2614).
+//! MEASUREMENTS (#2614).
 
 use gam_terms::construction::CanonicalPenalty;
 use ndarray::{Array1, Array2};
@@ -502,10 +500,8 @@ impl PenaltyMapInvariance {
         };
 
         // The one number that decides whether the curvature certificate gets to
-        // deflate anything, printed in the DEFECT's units and with the bar it
-        // was decided against. Without this line a redundancy warning and a
-        // `structural_zero = 0` classification sit in the same log with nothing
-        // connecting them, which is exactly the state #2748 was found in.
+        // deflate anything, in the DEFECT's units and with the bar it was
+        // decided against (#2748).
         log::trace!(
             "[PENALTY-INVARIANCE] k={k} rank={rank} certified_nullity={} \
              defect_floor={operator_error:.6e} pivot_defects={:?} gram_diagonal={:?} \
@@ -528,10 +524,10 @@ impl PenaltyMapInvariance {
     /// Lift the invariance to the outer coordinate vector.
     ///
     /// `t = diag(lambda)^{-1} w` is the tangent, at `lambda`, of the curve in
-    /// `rho` that the straight line `lambda + s w` traces. `theta_dimension`
-    /// and `rho_offset` embed it into a wider outer vector (the exact-joint
-    /// spatial route optimises `theta = (rho, psi)`; a mixture/SAS route
-    /// appends link coordinates), leaving every non-`rho` coordinate zero:
+    /// `rho` that the straight line `lambda + s w` traces. `rho` leads the outer
+    /// vector of length `theta_dimension` (the exact-joint spatial route
+    /// optimises `theta = (rho, psi)`; a mixture/SAS route appends link
+    /// coordinates), and every coordinate after it stays zero:
     /// those coordinates are not part of the invariance, and the identity above
     /// holds for the embedded vector because its non-`rho` components vanish.
     ///
@@ -541,13 +537,12 @@ impl PenaltyMapInvariance {
         &self,
         lambdas: &Array1<f64>,
         theta_dimension: usize,
-        rho_offset: usize,
     ) -> Option<Array2<f64>> {
         let k = self.basis.nrows();
         if self.basis.ncols() == 0 || k == 0 {
             return None;
         }
-        if lambdas.len() != k || rho_offset + k > theta_dimension {
+        if lambdas.len() != k || k > theta_dimension {
             return None;
         }
         if !lambdas.iter().all(|value| value.is_finite() && *value > 0.0) {
@@ -556,7 +551,7 @@ impl PenaltyMapInvariance {
         let mut lifted = Array2::<f64>::zeros((theta_dimension, self.basis.ncols()));
         for column in 0..self.basis.ncols() {
             for row in 0..k {
-                lifted[[rho_offset + row, column]] = self.basis[[row, column]] / lambdas[row];
+                lifted[[row, column]] = self.basis[[row, column]] / lambdas[row];
             }
         }
         orthonormalize_columns(&lifted)

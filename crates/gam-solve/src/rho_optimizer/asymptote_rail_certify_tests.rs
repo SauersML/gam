@@ -606,10 +606,8 @@ fn gradient_floor_absorbs_at_most_max_interior_gradient_weyl_bound() {
 }
 
 /// #2388: the tail-probe ladder must never step the probed coordinate
-/// outside its own box interval. Past a box bound the ρ-gradient assembly
-/// reports the #197 frozen-axis projection — a literal `0.0` — so an
-/// out-of-box probe fabricates a hard-zero tail row (`1.531e0 → 0.000e0` in
-/// one e-fold in the #2388 evidence). The ladder stops at the midpoint of the
+/// outside its own box interval, where the criterion is not evidence about this
+/// rail's tail. The ladder stops at the midpoint of the
 /// coordinate's box, so every probe is strictly inside it and on this rail's
 /// half, and the in-domain rows alone confirm the exact tail.
 #[test]

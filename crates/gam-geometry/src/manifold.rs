@@ -746,40 +746,52 @@ pub(crate) fn symmetric_eigen(a: &Array2<f64>) -> GeometryResult<(Array1<f64>, A
         .map_err(|_| GeometryError::Singular("symmetric eigendecomposition failed"))
 }
 
+/// `V·diag(d)·Vᵀ`.
+pub(crate) fn spectral_reconstruct(evecs: &Array2<f64>, diagonal: &Array1<f64>) -> Array2<f64> {
+    use gam_linalg::faer_ndarray::{fast_ab, fast_abt};
+    fast_abt(&fast_ab(evecs, &Array2::from_diag(diagonal)), evecs)
+}
+
+/// Pull a symmetric cotangent back through the derivative of a matrix function at
+/// `A = V·diag(λ)·Vᵀ`. The Daleckii–Krein map `H ↦ V (Φ ∘ (Vᵀ H V)) Vᵀ` is its own adjoint
+/// in the Frobenius pairing, because the divided differences `Φ` are symmetric.
+pub(crate) fn spectral_pullback(
+    evecs: &Array2<f64>,
+    evals: &Array1<f64>,
+    divided_difference: impl Fn(f64, f64) -> f64,
+    cotangent: &Array2<f64>,
+) -> Array2<f64> {
+    use gam_linalg::faer_ndarray::{fast_ab, fast_abt, fast_atb};
+    let mut inner = fast_ab(&fast_atb(evecs, cotangent), evecs);
+    for ((i, j), value) in inner.indexed_iter_mut() {
+        *value *= divided_difference(evals[i], evals[j]);
+    }
+    fast_abt(&fast_ab(evecs, &inner), evecs)
+}
+
+/// `f(A)` for a symmetric `A` whose eigenvalues must be positive.
 pub(crate) fn spectral_map_spd(
     a: &Array2<f64>,
     f: impl Fn(f64) -> GeometryResult<f64>,
 ) -> GeometryResult<Array2<f64>> {
-    let (evals, evecs) = symmetric_eigen(a)?;
-    let n = a.nrows();
-    let mut diag = Array2::<f64>::zeros((n, n));
-    for i in 0..n {
-        if evals[i] <= 0.0 || !evals[i].is_finite() {
+    spectral_map_symmetric(a, |value| {
+        if value <= 0.0 || !value.is_finite() {
             return Err(GeometryError::InvalidPoint(
                 "SPD eigenvalue is not positive",
             ));
         }
-        diag[[i, i]] = f(evals[i])?;
-    }
-    // Reconstruction V·f(Λ)·Vᵀ: two dense n×n products GPU-dispatched via
-    // fast_ab/fast_abt for large ambient dimension.
-    use gam_linalg::faer_ndarray::{fast_ab, fast_abt};
-    Ok(fast_abt(&fast_ab(&evecs, &diag), &evecs))
+        f(value)
+    })
 }
 
+/// `f(A)` for a symmetric `A`.
 pub(crate) fn spectral_map_symmetric(
     a: &Array2<f64>,
     f: impl Fn(f64) -> GeometryResult<f64>,
 ) -> GeometryResult<Array2<f64>> {
     let (evals, evecs) = symmetric_eigen(a)?;
-    let n = a.nrows();
-    let mut diag = Array2::<f64>::zeros((n, n));
-    for i in 0..n {
-        diag[[i, i]] = f(evals[i])?;
-    }
-    // Reconstruction V·f(Λ)·Vᵀ, GPU-dispatched via fast_ab/fast_abt.
-    use gam_linalg::faer_ndarray::{fast_ab, fast_abt};
-    Ok(fast_abt(&fast_ab(&evecs, &diag), &evecs))
+    let mapped = evals.iter().map(|&value| f(value)).collect::<GeometryResult<_>>()?;
+    Ok(spectral_reconstruct(&evecs, &mapped))
 }
 
 /// Dense matrix exponential `exp(A)` via scaling-and-squaring with a truncated

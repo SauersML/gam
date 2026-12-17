@@ -2735,8 +2735,6 @@ pub fn build_measure_jet_basis(
                     .with_structural_null_frame(null_frame.clone(), "measure-jet scale penalty")?,
                 source: PenaltySource::MeasureJetScale { level },
                 normalization_scale: c_l,
-                kronecker_factors: None,
-                op: None,
             });
         }
     } else {
@@ -2761,8 +2759,6 @@ pub fn build_measure_jet_basis(
                 .with_structural_null_frame(null_frame.clone(), "measure-jet primary penalty")?,
             source: PenaltySource::Primary,
             normalization_scale: c_primary,
-            kronecker_factors: None,
-            op: None,
         });
     }
     // Explicit null recovery is a genuine statistical component: penalize the
@@ -2778,8 +2774,6 @@ pub fn build_measure_jet_basis(
                 .scaled(1.0 / c_null, "normalized measure-jet null-function penalty")?,
             source: PenaltySource::DoublePenaltyNullspace,
             normalization_scale: c_null,
-            kronecker_factors: None,
-            op: None,
         });
         // The chart of a frozen fit can have taken the whole affine head. The ridge then
         // goes here as it did in the fit, so that every trial of the range search has the
@@ -2821,7 +2815,6 @@ pub fn build_measure_jet_basis(
             // centers' frame — the errors-in-variables input-noise scale (#2225).
             sigma_coord,
         },
-        joint_null_rotation: None,
     })
 }
 
@@ -3176,8 +3169,6 @@ pub fn build_measure_jet_basis_psi_derivatives(
     Ok(AnisoBasisPsiDerivatives {
         design_first,
         design_second_diag,
-        design_second_cross: Vec::new(),
-        design_second_cross_pairs: Vec::new(),
         penalties_first,
         penalties_second_diag,
         penalties_cross_pairs: pairs,

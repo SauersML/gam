@@ -12,7 +12,7 @@ data["y"] = np.sin(data.x) + 0.5 * data.z + rng.normal(0, 0.3, n)
 
 model = gamfit.fit(data, "y ~ s(x) + s(z)")
 print(model.summary())
-print(model.basis_check(data))
+print(model.summary().basis_checks)
 model.plot(data, kind="residuals")
 ```
 
@@ -21,7 +21,7 @@ there are three questions left, in this order.
 
 ## 1. Is each basis large enough?
 
-`basis_check` tests whether the residuals still have structure that a smooth's
+`basis_checks` tests whether the residuals still have structure that a smooth's
 basis cannot represent.
 
 | Field | Meaning |
@@ -85,7 +85,9 @@ model.smoothing_parameters()
 ```
 
 `reml_score` is `None` when the model reproduces the response exactly, because no
-finite score exists then.
+finite score exists then. It is also `None` for a fit with a `shape=`, a range on a
+slope or an increasing link: the score leaves out what the constraint rules out, so
+it can't be compared with another model's. `compare_models` works for those fits.
 
 `summary().convergence` describes the optimizer. It says nothing about whether
 the family or the formula is right.
@@ -93,14 +95,14 @@ the family or the formula is right.
 ## A report to share
 
 ```python
-model.report("report.html")
+model.report("report.html", data=data)
 ```
 
 ```bash
 gam report model.gam train.csv report.html
 ```
 
-The page is one HTML file. With data, the command line adds diagnostics and plots.
+The page is one HTML file. With data, it has diagnostics and plots too.
 
 ## Influence of single rows
 

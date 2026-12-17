@@ -12,7 +12,7 @@ use crate::response_geometry::PyResponseGeometryModel;
 use crate::table::PyEncodedTable;
 use gam::event_history::EVENT_HISTORY_MODEL_KIND;
 use gam::families::inference::saved_summary::{
-    SummaryPayload, compare_saved_models, prediction_model_class_label, saved_model_report_input,
+    SummaryPayload, compare_saved_models, prediction_model_class_label,
     saved_model_summary,
 };
 use gam::families::inference::summary_text::render_summary_text;
@@ -21,6 +21,7 @@ use gam::inference::model::{FittedFamily, FittedModel, SAVED_MODEL_KIND};
 use gam::inference::model_extension::ExtendGroupRequest;
 use gam::report::render_html;
 use gam::types::ResponseFamily;
+use gam_predict::model_report::saved_model_report;
 use gam_predict::response_geometry::SAVED_RESPONSE_GEOMETRY_KIND;
 use gam_problem::saved_model::{saved_model_header, write_saved_model};
 use ndarray::Array2;
@@ -326,14 +327,14 @@ fn compare_models(
 }
 
 #[pyfunction]
-fn report_html(py: Python<'_>, model: PyRef<'_, PyFittedModel>) -> PyResult<String> {
+fn report_html(
+    py: Python<'_>,
+    model: PyRef<'_, PyFittedModel>,
+    table: Option<PyRef<'_, PyEncodedTable>>,
+) -> PyResult<String> {
     let model = Arc::clone(&model.model);
+    let table = table.map(|table| table.training_rows(py, &model)).transpose()?;
     detach_py_result(py, "report_html", move || {
-        let mut report = saved_model_report_input(&model, "<in-memory>".to_string())?;
-        report.notes.push(
-            "Python report currently omits data-dependent diagnostics and smooth plots."
-                .to_string(),
-        );
-        render_html(&report)
+        render_html(&saved_model_report(&model, "<in-memory>".to_string(), table.as_ref())?)
     })
 }

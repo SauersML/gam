@@ -1,135 +1,7 @@
-use super::inner_strategy::GeometryBackendKind;
-use super::penalty_logdet::PenaltyPseudologdet;
 use super::*;
-use crate::model_types::SmoothingCorrectionMethod;
-use std::sync::atomic::Ordering;
 
-/// Structured outcome of [`RemlState::compute_smoothing_correction_outcome`].
-///
-/// `FirstOrder` carries the analytic correction `J V_ρ Jᵀ` as its square-root
-/// factor `B`, `J V_ρ Jᵀ = B Bᵀ` (absent only when there is nothing to
-/// correct: no smoothing parameters). A route that publishes a dense
-/// covariance forms the matrix from it; the factorized route keeps `B`
-/// (#3283). `Unavailable` is the one branch where the exact first-order
-/// geometry could not be formed; its typed reason is preserved instead of
-/// presenting a missing matrix as a routine skip.
-#[derive(Clone, Debug)]
-pub enum SmoothingCorrectionOutcome {
-    /// The analytic first-order correction.
-    FirstOrder {
-        factor: Option<Array2<f64>>,
-        rho_covariance: Option<Array2<f64>>,
-        method: Option<SmoothingCorrectionMethod>,
-    },
-    /// Exact first-order geometry was unavailable.
-    Unavailable {
-        reason: SmoothingCorrectionUnavailable,
-        rho_covariance: Option<Array2<f64>>,
-    },
-}
-
-impl SmoothingCorrectionOutcome {
-    /// Consume the outcome without discarding how the matrix was made:
-    /// `(factor, method)`, the correction's square-root factor `B`.
-    pub(crate) fn into_correction_with_method(
-        self,
-    ) -> (Option<Array2<f64>>, Option<SmoothingCorrectionMethod>) {
-        match self {
-            SmoothingCorrectionOutcome::FirstOrder { factor, method, .. } => (factor, method),
-            SmoothingCorrectionOutcome::Unavailable { .. } => (None, None),
-        }
-    }
-
-    /// Read the regularized inverse outer Hessian `Cov(rho_hat)`, when the
-    /// selected path produced one. This is consumed by higher-order LR
-    /// inference and does not affect the covariance correction matrix.
-    pub fn rho_covariance(&self) -> Option<&Array2<f64>> {
-        match self {
-            SmoothingCorrectionOutcome::FirstOrder { rho_covariance, .. }
-            | SmoothingCorrectionOutcome::Unavailable { rho_covariance, .. } => {
-                rho_covariance.as_ref()
-            }
-        }
-    }
-}
-
-/// The refusal a caller that NEEDS a dense outer rho-Hessian gets when the
-/// criterion declares it has none.
-///
-/// One text, named once, so the two wrappers that turn the declaration into an
-/// error cannot describe it differently.
-fn declared_no_outer_hessian() -> EstimationError {
-    EstimationError::InvalidInput(
-        "this fit's outer criterion declares no rho-Hessian -- its #784 block correction has no \
-         closed-form rho-Hessian on this fit -- so there is no matrix to return here"
-            .to_string(),
-    )
-}
-
-/// Process-wide count of numerical failures inside
-/// [`RemlState::compute_smoothing_correction_outcome`]: the exact first-order
-/// geometry could not be formed on a fit that has smoothing parameters.
-pub(crate) static SMOOTHING_CORRECTION_NUMERICAL_FAILURE_COUNT: AtomicU64 = AtomicU64::new(0);
 
 impl<'a> RemlState<'a> {
-    /// Compute the pseudo-logdet `log|Σ λ_k S_k|₊`, its rank, and its first and
-    /// second derivatives with respect to ρ — all from one eigendecomposition.
-    ///
-    /// On the positive eigenspace of `Σ λ_k S_k`:
-    ///
-    ///   ∂_k L = tr(S⁺ Aₖ)
-    ///   ∂²_kl L = δ_{kl} ∂_k L − λₖ λₗ tr(S⁺ Sₖ S⁺ Sₗ)
-    ///
-    /// where Aₖ = λₖ Sₖ and S⁺ is the pseudoinverse on that eigenspace.
-    ///
-    /// The value `log|Σ λ_k S_k|₊` and its ρ-derivatives must range over the
-    /// SAME positive eigenspace, or the analytic gradient differentiates a
-    /// different function than the cost reports (the objective↔gradient desync
-    /// class). Sourcing both from one [`PenaltyPseudologdet`] is the structural
-    /// cure — the rank convention (eigenvalue-threshold over `Σ λ_k S_k`) is
-    /// identical on both sides by construction (#901: a separate
-    /// structural-rank value path desynced the GLM ρ-gradient against FD).
-    pub(super) fn structural_penalty_logdet_value_and_derivatives(
-        &self,
-        rs_transformed: &[Array2<f64>],
-        lambdas: &Array1<f64>,
-    ) -> Result<(f64, usize, Array1<f64>, Array2<f64>), EstimationError> {
-        let k_count = lambdas.len();
-        if rs_transformed.len() != k_count {
-            return Err(EstimationError::LayoutError(format!(
-                "Penalty root/lambda count mismatch in structural logdet derivatives: roots={}, lambdas={}",
-                rs_transformed.len(),
-                k_count
-            )));
-        }
-        if k_count == 0 {
-            return Ok((
-                0.0,
-                0,
-                Array1::zeros(k_count),
-                Array2::zeros((k_count, k_count)),
-            ));
-        }
-
-        // Build S_k = R_k^T R_k for each penalty component.
-        let s_k_matrices: Vec<Array2<f64>> = rs_transformed
-            .iter()
-            .map(|r_k| gam_linalg::faer_ndarray::fast_atb(r_k, r_k))
-            .collect();
-
-        let lambdas_slice = lambdas
-            .as_slice()
-            .expect("owned Array1 is contiguous, so as_slice always succeeds");
-
-        let pld = PenaltyPseudologdet::from_components(&s_k_matrices, lambdas_slice, 0.0)
-            .map_err(EstimationError::LayoutError)?;
-
-        let value = pld.value();
-        let rank = pld.rank();
-        let (det1, det2) = pld.rho_derivatives(&s_k_matrices, lambdas_slice);
-        Ok((value, rank, det1, det2))
-    }
-
     /// Block-local penalty logdet derivatives using `CanonicalPenalty`.
     ///
     /// When all penalties are block-disjoint, the eigendecomposition factorizes
@@ -147,9 +19,8 @@ impl<'a> RemlState<'a> {
 
     /// Same as [`structural_penalty_logdet_derivatives_block_local`] but also
     /// returns the pseudo-logdet VALUE and rank from the SAME object the
-    /// derivatives are taken on — see
-    /// [`structural_penalty_logdet_value_and_derivatives`] for why value and
-    /// derivative must share one positive eigenspace (#901).
+    /// derivatives are taken on: value and derivative must share one positive
+    /// eigenspace, or the gradient differentiates another function (#901).
     pub(super) fn structural_penalty_logdet_value_and_derivatives_block_local(
         &self,
         lambdas: &Array1<f64>,
@@ -191,205 +62,36 @@ impl<'a> RemlState<'a> {
         Ok((value, rank, det1, det2))
     }
 
-    /// The outer rho-Hessian at `rho`, or `Ok(None)` when THIS CRITERION
-    /// DECLARES it has none.
-    ///
-    /// `Ok(None)` is a property of the model and `Err` is a failure, and this
-    /// is where the two stop being the same thing. The criterion states which
-    /// it is on `RemlLamlResult::hessian_absence`; before it did, both arrived
-    /// as `HessianValue::Unavailable` and were flattened into one string, so a
-    /// consumer could only read a declaration as a failure -- which is how a
-    /// shape-constrained fit at profiled dispersion, whose criterion correctly
-    /// declares no Hessian (gam#3234), was refused outright (gam#1561).
-    ///
-    /// An envelope suppression still errors: it is a numerical event at THIS
-    /// trial, and a caller asking for the Hessian at a point whose gradient is
-    /// already invalid should hear about it.
-    pub(super) fn compute_lamlhessian_or_declared_absent_from_bundle(
+    /// The outer Hessian over `ρ` at `rho`, dense. An evaluation whose gradient the envelope check
+    /// suppressed has none, and is an error here.
+    pub(crate) fn compute_lamlhessian(&self, rho: &Array1<f64>) -> Result<Array2<f64>, EstimationError> {
+        let bundle = self.obtain_outer_eval_bundle(rho)?;
+        self.compute_lamlhessian_from_bundle(rho, &bundle)
+    }
+
+    pub(super) fn compute_lamlhessian_from_bundle(
         &self,
         rho: &Array1<f64>,
         bundle: &EvalShared,
-    ) -> Result<Option<Array2<f64>>, EstimationError> {
+    ) -> Result<Array2<f64>, EstimationError> {
         let mode = super::reml_outer_engine::EvalMode::ValueGradientHessian;
-        let result = if bundle.backend_kind() == GeometryBackendKind::SparseExactSpd {
-            self.evaluate_unified_sparse(rho, bundle, mode)?
-        } else {
-            self.evaluate_unified(rho, bundle, mode)?
-        };
-        if result
-            .hessian_absence
-            .is_some_and(super::reml_outer_engine::OuterHessianAbsence::is_declared_by_criterion)
-        {
-            return Ok(None);
-        }
-        let dense = result
+        let result = self.evaluate_unified(rho, bundle, mode)?;
+        result
             .hessian
             .materialize_dense()
             .map_err(|error| EstimationError::RemlOptimizationFailed(error.to_string()))?
             .ok_or_else(|| {
                 EstimationError::RemlOptimizationFailed(format!(
-                    "the unified evaluation returned no outer rho-Hessian in VGH mode, and the \
-                     criterion did not declare that it has none: {:?}",
+                    "the evaluation returned no outer rho-Hessian: {:?}",
                     result.hessian_absence
                 ))
-            })?;
-        Ok(Some(dense))
-    }
-
-    /// The outer rho-Hessian at `rho`, or `Ok(None)` when THIS CRITERION
-    /// DECLARES it has none
-    /// ([`Self::compute_lamlhessian_or_declared_absent_from_bundle`]).
-    ///
-    /// A caller that needs a dense matrix, and has nothing to say about a
-    /// model that has none, calls [`Self::compute_lamlhessian_consistent`],
-    /// which turns the declaration into a refusal that names it. A caller
-    /// whose own output is DEFINED without the Hessian -- the smoothing
-    /// correction, whose absence leaves the uncorrected covariance -- reads
-    /// the `Option` and reports which of the two happened.
-    pub(crate) fn compute_lamlhessian_consistent_or_declared_absent(
-        &self,
-        rho: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, EstimationError> {
-        let bundle = self.obtain_eval_bundle(rho)?;
-        let hessian = self.compute_lamlhessian_or_declared_absent_from_bundle(rho, &bundle);
-        // Read after the evaluation: a first evaluation is what latches the
-        // #784 block, and with it whether `Δ_b` has a closed-form ρ-Hessian.
-        if let Some(reason) = self.block_correction_hessian_refusal() {
-            crate::bail_invalid_estim!(
-                "the latched #784 block-local correction's outer rho-Hessian does not exist \
-                 here: {reason}"
-            );
-        }
-        hessian
-    }
-
-    pub(crate) fn compute_lamlhessian_consistent(
-        &self,
-        rho: &Array1<f64>,
-    ) -> Result<Array2<f64>, EstimationError> {
-        self.compute_lamlhessian_consistent_or_declared_absent(rho)?
-            .ok_or_else(declared_no_outer_hessian)
-    }
-
-    /// The smoothing-parameter correction of the coefficient covariance,
-    /// `V_c = V_β + J V_ρ Jᵀ` (Wood, Pya & Säfken 2016, §3.1, mgcv's `Vc1`).
-    ///
-    /// `J = ∂β̂/∂ρ` comes from the implicit function theorem at the converged
-    /// mode and `V_ρ` from the certified inverse of the LAML ρ-Hessian on its
-    /// identified subspace (`invert_identified_rho_hessian`), judged off the
-    /// `railed` coordinates exactly as the outer certificate judged it: a
-    /// coordinate certified at its rail is held fixed there. Both are exact
-    /// analytic objects the outer optimizer already needed, so the correction
-    /// is one p×k sensitivity solve and a k×k inverse, for ANY number of
-    /// smoothing parameters: there is no dimension gate, no sampling budget
-    /// and no alternative estimand to fall back to. When the exact geometry
-    /// cannot be formed the outcome says why (`Unavailable`), never silently
-    /// substituting a different matrix.
-    pub(crate) fn compute_smoothing_correction_outcome(
-        &self,
-        final_rho: &Array1<f64>,
-        final_lambdas: &Array1<f64>,
-        final_fit: &PirlsResult,
-        outer_gradient: &Array1<f64>,
-        outer_hessian: Option<&Array2<f64>>,
-        caller_measured_hessian_error: &[gam_linalg::curvature_resolution::MeasuredHessianError],
-        railed: &[usize],
-    ) -> SmoothingCorrectionOutcome {
-        let first_order = super::compute_smoothing_correction(
-            self,
-            final_rho,
-            final_lambdas,
-            final_fit,
-            outer_gradient,
-            railed,
-            outer_hessian,
-            caller_measured_hessian_error,
-        );
-        let outcome = match first_order.status {
-            SmoothingCorrectionStatus::Unavailable(reason) => SmoothingCorrectionOutcome::Unavailable {
-                reason,
-                rho_covariance: first_order.rho_covariance,
-            },
-            _ => {
-                let method = first_order.factor.as_ref().map(|_| {
-                    SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
-                        active_rank: first_order.active_rank.unwrap_or(0),
-                        rho_dimension: final_rho.len(),
-                    }
-                });
-                SmoothingCorrectionOutcome::FirstOrder {
-                    factor: first_order.factor,
-                    rho_covariance: first_order.rho_covariance,
-                    method,
-                }
-            }
-        };
-        match &outcome {
-            SmoothingCorrectionOutcome::FirstOrder { method, .. } => {
-                log::debug!("[smoothing-correction] branch=first-order method={method:?}");
-            }
-            SmoothingCorrectionOutcome::Unavailable { reason, .. } => {
-                SMOOTHING_CORRECTION_NUMERICAL_FAILURE_COUNT.fetch_add(1, Ordering::Relaxed);
-                log::debug!(
-                    "[smoothing-correction] branch=unavailable reason={reason:?} failure_count={}",
-                    SMOOTHING_CORRECTION_NUMERICAL_FAILURE_COUNT.load(Ordering::Relaxed),
-                );
-            }
-        }
-        outcome
+            })
     }
 }
 
 #[cfg(test)]
-mod smoothing_correction_outcome_tests {
-    //! Unit tests for the structured [`SmoothingCorrectionOutcome`] type and
-    //! the analytic first-order correction it carries.
+mod smoothing_correction_scale_tests {
     use super::*;
-    use ndarray::array;
-    use std::sync::atomic::Ordering;
-
-    fn make_first_order(with_matrix: bool) -> SmoothingCorrectionOutcome {
-        SmoothingCorrectionOutcome::FirstOrder {
-            factor: with_matrix.then(|| array![[1.0, 0.0], [0.0, 1.0]]),
-            rho_covariance: None,
-            method: with_matrix.then_some(
-                SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
-                    active_rank: 1,
-                    rho_dimension: 1,
-                },
-            ),
-        }
-    }
-
-    #[test]
-    pub(crate) fn first_order_extraction_carries_matrix_and_method() {
-        let (mat, method) = make_first_order(true).into_correction_with_method();
-        assert_eq!(mat.expect("first-order matrix").dim(), (2, 2));
-        assert!(matches!(
-            method,
-            Some(SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace { .. })
-        ));
-    }
-
-    #[test]
-    pub(crate) fn first_order_without_matrix_returns_none() {
-        let (mat, method) = make_first_order(false).into_correction_with_method();
-        assert!(mat.is_none());
-        assert!(method.is_none());
-    }
-
-    #[test]
-    pub(crate) fn severity_counter_is_monotonic() {
-        let before = SMOOTHING_CORRECTION_NUMERICAL_FAILURE_COUNT.load(Ordering::Relaxed);
-        SMOOTHING_CORRECTION_NUMERICAL_FAILURE_COUNT.fetch_add(1, Ordering::Relaxed);
-        let after = SMOOTHING_CORRECTION_NUMERICAL_FAILURE_COUNT.load(Ordering::Relaxed);
-        assert!(
-            after > before,
-            "numerical-failure counter must be monotonic ({} -> {})",
-            before,
-            after
-        );
-    }
 
     /// #582 — the smoothing-parameter correction must be response-scale
     /// equivariant: under `y → c·y` the returned correction (and hence
@@ -397,9 +99,8 @@ mod smoothing_correction_outcome_tests {
     ///
     /// `J = −H⁻¹ λ S β̂` scales by `c` with β̂, while the profiled Gaussian
     /// REML ρ-Hessian (and so `V_ρ`) is scale-invariant, so `J V_ρ Jᵀ` scales
-    /// by `c²`. The fixture calls
-    /// [`RemlState::compute_smoothing_correction_outcome`] directly at a
-    /// certified stationary ρ̂ found by bisection of the scalar outer gradient.
+    /// by `c²`. The fixture corrects at a stationary ρ̂ found by bisection of the
+    /// scalar outer gradient.
     #[test]
     pub(crate) fn first_order_smoothing_correction_is_response_scale_equivariant() {
         use crate::estimate::PenaltySpec;
@@ -435,7 +136,7 @@ mod smoothing_correction_outcome_tests {
             s[[j, j]] = 1.0;
         }
 
-        let run = |scale: f64| -> Array2<f64> {
+        let run = |scale: f64, judged: Option<Array2<f64>>| -> Array2<f64> {
             let (x, y) = design(scale);
             let n = x.nrows();
             let w = Array1::<f64>::ones(n);
@@ -519,41 +220,33 @@ mod smoothing_correction_outcome_tests {
                 gam_problem::checked_exp_log_strengths(final_rho.iter().copied())
                     .expect("test rho lies in exact strength domain"),
             );
-            // This harness has no outer solver behind it, so there is no second
-            // assembly of the rho-Hessian to compare against: an absent
-            // measurement, not a zero (#2748).
-            let outcome = state.compute_smoothing_correction_outcome(
+            let correction = crate::estimate::smoothing_correction::first_order_correction(
+                &state,
                 &final_rho,
                 &final_lambdas,
                 final_fit.as_ref(),
                 &finalgrad,
-                None,
+                judged.as_ref(),
                 &[],
                 &[],
-            );
-            let outcome_description = format!("{outcome:?}");
-            let (factor, method) = outcome.into_correction_with_method();
-            assert!(
-                matches!(
-                    method,
-                    Some(SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
-                        active_rank: 1,
-                        rho_dimension: 1,
-                    })
-                ),
-                "an identified stationary ρ̂ must yield the analytic first-order \
-                 correction; got {outcome_description}"
-            );
-            crate::estimate::smoothing_correction::smoothing_correction_gram(&factor.unwrap_or_else(
-                || panic!("first-order outcome carries no matrix: {outcome_description}"),
-            ))
+            )
+            .unwrap_or_else(|error| panic!("the correction at an identified optimum: {error}"));
+            assert_eq!(correction.factor.ncols(), 1, "the one direction of rho is resolved");
+            crate::estimate::smoothing_correction::smoothing_correction_gram(&correction.factor)
         };
 
         let c = 1000.0_f64;
         let c2 = c * c;
 
-        let corr1 = run(1.0);
-        let corrc = run(c);
+        let corr1 = run(1.0, None);
+        let corrc = run(c, None);
+
+        // The matrix the outer certificate judged is the one inverted (#2748).
+        let judged = run(1.0, Some(Array2::from_elem((1, 1), 1.0)));
+        let doubled = run(1.0, Some(Array2::from_elem((1, 1), 2.0)));
+        for (&once, &half) in judged.iter().zip(doubled.iter()) {
+            assert!((once - 2.0 * half).abs() <= 1e-12 * once.abs(), "{once:e} against {half:e}");
+        }
 
         // The correction must be materially non-zero (so the equivariance check
         // is not vacuous) and finite.

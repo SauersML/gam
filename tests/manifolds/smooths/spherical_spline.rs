@@ -1,400 +1,194 @@
-use gam::basis::{ActivePenalty, BasisBuildResult, CenterStrategy, PenaltySource, SphericalSplineBasisSpec, build_spherical_spline_basis};
-use gam::inference::data::EncodedDataset;
-use gam::inference::formula_dsl::{ParsedTerm, parse_formula};
-use gam::inference::model::{ColumnKindTag, DataSchema, SchemaColumn};
+use crate::common::{dataset, term_spec};
+use gam::basis::{
+    BasisBuildResult, CenterStrategy, PenaltySource, SphereMethod, SphereWahbaKernel,
+    SphericalSplineBasisSpec, build_spherical_spline_basis, spherical_spline_design_jet,
+};
 use gam::terms::basis::BasisMetadata;
 use gam::terms::smooth::SmoothBasisSpec;
-use gam::terms::term_builder::build_termspec;
-use ndarray::{array, s};
+use ndarray::{Array2, Axis, array, concatenate, s};
 
-fn primary_penalty(built: &BasisBuildResult) -> &ActivePenalty {
-    built
-        .active_penalties
-        .iter()
-        .find(|penalty| matches!(penalty.info.source, PenaltySource::Primary))
-        .expect("basis must retain its primary penalty")
+/// Latitudes and longitudes in degrees.
+fn points() -> Array2<f64> {
+    array![[-80.0, -170.0], [-40.0, -60.0], [0.0, 0.0], [35.0, 80.0], [70.0, 160.0]]
 }
 
-#[test]
-fn spherical_basis_builds_raw_wahba_design_and_penalties() {
-    let data = array![
-        [-80.0, -170.0],
-        [-40.0, -60.0],
-        [0.0, 0.0],
-        [35.0, 80.0],
-        [70.0, 160.0]
-    ];
-    let spec = SphericalSplineBasisSpec {
-        center_strategy: CenterStrategy::UserProvided(data.clone()),
-        penalty_order: 2,
-        double_penalty: true,
+fn penalty(basis: &BasisBuildResult, source: PenaltySource) -> &Array2<f64> {
+    let found = basis.active_penalties.iter().find(|penalty| penalty.info.source == source);
+    &found.unwrap_or_else(|| panic!("no {source:?} penalty")).matrix
+}
 
+fn harmonic(penalty_order: usize, degree: usize) -> SphericalSplineBasisSpec {
+    SphericalSplineBasisSpec {
+        center_strategy: CenterStrategy::FarthestPoint { num_centers: 0 },
+        penalty_order,
+        double_penalty: false,
         radians: false,
-
-        method: gam::basis::SphereMethod::Wahba,
-        max_degree: None,
+        method: SphereMethod::Harmonic,
+        max_degree: Some(degree),
         wahba_kernel: Default::default(),
         identifiability: Default::default(),
         adaptive_degree: false,
-    };
-
-    let built = build_spherical_spline_basis(data.view(), &spec).expect("sphere basis");
-    assert_eq!(built.design.nrows(), data.nrows());
-    assert_eq!(built.design.ncols(), data.nrows());
-    assert_eq!(built.active_penalties.len(), 2);
-    assert_eq!(primary_penalty(&built).matrix.nrows(), data.nrows());
-    let nullspace_shrinkage = built
-        .active_penalties
-        .iter()
-        .find(|penalty| matches!(penalty.info.source, PenaltySource::DoublePenaltyNullspace))
-        .expect("double_penalty=true must retain its null-space shrinkage penalty");
-    assert_eq!(nullspace_shrinkage.matrix.nrows(), data.nrows());
-
-    match built.metadata {
-        BasisMetadata::Sphere {
-            centers,
-            penalty_order,
-            method,
-            max_degree,
-            wahba_kernel,
-            constraint_transform,
-        } => {
-            assert_eq!(centers, data);
-            assert_eq!(penalty_order, 2);
-            assert_eq!(method, gam::basis::SphereMethod::Wahba);
-            assert_eq!(max_degree, None);
-            assert_eq!(wahba_kernel, Default::default());
-            let z = constraint_transform.expect("raw coefficient chart transform");
-            assert_eq!(z.nrows(), centers.nrows());
-            assert_eq!(z.ncols(), centers.nrows());
-            for r in 0..z.nrows() {
-                for c in 0..z.ncols() {
-                    let expected = if r == c { 1.0 } else { 0.0 };
-                    assert!(
-                        (z[(r, c)] - expected).abs() < 1e-12,
-                        "raw Wahba chart should keep identity transform; z[{r},{c}]={}",
-                        z[(r, c)]
-                    );
-                }
-            }
-        }
-        other => panic!("unexpected metadata: {other:?}"),
     }
 }
 
-#[test]
-fn sphere_formula_and_mgcv_sos_alias_resolve_to_sphere_basis() {
-    let parsed = parse_formula("y ~ sphere(lat, lon, k=4) + s(lat, lon, bs=\"sos\", k=4)")
-        .expect("formula parses");
-    assert_eq!(parsed.terms.len(), 2);
-    assert!(
-        matches!(parsed.terms[0], ParsedTerm::Smooth { ref vars, .. } if vars == &vec!["lat".to_string(), "lon".to_string()])
-    );
-
-    let values = array![
-        [1.0, -80.0, -170.0],
-        [2.0, -30.0, -60.0],
-        [3.0, 0.0, 0.0],
-        [4.0, 30.0, 60.0],
-        [5.0, 80.0, 170.0]
-    ];
-    let ds = EncodedDataset {
-        headers: vec!["y".into(), "lat".into(), "lon".into()],
-        values,
-        schema: DataSchema {
-            columns: vec![
-                SchemaColumn {
-                    name: "y".into(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "lat".into(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "lon".into(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-            ],
-        },
-        column_kinds: vec![ColumnKindTag::Continuous; 3],
-    };
-    let col_map = ds.column_map();
-    let mut notes = Vec::new();
-    let spec = build_termspec(
-        &parsed.terms,
-        &ds,
-        &col_map,
-        &mut notes,
-    )
-    .expect("term spec");
-    assert_eq!(spec.smooth_terms.len(), 2);
-    assert!(matches!(
-        spec.smooth_terms[0].basis,
-        SmoothBasisSpec::Sphere { .. }
-    ));
-    assert!(matches!(
-        spec.smooth_terms[1].basis,
-        SmoothBasisSpec::Sphere { .. }
-    ));
+fn kernel(wahba_kernel: SphereWahbaKernel, penalty_order: usize) -> SphericalSplineBasisSpec {
+    SphericalSplineBasisSpec {
+        center_strategy: CenterStrategy::UserProvided(points()),
+        method: SphereMethod::Wahba,
+        max_degree: None,
+        wahba_kernel,
+        ..harmonic(penalty_order, 0)
+    }
 }
 
+/// The second penalty is for what the first leaves free. It once was on the functions that the
+/// first one already has (#1476).
 #[test]
-fn sphere_m4_wahba_formula_enforces_stable_center_floor_only_for_m4() {
-    // #3149: the order-4 floor belongs to the PROVISIONED default, which nobody
-    // chose; a count the user writes is the user's and is kept as written, for
-    // either order. Both terms share `default_num_centers`, so the m=4 default is
-    // the m=2 default raised to the floor.
-    const WAHBA_ORDER4_PROVISIONED_CENTERS: usize = 30;
-    let explicit = sphere_center_counts(
-        "y ~ sphere(lat, lon, k=25, penalty_order=4, method=sobolev) \
-         + sphere(lat, lon, k=25, penalty_order=2, method=sobolev)",
-    );
-    assert_eq!(explicit, (25, 25), "an explicit k is kept for both orders");
-    let (m4_default, m2_default) = sphere_center_counts(
-        "y ~ sphere(lat, lon, penalty_order=4, method=sobolev) \
-         + sphere(lat, lon, penalty_order=2, method=sobolev)",
-    );
-    assert_eq!(
-        m4_default,
-        m2_default.max(WAHBA_ORDER4_PROVISIONED_CENTERS),
-        "the m=4 default is the generic default held to the order-4 floor"
-    );
-    assert!(
-        m2_default < WAHBA_ORDER4_PROVISIONED_CENTERS,
-        "on five rows the floor must be what sets the m=4 default, or this checks nothing"
-    );
+fn spherical_basis_builds_raw_wahba_design_and_penalties() {
+    let data = points();
+    let spec =
+        SphericalSplineBasisSpec { double_penalty: true, ..kernel(Default::default(), 2) };
+    let basis = build_spherical_spline_basis(data.view(), &spec).expect("Wahba basis");
+    assert_eq!((basis.design.nrows(), basis.design.ncols()), (5, 5));
+    assert_eq!(basis.active_penalties.len(), 2);
+    for source in [PenaltySource::Primary, PenaltySource::DoublePenaltyNullspace] {
+        assert_eq!(penalty(&basis, source).dim(), (5, 5));
+    }
+    let norm = |matrix: &Array2<f64>| matrix.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let [first, second] = [PenaltySource::Primary, PenaltySource::DoublePenaltyNullspace]
+        .map(|source| penalty(&basis, source));
+    let sizes = norm(first) * norm(second);
+    assert!(sizes > 0.0 && norm(&second.dot(first)) < 1e-8 * sizes, "both penalize a function");
+    let BasisMetadata::Sphere {
+        centers,
+        penalty_order: 2,
+        method: SphereMethod::Wahba,
+        max_degree: None,
+        wahba_kernel,
+        constraint_transform: Some(transform),
+    } = basis.metadata
+    else {
+        panic!("the metadata are {:?}", basis.metadata);
+    };
+    assert_eq!((centers, wahba_kernel), (data, Default::default()));
+    let gap = &transform - &Array2::<f64>::eye(5);
+    assert!(gap.iter().all(|v| v.abs() < 1e-12), "the coefficients are not raw: {transform}");
 }
 
-/// The farthest-point center counts of the two sphere terms of `formula`, read
-/// through an `Auto` wrapper (a default count is `Auto`, an explicit one is not).
-fn sphere_center_counts(formula: &str) -> (usize, usize) {
-    let parsed = parse_formula(formula).expect("formula parses");
-    let values = array![
-        [1.0, -80.0, -170.0],
-        [2.0, -30.0, -60.0],
-        [3.0, 0.0, 0.0],
-        [4.0, 30.0, 60.0],
-        [5.0, 80.0, 170.0]
-    ];
-    let ds = EncodedDataset {
-        headers: vec!["y".into(), "lat".into(), "lon".into()],
-        values,
-        schema: DataSchema {
-            columns: vec![
-                SchemaColumn {
-                    name: "y".into(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "lat".into(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "lon".into(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-            ],
-        },
-        column_kinds: vec![ColumnKindTag::Continuous; 3],
-    };
-    let col_map = ds.column_map();
-    let mut notes = Vec::new();
-    let spec = build_termspec(
-        &parsed.terms,
-        &ds,
-        &col_map,
-        &mut notes,
-    )
-    .expect("term spec");
-    let count = |basis: &SmoothBasisSpec| -> usize {
+/// The farthest-point center counts of the sphere terms on five rows.
+fn centers(formula: &str) -> Vec<usize> {
+    let [lat, lon] = [0, 1].map(|column| points().column(column).to_vec());
+    let data = dataset(&[("y", &[1.0, 2.0, 3.0, 4.0, 5.0]), ("lat", &lat), ("lon", &lon)]);
+    let spec = term_spec(formula, &data).unwrap_or_else(|error| panic!("`{formula}`: {error}"));
+    let count = |basis: &SmoothBasisSpec| {
         let SmoothBasisSpec::Sphere { spec, .. } = basis else {
-            panic!("expected a sphere basis");
+            panic!("`{formula}` builds {basis:?}");
         };
+        // A count that nobody gave is wrapped.
         let strategy = match &spec.center_strategy {
             CenterStrategy::Auto(inner) => inner.as_ref(),
             other => other,
         };
-        let CenterStrategy::FarthestPoint { num_centers } = strategy else {
-            panic!("expected farthest-point centers, got {strategy:?}");
-        };
-        *num_centers
+        match strategy {
+            CenterStrategy::FarthestPoint { num_centers } => *num_centers,
+            other => panic!("`{formula}` has the centers {other:?}"),
+        }
     };
-    (count(&spec.smooth_terms[0].basis), count(&spec.smooth_terms[1].basis))
+    spec.smooth_terms.iter().map(|term| count(&term.basis)).collect()
 }
 
+/// Order 4 needs 30 centers, which is only the default: a given count is kept (#3149).
 #[test]
-fn spherical_harmonic_basis_builds_with_correct_width_and_diagonal_penalty() {
-    use gam::basis::SphereMethod;
-    let data = array![
-        [-80.0, -170.0],
-        [-40.0, -60.0],
-        [0.0, 0.0],
-        [35.0, 80.0],
-        [70.0, 160.0]
-    ];
-    let spec = SphericalSplineBasisSpec {
-        center_strategy: CenterStrategy::FarthestPoint { num_centers: 0 },
-        penalty_order: 2,
-        double_penalty: false,
-        radians: false,
-        method: SphereMethod::Harmonic,
-        max_degree: Some(3),
-        wahba_kernel: Default::default(),
-        identifiability: Default::default(),
-        adaptive_degree: false,
-    };
-    let built = build_spherical_spline_basis(data.view(), &spec).expect("sphere harmonic basis");
-    // dim = L(L+2) = 3*5 = 15
-    assert_eq!(built.design.ncols(), 15);
-    assert_eq!(built.active_penalties.len(), 1);
-    let p = &primary_penalty(&built).matrix;
-    // diagonal
-    for i in 0..p.nrows() {
-        for j in 0..p.ncols() {
-            if i != j {
-                assert!(p[(i, j)].abs() < 1e-12, "off-diag penalty entry {i},{j}");
-            }
+fn sphere_formulas_build_sphere_terms_with_the_right_centers() {
+    assert_eq!(centers("y ~ sphere(lat, lon, k=4) + s(lat, lon, bs=\"sos\", k=4)"), [4, 4]);
+    let given = "y ~ sphere(lat, lon, k=25, penalty_order=4, method=sobolev) \
+                 + sphere(lat, lon, k=25, penalty_order=2, method=sobolev)";
+    assert_eq!(centers(given), [25, 25]);
+    let default = centers(
+        "y ~ sphere(lat, lon, penalty_order=4, method=sobolev) \
+         + sphere(lat, lon, penalty_order=2, method=sobolev)",
+    );
+    assert!(default[0] == 30 && default[1] < 30, "{default:?}");
+}
+
+/// Degree L gives L (L + 2) functions, and the penalty of one of degree l is the eigenvalue
+/// l (l + 1) of the Laplace operator to the power of the order. Unlike other penalties it is
+/// not scaled to norm 1.
+#[test]
+fn harmonic_penalty_holds_the_powers_of_the_laplace_eigenvalues() {
+    for order in [1, 2, 4] {
+        let basis =
+            build_spherical_spline_basis(points().view(), &harmonic(order, 3)).expect("harmonics");
+        assert_eq!((basis.design.ncols(), basis.active_penalties.len()), (15, 1));
+        let penalty = penalty(&basis, PenaltySource::Primary);
+        let off = penalty.indexed_iter().filter(|((i, j), _)| i != j);
+        assert!(off.into_iter().all(|(_, v)| v.abs() < 1e-12), "not diagonal: {penalty}");
+        for (place, degree) in [(0, 1), (3, 2), (8, 3)] {
+            let expected = f64::from(degree * (degree + 1)).powi(order as i32);
+            let gap = (penalty[[place, place]] / expected - 1.0).abs();
+            assert!(gap < 1e-9, "order {order}, degree {degree}: {}", penalty[[place, place]]);
         }
     }
+    let error = build_spherical_spline_basis(points().view(), &harmonic(0, 2));
+    let error = error.expect_err("order 0");
+    assert!(error.to_string().contains("penalty_order"), "{error}");
 }
 
-#[test]
-fn spherical_harmonic_penalty_order_changes_penalty_shape() {
-    use gam::basis::SphereMethod;
-    let data = array![
-        [-80.0, -170.0],
-        [-40.0, -60.0],
-        [0.0, 0.0],
-        [35.0, 80.0],
-        [70.0, 160.0]
-    ];
-    let mut spec = SphericalSplineBasisSpec {
-        center_strategy: CenterStrategy::FarthestPoint { num_centers: 0 },
-        penalty_order: 1,
-        double_penalty: false,
-        radians: false,
-        method: SphereMethod::Harmonic,
-        max_degree: Some(3),
-        wahba_kernel: Default::default(),
-        identifiability: Default::default(),
-        adaptive_degree: false,
-    };
-    let built_m1 = build_spherical_spline_basis(data.view(), &spec).expect("m=1 harmonic basis");
-    let p1 = &primary_penalty(&built_m1).matrix;
-    spec.penalty_order = 4;
-    let built_m4 = build_spherical_spline_basis(data.view(), &spec).expect("m=4 harmonic basis");
-    let p4 = &primary_penalty(&built_m4).matrix;
-
-    let low_degree_ratio_m1 = p1[(3, 3)] / p1[(0, 0)];
-    let low_degree_ratio_m4 = p4[(3, 3)] / p4[(0, 0)];
-    assert!(
-        low_degree_ratio_m4 > 10.0 * low_degree_ratio_m1,
-        "harmonic penalty_order should steepen high-degree shrinkage: m1 ratio={low_degree_ratio_m1}, m4 ratio={low_degree_ratio_m4}"
-    );
-}
-
-#[test]
-fn spherical_harmonic_rejects_invalid_penalty_order() {
-    use gam::basis::SphereMethod;
-    let data = array![[0.0, 0.0], [10.0, 20.0]];
-    let spec = SphericalSplineBasisSpec {
-        center_strategy: CenterStrategy::FarthestPoint { num_centers: 0 },
-        penalty_order: 0,
-        double_penalty: false,
-        radians: false,
-        method: SphereMethod::Harmonic,
-        max_degree: Some(2),
-        wahba_kernel: Default::default(),
-        identifiability: Default::default(),
-        adaptive_degree: false,
-    };
-    let err = build_spherical_spline_basis(data.view(), &spec)
-        .expect_err("invalid harmonic penalty order");
-    assert!(err.to_string().contains("penalty_order"));
-}
-
+/// A turn about the axis mixes the harmonics of each degree and keeps the row Gram matrix,
+/// also at the poles.
 #[test]
 fn spherical_harmonic_basis_rotation_invariant_gram_under_longitude_shift() {
-    use gam::basis::SphereMethod;
-    let data = array![
-        [10.0, 20.0],
-        [-30.0, -40.0],
-        [50.0, 110.0],
-        [-60.0, -100.0],
-        [25.0_f64, 80.0_f64],
-    ];
-    let mut rotated = data.clone();
-    for r in 0..rotated.nrows() {
-        let lon = rotated[(r, 1)] + 47.0_f64;
-        rotated[(r, 1)] = ((lon + 180.0_f64).rem_euclid(360.0_f64)) - 180.0_f64;
-    }
-    let spec = SphericalSplineBasisSpec {
-        center_strategy: CenterStrategy::FarthestPoint { num_centers: 0 },
-        penalty_order: 2,
-        double_penalty: false,
-        radians: false,
-        method: SphereMethod::Harmonic,
-        max_degree: Some(3),
-        wahba_kernel: Default::default(),
-        identifiability: Default::default(),
-        adaptive_degree: false,
+    let gram = |shift: f64| {
+        let poles = array![[-90.0, 10.0], [89.999, -180.0], [90.0, 170.0]];
+        let mut data = concatenate![Axis(0), points(), poles];
+        let turned = |lon: f64| (lon + shift + 180.0).rem_euclid(360.0) - 180.0;
+        data.column_mut(1).mapv_inplace(turned);
+        let design = build_spherical_spline_basis(data.view(), &harmonic(2, 3))
+            .expect("harmonics")
+            .design
+            .to_dense();
+        design.dot(&design.t())
     };
-    let a = build_spherical_spline_basis(data.view(), &spec).expect("base");
-    let b = build_spherical_spline_basis(rotated.view(), &spec).expect("rotated");
-    // Under a pure longitude shift the harmonic design columns rotate inside
-    // each (l, m) block by a 2x2 orthogonal block, so D_rotated = D · R for
-    // some block-orthogonal R. The COLUMN SPAN is invariant; equivalently
-    // the eigenvalue spectrum of D D^T is invariant (the row Gram).
-    let da = a.design.to_dense();
-    let db = b.design.to_dense();
-    let row_gram_a = da.dot(&da.t());
-    let row_gram_b = db.dot(&db.t());
-    for i in 0..row_gram_a.nrows() {
-        for j in 0..row_gram_a.ncols() {
-            assert!(
-                (row_gram_a[(i, j)] - row_gram_b[(i, j)]).abs() < 1e-10,
-                "row Gram entry ({i},{j}) not rotation-invariant: {} vs {}",
-                row_gram_a[(i, j)],
-                row_gram_b[(i, j)]
-            );
-        }
-    }
+    let gap = gram(0.0) - gram(47.0);
+    assert!(gap.iter().all(|v| v.abs() < 1e-10), "{gap}");
 }
 
 #[test]
 fn spherical_harmonic_basis_accepts_non_contiguous_views() {
-    use gam::basis::SphereMethod;
-    let padded = array![
-        [-80.0, -170.0, 1.0],
-        [-40.0, -60.0, 2.0],
-        [0.0, 0.0, 3.0],
-        [35.0, 80.0, 4.0],
-        [70.0, 160.0, 5.0],
-        [15.0, -20.0, 6.0],
-    ];
+    let padded = Array2::from_shape_fn((6, 3), |(i, j)| [15.0 * i as f64 - 40.0, 30.0, 7.0][j]);
     let data = padded.slice(s![..;2, 0..2]);
     assert!(!data.is_standard_layout());
-    let spec = SphericalSplineBasisSpec {
-        center_strategy: CenterStrategy::FarthestPoint { num_centers: 0 },
-        penalty_order: 2,
-        double_penalty: false,
-        radians: false,
-        method: SphereMethod::Harmonic,
-        max_degree: Some(2),
-        wahba_kernel: Default::default(),
-        identifiability: Default::default(),
-        adaptive_degree: false,
-    };
-    let built = build_spherical_spline_basis(data, &spec)
-        .expect("harmonic basis should not require contiguous lat/lon rows");
-    assert_eq!(built.design.nrows(), 3);
-    assert_eq!(built.design.ncols(), 8);
+    let basis = build_spherical_spline_basis(data, &harmonic(2, 2)).expect("harmonics");
+    assert_eq!((basis.design.nrows(), basis.design.ncols()), (3, 8));
 }
 
+/// Order 1 has no kernel without a limit on the degrees (#2475).
+#[test]
+fn the_derivatives_of_the_sphere_bases_match_differences() {
+    const STEP: f64 = 1e-6;
+    let at = array![[10.0, 20.0], [-25.0, 70.0], [40.0, -110.0], [-5.0, 150.0], [55.0, 5.0]];
+    for spec in [
+        kernel(SphereWahbaKernel::SobolevTruncated { lmax: 32 }, 1),
+        kernel(SphereWahbaKernel::Sobolev, 2),
+        kernel(SphereWahbaKernel::Sobolev, 3),
+        harmonic(2, 2),
+        harmonic(2, 3),
+    ] {
+        let slopes = spherical_spline_design_jet(at.view(), &spec).expect("derivatives");
+        for axis in 0..2 {
+            let moved = |by: f64| {
+                let mut at = at.clone();
+                at.column_mut(axis).mapv_inplace(|angle| angle + by);
+                build_spherical_spline_basis(at.view(), &spec).expect("a basis").design.to_dense()
+            };
+            let expected = (moved(STEP) - moved(-STEP)) / (2.0 * STEP);
+            let slopes = slopes.index_axis(Axis(2), axis);
+            assert_eq!(slopes.dim(), expected.dim());
+            for (slope, expected) in slopes.iter().zip(&expected) {
+                let limit = f64::max(1e-9, 1e-4 * slope.abs().max(expected.abs()));
+                let gap = (slope - expected).abs();
+                assert!(gap < limit, "{slope} and {expected} on axis {axis} of {spec:?}");
+            }
+        }
+    }
+}

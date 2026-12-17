@@ -74,11 +74,14 @@ model = gamfit.fit(
 )
 ```
 
-In a location-scale or marginal-slope model, `timewiggle(internal_knots=6)` in the
-formula does that for a baseline other than `"linear"`. The other models refuse it.
+In a marginal-slope model, `timewiggle(internal_knots=6)` in the formula does that
+for a baseline other than `"linear"`. The other models refuse it. A location-scale
+model bends log time by itself when a `noise_formula` lets the scale vary.
 
 `baseline_scale`, `baseline_shape`, `baseline_rate` and `baseline_makeham` set its
-parameters; without them gamfit picks values from the data.
+parameters; without them gamfit picks values from the data. One that the chosen
+baseline does not have is refused, and a `"weibull"` model refuses any baseline but
+its own.
 
 ## Competing risks
 
@@ -130,8 +133,8 @@ the lower and upper limits of the survival curve. The limits are computed for ea
 row and each time, which can be slow; `time_grid=[1, 5, 10]` in `predict` asks for
 those times only.
 
-Competing risks have the standard error `cif_se`. They need
-`covariance_mode="conditional"`, because they have no correction for smoothing
+Competing risks have limits too: `prediction.cif_lower` and `prediction.cif_upper`,
+beside the standard error `cif_se`. They have no correction for smoothing
 uncertainty yet.
 
 ## Frailty

@@ -938,24 +938,6 @@ fn validate_term_collection_design(
             .into());
         }
     }
-    if let Some(bounds) = design.coefficient_lower_bounds.as_ref() {
-        if bounds.len() != p {
-            return Err(GamlssError::ConstraintViolation {
-                reason: format!(
-                    "{label}.coefficient_lower_bounds length mismatch: got {}, expected {p}",
-                    bounds.len()
-                ),
-            }
-            .into());
-        }
-        for (idx, &bound) in bounds.iter().enumerate() {
-            if !(bound.is_finite() || bound == f64::NEG_INFINITY) {
-                return Err(GamlssError::NonFinite { reason: format!(
-                    "{label}.coefficient_lower_bounds[{idx}] must be finite or -inf, got {bound}",
-                ) }.into());
-            }
-        }
-    }
     if let Some(constraints) = design.linear_constraints.as_ref() {
         validate_all_finite_estimation(
             &format!("{label}.linear_constraints.a"),

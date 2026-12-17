@@ -1,8 +1,5 @@
 //! gam#979: the rigid marginal-slope ψ axis contractions equal the materialized
 //! all-beta-axes tensors contracted against the same symmetric kernels and weights.
-//!
-//! Ban-scanner-safe: a bare `#[cfg(test)] mod psi_axis_contractions_979_tests;` in
-//! `bms/mod.rs` with the allowed `*_tests` name.
 
 use super::family::*;
 use super::*;

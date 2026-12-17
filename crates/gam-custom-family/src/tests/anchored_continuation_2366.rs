@@ -519,10 +519,7 @@ fn double_well_spec(initial_beta: f64) -> ParameterBlockSpec {
         nullspace_dims: vec![0],
         initial_log_lambdas: array![0.0],
         initial_beta: Some(array![initial_beta]),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     }
 }
 
@@ -540,10 +537,7 @@ fn double_well_options() -> BlockwiseFitOptions {
         early_exit_threshold: None,
         outer_score_subsample: None,
         auto_outer_subsample: false,
-        cache_session: None,
         warm_start: None,
-        persistent_warm_start_store: None,
-        cache_mirror_sessions: Vec::new(),
         joint_penalties: None,
     }
 }
@@ -863,10 +857,10 @@ fn a_custom_family_fit_publishes_its_likelihood_curvature() {
 /// The end-to-end property: a whole production fit is a function of the model
 /// and the data, not of the coefficients the caller happened to pass in.
 ///
-/// This is the statement #2363 wants for cache state, obtained here from the
-/// definition rather than from a per-family patch: the persistent cache seeds β,
-/// and once β is selected by the continuation instead of by the seed, a warm
-/// cache can change how fast the fit is reached but not where it lands.
+/// This is the statement #2363 wants, obtained here from the definition rather
+/// than from a per-family patch: once β is selected by the continuation instead
+/// of by the seed, a start can change how fast the fit is reached but not where
+/// it lands.
 /// The measured residual across seeds, `3.4e-14` relative, is far below what the
 /// inner corrector resolves and far above zero. The cross-seed bound is stated
 /// as the inner tolerance for that reason; a repeat-run control pins down which
@@ -1299,11 +1293,7 @@ fn rounded_quadratic_spec() -> ParameterBlockSpec {
         penalties: vec![PenaltyMatrix::Dense(array![[1.0, -3.0], [-3.0, 9.0]])],
         nullspace_dims: vec![1],
         initial_log_lambdas: array![0.0],
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     }
 }
 

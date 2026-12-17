@@ -12,8 +12,14 @@
 //! Nothing here changed in the move - same `impl RemlState`, same visibility,
 //! so every call site is untouched.
 
+use super::block_quadrature::BlockQuadrature;
 use super::*;
+use gam_problem::laplace_sampler_contract::LaplaceMarginalCorrector;
 use ndarray::ShapeBuilder;
+
+#[cfg(test)]
+#[path = "block_quadrature_correction_tests.rs"]
+mod stand_in_tests;
 
 /// The move of a curve below which two fits are the same fit: a share of the
 /// mean posterior variance of the curve. A fit that stays short of another by
@@ -45,12 +51,12 @@ impl<'a> RemlState<'a> {
     ///    `Δ_b` to the marginal log-likelihood, together with its consistent
     ///    ρ-gradient, so the outer REML/LAML stays consistent.
     ///
-    /// Returns `TkCorrectionTerms` whose `value` is added to the REML cost.
+    /// Returns `CriterionCorrection` whose `value` is added to the REML cost.
     /// Because `Δ_b` is added to the *marginal log-likelihood* it is subtracted
     /// from the cost, so the returned `value` is `−Δ_b` (likewise the gradient).
     /// The gradient is laid out over the ρ coordinates and zero-extended over
     /// external coordinates to match the unified evaluator's coordinate set in
-    /// `apply_tk_to_result`.
+    /// [`Self::add_correction`].
     ///
     /// A no-op (zeros) is returned for Gaussian-identity fits (Laplace is
     /// exact), when no direction trips the threshold, or when the importance
@@ -124,7 +130,7 @@ impl<'a> RemlState<'a> {
         n_ext: usize,
         want_hessian: bool,
         laplace: LaplaceValue,
-    ) -> Result<TkCorrectionTerms, EstimationError> {
+    ) -> Result<CriterionCorrection, EstimationError> {
         // The ONE seam every spliced evaluation passes through, integrated or
         // stored, so it is where the quadrature's certified error is published to
         // the certificate (#3004).
@@ -163,6 +169,7 @@ impl<'a> RemlState<'a> {
             n_ext,
             want_hessian,
             laplace.band,
+            &BlockQuadrature,
         )?;
         publish(quadrature_error);
         if let Some(key) = key {
@@ -198,24 +205,11 @@ impl<'a> RemlState<'a> {
         *self.block_correction_decision_guard() = BlockCorrectionDecision::DeferredToOptimum;
     }
 
-    /// Why the latched #784 correction has no closed-form ρ-Hessian on this
-    /// fit, or `None` when it is not latched or carries its exact ρ-Hessian
-    /// (`block_correction_hessian`). A criterion with a refused Hessian declares
-    /// none: its search runs on BFGS curvature and its smoothing-corrected
-    /// covariance refuses with this reason.
-    pub(crate) fn block_correction_hessian_refusal(&self) -> Option<String> {
-        if self
-            .block_correction_admission
+    /// Whether this fit's criterion carries the #784 correction.
+    pub(crate) fn block_correction_latched(&self) -> bool {
+        self.block_correction_admission
             .load(std::sync::atomic::Ordering::Relaxed)
-            == 0
-        {
-            return None;
-        }
-        self.block_correction_axis_orders
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .and_then(|latch| latch.hessian_refusal.clone())
+            != 0
     }
 
     pub(crate) fn block_correction_admission_deferred(&self) -> bool {
@@ -430,17 +424,13 @@ impl<'a> RemlState<'a> {
         n_ext: usize,
         want_hessian: bool,
         own_value_band: f64,
-    ) -> Result<(TkCorrectionTerms, f64), EstimationError> {
-        // #1521 trait-inversion: the #784 importance-sampling correction and its
-        // eigen-diagnostic live UP in the gam-inference `hmc_io` tier; gam-solve
-        // calls them through the neutral `gam_problem` sampler contract instead
-        // of a back-edge into the inference SCC. The pure threshold math
-        // (`laplace_trustworthiness_from_skewness`) moved down outright.
+        corrector: &dyn LaplaceMarginalCorrector,
+    ) -> Result<(CriterionCorrection, f64), EstimationError> {
         use gam_problem::estimation_error::BlockQuadratureCorrectionStage;
         use gam_problem::laplace_sampler_contract::laplace_trustworthiness_from_skewness;
 
         let n_rho = self.canonical_penalties.len();
-        let zero = || TkCorrectionTerms {
+        let zero = || CriterionCorrection {
             value: 0.0,
             gradient: Some(Array1::zeros(n_rho + n_ext)),
             hessian: None,
@@ -525,14 +515,6 @@ impl<'a> RemlState<'a> {
             return Ok((zero(), 0.0));
         }
 
-        // Resolve the injected gam-inference corrector. When the inference tier
-        // is not linked / registered, decline the correction (zero contribution) —
-        // the same safe no-op as every other decline branch here.
-        let Some(corrector) = gam_problem::laplace_sampler_contract::laplace_marginal_corrector()
-        else {
-            return Ok((zero(), 0.0));
-        };
-
         // The eigensystem every step below reads: the block's directions `v_r`,
         // their curvatures `λ_r`, and the resolvent the mode and gap terms are
         // built from. It is the criterion's own spectral operator for this ρ
@@ -548,49 +530,29 @@ impl<'a> RemlState<'a> {
         // `log|H|` (#2644), which prices each soft mode to its own scale — the
         // same eigenpairs the Laplace term was priced on.
         //
-        // The decision is published by the spectral assembly. A value-only
-        // probe on the transformed route prices a Cholesky factor and publishes
-        // none, so the assembly is run once at a derivative order to obtain it,
-        // exactly as `criterion_rank_decision_at` does: `Δ_b` must be one
-        // function of ρ whether the evaluation carries a gradient or not.
         // Only a sparse-exact backend, or a spectral operator priced on an
         // active-constraint face's free basis, leaves no full-frame decision;
         // the criterion priced no spectrum of this frame's `H` there, so the
         // assembled matrix's own is the only one.
-        if bundle.criterion_rank_decision().is_none()
-            && bundle.backend_kind() != GeometryBackendKind::SparseExactSpd
-        {
-            self.build_auto_assembly(
-                rho,
-                bundle,
-                super::reml_outer_engine::EvalMode::ValueAndGradient,
-                false,
-                false,
-            )?;
-        }
         let sym_h = (h_total + &h_total.t()) * 0.5;
-        let (evals, evecs) = match bundle.criterion_rank_decision() {
+        let (evals, evecs) = match self.criterion_rank_decision(rho, bundle)? {
             Some(decision) => {
                 let evals = Array1::from(decision.operator.raw_eigenvalues.clone());
-                let evecs = match decision.frame {
-                    CriterionFrame::Transformed => decision.operator.eigenvectors.clone(),
-                    // `H_orig = Qs·H·Qsᵀ` with `Qs` orthogonal, so the transformed
-                    // frame's eigenvectors are `Qsᵀ·V_orig` with the same eigenvalues.
-                    CriterionFrame::Original => match pirls_result.coordinate_frame {
-                        pirls::PirlsCoordinateFrame::TransformedQs => pirls_result
-                            .reparam_result
-                            .qs
-                            .t()
-                            .dot(&decision.operator.eigenvectors),
-                        pirls::PirlsCoordinateFrame::OriginalSparseNative => {
-                            decision.operator.eigenvectors.clone()
-                        }
-                    },
+                // `H_orig = Qs·H·Qsᵀ` with `Qs` orthogonal, so this frame's
+                // eigenvectors are `Qsᵀ·V_orig` with the same eigenvalues.
+                let evecs = match pirls_result.coordinate_frame {
+                    pirls::PirlsCoordinateFrame::TransformedQs => pirls_result
+                        .reparam_result
+                        .qs
+                        .t()
+                        .dot(&decision.operator.eigenvectors),
+                    pirls::PirlsCoordinateFrame::OriginalSparseNative => {
+                        decision.operator.eigenvectors.clone()
+                    }
                 };
                 log::trace!(
-                    "[#784] block eigensystem from the criterion's {:?} operator ({:?} frame)",
+                    "[#784] block eigensystem from the criterion's {:?} operator",
                     decision.predicate,
-                    decision.frame,
                 );
                 (evals, evecs)
             }
@@ -941,62 +903,33 @@ impl<'a> RemlState<'a> {
         // 1 + 2m + 4·C(m,2) + 8·C(m,3) for Ψ.
         //
         // Ψ's rule is exact on the interactions only when the excess starts at
-        // cubic order, so the split requires the exported curvature to be the
-        // likelihood's own: observed information, or a canonical link where it
-        // coincides with the Fisher weights. It also takes the linear term of the
-        // excess to cancel, which is the mode condition Sβ̂ = ∇ℓ(β̂). A block of
-        // one axis has no mixed term and keeps the single rule. Whether the block
-        // is split is latched with the orders, so a latched fit integrates every
-        // ρ with the same rule.
-        let exact_curvature = !pirls_result.derivatives_unsupported
-            && matches!(pirls_result.firth, crate::pirls::FirthDiagnostics::Inactive)
-            && (matches!(
-                pirls_result.exported_laplace_curvature,
-                crate::pirls::ExportedLaplaceCurvature::ObservedExact
-            ) || target.canonical_rows.is_some());
-        let axis_split = match &latched_quadrature {
-            Some(latch) => latch.axis_split,
-            None => m >= 2 && exact_curvature,
-        };
-        if axis_split && !exact_curvature {
+        // cubic order: the exported curvature is the likelihood's own, observed
+        // information or a canonical link's Fisher weights, and the linear term
+        // cancels by the mode condition Sβ̂ = ∇ℓ(β̂). The correction's ρ-Hessian
+        // reads the same. So a ρ whose inner solve could not certify the observed
+        // curvature is refused. A block of one axis has no mixed term.
+        if target.canonical_rows.is_none()
+            && pirls_result.exported_laplace_curvature != crate::pirls::ExportedLaplaceCurvature::ObservedExact
+        {
             return Err(EstimationError::BlockQuadratureCorrectionRefused {
-                stage: BlockQuadratureCorrectionStage::AxisSplitWithoutExactCurvature {
-                    block_dim: m,
-                },
+                stage: BlockQuadratureCorrectionStage::WithoutObservedCurvature { block_dim: m },
             });
         }
-        // Whether `Δ_b` has a closed-form ρ-Hessian on this fit. It reads only
-        // the family, the link, the inner solve's curvature contract and the
-        // latched block shape, so it is one answer for the whole fit.
-        let hessian_support = super::block_correction_hessian::block_correction_hessian_support(
-            pirls_result,
-            &target,
-            axis_split,
-            m,
-        );
 
         // Integrate each piece and contract its moments into the gradient
         // channels at once, so one axis target (and its moments) is alive at a
         // time.
-        let piece_count = if axis_split { m } else { 1 };
-        let mut pieces: Vec<BlockPieceQuadrature> = Vec::with_capacity(piece_count);
+        let mut pieces: Vec<BlockPieceQuadrature> = Vec::with_capacity(m);
         let mut axis_orders: Vec<usize> = Vec::with_capacity(m);
-        let mut piece_rules: Vec<LatchedPieceRule> = Vec::with_capacity(piece_count);
+        let mut piece_rules: Vec<LatchedPieceRule> = Vec::with_capacity(m);
         let mut truncated_pieces: Vec<bool> = Vec::new();
         let mut composite_pieces: Vec<bool> = Vec::new();
-        for k in 0..piece_count {
-            let (first_axis, width) = if axis_split { (k, 1) } else { (0, m) };
-            let axis_target;
-            let piece_target = if axis_split {
-                axis_target = block_axis_target(&target, k);
-                &axis_target
-            } else {
-                &target
-            };
+        for k in 0..m {
+            let piece_target = &block_axis_target(&target, k);
             // Name a refused search's axis and orders in the block's frame.
             let order_search_refused =
                 |mut refusal: gam_problem::laplace_sampler_contract::BlockQuadratureOrderRefusal| {
-                    refusal.axis += first_axis;
+                    refusal.axis += k;
                     let mut block_orders = axis_orders.clone();
                     block_orders.extend_from_slice(&refusal.axis_orders);
                     refusal.axis_orders = block_orders;
@@ -1004,7 +937,7 @@ impl<'a> RemlState<'a> {
                         stage: BlockQuadratureCorrectionStage::OrderSearchRefused(refusal),
                     }
                 };
-            // A one-axis piece is integrated by the composite Gauss–Kronrod rule, whose
+            // A piece is one axis, integrated by the composite Gauss–Kronrod rule, whose
             // bisection resolves a wall no representable Gauss–Hermite order reaches.
             // The partition is adapted once, at admission, and latched: every later ρ
             // integrates on the same cells in the oriented standardized axis, so the
@@ -1015,7 +948,7 @@ impl<'a> RemlState<'a> {
             let latched_piece = latched_quadrature.as_ref().map(|latch| &latch.pieces[k]);
             let composite_axis = match latched_piece {
                 Some(rule) => matches!(rule, LatchedPieceRule::Composite { .. }),
-                None => width == 1 && piece_target.axis_truncation().is_none(),
+                None => piece_target.axis_truncation().is_none(),
             };
             let (mut quadrature, piece_rule, composite_nodes) = match latched_piece {
                 Some(LatchedPieceRule::Composite { breakpoints }) => {
@@ -1103,7 +1036,7 @@ impl<'a> RemlState<'a> {
         }
 
         let x = x_dense.as_ref();
-        let mixed = if axis_split {
+        let mixed = if m >= 2 {
             Some(mixed_axis_term(&target, c_weights)?)
         } else {
             None
@@ -1166,7 +1099,7 @@ impl<'a> RemlState<'a> {
             log::debug!(
                 "[#784] block-local correction spliced UNRESOLVED (admission already latched, \
                  #2748): the latched rule's measured error {:.4e} does not resolve \
-                 min(|Δ|, band_f)={:.4e} (|Δ_b|={abs_value:.4e}, m={m}, axis split={axis_split}, \
+                 min(|Δ|, band_f)={:.4e} (|Δ_b|={abs_value:.4e}, m={m}, \
                  max|γ|={:.3}, τ={:.3}, axis orders={:?}, nodes={node_count}, 1/n_eff={:.3e})",
                 piece.quadrature.quadrature_error,
                 piece.resolution_target,
@@ -1180,9 +1113,8 @@ impl<'a> RemlState<'a> {
         // Latch the admission on the first evaluation that reaches here with
         // every gate cleared. Everything below this point splices, so this is
         // the exact boundary of "the correction is part of this model". The
-        // block, its quadrature and its Hessian support latch together, so the
-        // criterion's Hessian declaration reads this fit's own answer; an
-        // admission without its block is refused where the block is chosen.
+        // block and its quadrature latch together; an admission without its
+        // block is refused where the block is chosen.
         if latched_block_dim.is_none() {
             let mut rank_of = vec![0; ascending.len()];
             for (k, &r) in ascending.iter().enumerate() {
@@ -1197,8 +1129,6 @@ impl<'a> RemlState<'a> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(BlockQuadratureLatch {
                 block_positions: block_positions.clone(),
                 pieces: piece_rules,
-                axis_split,
-                hessian_refusal: hessian_support.as_ref().err().cloned(),
             });
             let mut decision = self.block_correction_decision_guard();
             if *decision == BlockCorrectionDecision::DecidingAtOptimum {
@@ -1207,7 +1137,7 @@ impl<'a> RemlState<'a> {
             drop(decision);
             log::debug!(
                 "[#784] block-local correction ADMITTED for this fit: block dimension m={m}, \
-                 spectral positions {block_positions:?}, axis split={axis_split} and axis orders \
+                 spectral positions {block_positions:?} and axis orders \
                  {:?} are now the model's, and the tau={:.3} activation no longer switches \
                  the criterion on and off along the outer search (#2748, #2623)",
                 axis_orders,
@@ -1217,7 +1147,7 @@ impl<'a> RemlState<'a> {
 
         log::debug!(
             "[#784] deterministic block-local Gauss-Hermite correction ENGAGED: \
-             m={m}, axis split={axis_split}, max|γ|={:.3}, τ={:.3}, Δ_b={:.4e} \
+             m={m}, max|γ|={:.3}, τ={:.3}, Δ_b={:.4e} \
              (mixed-axis Ψ={:.4e}), axis orders={:?}, nodes={node_count} \
              [paired-rule error={:.4e}, error/|Δ_b|={:.3e}, 1/n_eff={:.3e}]",
             verdict.max_abs_skewness,
@@ -1277,15 +1207,9 @@ impl<'a> RemlState<'a> {
         let mut m_vec = Array1::<f64>::zeros(m);
         let mut explicit_gradient = Array1::<f64>::zeros(n_rho);
         for (k, piece) in pieces.iter().enumerate() {
-            let first_axis = if axis_split { k } else { 0 };
-            let width = piece.channels.m_vec.len();
             g_d += &piece.channels.g_d;
-            r_mat
-                .slice_mut(ndarray::s![.., first_axis..first_axis + width])
-                .assign(&piece.channels.r_mat);
-            m_vec
-                .slice_mut(ndarray::s![first_axis..first_axis + width])
-                .assign(&piece.channels.m_vec);
+            r_mat.column_mut(k).assign(&piece.channels.r_mat.column(0));
+            m_vec[k] = piece.channels.m_vec[0];
             for (total, &value) in explicit_gradient
                 .iter_mut()
                 .zip(piece.quadrature.rho_gradient.iter())
@@ -1386,48 +1310,44 @@ impl<'a> RemlState<'a> {
 
         // The exact ρ-Hessian of `−Δ_b` on the same eigensystem, nodes and
         // mode: every pair is resolved above, so the eigenframe is twice
-        // differentiable here. A fit whose `Δ_b` has no closed-form Hessian
-        // declares none (`BlockQuadratureLatch::hessian_refusal`), and its
-        // smoothing-corrected covariance refuses with that reason. An
-        // evaluation that does not ask for the Hessian does not pay for it.
-        let cost_hessian = match &hessian_support {
-            Ok(()) if want_hessian => {
-                let piece_rules: Vec<super::block_correction_hessian::PieceRule<'_>> = pieces
-                    .iter()
-                    .map(|piece| match &piece.composite_nodes {
-                        Some(nodes) => {
-                            super::block_correction_hessian::PieceRule::Composite { nodes }
-                        }
-                        None => super::block_correction_hessian::PieceRule::GaussHermite {
-                            order: piece.quadrature.axis_orders[0],
-                        },
-                    })
-                    .collect();
-                let second_order = super::block_correction_hessian::block_correction_cost_hessian(
-                    &target,
-                    &super::block_correction_hessian::BlockCorrectionHessianInputs {
-                        axis_split,
-                        piece_rules: &piece_rules,
-                        mixed: mixed.as_ref().map(|term| (&term.rule, &term.posterior)),
-                        evals: &evals,
-                        evecs: &evecs,
-                        block_cols: &block_cols,
-                        c: c_weights,
-                        d: &pirls_result.solve_d_array.to_owned(),
+        // differentiable here. An evaluation that does not ask for the Hessian
+        // does not pay for it.
+        let cost_hessian = if want_hessian {
+            let piece_rules: Vec<super::block_correction_hessian::PieceRule<'_>> = pieces
+                .iter()
+                .map(|piece| match &piece.composite_nodes {
+                    Some(nodes) => {
+                        super::block_correction_hessian::PieceRule::Composite { nodes }
+                    }
+                    None => super::block_correction_hessian::PieceRule::GaussHermite {
+                        order: piece.quadrature.axis_orders[0],
                     },
-                )?;
-                log::trace!(
-                    "[#784] ρ-Hessian pieces V={:?} (quadrature {:?}), Ψ={:?}",
-                    second_order.piece_values,
-                    pieces
-                        .iter()
-                        .map(|piece| piece.quadrature.value)
-                        .collect::<Vec<_>>(),
-                    second_order.mixed_value,
-                );
-                Some(second_order)
-            }
-            _ => None,
+                })
+                .collect();
+            let second_order = super::block_correction_hessian::block_correction_cost_hessian(
+                &target,
+                &super::block_correction_hessian::BlockCorrectionHessianInputs {
+                    piece_rules: &piece_rules,
+                    mixed: mixed.as_ref().map(|term| (&term.rule, &term.posterior)),
+                    evals: &evals,
+                    evecs: &evecs,
+                    block_cols: &block_cols,
+                    c: c_weights,
+                    d: &pirls_result.solve_d_array.to_owned(),
+                },
+            )?;
+            log::trace!(
+                "[#784] ρ-Hessian pieces V={:?} (quadrature {:?}), Ψ={:?}",
+                second_order.piece_values,
+                pieces
+                    .iter()
+                    .map(|piece| piece.quadrature.value)
+                    .collect::<Vec<_>>(),
+                second_order.mixed_value,
+            );
+            Some(second_order)
+        } else {
+            None
         };
         let q_c_raw = evecs.dot(&g_mat).dot(&target.block_vecs.t()); // p × p
         let mut q_mat = 0.5 * (&q_c_raw + &q_c_raw.t());
@@ -1458,7 +1378,6 @@ impl<'a> RemlState<'a> {
         let mut audit_a: Vec<f64> = Vec::new();
         let mut audit_trace: Vec<f64> = Vec::new();
         let mut audit_mode: Vec<f64> = Vec::new();
-        let mut audit_spliced: Vec<f64> = Vec::new();
 
         // Every channel is on the cost side: `gradient[j]` is ∂(−Δ_b)/∂ρ_j, the
         // derivative of the `value: −Δ_b` this function returns. The engaged
@@ -1489,7 +1408,6 @@ impl<'a> RemlState<'a> {
                 audit_a.push(explicit_gradient[j]);
                 audit_trace.push(trace_j);
                 audit_mode.push(mode_j);
-                audit_spliced.push(gradient[j]);
             }
         }
         if audit_armed {
@@ -1501,14 +1419,12 @@ impl<'a> RemlState<'a> {
                     axis_orders,
                     axis_quadrature_errors,
                     max_abs_skewness: verdict.max_abs_skewness,
-                    skewness_threshold: verdict.threshold,
                     block_cols: block_cols.clone(),
                     truncated_pieces,
                     composite_pieces,
                     explicit_a: audit_a,
                     trace_bc: audit_trace,
                     mode_d: audit_mode,
-                    spliced: audit_spliced,
                 },
             );
         }
@@ -1520,7 +1436,7 @@ impl<'a> RemlState<'a> {
             );
         }
         Ok((
-            TkCorrectionTerms {
+            CriterionCorrection {
                 value: -delta_b,
                 gradient: Some(gradient),
                 hessian: cost_hessian.map(|second_order| second_order.hessian),
@@ -1853,7 +1769,7 @@ pub(super) struct MixedAxisPiecePosterior {
     pub(super) coefficient: f64,
     /// `f_T`; the posterior's value is `Σ_T κ_T f_T` over these pieces.
     pub(super) log_ratio: f64,
-    /// `(node, p_T(z))` over the piece's feasible nodes.
+    /// `(node, p_T(z))` over the piece's feasible nodes that carry mass.
     pub(super) nodes: Vec<(usize, f64)>,
 }
 
@@ -2522,7 +2438,7 @@ struct BlockCorrectionEntry {
     /// The external-coordinate count the terms were laid out for.
     n_ext: usize,
     laplace: LaplaceValue,
-    terms: Arc<TkCorrectionTerms>,
+    terms: Arc<CriterionCorrection>,
     /// Whether `terms` was integrated for an evaluation that asked for the
     /// ρ-Hessian. Its `hessian` is then the correction's exact ρ-Hessian, or
     /// `None` because the correction declined or has none on this fit.
@@ -2582,7 +2498,7 @@ mod block_correction_store_tests {
         BlockCorrectionEntry {
             n_ext: 0,
             laplace,
-            terms: Arc::new(TkCorrectionTerms { value: 0.25, gradient: None, hessian: None }),
+            terms: Arc::new(CriterionCorrection { value: 0.25, gradient: None, hessian: None }),
             carries_hessian,
             audit: None,
             quadrature_error: 0.0,

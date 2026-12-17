@@ -5,22 +5,14 @@
 use csv::StringRecord;
 use gam_data::encode_recordswith_inferred_schema;
 use gam_math::probability::normal_cdf;
-use gam_models::fit_orchestration::{FitConfig, FitResult, fit_from_formula};
+use gam_models::fit_orchestration::FitConfig;
 use gam_models::inference::model::FittedModel;
 use gam_models::inference::model_extension::ExtendGroupRequest;
-use gam_models::inference::model_payload_builders::{
-    StandardPayloadInputs, assemble_standard_payload,
-};
-use gam_predict::FittedModelPredictExt;
-use gam_predict::input::build_predict_input_for_model;
-use gam_predict::interval_policy::{
-    PredictionColumns, PredictionRequest, resolve_prediction_request,
-};
-use ndarray::{Array1, Array2};
+use gam_models::inference::model_payload_builders::fit_formula_to_payload;
+use gam_predict::{PredictOptions, Prediction, predict_table};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use rand_distr::{Distribution, StandardNormal};
-use std::collections::HashMap;
 
 /// The value of `η` in a group without an effect.
 const POPULATION: f64 = -1.0;
@@ -53,50 +45,25 @@ fn saved(family: &str, formula: &str, names: &[&str], records: Vec<StringRecord>
         family: Some(family.to_string()),
         ..FitConfig::default()
     };
-    let result = match fit_from_formula(&formula, &dataset, &config) {
-        Ok(FitResult::Standard(result)) => result,
-        Ok(_) => panic!("{formula} is a standard fit"),
-        Err(error) => panic!("{family}, {formula}: {error}"),
-    };
-    let inputs = StandardPayloadInputs {
-        formula,
-        dataset: &dataset,
-        fit_config: &config,
-        result,
-    };
-    FittedModel::from_payload(assemble_standard_payload(inputs).expect("the fit has a payload"))
+    let payload = fit_formula_to_payload(formula, &dataset, &config);
+    FittedModel::from_payload(payload.expect("the sample fits"))
 }
 
-/// The covariates of `rows` in training order.
+/// The covariates of `rows` in training order, with a band where `level` asks for one.
 fn predicted<const N: usize>(
     model: &FittedModel,
     rows: &[[f64; N]],
-    interval: Option<f64>,
-) -> PredictionColumns {
-    let data = Array2::from_shape_fn((rows.len(), N + 1), |(row, column)| {
-        if column == 0 { 0.0 } else { rows[row][column - 1] }
-    });
-    let headers = model.training_headers.as_ref();
-    let names = headers.expect("the saved model names its columns").iter().cloned();
-    let columns: HashMap<String, usize> = names.zip(0..).collect();
-    let offset = Array1::zeros(rows.len());
-    let input =
-        build_predict_input_for_model(model, data.view(), &columns, headers, &offset, &offset, false)
-            .expect("valid rows");
-    let fit = model.payload().fit_result.as_ref().expect("the saved fit");
-    let request = PredictionRequest {
-        interval,
-        covariance_mode: fit.published_covariance_mode(),
-        observation_interval: false,
-        observation_prior_weights: None,
-        extrapolation_variance: model
-            .extrapolation_variance(data.view(), &columns)
-            .expect("the rows' own variance"),
+    level: Option<f64>,
+) -> Prediction {
+    let headers = model.training_headers.as_ref().expect("the saved model names its columns");
+    let records = rows.iter().map(|row| row.map(|value| value.to_string()).to_vec().into());
+    let rows = encode_recordswith_inferred_schema(headers[1..].to_vec(), records.collect())
+        .expect("encode the new rows");
+    let options = PredictOptions {
+        level,
+        ..PredictOptions::default()
     };
-    let predictor = model.predictor().expect("the saved model predicts");
-    let averages = model.prediction_uses_posterior_mean();
-    resolve_prediction_request(predictor.as_ref(), &input, fit, averages, &request)
-        .expect("a prediction")
+    predict_table(model, &rows, &options).expect("valid rows")
 }
 
 #[test]
@@ -114,33 +81,22 @@ fn an_unseen_group_is_predicted_as_the_model_extended_by_it() {
             .expect("the model takes a new level");
         let ours = predicted(&model, &levels, Some(0.9));
         let theirs = predicted(&extended, &levels, Some(0.9));
-        let band = |columns: &PredictionColumns| {
-            [
-                Some(columns.linear_predictor_plugin.clone()),
-                Some(columns.mean_plugin.clone()),
-                columns.posterior_mean.clone(),
-                columns.linear_predictor_standard_error.clone(),
-                columns.posterior_mean_standard_error.clone(),
-                columns.posterior_mean_lower.clone(),
-                columns.posterior_mean_upper.clone(),
-            ]
-            .map(|column| column.expect("an interval request fills every column"))
-        };
-        for (index, (ours, theirs)) in band(&ours).iter().zip(&band(&theirs)).enumerate() {
+        for ((name, ours), (_, theirs)) in ours.columns.iter().zip(&theirs.columns) {
             for (level, (ours, theirs)) in levels.iter().zip(ours.iter().zip(theirs)) {
                 assert!(
                     (ours - theirs).abs() <= 1e-9 * theirs.abs(),
-                    "{family}, column {index}, level {level:?}: {ours} against {theirs}"
+                    "{family}, {name}, level {level:?}: {ours} against {theirs}"
                 );
             }
         }
         // Asking for a band does not move the mean.
-        let mean = ours.posterior_mean.expect("a mean");
-        let alone = predicted(&model, &levels, None).posterior_mean.expect("a mean");
-        assert_eq!(mean, alone, "{family}");
+        let mean = ours.column("posterior_mean").expect("a mean");
+        let alone = predicted(&model, &levels, None);
+        assert_eq!(Some(mean), alone.column("posterior_mean"), "{family}");
         if family == "binomial" {
             // Below one half, the average over groups lies above the value of an average group.
-            assert!(mean[1] > 1.05 * ours.mean_plugin[1], "{} {}", mean[1], ours.mean_plugin[1]);
+            let plugin = ours.column("mean_plugin").expect("a plug-in mean");
+            assert!(mean[1] > 1.05 * plugin[1], "{} {}", mean[1], plugin[1]);
         }
     }
 }
@@ -152,11 +108,11 @@ fn the_band_of_an_unseen_group_covers_the_means_of_new_groups() {
     let mut covered = 0.0;
     for seed in 0..samples {
         let model = fitted("gaussian", 20, 10, spread, seed);
-        let columns = predicted(&model, &[[500.0]], Some(0.95));
-        let below = |edge: Option<Array1<f64>>| {
-            normal_cdf((edge.expect("a band has edges")[0] - POPULATION) / spread)
+        let row = predicted(&model, &[[500.0]], Some(0.95));
+        let below = |edge: &str| {
+            normal_cdf((row.column(edge).expect("a band has edges")[0] - POPULATION) / spread)
         };
-        covered += below(columns.posterior_mean_upper) - below(columns.posterior_mean_lower);
+        covered += below("posterior_mean_upper") - below("posterior_mean_lower");
     }
     let covered = covered / samples as f64;
     eprintln!("[new groups] a 95 % band covers {covered:.3} of new groups, {samples} samples");
@@ -185,10 +141,9 @@ fn the_band_of_an_unseen_group_contains_its_slope() {
             }
         }
         let model = saved("gaussian", "y ~ x + s(x, g, bs=\"re\")", &["y", "x", "g"], records);
-        let columns = predicted(&model, &points.map(|x| [x, 500.0]), Some(0.95));
-        let edge = |edge: Option<Array1<f64>>| edge.expect("a band has edges").to_vec();
-        let lower = edge(columns.posterior_mean_lower);
-        let upper = edge(columns.posterior_mean_upper);
+        let row = predicted(&model, &points.map(|x| [x, 500.0]), Some(0.95));
+        let edge = |name: &str| row.column(name).expect("a band has edges").to_vec();
+        let (lower, upper) = (edge("posterior_mean_lower"), edge("posterior_mean_upper"));
         for (index, x) in points.into_iter().enumerate() {
             let spread = f64::hypot(0.5, x - 0.5);
             let below = |edge: f64| normal_cdf((edge - 2.0 * x) / spread);
@@ -217,9 +172,9 @@ fn a_constrained_fit_with_a_measure_jet_term_gives_its_band() {
     assert!(geometry.is_some_and(|geometry| geometry.constrained_posterior.is_some()));
     // The last row lies far outside the data.
     let points = [[0.2, 0.5], [0.8, 0.1], [3.0, 0.5]];
-    let columns = predicted(&model, &points, Some(0.95));
-    let edge = |edge: Option<Array1<f64>>| edge.expect("a band has edges").to_vec();
-    let (lower, upper) = (edge(columns.posterior_mean_lower), edge(columns.posterior_mean_upper));
+    let row = predicted(&model, &points, Some(0.95));
+    let edge = |name: &str| row.column(name).expect("a band has edges").to_vec();
+    let (lower, upper) = (edge("posterior_mean_lower"), edge("posterior_mean_upper"));
     for (lower, upper) in lower.iter().zip(&upper) {
         assert!(lower < upper && (upper - lower).is_finite(), "{lower} {upper}");
     }

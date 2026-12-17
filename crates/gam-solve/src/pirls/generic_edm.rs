@@ -64,7 +64,7 @@ impl EdmCell {
                 upper: upper.min(f64::MAX),
             });
         }
-        let link = crate::mixture_link::standard_ladder_link_jet6(self.link, eta)
+        let link: [f64; 6] = crate::mixture_link::standard_ladder_link_jet6(self.link, eta)
             .expect("every cell's link is on the power/log ladder")?;
         // The one saturating mean here is the relative risk `μ = e^η < 1`.
         let one_minus_mu = match self.variance {

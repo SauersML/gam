@@ -35,7 +35,6 @@ fn penalty(local: Array2<f64>, total_dim: usize) -> CanonicalPenalty {
         nullity: block - rank,
         local: local.into_shared(),
         positive_eigenvalues: positive,
-        op: None,
     }
 }
 
@@ -79,7 +78,7 @@ fn lifted_invariance_carries_only_the_chain_rule_term_2676() {
     let invariance =
         PenaltyMapInvariance::from_canonical_penalties(&bundle, 3).expect("gram decomposes");
     let lifted = invariance
-        .theta_directions(&lambdas, 3, 0)
+        .theta_directions(&lambdas, 3)
         .expect("one lifted direction");
     assert_eq!(lifted.ncols(), 1);
     let t = lifted.column(0).to_owned();
@@ -173,7 +172,7 @@ fn independent_penalties_have_no_invariance_2676() {
         PenaltyMapInvariance::from_canonical_penalties(&bundle, 3).expect("gram decomposes");
     assert_eq!(invariance.dimension(), 0);
     let lambdas = Array1::from(vec![1.0_f64, 2.0, 3.0]);
-    assert!(invariance.theta_directions(&lambdas, 3, 0).is_none());
+    assert!(invariance.theta_directions(&lambdas, 3).is_none());
 }
 
 /// The lift is `diag(lambda)^{-1} w`, not the raw `w`: at unequal lambdas the
@@ -190,7 +189,7 @@ fn the_lift_is_the_lambda_weighted_tangent_not_the_index_pattern_2676() {
     assert_eq!(invariance.dimension(), 1);
     let lambdas = Array1::from(vec![0.5_f64, 8.0]);
     let lifted = invariance
-        .theta_directions(&lambdas, 2, 0)
+        .theta_directions(&lambdas, 2)
         .expect("lift exists");
     let t = lifted.column(0).to_owned();
     // w ∝ (1, -1); t ∝ (1/0.5, -1/8) = (2, -0.125), which is 16:1, not 1:1.
@@ -213,7 +212,7 @@ fn embedding_into_a_wider_theta_zeroes_the_non_rho_block_2676() {
         PenaltyMapInvariance::from_canonical_penalties(&bundle, 2).expect("gram decomposes");
     let lambdas = Array1::from(vec![2.0_f64, 3.0]);
     let lifted = invariance
-        .theta_directions(&lambdas, 5, 0)
+        .theta_directions(&lambdas, 5)
         .expect("lift exists");
     assert_eq!(lifted.dim(), (5, 1));
     for row in 2..5 {
@@ -542,7 +541,7 @@ fn reduced_criterion_fixture() -> (Array2<f64>, Array1<f64>, Array2<f64>) {
     let invariance =
         PenaltyMapInvariance::from_canonical_penalties(&bundle, 3).expect("gram decomposes");
     let lifted = invariance
-        .theta_directions(&lambdas, 3, 0)
+        .theta_directions(&lambdas, 3)
         .expect("one lifted direction");
     (h_rho, g_rho, lifted)
 }
@@ -569,7 +568,7 @@ fn proportional_penalties_yield_the_exact_lambda_null_direction_2676() {
         "one proportional pair is exactly one linear redundancy"
     );
     let lifted = invariance
-        .theta_directions(&Array1::ones(3), 3, 0)
+        .theta_directions(&Array1::ones(3), 3)
         .expect("one direction at unit lambdas");
     assert_eq!(lifted.ncols(), 1);
     let w = lifted.column(0).to_owned();
@@ -628,7 +627,7 @@ fn a_three_term_redundancy_no_pair_can_see_is_certified_2676() {
     assert_eq!(invariance.dimension(), 1);
     // `w ∝ (1, 1, -1)`, normalised, up to sign.
     let lifted = invariance
-        .theta_directions(&Array1::ones(3), 3, 0)
+        .theta_directions(&Array1::ones(3), 3)
         .expect("one direction at unit lambdas");
     let w = lifted.column(0).to_owned();
     let expected = Array1::from(vec![1.0_f64, 1.0, -1.0]).mapv(|v| v / 3.0_f64.sqrt());
@@ -715,12 +714,12 @@ fn the_invariance_is_the_same_in_the_block_local_and_rotated_frames() {
 
     let lambdas = Array1::from(vec![0.5_f64, 3.0, 8.0, 1.25]);
     let local_t = local_invariance
-        .theta_directions(&lambdas, 4, 0)
+        .theta_directions(&lambdas, 4)
         .expect("lift exists")
         .column(0)
         .to_owned();
     let rotated_t = rotated_invariance
-        .theta_directions(&lambdas, 4, 0)
+        .theta_directions(&lambdas, 4)
         .expect("lift exists")
         .column(0)
         .to_owned();
