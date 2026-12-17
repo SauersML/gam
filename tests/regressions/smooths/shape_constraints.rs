@@ -2,11 +2,14 @@
 //! follows the data (#509, #1191, #1380, #1786, #2601, #2705).
 
 use crate::common::{
-    SHAPES, assert_shape, config, dataset, eta_at, fit_standard, grid, noisy_curve, spectrum,
+    SHAPES, assert_shape, config, dataset, design_at, eta_at, fit_standard, grid, noisy_curve,
+    spectrum,
 };
+use gam::matrix::LinearOperator;
 use gam::test_support::rng::{Distributions, TestRng};
 use gam::{FitConfig, StandardFitResult};
 use gam_math::special::logistic;
+use ndarray::Array1;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Uniform};
@@ -201,6 +204,43 @@ fn a_shaped_term_keeps_its_shape_beside_a_free_one() {
         assert!(rise > 1e-3, "seed {seed}: the free smooth rises by {rise} at most");
         assert_shape("monotone_decreasing", &shaped, range(&free));
         assert!(range(&shaped) > 1.0, "seed {seed}: the shaped smooth has lost the step");
+    }
+}
+
+/// Against a falling trend a rising smooth is flat, and the trend stays in the residuals. The free
+/// smooth beside it then has the errors of the fit without the shaped term. The average over its
+/// strength once compared its fits by the residuals of the fit without the constraint.
+#[test]
+fn a_free_term_beside_a_flat_shape_has_the_errors_of_the_fit_without_it() {
+    for seed in [41, 42, 43] {
+        let mut rng = TestRng::new(seed);
+        let [mut x, mut z, mut y] = [(); 3].map(|()| Vec::new());
+        for _ in 0..200 {
+            let (across, along) = (rng.unit(), rng.unit());
+            y.push(0.3 * (2.0 * PI * along).sin() - 3.0 * across + 0.4 * rng.normal());
+            x.push(across);
+            z.push(along);
+        }
+        let data = dataset(&[("x", &x), ("z", &z), ("y", &y)]);
+        let points = [0.5, 0.05, 0.25, 0.75, 0.95];
+        let [beside, alone] = ["s(x, shape=monotone_increasing) + s(z)", "s(z)"].map(|terms| {
+            let fit = fit_standard(&format!("y ~ {terms}"), &data, &FitConfig::default());
+            let design = design_at(&fit, 3, &[(1, &points)]);
+            let covariance = fit.fit.beta_covariance_corrected().expect("a corrected covariance");
+            [1, 2, 3, 4].map(|point| {
+                let contrast = |vector: Array1<f64>| {
+                    let eta = design.apply(&vector);
+                    eta[point] - eta[0]
+                };
+                let half: Array1<f64> =
+                    covariance.columns().into_iter().map(|column| contrast(column.to_owned())).collect();
+                contrast(half).sqrt()
+            })
+        });
+        for ((beside, alone), z) in beside.into_iter().zip(alone).zip(&points[1..]) {
+            let ratio = beside / alone;
+            assert!((0.9..1.1).contains(&ratio), "seed {seed}, z = {z}: {beside} is {ratio} times {alone}");
+        }
     }
 }
 

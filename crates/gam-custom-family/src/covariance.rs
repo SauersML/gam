@@ -2304,7 +2304,7 @@ pub(crate) fn smoothing_corrected(
     CustomFamilyError,
 > {
     use gam_solve::model_types::{SmoothingCorrectionAbsence, SmoothingCorrectionMethod};
-    use gam_solve::strength_average::{NoiseVariance, QuadraticFit};
+    use gam_solve::strength_average::{NoiseVariance, QuadraticFit, Walls};
 
     let posterior = geometry.constrained_posterior.as_ref();
     let ambient = match posterior.map(|posterior| posterior.unconstrained_center()) {
@@ -2382,8 +2382,7 @@ pub(crate) fn smoothing_corrected(
         let shifts = slopes.dot(&deviations);
         own = shifts.dot(&shifts.t());
     }
-    let gradient = geometry.penalized_hessian.as_array().dot(&mode) - &response;
-    let average = |constrained: &[bool]| {
+    let average = |walls: Option<&Walls>| {
         QuadraticFit {
             gram: &gram,
             response: &response,
@@ -2391,11 +2390,11 @@ pub(crate) fn smoothing_corrected(
             strengths: &strengths,
             noise: NoiseVariance::Known(1.0),
         }
-        .averaged_correction(&ambient, &rho_covariance, constrained, &gradient)
+        .averaged_correction(&ambient, &rho_covariance, walls)
     };
     let averaged = match posterior {
         Some(posterior) => posterior.averaged_correction(&ambient, average),
-        None => average(&[]),
+        None => average(None),
     }
     .map_err(CustomFamilyError::trial_point)?;
     let (mut correction, method, first_order) = match averaged {

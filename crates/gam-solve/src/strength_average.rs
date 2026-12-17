@@ -33,6 +33,14 @@
 //! add up. Their sum keeps the covariance positive definite, where a sum of the lost variances
 //! would pass zero once four penalties restrain the same two directions. One strength alone has
 //! exactly its average.
+//!
+//! # Constraints
+//! A line knows no constraint. The strengths of constrained coefficients have no average: with a
+//! weaker penalty the free fit would run further across the constraint, and that distance is no
+//! uncertainty of the constrained fit, whose intervals could then miss their own estimate. The
+//! rows that hold the mode stay where they are along the lines of the other strengths. `H⁻¹` is
+//! `Z(ZᵀHZ)⁻¹Zᵀ` there, with `Z` the directions those rows leave free, and what they hold the
+//! coefficients at is an offset.
 
 use crate::estimate::reml::reml_outer_engine::positive_eigenvalue_threshold;
 use crate::estimate::smooth_floor_dp;
@@ -121,9 +129,20 @@ fn column_squares(matrix: &Array2<f64>) -> Array1<f64> {
     (matrix * matrix).sum_axis(Axis(0))
 }
 
-/// Whether `penalty` restrains one of the `chosen` coefficients.
-fn acts_on(penalty: &CanonicalPenalty, chosen: &[bool]) -> bool {
-    chosen.get(penalty.col_range.clone()).is_some_and(|chosen| chosen.contains(&true))
+/// Constraints within reach of a fit's posterior.
+pub struct Walls {
+    /// The constrained mode.
+    pub mode: Array1<f64>,
+    /// Whether a constraint acts on each coefficient.
+    pub constrained: Vec<bool>,
+    /// `Z`, orthonormal, and the identity on the coefficients without a constraint.
+    pub free: Array2<f64>,
+}
+
+impl Walls {
+    fn act_on(&self, penalty: &CanonicalPenalty) -> bool {
+        self.constrained[penalty.col_range.clone()].contains(&true)
+    }
 }
 
 impl QuadraticFit<'_> {
@@ -135,34 +154,20 @@ impl QuadraticFit<'_> {
     /// coefficients are reported at their mode, so the average's distance from it belongs to their
     /// variance.
     ///
-    /// `constrained` names the coefficients that a constraint within reach acts on, and is empty
-    /// without one. The fits along a line don't know the constraint. A weaker penalty lets them run
-    /// further across it, and the average would take that distance for an uncertainty of the
-    /// constrained fit, whose intervals could then miss their own estimate. The strengths of these
-    /// coefficients have no average. For the others the constraints keep pushing with the
-    /// `gradient` of the penalized objective at the mode, and every line runs through it.
-    ///
-    /// `None` where no strength is left to average over, and where an average misses its precision.
-    /// A fit is not lost over that: it publishes the first-order correction and names that method.
+    /// `None` where the `walls` leave no strength to average over, and where an average misses its
+    /// precision. A fit is not lost over that: it publishes the first-order correction and names
+    /// that method.
     pub fn averaged_correction(
         &self,
         inverse: &Array2<f64>,
         rho_covariance: &Array2<f64>,
-        constrained: &[bool],
-        gradient: &Array1<f64>,
+        walls: Option<&Walls>,
     ) -> Result<Option<Array2<f64>>, String> {
         let mut searched = self.penalties.iter().take(rho_covariance.nrows());
-        if !constrained.is_empty() && searched.all(|penalty| acts_on(penalty, constrained)) {
+        if walls.is_some_and(|walls| searched.all(|penalty| walls.act_on(penalty))) {
             return Ok(None);
         }
-        let mut response = self.response.clone();
-        for ((response, &force), &constrained) in response.iter_mut().zip(gradient).zip(constrained) {
-            if constrained {
-                *response += force;
-            }
-        }
-        let pushed = QuadraticFit { response: &response, ..*self };
-        match pushed.smoothing_correction(inverse, rho_covariance, constrained) {
+        match self.smoothing_correction(inverse, rho_covariance, walls) {
             Ok(correction) => Ok(Some(correction)),
             Err(missed @ LineError::Unresolved { .. }) => {
                 log::warn!("{FIRST_ORDER_ONLY} The reason: {missed}");
@@ -176,12 +181,12 @@ impl QuadraticFit<'_> {
         &self,
         inverse: &Array2<f64>,
         rho_covariance: &Array2<f64>,
-        constrained: &[bool],
+        walls: Option<&Walls>,
     ) -> Result<Array2<f64>, LineError<String>> {
         let refused = |error: ndarray::ShapeError| LineError::Point(error.to_string());
         let p = inverse.nrows();
         let at_fit = self.noise.at_the_fit();
-        let mode = inverse.dot(self.response);
+        let mode = walls.map_or_else(|| inverse.dot(self.response), |walls| walls.mode.clone());
         let mut noise = at_fit;
         let mut correction = Array2::<f64>::zeros((p, p));
         let mut shift = Array1::<f64>::zeros(p);
@@ -192,8 +197,11 @@ impl QuadraticFit<'_> {
         let mut images = Array2::<f64>::zeros((p, 0));
         for (index, penalty) in self.penalties.iter().enumerate().take(searched) {
             let columns = penalty.col_range.clone();
-            let average =
-                if acts_on(penalty, constrained) { None } else { self.averaged_over(index)? };
+            let average = if walls.is_some_and(|walls| walls.act_on(penalty)) {
+                None
+            } else {
+                self.averaged_over(index, walls)?
+            };
             let Some(mut average) = average else {
                 let force = penalty.local.dot(&mode.slice(s![columns.clone()]));
                 let slope = inverse.slice(s![.., columns]).dot(&force) * -self.strengths[index];
@@ -245,7 +253,11 @@ impl QuadraticFit<'_> {
     /// The average over the strength of penalty `index`. `None` where it doesn't exist: the data
     /// say nothing about the coefficients that it restrains, or the likelihood is curved the wrong
     /// way along one of them, and without the penalty the quadratic has no mode.
-    fn averaged_over(&self, index: usize) -> Result<Option<StrengthAverage>, LineError<String>> {
+    fn averaged_over(
+        &self,
+        index: usize,
+        walls: Option<&Walls>,
+    ) -> Result<Option<StrengthAverage>, LineError<String>> {
         let penalty = &self.penalties[index];
         let block = penalty.col_range.clone();
         let data: f64 = block.clone().map(|column| self.gram[[column, column]]).sum();
@@ -262,12 +274,19 @@ impl QuadraticFit<'_> {
                 .slice_mut(s![columns.clone(), columns])
                 .scaled_add(strength, &penalty.local);
         }
-        let Ok(factor) = hessian.cholesky(Side::Lower) else {
+        let along = walls.map(|walls| walls.free.t().dot(&hessian).dot(&walls.free));
+        let Ok(factor) = along.as_ref().unwrap_or(&hessian).cholesky(Side::Lower) else {
             return Ok(None);
         };
         let mut solved = Array2::<f64>::zeros((p, penalty.root.nrows()));
         solved.slice_mut(s![block.clone(), ..]).assign(&penalty.root.t());
+        if let Some(walls) = walls {
+            solved = walls.free.t().dot(&solved);
+        }
         factor.solve_mat_in_place(&mut solved);
+        if let Some(walls) = walls {
+            solved = walls.free.dot(&solved);
+        }
         let mut held = penalty.root.dot(&solved.slice(s![block, ..]));
         gam_linalg::matrix::symmetrize_in_place(&mut held);
         let (held, rotation) = held
@@ -280,7 +299,11 @@ impl QuadraticFit<'_> {
         }
         let directions = solved.dot(&rotation);
         let forces = penalty.root.t().dot(&rotation);
-        let pull = directions.t().dot(self.response);
+        let mut pull = directions.t().dot(self.response);
+        if let Some(Walls { mode, free, .. }) = walls {
+            let held_at = mode - &free.dot(&free.t().dot(mode));
+            pull -= &directions.t().dot(&hessian.dot(&held_at));
+        }
 
         // `WᵀGW`, zero where it is only its own rounding.
         let sizes = directions.mapv(f64::abs);

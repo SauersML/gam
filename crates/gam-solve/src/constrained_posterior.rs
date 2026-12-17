@@ -100,6 +100,7 @@
 
 use gam_math::probability::{normal_logsf, standard_normal_quantile_from_log_cdf};
 use crate::estimate::ParametricColumnConditioning;
+use crate::strength_average::Walls;
 use gam_problem::LinearInequalityConstraints;
 
 /// `ln(1 − e^d)` for `d`, the log of the fraction of a half-line's mass that an
@@ -915,20 +916,16 @@ impl ConstrainedPosteriorGeometry {
     }
 
     /// What averaging over the smoothing parameters adds to `conditional`, the covariance of this
-    /// conditional law's Gaussian.
-    ///
-    /// `average` leaves out the strengths of the coefficients that it is given
-    /// ([`crate::strength_average::QuadraticFit::averaged_correction`]). Those are none where no
-    /// draw meets a constraint, neither of this law nor of the one that the average widens.
-    /// Otherwise they are the coefficients that the constraints act on.
-    pub fn averaged_correction<E>(
+    /// conditional law's Gaussian. `average` is given the constraints as [`Walls`], or nothing where
+    /// no draw meets one, neither of this law nor of the one that the average widens.
+    pub fn averaged_correction(
         &self,
         conditional: &Array2<f64>,
-        average: impl Fn(&[bool]) -> Result<Option<Array2<f64>>, E>,
-    ) -> Result<Option<Array2<f64>>, E> {
+        average: impl Fn(Option<&Walls>) -> Result<Option<Array2<f64>>, String>,
+    ) -> Result<Option<Array2<f64>>, String> {
         let out_of_reach = |law: &Self| matches!(law.correction(), Ok(None));
         if out_of_reach(self) {
-            let Some(added) = average(&[])? else {
+            let Some(added) = average(None)? else {
                 return Ok(None);
             };
             let unmoved = Array1::zeros(conditional.nrows());
@@ -937,10 +934,31 @@ impl ConstrainedPosteriorGeometry {
                 return Ok(Some(added));
             }
         }
+        average(Some(&self.walls()?))
+    }
+
+    fn walls(&self) -> Result<Walls, String> {
         let acts_on = |column: ArrayView1<'_, f64>| column.iter().any(|entry| *entry != 0.0);
         let constrained: Vec<bool> =
             self.constraints.a.columns().into_iter().map(acts_on).collect();
-        average(&constrained)
+        let (touched, others): (Vec<usize>, Vec<usize>) =
+            (0..constrained.len()).partition(|&column| constrained[column]);
+        let face = crate::active_set::active_face(&self.mode, &self.constraints)
+            .ok_or("the constraints and their mode have different lengths")?;
+        let along = crate::active_set::free_basis_of_rows(&face.a_active.select(Axis(1), &touched))
+            .map_err(|error| error.to_string())?
+            .unwrap_or_else(|| Array2::eye(touched.len()));
+        let moving = along.ncols();
+        let mut free = Array2::<f64>::zeros((constrained.len(), moving + others.len()));
+        for (row, &column) in along.rows().into_iter().zip(&touched) {
+            for (place, &entry) in row.iter().enumerate() {
+                free[[column, place]] = entry;
+            }
+        }
+        for (place, &column) in others.iter().enumerate() {
+            free[[column, moving + place]] = 1.0;
+        }
+        Ok(Walls { mode: self.mode.clone(), constrained, free })
     }
 
     /// The covariance of this posterior, `ambient` being that of its Gaussian. It is a sum of

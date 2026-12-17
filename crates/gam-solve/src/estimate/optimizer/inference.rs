@@ -613,7 +613,7 @@ impl CoefficientCovariance {
         ) else {
             return Ok(());
         };
-        let average = |constrained: &[bool]| {
+        let average = |walls: Option<&crate::strength_average::Walls>| {
             averaged_smoothing_correction(
                 fit.state,
                 fit.pirls,
@@ -622,13 +622,15 @@ impl CoefficientCovariance {
                 fit.hessian,
                 &(ambient / dispersion.covariance_scale),
                 rho_covariance,
-                constrained,
+                walls,
             )
+            .map_err(|error| error.to_string())
         };
         let averaged = match constrained {
-            Some((posterior, _)) => posterior.averaged_correction(ambient, average)?,
-            None => average(&[])?,
-        };
+            Some((posterior, _)) => posterior.averaged_correction(ambient, average),
+            None => average(None),
+        }
+        .map_err(failed)?;
         if averaged.is_some() {
             self.first_order_correction = std::mem::replace(&mut self.correction, averaged);
             self.correction_method = Some(SmoothingCorrectionMethod::AveragedOverStrengths {

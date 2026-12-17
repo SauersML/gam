@@ -403,10 +403,9 @@ pub(crate) fn first_order_correction(
     })
 }
 
-/// The smoothing correction of a covariance that is averaged over every smoothing parameter, on the
-/// variance scale, except those of the `constrained` coefficients. `None` where there is none, or
-/// one misses its precision ([`crate::strength_average`]). `scale` is the coefficients' covariance
-/// scale.
+/// The smoothing correction of a covariance that is averaged over every smoothing parameter whose
+/// coefficients have no constraint, on the variance scale. `None` where there is none, or one misses
+/// its precision ([`crate::strength_average`]). `scale` is the coefficients' covariance scale.
 pub(crate) fn averaged_smoothing_correction(
     reml_state: &RemlState<'_>,
     fit: &pirls::PirlsResult,
@@ -415,7 +414,7 @@ pub(crate) fn averaged_smoothing_correction(
     hessian: &Array2<f64>,
     inverse: &Array2<f64>,
     rho_covariance: &Array2<f64>,
-    constrained: &[bool],
+    walls: Option<&crate::strength_average::Walls>,
 ) -> Result<Option<Array2<f64>>, EstimationError> {
     use crate::strength_average::{NoiseVariance, QuadraticFit};
     let failed = |reason: String| {
@@ -459,12 +458,16 @@ pub(crate) fn averaged_smoothing_correction(
     let noise = if matches!(fit.likelihood.scale, LikelihoodScaleMetadata::ProfiledGaussian) {
         let nullity = reml_state.p - fit.reparam_result.e_transformed.nrows();
         let rows = crate::model_types::weighted_row_count(reml_state.weights);
+        // The penalized deviance is a parabola around the coefficients without the constraints. It
+        // is read at the constrained mode, where the lines meet.
+        let step = inverse.dot(&gradient);
+        let above = walls.map_or(0.0, |walls| {
+            let away = &walls.mode - &beta + &step;
+            away.dot(&hessian.dot(&away))
+        });
         NoiseVariance::Profiled {
             estimate: scale,
-            // Where the lines meet: at the mode while the constraints push, and without them at the
-            // coefficients they leave out, where the gradient is zero.
-            deviance: fit.deviance + fit.stable_penalty_term
-                - if constrained.is_empty() { gradient.dot(&inverse.dot(&gradient)) } else { 0.0 },
+            deviance: fit.deviance + fit.stable_penalty_term - gradient.dot(&step) + above,
             degrees: rows as f64 - nullity as f64,
             floor: reml_state.gaussian_dp_floor_scale(),
         }
@@ -478,7 +481,7 @@ pub(crate) fn averaged_smoothing_correction(
         strengths,
         noise,
     }
-    .averaged_correction(inverse, rho_covariance, constrained, &gradient)
+    .averaged_correction(inverse, rho_covariance, walls)
     .map_err(failed)
 }
 

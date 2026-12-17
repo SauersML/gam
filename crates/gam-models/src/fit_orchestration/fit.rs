@@ -2752,7 +2752,7 @@ fn survival_unified_fit_result(
                         let factor = ambient_conditional.dot(&u_mat).dot(&inverted.root);
                         let mut first_order = factor.dot(&factor.t());
                         gam_linalg::matrix::symmetrize_in_place(&mut first_order);
-                        let average = |constrained: &[bool]| {
+                        let average = |walls: Option<&gam_solve::strength_average::Walls>| {
                             let penalties = survival_canonical_penalties(penalty_blocks, beta.len())?;
                             gam_solve::strength_average::QuadraticFit {
                                 gram: &weighted_gram,
@@ -2761,17 +2761,11 @@ fn survival_unified_fit_result(
                                 strengths: &lambdas,
                                 noise: gam_solve::strength_average::NoiseVariance::Known(1.0),
                             }
-                            .averaged_correction(
-                                &ambient_conditional,
-                                &inverted.inverse(),
-                                constrained,
-                                &state.gradient,
-                            )
+                            .averaged_correction(&ambient_conditional, &inverted.inverse(), walls)
                         };
                         let averaged = match constrained_posterior.as_ref() {
                             Some(law) => law.averaged_correction(&ambient_conditional, average),
-                            None => average(&[]),
-                        }
+                            None => average(None),
                         }
                         .map_err(failed)?;
                         use gam_solve::model_types::SmoothingCorrectionMethod;
