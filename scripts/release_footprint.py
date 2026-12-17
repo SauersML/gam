@@ -20,10 +20,10 @@ release that has some wheels and not others. This script guards both ends:
     A module declared under a target ``cfg`` (gam-gpu's Linux-only ``calibration``)
     is compiled on that target only, so its files count as read here.
 
-``room PROJECT``
+``room PROJECT VERSION``
     Before anything is built: ask the index what the project holds, and refuse
-    the release if another one as large as the largest of the last three would
-    take the project past ``HEADROOM`` of its size limit.
+    the release if one a little larger than the newest full release would take
+    the project past ``HEADROOM`` of its size limit.
 
 ``storage DIST_DIR``
     Before each upload: refuse a file over PyPI's per-file limit, and files that
@@ -55,11 +55,13 @@ MIB = 2**20
 PYPI_DEFAULT_PROJECT_LIMIT = 10 * GIB
 PYPI_FILE_LIMIT = 100 * MIB
 
-# A release is refused once it would leave less than a twentieth of the limit
-# free, 537 MB of the default 10 GiB. At the current release size (seven wheels and
+# A release is refused once it would leave less than 3 % of the limit free,
+# 322 MB of the default 10 GiB. At the current release size (seven wheels and
 # the sdist, ~260 MB) that is room for at least one more release, so a release that
 # was allowed to begin also fits when its files are larger than expected.
-HEADROOM = 0.95
+HEADROOM = 0.97
+# How much larger than the newest full release the next one is expected to be.
+GROWTH = 1.05
 
 SIMPLE_JSON = "application/vnd.pypi.simple.v1+json"
 PYPI_SIMPLE = "https://pypi.org/simple/"
@@ -200,14 +202,22 @@ def published_files(index_url: str, project: str) -> dict[str, int]:
     return {entry["filename"]: entry["size"] for entry in page["files"]}
 
 
-def next_release_size(published: dict[str, int]) -> int:
-    """The size to expect of the next release: the largest of the last three."""
-    sizes: dict[str, int] = {}
+def size_after_release(published: dict[str, int], version: str) -> float:
+    """What the project will hold once ``version`` is up, judged by the newest full release before it.
+
+    Only a full release has both a Windows wheel and the sdist: a narrower scope builds no
+    Windows wheel, and the sdist of a full one goes up after every wheel."""
+    releases: dict[str, dict[str, int]] = {}
     for name, size in published.items():
-        version = name.removesuffix(".tar.gz").split("-")[1]
-        sizes[version] = sizes.get(version, 0) + size
-    newest = sorted(sizes, key=lambda version: [int(part) for part in re.findall(r"\d+", version)])[-3:]
-    return max((sizes[version] for version in newest), default=0)
+        releases.setdefault(name.removesuffix(".tar.gz").split("-")[1], {})[name] = size
+    begun = sum(releases.pop(version, {}).values())
+    full = [
+        v for v, files in releases.items()
+        if any(name.endswith(".tar.gz") for name in files) and any(name.endswith("win_amd64.whl") for name in files)
+    ]
+    newest = max(full, key=lambda v: [int(part) for part in re.findall(r"\d+", v)], default=None)
+    expected = GROWTH * sum(releases[newest].values()) if newest else 0
+    return sum(published.values()) - begun + max(begun, expected)
 
 
 def storage_verdict(
@@ -231,9 +241,8 @@ def storage_verdict(
     return problems, usage
 
 
-def check_room(project: str, index_url: str, limit_gib: float) -> None:
-    published = published_files(index_url, project)
-    after = sum(published.values()) + next_release_size(published)
+def check_room(project: str, version: str, index_url: str, limit_gib: float) -> None:
+    after = size_after_release(published_files(index_url, project), version)
     limit = limit_gib * GIB
     usage = f"PyPI would hold {after / GIB:.2f} GiB of {limit / GIB:.2f} GiB ({after / limit:.1%}) after this release"
     if after > HEADROOM * limit:
@@ -260,6 +269,7 @@ def main(argv: list[str] | None = None) -> None:
     sdist.add_argument("--target-dir", type=pathlib.Path, required=True)
     room = sub.add_parser("room", help="refuse to begin a release that would nearly fill the PyPI project")
     room.add_argument("project")
+    room.add_argument("version")
     storage = sub.add_parser("storage", help="refuse an upload that PyPI would refuse for its size")
     storage.add_argument("dist_dir", type=pathlib.Path)
     for command in (room, storage):
@@ -270,7 +280,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.command == "sdist":
         check_sdist(args.sdist, args.target_dir.resolve())
     elif args.command == "room":
-        check_room(args.project, args.index_url, args.project_limit_gib)
+        check_room(args.project, args.version, args.index_url, args.project_limit_gib)
     else:
         check_storage(args.dist_dir, args.index_url, args.project_limit_gib)
 

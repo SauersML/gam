@@ -29,7 +29,7 @@ LIMIT = release_footprint.PYPI_DEFAULT_PROJECT_LIMIT
 # What gamfit's PyPI project held when this guard was written (69 releases),
 # and one full release's worth of files (seven wheels and the sdist).
 PUBLISHED_TODAY = 8_289_947_778
-FULL_RELEASE = {f"gamfit-0.2.0-{i}.whl": 32 * MIB for i in range(7)} | {"gamfit-0.2.0.tar.gz": 15 * MIB}
+FULL_RELEASE = {f"gamfit-0.2.0-{i}-win_amd64.whl": 32 * MIB for i in range(7)} | {"gamfit-0.2.0.tar.gz": 15 * MIB}
 
 
 class DepInfoTests(unittest.TestCase):
@@ -178,11 +178,26 @@ class StorageVerdictTests(unittest.TestCase):
         self.assertEqual(len(problems), 1)
         self.assertIn("past the limit", problems[0])
 
-    def test_the_next_release_is_expected_as_large_as_the_largest_of_the_last_three(self):
-        sizes = {"0.1.9": 900, "0.1.10": 10, "0.1.11": 30, "0.1.12": 20}
-        published = {f"gamfit-{v}-cp310-abi3-win_amd64.whl": s for v, s in sizes.items()} | {"gamfit-0.1.11.tar.gz": 5}
-        self.assertEqual(release_footprint.next_release_size(published), 35)
-        self.assertEqual(release_footprint.next_release_size({}), 0)
+    def test_the_next_release_is_judged_by_the_newest_full_one(self):
+        # 0.1.274 had two sets of wheels, 614.3 MB. The two releases after it had one, 259.6 MB each.
+        def release(version, megabytes, wheel="win_amd64"):
+            return {f"gamfit-{version}-cp310-abi3-{wheel}.whl": int((megabytes - 12.9) * 1e6), f"gamfit-{version}.tar.gz": 12_900_000}
+
+        held = release("0.1.274", 614.3) | release("0.1.277", 259.6) | release("0.1.278", 259.6)
+        held |= release("0.1.99", int(0.944 * LIMIT / 1e6) - 614.3 - 2 * 259.6)
+        after = release_footprint.size_after_release(held, "0.1.279") / LIMIT
+        self.assertAlmostEqual(after, 0.944 + 1.05 * 259.6e6 / LIMIT, places=3)
+        self.assertLess(after, release_footprint.HEADROOM)
+        # Neither a release for Linux alone nor one without its sdist says how large a full one is.
+        partial = {"gamfit-0.1.281-cp310-abi3-win_amd64.whl": 9}
+        more = held | release("0.1.280", 100, "musllinux_1_2_x86_64") | partial
+        self.assertAlmostEqual(release_footprint.size_after_release(more, "0.1.282") / LIMIT, after + 100e6 / LIMIT, places=6)
+
+    def test_a_release_that_has_begun_is_not_counted_twice(self):
+        old = {"gamfit-1.0.0.tar.gz": 40, "gamfit-1.0.0-cp310-abi3-win_amd64.whl": 60}
+        begun = {"gamfit-1.0.1-cp310-abi3-win_amd64.whl": 60}
+        self.assertEqual(release_footprint.size_after_release(old | begun, "1.0.1"), 205)
+        self.assertEqual(release_footprint.size_after_release({}, "1.0.0"), 0)
 
     def test_the_threshold_leaves_room_for_one_more_release(self):
         self.assertGreater((1 - release_footprint.HEADROOM) * LIMIT, sum(FULL_RELEASE.values()))
@@ -273,6 +288,7 @@ class ReleaseWorkflowDryRunTests(unittest.TestCase):
             env = {
                 **os.environ,
                 "PYPI_INDEX_URL": index,
+                "VERSION": "1.0.3",
                 "PYPI_PROJECT_SIZE_LIMIT_GIB": limit_gib,
                 "PATH": f"{pathlib.Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}",
             }
@@ -280,13 +296,13 @@ class ReleaseWorkflowDryRunTests(unittest.TestCase):
                 ["bash", "-c", step(*guard)], cwd=work, env=env, capture_output=True, text=True
             )
 
-    def test_a_project_at_10_gb_stops_the_release_before_anything_is_built(self):
-        result = self.dry_run(BEFORE_BUILDING, int(10e9))
+    def test_a_nearly_full_project_stops_the_release_before_anything_is_built(self):
+        result = self.dry_run(BEFORE_BUILDING, int(10.3e9))
         self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn("past the 95% release threshold", result.stderr)
+        self.assertIn("past the 97% release threshold", result.stderr)
 
     def test_a_release_that_was_allowed_to_begin_is_finished(self):
-        almost = int(release_footprint.HEADROOM * LIMIT) - sum(FULL_RELEASE.values())
+        almost = int(release_footprint.HEADROOM * LIMIT - release_footprint.GROWTH * sum(FULL_RELEASE.values()))
         self.assertEqual(self.dry_run(BEFORE_BUILDING, almost).returncode, 0)
         begun = self.dry_run(BEFORE_UPLOADING, almost + 200 * MIB)
         self.assertEqual(begun.returncode, 0, begun.stderr)
@@ -294,7 +310,7 @@ class ReleaseWorkflowDryRunTests(unittest.TestCase):
         self.assertNotEqual(full.returncode, 0, full.stdout)
 
     def test_the_project_as_it_stands_today_releases(self):
-        for guard, said in ((BEFORE_BUILDING, "PyPI would hold 7.95 GiB"), (BEFORE_UPLOADING, "PyPI holds 7.72 GiB")):
+        for guard, said in ((BEFORE_BUILDING, "PyPI would hold 7.97 GiB"), (BEFORE_UPLOADING, "PyPI holds 7.72 GiB")):
             result = self.dry_run(guard, PUBLISHED_TODAY)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn(said, result.stdout)

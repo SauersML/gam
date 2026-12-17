@@ -97,11 +97,12 @@ jobs:
         if: inputs.publish
         shell: bash
         env:
+          VERSION: ${{ steps.version.outputs.version }}
           PYPI_INDEX_URL: https://pypi.org/simple/
           PYPI_PROJECT_SIZE_LIMIT_GIB: ${{ vars.PYPI_PROJECT_SIZE_LIMIT_GIB }}
         run: |
           set -euo pipefail
-          python3 scripts/release_footprint.py room gamfit --index-url "$PYPI_INDEX_URL" ${PYPI_PROJECT_SIZE_LIMIT_GIB:+--project-limit-gib "$PYPI_PROJECT_SIZE_LIMIT_GIB"}
+          python3 scripts/release_footprint.py room gamfit "$VERSION" --index-url "$PYPI_INDEX_URL" ${PYPI_PROJECT_SIZE_LIMIT_GIB:+--project-limit-gib "$PYPI_PROJECT_SIZE_LIMIT_GIB"}
 
       # Without --locked on purpose: cargo then shows how the lockfile would change, and
       # the gate refuses to publish if it would.
