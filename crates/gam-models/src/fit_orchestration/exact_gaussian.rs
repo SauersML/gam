@@ -578,6 +578,7 @@ fn deterministic_gaussian_standard_fit(
         wiggle_knots: None,
         wiggle_degree: None,
         wiggle_penalty_metadata: None,
+        learned_link_rows: None,
     }))
 }
 

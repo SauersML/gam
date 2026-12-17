@@ -23,6 +23,13 @@ pub struct BinomialMeanWiggleFamily {
     pub(crate) straight: bool,
 }
 
+/// The least squares model of a fit's rows in its linear predictor.
+pub struct WorkingRows {
+    /// What the working response lies above the predictor by.
+    pub missed: Array1<f64>,
+    pub weights: Array1<f64>,
+}
+
 impl MonotoneWiggleFamily for BinomialMeanWiggleFamily {
     fn wiggle_knots(&self) -> &Array1<f64> {
         self.warp.knots()
@@ -185,6 +192,30 @@ impl ChannelRowFamily<5> for BinomialMeanWiggleFamily {
 impl BinomialMeanWiggleFamily {
     pub const BLOCK_ETA: usize = 0;
     pub(crate) const BLOCK_WIGGLE: usize = 1;
+
+    /// The rows in the index at `states`, with the warp held as it is there. The weights are the
+    /// expected ones, which no link makes negative. A row without information has weight zero.
+    pub(crate) fn index_rows(&self, states: &[ParameterBlockState]) -> Result<WorkingRows, String> {
+        validate_block_count::<GamlssError>("BinomialMeanWiggleFamily", 2, states.len())?;
+        let index = &states[Self::BLOCK_ETA].eta;
+        let warp = &states[Self::BLOCK_WIGGLE].beta;
+        let slopes = self.wiggle_dq_dq0(index.view(), warp.view())?;
+        let q = index + &self.wiggle_design(index.view())?.dot(warp);
+        let rows = (0..self.y.len()).into_par_iter().map(|i| {
+            let jet = inverse_link_jet_for_inverse_link(&self.link_kind, q[i])
+                .map_err(|e| format!("a learned link's inverse at row {i}: {e}"))?;
+            let slope = jet.d1 * slopes[i];
+            let weight = self.weights[i] * slope * slope / (jet.mu * (1.0 - jet.mu));
+            Ok(if weight.is_finite() && weight > 0.0 {
+                ((self.y[i] - jet.mu) / slope, weight)
+            } else {
+                (0.0, 0.0)
+            })
+        });
+        let (missed, weights): (Vec<f64>, Vec<f64>) =
+            rows.collect::<Result<Vec<_>, String>>()?.into_iter().unzip();
+        Ok(WorkingRows { missed: missed.into(), weights: weights.into() })
+    }
 
     /// Derivatives one to four of a row's loss in the index, at index `q`. The
     /// fourth is there only if `fourth` asks for it.

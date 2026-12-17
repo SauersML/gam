@@ -10,9 +10,10 @@
   larger sizes. Now each knot splits the interval that holds the most different values. Evenly spread
   data get almost the same knots as before. `knot_placement=uniform` now keeps even knots at every size.
 
-- **A learned link beside smooths of default size takes one fit less.** The size of the smooths is
-  chosen by fitting the model at several sizes. The fit at the chosen size was then done once more,
-  although it was already complete.
+- **A learned link beside smooths of default size is no longer fitted several times over.** The whole
+  model was fitted again for every size that a smooth might need, and once more at the size chosen.
+  The sizes are now scored on the rows of the fit in hand, as beside any other link. Only a smooth
+  that needs a larger size leads to another fit.
 
 - **A survival prediction long before the first event no longer fails on its accuracy.** There the
   baseline is a straight line in log time, and nearly all of the uncertainty comes from the rare

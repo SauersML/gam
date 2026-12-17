@@ -161,9 +161,28 @@ pub struct StandardFitResult {
     /// Exact canonical function-penalty semantics and smoothing-parameter
     /// order used by the fitted link-wiggle block.
     pub wiggle_penalty_metadata: Option<WigglePenaltyMetadata>,
+    /// The rows of a learned link's fit in its index.
+    pub learned_link_rows: Option<crate::gamlss::WorkingRows>,
 }
 
 impl StandardFitResult {
+    /// What each row's working response lies above the linear predictor by.
+    pub(super) fn working_misses(&self) -> Option<Array1<f64>> {
+        if let Some(rows) = &self.learned_link_rows {
+            return Some(rows.missed.clone());
+        }
+        let mode = self.fit.artifacts.pirls.as_ref()?;
+        Some(&mode.solveworking_response - &mode.final_eta)
+    }
+
+    /// The weight of each row beside [`Self::working_misses`].
+    pub(super) fn working_weights(&self) -> Option<ArrayView1<'_, f64>> {
+        if let Some(rows) = &self.learned_link_rows {
+            return Some(rows.weights.view());
+        }
+        Some(self.fit.artifacts.pirls.as_ref()?.solveweights.view())
+    }
+
     /// The strengths the fit ended at ([`FitOptions::start_log_strengths`]),
     /// where its smoothing parameters are those of its design's penalty blocks.
     pub(super) fn log_strengths(&self) -> Option<Vec<f64>> {
