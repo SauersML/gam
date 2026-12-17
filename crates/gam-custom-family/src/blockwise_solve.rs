@@ -1076,8 +1076,11 @@ mod block_penalty_roots_tests {
             let ratio = f64::abs(bend - shrink).exp();
             let band = 1e-10 + 100.0 * f64::EPSILON * ratio;
             let root_band = 1e-9 + 1000.0 * f64::EPSILON * ratio.sqrt();
+            let strengths = roots.log_strength_derivatives().expect("log-determinant");
             for (name, found, exact, band) in [
                 ("value", logdet.value(), 18.0 * bend + 2.0 * shrink, root_band),
+                ("slope along the first strength", strengths.first[0], 18.0, root_band),
+                ("slope along the second strength", strengths.first[1], 2.0, root_band),
                 ("first derivative", logdet.tau_gradient_component(&moved), 76.0, band),
                 (
                     "second derivative",
@@ -1115,6 +1118,75 @@ mod block_penalty_roots_tests {
         // The weak mode is 1e-7 in the root, so its share of the slope rounds by about ε/1e-7.
         assert!((whole.first[0] - 3.0).abs() < 1e-7, "{} of 3 modes", whole.first[0]);
         assert_eq!(whole.value, roots.pseudologdets().expect("blocks")[0].value());
+    }
+
+    /// `log|S_λ|₊` over two blocks, the first with two penalties on the same columns, and two joint
+    /// penalties: its slopes and its curvature are the central differences of its value and of its
+    /// slopes, each at the place of its own strength.
+    #[test]
+    fn the_log_determinants_slopes_are_those_of_its_value() {
+        // `cos(kθ)` for k = 1..rank at distinct points: `rank` independent rows.
+        let penalty = |rank: usize, width: usize, shift: f64| {
+            let root = Array2::from_shape_fn((rank, width), |(i, j)| {
+                ((i + 1) as f64 * (j as f64 + shift)).cos()
+            });
+            root.t().dot(&root)
+        };
+        let block = |width: usize, parts: &[(usize, f64)]| ParameterBlockSpec {
+            penalties: parts
+                .iter()
+                .map(|&(rank, shift)| PenaltyMatrix::Dense(penalty(rank, width, shift)))
+                .collect(),
+            nullspace_dims: parts.iter().map(|&(rank, _)| width - rank).collect(),
+            initial_log_lambdas: Array1::zeros(parts.len()),
+            ..gam_problem::test_support::spec_from_dense("block", Array2::eye(width))
+        };
+        let specs = [block(4, &[(2, 0.3), (3, 0.5)]), block(3, &[(2, 0.3)])];
+        let joint = Arc::new(
+            [(3, 0.3), (5, 0.5)]
+                .map(|(rank, shift)| gam_problem::JointPenaltySpec {
+                    label: None,
+                    matrix: penalty(rank, 7, shift),
+                    initial_log_lambda: 0.0,
+                    nullspace_dim: 7 - rank,
+                    group: None,
+                })
+                .to_vec(),
+        );
+        let at_strengths = |rho: &Array1<f64>| {
+            let blocks = [array![rho[0], rho[1]], array![rho[2]]];
+            let bundle = gam_problem::JointPenaltyBundle::new(joint.clone(), vec![rho[3], rho[4]], 7)
+                .expect("joint penalties");
+            BlockPenaltyRoots::new(&specs, &blocks, Some(&bundle))
+                .and_then(|roots| roots.log_strength_derivatives())
+                .expect("log-determinant")
+        };
+        let step = 1e-4;
+        for rho in [array![1.0, -2.0, 0.5, 0.7, -0.4], array![6.0, -6.0, 3.0, -5.0, 7.0]] {
+            let here = at_strengths(&rho);
+            let curvature = here.second.as_ref().expect("curvature");
+            for k in 0..rho.len() {
+                let mut moved = rho.clone();
+                moved[k] += step;
+                let above = at_strengths(&moved);
+                moved[k] = rho[k] - step;
+                let below = at_strengths(&moved);
+                let slope = (above.value - below.value) / (2.0 * step);
+                assert!(
+                    (here.first[k] - slope).abs() < 1e-7,
+                    "strength {k} at {rho}: slope {}, by differences {slope}",
+                    here.first[k]
+                );
+                let slopes = (&above.first - &below.first) / (2.0 * step);
+                for (l, &bend) in slopes.iter().enumerate() {
+                    assert!(
+                        (curvature[[k, l]] - bend).abs() < 1e-7,
+                        "strengths {k}, {l} at {rho}: curvature {}, by differences {bend}",
+                        curvature[[k, l]]
+                    );
+                }
+            }
+        }
     }
 
     /// One block at `beta`; the penalty reads nothing else of a state.
