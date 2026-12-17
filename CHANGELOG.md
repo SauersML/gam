@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **A default cyclic smooth, thin plate, Duchon smooth or sphere finds its size without a refit at each
+  one.** Every larger size used to be a fit of its own, and the next one followed as long as the
+  criterion gained anything at all. The sizes are now scored from the fit in hand, as those of
+  B-splines were, and the model is refitted at the size that wins. A smooth whose ridge shapes the
+  curve too, such as the harmonic sphere, is still refitted at each size.
 - **The p-values in a fit with `noise_formula` are read from the expected information.** The test of a
   smooth read the observed curvature of the mean and the noise together. Without its penalties that
   need not be a covariance, and such a row had no p-value (`indefinite_curvature`). The mean and the

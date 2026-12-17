@@ -61,6 +61,9 @@ pub use adaptive_resolution::{
 mod bspline_size;
 pub use bspline_size::{NeededSizes, ScoredSize, WorkingData, needed_internal_knots};
 
+mod size_score;
+pub use size_score::{SmoothScore, smooth_score};
+
 mod design_freezing;
 pub use design_freezing::freeze_term_collection_from_design;
 
