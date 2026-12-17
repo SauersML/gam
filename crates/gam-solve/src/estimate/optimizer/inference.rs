@@ -598,7 +598,7 @@ impl CoefficientCovariance {
     /// the first-order correction, and so does one whose average misses its precision.
     ///
     /// `constrained` is the conditional posterior and the `s·H⁻¹` it truncates. Where its draws meet
-    /// a constraint the first-order correction stays
+    /// a constraint, the parameters of the constrained coefficients keep their part
     /// ([`ConstrainedPosteriorGeometry::averaged_correction`]).
     fn average_over_strengths(
         &mut self,
@@ -613,7 +613,7 @@ impl CoefficientCovariance {
         ) else {
             return Ok(());
         };
-        let average = || {
+        let average = |constrained: &[bool]| {
             averaged_smoothing_correction(
                 fit.state,
                 fit.pirls,
@@ -622,11 +622,12 @@ impl CoefficientCovariance {
                 fit.hessian,
                 &(ambient / dispersion.covariance_scale),
                 rho_covariance,
+                constrained,
             )
         };
         let averaged = match constrained {
             Some((posterior, _)) => posterior.averaged_correction(ambient, average)?,
-            None => average()?,
+            None => average(&[])?,
         };
         if averaged.is_some() {
             self.first_order_correction = std::mem::replace(&mut self.correction, averaged);
