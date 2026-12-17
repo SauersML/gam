@@ -16,6 +16,7 @@ use super::block_quadrature::BlockQuadrature;
 use super::*;
 use gam_problem::laplace_sampler_contract::LaplaceMarginalCorrector;
 use ndarray::ShapeBuilder;
+use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
 
 #[cfg(test)]
 #[path = "block_quadrature_correction_tests.rs"]
@@ -681,10 +682,11 @@ impl<'a> RemlState<'a> {
             }
         });
 
-        let canonical_rows = super::canonical_rows::CanonicalRows::new(
+        let closed_rows = super::closed_rows::ClosedRows::new(
             likelihood,
             &inverse_link,
             eta_hat.view(),
+            self.y.view(),
             self.weights.view(),
             phi,
         )
@@ -700,7 +702,7 @@ impl<'a> RemlState<'a> {
             y: self.y.to_owned(),
             prior_weights: self.weights.to_owned(),
             row_measures: crate::pirls::DevianceRowMeasure::rows(self.weights.view(), -phi.ln()),
-            canonical_rows,
+            closed_rows,
             likelihood: likelihood.clone(),
             inverse_link,
             phi,
@@ -809,7 +811,7 @@ impl<'a> RemlState<'a> {
         // cancels by the mode condition Sβ̂ = ∇ℓ(β̂). The correction's ρ-Hessian
         // reads the same. So a ρ whose inner solve could not certify the observed
         // curvature is refused. A block of one axis has no mixed term.
-        if target.canonical_rows.is_none()
+        if !target.closed_rows.as_ref().is_some_and(|rows| rows.is_canonical())
             && pirls_result.exported_laplace_curvature != crate::pirls::ExportedLaplaceCurvature::ObservedExact
         {
             return Err(EstimationError::BlockQuadratureCorrectionRefused {
@@ -1535,7 +1537,7 @@ pub(super) fn block_axis_target<'t>(target: &Gam784BlockTarget<'t>, r: usize) ->
         weights_obs_log_abs: target.weights_obs_log_abs.clone(),
         y: target.y.clone(),
         row_measures: target.row_measures.clone(),
-        canonical_rows: target.canonical_rows.clone(),
+        closed_rows: target.closed_rows.clone(),
         prior_weights: target.prior_weights.clone(),
         likelihood: target.likelihood.clone(),
         inverse_link: target.inverse_link.clone(),
@@ -1934,6 +1936,7 @@ fn mixed_axis_term(
         .saturating_mul(m + 1)
         .saturating_mul(std::mem::size_of::<f64>());
     visit_mixed_axis_nodes(target, &rule, true, fixed_bytes, |start, z, results| {
+        let mut displaced = Vec::with_capacity(results.len());
         for (k, (_, score)) in results.into_iter().enumerate() {
             let node = start + k;
             if !excesses[node].is_finite() {
@@ -1952,13 +1955,19 @@ fn mixed_axis_term(
                     e_tt[(a, b)] += weight * t[a] * t[b];
                 }
             }
-            e_neg_score.scaled_add(weight, &score);
-            for (mut column, &t_r) in e_t_neg_score.columns_mut().into_iter().zip(&t) {
-                if t_r != 0.0 {
-                    column.scaled_add(weight * t_r, &score);
+            displaced.push((weight, t, score));
+        }
+        // One worker per moment, each over the nodes in order.
+        let mut moments = vec![e_neg_score.view_mut()];
+        moments.extend(e_t_neg_score.columns_mut());
+        moments.into_par_iter().enumerate().for_each(|(moment, mut total)| {
+            for (weight, t, score) in &displaced {
+                let share = if moment == 0 { *weight } else { weight * t[moment - 1] };
+                if share != 0.0 {
+                    total.scaled_add(share, score);
                 }
             }
-        }
+        });
         Ok(())
     })?;
     let moments = gam_problem::laplace_sampler_contract::BlockQuadratureMoments {

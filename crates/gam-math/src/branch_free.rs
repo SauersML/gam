@@ -1,8 +1,8 @@
-//! Row loops that compile to packed instructions, and `e^x − 1`, `e^x` and
-//! `ln(1 + x)` without branches or tables for them to inline.
+//! Row loops that compile to packed instructions, and `e^x − 1`, `e^x`,
+//! `ln(1 + x)` and `ln Φ` without branches or tables for them to inline.
 //!
 //! The library functions are calls, which keep a loop scalar. Every polynomial
-//! here is the function's own Taylor series, cut where its next term is below
+//! but [`SCALED_TAIL`] is the function's own Taylor series, cut where its next term is below
 //! half a unit roundoff on the reduced argument.
 
 /// Rows evaluated together.
@@ -224,9 +224,85 @@ pub fn ln_1p(x: f64) -> f64 {
     k.mul_add(LN_2_HIGH, d - t.mul_add(d, -2.0 * t * z * series - small))
 }
 
+/// `(1 + 2a)·e^{a²} erfc(a)` for `a ≥ 0`, as a polynomial in `(a − 4)/(a + 4)`: its
+/// Chebyshev series on `[−1, 1]` from values to 60 digits, cut where every later
+/// coefficient is below `5·10⁻¹⁷`. The function itself runs from 1 to 1.13.
+const SCALED_TAIL: [f64; 24] = [
+    1.232_995_118_625_552_6,
+    -0.139_621_116_840_562_3,
+    0.015_379_652_102_610_473,
+    0.068_097_054_254_669_08,
+    -0.101_039_066_035_865_31,
+    0.093_732_834_999_094_4,
+    -0.066_330_365_820_311_54,
+    0.037_167_515_526_555_67,
+    -0.016_197_733_981_455_194,
+    0.005_031_970_067_657_489,
+    -0.000_757_773_707_063_825,
+    -0.000_199_257_146_610_911_88,
+    0.000_150_623_097_200_186_28,
+    -2.439_774_642_243_641_6e-5,
+    -1.122_510_187_565_917_8e-5,
+    5.706_604_414_895_734e-6,
+    2.980_135_380_303_133_3e-7,
+    -8.210_939_042_560_568e-7,
+    7.115_337_800_585_303e-8,
+    1.063_385_561_859_488_4e-7,
+    -1.637_177_976_356_696_7e-8,
+    -1.234_686_604_382_353e-8,
+    1.573_828_377_419_203_7e-9,
+    9.311_744_978_232_572e-10,
+];
+
+/// The relative rounding of each result of [`neg_log_cdf_and_mills`], in unit
+/// roundoffs.
+pub const NORMAL_TAIL_ROUNDINGS: usize = 12;
+
+/// `(−ln Φ(q), φ(q)/Φ(q))` at `q = x` and at `q = −x`. On the side where `Φ` is near
+/// one, both are at least `e⁻⁷⁰⁰` times a factor of order one.
+#[inline(always)]
+pub fn neg_log_cdf_and_mills(x: f64) -> [(f64, f64); 2] {
+    use std::f64::consts::{FRAC_1_SQRT_2, FRAC_2_SQRT_PI};
+    let distance = x.abs();
+    let a = distance * FRAC_1_SQRT_2;
+    let t = (a - 4.0) / (a + 4.0);
+    let mut series = SCALED_TAIL[23];
+    let mut j = 23;
+    while j > 0 {
+        j -= 1;
+        series = series.mul_add(t, SCALED_TAIL[j]);
+    }
+    // 1/(e^{a²} erfc(a)), at least one.
+    let inverse = 2.0_f64.mul_add(a, 1.0) / series;
+    let square = distance * distance;
+    let lost = distance.mul_add(distance, -square);
+    let (_, rounded) = exp_m1_exp((-0.5 * square).max(-EXP_ARGUMENT_LIMIT));
+    let density = (-0.5 * lost).mul_add(rounded, rounded);
+    let tail = 0.5 * density / inverse;
+    let normalizer = FRAC_2_SQRT_PI * FRAC_1_SQRT_2;
+    let likely = (-ln_1p(-tail), 0.5 * normalizer * density / (1.0 - tail));
+    let unlikely =
+        (0.5_f64.mul_add(square, ln_1p(2.0_f64.mul_add(inverse, -1.0))), normalizer * inverse);
+    if x >= 0.0 { [likely, unlikely] } else { [unlikely, likely] }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normal_tails_match_the_scalar_functions() {
+        use crate::probability::signed_probit_logcdf_and_mills_ratio;
+        let allowed = (NORMAL_TAIL_ROUNDINGS + 8) as f64 * 0.5 * f64::EPSILON;
+        for i in -3700..=3700 {
+            let x = f64::from(i) * 0.01;
+            for (q, (value, mills)) in [x, -x].into_iter().zip(neg_log_cdf_and_mills(x)) {
+                let (log_cdf, ratio) = signed_probit_logcdf_and_mills_ratio(q);
+                assert!((value + log_cdf).abs() <= allowed * log_cdf.abs(), "ln Φ({q}): {value:e}, {log_cdf:e}");
+                assert!((mills - ratio).abs() <= allowed * ratio, "φ/Φ({q}): {mills:e}, {ratio:e}");
+            }
+        }
+    }
 
     fn arguments() -> impl Iterator<Item = f64> {
         let grid = (-4000..=4000).map(|i| f64::from(i) * 0.1723);

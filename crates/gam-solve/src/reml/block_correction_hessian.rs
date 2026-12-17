@@ -37,8 +37,8 @@ fn displaced_rows(
     score: &mut [f64],
     curvature: &mut [f64],
 ) -> Result<(), EstimationError> {
-    if let Some(canonical) = &target.canonical_rows {
-        canonical.displaced(rows, target.eta_hat.view(), s, score, curvature);
+    if let Some(closed) = &target.closed_rows {
+        closed.displaced(rows, target.eta_hat.view(), s, score, curvature);
         return Ok(());
     }
     let rule = crate::pirls::WorkingRowRule::new(&target.likelihood, &target.inverse_link)?;
