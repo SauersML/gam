@@ -97,9 +97,9 @@ pub(crate) fn validate_joint_hyper_direction_shapes(
 }
 
 /// The response in the units a Gaussian identity fit is solved in
-/// ([`super::optimizer::ResponseUnits`]), with `offset` put in the same units, for a
-/// caller that drives [`ExternalJointHyperEvaluator`] directly. `None` where the fit
-/// reads both as given.
+/// ([`super::optimizer::ResponseUnits`]), with `offset` and the bounds of `opts` put in
+/// the same units, for a caller that drives [`ExternalJointHyperEvaluator`] directly.
+/// `None` where the fit reads all three as given.
 ///
 /// The joint `[ρ, ψ]` route's criterion starts from the scalar route's optimum, so
 /// both have to form it on one response (#2671). It is for the search only: the
@@ -107,7 +107,7 @@ pub(crate) fn validate_joint_hyper_direction_shapes(
 pub fn gaussian_identity_outer_response_conditioning(
     x: &DesignMatrix,
     s_list: &[BlockwisePenalty],
-    opts: &ExternalOptimOptions,
+    opts: &mut ExternalOptimOptions,
     y: ArrayView1<'_, f64>,
     w: ArrayView1<'_, f64>,
     offset: &mut Array1<f64>,
@@ -129,7 +129,8 @@ pub fn gaussian_identity_outer_response_conditioning(
         offset.view(),
     );
     Ok(units.map(|units| {
-        let (y, conditioned) = units.condition(y, offset.view(), None);
+        let (y, conditioned) =
+            units.condition(y, offset.view(), opts.fit.linear_constraints.as_mut());
         *offset = conditioned;
         y
     }))
@@ -138,6 +139,9 @@ pub fn gaussian_identity_outer_response_conditioning(
 pub struct ExternalJointHyperEvaluator<'a> {
     pub(crate) conditioning: ParametricColumnConditioning,
     pub(crate) reml_state: RemlState<'a>,
+    /// The bounds of the inequality constraints, in the units of the response. The rows move
+    /// with the design, the bounds do not.
+    bounds: Option<Array1<f64>>,
     /// Cached design revision counter from the upstream
     /// `SingleBlockExactJointDesignCache` (or n-block analogue). When the
     /// caller threads a revision through `evaluate_with_order` /
@@ -233,7 +237,9 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
             Arc::clone(&config),
             Some(active_nullspace_dims.clone()),
             None,
-            None,
+            conditioning.transform_linear_constraints_to_internal(
+                opts.fit.linear_constraints.clone(),
+            ),
         )?;
         reml_state.set_rho_prior(opts.fit.rho_prior.clone());
         reml_state.set_link_states(
@@ -244,6 +250,7 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
         Ok(Self {
             conditioning,
             reml_state,
+            bounds: opts.fit.linear_constraints.as_ref().map(|rows| rows.b.clone()),
             last_canonical_revision: None,
             frozen_penalty_ranks,
         })
@@ -308,6 +315,7 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
         x: &DesignMatrix,
         s_list: &[BlockwisePenalty],
         nullspace_dims: &[usize],
+        linear_constraints: Option<&crate::pirls::LinearInequalityConstraints>,
         theta: &Array1<f64>,
         rho_dim: usize,
         mut hyper_dirs: Vec<DirectionalHyperParam>,
@@ -352,6 +360,7 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
         validate_joint_hyper_direction_shapes(x, canonical.len(), theta, rho_dim, &hyper_dirs)?;
 
         let x_fit = self.conditioning.apply_to_design(x);
+        let constraints = self.search_constraints(linear_constraints)?;
 
         self.condition_hyper_dirs(&mut hyper_dirs);
 
@@ -362,11 +371,32 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
             p,
             active_nullspace_dims,
             None,
-            None,
+            constraints,
         )?;
         self.reml_state.setwarm_start_original_beta(warm_start_beta);
         self.last_canonical_revision = design_revision;
         Ok(hyper_dirs)
+    }
+
+    /// The constraints of a design at a trial point, in the coordinates and the units the
+    /// search solves in.
+    fn search_constraints(
+        &self,
+        rows: Option<&crate::pirls::LinearInequalityConstraints>,
+    ) -> Result<Option<crate::pirls::LinearInequalityConstraints>, EstimationError> {
+        let (Some(rows), Some(bounds)) = (rows, &self.bounds) else {
+            return match (rows, &self.bounds) {
+                (None, None) => Ok(None),
+                _ => Err(EstimationError::InvalidInput(
+                    "a trial design and the design of the search disagree about inequality \
+                     constraints"
+                        .to_string(),
+                )),
+            };
+        };
+        let rows = crate::pirls::LinearInequalityConstraints::new(rows.a.clone(), bounds.clone())
+            .map_err(EstimationError::InvalidInput)?;
+        Ok(self.conditioning.transform_linear_constraints_to_internal(Some(rows)))
     }
 
     /// Carry each direction's design derivatives into the conditioned frame the
@@ -423,6 +453,7 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
         x: &DesignMatrix,
         s_list: &[BlockwisePenalty],
         nullspace_dims: &[usize],
+        linear_constraints: Option<&crate::pirls::LinearInequalityConstraints>,
         theta: &Array1<f64>,
         rho_dim: usize,
         hyper_dirs: Vec<DirectionalHyperParam>,
@@ -436,6 +467,7 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
             x,
             s_list,
             nullspace_dims,
+            linear_constraints,
             theta,
             rho_dim,
             hyper_dirs,
@@ -457,6 +489,7 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
         x: &DesignMatrix,
         s_list: &[BlockwisePenalty],
         nullspace_dims: &[usize],
+        linear_constraints: Option<&crate::pirls::LinearInequalityConstraints>,
         theta: &Array1<f64>,
         rho_dim: usize,
         hyper_dirs: Vec<DirectionalHyperParam>,
@@ -469,6 +502,7 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
             x,
             s_list,
             nullspace_dims,
+            linear_constraints,
             theta,
             rho_dim,
             hyper_dirs,
@@ -493,6 +527,7 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
         x: &DesignMatrix,
         s_list: &[BlockwisePenalty],
         nullspace_dims: &[usize],
+        linear_constraints: Option<&crate::pirls::LinearInequalityConstraints>,
         warm_start_beta: Option<ArrayView1<'_, f64>>,
         context: &str,
         design_revision: Option<u64>,
@@ -519,6 +554,7 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
             )?;
 
         let x_fit = self.conditioning.apply_to_design(x);
+        let constraints = self.search_constraints(linear_constraints)?;
 
         // Cost-only paths do not introduce design drift via hyper_dirs, so
         // the directional-hyper-support check is unnecessary here.
@@ -529,7 +565,7 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
             p,
             active_nullspace_dims,
             None,
-            None,
+            constraints,
         )?;
         self.reml_state.setwarm_start_original_beta(warm_start_beta);
         self.last_canonical_revision = design_revision;
@@ -554,6 +590,7 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
         x: &DesignMatrix,
         s_list: &[BlockwisePenalty],
         nullspace_dims: &[usize],
+        linear_constraints: Option<&crate::pirls::LinearInequalityConstraints>,
         theta: &Array1<f64>,
         rho_dim: usize,
         warm_start_beta: Option<ArrayView1<'_, f64>>,
@@ -572,6 +609,7 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
             x,
             s_list,
             nullspace_dims,
+            linear_constraints,
             warm_start_beta,
             context,
             design_revision,

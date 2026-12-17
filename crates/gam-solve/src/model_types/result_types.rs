@@ -1410,8 +1410,10 @@ pub struct FitOptions {
     /// it plain REML/LAML.
     pub rho_prior: gam_problem::RhoPrior,
     /// Fit for the evidence alone: the search ends at its certified Laplace
-    /// optimum and admits no block correction there. The basis-growth loop
-    /// compares sizes by that evidence and returns none of these fits.
+    /// optimum and admits no block correction there. A fit under inequality
+    /// constraints stays at its mode and forms no moments of its posterior. The
+    /// basis-growth loop compares sizes by that evidence and returns none of
+    /// these fits.
     pub evidence_only: bool,
     /// Where the search starts, one entry per penalty block, when an earlier fit
     /// of the same terms left it: `ln(λ/c)`, `c` the scale the block's penalty was
@@ -4812,9 +4814,8 @@ pub const NO_COMPARABLE_CRITERION_WITHOUT_NULL_SPACE: &str = "this fit reports i
      them. Compare its raw criterion only against fits of the same family and penalty \
      structure, or compare on predictive accuracy";
 
-/// Why a fit under inequality constraints has no comparable criterion. A standard fit takes
-/// its criterion from the fit without them, and a custom family integrates over what they
-/// leave of the posterior; neither divides by what they leave of the prior.
+/// Why a fit under inequality constraints has no comparable criterion. It integrates over what
+/// they leave of the posterior and does not divide by what they leave of the prior.
 const NO_COMPARABLE_CRITERION_UNDER_CONSTRAINTS: &str = "this fit obeys inequality constraints (a shape, a bound on a coefficient or an increasing \
      link), and its raw REML/LAML criterion (raw_reml_score) leaves out what they rule out, so \
      it can't be compared with the criterion of another model. Compare on corrected AIC or on \
