@@ -3860,7 +3860,9 @@ impl CustomFamily for GaussianOfUnknownDispersion {
 
 /// With orthonormal columns the criterion is the exact marginal likelihood of the coefficients
 /// `c = Hᵀy` of a full orthonormal basis: `N(0, φ + 1/λ)` for the four penalized ones and
-/// `N(0, φ)` for the rest. So `φ` is the mean square of the rest and `φ + 1/λ` that of the four.
+/// `N(0, φ)` for the rest. It is least where `φ` is the mean square of the rest and `φ + 1/λ` that
+/// of the four. The search ends once no step promises more than `1/(2n)`, so the point it returns
+/// is that close to the least value; a dispersion left at its start of one lies 4.0 above it.
 #[test]
 fn a_family_s_own_parameter_is_chosen_with_the_strengths() {
     let basis = Array2::from_shape_fn((8, 8), |(row, column): (usize, usize)| {
@@ -3873,8 +3875,13 @@ fn a_family_s_own_parameter_is_chosen_with_the_strengths() {
         let part = coefficients.slice(s![range]);
         part.dot(&part) / 4.0
     };
-    let dispersion: f64 = mean_square(4..8);
-    let expected = [-(mean_square(0..4) - dispersion).ln(), dispersion.ln()];
+    let variances: [f64; 2] = [mean_square(0..4), mean_square(4..8)];
+    // Four coefficients of each kind, less the least value: `2·(ln v + s/v) − 2·(ln s + 1)`.
+    let excess = |at: [f64; 2]| -> f64 {
+        let ratio = |k: usize| variances[k] / at[k];
+        (0..2).map(|k| 2.0 * (ratio(k) - 1.0 - ratio(k).ln())).sum()
+    };
+    assert!(excess([variances[0], 1.0]) > 4.0, "a dispersion that is not searched is seen");
 
     for unit in [1.0, 1.0e6] {
         let family = GaussianOfUnknownDispersion {
@@ -3891,10 +3898,10 @@ fn a_family_s_own_parameter_is_chosen_with_the_strengths() {
         let options = BlockwiseFitOptions { outer_tol: 1e-10, ..BlockwiseFitOptions::default() };
         let fit = fit_custom_family(&family, &[spec], &options).expect("strength and dispersion");
         let point = fit.artifacts.outer_warm_start.expect("the certified outer point").theta;
-        let square = 2.0 * f64::ln(unit);
-        for (found, expected) in point.iter().zip([expected[0] - square, expected[1] + square]) {
-            assert!((found - expected).abs() < 1e-6, "{point:?} at unit {unit}: {expected}");
-        }
+        let square = unit * unit;
+        let dispersion = point[1].exp() / square;
+        let excess = excess([dispersion + (-point[0]).exp() / square, dispersion]);
+        assert!(excess <= 0.5 / 8.0, "{point:?} at unit {unit}: {excess} above the least value");
     }
 }
 
